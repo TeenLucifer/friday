@@ -1,0 +1,66 @@
+{
+  "toolbar": {
+    "changes": "changes",
+    "previousChange": "Previous change",
+    "nextChange": "Next change",
+    "hideDiff": "Hide diff highlighting",
+    "showDiff": "Show diff highlighting",
+    "settings": "Editor Settings",
+    "collapse": "Collapse editor",
+    "expand": "Expand editor to full width"
+  },
+  "loading": "Loading {{fileName}}...",
+  "header": {
+    "showingChanges": "Showing changes"
+  },
+  "actions": {
+    "markdownSource": "Markdown source",
+    "markdownDocument": "Live preview",
+    "copyPath": "Copy file path",
+    "pathCopied": "File path copied",
+    "download": "Download file",
+    "save": "Save",
+    "saving": "Saving...",
+    "saved": "Saved!",
+    "exitFullscreen": "Exit fullscreen",
+    "fullscreen": "Fullscreen",
+    "close": "Close",
+    "previewMarkdown": "Preview markdown",
+    "editMarkdown": "Edit markdown"
+  },
+  "footer": {
+    "vimShortcuts": "Vim · i: insert · Esc: normal · :w: save",
+    "lines": "Lines:",
+    "characters": "Characters:",
+    "shortcuts": "Press Ctrl+S to save • Esc to close",
+    "saveShortcut": "Ctrl/Cmd+S to save"
+  },
+  "binaryFile": {
+    "title": "Binary File",
+    "message": "The file \"{{fileName}}\" cannot be displayed in the text editor because it is a binary file.",
+    "download": "Download original file",
+    "downloading": "Downloading…",
+    "downloadFailed": "Could not download the file. Please try again."
+  },
+  "filePreview": {
+    "loading": "Loading preview...",
+    "error": "Unable to display this file.",
+    "openInNewTab": "Open in new tab",
+    "zoomIn": "Zoom in",
+    "zoomOut": "Zoom out",
+    "originalSize": "Original size",
+    "fitImage": "Fit to window",
+    "imageCanvas": "Image preview",
+    "imageControls": "Scroll to zoom · Drag to pan · Double-click for original size / fit"
+  },
+  "unsavedChanges": {
+    "confirmClose": "You have unsaved changes. Close this file and discard them?",
+    "indicator": "Unsaved changes",
+    "confirmSwitch": "Discard unsaved changes and open the other file?",
+    "confirmOverwrite": "The file changed on disk. Overwrite it with your edits?"
+  },
+  "externalChange": {
+    "message": "The file changed on disk. Your unsaved edits have been kept.",
+    "reload": "Reload from disk"
+  }
+}

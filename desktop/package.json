@@ -1,0 +1,20 @@
+{
+  "name": "friday-desktop",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "FRIDAY 跨平台托盘桌面端 — CloudCLI Workbench",
+  "scripts": {
+    "generate-icons": "node scripts/generate-icons.mjs",
+    "prepare-bundle": "node scripts/prepare-bundle.mjs",
+    "sign:mac": "node scripts/sign-mac-app.mjs",
+    "tauri": "tauri",
+    "dev": "npm run generate-icons && tauri dev",
+    "build:mac": "npm run generate-icons && npm run prepare-bundle && tauri build --bundles app && node scripts/sign-mac-app.mjs --rebuild-dmg",
+    "build:win": "npm run generate-icons && npm run prepare-bundle && tauri build --bundles nsis",
+    "build": "npm run generate-icons && npm run prepare-bundle && tauri build"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.5.0"
+  }
+}

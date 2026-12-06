@@ -1,0 +1,1093 @@
+import assert from 'node:assert/strict';
+
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { afterEach, beforeEach, test, vi } from 'vitest';
+
+import type {
+  ExtendedWorkbenchTask,
+  TaskAgentRecord,
+  TaskProjectMemberRecord,
+} from '@/modules/tasks/utils/taskBoardApi';
+import type { WorkbenchTask } from '@/shared/types';
+
+type CapturedDndProps = {
+  onDragEnd?: (event: {
+    active: { id: string };
+    over: { id: string; data: { current?: { columnStatus?: string } } } | null;
+  }) => void;
+};
+
+let capturedDndProps: CapturedDndProps = {};
+
+vi.mock('@dnd-kit/core', async (importOriginal) => {
+  const actual = (await importOriginal()) as Record<string, unknown>;
+  return {
+    ...actual,
+    DndContext: (props: CapturedDndProps & { children: React.ReactNode }) => {
+      capturedDndProps = props;
+      return <div data-testid="mock-dnd-context">{props.children}</div>;
+    },
+    DragOverlay: ({ children }: { children?: React.ReactNode }) => <>{children}</>,
+  };
+});
+
+type MockTasksContextValue = {
+  tasks: WorkbenchTask[];
+  activeNodeId: string;
+  availableRepos: Array<{ name: string; path: string; projectId: string | null }>;
+  workbenchRoot: string;
+  selectedTaskId: string | null;
+  setSelectedTaskId: ReturnType<typeof vi.fn>;
+  activeRepoDrawer: null;
+  toggleRepoDrawer: ReturnType<typeof vi.fn>;
+  toggleRepoByName: ReturnType<typeof vi.fn>;
+  repoGitSummaries: Record<string, never>;
+  isLoading: boolean;
+  isLoadingArchived: boolean;
+  includeArchived: boolean;
+  error: string | null;
+  refreshTasks: ReturnType<typeof vi.fn>;
+  loadArchivedTasks: ReturnType<typeof vi.fn>;
+  createTask: ReturnType<typeof vi.fn>;
+  updateTask: ReturnType<typeof vi.fn>;
+  updateTaskStatus: ReturnType<typeof vi.fn>;
+  deleteTask: ReturnType<typeof vi.fn>;
+  workspaceActions: {
+    openKanban: ReturnType<typeof vi.fn>;
+    openTaskFile: ReturnType<typeof vi.fn>;
+    openTaskSession: ReturnType<typeof vi.fn>;
+    launchTaskTerminal: ReturnType<typeof vi.fn>;
+  };
+};
+
+let mockTasksContext: MockTasksContextValue;
+const mockStartDmChannel = vi.fn(async () => ({ id: 'dm:test-channel' }));
+const mockOpenGroupChat = vi.fn();
+const mockAuthenticatedFetch = vi.fn();
+const mockSetActiveNodeId = vi.fn();
+let mockNodesList: Array<{
+  id: string;
+  name: string;
+  displayName: string;
+  status: 'online' | 'offline';
+  isLocal: boolean;
+}> = [
+  { id: 'local', name: 'MacBook', displayName: 'MacBook', status: 'online', isLocal: true },
+];
+
+vi.mock('@/modules/nodes', () => ({
+  useNodes: () => ({
+    nodes: mockNodesList,
+    activeNodeId: mockTasksContext?.activeNodeId ?? 'local',
+    activeNode: mockNodesList.find((n) => n.id === (mockTasksContext?.activeNodeId ?? 'local')) ?? mockNodesList[0]!,
+    setActiveNodeId: mockSetActiveNodeId,
+    isLoading: false,
+    refreshNodes: vi.fn(),
+  }),
+}));
+
+vi.mock('@/modules/tasks/context/TasksContext', () => ({
+  useTasks: () => mockTasksContext,
+}));
+
+vi.mock('@/shared/context/SessionProtectionContext', () => ({
+  useBusySessionIdSet: () => new Set<string>(['sess-dev-1']),
+}));
+
+vi.mock('@/modules/group-chat/context/GroupChatContext', async (importOriginal) => {
+  const actual = (await importOriginal()) as Record<string, unknown>;
+  return {
+    ...actual,
+    useGroupChatOptional: () => ({
+      members: [],
+      startDmChannel: mockStartDmChannel,
+      openGroupChat: mockOpenGroupChat,
+    }),
+  };
+});
+
+vi.mock('@/modules/group-chat/PokemonAvatarPickerModal', () => ({
+  PokemonAvatarPickerModal: (props: {
+    open: boolean;
+    mode: string;
+    currentProjectAvatar?: string | null;
+    onSelectProjectAvatar?: (avatar: string) => void | Promise<void>;
+    onClose: () => void;
+  }) => {
+    if (!props.open) return null;
+    return (
+      <div
+        data-testid="mock-project-avatar-picker"
+        data-mode={props.mode}
+        data-current-project-avatar={props.currentProjectAvatar ?? ''}
+      >
+        <button
+          type="button"
+          data-testid="mock-picker-select-project-avatar"
+          onClick={() => void props.onSelectProjectAvatar?.('pokemon:150')}
+        >
+          选择超梦
+        </button>
+        <button type="button" onClick={props.onClose}>
+          关闭
+        </button>
+      </div>
+    );
+  },
+}));
+
+vi.mock('@/shared/api', async (importOriginal) => {
+  const actual = (await importOriginal()) as Record<string, unknown>;
+  return {
+    ...actual,
+    authenticatedFetch: (...args: unknown[]) => mockAuthenticatedFetch(...args),
+  };
+});
+
+const { default: KanbanBoard } = await import('@/modules/tasks/KanbanBoard');
+const { default: TaskFormModal } = await import('@/modules/tasks/TaskFormModal');
+
+const SAMPLE_AGENTS: TaskAgentRecord[] = [
+  {
+    id: '_friday',
+    nodeId: 'local',
+    name: '星期五',
+    role: 'PM',
+    provider: 'agy',
+    sessionId: 'sess-friday',
+    avatarPokemonId: 493,
+    workspaceDir: '/Users/wangjintao/workbench/tasks/_friday',
+    launchCwd: '/Users/wangjintao/workbench',
+    status: 'active',
+    createdAt: '2026-12-05T00:00:00.000Z',
+    updatedAt: '2026-12-05T00:00:00.000Z',
+    alive: true,
+    busy: false,
+  },
+  {
+    id: 'agent-dev',
+    nodeId: 'local',
+    name: '小火龙前端',
+    role: '前端开发',
+    provider: 'claude',
+    sessionId: 'sess-dev-1',
+    avatarPokemonId: 4,
+    workspaceDir: '/Users/wangjintao/workbench/agents/agent-dev',
+    launchCwd: '/Users/wangjintao/workbench',
+    status: 'active',
+    createdAt: '2026-12-05T00:00:00.000Z',
+    updatedAt: '2026-12-05T00:00:00.000Z',
+    alive: true,
+    busy: true,
+  },
+  {
+    id: 'agent-qa',
+    nodeId: 'local',
+    name: '杰尼龟验收',
+    role: '测试验收',
+    provider: 'codex',
+    sessionId: 'sess-qa-1',
+    avatarPokemonId: 7,
+    workspaceDir: '/Users/wangjintao/workbench/agents/agent-qa',
+    launchCwd: '/Users/wangjintao/workbench',
+    status: 'active',
+    createdAt: '2026-12-05T00:00:00.000Z',
+    updatedAt: '2026-12-05T00:00:00.000Z',
+    alive: true,
+    busy: false,
+  },
+  {
+    id: 'agent-new',
+    nodeId: 'local',
+    name: '妙蛙种子新兵',
+    role: '待启动成员',
+    provider: 'agy',
+    sessionId: null,
+    avatarPokemonId: 1,
+    workspaceDir: '/Users/wangjintao/workbench/agents/agent-new',
+    launchCwd: '/Users/wangjintao/workbench',
+    status: 'active',
+    createdAt: '2026-12-05T00:00:00.000Z',
+    updatedAt: '2026-12-05T00:00:00.000Z',
+    alive: false,
+    busy: false,
+  },
+];
+
+function makeMember(
+  projectId: string,
+  agent: TaskAgentRecord,
+  memberRole: string,
+): TaskProjectMemberRecord {
+  return {
+    projectNodeId: 'local',
+    projectId,
+    agentId: agent.id,
+    agentNodeId: agent.nodeId,
+    memberRole,
+    joinedAt: '2026-12-05T00:00:00.000Z',
+    unboundAt: null,
+    agent: {
+      id: agent.id,
+      nodeId: agent.nodeId,
+      name: agent.name,
+      role: agent.role,
+      provider: agent.provider,
+      sessionId: agent.sessionId,
+      avatarPokemonId: agent.avatarPokemonId,
+      workspaceDir: agent.workspaceDir,
+      launchCwd: agent.launchCwd,
+      status: agent.status,
+      alive: agent.alive,
+      busy: agent.busy,
+    },
+  };
+}
+
+function makeBoardTask(
+  overrides: Partial<ExtendedWorkbenchTask> & Pick<ExtendedWorkbenchTask, 'id' | 'title' | 'status'>,
+): WorkbenchTask {
+  const full: ExtendedWorkbenchTask = {
+    id: overrides.id,
+    title: overrides.title,
+    parentId: overrides.parentId,
+    status: overrides.status,
+    priority: overrides.priority ?? 'medium',
+    description: overrides.description,
+    assigneeAgentId: overrides.assigneeAgentId ?? null,
+    members: overrides.members,
+    repos: overrides.repos ?? ['claudecodeui'],
+    sessions: overrides.sessions ?? [],
+    createdAt: '2026-12-05T00:00:00.000Z',
+    updatedAt: '2026-12-05T00:00:00.000Z',
+    checklist: overrides.checklist ?? { done: 0, total: 0 },
+    artifacts: overrides.artifacts,
+    taskDir: `/Users/wangjintao/workbench/tasks/${overrides.id}`,
+    readmePath: `/Users/wangjintao/workbench/tasks/${overrides.id}/README.md`,
+    files: [],
+  };
+  return full as unknown as WorkbenchTask;
+}
+
+function selectFridayOption(testId: string, optionValue: string) {
+  fireEvent.click(screen.getByTestId(testId));
+  fireEvent.click(screen.getByTestId(`${testId}-option-${optionValue}`));
+}
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'Content-Type': 'application/json' },
+  });
+}
+
+function createContext(tasks: WorkbenchTask[]): MockTasksContextValue {
+  return {
+    tasks,
+    activeNodeId: 'local',
+    availableRepos: [{ name: 'claudecodeui', path: '/Users/wangjintao/workbench/claudecodeui', projectId: 'p1' }],
+    workbenchRoot: '/Users/wangjintao/workbench',
+    selectedTaskId: null,
+    setSelectedTaskId: vi.fn(),
+    activeRepoDrawer: null,
+    toggleRepoDrawer: vi.fn(),
+    toggleRepoByName: vi.fn(),
+    repoGitSummaries: {},
+    isLoading: false,
+    isLoadingArchived: false,
+    includeArchived: false,
+    error: null,
+    refreshTasks: vi.fn(async () => undefined),
+    loadArchivedTasks: vi.fn(async () => undefined),
+    createTask: vi.fn(async (input) => makeBoardTask({ id: 'created-task', title: input.title, status: input.status ?? 'todo' })),
+    updateTask: vi.fn(async () => tasks[0]),
+    updateTaskStatus: vi.fn(async () => tasks[0]),
+    deleteTask: vi.fn(async () => undefined),
+    workspaceActions: {
+      openKanban: vi.fn(),
+      openTaskFile: vi.fn(),
+      openTaskSession: vi.fn(),
+      launchTaskTerminal: vi.fn(),
+    },
+  };
+}
+
+beforeEach(() => {
+  capturedDndProps = {};
+  mockStartDmChannel.mockReset();
+  mockStartDmChannel.mockResolvedValue({ id: 'dm:test-channel' });
+  mockOpenGroupChat.mockReset();
+  mockAuthenticatedFetch.mockReset();
+  mockSetActiveNodeId.mockReset();
+  mockNodesList = [
+    { id: 'local', name: 'MacBook', displayName: 'MacBook', status: 'online', isLocal: true },
+  ];
+  mockAuthenticatedFetch.mockImplementation(async (url: string, init?: RequestInit) => {
+    const method = (init?.method ?? 'GET').toUpperCase();
+    if (url.startsWith('/api/agents')) {
+      return jsonResponse({ agents: SAMPLE_AGENTS });
+    }
+    if (url.includes('/members') && method === 'GET') {
+      return jsonResponse({
+        members: [
+          makeMember('proj-alpha', SAMPLE_AGENTS[0], 'pm'),
+          makeMember('proj-alpha', SAMPLE_AGENTS[1], 'dev'),
+          makeMember('proj-alpha', SAMPLE_AGENTS[3], 'member'),
+        ],
+      });
+    }
+    if (url.includes('/members') && method === 'POST') {
+      const parsed = JSON.parse(String(init?.body ?? '{}')) as { agentId: string; memberRole?: string };
+      const agent = SAMPLE_AGENTS.find((a) => a.id === parsed.agentId) ?? SAMPLE_AGENTS[2];
+      return jsonResponse({ member: makeMember('proj-alpha', agent, parsed.memberRole ?? 'member') }, 201);
+    }
+    if (url.includes('/members/') && method === 'DELETE') {
+      return jsonResponse({ removed: true, agentId: 'agent-dev' });
+    }
+    if (url.endsWith('/close') && method === 'POST') {
+      const parsed = JSON.parse(String(init?.body ?? '{}')) as { mode: 'summarize_and_archive' | 'archive_only' };
+      return jsonResponse({
+        task: makeBoardTask({ id: 'proj-alpha', title: 'Alpha 项目', status: 'archived' }),
+        mode: parsed.mode,
+        unboundMembers: [],
+        notifyMembers: [],
+      });
+    }
+    return jsonResponse({});
+  });
+});
+
+afterEach(() => {
+  cleanup();
+});
+
+test('KanbanBoard renders 4 columns (todo/in_progress/in_review/done), supports drag-and-drop status move, and filters by project and member', async () => {
+  const projTodo = makeBoardTask({
+    id: 'proj-todo',
+    title: '待规划需求',
+    status: 'todo',
+    members: [makeMember('proj-todo', SAMPLE_AGENTS[2], 'member')],
+  });
+  const projAlpha = makeBoardTask({
+    id: 'proj-alpha',
+    title: 'Alpha 项目',
+    status: 'in_progress',
+    members: [
+      makeMember('proj-alpha', SAMPLE_AGENTS[0], 'pm'),
+      makeMember('proj-alpha', SAMPLE_AGENTS[1], 'dev'),
+    ],
+  });
+  const subReview = makeBoardTask({
+    id: 'sub-review',
+    title: '看板联调验收',
+    status: 'in_review',
+    parentId: 'proj-alpha',
+    assigneeAgentId: 'agent-qa',
+  });
+  const subDone = makeBoardTask({
+    id: 'sub-done',
+    title: '安装 dnd-kit',
+    status: 'done',
+    parentId: 'proj-alpha',
+    assigneeAgentId: 'agent-dev',
+  });
+  mockTasksContext = createContext([projTodo, projAlpha, subReview, subDone]);
+
+  render(<KanbanBoard />);
+
+  // 1. All 4 columns render simultaneously.
+  assert.ok(document.querySelector('[data-kanban-column="todo"]'));
+  assert.ok(document.querySelector('[data-kanban-column="in_progress"]'));
+  assert.ok(document.querySelector('[data-kanban-column="in_review"]'));
+  assert.ok(document.querySelector('[data-kanban-column="done"]'));
+
+  // 2. Project card displays compact horizontal avatar-only member row (PM highlighted with gold ring, no text name) + subtask progress counter (1/2).
+  const membersRow = screen.getByTestId('kanban-members-proj-alpha');
+  assert.ok(membersRow.className.includes('flex-wrap'));
+  assert.ok(membersRow.className.includes('gap-1.5'));
+  const pmBadge = screen.getByTestId('kanban-member-badge-proj-alpha-_friday');
+  assert.ok(pmBadge.className.includes('ring-amber-500/70'));
+  assert.equal(pmBadge.getAttribute('title'), '星期五 (PM) · 点击打开终端');
+  assert.equal(pmBadge.textContent?.trim(), '');
+  assert.equal(screen.getByTestId('kanban-subtask-progress-proj-alpha').textContent, '1/2');
+
+  // 2b. Cards with >8 members render 8 avatars + compact "+N" overflow pixel badge.
+  const manyMembers = Array.from({ length: 10 }, (_, idx) =>
+    makeMember(
+      'proj-todo',
+      {
+        ...SAMPLE_AGENTS[2],
+        id: `agent-many-${idx}`,
+        name: `成员${idx}`,
+        sessionId: `sess-many-${idx}`,
+      },
+      idx === 0 ? 'pm' : 'member',
+    ),
+  );
+  cleanup();
+  mockTasksContext = createContext([
+    makeBoardTask({ id: 'proj-todo', title: '大项目', status: 'todo', members: manyMembers }),
+    projAlpha,
+    subReview,
+    subDone,
+  ]);
+  render(<KanbanBoard />);
+  assert.equal(screen.getByTestId('kanban-member-overflow-proj-todo').textContent, '+2');
+  assert.equal(screen.queryByTestId('kanban-member-badge-proj-todo-agent-many-8'), null);
+
+  // 3. Cross-column drag end invokes updateTaskStatus with target column status.
+  assert.ok(capturedDndProps.onDragEnd);
+  capturedDndProps.onDragEnd({
+    active: { id: 'proj-todo' },
+    over: { id: 'in_review', data: { current: { columnStatus: 'in_review' } } },
+  });
+  await waitFor(() => {
+    assert.deepEqual(mockTasksContext.updateTaskStatus.mock.calls[0], ['proj-todo', 'in_review']);
+  });
+
+  // 4. Filtering by member via FridaySelect narrows project cards to projects with matching members or subtask assignees.
+  selectFridayOption('kanban-member-filter', 'agent-qa');
+  assert.ok(document.querySelector('[data-kanban-card="proj-alpha"]'));
+  assert.equal(document.querySelector('[data-kanban-card="proj-todo"]'), null);
+
+  selectFridayOption('kanban-member-filter', 'all');
+  assert.ok(document.querySelector('[data-kanban-card="proj-todo"]'));
+});
+
+test('TaskDetailDrawer uses FridaySelect everywhere, normalizes 添加成员 copy, manages members/subtasks/repos/docs, and supports close & 2-step delete', async () => {
+  const projAlpha = makeBoardTask({
+    id: 'proj-alpha',
+    title: 'Alpha 项目',
+    status: 'in_progress',
+    description: '初始项目说明',
+    sessions: [
+      { provider: 'claude', id: 'sess-dev-1', label: '旧会话芯片不应重复出现' },
+    ],
+    members: [
+      makeMember('proj-alpha', SAMPLE_AGENTS[0], 'pm'),
+      makeMember('proj-alpha', SAMPLE_AGENTS[1], 'dev'),
+      makeMember('proj-alpha', SAMPLE_AGENTS[3], 'member'),
+    ],
+  });
+  const subOne = makeBoardTask({
+    id: 'sub-1',
+    title: '写前端单测',
+    status: 'todo',
+    parentId: 'proj-alpha',
+    assigneeAgentId: 'agent-dev',
+  });
+  const subOrphan = makeBoardTask({
+    id: 'sub-orphan',
+    title: '待分配子任务',
+    status: 'todo',
+    parentId: 'proj-alpha',
+    assigneeAgentId: null,
+    sessions: [],
+  });
+  mockTasksContext = createContext([projAlpha, subOne, subOrphan]);
+
+  render(<KanbanBoard />);
+
+  // 0. Legacy duplicate session pills row is NOT rendered; clicking member badge with sessionId opens terminal without opening drawer.
+  assert.equal(screen.queryByTestId('kanban-session-pill-sess-dev-1'), null);
+  const devCardBadge = screen.getByTestId('kanban-member-badge-proj-alpha-agent-dev');
+  fireEvent.click(devCardBadge);
+  assert.equal(screen.queryByTestId('task-detail-drawer'), null);
+  assert.equal(mockTasksContext.workspaceActions.openTaskSession.mock.calls.length, 1);
+  assert.deepEqual(mockTasksContext.workspaceActions.openTaskSession.mock.calls[0], [
+    { provider: 'claude', id: 'sess-dev-1', label: '小火龙前端' },
+    'claudecodeui',
+    'proj-alpha',
+    'local',
+  ]);
+
+  // Clicking member avatar WITHOUT sessionId does NOT launch terminal and does NOT bubble to open drawer.
+  const newMemberBadge = screen.getByTestId('kanban-member-badge-proj-alpha-agent-new');
+  assert.equal(newMemberBadge.getAttribute('title'), '妙蛙种子新兵');
+  fireEvent.click(newMemberBadge);
+  assert.equal(screen.queryByTestId('task-detail-drawer'), null);
+  assert.equal(mockTasksContext.workspaceActions.openTaskSession.mock.calls.length, 1);
+  assert.equal(mockTasksContext.workspaceActions.launchTaskTerminal.mock.calls.length, 0);
+
+  // Clicking the project card itself opens the right-side TaskDetailDrawer.
+  const card = document.querySelector('[data-kanban-card="proj-alpha"]') as HTMLElement;
+  fireEvent.click(card);
+
+  const drawer = await screen.findByTestId('task-detail-drawer');
+  assert.ok(drawer.className.includes('w-[460px]'));
+  assert.ok(drawer.className.includes('rounded-none'));
+
+  // Zero native <select> elements and zero legacy "拉人进组" copy remain inside TaskDetailDrawer.
+  assert.equal(drawer.querySelectorAll('select').length, 0);
+  assert.equal(drawer.textContent?.includes('拉人进组'), false);
+  assert.equal(screen.getByTestId('drawer-add-member-toggle').textContent, '添加成员');
+
+  // 4-state status dropdown + priority dropdown in drawer header use FridaySelect.
+  selectFridayOption('drawer-status-select', 'in_review');
+  assert.deepEqual(mockTasksContext.updateTaskStatus.mock.calls[0], ['proj-alpha', 'in_review']);
+
+  selectFridayOption('drawer-priority-select', 'high');
+  assert.deepEqual(mockTasksContext.updateTask.mock.calls[0], ['proj-alpha', { priority: 'high' }]);
+
+  // Wait for members & agents load, verify PM + real role badges on bound members (PM shows both PM + agent.role; non-PM shows agent.role),
+  // then test one-click "添加成员" (auto-opened FridaySelect, NO role dropdown, NO confirm button).
+  await waitFor(() => {
+    assert.ok(screen.getByTestId('drawer-member-row-agent-dev'));
+  });
+  assert.equal(screen.getByTestId('drawer-member-pm-badge-_friday').textContent, 'PM');
+  assert.equal(screen.getByTestId('drawer-member-role-badge-_friday').textContent, SAMPLE_AGENTS[0]!.role);
+  assert.equal(Boolean(screen.queryByTestId('drawer-member-pm-badge-agent-dev')), false);
+  assert.equal(screen.getByTestId('drawer-member-role-badge-agent-dev').textContent, SAMPLE_AGENTS[1]!.role);
+
+  fireEvent.click(screen.getByTestId('drawer-add-member-toggle'));
+  const addMemberForm = await screen.findByTestId('drawer-add-member-form');
+  assert.equal(addMemberForm.querySelectorAll('select').length, 0);
+  assert.ok(screen.getByTestId('drawer-add-member-agent-select'));
+  assert.equal(Boolean(screen.queryByTestId('drawer-add-member-role-select')), false);
+  assert.equal(Boolean(within(addMemberForm).queryByRole('button', { name: '确认' })), false);
+
+  // Menu auto-opens via defaultOpen: clicking an option immediately binds the member and closes the picker.
+  const autoOpenedMenu = screen.getByTestId('drawer-add-member-agent-select-menu');
+  const qaOption = within(autoOpenedMenu).getByTestId('drawer-add-member-agent-select-option-agent-qa');
+  assert.ok(qaOption.querySelector('[data-option-icon="true"] [data-avatar-kind="pokemon"]'));
+  fireEvent.click(qaOption);
+
+  await waitFor(() => {
+    const postCall = mockAuthenticatedFetch.mock.calls.find(
+      ([url, init]) => String(url).includes('/api/tasks/proj-alpha/members') && (init as RequestInit)?.method === 'POST',
+    );
+    assert.ok(postCall);
+    const body = JSON.parse(String((postCall[1] as RequestInit).body));
+    assert.equal(body.agentId, 'agent-qa');
+    assert.equal(body.memberRole, 'member');
+    assert.equal(Boolean(screen.queryByTestId('drawer-add-member-form')), false);
+  });
+
+  // Member terminal & DM quick buttons inside drawer.
+  const drawerOpenDevBtn = within(drawer).getByRole('button', { name: '打开「小火龙前端」终端' });
+  fireEvent.click(drawerOpenDevBtn);
+  assert.equal(mockTasksContext.workspaceActions.openTaskSession.mock.calls.length, 2);
+
+  // Member WITHOUT sessionId has terminal button disabled with guidance tooltip and never calls launchTaskTerminal.
+  const drawerDisabledNewBtn = within(drawer).getByRole('button', { name: '打开「妙蛙种子新兵」终端' }) as HTMLButtonElement;
+  assert.equal(drawerDisabledNewBtn.disabled, true);
+  assert.equal(drawerDisabledNewBtn.getAttribute('title'), '请先在左侧团队面板启动该人员终端');
+
+  // Drawer subtasks: sub-1 (assignee has sessionId) shows open terminal button; sub-orphan has no terminal button.
+  fireEvent.click(within(drawer).getByRole('button', { name: '打开子任务「写前端单测」终端' }));
+  assert.equal(mockTasksContext.workspaceActions.openTaskSession.mock.calls.length, 3);
+  assert.equal(within(drawer).queryByRole('button', { name: '打开子任务「待分配子任务」终端' }), null);
+  assert.equal(within(drawer).queryByRole('button', { name: '启动子任务「待分配子任务」终端' }), null);
+  assert.equal(mockTasksContext.workspaceActions.launchTaskTerminal.mock.calls.length, 0);
+
+  fireEvent.click(screen.getByRole('button', { name: '单聊「小火龙前端」' }));
+  await waitFor(() => {
+    assert.equal(mockStartDmChannel.mock.calls.length, 1);
+    assert.equal(mockOpenGroupChat.mock.calls.length, 1);
+  });
+
+  // Unbind member calls DELETE /api/tasks/proj-alpha/members/agent-dev.
+  fireEvent.click(screen.getByRole('button', { name: '解绑「小火龙前端」' }));
+  await waitFor(() => {
+    const deleteCall = mockAuthenticatedFetch.mock.calls.find(
+      ([url, init]) => String(url).includes('/api/tasks/proj-alpha/members/agent-dev') && (init as RequestInit)?.method === 'DELETE',
+    );
+    assert.ok(deleteCall);
+  });
+
+  // Inline description edit saves updated text via updateTask.
+  const descSection = screen.getByTestId('drawer-description-section');
+  fireEvent.click(within(descSection).getByRole('button', { name: '编辑' }));
+  fireEvent.change(screen.getByLabelText('编辑任务描述'), { target: { value: '更新后的验收标准' } });
+  fireEvent.click(within(descSection).getByRole('button', { name: '保存描述' }));
+  await waitFor(() => {
+    assert.deepEqual(mockTasksContext.updateTask.mock.calls.at(-1), ['proj-alpha', { description: '更新后的验收标准' }]);
+  });
+
+  // Subtask status & assignee dropdowns use FridaySelect.
+  selectFridayOption('drawer-subtask-status-sub-1', 'in_progress');
+  assert.deepEqual(mockTasksContext.updateTaskStatus.mock.calls.at(-1), ['sub-1', 'in_progress']);
+
+  selectFridayOption('drawer-subtask-assignee-sub-1', 'agent-qa');
+  assert.deepEqual(mockTasksContext.updateTask.mock.calls.at(-1), ['sub-1', { assigneeAgentId: 'agent-qa' }]);
+
+  // Inline "+ 添加子任务" creates a new subtask under proj-alpha.
+  fireEvent.change(screen.getByLabelText('新子任务标题'), { target: { value: '补齐抽屉文档入口' } });
+  fireEvent.submit(screen.getByTestId('drawer-add-subtask-form'));
+  await waitFor(() => {
+    assert.deepEqual(mockTasksContext.createTask.mock.calls[0], [
+      {
+        title: '补齐抽屉文档入口',
+        parentId: 'proj-alpha',
+        status: 'todo',
+        repos: ['claudecodeui'],
+        assigneeAgentId: null,
+      },
+    ]);
+  });
+
+  // Linked repos manager toggles repo bindings via updateTask.
+  fireEvent.click(screen.getByTestId('drawer-edit-repos-toggle'));
+  fireEvent.click(screen.getByTestId('drawer-repo-option-claudecodeui'));
+  await waitFor(() => {
+    assert.deepEqual(mockTasksContext.updateTask.mock.calls.at(-1), ['proj-alpha', { repos: [] }]);
+  });
+
+  // Project docs quick buttons open AGENTS.md and SUMMARY.md.
+  fireEvent.click(within(drawer).getByRole('button', { name: 'AGENTS.md' }));
+  fireEvent.click(within(drawer).getByRole('button', { name: 'SUMMARY.md' }));
+  assert.deepEqual(mockTasksContext.workspaceActions.openTaskFile.mock.calls, [
+    ['/Users/wangjintao/workbench/tasks/proj-alpha/AGENTS.md'],
+    ['/Users/wangjintao/workbench/tasks/proj-alpha/SUMMARY.md'],
+  ]);
+
+  // Bottom "删除项目" opens 2-step confirmation; cancel dismisses without deleting.
+  fireEvent.click(screen.getByTestId('drawer-delete-task-btn'));
+  assert.ok(screen.getByTestId('drawer-delete-confirm'));
+  fireEvent.click(screen.getByTestId('drawer-delete-cancel'));
+  assert.equal(screen.queryByTestId('drawer-delete-confirm'), null);
+  assert.equal(mockTasksContext.deleteTask.mock.calls.length, 0);
+
+  // Bottom "结项归档" triggers POST /api/tasks/proj-alpha/close with summarize_and_archive.
+  fireEvent.click(screen.getByTestId('drawer-close-project-btn'));
+  fireEvent.click(screen.getByTestId('drawer-close-summarize'));
+  await waitFor(() => {
+    const closeCall = mockAuthenticatedFetch.mock.calls.find(
+      ([url, init]) => String(url).includes('/api/tasks/proj-alpha/close') && (init as RequestInit)?.method === 'POST',
+    );
+    assert.ok(closeCall);
+    assert.deepEqual(JSON.parse(String((closeCall[1] as RequestInit).body)), {
+      mode: 'summarize_and_archive',
+    });
+  });
+});
+
+test('TaskDetailDrawer confirms project deletion via useTasks().deleteTask and closes drawer', async () => {
+  const projAlpha = makeBoardTask({
+    id: 'proj-del',
+    title: '待删项目',
+    status: 'todo',
+  });
+  mockTasksContext = createContext([projAlpha]);
+
+  render(<KanbanBoard />);
+
+  fireEvent.click(document.querySelector('[data-kanban-card="proj-del"]') as HTMLElement);
+  const drawer = await screen.findByTestId('task-detail-drawer');
+  fireEvent.click(within(drawer).getByTestId('drawer-delete-task-btn'));
+  fireEvent.click(screen.getByTestId('drawer-delete-confirm-btn'));
+
+  await waitFor(() => {
+    assert.deepEqual(mockTasksContext.deleteTask.mock.calls, [['proj-del']]);
+    assert.equal(Boolean(screen.queryByTestId('task-detail-drawer')), false);
+  });
+});
+
+test('TaskFormModal pre-selects Friday as PM, supports 4 initial statuses and initial member selection, and binds members on creation', async () => {
+  const onClose = vi.fn();
+  const onMembersBound = vi.fn();
+  const onSubmit = vi.fn(async (values) =>
+    makeBoardTask({ id: 'new-friday-proj', title: values.title, status: values.status }),
+  );
+
+  render(
+    <TaskFormModal
+      defaultStatus="todo"
+      availableRepos={[{ name: 'claudecodeui', path: '/Users/wangjintao/workbench/claudecodeui', projectId: 'p1' }]}
+      availableAgents={SAMPLE_AGENTS}
+      onMembersBound={onMembersBound}
+      onClose={onClose}
+      onSubmit={onSubmit}
+    />,
+  );
+
+  // PM defaults to Friday (_friday) via FridaySelect.
+  const pmSelect = screen.getByTestId('task-form-pm-select');
+  assert.equal(pmSelect.getAttribute('data-value'), '_friday');
+
+  // Fill title, switch initial status to in_review via FridaySelect, select an initial member, and submit.
+  fireEvent.change(screen.getByPlaceholderText('项目名称'), { target: { value: 'FRIDAY 2.0 看板升级' } });
+  selectFridayOption('task-form-status-select', 'in_review');
+  fireEvent.click(screen.getByTestId('task-form-member-chip-agent-dev'));
+  fireEvent.click(screen.getByRole('button', { name: '创建项目' }));
+
+  await waitFor(() => {
+    assert.equal(onSubmit.mock.calls.length, 1);
+    assert.equal(onSubmit.mock.calls[0][0].title, 'FRIDAY 2.0 看板升级');
+    assert.equal(onSubmit.mock.calls[0][0].status, 'in_review');
+  });
+
+  await waitFor(() => {
+    const memberPosts = mockAuthenticatedFetch.mock.calls
+      .filter(([url, init]) => String(url).includes('/api/tasks/new-friday-proj/members') && (init as RequestInit)?.method === 'POST')
+      .map(([, init]) => JSON.parse(String((init as RequestInit).body)) as { agentId: string; memberRole: string });
+    assert.deepEqual(memberPosts, [
+      { agentId: '_friday', agentNodeId: 'local', memberRole: 'pm' },
+      { agentId: 'agent-dev', agentNodeId: 'local', memberRole: 'member' },
+    ]);
+    assert.equal(onMembersBound.mock.calls.length, 1);
+    assert.equal(onClose.mock.calls.length, 1);
+  });
+});
+
+test('KanbanBoard shows xs ProjectAvatar only on top-level projects with avatar, and TaskDetailDrawer updates project avatar via PATCH /api/tasks/:id', async () => {
+  const projectWithAvatar = {
+    ...(makeBoardTask({
+      id: 'proj-avatar',
+      title: '头像联调项目',
+      status: 'in_progress',
+      members: [makeMember('proj-avatar', SAMPLE_AGENTS[1]!, 'dev')],
+    }) as unknown as Record<string, unknown>),
+    avatar: 'ball:master',
+  } as unknown as WorkbenchTask;
+
+  const projectWithoutAvatar = makeBoardTask({
+    id: 'proj-plain',
+    title: '普通项目',
+    status: 'todo',
+  });
+
+  const childSubtask = {
+    ...(makeBoardTask({
+      id: 'sub-child',
+      parentId: 'proj-avatar',
+      title: '子任务不展示项目头像',
+      status: 'todo',
+    }) as unknown as Record<string, unknown>),
+    avatar: 'pokemon:25',
+  } as unknown as WorkbenchTask;
+
+  mockTasksContext = createContext([projectWithAvatar, projectWithoutAvatar, childSubtask]);
+  mockTasksContext.activeNodeId = 'node-win';
+
+  mockAuthenticatedFetch.mockImplementation(async (url: string, init?: RequestInit) => {
+    const method = (init?.method ?? 'GET').toUpperCase();
+    if (url === '/api/agents?scope=all' && method === 'GET') {
+      return new Response(JSON.stringify({ agents: SAMPLE_AGENTS }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    if (url === '/api/nodes/node-win/proxy/api/tasks/proj-avatar/members' && method === 'GET') {
+      return new Response(JSON.stringify({ members: [] }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    if (url === '/api/nodes/node-win/proxy/api/tasks/proj-avatar' && method === 'PATCH') {
+      return new Response(JSON.stringify({ task: { id: 'proj-avatar', avatar: 'pokemon:150' } }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    return new Response(JSON.stringify({}), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  });
+
+  render(<KanbanBoard />);
+
+  // Top-level project with explicit avatar renders xs ProjectAvatar on card.
+  const cardAvatarWrap = screen.getByTestId('kanban-project-avatar-proj-avatar');
+  const cardAvatar = cardAvatarWrap.querySelector('[data-project-avatar]');
+  assert.equal(cardAvatar?.getAttribute('data-project-avatar'), 'ball:master');
+
+  // Top-level project without avatar and subtasks do NOT render ProjectAvatar on card.
+  assert.equal(screen.queryByTestId('kanban-project-avatar-proj-plain'), null);
+  assert.equal(screen.queryByTestId('kanban-project-avatar-sub-child'), null);
+
+  // Open top-level project drawer -> click ProjectAvatar -> pick "pokemon:150" -> PATCH & refresh.
+  fireEvent.click(document.querySelector('[data-kanban-card="proj-avatar"]') as HTMLElement);
+  const drawer = screen.getByTestId('task-detail-drawer');
+  const changeAvatarBtn = within(drawer).getByTestId('task-detail-change-avatar');
+  assert.equal(changeAvatarBtn.getAttribute('title'), '点击更换项目/项目群头像');
+
+  fireEvent.click(changeAvatarBtn);
+  const picker = screen.getByTestId('mock-project-avatar-picker');
+  assert.equal(picker.getAttribute('data-mode'), 'project');
+  assert.equal(picker.getAttribute('data-current-project-avatar'), 'ball:master');
+
+  fireEvent.click(screen.getByTestId('mock-picker-select-project-avatar'));
+
+  await waitFor(() => {
+    const patchCall = mockAuthenticatedFetch.mock.calls.find(
+      ([url, init]) =>
+        url === '/api/nodes/node-win/proxy/api/tasks/proj-avatar'
+        && (init as RequestInit)?.method === 'PATCH',
+    );
+    assert.ok(patchCall);
+    assert.deepEqual(JSON.parse(String((patchCall[1] as RequestInit).body)), {
+      avatar: 'pokemon:150',
+    });
+    assert.equal(Boolean(screen.queryByTestId('mock-project-avatar-picker')), false);
+    assert.equal(mockTasksContext.refreshTasks.mock.calls.length, 1);
+  });
+
+  const updatedPokemonAvatar = changeAvatarBtn.querySelector('[data-pokemon-id]');
+  assert.equal(updatedPokemonAvatar?.getAttribute('data-pokemon-id'), '150');
+
+  // Navigating to a subtask hides the project avatar picker button.
+  fireEvent.click(within(drawer).getByText('子任务不展示项目头像'));
+  await waitFor(() => {
+    assert.equal(Boolean(screen.queryByTestId('task-detail-change-avatar')), false);
+  });
+});
+
+test('KanbanBoard member filter and TaskDetailDrawer add-member / assignee FridaySelect group members by node (MAC before WIN) with role badges', async () => {
+  const multiNodeAgents: TaskAgentRecord[] = [
+    {
+      id: 'agent-win-algo',
+      nodeId: 'node-win',
+      nodeName: 'Win工作机',
+      name: '训练专家',
+      role: '算法全栈',
+      provider: 'codex',
+      sessionId: 'sess-win-1',
+      avatarPokemonId: 149,
+      workspaceDir: 'D:\\workbench\\agents\\win-algo',
+      launchCwd: 'D:\\workbench\\agents\\win-algo',
+      status: 'active',
+      createdAt: '2026-12-01T00:00:00.000Z',
+      updatedAt: '2026-12-05T00:00:00.000Z',
+    },
+    {
+      id: 'agent-mac-qa',
+      nodeId: 'local',
+      nodeName: '王锦涛的MacBook Air',
+      name: '验收同学',
+      role: '项目验收',
+      provider: 'agy',
+      sessionId: 'sess-mac-qa',
+      avatarPokemonId: 133,
+      workspaceDir: '/Users/wangjintao/workbench/agents/mac-qa',
+      launchCwd: '/Users/wangjintao/workbench/agents/mac-qa',
+      status: 'active',
+      createdAt: '2026-12-01T00:00:00.000Z',
+      updatedAt: '2026-12-05T00:00:00.000Z',
+    },
+    {
+      id: 'agent-mac-fe',
+      nodeId: 'local',
+      nodeName: '王锦涛的MacBook Air',
+      name: '前端同学',
+      role: '工程全栈',
+      provider: 'agy',
+      sessionId: 'sess-mac-fe',
+      avatarPokemonId: 658,
+      workspaceDir: '/Users/wangjintao/workbench/agents/mac-fe',
+      launchCwd: '/Users/wangjintao/workbench/agents/mac-fe',
+      status: 'active',
+      createdAt: '2026-12-01T00:00:00.000Z',
+      updatedAt: '2026-12-05T00:00:00.000Z',
+    },
+  ];
+
+  const proj = makeBoardTask({
+    id: 'proj-group-select',
+    title: '分组选人测试项目',
+    status: 'in_progress',
+    members: [],
+  });
+  mockTasksContext = createContext([proj]);
+  mockAuthenticatedFetch.mockImplementation(async (url: string, init?: RequestInit) => {
+    const method = (init?.method ?? 'GET').toUpperCase();
+    if (url === '/api/agents?scope=all' && method === 'GET') {
+      return new Response(JSON.stringify({ agents: multiNodeAgents }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    if (url === '/api/tasks/proj-group-select/members' && method === 'GET') {
+      return new Response(JSON.stringify({ members: [] }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    return new Response(JSON.stringify({}), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  });
+
+  render(<KanbanBoard />);
+
+  // Wait for /api/agents?scope=all hydration, then open KanbanBoard member filter dropdown.
+  await waitFor(() => {
+    assert.ok(
+      mockAuthenticatedFetch.mock.calls.some(([url]) => url === '/api/agents?scope=all'),
+    );
+  });
+
+  const memberFilter = screen.getByTestId('kanban-member-filter');
+  fireEvent.click(memberFilter);
+  const filterMenu = screen.getByTestId('kanban-member-filter-menu');
+  const filterGroups = Array.from(filterMenu.querySelectorAll('[data-select-group]')).map((el) =>
+    el.getAttribute('data-select-group'),
+  );
+  assert.deepEqual(filterGroups, ['MAC · 王锦涛的MacBook Air', 'WIN · Win工作机']);
+  const filterOptions = Array.from(filterMenu.querySelectorAll('[role="option"]')).map((el) =>
+    el.getAttribute('data-option-value'),
+  );
+  // 全部人员 first, then MAC (工程全栈 before 项目验收), then WIN (算法全栈), each with Pokémon avatar thumbnail + role badge.
+  assert.deepEqual(filterOptions, ['all', 'agent-mac-fe', 'agent-mac-qa', 'agent-win-algo']);
+  const winFilterOption = within(filterMenu).getByTestId('kanban-member-filter-option-agent-win-algo');
+  assert.equal(winFilterOption.querySelector('[data-option-badge]')?.textContent, '算法全栈');
+  assert.equal(
+    winFilterOption.querySelector('[data-option-icon="true"] [data-pokemon-id]')?.getAttribute('data-pokemon-id'),
+    '149',
+  );
+  fireEvent.keyDown(document, { key: 'Escape' });
+
+  // Open project detail drawer -> click「添加成员」-> dropdown auto-opens (defaultOpen) with MAC before WIN, Pokémon icons, and role badges.
+  fireEvent.click(document.querySelector('[data-kanban-card="proj-group-select"]') as HTMLElement);
+  const drawer = screen.getByTestId('task-detail-drawer');
+  fireEvent.click(within(drawer).getByTestId('drawer-add-member-toggle'));
+
+  await within(drawer).findByTestId('drawer-add-member-agent-select');
+  assert.equal(within(drawer).queryByTestId('drawer-add-member-role-select'), null);
+  const addMenu = screen.getByTestId('drawer-add-member-agent-select-menu');
+  const addGroups = Array.from(addMenu.querySelectorAll('[data-select-group]')).map((el) =>
+    el.getAttribute('data-select-group'),
+  );
+  assert.deepEqual(addGroups, ['MAC · 王锦涛的MacBook Air', 'WIN · Win工作机']);
+  const addOptionValues = Array.from(addMenu.querySelectorAll('[role="option"]')).map((el) =>
+    el.getAttribute('data-option-value'),
+  );
+  assert.deepEqual(addOptionValues, ['agent-mac-fe', 'agent-mac-qa', 'agent-win-algo']);
+  const macFeOption = within(addMenu).getByTestId('drawer-add-member-agent-select-option-agent-mac-fe');
+  assert.equal(macFeOption.querySelector('[data-option-badge]')?.textContent, '工程全栈');
+  assert.equal(
+    macFeOption.querySelector('[data-option-icon="true"] [data-pokemon-id]')?.getAttribute('data-pokemon-id'),
+    '658',
+  );
+  fireEvent.keyDown(document, { key: 'Escape' });
+
+  // Subtask assignee dropdown in drawer also groups by MAC -> WIN with Pokémon avatars + role badges.
+  fireEvent.click(within(drawer).getByTestId('drawer-new-subtask-assignee-select'));
+  const assigneeMenu = screen.getByTestId('drawer-new-subtask-assignee-select-menu');
+  const assigneeGroups = Array.from(assigneeMenu.querySelectorAll('[data-select-group]')).map((el) =>
+    el.getAttribute('data-select-group'),
+  );
+  assert.deepEqual(assigneeGroups, ['MAC · 王锦涛的MacBook Air', 'WIN · Win工作机']);
+  const qaAssigneeOption = within(assigneeMenu).getByTestId('drawer-new-subtask-assignee-select-option-agent-mac-qa');
+  assert.equal(qaAssigneeOption.querySelector('[data-option-badge]')?.textContent, '项目验收');
+  assert.equal(
+    qaAssigneeOption.querySelector('[data-option-icon="true"] [data-pokemon-id]')?.getAttribute('data-pokemon-id'),
+    '133',
+  );
+});
+
+test('TaskDetailDrawer crown button promotes a member to PM (auto-demoting previous PM) and toggles PM off cleanly', async () => {
+  const fridayWithCtrlRole: TaskAgentRecord = { ...SAMPLE_AGENTS[0]!, role: '总控' };
+  const pmTestAgents: TaskAgentRecord[] = [fridayWithCtrlRole, SAMPLE_AGENTS[1]!];
+  let liveMembers: TaskProjectMemberRecord[] = [
+    makeMember('proj-pm', fridayWithCtrlRole, 'pm'),
+    makeMember('proj-pm', SAMPLE_AGENTS[1]!, 'member'),
+  ];
+  const postPayloads: Array<{ agentId: string; agentNodeId?: string; memberRole?: string }> = [];
+
+  const proj = makeBoardTask({
+    id: 'proj-pm',
+    title: 'PM 切换测试项目',
+    status: 'in_progress',
+    members: liveMembers,
+  });
+  mockTasksContext = createContext([proj]);
+  mockAuthenticatedFetch.mockImplementation(async (url: string, init?: RequestInit) => {
+    const method = (init?.method ?? 'GET').toUpperCase();
+    if (url.startsWith('/api/agents') && method === 'GET') {
+      return jsonResponse({ agents: pmTestAgents });
+    }
+    if (url === '/api/tasks/proj-pm/members' && method === 'GET') {
+      return jsonResponse({ members: liveMembers });
+    }
+    if (url === '/api/tasks/proj-pm/members' && method === 'POST') {
+      const body = JSON.parse(String(init?.body ?? '{}')) as {
+        agentId: string;
+        agentNodeId?: string;
+        memberRole?: string;
+      };
+      postPayloads.push(body);
+      const agent = pmTestAgents.find((a) => a.id === body.agentId) ?? SAMPLE_AGENTS[1]!;
+      const updated = makeMember('proj-pm', agent, body.memberRole ?? 'member');
+      liveMembers = liveMembers.map((m) => (m.agentId === body.agentId ? updated : m));
+      return jsonResponse({ member: updated }, 201);
+    }
+    return jsonResponse({});
+  });
+
+  render(<KanbanBoard />);
+  fireEvent.click(document.querySelector('[data-kanban-card="proj-pm"]') as HTMLElement);
+  const drawer = await screen.findByTestId('task-detail-drawer');
+
+  // Initial state: _friday is PM (shows both PM + 总控 badges), agent-dev is regular member (only 前端开发 badge).
+  const fridayPmBtn = await within(drawer).findByTestId('drawer-toggle-pm-_friday');
+  const devPmBtn = within(drawer).getByTestId('drawer-toggle-pm-agent-dev');
+  assert.equal(fridayPmBtn.getAttribute('aria-pressed'), 'true');
+  assert.equal(fridayPmBtn.getAttribute('title'), '当前项目 PM（点击取消）');
+  assert.equal(devPmBtn.getAttribute('aria-pressed'), 'false');
+  assert.equal(devPmBtn.getAttribute('title'), '设为项目 PM');
+  assert.equal(within(drawer).getByTestId('drawer-member-pm-badge-_friday').textContent, 'PM');
+  assert.equal(within(drawer).getByTestId('drawer-member-role-badge-_friday').textContent, '总控');
+  assert.equal(Boolean(within(drawer).queryByTestId('drawer-member-pm-badge-agent-dev')), false);
+  assert.equal(within(drawer).getByTestId('drawer-member-role-badge-agent-dev').textContent, '前端开发');
+
+  // 1. Click crown on agent-dev -> promotes agent-dev to PM AND auto-demotes previous PM (_friday) to member.
+  fireEvent.click(devPmBtn);
+  await waitFor(() => {
+    assert.equal(within(drawer).getByTestId('drawer-toggle-pm-agent-dev').getAttribute('aria-pressed'), 'true');
+    assert.equal(within(drawer).getByTestId('drawer-toggle-pm-_friday').getAttribute('aria-pressed'), 'false');
+    assert.equal(within(drawer).getByTestId('drawer-member-pm-badge-agent-dev').textContent, 'PM');
+    assert.equal(within(drawer).getByTestId('drawer-member-role-badge-agent-dev').textContent, '前端开发');
+    assert.equal(Boolean(within(drawer).queryByTestId('drawer-member-pm-badge-_friday')), false);
+  });
+  assert.deepEqual(
+    postPayloads.map((p) => [p.agentId, p.memberRole]),
+    [
+      ['agent-dev', 'pm'],
+      ['_friday', 'member'],
+    ],
+  );
+  assert.ok(mockTasksContext.refreshTasks.mock.calls.length >= 1);
+
+  // 2. Click crown on agent-dev again -> demotes agent-dev back to regular member.
+  postPayloads.length = 0;
+  fireEvent.click(within(drawer).getByTestId('drawer-toggle-pm-agent-dev'));
+  await waitFor(() => {
+    assert.equal(within(drawer).getByTestId('drawer-toggle-pm-agent-dev').getAttribute('aria-pressed'), 'false');
+    assert.equal(Boolean(within(drawer).queryByTestId('drawer-member-pm-badge-agent-dev')), false);
+  });
+  assert.deepEqual(
+    postPayloads.map((p) => [p.agentId, p.memberRole]),
+    [['agent-dev', 'member']],
+  );
+});
+
+test('KanbanBoard renders compact node switcher capsule when multiple nodes exist and switches active node on click', () => {
+  const proj = makeBoardTask({ id: 'proj-node', title: '跨机项目', status: 'todo' });
+  mockTasksContext = createContext([proj]);
+
+  // Single node -> switcher stays hidden.
+  const { rerender } = render(<KanbanBoard />);
+  assert.equal(Boolean(screen.queryByTestId('kanban-node-switcher')), false);
+
+  // Multiple nodes -> renders MAC + WIN capsule; clicking WIN calls setActiveNodeId('node-win').
+  mockNodesList = [
+    { id: 'node-win', name: 'Win工作机', displayName: 'Win工作机', status: 'online', isLocal: false },
+    { id: 'local', name: 'MacBook', displayName: 'MacBook', status: 'online', isLocal: true },
+  ];
+  rerender(<KanbanBoard />);
+
+  const switcher = screen.getByTestId('kanban-node-switcher');
+  const tabs = within(switcher).getAllByRole('button');
+  assert.deepEqual(
+    tabs.map((btn) => btn.getAttribute('data-testid')),
+    ['kanban-node-tab-local', 'kanban-node-tab-node-win'],
+  );
+  assert.equal(screen.getByTestId('kanban-node-tab-local').getAttribute('aria-pressed'), 'true');
+  assert.equal(screen.getByTestId('kanban-node-tab-node-win').getAttribute('aria-pressed'), 'false');
+
+  fireEvent.click(screen.getByTestId('kanban-node-tab-node-win'));
+  assert.deepEqual(mockSetActiveNodeId.mock.calls, [['node-win']]);
+});

@@ -1,0 +1,483 @@
+import { LOCAL_NODE_ID, normalizeNodeId } from '@/shared/nodeRouting';
+import type {
+  GroupChannelParticipant,
+  GroupChannelSummary,
+  GroupMemberRecord,
+  GroupMessage,
+} from '@/shared/types';
+
+export type ParticipantLiveStatus = 'busy' | 'idle' | 'offline';
+
+export type ResolveParticipantStatusOptions = {
+  /** Current DM channel ID when scoping busy attribution to a single active DM channel. */
+  channelId?: string;
+  /** Map from `getMemberBusyKey(member)` to the single DM `channelId` where that member is currently busy. */
+  busyChannelByMember?: ReadonlyMap<string, string>;
+};
+
+const RECENT_DM_ACTIVITY_WINDOW_MS = 30 * 60 * 1_000;
+
+function normalizeParticipantNodeId(nodeId?: string | null): string {
+  const normalized = normalizeNodeId(nodeId);
+  return normalized === 'hub' ? LOCAL_NODE_ID : normalized;
+}
+
+/** Canonical member key (`nodeId:taskId:sessionId` or `nodeId:taskId`) used for per-channel busy attribution. */
+export function getMemberBusyKey(
+  member: Pick<GroupMemberRecord, 'nodeId' | 'taskId' | 'sessionId'>,
+): string {
+  const nodeId = normalizeParticipantNodeId(member.nodeId);
+  const taskId = member.taskId?.trim() || '';
+  const sessionId = member.sessionId?.trim() || '';
+  return sessionId ? `${nodeId}:${taskId}:${sessionId}` : `${nodeId}:${taskId}`;
+}
+
+function doesMemberMatchParticipant(
+  member: GroupMemberRecord,
+  participant: GroupChannelParticipant,
+): boolean {
+  if (participant.kind === 'user') return false;
+  const pTaskId = participant.taskId?.trim() || '';
+  const mTaskId = member.taskId?.trim() || '';
+  if (!pTaskId || pTaskId !== mTaskId) return false;
+  if (normalizeParticipantNodeId(participant.nodeId) !== normalizeParticipantNodeId(member.nodeId)) {
+    return false;
+  }
+  const pSessionId = participant.sessionId?.trim() || '';
+  if (pSessionId) {
+    return (member.sessionId?.trim() || '') === pSessionId;
+  }
+  return true;
+}
+
+function isLastMessageFromMember(
+  channel: GroupChannelSummary,
+  member: GroupMemberRecord,
+  messagesByChannel?: Record<string, GroupMessage[]>,
+): boolean {
+  const mNodeId = normalizeParticipantNodeId(member.nodeId);
+  const mTaskId = member.taskId?.trim() || '';
+  const mSessionId = member.sessionId?.trim() || '';
+
+  const loadedMessages = messagesByChannel?.[channel.id];
+  if (loadedMessages && loadedMessages.length > 0) {
+    const lastMsg = loadedMessages[loadedMessages.length - 1];
+    if (lastMsg.senderType === 'user' || lastMsg.senderType === 'system') {
+      return false;
+    }
+    if (
+      normalizeParticipantNodeId(lastMsg.nodeId) === mNodeId
+      && (lastMsg.taskId?.trim() || '') === mTaskId
+    ) {
+      const msgSessionId = lastMsg.sessionId?.trim() || '';
+      if (msgSessionId && mSessionId) {
+        return msgSessionId === mSessionId;
+      }
+      return true;
+    }
+    return false;
+  }
+
+  const lastSender = channel.lastSenderName?.trim() || '';
+  if (!lastSender) return false;
+  if (lastSender === '我' || lastSender === '老板' || lastSender === '用户') {
+    return false;
+  }
+
+  const isOwner = member.role === 'owner' || mTaskId === '_friday';
+  if (isOwner) {
+    if (lastSender === '星期五') return true;
+    if (lastSender.startsWith('星期五 · ') || lastSender.startsWith('星期五-')) {
+      const memberSessionLabel = member.sessionLabel?.trim();
+      if (!memberSessionLabel) return true;
+      return lastSender === `星期五 · ${memberSessionLabel}` || lastSender === `星期五-${memberSessionLabel}`;
+    }
+    return false;
+  }
+
+  const matchingParticipant = channel.participants.find((p) => doesMemberMatchParticipant(member, p));
+  const candidateNames = new Set<string>();
+  const pushName = (value?: string | null) => {
+    const trimmed = value?.trim();
+    if (trimmed) candidateNames.add(trimmed);
+  };
+  pushName(member.taskTitle);
+  pushName(member.taskId);
+  pushName(member.sessionLabel);
+  if (member.taskTitle?.trim() && member.sessionLabel?.trim()) {
+    pushName(`${member.taskTitle.trim()} · ${member.sessionLabel.trim()}`);
+    pushName(`${member.taskTitle.trim()}-${member.sessionLabel.trim()}`);
+  }
+  if (matchingParticipant) {
+    pushName(matchingParticipant.label);
+    pushName(matchingParticipant.taskTitle);
+    pushName(matchingParticipant.sessionLabel);
+  }
+  return candidateNames.has(lastSender);
+}
+
+function getChannelActivityTimestampMs(
+  channel: GroupChannelSummary,
+  messagesByChannel?: Record<string, GroupMessage[]>,
+): number {
+  let latest = Date.parse(channel.lastMessageAt || '');
+  const loaded = messagesByChannel?.[channel.id];
+  if (loaded && loaded.length > 0) {
+    const msgTs = Date.parse(loaded[loaded.length - 1].createdAt || '');
+    if (Number.isFinite(msgTs) && (!Number.isFinite(latest) || msgTs > latest)) {
+      latest = msgTs;
+    }
+  }
+  return latest;
+}
+
+function collectMemberMentionTokens(member: GroupMemberRecord): string[] {
+  const tokens = new Set<string>();
+  const push = (raw?: string | null) => {
+    const trimmed = raw?.trim();
+    if (!trimmed) return;
+    tokens.add(trimmed.toLowerCase());
+    if (trimmed.startsWith('@') && trimmed.length > 1) {
+      tokens.add(trimmed.slice(1).trim().toLowerCase());
+    }
+  };
+  push(member.memberId);
+  push(getMemberBusyKey(member));
+  push(member.taskId);
+  push(member.taskTitle);
+  push(member.sessionLabel);
+  push(member.mentionHandle);
+  if (member.taskTitle?.trim() && member.sessionLabel?.trim()) {
+    push(`${member.taskTitle.trim()}-${member.sessionLabel.trim()}`);
+    push(`${member.taskTitle.trim()} · ${member.sessionLabel.trim()}`);
+  }
+  if (member.role === 'owner' || member.taskId === '_friday') {
+    push('星期五');
+    if (member.sessionLabel?.trim()) {
+      push(`星期五-${member.sessionLabel.trim()}`);
+      push(`星期五 · ${member.sessionLabel.trim()}`);
+    }
+  }
+  return Array.from(tokens);
+}
+
+function isMessageFromMember(msg: GroupMessage, member: GroupMemberRecord): boolean {
+  if (msg.senderType === 'user' || msg.senderType === 'system') return false;
+  const mNodeId = normalizeParticipantNodeId(member.nodeId);
+  const mTaskId = member.taskId?.trim() || '';
+  if (!mTaskId) return false;
+  if (normalizeParticipantNodeId(msg.nodeId) !== mNodeId) return false;
+  if ((msg.taskId?.trim() || '') !== mTaskId) return false;
+  const mSessionId = member.sessionId?.trim() || '';
+  const msgSessionId = msg.sessionId?.trim() || '';
+  if (mSessionId && msgSessionId) {
+    return msgSessionId === mSessionId;
+  }
+  return true;
+}
+
+function doesTextMentionMember(text: string, mentionTokens: readonly string[]): boolean {
+  const lower = text.toLowerCase();
+  if (!lower.includes('@')) return false;
+  for (const token of mentionTokens) {
+    if (token && lower.includes(`@${token}`)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function doesMainGroupInvolveMemberRecently(
+  channel: GroupChannelSummary,
+  member: GroupMemberRecord,
+  messagesByChannel: Record<string, GroupMessage[]> | undefined,
+  nowMs: number,
+): boolean {
+  const isOwner = member.role === 'owner' || member.taskId === '_friday';
+  if (isOwner) return true;
+  if (isLastMessageFromMember(channel, member, messagesByChannel)) return true;
+
+  const mentionTokens = collectMemberMentionTokens(member);
+  const tokenSet = new Set(mentionTokens);
+
+  const loadedMessages = messagesByChannel?.[channel.id];
+  if (loadedMessages && loadedMessages.length > 0) {
+    for (let i = loadedMessages.length - 1; i >= 0; i -= 1) {
+      const msg = loadedMessages[i];
+      const msgTs = Date.parse(msg.createdAt || '');
+      if (Number.isFinite(msgTs) && nowMs - msgTs > RECENT_DM_ACTIVITY_WINDOW_MS) {
+        break;
+      }
+      if (isMessageFromMember(msg, member)) return true;
+      if (
+        Array.isArray(msg.mentions)
+        && msg.mentions.some((m) => {
+          const norm = m.trim().replace(/^@/, '').toLowerCase();
+          return Boolean(norm && tokenSet.has(norm));
+        })
+      ) {
+        return true;
+      }
+      if (doesTextMentionMember(msg.content || '', mentionTokens)) {
+        return true;
+      }
+    }
+  }
+
+  if (channel.lastMessagePreview && doesTextMentionMember(channel.lastMessagePreview, mentionTokens)) {
+    return true;
+  }
+
+  return false;
+}
+
+/**
+ * Attributes each globally busy (`alive && busy`) member to at most ONE recently active (<30m)
+ * channel across `group`, `project`, and `dm` so that working in a group/project chat, an active
+ * 2-agent DM, or directly in the CLI never lights up false spinners on stale 1v1 DMs:
+ * 1. Priority: among recently active (<30m) channels involving this member whose latest sender is
+ *    NOT this member (awaiting reply), pick the most recent activity timestamp.
+ * 2. Secondary: if the member just sent an interim update within the last 30m and kept working,
+ *    pick their most recently active (<30m) channel (`group`, `project`, or `dm`).
+ * 3. No stale fallback: if no channel had activity involving this member in the last 30m, return
+ *    no channel attribution so old 1v1 DMs stay calmly `idle`.
+ */
+export function resolveBusyChannelByMember(
+  channels: readonly GroupChannelSummary[],
+  members: readonly GroupMemberRecord[],
+  messagesByChannel?: Record<string, GroupMessage[]>,
+  nowMs: number = Date.now(),
+): Map<string, string> {
+  const result = new Map<string, string>();
+  if (channels.length === 0 || members.length === 0) return result;
+
+  for (const member of members) {
+    if (!member.alive || !member.busy) continue;
+    const memberKey = getMemberBusyKey(member);
+    if (result.has(memberKey)) continue;
+
+    let bestAwaitingChannel: GroupChannelSummary | null = null;
+    let bestAwaitingTs = Number.NEGATIVE_INFINITY;
+    let bestRecentChannel: GroupChannelSummary | null = null;
+    let bestRecentTs = Number.NEGATIVE_INFINITY;
+
+    for (const channel of channels) {
+      const ts = getChannelActivityTimestampMs(channel, messagesByChannel);
+      if (!Number.isFinite(ts) || nowMs - ts > RECENT_DM_ACTIVITY_WINDOW_MS) continue;
+
+      const isProject = isProjectGroupChannel(channel);
+      const isInvolved =
+        channel.kind === 'dm' || isProject
+          ? channel.participants.some((participant) => doesMemberMatchParticipant(member, participant))
+          : doesMainGroupInvolveMemberRecently(channel, member, messagesByChannel, nowMs);
+
+      if (!isInvolved) continue;
+
+      if (ts > bestRecentTs) {
+        bestRecentTs = ts;
+        bestRecentChannel = channel;
+      }
+
+      if (!isLastMessageFromMember(channel, member, messagesByChannel) && ts > bestAwaitingTs) {
+        bestAwaitingTs = ts;
+        bestAwaitingChannel = channel;
+      }
+    }
+
+    const chosen = bestAwaitingChannel ?? bestRecentChannel;
+    if (chosen) {
+      result.set(memberKey, chosen.id);
+    }
+  }
+
+  return result;
+}
+
+/**
+ * Matches a channel participant against live `members` from `/api/group/members` as a single source of truth:
+ * - Exact match on `(normalizeNodeId(nodeId), taskId, sessionId)` when `participant.sessionId` is present.
+ * - Task-level aggregation on `(normalizeNodeId(nodeId), taskId)` when `participant.sessionId` is absent.
+ * - Any matched member with `alive && busy` always reports `'busy'`, else any `alive` reports `'idle'`, else `'offline'`.
+ * - `_options` is kept optional for backward compatibility and never suppresses a genuinely busy member.
+ * - Returns `null` for `user` participants or when `members` is omitted.
+ */
+export function resolveParticipantStatus(
+  participant: GroupChannelParticipant | null | undefined,
+  members?: readonly GroupMemberRecord[],
+  _options?: ResolveParticipantStatusOptions,
+): ParticipantLiveStatus | null {
+  if (!participant || participant.kind === 'user' || !members) return null;
+  const targetTaskId = participant.taskId?.trim() || '';
+  if (!targetTaskId) return null;
+
+  const targetNodeId = normalizeParticipantNodeId(participant.nodeId);
+  const targetSessionId = participant.sessionId?.trim() || '';
+
+  let hasAlive = false;
+  for (const member of members) {
+    if (member.taskId?.trim() !== targetTaskId) continue;
+    if (normalizeParticipantNodeId(member.nodeId) !== targetNodeId) continue;
+    if (targetSessionId && (member.sessionId?.trim() || '') !== targetSessionId) continue;
+
+    const isAlive = Boolean(member.alive);
+    if (isAlive && Boolean(member.busy)) {
+      return 'busy';
+    }
+    if (isAlive) {
+      hasAlive = true;
+    }
+  }
+
+  return hasAlive ? 'idle' : 'offline';
+}
+
+export type ChannelDisplayInfo = {
+  /** Clean display title with redundant `我 ↔ ` / `星期五 ↔ ` prefixes stripped. */
+  title: string;
+  /** Subtle badge shown next to transparent agent DMs (e.g. `围观`). */
+  badge: string | null;
+  /** Visual avatar mode: Master Ball for main group, single Pokémon ONLY for User ↔ Agent, dual Pokémon for all 2-Agent DMs (including Friday ↔ Agent). */
+  avatarMode: 'group' | 'single' | 'dual' | 'user';
+  primaryAgent: GroupChannelParticipant | null;
+  secondaryAgent: GroupChannelParticipant | null;
+  /** Sole target task/session for DM header quick context tools (set for User ↔ Agent and Friday ↔ Agent; null for 2 non-Friday agents). */
+  focusAgent: GroupChannelParticipant | null;
+};
+
+function isOwnerParticipant(participant: GroupChannelParticipant): boolean {
+  return participant.kind === 'owner' || participant.taskId === '_friday';
+}
+
+function formatParticipantDisplayName(participant: GroupChannelParticipant): string {
+  if (isOwnerParticipant(participant)) {
+    const sessionLabel = participant.sessionLabel?.trim();
+    return sessionLabel && sessionLabel !== '星期五' ? `星期五 · ${sessionLabel}` : '星期五';
+  }
+  return (
+    participant.label?.trim()
+    || participant.sessionLabel?.trim()
+    || participant.taskTitle?.trim()
+    || participant.taskId
+    || '成员'
+  );
+}
+
+function formatShortDualParticipantName(participant: GroupChannelParticipant): string {
+  if (isOwnerParticipant(participant)) {
+    const sessionLabel = participant.sessionLabel?.trim();
+    return sessionLabel && sessionLabel !== '星期五' ? `星期五 · ${sessionLabel}` : '星期五';
+  }
+  return (
+    participant.label?.trim()
+    || participant.sessionLabel?.trim()
+    || participant.taskTitle?.trim()
+    || participant.taskId
+    || '成员'
+  );
+}
+
+/** Returns true when a channel is a dedicated FRIDAY 2.0 project group chat (`kind === "project"` or `id = "project:<nodeId>:<taskId>"`). */
+export function isProjectGroupChannel(
+  channel: Pick<GroupChannelSummary, 'id'> & { kind?: string },
+): boolean {
+  return (
+    channel.kind === 'project'
+    || (typeof channel.id === 'string' && channel.id.startsWith('project:'))
+  );
+}
+
+/**
+ * Normalizes channel titles and avatar presentation for Feishu/Linear-grade DM lists:
+ * - Project group (`project:<nodeId>:<taskId>`): displays `<项目名> · 项目群` with group emblem.
+ * - Main group (`group`): keeps `工作群` with Master Ball emblem.
+ * - User ↔ Agent/Friday: strips `我 ↔ `, shows clean peer name + single large avatar.
+ * - Friday ↔ Agent: strips `星期五 ↔ `, shows the Agent's name + staggered dual avatars (Arceus + Agent) + subtle `围观` badge.
+ * - Agent A ↔ Agent B (two non-Friday agents): shows concise `A ↔ B` + staggered dual avatars + `围观` badge.
+ */
+export function resolveChannelDisplay(channel: GroupChannelSummary): ChannelDisplayInfo {
+  if (isProjectGroupChannel(channel)) {
+    const rawTitle = (channel.title || '').trim();
+    const baseTitle = rawTitle.replace(/\s*[·\-]\s*项目群$/, '').trim() || rawTitle || '项目';
+    return {
+      title: `${baseTitle} · 项目群`,
+      badge: null,
+      avatarMode: 'group',
+      primaryAgent: null,
+      secondaryAgent: null,
+      focusAgent: null,
+    };
+  }
+
+  if (channel.kind === 'group') {
+    return {
+      title: channel.title,
+      badge: null,
+      avatarMode: 'group',
+      primaryAgent: null,
+      secondaryAgent: null,
+      focusAgent: null,
+    };
+  }
+
+  const agentParticipants = channel.participants.filter((participant) => participant.kind !== 'user');
+
+  // 1. User ↔ sole Agent (or sole Friday session): clean peer name + single avatar.
+  if (agentParticipants.length === 1) {
+    const soleAgent = agentParticipants[0];
+    return {
+      title: formatParticipantDisplayName(soleAgent),
+      badge: null,
+      avatarMode: 'single',
+      primaryAgent: soleAgent,
+      secondaryAgent: null,
+      focusAgent: soleAgent,
+    };
+  }
+
+  // 2. Agent-to-agent transparent DM (ALWAYS dual avatars to distinguish at a glance from User 1v1 DMs).
+  if (agentParticipants.length >= 2) {
+    const nonOwnerAgents = agentParticipants.filter((p) => !isOwnerParticipant(p));
+    const ownerAgents = agentParticipants.filter(isOwnerParticipant);
+
+    // 2a. Friday ↔ Agent DM: strip redundant `星期五 ↔ ` prefix, keep `围观` badge & dual Arceus + Agent avatars.
+    if (ownerAgents.length >= 1 && nonOwnerAgents.length === 1) {
+      const targetAgent = nonOwnerAgents[0];
+      return {
+        title: formatParticipantDisplayName(targetAgent),
+        badge: '围观',
+        avatarMode: 'dual',
+        primaryAgent: ownerAgents[0],
+        secondaryAgent: targetAgent,
+        focusAgent: targetAgent,
+      };
+    }
+
+    // 2b. Two distinct non-Friday agents (e.g. ADAS ↔ V853): show dual stacked avatars + concise dual name.
+    const [first, second] = agentParticipants;
+    return {
+      title: `${formatShortDualParticipantName(first)} ↔ ${formatShortDualParticipantName(second)}`,
+      badge: '围观',
+      avatarMode: 'dual',
+      primaryAgent: first,
+      secondaryAgent: second,
+      focusAgent: null,
+    };
+  }
+
+  // Fallback when participants list is empty: strip redundant leading prefixes from raw title.
+  const stripped = channel.title
+    .trim()
+    .replace(/^我\s*↔\s*/, '')
+    .replace(/^星期五\s*↔\s*/, '')
+    .replace(/\s*↔\s*星期五$/, '')
+    .trim();
+
+  return {
+    title: stripped || channel.title,
+    badge: null,
+    avatarMode: 'user',
+    primaryAgent: null,
+    secondaryAgent: null,
+    focusAgent: null,
+  };
+}

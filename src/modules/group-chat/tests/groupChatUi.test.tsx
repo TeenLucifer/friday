@@ -1,0 +1,6745 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+
+import { useEffect, useState } from 'react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { afterEach, beforeEach, test, vi } from 'vitest';
+
+import { hydrateMembersWithAgentAvatarIndex } from '@/modules/group-chat/agentAvatarIndex';
+import {
+  AGENT_POKEMON_POOL,
+  buildAgentAvatarIndex,
+  buildMentionCandidates,
+  clearAssetImageUrlCache,
+  FRIDAY_POKEMON,
+  getMemberBusyKey,
+  getPokemonAvatarById,
+  getPokemonAvatarForTask,
+  getPokemonChineseName,
+  getPokemonEnglishName,
+  GroupChannelAvatar,
+  GroupChatChannelSidebar,
+  GroupChatComposerNameplate,
+  GroupChatMembersSidebar,
+  GroupChatMessageCard,
+  GroupChatPanel,
+  GroupChatProvider,
+  GroupChatToastContainer,
+  GroupChatToggleButton,
+  GYM_BADGE_OPTIONS,
+  LEAGUE_BADGE_OPTION,
+  parseProjectAvatar,
+  PIXEL_BALL_OPTIONS,
+  POKEDEX_TOTAL_COUNT,
+  POKEMON_CHINESE_NAMES,
+  POKEMON_ENGLISH_NAMES,
+  PokemonAvatarPickerModal,
+  ProjectAvatar,
+  resolveBusyChannelByMember,
+  resolveChannelDisplay,
+  resolveParticipantStatus,
+  useGroupChat,
+} from '@/modules/group-chat';
+import {
+  PixelAtIcon,
+  PixelChatIcon,
+  PixelChevronsLeftIcon,
+  PixelChevronsRightIcon,
+  PixelCloseIcon,
+  PixelFolderIcon,
+  PixelImageIcon,
+  PixelKanbanIcon,
+  PixelPinIcon,
+  PixelPinOffIcon,
+  PixelPlusIcon,
+  PixelSearchIcon,
+  PixelSendIcon,
+  PixelTaskIcon,
+  PixelTerminalIcon,
+} from '@/shared/ui';
+import {
+  HIDDEN_CHANNELS_STORAGE_KEY,
+  hideChannel,
+  isChannelHidden,
+  unhideChannel,
+} from '@/modules/group-chat/hiddenChannelsStore';
+import { PINNED_CHANNELS_STORAGE_KEY } from '@/modules/group-chat/pinnedChannelsStore';
+import type {
+  GroupChannelSummary,
+  GroupMemberRecord,
+  GroupMessage,
+  GroupNotification,
+  GroupUnassignedTaskRecord,
+  WorkbenchTask,
+} from '@/shared/types';
+
+type MockSocketInstance = {
+  url: string;
+  readyState: number;
+  sent: string[];
+  onopen: ((event: Event) => void) | null;
+  onmessage: ((event: MessageEvent) => void) | null;
+  onclose: ((event: CloseEvent) => void) | null;
+  onerror: ((event: Event) => void) | null;
+  send: (data: string) => void;
+  close: () => void;
+};
+
+const mockOpenTaskFile = vi.fn();
+const mockOpenTaskSession = vi.fn();
+const mockSetFocusedTask = vi.fn();
+const mockRenameSession = vi.fn();
+const mockSyncSessionTabTitle = vi.fn();
+const mockToggleRepoDrawer = vi.fn();
+const mockToggleRepoByName = vi.fn();
+const mockUpdateTask = vi.fn();
+const mockListChannels = vi.fn();
+const mockEnsureDmChannel = vi.fn();
+const mockListMembers = vi.fn();
+const mockListMessages = vi.fn();
+const mockSendMessage = vi.fn();
+const mockMarkRead = vi.fn();
+const mockUploadImages = vi.fn();
+const mockFetchAssetImage = vi.fn();
+const mockFetchArtifactImage = vi.fn();
+const mockAuthenticatedFetch = vi.fn();
+const createdSockets: MockSocketInstance[] = [];
+let mockLiveBusySessionIds: ReadonlySet<string> = new Set();
+
+const SAMPLE_CHANNELS: GroupChannelSummary[] = [
+  {
+    id: 'group',
+    kind: 'group',
+    title: '工作群',
+    participants: [],
+    createdAt: '2026-12-04T00:00:00.000Z',
+    updatedAt: '2026-12-04T00:12:00.000Z',
+    lastMessageId: 3,
+    lastMessagePreview: '已验收后端改动',
+    lastMessageAt: '2026-12-04T00:12:00.000Z',
+    lastSenderName: '星期五',
+    unreadCount: 2,
+  },
+  {
+    id: 'dm:task:local:_friday__task:node-win:win-train',
+    kind: 'dm',
+    title: '星期五 ↔ Windows训练',
+    participants: [
+      { key: 'task:local:_friday', kind: 'owner', nodeId: 'local', nodeName: 'MacBook', taskId: '_friday', label: '星期五' },
+      { key: 'task:node-win:win-train', kind: 'task', nodeId: 'node-win', nodeName: 'Win工作机', taskId: 'win-train', label: 'Windows训练' },
+    ],
+    createdAt: '2026-12-04T00:05:00.000Z',
+    updatedAt: '2026-12-04T00:11:00.000Z',
+    lastMessageId: 20,
+    lastMessagePreview: '训练精度已达 98%',
+    lastMessageAt: '2026-12-04T00:11:00.000Z',
+    lastSenderName: 'Windows训练',
+    unreadCount: 1,
+  },
+];
+
+const SAMPLE_MEMBERS: GroupMemberRecord[] = [
+  {
+    memberId: 'local:_friday:friday-1',
+    nodeId: 'local',
+    nodeName: 'MacBook',
+    taskId: '_friday',
+    taskTitle: '星期五',
+    taskStatus: 'in_progress',
+    repos: [],
+    sessionId: 'friday-1',
+    provider: 'agy',
+    sessionLabel: '总控',
+    role: 'owner',
+    mentionHandle: '@星期五',
+    alive: true,
+    busy: false,
+    state: 'idle',
+    lastMessageAt: '2026-12-04T00:11:00.000Z',
+    messageCount: 5,
+  },
+  {
+    memberId: 'node-win:win-train:sess-win',
+    nodeId: 'node-win',
+    nodeName: 'Win工作机',
+    taskId: 'win-train',
+    taskTitle: 'Windows训练',
+    taskStatus: 'in_progress',
+    repos: ['trainer'],
+    sessionId: 'sess-win',
+    provider: 'codex',
+    sessionLabel: '训练主进程',
+    role: 'member',
+    mentionHandle: '@win-train',
+    alive: true,
+    busy: true,
+    state: 'running',
+    lastMessageAt: '2026-12-04T00:10:00.000Z',
+    messageCount: 2,
+  },
+];
+
+const SAMPLE_UNASSIGNED: GroupUnassignedTaskRecord[] = [
+  {
+    nodeId: 'local',
+    nodeName: 'MacBook',
+    taskId: 'idle-doc-task',
+    taskTitle: '待启动文档整理',
+    taskStatus: 'in_progress',
+    repos: [],
+    role: 'member',
+    mentionHandle: '@idle-doc-task',
+  },
+];
+
+const SAMPLE_TASKS: WorkbenchTask[] = [
+  {
+    id: '_friday',
+    title: '星期五',
+    status: 'in_progress',
+    priority: 'high',
+    repos: [],
+    sessions: [],
+    createdAt: '2026-12-01T00:00:00.000Z',
+    updatedAt: '2026-12-01T00:00:00.000Z',
+    checklist: { done: 0, total: 0 },
+    taskDir: '/workbench/tasks/_friday',
+    readmePath: '/workbench/tasks/_friday/README.md',
+    files: [],
+  },
+  {
+    id: 'friday-group-chat',
+    title: 'Agent 工作群',
+    status: 'in_progress',
+    priority: 'high',
+    repos: ['claudecodeui'],
+    sessions: [],
+    createdAt: '2026-12-01T00:00:00.000Z',
+    updatedAt: '2026-12-01T00:00:00.000Z',
+    checklist: { done: 0, total: 0 },
+    taskDir: '/workbench/tasks/friday-group-chat',
+    readmePath: '/workbench/tasks/friday-group-chat/README.md',
+    files: [],
+  },
+];
+
+const SAMPLE_MESSAGES: GroupMessage[] = [
+  {
+    id: 1,
+    msgUid: 'uid-1',
+    senderType: 'member',
+    senderName: 'Agent 工作群',
+    nodeId: 'local',
+    nodeName: 'MacBook',
+    taskId: 'friday-group-chat',
+    taskTitle: 'Agent 工作群',
+    sessionId: 'sess-1',
+    provider: 'agy',
+    kind: 'report',
+    background: '完成 Phase 1 后端模块开发',
+    conclusion: '已上线 `/mcp/group` 与 **批量唤醒**',
+    content: '',
+    artifacts: ['/workbench/claudecodeui/server/modules/group-chat/index.ts'],
+    mentions: ['星期五'],
+    needsUserAttention: false,
+    createdAt: '2026-12-04T00:10:00.000Z',
+  },
+  {
+    id: 2,
+    msgUid: 'uid-2',
+    senderType: 'owner',
+    senderName: '星期五',
+    nodeId: 'local',
+    nodeName: 'MacBook',
+    taskId: '_friday',
+    taskTitle: '星期五',
+    sessionId: 'friday-1',
+    provider: 'agy',
+    kind: 'chat',
+    background: null,
+    conclusion: null,
+    content: '已验收后端改动，@用户 可继续查看右边栏 UI',
+    artifacts: [],
+    mentions: ['用户'],
+    needsUserAttention: true,
+    createdAt: '2026-12-04T00:11:00.000Z',
+  },
+  {
+    id: 3,
+    msgUid: 'uid-3',
+    senderType: 'system',
+    senderName: '系统兜底播报',
+    nodeId: 'local',
+    nodeName: 'MacBook',
+    taskId: 'friday-group-chat',
+    taskTitle: 'Agent 工作群',
+    sessionId: 'sess-2',
+    provider: 'codex',
+    kind: 'system_fallback',
+    background: null,
+    conclusion: '会话回到空闲，未收到主动汇报',
+    content: '会话回到空闲，未收到主动汇报',
+    artifacts: [],
+    mentions: [],
+    needsUserAttention: false,
+    createdAt: '2026-12-04T00:12:00.000Z',
+  },
+];
+
+vi.mock('@/modules/auth', () => ({
+  useAuth: () => ({
+    isLoading: false,
+    token: 'test-token',
+    user: { id: 1, username: 'tester' },
+  }),
+}));
+
+vi.mock('@/shared/context/SessionProtectionContext', async (importOriginal) => {
+  const actual = (await importOriginal()) as Record<string, unknown>;
+  return {
+    ...actual,
+    useBusySessionIdSetOptional: () => mockLiveBusySessionIds,
+  };
+});
+
+vi.mock('@/modules/tasks/context/TasksContext', () => ({
+  useTasks: () => ({
+    tasks: SAMPLE_TASKS,
+    localFridayTask: SAMPLE_TASKS[0],
+    activeNodeId: 'local',
+    focusedNodeId: 'local',
+    availableRepos: [{ name: 'claudecodeui', path: '/workbench/claudecodeui', projectId: 'p1' }],
+    workbenchRoot: '/workbench',
+    selectedTaskId: '_friday',
+    setSelectedTaskId: vi.fn(),
+    setFocusedTask: mockSetFocusedTask,
+    activeRepoDrawer: null,
+    toggleRepoDrawer: mockToggleRepoDrawer,
+    toggleRepoByName: mockToggleRepoByName,
+    repoGitSummaries: {},
+    updateTask: mockUpdateTask,
+    renameSession: mockRenameSession,
+    workspaceActions: {
+      openKanban: vi.fn(),
+      openTaskFile: mockOpenTaskFile,
+      openTaskSession: mockOpenTaskSession,
+      launchTaskTerminal: vi.fn(),
+      syncSessionTabTitle: mockSyncSessionTabTitle,
+    },
+  }),
+}));
+
+vi.mock('@/shared/api', () => ({
+  api: {
+    assets: {
+      uploadImages: (...args: unknown[]) => mockUploadImages(...args),
+      image: (...args: unknown[]) => mockFetchAssetImage(...args),
+    },
+    groupChat: {
+      listChannels: (...args: unknown[]) => mockListChannels(...args),
+      ensureDmChannel: (...args: unknown[]) => mockEnsureDmChannel(...args),
+      listMembers: (...args: unknown[]) => mockListMembers(...args),
+      listMessages: (...args: unknown[]) => mockListMessages(...args),
+      sendMessage: (...args: unknown[]) => mockSendMessage(...args),
+      markRead: (...args: unknown[]) => mockMarkRead(...args),
+      artifactImage: (...args: unknown[]) => mockFetchArtifactImage(...args),
+    },
+  },
+  authenticatedFetch: (...args: unknown[]) => mockAuthenticatedFetch(...args),
+  readApiErrorMessage: (payload: unknown) =>
+    payload && typeof payload === 'object' && 'error' in payload ? String((payload as { error?: unknown }).error ?? '') : null,
+  readApiJson: async (response: Response) => response.json(),
+}));
+
+vi.mock('@/shared/authToken', () => ({
+  expireAuthSession: vi.fn(),
+  isAuthTokenExpired: () => false,
+}));
+
+function makeJsonResponse(data: unknown, status = 200): Response {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: { 'Content-Type': 'application/json' },
+  });
+}
+
+beforeEach(() => {
+  window.localStorage.removeItem(PINNED_CHANNELS_STORAGE_KEY);
+  window.localStorage.removeItem(HIDDEN_CHANNELS_STORAGE_KEY);
+  createdSockets.length = 0;
+  clearAssetImageUrlCache();
+  mockOpenTaskFile.mockReset();
+  mockOpenTaskSession.mockReset();
+  mockSetFocusedTask.mockReset();
+  mockRenameSession.mockReset();
+  mockRenameSession.mockImplementation(async (taskId: string, sessionId: string, label: string, provider: string) => ({
+    ...(SAMPLE_TASKS.find((t) => t.id === taskId) ?? SAMPLE_TASKS[0]),
+    sessions: [{ id: sessionId, provider, label }],
+  }));
+  mockSyncSessionTabTitle.mockReset();
+  mockToggleRepoDrawer.mockReset();
+  mockToggleRepoByName.mockReset();
+  mockUpdateTask.mockReset();
+  mockListChannels.mockReset();
+  mockEnsureDmChannel.mockReset();
+  mockListMembers.mockReset();
+  mockListMessages.mockReset();
+  mockSendMessage.mockReset();
+  mockMarkRead.mockReset();
+  mockUploadImages.mockReset();
+  mockFetchAssetImage.mockReset();
+  mockFetchArtifactImage.mockReset();
+  mockAuthenticatedFetch.mockReset();
+  mockAuthenticatedFetch.mockImplementation(async () => makeJsonResponse({ ok: true }));
+  mockLiveBusySessionIds = new Set();
+
+  mockUploadImages.mockImplementation(async (formData: FormData) => {
+    const uploadedFiles = formData.getAll('images') as File[];
+    return makeJsonResponse({
+      images: uploadedFiles.map((file, idx) => ({
+        path: `/Users/wangjintao/.cloudcli/assets/${file.name || `img-${idx + 1}.png`}`,
+        filename: file.name || `img-${idx + 1}.png`,
+      })),
+    });
+  });
+  mockFetchAssetImage.mockImplementation(async (filename: string) =>
+    new Response(new Blob([`fake-image:${filename}`], { type: 'image/png' }), {
+      status: 200,
+      headers: { 'Content-Type': 'image/png' },
+    }),
+  );
+  mockFetchArtifactImage.mockImplementation(async (artifactPath: string, nodeId?: string) =>
+    new Response(new Blob([`fake-artifact:${nodeId ?? 'local'}:${artifactPath}`], { type: 'image/png' }), {
+      status: 200,
+      headers: { 'Content-Type': 'image/png' },
+    }),
+  );
+
+  const store = new Map<string, string>();
+  Object.defineProperty(window, 'localStorage', {
+    configurable: true,
+    value: {
+      getItem: (key: string) => store.get(key) ?? null,
+      setItem: (key: string, value: string) => {
+        store.set(key, String(value));
+      },
+      removeItem: (key: string) => {
+        store.delete(key);
+      },
+      clear: () => {
+        store.clear();
+      },
+    },
+  });
+
+  class FakeWebSocket {
+    static OPEN = 1;
+    url: string;
+    readyState = 1;
+    sent: string[] = [];
+    onopen: ((event: Event) => void) | null = null;
+    onmessage: ((event: MessageEvent) => void) | null = null;
+    onclose: ((event: CloseEvent) => void) | null = null;
+    onerror: ((event: Event) => void) | null = null;
+
+    constructor(url: string) {
+      this.url = url;
+      createdSockets.push(this);
+    }
+
+    send(data: string) {
+      this.sent.push(data);
+    }
+
+    close() {
+      this.readyState = 3;
+    }
+  }
+
+  vi.stubGlobal('WebSocket', FakeWebSocket);
+
+  mockListChannels.mockResolvedValue(
+    makeJsonResponse({
+      channels: SAMPLE_CHANNELS,
+      totalUnreadCount: 2,
+    }),
+  );
+  mockListMembers.mockResolvedValue(
+    makeJsonResponse({
+      members: SAMPLE_MEMBERS,
+      unassignedTasks: SAMPLE_UNASSIGNED,
+      nodes: [
+        { nodeId: 'local', nodeName: 'MacBook', reachable: true, isLocal: true },
+        { nodeId: 'node-win', nodeName: 'Win工作机', reachable: true, isLocal: false },
+      ],
+      queriedAt: '2026-12-04T00:12:00.000Z',
+    }),
+  );
+  mockEnsureDmChannel.mockImplementation(async (body: { toTaskId?: string; toNodeId?: string }) => {
+    const taskId = body.toTaskId || 'win-train';
+    const nodeId = body.toNodeId || 'local';
+    const title = taskId === '_friday' ? '星期五' : taskId === 'win-train' ? 'Windows训练' : taskId;
+    return makeJsonResponse(
+      {
+        channel: {
+          id: `dm:task:${nodeId}:${taskId}__user:local`,
+          kind: 'dm',
+          title,
+          participants: [
+            { key: 'user:local', kind: 'user', nodeId: 'local', label: '我' },
+            { key: `task:${nodeId}:${taskId}`, kind: taskId === '_friday' ? 'owner' : 'task', nodeId, nodeName: nodeId === 'node-win' ? 'Win工作机' : 'MacBook', taskId, label: title },
+          ],
+          createdAt: '2026-12-04T00:15:00.000Z',
+          updatedAt: '2026-12-04T00:15:00.000Z',
+          lastMessageId: null,
+          lastMessagePreview: null,
+          lastMessageAt: null,
+          lastSenderName: null,
+          unreadCount: 0,
+        },
+        created: true,
+      },
+      201,
+    );
+  });
+  mockListMessages.mockImplementation(async (params?: { channelId?: string }) => {
+    const channelId = params?.channelId || 'group';
+    if (channelId === 'dm:task:local:_friday__task:node-win:win-train') {
+      return makeJsonResponse({
+        channelId,
+        messages: [
+          {
+            id: 20,
+            msgUid: 'uid-20',
+            channelId,
+            senderType: 'member',
+            senderName: 'Windows训练',
+            nodeId: 'node-win',
+            nodeName: 'Win工作机',
+            taskId: 'win-train',
+            taskTitle: 'Windows训练',
+            sessionId: 'sess-win',
+            provider: 'codex',
+            kind: 'chat',
+            background: null,
+            conclusion: null,
+            content: '训练精度已达 98%，随时可以切测。',
+            artifacts: [],
+            mentions: [],
+            needsUserAttention: false,
+            createdAt: '2026-12-04T00:11:00.000Z',
+          },
+        ],
+        hasMore: false,
+        latestId: 20,
+        cursor: { readerId: 'user:local', channelId, lastMessageId: 19, updatedAt: '' },
+        unreadCount: 1,
+        totalUnreadCount: 2,
+      });
+    }
+    return makeJsonResponse({
+      channelId,
+      messages: channelId === 'group' ? SAMPLE_MESSAGES : [],
+      hasMore: false,
+      latestId: channelId === 'group' ? 3 : 0,
+      cursor: { readerId: 'user:local', channelId, lastMessageId: 1, updatedAt: '' },
+      unreadCount: channelId === 'group' ? 2 : 0,
+      totalUnreadCount: 2,
+    });
+  });
+  mockMarkRead.mockImplementation(async (body?: { channelId?: string; lastMessageId?: number }) =>
+    makeJsonResponse({
+      channelId: body?.channelId || 'group',
+      readerId: 'user:local',
+      lastMessageId: body?.lastMessageId ?? 3,
+      unreadCount: 0,
+      totalUnreadCount: 0,
+    }),
+  );
+  mockSendMessage.mockImplementation(async (body: { channelId?: string; content: string }) => {
+    const channelId = body.channelId || 'group';
+    return makeJsonResponse({
+      channelId,
+      message: {
+        id: 4,
+        msgUid: 'uid-4',
+        channelId,
+        senderType: 'user',
+        senderName: '我',
+        nodeId: 'local',
+        nodeName: 'MacBook',
+        taskId: null,
+        taskTitle: null,
+        sessionId: null,
+        provider: null,
+        kind: 'chat',
+        background: null,
+        conclusion: null,
+        content: body.content,
+        artifacts: [],
+        mentions: [],
+        needsUserAttention: false,
+        createdAt: '2026-12-04T00:15:00.000Z',
+      },
+      deduplicated: false,
+      unreadCount: 0,
+      channelUnreadCount: 0,
+      totalUnreadCount: 0,
+    });
+  });
+});
+
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+});
+
+function MockDockviewGroupChatHost({
+  onOpenPanel,
+  initialTabOpen = false,
+  variant = 'pill',
+  withChannelSidebar = false,
+}: {
+  onOpenPanel?: () => void;
+  initialTabOpen?: boolean;
+  variant?: 'pill' | 'icon';
+  withChannelSidebar?: boolean;
+}) {
+  const {
+    channels,
+    activeChannelId,
+    draftsByChannel,
+    members,
+    unassignedTasks,
+    openGroupChat,
+    startDmChannel,
+    registerOpenGroupChatPanel,
+    setPanelActive,
+  } = useGroupChat();
+  const [tabOpen, setTabOpen] = useState(initialTabOpen);
+
+  useEffect(() => {
+    setPanelActive(tabOpen);
+  }, [setPanelActive, tabOpen]);
+
+  useEffect(
+    () =>
+      registerOpenGroupChatPanel(() => {
+        onOpenPanel?.();
+        setTabOpen(true);
+      }),
+    [onOpenPanel, registerOpenGroupChatPanel],
+  );
+
+  return (
+    <>
+      <GroupChatToggleButton variant={variant} />
+      {withChannelSidebar && (
+        <GroupChatChannelSidebar
+          embedded
+          channels={channels}
+          activeChannelId={activeChannelId}
+          draftsByChannel={draftsByChannel}
+          members={members}
+          unassignedTasks={unassignedTasks}
+          onlineMemberCount={members.filter((m) => m.alive).length}
+          onSelectChannel={(channelId) => openGroupChat(channelId)}
+          onStartDm={startDmChannel}
+        />
+      )}
+      {tabOpen && <GroupChatPanel isActive={tabOpen} />}
+      <GroupChatToastContainer />
+    </>
+  );
+}
+
+function renderWorkspaceGroupChat(options?: {
+  onOpenPanel?: () => void;
+  initialTabOpen?: boolean;
+  variant?: 'pill' | 'icon';
+  withChannelSidebar?: boolean;
+}) {
+  return render(
+    <GroupChatProvider>
+      <MockDockviewGroupChatHost
+        onOpenPanel={options?.onOpenPanel}
+        initialTabOpen={options?.initialTabOpen}
+        variant={options?.variant}
+        withChannelSidebar={options?.withChannelSidebar}
+      />
+    </GroupChatProvider>,
+  );
+}
+
+test('opens group-chat Dockview tab via toggle button, clears unread when active, renders structured report card and opens artifact preview', async () => {
+  const onOpenPanel = vi.fn();
+  renderWorkspaceGroupChat({ onOpenPanel });
+
+  // Tab closed initially, unread badge displays 2.
+  const toggleBtn = await screen.findByTestId('group-chat-toggle-button');
+  await waitFor(() => {
+    assert.equal(screen.getByTestId('group-chat-unread-badge').textContent, '2');
+  });
+  assert.equal(screen.queryByTestId('group-chat-panel'), null);
+
+  // Clicking toggle invokes registered Dockview openGroupChat handler -> mounts fluid GroupChatPanel & clears unread.
+  fireEvent.click(toggleBtn);
+  assert.equal(onOpenPanel.mock.calls.length, 1);
+  const panel = screen.getByTestId('group-chat-panel');
+  assert.ok(panel.className.includes('h-full'));
+  assert.ok(panel.className.includes('w-full'));
+  // Drawer-only resize handle and sidebar close button are gone in Dockview tab mode.
+  assert.equal(screen.queryByRole('separator', { name: '调整工作群宽度' }), null);
+  assert.equal(within(panel).queryByRole('button', { name: '收起工作群' }), null);
+
+  await waitFor(() => {
+    assert.ok(mockMarkRead.mock.calls.length >= 1);
+  });
+
+  // Verify structured report card, owner badge, clean source label, and system notice.
+  assert.ok(screen.getByTestId('group-report-card'));
+  assert.ok(screen.getByText('完成 Phase 1 后端模块开发'));
+  assert.ok(screen.getByText('批量唤醒'));
+  assert.ok(screen.getAllByText('群主').length >= 1);
+  assert.ok(screen.getByText('系统提示'));
+
+  // Clicking artifact button invokes workspaceActions.openTaskFile directly.
+  fireEvent.click(screen.getByRole('button', { name: 'index.ts' }));
+  assert.equal(
+    mockOpenTaskFile.mock.calls.at(-1)?.[0],
+    '/workbench/claudecodeui/server/modules/group-chat/index.ts',
+  );
+});
+
+test('protects Chinese IME Enter composition, removes redundant @星期五 shortcut button, and submits on normal Enter', async () => {
+  renderWorkspaceGroupChat({ initialTabOpen: true });
+
+  const textarea = await screen.findByLabelText('发送工作群消息');
+
+  // Redundant standalone @星期五 quick button is removed (typing @ already pins 星期五 first).
+  assert.equal(screen.queryByRole('button', { name: '@星期五' }), null);
+
+  // Typing + Enter during IME composition must NOT submit.
+  fireEvent.change(textarea, { target: { value: '@星期五 请检查' } });
+  fireEvent.compositionStart(textarea);
+  fireEvent.keyDown(textarea, { key: 'Enter', keyCode: 229 });
+  assert.equal(mockSendMessage.mock.calls.length, 0);
+
+  // Shift+Enter after composition end must NOT submit either.
+  fireEvent.compositionEnd(textarea);
+  fireEvent.keyDown(textarea, { key: 'Enter', shiftKey: true });
+  assert.equal(mockSendMessage.mock.calls.length, 0);
+
+  // Plain Enter submits the message.
+  fireEvent.keyDown(textarea, { key: 'Enter', shiftKey: false });
+  await waitFor(() => {
+    assert.equal(mockSendMessage.mock.calls.length, 1);
+  });
+  assert.equal(mockSendMessage.mock.calls[0][0].content, '@星期五 请检查');
+});
+
+test('reports visibility over /ws/group and renders clickable foreground Toast notifications that open the group-chat tab', async () => {
+  const onOpenPanel = vi.fn();
+  renderWorkspaceGroupChat({ onOpenPanel });
+
+  await waitFor(() => {
+    assert.equal(createdSockets.length, 1);
+  });
+  const ws = createdSockets[0];
+  act(() => {
+    ws.onopen?.(new Event('open'));
+  });
+  assert.ok(ws.sent.some((payload) => payload.includes('"type":"visibility"')));
+
+  const notification: GroupNotification = {
+    id: 'notif-1',
+    messageId: 2,
+    title: '星期五 · 工作群提醒',
+    body: 'Phase 1 已就绪，请审阅',
+    reason: 'owner_mention',
+    target: 'browser',
+    taskId: 'friday-group-chat',
+    taskTitle: 'Agent 工作群',
+    sessionId: null,
+    provider: 'agy',
+    nodeId: 'local',
+    nodeName: 'MacBook',
+    senderType: 'owner',
+    senderName: '星期五',
+    createdAt: '2026-12-04T00:11:00.000Z',
+  };
+
+  act(() => {
+    ws.onmessage?.(
+      new MessageEvent('message', {
+        data: JSON.stringify({
+          type: 'group_chat.notification',
+          notification,
+        }),
+      }),
+    );
+  });
+
+  const toast = await screen.findByTestId('group-chat-toast-container');
+  assert.ok(toast.textContent?.includes('星期五 · 工作群提醒'));
+
+  // Clicking Toast opens the group-chat Dockview tab, focuses task, and dismisses the Toast.
+  fireEvent.click(screen.getByText('星期五 · 工作群提醒'));
+  assert.equal(onOpenPanel.mock.calls.length, 1);
+  assert.ok(screen.getByTestId('group-chat-panel'));
+  assert.equal(mockSetFocusedTask.mock.calls.at(-1)?.[0], 'friday-group-chat');
+  assert.equal(screen.queryByTestId('group-chat-toast-container'), null);
+});
+
+test('auto-opens group-chat Dockview tab when ?openGroup=1 is in URL and clears the one-shot query parameter', async () => {
+  window.history.replaceState(null, '', '/?openGroup=1&keep=yes');
+  const onOpenPanel = vi.fn();
+  try {
+    renderWorkspaceGroupChat({ onOpenPanel });
+    assert.ok(await screen.findByTestId('group-chat-panel'));
+    assert.ok(onOpenPanel.mock.calls.length >= 1);
+    assert.equal(window.location.search, '?keep=yes');
+  } finally {
+    window.history.replaceState(null, '', '/');
+  }
+});
+
+test('GroupChatToggleButton icon variant renders a compact h-6 w-6 icon button with unread badge and opens Dockview tab', async () => {
+  const onOpenPanel = vi.fn();
+  renderWorkspaceGroupChat({ onOpenPanel, variant: 'icon' });
+
+  const toggle = await screen.findByTestId('group-chat-toggle-button');
+  assert.equal(toggle.getAttribute('data-variant'), 'icon');
+  assert.ok(toggle.className.includes('h-6'));
+  assert.ok(toggle.className.includes('w-6'));
+  assert.equal(toggle.textContent, '2');
+  assert.equal(toggle.getAttribute('title'), '聊天（2 条未读）');
+  assert.equal(screen.getByTestId('group-chat-unread-badge').textContent, '2');
+
+  fireEvent.click(toggle);
+  assert.equal(onOpenPanel.mock.calls.length, 1);
+  assert.ok(screen.getByTestId('group-chat-panel'));
+  await waitFor(() => {
+    assert.equal(toggle.getAttribute('aria-pressed'), 'true');
+  });
+  assert.ok(toggle.className.includes('text-primary'));
+});
+
+test('GroupChatMessageCard applies scoped group-chat-markdown class while preserving nested list, code, and table semantics', () => {
+  const nestedReport: GroupMessage = {
+    id: 27,
+    msgUid: 'uid-27',
+    senderType: 'member',
+    senderName: 'beta-stress-test',
+    nodeId: 'local',
+    nodeName: 'MacBook',
+    taskId: 'beta-stress-test',
+    taskTitle: 'Beta 压测',
+    sessionId: 'sess-27',
+    provider: 'codex',
+    kind: 'report',
+    background: '复核嵌套列表在窄侧栏的缩进表现',
+    conclusion: [
+      '1. 压测阶段一',
+      '   - 吞吐达到 `120 req/s`',
+      '   - 无超时报错',
+      '2. 压测阶段二',
+      '   - P99 延迟稳定在 180ms',
+      '',
+      '| 指标 | 数值 |',
+      '| --- | --- |',
+      '| QPS | 120 |',
+    ].join('\n'),
+    content: '',
+    artifacts: [],
+    mentions: [],
+    needsUserAttention: false,
+    createdAt: '2026-12-04T15:00:00.000Z',
+  };
+
+  const { container } = render(
+    <GroupChatMessageCard message={nestedReport} onOpenArtifact={mockOpenTaskFile} />,
+  );
+
+  const markdownRoot = container.querySelector('.group-chat-markdown');
+  assert.ok(markdownRoot, 'expected scoped .group-chat-markdown wrapper');
+  assert.ok(markdownRoot.classList.contains('prose'));
+  assert.ok(markdownRoot.querySelector('ol > li > ul > li'), 'expected nested ol > li > ul > li structure preserved');
+  assert.ok(markdownRoot.querySelector('code'), 'expected inline code preserved');
+  assert.ok(markdownRoot.querySelector('table'), 'expected GFM table preserved');
+});
+
+test('GroupChatMessageCard collapses long reports by max-height, expands/collapses on click, keeps short messages open, and resets state across message IDs', async () => {
+  const originalScrollHeight = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'scrollHeight');
+  Object.defineProperty(HTMLElement.prototype, 'scrollHeight', {
+    configurable: true,
+    get(this: HTMLElement) {
+      const text = this.textContent ?? '';
+      return text.includes('LONG_REPORT_MARKER') ? 480 : 120;
+    },
+  });
+
+  try {
+    const longReport: GroupMessage = {
+      id: 101,
+      msgUid: 'uid-101',
+      senderType: 'member',
+      senderName: 'beta-stress-test',
+      nodeId: 'local',
+      nodeName: 'MacBook',
+      taskId: 'beta-stress-test',
+      taskTitle: 'Beta 压测',
+      sessionId: 'sess-101',
+      provider: 'codex',
+      kind: 'report',
+      background: '简短背景说明',
+      conclusion: 'LONG_REPORT_MARKER\n\n1. 第一项\n   - 详情 A\n   - 详情 B',
+      content: '',
+      artifacts: [],
+      mentions: [],
+      needsUserAttention: false,
+      createdAt: '2026-12-04T15:10:00.000Z',
+    };
+
+    const shortReport: GroupMessage = {
+      ...longReport,
+      id: 102,
+      msgUid: 'uid-102',
+      conclusion: '简短结论，无需折叠',
+    };
+
+    const secondLongReport: GroupMessage = {
+      ...longReport,
+      id: 103,
+      msgUid: 'uid-103',
+      conclusion: 'LONG_REPORT_MARKER 另一条长汇报',
+    };
+
+    const { rerender } = render(
+      <GroupChatMessageCard message={longReport} onOpenArtifact={mockOpenTaskFile} />,
+    );
+
+    // Long conclusion defaults to collapsed with fade mask and 展开全文 button; short background stays uncollapsed.
+    const conclusionBox = screen.getByTestId('group-report-conclusion');
+    await waitFor(() => {
+      assert.equal(conclusionBox.getAttribute('data-collapsed'), 'true');
+    });
+    assert.ok(screen.getByTestId('group-report-conclusion-fade'));
+    assert.equal(screen.getByTestId('group-report-background').getAttribute('data-collapsed'), 'false');
+
+    const expandBtn = within(conclusionBox).getByRole('button', { name: '展开全文' });
+    assert.equal(expandBtn.getAttribute('aria-expanded'), 'false');
+
+    // Clicking 展开全文 removes collapse cap and switches label to 收起.
+    fireEvent.click(expandBtn);
+    assert.equal(conclusionBox.getAttribute('data-collapsed'), 'false');
+    assert.equal(screen.queryByTestId('group-report-conclusion-fade'), null);
+    const collapseBtn = within(conclusionBox).getByRole('button', { name: '收起' });
+    assert.equal(collapseBtn.getAttribute('aria-expanded'), 'true');
+
+    // Switching to another long message ID resets local expanded state instead of bleeding across messages.
+    rerender(<GroupChatMessageCard message={secondLongReport} onOpenArtifact={mockOpenTaskFile} />);
+    await waitFor(() => {
+      assert.equal(screen.getByTestId('group-report-conclusion').getAttribute('data-collapsed'), 'true');
+    });
+
+    // Short message never collapses and renders no toggle button.
+    rerender(<GroupChatMessageCard message={shortReport} onOpenArtifact={mockOpenTaskFile} />);
+    await waitFor(() => {
+      assert.equal(screen.getByTestId('group-report-conclusion').getAttribute('data-collapsed'), 'false');
+    });
+    assert.equal(screen.queryByRole('button', { name: '展开全文' }), null);
+    assert.equal(screen.queryByRole('button', { name: '收起' }), null);
+  } finally {
+    if (originalScrollHeight) {
+      Object.defineProperty(HTMLElement.prototype, 'scrollHeight', originalScrollHeight);
+    } else {
+      delete (HTMLElement.prototype as { scrollHeight?: number }).scrollHeight;
+    }
+  }
+});
+
+test('GroupChatMessageCard renders clickable artifacts on non-report chat messages too', () => {
+  const chatWithArtifacts: GroupMessage = {
+    id: 201,
+    msgUid: 'uid-201',
+    senderType: 'member',
+    senderName: 'Agent 任务管理系统',
+    nodeId: 'node-win',
+    nodeName: 'Win工作机',
+    taskId: 'task-management',
+    taskTitle: 'Agent 任务管理系统',
+    sessionId: 'sess-chat-art',
+    provider: 'codex',
+    kind: 'chat',
+    background: null,
+    conclusion: null,
+    content: '顺手把改动文件附上，欢迎直接点开看。',
+    artifacts: ['server/modules/group-chat/group-chat.sync.ts'],
+    mentions: [],
+    needsUserAttention: false,
+    createdAt: '2026-12-04T08:00:00.000Z',
+  };
+
+  render(<GroupChatMessageCard message={chatWithArtifacts} onOpenArtifact={mockOpenTaskFile} />);
+
+  assert.equal(screen.queryByTestId('group-report-card'), null);
+  assert.ok(screen.getByTestId('group-message-body'));
+  const artifactBtn = screen.getByRole('button', { name: /group-chat\.sync\.ts/ });
+  fireEvent.click(artifactBtn);
+  assert.deepEqual(mockOpenTaskFile.mock.calls.at(-1), [
+    'server/modules/group-chat/group-chat.sync.ts',
+    'node-win',
+  ]);
+});
+
+test('reports visibility on window blur/focus, pagehide, and document visibilitychange with deduplication', async () => {
+  const originalVisibilityDescriptor = Object.getOwnPropertyDescriptor(document, 'visibilityState');
+  const hasFocusSpy = vi.spyOn(document, 'hasFocus').mockReturnValue(true);
+  let mockVisibilityState: DocumentVisibilityState = 'visible';
+  Object.defineProperty(document, 'visibilityState', {
+    configurable: true,
+    get: () => mockVisibilityState,
+  });
+
+  try {
+    renderWorkspaceGroupChat();
+
+    await waitFor(() => {
+      assert.equal(createdSockets.length, 1);
+    });
+    const ws = createdSockets[0];
+    act(() => {
+      ws.onopen?.(new Event('open'));
+    });
+
+    const visibilityFrames = () =>
+      ws.sent
+        .map((raw) => JSON.parse(raw) as { type: string; visibility?: string })
+        .filter((frame) => frame.type === 'visibility')
+        .map((frame) => frame.visibility);
+
+    // 1. Socket open immediately reports initial visible state.
+    assert.deepEqual(visibilityFrames(), ['visible']);
+
+    // 2. Switching away from browser (window blur) immediately reports hidden; duplicate blur is deduplicated.
+    act(() => {
+      window.dispatchEvent(new Event('blur'));
+      window.dispatchEvent(new Event('blur'));
+    });
+    assert.deepEqual(visibilityFrames(), ['visible', 'hidden']);
+
+    // 3. While window is still blurred, visibilitychange back to 'visible' must stay hidden (no spurious visible frame).
+    act(() => {
+      mockVisibilityState = 'hidden';
+      document.dispatchEvent(new Event('visibilitychange'));
+      mockVisibilityState = 'visible';
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    assert.deepEqual(visibilityFrames(), ['visible', 'hidden']);
+
+    // 4. Returning focus to browser window restores visible.
+    act(() => {
+      window.dispatchEvent(new Event('focus'));
+    });
+    assert.deepEqual(visibilityFrames(), ['visible', 'hidden', 'visible']);
+
+    // 5. Switching to another browser tab (visibilitychange -> hidden) reports hidden, switching back reports visible.
+    act(() => {
+      mockVisibilityState = 'hidden';
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    assert.deepEqual(visibilityFrames(), ['visible', 'hidden', 'visible', 'hidden']);
+
+    act(() => {
+      mockVisibilityState = 'visible';
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    assert.deepEqual(visibilityFrames(), ['visible', 'hidden', 'visible', 'hidden', 'visible']);
+
+    // 6. pagehide reports hidden.
+    act(() => {
+      window.dispatchEvent(new Event('pagehide'));
+    });
+    assert.deepEqual(visibilityFrames(), ['visible', 'hidden', 'visible', 'hidden', 'visible', 'hidden']);
+  } finally {
+    hasFocusSpy.mockRestore();
+    if (originalVisibilityDescriptor) {
+      Object.defineProperty(document, 'visibilityState', originalVisibilityDescriptor);
+    } else {
+      delete (document as { visibilityState?: DocumentVisibilityState }).visibilityState;
+    }
+  }
+});
+
+test('suppresses redundant in-page Toast when group-chat tab is visible and focused, and shows Toast when tab is obscured', async () => {
+  function VisibilityToggleHost() {
+    const { setPanelActive } = useGroupChat();
+    return (
+      <>
+        <button type="button" onClick={() => setPanelActive(true)}>
+          show-panel
+        </button>
+        <button type="button" onClick={() => setPanelActive(false)}>
+          hide-panel
+        </button>
+        <GroupChatToastContainer />
+      </>
+    );
+  }
+
+  render(
+    <GroupChatProvider>
+      <VisibilityToggleHost />
+    </GroupChatProvider>,
+  );
+
+  await waitFor(() => {
+    assert.equal(createdSockets.length, 1);
+  });
+  const ws = createdSockets[0];
+  act(() => {
+    ws.onopen?.(new Event('open'));
+    window.dispatchEvent(new Event('focus'));
+  });
+
+  // 1. When user is actively looking at the visible group-chat tab in a focused browser -> Toast is suppressed.
+  fireEvent.click(screen.getByText('show-panel'));
+  const suppressedNotif: GroupNotification = {
+    id: 'notif-suppressed',
+    messageId: 301,
+    title: '星期五 · 不应弹出的提醒',
+    body: '用户正在看工作群本身',
+    reason: 'owner_mention',
+    target: 'browser',
+    taskId: 'task-management',
+    taskTitle: 'Agent 任务管理系统',
+    sessionId: null,
+    provider: 'agy',
+    nodeId: 'local',
+    nodeName: 'MacBook',
+    senderType: 'owner',
+    senderName: '星期五',
+    createdAt: '2026-12-04T14:35:00.000Z',
+  };
+
+  act(() => {
+    ws.onmessage?.(
+      new MessageEvent('message', {
+        data: JSON.stringify({
+          type: 'group_chat.notification',
+          notification: suppressedNotif,
+        }),
+      }),
+    );
+  });
+  assert.equal(screen.queryByTestId('group-chat-toast-container'), null);
+
+  // 2. When user switches to another tab (group-chat obscured) -> Toast displays normally.
+  fireEvent.click(screen.getByText('hide-panel'));
+  const visibleNotif: GroupNotification = {
+    ...suppressedNotif,
+    id: 'notif-visible',
+    messageId: 302,
+    title: '星期五 · 切换标签后的提醒',
+    body: '工作群被遮挡时正常弹窗',
+  };
+
+  act(() => {
+    ws.onmessage?.(
+      new MessageEvent('message', {
+        data: JSON.stringify({
+          type: 'group_chat.notification',
+          notification: visibleNotif,
+        }),
+      }),
+    );
+  });
+
+  const toast = await screen.findByTestId('group-chat-toast-container');
+  assert.ok(toast.textContent?.includes('星期五 · 切换标签后的提醒'));
+});
+
+test('renders wide-screen chatroom layout: full-width message canvas with left agent/owner bubbles, right user bubbles, and centered system notices', async () => {
+  const userMsg: GroupMessage = {
+    id: 401,
+    msgUid: 'uid-401',
+    senderType: 'user',
+    senderName: '我',
+    nodeId: 'local',
+    nodeName: 'MacBook',
+    taskId: null,
+    taskTitle: null,
+    sessionId: null,
+    provider: null,
+    kind: 'chat',
+    background: null,
+    conclusion: null,
+    content: '收到，宽屏聊天界面很舒服！',
+    artifacts: [],
+    mentions: [],
+    needsUserAttention: false,
+    createdAt: '2026-12-04T14:40:00.000Z',
+  };
+
+  mockListMessages.mockImplementation(async () =>
+    makeJsonResponse({
+      messages: [...SAMPLE_MESSAGES, userMsg],
+      hasMore: false,
+      latestId: 401,
+      cursor: { readerId: 'user:local', lastMessageId: 401, updatedAt: '' },
+      unreadCount: 0,
+    }),
+  );
+
+  renderWorkspaceGroupChat({ initialTabOpen: true });
+
+  const messageList = await screen.findByTestId('group-chat-message-list');
+  assert.equal(messageList.innerHTML.includes('max-w-4xl'), false);
+
+  const memberCard = await screen.findByTestId('group-message-1');
+  const ownerCard = screen.getByTestId('group-message-2');
+  const systemCard = screen.getByTestId('group-message-3');
+  const userCard = screen.getByTestId('group-message-401');
+
+  // Agent member & owner align left; user aligns right; system notice centers.
+  assert.equal(memberCard.getAttribute('data-bubble-align'), 'left');
+  assert.ok(memberCard.className.includes('justify-start'));
+  assert.equal(ownerCard.getAttribute('data-bubble-align'), 'left');
+  assert.ok(ownerCard.className.includes('justify-start'));
+  assert.equal(userCard.getAttribute('data-bubble-align'), 'right');
+  assert.ok(userCard.className.includes('justify-end'));
+  const userAvatar = userCard.querySelector('[data-avatar-kind="user-pikachu"]');
+  assert.ok(userAvatar);
+  const userImg = userAvatar.querySelector('img');
+  assert.ok(userImg);
+  assert.equal(userImg.getAttribute('src'), '/avatars/user-pikachu.jpg');
+  assert.ok(userImg.className.includes('object-cover'));
+  assert.equal(systemCard.getAttribute('data-bubble-align'), 'center');
+  assert.ok(systemCard.className.includes('justify-center'));
+});
+
+test('standalone GroupChatPanel omits desktop nested left channel sidebar and opens mobile drawer on tap', async () => {
+  renderWorkspaceGroupChat({ initialTabOpen: true });
+  assert.ok(await screen.findByTestId('group-chat-panel'));
+  assert.equal(screen.queryByTestId('group-chat-channel-sidebar'), null);
+
+  const mobileToggle = screen.getByTestId('mobile-chat-channels-toggle');
+  assert.ok(mobileToggle.className.includes('md:hidden'));
+  fireEvent.click(mobileToggle);
+  assert.ok(screen.getByTestId('mobile-chat-channels-drawer'));
+  assert.ok(screen.getByTestId('group-chat-channel-sidebar'));
+});
+
+test('fused left channel sidebar + Dockview GroupChatPanel switches channels, hides members in DM, and supports + DM creation', async () => {
+  renderWorkspaceGroupChat({ initialTabOpen: true, withChannelSidebar: true });
+
+  assert.ok(await screen.findByTestId('group-chat-channel-sidebar'));
+  assert.equal(screen.getByTestId('group-chat-channel-sidebar').getAttribute('data-embedded'), 'true');
+  assert.ok(screen.getByTestId('group-chat-members-sidebar'));
+  assert.ok(await screen.findByTestId('chat-member-task-group-local-_friday'));
+  assert.ok(screen.getByTestId('chat-member-task-group-node-win-win-train'));
+  assert.ok(screen.getByTestId('chat-member-task-group-local-idle-doc-task'));
+  assert.equal(screen.queryByTestId('members-dormant-toggle'), null);
+  assert.equal(screen.queryByRole('button', { name: '刷新工作群消息' }), null);
+  assert.equal(screen.queryByRole('button', { name: '刷新在线成员' }), null);
+  assert.equal(screen.queryByTestId('chat-toggle-members-button'), null);
+
+  // Header hides connection badge once WebSocket connects, and shows subtle warning only when disconnected.
+  const ws = createdSockets[0];
+  assert.ok(ws);
+  act(() => {
+    ws.onopen?.(new Event('open'));
+  });
+  assert.equal(screen.queryByTestId('chat-connection-warning'), null);
+  act(() => {
+    ws.onclose?.(new CloseEvent('close'));
+  });
+  assert.ok(screen.getByTestId('chat-connection-warning').textContent?.includes('连接中断'));
+
+  // 2. Click Friday ↔ Agent transparent DM -> strips redundant "星期五 ↔ ", uses dual staggered avatars (Arceus + Agent) + "围观" badge, hides right members bar.
+  const dmItem = await screen.findByTestId('chat-channel-item-dm:task:local:_friday__task:node-win:win-train');
+  const dmDualAvatar = dmItem.querySelector('[data-avatar-kind="dual-pokemon"]');
+  assert.ok(dmDualAvatar);
+  const dmDualSprites = dmDualAvatar?.querySelectorAll('[data-avatar-kind="pokemon"]');
+  assert.equal(dmDualSprites?.length, 2);
+  assert.equal(dmDualSprites?.[0]?.getAttribute('data-pokemon-id'), '493');
+  assert.ok(dmItem.textContent?.includes('Windows训练'));
+  assert.equal(dmItem.textContent?.includes('星期五 ↔'), false);
+  assert.ok(dmItem.textContent?.includes('围观'));
+  fireEvent.click(dmItem);
+
+  await waitFor(() => {
+    assert.equal(screen.getByTestId('chat-active-channel-title').textContent, 'Windows训练');
+  });
+  assert.ok(screen.getByText('透明围观中 · 可直接发消息插话'));
+  assert.equal(screen.queryByTestId('group-chat-members-sidebar'), null);
+  assert.ok(await screen.findByText('训练精度已达 98%，随时可以切测。'));
+
+  // 3. Jump in and send a message directly into that transparent DM channel.
+  const textarea = screen.getByLabelText('发送工作群消息');
+  fireEvent.change(textarea, { target: { value: '我也来围观一下，继续跑全量' } });
+  fireEvent.keyDown(textarea, { key: 'Enter', shiftKey: false });
+  await waitFor(() => {
+    assert.equal(mockSendMessage.mock.calls.length, 1);
+  });
+  assert.equal(mockSendMessage.mock.calls[0][0].channelId, 'dm:task:local:_friday__task:node-win:win-train');
+
+  // 4. Switching back to main group restores the pinned right members sidebar; start a session-level DM from a member row.
+  fireEvent.click(screen.getByTestId('chat-channel-item-group'));
+  assert.ok(await screen.findByTestId('group-chat-members-sidebar'));
+  fireEvent.click(screen.getByRole('button', { name: '与 训练主进程 单聊' }));
+  await waitFor(() => {
+    assert.equal(mockEnsureDmChannel.mock.calls.length, 1);
+  });
+  assert.deepEqual(mockEnsureDmChannel.mock.calls[0][0], {
+    toMemberId: 'node-win:win-train:sess-win',
+    toTaskId: 'win-train',
+    toNodeId: 'node-win',
+    toSessionId: 'sess-win',
+  });
+
+  // 5. Click "+" button in left channel sidebar to open DM picker popover.
+  fireEvent.click(screen.getByTestId('chat-new-dm-button'));
+  const popover = screen.getByTestId('chat-new-dm-popover');
+  fireEvent.click(within(popover).getByTestId('chat-dm-candidate-local-_friday-friday-1'));
+  await waitFor(() => {
+    assert.equal(mockEnsureDmChannel.mock.calls.length, 2);
+  });
+  assert.deepEqual(mockEnsureDmChannel.mock.calls[1][0], {
+    toMemberId: 'local:_friday:friday-1',
+    toTaskId: '_friday',
+    toNodeId: 'local',
+    toSessionId: 'friday-1',
+  });
+});
+
+test('smart @ mention menu exposes Friday + all members (including offline dormant with gray avatar) in Task-Session format and submits structured memberId', async () => {
+  renderWorkspaceGroupChat({ initialTabOpen: true });
+
+  const textarea = (await screen.findByLabelText('发送工作群消息')) as HTMLTextAreaElement;
+  await screen.findByTestId('chat-member-task-group-node-win-win-train');
+
+  // 1. In main group, typing "@" pins concrete Friday sessions first (no duplicate generic Friday), then ALL other members.
+  fireEvent.change(textarea, { target: { value: '请看 @', selectionStart: 4 } });
+  const groupMenu = await screen.findByTestId('group-chat-mention-menu');
+  const groupOptions = within(groupMenu).getAllByRole('option');
+  assert.equal(groupOptions.length, 3);
+  assert.equal(groupOptions[0].getAttribute('data-testid'), 'mention-option-_friday-friday-1');
+  assert.equal(groupOptions[0].getAttribute('data-mention-target'), 'local:_friday:friday-1');
+  assert.ok(groupOptions[0].textContent?.includes('星期五-总控'));
+  assert.ok(groupOptions[0].textContent?.includes('群主'));
+  assert.equal(groupOptions[0].getAttribute('aria-selected'), 'true');
+  assert.equal(groupOptions[1].getAttribute('data-testid'), 'mention-option-win-train-sess-win');
+  assert.equal(groupOptions[1].getAttribute('data-mention-target'), 'node-win:win-train:sess-win');
+  assert.ok(groupOptions[1].textContent?.includes('Windows训练-训练主进程'));
+  assert.equal(groupOptions[2].getAttribute('data-testid'), 'mention-option-idle-doc-task');
+  assert.equal(groupOptions[2].getAttribute('data-candidate-status'), 'offline');
+  assert.ok(groupOptions[2].textContent?.includes('待启动文档整理'));
+  const dormantAvatar = groupOptions[2].querySelector('[data-avatar-kind="pokemon"]');
+  assert.ok(dormantAvatar?.className.includes('grayscale'));
+  assert.ok(dormantAvatar?.className.includes('opacity-60'));
+
+  // ArrowDown highlights the 2nd option (Windows训练-训练主进程), Enter inserts "@Windows训练-训练主进程 " WITHOUT submitting yet.
+  fireEvent.keyDown(textarea, { key: 'ArrowDown' });
+  assert.equal(groupOptions[1].getAttribute('aria-selected'), 'true');
+  fireEvent.keyDown(textarea, { key: 'Enter' });
+  assert.equal(mockSendMessage.mock.calls.length, 0);
+  assert.equal(textarea.value, '请看 @Windows训练-训练主进程 ');
+  assert.equal(screen.queryByTestId('group-chat-mention-menu'), null);
+
+  // Submitting sends human-readable content AND structured memberId in `mentions` for exact session wakeup!
+  fireEvent.change(textarea, { target: { value: '请看 @Windows训练-训练主进程 帮忙核对一下', selectionStart: 22 } });
+  fireEvent.keyDown(textarea, { key: 'Enter', shiftKey: false });
+  await waitFor(() => {
+    assert.equal(mockSendMessage.mock.calls.length, 1);
+  });
+  assert.equal(mockSendMessage.mock.calls[0][0].content, '请看 @Windows训练-训练主进程 帮忙核对一下');
+  assert.deepEqual(mockSendMessage.mock.calls[0][0].mentions, ['node-win:win-train:sess-win']);
+
+  // 2. Fuzzy filter "@训练" matches both taskTitle and sessionLabel; IME Enter does not pick/submit; Esc closes menu.
+  fireEvent.change(textarea, { target: { value: '@训练', selectionStart: 3 } });
+  const filteredMenu = await screen.findByTestId('group-chat-mention-menu');
+  assert.equal(within(filteredMenu).getAllByRole('option').length, 1);
+  assert.ok(within(filteredMenu).getByTestId('mention-option-win-train-sess-win'));
+
+  fireEvent.compositionStart(textarea);
+  fireEvent.keyDown(textarea, { key: 'Enter', keyCode: 229 });
+  assert.equal(mockSendMessage.mock.calls.length, 1);
+  fireEvent.compositionEnd(textarea);
+
+  fireEvent.keyDown(textarea, { key: 'Escape' });
+  assert.equal(screen.queryByTestId('group-chat-mention-menu'), null);
+});
+
+test('groups consecutive messages from same sender within 3 min, inserts 5-min time dividers, and maps full 1,025 Pokémon avatars deterministically', async () => {
+  // Boss uses custom Pikachu image (#25 reserved); Friday is Arceus #493; 1,023 other Pokémon form the agent pool.
+  assert.equal(getPokemonAvatarForTask('_friday', 'local').id, FRIDAY_POKEMON.id);
+  assert.equal(FRIDAY_POKEMON.id, 493);
+  assert.equal(FRIDAY_POKEMON.name, '阿尔宙斯');
+  assert.equal(AGENT_POKEMON_POOL.length, 1023);
+  assert.equal(POKEDEX_TOTAL_COUNT, 1025);
+
+  const uniqueIds = new Set(AGENT_POKEMON_POOL.map((item) => item.id));
+  assert.equal(uniqueIds.size, 1023);
+  assert.equal(uniqueIds.has(25), false);
+  assert.equal(uniqueIds.has(493), false);
+  assert.equal(AGENT_POKEMON_POOL.find((item) => item.id === 4)?.name, '小火龙');
+  assert.equal(AGENT_POKEMON_POOL.find((item) => item.id === 1025)?.name, '桃歹郎');
+
+  // Verify user custom avatar and every single mapped sprite exist locally on disk.
+  const avatarsDir = path.resolve(process.cwd(), 'public/avatars');
+  const pokemonDir = path.join(avatarsDir, 'pokemon');
+  assert.ok(fs.existsSync(path.join(avatarsDir, 'user-pikachu.jpg')));
+  assert.ok(fs.existsSync(path.join(pokemonDir, `${FRIDAY_POKEMON.id}.png`)));
+  for (const spec of AGENT_POKEMON_POOL) {
+    assert.ok(fs.existsSync(path.join(pokemonDir, `${spec.id}.png`)), `missing sprite ${spec.id}.png`);
+  }
+
+  const firstHash = getPokemonAvatarForTask('win-train', 'node-win');
+  const secondHash = getPokemonAvatarForTask('win-train', 'node-win');
+  assert.equal(firstHash.id, secondHash.id);
+  assert.notEqual(firstHash.id, 25);
+  assert.notEqual(firstHash.id, 493);
+
+  // Hashing 200 distinct tasks spreads widely across the 1,023-Pokémon pool.
+  const sampledIds = new Set(
+    Array.from({ length: 200 }, (_, i) => getPokemonAvatarForTask(`task-${i}`, i % 2 === 0 ? 'local' : 'node-win').id),
+  );
+  assert.ok(sampledIds.size >= 150, `expected wide spread across 1,023 Pokémon, got ${sampledIds.size} unique`);
+
+  const groupedTimeline: GroupMessage[] = [
+    {
+      id: 501,
+      msgUid: 'uid-501',
+      channelId: 'group',
+      senderType: 'member',
+      senderName: 'Windows训练',
+      nodeId: 'node-win',
+      nodeName: 'Win工作机',
+      taskId: 'win-train',
+      taskTitle: 'Windows训练',
+      sessionId: 'sess-win',
+      provider: 'codex',
+      kind: 'chat',
+      background: null,
+      conclusion: null,
+      content: '第一条消息',
+      artifacts: [],
+      mentions: [],
+      needsUserAttention: false,
+      createdAt: '2026-12-04T10:00:00.000Z',
+    },
+    {
+      id: 502,
+      msgUid: 'uid-502',
+      channelId: 'group',
+      senderType: 'member',
+      senderName: 'Windows训练',
+      nodeId: 'node-win',
+      nodeName: 'Win工作机',
+      taskId: 'win-train',
+      taskTitle: 'Windows训练',
+      sessionId: 'sess-win',
+      provider: 'codex',
+      kind: 'chat',
+      background: null,
+      conclusion: null,
+      content: '1 分钟后的连发消息',
+      artifacts: [],
+      mentions: [],
+      needsUserAttention: false,
+      createdAt: '2026-12-04T10:01:00.000Z',
+    },
+    {
+      id: 503,
+      msgUid: 'uid-503',
+      channelId: 'group',
+      senderType: 'member',
+      senderName: 'Windows训练',
+      nodeId: 'node-win',
+      nodeName: 'Win工作机',
+      taskId: 'win-train',
+      taskTitle: 'Windows训练',
+      sessionId: 'sess-win',
+      provider: 'codex',
+      kind: 'chat',
+      background: null,
+      conclusion: null,
+      content: '10 分钟后的新一段消息',
+      artifacts: [],
+      mentions: [],
+      needsUserAttention: false,
+      createdAt: '2026-12-04T10:11:00.000Z',
+    },
+  ];
+
+  mockListMessages.mockImplementation(async () =>
+    makeJsonResponse({
+      channelId: 'group',
+      messages: groupedTimeline,
+      hasMore: false,
+      latestId: 503,
+      cursor: { readerId: 'user:local', channelId: 'group', lastMessageId: 503, updatedAt: '' },
+      unreadCount: 0,
+      totalUnreadCount: 0,
+    }),
+  );
+
+  renderWorkspaceGroupChat({ initialTabOpen: true });
+
+  const msg1 = await screen.findByTestId('group-message-501');
+  const msg2 = screen.getByTestId('group-message-502');
+  const msg3 = screen.getByTestId('group-message-503');
+
+  assert.equal(msg1.getAttribute('data-grouped'), 'false');
+  assert.equal(msg2.getAttribute('data-grouped'), 'true');
+  assert.equal(msg3.getAttribute('data-grouped'), 'false');
+  const avatarImg = msg1.querySelector('img');
+  assert.ok(avatarImg, 'expected Pokémon img avatar on first message');
+  assert.equal(avatarImg.getAttribute('loading'), 'lazy');
+  // Two time dividers: before msg1 (first message) and before msg3 (>5 min gap).
+  assert.equal(screen.getAllByTestId('group-time-divider').length, 2);
+});
+
+test('composer supports pasting screenshots, file picker image uploads, removing staged thumbnails, and image-only sends', async () => {
+  const origCreateObjectURL = URL.createObjectURL;
+  const origRevokeObjectURL = URL.revokeObjectURL;
+  let blobSeq = 0;
+  URL.createObjectURL = vi.fn(() => `blob:test-preview-${++blobSeq}`);
+  URL.revokeObjectURL = vi.fn();
+
+  try {
+    renderWorkspaceGroupChat({ initialTabOpen: true });
+    const textarea = await screen.findByLabelText('发送工作群消息');
+
+    // 1. Paste a screenshot PNG directly into the textarea.
+    const pastedShot = new File(['png-bytes'], 'clipboard-shot.png', { type: 'image/png' });
+    fireEvent.paste(textarea, {
+      clipboardData: {
+        files: [pastedShot],
+        items: [],
+      },
+    });
+
+    await waitFor(() => {
+      assert.equal(mockUploadImages.mock.calls.length, 1);
+    });
+    await waitFor(() => {
+      const items = screen.getAllByTestId('group-chat-pending-image-item');
+      assert.equal(items.length, 1);
+      assert.equal(items[0].getAttribute('data-upload-status'), 'ready');
+    });
+
+    // 2. Upload a second image via the file picker input, then remove the second image.
+    const pickedImg = new File(['jpg-bytes'], 'design-mockup.jpg', { type: 'image/jpeg' });
+    const fileInput = screen.getByTestId('group-chat-image-input');
+    fireEvent.change(fileInput, { target: { files: [pickedImg] } });
+
+    await waitFor(() => {
+      assert.equal(screen.getAllByTestId('group-chat-pending-image-item').length, 2);
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: '移除图片 design-mockup.jpg' }));
+    assert.equal(screen.getAllByTestId('group-chat-pending-image-item').length, 1);
+
+    // 3. Send with empty text -> automatically uses "[图片]" and attaches uploaded absolute path in artifacts.
+    fireEvent.click(screen.getByRole('button', { name: '发送消息' }));
+    await waitFor(() => {
+      assert.equal(mockSendMessage.mock.calls.length, 1);
+    });
+    assert.equal(mockSendMessage.mock.calls[0][0].content, '[图片]');
+    assert.deepEqual(mockSendMessage.mock.calls[0][0].artifacts, [
+      '/Users/wangjintao/.cloudcli/assets/clipboard-shot.png',
+    ]);
+    assert.equal(screen.queryByTestId('group-chat-pending-images'), null);
+  } finally {
+    URL.createObjectURL = origCreateObjectURL;
+    URL.revokeObjectURL = origRevokeObjectURL;
+  }
+});
+
+test('GroupChatMessageCard renders ~/.cloudcli/assets/ images inline as thumbnails with lightbox preview and preserves non-image file pills', async () => {
+  const origCreateObjectURL = URL.createObjectURL;
+  URL.createObjectURL = vi.fn(() => 'blob:asset-demo-png');
+
+  try {
+    const imageAndFileMessage: GroupMessage = {
+      id: 601,
+      msgUid: 'uid-601',
+      channelId: 'group',
+      senderType: 'user',
+      senderName: '我',
+      nodeId: 'local',
+      nodeName: 'MacBook',
+      taskId: null,
+      taskTitle: null,
+      sessionId: null,
+      provider: null,
+      kind: 'chat',
+      background: null,
+      conclusion: null,
+      content: '[图片]',
+      artifacts: [
+        '/Users/wangjintao/.cloudcli/assets/ui-screenshot.png',
+        'src/modules/group-chat/GroupChatSidebar.tsx',
+      ],
+      mentions: [],
+      needsUserAttention: false,
+      createdAt: '2026-12-04T15:45:00.000Z',
+    };
+
+    render(<GroupChatMessageCard message={imageAndFileMessage} onOpenArtifact={mockOpenTaskFile} />);
+
+    // Pure "[图片]" caption is omitted when inline images render; non-image artifact stays a file capsule.
+    assert.equal(screen.queryByTestId('group-message-body'), null);
+    assert.ok(screen.getByRole('button', { name: 'GroupChatSidebar.tsx' }));
+
+    // Authenticated image blob loads and renders inside the bubble thumbnail grid.
+    const thumb = await screen.findByTestId('group-chat-image-thumb');
+    assert.equal(mockFetchAssetImage.mock.calls[0][0], 'ui-screenshot.png');
+    const thumbImg = thumb.querySelector('img');
+    assert.equal(thumbImg?.getAttribute('src'), 'blob:asset-demo-png');
+
+    // Clicking the thumbnail opens the minimalist fullscreen lightbox (no "在标签页打开" top bar) with zoom/rotate/reset/download controls.
+    fireEvent.click(thumb);
+    const lightbox = await screen.findByTestId('group-chat-image-lightbox');
+    assert.equal(Boolean(within(lightbox).queryByRole('button', { name: '在标签页打开' })), false);
+    assert.equal(within(lightbox).getByTestId('image-lightbox-zoom-level').textContent, '100%');
+    fireEvent.click(within(lightbox).getByRole('button', { name: '放大' }));
+    assert.equal(within(lightbox).getByTestId('image-lightbox-zoom-level').textContent, '125%');
+    fireEvent.click(within(lightbox).getByRole('button', { name: '顺时针旋转 90°' }));
+    assert.equal(within(lightbox).getByTestId('image-lightbox-img').getAttribute('data-rotation'), '90');
+    fireEvent.click(within(lightbox).getByRole('button', { name: '重置缩放' }));
+    assert.equal(within(lightbox).getByTestId('image-lightbox-zoom-level').textContent, '100%');
+    fireEvent.click(within(lightbox).getByRole('button', { name: '关闭图片预览' }));
+    assert.equal(Boolean(screen.queryByTestId('group-chat-image-lightbox')), false);
+  } finally {
+    URL.createObjectURL = origCreateObjectURL;
+  }
+});
+
+test('enlarged avatars, spacious composer textarea, and omitted duplicate mention pill footer under bubbles', async () => {
+  const mentionMsg: GroupMessage = {
+    id: 701,
+    msgUid: 'uid-701',
+    channelId: 'group',
+    senderType: 'member',
+    senderName: 'Windows训练',
+    nodeId: 'node-win',
+    nodeName: 'Win工作机',
+    taskId: 'win-train',
+    taskTitle: 'Windows训练',
+    sessionId: 'sess-win',
+    provider: 'codex',
+    kind: 'chat',
+    background: null,
+    conclusion: null,
+    content: '已同步给 @星期五 请核对。',
+    artifacts: ['src/modules/group-chat/GroupChatAvatar.tsx'],
+    mentions: ['星期五', 'task-management'],
+    needsUserAttention: false,
+    createdAt: '2026-12-04T15:50:00.000Z',
+  };
+  const groupedFollowUp: GroupMessage = {
+    ...mentionMsg,
+    id: 702,
+    msgUid: 'uid-702',
+    content: '补充说明。',
+    artifacts: [],
+    mentions: [],
+    createdAt: '2026-12-04T15:50:30.000Z',
+  };
+
+  mockListMessages.mockImplementation(async () =>
+    makeJsonResponse({
+      channelId: 'group',
+      messages: [mentionMsg, groupedFollowUp],
+      hasMore: false,
+      latestId: 702,
+      cursor: { readerId: 'user:local', channelId: 'group', lastMessageId: 702, updatedAt: '' },
+      unreadCount: 0,
+      totalUnreadCount: 0,
+    }),
+  );
+
+  renderWorkspaceGroupChat({ initialTabOpen: true, withChannelSidebar: true });
+
+  // 1. Message bubble avatar is 32px (h-8 w-8) frameless sprite (no ring-1 / circular backdrop); grouped spacer aligns at h-8 w-8.
+  const firstCard = await screen.findByTestId('group-message-701');
+  const secondCard = screen.getByTestId('group-message-702');
+  const bubbleAvatar = firstCard.querySelector('[data-avatar-kind="pokemon"]');
+  assert.ok(bubbleAvatar?.className.includes('h-8 w-8'));
+  assert.equal(bubbleAvatar?.className.includes('ring-1'), false);
+  assert.equal(bubbleAvatar?.className.includes('rounded-full'), false);
+  const bubbleSprite = bubbleAvatar?.querySelector('img');
+  assert.ok(bubbleSprite?.className.includes('object-contain'));
+  assert.ok(secondCard.querySelector('span[aria-hidden="true"].h-8.w-8'));
+
+  // 2. Duplicate @mention footer pills are NOT rendered beneath the bubble (body text & artifact pills remain).
+  assert.equal(firstCard.querySelector('footer'), null);
+  assert.equal(within(firstCard).queryByText('@task-management'), null);
+  assert.ok(within(firstCard).getByRole('button', { name: 'GroupChatAvatar.tsx' }));
+
+  // 3. Left channel list uses 28px (h-7 w-7) dual stacked frameless avatars for Friday ↔ Agent DM (Arceus + Agent);
+  //    compact right members bar uses 20px (h-5 w-5) single-line rows in w-[204px].
+  const dmRow = await screen.findByTestId('chat-channel-item-dm:task:local:_friday__task:node-win:win-train');
+  const dmDualAvatar = dmRow.querySelector('[data-avatar-kind="dual-pokemon"]');
+  assert.ok(dmDualAvatar?.className.includes('h-7 w-7'));
+  const dmSprites = dmDualAvatar?.querySelectorAll('[data-avatar-kind="pokemon"]') ?? [];
+  assert.equal(dmSprites.length, 2);
+  assert.equal(dmSprites[0]?.getAttribute('data-pokemon-id'), String(FRIDAY_POKEMON.id));
+
+  const membersSidebar = screen.getByTestId('group-chat-members-sidebar');
+  assert.ok(membersSidebar.className.includes('w-[204px]'));
+  const memberRow = await screen.findByTestId('chat-member-row-node-win-win-train-sess-win');
+  const memberAvatar = memberRow.querySelector('[data-avatar-kind="pokemon"]');
+  assert.ok(memberAvatar?.className.includes('h-5 w-5'));
+  // Compact single-line row omits second-line provider/status text (keeps full info in hover title).
+  assert.equal(memberRow.textContent?.includes('CODEX'), false);
+  assert.ok(memberRow.getAttribute('title')?.includes('CODEX'));
+  assert.ok(screen.getByTestId('chat-member-task-group-node-win-win-train').textContent?.includes('Win'));
+  assert.equal(screen.getByTestId('chat-member-task-group-local-_friday').textContent?.includes('MacBook'), false);
+
+  // 4. Composer textarea is taller/more spacious (min-h-[88px] max-h-[220px]), and @ mention popup avatar is 28px (h-7 w-7).
+  const textarea = screen.getByLabelText('发送工作群消息') as HTMLTextAreaElement;
+  assert.ok(textarea.className.includes('min-h-[88px]'));
+  assert.ok(textarea.className.includes('max-h-[220px]'));
+
+  fireEvent.change(textarea, { target: { value: '@', selectionStart: 1 } });
+  const mentionMenu = await screen.findByTestId('group-chat-mention-menu');
+  const mentionAvatar = mentionMenu.querySelector('[data-avatar-kind="pokemon"]');
+  assert.ok(mentionAvatar?.className.includes('h-6 w-6'));
+});
+
+test('groups session-level members under task headers, gives each session a dedicated Pokémon, and collapses dormant history by default', async () => {
+  const makeSessionRecord = (
+    overrides: Partial<GroupMemberRecord> & Pick<GroupMemberRecord, 'memberId' | 'taskId' | 'taskTitle' | 'sessionId' | 'alive' | 'busy'>,
+  ): GroupMemberRecord => ({
+    nodeId: 'local',
+    nodeName: 'MacBook',
+    taskStatus: 'in_progress',
+    repos: [],
+    provider: 'agy',
+    sessionLabel: null,
+    role: 'member',
+    mentionHandle: `@${overrides.taskId}`,
+    state: overrides.busy ? 'running' : overrides.alive ? 'idle' : 'unknown',
+    userTypingActive: false,
+    lastMessageAt: null,
+    messageCount: 0,
+    ...overrides,
+  });
+
+  // Verify 1 session = 1 dedicated Pokémon from the 1,023 pool (excluding #25 and #493).
+  const pokeA = getPokemonAvatarForTask('task-management', 'local', 'A', 'live-a');
+  const pokeB = getPokemonAvatarForTask('task-management', 'local', 'B', 'live-b');
+  assert.notEqual(pokeA.id, 25);
+  assert.notEqual(pokeA.id, 493);
+  assert.notEqual(pokeB.id, 25);
+  assert.notEqual(pokeB.id, 493);
+  assert.notEqual(pokeA.id, pokeB.id);
+
+  const multiSessionMembers: GroupMemberRecord[] = [
+    // _friday: 1 busy + 2 offline -> active group with 1 live session + 2 tucked history sessions
+    makeSessionRecord({ memberId: 'local:_friday:s1', taskId: '_friday', taskTitle: '星期五', sessionId: 's1', sessionLabel: '总控', role: 'owner', mentionHandle: '@星期五', alive: true, busy: true, messageCount: 1 }),
+    makeSessionRecord({ memberId: 'local:_friday:s2', taskId: '_friday', taskTitle: '星期五', sessionId: 's2', sessionLabel: '旧会话A', role: 'owner', mentionHandle: '@星期五', provider: 'codex', alive: false, busy: false }),
+    makeSessionRecord({ memberId: 'local:_friday:s3', taskId: '_friday', taskTitle: '星期五', sessionId: 's3', sessionLabel: '旧会话B', role: 'owner', mentionHandle: '@星期五', provider: 'claude', alive: false, busy: false }),
+    // task-management: 2 alive sessions + 1 exited -> both alive sessions visible under one task header
+    makeSessionRecord({ memberId: 'local:task-management:old', taskId: 'task-management', taskTitle: 'Agent 任务管理系统', sessionId: 'old', sessionLabel: '历史排查', repos: ['claudecodeui'], alive: false, busy: false, state: 'exited' }),
+    makeSessionRecord({ memberId: 'local:task-management:live-a', taskId: 'task-management', taskTitle: 'Agent 任务管理系统', sessionId: 'live-a', sessionLabel: '前端总装', repos: ['claudecodeui'], alive: true, busy: true, messageCount: 4 }),
+    makeSessionRecord({ memberId: 'local:task-management:live-b', taskId: 'task-management', taskTitle: 'Agent 任务管理系统', sessionId: 'live-b', sessionLabel: '看板优化', repos: ['claudecodeui'], alive: true, busy: false, messageCount: 2 }),
+    // pet-collar-promo: 2 offline sessions -> collapsed under dormant section by default
+    makeSessionRecord({ memberId: 'local:pet-collar-promo:p1', taskId: 'pet-collar-promo', taskTitle: '宠物项圈宣传', sessionId: 'p1', sessionLabel: '调研方案', provider: 'codex', alive: false, busy: false }),
+    makeSessionRecord({ memberId: 'local:pet-collar-promo:p2', taskId: 'pet-collar-promo', taskTitle: '宠物项圈宣传', sessionId: 'p2', sessionLabel: '落地页', provider: 'codex', alive: false, busy: false }),
+    // Remote _friday ghost must be filtered out so only local Friday appears.
+    makeSessionRecord({ memberId: 'node-win:_friday:ghost', nodeId: 'node-win', nodeName: 'DESKTOP-TAC2FP7', taskId: '_friday', taskTitle: '星期五', sessionId: 'ghost', role: 'owner', alive: false, busy: false }),
+  ];
+
+  const dormantUnassigned: GroupUnassignedTaskRecord[] = [
+    {
+      nodeId: 'local',
+      nodeName: 'MacBook',
+      taskId: 'beta-dormant',
+      taskTitle: 'Beta 休眠任务',
+      taskStatus: 'in_progress',
+      repos: [],
+      role: 'member',
+      mentionHandle: '@beta-dormant',
+    },
+  ];
+
+  mockListMembers.mockImplementation(async () =>
+    makeJsonResponse({
+      members: multiSessionMembers,
+      unassignedTasks: dormantUnassigned,
+      nodes: [{ nodeId: 'local', nodeName: 'MacBook', reachable: true, isLocal: true }],
+      queriedAt: '2026-12-04T15:52:00.000Z',
+    }),
+  );
+
+  renderWorkspaceGroupChat({ initialTabOpen: true, withChannelSidebar: true });
+
+  // 1. Online count reflects live session count (3: 总控 + 前端总装 + 看板优化).
+  const onlineBadge = await screen.findByTestId('chat-members-online-count');
+  assert.equal(onlineBadge.textContent, '3 在线');
+
+  // 2. Flat task-grouped list: no nested collapse drawers, active members first with color avatars, offline members directly below with grayscale opacity-55 avatars.
+  assert.equal(screen.queryByTestId('members-dormant-toggle'), null);
+  assert.equal(screen.queryByTestId('chat-member-group-history-local-task-management'), null);
+  assert.equal(screen.getByTestId('group-chat-members-sidebar').textContent?.includes('历史会话'), false);
+
+  const taskMgmtGroup = screen.getByTestId('chat-member-task-group-local-task-management');
+  assert.ok(within(taskMgmtGroup).getByText('Agent 任务管理系统'));
+  const liveARow = within(taskMgmtGroup).getByTestId('chat-member-row-local-task-management-live-a');
+  const liveBRow = within(taskMgmtGroup).getByTestId('chat-member-row-local-task-management-live-b');
+  const oldRow = within(taskMgmtGroup).getByTestId('chat-member-row-local-task-management-old');
+  assert.equal(liveARow.getAttribute('data-member-status'), 'busy');
+  assert.equal(liveBRow.getAttribute('data-member-status'), 'idle');
+  assert.equal(oldRow.getAttribute('data-member-status'), 'offline');
+  assert.ok(liveARow.textContent?.includes('前端总装'));
+  assert.ok(liveBRow.textContent?.includes('看板优化'));
+  assert.ok(oldRow.textContent?.includes('历史排查'));
+  // Colorful avatar for online vs grayed-out avatar for offline dormant member.
+  assert.equal(liveARow.querySelector('[data-avatar-kind="pokemon"]')?.getAttribute('data-avatar-offline'), 'false');
+  const oldAvatar = oldRow.querySelector('[data-avatar-kind="pokemon"]');
+  assert.equal(oldAvatar?.getAttribute('data-avatar-offline'), 'true');
+  assert.ok(oldAvatar?.className.includes('grayscale'));
+  assert.ok(oldAvatar?.className.includes('opacity-60'));
+
+  // 3. Dormant tasks render directly in the flat list (after active groups); remote _friday ghost is filtered out.
+  assert.ok(screen.getByTestId('chat-member-task-group-local-pet-collar-promo'));
+  assert.ok(screen.getByTestId('chat-member-task-group-local-beta-dormant'));
+  assert.equal(screen.queryByTestId('chat-member-task-group-node-win-_friday'), null);
+
+  // 4. "+ 发起单聊" popover lists active sessions + dormant tasks and sends session-level DM payload.
+  fireEvent.click(screen.getByTestId('chat-new-dm-button'));
+  const popover = screen.getByTestId('chat-new-dm-popover');
+  const liveABtn = within(popover).getByTestId('chat-dm-candidate-local-task-management-live-a');
+  assert.equal(liveABtn.getAttribute('data-candidate-status'), 'busy');
+  fireEvent.click(liveABtn);
+  await waitFor(() => {
+    assert.equal(mockEnsureDmChannel.mock.calls.length, 1);
+  });
+  assert.deepEqual(mockEnsureDmChannel.mock.calls[0][0], {
+    toMemberId: 'local:task-management:live-a',
+    toTaskId: 'task-management',
+    toNodeId: 'local',
+    toSessionId: 'live-a',
+  });
+});
+
+test('auto-loads older history near top with spinner and scroll anchoring, plus floating jump-to-bottom / new-message pill', async () => {
+  const makeMsg = (id: number, text: string): GroupMessage => ({
+    id,
+    msgUid: `uid-page-${id}`,
+    channelId: 'group',
+    senderType: 'member',
+    senderName: 'Windows训练',
+    nodeId: 'node-win',
+    nodeName: 'Win工作机',
+    taskId: 'win-train',
+    taskTitle: 'Windows训练',
+    sessionId: 'sess-win',
+    provider: 'codex',
+    kind: 'chat',
+    background: null,
+    conclusion: null,
+    content: text,
+    artifacts: [],
+    mentions: [],
+    needsUserAttention: false,
+    createdAt: new Date(Date.parse('2026-12-04T15:00:00.000Z') + id * 10_000).toISOString(),
+  });
+
+  const latestPage = Array.from({ length: 12 }, (_, idx) => makeMsg(21 + idx, `最新消息 #${21 + idx}`));
+  const olderPage = Array.from({ length: 10 }, (_, idx) => makeMsg(11 + idx, `更早历史 #${11 + idx}`));
+
+  let resolveOlderPage: ((res: Response) => void) | null = null;
+  mockListMessages.mockImplementation(async (params?: { channelId?: string; beforeId?: number; limit?: number }) => {
+    if (params?.beforeId) {
+      return new Promise<Response>((resolve) => {
+        resolveOlderPage = resolve;
+      });
+    }
+    return makeJsonResponse({
+      channelId: 'group',
+      messages: latestPage,
+      hasMore: true,
+      latestId: 32,
+      cursor: { readerId: 'user:local', channelId: 'group', lastMessageId: 32, updatedAt: '' },
+      unreadCount: 0,
+      totalUnreadCount: 0,
+    });
+  });
+
+  renderWorkspaceGroupChat({ initialTabOpen: true });
+
+  await screen.findByTestId('group-message-32');
+  // 1. Initial load uses lightweight PAGE_SIZE = 20.
+  assert.equal(mockListMessages.mock.calls[0]?.[0]?.limit, 20);
+
+  const listEl = screen.getByTestId('group-chat-message-list');
+  let mockScrollHeight = 1200;
+  Object.defineProperty(listEl, 'clientHeight', { configurable: true, get: () => 400 });
+  Object.defineProperty(listEl, 'scrollHeight', { configurable: true, get: () => mockScrollHeight });
+
+  // 2. Scroll away from bottom (distanceFromBottom = 1200 - 30 - 400 = 770 > 240) and near top (scrollTop = 30 <= 80).
+  listEl.scrollTop = 30;
+  fireEvent.scroll(listEl);
+
+  // Floating "回到底部" pill appears immediately and top auto-load spinner shows while request is in flight.
+  const jumpPill = await screen.findByTestId('group-chat-scroll-to-bottom');
+  assert.ok(jumpPill.textContent?.includes('回到底部'));
+  assert.ok(await screen.findByTestId('group-chat-loading-older'));
+  assert.equal(mockListMessages.mock.calls.length, 2);
+  assert.deepEqual(mockListMessages.mock.calls[1]?.[0], {
+    channelId: 'group',
+    beforeId: 21,
+    limit: 20,
+  });
+
+  // 3. Simulate older page prepending (+900px taller) -> useLayoutEffect anchors scrollTop = 30 + 900 = 930.
+  mockScrollHeight = 2100;
+  await act(async () => {
+    resolveOlderPage?.(
+      makeJsonResponse({
+        channelId: 'group',
+        messages: olderPage,
+        hasMore: false,
+        latestId: 32,
+        cursor: { readerId: 'user:local', channelId: 'group', lastMessageId: 32, updatedAt: '' },
+        unreadCount: 0,
+        totalUnreadCount: 0,
+      }),
+    );
+  });
+
+  await screen.findByTestId('group-message-11');
+  assert.equal(screen.queryByTestId('group-chat-loading-older'), null);
+  assert.ok(screen.getByTestId('group-chat-history-end'));
+  assert.equal(listEl.scrollTop, 930);
+
+  // 4. New WS message arrives while reading history -> must NOT yank scrollTop to bottom, updates pill to "1 条新消息".
+  const ws = createdSockets[0];
+  assert.ok(ws);
+  const liveMsg = makeMsg(33, '刚到的实时新消息');
+  act(() => {
+    ws.onmessage?.(
+      new MessageEvent('message', {
+        data: JSON.stringify({
+          type: 'group_chat.message',
+          channelId: 'group',
+          message: liveMsg,
+          channelUnreadCount: 1,
+          totalUnreadCount: 1,
+        }),
+      }),
+    );
+  });
+
+  await screen.findByTestId('group-message-33');
+  assert.equal(listEl.scrollTop, 930);
+  const newMsgPill = screen.getByTestId('group-chat-scroll-to-bottom');
+  assert.ok(newMsgPill.textContent?.includes('1 条新消息'));
+
+  // 5. Clicking the floating pill scrolls to bottom, clears the pill, and marks #33 as read.
+  mockMarkRead.mockClear();
+  fireEvent.click(newMsgPill);
+  assert.equal(listEl.scrollTop, mockScrollHeight);
+  assert.equal(screen.queryByTestId('group-chat-scroll-to-bottom'), null);
+  await waitFor(() => {
+    assert.equal(mockMarkRead.mock.calls.length, 1);
+  });
+  assert.deepEqual(mockMarkRead.mock.calls[0]?.[0], {
+    channelId: 'group',
+    lastMessageId: 33,
+  });
+});
+
+test('GroupChatMessageCard renders local Mac and remote Windows agent artifact images inline via /api/group/artifact-image with lightbox and graceful fallback', async () => {
+  const origCreateObjectURL = URL.createObjectURL;
+  let seq = 0;
+  URL.createObjectURL = vi.fn(() => `blob:artifact-preview-${++seq}`);
+
+  try {
+    const localMacMsg: GroupMessage = {
+      id: 801,
+      msgUid: 'uid-801',
+      channelId: 'group',
+      senderType: 'member',
+      senderName: 'ADAS 开发',
+      nodeId: 'local',
+      nodeName: 'MacBook',
+      taskId: 'adas-development',
+      taskTitle: 'ADAS 开发',
+      sessionId: 'sess-adas',
+      provider: 'agy',
+      kind: 'chat',
+      background: null,
+      conclusion: null,
+      content: '这是 Mac 本机跑出来的曲线图：',
+      artifacts: ['/Users/wangjintao/workbench/tasks/adas-development/sandbox/loss_curve.png'],
+      mentions: [],
+      needsUserAttention: false,
+      createdAt: '2026-12-04T16:41:00.000Z',
+    };
+
+    const remoteWinMsg: GroupMessage = {
+      id: 802,
+      msgUid: 'uid-802',
+      channelId: 'group',
+      senderType: 'member',
+      senderName: '训练主进程',
+      nodeId: 'node-win',
+      nodeName: 'Win工作机',
+      taskId: 'win-train',
+      taskTitle: 'Windows训练',
+      sessionId: 'sess-win',
+      provider: 'codex',
+      kind: 'chat',
+      background: null,
+      conclusion: null,
+      content: '这是 Windows 远程产出的验证图和缺失图：',
+      artifacts: [
+        'D:/workbench/tasks/win-train/sandbox/val_metrics.WEBP',
+        'D:/workbench/tasks/win-train/sandbox/missing_plot.jpg',
+      ],
+      mentions: [],
+      needsUserAttention: false,
+      createdAt: '2026-12-04T16:42:00.000Z',
+    };
+
+    mockFetchArtifactImage.mockImplementation(async (artifactPath: string, nodeId?: string) => {
+      if (artifactPath.includes('missing_plot.jpg')) {
+        return new Response('Not Found', { status: 404 });
+      }
+      return new Response(new Blob([`img:${nodeId}:${artifactPath}`], { type: 'image/png' }), {
+        status: 200,
+        headers: { 'Content-Type': 'image/png' },
+      });
+    });
+
+    const { rerender } = render(
+      <GroupChatMessageCard message={localMacMsg} onOpenArtifact={mockOpenTaskFile} />,
+    );
+
+    // 1. Local Mac workbench image routes through api.groupChat.artifactImage(path, 'local'), NOT /api/assets/images.
+    const macThumb = await screen.findByRole('button', { name: '预览图片 loss_curve.png' });
+    assert.equal(mockFetchAssetImage.mock.calls.length, 0);
+    assert.deepEqual(mockFetchArtifactImage.mock.calls[0], [
+      '/Users/wangjintao/workbench/tasks/adas-development/sandbox/loss_curve.png',
+      'local',
+    ]);
+    fireEvent.click(macThumb);
+    const macLightbox = await screen.findByTestId('group-chat-image-lightbox');
+    assert.equal(Boolean(within(macLightbox).queryByRole('button', { name: '在标签页打开' })), false);
+    assert.equal(within(macLightbox).getByRole('link', { name: '下载原图' }).getAttribute('download'), 'loss_curve.png');
+    fireEvent.click(within(macLightbox).getByRole('button', { name: '关闭图片预览' }));
+
+    // 2. Remote Windows image carries nodeId='node-win'; failed 404 image gracefully falls back to file capsule.
+    rerender(<GroupChatMessageCard message={remoteWinMsg} onOpenArtifact={mockOpenTaskFile} />);
+
+    const winThumb = await screen.findByRole('button', { name: '预览图片 val_metrics.WEBP' });
+    assert.deepEqual(mockFetchArtifactImage.mock.calls[1], [
+      'D:/workbench/tasks/win-train/sandbox/val_metrics.WEBP',
+      'node-win',
+    ]);
+    fireEvent.click(winThumb);
+    const winLightbox = await screen.findByTestId('group-chat-image-lightbox');
+    assert.equal(within(winLightbox).getByRole('link', { name: '下载原图' }).getAttribute('download'), 'val_metrics.WEBP');
+    fireEvent.keyDown(window, { key: 'Escape' });
+    assert.equal(Boolean(screen.queryByTestId('group-chat-image-lightbox')), false);
+
+    const fallbackBtn = await screen.findByRole('button', { name: 'missing_plot.jpg' });
+    fireEvent.click(fallbackBtn);
+    assert.deepEqual(mockOpenTaskFile.mock.calls.at(-1), [
+      'D:/workbench/tasks/win-train/sandbox/missing_plot.jpg',
+      'node-win',
+    ]);
+  } finally {
+    URL.createObjectURL = origCreateObjectURL;
+  }
+});
+
+test('auto-routes cross-machine Windows/Mac artifact paths to the owning node and prefixes single-repo relative paths', async () => {
+  const origCreateObjectURL = URL.createObjectURL;
+  URL.createObjectURL = vi.fn(() => 'blob:cross-node-artifact') as typeof URL.createObjectURL;
+
+  try {
+    const crossNodeMessages: GroupMessage[] = [
+      {
+        id: 901,
+        msgUid: 'uid-901',
+        channelId: 'group',
+        senderType: 'member',
+        senderName: 'ADAS 开发',
+        nodeId: 'local',
+        nodeName: 'MacBook',
+        taskId: 'friday-group-chat',
+        taskTitle: 'Agent 工作群',
+        sessionId: 'sess-adas',
+        provider: 'agy',
+        kind: 'chat',
+        background: null,
+        conclusion: null,
+        content: '附带远端 Windows 诊断图、远端日志以及本仓相对路径：',
+        artifacts: [
+          'D:/workbench/tasks/ego-speed-train/sandbox/r3_dip_frames_diag.png',
+          'D:/workbench/tasks/ego-speed-train/sandbox/diag.log',
+          'src/modules/group-chat/GroupChatSidebar.tsx',
+          'claudecodeui/src/shared/api.ts',
+          'tasks/friday-group-chat/README.md',
+        ],
+        mentions: [],
+        needsUserAttention: false,
+        createdAt: '2026-12-04T17:05:00.000Z',
+      },
+      {
+        id: 902,
+        msgUid: 'uid-902',
+        channelId: 'group',
+        senderType: 'member',
+        senderName: 'Windows训练',
+        nodeId: 'node-win',
+        nodeName: 'Win工作机',
+        taskId: 'win-train',
+        taskTitle: 'Windows训练',
+        sessionId: 'sess-win',
+        provider: 'codex',
+        kind: 'chat',
+        background: null,
+        conclusion: null,
+        content: '引用 Mac 本机图：',
+        artifacts: ['/Users/wangjintao/workbench/tasks/adas-development/sandbox/mac_view.png'],
+        mentions: [],
+        needsUserAttention: false,
+        createdAt: '2026-12-04T17:06:00.000Z',
+      },
+    ];
+
+    mockListMessages.mockResolvedValue(
+      makeJsonResponse({
+        channelId: 'group',
+        messages: crossNodeMessages,
+        hasMore: false,
+        latestId: 902,
+        unreadCount: 0,
+        totalUnreadCount: 0,
+      }),
+    );
+
+    mockFetchArtifactImage.mockImplementation(async (artifactPath: string, nodeId?: string) => (
+      new Response(new Blob([`img:${nodeId}:${artifactPath}`], { type: 'image/png' }), {
+        status: 200,
+        headers: { 'Content-Type': 'image/png' },
+      })
+    ));
+
+    renderWorkspaceGroupChat({ initialTabOpen: true });
+
+    // 1. Windows D:/ image attached on a Mac ('local') message auto-routes to paired remote 'node-win'.
+    const winThumb = await screen.findByRole('button', { name: '预览图片 r3_dip_frames_diag.png' });
+    assert.ok(
+      mockFetchArtifactImage.mock.calls.some(
+        (call) => call[0] === 'D:/workbench/tasks/ego-speed-train/sandbox/r3_dip_frames_diag.png' && call[1] === 'node-win',
+      ),
+    );
+    fireEvent.click(winThumb);
+    const winLightbox = await screen.findByTestId('group-chat-image-lightbox');
+    assert.equal(within(winLightbox).getByRole('link', { name: '下载原图' }).getAttribute('download'), 'r3_dip_frames_diag.png');
+    fireEvent.click(within(winLightbox).getByRole('button', { name: '关闭图片预览' }));
+
+    // 2. Windows D:/ non-image file attached on a Mac ('local') message also opens on 'node-win'.
+    fireEvent.click(screen.getByRole('button', { name: 'diag.log' }));
+    assert.deepEqual(mockOpenTaskFile.mock.calls.at(-1), [
+      'D:/workbench/tasks/ego-speed-train/sandbox/diag.log',
+      'node-win',
+    ]);
+
+    // 3. Single-repo relative path gets prefixed with `claudecodeui/`; already-prefixed & `tasks/` stay untouched.
+    fireEvent.click(screen.getByRole('button', { name: 'GroupChatSidebar.tsx' }));
+    assert.deepEqual(mockOpenTaskFile.mock.calls.at(-1), [
+      'claudecodeui/src/modules/group-chat/GroupChatSidebar.tsx',
+    ]);
+
+    fireEvent.click(screen.getByRole('button', { name: 'api.ts' }));
+    assert.deepEqual(mockOpenTaskFile.mock.calls.at(-1), [
+      'claudecodeui/src/shared/api.ts',
+    ]);
+
+    fireEvent.click(screen.getByRole('button', { name: 'README.md' }));
+    assert.deepEqual(mockOpenTaskFile.mock.calls.at(-1), [
+      'tasks/friday-group-chat/README.md',
+    ]);
+
+    // 4. Mac /Users/... image attached on a Windows ('node-win') message auto-routes back to 'local'.
+    const macThumb = await screen.findByRole('button', { name: '预览图片 mac_view.png' });
+    assert.ok(
+      mockFetchArtifactImage.mock.calls.some(
+        (call) => call[0] === '/Users/wangjintao/workbench/tasks/adas-development/sandbox/mac_view.png' && call[1] === 'local',
+      ),
+    );
+    fireEvent.click(macThumb);
+    const macLightbox = await screen.findByTestId('group-chat-image-lightbox');
+    assert.equal(within(macLightbox).getByRole('link', { name: '下载原图' }).getAttribute('download'), 'mac_view.png');
+    fireEvent.click(within(macLightbox).getByRole('button', { name: '关闭图片预览' }));
+  } finally {
+    URL.createObjectURL = origCreateObjectURL;
+  }
+});
+
+test('prefers structured message.attachments (Hub asset images + explicit-node files) over legacy artifacts', async () => {
+  const origCreateObjectURL = URL.createObjectURL;
+  URL.createObjectURL = vi.fn(() => 'blob:structured-hub-asset') as typeof URL.createObjectURL;
+
+  try {
+    const structuredMsg: GroupMessage = {
+      id: 950,
+      msgUid: 'uid-950',
+      channelId: 'group',
+      senderType: 'member',
+      senderName: 'Windows训练',
+      nodeId: 'local',
+      nodeName: 'MacBook',
+      taskId: 'win-train',
+      taskTitle: 'Windows训练',
+      sessionId: 'sess-win',
+      provider: 'codex',
+      kind: 'chat',
+      background: null,
+      conclusion: null,
+      content: '已归档结构化图片与显式节点文件：',
+      artifacts: ['/should-not-be-used-when-attachments-present.png'],
+      attachments: [
+        {
+          kind: 'image',
+          filename: '1796131897-r3_dip.png',
+          url: '/api/assets/images/1796131897-r3_dip.png',
+          name: 'r3_dip.png',
+          nodeId: 'node-win',
+          originalPath: 'D:/workbench/tasks/ego-speed-train/sandbox/r3_dip.png',
+        },
+        {
+          kind: 'file',
+          nodeId: 'node-win',
+          path: 'D:/workbench/tasks/ego-speed-train/sandbox/report.md',
+          name: 'report.md',
+        },
+      ],
+      mentions: [],
+      needsUserAttention: false,
+      createdAt: '2026-12-04T17:10:00.000Z',
+    };
+
+    mockListMessages.mockResolvedValue(
+      makeJsonResponse({
+        channelId: 'group',
+        messages: [structuredMsg],
+        hasMore: false,
+        latestId: 950,
+        unreadCount: 0,
+        totalUnreadCount: 0,
+      }),
+    );
+
+    renderWorkspaceGroupChat({ initialTabOpen: true });
+
+    // Structured image loads via Hub asset store api.assets.image(filename), NOT api.groupChat.artifactImage.
+    const thumb = await screen.findByRole('button', { name: '预览图片 r3_dip.png' });
+    assert.deepEqual(mockFetchAssetImage.mock.calls[0], ['1796131897-r3_dip.png']);
+    assert.equal(mockFetchArtifactImage.mock.calls.length, 0);
+
+    // Clicking the thumbnail opens the minimalist built-in lightbox (no "在标签页打开" button).
+    fireEvent.click(thumb);
+    const lightbox = await screen.findByTestId('group-chat-image-lightbox');
+    assert.equal(Boolean(within(lightbox).queryByRole('button', { name: '在标签页打开' })), false);
+    assert.equal(within(lightbox).getByRole('link', { name: '下载原图' }).getAttribute('download'), 'r3_dip.png');
+    fireEvent.click(within(lightbox).getByRole('button', { name: '关闭图片预览' }));
+
+    // Structured file capsule opens explicit path + nodeId directly.
+    fireEvent.click(screen.getByRole('button', { name: 'report.md' }));
+    assert.deepEqual(mockOpenTaskFile.mock.calls.at(-1), [
+      'D:/workbench/tasks/ego-speed-train/sandbox/report.md',
+      'node-win',
+    ]);
+  } finally {
+    URL.createObjectURL = origCreateObjectURL;
+  }
+});
+
+test('supports click-to-DM on bubble avatar/name, member Terminal hover action, and valid Tailwind mention highlight + scrollIntoView', async () => {
+  const scrollIntoViewSpy = vi.fn();
+  const originalScrollIntoView = Element.prototype.scrollIntoView;
+  Element.prototype.scrollIntoView = scrollIntoViewSpy;
+
+  try {
+    const messagesWithSenders: GroupMessage[] = [
+      {
+        id: 960,
+        msgUid: 'uid-960',
+        channelId: 'group',
+        senderType: 'member',
+        senderName: '训练主进程',
+        nodeId: 'node-win',
+        nodeName: 'Win工作机',
+        taskId: 'win-train',
+        taskTitle: 'Windows训练',
+        sessionId: 'sess-win',
+        provider: 'codex',
+        kind: 'chat',
+        background: null,
+        conclusion: null,
+        content: '训练完成',
+        artifacts: [],
+        mentions: [],
+        needsUserAttention: false,
+        createdAt: '2026-12-04T17:12:00.000Z',
+      },
+      {
+        id: 961,
+        msgUid: 'uid-961',
+        channelId: 'group',
+        senderType: 'owner',
+        senderName: '星期五',
+        nodeId: 'local',
+        nodeName: 'MacBook',
+        taskId: '_friday',
+        taskTitle: '星期五',
+        sessionId: null,
+        provider: null,
+        kind: 'chat',
+        background: null,
+        conclusion: null,
+        content: '收到',
+        artifacts: [],
+        mentions: [],
+        needsUserAttention: false,
+        createdAt: '2026-12-04T17:13:00.000Z',
+      },
+    ];
+
+    mockListMessages.mockResolvedValue(
+      makeJsonResponse({
+        channelId: 'group',
+        messages: messagesWithSenders,
+        hasMore: false,
+        latestId: 961,
+        unreadCount: 0,
+        totalUnreadCount: 0,
+      }),
+    );
+
+    mockListMembers.mockResolvedValue(
+      makeJsonResponse({
+        members: SAMPLE_MEMBERS,
+        unassignedTasks: [
+          {
+            nodeId: 'local',
+            nodeName: 'MacBook',
+            taskId: 'idle-backlog',
+            taskTitle: '待启动任务',
+            taskStatus: 'in_progress',
+            repos: [],
+            role: 'member',
+            mentionHandle: '@待启动任务',
+          },
+        ],
+        nodes: [
+          { nodeId: 'local', nodeName: 'MacBook', reachable: true, isLocal: true },
+          { nodeId: 'node-win', nodeName: 'Win工作机', reachable: true, isLocal: false },
+        ],
+        queriedAt: '2026-12-04T17:13:00.000Z',
+      }),
+    );
+
+    renderWorkspaceGroupChat({ initialTabOpen: true, withChannelSidebar: true });
+
+    // 1. Clicking a member row in the right members sidebar directly opens that member's session terminal
+    //    (and the hover chat bubble icon starts a 1-on-1 DM).
+    const terminalBtn = await screen.findByRole('button', { name: '打开 训练主进程 终端' });
+    assert.ok(terminalBtn.getAttribute('title')?.includes('点击打开终端'));
+    fireEvent.click(terminalBtn);
+    assert.deepEqual(mockOpenTaskSession.mock.calls.at(-1), [
+      { provider: 'codex', id: 'sess-win', label: '训练主进程' },
+      'trainer',
+      'win-train',
+      'node-win',
+    ]);
+
+    const hoverDmBtn = screen.getByRole('button', { name: '与 训练主进程 单聊' });
+    assert.equal(hoverDmBtn.getAttribute('title'), '发起单聊');
+
+    // Unassigned task without sessionId falls back to focusing the task.
+    const unassignedTerminalBtn = screen.getByRole('button', { name: '打开 待启动任务 终端' });
+    fireEvent.click(unassignedTerminalBtn);
+    assert.deepEqual(mockSetFocusedTask.mock.calls.at(-1), ['idle-backlog', 'local']);
+
+    // 2. @ mention menu uses valid Tailwind v3 highlight classes and scrolls highlighted option into view.
+    const textarea = screen.getByLabelText('发送工作群消息') as HTMLTextAreaElement;
+    fireEvent.change(textarea, { target: { value: '@', selectionStart: 1 } });
+    const mentionMenu = await screen.findByTestId('group-chat-mention-menu');
+    assert.ok(mentionMenu.className.includes('bg-popover/95'));
+    assert.ok(!mentionMenu.className.includes('bg-popover/98'));
+
+    fireEvent.keyDown(textarea, { key: 'ArrowDown' });
+    const selectedOption = within(mentionMenu).getByRole('option', { selected: true });
+    assert.ok(selectedOption.className.includes('bg-primary/20'));
+    assert.ok(selectedOption.className.includes('ring-primary/40'));
+    assert.ok(scrollIntoViewSpy.mock.calls.some((call) => call[0]?.block === 'nearest'));
+
+    // 3. Clicking member bubble avatar in group chat directly opens their terminal CLI (never opens a DM).
+    const memberAvatarBtn = await screen.findByTestId('group-message-avatar-terminal-960');
+    assert.equal(memberAvatarBtn.getAttribute('title'), '打开终端 CLI');
+    assert.equal(screen.queryByTestId('group-message-avatar-dm-960'), null);
+    fireEvent.click(memberAvatarBtn);
+    assert.deepEqual(mockOpenTaskSession.mock.calls.at(-1), [
+      { provider: 'codex', id: 'sess-win', label: '训练主进程' },
+      'trainer',
+      'win-train',
+      'node-win',
+    ]);
+    assert.equal(mockEnsureDmChannel.mock.calls.length, 0);
+
+    // Clicking owner sender name in group chat directly opens Friday's live terminal session (never opens a DM).
+    const ownerNameBtn = await screen.findByTestId('group-message-sender-terminal-961');
+    assert.equal(ownerNameBtn.getAttribute('title'), '打开终端 CLI');
+    assert.equal(screen.queryByTestId('group-message-sender-dm-961'), null);
+    fireEvent.click(ownerNameBtn);
+    assert.deepEqual(mockOpenTaskSession.mock.calls.at(-1), [
+      { provider: 'agy', id: 'friday-1', label: '星期五' },
+      undefined,
+      '_friday',
+      'local',
+    ]);
+    assert.equal(mockEnsureDmChannel.mock.calls.length, 0);
+  } finally {
+    Element.prototype.scrollIntoView = originalScrollIntoView;
+  }
+});
+
+test('pins concrete Friday sessions (busy -> idle -> offline) without generic duplicate, and falls back to generic Friday only when none exist', async () => {
+  const makeMember = (
+    overrides: Partial<GroupMemberRecord> & Pick<GroupMemberRecord, 'memberId' | 'taskId' | 'taskTitle'>,
+  ): GroupMemberRecord => ({
+    nodeId: 'local',
+    nodeName: 'MacBook',
+    taskStatus: 'in_progress',
+    repos: [],
+    sessionId: null,
+    provider: 'agy',
+    sessionLabel: null,
+    role: 'member',
+    mentionHandle: `@${overrides.taskTitle}`,
+    alive: false,
+    busy: false,
+    state: 'idle',
+    lastMessageAt: null,
+    messageCount: 0,
+    ...overrides,
+  });
+
+  mockListMembers.mockResolvedValue(
+    makeJsonResponse({
+      members: [
+        makeMember({
+          memberId: 'local:_friday:sess-fast',
+          taskId: '_friday',
+          taskTitle: '星期五',
+          sessionId: 'sess-fast',
+          sessionLabel: 'fast',
+          role: 'owner',
+          alive: false,
+          busy: false,
+        }),
+        makeMember({
+          memberId: 'local:_friday:sess-medium',
+          taskId: '_friday',
+          taskTitle: '星期五',
+          sessionId: 'sess-medium',
+          sessionLabel: 'medium',
+          role: 'owner',
+          alive: true,
+          busy: false,
+        }),
+        makeMember({
+          memberId: 'local:_friday:sess-high',
+          taskId: '_friday',
+          taskTitle: '星期五',
+          sessionId: 'sess-high',
+          sessionLabel: 'high',
+          role: 'owner',
+          alive: true,
+          busy: true,
+        }),
+        makeMember({
+          memberId: 'node-win:win-train:sess-win',
+          nodeId: 'node-win',
+          nodeName: 'Win工作机',
+          taskId: 'win-train',
+          taskTitle: 'Windows训练',
+          sessionId: 'sess-win',
+          sessionLabel: '训练主进程',
+          role: 'member',
+          alive: true,
+          busy: true,
+        }),
+      ],
+      unassignedTasks: [],
+      nodes: [{ nodeId: 'local', nodeName: 'MacBook', reachable: true, isLocal: true }],
+      queriedAt: '2026-12-04T17:28:00.000Z',
+    }),
+  );
+
+  const firstView = renderWorkspaceGroupChat({ initialTabOpen: true });
+  await screen.findByTestId('chat-member-task-group-node-win-win-train');
+
+  const textarea = screen.getByLabelText('发送工作群消息') as HTMLTextAreaElement;
+  fireEvent.change(textarea, { target: { value: '@', selectionStart: 1 } });
+  const menu = await screen.findByTestId('group-chat-mention-menu');
+  const options = within(menu).getAllByRole('option');
+
+  // Concrete Friday sessions pinned first in busy -> idle -> offline order; NO virtual generic Friday duplicate.
+  assert.equal(options.length, 4);
+  assert.equal(within(menu).queryByTestId('mention-option-_friday'), null);
+  assert.deepEqual(
+    options.map((el) => el.getAttribute('data-mention-target')),
+    [
+      'local:_friday:sess-high',
+      'local:_friday:sess-medium',
+      'local:_friday:sess-fast',
+      'node-win:win-train:sess-win',
+    ],
+  );
+  assert.ok(options[0].textContent?.includes('星期五-high'));
+  assert.ok(options[0].textContent?.includes('群主'));
+  assert.ok(options[1].textContent?.includes('星期五-medium'));
+  assert.ok(options[1].textContent?.includes('群主'));
+  assert.ok(options[2].textContent?.includes('星期五-fast'));
+  assert.ok(options[2].textContent?.includes('群主'));
+
+  firstView.unmount();
+
+  // When `_friday` has NO concrete sessions, fall back to generic `primaryFriday`.
+  mockListMembers.mockResolvedValue(
+    makeJsonResponse({
+      members: [
+        makeMember({
+          memberId: 'node-win:win-train:sess-win',
+          nodeId: 'node-win',
+          nodeName: 'Win工作机',
+          taskId: 'win-train',
+          taskTitle: 'Windows训练',
+          sessionId: 'sess-win',
+          sessionLabel: '训练主进程',
+          role: 'member',
+          alive: true,
+          busy: false,
+        }),
+      ],
+      unassignedTasks: [],
+      nodes: [{ nodeId: 'local', nodeName: 'MacBook', reachable: true, isLocal: true }],
+      queriedAt: '2026-12-04T17:29:00.000Z',
+    }),
+  );
+
+  renderWorkspaceGroupChat({ initialTabOpen: true });
+  await screen.findByTestId('chat-member-task-group-node-win-win-train');
+  const fallbackTextarea = screen.getByLabelText('发送工作群消息') as HTMLTextAreaElement;
+  fireEvent.change(fallbackTextarea, { target: { value: '@', selectionStart: 1 } });
+  const fallbackMenu = await screen.findByTestId('group-chat-mention-menu');
+  const fallbackOptions = within(fallbackMenu).getAllByRole('option');
+  assert.equal(fallbackOptions.length, 2);
+  assert.equal(fallbackOptions[0].getAttribute('data-testid'), 'mention-option-_friday');
+  assert.equal(fallbackOptions[0].getAttribute('data-mention-target'), '星期五');
+});
+
+test('renders crisp frameless Master Ball SVG emblem for the main group channel avatar in both sidebar and chat header', async () => {
+  mockListMessages.mockImplementation(async () =>
+    makeJsonResponse({
+      channelId: 'group',
+      messages: [],
+      hasMore: false,
+      latestId: 0,
+      cursor: { readerId: 'user:local', channelId: 'group', lastMessageId: 0, updatedAt: '' },
+      unreadCount: 0,
+      totalUnreadCount: 0,
+    }),
+  );
+  renderWorkspaceGroupChat({ initialTabOpen: true, withChannelSidebar: true });
+
+  await screen.findByTestId('chat-channel-item-group');
+  const leagueBadges = document.querySelectorAll('[data-avatar-kind="group"][data-group-emblem="league-badge"]');
+  // Main Work Group renders the golden League Emblem in left channel sidebar (md: h-7 w-7), chat header (sm: h-6 w-6), and perched composer nameplate (h-6 w-6).
+  assert.equal(leagueBadges.length, 3);
+  assert.ok(leagueBadges[0].className.includes('h-7 w-7'));
+  assert.ok(leagueBadges[1].className.includes('h-6 w-6'));
+  assert.ok(leagueBadges[2].className.includes('h-6 w-6'));
+  assert.equal(leagueBadges[0].className.includes('ring-1'), false);
+  assert.equal(leagueBadges[0].className.includes('shadow-sm'), false);
+  const leagueBadgeSvg = leagueBadges[0].querySelector('svg');
+  assert.equal(leagueBadgeSvg?.getAttribute('viewBox'), '0 0 16 16');
+  assert.equal(leagueBadgeSvg?.getAttribute('shape-rendering'), 'crispEdges');
+  assert.equal(leagueBadges[0].getAttribute('data-project-avatar'), 'badge:league');
+  assert.equal(leagueBadges[1].getAttribute('data-project-avatar'), 'badge:league');
+  assert.equal(leagueBadges[2].getAttribute('data-project-avatar'), 'badge:league');
+
+  const nameplate = screen.getByTestId('chat-composer-nameplate');
+  assert.equal(nameplate.getAttribute('data-nameplate-mode'), 'group');
+  assert.ok(nameplate.textContent?.includes('工作群'));
+  assert.equal(nameplate.textContent?.includes('大师球'), false);
+  assert.equal(nameplate.textContent?.includes('ALL'), false);
+  assert.equal(nameplate.querySelector('.font-pixel-zh'), null);
+  assert.equal(document.querySelectorAll('[data-composer-corner]').length, 4);
+  assert.ok(screen.getByRole('button', { name: '发送消息' }).className.includes('friday-pixel-btn'));
+
+  // Main message list canvas carries subtle dot-matrix texture and empty state renders PixelDinoMark silhouette.
+  await screen.findByText('工作群暂无消息');
+  const messageList = screen.getByTestId('group-chat-message-list');
+  assert.ok(messageList.className.includes('friday-pixel-grid'));
+  assert.ok(messageList.querySelector('[data-testid="pixel-dino-mark"]'));
+});
+
+test('formats user-DM, Friday-DM, and true 2-Agent DM cleanly and displays live typing/busy status bar above composer', async () => {
+  const recentIso = new Date(Date.now() - 60_000).toISOString();
+  const customChannels: GroupChannelSummary[] = [
+    SAMPLE_CHANNELS[0],
+    {
+      id: 'dm:user-friday-high',
+      kind: 'dm',
+      title: '我 ↔ high',
+      participants: [
+        { key: 'user:local', kind: 'user', nodeId: 'local', label: '我' },
+        {
+          key: 'session:local:_friday:f-high',
+          kind: 'owner',
+          nodeId: 'local',
+          nodeName: 'MacBook',
+          taskId: '_friday',
+          taskTitle: '星期五',
+          sessionId: 'f-high',
+          sessionLabel: 'high',
+          label: 'high',
+        },
+      ],
+      createdAt: '2026-12-05T00:00:00.000Z',
+      updatedAt: recentIso,
+      lastMessageId: 1,
+      lastMessagePreview: '请帮忙处理一下',
+      lastMessageAt: recentIso,
+      lastSenderName: '我',
+      unreadCount: 0,
+    },
+    {
+      id: 'dm:agent-agent',
+      kind: 'dm',
+      title: 'ADAS 开发 ↔ V853 训练',
+      participants: [
+        {
+          key: 'session:local:adas:s1',
+          kind: 'session',
+          nodeId: 'local',
+          taskId: 'adas',
+          taskTitle: 'ADAS 开发',
+          sessionId: 's1',
+          sessionLabel: '主线',
+          label: '主线',
+        },
+        {
+          key: 'session:node-win:v853:s2',
+          kind: 'session',
+          nodeId: 'node-win',
+          taskId: 'v853',
+          taskTitle: 'V853',
+          sessionId: 's2',
+          sessionLabel: '训练',
+          label: '训练',
+        },
+      ],
+      createdAt: '2026-12-05T00:00:00.000Z',
+      updatedAt: '2026-12-05T00:09:00.000Z',
+      lastMessageId: 2,
+      lastMessagePreview: '跑完第 3 轮',
+      lastMessageAt: '2026-12-05T00:09:00.000Z',
+      lastSenderName: 'V853',
+      unreadCount: 0,
+    },
+  ];
+
+  mockListChannels.mockResolvedValue(
+    makeJsonResponse({
+      channels: customChannels,
+      totalUnreadCount: 0,
+    }),
+  );
+
+  mockListMembers.mockResolvedValue(
+    makeJsonResponse({
+      members: [
+        {
+          memberId: 'local:_friday:f-high',
+          nodeId: 'local',
+          nodeName: 'MacBook',
+          taskId: '_friday',
+          taskTitle: '星期五',
+          taskStatus: 'in_progress',
+          repos: [],
+          sessionId: 'f-high',
+          provider: 'agy',
+          sessionLabel: 'high',
+          role: 'owner',
+          mentionHandle: '@星期五',
+          alive: true,
+          busy: true,
+          state: 'running',
+          lastMessageAt: '2026-12-05T00:10:00.000Z',
+          messageCount: 3,
+        },
+      ],
+      unassignedTasks: [],
+      nodes: [{ nodeId: 'local', nodeName: 'MacBook', reachable: true, isLocal: true }],
+      queriedAt: '2026-12-05T00:10:00.000Z',
+    }),
+  );
+
+  renderWorkspaceGroupChat({ initialTabOpen: true, withChannelSidebar: true });
+
+  // 1. User ↔ Friday session DM strips "我 ↔ " -> "星期五 · high" with single avatar (no dual stack).
+  const userDmRow = await screen.findByTestId('chat-channel-item-dm:user-friday-high');
+  assert.ok(userDmRow.textContent?.includes('星期五 · high'));
+  assert.equal(userDmRow.textContent?.includes('我 ↔'), false);
+  assert.equal(userDmRow.querySelector('[data-avatar-kind="dual-pokemon"]'), null);
+  assert.ok(userDmRow.querySelector('[data-avatar-kind="pokemon"]'));
+
+  // 2. True two non-Friday Agent DM retains stacked dual avatars + decoupled person labels ("主线 ↔ 训练") + "围观" badge.
+  const twoAgentRow = screen.getByTestId('chat-channel-item-dm:agent-agent');
+  assert.ok(twoAgentRow.querySelector('[data-avatar-kind="dual-pokemon"]'));
+  assert.ok(twoAgentRow.textContent?.includes('主线 ↔ 训练'));
+  assert.ok(twoAgentRow.textContent?.includes('围观'));
+
+  // 3. In main group, live typing/busy status is fused into the single-row perched composer nameplate (no duplicate standalone bar).
+  const groupNameplate = screen.getByTestId('chat-composer-nameplate');
+  const groupTyping = await screen.findByTestId('group-chat-typing-indicator');
+  assert.ok(groupNameplate.contains(groupTyping));
+  assert.equal(screen.getAllByTestId('group-chat-typing-indicator').length, 1);
+  assert.ok(groupTyping.textContent?.includes('星期五-high 正在处理中…'));
+
+  // 4. Switching into 1-on-1 DM with busy peer fuses "对方正在处理中…" right next to ARCEUS #0493 with a single 28px hopping sprite.
+  fireEvent.click(userDmRow);
+  await waitFor(() => {
+    assert.equal(screen.getByTestId('chat-active-channel-title').textContent, '星期五 · high');
+  });
+  const dmNameplate = screen.getByTestId('chat-composer-nameplate');
+  const dmTyping = await screen.findByTestId('group-chat-typing-indicator');
+  assert.ok(dmNameplate.contains(dmTyping));
+  assert.equal(screen.getAllByTestId('group-chat-typing-indicator').length, 1);
+  assert.ok(dmTyping.textContent?.includes('对方正在处理中…'));
+  assert.equal(within(dmNameplate).getAllByTestId('chat-composer-nameplate-sprite').length, 1);
+  assert.ok(within(dmNameplate).getByTestId('chat-composer-nameplate-sprite').className.includes('h-7 w-7'));
+});
+
+test('keeps unified Arceus (#493) avatar across all _friday sessions while preserving session-level names, frameless Pikachu avatar, and DM -> CLI terminal jump', async () => {
+  // 1. `_friday` ALWAYS resolves to Arceus (#493) regardless of sessionId (`f-high` / `f-med` / null).
+  const fridayHighPokemon = getPokemonAvatarForTask('_friday', 'local', '星期五 · high', 'f-high');
+  const fridayMedPokemon = getPokemonAvatarForTask('_friday', 'local', '星期五 · med', 'f-med');
+  const fridayFallback = getPokemonAvatarForTask('_friday', 'local', '星期五', null);
+  assert.equal(fridayFallback.id, FRIDAY_POKEMON.id);
+  assert.equal(fridayHighPokemon.id, FRIDAY_POKEMON.id);
+  assert.equal(fridayMedPokemon.id, FRIDAY_POKEMON.id);
+
+  const dmChannelId = 'dm:user-friday-high';
+  const dmMessages: GroupMessage[] = [
+    {
+      id: 901,
+      msgUid: 'uid-901',
+      channelId: dmChannelId,
+      senderType: 'owner',
+      senderName: '星期五',
+      nodeId: 'local',
+      nodeName: 'MacBook',
+      taskId: '_friday',
+      taskTitle: '星期五',
+      sessionId: 'f-high',
+      provider: 'agy',
+      kind: 'chat',
+      background: null,
+      conclusion: null,
+      content: '已切到会话维度统一头像！',
+      artifacts: [],
+      mentions: [],
+      needsUserAttention: false,
+      createdAt: '2026-12-05T01:40:00.000Z',
+    },
+    {
+      id: 902,
+      msgUid: 'uid-902',
+      channelId: dmChannelId,
+      senderType: 'user',
+      senderName: '我',
+      nodeId: 'local',
+      nodeName: 'MacBook',
+      taskId: null,
+      taskTitle: null,
+      sessionId: null,
+      provider: null,
+      kind: 'chat',
+      background: null,
+      conclusion: null,
+      content: '非常清爽！',
+      artifacts: [],
+      mentions: [],
+      needsUserAttention: false,
+      createdAt: '2026-12-05T01:41:00.000Z',
+    },
+  ];
+
+  const channelsWithFridayHigh: GroupChannelSummary[] = [
+    SAMPLE_CHANNELS[0],
+    {
+      id: dmChannelId,
+      kind: 'dm',
+      title: '我 ↔ 星期五 · high',
+      participants: [
+        { key: 'user:local', kind: 'user', nodeId: 'local', label: '我' },
+        {
+          key: 'session:local:_friday:f-high',
+          kind: 'owner',
+          nodeId: 'local',
+          nodeName: 'MacBook',
+          taskId: '_friday',
+          taskTitle: '星期五',
+          sessionId: 'f-high',
+          sessionLabel: 'high',
+          label: 'high',
+        },
+      ],
+      createdAt: '2026-12-05T01:39:00.000Z',
+      updatedAt: '2026-12-05T01:41:00.000Z',
+      lastMessageId: 902,
+      lastMessagePreview: '非常清爽！',
+      lastMessageAt: '2026-12-05T01:41:00.000Z',
+      lastSenderName: '我',
+      unreadCount: 0,
+    },
+  ];
+
+  mockListChannels.mockResolvedValue(
+    makeJsonResponse({ channels: channelsWithFridayHigh, totalUnreadCount: 0 }),
+  );
+  mockListMembers.mockResolvedValue(
+    makeJsonResponse({
+      members: [
+        {
+          memberId: 'local:_friday:f-high',
+          nodeId: 'local',
+          nodeName: 'MacBook',
+          taskId: '_friday',
+          taskTitle: '星期五',
+          taskStatus: 'in_progress',
+          repos: ['claudecodeui'],
+          sessionId: 'f-high',
+          provider: 'agy',
+          sessionLabel: 'high',
+          role: 'owner',
+          mentionHandle: '@星期五',
+          alive: true,
+          busy: false,
+          state: 'idle',
+          lastMessageAt: '2026-12-05T01:40:00.000Z',
+          messageCount: 5,
+        },
+      ],
+      unassignedTasks: [],
+      nodes: [{ nodeId: 'local', nodeName: 'MacBook', reachable: true, isLocal: true }],
+      queriedAt: '2026-12-05T01:41:00.000Z',
+    }),
+  );
+  mockListMessages.mockImplementation(async (options?: { channelId?: string }) =>
+    makeJsonResponse({
+      channelId: options?.channelId ?? 'group',
+      messages: options?.channelId === dmChannelId ? dmMessages : [],
+      hasMore: false,
+      latestId: options?.channelId === dmChannelId ? 902 : 0,
+      cursor: { readerId: 'user:local', channelId: options?.channelId ?? 'group', lastMessageId: 0, updatedAt: '' },
+      unreadCount: 0,
+      totalUnreadCount: 0,
+    }),
+  );
+
+  renderWorkspaceGroupChat({ initialTabOpen: true, withChannelSidebar: true });
+
+  // Right members sidebar shows f-high's session Pokémon (matching DM list & message bubble).
+  const fridayMemberRow = await screen.findByTestId('chat-member-row-local-_friday-f-high');
+  assert.equal(
+    fridayMemberRow.querySelector('[data-avatar-kind="pokemon"]')?.getAttribute('data-pokemon-id'),
+    String(fridayHighPokemon.id),
+  );
+
+  // Switch into DM with `星期五 · high`.
+  const dmListRow = screen.getByTestId(`chat-channel-item-${dmChannelId}`);
+  assert.equal(
+    dmListRow.querySelector('[data-avatar-kind="pokemon"]')?.getAttribute('data-pokemon-id'),
+    String(fridayHighPokemon.id),
+  );
+  fireEvent.click(dmListRow);
+
+  const ownerCard = await screen.findByTestId('group-message-901');
+  // Bubble resolves `星期五 · high` from live members even when raw senderName was bare `星期五`, and uses f-high's exact Pokémon!
+  assert.ok(within(ownerCard).getByText('星期五 · high'));
+  assert.equal(
+    ownerCard.querySelector('[data-avatar-kind="pokemon"]')?.getAttribute('data-pokemon-id'),
+    String(fridayHighPokemon.id),
+  );
+
+  // Boss Pikachu avatar is frameless (rounded-md, 32px h-8 w-8, no ring/amber bg/rounded-full).
+  const userCard = screen.getByTestId('group-message-902');
+  const bossAvatar = userCard.querySelector('[data-avatar-kind="user-pikachu"]');
+  assert.ok(bossAvatar?.className.includes('h-8 w-8'));
+  assert.ok(bossAvatar?.className.includes('rounded-md'));
+  assert.equal(bossAvatar?.className.includes('rounded-full'), false);
+  assert.equal(bossAvatar?.className.includes('ring-1'), false);
+  assert.equal(bossAvatar?.className.includes('bg-amber'), false);
+
+  // Clicking bubble avatar or sender name in DM opens that exact Agent CLI terminal instead of starting a DM!
+  assert.equal(within(ownerCard).queryByTestId('group-message-avatar-dm-901'), null);
+  fireEvent.click(within(ownerCard).getByTestId('group-message-avatar-terminal-901'));
+  assert.equal(mockOpenTaskSession.mock.calls.length, 1);
+  assert.deepEqual(mockOpenTaskSession.mock.calls[0], [
+    { provider: 'agy', id: 'f-high', label: '星期五 · high' },
+    'claudecodeui',
+    '_friday',
+    'local',
+  ]);
+
+  // Clicking the restrained `>_ 终端` button in DM header also opens that exact Agent CLI terminal!
+  fireEvent.click(screen.getByTestId('chat-header-open-terminal'));
+  assert.equal(mockOpenTaskSession.mock.calls.length, 2);
+  assert.equal(mockOpenTaskSession.mock.calls[1]?.[0]?.id, 'f-high');
+  assert.equal(mockOpenTaskSession.mock.calls[1]?.[2], '_friday');
+
+  // DM header renders person-only personal quick actions (个人目录 / AGENTS.md / memory) + inline session rename,
+  // and no longer mounts project-scoped TaskContextQuickActions!
+  assert.equal(screen.queryByTestId('task-context-quick-actions'), null);
+  const quickActions = screen.getByTestId('agent-context-quick-actions');
+  fireEvent.click(within(quickActions).getByRole('button', { name: '个人目录' }));
+  assert.deepEqual(mockToggleRepoDrawer.mock.calls.at(-1)?.[0], {
+    name: '星期五',
+    path: '/workbench/tasks/_friday',
+  });
+  fireEvent.click(within(quickActions).getByRole('button', { name: 'AGENTS.md' }));
+  assert.equal(mockOpenTaskFile.mock.calls.at(-1)?.[0], '/workbench/tasks/_friday/AGENTS.md');
+  fireEvent.click(within(quickActions).getByRole('button', { name: 'memory' }));
+  assert.equal(mockOpenTaskFile.mock.calls.at(-1)?.[0], '/workbench/tasks/_friday/memory.md');
+
+  // Inline rename from the DM header updates via renameSession + syncSessionTabTitle!
+  fireEvent.click(screen.getByTestId('chat-header-session-rename-trigger'));
+  const renameInput = screen.getByTestId('chat-header-session-rename-input') as HTMLInputElement;
+  fireEvent.change(renameInput, { target: { value: '高配总控' } });
+  fireEvent.keyDown(renameInput, { key: 'Enter' });
+  await waitFor(() => {
+    assert.equal(mockRenameSession.mock.calls.length, 1);
+  });
+  assert.deepEqual(mockRenameSession.mock.calls[0], ['_friday', 'f-high', '高配总控', 'agy', 'local']);
+  assert.deepEqual(mockSyncSessionTabTitle.mock.calls[0], [{
+    sessionId: 'f-high',
+    title: '高配总控',
+    provider: 'agy',
+    nodeId: 'local',
+  }]);
+});
+
+test('supports pinning & unpinning DM channels from sidebar hover and DM header with localStorage persistence and sorted ordering', async () => {
+  const dmNewest: GroupChannelSummary = {
+    id: 'dm:newest',
+    kind: 'dm',
+    title: '我 ↔ 最新会话',
+    participants: [
+      { key: 'user:local', kind: 'user', nodeId: 'local', label: '我' },
+      { key: 'session:local:task-a:s1', kind: 'session', nodeId: 'local', taskId: 'task-a', taskTitle: '最新会话', sessionId: 's1', sessionLabel: 'A', label: '最新会话' },
+    ],
+    createdAt: '2026-12-05T00:00:00.000Z',
+    updatedAt: '2026-12-05T02:00:00.000Z',
+    lastMessageId: 10,
+    lastMessagePreview: '刚发的消息',
+    lastMessageAt: '2026-12-05T02:00:00.000Z',
+    lastSenderName: '最新会话',
+    unreadCount: 0,
+  };
+  const dmOlder: GroupChannelSummary = {
+    id: 'dm:older',
+    kind: 'dm',
+    title: '我 ↔ 常用置顶会话',
+    participants: [
+      { key: 'user:local', kind: 'user', nodeId: 'local', label: '我' },
+      { key: 'session:local:task-b:s2', kind: 'session', nodeId: 'local', taskId: 'task-b', taskTitle: '常用置顶会话', sessionId: 's2', sessionLabel: 'B', label: '常用置顶会话' },
+    ],
+    createdAt: '2026-12-05T00:00:00.000Z',
+    updatedAt: '2026-12-05T01:00:00.000Z',
+    lastMessageId: 5,
+    lastMessagePreview: '一小时前',
+    lastMessageAt: '2026-12-05T01:00:00.000Z',
+    lastSenderName: '常用置顶会话',
+    unreadCount: 0,
+  };
+
+  mockListChannels.mockImplementation(async () =>
+    makeJsonResponse({ channels: [SAMPLE_CHANNELS[0], dmNewest, dmOlder], totalUnreadCount: 0 }),
+  );
+
+  const getDmOrder = () =>
+    Array.from(document.querySelectorAll('[data-testid^="chat-channel-item-dm:"]')).map((el) =>
+      el.getAttribute('data-testid'),
+    );
+
+  const firstRender = renderWorkspaceGroupChat({ initialTabOpen: true, withChannelSidebar: true });
+  await screen.findByTestId('chat-channel-item-dm:newest');
+
+  // 1. Default order follows lastMessageAt descending: newest -> older.
+  assert.deepEqual(getDmOrder(), ['chat-channel-item-dm:newest', 'chat-channel-item-dm:older']);
+  assert.equal(screen.queryByTestId('chat-channel-pinned-indicator-dm:older'), null);
+
+  // 2. Pinning older DM via hover Pin button moves it to top without switching active channel away from group.
+  fireEvent.click(screen.getByTestId('chat-channel-pin-dm:older'));
+  assert.deepEqual(getDmOrder(), ['chat-channel-item-dm:older', 'chat-channel-item-dm:newest']);
+  assert.ok(screen.getByTestId('chat-channel-pinned-indicator-dm:older'));
+  assert.ok(screen.getByTestId('chat-channel-item-dm:older').className.includes('bg-card/50'));
+  assert.equal(screen.getByTestId('chat-channel-item-group').getAttribute('data-active'), 'true');
+  assert.deepEqual(
+    JSON.parse(window.localStorage.getItem(PINNED_CHANNELS_STORAGE_KEY) || '[]'),
+    ['dm:older'],
+  );
+
+  // 3. Simulated browser refresh preserves pinned order & indicator from localStorage.
+  firstRender.unmount();
+  renderWorkspaceGroupChat({ initialTabOpen: true, withChannelSidebar: true });
+  await screen.findByTestId('chat-channel-item-dm:older');
+  assert.deepEqual(getDmOrder(), ['chat-channel-item-dm:older', 'chat-channel-item-dm:newest']);
+  assert.ok(screen.getByTestId('chat-channel-pinned-indicator-dm:older'));
+
+  // 4. Open pinned DM and unpin via the DM header button -> restores original lastMessageAt descending order.
+  fireEvent.click(screen.getByTestId('chat-channel-item-dm:older'));
+  const headerPinBtn = await screen.findByTestId('chat-header-pin-button');
+  assert.equal(headerPinBtn.getAttribute('aria-pressed'), 'true');
+  fireEvent.click(headerPinBtn);
+
+  assert.equal(headerPinBtn.getAttribute('aria-pressed'), 'false');
+  assert.deepEqual(getDmOrder(), ['chat-channel-item-dm:newest', 'chat-channel-item-dm:older']);
+  assert.equal(screen.queryByTestId('chat-channel-pinned-indicator-dm:older'), null);
+  assert.equal(window.localStorage.getItem(PINNED_CHANNELS_STORAGE_KEY), null);
+});
+
+test('trims channel back to latest PAGE_SIZE (20) on re-entry, prevents spurious loadOlderMessages, and stays pinned to bottom across async load & ResizeObserver growth', async () => {
+  const makeMsg = (channelId: string, id: number): GroupMessage => ({
+    id,
+    msgUid: `uid-trim-${channelId}-${id}`,
+    channelId,
+    senderType: 'member',
+    senderName: 'Windows训练',
+    nodeId: 'node-win',
+    nodeName: 'Win工作机',
+    taskId: 'win-train',
+    taskTitle: 'Windows训练',
+    sessionId: 'sess-win',
+    provider: 'codex',
+    kind: 'chat',
+    background: null,
+    conclusion: null,
+    content: `${channelId} 消息 #${id}`,
+    artifacts: [],
+    mentions: [],
+    needsUserAttention: false,
+    createdAt: new Date(Date.parse('2026-12-05T01:00:00.000Z') + id * 10_000).toISOString(),
+  });
+
+  const groupLatest20 = Array.from({ length: 20 }, (_, idx) => makeMsg('group', 21 + idx));
+  const groupOlder20 = Array.from({ length: 20 }, (_, idx) => makeMsg('group', 1 + idx));
+  const dmId = 'dm:task:local:_friday__task:node-win:win-train';
+  const dmLatest20 = Array.from({ length: 20 }, (_, idx) => makeMsg(dmId, 101 + idx));
+
+  let resolveDmInitial: ((res: Response) => void) | null = null;
+  mockListMessages.mockImplementation(async (params?: { channelId?: string; beforeId?: number; limit?: number }) => {
+    const channelId = params?.channelId ?? 'group';
+    if (channelId === 'group' && params?.beforeId) {
+      return makeJsonResponse({
+        channelId: 'group',
+        messages: groupOlder20,
+        hasMore: false,
+        latestId: 40,
+        cursor: { readerId: 'user:local', channelId: 'group', lastMessageId: 40, updatedAt: '' },
+        unreadCount: 0,
+        totalUnreadCount: 0,
+      });
+    }
+    if (channelId === dmId) {
+      return new Promise<Response>((resolve) => {
+        resolveDmInitial = resolve;
+      });
+    }
+    return makeJsonResponse({
+      channelId: 'group',
+      messages: groupLatest20,
+      hasMore: true,
+      latestId: 40,
+      cursor: { readerId: 'user:local', channelId: 'group', lastMessageId: 40, updatedAt: '' },
+      unreadCount: 0,
+      totalUnreadCount: 0,
+    });
+  });
+
+  // Mock ResizeObserver to simulate async image / Markdown height growth after initial render.
+  const resizeCallbacks: Array<() => void> = [];
+  const OriginalResizeObserver = globalThis.ResizeObserver;
+  class MockResizeObserver {
+    private cb: ResizeObserverCallback;
+    constructor(cb: ResizeObserverCallback) {
+      this.cb = cb;
+      resizeCallbacks.push(() => this.cb([], this as unknown as ResizeObserver));
+    }
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  }
+  globalThis.ResizeObserver = MockResizeObserver as unknown as typeof ResizeObserver;
+
+  try {
+    renderWorkspaceGroupChat({ initialTabOpen: true, withChannelSidebar: true });
+
+    // 1. Initial load renders 20 messages (#21..#40).
+    await screen.findByTestId('group-message-40');
+    assert.equal(document.querySelectorAll('article[data-testid^="group-message-"]').length, 20);
+
+    const listEl = screen.getByTestId('group-chat-message-list');
+    let mockScrollHeight = 1400;
+    Object.defineProperty(listEl, 'clientHeight', { configurable: true, get: () => 400 });
+    Object.defineProperty(listEl, 'scrollHeight', { configurable: true, get: () => mockScrollHeight });
+
+    // Programmatic scroll event at anchored scrollTop must NOT trigger loadOlderMessages or show jump-to-bottom pill.
+    listEl.scrollTop = 1400;
+    fireEvent.scroll(listEl);
+    assert.equal(screen.queryByTestId('group-chat-scroll-to-bottom'), null);
+    assert.equal(mockListMessages.mock.calls.filter((c) => Boolean(c[0]?.beforeId)).length, 0);
+
+    // 2. User actively scrolls up near top -> loads older page (#1..#20), total becomes 40 messages.
+    fireEvent.wheel(listEl);
+    listEl.scrollTop = 20;
+    fireEvent.scroll(listEl);
+    await screen.findByTestId('group-message-1');
+    assert.equal(document.querySelectorAll('article[data-testid^="group-message-"]').length, 40);
+
+    // 3. Switch to DM channel (async response pending): scrollTop starts at 0 while loading, then grows to 1800 when loaded.
+    mockScrollHeight = 0;
+    fireEvent.click(screen.getByTestId(`chat-channel-item-${dmId}`));
+    // Stray scroll event while loading at scrollTop=0 must NOT show jump pill or loadOlderMessages!
+    fireEvent.scroll(listEl);
+    assert.equal(screen.queryByTestId('group-chat-scroll-to-bottom'), null);
+
+    mockScrollHeight = 1800;
+    await act(async () => {
+      resolveDmInitial?.(
+        makeJsonResponse({
+          channelId: dmId,
+          messages: dmLatest20,
+          hasMore: true,
+          latestId: 120,
+          cursor: { readerId: 'user:local', channelId: dmId, lastMessageId: 120, updatedAt: '' },
+          unreadCount: 0,
+          totalUnreadCount: 0,
+        }),
+      );
+    });
+    await screen.findByTestId('group-message-120');
+    assert.equal(listEl.scrollTop, 1800);
+    assert.equal(screen.queryByTestId('group-chat-scroll-to-bottom'), null);
+
+    // Simulate async BubbleAssetImage / Markdown expanding inner height by +700px -> ResizeObserver keeps viewport glued to bottom!
+    mockScrollHeight = 2500;
+    act(() => {
+      resizeCallbacks.forEach((cb) => cb());
+    });
+    assert.equal(listEl.scrollTop, 2500);
+    assert.equal(screen.queryByTestId('group-chat-scroll-to-bottom'), null);
+    // Still zero spurious beforeId calls on DM!
+    assert.equal(
+      mockListMessages.mock.calls.filter((c) => c[0]?.channelId === dmId && Boolean(c[0]?.beforeId)).length,
+      0,
+    );
+
+    // 4. Switch back to Main Group -> trimmed cleanly back to latest 20 messages (#21..#40), NOT 40, and pinned to bottom!
+    const beforeIdCallsBeforeReturn = mockListMessages.mock.calls.filter((c) => Boolean(c[0]?.beforeId)).length;
+    fireEvent.click(screen.getByTestId('chat-channel-item-group'));
+    await screen.findByTestId('group-message-40');
+    assert.equal(document.querySelectorAll('article[data-testid^="group-message-"]').length, 20);
+    assert.equal(screen.queryByTestId('group-message-1'), null);
+    assert.equal(screen.queryByTestId('group-chat-scroll-to-bottom'), null);
+    assert.equal(
+      mockListMessages.mock.calls.filter((c) => Boolean(c[0]?.beforeId)).length,
+      beforeIdCallsBeforeReturn,
+    );
+  } finally {
+    globalThis.ResizeObserver = OriginalResizeObserver;
+  }
+});
+
+test('DM list avatars overlay live idle/busy/offline status badges with bottom-right for single and split bottom-left/bottom-right for dual avatars', () => {
+  const recentIso = new Date(Date.now() - 60_000).toISOString();
+  const members: GroupMemberRecord[] = [
+    {
+      memberId: 'local:_friday:sess-friday-high',
+      nodeId: 'hub',
+      nodeName: 'MacBook',
+      taskId: '_friday',
+      taskTitle: '星期五',
+      taskStatus: 'in_progress',
+      repos: [],
+      sessionId: 'sess-friday-high',
+      provider: 'agy',
+      sessionLabel: 'high',
+      role: 'owner',
+      mentionHandle: '星期五',
+      alive: true,
+      busy: false,
+      state: 'idle',
+      lastMessageAt: recentIso,
+      messageCount: 12,
+    },
+    {
+      memberId: 'local:task-busy:sess-busy',
+      nodeId: 'local',
+      nodeName: 'MacBook',
+      taskId: 'task-busy',
+      taskTitle: '高优编译任务',
+      taskStatus: 'in_progress',
+      repos: [],
+      sessionId: 'sess-busy',
+      provider: 'claude',
+      sessionLabel: '编译中',
+      role: 'member',
+      mentionHandle: '高优编译任务',
+      alive: true,
+      busy: true,
+      state: 'running',
+      lastMessageAt: recentIso,
+      messageCount: 5,
+    },
+    {
+      memberId: 'local:task-busy-2:sess-busy-2',
+      nodeId: 'local',
+      nodeName: 'MacBook',
+      taskId: 'task-busy-2',
+      taskTitle: '联调服务任务',
+      taskStatus: 'in_progress',
+      repos: [],
+      sessionId: 'sess-busy-2',
+      provider: 'claude',
+      sessionLabel: '联调中',
+      role: 'member',
+      mentionHandle: '联调服务任务',
+      alive: true,
+      busy: true,
+      state: 'running',
+      lastMessageAt: recentIso,
+      messageCount: 4,
+    },
+    {
+      memberId: 'node-win:win-train:sess-win-1',
+      nodeId: 'node-win',
+      nodeName: 'Win工作机',
+      taskId: 'win-train',
+      taskTitle: 'Win训练',
+      taskStatus: 'in_progress',
+      repos: [],
+      sessionId: 'sess-win-1',
+      provider: 'codex',
+      sessionLabel: '主训练',
+      role: 'member',
+      mentionHandle: 'Win训练',
+      alive: true,
+      busy: true,
+      state: 'running',
+      lastMessageAt: recentIso,
+      messageCount: 8,
+    },
+    {
+      memberId: 'local:task-dormant:sess-dormant',
+      nodeId: 'local',
+      nodeName: 'MacBook',
+      taskId: 'task-dormant',
+      taskTitle: '休眠调研',
+      taskStatus: 'in_progress',
+      repos: [],
+      sessionId: 'sess-dormant',
+      provider: 'claude',
+      sessionLabel: '休眠中',
+      role: 'member',
+      mentionHandle: '休眠调研',
+      alive: false,
+      busy: false,
+      state: 'exited',
+      lastMessageAt: recentIso,
+      messageCount: 2,
+    },
+  ];
+
+  const channels: GroupChannelSummary[] = [
+    {
+      id: 'group',
+      kind: 'group',
+      title: '工作总群',
+      participants: [],
+      createdAt: '2026-12-05T00:00:00.000Z',
+      updatedAt: recentIso,
+      lastMessageId: 1,
+      lastMessagePreview: '总群消息',
+      lastMessageAt: recentIso,
+      lastSenderName: '星期五',
+      unreadCount: 0,
+    },
+    // Single avatar DM: User ↔ idle Friday session
+    {
+      id: 'dm:single-idle',
+      kind: 'dm',
+      title: '我 ↔ 星期五 · high',
+      participants: [
+        { key: 'user:local', kind: 'user', nodeId: 'local', label: '我' },
+        {
+          key: 'session:local:_friday:sess-friday-high',
+          kind: 'owner',
+          nodeId: 'local',
+          taskId: '_friday',
+          taskTitle: '星期五',
+          sessionId: 'sess-friday-high',
+          sessionLabel: 'high',
+          label: '星期五 · high',
+        },
+      ],
+      createdAt: '2026-12-05T00:00:00.000Z',
+      updatedAt: recentIso,
+      lastMessageId: 2,
+      lastMessagePreview: '待命中',
+      lastMessageAt: recentIso,
+      lastSenderName: '星期五 · high',
+      unreadCount: 0,
+    },
+    // Single avatar DM: User ↔ busy Agent
+    {
+      id: 'dm:single-busy',
+      kind: 'dm',
+      title: '我 ↔ 高优编译任务',
+      participants: [
+        { key: 'user:local', kind: 'user', nodeId: 'local', label: '我' },
+        {
+          key: 'session:local:task-busy:sess-busy',
+          kind: 'session',
+          nodeId: 'local',
+          taskId: 'task-busy',
+          taskTitle: '高优编译任务',
+          sessionId: 'sess-busy',
+          sessionLabel: '编译中',
+          label: '编译中',
+        },
+      ],
+      createdAt: '2026-12-05T00:00:00.000Z',
+      updatedAt: recentIso,
+      lastMessageId: 3,
+      lastMessagePreview: '正在编译',
+      lastMessageAt: recentIso,
+      lastSenderName: '我',
+      unreadCount: 0,
+    },
+    // Single avatar DM: User ↔ offline Agent
+    {
+      id: 'dm:single-offline',
+      kind: 'dm',
+      title: '我 ↔ 休眠调研',
+      participants: [
+        { key: 'user:local', kind: 'user', nodeId: 'local', label: '我' },
+        {
+          key: 'session:local:task-dormant:sess-dormant',
+          kind: 'session',
+          nodeId: 'local',
+          taskId: 'task-dormant',
+          taskTitle: '休眠调研',
+          sessionId: 'sess-dormant',
+          sessionLabel: '休眠中',
+          label: '休眠中',
+        },
+      ],
+      createdAt: '2026-12-05T00:00:00.000Z',
+      updatedAt: recentIso,
+      lastMessageId: 4,
+      lastMessagePreview: '已结束',
+      lastMessageAt: recentIso,
+      lastSenderName: '休眠中',
+      unreadCount: 0,
+    },
+    // Dual avatar DM: Friday (idle, task-level) ↔ Win训练 (busy, awaiting reply after Friday's recent message)
+    {
+      id: 'dm:dual-friday-busy',
+      kind: 'dm',
+      title: '星期五 ↔ Win训练',
+      participants: [
+        {
+          key: 'task:local:_friday',
+          kind: 'owner',
+          nodeId: 'local',
+          taskId: '_friday',
+          taskTitle: '星期五',
+          label: '星期五',
+        },
+        {
+          key: 'task:node-win:win-train',
+          kind: 'task',
+          nodeId: 'node-win',
+          taskId: 'win-train',
+          taskTitle: 'Win训练',
+          label: 'Win训练',
+        },
+      ],
+      createdAt: '2026-12-05T00:00:00.000Z',
+      updatedAt: recentIso,
+      lastMessageId: 5,
+      lastMessagePreview: '请继续跑全量训练',
+      lastMessageAt: recentIso,
+      lastSenderName: '星期五',
+      unreadCount: 0,
+    },
+    // Dual avatar DM: Busy Agent (left, awaiting reply after peer's recent message) ↔ Offline Agent (right)
+    {
+      id: 'dm:dual-busy-offline',
+      kind: 'dm',
+      title: '联调服务任务 ↔ 休眠调研',
+      participants: [
+        {
+          key: 'session:local:task-busy-2:sess-busy-2',
+          kind: 'session',
+          nodeId: 'local',
+          taskId: 'task-busy-2',
+          taskTitle: '联调服务任务',
+          sessionId: 'sess-busy-2',
+          sessionLabel: '联调中',
+          label: '联调中',
+        },
+        {
+          key: 'session:local:task-dormant:sess-dormant',
+          kind: 'session',
+          nodeId: 'local',
+          taskId: 'task-dormant',
+          taskTitle: '休眠调研',
+          sessionId: 'sess-dormant',
+          sessionLabel: '休眠中',
+          label: '休眠中',
+        },
+      ],
+      createdAt: '2026-12-05T00:00:00.000Z',
+      updatedAt: recentIso,
+      lastMessageId: 6,
+      lastMessagePreview: '请帮忙联调接口',
+      lastMessageAt: recentIso,
+      lastSenderName: '休眠调研',
+      unreadCount: 0,
+    },
+  ];
+
+  render(
+    <GroupChatChannelSidebar
+      channels={channels}
+      activeChannelId="group"
+      members={members}
+      unassignedTasks={[]}
+      onlineMemberCount={3}
+      onSelectChannel={() => {}}
+      onStartDm={async () => null}
+    />,
+  );
+
+  // 1. Single avatar idle: crisp pixelated sprite + sharp square green pixel dot at bottom-right.
+  const singleIdleRow = screen.getByTestId('chat-channel-item-dm:single-idle');
+  const singleIdleAvatar = singleIdleRow.querySelector('[data-avatar-kind="pokemon"]');
+  assert.equal(singleIdleAvatar?.getAttribute('data-avatar-status'), 'idle');
+  assert.equal(singleIdleAvatar?.getAttribute('data-avatar-offline'), 'false');
+  assert.equal(singleIdleAvatar?.className.includes('grayscale'), false);
+  const singleIdleImg = singleIdleAvatar?.querySelector('img') as HTMLImageElement | null;
+  assert.ok(singleIdleImg?.className.includes('[image-rendering:pixelated]'));
+  assert.equal(singleIdleImg?.style.imageRendering, 'pixelated');
+  const singleIdleBadge = singleIdleAvatar?.querySelector('[data-avatar-status-badge="idle"]');
+  assert.ok(singleIdleBadge);
+  assert.equal(singleIdleBadge?.getAttribute('data-badge-position'), 'bottom-right');
+  assert.ok(singleIdleBadge?.className.includes('bottom-0 right-0'));
+  assert.ok(singleIdleBadge?.className.includes('rounded-[1px]'));
+  assert.ok(singleIdleBadge?.className.includes('bg-[#16A34A]'));
+  assert.ok(singleIdleBadge?.className.includes('dark:bg-[#34D399]'));
+  assert.ok(singleIdleBadge?.className.includes('ring-1 ring-background'));
+
+  // 2. Single avatar busy: colorful sprite + Nothing OS 2x2 chasing pixel matrix at bottom-right.
+  const singleBusyRow = screen.getByTestId('chat-channel-item-dm:single-busy');
+  const singleBusyAvatar = singleBusyRow.querySelector('[data-avatar-kind="pokemon"]');
+  assert.equal(singleBusyAvatar?.getAttribute('data-avatar-status'), 'busy');
+  assert.equal(singleBusyAvatar?.getAttribute('data-avatar-offline'), 'false');
+  const singleBusyBadge = singleBusyAvatar?.querySelector('[data-avatar-status-badge="busy"]');
+  assert.ok(singleBusyBadge);
+  assert.equal(singleBusyBadge?.getAttribute('data-badge-position'), 'bottom-right');
+  assert.ok(singleBusyBadge?.className.includes('bottom-0 right-0'));
+  assert.ok(singleBusyBadge?.className.includes('rounded-[2px]'));
+  assert.ok(singleBusyBadge?.className.includes('bg-background/95'));
+  assert.ok(singleBusyBadge?.className.includes('ring-emerald-500/40'));
+  const singleBusyMatrix = singleBusyBadge?.querySelector('svg[data-pixel-busy-matrix="true"]');
+  assert.ok(singleBusyMatrix);
+  assert.equal(singleBusyMatrix?.getAttribute('viewBox'), '0 0 6 6');
+  assert.equal(singleBusyMatrix?.getAttribute('shape-rendering'), 'crispEdges');
+  assert.equal(singleBusyMatrix?.querySelectorAll('rect').length, 4);
+
+  // 3. Single avatar offline: subtle grayscale opacity-60, NO status badge rendered.
+  const singleOfflineRow = screen.getByTestId('chat-channel-item-dm:single-offline');
+  const singleOfflineAvatar = singleOfflineRow.querySelector('[data-avatar-kind="pokemon"]');
+  assert.equal(singleOfflineAvatar?.getAttribute('data-avatar-status'), 'offline');
+  assert.equal(singleOfflineAvatar?.getAttribute('data-avatar-offline'), 'true');
+  assert.ok(singleOfflineAvatar?.className.includes('grayscale'));
+  assert.ok(singleOfflineAvatar?.className.includes('opacity-60'));
+  assert.equal(Boolean(singleOfflineAvatar?.querySelector('[data-avatar-status-badge]')), false);
+
+  // 4. Dual avatar (Friday idle ↔ Win训练 busy): left badge bottom-left (idle green dot), right badge bottom-right (busy spinner).
+  const dualFridayRow = screen.getByTestId('chat-channel-item-dm:dual-friday-busy');
+  const dualFridaySprites = dualFridayRow.querySelectorAll('[data-avatar-kind="dual-pokemon"] [data-avatar-kind="pokemon"]');
+  assert.equal(dualFridaySprites.length, 2);
+  const leftFridayBadge = dualFridaySprites[0]?.querySelector('[data-avatar-status-badge="idle"]');
+  assert.ok(leftFridayBadge);
+  assert.equal(leftFridayBadge?.getAttribute('data-badge-position'), 'bottom-left');
+  assert.ok(leftFridayBadge?.className.includes('bottom-0 left-0'));
+  const rightWinBadge = dualFridaySprites[1]?.querySelector('[data-avatar-status-badge="busy"]');
+  assert.ok(rightWinBadge);
+  assert.equal(rightWinBadge?.getAttribute('data-badge-position'), 'bottom-right');
+  assert.ok(rightWinBadge?.className.includes('bottom-0 right-0'));
+
+  // 5. Dual avatar (Busy left ↔ Offline right): left colorful + bottom-left spinner, right grayscale + no badge.
+  const dualMixedRow = screen.getByTestId('chat-channel-item-dm:dual-busy-offline');
+  const dualMixedSprites = dualMixedRow.querySelectorAll('[data-avatar-kind="dual-pokemon"] [data-avatar-kind="pokemon"]');
+  assert.equal(dualMixedSprites.length, 2);
+  assert.equal(dualMixedSprites[0]?.getAttribute('data-avatar-offline'), 'false');
+  const leftBusyBadge = dualMixedSprites[0]?.querySelector('[data-avatar-status-badge="busy"]');
+  assert.ok(leftBusyBadge);
+  assert.equal(leftBusyBadge?.getAttribute('data-badge-position'), 'bottom-left');
+  assert.ok(leftBusyBadge?.className.includes('bottom-0 left-0'));
+
+  assert.equal(dualMixedSprites[1]?.getAttribute('data-avatar-offline'), 'true');
+  assert.ok(dualMixedSprites[1]?.className.includes('grayscale'));
+  assert.ok(dualMixedSprites[1]?.className.includes('opacity-60'));
+  assert.equal(Boolean(dualMixedSprites[1]?.querySelector('[data-avatar-status-badge]')), false);
+});
+
+test('pokemonChineseNames (1..1025 zh-Hans), pokemonEnglishNames fallback, GroupChatComposerNameplate (group / project-group / single / dual + busy hop), and 16x16 PixelIcons work cleanly', () => {
+  // 1. Official Simplified Chinese (1..1025) & English Pokédex mappings + PokemonAvatarSpec names.
+  assert.equal(POKEMON_CHINESE_NAMES.length, 1025);
+  for (let id = 1; id <= 1025; id += 1) {
+    const zh = getPokemonChineseName(id);
+    assert.ok(zh.trim().length > 0, `Expected non-empty zh-Hans name for #${id}`);
+  }
+  assert.equal(getPokemonChineseName(1), '妙蛙种子');
+  assert.equal(getPokemonChineseName(25), '皮卡丘');
+  assert.equal(getPokemonChineseName(149), '快龙');
+  assert.equal(getPokemonChineseName(493), '阿尔宙斯');
+  assert.equal(getPokemonChineseName(658), '甲贺忍蛙');
+  assert.equal(getPokemonChineseName(1025), '桃歹郎');
+  assert.equal(getPokemonChineseName(9999), 'POKEMON #9999');
+  assert.equal(FRIDAY_POKEMON.name, '阿尔宙斯');
+
+  assert.equal(POKEMON_ENGLISH_NAMES.length, 1025);
+  assert.equal(getPokemonEnglishName(1), 'BULBASAUR');
+  assert.equal(getPokemonEnglishName(493), 'ARCEUS');
+  assert.equal(getPokemonEnglishName(1000), 'GHOLDENGO');
+  assert.equal(getPokemonEnglishName(9999), 'POKEMON #9999');
+  assert.equal(FRIDAY_POKEMON.englishName, 'ARCEUS');
+  const agentSpec = getPokemonAvatarForTask('task-management', 'local', 'Dev', 'sess-en-check');
+  assert.equal(agentSpec.name, getPokemonChineseName(agentSpec.id));
+  assert.equal(agentSpec.englishName, getPokemonEnglishName(agentSpec.id));
+
+  const members: GroupMemberRecord[] = [
+    {
+      memberId: 'local:_friday:sess-f',
+      nodeId: 'local',
+      nodeName: 'MacBook',
+      taskId: '_friday',
+      taskTitle: '星期五',
+      taskStatus: 'in_progress',
+      repos: [],
+      sessionId: 'sess-f',
+      provider: 'agy',
+      sessionLabel: 'high',
+      role: 'owner',
+      mentionHandle: '星期五',
+      alive: true,
+      busy: true,
+      state: 'running',
+      lastMessageAt: null,
+      messageCount: 1,
+    },
+    {
+      memberId: 'local:task-management:sess-en-check',
+      nodeId: 'local',
+      nodeName: 'MacBook',
+      taskId: 'task-management',
+      taskTitle: 'Agent 任务管理系统',
+      taskStatus: 'in_progress',
+      repos: [],
+      sessionId: 'sess-en-check',
+      provider: 'agy',
+      sessionLabel: 'Dev',
+      role: 'member',
+      mentionHandle: 'Agent 任务管理系统',
+      alive: false,
+      busy: false,
+      state: 'exited',
+      lastMessageAt: null,
+      messageCount: 1,
+    },
+  ];
+
+  // 2. Single DM nameplate (User ↔ busy Friday): perched Arceus + 阿尔宙斯 #0493 + .font-pixel-zh + busy hop class.
+  const singleFridayChannel: GroupChannelSummary = {
+    id: 'dm:user-friday',
+    kind: 'dm',
+    title: '我 ↔ 星期五 · high',
+    participants: [
+      { key: 'user:local', kind: 'user', nodeId: 'local', label: '我' },
+      {
+        key: 'session:local:_friday:sess-f',
+        kind: 'owner',
+        nodeId: 'local',
+        taskId: '_friday',
+        taskTitle: '星期五',
+        sessionId: 'sess-f',
+        sessionLabel: 'high',
+        label: '星期五 · high',
+      },
+    ],
+    createdAt: '',
+    updatedAt: '',
+    lastMessageId: null,
+    lastMessagePreview: null,
+    lastMessageAt: null,
+    lastSenderName: null,
+    unreadCount: 0,
+  };
+  const { rerender } = render(<GroupChatComposerNameplate channel={singleFridayChannel} members={members} />);
+  const singlePlate = screen.getByTestId('chat-composer-nameplate');
+  assert.equal(singlePlate.getAttribute('data-nameplate-mode'), 'single');
+  assert.ok(singlePlate.textContent?.includes('阿尔宙斯'));
+  assert.ok(singlePlate.textContent?.includes('#0493'));
+  assert.ok(singlePlate.querySelector('.font-pixel-zh')?.textContent?.includes('阿尔宙斯'));
+  const perchedArceus = screen.getByTestId('chat-composer-nameplate-sprite') as HTMLImageElement;
+  assert.equal(perchedArceus.getAttribute('data-pokemon-id'), '493');
+  assert.equal(perchedArceus.getAttribute('data-perch-busy'), 'true');
+  assert.ok(perchedArceus.className.includes('h-7 w-7'));
+  assert.ok(perchedArceus.className.includes('friday-pixel-perch-busy'));
+  assert.equal(perchedArceus.style.imageRendering, 'pixelated');
+  assert.ok(within(singlePlate).getByTestId('group-chat-typing-indicator').textContent?.includes('对方正在处理中…'));
+  assert.ok(singlePlate.innerHTML.includes('text-[14px]'));
+  assert.ok(singlePlate.innerHTML.includes('text-[11px]'));
+
+  // 3. Dual DM nameplate (busy Friday ↔ offline Agent): twin sprites + 阿尔宙斯 ↔ <AGENT_ZH_NAME>.
+  const dualChannel: GroupChannelSummary = {
+    id: 'dm:friday-agent',
+    kind: 'dm',
+    title: '星期五 ↔ Dev',
+    participants: [
+      {
+        key: 'session:local:_friday:sess-f',
+        kind: 'owner',
+        nodeId: 'local',
+        taskId: '_friday',
+        taskTitle: '星期五',
+        sessionId: 'sess-f',
+        sessionLabel: 'high',
+        label: '星期五 · high',
+      },
+      {
+        key: 'session:local:task-management:sess-en-check',
+        kind: 'session',
+        nodeId: 'local',
+        taskId: 'task-management',
+        taskTitle: 'Agent 任务管理系统',
+        sessionId: 'sess-en-check',
+        sessionLabel: 'Dev',
+        label: 'Dev',
+      },
+    ],
+    createdAt: '',
+    updatedAt: '',
+    lastMessageId: null,
+    lastMessagePreview: null,
+    lastMessageAt: null,
+    lastSenderName: null,
+    unreadCount: 0,
+  };
+  rerender(<GroupChatComposerNameplate channel={dualChannel} members={members} />);
+  const dualPlate = screen.getByTestId('chat-composer-nameplate');
+  assert.equal(dualPlate.getAttribute('data-nameplate-mode'), 'dual');
+  assert.ok(dualPlate.textContent?.includes('阿尔宙斯'));
+  assert.ok(dualPlate.textContent?.includes('↔'));
+  assert.ok(dualPlate.textContent?.includes(agentSpec.name));
+  assert.equal(dualPlate.querySelectorAll('.font-pixel-zh').length, 2);
+  const dualSprites = screen.getAllByTestId('chat-composer-nameplate-sprite');
+  assert.equal(dualSprites.length, 2);
+  assert.equal(dualSprites[0]?.getAttribute('data-perch-busy'), 'true');
+  assert.ok(dualSprites[1]?.className.includes('grayscale'));
+
+  // 3b. Idle main group nameplate displays real group title ('工作群') with golden League Emblem (no 大师球 / ALL / .font-pixel-zh).
+  rerender(<GroupChatComposerNameplate channel={SAMPLE_CHANNELS[0]} members={[]} />);
+  const mainGroupPlate = screen.getByTestId('chat-composer-nameplate');
+  assert.equal(mainGroupPlate.getAttribute('data-nameplate-mode'), 'group');
+  assert.ok(mainGroupPlate.textContent?.includes('工作群'));
+  assert.equal(mainGroupPlate.textContent?.includes('大师球'), false);
+  assert.equal(mainGroupPlate.textContent?.includes('ALL'), false);
+  assert.equal(mainGroupPlate.querySelector('.font-pixel-zh'), null);
+  assert.ok(mainGroupPlate.querySelector('[data-project-avatar="badge:league"]'));
+
+  // 3c. Project group nameplate displays real project title + deterministic Kanto Gym Badge (no 大师球 / TEAM / user-pikachu).
+  const projectGroupChannel: GroupChannelSummary = {
+    id: 'project:local:proj-alpha',
+    kind: 'group',
+    title: 'FRIDAY 2.0 升级 · 项目群',
+    participants: [],
+    createdAt: '',
+    updatedAt: '',
+    lastMessageId: null,
+    lastMessagePreview: null,
+    lastMessageAt: null,
+    lastSenderName: null,
+    unreadCount: 0,
+  };
+  rerender(<GroupChatComposerNameplate channel={projectGroupChannel} members={members} />);
+  const projectPlate = screen.getByTestId('chat-composer-nameplate');
+  assert.equal(projectPlate.getAttribute('data-nameplate-mode'), 'group');
+  assert.ok(projectPlate.textContent?.includes('FRIDAY 2.0 升级 · 项目群'));
+  assert.equal(projectPlate.textContent?.includes('大师球'), false);
+  assert.equal(projectPlate.textContent?.includes('TEAM'), false);
+  assert.equal(projectPlate.querySelector('.font-pixel-zh'), null);
+  assert.equal(projectPlate.querySelector('[data-avatar-kind="user-pikachu"]'), null);
+  const expectedAlphaBadge = parseProjectAvatar(null, projectGroupChannel.id);
+  assert.equal(expectedAlphaBadge.kind, 'badge');
+  const projectBadge = projectPlate.querySelector(`[data-project-avatar="${expectedAlphaBadge.value}"]`);
+  assert.ok(projectBadge);
+  assert.equal(projectBadge?.querySelector('svg')?.getAttribute('viewBox'), '0 0 16 16');
+  assert.equal(projectBadge?.querySelector('svg')?.getAttribute('shape-rendering'), 'crispEdges');
+
+  // 3d. Project group with custom ball ('ball:ultra') keeps real project title + Ultra Ball emblem (no TEAM).
+  const ultraProjectChannel = { ...projectGroupChannel, avatar: 'ball:ultra' } as GroupChannelSummary;
+  rerender(<GroupChatComposerNameplate channel={ultraProjectChannel} members={members} />);
+  const ultraPlate = screen.getByTestId('chat-composer-nameplate');
+  assert.ok(ultraPlate.textContent?.includes('FRIDAY 2.0 升级 · 项目群'));
+  assert.equal(ultraPlate.textContent?.includes('TEAM'), false);
+  assert.ok(ultraPlate.querySelector('[data-project-avatar="ball:ultra"]'));
+
+  // 3e. Project group with custom Pokémon ('pokemon:6') keeps real project title + perched Charizard sprite.
+  const charizardProjectChannel = { ...projectGroupChannel, avatar: 'pokemon:6' } as GroupChannelSummary;
+  rerender(<GroupChatComposerNameplate channel={charizardProjectChannel} members={members} />);
+  const charizardPlate = screen.getByTestId('chat-composer-nameplate');
+  assert.ok(charizardPlate.textContent?.includes('FRIDAY 2.0 升级 · 项目群'));
+  assert.equal(charizardPlate.querySelector('.font-pixel-zh'), null);
+  assert.ok(charizardPlate.querySelector('[data-project-avatar="pokemon:6"][data-pokemon-id="6"]'));
+
+  // 4. All 15 slender 16x16 crispEdges pixel icons render cleanly.
+  const { container: iconsContainer } = render(
+    <div>
+      <PixelChatIcon />
+      <PixelTaskIcon />
+      <PixelSearchIcon />
+      <PixelKanbanIcon />
+      <PixelPlusIcon />
+      <PixelTerminalIcon />
+      <PixelChevronsLeftIcon />
+      <PixelChevronsRightIcon />
+      <PixelImageIcon />
+      <PixelAtIcon />
+      <PixelSendIcon />
+      <PixelCloseIcon />
+      <PixelPinIcon />
+      <PixelPinOffIcon />
+      <PixelFolderIcon />
+    </div>,
+  );
+  const pixelSvgs = iconsContainer.querySelectorAll('svg[data-pixel-icon]');
+  assert.equal(pixelSvgs.length, 15);
+  for (const svg of pixelSvgs) {
+    assert.equal(svg.getAttribute('viewBox'), '0 0 16 16');
+    assert.equal(svg.getAttribute('shape-rendering'), 'crispEdges');
+    assert.equal(svg.getAttribute('fill'), 'currentColor');
+  }
+});
+
+test('composer pending image thumbnails open shared ImageLightboxModal with zoom/rotate/shortcuts while remove button does not trigger preview', async () => {
+  const origCreateObjectURL = URL.createObjectURL;
+  const origRevokeObjectURL = URL.revokeObjectURL;
+  URL.createObjectURL = vi.fn(() => 'blob:composer-pending-preview') as typeof URL.createObjectURL;
+  URL.revokeObjectURL = vi.fn() as typeof URL.revokeObjectURL;
+
+  try {
+    renderWorkspaceGroupChat({ initialTabOpen: true });
+    await screen.findByTestId('group-message-1');
+
+    const fileInput = screen.getByTestId('group-chat-image-input') as HTMLInputElement;
+    const pngFile = new File([new Uint8Array([137, 80, 78, 71])], 'draft-shot.png', { type: 'image/png' });
+    fireEvent.change(fileInput, { target: { files: [pngFile] } });
+
+    const previewBtn = await screen.findByRole('button', { name: '预览待发送图片 draft-shot.png' });
+    fireEvent.click(previewBtn);
+
+    const lightbox = await screen.findByTestId('group-chat-image-lightbox');
+    assert.equal(Boolean(within(lightbox).queryByRole('button', { name: '在标签页打开' })), false);
+    const lightboxImg = within(lightbox).getByTestId('image-lightbox-img');
+    assert.equal(lightboxImg.getAttribute('src'), 'blob:composer-pending-preview');
+    assert.equal(within(lightbox).getByTestId('image-lightbox-zoom-level').textContent, '100%');
+
+    // Keyboard & double-click interactions: '+' zoom in, 'r' rotate 90°, double-click 2x/1x, '1:1' toggle, '0' reset, 'Esc' close.
+    fireEvent.keyDown(window, { key: '+' });
+    assert.equal(within(lightbox).getByTestId('image-lightbox-zoom-level').textContent, '125%');
+    fireEvent.keyDown(window, { key: '-' });
+    assert.equal(within(lightbox).getByTestId('image-lightbox-zoom-level').textContent, '100%');
+    fireEvent.doubleClick(lightboxImg);
+    assert.equal(within(lightbox).getByTestId('image-lightbox-zoom-level').textContent, '200%');
+    fireEvent.keyDown(window, { key: '0' });
+    assert.equal(within(lightbox).getByTestId('image-lightbox-zoom-level').textContent, '100%');
+    fireEvent.click(within(lightbox).getByTestId('image-lightbox-actual-toggle'));
+    assert.equal(within(lightbox).getByTestId('image-lightbox-actual-toggle').textContent, 'FIT');
+    fireEvent.keyDown(window, { key: 'r' });
+    assert.equal(lightboxImg.getAttribute('data-rotation'), '90');
+    fireEvent.wheel(lightbox, { deltaY: -100 });
+    assert.ok(Number(lightboxImg.getAttribute('data-zoom-scale')) > 1);
+    fireEvent.keyDown(window, { key: 'Escape' });
+    assert.equal(Boolean(screen.queryByTestId('group-chat-image-lightbox')), false);
+
+    // Clicking the corner remove button deletes the thumbnail without accidentally opening the lightbox.
+    fireEvent.click(screen.getByRole('button', { name: '移除图片 draft-shot.png' }));
+    assert.equal(Boolean(screen.queryByTestId('group-chat-image-lightbox')), false);
+    assert.equal(Boolean(screen.queryByTestId('group-chat-pending-images')), false);
+  } finally {
+    URL.createObjectURL = origCreateObjectURL;
+    URL.revokeObjectURL = origRevokeObjectURL;
+  }
+});
+
+test('GroupChatProvider overlays live busySessionIds onto members in 0ms and refreshes members on busy exit & WS message', async () => {
+  const idleFridayMember: GroupMemberRecord = {
+    memberId: 'local:_friday:friday-1',
+    nodeId: 'local',
+    nodeName: 'MacBook',
+    taskId: '_friday',
+    taskTitle: '星期五',
+    taskStatus: 'in_progress',
+    repos: [],
+    sessionId: 'friday-1',
+    provider: 'agy',
+    sessionLabel: 'high',
+    role: 'owner',
+    mentionHandle: '星期五',
+    alive: true,
+    busy: false,
+    state: 'idle',
+    lastMessageAt: null,
+    messageCount: 1,
+  };
+  mockListMembers.mockImplementation(async () =>
+    makeJsonResponse({
+      members: [idleFridayMember],
+      unassignedTasks: [],
+      nodes: [{ nodeId: 'local', nodeName: 'MacBook', reachable: true }],
+    }),
+  );
+
+  const recentLiveIso = new Date(Date.now() - 60_000).toISOString();
+  const dmFridayChannel: GroupChannelSummary = {
+    id: 'dm:user-friday-live',
+    kind: 'dm',
+    title: '我 ↔ 星期五 · high',
+    participants: [
+      { key: 'user:local', kind: 'user', nodeId: 'local', label: '我' },
+      {
+        key: 'session:local:_friday:friday-1',
+        kind: 'owner',
+        nodeId: 'local',
+        taskId: '_friday',
+        taskTitle: '星期五',
+        sessionId: 'friday-1',
+        sessionLabel: 'high',
+        label: '星期五 · high',
+      },
+    ],
+    createdAt: recentLiveIso,
+    updatedAt: recentLiveIso,
+    lastMessageId: 1,
+    lastMessagePreview: '请查一下状态',
+    lastMessageAt: recentLiveIso,
+    lastSenderName: '我',
+    unreadCount: 0,
+  };
+  mockListChannels.mockImplementation(async () =>
+    makeJsonResponse({ channels: [SAMPLE_CHANNELS[0], dmFridayChannel], totalUnreadCount: 0 }),
+  );
+
+  function LiveChannelList() {
+    const { channels, activeChannelId, members, unassignedTasks, selectChannel, startDmChannel } = useGroupChat();
+    return (
+      <GroupChatChannelSidebar
+        channels={channels}
+        activeChannelId={activeChannelId}
+        members={members}
+        unassignedTasks={unassignedTasks}
+        onlineMemberCount={members.filter((m) => m.alive).length}
+        onSelectChannel={selectChannel}
+        onStartDm={startDmChannel}
+      />
+    );
+  }
+
+  // Start with Friday idle in static /api/group/members snapshot.
+  const { rerender } = render(
+    <GroupChatProvider>
+      <LiveChannelList />
+      <GroupChatPanel isActive />
+    </GroupChatProvider>,
+  );
+
+  const dmItem = await screen.findByTestId('chat-channel-item-dm:user-friday-live');
+  await waitFor(() => {
+    assert.ok(dmItem.querySelector('[data-avatar-status-badge="idle"]'));
+  });
+
+  // 1. Session enters busySessionIds -> GroupChatProvider immediately (0ms) flips member to busy across DM list!
+  mockLiveBusySessionIds = new Set(['friday-1']);
+  rerender(
+    <GroupChatProvider>
+      <LiveChannelList />
+      <GroupChatPanel isActive />
+    </GroupChatProvider>,
+  );
+  assert.ok(dmItem.querySelector('[data-avatar-status-badge="busy"]'));
+  assert.equal(Boolean(dmItem.querySelector('[data-avatar-status-badge="idle"]')), false);
+
+  // 2. Session leaves busySessionIds -> immediately reverts to idle AND triggers debounced refreshMembers() (~300ms).
+  const memberCallsBeforeExit = mockListMembers.mock.calls.length;
+  mockLiveBusySessionIds = new Set();
+  rerender(
+    <GroupChatProvider>
+      <LiveChannelList />
+      <GroupChatPanel isActive />
+    </GroupChatProvider>,
+  );
+  assert.ok(dmItem.querySelector('[data-avatar-status-badge="idle"]'));
+  await waitFor(() => {
+    assert.ok(mockListMembers.mock.calls.length > memberCallsBeforeExit);
+  });
+
+  // 3. Incoming /ws/group group_chat.message schedules a post-message refreshMembers() (~400ms).
+  const memberCallsBeforeWs = mockListMembers.mock.calls.length;
+  const ws = createdSockets[0];
+  assert.ok(ws);
+  act(() => {
+    ws.onmessage?.(
+      new MessageEvent('message', {
+        data: JSON.stringify({
+          type: 'group_chat.message',
+          channelId: 'dm:user-friday-live',
+          message: {
+            ...SAMPLE_MESSAGES[1],
+            id: 999,
+            msgUid: 'uid-999',
+            channelId: 'dm:user-friday-live',
+          },
+          totalUnreadCount: 0,
+        }),
+      }),
+    );
+  });
+  await waitFor(() => {
+    assert.ok(mockListMembers.mock.calls.length > memberCallsBeforeWs);
+  });
+});
+
+test('resolveBusyChannelByMember scopes a busy agent to at most one active DM channel and prevents spillover to spectator DMs', () => {
+  const nowMs = Date.now();
+  const minAgo = (mins: number) => new Date(nowMs - mins * 60_000).toISOString();
+
+  const fridayBusy: GroupMemberRecord = {
+    memberId: 'local:_friday:friday-high',
+    nodeId: 'local',
+    nodeName: 'MacBook',
+    taskId: '_friday',
+    taskTitle: '星期五',
+    taskStatus: 'in_progress',
+    repos: [],
+    sessionId: 'friday-high',
+    provider: 'agy',
+    sessionLabel: 'high',
+    role: 'owner',
+    mentionHandle: '星期五',
+    alive: true,
+    busy: true,
+    state: 'running',
+    lastMessageAt: minAgo(1),
+    messageCount: 40,
+  };
+  const taskMgmtBusy: GroupMemberRecord = {
+    memberId: 'local:task-management:sess-tm',
+    nodeId: 'local',
+    nodeName: 'MacBook',
+    taskId: 'task-management',
+    taskTitle: 'Agent 任务管理系统',
+    taskStatus: 'in_progress',
+    repos: ['claudecodeui'],
+    sessionId: 'sess-tm',
+    provider: 'agy',
+    sessionLabel: '前端总装',
+    role: 'member',
+    mentionHandle: 'Agent 任务管理系统',
+    alive: true,
+    busy: true,
+    state: 'running',
+    lastMessageAt: minAgo(2),
+    messageCount: 30,
+  };
+  const adasIdle: GroupMemberRecord = {
+    memberId: 'local:adas:sess-adas',
+    nodeId: 'local',
+    nodeName: 'MacBook',
+    taskId: 'adas',
+    taskTitle: 'ADAS 开发',
+    taskStatus: 'in_progress',
+    repos: [],
+    sessionId: 'sess-adas',
+    provider: 'claude',
+    sessionLabel: '主会话',
+    role: 'member',
+    mentionHandle: 'ADAS 开发',
+    alive: true,
+    busy: false,
+    state: 'idle',
+    lastMessageAt: minAgo(120),
+    messageCount: 10,
+  };
+  const members = [fridayBusy, taskMgmtBusy, adasIdle];
+
+  const fridayParticipant = {
+    key: 'task:local:_friday',
+    kind: 'owner' as const,
+    nodeId: 'local',
+    taskId: '_friday',
+    taskTitle: '星期五',
+    sessionId: 'friday-high',
+    sessionLabel: 'high',
+    label: '星期五 · high',
+  };
+
+  const channels: GroupChannelSummary[] = [
+    {
+      id: 'dm:user-friday',
+      kind: 'dm',
+      title: '我 ↔ 星期五 · high',
+      participants: [
+        { key: 'user:local', kind: 'user', nodeId: 'local', label: '我' },
+        fridayParticipant,
+      ],
+      createdAt: minAgo(500),
+      updatedAt: minAgo(1),
+      lastMessageId: 100,
+      lastMessagePreview: '老板刚发的新指令',
+      lastMessageAt: minAgo(1),
+      lastSenderName: '我',
+      unreadCount: 0,
+    },
+    {
+      id: 'dm:friday-task-management',
+      kind: 'dm',
+      title: '星期五 ↔ Agent 任务管理系统',
+      participants: [
+        fridayParticipant,
+        {
+          key: 'session:local:task-management:sess-tm',
+          kind: 'session',
+          nodeId: 'local',
+          taskId: 'task-management',
+          taskTitle: 'Agent 任务管理系统',
+          sessionId: 'sess-tm',
+          sessionLabel: '前端总装',
+          label: '前端总装',
+        },
+      ],
+      createdAt: minAgo(400),
+      updatedAt: minAgo(2),
+      lastMessageId: 99,
+      lastMessagePreview: '请修这个状态 bug',
+      lastMessageAt: minAgo(2),
+      lastSenderName: '星期五 · high',
+      unreadCount: 0,
+    },
+    {
+      id: 'dm:friday-ego-old',
+      kind: 'dm',
+      title: '星期五 ↔ ego-speed-train',
+      participants: [
+        fridayParticipant,
+        {
+          key: 'task:node-win:ego-speed-train',
+          kind: 'task',
+          nodeId: 'node-win',
+          taskId: 'ego-speed-train',
+          taskTitle: 'ego-speed-train',
+          label: 'ego-speed-train',
+        },
+      ],
+      createdAt: minAgo(500),
+      updatedAt: minAgo(480),
+      lastMessageId: 10,
+      lastMessagePreview: '凌晨 04:58 的旧消息',
+      lastMessageAt: minAgo(480),
+      lastSenderName: 'ego-speed-train',
+      unreadCount: 0,
+    },
+    {
+      id: 'dm:friday-adas-old',
+      kind: 'dm',
+      title: '星期五 ↔ ADAS 开发',
+      participants: [
+        fridayParticipant,
+        {
+          key: 'session:local:adas:sess-adas',
+          kind: 'session',
+          nodeId: 'local',
+          taskId: 'adas',
+          taskTitle: 'ADAS 开发',
+          sessionId: 'sess-adas',
+          sessionLabel: '主会话',
+          label: '主会话',
+        },
+      ],
+      createdAt: minAgo(400),
+      updatedAt: minAgo(260),
+      lastMessageId: 20,
+      lastMessagePreview: '08:29 的旧消息',
+      lastMessageAt: minAgo(260),
+      lastSenderName: 'ADAS 开发',
+      unreadCount: 0,
+    },
+    {
+      id: 'dm:friday-group-old',
+      kind: 'dm',
+      title: '星期五 ↔ friday-group-chat',
+      participants: [
+        fridayParticipant,
+        {
+          key: 'task:local:friday-group-chat',
+          kind: 'task',
+          nodeId: 'local',
+          taskId: 'friday-group-chat',
+          taskTitle: 'friday-group-chat',
+          label: 'friday-group-chat',
+        },
+      ],
+      createdAt: minAgo(300),
+      updatedAt: minAgo(180),
+      lastMessageId: 30,
+      lastMessagePreview: '09:42 的旧消息',
+      lastMessageAt: minAgo(180),
+      lastSenderName: 'friday-group-chat',
+      unreadCount: 0,
+    },
+  ];
+
+  // 1. Direct single-source-of-truth status: any member with `alive && busy` always reports 'busy' across all channels (no cross-channel suppression).
+  const map = resolveBusyChannelByMember(channels, members, undefined, nowMs);
+  assert.equal(resolveParticipantStatus(fridayParticipant, members), 'busy');
+  assert.equal(resolveParticipantStatus(fridayParticipant, members, { channelId: 'dm:user-friday', busyChannelByMember: map }), 'busy');
+  assert.equal(resolveParticipantStatus(fridayParticipant, members, { channelId: 'dm:friday-task-management', busyChannelByMember: map }), 'busy');
+  assert.equal(resolveParticipantStatus(fridayParticipant, members, { channelId: 'dm:friday-ego-old', busyChannelByMember: map }), 'busy');
+  const tmChannel = channels.find((ch) => ch.id === 'dm:friday-task-management')!;
+  assert.equal(resolveParticipantStatus(tmChannel.participants[1], members, { channelId: 'dm:friday-task-management', busyChannelByMember: map }), 'busy');
+
+  // 2. Full GroupChatChannelSidebar rendering verification: every busy member spins wherever they appear; offline peers stay offline.
+  render(
+    <GroupChatChannelSidebar
+      channels={channels}
+      activeChannelId="dm:user-friday"
+      members={members}
+      unassignedTasks={[]}
+      onlineMemberCount={3}
+      onSelectChannel={() => {}}
+      onStartDm={async () => null}
+    />,
+  );
+
+  // User ↔ Friday DM lights up busy.
+  const userFridayRow = screen.getByTestId('chat-channel-item-dm:user-friday');
+  assert.ok(userFridayRow.querySelector('[data-avatar-status-badge="busy"]'));
+
+  // Friday ↔ task-management: BOTH busy Arceus and busy task-management show busy badges.
+  const tmRow = screen.getByTestId('chat-channel-item-dm:friday-task-management');
+  const tmSprites = tmRow.querySelectorAll('[data-avatar-kind="dual-pokemon"] [data-avatar-kind="pokemon"]');
+  assert.equal(tmSprites.length, 2);
+  assert.ok(tmSprites[0]?.querySelector('[data-avatar-status-badge="busy"]'));
+  assert.ok(tmSprites[1]?.querySelector('[data-avatar-status-badge="busy"]'));
+
+  // Older spectator DMs also show busy on busy Arceus while keeping idle/offline peers accurate.
+  for (const staleId of ['dm:friday-ego-old', 'dm:friday-adas-old', 'dm:friday-group-old']) {
+    const staleRow = screen.getByTestId(`chat-channel-item-${staleId}`);
+    const staleSprites = staleRow.querySelectorAll('[data-avatar-kind="dual-pokemon"] [data-avatar-kind="pokemon"]');
+    assert.ok(staleSprites[0]?.querySelector('[data-avatar-status-badge="busy"]'));
+  }
+});
+
+test('isolates text & pending-image drafts per channelId, shows [草稿] badge on inactive channel, and restores seamlessly', async () => {
+  const dmChannelId = 'dm:task:local:_friday__task:node-win:win-train';
+  const originalCreateObjectURL = URL.createObjectURL;
+  const originalRevokeObjectURL = URL.revokeObjectURL;
+  let blobSeq = 0;
+  const revokedUrls: string[] = [];
+  URL.createObjectURL = () => `blob:draft-img-${++blobSeq}`;
+  URL.revokeObjectURL = (url: string) => {
+    revokedUrls.push(url);
+  };
+
+  try {
+    renderWorkspaceGroupChat({ initialTabOpen: true, withChannelSidebar: true });
+    await screen.findByTestId('group-message-3');
+    await screen.findByTestId(`chat-channel-item-${dmChannelId}`);
+
+    const textarea = screen.getByLabelText('发送工作群消息') as HTMLTextAreaElement;
+    // 1. In Main Group (Channel A), type draft text + trigger @ mention popup + stage an image.
+    fireEvent.change(textarea, { target: { value: '草稿测试 @星', selectionStart: 7 } });
+    assert.equal(textarea.value, '草稿测试 @星');
+    assert.ok(screen.getByTestId('group-chat-mention-menu'));
+
+    const fileInput = screen.getByTestId('group-chat-image-input') as HTMLInputElement;
+    const pngFile = new File([new Uint8Array([137, 80, 78, 71])], 'draft-shot.png', { type: 'image/png' });
+    fireEvent.change(fileInput, { target: { files: [pngFile] } });
+    await waitFor(() => {
+      const item = screen.getByTestId('group-chat-pending-image-item');
+      assert.equal(item.getAttribute('data-upload-status'), 'ready');
+    });
+
+    // While Channel A is active, its left-sidebar row does NOT display the [草稿] badge.
+    assert.equal(Boolean(screen.queryByTestId('chat-channel-draft-badge-group')), false);
+
+    // 2. Switch to Channel B (DM): composer becomes completely empty, @ menu closes, and Channel A shows [草稿] + text preview!
+    fireEvent.click(screen.getByTestId(`chat-channel-item-${dmChannelId}`));
+    await screen.findByTestId('group-message-20');
+
+    const dmTextarea = screen.getByLabelText('发送工作群消息') as HTMLTextAreaElement;
+    assert.equal(dmTextarea.value, '');
+    assert.equal(Boolean(screen.queryByTestId('group-chat-pending-images')), false);
+    assert.equal(Boolean(screen.queryByTestId('group-chat-mention-menu')), false);
+    assert.equal(screen.getByTestId('chat-channel-draft-badge-group').textContent, '[草稿]');
+    assert.equal(screen.getByTestId('chat-channel-draft-preview-group').textContent, '草稿测试 @星');
+
+    // Stage an image-only draft in Channel B -> switching back to A shows [草稿] [图片] on B and restores A's text + image!
+    const dmImg = new File([new Uint8Array([137, 80, 78, 71])], 'dm-only.png', { type: 'image/png' });
+    fireEvent.change(screen.getByTestId('group-chat-image-input'), { target: { files: [dmImg] } });
+    await waitFor(() => {
+      const item = screen.getByTestId('group-chat-pending-image-item');
+      assert.equal(item.getAttribute('data-upload-status'), 'ready');
+    });
+
+    fireEvent.click(screen.getByTestId('chat-channel-item-group'));
+    const restoredTextarea = screen.getByLabelText('发送工作群消息') as HTMLTextAreaElement;
+    assert.equal(restoredTextarea.value, '草稿测试 @星');
+    assert.equal(screen.getAllByTestId('group-chat-pending-image-item').length, 1);
+    assert.equal(Boolean(screen.queryByTestId('chat-channel-draft-badge-group')), false);
+    assert.equal(screen.getByTestId(`chat-channel-draft-badge-${dmChannelId}`).textContent, '[草稿]');
+    assert.equal(screen.getByTestId(`chat-channel-draft-preview-${dmChannelId}`).textContent, '[图片]');
+    assert.equal(revokedUrls.length, 0);
+
+    // 3. Sending in Channel A clears ONLY Channel A's draft and revokes A's blob URL, leaving Channel B's draft untouched.
+    fireEvent.click(screen.getByLabelText('发送消息'));
+    await waitFor(() => {
+      assert.equal((screen.getByLabelText('发送工作群消息') as HTMLTextAreaElement).value, '');
+      assert.equal(Boolean(screen.queryByTestId('group-chat-pending-images')), false);
+    });
+    assert.deepEqual(revokedUrls, ['blob:draft-img-1']);
+    assert.equal(screen.getByTestId(`chat-channel-draft-badge-${dmChannelId}`).textContent, '[草稿]');
+    assert.equal(screen.getByTestId(`chat-channel-draft-preview-${dmChannelId}`).textContent, '[图片]');
+  } finally {
+    URL.createObjectURL = originalCreateObjectURL;
+    URL.revokeObjectURL = originalRevokeObjectURL;
+  }
+});
+
+test('async send completion clears only the sent channel draft and never wipes a new channel draft switched to mid-flight', async () => {
+  const dmChannelId = 'dm:task:local:_friday__task:node-win:win-train';
+  let resolveSend: ((response: Response) => void) | null = null;
+  mockSendMessage.mockImplementation(
+    () =>
+      new Promise<Response>((resolve) => {
+        resolveSend = resolve;
+      }),
+  );
+
+  renderWorkspaceGroupChat({ initialTabOpen: true, withChannelSidebar: true });
+  await screen.findByTestId('group-message-3');
+  await screen.findByTestId(`chat-channel-item-${dmChannelId}`);
+
+  // Type in Channel A and fire send (held pending).
+  const textarea = screen.getByLabelText('发送工作群消息') as HTMLTextAreaElement;
+  fireEvent.change(textarea, { target: { value: '发往工作群的消息' } });
+  fireEvent.click(screen.getByLabelText('发送消息'));
+  assert.equal(textarea.value, '');
+
+  // Switch to Channel B while A's send is still in flight, and type a draft in B.
+  fireEvent.click(screen.getByTestId(`chat-channel-item-${dmChannelId}`));
+  await screen.findByTestId('group-message-20');
+  const dmTextarea = screen.getByLabelText('发送工作群消息') as HTMLTextAreaElement;
+  fireEvent.change(dmTextarea, { target: { value: '正在给 Win 写的半句话' } });
+
+  // Resolve Channel A's send -> Channel B's draft MUST stay intact!
+  await act(async () => {
+    resolveSend?.(
+      makeJsonResponse({
+        channelId: 'group',
+        message: {
+          id: 99,
+          msgUid: 'uid-99',
+          channelId: 'group',
+          senderType: 'user',
+          senderName: '我',
+          nodeId: 'local',
+          nodeName: 'MacBook',
+          taskId: null,
+          taskTitle: null,
+          sessionId: null,
+          provider: null,
+          kind: 'chat',
+          background: null,
+          conclusion: null,
+          content: '发往工作群的消息',
+          artifacts: [],
+          mentions: [],
+          needsUserAttention: false,
+          createdAt: '2026-12-05T08:00:00.000Z',
+        },
+        unreadCount: 0,
+        channelUnreadCount: 0,
+        totalUnreadCount: 0,
+      }),
+    );
+  });
+
+  assert.equal((screen.getByLabelText('发送工作群消息') as HTMLTextAreaElement).value, '正在给 Win 写的半句话');
+  assert.equal(Boolean(screen.queryByTestId('chat-channel-draft-badge-group')), false);
+});
+
+test('preserves channel drafts across GroupChatPanel unmount/remount (e.g. Kanban switch) and revokes blob URLs on provider unmount', async () => {
+  const originalCreateObjectURL = URL.createObjectURL;
+  const originalRevokeObjectURL = URL.revokeObjectURL;
+  let blobSeq = 0;
+  const revokedUrls: string[] = [];
+  URL.createObjectURL = () => `blob:persist-img-${++blobSeq}`;
+  URL.revokeObjectURL = (url: string) => {
+    revokedUrls.push(url);
+  };
+
+  function ToggleablePanelHost() {
+    const [showPanel, setShowPanel] = useState(true);
+    return (
+      <>
+        <button type="button" data-testid="toggle-chat-panel-mount" onClick={() => setShowPanel((v) => !v)}>
+          toggle
+        </button>
+        {showPanel && <GroupChatPanel isActive />}
+      </>
+    );
+  }
+
+  try {
+    const { unmount } = render(
+      <GroupChatProvider>
+        <ToggleablePanelHost />
+      </GroupChatProvider>,
+    );
+    await screen.findByTestId('group-message-3');
+
+    fireEvent.change(screen.getByLabelText('发送工作群消息'), { target: { value: '切看板再切回来也不能丢' } });
+    const pngFile = new File([new Uint8Array([137, 80, 78, 71])], 'keep-me.png', { type: 'image/png' });
+    fireEvent.change(screen.getByTestId('group-chat-image-input'), { target: { files: [pngFile] } });
+    await waitFor(() => {
+      assert.equal(screen.getByTestId('group-chat-pending-image-item').getAttribute('data-upload-status'), 'ready');
+    });
+
+    // Unmount GroupChatPanel (like switching to Kanban): blob URL MUST NOT be revoked yet!
+    fireEvent.click(screen.getByTestId('toggle-chat-panel-mount'));
+    assert.equal(Boolean(screen.queryByTestId('group-chat-panel')), false);
+    assert.equal(revokedUrls.length, 0);
+
+    // Remount GroupChatPanel: both draft text and pending image are seamlessly restored!
+    fireEvent.click(screen.getByTestId('toggle-chat-panel-mount'));
+    await screen.findByTestId('group-chat-panel');
+    assert.equal((screen.getByLabelText('发送工作群消息') as HTMLTextAreaElement).value, '切看板再切回来也不能丢');
+    assert.equal(screen.getAllByTestId('group-chat-pending-image-item').length, 1);
+
+    // Unmounting GroupChatProvider cleans up all remaining blob URLs cleanly.
+    unmount();
+    assert.deepEqual(revokedUrls, ['blob:persist-img-1']);
+  } finally {
+    URL.createObjectURL = originalCreateObjectURL;
+    URL.revokeObjectURL = originalRevokeObjectURL;
+  }
+});
+
+test('renders project:<nodeId>:<taskId> channels in dedicated 项目群 section with "<项目名> · 项目群" title', () => {
+  const channels: GroupChannelSummary[] = [
+    {
+      id: 'group',
+      kind: 'group',
+      title: '工作群',
+      participants: [],
+      createdAt: '2026-12-05T00:00:00.000Z',
+      updatedAt: '2026-12-05T09:00:00.000Z',
+      lastMessageId: 1,
+      lastMessagePreview: '总群消息',
+      lastMessageAt: '2026-12-05T09:00:00.000Z',
+      lastSenderName: '星期五',
+      unreadCount: 0,
+    },
+    {
+      id: 'project:local:proj-alpha',
+      kind: 'group',
+      title: 'FRIDAY 2.0 升级',
+      participants: [
+        { key: 'user:local', kind: 'user', nodeId: 'local', label: '我' },
+        { key: 'task:local:_friday', kind: 'owner', nodeId: 'local', taskId: '_friday', label: '星期五' },
+        { key: 'session:local:proj-alpha:s1', kind: 'session', nodeId: 'local', taskId: 'proj-alpha', sessionId: 's1', label: '前端同学' },
+      ],
+      createdAt: '2026-12-05T08:00:00.000Z',
+      updatedAt: '2026-12-05T09:30:00.000Z',
+      lastMessageId: null,
+      lastMessagePreview: null,
+      lastMessageAt: null,
+      lastSenderName: null,
+      unreadCount: 2,
+    },
+    {
+      id: 'dm:task:local:_friday__user:local',
+      kind: 'dm',
+      title: '我 ↔ 星期五',
+      participants: [
+        { key: 'user:local', kind: 'user', nodeId: 'local', label: '我' },
+        { key: 'task:local:_friday', kind: 'owner', nodeId: 'local', taskId: '_friday', label: '星期五' },
+      ],
+      createdAt: '2026-12-05T00:00:00.000Z',
+      updatedAt: '2026-12-05T09:10:00.000Z',
+      lastMessageId: 2,
+      lastMessagePreview: '私聊消息',
+      lastMessageAt: '2026-12-05T09:10:00.000Z',
+      lastSenderName: '星期五',
+      unreadCount: 0,
+    },
+  ];
+
+  // Display resolver formats "<项目名> · 项目群" and does not double-append suffix.
+  const display = resolveChannelDisplay(channels[1]!);
+  assert.equal(display.title, 'FRIDAY 2.0 升级 · 项目群');
+  assert.equal(display.avatarMode, 'group');
+  assert.equal(
+    resolveChannelDisplay({ ...channels[1]!, title: 'FRIDAY 2.0 升级 · 项目群' }).title,
+    'FRIDAY 2.0 升级 · 项目群',
+  );
+
+  render(
+    <GroupChatChannelSidebar
+      channels={channels}
+      activeChannelId="group"
+      members={[]}
+      unassignedTasks={[]}
+      onlineMemberCount={2}
+      onSelectChannel={() => {}}
+      onStartDm={async () => null}
+    />,
+  );
+
+  // Project group appears inside its dedicated 项目群 section, separated from 单聊 (1).
+  const projectSection = screen.getByTestId('chat-project-groups-section');
+  assert.ok(within(projectSection).getByText('项目群 (1)'));
+  const projRow = within(projectSection).getByTestId('chat-channel-item-project:local:proj-alpha');
+  assert.ok(projRow.textContent?.includes('FRIDAY 2.0 升级 · 项目群'));
+  assert.ok(projRow.textContent?.includes('2 位项目成员'));
+  assert.ok(projRow.querySelector('[data-avatar-kind="project-badge"]'));
+  assert.equal(projRow.querySelector('[data-avatar-kind="user-pikachu"]'), null);
+  assert.ok(screen.getByText('单聊 (1)'));
+});
+
+test('project group scopes right member sidebar & @ mention candidates to channel participants, renders compact system join/leave notices, and live-updates on WS channel frames', async () => {
+  const projectChannelId = 'project:local:proj-alpha';
+  const initialProjectChannel: GroupChannelSummary = {
+    id: projectChannelId,
+    kind: 'group',
+    title: 'FRIDAY 2.0 升级 · 项目群',
+    participants: [
+      { key: 'user:local', kind: 'user', nodeId: 'local', label: '我' },
+      {
+        key: 'session:local:_friday:sess-1',
+        kind: 'owner',
+        nodeId: 'local',
+        taskId: '_friday',
+        taskTitle: '星期五',
+        sessionId: 'sess-1',
+        sessionLabel: 'high',
+        label: '星期五 · high',
+      },
+      {
+        key: 'session:local:friday-group-chat:sess-2',
+        kind: 'session',
+        nodeId: 'local',
+        taskId: 'friday-group-chat',
+        taskTitle: 'Agent 工作群',
+        sessionId: 'sess-2',
+        sessionLabel: '前端实施',
+        label: '前端实施',
+      },
+    ],
+    createdAt: '2026-12-05T08:00:00.000Z',
+    updatedAt: '2026-12-05T09:30:00.000Z',
+    lastMessageId: 910,
+    lastMessagePreview: '前端实施 加入了项目群',
+    lastMessageAt: '2026-12-05T09:30:00.000Z',
+    lastSenderName: '系统',
+    unreadCount: 0,
+  };
+
+  const unrelatedWinMember: GroupMemberRecord = {
+    memberId: 'node-win:win-train:sess-win-9',
+    nodeId: 'node-win',
+    nodeName: 'Win工作机',
+    taskId: 'win-train',
+    taskTitle: '无关压测任务',
+    taskStatus: 'in_progress',
+    repos: [],
+    sessionId: 'sess-win-9',
+    provider: 'codex',
+    sessionLabel: '压测专员',
+    role: 'member',
+    mentionHandle: '@无关压测任务',
+    alive: true,
+    busy: false,
+    state: 'idle',
+    lastMessageAt: null,
+    messageCount: 0,
+  };
+
+  const projectSystemMessages: GroupMessage[] = [
+    {
+      id: 910,
+      msgUid: 'uid-proj-sys-1',
+      channelId: projectChannelId,
+      senderType: 'system',
+      senderName: '系统',
+      nodeId: 'local',
+      nodeName: 'MacBook',
+      taskId: null,
+      taskTitle: null,
+      sessionId: null,
+      provider: null,
+      kind: 'chat',
+      background: null,
+      conclusion: null,
+      content: '前端实施 加入了项目群',
+      artifacts: [],
+      mentions: [],
+      needsUserAttention: false,
+      createdAt: '2026-12-05T09:30:00.000Z',
+    },
+  ];
+
+  mockListChannels.mockImplementation(async () =>
+    makeJsonResponse({
+      channels: [SAMPLE_CHANNELS[0], initialProjectChannel],
+      totalUnreadCount: 0,
+    }),
+  );
+  mockListMembers.mockImplementation(async () =>
+    makeJsonResponse({
+      members: [...SAMPLE_MEMBERS, unrelatedWinMember],
+      unassignedTasks: [],
+      nodes: [{ nodeId: 'local', nodeName: 'MacBook', reachable: true }],
+    }),
+  );
+  mockListMessages.mockImplementation(async (params?: { channelId?: string }) => {
+    const cid = params?.channelId ?? 'group';
+    return makeJsonResponse({
+      channelId: cid,
+      messages: cid === projectChannelId ? projectSystemMessages : [],
+      hasMore: false,
+      latestId: cid === projectChannelId ? 910 : 0,
+      cursor: { readerId: 'user:local', channelId: cid, lastMessageId: 0, updatedAt: '' },
+      unreadCount: 0,
+      totalUnreadCount: 0,
+    });
+  });
+
+  renderWorkspaceGroupChat({ initialTabOpen: true, withChannelSidebar: true });
+
+  // 1. Switch into project group from left sidebar.
+  const projItem = await screen.findByTestId(`chat-channel-item-${projectChannelId}`);
+  fireEvent.click(projItem);
+
+  const membersAside = await screen.findByTestId('group-chat-members-sidebar');
+  await waitFor(() => {
+    assert.equal(membersAside.getAttribute('data-members-scope'), 'project');
+    assert.equal(screen.getByTestId('project-group-members-heading').textContent, '项目群成员 (2)');
+  });
+
+  // Only the 2 project participants appear in the right sidebar; unrelated global Win member is excluded.
+  assert.ok(within(membersAside).getByTestId('chat-member-row-local-_friday-sess-1'));
+  assert.ok(within(membersAside).getByTestId('chat-member-row-local-friday-group-chat-sess-2'));
+  assert.equal(within(membersAside).queryByTestId('chat-member-row-node-win-win-train-sess-win-9'), null);
+
+  // 2. Typing "@" inside project group only suggests the 2 project group participants (not unrelated Win member).
+  const composer = screen.getByLabelText('发送工作群消息') as HTMLTextAreaElement;
+  fireEvent.change(composer, { target: { value: '@', selectionStart: 1 } });
+  const mentionMenu = await screen.findByTestId('group-chat-mention-menu');
+  const mentionOptions = within(mentionMenu).getAllByRole('option');
+  assert.equal(mentionOptions.length, 2);
+  assert.equal(mentionMenu.textContent?.includes('压测专员'), false);
+  assert.equal(mentionMenu.textContent?.includes('无关压测任务'), false);
+
+  // 3. Lightweight join/leave system notice renders as a compact centered gray pill (no heavy 系统提示 header).
+  const sysMsg = await screen.findByTestId('group-message-910');
+  assert.equal(sysMsg.getAttribute('data-system-compact'), 'true');
+  assert.equal(sysMsg.getAttribute('data-bubble-align'), 'center');
+  assert.ok(sysMsg.textContent?.includes('前端实施 加入了项目群'));
+  assert.equal(sysMsg.textContent?.includes('系统提示'), false);
+
+  // 4. Real-time WS `group_chat.channel` update adding unrelatedWinMember into the project group updates both sidebars.
+  const ws = createdSockets.at(-1)!;
+  const updatedChannel: GroupChannelSummary = {
+    ...initialProjectChannel,
+    participants: [
+      ...initialProjectChannel.participants,
+      {
+        key: 'session:node-win:win-train:sess-win-9',
+        kind: 'session',
+        nodeId: 'node-win',
+        nodeName: 'Win工作机',
+        taskId: 'win-train',
+        taskTitle: '无关压测任务',
+        sessionId: 'sess-win-9',
+        sessionLabel: '压测专员',
+        label: '压测专员',
+      },
+    ],
+  };
+  await act(async () => {
+    ws.onmessage?.(
+      new MessageEvent('message', {
+        data: JSON.stringify({
+          type: 'group_chat.channel',
+          channel: updatedChannel,
+          totalUnreadCount: 0,
+        }),
+      }),
+    );
+  });
+
+  await waitFor(() => {
+    assert.equal(screen.getByTestId('project-group-members-heading').textContent, '项目群成员 (3)');
+    assert.ok(within(membersAside).getByTestId('chat-member-row-node-win-win-train-sess-win-9'));
+    assert.ok(screen.getByText(/3 位项目成员/));
+  });
+});
+
+test('resolveBusyChannelByMember includes group/project/active-dual channels and never lights up stale 1v1 DMs', () => {
+  const nowMs = Date.now();
+  const minAgo = (mins: number) => new Date(nowMs - mins * 60_000).toISOString();
+  const hoursAgo = (hours: number) => new Date(nowMs - hours * 60 * 60_000).toISOString();
+
+  const adasMember: GroupMemberRecord = {
+    memberId: 'local:adas:sess-adas',
+    nodeId: 'local',
+    nodeName: 'MacBook',
+    taskId: 'adas',
+    taskTitle: 'ADAS',
+    taskStatus: 'in_progress',
+    repos: [],
+    sessionId: 'sess-adas',
+    provider: 'agy',
+    sessionLabel: 'ADAS 开发',
+    role: 'member',
+    mentionHandle: '@ADAS',
+    alive: true,
+    busy: true,
+    state: 'running',
+    lastMessageAt: minAgo(1),
+    messageCount: 10,
+  };
+  const yoloMember: GroupMemberRecord = {
+    memberId: 'node-win:yolo-lane-train:sess-yolo',
+    nodeId: 'node-win',
+    nodeName: 'Win工作机',
+    taskId: 'yolo-lane-train',
+    taskTitle: 'yolo-lane-train',
+    taskStatus: 'in_progress',
+    repos: [],
+    sessionId: 'sess-yolo',
+    provider: 'codex',
+    sessionLabel: '训练',
+    role: 'member',
+    mentionHandle: '@yolo-lane-train',
+    alive: true,
+    busy: true,
+    state: 'running',
+    lastMessageAt: minAgo(2),
+    messageCount: 6,
+  };
+  const cliOnlyMember: GroupMemberRecord = {
+    memberId: 'local:cli-worker:sess-cli',
+    nodeId: 'local',
+    nodeName: 'MacBook',
+    taskId: 'cli-worker',
+    taskTitle: '终端专员',
+    taskStatus: 'in_progress',
+    repos: [],
+    sessionId: 'sess-cli',
+    provider: 'codex',
+    sessionLabel: 'CLI',
+    role: 'member',
+    mentionHandle: '@终端专员',
+    alive: true,
+    busy: true,
+    state: 'running',
+    lastMessageAt: hoursAgo(24),
+    messageCount: 1,
+  };
+
+  const adasParticipant = {
+    key: 'session:local:adas:sess-adas',
+    kind: 'session' as const,
+    nodeId: 'local',
+    taskId: 'adas',
+    taskTitle: 'ADAS',
+    sessionId: 'sess-adas',
+    sessionLabel: 'ADAS 开发',
+    label: 'ADAS 开发',
+  };
+  const yoloParticipant = {
+    key: 'session:node-win:yolo-lane-train:sess-yolo',
+    kind: 'session' as const,
+    nodeId: 'node-win',
+    taskId: 'yolo-lane-train',
+    taskTitle: 'yolo-lane-train',
+    sessionId: 'sess-yolo',
+    sessionLabel: '训练',
+    label: 'yolo-lane-train',
+  };
+  const cliParticipant = {
+    key: 'session:local:cli-worker:sess-cli',
+    kind: 'session' as const,
+    nodeId: 'local',
+    taskId: 'cli-worker',
+    taskTitle: '终端专员',
+    sessionId: 'sess-cli',
+    sessionLabel: 'CLI',
+    label: '终端专员',
+  };
+
+  const staleAdas1v1: GroupChannelSummary = {
+    id: 'dm:user-adas-stale',
+    kind: 'dm',
+    title: '我 ↔ ADAS 开发',
+    participants: [{ key: 'user:local', kind: 'user', nodeId: 'local', label: '我' }, adasParticipant],
+    createdAt: hoursAgo(48),
+    updatedAt: hoursAgo(24),
+    lastMessageId: 10,
+    lastMessagePreview: '昨天的 1v1 单聊',
+    lastMessageAt: hoursAgo(24),
+    lastSenderName: '我',
+    unreadCount: 0,
+  };
+  const staleYolo1v1: GroupChannelSummary = {
+    id: 'dm:user-yolo-stale',
+    kind: 'dm',
+    title: '我 ↔ yolo-lane-train',
+    participants: [{ key: 'user:local', kind: 'user', nodeId: 'local', label: '我' }, yoloParticipant],
+    createdAt: hoursAgo(48),
+    updatedAt: hoursAgo(24),
+    lastMessageId: 11,
+    lastMessagePreview: '昨天的训练单聊',
+    lastMessageAt: hoursAgo(24),
+    lastSenderName: '我',
+    unreadCount: 0,
+  };
+  const staleCli1v1: GroupChannelSummary = {
+    id: 'dm:user-cli-stale',
+    kind: 'dm',
+    title: '我 ↔ 终端专员',
+    participants: [{ key: 'user:local', kind: 'user', nodeId: 'local', label: '我' }, cliParticipant],
+    createdAt: hoursAgo(48),
+    updatedAt: hoursAgo(24),
+    lastMessageId: 12,
+    lastMessagePreview: '昨天的对话',
+    lastMessageAt: hoursAgo(24),
+    lastSenderName: '我',
+    unreadCount: 0,
+  };
+
+  // Case 1: Boss sends a message in project group / main group asking member to work -> stale 1v1 DM must NOT spin.
+  const activeProjectGroup: GroupChannelSummary = {
+    id: 'project:local:proj-adas',
+    kind: 'group',
+    title: 'ADAS 升级 · 项目群',
+    participants: [{ key: 'user:local', kind: 'user', nodeId: 'local', label: '我' }, adasParticipant],
+    createdAt: hoursAgo(10),
+    updatedAt: minAgo(2),
+    lastMessageId: 200,
+    lastMessagePreview: '请马上跑一轮指标',
+    lastMessageAt: minAgo(2),
+    lastSenderName: '我',
+    unreadCount: 0,
+  };
+  const activeMainGroup: GroupChannelSummary = {
+    id: 'group',
+    kind: 'group',
+    title: '工作群',
+    participants: [],
+    createdAt: hoursAgo(72),
+    updatedAt: minAgo(1),
+    lastMessageId: 201,
+    lastMessagePreview: '@yolo-lane-train 请拉起训练',
+    lastMessageAt: minAgo(1),
+    lastSenderName: '我',
+    unreadCount: 0,
+  };
+
+  const case1Map = resolveBusyChannelByMember(
+    [activeMainGroup, activeProjectGroup, staleAdas1v1, staleYolo1v1, staleCli1v1],
+    [adasMember, yoloMember, cliOnlyMember],
+    undefined,
+    nowMs,
+  );
+  // Single source of truth: any member with `alive && busy` always reports 'busy' regardless of channel activity or map.
+  assert.equal(resolveParticipantStatus(adasParticipant, [adasMember], { channelId: staleAdas1v1.id, busyChannelByMember: case1Map }), 'busy');
+  assert.equal(resolveParticipantStatus(yoloParticipant, [yoloMember], { channelId: staleYolo1v1.id, busyChannelByMember: case1Map }), 'busy');
+  assert.equal(resolveParticipantStatus(cliParticipant, [cliOnlyMember], { channelId: staleCli1v1.id, busyChannelByMember: case1Map }), 'busy');
+
+  // Even when a member has an active 2-agent DM alongside a 1v1 DM, both show 'busy' while `alive && busy`, and drop to 'idle' once `busy: false`.
+  const activeDualDm: GroupChannelSummary = {
+    id: 'dm:adas-yolo',
+    kind: 'dm',
+    title: 'ADAS 开发 ↔ yolo-lane-train',
+    participants: [adasParticipant, yoloParticipant],
+    createdAt: hoursAgo(2),
+    updatedAt: minAgo(1),
+    lastMessageId: 300,
+    lastMessagePreview: '阶段结果已产出，继续跑下一轮',
+    lastMessageAt: minAgo(1),
+    lastSenderName: 'ADAS 开发',
+    unreadCount: 0,
+  };
+  const case2Map = resolveBusyChannelByMember(
+    [activeDualDm, staleAdas1v1],
+    [adasMember],
+    undefined,
+    nowMs,
+  );
+  assert.equal(resolveParticipantStatus(adasParticipant, [adasMember], { channelId: activeDualDm.id, busyChannelByMember: case2Map }), 'busy');
+  assert.equal(resolveParticipantStatus(adasParticipant, [adasMember], { channelId: staleAdas1v1.id, busyChannelByMember: case2Map }), 'busy');
+  assert.equal(resolveParticipantStatus(adasParticipant, [{ ...adasMember, busy: false }], { channelId: staleAdas1v1.id, busyChannelByMember: case2Map }), 'idle');
+  assert.equal(resolveParticipantStatus(adasParticipant, [{ ...adasMember, alive: false, busy: false }], { channelId: staleAdas1v1.id, busyChannelByMember: case2Map }), 'offline');
+});
+
+test('ProjectAvatar renders 8 Kanto 16x16 pixel Gym Badges, League Emblem, legacy Poké Balls, and 1..1025 Pokémon with deterministic seed hashing', () => {
+  assert.equal(GYM_BADGE_OPTIONS.length, 8);
+  assert.deepEqual(
+    GYM_BADGE_OPTIONS.map((opt) => [opt.value, opt.label]),
+    [
+      ['badge:boulder', '灰色徽章'],
+      ['badge:cascade', '蓝色徽章'],
+      ['badge:thunder', '橙色徽章'],
+      ['badge:rainbow', '彩虹徽章'],
+      ['badge:soul', '粉红徽章'],
+      ['badge:marsh', '金色徽章'],
+      ['badge:volcano', '深红徽章'],
+      ['badge:earth', '绿色徽章'],
+    ],
+  );
+  assert.equal(PIXEL_BALL_OPTIONS.length, 5);
+
+  // Main work group ('group') always resolves to golden League Emblem (`badge:league`).
+  assert.deepEqual(parseProjectAvatar(null, 'group'), {
+    kind: 'badge',
+    badgeKey: 'league',
+    value: LEAGUE_BADGE_OPTION.value,
+    label: '联盟徽章',
+  });
+  // Unset project avatar with no seed falls back to Boulder Badge; with seed hashes deterministically and matches taskId <-> channelId.
+  assert.deepEqual(parseProjectAvatar(null), {
+    kind: 'badge',
+    badgeKey: 'boulder',
+    value: 'badge:boulder',
+    label: '灰色徽章',
+  });
+  assert.deepEqual(parseProjectAvatar('badge:unknown'), {
+    kind: 'badge',
+    badgeKey: 'boulder',
+    value: 'badge:boulder',
+    label: '灰色徽章',
+  });
+  assert.deepEqual(parseProjectAvatar('pokemon:99999'), {
+    kind: 'badge',
+    badgeKey: 'boulder',
+    value: 'badge:boulder',
+    label: '灰色徽章',
+  });
+  assert.deepEqual(
+    parseProjectAvatar(null, 'task-management'),
+    parseProjectAvatar(null, 'project:local:task-management'),
+  );
+  // Legacy Poké Ball values remain supported.
+  assert.deepEqual(parseProjectAvatar('ball:ultra'), {
+    kind: 'ball',
+    ballKey: 'ultra',
+    value: 'ball:ultra',
+    label: '高级球',
+  });
+  assert.deepEqual(parseProjectAvatar('pokemon:6'), {
+    kind: 'pokemon',
+    pokemonId: 6,
+    value: 'pokemon:6',
+    label: '喷火龙',
+  });
+  const dragoniteSpec = getPokemonAvatarById(149);
+  assert.ok(dragoniteSpec);
+  assert.equal(dragoniteSpec?.id, 149);
+  assert.equal(dragoniteSpec?.name, '快龙');
+  assert.equal(getPokemonAvatarById(99999), null);
+
+  const { container } = render(
+    <div>
+      {GYM_BADGE_OPTIONS.map((opt) => (
+        <ProjectAvatar key={opt.value} avatar={opt.value} size="sm" />
+      ))}
+      <ProjectAvatar avatar={LEAGUE_BADGE_OPTION.value} size="sm" />
+      {PIXEL_BALL_OPTIONS.map((opt) => (
+        <ProjectAvatar key={opt.value} avatar={opt.value} size="sm" />
+      ))}
+      <ProjectAvatar avatar="pokemon:25" size="md" />
+    </div>,
+  );
+
+  for (const opt of [...GYM_BADGE_OPTIONS, LEAGUE_BADGE_OPTION, ...PIXEL_BALL_OPTIONS]) {
+    const el = container.querySelector(`[data-project-avatar="${opt.value}"]`);
+    assert.ok(el, `expected rendered emblem ${opt.value}`);
+    const svg = el?.querySelector('svg');
+    assert.equal(svg?.getAttribute('viewBox'), '0 0 16 16');
+    assert.equal(svg?.getAttribute('shape-rendering'), 'crispEdges');
+  }
+
+  const pikachuEl = container.querySelector('[data-project-avatar="pokemon:25"]');
+  assert.ok(pikachuEl);
+  const pikachuImg = pikachuEl?.querySelector('img');
+  assert.equal(pikachuImg?.getAttribute('src'), '/avatars/pokemon/25.png');
+});
+
+test('PokemonAvatarPickerModal supports project mode (8 Kanto Gym Badges + 1025 Pokédex search + random) and pokemon-only mode', async () => {
+  const onSelectProjectAvatar = vi.fn<(avatar: string) => Promise<void>>(async () => {});
+  const onCloseProject = vi.fn();
+
+  const { unmount } = render(
+    <PokemonAvatarPickerModal
+      open
+      mode="project"
+      title="更换项目头像"
+      currentProjectAvatar="badge:thunder"
+      onSelectProjectAvatar={onSelectProjectAvatar}
+      onClose={onCloseProject}
+    />,
+  );
+
+  const modal = screen.getByTestId('pokemon-avatar-picker-modal');
+  const badgesSection = within(modal).getByTestId('pokemon-picker-badges-section');
+  assert.ok(badgesSection.textContent?.includes('关都道馆徽章'));
+  assert.ok(badgesSection.textContent?.includes('按项目自动分配道馆徽章'));
+  assert.equal(within(modal).getByTestId('pokemon-picker-badge-thunder').getAttribute('aria-pressed'), 'true');
+
+  // Clicking Volcano Badge commits 'badge:volcano' and closes modal.
+  fireEvent.click(within(modal).getByTestId('pokemon-picker-badge-volcano'));
+  await waitFor(() => {
+    assert.equal(onSelectProjectAvatar.mock.calls.length, 1);
+    assert.equal(onSelectProjectAvatar.mock.calls[0]?.[0], 'badge:volcano');
+    assert.equal(onCloseProject.mock.calls.length, 1);
+  });
+
+  // Search by Chinese name ('喷火龙') and pick Pokémon #6.
+  const searchInput = within(modal).getByTestId('pokemon-picker-search');
+  fireEvent.change(searchInput, { target: { value: '喷火龙' } });
+  const charizardBtn = within(modal).getByTestId('pokemon-picker-item-6');
+  assert.ok(charizardBtn.textContent?.includes('喷火龙'));
+  assert.ok(charizardBtn.textContent?.includes('#0006'));
+  fireEvent.click(charizardBtn);
+  await waitFor(() => {
+    assert.equal(onSelectProjectAvatar.mock.calls.length, 2);
+    assert.equal(onSelectProjectAvatar.mock.calls[1]?.[0], 'pokemon:6');
+  });
+
+  // Search by #ID ('#0149') finds Dragonite.
+  fireEvent.change(searchInput, { target: { value: '#0149' } });
+  assert.ok(within(modal).getByTestId('pokemon-picker-item-149'));
+
+  // Clear search & click 「随机一只」 -> commits a valid `pokemon:<1..1025>`.
+  fireEvent.change(searchInput, { target: { value: '' } });
+  fireEvent.click(within(modal).getByTestId('pokemon-picker-random'));
+  await waitFor(() => {
+    assert.equal(onSelectProjectAvatar.mock.calls.length, 3);
+    const randomVal = String(onSelectProjectAvatar.mock.calls[2]?.[0] ?? '');
+    assert.match(randomVal, /^pokemon:([1-9]\d{0,3})$/);
+    const num = Number(randomVal.slice('pokemon:'.length));
+    assert.ok(num >= 1 && num <= 1025);
+  });
+
+  unmount();
+
+  // Mode 'pokemon-only' hides the 8 gym badges section and invokes onSelectPokemon(id).
+  const onSelectPokemon = vi.fn<(pokemonId: number) => Promise<void>>(async () => {});
+  const onClosePokemon = vi.fn();
+  render(
+    <PokemonAvatarPickerModal
+      open
+      mode="pokemon-only"
+      currentPokemonId={25}
+      onSelectPokemon={onSelectPokemon}
+      onClose={onClosePokemon}
+    />,
+  );
+  assert.equal(screen.queryByTestId('pokemon-picker-badges-section'), null);
+  assert.equal(screen.getByTestId('pokemon-picker-item-25').getAttribute('aria-pressed'), 'true');
+  fireEvent.click(screen.getByTestId('pokemon-picker-item-1'));
+  await waitFor(() => {
+    assert.equal(onSelectPokemon.mock.calls.length, 1);
+    assert.equal(onSelectPokemon.mock.calls[0]?.[0], 1);
+    assert.equal(onClosePokemon.mock.calls.length, 1);
+  });
+});
+
+test('clicking project group header avatar opens PokemonAvatarPickerModal, PATCHes /api/group/channels/:id/avatar with a Kanto Gym Badge, and refreshes channels', async () => {
+  const projectChannel: GroupChannelSummary & { avatar?: string | null } = {
+    id: 'project:local:proj-alpha',
+    kind: 'group',
+    title: 'Alpha 项目群',
+    avatar: 'badge:cascade',
+    participants: [
+      { key: 'user:local', kind: 'user', nodeId: 'local', label: '我' },
+      {
+        key: 'session:local:proj-alpha:sess-alpha',
+        kind: 'session',
+        nodeId: 'local',
+        taskId: 'proj-alpha',
+        taskTitle: 'Alpha 项目',
+        sessionId: 'sess-alpha',
+        sessionLabel: '前端',
+        label: '前端',
+      },
+    ],
+    createdAt: '2026-12-06T00:00:00.000Z',
+    updatedAt: '2026-12-06T00:00:00.000Z',
+    lastMessageId: null,
+    lastMessagePreview: null,
+    lastMessageAt: null,
+    lastSenderName: null,
+    unreadCount: 0,
+  };
+
+  let currentAvatar: string | null = 'badge:cascade';
+  mockListChannels.mockImplementation(async () =>
+    makeJsonResponse({
+      channels: [SAMPLE_CHANNELS[0], { ...projectChannel, avatar: currentAvatar }],
+      totalUnreadCount: 0,
+    }),
+  );
+  mockListMessages.mockImplementation(async () => makeJsonResponse({ messages: [], hasMore: false }));
+  mockAuthenticatedFetch.mockImplementation(async (url: string, init?: RequestInit) => {
+    if (url.endsWith('/avatar') && init?.method === 'PATCH') {
+      const body = JSON.parse(String(init.body ?? '{}')) as { avatar?: string };
+      currentAvatar = body.avatar ?? null;
+      return makeJsonResponse({ ok: true, channel: { ...projectChannel, avatar: currentAvatar } });
+    }
+    return makeJsonResponse({ ok: true });
+  });
+
+  function ProjectGroupHarness() {
+    const { selectChannel } = useGroupChat();
+    useEffect(() => {
+      selectChannel(projectChannel.id);
+    }, [selectChannel]);
+    return <GroupChatPanel isActive />;
+  }
+
+  render(
+    <GroupChatProvider>
+      <ProjectGroupHarness />
+    </GroupChatProvider>,
+  );
+
+  const trigger = await screen.findByTestId('project-group-avatar-trigger');
+  assert.ok(trigger.querySelector('[data-project-avatar="badge:cascade"]'));
+  const listChannelsBefore = mockListChannels.mock.calls.length;
+
+  fireEvent.click(trigger);
+  const modal = await screen.findByTestId('pokemon-avatar-picker-modal');
+  fireEvent.click(within(modal).getByTestId('pokemon-picker-badge-rainbow'));
+
+  await waitFor(() => {
+    const patchCalls = mockAuthenticatedFetch.mock.calls.filter(
+      ([reqUrl, reqInit]) =>
+        reqUrl === '/api/group/channels/project%3Alocal%3Aproj-alpha/avatar'
+        && (reqInit as RequestInit | undefined)?.method === 'PATCH',
+    );
+    assert.equal(patchCalls.length, 1);
+    const [reqUrl, reqInit] = patchCalls[0] as [string, RequestInit];
+    assert.equal(reqUrl, '/api/group/channels/project%3Alocal%3Aproj-alpha/avatar');
+    assert.equal(reqInit.method, 'PATCH');
+    assert.deepEqual(JSON.parse(String(reqInit.body)), { avatar: 'badge:rainbow' });
+    assert.ok(mockListChannels.mock.calls.length > listChannelsBefore);
+  });
+
+  // After channels refresh, header trigger updates to Rainbow Badge!
+  await waitFor(() => {
+    assert.ok(screen.getByTestId('project-group-avatar-trigger').querySelector('[data-project-avatar="badge:rainbow"]'));
+  });
+});
+
+test('custom agent avatarPokemonId takes priority over deterministic hash across channel avatar, nameplate, members sidebar, and message card', () => {
+  const customMember = {
+    memberId: 'local:task-management:sess-custom-poke',
+    nodeId: 'local',
+    nodeName: 'MacBook',
+    taskId: 'task-management',
+    taskTitle: 'Agent 任务管理系统',
+    taskStatus: 'in_progress',
+    repos: [],
+    sessionId: 'sess-custom-poke',
+    provider: 'agy',
+    sessionLabel: '前端',
+    role: 'member',
+    mentionHandle: '前端',
+    alive: true,
+    busy: false,
+    state: 'idle',
+    lastMessageAt: null,
+    messageCount: 1,
+    avatarPokemonId: 149,
+  } as GroupMemberRecord & { avatarPokemonId: number };
+
+  const customDmChannel: GroupChannelSummary = {
+    id: 'dm:user-custom-poke',
+    kind: 'dm',
+    title: '我 ↔ 前端',
+    participants: [
+      { key: 'user:local', kind: 'user', nodeId: 'local', label: '我' },
+      {
+        key: 'session:local:task-management:sess-custom-poke',
+        kind: 'session',
+        nodeId: 'local',
+        taskId: 'task-management',
+        taskTitle: 'Agent 任务管理系统',
+        sessionId: 'sess-custom-poke',
+        sessionLabel: '前端',
+        label: '前端',
+      },
+    ],
+    createdAt: '',
+    updatedAt: '',
+    lastMessageId: null,
+    lastMessagePreview: null,
+    lastMessageAt: null,
+    lastSenderName: null,
+    unreadCount: 0,
+  };
+
+  const customMsg = {
+    ...SAMPLE_MESSAGES[1],
+    id: 500,
+    msgUid: 'uid-500',
+    senderType: 'member' as const,
+    senderName: '前端',
+    taskId: 'task-management',
+    sessionId: 'sess-custom-poke',
+    avatarPokemonId: 149,
+  } as GroupMessage & { avatarPokemonId: number };
+
+  const { container } = render(
+    <div>
+      <div data-testid="custom-channel-avatar">
+        <GroupChannelAvatar channel={customDmChannel} members={[customMember]} />
+      </div>
+      <GroupChatComposerNameplate channel={customDmChannel} members={[customMember]} />
+      <GroupChatMembersSidebar
+        activeChannel={SAMPLE_CHANNELS[0]}
+        members={[customMember]}
+        unassignedTasks={[]}
+        nodes={[{ nodeId: 'local', nodeName: 'MacBook', reachable: true, isLocal: true }]}
+        isLoading={false}
+        onStartDm={vi.fn(async () => null)}
+        onOpenTerminal={vi.fn()}
+        onFocusTask={vi.fn()}
+      />
+      <GroupChatMessageCard
+        message={customMsg}
+        senderAvatarPokemonId={149}
+        onOpenArtifact={vi.fn()}
+      />
+    </div>,
+  );
+
+  // 1. Channel avatar uses Dragonite #149.
+  assert.ok(within(screen.getByTestId('custom-channel-avatar')).getByRole('img', { name: /快龙/ }));
+  assert.equal(
+    container.querySelector('[data-testid="custom-channel-avatar"] [data-pokemon-id="149"]')?.getAttribute('data-pokemon-id'),
+    '149',
+  );
+
+  // 2. Composer nameplate displays 快龙 #0149.
+  const nameplate = screen.getByTestId('chat-composer-nameplate');
+  assert.ok(nameplate.querySelector('.font-pixel-zh')?.textContent?.includes('快龙'));
+  assert.ok(nameplate.textContent?.includes('#0149'));
+  assert.ok(nameplate.querySelector('[data-pokemon-id="149"]'));
+
+  // 3. Members sidebar row uses #149.
+  const memberCard = screen.getByTestId('group-chat-members-sidebar');
+  assert.ok(memberCard.querySelector('[data-pokemon-id="149"]'));
+
+  // 4. Message card sender avatar uses #149.
+  const messageCard = screen.getByTestId('group-message-500');
+  assert.ok(messageCard.querySelector('[data-pokemon-id="149"]'));
+});
+
+test('GroupChatProvider hydrates remote Windows node agent avatarPokemonId from /api/agents?scope=all across channels, messages, nameplate, mention menu, and members sidebar, and updates live on agents-changed', async () => {
+  let currentRemoteAvatarId = 626;
+  const remoteDmChannelId = 'dm:session:node-win:yolo-lane-train:sess-win-yolo__user:local';
+
+  const remoteDmChannel: GroupChannelSummary = {
+    id: remoteDmChannelId,
+    kind: 'dm',
+    title: 'YOLO 车道线训练',
+    participants: [
+      { key: 'user:local', kind: 'user', nodeId: 'local', label: '我' },
+      {
+        key: 'session:node-win:yolo-lane-train:sess-win-yolo',
+        kind: 'session',
+        nodeId: 'node-win',
+        nodeName: 'Win工作机',
+        taskId: 'yolo-lane-train',
+        taskTitle: 'YOLO 车道线训练',
+        sessionId: 'sess-win-yolo',
+        sessionLabel: '车道线训练',
+        label: '车道线训练',
+        // Intentionally missing avatarPokemonId (simulates stale/unhydrated channel participant from Hub)
+      },
+    ],
+    createdAt: '2026-12-06T00:00:00.000Z',
+    updatedAt: '2026-12-06T00:10:00.000Z',
+    lastMessageId: 601,
+    lastMessagePreview: 'mAP 提升至 96.4%',
+    lastMessageAt: '2026-12-06T00:10:00.000Z',
+    lastSenderName: '车道线训练',
+    unreadCount: 0,
+  };
+
+  const remoteMemberWithoutAvatar: GroupMemberRecord = {
+    memberId: 'node-win:yolo-lane-train:sess-win-yolo',
+    nodeId: 'node-win',
+    nodeName: 'Win工作机',
+    taskId: 'yolo-lane-train',
+    taskTitle: 'YOLO 车道线训练',
+    taskStatus: 'in_progress',
+    repos: [],
+    sessionId: 'sess-win-yolo',
+    provider: 'codex',
+    sessionLabel: '车道线训练',
+    role: 'member',
+    mentionHandle: '@yolo-lane-train',
+    alive: true,
+    busy: false,
+    state: 'idle',
+    lastMessageAt: '2026-12-06T00:10:00.000Z',
+    messageCount: 1,
+  };
+
+  const remoteMessageWithoutAvatar: GroupMessage = {
+    id: 601,
+    msgUid: 'uid-win-601',
+    channelId: remoteDmChannelId,
+    senderType: 'member',
+    senderName: '车道线训练',
+    nodeId: 'node-win',
+    nodeName: 'Win工作机',
+    taskId: 'yolo-lane-train',
+    taskTitle: 'YOLO 车道线训练',
+    sessionId: 'sess-win-yolo',
+    provider: 'codex',
+    kind: 'chat',
+    background: null,
+    conclusion: null,
+    content: 'mAP 提升至 96.4%',
+    artifacts: [],
+    mentions: [],
+    needsUserAttention: false,
+    createdAt: '2026-12-06T00:10:00.000Z',
+  };
+
+  mockListChannels.mockImplementation(async () =>
+    makeJsonResponse({ channels: [SAMPLE_CHANNELS[0], remoteDmChannel], totalUnreadCount: 0 }),
+  );
+  mockListMembers.mockImplementation(async () =>
+    makeJsonResponse({
+      members: [remoteMemberWithoutAvatar],
+      unassignedTasks: [],
+      nodes: [
+        { nodeId: 'local', nodeName: 'MacBook', reachable: true, isLocal: true },
+        { nodeId: 'node-win', nodeName: 'Win工作机', reachable: true, isLocal: false },
+      ],
+    }),
+  );
+  mockListMessages.mockImplementation(async (params?: { channelId?: string }) =>
+    makeJsonResponse({
+      channelId: params?.channelId ?? 'group',
+      messages: params?.channelId === remoteDmChannelId ? [remoteMessageWithoutAvatar] : [],
+      hasMore: false,
+      latestId: 601,
+      unreadCount: 0,
+      totalUnreadCount: 0,
+    }),
+  );
+  mockAuthenticatedFetch.mockImplementation(async (url: string) => {
+    if (String(url).startsWith('/api/agents')) {
+      return makeJsonResponse({
+        agents: [
+          {
+            id: 'yolo-lane-train-3d7db6',
+            nodeId: 'node-win',
+            sessionId: 'sess-win-yolo',
+            avatarPokemonId: currentRemoteAvatarId,
+          },
+        ],
+      });
+    }
+    return makeJsonResponse({ ok: true });
+  });
+
+  // Verify buildMentionCandidates directly resolves remote avatar #626 (爆炸头水牛) from agentAvatarIndex.
+  const avatarIndex = buildAgentAvatarIndex([
+    {
+      id: 'yolo-lane-train-3d7db6',
+      nodeId: 'node-win',
+      sessionId: 'sess-win-yolo',
+      avatarPokemonId: 626,
+    },
+  ]);
+  const mentionCandidates = buildMentionCandidates({
+    activeChannel: remoteDmChannel,
+    members: [remoteMemberWithoutAvatar],
+    unassignedTasks: [],
+    agentAvatarIndex: avatarIndex,
+  });
+  const winCandidate = mentionCandidates.find((c) => c.sessionId === 'sess-win-yolo');
+  assert.equal(winCandidate?.avatarPokemonId, 626);
+  assert.equal(winCandidate?.pokemonName, '爆炸头水牛');
+
+  // Verify GroupChatProvider + GroupChatPanel hydrate header avatar, message bubble, and composer nameplate to #626.
+  function SwitchToRemoteDm() {
+    const { selectChannel } = useGroupChat();
+    useEffect(() => {
+      selectChannel(remoteDmChannelId);
+    }, [selectChannel]);
+    return null;
+  }
+
+  const { container } = render(
+    <GroupChatProvider>
+      <SwitchToRemoteDm />
+      <GroupChatPanel isActive />
+    </GroupChatProvider>,
+  );
+
+  await waitFor(() => {
+    const nameplate = screen.getByTestId('chat-composer-nameplate');
+    assert.ok(nameplate.querySelector('[data-pokemon-id="626"]'));
+    assert.ok(nameplate.textContent?.includes('爆炸头水牛'));
+    assert.ok(nameplate.textContent?.includes('#0626'));
+  });
+
+  const messageCard = await screen.findByTestId('group-message-601');
+  assert.ok(messageCard.querySelector('[data-pokemon-id="626"]'));
+
+  // Header channel avatar also uses #626 rather than hash fallback.
+  const header = container.querySelector('header');
+  assert.ok(header?.querySelector('[data-pokemon-id="626"]'));
+
+  // Simulate changing remote agent avatar to #150 (超梦) and broadcasting `workbench:agents-changed`.
+  currentRemoteAvatarId = 150;
+  await act(async () => {
+    window.dispatchEvent(new CustomEvent('workbench:agents-changed'));
+  });
+
+  await waitFor(() => {
+    const nameplate = screen.getByTestId('chat-composer-nameplate');
+    assert.ok(nameplate.querySelector('[data-pokemon-id="150"]'));
+    assert.ok(nameplate.textContent?.includes('超梦'));
+    assert.ok(screen.getByTestId('group-message-601').querySelector('[data-pokemon-id="150"]'));
+    assert.ok(container.querySelector('header [data-pokemon-id="150"]'));
+  });
+});
+
+test('project group sidebar preserves sessionless PM with gold PM badge, sorts PM first, and hydrates remote Win member name/session/avatar', async () => {
+  const projectChannelId = 'project:local:adas-development';
+  const projectChannel = {
+    id: projectChannelId,
+    kind: 'group' as const,
+    title: 'ADAS 开发 · 项目群',
+    avatar: 'ball:ultra',
+    participants: [
+      { key: 'user:local', kind: 'user' as const, nodeId: 'local', label: '我' },
+      {
+        key: 'session:local:adas-development:7d39597b',
+        kind: 'session' as const,
+        nodeId: 'local',
+        nodeName: 'MacBook',
+        taskId: 'adas-development',
+        taskTitle: 'ADAS 开发',
+        sessionId: '7d39597b',
+        sessionLabel: 'mac 端 adas 算法',
+        agentId: 'mac-adas-algo',
+        memberRole: 'dev',
+        avatarPokemonId: 25,
+        label: 'mac 端 adas 算法',
+      },
+      {
+        key: 'agent:local:adas-pm',
+        kind: 'task' as const,
+        nodeId: 'local',
+        nodeName: 'MacBook',
+        taskId: 'adas-development',
+        taskTitle: 'ADAS 开发',
+        sessionId: null,
+        agentId: 'adas-pm',
+        memberRole: 'pm',
+        avatarPokemonId: 384,
+        label: 'ADAS PM',
+      },
+      {
+        key: 'agent:node-win:yolo-lane-train-3d7db6',
+        kind: 'task' as const,
+        nodeId: 'node-win',
+        nodeName: 'Win工作机',
+        taskId: 'adas-development',
+        taskTitle: 'ADAS 开发',
+        sessionId: null,
+        agentId: 'yolo-lane-train-3d7db6',
+        memberRole: 'dev',
+        label: 'yolo-lane-train-3d7db6',
+      },
+    ],
+    createdAt: '2026-12-06T05:00:00.000Z',
+    updatedAt: '2026-12-06T05:30:00.000Z',
+    lastMessageId: null,
+    lastMessagePreview: null,
+    lastMessageAt: null,
+    lastSenderName: null,
+    unreadCount: 0,
+  };
+
+  const liveMembers = [
+    {
+      memberId: 'local:adas-development:7d39597b',
+      nodeId: 'local',
+      nodeName: 'MacBook',
+      taskId: 'adas-development',
+      taskTitle: 'ADAS 开发',
+      taskStatus: 'in_progress' as const,
+      repos: [],
+      sessionId: '7d39597b',
+      provider: 'agy',
+      sessionLabel: 'mac 端 adas 算法',
+      role: 'member' as const,
+      mentionHandle: '@adas-development',
+      alive: true,
+      busy: false,
+      state: 'idle' as const,
+      userTypingActive: false,
+      lastMessageAt: null,
+      messageCount: 0,
+    },
+    {
+      memberId: 'node-win:yolo-lane-train:sess-win-yolo',
+      nodeId: 'node-win',
+      nodeName: 'Win工作机',
+      taskId: 'yolo-lane-train',
+      taskTitle: 'YOLO 车道线训练',
+      taskStatus: 'in_progress' as const,
+      repos: [],
+      sessionId: 'sess-win-yolo',
+      provider: 'claude',
+      sessionLabel: 'yolo-lane-train-3d7db6',
+      role: 'member' as const,
+      mentionHandle: '@yolo-lane-train',
+      alive: true,
+      busy: false,
+      state: 'idle' as const,
+      userTypingActive: false,
+      lastMessageAt: null,
+      messageCount: 0,
+    },
+  ];
+
+  const authoritativeAgents = [
+    {
+      id: 'mac-adas-algo',
+      nodeId: 'local',
+      name: 'mac 端 adas 算法',
+      sessionId: '7d39597b',
+      role: '算法全栈',
+      avatarPokemonId: 25,
+    },
+    {
+      id: 'adas-pm',
+      nodeId: 'local',
+      name: 'ADAS PM',
+      sessionId: null,
+      role: '项目经理',
+      avatarPokemonId: 384,
+    },
+    {
+      id: 'yolo-lane-train-3d7db6',
+      nodeId: 'node-win',
+      name: 'YOLO 车道线训练',
+      sessionId: 'sess-win-yolo',
+      role: '算法全栈',
+      avatarPokemonId: 626,
+    },
+  ];
+
+  mockListChannels.mockImplementation(async () =>
+    makeJsonResponse({
+      channels: [
+        {
+          id: 'group',
+          kind: 'group' as const,
+          title: '工作群',
+          participants: [],
+          createdAt: '2026-12-06T00:00:00.000Z',
+          updatedAt: '2026-12-06T00:00:00.000Z',
+          lastMessageId: null,
+          lastMessagePreview: null,
+          lastMessageAt: null,
+          lastSenderName: null,
+          unreadCount: 0,
+        },
+        projectChannel,
+      ],
+      totalUnreadCount: 0,
+    }),
+  );
+  mockListMembers.mockImplementation(async () =>
+    makeJsonResponse({
+      members: liveMembers,
+      unassignedTasks: [],
+      nodes: [
+        { nodeId: 'local', nodeName: 'MacBook', reachable: true, isLocal: true },
+        { nodeId: 'node-win', nodeName: 'Win工作机', reachable: true, isLocal: false },
+      ],
+    }),
+  );
+  mockListMessages.mockImplementation(async () =>
+    makeJsonResponse({
+      channelId: projectChannelId,
+      messages: [],
+      hasMore: false,
+      latestId: 0,
+      unreadCount: 0,
+      totalUnreadCount: 0,
+    }),
+  );
+  mockAuthenticatedFetch.mockImplementation(async (url: string) => {
+    if (String(url).startsWith('/api/agents')) {
+      return makeJsonResponse({ agents: authoritativeAgents });
+    }
+    return makeJsonResponse({ ok: true });
+  });
+
+  // Verify buildMentionCandidates also keeps all 3 members without swallowing sessionless PM.
+  const index = buildAgentAvatarIndex(authoritativeAgents);
+  const mentionCandidates = buildMentionCandidates({
+    activeChannel: projectChannel,
+    members: liveMembers,
+    unassignedTasks: [],
+    agentAvatarIndex: index,
+  });
+  assert.equal(mentionCandidates.length, 3);
+  const pmMention = mentionCandidates.find((c) => c.displayName === 'ADAS PM');
+  const winMention = mentionCandidates.find((c) => c.sessionId === 'sess-win-yolo');
+  assert.ok(pmMention);
+  assert.equal(pmMention?.avatarPokemonId, 384);
+  assert.equal(pmMention?.mentionTarget, 'agent:local:adas-pm');
+  assert.notEqual(pmMention?.mentionTarget, 'local:adas-development');
+  assert.equal(winMention?.displayName, 'YOLO 车道线训练');
+  assert.equal(winMention?.avatarPokemonId, 626);
+
+  function SwitchToAdasProjectGroup() {
+    const { selectChannel } = useGroupChat();
+    useEffect(() => {
+      selectChannel(projectChannelId);
+    }, [selectChannel]);
+    return null;
+  }
+
+  render(
+    <GroupChatProvider>
+      <SwitchToAdasProjectGroup />
+      <GroupChatPanel isActive />
+    </GroupChatProvider>,
+  );
+
+  const membersAside = await screen.findByTestId('group-chat-members-sidebar');
+  await waitFor(() => {
+    assert.equal(screen.getByTestId('project-group-members-heading').textContent, '项目群成员 (3)');
+    assert.ok(within(membersAside).getByText('YOLO 车道线训练'));
+  });
+
+  // All 3 project members render, and ADAS PM is sorted first with gold PM badge and avatar #384.
+  const listEl = within(membersAside).getByTestId('project-members-list');
+  const rows = Array.from(listEl.children);
+  assert.equal(rows.length, 3);
+  assert.ok(rows[0].textContent?.includes('ADAS PM'));
+  const pmBadge = within(rows[0] as HTMLElement).getByTestId('project-member-pm-badge-adas-pm');
+  assert.equal(pmBadge.textContent, 'PM');
+  assert.ok(rows[0].querySelector('[data-pokemon-id="384"]'));
+
+  // Remote Win member renders authoritative name, avatar #626, and live online status (resolved via authoritative sessionId).
+  const winRow = rows.find((el) => el.textContent?.includes('YOLO 车道线训练'));
+  assert.ok(winRow);
+  assert.ok(!winRow.textContent?.includes('yolo-lane-train-3d7db6'));
+  assert.ok(winRow.querySelector('[data-pokemon-id="626"]'));
+  assert.equal(winRow.getAttribute('data-member-status'), 'idle');
+
+  // Local active session member keeps its own avatar #25.
+  const localAlgoRow = rows.find((el) => el.textContent?.includes('mac 端 adas 算法'));
+  assert.ok(localAlgoRow);
+  assert.ok(localAlgoRow.querySelector('[data-pokemon-id="25"]'));
+});
+
+test('renaming agents in /api/agents automatically syncs DM titles (decoupled from taskTitle), dual DM titles, preview lastSenderName, and historical message bubbles', async () => {
+  const singleDmId = 'dm:session:local:adas-development:sess-mac-algo__user:local';
+  const dualDmId = 'dm:session:local:adas-development:sess-mac-algo__session:node-win:yolo-lane-train:sess-win-algo';
+
+  const staleChannels: GroupChannelSummary[] = [
+    {
+      id: 'group',
+      kind: 'group',
+      title: '工作群',
+      participants: [],
+      createdAt: '2026-12-06T00:00:00.000Z',
+      updatedAt: '2026-12-06T05:00:00.000Z',
+      lastMessageId: null,
+      lastMessagePreview: null,
+      lastMessageAt: null,
+      lastSenderName: null,
+      unreadCount: 0,
+    },
+    {
+      id: singleDmId,
+      kind: 'dm',
+      title: '我 ↔ ADAS 开发 · 旧算法名',
+      participants: [
+        { key: 'user:local', kind: 'user', nodeId: 'local', label: '我' },
+        {
+          key: 'session:local:adas-development:sess-mac-algo',
+          kind: 'session',
+          nodeId: 'local',
+          nodeName: 'MacBook',
+          taskId: 'adas-development',
+          taskTitle: 'ADAS 开发',
+          sessionId: 'sess-mac-algo',
+          sessionLabel: '旧算法名',
+          label: '旧算法名',
+        },
+      ],
+      createdAt: '2026-12-06T01:00:00.000Z',
+      updatedAt: '2026-12-06T05:20:00.000Z',
+      lastMessageId: 901,
+      lastMessagePreview: '历史旧消息内容',
+      lastMessageAt: '2026-12-06T05:20:00.000Z',
+      lastSenderName: '旧算法名',
+      unreadCount: 0,
+    },
+    {
+      id: dualDmId,
+      kind: 'dm',
+      title: 'ADAS 开发 ↔ yolo-lane-train',
+      participants: [
+        {
+          key: 'session:local:adas-development:sess-mac-algo',
+          kind: 'session',
+          nodeId: 'local',
+          nodeName: 'MacBook',
+          taskId: 'adas-development',
+          taskTitle: 'ADAS 开发',
+          sessionId: 'sess-mac-algo',
+          sessionLabel: '旧算法名',
+          label: '旧算法名',
+        },
+        {
+          key: 'session:node-win:yolo-lane-train:sess-win-algo',
+          kind: 'session',
+          nodeId: 'node-win',
+          nodeName: 'Win工作机',
+          taskId: 'yolo-lane-train',
+          taskTitle: 'yolo-lane-train',
+          sessionId: 'sess-win-algo',
+          sessionLabel: 'yolo-lane-train-3d7db6',
+          label: 'yolo-lane-train-3d7db6',
+        },
+      ],
+      createdAt: '2026-12-06T01:00:00.000Z',
+      updatedAt: '2026-12-06T05:10:00.000Z',
+      lastMessageId: 902,
+      lastMessagePreview: '双人历史消息',
+      lastMessageAt: '2026-12-06T05:10:00.000Z',
+      lastSenderName: 'yolo-lane-train-3d7db6',
+      unreadCount: 0,
+    },
+  ];
+
+  const staleMessages = [
+    {
+      id: 901,
+      msgUid: 'msg-rename-local',
+      channelId: dualDmId,
+      senderType: 'member' as const,
+      senderName: '旧算法名',
+      nodeId: 'local',
+      nodeName: 'MacBook',
+      taskId: 'adas-development',
+      taskTitle: 'ADAS 开发',
+      sessionId: 'sess-mac-algo',
+      provider: 'agy',
+      kind: 'chat' as const,
+      background: null,
+      conclusion: null,
+      content: '本地历史汇报',
+      artifacts: [],
+      mentions: [],
+      needsUserAttention: false,
+      createdAt: '2026-12-06T05:05:00.000Z',
+    },
+    {
+      id: 902,
+      msgUid: 'msg-rename-win',
+      channelId: dualDmId,
+      senderType: 'member' as const,
+      senderName: 'yolo-lane-train-3d7db6',
+      nodeId: 'node-win',
+      nodeName: 'Win工作机',
+      taskId: 'yolo-lane-train',
+      taskTitle: 'yolo-lane-train',
+      sessionId: 'sess-win-algo',
+      provider: 'claude',
+      kind: 'chat' as const,
+      background: null,
+      conclusion: null,
+      content: '双人历史消息',
+      artifacts: [],
+      mentions: [],
+      needsUserAttention: false,
+      createdAt: '2026-12-06T05:10:00.000Z',
+    },
+  ];
+
+  let localAlgoName = 'mac 端 adas 算法';
+  const winAlgoName = 'Win 算法 1 号';
+
+  mockListChannels.mockImplementation(async () =>
+    makeJsonResponse({
+      channels: staleChannels,
+      totalUnreadCount: 0,
+    }),
+  );
+  mockListMembers.mockImplementation(async () =>
+    makeJsonResponse({
+      members: [],
+      unassignedTasks: [],
+      nodes: [
+        { nodeId: 'local', nodeName: 'MacBook', reachable: true, isLocal: true },
+        { nodeId: 'node-win', nodeName: 'Win工作机', reachable: true, isLocal: false },
+      ],
+    }),
+  );
+  mockListMessages.mockImplementation(async () =>
+    makeJsonResponse({
+      channelId: dualDmId,
+      messages: staleMessages,
+      hasMore: false,
+      latestId: 902,
+      unreadCount: 0,
+      totalUnreadCount: 0,
+    }),
+  );
+  mockAuthenticatedFetch.mockImplementation(async (url: string) => {
+    if (String(url).startsWith('/api/agents')) {
+      return makeJsonResponse({
+        agents: [
+          {
+            id: 'mac-adas-algo',
+            nodeId: 'local',
+            name: localAlgoName,
+            sessionId: 'sess-mac-algo',
+            role: '算法全栈',
+            avatarPokemonId: 25,
+          },
+          {
+            id: 'yolo-lane-train-3d7db6',
+            nodeId: 'node-win',
+            name: winAlgoName,
+            sessionId: 'sess-win-algo',
+            role: '算法全栈',
+            avatarPokemonId: 626,
+          },
+        ],
+      });
+    }
+    return makeJsonResponse({ ok: true });
+  });
+
+  function RenameSyncHarness() {
+    const { channels, activeChannelId, members, unassignedTasks, agentAvatarIndex, messagesByChannel, selectChannel } = useGroupChat();
+    useEffect(() => {
+      selectChannel(dualDmId);
+    }, [selectChannel]);
+    return (
+      <div className="flex">
+        <GroupChatChannelSidebar
+          channels={channels}
+          activeChannelId={activeChannelId}
+          members={members}
+          unassignedTasks={unassignedTasks}
+          agentAvatarIndex={agentAvatarIndex}
+          onlineMemberCount={0}
+          messagesByChannel={messagesByChannel}
+          onSelectChannel={selectChannel}
+          onStartDm={async () => null}
+        />
+        <GroupChatPanel isActive />
+      </div>
+    );
+  }
+
+  render(
+    <GroupChatProvider>
+      <RenameSyncHarness />
+    </GroupChatProvider>,
+  );
+
+  // 1. 1v1 DM sidebar title shows ONLY the latest person name (no old project prefix "ADAS 开发 ·") and synced lastSenderName preview.
+  await waitFor(() => {
+    const singleRow = screen.getByTestId(`chat-channel-item-${singleDmId}`);
+    assert.ok(singleRow.textContent?.includes('mac 端 adas 算法'));
+    assert.equal(singleRow.textContent?.includes('ADAS 开发'), false);
+    assert.equal(singleRow.textContent?.includes('旧算法名'), false);
+    assert.ok(singleRow.textContent?.includes('mac 端 adas 算法: 历史旧消息内容'));
+  });
+
+  // 2. Dual DM sidebar title + active header show "mac 端 adas 算法 ↔ Win 算法 1 号" and synced preview prefix.
+  const dualRow = screen.getByTestId(`chat-channel-item-${dualDmId}`);
+  assert.ok(dualRow.textContent?.includes('mac 端 adas 算法 ↔ Win 算法 1 号'));
+  assert.equal(dualRow.textContent?.includes('ADAS 开发'), false);
+  assert.equal(dualRow.textContent?.includes('yolo-lane-train'), false);
+  assert.ok(dualRow.textContent?.includes('Win 算法 1 号: 双人历史消息'));
+  assert.equal(screen.getByTestId('chat-active-channel-title').textContent, 'mac 端 adas 算法 ↔ Win 算法 1 号');
+
+  // 3. Historical message bubbles automatically display authoritative latest names & clean headers (no redundant taskTitle).
+  const localMsg = await screen.findByTestId('group-message-901');
+  assert.ok(localMsg.textContent?.includes('mac 端 adas 算法'));
+  assert.equal(localMsg.textContent?.includes('旧算法名'), false);
+  assert.equal(localMsg.textContent?.includes('ADAS 开发'), false);
+
+  const winMsg = await screen.findByTestId('group-message-902');
+  assert.ok(winMsg.textContent?.includes('Win 算法 1 号'));
+  assert.equal(winMsg.textContent?.includes('yolo-lane-train-3d7db6'), false);
+  assert.ok(winMsg.textContent?.includes('Win'));
+
+  // 4. Renaming again in /api/agents and dispatching `workbench:agents-changed` updates everything live with zero DB backfill.
+  localAlgoName = 'ADAS 首席算法';
+  await act(async () => {
+    window.dispatchEvent(new CustomEvent('workbench:agents-changed'));
+  });
+
+  await waitFor(() => {
+    const singleRow = screen.getByTestId(`chat-channel-item-${singleDmId}`);
+    assert.ok(singleRow.textContent?.includes('ADAS 首席算法'));
+    assert.ok(singleRow.textContent?.includes('ADAS 首席算法: 历史旧消息内容'));
+    assert.equal(screen.getByTestId('chat-active-channel-title').textContent, 'ADAS 首席算法 ↔ Win 算法 1 号');
+    assert.ok(screen.getByTestId('group-message-901').textContent?.includes('ADAS 首席算法'));
+  });
+});
+
+test('composer busyStatus prefers authoritative latest agent name from /api/agents over legacy taskTitle-sessionLabel', async () => {
+  const projectChannelId = 'project:local:adas-development';
+  const projectChannel: GroupChannelSummary = {
+    id: projectChannelId,
+    kind: 'group',
+    title: 'ADAS 开发 · 项目群',
+    participants: [
+      { key: 'user:local', kind: 'user', nodeId: 'local', label: '我' },
+      {
+        key: 'session:local:adas-development:7d39597b',
+        kind: 'session',
+        nodeId: 'local',
+        nodeName: 'MacBook',
+        taskId: 'adas-development',
+        taskTitle: 'ADAS 开发',
+        sessionId: '7d39597b',
+        sessionLabel: 'ADAS Implementation And Context Overview',
+        label: 'ADAS Implementation And Context Overview',
+      },
+    ],
+    createdAt: '2026-12-06T00:00:00.000Z',
+    updatedAt: '2026-12-06T06:00:00.000Z',
+    lastMessageId: null,
+    lastMessagePreview: null,
+    lastMessageAt: null,
+    lastSenderName: null,
+    unreadCount: 0,
+  };
+
+  mockListChannels.mockImplementation(async () =>
+    makeJsonResponse({
+      channels: [
+        {
+          id: 'group',
+          kind: 'group',
+          title: '工作群',
+          participants: [],
+          createdAt: '2026-12-06T00:00:00.000Z',
+          updatedAt: '2026-12-06T00:00:00.000Z',
+          lastMessageId: null,
+          lastMessagePreview: null,
+          lastMessageAt: null,
+          lastSenderName: null,
+          unreadCount: 0,
+        },
+        projectChannel,
+      ],
+      totalUnreadCount: 0,
+    }),
+  );
+  mockListMembers.mockImplementation(async () =>
+    makeJsonResponse({
+      members: [
+        {
+          memberId: 'local:adas-development:7d39597b',
+          nodeId: 'local',
+          nodeName: 'MacBook',
+          taskId: 'adas-development',
+          taskTitle: 'ADAS 开发',
+          taskStatus: 'in_progress',
+          repos: [],
+          sessionId: '7d39597b',
+          provider: 'agy',
+          sessionLabel: 'ADAS Implementation And Context Overview',
+          role: 'member',
+          mentionHandle: '@adas-development',
+          alive: true,
+          busy: true,
+          state: 'running',
+          userTypingActive: false,
+          lastMessageAt: null,
+          messageCount: 1,
+        },
+      ],
+      unassignedTasks: [],
+      nodes: [{ nodeId: 'local', nodeName: 'MacBook', reachable: true, isLocal: true }],
+    }),
+  );
+  mockListMessages.mockImplementation(async () =>
+    makeJsonResponse({
+      channelId: projectChannelId,
+      messages: [],
+      hasMore: false,
+      latestId: 0,
+      unreadCount: 0,
+      totalUnreadCount: 0,
+    }),
+  );
+  mockAuthenticatedFetch.mockImplementation(async (url: string) => {
+    if (String(url).startsWith('/api/agents')) {
+      return makeJsonResponse({
+        agents: [
+          {
+            id: 'mac-adas-algo',
+            nodeId: 'local',
+            name: 'mac 端 adas 算法',
+            sessionId: '7d39597b',
+            role: '算法全栈',
+            avatarPokemonId: 25,
+          },
+        ],
+      });
+    }
+    return makeJsonResponse({ ok: true });
+  });
+
+  function SelectAdasProject() {
+    const { selectChannel } = useGroupChat();
+    useEffect(() => {
+      selectChannel(projectChannelId);
+    }, [selectChannel]);
+    return null;
+  }
+
+  render(
+    <GroupChatProvider>
+      <SelectAdasProject />
+      <GroupChatPanel isActive />
+    </GroupChatProvider>,
+  );
+
+  await waitFor(() => {
+    const typing = screen.getByTestId('group-chat-typing-indicator');
+    assert.ok(typing.textContent?.includes('mac 端 adas 算法 正在处理中…'));
+    assert.equal(typing.textContent?.includes('ADAS Implementation And Context Overview'), false);
+    assert.equal(typing.textContent?.includes('ADAS 开发-'), false);
+  });
+});
+
+test('closing DMs and project groups hides them with localStorage persistence, unpins, falls back to main group, allows search recovery, and auto-resurfaces on new messages', async () => {
+  const projChannelId = 'project:local:proj-adas';
+  const dmAlphaId = 'dm:alpha';
+  const dmBetaId = 'dm:beta';
+
+  const makeChannels = (alphaLastMsgId = 10, projLastMsgId = 20): GroupChannelSummary[] => [
+    {
+      id: 'group',
+      kind: 'group',
+      title: '工作群',
+      participants: [],
+      createdAt: '2026-12-06T00:00:00.000Z',
+      updatedAt: '2026-12-06T06:00:00.000Z',
+      lastMessageId: 1,
+      lastMessagePreview: '总群消息',
+      lastMessageAt: '2026-12-06T06:00:00.000Z',
+      lastSenderName: '星期五 · high',
+      unreadCount: 0,
+    },
+    {
+      id: projChannelId,
+      kind: 'group',
+      title: 'ADAS 开发 · 项目群',
+      participants: [
+        { key: 'user:local', kind: 'user', nodeId: 'local', label: '我' },
+        { key: 'agent:local:adas-pm', kind: 'task', nodeId: 'local', taskId: 'proj-adas', label: 'ADAS PM' },
+      ],
+      createdAt: '2026-12-06T00:00:00.000Z',
+      updatedAt: '2026-12-06T06:10:00.000Z',
+      lastMessageId: projLastMsgId,
+      lastMessagePreview: '项目进展同步',
+      lastMessageAt: '2026-12-06T06:10:00.000Z',
+      lastSenderName: 'ADAS PM',
+      unreadCount: 0,
+    },
+    {
+      id: dmAlphaId,
+      kind: 'dm',
+      title: '我 ↔ 工程 1 号',
+      participants: [
+        { key: 'user:local', kind: 'user', nodeId: 'local', label: '我' },
+        {
+          key: 'session:local:task-management:sess-1',
+          kind: 'session',
+          nodeId: 'local',
+          taskId: 'task-management',
+          sessionId: 'sess-1',
+          label: '工程 1 号',
+        },
+      ],
+      createdAt: '2026-12-06T00:00:00.000Z',
+      updatedAt: '2026-12-06T06:15:00.000Z',
+      lastMessageId: alphaLastMsgId,
+      lastMessagePreview: '首页改造完成',
+      lastMessageAt: '2026-12-06T06:15:00.000Z',
+      lastSenderName: '工程 1 号',
+      unreadCount: 0,
+    },
+    {
+      id: dmBetaId,
+      kind: 'dm',
+      title: '我 ↔ 工程 2 号',
+      participants: [
+        { key: 'user:local', kind: 'user', nodeId: 'local', label: '我' },
+        {
+          key: 'session:local:task-management:sess-2',
+          kind: 'session',
+          nodeId: 'local',
+          taskId: 'task-management',
+          sessionId: 'sess-2',
+          label: '工程 2 号',
+        },
+      ],
+      createdAt: '2026-12-06T00:00:00.000Z',
+      updatedAt: '2026-12-06T06:05:00.000Z',
+      lastMessageId: 5,
+      lastMessagePreview: '看板验证中',
+      lastMessageAt: '2026-12-06T06:05:00.000Z',
+      lastSenderName: '工程 2 号',
+      unreadCount: 0,
+    },
+  ];
+
+  // Store-level guard: Main Group ('group') can NEVER be hidden.
+  assert.equal(hideChannel('group', 1), false);
+  assert.equal(isChannelHidden({ id: 'group', lastMessageId: 1 }, {}), false);
+
+  const selectedCalls: string[] = [];
+  const { rerender } = render(
+    <GroupChatChannelSidebar
+      channels={makeChannels(10, 20)}
+      activeChannelId={dmAlphaId}
+      members={[]}
+      unassignedTasks={[]}
+      onlineMemberCount={2}
+      onSelectChannel={(id) => selectedCalls.push(id)}
+      onStartDm={async () => null}
+    />,
+  );
+
+  // Main group has NO close button; non-main project group & DMs have close buttons.
+  assert.equal(screen.queryByTestId('chat-channel-close-group'), null);
+  assert.ok(screen.getByTestId(`chat-channel-close-${projChannelId}`));
+  assert.ok(screen.getByTestId(`chat-channel-close-${dmAlphaId}`));
+  assert.ok(screen.getByText('项目群 (1)'));
+  assert.ok(screen.getByText('单聊 (2)'));
+
+  // 1. Pin active DM `dm:alpha`, then close it -> hides from list, unpins, persists lastMessageId=10, switches back to 'group'.
+  fireEvent.click(screen.getByTestId(`chat-channel-pin-${dmAlphaId}`));
+  assert.deepEqual(JSON.parse(window.localStorage.getItem(PINNED_CHANNELS_STORAGE_KEY) || '[]'), [dmAlphaId]);
+
+  fireEvent.click(screen.getByTestId(`chat-channel-close-${dmAlphaId}`));
+  assert.equal(screen.queryByTestId(`chat-channel-item-${dmAlphaId}`), null);
+  assert.ok(screen.getByText('单聊 (1)'));
+  assert.equal(window.localStorage.getItem(PINNED_CHANNELS_STORAGE_KEY), null);
+  assert.equal(selectedCalls[selectedCalls.length - 1], 'group');
+
+  const storedHidden = JSON.parse(window.localStorage.getItem(HIDDEN_CHANNELS_STORAGE_KEY) || '{}') as Record<
+    string,
+    { hiddenAt: number; lastMessageId: number }
+  >;
+  assert.equal(storedHidden[dmAlphaId]?.lastMessageId, 10);
+
+  // 2. Close project group too -> hides project group cleanly.
+  fireEvent.click(screen.getByTestId(`chat-channel-close-${projChannelId}`));
+  assert.equal(screen.queryByTestId(`chat-channel-item-${projChannelId}`), null);
+
+  // 3. Searching finds hidden project group; clicking it restores it permanently even after clearing search!
+  const searchInput = screen.getByLabelText('搜索会话');
+  fireEvent.change(searchInput, { target: { value: 'ADAS' } });
+  const recoveredProj = screen.getByTestId(`chat-channel-item-${projChannelId}`);
+  fireEvent.click(recoveredProj);
+  assert.equal(selectedCalls[selectedCalls.length - 1], projChannelId);
+  fireEvent.change(searchInput, { target: { value: '' } });
+  assert.ok(screen.getByTestId(`chat-channel-item-${projChannelId}`));
+  assert.ok(screen.getByText('项目群 (1)'));
+
+  // 4. Hidden `dm:alpha` receives a newer message (lastMessageId: 11 > 10) -> automatically resurfaces & clears storage!
+  rerender(
+    <GroupChatChannelSidebar
+      channels={makeChannels(11, 20)}
+      activeChannelId="group"
+      members={[]}
+      unassignedTasks={[]}
+      onlineMemberCount={2}
+      onSelectChannel={(id) => selectedCalls.push(id)}
+      onStartDm={async () => null}
+    />,
+  );
+  await waitFor(() => {
+    assert.ok(screen.getByTestId(`chat-channel-item-${dmAlphaId}`));
+    assert.ok(screen.getByText('单聊 (2)'));
+    assert.equal(window.localStorage.getItem(HIDDEN_CHANNELS_STORAGE_KEY), null);
+  });
+
+  // 5. Explicit `unhideChannel` also clears a hidden entry cleanly.
+  act(() => {
+    hideChannel(dmBetaId, 5);
+  });
+  assert.equal(screen.queryByTestId(`chat-channel-item-${dmBetaId}`), null);
+  act(() => {
+    unhideChannel(dmBetaId);
+  });
+  assert.ok(screen.getByTestId(`chat-channel-item-${dmBetaId}`));
+});
+
+test('DM picker lists ALL Mac & Windows personnel (multi-session dormant/active + sessionless/unbound agents, no archived) and hydrates authoritative team names', async () => {
+  const agentIndex = buildAgentAvatarIndex([
+    {
+      id: 'friday-high',
+      nodeId: 'local',
+      nodeName: '本机',
+      name: '星期五 · high',
+      sessionId: 'sess-fri',
+      role: '总控',
+      provider: 'agy',
+      status: 'active',
+      alive: true,
+      busy: false,
+      avatarPokemonId: 493,
+      projects: [{ projectId: '_friday', projectTitle: '星期五' }],
+    },
+    {
+      id: 'mac-adas-algo',
+      nodeId: 'local',
+      nodeName: '本机',
+      name: 'mac 端 adas 算法',
+      sessionId: 'sess-adas-1',
+      role: '算法全栈',
+      provider: 'agy',
+      status: 'active',
+      alive: false,
+      busy: false,
+      avatarPokemonId: 384,
+      projects: [{ projectId: 'adas-development', projectTitle: 'ADAS 开发' }],
+    },
+    {
+      id: 'adas-pm',
+      nodeId: 'local',
+      nodeName: '本机',
+      name: 'ADAS PM',
+      sessionId: 'sess-adas-2',
+      role: '项目经理',
+      provider: 'claude',
+      status: 'active',
+      alive: false,
+      busy: false,
+      avatarPokemonId: 150,
+      projects: [{ projectId: 'adas-development', projectTitle: 'ADAS 开发' }],
+    },
+    {
+      id: 'eng-1',
+      nodeId: 'local',
+      nodeName: '本机',
+      name: '工程 1 号',
+      sessionId: 'sess-eng-1',
+      role: '工程全栈',
+      provider: 'claude',
+      status: 'active',
+      alive: true,
+      busy: true,
+      avatarPokemonId: 6,
+      projects: [{ projectId: 'task-management', projectTitle: 'Agent 任务管理系统' }],
+    },
+    {
+      id: 'eng-2',
+      nodeId: 'local',
+      nodeName: '本机',
+      name: '工程 2 号',
+      sessionId: 'sess-eng-2',
+      role: '工程全栈',
+      provider: 'claude',
+      status: 'active',
+      alive: false,
+      busy: false,
+      avatarPokemonId: 9,
+      projects: [{ projectId: 'task-management', projectTitle: 'Agent 任务管理系统' }],
+    },
+    {
+      id: 'unbound-new-dev',
+      nodeId: 'local',
+      nodeName: '本机',
+      name: '新人前端',
+      sessionId: null,
+      role: '前端设计',
+      provider: 'agy',
+      status: 'active',
+      alive: false,
+      busy: false,
+      avatarPokemonId: 133,
+      projects: [],
+    },
+    {
+      id: 'win-gpu-trainer',
+      nodeId: 'node-win',
+      nodeName: 'Win工作机',
+      name: 'Win 训练专家',
+      sessionId: null,
+      role: '算法全栈',
+      provider: 'codex',
+      status: 'active',
+      alive: true,
+      busy: false,
+      avatarPokemonId: 445,
+      projects: [{ projectId: 'yolo-lane-train', projectTitle: '车道线训练' }],
+    },
+    {
+      id: 'archived-ghost',
+      nodeId: 'local',
+      nodeName: '本机',
+      name: '已归档老员工',
+      sessionId: null,
+      role: '工程全栈',
+      provider: 'claude',
+      status: 'archived',
+      alive: false,
+      busy: false,
+      avatarPokemonId: 94,
+      projects: [],
+    },
+  ]);
+
+  // Raw members have legacy English CLI session titles (`ADAS Development Project Status`, etc.),
+  // multiple sessions under a dormant project (`adas-development`), and an offline sibling under an active project (`task-management`).
+  const rawMembers: GroupMemberRecord[] = [
+    {
+      memberId: 'local:_friday:sess-fri',
+      nodeId: 'local',
+      nodeName: '本机',
+      taskId: '_friday',
+      taskTitle: '星期五',
+      role: 'owner',
+      taskStatus: 'in_progress',
+      sessionId: 'sess-fri',
+      sessionLabel: 'high',
+      provider: 'agy',
+      repos: [],
+      alive: true,
+      busy: false,
+      state: 'idle',
+      lastMessageAt: null,
+      messageCount: 0,
+      mentionHandle: '@星期五',
+    },
+    {
+      memberId: 'local:adas-development:sess-adas-1',
+      nodeId: 'local',
+      nodeName: '本机',
+      taskId: 'adas-development',
+      taskTitle: 'ADAS 开发',
+      role: 'member',
+      taskStatus: 'in_progress',
+      sessionId: 'sess-adas-1',
+      sessionLabel: 'ADAS Implementation And Context Overview',
+      provider: 'agy',
+      repos: [],
+      alive: false,
+      busy: false,
+      state: 'exited',
+      lastMessageAt: null,
+      messageCount: 0,
+      mentionHandle: '@adas-development',
+    },
+    {
+      memberId: 'local:adas-development:sess-adas-2',
+      nodeId: 'local',
+      nodeName: '本机',
+      taskId: 'adas-development',
+      taskTitle: 'ADAS 开发',
+      role: 'member',
+      taskStatus: 'in_progress',
+      sessionId: 'sess-adas-2',
+      sessionLabel: 'ADAS Development Project Status',
+      provider: 'claude',
+      repos: [],
+      alive: false,
+      busy: false,
+      state: 'exited',
+      lastMessageAt: null,
+      messageCount: 0,
+      mentionHandle: '@adas-development',
+    },
+    {
+      memberId: 'local:task-management:sess-eng-1',
+      nodeId: 'local',
+      nodeName: '本机',
+      taskId: 'task-management',
+      taskTitle: 'Agent 任务管理系统',
+      role: 'member',
+      taskStatus: 'in_progress',
+      sessionId: 'sess-eng-1',
+      sessionLabel: 'Legacy Eng One Title',
+      provider: 'claude',
+      repos: [],
+      alive: true,
+      busy: true,
+      state: 'running',
+      lastMessageAt: null,
+      messageCount: 0,
+      mentionHandle: '@task-management',
+    },
+    {
+      memberId: 'local:task-management:sess-eng-2',
+      nodeId: 'local',
+      nodeName: '本机',
+      taskId: 'task-management',
+      taskTitle: 'Agent 任务管理系统',
+      role: 'member',
+      taskStatus: 'in_progress',
+      sessionId: 'sess-eng-2',
+      sessionLabel: 'Legacy Eng Two Title',
+      provider: 'claude',
+      repos: [],
+      alive: false,
+      busy: false,
+      state: 'exited',
+      lastMessageAt: null,
+      messageCount: 0,
+      mentionHandle: '@task-management',
+    },
+  ];
+
+  // 1. Hydrating members replaces legacy English CLI session titles with authoritative team names while preserving `_friday` sessionLabel.
+  const hydratedMembers = hydrateMembersWithAgentAvatarIndex(rawMembers, agentIndex);
+  assert.equal(hydratedMembers.find((m) => m.sessionId === 'sess-fri')?.sessionLabel, 'high');
+  assert.equal(hydratedMembers.find((m) => m.sessionId === 'sess-adas-1')?.sessionLabel, 'mac 端 adas 算法');
+  assert.equal(hydratedMembers.find((m) => m.sessionId === 'sess-adas-2')?.sessionLabel, 'ADAS PM');
+  assert.equal(hydratedMembers.find((m) => m.sessionId === 'sess-eng-1')?.sessionLabel, '工程 1 号');
+  assert.equal(hydratedMembers.find((m) => m.sessionId === 'sess-eng-2')?.sessionLabel, '工程 2 号');
+
+  const startDmCalls: Array<Record<string, unknown>> = [];
+  render(
+    <GroupChatChannelSidebar
+      channels={[
+        {
+          id: 'group',
+          kind: 'group',
+          title: '工作群',
+          participants: [],
+          createdAt: '2026-12-06T00:00:00.000Z',
+          updatedAt: '2026-12-06T00:00:00.000Z',
+          lastMessageId: null,
+          lastMessagePreview: null,
+          lastMessageAt: null,
+          lastSenderName: null,
+          unreadCount: 0,
+        },
+      ]}
+      activeChannelId="group"
+      members={hydratedMembers}
+      unassignedTasks={[
+        {
+          nodeId: 'node-win',
+          nodeName: 'Win工作机',
+          taskId: 'yolo-lane-train',
+          taskTitle: '车道线训练',
+          role: 'member',
+          taskStatus: 'in_progress',
+          repos: [],
+          mentionHandle: '@yolo-lane-train',
+        },
+      ]}
+      agentAvatarIndex={agentIndex}
+      onlineMemberCount={2}
+      onSelectChannel={() => undefined}
+      onStartDm={async (target) => {
+        startDmCalls.push(target as Record<string, unknown>);
+        return null;
+      }}
+    />,
+  );
+
+  // 2. Open "+ 发起单聊" popover: ALL 7 active team members (Mac + Win, multi-session dormant & active, sessionless/unbound) appear; archived is excluded.
+  fireEvent.click(screen.getByTestId('chat-new-dm-button'));
+  const popover = screen.getByTestId('chat-new-dm-popover');
+  assert.ok(within(popover).getByText('发起单聊 · 7 人'));
+  assert.ok(within(popover).getByText('星期五 · high'));
+  assert.ok(within(popover).getByText('工程 1 号'));
+  assert.ok(within(popover).getByText('工程 2 号'));
+  assert.ok(within(popover).getByText('ADAS PM'));
+  assert.ok(within(popover).getByText('mac 端 adas 算法'));
+  assert.ok(within(popover).getByText('新人前端'));
+  assert.ok(within(popover).getByText('Win 训练专家'));
+  assert.equal(within(popover).queryByText('已归档老员工'), null);
+  assert.equal(within(popover).queryByText('ADAS Development Project Status'), null);
+  assert.equal(within(popover).queryByText('ADAS Implementation And Context Overview'), null);
+
+  // 3. Ordering check: Owner (星期五) -> Busy (工程 1 号) -> Idle (Win 训练专家) -> Offline (all remaining).
+  const candidateButtons = within(popover).getAllByRole('button').filter((btn) =>
+    btn.getAttribute('data-testid')?.startsWith('chat-dm-candidate-'),
+  );
+  assert.equal(candidateButtons.length, 7);
+  assert.ok(candidateButtons[0].textContent?.includes('星期五 · high'));
+  assert.ok(candidateButtons[1].textContent?.includes('工程 1 号'));
+  assert.equal(candidateButtons[1].getAttribute('data-candidate-status'), 'busy');
+  assert.ok(candidateButtons[2].textContent?.includes('Win 训练专家'));
+  assert.equal(candidateButtons[2].getAttribute('data-candidate-status'), 'idle');
+
+  // 4. Filter by role (`前端设计`) finds unbound agent and clicking starts agent-keyed DM cleanly.
+  const filterInput = within(popover).getByLabelText('筛选单聊成员');
+  fireEvent.change(filterInput, { target: { value: '前端设计' } });
+  const unboundBtn = within(popover).getByTestId('chat-dm-candidate-local-unbound-new-dev-task');
+  fireEvent.click(unboundBtn);
+  await waitFor(() => {
+    assert.equal(startDmCalls.length, 1);
+  });
+  assert.deepEqual(startDmCalls[0], {
+    toMemberId: 'agent:local:unbound-new-dev',
+    toTaskId: 'unbound-new-dev',
+    toNodeId: 'local',
+  });
+});
+
+test('separates people vs projects in chat headers: DM shows personal workspaceDir/AGENTS/memory without project prefix; project group shows repos/项目目录/README without AGENTS.md', async () => {
+  const petDmId = 'dm:session:local:friday-group-chat:sess-pet-pm__user:local';
+  const winDmId = 'dm:session:node-win:friday-group-chat:sess-win-dev__user:local';
+  const orphanDmId = 'dm:session:local:friday-group-chat:sess-orphan__user:local';
+  const projectGroupId = 'project:local:friday-group-chat';
+
+  mockAuthenticatedFetch.mockImplementation(async (input: string) => {
+    if (input.startsWith('/api/agents')) {
+      return makeJsonResponse({
+        agents: [
+          {
+            id: 'pet-collar-pm',
+            nodeId: 'local',
+            name: '宠物项圈PM',
+            sessionId: 'sess-pet-pm',
+            role: '项目经理',
+            workspaceDir: '/workbench/agents/pet-collar-pm',
+            avatarPokemonId: 189,
+            status: 'active',
+          },
+          {
+            id: 'win-dev-1',
+            nodeId: 'node-win',
+            name: 'Win 算法 1 号',
+            sessionId: 'sess-win-dev',
+            role: '算法全栈',
+            workspaceDir: 'D:/workbench/agents/win-dev-1',
+            avatarPokemonId: 445,
+            status: 'active',
+          },
+        ],
+      });
+    }
+    return makeJsonResponse({ ok: true });
+  });
+
+  mockListChannels.mockResolvedValue(
+    makeJsonResponse({
+      channels: [
+        {
+          id: 'group',
+          kind: 'group',
+          title: '工作群',
+          participants: [],
+          createdAt: '2026-12-06T00:00:00.000Z',
+          updatedAt: '2026-12-06T00:00:00.000Z',
+          lastMessageId: null,
+          lastMessagePreview: null,
+          lastMessageAt: null,
+          lastSenderName: null,
+          unreadCount: 0,
+        },
+        {
+          id: projectGroupId,
+          kind: 'group',
+          title: 'Agent 工作群 · 项目群',
+          participants: [
+            { key: 'user:local', kind: 'user', nodeId: 'local', label: '我' },
+            {
+              key: 'session:local:friday-group-chat:sess-pet-pm',
+              kind: 'session',
+              nodeId: 'local',
+              taskId: 'friday-group-chat',
+              taskTitle: 'Agent 工作群',
+              sessionId: 'sess-pet-pm',
+              sessionLabel: '宠物项圈PM',
+              label: '宠物项圈PM',
+            },
+          ],
+          createdAt: '2026-12-06T00:00:00.000Z',
+          updatedAt: '2026-12-06T09:00:00.000Z',
+          lastMessageId: null,
+          lastMessagePreview: null,
+          lastMessageAt: null,
+          lastSenderName: null,
+          unreadCount: 0,
+        },
+        {
+          id: petDmId,
+          kind: 'dm',
+          title: '我 ↔ 宠物项圈PM',
+          participants: [
+            { key: 'user:local', kind: 'user', nodeId: 'local', label: '我' },
+            {
+              key: 'session:local:friday-group-chat:sess-pet-pm',
+              kind: 'session',
+              nodeId: 'local',
+              nodeName: '王锦涛的MacBook Air',
+              taskId: 'friday-group-chat',
+              taskTitle: 'Agent 工作群',
+              sessionId: 'sess-pet-pm',
+              sessionLabel: '宠物项圈PM',
+              label: '宠物项圈PM',
+            },
+          ],
+          createdAt: '2026-12-06T00:00:00.000Z',
+          updatedAt: '2026-12-06T09:10:00.000Z',
+          lastMessageId: null,
+          lastMessagePreview: null,
+          lastMessageAt: null,
+          lastSenderName: null,
+          unreadCount: 0,
+        },
+        {
+          id: winDmId,
+          kind: 'dm',
+          title: '我 ↔ Win 算法 1 号',
+          participants: [
+            { key: 'user:local', kind: 'user', nodeId: 'local', label: '我' },
+            {
+              key: 'session:node-win:friday-group-chat:sess-win-dev',
+              kind: 'session',
+              nodeId: 'node-win',
+              nodeName: 'Win工作机',
+              taskId: 'friday-group-chat',
+              taskTitle: 'Agent 工作群',
+              sessionId: 'sess-win-dev',
+              sessionLabel: 'Win 算法 1 号',
+              label: 'Win 算法 1 号',
+            },
+          ],
+          createdAt: '2026-12-06T00:00:00.000Z',
+          updatedAt: '2026-12-06T09:05:00.000Z',
+          lastMessageId: null,
+          lastMessagePreview: null,
+          lastMessageAt: null,
+          lastSenderName: null,
+          unreadCount: 0,
+        },
+        {
+          id: orphanDmId,
+          kind: 'dm',
+          title: '我 ↔ 历史孤儿会话',
+          participants: [
+            { key: 'user:local', kind: 'user', nodeId: 'local', label: '我' },
+            {
+              key: 'session:local:friday-group-chat:sess-orphan',
+              kind: 'session',
+              nodeId: 'local',
+              taskId: 'friday-group-chat',
+              taskTitle: 'Agent 工作群',
+              sessionId: 'sess-orphan',
+              sessionLabel: '历史孤儿会话',
+              label: '历史孤儿会话',
+            },
+          ],
+          createdAt: '2026-12-06T00:00:00.000Z',
+          updatedAt: '2026-12-06T08:00:00.000Z',
+          lastMessageId: null,
+          lastMessagePreview: null,
+          lastMessageAt: null,
+          lastSenderName: null,
+          unreadCount: 0,
+        },
+      ],
+      totalUnreadCount: 0,
+    }),
+  );
+
+  mockListMembers.mockResolvedValue(
+    makeJsonResponse({
+      members: [],
+      unassignedTasks: [],
+      nodes: [{ nodeId: 'local', nodeName: 'MacBook', reachable: true, isLocal: true }],
+      queriedAt: '2026-12-06T09:15:00.000Z',
+    }),
+  );
+
+  mockListMessages.mockImplementation(async (options?: { channelId?: string }) =>
+    makeJsonResponse({
+      channelId: options?.channelId ?? 'group',
+      messages: [],
+      hasMore: false,
+      latestId: 0,
+      cursor: { readerId: 'user:local', channelId: options?.channelId ?? 'group', lastMessageId: 0, updatedAt: '' },
+      unreadCount: 0,
+      totalUnreadCount: 0,
+    }),
+  );
+
+  renderWorkspaceGroupChat({ initialTabOpen: true, withChannelSidebar: true });
+
+  // 1. Local non-owner DM: title has NO project prefix (`宠物项圈PM`), renders personal quick actions ONLY (no repos/README/TaskContextQuickActions).
+  const petDmRow = await screen.findByTestId(`chat-channel-item-${petDmId}`);
+  fireEvent.click(petDmRow);
+
+  const personalActions = await screen.findByTestId('agent-context-quick-actions');
+  assert.equal(screen.queryByTestId('task-context-quick-actions'), null);
+  assert.equal(screen.getByTestId('chat-active-channel-title').textContent, '宠物项圈PM');
+  assert.equal(within(personalActions).queryByRole('button', { name: 'README' }), null);
+  assert.equal(within(personalActions).queryByRole('button', { name: '任务目录' }), null);
+
+  fireEvent.click(within(personalActions).getByRole('button', { name: '个人目录' }));
+  assert.deepEqual(mockToggleRepoDrawer.mock.calls.at(-1)?.[0], {
+    name: '宠物项圈PM',
+    path: '/workbench/agents/pet-collar-pm',
+  });
+  fireEvent.click(within(personalActions).getByRole('button', { name: 'AGENTS.md' }));
+  assert.equal(mockOpenTaskFile.mock.calls.at(-1)?.[0], '/workbench/agents/pet-collar-pm/AGENTS.md');
+  fireEvent.click(within(personalActions).getByRole('button', { name: 'memory' }));
+  assert.equal(mockOpenTaskFile.mock.calls.at(-1)?.[0], '/workbench/agents/pet-collar-pm/memory.md');
+
+  // 2. Remote Win DM: forwards `node-win` to toggleRepoDrawer and openTaskFile!
+  fireEvent.click(screen.getByTestId(`chat-channel-item-${winDmId}`));
+  const winActions = await screen.findByTestId('agent-context-quick-actions');
+  fireEvent.click(within(winActions).getByRole('button', { name: '个人目录' }));
+  assert.deepEqual(mockToggleRepoDrawer.mock.calls.at(-1)?.[0], {
+    name: 'Win 算法 1 号',
+    path: 'D:/workbench/agents/win-dev-1',
+    nodeId: 'node-win',
+  });
+  fireEvent.click(within(winActions).getByRole('button', { name: 'AGENTS.md' }));
+  assert.deepEqual(mockOpenTaskFile.mock.calls.at(-1), ['D:/workbench/agents/win-dev-1/AGENTS.md', 'node-win']);
+  fireEvent.click(within(winActions).getByRole('button', { name: 'memory' }));
+  assert.deepEqual(mockOpenTaskFile.mock.calls.at(-1), ['D:/workbench/agents/win-dev-1/memory.md', 'node-win']);
+
+  // 3. Orphan DM without workspaceDir gracefully hides personal actions without crashing.
+  fireEvent.click(screen.getByTestId(`chat-channel-item-${orphanDmId}`));
+  assert.equal(screen.queryByTestId('agent-context-quick-actions'), null);
+  assert.equal(screen.queryByTestId('task-context-quick-actions'), null);
+
+  // 4. Project Group header mounts TaskContextQuickActions in `mode="project"`:
+  //    shows repo pill (`claudecodeui`), `+` 关联目录, `项目目录`, `README`, and HIDES `AGENTS.md` / `memory` / `任务目录`!
+  fireEvent.click(screen.getByTestId(`chat-channel-item-${projectGroupId}`));
+  const projectActions = await screen.findByTestId('task-context-quick-actions');
+  assert.equal(screen.queryByTestId('agent-context-quick-actions'), null);
+  assert.ok(within(projectActions).getByRole('button', { name: /claudecodeui/ }));
+  assert.ok(within(projectActions).getByRole('button', { name: '关联目录' }));
+  assert.ok(within(projectActions).getByRole('button', { name: '项目目录' }));
+  assert.ok(within(projectActions).getByRole('button', { name: 'README' }));
+  assert.equal(within(projectActions).queryByRole('button', { name: '任务目录' }), null);
+  assert.equal(within(projectActions).queryByRole('button', { name: 'AGENTS.md' }), null);
+  assert.equal(within(projectActions).queryByRole('button', { name: 'memory' }), null);
+
+  fireEvent.click(within(projectActions).getByRole('button', { name: '项目目录' }));
+  assert.deepEqual(mockToggleRepoDrawer.mock.calls.at(-1)?.[0], {
+    name: 'tasks/friday-group-chat',
+    path: '/workbench/tasks/friday-group-chat',
+  });
+  fireEvent.click(within(projectActions).getByRole('button', { name: 'README' }));
+  assert.equal(mockOpenTaskFile.mock.calls.at(-1)?.[0], '/workbench/tasks/friday-group-chat/README.md');
+
+  // 5. In project group, clicking a member row in the right members sidebar opens their terminal directly,
+  //    while clicking the hover chat bubble icon starts a DM!
+  const membersAside = screen.getByTestId('group-chat-members-sidebar');
+  const petMemberRowBtn = within(membersAside).getByRole('button', { name: '打开 宠物项圈PM 终端' });
+  assert.ok(petMemberRowBtn.getAttribute('title')?.includes('点击打开终端'));
+  fireEvent.click(petMemberRowBtn);
+  assert.deepEqual(mockOpenTaskSession.mock.calls.at(-1), [
+    { provider: 'claude', id: 'sess-pet-pm', label: '宠物项圈PM' },
+    'claudecodeui',
+    'friday-group-chat',
+    'local',
+  ]);
+  const petHoverDmBtn = within(membersAside).getByRole('button', { name: '与 宠物项圈PM 单聊' });
+  assert.equal(petHoverDmBtn.getAttribute('title'), '发起单聊');
+  fireEvent.click(petHoverDmBtn);
+  await waitFor(() => {
+    assert.equal(mockEnsureDmChannel.mock.calls.length, 1);
+  });
+  assert.deepEqual(mockEnsureDmChannel.mock.calls[0][0], {
+    toMemberId: 'local:friday-group-chat:sess-pet-pm',
+    toTaskId: 'friday-group-chat',
+    toNodeId: 'local',
+    toSessionId: 'sess-pet-pm',
+  });
+});

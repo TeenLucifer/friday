@@ -1,0 +1,1029 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import type { MutableRefObject, RefObject } from 'react';
+import { ClipboardAddon, type IClipboardProvider } from '@xterm/addon-clipboard';
+import { FitAddon } from '@xterm/addon-fit';
+import { ImageAddon } from '@xterm/addon-image';
+import { WebglAddon } from '@xterm/addon-webgl';
+import { Terminal } from '@xterm/xterm';
+import type { ITerminalOptions } from '@xterm/xterm';
+
+import { useTheme } from '@/shared/context/ThemeContext';
+import type { MobileTerminalSelectionManager, Project } from '@/shared/types';
+import { copyTextToClipboard } from '@/shared/utils';
+import { TERMINAL_INIT_DELAY_MS } from '@/shared/constants';
+import { installMobileTerminalSelection } from '@/modules/shell/utils/mobileTerminalSelection';
+import { sendSocketMessage } from '@/modules/shell/utils/socket';
+import {
+  createTerminalLinkController,
+  type TerminalFileLinkTarget,
+} from '@/modules/shell/utils/terminalLinks';
+import { ensureXtermFocusStyles } from '@/modules/shell/utils/terminalStyles';
+
+const TERMINAL_FIT_DELAY_MS = 40;
+const TERMINAL_PTY_RESIZE_DEBOUNCE_MS = 160;
+const POST_RESIZE_FOLLOW_MS = 450;
+const USER_SCROLL_INTERACTION_WINDOW_MS = 800;
+
+const IS_WINDOWS_HOST = typeof navigator !== 'undefined' && /Win/i.test(navigator.platform);
+
+function isWindowsProjectPath(projectPath: string): boolean {
+  return /^[a-z]:[\\/]|^\\\\/i.test(projectPath);
+}
+
+const TERMINAL_OPTIONS: ITerminalOptions = {
+  cursorBlink: true,
+  fontSize: 14,
+  fontFamily: '"SFMono-Regular", "Cascadia Code", Consolas, Menlo, Monaco, "PingFang SC", "Microsoft YaHei", monospace',
+  allowProposedApi: true,
+  allowTransparency: false,
+  convertEol: false,
+  scrollback: 10000,
+  tabStopWidth: 4,
+  macOptionIsMeta: true,
+  macOptionClickForcesSelection: true,
+};
+
+// The options that follow the app's light/dark theme. They are applied when the
+// terminal is created and re-applied to the open terminal on every toggle, so the
+// pty behind it keeps running. xterm answers OSC 10/11 colour queries from
+// `theme`, which is what TUIs that probe the terminal at startup (Codex, Claude
+// Code's "auto" theme) read to choose a light or dark look.
+type TerminalColorOptions = Pick<ITerminalOptions, 'theme' | 'minimumContrastRatio'>;
+
+const DARK_TERMINAL_COLORS: TerminalColorOptions = {
+  // xterm's default: leave the colours programs ask for untouched.
+  minimumContrastRatio: 1,
+  // Dracula's ANSI palette matches the surrounding dark workspace.
+  theme: {
+    background: '#282a36',
+    foreground: '#f8f8f2',
+    cursor: '#f8f8f2',
+    cursorAccent: '#282a36',
+    selectionBackground: '#44475a',
+    selectionForeground: '#f8f8f2',
+    black: '#21222c',
+    red: '#ff5555',
+    green: '#50fa7b',
+    yellow: '#f1fa8c',
+    blue: '#bd93f9',
+    magenta: '#ff79c6',
+    cyan: '#8be9fd',
+    white: '#f8f8f2',
+    brightBlack: '#6272a4',
+    brightRed: '#ff6e6e',
+    brightGreen: '#69ff94',
+    brightYellow: '#ffffa5',
+    brightBlue: '#d6acff',
+    brightMagenta: '#ff92df',
+    brightCyan: '#a4ffff',
+    brightWhite: '#ffffff',
+  },
+};
+
+const LIGHT_TERMINAL_COLORS: TerminalColorOptions = {
+  // Many CLIs hard-code truecolor accents picked for a dark background (bright
+  // yellow, white, cyan). WCAG AA contrast (VS Code's terminal default) makes
+  // xterm darken just those cells on white instead of leaving them unreadable.
+  minimumContrastRatio: 4.5,
+  // Based on GitHub's Primer light palette. The bright variants are darker than
+  // Primer's, because xterm draws bold text in them: every colour except the two
+  // whites keeps at least 4.5:1 against the white background.
+  theme: {
+    background: '#ffffff',
+    foreground: '#1f2328',
+    cursor: '#1f2328',
+    cursorAccent: '#ffffff',
+    selectionBackground: '#add6ff',
+    selectionForeground: '#1f2328',
+    black: '#24292f',
+    red: '#cf222e',
+    green: '#116329',
+    yellow: '#9a6700',
+    blue: '#0969da',
+    magenta: '#8250df',
+    cyan: '#1b7c83',
+    white: '#6e7781',
+    brightBlack: '#57606a',
+    brightRed: '#a40e26',
+    brightGreen: '#1a7f37',
+    brightYellow: '#7d4e00',
+    brightBlue: '#0550ae',
+    brightMagenta: '#6639ba',
+    brightCyan: '#0e6d73',
+    brightWhite: '#8c959f',
+  },
+};
+
+// CLIs running inside the pty (e.g. `claude auth login`'s "press c to copy"
+// device-flow prompt) write to the clipboard via an OSC 52 escape sequence,
+// not a browser event — xterm.js ignores OSC 52 unless a clipboard addon is
+// loaded. Routes writes through the same fallback-aware helper the terminal's
+// own selection-copy shortcut uses, since `navigator.clipboard` is often
+// unavailable on self-hosted, non-HTTPS deployments.
+// `ClipboardSelectionType.SYSTEM` is `'c'` (vs. `'p'` for the X11 primary
+// selection) — compared as a literal since the addon ships it as a const
+// enum, which isolatedModules builds (esbuild/Vite) can't import as a value.
+const oscClipboardProvider: IClipboardProvider = {
+  readText: async (selection) => {
+    if (selection !== 'c') {
+      return '';
+    }
+    try {
+      return (await navigator.clipboard?.readText?.()) || '';
+    } catch {
+      return '';
+    }
+  },
+  writeText: async (selection, text) => {
+    if (selection !== 'c') {
+      return;
+    }
+    await copyTextToClipboard(text);
+  },
+};
+
+// The addon's published typings declare a single `(provider?)` constructor
+// param, but the shipped runtime actually takes `(base64?, provider?)` — see
+// node_modules/@xterm/addon-clipboard/lib/addon-clipboard.js. Cast to call it
+// the way it's really implemented.
+const ClipboardAddonCtor = ClipboardAddon as unknown as new (
+  base64?: unknown,
+  provider?: IClipboardProvider,
+) => ClipboardAddon;
+
+type UseShellTerminalOptions = {
+  terminalContainerRef: RefObject<HTMLDivElement>;
+  terminalRef: MutableRefObject<Terminal | null>;
+  fitAddonRef: MutableRefObject<FitAddon | null>;
+  wsRef: MutableRefObject<WebSocket | null>;
+  selectedProject: Project | null | undefined;
+  minimal: boolean;
+  isRestarting: boolean;
+  isActive?: boolean;
+  onOpenFile?: (target: TerminalFileLinkTarget) => void;
+  closeSocket: () => void;
+};
+
+type TerminalWithInternalViewport = Terminal & {
+  _core?: {
+    viewport?: {
+      _refresh?: (immediate?: boolean) => void;
+      syncScrollArea?: (immediate?: boolean) => void;
+    };
+  };
+};
+
+type SyncTerminalLayoutOptions = {
+  forceSendResize?: boolean;
+  nudgePtyRedraw?: boolean;
+  scrollToBottom?: boolean;
+};
+
+type UseShellTerminalResult = {
+  isInitialized: boolean;
+  isScrolledUp: boolean;
+  clearTerminalScreen: () => void;
+  disposeTerminal: () => void;
+  syncTerminalLayout: (options?: SyncTerminalLayoutOptions) => void;
+  scrollToBottom: () => void;
+};
+
+export function useShellTerminal({
+  terminalContainerRef,
+  terminalRef,
+  fitAddonRef,
+  wsRef,
+  selectedProject,
+  minimal,
+  isRestarting,
+  isActive = true,
+  onOpenFile,
+  closeSocket,
+}: UseShellTerminalOptions): UseShellTerminalResult {
+  const { isDarkMode } = useTheme();
+  const [isInitialized, setIsInitialized] = useState(false);
+  // Shows a compact scroll-to-bottom helper only when the viewport is scrolled above live output.
+  const [isScrolledUp, setIsScrolledUp] = useState(false);
+  // Read through a ref when the terminal is created: with the theme in that
+  // effect's dependencies, a toggle would dispose the terminal and close the
+  // socket instead of repainting the session that is running.
+  const isDarkModeRef = useRef(isDarkMode);
+  const onOpenFileRef = useRef(onOpenFile);
+  useEffect(() => {
+    onOpenFileRef.current = onOpenFile;
+  }, [onOpenFile]);
+  const fitTimeoutRef = useRef<number | null>(null);
+  const ptyResizeTimeoutRef = useRef<number | null>(null);
+  const nudgeTimeoutRef = useRef<number | null>(null);
+  const syncLayoutFnRef = useRef<((options?: SyncTerminalLayoutOptions) => void) | null>(null);
+  const scrollToBottomFnRef = useRef<(() => void) | null>(null);
+  const mobileSelectionRef = useRef<MobileTerminalSelectionManager | null>(null);
+  const webglAddonRef = useRef<WebglAddon | null>(null);
+  const webglUnavailableRef = useRef(false);
+  const selectedProjectKey = selectedProject?.fullPath || selectedProject?.path || '';
+  const hasSelectedProject = Boolean(selectedProject);
+
+  const syncTerminalLayout = useCallback((options?: SyncTerminalLayoutOptions) => {
+    syncLayoutFnRef.current?.(options);
+  }, []);
+
+  const scrollToBottom = useCallback(() => {
+    scrollToBottomFnRef.current?.();
+  }, []);
+
+  useEffect(() => {
+    ensureXtermFocusStyles();
+  }, []);
+
+  const clearTerminalScreen = useCallback(() => {
+    if (!terminalRef.current) {
+      return;
+    }
+
+    terminalRef.current.reset();
+  }, [terminalRef]);
+
+  const disposeTerminal = useCallback(() => {
+    if (webglAddonRef.current) {
+      webglAddonRef.current.dispose?.();
+      webglAddonRef.current = null;
+    }
+
+    if (mobileSelectionRef.current) {
+      mobileSelectionRef.current.dispose();
+      mobileSelectionRef.current = null;
+    }
+
+    if (terminalRef.current) {
+      terminalRef.current.dispose();
+      terminalRef.current = null;
+    }
+
+    fitAddonRef.current = null;
+    setIsInitialized(false);
+  }, [fitAddonRef, terminalRef]);
+
+  useEffect(() => {
+    const terminalContainer = terminalContainerRef.current;
+    if (!terminalContainer || !hasSelectedProject || isRestarting || terminalRef.current) {
+      return;
+    }
+
+    const useWindowsConpty = IS_WINDOWS_HOST || isWindowsProjectPath(selectedProjectKey);
+    const linkController = createTerminalLinkController({
+      onOpenFile: (target) => {
+        onOpenFileRef.current?.(target);
+      },
+    });
+    const nextTerminal = new Terminal({
+      ...TERMINAL_OPTIONS,
+      // Match our bundled conpty.dll (Windows Terminal 1.25+, build >= 21376) so xterm uses modern ConPTY mode.
+      ...(useWindowsConpty ? { windowsPty: { backend: 'conpty' as const, buildNumber: 22621 } } : {}),
+      ...(isDarkModeRef.current ? DARK_TERMINAL_COLORS : LIGHT_TERMINAL_COLORS),
+      linkHandler: linkController.linkHandler,
+    });
+    terminalRef.current = nextTerminal;
+
+    // Fallback guard: swallow DECRQM Mode 2026 queries (`\x1b[?2026$p`) before xterm 5.x's built-in
+    // handler can reply `\x1b[?2026;0$y` (not recognized) and override the server's positive handshake.
+    const dec2026QueryHandler = nextTerminal.parser?.registerCsiHandler?.(
+      { prefix: '?', intermediates: '$', final: 'p' },
+      (params) => params.length === 1 && params[0] === 2026,
+    );
+
+    const nextFitAddon = new FitAddon();
+    fitAddonRef.current = nextFitAddon;
+    nextTerminal.loadAddon(nextFitAddon);
+
+    nextTerminal.loadAddon(new ClipboardAddonCtor(undefined, oscClipboardProvider));
+
+    if (!minimal) {
+      nextTerminal.loadAddon(new ImageAddon({ storageLimit: 32 }));
+    }
+
+    nextTerminal.open(terminalContainer);
+    // Attach after terminal.open() so our `.xterm-screen` mouse handlers run right after xterm's Linkifier
+    // and can intercept Cmd/Ctrl+Click before `.xterm` mouse reporting forwards clicks into a TUI PTY.
+    const disposeLinks = linkController.attach(nextTerminal, {
+      enableTextLinkProvider: !minimal,
+    });
+    mobileSelectionRef.current = installMobileTerminalSelection(
+      nextTerminal,
+      terminalContainer,
+      {
+        onFontSizeChange: (fontSize) => {
+          nextTerminal.options.fontSize = fontSize;
+
+          const currentFitAddon = fitAddonRef.current;
+          if (currentFitAddon) {
+            currentFitAddon.fit();
+            sendSocketMessage(wsRef.current, {
+              type: 'resize',
+              cols: nextTerminal.cols,
+              rows: nextTerminal.rows,
+            });
+          } else {
+            nextTerminal.refresh(0, nextTerminal.rows - 1);
+          }
+        },
+      },
+    );
+
+    const copyTerminalSelection = async () => {
+      const selection = nextTerminal.getSelection();
+      if (!selection) {
+        return false;
+      }
+
+      return copyTextToClipboard(selection);
+    };
+
+    const handleTerminalCopy = (event: ClipboardEvent) => {
+      if (!nextTerminal.hasSelection()) {
+        return;
+      }
+
+      const selection = nextTerminal.getSelection();
+      if (!selection) {
+        return;
+      }
+
+      event.preventDefault();
+
+      if (event.clipboardData) {
+        event.clipboardData.setData('text/plain', selection);
+        return;
+      }
+
+      void copyTextToClipboard(selection);
+    };
+
+    terminalContainer.addEventListener('copy', handleTerminalCopy);
+
+    const isMac = /Mac/.test(navigator.platform);
+    const isPunctuation = (text: string) => /^[\p{P}\p{S}]+$/u.test(text);
+    // A composition commit is already forwarded by xterm. Keep its final event
+    // cycle out of the direct-punctuation path so a candidate is never sent twice.
+    let composing = false;
+    let compositionEndTimer: ReturnType<typeof setTimeout> | undefined;
+    const handleCompositionStart = () => {
+      clearTimeout(compositionEndTimer);
+      composing = true;
+    };
+    const handleCompositionEnd = () => {
+      compositionEndTimer = setTimeout(() => { composing = false; }, 0);
+    };
+    const handlePunctuationInput = (event: InputEvent) => {
+      if (event.target !== nextTerminal.textarea || event.inputType !== 'insertText'
+        || !event.cancelable || event.isComposing || composing || nextTerminal.options.disableStdin
+        || !event.data || !isPunctuation(event.data)) return;
+      // Read the IME's committed text, rather than encoding the physical comma
+      // key before macOS has had a chance to produce a Chinese comma.
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      nextTerminal.input(event.data, true);
+    };
+    if (isMac) {
+      terminalContainer.addEventListener('compositionstart', handleCompositionStart, true);
+      terminalContainer.addEventListener('compositionend', handleCompositionEnd, true);
+      terminalContainer.addEventListener('beforeinput', handlePunctuationInput, true);
+    }
+
+    nextTerminal.attachCustomKeyEventHandler((event) => {
+      if (isMac && (event.type === 'keydown' || event.type === 'keypress')
+        && !event.ctrlKey && !event.metaKey && !event.altKey && !event.isComposing && !composing
+        && !nextTerminal.options.disableStdin && event.key?.length === 1 && isPunctuation(event.key)) {
+        // Leave the browser's default text insertion enabled. The beforeinput
+        // handler above forwards the actual punctuation for either input mode.
+        return false;
+      }
+      const key = event.key?.toLowerCase();
+      const hasPrimaryMod = isMac ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey;
+
+      if (
+        event.type === 'keydown' &&
+        !event.altKey &&
+        key === 'c' &&
+        ((hasPrimaryMod && nextTerminal.hasSelection()) || (!isMac && event.ctrlKey && event.shiftKey))
+      ) {
+        event.preventDefault();
+        event.stopPropagation();
+        if (nextTerminal.hasSelection()) {
+          void copyTerminalSelection();
+          nextTerminal.clearSelection();
+        }
+        return false;
+      }
+
+      if (
+        event.type === 'keydown' &&
+        !event.altKey &&
+        key === 'v' &&
+        (isMac ? event.metaKey && !event.ctrlKey : (event.ctrlKey || event.metaKey))
+      ) {
+        // Let the browser dispatch a native paste event, including clipboard
+        // images on HTTP pages. Do not also send Ctrl+V into the remote CLI.
+        return false;
+      }
+
+      return true;
+    });
+
+    let lastSentCols = 0;
+    let lastSentRows = 0;
+    let lastSentSocket: WebSocket | null = null;
+    let lastObservedBaseY = 0;
+    let lastScrolledUp = false;
+    let wasVisible = terminalContainer.clientWidth > 0 && terminalContainer.clientHeight > 0;
+    let suppressScrollTracking = false;
+    let lastUserScrollInteractionAt = 0;
+    let lastWheelEventAt = 0;
+    let postResizeFollowUntil = 0;
+    let restoreScrollRafId: number | null = null;
+    const scrollAnchor = { pinnedToBottom: true, linesFromBottom: 0 };
+
+    const isContainerVisible = () =>
+      terminalContainer.clientWidth > 0 && terminalContainer.clientHeight > 0;
+
+    const setScrolledUpState = (next: boolean) => {
+      if (next !== lastScrolledUp) {
+        lastScrolledUp = next;
+        setIsScrolledUp(next);
+      }
+    };
+
+    const updateScrolledUpIndicator = (terminal: Terminal) => {
+      const buffer = terminal.buffer?.active;
+      if (!buffer) return;
+      const linesFromBottom = Math.max(0, buffer.baseY - buffer.viewportY);
+      setScrolledUpState(linesFromBottom > 3);
+    };
+
+    // Reconciles .xterm-viewport.scrollTop and .xterm-scroll-area height with xterm's buffer.viewportY.
+    // Dockview detaches/reattaches inactive tab DOM nodes, causing browsers to silently reset
+    // .xterm-viewport.scrollTop to 0 while xterm's buffer.ydisp and Viewport._lastScrollTop stay
+    // at the bottom. Calling _refresh(true) also recalculates scroll-area height against the real offsetHeight.
+    const syncViewportScrollTop = (
+      terminal: Terminal,
+      options?: { onlyIfResetToZero?: boolean },
+    ) => {
+      if (!isContainerVisible()) return;
+      if (!options?.onlyIfResetToZero) {
+        const internalViewport = (terminal as TerminalWithInternalViewport)._core?.viewport;
+        if (typeof internalViewport?._refresh === 'function') {
+          internalViewport._refresh(true);
+        } else {
+          internalViewport?.syncScrollArea?.(true);
+        }
+      }
+      const viewport = terminal.element?.querySelector<HTMLElement>('.xterm-viewport');
+      const buffer = terminal.buffer?.active;
+      if (!viewport || !buffer) return;
+      const maxScrollTop = Math.max(0, viewport.scrollHeight - viewport.clientHeight);
+      if (buffer.baseY <= 0 || maxScrollTop <= 0) return;
+
+      const expectedScrollTop = buffer.viewportY >= buffer.baseY
+        ? maxScrollTop
+        : Math.round((buffer.viewportY / buffer.baseY) * maxScrollTop);
+      const rowHeight = maxScrollTop / buffer.baseY;
+
+      if (options?.onlyIfResetToZero) {
+        if (
+          viewport.scrollTop !== 0 ||
+          buffer.viewportY <= 0 ||
+          expectedScrollTop < Math.max(rowHeight, 12) ||
+          Date.now() - lastWheelEventAt <= 120
+        ) {
+          return;
+        }
+        viewport.scrollTop = expectedScrollTop;
+        return;
+      }
+
+      if (Math.abs(viewport.scrollTop - expectedScrollTop) > 1) {
+        viewport.scrollTop = expectedScrollTop;
+      }
+    };
+
+    const getTerminalRowHeight = (terminal: Terminal): number => {
+      const screenEl = terminal.element?.querySelector<HTMLElement>('.xterm-screen');
+      const screenHeight = screenEl?.getBoundingClientRect?.().height ?? 0;
+      if (screenHeight > 0 && terminal.rows > 0) {
+        return screenHeight / terminal.rows;
+      }
+      const viewport = terminal.element?.querySelector<HTMLElement>('.xterm-viewport');
+      const buffer = terminal.buffer?.active;
+      if (viewport && buffer && buffer.baseY > 0) {
+        const maxScrollTop = viewport.scrollHeight - viewport.clientHeight;
+        if (maxScrollTop > 0) return maxScrollTop / buffer.baseY;
+      }
+      return 18;
+    };
+
+    const markUserScrollInteraction = () => {
+      suppressScrollTracking = false;
+      lastUserScrollInteractionAt = Date.now();
+      postResizeFollowUntil = 0;
+    };
+
+    // Take ownership of normal-buffer wheel scrolling with a fractional-line accumulator so
+    // macOS trackpad micro-deltas never fight xterm 5.5's Viewport._innerRefresh snap-back
+    // and downward scrolling always reaches buffer.baseY regardless of DOM scrollHeight drift.
+    let wheelLineRemainder = 0;
+    let lastWheelDirection = 0;
+    let lastCustomWheelAt = 0;
+    nextTerminal.attachCustomWheelEventHandler?.((event: WheelEvent) => {
+      const buffer = nextTerminal.buffer?.active;
+      if (event.ctrlKey || event.shiftKey || event.deltaY === 0 || !buffer || buffer.type === 'alternate') {
+        return true;
+      }
+      if (buffer.baseY <= 0) {
+        return true;
+      }
+
+      event.preventDefault();
+      event.stopPropagation();
+
+      const now = Date.now();
+      const direction = Math.sign(event.deltaY);
+      if (direction !== lastWheelDirection || now - lastCustomWheelAt > 200) {
+        wheelLineRemainder = 0;
+      }
+      lastWheelDirection = direction;
+      lastCustomWheelAt = now;
+      lastWheelEventAt = now;
+      markUserScrollInteraction();
+
+      const rowHeight = Math.max(8, getTerminalRowHeight(nextTerminal));
+      const deltaLines = event.deltaMode === WheelEvent.DOM_DELTA_LINE
+        ? event.deltaY
+        : event.deltaMode === WheelEvent.DOM_DELTA_PAGE
+          ? event.deltaY * Math.max(1, nextTerminal.rows - 1)
+          : event.deltaY / rowHeight;
+
+      wheelLineRemainder += deltaLines;
+      const wholeLines = Math.trunc(wheelLineRemainder);
+      if (wholeLines !== 0) {
+        wheelLineRemainder -= wholeLines;
+        nextTerminal.scrollLines?.(wholeLines);
+      }
+      return false;
+    });
+
+    const handleWheel = () => {
+      syncViewportScrollTop(nextTerminal, { onlyIfResetToZero: true });
+      lastWheelEventAt = Date.now();
+      markUserScrollInteraction();
+    };
+    const handleTouchStart = () => {
+      syncViewportScrollTop(nextTerminal, { onlyIfResetToZero: true });
+      markUserScrollInteraction();
+    };
+    const handleTouchMove = () => {
+      markUserScrollInteraction();
+    };
+    const handlePointerDown = (event: PointerEvent) => {
+      const target = event.target as HTMLElement | null;
+      if (target?.classList?.contains('xterm-viewport')) {
+        syncViewportScrollTop(nextTerminal, { onlyIfResetToZero: true });
+        markUserScrollInteraction();
+      }
+    };
+    const handlePointerMove = (event: PointerEvent) => {
+      if (event.buttons !== 0 && (event.target as HTMLElement | null)?.classList?.contains('xterm-viewport')) {
+        markUserScrollInteraction();
+      }
+    };
+    const handleScrollKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'PageUp' || event.key === 'PageDown' || event.key === 'Home' || event.key === 'End') {
+        markUserScrollInteraction();
+      }
+    };
+
+    terminalContainer.addEventListener('wheel', handleWheel, { capture: true, passive: true });
+    terminalContainer.addEventListener('touchstart', handleTouchStart, { capture: true, passive: true });
+    terminalContainer.addEventListener('touchmove', handleTouchMove, { passive: true });
+    terminalContainer.addEventListener('pointerdown', handlePointerDown, { capture: true, passive: true });
+    terminalContainer.addEventListener('pointermove', handlePointerMove, { passive: true });
+    terminalContainer.addEventListener('keydown', handleScrollKeyDown, true);
+
+    const restoreScrollPosition = (terminal: Terminal) => {
+      const buffer = terminal.buffer?.active;
+      if (!buffer) return;
+      if (buffer.type === 'alternate') {
+        scrollAnchor.pinnedToBottom = true;
+        scrollAnchor.linesFromBottom = 0;
+        setScrolledUpState(false);
+        return;
+      }
+      suppressScrollTracking = true;
+      try {
+        if (scrollAnchor.pinnedToBottom) {
+          terminal.scrollToBottom?.();
+        } else {
+          terminal.scrollToLine?.(Math.max(0, buffer.baseY - scrollAnchor.linesFromBottom));
+        }
+        syncViewportScrollTop(terminal);
+        updateScrolledUpIndicator(terminal);
+      } finally {
+        if (restoreScrollRafId !== null) {
+          window.cancelAnimationFrame(restoreScrollRafId);
+        }
+        restoreScrollRafId = window.requestAnimationFrame(() => {
+          restoreScrollRafId = null;
+          if (Date.now() - lastWheelEventAt > 120) {
+            syncViewportScrollTop(terminal);
+          }
+          suppressScrollTracking = false;
+        });
+      }
+    };
+
+    scrollToBottomFnRef.current = () => {
+      const currentTerminal = terminalRef.current;
+      if (!currentTerminal) return;
+      scrollAnchor.pinnedToBottom = true;
+      scrollAnchor.linesFromBottom = 0;
+      restoreScrollPosition(currentTerminal);
+    };
+
+    const syncScrollAnchorFromTerminal = (terminal: Terminal) => {
+      if (suppressScrollTracking || !isContainerVisible()) return;
+      const buffer = terminal.buffer?.active;
+      if (!buffer) return;
+      if (buffer.type === 'alternate') {
+        lastObservedBaseY = 0;
+        setScrolledUpState(false);
+        return;
+      }
+      const linesFromBottom = Math.max(0, buffer.baseY - buffer.viewportY);
+      // Detect full-screen clear/redraw (e.g. CSI 3J) dropping baseY back to 0 so viewport never locks at top row 0.
+      if (lastObservedBaseY > 5 && buffer.baseY === 0) {
+        lastObservedBaseY = 0;
+        scrollAnchor.pinnedToBottom = true;
+        scrollAnchor.linesFromBottom = 0;
+        setScrolledUpState(false);
+        return;
+      }
+      lastObservedBaseY = buffer.baseY;
+      if (linesFromBottom <= 1) {
+        scrollAnchor.pinnedToBottom = true;
+        scrollAnchor.linesFromBottom = 0;
+        setScrolledUpState(false);
+        return;
+      }
+      // Browser reparenting or display:none resets .xterm-viewport.scrollTop to 0 without user input,
+      // which tricks xterm's Viewport._handleScroll into setting ydisp=0 and isUserScrolling=true.
+      // Snap back to bottom immediately when the user was pinned to bottom and did not initiate a scroll.
+      const isUserInitiated = Date.now() - lastUserScrollInteractionAt <= USER_SCROLL_INTERACTION_WINDOW_MS;
+      if (scrollAnchor.pinnedToBottom && !isUserInitiated) {
+        restoreScrollPosition(terminal);
+        return;
+      }
+      scrollAnchor.pinnedToBottom = false;
+      scrollAnchor.linesFromBottom = linesFromBottom;
+      setScrolledUpState(linesFromBottom > 3);
+    };
+
+    // xterm's Viewport._handleScroll passes suppressScrollEvent=true on mouse wheel and scrollbar
+    // scrolls, so terminal.onScroll alone misses user wheel scrolling. Observing the viewport's DOM
+    // scroll event (registered after terminal.open so xterm updates buffer.viewportY first) keeps
+    // scrollAnchor and the "回到底部" indicator accurate on every wheel tick.
+    const viewportElement = nextTerminal.element?.querySelector<HTMLElement>('.xterm-viewport') ?? null;
+    const handleViewportScroll = () => {
+      syncScrollAnchorFromTerminal(nextTerminal);
+    };
+    viewportElement?.addEventListener('scroll', handleViewportScroll, { passive: true });
+
+    const scrollSubscription = nextTerminal.onScroll?.(() => {
+      syncScrollAnchorFromTerminal(nextTerminal);
+    });
+
+    const writeParsedSubscription = nextTerminal.onWriteParsed?.(() => {
+      const buffer = nextTerminal.buffer?.active;
+      if (!buffer || !isContainerVisible()) return;
+      if (buffer.type === 'alternate') {
+        lastObservedBaseY = 0;
+        setScrolledUpState(false);
+        return;
+      }
+      // If a full TUI redraw cleared scrollback and rebuilt lines, snap to bottom instead of trapping at row 0,
+      // while avoiding redundant DOM viewport refreshes when baseY is already 0 (already at bottom).
+      if (lastObservedBaseY > 5 && buffer.baseY < lastObservedBaseY / 2 && buffer.viewportY === 0) {
+        scrollAnchor.pinnedToBottom = true;
+        scrollAnchor.linesFromBottom = 0;
+        if (buffer.baseY > 0) {
+          restoreScrollPosition(nextTerminal);
+        } else {
+          setScrolledUpState(false);
+        }
+      }
+      lastObservedBaseY = buffer.baseY;
+      if (scrollAnchor.pinnedToBottom && Date.now() <= postResizeFollowUntil && buffer.baseY - buffer.viewportY > 1) {
+        restoreScrollPosition(nextTerminal);
+      } else {
+        updateScrolledUpIndicator(nextTerminal);
+      }
+    });
+
+    const fitStrictlyInsideContainer = (terminal: Terminal, fitAddon: FitAddon) => {
+      fitAddon.fit();
+      // Guard against fractional cell-height rounding making .xterm taller than its clipped container.
+      const xtermEl = terminal.element;
+      const maxHeight = terminalContainer.clientHeight;
+      if (xtermEl && maxHeight > 0 && typeof terminal.resize === 'function') {
+        const renderedHeight = xtermEl.getBoundingClientRect?.().height ?? 0;
+        if (renderedHeight > maxHeight + 1 && terminal.rows > 4) {
+          const avgRowHeight = renderedHeight / terminal.rows;
+          const safeRows = Math.max(4, Math.floor(maxHeight / Math.max(1, avgRowHeight)));
+          if (safeRows < terminal.rows) {
+            terminal.resize(terminal.cols, safeRows);
+          }
+        }
+      }
+    };
+
+    const sendPtyResize = (options?: { force?: boolean; nudge?: boolean }) => {
+      const currentTerminal = terminalRef.current;
+      const socket = wsRef.current;
+      // Never cache dimensions unless the WebSocket is actually OPEN and receives the resize frame.
+      if (!currentTerminal || !isContainerVisible() || !socket || socket.readyState !== WebSocket.OPEN) {
+        return;
+      }
+      if (socket !== lastSentSocket) {
+        lastSentSocket = socket;
+        lastSentCols = 0;
+        lastSentRows = 0;
+      }
+      const sameSize = currentTerminal.cols === lastSentCols && currentTerminal.rows === lastSentRows;
+      if (sameSize && !options?.force && !options?.nudge) {
+        return;
+      }
+      lastSentCols = currentTerminal.cols;
+      lastSentRows = currentTerminal.rows;
+      if (scrollAnchor.pinnedToBottom) {
+        postResizeFollowUntil = Date.now() + POST_RESIZE_FOLLOW_MS;
+      }
+      if (options?.nudge && currentTerminal.cols > 12) {
+        const nudgedCols = currentTerminal.cols - 1;
+        sendSocketMessage(socket, {
+          type: 'resize',
+          cols: nudgedCols,
+          rows: currentTerminal.rows,
+        });
+        if (nudgeTimeoutRef.current !== null) {
+          window.clearTimeout(nudgeTimeoutRef.current);
+        }
+        nudgeTimeoutRef.current = window.setTimeout(() => {
+          nudgeTimeoutRef.current = null;
+          if (wsRef.current !== socket || terminalRef.current !== currentTerminal) return;
+          sendSocketMessage(socket, {
+            type: 'resize',
+            cols: currentTerminal.cols,
+            rows: currentTerminal.rows,
+          });
+        }, 60);
+        return;
+      }
+      sendSocketMessage(socket, {
+        type: 'resize',
+        cols: currentTerminal.cols,
+        rows: currentTerminal.rows,
+      });
+    };
+
+    const syncTerminalSize = (options?: SyncTerminalLayoutOptions & { immediatePtyResize?: boolean }) => {
+      const currentFitAddon = fitAddonRef.current;
+      const currentTerminal = terminalRef.current;
+      if (!currentFitAddon || !currentTerminal) {
+        return;
+      }
+
+      // Hidden/collapsed containers report 0px; wait until visible before fitting.
+      if (!isContainerVisible()) {
+        wasVisible = false;
+        return;
+      }
+
+      const revealedFromHidden = !wasVisible;
+      wasVisible = true;
+
+      if (options?.scrollToBottom) {
+        scrollAnchor.pinnedToBottom = true;
+        scrollAnchor.linesFromBottom = 0;
+      } else if (!revealedFromHidden && !suppressScrollTracking) {
+        const buffer = currentTerminal.buffer?.active;
+        if (buffer) {
+          const linesFromBottom = Math.max(0, buffer.baseY - buffer.viewportY);
+          const isUserInitiated = Date.now() - lastUserScrollInteractionAt <= USER_SCROLL_INTERACTION_WINDOW_MS;
+          if (linesFromBottom <= 1) {
+            scrollAnchor.pinnedToBottom = true;
+            scrollAnchor.linesFromBottom = 0;
+          } else if (!scrollAnchor.pinnedToBottom || isUserInitiated) {
+            scrollAnchor.pinnedToBottom = false;
+            scrollAnchor.linesFromBottom = linesFromBottom;
+          }
+        }
+      }
+
+      const prevCols = currentTerminal.cols;
+      const prevRows = currentTerminal.rows;
+      suppressScrollTracking = true;
+      try {
+        fitStrictlyInsideContainer(currentTerminal, currentFitAddon);
+      } finally {
+        suppressScrollTracking = false;
+      }
+
+      const resized = currentTerminal.cols !== prevCols || currentTerminal.rows !== prevRows;
+      if ((resized || options?.forceSendResize || options?.nudgePtyRedraw) && scrollAnchor.pinnedToBottom) {
+        postResizeFollowUntil = Date.now() + POST_RESIZE_FOLLOW_MS;
+      }
+      restoreScrollPosition(currentTerminal);
+
+      if (options?.immediatePtyResize || options?.forceSendResize || options?.nudgePtyRedraw) {
+        if (ptyResizeTimeoutRef.current !== null) {
+          window.clearTimeout(ptyResizeTimeoutRef.current);
+          ptyResizeTimeoutRef.current = null;
+        }
+        sendPtyResize({ force: options?.forceSendResize, nudge: options?.nudgePtyRedraw });
+        return;
+      }
+
+      if (ptyResizeTimeoutRef.current !== null) {
+        window.clearTimeout(ptyResizeTimeoutRef.current);
+      }
+      ptyResizeTimeoutRef.current = window.setTimeout(() => {
+        ptyResizeTimeoutRef.current = null;
+        sendPtyResize();
+      }, TERMINAL_PTY_RESIZE_DEBOUNCE_MS);
+    };
+
+    syncLayoutFnRef.current = (options?: SyncTerminalLayoutOptions) =>
+      syncTerminalSize({ ...options, immediatePtyResize: true });
+
+    const initFitTimeout = window.setTimeout(() => syncTerminalSize({ immediatePtyResize: true }), TERMINAL_INIT_DELAY_MS);
+    const handleWindowResize = () => {
+      if (!isContainerVisible()) return;
+      if (fitTimeoutRef.current !== null) {
+        window.clearTimeout(fitTimeoutRef.current);
+      }
+      fitTimeoutRef.current = window.setTimeout(() => {
+        fitTimeoutRef.current = null;
+        syncTerminalSize();
+      }, TERMINAL_FIT_DELAY_MS);
+    };
+    window.addEventListener('resize', handleWindowResize);
+    let fontsDisposed = false;
+    void document.fonts?.ready?.then(() => {
+      if (!fontsDisposed) {
+        nextTerminal.clearTextureAtlas?.();
+        syncTerminalSize({ immediatePtyResize: true });
+      }
+    });
+
+    setIsInitialized(true);
+
+    const dataSubscription = nextTerminal.onData((data) => {
+      sendSocketMessage(wsRef.current, {
+        type: 'input',
+        data,
+      });
+    });
+
+    const resizeObserver = new ResizeObserver(() => {
+      if (!isContainerVisible()) {
+        wasVisible = false;
+        return;
+      }
+      if (fitTimeoutRef.current !== null) {
+        window.clearTimeout(fitTimeoutRef.current);
+      }
+
+      fitTimeoutRef.current = window.setTimeout(() => {
+        fitTimeoutRef.current = null;
+        syncTerminalSize();
+      }, TERMINAL_FIT_DELAY_MS);
+    });
+
+    resizeObserver.observe(terminalContainer);
+
+    return () => {
+      fontsDisposed = true;
+      syncLayoutFnRef.current = null;
+      scrollToBottomFnRef.current = null;
+      window.clearTimeout(initFitTimeout);
+      window.removeEventListener('resize', handleWindowResize);
+      terminalContainer.removeEventListener('copy', handleTerminalCopy);
+      terminalContainer.removeEventListener('wheel', handleWheel, true);
+      terminalContainer.removeEventListener('touchstart', handleTouchStart, true);
+      terminalContainer.removeEventListener('touchmove', handleTouchMove);
+      terminalContainer.removeEventListener('pointerdown', handlePointerDown, true);
+      terminalContainer.removeEventListener('pointermove', handlePointerMove);
+      terminalContainer.removeEventListener('keydown', handleScrollKeyDown, true);
+      viewportElement?.removeEventListener('scroll', handleViewportScroll);
+      terminalContainer.removeEventListener('compositionstart', handleCompositionStart, true);
+      terminalContainer.removeEventListener('compositionend', handleCompositionEnd, true);
+      terminalContainer.removeEventListener('beforeinput', handlePunctuationInput, true);
+      clearTimeout(compositionEndTimer);
+      resizeObserver.disconnect();
+      if (fitTimeoutRef.current !== null) {
+        window.clearTimeout(fitTimeoutRef.current);
+        fitTimeoutRef.current = null;
+      }
+      if (ptyResizeTimeoutRef.current !== null) {
+        window.clearTimeout(ptyResizeTimeoutRef.current);
+        ptyResizeTimeoutRef.current = null;
+      }
+      if (nudgeTimeoutRef.current !== null) {
+        window.clearTimeout(nudgeTimeoutRef.current);
+        nudgeTimeoutRef.current = null;
+      }
+      if (restoreScrollRafId !== null) {
+        window.cancelAnimationFrame(restoreScrollRafId);
+        restoreScrollRafId = null;
+      }
+      disposeLinks();
+      dec2026QueryHandler?.dispose?.();
+      scrollSubscription?.dispose?.();
+      writeParsedSubscription?.dispose?.();
+      dataSubscription.dispose();
+      closeSocket();
+      disposeTerminal();
+    };
+  }, [
+    closeSocket,
+    disposeTerminal,
+    fitAddonRef,
+    isRestarting,
+    hasSelectedProject,
+    minimal,
+    selectedProjectKey,
+    terminalContainerRef,
+    terminalRef,
+    wsRef,
+  ]);
+
+  useEffect(() => {
+    isDarkModeRef.current = isDarkMode;
+
+    const currentTerminal = terminalRef.current;
+    if (!currentTerminal) {
+      return;
+    }
+
+    const colors = isDarkMode ? DARK_TERMINAL_COLORS : LIGHT_TERMINAL_COLORS;
+    currentTerminal.options.theme = colors.theme;
+    currentTerminal.options.minimumContrastRatio = colors.minimumContrastRatio;
+  }, [isDarkMode, terminalRef]);
+
+  // Attach WebGL only while this terminal tab is visible so background Dockview tabs release
+  // WebGL2 contexts instead of hitting Chrome's per-page context cap and degrading to DOM rendering.
+  useEffect(() => {
+    const currentTerminal = terminalRef.current;
+    if (!isInitialized || !currentTerminal) {
+      if (webglAddonRef.current) {
+        webglAddonRef.current.dispose?.();
+        webglAddonRef.current = null;
+      }
+      return;
+    }
+
+    if (!isActive) {
+      if (webglAddonRef.current) {
+        webglAddonRef.current.dispose?.();
+        webglAddonRef.current = null;
+      }
+      return;
+    }
+
+    if (webglAddonRef.current || webglUnavailableRef.current) {
+      return;
+    }
+
+    try {
+      const addon = new WebglAddon();
+      addon.onContextLoss?.(() => {
+        if (webglAddonRef.current === addon) {
+          webglAddonRef.current = null;
+        }
+        addon.dispose?.();
+      });
+      currentTerminal.loadAddon(addon);
+      webglAddonRef.current = addon;
+      currentTerminal.refresh?.(0, Math.max(0, currentTerminal.rows - 1));
+    } catch {
+      webglUnavailableRef.current = true;
+      console.warn('[Shell] WebGL renderer unavailable, using DOM fallback');
+    }
+  }, [isActive, isInitialized, terminalRef]);
+
+  return {
+    isInitialized,
+    isScrolledUp,
+    clearTerminalScreen,
+    disposeTerminal,
+    syncTerminalLayout,
+    scrollToBottom,
+  };
+}

@@ -1,0 +1,1035 @@
+import assert from 'node:assert/strict';
+
+import { useState } from 'react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { afterEach, beforeEach, test, vi } from 'vitest';
+
+import type { AgentRecord, ProjectMemberRecord } from '@/modules/agents/types';
+import { FridaySelect } from '@/shared/ui';
+
+const mockAgentsList = vi.fn();
+const mockAgentsCreate = vi.fn();
+const mockAgentsUpdate = vi.fn();
+const mockAuthenticatedFetch = vi.fn();
+const mockTaskListMembers = vi.fn();
+const mockTaskAddMember = vi.fn();
+const mockTaskRemoveMember = vi.fn();
+const mockTaskClose = vi.fn();
+
+const mockOpenTaskSession = vi.fn();
+const mockLaunchTaskTerminal = vi.fn();
+const mockOpenTaskFile = vi.fn();
+const mockOpenRepoDrawer = vi.fn();
+const mockOpenKanban = vi.fn();
+const mockSetFocusedTask = vi.fn();
+const mockStartDmChannel = vi.fn();
+
+const mockDetailDrawerProps = vi.fn();
+const mockTemplatesModalProps = vi.fn();
+
+let mockBusySessionIds = new Set<string>();
+
+function makeJsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'Content-Type': 'application/json' },
+  });
+}
+
+vi.mock('@/modules/auth', () => ({
+  useAuth: () => ({
+    isLoading: false,
+    user: { id: 'u1', username: 'boss' },
+    token: 'tok',
+  }),
+}));
+
+vi.mock('@/shared/context/SessionProtectionContext', () => ({
+  useBusySessionIdSet: () => mockBusySessionIds,
+  useBusySessionIdSetOptional: () => mockBusySessionIds,
+}));
+
+vi.mock('@/shared/api', async (importOriginal) => {
+  const actual = (await importOriginal()) as Record<string, unknown>;
+  const actualApi = actual.api as Record<string, unknown>;
+  return {
+    ...actual,
+    authenticatedFetch: (...args: unknown[]) => mockAuthenticatedFetch(...args),
+    api: {
+      ...actualApi,
+      agents: {
+        list: (...args: unknown[]) => mockAgentsList(...args),
+        get: vi.fn(),
+        create: (...args: unknown[]) => mockAgentsCreate(...args),
+        update: (...args: unknown[]) => mockAgentsUpdate(...args),
+        remove: vi.fn(),
+      },
+      tasks: {
+        ...(actualApi.tasks as Record<string, unknown>),
+        listMembers: (...args: unknown[]) => mockTaskListMembers(...args),
+        addMember: (...args: unknown[]) => mockTaskAddMember(...args),
+        removeMember: (...args: unknown[]) => mockTaskRemoveMember(...args),
+        close: (...args: unknown[]) => mockTaskClose(...args),
+      },
+    },
+  };
+});
+
+vi.mock('@/modules/agents/AgentDetailDrawer', () => ({
+  default: (props: Record<string, unknown>) => {
+    mockDetailDrawerProps(props);
+    if (!props.open) return null;
+    const agent = props.agent as AgentRecord | null;
+    return (
+      <div data-testid="mock-agent-detail-drawer" data-agent-id={agent?.id ?? ''}>
+        {agent?.name ?? ''}
+      </div>
+    );
+  },
+}));
+
+vi.mock('@/modules/agents/AgentTemplatesModal', () => ({
+  default: (props: Record<string, unknown>) => {
+    mockTemplatesModalProps(props);
+    if (!props.open) return null;
+    return (
+      <div
+        data-testid="mock-agent-templates-modal"
+        data-initial-tab={String(props.initialTab ?? '')}
+        data-initial-role={String(props.initialRoleName ?? '')}
+        data-initial-creating-role={String(Boolean(props.initialCreatingRole))}
+      />
+    );
+  },
+}));
+
+vi.mock('@/modules/nodes', () => ({
+  useNodes: () => ({
+    nodes: [
+      { id: 'local', displayName: 'MacBook', isLocal: true, status: 'online' },
+      { id: 'node-win', displayName: 'Win工作机', isLocal: false, status: 'online' },
+    ],
+    activeNodeId: 'local',
+    activeNode: { id: 'local', displayName: 'MacBook', isLocal: true, status: 'online' },
+    setActiveNodeId: vi.fn(),
+    refreshNodes: vi.fn(),
+  }),
+  NodeManagerModal: () => null,
+}));
+
+vi.mock('@/modules/tasks', () => ({
+  useTasks: () => ({
+    tasks: [
+      {
+        id: 'proj-alpha',
+        title: 'FRIDAY 2.0 升级',
+        status: 'in_progress',
+        priority: 'high',
+        repos: ['claudecodeui'],
+        sessions: [],
+        createdAt: '2026-12-05T00:00:00.000Z',
+        updatedAt: '2026-12-05T00:00:00.000Z',
+        checklist: { done: 0, total: 0 },
+        taskDir: '/Users/wangjintao/workbench/tasks/proj-alpha',
+        readmePath: '/Users/wangjintao/workbench/tasks/proj-alpha/README.md',
+        files: [],
+      },
+    ],
+    localFridayTask: null,
+    activeNodeId: 'local',
+    focusedNodeId: 'local',
+    availableRepos: [{ name: 'claudecodeui', path: '/Users/wangjintao/workbench/claudecodeui', projectId: 'p1' }],
+    workbenchRoot: '/Users/wangjintao/workbench',
+    workbenchProjectId: 'p1',
+    selectedTaskId: 'proj-alpha',
+    setSelectedTaskId: vi.fn(),
+    setFocusedTask: mockSetFocusedTask,
+    getNodeSnapshot: vi.fn(),
+    activeRepoDrawer: null,
+    openRepoDrawer: mockOpenRepoDrawer,
+    toggleRepoDrawer: vi.fn(),
+    toggleRepoByName: vi.fn(),
+    repoGitSummaries: {},
+    isLoading: false,
+    isLoadingArchived: false,
+    includeArchived: false,
+    isActiveNodeOffline: false,
+    error: null,
+    refreshTasks: vi.fn(),
+    loadArchivedTasks: vi.fn(),
+    createTask: vi.fn(),
+    updateTask: vi.fn(),
+    bindSession: vi.fn(),
+    renameSession: vi.fn(),
+    unbindSession: vi.fn(),
+    workspaceActions: {
+      openKanban: mockOpenKanban,
+      openTeamBoard: vi.fn(),
+      openNewTerminal: vi.fn(),
+      openTaskFile: mockOpenTaskFile,
+      openTaskSession: mockOpenTaskSession,
+      launchTaskTerminal: mockLaunchTaskTerminal,
+    },
+    registerWorkspaceActions: vi.fn(() => () => undefined),
+  }),
+  TaskFormModal: () => null,
+}));
+
+vi.mock('@/modules/group-chat', async (importOriginal) => {
+  const actual = (await importOriginal()) as Record<string, unknown>;
+  return {
+    ...actual,
+    PokemonAvatarPickerModal: (props: {
+      open: boolean;
+      mode: string;
+      currentPokemonId?: number | null;
+      onSelectPokemon?: (id: number) => void | Promise<void>;
+      onClose: () => void;
+    }) => {
+      if (!props.open) return null;
+      return (
+        <div
+          data-testid="mock-pokemon-avatar-picker"
+          data-mode={props.mode}
+          data-current-pokemon-id={String(props.currentPokemonId ?? '')}
+        >
+          <button
+            type="button"
+            data-testid="mock-picker-select-eevee"
+            onClick={() => void props.onSelectPokemon?.(133)}
+          >
+            选择伊布
+          </button>
+          <button type="button" onClick={props.onClose}>
+            关闭
+          </button>
+        </div>
+      );
+    },
+    useGroupChatOptional: () => ({
+      isOpen: false,
+      channels: [],
+      activeChannelId: 'group',
+      members: [],
+      unassignedTasks: [],
+      totalUnreadCount: 0,
+      startDmChannel: mockStartDmChannel,
+      openGroupChat: vi.fn(),
+    }),
+  };
+});
+
+const {
+  AgentsProvider,
+  AgentCreateModal,
+  ProjectMembersPopover,
+  SidebarAgentsPanel,
+  TeamBoard,
+  useAgents,
+} = await import('@/modules/agents');
+
+const SAMPLE_TEMPLATES_RESPONSE = {
+  globalTemplate: {
+    id: 'global',
+    kind: 'global' as const,
+    roleName: '__global__',
+    content: '## 通用团队规范\n严格区分讨论与执行，不擅自 commit。',
+    sortOrder: 0,
+  },
+  roleTemplates: [
+    {
+      id: 'tpl-ctrl',
+      kind: 'role' as const,
+      roleName: '总控',
+      content: '## 总控职能规范\n负责跨机并行调度与项目统筹。',
+      sortOrder: 1,
+      agentCount: 1,
+    },
+    {
+      id: 'tpl-eng',
+      kind: 'role' as const,
+      roleName: '工程全栈',
+      content: '## 工程全栈职能规范\n遵循 React + TypeScript + Node 工程规范。',
+      sortOrder: 2,
+      agentCount: 1,
+    },
+    {
+      id: 'tpl-algo',
+      kind: 'role' as const,
+      roleName: '算法全栈',
+      content: '## 算法全栈职能规范\n复现指标前先记录基线与实验配置。',
+      sortOrder: 3,
+      agentCount: 1,
+    },
+    {
+      id: 'tpl-qa',
+      kind: 'role' as const,
+      roleName: '项目验收',
+      content: '## 项目验收职能规范\n按验收标准完成端到端回归测试。',
+      sortOrder: 4,
+      agentCount: 0,
+    },
+  ],
+};
+
+const SAMPLE_AGENTS: AgentRecord[] = [
+  {
+    id: '_friday',
+    nodeId: 'local',
+    nodeName: 'MacBook',
+    name: '星期五',
+    role: '总控',
+    provider: 'agy',
+    sessionId: 'sess-friday',
+    avatarPokemonId: 493,
+    workspaceDir: '/Users/wangjintao/workbench/tasks/_friday',
+    launchCwd: '/Users/wangjintao/workbench/tasks/_friday',
+    status: 'active',
+    createdAt: '2026-12-01T00:00:00.000Z',
+    updatedAt: '2026-12-05T00:00:00.000Z',
+    alive: true,
+    busy: false,
+    ptyState: 'idle',
+    projects: [
+      {
+        projectId: 'proj-alpha',
+        projectNodeId: 'local',
+        projectTitle: 'FRIDAY 2.0 升级',
+        projectStatus: 'in_progress',
+        memberRole: 'pm',
+        joinedAt: '2026-12-05T00:00:00.000Z',
+      },
+    ],
+  },
+  {
+    id: 'agent-fe',
+    nodeId: 'local',
+    nodeName: 'MacBook',
+    name: '前端同学',
+    role: '工程全栈',
+    provider: 'agy',
+    sessionId: 'sess-fe',
+    avatarPokemonId: 658,
+    workspaceDir: '/Users/wangjintao/workbench/agents/agent-fe',
+    launchCwd: '/Users/wangjintao/workbench/claudecodeui',
+    status: 'active',
+    createdAt: '2026-12-01T00:00:00.000Z',
+    updatedAt: '2026-12-05T00:00:00.000Z',
+    alive: true,
+    busy: false,
+    ptyState: 'idle',
+    projects: [
+      {
+        projectId: 'proj-alpha',
+        projectNodeId: 'local',
+        projectTitle: 'FRIDAY 2.0 升级',
+        projectStatus: 'in_progress',
+        memberRole: 'member',
+        joinedAt: '2026-12-05T00:00:00.000Z',
+      },
+    ],
+  },
+  {
+    id: 'agent-gpu',
+    nodeId: 'node-win',
+    nodeName: 'Win工作机',
+    name: '训练专家',
+    role: '算法全栈',
+    provider: 'codex',
+    sessionId: null,
+    avatarPokemonId: 149,
+    workspaceDir: 'D:\\workbench\\agents\\agent-gpu',
+    launchCwd: 'D:\\workbench\\agents\\agent-gpu',
+    status: 'active',
+    createdAt: '2026-12-01T00:00:00.000Z',
+    updatedAt: '2026-12-05T00:00:00.000Z',
+    alive: false,
+    busy: false,
+    ptyState: 'exited',
+    projects: [],
+  },
+];
+
+beforeEach(() => {
+  mockBusySessionIds = new Set();
+  mockAgentsList.mockReset();
+  mockAgentsCreate.mockReset();
+  mockAgentsUpdate.mockReset();
+  mockAuthenticatedFetch.mockReset();
+  mockAuthenticatedFetch.mockImplementation(async () => makeJsonResponse(SAMPLE_TEMPLATES_RESPONSE));
+  mockTaskListMembers.mockReset();
+  mockTaskAddMember.mockReset();
+  mockTaskRemoveMember.mockReset();
+  mockTaskClose.mockReset();
+  mockOpenTaskSession.mockReset();
+  mockLaunchTaskTerminal.mockReset();
+  mockOpenTaskFile.mockReset();
+  mockOpenRepoDrawer.mockReset();
+  mockOpenKanban.mockReset();
+  mockSetFocusedTask.mockReset();
+  mockStartDmChannel.mockReset();
+  mockDetailDrawerProps.mockReset();
+  mockTemplatesModalProps.mockReset();
+});
+
+afterEach(() => {
+  cleanup();
+});
+
+test('AgentsProvider tolerates 404 gracefully before backend restarts without throwing', async () => {
+  mockAgentsList.mockResolvedValueOnce(new Response('Not Found', { status: 404 }));
+
+  function Probe() {
+    const { agents, isLoading } = useAgents();
+    return <div data-testid="probe">{isLoading ? 'loading' : `count:${agents.length}`}</div>;
+  }
+
+  render(
+    <AgentsProvider>
+      <Probe />
+    </AgentsProvider>,
+  );
+
+  await waitFor(() => {
+    assert.equal(screen.getByTestId('probe').textContent, 'count:0');
+  });
+});
+
+test('SidebarAgentsPanel groups agents by machine department then fixed roles, omits inline role rename, overlays live busy status, and wires quick actions', async () => {
+  mockBusySessionIds = new Set(['sess-fe']);
+  mockAgentsList.mockResolvedValue(makeJsonResponse({ agents: SAMPLE_AGENTS }));
+
+  render(
+    <AgentsProvider>
+      <SidebarAgentsPanel />
+    </AgentsProvider>,
+  );
+
+  await screen.findByTestId('agent-row-_friday');
+
+  // First level groups by machine node department (local Mac first, remote Win second).
+  const depts = screen.getAllByTestId(/^agents-dept-(?!toggle-)/);
+  assert.deepEqual(
+    depts.map((el) => el.getAttribute('data-testid')),
+    ['agents-dept-local', 'agents-dept-node-win'],
+  );
+
+  // Inside local department, roles appear in canonical order: 总控 -> 工程全栈.
+  const localRoles = within(screen.getByTestId('agents-dept-local')).getAllByTestId(/^agents-role-group-/);
+  assert.deepEqual(
+    localRoles.map((el) => el.getAttribute('data-role-name')),
+    ['总控', '工程全栈'],
+  );
+  // Inline role rename buttons must NOT exist on fixed role headers.
+  assert.equal(screen.queryByTestId('agents-role-rename-工程全栈'), null);
+  assert.equal(screen.queryByTestId('agents-role-rename-总控'), null);
+
+  // Live status overlay: sess-fe is in busySessionIds -> busy! _friday -> idle; agent-gpu -> offline.
+  assert.equal(screen.getByTestId('agent-row-agent-fe').getAttribute('data-agent-status'), 'busy');
+  assert.equal(screen.getByTestId('agent-row-_friday').getAttribute('data-agent-status'), 'idle');
+  assert.equal(screen.getByTestId('agent-row-agent-gpu').getAttribute('data-agent-status'), 'offline');
+
+  // Department headers can collapse and re-expand cleanly.
+  const winDeptToggle = screen.getByTestId('agents-dept-toggle-node-win');
+  assert.equal(winDeptToggle.getAttribute('aria-expanded'), 'true');
+  fireEvent.click(winDeptToggle);
+  assert.equal(winDeptToggle.getAttribute('aria-expanded'), 'false');
+  assert.equal(screen.queryByTestId('agent-row-agent-gpu'), null);
+  fireEvent.click(winDeptToggle);
+  assert.ok(screen.getByTestId('agent-row-agent-gpu'));
+
+  // Project tags are omitted from compact single-line agent rows (bound projects stay in hover tooltip).
+  assert.equal(screen.queryByTestId('agent-project-tag-_friday-proj-alpha'), null);
+  assert.ok(
+    screen
+      .getByTestId('agent-row-open-_friday')
+      .getAttribute('title')
+      ?.includes('FRIDAY 2.0 升级 (PM)'),
+  );
+
+  // Clicking an agent with a session opens their live session terminal; clicking one without launches terminal.
+  fireEvent.click(screen.getByTestId('agent-row-open-agent-fe'));
+  assert.equal(mockOpenTaskSession.mock.calls.length, 1);
+  assert.equal(mockOpenTaskSession.mock.calls[0]?.[0]?.id, 'sess-fe');
+  assert.equal(mockOpenTaskSession.mock.calls[0]?.[1], 'claudecodeui');
+
+  fireEvent.click(screen.getByTestId('agent-row-open-agent-gpu'));
+  assert.equal(mockLaunchTaskTerminal.mock.calls.length, 1);
+  assert.deepEqual(mockLaunchTaskTerminal.mock.calls[0]?.[0], {
+    taskId: 'agent-gpu',
+    provider: 'codex',
+    nodeId: 'node-win',
+    agentId: 'agent-gpu',
+    cwd: 'D:\\workbench\\agents\\agent-gpu',
+    label: '训练专家',
+  });
+
+  // Hover quick actions: DM, AGENTS.md, memory.md, workspace folder.
+  fireEvent.click(screen.getByTestId('agent-action-dm-agent-fe'));
+  assert.equal(mockStartDmChannel.mock.calls.length, 1);
+  assert.equal(mockStartDmChannel.mock.calls[0]?.[0]?.toSessionId, 'sess-fe');
+
+  fireEvent.click(screen.getByTestId('agent-action-agents-md-agent-gpu'));
+  assert.equal(mockOpenTaskFile.mock.calls[0]?.[0], 'D:\\workbench\\agents\\agent-gpu\\AGENTS.md');
+  assert.equal(mockOpenTaskFile.mock.calls[0]?.[1], 'node-win');
+
+  fireEvent.click(screen.getByTestId('agent-action-memory-md-agent-fe'));
+  assert.equal(mockOpenTaskFile.mock.calls[1]?.[0], '/Users/wangjintao/workbench/agents/agent-fe/memory.md');
+
+  fireEvent.click(screen.getByTestId('agent-action-workspace-agent-fe'));
+  assert.equal(mockOpenRepoDrawer.mock.calls[0]?.[0]?.path, '/Users/wangjintao/workbench/agents/agent-fe');
+});
+
+test('AgentCreateModal restricts roles to DB templates, defaults to 工程全栈, previews AGENTS.md, and submits extraInstructions', async () => {
+  mockAgentsList.mockResolvedValue(makeJsonResponse({ agents: SAMPLE_AGENTS }));
+  const createdAgent: AgentRecord = {
+    id: 'agent-qa',
+    nodeId: 'node-win',
+    name: '验收同学',
+    role: '项目验收',
+    provider: 'codex',
+    sessionId: null,
+    avatarPokemonId: 133,
+    workspaceDir: 'D:\\workbench\\agents\\agent-qa',
+    launchCwd: 'D:\\workbench\\agents\\agent-qa',
+    status: 'active',
+    createdAt: '2026-12-05T09:00:00.000Z',
+    updatedAt: '2026-12-05T09:00:00.000Z',
+  };
+  mockAgentsCreate.mockResolvedValueOnce(makeJsonResponse({ agent: createdAgent }, 201));
+
+  const onClose = vi.fn();
+  const onCreated = vi.fn();
+
+  render(
+    <AgentsProvider>
+      <AgentCreateModal open onClose={onClose} defaultProjectId="proj-alpha" onCreated={onCreated} />
+    </AgentsProvider>,
+  );
+
+  // Wait for DB templates to hydrate: defaults to 工程全栈 and removes free custom role input toggle.
+  await screen.findByTestId('agent-create-role-template-badge');
+  assert.equal(screen.queryByTestId('agent-create-toggle-custom-role'), null);
+  assert.equal(screen.queryByTestId('agent-create-role-input'), null);
+  const roleSelect = screen.getByTestId('agent-create-role-select');
+  assert.equal(roleSelect.getAttribute('role'), 'combobox');
+  assert.equal(roleSelect.getAttribute('data-value'), '工程全栈');
+
+  fireEvent.click(screen.getByTestId('agent-create-preview-toggle'));
+  const preview = screen.getByTestId('agent-create-preview-content');
+  assert.ok(preview.textContent?.includes('通用团队规范'));
+  assert.ok(preview.textContent?.includes('工程全栈职能规范'));
+
+  // Submitting empty name shows inline validation error.
+  fireEvent.click(screen.getByTestId('agent-create-submit'));
+  assert.ok(screen.getByTestId('agent-create-error').textContent?.includes('姓名'));
+  assert.equal(mockAgentsCreate.mock.calls.length, 0);
+
+  // Select DB role 项目验收 via FridaySelect, Codex provider, Win node via FridaySelect, personal extraInstructions.
+  fireEvent.change(screen.getByTestId('agent-create-name-input'), { target: { value: '验收同学' } });
+  fireEvent.click(roleSelect);
+  fireEvent.click(screen.getByTestId('agent-create-role-select-option-项目验收'));
+  fireEvent.click(screen.getByTestId('agent-create-provider-codex'));
+  fireEvent.click(screen.getByTestId('agent-create-node-select'));
+  fireEvent.click(screen.getByTestId('agent-create-node-select-option-node-win'));
+  fireEvent.change(screen.getByTestId('agent-create-agents-md-input'), { target: { value: '负责回归测试' } });
+  assert.ok(screen.getByTestId('agent-create-preview-content').textContent?.includes('项目验收职能规范'));
+  assert.ok(screen.getByTestId('agent-create-preview-content').textContent?.includes('负责回归测试'));
+
+  await act(async () => {
+    fireEvent.click(screen.getByTestId('agent-create-submit'));
+  });
+
+  await waitFor(() => {
+    assert.equal(mockAgentsCreate.mock.calls.length, 1);
+  });
+  assert.deepEqual(mockAgentsCreate.mock.calls[0]?.[0], {
+    name: '验收同学',
+    role: '项目验收',
+    provider: 'codex',
+    initialProjects: [{ projectId: 'proj-alpha', projectNodeId: 'local', memberRole: 'member' }],
+    extraInstructions: '负责回归测试',
+  });
+  assert.equal(mockAgentsCreate.mock.calls[0]?.[1], 'node-win');
+  assert.equal(onCreated.mock.calls.length, 1);
+  assert.equal(onClose.mock.calls.length, 1);
+});
+
+test('ProjectMembersPopover binds/unbinds team members, toggles PM role, and launches create callback', async () => {
+  mockAgentsList.mockResolvedValue(makeJsonResponse({ agents: SAMPLE_AGENTS }));
+  const updatedMembersAfterAdd: ProjectMemberRecord[] = [
+    {
+      projectNodeId: 'local',
+      projectId: 'proj-alpha',
+      agentId: '_friday',
+      agentNodeId: 'local',
+      memberRole: 'pm',
+      joinedAt: '2026-12-05T00:00:00.000Z',
+      unboundAt: null,
+    },
+    {
+      projectNodeId: 'local',
+      projectId: 'proj-alpha',
+      agentId: 'agent-fe',
+      agentNodeId: 'local',
+      memberRole: 'member',
+      joinedAt: '2026-12-05T00:00:00.000Z',
+      unboundAt: null,
+    },
+    {
+      projectNodeId: 'local',
+      projectId: 'proj-alpha',
+      agentId: 'agent-gpu',
+      agentNodeId: 'node-win',
+      memberRole: 'member',
+      joinedAt: '2026-12-05T00:00:00.000Z',
+      unboundAt: null,
+    },
+  ];
+  mockTaskAddMember.mockResolvedValueOnce(makeJsonResponse({ members: updatedMembersAfterAdd }));
+  mockTaskRemoveMember.mockResolvedValueOnce(
+    makeJsonResponse({ members: updatedMembersAfterAdd.filter((m) => m.agentId !== 'agent-fe') }),
+  );
+  const onClose = vi.fn();
+  const onOpenCreateAgent = vi.fn();
+
+  render(
+    <AgentsProvider>
+      <ProjectMembersPopover
+        projectId="proj-alpha"
+        projectTitle="FRIDAY 2.0 升级"
+        projectNodeId="local"
+        open
+        onClose={onClose}
+        onOpenCreateAgent={onOpenCreateAgent}
+      />
+    </AgentsProvider>,
+  );
+
+  const popover = await screen.findByTestId('project-members-popover-proj-alpha');
+  const gpuRow = await within(popover).findByTestId('project-member-option-agent-gpu');
+  assert.equal(gpuRow.getAttribute('data-bound'), 'false');
+
+  // Bind agent-gpu into proj-alpha.
+  await act(async () => {
+    fireEvent.click(within(gpuRow).getByRole('button'));
+  });
+  assert.equal(mockTaskAddMember.mock.calls.length, 1);
+  assert.deepEqual(mockTaskAddMember.mock.calls[0]?.[1], {
+    agentId: 'agent-gpu',
+    agentNodeId: 'node-win',
+    memberRole: 'member',
+  });
+
+  // Unbind agent-fe from proj-alpha.
+  const feRow = within(popover).getByTestId('project-member-option-agent-fe');
+  await act(async () => {
+    fireEvent.click(within(feRow).getAllByRole('button')[0]!);
+  });
+  assert.equal(mockTaskRemoveMember.mock.calls.length, 1);
+  assert.equal(mockTaskRemoveMember.mock.calls[0]?.[1], 'agent-fe');
+
+  // Clicking "+ 新建人员" closes popover and invokes onOpenCreateAgent with projectId.
+  fireEvent.click(screen.getByTestId('project-members-create-agent-proj-alpha'));
+  assert.equal(onClose.mock.calls.length, 1);
+  assert.equal(onOpenCreateAgent.mock.calls[0]?.[0], 'proj-alpha');
+});
+
+test('ProjectMembersPopover renders safely standalone when closed', () => {
+  const { container } = render(
+    <ProjectMembersPopover
+      projectId="p1"
+      projectTitle="测试项目"
+      open={false}
+      onClose={vi.fn()}
+    />,
+  );
+  assert.equal(container.innerHTML, '');
+});
+
+test('SidebarAgentsPanel supports single-agent edit modal (name, role, archive) and collapsible archived restore', async () => {
+  const archivedInitial: AgentRecord = {
+    ...SAMPLE_AGENTS[2]!,
+    id: 'agent-old',
+    name: '历史顾问',
+    role: '调研文档',
+    status: 'archived',
+  };
+  let currentAgents: AgentRecord[] = [...SAMPLE_AGENTS, archivedInitial];
+  mockAgentsList.mockImplementation(async () => makeJsonResponse({ agents: currentAgents }));
+  mockAgentsUpdate.mockImplementation(async (agentId: string, patch: Partial<AgentRecord>) => {
+    currentAgents = currentAgents.map((item) => (item.id === agentId ? { ...item, ...patch } : item));
+    return makeJsonResponse({ agent: currentAgents.find((item) => item.id === agentId) });
+  });
+
+  render(
+    <AgentsProvider>
+      <SidebarAgentsPanel />
+    </AgentsProvider>,
+  );
+
+  await screen.findByTestId('agent-row-agent-fe');
+
+  // 1. Bottom archived section is collapsed by default and shows count 1; expanding allows one-click restore.
+  const archivedToggle = screen.getByTestId('agents-archived-toggle');
+  assert.equal(archivedToggle.getAttribute('aria-expanded'), 'false');
+  assert.ok(archivedToggle.textContent?.includes('已归档人员 (1)'));
+  assert.equal(Boolean(screen.queryByTestId('agent-archived-row-agent-old')), false);
+
+  fireEvent.click(archivedToggle);
+  assert.ok(screen.getByTestId('agent-archived-row-agent-old'));
+  await act(async () => {
+    fireEvent.click(screen.getByTestId('agent-restore-agent-old'));
+  });
+  await waitFor(() => {
+    assert.ok(screen.getByTestId('agent-row-agent-old'));
+  });
+
+  // 2. Hover edit button opens AgentEditModal -> change name, type custom category, toggle archive -> saves cleanly.
+  fireEvent.click(screen.getByTestId('agent-action-edit-agent-fe'));
+  const modal = screen.getByTestId('agent-edit-modal');
+  fireEvent.change(within(modal).getByTestId('agent-edit-name-input'), { target: { value: '资深前端' } });
+  fireEvent.change(within(modal).getByTestId('agent-edit-role-input'), { target: { value: '体验架构' } });
+  fireEvent.click(within(modal).getByTestId('agent-edit-archive-toggle'));
+
+  await act(async () => {
+    fireEvent.click(within(modal).getByTestId('agent-edit-submit'));
+  });
+
+  await waitFor(() => {
+    assert.equal(Boolean(screen.queryByTestId('agent-edit-modal')), false);
+    assert.ok(screen.getByTestId('agents-archived-section'));
+  });
+  const lastUpdateCall = mockAgentsUpdate.mock.calls.at(-1);
+  assert.equal(lastUpdateCall?.[0], 'agent-fe');
+  assert.deepEqual(lastUpdateCall?.[1], {
+    name: '资深前端',
+    role: '体验架构',
+    status: 'archived',
+  });
+});
+
+test('AgentsProvider auto-refreshes when friday:agents-changed event fires', async () => {
+  mockAgentsList.mockImplementation(async () => makeJsonResponse({ agents: SAMPLE_AGENTS }));
+
+  render(
+    <AgentsProvider>
+      <SidebarAgentsPanel />
+    </AgentsProvider>,
+  );
+
+  await screen.findByTestId('agent-row-_friday');
+  const callsBefore = mockAgentsList.mock.calls.length;
+
+  await act(async () => {
+    window.dispatchEvent(new CustomEvent('friday:agents-changed', { detail: { agentId: 'agent-gpu' } }));
+  });
+
+  await waitFor(() => {
+    assert.ok(mockAgentsList.mock.calls.length > callsBefore);
+  });
+});
+
+test('TeamBoard renders minimalist single-row toolbar, department/role headers without empty banners, and slimmed agent cards', async () => {
+  mockBusySessionIds = new Set(['sess-fe']);
+  const enrichedAgents: AgentRecord[] = [
+    {
+      ...SAMPLE_AGENTS[1]!,
+      archivedProjects: [
+        {
+          projectId: 'proj-old',
+          projectNodeId: 'local',
+          projectTitle: '历史项目一',
+          projectStatus: 'archived',
+          memberRole: 'member',
+          joinedAt: '2026-11-01T00:00:00.000Z',
+          unboundAt: '2026-12-01T00:00:00.000Z',
+        },
+      ],
+      assignedTasks: [
+        {
+          id: 'sub-1',
+          nodeId: 'local',
+          parentId: 'proj-alpha',
+          parentTitle: 'FRIDAY 2.0 升级',
+          title: '实现团队看板',
+          status: 'in_progress',
+          priority: 'high',
+          updatedAt: '2026-12-05T10:00:00.000Z',
+        },
+      ],
+    },
+    {
+      ...SAMPLE_AGENTS[2]!,
+      projects: [],
+      archivedProjects: [],
+      assignedTasks: [],
+    },
+    {
+      ...SAMPLE_AGENTS[2]!,
+      id: 'agent-retired',
+      name: '已归档老兵',
+      role: '工程全栈',
+      status: 'archived',
+    },
+  ];
+  mockAgentsList.mockImplementation(async () => makeJsonResponse({ agents: enrichedAgents }));
+
+  render(
+    <AgentsProvider>
+      <TeamBoard />
+    </AgentsProvider>,
+  );
+
+  await screen.findByTestId('team-agent-card-agent-fe');
+
+  // First level separates local MacBook department and remote Win工作机 department with MAC/WIN badge on dept header.
+  const deptSections = screen.getAllByTestId(/^team-dept-section-/);
+  assert.deepEqual(
+    deptSections.map((el) => el.getAttribute('data-testid')),
+    ['team-dept-section-local', 'team-dept-section-node-win'],
+  );
+  assert.equal(screen.getByTestId('team-dept-node-local').textContent, 'MAC');
+  assert.equal(screen.getByTestId('team-dept-node-node-win').textContent, 'WIN');
+
+  // Redundant department / role action buttons and empty role banners are removed.
+  assert.equal(screen.queryByTestId('team-dept-add-local'), null);
+  assert.equal(screen.queryByTestId('team-role-section-项目验收'), null);
+  assert.equal(screen.queryByTestId('team-role-empty-项目验收'), null);
+  assert.equal(screen.queryByTestId('team-role-template-工程全栈'), null);
+  assert.equal(screen.queryByTestId('team-role-add-工程全栈'), null);
+  assert.equal(screen.queryByText('模板已配'), null);
+  assert.equal(screen.queryByText('本机部门'), null);
+  assert.equal(screen.queryByText('远程部门'), null);
+
+  // Slimmed agent card omits duplicate MAC/WIN badge, provider text label, placeholder text, zero counts, and 4 footer buttons.
+  assert.equal(screen.queryByTestId('team-card-node-agent-fe'), null);
+  assert.equal(screen.queryByTestId('team-card-node-agent-gpu'), null);
+  assert.equal(screen.queryByTestId('team-card-detail-agent-fe'), null);
+  assert.equal(screen.queryByTestId('team-card-edit-agent-fe'), null);
+  assert.equal(screen.getByTestId('team-card-provider-agent-fe').textContent?.trim(), '');
+  assert.equal(screen.queryByText('暂未绑定活跃项目'), null);
+
+  // Non-zero metrics render concisely on agent-fe, while zero metrics are omitted on agent-gpu.
+  assert.equal(screen.getByTestId('team-card-subtasks-agent-fe').textContent, '1 个子任务');
+  assert.equal(screen.getByTestId('team-card-history-agent-fe').textContent, '1 个历史项目');
+  assert.equal(screen.queryByTestId('team-card-subtasks-agent-gpu'), null);
+  assert.equal(screen.queryByTestId('team-card-history-agent-gpu'), null);
+
+  // Top-bar "模板" button opens AgentTemplatesModal on global tab.
+  fireEvent.click(screen.getByTestId('team-board-templates-button'));
+  const globalTplModal = screen.getByTestId('mock-agent-templates-modal');
+  assert.equal(globalTplModal.getAttribute('data-initial-tab'), 'global');
+  assert.equal(globalTplModal.getAttribute('data-initial-creating-role'), 'false');
+
+  // Top-bar "+ 职能" button opens AgentTemplatesModal directly in creating-role mode.
+  fireEvent.click(screen.getByTestId('team-board-create-role-btn'));
+  const createRoleTplModal = screen.getByTestId('mock-agent-templates-modal');
+  assert.equal(createRoleTplModal.getAttribute('data-initial-tab'), 'roles');
+  assert.equal(createRoleTplModal.getAttribute('data-initial-creating-role'), 'true');
+
+  // Top-bar "+ 人员" button opens AgentCreateModal with existing roles available.
+  fireEvent.click(screen.getByTestId('team-board-create-button'));
+  const createModal = screen.getByTestId('agent-create-modal');
+  assert.ok(createModal);
+  fireEvent.click(within(createModal).getByRole('button', { name: '关闭新建人员弹窗' }));
+
+  // Hover icon-only terminal & DM actions work without opening AgentDetailDrawer.
+  fireEvent.click(screen.getByTestId('team-card-terminal-agent-fe'));
+  assert.equal(mockOpenTaskSession.mock.calls.length, 1);
+  assert.equal(screen.queryByTestId('mock-agent-detail-drawer'), null);
+
+  fireEvent.click(screen.getByTestId('team-card-dm-agent-fe'));
+  assert.equal(mockStartDmChannel.mock.calls.length, 1);
+  assert.equal(screen.queryByTestId('mock-agent-detail-drawer'), null);
+
+  // Clicking a project tag jumps to project Kanban without opening AgentDetailDrawer.
+  fireEvent.click(screen.getByTestId('team-card-project-agent-fe-proj-alpha'));
+  assert.deepEqual(mockSetFocusedTask.mock.calls.at(-1), ['proj-alpha', 'local']);
+  assert.equal(mockOpenKanban.mock.calls.length, 1);
+  assert.equal(screen.queryByTestId('mock-agent-detail-drawer'), null);
+
+  // Clicking card blank area opens right-hand AgentDetailDrawer.
+  fireEvent.click(screen.getByTestId('team-agent-card-agent-fe'));
+  assert.equal(screen.getByTestId('mock-agent-detail-drawer').getAttribute('data-agent-id'), 'agent-fe');
+
+  // Department filter (Win工作机) focuses remote department and hides MacBook agents.
+  fireEvent.click(screen.getByTestId('team-filter-dept-node-win'));
+  assert.equal(screen.queryByTestId('team-dept-section-local'), null);
+  assert.ok(screen.getByTestId('team-dept-section-node-win'));
+  assert.equal(screen.queryByTestId('team-agent-card-agent-fe'), null);
+  assert.ok(screen.getByTestId('team-agent-card-agent-gpu'));
+
+  // Back to all departments, compact status FridaySelect isolates busy agents.
+  fireEvent.click(screen.getByTestId('team-filter-dept-all'));
+  fireEvent.click(screen.getByTestId('team-filter-status-select'));
+  fireEvent.click(screen.getByTestId('team-filter-status-select-option-busy'));
+  assert.ok(screen.getByTestId('team-agent-card-agent-fe'));
+  assert.equal(screen.queryByTestId('team-agent-card-agent-gpu'), null);
+
+  // Reset status filter and toggle archived section on.
+  fireEvent.click(screen.getByTestId('team-filter-status-select'));
+  fireEvent.click(screen.getByTestId('team-filter-status-select-option-all'));
+  fireEvent.click(screen.getByTestId('team-board-archived-toggle'));
+  assert.ok(screen.getByTestId('team-archived-section'));
+  assert.ok(screen.getByTestId('team-agent-card-agent-retired'));
+  assert.ok(screen.getByTestId('team-card-restore-agent-retired'));
+
+  // Dispatching friday:agent-templates-changed auto-refreshes templates.
+  const tplCallsBefore = mockAuthenticatedFetch.mock.calls.length;
+  await act(async () => {
+    window.dispatchEvent(new CustomEvent('friday:agent-templates-changed'));
+  });
+  await waitFor(() => {
+    assert.ok(mockAuthenticatedFetch.mock.calls.length > tplCallsBefore);
+  });
+});
+
+test('AgentEditModal allows changing Pokémon avatar via picker and submits avatarPokemonId on save', async () => {
+  const mutableAgents = SAMPLE_AGENTS.map((item) => ({ ...item }));
+  mockAgentsList.mockImplementation(async () => makeJsonResponse({ agents: mutableAgents }));
+  mockAgentsUpdate.mockImplementation(async (agentId: string, patch: Record<string, unknown>) => {
+    const idx = mutableAgents.findIndex((item) => item.id === agentId);
+    if (idx >= 0) {
+      mutableAgents[idx] = { ...mutableAgents[idx]!, ...patch };
+    }
+    return makeJsonResponse({ agent: mutableAgents[idx] });
+  });
+
+  render(
+    <AgentsProvider>
+      <SidebarAgentsPanel />
+    </AgentsProvider>,
+  );
+
+  await screen.findByTestId('agent-row-agent-fe');
+  fireEvent.click(screen.getByTestId('agent-action-edit-agent-fe'));
+
+  const modal = screen.getByTestId('agent-edit-modal');
+  fireEvent.click(within(modal).getByTestId('agent-edit-change-avatar'));
+
+  const picker = screen.getByTestId('mock-pokemon-avatar-picker');
+  assert.equal(picker.getAttribute('data-mode'), 'pokemon-only');
+  assert.equal(picker.getAttribute('data-current-pokemon-id'), '658');
+
+  fireEvent.click(screen.getByTestId('mock-picker-select-eevee'));
+  assert.equal(screen.queryByTestId('mock-pokemon-avatar-picker'), null);
+
+  await act(async () => {
+    fireEvent.click(within(modal).getByTestId('agent-edit-submit'));
+  });
+
+  await waitFor(() => {
+    assert.equal(screen.queryByTestId('agent-edit-modal'), null);
+  });
+
+  const lastUpdateCall = mockAgentsUpdate.mock.calls.at(-1);
+  assert.equal(lastUpdateCall?.[0], 'agent-fe');
+  assert.deepEqual(lastUpdateCall?.[1], {
+    name: '前端同学',
+    role: '工程全栈',
+    status: 'active',
+    avatarPokemonId: 133,
+  });
+});
+
+test('FridaySelect portals listbox to document.body, supports keyboard navigation, outside click, Escape isolation, disabled options, and upward auto-flip', () => {
+  const onParentEscape = vi.fn();
+
+  function SelectHarness() {
+    const [val, setVal] = useState('all');
+    return (
+      <div
+        data-testid="clipped-drawer"
+        className="overflow-hidden"
+        onKeyDown={(event) => {
+          if (event.key === 'Escape') onParentEscape();
+        }}
+      >
+        <FridaySelect
+          ariaLabel="状态筛选"
+          data-testid="demo-select"
+          size="xs"
+          value={val}
+          onChange={setVal}
+          options={[
+            { value: 'all', label: '全部状态' },
+            { value: 'busy', label: '干活中' },
+            { value: 'locked', label: '已锁定', disabled: true },
+            { value: 'offline', label: '离线' },
+          ]}
+        />
+        <button type="button" data-testid="outside-btn">
+          外部区域
+        </button>
+      </div>
+    );
+  }
+
+  render(<SelectHarness />);
+
+  const trigger = screen.getByTestId('demo-select');
+  assert.equal(trigger.getAttribute('role'), 'combobox');
+  assert.equal(trigger.getAttribute('aria-haspopup'), 'listbox');
+  assert.equal(trigger.getAttribute('aria-expanded'), 'false');
+  assert.ok(trigger.className.includes('h-6'));
+  assert.equal(screen.queryByTestId('demo-select-menu'), null);
+
+  // 1. Open menu -> portaled directly under document.body (outside clipped-drawer) with fixed z-[9950].
+  fireEvent.click(trigger);
+  const menu = screen.getByTestId('demo-select-menu');
+  assert.equal(trigger.getAttribute('aria-expanded'), 'true');
+  assert.equal(menu.parentElement, document.body);
+  assert.equal(menu.style.position, 'fixed');
+  assert.equal(menu.style.zIndex, '9950');
+  assert.equal(within(menu).getByTestId('demo-select-option-all').getAttribute('aria-selected'), 'true');
+
+  // 2. Escape closes menu without propagating to parent modal/drawer.
+  fireEvent.keyDown(document, { key: 'Escape' });
+  assert.equal(screen.queryByTestId('demo-select-menu'), null);
+  assert.equal(trigger.getAttribute('aria-expanded'), 'false');
+  assert.equal(onParentEscape.mock.calls.length, 0);
+
+  // 3. Keyboard open with ArrowDown, skip disabled option ('locked'), and commit 'offline' on Enter.
+  fireEvent.keyDown(trigger, { key: 'ArrowDown' });
+  assert.ok(screen.getByTestId('demo-select-menu'));
+  fireEvent.keyDown(document, { key: 'ArrowDown' }); // -> busy (index 1)
+  fireEvent.keyDown(document, { key: 'ArrowDown' }); // -> skips disabled locked (index 2) -> offline (index 3)
+  fireEvent.keyDown(document, { key: 'Enter' });
+  assert.equal(screen.queryByTestId('demo-select-menu'), null);
+  assert.equal(trigger.getAttribute('data-value'), 'offline');
+  assert.ok(trigger.textContent?.includes('离线'));
+
+  // 4. Outside click closes menu cleanly.
+  fireEvent.click(trigger);
+  assert.ok(screen.getByTestId('demo-select-menu'));
+  fireEvent.mouseDown(screen.getByTestId('outside-btn'));
+  assert.equal(screen.queryByTestId('demo-select-menu'), null);
+
+  // 5. Auto-flips upward when trigger sits near viewport bottom with ample space above.
+  const origRect = trigger.getBoundingClientRect;
+  const origInnerHeight = window.innerHeight;
+  Object.defineProperty(window, 'innerHeight', { configurable: true, value: 600 });
+  trigger.getBoundingClientRect = () =>
+    ({
+      top: 560,
+      bottom: 588,
+      left: 120,
+      right: 260,
+      width: 140,
+      height: 28,
+      x: 120,
+      y: 560,
+      toJSON: () => ({}),
+    }) as DOMRect;
+
+  try {
+    fireEvent.click(trigger);
+    const flippedMenu = screen.getByTestId('demo-select-menu');
+    assert.equal(flippedMenu.getAttribute('data-placement'), 'top');
+    assert.ok(Boolean(flippedMenu.style.bottom));
+  } finally {
+    trigger.getBoundingClientRect = origRect;
+    Object.defineProperty(window, 'innerHeight', { configurable: true, value: origInnerHeight });
+  }
+});

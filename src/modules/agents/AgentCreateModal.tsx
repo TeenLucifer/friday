@@ -1,0 +1,506 @@
+import { useMemo, useState } from 'react';
+import type { FormEvent } from 'react';
+import { ChevronDown, ChevronRight, FileText, Loader2 } from 'lucide-react';
+
+import { useAgentsOptional } from '@/modules/agents/AgentsContext';
+import type { AgentRecord, ProjectMemberRole } from '@/modules/agents/types';
+import { useNodes } from '@/modules/nodes';
+import { useTasks } from '@/modules/tasks';
+import { LOCAL_NODE_ID, normalizeNodeId } from '@/shared/nodeRouting';
+import type { LLMProvider } from '@/shared/types';
+import {
+  FridaySelect,
+  LLMProviderLogo,
+  PixelCloseIcon,
+  PixelUsersIcon,
+  type FridaySelectOption,
+} from '@/shared/ui';
+
+export type AgentCreateModalProps = {
+  open: boolean;
+  onClose: () => void;
+  /** Optional default project pre-selected when opened from a project's "+ 成员" popover. */
+  defaultProjectId?: string | null;
+  defaultProjectNodeId?: string | null;
+  /** Optional default role pre-selected when opened from a TeamBoard role group "+". */
+  defaultRole?: string | null;
+  /** Optional default machine node (department) pre-selected when opened from a TeamBoard department. */
+  defaultNodeId?: string | null;
+  onCreated?: (agent: AgentRecord) => void;
+};
+
+const FALLBACK_DB_ROLES = ['工程全栈', '算法全栈', '项目验收', '总控'] as const;
+
+const PROVIDER_OPTIONS: Array<{ id: LLMProvider; label: string }> = [
+  { id: 'agy', label: 'AGY' },
+  { id: 'codex', label: 'Codex' },
+  { id: 'claude', label: 'Claude Code' },
+];
+
+type SelectedProjectEntry = {
+  projectId: string;
+  projectNodeId: string;
+  memberRole: ProjectMemberRole;
+};
+
+function buildAgentsMdPreview(options: {
+  name: string;
+  role: string;
+  globalContent: string;
+  roleContent: string;
+  extraInstructions: string;
+}): string {
+  const parts: string[] = [];
+  const displayName = options.name.trim() || '新成员';
+  const displayRole = options.role.trim() || '工程全栈';
+  parts.push(`# ${displayName}（${displayRole}）`);
+
+  if (options.globalContent.trim()) {
+    parts.push(options.globalContent.trim());
+  } else {
+    parts.push('<!-- 将自动注入数据库中的通用团队规范模板 -->');
+  }
+
+  if (options.roleContent.trim()) {
+    parts.push(options.roleContent.trim());
+  } else {
+    parts.push(`<!-- 职能「${displayRole}」暂无专属模板，可在「模板配置」中补充 -->`);
+  }
+
+  if (options.extraInstructions.trim()) {
+    parts.push(`## 个人补充说明\n\n${options.extraInstructions.trim()}`);
+  }
+
+  return parts.join('\n\n---\n\n');
+}
+
+/** FRIDAY 2.0 modal for hiring/creating a persistent team Agent from database-backed role templates with live AGENTS.md preview. */
+export default function AgentCreateModal({
+  open,
+  onClose,
+  defaultProjectId = null,
+  defaultProjectNodeId = null,
+  defaultRole = null,
+  defaultNodeId = null,
+  onCreated,
+}: AgentCreateModalProps) {
+  const agentsCtx = useAgentsOptional();
+  const { nodes, activeNodeId } = useNodes();
+  const { tasks } = useTasks();
+
+  const roleTemplates = useMemo(() => agentsCtx?.roleTemplates ?? [], [agentsCtx?.roleTemplates]);
+  const globalTemplate = agentsCtx?.globalTemplate ?? null;
+
+  const availableRoleOptions = useMemo(() => {
+    const ordered: string[] = [];
+    const seen = new Set<string>();
+    const add = (value?: string | null) => {
+      const trimmed = value?.trim();
+      if (!trimmed || seen.has(trimmed)) return;
+      seen.add(trimmed);
+      ordered.push(trimmed);
+    };
+
+    if (roleTemplates.length > 0) {
+      for (const tpl of roleTemplates) {
+        add(tpl.roleName);
+      }
+    } else {
+      for (const fallback of FALLBACK_DB_ROLES) {
+        add(fallback);
+      }
+    }
+    add(defaultRole);
+    return ordered;
+  }, [defaultRole, roleTemplates]);
+
+  const initialNodeId = normalizeNodeId(
+    defaultNodeId ?? defaultProjectNodeId ?? activeNodeId ?? LOCAL_NODE_ID,
+  );
+  const initialRole = (() => {
+    const explicit = defaultRole?.trim();
+    if (explicit && availableRoleOptions.includes(explicit)) return explicit;
+    if (availableRoleOptions.includes('工程全栈')) return '工程全栈';
+    return availableRoleOptions[0] || '工程全栈';
+  })();
+
+  const [name, setName] = useState('');
+  const [role, setRole] = useState<string>(initialRole);
+  const [provider, setProvider] = useState<LLMProvider>('agy');
+  const [hostNodeId, setHostNodeId] = useState<string>(initialNodeId);
+  const [selectedProjects, setSelectedProjects] = useState<Record<string, SelectedProjectEntry>>(() =>
+    defaultProjectId
+      ? {
+          [defaultProjectId]: {
+            projectId: defaultProjectId,
+            projectNodeId: normalizeNodeId(defaultProjectNodeId ?? activeNodeId ?? LOCAL_NODE_ID),
+            memberRole: 'member',
+          },
+        }
+      : {},
+  );
+  const [extraInstructions, setExtraInstructions] = useState('');
+  const [previewExpanded, setPreviewExpanded] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+
+  const effectiveRole = availableRoleOptions.includes(role) ? role : (availableRoleOptions[0] || '工程全栈');
+
+  const roleSelectOptions = useMemo<readonly FridaySelectOption[]>(
+    () => availableRoleOptions.map((optionRole) => ({ value: optionRole, label: optionRole })),
+    [availableRoleOptions],
+  );
+
+  const nodeSelectOptions = useMemo<readonly FridaySelectOption[]>(
+    () =>
+      nodes.map((node) => ({
+        value: node.id,
+        label: `${node.displayName} ${node.isLocal ? '(本机)' : `(${node.status === 'online' ? '在线' : '离线'})`}`,
+      })),
+    [nodes],
+  );
+
+  const matchedRoleTemplate = useMemo(() => {
+    const trimmed = effectiveRole.trim();
+    if (!trimmed) return null;
+    return roleTemplates.find((tpl) => tpl.roleName.trim() === trimmed) ?? null;
+  }, [effectiveRole, roleTemplates]);
+
+  const assembledPreview = useMemo(
+    () =>
+      buildAgentsMdPreview({
+        name,
+        role: effectiveRole,
+        globalContent: globalTemplate?.content ?? '',
+        roleContent: matchedRoleTemplate?.content ?? '',
+        extraInstructions,
+      }),
+    [effectiveRole, extraInstructions, globalTemplate?.content, matchedRoleTemplate?.content, name],
+  );
+
+  if (!open) return null;
+
+  const activeProjects = tasks.filter(
+    (task) => task.id !== '_friday' && !task.parentId && task.status !== 'archived',
+  );
+
+  const toggleProjectBinding = (projectId: string) => {
+    setSelectedProjects((prev) => {
+      if (prev[projectId]) {
+        const next = { ...prev };
+        delete next[projectId];
+        return next;
+      }
+      return {
+        ...prev,
+        [projectId]: {
+          projectId,
+          projectNodeId: normalizeNodeId(activeNodeId),
+          memberRole: 'member',
+        },
+      };
+    });
+  };
+
+  const toggleProjectPmRole = (projectId: string) => {
+    setSelectedProjects((prev) => {
+      const current = prev[projectId];
+      if (!current) return prev;
+      return {
+        ...prev,
+        [projectId]: {
+          ...current,
+          memberRole: current.memberRole === 'pm' ? 'member' : 'pm',
+        },
+      };
+    });
+  };
+
+  const handleSubmit = async (event: FormEvent) => {
+    event.preventDefault();
+    const trimmedName = name.trim();
+    const trimmedRole = effectiveRole.trim() || '工程全栈';
+    if (!trimmedName) {
+      setErrorMessage('请填写人员姓名');
+      return;
+    }
+    if (!agentsCtx) {
+      setErrorMessage('团队上下文未就绪');
+      return;
+    }
+
+    setSubmitting(true);
+    setErrorMessage(null);
+    try {
+      const initialProjects = Object.values(selectedProjects);
+      const trimmedExtra = extraInstructions.trim();
+      const created = await agentsCtx.createAgent(
+        {
+          name: trimmedName,
+          role: trimmedRole,
+          provider,
+          ...(initialProjects.length > 0 ? { initialProjects } : {}),
+          ...(trimmedExtra ? { extraInstructions: trimmedExtra } : {}),
+        },
+        hostNodeId,
+      );
+      onCreated?.(created);
+      onClose();
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : '新建人员失败，请重试');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <div
+      data-testid="agent-create-modal"
+      role="dialog"
+      aria-modal="true"
+      aria-label="新建人员"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4 backdrop-blur-[1px]"
+      onClick={onClose}
+    >
+      <div
+        className="flex max-h-[88vh] w-full max-w-lg flex-col overflow-hidden rounded-lg border border-border/80 bg-card shadow-xl"
+        onClick={(event) => event.stopPropagation()}
+      >
+        <div className="flex shrink-0 items-center justify-between border-b border-border/70 px-4 py-3">
+          <div className="flex items-center gap-2">
+            <PixelUsersIcon className="h-4 w-4 text-primary" />
+            <h2 className="text-sm font-semibold text-foreground">新建人员</h2>
+          </div>
+          <button
+            type="button"
+            aria-label="关闭新建人员弹窗"
+            onClick={onClose}
+            className="rounded-md p-1 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+          >
+            <PixelCloseIcon className="h-3.5 w-3.5" />
+          </button>
+        </div>
+
+        <form
+          onSubmit={(event) => void handleSubmit(event)}
+          className="flex min-h-0 flex-1 flex-col overflow-hidden"
+        >
+          <div className="min-h-0 flex-1 space-y-3.5 overflow-y-auto p-4">
+            {/* Name */}
+            <div className="space-y-1">
+              <label htmlFor="agent-create-name" className="block text-xs font-medium text-foreground">
+                姓名 <span className="text-destructive">*</span>
+              </label>
+              <input
+                id="agent-create-name"
+                data-testid="agent-create-name-input"
+                type="text"
+                autoFocus
+                value={name}
+                onChange={(event) => setName(event.target.value)}
+                placeholder="例如：前端工程师、算法全栈专家…"
+                className="h-8 w-full rounded-md border border-border/75 bg-background px-2.5 text-xs text-foreground placeholder:text-muted-foreground/60 focus:border-primary/60 focus:outline-none"
+              />
+            </div>
+
+            {/* Role: select strictly from database-backed roles */}
+            <div className="space-y-1.5">
+              <div className="flex flex-wrap items-center justify-between gap-1.5">
+                <div className="flex items-center gap-2">
+                  <label htmlFor="agent-create-role" className="text-xs font-medium text-foreground">
+                    职能
+                  </label>
+                  {matchedRoleTemplate && (
+                    <span
+                      data-testid="agent-create-role-template-badge"
+                      className="rounded border border-primary/30 bg-primary/10 px-1.5 py-0.5 text-[10px] text-primary"
+                    >
+                      已关联模板
+                    </span>
+                  )}
+                </div>
+                <span className="text-[11px] text-muted-foreground">
+                  如需新增职能，请通过团队看板顶栏 + 新建职能创建
+                </span>
+              </div>
+
+              <FridaySelect
+                id="agent-create-role"
+                ariaLabel="选择职能"
+                data-testid="agent-create-role-select"
+                size="md"
+                value={effectiveRole}
+                options={roleSelectOptions}
+                onChange={setRole}
+                className="w-full"
+              />
+            </div>
+
+            {/* CLI Provider & Host Node */}
+            <div className="grid grid-cols-2 gap-3">
+              <div className="space-y-1">
+                <span className="block text-xs font-medium text-foreground">工具</span>
+                <div className="grid grid-cols-3 gap-1">
+                  {PROVIDER_OPTIONS.map((opt) => {
+                    const selected = provider === opt.id;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        data-testid={`agent-create-provider-${opt.id}`}
+                        aria-pressed={selected}
+                        onClick={() => setProvider(opt.id)}
+                        className={`flex h-8 items-center justify-center gap-1 rounded-md border px-1.5 text-[11px] font-medium transition-colors ${
+                          selected
+                            ? 'border-primary/70 bg-primary/15 text-foreground'
+                            : 'border-border/70 bg-background text-muted-foreground hover:bg-accent/60 hover:text-foreground'
+                        }`}
+                      >
+                        <LLMProviderLogo provider={opt.id} className="h-3 w-3 shrink-0" />
+                        <span className="truncate">{opt.id === 'claude' ? 'Claude' : opt.label}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="space-y-1">
+                <label htmlFor="agent-create-node" className="block text-xs font-medium text-foreground">
+                  驻扎部门（节点）
+                </label>
+                <FridaySelect
+                  id="agent-create-node"
+                  ariaLabel="选择驻扎部门（节点）"
+                  data-testid="agent-create-node-select"
+                  size="md"
+                  value={hostNodeId}
+                  options={nodeSelectOptions}
+                  onChange={setHostNodeId}
+                  className="w-full"
+                />
+              </div>
+            </div>
+
+            {/* Optional initial project bindings */}
+            {activeProjects.length > 0 && (
+              <div className="space-y-1.5">
+                <span className="block text-xs font-medium text-foreground">
+                  绑定初始项目 <span className="font-normal text-muted-foreground">（可选）</span>
+                </span>
+                <div className="max-h-28 space-y-1 overflow-y-auto rounded-md border border-border/60 bg-background/60 p-1.5">
+                  {activeProjects.map((project) => {
+                    const binding = selectedProjects[project.id];
+                    const isChecked = Boolean(binding);
+                    return (
+                      <div
+                        key={project.id}
+                        className="flex items-center justify-between gap-2 rounded px-1.5 py-1 hover:bg-accent/50"
+                      >
+                        <label className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 text-xs text-foreground">
+                          <input
+                            type="checkbox"
+                            data-testid={`agent-create-project-${project.id}`}
+                            checked={isChecked}
+                            onChange={() => toggleProjectBinding(project.id)}
+                            className="h-3.5 w-3.5 rounded border-border accent-primary"
+                          />
+                          <span className="truncate">{project.title}</span>
+                        </label>
+                        {isChecked && (
+                          <button
+                            type="button"
+                            onClick={() => toggleProjectPmRole(project.id)}
+                            className={`font-pixel shrink-0 rounded-[2px] border px-1.5 py-0.5 text-[9px] transition-colors ${
+                              binding.memberRole === 'pm'
+                                ? 'border-amber-500/60 bg-amber-500/15 text-amber-600 dark:text-amber-400'
+                                : 'border-border/60 bg-muted/50 text-muted-foreground hover:text-foreground'
+                            }`}
+                          >
+                            {binding.memberRole === 'pm' ? 'PM' : 'MEMBER'}
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            {/* Personal extra instructions */}
+            <div className="space-y-1">
+              <label htmlFor="agent-create-agents-md" className="block text-xs font-medium text-foreground">
+                个人补充说明 <span className="font-normal text-muted-foreground">（可选，追加写入 AGENTS.md）</span>
+              </label>
+              <textarea
+                id="agent-create-agents-md"
+                data-testid="agent-create-agents-md-input"
+                rows={3}
+                value={extraInstructions}
+                onChange={(event) => setExtraInstructions(event.target.value)}
+                placeholder="补充该人员的专属职责边界、常用仓库或交接偏好…"
+                className="w-full resize-none rounded-md border border-border/75 bg-background p-2 text-xs text-foreground placeholder:text-muted-foreground/60 focus:border-primary/60 focus:outline-none"
+              />
+            </div>
+
+            {/* Collapsible live AGENTS.md preview */}
+            <div className="rounded-md border border-border/70 bg-background/70">
+              <button
+                type="button"
+                data-testid="agent-create-preview-toggle"
+                aria-expanded={previewExpanded}
+                onClick={() => setPreviewExpanded((prev) => !prev)}
+                className="flex w-full items-center justify-between gap-2 px-2.5 py-2 text-left text-xs font-medium text-foreground transition-colors hover:bg-accent/50"
+              >
+                <span className="inline-flex items-center gap-1.5">
+                  {previewExpanded ? (
+                    <ChevronDown className="h-3.5 w-3.5 text-muted-foreground" />
+                  ) : (
+                    <ChevronRight className="h-3.5 w-3.5 text-muted-foreground" />
+                  )}
+                  <FileText className="h-3.5 w-3.5 text-primary" />
+                  <span>预览即将生成的 AGENTS.md</span>
+                </span>
+                <span className="text-[10px] font-normal text-muted-foreground">
+                  通用模板 + {effectiveRole}模板
+                </span>
+              </button>
+              {previewExpanded && (
+                <pre
+                  data-testid="agent-create-preview-content"
+                  className="max-h-44 overflow-auto whitespace-pre-wrap break-words border-t border-border/60 bg-muted/25 p-2.5 font-mono text-[11px] leading-relaxed text-foreground/90"
+                >
+                  {assembledPreview}
+                </pre>
+              )}
+            </div>
+
+            {errorMessage && (
+              <p data-testid="agent-create-error" className="text-xs text-destructive">
+                {errorMessage}
+              </p>
+            )}
+          </div>
+
+          <div className="flex shrink-0 items-center justify-end gap-2 border-t border-border/70 px-4 py-3">
+            <button
+              type="button"
+              onClick={onClose}
+              className="h-8 rounded-md border border-border/75 px-3 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+            >
+              取消
+            </button>
+            <button
+              type="submit"
+              data-testid="agent-create-submit"
+              disabled={submitting}
+              className="friday-pixel-btn inline-flex h-8 items-center gap-1.5 bg-primary px-3.5 text-xs font-medium text-primary-foreground transition-opacity hover:opacity-90 disabled:opacity-50"
+            >
+              {submitting && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+              <span>创建人员</span>
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+  );
+}

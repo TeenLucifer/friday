@@ -1,0 +1,1156 @@
+import crypto from 'node:crypto';
+
+import { WebSocket, type ClientOptions } from 'ws';
+
+import {
+  readAttachmentBlobsForSync,
+  type GroupAttachmentSyncBlob,
+} from '@/modules/group-chat/group-chat.attachments.js';
+import {
+  isProjectGroupChannelId,
+  MAIN_GROUP_CHANNEL_ID,
+  type GroupChatService,
+  type RemoteNodeMembersQueryOutcome,
+} from '@/modules/group-chat/group-chat.service.js';
+import {
+  deriveNodeDisplayName,
+  LOCAL_NODE_ID,
+  type NodesService,
+  type StoredRemoteNode,
+} from '@/modules/nodes/index.js';
+import { WS_OPEN_STATE } from '@/modules/websocket/index.js';
+import type {
+  GroupChannelKind,
+  GroupChannelParticipant,
+  GroupChannelParticipantKind,
+  GroupChannelRecord,
+  GroupMemberNodeFailureReason,
+  GroupMemberPtyState,
+  GroupMemberRecord,
+  GroupMemberRole,
+  GroupMessageAttachment,
+  GroupMessageKind,
+  GroupMessageRecord,
+  GroupMessageSenderType,
+  GroupUnassignedTaskRecord,
+} from '@/shared/types.js';
+
+const DEFAULT_INITIAL_BACKOFF_MS = 2_000;
+const DEFAULT_MAX_BACKOFF_MS = 30_000;
+const DEFAULT_HANDSHAKE_TIMEOUT_MS = 8_000;
+const DEFAULT_MEMBERS_RPC_TIMEOUT_MS = 1_500;
+const MAX_MEMBERS_RPC_TIMEOUT_MS = 2_000;
+const REPLAY_BATCH_SIZE = 200;
+
+/** Capability advertised in `/ws/group-sync` `hello` and `hello_ack` frames for real-time member RPC. */
+export const GROUP_SYNC_CAPABILITY_MEMBERS_RPC = 'members_rpc';
+
+const VALID_SENDER_TYPES = new Set<GroupMessageSenderType>(['owner', 'member', 'user', 'system']);
+const VALID_KINDS = new Set<GroupMessageKind>(['report', 'chat', 'system_fallback']);
+const VALID_CHANNEL_KINDS = new Set<GroupChannelKind>(['group', 'dm']);
+const VALID_PARTICIPANT_KINDS = new Set<GroupChannelParticipantKind>(['user', 'owner', 'task', 'session']);
+const VALID_PTY_STATES = new Set<GroupMemberPtyState>(['running', 'idle', 'exited', 'external_locked', 'unknown']);
+const VALID_MEMBER_ROLES = new Set<GroupMemberRole>(['owner', 'member']);
+
+export type GroupSyncStatusSnapshot = {
+  nodeId: string;
+  displayName: string;
+  url: string;
+  state: 'connecting' | 'connected' | 'reconnecting' | 'disconnected';
+  lastSyncedRemoteId: number;
+  lastError: string | null;
+};
+
+export type GroupSyncSocketFactory = (
+  url: string,
+  options: ClientOptions,
+) => WebSocket;
+
+export type GroupChatSyncManagerDependencies = {
+  groupChatService: GroupChatService;
+  nodesService?: Pick<NodesService, 'listStoredRemoteNodes' | 'onNodesChanged'>;
+  createWebSocket?: GroupSyncSocketFactory;
+  initialBackoffMs?: number;
+  maxBackoffMs?: number;
+  handshakeTimeoutMs?: number;
+  membersRpcTimeoutMs?: number;
+};
+
+type InboundHubPeer = {
+  ws: WebSocket;
+  greeted: boolean;
+  hubNodeId?: string;
+  hubNodeName?: string;
+  capabilities: Set<string>;
+  connectedAt: number;
+};
+
+type OutboundNodeConnection = {
+  node: StoredRemoteNode;
+  ws: WebSocket | null;
+  state: GroupSyncStatusSnapshot['state'];
+  handshakeComplete: boolean;
+  capabilities: Set<string>;
+  attempt: number;
+  reconnectTimer: ReturnType<typeof setTimeout> | null;
+  lastSeenUid: string | null;
+  lastError: string | null;
+  stopped: boolean;
+};
+
+type PendingMemberRequest = {
+  ws: WebSocket;
+  nodeId: string;
+  nodeName: string;
+  timer: ReturnType<typeof setTimeout>;
+  settle: (outcome: RemoteNodeMembersQueryOutcome) => void;
+};
+
+/** Returns the persisted `group_cursors` reader key tracking Hub sync progress for a remote Node. */
+export function buildNodeSyncCursorId(nodeId: string): string {
+  return `sync:${nodeId.trim()}`;
+}
+
+/** Builds the remote `/ws/group-sync` WebSocket URL (`ws://` or `wss://`) from a stored node base URL. */
+export function buildRemoteGroupSyncWsUrl(baseUrl: string): string {
+  const parsed = new URL(baseUrl);
+  const wsProtocol = parsed.protocol === 'https:' ? 'wss:' : 'ws:';
+  const basePath = parsed.pathname.replace(/\/+$/, '');
+  return `${wsProtocol}//${parsed.host}${basePath}/ws/group-sync`;
+}
+
+function parseRawWsJson(raw: unknown): Record<string, unknown> | null {
+  try {
+    const text = typeof raw === 'string'
+      ? raw
+      : Buffer.isBuffer(raw)
+        ? raw.toString('utf8')
+        : Array.isArray(raw)
+          ? Buffer.concat(raw).toString('utf8')
+          : String(raw);
+    const parsed = JSON.parse(text);
+    return parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : null;
+  } catch {
+    return null;
+  }
+}
+
+function parseSyncAttachments(raw: unknown): GroupMessageAttachment[] {
+  if (!Array.isArray(raw)) return [];
+  const results: GroupMessageAttachment[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as Record<string, unknown>;
+    if (obj.kind === 'image') {
+      const filename = typeof obj.filename === 'string' ? obj.filename.trim() : '';
+      const url = typeof obj.url === 'string' ? obj.url.trim() : '';
+      const name = typeof obj.name === 'string' ? obj.name.trim() : '';
+      if (!filename || !url) continue;
+      const nodeId = typeof obj.nodeId === 'string' && obj.nodeId.trim() ? obj.nodeId.trim() : undefined;
+      const originalPath = typeof obj.originalPath === 'string' && obj.originalPath.trim() ? obj.originalPath.trim() : undefined;
+      results.push({
+        kind: 'image',
+        filename,
+        url,
+        name: name || filename,
+        ...(nodeId ? { nodeId } : {}),
+        ...(originalPath ? { originalPath } : {}),
+      });
+    } else if (obj.kind === 'file') {
+      const nodeId = typeof obj.nodeId === 'string' ? obj.nodeId.trim() : '';
+      const filePath = typeof obj.path === 'string' ? obj.path.trim() : '';
+      const name = typeof obj.name === 'string' ? obj.name.trim() : '';
+      if (!nodeId || !filePath) continue;
+      results.push({
+        kind: 'file',
+        nodeId,
+        path: filePath,
+        name: name || filePath,
+      });
+    }
+  }
+  return results;
+}
+
+function parseSyncAttachmentBlobs(raw: unknown): GroupAttachmentSyncBlob[] {
+  if (!Array.isArray(raw)) return [];
+  const results: GroupAttachmentSyncBlob[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as Record<string, unknown>;
+    const filename = typeof obj.filename === 'string' ? obj.filename.trim() : '';
+    const dataBase64 = typeof obj.dataBase64 === 'string' ? obj.dataBase64.trim() : '';
+    if (!filename || !dataBase64) continue;
+    const name = typeof obj.name === 'string' && obj.name.trim() ? obj.name.trim() : filename;
+    results.push({ filename, name, dataBase64 });
+  }
+  return results;
+}
+
+function parseSyncMessagePayload(raw: unknown): GroupMessageRecord | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const record = raw as Record<string, unknown>;
+  const msgUid = typeof record.msgUid === 'string' ? record.msgUid.trim() : '';
+  const senderType = typeof record.senderType === 'string' ? record.senderType : '';
+  const kind = typeof record.kind === 'string' ? record.kind : '';
+  if (!msgUid || !VALID_SENDER_TYPES.has(senderType as GroupMessageSenderType) || !VALID_KINDS.has(kind as GroupMessageKind)) {
+    return null;
+  }
+
+  return {
+    id: typeof record.id === 'number' && Number.isFinite(record.id) ? Math.floor(record.id) : 0,
+    msgUid,
+    channelId: typeof record.channelId === 'string' && record.channelId.trim()
+      ? record.channelId.trim()
+      : MAIN_GROUP_CHANNEL_ID,
+    senderType: senderType as GroupMessageSenderType,
+    senderName: typeof record.senderName === 'string' && record.senderName.trim() ? record.senderName.trim() : 'Agent',
+    nodeId: typeof record.nodeId === 'string' && record.nodeId.trim() ? record.nodeId.trim() : LOCAL_NODE_ID,
+    nodeName: typeof record.nodeName === 'string' ? record.nodeName.trim() : '',
+    taskId: typeof record.taskId === 'string' && record.taskId.trim() ? record.taskId.trim() : null,
+    taskTitle: typeof record.taskTitle === 'string' && record.taskTitle.trim() ? record.taskTitle.trim() : null,
+    sessionId: typeof record.sessionId === 'string' && record.sessionId.trim() ? record.sessionId.trim() : null,
+    provider: typeof record.provider === 'string' && record.provider.trim() ? record.provider.trim() : null,
+    kind: kind as GroupMessageKind,
+    background: typeof record.background === 'string' ? record.background : null,
+    conclusion: typeof record.conclusion === 'string' ? record.conclusion : null,
+    content: typeof record.content === 'string' ? record.content : '',
+    artifacts: Array.isArray(record.artifacts)
+      ? record.artifacts.filter((item): item is string => typeof item === 'string')
+      : [],
+    attachments: parseSyncAttachments(record.attachments),
+    mentions: Array.isArray(record.mentions)
+      ? record.mentions.filter((item): item is string => typeof item === 'string')
+      : [],
+    needsUserAttention: Boolean(record.needsUserAttention),
+    createdAt: typeof record.createdAt === 'string' && record.createdAt.trim()
+      ? record.createdAt.trim()
+      : new Date().toISOString(),
+  };
+}
+
+function parseSyncChannelPayload(raw: unknown): GroupChannelRecord | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const record = raw as Record<string, unknown>;
+  const id = typeof record.id === 'string' ? record.id.trim() : '';
+  const kind = typeof record.kind === 'string' ? record.kind.trim() : '';
+  if (!id || !VALID_CHANNEL_KINDS.has(kind as GroupChannelKind)) return null;
+
+  const rawParticipants = Array.isArray(record.participants) ? record.participants : [];
+  const participants: GroupChannelParticipant[] = [];
+  for (const item of rawParticipants) {
+    if (!item || typeof item !== 'object') continue;
+    const p = item as Record<string, unknown>;
+    const key = typeof p.key === 'string' ? p.key.trim() : '';
+    const pKind = typeof p.kind === 'string' ? p.kind.trim() : '';
+    const nodeId = typeof p.nodeId === 'string' ? p.nodeId.trim() : '';
+    const label = typeof p.label === 'string' ? p.label.trim() : '';
+    if (!key || !nodeId || !VALID_PARTICIPANT_KINDS.has(pKind as GroupChannelParticipantKind)) continue;
+    participants.push({
+      key,
+      kind: pKind as GroupChannelParticipantKind,
+      nodeId,
+      ...(typeof p.nodeName === 'string' && p.nodeName.trim() ? { nodeName: p.nodeName.trim() } : {}),
+      ...(typeof p.taskId === 'string' && p.taskId.trim() ? { taskId: p.taskId.trim() } : {}),
+      ...(typeof p.taskTitle === 'string' && p.taskTitle.trim() ? { taskTitle: p.taskTitle.trim() } : {}),
+      ...(typeof p.sessionId === 'string' && p.sessionId.trim() ? { sessionId: p.sessionId.trim() } : {}),
+      ...(typeof p.sessionLabel === 'string' && p.sessionLabel.trim() ? { sessionLabel: p.sessionLabel.trim() } : {}),
+      ...(typeof p.agentId === 'string' && p.agentId.trim() ? { agentId: p.agentId.trim() } : {}),
+      ...(typeof p.memberRole === 'string' && p.memberRole.trim() ? { memberRole: p.memberRole.trim() } : {}),
+      label: label || key,
+    });
+  }
+
+  const nowIso = new Date().toISOString();
+  return {
+    id,
+    kind: kind as GroupChannelKind,
+    title: typeof record.title === 'string' && record.title.trim() ? record.title.trim() : id,
+    participants,
+    createdAt: typeof record.createdAt === 'string' && record.createdAt.trim() ? record.createdAt.trim() : nowIso,
+    updatedAt: typeof record.updatedAt === 'string' && record.updatedAt.trim() ? record.updatedAt.trim() : nowIso,
+  };
+}
+
+function parseCapabilities(raw: unknown): Set<string> {
+  const result = new Set<string>();
+  if (!Array.isArray(raw)) return result;
+  for (const item of raw) {
+    if (typeof item === 'string' && item.trim()) {
+      result.add(item.trim());
+    }
+  }
+  return result;
+}
+
+function parseRemoteMemberRecord(raw: unknown): GroupMemberRecord | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const record = raw as Record<string, unknown>;
+  const taskId = typeof record.taskId === 'string' ? record.taskId.trim() : '';
+  const provider = typeof record.provider === 'string' ? record.provider.trim() : '';
+  if (!taskId || !provider) return null;
+
+  const taskStatus =
+    record.taskStatus === 'todo'
+    || record.taskStatus === 'in_progress'
+    || record.taskStatus === 'in_review'
+    || record.taskStatus === 'done'
+    || record.taskStatus === 'archived'
+      ? record.taskStatus
+      : 'in_progress';
+  const role: GroupMemberRole = VALID_MEMBER_ROLES.has(record.role as GroupMemberRole)
+    ? (record.role as GroupMemberRole)
+    : (taskId === '_friday' ? 'owner' : 'member');
+  const state: GroupMemberPtyState = VALID_PTY_STATES.has(record.state as GroupMemberPtyState)
+    ? (record.state as GroupMemberPtyState)
+    : 'unknown';
+
+  return {
+    memberId: typeof record.memberId === 'string' && record.memberId.trim() ? record.memberId.trim() : '',
+    nodeId: typeof record.nodeId === 'string' && record.nodeId.trim() ? record.nodeId.trim() : LOCAL_NODE_ID,
+    nodeName: typeof record.nodeName === 'string' ? record.nodeName.trim() : '',
+    taskId,
+    taskTitle: typeof record.taskTitle === 'string' && record.taskTitle.trim() ? record.taskTitle.trim() : taskId,
+    taskStatus,
+    repos: Array.isArray(record.repos)
+      ? record.repos.filter((item): item is string => typeof item === 'string')
+      : [],
+    sessionId: typeof record.sessionId === 'string' && record.sessionId.trim() ? record.sessionId.trim() : null,
+    ...(typeof record.ptyKey === 'string' && record.ptyKey.trim() ? { ptyKey: record.ptyKey.trim() } : {}),
+    provider,
+    sessionLabel: typeof record.sessionLabel === 'string' && record.sessionLabel.trim() ? record.sessionLabel.trim() : null,
+    role,
+    mentionHandle: typeof record.mentionHandle === 'string' && record.mentionHandle.trim()
+      ? record.mentionHandle.trim()
+      : `@${taskId}`,
+    alive: Boolean(record.alive),
+    busy: Boolean(record.busy),
+    state,
+    ...(typeof record.userTypingActive === 'boolean' ? { userTypingActive: record.userTypingActive } : {}),
+    lastMessageAt: typeof record.lastMessageAt === 'string' && record.lastMessageAt.trim()
+      ? record.lastMessageAt.trim()
+      : null,
+    messageCount: typeof record.messageCount === 'number' && Number.isFinite(record.messageCount)
+      ? Math.max(0, Math.floor(record.messageCount))
+      : 0,
+  };
+}
+
+function parseRemoteUnassignedTask(raw: unknown): GroupUnassignedTaskRecord | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const record = raw as Record<string, unknown>;
+  const taskId = typeof record.taskId === 'string' ? record.taskId.trim() : '';
+  if (!taskId) return null;
+
+  const taskStatus =
+    record.taskStatus === 'todo'
+    || record.taskStatus === 'in_progress'
+    || record.taskStatus === 'in_review'
+    || record.taskStatus === 'done'
+    || record.taskStatus === 'archived'
+      ? record.taskStatus
+      : 'in_progress';
+  const role: GroupMemberRole = VALID_MEMBER_ROLES.has(record.role as GroupMemberRole)
+    ? (record.role as GroupMemberRole)
+    : (taskId === '_friday' ? 'owner' : 'member');
+
+  return {
+    nodeId: typeof record.nodeId === 'string' && record.nodeId.trim() ? record.nodeId.trim() : LOCAL_NODE_ID,
+    nodeName: typeof record.nodeName === 'string' ? record.nodeName.trim() : '',
+    taskId,
+    taskTitle: typeof record.taskTitle === 'string' && record.taskTitle.trim() ? record.taskTitle.trim() : taskId,
+    taskStatus,
+    repos: Array.isArray(record.repos)
+      ? record.repos.filter((item): item is string => typeof item === 'string')
+      : [],
+    role,
+    mentionHandle: typeof record.mentionHandle === 'string' && record.mentionHandle.trim()
+      ? record.mentionHandle.trim()
+      : `@${taskId}`,
+  };
+}
+
+function sendJson(ws: WebSocket | null, payload: Record<string, unknown>): boolean {
+  if (!ws || ws.readyState !== WS_OPEN_STATE) return false;
+  try {
+    ws.send(JSON.stringify(payload));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function nodeConnectionConfigChanged(prev: StoredRemoteNode, next: StoredRemoteNode): boolean {
+  return prev.url !== next.url
+    || prev.token !== next.token
+    || prev.insecureTls !== next.insecureTls;
+}
+
+/**
+ * Manages bidirectional multi-node group-chat synchronization over `/ws/group-sync`:
+ * - Server side (Node): accepts Hub connections, replays missed local messages from cursor/UID,
+ *   streams newly created local messages upstream, and ingests Hub downstream messages without looping.
+ * - Client side (Hub): maintains reconnecting WebSocket clients to every configured remote Node,
+ *   ingests upstream messages (waking `_friday` and notifying users), persists `sync:<nodeId>` cursors,
+ *   and fans out Hub/other-node messages downstream without echoing back to the origin node.
+ */
+export function createGroupChatSyncManager(dependencies: GroupChatSyncManagerDependencies) {
+  const {
+    groupChatService,
+    nodesService,
+    createWebSocket = (url, options) => new WebSocket(url, options),
+    initialBackoffMs = DEFAULT_INITIAL_BACKOFF_MS,
+    maxBackoffMs = DEFAULT_MAX_BACKOFF_MS,
+    handshakeTimeoutMs = DEFAULT_HANDSHAKE_TIMEOUT_MS,
+    membersRpcTimeoutMs = DEFAULT_MEMBERS_RPC_TIMEOUT_MS,
+  } = dependencies;
+
+  const inboundHubPeers = new Map<WebSocket, InboundHubPeer>();
+  const outboundNodes = new Map<string, OutboundNodeConnection>();
+  const pendingMemberRequests = new Map<string, PendingMemberRequest>();
+  let unsubscribeMessages: (() => void) | null = null;
+  let unsubscribeNodes: (() => void) | null = null;
+  let started = false;
+
+  const settlePendingRequestsForSocket = (
+    ws: WebSocket | null,
+    reason: GroupMemberNodeFailureReason,
+    error: string,
+  ): void => {
+    if (!ws) return;
+    for (const [requestId, pending] of [...pendingMemberRequests.entries()]) {
+      if (pending.ws !== ws) continue;
+      clearTimeout(pending.timer);
+      pendingMemberRequests.delete(requestId);
+      pending.settle({
+        nodeId: pending.nodeId,
+        nodeName: pending.nodeName,
+        reachable: false,
+        reason,
+        error,
+        members: [],
+        unassignedTasks: [],
+      });
+    }
+  };
+
+  const handleMembersRequestFrame = (ws: WebSocket, frame: Record<string, unknown>): void => {
+    const requestId = typeof frame.requestId === 'string' ? frame.requestId.trim() : '';
+    if (!requestId) return;
+    const includeDone = frame.includeDone === true;
+
+    void groupChatService
+      .listLocalMembers({ includeDone })
+      .then((local) => {
+        sendJson(ws, {
+          type: 'members_response',
+          requestId,
+          ok: true,
+          nodeId: local.nodeId,
+          nodeName: local.nodeName,
+          members: local.members,
+          unassignedTasks: local.unassignedTasks,
+        });
+      })
+      .catch((error: unknown) => {
+        sendJson(ws, {
+          type: 'members_response',
+          requestId,
+          ok: false,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      });
+  };
+
+  const handleMembersResponseFrame = (ws: WebSocket, frame: Record<string, unknown>): void => {
+    const requestId = typeof frame.requestId === 'string' ? frame.requestId.trim() : '';
+    if (!requestId) return;
+    const pending = pendingMemberRequests.get(requestId);
+    if (!pending || pending.ws !== ws) return;
+
+    clearTimeout(pending.timer);
+    pendingMemberRequests.delete(requestId);
+
+    if (frame.ok !== true) {
+      const errorMessage = typeof frame.error === 'string' && frame.error.trim()
+        ? frame.error.trim()
+        : 'Remote node failed to query local members';
+      pending.settle({
+        nodeId: pending.nodeId,
+        nodeName: pending.nodeName,
+        reachable: false,
+        reason: 'error',
+        error: errorMessage,
+        members: [],
+        unassignedTasks: [],
+      });
+      return;
+    }
+
+    const remoteNodeName = typeof frame.nodeName === 'string' && frame.nodeName.trim()
+      ? frame.nodeName.trim()
+      : pending.nodeName;
+    const rawMembers = Array.isArray(frame.members) ? frame.members : [];
+    const rawUnassigned = Array.isArray(frame.unassignedTasks) ? frame.unassignedTasks : [];
+    const members = rawMembers
+      .map(parseRemoteMemberRecord)
+      .filter((item): item is GroupMemberRecord => item !== null);
+    const unassignedTasks = rawUnassigned
+      .map(parseRemoteUnassignedTask)
+      .filter((item): item is GroupUnassignedTaskRecord => item !== null);
+
+    pending.settle({
+      nodeId: pending.nodeId,
+      nodeName: pending.nodeName || remoteNodeName,
+      reachable: true,
+      members,
+      unassignedTasks,
+    });
+  };
+
+  const requestMembersOverSocket = (options: {
+    ws: WebSocket;
+    nodeId: string;
+    nodeName: string;
+    includeDone: boolean;
+    timeoutMs: number;
+  }): Promise<RemoteNodeMembersQueryOutcome> =>
+    new Promise((resolve) => {
+      const requestId = crypto.randomUUID();
+      const timer = setTimeout(() => {
+        const pending = pendingMemberRequests.get(requestId);
+        if (!pending) return;
+        pendingMemberRequests.delete(requestId);
+        pending.settle({
+          nodeId: options.nodeId,
+          nodeName: options.nodeName,
+          reachable: false,
+          reason: 'timeout',
+          error: `Timed out waiting for members_response (${options.timeoutMs}ms)`,
+          members: [],
+          unassignedTasks: [],
+        });
+      }, options.timeoutMs);
+      timer.unref?.();
+
+      pendingMemberRequests.set(requestId, {
+        ws: options.ws,
+        nodeId: options.nodeId,
+        nodeName: options.nodeName,
+        timer,
+        settle: resolve,
+      });
+
+      const sent = sendJson(options.ws, {
+        type: 'members_request',
+        requestId,
+        includeDone: options.includeDone,
+        scope: 'local',
+      });
+      if (!sent) {
+        clearTimeout(timer);
+        pendingMemberRequests.delete(requestId);
+        resolve({
+          nodeId: options.nodeId,
+          nodeName: options.nodeName,
+          reachable: false,
+          reason: 'disconnected',
+          error: 'WebSocket connection is not open',
+          members: [],
+          unassignedTasks: [],
+        });
+      }
+    });
+
+  const resolveChannelForSync = (channelId: string): GroupChannelRecord | undefined => {
+    if (!channelId || channelId === MAIN_GROUP_CHANNEL_ID) return undefined;
+    const found = groupChatService.repository.getChannelById(channelId);
+    return found && (found.kind === 'dm' || isProjectGroupChannelId(found.id)) ? found : undefined;
+  };
+
+  const replayLocalBacklogToHub = (ws: WebSocket, sinceId: number, lastSeenUid?: string | null): number => {
+    let cursorId = Math.max(0, Math.floor(sinceId));
+    if (lastSeenUid?.trim()) {
+      const matched = groupChatService.repository.getMessageByUid(lastSeenUid.trim());
+      if (matched) {
+        cursorId = matched.id;
+      }
+    }
+
+    const localNodeId = groupChatService.getNodeId();
+    let replayedCount = 0;
+
+    while (ws.readyState === WS_OPEN_STATE) {
+      const batch = groupChatService.repository.listLocalMessagesSince(cursorId, {
+        localNodeId,
+        limit: REPLAY_BATCH_SIZE,
+      });
+      if (batch.messages.length === 0) break;
+
+      for (const message of batch.messages) {
+        const channel = resolveChannelForSync(message.channelId);
+        const attachmentBlobs = readAttachmentBlobsForSync(message.attachments, groupChatService.getAssetsDir());
+        const sent = sendJson(ws, {
+          type: 'message',
+          remoteId: message.id,
+          message,
+          ...(channel ? { channel } : {}),
+          ...(attachmentBlobs.length > 0 ? { attachmentBlobs } : {}),
+        });
+        if (!sent) return replayedCount;
+        cursorId = message.id;
+        replayedCount += 1;
+      }
+
+      if (!batch.hasMore) break;
+    }
+
+    return replayedCount;
+  };
+
+  /** Handles an inbound `/ws/group-sync` connection from a paired Hub server (Node side). */
+  const handleSyncConnection = (ws: WebSocket): void => {
+    const peer: InboundHubPeer = {
+      ws,
+      greeted: false,
+      capabilities: new Set<string>(),
+      connectedAt: Date.now(),
+    };
+    inboundHubPeers.set(ws, peer);
+
+    const handleMessage = (raw: unknown) => {
+      const frame = parseRawWsJson(raw);
+      if (!frame || typeof frame.type !== 'string') return;
+
+      if (frame.type === 'hello') {
+        const sinceId = typeof frame.sinceId === 'number' && Number.isFinite(frame.sinceId)
+          ? Math.max(0, Math.floor(frame.sinceId))
+          : 0;
+        const lastSeenUid = typeof frame.lastSeenUid === 'string' && frame.lastSeenUid.trim()
+          ? frame.lastSeenUid.trim()
+          : null;
+        if (typeof frame.hubNodeId === 'string' && frame.hubNodeId.trim()) {
+          peer.hubNodeId = frame.hubNodeId.trim();
+        }
+        if (typeof frame.hubNodeName === 'string' && frame.hubNodeName.trim()) {
+          peer.hubNodeName = frame.hubNodeName.trim();
+        }
+        if (typeof frame.assignedNodeId === 'string' && frame.assignedNodeId.trim()) {
+          groupChatService.setAssignedNodeIdOnHub(frame.assignedNodeId.trim());
+        }
+        peer.capabilities = parseCapabilities(frame.capabilities);
+
+        const replayedCount = replayLocalBacklogToHub(ws, sinceId, lastSeenUid);
+        peer.greeted = true;
+        sendJson(ws, {
+          type: 'hello_ack',
+          nodeName: groupChatService.getNodeName(),
+          latestId: groupChatService.repository.getLatestMessageId(),
+          replayedCount,
+          capabilities: [GROUP_SYNC_CAPABILITY_MEMBERS_RPC],
+        });
+        return;
+      }
+
+      if (frame.type === 'downstream_message') {
+        const message = parseSyncMessagePayload(frame.message);
+        if (!message) return;
+        const channel = parseSyncChannelPayload(frame.channel);
+        const targetNodeId = typeof frame.targetNodeId === 'string' && frame.targetNodeId.trim()
+          ? frame.targetNodeId.trim()
+          : undefined;
+        const targetSessionId = typeof frame.targetSessionId === 'string' && frame.targetSessionId.trim()
+          ? frame.targetSessionId.trim()
+          : undefined;
+        groupChatService.ingestRemoteMessage({
+          message,
+          channel,
+          direction: 'downstream',
+          sourceNodeId: 'hub',
+          sourceNodeName: peer.hubNodeName,
+          targetNodeId,
+          targetSessionId,
+        });
+        return;
+      }
+
+      if (frame.type === 'members_request') {
+        handleMembersRequestFrame(ws, frame);
+        return;
+      }
+
+      if (frame.type === 'members_response') {
+        handleMembersResponseFrame(ws, frame);
+      }
+    };
+
+    const cleanup = () => {
+      settlePendingRequestsForSocket(ws, 'disconnected', 'Hub sync connection closed');
+      inboundHubPeers.delete(ws);
+      ws.off('message', handleMessage);
+      ws.off('close', cleanup);
+      ws.off('error', cleanup);
+    };
+
+    ws.on('message', handleMessage);
+    ws.on('close', cleanup);
+    ws.on('error', cleanup);
+  };
+
+  const closeOutboundConnection = (entry: OutboundNodeConnection): void => {
+    entry.stopped = true;
+    if (entry.reconnectTimer) {
+      clearTimeout(entry.reconnectTimer);
+      entry.reconnectTimer = null;
+    }
+    const socket = entry.ws;
+    settlePendingRequestsForSocket(socket, 'disconnected', 'Node sync stopped');
+    entry.ws = null;
+    entry.state = 'disconnected';
+    entry.handshakeComplete = false;
+    entry.capabilities.clear();
+    if (socket && (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING)) {
+      try {
+        socket.close(1000, 'Node sync stopped');
+      } catch {
+        socket.terminate();
+      }
+    }
+  };
+
+  const scheduleReconnect = (entry: OutboundNodeConnection): void => {
+    if (entry.stopped || !started) return;
+    if (entry.reconnectTimer) return;
+    const delayMs = Math.min(maxBackoffMs, initialBackoffMs * Math.pow(2, Math.min(entry.attempt, 6)));
+    entry.attempt += 1;
+    entry.state = 'reconnecting';
+    entry.reconnectTimer = setTimeout(() => {
+      entry.reconnectTimer = null;
+      if (!entry.stopped && started) {
+        connectOutboundNode(entry);
+      }
+    }, delayMs);
+    entry.reconnectTimer.unref?.();
+  };
+
+  const connectOutboundNode = (entry: OutboundNodeConnection): void => {
+    if (entry.stopped || !started) return;
+    if (entry.reconnectTimer) {
+      clearTimeout(entry.reconnectTimer);
+      entry.reconnectTimer = null;
+    }
+
+    let wsUrl: string;
+    try {
+      wsUrl = buildRemoteGroupSyncWsUrl(entry.node.url);
+    } catch (error) {
+      entry.lastError = error instanceof Error ? error.message : 'Invalid remote node URL';
+      entry.state = 'disconnected';
+      return;
+    }
+
+    entry.state = 'connecting';
+    entry.handshakeComplete = false;
+    entry.capabilities.clear();
+    const ws = createWebSocket(wsUrl, {
+      headers: {
+        'X-Node-Token': entry.node.token,
+      },
+      rejectUnauthorized: !entry.node.insecureTls,
+      handshakeTimeout: handshakeTimeoutMs,
+    });
+    entry.ws = ws;
+
+    ws.on('open', () => {
+      if (entry.ws !== ws || entry.stopped) {
+        ws.close();
+        return;
+      }
+      entry.attempt = 0;
+      entry.lastError = null;
+      entry.state = 'connected';
+      entry.handshakeComplete = false;
+      entry.capabilities.clear();
+      const cursor = groupChatService.repository.getCursor(buildNodeSyncCursorId(entry.node.id));
+      sendJson(ws, {
+        type: 'hello',
+        hubNodeId: groupChatService.getNodeId(),
+        hubNodeName: groupChatService.getNodeName(),
+        assignedNodeId: entry.node.id,
+        sinceId: cursor.lastMessageId,
+        capabilities: [GROUP_SYNC_CAPABILITY_MEMBERS_RPC],
+        ...(entry.lastSeenUid ? { lastSeenUid: entry.lastSeenUid } : {}),
+      });
+    });
+
+    ws.on('message', (raw) => {
+      if (entry.ws !== ws || entry.stopped) return;
+      const frame = parseRawWsJson(raw);
+      if (!frame || typeof frame.type !== 'string') return;
+
+      if (frame.type === 'message') {
+        const message = parseSyncMessagePayload(frame.message);
+        if (!message) return;
+
+        const remoteId = typeof frame.remoteId === 'number' && Number.isFinite(frame.remoteId)
+          ? Math.max(0, Math.floor(frame.remoteId))
+          : message.id;
+        const displayName = deriveNodeDisplayName(
+          entry.node.name,
+          entry.node.url,
+          entry.node.remoteHostname,
+        );
+
+        const channel = parseSyncChannelPayload(frame.channel);
+        const attachmentBlobs = parseSyncAttachmentBlobs(frame.attachmentBlobs);
+        groupChatService.ingestRemoteMessage({
+          message,
+          channel,
+          ...(attachmentBlobs.length > 0 ? { attachmentBlobs } : {}),
+          direction: 'upstream',
+          sourceNodeId: entry.node.id,
+          sourceNodeName: message.nodeName || displayName,
+        });
+
+        if (remoteId > 0) {
+          groupChatService.repository.setCursor(buildNodeSyncCursorId(entry.node.id), remoteId);
+        }
+        entry.lastSeenUid = message.msgUid;
+        sendJson(ws, {
+          type: 'ack',
+          remoteId,
+          msgUid: message.msgUid,
+        });
+        return;
+      }
+
+      if (frame.type === 'hello_ack') {
+        entry.attempt = 0;
+        entry.lastError = null;
+        entry.handshakeComplete = true;
+        entry.capabilities = parseCapabilities(frame.capabilities);
+        return;
+      }
+
+      if (frame.type === 'members_request') {
+        handleMembersRequestFrame(ws, frame);
+        return;
+      }
+
+      if (frame.type === 'members_response') {
+        handleMembersResponseFrame(ws, frame);
+      }
+    });
+
+    ws.on('error', (error) => {
+      if (entry.ws !== ws) return;
+      const message = error instanceof Error ? error.message : String(error);
+      entry.lastError = message;
+      settlePendingRequestsForSocket(ws, 'disconnected', message);
+    });
+
+    ws.on('close', () => {
+      if (entry.ws !== ws) return;
+      settlePendingRequestsForSocket(ws, 'disconnected', entry.lastError || 'Node sync connection closed');
+      entry.ws = null;
+      entry.handshakeComplete = false;
+      entry.capabilities.clear();
+      if (!entry.stopped && started) {
+        scheduleReconnect(entry);
+      } else {
+        entry.state = 'disconnected';
+      }
+    });
+  };
+
+  /** Reconciles outbound Hub sync connections against the current list of configured remote nodes. */
+  const reconcileNodes = (nodes: StoredRemoteNode[]): void => {
+    const desiredById = new Map<string, StoredRemoteNode>();
+    for (const node of nodes) {
+      if (!node.id || !node.url || !node.token) continue;
+      desiredById.set(node.id, { ...node });
+    }
+
+    for (const [nodeId, entry] of [...outboundNodes.entries()]) {
+      const nextNode = desiredById.get(nodeId);
+      if (!nextNode) {
+        closeOutboundConnection(entry);
+        outboundNodes.delete(nodeId);
+        continue;
+      }
+      if (nodeConnectionConfigChanged(entry.node, nextNode)) {
+        closeOutboundConnection(entry);
+        outboundNodes.delete(nodeId);
+      } else {
+        entry.node = nextNode;
+      }
+    }
+
+    if (!started) return;
+
+    for (const [nodeId, node] of desiredById.entries()) {
+      if (outboundNodes.has(nodeId)) continue;
+      const entry: OutboundNodeConnection = {
+        node,
+        ws: null,
+        state: 'disconnected',
+        handshakeComplete: false,
+        capabilities: new Set<string>(),
+        attempt: 0,
+        reconnectTimer: null,
+        lastSeenUid: null,
+        lastError: null,
+        stopped: false,
+      };
+      outboundNodes.set(nodeId, entry);
+      connectOutboundNode(entry);
+    }
+  };
+
+  const ensureMessageSubscription = (): void => {
+    if (unsubscribeMessages) return;
+    unsubscribeMessages = groupChatService.onMessageCreated((message, meta) => {
+      const syncChannel = meta.channel && (meta.channel.kind === 'dm' || isProjectGroupChannelId(meta.channel.id))
+        ? meta.channel
+        : resolveChannelForSync(message.channelId);
+
+      // 1. Node -> Hub real-time upstream: ONLY local-origin messages are ever sent upstream.
+      if (meta.origin === 'local') {
+        const attachmentBlobs = inboundHubPeers.size > 0
+          ? readAttachmentBlobsForSync(message.attachments, groupChatService.getAssetsDir())
+          : [];
+        for (const [ws, peer] of [...inboundHubPeers.entries()]) {
+          if (!peer.greeted) continue;
+          if (
+            !sendJson(ws, {
+              type: 'message',
+              remoteId: message.id,
+              message,
+              ...(syncChannel ? { channel: syncChannel } : {}),
+              ...(attachmentBlobs.length > 0 ? { attachmentBlobs } : {}),
+            })
+          ) {
+            inboundHubPeers.delete(ws);
+          }
+        }
+      }
+
+      // 2. Hub -> remote Nodes downstream: forward local and other-node upstream messages,
+      // strictly excluding the originating node and never echoing downstream messages.
+      if (meta.origin === 'local' || meta.origin === 'upstream') {
+        for (const [nodeId, entry] of outboundNodes.entries()) {
+          if (meta.origin === 'upstream' && meta.sourceNodeId === nodeId) {
+            continue;
+          }
+          if (entry.state === 'connected') {
+            const matchedRemoteParticipants = syncChannel
+              ? syncChannel.participants.filter((participant) => participant.nodeId === nodeId)
+              : [];
+            const isTargetNode = matchedRemoteParticipants.length > 0;
+            const targetSessionIds = matchedRemoteParticipants
+              .map((participant) => participant.sessionId?.trim())
+              .filter((sid): sid is string => Boolean(sid));
+            const targetSessionId = targetSessionIds.length === 1 ? targetSessionIds[0] : undefined;
+            sendJson(entry.ws, {
+              type: 'downstream_message',
+              message,
+              ...(syncChannel ? { channel: syncChannel } : {}),
+              ...(isTargetNode ? { targetNodeId: nodeId } : {}),
+              ...(targetSessionId ? { targetSessionId } : {}),
+            });
+          }
+        }
+      }
+    });
+  };
+
+  const start = (): void => {
+    started = true;
+    ensureMessageSubscription();
+    if (nodesService) {
+      reconcileNodes(nodesService.listStoredRemoteNodes());
+      if (!unsubscribeNodes) {
+        unsubscribeNodes = nodesService.onNodesChanged((nextNodes) => {
+          reconcileNodes(nextNodes);
+        });
+      }
+    }
+  };
+
+  const stop = (): void => {
+    started = false;
+    unsubscribeNodes?.();
+    unsubscribeNodes = null;
+    unsubscribeMessages?.();
+    unsubscribeMessages = null;
+
+    for (const entry of [...outboundNodes.values()]) {
+      closeOutboundConnection(entry);
+    }
+    outboundNodes.clear();
+
+    for (const [ws] of [...inboundHubPeers.entries()]) {
+      settlePendingRequestsForSocket(ws, 'disconnected', 'Server shutting down');
+      try {
+        ws.close(1001, 'Server shutting down');
+      } catch {
+        ws.terminate();
+      }
+    }
+    inboundHubPeers.clear();
+  };
+
+  /**
+   * Queries live local member lists from all connected remote peers over `/ws/group-sync`
+   * concurrently with a hard per-call timeout (default 1500ms, capped at 2000ms).
+   */
+  const queryRemoteMembers = async (options?: {
+    includeDone?: boolean;
+    timeoutMs?: number;
+  }): Promise<RemoteNodeMembersQueryOutcome[]> => {
+    const includeDone = Boolean(options?.includeDone);
+    const requestedTimeout = typeof options?.timeoutMs === 'number' && Number.isFinite(options.timeoutMs)
+      ? Math.floor(options.timeoutMs)
+      : membersRpcTimeoutMs;
+    const effectiveTimeoutMs = Math.min(MAX_MEMBERS_RPC_TIMEOUT_MS, Math.max(50, requestedTimeout));
+
+    const tasks: Array<Promise<RemoteNodeMembersQueryOutcome>> = [];
+    const queriedNodeIds = new Set<string>();
+
+    // 1. Hub -> remote Nodes over outbound `/ws/group-sync` connections.
+    for (const entry of outboundNodes.values()) {
+      queriedNodeIds.add(entry.node.id);
+      const displayName = deriveNodeDisplayName(
+        entry.node.name,
+        entry.node.url,
+        entry.node.remoteHostname,
+      );
+
+      if (
+        entry.state !== 'connected'
+        || !entry.ws
+        || entry.ws.readyState !== WS_OPEN_STATE
+        || !entry.handshakeComplete
+      ) {
+        tasks.push(
+          Promise.resolve({
+            nodeId: entry.node.id,
+            nodeName: displayName,
+            reachable: false,
+            reason: 'disconnected',
+            error: entry.lastError || 'Remote node sync channel is not connected',
+            members: [],
+            unassignedTasks: [],
+          }),
+        );
+        continue;
+      }
+
+      if (!entry.capabilities.has(GROUP_SYNC_CAPABILITY_MEMBERS_RPC)) {
+        tasks.push(
+          Promise.resolve({
+            nodeId: entry.node.id,
+            nodeName: displayName,
+            reachable: false,
+            reason: 'unsupported_version',
+            error: 'Remote node does not support real-time members_rpc',
+            members: [],
+            unassignedTasks: [],
+          }),
+        );
+        continue;
+      }
+
+      tasks.push(
+        requestMembersOverSocket({
+          ws: entry.ws,
+          nodeId: entry.node.id,
+          nodeName: displayName,
+          includeDone,
+          timeoutMs: effectiveTimeoutMs,
+        }),
+      );
+    }
+
+    // 2. Node -> Hub over inbound `/ws/group-sync` connections (deduplicated per hubNodeId).
+    const latestInboundByHubId = new Map<string, InboundHubPeer>();
+    for (const peer of inboundHubPeers.values()) {
+      if (!peer.greeted || peer.ws.readyState !== WS_OPEN_STATE) continue;
+      const peerNodeId = peer.hubNodeId && peer.hubNodeId !== LOCAL_NODE_ID ? peer.hubNodeId : 'hub';
+      if (queriedNodeIds.has(peerNodeId)) continue;
+      const existing = latestInboundByHubId.get(peerNodeId);
+      if (!existing || peer.connectedAt >= existing.connectedAt) {
+        latestInboundByHubId.set(peerNodeId, peer);
+      }
+    }
+
+    for (const [peerNodeId, peer] of latestInboundByHubId.entries()) {
+      const peerNodeName = peer.hubNodeName || peerNodeId;
+      if (!peer.capabilities.has(GROUP_SYNC_CAPABILITY_MEMBERS_RPC)) {
+        tasks.push(
+          Promise.resolve({
+            nodeId: peerNodeId,
+            nodeName: peerNodeName,
+            reachable: false,
+            reason: 'unsupported_version',
+            error: 'Connected Hub does not support real-time members_rpc',
+            members: [],
+            unassignedTasks: [],
+          }),
+        );
+        continue;
+      }
+
+      tasks.push(
+        requestMembersOverSocket({
+          ws: peer.ws,
+          nodeId: peerNodeId,
+          nodeName: peerNodeName,
+          includeDone,
+          timeoutMs: effectiveTimeoutMs,
+        }),
+      );
+    }
+
+    if (tasks.length === 0) return [];
+    const settled = await Promise.allSettled(tasks);
+    return settled.map((item) => {
+      if (item.status === 'fulfilled') {
+        return item.value;
+      }
+      return {
+        nodeId: 'unknown',
+        nodeName: 'unknown',
+        reachable: false,
+        reason: 'error' as const,
+        error: item.reason instanceof Error ? item.reason.message : String(item.reason),
+        members: [],
+        unassignedTasks: [],
+      };
+    });
+  };
+
+  const getSyncStatuses = (): GroupSyncStatusSnapshot[] =>
+    [...outboundNodes.values()].map((entry) => ({
+      nodeId: entry.node.id,
+      displayName: deriveNodeDisplayName(entry.node.name, entry.node.url, entry.node.remoteHostname),
+      url: entry.node.url,
+      state: entry.state,
+      lastSyncedRemoteId: groupChatService.repository.getCursor(buildNodeSyncCursorId(entry.node.id)).lastMessageId,
+      lastError: entry.lastError,
+    }));
+
+  // Ensure inbound Node sync connections also stream live local messages even if start() wasn't called yet.
+  ensureMessageSubscription();
+
+  return {
+    start,
+    stop,
+    reconcileNodes,
+    handleSyncConnection,
+    queryRemoteMembers,
+    getSyncStatuses,
+  };
+}
+
+export type GroupChatSyncManager = ReturnType<typeof createGroupChatSyncManager>;

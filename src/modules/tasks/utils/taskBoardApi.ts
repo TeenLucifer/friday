@@ -1,0 +1,265 @@
+import { AGENT_POKEMON_POOL, FRIDAY_POKEMON, type PokemonAvatarSpec } from '@/modules/group-chat';
+import { authenticatedFetch, readApiJson } from '@/shared/api';
+import { withNodeApiPrefix } from '@/shared/nodeRouting';
+import type { WorkbenchRepoInfo, WorkbenchTask } from '@/shared/types';
+
+/** Full 5-state lifecycle status aligned with `shared/types.ts` (FRIDAY 2.0). */
+export type BoardTaskStatus = 'todo' | 'in_progress' | 'in_review' | 'done' | 'archived';
+
+/** The 4 active columns displayed on the drag-and-drop Kanban board. */
+export type ActiveBoardStatus = 'todo' | 'in_progress' | 'in_review' | 'done';
+
+/** Member role inside a project (`workbench_project_members.member_role`). */
+export type TaskProjectMemberRole = 'pm' | 'member' | 'dev' | 'qa' | 'ops' | (string & {});
+
+/** Lightweight mirror of `AgentRecord` from `shared/types.ts` for tasks module consumption. */
+export type TaskAgentRecord = {
+  id: string;
+  nodeId: string;
+  nodeName?: string;
+  name: string;
+  role: string;
+  provider: string;
+  sessionId: string | null;
+  avatarPokemonId: number | null;
+  workspaceDir: string;
+  launchCwd: string;
+  status: 'active' | 'archived';
+  createdAt: string;
+  updatedAt: string;
+  alive?: boolean;
+  busy?: boolean;
+  ptyState?: string;
+};
+
+/** Lightweight mirror of `ProjectMemberRecord` from `shared/types.ts`. */
+export type TaskProjectMemberRecord = {
+  projectNodeId: string;
+  projectId: string;
+  agentId: string;
+  agentNodeId: string;
+  memberRole: TaskProjectMemberRole;
+  joinedAt: string;
+  unboundAt: string | null;
+  agent?: {
+    id: string;
+    nodeId: string;
+    name: string;
+    role: string;
+    provider: string;
+    sessionId: string | null;
+    avatarPokemonId: number | null;
+    workspaceDir: string;
+    launchCwd: string;
+    status: 'active' | 'archived';
+    alive?: boolean;
+    busy?: boolean;
+  };
+};
+
+/** Mode accepted by `POST /api/tasks/:taskId/close`. */
+export type TaskCloseMode = 'summarize_and_archive' | 'archive_only';
+
+/** Response returned by `POST /api/tasks/:taskId/close`. */
+export type CloseTaskResult = {
+  task: ExtendedWorkbenchTask;
+  mode: TaskCloseMode;
+  unboundMembers: TaskProjectMemberRecord[];
+  notifyMembers: TaskProjectMemberRecord[];
+};
+
+/** `WorkbenchTask` enriched with FRIDAY 2.0 5-state status, assignee, and bound project members. */
+export type ExtendedWorkbenchTask = Omit<WorkbenchTask, 'status'> & {
+  status: BoardTaskStatus;
+  assigneeAgentId?: string | null;
+  members?: TaskProjectMemberRecord[];
+};
+
+export type BoardColumnConfig = {
+  status: ActiveBoardStatus;
+  title: string;
+  dotClass: string;
+  accentBorderClass: string;
+};
+
+export const BOARD_COLUMNS: readonly BoardColumnConfig[] = [
+  {
+    status: 'todo',
+    title: '待办',
+    dotClass: 'bg-slate-400 dark:bg-zinc-400',
+    accentBorderClass: 'border-slate-400/50',
+  },
+  {
+    status: 'in_progress',
+    title: '进行中',
+    dotClass: 'bg-primary',
+    accentBorderClass: 'border-primary/60',
+  },
+  {
+    status: 'in_review',
+    title: '待验收',
+    dotClass: 'bg-amber-500',
+    accentBorderClass: 'border-amber-500/60',
+  },
+  {
+    status: 'done',
+    title: '已完成',
+    dotClass: 'bg-emerald-500',
+    accentBorderClass: 'border-emerald-500/60',
+  },
+];
+
+export const MEMBER_ROLE_OPTIONS: ReadonlyArray<{ value: TaskProjectMemberRole; label: string }> = [
+  { value: 'member', label: '成员' },
+  { value: 'pm', label: 'PM' },
+  { value: 'dev', label: '开发' },
+  { value: 'qa', label: '测试' },
+  { value: 'ops', label: '运维' },
+];
+
+export function normalizeBoardTaskStatus(status: unknown): BoardTaskStatus {
+  if (status === 'todo') return 'todo';
+  if (status === 'in_progress') return 'in_progress';
+  if (status === 'in_review') return 'in_review';
+  if (status === 'done') return 'done';
+  if (status === 'archived') return 'archived';
+  return 'in_progress';
+}
+
+export function isActiveBoardStatus(status: unknown): status is ActiveBoardStatus {
+  return status === 'todo' || status === 'in_progress' || status === 'in_review' || status === 'done';
+}
+
+export function asExtendedTask(task: WorkbenchTask): ExtendedWorkbenchTask {
+  const extended = task as unknown as ExtendedWorkbenchTask;
+  const safeStatus = normalizeBoardTaskStatus(extended.status);
+  return extended.status === safeStatus ? extended : { ...extended, status: safeStatus };
+}
+
+export function getMemberRoleLabel(role: string): string {
+  const normalized = role.trim().toLowerCase();
+  if (normalized === 'pm') return 'PM';
+  if (normalized === 'member') return '成员';
+  if (normalized === 'dev') return '开发';
+  if (normalized === 'qa') return '测试';
+  if (normalized === 'ops') return '运维';
+  return role || '成员';
+}
+
+let cachedPokemonById: Map<number, PokemonAvatarSpec> | null = null;
+
+function getPokemonByIdMap(): Map<number, PokemonAvatarSpec> {
+  if (!cachedPokemonById) {
+    const map = new Map<number, PokemonAvatarSpec>();
+    if (FRIDAY_POKEMON?.id != null) {
+      map.set(FRIDAY_POKEMON.id, FRIDAY_POKEMON);
+    }
+    if (Array.isArray(AGENT_POKEMON_POOL)) {
+      for (const spec of AGENT_POKEMON_POOL) {
+        map.set(spec.id, spec);
+      }
+    }
+    cachedPokemonById = map;
+  }
+  return cachedPokemonById;
+}
+
+export function resolvePokemonSpecById(pokemonId: number | null | undefined): PokemonAvatarSpec | undefined {
+  if (typeof pokemonId !== 'number' || !Number.isFinite(pokemonId)) return undefined;
+  return getPokemonByIdMap().get(pokemonId);
+}
+
+export function isAbsoluteOrHomePath(raw: string): boolean {
+  return /^(\/|[A-Za-z]:[\\/]|~[\\/]|~$)/.test(raw.trim());
+}
+
+export function resolveRepoPath(
+  repo: string,
+  availableRepos: WorkbenchRepoInfo[],
+  workbenchRoot: string,
+): string {
+  const trimmed = repo.trim();
+  if (!trimmed) return '';
+  if (isAbsoluteOrHomePath(trimmed)) return trimmed;
+  const matched = availableRepos.find((item) => item.name.toLowerCase() === trimmed.toLowerCase());
+  if (matched?.path) return matched.path;
+  return workbenchRoot ? `${workbenchRoot.replace(/[\\/]+$/, '')}/${trimmed}` : '';
+}
+
+export function getRepoDisplayLabel(repo: string): string {
+  const normalized = repo.replace(/\\/g, '/').replace(/\/+$/, '');
+  if (!isAbsoluteOrHomePath(normalized)) return normalized;
+  return normalized.split('/').pop() || normalized;
+}
+
+export function isFridayAgent(agent: Pick<TaskAgentRecord, 'id' | 'name'>): boolean {
+  const idLower = agent.id.trim().toLowerCase();
+  return idLower === '_friday' || idLower === 'friday' || agent.name.includes('星期五');
+}
+
+/** Fetches active workbench agents across nodes via `GET /api/agents?scope=all`. */
+export async function fetchAllAgents(scope: 'all' | 'local' = 'all'): Promise<TaskAgentRecord[]> {
+  const response = await authenticatedFetch(`/api/agents?scope=${encodeURIComponent(scope)}`);
+  const data = await readApiJson<{ agents?: TaskAgentRecord[] }>(response);
+  return Array.isArray(data.agents) ? data.agents : [];
+}
+
+/** Fetches active bound members of a project via `GET /api/tasks/:taskId/members`. */
+export async function fetchTaskMembers(
+  taskId: string,
+  nodeId?: string,
+): Promise<TaskProjectMemberRecord[]> {
+  const response = await authenticatedFetch(
+    withNodeApiPrefix(`/api/tasks/${encodeURIComponent(taskId)}/members`, nodeId),
+  );
+  const data = await readApiJson<{ members?: TaskProjectMemberRecord[] }>(response);
+  return Array.isArray(data.members) ? data.members : [];
+}
+
+/** Binds an existing agent to a project via `POST /api/tasks/:taskId/members`. */
+export async function bindTaskMember(
+  taskId: string,
+  payload: { agentId: string; agentNodeId?: string; memberRole?: TaskProjectMemberRole },
+  nodeId?: string,
+): Promise<{ member: TaskProjectMemberRecord; task?: ExtendedWorkbenchTask }> {
+  const response = await authenticatedFetch(
+    withNodeApiPrefix(`/api/tasks/${encodeURIComponent(taskId)}/members`, nodeId),
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    },
+  );
+  return readApiJson<{ member: TaskProjectMemberRecord; task?: ExtendedWorkbenchTask }>(response);
+}
+
+/** Unbinds an agent from a project via `DELETE /api/tasks/:taskId/members/:agentId`. */
+export async function unbindTaskMember(
+  taskId: string,
+  agentId: string,
+  nodeId?: string,
+): Promise<{ removed: boolean; agentId: string; task?: ExtendedWorkbenchTask }> {
+  const response = await authenticatedFetch(
+    withNodeApiPrefix(
+      `/api/tasks/${encodeURIComponent(taskId)}/members/${encodeURIComponent(agentId)}`,
+      nodeId,
+    ),
+    { method: 'DELETE' },
+  );
+  return readApiJson<{ removed: boolean; agentId: string; task?: ExtendedWorkbenchTask }>(response);
+}
+
+/** Closes & archives a project via `POST /api/tasks/:taskId/close`. */
+export async function closeWorkbenchTask(
+  taskId: string,
+  mode: TaskCloseMode,
+  nodeId?: string,
+): Promise<CloseTaskResult> {
+  const response = await authenticatedFetch(
+    withNodeApiPrefix(`/api/tasks/${encodeURIComponent(taskId)}/close`, nodeId),
+    {
+      method: 'POST',
+      body: JSON.stringify({ mode }),
+    },
+  );
+  return readApiJson<CloseTaskResult>(response);
+}

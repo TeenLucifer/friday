@@ -1,0 +1,316 @@
+import { POKEDEX_MAX_ID, POKEDEX_MIN_ID } from '@/modules/group-chat/pokemonAvatars';
+import { LOCAL_NODE_ID, normalizeNodeId } from '@/shared/nodeRouting';
+import type { GroupChannelSummary, GroupMemberRecord } from '@/shared/types';
+
+export type AgentAvatarSourceProject = {
+  projectId?: string | null;
+  projectTitle?: string | null;
+};
+
+export type AgentAvatarSourceRecord = {
+  id: string;
+  nodeId?: string | null;
+  nodeName?: string | null;
+  name?: string | null;
+  sessionId?: string | null;
+  role?: string | null;
+  provider?: string | null;
+  status?: string | null;
+  alive?: boolean;
+  busy?: boolean;
+  workspaceDir?: string | null;
+  avatarPokemonId?: number | null;
+  projects?: AgentAvatarSourceProject[] | null;
+};
+
+export type AuthoritativeAgentMeta = {
+  id: string;
+  nodeId: string;
+  nodeName?: string | null;
+  name: string | null;
+  sessionId: string | null;
+  role: string | null;
+  provider?: string | null;
+  status?: string | null;
+  alive?: boolean;
+  busy?: boolean;
+  workspaceDir?: string | null;
+  avatarPokemonId: number | null;
+  primaryProjectId?: string | null;
+  primaryProjectTitle?: string | null;
+};
+
+export type AgentAvatarIndex = {
+  byAgentId: ReadonlyMap<string, number>;
+  bySessionId: ReadonlyMap<string, number>;
+  metaByAgentId?: ReadonlyMap<string, AuthoritativeAgentMeta>;
+  metaBySessionId?: ReadonlyMap<string, AuthoritativeAgentMeta>;
+};
+
+export const EMPTY_AGENT_AVATAR_INDEX: AgentAvatarIndex = {
+  byAgentId: new Map<string, number>(),
+  bySessionId: new Map<string, number>(),
+  metaByAgentId: new Map<string, AuthoritativeAgentMeta>(),
+  metaBySessionId: new Map<string, AuthoritativeAgentMeta>(),
+};
+
+function readValidPokemonId(value?: number | null): number | null {
+  return typeof value === 'number' && Number.isInteger(value) && value >= POKEDEX_MIN_ID && value <= POKEDEX_MAX_ID
+    ? value
+    : null;
+}
+
+/** Normalizes any node identifier (`''`, `'local'`, `'hub'`, or remote `'node-*'`) for avatar index keys. */
+export function normalizeAvatarNodeId(nodeId?: string | null): string {
+  const normalized = normalizeNodeId(nodeId);
+  return normalized === 'hub' ? LOCAL_NODE_ID : normalized;
+}
+
+function hasAnyIndexEntries(index?: AgentAvatarIndex | null): index is AgentAvatarIndex {
+  if (!index) return false;
+  return (
+    index.byAgentId.size > 0
+    || index.bySessionId.size > 0
+    || (index.metaByAgentId?.size ?? 0) > 0
+    || (index.metaBySessionId?.size ?? 0) > 0
+  );
+}
+
+/** Builds a node-scoped authoritative metadata + `avatarPokemonId` lookup from `/api/agents?scope=all` records. */
+export function buildAgentAvatarIndex(agents: readonly AgentAvatarSourceRecord[]): AgentAvatarIndex {
+  const byAgentId = new Map<string, number>();
+  const bySessionId = new Map<string, number>();
+  const metaByAgentId = new Map<string, AuthoritativeAgentMeta>();
+  const metaBySessionId = new Map<string, AuthoritativeAgentMeta>();
+
+  for (const agent of agents) {
+    const normNode = normalizeAvatarNodeId(agent.nodeId);
+    const cleanId = agent.id?.trim();
+    const cleanSessionRaw = agent.sessionId?.trim() || null;
+    const cleanSessionLower = cleanSessionRaw?.toLowerCase() || '';
+    const avatarId = readValidPokemonId(agent.avatarPokemonId);
+    const firstProject = Array.isArray(agent.projects)
+      ? agent.projects.find((project) => Boolean(project?.projectId?.trim()))
+      : undefined;
+    const isAlive = Boolean(agent.alive);
+    const isBusy = isAlive && Boolean(agent.busy);
+    const meta: AuthoritativeAgentMeta = {
+      id: cleanId || '',
+      nodeId: normNode,
+      nodeName: agent.nodeName?.trim() || null,
+      name: agent.name?.trim() || null,
+      sessionId: cleanSessionRaw,
+      role: agent.role?.trim() || null,
+      provider: agent.provider?.trim() || null,
+      status: agent.status?.trim() || null,
+      alive: isAlive,
+      busy: isBusy,
+      workspaceDir: agent.workspaceDir?.trim() || null,
+      avatarPokemonId: avatarId,
+      primaryProjectId: firstProject?.projectId?.trim() || null,
+      primaryProjectTitle: firstProject?.projectTitle?.trim() || null,
+    };
+
+    if (cleanId) {
+      metaByAgentId.set(`${normNode}:${cleanId}`, meta);
+      if (avatarId !== null) {
+        byAgentId.set(`${normNode}:${cleanId}`, avatarId);
+      }
+    }
+    if (cleanSessionLower) {
+      metaBySessionId.set(`${normNode}:${cleanSessionLower}`, meta);
+      if (avatarId !== null) {
+        bySessionId.set(`${normNode}:${cleanSessionLower}`, avatarId);
+      }
+    }
+  }
+
+  return { byAgentId, bySessionId, metaByAgentId, metaBySessionId };
+}
+
+/** Looks up full-network authoritative agent metadata (`name`, `sessionId`, `role`, `avatarPokemonId`) for a local or remote agent/session/task. */
+export function lookupAuthoritativeAgentMeta(
+  target: {
+    nodeId?: string | null;
+    agentId?: string | null;
+    taskId?: string | null;
+    sessionId?: string | null;
+  },
+  index?: AgentAvatarIndex | null,
+): AuthoritativeAgentMeta | null {
+  if (!index) return null;
+  const metaByAgentId = index.metaByAgentId;
+  const metaBySessionId = index.metaBySessionId;
+  if ((!metaByAgentId || metaByAgentId.size === 0) && (!metaBySessionId || metaBySessionId.size === 0)) {
+    return null;
+  }
+  const normNode = normalizeAvatarNodeId(target.nodeId);
+  const agentId = target.agentId?.trim();
+  if (agentId && metaByAgentId) {
+    const matched = metaByAgentId.get(`${normNode}:${agentId}`);
+    if (matched) return matched;
+  }
+  const sessionId = target.sessionId?.trim().toLowerCase();
+  if (sessionId && metaBySessionId) {
+    const matched = metaBySessionId.get(`${normNode}:${sessionId}`);
+    if (matched) return matched;
+  }
+  // When an explicit `agentId` was given (e.g. a project member without a session), never fall back to `taskId`
+  // so sibling agents sharing the same project `taskId` cannot steal each other's metadata.
+  if (!agentId && metaByAgentId) {
+    const taskId = target.taskId?.trim();
+    if (taskId) {
+      const matched = metaByAgentId.get(`${normNode}:${taskId}`);
+      if (matched) return matched;
+    }
+  }
+  return null;
+}
+
+/** Looks up the authoritative 1..1025 Pokémon avatar ID for a local or remote agent/session/task. */
+export function lookupAuthoritativeAvatarPokemonId(
+  target: {
+    nodeId?: string | null;
+    agentId?: string | null;
+    taskId?: string | null;
+    sessionId?: string | null;
+  },
+  index?: AgentAvatarIndex | null,
+): number | null {
+  if (!hasAnyIndexEntries(index)) {
+    return null;
+  }
+  const normNode = normalizeAvatarNodeId(target.nodeId);
+  const agentId = target.agentId?.trim();
+  if (agentId) {
+    const matched = index.byAgentId.get(`${normNode}:${agentId}`);
+    if (matched !== undefined) return matched;
+  }
+  const sessionId = target.sessionId?.trim().toLowerCase();
+  if (sessionId) {
+    const matched = index.bySessionId.get(`${normNode}:${sessionId}`);
+    if (matched !== undefined) return matched;
+  }
+  if (!agentId) {
+    const taskId = target.taskId?.trim();
+    if (taskId) {
+      const matched = index.byAgentId.get(`${normNode}:${taskId}`);
+      if (matched !== undefined) return matched;
+    }
+  }
+  return null;
+}
+
+type ParticipantWithAvatarFields = GroupChannelSummary['participants'][number] & {
+  agentId?: string | null;
+  avatarPokemonId?: number | null;
+};
+
+/** Hydrates channel participant records with authoritative full-network agent metadata & avatars (covering remote nodes). */
+export function hydrateChannelWithAgentAvatarIndex(
+  channel: GroupChannelSummary,
+  index?: AgentAvatarIndex | null,
+): GroupChannelSummary {
+  if (!hasAnyIndexEntries(index)) {
+    return channel;
+  }
+  let changed = false;
+  const participants = channel.participants.map((participant) => {
+    if (participant.kind === 'user') return participant;
+    const participantWithMeta = participant as ParticipantWithAvatarFields;
+    const lookupTarget = {
+      nodeId: participant.nodeId,
+      agentId: participantWithMeta.agentId,
+      taskId: participant.taskId,
+      sessionId: participant.sessionId,
+    };
+    const meta = lookupAuthoritativeAgentMeta(lookupTarget, index);
+    const authoritativeAvatar = lookupAuthoritativeAvatarPokemonId(lookupTarget, index);
+
+    const isOwner = participant.kind === 'owner' || participant.taskId === '_friday';
+    const nextAvatar = authoritativeAvatar !== null ? authoritativeAvatar : participantWithMeta.avatarPokemonId;
+    const nextSessionId = !participant.sessionId?.trim() && meta?.sessionId
+      ? meta.sessionId
+      : participant.sessionId;
+    const nextLabel = !isOwner && meta?.name
+      ? meta.name
+      : participant.label;
+    const rawAgentId = participantWithMeta.agentId?.trim() || '';
+    const nextSessionLabel =
+      !isOwner && meta?.name && (!participant.sessionLabel?.trim() || (rawAgentId && participant.sessionLabel.trim() === rawAgentId))
+        ? meta.name
+        : participant.sessionLabel;
+
+    if (
+      nextAvatar === participantWithMeta.avatarPokemonId
+      && nextSessionId === participant.sessionId
+      && nextLabel === participant.label
+      && nextSessionLabel === participant.sessionLabel
+    ) {
+      return participant;
+    }
+
+    changed = true;
+    return {
+      ...participant,
+      ...(nextAvatar !== undefined ? { avatarPokemonId: nextAvatar } : {}),
+      ...(nextSessionId !== undefined ? { sessionId: nextSessionId } : {}),
+      ...(nextLabel !== undefined ? { label: nextLabel } : {}),
+      ...(nextSessionLabel !== undefined ? { sessionLabel: nextSessionLabel } : {}),
+    };
+  });
+  return changed ? { ...channel, participants } : channel;
+}
+
+/** Hydrates live member records with authoritative full-network agent metadata, display names, and avatars. */
+export function hydrateMembersWithAgentAvatarIndex(
+  members: GroupMemberRecord[],
+  index?: AgentAvatarIndex | null,
+): GroupMemberRecord[] {
+  if (!hasAnyIndexEntries(index) || members.length === 0) {
+    return members;
+  }
+  let changed = false;
+  const next = members.map((member) => {
+    const memberWithMeta = member as GroupMemberRecord & {
+      agentId?: string | null;
+      agentRole?: string | null;
+      avatarPokemonId?: number | null;
+    };
+    const lookupTarget = {
+      nodeId: member.nodeId,
+      agentId: memberWithMeta.agentId,
+      taskId: member.taskId,
+      sessionId: member.sessionId,
+    };
+    const meta = lookupAuthoritativeAgentMeta(lookupTarget, index);
+    const authoritative = lookupAuthoritativeAvatarPokemonId(lookupTarget, index);
+    const isOwner = member.role === 'owner' || member.taskId === '_friday';
+
+    const existingAvatar = memberWithMeta.avatarPokemonId;
+    const nextAvatar = authoritative !== null ? authoritative : existingAvatar;
+    const nextSessionLabel = !isOwner && meta?.name
+      ? meta.name
+      : member.sessionLabel;
+    const nextAgentId = meta?.id || memberWithMeta.agentId;
+    const nextAgentRole = meta?.role || memberWithMeta.agentRole;
+
+    if (
+      nextAvatar === existingAvatar
+      && nextSessionLabel === member.sessionLabel
+      && nextAgentId === memberWithMeta.agentId
+      && nextAgentRole === memberWithMeta.agentRole
+    ) {
+      return member;
+    }
+    changed = true;
+    return {
+      ...member,
+      ...(nextAvatar !== undefined ? { avatarPokemonId: nextAvatar } : {}),
+      ...(nextSessionLabel !== undefined ? { sessionLabel: nextSessionLabel } : {}),
+      ...(nextAgentId !== undefined ? { agentId: nextAgentId } : {}),
+      ...(nextAgentRole !== undefined ? { agentRole: nextAgentRole } : {}),
+    } as GroupMemberRecord;
+  });
+  return changed ? next : members;
+}

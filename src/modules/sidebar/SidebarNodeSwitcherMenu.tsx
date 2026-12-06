@@ -1,0 +1,192 @@
+import { useEffect, useRef, useState } from 'react';
+import { Check, ChevronDown, Server } from 'lucide-react';
+
+import { NodeManagerModal, useNodes } from '@/modules/nodes';
+import type { WorkbenchNodeInfo } from '@/shared/types';
+import { PixelPokeBallIcon } from '@/shared/ui';
+
+export function formatUltraCompactNodeLabel(node: WorkbenchNodeInfo): string {
+  const raw = (node.displayName || '').trim();
+  if (node.isLocal) {
+    if (!raw || raw === '本机') return '本机';
+    if (/mac|mbp|mba/i.test(raw)) return 'Mac';
+    return raw.length > 6 ? '本机' : raw;
+  }
+  if (!raw) return node.id.slice(0, 6);
+  if (/^desktop-/i.test(raw) || /win/i.test(raw)) return 'Win';
+  return raw.length > 8 ? `${raw.slice(0, 7)}…` : raw;
+}
+
+function formatNodeTooltip(node: WorkbenchNodeInfo): string {
+  if (node.isLocal) {
+    return `${node.displayName}（本机）`;
+  }
+  const hostSuffix =
+    node.name && node.remoteHostname && node.remoteHostname !== node.name
+      ? ` · ${node.remoteHostname}`
+      : '';
+  return `${node.displayName}${hostSuffix} (${node.status === 'online' ? '在线' : '离线'})`;
+}
+
+type SidebarNodeSwitcherMenuProps = {
+  /** `rail` renders an ultra-compact single-glyph trigger inside the 44px Activity Rail with upper-right popover. */
+  variant?: 'default' | 'rail';
+};
+
+/** Compact machine switcher dropdown capsule mounted inside the 44px Activity Rail or mobile drawer header. */
+export default function SidebarNodeSwitcherMenu({ variant = 'default' }: SidebarNodeSwitcherMenuProps) {
+  const { nodes, activeNodeId, activeNode, setActiveNodeId } = useNodes();
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [nodeModalOpen, setNodeModalOpen] = useState(false);
+  const containerRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!menuOpen) return undefined;
+    const handlePointerDown = (event: MouseEvent) => {
+      if (containerRef.current && !containerRef.current.contains(event.target as Node)) {
+        setMenuOpen(false);
+      }
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setMenuOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handlePointerDown);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handlePointerDown);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [menuOpen]);
+
+  const activeCompactLabel = formatUltraCompactNodeLabel(activeNode);
+  const isRail = variant === 'rail';
+
+  return (
+    <div ref={containerRef} data-testid="node-switcher" className="relative shrink-0">
+      {isRail ? (
+        <button
+          type="button"
+          data-testid="node-switcher-trigger"
+          aria-haspopup="menu"
+          aria-expanded={menuOpen}
+          aria-label={`切换机器：${activeCompactLabel}`}
+          title={formatNodeTooltip(activeNode)}
+          onClick={() => setMenuOpen((prev) => !prev)}
+          className={`relative flex h-8 w-8 items-center justify-center rounded-md border transition-colors ${
+            menuOpen
+              ? 'border-primary/50 bg-primary/15 text-foreground'
+              : 'border-border/60 bg-card/70 text-muted-foreground hover:border-border hover:bg-accent/70 hover:text-foreground'
+          }`}
+        >
+          <PixelPokeBallIcon className="h-[18px] w-[18px] shrink-0" />
+          <span
+            aria-hidden="true"
+            className={`absolute bottom-1 right-1 h-1.5 w-1.5 rounded-[1px] ${
+              activeNode.status === 'online' ? 'bg-[#16A34A] dark:bg-[#34D399]' : 'bg-muted-foreground/45'
+            }`}
+          />
+        </button>
+      ) : (
+        <button
+          type="button"
+          data-testid="node-switcher-trigger"
+          aria-haspopup="menu"
+          aria-expanded={menuOpen}
+          aria-label={`切换机器：${activeCompactLabel}`}
+          title={formatNodeTooltip(activeNode)}
+          onClick={() => setMenuOpen((prev) => !prev)}
+          className={`inline-flex h-6 items-center gap-1.5 rounded-md border px-2 text-[11px] font-medium transition-colors ${
+            menuOpen
+              ? 'border-primary/50 bg-primary/15 text-foreground'
+              : 'border-border/70 bg-card/80 text-muted-foreground hover:border-border hover:bg-accent/70 hover:text-foreground'
+          }`}
+        >
+          <PixelPokeBallIcon className="h-3.5 w-3.5 shrink-0" />
+          <span
+            className={`h-1.5 w-1.5 shrink-0 rounded-[1px] ${
+              activeNode.status === 'online' ? 'bg-[#16A34A] dark:bg-[#34D399]' : 'bg-muted-foreground/45'
+            }`}
+          />
+          <span
+            className={`max-w-[68px] truncate ${
+              /^[A-Za-z0-9._-]+$/.test(activeCompactLabel) ? 'font-pixel text-[10px]' : ''
+            }`}
+          >
+            {activeCompactLabel}
+          </span>
+          <ChevronDown className="h-3 w-3 shrink-0 opacity-70" />
+        </button>
+      )}
+
+      {menuOpen && (
+        <div
+          role="menu"
+          data-testid="node-switcher-menu"
+          aria-label="选择工作机器"
+          className={
+            isRail
+              ? 'absolute bottom-0 left-full z-50 ml-1.5 w-56 overflow-hidden rounded-lg border border-border/75 bg-popover/95 p-1 shadow-xl backdrop-blur-md'
+              : 'absolute right-0 top-full z-40 mt-1.5 w-56 overflow-hidden rounded-lg border border-border/75 bg-popover/95 p-1 shadow-xl backdrop-blur-md'
+          }
+        >
+          <div className="space-y-0.5">
+            {nodes.map((node) => {
+              const isActive = node.id === activeNodeId;
+              return (
+                <button
+                  key={node.id}
+                  type="button"
+                  role="menuitemradio"
+                  aria-checked={isActive}
+                  title={formatNodeTooltip(node)}
+                  onClick={() => {
+                    setActiveNodeId(node.id);
+                    setMenuOpen(false);
+                  }}
+                  className={`flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs transition-colors ${
+                    isActive
+                      ? 'bg-primary/15 font-medium text-foreground'
+                      : 'text-foreground/85 hover:bg-accent/70'
+                  }`}
+                >
+                  <PixelPokeBallIcon className="h-3.5 w-3.5 shrink-0" />
+                  <span
+                    className={`h-1.5 w-1.5 shrink-0 rounded-[1px] ${
+                      node.status === 'online' ? 'bg-[#16A34A] dark:bg-[#34D399]' : 'bg-muted-foreground/45'
+                    }`}
+                  />
+                  <span className="min-w-0 flex-1 truncate">{node.displayName}</span>
+                  {node.isLocal && (
+                    <span className="shrink-0 rounded bg-muted px-1 py-0.5 text-[9px] font-normal text-muted-foreground">
+                      本机
+                    </span>
+                  )}
+                  {isActive && <Check className="h-3.5 w-3.5 shrink-0 text-primary" />}
+                </button>
+              );
+            })}
+          </div>
+
+          <div className="mt-1 border-t border-border/60 pt-1">
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                setMenuOpen(false);
+                setNodeModalOpen(true);
+              }}
+              className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs text-muted-foreground transition-colors hover:bg-accent/70 hover:text-foreground"
+            >
+              <Server className="h-3.5 w-3.5 shrink-0" />
+              <span>管理远程机器…</span>
+            </button>
+          </div>
+        </div>
+      )}
+
+      <NodeManagerModal isOpen={nodeModalOpen} onClose={() => setNodeModalOpen(false)} />
+    </div>
+  );
+}

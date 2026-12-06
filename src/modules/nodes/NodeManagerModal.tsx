@@ -1,0 +1,525 @@
+import { useEffect, useState } from 'react';
+import {
+  Check,
+  Copy,
+  KeyRound,
+  Loader2,
+  Pencil,
+  PlugZap,
+  Plus,
+  RefreshCw,
+  Server,
+  Trash2,
+  X,
+} from 'lucide-react';
+
+import { useNodes } from '@/modules/nodes/NodesContext';
+import type {
+  WorkbenchNodeInfo,
+  WorkbenchNodeProbeResult,
+  WorkbenchNodeSelfPairingInfo,
+} from '@/shared/types';
+
+type NodeManagerModalProps = {
+  isOpen: boolean;
+  onClose: () => void;
+};
+
+type FormMode =
+  | { kind: 'idle' }
+  | { kind: 'create' }
+  | { kind: 'edit'; node: WorkbenchNodeInfo };
+
+/** Modal for viewing/copying the local node pairing token and adding, testing, editing or removing remote machines. */
+export default function NodeManagerModal({ isOpen, onClose }: NodeManagerModalProps) {
+  const {
+    nodes,
+    refreshNodes,
+    getSelfPairingInfo,
+    createNode,
+    updateNode,
+    deleteNode,
+    testNode,
+  } = useNodes();
+
+  const [selfInfo, setSelfInfo] = useState<WorkbenchNodeSelfPairingInfo | null>(null);
+  const [copiedToken, setCopiedToken] = useState(false);
+  const [editingLocalName, setEditingLocalName] = useState(false);
+  const [localNameDraft, setLocalNameDraft] = useState('');
+  const [savingLocalName, setSavingLocalName] = useState(false);
+  const [formMode, setFormMode] = useState<FormMode>({ kind: 'idle' });
+  const [name, setName] = useState('');
+  const [url, setUrl] = useState('');
+  const [token, setToken] = useState('');
+  const [insecureTls, setInsecureTls] = useState(true);
+  const [isTesting, setIsTesting] = useState(false);
+  const [testResult, setTestResult] = useState<WorkbenchNodeProbeResult | null>(null);
+  const [isSaving, setIsSaving] = useState(false);
+  const [formError, setFormError] = useState<string | null>(null);
+  const [isRefreshing, setIsRefreshing] = useState(false);
+
+  const localNode = nodes.find((node) => node.isLocal) ?? null;
+  const remoteNodes = nodes.filter((node) => !node.isLocal);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    let disposed = false;
+    void getSelfPairingInfo()
+      .then((info) => {
+        if (!disposed) setSelfInfo(info);
+      })
+      .catch(() => undefined);
+    return () => {
+      disposed = true;
+    };
+  }, [getSelfPairingInfo, isOpen]);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') onClose();
+    };
+    document.addEventListener('keydown', handleKeyDown);
+    return () => document.removeEventListener('keydown', handleKeyDown);
+  }, [isOpen, onClose]);
+
+  if (!isOpen) return null;
+
+  const openCreateForm = () => {
+    setFormMode({ kind: 'create' });
+    setName('');
+    setUrl('');
+    setToken('');
+    setInsecureTls(true);
+    setTestResult(null);
+    setFormError(null);
+  };
+
+  const openEditForm = (node: WorkbenchNodeInfo) => {
+    setFormMode({ kind: 'edit', node });
+    setName(node.name ?? '');
+    setUrl(node.url ?? '');
+    setToken('');
+    setInsecureTls(node.insecureTls !== false);
+    setTestResult(null);
+    setFormError(null);
+  };
+
+  const handleCopyToken = async () => {
+    if (!selfInfo?.nodeToken) return;
+    try {
+      await navigator.clipboard.writeText(selfInfo.nodeToken);
+      setCopiedToken(true);
+      window.setTimeout(() => setCopiedToken(false), 1800);
+    } catch {
+      // Fallback ignored when clipboard API is blocked.
+    }
+  };
+
+  const handleSaveLocalName = async (event: React.FormEvent) => {
+    event.preventDefault();
+    setFormError(null);
+    setSavingLocalName(true);
+    try {
+      await updateNode('local', { name: localNameDraft.trim() });
+      setEditingLocalName(false);
+    } catch (err) {
+      setFormError(err instanceof Error ? err.message : '保存本机别名失败');
+    } finally {
+      setSavingLocalName(false);
+    }
+  };
+
+  const handleRefresh = async () => {
+    setIsRefreshing(true);
+    try {
+      await refreshNodes();
+    } finally {
+      setIsRefreshing(false);
+    }
+  };
+
+  const handleTest = async () => {
+    setFormError(null);
+    setTestResult(null);
+    if (!url.trim()) {
+      setFormError('请填写远程机器地址（例如 https://10.10.24.218:3443）');
+      return;
+    }
+    if (formMode.kind === 'create' && !token.trim()) {
+      setFormError('请填写远程机器的配对密钥');
+      return;
+    }
+    setIsTesting(true);
+    try {
+      const result = await testNode({
+        url: url.trim(),
+        token: token.trim() || undefined,
+        nodeId: formMode.kind === 'edit' ? formMode.node.id : undefined,
+        insecureTls,
+      });
+      setTestResult(result);
+    } catch (err) {
+      setTestResult({
+        ok: false,
+        latencyMs: 0,
+        error: err instanceof Error ? err.message : '测试失败',
+      });
+    } finally {
+      setIsTesting(false);
+    }
+  };
+
+  const handleSubmit = async (event: React.FormEvent) => {
+    event.preventDefault();
+    setFormError(null);
+    if (!url.trim()) {
+      setFormError('请填写远程机器地址');
+      return;
+    }
+    if (formMode.kind === 'create' && !token.trim()) {
+      setFormError('请填写远程机器配对密钥');
+      return;
+    }
+    setIsSaving(true);
+    try {
+      if (formMode.kind === 'create') {
+        await createNode({
+          name: name.trim() || undefined,
+          url: url.trim(),
+          token: token.trim(),
+          insecureTls,
+        });
+      } else if (formMode.kind === 'edit') {
+        await updateNode(formMode.node.id, {
+          name: name.trim(),
+          url: url.trim(),
+          ...(token.trim() ? { token: token.trim() } : {}),
+          insecureTls,
+        });
+      }
+      setFormMode({ kind: 'idle' });
+      setTestResult(null);
+    } catch (err) {
+      setFormError(err instanceof Error ? err.message : '保存失败');
+    } finally {
+      setIsSaving(false);
+    }
+  };
+
+  const handleDelete = async (node: WorkbenchNodeInfo) => {
+    setFormError(null);
+    try {
+      await deleteNode(node.id);
+      if (formMode.kind === 'edit' && formMode.node.id === node.id) {
+        setFormMode({ kind: 'idle' });
+      }
+    } catch (err) {
+      setFormError(err instanceof Error ? err.message : '删除失败');
+    }
+  };
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4 backdrop-blur-[1px]"
+      onMouseDown={(event) => {
+        if (event.target === event.currentTarget) onClose();
+      }}
+    >
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label="管理远程机器"
+        className="flex max-h-[85vh] w-full max-w-lg flex-col overflow-hidden rounded-xl border border-border bg-card shadow-2xl"
+      >
+        <div className="flex items-center justify-between border-b border-border px-4 py-3">
+          <div className="flex items-center gap-2">
+            <Server className="h-4 w-4 text-primary" />
+            <h2 className="text-sm font-semibold text-foreground">管理远程机器</h2>
+          </div>
+          <div className="flex items-center gap-1">
+            <button
+              type="button"
+              onClick={() => void handleRefresh()}
+              title="刷新在线状态"
+              className="rounded-md p-1 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${isRefreshing ? 'animate-spin' : ''}`} />
+            </button>
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="关闭"
+              className="rounded-md p-1 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+        </div>
+
+        <div className="space-y-4 overflow-y-auto p-4 text-xs">
+          {/* Local node identity & pairing key */}
+          <div className="rounded-lg border border-border/80 bg-muted/35 p-3">
+            <div className="mb-1.5 flex items-center justify-between gap-2">
+              <div className="flex min-w-0 items-center gap-1.5">
+                <KeyRound className="h-3.5 w-3.5 shrink-0 text-amber-500" />
+                <span className="truncate font-medium text-foreground">
+                  {localNode?.displayName || selfInfo?.machineName || '本机'}
+                </span>
+                <span className="shrink-0 rounded bg-muted px-1 py-0.5 text-[10px] text-muted-foreground">
+                  本机
+                </span>
+              </div>
+              <div className="flex shrink-0 items-center gap-1.5">
+                {selfInfo && (
+                  <span className="font-mono text-[10px] text-muted-foreground">
+                    :{selfInfo.port}
+                  </span>
+                )}
+                {!editingLocalName && (
+                  <button
+                    type="button"
+                    title="自定义本机别名"
+                    aria-label="自定义本机别名"
+                    onClick={() => {
+                      setLocalNameDraft(localNode?.name ?? '');
+                      setEditingLocalName(true);
+                    }}
+                    className="rounded p-0.5 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+                  >
+                    <Pencil className="h-3 w-3" />
+                  </button>
+                )}
+              </div>
+            </div>
+            {editingLocalName && (
+              <form onSubmit={(event) => void handleSaveLocalName(event)} className="mb-2 flex items-center gap-1.5">
+                <input
+                  type="text"
+                  value={localNameDraft}
+                  onChange={(event) => setLocalNameDraft(event.target.value)}
+                  placeholder={`留空恢复默认：${localNode?.machineName || selfInfo?.machineName || selfInfo?.hostname || '本机'}`}
+                  aria-label="本机别名"
+                  className="min-w-0 flex-1 rounded-md border border-input bg-background px-2 py-1 text-[11px] text-foreground focus:border-primary focus:outline-none"
+                />
+                <button
+                  type="submit"
+                  disabled={savingLocalName}
+                  className="shrink-0 rounded-md bg-primary px-2 py-1 text-[11px] font-medium text-primary-foreground hover:opacity-90 disabled:opacity-50"
+                >
+                  保存
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setEditingLocalName(false)}
+                  className="shrink-0 rounded-md border border-border bg-card px-2 py-1 text-[11px] text-muted-foreground hover:text-foreground"
+                >
+                  取消
+                </button>
+              </form>
+            )}
+            <p className="mb-2 text-[11px] text-muted-foreground">
+              在另一台电脑的「添加远程机器」中粘贴此密钥，即可直连控制本机（密钥保存在 <code className="font-mono">~/.friday/node-token</code>）。
+            </p>
+            <div className="flex items-center gap-2">
+              <code className="min-w-0 flex-1 truncate rounded border border-border bg-background px-2 py-1 font-mono text-[11px] text-foreground">
+                {selfInfo?.nodeToken || '加载中…'}
+              </code>
+              <button
+                type="button"
+                disabled={!selfInfo?.nodeToken}
+                onClick={() => void handleCopyToken()}
+                className="inline-flex shrink-0 items-center gap-1 rounded-md border border-border bg-card px-2.5 py-1 text-[11px] font-medium text-foreground transition-colors hover:bg-accent disabled:opacity-50"
+              >
+                {copiedToken ? <Check className="h-3 w-3 text-emerald-500" /> : <Copy className="h-3 w-3" />}
+                {copiedToken ? '已复制' : '复制密钥'}
+              </button>
+            </div>
+          </div>
+
+          {/* Remote nodes list */}
+          <div>
+            <div className="mb-2 flex items-center justify-between">
+              <span className="font-medium text-foreground">已配对的远程机器 ({remoteNodes.length})</span>
+              {formMode.kind === 'idle' && (
+                <button
+                  type="button"
+                  onClick={openCreateForm}
+                  className="inline-flex items-center gap-1 rounded-md bg-primary px-2.5 py-1 text-[11px] font-medium text-primary-foreground hover:opacity-90"
+                >
+                  <Plus className="h-3 w-3" />
+                  添加远程机器
+                </button>
+              )}
+            </div>
+
+            {remoteNodes.length === 0 ? (
+              <div className="rounded-lg border border-dashed border-border/80 px-3 py-4 text-center text-[11px] text-muted-foreground">
+                尚未添加远程机器。点击右上角「添加远程机器」配对内网或 VPN 另一台工作机。
+              </div>
+            ) : (
+              <div className="space-y-1.5">
+                {remoteNodes.map((node) => (
+                  <div
+                    key={node.id}
+                    className="flex items-center gap-2 rounded-lg border border-border/80 bg-background/70 px-2.5 py-2"
+                  >
+                    <span
+                      title={node.status === 'online' ? '在线' : '离线'}
+                      className={`h-2 w-2 shrink-0 rounded-full ${
+                        node.status === 'online' ? 'bg-emerald-500' : 'bg-muted-foreground/45'
+                      }`}
+                    />
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-1.5">
+                        <span className="truncate font-medium text-foreground">{node.displayName}</span>
+                        {node.name && node.remoteHostname && node.remoteHostname !== node.name && (
+                          <span className="truncate text-[10px] text-muted-foreground">({node.remoteHostname})</span>
+                        )}
+                        <span className="shrink-0 text-[10px] text-muted-foreground">
+                          {node.status === 'online' ? '在线' : '离线'}
+                        </span>
+                      </div>
+                      <div className="truncate font-mono text-[10px] text-muted-foreground">{node.url}</div>
+                    </div>
+                    <button
+                      type="button"
+                      title="编辑"
+                      aria-label={`编辑 ${node.displayName}`}
+                      onClick={() => openEditForm(node)}
+                      className="rounded p-1 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+                    >
+                      <Pencil className="h-3.5 w-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      title="删除"
+                      aria-label={`删除 ${node.displayName}`}
+                      onClick={() => void handleDelete(node)}
+                      className="rounded p-1 text-muted-foreground transition-colors hover:bg-destructive/15 hover:text-destructive"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {/* Add / Edit form */}
+          {formMode.kind !== 'idle' && (
+            <form onSubmit={(event) => void handleSubmit(event)} className="space-y-3 rounded-lg border border-primary/40 bg-background/80 p-3">
+              <div className="flex items-center justify-between">
+                <span className="font-medium text-foreground">
+                  {formMode.kind === 'create' ? '添加远程机器' : `编辑「${formMode.node.displayName}」`}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setFormMode({ kind: 'idle' });
+                    setTestResult(null);
+                    setFormError(null);
+                  }}
+                  className="text-[11px] text-muted-foreground hover:text-foreground"
+                >
+                  取消
+                </button>
+              </div>
+
+              <div className="space-y-2">
+                <label className="block space-y-1">
+                  <span className="text-[11px] text-muted-foreground">机器别名（可选，留空自动显示真实机器名）</span>
+                  <input
+                    type="text"
+                    value={name}
+                    onChange={(event) => setName(event.target.value)}
+                    placeholder={
+                      formMode.kind === 'edit' && formMode.node.remoteHostname
+                        ? `留空恢复默认机器名：${formMode.node.remoteHostname}`
+                        : '留空将自动显示远端机器名（例如 DESKTOP-TAC2FP7）'
+                    }
+                    className="w-full rounded-md border border-input bg-background px-2.5 py-1.5 text-xs text-foreground focus:border-primary focus:outline-none"
+                  />
+                </label>
+
+                <label className="block space-y-1">
+                  <span className="text-[11px] text-muted-foreground">远程服务地址 *</span>
+                  <input
+                    type="text"
+                    value={url}
+                    onChange={(event) => setUrl(event.target.value)}
+                    placeholder="https://10.10.24.218:3443"
+                    className="w-full rounded-md border border-input bg-background px-2.5 py-1.5 font-mono text-xs text-foreground focus:border-primary focus:outline-none"
+                  />
+                </label>
+
+                <label className="block space-y-1">
+                  <span className="text-[11px] text-muted-foreground">
+                    {formMode.kind === 'create' ? '配对密钥 (node-token) *' : '配对密钥（留空保持原密钥不变）'}
+                  </span>
+                  <input
+                    type="password"
+                    value={token}
+                    onChange={(event) => setToken(event.target.value)}
+                    placeholder={formMode.kind === 'edit' ? '已保存密钥（如需更换请重新粘贴）' : '粘贴目标机器的本机配对密钥'}
+                    className="w-full rounded-md border border-input bg-background px-2.5 py-1.5 font-mono text-xs text-foreground focus:border-primary focus:outline-none"
+                  />
+                </label>
+
+                <label className="flex cursor-pointer items-center gap-2 pt-0.5 text-[11px] text-muted-foreground">
+                  <input
+                    type="checkbox"
+                    checked={insecureTls}
+                    onChange={(event) => setInsecureTls(event.target.checked)}
+                    className="rounded border-border"
+                  />
+                  <span>信任内网自签 HTTPS 证书（默认开启）</span>
+                </label>
+              </div>
+
+              {testResult && (
+                <div
+                  className={`rounded-md border px-2.5 py-1.5 text-[11px] ${
+                    testResult.ok
+                      ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400'
+                      : 'border-destructive/40 bg-destructive/10 text-destructive'
+                  }`}
+                >
+                  {testResult.ok
+                    ? `连接成功（${testResult.latencyMs}ms${testResult.machineName ? ` · 机器名：${testResult.machineName}` : ''}，密钥鉴权通过）`
+                    : `连接失败：${testResult.error || '无法连接'}`}
+                </div>
+              )}
+
+              {formError && (
+                <div className="rounded-md border border-destructive/40 bg-destructive/10 px-2.5 py-1.5 text-[11px] text-destructive">
+                  {formError}
+                </div>
+              )}
+
+              <div className="flex items-center justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  disabled={isTesting}
+                  onClick={() => void handleTest()}
+                  className="inline-flex items-center gap-1 rounded-md border border-border bg-card px-2.5 py-1.5 text-[11px] font-medium text-foreground transition-colors hover:bg-accent disabled:opacity-50"
+                >
+                  {isTesting ? <Loader2 className="h-3 w-3 animate-spin" /> : <PlugZap className="h-3 w-3" />}
+                  测试连接
+                </button>
+                <button
+                  type="submit"
+                  disabled={isSaving}
+                  className="inline-flex items-center gap-1 rounded-md bg-primary px-3 py-1.5 text-[11px] font-medium text-primary-foreground hover:opacity-90 disabled:opacity-50"
+                >
+                  {isSaving && <Loader2 className="h-3 w-3 animate-spin" />}
+                  保存
+                </button>
+              </div>
+            </form>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}

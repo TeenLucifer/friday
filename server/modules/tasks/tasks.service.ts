@@ -1,0 +1,1985 @@
+import fs from 'node:fs/promises';
+import fsSync from 'node:fs';
+import path from 'node:path';
+
+import { load as loadYaml } from 'js-yaml';
+
+import {
+  projectsDb,
+  sessionsDb,
+  workbenchAgentsDb,
+  workbenchTasksDb,
+  type WorkbenchAgentsRepository,
+  type WorkbenchTasksRepository,
+} from '@/modules/database/index.js';
+import { getLocalMachineName, LOCAL_NODE_ID } from '@/modules/nodes/index.js';
+import {
+  syncNativeSessionTitle,
+  type NativeSessionTitleSyncResult,
+  type SyncNativeSessionTitleInput,
+  type SyncNativeSessionTitleOptions,
+} from '@/modules/tasks/native-session-title.service.js';
+import {
+  broadcastToConnectedClients,
+  listAllManagedPtySnapshots,
+  type ManagedPtyStatusSnapshot,
+} from '@/modules/websocket/index.js';
+import type {
+  AgentRecord,
+  GroupChannelSummary,
+  GroupMemberPtyState,
+  LLMProvider,
+  ProjectMemberRecord,
+  ProjectMemberRole,
+  TaskCloseMode,
+  WorkbenchTaskArtifact,
+  WorkbenchTaskChecklistItem,
+  WorkbenchTaskDbRecord,
+  WorkbenchTaskPriority,
+  WorkbenchTaskStatus,
+} from '@/shared/types.js';
+import { AppError } from '@/shared/utils.js';
+
+export type TaskStatus = WorkbenchTaskStatus;
+export type TaskPriority = WorkbenchTaskPriority;
+export type TaskChecklistItem = WorkbenchTaskChecklistItem;
+export type TaskArtifact = WorkbenchTaskArtifact;
+
+export type TaskSessionBinding = {
+  provider: LLMProvider;
+  id: string;
+  label?: string;
+};
+
+export type TaskFileItem = {
+  name: string;
+  path: string;
+  relativePath: string;
+};
+
+export type TaskMemberBindingInput = {
+  agentId: string;
+  agentNodeId?: string;
+  memberRole?: ProjectMemberRole;
+};
+
+export type CloseTaskResult = {
+  task: WorkbenchTaskRecord;
+  mode: TaskCloseMode;
+  unboundMembers: ProjectMemberRecord[];
+  notifyMembers: ProjectMemberRecord[];
+};
+
+export type ProjectGroupChannelMemberInput = {
+  agentId: string;
+  agentNodeId?: string;
+  memberRole?: string;
+  taskId?: string | null;
+  sessionId?: string | null;
+  name?: string | null;
+  role?: string | null;
+  avatarPokemonId?: number | null;
+};
+
+export type EnsureProjectGroupChannelFn = (input: {
+  projectId: string;
+  projectNodeId?: string;
+  projectTitle: string;
+  avatar?: string | null;
+  members: ProjectGroupChannelMemberInput[];
+  systemNotice?: string | null;
+  announceOnCreate?: boolean;
+}) => { channel: GroupChannelSummary; created: boolean } | Promise<{ channel: GroupChannelSummary; created: boolean }>;
+
+export type SyncProjectGroupChannelFn = (input: {
+  projectId: string;
+  projectNodeId?: string;
+  projectTitle: string;
+  avatar?: string | null;
+  members: ProjectGroupChannelMemberInput[];
+  onlyIfExists?: boolean;
+  systemNotice?: string | null;
+  announceOnCreate?: boolean;
+}) => { channel: GroupChannelSummary | null; created: boolean } | Promise<{ channel: GroupChannelSummary | null; created: boolean }>;
+
+export type OnProjectMemberNewlyBoundPayload = {
+  projectId: string;
+  projectTitle: string;
+  projectDir: string;
+  repos: string[];
+  projectChannelId: string;
+  agentId: string;
+  agentNodeId: string;
+  memberRole: string;
+};
+
+export type OnProjectMemberNewlyBoundFn = (
+  input: OnProjectMemberNewlyBoundPayload,
+) => void | Promise<void>;
+
+export type BackfillActiveProjectGroupChatsResult = {
+  checkedProjects: number;
+  createdChannels: string[];
+  syncedChannels: string[];
+};
+
+export type WorkbenchTaskRecord = {
+  id: string;
+  nodeId?: string;
+  title: string;
+  parentId?: string;
+  status: TaskStatus;
+  priority: TaskPriority;
+  sortOrder?: number;
+  description?: string;
+  avatar?: string | null;
+  avatarPokemonId?: number | null;
+  assigneeAgentId?: string | null;
+  repos: string[];
+  sessions: TaskSessionBinding[];
+  members?: ProjectMemberRecord[];
+  createdAt: string;
+  updatedAt: string;
+  checklist: { done: number; total: number };
+  checklistItems?: TaskChecklistItem[];
+  artifacts?: TaskArtifact[];
+  taskDir: string;
+  readmePath: string;
+  files: TaskFileItem[];
+};
+
+export type CreateTaskInput = {
+  id?: string;
+  title: string;
+  parentId?: string | null;
+  status?: TaskStatus;
+  priority?: TaskPriority;
+  sortOrder?: number;
+  description?: string;
+  avatar?: string | null;
+  avatarPokemonId?: number | null;
+  assigneeAgentId?: string | null;
+  repos?: string[];
+  sessions?: TaskSessionBinding[];
+  members?: TaskMemberBindingInput[];
+  checklist?: Array<{ text: string; done?: boolean }>;
+  goal?: string;
+};
+
+export type UpdateTaskInput = {
+  title?: string;
+  parentId?: string | null;
+  status?: TaskStatus;
+  priority?: TaskPriority;
+  sortOrder?: number;
+  description?: string;
+  avatar?: string | null;
+  avatarPokemonId?: number | null;
+  assigneeAgentId?: string | null;
+  repos?: string[];
+  sessions?: TaskSessionBinding[];
+};
+
+export type ListTasksQueryOptions = {
+  includeArchived?: boolean;
+  status?: TaskStatus;
+  parentId?: string | null;
+  assigneeAgentId?: string;
+  query?: string;
+};
+
+export type RenameTaskSessionResult = {
+  task: WorkbenchTaskRecord;
+  nativeSync: NativeSessionTitleSyncResult;
+};
+
+export type WorkbenchRepoInfo = {
+  name: string;
+  path: string;
+  projectId: string | null;
+};
+
+export type LegacyTasksMigrationResult = {
+  importedTaskIds: string[];
+  skippedTaskIds: string[];
+  backfilledAgentsTaskIds: string[];
+};
+
+const VALID_STATUSES = new Set<TaskStatus>(['todo', 'in_progress', 'in_review', 'done', 'archived']);
+const LEGACY_IN_PROGRESS_STATUSES = new Set(['backlog', 'waiting']);
+const VALID_PRIORITIES = new Set<TaskPriority>(['low', 'medium', 'high']);
+const VALID_PROVIDERS = new Set<LLMProvider>(['claude', 'codex', 'cursor', 'opencode', 'agy']);
+const TASK_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}$/;
+const VALID_PROJECT_EMBLEM_AVATARS = new Set([
+  // 8 Kanto Gym Badges + Main Group League Emblem
+  'badge:boulder',
+  'badge:cascade',
+  'badge:thunder',
+  'badge:rainbow',
+  'badge:soul',
+  'badge:marsh',
+  'badge:volcano',
+  'badge:earth',
+  'badge:league',
+  // Legacy Poké Ball emblems (retained for backward compatibility)
+  'ball:master',
+  'ball:poke',
+  'ball:great',
+  'ball:ultra',
+  'ball:premier',
+]);
+
+/**
+ * Validates and normalizes a project / project-group custom avatar string.
+ * Accepted values: `null` (reset to deterministic default gym badge),
+ * `'badge:boulder|cascade|thunder|rainbow|soul|marsh|volcano|earth|league'`,
+ * legacy `'ball:master|poke|great|ultra|premier'`,
+ * or `'pokemon:<1..1025>'`. Throws 400 `INVALID_AVATAR` on malformed input.
+ */
+export function normalizeProjectAvatar(raw: unknown): string | null | undefined {
+  if (raw === undefined) return undefined;
+  if (raw === null) return null;
+  if (typeof raw !== 'string') {
+    throw new AppError(
+      'Invalid avatar format. Expected null, badge:*, ball:*, or pokemon:<1..1025>',
+      { code: 'INVALID_AVATAR', statusCode: 400 },
+    );
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (VALID_PROJECT_EMBLEM_AVATARS.has(trimmed)) {
+    return trimmed;
+  }
+  const pokemonMatch = trimmed.match(/^pokemon:([1-9]\d{0,3})$/);
+  if (pokemonMatch) {
+    const id = Number(pokemonMatch[1]);
+    if (Number.isInteger(id) && id >= 1 && id <= 1025) {
+      return `pokemon:${id}`;
+    }
+  }
+  throw new AppError(
+    `Invalid avatar "${trimmed}". Expected null, badge:*, ball:*, or pokemon:<1..1025>`,
+    { code: 'INVALID_AVATAR', statusCode: 400 },
+  );
+}
+
+export const PINNED_FRIDAY_TASK_ID = '_friday';
+
+function isValidTaskId(taskId: string): boolean {
+  return taskId === PINNED_FRIDAY_TASK_ID || TASK_ID_PATTERN.test(taskId);
+}
+
+function normalizeStatus(value: unknown, fallback: TaskStatus = 'in_progress'): TaskStatus {
+  if (typeof value === 'string') {
+    if (VALID_STATUSES.has(value as TaskStatus)) return value as TaskStatus;
+    if (LEGACY_IN_PROGRESS_STATUSES.has(value)) return 'in_progress';
+  }
+  return fallback;
+}
+
+function normalizePriority(value: unknown, fallback: TaskPriority = 'medium'): TaskPriority {
+  return typeof value === 'string' && VALID_PRIORITIES.has(value as TaskPriority)
+    ? (value as TaskPriority)
+    : fallback;
+}
+
+export function normalizeRepos(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const item of value) {
+    if (typeof item !== 'string') continue;
+    let normalized = item.trim().replace(/\\/g, '/');
+    if (!normalized) continue;
+    const isPosixAbsolute = normalized.startsWith('/');
+    normalized = normalized.replace(/\/+/g, '/').replace(/\/+$/, '');
+    if (!normalized || (isPosixAbsolute && normalized === '/')) continue;
+    if (/(?:^|\/)\.\.(?:\/|$)/.test(normalized)) continue;
+    if (seen.has(normalized)) continue;
+    seen.add(normalized);
+    result.push(normalized);
+  }
+  return result;
+}
+
+function normalizeSessions(value: unknown): TaskSessionBinding[] {
+  if (!Array.isArray(value)) return [];
+  const seen = new Set<string>();
+  const result: TaskSessionBinding[] = [];
+  for (const item of value) {
+    if (!item || typeof item !== 'object') continue;
+    const record = item as Record<string, unknown>;
+    const provider = typeof record.provider === 'string' && VALID_PROVIDERS.has(record.provider as LLMProvider)
+      ? (record.provider as LLMProvider)
+      : null;
+    const id = typeof record.id === 'string' ? record.id.trim() : '';
+    if (!provider || !id) continue;
+    const key = `${provider}:${id}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const label = typeof record.label === 'string' && record.label.trim() ? record.label.trim() : undefined;
+    result.push({ provider, id, ...(label ? { label } : {}) });
+  }
+  return result;
+}
+
+function isPlaceholderSessionLabel(label?: string): boolean {
+  if (!label) return true;
+  const trimmed = label.trim();
+  return !trimmed || trimmed === 'Untitled AGY Session' || trimmed === 'New Session';
+}
+
+function hydrateSessionLabels(sessions: TaskSessionBinding[]): { sessions: TaskSessionBinding[]; backfilled: boolean } {
+  let backfilled = false;
+  const hydrated = sessions.map((session) => {
+    if (!isPlaceholderSessionLabel(session.label)) return session;
+    try {
+      const row = sessionsDb.getSessionById(session.id) ?? sessionsDb.getSessionByProviderSessionId(session.id);
+      const liveTitle = row?.custom_name?.trim();
+      if (liveTitle && !isPlaceholderSessionLabel(liveTitle) && liveTitle !== session.label) {
+        backfilled = true;
+        return { ...session, label: liveTitle };
+      }
+    } catch {
+      // Unit tests may exercise tasks.service without an initialized sessions table.
+    }
+    return session;
+  });
+  return { sessions: hydrated, backfilled };
+}
+
+function slugifyTaskId(title: string): string {
+  const ascii = title
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 48);
+  if (ascii && TASK_ID_PATTERN.test(ascii)) {
+    return ascii;
+  }
+  const stamp = new Date().toISOString().replace(/[-:TZ.]/g, '').slice(0, 14);
+  return `task-${stamp}`;
+}
+
+function assertValidTaskId(taskId: string): string {
+  const trimmed = taskId.trim();
+  if (!isValidTaskId(trimmed) || trimmed.includes('..')) {
+    throw new AppError(`Invalid task ID "${taskId}"`, {
+      code: 'INVALID_TASK_ID',
+      statusCode: 400,
+    });
+  }
+  return trimmed;
+}
+
+function parseMarkdownChecklistItems(markdown: string): Array<{ text: string; done: boolean }> {
+  const items: Array<{ text: string; done: boolean }> = [];
+  for (const line of markdown.split(/\r?\n/)) {
+    const match = line.match(/^\s*[-*]\s+\[([ xX])\]\s+(.+)$/);
+    if (!match) continue;
+    const text = match[2].trim();
+    if (!text) continue;
+    items.push({ text, done: match[1].toLowerCase() === 'x' });
+  }
+  return items;
+}
+
+function extractTitleFromReadme(markdown: string, fallback: string): string {
+  for (const line of markdown.split(/\r?\n/)) {
+    const match = line.match(/^#\s+(.+)$/);
+    if (match) {
+      return match[1].replace(/^任务[:：]\s*/, '').trim() || fallback;
+    }
+  }
+  return fallback;
+}
+
+function extractGoalFromReadme(markdown: string): string {
+  const lines = markdown.split(/\r?\n/);
+  let inGoalSection = false;
+  const collected: string[] = [];
+  for (const line of lines) {
+    if (/^##\s+/.test(line)) {
+      if (inGoalSection) break;
+      if (/^##\s+(?:目标|Goal|Background|背景)\s*$/i.test(line.trim())) {
+        inGoalSection = true;
+      }
+      continue;
+    }
+    if (inGoalSection) {
+      collected.push(line);
+    }
+  }
+  const text = collected.join('\n').trim();
+  if (!text || text === '（待补充任务目标与验收标准）') {
+    return '';
+  }
+  return text;
+}
+
+function normalizeRawParentId(value: unknown, selfId: string): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed === selfId || trimmed === PINNED_FRIDAY_TASK_ID || !isValidTaskId(trimmed) || trimmed.includes('..')) {
+    return undefined;
+  }
+  return trimmed;
+}
+
+export type FridayBootstrapOptions = {
+  workbenchRoot: string;
+  serverPort?: number;
+  platform?: NodeJS.Platform;
+  now?: () => Date;
+};
+
+export type FridayBootstrapResult = {
+  fridayDir: string;
+  createdFiles: Array<'AGENTS.md' | 'memory.md'>;
+};
+
+function formatDisplayPath(rawPath: string, platform: NodeJS.Platform): string {
+  if (platform === 'win32') {
+    const winPath = rawPath.replace(/\//g, '\\');
+    return /^[A-Za-z]:\\$/.test(winPath) ? winPath : winPath.replace(/\\+$/, '');
+  }
+  const posixPath = rawPath.replace(/\\/g, '/');
+  return posixPath === '/' ? posixPath : posixPath.replace(/\/+$/, '');
+}
+
+function joinDisplayPath(root: string, segments: string[], platform: NodeJS.Platform): string {
+  const base = formatDisplayPath(root, platform);
+  const sep = platform === 'win32' ? '\\' : '/';
+  const suffix = segments.join(sep);
+  if (!suffix) return base;
+  return base.endsWith(sep) ? `${base}${suffix}` : `${base}${sep}${suffix}`;
+}
+
+function resolveBootstrapPort(serverPort?: number): number {
+  if (typeof serverPort === 'number' && Number.isInteger(serverPort) && serverPort > 0 && serverPort <= 65535) {
+    return serverPort;
+  }
+  const parsed = Number.parseInt(process.env.SERVER_PORT || '3001', 10);
+  return Number.isInteger(parsed) && parsed > 0 && parsed <= 65535 ? parsed : 3001;
+}
+
+/** Builds the default _friday/AGENTS.md tailored to the deployment workbench root, server port and OS platform. */
+export function buildFridayAgentsTemplate(options: {
+  workbenchRoot: string;
+  serverPort?: number;
+  platform?: NodeJS.Platform;
+}): string {
+  const platform = options.platform ?? process.platform;
+  const port = resolveBootstrapPort(options.serverPort);
+  const displayRoot = formatDisplayPath(options.workbenchRoot, platform);
+  const fridayDir = joinDisplayPath(options.workbenchRoot, ['tasks', PINNED_FRIDAY_TASK_ID], platform);
+  const tasksGlob = joinDisplayPath(options.workbenchRoot, ['tasks', '*'], platform);
+  const rootAgentsPath = joinDisplayPath(options.workbenchRoot, ['AGENTS.md'], platform);
+  const groupMcpEndpoint = `http://127.0.0.1:${port}/mcp/group`;
+  const tasksMcpEndpoint = `http://127.0.0.1:${port}/mcp/tasks`;
+  const agentsMcpEndpoint = `http://127.0.0.1:${port}/mcp/agents`;
+
+  return [
+    '# 星期五（Workbench 统筹助手）',
+    '',
+    `你是用户在 \`${displayRoot}\` 下的常驻统筹助手 **星期五**，本目录为 \`${fridayDir}\`，上级 \`${displayRoot}\` 是你的全局工作台（包含所有业务仓库及 \`${tasksGlob}\` 任务目录）。`,
+    '',
+    '## 启动习惯',
+    '',
+    `- 新会话启动时先读同目录的 \`memory.md\`，了解用户偏好与近期重点，同时遵循上级 \`${rootAgentsPath}\` 的工作区规范。`,
+    '- 用户的新偏好、长期上下文与跨任务重点，随时更新沉淀回 `memory.md`。',
+    '',
+    '## 统筹与透明通信总线（`friday-group` + `friday-tasks` + `friday-agents` MCP）',
+    '',
+    `- 你拥有全局视角：通过 \`friday-tasks\` MCP（\`${tasksMcpEndpoint}\`）直接查询、新建、更新 SQLite 任务台账与产物，通过 \`friday-agents\` MCP（\`${agentsMcpEndpoint}\`）管理持久化人员与项目成员绑定，并可直接查看各业务仓库的 \`git status / diff\` 与已配置的外部工具能力。`,
+    '- 轻量调研、整理、汇总（简报/周报/述职）：直接自己完成，或用内置子 Agent 并行处理。',
+    `- **禁止在子 Shell 中裸跑 \`agy\` / \`codex\` / \`claude\` CLI**（会与网页端双开撞锁 \`conversation is already open\`），旧 HTTP 派活接口已彻底下线。所有跨会话派活、协作与跨机统筹，必须统一通过本机 \`friday-group\` MCP（\`${groupMcpEndpoint}\`）、\`friday-tasks\` MCP（\`${tasksMcpEndpoint}\`）与 \`friday-agents\` MCP（\`${agentsMcpEndpoint}\`）完成，全程对用户透明可见：`,
+    '  - **`friday-tasks` MCP**：提供 `list_tasks`、`get_task`、`create_task`、`update_task`、`attach_task_artifact`、`list_agents`、`bind_project_member`、`unbind_project_member`（支持 5 态看板 `todo` / `in_progress` / `in_review` / `done` / `archived` 与 `assigneeAgentId`；多步/独立需求拆成 1 层子任务 `parentId` 并由执行 Agent 自主推进到 `in_review` 待验收，几分钟小微调不刷屏建碎片卡片；项目结项时引导成员将改动清单、关键决策与排查入口沉淀进项目目录 `SUMMARY.md`；删除任务仅限网页端人工操作）。',
+    '  - **`friday-agents` MCP**：提供 `list_agents`、`get_agent`、`list_agent_roles`、`create_agent`、`update_agent`、`bind_project_member`、`unbind_project_member`（新建/更新人员必须使用数据库中已存在的标准职能，禁止自造职能或修改模板）。',
+    '  - **`list_group_members`**：实时查询本机与所有已配对远程节点（如 Windows 工作机）的在线成员、空闲/忙碌状态与未启动任务清单，拿到精准的 `taskId`、`nodeId` 与 `memberId`。',
+    '  - **`send_group_message`（总工作群）**：不传目标参数（或 `channelId="group"`），务必带上 `taskId="_friday"` 与自然聊天文本 `content`；仅在需要用户拍板、审批或存在阻塞异常时才 `@用户` 或设 `needsUserAttention=true`。',
+    '  - **`send_group_message`（透明 1v1 单聊 / 派活）**：传入 `taskId="_friday"`、`content` 以及目标参数 `toTaskId`（跨机加 `toNodeId`）或 `toMemberId`（续聊可直接传 `channelId`）。服务端会自动写入单聊房间并在网页端实时展示，同时自动唤醒目标任务的空闲托管终端（忙碌时自动排队、尚无活会话时在 `tasks/<id>/` 下自动拉起默认会话并回写数据库）。',
+    '  - **`read_group_messages`**：支持按 `channelId`（默认 `"group"`）读取总工作群或任意单聊房间的历史消息。',
+    '',
+    '### 常用 MCP 调用示例',
+    '',
+    '```json',
+    '// 1. 查询当前活跃任务台账',
+    '{ "tool": "list_tasks", "arguments": { "status": "in_progress" } }',
+    '',
+    '// 2. 查看全网在线成员与待分配任务',
+    '{ "tool": "list_group_members", "arguments": { "scope": "all" } }',
+    '',
+    '// 3. 发起 1v1 透明单聊给本机或远端任务派活（自动唤醒对方终端）',
+    '{ "tool": "send_group_message", "arguments": { "taskId": "_friday", "toNodeId": "local", "toTaskId": "<taskId>", "content": "请帮忙完成 XX 改动并跑完单测，完成后在这里或总群回复。" } }',
+    '```',
+    '',
+    '## 确认红线',
+    '',
+    '- **可直接执行**：只读巡检本地任务/仓库与外部文档/工单，通过 `friday-tasks` MCP 创建/更新任务与待办/产物，以及维护本目录 `memory.md`。',
+    '- **必须先征求用户确认**：',
+    '  - 派发会修改业务仓库代码的任务前，先简明列出计划与目标；',
+    '  - 外发消息或修改外部平台状态/评论；',
+    '  - Git 提交 / 推送，或删除文件/任务。',
+    '',
+  ].join('\n');
+}
+
+/** Builds the dedicated per-task `tasks/<id>/AGENTS.md` context file loaded natively by coding CLIs. */
+export function buildTaskAgentsTemplate(options: {
+  id: string;
+  title: string;
+  description?: string;
+  nodeName?: string;
+  workbenchRoot: string;
+  platform?: NodeJS.Platform;
+}): string {
+  const platform = options.platform ?? process.platform;
+  const displayRoot = formatDisplayPath(options.workbenchRoot, platform);
+  const taskDir = joinDisplayPath(options.workbenchRoot, ['tasks', options.id], platform);
+  const sandboxDir = joinDisplayPath(options.workbenchRoot, ['tasks', options.id, 'sandbox'], platform);
+  const nodeLabel = options.nodeName?.trim() || getLocalMachineName();
+  const goalText = options.description?.trim() || '（待补充任务目标与验收标准）';
+
+  return [
+    `# 任务：${options.title}`,
+    '',
+    `- **任务 ID**：\`${options.id}\``,
+    `- **归属机器**：\`${nodeLabel}\``,
+    `- **任务目录**：\`${taskDir}\``,
+    '',
+    '## 任务目标',
+    '',
+    goalText,
+    '',
+    '## 目录与工作区约定',
+    '',
+    `- 业务代码仓与公共资料通常位于上上级工作台根目录 \`${displayRoot}\`，你可按任务需要自由访问（任务数据库中登记的关联仓库/目录仅用于前端展示与快捷打开，不限制你的目录访问范围）。`,
+    `- 临时实验脚本、PoC、测试日志与中间验证产物请统一放到本任务目录的 \`${sandboxDir}\`，避免污染业务仓库。`,
+    '',
+    '## 协作与自主维护子任务看板规范（MCP）',
+    '',
+    `- **跨会话沟通与汇报（\`friday-group\` MCP）**：使用 \`send_group_message\`（务必携带 \`taskId="${options.id}"\`）在项目专属群、总工作群或单聊频道同步进展；需要查全网在线成员时调用 \`list_group_members\`。`,
+    `- **自主维护子任务看板（\`friday-tasks\` MCP）**：`,
+    `  - 使用 \`get_task\` / \`list_tasks\` 查阅项目目标与现有子任务；领到多步或独立需求时，由执行 Agent 自主调用 \`create_task\`（传入 \`parentId\` 与 \`assigneeAgentId\`）拆解子任务、用 \`update_task\` 登记进度，**几分钟的小微调不刷屏建碎片卡片**；`,
+    `  - 自测验证完成后，将状态推进到 **\`in_review\`（待验收）**（5 态流转：\`todo\` → \`in_progress\` → \`in_review\` → \`done\`），并用 \`attach_task_artifact\` 登记关键产出文件、报告、图表或模型路径；`,
+    `  - **项目结项沉淀（\`SUMMARY.md\`）**：项目结项时，将改动清单、关键决策与排查入口沉淀进项目目录文档（如 \`${joinDisplayPath(options.workbenchRoot, ['tasks', options.id, 'SUMMARY.md'], platform)}\`）。`,
+    '',
+    '## 终端输出排版纪律与确认红线',
+    '',
+    '- 数字或时间区间一律使用全角 **`～`** 或短横线 **`-`**（如 `10～20ms`、`3-5 次`），**严禁在同一行或同段落写半角波浪号 `~`**（防止 `agy` CLI 误渲染为删除线）；含下划线的路径、文件名与标识符统一用反引号包裹。',
+    '- 严格区分「讨论方案」与「动手执行」，保留已有未提交改动；未经明确要求，**严禁执行 `git commit`、`git push` 或删除业务文件/任务**。',
+    '',
+  ].join('\n');
+}
+
+/** Builds the initial _friday/memory.md skeleton without any machine-specific personal data. */
+export function buildFridayMemoryTemplate(options: {
+  workbenchRoot: string;
+  platform?: NodeJS.Platform;
+}): string {
+  const platform = options.platform ?? process.platform;
+  const taskPattern = joinDisplayPath(options.workbenchRoot, ['tasks', '<id>'], platform);
+  const fridayDir = joinDisplayPath(options.workbenchRoot, ['tasks', PINNED_FRIDAY_TASK_ID], platform);
+
+  return [
+    '# 星期五 · 长期记忆',
+    '',
+    '记录用户偏好、长期上下文与跨任务重点（由星期五按需维护）。',
+    '',
+    '## 用户偏好',
+    '- 沟通直接、简明，少说套话，区分「讨论方案」与「动手执行」。',
+    '- 保留未提交改动，未经明确要求不提交或推送 Git。',
+    `- 任务按 \`${taskPattern}\` 组织，星期五位于 \`${fridayDir}\`，独立置顶于左侧任务栏顶部。`,
+    '',
+    '## 近期重点',
+    '- （按需补充当前主线任务与关键上下文）',
+    '',
+  ].join('\n');
+}
+
+async function writeFileIfMissing(filePath: string, content: string): Promise<boolean> {
+  try {
+    await fs.writeFile(filePath, content, { encoding: 'utf8', flag: 'wx' });
+    return true;
+  } catch (error) {
+    if (typeof error === 'object' && error !== null && 'code' in error && (error as { code?: unknown }).code === 'EEXIST') {
+      return false;
+    }
+    throw error;
+  }
+}
+
+/**
+ * Ensures `<workbenchRoot>/tasks/_friday` exists with `AGENTS.md` and `memory.md`.
+ * Uses exclusive-create (`'wx'`) so existing customized files are never overwritten.
+ */
+export async function ensureFridayBootstrap(options: FridayBootstrapOptions): Promise<FridayBootstrapResult> {
+  const resolvedRoot = path.resolve(options.workbenchRoot);
+  const fridayDir = path.join(resolvedRoot, 'tasks', PINNED_FRIDAY_TASK_ID);
+  await fs.mkdir(fridayDir, { recursive: true });
+
+  const createdFiles: FridayBootstrapResult['createdFiles'] = [];
+
+  const agentsContent = buildFridayAgentsTemplate({
+    workbenchRoot: options.workbenchRoot,
+    serverPort: options.serverPort,
+    platform: options.platform,
+  });
+  if (await writeFileIfMissing(path.join(fridayDir, 'AGENTS.md'), agentsContent)) {
+    createdFiles.push('AGENTS.md');
+  }
+
+  const memoryContent = buildFridayMemoryTemplate({
+    workbenchRoot: options.workbenchRoot,
+    platform: options.platform,
+  });
+  if (await writeFileIfMissing(path.join(fridayDir, 'memory.md'), memoryContent)) {
+    createdFiles.push('memory.md');
+  }
+
+  return { fridayDir, createdFiles };
+}
+
+type TasksServiceOptions = {
+  workbenchRoot: string;
+  repository?: WorkbenchTasksRepository;
+  agentsRepository?: WorkbenchAgentsRepository;
+  nodeId?: string;
+  nodeName?: string;
+  serverPort?: number;
+  platform?: NodeJS.Platform;
+  broadcast?: (payload: Record<string, unknown>) => void;
+  listAllPtySnapshots?: typeof listAllManagedPtySnapshots;
+  ensureWorkbenchProject?: (workbenchRoot: string) => string | null;
+  resolveRepoProjectId?: (repoPath: string) => string | null;
+  nativeTitleSyncOptions?: SyncNativeSessionTitleOptions;
+  syncNativeSessionTitle?: (input: SyncNativeSessionTitleInput) => Promise<NativeSessionTitleSyncResult>;
+  getEnsureProjectGroupChannel?: () => EnsureProjectGroupChannelFn | null | undefined;
+  getSyncProjectGroupChannel?: () => SyncProjectGroupChannelFn | null | undefined;
+  getOnProjectMemberNewlyBound?: () => OnProjectMemberNewlyBoundFn | null | undefined;
+};
+
+/**
+ * SQLite-backed task service managing `workbench_tasks` (+ repos, sessions, checklist, artifacts)
+ * and per-task `<workbenchRoot>/tasks/<id>/AGENTS.md` context files.
+ *
+ * Replaces legacy `task.yaml` + `chokidar` directory watching to eliminate Windows `EBUSY`
+ * file-lock contention and concurrent write races.
+ */
+export function createTasksService(options: TasksServiceOptions) {
+  const workbenchRoot = path.resolve(options.workbenchRoot);
+  const tasksRoot = path.join(workbenchRoot, 'tasks');
+  const repository = options.repository ?? workbenchTasksDb;
+  const agentsRepository = options.agentsRepository ?? workbenchAgentsDb;
+  const nodeId = options.nodeId?.trim() || LOCAL_NODE_ID;
+  const resolveNodeName = () => options.nodeName?.trim() || getLocalMachineName();
+  const broadcast = options.broadcast ?? ((payload) => broadcastToConnectedClients(JSON.stringify(payload)));
+  const listAllPtySnapshots = options.listAllPtySnapshots ?? listAllManagedPtySnapshots;
+  const ensureWorkbenchProject = options.ensureWorkbenchProject ?? ((rootPath) => {
+    try {
+      const existing = projectsDb.getProjectPath(rootPath);
+      if (existing && !existing.isArchived) return existing.project_id;
+      const created = projectsDb.createProjectPath(rootPath, path.basename(rootPath));
+      return created.project?.project_id ?? null;
+    } catch {
+      return null;
+    }
+  });
+  const resolveRepoProjectId = options.resolveRepoProjectId ?? ((repoPath) => {
+    try {
+      return projectsDb.getProjectPath(repoPath)?.project_id ?? null;
+    } catch {
+      return null;
+    }
+  });
+  const syncNativeTitle = options.syncNativeSessionTitle
+    ?? ((input: SyncNativeSessionTitleInput) => syncNativeSessionTitle(input, options.nativeTitleSyncOptions));
+
+  function buildTaskIdBySessionIdMap(): Map<string, string> {
+    const map = new Map<string, string>();
+    const allTasks = repository.listTasks({ nodeId, includeArchived: true });
+    for (const candidateTask of allTasks) {
+      for (const session of candidateTask.sessions) {
+        const cleanSid = session.id.trim().toLowerCase();
+        if (cleanSid && !map.has(cleanSid)) {
+          map.set(cleanSid, candidateTask.id);
+        }
+      }
+    }
+    return map;
+  }
+
+  function resolveProjectGroupMembers(
+    projectId: string,
+    precomputedTaskIdBySessionId?: Map<string, string>,
+  ): ProjectGroupChannelMemberInput[] {
+    const activeMembers = agentsRepository.listProjectMembers({
+      projectNodeId: nodeId,
+      projectId,
+      includeUnbound: false,
+    });
+    if (activeMembers.length === 0) return [];
+    const taskIdBySessionId = precomputedTaskIdBySessionId ?? buildTaskIdBySessionIdMap();
+    return activeMembers.map((member) => {
+      const sessionId = member.agent?.sessionId?.trim() || null;
+      const matchedTaskId = sessionId ? (taskIdBySessionId.get(sessionId.toLowerCase()) ?? null) : null;
+      return {
+        agentId: member.agentId,
+        agentNodeId: member.agentNodeId,
+        memberRole: member.memberRole,
+        taskId: matchedTaskId,
+        sessionId,
+        name: member.agent?.name ?? member.agentId,
+        role: member.agent?.role ?? null,
+        avatarPokemonId: member.agent?.avatarPokemonId ?? null,
+      };
+    });
+  }
+
+  async function syncProjectGroupChat(
+    taskId: string,
+    syncOptions?: {
+      onlyIfExists?: boolean;
+      systemNotice?: string | null;
+      announceOnCreate?: boolean;
+    },
+  ): Promise<{ channel: GroupChannelSummary | null; created: boolean } | null> {
+    const syncHandler = options.getSyncProjectGroupChannel?.() ?? null;
+    const ensureHandler = options.getEnsureProjectGroupChannel?.() ?? null;
+    if (!syncHandler && !ensureHandler) {
+      return null;
+    }
+
+    const safeId = assertValidTaskId(taskId);
+    const task = repository.getTask(safeId, nodeId);
+    if (!task || task.parentId || task.id === PINNED_FRIDAY_TASK_ID) {
+      return null;
+    }
+
+    const members = resolveProjectGroupMembers(task.id);
+    if (!syncOptions?.onlyIfExists && members.length === 0) {
+      return null;
+    }
+
+    try {
+      if (syncHandler) {
+        return await syncHandler({
+          projectId: task.id,
+          projectNodeId: task.nodeId,
+          projectTitle: task.title,
+          avatar: task.avatar ?? null,
+          members,
+          onlyIfExists: syncOptions?.onlyIfExists,
+          systemNotice: syncOptions?.systemNotice,
+          announceOnCreate: syncOptions?.announceOnCreate,
+        });
+      }
+      if (syncOptions?.onlyIfExists) {
+        return null;
+      }
+      return await ensureHandler!({
+        projectId: task.id,
+        projectNodeId: task.nodeId,
+        projectTitle: task.title,
+        avatar: task.avatar ?? null,
+        members,
+        systemNotice: syncOptions?.systemNotice,
+        announceOnCreate: syncOptions?.announceOnCreate,
+      });
+    } catch (error) {
+      console.warn(
+        `[WARN] Failed to sync project group chat for "${safeId}":`,
+        error instanceof Error ? error.message : String(error),
+      );
+      return null;
+    }
+  }
+
+  async function backfillActiveProjectGroupChats(): Promise<BackfillActiveProjectGroupChatsResult> {
+    const syncHandler = options.getSyncProjectGroupChannel?.() ?? null;
+    const ensureHandler = options.getEnsureProjectGroupChannel?.() ?? null;
+    if (!syncHandler && !ensureHandler) {
+      return { checkedProjects: 0, createdChannels: [], syncedChannels: [] };
+    }
+
+    const activeTasks = repository.listTasks({ nodeId, includeArchived: false });
+    const topLevelProjects = activeTasks.filter(
+      (task) => !task.parentId && task.id !== PINNED_FRIDAY_TASK_ID && task.status !== 'archived',
+    );
+    const taskIdBySessionId = buildTaskIdBySessionIdMap();
+    const createdChannels: string[] = [];
+    const syncedChannels: string[] = [];
+
+    for (const project of topLevelProjects) {
+      const members = resolveProjectGroupMembers(project.id, taskIdBySessionId);
+      if (members.length === 0) continue;
+      try {
+        const result = syncHandler
+          ? await syncHandler({
+              projectId: project.id,
+              projectNodeId: project.nodeId,
+              projectTitle: project.title,
+              avatar: project.avatar ?? null,
+              members,
+              onlyIfExists: false,
+              announceOnCreate: false,
+              systemNotice: null,
+            })
+          : await ensureHandler!({
+              projectId: project.id,
+              projectNodeId: project.nodeId,
+              projectTitle: project.title,
+              avatar: project.avatar ?? null,
+              members,
+              announceOnCreate: false,
+              systemNotice: null,
+            });
+        if (result.channel) {
+          syncedChannels.push(result.channel.id);
+          if (result.created) {
+            createdChannels.push(result.channel.id);
+          }
+        }
+      } catch (error) {
+        console.warn(
+          `[WARN] Failed to backfill project group chat for "${project.id}":`,
+          error instanceof Error ? error.message : String(error),
+        );
+      }
+    }
+
+    return {
+      checkedProjects: topLevelProjects.length,
+      createdChannels,
+      syncedChannels,
+    };
+  }
+
+  function resolveTaskDir(taskId: string): string {
+    const safeId = assertValidTaskId(taskId);
+    const resolved = path.resolve(tasksRoot, safeId);
+    const normalizedRoot = `${path.resolve(tasksRoot)}${path.sep}`;
+    if (!resolved.startsWith(normalizedRoot)) {
+      throw new AppError('Task path outside tasks root', { code: 'INVALID_TASK_ID', statusCode: 400 });
+    }
+    return resolved;
+  }
+
+  async function listTaskFiles(taskDir: string): Promise<TaskFileItem[]> {
+    const files: TaskFileItem[] = [];
+    const entries = await fs.readdir(taskDir, { withFileTypes: true }).catch(() => []);
+    for (const entry of entries) {
+      if (entry.name.startsWith('.')) continue;
+      const fullPath = path.join(taskDir, entry.name);
+      if (entry.isFile()) {
+        files.push({ name: entry.name, path: fullPath, relativePath: entry.name });
+      } else if (entry.isDirectory() && entry.name === 'sandbox') {
+        const sandboxEntries = await fs.readdir(fullPath, { withFileTypes: true }).catch(() => []);
+        for (const sub of sandboxEntries) {
+          if (!sub.isFile() || sub.name.startsWith('.')) continue;
+          const subPath = path.join(fullPath, sub.name);
+          files.push({ name: sub.name, path: subPath, relativePath: `sandbox/${sub.name}` });
+        }
+      }
+    }
+    files.sort((a, b) => {
+      if (a.relativePath === 'AGENTS.md') return -1;
+      if (b.relativePath === 'AGENTS.md') return 1;
+      if (a.relativePath === 'README.md') return -1;
+      if (b.relativePath === 'README.md') return 1;
+      return a.relativePath.localeCompare(b.relativePath);
+    });
+    return files;
+  }
+
+  /**
+   * Ensures the task directory exists. Only pinned `_friday` auto-generates `tasks/_friday/AGENTS.md`;
+   * ordinary projects (`id !== '_friday'`) manage only project docs (`README.md` / `SUMMARY.md`)
+   * because personal `AGENTS.md` now lives under `workbench/agents/<agentId>/`.
+   * Never deletes or overwrites any existing `AGENTS.md` on disk.
+   */
+  async function ensureTaskAgentsFile(task: { id: string; title: string; description?: string; taskDir: string }): Promise<boolean> {
+    await fs.mkdir(task.taskDir, { recursive: true });
+    if (task.id === PINNED_FRIDAY_TASK_ID) {
+      const content = buildFridayAgentsTemplate({
+        workbenchRoot,
+        serverPort: options.serverPort,
+        platform: options.platform,
+      });
+      return writeFileIfMissing(path.join(task.taskDir, 'AGENTS.md'), content);
+    }
+    return false;
+  }
+
+  function buildLivePtyBySessionMap(): Map<string, ManagedPtyStatusSnapshot> {
+    const map = new Map<string, ManagedPtyStatusSnapshot>();
+    for (const snap of listAllPtySnapshots()) {
+      if (!snap.sessionId || snap.provider === 'plain-shell') continue;
+      const key = snap.sessionId.trim().toLowerCase();
+      const existing = map.get(key);
+      if (!existing || (!existing.alive && snap.alive)) {
+        map.set(key, snap);
+      }
+    }
+    return map;
+  }
+
+  function enrichMembersWithLivePty(
+    members: ProjectMemberRecord[],
+    ptyBySession: Map<string, ManagedPtyStatusSnapshot>,
+  ): ProjectMemberRecord[] {
+    return members.map((member) => {
+      if (!member.agent) return member;
+      const pty = member.agent.sessionId
+        ? ptyBySession.get(member.agent.sessionId.toLowerCase())
+        : undefined;
+      return {
+        ...member,
+        agent: {
+          ...member.agent,
+          alive: pty?.alive ?? false,
+          busy: pty?.busy ?? false,
+        },
+      };
+    });
+  }
+
+  function safeListMembersForTask(
+    taskId: string,
+    ptyBySession: Map<string, ManagedPtyStatusSnapshot>,
+    preloaded?: Map<string, ProjectMemberRecord[]>,
+  ): ProjectMemberRecord[] {
+    if (preloaded) {
+      return enrichMembersWithLivePty(preloaded.get(taskId) ?? [], ptyBySession);
+    }
+    try {
+      return enrichMembersWithLivePty(
+        agentsRepository.listProjectMembers({ projectNodeId: nodeId, projectId: taskId, includeUnbound: false }),
+        ptyBySession,
+      );
+    } catch {
+      return [];
+    }
+  }
+
+  async function hydrateTaskRecord(
+    row: WorkbenchTaskDbRecord,
+    readOptions?: {
+      skipHydration?: boolean;
+      membersByProject?: Map<string, ProjectMemberRecord[]>;
+      ptyBySession?: Map<string, ManagedPtyStatusSnapshot>;
+    },
+  ): Promise<WorkbenchTaskRecord> {
+    const taskDir = row.taskDir?.trim() ? row.taskDir : resolveTaskDir(row.id);
+    const readmePath = path.join(taskDir, 'README.md');
+    const files = await listTaskFiles(taskDir);
+
+    const { sessions: hydratedSessions, backfilled } = readOptions?.skipHydration
+      ? { sessions: row.sessions, backfilled: false }
+      : hydrateSessionLabels(row.sessions);
+
+    if (backfilled) {
+      repository.updateTask(row.id, { sessions: hydratedSessions, updatedAt: row.updatedAt }, nodeId);
+    }
+
+    const ptyBySession = readOptions?.ptyBySession ?? buildLivePtyBySessionMap();
+    const members = safeListMembersForTask(row.id, ptyBySession, readOptions?.membersByProject);
+
+    return {
+      id: row.id,
+      nodeId: row.nodeId,
+      title: row.title,
+      ...(row.parentId ? { parentId: row.parentId } : {}),
+      status: row.status,
+      priority: row.priority,
+      sortOrder: row.sortOrder,
+      description: row.description,
+      avatar: row.avatar ?? null,
+      avatarPokemonId: row.avatarPokemonId,
+      assigneeAgentId: row.assigneeAgentId ?? null,
+      repos: row.repos,
+      sessions: hydratedSessions,
+      members,
+      createdAt: row.createdAt,
+      updatedAt: row.updatedAt,
+      checklist: row.checklist,
+      checklistItems: row.checklistItems,
+      artifacts: row.artifacts,
+      taskDir,
+      readmePath,
+      files,
+    };
+  }
+
+  async function readTask(
+    taskId: string,
+    readOptions?: { skipHydration?: boolean },
+  ): Promise<WorkbenchTaskRecord | null> {
+    const safeId = assertValidTaskId(taskId);
+    const row = repository.getTask(safeId, nodeId);
+    if (!row) return null;
+    return hydrateTaskRecord(row, readOptions);
+  }
+
+  async function validateParentIdForWrite(
+    taskId: string,
+    rawParentId: string | null | undefined,
+    isExistingTask: boolean,
+  ): Promise<string | undefined> {
+    if (rawParentId === null || rawParentId === undefined) {
+      return undefined;
+    }
+    const candidate = rawParentId.trim();
+    if (!candidate) {
+      return undefined;
+    }
+    if (taskId === PINNED_FRIDAY_TASK_ID) {
+      throw new AppError('Pinned task "_friday" cannot be a subtask', {
+        code: 'INVALID_PARENT_TASK',
+        statusCode: 400,
+      });
+    }
+    if (candidate === taskId) {
+      throw new AppError('Task cannot be its own parent', {
+        code: 'INVALID_PARENT_TASK',
+        statusCode: 400,
+      });
+    }
+    if (candidate === PINNED_FRIDAY_TASK_ID) {
+      throw new AppError('Cannot attach subtasks under "_friday"', {
+        code: 'INVALID_PARENT_TASK',
+        statusCode: 400,
+      });
+    }
+    if (!isValidTaskId(candidate) || candidate.includes('..')) {
+      throw new AppError(`Invalid parent task ID "${candidate}"`, {
+        code: 'INVALID_PARENT_TASK',
+        statusCode: 400,
+      });
+    }
+
+    const parent = repository.getTask(candidate, nodeId);
+    if (!parent) {
+      throw new AppError(`Parent task "${candidate}" not found`, {
+        code: 'INVALID_PARENT_TASK',
+        statusCode: 400,
+      });
+    }
+    if (parent.parentId) {
+      throw new AppError('Only 1 level of subtask nesting is supported', {
+        code: 'INVALID_PARENT_TASK',
+        statusCode: 400,
+      });
+    }
+
+    if (isExistingTask && repository.hasChildTasks(taskId, nodeId)) {
+      throw new AppError('A task that already has subtasks cannot become a subtask', {
+        code: 'INVALID_PARENT_TASK',
+        statusCode: 400,
+      });
+    }
+
+    return candidate;
+  }
+
+  async function listAvailableRepos(): Promise<WorkbenchRepoInfo[]> {
+    const entries = await fs.readdir(workbenchRoot, { withFileTypes: true }).catch(() => []);
+    const repos: WorkbenchRepoInfo[] = [];
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue;
+      if (entry.name.startsWith('.') || entry.name === 'tasks' || entry.name === 'agents' || entry.name === 'node_modules') continue;
+      const fullPath = path.join(workbenchRoot, entry.name);
+      repos.push({
+        name: entry.name,
+        path: fullPath,
+        projectId: resolveRepoProjectId(fullPath),
+      });
+    }
+    repos.sort((a, b) => a.name.localeCompare(b.name));
+    return repos;
+  }
+
+  async function listTasksPayload(queryOptions: ListTasksQueryOptions = {}) {
+    const dbRows = repository.listTasks({
+      nodeId,
+      includeArchived: queryOptions.includeArchived,
+      status: queryOptions.status,
+      parentId: queryOptions.parentId,
+      assigneeAgentId: queryOptions.assigneeAgentId,
+      query: queryOptions.query,
+    });
+    const ptyBySession = buildLivePtyBySessionMap();
+    let membersByProject: Map<string, ProjectMemberRecord[]> | undefined;
+    try {
+      membersByProject = agentsRepository.listProjectMembersByNode({
+        projectNodeId: nodeId,
+        includeUnbound: false,
+      });
+    } catch {
+      membersByProject = new Map();
+    }
+    const hydratedTasks = await Promise.all(
+      dbRows.map((row) => hydrateTaskRecord(row, { membersByProject, ptyBySession })),
+    );
+
+    // Only degrade orphaned parentId when listing the full non-filtered tree.
+    const shouldValidateParentLinks = queryOptions.parentId === undefined && !queryOptions.query && !queryOptions.status;
+    const byId = new Map(hydratedTasks.map((task) => [task.id, task]));
+    const tasks: WorkbenchTaskRecord[] = shouldValidateParentLinks
+      ? hydratedTasks.map((task) => {
+          if (!task.parentId) return task;
+          const parent = byId.get(task.parentId);
+          if (!parent || parent.id === task.id || parent.id === PINNED_FRIDAY_TASK_ID || parent.parentId) {
+            const { parentId: _dropped, ...topLevel } = task;
+            return topLevel;
+          }
+          return task;
+        })
+      : hydratedTasks;
+
+    const priorityWeight: Record<TaskPriority, number> = { high: 0, medium: 1, low: 2 };
+    tasks.sort((a, b) => {
+      if (a.id === PINNED_FRIDAY_TASK_ID) return -1;
+      if (b.id === PINNED_FRIDAY_TASK_ID) return 1;
+      const orderDiff = (a.sortOrder ?? 0) - (b.sortOrder ?? 0);
+      if (orderDiff !== 0) return orderDiff;
+      return priorityWeight[a.priority] - priorityWeight[b.priority] || b.updatedAt.localeCompare(a.updatedAt);
+    });
+
+    return {
+      workbenchRoot,
+      workbenchProjectId: ensureWorkbenchProject(workbenchRoot),
+      tasksRoot,
+      tasks,
+      availableRepos: await listAvailableRepos(),
+    };
+  }
+
+  async function createTask(input: CreateTaskInput): Promise<WorkbenchTaskRecord> {
+    const title = input.title.trim();
+    if (!title) {
+      throw new AppError('Task title is required', { code: 'INVALID_TASK_TITLE', statusCode: 400 });
+    }
+
+    await fs.mkdir(tasksRoot, { recursive: true });
+    let id = input.id?.trim() ? assertValidTaskId(input.id) : slugifyTaskId(title);
+    if (!input.id?.trim() && repository.hasTask(id, nodeId)) {
+      id = `${id}-${Date.now().toString(36).slice(-4)}`;
+    }
+    if (repository.hasTask(id, nodeId)) {
+      throw new AppError(`Task "${id}" already exists`, { code: 'TASK_ALREADY_EXISTS', statusCode: 409 });
+    }
+
+    const parentId = await validateParentIdForWrite(id, input.parentId, false);
+    const now = new Date().toISOString();
+    const status = normalizeStatus(input.status, 'in_progress');
+    const priority = normalizePriority(input.priority, 'medium');
+    const repos = normalizeRepos(input.repos);
+    const sessions = normalizeSessions(input.sessions);
+    const description = (input.description ?? input.goal ?? '').trim();
+    const avatar = normalizeProjectAvatar(input.avatar) ?? null;
+    const taskDir = resolveTaskDir(id);
+
+    const createdRow = repository.createTask({
+      id,
+      nodeId,
+      title,
+      parentId: parentId ?? null,
+      status,
+      priority,
+      sortOrder: input.sortOrder ?? 0,
+      description,
+      avatar,
+      avatarPokemonId: input.avatarPokemonId ?? null,
+      assigneeAgentId: input.assigneeAgentId?.trim() || null,
+      taskDir,
+      repos,
+      sessions,
+      checklistItems: input.checklist?.map((item, idx) => ({
+        text: item.text,
+        done: Boolean(item.done),
+        sortOrder: idx,
+      })),
+      createdAt: now,
+      updatedAt: now,
+    });
+
+    if (Array.isArray(input.members) && input.members.length > 0) {
+      for (const member of input.members) {
+        const agentId = member.agentId?.trim();
+        if (!agentId) continue;
+        agentsRepository.bindProjectMember({
+          projectNodeId: nodeId,
+          projectId: id,
+          agentId,
+          agentNodeId: member.agentNodeId?.trim() || nodeId,
+          memberRole: member.memberRole?.trim() || 'member',
+        });
+      }
+    }
+
+    // Ensure task directory exists. Only pinned `_friday` auto-generates `AGENTS.md`;
+    // ordinary project folders only hold project docs (`README.md` / `SUMMARY.md`).
+    await ensureTaskAgentsFile({ id, title, description, taskDir });
+
+    const created = await hydrateTaskRecord(createdRow);
+    broadcast({ type: 'tasks_updated', taskId: id });
+    if (Array.isArray(input.members) && input.members.length > 0) {
+      broadcast({ type: 'agents_updated' });
+      if (!parentId && id !== PINNED_FRIDAY_TASK_ID) {
+        await syncProjectGroupChat(id, {
+          onlyIfExists: false,
+          announceOnCreate: true,
+        });
+      }
+    }
+    return created;
+  }
+
+  async function updateTask(taskId: string, patch: UpdateTaskInput): Promise<WorkbenchTaskRecord> {
+    const safeId = assertValidTaskId(taskId);
+    const existing = repository.getTask(safeId, nodeId);
+    if (!existing) {
+      throw new AppError(`Task "${taskId}" not found`, { code: 'TASK_NOT_FOUND', statusCode: 404 });
+    }
+
+    const nextTitle = patch.title !== undefined ? patch.title.trim() : existing.title;
+    if (!nextTitle) {
+      throw new AppError('Task title cannot be empty', { code: 'INVALID_TASK_TITLE', statusCode: 400 });
+    }
+
+    const nextParentId = patch.parentId !== undefined
+      ? await validateParentIdForWrite(existing.id, patch.parentId, true)
+      : existing.parentId;
+    const nextAvatar = patch.avatar !== undefined
+      ? (normalizeProjectAvatar(patch.avatar) ?? null)
+      : (existing.avatar ?? null);
+
+    const updatedRow = repository.updateTask(
+      existing.id,
+      {
+        title: nextTitle,
+        parentId: nextParentId ?? null,
+        status: patch.status !== undefined ? normalizeStatus(patch.status, existing.status) : existing.status,
+        priority: patch.priority !== undefined ? normalizePriority(patch.priority, existing.priority) : existing.priority,
+        sortOrder: patch.sortOrder !== undefined ? patch.sortOrder : existing.sortOrder,
+        description: patch.description !== undefined ? patch.description.trim() : existing.description,
+        avatar: nextAvatar,
+        avatarPokemonId: patch.avatarPokemonId !== undefined ? patch.avatarPokemonId : existing.avatarPokemonId,
+        assigneeAgentId: patch.assigneeAgentId !== undefined
+          ? (patch.assigneeAgentId?.trim() || null)
+          : existing.assigneeAgentId,
+        repos: patch.repos !== undefined ? normalizeRepos(patch.repos) : undefined,
+        sessions: patch.sessions !== undefined ? normalizeSessions(patch.sessions) : undefined,
+        updatedAt: new Date().toISOString(),
+      },
+      nodeId,
+    );
+
+    const updated = await hydrateTaskRecord(updatedRow!);
+    broadcast({ type: 'tasks_updated', taskId: existing.id });
+    const titleChanged = patch.title !== undefined && nextTitle !== existing.title;
+    const avatarChanged = patch.avatar !== undefined && nextAvatar !== (existing.avatar ?? null);
+    if ((titleChanged || avatarChanged) && !updated.parentId && updated.id !== PINNED_FRIDAY_TASK_ID) {
+      await syncProjectGroupChat(existing.id, { onlyIfExists: true });
+    }
+    return updated;
+  }
+
+  async function bindSession(taskId: string, binding: TaskSessionBinding): Promise<WorkbenchTaskRecord> {
+    const existing = await readTask(taskId);
+    if (!existing) {
+      throw new AppError(`Task "${taskId}" not found`, { code: 'TASK_NOT_FOUND', statusCode: 404 });
+    }
+
+    const normalized = normalizeSessions([binding]);
+    if (normalized.length === 0) {
+      throw new AppError('Valid provider and session id are required', { code: 'INVALID_SESSION_BINDING', statusCode: 400 });
+    }
+
+    const target = normalized[0];
+    const existingIndex = existing.sessions.findIndex((item) => item.provider === target.provider && item.id === target.id);
+    if (existingIndex >= 0) {
+      const current = existing.sessions[existingIndex];
+      const mergedLabel = !isPlaceholderSessionLabel(target.label)
+        ? target.label
+        : current.label ?? target.label;
+      if (current.label === mergedLabel) return existing;
+      const nextSessions = existing.sessions.map((item, idx) => (
+        idx === existingIndex ? { ...item, ...(mergedLabel ? { label: mergedLabel } : {}) } : item
+      ));
+      return updateTask(taskId, { sessions: nextSessions });
+    }
+    return updateTask(taskId, { sessions: [...existing.sessions, target] });
+  }
+
+  async function unbindSession(taskId: string, sessionId: string, provider?: string): Promise<WorkbenchTaskRecord> {
+    const existing = await readTask(taskId);
+    if (!existing) {
+      throw new AppError(`Task "${taskId}" not found`, { code: 'TASK_NOT_FOUND', statusCode: 404 });
+    }
+
+    const nextSessions = existing.sessions.filter((item) => {
+      if (item.id !== sessionId) return true;
+      if (provider && item.provider !== provider) return true;
+      return false;
+    });
+    return updateTask(taskId, { sessions: nextSessions });
+  }
+
+  async function renameSession(
+    taskId: string,
+    sessionId: string,
+    label: string,
+    provider?: LLMProvider,
+  ): Promise<RenameTaskSessionResult> {
+    const cleanSessionId = sessionId.trim();
+    if (!cleanSessionId) {
+      throw new AppError('Session ID is required', { code: 'INVALID_SESSION_ID', statusCode: 400 });
+    }
+    if (provider !== undefined && !VALID_PROVIDERS.has(provider)) {
+      throw new AppError(`Invalid provider "${String(provider)}"`, { code: 'INVALID_PROVIDER', statusCode: 400 });
+    }
+
+    const existing = await readTask(taskId);
+    if (!existing) {
+      throw new AppError(`Task "${taskId}" not found`, { code: 'TASK_NOT_FOUND', statusCode: 404 });
+    }
+
+    let targetIndex = provider
+      ? existing.sessions.findIndex((item) => item.id === cleanSessionId && item.provider === provider)
+      : -1;
+    if (targetIndex < 0) {
+      targetIndex = existing.sessions.findIndex((item) => item.id === cleanSessionId);
+    }
+    if (targetIndex < 0) {
+      throw new AppError(`Session "${cleanSessionId}" not found in task "${taskId}"`, {
+        code: 'SESSION_NOT_FOUND',
+        statusCode: 404,
+      });
+    }
+
+    const targetSession = existing.sessions[targetIndex];
+    const trimmedLabel = label.trim();
+    const nextSessions = existing.sessions.map((item, idx) => {
+      if (idx !== targetIndex) return item;
+      if (trimmedLabel) {
+        return { provider: item.provider, id: item.id, label: trimmedLabel };
+      }
+      return { provider: item.provider, id: item.id };
+    });
+
+    repository.updateTask(
+      existing.id,
+      {
+        sessions: normalizeSessions(nextSessions),
+        updatedAt: new Date().toISOString(),
+      },
+      nodeId,
+    );
+    const updated = await readTask(existing.id, { skipHydration: !trimmedLabel });
+    broadcast({ type: 'tasks_updated', taskId: existing.id });
+
+    if (trimmedLabel) {
+      try {
+        const row = sessionsDb.getSessionById(targetSession.id) ?? sessionsDb.getSessionByProviderSessionId(targetSession.id);
+        if (row) {
+          sessionsDb.updateSessionCustomName(row.session_id, trimmedLabel);
+        }
+      } catch {
+        // Unit tests may exercise tasks.service without an initialized sessions table.
+      }
+    }
+
+    const nativeSync = await syncNativeTitle({
+      provider: targetSession.provider,
+      sessionId: targetSession.id,
+      title: trimmedLabel,
+    });
+
+    return {
+      task: updated!,
+      nativeSync,
+    };
+  }
+
+  async function addChecklistItem(
+    taskId: string,
+    input: { text: string; done?: boolean; sortOrder?: number },
+  ): Promise<{ item: TaskChecklistItem; task: WorkbenchTaskRecord }> {
+    const safeId = assertValidTaskId(taskId);
+    const text = input.text.trim();
+    if (!text) {
+      throw new AppError('Checklist item text is required', { code: 'INVALID_CHECKLIST_ITEM', statusCode: 400 });
+    }
+    const item = repository.addChecklistItem(safeId, { text, done: input.done, sortOrder: input.sortOrder }, nodeId);
+    if (!item) {
+      throw new AppError(`Task "${taskId}" not found`, { code: 'TASK_NOT_FOUND', statusCode: 404 });
+    }
+    const task = (await readTask(safeId))!;
+    broadcast({ type: 'tasks_updated', taskId: safeId });
+    return { item, task };
+  }
+
+  async function updateChecklistItem(
+    taskId: string,
+    itemId: number,
+    patch: { text?: string; done?: boolean; sortOrder?: number },
+  ): Promise<{ item: TaskChecklistItem; task: WorkbenchTaskRecord }> {
+    const safeId = assertValidTaskId(taskId);
+    if (!Number.isInteger(itemId) || itemId <= 0) {
+      throw new AppError('Valid checklist item ID is required', { code: 'INVALID_CHECKLIST_ITEM', statusCode: 400 });
+    }
+    if (patch.text !== undefined && !patch.text.trim()) {
+      throw new AppError('Checklist item text cannot be empty', { code: 'INVALID_CHECKLIST_ITEM', statusCode: 400 });
+    }
+    const item = repository.updateChecklistItem(safeId, itemId, patch, nodeId);
+    if (!item) {
+      throw new AppError(`Checklist item #${itemId} not found in task "${taskId}"`, {
+        code: 'CHECKLIST_ITEM_NOT_FOUND',
+        statusCode: 404,
+      });
+    }
+    const task = (await readTask(safeId))!;
+    broadcast({ type: 'tasks_updated', taskId: safeId });
+    return { item, task };
+  }
+
+  async function deleteChecklistItem(
+    taskId: string,
+    itemId: number,
+  ): Promise<{ deleted: boolean; itemId: number; task: WorkbenchTaskRecord }> {
+    const safeId = assertValidTaskId(taskId);
+    if (!Number.isInteger(itemId) || itemId <= 0) {
+      throw new AppError('Valid checklist item ID is required', { code: 'INVALID_CHECKLIST_ITEM', statusCode: 400 });
+    }
+    const removed = repository.deleteChecklistItem(safeId, itemId, nodeId);
+    if (!removed) {
+      throw new AppError(`Checklist item #${itemId} not found in task "${taskId}"`, {
+        code: 'CHECKLIST_ITEM_NOT_FOUND',
+        statusCode: 404,
+      });
+    }
+    const task = (await readTask(safeId))!;
+    broadcast({ type: 'tasks_updated', taskId: safeId });
+    return { deleted: true, itemId, task };
+  }
+
+  async function addArtifact(
+    taskId: string,
+    input: { path: string; label?: string },
+  ): Promise<{ artifact: TaskArtifact; task: WorkbenchTaskRecord }> {
+    const safeId = assertValidTaskId(taskId);
+    const artifactPath = input.path.trim();
+    if (!artifactPath) {
+      throw new AppError('Artifact path is required', { code: 'INVALID_ARTIFACT', statusCode: 400 });
+    }
+    const artifact = repository.addArtifact(safeId, { path: artifactPath, label: input.label }, nodeId);
+    if (!artifact) {
+      throw new AppError(`Task "${taskId}" not found`, { code: 'TASK_NOT_FOUND', statusCode: 404 });
+    }
+    const task = (await readTask(safeId))!;
+    broadcast({ type: 'tasks_updated', taskId: safeId });
+    return { artifact, task };
+  }
+
+  async function deleteArtifact(
+    taskId: string,
+    artifactId: number,
+  ): Promise<{ deleted: boolean; artifactId: number; task: WorkbenchTaskRecord }> {
+    const safeId = assertValidTaskId(taskId);
+    if (!Number.isInteger(artifactId) || artifactId <= 0) {
+      throw new AppError('Valid artifact ID is required', { code: 'INVALID_ARTIFACT', statusCode: 400 });
+    }
+    const removed = repository.deleteArtifact(safeId, artifactId, nodeId);
+    if (!removed) {
+      throw new AppError(`Artifact #${artifactId} not found in task "${taskId}"`, {
+        code: 'ARTIFACT_NOT_FOUND',
+        statusCode: 404,
+      });
+    }
+    const task = (await readTask(safeId))!;
+    broadcast({ type: 'tasks_updated', taskId: safeId });
+    return { deleted: true, artifactId, task };
+  }
+
+  async function listTaskMembers(
+    taskId: string,
+    options?: { includeUnbound?: boolean },
+  ): Promise<ProjectMemberRecord[]> {
+    const safeId = assertValidTaskId(taskId);
+    if (!repository.hasTask(safeId, nodeId)) {
+      throw new AppError(`Task "${taskId}" not found`, { code: 'TASK_NOT_FOUND', statusCode: 404 });
+    }
+    const ptyBySession = buildLivePtyBySessionMap();
+    const members = agentsRepository.listProjectMembers({
+      projectNodeId: nodeId,
+      projectId: safeId,
+      includeUnbound: Boolean(options?.includeUnbound),
+    });
+    return enrichMembersWithLivePty(members, ptyBySession);
+  }
+
+  async function bindTaskMember(
+    taskId: string,
+    input: TaskMemberBindingInput,
+  ): Promise<{ member: ProjectMemberRecord; task: WorkbenchTaskRecord }> {
+    const safeId = assertValidTaskId(taskId);
+    if (!repository.hasTask(safeId, nodeId)) {
+      throw new AppError(`Task "${taskId}" not found`, { code: 'TASK_NOT_FOUND', statusCode: 404 });
+    }
+    const agentId = input.agentId?.trim() || '';
+    if (!agentId) {
+      throw new AppError('agentId is required', { code: 'INVALID_AGENT_ID', statusCode: 400 });
+    }
+    const agentNodeId = input.agentNodeId?.trim() || nodeId;
+    if (agentNodeId === nodeId && !agentsRepository.hasAgent(agentId)) {
+      throw new AppError(`Agent "${agentId}" not found`, { code: 'AGENT_NOT_FOUND', statusCode: 404 });
+    }
+
+    const existingActiveMembers = agentsRepository.listProjectMembers({
+      projectNodeId: nodeId,
+      projectId: safeId,
+      includeUnbound: false,
+    });
+    const wasAlreadyActive = existingActiveMembers.some(
+      (existingMember) => existingMember.agentId === agentId && existingMember.agentNodeId === agentNodeId,
+    );
+
+    const bound = agentsRepository.bindProjectMember({
+      projectNodeId: nodeId,
+      projectId: safeId,
+      agentId,
+      agentNodeId,
+      memberRole: input.memberRole?.trim() || 'member',
+    });
+    const ptyBySession = buildLivePtyBySessionMap();
+    const member = enrichMembersWithLivePty([bound], ptyBySession)[0];
+    const task = (await readTask(safeId))!;
+    broadcast({ type: 'tasks_updated', taskId: safeId });
+    broadcast({ type: 'agents_updated', agentId });
+    if (!task.parentId && task.id !== PINNED_FRIDAY_TASK_ID) {
+      const displayName = member.agent?.name?.trim() || agentId;
+      await syncProjectGroupChat(safeId, {
+        onlyIfExists: false,
+        announceOnCreate: true,
+        systemNotice: wasAlreadyActive ? null : `已将 ${displayName} 加入项目群`,
+      });
+      if (!wasAlreadyActive && task.status !== 'archived') {
+        const onNewlyBound = options.getOnProjectMemberNewlyBound?.();
+        if (onNewlyBound) {
+          void Promise.resolve(
+            onNewlyBound({
+              projectId: safeId,
+              projectTitle: task.title,
+              projectDir: task.taskDir,
+              repos: task.repos,
+              projectChannelId: `project:${nodeId}:${safeId}`,
+              agentId,
+              agentNodeId,
+              memberRole: member.memberRole || 'member',
+            }),
+          ).catch((error: unknown) => {
+            console.warn(
+              `[WARN] Project onboarding wakeup failed for agent "${agentId}" on project "${safeId}":`,
+              error instanceof Error ? error.message : String(error),
+            );
+          });
+        }
+      }
+    }
+    return { member, task };
+  }
+
+  async function unbindTaskMember(
+    taskId: string,
+    agentId: string,
+  ): Promise<{ removed: boolean; agentId: string; task: WorkbenchTaskRecord }> {
+    const safeId = assertValidTaskId(taskId);
+    if (!repository.hasTask(safeId, nodeId)) {
+      throw new AppError(`Task "${taskId}" not found`, { code: 'TASK_NOT_FOUND', statusCode: 404 });
+    }
+    const cleanAgentId = agentId.trim();
+    if (!cleanAgentId) {
+      throw new AppError('agentId is required', { code: 'INVALID_AGENT_ID', statusCode: 400 });
+    }
+    const existingAgent = agentsRepository.getAgent(cleanAgentId);
+    const displayName = existingAgent?.name?.trim() || cleanAgentId;
+    const removed = agentsRepository.unbindProjectMember({
+      projectNodeId: nodeId,
+      projectId: safeId,
+      agentId: cleanAgentId,
+    });
+    const task = (await readTask(safeId))!;
+    if (removed) {
+      broadcast({ type: 'tasks_updated', taskId: safeId });
+      broadcast({ type: 'agents_updated', agentId: cleanAgentId });
+      if (!task.parentId && task.id !== PINNED_FRIDAY_TASK_ID) {
+        await syncProjectGroupChat(safeId, {
+          onlyIfExists: true,
+          systemNotice: `已将 ${displayName} 移出项目群`,
+        });
+      }
+    }
+    return { removed, agentId: cleanAgentId, task };
+  }
+
+  async function closeTask(
+    taskId: string,
+    closeOptions?: { mode?: TaskCloseMode },
+  ): Promise<CloseTaskResult> {
+    const safeId = assertValidTaskId(taskId);
+    if (safeId === PINNED_FRIDAY_TASK_ID) {
+      throw new AppError('Pinned task "_friday" cannot be closed', {
+        code: 'INVALID_TASK_CLOSE',
+        statusCode: 400,
+      });
+    }
+    const existing = repository.getTask(safeId, nodeId);
+    if (!existing) {
+      throw new AppError(`Task "${taskId}" not found`, { code: 'TASK_NOT_FOUND', statusCode: 404 });
+    }
+
+    const mode: TaskCloseMode = closeOptions?.mode === 'summarize_and_archive'
+      ? 'summarize_and_archive'
+      : 'archive_only';
+    const nowIso = new Date().toISOString();
+    const ptyBySession = buildLivePtyBySessionMap();
+    const rawUnbound = agentsRepository.unbindAllProjectMembers({
+      projectNodeId: nodeId,
+      projectId: safeId,
+      unboundAt: nowIso,
+    });
+    const unboundMembers = enrichMembersWithLivePty(rawUnbound, ptyBySession);
+
+    repository.updateTask(
+      safeId,
+      {
+        status: 'archived',
+        updatedAt: nowIso,
+      },
+      nodeId,
+    );
+
+    const task = (await readTask(safeId))!;
+    broadcast({ type: 'tasks_updated', taskId: safeId });
+    broadcast({ type: 'agents_updated' });
+    if (!existing.parentId && safeId !== PINNED_FRIDAY_TASK_ID) {
+      const unboundNames = unboundMembers
+        .map((member) => member.agent?.name?.trim() || member.agentId)
+        .filter(Boolean);
+      const notice = unboundNames.length > 0
+        ? `项目已结项归档，已将 ${unboundNames.join('、')} 移出项目群`
+        : '项目已结项归档';
+      await syncProjectGroupChat(safeId, {
+        onlyIfExists: true,
+        systemNotice: notice,
+      });
+    }
+
+    return {
+      task,
+      mode,
+      unboundMembers,
+      notifyMembers: mode === 'summarize_and_archive' ? unboundMembers : [],
+    };
+  }
+
+  function listAgentsLocal(queryOptions?: {
+    includeArchived?: boolean;
+    role?: string;
+    query?: string;
+  }): AgentRecord[] {
+    const rows = agentsRepository.listAgents({
+      nodeId,
+      includeArchived: queryOptions?.includeArchived,
+      role: queryOptions?.role,
+      query: queryOptions?.query,
+    });
+    const projectsMap = agentsRepository.listAgentProjectsMap({ agentNodeId: nodeId });
+    const archivedProjectsMap = agentsRepository.listAgentArchivedProjectsMap({ agentNodeId: nodeId });
+    const assignedTasksMap = agentsRepository.listAgentAssignedTasksMap({ nodeId });
+    const ptyBySession = buildLivePtyBySessionMap();
+    const localName = resolveNodeName();
+    return rows.map((row) => {
+      const pty = row.sessionId ? ptyBySession.get(row.sessionId.toLowerCase()) : undefined;
+      const ptyState: GroupMemberPtyState = pty?.state ?? 'unknown';
+      return {
+        ...row,
+        nodeName: localName,
+        projects: projectsMap.get(row.id) ?? [],
+        archivedProjects: archivedProjectsMap.get(row.id) ?? [],
+        assignedTasks: assignedTasksMap.get(row.id) ?? [],
+        alive: pty?.alive ?? false,
+        busy: pty?.busy ?? false,
+        ptyState,
+      };
+    });
+  }
+
+  async function deleteTask(taskId: string): Promise<{ deleted: boolean; id: string }> {
+    const safeId = assertValidTaskId(taskId);
+    const existing = repository.getTask(safeId, nodeId);
+    const taskDir = existing?.taskDir?.trim() ? existing.taskDir : resolveTaskDir(safeId);
+    if (!existing && !fsSync.existsSync(taskDir)) {
+      throw new AppError(`Task "${taskId}" not found`, { code: 'TASK_NOT_FOUND', statusCode: 404 });
+    }
+
+    repository.deleteTask(safeId, nodeId);
+    if (fsSync.existsSync(taskDir)) {
+      await fs.rm(taskDir, { recursive: true, force: true });
+    }
+    broadcast({ type: 'tasks_updated', taskId: safeId });
+    return { deleted: true, id: safeId };
+  }
+
+  /**
+   * Idempotently ensures pinned `_friday/AGENTS.md` exists without overwriting existing files.
+   * Ordinary projects (`id !== '_friday'`) are intentionally skipped because personal `AGENTS.md`
+   * lives under `workbench/agents/<agentId>/` and project folders hold only project docs.
+   */
+  async function backfillTaskAgentsMd(): Promise<string[]> {
+    const fridayTask = repository.getTask(PINNED_FRIDAY_TASK_ID, nodeId);
+    if (!fridayTask || fridayTask.status === 'archived') {
+      return [];
+    }
+    const taskDir = fridayTask.taskDir?.trim() ? fridayTask.taskDir : resolveTaskDir(fridayTask.id);
+    const written = await ensureTaskAgentsFile({
+      id: fridayTask.id,
+      title: fridayTask.title,
+      description: fridayTask.description,
+      taskDir,
+    });
+    return written ? [fridayTask.id] : [];
+  }
+
+  /**
+   * Idempotent startup migration from legacy `<workbenchRoot>/tasks/*\/task.yaml` + `README.md`
+   * into SQLite (`workbench_tasks` + repos + sessions + checklist). Preserves all existing
+   * `README.md` and `sandbox/` files untouched and backfills missing `AGENTS.md` files.
+   */
+  async function migrateLegacyTasksToDatabase(): Promise<LegacyTasksMigrationResult> {
+    await fs.mkdir(tasksRoot, { recursive: true });
+    const entries = await fs.readdir(tasksRoot, { withFileTypes: true }).catch(() => []);
+    const importedTaskIds: string[] = [];
+    const skippedTaskIds: string[] = [];
+    const pendingParents: Array<{ id: string; parentId: string }> = [];
+
+    for (const entry of entries) {
+      if (!entry.isDirectory() || entry.name.startsWith('.') || !isValidTaskId(entry.name)) continue;
+      const taskId = entry.name;
+      if (repository.hasTask(taskId, nodeId)) {
+        // Guard: if `bootstrapFriday()` created an empty `_friday` shell before legacy migration ran,
+        // backfill `sessions` (plus empty `repos`/`description`) from legacy `_friday/task.yaml`
+        // when `_friday` currently has 0 persisted sessions so restart/migration never drops `_friday` sessions.
+        if (taskId === PINNED_FRIDAY_TASK_ID) {
+          const existingFriday = repository.getTask(PINNED_FRIDAY_TASK_ID, nodeId);
+          if (existingFriday && existingFriday.sessions.length === 0) {
+            const yamlPath = path.join(resolveTaskDir(taskId), 'task.yaml');
+            const rawYaml = await fs.readFile(yamlPath, 'utf8').catch(() => '');
+            if (rawYaml.trim()) {
+              let parsed: Record<string, unknown> = {};
+              try {
+                const loaded = loadYaml(rawYaml);
+                if (loaded && typeof loaded === 'object' && !Array.isArray(loaded)) {
+                  parsed = loaded as Record<string, unknown>;
+                }
+              } catch {
+                parsed = {};
+              }
+              const legacySessions = normalizeSessions(parsed.sessions);
+              const legacyRepos = existingFriday.repos.length === 0 ? normalizeRepos(parsed.repos) : [];
+              const legacyDescription = !existingFriday.description && typeof parsed.description === 'string' && parsed.description.trim()
+                ? parsed.description.trim()
+                : '';
+              if (legacySessions.length > 0 || legacyRepos.length > 0 || legacyDescription) {
+                repository.updateTask(
+                  PINNED_FRIDAY_TASK_ID,
+                  {
+                    ...(legacySessions.length > 0 ? { sessions: legacySessions } : {}),
+                    ...(legacyRepos.length > 0 ? { repos: legacyRepos } : {}),
+                    ...(legacyDescription ? { description: legacyDescription } : {}),
+                    updatedAt: typeof parsed.updatedAt === 'string' && parsed.updatedAt
+                      ? parsed.updatedAt
+                      : existingFriday.updatedAt,
+                  },
+                  nodeId,
+                );
+                importedTaskIds.push(taskId);
+                continue;
+              }
+            }
+          }
+        }
+        skippedTaskIds.push(taskId);
+        continue;
+      }
+
+      const taskDir = resolveTaskDir(taskId);
+      const yamlPath = path.join(taskDir, 'task.yaml');
+      const readmePath = path.join(taskDir, 'README.md');
+      const [rawYaml, rawReadme, stat] = await Promise.all([
+        fs.readFile(yamlPath, 'utf8').catch(() => ''),
+        fs.readFile(readmePath, 'utf8').catch(() => ''),
+        fs.stat(taskDir).catch(() => null),
+      ]);
+
+      // Only import directories that actually carry a legacy task.yaml, README.md, or are `_friday`.
+      if (!rawYaml.trim() && !rawReadme.trim() && taskId !== PINNED_FRIDAY_TASK_ID) {
+        skippedTaskIds.push(taskId);
+        continue;
+      }
+
+      let parsed: Record<string, unknown> = {};
+      if (rawYaml.trim()) {
+        try {
+          const loaded = loadYaml(rawYaml);
+          if (loaded && typeof loaded === 'object' && !Array.isArray(loaded)) {
+            parsed = loaded as Record<string, unknown>;
+          }
+        } catch {
+          parsed = {};
+        }
+      }
+
+      const fallbackIso = stat?.mtime?.toISOString() ?? new Date().toISOString();
+      const createdAt = typeof parsed.createdAt === 'string' && parsed.createdAt
+        ? parsed.createdAt
+        : (stat?.birthtime?.toISOString() ?? fallbackIso);
+      const updatedAt = typeof parsed.updatedAt === 'string' && parsed.updatedAt
+        ? parsed.updatedAt
+        : fallbackIso;
+
+      const title = typeof parsed.title === 'string' && parsed.title.trim()
+        ? parsed.title.trim()
+        : (taskId === PINNED_FRIDAY_TASK_ID ? '星期五' : extractTitleFromReadme(rawReadme, taskId));
+      const status = normalizeStatus(parsed.status, 'in_progress');
+      const priority = normalizePriority(parsed.priority, taskId === PINNED_FRIDAY_TASK_ID ? 'high' : 'medium');
+      const repos = normalizeRepos(parsed.repos);
+      const sessions = normalizeSessions(parsed.sessions);
+      const description = typeof parsed.description === 'string' && parsed.description.trim()
+        ? parsed.description.trim()
+        : extractGoalFromReadme(rawReadme);
+      const checklistItems = parseMarkdownChecklistItems(rawReadme);
+      const parentId = normalizeRawParentId(parsed.parentId, taskId);
+
+      repository.createTask({
+        id: taskId,
+        nodeId,
+        title,
+        parentId: null, // Linked in second pass once all directories are imported.
+        status,
+        priority,
+        description,
+        taskDir,
+        repos,
+        sessions,
+        checklistItems: checklistItems.map((item, idx) => ({
+          text: item.text,
+          done: item.done,
+          sortOrder: idx,
+        })),
+        createdAt,
+        updatedAt,
+      });
+
+      if (parentId) {
+        pendingParents.push({ id: taskId, parentId });
+      }
+      importedTaskIds.push(taskId);
+    }
+
+    // Second pass: link valid 1-level parentId relationships without overwriting updatedAt.
+    for (const link of pendingParents) {
+      const parent = repository.getTask(link.parentId, nodeId);
+      const child = repository.getTask(link.id, nodeId);
+      if (parent && child && !parent.parentId && parent.id !== PINNED_FRIDAY_TASK_ID) {
+        repository.updateTask(
+          child.id,
+          { parentId: parent.id, updatedAt: child.updatedAt },
+          nodeId,
+        );
+      }
+    }
+
+    // Always guarantee pinned `_friday` exists in SQLite.
+    if (!repository.hasTask(PINNED_FRIDAY_TASK_ID, nodeId)) {
+      const nowIso = new Date().toISOString();
+      repository.createTask({
+        id: PINNED_FRIDAY_TASK_ID,
+        nodeId,
+        title: '星期五',
+        status: 'in_progress',
+        priority: 'high',
+        taskDir: resolveTaskDir(PINNED_FRIDAY_TASK_ID),
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      });
+      importedTaskIds.push(PINNED_FRIDAY_TASK_ID);
+    }
+
+    const backfilledAgentsTaskIds = await backfillTaskAgentsMd();
+
+    return {
+      importedTaskIds,
+      skippedTaskIds,
+      backfilledAgentsTaskIds,
+    };
+  }
+
+  async function bootstrapFriday(): Promise<FridayBootstrapResult> {
+    const result = await ensureFridayBootstrap({
+      workbenchRoot,
+      serverPort: options.serverPort,
+      platform: options.platform,
+    });
+    try {
+      if (!repository.hasTask(PINNED_FRIDAY_TASK_ID, nodeId)) {
+        const nowIso = new Date().toISOString();
+        repository.createTask({
+          id: PINNED_FRIDAY_TASK_ID,
+          nodeId,
+          title: '星期五',
+          status: 'in_progress',
+          priority: 'high',
+          taskDir: result.fridayDir,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        });
+      }
+    } catch {
+      // Allow bootstrap calls before DB initialization in isolated file-only tests.
+    }
+    return result;
+  }
+
+  return {
+    listTasksPayload,
+    listAvailableRepos,
+    readTask,
+    createTask,
+    updateTask,
+    bindSession,
+    unbindSession,
+    renameSession,
+    addChecklistItem,
+    updateChecklistItem,
+    deleteChecklistItem,
+    addArtifact,
+    deleteArtifact,
+    listTaskMembers,
+    bindTaskMember,
+    unbindTaskMember,
+    closeTask,
+    syncProjectGroupChat,
+    backfillActiveProjectGroupChats,
+    listAgentsLocal,
+    deleteTask,
+    ensureFridayBootstrap: bootstrapFriday,
+    migrateLegacyTasksToDatabase,
+    backfillTaskAgentsMd,
+  };
+}
+
+export type TasksService = ReturnType<typeof createTasksService>;

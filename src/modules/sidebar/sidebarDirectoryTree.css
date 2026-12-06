@@ -1,0 +1,48 @@
+/* VS Code owns tree geometry, scrolling and keyboard navigation. */
+@font-face {
+  font-family: cloudcli-seti;
+  src: url('./assets/seti/seti.woff') format('woff');
+  font-weight: normal;
+  font-style: normal;
+  font-display: block;
+}
+.vscode-directory-tree {
+  --vscode-list-hoverBackground: hsl(var(--accent) / .55);
+  --vscode-list-activeSelectionBackground: hsl(var(--accent));
+  --vscode-list-inactiveSelectionBackground: hsl(var(--accent));
+  --vscode-list-activeSelectionForeground: hsl(var(--foreground));
+  --vscode-list-inactiveSelectionForeground: hsl(var(--foreground));
+  --vscode-list-focusOutline: hsl(var(--primary) / .6);
+  --vscode-list-inactiveFocusOutline: transparent;
+  --vscode-tree-indentGuidesStroke: hsl(var(--border) / .55);
+  --vscode-tree-inactiveIndentGuidesStroke: hsl(var(--border) / .35);
+  --vscode-scrollbarSlider-background: hsl(var(--muted-foreground) / .22);
+  --vscode-scrollbarSlider-hoverBackground: hsl(var(--muted-foreground) / .35);
+  --vscode-scrollbarSlider-activeBackground: hsl(var(--muted-foreground) / .5);
+  font-family: inherit;
+  color: hsl(var(--foreground));
+}
+.vscode-directory-tree .monaco-list { height: 100%; outline: none; }
+.vscode-directory-tree .monaco-list-row { border-radius: 2px; }
+.vscode-directory-tree .monaco-tl-contents { padding-left: 4px; }
+/* Files use the empty twistie slot for their icon, keeping names aligned with sibling folders. */
+.vscode-directory-tree .monaco-tl-contents.vscode-file-row { margin-left: -22px; }
+.vscode-directory-tree .monaco-list-row:hover { background: hsl(var(--accent) / .55); }
+.vscode-directory-tree .monaco-list-row.selected { background: hsl(var(--accent)); }
+.vscode-directory-tree .monaco-list-row.focused { outline: 1px solid hsl(var(--primary) / .6); outline-offset: -1px; }
+/* Base widgets register these two Codicons, but the workbench normally emits
+   their CSS. Keep the original Codicon glyphs when embedding the tree alone. */
+.vscode-directory-tree .codicon-tree-item-expanded::before { content: '\eab4'; }
+.vscode-directory-tree .codicon-tree-item-loading::before { content: '\eb19'; }
+.vscode-directory-tree .monaco-list.always .monaco-tl-indent > .indent-guide { opacity: 1; border-color: hsl(var(--border) / .45); }
+.seti-file-icon { font-family: cloudcli-seti; font-size: 18px; font-style: normal; font-weight: normal; line-height: 1; width: 18px; flex-shrink: 0; text-align: center; display: inline-flex; align-items: center; justify-content: center; }
+/* VS Code-style Git decoration colors tuned for both light and dark themes. */
+.vscode-directory-tree [data-git-status="M"] { color: #b45309; }
+.vscode-directory-tree [data-git-status="A"] { color: #047857; }
+.vscode-directory-tree [data-git-status="U"] { color: #15803d; }
+.vscode-directory-tree [data-git-status="D"] { color: #dc2626; }
+.dark .vscode-directory-tree [data-git-status="M"] { color: #e2c08d; }
+.dark .vscode-directory-tree [data-git-status="A"] { color: #34d399; }
+.dark .vscode-directory-tree [data-git-status="U"] { color: #73c991; }
+.dark .vscode-directory-tree [data-git-status="D"] { color: #f87171; }
+.vscode-directory-tree [data-drop-target] { background: hsl(var(--primary) / .18); outline: 1px solid hsl(var(--primary)); outline-offset: -1px; }

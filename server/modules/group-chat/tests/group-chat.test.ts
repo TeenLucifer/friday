@@ -1,0 +1,3676 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { describe, it } from 'node:test';
+
+import Database from 'better-sqlite3';
+import express from 'express';
+
+import { getOrCreateLocalDispatchToken } from '@/modules/auth/index.js';
+import { createGroupChatRepository } from '@/modules/database/index.js';
+import {
+  buildDmWakeupPrompt,
+  buildMainGroupUserMentionPrompt,
+  buildOwnerWakeupPrompt,
+  buildProjectGroupWakeupPrompt,
+} from '@/modules/group-chat/group-chat.coordinator.js';
+import {
+  buildDmChannelId,
+  buildSessionParticipantKey,
+  createGroupChatCoordinator,
+  createGroupChatMcpRouter,
+  createGroupChatRouter,
+  createGroupChatService,
+  evaluateUserNotificationReason,
+  MAIN_GROUP_CHANNEL_ID,
+  OWNER_READER_ID,
+  resolveProjectGroupWakeTargets,
+  shouldWakeGroupOwner,
+  USER_READER_ID,
+  type GroupWebSocketLike,
+} from '@/modules/group-chat/index.js';
+import type { WorkbenchTaskRecord } from '@/modules/tasks/index.js';
+import { WS_OPEN_STATE, type DispatchManagedPtyInput, type ManagedPtyStatusSnapshot } from '@/modules/websocket/index.js';
+import type { GroupChannelRecord, GroupMessageRecord, GroupNotificationEvent } from '@/shared/types.js';
+
+const GROUP_TABLES_SQL = `
+CREATE TABLE IF NOT EXISTS group_channels (
+    id TEXT PRIMARY KEY NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('group', 'dm')),
+    title TEXT NOT NULL,
+    participants_json TEXT NOT NULL DEFAULT '[]',
+    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+INSERT OR IGNORE INTO group_channels (id, kind, title, participants_json)
+VALUES ('group', 'group', '总工作群', '[]');
+CREATE TABLE IF NOT EXISTS group_messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    msg_uid TEXT NOT NULL UNIQUE,
+    channel_id TEXT NOT NULL DEFAULT 'group',
+    sender_type TEXT NOT NULL CHECK (sender_type IN ('owner', 'member', 'user', 'system')),
+    sender_name TEXT NOT NULL,
+    node_id TEXT NOT NULL DEFAULT 'local',
+    node_name TEXT NOT NULL DEFAULT '',
+    task_id TEXT,
+    task_title TEXT,
+    session_id TEXT,
+    provider TEXT,
+    kind TEXT NOT NULL CHECK (kind IN ('report', 'chat', 'system_fallback')),
+    background TEXT,
+    conclusion TEXT,
+    content TEXT NOT NULL DEFAULT '',
+    artifacts_json TEXT NOT NULL DEFAULT '[]',
+    attachments_json TEXT NOT NULL DEFAULT '[]',
+    mentions_json TEXT NOT NULL DEFAULT '[]',
+    needs_user_attention INTEGER NOT NULL DEFAULT 0,
+    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_group_messages_channel_id ON group_messages(channel_id, id);
+CREATE TABLE IF NOT EXISTS group_cursors (
+    reader_id TEXT PRIMARY KEY NOT NULL,
+    last_message_id INTEGER NOT NULL DEFAULT 0,
+    updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+`;
+
+function createMemoryRepository() {
+  const db = new Database(':memory:');
+  db.exec(GROUP_TABLES_SQL);
+  // Running schema a second time confirms idempotency.
+  db.exec(GROUP_TABLES_SQL);
+  return {
+    db,
+    repository: createGroupChatRepository(() => db),
+  };
+}
+
+function createFakeWs() {
+  const sent: Array<Record<string, unknown>> = [];
+  const listeners = new Map<string, Set<(...args: any[]) => void>>();
+
+  const ws: GroupWebSocketLike & {
+    emit: (event: string, ...args: any[]) => void;
+    sent: Array<Record<string, unknown>>;
+  } = {
+    readyState: WS_OPEN_STATE,
+    sent,
+    send(data: string) {
+      sent.push(JSON.parse(data) as Record<string, unknown>);
+    },
+    on(event: string, listener: (...args: any[]) => void) {
+      let set = listeners.get(event);
+      if (!set) {
+        set = new Set();
+        listeners.set(event, set);
+      }
+      set.add(listener);
+    },
+    off(event: string, listener: (...args: any[]) => void) {
+      listeners.get(event)?.delete(listener);
+    },
+    emit(event: string, ...args: any[]) {
+      for (const listener of [...(listeners.get(event) ?? [])]) {
+        listener(...args);
+      }
+    },
+  };
+
+  return ws;
+}
+
+function makeTask(id: string, title: string, sessions: WorkbenchTaskRecord['sessions'] = []): WorkbenchTaskRecord {
+  const dir = path.join(os.tmpdir(), `friday-test-${id}`);
+  return {
+    id,
+    title,
+    status: 'in_progress',
+    priority: 'medium',
+    repos: [],
+    sessions,
+    createdAt: '2026-12-01T00:00:00.000Z',
+    updatedAt: '2026-12-01T00:00:00.000Z',
+    checklist: { done: 0, total: 0 },
+    taskDir: dir,
+    readmePath: path.join(dir, 'README.md'),
+    files: [],
+  };
+}
+
+function makeSnapshot(overrides: Partial<ManagedPtyStatusSnapshot> = {}): ManagedPtyStatusSnapshot {
+  return {
+    taskId: 'task-a',
+    provider: 'codex',
+    sessionId: 'sess-1',
+    ptyKey: '/tmp/repo_codex_sess-1',
+    cwd: '/tmp/repo',
+    alive: true,
+    attachedClients: 0,
+    busy: false,
+    state: 'idle',
+    turnCompleted: true,
+    recentOutput: 'All checks passed',
+    lastOutputAt: new Date().toISOString(),
+    lastDispatchedAt: new Date(Date.now() - 5_000).toISOString(),
+    userTypingActive: false,
+    externalLockDetected: false,
+    agySummary: null,
+    ...overrides,
+  };
+}
+
+async function startEphemeralServer(app: express.Express): Promise<{ baseUrl: string; close: () => Promise<void> }> {
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => {
+    server.listen(0, '127.0.0.1', () => resolve());
+  });
+  const address = server.address();
+  if (!address || typeof address === 'string') {
+    throw new Error('Failed to bind ephemeral server');
+  }
+  return {
+    baseUrl: `http://127.0.0.1:${address.port}`,
+    close: () => new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve()))),
+  };
+}
+
+describe('group-chat SQLite repository (multi-channel + cursors)', () => {
+  it('persists messages across group & DM channels, deduplicates by msg_uid, paginates, and advances monotonic per-channel cursors', () => {
+    const { db, repository } = createMemoryRepository();
+    try {
+      const first = repository.insertMessage({
+        msgUid: 'uid-1',
+        channelId: MAIN_GROUP_CHANNEL_ID,
+        senderType: 'member',
+        senderName: 'Task A',
+        nodeId: 'local',
+        nodeName: 'MacBook',
+        taskId: 'task-a',
+        taskTitle: '后端开发',
+        sessionId: 'sess-1',
+        provider: 'codex',
+        kind: 'chat',
+        content: '已完成表迁移',
+        artifacts: ['server/index.ts', 'server/index.ts'],
+        mentions: ['星期五'],
+        needsUserAttention: false,
+      });
+
+      assert.equal(first.deduplicated, false);
+      assert.equal(first.message.id, 1);
+      assert.equal(first.message.channelId, 'group');
+      assert.deepEqual(first.message.artifacts, ['server/index.ts']);
+
+      const duplicate = repository.insertMessage({
+        msgUid: 'uid-1',
+        senderType: 'member',
+        senderName: 'Task A',
+        kind: 'chat',
+        content: '重复提交',
+      });
+      assert.equal(duplicate.deduplicated, true);
+      assert.equal(duplicate.message.id, 1);
+
+      repository.insertMessage({
+        channelId: MAIN_GROUP_CHANNEL_ID,
+        senderType: 'owner',
+        senderName: '星期五',
+        kind: 'chat',
+        content: '收到，继续下一步',
+      });
+      repository.insertMessage({
+        channelId: MAIN_GROUP_CHANNEL_ID,
+        senderType: 'user',
+        senderName: '我',
+        kind: 'chat',
+        content: '不错',
+      });
+
+      // Create a DM channel and insert a message inside it.
+      const dmChannelId = buildDmChannelId('task:local:_friday', 'task:local:task-a');
+      repository.upsertChannel({
+        id: dmChannelId,
+        kind: 'dm',
+        title: '星期五 ↔ 后端开发',
+        participants: [
+          { key: 'task:local:_friday', kind: 'owner', nodeId: 'local', taskId: '_friday', label: '星期五' },
+          { key: 'task:local:task-a', kind: 'task', nodeId: 'local', taskId: 'task-a', label: '后端开发' },
+        ],
+      });
+      const dmMsg = repository.insertMessage({
+        channelId: dmChannelId,
+        senderType: 'owner',
+        senderName: '星期五',
+        taskId: '_friday',
+        kind: 'chat',
+        content: '单聊确认一下单测情况',
+      });
+
+      const groupAll = repository.listMessages({ channelId: 'group', limit: 10 });
+      assert.equal(groupAll.messages.length, 3);
+      assert.equal(groupAll.hasMore, false);
+
+      const dmAll = repository.listMessages({ channelId: dmChannelId, limit: 10 });
+      assert.equal(dmAll.messages.length, 1);
+      assert.equal(dmAll.messages[0].id, dmMsg.message.id);
+
+      const sinceOne = repository.listMessages({ channelId: 'group', sinceId: 1, limit: 10 });
+      assert.deepEqual(sinceOne.messages.map((m) => m.id), [2, 3]);
+
+      const beforeThree = repository.listMessages({ channelId: 'group', beforeId: 3, limit: 1 });
+      assert.deepEqual(beforeThree.messages.map((m) => m.id), [2]);
+      assert.equal(beforeThree.hasMore, true);
+
+      // Per-channel unread and global total unread.
+      assert.equal(repository.countUnread(USER_READER_ID, { channelId: 'group', excludeSenderTypes: ['user'] }), 2);
+      assert.equal(repository.countUnread(USER_READER_ID, { channelId: dmChannelId, excludeSenderTypes: ['user'] }), 1);
+      assert.equal(repository.countTotalUnread(USER_READER_ID, { excludeSenderTypes: ['user'] }), 3);
+
+      repository.setCursor(USER_READER_ID, 2, 'group');
+      assert.equal(repository.countUnread(USER_READER_ID, { channelId: 'group', excludeSenderTypes: ['user'] }), 0);
+      assert.equal(repository.countUnread(USER_READER_ID, { channelId: dmChannelId, excludeSenderTypes: ['user'] }), 1);
+      assert.equal(repository.countTotalUnread(USER_READER_ID, { excludeSenderTypes: ['user'] }), 1);
+
+      // Monotonic guard: writing a smaller cursor must not regress.
+      const cursor = repository.setCursor(USER_READER_ID, 1, 'group');
+      assert.equal(cursor.lastMessageId, 2);
+
+      // Channel list pins `'group'` first and returns unread counts.
+      const channels = repository.listChannelsWithSummaries(USER_READER_ID);
+      assert.equal(channels.length, 2);
+      assert.equal(channels[0].id, 'group');
+      assert.equal(channels[0].unreadCount, 0);
+      assert.equal(channels[1].id, dmChannelId);
+      assert.equal(channels[1].unreadCount, 1);
+      assert.equal(channels[1].lastMessageId, dmMsg.message.id);
+    } finally {
+      db.close();
+    }
+  });
+});
+
+describe('group-chat MCP Streamable HTTP /mcp/group & REST multi-channel routes', () => {
+  it('enforces pure-chat schema (no background/conclusion/post_group_report), supports symmetric DMs, and serves /channels & /members', async () => {
+    const { db, repository } = createMemoryRepository();
+    const activeTask = {
+      ...makeTask('task-mcp', 'MCP 联调任务'),
+      repos: ['claudecodeui'],
+      sessions: [
+        { provider: 'agy' as const, id: 'sess-mcp-1', label: '主实现' },
+        { provider: 'codex' as const, id: 'sess-mcp-2', label: '并行审查' },
+      ],
+    };
+    const unassignedTask = {
+      ...makeTask('task-empty', '待派活任务'),
+      repos: ['app-core'],
+      sessions: [],
+    };
+    const doneQuietTask = {
+      ...makeTask('task-done-quiet', '已完成静默任务'),
+      status: 'done' as const,
+      sessions: [{ provider: 'claude' as const, id: 'sess-done-1', label: '归档会话' }],
+    };
+    const doneAliveTask = {
+      ...makeTask('task-done-alive', '已完成但仍在收尾'),
+      status: 'done' as const,
+      sessions: [{ provider: 'agy' as const, id: 'sess-done-live', label: '收尾会话' }],
+    };
+    const allTasks = [makeTask('_friday', '星期五'), activeTask, unassignedTask, doneQuietTask, doneAliveTask];
+
+    const service = createGroupChatService({
+      repository,
+      getNodeId: () => 'local',
+      getNodeName: () => 'Mac-Pro',
+      tasksService: {
+        readTask: async (id) => allTasks.find((task) => task.id === id) ?? null,
+        listTasksPayload: async () => ({
+          workbenchRoot: '/workbench',
+          workbenchProjectId: 'proj-wb',
+          tasksRoot: '/workbench/tasks',
+          tasks: allTasks,
+          availableRepos: [],
+        }),
+      },
+      listTaskPtySnapshots: (taskId) => {
+        if (taskId === 'task-mcp') {
+          return [
+            makeSnapshot({
+              ptyKey: 'pty-mcp-1',
+              taskId: 'task-mcp',
+              provider: 'agy',
+              sessionId: 'sess-mcp-1',
+              alive: true,
+              busy: true,
+              state: 'running',
+            }),
+            makeSnapshot({
+              ptyKey: 'pty-mcp-unbound',
+              taskId: 'task-mcp',
+              provider: 'claude',
+              sessionId: null,
+              alive: true,
+              busy: false,
+              state: 'idle',
+            }),
+            makeSnapshot({
+              ptyKey: 'pty-plain',
+              taskId: 'task-mcp',
+              provider: 'plain-shell',
+              sessionId: null,
+              alive: true,
+              busy: false,
+              state: 'idle',
+            }),
+          ];
+        }
+        if (taskId === 'task-done-alive') {
+          return [
+            makeSnapshot({
+              ptyKey: 'pty-done-live',
+              taskId: 'task-done-alive',
+              provider: 'agy',
+              sessionId: 'sess-done-live',
+              alive: true,
+              busy: false,
+              state: 'idle',
+            }),
+          ];
+        }
+        return [];
+      },
+      listAllPtySnapshots: () => [],
+    });
+
+    const app = express();
+    app.use('/mcp/group', createGroupChatMcpRouter(service));
+    app.use('/api/group', createGroupChatRouter(service));
+
+    const { baseUrl, close } = await startEphemeralServer(app);
+    try {
+      const mcpCall = async (body: Record<string, unknown>) => {
+        const res = await fetch(`${baseUrl}/mcp/group`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Accept: 'application/json, text/event-stream',
+          },
+          body: JSON.stringify(body),
+        });
+        assert.equal(res.status, 200);
+        return (await res.json()) as any;
+      };
+
+      const initResp = await mcpCall({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'initialize',
+        params: {
+          protocolVersion: '2025-03-26',
+          capabilities: {},
+          clientInfo: { name: 'test-client', version: '1.0.0' },
+        },
+      });
+      assert.equal(initResp.result.serverInfo.name, 'friday-group-chat');
+
+      const listResp = await mcpCall({
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'tools/list',
+        params: {},
+      });
+      const tools = listResp.result.tools as Array<{ name: string; inputSchema?: { properties?: Record<string, unknown> } }>;
+      assert.deepEqual(tools.map((t) => t.name).sort(), ['list_group_members', 'read_group_messages', 'send_group_message']);
+
+      // Confirm report-card fields (`background`, `conclusion`) are completely gone from `send_group_message`.
+      const sendTool = tools.find((t) => t.name === 'send_group_message');
+      const props = Object.keys(sendTool?.inputSchema?.properties ?? {});
+      assert.equal(props.includes('background'), false);
+      assert.equal(props.includes('conclusion'), false);
+      assert.ok(props.includes('content'));
+      assert.ok(props.includes('channelId'));
+      assert.ok(props.includes('toTaskId'));
+      assert.ok(props.includes('toNodeId'));
+      assert.ok(props.includes('toMemberId'));
+
+      // 1. Legacy `post_group_report` alias is completely removed.
+      const legacyReportResp = await mcpCall({
+        jsonrpc: '2.0',
+        id: 3,
+        method: 'tools/call',
+        params: {
+          name: 'post_group_report',
+          arguments: { taskId: 'task-mcp', content: 'legacy call' },
+        },
+      });
+      assert.ok(legacyReportResp.error || legacyReportResp.result?.isError);
+
+      // 2. Pure chat message in main group with artifacts writes `kind: 'chat'`.
+      const groupChatResp = await mcpCall({
+        jsonrpc: '2.0',
+        id: 4,
+        method: 'tools/call',
+        params: {
+          name: 'send_group_message',
+          arguments: {
+            taskId: 'task-mcp',
+            sessionId: 'sess-mcp-1',
+            provider: 'agy',
+            content: '已完成多房间后端改造，准备联调。',
+            artifacts: ['server/modules/group-chat/group-chat.service.ts'],
+            mentions: ['星期五'],
+          },
+        },
+      });
+      const parsedGroupChat = JSON.parse(groupChatResp.result.content[0].text);
+      assert.equal(parsedGroupChat.ok, true);
+      assert.equal(parsedGroupChat.channelId, 'group');
+      assert.equal(parsedGroupChat.message.kind, 'chat');
+      assert.equal(parsedGroupChat.message.background, null);
+      assert.equal(parsedGroupChat.message.conclusion, null);
+      assert.equal(parsedGroupChat.message.taskTitle, 'MCP 联调任务');
+      assert.equal(parsedGroupChat.message.nodeName, 'Mac-Pro');
+      assert.deepEqual(parsedGroupChat.message.artifacts, ['server/modules/group-chat/group-chat.service.ts']);
+
+      // 3. Symmetric DM via MCP: `_friday` -> `task-mcp` and `task-mcp` -> `_friday` land in the EXACT same channelId.
+      const dmFromOwner = await mcpCall({
+        jsonrpc: '2.0',
+        id: 5,
+        method: 'tools/call',
+        params: {
+          name: 'send_group_message',
+          arguments: {
+            taskId: '_friday',
+            toTaskId: 'task-mcp',
+            content: '请补充一下单测覆盖范围。',
+          },
+        },
+      });
+      const parsedDm1 = JSON.parse(dmFromOwner.result.content[0].text);
+      assert.equal(parsedDm1.ok, true);
+      assert.equal(parsedDm1.message.senderType, 'owner');
+      assert.equal(parsedDm1.channelId, buildDmChannelId('task:local:_friday', 'task:local:task-mcp'));
+
+      const dmReply = await mcpCall({
+        jsonrpc: '2.0',
+        id: 6,
+        method: 'tools/call',
+        params: {
+          name: 'send_group_message',
+          arguments: {
+            taskId: 'task-mcp',
+            sessionId: 'sess-mcp-1',
+            toTaskId: '_friday',
+            content: '已覆盖全部单测。',
+          },
+        },
+      });
+      const parsedDm2 = JSON.parse(dmReply.result.content[0].text);
+      assert.equal(parsedDm2.ok, true);
+      assert.equal(parsedDm2.channelId, parsedDm1.channelId);
+
+      // 4. `read_group_messages` isolates main group vs DM channel cleanly.
+      const readDmResp = await mcpCall({
+        jsonrpc: '2.0',
+        id: 7,
+        method: 'tools/call',
+        params: {
+          name: 'read_group_messages',
+          arguments: {
+            channelId: parsedDm1.channelId,
+            limit: 10,
+            readerId: USER_READER_ID,
+          },
+        },
+      });
+      const parsedReadDm = JSON.parse(readDmResp.result.content[0].text);
+      assert.equal(parsedReadDm.channelId, parsedDm1.channelId);
+      assert.equal(parsedReadDm.messages.length, 2);
+
+      // 5. REST `/api/group/channels`, `POST /api/group/channels/dm`, `GET/POST /api/group/messages`, `POST /api/group/read`.
+      const authHeaders = {
+        'Content-Type': 'application/json',
+        'X-Dispatch-Token': getOrCreateLocalDispatchToken(),
+      };
+
+      const createUserDmRes = await fetch(`${baseUrl}/api/group/channels/dm`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ toTaskId: 'task-mcp' }),
+      });
+      assert.equal(createUserDmRes.status, 201);
+      const createUserDmJson = (await createUserDmRes.json()) as any;
+      assert.equal(createUserDmJson.created, true);
+      assert.equal(createUserDmJson.channel.kind, 'dm');
+      assert.equal(createUserDmJson.channel.id, buildDmChannelId('user:local', 'task:local:task-mcp'));
+
+      // Re-ensuring the same DM channel returns 200 with created=false.
+      const ensureAgainRes = await fetch(`${baseUrl}/api/group/channels/dm`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ toTaskId: 'task-mcp' }),
+      });
+      assert.equal(ensureAgainRes.status, 200);
+      const ensureAgainJson = (await ensureAgainRes.json()) as any;
+      assert.equal(ensureAgainJson.created, false);
+      assert.equal(ensureAgainJson.channel.id, createUserDmJson.channel.id);
+
+      // Self-DM must be rejected with 400.
+      const selfDmRes = await fetch(`${baseUrl}/api/group/messages`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ senderType: 'member', taskId: 'task-mcp', toTaskId: 'task-mcp', content: 'self' }),
+      });
+      assert.equal(selfDmRes.status, 400);
+
+      const channelsRes = await fetch(`${baseUrl}/api/group/channels`, { headers: authHeaders });
+      assert.equal(channelsRes.status, 200);
+      const channelsJson = (await channelsRes.json()) as any;
+      assert.equal(channelsJson.channels[0].id, 'group');
+      assert.ok(channelsJson.channels.some((c: { id: string }) => c.id === parsedDm1.channelId));
+      assert.equal(channelsJson.totalUnreadCount, 3);
+
+      // Marking DM channel read reduces totalUnreadCount without touching main group unread.
+      const markReadRes = await fetch(`${baseUrl}/api/group/read`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ channelId: parsedDm1.channelId }),
+      });
+      assert.equal(markReadRes.status, 200);
+      const markReadJson = (await markReadRes.json()) as any;
+      assert.equal(markReadJson.channelId, parsedDm1.channelId);
+      assert.equal(markReadJson.unreadCount, 0);
+      assert.equal(markReadJson.totalUnreadCount, 1);
+
+      // 6. `list_group_members` MCP & REST endpoints remain intact.
+      const membersResp = await mcpCall({
+        jsonrpc: '2.0',
+        id: 8,
+        method: 'tools/call',
+        params: {
+          name: 'list_group_members',
+          arguments: { scope: 'local', includeDone: false },
+        },
+      });
+      const parsedMembers = JSON.parse(membersResp.result.content[0].text);
+      const memberIds = parsedMembers.members.map((m: { memberId: string }) => m.memberId);
+      assert.ok(memberIds.includes('local:task-mcp:sess-mcp-1'));
+      assert.ok(memberIds.includes('local:task-mcp:pty:pty-mcp-unbound'));
+      assert.equal(memberIds.includes('local:task-done-quiet:sess-done-1'), false);
+
+      const restMembersRes = await fetch(`${baseUrl}/api/group/members?scope=local&includeDone=true`, {
+        headers: authHeaders,
+      });
+      assert.equal(restMembersRes.status, 200);
+      const restMembers = (await restMembersRes.json()) as any;
+      assert.ok(restMembers.members.some((m: { memberId: string }) => m.memberId === 'local:task-done-quiet:sess-done-1'));
+    } finally {
+      await close();
+      db.close();
+    }
+  });
+});
+
+describe('group-chat anti-disturbance notification routing', () => {
+  it('keeps agent-to-agent DMs and ordinary main-group chats silent for user unless @user, needsUserAttention, or crash', async () => {
+    const { db, repository } = createMemoryRepository();
+    try {
+      const service = createGroupChatService({
+        repository,
+        getNodeName: () => 'MacBook',
+      });
+      const desktopEvents: GroupNotificationEvent[] = [];
+      service.subscribeDesktopNotifications((event) => desktopEvents.push(event));
+
+      const ws = createFakeWs();
+      service.attachWebSocketClient(ws, 'visible');
+
+      // 1. Ordinary main-group member chat: NEVER notifies user.
+      const ordinary = await service.sendMessage({
+        taskId: 'task-1',
+        content: '完成后端表迁移',
+      });
+      assert.equal(ordinary.notification, null);
+      assert.equal(evaluateUserNotificationReason(ordinary.message), null);
+      assert.equal(desktopEvents.length, 0);
+
+      // 2. Agent-to-agent DM without @user / needsUserAttention: NEVER notifies user, still streams over /ws/group.
+      const agentDm = await service.sendMessage({
+        taskId: 'task-1',
+        toTaskId: 'task-2',
+        content: '帮忙核对接口类型定义',
+      });
+      assert.equal(agentDm.notification, null);
+      assert.equal(desktopEvents.length, 0);
+      assert.equal(ws.sent.filter((frame) => frame.type === 'group_chat.notification').length, 0);
+      const dmFrames = ws.sent.filter((frame) => frame.type === 'group_chat.message' && frame.channelId === agentDm.channelId);
+      assert.equal(dmFrames.length, 1);
+
+      // 3. Owner mentions @用户 while browser is visible -> browser Toast only, 0 desktop SSE.
+      const ownerAlert = await service.sendMessage({
+        taskId: '_friday',
+        senderType: 'owner',
+        content: '改造已就绪，@用户 请验收',
+      });
+      assert.equal(ownerAlert.notification?.target, 'browser');
+      assert.equal(ownerAlert.notification?.reason, 'owner_mention');
+      assert.equal(desktopEvents.length, 0);
+      assert.equal(ws.sent.filter((frame) => frame.type === 'group_chat.notification').length, 1);
+
+      // 4. Browser hidden -> desktop SSE receives crash alert with channelId.
+      ws.emit('message', JSON.stringify({ type: 'visibility', visibility: 'hidden' }));
+      assert.equal(service.hasVisibleBrowserClient(), false);
+
+      const errorFallback = await service.postSystemFallback({
+        taskId: 'task-1',
+        sessionId: 'sess-crash',
+        provider: 'codex',
+        content: '进程异常退出 code=1',
+        needsUserAttention: true,
+      });
+      assert.equal(errorFallback.notification?.target, 'desktop');
+      assert.equal(errorFallback.notification?.reason, 'member_error');
+      assert.equal(errorFallback.notification?.channelId, 'group');
+      assert.equal(desktopEvents.length, 1);
+      assert.equal(desktopEvents[0].messageId, errorFallback.message.id);
+    } finally {
+      db.close();
+    }
+  });
+});
+
+describe('group-chat coordinator: main-group owner-only wakeup, DM multi-target wakeup, auto-launch & anti-loop', () => {
+  it('stays silent on normal idle turns and clean exits, and only posts system_fallback on non-zero crash exits', async () => {
+    const { db, repository } = createMemoryRepository();
+    try {
+      const service = createGroupChatService({ repository, getNodeName: () => 'MacBook' });
+      let currentSnapshots: ManagedPtyStatusSnapshot[] = [];
+
+      const coordinator = createGroupChatCoordinator({
+        workbenchRoot: os.tmpdir(),
+        groupChatService: service,
+        tasksService: {
+          readTask: async () => null,
+          bindSession: async () => makeTask('_friday', '星期五'),
+        },
+        listAllPtySnapshots: () => currentSnapshots,
+        subscribePtyLifecycle: () => () => undefined,
+        pollIntervalMs: 0,
+        wakeupDebounceMs: 0,
+      });
+
+      currentSnapshots = [makeSnapshot({ ptyKey: 'pty-1', taskId: 'task-a', sessionId: 'sess-a', busy: true, state: 'running' })];
+      await coordinator.pollManagedPtysOnce();
+      currentSnapshots = [makeSnapshot({ ptyKey: 'pty-1', taskId: 'task-a', sessionId: 'sess-a', busy: false, state: 'idle' })];
+      await coordinator.pollManagedPtysOnce();
+
+      await coordinator.handleLifecycleEvent({
+        type: 'turn_idle',
+        ptyKey: 'pty-1',
+        taskId: 'task-a',
+        provider: 'codex',
+        sessionId: 'sess-a',
+        cwd: os.tmpdir(),
+        recentOutput: 'Done',
+        lastDispatchedAt: Date.now() - 2_000,
+      });
+      await coordinator.handleLifecycleEvent({
+        type: 'exit',
+        ptyKey: 'pty-1',
+        taskId: 'task-a',
+        provider: 'codex',
+        sessionId: 'sess-a',
+        cwd: os.tmpdir(),
+        exitCode: 0,
+        recentOutput: 'Exited cleanly',
+        lastDispatchedAt: Date.now() - 2_000,
+      });
+      await coordinator.handleLifecycleEvent({
+        type: 'exit',
+        ptyKey: 'pty-plain',
+        taskId: 'task-a',
+        provider: 'plain-shell',
+        sessionId: null,
+        cwd: os.tmpdir(),
+        exitCode: 1,
+        recentOutput: 'bash failed',
+        lastDispatchedAt: null,
+      });
+
+      assert.equal(service.readMessages({ limit: 10 }).messages.length, 0);
+
+      await coordinator.handleLifecycleEvent({
+        type: 'exit',
+        ptyKey: 'pty-3',
+        taskId: 'task-c',
+        provider: 'claude',
+        sessionId: 'sess-c',
+        cwd: os.tmpdir(),
+        exitCode: 137,
+        recentOutput: 'OOM killed',
+        lastDispatchedAt: Date.now() - 1000,
+      });
+
+      const afterCrash = service.readMessages({ limit: 10 }).messages;
+      assert.equal(afterCrash.length, 1);
+      assert.equal(afterCrash[0].kind, 'system_fallback');
+      assert.equal(afterCrash[0].needsUserAttention, true);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('main group strictly wakes ONLY _friday (never ordinary worker tasks) and respects typing/busy protection', async () => {
+    const { db, repository } = createMemoryRepository();
+    try {
+      const service = createGroupChatService({ repository, getNodeName: () => 'MacBook' });
+      const fridayTask = makeTask('_friday', '星期五', [{ provider: 'agy', id: 'friday-sess-1', label: 'main' }]);
+      const workerTask = makeTask('task-worker', '后端子任务', [{ provider: 'codex', id: 'worker-sess-1', label: 'impl' }]);
+      let fridayBusy = true;
+      let fridayTyping = false;
+      const dispatches: DispatchManagedPtyInput[] = [];
+
+      const coordinator = createGroupChatCoordinator({
+        workbenchRoot: os.tmpdir(),
+        groupChatService: service,
+        tasksService: {
+          readTask: async (taskId) => (taskId === '_friday' ? fridayTask : taskId === 'task-worker' ? workerTask : null),
+          bindSession: async () => fridayTask,
+        },
+        listTaskPtySnapshots: (taskId) => {
+          if (taskId === '_friday') {
+            return [makeSnapshot({
+              ptyKey: 'friday-pty',
+              taskId: '_friday',
+              provider: 'agy',
+              sessionId: 'friday-sess-1',
+              busy: fridayBusy,
+              state: fridayBusy ? 'running' : 'idle',
+              userTypingActive: fridayTyping,
+            })];
+          }
+          if (taskId === 'task-worker') {
+            return [makeSnapshot({
+              ptyKey: 'worker-pty',
+              taskId: 'task-worker',
+              provider: 'codex',
+              sessionId: 'worker-sess-1',
+              busy: false,
+              state: 'idle',
+            })];
+          }
+          return [];
+        },
+        listAllPtySnapshots: () => [
+          makeSnapshot({
+            ptyKey: 'friday-pty',
+            taskId: '_friday',
+            provider: 'agy',
+            sessionId: 'friday-sess-1',
+            busy: fridayBusy,
+            state: fridayBusy ? 'running' : 'idle',
+            userTypingActive: fridayTyping,
+          }),
+        ],
+        dispatchPty: (input) => {
+          dispatches.push(input);
+          return {
+            status: 'reused',
+            ptyKey: `${input.taskId}-pty`,
+            sessionId: input.sessionId ?? 'new-sess',
+            provider: input.provider,
+            cwd: input.cwd,
+          };
+        },
+        subscribePtyLifecycle: () => () => undefined,
+        pollIntervalMs: 0,
+        wakeupDebounceMs: 0,
+      });
+
+      coordinator.start();
+
+      // Casual user message without @mention wakes neither _friday nor ordinary workers.
+      const casualUser = await service.sendMessage({ senderType: 'user', content: '大家辛苦了' });
+      assert.equal(shouldWakeGroupOwner(casualUser.message), false);
+
+      // Even if an ordinary member @mentions `@task-worker` in the main group, worker must NEVER auto-wake!
+      await service.sendMessage({ taskId: 'task-1', sessionId: 'sess-t1', content: '@task-worker 进度 C1' });
+      const third = await service.sendMessage({ taskId: 'task-2', content: '进度 C2' });
+      await new Promise((resolve) => setTimeout(resolve, 10));
+
+      assert.equal(dispatches.length, 0);
+      assert.equal(coordinator.isOwnerWakeupPending(), true);
+      assert.equal(coordinator.isTaskWakeupPending('task-worker'), false);
+
+      // Typing protection still defers when idle + typing.
+      fridayBusy = false;
+      fridayTyping = true;
+      await coordinator.pollManagedPtysOnce();
+      assert.equal(dispatches.length, 0);
+
+      // Once typing finishes, coalesced wakeup delivers to _friday.
+      fridayTyping = false;
+      await coordinator.pollManagedPtysOnce();
+
+      assert.equal(dispatches.length, 1);
+      assert.equal(dispatches[0].taskId, '_friday');
+      assert.ok(dispatches[0].prompt.includes('member=local:task-1:sess-t1'));
+      assert.ok(dispatches[0].prompt.includes('进度 C1'));
+      assert.ok(dispatches[0].prompt.includes('进度 C2'));
+      assert.equal(repository.getCursor(OWNER_READER_ID).lastMessageId, third.message.id);
+
+      coordinator.stop();
+    } finally {
+      db.close();
+    }
+  });
+
+  it('DM auto-wakes target task (reuses idle PTY, queues when busy, launches default agy at trusted workbenchRoot for unassigned task, forbids self-wakeup)', async () => {
+    const { db, repository } = createMemoryRepository();
+    const fakeWorkbenchRoot = path.resolve(os.tmpdir(), 'friday-dm-wb');
+    try {
+      const service = createGroupChatService({ repository, getNodeName: () => 'MacBook' });
+      const fridayTask = makeTask('_friday', '星期五', [{ provider: 'agy', id: 'friday-sess-1' }]);
+      const busyTask = makeTask('task-busy', '忙碌任务', [{ provider: 'codex', id: 'busy-sess-1' }]);
+      const unassignedTask = makeTask('task-fresh', '全新未启动任务', []);
+      let busyState = true;
+      const dispatches: DispatchManagedPtyInput[] = [];
+      const boundCalls: Array<{ taskId: string; provider: string; id: string }> = [];
+
+      const coordinator = createGroupChatCoordinator({
+        workbenchRoot: fakeWorkbenchRoot,
+        groupChatService: service,
+        tasksService: {
+          readTask: async (id) =>
+            [fridayTask, busyTask, unassignedTask].find((t) => t.id === id) ?? null,
+          bindSession: async (taskId, session) => {
+            boundCalls.push({ taskId, provider: session.provider, id: session.id });
+            unassignedTask.sessions.push(session);
+            return unassignedTask;
+          },
+        },
+        listTaskPtySnapshots: (taskId) => {
+          if (taskId === 'task-busy') {
+            return [makeSnapshot({
+              ptyKey: 'busy-pty',
+              taskId: 'task-busy',
+              provider: 'codex',
+              sessionId: 'busy-sess-1',
+              busy: busyState,
+              state: busyState ? 'running' : 'idle',
+            })];
+          }
+          if (taskId === '_friday') {
+            return [makeSnapshot({
+              ptyKey: 'friday-pty',
+              taskId: '_friday',
+              provider: 'agy',
+              sessionId: 'friday-sess-1',
+              busy: false,
+              state: 'idle',
+            })];
+          }
+          return [];
+        },
+        listAllPtySnapshots: () => [
+          makeSnapshot({
+            ptyKey: 'busy-pty',
+            taskId: 'task-busy',
+            provider: 'codex',
+            sessionId: 'busy-sess-1',
+            busy: busyState,
+            state: busyState ? 'running' : 'idle',
+          }),
+        ],
+        dispatchPty: (input) => {
+          dispatches.push(input);
+          if (!input.sessionId) {
+            input.onSessionBound?.('auto-launched-agy-sess');
+            return {
+              status: 'created',
+              ptyKey: `${input.taskId}-new-pty`,
+              sessionId: 'auto-launched-agy-sess',
+              provider: input.provider,
+              cwd: input.cwd,
+            };
+          }
+          return {
+            status: 'reused',
+            ptyKey: `${input.taskId}-pty`,
+            sessionId: input.sessionId,
+            provider: input.provider,
+            cwd: input.cwd,
+          };
+        },
+        subscribePtyLifecycle: () => () => undefined,
+        pollIntervalMs: 0,
+        wakeupDebounceMs: 0,
+      });
+
+      coordinator.start();
+
+      // 1. `_friday` DMs unassigned `task-fresh` -> auto-launches default `agy` in `task.taskDir` (so CLI loads per-task AGENTS.md) & persists binding; `_friday` NEVER self-wakes!
+      const dmFresh = await service.sendMessage({
+        taskId: '_friday',
+        toTaskId: 'task-fresh',
+        content: '请帮我初始化新模块',
+      });
+      await new Promise((resolve) => setTimeout(resolve, 15));
+
+      assert.equal(dispatches.length, 1);
+      assert.equal(dispatches[0].taskId, 'task-fresh');
+      assert.equal(dispatches[0].provider, 'agy');
+      assert.equal(dispatches[0].sessionId, undefined);
+      assert.equal(dispatches[0].cwd, unassignedTask.taskDir);
+      assert.ok(dispatches[0].prompt.includes(dmFresh.channelId));
+      assert.ok(dispatches[0].prompt.includes('无需再发客套回复'));
+      assert.ok(boundCalls.some((b) => b.taskId === 'task-fresh' && b.id === 'auto-launched-agy-sess'));
+
+      // 2. `_friday` DMs busy `task-busy` -> queued while running, drains once idle.
+      await service.sendMessage({
+        taskId: '_friday',
+        toTaskId: 'task-busy',
+        content: '跑完当前轮后看下日志',
+      });
+      await new Promise((resolve) => setTimeout(resolve, 15));
+
+      assert.equal(dispatches.length, 1);
+      assert.equal(coordinator.isTaskWakeupPending('task-busy'), true);
+
+      busyState = false;
+      await coordinator.pollManagedPtysOnce();
+      assert.equal(dispatches.length, 2);
+      assert.equal(dispatches[1].taskId, 'task-busy');
+      assert.equal(dispatches[1].provider, 'codex');
+      assert.equal(dispatches[1].sessionId, 'busy-sess-1');
+      assert.equal(coordinator.isTaskWakeupPending('task-busy'), false);
+
+      // 3. User interjects in a 2-agent DM and @mentions only one agent -> only mentioned agent wakes!
+      const twoAgentDm = await service.sendMessage({
+        taskId: 'task-busy',
+        toTaskId: 'task-fresh',
+        content: '先对齐一下接口',
+      });
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      const countBeforeInterject = dispatches.length;
+
+      await service.sendMessage({
+        channelId: twoAgentDm.channelId,
+        senderType: 'user',
+        content: '@task-busy 你先暂停，我来改这部分',
+      });
+      await new Promise((resolve) => setTimeout(resolve, 15));
+
+      const afterInterject = dispatches.slice(countBeforeInterject);
+      assert.equal(afterInterject.length, 1);
+      assert.equal(afterInterject[0].taskId, 'task-busy');
+
+      coordinator.stop();
+    } finally {
+      db.close();
+    }
+  });
+
+  it('circuit-breaks excessive consecutive ordinary-agent DM hops, alerts @星期五 in main group, and resets on user intervention', async () => {
+    const { db, repository } = createMemoryRepository();
+    try {
+      const service = createGroupChatService({ repository, getNodeName: () => 'MacBook' });
+      const taskA = makeTask('agent-a', 'Agent A', [{ provider: 'agy', id: 'sess-a' }]);
+      const taskB = makeTask('agent-b', 'Agent B', [{ provider: 'agy', id: 'sess-b' }]);
+      const fridayTask = makeTask('_friday', '星期五', [{ provider: 'agy', id: 'sess-friday' }]);
+      const dispatches: DispatchManagedPtyInput[] = [];
+
+      const coordinator = createGroupChatCoordinator({
+        workbenchRoot: os.tmpdir(),
+        groupChatService: service,
+        tasksService: {
+          readTask: async (id) => ([taskA, taskB, fridayTask].find((t) => t.id === id) ?? null),
+          bindSession: async () => taskA,
+        },
+        listTaskPtySnapshots: (taskId) => [
+          makeSnapshot({
+            ptyKey: `${taskId}-pty`,
+            taskId,
+            provider: 'agy',
+            sessionId: `sess-${taskId}`,
+            busy: false,
+            state: 'idle',
+          }),
+        ],
+        listAllPtySnapshots: () => [],
+        dispatchPty: (input) => {
+          dispatches.push(input);
+          return {
+            status: 'reused',
+            ptyKey: `${input.taskId}-pty`,
+            sessionId: input.sessionId ?? 'sess',
+            provider: input.provider,
+            cwd: input.cwd,
+          };
+        },
+        subscribePtyLifecycle: () => () => undefined,
+        pollIntervalMs: 0,
+        wakeupDebounceMs: 0,
+        maxAgentDmHops: 3,
+      });
+
+      coordinator.start();
+
+      // Hops 1, 2, 3 succeed (alternating agent-a <-> agent-b).
+      const first = await service.sendMessage({ taskId: 'agent-a', toTaskId: 'agent-b', content: 'hop 1' });
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      await service.sendMessage({ channelId: first.channelId, taskId: 'agent-b', content: 'hop 2' });
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      await service.sendMessage({ channelId: first.channelId, taskId: 'agent-a', content: 'hop 3' });
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      assert.equal(dispatches.filter((d) => d.taskId === 'agent-a' || d.taskId === 'agent-b').length, 3);
+
+      // Hop 4 exceeds maxAgentDmHops=3 -> pauses agent DM auto-wakeup and posts alert in `'group'` mentioning `@星期五`.
+      await service.sendMessage({ channelId: first.channelId, taskId: 'agent-b', content: 'hop 4 overflow' });
+      await new Promise((resolve) => setTimeout(resolve, 20));
+
+      assert.equal(dispatches.filter((d) => d.taskId === 'agent-a' || d.taskId === 'agent-b').length, 3);
+      const groupAlerts = service.readMessages({ channelId: 'group', limit: 10 }).messages;
+      assert.ok(groupAlerts.some((m) => m.kind === 'system_fallback' && m.mentions.includes('星期五') && m.content.includes(first.channelId)));
+      assert.ok(dispatches.some((d) => d.taskId === '_friday'));
+
+      // Human intervention resets the hop counter so normal DM wakeup resumes.
+      await service.sendMessage({ channelId: first.channelId, senderType: 'user', content: '@agent-a 继续下一步' });
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      assert.equal(dispatches.filter((d) => d.taskId === 'agent-a' || d.taskId === 'agent-b').length, 4);
+
+      coordinator.stop();
+    } finally {
+      db.close();
+    }
+  });
+
+  it('never swallows queued DM or main-group messages when a busy member or owner posts a reply before turning idle', async () => {
+    const { db, repository } = createMemoryRepository();
+    try {
+      const service = createGroupChatService({ repository, getNodeName: () => 'MacBook' });
+      const fridayTask = makeTask('_friday', '星期五', [{ provider: 'agy', id: 'friday-sess-1' }]);
+      const workerTask = makeTask('task-management', '任务管理', [{ provider: 'agy', id: 'tm-sess-1' }]);
+      let workerBusy = false;
+      let fridayBusy = false;
+      const dispatches: DispatchManagedPtyInput[] = [];
+
+      const coordinator = createGroupChatCoordinator({
+        workbenchRoot: os.tmpdir(),
+        groupChatService: service,
+        tasksService: {
+          readTask: async (id) => (id === '_friday' ? fridayTask : id === 'task-management' ? workerTask : null),
+          bindSession: async () => workerTask,
+        },
+        listTaskPtySnapshots: (taskId) => {
+          if (taskId === 'task-management') {
+            return [makeSnapshot({
+              ptyKey: 'tm-pty',
+              taskId: 'task-management',
+              provider: 'agy',
+              sessionId: 'tm-sess-1',
+              busy: workerBusy,
+              state: workerBusy ? 'running' : 'idle',
+            })];
+          }
+          if (taskId === '_friday') {
+            return [makeSnapshot({
+              ptyKey: 'friday-pty',
+              taskId: '_friday',
+              provider: 'agy',
+              sessionId: 'friday-sess-1',
+              busy: fridayBusy,
+              state: fridayBusy ? 'running' : 'idle',
+            })];
+          }
+          return [];
+        },
+        listAllPtySnapshots: () => [
+          makeSnapshot({
+            ptyKey: 'tm-pty',
+            taskId: 'task-management',
+            provider: 'agy',
+            sessionId: 'tm-sess-1',
+            busy: workerBusy,
+            state: workerBusy ? 'running' : 'idle',
+          }),
+          makeSnapshot({
+            ptyKey: 'friday-pty',
+            taskId: '_friday',
+            provider: 'agy',
+            sessionId: 'friday-sess-1',
+            busy: fridayBusy,
+            state: fridayBusy ? 'running' : 'idle',
+          }),
+        ],
+        dispatchPty: (input) => {
+          dispatches.push(input);
+          return {
+            status: 'reused',
+            ptyKey: `${input.taskId}-pty`,
+            sessionId: input.sessionId ?? 'sess',
+            provider: input.provider,
+            cwd: input.cwd,
+          };
+        },
+        subscribePtyLifecycle: () => () => undefined,
+        pollIntervalMs: 0,
+        wakeupDebounceMs: 0,
+      });
+
+      coordinator.start();
+
+      // --- Part 1: Member DM busy-queue regression ---
+      // 1. `_friday` sends message A -> `task-management` receives it immediately (cursor advances to A).
+      const msgA = await service.sendMessage({
+        taskId: '_friday',
+        toTaskId: 'task-management',
+        content: '消息A：请先处理第一个任务',
+      });
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      assert.equal(dispatches.length, 1);
+      assert.equal(dispatches[0].taskId, 'task-management');
+      assert.equal(repository.getCursor('task:local:task-management', msgA.channelId).lastMessageId, msgA.message.id);
+
+      // 2. `task-management` is now busy working on A; meanwhile `_friday` sends queued messages B and C.
+      workerBusy = true;
+      fridayBusy = true;
+      const msgB = await service.sendMessage({
+        channelId: msgA.channelId,
+        taskId: '_friday',
+        content: '消息B：顺便补上边界校验',
+      });
+      const msgC = await service.sendMessage({
+        channelId: msgA.channelId,
+        taskId: '_friday',
+        content: '消息C：完成后一起验证',
+      });
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      assert.equal(dispatches.length, 1);
+      assert.equal(coordinator.isTaskWakeupPending('task-management'), true);
+
+      // 3. Before turning idle, `task-management` finishes A and replies D!
+      //    Its cursor MUST NOT jump to D and swallow B & C.
+      const msgD = await service.sendMessage({
+        channelId: msgA.channelId,
+        taskId: 'task-management',
+        content: '消息D：任务A已完成汇报',
+      });
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      assert.equal(repository.getCursor('task:local:task-management', msgA.channelId).lastMessageId, msgA.message.id);
+
+      // 4. `task-management` becomes idle -> MUST deliver BOTH B and C in one batch, and MUST NOT include its own D.
+      workerBusy = false;
+      await coordinator.pollManagedPtysOnce();
+      const workerDispatches = dispatches.filter((d) => d.taskId === 'task-management');
+      assert.equal(workerDispatches.length, 2);
+      assert.ok(workerDispatches[1].prompt.includes('消息B：顺便补上边界校验'));
+      assert.ok(workerDispatches[1].prompt.includes('消息C：完成后一起验证'));
+      assert.equal(workerDispatches[1].prompt.includes('消息D：任务A已完成汇报'), false);
+      assert.equal(repository.getCursor('task:local:task-management', msgA.channelId).lastMessageId, msgC.message.id);
+      assert.equal(coordinator.isTaskWakeupPending('task-management'), false);
+
+      // --- Part 2: Owner (`_friday`) busy-queue regression in BOTH main group and DM ---
+      // 5. While `_friday` is still busy, user pings `@星期五` in `'group'`, and `_friday` posts an owner reply in `'group'` AND in DM before turning idle.
+      const userGroupMsg = await service.sendMessage({
+        channelId: MAIN_GROUP_CHANNEL_ID,
+        senderType: 'user',
+        content: '@星期五 中途插一句：记得检查主群队列',
+      });
+      await service.sendMessage({
+        channelId: MAIN_GROUP_CHANNEL_ID,
+        taskId: '_friday',
+        senderType: 'owner',
+        content: '星期五上一轮的群内回复',
+      });
+      await service.sendMessage({
+        channelId: msgA.channelId,
+        taskId: '_friday',
+        senderType: 'owner',
+        content: '星期五上一轮的单聊回复',
+      });
+      await new Promise((resolve) => setTimeout(resolve, 10));
+
+      // Neither main group cursor nor DM cursor for `_friday` should have jumped past undelivered messages (`userGroupMsg` / `msgD`).
+      assert.equal(repository.getCursor(OWNER_READER_ID, MAIN_GROUP_CHANNEL_ID).lastMessageId, 0);
+      assert.equal(repository.getCursor(OWNER_READER_ID, msgA.channelId).lastMessageId, 0);
+
+      // 6. `_friday` turns idle -> drains queued main-group user message AND queued DM reply D without swallowing either!
+      fridayBusy = false;
+      await coordinator.pollManagedPtysOnce();
+      await coordinator.pollManagedPtysOnce();
+
+      const fridayDispatches = dispatches.filter((d) => d.taskId === '_friday');
+      assert.equal(fridayDispatches.length, 2);
+      const combinedFridayPrompts = fridayDispatches.map((d) => d.prompt).join('\n---\n');
+      assert.ok(combinedFridayPrompts.includes('中途插一句：记得检查主群队列'));
+      assert.ok(combinedFridayPrompts.includes('消息D：任务A已完成汇报'));
+      assert.equal(combinedFridayPrompts.includes('星期五上一轮的群内回复'), false);
+      assert.equal(combinedFridayPrompts.includes('星期五上一轮的单聊回复'), false);
+      assert.equal(repository.getCursor(OWNER_READER_ID, MAIN_GROUP_CHANNEL_ID).lastMessageId, userGroupMsg.message.id);
+      assert.equal(repository.getCursor(OWNER_READER_ID, msgA.channelId).lastMessageId, msgD.message.id);
+
+      coordinator.stop();
+    } finally {
+      db.close();
+    }
+  });
+
+  it('supports session-level DMs across parallel sessions under the same task without cross-talk, including sibling-session DMs and cold resume', async () => {
+    const { db, repository } = createMemoryRepository();
+    try {
+      const adasTask = makeTask('adas-development', '智驾开发', [
+        { provider: 'agy', id: 'sess-a', label: '感知联调' },
+        { provider: 'codex', id: 'sess-b', label: '规控压测' },
+        { provider: 'claude', id: 'sess-c' }, // unlabeled -> falls back to taskTitle
+      ]);
+      const fridayTask = makeTask('_friday', '星期五', [{ provider: 'agy', id: 'friday-sess-1', label: '总控' }]);
+      const service = createGroupChatService({
+        repository,
+        getNodeName: () => 'MacBook',
+        tasksService: {
+          readTask: async (id) => (id === 'adas-development' ? adasTask : id === '_friday' ? fridayTask : null),
+        },
+      });
+
+      let sessABusy = true;
+      let sessBAlive = true;
+      const dispatches: DispatchManagedPtyInput[] = [];
+
+      const coordinator = createGroupChatCoordinator({
+        workbenchRoot: os.tmpdir(),
+        groupChatService: service,
+        tasksService: {
+          readTask: async (id) => (id === 'adas-development' ? adasTask : id === '_friday' ? fridayTask : null),
+          bindSession: async () => adasTask,
+        },
+        listTaskPtySnapshots: (taskId) => {
+          if (taskId !== 'adas-development') return [];
+          const list: ManagedPtyStatusSnapshot[] = [
+            makeSnapshot({
+              ptyKey: 'adas-pty-a',
+              taskId: 'adas-development',
+              provider: 'agy',
+              sessionId: 'sess-a',
+              alive: true,
+              busy: sessABusy,
+              state: sessABusy ? 'running' : 'idle',
+            }),
+          ];
+          if (sessBAlive) {
+            list.push(
+              makeSnapshot({
+                ptyKey: 'adas-pty-b',
+                taskId: 'adas-development',
+                provider: 'codex',
+                sessionId: 'sess-b',
+                alive: true,
+                busy: false,
+                state: 'idle',
+              }),
+            );
+          }
+          return list;
+        },
+        listAllPtySnapshots: () => [
+          makeSnapshot({
+            ptyKey: 'adas-pty-a',
+            taskId: 'adas-development',
+            provider: 'agy',
+            sessionId: 'sess-a',
+            alive: true,
+            busy: sessABusy,
+            state: sessABusy ? 'running' : 'idle',
+          }),
+        ],
+        dispatchPty: (input) => {
+          dispatches.push(input);
+          return {
+            status: input.sessionId === 'sess-b' && !sessBAlive ? 'created' : 'reused',
+            ptyKey: `pty-${input.sessionId ?? 'new'}`,
+            sessionId: input.sessionId ?? 'new-sess',
+            provider: input.provider,
+            cwd: input.cwd,
+          };
+        },
+        subscribePtyLifecycle: () => () => undefined,
+        pollIntervalMs: 0,
+        wakeupDebounceMs: 0,
+      });
+
+      coordinator.start();
+
+      // 1. User opens session-level DM via `toMemberId` (labeled) and `toSessionId` (unlabeled fallback) vs legacy task-level DM.
+      const dmUserA = await service.ensureDmChannel({ toMemberId: 'local:adas-development:sess-a' });
+      const dmUserC = await service.ensureDmChannel({ toTaskId: 'adas-development', toSessionId: 'sess-c' });
+      const dmUserTaskLegacy = await service.ensureDmChannel({ toTaskId: 'adas-development' });
+
+      assert.equal(dmUserA.channel.id, buildDmChannelId('user:local', buildSessionParticipantKey('local', 'adas-development', 'sess-a')));
+      const partA = dmUserA.channel.participants.find((p) => p.kind === 'session');
+      assert.equal(partA?.sessionId, 'sess-a');
+      assert.equal(partA?.sessionLabel, '感知联调');
+      assert.equal(partA?.taskTitle, '智驾开发');
+      assert.equal(partA?.label, '感知联调');
+
+      const partC = dmUserC.channel.participants.find((p) => p.kind === 'session');
+      assert.equal(partC?.sessionId, 'sess-c');
+      assert.equal(partC?.label, '智驾开发'); // unlabeled falls back to taskTitle
+
+      assert.equal(dmUserTaskLegacy.channel.id, buildDmChannelId('user:local', 'task:local:adas-development'));
+
+      // 2. `_friday` DMs busy `sess-a` -> queued ONLY for `sess-a`. Meanwhile `_friday` DMs idle `sess-b` -> `sess-b` wakes IMMEDIATELY!
+      const dmFridayA = await service.sendMessage({
+        taskId: '_friday',
+        toMemberId: 'local:adas-development:sess-a',
+        content: '给感知联调的新任务',
+      });
+      const dmFridayB = await service.sendMessage({
+        taskId: '_friday',
+        toTaskId: 'adas-development',
+        toSessionId: 'sess-b',
+        content: '给规控压测的新任务',
+      });
+      await new Promise((resolve) => setTimeout(resolve, 15));
+
+      assert.notEqual(dmFridayA.channelId, dmFridayB.channelId);
+      assert.equal(coordinator.isTaskWakeupPending('adas-development', 'sess-a'), true);
+      assert.equal(coordinator.isTaskWakeupPending('adas-development', 'sess-b'), false);
+      assert.equal(dispatches.length, 1);
+      assert.equal(dispatches[0].taskId, 'adas-development');
+      assert.equal(dispatches[0].sessionId, 'sess-b');
+      assert.equal(dispatches[0].provider, 'codex');
+      assert.ok(dispatches[0].prompt.includes('给规控压测的新任务'));
+
+      // 3. `sess-a` turns idle -> drains ONLY `sess-a`'s queued DM (never mixes with `sess-b`).
+      sessABusy = false;
+      await coordinator.pollManagedPtysOnce();
+      assert.equal(dispatches.length, 2);
+      assert.equal(dispatches[1].sessionId, 'sess-a');
+      assert.equal(dispatches[1].provider, 'agy');
+      assert.ok(dispatches[1].prompt.includes('给感知联调的新任务'));
+
+      // 4. Parallel sibling sessions `sess-a` <-> `sess-b` DM each other directly under the SAME task!
+      const siblingDm1 = await service.sendMessage({
+        taskId: 'adas-development',
+        sessionId: 'sess-a',
+        toTaskId: 'adas-development',
+        toSessionId: 'sess-b',
+        content: '感知模块输出格式已就绪，请规控联调',
+      });
+      await new Promise((resolve) => setTimeout(resolve, 15));
+
+      assert.equal(
+        siblingDm1.channelId,
+        buildDmChannelId(
+          buildSessionParticipantKey('local', 'adas-development', 'sess-a'),
+          buildSessionParticipantKey('local', 'adas-development', 'sess-b'),
+        ),
+      );
+      assert.equal(dispatches.length, 3);
+      assert.equal(dispatches[2].sessionId, 'sess-b');
+      assert.ok(dispatches[2].prompt.includes('感知模块输出格式已就绪'));
+
+      // `sess-b` replies via toSessionId='sess-a' -> hits EXACT SAME symmetric channel and wakes ONLY `sess-a`!
+      const siblingDm2 = await service.sendMessage({
+        taskId: 'adas-development',
+        sessionId: 'sess-b',
+        toTaskId: 'adas-development',
+        toSessionId: 'sess-a',
+        content: '收到，规控已接入验证',
+      });
+      await new Promise((resolve) => setTimeout(resolve, 15));
+
+      assert.equal(siblingDm2.channelId, siblingDm1.channelId);
+      assert.equal(dispatches.length, 4);
+      assert.equal(dispatches[3].sessionId, 'sess-a');
+      assert.ok(dispatches[3].prompt.includes('收到，规控已接入验证'));
+
+      // 5. Cold resume: when `sess-b` has hibernated (no live PTY), DM to `sess-b` precisely cold-resumes `sess-b` (codex)!
+      sessBAlive = false;
+      await service.sendMessage({
+        channelId: dmFridayB.channelId,
+        taskId: '_friday',
+        content: '休眠冷唤醒规控压测',
+      });
+      await new Promise((resolve) => setTimeout(resolve, 15));
+
+      assert.equal(dispatches.length, 5);
+      assert.equal(dispatches[4].sessionId, 'sess-b');
+      assert.equal(dispatches[4].provider, 'codex');
+      assert.ok(dispatches[4].prompt.includes('休眠冷唤醒规控压测'));
+
+      coordinator.stop();
+    } finally {
+      db.close();
+    }
+  });
+
+  it('allows boss (user) to @mention any specific session/member in main group for precise wakeup while blocking member-to-member main-group wakeups', async () => {
+    const { db, repository } = createMemoryRepository();
+    try {
+      const adasTask = makeTask('adas-development', '智驾开发', [
+        { provider: 'agy', id: 'sess-1', label: '感知联调' },
+        { provider: 'codex', id: 'sess-2', label: '规控压测' },
+      ]);
+      const fridayTask = makeTask('_friday', '星期五', [{ provider: 'agy', id: 'friday-sess-1', label: '总控' }]);
+      const allTasks = [fridayTask, adasTask];
+
+      const service = createGroupChatService({
+        repository,
+        getNodeName: () => 'MacBook',
+        tasksService: {
+          readTask: async (id) => allTasks.find((t) => t.id === id) ?? null,
+          listTasksPayload: async () => ({
+            workbenchRoot: '/workbench',
+            workbenchProjectId: 'proj-wb',
+            tasksRoot: '/workbench/tasks',
+            tasks: allTasks,
+            availableRepos: [],
+          }),
+        },
+        listTaskPtySnapshots: (taskId) => {
+          if (taskId === 'adas-development') {
+            return [
+              makeSnapshot({ ptyKey: 'adas-pty-1', taskId: 'adas-development', provider: 'agy', sessionId: 'sess-1', busy: false, state: 'idle' }),
+              makeSnapshot({ ptyKey: 'adas-pty-2', taskId: 'adas-development', provider: 'codex', sessionId: 'sess-2', busy: false, state: 'idle' }),
+            ];
+          }
+          if (taskId === '_friday') {
+            return [makeSnapshot({ ptyKey: 'friday-pty', taskId: '_friday', provider: 'agy', sessionId: 'friday-sess-1', busy: false, state: 'idle' })];
+          }
+          return [];
+        },
+        listAllPtySnapshots: () => [],
+      });
+
+      const dispatches: DispatchManagedPtyInput[] = [];
+      const coordinator = createGroupChatCoordinator({
+        workbenchRoot: os.tmpdir(),
+        groupChatService: service,
+        tasksService: {
+          readTask: async (id) => allTasks.find((t) => t.id === id) ?? null,
+          bindSession: async () => adasTask,
+        },
+        listTaskPtySnapshots: (taskId) => {
+          if (taskId === 'adas-development') {
+            return [
+              makeSnapshot({ ptyKey: 'adas-pty-1', taskId: 'adas-development', provider: 'agy', sessionId: 'sess-1', busy: false, state: 'idle' }),
+              makeSnapshot({ ptyKey: 'adas-pty-2', taskId: 'adas-development', provider: 'codex', sessionId: 'sess-2', busy: false, state: 'idle' }),
+            ];
+          }
+          if (taskId === '_friday') {
+            return [makeSnapshot({ ptyKey: 'friday-pty', taskId: '_friday', provider: 'agy', sessionId: 'friday-sess-1', busy: false, state: 'idle' })];
+          }
+          return [];
+        },
+        listAllPtySnapshots: () => [],
+        dispatchPty: (input) => {
+          dispatches.push(input);
+          return {
+            status: 'reused',
+            ptyKey: `pty-${input.sessionId ?? input.taskId}`,
+            sessionId: input.sessionId ?? 'sess',
+            provider: input.provider,
+            cwd: input.cwd,
+          };
+        },
+        subscribePtyLifecycle: () => () => undefined,
+        pollIntervalMs: 0,
+        wakeupDebounceMs: 0,
+      });
+
+      coordinator.start();
+
+      // Seed earlier unrelated chatter in main group to prove worker ONLY receives boss's @ ping.
+      await service.sendMessage({ taskId: 'other-task', content: '历史无关群聊消息不应该发给被点名成员' });
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      assert.equal(dispatches.length, 1);
+      assert.equal(dispatches[0].taskId, '_friday');
+
+      // 1. Ordinary member @mentions another member in main group -> wakes ONLY `_friday`, NEVER wakes `sess-1` or `sess-2`!
+      await service.sendMessage({
+        taskId: 'other-task',
+        content: '@local:adas-development:sess-1 @感知联调 @adas-development 普通成员群内点名不应唤醒你',
+        mentions: ['local:adas-development:sess-1', '感知联调', 'adas-development'],
+      });
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      assert.equal(dispatches.filter((d) => d.taskId === 'adas-development').length, 0);
+      assert.equal(dispatches.filter((d) => d.taskId === '_friday').length, 2);
+
+      // 2. Boss (user) mentions explicit `memberId` in main group -> wakes ONLY `sess-1` with `[总工作群 · 老板 @了你]`, never `_friday` or `sess-2`!
+      await service.sendMessage({
+        senderType: 'user',
+        content: '请帮我核查感知延迟',
+        mentions: ['local:adas-development:sess-1'],
+      });
+      await new Promise((resolve) => setTimeout(resolve, 25));
+
+      const adasDispatches1 = dispatches.filter((d) => d.taskId === 'adas-development');
+      assert.equal(adasDispatches1.length, 1);
+      assert.equal(adasDispatches1[0].sessionId, 'sess-1');
+      assert.ok(adasDispatches1[0].prompt.includes('[总工作群 · 老板 @了你'));
+      assert.ok(adasDispatches1[0].prompt.includes('请帮我核查感知延迟'));
+      assert.equal(adasDispatches1[0].prompt.includes('历史无关群聊消息不应该发给被点名成员'), false);
+      assert.equal(dispatches.filter((d) => d.taskId === '_friday').length, 2);
+
+      // 3. Boss mentions by inline `@sessionLabel` (`@规控压测`) -> wakes ONLY `sess-2`!
+      await service.sendMessage({
+        senderType: 'user',
+        content: '@规控压测 顺便跑一轮回归',
+      });
+      await new Promise((resolve) => setTimeout(resolve, 25));
+
+      const adasDispatches2 = dispatches.filter((d) => d.taskId === 'adas-development');
+      assert.equal(adasDispatches2.length, 2);
+      assert.equal(adasDispatches2[1].sessionId, 'sess-2');
+      assert.equal(adasDispatches2[1].provider, 'codex');
+      assert.ok(adasDispatches2[1].prompt.includes('[总工作群 · 老板 @了你'));
+
+      // 4. Boss mentions remote node memberId -> local machine does NOT wake any local member!
+      const countBeforeRemoteMention = dispatches.length;
+      await service.sendMessage({
+        senderType: 'user',
+        content: '远端节点任务请检查',
+        mentions: ['node-remote-win:adas-development:sess-1'],
+      });
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      assert.equal(dispatches.length, countBeforeRemoteMention);
+
+      // 5. Boss mentions BOTH `@星期五` and `@感知联调` -> wakes BOTH `_friday` and `sess-1`!
+      await service.sendMessage({
+        senderType: 'user',
+        content: '@星期五 @感知联调 一起对齐一下上线窗口',
+      });
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      assert.equal(dispatches.filter((d) => d.taskId === '_friday').length, 3);
+      assert.equal(dispatches.filter((d) => d.taskId === 'adas-development' && d.sessionId === 'sess-1').length, 2);
+
+      coordinator.stop();
+    } finally {
+      db.close();
+    }
+  });
+
+  it('precisely wakes targeted _friday sessions (@星期五-high / fast / local:_friday:<sid>) without double-wakeup, preserves generic @星期五, and blocks non-user escalation', async () => {
+    const { db, repository } = createMemoryRepository();
+    try {
+      const fridayTask = makeTask('_friday', '星期五', [
+        { provider: 'agy', id: 'friday-high-sid', label: 'high' },
+        { provider: 'agy', id: 'friday-medium-sid', label: '星期五-medium' },
+        { provider: 'codex', id: 'friday-fast-sid', label: 'fast' },
+      ]);
+      const adasTask = makeTask('adas-development', 'ADAS 开发', [
+        { provider: 'agy', id: 'adas-sess-1', label: '感知联调' },
+      ]);
+      const allTasks = [fridayTask, adasTask];
+
+      const makeOwnerSnap = (sessionId: string, provider: 'agy' | 'codex'): ManagedPtyStatusSnapshot => ({
+        taskId: '_friday',
+        provider,
+        sessionId,
+        ptyKey: `pty-${sessionId}`,
+        cwd: os.tmpdir(),
+        alive: true,
+        attachedClients: 0,
+        busy: false,
+        state: 'idle',
+        turnCompleted: true,
+        recentOutput: '',
+        lastOutputAt: new Date().toISOString(),
+        lastDispatchedAt: null,
+        userTypingActive: false,
+        externalLockDetected: false,
+        agySummary: null,
+      });
+
+      const listSnapshots = (taskId: string): ManagedPtyStatusSnapshot[] => {
+        if (taskId === '_friday') {
+          return [
+            makeOwnerSnap('friday-high-sid', 'agy'),
+            makeOwnerSnap('friday-medium-sid', 'agy'),
+            makeOwnerSnap('friday-fast-sid', 'codex'),
+          ];
+        }
+        if (taskId === 'adas-development') {
+          return [
+            {
+              ...makeOwnerSnap('adas-sess-1', 'agy'),
+              taskId: 'adas-development',
+              ptyKey: 'pty-adas-1',
+            },
+          ];
+        }
+        return [];
+      };
+
+      const service = createGroupChatService({
+        repository,
+        getNodeName: () => 'Mac-Hub',
+        tasksService: {
+          readTask: async (id) => allTasks.find((t) => t.id === id) ?? null,
+          listTasksPayload: async () => ({
+            workbenchRoot: os.tmpdir(),
+            workbenchProjectId: 'proj-wb',
+            tasksRoot: path.join(os.tmpdir(), 'tasks'),
+            tasks: allTasks,
+            availableRepos: [],
+          }),
+        },
+        listTaskPtySnapshots: listSnapshots,
+        listAllPtySnapshots: () => [],
+      });
+
+      const dispatches: DispatchManagedPtyInput[] = [];
+      const coordinator = createGroupChatCoordinator({
+        workbenchRoot: os.tmpdir(),
+        groupChatService: service,
+        tasksService: {
+          readTask: async (id) => allTasks.find((t) => t.id === id) ?? null,
+          bindSession: async () => fridayTask,
+        },
+        listTaskPtySnapshots: listSnapshots,
+        listAllPtySnapshots: () => [],
+        dispatchPty: (input) => {
+          dispatches.push(input);
+          return {
+            status: 'reused',
+            ptyKey: `pty-${input.sessionId ?? input.taskId}`,
+            sessionId: input.sessionId ?? 'friday-high-sid',
+            provider: input.provider,
+            cwd: input.cwd,
+          };
+        },
+        subscribePtyLifecycle: () => () => undefined,
+        pollIntervalMs: 0,
+        wakeupDebounceMs: 0,
+      });
+
+      coordinator.start();
+
+      // 1. User mentions explicit memberId + display alias (`["local:_friday:friday-high-sid", "星期五-high"]`)
+      //    -> wakes ONLY `friday-high-sid` ONCE (strictly no double wakeup!).
+      const msgHigh = await service.sendMessage({
+        senderType: 'user',
+        content: '@星期五-high 紧急核查一下总群断档',
+        mentions: ['local:_friday:friday-high-sid', '星期五-high'],
+      });
+      assert.equal(shouldWakeGroupOwner(msgHigh.message), true);
+      await new Promise((resolve) => setTimeout(resolve, 30));
+
+      assert.equal(dispatches.length, 1);
+      assert.equal(dispatches[0].taskId, '_friday');
+      assert.equal(dispatches[0].sessionId, 'friday-high-sid');
+      assert.equal(dispatches[0].provider, 'agy');
+      assert.ok(dispatches[0].prompt.includes('[总工作群新消息'));
+      assert.ok(dispatches[0].prompt.includes('紧急核查一下总群断档'));
+      assert.equal(repository.getCursor(OWNER_READER_ID, MAIN_GROUP_CHANNEL_ID).lastMessageId, msgHigh.message.id);
+
+      // 2. User posts plain inline `@星期五-fast` (no explicit mentions array) -> wakes ONLY `friday-fast-sid` (`codex`) ONCE!
+      const msgFast = await service.sendMessage({
+        senderType: 'user',
+        content: '@星期五-fast 顺手查一下日志',
+      });
+      assert.equal(shouldWakeGroupOwner(msgFast.message), true);
+      await new Promise((resolve) => setTimeout(resolve, 30));
+
+      assert.equal(dispatches.length, 2);
+      assert.equal(dispatches[1].taskId, '_friday');
+      assert.equal(dispatches[1].sessionId, 'friday-fast-sid');
+      assert.equal(dispatches[1].provider, 'codex');
+      assert.ok(dispatches[1].prompt.includes('顺手查一下日志'));
+      // Cursor advanced from msgHigh so msgFast does not re-send msgHigh.
+      assert.equal(dispatches[1].prompt.includes('紧急核查一下总群断档'), false);
+
+      // 3. User posts plain inline `@星期五-medium` (matching label `星期五-medium`) -> wakes ONLY `friday-medium-sid` ONCE!
+      await service.sendMessage({
+        senderType: 'user',
+        content: '@星期五-medium 复核方案细节',
+      });
+      await new Promise((resolve) => setTimeout(resolve, 30));
+
+      assert.equal(dispatches.length, 3);
+      assert.equal(dispatches[2].taskId, '_friday');
+      assert.equal(dispatches[2].sessionId, 'friday-medium-sid');
+
+      // 4. User posts generic `@星期五` -> still wakes main owner via `shouldWakeGroupOwner` ONCE!
+      await service.sendMessage({
+        senderType: 'user',
+        content: '@星期五 汇总今日进度',
+      });
+      await new Promise((resolve) => setTimeout(resolve, 30));
+
+      assert.equal(dispatches.length, 4);
+      assert.equal(dispatches[3].taskId, '_friday');
+      assert.ok(dispatches[3].prompt.includes('汇总今日进度'));
+
+      // 5. User mentions BOTH `@星期五-fast` and ordinary member `@感知联调` -> wakes BOTH precisely with NO extra generic owner wakeup!
+      await service.sendMessage({
+        senderType: 'user',
+        content: '@星期五-fast @感知联调 联合联调一下',
+      });
+      await new Promise((resolve) => setTimeout(resolve, 30));
+
+      assert.equal(dispatches.length, 6);
+      const batch5 = dispatches.slice(4);
+      const ownerHit = batch5.find((d) => d.taskId === '_friday');
+      const memberHit = batch5.find((d) => d.taskId === 'adas-development');
+      assert.ok(ownerHit);
+      assert.equal(ownerHit.sessionId, 'friday-fast-sid');
+      assert.ok(memberHit);
+      assert.equal(memberHit.sessionId, 'adas-sess-1');
+      assert.ok(memberHit.prompt.includes('[总工作群 · 老板 @了你'));
+
+      // 6. Ordinary member (`senderType: 'member'`) posts `@星期五-high @感知联调` in main group
+      //    -> wakes ONLY `_friday` (owner), NEVER escalates to wake ordinary member `adas-development`!
+      const beforeMemberCount = dispatches.length;
+      await service.sendMessage({
+        taskId: 'worker-a',
+        content: '@星期五-high @感知联调 普通成员发群消息不能越权唤醒其他普通成员',
+        mentions: ['local:_friday:friday-high-sid', '星期五-high', 'local:adas-development:adas-sess-1', '感知联调'],
+      });
+      await new Promise((resolve) => setTimeout(resolve, 30));
+
+      const memberTriggered = dispatches.slice(beforeMemberCount);
+      assert.equal(memberTriggered.length, 1);
+      assert.equal(memberTriggered[0].taskId, '_friday');
+      assert.equal(memberTriggered.some((d) => d.taskId === 'adas-development'), false);
+
+      coordinator.stop();
+    } finally {
+      db.close();
+    }
+  });
+
+  it('resolves _friday senderName and DM participants at session granularity (星期五 · <label>) with anti-self-wakeup, cursor isolation, and legacy channelId compatibility', async () => {
+    const { db, repository } = createMemoryRepository();
+    try {
+      const fridayTask = makeTask('_friday', '星期五', [
+        { provider: 'agy', id: 'friday-high-sid', label: 'high' },
+        { provider: 'agy', id: 'friday-medium-sid', label: '星期五-medium' },
+        { provider: 'codex', id: 'friday-fast-sid', label: 'fast' },
+        { provider: 'agy', id: 'friday-unlabeled-sid' },
+      ]);
+      const adasTask = makeTask('adas-development', 'ADAS 开发', [
+        { provider: 'agy', id: 'adas-sess-1', label: '感知联调' },
+      ]);
+      const allTasks = [fridayTask, adasTask];
+
+      const makeSnap = (
+        taskId: string,
+        sessionId: string,
+        provider: 'agy' | 'codex',
+      ): ManagedPtyStatusSnapshot => ({
+        taskId,
+        provider,
+        sessionId,
+        ptyKey: `pty-${taskId}-${sessionId}`,
+        cwd: os.tmpdir(),
+        alive: true,
+        attachedClients: 0,
+        busy: false,
+        state: 'idle',
+        turnCompleted: true,
+        recentOutput: '',
+        lastOutputAt: new Date().toISOString(),
+        lastDispatchedAt: null,
+        userTypingActive: false,
+        externalLockDetected: false,
+        agySummary: null,
+      });
+
+      const listSnapshots = (taskId: string): ManagedPtyStatusSnapshot[] => {
+        if (taskId === '_friday') {
+          return [
+            makeSnap('_friday', 'friday-high-sid', 'agy'),
+            makeSnap('_friday', 'friday-medium-sid', 'agy'),
+            makeSnap('_friday', 'friday-fast-sid', 'codex'),
+          ];
+        }
+        if (taskId === 'adas-development') {
+          return [makeSnap('adas-development', 'adas-sess-1', 'agy')];
+        }
+        return [];
+      };
+
+      const service = createGroupChatService({
+        repository,
+        getNodeName: () => 'Mac-Hub',
+        tasksService: {
+          readTask: async (id) => allTasks.find((t) => t.id === id) ?? null,
+          listTasksPayload: async () => ({
+            workbenchRoot: os.tmpdir(),
+            workbenchProjectId: 'proj-wb',
+            tasksRoot: path.join(os.tmpdir(), 'tasks'),
+            tasks: allTasks,
+            availableRepos: [],
+          }),
+        },
+        listTaskPtySnapshots: listSnapshots,
+        listAllPtySnapshots: () => [],
+      });
+
+      const dispatches: DispatchManagedPtyInput[] = [];
+      const coordinator = createGroupChatCoordinator({
+        workbenchRoot: os.tmpdir(),
+        groupChatService: service,
+        tasksService: {
+          readTask: async (id) => allTasks.find((t) => t.id === id) ?? null,
+          bindSession: async () => fridayTask,
+        },
+        listTaskPtySnapshots: listSnapshots,
+        listAllPtySnapshots: () => [],
+        dispatchPty: (input) => {
+          dispatches.push(input);
+          return {
+            status: 'reused',
+            ptyKey: `pty-${input.taskId}-${input.sessionId ?? 'default'}`,
+            sessionId: input.sessionId ?? 'default',
+            provider: input.provider,
+            cwd: input.cwd,
+          };
+        },
+        subscribePtyLifecycle: () => () => undefined,
+        pollIntervalMs: 0,
+        wakeupDebounceMs: 0,
+      });
+
+      coordinator.start();
+
+      // 1. Main group senderName resolves to `星期五 · <label>` when sessionId has a label, and falls back to `星期五`.
+      const highGroupMsg = await service.sendMessage({
+        taskId: '_friday',
+        sessionId: 'friday-high-sid',
+        content: 'high 会话在总群发言',
+      });
+      assert.equal(highGroupMsg.message.senderType, 'owner');
+      assert.equal(highGroupMsg.message.senderName, '星期五 · high');
+
+      const mediumGroupMsg = await service.sendMessage({
+        taskId: '_friday',
+        sessionId: 'friday-medium-sid',
+        content: 'medium 会话在总群发言',
+      });
+      assert.equal(mediumGroupMsg.message.senderName, '星期五 · medium');
+
+      const unlabeledGroupMsg = await service.sendMessage({
+        taskId: '_friday',
+        sessionId: 'friday-unlabeled-sid',
+        content: '无标签会话兜底星期五',
+      });
+      assert.equal(unlabeledGroupMsg.message.senderName, '星期五');
+
+      const noSessionGroupMsg = await service.sendMessage({
+        taskId: '_friday',
+        content: '未传 sessionId 兜底星期五',
+      });
+      assert.equal(noSessionGroupMsg.message.senderName, '星期五');
+
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      assert.equal(dispatches.length, 0);
+
+      // 2. `_friday` with `sessionId` opens a new session-level DM with worker -> uses `session:local:_friday:<sid>`
+      //    participant key (`label: '星期五 · high'`), wakes ONLY worker (zero self-wakeup), and shows `[星期五 · high]` in prompt.
+      const dmFromHigh = await service.sendMessage({
+        taskId: '_friday',
+        sessionId: 'friday-high-sid',
+        toMemberId: 'local:adas-development:adas-sess-1',
+        content: '请帮我核查感知延迟回归',
+      });
+      const expectedSessionDmId = buildDmChannelId(
+        buildSessionParticipantKey('local', '_friday', 'friday-high-sid'),
+        buildSessionParticipantKey('local', 'adas-development', 'adas-sess-1'),
+      );
+      assert.equal(dmFromHigh.channelId, expectedSessionDmId);
+      assert.equal(dmFromHigh.message.senderName, '星期五 · high');
+      assert.equal(dmFromHigh.channel.title, '星期五 · high ↔ 感知联调');
+      const ownerParticipant = dmFromHigh.channel.participants.find((p) => p.taskId === '_friday');
+      assert.ok(ownerParticipant);
+      assert.equal(ownerParticipant.key, 'session:local:_friday:friday-high-sid');
+      assert.equal(ownerParticipant.kind, 'session');
+      assert.equal(ownerParticipant.sessionLabel, 'high');
+      assert.equal(ownerParticipant.label, '星期五 · high');
+
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      assert.equal(dispatches.length, 1);
+      assert.equal(dispatches[0].taskId, 'adas-development');
+      assert.equal(dispatches[0].sessionId, 'adas-sess-1');
+      assert.ok(dispatches[0].prompt.includes('[星期五 · high]'));
+
+      // 3. Worker replies in the session-level DM -> wakes ONLY `friday-high-sid` (never `fast` or generic owner),
+      //    and advances `session:local:_friday:friday-high-sid` cursor on that DM channel.
+      const workerReply = await service.sendMessage({
+        channelId: expectedSessionDmId,
+        taskId: 'adas-development',
+        sessionId: 'adas-sess-1',
+        content: '核查完了，延迟正常 18ms',
+      });
+      await new Promise((resolve) => setTimeout(resolve, 25));
+
+      assert.equal(dispatches.length, 2);
+      assert.equal(dispatches[1].taskId, '_friday');
+      assert.equal(dispatches[1].sessionId, 'friday-high-sid');
+      assert.ok(dispatches[1].prompt.includes('taskId="_friday"、sessionId="friday-high-sid"'));
+      assert.ok(dispatches[1].prompt.includes('核查完了，延迟正常 18ms'));
+      assert.equal(
+        repository.getCursor('session:local:_friday:friday-high-sid', expectedSessionDmId).lastMessageId,
+        workerReply.message.id,
+      );
+
+      // 4. Sibling `_friday` session DM (`friday-high-sid` -> `friday-fast-sid`) wakes ONLY `friday-fast-sid` (no self-wakeup).
+      const siblingDm = await service.sendMessage({
+        taskId: '_friday',
+        sessionId: 'friday-high-sid',
+        toMemberId: 'local:_friday:friday-fast-sid',
+        content: 'fast 帮我扫一眼最新日志',
+      });
+      assert.equal(
+        siblingDm.channelId,
+        buildDmChannelId(
+          buildSessionParticipantKey('local', '_friday', 'friday-high-sid'),
+          buildSessionParticipantKey('local', '_friday', 'friday-fast-sid'),
+        ),
+      );
+      assert.equal(siblingDm.channel.title, '星期五 · fast ↔ 星期五 · high');
+
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      assert.equal(dispatches.length, 3);
+      assert.equal(dispatches[2].taskId, '_friday');
+      assert.equal(dispatches[2].sessionId, 'friday-fast-sid');
+      assert.equal(dispatches[2].provider, 'codex');
+
+      // 5. Explicit legacy `channelId` (`dm:session:local:adas-development:adas-sess-1__task:local:_friday`) is preserved
+      //    when `_friday` replies with `sessionId: 'friday-high-sid'`, sets `senderName: '星期五 · high'`, and never self-wakes.
+      const legacyDmChannelId = buildDmChannelId(
+        'task:local:_friday',
+        buildSessionParticipantKey('local', 'adas-development', 'adas-sess-1'),
+      );
+      const legacyReply = await service.sendMessage({
+        channelId: legacyDmChannelId,
+        taskId: '_friday',
+        sessionId: 'friday-high-sid',
+        content: '沿用历史单聊频道回复',
+      });
+      assert.equal(legacyReply.channelId, legacyDmChannelId);
+      assert.equal(legacyReply.message.senderName, '星期五 · high');
+
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      assert.equal(dispatches.length, 4);
+      assert.equal(dispatches[3].taskId, 'adas-development');
+      assert.equal(dispatches[3].sessionId, 'adas-sess-1');
+
+      coordinator.stop();
+    } finally {
+      db.close();
+    }
+  });
+
+  it('routes project-scoped group chats (project:<nodeId>:<taskId>) to @mentioned member or default PM with anti-self and anti-loop guards', async () => {
+    const { db, repository } = createMemoryRepository();
+    try {
+      const fridayTask = makeTask('_friday', '星期五', [
+        { provider: 'agy', id: 'friday-high-sid', label: 'high' },
+      ]);
+      const beTask = makeTask('friday-group-chat', '后端模块', [
+        { provider: 'agy', id: 'be-sess-1', label: '后端研发' },
+      ]);
+      const feTask = makeTask('task-management', '前端模块', [
+        { provider: 'codex', id: 'fe-sess-1', label: '前端研发' },
+      ]);
+      const allTasks = [fridayTask, beTask, feTask];
+
+      const makeSnap = (
+        taskId: string,
+        sessionId: string,
+        provider: 'agy' | 'codex',
+      ): ManagedPtyStatusSnapshot => ({
+        taskId,
+        provider,
+        sessionId,
+        ptyKey: `pty-${taskId}-${sessionId}`,
+        cwd: os.tmpdir(),
+        alive: true,
+        attachedClients: 0,
+        busy: false,
+        state: 'idle',
+        turnCompleted: true,
+        recentOutput: '',
+        lastOutputAt: new Date().toISOString(),
+        lastDispatchedAt: null,
+        userTypingActive: false,
+        externalLockDetected: false,
+        agySummary: null,
+      });
+
+      const listSnapshots = (taskId: string): ManagedPtyStatusSnapshot[] => {
+        if (taskId === '_friday') return [makeSnap('_friday', 'friday-high-sid', 'agy')];
+        if (taskId === 'friday-group-chat') return [makeSnap('friday-group-chat', 'be-sess-1', 'agy')];
+        if (taskId === 'task-management') return [makeSnap('task-management', 'fe-sess-1', 'codex')];
+        return [];
+      };
+
+      const service = createGroupChatService({
+        repository,
+        getNodeName: () => 'Mac-Hub',
+        tasksService: {
+          readTask: async (id) => allTasks.find((t) => t.id === id) ?? null,
+        },
+        listTaskPtySnapshots: listSnapshots,
+        listAllPtySnapshots: () => [],
+      });
+
+      const dispatches: DispatchManagedPtyInput[] = [];
+      const coordinator = createGroupChatCoordinator({
+        workbenchRoot: os.tmpdir(),
+        groupChatService: service,
+        tasksService: {
+          readTask: async (id) => allTasks.find((t) => t.id === id) ?? null,
+          bindSession: async () => fridayTask,
+        },
+        listTaskPtySnapshots: listSnapshots,
+        listAllPtySnapshots: () => [],
+        dispatchPty: (input) => {
+          dispatches.push(input);
+          return {
+            status: 'reused',
+            ptyKey: `pty-${input.taskId}-${input.sessionId ?? 'default'}`,
+            sessionId: input.sessionId ?? 'default',
+            provider: input.provider,
+            cwd: input.cwd,
+          };
+        },
+        subscribePtyLifecycle: () => () => undefined,
+        pollIntervalMs: 0,
+        wakeupDebounceMs: 0,
+      });
+
+      coordinator.start();
+
+      const { channel } = service.ensureProjectGroupChannel({
+        projectId: 'proj-v2',
+        projectTitle: 'FRIDAY 2.0',
+        members: [
+          {
+            agentId: 'friday-high',
+            memberRole: 'pm',
+            taskId: '_friday',
+            sessionId: 'friday-high-sid',
+            name: '星期五 · high',
+            avatarPokemonId: 493,
+          },
+          {
+            agentId: 'be-dev',
+            memberRole: 'dev',
+            taskId: 'friday-group-chat',
+            sessionId: 'be-sess-1',
+            name: '后端研发',
+          },
+          {
+            agentId: 'fe-dev',
+            memberRole: 'dev',
+            taskId: 'task-management',
+            sessionId: 'fe-sess-1',
+            name: '前端研发',
+          },
+        ],
+      });
+      assert.equal(channel.id, 'project:local:proj-v2');
+      assert.equal(channel.kind, 'group');
+      assert.equal(channel.title, 'FRIDAY 2.0 · 项目群');
+
+      // 1. Boss posts without @mention -> defaults to waking the project's PM (`friday-high-sid`) ONLY.
+      await service.sendMessage({
+        channelId: channel.id,
+        senderType: 'user',
+        content: '大家看下这个项目整体排期',
+      });
+      await new Promise((resolve) => setTimeout(resolve, 25));
+
+      assert.equal(dispatches.length, 1);
+      assert.equal(dispatches[0].taskId, '_friday');
+      assert.equal(dispatches[0].sessionId, 'friday-high-sid');
+      assert.ok(dispatches[0].prompt.includes('[项目群新消息'));
+      assert.ok(dispatches[0].prompt.includes('FRIDAY 2.0 · 项目群'));
+
+      // 2. Boss posts with `@be-dev` -> wakes ONLY `be-sess-1` (NOT PM, NOT fe-dev).
+      await service.sendMessage({
+        channelId: channel.id,
+        senderType: 'user',
+        content: '@be-dev 请核对一下数据库索引',
+      });
+      await new Promise((resolve) => setTimeout(resolve, 25));
+
+      assert.equal(dispatches.length, 2);
+      assert.equal(dispatches[1].taskId, 'friday-group-chat');
+      assert.equal(dispatches[1].sessionId, 'be-sess-1');
+
+      // 3. `be-dev` replies without @mention -> wakes ONLY PM (`friday-high-sid`), NEVER self-wakes `be-sess-1`.
+      await service.sendMessage({
+        channelId: channel.id,
+        taskId: 'friday-group-chat',
+        sessionId: 'be-sess-1',
+        content: '索引已补齐并跑通迁移单测',
+      });
+      await new Promise((resolve) => setTimeout(resolve, 25));
+
+      assert.equal(dispatches.length, 3);
+      assert.equal(dispatches[2].taskId, '_friday');
+      assert.equal(dispatches[2].sessionId, 'friday-high-sid');
+
+      // 4. PM replies without @mention -> stays silent (zero broadcast / zero loop!).
+      await service.sendMessage({
+        channelId: channel.id,
+        taskId: '_friday',
+        sessionId: 'friday-high-sid',
+        content: '收到，同步记录一下',
+      });
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      assert.equal(dispatches.length, 3);
+
+      // 5. PM replies with `@前端研发` -> wakes ONLY `fe-sess-1` (`codex`).
+      await service.sendMessage({
+        channelId: channel.id,
+        taskId: '_friday',
+        sessionId: 'friday-high-sid',
+        content: '@前端研发 后端就绪，可以联调项目群入口了',
+      });
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      assert.equal(dispatches.length, 4);
+      assert.equal(dispatches[3].taskId, 'task-management');
+      assert.equal(dispatches[3].sessionId, 'fe-sess-1');
+      assert.equal(dispatches[3].provider, 'codex');
+
+      // 6. Kick `fe-dev` via `syncProjectGroupChannel` with quiet system notice -> zero wakeup, and subsequent `@前端研发` MUST NOT wake kicked member!
+      const syncedAfterKick = service.syncProjectGroupChannel({
+        projectId: 'proj-v2',
+        projectTitle: 'FRIDAY 2.0',
+        onlyIfExists: true,
+        systemNotice: '已将 前端研发 移出项目群',
+        members: [
+          {
+            agentId: 'friday-high',
+            memberRole: 'pm',
+            taskId: '_friday',
+            sessionId: 'friday-high-sid',
+            name: '星期五 · high',
+            avatarPokemonId: 493,
+          },
+          {
+            agentId: 'be-dev',
+            memberRole: 'dev',
+            taskId: 'friday-group-chat',
+            sessionId: 'be-sess-1',
+            name: '后端研发',
+          },
+        ],
+      });
+      assert.ok(syncedAfterKick.channel);
+      assert.equal(syncedAfterKick.channel.participants.some((p) => p.agentId === 'fe-dev'), false);
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      // Quiet system notice must NOT trigger any terminal wakeup!
+      assert.equal(dispatches.length, 4);
+
+      // Sending `@前端研发` after kicking them must NOT route or wake `fe-sess-1`.
+      await service.sendMessage({
+        channelId: channel.id,
+        senderType: 'user',
+        content: '@前端研发 这条消息不应再路由给已移出成员',
+      });
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      assert.equal(dispatches.length, 4);
+
+      // Remaining active member (`@后端研发`) still wakes normally, and prompt excludes quiet system notice.
+      await service.sendMessage({
+        channelId: channel.id,
+        senderType: 'user',
+        content: '@后端研发 确认留在群里的成员依然正常收到消息',
+      });
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      assert.equal(dispatches.length, 5);
+      assert.equal(dispatches[4].taskId, 'friday-group-chat');
+      assert.equal(dispatches[4].sessionId, 'be-sess-1');
+      assert.equal(dispatches[4].prompt.includes('已将 前端研发 移出项目群'), false);
+
+      coordinator.stop();
+    } finally {
+      db.close();
+    }
+  });
+});
+
+describe('GET /api/group/artifact-image (safe local image serving + remote node proxy)', () => {
+  it('serves whitelisted local images, blocks non-images (400), blocks traversal & symlink escapes (403), returns 404 for missing, and proxies remote nodes', async () => {
+    const { db, repository } = createMemoryRepository();
+    const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'friday-artifact-img-'));
+    const workbenchRoot = path.join(tempRoot, 'workbench');
+    const fakeHome = path.join(tempRoot, 'home');
+    const outsideDir = path.join(tempRoot, 'outside');
+
+    fs.mkdirSync(path.join(workbenchRoot, 'tasks', 'demo', 'sandbox'), { recursive: true });
+    fs.mkdirSync(path.join(fakeHome, '.cloudcli', 'assets'), { recursive: true });
+    fs.mkdirSync(path.join(fakeHome, '.gemini', 'antigravity-cli', 'brain', 'conv-1'), { recursive: true });
+    fs.mkdirSync(outsideDir, { recursive: true });
+
+    const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x01, 0x02]);
+    const webpBytes = Buffer.from('RIFF\x00\x00\x00\x00WEBP', 'binary');
+    const jpgBytes = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]);
+    const remotePngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x99, 0x88, 0x77, 0x66]);
+
+    const wbPng = path.join(workbenchRoot, 'tasks', 'demo', 'sandbox', 'plot.png');
+    const assetsWebp = path.join(fakeHome, '.cloudcli', 'assets', 'preview.webp');
+    const brainJpg = path.join(fakeHome, '.gemini', 'antigravity-cli', 'brain', 'conv-1', 'shot.jpg');
+    const outsidePng = path.join(outsideDir, 'secret.png');
+    const symlinkEscape = path.join(workbenchRoot, 'tasks', 'demo', 'sandbox', 'escape.png');
+
+    fs.writeFileSync(wbPng, pngBytes);
+    fs.writeFileSync(assetsWebp, webpBytes);
+    fs.writeFileSync(brainJpg, jpgBytes);
+    fs.writeFileSync(outsidePng, pngBytes);
+    fs.symlinkSync(outsidePng, symlinkEscape);
+
+    // Mock remote node endpoint enforcing X-Node-Token and serving binary image stream.
+    let remoteReceivedPath = '';
+    let remoteReceivedNodeId = '';
+    const remoteApp = express();
+    remoteApp.get('/api/group/artifact-image', (req, res) => {
+      if (req.headers['x-node-token'] !== 'remote-img-token') {
+        res.status(401).json({ error: 'Unauthorized' });
+        return;
+      }
+      remoteReceivedPath = String(req.query.path ?? '');
+      remoteReceivedNodeId = String(req.query.nodeId ?? '');
+      res.status(200);
+      res.setHeader('Content-Type', 'image/png');
+      res.setHeader('Cache-Control', 'private, max-age=300');
+      res.end(remotePngBytes);
+    });
+    const remoteServer = await startEphemeralServer(remoteApp);
+
+    const service = createGroupChatService({ repository, getNodeName: () => 'Mac-Hub' });
+    const app = express();
+    app.use(
+      '/api/group',
+      createGroupChatRouter(service, {
+        workbenchRoot,
+        homeDir: fakeHome,
+        getRemoteNodeById: (nodeId) =>
+          nodeId === 'node-win-img'
+            ? {
+                id: 'node-win-img',
+                name: 'Win工作机',
+                url: remoteServer.baseUrl,
+                token: 'remote-img-token',
+                insecureTls: true,
+                createdAt: '2026-12-01T00:00:00.000Z',
+                updatedAt: '2026-12-01T00:00:00.000Z',
+              }
+            : null,
+      }),
+    );
+    const hubServer = await startEphemeralServer(app);
+    const authHeaders = { 'X-Dispatch-Token': getOrCreateLocalDispatchToken() };
+
+    try {
+      // 1. Relative path under workbenchRoot -> 200 image/png + Cache-Control.
+      const resWb = await fetch(
+        `${hubServer.baseUrl}/api/group/artifact-image?path=${encodeURIComponent('tasks/demo/sandbox/plot.png')}`,
+        { headers: authHeaders },
+      );
+      assert.equal(resWb.status, 200);
+      assert.equal(resWb.headers.get('content-type'), 'image/png');
+      assert.equal(resWb.headers.get('cache-control'), 'private, max-age=300');
+      assert.deepEqual(Buffer.from(await resWb.arrayBuffer()), pngBytes);
+
+      // 2. Absolute path under ~/.cloudcli/assets -> 200 image/webp.
+      const resAssets = await fetch(
+        `${hubServer.baseUrl}/api/group/artifact-image?path=${encodeURIComponent(assetsWebp)}&nodeId=local`,
+        { headers: authHeaders },
+      );
+      assert.equal(resAssets.status, 200);
+      assert.equal(resAssets.headers.get('content-type'), 'image/webp');
+      assert.deepEqual(Buffer.from(await resAssets.arrayBuffer()), webpBytes);
+
+      // 3. Home tilde path under ~/.gemini/antigravity-cli/brain -> 200 image/jpeg.
+      const resBrain = await fetch(
+        `${hubServer.baseUrl}/api/group/artifact-image?path=${encodeURIComponent('~/.gemini/antigravity-cli/brain/conv-1/shot.jpg')}`,
+        { headers: authHeaders },
+      );
+      assert.equal(resBrain.status, 200);
+      assert.equal(resBrain.headers.get('content-type'), 'image/jpeg');
+      assert.deepEqual(Buffer.from(await resBrain.arrayBuffer()), jpgBytes);
+
+      // 4. Non-image extension -> 400.
+      const resNonImg = await fetch(
+        `${hubServer.baseUrl}/api/group/artifact-image?path=${encodeURIComponent('tasks/demo/README.md')}`,
+        { headers: authHeaders },
+      );
+      assert.equal(resNonImg.status, 400);
+
+      // 5. Path traversal outside whitelist -> 403.
+      const resTraversal = await fetch(
+        `${hubServer.baseUrl}/api/group/artifact-image?path=${encodeURIComponent('../outside/secret.png')}`,
+        { headers: authHeaders },
+      );
+      assert.equal(resTraversal.status, 403);
+
+      // 6. Symlink escaping whitelist -> 403.
+      const resSymlink = await fetch(
+        `${hubServer.baseUrl}/api/group/artifact-image?path=${encodeURIComponent('tasks/demo/sandbox/escape.png')}`,
+        { headers: authHeaders },
+      );
+      assert.equal(resSymlink.status, 403);
+
+      // 7. Missing image inside whitelist -> 404.
+      const resMissing = await fetch(
+        `${hubServer.baseUrl}/api/group/artifact-image?path=${encodeURIComponent('tasks/demo/sandbox/not-there.png')}`,
+        { headers: authHeaders },
+      );
+      assert.equal(resMissing.status, 404);
+
+      // 8. Remote node proxy streams image transparently with X-Node-Token and nodeId=local.
+      const winPath = 'D:\\workbench\\tasks\\gpu\\chart.png';
+      const resRemote = await fetch(
+        `${hubServer.baseUrl}/api/group/artifact-image?path=${encodeURIComponent(winPath)}&nodeId=node-win-img`,
+        { headers: authHeaders },
+      );
+      assert.equal(resRemote.status, 200);
+      assert.equal(resRemote.headers.get('content-type'), 'image/png');
+      assert.equal(resRemote.headers.get('cache-control'), 'private, max-age=300');
+      assert.deepEqual(Buffer.from(await resRemote.arrayBuffer()), remotePngBytes);
+      assert.equal(remoteReceivedPath, winPath);
+      assert.equal(remoteReceivedNodeId, 'local');
+
+      // 9. Unknown remote node -> 404.
+      const resUnknownNode = await fetch(
+        `${hubServer.baseUrl}/api/group/artifact-image?path=${encodeURIComponent(winPath)}&nodeId=node-does-not-exist`,
+        { headers: authHeaders },
+      );
+      assert.equal(resUnknownNode.status, 404);
+    } finally {
+      await hubServer.close();
+      await remoteServer.close();
+      db.close();
+      fs.rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('archives local & remote images into Hub assets, reuses existing assets without duplicate copy, and normalizes file attachments with explicit nodeId', async () => {
+    const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'friday-chat-att-test-'));
+    const workbenchRoot = path.join(tempRoot, 'workbench');
+    const homeDir = path.join(tempRoot, 'home');
+    const assetsDir = path.join(homeDir, '.cloudcli', 'assets');
+    const repoDir = path.join(workbenchRoot, 'my-repo');
+    const sandboxDir = path.join(workbenchRoot, 'tasks', 'demo-att', 'sandbox');
+
+    fs.mkdirSync(path.join(repoDir, 'src'), { recursive: true });
+    fs.mkdirSync(sandboxDir, { recursive: true });
+    fs.mkdirSync(assetsDir, { recursive: true });
+
+    const localShotPath = path.join(sandboxDir, 'result.png');
+    const localShotBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 11, 22, 33]);
+    fs.writeFileSync(localShotPath, localShotBytes);
+
+    const existingAssetPath = path.join(assetsDir, '1700000000000-deadbeef-pasted.png');
+    const existingAssetBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 44, 55, 66]);
+    fs.writeFileSync(existingAssetPath, existingAssetBytes);
+
+    const repoFilePath = path.join(repoDir, 'src', 'app.ts');
+    fs.writeFileSync(repoFilePath, 'export const ok = true;\n');
+
+    const remotePngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 77, 88, 99]);
+    let remoteFetchedPath = '';
+    const remoteApp = express();
+    remoteApp.get('/api/group/artifact-image', (req, res) => {
+      if (req.headers['x-node-token'] !== 'win-att-token') {
+        res.status(401).end();
+        return;
+      }
+      remoteFetchedPath = String(req.query.path ?? '');
+      res.setHeader('Content-Type', 'image/png');
+      res.end(remotePngBytes);
+    });
+    const remoteServer = await startEphemeralServer(remoteApp);
+
+    const { db, repository } = createMemoryRepository();
+    const demoTask = {
+      ...makeTask('demo-att', '附件规范化测试'),
+      repos: ['my-repo'],
+    };
+
+    const service = createGroupChatService({
+      repository,
+      workbenchRoot,
+      homeDir,
+      assetsDir,
+      tasksService: {
+        readTask: async (id) => (id === 'demo-att' ? demoTask : null),
+      },
+      getRemoteNodeById: (nodeId) =>
+        nodeId === 'node-win-att'
+          ? {
+              id: 'node-win-att',
+              name: 'WinBox',
+              url: remoteServer.baseUrl,
+              token: 'win-att-token',
+              insecureTls: false,
+              createdAt: new Date().toISOString(),
+              updatedAt: new Date().toISOString(),
+            }
+          : null,
+    });
+
+    const mcpApp = express();
+    mcpApp.use('/mcp/group', createGroupChatMcpRouter(service));
+    const mcpServer = await startEphemeralServer(mcpApp);
+
+    try {
+      // 1. Local image in workbench + already-archived image in ~/.cloudcli/assets + relative repo file + explicit remote file + explicit remote image.
+      const winRemoteShot = 'D:\\workbench\\tasks\\gpu\\remote-plot.png';
+      const winRemoteCode = 'D:\\work\\train.py';
+      const sent = await service.sendMessage({
+        taskId: 'demo-att',
+        content: '汇总本次实验图与代码文件',
+        artifacts: [
+          'tasks/demo-att/sandbox/result.png',
+          existingAssetPath,
+          'src/app.ts',
+          { path: winRemoteCode, nodeId: 'node-win-att', name: 'train.py' },
+          { path: winRemoteShot, nodeId: 'node-win-att' },
+        ],
+      });
+
+      assert.equal(sent.message.artifacts.length, 5);
+      const attachments = sent.message.attachments ?? [];
+      assert.equal(attachments.length, 5);
+
+      // 1a. Local workbench image archived into assetsDir with permanent URL & identical bytes.
+      const localImg = attachments[0];
+      assert.equal(localImg.kind, 'image');
+      assert.ok(localImg.url.startsWith('/api/assets/images/'));
+      assert.equal(localImg.name, 'result.png');
+      assert.equal(localImg.nodeId, 'local');
+      assert.equal(localImg.originalPath, fs.realpathSync(localShotPath));
+      assert.deepEqual(fs.readFileSync(path.join(assetsDir, localImg.filename)), localShotBytes);
+
+      // 1b. Image already in ~/.cloudcli/assets reused directly without duplicate copy!
+      const reusedImg = attachments[1];
+      assert.equal(reusedImg.kind, 'image');
+      assert.equal(reusedImg.filename, '1700000000000-deadbeef-pasted.png');
+      assert.equal(reusedImg.url, '/api/assets/images/1700000000000-deadbeef-pasted.png');
+
+      // 1c. Relative repo path resolved against task's SQLite `repos` (`my-repo/src/app.ts`) with explicit nodeId='local'.
+      const localFile = attachments[2];
+      assert.equal(localFile.kind, 'file');
+      assert.equal(localFile.nodeId, 'local');
+      assert.equal(localFile.path, path.resolve(repoFilePath));
+      assert.equal(localFile.name, 'app.ts');
+
+      // 1d. Explicit remote code file preserves nodeId and Windows path verbatim (no Mac path mangling).
+      const remoteFile = attachments[3];
+      assert.equal(remoteFile.kind, 'file');
+      assert.equal(remoteFile.nodeId, 'node-win-att');
+      assert.equal(remoteFile.path, winRemoteCode);
+      assert.equal(remoteFile.name, 'train.py');
+
+      // 1e. Explicit remote image fetched once via X-Node-Token and archived permanently into Hub's assetsDir.
+      const remoteImg = attachments[4];
+      assert.equal(remoteImg.kind, 'image');
+      assert.equal(remoteFetchedPath, winRemoteShot);
+      assert.equal(remoteImg.nodeId, 'node-win-att');
+      assert.equal(remoteImg.originalPath, winRemoteShot);
+      assert.ok(remoteImg.url.startsWith('/api/assets/images/'));
+      assert.deepEqual(fs.readFileSync(path.join(assetsDir, remoteImg.filename)), remotePngBytes);
+
+      // Total files in assetsDir should be exactly 3: existingAsset + archived localShot + archived remoteShot (no extra copy for reused existingAsset!).
+      assert.equal(fs.readdirSync(assetsDir).length, 3);
+
+      // 2. MCP `send_group_message` accepts structured `{ path, nodeId, name }` in `artifacts` & `attachments`.
+      const mcpRes = await fetch(`${mcpServer.baseUrl}/mcp/group`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json, text/event-stream',
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 901,
+          method: 'tools/call',
+          params: {
+            name: 'send_group_message',
+            arguments: {
+              taskId: 'demo-att',
+              content: 'MCP 传结构化附件测试',
+              artifacts: [{ path: 'src/app.ts', nodeId: 'local' }],
+              attachments: [{ path: existingAssetPath, name: '已入库图片.png' }],
+            },
+          },
+        }),
+      });
+      assert.equal(mcpRes.status, 200);
+      const mcpBody = (await mcpRes.json()) as { result: { content: Array<{ text: string }> } };
+      const parsed = JSON.parse(mcpBody.result.content[0].text) as {
+        ok: boolean;
+        message: { attachments: Array<Record<string, unknown>> };
+      };
+      assert.equal(parsed.ok, true);
+      assert.equal(parsed.message.attachments.length, 2);
+      assert.equal(parsed.message.attachments[0].kind, 'file');
+      assert.equal(parsed.message.attachments[0].path, path.resolve(repoFilePath));
+      assert.equal(parsed.message.attachments[1].kind, 'image');
+      assert.equal(parsed.message.attachments[1].filename, '1700000000000-deadbeef-pasted.png');
+      assert.equal(parsed.message.attachments[1].name, '已入库图片.png');
+      // Still only 3 files in assetsDir (no duplicate copy!).
+      assert.equal(fs.readdirSync(assetsDir).length, 3);
+    } finally {
+      await mcpServer.close();
+      await remoteServer.close();
+      db.close();
+      fs.rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('cross-node remote agent avatar hydration (channels / messages / members)', () => {
+  it('hydrates remote node agent avatarPokemonId from remote /api/agents into channels, messages, and members without blocking offline nodes', async () => {
+    const { db, repository } = createMemoryRepository();
+    let remoteOnline = true;
+    let remoteAvatarId = 626;
+
+    const service = createGroupChatService({
+      repository,
+      agentsRepository: {
+        // Local Mac database intentionally does NOT contain the Windows agent.
+        listAgents: () => [],
+      },
+      listRemoteNodes: () => [
+        {
+          id: 'node-win',
+          name: 'Win工作机',
+          url: 'https://10.10.24.218:3443',
+          token: 'win-tok',
+          insecureTls: true,
+          remoteHostname: 'WIN-GPU',
+          createdAt: '2026-12-01T00:00:00.000Z',
+          updatedAt: '2026-12-01T00:00:00.000Z',
+        },
+        {
+          id: 'node-offline',
+          name: '离线节点',
+          url: 'https://10.10.24.219:3443',
+          token: 'off-tok',
+          insecureTls: true,
+          remoteHostname: 'OFFLINE',
+          createdAt: '2026-12-01T00:00:00.000Z',
+          updatedAt: '2026-12-01T00:00:00.000Z',
+        },
+      ],
+      fetchRemoteNodeAgents: async (node) => {
+        if (node.id === 'node-offline') return null;
+        if (!remoteOnline) return null;
+        return [
+          {
+            id: 'yolo-lane-train-3d7db6',
+            sessionId: 'sess-win-yolo',
+            avatarPokemonId: remoteAvatarId,
+          },
+        ];
+      },
+      remoteAvatarCacheTtlMs: 5,
+      resolveRemoteNodeName: (nodeId) => (nodeId === 'node-win' ? 'Win工作机' : null),
+      queryRemoteMembers: async () => [
+        {
+          nodeId: 'node-win',
+          nodeName: 'Win工作机',
+          reachable: true,
+          members: [
+            {
+              memberId: 'node-win:yolo-lane-train:sess-win-yolo',
+              nodeId: 'node-win',
+              nodeName: 'Win工作机',
+              taskId: 'yolo-lane-train',
+              taskTitle: 'YOLO 车道线训练',
+              taskStatus: 'in_progress',
+              repos: [],
+              sessionId: 'sess-win-yolo',
+              provider: 'codex',
+              sessionLabel: '爆炸头水牛训练',
+              role: 'member',
+              mentionHandle: '@yolo-lane-train',
+              alive: true,
+              busy: false,
+              state: 'idle',
+              lastMessageAt: null,
+              messageCount: 0,
+            },
+          ],
+          unassignedTasks: [],
+        },
+      ],
+    });
+
+    try {
+      // 1. Refresh remote avatars (tolerating node-offline returning null).
+      await service.refreshRemoteAgentAvatars({ force: true });
+
+      // 2. Creating a DM to the remote Win session hydrates participant avatarPokemonId = 626.
+      const dm = await service.ensureDmChannel({
+        toNodeId: 'node-win',
+        toTaskId: 'yolo-lane-train',
+        toSessionId: 'sess-win-yolo',
+      });
+      const winParticipant = dm.channel.participants.find((p) => p.nodeId === 'node-win');
+      assert.equal(winParticipant?.avatarPokemonId, 626);
+
+      // 3. listChannels hydrates both DM and project-group remote participants.
+      await service.ensureProjectGroupChannel({
+        projectId: 'proj-adas',
+        projectNodeId: 'local',
+        projectTitle: 'ADAS 项目',
+        members: [
+          {
+            agentId: 'yolo-lane-train-3d7db6',
+            agentNodeId: 'node-win',
+            taskId: 'yolo-lane-train',
+            sessionId: 'sess-win-yolo',
+            name: '车道线算法',
+            memberRole: 'dev',
+          },
+        ],
+      });
+      const listedChannels = service.listChannels().channels;
+      const projectChannel = listedChannels.find((ch) => ch.id === 'project:local:proj-adas');
+      const projectWinMember = projectChannel?.participants.find((p) => p.nodeId === 'node-win');
+      assert.equal(projectWinMember?.avatarPokemonId, 626);
+
+      // 4. Remote message stored in Hub gets hydrated with avatarPokemonId = 626 in readMessages & sendMessage.
+      const sent = await service.sendMessage({
+        channelId: dm.channel.id,
+        senderType: 'member',
+        senderName: '车道线算法',
+        nodeId: 'node-win',
+        nodeName: 'Win工作机',
+        taskId: 'yolo-lane-train',
+        sessionId: 'sess-win-yolo',
+        content: 'Win 节点汇报 mAP 已达标',
+      });
+      assert.equal(
+        (sent.message as { avatarPokemonId?: number | null }).avatarPokemonId,
+        626,
+      );
+      const read = service.readMessages({ channelId: dm.channel.id });
+      assert.equal(
+        (read.messages[0] as { avatarPokemonId?: number | null }).avatarPokemonId,
+        626,
+      );
+
+      // 5. listMembers backfills remote member avatarPokemonId = 626 even when remoteMembersQuerier omitted it.
+      const membersResult = await service.listMembers({ scope: 'all' });
+      const winMember = membersResult.members.find((m) => m.sessionId === 'sess-win-yolo');
+      assert.equal(
+        (winMember as { avatarPokemonId?: number | null } | undefined)?.avatarPokemonId,
+        626,
+      );
+
+      // 6. Transient remote node offline preserves previously cached remote avatar instead of losing it.
+      remoteOnline = false;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      await service.refreshRemoteAgentAvatars();
+      const afterOfflineChannels = service.listChannels().channels;
+      const dmAfterOffline = afterOfflineChannels.find((ch) => ch.id === dm.channel.id);
+      assert.equal(
+        dmAfterOffline?.participants.find((p) => p.nodeId === 'node-win')?.avatarPokemonId,
+        626,
+      );
+
+      // 7. syncAgentAvatarInChannels updates remote cache + channel participants immediately.
+      remoteOnline = true;
+      remoteAvatarId = 150;
+      service.syncAgentAvatarInChannels({
+        agentId: 'yolo-lane-train-3d7db6',
+        agentNodeId: 'node-win',
+        sessionId: 'sess-win-yolo',
+        avatarPokemonId: 150,
+      });
+      const updatedDm = service.listChannels().channels.find((ch) => ch.id === dm.channel.id);
+      assert.equal(
+        updatedDm?.participants.find((p) => p.nodeId === 'node-win')?.avatarPokemonId,
+        150,
+      );
+      const updatedMessages = service.readMessages({ channelId: dm.channel.id }).messages;
+      assert.equal(
+        (updatedMessages[0] as { avatarPokemonId?: number | null }).avatarPokemonId,
+        150,
+      );
+    } finally {
+      db.close();
+    }
+  });
+
+  it('syncProjectGroupChannel uses distinct agent keys for sessionless members and hydrates remote name/sessionId/avatarPokemonId', async () => {
+    const { db, repository } = createMemoryRepository();
+    const remoteNode = {
+      id: 'node-win',
+      name: 'Win工作机',
+      url: 'https://10.10.24.218:3443',
+      token: 'secret-token',
+      insecureTls: true,
+      createdAt: '2026-12-06T00:00:00.000Z',
+      updatedAt: '2026-12-06T00:00:00.000Z',
+    };
+
+    const service = createGroupChatService({
+      repository,
+      agentsRepository: { listAgents: () => [] },
+      listRemoteNodes: () => [remoteNode],
+      resolveRemoteNodeName: (nodeId) => (nodeId === 'node-win' ? 'Win工作机' : null),
+      fetchRemoteNodeAgents: async (node) => {
+        if (node.id === 'node-win') {
+          return [
+            {
+              id: 'yolo-lane-train-3d7db6',
+              name: 'YOLO 车道线训练',
+              sessionId: 'sess-win-yolo',
+              avatarPokemonId: 626,
+            },
+          ];
+        }
+        return null;
+      },
+    });
+
+    try {
+      // 1. Even BEFORE remote cache is fetched, creating a project group with 2 sessionless local members + 1 remote Win member
+      //    must produce distinct `agent:<nodeId>:<agentId>` keys (no `task:local:adas-development` collision!).
+      const initial = service.ensureProjectGroupChannel({
+        projectId: 'adas-development',
+        projectNodeId: 'local',
+        projectTitle: 'ADAS 开发',
+        members: [
+          {
+            agentId: 'adas-pm',
+            agentNodeId: 'local',
+            taskId: 'adas-development',
+            sessionId: null,
+            name: 'ADAS PM',
+            memberRole: 'pm',
+            avatarPokemonId: 384,
+          },
+          {
+            agentId: 'adas-qa',
+            agentNodeId: 'local',
+            taskId: 'adas-development',
+            sessionId: null,
+            name: 'ADAS QA',
+            memberRole: 'member',
+            avatarPokemonId: 133,
+          },
+          {
+            agentId: 'yolo-lane-train-3d7db6',
+            agentNodeId: 'node-win',
+            taskId: 'adas-development',
+            sessionId: null,
+            name: 'yolo-lane-train-3d7db6',
+            memberRole: 'member',
+          },
+        ],
+      });
+
+      const pmParticipant = initial.channel.participants.find((p) => p.agentId === 'adas-pm');
+      const qaParticipant = initial.channel.participants.find((p) => p.agentId === 'adas-qa');
+      const winParticipantBefore = initial.channel.participants.find((p) => p.agentId === 'yolo-lane-train-3d7db6');
+      assert.equal(pmParticipant?.key, 'agent:local:adas-pm');
+      assert.equal(pmParticipant?.memberRole, 'pm');
+      assert.equal(qaParticipant?.key, 'agent:local:adas-qa');
+      assert.equal(winParticipantBefore?.key, 'agent:node-win:yolo-lane-train-3d7db6');
+
+      // 2. Refresh remote node agents cache: existing persisted channel automatically hydrates remote name/sessionId/avatar on read!
+      await service.refreshRemoteAgentAvatars({ force: true });
+      const hydratedChannel = service
+        .listChannels()
+        .channels.find((ch) => ch.id === 'project:local:adas-development');
+      const winHydratedOnRead = hydratedChannel?.participants.find((p) => p.agentId === 'yolo-lane-train-3d7db6');
+      assert.equal(winHydratedOnRead?.label, 'YOLO 车道线训练');
+      assert.equal(winHydratedOnRead?.sessionId, 'sess-win-yolo');
+      assert.equal(winHydratedOnRead?.avatarPokemonId, 626);
+
+      // 3. Re-syncing project group channel also fills remote sessionId, authoritative name, and avatarPokemonId cleanly.
+      const synced = service.syncProjectGroupChannel({
+        projectId: 'adas-development',
+        projectNodeId: 'local',
+        projectTitle: 'ADAS 开发',
+        members: [
+          {
+            agentId: 'adas-pm',
+            agentNodeId: 'local',
+            taskId: 'adas-development',
+            sessionId: null,
+            name: 'ADAS PM',
+            memberRole: 'pm',
+            avatarPokemonId: 384,
+          },
+          {
+            agentId: 'mac-adas-algo',
+            agentNodeId: 'local',
+            taskId: 'adas-development',
+            sessionId: '7d39597b',
+            name: 'mac 端 adas 算法',
+            memberRole: 'member',
+            avatarPokemonId: 25,
+          },
+          {
+            agentId: 'yolo-lane-train-3d7db6',
+            agentNodeId: 'node-win',
+            taskId: 'adas-development',
+            sessionId: null,
+            name: 'yolo-lane-train-3d7db6',
+            memberRole: 'member',
+          },
+        ],
+      });
+
+      const syncedWin = synced.channel?.participants.find((p) => p.agentId === 'yolo-lane-train-3d7db6');
+      assert.equal(syncedWin?.label, 'YOLO 车道线训练');
+      assert.equal(syncedWin?.sessionId, 'sess-win-yolo');
+      assert.equal(syncedWin?.avatarPokemonId, 626);
+      assert.equal(syncedWin?.key, 'session:node-win:adas-development:sess-win-yolo');
+      assert.equal(
+        synced.channel?.participants.find((p) => p.agentId === 'adas-pm')?.key,
+        'agent:local:adas-pm',
+      );
+    } finally {
+      db.close();
+    }
+  });
+
+  it('wakes sessionless project PM in its own workspace without hijacking sibling member session, and writes back bound sessionId', async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'friday-pm-wake-'));
+    const pmWorkspace = path.join(tmpRoot, 'agents', 'adas-pm');
+    fs.mkdirSync(pmWorkspace, { recursive: true });
+    const { db, repository } = createMemoryRepository();
+
+    const agentStore = new Map<string, {
+      id: string;
+      nodeId: string;
+      name: string;
+      role: string;
+      provider: string;
+      sessionId: string | null;
+      avatarPokemonId: number | null;
+      workspaceDir: string;
+      launchCwd: string;
+      status: 'active' | 'archived';
+      createdAt: string;
+      updatedAt: string;
+    }>([
+      [
+        'adas-pm',
+        {
+          id: 'adas-pm',
+          nodeId: 'local',
+          name: 'ADAS PM',
+          role: '项目经理',
+          provider: 'claude',
+          sessionId: null,
+          avatarPokemonId: 384,
+          workspaceDir: pmWorkspace,
+          launchCwd: pmWorkspace,
+          status: 'active',
+          createdAt: '2026-12-06T00:00:00.000Z',
+          updatedAt: '2026-12-06T00:00:00.000Z',
+        },
+      ],
+      [
+        'mac-adas-algo',
+        {
+          id: 'mac-adas-algo',
+          nodeId: 'local',
+          name: 'mac 端 adas 算法',
+          role: '算法全栈',
+          provider: 'agy',
+          sessionId: '7d39597b',
+          avatarPokemonId: 25,
+          workspaceDir: path.join(tmpRoot, 'agents', 'mac-adas-algo'),
+          launchCwd: path.join(tmpRoot, 'agents', 'mac-adas-algo'),
+          status: 'active',
+          createdAt: '2026-12-06T00:00:00.000Z',
+          updatedAt: '2026-12-06T00:00:00.000Z',
+        },
+      ],
+    ]);
+
+    const agentsRepository = {
+      listAgents: () => [...agentStore.values()],
+      getAgent: (id: string) => agentStore.get(id) ?? null,
+      updateAgent: (id: string, patch: { sessionId?: string | null; provider?: string }) => {
+        const existing = agentStore.get(id);
+        if (!existing) return null;
+        const updated = {
+          ...existing,
+          ...(patch.sessionId !== undefined ? { sessionId: patch.sessionId } : {}),
+          ...(patch.provider !== undefined ? { provider: patch.provider } : {}),
+        };
+        agentStore.set(id, updated);
+        return updated;
+      },
+    };
+
+    const taskSessions: Array<{ id: string; provider: string; label?: string }> = [
+      { id: '7d39597b', provider: 'agy', label: 'mac 端 adas 算法' },
+    ];
+    const dispatches: Array<{
+      taskId: string;
+      provider: string;
+      sessionId?: string;
+      cwd: string;
+      prompt: string;
+    }> = [];
+
+    const service = createGroupChatService({
+      repository,
+      agentsRepository,
+      workbenchRoot: tmpRoot,
+    });
+
+    const broadcastUpdatedAgentIds: string[] = [];
+    const coordinator = createGroupChatCoordinator({
+      workbenchRoot: tmpRoot,
+      groupChatService: service,
+      agentsRepository,
+      broadcastAgentsUpdated: (agentId) => {
+        broadcastUpdatedAgentIds.push(agentId);
+      },
+      tasksService: {
+        readTask: async (taskId) => {
+          if (taskId !== 'adas-development') return null;
+          return {
+            id: 'adas-development',
+            title: 'ADAS 开发',
+            status: 'in_progress',
+            repos: [],
+            sessions: [...taskSessions],
+            taskDir: path.join(tmpRoot, 'tasks', 'adas-development'),
+            updatedAt: '2026-12-06T00:00:00.000Z',
+          } as never;
+        },
+        bindSession: async (_taskId, session) => {
+          if (!taskSessions.some((item) => item.id === session.id)) {
+            taskSessions.push({ id: session.id, provider: session.provider });
+          }
+          return null as never;
+        },
+      },
+      listTaskPtySnapshots: () => [
+        // Sibling dev already has an idle live PTY under `adas-development` — PM launch MUST NOT touch it!
+        {
+          ptyKey: 'task:adas-development:agy:7d39597b',
+          taskId: 'adas-development',
+          provider: 'agy',
+          sessionId: '7d39597b',
+          cwd: tmpRoot,
+          alive: true,
+          busy: false,
+          state: 'idle',
+          userTypingActive: false,
+          externalLockDetected: false,
+          lastDispatchedAt: null,
+        } as never,
+      ],
+      listAllPtySnapshots: () => [],
+      dispatchPty: (input) => {
+        dispatches.push({
+          taskId: input.taskId,
+          provider: input.provider,
+          sessionId: input.sessionId,
+          cwd: input.cwd,
+          prompt: input.prompt,
+        });
+        const boundId = input.sessionId ?? 'sess-adas-pm-new';
+        if (!input.sessionId) {
+          input.onSessionBound?.(boundId);
+        }
+        return {
+          status: input.sessionId ? 'reused' : 'created',
+          ptyKey: `task:${input.taskId}:${input.provider}:${boundId}`,
+          sessionId: boundId,
+          provider: input.provider,
+          cwd: input.cwd,
+        };
+      },
+      subscribePtyLifecycle: () => () => undefined,
+      pollIntervalMs: 0,
+      wakeupDebounceMs: 0,
+    });
+
+    coordinator.start();
+
+    try {
+      const { channel } = service.ensureProjectGroupChannel({
+        projectId: 'adas-development',
+        projectTitle: 'ADAS 开发',
+        members: [
+          {
+            agentId: 'adas-pm',
+            memberRole: 'pm',
+            taskId: 'adas-development',
+            sessionId: null,
+            name: 'ADAS PM',
+            avatarPokemonId: 384,
+          },
+          {
+            agentId: 'mac-adas-algo',
+            memberRole: 'dev',
+            taskId: 'adas-development',
+            sessionId: '7d39597b',
+            name: 'mac 端 adas 算法',
+            avatarPokemonId: 25,
+          },
+        ],
+      });
+
+      // 1. Boss sends unmentioned message -> MUST launch a brand-new PTY for `adas-pm` (sessionId=undefined, cwd=pmWorkspace),
+      //    NEVER hijacking `mac-adas-algo`'s `7d39597b` session!
+      await service.sendMessage({
+        channelId: channel.id,
+        senderType: 'user',
+        content: '今天同步一下 ADAS 进度',
+      });
+      await new Promise((resolve) => setTimeout(resolve, 25));
+
+      assert.equal(dispatches.length, 1);
+      assert.equal(dispatches[0].taskId, 'adas-development');
+      assert.equal(dispatches[0].sessionId, undefined);
+      assert.equal(dispatches[0].provider, 'claude');
+      assert.equal(dispatches[0].cwd, pmWorkspace);
+      assert.ok(dispatches[0].prompt.includes('今天同步一下 ADAS 进度'));
+      assert.ok(dispatches[0].prompt.includes(`项目目录：\`${path.join(tmpRoot, 'tasks', 'adas-development')}\``));
+
+      // Bound sessionId is persisted back to workbench_agents AND the project channel participant, plus broadcasts agents_updated!
+      assert.equal(agentStore.get('adas-pm')?.sessionId, 'sess-adas-pm-new');
+      assert.deepEqual(broadcastUpdatedAgentIds, ['adas-pm']);
+      const updatedChannel = service.repository.getChannelById(channel.id);
+      const pmParticipant = updatedChannel?.participants.find((p) => p.agentId === 'adas-pm');
+      assert.equal(pmParticipant?.kind, 'session');
+      assert.equal(pmParticipant?.sessionId, 'sess-adas-pm-new');
+      assert.equal(pmParticipant?.key, 'session:local:adas-development:sess-adas-pm-new');
+
+      // 2. Second unmentioned boss message now wakes `sess-adas-pm-new` directly and does NOT replay message #1.
+      await service.sendMessage({
+        channelId: channel.id,
+        senderType: 'user',
+        content: '顺便看下车道线模型',
+      });
+      await new Promise((resolve) => setTimeout(resolve, 25));
+
+      assert.equal(dispatches.length, 2);
+      assert.equal(dispatches[1].sessionId, 'sess-adas-pm-new');
+      assert.ok(dispatches[1].prompt.includes('顺便看下车道线模型'));
+      assert.equal(dispatches[1].prompt.includes('今天同步一下 ADAS 进度'), false);
+    } finally {
+      coordinator.stop();
+      db.close();
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('wakeAgentForProjectOnboarding launches sessionless agents to read project docs, queues busy sessions, skips _friday/duplicates, and notifies remote nodes without local PTY', async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'friday-onboarding-'));
+    const pmWorkspace = path.join(tmpRoot, 'agents', 'adas-pm');
+    const devWorkspace = path.join(tmpRoot, 'agents', 'mac-adas-algo');
+    const projectDir = path.join(tmpRoot, 'tasks', 'adas-development');
+    fs.mkdirSync(pmWorkspace, { recursive: true });
+    fs.mkdirSync(devWorkspace, { recursive: true });
+    fs.mkdirSync(projectDir, { recursive: true });
+    const { db, repository } = createMemoryRepository();
+
+    const agentStore = new Map<string, {
+      id: string;
+      nodeId: string;
+      name: string;
+      role: string;
+      provider: string;
+      sessionId: string | null;
+      avatarPokemonId: number | null;
+      workspaceDir: string;
+      launchCwd: string;
+      status: 'active' | 'archived';
+      createdAt: string;
+      updatedAt: string;
+    }>([
+      [
+        'adas-pm',
+        {
+          id: 'adas-pm',
+          nodeId: 'local',
+          name: 'ADAS PM',
+          role: '项目经理',
+          provider: 'claude',
+          sessionId: null,
+          avatarPokemonId: 384,
+          workspaceDir: pmWorkspace,
+          launchCwd: pmWorkspace,
+          status: 'active',
+          createdAt: '2026-12-06T00:00:00.000Z',
+          updatedAt: '2026-12-06T00:00:00.000Z',
+        },
+      ],
+      [
+        'mac-adas-algo',
+        {
+          id: 'mac-adas-algo',
+          nodeId: 'local',
+          name: 'mac 端 adas 算法',
+          role: '算法全栈',
+          provider: 'agy',
+          sessionId: 'sess-algo-busy',
+          avatarPokemonId: 25,
+          workspaceDir: devWorkspace,
+          launchCwd: devWorkspace,
+          status: 'active',
+          createdAt: '2026-12-06T00:00:00.000Z',
+          updatedAt: '2026-12-06T00:00:00.000Z',
+        },
+      ],
+    ]);
+
+    const agentsRepository = {
+      listAgents: () => [...agentStore.values()],
+      getAgent: (id: string) => agentStore.get(id) ?? null,
+      updateAgent: (id: string, patch: { sessionId?: string | null; provider?: string }) => {
+        const existing = agentStore.get(id);
+        if (!existing) return null;
+        const updated = {
+          ...existing,
+          ...(patch.sessionId !== undefined ? { sessionId: patch.sessionId } : {}),
+          ...(patch.provider !== undefined ? { provider: patch.provider } : {}),
+        };
+        agentStore.set(id, updated);
+        return updated;
+      },
+    };
+
+    let algoBusy = true;
+    const dispatches: Array<{
+      taskId: string;
+      provider: string;
+      sessionId?: string;
+      cwd: string;
+      prompt: string;
+    }> = [];
+
+    const service = createGroupChatService({
+      repository,
+      agentsRepository,
+      workbenchRoot: tmpRoot,
+    });
+
+    const broadcastUpdatedAgentIds: string[] = [];
+    const coordinator = createGroupChatCoordinator({
+      workbenchRoot: tmpRoot,
+      groupChatService: service,
+      agentsRepository,
+      broadcastAgentsUpdated: (agentId) => {
+        broadcastUpdatedAgentIds.push(agentId);
+      },
+      tasksService: {
+        readTask: async (taskId) => {
+          if (taskId === 'adas-development') {
+            return {
+              id: 'adas-development',
+              title: 'ADAS 开发',
+              status: 'in_progress',
+              repos: ['adas-core'],
+              sessions: [],
+              taskDir: projectDir,
+              updatedAt: '2026-12-06T00:00:00.000Z',
+            } as never;
+          }
+          return null;
+        },
+        bindSession: async () => null as never,
+      },
+      listTaskPtySnapshots: () => [],
+      listAllPtySnapshots: () => [
+        {
+          ptyKey: 'task:other-task:agy:sess-algo-busy',
+          taskId: 'other-task',
+          provider: 'agy',
+          sessionId: 'sess-algo-busy',
+          cwd: devWorkspace,
+          alive: true,
+          busy: algoBusy,
+          state: algoBusy ? 'running' : 'idle',
+          userTypingActive: false,
+          externalLockDetected: false,
+          lastDispatchedAt: null,
+        } as never,
+      ],
+      dispatchPty: (input) => {
+        dispatches.push({
+          taskId: input.taskId,
+          provider: input.provider,
+          sessionId: input.sessionId,
+          cwd: input.cwd,
+          prompt: input.prompt,
+        });
+        const boundId = input.sessionId ?? 'sess-pm-onboarded';
+        if (!input.sessionId) {
+          input.onSessionBound?.(boundId);
+        }
+        return {
+          status: input.sessionId ? 'reused' : 'created',
+          ptyKey: `task:${input.taskId}:${input.provider}:${boundId}`,
+          sessionId: boundId,
+          provider: input.provider,
+          cwd: input.cwd,
+        };
+      },
+      subscribePtyLifecycle: () => () => undefined,
+      pollIntervalMs: 0,
+      wakeupDebounceMs: 0,
+    });
+
+    try {
+      const { channel } = service.ensureProjectGroupChannel({
+        projectId: 'adas-development',
+        projectTitle: 'ADAS 开发',
+        members: [
+          { agentId: 'adas-pm', memberRole: 'pm', taskId: 'adas-development', sessionId: null, name: 'ADAS PM' },
+          { agentId: 'yolo-win-1', agentNodeId: 'node-win', memberRole: 'dev', taskId: 'adas-development', sessionId: 'sess-win-1', name: 'Win 算法 1 号' },
+        ],
+      });
+
+      // 1. Newly bound sessionless PM (even when caller omits projectDir/repos -> dynamically resolved via tasksService.readTask)
+      //    launches fresh PTY in pmWorkspace with doc-reading prompt & writes back sessionId.
+      const pmRes = await coordinator.wakeAgentForProjectOnboarding({
+        projectId: 'adas-development',
+        projectTitle: 'ADAS 开发',
+        projectChannelId: channel.id,
+        agentId: 'adas-pm',
+        agentNodeId: 'local',
+        memberRole: 'pm',
+      });
+      assert.equal(pmRes.status, 'dispatched');
+      assert.equal(dispatches.length, 1);
+      assert.equal(dispatches[0].sessionId, undefined);
+      assert.equal(dispatches[0].provider, 'claude');
+      assert.equal(dispatches[0].cwd, pmWorkspace);
+      assert.ok(dispatches[0].prompt.includes(projectDir));
+      assert.ok(dispatches[0].prompt.includes('adas-core'));
+      assert.ok(dispatches[0].prompt.includes('memory.md'));
+      assert.ok(dispatches[0].prompt.includes(channel.id));
+      assert.equal(agentStore.get('adas-pm')?.sessionId, 'sess-pm-onboarded');
+
+      // 2. Duplicate trigger within 10s dedupe window is skipped cleanly.
+      const dupRes = await coordinator.wakeAgentForProjectOnboarding({
+        projectId: 'adas-development',
+        projectTitle: 'ADAS 开发',
+        projectDir,
+        projectChannelId: channel.id,
+        agentId: 'adas-pm',
+        agentNodeId: 'local',
+        memberRole: 'pm',
+      });
+      assert.deepEqual(dupRes, { status: 'skipped', reason: 'deduplicated' });
+      assert.equal(dispatches.length, 1);
+
+      // 3. Coordinator `_friday` / `friday-high` is strictly skipped (never self-wakes).
+      const fridayRes1 = await coordinator.wakeAgentForProjectOnboarding({
+        projectId: 'adas-development',
+        projectTitle: 'ADAS 开发',
+        projectChannelId: channel.id,
+        agentId: 'friday-high',
+      });
+      const fridayRes2 = await coordinator.wakeAgentForProjectOnboarding({
+        projectId: 'adas-development',
+        projectTitle: 'ADAS 开发',
+        projectChannelId: channel.id,
+        agentId: '_friday',
+      });
+      assert.deepEqual(fridayRes1, { status: 'skipped', reason: 'owner_self' });
+      assert.deepEqual(fridayRes2, { status: 'skipped', reason: 'owner_self' });
+      assert.equal(dispatches.length, 1);
+
+      // 4. Busy existing local agent queues onboarding and auto-dispatches when its session turns idle.
+      const busyRes = await coordinator.wakeAgentForProjectOnboarding({
+        projectId: 'adas-development',
+        projectTitle: 'ADAS 开发',
+        projectDir,
+        projectChannelId: channel.id,
+        agentId: 'mac-adas-algo',
+        agentNodeId: 'local',
+        memberRole: 'member',
+      });
+      assert.equal(busyRes.status, 'queued_busy');
+      assert.equal(dispatches.length, 1);
+
+      algoBusy = false;
+      await coordinator.handleLifecycleEvent({
+        type: 'turn_idle',
+        ptyKey: 'task:other-task:agy:sess-algo-busy',
+        taskId: 'other-task',
+        provider: 'agy',
+        sessionId: 'sess-algo-busy',
+        cwd: devWorkspace,
+        recentOutput: '',
+        lastDispatchedAt: Date.now(),
+      });
+      assert.equal(dispatches.length, 2);
+      assert.equal(dispatches[1].sessionId, 'sess-algo-busy');
+      assert.ok(dispatches[1].prompt.includes(projectDir));
+
+      // 5. Remote Windows agent NEVER launches a local PTY; posts targeted mention in project group for `/ws/group-sync`.
+      const remoteRes = await coordinator.wakeAgentForProjectOnboarding({
+        projectId: 'adas-development',
+        projectTitle: 'ADAS 开发',
+        projectDir,
+        projectChannelId: channel.id,
+        agentId: 'yolo-win-1',
+        agentNodeId: 'node-win',
+        memberRole: 'dev',
+      });
+      assert.equal(remoteRes.status, 'remote_notified');
+      assert.equal(dispatches.length, 2);
+      const msgs = service.readMessages({ channelId: channel.id }).messages;
+      const remoteNotice = msgs.find((m) => m.mentions.includes('yolo-win-1'));
+      assert.ok(remoteNotice);
+      assert.equal(remoteNotice?.needsUserAttention, false);
+    } finally {
+      coordinator.stop();
+      db.close();
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('project group @mention with agent:local:adas-pm or spaced inline @ADAS PM wakes ONLY adas-pm and NEVER hijacks sibling project member', () => {
+    const channel: GroupChannelRecord = {
+      id: 'project:local:adas-development',
+      kind: 'group',
+      title: 'ADAS 开发 · 项目群',
+      participants: [
+        { key: 'user:local', kind: 'user', nodeId: 'local', label: '我' },
+        {
+          key: 'agent:local:adas-pm',
+          kind: 'task',
+          nodeId: 'local',
+          taskId: 'adas-development',
+          taskTitle: 'ADAS 开发',
+          agentId: 'adas-pm',
+          memberRole: 'pm',
+          label: 'ADAS PM',
+        },
+        {
+          key: 'session:local:adas-development:7d39597b',
+          kind: 'session',
+          nodeId: 'local',
+          taskId: 'adas-development',
+          taskTitle: 'ADAS 开发',
+          sessionId: '7d39597b',
+          sessionLabel: 'mac 端 adas 算法',
+          agentId: 'mac-adas-algo',
+          memberRole: 'dev',
+          label: 'mac 端 adas 算法',
+        },
+      ],
+      createdAt: '2026-12-06T00:00:00.000Z',
+      updatedAt: '2026-12-06T00:00:00.000Z',
+    };
+
+    const makeMsg = (content: string, mentions: string[]): GroupMessageRecord => ({
+      id: 1,
+      msgUid: 'msg-mention-test',
+      channelId: channel.id,
+      senderType: 'user',
+      senderName: '我',
+      nodeId: 'local',
+      nodeName: 'MacBook',
+      taskId: null,
+      taskTitle: null,
+      sessionId: null,
+      provider: null,
+      kind: 'chat',
+      background: null,
+      conclusion: null,
+      content,
+      artifacts: [],
+      mentions,
+      needsUserAttention: false,
+      createdAt: '2026-12-06T06:20:00.000Z',
+    });
+
+    // 1. Structured mention `agent:local:adas-pm` from frontend @ menu wakes ONLY adas-pm.
+    const t1 = resolveProjectGroupWakeTargets({
+      message: makeMsg('@ADAS PM 看下进度', ['agent:local:adas-pm']),
+      channel,
+      origin: 'local',
+      assignedNodeIdOnHub: null,
+    });
+    assert.deepEqual(t1, [{ taskId: 'adas-development', agentId: 'adas-pm' }]);
+
+    // 2. Alternate `local:agent:adas-pm` and bare `adas-pm` also wake ONLY adas-pm.
+    const t2 = resolveProjectGroupWakeTargets({
+      message: makeMsg('同步一下', ['local:agent:adas-pm']),
+      channel,
+      origin: 'local',
+      assignedNodeIdOnHub: null,
+    });
+    assert.deepEqual(t2, [{ taskId: 'adas-development', agentId: 'adas-pm' }]);
+
+    const t3 = resolveProjectGroupWakeTargets({
+      message: makeMsg('同步一下', ['adas-pm']),
+      channel,
+      origin: 'local',
+      assignedNodeIdOnHub: null,
+    });
+    assert.deepEqual(t3, [{ taskId: 'adas-development', agentId: 'adas-pm' }]);
+
+    // 3. Manually typed spaced inline `@ADAS PM` (no structured mentions) wakes ONLY adas-pm, even if taskId matches prefix.
+    const t4 = resolveProjectGroupWakeTargets({
+      message: makeMsg('@ADAS PM 请汇报当前进展', []),
+      channel,
+      origin: 'local',
+      assignedNodeIdOnHub: null,
+    });
+    assert.deepEqual(t4, [{ taskId: 'adas-development', agentId: 'adas-pm' }]);
+
+    // 4. Spaced inline `@mac 端 adas 算法` wakes ONLY `7d39597b` (NOT adas-pm).
+    const t5 = resolveProjectGroupWakeTargets({
+      message: makeMsg('@mac 端 adas 算法 跑完指标告诉我', []),
+      channel,
+      origin: 'local',
+      assignedNodeIdOnHub: null,
+    });
+    assert.deepEqual(t5, [{ taskId: 'adas-development', sessionId: '7d39597b', agentId: 'mac-adas-algo' }]);
+  });
+
+  it('supports DM creation and wakeup for sessionless / unbound agents without a workbench_tasks row', async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'group-chat-unbound-dm-'));
+    const agentWorkspace = path.join(tmpRoot, 'agents', 'unbound-new-dev');
+    fs.mkdirSync(agentWorkspace, { recursive: true });
+    const { db, repository } = createMemoryRepository();
+
+    const agentStore = new Map<string, any>([
+      [
+        'unbound-new-dev',
+        {
+          id: 'unbound-new-dev',
+          nodeId: 'local',
+          name: '新人前端',
+          role: '前端设计',
+          provider: 'claude',
+          sessionId: null,
+          avatarPokemonId: 133,
+          workspaceDir: agentWorkspace,
+          launchCwd: agentWorkspace,
+          status: 'active',
+          createdAt: '2026-12-06T00:00:00.000Z',
+          updatedAt: '2026-12-06T00:00:00.000Z',
+        },
+      ],
+    ]);
+
+    const agentsRepository = {
+      listAgents: () => [...agentStore.values()],
+      getAgent: (id: string) => agentStore.get(id) ?? null,
+      updateAgent: (id: string, patch: { sessionId?: string | null; provider?: string }) => {
+        const current = agentStore.get(id);
+        if (!current) return null;
+        const updated = { ...current, ...patch };
+        agentStore.set(id, updated);
+        return updated;
+      },
+    } as never;
+
+    const service = createGroupChatService({
+      repository,
+      agentsRepository,
+      workbenchRoot: tmpRoot,
+    });
+
+    const dispatches: Array<{ taskId: string; provider: string; sessionId?: string; cwd: string; prompt: string }> = [];
+    const coordinator = createGroupChatCoordinator({
+      workbenchRoot: tmpRoot,
+      groupChatService: service,
+      agentsRepository,
+      broadcastAgentsUpdated: () => undefined,
+      tasksService: {
+        // Unbound agent has NO row in workbench_tasks!
+        readTask: async () => null,
+        bindSession: async () => {
+          throw new Error('should not call tasksService.bindSession when no task row exists');
+        },
+      },
+      listTaskPtySnapshots: () => [],
+      listAllPtySnapshots: () => [],
+      dispatchPty: (input) => {
+        dispatches.push({
+          taskId: input.taskId,
+          provider: input.provider,
+          sessionId: input.sessionId,
+          cwd: input.cwd,
+          prompt: input.prompt,
+        });
+        const boundId = input.sessionId ?? 'sess-unbound-1';
+        if (!input.sessionId) {
+          input.onSessionBound?.(boundId);
+        }
+        return {
+          status: input.sessionId ? 'reused' : 'created',
+          ptyKey: `task:${input.taskId}:${input.provider}:${boundId}`,
+          sessionId: boundId,
+          provider: input.provider,
+          cwd: input.cwd,
+        };
+      },
+      subscribePtyLifecycle: () => () => undefined,
+      pollIntervalMs: 0,
+      wakeupDebounceMs: 0,
+    });
+
+    coordinator.start();
+
+    try {
+      // 1. Start DM via `toMemberId: "agent:local:unbound-new-dev"` succeeds with authoritative name & avatar.
+      const created = await service.ensureDmChannel({
+        toMemberId: 'agent:local:unbound-new-dev',
+        toTaskId: 'unbound-new-dev',
+        toNodeId: 'local',
+      });
+      assert.equal(created.created, true);
+      assert.equal(created.channel.id, 'dm:agent:local:unbound-new-dev__user:local');
+      const peer = created.channel.participants.find((p) => p.kind !== 'user');
+      assert.equal(peer?.agentId, 'unbound-new-dev');
+      assert.equal(peer?.label, '新人前端');
+      assert.equal(peer?.avatarPokemonId, 133);
+
+      // 2. Sending a boss message wakes the unbound agent in its own workspace and writes back sessionId!
+      await service.sendMessage({
+        channelId: created.channel.id,
+        senderType: 'user',
+        content: '欢迎入职，先熟悉一下工作区',
+      });
+      await new Promise((resolve) => setTimeout(resolve, 25));
+
+      assert.equal(dispatches.length, 1);
+      assert.equal(dispatches[0].taskId, 'unbound-new-dev');
+      assert.equal(dispatches[0].provider, 'claude');
+      assert.equal(dispatches[0].sessionId, undefined);
+      assert.equal(dispatches[0].cwd, agentWorkspace);
+      assert.ok(dispatches[0].prompt.includes('欢迎入职'));
+      assert.equal(agentStore.get('unbound-new-dev')?.sessionId, 'sess-unbound-1');
+
+      // 3. DM channel participant is synced with the newly bound sessionId (keeping DM channel ID stable)
+      //    so the second message wakes `sess-unbound-1` directly without creating a duplicate session.
+      const updatedDm = service.repository.getChannelById(created.channel.id);
+      const updatedPeer = updatedDm?.participants.find((p) => p.kind !== 'user');
+      assert.equal(updatedPeer?.sessionId, 'sess-unbound-1');
+
+      await service.sendMessage({
+        channelId: created.channel.id,
+        senderType: 'user',
+        content: '第二条消息测试续聊',
+      });
+      await new Promise((resolve) => setTimeout(resolve, 25));
+
+      assert.equal(dispatches.length, 2);
+      assert.equal(dispatches[1].sessionId, 'sess-unbound-1');
+      assert.ok(dispatches[1].prompt.includes('第二条消息测试续聊'));
+    } finally {
+      coordinator.stop();
+      db.close();
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('embeds explicit terminal-invisibility and ToolSearch MCP reply instructions in all wakeup prompts', () => {
+    const sampleMessage: GroupMessageRecord = {
+      id: 101,
+      msgUid: 'uid-wakeup-visibility-1',
+      channelId: 'project:local:task-management',
+      senderType: 'user',
+      senderName: '我',
+      nodeId: 'local',
+      nodeName: 'MacBook',
+      taskId: null,
+      taskTitle: null,
+      sessionId: null,
+      provider: null,
+      kind: 'chat',
+      background: null,
+      conclusion: null,
+      content: '请汇报进度',
+      artifacts: [],
+      mentions: [],
+      needsUserAttention: false,
+      createdAt: '2026-12-06T07:00:00.000Z',
+    };
+
+    const prompts = [
+      buildOwnerWakeupPrompt([sampleMessage], { targetSessionId: 'sess-friday' }),
+      buildDmWakeupPrompt({
+        channelId: 'dm:session:local:task-management:sess-1__user:local',
+        targetTaskId: 'task-management',
+        targetSessionId: 'sess-1',
+        messages: [sampleMessage],
+      }),
+      buildProjectGroupWakeupPrompt({
+        channelId: 'project:local:task-management',
+        channelTitle: 'Agent 任务管理系统 · 项目群',
+        targetTaskId: 'task-management',
+        targetSessionId: 'sess-1',
+        messages: [sampleMessage],
+      }),
+      buildMainGroupUserMentionPrompt({
+        targetTaskId: 'task-management',
+        targetSessionId: 'sess-1',
+        messages: [sampleMessage],
+      }),
+    ];
+
+    for (const prompt of prompts) {
+      assert.ok(prompt.includes('你在终端直接打印的文字在聊天窗口中不可见'), `missing visibility notice in: ${prompt}`);
+      assert.ok(prompt.includes('`friday-group` MCP'), `missing friday-group MCP reference in: ${prompt}`);
+      assert.ok(prompt.includes('`send_group_message`'), `missing send_group_message instruction in: ${prompt}`);
+      assert.ok(prompt.includes('`ToolSearch`'), `missing ToolSearch hint in: ${prompt}`);
+    }
+  });
+});

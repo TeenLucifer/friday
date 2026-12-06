@@ -1,0 +1,138 @@
+import { createTasksDispatchRouter } from '@/modules/tasks/tasks.dispatch.js';
+import {
+  escapePbtxtString,
+  syncNativeSessionTitle,
+  updatePbtxtTitle,
+} from '@/modules/tasks/native-session-title.service.js';
+import {
+  createTasksMcpRouter,
+  createTasksMcpServer,
+} from '@/modules/tasks/tasks.mcp.js';
+import {
+  createTasksRouter,
+  type EnsureProjectGroupChannelHandler,
+  type ProjectGroupChannelMemberPayload,
+  type TasksRouterOptions,
+} from '@/modules/tasks/tasks.routes.js';
+import {
+  buildFridayAgentsTemplate,
+  buildFridayMemoryTemplate,
+  buildTaskAgentsTemplate,
+  createTasksService,
+  ensureFridayBootstrap,
+  normalizeProjectAvatar,
+  normalizeRepos,
+  PINNED_FRIDAY_TASK_ID,
+  type OnProjectMemberNewlyBoundFn,
+  type OnProjectMemberNewlyBoundPayload,
+  type SyncProjectGroupChannelFn,
+} from '@/modules/tasks/tasks.service.js';
+
+export {
+  buildFridayAgentsTemplate,
+  buildFridayMemoryTemplate,
+  buildTaskAgentsTemplate,
+  createTasksMcpRouter,
+  createTasksMcpServer,
+  createTasksService,
+  ensureFridayBootstrap,
+  escapePbtxtString,
+  normalizeProjectAvatar,
+  normalizeRepos,
+  PINNED_FRIDAY_TASK_ID,
+  syncNativeSessionTitle,
+  updatePbtxtTitle,
+};
+
+export type {
+  NativeSessionTitleSyncResult,
+  SyncNativeSessionTitleInput,
+  SyncNativeSessionTitleOptions,
+} from '@/modules/tasks/native-session-title.service.js';
+
+export type {
+  EnsureProjectGroupChannelHandler,
+  ProjectGroupChannelMemberPayload,
+  TasksRouterOptions,
+};
+
+export type {
+  BackfillActiveProjectGroupChatsResult,
+  CloseTaskResult,
+  CreateTaskInput,
+  EnsureProjectGroupChannelFn,
+  FridayBootstrapOptions,
+  FridayBootstrapResult,
+  LegacyTasksMigrationResult,
+  ListTasksQueryOptions,
+  OnProjectMemberNewlyBoundFn,
+  OnProjectMemberNewlyBoundPayload,
+  ProjectGroupChannelMemberInput,
+  RenameTaskSessionResult,
+  SyncProjectGroupChannelFn,
+  TaskArtifact,
+  TaskChecklistItem,
+  TaskFileItem,
+  TaskMemberBindingInput,
+  TaskPriority,
+  TaskSessionBinding,
+  TasksService,
+  TaskStatus,
+  UpdateTaskInput,
+  WorkbenchRepoInfo,
+  WorkbenchTaskRecord,
+} from '@/modules/tasks/tasks.service.js';
+
+/** Composition root factory used by server/index.ts to mount `/api/tasks`, `/mcp/tasks`, and migrate legacy tasks. */
+export function createTasksModule(
+  workbenchRoot: string,
+  options?: {
+    serverPort?: number;
+    resolveProviderSessionId?: (sessionId: string, provider: string) => string | null | undefined;
+  },
+) {
+  let ensureProjectGroupChannelHandler: EnsureProjectGroupChannelHandler | null = null;
+  let syncProjectGroupChannelHandler: SyncProjectGroupChannelFn | null = null;
+  let onProjectMemberNewlyBoundHandler: OnProjectMemberNewlyBoundFn | null = null;
+  const service = createTasksService({
+    workbenchRoot,
+    serverPort: options?.serverPort,
+    getEnsureProjectGroupChannel: () => ensureProjectGroupChannelHandler,
+    getSyncProjectGroupChannel: () => syncProjectGroupChannelHandler,
+    getOnProjectMemberNewlyBound: () => onProjectMemberNewlyBoundHandler,
+  });
+  const router = createTasksRouter(service, {
+    getEnsureProjectGroupChannel: () => ensureProjectGroupChannelHandler,
+  });
+  const mcpRouter = createTasksMcpRouter(service);
+  const dispatchRouter = createTasksDispatchRouter({
+    workbenchRoot,
+    tasksService: service,
+    resolveProviderSessionId: options?.resolveProviderSessionId,
+  });
+
+  return {
+    service,
+    router,
+    mcpRouter,
+    dispatchRouter,
+    setEnsureProjectGroupChannel: (handler: EnsureProjectGroupChannelHandler | null) => {
+      ensureProjectGroupChannelHandler = handler;
+    },
+    setSyncProjectGroupChannel: (handler: SyncProjectGroupChannelFn | null) => {
+      syncProjectGroupChannelHandler = handler;
+    },
+    setOnProjectMemberNewlyBound: (handler: OnProjectMemberNewlyBoundFn | null) => {
+      onProjectMemberNewlyBoundHandler = handler;
+    },
+    ensureFridayBootstrap: () => service.ensureFridayBootstrap(),
+    migrateLegacyTasksToDatabase: () => service.migrateLegacyTasksToDatabase(),
+    backfillTaskAgentsMd: () => service.backfillTaskAgentsMd(),
+    backfillActiveProjectGroupChats: () => service.backfillActiveProjectGroupChats(),
+    initialize: async () => {
+      const fridayBootstrap = await service.ensureFridayBootstrap();
+      const migration = await service.migrateLegacyTasksToDatabase();
+      return { fridayBootstrap, migration };
+    },
+  };
+}

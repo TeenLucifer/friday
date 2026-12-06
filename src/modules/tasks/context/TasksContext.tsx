@@ -1,0 +1,905 @@
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import type { ReactNode } from 'react';
+
+import { useNodes } from '@/modules/nodes';
+import {
+  normalizeBoardTaskStatus,
+  type BoardTaskStatus,
+} from '@/modules/tasks/utils/taskBoardApi';
+import { ApiRequestError, api, readApiJson } from '@/shared/api';
+import { useWebSocket } from '@/shared/context/WebSocketContext';
+import { isRemoteNodeId, LOCAL_NODE_ID, normalizeNodeId } from '@/shared/nodeRouting';
+import type {
+  GitStatusResponse,
+  LLMProvider,
+  WorkbenchRepoInfo,
+  WorkbenchTask,
+  WorkbenchTaskPriority,
+  WorkbenchTaskSessionBinding,
+  WorkbenchTaskStatus,
+  WorkbenchTasksPayload,
+} from '@/shared/types';
+
+export type TaskRepoDrawerTarget = {
+  name: string;
+  path: string;
+  nodeId?: string;
+};
+
+export type RepoGitSummary = {
+  branch: string;
+  added: number;
+  modified: number;
+  deleted: number;
+  total: number;
+};
+
+export type NodeTaskSnapshot = {
+  tasks: WorkbenchTask[];
+  availableRepos: WorkbenchRepoInfo[];
+  workbenchRoot: string;
+  workbenchProjectId: string | null;
+  repoGitSummaries: Record<string, RepoGitSummary>;
+  isLoading: boolean;
+  error: string | null;
+  isOffline: boolean;
+};
+
+export type TaskWorkspaceActions = {
+  openKanban: () => void;
+  openTeamBoard?: () => void;
+  openNewTerminal?: () => void;
+  openTaskFile: (filePath: string, nodeId?: string) => void;
+  openTaskSession: (
+    session: WorkbenchTaskSessionBinding,
+    preferredRepo?: string,
+    taskId?: string,
+    nodeId?: string,
+  ) => void;
+  launchTaskTerminal: (options: {
+    taskId: string;
+    repoName?: string;
+    provider?: LLMProvider;
+    isPlainShell?: boolean;
+    nodeId?: string;
+    agentId?: string;
+    cwd?: string;
+    label?: string;
+  }) => void;
+  syncSessionTabTitle?: (options: {
+    sessionId: string;
+    title: string;
+    provider?: LLMProvider;
+    nodeId?: string;
+  }) => void;
+};
+
+type TasksContextValue = {
+  tasks: WorkbenchTask[];
+  localFridayTask: WorkbenchTask | null;
+  activeNodeId: string;
+  focusedNodeId: string;
+  availableRepos: WorkbenchRepoInfo[];
+  workbenchRoot: string;
+  workbenchProjectId: string | null;
+  selectedTaskId: string | null;
+  setSelectedTaskId: (taskId: string | null) => void;
+  setFocusedTask: (taskId: string | null, nodeId?: string) => void;
+  getNodeSnapshot: (nodeId?: string | null) => NodeTaskSnapshot;
+  activeRepoDrawer: TaskRepoDrawerTarget | null;
+  openRepoDrawer: (target: TaskRepoDrawerTarget | null) => void;
+  toggleRepoDrawer: (target: TaskRepoDrawerTarget) => void;
+  toggleRepoByName: (repoName: string, nodeId?: string) => void;
+  repoGitSummaries: Record<string, RepoGitSummary>;
+  isLoading: boolean;
+  isLoadingArchived: boolean;
+  includeArchived: boolean;
+  isActiveNodeOffline: boolean;
+  error: string | null;
+  refreshTasks: (nodeId?: string) => Promise<void>;
+  loadArchivedTasks: (nodeId?: string) => Promise<void>;
+  createTask: (
+    input: {
+      id?: string;
+      title: string;
+      parentId?: string | null;
+      status?: BoardTaskStatus;
+      priority?: WorkbenchTaskPriority;
+      description?: string;
+      assigneeAgentId?: string | null;
+      repos?: string[];
+      sessions?: WorkbenchTaskSessionBinding[];
+      goal?: string;
+    },
+    nodeId?: string,
+  ) => Promise<WorkbenchTask>;
+  updateTask: (
+    taskId: string,
+    patch: {
+      title?: string;
+      parentId?: string | null;
+      status?: BoardTaskStatus;
+      priority?: WorkbenchTaskPriority;
+      description?: string;
+      assigneeAgentId?: string | null;
+      repos?: string[];
+      sessions?: WorkbenchTaskSessionBinding[];
+    },
+    nodeId?: string,
+  ) => Promise<WorkbenchTask>;
+  updateTaskStatus: (
+    taskId: string,
+    status: BoardTaskStatus,
+    nodeId?: string,
+  ) => Promise<WorkbenchTask>;
+  bindSession: (taskId: string, binding: WorkbenchTaskSessionBinding, nodeId?: string) => Promise<WorkbenchTask>;
+  renameSession: (
+    taskId: string,
+    sessionId: string,
+    label: string,
+    provider?: LLMProvider,
+    nodeId?: string,
+  ) => Promise<WorkbenchTask>;
+  unbindSession: (taskId: string, sessionId: string, provider?: string, nodeId?: string) => Promise<WorkbenchTask>;
+  addChecklistItem: (
+    taskId: string,
+    payload: { text: string; done?: boolean; sortOrder?: number },
+    nodeId?: string,
+  ) => Promise<WorkbenchTask>;
+  updateChecklistItem: (
+    taskId: string,
+    itemId: number,
+    patch: { text?: string; done?: boolean; sortOrder?: number },
+    nodeId?: string,
+  ) => Promise<WorkbenchTask>;
+  deleteChecklistItem: (taskId: string, itemId: number, nodeId?: string) => Promise<WorkbenchTask>;
+  addArtifact: (
+    taskId: string,
+    payload: { path: string; label?: string },
+    nodeId?: string,
+  ) => Promise<WorkbenchTask>;
+  deleteArtifact: (taskId: string, artifactId: number, nodeId?: string) => Promise<WorkbenchTask>;
+  deleteTask: (taskId: string, nodeId?: string) => Promise<void>;
+  workspaceActions: TaskWorkspaceActions;
+  registerWorkspaceActions: (actions: TaskWorkspaceActions) => () => void;
+};
+
+const DEFAULT_ACTIONS: TaskWorkspaceActions = {
+  openKanban: () => undefined,
+  openTeamBoard: () => undefined,
+  openNewTerminal: () => undefined,
+  openTaskFile: () => undefined,
+  openTaskSession: () => undefined,
+  launchTaskTerminal: () => undefined,
+  syncSessionTabTitle: () => undefined,
+};
+
+const EMPTY_SNAPSHOT: NodeTaskSnapshot = {
+  tasks: [],
+  availableRepos: [],
+  workbenchRoot: '',
+  workbenchProjectId: null,
+  repoGitSummaries: {},
+  isLoading: true,
+  error: null,
+  isOffline: false,
+};
+
+const TasksContext = createContext<TasksContextValue | null>(null);
+
+const SELECTED_TASK_STORAGE_KEY = 'cloudcli.selected-task-id';
+
+function normalizeWorkbenchTaskStatus(status: unknown): WorkbenchTaskStatus {
+  // Preserve all 5 FRIDAY 2.0 statuses (`todo` | `in_progress` | `in_review` | `done` | `archived`) at runtime.
+  return normalizeBoardTaskStatus(status) as WorkbenchTaskStatus;
+}
+
+function normalizeWorkbenchTask(task: WorkbenchTask): WorkbenchTask {
+  const safeStatus = normalizeWorkbenchTaskStatus(task.status);
+  return task.status === safeStatus ? task : { ...task, status: safeStatus };
+}
+
+function readStoredTaskId(): string | null {
+  try {
+    return localStorage.getItem(SELECTED_TASK_STORAGE_KEY) || null;
+  } catch {
+    return null;
+  }
+}
+
+function isOfflineApiError(err: unknown): boolean {
+  if (err instanceof ApiRequestError) {
+    return err.status === 502 || err.status === 503 || err.status === 504
+      || err.code === 'NODE_UNREACHABLE'
+      || err.code === 'NODE_TIMEOUT';
+  }
+  return err instanceof TypeError;
+}
+
+/** Provides live workbench tasks (local + Hub-proxied remote nodes), CRUD mutations and dockview workspace actions. */
+export function TasksProvider({ children }: { children: ReactNode }) {
+  const { subscribe } = useWebSocket();
+  const { activeNodeId, activeNode } = useNodes();
+
+  const [snapshotsByNode, setSnapshotsByNode] = useState<Record<string, NodeTaskSnapshot>>({
+    [LOCAL_NODE_ID]: EMPTY_SNAPSHOT,
+  });
+  const [selectedTaskId, setSelectedTaskIdState] = useState<string | null>(readStoredTaskId);
+  const [focusedNodeId, setFocusedNodeId] = useState<string>(activeNodeId);
+  const [activeRepoDrawer, setActiveRepoDrawer] = useState<TaskRepoDrawerTarget | null>(null);
+  const [includeArchivedByNode, setIncludeArchivedByNode] = useState<Record<string, boolean>>({});
+  const [isLoadingArchived, setIsLoadingArchived] = useState(false);
+
+  const actionsRef = useRef<TaskWorkspaceActions>(DEFAULT_ACTIONS);
+  const snapshotsRef = useRef(snapshotsByNode);
+  const activeNodeIdRef = useRef(activeNodeId);
+  const includeArchivedByNodeRef = useRef(includeArchivedByNode);
+
+  useEffect(() => {
+    snapshotsRef.current = snapshotsByNode;
+  }, [snapshotsByNode]);
+
+  useEffect(() => {
+    activeNodeIdRef.current = activeNodeId;
+  }, [activeNodeId]);
+
+  useEffect(() => {
+    includeArchivedByNodeRef.current = includeArchivedByNode;
+  }, [includeArchivedByNode]);
+
+  const getNodeSnapshot = useCallback((nodeId?: string | null): NodeTaskSnapshot => {
+    const key = normalizeNodeId(nodeId ?? activeNodeIdRef.current);
+    return snapshotsRef.current[key] ?? EMPTY_SNAPSHOT;
+  }, []);
+
+  const normalizeDrawerPath = (raw: string) => raw.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+
+  const openRepoDrawer = useCallback((target: TaskRepoDrawerTarget | null) => {
+    setActiveRepoDrawer(target ? { ...target, nodeId: normalizeNodeId(target.nodeId) } : null);
+  }, []);
+
+  const toggleRepoDrawer = useCallback((target: TaskRepoDrawerTarget) => {
+    const normalizedTarget: TaskRepoDrawerTarget = {
+      ...target,
+      nodeId: normalizeNodeId(target.nodeId),
+    };
+    setActiveRepoDrawer((current) => (
+      current
+        && normalizeNodeId(current.nodeId) === normalizedTarget.nodeId
+        && normalizeDrawerPath(current.path) === normalizeDrawerPath(normalizedTarget.path)
+        ? null
+        : normalizedTarget
+    ));
+  }, []);
+
+  const toggleRepoByName = useCallback((repoName: string, nodeId?: string) => {
+    const trimmed = repoName.trim();
+    if (!trimmed) return;
+    const targetNodeId = normalizeNodeId(nodeId ?? activeNodeIdRef.current);
+    const snapshot = snapshotsRef.current[targetNodeId] ?? EMPTY_SNAPSHOT;
+    const matched = snapshot.availableRepos.find((repo) => repo.name.toLowerCase() === trimmed.toLowerCase());
+    const targetPath = matched?.path
+      ?? (snapshot.workbenchRoot ? `${snapshot.workbenchRoot.replace(/[\\/]+$/, '')}/${trimmed}` : '');
+    if (!targetPath) return;
+    toggleRepoDrawer({ name: matched?.name ?? trimmed, path: targetPath, nodeId: targetNodeId });
+  }, [toggleRepoDrawer]);
+
+  const setFocusedTask = useCallback((taskId: string | null, nodeId?: string) => {
+    const resolvedNodeId = taskId === '_friday'
+      ? LOCAL_NODE_ID
+      : normalizeNodeId(nodeId ?? activeNodeIdRef.current);
+    setFocusedNodeId(resolvedNodeId);
+    setSelectedTaskIdState(taskId);
+    try {
+      if (taskId) localStorage.setItem(SELECTED_TASK_STORAGE_KEY, taskId);
+      else localStorage.removeItem(SELECTED_TASK_STORAGE_KEY);
+    } catch {
+      // Selection still works in memory when storage is unavailable.
+    }
+  }, []);
+
+  const setSelectedTaskId = useCallback((taskId: string | null) => {
+    setFocusedTask(taskId, taskId === '_friday' ? LOCAL_NODE_ID : activeNodeIdRef.current);
+  }, [setFocusedTask]);
+
+  const fetchTasksForNode = useCallback(async (targetNodeId: string, options?: { includeArchived?: boolean }) => {
+    const normalizedNode = normalizeNodeId(targetNodeId);
+    const shouldIncludeArchived = options?.includeArchived ?? Boolean(includeArchivedByNodeRef.current[normalizedNode]);
+    setSnapshotsByNode((previous) => ({
+      ...previous,
+      [normalizedNode]: {
+        ...(previous[normalizedNode] ?? EMPTY_SNAPSHOT),
+        isLoading: !(previous[normalizedNode]?.tasks.length),
+      },
+    }));
+
+    try {
+      const response = shouldIncludeArchived
+        ? await api.tasks.list(normalizedNode, { includeArchived: true })
+        : await api.tasks.list(normalizedNode);
+      const payload = await readApiJson<WorkbenchTasksPayload>(response);
+      // Global single coordinator rule: ignore remote _friday so only local _friday is pinned.
+      const normalizedTasks = payload.tasks
+        .map(normalizeWorkbenchTask)
+        .filter((task) => normalizedNode === LOCAL_NODE_ID || task.id !== '_friday');
+
+      setSnapshotsByNode((previous) => ({
+        ...previous,
+        [normalizedNode]: {
+          tasks: normalizedTasks,
+          availableRepos: payload.availableRepos,
+          workbenchRoot: payload.workbenchRoot,
+          workbenchProjectId: payload.workbenchProjectId,
+          repoGitSummaries: previous[normalizedNode]?.repoGitSummaries ?? {},
+          isLoading: false,
+          error: null,
+          isOffline: false,
+        },
+      }));
+
+      if (normalizedNode === activeNodeIdRef.current) {
+        setSelectedTaskIdState((current) => {
+          if (current === '_friday') return current;
+          if (current && normalizedTasks.some((task) => task.id === current)) return current;
+          return normalizedTasks[0]?.id ?? null;
+        });
+      }
+    } catch (err) {
+      const offline = isRemoteNodeId(normalizedNode) && isOfflineApiError(err);
+      const message = err instanceof Error ? err.message : 'Failed to load tasks';
+      setSnapshotsByNode((previous) => ({
+        ...previous,
+        [normalizedNode]: {
+          ...(previous[normalizedNode] ?? EMPTY_SNAPSHOT),
+          isLoading: false,
+          error: message,
+          isOffline: offline,
+        },
+      }));
+    }
+  }, []);
+
+  const refreshTasks = useCallback(async (nodeId?: string) => {
+    const targetNode = normalizeNodeId(nodeId ?? activeNodeIdRef.current);
+    await fetchTasksForNode(targetNode);
+  }, [fetchTasksForNode]);
+
+  const loadArchivedTasks = useCallback(async (nodeId?: string) => {
+    const targetNode = normalizeNodeId(nodeId ?? activeNodeIdRef.current);
+    includeArchivedByNodeRef.current = {
+      ...includeArchivedByNodeRef.current,
+      [targetNode]: true,
+    };
+    setIncludeArchivedByNode((prev) => (prev[targetNode] ? prev : { ...prev, [targetNode]: true }));
+    setIsLoadingArchived(true);
+    try {
+      await fetchTasksForNode(targetNode, { includeArchived: true });
+    } finally {
+      setIsLoadingArchived(false);
+    }
+  }, [fetchTasksForNode]);
+
+  // Always load local tasks on mount so the global pinned _friday coordinator is always available.
+  useEffect(() => {
+    void fetchTasksForNode(LOCAL_NODE_ID);
+  }, [fetchTasksForNode]);
+
+  // Load tasks whenever the user switches the active machine in the sidebar.
+  useEffect(() => {
+    setFocusedNodeId(activeNodeId);
+    void fetchTasksForNode(activeNodeId);
+  }, [activeNodeId, fetchTasksForNode]);
+
+  // Local WebSocket live updates refresh local tasks and propagate new local session titles.
+  useEffect(() => {
+    return subscribe((message: unknown) => {
+      if (!message || typeof message !== 'object' || !('type' in message)) return;
+      const event = message as Record<string, unknown>;
+      if (event.type === 'tasks_updated') {
+        void fetchTasksForNode(LOCAL_NODE_ID);
+        return;
+      }
+      if (event.type === 'projects_updated' && event.kind === 'session_upserted') {
+        const sessionObj = event.session as { id?: string; summary?: string } | undefined;
+        const summary = typeof sessionObj?.summary === 'string' ? sessionObj.summary.trim() : '';
+        if (!summary) return;
+        const ids = new Set(
+          [event.sessionId, event.providerSessionId, sessionObj?.id]
+            .filter((value): value is string => typeof value === 'string' && value.length > 0),
+        );
+        if (ids.size === 0) return;
+        const isPlaceholderLabel = (label?: string) => !label || label === 'Untitled AGY Session' || label === 'New Session';
+        if (isPlaceholderLabel(summary)) return;
+        const persistTargets: Array<{ taskId: string; binding: WorkbenchTaskSessionBinding }> = [];
+        setSnapshotsByNode((previous) => {
+          const localSnap = previous[LOCAL_NODE_ID];
+          if (!localSnap) return previous;
+          let changed = false;
+          const nextTasks = localSnap.tasks.map((task) => {
+            if (!task.sessions.some((s) => ids.has(s.id) && isPlaceholderLabel(s.label) && s.label !== summary)) return task;
+            changed = true;
+            return {
+              ...task,
+              sessions: task.sessions.map((s) => {
+                if (ids.has(s.id) && isPlaceholderLabel(s.label) && s.label !== summary) {
+                  const updated = { ...s, label: summary };
+                  persistTargets.push({ taskId: task.id, binding: updated });
+                  return updated;
+                }
+                return s;
+              }),
+            };
+          });
+          if (!changed) return previous;
+          return {
+            ...previous,
+            [LOCAL_NODE_ID]: { ...localSnap, tasks: nextTasks },
+          };
+        });
+        for (const item of persistTargets) {
+          void api.tasks.bindSession(item.taskId, item.binding, LOCAL_NODE_ID).catch(() => undefined);
+        }
+      }
+    });
+  }, [fetchTasksForNode, subscribe]);
+
+  const activeSnapshot = snapshotsByNode[activeNodeId] ?? EMPTY_SNAPSHOT;
+  const localSnapshot = snapshotsByNode[LOCAL_NODE_ID] ?? EMPTY_SNAPSHOT;
+  const focusedSnapshot = snapshotsByNode[focusedNodeId] ?? activeSnapshot;
+
+  const localFridayTask = useMemo(
+    () => localSnapshot.tasks.find((task) => task.id === '_friday') ?? null,
+    [localSnapshot.tasks],
+  );
+
+  const focusedLinkedRepoKey = useMemo(() => {
+    const names = new Set<string>();
+    for (const task of focusedSnapshot.tasks) {
+      for (const repo of task.repos) {
+        if (repo.trim()) names.add(repo.trim());
+      }
+    }
+    return [...names].sort().join('\n');
+  }, [focusedSnapshot.tasks]);
+
+  // Periodically polls lightweight Git status counts for repos referenced by the focused node's tasks.
+  useEffect(() => {
+    const targetNodeId = normalizeNodeId(focusedNodeId);
+    const snap = snapshotsRef.current[targetNodeId];
+    if (!snap?.workbenchProjectId || !focusedLinkedRepoKey || snap.isOffline) return;
+    let disposed = false;
+    const repoNames = focusedLinkedRepoKey.split('\n').filter(Boolean);
+    const wbProjectId = snap.workbenchProjectId;
+    const wbRoot = snap.workbenchRoot;
+    const availRepos = snap.availableRepos;
+
+    const fetchCounts = async () => {
+      const updates: Record<string, RepoGitSummary> = {};
+      await Promise.all(
+        repoNames.map(async (repoName) => {
+          const matched = availRepos.find((r) => r.name.toLowerCase() === repoName.toLowerCase());
+          const repoPath = matched?.path ?? (wbRoot ? `${wbRoot.replace(/[\\/]+$/, '')}/${repoName}` : '');
+          if (!repoPath) return;
+          try {
+            const response = await api.git.status(wbProjectId, {}, repoPath, targetNodeId);
+            if (!response.ok) return;
+            const status = await response.json() as GitStatusResponse;
+            if (status.error || status.notGitRepository) return;
+            const deletedSet = new Set(status.deleted ?? []);
+            const addedSet = new Set([...(status.added ?? []), ...(status.untracked ?? [])]);
+            const modifiedSet = new Set((status.modified ?? []).filter((f) => !deletedSet.has(f) && !addedSet.has(f)));
+            const added = addedSet.size;
+            const modified = modifiedSet.size;
+            const deleted = deletedSet.size;
+            updates[repoName.toLowerCase()] = {
+              branch: status.branch || '',
+              added,
+              modified,
+              deleted,
+              total: added + modified + deleted,
+            };
+          } catch {
+            // Non-git or inaccessible repos simply omit badges.
+          }
+        }),
+      );
+      if (!disposed) {
+        setSnapshotsByNode((previous) => {
+          const currentSnap = previous[targetNodeId];
+          if (!currentSnap) return previous;
+          const merged = { ...currentSnap.repoGitSummaries, ...updates };
+          if (JSON.stringify(currentSnap.repoGitSummaries) === JSON.stringify(merged)) {
+            return previous;
+          }
+          return {
+            ...previous,
+            [targetNodeId]: { ...currentSnap, repoGitSummaries: merged },
+          };
+        });
+      }
+    };
+
+    void fetchCounts();
+    const timer = window.setInterval(() => {
+      if (!document.hidden) void fetchCounts();
+    }, 15_000);
+    const onFocus = () => { void fetchCounts(); };
+    window.addEventListener('focus', onFocus);
+    return () => {
+      disposed = true;
+      window.clearInterval(timer);
+      window.removeEventListener('focus', onFocus);
+    };
+  }, [focusedLinkedRepoKey, focusedNodeId, focusedSnapshot.workbenchProjectId, focusedSnapshot.workbenchRoot]);
+
+  const upsertTaskState = useCallback((updated: WorkbenchTask, nodeId: string) => {
+    const targetNode = normalizeNodeId(nodeId);
+    const normalized = normalizeWorkbenchTask(updated);
+    setSnapshotsByNode((previous) => {
+      const snap = previous[targetNode] ?? EMPTY_SNAPSHOT;
+      const exists = snap.tasks.some((item) => item.id === normalized.id);
+      const nextTasks = exists
+        ? snap.tasks.map((item) => (item.id === normalized.id ? normalized : item))
+        : [normalized, ...snap.tasks];
+      return {
+        ...previous,
+        [targetNode]: { ...snap, tasks: nextTasks },
+      };
+    });
+  }, []);
+
+  const createTask = useCallback<TasksContextValue['createTask']>(async (input, nodeId) => {
+    const targetNode = normalizeNodeId(nodeId ?? activeNodeIdRef.current);
+    const payload = input as Parameters<typeof api.tasks.create>[0];
+    const data = await readApiJson<{ task: WorkbenchTask }>(await api.tasks.create(payload, targetNode));
+    upsertTaskState(data.task, targetNode);
+    setFocusedTask(data.task.id, targetNode);
+    return data.task;
+  }, [setFocusedTask, upsertTaskState]);
+
+  const updateTask = useCallback<TasksContextValue['updateTask']>(async (taskId, patch, nodeId) => {
+    const targetNode = taskId === '_friday'
+      ? LOCAL_NODE_ID
+      : normalizeNodeId(nodeId ?? activeNodeIdRef.current);
+
+    setSnapshotsByNode((previous) => {
+      const snap = previous[targetNode];
+      if (!snap) return previous;
+      return {
+        ...previous,
+        [targetNode]: {
+          ...snap,
+          tasks: snap.tasks.map((item) => {
+            if (item.id !== taskId) return item;
+            const next: WorkbenchTask & { assigneeAgentId?: string | null } = {
+              ...item,
+              ...(patch.title !== undefined ? { title: patch.title } : {}),
+              ...(patch.status !== undefined ? { status: patch.status as WorkbenchTaskStatus } : {}),
+              ...(patch.priority !== undefined ? { priority: patch.priority } : {}),
+              ...(patch.description !== undefined ? { description: patch.description } : {}),
+              ...(patch.assigneeAgentId !== undefined ? { assigneeAgentId: patch.assigneeAgentId } : {}),
+              ...(patch.repos !== undefined ? { repos: patch.repos } : {}),
+              ...(patch.sessions !== undefined ? { sessions: patch.sessions } : {}),
+            };
+            if (patch.parentId === null || patch.parentId === '') {
+              delete next.parentId;
+            } else if (patch.parentId !== undefined) {
+              next.parentId = patch.parentId;
+            }
+            return next;
+          }),
+        },
+      };
+    });
+
+    try {
+      const apiPatch = patch as Parameters<typeof api.tasks.update>[1];
+      const data = await readApiJson<{ task: WorkbenchTask }>(await api.tasks.update(taskId, apiPatch, targetNode));
+      upsertTaskState(data.task, targetNode);
+      return data.task;
+    } catch (err) {
+      void fetchTasksForNode(targetNode);
+      throw err;
+    }
+  }, [fetchTasksForNode, upsertTaskState]);
+
+  const updateTaskStatus = useCallback<TasksContextValue['updateTaskStatus']>(
+    async (taskId, status, nodeId) => updateTask(taskId, { status }, nodeId),
+    [updateTask],
+  );
+
+  const bindSession = useCallback<TasksContextValue['bindSession']>(async (taskId, binding, nodeId) => {
+    const targetNode = taskId === '_friday'
+      ? LOCAL_NODE_ID
+      : normalizeNodeId(nodeId ?? activeNodeIdRef.current);
+    const data = await readApiJson<{ task: WorkbenchTask }>(await api.tasks.bindSession(taskId, binding, targetNode));
+    upsertTaskState(data.task, targetNode);
+    return data.task;
+  }, [upsertTaskState]);
+
+  const renameSession = useCallback<TasksContextValue['renameSession']>(
+    async (taskId, sessionId, label, provider, nodeId) => {
+      const targetNode = taskId === '_friday'
+        ? LOCAL_NODE_ID
+        : normalizeNodeId(nodeId ?? activeNodeIdRef.current);
+      const trimmed = label.trim();
+
+      setSnapshotsByNode((previous) => {
+        const snap = previous[targetNode];
+        if (!snap) return previous;
+        return {
+          ...previous,
+          [targetNode]: {
+            ...snap,
+            tasks: snap.tasks.map((item) => {
+              if (item.id !== taskId) return item;
+              return {
+                ...item,
+                sessions: item.sessions.map((session) => {
+                  if (session.id !== sessionId) return session;
+                  if (provider && session.provider !== provider) return session;
+                  if (trimmed) {
+                    return { ...session, label: trimmed };
+                  }
+                  const { label: _removed, ...rest } = session;
+                  return rest;
+                }),
+              };
+            }),
+          },
+        };
+      });
+
+      try {
+        const data = await readApiJson<{ task: WorkbenchTask }>(
+          await api.tasks.renameSession(taskId, sessionId, { label: trimmed, provider }, targetNode),
+        );
+        upsertTaskState(data.task, targetNode);
+        return data.task;
+      } catch (err) {
+        void fetchTasksForNode(targetNode);
+        throw err;
+      }
+    },
+    [fetchTasksForNode, upsertTaskState],
+  );
+
+  const unbindSession = useCallback<TasksContextValue['unbindSession']>(async (taskId, sessionId, provider, nodeId) => {
+    const targetNode = taskId === '_friday'
+      ? LOCAL_NODE_ID
+      : normalizeNodeId(nodeId ?? activeNodeIdRef.current);
+    const data = await readApiJson<{ task: WorkbenchTask }>(
+      await api.tasks.unbindSession(taskId, sessionId, provider, targetNode),
+    );
+    upsertTaskState(data.task, targetNode);
+    return data.task;
+  }, [upsertTaskState]);
+
+  const addChecklistItem = useCallback<TasksContextValue['addChecklistItem']>(async (taskId, payload, nodeId) => {
+    const targetNode = taskId === '_friday'
+      ? LOCAL_NODE_ID
+      : normalizeNodeId(nodeId ?? activeNodeIdRef.current);
+    const data = await readApiJson<{ task: WorkbenchTask }>(
+      await api.tasks.addChecklistItem(taskId, payload, targetNode),
+    );
+    upsertTaskState(data.task, targetNode);
+    return data.task;
+  }, [upsertTaskState]);
+
+  const updateChecklistItem = useCallback<TasksContextValue['updateChecklistItem']>(
+    async (taskId, itemId, patchBody, nodeId) => {
+      const targetNode = taskId === '_friday'
+        ? LOCAL_NODE_ID
+        : normalizeNodeId(nodeId ?? activeNodeIdRef.current);
+
+      setSnapshotsByNode((previous) => {
+        const snap = previous[targetNode];
+        if (!snap) return previous;
+        return {
+          ...previous,
+          [targetNode]: {
+            ...snap,
+            tasks: snap.tasks.map((task) => {
+              if (task.id !== taskId || !task.checklistItems) return task;
+              const nextItems = task.checklistItems.map((item) =>
+                item.id === itemId
+                  ? {
+                      ...item,
+                      ...(patchBody.text !== undefined ? { text: patchBody.text } : {}),
+                      ...(patchBody.done !== undefined ? { done: patchBody.done } : {}),
+                      ...(patchBody.sortOrder !== undefined ? { sortOrder: patchBody.sortOrder } : {}),
+                    }
+                  : item,
+              );
+              return {
+                ...task,
+                checklistItems: nextItems,
+                checklist: {
+                  done: nextItems.filter((item) => item.done).length,
+                  total: nextItems.length,
+                },
+              };
+            }),
+          },
+        };
+      });
+
+      try {
+        const data = await readApiJson<{ task: WorkbenchTask }>(
+          await api.tasks.updateChecklistItem(taskId, itemId, patchBody, targetNode),
+        );
+        upsertTaskState(data.task, targetNode);
+        return data.task;
+      } catch (err) {
+        void fetchTasksForNode(targetNode);
+        throw err;
+      }
+    },
+    [fetchTasksForNode, upsertTaskState],
+  );
+
+  const deleteChecklistItem = useCallback<TasksContextValue['deleteChecklistItem']>(
+    async (taskId, itemId, nodeId) => {
+      const targetNode = taskId === '_friday'
+        ? LOCAL_NODE_ID
+        : normalizeNodeId(nodeId ?? activeNodeIdRef.current);
+      const data = await readApiJson<{ task: WorkbenchTask }>(
+        await api.tasks.deleteChecklistItem(taskId, itemId, targetNode),
+      );
+      upsertTaskState(data.task, targetNode);
+      return data.task;
+    },
+    [upsertTaskState],
+  );
+
+  const addArtifact = useCallback<TasksContextValue['addArtifact']>(async (taskId, payload, nodeId) => {
+    const targetNode = taskId === '_friday'
+      ? LOCAL_NODE_ID
+      : normalizeNodeId(nodeId ?? activeNodeIdRef.current);
+    const data = await readApiJson<{ task: WorkbenchTask }>(
+      await api.tasks.addArtifact(taskId, payload, targetNode),
+    );
+    upsertTaskState(data.task, targetNode);
+    return data.task;
+  }, [upsertTaskState]);
+
+  const deleteArtifact = useCallback<TasksContextValue['deleteArtifact']>(async (taskId, artifactId, nodeId) => {
+    const targetNode = taskId === '_friday'
+      ? LOCAL_NODE_ID
+      : normalizeNodeId(nodeId ?? activeNodeIdRef.current);
+    const data = await readApiJson<{ task: WorkbenchTask }>(
+      await api.tasks.deleteArtifact(taskId, artifactId, targetNode),
+    );
+    upsertTaskState(data.task, targetNode);
+    return data.task;
+  }, [upsertTaskState]);
+
+  const deleteTask = useCallback<TasksContextValue['deleteTask']>(async (taskId, nodeId) => {
+    const targetNode = normalizeNodeId(nodeId ?? activeNodeIdRef.current);
+    await readApiJson(await api.tasks.remove(taskId, targetNode));
+    setSnapshotsByNode((previous) => {
+      const snap = previous[targetNode];
+      if (!snap) return previous;
+      return {
+        ...previous,
+        [targetNode]: {
+          ...snap,
+          tasks: snap.tasks.filter((item) => item.id !== taskId),
+        },
+      };
+    });
+    setSelectedTaskIdState((current) => (current === taskId ? null : current));
+  }, []);
+
+  const registerWorkspaceActions = useCallback((actions: TaskWorkspaceActions) => {
+    actionsRef.current = actions;
+    return () => {
+      if (actionsRef.current === actions) {
+        actionsRef.current = DEFAULT_ACTIONS;
+      }
+    };
+  }, []);
+
+  const workspaceActions = useMemo<TaskWorkspaceActions>(() => ({
+    openKanban: () => actionsRef.current.openKanban(),
+    openTeamBoard: () => actionsRef.current.openTeamBoard?.(),
+    openNewTerminal: () => actionsRef.current.openNewTerminal?.(),
+    openTaskFile: (filePath, nodeId) => actionsRef.current.openTaskFile(filePath, nodeId),
+    openTaskSession: (session, preferredRepo, taskId, nodeId) =>
+      actionsRef.current.openTaskSession(session, preferredRepo, taskId, nodeId),
+    launchTaskTerminal: (options) => actionsRef.current.launchTaskTerminal(options),
+    syncSessionTabTitle: (options) => actionsRef.current.syncSessionTabTitle?.(options),
+  }), []);
+
+  const isActiveNodeOffline = isRemoteNodeId(activeNodeId)
+    && (activeSnapshot.isOffline || (activeNode.status === 'offline' && Boolean(activeSnapshot.error)));
+
+  const value = useMemo<TasksContextValue>(() => ({
+    tasks: activeSnapshot.tasks,
+    localFridayTask,
+    activeNodeId,
+    focusedNodeId,
+    availableRepos: activeSnapshot.availableRepos,
+    workbenchRoot: activeSnapshot.workbenchRoot,
+    workbenchProjectId: activeSnapshot.workbenchProjectId,
+    selectedTaskId,
+    setSelectedTaskId,
+    setFocusedTask,
+    getNodeSnapshot,
+    activeRepoDrawer,
+    openRepoDrawer,
+    toggleRepoDrawer,
+    toggleRepoByName,
+    repoGitSummaries: activeSnapshot.repoGitSummaries,
+    isLoading: activeSnapshot.isLoading,
+    isLoadingArchived,
+    includeArchived: Boolean(includeArchivedByNode[activeNodeId]),
+    isActiveNodeOffline,
+    error: activeSnapshot.error,
+    refreshTasks,
+    loadArchivedTasks,
+    createTask,
+    updateTask,
+    updateTaskStatus,
+    bindSession,
+    renameSession,
+    unbindSession,
+    addChecklistItem,
+    updateChecklistItem,
+    deleteChecklistItem,
+    addArtifact,
+    deleteArtifact,
+    deleteTask,
+    workspaceActions,
+    registerWorkspaceActions,
+  }), [
+    activeSnapshot.tasks,
+    localFridayTask,
+    activeNodeId,
+    focusedNodeId,
+    activeSnapshot.availableRepos,
+    activeSnapshot.workbenchRoot,
+    activeSnapshot.workbenchProjectId,
+    selectedTaskId,
+    setSelectedTaskId,
+    setFocusedTask,
+    getNodeSnapshot,
+    activeRepoDrawer,
+    openRepoDrawer,
+    toggleRepoDrawer,
+    toggleRepoByName,
+    activeSnapshot.repoGitSummaries,
+    activeSnapshot.isLoading,
+    isLoadingArchived,
+    includeArchivedByNode,
+    isActiveNodeOffline,
+    activeSnapshot.error,
+    refreshTasks,
+    loadArchivedTasks,
+    createTask,
+    updateTask,
+    updateTaskStatus,
+    bindSession,
+    renameSession,
+    unbindSession,
+    addChecklistItem,
+    updateChecklistItem,
+    deleteChecklistItem,
+    addArtifact,
+    deleteArtifact,
+    deleteTask,
+    workspaceActions,
+    registerWorkspaceActions,
+  ]);
+
+  return <TasksContext.Provider value={value}>{children}</TasksContext.Provider>;
+}
+
+/** Used by Sidebar, KanbanBoard and WorkspaceMain to access workbench tasks and task-scoped actions. */
+export function useTasks(): TasksContextValue {
+  const context = useContext(TasksContext);
+  if (!context) {
+    throw new Error('useTasks must be used inside TasksProvider');
+  }
+  return context;
+}

@@ -1,0 +1,467 @@
+import assert from 'node:assert/strict';
+
+import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
+import type { TFunction } from 'i18next';
+import { afterEach, beforeEach, test, vi } from 'vitest';
+
+import type {
+  GroupChannelSummary,
+  GroupMemberRecord,
+  SidebarProjectListProps,
+  WorkbenchTask,
+} from '@/shared/types';
+
+const mockOpenGroupChat = vi.fn();
+const mockStartDmChannel = vi.fn();
+const mockRefreshChannels = vi.fn(async () => undefined);
+const mockRefreshMembers = vi.fn(async () => undefined);
+const mockOpenRepoDrawer = vi.fn();
+const mockRefreshTasks = vi.fn(async () => undefined);
+const mockOpenNewTerminal = vi.fn();
+
+const SAMPLE_CHANNELS: GroupChannelSummary[] = [
+  {
+    id: 'group',
+    kind: 'group',
+    title: '工作群',
+    participants: [],
+    createdAt: '2026-12-04T00:00:00.000Z',
+    updatedAt: '2026-12-04T00:12:00.000Z',
+    lastMessageId: 10,
+    lastMessagePreview: '最新群消息',
+    lastMessageAt: '2026-12-04T00:12:00.000Z',
+    lastSenderName: '星期五',
+    unreadCount: 2,
+  },
+  {
+    id: 'dm:session:local:task-management:s1__task:local:_friday',
+    kind: 'dm',
+    title: '星期五 ↔ 前端改造',
+    participants: [
+      { key: 'task:local:_friday', kind: 'owner', nodeId: 'local', taskId: '_friday', label: '星期五' },
+      {
+        key: 'session:local:task-management:s1',
+        kind: 'session',
+        nodeId: 'local',
+        taskId: 'task-management',
+        taskTitle: 'Agent 任务管理系统',
+        sessionId: 's1',
+        sessionLabel: '前端改造',
+        label: '前端改造',
+      },
+    ],
+    createdAt: '2026-12-04T00:00:00.000Z',
+    updatedAt: '2026-12-04T00:13:00.000Z',
+    lastMessageId: 11,
+    lastMessagePreview: '收到，马上改',
+    lastMessageAt: '2026-12-04T00:13:00.000Z',
+    lastSenderName: '前端改造',
+    unreadCount: 3,
+  },
+];
+
+const SAMPLE_MEMBERS: GroupMemberRecord[] = [
+  {
+    memberId: 'local:_friday:f1',
+    nodeId: 'local',
+    nodeName: 'MacBook',
+    taskId: '_friday',
+    taskTitle: '星期五',
+    taskStatus: 'in_progress',
+    repos: [],
+    sessionId: 'f1',
+    provider: 'agy',
+    sessionLabel: 'high',
+    role: 'owner',
+    mentionHandle: '@星期五',
+    alive: true,
+    busy: false,
+    state: 'idle',
+    lastMessageAt: null,
+    messageCount: 0,
+  },
+];
+
+const SAMPLE_TASKS: WorkbenchTask[] = [
+  {
+    id: 'task-1',
+    title: '侧栏融合改造',
+    status: 'in_progress',
+    priority: 'medium',
+    repos: ['claudecodeui'],
+    sessions: [{ provider: 'agy', id: 'sess-sidebar-1', label: '前端重构' }],
+    createdAt: '2026-12-04T00:00:00.000Z',
+    updatedAt: '2026-12-04T00:00:00.000Z',
+    checklist: { done: 0, total: 0 },
+    taskDir: '/Users/wangjintao/workbench/tasks/task-1',
+    readmePath: '/Users/wangjintao/workbench/tasks/task-1/README.md',
+    files: [],
+  },
+];
+
+vi.mock('@/modules/group-chat', async () => {
+  const actual = await vi.importActual<Record<string, unknown>>('@/modules/group-chat');
+  return {
+    ...actual,
+    useGroupChatOptional: () => ({
+      isOpen: false,
+      channels: SAMPLE_CHANNELS,
+      activeChannelId: 'group',
+      activeChannel: SAMPLE_CHANNELS[0],
+      messagesByChannel: {},
+      draftsByChannel: {},
+      messages: [],
+      hasMore: false,
+      isLoading: false,
+      isLoadingChannels: false,
+      isLoadingMembers: false,
+      isLoadingOlder: false,
+      isSending: false,
+      error: null,
+      unreadCount: 5,
+      totalUnreadCount: 5,
+      connectionStatus: 'connected' as const,
+      notifications: [],
+      members: SAMPLE_MEMBERS,
+      unassignedTasks: [],
+      memberNodes: [],
+      selectChannel: vi.fn(),
+      setChannelDraftText: vi.fn(),
+      setChannelDraftImages: vi.fn(),
+      clearChannelDraft: vi.fn(),
+      startDmChannel: mockStartDmChannel,
+      openGroupChat: mockOpenGroupChat,
+      openSidebar: mockOpenGroupChat,
+      closeSidebar: vi.fn(),
+      toggleSidebar: vi.fn(),
+      setPanelActive: vi.fn(),
+      registerOpenGroupChatPanel: vi.fn(() => () => undefined),
+      refreshChannels: mockRefreshChannels,
+      refreshMembers: mockRefreshMembers,
+      refreshMessages: vi.fn(),
+      loadOlderMessages: vi.fn(),
+      sendMessage: vi.fn(),
+      markRead: vi.fn(),
+      dismissNotification: vi.fn(),
+    }),
+  };
+});
+
+vi.mock('@/modules/tasks', () => ({
+  useTasks: () => ({
+    tasks: SAMPLE_TASKS,
+    localFridayTask: null,
+    activeNodeId: 'local',
+    focusedNodeId: 'local',
+    availableRepos: [],
+    workbenchRoot: '/Users/wangjintao/workbench',
+    workbenchProjectId: 'p1',
+    selectedTaskId: 'task-1',
+    setSelectedTaskId: vi.fn(),
+    setFocusedTask: vi.fn(),
+    getNodeSnapshot: vi.fn(),
+    activeRepoDrawer: null,
+    openRepoDrawer: mockOpenRepoDrawer,
+    toggleRepoDrawer: vi.fn(),
+    toggleRepoByName: vi.fn(),
+    repoGitSummaries: {},
+    isLoading: false,
+    isLoadingArchived: false,
+    includeArchived: false,
+    isActiveNodeOffline: false,
+    error: null,
+    refreshTasks: mockRefreshTasks,
+    loadArchivedTasks: vi.fn(),
+    createTask: vi.fn(),
+    updateTask: vi.fn(),
+    bindSession: vi.fn(),
+    renameSession: vi.fn(),
+    unbindSession: vi.fn(),
+    addChecklistItem: vi.fn(),
+    updateChecklistItem: vi.fn(),
+    deleteChecklistItem: vi.fn(),
+    addArtifact: vi.fn(),
+    deleteArtifact: vi.fn(),
+    deleteTask: vi.fn(),
+    workspaceActions: {
+      openKanban: vi.fn(),
+      openNewTerminal: mockOpenNewTerminal,
+      openTaskFile: vi.fn(),
+      openTaskSession: vi.fn(),
+      launchTaskTerminal: vi.fn(),
+    },
+    registerWorkspaceActions: vi.fn(() => () => undefined),
+  }),
+  TaskFormModal: () => null,
+}));
+
+vi.mock('@/modules/nodes', () => ({
+  useNodes: () => ({
+    nodes: [{ id: 'local', displayName: '本机', isLocal: true, status: 'online' }],
+    activeNodeId: 'local',
+    activeNode: { id: 'local', displayName: '本机', isLocal: true, status: 'online' },
+    setActiveNodeId: vi.fn(),
+    refreshNodes: vi.fn(),
+  }),
+  NodeManagerModal: () => null,
+}));
+
+vi.mock('@/shared/context/SessionProtectionContext', () => ({
+  useBusySessionIdSet: () => new Set<string>(),
+  useBusySessionIdSetOptional: () => new Set<string>(),
+}));
+
+const { default: SidebarContent } = await import('@/modules/sidebar/SidebarContent');
+const { default: SidebarActivityRail, normalizeSidebarMode } = await import('@/modules/sidebar/SidebarActivityRail');
+
+const fakeT = ((key: string) => key) as unknown as TFunction;
+
+const stubProjectListProps = {
+  projects: [],
+  selectedProject: null,
+  selectedSession: null,
+  onProjectSelect: vi.fn(),
+  onSessionSelect: vi.fn(),
+  onNewSession: vi.fn(),
+  onDeleteSession: vi.fn(),
+} as unknown as SidebarProjectListProps;
+
+beforeEach(() => {
+  mockOpenGroupChat.mockReset();
+  mockStartDmChannel.mockReset();
+  mockOpenRepoDrawer.mockReset();
+  mockOpenNewTerminal.mockReset();
+});
+
+afterEach(() => {
+  cleanup();
+});
+
+test('Desktop SidebarContent renders minimalist drawer header without horizontal mode switcher or bottom rail buttons', () => {
+  const onCollapseSidebar = vi.fn();
+  const { container } = render(
+    <SidebarContent
+      isPWA={false}
+      isMobile={false}
+      isLoading={false}
+      projects={[]}
+      searchFilter=""
+      onSearchFilterChange={vi.fn()}
+      onClearSearchFilter={vi.fn()}
+      onRefresh={vi.fn()}
+      isRefreshing={false}
+      onCreateProject={vi.fn()}
+      onCollapseSidebar={onCollapseSidebar}
+      currentVersion="1.37.10"
+      onShowSettings={vi.fn()}
+      projectListProps={stubProjectListProps}
+      t={fakeT}
+    />,
+  );
+
+  // 1. Minimalist desktop Projects drawer header: title "项目" + MAC pixel badge + "+ 新建" + compact inline search toggle, no redundant horizontal switcher or section header.
+  assert.equal(Boolean(screen.queryByTestId('sidebar-mode-switcher')), false);
+  assert.equal(Boolean(screen.queryByTestId('sidebar-tasks-section-header')), false);
+  assert.equal(Boolean(screen.queryByTestId('sidebar-new-terminal-button')), false);
+  assert.equal(Boolean(screen.queryByTestId('sidebar-collapse-button')), false);
+  assert.equal(screen.getByTestId('sidebar-drawer-title').textContent?.includes('项目'), true);
+  assert.equal(screen.getByTestId('sidebar-drawer-node-badge').textContent, 'MAC');
+  assert.ok(screen.getByTestId('sidebar-header-new-task-button'));
+  const collapseBtn = screen.getByTestId('sidebar-header-collapse-button');
+  assert.equal(collapseBtn.getAttribute('aria-label'), '收起侧边栏');
+  assert.equal(collapseBtn.getAttribute('title'), '收起列表');
+  fireEvent.click(collapseBtn);
+  assert.equal(onCollapseSidebar.mock.calls.length, 1);
+
+  // Compact inline search toggle lives in the desktop drawer header and toggles the inline search bar cleanly (plus "/" shortcut).
+  const inlineSearchToggle = screen.getByTestId('sidebar-inline-search-toggle');
+  assert.equal(inlineSearchToggle.getAttribute('aria-expanded'), 'false');
+  assert.equal(Boolean(screen.queryByTestId('sidebar-search-bar')), false);
+  fireEvent.click(inlineSearchToggle);
+  assert.equal(inlineSearchToggle.getAttribute('aria-expanded'), 'true');
+  assert.ok(screen.getByTestId('sidebar-search-bar'));
+  fireEvent.click(inlineSearchToggle);
+  assert.equal(Boolean(screen.queryByTestId('sidebar-search-bar')), false);
+  act(() => {
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: '/', bubbles: true, cancelable: true }));
+  });
+  assert.ok(screen.getByTestId('sidebar-search-bar'));
+  fireEvent.click(inlineSearchToggle);
+  assert.equal(Boolean(screen.queryByTestId('sidebar-search-bar')), false);
+  assert.ok(screen.getByText('侧栏融合改造'));
+  // Inbox footer stays in Projects mode, without duplicate terminal/collapse buttons or legacy nested session rows.
+  const tasksFooter = screen.getByTestId('sidebar-tasks-footer');
+  assert.ok(within(tasksFooter).getByText('未归类'));
+  assert.equal(Boolean(container.querySelector('button[title="tooltips.refresh"]')), false);
+  assert.equal(Boolean(screen.queryByTestId('sidebar-session-dm-sess-sidebar-1')), false);
+
+  // 2. Switching to Chat mode via Dockview sync shows minimalist "聊天" header + single "+ 发起单聊" button and no empty footer.
+  act(() => {
+    window.dispatchEvent(new CustomEvent('workbench:active-dock-panel', { detail: { component: 'groupChat' } }));
+  });
+  assert.equal(screen.getByTestId('sidebar-drawer-title').textContent?.includes('聊天'), true);
+  assert.equal(Boolean(screen.queryByTestId('sidebar-chat-footer')), false);
+  fireEvent.click(screen.getByTestId('sidebar-header-collapse-button'));
+  assert.equal(onCollapseSidebar.mock.calls.length, 2);
+  const newDmButtons = screen.getAllByTestId('chat-new-dm-button');
+  assert.equal(newDmButtons.length, 1);
+  fireEvent.click(newDmButtons[0]!);
+  assert.ok(screen.getByTestId('chat-new-dm-popover'));
+  fireEvent.keyDown(document, { key: 'Escape' });
+  assert.equal(Boolean(screen.queryByTestId('chat-new-dm-popover')), false);
+
+  // Clicking a DM channel focuses that channel in GroupChat.
+  fireEvent.click(screen.getByTestId('chat-channel-item-dm:session:local:task-management:s1__task:local:_friday'));
+  assert.equal(mockOpenGroupChat.mock.calls.length, 1);
+  assert.equal(
+    mockOpenGroupChat.mock.calls[0]?.[0],
+    'dm:session:local:task-management:s1__task:local:_friday',
+  );
+
+  // Switching back to Kanban/Terminal returns drawer to Projects mode.
+  act(() => {
+    window.dispatchEvent(new CustomEvent('workbench:active-dock-panel', { detail: { component: 'kanban' } }));
+  });
+  assert.equal(screen.getByTestId('sidebar-drawer-title').textContent?.includes('项目'), true);
+  assert.ok(screen.getByText('侧栏融合改造'));
+});
+
+test('Desktop SidebarContent renders Team (agents) mode with "团队" header and "+ 新建人员" button', () => {
+  render(
+    <SidebarContent
+      isPWA={false}
+      isMobile={false}
+      isLoading={false}
+      projects={[]}
+      searchFilter=""
+      onSearchFilterChange={vi.fn()}
+      onClearSearchFilter={vi.fn()}
+      onRefresh={vi.fn()}
+      isRefreshing={false}
+      onCreateProject={vi.fn()}
+      onCollapseSidebar={vi.fn()}
+      currentVersion="1.37.10"
+      onShowSettings={vi.fn()}
+      projectListProps={stubProjectListProps}
+      sidebarMode="agents"
+      onSidebarModeChange={vi.fn()}
+      t={fakeT}
+    />,
+  );
+
+  assert.equal(screen.getByTestId('sidebar-drawer-title').textContent?.includes('团队'), true);
+  assert.ok(screen.getByTestId('sidebar-header-new-agent-button'));
+  assert.ok(screen.getByTestId('sidebar-header-collapse-button'));
+  assert.ok(screen.getByTestId('sidebar-agents-panel'));
+});
+
+test('Mobile SidebarContent retains top segmented [ 聊天 | 团队 | 项目 ] switcher, node switcher, and search toggle', () => {
+  render(
+    <SidebarContent
+      isPWA={false}
+      isMobile
+      isLoading={false}
+      projects={[]}
+      searchFilter=""
+      onSearchFilterChange={vi.fn()}
+      onClearSearchFilter={vi.fn()}
+      onRefresh={vi.fn()}
+      isRefreshing={false}
+      onCreateProject={vi.fn()}
+      onCollapseSidebar={vi.fn()}
+      currentVersion="1.37.10"
+      onShowSettings={vi.fn()}
+      projectListProps={stubProjectListProps}
+      t={fakeT}
+    />,
+  );
+
+  const switcher = screen.getByTestId('sidebar-mode-switcher');
+  const switcherTabs = within(switcher).getAllByRole('tab');
+  assert.equal(switcherTabs[0]?.getAttribute('data-testid'), 'sidebar-mode-chat');
+  assert.equal(switcherTabs[1]?.getAttribute('data-testid'), 'sidebar-mode-agents');
+  assert.equal(switcherTabs[2]?.getAttribute('data-testid'), 'sidebar-mode-tasks');
+  assert.equal(screen.getByTestId('sidebar-chat-unread-badge').textContent, '5');
+  assert.ok(screen.getByTestId('node-switcher-trigger'));
+  assert.ok(screen.getByTestId('sidebar-inline-search-toggle'));
+  assert.equal(Boolean(screen.queryByTestId('sidebar-header-collapse-button')), false);
+  assert.ok(screen.getByTestId('sidebar-tasks-section-header'));
+
+  // Switching to Team tab renders SidebarAgentsPanel.
+  fireEvent.click(screen.getByTestId('sidebar-mode-agents'));
+  assert.ok(screen.getByTestId('sidebar-agents-panel'));
+
+  // Toggle search bar open and filter embedded Chat channels after switching to Chat tab.
+  fireEvent.click(screen.getByTestId('sidebar-mode-chat'));
+  assert.equal(mockOpenGroupChat.mock.calls.length, 1);
+  assert.equal(Boolean(screen.queryByTestId('node-switcher-trigger')), false);
+  const channelSidebar = screen.getByTestId('group-chat-channel-sidebar');
+  assert.ok(within(channelSidebar).getByTestId('chat-new-dm-button'));
+
+  fireEvent.click(screen.getByTestId('sidebar-inline-search-toggle'));
+  const chatSearchInput = within(screen.getByTestId('sidebar-search-bar')).getByRole('textbox');
+  fireEvent.change(chatSearchInput, { target: { value: '前端改造' } });
+  assert.ok(screen.getByTestId('sidebar-search-active-dot'));
+  assert.equal(Boolean(screen.queryByTestId('chat-channel-item-group')), false);
+  assert.ok(screen.getByTestId('chat-channel-item-dm:session:local:task-management:s1__task:local:_friday'));
+});
+
+test('SidebarActivityRail trims upper navigation to 3 core icons (Chat -> Team -> Projects) without search button and normalizes legacy kanban mode', () => {
+  const onSelectMode = vi.fn();
+  const onOpenKanban = vi.fn();
+  const onNewTerminal = vi.fn();
+  const onToggleSidebar = vi.fn();
+
+  assert.equal(normalizeSidebarMode('kanban'), 'tasks');
+  assert.equal(normalizeSidebarMode('projects'), 'tasks');
+  assert.equal(normalizeSidebarMode('agents'), 'agents');
+  assert.equal(normalizeSidebarMode('chat'), 'chat');
+
+  render(
+    <SidebarActivityRail
+      activeMode="agents"
+      sidebarVisible
+      onSelectMode={onSelectMode}
+      onOpenKanban={onOpenKanban}
+      onNewTerminal={onNewTerminal}
+      onToggleSidebar={onToggleSidebar}
+    />,
+  );
+
+  const rail = screen.getByTestId('sidebar-activity-rail');
+  assert.ok(screen.getByTestId('friday-online-dot'));
+  assert.equal(screen.getByTestId('rail-chat-unread-badge').textContent, '5');
+  assert.ok(screen.getByTestId('rail-active-bar-agents'));
+  assert.equal(Boolean(screen.queryByTestId('rail-active-bar-tasks')), false);
+  assert.equal(Boolean(screen.queryByTestId('rail-active-bar-chat')), false);
+  assert.equal(Boolean(screen.queryByTestId('rail-open-kanban')), false);
+  assert.equal(Boolean(screen.queryByTestId('rail-toggle-search')), false);
+  assert.equal(Boolean(screen.queryByTestId('rail-action-search')), false);
+  const nodeSwitcherTrigger = screen.getByTestId('node-switcher-trigger');
+  assert.ok(nodeSwitcherTrigger.querySelector('[data-pixel-icon="pokeball"]'));
+  assert.equal(nodeSwitcherTrigger.textContent?.trim(), '');
+
+  // Verify pure 3-icon upper navigation order: Brand -> Chat -> Team (agents) -> Projects (tasks) -> lower utilities.
+  const navButtons = within(rail)
+    .getAllByRole('button')
+    .map((btn) => btn.getAttribute('data-testid'));
+  assert.deepEqual(navButtons.slice(0, 5), [
+    'rail-brand-button',
+    'rail-mode-chat',
+    'rail-mode-agents',
+    'rail-mode-tasks',
+    'rail-new-terminal',
+  ]);
+
+  // Clicking Projects switches to tasks AND opens/focuses Kanban automatically.
+  fireEvent.click(screen.getByTestId('rail-mode-tasks'));
+  assert.equal(onSelectMode.mock.calls[0]?.[0], 'tasks');
+  assert.equal(onOpenKanban.mock.calls.length, 1);
+
+  fireEvent.click(screen.getByTestId('rail-mode-agents'));
+  assert.equal(onSelectMode.mock.calls[1]?.[0], 'agents');
+  fireEvent.click(screen.getByTestId('rail-new-terminal'));
+  assert.equal(onNewTerminal.mock.calls.length, 1);
+  fireEvent.click(screen.getByTestId('rail-toggle-sidebar'));
+  assert.equal(onToggleSidebar.mock.calls.length, 1);
+});

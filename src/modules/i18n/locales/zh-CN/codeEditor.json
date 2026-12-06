@@ -1,0 +1,63 @@
+{
+  "toolbar": {
+    "changes": "个更改",
+    "previousChange": "上一个更改",
+    "nextChange": "下一个更改",
+    "hideDiff": "隐藏差异高亮",
+    "showDiff": "显示差异高亮",
+    "settings": "编辑器设置",
+    "collapse": "折叠编辑器",
+    "expand": "展开编辑器到全宽"
+  },
+  "loading": "正在加载 {{fileName}}...",
+  "header": {
+    "showingChanges": "显示更改"
+  },
+  "actions": {
+    "markdownSource": "Markdown 源码",
+    "markdownDocument": "实时预览",
+    "copyPath": "复制文件路径",
+    "pathCopied": "文件路径已复制",
+    "download": "下载文件",
+    "save": "保存",
+    "saving": "保存中...",
+    "saved": "已保存！",
+    "exitFullscreen": "退出全屏",
+    "fullscreen": "全屏",
+    "close": "关闭",
+    "previewMarkdown": "预览 Markdown",
+    "editMarkdown": "编辑 Markdown"
+  },
+  "footer": {
+    "vimShortcuts": "Vim · i 插入 · Esc 普通模式 · :w 保存",
+    "lines": "行数：",
+    "characters": "字符数：",
+    "shortcuts": "按 Ctrl+S 保存 • Esc 关闭",
+    "saveShortcut": "Ctrl/Cmd+S 保存"
+  },
+  "binaryFile": {
+    "title": "二进制文件",
+    "message": "文件 \"{{fileName}}\" 无法在文本编辑器中显示，因为它是二进制文件。"
+  },
+  "filePreview": {
+    "loading": "正在加载预览...",
+    "error": "无法显示此文件。",
+    "openInNewTab": "在新标签页中打开",
+    "zoomIn": "放大",
+    "zoomOut": "缩小",
+    "originalSize": "原始大小",
+    "fitImage": "适应窗口",
+    "imageCanvas": "图片预览",
+    "imageControls": "滚轮缩放 · 拖动平移 · 双击切换原始大小 / 适应窗口"
+  },
+  "unsavedChanges": {
+    "confirmClose": "您有未保存的更改。关闭此文件并放弃这些更改？",
+    "indicator": "未保存的更改",
+    "confirmSwitch": "当前文件尚未保存，放弃更改并打开另一个文件？",
+    "confirmOverwrite": "磁盘文件已更新，确定用你的编辑覆盖吗？"
+  },
+  "externalChange": {
+    "message": "磁盘文件已更新，已保留你的未保存编辑。",
+    "reload": "重新载入"
+  }
+}

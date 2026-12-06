@@ -1,0 +1,765 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { describe, it } from 'node:test';
+
+import Database from 'better-sqlite3';
+import express from 'express';
+
+import {
+  createAgentsRouter,
+  createAgentsService,
+  inferLegacyAgentRole,
+  resolveDeterministicPokemonId,
+} from '@/modules/agents/index.js';
+import {
+  createWorkbenchAgentsRepository,
+  createWorkbenchTasksRepository,
+  WORKBENCH_AGENTS_TABLES_SCHEMA_SQL,
+  WORKBENCH_TASKS_TABLES_SCHEMA_SQL,
+} from '@/modules/database/index.js';
+import type { ManagedPtyStatusSnapshot } from '@/modules/websocket/index.js';
+
+function createMemoryRepos() {
+  const db = new Database(':memory:');
+  db.exec('PRAGMA foreign_keys = ON;');
+  db.exec(WORKBENCH_TASKS_TABLES_SCHEMA_SQL);
+  db.exec(WORKBENCH_AGENTS_TABLES_SCHEMA_SQL);
+  return {
+    db,
+    tasksRepository: createWorkbenchTasksRepository(() => db),
+    agentsRepository: createWorkbenchAgentsRepository(() => db),
+  };
+}
+
+async function startHttpServer(app: express.Express): Promise<{ baseUrl: string; close: () => Promise<void> }> {
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+  const address = server.address() as { port: number };
+  return {
+    baseUrl: `http://127.0.0.1:${address.port}`,
+    close: () => new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve()))),
+  };
+}
+
+function makeLiveSnapshot(overrides: Partial<ManagedPtyStatusSnapshot> = {}): ManagedPtyStatusSnapshot {
+  return {
+    taskId: 'task-management',
+    provider: 'agy',
+    sessionId: 'sess-fe-live',
+    ptyKey: 'pty-fe-live',
+    cwd: os.tmpdir(),
+    alive: true,
+    attachedClients: 0,
+    busy: true,
+    state: 'running',
+    turnCompleted: false,
+    recentOutput: '',
+    lastOutputAt: new Date().toISOString(),
+    lastDispatchedAt: null,
+    userTypingActive: false,
+    externalLockDetected: false,
+    agySummary: null,
+    ...overrides,
+  };
+}
+
+describe('FRIDAY 2.0 agents module (legacy backfill, workspace files, CRUD & remote aggregation)', () => {
+  it('infers roles converged to 总控 / 工程全栈 / 算法全栈 / 项目验收 and matches deterministic Pokémon IDs (_friday=493)', () => {
+    assert.equal(inferLegacyAgentRole({ taskId: '_friday' }), '总控');
+    assert.equal(inferLegacyAgentRole({ taskId: 'task-management' }), '工程全栈');
+    assert.equal(inferLegacyAgentRole({ taskId: 'friday-group-chat' }), '工程全栈');
+    assert.equal(inferLegacyAgentRole({ taskId: 'friday-desktop' }), '工程全栈');
+    assert.equal(inferLegacyAgentRole({ taskId: 'app-core' }), '工程全栈');
+    assert.equal(inferLegacyAgentRole({ taskId: 'custom-webui', taskTitle: '水印对比网页与告警排查' }), '工程全栈');
+    assert.equal(inferLegacyAgentRole({ taskId: 'unknown-new-task', taskTitle: '未分类需求' }), '工程全栈');
+
+    assert.equal(inferLegacyAgentRole({ taskId: 'adas-development' }), '算法全栈');
+    assert.equal(inferLegacyAgentRole({ taskId: 'yolo-lane-train' }), '算法全栈');
+    assert.equal(inferLegacyAgentRole({ taskId: 'ego-speed-train' }), '算法全栈');
+    assert.equal(inferLegacyAgentRole({ taskId: 'task-20261202022435' }), '算法全栈');
+    assert.equal(inferLegacyAgentRole({ taskId: 'chip-infer', taskTitle: 'V853 模型推理与 ComfyUI 美化' }), '算法全栈');
+
+    assert.equal(inferLegacyAgentRole({ taskId: 'pet-collar-promo' }), '项目验收');
+    assert.equal(inferLegacyAgentRole({ taskId: 'task-20261202150918' }), '项目验收');
+    assert.equal(inferLegacyAgentRole({ taskId: 'beta-stress-test' }), '项目验收');
+    assert.equal(inferLegacyAgentRole({ taskId: 'q4-review', taskTitle: '产品述职与项目验收 PM' }), '项目验收');
+
+    assert.equal(resolveDeterministicPokemonId({ taskId: '_friday', sessionId: 'any-sid' }), 493);
+    const poke1 = resolveDeterministicPokemonId({ taskId: 'friday-group-chat', nodeId: 'local', sessionId: 'sess-abc' });
+    const poke2 = resolveDeterministicPokemonId({ taskId: 'friday-group-chat', nodeId: 'local', sessionId: 'sess-abc' });
+    assert.equal(poke1, poke2);
+    assert.notEqual(poke1, 25);
+    assert.notEqual(poke1, 493);
+    assert.ok(poke1 >= 1 && poke1 <= 1025);
+  });
+
+  it('idempotently backfills legacy sessions preserving launch_cwd, non-overwriting AGENTS.md/memory.md, binding root projects & PM, and respecting manual unbinds', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'friday-agents-backfill-'));
+    const customSessionCwd = path.join(root, 'claudecodeui');
+    const fridayDir = path.join(root, 'tasks', '_friday');
+    fs.mkdirSync(customSessionCwd, { recursive: true });
+    fs.mkdirSync(fridayDir, { recursive: true });
+
+    // Pre-seed a custom AGENTS.md for friday-high to verify backfill NEVER overwrites existing files.
+    const existingFridayHighDir = path.join(root, 'agents', 'friday-high');
+    fs.mkdirSync(existingFridayHighDir, { recursive: true });
+    const customFridayAgentsMd = '# Custom Friday High AGENTS\nNEVER OVERWRITE!\n';
+    fs.writeFileSync(path.join(existingFridayHighDir, 'AGENTS.md'), customFridayAgentsMd, 'utf8');
+
+    const { db, tasksRepository, agentsRepository } = createMemoryRepos();
+    try {
+      tasksRepository.createTask({
+        id: '_friday',
+        title: '星期五',
+        taskDir: fridayDir,
+        sessions: [
+          { provider: 'agy', id: 'f-high-1', label: 'high' },
+          { provider: 'agy', id: 'f-med-2', label: 'medium' },
+          { provider: 'codex', id: 'f-fast-3', label: 'fast' },
+        ],
+      });
+      tasksRepository.createTask({
+        id: 'task-management',
+        title: '任务管理系统',
+        taskDir: path.join(root, 'tasks', 'task-management'),
+        sessions: [{ provider: 'agy', id: 'fe-sess-1', label: '前端主会话' }],
+      });
+      tasksRepository.createTask({
+        id: 'sub-kanban-ui',
+        title: '看板子任务',
+        parentId: 'task-management',
+        taskDir: path.join(root, 'tasks', 'sub-kanban-ui'),
+        sessions: [{ provider: 'claude', id: 'fe-sub-2', label: '看板精调' }],
+      });
+      tasksRepository.createTask({
+        id: 'friday-group-chat',
+        title: '工作群后端',
+        taskDir: path.join(root, 'tasks', 'friday-group-chat'),
+        sessions: [{ provider: 'agy', id: 'be-sess-1', label: '后端架构' }],
+      });
+
+      const service = createAgentsService({
+        workbenchRoot: root,
+        agentsRepository,
+        tasksRepository,
+        nodeName: 'Mac-Hub',
+        broadcast: () => undefined,
+        listAllPtySnapshots: () => [],
+        resolveSessionProjectPath: (sid) => (sid === 'be-sess-1' ? customSessionCwd : null),
+      });
+
+      const first = await service.backfillLegacySessions();
+      assert.equal(first.createdAgentIds.length, 6);
+
+      // 1. `_friday` sessions get role='总控', avatarPokemonId=493, launch_cwd=fridayDir, and existing AGENTS.md preserved!
+      const fridayHigh = agentsRepository.getAgentBySession('agy', 'f-high-1', 'local');
+      assert.ok(fridayHigh);
+      assert.equal(fridayHigh.id, 'friday-high');
+      assert.equal(fridayHigh.name, '星期五 · high');
+      assert.equal(fridayHigh.role, '总控');
+      assert.equal(fridayHigh.avatarPokemonId, 493);
+      assert.equal(fridayHigh.launchCwd, fridayDir);
+      assert.equal(fs.readFileSync(path.join(fridayHigh.workspaceDir, 'AGENTS.md'), 'utf8'), customFridayAgentsMd);
+      assert.ok(fs.existsSync(path.join(fridayHigh.workspaceDir, 'memory.md')));
+
+      // 2. Worker sessions preserve exact launch_cwd (indexed project_path when present, else workbenchRoot).
+      const backendAgent = agentsRepository.getAgentBySession('agy', 'be-sess-1', 'local');
+      assert.ok(backendAgent);
+      assert.equal(backendAgent.role, '工程全栈');
+      assert.equal(backendAgent.launchCwd, customSessionCwd);
+      assert.equal(backendAgent.workspaceDir, path.join(root, 'agents', backendAgent.id));
+      assert.ok(fs.existsSync(path.join(backendAgent.workspaceDir, 'AGENTS.md')));
+      assert.ok(fs.existsSync(path.join(backendAgent.workspaceDir, 'memory.md')));
+
+      const frontendAgent = agentsRepository.getAgentBySession('agy', 'fe-sess-1', 'local');
+      assert.ok(frontendAgent);
+      assert.equal(frontendAgent.role, '工程全栈');
+      assert.equal(frontendAgent.launchCwd, root);
+
+      // 3. Subtask session is associated back to its root top-level project (`task-management`),
+      //    and `friday-high` is auto-attached as `pm` on top-level non-_friday projects!
+      const tmMembers = agentsRepository.listProjectMembers({ projectId: 'task-management' });
+      assert.ok(tmMembers.some((m) => m.agentId === fridayHigh.id && m.memberRole === 'pm'));
+      assert.ok(tmMembers.some((m) => m.agentId === frontendAgent.id && m.memberRole === 'member'));
+      const subAgent = agentsRepository.getAgentBySession('claude', 'fe-sub-2', 'local');
+      assert.ok(subAgent);
+      assert.ok(tmMembers.some((m) => m.agentId === subAgent.id && m.memberRole === 'member'));
+
+      // 4. Manual unbind is preserved across subsequent backfill runs (idempotency!).
+      assert.equal(
+        agentsRepository.unbindProjectMember({ projectId: 'task-management', agentId: frontendAgent.id }),
+        true,
+      );
+      const second = await service.backfillLegacySessions();
+      assert.deepEqual(second.createdAgentIds, []);
+      assert.equal(second.boundMemberships, 0);
+      const tmMembersAfterSecond = agentsRepository.listProjectMembers({ projectId: 'task-management' });
+      assert.equal(tmMembersAfterSecond.some((m) => m.agentId === frontendAgent.id), false);
+    } finally {
+      db.close();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('supports /api/agents REST CRUD, live PTY status, reverse project lookup, workspace file editing, and ?scope=all remote aggregation', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'friday-agents-rest-'));
+    const { db, tasksRepository, agentsRepository } = createMemoryRepos();
+
+    // Seed a mock remote node serving GET /api/agents?scope=local with X-Node-Token.
+    const remoteApp = express();
+    remoteApp.get('/api/agents', (req, res) => {
+      if (req.headers['x-node-token'] !== 'win-agent-token') {
+        res.status(401).json({ error: 'Unauthorized' });
+        return;
+      }
+      res.json({
+        agents: [
+          {
+            id: 'win-gpu-trainer',
+            nodeId: 'local',
+            name: 'GPU 训练专员',
+            role: 'GPU训练',
+            provider: 'codex',
+            sessionId: 'win-sess-1',
+            avatarPokemonId: 6,
+            workspaceDir: 'D:/workbench/agents/win-gpu-trainer',
+            launchCwd: 'D:/workbench/agents/win-gpu-trainer',
+            status: 'active',
+            createdAt: '2026-12-05T00:00:00.000Z',
+            updatedAt: '2026-12-05T00:00:00.000Z',
+            projects: [],
+            alive: true,
+            busy: false,
+            ptyState: 'idle',
+          },
+        ],
+        nodes: [],
+        queriedAt: new Date().toISOString(),
+      });
+    });
+    const remoteServer = await startHttpServer(remoteApp);
+
+    tasksRepository.createTask({
+      id: 'proj-alpha',
+      title: 'Alpha 核心项目',
+      status: 'in_progress',
+      taskDir: path.join(root, 'tasks', 'proj-alpha'),
+    });
+
+    const service = createAgentsService({
+      workbenchRoot: root,
+      agentsRepository,
+      tasksRepository,
+      nodeName: 'Mac-Hub',
+      broadcast: () => undefined,
+      listAllPtySnapshots: () => [makeLiveSnapshot({ sessionId: 'sess-fe-live', alive: true, busy: true, state: 'running' })],
+      nodesService: {
+        listStoredRemoteNodes: () => [
+          {
+            id: 'node-win-1',
+            name: 'Win工作机',
+            url: remoteServer.baseUrl,
+            token: 'win-agent-token',
+            insecureTls: false,
+            createdAt: '2026-12-05T00:00:00.000Z',
+            updatedAt: '2026-12-05T00:00:00.000Z',
+          },
+        ],
+      },
+    });
+
+    const app = express();
+    app.use(express.json());
+    app.use('/api/agents', createAgentsRouter(service));
+    const server = await startHttpServer(app);
+
+    try {
+      // 1. POST /api/agents creates personal workspace + AGENTS.md + memory.md + binds initialProjects.
+      const createRes = await fetch(`${server.baseUrl}/api/agents`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: 'fe-specialist',
+          name: '前端研发',
+          role: '前端',
+          provider: 'agy',
+          sessionId: 'sess-fe-live',
+          initialProjects: [{ projectId: 'proj-alpha', memberRole: 'dev' }],
+        }),
+      });
+      assert.equal(createRes.status, 201);
+      const createdJson = (await createRes.json()) as {
+        agent: {
+          id: string;
+          workspaceDir: string;
+          launchCwd: string;
+          alive: boolean;
+          busy: boolean;
+          projects: Array<{ projectId: string; projectTitle: string; memberRole: string }>;
+        };
+      };
+      assert.equal(createdJson.agent.id, 'fe-specialist');
+      assert.equal(createdJson.agent.launchCwd, createdJson.agent.workspaceDir);
+      assert.equal(createdJson.agent.alive, true);
+      assert.equal(createdJson.agent.busy, true);
+      assert.equal(createdJson.agent.projects.length, 1);
+      assert.equal(createdJson.agent.projects[0].projectId, 'proj-alpha');
+      assert.equal(createdJson.agent.projects[0].projectTitle, 'Alpha 核心项目');
+      assert.equal(createdJson.agent.projects[0].memberRole, 'dev');
+      assert.ok(fs.existsSync(path.join(createdJson.agent.workspaceDir, 'AGENTS.md')));
+      assert.ok(fs.existsSync(path.join(createdJson.agent.workspaceDir, 'memory.md')));
+
+      // 2. GET /api/agents?scope=all aggregates local + remote node agents.
+      const listAllRes = await fetch(`${server.baseUrl}/api/agents?scope=all`);
+      assert.equal(listAllRes.status, 200);
+      const listAllJson = (await listAllRes.json()) as {
+        agents: Array<{ id: string; nodeId: string; alive: boolean }>;
+        nodes: Array<{ nodeId: string; reachable: boolean }>;
+      };
+      assert.equal(listAllJson.agents.length, 2);
+      assert.ok(listAllJson.agents.some((a) => a.id === 'fe-specialist' && a.nodeId === 'local' && a.alive));
+      assert.ok(listAllJson.agents.some((a) => a.id === 'win-gpu-trainer' && a.nodeId === 'node-win-1' && a.alive));
+      assert.equal(listAllJson.nodes.length, 2);
+      assert.equal(listAllJson.nodes[1].reachable, true);
+
+      // 3. PATCH /api/agents/:id updates name, role, avatarPokemonId, status.
+      const patchRes = await fetch(`${server.baseUrl}/api/agents/fe-specialist`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: '前端架构师',
+          role: '业务全栈',
+          avatarPokemonId: 131,
+        }),
+      });
+      assert.equal(patchRes.status, 200);
+      const patchedJson = (await patchRes.json()) as { agent: { name: string; role: string; avatarPokemonId: number } };
+      assert.equal(patchedJson.agent.name, '前端架构师');
+      assert.equal(patchedJson.agent.role, '业务全栈');
+      assert.equal(patchedJson.agent.avatarPokemonId, 131);
+
+      // 4. GET/PUT /api/agents/:id/files reads and saves AGENTS.md & memory.md safely.
+      const filesRes = await fetch(`${server.baseUrl}/api/agents/fe-specialist/files`);
+      assert.equal(filesRes.status, 200);
+      const filesJson = (await filesRes.json()) as {
+        files: Array<{ name: string }>;
+        agentsMd: string;
+        memoryMd: string;
+      };
+      assert.ok(filesJson.files.some((f) => f.name === 'AGENTS.md'));
+      assert.ok(filesJson.agentsMd.includes('自主维护子任务'));
+      assert.ok(filesJson.agentsMd.includes('in_review'));
+      assert.ok(filesJson.agentsMd.includes('SUMMARY.md'));
+      assert.ok(filesJson.agentsMd.includes('不刷屏建碎片卡片'));
+
+      const putMemRes = await fetch(`${server.baseUrl}/api/agents/fe-specialist/files/memory.md`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ content: '# 更新后的长期记忆\n- 已掌握 FRIDAY 2.0\n' }),
+      });
+      assert.equal(putMemRes.status, 200);
+
+      const getMemRes = await fetch(`${server.baseUrl}/api/agents/fe-specialist/files/memory.md`);
+      assert.equal(getMemRes.status, 200);
+      const memJson = (await getMemRes.json()) as { content: string };
+      assert.ok(memJson.content.includes('已掌握 FRIDAY 2.0'));
+
+      // Path traversal attempt is rejected.
+      const escapeRes = await fetch(`${server.baseUrl}/api/agents/fe-specialist/files/..%2Fsecret.txt`);
+      assert.equal(escapeRes.status, 400);
+    } finally {
+      await server.close();
+      await remoteServer.close();
+      db.close();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('manages two-layer templates via /api/agents/templates, assembles AGENTS.md on agent creation without mutating existing agents, and aggregates archivedProjects & assignedTasks', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'friday-agents-templates-'));
+    const { db, tasksRepository, agentsRepository } = createMemoryRepos();
+
+    // Mock remote node returning 1 legacy agent (missing archivedProjects/assignedTasks) + 1 v2 agent (with both).
+    const remoteApp = express();
+    remoteApp.get('/api/agents', (_req, res) => {
+      res.json({
+        agents: [
+          {
+            id: 'win-legacy',
+            nodeId: 'local',
+            name: 'Win 老版本人员',
+            role: 'GPU训练',
+            provider: 'codex',
+            sessionId: null,
+            avatarPokemonId: 6,
+            workspaceDir: 'D:/wb/agents/win-legacy',
+            launchCwd: 'D:/wb/agents/win-legacy',
+            status: 'active',
+            createdAt: '2026-12-05T00:00:00.000Z',
+            updatedAt: '2026-12-05T00:00:00.000Z',
+            projects: [],
+          },
+          {
+            id: 'win-v2',
+            nodeId: 'local',
+            name: 'Win 新版本人员',
+            role: '算法',
+            provider: 'agy',
+            sessionId: null,
+            avatarPokemonId: 150,
+            workspaceDir: 'D:/wb/agents/win-v2',
+            launchCwd: 'D:/wb/agents/win-v2',
+            status: 'active',
+            createdAt: '2026-12-05T00:00:00.000Z',
+            updatedAt: '2026-12-05T00:00:00.000Z',
+            projects: [],
+            archivedProjects: [
+              {
+                projectId: 'win-old-proj',
+                projectNodeId: 'node-win-tpl',
+                projectTitle: '旧训练项目',
+                projectStatus: 'archived',
+                memberRole: 'dev',
+                joinedAt: '2026-12-01T00:00:00.000Z',
+                unboundAt: '2026-12-03T00:00:00.000Z',
+              },
+            ],
+            assignedTasks: [
+              {
+                id: 'win-sub-1',
+                nodeId: 'node-win-tpl',
+                parentId: 'win-proj-1',
+                parentTitle: '视觉模型优化',
+                title: '导出 ONNX',
+                status: 'in_review',
+                priority: 'high',
+                updatedAt: '2026-12-05T10:00:00.000Z',
+              },
+            ],
+          },
+        ],
+        nodes: [],
+        queriedAt: new Date().toISOString(),
+      });
+    });
+    const remoteServer = await startHttpServer(remoteApp);
+
+    const service = createAgentsService({
+      workbenchRoot: root,
+      agentsRepository,
+      tasksRepository,
+      nodeName: 'Mac-Hub',
+      broadcast: () => undefined,
+      listAllPtySnapshots: () => [],
+      nodesService: {
+        listStoredRemoteNodes: () => [
+          {
+            id: 'node-win-tpl',
+            name: 'Win工作机',
+            url: remoteServer.baseUrl,
+            token: 'tok-tpl',
+            insecureTls: false,
+            createdAt: '2026-12-05T00:00:00.000Z',
+            updatedAt: '2026-12-05T00:00:00.000Z',
+          },
+        ],
+      },
+    });
+
+    const app = express();
+    app.use(express.json());
+    app.use('/api/agents', createAgentsRouter(service));
+    const server = await startHttpServer(app);
+
+    try {
+      // 1. GET /api/agents/templates returns seeded global + 3 core role templates (and is NOT swallowed by /:agentId).
+      const tplRes = await fetch(`${server.baseUrl}/api/agents/templates`);
+      assert.equal(tplRes.status, 200);
+      const tplJson = (await tplRes.json()) as {
+        globalTemplate: { id: string; kind: string; content: string };
+        roleTemplates: Array<{ id: string; roleName: string; sortOrder: number; agentCount: number }>;
+      };
+      assert.equal(tplJson.globalTemplate.id, '__global__');
+      assert.equal(tplJson.globalTemplate.kind, 'global');
+      assert.deepEqual(
+        tplJson.roleTemplates.map((r) => r.roleName),
+        ['工程全栈', '算法全栈', '项目验收'],
+      );
+
+      // 2. Create an initial agent BEFORE template modifications to verify old agents' AGENTS.md stay untouched.
+      const oldAgentRes = await fetch(`${server.baseUrl}/api/agents`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: 'old-be', name: '老全栈', role: '工程全栈' }),
+      });
+      assert.equal(oldAgentRes.status, 201);
+      const oldAgentsMdPath = path.join(root, 'agents', 'old-be', 'AGENTS.md');
+      const oldAgentsMdBefore = fs.readFileSync(oldAgentsMdPath, 'utf8');
+      assert.ok(oldAgentsMdBefore.includes('接口兼容与数据一致性'));
+
+      // 3. Update global template + create custom role template (duplicate -> 409) + rename role syncing existing agents.
+      const putGlobalRes = await fetch(`${server.baseUrl}/api/agents/templates/global`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ content: '新版全局通用规范：必须跑完单测再推 in_review。' }),
+      });
+      assert.equal(putGlobalRes.status, 200);
+
+      const postRoleRes = await fetch(`${server.baseUrl}/api/agents/templates/roles`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          roleName: '数据工程',
+          content: '负责数据管道、离线仓与质量校验。',
+          sortOrder: 60,
+        }),
+      });
+      assert.equal(postRoleRes.status, 201);
+
+      const dupRoleRes = await fetch(`${server.baseUrl}/api/agents/templates/roles`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ roleName: '数据工程', content: '重复' }),
+      });
+      assert.equal(dupRoleRes.status, 409);
+
+      // Create an agent with custom role `数据工程`, verify assembled AGENTS.md has updated global + custom role + extraInstructions!
+      const dataAgentRes = await fetch(`${server.baseUrl}/api/agents`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: 'data-eng-1',
+          name: '数仓一号',
+          role: '数据工程',
+          extraInstructions: '优先关注增量 Parquet 校验。',
+        }),
+      });
+      assert.equal(dataAgentRes.status, 201);
+      const dataAgentsMd = fs.readFileSync(path.join(root, 'agents', 'data-eng-1', 'AGENTS.md'), 'utf8');
+      assert.ok(dataAgentsMd.includes('新版全局通用规范：必须跑完单测再推 in_review。'));
+      assert.ok(dataAgentsMd.includes('负责数据管道、离线仓与质量校验。'));
+      assert.ok(dataAgentsMd.includes('优先关注增量 Parquet 校验。'));
+      // Older agent's AGENTS.md must remain completely untouched!
+      assert.equal(fs.readFileSync(oldAgentsMdPath, 'utf8'), oldAgentsMdBefore);
+
+      // Create an agent with explicit agentsMdOverride -> writes verbatim.
+      const overrideAgentRes = await fetch(`${server.baseUrl}/api/agents`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: 'custom-override',
+          name: '特化人员',
+          role: '后端',
+          agentsMdOverride: '# 完全自定义 AGENTS.md\n原样落盘\n',
+        }),
+      });
+      assert.equal(overrideAgentRes.status, 201);
+      assert.equal(
+        fs.readFileSync(path.join(root, 'agents', 'custom-override', 'AGENTS.md'), 'utf8'),
+        '# 完全自定义 AGENTS.md\n原样落盘\n',
+      );
+
+      // Rename role template `数据工程` -> `数据架构` with syncExistingAgents=true -> updates `data-eng-1.role`!
+      const renameRoleRes = await fetch(
+        `${server.baseUrl}/api/agents/templates/roles/${encodeURIComponent('数据工程')}`,
+        {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            newRoleName: '数据架构',
+            content: '负责数据架构与数仓治理。',
+            syncExistingAgents: true,
+          }),
+        },
+      );
+      assert.equal(renameRoleRes.status, 200);
+      const renamedJson = (await renameRoleRes.json()) as { template: { roleName: string; agentCount: number } };
+      assert.equal(renamedJson.template.roleName, '数据架构');
+      assert.equal(renamedJson.template.agentCount, 1);
+
+      const getDataAgentAfterRename = await fetch(`${server.baseUrl}/api/agents/data-eng-1`);
+      const dataAgentJson = (await getDataAgentAfterRename.json()) as { agent: { role: string } };
+      assert.equal(dataAgentJson.agent.role, '数据架构');
+
+      // Delete role template `数据架构` -> { ok: true }, does NOT delete `data-eng-1`!
+      const delRoleRes = await fetch(
+        `${server.baseUrl}/api/agents/templates/roles/${encodeURIComponent('数据架构')}`,
+        { method: 'DELETE' },
+      );
+      assert.equal(delRoleRes.status, 200);
+      assert.deepEqual(await delRoleRes.json(), { ok: true });
+      assert.equal((await fetch(`${server.baseUrl}/api/agents/data-eng-1`)).status, 200);
+
+      // 4. Verify `archivedProjects` & `assignedTasks` aggregation on GET /api/agents/:id and GET /api/agents?scope=all!
+      tasksRepository.createTask({
+        id: 'proj-active',
+        title: '活跃核心项目',
+        status: 'in_progress',
+        taskDir: path.join(root, 'tasks', 'proj-active'),
+      });
+      tasksRepository.createTask({
+        id: 'proj-unbound',
+        title: '已离组历史项目',
+        status: 'in_progress',
+        taskDir: path.join(root, 'tasks', 'proj-unbound'),
+      });
+      tasksRepository.createTask({
+        id: 'proj-archived',
+        title: '已归档历史项目',
+        status: 'archived',
+        taskDir: path.join(root, 'tasks', 'proj-archived'),
+      });
+      tasksRepository.createTask({
+        id: 'sub-assigned-1',
+        title: '补齐双层模板单测',
+        parentId: 'proj-active',
+        status: 'in_review',
+        priority: 'high',
+        assigneeAgentId: 'old-be',
+        taskDir: path.join(root, 'tasks', 'sub-assigned-1'),
+      });
+      tasksRepository.createTask({
+        id: 'top-assigned-2',
+        title: '独立运维巡检',
+        status: 'todo',
+        priority: 'medium',
+        assigneeAgentId: 'old-be',
+        taskDir: path.join(root, 'tasks', 'top-assigned-2'),
+      });
+
+      agentsRepository.bindProjectMember({
+        projectId: 'proj-active',
+        agentId: 'old-be',
+        memberRole: 'dev',
+        joinedAt: '2026-12-01T00:00:00.000Z',
+      });
+      agentsRepository.bindProjectMember({
+        projectId: 'proj-unbound',
+        agentId: 'old-be',
+        memberRole: 'dev',
+        joinedAt: '2026-12-01T00:00:00.000Z',
+      });
+      agentsRepository.unbindProjectMember({
+        projectId: 'proj-unbound',
+        agentId: 'old-be',
+        unboundAt: '2026-12-04T12:00:00.000Z',
+      });
+      agentsRepository.bindProjectMember({
+        projectId: 'proj-archived',
+        agentId: 'old-be',
+        memberRole: 'pm',
+        joinedAt: '2026-12-02T00:00:00.000Z',
+      });
+
+      const profileRes = await fetch(`${server.baseUrl}/api/agents/old-be`);
+      assert.equal(profileRes.status, 200);
+      const profileJson = (await profileRes.json()) as {
+        agent: {
+          projects: Array<{ projectId: string }>;
+          archivedProjects: Array<{ projectId: string; projectTitle: string; unboundAt: string | null }>;
+          assignedTasks: Array<{ id: string; parentId: string | null; parentTitle: string | null; status: string }>;
+        };
+      };
+      assert.deepEqual(profileJson.agent.projects.map((p) => p.projectId), ['proj-active']);
+      assert.deepEqual(
+        profileJson.agent.archivedProjects.map((p) => p.projectId),
+        ['proj-unbound', 'proj-archived'],
+      );
+      assert.equal(profileJson.agent.archivedProjects[0].unboundAt, '2026-12-04T12:00:00.000Z');
+      assert.equal(profileJson.agent.archivedProjects[1].unboundAt, null);
+      assert.equal(profileJson.agent.assignedTasks.length, 2);
+      const subAssigned = profileJson.agent.assignedTasks.find((t) => t.id === 'sub-assigned-1');
+      assert.ok(subAssigned);
+      assert.equal(subAssigned.parentId, 'proj-active');
+      assert.equal(subAssigned.parentTitle, '活跃核心项目');
+      assert.equal(subAssigned.status, 'in_review');
+
+      // Remote aggregation (?scope=all) passes through v2 archivedProjects/assignedTasks and defaults legacy to [].
+      const scopeAllRes = await fetch(`${server.baseUrl}/api/agents?scope=all`);
+      assert.equal(scopeAllRes.status, 200);
+      const scopeAllJson = (await scopeAllRes.json()) as {
+        agents: Array<{
+          id: string;
+          archivedProjects: unknown[];
+          assignedTasks: unknown[];
+        }>;
+      };
+      const winLegacy = scopeAllJson.agents.find((a) => a.id === 'win-legacy');
+      const winV2 = scopeAllJson.agents.find((a) => a.id === 'win-v2');
+      assert.ok(winLegacy);
+      assert.deepEqual(winLegacy.archivedProjects, []);
+      assert.deepEqual(winLegacy.assignedTasks, []);
+      assert.ok(winV2);
+      assert.equal(winV2.archivedProjects.length, 1);
+      assert.equal(winV2.assignedTasks.length, 1);
+
+      // 5. Cross-node borrowed project reverse merge:
+      //    When Mac Hub borrows Win agent `win-v2` into local active & archived projects,
+      //    GET /api/agents?scope=all merges both active and archived Mac projects onto `win-v2`
+      //    while keeping `win-v2`'s native Win projects intact and deduplicated by (projectNodeId, projectId).
+      tasksRepository.createTask({
+        id: 'adas-dev',
+        title: 'ADAS 开发',
+        status: 'in_progress',
+        taskDir: path.join(root, 'tasks', 'adas-dev'),
+      });
+      tasksRepository.createTask({
+        id: 'mac-retired-borrow',
+        title: 'Mac 历史借调项目',
+        status: 'in_progress',
+        taskDir: path.join(root, 'tasks', 'mac-retired-borrow'),
+      });
+      agentsRepository.bindProjectMember({
+        projectId: 'adas-dev',
+        agentId: 'win-v2',
+        agentNodeId: 'node-win-tpl',
+        memberRole: 'member',
+        joinedAt: '2026-12-06T01:00:00.000Z',
+      });
+      agentsRepository.bindProjectMember({
+        projectId: 'mac-retired-borrow',
+        agentId: 'win-v2',
+        agentNodeId: 'node-win-tpl',
+        memberRole: 'member',
+        joinedAt: '2026-12-05T01:00:00.000Z',
+      });
+      agentsRepository.unbindProjectMember({
+        projectId: 'mac-retired-borrow',
+        agentId: 'win-v2',
+        unboundAt: '2026-12-06T02:00:00.000Z',
+      });
+
+      const borrowedRes = await fetch(`${server.baseUrl}/api/agents?scope=all`);
+      assert.equal(borrowedRes.status, 200);
+      const borrowedJson = (await borrowedRes.json()) as {
+        agents: Array<{
+          id: string;
+          nodeId: string;
+          projects: Array<{ projectId: string; projectNodeId: string; projectTitle: string }>;
+          archivedProjects: Array<{ projectId: string; projectNodeId: string; projectTitle: string }>;
+        }>;
+      };
+      const mergedWinV2 = borrowedJson.agents.find((a) => a.id === 'win-v2' && a.nodeId === 'node-win-tpl');
+      assert.ok(mergedWinV2);
+      assert.deepEqual(
+        mergedWinV2.projects.map((p) => [p.projectNodeId, p.projectId, p.projectTitle]),
+        [['local', 'adas-dev', 'ADAS 开发']],
+      );
+      assert.deepEqual(
+        mergedWinV2.archivedProjects.map((p) => [p.projectNodeId, p.projectId]),
+        [
+          ['node-win-tpl', 'win-old-proj'],
+          ['local', 'mac-retired-borrow'],
+        ],
+      );
+    } finally {
+      await server.close();
+      await remoteServer.close();
+      db.close();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+});

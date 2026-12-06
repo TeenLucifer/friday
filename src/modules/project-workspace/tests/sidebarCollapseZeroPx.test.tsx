@@ -1,0 +1,274 @@
+import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
+import { afterEach, beforeEach, expect, test, vi } from 'vitest';
+
+import ProjectSidebarRegion from '@/modules/project-workspace/ProjectSidebarRegion';
+import { UiPreferencesProvider } from '@/shared/context/UiPreferencesContext';
+
+const mockOpenGroupChat = vi.fn();
+const mockOpenKanban = vi.fn();
+const mockOpenTeamBoard = vi.fn();
+const mockOpenNewTerminal = vi.fn();
+const mockOpenRepoDrawer = vi.fn();
+
+vi.mock('react-i18next', () => ({
+  useTranslation: () => ({ t: (key: string) => key }),
+}));
+
+vi.mock('@/modules/project-workspace/context/ProjectsStateContext', () => ({
+  useProjectSidebarState: () => ({
+    sidebarOpen: false,
+    setSidebarOpen: vi.fn(),
+    sidebarSharedProps: {},
+  }),
+}));
+
+vi.mock('@/modules/tasks', () => ({
+  useTasks: () => ({
+    activeRepoDrawer: null,
+    openRepoDrawer: mockOpenRepoDrawer,
+    workspaceActions: {
+      openKanban: mockOpenKanban,
+      openTeamBoard: mockOpenTeamBoard,
+      openNewTerminal: mockOpenNewTerminal,
+    },
+  }),
+}));
+
+vi.mock('@/modules/nodes', () => ({
+  useNodes: () => ({
+    nodes: [{ id: 'local', displayName: 'MacBook', isLocal: true, status: 'online' }],
+    activeNodeId: 'local',
+    activeNode: { id: 'local', displayName: 'MacBook', isLocal: true, status: 'online' },
+    setActiveNodeId: vi.fn(),
+    refreshNodes: vi.fn(),
+  }),
+  NodeManagerModal: () => null,
+}));
+
+vi.mock('@/modules/group-chat', async (importOriginal) => {
+  const actual = (await importOriginal()) as Record<string, unknown>;
+  return {
+    ...actual,
+    useGroupChatOptional: () => ({
+      isOpen: false,
+      totalUnreadCount: 4,
+      openGroupChat: mockOpenGroupChat,
+    }),
+  };
+});
+
+vi.mock('@/modules/sidebar', async (importOriginal) => {
+  const actual = (await importOriginal()) as Record<string, unknown>;
+  return {
+    ...actual,
+    Sidebar: ({
+      sidebarMode,
+      searchExpanded,
+      onSearchExpandedChange,
+    }: {
+      sidebarMode?: string;
+      searchExpanded?: boolean;
+      onSearchExpandedChange?: (expanded: boolean) => void;
+    }) => (
+      <div
+        data-testid="mock-sidebar-inner"
+        data-mode={sidebarMode ?? 'tasks'}
+        data-search-expanded={searchExpanded ? 'true' : 'false'}
+      >
+        <button
+          type="button"
+          data-testid="sidebar-inline-search-toggle"
+          onClick={() => onSearchExpandedChange?.(!searchExpanded)}
+        >
+          搜索
+        </button>
+      </div>
+    ),
+  };
+});
+
+beforeEach(() => {
+  mockOpenGroupChat.mockReset();
+  mockOpenKanban.mockReset();
+  mockOpenTeamBoard.mockReset();
+  mockOpenNewTerminal.mockReset();
+  mockOpenRepoDrawer.mockReset();
+});
+
+afterEach(() => {
+  cleanup();
+  window.localStorage.removeItem('sidebarVisible');
+  window.localStorage.removeItem('sidebar-drawer-width');
+});
+
+test('Desktop keeps 44px Activity Rail permanently visible while drawer collapses cleanly to 0px via Cmd+B without hijacking Ctrl+B in xterm', () => {
+  Object.defineProperty(window.navigator, 'platform', {
+    value: 'MacIntel',
+    configurable: true,
+  });
+
+  render(
+    <UiPreferencesProvider>
+      <ProjectSidebarRegion isMobile={false} />
+      <div className="xterm">
+        <textarea data-testid="mock-xterm-textarea" />
+      </div>
+    </UiPreferencesProvider>,
+  );
+
+  const rail = screen.getByTestId('sidebar-activity-rail');
+  const drawer = screen.getByTestId('sidebar-drawer');
+  expect(rail.className.includes('w-11')).toBe(true);
+  expect(within(rail).getByTestId('pixel-dino-mark')).toBeTruthy();
+  expect(within(rail).getByTestId('friday-online-dot')).toBeTruthy();
+  expect(within(rail).getByTestId('rail-chat-unread-badge').textContent).toBe('4');
+  expect(drawer.getAttribute('data-collapsed')).toBe('false');
+  expect(drawer.style.width).toBe('236px');
+
+  // Ctrl+B inside xterm (tmux prefix on macOS) MUST NOT toggle drawer or call preventDefault!
+  const xtermTextarea = screen.getByTestId('mock-xterm-textarea');
+  const ctrlB = new KeyboardEvent('keydown', {
+    key: 'b',
+    ctrlKey: true,
+    bubbles: true,
+    cancelable: true,
+  });
+  act(() => {
+    xtermTextarea.dispatchEvent(ctrlB);
+  });
+  expect(ctrlB.defaultPrevented).toBe(false);
+  expect(drawer.getAttribute('data-collapsed')).toBe('false');
+
+  // Cmd+B collapses desktop drawer cleanly to 0px (overflow-hidden, no right border) while 44px Activity Rail stays mounted.
+  const cmdBCollapse = new KeyboardEvent('keydown', {
+    key: 'b',
+    metaKey: true,
+    bubbles: true,
+    cancelable: true,
+  });
+  act(() => {
+    window.dispatchEvent(cmdBCollapse);
+  });
+  expect(cmdBCollapse.defaultPrevented).toBe(true);
+  expect(drawer.getAttribute('data-collapsed')).toBe('true');
+  expect(drawer.style.width).toBe('0px');
+  expect(drawer.className.includes('overflow-hidden')).toBe(true);
+  expect(drawer.className.includes('border-r')).toBe(false);
+  expect(screen.getByTestId('sidebar-activity-rail')).toBeTruthy();
+  expect(screen.getByTestId('rail-toggle-sidebar').getAttribute('aria-label')).toBe('展开侧边栏');
+
+  // Cmd+B again restores drawer width.
+  const cmdBExpand = new KeyboardEvent('keydown', {
+    key: 'b',
+    metaKey: true,
+    bubbles: true,
+    cancelable: true,
+  });
+  act(() => {
+    window.dispatchEvent(cmdBExpand);
+  });
+  expect(cmdBExpand.defaultPrevented).toBe(true);
+  expect(drawer.getAttribute('data-collapsed')).toBe('false');
+  expect(drawer.style.width).toBe('236px');
+});
+
+test('Activity Rail supports VS Code re-click-to-collapse, auto-expand on Search/slash, Kanban, and New Terminal actions', () => {
+  render(
+    <UiPreferencesProvider>
+      <ProjectSidebarRegion isMobile={false} />
+    </UiPreferencesProvider>,
+  );
+
+  const drawer = screen.getByTestId('sidebar-drawer');
+  const inner = screen.getByTestId('mock-sidebar-inner');
+
+  // Starts expanded in Tasks mode with left active indicator bar on Tasks.
+  expect(drawer.getAttribute('data-collapsed')).toBe('false');
+  expect(inner.getAttribute('data-mode')).toBe('tasks');
+  expect(screen.getByTestId('rail-active-bar-tasks')).toBeTruthy();
+
+  // Re-clicking already-active Tasks icon collapses the drawer.
+  fireEvent.click(screen.getByTestId('rail-mode-tasks'));
+  expect(drawer.getAttribute('data-collapsed')).toBe('true');
+  expect(drawer.style.width).toBe('0px');
+  expect(screen.queryByTestId('rail-active-bar-tasks')).toBeNull();
+
+  // Clicking Chat icon while collapsed expands drawer, switches to Chat mode, and opens GroupChat.
+  fireEvent.click(screen.getByTestId('rail-mode-chat'));
+  expect(drawer.getAttribute('data-collapsed')).toBe('false');
+  expect(inner.getAttribute('data-mode')).toBe('chat');
+  expect(screen.getByTestId('rail-active-bar-chat')).toBeTruthy();
+  expect(mockOpenGroupChat).toHaveBeenCalledTimes(1);
+
+  // Re-clicking Chat while Dockview is NOT on 'groupChat' focuses GroupChat instead of collapsing drawer.
+  fireEvent.click(screen.getByTestId('rail-mode-chat'));
+  expect(drawer.getAttribute('data-collapsed')).toBe('false');
+  expect(mockOpenGroupChat).toHaveBeenCalledTimes(2);
+
+  // Once Dockview is already on 'groupChat', re-clicking Chat icon collapses the drawer.
+  act(() => {
+    window.dispatchEvent(new CustomEvent('workbench:active-dock-panel', { detail: { component: 'groupChat' } }));
+  });
+  fireEvent.click(screen.getByTestId('rail-mode-chat'));
+  expect(drawer.getAttribute('data-collapsed')).toBe('true');
+
+  // Clicking Team (agents) icon while collapsed expands drawer, switches to agents mode, and opens TeamBoard.
+  fireEvent.click(screen.getByTestId('rail-mode-agents'));
+  expect(drawer.getAttribute('data-collapsed')).toBe('false');
+  expect(inner.getAttribute('data-mode')).toBe('agents');
+  expect(screen.getByTestId('rail-active-bar-agents')).toBeTruthy();
+  expect(mockOpenTeamBoard).toHaveBeenCalledTimes(1);
+
+  // If Dockview is showing another panel (e.g. 'groupChat'), clicking Team focuses TeamBoard instead of collapsing.
+  fireEvent.click(screen.getByTestId('rail-mode-agents'));
+  expect(drawer.getAttribute('data-collapsed')).toBe('false');
+  expect(mockOpenTeamBoard).toHaveBeenCalledTimes(2);
+
+  // Once Dockview switches to 'team-board', re-clicking Team icon collapses the drawer.
+  act(() => {
+    window.dispatchEvent(new CustomEvent('workbench:active-dock-panel', { detail: { component: 'team-board' } }));
+  });
+  fireEvent.click(screen.getByTestId('rail-mode-agents'));
+  expect(drawer.getAttribute('data-collapsed')).toBe('true');
+
+  // Switching middle Dockview tab to 'team-board' syncs drawer mode back to 'agents'.
+  act(() => {
+    window.dispatchEvent(new CustomEvent('workbench:active-dock-panel', { detail: { component: 'team-board' } }));
+  });
+  expect(inner.getAttribute('data-mode')).toBe('agents');
+
+  // Activity Rail omits the standalone Search button (pure 3 core nav icons: Chat / Team / Projects).
+  expect(screen.queryByTestId('rail-toggle-search')).toBeNull();
+  expect(screen.queryByTestId('rail-action-search')).toBeNull();
+
+  // Global "/" while collapsed auto-expands the drawer and opens inline search.
+  expect(drawer.getAttribute('data-collapsed')).toBe('true');
+  act(() => {
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: '/', bubbles: true, cancelable: true }));
+  });
+  expect(drawer.getAttribute('data-collapsed')).toBe('false');
+  expect(inner.getAttribute('data-search-expanded')).toBe('true');
+
+  // Inline drawer search toggle collapses & re-expands search cleanly.
+  fireEvent.click(screen.getByTestId('sidebar-inline-search-toggle'));
+  expect(inner.getAttribute('data-search-expanded')).toBe('false');
+  fireEvent.click(screen.getByTestId('sidebar-inline-search-toggle'));
+  expect(inner.getAttribute('data-search-expanded')).toBe('true');
+
+  // Standalone Kanban icon is merged into Projects: clicking rail-mode-tasks opens Projects drawer AND calls openKanban().
+  expect(screen.queryByTestId('rail-open-kanban')).toBeNull();
+  fireEvent.click(screen.getByTestId('rail-mode-tasks'));
+  expect(inner.getAttribute('data-mode')).toBe('tasks');
+  expect(mockOpenKanban).toHaveBeenCalledTimes(1);
+
+  // When on Projects drawer while right pane is on 'terminal', clicking Projects focuses Kanban instead of collapsing.
+  act(() => {
+    window.dispatchEvent(new CustomEvent('workbench:active-dock-panel', { detail: { component: 'terminal' } }));
+  });
+  fireEvent.click(screen.getByTestId('rail-mode-tasks'));
+  expect(drawer.getAttribute('data-collapsed')).toBe('false');
+  expect(mockOpenKanban).toHaveBeenCalledTimes(2);
+
+  fireEvent.click(screen.getByTestId('rail-new-terminal'));
+  expect(mockOpenNewTerminal).toHaveBeenCalledTimes(1);
+});

@@ -1,0 +1,709 @@
+import { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
+import type { CSSProperties } from 'react';
+import { Columns2, Maximize2, Minimize2, Rows2 } from 'lucide-react';
+import type {
+  IDockviewHeaderActionsProps,
+  IDockviewPanelHeaderProps,
+  IDockviewPanelProps,
+  IWatermarkPanelProps,
+} from 'dockview-react';
+
+import { TeamBoard } from '@/modules/agents';
+import { CodeEditor } from '@/modules/code-editor';
+import { GroupChatPanel, useGroupChatOptional } from '@/modules/group-chat';
+import { useNodes } from '@/modules/nodes';
+import { KanbanBoard, useTasks } from '@/modules/tasks';
+import type { TerminalFileLinkTarget } from '@/modules/shell';
+import WorkspaceErrorBoundary from '@/modules/project-workspace/WorkspaceErrorBoundary';
+import WorkspaceTaskContextBar from '@/modules/project-workspace/WorkspaceTaskContextBar';
+import WorkspaceTerminal from '@/modules/project-workspace/WorkspaceTerminal';
+import { LOCAL_NODE_ID, normalizeNodeId } from '@/shared/nodeRouting';
+import type { CodeEditorFile, LLMProvider, Project, ProjectSession, WorkbenchNodeInfo } from '@/shared/types';
+import {
+  FridayPokemonLogo,
+  PixelChatIcon,
+  PixelDinoMark,
+  PixelKanbanIcon,
+  PixelUsersIcon,
+} from '@/shared/ui';
+
+export type TerminalDockParams = {
+  kind: 'terminal';
+  project: Project;
+  session: ProjectSession | null;
+  newSessionTrigger: number;
+  terminalId: string;
+  nodeId?: string;
+  initialProvider?: LLMProvider;
+  isPlainShell?: boolean;
+  taskId?: string;
+  onPanelFocus?: (panelId: string) => void;
+  onSessionBound?: (panelId: string, sessionId: string, provider: string) => void;
+  onRegisterKill?: (panelId: string, kill: () => void) => () => void;
+  onOpenFile?: (target: TerminalFileLinkTarget, sourceProject: Project, sourceNodeId?: string) => void;
+};
+
+export type FileDockParams = {
+  kind: 'file';
+  file: CodeEditorFile;
+  projectPath?: string;
+  nodeId?: string;
+  baseTitle?: string;
+  onPanelFocus?: (panelId: string) => void;
+};
+
+export const GROUP_CHAT_PANEL_ID = 'group-chat';
+export const TEAM_BOARD_PANEL_ID = 'team-board';
+
+export type DockActions = {
+  isMobile?: boolean;
+  openKanban: () => void;
+  openTeamBoard?: () => void;
+  openGroupChat: () => void;
+  openNewTerminal: (options?: {
+    groupId?: string;
+    direction?: 'within' | 'right' | 'below';
+    isPlainShell?: boolean;
+    project?: Project;
+    initialProvider?: LLMProvider;
+    taskId?: string;
+    nodeId?: string;
+  }) => void;
+};
+
+const DockActionsContext = createContext<DockActions>({
+  isMobile: false,
+  openKanban: () => undefined,
+  openTeamBoard: () => undefined,
+  openGroupChat: () => undefined,
+  openNewTerminal: () => undefined,
+});
+
+/** Provides dock-level pane creation actions to DockHeaderActions and DockWatermark without ref-passing during render. */
+export const DockActionsProvider = DockActionsContext.Provider;
+
+/** Dockview content renderer for the workbench task Kanban board. */
+export function KanbanDockPanel({ api }: IDockviewPanelProps) {
+  return (
+    <div
+      className="h-full w-full overflow-hidden bg-background"
+      onMouseDownCapture={() => {
+        if (!api.isGroupActive) api.setActive();
+      }}
+    >
+      <WorkspaceErrorBoundary showDetails>
+        <KanbanBoard />
+      </WorkspaceErrorBoundary>
+    </div>
+  );
+}
+
+/** Custom Dockview tab header for the Team Board panel showing the pixel team icon. */
+export function TeamBoardDockTab({ api }: IDockviewPanelHeaderProps) {
+  return (
+    <div className="dv-default-tab flex items-center gap-1.5">
+      <PixelUsersIcon className="h-3.5 w-3.5 shrink-0 opacity-85" />
+      <span className="dv-default-tab-content">{api.title ?? '团队看板'}</span>
+      <button
+        type="button"
+        className="dv-default-tab-action"
+        aria-label="关闭团队看板"
+        onClick={(event) => {
+          event.stopPropagation();
+          api.close();
+        }}
+      >
+        ×
+      </button>
+    </div>
+  );
+}
+
+/** Dockview content renderer for the FRIDAY 2.0 wide-screen Team Board. */
+export function TeamBoardDockPanel({ api }: IDockviewPanelProps) {
+  return (
+    <div
+      className="h-full w-full overflow-hidden bg-background"
+      onMouseDownCapture={() => {
+        if (!api.isGroupActive) api.setActive();
+      }}
+    >
+      <WorkspaceErrorBoundary showDetails>
+        <TeamBoard />
+      </WorkspaceErrorBoundary>
+    </div>
+  );
+}
+
+/** Dockview content renderer for the FRIDAY agent group-chat tab. */
+export function GroupChatDockPanel({ api, containerApi }: IDockviewPanelProps) {
+  const groupChat = useGroupChatOptional();
+  const groupChatRef = useRef(groupChat);
+
+  useEffect(() => {
+    groupChatRef.current = groupChat;
+  }, [groupChat]);
+
+  const computePanelVisible = useCallback(() => {
+    if (!api.isVisible) return false;
+    const hasMaximized = typeof containerApi.hasMaximizedGroup === 'function'
+      ? containerApi.hasMaximizedGroup()
+      : false;
+    if (hasMaximized && !api.group?.api?.isMaximized?.()) {
+      return false;
+    }
+    return true;
+  }, [api, containerApi]);
+
+  // Tracks whether this tab is currently visible in the Dockview layout (including split view, excluding obscured/maximized-away states).
+  const [isVisible, setIsVisible] = useState(computePanelVisible);
+
+  useEffect(() => {
+    const sync = () => {
+      const visible = computePanelVisible();
+      setIsVisible(visible);
+      groupChatRef.current?.setPanelActive(visible);
+    };
+    sync();
+    const d1 = api.onDidActiveChange?.(sync);
+    const d2 = api.onDidVisibilityChange?.(sync);
+    const d3 = containerApi.onDidMaximizedGroupChange?.(sync);
+    return () => {
+      d1?.dispose();
+      d2?.dispose();
+      d3?.dispose();
+      groupChatRef.current?.setPanelActive(false);
+    };
+  }, [api, computePanelVisible, containerApi]);
+
+  return (
+    <div
+      className="h-full w-full overflow-hidden bg-background"
+      onMouseDownCapture={() => {
+        if (!api.isGroupActive) api.setActive();
+      }}
+    >
+      <WorkspaceErrorBoundary showDetails>
+        <GroupChatPanel isActive={isVisible} />
+      </WorkspaceErrorBoundary>
+    </div>
+  );
+}
+
+/** Dockview content renderer for interactive Agent CLI and plain shell terminals. */
+export function TerminalDockPanel({ api, params }: IDockviewPanelProps<TerminalDockParams>) {
+  const { tasks: activeTasks, localFridayTask, activeNodeId, getNodeSnapshot } = useTasks();
+  // Tracks whether this tab is the visible active panel in its dock group so focus stays scoped.
+  const [isActive, setIsActive] = useState(() => api.isActive && api.isVisible);
+
+  useEffect(() => {
+    const sync = () => setIsActive(api.isActive && api.isVisible);
+    sync();
+    const d1 = api.onDidActiveChange(sync);
+    const d2 = api.onDidVisibilityChange(sync);
+    return () => {
+      d1.dispose();
+      d2.dispose();
+    };
+  }, [api]);
+
+  const [boundSession, setBoundSession] = useState<{ id: string; provider?: LLMProvider } | null>(() =>
+    params.session?.id
+      ? { id: params.session.id, provider: params.session.provider ?? params.initialProvider }
+      : null,
+  );
+  const activeSessionId = params.session?.id ?? boundSession?.id ?? null;
+  const activeSessionProvider = params.session?.provider ?? boundSession?.provider ?? params.initialProvider ?? null;
+
+  const panelNodeId = normalizeNodeId(params.nodeId);
+  const resolvedTaskId = (() => {
+    const explicit = params.taskId?.trim();
+    if (explicit) return explicit;
+    if (params.isPlainShell || !activeSessionId) return null;
+    if (panelNodeId === LOCAL_NODE_ID && localFridayTask?.sessions.some((s) => s.id === activeSessionId)) {
+      return '_friday';
+    }
+    const snapshot = getNodeSnapshot?.(panelNodeId);
+    const nodeTasks = snapshot && (snapshot.tasks.length > 0 || snapshot.workbenchRoot)
+      ? snapshot.tasks
+      : (!getNodeSnapshot || panelNodeId === normalizeNodeId(activeNodeId) ? activeTasks : []);
+    return nodeTasks.find((task) => task.sessions.some((s) => s.id === activeSessionId))?.id ?? null;
+  })();
+
+  const handleSessionIdentified = useCallback(
+    (sessionId: string, provider: string) => {
+      const normalizedProvider =
+        provider === 'agy' || provider === 'codex' || provider === 'claude' || provider === 'cursor'
+          ? provider
+          : undefined;
+      setBoundSession((prev) =>
+        prev?.id === sessionId && prev.provider === normalizedProvider
+          ? prev
+          : { id: sessionId, provider: normalizedProvider },
+      );
+      params.onSessionBound?.(api.id, sessionId, provider);
+    },
+    [api.id, params],
+  );
+
+  const localKillRef = useRef<(() => void) | null>(null);
+
+  const handleRegisterKill = useCallback(
+    (kill: () => void) => {
+      localKillRef.current = kill;
+      const disposeParent = params.onRegisterKill?.(api.id, kill);
+      return () => {
+        if (localKillRef.current === kill) {
+          localKillRef.current = null;
+        }
+        disposeParent?.();
+      };
+    },
+    [api.id, params],
+  );
+
+  const handleStopBackgroundProcess = useCallback(() => {
+    const kill = localKillRef.current;
+    localKillRef.current = null;
+    kill?.();
+    api.close();
+  }, [api]);
+
+  const handleOpenFile = useCallback(
+    (target: TerminalFileLinkTarget) => {
+      params.onOpenFile?.(target, params.project, params.nodeId);
+    },
+    [params],
+  );
+
+  return (
+    <div
+      className="flex h-full w-full flex-col overflow-hidden bg-card"
+      onMouseDownCapture={() => {
+        if (!api.isGroupActive) api.setActive();
+        params.onPanelFocus?.(api.id);
+      }}
+    >
+      {resolvedTaskId && (
+        <WorkspaceTaskContextBar
+          taskId={resolvedTaskId}
+          nodeId={resolvedTaskId === '_friday' ? LOCAL_NODE_ID : panelNodeId}
+          sessionId={activeSessionId}
+          sessionProvider={activeSessionProvider}
+          onStopProcess={!params.isPlainShell ? handleStopBackgroundProcess : undefined}
+        />
+      )}
+      <div className="min-h-0 flex-1 overflow-hidden">
+        <WorkspaceErrorBoundary showDetails>
+          <WorkspaceTerminal
+            project={params.project}
+            session={params.session}
+            isActive={isActive}
+            newSessionTrigger={params.newSessionTrigger}
+            initialTerminalId={params.terminalId}
+            nodeId={params.nodeId}
+            initialProvider={params.initialProvider}
+            isPlainShell={params.isPlainShell}
+            onSessionIdentified={handleSessionIdentified}
+            onRegisterKill={handleRegisterKill}
+            onOpenFile={handleOpenFile}
+          />
+        </WorkspaceErrorBoundary>
+      </div>
+    </div>
+  );
+}
+
+/** Dockview content renderer for text, Markdown, image and media previews. */
+export function FileDockPanel({ api, params }: IDockviewPanelProps<FileDockParams>) {
+  // Bumps when the owning repository switches Git branches so clean open previews reload from disk.
+  const [reloadVersion, setReloadVersion] = useState(0);
+  const baseTitleRef = useRef(params.baseTitle || params.file.name);
+  const isDirtyRef = useRef(false);
+
+  useEffect(() => {
+    baseTitleRef.current = params.baseTitle || params.file.name;
+  }, [params.baseTitle, params.file.name]);
+
+  useEffect(() => {
+    const normalizedFilePath = (params.file.path || '').replace(/\\/g, '/').toLowerCase();
+    const handleBranchChanged = (event: Event) => {
+      if (isDirtyRef.current) return;
+      const detail = (event as CustomEvent<{ rootPath?: string }>).detail;
+      const root = (detail?.rootPath || '').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+      if (!root || !normalizedFilePath) return;
+      if (normalizedFilePath === root || normalizedFilePath.startsWith(`${root}/`)) {
+        setReloadVersion((version) => version + 1);
+      }
+    };
+    window.addEventListener('workbench:git-branch-changed', handleBranchChanged);
+    return () => window.removeEventListener('workbench:git-branch-changed', handleBranchChanged);
+  }, [params.file.path]);
+
+  const handleDirtyChange = useCallback(
+    (dirty: boolean) => {
+      isDirtyRef.current = dirty;
+      api.setTitle(dirty ? `${baseTitleRef.current} ●` : baseTitleRef.current);
+    },
+    [api],
+  );
+
+  const handleClose = useCallback(() => {
+    api.close();
+  }, [api]);
+
+  return (
+    <div
+      className="h-full w-full overflow-hidden bg-background"
+      onMouseDownCapture={() => {
+        if (!api.isGroupActive) api.setActive();
+        params.onPanelFocus?.(api.id);
+      }}
+    >
+      <WorkspaceErrorBoundary showDetails>
+        <CodeEditor
+          key={reloadVersion}
+          file={params.file}
+          projectPath={params.projectPath}
+          isSidebar
+          onDirtyChange={handleDirtyChange}
+          onClose={handleClose}
+        />
+      </WorkspaceErrorBoundary>
+    </div>
+  );
+}
+
+/**
+ * Left Dockview header actions slot: intentionally empty on desktop because the permanent 44px Activity Rail
+ * owns sidebar expansion, keeping the Dockview tab bar clean in both expanded and collapsed drawer states.
+ */
+export function DockLeftHeaderActions(_props: IDockviewHeaderActionsProps) {
+  return null;
+}
+
+/** Per-group header actions: split right/down on terminal & file tabs, and dynamic maximize/restore only when split or maximized. */
+export function DockHeaderActions({ containerApi, group, activePanel }: IDockviewHeaderActionsProps) {
+  const { openNewTerminal } = useContext(DockActionsContext);
+  // Reflects whether this group is currently zoomed to fill the dock canvas.
+  const [maximized, setMaximized] = useState(() => group.api.isMaximized());
+  // Reflects total dock groups so Maximize/Restore appears only in multi-pane splits (or when already maximized).
+  const [groupCount, setGroupCount] = useState(() =>
+    Array.isArray(containerApi.groups) ? containerApi.groups.length : 1,
+  );
+  const activeComponent = activePanel?.api?.component;
+  const isGroupChatActive =
+    activePanel?.id === GROUP_CHAT_PANEL_ID || activeComponent === 'groupChat';
+  const isKanbanActive = activePanel?.id === 'kanban' || activeComponent === 'kanban';
+  const isTeamBoardActive =
+    activePanel?.id === TEAM_BOARD_PANEL_ID || activeComponent === 'team-board';
+  const canSplit = !isGroupChatActive && !isKanbanActive && !isTeamBoardActive;
+  const canToggleMaximize = groupCount > 1 || maximized;
+
+  useEffect(() => {
+    const syncGroups = () => {
+      setGroupCount(Array.isArray(containerApi.groups) ? containerApi.groups.length : 1);
+    };
+    const d1 = containerApi.onDidMaximizedGroupChange(() => {
+      setMaximized(group.api.isMaximized());
+    });
+    const d2 = containerApi.onDidAddGroup?.(syncGroups);
+    const d3 = containerApi.onDidRemoveGroup?.(syncGroups);
+    syncGroups();
+    return () => {
+      d1.dispose();
+      d2?.dispose();
+      d3?.dispose();
+    };
+  }, [containerApi, group]);
+
+  if (!canSplit && !canToggleMaximize) {
+    return null;
+  }
+
+  const buttonClass = 'flex h-6 w-6 items-center justify-center rounded text-muted-foreground hover:bg-accent hover:text-foreground';
+
+  return (
+    <div className="flex h-full items-center gap-0.5 px-1.5">
+      {canSplit && (
+        <>
+          <button
+            type="button"
+            className={buttonClass}
+            title="向右分屏"
+            aria-label="向右分屏"
+            onClick={() => openNewTerminal({ groupId: group.id, direction: 'right', isPlainShell: true })}
+          >
+            <Columns2 className="h-3.5 w-3.5" />
+          </button>
+          <button
+            type="button"
+            className={buttonClass}
+            title="向下分屏"
+            aria-label="向下分屏"
+            onClick={() => openNewTerminal({ groupId: group.id, direction: 'below', isPlainShell: true })}
+          >
+            <Rows2 className="h-3.5 w-3.5" />
+          </button>
+        </>
+      )}
+      {canToggleMaximize && (
+        <button
+          type="button"
+          className={buttonClass}
+          title={maximized ? '还原分屏' : '最大化当前分屏'}
+          aria-label={maximized ? '还原分屏' : '最大化当前分屏'}
+          onClick={() => {
+            if (group.api.isMaximized()) group.api.exitMaximized();
+            else group.api.maximize();
+          }}
+        >
+          {maximized ? <Minimize2 className="h-3.5 w-3.5" /> : <Maximize2 className="h-3.5 w-3.5" />}
+        </button>
+      )}
+    </div>
+  );
+}
+
+function resolveOnlineNodeToken(node: WorkbenchNodeInfo): string | null {
+  const combined = [
+    node.displayName,
+    node.name,
+    node.machineName,
+    node.remoteHostname,
+    node.hostname,
+  ]
+    .filter((value): value is string => typeof value === 'string' && value.trim().length > 0)
+    .join(' ');
+
+  if (/mac|mbp|mba|darwin/i.test(combined)) return 'MAC';
+  if (/win|desktop-/i.test(combined)) return 'WIN';
+  if (/linux|ubuntu|debian/i.test(combined)) return 'LINUX';
+
+  const primary = (node.displayName || node.name || '').trim();
+  if (node.isLocal) {
+    if (!primary || primary === '本机') return null;
+    if (/^[A-Za-z0-9_-]{1,10}$/.test(primary)) return primary.toUpperCase();
+    return 'LOCAL';
+  }
+  if (/^[A-Za-z0-9_-]{1,10}$/.test(primary)) return primary.toUpperCase();
+  return 'NODE';
+}
+
+function formatHomeOnlineStatus(nodes: WorkbenchNodeInfo[]): string {
+  if (!Array.isArray(nodes) || nodes.length === 0) {
+    return 'FRIDAY ONLINE';
+  }
+  const onlineNodes = nodes.filter((node) => node.isLocal || node.status === 'online');
+  const tokens: string[] = [];
+  for (const node of onlineNodes) {
+    const token = resolveOnlineNodeToken(node);
+    if (token && !tokens.includes(token)) {
+      tokens.push(token);
+    }
+  }
+  return tokens.length > 0 ? `${tokens.join(' · ')} ONLINE` : 'FRIDAY ONLINE';
+}
+
+const HOME_ENTRY_BUTTON_CLASS =
+  'inline-flex min-w-[92px] items-center justify-center gap-2 rounded-[4px] border border-border/80 bg-card/75 px-4 py-2 text-xs font-medium text-foreground/90 backdrop-blur-[2px] transition-colors hover:border-foreground/35 hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring';
+
+type HomeSpriteLane = {
+  id: string;
+  top: string;
+  direction: 'left' | 'right';
+  duration: string;
+  delay: string;
+  spriteClassName: string;
+  pokemonIds: number[];
+};
+
+const HOME_SPRITE_LANES: HomeSpriteLane[] = [
+  {
+    id: 'lane-1',
+    top: '5%',
+    direction: 'left',
+    duration: '74s',
+    delay: '-12s',
+    spriteClassName: 'h-20 w-20 sm:h-24 sm:w-24',
+    pokemonIds: [25, 133, 1, 94, 151, 39, 149, 448, 37],
+  },
+  {
+    id: 'lane-2',
+    top: '28%',
+    direction: 'right',
+    duration: '88s',
+    delay: '-28s',
+    spriteClassName: 'h-20 w-20',
+    pokemonIds: [4, 7, 143, 54, 197, 384, 493, 131, 282],
+  },
+  {
+    id: 'lane-3',
+    top: '56%',
+    direction: 'left',
+    duration: '68s',
+    delay: '-41s',
+    spriteClassName: 'h-24 w-24',
+    pokemonIds: [6, 9, 483, 484, 132, 249, 302, 258, 722],
+  },
+  {
+    id: 'lane-4',
+    top: '78%',
+    direction: 'right',
+    duration: '92s',
+    delay: '-19s',
+    spriteClassName: 'h-20 w-20 sm:h-24 sm:w-24',
+    pokemonIds: [487, 250, 359, 150, 393, 25, 133, 94, 149],
+  },
+];
+
+const HOME_SPRITE_MASK_STYLE: CSSProperties = {
+  maskImage: 'linear-gradient(90deg, transparent 0%, black 14%, black 86%, transparent 100%)',
+  WebkitMaskImage: 'linear-gradient(90deg, transparent 0%, black 14%, black 86%, transparent 100%)',
+};
+
+const PIXELATED_IMG_STYLE: CSSProperties = {
+  imageRendering: 'pixelated',
+};
+
+/** Default FRIDAY dark-silver pixel-art home canvas shown on fresh boot and when all dock tabs are closed. */
+export function DockWatermark(_props: IWatermarkPanelProps) {
+  const { openKanban, openTeamBoard, openGroupChat } = useContext(DockActionsContext);
+  const { nodes } = useNodes();
+  const statusLabel = formatHomeOnlineStatus(nodes);
+
+  return (
+    <div
+      data-testid="friday-home-watermark"
+      className="relative flex h-full w-full select-none flex-col items-center justify-center overflow-hidden bg-background px-6 py-8 text-center"
+    >
+      <div
+        aria-hidden="true"
+        className="pointer-events-none absolute inset-0 text-foreground/[0.04] dark:text-foreground/[0.055]"
+        style={{
+          backgroundImage: 'radial-gradient(circle, currentColor 1px, transparent 1px)',
+          backgroundSize: '12px 12px',
+        }}
+      />
+
+      <div
+        aria-hidden="true"
+        data-testid="friday-home-sprite-backdrop"
+        className="pointer-events-none absolute inset-0 select-none overflow-hidden opacity-15 saturate-[0.75] dark:opacity-20"
+        style={HOME_SPRITE_MASK_STYLE}
+      >
+        {HOME_SPRITE_LANES.map((lane) => {
+          const trackClass =
+            lane.direction === 'left' ? 'friday-sprite-track-left' : 'friday-sprite-track-right';
+          const trackStyle = {
+            '--friday-drift-duration': lane.duration,
+            animationDelay: lane.delay,
+          } as CSSProperties;
+
+          return (
+            <div
+              key={lane.id}
+              data-testid={`friday-home-sprite-${lane.id}`}
+              className="absolute inset-x-0 flex overflow-hidden"
+              style={{ top: lane.top }}
+            >
+              <div className={`inline-flex w-max items-center ${trackClass}`} style={trackStyle}>
+                {[0, 1].map((dupIndex) => (
+                  <div
+                    key={dupIndex}
+                    className="flex shrink-0 items-center gap-20 pr-20 sm:gap-24 sm:pr-24"
+                  >
+                    {lane.pokemonIds.map((pokemonId, idx) => (
+                      <img
+                        key={`${lane.id}-${dupIndex}-${pokemonId}-${idx}`}
+                        src={`/avatars/pokemon/${pokemonId}.png`}
+                        alt=""
+                        draggable={false}
+                        loading="lazy"
+                        decoding="async"
+                        style={PIXELATED_IMG_STYLE}
+                        className={`${lane.spriteClassName} shrink-0 object-contain`}
+                      />
+                    ))}
+                  </div>
+                ))}
+              </div>
+            </div>
+          );
+        })}
+      </div>
+
+      <div
+        aria-hidden="true"
+        className="pointer-events-none absolute left-1/2 top-1/2 h-[360px] w-[min(700px,94vw)] -translate-x-1/2 -translate-y-1/2"
+        style={{
+          background:
+            'radial-gradient(ellipse at center, hsl(var(--background) / 0.88) 0%, hsl(var(--background) / 0.56) 46%, transparent 76%)',
+        }}
+      />
+
+      <div className="relative z-10 flex flex-col items-center">
+        <div className="flex items-center justify-center gap-4 sm:gap-5">
+          <PixelDinoMark className="h-[52px] w-auto shrink-0 text-[#4c5470] drop-shadow-[0_2px_0_rgba(7,9,14,0.85)] dark:text-[#4c5470]" />
+          <FridayPokemonLogo className="h-auto w-[min(360px,68vw)] select-none drop-shadow-[0_4px_14px_rgba(7,9,14,0.32)]" />
+        </div>
+
+        <div
+          data-testid="friday-home-status"
+          className="mt-5 flex items-center justify-center gap-2 text-muted-foreground/80"
+        >
+          <span
+            aria-hidden="true"
+            className="inline-block h-1.5 w-1.5 shrink-0 bg-emerald-500 shadow-[0_0_6px_rgba(16,185,129,0.55)]"
+          />
+          <span className="font-pixel text-[10px] uppercase leading-none tracking-[0.14em]">
+            {statusLabel}
+          </span>
+        </div>
+
+        <div className="mt-7 flex flex-wrap items-center justify-center gap-2.5">
+          <button
+            type="button"
+            data-testid="home-entry-chat"
+            className={HOME_ENTRY_BUTTON_CLASS}
+            onClick={openGroupChat}
+          >
+            <PixelChatIcon className="h-3.5 w-3.5 shrink-0 opacity-85" />
+            <span>聊天</span>
+          </button>
+          <button
+            type="button"
+            data-testid="home-entry-team"
+            className={HOME_ENTRY_BUTTON_CLASS}
+            onClick={() => openTeamBoard?.()}
+          >
+            <PixelUsersIcon className="h-3.5 w-3.5 shrink-0 opacity-85" />
+            <span>团队</span>
+          </button>
+          <button
+            type="button"
+            data-testid="home-entry-projects"
+            className={HOME_ENTRY_BUTTON_CLASS}
+            onClick={openKanban}
+          >
+            <PixelKanbanIcon className="h-3.5 w-3.5 shrink-0 opacity-85" />
+            <span>项目</span>
+          </button>
+        </div>
+
+        <div
+          data-testid="friday-home-shortcuts"
+          className="mt-6 flex items-center justify-center gap-2 text-[11px] text-muted-foreground/55"
+        >
+          <span>
+            <kbd className="font-mono text-[10px] text-muted-foreground/75">Ctrl + `</kbd> 新建终端
+          </span>
+          <span aria-hidden="true">·</span>
+          <span>
+            <kbd className="font-mono text-[10px] text-muted-foreground/75">⌘K</kbd> 快速跳转
+          </span>
+        </div>
+      </div>
+    </div>
+  );
+}

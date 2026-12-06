@@ -1,0 +1,1339 @@
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import type { ReactNode } from 'react';
+
+import {
+  buildAgentAvatarIndex,
+  EMPTY_AGENT_AVATAR_INDEX,
+  hydrateChannelWithAgentAvatarIndex,
+  hydrateMembersWithAgentAvatarIndex,
+  type AgentAvatarIndex,
+  type AgentAvatarSourceRecord,
+} from '@/modules/group-chat/agentAvatarIndex';
+import { unhideChannel } from '@/modules/group-chat/hiddenChannelsStore';
+import { isProjectGroupChannel } from '@/modules/group-chat/channelDisplay';
+import { useAuth } from '@/modules/auth';
+import { api, authenticatedFetch, readApiJson } from '@/shared/api';
+import { expireAuthSession, isAuthTokenExpired } from '@/shared/authToken';
+import { useBusySessionIdSetOptional } from '@/shared/context/SessionProtectionContext';
+import type {
+  GroupChannelSummary,
+  GroupChannelsPayload,
+  GroupCreateDmPayload,
+  GroupMarkReadPayload,
+  GroupMemberNodeStatus,
+  GroupMemberRecord,
+  GroupMembersPayload,
+  GroupMessage,
+  GroupMessagesPayload,
+  GroupNotification,
+  GroupPostMessagePayload,
+  GroupUnassignedTaskRecord,
+} from '@/shared/types';
+import { IS_PLATFORM } from '@/shared/utils';
+
+export const GROUP_MAIN_CHANNEL_ID = 'group' as const;
+
+const MAX_ACTIVE_TOASTS = 4;
+const TOAST_AUTO_DISMISS_MS = 8_000;
+const PAGE_SIZE = 20;
+const MAX_CACHED_MESSAGES_ON_SWITCH = PAGE_SIZE;
+const BUSY_CHANGE_MEMBER_REFRESH_DEBOUNCE_MS = 300;
+const WS_MESSAGE_MEMBER_REFRESH_DELAY_MS = 400;
+const OPEN_CHAT_MEMBER_POLL_INTERVAL_MS = 4_000;
+const EMPTY_MESSAGES: GroupMessage[] = [];
+
+type GroupSocketStatus = 'connecting' | 'connected' | 'disconnected';
+
+type GroupWsIncomingFrame =
+  | { type: 'group_chat.connected'; latestId?: number; unreadCount?: number; totalUnreadCount?: number }
+  | {
+      type: 'group_chat.message';
+      channelId?: string;
+      channel?: GroupChannelSummary;
+      message?: GroupMessage;
+      unreadCount?: number;
+      channelUnreadCount?: number;
+      totalUnreadCount?: number;
+    }
+  | {
+      type: 'group_chat.unread';
+      channelId?: string;
+      readerId?: string;
+      lastMessageId?: number;
+      unreadCount?: number;
+      channelUnreadCount?: number;
+      totalUnreadCount?: number;
+    }
+  | {
+      type: 'group_chat.channel';
+      channel?: GroupChannelSummary;
+      totalUnreadCount?: number;
+    }
+  | {
+      type: 'group_chat.notification';
+      channelId?: string;
+      notification?: GroupNotification;
+    };
+
+export type StartDmTarget = {
+  toTaskId?: string;
+  toNodeId?: string;
+  toSessionId?: string;
+  toMemberId?: string;
+};
+
+export type PendingChatImage = {
+  id: string;
+  name: string;
+  previewUrl: string;
+  status: 'uploading' | 'ready' | 'error';
+  uploadedPath?: string;
+  errorMessage?: string;
+};
+
+export type ChannelComposerDraft = {
+  text: string;
+  pendingImages: PendingChatImage[];
+};
+
+export const EMPTY_CHANNEL_DRAFT: ChannelComposerDraft = {
+  text: '',
+  pendingImages: [],
+};
+
+export type GroupChatContextValue = {
+  isOpen: boolean;
+  channels: GroupChannelSummary[];
+  activeChannelId: string;
+  activeChannel: GroupChannelSummary;
+  messagesByChannel: Record<string, GroupMessage[]>;
+  draftsByChannel: Record<string, ChannelComposerDraft>;
+  messages: GroupMessage[];
+  hasMore: boolean;
+  isLoading: boolean;
+  isLoadingChannels: boolean;
+  isLoadingMembers: boolean;
+  isLoadingOlder: boolean;
+  isSending: boolean;
+  error: string | null;
+  unreadCount: number;
+  totalUnreadCount: number;
+  connectionStatus: GroupSocketStatus;
+  notifications: GroupNotification[];
+  members: GroupMemberRecord[];
+  unassignedTasks: GroupUnassignedTaskRecord[];
+  memberNodes: GroupMemberNodeStatus[];
+  /** Node-scoped authoritative Pokémon avatar lookup built from `/api/agents?scope=all` (covers remote nodes). */
+  agentAvatarIndex: AgentAvatarIndex;
+  selectChannel: (channelId: string) => void;
+  setChannelDraftText: (channelId: string, updater: string | ((prev: string) => string)) => void;
+  setChannelDraftImages: (
+    channelId: string,
+    updater: PendingChatImage[] | ((prev: PendingChatImage[]) => PendingChatImage[]),
+  ) => void;
+  clearChannelDraft: (channelId: string, options?: { revokeObjectUrls?: boolean }) => void;
+  startDmChannel: (target: StartDmTarget) => Promise<GroupChannelSummary | null>;
+  openGroupChat: (channelId?: string) => void;
+  openSidebar: (channelId?: string) => void;
+  closeSidebar: () => void;
+  toggleSidebar: () => void;
+  setPanelActive: (active: boolean) => void;
+  registerOpenGroupChatPanel: (handler: () => void) => () => void;
+  refreshChannels: () => Promise<void>;
+  refreshMembers: () => Promise<void>;
+  refreshMessages: (channelId?: string) => Promise<void>;
+  loadOlderMessages: (channelId?: string) => Promise<void>;
+  sendMessage: (
+    content: string,
+    mentions?: string[],
+    channelId?: string,
+    artifacts?: string[],
+  ) => Promise<GroupMessage | null>;
+  markRead: (lastMessageId?: number, channelId?: string) => Promise<void>;
+  dismissNotification: (id: string) => void;
+};
+
+const GroupChatContext = createContext<GroupChatContextValue | null>(null);
+
+function createDefaultGroupChannel(): GroupChannelSummary {
+  const now = new Date().toISOString();
+  return {
+    id: GROUP_MAIN_CHANNEL_ID,
+    kind: 'group',
+    title: '工作群',
+    participants: [],
+    createdAt: now,
+    updatedAt: now,
+    lastMessageId: null,
+    lastMessagePreview: null,
+    lastMessageAt: null,
+    lastSenderName: null,
+    unreadCount: 0,
+  };
+}
+
+function sortChannels(list: GroupChannelSummary[]): GroupChannelSummary[] {
+  const byId = new Map<string, GroupChannelSummary>();
+  for (const item of list) {
+    byId.set(item.id, item);
+  }
+  if (!byId.has(GROUP_MAIN_CHANNEL_ID)) {
+    byId.set(GROUP_MAIN_CHANNEL_ID, createDefaultGroupChannel());
+  }
+  return Array.from(byId.values()).sort((a, b) => {
+    if (a.id === GROUP_MAIN_CHANNEL_ID) return -1;
+    if (b.id === GROUP_MAIN_CHANNEL_ID) return 1;
+    if (a.kind !== b.kind) return a.kind === 'group' ? -1 : 1;
+    const aTime = Date.parse(a.lastMessageAt || a.updatedAt || a.createdAt) || 0;
+    const bTime = Date.parse(b.lastMessageAt || b.updatedAt || b.createdAt) || 0;
+    if (aTime !== bTime) return bTime - aTime;
+    return a.title.localeCompare(b.title);
+  });
+}
+
+function upsertChannel(list: GroupChannelSummary[], incoming: GroupChannelSummary): GroupChannelSummary[] {
+  const existingIndex = list.findIndex((item) => item.id === incoming.id);
+  if (existingIndex === -1) {
+    return sortChannels([...list, incoming]);
+  }
+  const next = list.map((item, idx) => (idx === existingIndex ? { ...item, ...incoming } : item));
+  return sortChannels(next);
+}
+
+function readDeepLinkParams(): { openGroup: boolean; channelId: string | null } {
+  try {
+    if (typeof window === 'undefined') return { openGroup: false, channelId: null };
+    const params = new URLSearchParams(window.location.search);
+    const rawOpen = params.get('openGroup')?.trim().toLowerCase();
+    const openGroup = rawOpen === '1' || rawOpen === 'true';
+    const rawChannel = params.get('channelId')?.trim() || null;
+    return { openGroup, channelId: rawChannel };
+  } catch {
+    return { openGroup: false, channelId: null };
+  }
+}
+
+function consumeDeepLinkParams(): { openGroup: boolean; channelId: string | null } {
+  const parsed = readDeepLinkParams();
+  if (!parsed.openGroup && !parsed.channelId) return parsed;
+  try {
+    const url = new URL(window.location.href);
+    if (parsed.openGroup) url.searchParams.delete('openGroup');
+    if (parsed.channelId) url.searchParams.delete('channelId');
+    const nextSearch = url.searchParams.toString();
+    const nextUrl = `${url.pathname}${nextSearch ? `?${nextSearch}` : ''}${url.hash}`;
+    window.history.replaceState(window.history.state, '', nextUrl);
+  } catch {
+    // Ignore history restrictions in sandboxed environments.
+  }
+  return parsed;
+}
+
+function buildGroupWebSocketUrl(token: string | null): string | null {
+  if (typeof window === 'undefined') return null;
+  const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+  if (IS_PLATFORM) return `${protocol}//${window.location.host}/ws/group`;
+  if (!token) return null;
+  if (isAuthTokenExpired(token)) {
+    expireAuthSession();
+    return null;
+  }
+  return `${protocol}//${window.location.host}/ws/group?token=${encodeURIComponent(token)}`;
+}
+
+function mergeMessagesOrdered(existing: GroupMessage[], incoming: GroupMessage[]): GroupMessage[] {
+  const byId = new Map<number, GroupMessage>();
+  for (const item of existing) {
+    byId.set(item.id, item);
+  }
+  for (const item of incoming) {
+    byId.set(item.id, item);
+  }
+  return Array.from(byId.values()).sort((a, b) => a.id - b.id);
+}
+
+function readInitialWindowFocus(): boolean {
+  if (typeof document === 'undefined') return true;
+  try {
+    return typeof document.hasFocus === 'function' ? document.hasFocus() : true;
+  } catch {
+    return true;
+  }
+}
+
+function computeBrowserVisibility(isWindowFocused: boolean): 'visible' | 'hidden' {
+  if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+    return 'hidden';
+  }
+  return isWindowFocused ? 'visible' : 'hidden';
+}
+
+/** Mounted by ProjectWorkspaceRoute to own multi-channel IM state, live members, Dockview tab bridge, /ws/group push, and Toasts. */
+export function GroupChatProvider({ children }: { children: ReactNode }) {
+  const { isLoading: isAuthLoading, token, user } = useAuth();
+  const hasAuthenticatedUser = Boolean(user);
+
+  const initialDeepLink = useMemo(() => readDeepLinkParams(), []);
+
+  // Tracks whether the chat Dockview tab is currently open and visible.
+  const [isOpen, setIsOpen] = useState<boolean>(initialDeepLink.openGroup);
+  // Ordered channel list: pinned main group followed by transparent DMs sorted by recency.
+  const [channels, setChannels] = useState<GroupChannelSummary[]>(() => [createDefaultGroupChannel()]);
+  // Authoritative local + remote agent avatar lookup fetched from `/api/agents?scope=all&includeArchived=true`.
+  const [agentAvatarIndex, setAgentAvatarIndex] = useState<AgentAvatarIndex>(EMPTY_AGENT_AVATAR_INDEX);
+  // Currently selected channel ID in the 3-column chat workspace.
+  const [activeChannelId, setActiveChannelId] = useState<string>(
+    () => initialDeepLink.channelId || GROUP_MAIN_CHANNEL_ID,
+  );
+  // Per-channel cached message timelines keyed by channelId.
+  const [messagesByChannel, setMessagesByChannel] = useState<Record<string, GroupMessage[]>>({});
+  // Per-channel isolated composer drafts (text + pending images) preserved across channel and tab switches.
+  const [draftsByChannel, setDraftsByChannel] = useState<Record<string, ChannelComposerDraft>>({});
+  const draftsByChannelRef = useRef<Record<string, ChannelComposerDraft>>({});
+  draftsByChannelRef.current = draftsByChannel;
+
+  const setChannelDraftText = useCallback(
+    (channelId: string, updater: string | ((prev: string) => string)) => {
+      const normalizedId = channelId.trim() || GROUP_MAIN_CHANNEL_ID;
+      setDraftsByChannel((prev) => {
+        const current = prev[normalizedId] ?? EMPTY_CHANNEL_DRAFT;
+        const nextText = typeof updater === 'function' ? updater(current.text) : updater;
+        if (nextText === current.text) return prev;
+        if (nextText === '' && current.pendingImages.length === 0) {
+          if (!(normalizedId in prev)) return prev;
+          const rest = { ...prev };
+          delete rest[normalizedId];
+          return rest;
+        }
+        return {
+          ...prev,
+          [normalizedId]: {
+            ...current,
+            text: nextText,
+          },
+        };
+      });
+    },
+    [],
+  );
+
+  const setChannelDraftImages = useCallback(
+    (
+      channelId: string,
+      updater: PendingChatImage[] | ((prev: PendingChatImage[]) => PendingChatImage[]),
+    ) => {
+      const normalizedId = channelId.trim() || GROUP_MAIN_CHANNEL_ID;
+      setDraftsByChannel((prev) => {
+        const current = prev[normalizedId] ?? EMPTY_CHANNEL_DRAFT;
+        const nextImages = typeof updater === 'function' ? updater(current.pendingImages) : updater;
+        if (nextImages === current.pendingImages) return prev;
+        if (current.text === '' && nextImages.length === 0) {
+          if (!(normalizedId in prev)) return prev;
+          const rest = { ...prev };
+          delete rest[normalizedId];
+          return rest;
+        }
+        return {
+          ...prev,
+          [normalizedId]: {
+            ...current,
+            pendingImages: nextImages,
+          },
+        };
+      });
+    },
+    [],
+  );
+
+  const clearChannelDraft = useCallback(
+    (channelId: string, options?: { revokeObjectUrls?: boolean }) => {
+      const normalizedId = channelId.trim() || GROUP_MAIN_CHANNEL_ID;
+      const shouldRevoke = options?.revokeObjectUrls ?? false;
+      setDraftsByChannel((prev) => {
+        const existing = prev[normalizedId];
+        if (!existing) return prev;
+        if (shouldRevoke && typeof URL.revokeObjectURL === 'function') {
+          for (const item of existing.pendingImages) {
+            if (item.previewUrl) {
+              URL.revokeObjectURL(item.previewUrl);
+            }
+          }
+        }
+        const rest = { ...prev };
+        delete rest[normalizedId];
+        return rest;
+      });
+    },
+    [],
+  );
+
+  // Release all remaining blob: object URLs when the workspace provider unmounts.
+  useEffect(
+    () => () => {
+      if (typeof URL.revokeObjectURL !== 'function') return;
+      for (const draft of Object.values(draftsByChannelRef.current)) {
+        for (const item of draft.pendingImages) {
+          if (item.previewUrl) {
+            URL.revokeObjectURL(item.previewUrl);
+          }
+        }
+      }
+    },
+    [],
+  );
+  // Per-channel pagination flag indicating whether older history exists.
+  const [hasMoreByChannel, setHasMoreByChannel] = useState<Record<string, boolean>>({});
+  // Indicates active-channel message history fetch is in flight.
+  const [isLoading, setIsLoading] = useState<boolean>(false);
+  // Indicates channel list fetch is in flight.
+  const [isLoadingChannels, setIsLoadingChannels] = useState<boolean>(false);
+  // Indicates live members query is in flight.
+  const [isLoadingMembers, setIsLoadingMembers] = useState<boolean>(false);
+  // Indicates an older-page pagination request is currently in flight.
+  const [isLoadingOlder, setIsLoadingOlder] = useState<boolean>(false);
+  // Prevents duplicate sends while a user-authored message POST is in flight.
+  const [isSending, setIsSending] = useState<boolean>(false);
+  // Surfaces transient network or send failures inside the chat panel.
+  const [error, setError] = useState<string | null>(null);
+  // Aggregated unread count across all channels (mirrored as `unreadCount` for badge compatibility).
+  const [totalUnreadCount, setTotalUnreadCount] = useState<number>(0);
+  // Live state of the dedicated /ws/group realtime WebSocket connection.
+  const [connectionStatus, setConnectionStatus] = useState<GroupSocketStatus>('connecting');
+  // Active foreground Toast alerts emitted when the server targets the visible browser.
+  const [notifications, setNotifications] = useState<GroupNotification[]>([]);
+  // Real-time local + remote online/idle session members.
+  const [members, setMembers] = useState<GroupMemberRecord[]>([]);
+  // Live session busy set from SessionProtectionContext for 0ms busy overlay across chat surfaces.
+  const busySessionIds = useBusySessionIdSetOptional();
+  // Active workbench tasks with no started session yet.
+  const [unassignedTasks, setUnassignedTasks] = useState<GroupUnassignedTaskRecord[]>([]);
+  // Per-node reachability status returned by GET /api/group/members.
+  const [memberNodes, setMemberNodes] = useState<GroupMemberNodeStatus[]>([]);
+
+  const wsRef = useRef<WebSocket | null>(null);
+  const reconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const wsMessageMemberRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const prevBusyMembershipKeyRef = useRef<string | null>(null);
+  const toastTimersRef = useRef(new Map<string, ReturnType<typeof setTimeout>>());
+  const messagesByChannelRef = useRef<Record<string, GroupMessage[]>>(messagesByChannel);
+  const activeChannelIdRef = useRef<string>(activeChannelId);
+  const hasMoreByChannelRef = useRef<Record<string, boolean>>(hasMoreByChannel);
+  const isLoadingOlderRef = useRef<boolean>(false);
+  const loadedChannelsRef = useRef<Set<string>>(new Set());
+  const isOpenRef = useRef<boolean>(isOpen);
+  const windowFocusedRef = useRef<boolean>(readInitialWindowFocus());
+  const lastReportedVisibilityRef = useRef<'visible' | 'hidden' | null>(null);
+  const unmountedRef = useRef(false);
+  const openPanelHandlerRef = useRef<(() => void) | null>(null);
+  const pendingAutoOpenRef = useRef<boolean>(initialDeepLink.openGroup);
+
+  useEffect(() => {
+    messagesByChannelRef.current = messagesByChannel;
+  }, [messagesByChannel]);
+
+  useEffect(() => {
+    activeChannelIdRef.current = activeChannelId;
+  }, [activeChannelId]);
+
+  useEffect(() => {
+    hasMoreByChannelRef.current = hasMoreByChannel;
+  }, [hasMoreByChannel]);
+
+  useEffect(() => {
+    isOpenRef.current = isOpen;
+  }, [isOpen]);
+
+  // Honor one-shot ?openGroup=1&channelId=... deep-links and strip query parameters immediately.
+  useEffect(() => {
+    const consumed = consumeDeepLinkParams();
+    if (consumed.channelId) {
+      activeChannelIdRef.current = consumed.channelId;
+    }
+    if (consumed.openGroup) {
+      pendingAutoOpenRef.current = true;
+      isOpenRef.current = true;
+      if (openPanelHandlerRef.current) {
+        pendingAutoOpenRef.current = false;
+        openPanelHandlerRef.current();
+      }
+    }
+  }, []);
+
+  const dismissNotification = useCallback((id: string) => {
+    const timer = toastTimersRef.current.get(id);
+    if (timer) {
+      clearTimeout(timer);
+      toastTimersRef.current.delete(id);
+    }
+    setNotifications((prev) => prev.filter((item) => item.id !== id));
+  }, []);
+
+  const pushNotification = useCallback((notification: GroupNotification) => {
+    setNotifications((prev) => {
+      const filtered = prev.filter((item) => item.id !== notification.id && item.messageId !== notification.messageId);
+      return [...filtered, notification].slice(-MAX_ACTIVE_TOASTS);
+    });
+    const existingTimer = toastTimersRef.current.get(notification.id);
+    if (existingTimer) clearTimeout(existingTimer);
+    const timer = setTimeout(() => {
+      toastTimersRef.current.delete(notification.id);
+      setNotifications((prev) => prev.filter((item) => item.id !== notification.id));
+    }, TOAST_AUTO_DISMISS_MS);
+    toastTimersRef.current.set(notification.id, timer);
+  }, []);
+
+  const refreshAgentAvatars = useCallback(async () => {
+    if (!IS_PLATFORM && (isAuthLoading || !hasAuthenticatedUser)) return;
+    if (typeof authenticatedFetch !== 'function') return;
+    try {
+      const response = await authenticatedFetch('/api/agents?scope=all&includeArchived=true');
+      if (!response || !response.ok) return;
+      const contentType = response.headers?.get?.('content-type') ?? '';
+      if (contentType && !contentType.includes('json')) return;
+      const data = await readApiJson<{ agents?: AgentAvatarSourceRecord[] }>(response);
+      if (Array.isArray(data?.agents)) {
+        setAgentAvatarIndex(buildAgentAvatarIndex(data.agents));
+      }
+    } catch {
+      // Non-fatal: keep last known avatar index when /api/agents is unavailable.
+    }
+  }, [hasAuthenticatedUser, isAuthLoading]);
+
+  const refreshChannels = useCallback(async () => {
+    if (!IS_PLATFORM && (isAuthLoading || !hasAuthenticatedUser)) return;
+    if (typeof api.groupChat.listChannels !== 'function') return;
+    setIsLoadingChannels(true);
+    try {
+      const response = await api.groupChat.listChannels();
+      const data = await readApiJson<GroupChannelsPayload>(response);
+      if (Array.isArray(data.channels)) {
+        setChannels(sortChannels(data.channels));
+      }
+      if (typeof data.totalUnreadCount === 'number') {
+        setTotalUnreadCount(data.totalUnreadCount);
+      }
+    } catch {
+      // Keep existing channel list on transient errors.
+    } finally {
+      setIsLoadingChannels(false);
+    }
+  }, [hasAuthenticatedUser, isAuthLoading]);
+
+  const refreshMembers = useCallback(async () => {
+    if (!IS_PLATFORM && (isAuthLoading || !hasAuthenticatedUser)) return;
+    if (typeof api.groupChat.listMembers !== 'function') return;
+    setIsLoadingMembers(true);
+    try {
+      const response = await api.groupChat.listMembers({ scope: 'all', includeDone: false });
+      const data = await readApiJson<GroupMembersPayload>(response);
+      setMembers(Array.isArray(data.members) ? data.members : []);
+      setUnassignedTasks(Array.isArray(data.unassignedTasks) ? data.unassignedTasks : []);
+      setMemberNodes(Array.isArray(data.nodes) ? data.nodes : []);
+    } catch {
+      // Non-fatal: keep last known members list.
+    } finally {
+      setIsLoadingMembers(false);
+    }
+  }, [hasAuthenticatedUser, isAuthLoading]);
+
+  const refreshMessages = useCallback(
+    async (targetChannelId?: string) => {
+      if (!IS_PLATFORM && (isAuthLoading || !hasAuthenticatedUser)) return;
+      const channelId = targetChannelId?.trim() || activeChannelIdRef.current || GROUP_MAIN_CHANNEL_ID;
+      setIsLoading(true);
+      setError(null);
+      try {
+        const response = await api.groupChat.listMessages({ channelId, limit: PAGE_SIZE });
+        const data = await readApiJson<GroupMessagesPayload>(response);
+        const resolvedChannelId = data.channelId?.trim() || channelId;
+        loadedChannelsRef.current.add(resolvedChannelId);
+        setMessagesByChannel((prev) => ({
+          ...prev,
+          [resolvedChannelId]: mergeMessagesOrdered(prev[resolvedChannelId] ?? EMPTY_MESSAGES, data.messages),
+        }));
+        hasMoreByChannelRef.current = {
+          ...hasMoreByChannelRef.current,
+          [resolvedChannelId]: Boolean(data.hasMore),
+        };
+        setHasMoreByChannel((prev) => ({
+          ...prev,
+          [resolvedChannelId]: Boolean(data.hasMore),
+        }));
+        const nextTotal = typeof data.totalUnreadCount === 'number'
+          ? data.totalUnreadCount
+          : Number(data.unreadCount ?? 0);
+        setTotalUnreadCount(nextTotal);
+        if (typeof data.unreadCount === 'number') {
+          setChannels((prev) =>
+            prev.map((ch) => (ch.id === resolvedChannelId ? { ...ch, unreadCount: data.unreadCount } : ch)),
+          );
+        }
+      } catch (err) {
+        setError(err instanceof Error ? err.message : '加载聊天消息失败');
+      } finally {
+        setIsLoading(false);
+      }
+    },
+    [hasAuthenticatedUser, isAuthLoading],
+  );
+
+  const trimOversizedChannelCache = useCallback((channelId: string) => {
+    const cached = messagesByChannelRef.current[channelId];
+    if (!cached || cached.length <= MAX_CACHED_MESSAGES_ON_SWITCH) return;
+    const trimmed = cached.slice(-PAGE_SIZE);
+    messagesByChannelRef.current = {
+      ...messagesByChannelRef.current,
+      [channelId]: trimmed,
+    };
+    setMessagesByChannel((prev) => {
+      const current = prev[channelId];
+      if (!current || current.length <= MAX_CACHED_MESSAGES_ON_SWITCH) return prev;
+      return {
+        ...prev,
+        [channelId]: current.slice(-PAGE_SIZE),
+      };
+    });
+    hasMoreByChannelRef.current = {
+      ...hasMoreByChannelRef.current,
+      [channelId]: true,
+    };
+    setHasMoreByChannel((prev) => ({
+      ...prev,
+      [channelId]: true,
+    }));
+  }, []);
+
+  const selectChannel = useCallback(
+    (channelId: string) => {
+      const prevChannelId = activeChannelIdRef.current;
+      const normalized = channelId.trim() || GROUP_MAIN_CHANNEL_ID;
+      if (normalized !== GROUP_MAIN_CHANNEL_ID) {
+        unhideChannel(normalized);
+      }
+      if (prevChannelId && prevChannelId !== normalized) {
+        trimOversizedChannelCache(prevChannelId);
+      }
+      trimOversizedChannelCache(normalized);
+      activeChannelIdRef.current = normalized;
+      setActiveChannelId(normalized);
+      setError(null);
+      if (!loadedChannelsRef.current.has(normalized)) {
+        void refreshMessages(normalized);
+      }
+      if (normalized.startsWith('project:')) {
+        void refreshChannels();
+      }
+    },
+    [refreshChannels, refreshMessages, trimOversizedChannelCache],
+  );
+
+  const registerOpenGroupChatPanel = useCallback((handler: () => void) => {
+    openPanelHandlerRef.current = handler;
+    if (pendingAutoOpenRef.current) {
+      pendingAutoOpenRef.current = false;
+      handler();
+    }
+    return () => {
+      if (openPanelHandlerRef.current === handler) {
+        openPanelHandlerRef.current = null;
+      }
+    };
+  }, []);
+
+  const setPanelActive = useCallback((active: boolean) => {
+    isOpenRef.current = active;
+    setIsOpen(active);
+  }, []);
+
+  const openGroupChat = useCallback(
+    (channelId?: string) => {
+      if (channelId?.trim()) {
+        selectChannel(channelId);
+      }
+      isOpenRef.current = true;
+      if (openPanelHandlerRef.current) {
+        pendingAutoOpenRef.current = false;
+        openPanelHandlerRef.current();
+        setIsOpen(true);
+        return;
+      }
+      pendingAutoOpenRef.current = true;
+      setIsOpen(true);
+    },
+    [selectChannel],
+  );
+
+  const startDmChannel = useCallback(
+    async (target: StartDmTarget): Promise<GroupChannelSummary | null> => {
+      if (typeof api.groupChat.ensureDmChannel !== 'function') return null;
+      setError(null);
+      try {
+        const response = await api.groupChat.ensureDmChannel(target);
+        const data = await readApiJson<GroupCreateDmPayload>(response);
+        if (!data.channel) return null;
+        unhideChannel(data.channel.id);
+        setChannels((prev) => upsertChannel(prev, data.channel));
+        selectChannel(data.channel.id);
+        openGroupChat(data.channel.id);
+        return data.channel;
+      } catch (err) {
+        setError(err instanceof Error ? err.message : '创建单聊失败');
+        return null;
+      }
+    },
+    [openGroupChat, selectChannel],
+  );
+
+  const closeSidebar = useCallback(() => {
+    pendingAutoOpenRef.current = false;
+    isOpenRef.current = false;
+    setIsOpen(false);
+  }, []);
+
+  const toggleSidebar = useCallback(() => {
+    if (openPanelHandlerRef.current) {
+      pendingAutoOpenRef.current = false;
+      isOpenRef.current = true;
+      openPanelHandlerRef.current();
+      setIsOpen(true);
+      return;
+    }
+    setIsOpen((prev) => {
+      const next = !prev;
+      isOpenRef.current = next;
+      return next;
+    });
+  }, []);
+
+  const loadOlderMessages = useCallback(
+    async (targetChannelId?: string) => {
+      const channelId = targetChannelId?.trim() || activeChannelIdRef.current || GROUP_MAIN_CHANNEL_ID;
+      if (isLoadingOlderRef.current || !(hasMoreByChannelRef.current[channelId] ?? false)) return;
+      const list = messagesByChannelRef.current[channelId] ?? EMPTY_MESSAGES;
+      const oldest = list[0];
+      if (!oldest) return;
+      isLoadingOlderRef.current = true;
+      setIsLoadingOlder(true);
+      setError(null);
+      try {
+        const response = await api.groupChat.listMessages({
+          channelId,
+          beforeId: oldest.id,
+          limit: PAGE_SIZE,
+        });
+        const data = await readApiJson<GroupMessagesPayload>(response);
+        const resolvedChannelId = data.channelId?.trim() || channelId;
+        setMessagesByChannel((prev) => ({
+          ...prev,
+          [resolvedChannelId]: mergeMessagesOrdered(prev[resolvedChannelId] ?? EMPTY_MESSAGES, data.messages),
+        }));
+        hasMoreByChannelRef.current = {
+          ...hasMoreByChannelRef.current,
+          [resolvedChannelId]: Boolean(data.hasMore),
+        };
+        setHasMoreByChannel((prev) => ({
+          ...prev,
+          [resolvedChannelId]: Boolean(data.hasMore),
+        }));
+      } catch (err) {
+        setError(err instanceof Error ? err.message : '加载历史消息失败');
+      } finally {
+        isLoadingOlderRef.current = false;
+        setIsLoadingOlder(false);
+      }
+    },
+    [],
+  );
+
+  const sendMessage = useCallback(
+    async (
+      content: string,
+      mentions?: string[],
+      targetChannelId?: string,
+      artifacts?: string[],
+    ): Promise<GroupMessage | null> => {
+      const trimmed = content.trim();
+      const validArtifacts = Array.isArray(artifacts)
+        ? artifacts.map((item) => item.trim()).filter(Boolean)
+        : [];
+      const finalContent = trimmed || (validArtifacts.length > 0 ? '[图片]' : '');
+      if (!finalContent) return null;
+      const channelId = targetChannelId?.trim() || activeChannelIdRef.current || GROUP_MAIN_CHANNEL_ID;
+      setIsSending(true);
+      setError(null);
+      try {
+        const response = await api.groupChat.sendMessage({
+          channelId,
+          content: finalContent,
+          senderType: 'user',
+          ...(mentions && mentions.length > 0 ? { mentions } : {}),
+          ...(validArtifacts.length > 0 ? { artifacts: validArtifacts } : {}),
+        });
+        const data = await readApiJson<GroupPostMessagePayload>(response);
+        const resolvedChannelId = data.channelId?.trim() || data.message.channelId?.trim() || channelId;
+        loadedChannelsRef.current.add(resolvedChannelId);
+        setMessagesByChannel((prev) => ({
+          ...prev,
+          [resolvedChannelId]: mergeMessagesOrdered(prev[resolvedChannelId] ?? EMPTY_MESSAGES, [data.message]),
+        }));
+        if (data.channel) {
+          setChannels((prev) => upsertChannel(prev, data.channel!));
+        }
+        const nextTotal = typeof data.totalUnreadCount === 'number'
+          ? data.totalUnreadCount
+          : Number(data.unreadCount ?? 0);
+        setTotalUnreadCount(nextTotal);
+        return data.message;
+      } catch (err) {
+        setError(err instanceof Error ? err.message : '发送消息失败');
+        return null;
+      } finally {
+        setIsSending(false);
+      }
+    },
+    [],
+  );
+
+  const markRead = useCallback(async (lastMessageId?: number, targetChannelId?: string) => {
+    const channelId = targetChannelId?.trim() || activeChannelIdRef.current || GROUP_MAIN_CHANNEL_ID;
+    const channelMessages = messagesByChannelRef.current[channelId] ?? EMPTY_MESSAGES;
+    const resolvedId = lastMessageId ?? channelMessages[channelMessages.length - 1]?.id;
+    try {
+      const response = await api.groupChat.markRead({
+        channelId,
+        ...(resolvedId !== undefined ? { lastMessageId: resolvedId } : {}),
+      });
+      const data = await readApiJson<GroupMarkReadPayload>(response);
+      const resolvedChannelId = data.channelId?.trim() || channelId;
+      setChannels((prev) =>
+        prev.map((ch) => (ch.id === resolvedChannelId ? { ...ch, unreadCount: Number(data.unreadCount ?? 0) } : ch)),
+      );
+      const nextTotal = typeof data.totalUnreadCount === 'number'
+        ? data.totalUnreadCount
+        : Number(data.unreadCount ?? 0);
+      setTotalUnreadCount(nextTotal);
+    } catch {
+      // Non-fatal: unread count will resync on next fetch or WS frame.
+    }
+  }, []);
+
+  const reportVisibility = useCallback((socket: WebSocket | null, force = false) => {
+    if (!socket || socket.readyState !== WebSocket.OPEN) return;
+    const visibility = computeBrowserVisibility(windowFocusedRef.current);
+    if (!force && lastReportedVisibilityRef.current === visibility) return;
+    try {
+      socket.send(
+        JSON.stringify({
+          type: 'visibility',
+          visibility,
+        }),
+      );
+      lastReportedVisibilityRef.current = visibility;
+    } catch {
+      // Ignore closed socket races.
+    }
+  }, []);
+
+  // Initial bootstrap: load channels, active channel messages, and live members.
+  useEffect(() => {
+    if (!IS_PLATFORM && (isAuthLoading || !hasAuthenticatedUser)) return;
+    let cancelled = false;
+
+    const initialChannelId = activeChannelIdRef.current || GROUP_MAIN_CHANNEL_ID;
+    void api.groupChat
+      .listMessages({ channelId: initialChannelId, limit: PAGE_SIZE })
+      .then((response) => readApiJson<GroupMessagesPayload>(response))
+      .then((data) => {
+        if (cancelled) return;
+        const resolvedChannelId = data.channelId?.trim() || initialChannelId;
+        loadedChannelsRef.current.add(resolvedChannelId);
+        setMessagesByChannel((prev) => ({
+          ...prev,
+          [resolvedChannelId]: mergeMessagesOrdered(prev[resolvedChannelId] ?? EMPTY_MESSAGES, data.messages),
+        }));
+        hasMoreByChannelRef.current = {
+          ...hasMoreByChannelRef.current,
+          [resolvedChannelId]: Boolean(data.hasMore),
+        };
+        setHasMoreByChannel((prev) => ({
+          ...prev,
+          [resolvedChannelId]: Boolean(data.hasMore),
+        }));
+        const nextTotal = typeof data.totalUnreadCount === 'number'
+          ? data.totalUnreadCount
+          : Number(data.unreadCount ?? 0);
+        setTotalUnreadCount(nextTotal);
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setError(err instanceof Error ? err.message : '加载聊天消息失败');
+      });
+
+    void refreshChannels();
+    void refreshMembers();
+    void refreshAgentAvatars();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [hasAuthenticatedUser, isAuthLoading, refreshAgentAvatars, refreshChannels, refreshMembers]);
+
+  // Refresh live members & channels whenever the chat tab becomes visible, plus 4s visible fallback poll.
+  useEffect(() => {
+    if (!isOpen) return undefined;
+    if (!IS_PLATFORM && (isAuthLoading || !hasAuthenticatedUser)) return undefined;
+    void refreshChannels();
+    void refreshMembers();
+    void refreshAgentAvatars();
+
+    const intervalId = setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void refreshMembers();
+      }
+    }, OPEN_CHAT_MEMBER_POLL_INTERVAL_MS);
+
+    return () => {
+      clearInterval(intervalId);
+    };
+  }, [hasAuthenticatedUser, isAuthLoading, isOpen, refreshAgentAvatars, refreshChannels, refreshMembers]);
+
+  // Refresh channels, members & authoritative agent avatars when team/project membership or avatars mutate locally.
+  useEffect(() => {
+    if (typeof window === 'undefined') return undefined;
+    if (!IS_PLATFORM && (isAuthLoading || !hasAuthenticatedUser)) return undefined;
+    const handleMembershipChanged = () => {
+      void refreshAgentAvatars();
+      void refreshChannels();
+      void refreshMembers();
+    };
+    window.addEventListener('friday:agents-changed', handleMembershipChanged);
+    window.addEventListener('workbench:agents-changed', handleMembershipChanged);
+    window.addEventListener('friday:project-members-changed', handleMembershipChanged);
+    return () => {
+      window.removeEventListener('friday:agents-changed', handleMembershipChanged);
+      window.removeEventListener('workbench:agents-changed', handleMembershipChanged);
+      window.removeEventListener('friday:project-members-changed', handleMembershipChanged);
+    };
+  }, [hasAuthenticatedUser, isAuthLoading, refreshAgentAvatars, refreshChannels, refreshMembers]);
+
+  // Debounced member refresh when busySessionIds changes (e.g. a session finishes running -> returns to idle).
+  const busyMembershipKey = useMemo(
+    () => [...busySessionIds].sort().join('\u0000'),
+    [busySessionIds],
+  );
+  useEffect(() => {
+    if (prevBusyMembershipKeyRef.current === null) {
+      prevBusyMembershipKeyRef.current = busyMembershipKey;
+      return undefined;
+    }
+    if (prevBusyMembershipKeyRef.current === busyMembershipKey) {
+      return undefined;
+    }
+    prevBusyMembershipKeyRef.current = busyMembershipKey;
+    if (!IS_PLATFORM && (isAuthLoading || !hasAuthenticatedUser)) return undefined;
+
+    const timer = setTimeout(() => {
+      if (!unmountedRef.current) {
+        void refreshMembers();
+      }
+    }, BUSY_CHANGE_MEMBER_REFRESH_DEBOUNCE_MS);
+    return () => {
+      clearTimeout(timer);
+    };
+  }, [busyMembershipKey, hasAuthenticatedUser, isAuthLoading, refreshMembers]);
+
+  // Dedicated /ws/group real-time stream & browser visibility/focus synchronization.
+  useEffect(() => {
+    unmountedRef.current = false;
+    const activeToastTimers = toastTimersRef.current;
+    if (!IS_PLATFORM && (isAuthLoading || !hasAuthenticatedUser)) {
+      return undefined;
+    }
+
+    const connect = () => {
+      if (unmountedRef.current) return;
+      const wsUrl = buildGroupWebSocketUrl(token);
+      if (!wsUrl) return;
+
+      const socket = new WebSocket(wsUrl);
+      wsRef.current = socket;
+
+      socket.onopen = () => {
+        setConnectionStatus('connected');
+        lastReportedVisibilityRef.current = null;
+        reportVisibility(socket, true);
+      };
+
+      socket.onmessage = (event) => {
+        try {
+          const frame = JSON.parse(String(event.data)) as GroupWsIncomingFrame;
+          if (!frame || typeof frame !== 'object') return;
+
+          if (frame.type === 'group_chat.connected') {
+            const nextTotal = typeof frame.totalUnreadCount === 'number'
+              ? frame.totalUnreadCount
+              : frame.unreadCount;
+            if (typeof nextTotal === 'number') {
+              setTotalUnreadCount(nextTotal);
+            }
+            if (wsMessageMemberRefreshTimerRef.current) {
+              clearTimeout(wsMessageMemberRefreshTimerRef.current);
+            }
+            wsMessageMemberRefreshTimerRef.current = setTimeout(() => {
+              wsMessageMemberRefreshTimerRef.current = null;
+              if (!unmountedRef.current) {
+                void refreshMembers();
+              }
+            }, WS_MESSAGE_MEMBER_REFRESH_DELAY_MS);
+            return;
+          }
+
+          if (frame.type === 'group_chat.channel') {
+            if (frame.channel) {
+              setChannels((prev) => upsertChannel(prev, frame.channel!));
+            } else {
+              void refreshChannels();
+            }
+            void refreshAgentAvatars();
+            if (typeof frame.totalUnreadCount === 'number') {
+              setTotalUnreadCount(frame.totalUnreadCount);
+            }
+            return;
+          }
+
+          const rawFrameType = (frame as { type?: string }).type;
+          if (rawFrameType === 'group_chat.channel_updated' || rawFrameType === 'group_chat.channels') {
+            const extraChannel = (frame as { channel?: GroupChannelSummary }).channel;
+            if (extraChannel) {
+              setChannels((prev) => upsertChannel(prev, extraChannel));
+            } else {
+              void refreshChannels();
+            }
+            return;
+          }
+
+          if (frame.type === 'group_chat.message' && frame.message) {
+            const incomingMsg = frame.message;
+            const targetChannelId = frame.channelId?.trim() || incomingMsg.channelId?.trim() || GROUP_MAIN_CHANNEL_ID;
+            setMessagesByChannel((prev) => ({
+              ...prev,
+              [targetChannelId]: mergeMessagesOrdered(prev[targetChannelId] ?? EMPTY_MESSAGES, [incomingMsg]),
+            }));
+            const shouldRefreshProjectChannels =
+              !frame.channel
+              && (isProjectGroupChannel({ id: targetChannelId }) || incomingMsg.senderType === 'system');
+            if (frame.channel) {
+              const updatedChannel: GroupChannelSummary = {
+                ...frame.channel,
+                ...(typeof frame.channelUnreadCount === 'number'
+                  ? { unreadCount: frame.channelUnreadCount }
+                  : {}),
+              };
+              setChannels((prev) => upsertChannel(prev, updatedChannel));
+            } else {
+              // Lightweight local preview update if server frame omitted channel summary.
+              setChannels((prev) =>
+                sortChannels(
+                  prev.map((ch) =>
+                    ch.id === targetChannelId
+                      ? {
+                          ...ch,
+                          lastMessageId: incomingMsg.id,
+                          lastMessageAt: incomingMsg.createdAt,
+                          lastSenderName: incomingMsg.senderName,
+                          lastMessagePreview: (incomingMsg.conclusion || incomingMsg.content).slice(0, 120),
+                          ...(typeof frame.channelUnreadCount === 'number'
+                            ? { unreadCount: frame.channelUnreadCount }
+                            : {}),
+                        }
+                      : ch,
+                  ),
+                ),
+              );
+            }
+            const nextTotal = typeof frame.totalUnreadCount === 'number'
+              ? frame.totalUnreadCount
+              : frame.unreadCount;
+            if (typeof nextTotal === 'number') {
+              setTotalUnreadCount(nextTotal);
+            }
+            if (wsMessageMemberRefreshTimerRef.current) {
+              clearTimeout(wsMessageMemberRefreshTimerRef.current);
+            }
+            wsMessageMemberRefreshTimerRef.current = setTimeout(() => {
+              wsMessageMemberRefreshTimerRef.current = null;
+              if (!unmountedRef.current) {
+                void refreshMembers();
+                if (shouldRefreshProjectChannels) {
+                  void refreshChannels();
+                }
+              }
+            }, WS_MESSAGE_MEMBER_REFRESH_DELAY_MS);
+            return;
+          }
+
+          if (frame.type === 'group_chat.unread') {
+            const targetChannelId = frame.channelId?.trim();
+            const nextChannelUnread = typeof frame.channelUnreadCount === 'number'
+              ? frame.channelUnreadCount
+              : frame.unreadCount;
+            if (targetChannelId && typeof nextChannelUnread === 'number') {
+              setChannels((prev) =>
+                prev.map((ch) => (ch.id === targetChannelId ? { ...ch, unreadCount: nextChannelUnread } : ch)),
+              );
+            }
+            const nextTotal = typeof frame.totalUnreadCount === 'number'
+              ? frame.totalUnreadCount
+              : frame.unreadCount;
+            if (typeof nextTotal === 'number') {
+              setTotalUnreadCount(nextTotal);
+            }
+            if (wsMessageMemberRefreshTimerRef.current) {
+              clearTimeout(wsMessageMemberRefreshTimerRef.current);
+            }
+            wsMessageMemberRefreshTimerRef.current = setTimeout(() => {
+              wsMessageMemberRefreshTimerRef.current = null;
+              if (!unmountedRef.current) {
+                void refreshMembers();
+              }
+            }, WS_MESSAGE_MEMBER_REFRESH_DELAY_MS);
+            return;
+          }
+
+          if (frame.type === 'group_chat.notification' && frame.notification) {
+            const notifChannelId = frame.channelId?.trim()
+              || frame.notification.channelId?.trim()
+              || GROUP_MAIN_CHANNEL_ID;
+            // Suppress redundant in-page Toast only when the user is viewing this exact channel in a focused browser.
+            const viewingThisChannel = isOpenRef.current
+              && computeBrowserVisibility(windowFocusedRef.current) === 'visible'
+              && activeChannelIdRef.current === notifChannelId;
+            if (!viewingThisChannel) {
+              pushNotification({
+                ...frame.notification,
+                channelId: notifChannelId,
+              });
+            }
+          }
+        } catch {
+          // Ignore malformed WS payloads.
+        }
+      };
+
+      socket.onclose = () => {
+        if (wsRef.current !== socket) return;
+        wsRef.current = null;
+        lastReportedVisibilityRef.current = null;
+        setConnectionStatus('disconnected');
+        if (!unmountedRef.current) {
+          reconnectTimerRef.current = setTimeout(connect, 3_000);
+        }
+      };
+
+      socket.onerror = () => {
+        // Reconnect is driven by onclose.
+      };
+    };
+
+    const handleVisibilityChange = () => {
+      reportVisibility(wsRef.current);
+    };
+
+    const handleWindowFocus = () => {
+      windowFocusedRef.current = true;
+      reportVisibility(wsRef.current);
+    };
+
+    const handleWindowBlur = () => {
+      windowFocusedRef.current = false;
+      reportVisibility(wsRef.current);
+    };
+
+    const handlePageHide = () => {
+      windowFocusedRef.current = false;
+      reportVisibility(wsRef.current);
+    };
+
+    const handlePageShow = () => {
+      windowFocusedRef.current = readInitialWindowFocus();
+      reportVisibility(wsRef.current);
+    };
+
+    connect();
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    window.addEventListener('focus', handleWindowFocus);
+    window.addEventListener('blur', handleWindowBlur);
+    window.addEventListener('pagehide', handlePageHide);
+    window.addEventListener('pageshow', handlePageShow);
+
+    return () => {
+      unmountedRef.current = true;
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      window.removeEventListener('focus', handleWindowFocus);
+      window.removeEventListener('blur', handleWindowBlur);
+      window.removeEventListener('pagehide', handlePageHide);
+      window.removeEventListener('pageshow', handlePageShow);
+      lastReportedVisibilityRef.current = null;
+      if (reconnectTimerRef.current) {
+        clearTimeout(reconnectTimerRef.current);
+        reconnectTimerRef.current = null;
+      }
+      if (wsMessageMemberRefreshTimerRef.current) {
+        clearTimeout(wsMessageMemberRefreshTimerRef.current);
+        wsMessageMemberRefreshTimerRef.current = null;
+      }
+      const active = wsRef.current;
+      if (active) {
+        active.onopen = null;
+        active.onmessage = null;
+        active.onclose = null;
+        active.onerror = null;
+        active.close();
+        wsRef.current = null;
+      }
+      for (const timer of activeToastTimers.values()) {
+        clearTimeout(timer);
+      }
+      activeToastTimers.clear();
+      setConnectionStatus('connecting');
+    };
+  }, [hasAuthenticatedUser, isAuthLoading, pushNotification, refreshChannels, refreshMembers, reportVisibility, token]);
+
+  const liveMembers = useMemo<GroupMemberRecord[]>(() => {
+    const avatarHydrated = hydrateMembersWithAgentAvatarIndex(members, agentAvatarIndex);
+    if (busySessionIds.size === 0 || avatarHydrated.length === 0) return avatarHydrated;
+    let changed = false;
+    const next = avatarHydrated.map((member) => {
+      if (member.sessionId && busySessionIds.has(member.sessionId)) {
+        if (member.alive && member.busy && member.state === 'running') {
+          return member;
+        }
+        changed = true;
+        return { ...member, alive: true, busy: true, state: 'running' as const };
+      }
+      return member;
+    });
+    return changed ? next : avatarHydrated;
+  }, [agentAvatarIndex, busySessionIds, members]);
+
+  const resolvedChannels = useMemo<GroupChannelSummary[]>(() => {
+    if (agentAvatarIndex.byAgentId.size === 0 && agentAvatarIndex.bySessionId.size === 0) {
+      return channels;
+    }
+    let changed = false;
+    const next = channels.map((ch) => {
+      const hydrated = hydrateChannelWithAgentAvatarIndex(ch, agentAvatarIndex);
+      if (hydrated !== ch) changed = true;
+      return hydrated;
+    });
+    return changed ? next : channels;
+  }, [agentAvatarIndex, channels]);
+
+  const activeChannel = useMemo(
+    () => resolvedChannels.find((item) => item.id === activeChannelId) ?? resolvedChannels[0] ?? createDefaultGroupChannel(),
+    [activeChannelId, resolvedChannels],
+  );
+  const messages = messagesByChannel[activeChannelId] ?? EMPTY_MESSAGES;
+  const hasMore = hasMoreByChannel[activeChannelId] ?? false;
+
+  const value = useMemo<GroupChatContextValue>(
+    () => ({
+      isOpen,
+      channels: resolvedChannels,
+      activeChannelId,
+      activeChannel,
+      messagesByChannel,
+      draftsByChannel,
+      messages,
+      hasMore,
+      isLoading,
+      isLoadingChannels,
+      isLoadingMembers,
+      isLoadingOlder,
+      isSending,
+      error,
+      unreadCount: totalUnreadCount,
+      totalUnreadCount,
+      connectionStatus,
+      notifications,
+      members: liveMembers,
+      unassignedTasks,
+      memberNodes,
+      agentAvatarIndex,
+      selectChannel,
+      setChannelDraftText,
+      setChannelDraftImages,
+      clearChannelDraft,
+      startDmChannel,
+      openGroupChat,
+      openSidebar: openGroupChat,
+      closeSidebar,
+      toggleSidebar,
+      setPanelActive,
+      registerOpenGroupChatPanel,
+      refreshChannels,
+      refreshMembers,
+      refreshMessages,
+      loadOlderMessages,
+      sendMessage,
+      markRead,
+      dismissNotification,
+    }),
+    [
+      activeChannel,
+      activeChannelId,
+      agentAvatarIndex,
+      clearChannelDraft,
+      closeSidebar,
+      connectionStatus,
+      dismissNotification,
+      draftsByChannel,
+      error,
+      hasMore,
+      isLoading,
+      isLoadingChannels,
+      isLoadingMembers,
+      isLoadingOlder,
+      isOpen,
+      isSending,
+      liveMembers,
+      loadOlderMessages,
+      markRead,
+      memberNodes,
+      messages,
+      messagesByChannel,
+      notifications,
+      openGroupChat,
+      refreshChannels,
+      refreshMembers,
+      refreshMessages,
+      registerOpenGroupChatPanel,
+      resolvedChannels,
+      selectChannel,
+      sendMessage,
+      setChannelDraftImages,
+      setChannelDraftText,
+      setPanelActive,
+      startDmChannel,
+      toggleSidebar,
+      totalUnreadCount,
+      unassignedTasks,
+    ],
+  );
+
+  return <GroupChatContext.Provider value={value}>{children}</GroupChatContext.Provider>;
+}
+
+/** Used by GroupChatPanel, GroupChatToastContainer and tests that always mount inside GroupChatProvider. */
+export function useGroupChat(): GroupChatContextValue {
+  const context = useContext(GroupChatContext);
+  if (!context) {
+    throw new Error('useGroupChat must be used within a GroupChatProvider');
+  }
+  return context;
+}
+
+/** Used by WorkspaceDockPanels / WorkspaceMain so isolated unit tests without GroupChatProvider still render cleanly. */
+export function useGroupChatOptional(): GroupChatContextValue | null {
+  return useContext(GroupChatContext);
+}

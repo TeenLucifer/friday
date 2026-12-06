@@ -1,0 +1,883 @@
+import { memo, useMemo, useState } from 'react';
+import {
+  Archive,
+  ArchiveRestore,
+  FileCode2,
+  FolderKanban,
+  MessageCircle,
+  Terminal,
+} from 'lucide-react';
+
+import AgentCreateModal from '@/modules/agents/AgentCreateModal';
+import AgentDetailDrawer from '@/modules/agents/AgentDetailDrawer';
+import AgentEditModal from '@/modules/agents/AgentEditModal';
+import { useAgentsOptional } from '@/modules/agents/AgentsContext';
+import AgentTemplatesModal from '@/modules/agents/AgentTemplatesModal';
+import {
+  AGENT_ROLE_PRESETS,
+  resolveAgentLiveStatus,
+  resolveAgentPokemonSpec,
+  toAgentProvider,
+  type AgentRecord,
+} from '@/modules/agents/types';
+import { PokemonAvatar, useGroupChatOptional } from '@/modules/group-chat';
+import { useNodes } from '@/modules/nodes';
+import { useTasks } from '@/modules/tasks';
+import { useBusySessionIdSetOptional } from '@/shared/context/SessionProtectionContext';
+import { isRemoteNodeId, LOCAL_NODE_ID, normalizeNodeId } from '@/shared/nodeRouting';
+import {
+  FridaySelect,
+  LLMProviderLogo,
+  PixelDinoMark,
+  PixelPlusIcon,
+  PixelPokeBallIcon,
+  PixelSearchIcon,
+  type FridaySelectOption,
+} from '@/shared/ui';
+
+type StatusFilter = 'all' | 'busy' | 'idle' | 'offline';
+
+const STATUS_FILTER_OPTIONS: readonly FridaySelectOption[] = [
+  { value: 'all', label: '全部状态' },
+  { value: 'busy', label: '干活中' },
+  { value: 'idle', label: '在线' },
+  { value: 'offline', label: '离线' },
+];
+
+const MAX_VISIBLE_PROJECTS = 3;
+
+const CANONICAL_ROLE_ORDER = ['总控', '工程全栈', '算法全栈', '项目验收'] as const;
+const CANONICAL_ROLE_RANK = new Map<string, number>(
+  CANONICAL_ROLE_ORDER.map((role, index) => [role, index]),
+);
+const PRESET_ROLE_ORDER = new Map<string, number>(
+  AGENT_ROLE_PRESETS.map((role, index) => [role, index]),
+);
+
+const PROVIDER_DISPLAY_LABELS: Record<string, string> = {
+  agy: 'AGY',
+  codex: 'Codex',
+  claude: 'Claude',
+  cursor: 'Cursor',
+  opencode: 'OpenCode',
+};
+
+function inferRepoNameFromCwd(cwd: string, availableRepoNames: Set<string>): string | undefined {
+  const normalized = cwd.trim().replace(/\\/g, '/').replace(/\/+$/, '');
+  if (!normalized) return undefined;
+  const leaf = normalized.split('/').pop() || '';
+  if (availableRepoNames.has(leaf)) return leaf;
+  return undefined;
+}
+
+function getAgentKey(agent: Pick<AgentRecord, 'id' | 'nodeId'>): string {
+  return `${normalizeNodeId(agent.nodeId)}:${agent.id}`;
+}
+
+type DepartmentMeta = {
+  nodeId: string;
+  label: string;
+  isRemote: boolean;
+};
+
+type DepartmentBoardSection = DepartmentMeta & {
+  totalActive: number;
+  roleGroups: Array<[string, AgentRecord[]]>;
+};
+
+/** Wide-screen FRIDAY 2.0 Team Board Dockview panel: single-row Linear-style toolbar, department & role sections, and minimalist agent cards. */
+function TeamBoard() {
+  const agentsCtx = useAgentsOptional();
+  const groupChat = useGroupChatOptional();
+  const busySessionIds = useBusySessionIdSetOptional();
+  const { nodes } = useNodes();
+  const { availableRepos, openRepoDrawer, setFocusedTask, workspaceActions } = useTasks();
+
+  const [deptFilter, setDeptFilter] = useState<string>('all');
+  const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
+  const [searchQuery, setSearchQuery] = useState('');
+  const [showArchived, setShowArchived] = useState(false);
+
+  const [createModalOpen, setCreateModalOpen] = useState(false);
+  const [createDefaultRole, setCreateDefaultRole] = useState<string | null>(null);
+  const [createDefaultNodeId, setCreateDefaultNodeId] = useState<string | null>(null);
+  const [editingAgent, setEditingAgent] = useState<AgentRecord | null>(null);
+  const [detailAgentKey, setDetailAgentKey] = useState<string | null>(null);
+
+  const [templatesModalOpen, setTemplatesModalOpen] = useState(false);
+  const [templatesModalTab, setTemplatesModalTab] = useState<'global' | 'roles'>('global');
+  const [templatesModalRole, setTemplatesModalRole] = useState<string | null>(null);
+  const [templatesModalCreatingRole, setTemplatesModalCreatingRole] = useState(false);
+
+  const [restoringAgentKey, setRestoringAgentKey] = useState<string | null>(null);
+
+  const allAgents = useMemo(() => agentsCtx?.agents ?? [], [agentsCtx?.agents]);
+  const roleTemplates = useMemo(() => agentsCtx?.roleTemplates ?? [], [agentsCtx?.roleTemplates]);
+
+  const availableRepoNames = useMemo(
+    () => new Set(availableRepos.map((repo) => repo.name)),
+    [availableRepos],
+  );
+
+  const selectedDetailAgent = useMemo(() => {
+    if (!detailAgentKey) return null;
+    return allAgents.find((agent) => getAgentKey(agent) === detailAgentKey) ?? null;
+  }, [allAgents, detailAgentKey]);
+
+  const allExistingRoles = useMemo(() => {
+    const set = new Set<string>();
+    for (const tpl of roleTemplates) {
+      const trimmed = tpl.roleName.trim();
+      if (trimmed) set.add(trimmed);
+    }
+    for (const agent of allAgents) {
+      const trimmed = agent.role.trim();
+      if (trimmed) set.add(trimmed);
+    }
+    return Array.from(set);
+  }, [allAgents, roleTemplates]);
+
+  const templateSortOrderByRole = useMemo(() => {
+    const map = new Map<string, number>();
+    roleTemplates.forEach((tpl, index) => {
+      const trimmed = tpl.roleName.trim();
+      if (trimmed && !map.has(trimmed)) {
+        map.set(trimmed, Number.isFinite(tpl.sortOrder) ? tpl.sortOrder : index);
+      }
+    });
+    return map;
+  }, [roleTemplates]);
+
+  // Build ordered department list from registered nodes + any nodeIds seen on agents (local first).
+  const departments = useMemo<DepartmentMeta[]>(() => {
+    const byId = new Map<string, DepartmentMeta>();
+    for (const node of nodes) {
+      const nid = normalizeNodeId(node.id);
+      const remote = isRemoteNodeId(nid);
+      byId.set(nid, {
+        nodeId: nid,
+        label: node.displayName?.trim() || (remote ? nid : '本机部门'),
+        isRemote: remote,
+      });
+    }
+    for (const agent of allAgents) {
+      const nid = normalizeNodeId(agent.nodeId);
+      if (byId.has(nid)) continue;
+      const remote = isRemoteNodeId(nid);
+      byId.set(nid, {
+        nodeId: nid,
+        label: agent.nodeName?.trim() || (remote ? nid : '本机部门'),
+        isRemote: remote,
+      });
+    }
+    if (byId.size === 0) {
+      byId.set(LOCAL_NODE_ID, {
+        nodeId: LOCAL_NODE_ID,
+        label: '本机部门',
+        isRemote: false,
+      });
+    }
+    return Array.from(byId.values()).sort((a, b) => {
+      if (a.nodeId === LOCAL_NODE_ID && b.nodeId !== LOCAL_NODE_ID) return -1;
+      if (a.nodeId !== LOCAL_NODE_ID && b.nodeId === LOCAL_NODE_ID) return 1;
+      if (!a.isRemote && b.isRemote) return -1;
+      if (a.isRemote && !b.isRemote) return 1;
+      return a.label.localeCompare(b.label, 'zh-CN');
+    });
+  }, [allAgents, nodes]);
+
+  const archivedCount = useMemo(() => {
+    let count = 0;
+    for (const agent of allAgents) {
+      if (deptFilter !== 'all' && normalizeNodeId(agent.nodeId) !== deptFilter) {
+        continue;
+      }
+      if (agent.status === 'archived') {
+        count += 1;
+      }
+    }
+    return count;
+  }, [allAgents, deptFilter]);
+
+  const normalizedQuery = searchQuery.trim().toLowerCase();
+  const hasAnyFilter = deptFilter !== 'all' || statusFilter !== 'all' || normalizedQuery.length > 0;
+
+  const matchesFilters = (agent: AgentRecord): boolean => {
+    const nid = normalizeNodeId(agent.nodeId);
+    if (deptFilter !== 'all' && nid !== deptFilter) return false;
+
+    if (statusFilter !== 'all') {
+      const st = resolveAgentLiveStatus(agent, busySessionIds);
+      if (st !== statusFilter) return false;
+    }
+
+    if (!normalizedQuery) return true;
+    if (agent.name.toLowerCase().includes(normalizedQuery)) return true;
+    if (agent.role.toLowerCase().includes(normalizedQuery)) return true;
+    if (agent.nodeName?.toLowerCase().includes(normalizedQuery)) return true;
+    const deptLabel = departments.find((d) => d.nodeId === nid)?.label;
+    if (deptLabel?.toLowerCase().includes(normalizedQuery)) return true;
+    if (
+      (agent.projects ?? []).some(
+        (proj) =>
+          proj.projectTitle.toLowerCase().includes(normalizedQuery)
+          || proj.projectId.toLowerCase().includes(normalizedQuery),
+      )
+    ) {
+      return true;
+    }
+    if (
+      (agent.archivedProjects ?? []).some((proj) =>
+        proj.projectTitle.toLowerCase().includes(normalizedQuery),
+      )
+    ) {
+      return true;
+    }
+    return (agent.assignedTasks ?? []).some((task) =>
+      task.title.toLowerCase().includes(normalizedQuery),
+    );
+  };
+
+  const departmentSections = useMemo<DepartmentBoardSection[]>(() => {
+    const compareRoles = (roleA: string, roleB: string): number => {
+      const canonA = CANONICAL_ROLE_RANK.get(roleA);
+      const canonB = CANONICAL_ROLE_RANK.get(roleB);
+      if (canonA !== undefined && canonB !== undefined && canonA !== canonB) {
+        return canonA - canonB;
+      }
+      if (canonA !== undefined && canonB === undefined) return -1;
+      if (canonA === undefined && canonB !== undefined) return 1;
+
+      const tplRankA = templateSortOrderByRole.get(roleA);
+      const tplRankB = templateSortOrderByRole.get(roleB);
+      if (tplRankA !== undefined && tplRankB !== undefined && tplRankA !== tplRankB) {
+        return tplRankA - tplRankB;
+      }
+      if (tplRankA !== undefined && tplRankB === undefined) return -1;
+      if (tplRankA === undefined && tplRankB !== undefined) return 1;
+
+      const presetA = PRESET_ROLE_ORDER.get(roleA) ?? 999;
+      const presetB = PRESET_ROLE_ORDER.get(roleB) ?? 999;
+      if (presetA !== presetB) return presetA - presetB;
+      return roleA.localeCompare(roleB, 'zh-CN');
+    };
+
+    const statusRank = (item: AgentRecord) => {
+      const st = resolveAgentLiveStatus(item, busySessionIds);
+      if (st === 'busy') return 0;
+      if (st === 'idle') return 1;
+      return 2;
+    };
+
+    const targetDepts =
+      deptFilter === 'all'
+        ? departments
+        : departments.filter((dept) => dept.nodeId === deptFilter);
+
+    const sections: DepartmentBoardSection[] = [];
+
+    for (const dept of targetDepts) {
+      const deptAgents = allAgents.filter(
+        (agent) =>
+          agent.status !== 'archived'
+          && normalizeNodeId(agent.nodeId) === dept.nodeId
+          && matchesFilters(agent),
+      );
+
+      if (deptAgents.length === 0) continue;
+
+      const roleMap = new Map<string, AgentRecord[]>();
+      for (const agent of deptAgents) {
+        const roleKey = agent.role.trim() || '其他';
+        const bucket = roleMap.get(roleKey) ?? [];
+        bucket.push(agent);
+        roleMap.set(roleKey, bucket);
+      }
+
+      const roleGroups = Array.from(roleMap.entries()).sort(([roleA], [roleB]) =>
+        compareRoles(roleA, roleB),
+      );
+
+      for (const [, list] of roleGroups) {
+        list.sort((a, b) => {
+          const diff = statusRank(a) - statusRank(b);
+          if (diff !== 0) return diff;
+          return a.name.localeCompare(b.name, 'zh-CN');
+        });
+      }
+
+      sections.push({
+        ...dept,
+        totalActive: deptAgents.length,
+        roleGroups,
+      });
+    }
+
+    return sections;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    allAgents,
+    busySessionIds,
+    departments,
+    deptFilter,
+    normalizedQuery,
+    statusFilter,
+    templateSortOrderByRole,
+  ]);
+
+  const archivedAgents = useMemo(
+    () =>
+      allAgents
+        .filter((agent) => agent.status === 'archived' && matchesFilters(agent))
+        .sort((a, b) => a.name.localeCompare(b.name, 'zh-CN')),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [allAgents, busySessionIds, departments, deptFilter, normalizedQuery, statusFilter],
+  );
+
+  const openCreateModalForRole = (roleName: string | null, nodeId: string | null = null) => {
+    setCreateDefaultRole(roleName);
+    setCreateDefaultNodeId(nodeId ?? (deptFilter !== 'all' ? deptFilter : null));
+    setCreateModalOpen(true);
+  };
+
+  const openTemplatesModal = (
+    tab: 'global' | 'roles',
+    roleName: string | null = null,
+    creatingRole = false,
+  ) => {
+    setTemplatesModalTab(tab);
+    setTemplatesModalRole(roleName);
+    setTemplatesModalCreatingRole(creatingRole);
+    setTemplatesModalOpen(true);
+  };
+
+  const handleOpenAgentTerminal = (agent: AgentRecord) => {
+    const normalizedNode = normalizeNodeId(agent.nodeId);
+    const activeProject =
+      (agent.projects ?? []).find((proj) => proj.projectStatus !== 'archived')
+      ?? agent.projects?.[0];
+    const targetCwd = agent.launchCwd || agent.workspaceDir;
+    const inferredRepo = inferRepoNameFromCwd(targetCwd, availableRepoNames);
+    const provider = toAgentProvider(agent.provider);
+    const taskId = agent.id === '_friday' ? '_friday' : (activeProject?.projectId ?? agent.id);
+
+    if (agent.sessionId) {
+      workspaceActions.openTaskSession(
+        {
+          provider,
+          id: agent.sessionId,
+          label: agent.name,
+        },
+        inferredRepo,
+        taskId,
+        normalizedNode,
+      );
+      return;
+    }
+
+    workspaceActions.launchTaskTerminal({
+      taskId,
+      ...(inferredRepo ? { repoName: inferredRepo } : {}),
+      provider,
+      nodeId: normalizedNode,
+      agentId: agent.id,
+      cwd: agent.workspaceDir || agent.launchCwd,
+      label: agent.name,
+    });
+  };
+
+  const handleOpenAgentDm = (agent: AgentRecord) => {
+    if (!groupChat) return;
+    const normalizedNode = normalizeNodeId(agent.nodeId);
+    const activeProject =
+      (agent.projects ?? []).find((proj) => proj.projectStatus !== 'archived')
+      ?? agent.projects?.[0];
+    const toTaskId =
+      agent.id === '_friday' || agent.role === '总控'
+        ? '_friday'
+        : (activeProject?.projectId ?? agent.id);
+    void groupChat.startDmChannel({
+      toTaskId,
+      toNodeId: normalizedNode,
+      ...(agent.sessionId ? { toSessionId: agent.sessionId } : {}),
+    });
+  };
+
+  const handleOpenAgentWorkspace = (agent: AgentRecord) => {
+    const dirPath = agent.workspaceDir || agent.launchCwd;
+    if (!dirPath) return;
+    const normalizedNode = normalizeNodeId(agent.nodeId);
+    openRepoDrawer({
+      name: `${agent.name} 工作空间`,
+      path: dirPath,
+      ...(isRemoteNodeId(normalizedNode) ? { nodeId: normalizedNode } : {}),
+    });
+  };
+
+  const handleSelectProject = (projectId: string, projectNodeId: string) => {
+    setFocusedTask(projectId, normalizeNodeId(projectNodeId));
+    workspaceActions.openKanban();
+  };
+
+  const handleRestoreArchivedAgent = async (agent: AgentRecord) => {
+    if (!agentsCtx || restoringAgentKey) return;
+    const key = getAgentKey(agent);
+    setRestoringAgentKey(key);
+    try {
+      await agentsCtx.updateAgent(agent.id, { status: 'active' }, agent.nodeId);
+      await agentsCtx.refreshAgents();
+    } finally {
+      setRestoringAgentKey(null);
+    }
+  };
+
+  const renderAgentCard = (agent: AgentRecord, isArchivedCard = false) => {
+    const pokemon = resolveAgentPokemonSpec(agent);
+    const liveStatus = resolveAgentLiveStatus(agent, busySessionIds);
+    const provider = toAgentProvider(agent.provider);
+    const providerLabel = PROVIDER_DISPLAY_LABELS[provider] ?? provider.toUpperCase();
+    const activeProjects = (agent.projects ?? []).filter(
+      (proj) => proj.projectStatus !== 'archived',
+    );
+    const visibleProjects = activeProjects.slice(0, MAX_VISIBLE_PROJECTS);
+    const hiddenProjectCount = Math.max(0, activeProjects.length - visibleProjects.length);
+    const activeSubtaskCount = (agent.assignedTasks ?? []).filter(
+      (task) => task.status !== 'done' && task.status !== 'archived',
+    ).length;
+    const archivedProjectCount = (agent.archivedProjects ?? []).length;
+    const hasMetrics = activeSubtaskCount > 0 || archivedProjectCount > 0;
+    const cardKey = getAgentKey(agent);
+
+    return (
+      <div
+        key={cardKey}
+        data-testid={`team-agent-card-${agent.id}`}
+        data-agent-status={liveStatus}
+        role="button"
+        tabIndex={0}
+        onClick={() => setDetailAgentKey(cardKey)}
+        onKeyDown={(event) => {
+          if (event.key === 'Enter' || event.key === ' ') {
+            event.preventDefault();
+            setDetailAgentKey(cardKey);
+          }
+        }}
+        className={`group relative flex cursor-pointer flex-col gap-2.5 rounded-lg border border-border/70 bg-card px-3.5 py-3 text-left transition-all hover:border-primary/45 hover:shadow-sm focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-primary/60 ${
+          isArchivedCard ? 'opacity-70 hover:opacity-100' : ''
+        }`}
+      >
+        {/* Top identity: avatar (with live dot/matrix) + name + 12px provider icon */}
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex min-w-0 items-center gap-2.5">
+            <PokemonAvatar spec={pokemon} size="md" status={liveStatus} />
+            <div className="flex min-w-0 items-center gap-1.5">
+              <span className="truncate text-sm font-medium text-foreground">
+                {agent.name}
+              </span>
+              <span
+                data-testid={`team-card-provider-${agent.id}`}
+                title={providerLabel}
+                aria-label={providerLabel}
+                className="inline-flex shrink-0 items-center opacity-70"
+              >
+                <LLMProviderLogo provider={provider} className="h-3 w-3 shrink-0" />
+              </span>
+            </div>
+          </div>
+
+          {/* Hover-only minimalist icon actions */}
+          <div
+            className={`flex shrink-0 items-center gap-0.5 transition-opacity ${
+              isArchivedCard
+                ? 'opacity-80 group-hover:opacity-100'
+                : 'opacity-0 group-focus-within:opacity-100 group-hover:opacity-100'
+            }`}
+            onClick={(event) => event.stopPropagation()}
+          >
+            {isArchivedCard ? (
+              <button
+                type="button"
+                data-testid={`team-card-restore-${agent.id}`}
+                aria-label="恢复在职"
+                title="恢复在职"
+                disabled={restoringAgentKey === cardKey}
+                onClick={() => void handleRestoreArchivedAgent(agent)}
+                className="inline-flex h-6 w-6 items-center justify-center rounded text-emerald-600 transition-colors hover:bg-emerald-500/15 disabled:opacity-50 dark:text-emerald-300"
+              >
+                <ArchiveRestore className="h-3.5 w-3.5" />
+              </button>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  data-testid={`team-card-terminal-${agent.id}`}
+                  aria-label={agent.sessionId ? '打开终端会话' : '启动终端'}
+                  title={agent.sessionId ? '打开终端会话' : '启动终端'}
+                  onClick={() => handleOpenAgentTerminal(agent)}
+                  className="inline-flex h-6 w-6 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+                >
+                  <Terminal className="h-3.5 w-3.5" />
+                </button>
+                {groupChat && (
+                  <button
+                    type="button"
+                    data-testid={`team-card-dm-${agent.id}`}
+                    aria-label="发起单聊"
+                    title="发起单聊"
+                    onClick={() => handleOpenAgentDm(agent)}
+                    className="inline-flex h-6 w-6 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+                  >
+                    <MessageCircle className="h-3.5 w-3.5" />
+                  </button>
+                )}
+              </>
+            )}
+          </div>
+        </div>
+
+        {/* Active project tags (rendered only when projects exist) */}
+        {visibleProjects.length > 0 && (
+          <div className="flex flex-wrap items-center gap-1.5">
+            {visibleProjects.map((proj) => {
+              const isPm = proj.memberRole === 'pm';
+              return (
+                <button
+                  key={`${proj.projectNodeId}:${proj.projectId}`}
+                  type="button"
+                  data-testid={`team-card-project-${agent.id}-${proj.projectId}`}
+                  title={`跳转到项目「${proj.projectTitle}」看板`}
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    handleSelectProject(proj.projectId, proj.projectNodeId);
+                  }}
+                  className={`inline-flex max-w-full items-center gap-1 rounded border px-1.5 py-0.5 text-[11px] transition-colors ${
+                    isPm
+                      ? 'border-amber-500/50 bg-amber-500/10 text-amber-700 hover:bg-amber-500/20 dark:text-amber-300'
+                      : 'border-border/65 bg-muted/35 text-foreground/85 hover:border-primary/45 hover:bg-accent/70'
+                  }`}
+                >
+                  {isPm && (
+                    <span className="font-pixel rounded-[2px] bg-amber-500/20 px-1 text-[8px] font-semibold uppercase leading-tight text-amber-700 dark:text-amber-300">
+                      PM
+                    </span>
+                  )}
+                  <FolderKanban className="h-3 w-3 shrink-0 opacity-65" />
+                  <span className="truncate">{proj.projectTitle}</span>
+                </button>
+              );
+            })}
+            {hiddenProjectCount > 0 && (
+              <span className="text-[11px] tabular-nums text-muted-foreground">
+                +{hiddenProjectCount}
+              </span>
+            )}
+          </div>
+        )}
+
+        {/* Non-zero metrics only (no zero-count noise, no footer action bar) */}
+        {hasMetrics && (
+          <div className="flex items-center gap-2 text-[11px] tabular-nums text-muted-foreground/80">
+            {activeSubtaskCount > 0 && (
+              <span data-testid={`team-card-subtasks-${agent.id}`}>
+                {activeSubtaskCount} 个子任务
+              </span>
+            )}
+            {activeSubtaskCount > 0 && archivedProjectCount > 0 && (
+              <span className="opacity-40">·</span>
+            )}
+            {archivedProjectCount > 0 && (
+              <span data-testid={`team-card-history-${agent.id}`}>
+                {archivedProjectCount} 个历史项目
+              </span>
+            )}
+          </div>
+        )}
+      </div>
+    );
+  };
+
+  const isLoading = agentsCtx?.isLoading ?? false;
+
+  return (
+    <div
+      data-testid="team-board"
+      className="flex h-full min-h-0 flex-col overflow-hidden bg-background"
+    >
+      {/* Clean Linear-style Single-Row Top Toolbar */}
+      <header className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border bg-card/60 px-4 py-2">
+        {/* Left: Department segmented toggle + compact status select + search */}
+        <div className="flex flex-wrap items-center gap-2">
+          <div
+            role="group"
+            aria-label="按部门筛选"
+            className="inline-flex h-7 items-center rounded-md border border-input bg-background p-0.5 text-xs"
+          >
+            <button
+              type="button"
+              data-testid="team-filter-dept-all"
+              aria-pressed={deptFilter === 'all'}
+              onClick={() => setDeptFilter('all')}
+              className={`h-full rounded px-2 font-medium transition-colors ${
+                deptFilter === 'all'
+                  ? 'bg-primary/15 text-foreground'
+                  : 'text-muted-foreground hover:text-foreground'
+              }`}
+            >
+              全部
+            </button>
+            {departments.map((dept) => (
+              <button
+                key={dept.nodeId}
+                type="button"
+                data-testid={`team-filter-dept-${dept.nodeId}`}
+                aria-pressed={deptFilter === dept.nodeId}
+                onClick={() => setDeptFilter(dept.nodeId)}
+                className={`inline-flex h-full items-center gap-1 rounded px-2 font-medium transition-colors ${
+                  deptFilter === dept.nodeId
+                    ? 'bg-primary/15 text-foreground'
+                    : 'text-muted-foreground hover:text-foreground'
+                }`}
+              >
+                <PixelPokeBallIcon className="h-3 w-3 shrink-0" />
+                <span className="max-w-[130px] truncate">{dept.label}</span>
+              </button>
+            ))}
+          </div>
+
+          <FridaySelect
+            ariaLabel="按状态筛选"
+            data-testid="team-filter-status-select"
+            size="sm"
+            value={statusFilter}
+            options={STATUS_FILTER_OPTIONS}
+            onChange={(nextValue) => setStatusFilter(nextValue as StatusFilter)}
+            className="min-w-[92px]"
+          />
+
+          <div className="relative">
+            <PixelSearchIcon className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
+            <input
+              type="text"
+              data-testid="team-board-search-input"
+              value={searchQuery}
+              onChange={(event) => setSearchQuery(event.target.value)}
+              placeholder="搜索人员、职能、项目…"
+              className="h-7 w-40 rounded-md border border-input bg-background pl-8 pr-2 text-xs text-foreground placeholder:text-muted-foreground/60 focus:border-primary focus:outline-none sm:w-52"
+            />
+          </div>
+        </div>
+
+        {/* Right: Archived toggle + Templates + +Role + +Member */}
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            data-testid="team-board-archived-toggle"
+            aria-pressed={showArchived}
+            onClick={() => setShowArchived((prev) => !prev)}
+            className={`inline-flex h-7 items-center gap-1 rounded-md border px-2 text-xs font-medium transition-colors ${
+              showArchived
+                ? 'border-primary/60 bg-primary/10 text-primary'
+                : 'border-border bg-background text-muted-foreground hover:text-foreground'
+            }`}
+          >
+            <Archive className="h-3.5 w-3.5" />
+            <span>已归档</span>
+            {archivedCount > 0 && (
+              <span className="font-pixel text-[9px] tabular-nums">{archivedCount}</span>
+            )}
+          </button>
+
+          <button
+            type="button"
+            data-testid="team-board-templates-button"
+            onClick={() => openTemplatesModal('global', null, false)}
+            className="inline-flex h-7 items-center gap-1 rounded-md border border-border bg-background px-2 text-xs font-medium text-muted-foreground transition-colors hover:border-primary/50 hover:text-foreground"
+          >
+            <FileCode2 className="h-3.5 w-3.5" />
+            <span>模板</span>
+          </button>
+
+          <button
+            type="button"
+            data-testid="team-board-create-role-btn"
+            onClick={() => openTemplatesModal('roles', null, true)}
+            className="inline-flex h-7 items-center gap-1 rounded-md border border-border bg-background px-2 text-xs font-medium text-foreground transition-colors hover:border-primary/50 hover:bg-accent"
+          >
+            <PixelPlusIcon className="h-3 w-3" />
+            <span>职能</span>
+          </button>
+
+          <button
+            type="button"
+            data-testid="team-board-create-button"
+            onClick={() => openCreateModalForRole(null)}
+            className="friday-pixel-btn inline-flex h-7 items-center gap-1 bg-primary/90 px-2.5 text-xs font-medium text-primary-foreground transition-colors hover:bg-primary"
+          >
+            <PixelPlusIcon className="h-3 w-3" />
+            <span>人员</span>
+          </button>
+        </div>
+      </header>
+
+      {/* Main Department -> Role Card Wall */}
+      <div className="min-h-0 flex-1 overflow-y-auto px-5 py-4">
+        {isLoading && departmentSections.length === 0 && archivedAgents.length === 0 ? (
+          <div className="flex h-40 items-center justify-center text-xs text-muted-foreground">
+            正在加载团队成员…
+          </div>
+        ) : departmentSections.length === 0 && (!showArchived || archivedAgents.length === 0) ? (
+          <div className="flex flex-col items-center justify-center gap-2.5 py-16 text-center">
+            <PixelDinoMark className="h-8 w-auto text-muted-foreground/30" />
+            <p className="text-xs text-muted-foreground">
+              {hasAnyFilter ? '没有符合筛选条件的团队人员' : '还没有团队人员，新建一位开始协作'}
+            </p>
+            {!hasAnyFilter && (
+              <button
+                type="button"
+                onClick={() => openCreateModalForRole(null)}
+                className="friday-pixel-btn mt-1 inline-flex h-7 items-center gap-1 bg-primary px-3 text-xs font-medium text-primary-foreground transition-opacity hover:opacity-90"
+              >
+                <PixelPlusIcon className="h-3 w-3" />
+                <span>新建人员</span>
+              </button>
+            )}
+          </div>
+        ) : (
+          <div className="space-y-8">
+            {departmentSections.map((dept, deptIndex) => (
+              <section
+                key={dept.nodeId}
+                data-testid={`team-dept-section-${dept.nodeId}`}
+                className={`space-y-4 ${deptIndex > 0 ? 'border-t border-border/60 pt-6' : ''}`}
+              >
+                {/* Minimalist Department Divider Header: MAC/WIN badge + name + headcount */}
+                <div className="flex items-center gap-2">
+                  <span
+                    data-testid={`team-dept-node-${dept.nodeId}`}
+                    className={`font-pixel shrink-0 rounded-[2px] border px-1.5 py-0.5 text-[9px] leading-none ${
+                      dept.isRemote
+                        ? 'border-amber-500/45 bg-amber-500/10 text-amber-600 dark:text-amber-300'
+                        : 'border-sky-500/40 bg-sky-500/10 text-sky-700 dark:text-sky-300'
+                    }`}
+                  >
+                    {dept.isRemote ? 'WIN' : 'MAC'}
+                  </span>
+                  <h2 className="truncate text-sm font-semibold text-foreground">
+                    {dept.label}
+                  </h2>
+                  <span className="text-xs tabular-nums text-muted-foreground">
+                    {dept.totalActive}
+                  </span>
+                </div>
+
+                {/* Role groups inside this department (only roles with matching agents) */}
+                <div className="space-y-5">
+                  {dept.roleGroups.map(([roleName, roleAgents]) => (
+                    <div
+                      key={`${dept.nodeId}:${roleName}`}
+                      data-testid={`team-role-section-${roleName}`}
+                      data-dept-id={dept.nodeId}
+                      className="space-y-2.5"
+                    >
+                      <div className="flex items-center gap-2">
+                        <h3 className="truncate text-xs font-medium text-muted-foreground">
+                          {roleName}
+                        </h3>
+                        <span className="text-[11px] tabular-nums text-muted-foreground/70">
+                          {roleAgents.length}
+                        </span>
+                      </div>
+
+                      <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3">
+                        {roleAgents.map((agent) => renderAgentCard(agent, false))}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </section>
+            ))}
+
+            {/* Optional Archived Agents Section */}
+            {showArchived && (
+              <section
+                data-testid="team-archived-section"
+                className="space-y-3 border-t border-border/60 pt-6"
+              >
+                <div className="flex items-center gap-2">
+                  <Archive className="h-3.5 w-3.5 text-muted-foreground" />
+                  <h2 className="text-xs font-medium text-muted-foreground">已归档</h2>
+                  <span className="text-[11px] tabular-nums text-muted-foreground/70">
+                    {archivedAgents.length}
+                  </span>
+                </div>
+                {archivedAgents.length > 0 ? (
+                  <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3">
+                    {archivedAgents.map((agent) => renderAgentCard(agent, true))}
+                  </div>
+                ) : (
+                  <p className="text-xs text-muted-foreground/70">暂无匹配的已归档人员</p>
+                )}
+              </section>
+            )}
+          </div>
+        )}
+      </div>
+
+      {/* Right-hand Agent Detail Drawer (Lane 3) */}
+      <AgentDetailDrawer
+        agent={selectedDetailAgent}
+        open={Boolean(selectedDetailAgent)}
+        onClose={() => setDetailAgentKey(null)}
+        onOpenTerminal={handleOpenAgentTerminal}
+        onOpenDm={groupChat ? handleOpenAgentDm : undefined}
+        onOpenWorkspace={handleOpenAgentWorkspace}
+        onSelectProject={handleSelectProject}
+        onEditAgent={(agent) => setEditingAgent(agent)}
+      />
+
+      {/* Database Templates Manager Modal (Lane 3) */}
+      <AgentTemplatesModal
+        open={templatesModalOpen}
+        onClose={() => {
+          setTemplatesModalOpen(false);
+          setTemplatesModalCreatingRole(false);
+        }}
+        initialTab={templatesModalTab}
+        initialRoleName={templatesModalRole}
+        initialCreatingRole={templatesModalCreatingRole}
+        onTemplatesChanged={() => {
+          void agentsCtx?.refreshTemplates();
+          void agentsCtx?.refreshAgents();
+        }}
+      />
+
+      {/* Create Agent Modal */}
+      {createModalOpen && (
+        <AgentCreateModal
+          key={`team-create-${createDefaultNodeId ?? 'default'}-${createDefaultRole ?? 'default'}`}
+          open={createModalOpen}
+          defaultRole={createDefaultRole}
+          defaultNodeId={createDefaultNodeId}
+          onClose={() => {
+            setCreateModalOpen(false);
+            setCreateDefaultRole(null);
+            setCreateDefaultNodeId(null);
+          }}
+        />
+      )}
+
+      {/* Edit Agent Modal */}
+      {editingAgent && (
+        <AgentEditModal
+          key={`${editingAgent.nodeId}:${editingAgent.id}`}
+          open={Boolean(editingAgent)}
+          agent={editingAgent}
+          existingRoles={allExistingRoles}
+          onClose={() => setEditingAgent(null)}
+        />
+      )}
+    </div>
+  );
+}
+
+export default memo(TeamBoard);

@@ -1,0 +1,460 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+
+import express from 'express';
+import { WebSocket, WebSocketServer } from 'ws';
+
+import {
+  authenticateNodeWebSocket,
+  authenticateToken,
+  getOrCreateNodeToken,
+  verifyNodeToken,
+} from '@/modules/auth/index.js';
+import {
+  createNodeHttpProxyRouter,
+  createNodesRouter,
+  createNodesService,
+  deriveNodeDisplayName,
+  getLocalMachineName,
+  handleNodeShellProxyConnection,
+  validateNodeUrl,
+} from '@/modules/nodes/index.js';
+import { verifyWebSocketClient } from '@/modules/websocket/index.js';
+import type { AuthenticatedWebSocketRequest } from '@/shared/types.js';
+
+function listenServer(server: http.Server): Promise<number> {
+  return new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      const addr = server.address();
+      if (!addr || typeof addr === 'string') {
+        reject(new Error('Failed to bind ephemeral port'));
+        return;
+      }
+      resolve(addr.port);
+    });
+  });
+}
+
+function closeServer(server: http.Server): Promise<void> {
+  return new Promise((resolve) => {
+    server.closeAllConnections?.();
+    server.close(() => resolve());
+  });
+}
+
+test('X-Node-Token authenticates HTTP and WebSocket upgrades with constant-time verification', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cloudcli-node-auth-'));
+  const tokenFile = path.join(tmpDir, 'node-token');
+  const prevEnv = process.env.CLOUDCLI_NODE_TOKEN_PATH;
+  process.env.CLOUDCLI_NODE_TOKEN_PATH = tokenFile;
+
+  const app = express();
+  app.get('/api/protected', authenticateToken, (req, res) => {
+    const user = (req as express.Request & { user?: { username?: string } }).user;
+    res.json({ ok: true, username: user?.username ?? null });
+  });
+  const server = http.createServer(app);
+
+  try {
+    const token = getOrCreateNodeToken(tokenFile);
+    assert.equal(token.length, 64);
+    assert.equal(getOrCreateNodeToken(tokenFile), token);
+    assert.equal(verifyNodeToken(token, tokenFile), true);
+    assert.equal(verifyNodeToken('wrong-token', tokenFile), false);
+
+    const port = await listenServer(server);
+
+    const validRes = await fetch(`http://127.0.0.1:${port}/api/protected`, {
+      headers: { 'X-Node-Token': token },
+    });
+    assert.equal(validRes.status, 200);
+    const validBody = (await validRes.json()) as { ok: boolean };
+    assert.equal(validBody.ok, true);
+
+    const invalidRes = await fetch(`http://127.0.0.1:${port}/api/protected`, {
+      headers: { 'X-Node-Token': 'bad-token-value' },
+    });
+    assert.equal(invalidRes.status, 401);
+    assert.equal(invalidRes.headers.get('x-auth-error'), null);
+
+    // WebSocket verifyWebSocketClient check
+    const goodReq = {
+      url: '/shell',
+      headers: { 'x-node-token': token },
+    } as unknown as AuthenticatedWebSocketRequest;
+    const badReq = {
+      url: '/shell',
+      headers: { 'x-node-token': 'invalid' },
+    } as unknown as AuthenticatedWebSocketRequest;
+
+    assert.equal(
+      verifyWebSocketClient(
+        { origin: '', secure: false, req: goodReq },
+        {
+          isPlatform: false,
+          authenticateWebSocket: () => null,
+          authenticateNodeToken: (candidate) => authenticateNodeWebSocket(candidate, tokenFile),
+        },
+      ),
+      true,
+    );
+    assert.equal(
+      verifyWebSocketClient(
+        { origin: '', secure: false, req: badReq },
+        {
+          isPlatform: false,
+          authenticateWebSocket: () => null,
+          authenticateNodeToken: (candidate) => authenticateNodeWebSocket(candidate, tokenFile),
+        },
+      ),
+      false,
+    );
+  } finally {
+    await closeServer(server);
+    if (prevEnv === undefined) delete process.env.CLOUDCLI_NODE_TOKEN_PATH;
+    else process.env.CLOUDCLI_NODE_TOKEN_PATH = prevEnv;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('nodes service manages nodes.json CRUD, validates URLs, and never exposes remote tokens in listNodes', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cloudcli-nodes-crud-'));
+  const nodesFile = path.join(tmpDir, 'nodes.json');
+
+  try {
+    assert.throws(() => validateNodeUrl('file:///etc/passwd'), /http:\/\/ and https:\/\//i);
+    assert.throws(() => validateNodeUrl('ftp://10.0.0.1:21'), /http:\/\/ and https:\/\//i);
+    assert.throws(() => validateNodeUrl('http://user:pass@10.0.0.1:3001'), /credentials/i);
+    assert.equal(validateNodeUrl('https://10.10.24.218:3443/'), 'https://10.10.24.218:3443');
+
+    const service = createNodesService({
+      nodesFilePath: nodesFile,
+      serverPort: 3001,
+      getLocalNodeToken: () => 'local-secret-token-1234567890abcdef1234567890abcdef1234567890ab',
+      getLocalMachineName: () => '王锦涛的MacBook Air',
+      probeNode: async (target) => ({
+        ok: target.url.includes('online'),
+        statusCode: target.url.includes('online') ? 200 : 502,
+        latencyMs: 5,
+        ...(target.url.includes('online') ? { machineName: 'DESKTOP-TAC2FP7' } : {}),
+      }),
+    });
+
+    const created = await service.createNode({
+      name: 'Win工作机',
+      url: 'https://online.internal:3443/',
+      token: 'super-secret-remote-token',
+      insecureTls: true,
+    });
+    assert.equal(created.displayName, 'Win工作机');
+    assert.equal(created.remoteHostname, 'DESKTOP-TAC2FP7');
+    assert.equal(created.hasToken, true);
+    assert.equal('token' in created, false);
+
+    // Offline unnamed node without cached remoteHostname falls back to host:port
+    const unnamed = await service.createNode({
+      url: 'http://10.10.24.218:3001',
+      token: 'second-secret-token',
+    });
+    assert.equal(unnamed.displayName, '10.10.24.218:3001');
+    assert.equal(unnamed.insecureTls, true);
+
+    // Updating name without token preserves stored secret token; clearing name reverts to cached remoteHostname
+    service.updateNode(created.id, { name: 'Windows 主力机' });
+    assert.equal(service.getStoredNodeById(created.id)?.token, 'super-secret-remote-token');
+
+    const list = await service.listNodes();
+    assert.equal(list.length, 3);
+    assert.equal(list[0]?.id, 'local');
+    assert.equal(list[0]?.isLocal, true);
+    assert.equal(list[0]?.displayName, '王锦涛的MacBook Air');
+    assert.equal(list[0]?.machineName, '王锦涛的MacBook Air');
+    assert.equal(list[1]?.displayName, 'Windows 主力机');
+    assert.equal(list[1]?.status, 'online');
+    assert.equal('token' in list[1], false);
+    assert.equal(list[2]?.status, 'offline');
+    assert.equal('token' in list[2], false);
+
+    // Manual local alias overrides machineName, and clearing restores default real machine name
+    const renamedLocal = service.updateNode('local', { name: '主力本' });
+    assert.equal(renamedLocal.displayName, '主力本');
+    const restoredLocal = service.updateNode('local', { name: '' });
+    assert.equal(restoredLocal.displayName, '王锦涛的MacBook Air');
+
+    // Clearing manual remote alias reverts displayName to cached remoteHostname
+    const revertedRemote = service.updateNode(created.id, { name: '' });
+    assert.equal(revertedRemote.displayName, 'DESKTOP-TAC2FP7');
+
+    const selfInfo = service.getSelfPairingInfo();
+    assert.equal(selfInfo.port, 3001);
+    assert.equal(selfInfo.machineName, '王锦涛的MacBook Air');
+    assert.equal(selfInfo.nodeToken, 'local-secret-token-1234567890abcdef1234567890abcdef1234567890ab');
+
+    service.deleteNode(unnamed.id);
+    const afterDelete = await service.listNodes();
+    assert.equal(afterDelete.length, 2);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('getLocalMachineName and remote machine name discovery handle macOS/Windows, offline caching, and legacy nodes', async () => {
+  assert.equal(
+    getLocalMachineName({
+      platform: 'darwin',
+      readMacComputerName: () => '王锦涛的MacBook Air',
+      hostname: () => 'WangMac.local',
+    }),
+    '王锦涛的MacBook Air',
+  );
+  assert.equal(
+    getLocalMachineName({
+      platform: 'darwin',
+      readMacComputerName: () => null,
+      hostname: () => 'WangMac.local',
+    }),
+    'WangMac',
+  );
+  assert.equal(
+    getLocalMachineName({
+      platform: 'win32',
+      hostname: () => 'DESKTOP-TAC2FP7',
+    }),
+    'DESKTOP-TAC2FP7',
+  );
+  assert.equal(deriveNodeDisplayName('手动别名', 'https://10.10.24.218:3443', 'DESKTOP-TAC2FP7'), '手动别名');
+  assert.equal(deriveNodeDisplayName(undefined, 'https://10.10.24.218:3443', 'DESKTOP-TAC2FP7'), 'DESKTOP-TAC2FP7');
+  assert.equal(deriveNodeDisplayName(undefined, 'https://10.10.24.218:3443', undefined), '10.10.24.218:3443');
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cloudcli-nodes-hostname-'));
+  const nodesFile = path.join(tmpDir, 'nodes.json');
+  const token = 'remote-token-cccccccccccccccccccccccccccccccccccccccccccccccccccc';
+
+  // Modern remote node exposing /api/nodes/self with machineName
+  const modernApp = express();
+  modernApp.get('/api/nodes/self', (req, res) => {
+    if (req.headers['x-node-token'] !== token) {
+      res.status(401).json({ error: 'unauthorized' });
+      return;
+    }
+    res.json({ success: true, id: 'local', machineName: 'DESKTOP-TAC2FP7', hostname: 'DESKTOP-TAC2FP7', port: 3001, nodeToken: token });
+  });
+  const modernServer = http.createServer(modernApp);
+  const modernPort = await listenServer(modernServer);
+
+  // Legacy remote node without /api/nodes/self (404), only /api/auth/user
+  const legacyApp = express();
+  legacyApp.get('/api/auth/user', (req, res) => {
+    if (req.headers['x-node-token'] !== token) {
+      res.status(401).json({ error: 'unauthorized' });
+      return;
+    }
+    res.json({ user: { id: 1, username: 'legacy' } });
+  });
+  const legacyServer = http.createServer(legacyApp);
+  const legacyPort = await listenServer(legacyServer);
+
+  try {
+    const service = createNodesService({ nodesFilePath: nodesFile, serverPort: 3001, probeTimeoutMs: 1500 });
+
+    const testModern = await service.testConnection({ url: `http://127.0.0.1:${modernPort}`, token });
+    assert.equal(testModern.ok, true);
+    assert.equal(testModern.machineName, 'DESKTOP-TAC2FP7');
+
+    // Create unnamed node -> auto-discovers and caches remoteHostname
+    const createdModern = await service.createNode({ url: `http://127.0.0.1:${modernPort}`, token });
+    assert.equal(createdModern.displayName, 'DESKTOP-TAC2FP7');
+    assert.equal(createdModern.remoteHostname, 'DESKTOP-TAC2FP7');
+
+    // Legacy node without /api/nodes/self still passes online check and falls back to host:port
+    const createdLegacy = await service.createNode({ url: `http://127.0.0.1:${legacyPort}`, token });
+    assert.equal(createdLegacy.status, 'online');
+    assert.equal(createdLegacy.displayName, `127.0.0.1:${legacyPort}`);
+
+    // Stop modern remote server -> cached remoteHostname still renders while offline
+    await closeServer(modernServer);
+    const listAfterOffline = await service.listNodes();
+    const offlineModern = listAfterOffline.find((item) => item.id === createdModern.id);
+    assert.equal(offlineModern?.status, 'offline');
+    assert.equal(offlineModern?.displayName, 'DESKTOP-TAC2FP7');
+    assert.equal(offlineModern?.remoteHostname, 'DESKTOP-TAC2FP7');
+  } finally {
+    await closeServer(modernServer).catch(() => undefined);
+    await closeServer(legacyServer);
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('HTTP reverse proxy attaches X-Node-Token, relays body/query/status, and returns 502 when remote is offline', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cloudcli-nodes-http-proxy-'));
+  const nodesFile = path.join(tmpDir, 'nodes.json');
+  const remoteToken = 'remote-secret-token-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+
+  // Mock remote Node server
+  const remoteApp = express();
+  remoteApp.use(express.json());
+  remoteApp.get('/api/auth/user', (req, res) => {
+    if (req.headers['x-node-token'] !== remoteToken) {
+      res.status(401).json({ error: 'unauthorized' });
+      return;
+    }
+    res.json({ user: { id: 1, username: 'remote' } });
+  });
+  remoteApp.post('/api/tasks/demo/dispatch', (req, res) => {
+    res.setHeader('X-Auth-Error', 'should-be-stripped');
+    res.status(201).json({
+      receivedNodeToken: req.headers['x-node-token'],
+      receivedAuthHeader: req.headers['authorization'] ?? null,
+      queryFoo: req.query.foo ?? null,
+      body: req.body,
+    });
+  });
+  const remoteServer = http.createServer(remoteApp);
+  const remotePort = await listenServer(remoteServer);
+
+  // Mock Hub server
+  const service = createNodesService({ nodesFilePath: nodesFile, serverPort: 3001 });
+  const onlineNode = await service.createNode({
+    name: 'RemoteOnline',
+    url: `http://127.0.0.1:${remotePort}`,
+    token: remoteToken,
+    insecureTls: true,
+  });
+  const offlineNode = await service.createNode({
+    name: 'RemoteOffline',
+    url: 'http://127.0.0.1:1',
+    token: remoteToken,
+    insecureTls: true,
+  });
+
+  const hubApp = express();
+  hubApp.use('/api/nodes/:nodeId/proxy', createNodeHttpProxyRouter(service, { timeoutMs: 1500 }));
+  hubApp.use('/api/nodes', express.json(), createNodesRouter(service));
+  const hubServer = http.createServer(hubApp);
+  const hubPort = await listenServer(hubServer);
+
+  try {
+    // 1. Live HTTP proxy POST with query + JSON body
+    const proxied = await fetch(
+      `http://127.0.0.1:${hubPort}/api/nodes/${onlineNode.id}/proxy/api/tasks/demo/dispatch?foo=bar`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: 'Bearer browser-jwt-must-not-leak',
+        },
+        body: JSON.stringify({ provider: 'agy', prompt: 'hello remote' }),
+      },
+    );
+    assert.equal(proxied.status, 201);
+    assert.equal(proxied.headers.get('x-auth-error'), null);
+    const proxiedJson = (await proxied.json()) as {
+      receivedNodeToken: string;
+      receivedAuthHeader: string | null;
+      queryFoo: string;
+      body: { provider: string; prompt: string };
+    };
+    assert.equal(proxiedJson.receivedNodeToken, remoteToken);
+    assert.equal(proxiedJson.receivedAuthHeader, null);
+    assert.equal(proxiedJson.queryFoo, 'bar');
+    assert.deepEqual(proxiedJson.body, { provider: 'agy', prompt: 'hello remote' });
+
+    // 2. Connectivity test endpoint
+    const testRes = await fetch(`http://127.0.0.1:${hubPort}/api/nodes/test`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url: `http://127.0.0.1:${remotePort}`, token: remoteToken }),
+    });
+    assert.equal(testRes.status, 200);
+    const testJson = (await testRes.json()) as { ok: boolean };
+    assert.equal(testJson.ok, true);
+
+    // 3. Offline node returns structured 502 JSON
+    const offlineRes = await fetch(`http://127.0.0.1:${hubPort}/api/nodes/${offlineNode.id}/proxy/api/tasks`);
+    assert.equal(offlineRes.status, 502);
+    const offlineJson = (await offlineRes.json()) as { success: boolean; error: { code: string } };
+    assert.equal(offlineJson.success, false);
+    assert.equal(offlineJson.error.code, 'NODE_UNREACHABLE');
+  } finally {
+    await closeServer(hubServer);
+    await closeServer(remoteServer);
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('WebSocket /ws/nodes/:nodeId/shell transparently relays frames with X-Node-Token', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cloudcli-nodes-ws-proxy-'));
+  const nodesFile = path.join(tmpDir, 'nodes.json');
+  const remoteToken = 'ws-remote-token-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
+
+  // Mock remote Node WebSocket /shell server
+  const remoteServer = http.createServer();
+  const remoteWss = new WebSocketServer({ server: remoteServer, path: '/shell' });
+  let capturedHeaderToken = '';
+  remoteWss.on('connection', (ws, req) => {
+    capturedHeaderToken = String(req.headers['x-node-token'] ?? '');
+    ws.on('message', (data) => {
+      const text = data.toString('utf8');
+      ws.send(JSON.stringify({ type: 'output', echo: text }));
+    });
+  });
+  const remotePort = await listenServer(remoteServer);
+
+  // Mock Hub WebSocket server
+  const service = createNodesService({ nodesFilePath: nodesFile, serverPort: 3001 });
+  const node = await service.createNode({
+    name: 'RemoteWS',
+    url: `http://127.0.0.1:${remotePort}`,
+    token: remoteToken,
+    insecureTls: true,
+  });
+
+  const hubServer = http.createServer();
+  const hubWss = new WebSocketServer({ server: hubServer });
+  hubWss.on('connection', (clientWs, req) => {
+    const parsed = new URL(req.url ?? '/', 'http://localhost');
+    const match = /^\/ws\/nodes\/([^/]+)\/shell$/.exec(parsed.pathname);
+    if (!match) {
+      clientWs.close(1008);
+      return;
+    }
+    handleNodeShellProxyConnection(clientWs, decodeURIComponent(match[1]), parsed.search, service);
+  });
+  const hubPort = await listenServer(hubServer);
+
+  try {
+    const clientWs = new WebSocket(`ws://127.0.0.1:${hubPort}/ws/nodes/${node.id}/shell?token=browser-jwt`);
+    const received = await new Promise<string>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('WS relay timeout')), 5000);
+      clientWs.on('open', () => {
+        // Send immediately on open to verify early-frame buffering before upstream handshake finishes.
+        clientWs.send(JSON.stringify({ type: 'init', projectPath: 'D:/workbench' }));
+      });
+      clientWs.on('message', (data) => {
+        clearTimeout(timer);
+        resolve(data.toString('utf8'));
+      });
+      clientWs.on('error', (err) => {
+        clearTimeout(timer);
+        reject(err);
+      });
+    });
+
+    const parsed = JSON.parse(received) as { type: string; echo: string };
+    assert.equal(parsed.type, 'output');
+    assert.ok(parsed.echo.includes('D:/workbench'));
+    assert.equal(capturedHeaderToken, remoteToken);
+    clientWs.close();
+  } finally {
+    hubWss.close();
+    remoteWss.close();
+    await closeServer(hubServer);
+    await closeServer(remoteServer);
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

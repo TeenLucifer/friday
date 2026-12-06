@@ -1,0 +1,197 @@
+import express from 'express';
+import type { Request, RequestHandler, Response } from 'express';
+
+import type {
+  AgentsService,
+  CreateAgentInput,
+  InitialProjectAssignment,
+  ListAgentsQueryOptions,
+  UpdateAgentInput,
+} from '@/modules/agents/agents.service.js';
+import type { AgentStatus } from '@/shared/types.js';
+import { AppError } from '@/shared/utils.js';
+
+function readBody(request: Request): Record<string, unknown> {
+  return typeof request.body === 'object' && request.body !== null
+    ? (request.body as Record<string, unknown>)
+    : {};
+}
+
+function wrapRoute(handler: (request: Request, response: Response) => Promise<void>): RequestHandler {
+  return async (request, response, next) => {
+    try {
+      await handler(request, response);
+    } catch (error) {
+      if (error instanceof AppError) {
+        response.status(error.statusCode).json({ error: error.message, code: error.code });
+        return;
+      }
+      next(error);
+    }
+  };
+}
+
+function readInitialProjects(raw: unknown): InitialProjectAssignment[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const results: InitialProjectAssignment[] = [];
+  for (const item of raw) {
+    if (typeof item === 'string' && item.trim()) {
+      results.push(item.trim());
+    } else if (item && typeof item === 'object') {
+      const obj = item as Record<string, unknown>;
+      const projectId = typeof obj.projectId === 'string' ? obj.projectId.trim() : '';
+      if (!projectId) continue;
+      const memberRole = typeof obj.memberRole === 'string' && obj.memberRole.trim()
+        ? obj.memberRole.trim()
+        : undefined;
+      results.push({ projectId, ...(memberRole ? { memberRole } : {}) });
+    }
+  }
+  return results;
+}
+
+/** Builds the Express router mounted at `/api/agents` by the server composition root. */
+export function createAgentsRouter(service: AgentsService): express.Router {
+  const router = express.Router();
+
+  router.get('/templates', wrapRoute(async (_request, response) => {
+    response.json(service.listTemplates());
+  }));
+
+  router.put('/templates/global', wrapRoute(async (request, response) => {
+    const body = readBody(request);
+    if (typeof body.content !== 'string') {
+      throw new AppError('Template content must be a string', {
+        code: 'INVALID_TEMPLATE_CONTENT',
+        statusCode: 400,
+      });
+    }
+    response.json(service.updateGlobalTemplate(body.content));
+  }));
+
+  router.post('/templates/roles', wrapRoute(async (request, response) => {
+    const body = readBody(request);
+    const result = service.createRoleTemplate({
+      roleName: typeof body.roleName === 'string' ? body.roleName : '',
+      content: typeof body.content === 'string' ? body.content : '',
+      sortOrder: typeof body.sortOrder === 'number' && Number.isFinite(body.sortOrder)
+        ? Math.floor(body.sortOrder)
+        : undefined,
+    });
+    response.status(201).json(result);
+  }));
+
+  router.put('/templates/roles/:roleName', wrapRoute(async (request, response) => {
+    const body = readBody(request);
+    const result = service.updateRoleTemplate(String(request.params.roleName), {
+      newRoleName: typeof body.newRoleName === 'string' ? body.newRoleName : undefined,
+      content: typeof body.content === 'string' ? body.content : undefined,
+      sortOrder: typeof body.sortOrder === 'number' && Number.isFinite(body.sortOrder)
+        ? Math.floor(body.sortOrder)
+        : undefined,
+      syncExistingAgents: typeof body.syncExistingAgents === 'boolean' ? body.syncExistingAgents : undefined,
+    });
+    response.json(result);
+  }));
+
+  router.delete('/templates/roles/:roleName', wrapRoute(async (request, response) => {
+    response.json(service.deleteRoleTemplate(String(request.params.roleName)));
+  }));
+
+  router.get('/', wrapRoute(async (request, response) => {
+    const queryOptions: ListAgentsQueryOptions = {};
+    const scopeRaw = typeof request.query.scope === 'string' ? request.query.scope.trim().toLowerCase() : '';
+    if (scopeRaw === 'all' || scopeRaw === 'local') {
+      queryOptions.scope = scopeRaw;
+    }
+    const includeArchivedRaw = request.query.includeArchived;
+    if (includeArchivedRaw === '1' || includeArchivedRaw === 'true') {
+      queryOptions.includeArchived = true;
+    }
+    if (typeof request.query.role === 'string' && request.query.role.trim()) {
+      queryOptions.role = request.query.role.trim();
+    }
+    if (typeof request.query.query === 'string' && request.query.query.trim()) {
+      queryOptions.query = request.query.query.trim();
+    }
+    response.json(await service.listAgents(queryOptions));
+  }));
+
+  router.post('/', wrapRoute(async (request, response) => {
+    const body = readBody(request);
+    const input: CreateAgentInput = {
+      id: typeof body.id === 'string' ? body.id : undefined,
+      name: typeof body.name === 'string' ? body.name : '',
+      role: typeof body.role === 'string' ? body.role : undefined,
+      provider: typeof body.provider === 'string' ? body.provider : undefined,
+      sessionId: body.sessionId === null ? null : (typeof body.sessionId === 'string' ? body.sessionId : undefined),
+      avatarPokemonId: body.avatarPokemonId === null
+        ? null
+        : (typeof body.avatarPokemonId === 'number' ? body.avatarPokemonId : undefined),
+      initialProjects: readInitialProjects(body.initialProjects),
+      agentsMdOverride: typeof body.agentsMdOverride === 'string' ? body.agentsMdOverride : undefined,
+      customAgentsMd: typeof body.customAgentsMd === 'string' ? body.customAgentsMd : undefined,
+      extraInstructions: typeof body.extraInstructions === 'string' ? body.extraInstructions : undefined,
+      launchCwd: typeof body.launchCwd === 'string' ? body.launchCwd : undefined,
+    };
+    const agent = await service.createAgent(input);
+    response.status(201).json({ agent });
+  }));
+
+  router.get('/:agentId', wrapRoute(async (request, response) => {
+    const agentId = String(request.params.agentId);
+    const agent = service.readAgent(agentId);
+    if (!agent) {
+      throw new AppError(`Agent "${agentId}" not found`, { code: 'AGENT_NOT_FOUND', statusCode: 404 });
+    }
+    response.json({ agent });
+  }));
+
+  router.patch('/:agentId', wrapRoute(async (request, response) => {
+    const body = readBody(request);
+    const patch: UpdateAgentInput = {
+      name: typeof body.name === 'string' ? body.name : undefined,
+      role: typeof body.role === 'string' ? body.role : undefined,
+      provider: typeof body.provider === 'string' ? body.provider : undefined,
+      sessionId: body.sessionId === null ? null : (typeof body.sessionId === 'string' ? body.sessionId : undefined),
+      avatarPokemonId: body.avatarPokemonId === null
+        ? null
+        : (typeof body.avatarPokemonId === 'number' ? body.avatarPokemonId : undefined),
+      launchCwd: typeof body.launchCwd === 'string' ? body.launchCwd : undefined,
+      status: body.status as AgentStatus | undefined,
+    };
+    const agent = await service.updateAgent(String(request.params.agentId), patch);
+    response.json({ agent });
+  }));
+
+  router.get('/:agentId/files', wrapRoute(async (request, response) => {
+    const payload = await service.listAgentFiles(String(request.params.agentId));
+    response.json(payload);
+  }));
+
+  router.get('/:agentId/files/:filename', wrapRoute(async (request, response) => {
+    const payload = await service.readAgentFile(
+      String(request.params.agentId),
+      String(request.params.filename),
+    );
+    response.json(payload);
+  }));
+
+  router.put('/:agentId/files/:filename', wrapRoute(async (request, response) => {
+    const body = readBody(request);
+    if (typeof body.content !== 'string') {
+      throw new AppError('File content must be a string', {
+        code: 'INVALID_FILE_CONTENT',
+        statusCode: 400,
+      });
+    }
+    const payload = await service.writeAgentFile(
+      String(request.params.agentId),
+      String(request.params.filename),
+      body.content,
+    );
+    response.json(payload);
+  }));
+
+  return router;
+}

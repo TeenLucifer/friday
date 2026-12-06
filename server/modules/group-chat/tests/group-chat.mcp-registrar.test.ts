@@ -1,0 +1,244 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { describe, it } from 'node:test';
+
+import toml from '@iarna/toml';
+
+import {
+  AGENTS_MCP_SERVER_NAME,
+  GROUP_MCP_SERVER_NAME,
+  registerGroupChatMcpForLocalClients,
+  registerWorkbenchMcpsForLocalClients,
+  TASKS_MCP_SERVER_NAME,
+  upsertCodexMcpServerToml,
+} from '@/modules/group-chat/index.js';
+
+function withTempHome(run: (homeDir: string) => void): void {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'friday-mcp-reg-'));
+  try {
+    run(dir);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+describe('group-chat MCP auto-registrar', () => {
+  it('idempotently registers friday-group across AGY, Codex, and Claude while preserving existing config', () => {
+    withTempHome((homeDir) => {
+      // Seed AGY with an existing 0-byte mcp_config.json (matching real-world default state).
+      const agyDir = path.join(homeDir, '.gemini', 'config');
+      fs.mkdirSync(agyDir, { recursive: true });
+      const agyPath = path.join(agyDir, 'mcp_config.json');
+      fs.writeFileSync(agyPath, '', 'utf8');
+
+      // Seed Codex with comments, existing MCP servers, and unrelated sections.
+      const codexDir = path.join(homeDir, '.codex');
+      fs.mkdirSync(codexDir, { recursive: true });
+      const codexPath = path.join(codexDir, 'config.toml');
+      const initialCodexToml = [
+        '# Top-level user comment',
+        'model = "o3"',
+        '',
+        '[mcp_servers.openaiDeveloperDocs]',
+        'url = "https://developers.openai.com/mcp"',
+        '',
+        '[tui]',
+        'theme = "dracula"',
+        '',
+      ].join('\n');
+      fs.writeFileSync(codexPath, initialCodexToml, 'utf8');
+
+      // Seed Claude with unrelated keys and an existing MCP server.
+      const claudePath = path.join(homeDir, '.claude.json');
+      fs.writeFileSync(
+        claudePath,
+        JSON.stringify(
+          {
+            numStartups: 42,
+            mcpServers: {
+              existingTool: { command: 'npx', args: ['existing-mcp'] },
+            },
+          },
+          null,
+          2,
+        ),
+        'utf8',
+      );
+
+      // First run -> all 3 clients updated.
+      const first = registerGroupChatMcpForLocalClients({
+        homeDir,
+        env: {},
+        serverPort: 3001,
+        dispatchToken: 'token-v1',
+      });
+      assert.deepEqual(
+        first.map((o) => [o.client, o.status]),
+        [
+          ['agy', 'updated'],
+          ['codex', 'updated'],
+          ['claude', 'updated'],
+        ],
+      );
+
+      // Verify AGY JSON.
+      const agyJson = JSON.parse(fs.readFileSync(agyPath, 'utf8'));
+      assert.deepEqual(agyJson.mcpServers[GROUP_MCP_SERVER_NAME], {
+        url: 'http://127.0.0.1:3001/mcp/group',
+        headers: { 'X-Dispatch-Token': 'token-v1' },
+      });
+
+      // Verify Codex TOML parses cleanly and preserves comments & other sections.
+      const codexRaw = fs.readFileSync(codexPath, 'utf8');
+      assert.ok(codexRaw.includes('# Top-level user comment'));
+      assert.ok(codexRaw.includes('[tui]\ntheme = "dracula"'));
+      const codexParsed = toml.parse(codexRaw) as Record<string, any>;
+      assert.equal(codexParsed.model, 'o3');
+      assert.equal(codexParsed.mcp_servers.openaiDeveloperDocs.url, 'https://developers.openai.com/mcp');
+      assert.equal(codexParsed.mcp_servers[GROUP_MCP_SERVER_NAME].url, 'http://127.0.0.1:3001/mcp/group');
+      assert.equal(codexParsed.mcp_servers[GROUP_MCP_SERVER_NAME].http_headers['X-Dispatch-Token'], 'token-v1');
+
+      // Verify Claude JSON preserves numStartups & existingTool.
+      const claudeJson = JSON.parse(fs.readFileSync(claudePath, 'utf8'));
+      assert.equal(claudeJson.numStartups, 42);
+      assert.deepEqual(claudeJson.mcpServers.existingTool, { command: 'npx', args: ['existing-mcp'] });
+      assert.deepEqual(claudeJson.mcpServers[GROUP_MCP_SERVER_NAME], {
+        type: 'http',
+        url: 'http://127.0.0.1:3001/mcp/group',
+        headers: { 'X-Dispatch-Token': 'token-v1' },
+      });
+
+      // Second run with identical values -> unchanged (no-op, does not rewrite).
+      const second = registerGroupChatMcpForLocalClients({
+        homeDir,
+        env: {},
+        serverPort: 3001,
+        dispatchToken: 'token-v1',
+      });
+      assert.deepEqual(
+        second.map((o) => [o.client, o.status]),
+        [
+          ['agy', 'unchanged'],
+          ['codex', 'unchanged'],
+          ['claude', 'unchanged'],
+        ],
+      );
+
+      // Third run with rotated token & custom port -> updates all 3 in place without duplicating sections.
+      const third = registerGroupChatMcpForLocalClients({
+        homeDir,
+        env: {},
+        serverPort: 3999,
+        dispatchToken: 'token-v2',
+      });
+      assert.deepEqual(
+        third.map((o) => [o.client, o.status]),
+        [
+          ['agy', 'updated'],
+          ['codex', 'updated'],
+          ['claude', 'updated'],
+        ],
+      );
+
+      const codexAfter = fs.readFileSync(codexPath, 'utf8');
+      assert.equal(codexAfter.match(/\[mcp_servers\.friday-group\]/g)?.length, 1);
+      const codexParsedAfter = toml.parse(codexAfter) as Record<string, any>;
+      assert.equal(codexParsedAfter.mcp_servers[GROUP_MCP_SERVER_NAME].url, 'http://127.0.0.1:3999/mcp/group');
+      assert.equal(codexParsedAfter.mcp_servers[GROUP_MCP_SERVER_NAME].http_headers['X-Dispatch-Token'], 'token-v2');
+      assert.equal(codexParsedAfter.tui.theme, 'dracula');
+    });
+  });
+
+  it('skips uninstalled CLIs and isolates malformed config errors without blocking other clients', () => {
+    withTempHome((homeDir) => {
+      // Only Claude exists, and AGY has corrupted JSON; Codex is absent.
+      const agyDir = path.join(homeDir, '.gemini', 'config');
+      fs.mkdirSync(agyDir, { recursive: true });
+      fs.writeFileSync(path.join(agyDir, 'mcp_config.json'), '{not-valid-json', 'utf8');
+
+      const claudePath = path.join(homeDir, '.claude.json');
+      fs.writeFileSync(claudePath, '{}', 'utf8');
+
+      const outcomes = registerGroupChatMcpForLocalClients({
+        homeDir,
+        env: {},
+        serverPort: 3001,
+        dispatchToken: 'tok-isolated',
+      });
+      assert.deepEqual(
+        outcomes.map((o) => [o.client, o.status]),
+        [
+          ['agy', 'error'],
+          ['codex', 'skipped'],
+          ['claude', 'updated'],
+        ],
+      );
+    });
+  });
+
+  it('preserves Windows CRLF line endings and replaces quoted TOML table variants cleanly', () => {
+    const crlfToml = '# Windows config\r\n[mcp_servers."friday-group"]\r\nurl = "http://old"\r\n\r\n[mcp_servers."friday-group".http_headers]\r\nX-Dispatch-Token = "old"\r\n\r\n[desktop]\r\nenabled = true\r\n';
+    const result = upsertCodexMcpServerToml(crlfToml, {
+      serverName: 'friday-group',
+      url: 'http://127.0.0.1:3001/mcp/group',
+      dispatchToken: 'fresh-token',
+    });
+
+    assert.equal(result.changed, true);
+    assert.ok(result.content.includes('\r\n'));
+    assert.ok(result.content.includes('# Windows config'));
+    assert.ok(result.content.includes('[desktop]\r\nenabled = true'));
+    const parsed = toml.parse(result.content) as Record<string, any>;
+    assert.equal(parsed.mcp_servers['friday-group'].url, 'http://127.0.0.1:3001/mcp/group');
+    assert.equal(parsed.mcp_servers['friday-group'].http_headers['X-Dispatch-Token'], 'fresh-token');
+    assert.equal(parsed.desktop.enabled, true);
+  });
+
+  it('registerWorkbenchMcpsForLocalClients idempotently registers friday-group, friday-tasks, and friday-agents across AGY, Codex, and Claude', () => {
+    withTempHome((homeDir) => {
+      const agyDir = path.join(homeDir, '.gemini', 'config');
+      const codexDir = path.join(homeDir, '.codex');
+      fs.mkdirSync(agyDir, { recursive: true });
+      fs.mkdirSync(codexDir, { recursive: true });
+      fs.writeFileSync(path.join(homeDir, '.claude.json'), '{}', 'utf8');
+
+      const first = registerWorkbenchMcpsForLocalClients({
+        homeDir,
+        env: {},
+        serverPort: 3001,
+        dispatchToken: 'wb-token-1',
+      });
+      assert.equal(first.length, 9);
+      assert.ok(first.every((o) => o.status === 'updated'));
+
+      const agyJson = JSON.parse(fs.readFileSync(path.join(agyDir, 'mcp_config.json'), 'utf8'));
+      assert.equal(agyJson.mcpServers[GROUP_MCP_SERVER_NAME].url, 'http://127.0.0.1:3001/mcp/group');
+      assert.equal(agyJson.mcpServers[TASKS_MCP_SERVER_NAME].url, 'http://127.0.0.1:3001/mcp/tasks');
+      assert.equal(agyJson.mcpServers[AGENTS_MCP_SERVER_NAME].url, 'http://127.0.0.1:3001/mcp/agents');
+
+      const codexParsed = toml.parse(fs.readFileSync(path.join(codexDir, 'config.toml'), 'utf8')) as Record<string, any>;
+      assert.equal(codexParsed.mcp_servers[GROUP_MCP_SERVER_NAME].url, 'http://127.0.0.1:3001/mcp/group');
+      assert.equal(codexParsed.mcp_servers[TASKS_MCP_SERVER_NAME].url, 'http://127.0.0.1:3001/mcp/tasks');
+      assert.equal(codexParsed.mcp_servers[AGENTS_MCP_SERVER_NAME].url, 'http://127.0.0.1:3001/mcp/agents');
+
+      const claudeJson = JSON.parse(fs.readFileSync(path.join(homeDir, '.claude.json'), 'utf8'));
+      assert.equal(claudeJson.mcpServers[GROUP_MCP_SERVER_NAME].url, 'http://127.0.0.1:3001/mcp/group');
+      assert.equal(claudeJson.mcpServers[TASKS_MCP_SERVER_NAME].url, 'http://127.0.0.1:3001/mcp/tasks');
+      assert.equal(claudeJson.mcpServers[TASKS_MCP_SERVER_NAME].type, 'http');
+      assert.equal(claudeJson.mcpServers[AGENTS_MCP_SERVER_NAME].url, 'http://127.0.0.1:3001/mcp/agents');
+      assert.equal(claudeJson.mcpServers[AGENTS_MCP_SERVER_NAME].type, 'http');
+
+      // Second run is completely unchanged across all 9 entries.
+      const second = registerWorkbenchMcpsForLocalClients({
+        homeDir,
+        env: {},
+        serverPort: 3001,
+        dispatchToken: 'wb-token-1',
+      });
+      assert.equal(second.length, 9);
+      assert.ok(second.every((o) => o.status === 'unchanged'));
+    });
+  });
+});

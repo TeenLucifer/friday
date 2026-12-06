@@ -1,0 +1,840 @@
+import { useEffect, useRef, useState } from 'react';
+import type { ReactNode } from 'react';
+import {
+  AlertTriangle,
+  ChevronDown,
+  ChevronUp,
+  FileCode2,
+  Image as ImageIcon,
+  Info,
+} from 'lucide-react';
+import ReactMarkdown from 'react-markdown';
+import remarkGfm from 'remark-gfm';
+
+import {
+  lookupAuthoritativeAgentMeta,
+  normalizeAvatarNodeId,
+  type AgentAvatarIndex,
+} from '@/modules/group-chat/agentAvatarIndex';
+import {
+  resolveArtifactNodeId,
+  type ResolvedArtifactTarget,
+} from '@/modules/group-chat/artifactRouting';
+import {
+  extractCloudCliAssetImageFilename,
+  isImageArtifactPath,
+  loadAuthenticatedAssetImageUrl,
+  loadAuthenticatedChatImageUrl,
+} from '@/modules/group-chat/chatImageAssets';
+import {
+  useGroupChatOptional,
+  type StartDmTarget,
+} from '@/modules/group-chat/context/GroupChatContext';
+import { PokeBallAvatar, PokemonAvatar, readAvatarPokemonId } from '@/modules/group-chat/GroupChatAvatar';
+import '@/modules/group-chat/groupChatMarkdown.css';
+import { useNodes } from '@/modules/nodes';
+import { LOCAL_NODE_ID } from '@/shared/nodeRouting';
+import { ImageLightboxModal } from '@/shared/ui';
+import type { GroupMessage } from '@/shared/types';
+
+export type OpenMessageTerminalTarget = {
+  taskId: string;
+  nodeId: string;
+  sessionId?: string | null;
+  provider?: string | null;
+  label?: string | null;
+};
+
+type GroupChatMessageCardProps = {
+  message: GroupMessage;
+  /** True when the previous message in the timeline came from the same sender within 3 minutes. */
+  grouped?: boolean;
+  /** Optional session label resolved from live members for owner (`_friday`) messages whose raw `senderName` is bare `星期五`. */
+  ownerSessionLabel?: string | null;
+  /** Optional custom 1..1025 Pokémon avatar ID resolved from live members for this sender. */
+  senderAvatarPokemonId?: number | null;
+  /** Optional full-network authoritative agent index (falls back to GroupChatContext when mounted inside provider). */
+  agentAvatarIndex?: AgentAvatarIndex | null;
+  /** Optional resolver mapping a raw legacy artifact string to its authoritative node and workbench path. */
+  resolveArtifact?: (artifactPath: string) => ResolvedArtifactTarget;
+  onOpenArtifact: (artifactPath: string, nodeId?: string) => void;
+  onFocusTask?: (taskId: string, nodeId?: string) => void;
+  onStartDirectMessage?: (target: StartDmTarget) => void;
+  /** In DM channels, clicking an Agent's avatar or name jumps straight to that exact session's CLI terminal. */
+  onOpenTerminal?: (target: OpenMessageTerminalTarget) => void;
+};
+
+const REMARK_PLUGINS = [remarkGfm];
+const COLLAPSED_CONTENT_MAX_HEIGHT_PX = 420;
+const COLLAPSED_BACKGROUND_MAX_HEIGHT_PX = 220;
+const OVERFLOW_TOLERANCE_PX = 6;
+
+const GROUP_MARKDOWN_PROSE_CLASS =
+  'group-chat-markdown prose prose-sm max-w-none break-words text-[13px] leading-relaxed text-foreground dark:prose-invert prose-headings:my-1.5 prose-headings:text-[13px] prose-headings:font-semibold prose-p:my-1 prose-p:text-[13px] prose-blockquote:my-1.5 prose-blockquote:border-l-border prose-blockquote:text-[13px] prose-blockquote:text-muted-foreground prose-code:rounded prose-code:bg-muted prose-code:px-1 prose-code:py-0.5 prose-code:text-xs prose-code:before:content-none prose-code:after:content-none prose-pre:my-2 prose-pre:overflow-x-auto prose-pre:text-xs prose-li:text-[13px] prose-table:text-xs';
+
+type CollapsibleContentProps = {
+  maxHeightPx: number;
+  fadeFromClass: string;
+  contentSignature: string;
+  testId?: string;
+  children: ReactNode;
+};
+
+function CollapsibleContent({
+  maxHeightPx,
+  fadeFromClass,
+  contentSignature,
+  testId,
+  children,
+}: CollapsibleContentProps) {
+  // Tracks whether the user manually expanded an overflowing block in this card.
+  const [expanded, setExpanded] = useState(false);
+  // Tracks whether rendered content height exceeds maxHeightPx in the current panel width.
+  const [isOverflowing, setIsOverflowing] = useState(false);
+  const contentRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    const element = contentRef.current;
+    if (!element) return undefined;
+
+    const measure = () => {
+      const nextOverflowing = element.scrollHeight > maxHeightPx + OVERFLOW_TOLERANCE_PX;
+      setIsOverflowing((prev) => (prev === nextOverflowing ? prev : nextOverflowing));
+    };
+
+    const frameId = window.requestAnimationFrame(measure);
+    let observer: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined') {
+      observer = new ResizeObserver(measure);
+      observer.observe(element);
+    }
+
+    return () => {
+      window.cancelAnimationFrame(frameId);
+      observer?.disconnect();
+    };
+  }, [contentSignature, maxHeightPx]);
+
+  const isCollapsed = isOverflowing && !expanded;
+
+  return (
+    <div data-testid={testId} data-collapsed={isCollapsed ? 'true' : 'false'}>
+      <div
+        ref={contentRef}
+        className={isCollapsed ? 'relative overflow-hidden' : 'relative'}
+        style={isCollapsed ? { maxHeight: `${maxHeightPx}px` } : undefined}
+      >
+        {children}
+        {isCollapsed && (
+          <div
+            aria-hidden="true"
+            data-testid={testId ? `${testId}-fade` : undefined}
+            className={`pointer-events-none absolute inset-x-0 bottom-0 h-14 bg-gradient-to-t ${fadeFromClass} to-transparent`}
+          />
+        )}
+      </div>
+
+      {isOverflowing && (
+        <div className="mt-2 flex items-center justify-center border-t border-border/50 pt-2">
+          <button
+            type="button"
+            aria-expanded={expanded}
+            onClick={() => setExpanded((prev) => !prev)}
+            className="inline-flex items-center gap-1 rounded-md border border-border/70 bg-background/90 px-3 py-0.5 text-[11px] font-medium text-primary shadow-sm transition-colors hover:border-primary/40 hover:bg-primary/10"
+          >
+            {expanded ? (
+              <>
+                <ChevronUp className="h-3.5 w-3.5 shrink-0" />
+                <span>收起</span>
+              </>
+            ) : (
+              <>
+                <ChevronDown className="h-3.5 w-3.5 shrink-0" />
+                <span>展开全文</span>
+              </>
+            )}
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function formatMessageTime(iso: string): string {
+  const parsed = Date.parse(iso);
+  if (!Number.isFinite(parsed)) return '';
+  const date = new Date(parsed);
+  return date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+}
+
+function getArtifactBasename(filePath: string): string {
+  const normalized = filePath.replace(/\\/g, '/').replace(/\/+$/, '');
+  const parts = normalized.split('/');
+  return parts[parts.length - 1] || filePath;
+}
+
+type BubbleImageItem = {
+  key: string;
+  /** Hub media store filename for structured `kind: 'image'` attachments (loads via `api.assets.image`). */
+  assetFilename?: string;
+  /** Target path used when clicking "在标签页打开" or fallback pill (originalPath for structured images, or legacy path). */
+  openPath: string;
+  openNodeId?: string;
+  /** Display label shown in aria-label, title, lightbox header, and fallback pill. */
+  displayName: string;
+};
+
+type BubbleFileItem = {
+  key: string;
+  path: string;
+  nodeId?: string;
+  displayName: string;
+};
+
+type BubbleAssetImageProps = {
+  item: BubbleImageItem;
+  single: boolean;
+  onPreview: (payload: { src: string; openPath: string; openNodeId?: string; filename: string }) => void;
+  onFallbackOpen: (openPath: string, openNodeId?: string) => void;
+};
+
+function BubbleAssetImage({
+  item,
+  single,
+  onPreview,
+  onFallbackOpen,
+}: BubbleAssetImageProps) {
+  const [blobUrl, setBlobUrl] = useState<string | null>(null);
+  const [failed, setFailed] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    const loader = item.assetFilename
+      ? loadAuthenticatedAssetImageUrl(item.assetFilename)
+      : loadAuthenticatedChatImageUrl(item.openPath, item.openNodeId);
+    void loader.then((url) => {
+      if (cancelled) return;
+      if (url) {
+        setBlobUrl(url);
+        setFailed(false);
+      } else {
+        setFailed(true);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [item.assetFilename, item.openNodeId, item.openPath]);
+
+  if (failed) {
+    return (
+      <button
+        type="button"
+        title={`在工作区打开 ${item.openPath}`}
+        onClick={() => onFallbackOpen(item.openPath, item.openNodeId)}
+        className="inline-flex max-w-full items-center gap-1.5 rounded-lg border border-border/70 bg-background/85 px-2.5 py-1 font-mono text-[11px] text-foreground/90 shadow-sm transition-all hover:border-primary/50 hover:bg-primary/10 hover:text-primary"
+      >
+        <ImageIcon className="h-3.5 w-3.5 shrink-0 text-primary/80" />
+        <span className="truncate">{item.displayName}</span>
+      </button>
+    );
+  }
+
+  if (!blobUrl) {
+    return (
+      <div
+        data-testid="group-chat-image-loading"
+        className={single ? 'h-36 w-48 animate-pulse rounded-lg bg-muted/60' : 'h-28 w-28 animate-pulse rounded-lg bg-muted/60'}
+      />
+    );
+  }
+
+  return (
+    <button
+      type="button"
+      data-testid="group-chat-image-thumb"
+      aria-label={`预览图片 ${item.displayName}`}
+      title={`点击查看大图 (${item.displayName})`}
+      onClick={() =>
+        onPreview({
+          src: blobUrl,
+          openPath: item.openPath,
+          openNodeId: item.openNodeId,
+          filename: item.displayName,
+        })
+      }
+      className="group relative block overflow-hidden rounded-lg border border-border/55 bg-background/70 shadow-sm transition-all hover:border-primary/50 hover:shadow-md"
+    >
+      <img
+        src={blobUrl}
+        alt={item.displayName}
+        loading="lazy"
+        decoding="async"
+        className={
+          single
+            ? 'max-h-64 max-w-[320px] rounded-lg object-cover transition-transform duration-150 group-hover:scale-[1.01]'
+            : 'h-28 w-28 object-cover transition-transform duration-150 group-hover:scale-[1.03] sm:h-32 sm:w-32'
+        }
+      />
+    </button>
+  );
+}
+
+/** Rendered by GroupChatPanel as decluttered Feishu/Linear-style chat bubbles with Pokémon & Poké Ball avatars. */
+export function GroupChatMessageCard({
+  message,
+  grouped = false,
+  ownerSessionLabel = null,
+  senderAvatarPokemonId = null,
+  agentAvatarIndex,
+  resolveArtifact,
+  onOpenArtifact,
+  onFocusTask,
+  onStartDirectMessage,
+  onOpenTerminal,
+}: GroupChatMessageCardProps) {
+  const { nodes } = useNodes();
+  const groupChatContext = useGroupChatOptional();
+  const effectiveAgentAvatarIndex = agentAvatarIndex ?? groupChatContext?.agentAvatarIndex ?? null;
+  const isOwner = message.senderType === 'owner';
+  const isUser = message.senderType === 'user';
+  const isSystem = message.senderType === 'system' || message.kind === 'system_fallback';
+  const isReport = message.kind === 'report';
+  const timeLabel = formatMessageTime(message.createdAt);
+
+  const dmTaskId = isOwner ? '_friday' : message.taskId?.trim() || null;
+  const targetNodeId = isOwner ? LOCAL_NODE_ID : message.nodeId;
+  const authoritativeAgentMeta = !isUser && !isSystem
+    ? lookupAuthoritativeAgentMeta(
+        {
+          nodeId: targetNodeId,
+          taskId: isOwner ? '_friday' : message.taskId,
+          sessionId: message.sessionId,
+        },
+        effectiveAgentAvatarIndex,
+      )
+    : null;
+  const authoritativeName = authoritativeAgentMeta?.name?.trim() || null;
+  const rawSenderName = message.senderName?.trim() || '';
+  const cleanOwnerSession = ownerSessionLabel?.trim() || '';
+  const senderDisplayName = isOwner
+    ? authoritativeName
+      || (rawSenderName && rawSenderName !== '星期五'
+        ? rawSenderName
+        : cleanOwnerSession && cleanOwnerSession !== '星期五'
+          ? `星期五 · ${cleanOwnerSession}`
+          : '星期五')
+    : authoritativeName || message.senderName;
+  const resolvedAvatarPokemonId =
+    senderAvatarPokemonId
+    ?? authoritativeAgentMeta?.avatarPokemonId
+    ?? readAvatarPokemonId(message as GroupMessage & { avatarPokemonId?: number | null });
+
+  // Active lightbox image preview opened when clicking an in-bubble image thumbnail.
+  const [lightboxImage, setLightboxImage] = useState<{
+    src: string;
+    filename: string;
+  } | null>(null);
+
+  const assetImages: BubbleImageItem[] = [];
+  const fileArtifacts: BubbleFileItem[] = [];
+  const structuredAttachments = Array.isArray(message.attachments) ? message.attachments : [];
+
+  if (structuredAttachments.length > 0) {
+    // Prefer backend-resolved structured attachments (Hub media store images + explicit-node files).
+    structuredAttachments.forEach((attachment, index) => {
+      if (attachment.kind === 'image') {
+        const displayName = attachment.name?.trim() || attachment.filename;
+        const openPath = attachment.originalPath?.trim() || `~/.friday/assets/${attachment.filename}`;
+        const openNodeId = attachment.originalPath?.trim()
+          ? (attachment.nodeId || LOCAL_NODE_ID)
+          : LOCAL_NODE_ID;
+        assetImages.push({
+          key: `att-img:${index}:${attachment.filename}`,
+          assetFilename: attachment.filename,
+          openPath,
+          openNodeId,
+          displayName,
+        });
+      } else {
+        const displayName = attachment.name?.trim() || getArtifactBasename(attachment.path);
+        fileArtifacts.push({
+          key: `att-file:${index}:${attachment.nodeId}:${attachment.path}`,
+          path: attachment.path,
+          nodeId: attachment.nodeId,
+          displayName,
+        });
+      }
+    });
+  } else {
+    // Legacy compatibility fallback for historical messages without `message.attachments`.
+    for (const artifact of message.artifacts) {
+      const resolved = resolveArtifact
+        ? resolveArtifact(artifact)
+        : { path: artifact, nodeId: resolveArtifactNodeId(artifact, message.nodeId, nodes) };
+      if (isImageArtifactPath(resolved.path)) {
+        const displayName = extractCloudCliAssetImageFilename(resolved.path) ?? getArtifactBasename(resolved.path);
+        assetImages.push({
+          key: `legacy-img:${resolved.nodeId}::${artifact}`,
+          openPath: resolved.path,
+          openNodeId: resolved.nodeId,
+          displayName,
+        });
+      } else {
+        fileArtifacts.push({
+          key: `legacy-file:${resolved.nodeId}::${artifact}`,
+          path: resolved.path,
+          nodeId: resolved.nodeId,
+          displayName: getArtifactBasename(resolved.path),
+        });
+      }
+    }
+  }
+  const isPureImageMessage = !isReport && assetImages.length > 0 && message.content.trim() === '[图片]';
+
+  const isRemoteSender = normalizeAvatarNodeId(targetNodeId) !== LOCAL_NODE_ID;
+  const compactRemoteLabel = (() => {
+    const rawNodeName = message.nodeName?.trim() || '';
+    if (/win|desktop-/i.test(rawNodeName) || /win/i.test(targetNodeId || '')) {
+      return 'Win';
+    }
+    return rawNodeName || targetNodeId;
+  })();
+  const sourceParts = authoritativeName
+    ? (isRemoteSender ? [compactRemoteLabel] : [])
+    : [
+        message.nodeName || (message.nodeId !== 'local' ? message.nodeId : '本机'),
+        message.taskTitle && message.taskTitle !== senderDisplayName ? message.taskTitle : null,
+      ].filter(Boolean);
+  const sourceLabel = sourceParts.join(' · ');
+
+  const renderArtifacts = (withTopBorder: boolean) => {
+    if (assetImages.length === 0 && fileArtifacts.length === 0) return null;
+    const singleImage = assetImages.length === 1;
+
+    return (
+      <>
+        {assetImages.length > 0 && (
+          <div
+            data-testid="group-chat-image-grid"
+            className={`${
+              isPureImageMessage ? '' : 'mt-2'
+            } ${singleImage ? 'flex' : 'flex flex-wrap gap-1.5'}`}
+          >
+            {assetImages.map((item) => (
+              <BubbleAssetImage
+                key={item.key}
+                item={item}
+                single={singleImage}
+                onPreview={({ src, filename }) => setLightboxImage({ src, filename })}
+                onFallbackOpen={(path, targetNodeId) => onOpenArtifact(path, targetNodeId)}
+              />
+            ))}
+          </div>
+        )}
+
+        {fileArtifacts.length > 0 && (
+          <div
+            className={
+              withTopBorder || assetImages.length > 0
+                ? 'mt-2 flex flex-wrap gap-1.5 border-t border-border/35 pt-2'
+                : 'mt-2 flex flex-wrap gap-1.5 pt-0.5'
+            }
+          >
+            {fileArtifacts.map(({ path, nodeId, displayName, key }) => {
+              const isImg = isImageArtifactPath(path);
+              return (
+                <button
+                  key={key}
+                  type="button"
+                  title={`在工作区打开 ${path}`}
+                  onClick={() => onOpenArtifact(path, nodeId)}
+                  className="inline-flex max-w-full items-center gap-1.5 rounded-lg border border-border/70 bg-background/85 px-2.5 py-1 font-mono text-[11px] text-foreground/90 shadow-sm transition-all hover:border-primary/50 hover:bg-primary/10 hover:text-primary"
+                >
+                  {isImg ? (
+                    <ImageIcon className="h-3.5 w-3.5 shrink-0 text-primary/80" />
+                  ) : (
+                    <FileCode2 className="h-3.5 w-3.5 shrink-0 text-primary/80" />
+                  )}
+                  <span className="truncate">{displayName}</span>
+                </button>
+              );
+            })}
+          </div>
+        )}
+
+        {lightboxImage && (
+          <ImageLightboxModal
+            src={lightboxImage.src}
+            filename={lightboxImage.filename}
+            onClose={() => setLightboxImage(null)}
+          />
+        )}
+      </>
+    );
+  };
+
+  // 1. System notice: lightweight centered gray pill for join/leave/lifecycle notices, full card for fallback/alert notices.
+  if (isSystem) {
+    const isAlert = Boolean(message.needsUserAttention);
+    const hasRichExtras =
+      assetImages.length > 0
+      || fileArtifacts.length > 0
+      || Boolean(message.background?.trim());
+    const isCompactSystemNotice =
+      !isAlert
+      && message.kind !== 'system_fallback'
+      && !hasRichExtras;
+
+    if (isCompactSystemNotice) {
+      return (
+        <article
+          data-testid={`group-message-${message.id}`}
+          data-sender-type={message.senderType}
+          data-message-kind={message.kind}
+          data-bubble-align="center"
+          data-system-compact="true"
+          data-grouped="false"
+          className="flex w-full justify-center py-0.5"
+        >
+          <div className="inline-flex max-w-[85%] items-center gap-1.5 rounded-full bg-muted/55 px-3 py-0.5 text-[11px] leading-snug text-muted-foreground">
+            <span className="break-words text-center">{message.content}</span>
+            {timeLabel && (
+              <time
+                className="font-pixel shrink-0 text-[9px] text-muted-foreground/65"
+                dateTime={message.createdAt}
+              >
+                {timeLabel}
+              </time>
+            )}
+          </div>
+        </article>
+      );
+    }
+
+    return (
+      <article
+        data-testid={`group-message-${message.id}`}
+        data-sender-type={message.senderType}
+        data-message-kind={message.kind}
+        data-bubble-align="center"
+        data-grouped="false"
+        className="flex w-full justify-center py-0.5"
+      >
+        <div
+          className={`w-fit max-w-[80%] border text-xs transition-colors ${
+            isAlert
+              ? 'rounded-lg border-destructive/40 bg-destructive/10 px-4 py-2.5 shadow-sm'
+              : 'rounded-lg border-border/60 bg-muted/45 px-3.5 py-1.5'
+          }`}
+        >
+          <header className="mb-1 flex flex-wrap items-center justify-center gap-1.5 text-[11px]">
+            <span
+              className={`inline-flex items-center gap-1 font-medium ${
+                isAlert ? 'text-destructive' : 'text-muted-foreground'
+              }`}
+            >
+              {isAlert ? (
+                <AlertTriangle className="h-3 w-3 shrink-0" />
+              ) : (
+                <Info className="h-3 w-3 shrink-0" />
+              )}
+              <span>系统提示</span>
+            </span>
+
+            {sourceLabel && (
+              <button
+                type="button"
+                disabled={!message.taskId || !onFocusTask}
+                onClick={() => {
+                  if (message.taskId && onFocusTask) {
+                    onFocusTask(message.taskId, message.nodeId);
+                  }
+                }}
+                className="truncate text-[11px] text-muted-foreground/85 transition-colors hover:text-primary disabled:cursor-default disabled:hover:text-muted-foreground/85"
+              >
+                · {sourceLabel}
+              </button>
+            )}
+
+            {timeLabel && (
+              <time className="font-pixel text-[9px] text-muted-foreground/75" dateTime={message.createdAt}>
+                {timeLabel}
+              </time>
+            )}
+          </header>
+
+          <CollapsibleContent
+            key={`content:${message.id}`}
+            maxHeightPx={COLLAPSED_CONTENT_MAX_HEIGHT_PX}
+            fadeFromClass={isAlert ? 'from-destructive/10 via-destructive/5' : 'from-muted via-muted/80'}
+            contentSignature={message.content}
+            testId="group-message-body"
+          >
+            <div className={`${GROUP_MARKDOWN_PROSE_CLASS} text-center`}>
+              <ReactMarkdown remarkPlugins={REMARK_PLUGINS}>{message.content}</ReactMarkdown>
+            </div>
+          </CollapsibleContent>
+
+          {renderArtifacts(true)}
+        </div>
+      </article>
+    );
+  }
+
+  // 2. User-authored message: right-aligned primary bubble + right Poké Ball trainer avatar.
+  if (isUser) {
+    return (
+      <article
+        data-testid={`group-message-${message.id}`}
+        data-sender-type={message.senderType}
+        data-message-kind={message.kind}
+        data-bubble-align="right"
+        data-grouped={grouped ? 'true' : 'false'}
+        className={`flex w-full items-start justify-end gap-2.5 ${grouped ? '-mt-2' : ''}`}
+      >
+        <div className="flex min-w-0 max-w-[min(74%,640px)] flex-col items-end">
+          {!grouped && (
+            <header className="mb-1 flex items-center justify-end gap-2 px-1">
+              {timeLabel && (
+                <time className="font-pixel text-[9px] text-muted-foreground/80" dateTime={message.createdAt}>
+                  {timeLabel}
+                </time>
+              )}
+              <span className="text-xs font-medium text-foreground/85">
+                {message.senderName || '我'}
+              </span>
+            </header>
+          )}
+
+          <div className="w-fit max-w-full rounded-lg rounded-tr-sm border border-primary/25 bg-primary/15 px-3.5 py-2 text-[13px] shadow-sm transition-colors">
+            {!isPureImageMessage && (
+              <CollapsibleContent
+                key={`content:${message.id}`}
+                maxHeightPx={COLLAPSED_CONTENT_MAX_HEIGHT_PX}
+                fadeFromClass="from-background via-background/85"
+                contentSignature={message.content}
+                testId="group-message-body"
+              >
+                <div className={GROUP_MARKDOWN_PROSE_CLASS}>
+                  <ReactMarkdown remarkPlugins={REMARK_PLUGINS}>{message.content}</ReactMarkdown>
+                </div>
+              </CollapsibleContent>
+            )}
+
+            {renderArtifacts(!isPureImageMessage)}
+          </div>
+        </div>
+
+        {grouped ? (
+          <span aria-hidden="true" className="h-8 w-8 shrink-0" />
+        ) : (
+          <PokeBallAvatar size="lg" className="mt-0.5" />
+        )}
+      </article>
+    );
+  }
+
+  // 3. Owner (_friday) & Agent member messages: left-aligned Pokémon avatar + clean bubble.
+  const hasRichBlock = isReport
+    || message.content.includes('```')
+    || message.content.includes('\n|');
+  const columnWidthClass = hasRichBlock ? 'max-w-[min(88%,780px)]' : 'max-w-[min(78%,680px)]';
+  const bubbleSurfaceClass = isOwner
+    ? 'border-border/70 border-l-2 border-l-primary/70 bg-card'
+    : 'border-border/60 bg-card';
+  const canOpenTerminal = Boolean(onOpenTerminal && dmTaskId);
+  const canStartDm = Boolean(!canOpenTerminal && onStartDirectMessage && dmTaskId);
+  const handleAvatarOrSenderClick = () => {
+    if (!dmTaskId) return;
+    if (onOpenTerminal) {
+      onOpenTerminal({
+        taskId: dmTaskId,
+        nodeId: targetNodeId,
+        sessionId: message.sessionId ?? null,
+        provider: message.provider ?? null,
+        label: senderDisplayName || message.taskTitle || dmTaskId,
+      });
+      return;
+    }
+    if (onStartDirectMessage) {
+      onStartDirectMessage({
+        toTaskId: dmTaskId,
+        toNodeId: targetNodeId,
+        ...(message.sessionId ? { toSessionId: message.sessionId } : {}),
+      });
+    }
+  };
+  const isActionableSender = canOpenTerminal || canStartDm;
+  const senderActionTitle = canOpenTerminal ? '打开终端 CLI' : '点击发起单聊';
+  const avatarActionAriaLabel = canOpenTerminal
+    ? `打开 ${senderDisplayName} 终端 CLI`
+    : `与 ${senderDisplayName} 发起单聊`;
+  const avatarActionTestId = canOpenTerminal
+    ? `group-message-avatar-terminal-${message.id}`
+    : `group-message-avatar-dm-${message.id}`;
+  const senderActionTestId = canOpenTerminal
+    ? `group-message-sender-terminal-${message.id}`
+    : `group-message-sender-dm-${message.id}`;
+
+  return (
+    <article
+      data-testid={`group-message-${message.id}`}
+      data-sender-type={message.senderType}
+      data-message-kind={message.kind}
+      data-bubble-align="left"
+      data-grouped={grouped ? 'true' : 'false'}
+      className={`flex w-full items-start justify-start gap-2.5 ${grouped ? '-mt-2' : ''}`}
+    >
+      {grouped ? (
+        <span aria-hidden="true" className="h-8 w-8 shrink-0" />
+      ) : isActionableSender ? (
+        <button
+          type="button"
+          data-testid={avatarActionTestId}
+          title={senderActionTitle}
+          aria-label={avatarActionAriaLabel}
+          onClick={handleAvatarOrSenderClick}
+          className="mt-0.5 shrink-0 cursor-pointer rounded-md transition-transform hover:scale-105 focus:outline-none focus-visible:ring-2 focus-visible:ring-primary/50"
+        >
+          <PokemonAvatar
+            taskId={isOwner ? '_friday' : message.taskId}
+            nodeId={targetNodeId}
+            sessionId={message.sessionId}
+            avatarPokemonId={resolvedAvatarPokemonId}
+            label={senderDisplayName || message.taskTitle}
+            size="lg"
+          />
+        </button>
+      ) : (
+        <PokemonAvatar
+          taskId={isOwner ? '_friday' : message.taskId}
+          nodeId={targetNodeId}
+          sessionId={message.sessionId}
+          avatarPokemonId={resolvedAvatarPokemonId}
+          label={senderDisplayName || message.taskTitle}
+          size="lg"
+          className="mt-0.5"
+        />
+      )}
+
+      <div className={`flex min-w-0 ${columnWidthClass} flex-col items-start`}>
+        {!grouped && (
+          <header className="mb-1 flex flex-wrap items-center gap-1.5 px-0.5">
+            {isActionableSender ? (
+              <button
+                type="button"
+                data-testid={senderActionTestId}
+                title={senderActionTitle}
+                onClick={handleAvatarOrSenderClick}
+                className="cursor-pointer truncate text-xs font-semibold text-foreground transition-colors hover:text-primary hover:underline"
+              >
+                {senderDisplayName}
+              </button>
+            ) : (
+              <span className="truncate text-xs font-semibold text-foreground">
+                {senderDisplayName}
+              </span>
+            )}
+
+            {isOwner && (
+              <span className="rounded-sm bg-primary/15 px-1.5 py-0.5 text-[10px] font-semibold leading-none text-primary">
+                群主
+              </span>
+            )}
+
+            {!isOwner && sourceLabel && (
+              <button
+                type="button"
+                disabled={!message.taskId || !onFocusTask}
+                onClick={() => {
+                  if (message.taskId && onFocusTask) {
+                    onFocusTask(message.taskId, message.nodeId);
+                  }
+                }}
+                title={`点击定位到 ${sourceLabel}`}
+                className="max-w-[320px] truncate text-[11px] text-muted-foreground/80 transition-colors hover:text-primary disabled:cursor-default disabled:hover:text-muted-foreground/80"
+              >
+                · {sourceLabel}
+              </button>
+            )}
+
+            {message.needsUserAttention && (
+              <span className="rounded-sm bg-destructive/15 px-1.5 py-0.5 text-[10px] font-medium leading-none text-destructive">
+                需关注
+              </span>
+            )}
+
+            {timeLabel && (
+              <time className="font-pixel text-[9px] text-muted-foreground/75" dateTime={message.createdAt}>
+                {timeLabel}
+              </time>
+            )}
+          </header>
+        )}
+
+        <div
+          className={`w-fit max-w-full rounded-lg rounded-tl-sm border px-3.5 py-2 text-[13px] shadow-sm transition-colors ${bubbleSurfaceClass} ${
+            isReport ? 'min-w-[min(320px,100%)]' : ''
+          }`}
+        >
+          {isReport ? (
+            <div data-testid="group-report-card" className="space-y-2">
+              {message.background && (
+                <div className="rounded-lg border border-border/50 bg-background/60 px-3 py-2">
+                  <div className="mb-0.5 text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
+                    背景
+                  </div>
+                  <CollapsibleContent
+                    key={`bg:${message.id}`}
+                    maxHeightPx={COLLAPSED_BACKGROUND_MAX_HEIGHT_PX}
+                    fadeFromClass="from-background via-background/85"
+                    contentSignature={message.background}
+                    testId="group-report-background"
+                  >
+                    <p className="whitespace-pre-wrap break-words text-[13px] leading-relaxed text-foreground/90">
+                      {message.background}
+                    </p>
+                  </CollapsibleContent>
+                </div>
+              )}
+
+              {message.conclusion && (
+                <div className="rounded-lg border border-border/50 bg-background/80 px-3 py-2">
+                  <div className="mb-0.5 text-[11px] font-semibold uppercase tracking-wide text-primary">
+                    结论
+                  </div>
+                  <CollapsibleContent
+                    key={`conclusion:${message.id}`}
+                    maxHeightPx={COLLAPSED_CONTENT_MAX_HEIGHT_PX}
+                    fadeFromClass="from-background via-background/85"
+                    contentSignature={message.conclusion}
+                    testId="group-report-conclusion"
+                  >
+                    <div className={GROUP_MARKDOWN_PROSE_CLASS}>
+                      <ReactMarkdown remarkPlugins={REMARK_PLUGINS}>{message.conclusion}</ReactMarkdown>
+                    </div>
+                  </CollapsibleContent>
+                </div>
+              )}
+            </div>
+          ) : !isPureImageMessage ? (
+            <CollapsibleContent
+              key={`content:${message.id}`}
+              maxHeightPx={COLLAPSED_CONTENT_MAX_HEIGHT_PX}
+              fadeFromClass="from-card via-card/90"
+              contentSignature={message.content}
+              testId="group-message-body"
+            >
+              <div className={GROUP_MARKDOWN_PROSE_CLASS}>
+                <ReactMarkdown remarkPlugins={REMARK_PLUGINS}>{message.content}</ReactMarkdown>
+              </div>
+            </CollapsibleContent>
+          ) : null}
+
+          {renderArtifacts(!isReport && !isPureImageMessage)}
+        </div>
+      </div>
+    </article>
+  );
+}

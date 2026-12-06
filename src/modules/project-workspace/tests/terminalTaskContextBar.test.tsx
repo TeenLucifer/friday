@@ -1,0 +1,926 @@
+import { act, fireEvent, render, screen, within } from '@testing-library/react';
+import type { IDockviewHeaderActionsProps, IWatermarkPanelProps } from 'dockview-react';
+import { useEffect, useState } from 'react';
+import type { ReactNode } from 'react';
+import { afterEach, expect, test, vi } from 'vitest';
+
+import { PaletteOpsProvider } from '@/modules/command-palette';
+import {
+  DockActionsProvider,
+  DockHeaderActions,
+  DockLeftHeaderActions,
+  DockWatermark,
+} from '@/modules/project-workspace/WorkspaceDockPanels';
+import WorkspaceMain from '@/modules/project-workspace/WorkspaceMain';
+import { UiPreferencesProvider, useSetUiPreference } from '@/shared/context/UiPreferencesContext';
+import type { Project, WorkbenchNodeInfo, WorkbenchTask } from '@/shared/types';
+
+const TASK_ALPHA: WorkbenchTask = {
+  id: 'task-alpha',
+  title: 'ADAS 开发',
+  status: 'in_progress',
+  priority: 'high',
+  repos: ['adas-repo'],
+  sessions: [{ provider: 'agy', id: 'sess-alpha', label: '主对话' }],
+  createdAt: '2026-12-01T00:00:00.000Z',
+  updatedAt: '2026-12-04T00:00:00.000Z',
+  checklist: { done: 0, total: 0 },
+  taskDir: '/Users/wangjintao/workbench/tasks/task-alpha',
+  readmePath: '/Users/wangjintao/workbench/tasks/task-alpha/README.md',
+  files: [],
+};
+
+const TASK_BETA: WorkbenchTask = {
+  id: 'task-beta',
+  title: '任务管理系统',
+  status: 'in_progress',
+  priority: 'medium',
+  repos: ['claudecodeui'],
+  sessions: [{ provider: 'codex', id: 'sess-beta', label: '前端改造' }],
+  createdAt: '2026-12-01T00:00:00.000Z',
+  updatedAt: '2026-12-04T00:00:00.000Z',
+  checklist: { done: 0, total: 0 },
+  taskDir: '/Users/wangjintao/workbench/tasks/task-beta',
+  readmePath: '/Users/wangjintao/workbench/tasks/task-beta/README.md',
+  files: [],
+};
+
+const harness = vi.hoisted(() => ({
+  registeredWorkspaceActions: null as null | {
+    openKanban: () => void;
+    openTeamBoard?: () => void;
+    openTaskFile: (filePath: string, nodeId?: string) => void;
+    openTaskSession: (
+      binding: { provider: 'agy' | 'codex' | 'claude' | 'cursor'; id: string; label?: string },
+      preferredRepo?: string,
+      taskId?: string,
+      nodeId?: string,
+    ) => void;
+    launchTaskTerminal: (options: {
+      taskId: string;
+      repoName?: string;
+      provider?: 'agy' | 'codex' | 'claude' | 'cursor';
+      isPlainShell?: boolean;
+      nodeId?: string;
+      agentId?: string;
+      cwd?: string;
+      label?: string;
+    }) => void;
+  },
+  openGroupChatCallback: null as null | (() => void),
+  nodes: [
+    { id: 'local', name: 'MacBook', displayName: 'MacBook', status: 'online', isLocal: true },
+  ] as WorkbenchNodeInfo[],
+  mockAgentsUpdate: vi.fn(async (..._args: unknown[]) => new Response(JSON.stringify({ ok: true }), { status: 200 })),
+  dockApi: null as null | {
+    addPanel: (item: { id: string; component: string; title: string; params?: Record<string, unknown> }) => void;
+    removePanel: (id: string) => void;
+    panels: Array<{
+      id: string;
+      component: string;
+      title?: string;
+      params?: Record<string, unknown>;
+      api?: { close: () => void };
+    }>;
+  },
+  killSpiesByTerminalId: new Map<string, ReturnType<typeof vi.fn>>(),
+}));
+
+vi.mock('@/shared/api', async (importOriginal) => {
+  const actual = (await importOriginal()) as Record<string, unknown>;
+  const actualApi = actual.api as Record<string, unknown>;
+  return {
+    ...actual,
+    api: {
+      ...actualApi,
+      agents: {
+        ...(actualApi.agents as Record<string, unknown>),
+        update: (...args: unknown[]) => harness.mockAgentsUpdate(...args),
+      },
+    },
+  };
+});
+
+vi.mock('@/shared/context/ThemeContext', () => ({ useTheme: () => ({ isDarkMode: true }) }));
+
+vi.mock('@/modules/group-chat', async (importOriginal) => {
+  const actual = (await importOriginal()) as Record<string, unknown>;
+  return {
+    ...actual,
+    GroupChatPanel: () => <div data-testid="mock-group-chat-panel">聊天室</div>,
+    GroupChatToggleButton: () => null,
+    useGroupChatOptional: () => ({
+      setPanelActive: vi.fn(),
+      registerOpenGroupChatPanel: (fn: () => void) => {
+        harness.openGroupChatCallback = fn;
+        return () => {
+          harness.openGroupChatCallback = null;
+        };
+      },
+    }),
+  };
+});
+
+vi.mock('@/modules/agents', async (importOriginal) => {
+  const actual = (await importOriginal()) as Record<string, unknown>;
+  return {
+    ...actual,
+    TeamBoard: () => <div data-testid="mock-team-board">团队看板</div>,
+  };
+});
+
+vi.mock('@/modules/nodes', () => ({
+  useNodes: () => ({
+    nodes: harness.nodes,
+    activeNodeId: 'local',
+    activeNode: harness.nodes[0] ?? { id: 'local', name: 'MacBook', displayName: 'MacBook', status: 'online', isLocal: true },
+    setActiveNodeId: vi.fn(),
+    isLoading: false,
+    refreshNodes: vi.fn(),
+    getSelfPairingInfo: vi.fn(),
+    createNode: vi.fn(),
+    updateNode: vi.fn(),
+    deleteNode: vi.fn(),
+    testNode: vi.fn(),
+    getNodeLabel: () => 'MacBook',
+  }),
+}));
+
+vi.mock('@/modules/tasks/KanbanBoard', () => ({
+  default: () => <div data-testid="mock-kanban-board">任务看板</div>,
+}));
+
+vi.mock('@/modules/tasks/context/TasksContext', () => ({
+  useTasks: () => ({
+    tasks: [TASK_ALPHA, TASK_BETA],
+    localFridayTask: null,
+    activeNodeId: 'local',
+    focusedNodeId: 'local',
+    availableRepos: [
+      { name: 'adas-repo', path: '/Users/wangjintao/workbench/adas-repo', projectId: 'p-adas' },
+      { name: 'claudecodeui', path: '/Users/wangjintao/workbench/claudecodeui', projectId: 'p-ui' },
+    ],
+    workbenchRoot: '/Users/wangjintao/workbench',
+    workbenchProjectId: 'mac-wb',
+    selectedTaskId: 'task-alpha',
+    setSelectedTaskId: vi.fn(),
+    setFocusedTask: vi.fn(),
+    getNodeSnapshot: () => ({
+      tasks: [TASK_ALPHA, TASK_BETA],
+      availableRepos: [
+        { name: 'adas-repo', path: '/Users/wangjintao/workbench/adas-repo', projectId: 'p-adas' },
+        { name: 'claudecodeui', path: '/Users/wangjintao/workbench/claudecodeui', projectId: 'p-ui' },
+      ],
+      workbenchRoot: '/Users/wangjintao/workbench',
+      workbenchProjectId: 'mac-wb',
+      repoGitSummaries: {
+        'adas-repo': { branch: 'main', added: 2, modified: 1, deleted: 0, total: 3 },
+        claudecodeui: { branch: 'main', added: 0, modified: 5, deleted: 0, total: 5 },
+      },
+      isLoading: false,
+      error: null,
+      isOffline: false,
+    }),
+    activeRepoDrawer: null,
+    openRepoDrawer: vi.fn(),
+    toggleRepoDrawer: vi.fn(),
+    toggleRepoByName: vi.fn(),
+    repoGitSummaries: {
+      'adas-repo': { branch: 'main', added: 2, modified: 1, deleted: 0, total: 3 },
+      claudecodeui: { branch: 'main', added: 0, modified: 5, deleted: 0, total: 5 },
+    },
+    isLoading: false,
+    error: null,
+    refreshTasks: vi.fn(),
+    createTask: vi.fn(),
+    updateTask: vi.fn(),
+    bindSession: vi.fn(),
+    renameSession: vi.fn(),
+    unbindSession: vi.fn(),
+    deleteTask: vi.fn(),
+    workspaceActions: {
+      openKanban: vi.fn(),
+      openTaskFile: vi.fn(),
+      openTaskSession: vi.fn(),
+      launchTaskTerminal: vi.fn(),
+      syncSessionTabTitle: vi.fn(),
+    },
+    registerWorkspaceActions: (actions: typeof harness.registeredWorkspaceActions) => {
+      harness.registeredWorkspaceActions = actions;
+      return () => {
+        harness.registeredWorkspaceActions = null;
+      };
+    },
+  }),
+}));
+
+vi.mock('@/modules/project-workspace/WorkspaceErrorBoundary', () => ({
+  default: ({ children }: { children: ReactNode }) => children,
+}));
+
+vi.mock('@/modules/code-editor', () => ({
+  CodeEditor: () => <div data-testid="editor" />,
+}));
+
+vi.mock('@/modules/project-workspace/WorkspaceTerminal', () => {
+  function MockWorkspaceTerminal({
+    project,
+    session,
+    initialTerminalId,
+    isPlainShell,
+    onRegisterKill,
+  }: {
+    project: Project;
+    session?: { id: string } | null;
+    initialTerminalId?: string;
+    isPlainShell?: boolean;
+    onRegisterKill?: (kill: () => void) => () => void;
+  }) {
+    useEffect(() => {
+      if (!onRegisterKill) return undefined;
+      const key = isPlainShell ? 'plain' : (session?.id || initialTerminalId || 'unknown');
+      const spy = vi.fn();
+      harness.killSpiesByTerminalId.set(key, spy);
+      return onRegisterKill(spy);
+    }, [initialTerminalId, isPlainShell, onRegisterKill, session?.id]);
+    return <div data-testid="mock-terminal">{project.displayName}</div>;
+  }
+  return { default: MockWorkspaceTerminal };
+});
+
+vi.mock('dockview-react', () => {
+  type PanelItem = {
+    id: string;
+    component: string;
+    title: string;
+    params?: Record<string, unknown>;
+    api?: {
+      id: string;
+      component: string;
+      isActive: boolean;
+      isVisible: boolean;
+      isGroupActive: boolean;
+      setActive: ReturnType<typeof vi.fn>;
+      setTitle: ReturnType<typeof vi.fn>;
+      close: () => void;
+      updateParameters: ReturnType<typeof vi.fn>;
+      onDidActiveChange: () => { dispose: () => void };
+      onDidVisibilityChange: () => { dispose: () => void };
+    };
+  };
+
+  function MockDockview({
+    components,
+    watermarkComponent: WatermarkComponent,
+    onReady,
+  }: {
+    components: Record<string, (props: Record<string, unknown>) => ReactNode>;
+    watermarkComponent?: (props: IWatermarkPanelProps) => ReactNode;
+    onReady: (event: { api: Record<string, unknown> }) => void;
+  }) {
+    const [panels, setPanels] = useState<PanelItem[]>([]);
+    useEffect(() => {
+      const currentPanels: PanelItem[] = [];
+      const removeListeners = new Set<(panel: PanelItem) => void>();
+      const activePanelListeners = new Set<(event: { panel?: PanelItem }) => void>();
+      const removePanelById = (id: string) => {
+        const index = currentPanels.findIndex((panel) => panel.id === id);
+        if (index < 0) return;
+        const [removed] = currentPanels.splice(index, 1);
+        setPanels([...currentPanels]);
+        removeListeners.forEach((listener) => listener(removed));
+        const nextActive = currentPanels[currentPanels.length - 1];
+        activePanelListeners.forEach((listener) => listener({ panel: nextActive }));
+      };
+      const dockApi = {
+        get groups() {
+          return [{ id: 'g1', api: { isMaximized: () => false } }];
+        },
+        get activeGroup() {
+          return { id: 'g1', api: { isMaximized: () => false } };
+        },
+        get panels() {
+          return currentPanels;
+        },
+        getPanel: (id: string) => currentPanels.find((panel) => panel.id === id),
+        addPanel: (item: PanelItem) => {
+          const panel: PanelItem = {
+            ...item,
+            api: {
+              id: item.id,
+              component: item.component,
+              isActive: true,
+              isVisible: true,
+              isGroupActive: true,
+              setActive: vi.fn(),
+              setTitle: vi.fn(),
+              close: () => removePanelById(item.id),
+              updateParameters: vi.fn(),
+              onDidActiveChange: () => ({ dispose: () => undefined }),
+              onDidVisibilityChange: () => ({ dispose: () => undefined }),
+            },
+          };
+          currentPanels.push(panel);
+          setPanels([...currentPanels]);
+          return panel;
+        },
+        removePanel: removePanelById,
+        onDidRemovePanel: (listener: (panel: PanelItem) => void) => {
+          removeListeners.add(listener);
+          return { dispose: () => removeListeners.delete(listener) };
+        },
+        onDidActivePanelChange: (listener: (event: { panel?: PanelItem }) => void) => {
+          activePanelListeners.add(listener);
+          return { dispose: () => activePanelListeners.delete(listener) };
+        },
+        onDidMaximizedGroupChange: () => ({ dispose: () => undefined }),
+      };
+      harness.dockApi = dockApi;
+      onReady({ api: dockApi });
+    }, [onReady]);
+
+    return (
+      <div data-testid="mock-dockview">
+        {panels.length === 0 && WatermarkComponent ? (
+          <WatermarkComponent
+            containerApi={{} as IWatermarkPanelProps['containerApi']}
+          />
+        ) : null}
+        {panels.map((panel) => {
+          const Component = components[panel.component];
+          return Component ? (
+            <div key={panel.id} data-testid={`dock-panel-${panel.component}-${panel.id}`}>
+              <Component
+                api={panel.api}
+                containerApi={{
+                  hasMaximizedGroup: () => false,
+                  onDidMaximizedGroupChange: () => ({ dispose: () => undefined }),
+                }}
+                params={panel.params ?? {}}
+              />
+            </div>
+          ) : null;
+        })}
+      </div>
+    );
+  }
+
+  return {
+    DockviewReact: MockDockview,
+    themeDracula: {},
+    themeLight: {},
+  };
+});
+
+const MAC_PROJECT: Project = {
+  projectId: 'mac-wb',
+  path: '/Users/wangjintao/workbench',
+  fullPath: '/Users/wangjintao/workbench',
+  displayName: 'workbench',
+};
+
+afterEach(() => {
+  harness.registeredWorkspaceActions = null;
+  harness.openGroupChatCallback = null;
+  harness.dockApi = null;
+  harness.nodes = [
+    { id: 'local', name: 'MacBook', displayName: 'MacBook', status: 'online', isLocal: true },
+  ];
+  harness.killSpiesByTerminalId.clear();
+});
+
+test('shows FRIDAY pixel home watermark on fresh load, opens Kanban via home entry without global context bar, and renders per-task context bars inside split terminals', () => {
+  render(
+    <PaletteOpsProvider>
+      <WorkspaceMain
+        projects={[MAC_PROJECT]}
+        selectedProject={MAC_PROJECT}
+        selectedSession={null}
+        activeTab="shell"
+        setActiveTab={vi.fn()}
+        isMobile={false}
+        onMenuClick={vi.fn()}
+        isLoading={false}
+        onShowSettings={vi.fn()}
+        newSessionTrigger={0}
+        onProjectSelect={vi.fn()}
+        onProjectsRefresh={vi.fn()}
+        onRenameSession={vi.fn(async () => true)}
+      />
+    </PaletteOpsProvider>,
+  );
+
+  // 1. Fresh load defaults to the FRIDAY dark-silver pixel home screen (dino + silver logo + drifting sprites, 0 open tabs).
+  const home = screen.getByTestId('friday-home-watermark');
+  expect(home).toBeTruthy();
+  expect(screen.queryByTestId('mock-kanban-board')).toBeNull();
+  expect(screen.queryByTestId('workspace-task-context-bar')).toBeNull();
+  expect(within(home).getByTestId('pixel-dino-mark')).toBeTruthy();
+  const logoSvg = within(home).getByRole('img', { name: 'FRIDAY' });
+  expect(logoSvg.getAttribute('viewBox')).toBe('0 0 186 59');
+  expect(logoSvg.getAttribute('shape-rendering')).toBe('crispEdges');
+  expect(logoSvg.getAttribute('data-variant')).toBe('silver');
+  expect(logoSvg.innerHTML).toContain('#9aa4c2');
+  const spriteBackdrop = within(home).getByTestId('friday-home-sprite-backdrop');
+  expect(spriteBackdrop.getAttribute('aria-hidden')).toBe('true');
+  expect(spriteBackdrop.className).toContain('opacity-15');
+  expect(spriteBackdrop.className).toContain('dark:opacity-20');
+  const spriteImages = spriteBackdrop.querySelectorAll('img[src^="/avatars/pokemon/"]');
+  expect(spriteImages.length).toBeGreaterThanOrEqual(32);
+  expect(spriteImages[0]?.className).toMatch(/\bh-(20|24)\b/);
+
+  // 1b. Clicking the `项目` quick-entry opens Kanban with NO global WorkspaceTaskContextBar.
+  fireEvent.click(screen.getByTestId('home-entry-projects'));
+  expect(screen.getByTestId('mock-kanban-board')).toBeTruthy();
+  expect(screen.queryByTestId('workspace-task-context-bar')).toBeNull();
+
+  // 2. Opening Group Chat tab also has NO WorkspaceTaskContextBar.
+  act(() => {
+    harness.openGroupChatCallback?.();
+  });
+  expect(screen.getByTestId('mock-group-chat-panel')).toBeTruthy();
+  expect(screen.queryByTestId('workspace-task-context-bar')).toBeNull();
+
+  // 3. Opening two different task terminals renders two independent context bars inside each terminal panel.
+  act(() => {
+    harness.registeredWorkspaceActions?.openTaskSession(
+      { provider: 'agy', id: 'sess-alpha', label: '主对话' },
+      'adas-repo',
+      'task-alpha',
+      'local',
+    );
+    harness.registeredWorkspaceActions?.openTaskSession(
+      { provider: 'codex', id: 'sess-beta', label: '前端改造' },
+      'claudecodeui',
+      'task-beta',
+      'local',
+    );
+  });
+
+  const alphaPanel = screen.getByTestId('dock-panel-terminal-session:sess-alpha');
+  const betaPanel = screen.getByTestId('dock-panel-terminal-session:sess-beta');
+
+  const alphaBar = within(alphaPanel).getByTestId('workspace-task-context-bar');
+  const betaBar = within(betaPanel).getByTestId('workspace-task-context-bar');
+
+  expect(alphaBar.getAttribute('data-task-id')).toBe('task-alpha');
+  expect(within(alphaBar).getByText('ADAS 开发')).toBeTruthy();
+  expect(within(alphaBar).getByRole('button', { name: /adas-repo/ }).textContent).toContain('3');
+  expect(within(alphaBar).getByRole('button', { name: 'AGENTS.md' })).toBeTruthy();
+  expect(within(alphaBar).getByRole('button', { name: 'README' })).toBeTruthy();
+  expect(within(alphaBar).queryByText('任务管理系统')).toBeNull();
+
+  expect(betaBar.getAttribute('data-task-id')).toBe('task-beta');
+  expect(within(betaBar).getByText('任务管理系统')).toBeTruthy();
+  expect(within(betaBar).getByRole('button', { name: /claudecodeui/ }).textContent).toContain('5');
+  expect(within(betaBar).getByRole('button', { name: 'AGENTS.md' })).toBeTruthy();
+  expect(within(betaBar).getByRole('button', { name: 'README' })).toBeTruthy();
+  expect(within(betaBar).queryByText('ADAS 开发')).toBeNull();
+
+  // 4. Plain non-task terminal renders NO context bar.
+  act(() => {
+    harness.dockApi?.addPanel({
+      id: 'terminal:plain-shell',
+      component: 'terminal',
+      title: 'Shell · workbench',
+      params: {
+        kind: 'terminal',
+        project: MAC_PROJECT,
+        session: null,
+        newSessionTrigger: 1,
+        terminalId: 'plain-shell',
+        nodeId: 'local',
+        isPlainShell: true,
+      },
+    });
+  });
+
+  const plainPanel = screen.getByTestId('dock-panel-terminal-terminal:plain-shell');
+  expect(within(plainPanel).queryByTestId('workspace-task-context-bar')).toBeNull();
+});
+
+test('DockHeaderActions declutters single-pane views (no +, dynamic maximize only when split/maximized, 0 buttons on single-pane Chat & Kanban)', () => {
+  const openNewTerminal = vi.fn();
+  const groupListeners = new Set<() => void>();
+  const groups: Array<{ id: string }> = [{ id: 'group-1' }];
+  const mockContainerApi = {
+    get groups() {
+      return groups;
+    },
+    onDidMaximizedGroupChange: () => ({ dispose: () => undefined }),
+    onDidAddGroup: (cb: () => void) => {
+      groupListeners.add(cb);
+      return { dispose: () => groupListeners.delete(cb) };
+    },
+    onDidRemoveGroup: (cb: () => void) => {
+      groupListeners.add(cb);
+      return { dispose: () => groupListeners.delete(cb) };
+    },
+  };
+  const mockGroup = {
+    id: 'group-1',
+    api: {
+      isMaximized: () => false,
+      maximize: vi.fn(),
+      exitMaximized: vi.fn(),
+    },
+  };
+
+  // 1. Single-pane terminal: only split right + split down (no +, no maximize).
+  const { rerender } = render(
+    <DockActionsProvider value={{ openKanban: vi.fn(), openGroupChat: vi.fn(), openNewTerminal }}>
+      <DockHeaderActions
+        {...({
+          activePanel: { id: 'term-1', api: { component: 'terminal' } },
+          containerApi: mockContainerApi,
+          group: mockGroup,
+        } as unknown as IDockviewHeaderActionsProps)}
+      />
+    </DockActionsProvider>,
+  );
+
+  expect(screen.queryByRole('button', { name: '打开任务看板' })).toBeNull();
+  expect(screen.queryByRole('button', { name: '新建终端' })).toBeNull();
+  expect(screen.queryByRole('button', { name: '最大化当前分屏' })).toBeNull();
+  expect(screen.getByRole('button', { name: '向右分屏' })).toBeTruthy();
+  expect(screen.getByRole('button', { name: '向下分屏' })).toBeTruthy();
+  expect(screen.getAllByRole('button').length).toBe(2);
+
+  // 2. Single-pane groupChat: completely empty (0 buttons).
+  rerender(
+    <DockActionsProvider value={{ openKanban: vi.fn(), openGroupChat: vi.fn(), openNewTerminal }}>
+      <DockHeaderActions
+        {...({
+          activePanel: { id: 'group-chat', api: { component: 'groupChat' } },
+          containerApi: mockContainerApi,
+          group: mockGroup,
+        } as unknown as IDockviewHeaderActionsProps)}
+      />
+    </DockActionsProvider>,
+  );
+  expect(screen.queryAllByRole('button').length).toBe(0);
+
+  // 3. Single-pane kanban: completely empty (0 buttons).
+  rerender(
+    <DockActionsProvider value={{ openKanban: vi.fn(), openGroupChat: vi.fn(), openNewTerminal }}>
+      <DockHeaderActions
+        {...({
+          activePanel: { id: 'kanban', api: { component: 'kanban' } },
+          containerApi: mockContainerApi,
+          group: mockGroup,
+        } as unknown as IDockviewHeaderActionsProps)}
+      />
+    </DockActionsProvider>,
+  );
+  expect(screen.queryAllByRole('button').length).toBe(0);
+
+  // 4. Multi-pane split (groups.length === 2): Maximize button appears dynamically via onDidAddGroup!
+  act(() => {
+    groups.push({ id: 'group-2' });
+    groupListeners.forEach((cb) => cb());
+  });
+  expect(screen.getByRole('button', { name: '最大化当前分屏' })).toBeTruthy();
+  expect(screen.getAllByRole('button').length).toBe(1);
+
+  // 5. Returning to single pane removes Maximize dynamically via onDidRemoveGroup!
+  act(() => {
+    groups.pop();
+    groupListeners.forEach((cb) => cb());
+  });
+  expect(screen.queryByRole('button', { name: '最大化当前分屏' })).toBeNull();
+});
+
+test('DockLeftHeaderActions keeps Dockview tab bar completely clean (no redundant expand button) in both expanded and collapsed states', () => {
+  const leftEl = document.createElement('div');
+  leftEl.getBoundingClientRect = () => ({ top: 0, left: 0, right: 400, bottom: 800, width: 400, height: 800, x: 0, y: 0, toJSON: () => ({}) });
+  const rightEl = document.createElement('div');
+  rightEl.getBoundingClientRect = () => ({ top: 0, left: 400, right: 800, bottom: 800, width: 400, height: 800, x: 400, y: 0, toJSON: () => ({}) });
+
+  const leftGroup = { id: 'group-left', element: leftEl };
+  const rightGroup = { id: 'group-right', element: rightEl };
+  const containerApi = {
+    groups: [leftGroup, rightGroup],
+    onDidAddGroup: () => ({ dispose: () => undefined }),
+    onDidRemoveGroup: () => ({ dispose: () => undefined }),
+    onDidLayoutChange: () => ({ dispose: () => undefined }),
+  };
+
+  function CollapseTrigger() {
+    const setPref = useSetUiPreference();
+    return (
+      <button type="button" data-testid="test-collapse-sidebar" onClick={() => setPref('sidebarVisible', false)}>
+        collapse
+      </button>
+    );
+  }
+
+  render(
+    <UiPreferencesProvider>
+      <DockActionsProvider value={{ isMobile: false, openKanban: vi.fn(), openGroupChat: vi.fn(), openNewTerminal: vi.fn() }}>
+        <CollapseTrigger />
+        <div data-testid="left-slot">
+          <DockLeftHeaderActions {...({ containerApi, group: leftGroup } as unknown as IDockviewHeaderActionsProps)} />
+        </div>
+        <div data-testid="right-slot">
+          <DockLeftHeaderActions {...({ containerApi, group: rightGroup } as unknown as IDockviewHeaderActionsProps)} />
+        </div>
+      </DockActionsProvider>
+    </UiPreferencesProvider>,
+  );
+
+  // Permanent 44px Activity Rail owns drawer expansion, so Dockview tab bar stays clean even after collapsing.
+  expect(screen.queryByTestId('dock-expand-sidebar-button')).toBeNull();
+  fireEvent.click(screen.getByTestId('test-collapse-sidebar'));
+  expect(within(screen.getByTestId('left-slot')).queryByTestId('dock-expand-sidebar-button')).toBeNull();
+  expect(within(screen.getByTestId('right-slot')).queryByTestId('dock-expand-sidebar-button')).toBeNull();
+});
+
+test('Ctrl+` shortcut opens a fresh terminal panel globally in WorkspaceMain', () => {
+  render(
+    <PaletteOpsProvider>
+      <WorkspaceMain
+        projects={[MAC_PROJECT]}
+        selectedProject={MAC_PROJECT}
+        selectedSession={null}
+        activeTab="shell"
+        setActiveTab={vi.fn()}
+        isMobile={false}
+        onMenuClick={vi.fn()}
+        isLoading={false}
+        onShowSettings={vi.fn()}
+        newSessionTrigger={0}
+        onProjectSelect={vi.fn()}
+        onProjectsRefresh={vi.fn()}
+        onRenameSession={vi.fn(async () => true)}
+      />
+    </PaletteOpsProvider>,
+  );
+
+  expect(screen.queryByTestId('mock-terminal')).toBeNull();
+  const keyEvent = new KeyboardEvent('keydown', {
+    key: '`',
+    code: 'Backquote',
+    ctrlKey: true,
+    bubbles: true,
+    cancelable: true,
+  });
+  act(() => {
+    window.dispatchEvent(keyEvent);
+  });
+  expect(keyEvent.defaultPrevented).toBe(true);
+  expect(screen.getByTestId('mock-terminal')).toBeTruthy();
+});
+
+test('Agent session terminal tab detaches without killing PTY on close, plain shell tab kills PTY on close, and manual Stop button kills & closes once', () => {
+  render(
+    <PaletteOpsProvider>
+      <WorkspaceMain
+        projects={[MAC_PROJECT]}
+        selectedProject={MAC_PROJECT}
+        selectedSession={null}
+        activeTab="shell"
+        setActiveTab={vi.fn()}
+        isMobile={false}
+        onMenuClick={vi.fn()}
+        isLoading={false}
+        onShowSettings={vi.fn()}
+        newSessionTrigger={0}
+        onProjectSelect={vi.fn()}
+        onProjectsRefresh={vi.fn()}
+        onRenameSession={vi.fn(async () => true)}
+      />
+    </PaletteOpsProvider>,
+  );
+
+  // 1. Open two Agent session terminals + one plain shell terminal.
+  act(() => {
+    harness.registeredWorkspaceActions?.openTaskSession(
+      { provider: 'agy', id: 'sess-alpha', label: '主对话' },
+      'adas-repo',
+      'task-alpha',
+      'local',
+    );
+    harness.registeredWorkspaceActions?.openTaskSession(
+      { provider: 'codex', id: 'sess-beta', label: '前端改造' },
+      'claudecodeui',
+      'task-beta',
+      'local',
+    );
+    window.dispatchEvent(
+      new KeyboardEvent('keydown', { key: '`', code: 'Backquote', ctrlKey: true, bubbles: true, cancelable: true }),
+    );
+  });
+
+  const terminalPanels = (harness.dockApi?.panels ?? []).filter((p) => p.component === 'terminal');
+  const alphaPanel = terminalPanels.find((p) => p.params?.taskId === 'task-alpha');
+  const betaPanel = terminalPanels.find((p) => p.params?.taskId === 'task-beta');
+  const plainPanel = terminalPanels.find((p) => p.params?.isPlainShell === true);
+  expect(alphaPanel).toBeTruthy();
+  expect(betaPanel).toBeTruthy();
+  expect(plainPanel).toBeTruthy();
+
+  const alphaKill = harness.killSpiesByTerminalId.get('sess-alpha');
+  const betaKill = harness.killSpiesByTerminalId.get('sess-beta');
+  const plainKill = harness.killSpiesByTerminalId.get('plain');
+  expect(alphaKill).toBeTruthy();
+  expect(betaKill).toBeTruthy();
+  expect(plainKill).toBeTruthy();
+
+  // 2. Closing Agent session tab alpha via `×` (removePanel) detaches cleanly WITHOUT calling killPanel!
+  act(() => {
+    harness.dockApi?.removePanel(alphaPanel!.id);
+  });
+  expect(alphaKill).toHaveBeenCalledTimes(0);
+
+  // 3. Closing plain shell tab via `×` (removePanel) DOES call killPanel!
+  act(() => {
+    harness.dockApi?.removePanel(plainPanel!.id);
+  });
+  expect(plainKill).toHaveBeenCalledTimes(1);
+
+  // 4. Clicking manual "停止后台 CLI 进程并关闭" on Agent tab beta kills PTY exactly once and closes the tab!
+  const betaNode = screen.getByTestId(`dock-panel-terminal-${betaPanel!.id}`);
+  const stopBtn = within(betaNode).getByTestId('context-bar-stop-process-button');
+  fireEvent.click(stopBtn);
+  expect(betaKill).toHaveBeenCalledTimes(1);
+  expect(screen.queryByTestId(`dock-panel-terminal-${betaPanel!.id}`)).toBeNull();
+});
+
+test('WorkspaceMain launchTaskTerminal with agentId/cwd/label binds real sessionId back to api.agents.update and emits friday:agents-changed', async () => {
+  harness.mockAgentsUpdate.mockClear();
+  const changedListener = vi.fn();
+  window.addEventListener('friday:agents-changed', changedListener);
+
+  try {
+    render(
+      <PaletteOpsProvider>
+        <WorkspaceMain
+          projects={[MAC_PROJECT]}
+          selectedProject={MAC_PROJECT}
+          selectedSession={null}
+          activeTab="shell"
+          setActiveTab={vi.fn()}
+          isMobile={false}
+          onMenuClick={vi.fn()}
+          isLoading={false}
+          onShowSettings={vi.fn()}
+          newSessionTrigger={0}
+          onProjectSelect={vi.fn()}
+          onProjectsRefresh={vi.fn()}
+          onRenameSession={vi.fn(async () => true)}
+        />
+      </PaletteOpsProvider>,
+    );
+
+    act(() => {
+      harness.registeredWorkspaceActions?.launchTaskTerminal({
+        taskId: 'agent-new-1',
+        provider: 'codex',
+        nodeId: 'local',
+        agentId: 'agent-new-1',
+        cwd: '/Users/wangjintao/workbench/agents/agent-new-1',
+        label: '新同学小蓝',
+      });
+    });
+
+    const agentPanel = (harness.dockApi?.panels ?? []).find(
+      (p) => p.component === 'terminal' && p.title === '新同学小蓝',
+    );
+    expect(agentPanel).toBeTruthy();
+    const params = agentPanel!.params as {
+      project: Project;
+      onSessionBound?: (panelId: string, sessionId: string, provider: string) => void;
+    };
+    expect(params.project.fullPath).toBe('/Users/wangjintao/workbench/agents/agent-new-1');
+
+    // Simulate CLI reporting real sessionId -> calls api.agents.update and fires friday:agents-changed!
+    await act(async () => {
+      params.onSessionBound?.(agentPanel!.id, 'real-sess-999', 'codex');
+      await Promise.resolve();
+    });
+
+    expect(harness.mockAgentsUpdate).toHaveBeenCalledTimes(1);
+    expect(harness.mockAgentsUpdate).toHaveBeenCalledWith(
+      'agent-new-1',
+      {
+        sessionId: 'real-sess-999',
+        provider: 'codex',
+        launchCwd: '/Users/wangjintao/workbench/agents/agent-new-1',
+      },
+      undefined,
+    );
+    expect(changedListener).toHaveBeenCalledTimes(1);
+  } finally {
+    window.removeEventListener('friday:agents-changed', changedListener);
+  }
+});
+
+test('FRIDAY pixel home watermark renders dynamic online nodes and navigates to Chat, Team, and Projects via its 3 buttons', () => {
+  harness.nodes = [
+    { id: 'local', name: 'MacBook Air', displayName: '王锦涛的MacBook Air', status: 'online', isLocal: true },
+    { id: 'win-1', name: 'Win工作机', displayName: 'Win工作机', status: 'online', isLocal: false },
+  ];
+
+  const activePanelEvents: string[] = [];
+  const handleActivePanel = (event: Event) => {
+    const comp = (event as CustomEvent<{ component?: string }>).detail?.component;
+    if (comp) activePanelEvents.push(comp);
+  };
+  window.addEventListener('workbench:active-dock-panel', handleActivePanel);
+
+  try {
+    render(
+      <PaletteOpsProvider>
+        <WorkspaceMain
+          projects={[MAC_PROJECT]}
+          selectedProject={MAC_PROJECT}
+          selectedSession={null}
+          activeTab="shell"
+          setActiveTab={vi.fn()}
+          isMobile={false}
+          onMenuClick={vi.fn()}
+          isLoading={false}
+          onShowSettings={vi.fn()}
+          newSessionTrigger={0}
+          onProjectSelect={vi.fn()}
+          onProjectsRefresh={vi.fn()}
+          onRenameSession={vi.fn(async () => true)}
+        />
+      </PaletteOpsProvider>,
+    );
+
+    const home = screen.getByTestId('friday-home-watermark');
+    expect(within(home).getByTestId('pixel-dino-mark')).toBeTruthy();
+    const logoSvg = within(home).getByRole('img', { name: 'FRIDAY' });
+    expect(logoSvg.getAttribute('data-variant')).toBe('silver');
+    const spriteBackdrop = within(home).getByTestId('friday-home-sprite-backdrop');
+    expect(within(spriteBackdrop).getByTestId('friday-home-sprite-lane-1')).toBeTruthy();
+    expect(within(spriteBackdrop).getByTestId('friday-home-sprite-lane-4')).toBeTruthy();
+    expect(screen.getByTestId('friday-home-status').textContent).toContain('MAC · WIN ONLINE');
+    expect(screen.getByTestId('friday-home-shortcuts').textContent).toContain('新建终端');
+    expect(screen.getByTestId('friday-home-shortcuts').textContent).toContain('⌘K');
+    expect(activePanelEvents).toContain('home');
+
+    // Only the 3 aligned buttons exist: 聊天 / 团队 / 项目 (no extra 新建终端 button).
+    const buttons = within(home).getAllByRole('button');
+    expect(buttons.map((b) => b.textContent?.trim())).toEqual(['聊天', '团队', '项目']);
+
+    // 1. Click `聊天` -> opens Group Chat panel.
+    fireEvent.click(screen.getByTestId('home-entry-chat'));
+    expect(screen.getByTestId('mock-group-chat-panel')).toBeTruthy();
+
+    // Closing the only tab returns to the FRIDAY pixel home screen and notifies `home`.
+    act(() => {
+      harness.dockApi?.panels[0]?.api?.close();
+    });
+    expect(screen.getByTestId('friday-home-watermark')).toBeTruthy();
+    expect(activePanelEvents[activePanelEvents.length - 1]).toBe('home');
+
+    // 2. Click `团队` -> opens Team Board panel.
+    fireEvent.click(screen.getByTestId('home-entry-team'));
+    expect(screen.getByTestId('mock-team-board')).toBeTruthy();
+
+    act(() => {
+      harness.dockApi?.panels[0]?.api?.close();
+    });
+    expect(screen.getByTestId('friday-home-watermark')).toBeTruthy();
+
+    // 3. Click `项目` -> opens Kanban board panel.
+    fireEvent.click(screen.getByTestId('home-entry-projects'));
+    expect(screen.getByTestId('mock-kanban-board')).toBeTruthy();
+  } finally {
+    window.removeEventListener('workbench:active-dock-panel', handleActivePanel);
+  }
+});
+
+test('DockWatermark falls back to FRIDAY ONLINE when node context has only generic fallback label', () => {
+  harness.nodes = [
+    { id: 'local', name: '本机', displayName: '本机', status: 'online', isLocal: true },
+  ];
+  const openGroupChat = vi.fn();
+  const openTeamBoard = vi.fn();
+  const openKanban = vi.fn();
+
+  render(
+    <DockActionsProvider
+      value={{
+        openKanban,
+        openTeamBoard,
+        openGroupChat,
+        openNewTerminal: vi.fn(),
+      }}
+    >
+      <DockWatermark
+        containerApi={{} as IWatermarkPanelProps['containerApi']}
+      />
+    </DockActionsProvider>,
+  );
+
+  expect(screen.getByTestId('friday-home-status').textContent).toContain('FRIDAY ONLINE');
+  fireEvent.click(screen.getByTestId('home-entry-chat'));
+  fireEvent.click(screen.getByTestId('home-entry-team'));
+  fireEvent.click(screen.getByTestId('home-entry-projects'));
+  expect(openGroupChat).toHaveBeenCalledTimes(1);
+  expect(openTeamBoard).toHaveBeenCalledTimes(1);
+  expect(openKanban).toHaveBeenCalledTimes(1);
+});

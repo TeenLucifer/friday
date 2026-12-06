@@ -1,0 +1,877 @@
+import crypto from 'node:crypto';
+
+import type { Database } from 'better-sqlite3';
+
+import { getConnection } from '@/modules/database/connection.js';
+import type {
+  CreateGroupMessageDbInput,
+  GroupChannelKind,
+  GroupChannelParticipant,
+  GroupChannelParticipantKind,
+  GroupChannelRecord,
+  GroupChannelSummary,
+  GroupCursorRecord,
+  GroupMemberActivityStat,
+  GroupMessageAttachment,
+  GroupMessageKind,
+  GroupMessageRecord,
+  GroupMessageSenderType,
+  UpsertGroupChannelDbInput,
+} from '@/shared/types.js';
+
+const MAIN_GROUP_CHANNEL_ID = 'group';
+const MAIN_GROUP_DEFAULT_TITLE = '总工作群';
+const VALID_PARTICIPANT_KINDS = new Set<GroupChannelParticipantKind>(['user', 'owner', 'task', 'session']);
+
+type GroupChannelRow = {
+  id: string;
+  kind: GroupChannelKind;
+  title: string;
+  avatar?: string | null;
+  participants_json: string;
+  created_at: string;
+  updated_at: string;
+};
+
+type GroupMessageRow = {
+  id: number;
+  msg_uid: string;
+  channel_id?: string | null;
+  sender_type: GroupMessageSenderType;
+  sender_name: string;
+  node_id: string;
+  node_name: string;
+  task_id: string | null;
+  task_title: string | null;
+  session_id: string | null;
+  provider: string | null;
+  kind: GroupMessageKind;
+  background: string | null;
+  conclusion: string | null;
+  content: string;
+  artifacts_json: string;
+  attachments_json?: string | null;
+  mentions_json: string;
+  needs_user_attention: number;
+  created_at: string;
+};
+
+type GroupCursorRow = {
+  reader_id: string;
+  last_message_id: number;
+  updated_at: string;
+};
+
+function parseStringArrayJson(raw: string | null | undefined): string[] {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+      .map((item) => item.trim());
+  } catch {
+    return [];
+  }
+}
+
+function normalizeStringArray(values: string[] | undefined): string[] {
+  if (!Array.isArray(values)) return [];
+  const deduped: string[] = [];
+  const seen = new Set<string>();
+  for (const item of values) {
+    if (typeof item !== 'string') continue;
+    const trimmed = item.trim();
+    if (!trimmed) continue;
+    const key = trimmed.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    deduped.push(trimmed);
+  }
+  return deduped;
+}
+
+function parseParticipantsJson(raw: string | null | undefined): GroupChannelParticipant[] {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const results: GroupChannelParticipant[] = [];
+    for (const item of parsed) {
+      if (!item || typeof item !== 'object') continue;
+      const rec = item as Record<string, unknown>;
+      const key = typeof rec.key === 'string' ? rec.key.trim() : '';
+      const kind = typeof rec.kind === 'string' && VALID_PARTICIPANT_KINDS.has(rec.kind as GroupChannelParticipantKind)
+        ? (rec.kind as GroupChannelParticipantKind)
+        : null;
+      const nodeId = typeof rec.nodeId === 'string' && rec.nodeId.trim() ? rec.nodeId.trim() : 'local';
+      const label = typeof rec.label === 'string' && rec.label.trim() ? rec.label.trim() : key;
+      if (!key || !kind) continue;
+      results.push({
+        key,
+        kind,
+        nodeId,
+        ...(typeof rec.nodeName === 'string' && rec.nodeName.trim() ? { nodeName: rec.nodeName.trim() } : {}),
+        ...(typeof rec.taskId === 'string' && rec.taskId.trim() ? { taskId: rec.taskId.trim() } : {}),
+        ...(typeof rec.taskTitle === 'string' && rec.taskTitle.trim() ? { taskTitle: rec.taskTitle.trim() } : {}),
+        ...(typeof rec.sessionId === 'string' && rec.sessionId.trim() ? { sessionId: rec.sessionId.trim() } : {}),
+        ...(typeof rec.sessionLabel === 'string' && rec.sessionLabel.trim() ? { sessionLabel: rec.sessionLabel.trim() } : {}),
+        ...(typeof rec.agentId === 'string' && rec.agentId.trim() ? { agentId: rec.agentId.trim() } : {}),
+        ...(typeof rec.memberRole === 'string' && rec.memberRole.trim() ? { memberRole: rec.memberRole.trim() } : {}),
+        ...(typeof rec.avatarPokemonId === 'number' && Number.isInteger(rec.avatarPokemonId) && rec.avatarPokemonId > 0
+          ? { avatarPokemonId: rec.avatarPokemonId }
+          : rec.avatarPokemonId === null
+            ? { avatarPokemonId: null }
+            : {}),
+        label,
+      });
+    }
+    return results;
+  } catch {
+    return [];
+  }
+}
+
+function normalizeParticipants(participants: GroupChannelParticipant[] | undefined): GroupChannelParticipant[] {
+  if (!Array.isArray(participants)) return [];
+  const byKey = new Map<string, GroupChannelParticipant>();
+  for (const item of participants) {
+    const key = item.key?.trim();
+    if (!key) continue;
+    byKey.set(key, {
+      key,
+      kind: item.kind,
+      nodeId: item.nodeId?.trim() || 'local',
+      ...(item.nodeName?.trim() ? { nodeName: item.nodeName.trim() } : {}),
+      ...(item.taskId?.trim() ? { taskId: item.taskId.trim() } : {}),
+      ...(item.taskTitle?.trim() ? { taskTitle: item.taskTitle.trim() } : {}),
+      ...(item.sessionId?.trim() ? { sessionId: item.sessionId.trim() } : {}),
+      ...(item.sessionLabel?.trim() ? { sessionLabel: item.sessionLabel.trim() } : {}),
+      ...(item.agentId?.trim() ? { agentId: item.agentId.trim() } : {}),
+      ...(item.memberRole?.trim() ? { memberRole: item.memberRole.trim() } : {}),
+      ...(typeof item.avatarPokemonId === 'number' && Number.isInteger(item.avatarPokemonId) && item.avatarPokemonId > 0
+        ? { avatarPokemonId: item.avatarPokemonId }
+        : item.avatarPokemonId === null
+          ? { avatarPokemonId: null }
+          : {}),
+      label: item.label?.trim() || key,
+    });
+  }
+  return [...byKey.values()].sort((a, b) => a.key.localeCompare(b.key));
+}
+
+function mapChannelRow(row: GroupChannelRow): GroupChannelRecord {
+  return {
+    id: row.id,
+    kind: row.kind,
+    title: row.title,
+    avatar: row.avatar ?? null,
+    participants: parseParticipantsJson(row.participants_json),
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+function parseAttachmentsJson(raw: string | null | undefined): GroupMessageAttachment[] {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const results: GroupMessageAttachment[] = [];
+    for (const item of parsed) {
+      if (!item || typeof item !== 'object') continue;
+      const rec = item as Record<string, unknown>;
+      if (rec.kind === 'image') {
+        const filename = typeof rec.filename === 'string' ? rec.filename.trim() : '';
+        const url = typeof rec.url === 'string' ? rec.url.trim() : '';
+        const name = typeof rec.name === 'string' && rec.name.trim() ? rec.name.trim() : filename;
+        if (!filename || !url) continue;
+        results.push({
+          kind: 'image',
+          filename,
+          url,
+          name,
+          ...(typeof rec.nodeId === 'string' && rec.nodeId.trim() ? { nodeId: rec.nodeId.trim() } : {}),
+          ...(typeof rec.originalPath === 'string' && rec.originalPath.trim() ? { originalPath: rec.originalPath.trim() } : {}),
+        });
+      } else if (rec.kind === 'file') {
+        const nodeId = typeof rec.nodeId === 'string' && rec.nodeId.trim() ? rec.nodeId.trim() : 'local';
+        const filePath = typeof rec.path === 'string' ? rec.path.trim() : '';
+        const name = typeof rec.name === 'string' && rec.name.trim() ? rec.name.trim() : filePath;
+        if (!filePath) continue;
+        results.push({
+          kind: 'file',
+          nodeId,
+          path: filePath,
+          name,
+        });
+      }
+    }
+    return results;
+  } catch {
+    return [];
+  }
+}
+
+function normalizeAttachmentsInput(attachments: GroupMessageAttachment[] | undefined): GroupMessageAttachment[] {
+  if (!Array.isArray(attachments) || attachments.length === 0) return [];
+  return parseAttachmentsJson(JSON.stringify(attachments));
+}
+
+function mapMessageRow(row: GroupMessageRow): GroupMessageRecord {
+  return {
+    id: row.id,
+    msgUid: row.msg_uid,
+    channelId: row.channel_id?.trim() || MAIN_GROUP_CHANNEL_ID,
+    senderType: row.sender_type,
+    senderName: row.sender_name,
+    nodeId: row.node_id,
+    nodeName: row.node_name,
+    taskId: row.task_id,
+    taskTitle: row.task_title,
+    sessionId: row.session_id,
+    provider: row.provider,
+    kind: row.kind,
+    background: row.background,
+    conclusion: row.conclusion,
+    content: row.content,
+    artifacts: parseStringArrayJson(row.artifacts_json),
+    attachments: parseAttachmentsJson(row.attachments_json),
+    mentions: parseStringArrayJson(row.mentions_json),
+    needsUserAttention: Boolean(row.needs_user_attention),
+    createdAt: row.created_at,
+  };
+}
+
+function clampLimit(limit: number | undefined, fallback = 50, max = 200): number {
+  if (typeof limit !== 'number' || !Number.isFinite(limit)) return fallback;
+  return Math.max(1, Math.min(max, Math.floor(limit)));
+}
+
+function normalizeChannelId(channelId?: string | null): string {
+  const trimmed = channelId?.trim();
+  return trimmed || MAIN_GROUP_CHANNEL_ID;
+}
+
+/**
+ * Resolves the persisted `group_cursors.reader_id` key for `(readerId, channelId)`.
+ * Keeps `'group'` mapped directly to `readerId` for full backward compatibility with
+ * legacy `user:local` and `owner:_friday` cursor rows.
+ */
+export function resolveChannelCursorKey(readerId: string, channelId?: string | null): string {
+  const normalizedReader = readerId.trim();
+  const normalizedChannel = normalizeChannelId(channelId);
+  if (normalizedChannel === MAIN_GROUP_CHANNEL_ID) {
+    return normalizedReader;
+  }
+  return `${normalizedReader}@${normalizedChannel}`;
+}
+
+function buildMessagePreview(message: GroupMessageRecord | null): string | null {
+  if (!message) return null;
+  const raw = (message.content || message.conclusion || message.background || '').replace(/\s+/g, ' ').trim();
+  if (!raw) return null;
+  return raw.length > 100 ? `${raw.slice(0, 97)}...` : raw;
+}
+
+/**
+ * Creates a group-chat SQLite repository bound to a database accessor.
+ * Exported through the database barrel for `group-chat` service production use and isolated DB tests.
+ */
+export function createGroupChatRepository(resolveDb: () => Database = getConnection) {
+  const hasChannelAvatarColumn = (db: Database): boolean => {
+    const cols = db.prepare('PRAGMA table_info(group_channels)').all() as Array<{ name: string }>;
+    return cols.some((col) => col.name === 'avatar');
+  };
+
+  const ensureDefaultGroupChannel = (): void => {
+    resolveDb()
+      .prepare(`
+        INSERT OR IGNORE INTO group_channels (id, kind, title, participants_json)
+        VALUES (?, 'group', ?, '[]')
+      `)
+      .run(MAIN_GROUP_CHANNEL_ID, MAIN_GROUP_DEFAULT_TITLE);
+  };
+
+  const getChannelById = (channelId: string): GroupChannelRecord | null => {
+    const normalizedId = normalizeChannelId(channelId);
+    if (normalizedId === MAIN_GROUP_CHANNEL_ID) {
+      ensureDefaultGroupChannel();
+    }
+    const row = resolveDb()
+      .prepare('SELECT * FROM group_channels WHERE id = ?')
+      .get(normalizedId) as GroupChannelRow | undefined;
+    return row ? mapChannelRow(row) : null;
+  };
+
+  const upsertChannel = (
+    input: UpsertGroupChannelDbInput,
+  ): { channel: GroupChannelRecord; created: boolean } => {
+    const db = resolveDb();
+    const id = normalizeChannelId(input.id);
+    const existing = getChannelById(id);
+    const participants = normalizeParticipants(input.participants);
+    const now = input.updatedAt?.trim() || new Date().toISOString();
+    const createdAt = input.createdAt?.trim() || now;
+    const title = input.title.trim() || (id === MAIN_GROUP_CHANNEL_ID ? MAIN_GROUP_DEFAULT_TITLE : id);
+
+    const withAvatar = hasChannelAvatarColumn(db);
+    if (!existing) {
+      if (withAvatar) {
+        db.prepare(`
+          INSERT INTO group_channels (id, kind, title, avatar, participants_json, created_at, updated_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?)
+        `).run(id, input.kind, title, input.avatar ?? null, JSON.stringify(participants), createdAt, now);
+      } else {
+        db.prepare(`
+          INSERT INTO group_channels (id, kind, title, participants_json, created_at, updated_at)
+          VALUES (?, ?, ?, ?, ?, ?)
+        `).run(id, input.kind, title, JSON.stringify(participants), createdAt, now);
+      }
+      const created = getChannelById(id);
+      if (!created) {
+        throw new Error(`Failed to load created group channel "${id}"`);
+      }
+      return { channel: created, created: true };
+    }
+
+    const mergedParticipants = participants.length > 0 ? participants : existing.participants;
+    const nextTitle = input.title.trim() || existing.title;
+    const nextAvatar = input.avatar !== undefined ? (input.avatar ?? null) : (existing.avatar ?? null);
+    if (withAvatar) {
+      db.prepare(`
+        UPDATE group_channels
+        SET title = ?, avatar = ?, participants_json = ?, updated_at = CASE WHEN updated_at < ? THEN ? ELSE updated_at END
+        WHERE id = ?
+      `).run(nextTitle, nextAvatar, JSON.stringify(mergedParticipants), now, now, id);
+    } else {
+      db.prepare(`
+        UPDATE group_channels
+        SET title = ?, participants_json = ?, updated_at = CASE WHEN updated_at < ? THEN ? ELSE updated_at END
+        WHERE id = ?
+      `).run(nextTitle, JSON.stringify(mergedParticipants), now, now, id);
+    }
+
+    const updated = getChannelById(id);
+    if (!updated) {
+      throw new Error(`Failed to reload group channel "${id}"`);
+    }
+    return { channel: updated, created: false };
+  };
+
+  const updateChannelAvatar = (channelId: string, avatar: string | null): GroupChannelRecord | null => {
+    const db = resolveDb();
+    const id = normalizeChannelId(channelId);
+    const existing = getChannelById(id);
+    if (!existing) return null;
+    if (hasChannelAvatarColumn(db)) {
+      const now = new Date().toISOString();
+      db.prepare(`
+        UPDATE group_channels
+        SET avatar = ?, updated_at = CASE WHEN updated_at < ? THEN ? ELSE updated_at END
+        WHERE id = ?
+      `).run(avatar ?? null, now, now, id);
+    }
+    return getChannelById(id);
+  };
+
+  const listChannels = (): GroupChannelRecord[] => {
+    ensureDefaultGroupChannel();
+    const rows = resolveDb()
+      .prepare('SELECT * FROM group_channels')
+      .all() as GroupChannelRow[];
+    return rows.map(mapChannelRow);
+  };
+
+  const touchChannel = (channelId: string, timestamp: string): void => {
+    const db = resolveDb();
+    const id = normalizeChannelId(channelId);
+    if (id === MAIN_GROUP_CHANNEL_ID) {
+      ensureDefaultGroupChannel();
+    }
+    db.prepare(`
+      UPDATE group_channels
+      SET updated_at = CASE WHEN updated_at < ? THEN ? ELSE updated_at END
+      WHERE id = ?
+    `).run(timestamp, timestamp, id);
+  };
+
+  const getMessageById = (id: number): GroupMessageRecord | null => {
+    const row = resolveDb()
+      .prepare('SELECT * FROM group_messages WHERE id = ?')
+      .get(id) as GroupMessageRow | undefined;
+    return row ? mapMessageRow(row) : null;
+  };
+
+  const getMessageByUid = (msgUid: string): GroupMessageRecord | null => {
+    const row = resolveDb()
+      .prepare('SELECT * FROM group_messages WHERE msg_uid = ?')
+      .get(msgUid) as GroupMessageRow | undefined;
+    return row ? mapMessageRow(row) : null;
+  };
+
+  const insertMessage = (
+    input: CreateGroupMessageDbInput,
+  ): { message: GroupMessageRecord; deduplicated: boolean } => {
+    const db = resolveDb();
+    const msgUid = input.msgUid?.trim() || crypto.randomUUID();
+    const existing = getMessageByUid(msgUid);
+    if (existing) {
+      return { message: existing, deduplicated: true };
+    }
+
+    const channelId = normalizeChannelId(input.channelId);
+    if (channelId === MAIN_GROUP_CHANNEL_ID) {
+      ensureDefaultGroupChannel();
+    }
+    const artifacts = normalizeStringArray(input.artifacts);
+    const attachments = normalizeAttachmentsInput(input.attachments);
+    const mentions = normalizeStringArray(input.mentions);
+    const createdAt = input.createdAt?.trim() || new Date().toISOString();
+    const stmt = db.prepare(`
+      INSERT INTO group_messages (
+        msg_uid,
+        channel_id,
+        sender_type,
+        sender_name,
+        node_id,
+        node_name,
+        task_id,
+        task_title,
+        session_id,
+        provider,
+        kind,
+        background,
+        conclusion,
+        content,
+        artifacts_json,
+        attachments_json,
+        mentions_json,
+        needs_user_attention,
+        created_at
+      )
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+
+    const info = stmt.run(
+      msgUid,
+      channelId,
+      input.senderType,
+      input.senderName.trim() || 'Agent',
+      input.nodeId?.trim() || 'local',
+      input.nodeName?.trim() || '',
+      input.taskId?.trim() || null,
+      input.taskTitle?.trim() || null,
+      input.sessionId?.trim() || null,
+      input.provider?.trim() || null,
+      input.kind,
+      input.background?.trim() || null,
+      input.conclusion?.trim() || null,
+      input.content ?? '',
+      JSON.stringify(artifacts),
+      JSON.stringify(attachments),
+      JSON.stringify(mentions),
+      input.needsUserAttention ? 1 : 0,
+      createdAt,
+    );
+
+    touchChannel(channelId, createdAt);
+
+    const insertedId = Number(info.lastInsertRowid);
+    const created = getMessageById(insertedId);
+    if (!created) {
+      throw new Error(`Failed to load inserted group message #${insertedId}`);
+    }
+    return { message: created, deduplicated: false };
+  };
+
+  const listMessages = (options: {
+    channelId?: string | null;
+    sinceId?: number;
+    beforeId?: number;
+    limit?: number;
+  } = {}): { messages: GroupMessageRecord[]; hasMore: boolean } => {
+    const db = resolveDb();
+    const limit = clampLimit(options.limit);
+    const scopedChannelId = options.channelId === null
+      ? null
+      : options.channelId !== undefined
+        ? normalizeChannelId(options.channelId)
+        : null;
+
+    if (typeof options.sinceId === 'number' && Number.isFinite(options.sinceId)) {
+      const since = Math.max(0, Math.floor(options.sinceId));
+      const rows = scopedChannelId
+        ? (db
+            .prepare('SELECT * FROM group_messages WHERE channel_id = ? AND id > ? ORDER BY id ASC LIMIT ?')
+            .all(scopedChannelId, since, limit + 1) as GroupMessageRow[])
+        : (db
+            .prepare('SELECT * FROM group_messages WHERE id > ? ORDER BY id ASC LIMIT ?')
+            .all(since, limit + 1) as GroupMessageRow[]);
+      const hasMore = rows.length > limit;
+      return {
+        messages: rows.slice(0, limit).map(mapMessageRow),
+        hasMore,
+      };
+    }
+
+    if (typeof options.beforeId === 'number' && Number.isFinite(options.beforeId)) {
+      const before = Math.max(0, Math.floor(options.beforeId));
+      const rows = scopedChannelId
+        ? (db
+            .prepare('SELECT * FROM group_messages WHERE channel_id = ? AND id < ? ORDER BY id DESC LIMIT ?')
+            .all(scopedChannelId, before, limit + 1) as GroupMessageRow[])
+        : (db
+            .prepare('SELECT * FROM group_messages WHERE id < ? ORDER BY id DESC LIMIT ?')
+            .all(before, limit + 1) as GroupMessageRow[]);
+      const hasMore = rows.length > limit;
+      return {
+        messages: rows.slice(0, limit).reverse().map(mapMessageRow),
+        hasMore,
+      };
+    }
+
+    const rows = scopedChannelId
+      ? (db
+          .prepare('SELECT * FROM group_messages WHERE channel_id = ? ORDER BY id DESC LIMIT ?')
+          .all(scopedChannelId, limit + 1) as GroupMessageRow[])
+      : (db
+          .prepare('SELECT * FROM group_messages ORDER BY id DESC LIMIT ?')
+          .all(limit + 1) as GroupMessageRow[]);
+    const hasMore = rows.length > limit;
+    return {
+      messages: rows.slice(0, limit).reverse().map(mapMessageRow),
+      hasMore,
+    };
+  };
+
+  const listLocalMessagesSince = (
+    sinceId: number,
+    options: { localNodeId?: string; limit?: number } = {},
+  ): { messages: GroupMessageRecord[]; hasMore: boolean } => {
+    const db = resolveDb();
+    const since = Math.max(0, Math.floor(sinceId));
+    const localNodeId = options.localNodeId?.trim() || 'local';
+    const limit = clampLimit(options.limit, 200, 500);
+    const rows = db
+      .prepare('SELECT * FROM group_messages WHERE id > ? AND node_id = ? ORDER BY id ASC LIMIT ?')
+      .all(since, localNodeId, limit + 1) as GroupMessageRow[];
+    const hasMore = rows.length > limit;
+    return {
+      messages: rows.slice(0, limit).map(mapMessageRow),
+      hasMore,
+    };
+  };
+
+  const getLatestMessageId = (channelId?: string | null): number => {
+    if (channelId) {
+      const row = resolveDb()
+        .prepare('SELECT COALESCE(MAX(id), 0) AS latest_id FROM group_messages WHERE channel_id = ?')
+        .get(normalizeChannelId(channelId)) as { latest_id: number } | undefined;
+      return Number(row?.latest_id ?? 0);
+    }
+    const row = resolveDb()
+      .prepare('SELECT COALESCE(MAX(id), 0) AS latest_id FROM group_messages')
+      .get() as { latest_id: number } | undefined;
+    return Number(row?.latest_id ?? 0);
+  };
+
+  const getCursor = (readerId: string, channelId?: string | null): GroupCursorRecord => {
+    const normalizedReader = readerId.trim();
+    const normalizedChannel = channelId ? normalizeChannelId(channelId) : undefined;
+    const key = resolveChannelCursorKey(normalizedReader, normalizedChannel);
+    const row = resolveDb()
+      .prepare('SELECT reader_id, last_message_id, updated_at FROM group_cursors WHERE reader_id = ?')
+      .get(key) as GroupCursorRow | undefined;
+    if (!row) {
+      return {
+        readerId: normalizedReader,
+        ...(normalizedChannel ? { channelId: normalizedChannel } : {}),
+        lastMessageId: 0,
+        updatedAt: '',
+      };
+    }
+    return {
+      readerId: normalizedReader,
+      ...(normalizedChannel ? { channelId: normalizedChannel } : {}),
+      lastMessageId: Number(row.last_message_id),
+      updatedAt: row.updated_at,
+    };
+  };
+
+  const setCursor = (
+    readerId: string,
+    lastMessageId: number,
+    channelId?: string | null,
+  ): GroupCursorRecord => {
+    const db = resolveDb();
+    const normalizedReader = readerId.trim();
+    const normalizedChannel = channelId ? normalizeChannelId(channelId) : undefined;
+    const key = resolveChannelCursorKey(normalizedReader, normalizedChannel);
+    const clampedId = Math.max(0, Math.floor(lastMessageId));
+    const updatedAt = new Date().toISOString();
+
+    db.prepare(`
+      INSERT INTO group_cursors (reader_id, last_message_id, updated_at)
+      VALUES (?, ?, ?)
+      ON CONFLICT(reader_id) DO UPDATE SET
+        last_message_id = MAX(group_cursors.last_message_id, excluded.last_message_id),
+        updated_at = excluded.updated_at
+    `).run(key, clampedId, updatedAt);
+
+    return getCursor(normalizedReader, normalizedChannel);
+  };
+
+  const countUnread = (
+    readerId: string,
+    options: {
+      channelId?: string | null;
+      excludeSenderTypes?: GroupMessageSenderType[];
+    } = {},
+  ): number => {
+    const db = resolveDb();
+    const channelId = normalizeChannelId(options.channelId);
+    const cursor = getCursor(readerId, channelId);
+    const excluded = options.excludeSenderTypes ?? [];
+
+    if (excluded.length === 0) {
+      const row = db
+        .prepare('SELECT COUNT(*) AS count FROM group_messages WHERE channel_id = ? AND id > ?')
+        .get(channelId, cursor.lastMessageId) as { count: number };
+      return Number(row?.count ?? 0);
+    }
+
+    const placeholders = excluded.map(() => '?').join(', ');
+    const row = db
+      .prepare(
+        `SELECT COUNT(*) AS count FROM group_messages WHERE channel_id = ? AND id > ? AND sender_type NOT IN (${placeholders})`,
+      )
+      .get(channelId, cursor.lastMessageId, ...excluded) as { count: number };
+    return Number(row?.count ?? 0);
+  };
+
+  const countTotalUnread = (
+    readerId: string,
+    options: { excludeSenderTypes?: GroupMessageSenderType[] } = {},
+  ): number => {
+    ensureDefaultGroupChannel();
+    const db = resolveDb();
+    const rows = db
+      .prepare('SELECT id FROM group_channels')
+      .all() as Array<{ id: string }>;
+
+    let total = 0;
+    for (const row of rows) {
+      total += countUnread(readerId, {
+        channelId: row.id,
+        excludeSenderTypes: options.excludeSenderTypes,
+      });
+    }
+    return total;
+  };
+
+  const listUnreadForReader = (
+    readerId: string,
+    options: {
+      channelId?: string | null;
+      excludeSenderTypes?: GroupMessageSenderType[];
+      excludeSenderTaskId?: string | null;
+      limit?: number;
+    } = {},
+  ): GroupMessageRecord[] => {
+    const db = resolveDb();
+    const channelId = normalizeChannelId(options.channelId);
+    const cursor = getCursor(readerId, channelId);
+    const limit = clampLimit(options.limit, 50, 200);
+    const excluded = options.excludeSenderTypes ?? [];
+    const excludeTask = options.excludeSenderTaskId?.trim() || null;
+
+    const clauses: string[] = ['channel_id = ?', 'id > ?'];
+    const params: unknown[] = [channelId, cursor.lastMessageId];
+
+    if (excluded.length > 0) {
+      const placeholders = excluded.map(() => '?').join(', ');
+      clauses.push(`sender_type NOT IN (${placeholders})`);
+      params.push(...excluded);
+    }
+    if (excludeTask) {
+      // Exclude messages emitted by the target task itself on this local machine.
+      clauses.push("NOT (task_id = ? AND node_id = 'local' AND sender_type IN ('owner', 'member'))");
+      params.push(excludeTask);
+    }
+
+    const rows = db
+      .prepare(`SELECT * FROM group_messages WHERE ${clauses.join(' AND ')} ORDER BY id ASC LIMIT ?`)
+      .all(...params, limit) as GroupMessageRow[];
+    return rows.map(mapMessageRow);
+  };
+
+  const getChannelSummary = (
+    channelId: string,
+    userReaderId = 'user:local',
+  ): GroupChannelSummary | null => {
+    const channel = getChannelById(channelId);
+    if (!channel) return null;
+
+    const latestRow = resolveDb()
+      .prepare('SELECT * FROM group_messages WHERE channel_id = ? ORDER BY id DESC LIMIT 1')
+      .get(channel.id) as GroupMessageRow | undefined;
+    const latestMessage = latestRow ? mapMessageRow(latestRow) : null;
+    const unreadCount = countUnread(userReaderId, {
+      channelId: channel.id,
+      excludeSenderTypes: ['user'],
+    });
+
+    return {
+      ...channel,
+      lastMessageId: latestMessage?.id ?? null,
+      lastMessagePreview: buildMessagePreview(latestMessage),
+      lastMessageAt: latestMessage?.createdAt ?? null,
+      lastSenderName: latestMessage?.senderName ?? null,
+      unreadCount,
+    };
+  };
+
+  const listChannelsWithSummaries = (userReaderId = 'user:local'): GroupChannelSummary[] => {
+    ensureDefaultGroupChannel();
+    const rows = resolveDb()
+      .prepare('SELECT * FROM group_channels')
+      .all() as GroupChannelRow[];
+
+    const summaries: GroupChannelSummary[] = [];
+    for (const row of rows) {
+      const summary = getChannelSummary(row.id, userReaderId);
+      if (summary) summaries.push(summary);
+    }
+
+    return summaries.sort((a, b) => {
+      if (a.id === MAIN_GROUP_CHANNEL_ID) return -1;
+      if (b.id === MAIN_GROUP_CHANNEL_ID) return 1;
+      const aTime = Date.parse(a.lastMessageAt ?? a.updatedAt) || 0;
+      const bTime = Date.parse(b.lastMessageAt ?? b.updatedAt) || 0;
+      if (aTime !== bTime) return bTime - aTime;
+      return a.id.localeCompare(b.id);
+    });
+  };
+
+  const hasReportSince = (options: {
+    taskId?: string | null;
+    sessionId?: string | null;
+    sinceIso: string;
+  }): boolean => {
+    const db = resolveDb();
+    const sessionId = options.sessionId?.trim() || null;
+    const taskId = options.taskId?.trim() || null;
+
+    if (sessionId) {
+      const row = db
+        .prepare(`
+          SELECT 1 AS found
+          FROM group_messages
+          WHERE kind = 'report'
+            AND session_id = ?
+            AND created_at >= ?
+          LIMIT 1
+        `)
+        .get(sessionId, options.sinceIso) as { found: number } | undefined;
+      if (row) return true;
+    }
+
+    if (taskId) {
+      const row = db
+        .prepare(`
+          SELECT 1 AS found
+          FROM group_messages
+          WHERE kind = 'report'
+            AND task_id = ?
+            AND (session_id IS NULL OR session_id = '' OR session_id = ?)
+            AND created_at >= ?
+          LIMIT 1
+        `)
+        .get(taskId, sessionId ?? '', options.sinceIso) as { found: number } | undefined;
+      if (row) return true;
+    }
+
+    return false;
+  };
+
+  const listMemberActivityStats = (options?: { nodeId?: string }): GroupMemberActivityStat[] => {
+    const db = resolveDb();
+    const nodeId = options?.nodeId?.trim();
+    type ActivityRow = {
+      node_id: string;
+      task_id: string;
+      session_id: string | null;
+      last_message_at: string;
+      message_count: number;
+    };
+
+    const rows = nodeId
+      ? (db
+          .prepare(`
+            SELECT
+              node_id,
+              task_id,
+              NULLIF(TRIM(COALESCE(session_id, '')), '') AS session_id,
+              MAX(created_at) AS last_message_at,
+              COUNT(*) AS message_count
+            FROM group_messages
+            WHERE task_id IS NOT NULL
+              AND TRIM(task_id) != ''
+              AND node_id = ?
+            GROUP BY node_id, task_id, NULLIF(TRIM(COALESCE(session_id, '')), '')
+          `)
+          .all(nodeId) as ActivityRow[])
+      : (db
+          .prepare(`
+            SELECT
+              node_id,
+              task_id,
+              NULLIF(TRIM(COALESCE(session_id, '')), '') AS session_id,
+              MAX(created_at) AS last_message_at,
+              COUNT(*) AS message_count
+            FROM group_messages
+            WHERE task_id IS NOT NULL
+              AND TRIM(task_id) != ''
+            GROUP BY node_id, task_id, NULLIF(TRIM(COALESCE(session_id, '')), '')
+          `)
+          .all() as ActivityRow[]);
+
+    return rows.map((row) => ({
+      nodeId: row.node_id,
+      taskId: row.task_id,
+      sessionId: row.session_id,
+      lastMessageAt: row.last_message_at,
+      messageCount: Number(row.message_count ?? 0),
+    }));
+  };
+
+  return {
+    ensureDefaultGroupChannel,
+    getChannelById,
+    upsertChannel,
+    updateChannelAvatar,
+    listChannels,
+    touchChannel,
+    getChannelSummary,
+    listChannelsWithSummaries,
+    insertMessage,
+    getMessageById,
+    getMessageByUid,
+    listMessages,
+    listLocalMessagesSince,
+    getLatestMessageId,
+    getCursor,
+    setCursor,
+    countUnread,
+    countTotalUnread,
+    listUnreadForReader,
+    hasReportSince,
+    listMemberActivityStats,
+  };
+}
+
+/** Shared SQLite repository for group chat channels, messages, and read cursors, consumed by server/modules/group-chat. */
+export const groupChatDb = createGroupChatRepository();
+
+export type GroupChatRepository = ReturnType<typeof createGroupChatRepository>;

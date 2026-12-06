@@ -1,0 +1,606 @@
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import type { ReactNode } from 'react';
+
+import { useAuth } from '@/modules/auth';
+import { api, authenticatedFetch, readApiJson } from '@/shared/api';
+import { useBusySessionIdSetOptional } from '@/shared/context/SessionProtectionContext';
+import { LOCAL_NODE_ID, normalizeNodeId } from '@/shared/nodeRouting';
+import { IS_PLATFORM } from '@/shared/utils';
+import {
+  getProjectMemberKey,
+  type AddProjectMemberInput,
+  type AgentRecord,
+  type AgentTemplateRecord,
+  type AgentTemplatesResponse,
+  type CloseTaskResult,
+  type CreateAgentInput,
+  type ProjectMemberRecord,
+  type TaskCloseMode,
+  type UpdateAgentInput,
+} from '@/modules/agents/types';
+
+type AgentsListResponse = {
+  agents?: AgentRecord[];
+};
+
+type AgentSingleResponse = {
+  agent?: AgentRecord;
+};
+
+type ProjectMembersResponse = {
+  members?: ProjectMemberRecord[];
+};
+
+type ProjectMemberSingleResponse = {
+  member?: ProjectMemberRecord;
+  members?: ProjectMemberRecord[];
+};
+
+export type AgentsContextValue = {
+  agents: AgentRecord[];
+  isLoading: boolean;
+  error: string | null;
+  globalTemplate: AgentTemplateRecord | null;
+  roleTemplates: AgentTemplateRecord[];
+  isLoadingTemplates: boolean;
+  refreshTemplates: () => Promise<AgentTemplatesResponse | null>;
+  membersByProjectKey: Record<string, ProjectMemberRecord[]>;
+  getProjectMembers: (projectId: string, projectNodeId?: string | null) => ProjectMemberRecord[];
+  refreshAgents: () => Promise<AgentRecord[]>;
+  createAgent: (input: CreateAgentInput, nodeId?: string) => Promise<AgentRecord>;
+  updateAgent: (agentId: string, patch: UpdateAgentInput, nodeId?: string) => Promise<AgentRecord>;
+  renameRoleGroup: (oldRole: string, newRole: string) => Promise<void>;
+  refreshProjectMembers: (projectId: string, projectNodeId?: string) => Promise<ProjectMemberRecord[]>;
+  addProjectMember: (
+    projectId: string,
+    input: AddProjectMemberInput,
+    projectNodeId?: string,
+  ) => Promise<ProjectMemberRecord[]>;
+  removeProjectMember: (
+    projectId: string,
+    agentId: string,
+    projectNodeId?: string,
+  ) => Promise<ProjectMemberRecord[]>;
+  closeTask: (
+    projectId: string,
+    mode: TaskCloseMode,
+    projectNodeId?: string,
+  ) => Promise<CloseTaskResult>;
+};
+
+const EMPTY_MEMBERS: ProjectMemberRecord[] = [];
+const AgentsContext = createContext<AgentsContextValue | null>(null);
+
+function deriveMembersMapFromAgents(agents: AgentRecord[]): Record<string, ProjectMemberRecord[]> {
+  const grouped: Record<string, ProjectMemberRecord[]> = {};
+  for (const agent of agents) {
+    if (agent.status === 'archived') continue;
+    for (const proj of agent.projects ?? []) {
+      const key = getProjectMemberKey(proj.projectId, proj.projectNodeId);
+      const list = grouped[key] ?? [];
+      if (list.some((item) => item.agentId === agent.id && normalizeNodeId(item.agentNodeId) === normalizeNodeId(agent.nodeId))) {
+        continue;
+      }
+      list.push({
+        projectNodeId: normalizeNodeId(proj.projectNodeId),
+        projectId: proj.projectId,
+        agentId: agent.id,
+        agentNodeId: normalizeNodeId(agent.nodeId),
+        memberRole: proj.memberRole,
+        joinedAt: proj.joinedAt,
+        unboundAt: null,
+        agent: {
+          id: agent.id,
+          nodeId: normalizeNodeId(agent.nodeId),
+          name: agent.name,
+          role: agent.role,
+          provider: agent.provider,
+          sessionId: agent.sessionId,
+          avatarPokemonId: agent.avatarPokemonId,
+          workspaceDir: agent.workspaceDir,
+          launchCwd: agent.launchCwd,
+          status: agent.status,
+          alive: agent.alive,
+          busy: agent.busy,
+        },
+      });
+      grouped[key] = list;
+    }
+  }
+  for (const list of Object.values(grouped)) {
+    list.sort((a, b) => {
+      if (a.memberRole === 'pm' && b.memberRole !== 'pm') return -1;
+      if (a.memberRole !== 'pm' && b.memberRole === 'pm') return 1;
+      return (a.agent?.name ?? a.agentId).localeCompare(b.agent?.name ?? b.agentId);
+    });
+  }
+  return grouped;
+}
+
+function hydrateMemberWithLiveAgent(
+  member: ProjectMemberRecord,
+  agentsByKey: Map<string, AgentRecord>,
+): ProjectMemberRecord {
+  const liveAgent = agentsByKey.get(`${normalizeNodeId(member.agentNodeId)}:${member.agentId}`);
+  if (!liveAgent) return member;
+  return {
+    ...member,
+    agent: {
+      id: liveAgent.id,
+      nodeId: normalizeNodeId(liveAgent.nodeId),
+      name: liveAgent.name,
+      role: liveAgent.role,
+      provider: liveAgent.provider,
+      sessionId: liveAgent.sessionId,
+      avatarPokemonId: liveAgent.avatarPokemonId,
+      workspaceDir: liveAgent.workspaceDir,
+      launchCwd: liveAgent.launchCwd,
+      status: liveAgent.status,
+      alive: liveAgent.alive,
+      busy: liveAgent.busy,
+    },
+  };
+}
+
+/** Mounted by ProjectWorkspaceRoute to manage FRIDAY 2.0 persistent team Agents and bidirectional project memberships. */
+export function AgentsProvider({ children }: { children: ReactNode }) {
+  const { isLoading: isAuthLoading, user } = useAuth();
+  const hasAuthenticatedUser = Boolean(user);
+  const busySessionIds = useBusySessionIdSetOptional();
+
+  const [rawAgents, setRawAgents] = useState<AgentRecord[]>([]);
+  const [globalTemplate, setGlobalTemplate] = useState<AgentTemplateRecord | null>(null);
+  const [roleTemplates, setRoleTemplates] = useState<AgentTemplateRecord[]>([]);
+  const [isLoadingTemplates, setIsLoadingTemplates] = useState(false);
+  const [explicitMembersByKey, setExplicitMembersByKey] = useState<Record<string, ProjectMemberRecord[]>>({});
+  const [isLoading, setIsLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const refreshAgents = useCallback(async (): Promise<AgentRecord[]> => {
+    setIsLoading(true);
+    setError(null);
+    try {
+      const response = await api.agents.list({ scope: 'all' });
+      // Graceful tolerance while backend Phase 1 has not restarted yet (404/501/HTML fallback).
+      if (response.status === 404 || response.status === 501) {
+        if (mountedRef.current) {
+          setRawAgents([]);
+        }
+        return [];
+      }
+      const contentType = response.headers?.get?.('content-type') ?? '';
+      if (contentType && !contentType.includes('json')) {
+        if (mountedRef.current) {
+          setRawAgents([]);
+        }
+        return [];
+      }
+      const payload = await readApiJson<AgentsListResponse>(response);
+      const list = Array.isArray(payload.agents) ? payload.agents : [];
+      if (mountedRef.current) {
+        setRawAgents(list);
+      }
+      return list;
+    } catch {
+      // Non-fatal fallback: keep empty/previous state cleanly without crashing the workspace.
+      if (mountedRef.current) {
+        setError(null);
+      }
+      return [];
+    } finally {
+      if (mountedRef.current) {
+        setIsLoading(false);
+      }
+    }
+  }, []);
+
+  const refreshTemplates = useCallback(async (): Promise<AgentTemplatesResponse | null> => {
+    setIsLoadingTemplates(true);
+    try {
+      const response = await authenticatedFetch('/api/agents/templates');
+      if (response.status === 404 || response.status === 501) {
+        if (mountedRef.current) {
+          setGlobalTemplate(null);
+          setRoleTemplates([]);
+        }
+        return null;
+      }
+      const contentType = response.headers?.get?.('content-type') ?? '';
+      if (contentType && !contentType.includes('json')) {
+        if (mountedRef.current) {
+          setGlobalTemplate(null);
+          setRoleTemplates([]);
+        }
+        return null;
+      }
+      const payload = await readApiJson<Partial<AgentTemplatesResponse>>(response);
+      const nextGlobal = payload.globalTemplate ?? null;
+      const nextRoles = Array.isArray(payload.roleTemplates)
+        ? [...payload.roleTemplates].sort((a, b) => {
+            if (a.sortOrder !== b.sortOrder) return a.sortOrder - b.sortOrder;
+            return a.roleName.localeCompare(b.roleName, 'zh-CN');
+          })
+        : [];
+      if (mountedRef.current) {
+        setGlobalTemplate(nextGlobal);
+        setRoleTemplates(nextRoles);
+      }
+      return nextGlobal
+        ? { globalTemplate: nextGlobal, roleTemplates: nextRoles }
+        : null;
+    } catch {
+      return null;
+    } finally {
+      if (mountedRef.current) {
+        setIsLoadingTemplates(false);
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!IS_PLATFORM && (isAuthLoading || !hasAuthenticatedUser)) return;
+    void refreshAgents();
+    void refreshTemplates();
+  }, [hasAuthenticatedUser, isAuthLoading, refreshAgents, refreshTemplates]);
+
+  // Auto-refresh team roster when WorkspaceMain binds a newly booted CLI sessionId onto an agent.
+  useEffect(() => {
+    if (typeof window === 'undefined') return undefined;
+    const handleAgentsChanged = () => {
+      if (!IS_PLATFORM && (isAuthLoading || !hasAuthenticatedUser)) return;
+      void refreshAgents();
+    };
+    const handleTemplatesChanged = () => {
+      if (!IS_PLATFORM && (isAuthLoading || !hasAuthenticatedUser)) return;
+      void refreshTemplates();
+      void refreshAgents();
+    };
+    window.addEventListener('friday:agents-changed', handleAgentsChanged);
+    window.addEventListener('friday:agent-templates-changed', handleTemplatesChanged);
+    return () => {
+      window.removeEventListener('friday:agents-changed', handleAgentsChanged);
+      window.removeEventListener('friday:agent-templates-changed', handleTemplatesChanged);
+    };
+  }, [hasAuthenticatedUser, isAuthLoading, refreshAgents, refreshTemplates]);
+
+  // Overlay live local busySessionIds onto agents in 0ms for instant avatar presence feedback.
+  const agents = useMemo<AgentRecord[]>(() => {
+    if (!busySessionIds || busySessionIds.size === 0 || rawAgents.length === 0) {
+      return rawAgents;
+    }
+    let changed = false;
+    const next = rawAgents.map((agent) => {
+      if (agent.sessionId && busySessionIds.has(agent.sessionId)) {
+        if (agent.alive && agent.busy && agent.ptyState === 'running') {
+          return agent;
+        }
+        changed = true;
+        return { ...agent, alive: true, busy: true, ptyState: 'running' as const };
+      }
+      return agent;
+    });
+    return changed ? next : rawAgents;
+  }, [busySessionIds, rawAgents]);
+
+  const membersByProjectKey = useMemo<Record<string, ProjectMemberRecord[]>>(() => {
+    const derived = deriveMembersMapFromAgents(agents);
+    const explicitEntries = Object.entries(explicitMembersByKey);
+    if (explicitEntries.length === 0) return derived;
+
+    const agentsByKey = new Map<string, AgentRecord>(
+      agents.map((agent) => [`${normalizeNodeId(agent.nodeId)}:${agent.id}`, agent]),
+    );
+    const merged: Record<string, ProjectMemberRecord[]> = { ...derived };
+    for (const [key, list] of explicitEntries) {
+      merged[key] = list
+        .filter((item) => !item.unboundAt)
+        .map((item) => hydrateMemberWithLiveAgent(item, agentsByKey))
+        .sort((a, b) => {
+          if (a.memberRole === 'pm' && b.memberRole !== 'pm') return -1;
+          if (a.memberRole !== 'pm' && b.memberRole === 'pm') return 1;
+          return (a.agent?.name ?? a.agentId).localeCompare(b.agent?.name ?? b.agentId);
+        });
+    }
+    return merged;
+  }, [agents, explicitMembersByKey]);
+
+  const getProjectMembers = useCallback(
+    (projectId: string, projectNodeId?: string | null): ProjectMemberRecord[] => {
+      const key = getProjectMemberKey(projectId, projectNodeId);
+      return membersByProjectKey[key] ?? EMPTY_MEMBERS;
+    },
+    [membersByProjectKey],
+  );
+
+  const createAgent = useCallback(
+    async (input: CreateAgentInput, nodeId?: string): Promise<AgentRecord> => {
+      const targetNode = normalizeNodeId(nodeId ?? LOCAL_NODE_ID);
+      const response = await api.agents.create(
+        input as Parameters<typeof api.agents.create>[0],
+        targetNode === LOCAL_NODE_ID ? undefined : targetNode,
+      );
+      const payload = await readApiJson<AgentSingleResponse & Partial<AgentRecord>>(response);
+      const created = (payload.agent ?? payload) as AgentRecord;
+      if (mountedRef.current && created?.id) {
+        setRawAgents((prev) => {
+          const exists = prev.some(
+            (item) => item.id === created.id && normalizeNodeId(item.nodeId) === normalizeNodeId(created.nodeId),
+          );
+          if (exists) {
+            return prev.map((item) =>
+              item.id === created.id && normalizeNodeId(item.nodeId) === normalizeNodeId(created.nodeId)
+                ? created
+                : item,
+            );
+          }
+          return [...prev, created];
+        });
+        // Clear explicit overrides on initially bound projects so derived projects reflect the new member immediately.
+        if (input.initialProjects && input.initialProjects.length > 0) {
+          setExplicitMembersByKey((prev) => {
+            const next = { ...prev };
+            for (const proj of input.initialProjects ?? []) {
+              delete next[getProjectMemberKey(proj.projectId, proj.projectNodeId ?? targetNode)];
+            }
+            return next;
+          });
+        }
+      }
+      void refreshAgents();
+      void refreshTemplates();
+      return created;
+    },
+    [refreshAgents, refreshTemplates],
+  );
+
+  const updateAgent = useCallback(
+    async (agentId: string, patch: UpdateAgentInput, nodeId?: string): Promise<AgentRecord> => {
+      const targetNode = normalizeNodeId(nodeId ?? LOCAL_NODE_ID);
+      const response = await api.agents.update(
+        agentId,
+        patch,
+        targetNode === LOCAL_NODE_ID ? undefined : targetNode,
+      );
+      const payload = await readApiJson<AgentSingleResponse & Partial<AgentRecord>>(response);
+      const updated = (payload.agent ?? payload) as AgentRecord;
+      if (mountedRef.current && updated?.id) {
+        setRawAgents((prev) =>
+          prev.map((item) =>
+            item.id === updated.id && normalizeNodeId(item.nodeId) === normalizeNodeId(updated.nodeId)
+              ? { ...item, ...updated }
+              : item,
+          ),
+        );
+      }
+      return updated;
+    },
+    [],
+  );
+
+  const rawAgentsRef = useRef<AgentRecord[]>(rawAgents);
+  rawAgentsRef.current = rawAgents;
+
+  const renameRoleGroup = useCallback(
+    async (oldRole: string, newRole: string): Promise<void> => {
+      const trimmedOld = oldRole.trim();
+      const trimmedNew = newRole.trim();
+      if (!trimmedOld || !trimmedNew || trimmedOld === trimmedNew) return;
+      const targets = rawAgentsRef.current.filter(
+        (agent) => (agent.role.trim() || '其他') === trimmedOld,
+      );
+      if (targets.length === 0) return;
+
+      await Promise.allSettled(
+        targets.map((agent) => {
+          const targetNode = normalizeNodeId(agent.nodeId);
+          return api.agents.update(
+            agent.id,
+            { role: trimmedNew },
+            targetNode === LOCAL_NODE_ID ? undefined : targetNode,
+          );
+        }),
+      );
+      if (mountedRef.current) {
+        setRawAgents((prev) =>
+          prev.map((agent) =>
+            (agent.role.trim() || '其他') === trimmedOld
+              ? { ...agent, role: trimmedNew }
+              : agent,
+          ),
+        );
+      }
+      await refreshAgents();
+      void refreshTemplates();
+    },
+    [refreshAgents, refreshTemplates],
+  );
+
+  const refreshProjectMembers = useCallback(
+    async (projectId: string, projectNodeId?: string): Promise<ProjectMemberRecord[]> => {
+      const targetNode = normalizeNodeId(projectNodeId ?? LOCAL_NODE_ID);
+      const key = getProjectMemberKey(projectId, targetNode);
+      try {
+        const response = await api.tasks.listMembers(
+          projectId,
+          targetNode === LOCAL_NODE_ID ? undefined : targetNode,
+        );
+        if (response.status === 404 || response.status === 501) {
+          return [];
+        }
+        const payload = await readApiJson<ProjectMembersResponse>(response);
+        const list = Array.isArray(payload.members) ? payload.members : [];
+        if (mountedRef.current) {
+          setExplicitMembersByKey((prev) => ({ ...prev, [key]: list }));
+        }
+        return list;
+      } catch {
+        return membersByProjectKey[key] ?? EMPTY_MEMBERS;
+      }
+    },
+    [membersByProjectKey],
+  );
+
+  const addProjectMember = useCallback(
+    async (
+      projectId: string,
+      input: AddProjectMemberInput,
+      projectNodeId?: string,
+    ): Promise<ProjectMemberRecord[]> => {
+      const targetNode = normalizeNodeId(projectNodeId ?? LOCAL_NODE_ID);
+      const key = getProjectMemberKey(projectId, targetNode);
+      const response = await api.tasks.addMember(
+        projectId,
+        {
+          agentId: input.agentId,
+          ...(input.agentNodeId ? { agentNodeId: input.agentNodeId } : {}),
+          ...(input.memberRole ? { memberRole: input.memberRole } : {}),
+        },
+        targetNode === LOCAL_NODE_ID ? undefined : targetNode,
+      );
+      const payload = await readApiJson<ProjectMemberSingleResponse>(response);
+      let nextList: ProjectMemberRecord[];
+      if (Array.isArray(payload.members)) {
+        nextList = payload.members;
+      } else {
+        const existing = membersByProjectKey[key] ?? EMPTY_MEMBERS;
+        const added: ProjectMemberRecord = payload.member ?? {
+          projectNodeId: targetNode,
+          projectId,
+          agentId: input.agentId,
+          agentNodeId: normalizeNodeId(input.agentNodeId ?? targetNode),
+          memberRole: input.memberRole ?? 'member',
+          joinedAt: new Date().toISOString(),
+          unboundAt: null,
+        };
+        const filtered = existing.filter(
+          (item) =>
+            !(
+              item.agentId === added.agentId
+              && normalizeNodeId(item.agentNodeId) === normalizeNodeId(added.agentNodeId)
+            ),
+        );
+        nextList = [...filtered, added];
+      }
+      if (mountedRef.current) {
+        setExplicitMembersByKey((prev) => ({ ...prev, [key]: nextList }));
+      }
+      void refreshAgents();
+      return nextList;
+    },
+    [membersByProjectKey, refreshAgents],
+  );
+
+  const removeProjectMember = useCallback(
+    async (
+      projectId: string,
+      agentId: string,
+      projectNodeId?: string,
+    ): Promise<ProjectMemberRecord[]> => {
+      const targetNode = normalizeNodeId(projectNodeId ?? LOCAL_NODE_ID);
+      const key = getProjectMemberKey(projectId, targetNode);
+      const response = await api.tasks.removeMember(
+        projectId,
+        agentId,
+        targetNode === LOCAL_NODE_ID ? undefined : targetNode,
+      );
+      const payload = await readApiJson<ProjectMemberSingleResponse>(response);
+      const nextList = Array.isArray(payload.members)
+        ? payload.members
+        : (membersByProjectKey[key] ?? EMPTY_MEMBERS).filter((item) => item.agentId !== agentId);
+      if (mountedRef.current) {
+        setExplicitMembersByKey((prev) => ({ ...prev, [key]: nextList }));
+      }
+      void refreshAgents();
+      return nextList;
+    },
+    [membersByProjectKey, refreshAgents],
+  );
+
+  const closeTask = useCallback(
+    async (
+      projectId: string,
+      mode: TaskCloseMode,
+      projectNodeId?: string,
+    ): Promise<CloseTaskResult> => {
+      const targetNode = normalizeNodeId(projectNodeId ?? LOCAL_NODE_ID);
+      const key = getProjectMemberKey(projectId, targetNode);
+      const response = await api.tasks.close(
+        projectId,
+        { mode },
+        targetNode === LOCAL_NODE_ID ? undefined : targetNode,
+      );
+      const result = await readApiJson<CloseTaskResult>(response);
+      if (mountedRef.current) {
+        setExplicitMembersByKey((prev) => ({ ...prev, [key]: [] }));
+      }
+      void refreshAgents();
+      return result;
+    },
+    [refreshAgents],
+  );
+
+  const value = useMemo<AgentsContextValue>(
+    () => ({
+      agents,
+      isLoading,
+      error,
+      globalTemplate,
+      roleTemplates,
+      isLoadingTemplates,
+      refreshTemplates,
+      membersByProjectKey,
+      getProjectMembers,
+      refreshAgents,
+      createAgent,
+      updateAgent,
+      renameRoleGroup,
+      refreshProjectMembers,
+      addProjectMember,
+      removeProjectMember,
+      closeTask,
+    }),
+    [
+      addProjectMember,
+      agents,
+      closeTask,
+      createAgent,
+      error,
+      getProjectMembers,
+      globalTemplate,
+      isLoading,
+      isLoadingTemplates,
+      membersByProjectKey,
+      refreshAgents,
+      refreshProjectMembers,
+      refreshTemplates,
+      removeProjectMember,
+      renameRoleGroup,
+      roleTemplates,
+      updateAgent,
+    ],
+  );
+
+  return <AgentsContext.Provider value={value}>{children}</AgentsContext.Provider>;
+}
+
+/** Strict hook for components that require an enclosing `AgentsProvider`. */
+export function useAgents(): AgentsContextValue {
+  const ctx = useContext(AgentsContext);
+  if (!ctx) {
+    throw new Error('useAgents must be used within an AgentsProvider');
+  }
+  return ctx;
+}
+
+/** Optional hook so isolated unit tests without `AgentsProvider` continue rendering cleanly. */
+export function useAgentsOptional(): AgentsContextValue | null {
+  return useContext(AgentsContext);
+}

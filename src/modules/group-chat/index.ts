@@ -1,0 +1,136 @@
+export {
+  buildAgentAvatarIndex,
+  EMPTY_AGENT_AVATAR_INDEX,
+  hydrateChannelWithAgentAvatarIndex,
+  hydrateMembersWithAgentAvatarIndex,
+  lookupAuthoritativeAgentMeta,
+  lookupAuthoritativeAvatarPokemonId,
+  normalizeAvatarNodeId,
+  type AgentAvatarIndex,
+  type AgentAvatarSourceRecord,
+  type AuthoritativeAgentMeta,
+} from '@/modules/group-chat/agentAvatarIndex';
+export {
+  clearAssetImageUrlCache,
+  extractCloudCliAssetImageFilename,
+  isImageArtifactPath,
+  loadAuthenticatedArtifactImageUrl,
+  loadAuthenticatedChatImageUrl,
+} from '@/modules/group-chat/chatImageAssets';
+export {
+  aggregateTaskRoster,
+  getTaskStatusLabel,
+  groupSessionMembersByTask,
+  type AggregatedTaskMember,
+  type GroupedSessionRoster,
+  type GroupedTaskRoster,
+  type SessionMemberItem,
+  type TaskRosterStatus,
+  type TaskSessionGroup,
+} from '@/modules/group-chat/taskMemberAggregation';
+export {
+  GroupChatProvider,
+  useGroupChat,
+  useGroupChatOptional,
+} from '@/modules/group-chat/context/GroupChatContext';
+export type {
+  ChannelComposerDraft,
+  GroupChatContextValue,
+  PendingChatImage,
+  StartDmTarget,
+} from '@/modules/group-chat/context/GroupChatContext';
+export {
+  getMemberBusyKey,
+  isProjectGroupChannel,
+  resolveBusyChannelByMember,
+  resolveChannelDisplay,
+  resolveParticipantStatus,
+  type ChannelDisplayInfo,
+  type ParticipantLiveStatus,
+  type ResolveParticipantStatusOptions,
+} from '@/modules/group-chat/channelDisplay';
+export {
+  GroupChannelAvatar,
+  GYM_BADGE_OPTIONS,
+  LEAGUE_BADGE_OPTION,
+  MasterBallAvatar,
+  parseProjectAvatar,
+  PIXEL_BALL_OPTIONS,
+  PixelBusyMatrix,
+  PokeBallAvatar,
+  PokemonAvatar,
+  ProjectAvatar,
+  ProjectBallAvatar,
+  readAvatarPokemonId,
+  readChannelAvatar,
+  resolveParticipantAvatarPokemonId,
+  UserAvatar,
+} from '@/modules/group-chat/GroupChatAvatar';
+export type {
+  AvatarSize,
+  GymBadgeKey,
+  GymBadgeOption,
+  ParsedProjectAvatar,
+  PixelBallId,
+  PixelBallKey,
+  PixelBallOption,
+  ProjectAvatarProps,
+  ProjectBadgeId,
+  ProjectBadgeKey,
+} from '@/modules/group-chat/GroupChatAvatar';
+export { PokemonAvatarPickerModal } from '@/modules/group-chat/PokemonAvatarPickerModal';
+export type { PokemonAvatarPickerModalProps } from '@/modules/group-chat/PokemonAvatarPickerModal';
+export {
+  GroupChatComposerCornerBrackets,
+  GroupChatComposerNameplate,
+  type ComposerBusyActor,
+  type ComposerBusyStatus,
+  type GroupChatComposerNameplateProps,
+} from '@/modules/group-chat/GroupChatComposer';
+export {
+  HIDDEN_CHANNELS_STORAGE_KEY,
+  hideChannel,
+  isChannelHidden,
+  unhideChannel,
+  unhideChannels,
+  useHiddenChannels,
+  type HiddenChannelEntry,
+  type HiddenChannelsMap,
+} from '@/modules/group-chat/hiddenChannelsStore';
+export {
+  PINNED_CHANNELS_STORAGE_KEY,
+  togglePinnedDmChannel,
+  unpinDmChannel,
+  usePinnedDmChannels,
+} from '@/modules/group-chat/pinnedChannelsStore';
+export { GroupChatChannelSidebar } from '@/modules/group-chat/GroupChatChannelSidebar';
+export { GroupChatMembersSidebar } from '@/modules/group-chat/GroupChatMembersSidebar';
+export {
+  buildMentionCandidates,
+  filterMentionCandidates,
+  findActiveMentionQuery,
+  GroupChatMentionMenu,
+} from '@/modules/group-chat/GroupChatMentionMenu';
+export { GroupChatMessageCard } from '@/modules/group-chat/GroupChatMessageCard';
+export { GroupChatPanel, GroupChatSidebar } from '@/modules/group-chat/GroupChatSidebar';
+export type { GroupChatPanelProps } from '@/modules/group-chat/GroupChatSidebar';
+export { GroupChatToastContainer } from '@/modules/group-chat/GroupChatToastContainer';
+export { GroupChatToggleButton } from '@/modules/group-chat/GroupChatToggleButton';
+export {
+  AGENT_POKEMON_POOL,
+  FRIDAY_POKEMON,
+  getPokemonAvatarById,
+  getPokemonAvatarForTask,
+  hashAvatarKey,
+  POKEDEX_TOTAL_COUNT,
+  USER_AVATAR_SRC,
+} from '@/modules/group-chat/pokemonAvatars';
+export type { PokemonAvatarSpec } from '@/modules/group-chat/pokemonAvatars';
+export {
+  getPokemonChineseName,
+  POKEMON_CHINESE_NAMES,
+} from '@/modules/group-chat/pokemonChineseNames';
+export {
+  getPokemonEnglishName,
+  POKEMON_ENGLISH_NAMES,
+} from '@/modules/group-chat/pokemonEnglishNames';

@@ -1,0 +1,1179 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { describe, it } from 'node:test';
+
+import Database from 'better-sqlite3';
+import { WebSocket, WebSocketServer } from 'ws';
+
+import { createGroupChatRepository } from '@/modules/database/index.js';
+import {
+  buildNodeSyncCursorId,
+  buildRemoteGroupSyncWsUrl,
+  createGroupChatCoordinator,
+  createGroupChatService,
+  createGroupChatSyncManager,
+} from '@/modules/group-chat/index.js';
+import type { StoredRemoteNode } from '@/modules/nodes/index.js';
+import type { WorkbenchTaskRecord } from '@/modules/tasks/index.js';
+import type { DispatchManagedPtyInput, ManagedPtyStatusSnapshot } from '@/modules/websocket/index.js';
+
+const GROUP_TABLES_SQL = `
+CREATE TABLE IF NOT EXISTS group_channels (
+    id TEXT PRIMARY KEY NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('group', 'dm')),
+    title TEXT NOT NULL,
+    participants_json TEXT NOT NULL DEFAULT '[]',
+    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+INSERT OR IGNORE INTO group_channels (id, kind, title, participants_json)
+VALUES ('group', 'group', '总工作群', '[]');
+CREATE TABLE IF NOT EXISTS group_messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    msg_uid TEXT NOT NULL UNIQUE,
+    channel_id TEXT NOT NULL DEFAULT 'group',
+    sender_type TEXT NOT NULL CHECK (sender_type IN ('owner', 'member', 'user', 'system')),
+    sender_name TEXT NOT NULL,
+    node_id TEXT NOT NULL DEFAULT 'local',
+    node_name TEXT NOT NULL DEFAULT '',
+    task_id TEXT,
+    task_title TEXT,
+    session_id TEXT,
+    provider TEXT,
+    kind TEXT NOT NULL CHECK (kind IN ('report', 'chat', 'system_fallback')),
+    background TEXT,
+    conclusion TEXT,
+    content TEXT NOT NULL DEFAULT '',
+    artifacts_json TEXT NOT NULL DEFAULT '[]',
+    attachments_json TEXT NOT NULL DEFAULT '[]',
+    mentions_json TEXT NOT NULL DEFAULT '[]',
+    needs_user_attention INTEGER NOT NULL DEFAULT 0,
+    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_group_messages_channel_id ON group_messages(channel_id, id);
+CREATE TABLE IF NOT EXISTS group_cursors (
+    reader_id TEXT PRIMARY KEY NOT NULL,
+    last_message_id INTEGER NOT NULL DEFAULT 0,
+    updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+`;
+
+function createMemoryRepo() {
+  const db = new Database(':memory:');
+  db.exec(GROUP_TABLES_SQL);
+  return {
+    db,
+    repository: createGroupChatRepository(() => db),
+  };
+}
+
+function makeTask(id: string, title: string, sessions: WorkbenchTaskRecord['sessions'] = []): WorkbenchTaskRecord {
+  const dir = path.join(os.tmpdir(), `friday-sync-test-${id}`);
+  return {
+    id,
+    title,
+    status: 'in_progress',
+    priority: 'high',
+    repos: [],
+    sessions,
+    createdAt: '2026-12-01T00:00:00.000Z',
+    updatedAt: '2026-12-01T00:00:00.000Z',
+    checklist: { done: 0, total: 0 },
+    taskDir: dir,
+    readmePath: path.join(dir, 'README.md'),
+    files: [],
+  };
+}
+
+function makeIdleFridaySnapshot(): ManagedPtyStatusSnapshot {
+  return {
+    taskId: '_friday',
+    provider: 'agy',
+    sessionId: 'friday-mac-1',
+    ptyKey: 'mac-friday-pty',
+    cwd: os.tmpdir(),
+    alive: true,
+    attachedClients: 0,
+    busy: false,
+    state: 'idle',
+    turnCompleted: true,
+    recentOutput: '',
+    lastOutputAt: new Date().toISOString(),
+    lastDispatchedAt: null,
+    userTypingActive: false,
+    externalLockDetected: false,
+    agySummary: null,
+  };
+}
+
+async function waitForCondition(predicate: () => boolean, timeoutMs = 3_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) return;
+    await new Promise((resolve) => setTimeout(resolve, 15));
+  }
+  throw new Error(`Timed out after ${timeoutMs}ms waiting for condition`);
+}
+
+async function startNodeSyncServer(options: {
+  expectedToken: string;
+  onSyncSocket: (ws: WebSocket) => void;
+}): Promise<{ baseUrl: string; close: () => Promise<void> }> {
+  const server = http.createServer((_req, res) => {
+    res.writeHead(404);
+    res.end();
+  });
+  const wss = new WebSocketServer({
+    server,
+    verifyClient: (info: { req: http.IncomingMessage }) => {
+      const token = info.req.headers['x-node-token'];
+      const pathname = new URL(info.req.url ?? '/', 'http://localhost').pathname;
+      return pathname === '/ws/group-sync' && token === options.expectedToken;
+    },
+  });
+  wss.on('connection', (ws) => {
+    options.onSyncSocket(ws);
+  });
+
+  await new Promise<void>((resolve) => {
+    server.listen(0, '127.0.0.1', () => resolve());
+  });
+  const addr = server.address();
+  if (!addr || typeof addr === 'string') {
+    throw new Error('Failed to start sync test server');
+  }
+
+  return {
+    baseUrl: `http://127.0.0.1:${addr.port}`,
+    close: async () => {
+      for (const client of wss.clients) {
+        client.terminate();
+      }
+      await new Promise<void>((resolve) => wss.close(() => resolve()));
+      await new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())));
+    },
+  };
+}
+
+describe('group-chat multi-node /ws/group-sync', () => {
+  it('builds ws/wss sync URLs and passes insecureTls rejectUnauthorized flag to WebSocket client', () => {
+    assert.equal(
+      buildRemoteGroupSyncWsUrl('https://10.10.24.218:3443'),
+      'wss://10.10.24.218:3443/ws/group-sync',
+    );
+    assert.equal(
+      buildRemoteGroupSyncWsUrl('http://127.0.0.1:3001/subpath/'),
+      'ws://127.0.0.1:3001/subpath/ws/group-sync',
+    );
+
+    const { db, repository } = createMemoryRepo();
+    try {
+      const hubService = createGroupChatService({ repository, getNodeName: () => 'Mac-Hub' });
+      const capturedOptions: Array<{ url: string; rejectUnauthorized?: boolean; token?: unknown }> = [];
+      const listeners = new Set<(nodes: StoredRemoteNode[]) => void>();
+      let storedNodes: StoredRemoteNode[] = [
+        {
+          id: 'node-win',
+          name: 'Win工作机',
+          url: 'https://10.10.24.218:3443',
+          token: 'secret-token',
+          insecureTls: true,
+          createdAt: '2026-12-01T00:00:00.000Z',
+          updatedAt: '2026-12-01T00:00:00.000Z',
+        },
+      ];
+
+      const syncManager = createGroupChatSyncManager({
+        groupChatService: hubService,
+        nodesService: {
+          listStoredRemoteNodes: () => storedNodes,
+          onNodesChanged: (fn) => {
+            listeners.add(fn);
+            return () => listeners.delete(fn);
+          },
+        },
+        createWebSocket: (url, opts) => {
+          capturedOptions.push({
+            url,
+            rejectUnauthorized: opts.rejectUnauthorized,
+            token: (opts.headers as Record<string, unknown> | undefined)?.['X-Node-Token'],
+          });
+          // Return an inert fake socket so no real network connection is attempted.
+          return {
+            readyState: WebSocket.CLOSED,
+            on: () => undefined,
+            off: () => undefined,
+            close: () => undefined,
+            terminate: () => undefined,
+          } as unknown as WebSocket;
+        },
+      });
+
+      syncManager.start();
+      assert.equal(capturedOptions.length, 1);
+      assert.equal(capturedOptions[0].url, 'wss://10.10.24.218:3443/ws/group-sync');
+      assert.equal(capturedOptions[0].rejectUnauthorized, false);
+      assert.equal(capturedOptions[0].token, 'secret-token');
+
+      // Dynamic removal via nodesService.onNodesChanged clears outbound entry.
+      storedNodes = [];
+      for (const fn of listeners) fn(storedNodes);
+      assert.equal(syncManager.getSyncStatuses().length, 0);
+      syncManager.stop();
+    } finally {
+      db.close();
+    }
+  });
+
+  it('streams upstream real-time reports to Hub, wakes Hub _friday, syncs Hub replies downstream, and prevents echo loops', async () => {
+    const nodeStore = createMemoryRepo();
+    const hubStore = createMemoryRepo();
+
+    const nodeService = createGroupChatService({
+      repository: nodeStore.repository,
+      getNodeName: () => 'DESKTOP-TAC2FP7',
+    });
+    const hubService = createGroupChatService({
+      repository: hubStore.repository,
+      getNodeName: () => 'MacBook-Hub',
+    });
+
+    const nodeSync = createGroupChatSyncManager({ groupChatService: nodeService });
+    const nodeServer = await startNodeSyncServer({
+      expectedToken: 'pair-token-win',
+      onSyncSocket: (ws) => nodeSync.handleSyncConnection(ws),
+    });
+
+    const hubDispatches: DispatchManagedPtyInput[] = [];
+    const nodeDispatches: DispatchManagedPtyInput[] = [];
+    const fridayTask = makeTask('_friday', '星期五', [{ provider: 'agy', id: 'friday-mac-1', label: 'main' }]);
+
+    const hubCoordinator = createGroupChatCoordinator({
+      workbenchRoot: os.tmpdir(),
+      groupChatService: hubService,
+      tasksService: {
+        readTask: async (id) => (id === '_friday' ? fridayTask : null),
+        bindSession: async () => fridayTask,
+      },
+      listTaskPtySnapshots: () => [makeIdleFridaySnapshot()],
+      listAllPtySnapshots: () => [makeIdleFridaySnapshot()],
+      dispatchPty: (input) => {
+        hubDispatches.push(input);
+        return {
+          status: 'reused',
+          ptyKey: 'mac-friday-pty',
+          sessionId: 'friday-mac-1',
+          provider: input.provider,
+          cwd: input.cwd,
+        };
+      },
+      subscribePtyLifecycle: () => () => undefined,
+      pollIntervalMs: 0,
+      wakeupDebounceMs: 0,
+    });
+
+    const nodeCoordinator = createGroupChatCoordinator({
+      workbenchRoot: os.tmpdir(),
+      groupChatService: nodeService,
+      tasksService: {
+        readTask: async (id) => (id === '_friday' ? fridayTask : null),
+        bindSession: async () => fridayTask,
+      },
+      listTaskPtySnapshots: () => [makeIdleFridaySnapshot()],
+      listAllPtySnapshots: () => [makeIdleFridaySnapshot()],
+      dispatchPty: (input) => {
+        nodeDispatches.push(input);
+        return {
+          status: 'reused',
+          ptyKey: 'win-friday-pty',
+          sessionId: 'friday-win-1',
+          provider: input.provider,
+          cwd: input.cwd,
+        };
+      },
+      subscribePtyLifecycle: () => () => undefined,
+      pollIntervalMs: 0,
+      wakeupDebounceMs: 0,
+    });
+
+    const remoteNode: StoredRemoteNode = {
+      id: 'node-win-1',
+      name: 'Win工作机',
+      remoteHostname: 'DESKTOP-TAC2FP7',
+      url: nodeServer.baseUrl,
+      token: 'pair-token-win',
+      insecureTls: true,
+      createdAt: '2026-12-01T00:00:00.000Z',
+      updatedAt: '2026-12-01T00:00:00.000Z',
+    };
+
+    const hubSync = createGroupChatSyncManager({
+      groupChatService: hubService,
+      nodesService: {
+        listStoredRemoteNodes: () => [remoteNode],
+        onNodesChanged: () => () => undefined,
+      },
+      initialBackoffMs: 50,
+      maxBackoffMs: 200,
+    });
+
+    try {
+      hubCoordinator.start();
+      nodeCoordinator.start();
+      hubSync.start();
+
+      await waitForCondition(() => hubSync.getSyncStatuses()[0]?.state === 'connected');
+
+      // 1. Remote Windows agent posts a message locally -> streams upstream to Mac Hub -> wakes Mac _friday.
+      const winReport = await nodeService.sendMessage({
+        taskId: 'win-gpu-task',
+        taskTitle: 'Windows GPU 压测',
+        sessionId: 'win-sess-1',
+        provider: 'codex',
+        content: '执行 50 轮推理吞吐压测完成：P99 延迟下降 18%，压测全部通过',
+        artifacts: ['D:/workbench/tasks/win-gpu-task/report.md'],
+      });
+
+      await waitForCondition(() => hubService.readMessages({ limit: 10 }).messages.length === 1);
+      await waitForCondition(() => hubDispatches.length === 1);
+
+      const hubMessages = hubService.readMessages({ limit: 10 }).messages;
+      assert.equal(hubMessages[0].msgUid, winReport.message.msgUid);
+      assert.equal(hubMessages[0].nodeId, 'node-win-1');
+      assert.equal(hubMessages[0].nodeName, 'DESKTOP-TAC2FP7');
+      assert.equal(
+        hubStore.repository.getCursor(buildNodeSyncCursorId('node-win-1')).lastMessageId,
+        winReport.message.id,
+      );
+      assert.ok(hubDispatches[0].prompt.includes('P99 延迟下降 18%'));
+
+      // 2. Hub posts owner reply -> synced downstream to Windows Node; Node does NOT echo it back or wake local owner.
+      const nodeDispatchesBeforeDownstream = nodeDispatches.length;
+      const hubReply = await hubService.sendMessage({
+        taskId: '_friday',
+        senderType: 'owner',
+        content: '收到 Windows 压测结论，已同步至总群。',
+      });
+
+      await waitForCondition(() => nodeService.readMessages({ limit: 10 }).messages.length === 2);
+      // Allow any erroneous echo loop time to appear if a bug existed.
+      await new Promise((resolve) => setTimeout(resolve, 100));
+
+      const nodeMessages = nodeService.readMessages({ limit: 10 }).messages;
+      assert.equal(nodeMessages.length, 2);
+      assert.equal(nodeMessages[1].msgUid, hubReply.message.msgUid);
+      assert.equal(nodeMessages[1].nodeId, 'hub');
+      assert.equal(nodeMessages[1].nodeName, 'MacBook-Hub');
+      assert.equal(hubService.readMessages({ limit: 10 }).messages.length, 2);
+      assert.equal(nodeDispatches.length, nodeDispatchesBeforeDownstream);
+    } finally {
+      hubSync.stop();
+      hubCoordinator.stop();
+      nodeCoordinator.stop();
+      nodeSync.stop();
+      await nodeServer.close();
+      nodeStore.db.close();
+      hubStore.db.close();
+    }
+  });
+
+  it('resumes offline backlog from persisted sync cursor across disconnects and deduplicates by msg_uid', async () => {
+    const nodeStore = createMemoryRepo();
+    const hubStore = createMemoryRepo();
+
+    const nodeService = createGroupChatService({
+      repository: nodeStore.repository,
+      getNodeName: () => 'DESKTOP-WIN',
+    });
+    const hubService = createGroupChatService({
+      repository: hubStore.repository,
+      getNodeName: () => 'Mac-Hub',
+    });
+
+    const nodeSync = createGroupChatSyncManager({ groupChatService: nodeService });
+    const nodeServer = await startNodeSyncServer({
+      expectedToken: 'resume-token',
+      onSyncSocket: (ws) => nodeSync.handleSyncConnection(ws),
+    });
+
+    const remoteNode: StoredRemoteNode = {
+      id: 'node-win-resume',
+      name: 'Win工作机',
+      url: nodeServer.baseUrl,
+      token: 'resume-token',
+      insecureTls: true,
+      createdAt: '2026-12-01T00:00:00.000Z',
+      updatedAt: '2026-12-01T00:00:00.000Z',
+    };
+
+    const createHubSync = () =>
+      createGroupChatSyncManager({
+        groupChatService: hubService,
+        nodesService: {
+          listStoredRemoteNodes: () => [remoteNode],
+          onNodesChanged: () => () => undefined,
+        },
+        initialBackoffMs: 50,
+        maxBackoffMs: 200,
+      });
+
+    let hubSync = createHubSync();
+    try {
+      // Offline messages written before Hub ever connects.
+      const m1 = await nodeService.sendMessage({
+        taskId: 'task-1',
+        content: '离线阶段 1：离线汇报 1',
+      });
+      const m2 = await nodeService.sendMessage({
+        taskId: 'task-1',
+        content: '离线阶段 2：离线汇报 2',
+      });
+
+      // Connect Hub -> replays m1 & m2.
+      hubSync.start();
+      await waitForCondition(() => hubService.readMessages({ limit: 10 }).messages.length === 2);
+      assert.equal(
+        hubStore.repository.getCursor(buildNodeSyncCursorId('node-win-resume')).lastMessageId,
+        m2.message.id,
+      );
+
+      // Hub sends a downstream message (stored on Node with nodeId='hub'), then disconnects.
+      await hubService.sendMessage({
+        taskId: '_friday',
+        senderType: 'owner',
+        content: 'Hub 指令 1',
+      });
+      await waitForCondition(() => nodeService.readMessages({ limit: 10 }).messages.length === 3);
+
+      hubSync.stop();
+
+      // While Hub is disconnected, Node writes offline message m3.
+      const m3 = await nodeService.sendMessage({
+        taskId: 'task-2',
+        content: '断线期间工作：离线汇报 3',
+      });
+
+      // Hub reconnects -> resumes strictly from cursor (only replays m3, never re-ingests Hub's own downstream message).
+      hubSync = createHubSync();
+      hubSync.start();
+
+      await waitForCondition(() => hubService.readMessages({ limit: 10 }).messages.length === 4);
+      await new Promise((resolve) => setTimeout(resolve, 80));
+
+      const finalHubMsgs = hubService.readMessages({ limit: 10 }).messages;
+      assert.equal(finalHubMsgs.length, 4);
+      assert.equal(finalHubMsgs[0].msgUid, m1.message.msgUid);
+      assert.equal(finalHubMsgs[1].msgUid, m2.message.msgUid);
+      assert.equal(finalHubMsgs[3].msgUid, m3.message.msgUid);
+      assert.equal(
+        hubStore.repository.getCursor(buildNodeSyncCursorId('node-win-resume')).lastMessageId,
+        m3.message.id,
+      );
+
+      // Idempotent msg_uid dedup check.
+      const dup = hubService.ingestRemoteMessage({
+        message: m3.message,
+        direction: 'upstream',
+        sourceNodeId: 'node-win-resume',
+        sourceNodeName: 'DESKTOP-WIN',
+      });
+      assert.equal(dup.deduplicated, true);
+      assert.equal(hubService.readMessages({ limit: 10 }).messages.length, 4);
+    } finally {
+      hubSync.stop();
+      nodeSync.stop();
+      await nodeServer.close();
+      nodeStore.db.close();
+      hubStore.db.close();
+    }
+  });
+
+  it('supports real-time bidirectional list_group_members RPC over /ws/group-sync (Hub <-> Node)', async () => {
+    const nodeStore = createMemoryRepo();
+    const hubStore = createMemoryRepo();
+
+    const makeTestTask = (id: string, title: string, sessions: Array<{ provider: 'agy' | 'codex'; id: string; label?: string }>) => ({
+      id,
+      title,
+      status: 'in_progress' as const,
+      priority: 'medium' as const,
+      repos: ['claudecodeui'],
+      sessions,
+      createdAt: '2026-12-01T00:00:00.000Z',
+      updatedAt: '2026-12-01T00:00:00.000Z',
+      checklist: { done: 0, total: 0 },
+      taskDir: `/workbench/tasks/${id}`,
+      readmePath: `/workbench/tasks/${id}/README.md`,
+      files: [],
+    });
+
+    const nodeTask = makeTestTask('win-deploy', 'Win 节点部署', [{ provider: 'codex', id: 'sess-win-1', label: '部署会话' }]);
+    const nodeEmptyTask = makeTestTask('win-idle', 'Win 待命任务', []);
+    const hubFridayTask = makeTestTask('_friday', '星期五', [{ provider: 'agy', id: 'sess-hub-friday', label: '总控' }]);
+
+    const nodeService = createGroupChatService({
+      repository: nodeStore.repository,
+      getNodeName: () => 'DESKTOP-WIN',
+      tasksService: {
+        readTask: async (id) => ([nodeTask, nodeEmptyTask].find((t) => t.id === id) ?? null),
+        listTasksPayload: async () => ({
+          workbenchRoot: 'D:/workbench',
+          workbenchProjectId: 'proj-win',
+          tasksRoot: 'D:/workbench/tasks',
+          tasks: [nodeTask, nodeEmptyTask],
+          availableRepos: [],
+        }),
+      },
+      listTaskPtySnapshots: (taskId) =>
+        taskId === 'win-deploy'
+          ? [{
+              taskId: 'win-deploy',
+              provider: 'codex',
+              sessionId: 'sess-win-1',
+              ptyKey: 'win-pty-1',
+              cwd: 'D:/workbench',
+              alive: true,
+              attachedClients: 0,
+              busy: true,
+              state: 'running',
+              turnCompleted: false,
+              recentOutput: '',
+              lastOutputAt: null,
+              lastDispatchedAt: null,
+              userTypingActive: false,
+              externalLockDetected: false,
+              agySummary: null,
+            }]
+          : [],
+      listAllPtySnapshots: () => [],
+    });
+
+    const hubService = createGroupChatService({
+      repository: hubStore.repository,
+      getNodeName: () => 'Mac-Hub',
+      tasksService: {
+        readTask: async (id) => (id === '_friday' ? hubFridayTask : null),
+        listTasksPayload: async () => ({
+          workbenchRoot: '/workbench',
+          workbenchProjectId: 'proj-mac',
+          tasksRoot: '/workbench/tasks',
+          tasks: [hubFridayTask],
+          availableRepos: [],
+        }),
+      },
+      listTaskPtySnapshots: () => [{
+        taskId: '_friday',
+        provider: 'agy',
+        sessionId: 'sess-hub-friday',
+        ptyKey: 'mac-pty-friday',
+        cwd: '/workbench',
+        alive: true,
+        attachedClients: 1,
+        busy: false,
+        state: 'idle',
+        turnCompleted: true,
+        recentOutput: '',
+        lastOutputAt: null,
+        lastDispatchedAt: null,
+        userTypingActive: false,
+        externalLockDetected: false,
+        agySummary: null,
+      }],
+      listAllPtySnapshots: () => [],
+    });
+
+    const nodeSync = createGroupChatSyncManager({ groupChatService: nodeService, membersRpcTimeoutMs: 500 });
+    nodeService.setRemoteMembersQuerier((opts) => nodeSync.queryRemoteMembers(opts));
+
+    const nodeServer = await startNodeSyncServer({
+      expectedToken: 'rpc-token',
+      onSyncSocket: (ws) => nodeSync.handleSyncConnection(ws),
+    });
+
+    const remoteNode: StoredRemoteNode = {
+      id: 'node-win-rpc',
+      name: 'Win工作机',
+      url: nodeServer.baseUrl,
+      token: 'rpc-token',
+      insecureTls: true,
+      createdAt: '2026-12-01T00:00:00.000Z',
+      updatedAt: '2026-12-01T00:00:00.000Z',
+    };
+
+    const hubSync = createGroupChatSyncManager({
+      groupChatService: hubService,
+      nodesService: {
+        listStoredRemoteNodes: () => [remoteNode],
+        onNodesChanged: () => () => undefined,
+      },
+      initialBackoffMs: 50,
+      maxBackoffMs: 200,
+      membersRpcTimeoutMs: 500,
+    });
+    hubService.setRemoteMembersQuerier((opts) => hubSync.queryRemoteMembers(opts));
+
+    try {
+      hubSync.start();
+      await waitForCondition(() => hubSync.getSyncStatuses()[0]?.state === 'connected');
+      // Wait for hello_ack capabilities exchange to complete before issuing RPC.
+      let hubView = await hubService.listMembers();
+      const deadline = Date.now() + 2_000;
+      while (!hubView.nodes.some((n) => n.nodeId === 'node-win-rpc' && n.reachable) && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        hubView = await hubService.listMembers();
+      }
+
+      // 1. Hub -> Node real-time query.
+      assert.equal(hubView.nodes.length, 2);
+      assert.ok(hubView.nodes.every((n) => n.reachable));
+      assert.ok(hubView.members.some((m) => m.memberId === 'local:_friday:sess-hub-friday' && m.alive && !m.busy));
+      assert.ok(hubView.members.some((m) => m.memberId === 'node-win-rpc:win-deploy:sess-win-1' && m.alive && m.busy && m.state === 'running'));
+      assert.ok(hubView.unassignedTasks.some((t) => t.nodeId === 'node-win-rpc' && t.taskId === 'win-idle'));
+
+      // 2. Node -> Hub real-time query over the same inbound WS connection.
+      const nodeView = await nodeService.listMembers();
+      assert.equal(nodeView.nodes.length, 2);
+      assert.ok(nodeView.nodes.every((n) => n.reachable));
+      assert.ok(nodeView.members.some((m) => m.memberId === 'local:win-deploy:sess-win-1' && m.busy));
+      assert.ok(nodeView.members.some((m) => m.memberId === 'hub:_friday:sess-hub-friday' && m.role === 'owner' && m.alive));
+    } finally {
+      hubSync.stop();
+      nodeSync.stop();
+      await nodeServer.close();
+      nodeStore.db.close();
+      hubStore.db.close();
+    }
+  });
+
+  it('handles out-of-order concurrent requestIds without cross-talk and degrades fast on legacy, timeout, and disconnect without fake members', async () => {
+    const hubStore = createMemoryRepo();
+    const hubService = createGroupChatService({
+      repository: hubStore.repository,
+      getNodeName: () => 'Mac-Hub',
+    });
+
+    // Seed a historical message from the remote node to prove unreachable peers NEVER fabricate fake members from message history.
+    await hubService.sendMessage({
+      nodeId: 'node-custom',
+      nodeName: 'CustomNode',
+      taskId: 'old-ghost-task',
+      sessionId: 'old-ghost-sess',
+      content: '历史消息不应冒充实时成员',
+    });
+
+    type MockPeerMode = 'out_of_order' | 'legacy' | 'timeout' | 'drop_on_request';
+    let mode: MockPeerMode = 'out_of_order';
+    let bufferedFirstRequest: { ws: any; requestId: string; includeDone: boolean } | null = null;
+
+    const customServer = await startNodeSyncServer({
+      expectedToken: 'edge-token',
+      onSyncSocket: (ws) => {
+        ws.on('message', (raw) => {
+          const frame = JSON.parse(raw.toString('utf8')) as Record<string, unknown>;
+          if (frame.type === 'hello') {
+            ws.send(JSON.stringify({
+              type: 'hello_ack',
+              nodeName: 'CustomNode',
+              latestId: 0,
+              replayedCount: 0,
+              ...(mode === 'legacy' ? {} : { capabilities: ['members_rpc'] }),
+            }));
+            return;
+          }
+          if (frame.type !== 'members_request') return;
+          const requestId = String(frame.requestId);
+          const includeDone = frame.includeDone === true;
+
+          if (mode === 'timeout') {
+            // Intentionally never respond.
+            return;
+          }
+          if (mode === 'drop_on_request') {
+            ws.close(1011, 'simulated drop');
+            return;
+          }
+          if (mode === 'out_of_order') {
+            if (!bufferedFirstRequest) {
+              bufferedFirstRequest = { ws, requestId, includeDone };
+              return;
+            }
+            // Reply to the 2nd request FIRST, then the 1st request SECOND.
+            const first = bufferedFirstRequest;
+            bufferedFirstRequest = null;
+            ws.send(JSON.stringify({
+              type: 'members_response',
+              requestId,
+              ok: true,
+              nodeId: 'local',
+              nodeName: 'CustomNode',
+              members: [{
+                memberId: 'local:t-second:s-2',
+                nodeId: 'local',
+                nodeName: 'CustomNode',
+                taskId: 't-second',
+                taskTitle: 'Second',
+                taskStatus: includeDone ? 'done' : 'in_progress',
+                repos: [],
+                sessionId: 's-2',
+                provider: 'codex',
+                sessionLabel: null,
+                role: 'member',
+                mentionHandle: '@t-second',
+                alive: true,
+                busy: false,
+                state: 'idle',
+                lastMessageAt: null,
+                messageCount: 0,
+              }],
+              unassignedTasks: [],
+            }));
+            ws.send(JSON.stringify({
+              type: 'members_response',
+              requestId: first.requestId,
+              ok: true,
+              nodeId: 'local',
+              nodeName: 'CustomNode',
+              members: [{
+                memberId: 'local:t-first:s-1',
+                nodeId: 'local',
+                nodeName: 'CustomNode',
+                taskId: 't-first',
+                taskTitle: 'First',
+                taskStatus: first.includeDone ? 'done' : 'in_progress',
+                repos: [],
+                sessionId: 's-1',
+                provider: 'agy',
+                sessionLabel: null,
+                role: 'member',
+                mentionHandle: '@t-first',
+                alive: true,
+                busy: true,
+                state: 'running',
+                lastMessageAt: null,
+                messageCount: 0,
+              }],
+              unassignedTasks: [],
+            }));
+          }
+        });
+      },
+    });
+
+    const remoteNode: StoredRemoteNode = {
+      id: 'node-custom',
+      name: 'CustomNode',
+      url: customServer.baseUrl,
+      token: 'edge-token',
+      insecureTls: true,
+      createdAt: '2026-12-01T00:00:00.000Z',
+      updatedAt: '2026-12-01T00:00:00.000Z',
+    };
+
+    const runWithFreshSync = async (
+      nextMode: MockPeerMode,
+      fn: (sync: ReturnType<typeof createGroupChatSyncManager>) => Promise<void>,
+    ) => {
+      mode = nextMode;
+      bufferedFirstRequest = null;
+      const sync = createGroupChatSyncManager({
+        groupChatService: hubService,
+        nodesService: {
+          listStoredRemoteNodes: () => [remoteNode],
+          onNodesChanged: () => () => undefined,
+        },
+        initialBackoffMs: 500,
+        maxBackoffMs: 1_000,
+        membersRpcTimeoutMs: 120,
+      });
+      hubService.setRemoteMembersQuerier((opts) => sync.queryRemoteMembers(opts));
+      sync.start();
+      try {
+        await waitForCondition(() => sync.getSyncStatuses()[0]?.state === 'connected');
+        // Allow hello_ack frame to be processed.
+        await new Promise((resolve) => setTimeout(resolve, 40));
+        await fn(sync);
+      } finally {
+        sync.stop();
+      }
+    };
+
+    try {
+      // 1. Out-of-order concurrent requestIds must correlate cleanly without cross-talk.
+      await runWithFreshSync('out_of_order', async () => {
+        const [firstRes, secondRes] = await Promise.all([
+          hubService.listMembers({ includeDone: false }),
+          hubService.listMembers({ includeDone: true }),
+        ]);
+        assert.deepEqual(
+          firstRes.members.map((m) => m.memberId),
+          ['node-custom:t-first:s-1'],
+        );
+        assert.deepEqual(
+          secondRes.members.map((m) => m.memberId),
+          ['node-custom:t-second:s-2'],
+        );
+      });
+
+      // 2. Legacy node without `capabilities: ['members_rpc']` degrades immediately (`unsupported_version`, 0 fake members).
+      await runWithFreshSync('legacy', async () => {
+        const startedAt = Date.now();
+        const res = await hubService.listMembers();
+        const elapsed = Date.now() - startedAt;
+        assert.ok(elapsed < 100, `Expected immediate degradation for legacy peer, took ${elapsed}ms`);
+        const remoteStatus = res.nodes.find((n) => n.nodeId === 'node-custom');
+        assert.equal(remoteStatus?.reachable, false);
+        assert.equal(remoteStatus?.reason, 'unsupported_version');
+        assert.equal(res.members.length, 0);
+      });
+
+      // 3. Unresponsive peer hits hard timeout (`timeout`, 0 fake members).
+      await runWithFreshSync('timeout', async () => {
+        const res = await hubService.listMembers();
+        const remoteStatus = res.nodes.find((n) => n.nodeId === 'node-custom');
+        assert.equal(remoteStatus?.reachable, false);
+        assert.equal(remoteStatus?.reason, 'timeout');
+        assert.equal(res.members.length, 0);
+      });
+
+      // 4. Socket drop mid-request settles immediately (`disconnected`, 0 fake members).
+      await runWithFreshSync('drop_on_request', async () => {
+        const startedAt = Date.now();
+        const res = await hubService.listMembers({ timeoutMs: 1_500 });
+        const elapsed = Date.now() - startedAt;
+        assert.ok(elapsed < 500, `Expected immediate settle on disconnect, took ${elapsed}ms`);
+        const remoteStatus = res.nodes.find((n) => n.nodeId === 'node-custom');
+        assert.equal(remoteStatus?.reachable, false);
+        assert.equal(remoteStatus?.reason, 'disconnected');
+        assert.equal(res.members.length, 0);
+      });
+    } finally {
+      await customServer.close();
+      hubStore.db.close();
+    }
+  });
+
+  it('syncs cross-node transparent DMs bidirectionally, wakes target task on remote Node, and wakes Hub _friday on reply without echo loops', async () => {
+    const nodeStore = createMemoryRepo();
+    const hubStore = createMemoryRepo();
+
+    const winGpuTask = makeTask('win-gpu-task', 'Windows GPU 压测', [{ provider: 'codex', id: 'win-gpu-sess-1' }]);
+    const hubFridayTask = makeTask('_friday', '星期五', [{ provider: 'agy', id: 'friday-mac-1' }]);
+
+    const nodeService = createGroupChatService({
+      repository: nodeStore.repository,
+      getNodeName: () => 'DESKTOP-WIN',
+      tasksService: {
+        readTask: async (id) => (id === 'win-gpu-task' ? winGpuTask : null),
+      },
+    });
+    const hubService = createGroupChatService({
+      repository: hubStore.repository,
+      getNodeName: () => 'MacBook-Hub',
+      resolveRemoteNodeName: (nodeId) => (nodeId === 'node-win-dm' ? 'Win工作机' : null),
+      tasksService: {
+        readTask: async (id) => (id === '_friday' ? hubFridayTask : null),
+      },
+    });
+
+    const nodeDispatches: DispatchManagedPtyInput[] = [];
+    const hubDispatches: DispatchManagedPtyInput[] = [];
+
+    const nodeCoordinator = createGroupChatCoordinator({
+      workbenchRoot: os.tmpdir(),
+      groupChatService: nodeService,
+      tasksService: {
+        readTask: async (id) => (id === 'win-gpu-task' ? winGpuTask : null),
+        bindSession: async () => winGpuTask,
+      },
+      listTaskPtySnapshots: (taskId) =>
+        taskId === 'win-gpu-task'
+          ? [{
+              taskId: 'win-gpu-task',
+              provider: 'codex',
+              sessionId: 'win-gpu-sess-1',
+              ptyKey: 'win-gpu-pty',
+              cwd: os.tmpdir(),
+              alive: true,
+              attachedClients: 0,
+              busy: false,
+              state: 'idle',
+              turnCompleted: true,
+              recentOutput: '',
+              lastOutputAt: null,
+              lastDispatchedAt: null,
+              userTypingActive: false,
+              externalLockDetected: false,
+              agySummary: null,
+            }]
+          : [],
+      listAllPtySnapshots: () => [],
+      dispatchPty: (input) => {
+        nodeDispatches.push(input);
+        return {
+          status: 'reused',
+          ptyKey: 'win-gpu-pty',
+          sessionId: input.sessionId ?? 'win-gpu-sess-1',
+          provider: input.provider,
+          cwd: input.cwd,
+        };
+      },
+      subscribePtyLifecycle: () => () => undefined,
+      pollIntervalMs: 0,
+      wakeupDebounceMs: 0,
+    });
+
+    const hubCoordinator = createGroupChatCoordinator({
+      workbenchRoot: os.tmpdir(),
+      groupChatService: hubService,
+      tasksService: {
+        readTask: async (id) => (id === '_friday' ? hubFridayTask : null),
+        bindSession: async () => hubFridayTask,
+      },
+      listTaskPtySnapshots: (taskId) => (taskId === '_friday' ? [makeIdleFridaySnapshot()] : []),
+      listAllPtySnapshots: () => [makeIdleFridaySnapshot()],
+      dispatchPty: (input) => {
+        hubDispatches.push(input);
+        return {
+          status: 'reused',
+          ptyKey: 'mac-friday-pty',
+          sessionId: 'friday-mac-1',
+          provider: input.provider,
+          cwd: input.cwd,
+        };
+      },
+      subscribePtyLifecycle: () => () => undefined,
+      pollIntervalMs: 0,
+      wakeupDebounceMs: 0,
+    });
+
+    const nodeSync = createGroupChatSyncManager({ groupChatService: nodeService });
+    const nodeServer = await startNodeSyncServer({
+      expectedToken: 'dm-sync-token',
+      onSyncSocket: (ws) => nodeSync.handleSyncConnection(ws),
+    });
+
+    const remoteNode: StoredRemoteNode = {
+      id: 'node-win-dm',
+      name: 'Win工作机',
+      url: nodeServer.baseUrl,
+      token: 'dm-sync-token',
+      insecureTls: true,
+      createdAt: '2026-12-01T00:00:00.000Z',
+      updatedAt: '2026-12-01T00:00:00.000Z',
+    };
+
+    const hubSync = createGroupChatSyncManager({
+      groupChatService: hubService,
+      nodesService: {
+        listStoredRemoteNodes: () => [remoteNode],
+        onNodesChanged: () => () => undefined,
+      },
+      initialBackoffMs: 50,
+      maxBackoffMs: 200,
+    });
+
+    try {
+      nodeCoordinator.start();
+      hubCoordinator.start();
+      hubSync.start();
+
+      await waitForCondition(() => hubSync.getSyncStatuses()[0]?.state === 'connected');
+      await waitForCondition(() => nodeService.getAssignedNodeIdOnHub() === 'node-win-dm');
+
+      // 1. Hub `_friday` initiates a cross-node DM to Windows `win-gpu-task`.
+      const dmFromHub = await hubService.sendMessage({
+        taskId: '_friday',
+        toNodeId: 'node-win-dm',
+        toTaskId: 'win-gpu-task',
+        content: '请在 Windows 上跑一轮 GPU 基准测试并回复结果。',
+      });
+
+      // Hub must NOT wake itself; Windows Node receives the DM downstream and wakes `win-gpu-task`.
+      await waitForCondition(() => nodeDispatches.length === 1);
+      assert.equal(hubDispatches.length, 0);
+      assert.equal(nodeDispatches[0].taskId, 'win-gpu-task');
+      assert.ok(nodeDispatches[0].prompt.includes(dmFromHub.channelId));
+      assert.ok(nodeDispatches[0].prompt.includes('GPU 基准测试'));
+
+      // 2. Windows `win-gpu-task` replies in the same DM channel -> syncs upstream -> Hub wakes `_friday`, Windows does NOT self-wake or echo!
+      const replyFromWin = await nodeService.sendMessage({
+        channelId: dmFromHub.channelId,
+        taskId: 'win-gpu-task',
+        sessionId: 'win-gpu-sess-1',
+        provider: 'codex',
+        content: '基准测试已完成，吞吐 420 tok/s。',
+      });
+
+      await waitForCondition(() => hubDispatches.length === 1);
+      await new Promise((resolve) => setTimeout(resolve, 100));
+
+      assert.equal(hubDispatches[0].taskId, '_friday');
+      assert.ok(hubDispatches[0].prompt.includes('420 tok/s'));
+      assert.equal(nodeDispatches.length, 1);
+
+      const hubDmMessages = hubService.readMessages({ channelId: dmFromHub.channelId, limit: 10 }).messages;
+      const nodeDmMessages = nodeService.readMessages({ channelId: dmFromHub.channelId, limit: 10 }).messages;
+      assert.equal(hubDmMessages.length, 2);
+      assert.equal(nodeDmMessages.length, 2);
+      assert.equal(hubDmMessages[1].msgUid, replyFromWin.message.msgUid);
+
+      // 3. Cross-node session-level DM targeting a specific parallel session (`win-gpu-sess-2`) on Windows:
+      //    preserves `targetSessionId` over `/ws/group-sync` and wakes ONLY `win-gpu-sess-2` (never `win-gpu-sess-1`)!
+      winGpuTask.sessions.push({ provider: 'agy', id: 'win-gpu-sess-2', label: 'Win 并行会话2' });
+      const sessionDmFromHub = await hubService.sendMessage({
+        taskId: '_friday',
+        toMemberId: 'node-win-dm:win-gpu-task:win-gpu-sess-2',
+        content: '精准单聊只唤醒 Windows 并行会话2',
+      });
+      assert.ok(sessionDmFromHub.channelId.includes('session:node-win-dm:win-gpu-task:win-gpu-sess-2'));
+
+      await waitForCondition(() => nodeDispatches.length === 2);
+      assert.equal(nodeDispatches[1].taskId, 'win-gpu-task');
+      assert.equal(nodeDispatches[1].sessionId, 'win-gpu-sess-2');
+      assert.equal(nodeDispatches[1].provider, 'agy');
+      assert.ok(nodeDispatches[1].prompt.includes('精准单聊只唤醒 Windows 并行会话2'));
+
+      // 4. Cross-node Main Group boss `@`mention: Hub user mentions remote Windows session `node-win-dm:win-gpu-task:win-gpu-sess-2`
+      //    -> synced downstream -> Windows coordinator wakes ONLY `win-gpu-sess-2` with `[总工作群 · 老板 @了你]`,
+      //    while ordinary member `@`mention in main group NEVER wakes remote Windows sessions!
+      await hubService.sendMessage({
+        taskId: 'mac-worker',
+        content: '普通成员群内点名不应唤醒远端',
+        mentions: ['node-win-dm:win-gpu-task:win-gpu-sess-2'],
+      });
+      await new Promise((resolve) => setTimeout(resolve, 80));
+      assert.equal(nodeDispatches.length, 2);
+
+      await hubService.sendMessage({
+        senderType: 'user',
+        content: '老板在总群点名 Windows 会话2 请汇报显存占用',
+        mentions: ['node-win-dm:win-gpu-task:win-gpu-sess-2'],
+      });
+      await waitForCondition(() => nodeDispatches.length === 3);
+      assert.equal(nodeDispatches[2].taskId, 'win-gpu-task');
+      assert.equal(nodeDispatches[2].sessionId, 'win-gpu-sess-2');
+      assert.equal(nodeDispatches[2].provider, 'agy');
+      assert.ok(nodeDispatches[2].prompt.includes('[总工作群 · 老板 @了你'));
+      assert.ok(nodeDispatches[2].prompt.includes('显存占用'));
+    } finally {
+      hubSync.stop();
+      hubCoordinator.stop();
+      nodeCoordinator.stop();
+      nodeSync.stop();
+      await nodeServer.close();
+      nodeStore.db.close();
+      hubStore.db.close();
+    }
+  });
+
+  it('replicates remote Node image attachment bytes into Hub assets over /ws/group-sync and rewrites remote file nodeId', async () => {
+    const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'friday-sync-att-test-'));
+    const nodeWorkbench = path.join(tempRoot, 'win-workbench');
+    const nodeHome = path.join(tempRoot, 'win-home');
+    const nodeAssets = path.join(nodeHome, '.cloudcli', 'assets');
+    const hubWorkbench = path.join(tempRoot, 'mac-workbench');
+    const hubHome = path.join(tempRoot, 'mac-home');
+    const hubAssets = path.join(hubHome, '.cloudcli', 'assets');
+
+    fs.mkdirSync(path.join(nodeWorkbench, 'tasks', 'win-img'), { recursive: true });
+    fs.mkdirSync(nodeAssets, { recursive: true });
+    fs.mkdirSync(hubWorkbench, { recursive: true });
+    fs.mkdirSync(hubAssets, { recursive: true });
+
+    const winImagePath = path.join(nodeWorkbench, 'tasks', 'win-img', 'gpu-loss.png');
+    const winImageBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 3, 5, 7, 9]);
+    fs.writeFileSync(winImagePath, winImageBytes);
+
+    const winScriptPath = path.join(nodeWorkbench, 'tasks', 'win-img', 'eval.py');
+    fs.writeFileSync(winScriptPath, 'print("ok")\n');
+
+    const nodeStore = createMemoryRepo();
+    const hubStore = createMemoryRepo();
+    const nodeService = createGroupChatService({
+      repository: nodeStore.repository,
+      workbenchRoot: nodeWorkbench,
+      homeDir: nodeHome,
+      assetsDir: nodeAssets,
+      getNodeName: () => 'Win工作机',
+    });
+    const hubService = createGroupChatService({
+      repository: hubStore.repository,
+      workbenchRoot: hubWorkbench,
+      homeDir: hubHome,
+      assetsDir: hubAssets,
+      getNodeName: () => 'Mac-Hub',
+    });
+
+    const nodeSync = createGroupChatSyncManager({ groupChatService: nodeService });
+    const nodeServer = await startNodeSyncServer({
+      expectedToken: 'sync-img-token',
+      onSyncSocket: (ws) => nodeSync.handleSyncConnection(ws),
+    });
+
+    const remoteNode: StoredRemoteNode = {
+      id: 'node-win-img-sync',
+      name: 'Win工作机',
+      url: nodeServer.baseUrl,
+      token: 'sync-img-token',
+      insecureTls: false,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    };
+    const hubSync = createGroupChatSyncManager({
+      groupChatService: hubService,
+      nodesService: {
+        listStoredRemoteNodes: () => [remoteNode],
+        onNodesChanged: () => () => undefined,
+      },
+      initialBackoffMs: 40,
+      maxBackoffMs: 120,
+    });
+
+    try {
+      hubSync.start();
+      await waitForCondition(() => hubSync.getSyncStatuses()[0]?.state === 'connected');
+      await new Promise((resolve) => setTimeout(resolve, 60));
+
+      // Windows Node sends a message with both a local image and a local code file.
+      const sentOnNode = await nodeService.sendMessage({
+        taskId: 'win-img',
+        content: 'Windows 训练曲线和评估脚本',
+        artifacts: ['tasks/win-img/gpu-loss.png', 'tasks/win-img/eval.py'],
+      });
+      assert.equal(sentOnNode.message.attachments?.length, 2);
+      assert.equal(sentOnNode.message.attachments?.[0]?.kind, 'image');
+
+      // Wait until Hub ingests the upstream message and writes the image bytes into Hub's assetsDir.
+      await waitForCondition(() => hubService.readMessages({ limit: 10 }).messages.length === 1);
+      const hubMsg = hubService.readMessages({ limit: 10 }).messages[0];
+      assert.equal(hubMsg.nodeId, 'node-win-img-sync');
+      assert.equal(hubMsg.attachments?.length, 2);
+
+      const hubImg = hubMsg.attachments![0];
+      assert.equal(hubImg.kind, 'image');
+      assert.equal(hubImg.nodeId, 'node-win-img-sync');
+      assert.ok(hubImg.url.startsWith('/api/assets/images/'));
+
+      const hubFile = hubMsg.attachments![1];
+      assert.equal(hubFile.kind, 'file');
+      assert.equal(hubFile.nodeId, 'node-win-img-sync');
+      assert.equal(hubFile.path, path.resolve(winScriptPath));
+
+      // Even after deleting Windows Node's original image and stopping sync, Hub's local archived copy remains intact!
+      fs.unlinkSync(winImagePath);
+      const hubArchivedPath = path.join(hubAssets, hubImg.filename);
+      assert.ok(fs.existsSync(hubArchivedPath));
+      assert.deepEqual(fs.readFileSync(hubArchivedPath), winImageBytes);
+    } finally {
+      hubSync.stop();
+      nodeSync.stop();
+      await nodeServer.close();
+      nodeStore.db.close();
+      hubStore.db.close();
+      fs.rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
+});

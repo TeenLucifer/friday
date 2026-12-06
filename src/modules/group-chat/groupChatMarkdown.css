@@ -1,0 +1,46 @@
+/* Scoped compact list & paragraph rules for narrow right-sidebar group chat Markdown cards.
+ * Keeps @tailwindcss/typography styling for code/pre/table/headings intact while preventing
+ * prose's default ~1.6em per-level list padding + ~0.43em li padding from squeezing nested lists. */
+
+.group-chat-markdown ul {
+  padding-inline-start: 0.95rem;
+  margin-top: 0.25rem;
+  margin-bottom: 0.25rem;
+}
+
+.group-chat-markdown ol {
+  padding-inline-start: 1.1rem;
+  margin-top: 0.25rem;
+  margin-bottom: 0.25rem;
+}
+
+.group-chat-markdown li {
+  padding-inline-start: 0.1rem;
+  margin-top: 0.125rem;
+  margin-bottom: 0.125rem;
+}
+
+.group-chat-markdown li::marker {
+  font-size: 0.7rem;
+}
+
+.group-chat-markdown li > p {
+  margin-top: 0;
+  margin-bottom: 0;
+}
+
+.group-chat-markdown li > ul,
+.group-chat-markdown li > ol {
+  padding-inline-start: 0.85rem;
+  margin-top: 0.125rem;
+  margin-bottom: 0.125rem;
+}
+
+.group-chat-markdown li li > ul,
+.group-chat-markdown li li > ol {
+  padding-inline-start: 0.7rem;
+}
+
+.group-chat-markdown blockquote {
+  padding-inline-start: 0.65rem;
+}

@@ -1,0 +1,1373 @@
+import crypto from 'node:crypto';
+import fsSync from 'node:fs';
+import fs from 'node:fs/promises';
+import http from 'node:http';
+import https from 'node:https';
+import path from 'node:path';
+
+import {
+  sessionsDb,
+  workbenchAgentsDb,
+  workbenchTasksDb,
+  type WorkbenchAgentsRepository,
+  type WorkbenchTasksRepository,
+} from '@/modules/database/index.js';
+import {
+  deriveNodeDisplayName,
+  getLocalMachineName,
+  LOCAL_NODE_ID,
+  type NodesService,
+  type StoredRemoteNode,
+} from '@/modules/nodes/index.js';
+import {
+  broadcastToConnectedClients,
+  listAllManagedPtySnapshots,
+  type ManagedPtyStatusSnapshot,
+} from '@/modules/websocket/index.js';
+import type {
+  AgentArchivedProjectSummary,
+  AgentAssignedTaskSummary,
+  AgentProjectSummary,
+  AgentRecord,
+  AgentStatus,
+  AgentTemplateRecord,
+  AgentTemplatesPayload,
+  GroupMemberPtyState,
+  LLMProvider,
+  ProjectMemberRole,
+  WorkbenchAgentDbRecord,
+} from '@/shared/types.js';
+import { AppError } from '@/shared/utils.js';
+
+const PINNED_FRIDAY_TASK_ID = '_friday';
+const FRIDAY_POKEMON_ID = 493;
+const BOSS_PIKACHU_POKEMON_ID = 25;
+const POKEDEX_MIN_ID = 1;
+const POKEDEX_MAX_ID = 1025;
+const AGENT_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}$/;
+const VALID_PROVIDERS = new Set<LLMProvider>(['claude', 'codex', 'cursor', 'opencode', 'agy']);
+const VALID_AGENT_STATUSES = new Set<AgentStatus>(['active', 'archived']);
+const REMOTE_AGENTS_FETCH_TIMEOUT_MS = 2_000;
+
+const RESERVED_POKEMON_IDS = new Set<number>([BOSS_PIKACHU_POKEMON_ID, FRIDAY_POKEMON_ID]);
+const AGENT_POKEMON_POOL: readonly number[] = Array.from(
+  { length: POKEDEX_MAX_ID - POKEDEX_MIN_ID + 1 },
+  (_, index) => POKEDEX_MIN_ID + index,
+).filter((id) => !RESERVED_POKEMON_IDS.has(id));
+
+const KNOWN_TASK_ROLES: Record<string, string> = {
+  _friday: '总控',
+  'task-management': '工程全栈',
+  'friday-group-chat': '工程全栈',
+  'friday-desktop': '工程全栈',
+  'app-core': '工程全栈',
+  'adas-development': '算法全栈',
+  'yolo-lane-train': '算法全栈',
+  'ego-speed-train': '算法全栈',
+  'task-20261202022435': '算法全栈',
+  'pet-collar-promo': '项目验收',
+  'task-20261202150918': '项目验收',
+  'beta-stress-test': '项目验收',
+};
+
+const ROLE_RESPONSIBILITY_HINTS: Record<string, string> = {
+  总控: '统筹跨机任务拆解、项目立项、成员编排、进度跟进与风险汇报。',
+  工程全栈: '负责前端/后端/桌面端/全栈工程实现、数据库 Schema 迁移、API 与系统告警排查，交付前完成类型检查、Lint 与单测验证。',
+  算法全栈: '负责 ADAS 感知、模型调研、数据与评测管线、GPU 训练与推理优化、V853/ComfyUI/AIGC 工作流与量化指标对比沉淀。',
+  项目验收: '负责产品与竞品调研、压测与测试方案、核心链路回归验收、缺陷复现定位、述职/结项文档沉淀与质量把关。',
+};
+
+export type InitialProjectAssignment =
+  | string
+  | {
+      projectId: string;
+      memberRole?: ProjectMemberRole;
+    };
+
+export type CreateAgentInput = {
+  id?: string;
+  name: string;
+  role?: string;
+  provider?: string;
+  sessionId?: string | null;
+  avatarPokemonId?: number | null;
+  initialProjects?: InitialProjectAssignment[];
+  agentsMdOverride?: string;
+  customAgentsMd?: string;
+  extraInstructions?: string;
+  launchCwd?: string;
+};
+
+export type CreateRoleTemplateInput = {
+  roleName: string;
+  content: string;
+  sortOrder?: number;
+};
+
+export type UpdateRoleTemplateInput = {
+  newRoleName?: string;
+  content?: string;
+  sortOrder?: number;
+  syncExistingAgents?: boolean;
+};
+
+export type UpdateAgentInput = {
+  name?: string;
+  role?: string;
+  provider?: string;
+  sessionId?: string | null;
+  avatarPokemonId?: number | null;
+  launchCwd?: string;
+  status?: AgentStatus;
+};
+
+export type ListAgentsQueryOptions = {
+  scope?: 'local' | 'all';
+  includeArchived?: boolean;
+  role?: string;
+  query?: string;
+  timeoutMs?: number;
+};
+
+export type AgentNodeQueryStatus = {
+  nodeId: string;
+  nodeName: string;
+  reachable: boolean;
+  isLocal: boolean;
+  error?: string;
+};
+
+export type ListAgentsPayload = {
+  agents: AgentRecord[];
+  nodes: AgentNodeQueryStatus[];
+  queriedAt: string;
+};
+
+export type AgentWorkspaceFileItem = {
+  name: string;
+  path: string;
+  relativePath: string;
+  size: number;
+  updatedAt: string;
+};
+
+export type LegacySessionsBackfillResult = {
+  createdAgentIds: string[];
+  skippedSessionIds: string[];
+  boundMemberships: number;
+  createdWorkspaceFiles: string[];
+};
+
+export type AgentsServiceOptions = {
+  workbenchRoot: string;
+  agentsRepository?: WorkbenchAgentsRepository;
+  tasksRepository?: WorkbenchTasksRepository;
+  nodesService?: Pick<NodesService, 'listStoredRemoteNodes'>;
+  nodeId?: string;
+  nodeName?: string;
+  broadcast?: (payload: Record<string, unknown>) => void;
+  listAllPtySnapshots?: typeof listAllManagedPtySnapshots;
+  resolveSessionProjectPath?: (sessionId: string) => string | null;
+  getOnProjectMemberBound?: () =>
+    | ((input: { projectId: string; agentId: string; agentName: string }) => void | Promise<void>)
+    | null
+    | undefined;
+  getOnAgentUpdated?: () =>
+    | ((agent: AgentRecord, previous: WorkbenchAgentDbRecord) => void | Promise<void>)
+    | null
+    | undefined;
+};
+
+function hashFnv1a32(input: string): number {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < input.length; i += 1) {
+    hash ^= input.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return hash >>> 0;
+}
+
+/**
+ * Resolves the deterministic Pokémon ID matching `src/modules/group-chat/pokemonAvatars.ts`:
+ * - `_friday` always resolves to Arceus (`493`).
+ * - Existing sessions hash `${nodeId}:session:${sessionId}` into the 1,023-Pokémon pool (1..1025 excluding #25 & #493).
+ * - New agents without a session yet hash `${nodeId}:agent:${agentId}` into the same pool.
+ */
+export function resolveDeterministicPokemonId(options: {
+  taskId?: string | null;
+  nodeId?: string | null;
+  sessionId?: string | null;
+  agentId?: string | null;
+}): number {
+  if (options.taskId?.trim() === PINNED_FRIDAY_TASK_ID) {
+    return FRIDAY_POKEMON_ID;
+  }
+  const normalizedNode = options.nodeId?.trim() || LOCAL_NODE_ID;
+  const cleanSession = options.sessionId?.trim();
+  const seed = cleanSession
+    ? `${normalizedNode}:session:${cleanSession}`
+    : `${normalizedNode}:agent:${options.agentId?.trim() || 'agent'}`;
+  const index = hashFnv1a32(seed) % AGENT_POKEMON_POOL.length;
+  return AGENT_POKEMON_POOL[index];
+}
+
+/** Infers one of the 4 canonical roles (`总控` | `工程全栈` | `算法全栈` | `项目验收`) for a legacy task/session. */
+export function inferLegacyAgentRole(options: {
+  taskId: string;
+  taskTitle?: string | null;
+  sessionLabel?: string | null;
+}): string {
+  const cleanId = options.taskId.trim().toLowerCase();
+  if (KNOWN_TASK_ROLES[cleanId]) {
+    return KNOWN_TASK_ROLES[cleanId];
+  }
+
+  const combined = `${cleanId} ${options.taskTitle ?? ''} ${options.sessionLabel ?? ''}`.toLowerCase();
+  if (cleanId === PINNED_FRIDAY_TASK_ID || combined.includes('星期五') || combined.includes('总控')) {
+    return '总控';
+  }
+  if (
+    combined.includes('adas')
+    || combined.includes('感知')
+    || combined.includes('规控')
+    || combined.includes('gpu')
+    || combined.includes('训练')
+    || combined.includes('train')
+    || combined.includes('yolo')
+    || combined.includes('v853')
+    || combined.includes('comfyui')
+    || combined.includes('comfy')
+    || combined.includes('aigc')
+    || combined.includes('算法')
+    || combined.includes('模型')
+    || combined.includes('推理')
+    || combined.includes('infer')
+    || combined.includes('美化')
+    || combined.includes('工作流')
+  ) {
+    return '算法全栈';
+  }
+  if (
+    combined.includes('调研')
+    || combined.includes('压测')
+    || combined.includes('stress')
+    || combined.includes('测试')
+    || /\btest\b/.test(combined)
+    || /\bqa\b/.test(combined)
+    || combined.includes('验收')
+    || combined.includes('述职')
+    || combined.includes('产品')
+    || combined.includes('项目经理')
+    || /\bpm\b/.test(combined)
+    || combined.includes('promo')
+  ) {
+    return '项目验收';
+  }
+  if (
+    combined.includes('前端')
+    || combined.includes('frontend')
+    || combined.includes('后端')
+    || combined.includes('backend')
+    || combined.includes('server')
+    || combined.includes('mcp')
+    || combined.includes('桌面')
+    || combined.includes('desktop')
+    || combined.includes('electron')
+    || combined.includes('全栈')
+    || combined.includes('fullstack')
+    || combined.includes('cloudcli')
+    || combined.includes('webui')
+    || combined.includes('app-core')
+    || combined.includes('水印')
+    || combined.includes('对比网页')
+    || combined.includes('告警')
+    || combined.includes('排查')
+    || combined.includes('kanban')
+    || combined.includes('看板')
+  ) {
+    return '工程全栈';
+  }
+  return '工程全栈';
+}
+
+function slugifyAgentId(raw: string, fallbackPrefix = 'agent'): string {
+  const ascii = raw
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 48);
+  if (ascii && AGENT_ID_PATTERN.test(ascii)) {
+    return ascii;
+  }
+  const suffix = crypto.randomBytes(3).toString('hex');
+  return `${fallbackPrefix}-${suffix}`;
+}
+
+function assertValidAgentId(agentId: string): string {
+  const trimmed = agentId.trim();
+  if (!AGENT_ID_PATTERN.test(trimmed) || trimmed.includes('..')) {
+    throw new AppError(`Invalid agent ID "${agentId}"`, {
+      code: 'INVALID_AGENT_ID',
+      statusCode: 400,
+    });
+  }
+  return trimmed;
+}
+
+function normalizeProvider(raw: unknown, fallback: LLMProvider = 'agy'): LLMProvider {
+  return typeof raw === 'string' && VALID_PROVIDERS.has(raw.trim() as LLMProvider)
+    ? (raw.trim() as LLMProvider)
+    : fallback;
+}
+
+function normalizeAgentStatus(raw: unknown, fallback: AgentStatus = 'active'): AgentStatus {
+  return typeof raw === 'string' && VALID_AGENT_STATUSES.has(raw.trim() as AgentStatus)
+    ? (raw.trim() as AgentStatus)
+    : fallback;
+}
+
+function normalizePokemonId(raw: unknown): number | null | undefined {
+  if (raw === undefined) return undefined;
+  if (raw === null) return null;
+  if (typeof raw === 'number' && Number.isInteger(raw) && raw >= POKEDEX_MIN_ID && raw <= POKEDEX_MAX_ID) {
+    return raw;
+  }
+  throw new AppError(`avatarPokemonId must be an integer between ${POKEDEX_MIN_ID} and ${POKEDEX_MAX_ID}`, {
+    code: 'INVALID_POKEMON_ID',
+    statusCode: 400,
+  });
+}
+
+function isPathInsideRoot(candidatePath: string, rootPath: string): boolean {
+  const normCandidate = path.resolve(candidatePath);
+  const normRoot = path.resolve(rootPath);
+  const rel = path.relative(normRoot, normCandidate);
+  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+}
+
+function mergeRemoteAgentProjects(
+  remoteProjects: AgentProjectSummary[] | undefined,
+  borrowedProjects: AgentProjectSummary[] | undefined,
+  remoteNodeId: string,
+  localNodeId: string,
+): AgentProjectSummary[] {
+  const merged: AgentProjectSummary[] = [];
+  const seen = new Set<string>();
+  const pushUnique = (item: AgentProjectSummary, fallbackNodeId: string) => {
+    const rawNodeId = item.projectNodeId?.trim();
+    const resolvedProjectNodeId =
+      !rawNodeId || rawNodeId === LOCAL_NODE_ID ? fallbackNodeId : rawNodeId;
+    const key = `${resolvedProjectNodeId}:${item.projectId}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    merged.push({
+      ...item,
+      projectNodeId: resolvedProjectNodeId,
+    });
+  };
+  for (const item of Array.isArray(remoteProjects) ? remoteProjects : []) {
+    pushUnique(item, remoteNodeId);
+  }
+  for (const item of Array.isArray(borrowedProjects) ? borrowedProjects : []) {
+    pushUnique(item, localNodeId);
+  }
+  return merged;
+}
+
+function mergeRemoteAgentArchivedProjects(
+  remoteArchived: AgentArchivedProjectSummary[] | undefined,
+  borrowedArchived: AgentArchivedProjectSummary[] | undefined,
+  remoteNodeId: string,
+  localNodeId: string,
+): AgentArchivedProjectSummary[] {
+  const merged: AgentArchivedProjectSummary[] = [];
+  const seen = new Set<string>();
+  const pushUnique = (item: AgentArchivedProjectSummary, fallbackNodeId: string) => {
+    const rawNodeId = item.projectNodeId?.trim();
+    const resolvedProjectNodeId =
+      !rawNodeId || rawNodeId === LOCAL_NODE_ID ? fallbackNodeId : rawNodeId;
+    const key = `${resolvedProjectNodeId}:${item.projectId}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    merged.push({
+      ...item,
+      projectNodeId: resolvedProjectNodeId,
+    });
+  };
+  for (const item of Array.isArray(remoteArchived) ? remoteArchived : []) {
+    pushUnique(item, remoteNodeId);
+  }
+  for (const item of Array.isArray(borrowedArchived) ? borrowedArchived : []) {
+    pushUnique(item, localNodeId);
+  }
+  return merged;
+}
+
+function formatFridaySessionName(sessionLabel?: string | null): string {
+  const clean = sessionLabel?.trim() || '';
+  if (!clean || clean === '星期五') return '星期五';
+  if (clean.startsWith('星期五 · ')) return clean;
+  if (clean.startsWith('星期五-')) {
+    const suffix = clean.slice('星期五-'.length).trim();
+    return suffix ? `星期五 · ${suffix}` : '星期五';
+  }
+  return `星期五 · ${clean}`;
+}
+
+/** Generates a role-tailored `AGENTS.md` for an Agent's personal workspace (`workbench/agents/<id>/AGENTS.md`). */
+export function buildAgentAgentsMdTemplate(options: {
+  id: string;
+  name: string;
+  role: string;
+  workbenchRoot: string;
+  workspaceDir: string;
+}): string {
+  const roleHint = ROLE_RESPONSIBILITY_HINTS[options.role] ?? '按项目目标协作推进研发、实验与交付任务。';
+  return [
+    `# Agent 档案：${options.name}（\`${options.id}\`）`,
+    '',
+    `- **人员 ID**：\`${options.id}\``,
+    `- **职能分类**：\`${options.role}\``,
+    `- **个人工作空间**：\`${options.workspaceDir}\`（存放你的个人记忆 \`memory.md\` 与笔记）`,
+    `- **全局 Workbench 根目录**：\`${options.workbenchRoot}\`（可按项目需要自由读写全局仓库与目录，不受限于个人文件夹）`,
+    '',
+    '## 职责定位',
+    '',
+    roleHint,
+    '',
+    '## 自主维护子任务看板与协作规范',
+    '',
+    '1. **项目与子任务看板维护（`friday-tasks` MCP）**：',
+    '   - 接手项目需求后，先用 `list_tasks` / `get_task` 查看项目目标、现有子任务与关联仓库；',
+    '   - **多步或独立需求自主建卡**：领到多步/独立研发需求时，由执行 Agent 自主调用 `create_task`（传入 `parentId` 与 `assigneeAgentId`）拆解子任务，并按进展用 `update_task` 登记进度与勾选题单；**几分钟的小微调不刷屏建碎片卡片**；',
+    '   - **验收流转（5 态看板）**：任务自测验证完成后，将子任务状态推进到 **`in_review`（待验收）**（状态流：`todo` → `in_progress` → `in_review` → `done`），产出关键文件/报告时调用 `attach_task_artifact` 挂载；',
+    '   - **项目结项沉淀（`SUMMARY.md`）**：项目结项时，将改动清单、关键决策与排查入口沉淀进对应项目目录文档（如 `SUMMARY.md`），并将跨项目可复用经验写入个人 `memory.md`。',
+    '2. **透明沟通规范（`friday-group` MCP · 项目群优先）**：',
+    '   - **项目群优先**：凡属于具体项目的派活、进度同步、验收汇报与跨人协作，一律优先发到对应项目专属群（`channelId="project:<nodeId>:<taskId>"`），并在正文 `@成员名` 或在 `mentions` 传目标成员精准唤醒对应同事（不 `@` 具体人时默认唤醒项目 PM），务必携带你的 `sessionId`；',
+    '   - **工作总群**：`channelId="group"` 用于跨项目全局同步、重要结论汇报或需要老板拍板（仅自动唤醒总控 `_friday`）；',
+    '   - **透明单聊**：`dm:...` / `toTaskId` 仅用于不属于具体项目的零散私事或无项目群场景；',
+    '   - 仅在需要老板拍板、审批或存在阻塞异常时才 `@用户` 或设置 `needsUserAttention=true`。',
+    '',
+  ].join('\n');
+}
+
+/** Assembles a complete `AGENTS.md` from persisted two-layer templates (`global` + `role`) and optional extra instructions. */
+export function assembleAgentAgentsMdFromTemplates(options: {
+  id: string;
+  name: string;
+  role: string;
+  workbenchRoot: string;
+  workspaceDir: string;
+  globalContent: string;
+  roleContent?: string | null;
+  extraInstructions?: string | null;
+}): string {
+  const sections: string[] = [
+    [
+      `# Agent 档案：${options.name}（\`${options.id}\`）`,
+      '',
+      `- **人员 ID**：\`${options.id}\``,
+      `- **职能分类**：\`${options.role}\``,
+      `- **个人工作空间**：\`${options.workspaceDir}\`（存放个人记忆 \`memory.md\` 与笔记）`,
+      `- **全局 Workbench 根目录**：\`${options.workbenchRoot}\`（可按项目需要自由读写全局仓库与目录，不受限于个人文件夹）`,
+    ].join('\n'),
+  ];
+
+  const cleanGlobal = options.globalContent.trim();
+  if (cleanGlobal) {
+    sections.push(`## 通用协作规范\n\n${cleanGlobal}`);
+  }
+
+  const cleanRole = options.roleContent?.trim() || '';
+  if (cleanRole) {
+    sections.push(`## 职能定位与交付规范（${options.role}）\n\n${cleanRole}`);
+  }
+
+  const cleanExtra = options.extraInstructions?.trim() || '';
+  if (cleanExtra) {
+    sections.push(`## 补充说明\n\n${cleanExtra}`);
+  }
+
+  return `${sections.join('\n\n')}\n`;
+}
+
+/** Generates an initial `memory.md` for an Agent's personal workspace. */
+export function buildAgentMemoryTemplate(options: {
+  id: string;
+  name: string;
+  role: string;
+}): string {
+  return [
+    `# ${options.name}（\`${options.id}\`）长期记忆`,
+    '',
+    `- 职能：${options.role}`,
+    '',
+    '## 项目经验与沉淀',
+    '',
+    '（在完成阶段性交付或项目结项时，在此沉淀架构决策、踩坑经验与复用技巧。）',
+    '',
+  ].join('\n');
+}
+
+function fetchRemoteNodeAgents(
+  node: StoredRemoteNode,
+  query: { includeArchived?: boolean; role?: string; query?: string },
+  timeoutMs: number,
+): Promise<{ ok: boolean; agents: AgentRecord[]; error?: string }> {
+  return new Promise((resolve) => {
+    let targetUrl: URL;
+    try {
+      const parsedBase = new URL(node.url);
+      const basePath = parsedBase.pathname.replace(/\/+$/, '');
+      const params = new URLSearchParams({ scope: 'local' });
+      if (query.includeArchived) params.set('includeArchived', '1');
+      if (query.role) params.set('role', query.role);
+      if (query.query) params.set('query', query.query);
+      targetUrl = new URL(`${parsedBase.origin}${basePath}/api/agents?${params.toString()}`);
+    } catch {
+      resolve({ ok: false, agents: [], error: 'Invalid remote node URL' });
+      return;
+    }
+
+    const isHttps = targetUrl.protocol === 'https:';
+    const transport = isHttps ? https : http;
+    const req = transport.request(
+      targetUrl,
+      {
+        method: 'GET',
+        headers: {
+          'X-Node-Token': node.token,
+          Accept: 'application/json',
+        },
+        timeout: timeoutMs,
+        ...(isHttps ? { rejectUnauthorized: !node.insecureTls } : {}),
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (chunk: Buffer) => chunks.push(chunk));
+        res.on('end', () => {
+          if ((res.statusCode ?? 500) !== 200) {
+            resolve({ ok: false, agents: [], error: `HTTP ${res.statusCode ?? 500}` });
+            return;
+          }
+          try {
+            const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8')) as {
+              agents?: AgentRecord[];
+            };
+            const list = Array.isArray(parsed.agents) ? parsed.agents : [];
+            resolve({ ok: true, agents: list });
+          } catch {
+            resolve({ ok: false, agents: [], error: 'Invalid JSON from remote node' });
+          }
+        });
+        res.on('error', (error: Error) => resolve({ ok: false, agents: [], error: error.message }));
+      },
+    );
+
+    req.on('timeout', () => {
+      req.destroy();
+      resolve({ ok: false, agents: [], error: `Timed out after ${timeoutMs}ms` });
+    });
+    req.on('error', (error: Error) => resolve({ ok: false, agents: [], error: error.message }));
+    req.end();
+  });
+}
+
+/**
+ * Creates the FRIDAY 2.0 persistent Agents service managing `workbench_agents`,
+ * personal workspaces (`workbench/agents/<id>/`), legacy session backfill,
+ * live PTY state hydration, and reverse Project <-> Agent lookups.
+ */
+export function createAgentsService(options: AgentsServiceOptions) {
+  const workbenchRoot = path.resolve(options.workbenchRoot);
+  const agentsRoot = path.join(workbenchRoot, 'agents');
+  const agentsRepository = options.agentsRepository ?? workbenchAgentsDb;
+  const tasksRepository = options.tasksRepository ?? workbenchTasksDb;
+  const nodesService = options.nodesService;
+  const nodeId = options.nodeId?.trim() || LOCAL_NODE_ID;
+  const nodeName = options.nodeName?.trim() || getLocalMachineName();
+  const broadcast = options.broadcast ?? ((payload) => broadcastToConnectedClients(JSON.stringify(payload)));
+  const listAllPtySnapshots = options.listAllPtySnapshots ?? listAllManagedPtySnapshots;
+  const resolveSessionProjectPath = options.resolveSessionProjectPath ?? ((sessionId: string) => {
+    try {
+      const row = sessionsDb.getSessionById(sessionId)
+        ?? sessionsDb.getSessionByProviderSessionId(sessionId);
+      return row?.project_path?.trim() || null;
+    } catch {
+      return null;
+    }
+  });
+
+  const buildLivePtyIndex = (): Map<string, ManagedPtyStatusSnapshot> => {
+    const bySessionId = new Map<string, ManagedPtyStatusSnapshot>();
+    for (const snap of listAllPtySnapshots()) {
+      if (!snap.sessionId || snap.provider === 'plain-shell') continue;
+      const key = snap.sessionId.trim().toLowerCase();
+      const existing = bySessionId.get(key);
+      if (!existing || (!existing.alive && snap.alive)) {
+        bySessionId.set(key, snap);
+      }
+    }
+    return bySessionId;
+  };
+
+  const hydrateAgentRecord = (
+    row: WorkbenchAgentDbRecord,
+    maps: {
+      projectsMap: Map<string, AgentProjectSummary[]>;
+      archivedProjectsMap: Map<string, AgentArchivedProjectSummary[]>;
+      assignedTasksMap: Map<string, AgentAssignedTaskSummary[]>;
+    },
+    ptyBySession: Map<string, ManagedPtyStatusSnapshot>,
+  ): AgentRecord => {
+    const pty = row.sessionId ? ptyBySession.get(row.sessionId.toLowerCase()) : undefined;
+    const ptyState: GroupMemberPtyState = pty?.state ?? 'unknown';
+    return {
+      ...row,
+      nodeName: row.nodeId === nodeId ? nodeName : row.nodeId,
+      projects: maps.projectsMap.get(row.id) ?? [],
+      archivedProjects: maps.archivedProjectsMap.get(row.id) ?? [],
+      assignedTasks: maps.assignedTasksMap.get(row.id) ?? [],
+      alive: pty?.alive ?? false,
+      busy: pty?.busy ?? false,
+      ptyState,
+    };
+  };
+
+  const buildAgentsMdContentFromDb = (input: {
+    id: string;
+    name: string;
+    role: string;
+    workspaceDir: string;
+    agentsMdOverride?: string;
+    customAgentsMd?: string;
+    extraInstructions?: string;
+  }): string => {
+    if (input.agentsMdOverride?.trim()) {
+      return input.agentsMdOverride;
+    }
+    if (input.customAgentsMd?.trim()) {
+      return input.customAgentsMd;
+    }
+
+    try {
+      const globalTemplate = agentsRepository.getGlobalTemplate();
+      const roleTemplate = agentsRepository.getRoleTemplateByName(input.role);
+      return assembleAgentAgentsMdFromTemplates({
+        id: input.id,
+        name: input.name,
+        role: input.role,
+        workbenchRoot,
+        workspaceDir: input.workspaceDir,
+        globalContent: globalTemplate.content,
+        roleContent: roleTemplate?.content ?? ROLE_RESPONSIBILITY_HINTS[input.role] ?? null,
+        extraInstructions: input.extraInstructions,
+      });
+    } catch {
+      return buildAgentAgentsMdTemplate({
+        id: input.id,
+        name: input.name,
+        role: input.role,
+        workbenchRoot,
+        workspaceDir: input.workspaceDir,
+      });
+    }
+  };
+
+  const ensureAgentWorkspaceFiles = async (input: {
+    id: string;
+    name: string;
+    role: string;
+    workspaceDir: string;
+    agentsMdOverride?: string;
+    customAgentsMd?: string;
+    extraInstructions?: string;
+  }): Promise<string[]> => {
+    const createdFiles: string[] = [];
+    await fs.mkdir(input.workspaceDir, { recursive: true });
+
+    const agentsMdPath = path.join(input.workspaceDir, 'AGENTS.md');
+    try {
+      await fs.access(agentsMdPath);
+    } catch {
+      const content = buildAgentsMdContentFromDb(input);
+      await fs.writeFile(agentsMdPath, content, 'utf8');
+      createdFiles.push(agentsMdPath);
+    }
+
+    const memoryMdPath = path.join(input.workspaceDir, 'memory.md');
+    try {
+      await fs.access(memoryMdPath);
+    } catch {
+      await fs.writeFile(
+        memoryMdPath,
+        buildAgentMemoryTemplate({ id: input.id, name: input.name, role: input.role }),
+        'utf8',
+      );
+      createdFiles.push(memoryMdPath);
+    }
+
+    return createdFiles;
+  };
+
+  const resolveLegacyLaunchCwd = (taskId: string, taskDir: string, sessionId: string): string => {
+    const indexedPath = resolveSessionProjectPath(sessionId);
+    if (indexedPath) {
+      try {
+        if (fsSync.statSync(indexedPath).isDirectory()) {
+          return path.resolve(indexedPath);
+        }
+      } catch {
+        // Fall through to safe defaults.
+      }
+    }
+    if (taskId === PINNED_FRIDAY_TASK_ID && taskDir) {
+      try {
+        if (fsSync.statSync(taskDir).isDirectory()) {
+          return path.resolve(taskDir);
+        }
+      } catch {
+        // Fall back to workbenchRoot.
+      }
+    }
+    return workbenchRoot;
+  };
+
+  const pickUniqueAgentId = (baseCandidate: string, sessionId: string): string => {
+    let candidate = slugifyAgentId(baseCandidate);
+    if (!agentsRepository.hasAgent(candidate)) {
+      return candidate;
+    }
+    const shortSession = sessionId.replace(/[^a-zA-Z0-9]/g, '').toLowerCase().slice(0, 6) || crypto.randomBytes(3).toString('hex');
+    candidate = slugifyAgentId(`${candidate}-${shortSession}`);
+    if (!agentsRepository.hasAgent(candidate)) {
+      return candidate;
+    }
+    return slugifyAgentId(`${candidate}-${crypto.randomBytes(2).toString('hex')}`);
+  };
+
+  /**
+   * Idempotently backfills existing `workbench_task_sessions` rows into `workbench_agents`
+   * and `workbench_project_members`, preserving each legacy session's `launch_cwd` and Pokémon
+   * identity while creating `workbench/agents/<id>/AGENTS.md` and `memory.md` without overwriting.
+   */
+  const backfillLegacySessions = async (): Promise<LegacySessionsBackfillResult> => {
+    agentsRepository.ensureDefaultTemplatesSeeded();
+    await fs.mkdir(agentsRoot, { recursive: true });
+    const allTasks = tasksRepository.listTasks({ nodeId, includeArchived: true });
+    const tasksById = new Map(allTasks.map((t) => [t.id, t]));
+
+    const createdAgentIds: string[] = [];
+    const skippedSessionIds: string[] = [];
+    const createdWorkspaceFiles: string[] = [];
+    let boundMemberships = 0;
+
+    // Track primary `_friday` agent (preferring `high` session) so top-level projects lacking a PM get `_friday` as PM.
+    let primaryFridayAgentId: string | null = null;
+    const fridayTask = tasksById.get(PINNED_FRIDAY_TASK_ID);
+    const orderedTasks = [
+      ...(fridayTask ? [fridayTask] : []),
+      ...allTasks.filter((t) => t.id !== PINNED_FRIDAY_TASK_ID),
+    ];
+
+    for (const task of orderedTasks) {
+      const rootProjectId = task.parentId && tasksById.has(task.parentId) ? task.parentId : task.id;
+      const inferredRole = inferLegacyAgentRole({
+        taskId: task.id,
+        taskTitle: task.title,
+      });
+
+      for (const session of task.sessions) {
+        const cleanSessionId = session.id.trim();
+        if (!cleanSessionId) continue;
+
+        let agent = agentsRepository.getAgentBySession(session.provider, cleanSessionId, nodeId);
+        if (!agent) {
+          const isFriday = task.id === PINNED_FRIDAY_TASK_ID;
+          const cleanLabel = session.label?.trim() || '';
+          const baseSlug = isFriday
+            ? (cleanLabel ? `friday-${cleanLabel}` : `friday-${cleanSessionId.slice(0, 6)}`)
+            : `${task.id}-${cleanSessionId.slice(0, 6)}`;
+          const agentId = pickUniqueAgentId(baseSlug, cleanSessionId);
+          const displayName = isFriday
+            ? formatFridaySessionName(cleanLabel)
+            : (cleanLabel || task.title || task.id);
+          const role = isFriday
+            ? '总控'
+            : inferLegacyAgentRole({
+                taskId: task.id,
+                taskTitle: task.title,
+                sessionLabel: cleanLabel,
+              }) || inferredRole;
+          const avatarPokemonId = resolveDeterministicPokemonId({
+            taskId: task.id,
+            nodeId,
+            sessionId: cleanSessionId,
+            agentId,
+          });
+          const workspaceDir = path.join(agentsRoot, agentId);
+          const launchCwd = resolveLegacyLaunchCwd(task.id, task.taskDir, cleanSessionId);
+
+          const workspaceCreated = await ensureAgentWorkspaceFiles({
+            id: agentId,
+            name: displayName,
+            role,
+            workspaceDir,
+          });
+          createdWorkspaceFiles.push(...workspaceCreated);
+
+          agent = agentsRepository.createAgent({
+            id: agentId,
+            nodeId,
+            name: displayName,
+            role,
+            provider: session.provider,
+            sessionId: cleanSessionId,
+            avatarPokemonId,
+            workspaceDir,
+            launchCwd,
+            status: 'active',
+          });
+          createdAgentIds.push(agent.id);
+        } else {
+          skippedSessionIds.push(cleanSessionId);
+        }
+
+        if (task.id === PINNED_FRIDAY_TASK_ID) {
+          const labelLower = (session.label ?? '').trim().toLowerCase();
+          if (!primaryFridayAgentId || labelLower === 'high' || labelLower.endsWith('-high')) {
+            primaryFridayAgentId = agent.id;
+          }
+          continue;
+        }
+
+        // Bind migrated agent back to its root project only if no historical membership row exists yet
+        // (respecting explicit user/MCP unbinds across restarts).
+        if (
+          !agentsRepository.hasProjectMembershipRecord({
+            projectNodeId: nodeId,
+            projectId: rootProjectId,
+            agentId: agent.id,
+          })
+        ) {
+          agentsRepository.bindProjectMember({
+            projectNodeId: nodeId,
+            projectId: rootProjectId,
+            agentId: agent.id,
+            agentNodeId: nodeId,
+            memberRole: 'member',
+          });
+          boundMemberships += 1;
+        }
+      }
+    }
+
+    // Ensure non-`_friday` active top-level projects without a PM get the primary `_friday` agent attached as `pm`
+    // (only if no prior membership row exists for that `(project, fridayAgent)`).
+    if (primaryFridayAgentId) {
+      for (const task of allTasks) {
+        if (task.id === PINNED_FRIDAY_TASK_ID || task.parentId || task.status === 'archived') continue;
+        const currentMembers = agentsRepository.listProjectMembers({
+          projectNodeId: nodeId,
+          projectId: task.id,
+          includeUnbound: false,
+        });
+        const hasPm = currentMembers.some((member) => member.memberRole.toLowerCase() === 'pm');
+        if (hasPm) continue;
+        if (
+          agentsRepository.hasProjectMembershipRecord({
+            projectNodeId: nodeId,
+            projectId: task.id,
+            agentId: primaryFridayAgentId,
+          })
+        ) {
+          continue;
+        }
+        agentsRepository.bindProjectMember({
+          projectNodeId: nodeId,
+          projectId: task.id,
+          agentId: primaryFridayAgentId,
+          agentNodeId: nodeId,
+          memberRole: 'pm',
+        });
+        boundMemberships += 1;
+      }
+    }
+
+    return {
+      createdAgentIds,
+      skippedSessionIds,
+      boundMemberships,
+      createdWorkspaceFiles,
+    };
+  };
+
+  const listAgents = async (queryOptions: ListAgentsQueryOptions = {}): Promise<ListAgentsPayload> => {
+    const scope = queryOptions.scope === 'all' ? 'all' : 'local';
+    const localRows = agentsRepository.listAgents({
+      nodeId,
+      includeArchived: queryOptions.includeArchived,
+      role: queryOptions.role,
+      query: queryOptions.query,
+    });
+    const projectsMap = agentsRepository.listAgentProjectsMap({ agentNodeId: nodeId });
+    const archivedProjectsMap = agentsRepository.listAgentArchivedProjectsMap({ agentNodeId: nodeId });
+    const assignedTasksMap = agentsRepository.listAgentAssignedTasksMap({ nodeId });
+    const ptyBySession = buildLivePtyIndex();
+    const localAgents = localRows.map((row) =>
+      hydrateAgentRecord(row, { projectsMap, archivedProjectsMap, assignedTasksMap }, ptyBySession),
+    );
+
+    const nodes: AgentNodeQueryStatus[] = [
+      {
+        nodeId,
+        nodeName,
+        reachable: true,
+        isLocal: true,
+      },
+    ];
+    const allAgents: AgentRecord[] = [...localAgents];
+
+    if (scope === 'all' && nodesService) {
+      const remoteNodes = nodesService.listStoredRemoteNodes();
+      const timeoutMs = queryOptions.timeoutMs && queryOptions.timeoutMs > 0
+        ? Math.min(5_000, Math.floor(queryOptions.timeoutMs))
+        : REMOTE_AGENTS_FETCH_TIMEOUT_MS;
+
+      const settled = await Promise.all(
+        remoteNodes.map(async (remoteNode) => {
+          const displayName = deriveNodeDisplayName(remoteNode.name, remoteNode.url, remoteNode.remoteHostname);
+          const result = await fetchRemoteNodeAgents(
+            remoteNode,
+            {
+              includeArchived: queryOptions.includeArchived,
+              role: queryOptions.role,
+              query: queryOptions.query,
+            },
+            timeoutMs,
+          );
+          return { remoteNode, displayName, result };
+        }),
+      );
+
+      for (const { remoteNode, displayName, result } of settled) {
+        nodes.push({
+          nodeId: remoteNode.id,
+          nodeName: displayName,
+          reachable: result.ok,
+          isLocal: false,
+          ...(result.error ? { error: result.error } : {}),
+        });
+        if (!result.ok) continue;
+        // Merge local workbench_project_members rows that borrowed agents from this remote node.
+        const borrowedActiveMap = agentsRepository.listAgentProjectsMap({ agentNodeId: remoteNode.id });
+        const borrowedArchivedMap = agentsRepository.listAgentArchivedProjectsMap({ agentNodeId: remoteNode.id });
+        for (const remoteAgent of result.agents) {
+          allAgents.push({
+            ...remoteAgent,
+            nodeId: remoteNode.id,
+            nodeName: displayName,
+            projects: mergeRemoteAgentProjects(
+              remoteAgent.projects,
+              borrowedActiveMap.get(remoteAgent.id),
+              remoteNode.id,
+              nodeId,
+            ),
+            archivedProjects: mergeRemoteAgentArchivedProjects(
+              remoteAgent.archivedProjects,
+              borrowedArchivedMap.get(remoteAgent.id),
+              remoteNode.id,
+              nodeId,
+            ),
+            assignedTasks: Array.isArray(remoteAgent.assignedTasks) ? remoteAgent.assignedTasks : [],
+          });
+        }
+      }
+    }
+
+    return {
+      agents: allAgents,
+      nodes,
+      queriedAt: new Date().toISOString(),
+    };
+  };
+
+  const readAgent = (agentId: string): AgentRecord | null => {
+    const safeId = assertValidAgentId(agentId);
+    const row = agentsRepository.getAgent(safeId);
+    if (!row) return null;
+    const projectsMap = agentsRepository.listAgentProjectsMap({ agentNodeId: row.nodeId });
+    const archivedProjectsMap = agentsRepository.listAgentArchivedProjectsMap({ agentNodeId: row.nodeId });
+    const assignedTasksMap = agentsRepository.listAgentAssignedTasksMap({ nodeId: row.nodeId });
+    const ptyBySession = buildLivePtyIndex();
+    return hydrateAgentRecord(row, { projectsMap, archivedProjectsMap, assignedTasksMap }, ptyBySession);
+  };
+
+  const createAgent = async (input: CreateAgentInput): Promise<AgentRecord> => {
+    const name = input.name?.trim() || '';
+    if (!name) {
+      throw new AppError('Agent name is required', { code: 'INVALID_AGENT_NAME', statusCode: 400 });
+    }
+
+    const role = input.role?.trim() || '工程全栈';
+    const provider = normalizeProvider(input.provider, 'agy');
+    const sessionId = input.sessionId?.trim() || null;
+
+    let id = input.id?.trim() ? assertValidAgentId(input.id) : slugifyAgentId(name);
+    if (!input.id?.trim() && agentsRepository.hasAgent(id)) {
+      id = `${id}-${crypto.randomBytes(2).toString('hex')}`;
+    }
+    if (agentsRepository.hasAgent(id)) {
+      throw new AppError(`Agent "${id}" already exists`, { code: 'AGENT_ALREADY_EXISTS', statusCode: 409 });
+    }
+
+    if (sessionId) {
+      const existingBySession = agentsRepository.getAgentBySession(provider, sessionId, nodeId);
+      if (existingBySession) {
+        throw new AppError(
+          `Session "${sessionId}" (${provider}) is already bound to agent "${existingBySession.id}"`,
+          { code: 'AGENT_SESSION_CONFLICT', statusCode: 409 },
+        );
+      }
+    }
+
+    const explicitPokemon = normalizePokemonId(input.avatarPokemonId);
+    const avatarPokemonId = explicitPokemon !== undefined
+      ? explicitPokemon
+      : resolveDeterministicPokemonId({ nodeId, sessionId, agentId: id });
+    const workspaceDir = path.join(agentsRoot, id);
+    const launchCwd = input.launchCwd?.trim() ? path.resolve(input.launchCwd.trim()) : workspaceDir;
+
+    await ensureAgentWorkspaceFiles({
+      id,
+      name,
+      role,
+      workspaceDir,
+      agentsMdOverride: input.agentsMdOverride,
+      customAgentsMd: input.customAgentsMd,
+      extraInstructions: input.extraInstructions,
+    });
+
+    agentsRepository.createAgent({
+      id,
+      nodeId,
+      name,
+      role,
+      provider,
+      sessionId,
+      avatarPokemonId,
+      workspaceDir,
+      launchCwd,
+      status: 'active',
+    });
+
+    const boundProjectIds: string[] = [];
+    if (Array.isArray(input.initialProjects)) {
+      for (const item of input.initialProjects) {
+        const projectId = typeof item === 'string' ? item.trim() : item?.projectId?.trim() || '';
+        if (!projectId) continue;
+        const memberRole = typeof item === 'string' ? 'member' : (item.memberRole?.trim() || 'member');
+        agentsRepository.bindProjectMember({
+          projectNodeId: nodeId,
+          projectId,
+          agentId: id,
+          agentNodeId: nodeId,
+          memberRole,
+        });
+        boundProjectIds.push(projectId);
+      }
+    }
+
+    const created = readAgent(id)!;
+    broadcast({ type: 'agents_updated', agentId: id });
+    if (boundProjectIds.length > 0) {
+      broadcast({ type: 'tasks_updated' });
+      const onBound = options.getOnProjectMemberBound?.();
+      if (onBound) {
+        for (const projectId of boundProjectIds) {
+          await onBound({ projectId, agentId: id, agentName: name });
+        }
+      }
+    }
+    return created;
+  };
+
+  const updateAgent = async (agentId: string, patch: UpdateAgentInput): Promise<AgentRecord> => {
+    const safeId = assertValidAgentId(agentId);
+    const existing = agentsRepository.getAgent(safeId);
+    if (!existing) {
+      throw new AppError(`Agent "${agentId}" not found`, { code: 'AGENT_NOT_FOUND', statusCode: 404 });
+    }
+
+    const nextName = patch.name !== undefined ? patch.name.trim() : existing.name;
+    if (!nextName) {
+      throw new AppError('Agent name cannot be empty', { code: 'INVALID_AGENT_NAME', statusCode: 400 });
+    }
+    const nextProvider = patch.provider !== undefined
+      ? normalizeProvider(patch.provider, existing.provider as LLMProvider)
+      : existing.provider;
+    const nextSessionId = patch.sessionId !== undefined
+      ? (patch.sessionId?.trim() || null)
+      : existing.sessionId;
+
+    if (nextSessionId && (nextSessionId !== existing.sessionId || nextProvider !== existing.provider)) {
+      const conflict = agentsRepository.getAgentBySession(nextProvider, nextSessionId, existing.nodeId);
+      if (conflict && conflict.id !== existing.id) {
+        throw new AppError(
+          `Session "${nextSessionId}" (${nextProvider}) is already bound to agent "${conflict.id}"`,
+          { code: 'AGENT_SESSION_CONFLICT', statusCode: 409 },
+        );
+      }
+    }
+
+    const nextPokemon = normalizePokemonId(patch.avatarPokemonId);
+    const nextStatus = patch.status !== undefined ? normalizeAgentStatus(patch.status, existing.status) : existing.status;
+
+    agentsRepository.updateAgent(safeId, {
+      name: nextName,
+      role: patch.role !== undefined ? (patch.role.trim() || '工程全栈') : existing.role,
+      provider: nextProvider,
+      sessionId: nextSessionId,
+      avatarPokemonId: nextPokemon !== undefined ? nextPokemon : existing.avatarPokemonId,
+      launchCwd: patch.launchCwd !== undefined ? path.resolve(patch.launchCwd.trim() || existing.workspaceDir) : existing.launchCwd,
+      status: nextStatus,
+      updatedAt: new Date().toISOString(),
+    });
+
+    const updated = readAgent(safeId)!;
+    broadcast({ type: 'agents_updated', agentId: safeId });
+    if (
+      updated.avatarPokemonId !== existing.avatarPokemonId
+      || updated.name !== existing.name
+      || updated.sessionId !== existing.sessionId
+    ) {
+      const onUpdated = options.getOnAgentUpdated?.();
+      if (onUpdated) {
+        await onUpdated(updated, existing);
+      }
+    }
+    return updated;
+  };
+
+  const resolveAgentWorkspaceDir = (agentId: string): { agent: WorkbenchAgentDbRecord; workspaceDir: string } => {
+    const safeId = assertValidAgentId(agentId);
+    const agent = agentsRepository.getAgent(safeId);
+    if (!agent) {
+      throw new AppError(`Agent "${agentId}" not found`, { code: 'AGENT_NOT_FOUND', statusCode: 404 });
+    }
+    const workspaceDir = agent.workspaceDir ? path.resolve(agent.workspaceDir) : path.join(agentsRoot, safeId);
+    return { agent, workspaceDir };
+  };
+
+  const resolveSafeAgentFilePath = (workspaceDir: string, rawFilename: string): { filename: string; filePath: string } => {
+    const filename = rawFilename.trim();
+    if (!filename || filename.includes('/') || filename.includes('\\') || filename.includes('..')) {
+      throw new AppError(`Invalid agent workspace filename "${rawFilename}"`, {
+        code: 'INVALID_AGENT_FILE',
+        statusCode: 400,
+      });
+    }
+    const filePath = path.resolve(workspaceDir, filename);
+    if (!isPathInsideRoot(filePath, workspaceDir)) {
+      throw new AppError('File path escapes agent workspace directory', {
+        code: 'AGENT_FILE_FORBIDDEN',
+        statusCode: 403,
+      });
+    }
+    return { filename, filePath };
+  };
+
+  const listAgentFiles = async (agentId: string): Promise<{
+    agentId: string;
+    workspaceDir: string;
+    files: AgentWorkspaceFileItem[];
+    agentsMd: string | null;
+    memoryMd: string | null;
+  }> => {
+    const { agent, workspaceDir } = resolveAgentWorkspaceDir(agentId);
+    await ensureAgentWorkspaceFiles({
+      id: agent.id,
+      name: agent.name,
+      role: agent.role,
+      workspaceDir,
+    });
+
+    const entries = await fs.readdir(workspaceDir, { withFileTypes: true }).catch(() => []);
+    const files: AgentWorkspaceFileItem[] = [];
+    for (const entry of entries) {
+      if (!entry.isFile() || entry.name.startsWith('.')) continue;
+      const fullPath = path.join(workspaceDir, entry.name);
+      const stat = await fs.stat(fullPath).catch(() => null);
+      if (!stat) continue;
+      files.push({
+        name: entry.name,
+        path: fullPath,
+        relativePath: entry.name,
+        size: stat.size,
+        updatedAt: stat.mtime.toISOString(),
+      });
+    }
+    files.sort((a, b) => a.name.localeCompare(b.name));
+
+    const [agentsMd, memoryMd] = await Promise.all([
+      fs.readFile(path.join(workspaceDir, 'AGENTS.md'), 'utf8').catch(() => null),
+      fs.readFile(path.join(workspaceDir, 'memory.md'), 'utf8').catch(() => null),
+    ]);
+
+    return {
+      agentId: agent.id,
+      workspaceDir,
+      files,
+      agentsMd,
+      memoryMd,
+    };
+  };
+
+  const readAgentFile = async (
+    agentId: string,
+    rawFilename: string,
+  ): Promise<{ agentId: string; filename: string; path: string; content: string }> => {
+    const { agent, workspaceDir } = resolveAgentWorkspaceDir(agentId);
+    const { filename, filePath } = resolveSafeAgentFilePath(workspaceDir, rawFilename);
+    try {
+      const content = await fs.readFile(filePath, 'utf8');
+      return { agentId: agent.id, filename, path: filePath, content };
+    } catch (error: unknown) {
+      const code = typeof error === 'object' && error !== null && 'code' in error
+        ? String((error as { code?: unknown }).code)
+        : '';
+      if (code === 'ENOENT') {
+        throw new AppError(`File "${filename}" not found in agent workspace`, {
+          code: 'AGENT_FILE_NOT_FOUND',
+          statusCode: 404,
+        });
+      }
+      throw error;
+    }
+  };
+
+  const writeAgentFile = async (
+    agentId: string,
+    rawFilename: string,
+    content: string,
+  ): Promise<{ agentId: string; filename: string; path: string; bytesWritten: number }> => {
+    const { agent, workspaceDir } = resolveAgentWorkspaceDir(agentId);
+    const { filename, filePath } = resolveSafeAgentFilePath(workspaceDir, rawFilename);
+    await fs.mkdir(workspaceDir, { recursive: true });
+    await fs.writeFile(filePath, content, 'utf8');
+    broadcast({ type: 'agents_updated', agentId: agent.id });
+    return {
+      agentId: agent.id,
+      filename,
+      path: filePath,
+      bytesWritten: Buffer.byteLength(content, 'utf8'),
+    };
+  };
+
+  const listTemplates = (): AgentTemplatesPayload => agentsRepository.getTemplates();
+
+  const updateGlobalTemplate = (content: string): { template: AgentTemplateRecord } => {
+    const template = agentsRepository.updateGlobalTemplate(content);
+    broadcast({ type: 'agent_templates_updated' });
+    return { template };
+  };
+
+  const createRoleTemplate = (input: CreateRoleTemplateInput): { template: AgentTemplateRecord } => {
+    const roleName = input.roleName?.trim() || '';
+    if (!roleName) {
+      throw new AppError('roleName is required', { code: 'INVALID_ROLE_NAME', statusCode: 400 });
+    }
+    if (agentsRepository.getRoleTemplateByName(roleName)) {
+      throw new AppError(`Role template "${roleName}" already exists`, {
+        code: 'ROLE_TEMPLATE_ALREADY_EXISTS',
+        statusCode: 409,
+      });
+    }
+    const template = agentsRepository.createRoleTemplate({
+      roleName,
+      content: typeof input.content === 'string' ? input.content : '',
+      sortOrder: input.sortOrder,
+    });
+    broadcast({ type: 'agent_templates_updated' });
+    return { template };
+  };
+
+  const updateRoleTemplate = (
+    roleName: string,
+    patch: UpdateRoleTemplateInput,
+  ): { template: AgentTemplateRecord } => {
+    const cleanRoleName = roleName.trim();
+    if (!cleanRoleName) {
+      throw new AppError('roleName is required', { code: 'INVALID_ROLE_NAME', statusCode: 400 });
+    }
+    const existing = agentsRepository.getRoleTemplateByName(cleanRoleName);
+    if (!existing) {
+      throw new AppError(`Role template "${cleanRoleName}" not found`, {
+        code: 'ROLE_TEMPLATE_NOT_FOUND',
+        statusCode: 404,
+      });
+    }
+
+    if (patch.newRoleName !== undefined) {
+      const nextRoleName = patch.newRoleName.trim();
+      if (!nextRoleName) {
+        throw new AppError('newRoleName cannot be empty', { code: 'INVALID_ROLE_NAME', statusCode: 400 });
+      }
+      if (nextRoleName !== existing.roleName && agentsRepository.getRoleTemplateByName(nextRoleName)) {
+        throw new AppError(`Role template "${nextRoleName}" already exists`, {
+          code: 'ROLE_TEMPLATE_ALREADY_EXISTS',
+          statusCode: 409,
+        });
+      }
+    }
+
+    const updated = agentsRepository.updateRoleTemplate(cleanRoleName, patch);
+    if (!updated) {
+      throw new AppError(`Role template "${cleanRoleName}" not found`, {
+        code: 'ROLE_TEMPLATE_NOT_FOUND',
+        statusCode: 404,
+      });
+    }
+    broadcast({ type: 'agent_templates_updated' });
+    if (patch.newRoleName && patch.newRoleName.trim() !== cleanRoleName && patch.syncExistingAgents !== false) {
+      broadcast({ type: 'agents_updated' });
+    }
+    return { template: updated };
+  };
+
+  const deleteRoleTemplate = (roleName: string): { ok: true } => {
+    const cleanRoleName = roleName.trim();
+    if (!cleanRoleName) {
+      throw new AppError('roleName is required', { code: 'INVALID_ROLE_NAME', statusCode: 400 });
+    }
+    const deleted = agentsRepository.deleteRoleTemplate(cleanRoleName);
+    if (!deleted) {
+      throw new AppError(`Role template "${cleanRoleName}" not found`, {
+        code: 'ROLE_TEMPLATE_NOT_FOUND',
+        statusCode: 404,
+      });
+    }
+    broadcast({ type: 'agent_templates_updated' });
+    return { ok: true };
+  };
+
+  return {
+    agentsRoot,
+    repository: agentsRepository,
+    backfillLegacySessions,
+    listAgents,
+    readAgent,
+    createAgent,
+    updateAgent,
+    listAgentFiles,
+    readAgentFile,
+    writeAgentFile,
+    listTemplates,
+    updateGlobalTemplate,
+    createRoleTemplate,
+    updateRoleTemplate,
+    deleteRoleTemplate,
+  };
+}
+
+export type AgentsService = ReturnType<typeof createAgentsService>;
