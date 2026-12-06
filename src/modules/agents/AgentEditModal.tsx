@@ -9,7 +9,7 @@ import {
   type AgentRecord,
   type AgentStatus,
 } from '@/modules/agents/types';
-import { PokemonAvatar, PokemonAvatarPickerModal } from '@/modules/group-chat';
+import { PokemonAvatar } from '@/modules/group-chat';
 import { PixelCloseIcon, PixelUsersIcon } from '@/shared/ui';
 
 export type AgentEditModalProps = {
@@ -33,10 +33,6 @@ export default function AgentEditModal({
   const [name, setName] = useState(agent.name);
   const [role, setRole] = useState(agent.role);
   const [status, setStatus] = useState<AgentStatus>(agent.status);
-  const [avatarPokemonId, setAvatarPokemonId] = useState<number | null>(
-    agent.avatarPokemonId ?? null,
-  );
-  const [avatarPickerOpen, setAvatarPickerOpen] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
@@ -45,9 +41,8 @@ export default function AgentEditModal({
       resolveAgentPokemonSpec({
         ...agent,
         name: name.trim() || agent.name,
-        avatarPokemonId,
       }),
-    [agent, avatarPokemonId, name],
+    [agent, name],
   );
 
   const roleChoices = useMemo(() => {
@@ -84,14 +79,12 @@ export default function AgentEditModal({
     setSubmitting(true);
     setErrorMessage(null);
     try {
-      const initialAvatarId = agent.avatarPokemonId ?? null;
       const updated = await agentsCtx.updateAgent(
         agent.id,
         {
           name: trimmedName,
           role: trimmedRole,
           status,
-          ...(avatarPokemonId !== initialAvatarId ? { avatarPokemonId } : {}),
         },
         agent.nodeId,
       );
@@ -108,62 +101,56 @@ export default function AgentEditModal({
   const isArchived = status === 'archived';
 
   return (
-    <>
+    <div
+      data-testid="agent-edit-modal"
+      role="dialog"
+      aria-modal="true"
+      aria-label={`编辑人员「${agent.name}」`}
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4 backdrop-blur-[1px]"
+      onClick={onClose}
+    >
       <div
-        data-testid="agent-edit-modal"
-        role="dialog"
-        aria-modal="true"
-        aria-label={`编辑人员「${agent.name}」`}
-        className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4 backdrop-blur-[1px]"
-        onClick={onClose}
+        className="w-full max-w-sm overflow-hidden rounded-lg border border-border/80 bg-card shadow-xl"
+        onClick={(event) => event.stopPropagation()}
       >
-        <div
-          className="w-full max-w-sm overflow-hidden rounded-lg border border-border/80 bg-card shadow-xl"
-          onClick={(event) => event.stopPropagation()}
-        >
-          <div className="flex items-center justify-between border-b border-border/70 px-4 py-3">
-            <div className="flex items-center gap-2">
-              <PixelUsersIcon className="h-4 w-4 text-primary" />
-              <h2 className="text-sm font-semibold text-foreground">编辑人员</h2>
-            </div>
-            <button
-              type="button"
-              aria-label="关闭编辑人员弹窗"
-              onClick={onClose}
-              className="rounded-md p-1 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
-            >
-              <PixelCloseIcon className="h-3.5 w-3.5" />
-            </button>
+        <div className="flex items-center justify-between border-b border-border/70 px-4 py-3">
+          <div className="flex items-center gap-2">
+            <PixelUsersIcon className="h-4 w-4 text-primary" />
+            <h2 className="text-sm font-semibold text-foreground">编辑人员</h2>
           </div>
+          <button
+            type="button"
+            aria-label="关闭编辑人员弹窗"
+            onClick={onClose}
+            className="rounded-md p-1 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+          >
+            <PixelCloseIcon className="h-3.5 w-3.5" />
+          </button>
+        </div>
 
-          <form onSubmit={(event) => void handleSubmit(event)} className="space-y-3.5 p-4">
-            <div className="flex items-center justify-between gap-3 rounded-md border border-border/60 bg-muted/25 px-2.5 py-2">
-              <div className="flex min-w-0 items-center gap-2.5">
-                <PokemonAvatar
-                  taskId={agent.id}
-                  nodeId={agent.nodeId}
-                  sessionId={agent.sessionId}
-                  label={name.trim() || agent.name}
-                  spec={pokemonSpec}
-                  size="md"
-                  boxClassName="h-10 w-10"
-                />
-                <div className="min-w-0">
-                  <div className="text-xs font-medium text-foreground">宝可梦头像</div>
-                  <div className="truncate text-[10px] text-muted-foreground">
-                    {pokemonSpec.name}
-                  </div>
-                </div>
+        <form onSubmit={(event) => void handleSubmit(event)} className="space-y-3.5 p-4">
+          <div
+            data-testid="agent-edit-partner-readonly"
+            className="flex items-center gap-2.5 rounded-md border border-border/60 bg-muted/25 px-2.5 py-2"
+          >
+            <PokemonAvatar
+              taskId={agent.id}
+              nodeId={agent.nodeId}
+              sessionId={agent.sessionId}
+              label={name.trim() || agent.name}
+              spec={pokemonSpec}
+              size="md"
+              boxClassName="h-10 w-10"
+            />
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center gap-1.5 text-xs font-medium text-foreground">
+                <span className="truncate">{pokemonSpec.name}</span>
+                <span className="font-pixel shrink-0 rounded bg-muted px-1 py-0.5 text-[9px] text-muted-foreground">
+                  #{String(pokemonSpec.id).padStart(4, '0')}
+                </span>
               </div>
-              <button
-                type="button"
-                data-testid="agent-edit-change-avatar"
-                onClick={() => setAvatarPickerOpen(true)}
-                className="inline-flex h-7 shrink-0 items-center rounded-md border border-border/75 bg-background px-2.5 text-[11px] font-medium text-foreground transition-colors hover:border-primary/50 hover:bg-accent"
-              >
-                更换头像
-              </button>
             </div>
+          </div>
 
             <div className="space-y-1">
             <label htmlFor="agent-edit-name" className="block text-xs font-medium text-foreground">
@@ -183,7 +170,7 @@ export default function AgentEditModal({
 
           <div className="space-y-1.5">
             <label htmlFor="agent-edit-role" className="block text-xs font-medium text-foreground">
-              所属类别 <span className="font-normal text-muted-foreground">（可选已有分类或直接输入新分类）</span>
+              所属类别
             </label>
             <input
               id="agent-edit-role"
@@ -274,21 +261,8 @@ export default function AgentEditModal({
               <span>保存</span>
             </button>
           </div>
-            </form>
-          </div>
-        </div>
-
-      <PokemonAvatarPickerModal
-        open={avatarPickerOpen}
-        title={`更换「${name.trim() || agent.name}」的头像`}
-        mode="pokemon-only"
-        currentPokemonId={avatarPokemonId}
-        onSelectPokemon={(pokemonId) => {
-          setAvatarPokemonId(pokemonId);
-          setAvatarPickerOpen(false);
-        }}
-        onClose={() => setAvatarPickerOpen(false)}
-      />
-    </>
+        </form>
+      </div>
+    </div>
   );
 }

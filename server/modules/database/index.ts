@@ -4,6 +4,7 @@ export {
   GROUP_CHANNELS_TABLE_SCHEMA_SQL,
   GROUP_CURSORS_TABLE_SCHEMA_SQL,
   GROUP_MESSAGES_TABLE_SCHEMA_SQL,
+  IM_BRIDGE_TABLES_SCHEMA_SQL,
   WORKBENCH_AGENTS_TABLES_SCHEMA_SQL,
   WORKBENCH_TASKS_TABLES_SCHEMA_SQL,
 } from '@/modules/database/schema.js';
@@ -65,6 +66,26 @@ export type {
   BindProjectMemberDbInput,
   CreateWorkbenchAgentDbInput,
   ListWorkbenchAgentsDbOptions,
+  RecordSessionTokensResult,
   UpdateWorkbenchAgentDbPatch,
   WorkbenchAgentsRepository,
 } from '@/modules/database/repositories/agents.db.js';
+// imBridgeDb / createImBridgeRepository: used by im-bridge module to persist Feishu settings, channel bindings & dedupe maps.
+export {
+  createImBridgeRepository,
+  imBridgeDb,
+} from '@/modules/database/repositories/im-bridge.db.js';
+export type {
+  CreateImChannelBindingInput,
+  FeishuBridgeMode,
+  ImBridgePlatform,
+  ImBridgeRepository,
+  ImBridgeSettingsRecord,
+  ImChannelBindingRecord,
+  ImChannelKind,
+  ImMessageDirection,
+  ImMessageMapRecord,
+  ImSyncMode,
+  UpdateImBridgeSettingsPatch,
+  UpdateImChannelBindingPatch,
+} from '@/modules/database/repositories/im-bridge.db.js';

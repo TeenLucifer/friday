@@ -1,4 +1,4 @@
-import { Info, Palette } from 'lucide-react';
+import { Info, MessageSquare, Palette } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 
 import { cn } from '@/shared/utils';
@@ -18,6 +18,7 @@ type NavItem = {
 
 const NAV_ITEMS: NavItem[] = [
   { id: 'appearance', labelKey: 'mainTabs.appearance', icon: Palette },
+  { id: 'im', labelKey: 'mainTabs.im', icon: MessageSquare },
   { id: 'about', labelKey: 'mainTabs.about', icon: Info },
 ];
 

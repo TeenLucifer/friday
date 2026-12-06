@@ -80,7 +80,12 @@ function isLastMessageFromMember(
 
   const lastSender = channel.lastSenderName?.trim() || '';
   if (!lastSender) return false;
-  if (lastSender === '我' || lastSender === '老板' || lastSender === '用户') {
+  if (
+    lastSender === '我'
+    || lastSender === '老板'
+    || lastSender === '用户'
+    || channel.participants.some((p) => p.kind === 'user' && p.label?.trim() === lastSender)
+  ) {
     return false;
   }
 
@@ -400,7 +405,7 @@ function formatShortDualParticipantName(participant: GroupChannelParticipant): s
   );
 }
 
-/** Returns true when a channel is a dedicated FRIDAY 2.0 project group chat (`kind === "project"` or `id = "project:<nodeId>:<taskId>"`). */
+/** Returns true when a channel is a dedicated FRIDAY 2.0 project group chat (`kind === "project"` or `id = "project:<uuid>"` / legacy `"project:<nodeId>:<taskId>"`). */
 export function isProjectGroupChannel(
   channel: Pick<GroupChannelSummary, 'id'> & { kind?: string },
 ): boolean {
@@ -408,6 +413,52 @@ export function isProjectGroupChannel(
     channel.kind === 'project'
     || (typeof channel.id === 'string' && channel.id.startsWith('project:'))
   );
+}
+
+export type ProjectChannelTarget = {
+  nodeId: string;
+  taskId: string;
+};
+
+/**
+ * Resolves the `(nodeId, taskId)` project reference owned by a project group channel:
+ * 1. Prefer explicit `channel.projectId` + `channel.projectNodeId` metadata (`project:<uuid>`).
+ * 2. Fallback to legacy 3-segment `project:<nodeId>:<taskId>` channel IDs when metadata is absent.
+ */
+export function resolveProjectChannelTarget(
+  channel: Pick<GroupChannelSummary, 'id' | 'projectNodeId' | 'projectId'> & { kind?: string },
+): ProjectChannelTarget | null {
+  if (!isProjectGroupChannel(channel)) return null;
+  const metaProjectId = channel.projectId?.trim() || '';
+  if (metaProjectId) {
+    return {
+      nodeId: normalizeNodeId(channel.projectNodeId),
+      taskId: metaProjectId,
+    };
+  }
+  if (typeof channel.id === 'string' && channel.id.startsWith('project:')) {
+    const rest = channel.id.slice('project:'.length);
+    const splitIdx = rest.indexOf(':');
+    if (splitIdx > 0 && splitIdx < rest.length - 1) {
+      const nodeId = normalizeNodeId(rest.slice(0, splitIdx));
+      const taskId = rest.slice(splitIdx + 1).trim();
+      if (taskId) {
+        return { nodeId, taskId };
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * Returns the stable badge seed for a group or project-group channel:
+ * prefers `channel.projectId` so migrating a project group from legacy `project:<nodeId>:<taskId>`
+ * to global immutable `project:<uuid>` keeps its exact deterministic Kanto Gym Badge.
+ */
+export function resolveProjectChannelBadgeSeed(
+  channel: Pick<GroupChannelSummary, 'id' | 'projectId'>,
+): string {
+  return channel.projectId?.trim() || channel.id;
 }
 
 /**

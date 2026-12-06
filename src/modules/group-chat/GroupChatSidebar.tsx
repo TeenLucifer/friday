@@ -30,6 +30,8 @@ import {
   isProjectGroupChannel,
   resolveBusyChannelByMember,
   resolveChannelDisplay,
+  resolveProjectChannelBadgeSeed,
+  resolveProjectChannelTarget,
 } from '@/modules/group-chat/channelDisplay';
 import {
   CHAT_IMAGE_MAX_BYTES,
@@ -56,6 +58,7 @@ import {
 import {
   ImageLightboxModal,
   PixelAtIcon,
+  PixelChevronsLeftIcon,
   PixelCloseIcon,
   PixelDinoMark,
   PixelImageIcon,
@@ -78,6 +81,7 @@ import {
 import { groupSessionMembersByTask, type SessionMemberItem } from '@/modules/group-chat/taskMemberAggregation';
 import { GroupChatMessageCard, type OpenMessageTerminalTarget } from '@/modules/group-chat/GroupChatMessageCard';
 import { usePinnedDmChannels } from '@/modules/group-chat/pinnedChannelsStore';
+import { FeishuChannelSyncButton } from '@/modules/im-bridge';
 import { useNodes } from '@/modules/nodes';
 import { SessionInlineRenameControl, TaskContextQuickActions, useTasks } from '@/modules/tasks';
 import { api, authenticatedFetch, readApiErrorMessage } from '@/shared/api';
@@ -98,6 +102,30 @@ const TOP_AUTOLOAD_COOLDOWN_MS = 150;
 const ALL_HISTORY_HINT_MIN_COUNT = 10;
 const CONSECUTIVE_GROUP_WINDOW_MS = 3 * 60 * 1_000;
 const TIME_DIVIDER_GAP_MS = 5 * 60 * 1_000;
+
+export const GROUP_CHAT_MEMBERS_COLLAPSED_STORAGE_KEY = 'friday.groupChat.membersSidebarCollapsed';
+
+function readStoredMembersSidebarCollapsed(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    return window.localStorage.getItem(GROUP_CHAT_MEMBERS_COLLAPSED_STORAGE_KEY) === 'true';
+  } catch {
+    return false;
+  }
+}
+
+function writeStoredMembersSidebarCollapsed(collapsed: boolean): void {
+  if (typeof window === 'undefined') return;
+  try {
+    if (collapsed) {
+      window.localStorage.setItem(GROUP_CHAT_MEMBERS_COLLAPSED_STORAGE_KEY, 'true');
+    } else {
+      window.localStorage.removeItem(GROUP_CHAT_MEMBERS_COLLAPSED_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore storage quota or private-browsing errors.
+  }
+}
 
 type PendingScrollAnchor = {
   channelId: string;
@@ -309,12 +337,26 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
   );
 
   const { isPinned: isChannelPinned, togglePin: toggleChannelPin } = usePinnedDmChannels();
+  const [membersSidebarCollapsed, setMembersSidebarCollapsed] = useState<boolean>(
+    readStoredMembersSidebarCollapsed,
+  );
+  const handleToggleMembersSidebar = useCallback(() => {
+    setMembersSidebarCollapsed((prev) => {
+      const next = !prev;
+      writeStoredMembersSidebarCollapsed(next);
+      return next;
+    });
+  }, []);
+  const handleCollapseMembersSidebar = useCallback(() => {
+    setMembersSidebarCollapsed(true);
+    writeStoredMembersSidebarCollapsed(true);
+  }, []);
   const isProjectGroup = isProjectGroupChannel(activeChannel);
   const isGroupChannel =
     isProjectGroup || activeChannelId === GROUP_MAIN_CHANNEL_ID || activeChannel.kind === 'group';
   const isMainGroup = isGroupChannel && !isProjectGroup;
   const isActiveDmPinned = !isGroupChannel && isChannelPinned(activeChannelId);
-  const membersSidebarOpen = isGroupChannel;
+  const membersSidebarOpen = isGroupChannel && !membersSidebarCollapsed;
 
   const onlineMemberCount = useMemo(
     () => groupSessionMembersByTask(members, unassignedTasks).onlineSessionCount,
@@ -544,6 +586,7 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
       setIsAwayFromBottom(false);
       setPendingNewCount(0);
       setMobileChannelsOpen(false);
+      setProjectAvatarPickerOpen(false);
       pendingAnchorRef.current = null;
       hasUserScrolledRef.current = false;
       selectChannel(channelId);
@@ -1116,16 +1159,10 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
   const channelDisplay = useMemo(() => resolveChannelDisplay(activeChannel), [activeChannel]);
   const agentParticipants = activeChannel.participants.filter((p) => p.kind !== 'user');
   const isTransparentAgentDm = !isGroupChannel && agentParticipants.length >= 2;
-  const projectGroupTarget = useMemo(() => {
-    if (!isProjectGroup || !activeChannel.id.startsWith('project:')) return null;
-    const rest = activeChannel.id.slice('project:'.length);
-    const splitIdx = rest.indexOf(':');
-    if (splitIdx <= 0 || splitIdx === rest.length - 1) return null;
-    const nodeId = normalizeNodeId(rest.slice(0, splitIdx));
-    const taskId = rest.slice(splitIdx + 1).trim();
-    if (!taskId) return null;
-    return { nodeId, taskId };
-  }, [activeChannel.id, isProjectGroup]);
+  const projectGroupTarget = useMemo(
+    () => (isProjectGroup ? resolveProjectChannelTarget(activeChannel) : null),
+    [activeChannel, isProjectGroup],
+  );
 
   const primaryDmTarget = useMemo(() => {
     if (isGroupChannel) return null;
@@ -1247,6 +1284,44 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
     }
     return map;
   }, [members]);
+
+  const participantNameLookup = useMemo(() => {
+    const bySession = new Map<string, string>();
+    const byTask = new Map<string, string>();
+    const taskParticipantCount = new Map<string, number>();
+
+    for (const participant of activeChannel.participants) {
+      if (participant.kind === 'user' || participant.kind === 'owner' || participant.taskId === '_friday') continue;
+      const pNode = normalizeNodeId(participant.nodeId);
+      const name = participant.label?.trim() || participant.sessionLabel?.trim() || '';
+      if (!name) continue;
+      const sid = participant.sessionId?.trim().toLowerCase();
+      if (sid) {
+        bySession.set(`${pNode}:${sid}`, name);
+      }
+      const tid = participant.taskId?.trim();
+      if (tid) {
+        const taskKey = `${pNode}:${tid}`;
+        const nextCount = (taskParticipantCount.get(taskKey) ?? 0) + 1;
+        taskParticipantCount.set(taskKey, nextCount);
+        if (nextCount === 1) {
+          byTask.set(taskKey, name);
+        } else {
+          byTask.delete(taskKey);
+        }
+      }
+    }
+
+    const soleDmPeerName =
+      !isGroupChannel && agentParticipants.length === 1 && agentParticipants[0].kind !== 'owner' && agentParticipants[0].taskId !== '_friday'
+        ? (agentParticipants[0].label?.trim() || agentParticipants[0].sessionLabel?.trim() || null)
+        : null;
+
+    const userDisplayName =
+      activeChannel.participants.find((p) => p.kind === 'user')?.label?.trim() || null;
+
+    return { bySession, byTask, soleDmPeerName, userDisplayName };
+  }, [activeChannel.participants, agentParticipants, isGroupChannel]);
 
   const handleUpdateProjectGroupAvatar = useCallback(
     async (avatar: string) => {
@@ -1466,7 +1541,7 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
               >
                 <ProjectAvatar
                   avatar={readChannelAvatar(activeChannel as typeof activeChannel & { avatar?: string | null })}
-                  seed={activeChannel.id}
+                  seed={resolveProjectChannelBadgeSeed(activeChannel)}
                   label={channelDisplay.title}
                   size="sm"
                 />
@@ -1608,6 +1683,24 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
             )}
 
             <div className="flex shrink-0 items-center gap-1.5">
+              <FeishuChannelSyncButton
+                channel={activeChannel}
+                onOpenImSettings={() => workspaceActions.openSettings?.('im')}
+              />
+
+              {isGroupChannel && !membersSidebarOpen && (
+                <button
+                  type="button"
+                  data-testid="group-chat-toggle-members-sidebar"
+                  aria-label="展开群成员"
+                  title="展开群成员"
+                  onClick={handleToggleMembersSidebar}
+                  className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+                >
+                  <PixelChevronsLeftIcon className="h-3.5 w-3.5" />
+                </button>
+              )}
+
               {!isGroupChannel && (
                 <button
                   type="button"
@@ -1797,6 +1890,28 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
                             ? (ownerSessionLabelById.get(message.sessionId) ?? null)
                             : null
                         }
+                        participantNameFallback={
+                          (() => {
+                            if (message.senderType === 'user') {
+                              return participantNameLookup.userDisplayName;
+                            }
+                            if (message.senderType === 'system' || message.senderType === 'owner') {
+                              return null;
+                            }
+                            const msgNode = normalizeNodeId(message.nodeId);
+                            const msgSid = message.sessionId?.trim().toLowerCase();
+                            if (msgSid) {
+                              const bySession = participantNameLookup.bySession.get(`${msgNode}:${msgSid}`);
+                              if (bySession) return bySession;
+                            }
+                            const msgTask = message.taskId?.trim();
+                            if (msgTask) {
+                              const byTask = participantNameLookup.byTask.get(`${msgNode}:${msgTask}`);
+                              if (byTask) return byTask;
+                            }
+                            return participantNameLookup.soleDmPeerName;
+                          })()
+                        }
                         senderAvatarPokemonId={
                           (() => {
                             const msgNode = normalizeNodeId(message.nodeId);
@@ -1816,6 +1931,28 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
                               if (bySession !== undefined) return bySession;
                             }
                             return memberAvatarIdByKey.get(`${msgNode}:${msgTask}`) ?? null;
+                          })()
+                        }
+                        senderLevel={
+                          (() => {
+                            if (message.senderType === 'user' || message.senderType === 'system') {
+                              return null;
+                            }
+                            const msgNode =
+                              message.senderType === 'owner'
+                                ? LOCAL_NODE_ID
+                                : normalizeNodeId(message.nodeId);
+                            const msgTask = message.senderType === 'owner' ? '_friday' : message.taskId?.trim();
+                            return (
+                              lookupAuthoritativeAgentMeta(
+                                {
+                                  nodeId: msgNode,
+                                  taskId: msgTask,
+                                  sessionId: message.sessionId,
+                                },
+                                agentAvatarIndex,
+                              )?.level ?? null
+                            );
                           })()
                         }
                         resolveArtifact={(artifactPath) =>
@@ -2073,6 +2210,7 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
           onStartDm={startDmChannel}
           onOpenTerminal={handleOpenMemberTerminal}
           onFocusTask={handleFocusTask}
+          onCollapse={handleCollapseMembersSidebar}
         />
       )}
 
@@ -2092,7 +2230,7 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
           currentProjectAvatar={readChannelAvatar(
             activeChannel as typeof activeChannel & { avatar?: string | null },
           )}
-          projectSeed={activeChannel.id}
+          projectSeed={resolveProjectChannelBadgeSeed(activeChannel)}
           onSelectProjectAvatar={handleUpdateProjectGroupAvatar}
           onClose={() => setProjectAvatarPickerOpen(false)}
         />

@@ -31,6 +31,8 @@ import {
   GroupChatToastContainer,
   GroupChatToggleButton,
   GYM_BADGE_OPTIONS,
+  GYM_BADGE_REGIONS,
+  KANTO_GYM_BADGE_OPTIONS,
   LEAGUE_BADGE_OPTION,
   parseProjectAvatar,
   PIXEL_BALL_OPTIONS,
@@ -42,6 +44,8 @@ import {
   resolveBusyChannelByMember,
   resolveChannelDisplay,
   resolveParticipantStatus,
+  resolveProjectChannelBadgeSeed,
+  resolveProjectChannelTarget,
   useGroupChat,
 } from '@/modules/group-chat';
 import {
@@ -3728,8 +3732,10 @@ test('pokemonChineseNames (1..1025 zh-Hans), pokemonEnglishNames fallback, Group
   assert.equal(expectedAlphaBadge.kind, 'badge');
   const projectBadge = projectPlate.querySelector(`[data-project-avatar="${expectedAlphaBadge.value}"]`);
   assert.ok(projectBadge);
-  assert.equal(projectBadge?.querySelector('svg')?.getAttribute('viewBox'), '0 0 16 16');
-  assert.equal(projectBadge?.querySelector('svg')?.getAttribute('shape-rendering'), 'crispEdges');
+  assert.equal(
+    projectBadge?.querySelector('img')?.getAttribute('src'),
+    `/avatars/badges/${expectedAlphaBadge.badgeKey}.png`,
+  );
 
   // 3d. Project group with custom ball ('ball:ultra') keeps real project title + Ultra Ball emblem (no TEAM).
   const ultraProjectChannel = { ...projectGroupChannel, avatar: 'ball:ultra' } as GroupChannelSummary;
@@ -4851,10 +4857,12 @@ test('resolveBusyChannelByMember includes group/project/active-dual channels and
   assert.equal(resolveParticipantStatus(adasParticipant, [{ ...adasMember, alive: false, busy: false }], { channelId: staleAdas1v1.id, busyChannelByMember: case2Map }), 'offline');
 });
 
-test('ProjectAvatar renders 8 Kanto 16x16 pixel Gym Badges, League Emblem, legacy Poké Balls, and 1..1025 Pokémon with deterministic seed hashing', () => {
-  assert.equal(GYM_BADGE_OPTIONS.length, 8);
+test('ProjectAvatar renders 82 all-generation Gym Badges (PNG + 16x16 SVG fallback), League Emblem, legacy Poké Balls, and 1..1025 Pokémon with deterministic seed hashing', () => {
+  assert.equal(GYM_BADGE_REGIONS.length, 9);
+  assert.equal(GYM_BADGE_OPTIONS.length, 82);
+  assert.equal(KANTO_GYM_BADGE_OPTIONS.length, 8);
   assert.deepEqual(
-    GYM_BADGE_OPTIONS.map((opt) => [opt.value, opt.label]),
+    KANTO_GYM_BADGE_OPTIONS.map((opt) => [opt.value, opt.label]),
     [
       ['badge:boulder', '灰色徽章'],
       ['badge:cascade', '蓝色徽章'],
@@ -4898,6 +4906,31 @@ test('ProjectAvatar renders 8 Kanto 16x16 pixel Gym Badges, League Emblem, legac
     parseProjectAvatar(null, 'task-management'),
     parseProjectAvatar(null, 'project:local:task-management'),
   );
+  // Gen 2 ～ Gen 9 badges parse cleanly to their exact keys and Chinese labels.
+  assert.deepEqual(parseProjectAvatar('badge:zephyr'), {
+    kind: 'badge',
+    badgeKey: 'zephyr',
+    value: 'badge:zephyr',
+    label: '飞翼徽章',
+  });
+  assert.deepEqual(parseProjectAvatar('badge:beacon'), {
+    kind: 'badge',
+    badgeKey: 'beacon',
+    value: 'badge:beacon',
+    label: '灯塔徽章',
+  });
+  assert.deepEqual(parseProjectAvatar('badge:alola-melemele'), {
+    kind: 'badge',
+    badgeKey: 'alola-melemele',
+    value: 'badge:alola-melemele',
+    label: '美乐美乐·格斗Z',
+  });
+  assert.deepEqual(parseProjectAvatar('badge:paldea-dragon'), {
+    kind: 'badge',
+    badgeKey: 'paldea-dragon',
+    value: 'badge:paldea-dragon',
+    label: '龙徽章',
+  });
   // Legacy Poké Ball values remain supported.
   assert.deepEqual(parseProjectAvatar('ball:ultra'), {
     kind: 'ball',
@@ -4930,7 +4963,32 @@ test('ProjectAvatar renders 8 Kanto 16x16 pixel Gym Badges, League Emblem, legac
     </div>,
   );
 
-  for (const opt of [...GYM_BADGE_OPTIONS, LEAGUE_BADGE_OPTION, ...PIXEL_BALL_OPTIONS]) {
+  for (const opt of GYM_BADGE_OPTIONS) {
+    const el = container.querySelector(`[data-project-avatar="${opt.value}"]`);
+    assert.ok(el, `expected rendered badge ${opt.value}`);
+    const img = el?.querySelector('img');
+    assert.equal(img?.getAttribute('src'), `/avatars/badges/${opt.key}.png`);
+    assert.equal(img?.style.imageRendering, 'pixelated');
+  }
+
+  // Triggering image error on Kanto or later-gen badge gracefully falls back to crisp 16x16 SVG.
+  const boulderEl = container.querySelector('[data-project-avatar="badge:boulder"]');
+  const boulderImg = boulderEl?.querySelector('img');
+  assert.ok(boulderImg);
+  fireEvent.error(boulderImg!);
+  const boulderFallbackSvg = boulderEl?.querySelector('svg');
+  assert.equal(boulderFallbackSvg?.getAttribute('viewBox'), '0 0 16 16');
+  assert.equal(boulderFallbackSvg?.getAttribute('shape-rendering'), 'crispEdges');
+
+  const paldeaEl = container.querySelector('[data-project-avatar="badge:paldea-bug"]');
+  const paldeaImg = paldeaEl?.querySelector('img');
+  assert.ok(paldeaImg);
+  fireEvent.error(paldeaImg!);
+  const paldeaFallbackSvg = paldeaEl?.querySelector('svg');
+  assert.equal(paldeaFallbackSvg?.getAttribute('viewBox'), '0 0 16 16');
+  assert.equal(paldeaFallbackSvg?.getAttribute('shape-rendering'), 'crispEdges');
+
+  for (const opt of [LEAGUE_BADGE_OPTION, ...PIXEL_BALL_OPTIONS]) {
     const el = container.querySelector(`[data-project-avatar="${opt.value}"]`);
     assert.ok(el, `expected rendered emblem ${opt.value}`);
     const svg = el?.querySelector('svg');
@@ -7301,4 +7359,1138 @@ test('GroupChatMembersSidebar displays symmetric Mac and Win tags for both local
   assert.ok(within(winLocalRow).getByText('Win'));
   assert.ok(within(macRemoteRow).getByText('Mac'));
   assert.equal(macRemoteRow.textContent?.includes('王锦涛的Mac'), false);
+});
+
+test('message bubble falls back to channel participant latest name (Win 验收 1 号) when agent index lacks remote meta', async () => {
+  const projectChannelId = 'project:node-win:ai-render';
+  const projectChannel: GroupChannelSummary = {
+    id: projectChannelId,
+    kind: 'group',
+    title: 'ai出图项目 · 项目群',
+    participants: [
+      {
+        key: 'session:node-win:ai-render:sess-qa-1',
+        kind: 'session',
+        nodeId: 'node-win',
+        nodeName: 'DESKTOP-TAC2FP7',
+        taskId: 'ai-render',
+        taskTitle: 'ai出图项目',
+        sessionId: 'sess-qa-1',
+        sessionLabel: 'Win 验收 1 号',
+        label: 'Win 验收 1 号',
+      },
+    ],
+    createdAt: '2026-12-06T00:00:00.000Z',
+    updatedAt: '2026-12-06T12:40:00.000Z',
+    lastMessageId: 1401,
+    lastMessagePreview: '趋势图已出',
+    lastMessageAt: '2026-12-06T12:40:00.000Z',
+    lastSenderName: 'Win 验收 1 号',
+    unreadCount: 0,
+  };
+
+  mockAuthenticatedFetch.mockImplementation(async () => makeJsonResponse({ agents: [] }));
+  mockListChannels.mockResolvedValue(
+    makeJsonResponse({
+      channels: [projectChannel],
+      totalUnreadCount: 0,
+    }),
+  );
+  mockListMessages.mockResolvedValue(
+    makeJsonResponse({
+      channelId: projectChannelId,
+      messages: [
+        {
+          id: 1401,
+          msgUid: 'uid-1401',
+          channelId: projectChannelId,
+          senderType: 'member',
+          senderName: '双 Beta 分流压测与多模型切换验证',
+          nodeId: 'node-win',
+          nodeName: 'DESKTOP-TAC2FP7',
+          taskId: 'ai-render',
+          taskTitle: '双 Beta 分流压测与多模型切换验证',
+          sessionId: 'sess-qa-1',
+          provider: 'codex',
+          kind: 'chat',
+          background: null,
+          conclusion: null,
+          content: '近两周业务量趋势图已完成。',
+          artifacts: [],
+          mentions: [],
+          needsUserAttention: false,
+          createdAt: '2026-12-06T12:40:00.000Z',
+        },
+      ],
+      hasMore: false,
+      latestId: 1401,
+      unreadCount: 0,
+      totalUnreadCount: 0,
+    }),
+  );
+
+  renderWorkspaceGroupChat({ initialTabOpen: true, withChannelSidebar: true });
+
+  const row = await screen.findByTestId(`chat-channel-item-${projectChannelId}`);
+  fireEvent.click(row);
+
+  await screen.findByText('近两周业务量趋势图已完成。');
+  // Message bubble must render participant's latest name (`Win 验收 1 号`) instead of stale historical task title.
+  assert.ok(screen.getAllByText('Win 验收 1 号').length >= 1);
+  assert.equal(screen.queryByText('双 Beta 分流压测与多模型切换验证'), null);
+});
+
+test('DM header avatar is read-only under lifetime partner lock (no dm-agent-avatar-trigger or avatar picker)', async () => {
+  const winDmId = 'dm:session:node-win:adas-train:sess-win-alg2__user:local';
+  const winDmChannel: GroupChannelSummary = {
+    id: winDmId,
+    kind: 'dm',
+    title: 'Win 算法 2 号',
+    participants: [
+      { key: 'user:local', kind: 'user', nodeId: 'local', label: '我' },
+      {
+        key: 'session:node-win:adas-train:sess-win-alg2',
+        kind: 'session',
+        nodeId: 'node-win',
+        nodeName: 'DESKTOP-TAC2FP7',
+        taskId: 'adas-train',
+        taskTitle: 'ADAS 开发',
+        sessionId: 'sess-win-alg2',
+        sessionLabel: 'Win 算法 2 号',
+        label: 'Win 算法 2 号',
+        agentId: 'adas-win-alg2',
+        avatarPokemonId: 25,
+      } as GroupChannelSummary['participants'][number],
+    ],
+    createdAt: '2026-12-06T00:00:00.000Z',
+    updatedAt: '2026-12-06T12:42:00.000Z',
+    lastMessageId: 1402,
+    lastMessagePreview: '训练已完成',
+    lastMessageAt: '2026-12-06T12:42:00.000Z',
+    lastSenderName: 'Win 算法 2 号',
+    unreadCount: 0,
+  };
+
+  mockListChannels.mockResolvedValue(
+    makeJsonResponse({
+      channels: [winDmChannel],
+      totalUnreadCount: 0,
+    }),
+  );
+  mockListMessages.mockResolvedValue(
+    makeJsonResponse({
+      channelId: winDmId,
+      messages: [],
+      hasMore: false,
+      latestId: 0,
+      unreadCount: 0,
+      totalUnreadCount: 0,
+    }),
+  );
+
+  renderWorkspaceGroupChat({ initialTabOpen: true, withChannelSidebar: true });
+
+  const dmRow = await screen.findByTestId(`chat-channel-item-${winDmId}`);
+  fireEvent.click(dmRow);
+
+  await screen.findByTestId('group-chat-panel');
+  assert.equal(Boolean(screen.queryByTestId('dm-agent-avatar-trigger')), false);
+  assert.equal(Boolean(screen.queryByTestId('pokemon-avatar-picker-modal')), false);
+});
+
+test('WS focus_channel opens group-chat tab, switches to target project group or DM, and invokes window.focus', async () => {
+  const projectChannelId = 'project:local:task-management';
+  const dmChannelId = 'dm:u:local:task-management:sess-eng2';
+  const mainChannel: GroupChannelSummary = {
+    id: 'group',
+    kind: 'group',
+    title: '工作群',
+    participants: [],
+    createdAt: '2026-12-06T00:00:00.000Z',
+    updatedAt: '2026-12-06T12:00:00.000Z',
+    lastMessageId: 1,
+    lastMessagePreview: '总群消息',
+    lastMessageAt: '2026-12-06T12:00:00.000Z',
+    lastSenderName: '星期五',
+    unreadCount: 0,
+  };
+  const projectChannel: GroupChannelSummary = {
+    id: projectChannelId,
+    kind: 'group',
+    title: 'Agent 任务管理系统 · 项目群',
+    participants: [
+      {
+        key: 'user:local',
+        kind: 'user',
+        nodeId: 'local',
+        label: '我',
+      },
+      {
+        key: 'session:local:task-management:sess-eng2',
+        kind: 'session',
+        nodeId: 'local',
+        taskId: 'task-management',
+        taskTitle: 'Agent 任务管理系统',
+        sessionId: 'sess-eng2',
+        sessionLabel: '工程 2 号',
+        label: '工程 2 号',
+      },
+    ],
+    createdAt: '2026-12-06T00:00:00.000Z',
+    updatedAt: '2026-12-06T13:20:00.000Z',
+    lastMessageId: 1400,
+    lastMessagePreview: '通知定位优化',
+    lastMessageAt: '2026-12-06T13:20:00.000Z',
+    lastSenderName: '星期五 · high',
+    unreadCount: 1,
+  };
+  const dmChannel: GroupChannelSummary = {
+    id: dmChannelId,
+    kind: 'dm',
+    title: '我 ↔ 工程 2 号',
+    participants: [
+      {
+        key: 'user:local',
+        kind: 'user',
+        nodeId: 'local',
+        label: '我',
+      },
+      {
+        key: 'session:local:task-management:sess-eng2',
+        kind: 'session',
+        nodeId: 'local',
+        taskId: 'task-management',
+        taskTitle: 'Agent 任务管理系统',
+        sessionId: 'sess-eng2',
+        sessionLabel: '工程 2 号',
+        label: '工程 2 号',
+      },
+    ],
+    createdAt: '2026-12-06T00:00:00.000Z',
+    updatedAt: '2026-12-06T13:22:00.000Z',
+    lastMessageId: 1401,
+    lastMessagePreview: '单聊测试消息',
+    lastMessageAt: '2026-12-06T13:22:00.000Z',
+    lastSenderName: '工程 2 号',
+    unreadCount: 1,
+  };
+
+  mockListChannels.mockResolvedValue(
+    makeJsonResponse({
+      channels: [mainChannel, projectChannel, dmChannel],
+      totalUnreadCount: 2,
+    }),
+  );
+  mockListMessages.mockImplementation(async (params?: { channelId?: string }) => {
+    const chId = params?.channelId || 'group';
+    return makeJsonResponse({
+      channelId: chId,
+      messages: [
+        {
+          id: chId === dmChannelId ? 1401 : 1400,
+          channelId: chId,
+          senderType: 'member',
+          senderName: chId === dmChannelId ? '工程 2 号' : '星期五 · high',
+          nodeId: 'local',
+          nodeName: 'MacBook',
+          taskId: 'task-management',
+          taskTitle: 'Agent 任务管理系统',
+          sessionId: 'sess-eng2',
+          provider: 'agy',
+          kind: 'chat',
+          background: null,
+          conclusion: null,
+          content: chId === dmChannelId ? '这是单聊聚焦内容' : '这是项目群聚焦内容',
+          artifacts: [],
+          mentions: [],
+          needsUserAttention: false,
+          createdAt: '2026-12-06T13:22:00.000Z',
+        },
+      ],
+      hasMore: false,
+      latestId: 1401,
+      unreadCount: 0,
+      totalUnreadCount: 0,
+    });
+  });
+
+  const onOpenPanel = vi.fn();
+  const focusSpy = vi.spyOn(window, 'focus').mockImplementation(() => {});
+  try {
+    renderWorkspaceGroupChat({ initialTabOpen: false, onOpenPanel, withChannelSidebar: true });
+
+    await waitFor(() => {
+      assert.equal(createdSockets.length, 1);
+    });
+    assert.equal(Boolean(screen.queryByTestId('group-chat-panel')), false);
+
+    const ws = createdSockets[0];
+    act(() => {
+      ws.onopen?.(new Event('open'));
+    });
+
+    // 1. Focus a specific project group channel from a closed panel.
+    act(() => {
+      ws.onmessage?.(
+        new MessageEvent('message', {
+          data: JSON.stringify({
+            type: 'focus_channel',
+            channelId: projectChannelId,
+            messageId: 1400,
+          }),
+        }),
+      );
+    });
+
+    assert.ok(await screen.findByTestId('group-chat-panel'));
+    assert.ok(onOpenPanel.mock.calls.length >= 1);
+    assert.ok(focusSpy.mock.calls.length >= 1);
+    await waitFor(() => {
+      assert.ok(screen.getByTestId('group-chat-panel').textContent?.includes('这是项目群聚焦内容'));
+    });
+
+    // 2. Focus a DM channel while panel is already open.
+    act(() => {
+      ws.onmessage?.(
+        new MessageEvent('message', {
+          data: JSON.stringify({
+            type: 'focus_channel',
+            channelId: dmChannelId,
+            messageId: 1401,
+          }),
+        }),
+      );
+    });
+
+    await waitFor(() => {
+      assert.ok(screen.getByTestId('group-chat-panel').textContent?.includes('这是单聊聚焦内容'));
+    });
+
+    // 3. focus_channel without channelId keeps the currently active channel open.
+    const focusCountBefore = focusSpy.mock.calls.length;
+    act(() => {
+      ws.onmessage?.(
+        new MessageEvent('message', {
+          data: JSON.stringify({
+            type: 'focus_channel',
+          }),
+        }),
+      );
+    });
+    assert.equal(focusSpy.mock.calls.length, focusCountBefore + 1);
+    assert.ok(screen.getByTestId('group-chat-panel').textContent?.includes('这是单聊聚焦内容'));
+  } finally {
+    focusSpy.mockRestore();
+  }
+});
+
+test('deep-link ?openGroup=1&channelId=... opens group-chat tab directly onto the requested channel and clears query params', async () => {
+  const projectChannelId = 'project:local:task-management';
+  window.history.replaceState(
+    null,
+    '',
+    `/?openGroup=1&channelId=${encodeURIComponent(projectChannelId)}&keep=yes`,
+  );
+
+  const projectChannel: GroupChannelSummary = {
+    id: projectChannelId,
+    kind: 'group',
+    title: 'Agent 任务管理系统 · 项目群',
+    participants: [],
+    createdAt: '2026-12-06T00:00:00.000Z',
+    updatedAt: '2026-12-06T13:20:00.000Z',
+    lastMessageId: 1400,
+    lastMessagePreview: '深链测试',
+    lastMessageAt: '2026-12-06T13:20:00.000Z',
+    lastSenderName: '星期五 · high',
+    unreadCount: 0,
+  };
+  mockListChannels.mockResolvedValue(
+    makeJsonResponse({
+      channels: [projectChannel],
+      totalUnreadCount: 0,
+    }),
+  );
+  mockListMessages.mockImplementation(async (params?: { channelId?: string }) =>
+    makeJsonResponse({
+      channelId: params?.channelId || 'group',
+      messages: [
+        {
+          id: 1400,
+          channelId: params?.channelId || 'group',
+          senderType: 'owner',
+          senderName: '星期五 · high',
+          nodeId: 'local',
+          nodeName: 'MacBook',
+          taskId: '_friday',
+          taskTitle: '星期五',
+          sessionId: 'sess-friday',
+          provider: 'agy',
+          kind: 'chat',
+          background: null,
+          conclusion: null,
+          content: params?.channelId === projectChannelId ? '深链直达目标项目群消息' : '总群消息',
+          artifacts: [],
+          mentions: [],
+          needsUserAttention: false,
+          createdAt: '2026-12-06T13:20:00.000Z',
+        },
+      ],
+      hasMore: false,
+      latestId: 1400,
+      unreadCount: 0,
+      totalUnreadCount: 0,
+    }),
+  );
+
+  const onOpenPanel = vi.fn();
+  try {
+    renderWorkspaceGroupChat({ onOpenPanel, withChannelSidebar: true });
+    assert.ok(await screen.findByTestId('group-chat-panel'));
+    assert.ok(onOpenPanel.mock.calls.length >= 1);
+    assert.equal(window.location.search, '?keep=yes');
+    await waitFor(() => {
+      assert.ok(screen.getByTestId('group-chat-panel').textContent?.includes('深链直达目标项目群消息'));
+    });
+    assert.ok(
+      mockListMessages.mock.calls.some((args) => args[0]?.channelId === projectChannelId),
+      'expected initial listMessages fetch to target the deep-linked channelId',
+    );
+  } finally {
+    window.history.replaceState(null, '', '/');
+  }
+});
+
+test('global immutable project:<uuid> channel resolves projectNodeId/projectId metadata, preserves stable Gym Badge seed, and locates project actions', async () => {
+  const uuidChannelId = 'project:550e8400-e29b-41d4-a716-446655440000';
+  const expectedLegacyBadge = parseProjectAvatar(null, 'project:local:friday-group-chat').value;
+
+  // Verify helper handles both metadata-backed UUID channels (local & remote) and legacy 3-segment fallback.
+  assert.deepEqual(
+    resolveProjectChannelTarget({
+      id: uuidChannelId,
+      kind: 'group',
+      projectNodeId: 'local',
+      projectId: 'friday-group-chat',
+    }),
+    { nodeId: 'local', taskId: 'friday-group-chat' },
+  );
+  assert.deepEqual(
+    resolveProjectChannelTarget({
+      id: 'project:99999999-aaaa-bbbb-cccc-111111111111',
+      kind: 'group',
+      projectNodeId: 'node-win',
+      projectId: 'adas-development',
+    }),
+    { nodeId: 'node-win', taskId: 'adas-development' },
+  );
+  assert.deepEqual(
+    resolveProjectChannelTarget({
+      id: 'project:node-win:adas-development',
+      kind: 'group',
+    }),
+    { nodeId: 'node-win', taskId: 'adas-development' },
+  );
+  assert.equal(
+    resolveProjectChannelBadgeSeed({
+      id: uuidChannelId,
+      projectId: 'friday-group-chat',
+    }),
+    'friday-group-chat',
+  );
+  assert.equal(
+    parseProjectAvatar(null, resolveProjectChannelBadgeSeed({ id: uuidChannelId, projectId: 'friday-group-chat' })).value,
+    expectedLegacyBadge,
+  );
+
+  const uuidProjectChannel: GroupChannelSummary = {
+    id: uuidChannelId,
+    kind: 'group',
+    title: 'Agent 工作群与双对象通知体系 · 项目群',
+    projectNodeId: 'local',
+    projectId: 'friday-group-chat',
+    participants: [
+      {
+        key: 'user:local',
+        kind: 'user',
+        nodeId: 'local',
+        label: '黄皮耗子',
+      },
+      {
+        key: 'session:local:friday-group-chat:sess-a',
+        kind: 'session',
+        nodeId: 'local',
+        taskId: 'friday-group-chat',
+        taskTitle: 'Agent 工作群与双对象通知体系',
+        sessionId: 'sess-a',
+        sessionLabel: '工程 3 号',
+        label: '工程 3 号',
+      },
+    ],
+    createdAt: '2026-12-06T00:00:00.000Z',
+    updatedAt: '2026-12-06T13:45:00.000Z',
+    lastMessageId: 1450,
+    lastMessagePreview: '全局 UUID 项目群消息',
+    lastMessageAt: '2026-12-06T13:45:00.000Z',
+    lastSenderName: '黄皮耗子',
+    unreadCount: 0,
+  };
+
+  mockListChannels.mockResolvedValue(
+    makeJsonResponse({
+      channels: [uuidProjectChannel],
+      totalUnreadCount: 0,
+    }),
+  );
+  mockListMessages.mockResolvedValue(
+    makeJsonResponse({
+      channelId: uuidChannelId,
+      messages: [],
+      hasMore: false,
+      latestId: 0,
+      unreadCount: 0,
+      totalUnreadCount: 0,
+    }),
+  );
+
+  renderWorkspaceGroupChat({ initialTabOpen: true, withChannelSidebar: true });
+
+  const projectRow = await screen.findByTestId(`chat-channel-item-${uuidChannelId}`);
+  const rowBadgeEl = projectRow.querySelector('[data-project-avatar]');
+  assert.equal(rowBadgeEl?.getAttribute('data-project-avatar'), expectedLegacyBadge);
+
+  fireEvent.click(projectRow);
+
+  // Header avatar trigger and composer nameplate must keep the exact same Gym Badge as pre-UUID migration.
+  const headerTrigger = await screen.findByTestId('project-group-avatar-trigger');
+  assert.equal(
+    headerTrigger.querySelector('[data-project-avatar]')?.getAttribute('data-project-avatar'),
+    expectedLegacyBadge,
+  );
+  const nameplate = await screen.findByTestId('chat-composer-nameplate');
+  assert.equal(
+    nameplate.querySelector('[data-project-avatar]')?.getAttribute('data-project-avatar'),
+    expectedLegacyBadge,
+  );
+
+  // Clicking quick actions resolves the project via projectNodeId/projectId metadata.
+  const projectActions = await screen.findByTestId('task-context-quick-actions');
+  fireEvent.click(within(projectActions).getByRole('button', { name: '项目目录' }));
+  assert.deepEqual(mockToggleRepoDrawer.mock.calls.at(-1)?.[0], {
+    name: 'tasks/friday-group-chat',
+    path: '/workbench/tasks/friday-group-chat',
+  });
+  fireEvent.click(within(projectActions).getByRole('button', { name: 'README' }));
+  assert.deepEqual(mockOpenTaskFile.mock.calls.at(-1), [
+    '/workbench/tasks/friday-group-chat/README.md',
+    'local',
+  ]);
+});
+
+test('custom user display name (黄皮耗子) renders consistently in project group & 1v1 DM sidebar previews and message bubbles', async () => {
+  const uuidProjectId = 'project:123e4567-e89b-12d3-a456-426614174000';
+  const dmId = 'dm:u:local:task-management:sess-eng2';
+
+  const projectChannel: GroupChannelSummary = {
+    id: uuidProjectId,
+    kind: 'group',
+    title: 'Agent 任务管理系统 · 项目群',
+    projectNodeId: 'local',
+    projectId: 'task-management',
+    participants: [
+      {
+        key: 'user:local',
+        kind: 'user',
+        nodeId: 'local',
+        label: '黄皮耗子',
+      },
+      {
+        key: 'session:local:task-management:sess-eng2',
+        kind: 'session',
+        nodeId: 'local',
+        taskId: 'task-management',
+        taskTitle: 'Agent 任务管理系统',
+        sessionId: 'sess-eng2',
+        sessionLabel: '工程 2 号',
+        label: '工程 2 号',
+      },
+    ],
+    createdAt: '2026-12-06T00:00:00.000Z',
+    updatedAt: '2026-12-06T13:50:00.000Z',
+    lastMessageId: 1460,
+    lastMessagePreview: '把我的ID改成黄皮耗子',
+    lastMessageAt: '2026-12-06T13:50:00.000Z',
+    lastSenderName: '黄皮耗子',
+    unreadCount: 0,
+  };
+
+  const dmChannel: GroupChannelSummary = {
+    id: dmId,
+    kind: 'dm',
+    title: '黄皮耗子 ↔ 工程 2 号',
+    participants: [
+      {
+        key: 'user:local',
+        kind: 'user',
+        nodeId: 'local',
+        label: '黄皮耗子',
+      },
+      {
+        key: 'session:local:task-management:sess-eng2',
+        kind: 'session',
+        nodeId: 'local',
+        taskId: 'task-management',
+        taskTitle: 'Agent 任务管理系统',
+        sessionId: 'sess-eng2',
+        sessionLabel: '工程 2 号',
+        label: '工程 2 号',
+      },
+    ],
+    createdAt: '2026-12-06T00:00:00.000Z',
+    updatedAt: '2026-12-06T13:51:00.000Z',
+    lastMessageId: 1461,
+    lastMessagePreview: '单聊里也叫黄皮耗子',
+    lastMessageAt: '2026-12-06T13:51:00.000Z',
+    lastSenderName: '黄皮耗子',
+    unreadCount: 0,
+  };
+
+  mockListChannels.mockResolvedValue(
+    makeJsonResponse({
+      channels: [projectChannel, dmChannel],
+      totalUnreadCount: 0,
+    }),
+  );
+  mockListMessages.mockImplementation(async (params?: { channelId?: string }) => {
+    const chId = params?.channelId || 'group';
+    if (chId === dmId) {
+      return makeJsonResponse({
+        channelId: dmId,
+        messages: [
+          {
+            id: 1461,
+            channelId: dmId,
+            senderType: 'user',
+            senderName: '黄皮耗子',
+            nodeId: 'local',
+            nodeName: 'MacBook',
+            taskId: null,
+            taskTitle: null,
+            sessionId: null,
+            provider: null,
+            kind: 'chat',
+            background: null,
+            conclusion: null,
+            content: '单聊里也叫黄皮耗子',
+            artifacts: [],
+            mentions: [],
+            needsUserAttention: false,
+            createdAt: '2026-12-06T13:51:00.000Z',
+          },
+        ],
+        hasMore: false,
+        latestId: 1461,
+        unreadCount: 0,
+        totalUnreadCount: 0,
+      });
+    }
+    return makeJsonResponse({
+      channelId: chId,
+      messages: [
+        {
+          id: 1459,
+          channelId: chId,
+          senderType: 'user',
+          senderName: '我',
+          nodeId: 'local',
+          nodeName: 'MacBook',
+          taskId: null,
+          taskTitle: null,
+          sessionId: null,
+          provider: null,
+          kind: 'chat',
+          background: null,
+          conclusion: null,
+          content: '历史缓存旧消息',
+          artifacts: [],
+          mentions: [],
+          needsUserAttention: false,
+          createdAt: '2026-12-06T13:40:00.000Z',
+        },
+        {
+          id: 1460,
+          channelId: chId,
+          senderType: 'user',
+          senderName: '黄皮耗子',
+          nodeId: 'local',
+          nodeName: 'MacBook',
+          taskId: null,
+          taskTitle: null,
+          sessionId: null,
+          provider: null,
+          kind: 'chat',
+          background: null,
+          conclusion: null,
+          content: '把我的ID改成黄皮耗子',
+          artifacts: [],
+          mentions: [],
+          needsUserAttention: false,
+          createdAt: '2026-12-06T13:50:00.000Z',
+        },
+      ],
+      hasMore: false,
+      latestId: 1460,
+      unreadCount: 0,
+      totalUnreadCount: 0,
+    });
+  });
+
+  renderWorkspaceGroupChat({ initialTabOpen: true, withChannelSidebar: true });
+
+  // Both project group and 1v1 DM sidebar previews preserve `黄皮耗子` (never overwritten by peer agent name).
+  const projectRow = await screen.findByTestId(`chat-channel-item-${uuidProjectId}`);
+  assert.ok(projectRow.textContent?.includes('黄皮耗子'));
+  const dmRow = await screen.findByTestId(`chat-channel-item-${dmId}`);
+  assert.ok(dmRow.textContent?.includes('黄皮耗子'));
+  assert.equal(dmRow.textContent?.includes('工程 2 号: 单聊里也叫黄皮耗子'), false);
+
+  // Switch to project group and confirm both live & stale cached user bubbles render `黄皮耗子`.
+  fireEvent.click(projectRow);
+  await waitFor(() => {
+    const panel = screen.getByTestId('group-chat-panel');
+    assert.ok(panel.textContent?.includes('把我的ID改成黄皮耗子'));
+    assert.ok(panel.textContent?.includes('黄皮耗子'));
+  });
+  const cachedBubble = screen.getByTestId('group-message-1459');
+  const liveBubble = screen.getByTestId('group-message-1460');
+  assert.ok(cachedBubble.textContent?.includes('黄皮耗子'));
+  assert.ok(liveBubble.textContent?.includes('黄皮耗子'));
+
+  // Switch to DM and confirm sidebar preview STILL preserves `黄皮耗子` once messages are loaded too!
+  fireEvent.click(dmRow);
+  await waitFor(() => {
+    assert.ok(screen.getByTestId('group-chat-panel').textContent?.includes('单聊里也叫黄皮耗子'));
+  });
+  assert.ok(screen.getByTestId(`chat-channel-item-${dmId}`).textContent?.includes('黄皮耗子'));
+});
+
+test('PokemonAvatarPickerModal auto-selects current badge region and lets user switch across 9 regions (Johto/Sinnoh/Paldea) to select badges', async () => {
+  const onSelectProjectAvatar = vi.fn<(avatar: string) => Promise<void>>(async () => {});
+  const onClose = vi.fn();
+
+  // Opening with a Sinnoh badge (`badge:beacon`) automatically activates the 神奥 tab.
+  render(
+    <PokemonAvatarPickerModal
+      open
+      mode="project"
+      title="更换项目头像"
+      currentProjectAvatar="badge:beacon"
+      onSelectProjectAvatar={onSelectProjectAvatar}
+      onClose={onClose}
+    />,
+  );
+
+  const modal = screen.getByTestId('pokemon-avatar-picker-modal');
+  const regionsBar = within(modal).getByTestId('pokemon-picker-badge-regions');
+  assert.equal(within(regionsBar).getByTestId('pokemon-picker-region-sinnoh').getAttribute('aria-selected'), 'true');
+  assert.equal(within(modal).getByTestId('pokemon-picker-badge-beacon').getAttribute('aria-pressed'), 'true');
+
+  // Switch to 城都 (Johto) and select 飞翼徽章 (`badge:zephyr`).
+  fireEvent.click(within(regionsBar).getByTestId('pokemon-picker-region-johto'));
+  assert.equal(within(regionsBar).getByTestId('pokemon-picker-region-johto').getAttribute('aria-selected'), 'true');
+  const zephyrBtn = within(modal).getByTestId('pokemon-picker-badge-zephyr');
+  assert.ok(zephyrBtn.textContent?.includes('飞翼徽章'));
+  fireEvent.click(zephyrBtn);
+  await waitFor(() => {
+    assert.equal(onSelectProjectAvatar.mock.calls.length, 1);
+    assert.equal(onSelectProjectAvatar.mock.calls[0]?.[0], 'badge:zephyr');
+  });
+
+  // Switch to 阿罗拉 (Alola) and verify Z-Crystal renders cleanly.
+  fireEvent.click(within(regionsBar).getByTestId('pokemon-picker-region-alola'));
+  assert.ok(within(modal).getByTestId('pokemon-picker-badge-alola-melemele').textContent?.includes('美乐美乐·格斗Z'));
+
+  // Switch to 帕底亚 (Paldea) and select 龙徽章 (`badge:paldea-dragon`).
+  fireEvent.click(within(regionsBar).getByTestId('pokemon-picker-region-paldea'));
+  const paldeaDragonBtn = within(modal).getByTestId('pokemon-picker-badge-paldea-dragon');
+  assert.ok(paldeaDragonBtn.textContent?.includes('龙徽章'));
+  fireEvent.click(paldeaDragonBtn);
+  await waitFor(() => {
+    assert.equal(onSelectProjectAvatar.mock.calls.length, 2);
+    assert.equal(onSelectProjectAvatar.mock.calls[1]?.[0], 'badge:paldea-dragon');
+  });
+});
+
+test('GroupChatChannelSidebar displays DM-style PixelBusyMatrix badge on active group avatar (never smooth Loader2), avoids false positives on unrelated groups, and clears when idle', () => {
+  const nowIso = new Date().toISOString();
+  const activeProjectId = 'project:a1d4a500-7b2e-4c91-8a11-000000000003';
+  const idleProjectId = 'project:b2e5b600-8c3f-4d02-9b22-000000000004';
+  const mainChannel: GroupChannelSummary = {
+    id: 'group',
+    kind: 'group',
+    title: '工作群',
+    participants: [],
+    createdAt: nowIso,
+    updatedAt: nowIso,
+    lastMessageId: 10,
+    lastMessagePreview: '总群静默',
+    lastMessageAt: nowIso,
+    lastSenderName: '黄皮耗子',
+    unreadCount: 0,
+  };
+  const activeProject: GroupChannelSummary = {
+    id: activeProjectId,
+    kind: 'group',
+    title: 'Agent 任务管理系统 · 项目群',
+    projectNodeId: 'local',
+    projectId: 'task-management',
+    participants: [
+      { key: 'user:local', kind: 'user', nodeId: 'local', label: '黄皮耗子' },
+      {
+        key: 'session:local:task-management:sess-eng2',
+        kind: 'session',
+        nodeId: 'local',
+        taskId: 'task-management',
+        taskTitle: 'Agent 任务管理系统',
+        sessionId: 'sess-eng2',
+        sessionLabel: '工程 2 号',
+        label: '工程 2 号',
+      },
+    ],
+    createdAt: nowIso,
+    updatedAt: nowIso,
+    lastMessageId: 1518,
+    lastMessagePreview: '加上活跃转圈圈标记',
+    lastMessageAt: nowIso,
+    lastSenderName: '星期五 · high',
+    unreadCount: 0,
+  };
+  const idleProject: GroupChannelSummary = {
+    id: idleProjectId,
+    kind: 'group',
+    title: '宠物项圈宣传 · 项目群',
+    projectNodeId: 'local',
+    projectId: 'pet-collar-promo',
+    participants: [
+      { key: 'user:local', kind: 'user', nodeId: 'local', label: '黄皮耗子' },
+      {
+        key: 'session:local:pet-collar-promo:sess-pm',
+        kind: 'session',
+        nodeId: 'local',
+        taskId: 'pet-collar-promo',
+        taskTitle: '宠物项圈宣传',
+        sessionId: 'sess-pm',
+        sessionLabel: '宠物项圈PM',
+        label: '宠物项圈PM',
+      },
+    ],
+    createdAt: nowIso,
+    updatedAt: nowIso,
+    lastMessageId: 1200,
+    lastMessagePreview: '方案已确认',
+    lastMessageAt: nowIso,
+    lastSenderName: '宠物项圈PM',
+    unreadCount: 0,
+  };
+
+  const busyEng2: GroupMemberRecord = {
+    memberId: 'local:task-management:sess-eng2',
+    nodeId: 'local',
+    nodeName: 'MacBook',
+    taskId: 'task-management',
+    taskTitle: 'Agent 任务管理系统',
+    taskStatus: 'in_progress',
+    repos: ['friday'],
+    sessionId: 'sess-eng2',
+    sessionLabel: '工程 2 号',
+    provider: 'agy',
+    role: 'member',
+    alive: true,
+    busy: true,
+    state: 'running',
+    mentionHandle: '@工程 2 号',
+    lastMessageAt: nowIso,
+    messageCount: 10,
+  };
+  const idlePm: GroupMemberRecord = {
+    memberId: 'local:pet-collar-promo:sess-pm',
+    nodeId: 'local',
+    nodeName: 'MacBook',
+    taskId: 'pet-collar-promo',
+    taskTitle: '宠物项圈宣传',
+    taskStatus: 'in_progress',
+    repos: [],
+    sessionId: 'sess-pm',
+    sessionLabel: '宠物项圈PM',
+    provider: 'claude',
+    role: 'member',
+    alive: true,
+    busy: false,
+    state: 'idle',
+    mentionHandle: '@宠物项圈PM',
+    lastMessageAt: nowIso,
+    messageCount: 5,
+  };
+
+  const { rerender } = render(
+    <GroupChatChannelSidebar
+      channels={[mainChannel, activeProject, idleProject]}
+      activeChannelId={activeProjectId}
+      members={[busyEng2, idlePm]}
+      unassignedTasks={[]}
+      onlineMemberCount={2}
+      onSelectChannel={() => {}}
+      onStartDm={async () => null}
+    />,
+  );
+
+  // 1. Active project group displays DM-style PixelBusyMatrix at bottom-right of avatar (never smooth Loader2).
+  const activeRow = screen.getByTestId(`chat-channel-item-${activeProjectId}`);
+  const activeBusyWrap = screen.getByTestId(`chat-channel-busy-badge-${activeProjectId}`);
+  assert.equal(activeBusyWrap.getAttribute('title'), '工程 2 号 正在处理中…');
+  assert.ok(activeBusyWrap.querySelector('[data-avatar-status-badge="busy"]'));
+  assert.ok(activeBusyWrap.querySelector('[data-pixel-busy-matrix="true"]'));
+  assert.equal(activeRow.querySelector('svg.animate-spin'), null);
+
+  // 2. Unrelated project group and main group do NOT light up.
+  assert.equal(Boolean(screen.queryByTestId(`chat-channel-busy-badge-${idleProjectId}`)), false);
+  assert.equal(Boolean(screen.queryByTestId('chat-channel-busy-badge-group')), false);
+
+  // 3. When member finishes and becomes idle, the PixelBusyMatrix badge disappears.
+  rerender(
+    <GroupChatChannelSidebar
+      channels={[mainChannel, activeProject, idleProject]}
+      activeChannelId={activeProjectId}
+      members={[{ ...busyEng2, busy: false, state: 'idle' }, idlePm]}
+      unassignedTasks={[]}
+      onlineMemberCount={2}
+      onSelectChannel={() => {}}
+      onStartDm={async () => null}
+    />,
+  );
+  assert.equal(Boolean(screen.queryByTestId(`chat-channel-busy-badge-${activeProjectId}`)), false);
+});
+
+test('PokemonAvatarPickerModal always displays the full 1,025 Pokédex without base-form filter bar and honors hideRandom', async () => {
+  const onSelectPokemon = vi.fn<(id: number) => Promise<void>>(async () => {});
+  const onClose = vi.fn();
+
+  render(
+    <PokemonAvatarPickerModal
+      open
+      mode="pokemon-only"
+      defaultBaseFormOnly
+      hideRandom
+      onSelectPokemon={onSelectPokemon}
+      onClose={onClose}
+    />,
+  );
+
+  const modal = screen.getByTestId('pokemon-avatar-picker-modal');
+  assert.equal(within(modal).queryByTestId('pokemon-picker-form-filter'), null);
+  assert.equal(within(modal).queryByTestId('pokemon-picker-filter-base'), null);
+  assert.equal(within(modal).queryByTestId('pokemon-picker-filter-all'), null);
+  assert.ok(modal.textContent?.includes('1025 DEX'));
+  assert.equal(Boolean(within(modal).queryByTestId('pokemon-picker-random')), false);
+
+  // Full Pokédex entries (both starters #1/#7 and evolved forms like Charizard #6) are shown directly.
+  assert.ok(within(modal).getByTestId('pokemon-picker-item-1'));
+  assert.ok(within(modal).getByTestId('pokemon-picker-item-6'));
+  assert.ok(within(modal).getByTestId('pokemon-picker-item-7'));
+
+  fireEvent.click(within(modal).getByTestId('pokemon-picker-item-7'));
+  await waitFor(() => {
+    assert.equal(onSelectPokemon.mock.calls.length, 1);
+    assert.equal(onSelectPokemon.mock.calls[0]?.[0], 7);
+  });
+});
+
+test('chat messages display compact pixel Lv.xx badge beneath agent Pokémon avatars (gold at Lv.100) and omit it on user/system messages', async () => {
+  const projectChannelId = 'project:a1d4a500-7b2e-4c91-8a11-000000000003';
+  const projectChannel: GroupChannelSummary = {
+    id: projectChannelId,
+    kind: 'group',
+    title: 'Agent 任务管理系统 · 项目群',
+    projectNodeId: 'local',
+    projectId: 'task-management',
+    participants: [
+      { key: 'user:local', kind: 'user', nodeId: 'local', label: '黄皮耗子' },
+      {
+        key: 'session:local:_friday:sess-friday-high',
+        kind: 'session',
+        nodeId: 'local',
+        taskId: '_friday',
+        taskTitle: '星期五',
+        sessionId: 'sess-friday-high',
+        sessionLabel: '星期五 · high',
+        label: '星期五 · high',
+      },
+      {
+        key: 'session:local:task-management:sess-eng1',
+        kind: 'session',
+        nodeId: 'local',
+        taskId: 'task-management',
+        taskTitle: 'Agent 任务管理系统',
+        sessionId: 'sess-eng1',
+        sessionLabel: '工程 1 号',
+        label: '工程 1 号',
+      },
+    ],
+    createdAt: '2026-12-06T00:00:00.000Z',
+    updatedAt: '2026-12-06T15:10:00.000Z',
+    lastMessageId: 1603,
+    lastMessagePreview: '已全绿',
+    lastMessageAt: '2026-12-06T15:10:00.000Z',
+    lastSenderName: '工程 1 号',
+    unreadCount: 0,
+  };
+
+  mockListChannels.mockResolvedValue(
+    makeJsonResponse({
+      channels: [projectChannel],
+      totalUnreadCount: 0,
+    }),
+  );
+  mockListMessages.mockResolvedValue(
+    makeJsonResponse({
+      channelId: projectChannelId,
+      messages: [
+        {
+          id: 1600,
+          channelId: projectChannelId,
+          senderType: 'system',
+          senderName: '系统提示',
+          nodeId: 'local',
+          nodeName: 'MacBook',
+          taskId: null,
+          taskTitle: null,
+          sessionId: null,
+          provider: null,
+          kind: 'system_notice',
+          background: null,
+          conclusion: null,
+          content: '工程 1 号 加入了项目群',
+          artifacts: [],
+          mentions: [],
+          needsUserAttention: false,
+          createdAt: '2026-12-06T15:00:00.000Z',
+        },
+        {
+          id: 1601,
+          channelId: projectChannelId,
+          senderType: 'user',
+          senderName: '黄皮耗子',
+          nodeId: 'local',
+          nodeName: 'MacBook',
+          taskId: null,
+          taskTitle: null,
+          sessionId: null,
+          provider: null,
+          kind: 'chat',
+          background: null,
+          conclusion: null,
+          content: '头像下面加上等级吧',
+          artifacts: [],
+          mentions: [],
+          needsUserAttention: false,
+          createdAt: '2026-12-06T15:05:00.000Z',
+        },
+        {
+          id: 1602,
+          channelId: projectChannelId,
+          senderType: 'owner',
+          senderName: '星期五 · high',
+          nodeId: 'local',
+          nodeName: 'MacBook',
+          taskId: '_friday',
+          taskTitle: '星期五',
+          sessionId: 'sess-friday-high',
+          provider: 'agy',
+          kind: 'chat',
+          background: null,
+          conclusion: null,
+          content: '必须安排！',
+          artifacts: [],
+          mentions: [],
+          needsUserAttention: false,
+          createdAt: '2026-12-06T15:06:00.000Z',
+        },
+        {
+          id: 1603,
+          channelId: projectChannelId,
+          senderType: 'member',
+          senderName: '工程 1 号',
+          nodeId: 'local',
+          nodeName: 'MacBook',
+          taskId: 'task-management',
+          taskTitle: 'Agent 任务管理系统',
+          sessionId: 'sess-eng1',
+          provider: 'agy',
+          kind: 'chat',
+          background: null,
+          conclusion: null,
+          content: '满级杰尼龟前来报到！',
+          artifacts: [],
+          mentions: [],
+          needsUserAttention: false,
+          createdAt: '2026-12-06T15:10:00.000Z',
+        },
+      ],
+      hasMore: false,
+      latestId: 1603,
+      unreadCount: 0,
+      totalUnreadCount: 0,
+    }),
+  );
+  mockAuthenticatedFetch.mockImplementation(async (url: string) => {
+    if (url.includes('/api/agents')) {
+      return makeJsonResponse({
+        agents: [
+          {
+            id: 'friday-high',
+            nodeId: 'local',
+            name: '星期五 · high',
+            sessionId: 'sess-friday-high',
+            avatarPokemonId: 493,
+            level: 14,
+            isMaxLevel: false,
+          },
+          {
+            id: 'task-management-ae6060',
+            nodeId: 'local',
+            name: '工程 1 号',
+            sessionId: 'sess-eng1',
+            avatarPokemonId: 7,
+            level: 100,
+            isMaxLevel: true,
+          },
+        ],
+      });
+    }
+    return makeJsonResponse({ ok: true });
+  });
+
+  renderWorkspaceGroupChat({ initialTabOpen: true, withChannelSidebar: true });
+
+  const row = await screen.findByTestId(`chat-channel-item-${projectChannelId}`);
+  fireEvent.click(row);
+
+  const ownerCard = await screen.findByTestId('group-message-1602');
+  await waitFor(() => {
+    const lvBadge = within(ownerCard).getByTestId('message-sender-level');
+    assert.equal(lvBadge.textContent, 'Lv.14');
+    assert.equal(lvBadge.getAttribute('data-max-level'), 'false');
+  });
+
+  const maxLevelCard = screen.getByTestId('group-message-1603');
+  const maxLvBadge = within(maxLevelCard).getByTestId('message-sender-level');
+  assert.equal(maxLvBadge.textContent, 'Lv.100');
+  assert.equal(maxLvBadge.getAttribute('data-max-level'), 'true');
+  assert.ok(maxLvBadge.className.includes('text-amber-500'));
+
+  // User and system messages must NOT display message-sender-level.
+  const userCard = screen.getByTestId('group-message-1601');
+  assert.equal(Boolean(within(userCard).queryByTestId('message-sender-level')), false);
+  const systemCard = screen.getByTestId('group-message-1600');
+  assert.equal(Boolean(within(systemCard).queryByTestId('message-sender-level')), false);
 });

@@ -24,3 +24,22 @@ export { sliceTailPage } from './utils.js';
 // Session persistence uses canonical path normalization and fork/history metadata.
 export { normalizeProjectPath } from './utils.js';
 export type { SessionForkAncestor } from './types.js';
+
+// Agents progression and evolution calculations use the offline Pokédex evolution catalog.
+export {
+  BASE_FORM_POKEMON_IDS,
+  calcAgentProgression,
+  calcExpForLevel,
+  calcExpFromTokens,
+  calcLevelFromExp,
+  getPokemonEvolutions,
+  isBaseFormPokemon,
+  MAX_POKEMON_EXP,
+  MAX_POKEMON_LEVEL,
+  MIN_POKEMON_LEVEL,
+  POKEMON_EVOLUTIONS,
+  TOKENS_PER_EXP,
+  type AgentProgression,
+  type PokemonEvolutionEdge,
+  type PokemonEvolutionTrigger,
+} from './pokemonEvolution.js';

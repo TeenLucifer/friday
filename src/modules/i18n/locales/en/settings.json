@@ -133,6 +133,7 @@
     "browser": "Browser",
     "notifications": "Notifications",
     "plugins": "Plugins",
+    "im": "Feishu IM",
     "about": "About"
   },
   "notifications": {

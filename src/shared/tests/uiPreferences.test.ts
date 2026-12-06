@@ -35,7 +35,7 @@ test('a fresh install gets the documented defaults', () => {
     showRawParameters: false,
     showThinking: true,
     sendByCtrlEnter: false,
-    sidebarVisible: true,
+    sidebarVisible: false,
     keepProjectsExpanded: false,
     voiceEnabled: false,
   });
@@ -47,7 +47,7 @@ test('the stored blob is read back', () => {
   const preferences = readStoredUiPreferences();
   assert.equal(preferences.showThinking, false);
   assert.equal(preferences.voiceEnabled, true);
-  assert.equal(preferences.sidebarVisible, true, 'unlisted keys keep their default');
+  assert.equal(preferences.sidebarVisible, false, 'unlisted keys keep their default');
 });
 
 test('values stored as strings are coerced, as older versions wrote them', () => {

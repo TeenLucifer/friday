@@ -2,12 +2,28 @@ import {
   AGENT_POKEMON_POOL,
   FRIDAY_POKEMON,
   getPokemonAvatarForTask,
+  getPokemonChineseName,
   getPokemonEnglishName,
   type ParticipantLiveStatus,
   type PokemonAvatarSpec,
 } from '@/modules/group-chat';
 import { normalizeNodeId } from '@/shared/nodeRouting';
-import type { GroupMemberPtyState, LLMProvider } from '@/shared/types';
+import {
+  calcAgentProgression,
+  type PokemonEvolutionEdge,
+  type PokemonEvolutionTrigger,
+} from '@/shared/pokemonEvolution';
+import type {
+  AgentProgressionFields,
+  GroupMemberPtyState,
+  LLMProvider,
+} from '@/shared/types';
+
+export type {
+  AgentProgressionFields,
+  PokemonEvolutionEdge,
+  PokemonEvolutionTrigger,
+};
 
 /** Lifecycle status of a persistent workbench Agent (1 person = 1 CLI session = 1 Pokémon = 1 workspace). */
 export type AgentStatus = 'active' | 'archived';
@@ -70,7 +86,7 @@ export type AgentTemplatesResponse = {
 };
 
 /** Canonical workbench Agent record returned by `GET /api/agents`. */
-export type AgentRecord = {
+export type AgentRecord = AgentProgressionFields & {
   id: string;
   nodeId: string;
   nodeName?: string;
@@ -90,6 +106,27 @@ export type AgentRecord = {
   alive?: boolean;
   busy?: boolean;
   ptyState?: GroupMemberPtyState;
+};
+
+/** Response returned by `POST /api/agents/:agentId/evolve`. */
+export type EvolveAgentResult = {
+  ok: boolean;
+  agent: AgentRecord;
+  fromPokemonId: number;
+  toPokemonId: number;
+};
+
+/** Fully resolved progression view for UI rendering (server-hydrated fields with deterministic client fallback). */
+export type ResolvedAgentProgression = {
+  expTokens: number;
+  exp: number;
+  level: number;
+  currentLevelExp: number;
+  nextLevelExp: number;
+  levelProgressPct: number;
+  isMaxLevel: boolean;
+  everstone: boolean;
+  availableEvolutions: PokemonEvolutionEdge[];
 };
 
 /** Project <-> Agent bidirectional membership row returned by `/api/tasks/:id/members`. */
@@ -150,6 +187,7 @@ export type UpdateAgentInput = {
   provider?: LLMProvider;
   sessionId?: string | null;
   avatarPokemonId?: number | null;
+  everstone?: boolean;
   status?: AgentStatus;
   launchCwd?: string;
 };
@@ -189,7 +227,7 @@ export function resolveAgentPokemonSpec(agent: {
     if (matched) return matched;
     return {
       id: agent.avatarPokemonId,
-      name: `#${String(agent.avatarPokemonId).padStart(4, '0')}`,
+      name: getPokemonChineseName(agent.avatarPokemonId) || `#${String(agent.avatarPokemonId).padStart(4, '0')}`,
       englishName: getPokemonEnglishName(agent.avatarPokemonId),
       src: `/avatars/pokemon/${agent.avatarPokemonId}.png`,
       bgClass: 'bg-sky-400/15 dark:bg-sky-400/20',
@@ -198,6 +236,87 @@ export function resolveAgentPokemonSpec(agent: {
     };
   }
   return getPokemonAvatarForTask(agent.id, agent.nodeId, agent.name, agent.sessionId);
+}
+
+/** Resolves complete progression stats for UI badges, EXP bars, and evolution prompts. */
+export function resolveAgentProgression(
+  agent: Pick<
+    AgentRecord,
+    | 'avatarPokemonId'
+    | 'expTokens'
+    | 'exp'
+    | 'level'
+    | 'currentLevelExp'
+    | 'nextLevelExp'
+    | 'levelProgressPct'
+    | 'isMaxLevel'
+    | 'everstone'
+    | 'availableEvolutions'
+  >,
+): ResolvedAgentProgression {
+  const fallback = calcAgentProgression(
+    agent.expTokens ?? 0,
+    agent.avatarPokemonId,
+    Boolean(agent.everstone),
+  );
+  const everstone = typeof agent.everstone === 'boolean' ? agent.everstone : fallback.everstone;
+  const level = typeof agent.level === 'number' && Number.isFinite(agent.level)
+    ? Math.max(1, Math.min(100, Math.floor(agent.level)))
+    : fallback.level;
+  const isMaxLevel = typeof agent.isMaxLevel === 'boolean' ? agent.isMaxLevel : level >= 100;
+  const levelProgressPct = typeof agent.levelProgressPct === 'number' && Number.isFinite(agent.levelProgressPct)
+    ? Math.max(0, Math.min(100, Math.round(agent.levelProgressPct)))
+    : fallback.progressPct;
+  const availableEvolutions = everstone
+    ? []
+    : Array.isArray(agent.availableEvolutions)
+      ? agent.availableEvolutions
+      : fallback.availableEvolutions;
+
+  return {
+    expTokens: typeof agent.expTokens === 'number' && Number.isFinite(agent.expTokens)
+      ? Math.max(0, Math.floor(agent.expTokens))
+      : fallback.expTokens,
+    exp: typeof agent.exp === 'number' && Number.isFinite(agent.exp)
+      ? Math.max(0, Math.floor(agent.exp))
+      : fallback.exp,
+    level,
+    currentLevelExp: typeof agent.currentLevelExp === 'number' && Number.isFinite(agent.currentLevelExp)
+      ? Math.max(0, Math.floor(agent.currentLevelExp))
+      : fallback.currentLevelExp,
+    nextLevelExp: typeof agent.nextLevelExp === 'number' && Number.isFinite(agent.nextLevelExp)
+      ? Math.max(0, Math.floor(agent.nextLevelExp))
+      : fallback.nextLevelExp,
+    levelProgressPct,
+    isMaxLevel,
+    everstone,
+    availableEvolutions,
+  };
+}
+
+/** Formats non-cached token counts compactly for progression readouts (e.g. `11.5M`, `420k`, `9,500`). */
+export function formatCompactTokens(tokens: number): string {
+  const safe = Number.isFinite(tokens) && tokens > 0 ? Math.floor(tokens) : 0;
+  if (safe >= 1_000_000_000) return `${(safe / 1_000_000_000).toFixed(2)}B`;
+  if (safe >= 1_000_000) return `${(safe / 1_000_000).toFixed(2)}M`;
+  if (safe >= 10_000) return `${(safe / 1_000).toFixed(1)}k`;
+  return safe.toLocaleString('en-US');
+}
+
+/** Returns a concise Chinese label for an evolution trigger type. */
+export function getEvolutionTriggerLabel(trigger: PokemonEvolutionTrigger): string {
+  switch (trigger) {
+    case 'item':
+      return '进化石';
+    case 'happiness':
+      return '亲密度';
+    case 'trade':
+      return '通信进化';
+    case 'other':
+      return '特殊进化';
+    default:
+      return '等级进化';
+  }
 }
 
 /** Computes live presence badge status (`busy` / `idle` / `offline`) for an Agent with 0ms local busy overlay. */

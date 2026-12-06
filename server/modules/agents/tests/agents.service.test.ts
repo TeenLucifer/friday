@@ -21,6 +21,8 @@ import {
   WORKBENCH_TASKS_TABLES_SCHEMA_SQL,
 } from '@/modules/database/index.js';
 import type { ManagedPtyStatusSnapshot } from '@/modules/websocket/index.js';
+import { BASE_FORM_POKEMON_IDS } from '@/shared/index.js';
+import type { AgentRecord, WorkbenchAgentDbRecord } from '@/shared/types.js';
 
 function createMemoryRepos() {
   const db = new Database(':memory:');
@@ -294,6 +296,7 @@ describe('FRIDAY 2.0 agents module (legacy backfill, workspace files, CRUD & rem
       const createdJson = (await createRes.json()) as {
         agent: {
           id: string;
+          avatarPokemonId: number;
           workspaceDir: string;
           launchCwd: string;
           alive: boolean;
@@ -302,6 +305,7 @@ describe('FRIDAY 2.0 agents module (legacy backfill, workspace files, CRUD & rem
         };
       };
       assert.equal(createdJson.agent.id, 'fe-specialist');
+      assert.equal(BASE_FORM_POKEMON_IDS.has(createdJson.agent.avatarPokemonId), true);
       assert.equal(createdJson.agent.launchCwd, createdJson.agent.workspaceDir);
       assert.equal(createdJson.agent.alive, true);
       assert.equal(createdJson.agent.busy, true);
@@ -325,21 +329,33 @@ describe('FRIDAY 2.0 agents module (legacy backfill, workspace files, CRUD & rem
       assert.equal(listAllJson.nodes.length, 2);
       assert.equal(listAllJson.nodes[1].reachable, true);
 
-      // 3. PATCH /api/agents/:id updates name, role, avatarPokemonId, status.
+      // 3. PATCH /api/agents/:id updates name, role, everstone, status, while rejecting attempts to swap an already-bound Pokémon partner (400 AVATAR_LOCKED).
+      const lockedAvatarRes = await fetch(`${server.baseUrl}/api/agents/fe-specialist`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ avatarPokemonId: 131 }),
+      });
+      assert.equal(lockedAvatarRes.status, 400);
+      const lockedAvatarJson = (await lockedAvatarRes.json()) as { code?: string; error?: string };
+      assert.equal(lockedAvatarJson.code, 'AVATAR_LOCKED');
+
       const patchRes = await fetch(`${server.baseUrl}/api/agents/fe-specialist`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           name: '前端架构师',
           role: '业务全栈',
-          avatarPokemonId: 131,
+          everstone: true,
         }),
       });
       assert.equal(patchRes.status, 200);
-      const patchedJson = (await patchRes.json()) as { agent: { name: string; role: string; avatarPokemonId: number } };
+      const patchedJson = (await patchRes.json()) as {
+        agent: { name: string; role: string; avatarPokemonId: number; everstone: boolean };
+      };
       assert.equal(patchedJson.agent.name, '前端架构师');
       assert.equal(patchedJson.agent.role, '业务全栈');
-      assert.equal(patchedJson.agent.avatarPokemonId, 131);
+      assert.equal(patchedJson.agent.avatarPokemonId, createdJson.agent.avatarPokemonId);
+      assert.equal(patchedJson.agent.everstone, true);
 
       // 4. GET/PUT /api/agents/:id/files reads and saves AGENTS.md & memory.md safely.
       const filesRes = await fetch(`${server.baseUrl}/api/agents/fe-specialist/files`);
@@ -758,6 +774,222 @@ describe('FRIDAY 2.0 agents module (legacy backfill, workspace files, CRUD & rem
     } finally {
       await server.close();
       await remoteServer.close();
+      db.close();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('collects non-cached CLI tokens monotonically, assigns base-form starters by default, enforces lifelong avatar lock, supports everstone toggle, and evolves via POST /api/agents/:id/evolve', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'friday-agents-evolve-'));
+    const { db, agentsRepository, tasksRepository } = createMemoryRepos();
+    const tokenLedger = new Map<string, number>();
+    const broadcasts: Array<Record<string, unknown>> = [];
+    const onUpdatedCalls: Array<{ agent: AgentRecord; previous: WorkbenchAgentDbRecord }> = [];
+
+    const service = createAgentsService({
+      workbenchRoot: root,
+      agentsRepository,
+      tasksRepository,
+      nodeName: 'MacBook-Pro',
+      broadcast: (payload) => broadcasts.push(payload),
+      listAllPtySnapshots: () => [],
+      collectSessionTokens: async ({ provider, sessionId }) => {
+        const key = `${provider}:${sessionId}`;
+        return tokenLedger.has(key) ? tokenLedger.get(key)! : null;
+      },
+      getOnAgentUpdated: () => (agent, previous) => {
+        onUpdatedCalls.push({ agent, previous });
+      },
+    });
+    const app = express();
+    app.use(express.json());
+    app.use('/api/agents', createAgentsRouter(service));
+    const server = await startHttpServer(app);
+
+    try {
+      // 1. Default starter assignment without explicit `avatarPokemonId` picks a 1st-stage base form.
+      const defaultStarter = await service.createAgent({
+        id: 'starter-auto',
+        name: '自动初始伙伴',
+        provider: 'agy',
+      });
+      assert.ok(defaultStarter.avatarPokemonId != null);
+      assert.equal(BASE_FORM_POKEMON_IDS.has(defaultStarter.avatarPokemonId), true);
+
+      // 2. Explicit Squirtle (#7) + Eevee (#133) creation preserves chosen starters.
+      const squirtle = await service.createAgent({
+        id: 'eng-squirtle',
+        name: '工程 1 号',
+        provider: 'agy',
+        sessionId: 'sess-sq-1',
+        avatarPokemonId: 7,
+      });
+      assert.equal(squirtle.avatarPokemonId, 7);
+      assert.equal(squirtle.level, 1);
+      assert.equal(squirtle.expTokens, 0);
+      assert.deepEqual(squirtle.availableEvolutions, []);
+
+      await service.createAgent({
+        id: 'eng-eevee',
+        name: '工程伊布',
+        provider: 'claude',
+        sessionId: 'sess-eevee-1',
+        avatarPokemonId: 133,
+      });
+
+      // 3. Lifelong partner lock: PATCH trying to change or clear an existing avatar fails with 400 AVATAR_LOCKED.
+      const swapRes = await fetch(`${server.baseUrl}/api/agents/eng-squirtle`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ avatarPokemonId: 4 }),
+      });
+      assert.equal(swapRes.status, 400);
+      const swapBody = (await swapRes.json()) as { code: string; error: string };
+      assert.equal(swapBody.code, 'AVATAR_LOCKED');
+      assert.match(swapBody.error, /伙伴精灵选定后终身绑定/);
+
+      const clearRes = await fetch(`${server.baseUrl}/api/agents/eng-squirtle`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ avatarPokemonId: null }),
+      });
+      assert.equal(clearRes.status, 400);
+      assert.equal(((await clearRes.json()) as { code: string }).code, 'AVATAR_LOCKED');
+
+      // Idempotent PATCH passing the SAME avatarPokemonId succeeds.
+      const sameRes = await fetch(`${server.baseUrl}/api/agents/eng-squirtle`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ avatarPokemonId: 7, name: '工程 1 号 · 杰尼龟' }),
+      });
+      assert.equal(sameRes.status, 200);
+
+      // 4. Token collection & progression hydration on GET /api/agents and GET /api/agents/:id.
+      //    26.97M tokens -> 2,697 EXP -> Lv.13 (below Lv.16 -> cannot evolve yet).
+      tokenLedger.set('agy:sess-sq-1', 26_970_000);
+      const listRes1 = await fetch(`${server.baseUrl}/api/agents`);
+      assert.equal(listRes1.status, 200);
+      const list1 = (await listRes1.json()) as { agents: AgentRecord[] };
+      const sqLv13 = list1.agents.find((a) => a.id === 'eng-squirtle')!;
+      assert.equal(sqLv13.expTokens, 26_970_000);
+      assert.equal(sqLv13.exp, 2_697);
+      assert.equal(sqLv13.level, 13);
+      assert.equal(sqLv13.currentLevelExp, 2_197);
+      assert.equal(sqLv13.nextLevelExp, 2_744);
+      assert.equal(sqLv13.isMaxLevel, false);
+      assert.deepEqual(sqLv13.availableEvolutions, []);
+
+      // Attempting to evolve before Lv.16 fails with 400 EVOLUTION_NOT_AVAILABLE.
+      const earlyEvolveRes = await fetch(`${server.baseUrl}/api/agents/eng-squirtle/evolve`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      assert.equal(earlyEvolveRes.status, 400);
+      assert.equal(((await earlyEvolveRes.json()) as { code: string }).code, 'EVOLUTION_NOT_AVAILABLE');
+
+      // 5. Tokens grow to 41.00M -> Lv.16 -> Squirtle unlocks Wartortle (#8)!
+      //    Verify monotonic accumulation (re-reading same tokens never double-counts).
+      tokenLedger.set('agy:sess-sq-1', 41_000_000);
+      const getRes1 = await fetch(`${server.baseUrl}/api/agents/eng-squirtle`);
+      assert.equal(getRes1.status, 200);
+      const sqLv16 = ((await getRes1.json()) as { agent: AgentRecord }).agent;
+      assert.equal(sqLv16.expTokens, 41_000_000);
+      assert.equal(sqLv16.level, 16);
+      assert.deepEqual(sqLv16.availableEvolutions, [{ to: 8, minLevel: 16, trigger: 'level-up' }]);
+
+      // Re-reading does not double-count
+      const getRes2 = await fetch(`${server.baseUrl}/api/agents/eng-squirtle`);
+      assert.equal(((await getRes2.json()) as { agent: AgentRecord }).agent.expTokens, 41_000_000);
+
+      // 6. Equipping Everstone hides availableEvolutions and blocks POST /evolve.
+      const equipRes = await fetch(`${server.baseUrl}/api/agents/eng-squirtle`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ everstone: true }),
+      });
+      assert.equal(equipRes.status, 200);
+      const sqLocked = ((await equipRes.json()) as { agent: AgentRecord }).agent;
+      assert.equal(sqLocked.everstone, true);
+      assert.deepEqual(sqLocked.availableEvolutions, []);
+
+      const blockedEvolveRes = await fetch(`${server.baseUrl}/api/agents/eng-squirtle/evolve`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      assert.equal(blockedEvolveRes.status, 400);
+      assert.equal(((await blockedEvolveRes.json()) as { code: string }).code, 'EVOLUTION_NOT_AVAILABLE');
+
+      // 7. Removing Everstone & evolving single-branch Squirtle (omitting targetPokemonId auto-selects #8).
+      await fetch(`${server.baseUrl}/api/agents/eng-squirtle`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ everstone: false }),
+      });
+      broadcasts.length = 0;
+      onUpdatedCalls.length = 0;
+
+      const evolveRes = await fetch(`${server.baseUrl}/api/agents/eng-squirtle/evolve`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      assert.equal(evolveRes.status, 200);
+      const evolveJson = (await evolveRes.json()) as {
+        ok: boolean;
+        fromPokemonId: number;
+        toPokemonId: number;
+        agent: AgentRecord;
+      };
+      assert.equal(evolveJson.ok, true);
+      assert.equal(evolveJson.fromPokemonId, 7);
+      assert.equal(evolveJson.toPokemonId, 8);
+      assert.equal(evolveJson.agent.avatarPokemonId, 8);
+      assert.deepEqual(evolveJson.agent.availableEvolutions, []);
+      assert.ok(broadcasts.some((b) => b.type === 'agents_updated' && b.agentId === 'eng-squirtle'));
+      assert.equal(onUpdatedCalls.length, 1);
+      assert.equal(onUpdatedCalls[0].previous.avatarPokemonId, 7);
+      assert.equal(onUpdatedCalls[0].agent.avatarPokemonId, 8);
+
+      // 8. Multi-branch Eevee (#133) at Lv.20 (80M tokens):
+      //    - Omitting targetPokemonId -> 400 EVOLUTION_NOT_AVAILABLE
+      //    - Picking Lv.32 Vaporeon (#134) at Lv.20 -> 400 EVOLUTION_NOT_AVAILABLE
+      //    - Picking Lv.20 Umbreon (#197) -> 200 ok!
+      tokenLedger.set('claude:sess-eevee-1', 80_000_000);
+      const eeveeNoTarget = await fetch(`${server.baseUrl}/api/agents/eng-eevee/evolve`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      assert.equal(eeveeNoTarget.status, 400);
+      assert.equal(((await eeveeNoTarget.json()) as { code: string }).code, 'EVOLUTION_NOT_AVAILABLE');
+
+      const eeveeTooHigh = await fetch(`${server.baseUrl}/api/agents/eng-eevee/evolve`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ targetPokemonId: 134 }),
+      });
+      assert.equal(eeveeTooHigh.status, 400);
+
+      const eeveeUmbreon = await fetch(`${server.baseUrl}/api/agents/eng-eevee/evolve`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ targetPokemonId: 197 }),
+      });
+      assert.equal(eeveeUmbreon.status, 200);
+      const eeveeJson = (await eeveeUmbreon.json()) as {
+        ok: boolean;
+        fromPokemonId: number;
+        toPokemonId: number;
+        agent: AgentRecord;
+      };
+      assert.equal(eeveeJson.ok, true);
+      assert.equal(eeveeJson.fromPokemonId, 133);
+      assert.equal(eeveeJson.toPokemonId, 197);
+      assert.equal(eeveeJson.agent.avatarPokemonId, 197);
+    } finally {
+      await server.close();
       db.close();
       fs.rmSync(root, { recursive: true, force: true });
     }

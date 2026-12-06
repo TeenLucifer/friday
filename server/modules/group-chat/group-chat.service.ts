@@ -8,6 +8,8 @@ import type { WebSocket } from 'ws';
 
 import {
   groupChatDb,
+  userDb,
+  userPreferencesDb,
   workbenchAgentsDb,
   type GroupChatRepository,
   type WorkbenchAgentsRepository,
@@ -93,6 +95,24 @@ export function isCoordinatorAgentId(
 
 /** Default display name for the pinned coordinator. */
 export const OWNER_DISPLAY_NAME = '星期五';
+
+/** Default display name for the human operator when no custom `userDisplayName` preference is set. */
+export const DEFAULT_USER_DISPLAY_NAME = '我';
+
+function readUserDisplayNameFromPreferences(): string {
+  try {
+    const firstUser = userDb.getFirstUser();
+    if (!firstUser) return DEFAULT_USER_DISPLAY_NAME;
+    const prefs = userPreferencesDb.getPreferences(firstUser.id);
+    const raw = prefs?.userDisplayName;
+    if (typeof raw === 'string' && raw.trim()) {
+      return raw.trim();
+    }
+  } catch {
+    // Isolated unit tests may not initialize the main SQLite users/user_preferences tables.
+  }
+  return DEFAULT_USER_DISPLAY_NAME;
+}
 
 const USER_MENTION_TOKENS = new Set(['user', '用户', '老板', 'boss', 'owner-user', 'human']);
 const OWNER_MENTION_TOKENS = new Set(['星期五', '_friday', 'friday', 'all', '全体', '所有人']);
@@ -279,13 +299,19 @@ export type GroupChatServiceDependencies = {
   remoteAvatarCacheTtlMs?: number;
   getNodeId?: () => string;
   getNodeName?: () => string;
+  getUserDisplayName?: () => string | null | undefined;
   resolveRemoteNodeName?: (nodeId: string) => string | null;
   listTaskPtySnapshots?: typeof listManagedPtySnapshotsForTask;
   listAllPtySnapshots?: typeof listAllManagedPtySnapshots;
   queryRemoteMembers?: RemoteMembersQuerier;
 };
 
-/** Builds the canonical channel ID for a project-scoped group chat (`project:<nodeId>:<taskId>`). */
+/** Generates a globally unique, immutable project group channel ID (`project:<uuid>`). */
+export function createGlobalProjectChannelId(): string {
+  return `project:${crypto.randomUUID()}`;
+}
+
+/** Builds a legacy three-segment project group channel ID (`project:<nodeId>:<taskId>`). */
 export function buildProjectChannelId(nodeId: string, taskId: string): string {
   const normalizedNode = nodeId.trim() || LOCAL_NODE_ID;
   const normalizedTask = taskId.trim();
@@ -298,12 +324,12 @@ export function buildProjectChannelId(nodeId: string, taskId: string): string {
   return `project:${normalizedNode}:${normalizedTask}`;
 }
 
-/** Returns true when a channel ID belongs to a project-scoped group chat (`project:<nodeId>:<taskId>`). */
+/** Returns true when a channel ID belongs to a project-scoped group chat (`project:<uuid>` or legacy `project:<nodeId>:<taskId>`). */
 export function isProjectGroupChannelId(channelId: string | null | undefined): boolean {
   return typeof channelId === 'string' && channelId.trim().startsWith('project:');
 }
 
-/** Parses a project-scoped group channel ID (`project:<nodeId>:<taskId>`) into its owning node and task IDs. */
+/** Parses a legacy three-segment project group channel ID (`project:<nodeId>:<taskId>`). Returns `null` for global `project:<uuid>` IDs. */
 export function parseProjectChannelId(
   channelId: string | null | undefined,
 ): { nodeId: string; taskId: string } | null {
@@ -317,6 +343,33 @@ export function parseProjectChannelId(
   const taskId = rest.slice(sepIndex + 1).trim();
   if (!nodeId || !taskId) return null;
   return { nodeId, taskId };
+}
+
+/**
+ * Resolves a project group channel's owning `(projectNodeId, projectId)` metadata.
+ * Prefers explicit `channel.projectNodeId` / `channel.projectId` (for immutable `project:<uuid>` channels)
+ * and falls back to parsing legacy three-segment `project:<nodeId>:<taskId>` IDs.
+ */
+export function resolveProjectChannelRef(
+  channel: Pick<GroupChannelRecord, 'id' | 'projectNodeId' | 'projectId'> | null | undefined,
+): { projectNodeId: string; projectId: string } | null {
+  if (!channel) return null;
+  const explicitProjectId = channel.projectId?.trim() || '';
+  const explicitNodeId = channel.projectNodeId?.trim() || '';
+  if (explicitProjectId) {
+    return {
+      projectNodeId: explicitNodeId || LOCAL_NODE_ID,
+      projectId: explicitProjectId,
+    };
+  }
+  const legacy = parseProjectChannelId(channel.id);
+  if (legacy) {
+    return {
+      projectNodeId: legacy.nodeId,
+      projectId: legacy.taskId,
+    };
+  }
+  return null;
 }
 
 /** Builds the canonical participant key for a task (`task:<nodeId>:<taskId>`). */
@@ -624,10 +677,25 @@ function mergeMentions(explicit: string[] | undefined, ...texts: Array<string | 
   return merged;
 }
 
-/** Returns true when a message explicitly mentions the human operator (`@user` / `@用户`). */
-export function messageMentionsUser(message: Pick<GroupMessageRecord, 'mentions' | 'content' | 'conclusion'>): boolean {
+/** Returns true when a message explicitly mentions the human operator (`@user`, `@用户`, or custom display name). */
+export function messageMentionsUser(
+  message: Pick<GroupMessageRecord, 'mentions' | 'content' | 'conclusion'>,
+  extraUserAliases?: ReadonlyArray<string | null | undefined>,
+): boolean {
+  const extraTokens = new Set<string>();
+  if (extraUserAliases) {
+    for (const alias of extraUserAliases) {
+      const normalized = normalizeMentionToken(alias ?? '');
+      if (normalized) extraTokens.add(normalized);
+    }
+  }
+  const matchesUserToken = (raw: string): boolean => {
+    const normalized = normalizeMentionToken(raw);
+    if (!normalized) return false;
+    return USER_MENTION_TOKENS.has(normalized) || extraTokens.has(normalized);
+  };
   for (const mention of message.mentions) {
-    if (USER_MENTION_TOKENS.has(normalizeMentionToken(mention))) {
+    if (matchesUserToken(mention)) {
       return true;
     }
   }
@@ -635,7 +703,7 @@ export function messageMentionsUser(message: Pick<GroupMessageRecord, 'mentions'
     ...extractInlineMentions(message.content),
     ...extractInlineMentions(message.conclusion),
   ]) {
-    if (USER_MENTION_TOKENS.has(normalizeMentionToken(inline))) {
+    if (matchesUserToken(inline)) {
       return true;
     }
   }
@@ -693,12 +761,16 @@ export function messageMentionsOwner(message: Pick<GroupMessageRecord, 'mentions
  */
 export function evaluateUserNotificationReason(
   message: GroupMessageRecord,
+  options?: { userDisplayName?: string | null },
 ): GroupNotificationEvent['reason'] | null {
   if (message.senderType === 'user') {
     return null;
   }
 
-  const mentionsHuman = messageMentionsUser(message);
+  const mentionsHuman = messageMentionsUser(
+    message,
+    options?.userDisplayName ? [options.userDisplayName] : undefined,
+  );
 
   if (message.senderType === 'owner') {
     if (mentionsHuman) return 'owner_mention';
@@ -872,6 +944,13 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
   const remoteAvatarCacheTtlMs = dependencies.remoteAvatarCacheTtlMs ?? DEFAULT_REMOTE_AVATAR_CACHE_TTL_MS;
   const getNodeId = dependencies.getNodeId ?? (() => LOCAL_NODE_ID);
   const getNodeName = dependencies.getNodeName ?? getLocalMachineName;
+  const resolveUserDisplayName = (): string => {
+    if (dependencies.getUserDisplayName) {
+      const custom = dependencies.getUserDisplayName();
+      return typeof custom === 'string' && custom.trim() ? custom.trim() : DEFAULT_USER_DISPLAY_NAME;
+    }
+    return readUserDisplayNameFromPreferences();
+  };
   const resolveRemoteNodeName = dependencies.resolveRemoteNodeName;
   const listTaskPtySnapshots = dependencies.listTaskPtySnapshots ?? listManagedPtySnapshotsForTask;
   const listAllPtySnapshots = dependencies.listAllPtySnapshots ?? listAllManagedPtySnapshots;
@@ -911,11 +990,13 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
   };
 
   const isActiveLocalProjectChannel = async (channelId: string): Promise<boolean> => {
-    const parsed = parseProjectChannelId(channelId);
-    if (!parsed || parsed.nodeId !== LOCAL_NODE_ID) return false;
+    if (!isProjectGroupChannelId(channelId)) return false;
+    const channel = repository.getChannelById(channelId);
+    const ref = resolveProjectChannelRef(channel ?? { id: channelId });
+    if (!ref || ref.projectNodeId !== LOCAL_NODE_ID) return false;
     if (!tasksService) return true;
     try {
-      const task = await tasksService.readTask(parsed.taskId);
+      const task = await tasksService.readTask(ref.projectId);
       if (!task) return false;
       return ACTIVE_PROJECT_TASK_STATUSES.has(task.status);
     } catch {
@@ -928,8 +1009,8 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
     const results: GroupChannelRecord[] = [];
     for (const channel of allChannels) {
       if (!isProjectGroupChannelId(channel.id)) continue;
-      const parsed = parseProjectChannelId(channel.id);
-      if (!parsed || parsed.nodeId !== LOCAL_NODE_ID) continue;
+      const ref = resolveProjectChannelRef(channel);
+      if (!ref || ref.projectNodeId !== LOCAL_NODE_ID) continue;
       if (await isActiveLocalProjectChannel(channel.id)) {
         results.push(channel);
       }
@@ -991,8 +1072,51 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
     return false;
   };
 
+  /**
+   * Focuses any already-open `/ws/group` browser clients on the requested channel/message
+   * (used by desktop notification clicks via `POST /api/group/focus-client` to reuse existing tabs).
+   */
+  const focusConnectedClients = (options?: {
+    channelId?: string | null;
+    messageId?: number | null;
+  }): { focusedExisting: boolean; clientCount: number } => {
+    const channelId = options?.channelId?.trim() || undefined;
+    const messageId =
+      typeof options?.messageId === 'number' && Number.isFinite(options.messageId)
+        ? Math.floor(options.messageId)
+        : undefined;
+
+    const payload: Record<string, unknown> = {
+      type: 'focus_channel',
+      ...(channelId ? { channelId } : {}),
+      ...(messageId !== undefined ? { messageId } : {}),
+    };
+    const serialized = JSON.stringify(payload);
+
+    let deliveredCount = 0;
+    for (const client of [...wsClients.keys()]) {
+      if (client.readyState === WS_OPEN_STATE) {
+        try {
+          client.send(serialized);
+          deliveredCount += 1;
+        } catch {
+          wsClients.delete(client);
+        }
+      } else {
+        wsClients.delete(client);
+      }
+    }
+
+    return {
+      focusedExisting: deliveredCount > 0,
+      clientCount: deliveredCount,
+    };
+  };
+
   const dispatchNotificationIfNeeded = (message: GroupMessageRecord): GroupNotificationEvent | null => {
-    const reason = evaluateUserNotificationReason(message);
+    const reason = evaluateUserNotificationReason(message, {
+      userDisplayName: resolveUserDisplayName(),
+    });
     if (!reason) return null;
 
     const browserVisible = hasVisibleBrowserClient();
@@ -1277,8 +1401,16 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
     lookup: AgentAvatarLookup,
   ): GroupChannelSummary => {
     let changed = false;
+    const userDisplayName = resolveUserDisplayName();
     const participants = channel.participants.map((participant) => {
-      if (participant.kind === 'user') return participant;
+      if (participant.kind === 'user') {
+        if (participant.label === userDisplayName) return participant;
+        changed = true;
+        return {
+          ...participant,
+          label: userDisplayName,
+        };
+      }
       const meta = resolveAgentMeta(
         {
           nodeId: participant.nodeId,
@@ -1329,17 +1461,34 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
         ...(nextSessionLabel !== undefined ? { sessionLabel: nextSessionLabel } : {}),
       };
     });
-    return changed ? { ...channel, participants } : channel;
+    const nextLastSenderName =
+      channel.lastSenderName === DEFAULT_USER_DISPLAY_NAME && userDisplayName !== DEFAULT_USER_DISPLAY_NAME
+        ? userDisplayName
+        : channel.lastSenderName;
+    if (nextLastSenderName !== channel.lastSenderName) {
+      changed = true;
+    }
+    return changed ? { ...channel, participants, lastSenderName: nextLastSenderName } : channel;
   };
 
   const hydrateMessageAvatar = (
     message: GroupMessageRecord,
     lookup: AgentAvatarLookup,
   ): GroupMessageRecord => {
+    if (message.senderType === 'user') {
+      const userDisplayName = resolveUserDisplayName();
+      if (userDisplayName && message.senderName !== userDisplayName) {
+        return {
+          ...message,
+          senderName: userDisplayName,
+        };
+      }
+      return message;
+    }
     if (message.senderType !== 'member' && message.senderType !== 'owner') {
       return message;
     }
-    const resolved = resolveAgentAvatarPokemonId(
+    const meta = resolveAgentMeta(
       {
         nodeId: message.nodeId,
         sessionId: message.sessionId,
@@ -1347,13 +1496,21 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
       },
       lookup,
     );
-    const validId = normalizeValidPokemonId(resolved);
-    if (validId === null) {
+    if (!meta) {
+      return message;
+    }
+    const validId = normalizeValidPokemonId(meta.avatarPokemonId);
+    const nextSenderName =
+      message.senderType === 'member' && meta.name?.trim()
+        ? meta.name.trim()
+        : message.senderName;
+    if (validId === null && nextSenderName === message.senderName) {
       return message;
     }
     return {
       ...message,
-      avatarPokemonId: validId,
+      ...(nextSenderName !== message.senderName ? { senderName: nextSenderName } : {}),
+      ...(validId !== null ? { avatarPokemonId: validId } : {}),
     } as GroupMessageRecord;
   };
 
@@ -1536,7 +1693,7 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
           key: USER_PARTICIPANT_KEY,
           kind: 'user',
           nodeId: LOCAL_NODE_ID,
-          label: '我',
+          label: resolveUserDisplayName(),
         });
       } else if (parsed.taskId) {
         const isLocal = parsed.nodeId === LOCAL_NODE_ID || parsed.nodeId === assignedNodeIdOnHub;
@@ -1607,7 +1764,7 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
       key: USER_PARTICIPANT_KEY,
       kind: 'user',
       nodeId: LOCAL_NODE_ID,
-      label: '我',
+      label: resolveUserDisplayName(),
     };
 
     const channelId = buildDmChannelId(initiator.key, targetParticipant.key);
@@ -1619,7 +1776,10 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
       participants,
     });
 
-    const summary = repository.getChannelSummary(upserted.channel.id, USER_READER_ID)!;
+    const summary = hydrateChannelParticipantAvatars(
+      repository.getChannelSummary(upserted.channel.id, USER_READER_ID)!,
+      buildAgentAvatarLookup(),
+    );
     if (upserted.created) {
       broadcastWsFrame({
         type: 'group_chat.channel',
@@ -1636,9 +1796,15 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
   ): { channel: GroupChannelSummary; created: boolean } => {
     const projectNodeId = input.projectNodeId?.trim() || getNodeId();
     const projectId = input.projectId.trim();
-    const channelId = buildProjectChannelId(projectNodeId, projectId);
+    if (!projectId) {
+      throw new AppError('Project taskId is required to build a project group channel', {
+        code: 'INVALID_PROJECT_CHANNEL',
+        statusCode: 400,
+      });
+    }
+    const previous = repository.findProjectChannel(projectNodeId, projectId);
+    const channelId = previous?.id ?? createGlobalProjectChannelId();
     const title = `${input.projectTitle.trim() || projectId} · 项目群`;
-    const previous = repository.getChannelById(channelId);
     const prevKeys = new Set(
       (previous?.participants ?? []).map(
         (p) => `${p.key}:${p.memberRole ?? ''}:${p.avatarPokemonId ?? ''}:${p.label ?? ''}:${p.sessionId ?? ''}`,
@@ -1651,7 +1817,7 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
         key: USER_PARTICIPANT_KEY,
         kind: 'user',
         nodeId: LOCAL_NODE_ID,
-        label: '我',
+        label: resolveUserDisplayName(),
       },
     ];
 
@@ -1728,6 +1894,8 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
       kind: 'group',
       title,
       ...(normalizedAvatar !== undefined ? { avatar: normalizedAvatar } : {}),
+      projectNodeId,
+      projectId,
       participants,
     });
     let summary = hydrateChannelParticipantAvatars(
@@ -1793,8 +1961,7 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
   ): { channel: GroupChannelSummary | null; created: boolean } => {
     const projectNodeId = input.projectNodeId?.trim() || getNodeId();
     const projectId = input.projectId.trim();
-    const channelId = buildProjectChannelId(projectNodeId, projectId);
-    if (input.onlyIfExists && !repository.getChannelById(channelId)) {
+    if (input.onlyIfExists && !repository.findProjectChannel(projectNodeId, projectId)) {
       return { channel: null, created: false };
     }
     return ensureProjectGroupChannel(input);
@@ -1804,47 +1971,54 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
     channelId: string,
     rawAvatar: unknown,
   ): Promise<{ channel: GroupChannelSummary }> => {
-    const parsed = parseProjectChannelId(channelId);
-    if (!parsed) {
-      throw new AppError('Custom avatar is only supported on project group channels (project:<nodeId>:<taskId>)', {
+    if (!isProjectGroupChannelId(channelId)) {
+      throw new AppError('Custom avatar is only supported on project group channels (project:<uuid>)', {
         code: 'INVALID_CHANNEL_TYPE',
         statusCode: 400,
       });
     }
     const avatar = normalizeProjectAvatar(rawAvatar) ?? null;
-    const existing = repository.getChannelById(channelId);
+    let existing = repository.getChannelById(channelId);
+    if (!existing) {
+      const legacyRef = parseProjectChannelId(channelId);
+      if (legacyRef) {
+        existing = repository.findProjectChannel(legacyRef.nodeId, legacyRef.taskId);
+      }
+    }
     if (!existing) {
       throw new AppError(`Channel "${channelId}" not found`, {
         code: 'CHANNEL_NOT_FOUND',
         statusCode: 404,
       });
     }
+    const resolvedChannelId = existing.id;
+    const projectRef = resolveProjectChannelRef(existing);
 
-    repository.updateChannelAvatar(channelId, avatar);
+    repository.updateChannelAvatar(resolvedChannelId, avatar);
 
-    if (parsed.nodeId === getNodeId() && tasksService?.updateTask) {
+    if (projectRef && projectRef.projectNodeId === getNodeId() && tasksService?.updateTask) {
       try {
-        const existingTask = await tasksService.readTask(parsed.taskId);
+        const existingTask = await tasksService.readTask(projectRef.projectId);
         if (existingTask && (existingTask.avatar ?? null) !== avatar) {
-          await tasksService.updateTask(parsed.taskId, { avatar });
+          await tasksService.updateTask(projectRef.projectId, { avatar });
         }
       } catch (error) {
         console.warn(
-          `[WARN] Failed to mirror project channel avatar to task "${parsed.taskId}":`,
+          `[WARN] Failed to mirror project channel avatar to task "${projectRef.projectId}":`,
           error instanceof Error ? error.message : String(error),
         );
       }
     }
 
     const lookup = buildAgentAvatarLookup();
-    const rawSummary = repository.getChannelSummary(channelId, USER_READER_ID)!;
+    const rawSummary = repository.getChannelSummary(resolvedChannelId, USER_READER_ID)!;
     const summary = hydrateChannelParticipantAvatars(rawSummary, lookup);
     broadcastWsFrame({
       type: 'group_chat.channel',
       channel: summary,
       totalUnreadCount: getUserUnreadCount(),
     });
-    const latestUpdated = repository.getChannelById(channelId);
+    const latestUpdated = repository.getChannelById(resolvedChannelId);
     if (latestUpdated) {
       emitChannelUpserted(latestUpdated, { origin: 'local' });
     }
@@ -2204,19 +2378,67 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
     };
   };
 
+  const resolveLegacyUpstreamLocalMergeTarget = (
+    taskId: string,
+    sourceNodeId: string,
+    rawChannel?: GroupChannelRecord,
+  ): GroupChannelRecord | null => {
+    const existingLocal = repository.findProjectChannel(LOCAL_NODE_ID, taskId);
+    if (!existingLocal) return null;
+    if (repository.findProjectChannel(sourceNodeId, taskId)) return null;
+
+    const hubChannelHasSourceNodeMember = existingLocal.participants.some(
+      (p) => p.kind !== 'user' && p.nodeId === sourceNodeId,
+    );
+    if (hubChannelHasSourceNodeMember) return existingLocal;
+
+    if (rawChannel) {
+      const hasHubEchoFingerprint = rawChannel.participants.some(
+        (p) => p.kind !== 'user' && (p.nodeId === sourceNodeId || p.nodeId === 'hub'),
+      );
+      if (hasHubEchoFingerprint) return existingLocal;
+    }
+
+    return null;
+  };
+
   const normalizeUpstreamProjectChannel = (
     rawChannel: GroupChannelRecord,
     sourceNodeId: string,
     sourceNodeName: string,
   ): GroupChannelRecord => {
-    const parsed = parseProjectChannelId(rawChannel.id);
-    if (!parsed) return rawChannel;
+    const legacyParsed = parseProjectChannelId(rawChannel.id);
+    const ref = resolveProjectChannelRef(rawChannel);
+    if (!legacyParsed && !ref) return rawChannel;
 
-    const canonicalId = parsed.nodeId === LOCAL_NODE_ID
-      ? buildProjectChannelId(sourceNodeId, parsed.taskId)
-      : parsed.nodeId === 'hub'
-        ? buildProjectChannelId(LOCAL_NODE_ID, parsed.taskId)
-        : rawChannel.id;
+    let canonicalId = rawChannel.id;
+    let nextProjectNodeId: string | null | undefined = ref?.projectNodeId ?? rawChannel.projectNodeId;
+    const nextProjectId: string | null | undefined = ref?.projectId ?? rawChannel.projectId;
+
+    if (legacyParsed) {
+      // Legacy three-segment `project:<nodeId>:<taskId>` compatibility path.
+      if (legacyParsed.nodeId === LOCAL_NODE_ID) {
+        const mergedLocal = resolveLegacyUpstreamLocalMergeTarget(legacyParsed.taskId, sourceNodeId, rawChannel);
+        if (mergedLocal) {
+          canonicalId = mergedLocal.id;
+          nextProjectNodeId = LOCAL_NODE_ID;
+        } else {
+          canonicalId = buildProjectChannelId(sourceNodeId, legacyParsed.taskId);
+          nextProjectNodeId = sourceNodeId;
+        }
+      } else if (legacyParsed.nodeId === 'hub') {
+        const existingLocal = repository.findProjectChannel(LOCAL_NODE_ID, legacyParsed.taskId);
+        canonicalId = existingLocal?.id ?? buildProjectChannelId(LOCAL_NODE_ID, legacyParsed.taskId);
+        nextProjectNodeId = LOCAL_NODE_ID;
+      }
+    } else if (ref) {
+      // Global immutable `project:<uuid>`: NEVER rewrite `channel.id`; normalize `projectNodeId` metadata only.
+      if (ref.projectNodeId === LOCAL_NODE_ID) {
+        nextProjectNodeId = sourceNodeId;
+      } else if (ref.projectNodeId === 'hub') {
+        nextProjectNodeId = LOCAL_NODE_ID;
+      }
+    }
 
     const rewrittenParticipants = rawChannel.participants.map((p) => {
       if (p.kind === 'user') return p;
@@ -2232,6 +2454,8 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
     return {
       ...rawChannel,
       id: canonicalId,
+      ...(nextProjectNodeId !== undefined ? { projectNodeId: nextProjectNodeId } : {}),
+      ...(nextProjectId !== undefined ? { projectId: nextProjectId } : {}),
       participants: rewrittenParticipants,
     };
   };
@@ -2239,15 +2463,56 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
   const normalizeDownstreamProjectChannel = (
     rawChannel: GroupChannelRecord,
     selfAssignedNodeId: string,
-  ): { channel: GroupChannelRecord; matchedLocalOwnedProject: boolean } => {
-    const parsed = parseProjectChannelId(rawChannel.id);
-    if (!parsed || !selfAssignedNodeId || parsed.nodeId !== selfAssignedNodeId) {
-      return { channel: rawChannel, matchedLocalOwnedProject: false };
+  ): {
+    channel: GroupChannelRecord;
+    matchedLocalOwnedProject: boolean;
+    normalizedParticipantsToLocal: boolean;
+  } => {
+    const legacyParsed = parseProjectChannelId(rawChannel.id);
+    const ref = resolveProjectChannelRef(rawChannel);
+    if (!legacyParsed && !ref) {
+      return {
+        channel: rawChannel,
+        matchedLocalOwnedProject: false,
+        normalizedParticipantsToLocal: false,
+      };
     }
-    const localId = buildProjectChannelId(LOCAL_NODE_ID, parsed.taskId);
+
+    const effectiveNodeId = ref?.projectNodeId ?? legacyParsed?.nodeId ?? '';
+    const isSelfOwnedOnHub = Boolean(selfAssignedNodeId && effectiveNodeId === selfAssignedNodeId);
+    const isHubOwnedProject = effectiveNodeId === LOCAL_NODE_ID;
+    const hasSelfParticipant = Boolean(
+      selfAssignedNodeId && rawChannel.participants.some((p) => p.kind !== 'user' && p.nodeId === selfAssignedNodeId),
+    );
+    if (!isSelfOwnedOnHub && !isHubOwnedProject && !hasSelfParticipant) {
+      return {
+        channel: rawChannel,
+        matchedLocalOwnedProject: false,
+        normalizedParticipantsToLocal: false,
+      };
+    }
+
+    // Global immutable `project:<uuid>`: NEVER rewrite `channel.id`; only legacy three-segment IDs are remapped.
+    let nextChannelId = rawChannel.id;
+    if (legacyParsed) {
+      if (isSelfOwnedOnHub) {
+        const existingLocal = repository.findProjectChannel(LOCAL_NODE_ID, legacyParsed.taskId);
+        nextChannelId = existingLocal?.id ?? buildProjectChannelId(LOCAL_NODE_ID, legacyParsed.taskId);
+      } else if (isHubOwnedProject) {
+        nextChannelId = buildProjectChannelId('hub', legacyParsed.taskId);
+      }
+    }
+
+    const nextProjectNodeId = isSelfOwnedOnHub
+      ? LOCAL_NODE_ID
+      : isHubOwnedProject
+        ? 'hub'
+        : (ref?.projectNodeId ?? rawChannel.projectNodeId ?? null);
+    const nextProjectId = ref?.projectId ?? rawChannel.projectId ?? null;
+
     const rewrittenParticipants = rawChannel.participants.map((p) => {
       if (p.kind === 'user') return p;
-      if (p.nodeId === selfAssignedNodeId) {
+      if (selfAssignedNodeId && p.nodeId === selfAssignedNodeId) {
         return rewriteParticipantForNode(p, LOCAL_NODE_ID, getNodeName());
       }
       if (p.nodeId === LOCAL_NODE_ID) {
@@ -2255,13 +2520,17 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
       }
       return p;
     });
+
     return {
       channel: {
         ...rawChannel,
-        id: localId,
+        id: nextChannelId,
+        ...(nextProjectNodeId !== null ? { projectNodeId: nextProjectNodeId } : {}),
+        ...(nextProjectId !== null ? { projectId: nextProjectId } : {}),
         participants: rewrittenParticipants,
       },
-      matchedLocalOwnedProject: true,
+      matchedLocalOwnedProject: isSelfOwnedOnHub,
+      normalizedParticipantsToLocal: true,
     };
   };
 
@@ -2314,6 +2583,17 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
     }
 
     const previous = repository.getChannelById(normalizedChannel.id);
+    const normalizedRefForHubGuard = isUpstream && isProject
+      ? resolveProjectChannelRef(normalizedChannel)
+      : null;
+    if (previous && normalizedRefForHubGuard?.projectNodeId === LOCAL_NODE_ID) {
+      const avatarLookup = buildAgentAvatarLookup();
+      const summary = hydrateChannelParticipantAvatars(
+        repository.getChannelSummary(previous.id, USER_READER_ID)!,
+        avatarLookup,
+      );
+      return { channel: summary, created: false };
+    }
     const prevKeySig = (previous?.participants ?? [])
       .map((p) => `${p.key}:${p.memberRole ?? ''}:${p.avatarPokemonId ?? ''}:${p.label ?? ''}:${p.sessionId ?? ''}`)
       .join('|');
@@ -2322,6 +2602,8 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
       kind: normalizedChannel.kind,
       title: normalizedChannel.title,
       ...(normalizedChannel.avatar !== undefined ? { avatar: normalizedChannel.avatar } : {}),
+      ...(normalizedChannel.projectNodeId !== undefined ? { projectNodeId: normalizedChannel.projectNodeId } : {}),
+      ...(normalizedChannel.projectId !== undefined ? { projectId: normalizedChannel.projectId } : {}),
       participants: normalizedChannel.participants,
       createdAt: normalizedChannel.createdAt,
       updatedAt: normalizedChannel.updatedAt,
@@ -2380,22 +2662,39 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
           recordChannelParticipantAvatarsIntoCache(resolvedNodeId, normalizedChannel.participants);
         }
         channelId = normalizedChannel.id;
-        const upserted = repository.upsertChannel({
-          id: normalizedChannel.id,
-          kind: normalizedChannel.kind,
-          title: normalizedChannel.title,
-          ...(normalizedChannel.avatar !== undefined ? { avatar: normalizedChannel.avatar } : {}),
-          participants: normalizedChannel.participants,
-          createdAt: normalizedChannel.createdAt,
-          updatedAt: normalizedChannel.updatedAt,
-        });
-        storedChannel = upserted.channel;
+        const normalizedRef = isProjectGroupChannelId(normalizedChannel.id)
+          ? resolveProjectChannelRef(normalizedChannel)
+          : null;
+        const existingHubLocalProject = normalizedRef?.projectNodeId === LOCAL_NODE_ID
+          ? repository.getChannelById(normalizedChannel.id)
+          : null;
+        if (existingHubLocalProject) {
+          storedChannel = existingHubLocalProject;
+        } else {
+          const upserted = repository.upsertChannel({
+            id: normalizedChannel.id,
+            kind: normalizedChannel.kind,
+            title: normalizedChannel.title,
+            ...(normalizedChannel.avatar !== undefined ? { avatar: normalizedChannel.avatar } : {}),
+            ...(normalizedChannel.projectNodeId !== undefined ? { projectNodeId: normalizedChannel.projectNodeId } : {}),
+            ...(normalizedChannel.projectId !== undefined ? { projectId: normalizedChannel.projectId } : {}),
+            participants: normalizedChannel.participants,
+            createdAt: normalizedChannel.createdAt,
+            updatedAt: normalizedChannel.updatedAt,
+          });
+          storedChannel = upserted.channel;
+        }
       } else if (isProjectGroupChannelId(input.channel.id)) {
-        const { channel: normalizedChannel, matchedLocalOwnedProject } =
-          normalizeDownstreamProjectChannel(input.channel, selfAssignedNodeId);
+        const {
+          channel: normalizedChannel,
+          matchedLocalOwnedProject,
+          normalizedParticipantsToLocal,
+        } = normalizeDownstreamProjectChannel(input.channel, selfAssignedNodeId);
         channelId = normalizedChannel.id;
-        if (matchedLocalOwnedProject) {
+        if (normalizedParticipantsToLocal) {
           effectiveTargetNodeId = LOCAL_NODE_ID;
+        }
+        if (matchedLocalOwnedProject) {
           // Preserve this Node's fresher local participants if the project group already exists locally.
           const existingLocal = repository.getChannelById(normalizedChannel.id);
           if (existingLocal) {
@@ -2406,6 +2705,8 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
               kind: normalizedChannel.kind,
               title: normalizedChannel.title,
               ...(normalizedChannel.avatar !== undefined ? { avatar: normalizedChannel.avatar } : {}),
+              ...(normalizedChannel.projectNodeId !== undefined ? { projectNodeId: normalizedChannel.projectNodeId } : {}),
+              ...(normalizedChannel.projectId !== undefined ? { projectId: normalizedChannel.projectId } : {}),
               participants: normalizedChannel.participants,
               createdAt: normalizedChannel.createdAt,
               updatedAt: normalizedChannel.updatedAt,
@@ -2418,6 +2719,8 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
             kind: normalizedChannel.kind,
             title: normalizedChannel.title,
             ...(normalizedChannel.avatar !== undefined ? { avatar: normalizedChannel.avatar } : {}),
+            ...(normalizedChannel.projectNodeId !== undefined ? { projectNodeId: normalizedChannel.projectNodeId } : {}),
+            ...(normalizedChannel.projectId !== undefined ? { projectId: normalizedChannel.projectId } : {}),
             participants: normalizedChannel.participants,
             createdAt: normalizedChannel.createdAt,
             updatedAt: normalizedChannel.updatedAt,
@@ -2440,14 +2743,30 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
       const parsedProj = parseProjectChannelId(channelId);
       if (parsedProj) {
         if (isUpstream && parsedProj.nodeId === LOCAL_NODE_ID) {
-          channelId = buildProjectChannelId(resolvedNodeId, parsedProj.taskId);
+          const mergedLocal = resolveLegacyUpstreamLocalMergeTarget(parsedProj.taskId, resolvedNodeId);
+          channelId = mergedLocal?.id ?? buildProjectChannelId(resolvedNodeId, parsedProj.taskId);
         } else if (isUpstream && parsedProj.nodeId === 'hub') {
-          channelId = buildProjectChannelId(LOCAL_NODE_ID, parsedProj.taskId);
+          const existingLocal = repository.findProjectChannel(LOCAL_NODE_ID, parsedProj.taskId);
+          channelId = existingLocal?.id ?? buildProjectChannelId(LOCAL_NODE_ID, parsedProj.taskId);
         } else if (!isUpstream && selfAssignedNodeId && parsedProj.nodeId === selfAssignedNodeId) {
-          channelId = buildProjectChannelId(LOCAL_NODE_ID, parsedProj.taskId);
+          const existingLocal = repository.findProjectChannel(LOCAL_NODE_ID, parsedProj.taskId);
+          channelId = existingLocal?.id ?? buildProjectChannelId(LOCAL_NODE_ID, parsedProj.taskId);
+          effectiveTargetNodeId = LOCAL_NODE_ID;
+        } else if (!isUpstream && parsedProj.nodeId === LOCAL_NODE_ID) {
+          channelId = buildProjectChannelId('hub', parsedProj.taskId);
           effectiveTargetNodeId = LOCAL_NODE_ID;
         }
         storedChannel = repository.getChannelById(channelId) ?? undefined;
+      } else {
+        // Global immutable `project:<uuid>`: never rewrite `channelId`.
+        storedChannel = repository.getChannelById(channelId) ?? undefined;
+        if (
+          !isUpstream
+          && storedChannel
+          && storedChannel.participants.some((p) => p.kind !== 'user' && p.nodeId === LOCAL_NODE_ID)
+        ) {
+          effectiveTargetNodeId = LOCAL_NODE_ID;
+        }
       }
     } else if (channelId !== MAIN_GROUP_CHANNEL_ID && channelId.startsWith('dm:')) {
       const existing = repository.getChannelById(channelId);
@@ -2468,7 +2787,7 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
             nodeId: p.nodeId,
             ...(p.taskId ? { taskId: p.taskId } : {}),
             ...(p.sessionId ? { sessionId: p.sessionId } : {}),
-            label: p.kind === 'user' ? '我' : p.kind === 'owner' ? OWNER_DISPLAY_NAME : (p.taskId || key),
+            label: p.kind === 'user' ? resolveUserDisplayName() : p.kind === 'owner' ? OWNER_DISPLAY_NAME : (p.taskId || key),
           });
         }
         const upserted = repository.upsertChannel({
@@ -2547,7 +2866,7 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
     const defaultName = senderType === 'owner'
       ? formatOwnerSessionDisplayName(ownerSessionLabel)
       : senderType === 'user'
-        ? '我'
+        ? resolveUserDisplayName()
         : senderType === 'system'
           ? '系统播报'
           : (taskTitle || taskId || 'Agent');
@@ -2568,7 +2887,16 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
 
     if (hasExplicitDmChannelId) {
       resolvedChannelId = requestedChannelId;
-      const existing = repository.getChannelById(resolvedChannelId);
+      let existing = repository.getChannelById(resolvedChannelId);
+      if (!existing && isProjectGroupChannelId(resolvedChannelId)) {
+        const legacyRef = parseProjectChannelId(resolvedChannelId);
+        if (legacyRef) {
+          existing = repository.findProjectChannel(legacyRef.nodeId, legacyRef.taskId);
+          if (existing) {
+            resolvedChannelId = existing.id;
+          }
+        }
+      }
       if (existing) {
         resolvedChannel = existing;
       } else if (resolvedChannelId.startsWith('dm:')) {
@@ -2780,8 +3108,24 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
     });
   };
 
+  const resolveReadableChannelId = (rawChannelId: string): string => {
+    const trimmed = rawChannelId.trim() || MAIN_GROUP_CHANNEL_ID;
+    if (trimmed === MAIN_GROUP_CHANNEL_ID || !isProjectGroupChannelId(trimmed)) {
+      return trimmed;
+    }
+    if (repository.getChannelById(trimmed)) {
+      return trimmed;
+    }
+    const legacyRef = parseProjectChannelId(trimmed);
+    if (legacyRef) {
+      const matched = repository.findProjectChannel(legacyRef.nodeId, legacyRef.taskId);
+      if (matched) return matched.id;
+    }
+    return trimmed;
+  };
+
   const readMessages = (input: ReadGroupMessagesInput = {}): ReadGroupMessagesResult => {
-    const channelId = input.channelId?.trim() || MAIN_GROUP_CHANNEL_ID;
+    const channelId = resolveReadableChannelId(input.channelId?.trim() || MAIN_GROUP_CHANNEL_ID);
     const readerId = input.readerId?.trim() || USER_READER_ID;
     const cursor = repository.getCursor(readerId, channelId);
     const { messages: rawMessages, hasMore } = repository.listMessages({
@@ -2815,7 +3159,7 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
   };
 
   const markRead = (options: { channelId?: string; readerId?: string; lastMessageId?: number } = {}) => {
-    const channelId = options.channelId?.trim() || MAIN_GROUP_CHANNEL_ID;
+    const channelId = resolveReadableChannelId(options.channelId?.trim() || MAIN_GROUP_CHANNEL_ID);
     const readerId = options.readerId?.trim() || USER_READER_ID;
     const latestId = repository.getLatestMessageId(channelId);
     const targetId = typeof options.lastMessageId === 'number' && Number.isFinite(options.lastMessageId)
@@ -3280,6 +3624,7 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
     repository,
     getNodeId,
     getNodeName,
+    getUserDisplayName: resolveUserDisplayName,
     getAssetsDir,
     setAssignedNodeIdOnHub,
     getAssignedNodeIdOnHub,
@@ -3304,6 +3649,7 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
     markRead,
     getUserUnreadCount,
     hasVisibleBrowserClient,
+    focusConnectedClients,
     attachWebSocketClient,
     handleWebSocketConnection,
     setClientVisibility,

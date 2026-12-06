@@ -22,8 +22,8 @@ import type { CodeEditorFile, LLMProvider, Project, ProjectSession, WorkbenchNod
 import {
   FridayPokemonLogo,
   PixelChatIcon,
-  PixelDinoMark,
   PixelKanbanIcon,
+  PixelPokeBallBrandMark,
   PixelUsersIcon,
 } from '@/shared/ui';
 
@@ -635,22 +635,25 @@ export function DockWatermark(_props: IWatermarkPanelProps) {
 
       <div
         aria-hidden="true"
-        className="pointer-events-none absolute left-1/2 top-1/2 h-[360px] w-[min(700px,94vw)] -translate-x-1/2 -translate-y-1/2"
+        className="pointer-events-none absolute left-1/2 top-1/2 h-[460px] w-[min(900px,96vw)] -translate-x-1/2 -translate-y-1/2"
         style={{
           background:
-            'radial-gradient(ellipse at center, hsl(var(--background) / 0.88) 0%, hsl(var(--background) / 0.56) 46%, transparent 76%)',
+            'radial-gradient(ellipse at center, hsl(var(--background) / 0.9) 0%, hsl(var(--background) / 0.58) 48%, transparent 78%)',
         }}
       />
 
       <div className="relative z-10 flex flex-col items-center">
-        <div className="flex items-center justify-center gap-4 sm:gap-5">
-          <PixelDinoMark className="h-[52px] w-auto shrink-0 text-[#4c5470] drop-shadow-[0_2px_0_rgba(7,9,14,0.85)] dark:text-[#4c5470]" />
-          <FridayPokemonLogo className="h-auto w-[min(360px,68vw)] select-none drop-shadow-[0_4px_14px_rgba(7,9,14,0.32)]" />
+        <div className="flex items-center justify-center gap-5 sm:gap-7">
+          <PixelPokeBallBrandMark
+            variant="color"
+            className="h-[76px] w-[76px] shrink-0 drop-shadow-[0_4px_0_rgba(7,9,14,0.85)] sm:h-[84px] sm:w-[84px]"
+          />
+          <FridayPokemonLogo className="h-auto w-[min(520px,76vw)] select-none drop-shadow-[0_6px_18px_rgba(7,9,14,0.36)]" />
         </div>
 
         <div
           data-testid="friday-home-status"
-          className="mt-5 flex items-center justify-center gap-2 text-muted-foreground/80"
+          className="mt-7 flex items-center justify-center gap-2 text-muted-foreground/80"
         >
           <span
             aria-hidden="true"
@@ -661,7 +664,7 @@ export function DockWatermark(_props: IWatermarkPanelProps) {
           </span>
         </div>
 
-        <div className="mt-7 flex flex-wrap items-center justify-center gap-2.5">
+        <div className="mt-8 flex flex-wrap items-center justify-center gap-2.5">
           <button
             type="button"
             data-testid="home-entry-chat"

@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react';
-import { ChevronDown, ChevronUp, Power, Sparkles } from 'lucide-react';
+import { ChevronDown, ChevronUp, Power } from 'lucide-react';
 
 import { useGroupChatOptional } from '@/modules/group-chat';
 import { useNodes } from '@/modules/nodes';
@@ -128,11 +128,9 @@ export default function WorkspaceTaskContextBar({
           title="展开当前任务上下文条"
           className="flex min-w-0 items-center gap-1.5 text-muted-foreground transition-colors hover:text-foreground"
         >
-          {isFriday ? (
-            <Sparkles className="h-2.5 w-2.5 shrink-0 text-primary" />
-          ) : (
-            <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${STATUS_DOT[safeStatus]}`} />
-          )}
+          <span
+            className={`h-1.5 w-1.5 shrink-0 rounded-full ${isFriday ? 'bg-primary' : STATUS_DOT[safeStatus]}`}
+          />
           <span className="truncate font-medium">
             {parentTask ? `${parentTask.title} / ${selectedTask.title}` : selectedTask.title}
             {trimmedSessionId && currentSessionLabel ? ` / ${currentSessionLabel}` : ''}
@@ -167,7 +165,7 @@ export default function WorkspaceTaskContextBar({
         )}
         {isFriday ? (
           <>
-            <Sparkles className="h-3 w-3 shrink-0 text-primary" />
+            <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-primary" />
             <span className="truncate font-semibold text-foreground">
               {selectedTask.title}
             </span>

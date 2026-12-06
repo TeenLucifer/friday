@@ -410,7 +410,7 @@ export function createAgentsMcpServer(deps: AgentsMcpDependencies): McpServer {
     },
     async (args) => {
       try {
-        const agent = agentsService.readAgent(args.agentId);
+        const agent = await agentsService.getAgent(args.agentId);
         if (!agent) {
           return mcpError('AGENT_NOT_FOUND', `Agent "${args.agentId}" not found`);
         }
@@ -699,7 +699,11 @@ export function createAgentsMcpServer(deps: AgentsMcpDependencies): McpServer {
           .describe('Updated lifecycle status (`"active"` | `"archived"`).'),
         avatarPokemonId: POKEDEX_ID_SCHEMA
           .optional()
-          .describe('Updated Pokédex avatar ID (1-1025).'),
+          .describe('Updated Pokédex avatar ID (1-1025). Locked once assigned.'),
+        everstone: z
+          .boolean()
+          .optional()
+          .describe('Whether to equip/remove Everstone to lock the current Pokémon form.'),
         provider: AGENT_PROVIDER_SCHEMA
           .optional()
           .describe('Updated CLI provider.'),
@@ -732,6 +736,7 @@ export function createAgentsMcpServer(deps: AgentsMcpDependencies): McpServer {
           role: validatedRole,
           status: args.status,
           avatarPokemonId: args.avatarPokemonId,
+          everstone: args.everstone,
           provider: args.provider,
           sessionId: args.sessionId,
           launchCwd: args.launchCwd,

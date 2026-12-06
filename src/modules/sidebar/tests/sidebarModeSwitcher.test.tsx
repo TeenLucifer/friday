@@ -417,7 +417,7 @@ test('SidebarActivityRail trims upper navigation to 3 core icons (Chat -> Team -
   assert.equal(normalizeSidebarMode('agents'), 'agents');
   assert.equal(normalizeSidebarMode('chat'), 'chat');
 
-  render(
+  const { rerender } = render(
     <SidebarActivityRail
       activeMode="agents"
       sidebarVisible
@@ -438,20 +438,31 @@ test('SidebarActivityRail trims upper navigation to 3 core icons (Chat -> Team -
   assert.equal(Boolean(screen.queryByTestId('rail-toggle-search')), false);
   assert.equal(Boolean(screen.queryByTestId('rail-action-search')), false);
   const nodeSwitcherTrigger = screen.getByTestId('node-switcher-trigger');
-  assert.ok(nodeSwitcherTrigger.querySelector('[data-pixel-icon="pokeball"]'));
+  const brandMark = nodeSwitcherTrigger.querySelector('[data-testid="pixel-dino-mark"]');
+  assert.ok(brandMark);
+  assert.equal(brandMark?.getAttribute('data-brand-variant'), 'color');
   assert.equal(nodeSwitcherTrigger.textContent?.trim(), '');
+  assert.equal(Boolean(screen.queryByTestId('rail-brand-button')), false);
 
-  // Verify pure 3-icon upper navigation order: Brand -> Chat -> Team (agents) -> Projects (tasks) -> lower utilities.
+  // Verify unified order: Top Brand+NodeSwitcher -> Chat -> Team (agents) -> Projects (tasks) -> lower New Terminal (no duplicate lower node switcher).
   const navButtons = within(rail)
     .getAllByRole('button')
     .map((btn) => btn.getAttribute('data-testid'));
-  assert.deepEqual(navButtons.slice(0, 5), [
-    'rail-brand-button',
+  assert.deepEqual(navButtons, [
+    'node-switcher-trigger',
     'rail-mode-chat',
     'rail-mode-agents',
     'rail-mode-tasks',
     'rail-new-terminal',
+    'rail-open-pokedex',
   ]);
+
+  // Clicking top-left Poké Ball brand button opens the node switcher menu positioned top-right below top edge.
+  fireEvent.click(nodeSwitcherTrigger);
+  const switcherMenu = screen.getByTestId('node-switcher-menu');
+  assert.ok(switcherMenu.className.includes('top-1'));
+  assert.ok(switcherMenu.className.includes('left-[calc(100%+6px)]'));
+  fireEvent.click(nodeSwitcherTrigger);
 
   // Clicking Projects switches to tasks AND opens/focuses Kanban automatically.
   fireEvent.click(screen.getByTestId('rail-mode-tasks'));
@@ -462,6 +473,23 @@ test('SidebarActivityRail trims upper navigation to 3 core icons (Chat -> Team -
   assert.equal(onSelectMode.mock.calls[1]?.[0], 'agents');
   fireEvent.click(screen.getByTestId('rail-new-terminal'));
   assert.equal(onNewTerminal.mock.calls.length, 1);
-  fireEvent.click(screen.getByTestId('rail-toggle-sidebar'));
+
+  // Expanded state hides the duplicate bottom-left `<<` collapse button (collapse lives in drawer header only).
+  assert.equal(screen.queryByTestId('rail-toggle-sidebar'), null);
+
+  // Collapsed state shows the bottom-left `>>` expand button so the user can reopen the drawer in one click.
+  rerender(
+    <SidebarActivityRail
+      activeMode="agents"
+      sidebarVisible={false}
+      onSelectMode={onSelectMode}
+      onOpenKanban={onOpenKanban}
+      onNewTerminal={onNewTerminal}
+      onToggleSidebar={onToggleSidebar}
+    />,
+  );
+  const expandBtn = screen.getByTestId('rail-toggle-sidebar');
+  assert.equal(expandBtn.getAttribute('aria-label'), '展开侧边栏');
+  fireEvent.click(expandBtn);
   assert.equal(onToggleSidebar.mock.calls.length, 1);
 });

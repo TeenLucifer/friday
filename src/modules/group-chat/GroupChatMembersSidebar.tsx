@@ -8,7 +8,7 @@ import {
 } from '@/modules/group-chat/agentAvatarIndex';
 import { formatOwnerDisplayName, isProjectGroupChannel } from '@/modules/group-chat/channelDisplay';
 import { PokemonAvatar, readAvatarPokemonId } from '@/modules/group-chat/GroupChatAvatar';
-import { PixelChatIcon } from '@/shared/ui';
+import { PixelChatIcon, PixelChevronsRightIcon } from '@/shared/ui';
 import type { StartDmTarget } from '@/modules/group-chat/context/GroupChatContext';
 import {
   getTaskStatusLabel,
@@ -35,6 +35,7 @@ type GroupChatMembersSidebarProps = {
   onStartDm: (target: StartDmTarget) => Promise<GroupChannelSummary | null>;
   onOpenTerminal?: (session: SessionMemberItem) => void;
   onFocusTask: (taskId: string, nodeId?: string) => void;
+  onCollapse?: () => void;
 };
 
 function normalizeParticipantNode(nodeId?: string | null): string {
@@ -228,6 +229,7 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
   onStartDm,
   onOpenTerminal,
   onFocusTask,
+  onCollapse,
 }: GroupChatMembersSidebarProps) {
   const isProjectGroup = Boolean(activeChannel && isProjectGroupChannel(activeChannel));
   const roster = useMemo(
@@ -540,7 +542,7 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
       aria-label={isProjectGroup ? '项目群成员面板' : '在线成员面板'}
       className="flex h-full w-[204px] shrink-0 flex-col border-l border-border/60 bg-card/45"
     >
-      <header className="flex h-11 shrink-0 items-center justify-between border-b border-border/60 px-2.5">
+      <header className="flex h-11 shrink-0 items-center justify-between gap-1.5 border-b border-border/60 px-2.5">
         {isProjectGroup ? (
           <div className="flex min-w-0 items-center gap-1.5">
             <span
@@ -560,7 +562,7 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
             )}
           </div>
         ) : (
-          <div className="flex items-center gap-1.5">
+          <div className="flex min-w-0 items-center gap-1.5">
             <span className="text-xs font-semibold text-foreground">成员</span>
             <span
               data-testid="chat-members-online-count"
@@ -571,6 +573,18 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
               <span>在线</span>
             </span>
           </div>
+        )}
+        {onCollapse && (
+          <button
+            type="button"
+            data-testid="group-chat-members-sidebar-collapse"
+            aria-label="收起群成员"
+            title="收起群成员"
+            onClick={onCollapse}
+            className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+          >
+            <PixelChevronsRightIcon className="h-3.5 w-3.5" />
+          </button>
         )}
       </header>
 

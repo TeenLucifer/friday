@@ -26,6 +26,8 @@ CREATE TABLE IF NOT EXISTS group_channels (
     kind TEXT NOT NULL CHECK (kind IN ('group', 'dm')),
     title TEXT NOT NULL,
     avatar TEXT,
+    project_node_id TEXT,
+    project_id TEXT,
     participants_json TEXT NOT NULL DEFAULT '[]',
     created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
@@ -1309,8 +1311,8 @@ describe('group-chat multi-node /ws/group-sync', () => {
       getNodeName: () => 'Mac-Hub',
     });
 
-    // Mac Hub already has its own `project:local:friday-desktop` — Win's `friday-desktop` MUST NOT collide!
-    hubService.ensureProjectGroupChannel({
+    // Mac Hub already has its own `friday-desktop` — Win's `friday-desktop` has its own global UUID and MUST NOT collide!
+    const macDesktopCreated = hubService.ensureProjectGroupChannel({
       projectId: 'friday-desktop',
       projectTitle: 'Mac 桌面端',
       avatar: 'badge:boulder',
@@ -1318,9 +1320,11 @@ describe('group-chat multi-node /ws/group-sync', () => {
         { agentId: 'mac-eng', taskId: 'friday-desktop', sessionId: 'sess-mac-1', name: 'Mac 工程', memberRole: 'pm', avatarPokemonId: 7 },
       ],
     });
+    const macDesktopId = macDesktopCreated.channel.id;
+    assert.match(macDesktopId, /^project:[0-9a-f-]{36}$/i);
 
     // Pre-create 2 active + 2 inactive project groups on Win BEFORE Hub connects (all with 0 messages!).
-    nodeService.ensureProjectGroupChannel({
+    const winAiDrawCreated = nodeService.ensureProjectGroupChannel({
       projectId: 'ai-draw',
       projectTitle: 'ai出图项目',
       avatar: 'badge:volcano',
@@ -1329,7 +1333,7 @@ describe('group-chat multi-node /ws/group-sync', () => {
         { agentId: 'win-dev', taskId: 'ai-draw', sessionId: null, name: 'Win 成员', memberRole: 'member', avatarPokemonId: 133 },
       ],
     });
-    nodeService.ensureProjectGroupChannel({
+    const winDesktopCreated = nodeService.ensureProjectGroupChannel({
       projectId: 'friday-desktop',
       projectTitle: 'Win 桌面端',
       avatar: 'badge:thunder',
@@ -1337,16 +1341,21 @@ describe('group-chat multi-node /ws/group-sync', () => {
         { agentId: 'win-desk', taskId: 'friday-desktop', sessionId: 'sess-win-desk', name: 'Win 桌面', memberRole: 'pm', avatarPokemonId: 25 },
       ],
     });
-    nodeService.ensureProjectGroupChannel({
+    const winOldDoneCreated = nodeService.ensureProjectGroupChannel({
       projectId: 'old-done',
       projectTitle: '已完成旧项目',
       members: [{ agentId: 'win-pm', taskId: 'old-done', sessionId: 'sess-win-pm', name: 'Win PM', memberRole: 'pm' }],
     });
-    nodeService.ensureProjectGroupChannel({
+    const winOldArchivedCreated = nodeService.ensureProjectGroupChannel({
       projectId: 'old-archived',
       projectTitle: '已归档旧项目',
       members: [{ agentId: 'win-pm', taskId: 'old-archived', sessionId: 'sess-win-pm', name: 'Win PM', memberRole: 'pm' }],
     });
+    const winAiDrawId = winAiDrawCreated.channel.id;
+    const winDesktopId = winDesktopCreated.channel.id;
+    assert.match(winAiDrawId, /^project:[0-9a-f-]{36}$/i);
+    assert.match(winDesktopId, /^project:[0-9a-f-]{36}$/i);
+    assert.notEqual(macDesktopId, winDesktopId);
 
     const nodeDispatches: Array<{ taskId: string; sessionId?: string; cwd: string; prompt: string }> = [];
     const nodeCoordinator = createGroupChatCoordinator({
@@ -1411,29 +1420,35 @@ describe('group-chat multi-node /ws/group-sync', () => {
       nodeSync.start();
       hubSync.start();
 
-      // 1. Handshake automatically syncs active empty Win project groups to Hub under `project:node-win:<taskId>`.
+      // 1. Handshake automatically syncs active empty Win project groups to Hub with IDENTICAL immutable `project:<uuid>` IDs!
       await waitForCondition(() =>
         Boolean(
-          hubService.repository.getChannelById('project:node-win:ai-draw')
-          && hubService.repository.getChannelById('project:node-win:friday-desktop'),
+          hubService.repository.getChannelById(winAiDrawId)
+          && hubService.repository.getChannelById(winDesktopId),
         ),
       );
 
       // Inactive (`done` / `archived`) Win project groups MUST NOT be synced to Hub!
-      assert.equal(hubService.repository.getChannelById('project:node-win:old-done'), null);
-      assert.equal(hubService.repository.getChannelById('project:node-win:old-archived'), null);
+      assert.equal(hubService.repository.getChannelById(winOldDoneCreated.channel.id), null);
+      assert.equal(hubService.repository.getChannelById(winOldArchivedCreated.channel.id), null);
 
-      // Mac's own `project:local:friday-desktop` remains completely untouched and distinct!
-      const macDesktop = hubService.repository.getChannelById('project:local:friday-desktop');
-      const winDesktop = hubService.repository.getChannelById('project:node-win:friday-desktop');
+      // Mac's own `friday-desktop` and Win's `friday-desktop` coexist cleanly under distinct UUIDs + projectNodeId!
+      const macDesktop = hubService.repository.getChannelById(macDesktopId);
+      const winDesktop = hubService.repository.getChannelById(winDesktopId);
       assert.equal(macDesktop?.title, 'Mac 桌面端 · 项目群');
       assert.equal(macDesktop?.avatar, 'badge:boulder');
+      assert.equal(macDesktop?.projectNodeId, 'local');
+      assert.equal(macDesktop?.projectId, 'friday-desktop');
       assert.equal(winDesktop?.title, 'Win 桌面端 · 项目群');
       assert.equal(winDesktop?.avatar, 'badge:thunder');
+      assert.equal(winDesktop?.projectNodeId, 'node-win');
+      assert.equal(winDesktop?.projectId, 'friday-desktop');
 
       // Rewritten participants preserve `nodeId: 'node-win'`, key prefix, `memberRole`, `agentId`, and `avatarPokemonId`.
-      const hubAiDraw = hubService.repository.getChannelById('project:node-win:ai-draw')!;
+      const hubAiDraw = hubService.repository.getChannelById(winAiDrawId)!;
       assert.equal(hubAiDraw.avatar, 'badge:volcano');
+      assert.equal(hubAiDraw.projectNodeId, 'node-win');
+      assert.equal(hubAiDraw.projectId, 'ai-draw');
       const hubWinPm = hubAiDraw.participants.find((p) => p.agentId === 'win-pm');
       const hubWinDev = hubAiDraw.participants.find((p) => p.agentId === 'win-dev');
       assert.equal(hubWinPm?.nodeId, 'node-win');
@@ -1444,8 +1459,8 @@ describe('group-chat multi-node /ws/group-sync', () => {
       assert.equal(hubWinDev?.key, 'agent:node-win:win-dev');
       assert.equal(hubWinDev?.avatarPokemonId, 133);
 
-      // 2. Live upsert: creating a new active project group on Win pushes `channel_upsert` to Hub immediately!
-      nodeService.ensureProjectGroupChannel({
+      // 2. Live upsert: creating a new active project group on Win pushes `channel_upsert` to Hub with identical UUID!
+      const liveNewCreated = nodeService.ensureProjectGroupChannel({
         projectId: 'live-new-proj',
         projectTitle: '实时新建项目',
         avatar: 'badge:marsh',
@@ -1453,27 +1468,28 @@ describe('group-chat multi-node /ws/group-sync', () => {
           { agentId: 'win-pm', taskId: 'live-new-proj', sessionId: 'sess-win-pm', name: 'Win PM', memberRole: 'pm', avatarPokemonId: 384 },
         ],
       });
-      await waitForCondition(() => Boolean(hubService.repository.getChannelById('project:node-win:live-new-proj')));
-      assert.equal(hubService.repository.getChannelById('project:node-win:live-new-proj')?.avatar, 'badge:marsh');
+      await waitForCondition(() => Boolean(hubService.repository.getChannelById(liveNewCreated.channel.id)));
+      assert.equal(hubService.repository.getChannelById(liveNewCreated.channel.id)?.avatar, 'badge:marsh');
+      assert.equal(hubService.repository.getChannelById(liveNewCreated.channel.id)?.projectNodeId, 'node-win');
 
-      // 3. Boss on Hub posts unmentioned message in `project:node-win:ai-draw`:
-      //    Hub forwards downstream -> Win stores in `project:local:ai-draw` (NO duplicate `project:node-win:ai-draw` on Win!)
+      // 3. Boss on Hub posts unmentioned message in `winAiDrawId`:
+      //    Hub forwards downstream -> Win stores in the EXACT same `winAiDrawId` (zero ID rewrite!)
       //    and wakes Win's default PM (`sess-win-pm`).
       await hubService.sendMessage({
-        channelId: 'project:node-win:ai-draw',
+        channelId: winAiDrawId,
         senderType: 'user',
         content: '出图进度同步一下',
       });
       await waitForCondition(() => nodeDispatches.length === 1);
-      assert.equal(nodeService.repository.getChannelById('project:node-win:ai-draw'), null);
-      assert.equal(nodeService.readMessages({ channelId: 'project:local:ai-draw', limit: 10 }).messages.length, 1);
+      assert.equal(nodeService.readMessages({ channelId: winAiDrawId, limit: 10 }).messages.length, 1);
       assert.equal(nodeDispatches[0].taskId, 'ai-draw');
       assert.equal(nodeDispatches[0].sessionId, 'sess-win-pm');
       assert.ok(nodeDispatches[0].prompt.includes('出图进度同步一下'));
+      assert.ok(nodeDispatches[0].prompt.includes(`channelId="${winAiDrawId}"`));
 
-      // 4. Win PM replies in `project:local:ai-draw` -> Hub maps reply back into `project:node-win:ai-draw`!
+      // 4. Win PM replies in `winAiDrawId` -> Hub receives reply in the EXACT same `winAiDrawId` (zero duplicate channel)!
       await nodeService.sendMessage({
-        channelId: 'project:local:ai-draw',
+        channelId: winAiDrawId,
         senderType: 'member',
         taskId: 'ai-draw',
         sessionId: 'sess-win-pm',
@@ -1481,17 +1497,17 @@ describe('group-chat multi-node /ws/group-sync', () => {
         content: '收到，Flux 出图管线已跑通',
       });
       await waitForCondition(
-        () => hubService.readMessages({ channelId: 'project:node-win:ai-draw', limit: 10 }).messages.length === 2,
+        () => hubService.readMessages({ channelId: winAiDrawId, limit: 10 }).messages.length === 2,
       );
-      const hubMsgs = hubService.readMessages({ channelId: 'project:node-win:ai-draw', limit: 10 }).messages;
+      const hubMsgs = hubService.readMessages({ channelId: winAiDrawId, limit: 10 }).messages;
       assert.equal(hubMsgs[1].nodeId, 'node-win');
       assert.equal(hubMsgs[1].content, '收到，Flux 出图管线已跑通');
-      // Zero duplicate `project:local:ai-draw` created on Hub!
       assert.equal(hubService.repository.getChannelById('project:local:ai-draw'), null);
+      assert.equal(hubService.repository.getChannelById('project:node-win:ai-draw'), null);
 
       // 5. Boss on Hub @mentions sessionless Win dev (`agent:node-win:win-dev`) -> wakes ONLY `win-dev` in its workspace!
       await hubService.sendMessage({
-        channelId: 'project:node-win:ai-draw',
+        channelId: winAiDrawId,
         senderType: 'user',
         content: '@Win 成员 帮看下显存占用',
         mentions: ['agent:node-win:win-dev'],
@@ -1501,6 +1517,324 @@ describe('group-chat multi-node /ws/group-sync', () => {
       assert.equal(nodeDispatches[1].sessionId, undefined);
       assert.equal(nodeDispatches[1].cwd, nodeAgents.get('win-dev').workspaceDir);
       assert.ok(nodeDispatches[1].prompt.includes('帮看下显存占用'));
+    } finally {
+      nodeCoordinator.stop();
+      hubSync.stop();
+      nodeSync.stop();
+      await nodeServer.close();
+      nodeStore.db.close();
+      hubStore.db.close();
+      fs.rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('preserves immutable project:<uuid> channelId across Hub <-> Node round-trips without rewriting, isolates dual-node same-slug app-core, and keeps legacy anti-split fallback', async () => {
+    const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'friday-sync-hub-proj-test-'));
+    const hubStore = createMemoryRepo();
+    const nodeStore = createMemoryRepo();
+
+    const winAlgoWorkspace = path.join(tempRoot, 'win', 'agents', 'win-algo-1');
+    fs.mkdirSync(winAlgoWorkspace, { recursive: true });
+
+    const nodeAgents = new Map<string, any>([
+      [
+        'win-algo-1',
+        {
+          id: 'win-algo-1',
+          nodeId: 'local',
+          name: 'Win 算法 1 号',
+          role: '算法全栈',
+          provider: 'codex',
+          sessionId: 'sess-win-algo-1',
+          avatarPokemonId: 445,
+          workspaceDir: winAlgoWorkspace,
+          launchCwd: winAlgoWorkspace,
+          status: 'active',
+          createdAt: '2026-12-06T00:00:00.000Z',
+          updatedAt: '2026-12-06T00:00:00.000Z',
+        },
+      ],
+    ]);
+
+    const nodeAgentsRepo: any = {
+      listAgents: () => [...nodeAgents.values()],
+      getAgent: (id: string) => nodeAgents.get(id) ?? null,
+      updateAgent: (id: string, patch: any) => {
+        const prev = nodeAgents.get(id);
+        if (!prev) return null;
+        const next = { ...prev, ...patch };
+        nodeAgents.set(id, next);
+        return next;
+      },
+    };
+
+    const nodeService = createGroupChatService({
+      repository: nodeStore.repository,
+      agentsRepository: nodeAgentsRepo,
+      workbenchRoot: path.join(tempRoot, 'win'),
+      getNodeName: () => 'Win工作机',
+    });
+    const hubService = createGroupChatService({
+      repository: hubStore.repository,
+      workbenchRoot: path.join(tempRoot, 'mac'),
+      getNodeName: () => 'Mac-Hub',
+    });
+
+    // Hub owns `adas-development` with an immutable `project:<uuid>` ID, a Mac PM, and a borrowed Win member (`node-win`).
+    const hubAdasCreated = hubService.ensureProjectGroupChannel({
+      projectId: 'adas-development',
+      projectTitle: 'ADAS 开发',
+      avatar: 'badge:soul',
+      members: [
+        {
+          agentId: 'adas-pm',
+          agentNodeId: 'local',
+          taskId: 'adas-development',
+          sessionId: 'sess-adas-pm',
+          name: 'ADAS PM',
+          role: '项目经理',
+          memberRole: 'pm',
+          avatarPokemonId: 384,
+        },
+        {
+          agentId: 'win-algo-1',
+          agentNodeId: 'node-win',
+          taskId: 'adas-development',
+          sessionId: 'sess-win-algo-1',
+          name: 'Win 算法 1 号',
+          role: '算法全栈',
+          memberRole: 'member',
+          avatarPokemonId: 445,
+        },
+      ],
+    });
+    const hubAdasId = hubAdasCreated.channel.id;
+    assert.match(hubAdasId, /^project:[0-9a-f-]{36}$/i);
+
+    // Dual-node same-slug `app-core` on BOTH Mac and Win -> two independent immutable `project:<uuid>` channels!
+    const macAppCore = hubService.ensureProjectGroupChannel({
+      projectId: 'app-core',
+      projectTitle: 'Mac app-core',
+      members: [{ agentId: 'adas-pm', agentNodeId: 'local', taskId: 'app-core', sessionId: 'sess-adas-pm', name: 'ADAS PM', memberRole: 'pm' }],
+    });
+    const winAppCore = nodeService.ensureProjectGroupChannel({
+      projectId: 'app-core',
+      projectTitle: 'Win app-core',
+      members: [{ agentId: 'win-algo-1', agentNodeId: 'local', taskId: 'app-core', sessionId: 'sess-win-algo-1', name: 'Win 算法 1 号', memberRole: 'pm' }],
+    });
+    assert.notEqual(macAppCore.channel.id, winAppCore.channel.id);
+
+    const nodeDispatches: Array<{ taskId: string; sessionId?: string; cwd: string; prompt: string }> = [];
+    const nodeCoordinator = createGroupChatCoordinator({
+      workbenchRoot: path.join(tempRoot, 'win'),
+      groupChatService: nodeService,
+      tasksService: {
+        readTask: async () => null,
+        bindSession: async () => null as never,
+      },
+      agentsRepository: nodeAgentsRepo,
+      broadcastAgentsUpdated: () => undefined,
+      listTaskPtySnapshots: () => [],
+      listAllPtySnapshots: () => [],
+      dispatchPty: (input) => {
+        nodeDispatches.push({
+          taskId: input.taskId,
+          sessionId: input.sessionId,
+          cwd: input.cwd,
+          prompt: input.prompt,
+        });
+        const sid = input.sessionId ?? 'sess-win-algo-1';
+        return {
+          status: 'reused',
+          ptyKey: `task:${input.taskId}:${input.provider}:${sid}`,
+          sessionId: sid,
+          provider: input.provider,
+          cwd: input.cwd,
+        };
+      },
+      subscribePtyLifecycle: () => () => undefined,
+      pollIntervalMs: 0,
+      wakeupDebounceMs: 0,
+    });
+
+    const nodeSync = createGroupChatSyncManager({ groupChatService: nodeService });
+    const nodeServer = await startNodeSyncServer({
+      expectedToken: 'sync-hub-proj-token',
+      onSyncSocket: (ws) => nodeSync.handleSyncConnection(ws),
+    });
+
+    const remoteNode: StoredRemoteNode = {
+      id: 'node-win',
+      name: 'Win工作机',
+      url: nodeServer.baseUrl,
+      token: 'sync-hub-proj-token',
+      insecureTls: false,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    };
+    const hubSync = createGroupChatSyncManager({
+      groupChatService: hubService,
+      nodesService: {
+        listStoredRemoteNodes: () => [remoteNode],
+        onNodesChanged: () => () => undefined,
+      },
+      initialBackoffMs: 40,
+      maxBackoffMs: 120,
+    });
+
+    try {
+      nodeCoordinator.start();
+      nodeSync.start();
+      hubSync.start();
+
+      // Wait until Node handshake completes and knows its assignedNodeIdOnHub (`node-win`) and Win's `app-core` syncs to Hub.
+      await waitForCondition(
+        () =>
+          nodeService.getAssignedNodeIdOnHub() === 'node-win'
+          && Boolean(hubService.repository.getChannelById(winAppCore.channel.id)),
+      );
+      // Both `app-core` groups coexist cleanly on Hub with independent UUIDs & distinct `projectNodeId`!
+      assert.equal(hubService.repository.getChannelById(macAppCore.channel.id)?.projectNodeId, 'local');
+      assert.equal(hubService.repository.getChannelById(winAppCore.channel.id)?.projectNodeId, 'node-win');
+
+      // 1. Hub sends a message mentioning borrowed Win member (`@Win 算法 1 号`) in `hubAdasId`.
+      await hubService.sendMessage({
+        channelId: hubAdasId,
+        senderType: 'member',
+        taskId: 'adas-development',
+        sessionId: 'sess-adas-pm',
+        senderName: 'ADAS PM',
+        content: '@Win 算法 1 号 请帮忙跑一下 ADAS 离线回放评测',
+        mentions: ['Win 算法 1 号'],
+      });
+
+      // 2. Node MUST store it under the EXACT SAME immutable `hubAdasId` (ZERO channelId rewrite!),
+      //    normalize metadata `projectNodeId: 'hub'` + participants (`node-win` -> `local`, `local` -> `hub`), and wake `Win 算法 1 号`!
+      await waitForCondition(() => nodeDispatches.length === 1);
+      assert.equal(nodeService.repository.getChannelById('project:local:adas-development'), null);
+      assert.equal(nodeService.repository.getChannelById('project:hub:adas-development'), null);
+      const nodeHubChannel = nodeService.repository.getChannelById(hubAdasId);
+      assert.ok(nodeHubChannel, 'Node must preserve exact immutable project:<uuid> ID from Hub');
+      assert.equal(nodeHubChannel.projectNodeId, 'hub');
+      assert.equal(nodeHubChannel.projectId, 'adas-development');
+      const winParticipantOnNode = nodeHubChannel.participants.find((p) => p.agentId === 'win-algo-1');
+      const hubPmOnNode = nodeHubChannel.participants.find((p) => p.agentId === 'adas-pm');
+      assert.equal(winParticipantOnNode?.nodeId, 'local');
+      assert.equal(hubPmOnNode?.nodeId, 'hub');
+      assert.equal(nodeDispatches[0].sessionId, 'sess-win-algo-1');
+      assert.ok(nodeDispatches[0].prompt.includes(`channelId="${hubAdasId}"`));
+
+      // 3. `Win 算法 1 号` replies in `hubAdasId` on Node ->
+      //    upstream sync MUST land in Hub's EXACT SAME `hubAdasId` with ZERO duplicate channels!
+      await nodeService.sendMessage({
+        channelId: hubAdasId,
+        senderType: 'member',
+        taskId: 'adas-development',
+        sessionId: 'sess-win-algo-1',
+        senderName: 'Win 算法 1 号',
+        content: '收到，已开始跑 ADAS 离线回放评测',
+      });
+
+      await waitForCondition(
+        () => hubService.readMessages({ channelId: hubAdasId, limit: 10 }).messages.length === 2,
+      );
+      assert.equal(hubService.repository.getChannelById('project:node-win:adas-development'), null);
+      const hubMessages = hubService.readMessages({ channelId: hubAdasId, limit: 10 }).messages;
+      assert.equal(hubMessages[1].nodeId, 'node-win');
+      assert.equal(hubMessages[1].content, '收到，已开始跑 ADAS 离线回放评测');
+      // Hub's authoritative local project channel metadata & participants remain intact.
+      const hubChannelAfter = hubService.repository.getChannelById(hubAdasId);
+      assert.equal(hubChannelAfter?.avatar, 'badge:soul');
+      assert.equal(hubChannelAfter?.projectNodeId, 'local');
+      assert.equal(hubChannelAfter?.projectId, 'adas-development');
+      assert.equal(hubChannelAfter?.participants.find((p) => p.agentId === 'adas-pm')?.nodeId, 'local');
+      assert.equal(hubChannelAfter?.participants.find((p) => p.agentId === 'win-algo-1')?.nodeId, 'node-win');
+
+      // 4. Legacy Node anti-split fallback: even if an un-upgraded Node sends upstream with `project:local:adas-development`
+      //    (both with and without `channel` payload), Hub MUST merge straight into `hubAdasId` without splitting!
+      hubService.ingestRemoteMessage({
+        direction: 'upstream',
+        sourceNodeId: 'node-win',
+        sourceNodeName: 'Win工作机',
+        channel: {
+          id: 'project:local:adas-development',
+          kind: 'group',
+          title: 'ADAS 开发 · 项目群',
+          participants: [
+            { key: 'user:local', kind: 'user', nodeId: 'local', label: '我' },
+            {
+              key: 'session:node-win:adas-development:sess-win-algo-1',
+              kind: 'session',
+              nodeId: 'node-win',
+              taskId: 'adas-development',
+              sessionId: 'sess-win-algo-1',
+              agentId: 'win-algo-1',
+              label: 'Win 算法 1 号',
+            },
+          ],
+          createdAt: '2026-12-06T00:00:00.000Z',
+          updatedAt: '2026-12-06T00:00:00.000Z',
+        },
+        message: {
+          id: 9001,
+          msgUid: 'legacy-node-echo-1',
+          channelId: 'project:local:adas-development',
+          senderType: 'member',
+          senderName: 'Win 算法 1 号',
+          nodeId: 'local',
+          nodeName: 'Win工作机',
+          taskId: 'adas-development',
+          taskTitle: 'ADAS 开发',
+          sessionId: 'sess-win-algo-1',
+          provider: 'codex',
+          kind: 'chat',
+          background: null,
+          conclusion: null,
+          content: '旧版节点回流消息（带 channel）',
+          artifacts: [],
+          attachments: [],
+          mentions: [],
+          needsUserAttention: false,
+          createdAt: '2026-12-06T13:20:00.000Z',
+        },
+      });
+      hubService.ingestRemoteMessage({
+        direction: 'upstream',
+        sourceNodeId: 'node-win',
+        sourceNodeName: 'Win工作机',
+        message: {
+          id: 9002,
+          msgUid: 'legacy-node-echo-2',
+          channelId: 'project:local:adas-development',
+          senderType: 'member',
+          senderName: 'Win 算法 1 号',
+          nodeId: 'local',
+          nodeName: 'Win工作机',
+          taskId: 'adas-development',
+          taskTitle: 'ADAS 开发',
+          sessionId: 'sess-win-algo-1',
+          provider: 'codex',
+          kind: 'chat',
+          background: null,
+          conclusion: null,
+          content: '旧版节点回流消息（无 channel）',
+          artifacts: [],
+          attachments: [],
+          mentions: [],
+          needsUserAttention: false,
+          createdAt: '2026-12-06T13:21:00.000Z',
+        },
+      });
+
+      assert.equal(hubService.repository.getChannelById('project:node-win:adas-development'), null);
+      assert.equal(hubService.repository.getChannelById('project:local:adas-development'), null);
+      const hubMessagesAfterLegacy = hubService.readMessages({
+        channelId: hubAdasId,
+        limit: 10,
+      }).messages;
+      assert.equal(hubMessagesAfterLegacy.length, 4);
+      assert.equal(hubMessagesAfterLegacy[2].content, '旧版节点回流消息（带 channel）');
+      assert.equal(hubMessagesAfterLegacy[3].content, '旧版节点回流消息（无 channel）');
     } finally {
       nodeCoordinator.stop();
       hubSync.stop();

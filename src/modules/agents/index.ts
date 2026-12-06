@@ -4,6 +4,27 @@ export { default as AgentCreateModal } from '@/modules/agents/AgentCreateModal';
 export type { AgentCreateModalProps } from '@/modules/agents/AgentCreateModal';
 export { default as AgentEditModal } from '@/modules/agents/AgentEditModal';
 export type { AgentEditModalProps } from '@/modules/agents/AgentEditModal';
+export {
+  default as GlobalAutoEvolutionWatcher,
+  addDismissedAutoEvolutionKey,
+  buildAutoEvolutionDismissKey,
+  DISMISSED_AUTO_EVOLUTIONS_STORAGE_KEY,
+  readDismissedAutoEvolutionKeys,
+} from '@/modules/agents/GlobalAutoEvolutionWatcher';
+export {
+  default as PokedexModal,
+  collectPreEvolutionAncestors,
+  formatPokedexEvolutionChain,
+} from '@/modules/agents/PokedexModal';
+export type { PokedexModalProps } from '@/modules/agents/PokedexModal';
+export {
+  default as PokemonEvolutionModal,
+  EVOLUTION_STAGE_TIMINGS_MS,
+} from '@/modules/agents/PokemonEvolutionModal';
+export type {
+  EvolutionCutsceneStage,
+  PokemonEvolutionModalProps,
+} from '@/modules/agents/PokemonEvolutionModal';
 export { default as ProjectMembersPopover } from '@/modules/agents/ProjectMembersPopover';
 export type { ProjectMembersPopoverProps } from '@/modules/agents/ProjectMembersPopover';
 export { default as SidebarAgentsPanel } from '@/modules/agents/SidebarAgentsPanel';
@@ -11,16 +32,20 @@ export type { SidebarAgentsPanelProps } from '@/modules/agents/SidebarAgentsPane
 export { default as TeamBoard } from '@/modules/agents/TeamBoard';
 export {
   AGENT_ROLE_PRESETS,
+  formatCompactTokens,
+  getEvolutionTriggerLabel,
   getProjectMemberKey,
   joinAgentPath,
   resolveAgentLiveStatus,
   resolveAgentPokemonSpec,
+  resolveAgentProgression,
   toAgentProvider,
 } from '@/modules/agents/types';
 export type {
   AddProjectMemberInput,
   AgentArchivedProjectSummary,
   AgentAssignedTaskSummary,
+  AgentProgressionFields,
   AgentProjectStatus,
   AgentProjectSummary,
   AgentRecord,
@@ -29,8 +54,12 @@ export type {
   AgentTemplatesResponse,
   CloseTaskResult,
   CreateAgentInput,
+  EvolveAgentResult,
+  PokemonEvolutionEdge,
+  PokemonEvolutionTrigger,
   ProjectMemberRecord,
   ProjectMemberRole,
+  ResolvedAgentProgression,
   TaskCloseMode,
   UpdateAgentInput,
 } from '@/modules/agents/types';

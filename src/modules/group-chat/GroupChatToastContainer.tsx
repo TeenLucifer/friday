@@ -1,4 +1,4 @@
-import { AlertTriangle, Bell, Sparkles, X } from 'lucide-react';
+import { AlertTriangle, Bell, X } from 'lucide-react';
 
 import { useGroupChat } from '@/modules/group-chat/context/GroupChatContext';
 import { useTasks } from '@/modules/tasks';
@@ -60,8 +60,6 @@ export function GroupChatToastContainer() {
               >
                 {isError ? (
                   <AlertTriangle className="h-3.5 w-3.5" />
-                ) : isOwner ? (
-                  <Sparkles className="h-3.5 w-3.5" />
                 ) : (
                   <Bell className="h-3.5 w-3.5" />
                 )}

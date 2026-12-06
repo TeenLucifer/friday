@@ -4,6 +4,11 @@ import { ChevronDown, ChevronRight, FileText, Loader2 } from 'lucide-react';
 
 import { useAgentsOptional } from '@/modules/agents/AgentsContext';
 import type { AgentRecord, ProjectMemberRole } from '@/modules/agents/types';
+import {
+  getPokemonAvatarById,
+  PokemonAvatar,
+  PokemonAvatarPickerModal,
+} from '@/modules/group-chat';
 import { useNodes } from '@/modules/nodes';
 import { useTasks } from '@/modules/tasks';
 import { LOCAL_NODE_ID, normalizeNodeId } from '@/shared/nodeRouting';
@@ -12,6 +17,7 @@ import {
   FridaySelect,
   LLMProviderLogo,
   PixelCloseIcon,
+  PixelDinoMark,
   PixelUsersIcon,
   type FridaySelectOption,
 } from '@/shared/ui';
@@ -74,7 +80,7 @@ function buildAgentsMdPreview(options: {
   return parts.join('\n\n---\n\n');
 }
 
-/** FRIDAY 2.0 modal for hiring/creating a persistent team Agent from database-backed role templates with live AGENTS.md preview. */
+/** FRIDAY 2.0 modal for hiring/creating a persistent team Agent from database-backed role templates with mandatory starter Pokémon selection and live AGENTS.md preview. */
 export default function AgentCreateModal({
   open,
   onClose,
@@ -125,6 +131,8 @@ export default function AgentCreateModal({
   })();
 
   const [name, setName] = useState('');
+  const [avatarPokemonId, setAvatarPokemonId] = useState<number | null>(null);
+  const [starterPickerOpen, setStarterPickerOpen] = useState(false);
   const [role, setRole] = useState<string>(initialRole);
   const [provider, setProvider] = useState<LLMProvider>('agy');
   const [hostNodeId, setHostNodeId] = useState<string>(initialNodeId);
@@ -165,6 +173,11 @@ export default function AgentCreateModal({
     if (!trimmed) return null;
     return roleTemplates.find((tpl) => tpl.roleName.trim() === trimmed) ?? null;
   }, [effectiveRole, roleTemplates]);
+
+  const selectedStarterSpec = useMemo(
+    () => getPokemonAvatarById(avatarPokemonId),
+    [avatarPokemonId],
+  );
 
   const assembledPreview = useMemo(
     () =>
@@ -220,6 +233,10 @@ export default function AgentCreateModal({
     event.preventDefault();
     const trimmedName = name.trim();
     const trimmedRole = effectiveRole.trim() || '工程全栈';
+    if (avatarPokemonId === null) {
+      setErrorMessage('请先选择初始伙伴精灵');
+      return;
+    }
     if (!trimmedName) {
       setErrorMessage('请填写人员姓名');
       return;
@@ -239,6 +256,7 @@ export default function AgentCreateModal({
           name: trimmedName,
           role: trimmedRole,
           provider,
+          avatarPokemonId,
           ...(initialProjects.length > 0 ? { initialProjects } : {}),
           ...(trimmedExtra ? { extraInstructions: trimmedExtra } : {}),
         },
@@ -254,14 +272,15 @@ export default function AgentCreateModal({
   };
 
   return (
-    <div
-      data-testid="agent-create-modal"
-      role="dialog"
-      aria-modal="true"
-      aria-label="新建人员"
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4 backdrop-blur-[1px]"
-      onClick={onClose}
-    >
+    <>
+      <div
+        data-testid="agent-create-modal"
+        role="dialog"
+        aria-modal="true"
+        aria-label="新建人员"
+        className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4 backdrop-blur-[1px]"
+        onClick={onClose}
+      >
       <div
         className="flex max-h-[88vh] w-full max-w-lg flex-col overflow-hidden rounded-lg border border-border/80 bg-card shadow-xl"
         onClick={(event) => event.stopPropagation()}
@@ -286,6 +305,70 @@ export default function AgentCreateModal({
           className="flex min-h-0 flex-1 flex-col overflow-hidden"
         >
           <div className="min-h-0 flex-1 space-y-3.5 overflow-y-auto p-4">
+            {/* Mandatory Starter Pokémon Partner (Professor Oak's Lab) */}
+            <div data-testid="agent-create-starter-section" className="space-y-1.5">
+              <div className="flex flex-wrap items-center justify-between gap-1">
+                <span className="text-xs font-medium text-foreground">
+                  选择初始伙伴精灵 <span className="text-destructive">*</span>
+                </span>
+              </div>
+              <div
+                className={`flex items-center justify-between gap-3 rounded-lg border px-3 py-2.5 transition-colors ${
+                  selectedStarterSpec
+                    ? 'border-primary/45 bg-primary/5'
+                    : 'border-dashed border-border/80 bg-muted/25'
+                }`}
+              >
+                <div className="flex min-w-0 items-center gap-3">
+                  {selectedStarterSpec ? (
+                    <PokemonAvatar
+                      spec={selectedStarterSpec}
+                      label={selectedStarterSpec.name}
+                      size="xl"
+                      boxClassName="h-12 w-12"
+                    />
+                  ) : (
+                    <button
+                      type="button"
+                      data-testid="agent-create-starter-placeholder"
+                      aria-label="挑选伙伴"
+                      onClick={() => setStarterPickerOpen(true)}
+                      className="flex h-12 w-12 shrink-0 cursor-pointer items-center justify-center rounded-lg border border-dashed border-border/75 bg-background/80 text-muted-foreground/70 transition-colors hover:border-primary/50 hover:text-primary"
+                    >
+                      <PixelDinoMark className="h-6 w-6 opacity-75" />
+                    </button>
+                  )}
+
+                  {selectedStarterSpec && (
+                    <div className="flex min-w-0 items-center gap-1.5">
+                      <span
+                        data-testid="agent-create-starter-name"
+                        className="truncate text-xs font-semibold text-foreground"
+                      >
+                        {selectedStarterSpec.name}
+                      </span>
+                      <span className="font-pixel shrink-0 rounded bg-muted px-1 py-0.5 text-[9px] text-muted-foreground">
+                        #{String(selectedStarterSpec.id).padStart(4, '0')}
+                      </span>
+                    </div>
+                  )}
+                </div>
+
+                <button
+                  type="button"
+                  data-testid="agent-create-pick-starter"
+                  onClick={() => setStarterPickerOpen(true)}
+                  className={`inline-flex h-8 shrink-0 items-center rounded-md border px-2.5 text-xs font-medium transition-colors ${
+                    selectedStarterSpec
+                      ? 'border-border/75 bg-background text-foreground hover:border-primary/50 hover:bg-accent'
+                      : 'border-primary/60 bg-primary/15 text-primary hover:bg-primary/25'
+                  }`}
+                >
+                  {selectedStarterSpec ? '重选伙伴' : '挑选伙伴'}
+                </button>
+              </div>
+            </div>
+
             {/* Name */}
             <div className="space-y-1">
               <label htmlFor="agent-create-name" className="block text-xs font-medium text-foreground">
@@ -492,8 +575,9 @@ export default function AgentCreateModal({
             <button
               type="submit"
               data-testid="agent-create-submit"
-              disabled={submitting}
-              className="friday-pixel-btn inline-flex h-8 items-center gap-1.5 bg-primary px-3.5 text-xs font-medium text-primary-foreground transition-opacity hover:opacity-90 disabled:opacity-50"
+              disabled={submitting || avatarPokemonId === null}
+              title={avatarPokemonId === null ? '请先选择初始伙伴精灵' : undefined}
+              className="friday-pixel-btn inline-flex h-8 items-center gap-1.5 bg-primary px-3.5 text-xs font-medium text-primary-foreground transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-45"
             >
               {submitting && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
               <span>创建人员</span>
@@ -502,5 +586,22 @@ export default function AgentCreateModal({
         </form>
       </div>
     </div>
+
+      {starterPickerOpen && (
+        <PokemonAvatarPickerModal
+          open
+          title="挑选伙伴精灵"
+          mode="pokemon-only"
+          hideRandom
+          currentPokemonId={avatarPokemonId}
+          onSelectPokemon={(pokemonId) => {
+            setAvatarPokemonId(pokemonId);
+            setStarterPickerOpen(false);
+            setErrorMessage((prev) => (prev === '请先选择初始伙伴精灵' ? null : prev));
+          }}
+          onClose={() => setStarterPickerOpen(false)}
+        />
+      )}
+    </>
   );
 }

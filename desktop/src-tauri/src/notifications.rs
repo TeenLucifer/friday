@@ -10,15 +10,381 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use chrono::Utc;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager, Wry};
 #[cfg(not(target_os = "macos"))]
 use tauri_plugin_notification::NotificationExt;
-#[cfg(target_os = "macos")]
 use tauri_plugin_opener::OpenerExt;
 
 use crate::config::{append_app_log, dispatch_token_path, workbench_url, DesktopConfig};
 use crate::tray::AppState;
+
+const FOCUS_CLIENT_TIMEOUT: Duration = Duration::from_millis(800);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotificationClickTarget {
+    pub port: u16,
+    pub channel_id: Option<String>,
+    pub message_id: Option<i64>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct FocusClientRequest<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    channel_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    message_id: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FocusClientResponse {
+    #[serde(default)]
+    focused_existing: bool,
+    #[serde(default)]
+    client_count: usize,
+}
+
+fn percent_decode_query_value(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                if let (Some(hi), Some(lo)) = (
+                    (bytes[i + 1] as char).to_digit(16),
+                    (bytes[i + 2] as char).to_digit(16),
+                ) {
+                    out.push(((hi << 4) | lo) as u8);
+                    i += 3;
+                } else {
+                    out.push(b'%');
+                    i += 1;
+                }
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Parses port, `channelId`, and `messageId` from a notification deep-link URL
+/// (e.g. `http://friday.localhost:3001/?openGroup=1&channelId=project%3Alocal%3Atask-management&messageId=42`).
+pub fn parse_notification_click_url(url: &str, fallback_port: u16) -> NotificationClickTarget {
+    let trimmed = url.trim();
+    let without_fragment = trimmed.split('#').next().unwrap_or(trimmed);
+    let (before_query, query_opt) = match without_fragment.split_once('?') {
+        Some((head, q)) => (head, Some(q)),
+        None => (without_fragment, None),
+    };
+
+    let after_scheme = before_query
+        .strip_prefix("http://")
+        .or_else(|| before_query.strip_prefix("https://"))
+        .unwrap_or(before_query);
+    let authority = after_scheme.split('/').next().unwrap_or("");
+    let port = authority
+        .rsplit_once(':')
+        .and_then(|(_, port_str)| port_str.parse::<u16>().ok())
+        .filter(|&p| p > 0)
+        .unwrap_or(fallback_port);
+
+    let mut channel_id = None;
+    let mut message_id = None;
+
+    if let Some(query) = query_opt {
+        for pair in query.split('&') {
+            if pair.is_empty() {
+                continue;
+            }
+            let (raw_key, raw_val) = match pair.split_once('=') {
+                Some((k, v)) => (k, v),
+                None => (pair, ""),
+            };
+            match raw_key {
+                "channelId" => {
+                    let decoded = percent_decode_query_value(raw_val);
+                    let clean = decoded.trim();
+                    if !clean.is_empty() {
+                        channel_id = Some(clean.to_string());
+                    }
+                }
+                "messageId" => {
+                    let decoded = percent_decode_query_value(raw_val);
+                    if let Ok(parsed) = decoded.trim().parse::<i64>() {
+                        if parsed > 0 {
+                            message_id = Some(parsed);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    NotificationClickTarget {
+        port,
+        channel_id,
+        message_id,
+    }
+}
+
+fn request_focus_existing_client(target: &NotificationClickTarget) -> bool {
+    let url = format!("http://127.0.0.1:{}/api/group/focus-client", target.port);
+    let token = fs::read_to_string(dispatch_token_path())
+        .ok()
+        .map(|raw| raw.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(FOCUS_CLIENT_TIMEOUT)
+        .timeout_read(FOCUS_CLIENT_TIMEOUT)
+        .timeout(FOCUS_CLIENT_TIMEOUT)
+        .build();
+
+    let mut req = agent.post(&url);
+    if let Some(ref tok) = token {
+        req = req.set("X-Dispatch-Token", tok);
+    }
+
+    let payload = FocusClientRequest {
+        channel_id: target.channel_id.as_deref(),
+        message_id: target.message_id,
+    };
+
+    match req.send_json(&payload) {
+        Ok(resp) if (200..300).contains(&resp.status()) => {
+            match resp.into_json::<FocusClientResponse>() {
+                Ok(parsed) => {
+                    append_app_log(&format!(
+                        "POST /api/group/focus-client responded: focusedExisting={} clientCount={} channelId={:?}",
+                        parsed.focused_existing, parsed.client_count, target.channel_id
+                    ));
+                    parsed.focused_existing
+                }
+                Err(err) => {
+                    append_app_log(&format!(
+                        "Failed to parse /api/group/focus-client response: {err}"
+                    ));
+                    false
+                }
+            }
+        }
+        Ok(resp) => {
+            append_app_log(&format!(
+                "POST /api/group/focus-client returned HTTP {}",
+                resp.status()
+            ));
+            false
+        }
+        Err(err) => {
+            append_app_log(&format!(
+                "POST /api/group/focus-client failed (will fallback to open_url): {err}"
+            ));
+            false
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+const MACOS_BROWSER_ORDER: [&str; 5] = [
+    "Google Chrome",
+    "Arc",
+    "Safari",
+    "Microsoft Edge",
+    "Brave Browser",
+];
+
+#[cfg(target_os = "macos")]
+pub fn build_single_browser_focus_script(browser: &str, port: u16) -> String {
+    let url_matcher = format!(
+        r##"on isFridayUrl(u)
+    if u is missing value then return false
+    set s to u as text
+    set hosts to {{"friday.localhost:{port}", "127.0.0.1:{port}", "localhost:{port}"}}
+    repeat with h in hosts
+        set hText to h as text
+        if (s contains ("//" & hText & "/")) or (s contains ("//" & hText & "?")) or (s contains ("//" & hText & "#")) or (s ends with ("//" & hText)) then
+            return true
+        end if
+    end repeat
+    return false
+end isFridayUrl"##
+    );
+
+    match browser {
+        "Safari" => format!(
+            r#"{url_matcher}
+tell application "Safari"
+    repeat with w in windows
+        repeat with t in tabs of w
+            if my isFridayUrl(URL of t) then
+                set current tab of w to t
+                set index of w to 1
+                activate
+                return "FOUND"
+            end if
+        end repeat
+    end repeat
+end tell
+return ""
+"#
+        ),
+        "Arc" => format!(
+            r#"{url_matcher}
+tell application "Arc"
+    repeat with w in windows
+        repeat with t in tabs of w
+            if my isFridayUrl(URL of t) then
+                tell t to select
+                set index of w to 1
+                activate
+                return "FOUND"
+            end if
+        end repeat
+    end repeat
+end tell
+return ""
+"#
+        ),
+        _ => format!(
+            r#"{url_matcher}
+tell application "{browser}"
+    repeat with w in windows
+        set tabIdx to 0
+        repeat with t in tabs of w
+            set tabIdx to tabIdx + 1
+            if my isFridayUrl(URL of t) then
+                set active tab index of w to tabIdx
+                set index of w to 1
+                activate
+                return "FOUND"
+            end if
+        end repeat
+    end repeat
+end tell
+return ""
+"#
+        ),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn list_running_macos_browsers() -> Vec<&'static str> {
+    let output = match std::process::Command::new("osascript")
+        .args([
+            "-e",
+            r#"tell application "System Events" to get name of every application process"#,
+        ])
+        .output()
+    {
+        Ok(out) if out.status.success() => out,
+        Ok(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            append_app_log(&format!(
+                "System Events browser list exited with {}: {stderr}",
+                out.status
+            ));
+            return Vec::new();
+        }
+        Err(err) => {
+            append_app_log(&format!("Failed to list running browsers via osascript: {err}"));
+            return Vec::new();
+        }
+    };
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let running_names: Vec<&str> = stdout.split(',').map(str::trim).collect();
+    MACOS_BROWSER_ORDER
+        .iter()
+        .copied()
+        .filter(|browser| running_names.iter().any(|name| name == browser))
+        .collect()
+}
+
+#[cfg(target_os = "macos")]
+fn focus_existing_macos_browser_tab(port: u16) -> bool {
+    let running_browsers = list_running_macos_browsers();
+    if running_browsers.is_empty() {
+        append_app_log(&format!(
+            "No supported macOS browsers currently running for port={port}; will fallback to open_url"
+        ));
+        return false;
+    }
+
+    for browser in running_browsers {
+        let script = build_single_browser_focus_script(browser, port);
+        match std::process::Command::new("osascript")
+            .arg("-e")
+            .arg(&script)
+            .output()
+        {
+            Ok(output) if output.status.success() => {
+                if String::from_utf8_lossy(&output.stdout).trim() == "FOUND" {
+                    append_app_log(&format!(
+                        "Activated existing FRIDAY browser tab via osascript (browser={browser}, port={port})"
+                    ));
+                    return true;
+                }
+            }
+            Ok(output) => {
+                let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                append_app_log(&format!(
+                    "osascript check for {browser} exited with {}: {stderr}",
+                    output.status
+                ));
+            }
+            Err(err) => {
+                append_app_log(&format!(
+                    "Failed to invoke osascript for {browser}: {err}"
+                ));
+            }
+        }
+    }
+
+    append_app_log(&format!(
+        "No existing FRIDAY browser tab found across running browsers for port={port}; will fallback to open_url"
+    ));
+    false
+}
+
+/// Handles a click on a native notification: first tries to focus an already-open FRIDAY
+/// workbench tab via `POST /api/group/focus-client` + existing browser tab activation,
+/// falling back to opening a new browser tab only when no existing tab can be focused.
+pub fn handle_notification_click(app: &AppHandle<Wry>, url: &str) {
+    let fallback_port = {
+        let state = app.state::<AppState>();
+        let guard = state.config.lock().unwrap();
+        guard.port
+    };
+    let target = parse_notification_click_url(url, fallback_port);
+    let focused_existing = request_focus_existing_client(&target);
+
+    if focused_existing {
+        #[cfg(target_os = "macos")]
+        {
+            if focus_existing_macos_browser_tab(target.port) {
+                return;
+            }
+        }
+    }
+
+    append_app_log(&format!("Opening notification target URL in browser: {url}"));
+    if let Err(err) = app.opener().open_url(url, None::<&str>) {
+        append_app_log(&format!(
+            "Failed to open notification URL {url} in browser: {err}"
+        ));
+    }
+}
 
 #[cfg(target_os = "macos")]
 mod mac_native {
@@ -61,12 +427,7 @@ mod mac_native {
         }
         if let Some(app) = APP_HANDLE.get().cloned() {
             std::thread::spawn(move || {
-                append_app_log(&format!("Opening notification target URL in browser: {url}"));
-                if let Err(err) = app.opener().open_url(&url, None::<&str>) {
-                    append_app_log(&format!(
-                        "Failed to open notification URL {url} in browser: {err}"
-                    ));
-                }
+                handle_notification_click(&app, &url);
             });
         }
     }
@@ -265,6 +626,8 @@ impl SseParser {
 pub struct GroupNotificationEvent {
     #[serde(default)]
     pub id: String,
+    #[serde(default, rename = "channelId")]
+    pub channel_id: Option<String>,
     #[serde(default)]
     pub message_id: i64,
     #[serde(default)]
@@ -343,6 +706,15 @@ fn percent_encode_query_value(input: &str) -> String {
 pub fn build_notification_url(cfg: &DesktopConfig, event: &GroupNotificationEvent) -> String {
     let mut url = format!("{}/?openGroup=1", workbench_url(cfg));
 
+    if let Some(channel_id) = event
+        .channel_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        url.push_str("&channelId=");
+        url.push_str(&percent_encode_query_value(channel_id));
+    }
     if event.message_id > 0 {
         url.push_str(&format!("&messageId={}", event.message_id));
     }
@@ -604,7 +976,7 @@ mod tests {
         assert_eq!(parser.feed_line("event: notification\n"), None);
         assert_eq!(
             parser.feed_line(
-                "data: {\"id\":\"notif-1\",\"messageId\":42,\"title\":\"星期五 · 工作群提醒\",\"body\":\"需要您确认发布\",\"reason\":\"owner_mention\",\"target\":\"desktop\",\"taskId\":\"friday-desktop\",\"sessionId\":\"sess-9\",\"nodeId\":\"local\"}\n"
+                "data: {\"id\":\"notif-1\",\"channelId\":\"project:local:friday-desktop\",\"messageId\":42,\"title\":\"星期五 · 工作群提醒\",\"body\":\"需要您确认发布\",\"reason\":\"owner_mention\",\"target\":\"desktop\",\"taskId\":\"friday-desktop\",\"sessionId\":\"sess-9\",\"nodeId\":\"local\"}\n"
             ),
             None
         );
@@ -615,6 +987,10 @@ mod tests {
 
         let parsed = parse_notification_frame(&frame).expect("valid notification JSON");
         assert_eq!(parsed.id, "notif-1");
+        assert_eq!(
+            parsed.channel_id.as_deref(),
+            Some("project:local:friday-desktop")
+        );
         assert_eq!(parsed.message_id, 42);
         assert_eq!(parsed.title, "星期五 · 工作群提醒");
         assert_eq!(parsed.body, "需要您确认发布");
@@ -648,6 +1024,7 @@ mod tests {
     fn notification_title_and_body_formatting() {
         let ev = GroupNotificationEvent {
             id: "1".to_string(),
+            channel_id: None,
             message_id: 1,
             title: "星期五 · 工作群提醒".to_string(),
             body: "  请拍板方案 B  ".to_string(),
@@ -694,6 +1071,7 @@ mod tests {
 
         let minimal = GroupNotificationEvent {
             id: "n1".to_string(),
+            channel_id: None,
             message_id: 0,
             title: String::new(),
             body: String::new(),
@@ -715,6 +1093,7 @@ mod tests {
         );
 
         let full = GroupNotificationEvent {
+            channel_id: Some("project:local:task-management".to_string()),
             message_id: 99,
             task_id: Some("task management/v1".to_string()),
             session_id: Some("abc-123".to_string()),
@@ -723,7 +1102,7 @@ mod tests {
         };
         assert_eq!(
             build_notification_url(&cfg, &full),
-            "http://friday.localhost:3001/?openGroup=1&messageId=99&taskId=task%20management%2Fv1&sessionId=abc-123&nodeId=win-node"
+            "http://friday.localhost:3001/?openGroup=1&channelId=project%3Alocal%3Atask-management&messageId=99&taskId=task%20management%2Fv1&sessionId=abc-123&nodeId=win-node"
         );
 
         let custom_cfg = DesktopConfig {
@@ -733,8 +1112,77 @@ mod tests {
         };
         assert_eq!(
             build_notification_url(&custom_cfg, &full),
-            "http://10.10.24.218:3019/?openGroup=1&messageId=99&taskId=task%20management%2Fv1&sessionId=abc-123&nodeId=win-node"
+            "http://10.10.24.218:3019/?openGroup=1&channelId=project%3Alocal%3Atask-management&messageId=99&taskId=task%20management%2Fv1&sessionId=abc-123&nodeId=win-node"
         );
+    }
+
+    #[test]
+    fn parse_notification_click_url_extracts_port_channel_and_message() {
+        let parsed = parse_notification_click_url(
+            "http://friday.localhost:3001/?openGroup=1&channelId=project%3Alocal%3Atask-management&messageId=1400&taskId=friday-desktop",
+            3099,
+        );
+        assert_eq!(
+            parsed,
+            NotificationClickTarget {
+                port: 3001,
+                channel_id: Some("project:local:task-management".to_string()),
+                message_id: Some(1400),
+            }
+        );
+
+        let dm_parsed = parse_notification_click_url(
+            "http://127.0.0.1:3019/?openGroup=1&channelId=dm%3Aagent%3Alocal%3Adev-4#bottom",
+            3001,
+        );
+        assert_eq!(
+            dm_parsed,
+            NotificationClickTarget {
+                port: 3019,
+                channel_id: Some("dm:agent:local:dev-4".to_string()),
+                message_id: None,
+            }
+        );
+
+        let fallback = parse_notification_click_url("http://friday.localhost/?openGroup=1", 3001);
+        assert_eq!(
+            fallback,
+            NotificationClickTarget {
+                port: 3001,
+                channel_id: None,
+                message_id: None,
+            }
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_browser_focus_scripts_cover_all_supported_browsers() {
+        assert_eq!(
+            MACOS_BROWSER_ORDER,
+            [
+                "Google Chrome",
+                "Arc",
+                "Safari",
+                "Microsoft Edge",
+                "Brave Browser"
+            ]
+        );
+        for browser in MACOS_BROWSER_ORDER {
+            let script = build_single_browser_focus_script(browser, 3001);
+            assert!(script.contains("friday.localhost:3001"));
+            assert!(script.contains("127.0.0.1:3001"));
+            assert!(script.contains("localhost:3001"));
+            assert!(
+                script.contains(&format!("tell application \"{browser}\"")),
+                "missing literal tell block for {browser}"
+            );
+        }
+        assert!(build_single_browser_focus_script("Google Chrome", 3001)
+            .contains("set active tab index of w to tabIdx"));
+        assert!(build_single_browser_focus_script("Safari", 3001)
+            .contains("set current tab of w to t"));
+        assert!(build_single_browser_focus_script("Arc", 3001).contains("tell t to select"));
     }
 
     #[test]

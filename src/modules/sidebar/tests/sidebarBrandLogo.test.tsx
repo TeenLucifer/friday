@@ -4,7 +4,7 @@ import { cleanup, render, screen } from '@testing-library/react';
 import type { TFunction } from 'i18next';
 import { afterEach, test, vi } from 'vitest';
 
-import { PixelDinoMark } from '@/modules/sidebar/FridayBrandLogo';
+import { PixelDinoMark, PixelPokeBallBrandMark } from '@/modules/sidebar/FridayBrandLogo';
 import SidebarHeader from '@/modules/sidebar/SidebarHeader';
 import { buildNodeShellWebSocketUrl } from '@/shared/nodeRouting';
 
@@ -38,11 +38,13 @@ test('SidebarHeader renders crisp pixel FRIDAY brand logo instead of Workbench t
   for (const logo of logos) {
     assert.equal(logo.getAttribute('shape-rendering'), 'crispEdges');
     assert.equal(logo.getAttribute('viewBox'), '0 0 174 38');
-    // Body uses currentColor to follow light/dark theme; emerald dot switches via Tailwind light/dark classes.
-    const paths = logo.querySelectorAll('path');
-    assert.equal(paths.length, 2);
-    assert.equal(paths[0]?.getAttribute('fill'), 'currentColor');
-    assert.equal(paths[1]?.getAttribute('fill'), 'currentColor');
+    // Color pixel Poké Ball + currentColor FRIDAY wordmark + emerald online dot.
+    const pokeballGroup = logo.querySelector('[data-testid="friday-brand-pokeball"]');
+    assert.ok(pokeballGroup);
+    assert.ok(pokeballGroup?.querySelector('path[fill="#dc2626"]'));
+    assert.ok(pokeballGroup?.querySelector('path[fill="#f8fafc"]'));
+    const wordmark = logo.querySelector('[data-testid="friday-brand-wordmark"]');
+    assert.equal(wordmark?.getAttribute('fill'), 'currentColor');
     const dot = logo.querySelector('[data-testid="friday-online-dot"]');
     assert.ok(dot);
     assert.ok((dot.getAttribute('class') ?? '').includes('fill-[#16A34A]'));
@@ -68,13 +70,21 @@ test('buildNodeShellWebSocketUrl preserves friday.localhost:3001 origin for loca
   );
 });
 
-test('PixelDinoMark renders crisp 36x38 silhouette for empty states', () => {
-  const { container } = render(<PixelDinoMark />);
-  const svg = container.querySelector('[data-testid="pixel-dino-mark"]');
-  assert.ok(svg);
-  assert.equal(svg?.getAttribute('viewBox'), '0 0 36 38');
-  assert.equal(svg?.getAttribute('shape-rendering'), 'crispEdges');
-  assert.ok(svg?.querySelector('path')?.getAttribute('fill') === 'currentColor');
+test('PixelDinoMark / PixelPokeBallBrandMark renders 16x16 mono silhouette by default and red-white color variant on demand', () => {
+  const { container, rerender } = render(<PixelDinoMark />);
+  const monoSvg = container.querySelector('[data-testid="pixel-dino-mark"]');
+  assert.ok(monoSvg);
+  assert.equal(monoSvg?.getAttribute('viewBox'), '0 0 16 16');
+  assert.equal(monoSvg?.getAttribute('shape-rendering'), 'crispEdges');
+  assert.equal(monoSvg?.getAttribute('data-brand-variant'), 'mono');
+  assert.equal(monoSvg?.querySelector('path')?.getAttribute('fill'), 'currentColor');
+
+  rerender(<PixelPokeBallBrandMark variant="color" />);
+  const colorSvg = container.querySelector('[data-testid="pixel-dino-mark"]');
+  assert.ok(colorSvg);
+  assert.equal(colorSvg?.getAttribute('data-brand-variant'), 'color');
+  assert.ok(colorSvg?.querySelector('path[fill="#dc2626"]'));
+  assert.ok(colorSvg?.querySelector('path[fill="#f8fafc"]'));
 });
 
 test('SidebarHeader renders minimalist desktop drawer title and pixel node badge when drawerTitle is set', () => {

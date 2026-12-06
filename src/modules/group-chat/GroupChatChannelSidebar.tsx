@@ -9,9 +9,11 @@ import {
 } from '@/modules/group-chat/agentAvatarIndex';
 import {
   formatOwnerDisplayName,
+  getMemberBusyKey,
   isProjectGroupChannel,
   resolveBusyChannelByMember,
   resolveChannelDisplay,
+  resolveProjectChannelTarget,
 } from '@/modules/group-chat/channelDisplay';
 import { GroupChannelAvatar, PokemonAvatar, readAvatarPokemonId } from '@/modules/group-chat/GroupChatAvatar';
 import { LOCAL_NODE_ID } from '@/shared/nodeRouting';
@@ -148,15 +150,26 @@ function resolveLastSenderDisplayName(
   display: ReturnType<typeof resolveChannelDisplay>,
   agentAvatarIndex?: AgentAvatarIndex | null,
   messagesByChannel?: Record<string, GroupMessage[]>,
+  knownUserDisplayNames?: ReadonlySet<string>,
 ): string | null {
   const rawSender = channel.lastSenderName?.trim() || '';
   if (!rawSender) return null;
-  if (STATIC_SENDER_NAMES.has(rawSender)) return rawSender;
+
+  const userParticipantLabel =
+    channel.participants.find((p) => p.kind === 'user')?.label?.trim() || null;
 
   // 1. When messages for this channel are already loaded, resolve directly from the latest message's authoritative identity.
   const loaded = messagesByChannel?.[channel.id];
   if (loaded && loaded.length > 0) {
     const lastMsg = loaded[loaded.length - 1];
+    if (lastMsg?.senderType === 'user') {
+      const msgSender = lastMsg.senderName?.trim() || '';
+      if (msgSender && msgSender !== '我') return msgSender;
+      return userParticipantLabel || msgSender || rawSender;
+    }
+    if (lastMsg?.senderType === 'system') {
+      return lastMsg.senderName?.trim() || rawSender;
+    }
     if (lastMsg && (lastMsg.senderType === 'member' || lastMsg.senderType === 'owner')) {
       const msgNode = normalizeAvatarNodeId(lastMsg.senderType === 'owner' ? LOCAL_NODE_ID : lastMsg.nodeId);
       const meta = lookupAuthoritativeAgentMeta(
@@ -183,6 +196,20 @@ function resolveLastSenderDisplayName(
         if (latestName) return latestName;
       }
     }
+  }
+
+  // 1b. Preserve boss / custom user display name (e.g. "黄皮耗子") and system senders without falling through to DM peer rename fallback.
+  if (userParticipantLabel && rawSender === userParticipantLabel) {
+    return userParticipantLabel;
+  }
+  if (knownUserDisplayNames?.has(rawSender)) {
+    return rawSender;
+  }
+  if (STATIC_SENDER_NAMES.has(rawSender)) {
+    if (rawSender === '我' && userParticipantLabel) {
+      return userParticipantLabel;
+    }
+    return rawSender;
   }
 
   // 2. Match against channel participants whose `label` is already hydrated with the latest agent name.
@@ -323,10 +350,141 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
     }
   }, [channels, hiddenMap, unhideChannels]);
 
+  const knownUserDisplayNames = useMemo(() => {
+    const names = new Set<string>();
+    for (const ch of channels) {
+      for (const participant of ch.participants) {
+        if (participant.kind === 'user' && participant.label?.trim()) {
+          names.add(participant.label.trim());
+        }
+      }
+    }
+    return names;
+  }, [channels]);
+
   const busyChannelByMember = useMemo(
     () => resolveBusyChannelByMember(channels, members, messagesByChannel),
     [channels, members, messagesByChannel],
   );
+
+  const busyMembersByGroupChannel = useMemo(() => {
+    const result = new Map<string, string[]>();
+    if (channels.length === 0 || members.length === 0) return result;
+
+    const groupChannelById = new Map<string, GroupChannelSummary>();
+    const projectChannels: GroupChannelSummary[] = [];
+    for (const ch of channels) {
+      const isProject = isProjectGroupChannel(ch);
+      if (ch.kind === 'group' || isProject) {
+        groupChannelById.set(ch.id, ch);
+        if (isProject) {
+          projectChannels.push(ch);
+        }
+      }
+    }
+    if (groupChannelById.size === 0) return result;
+
+    const resolveMemberBusyDisplayName = (
+      member: GroupMemberRecord,
+      channel: GroupChannelSummary,
+    ): string => {
+      const isOwner = member.role === 'owner' || member.taskId === '_friday';
+      const memberNode = normalizeAvatarNodeId(isOwner ? LOCAL_NODE_ID : member.nodeId);
+      const authMeta = lookupAuthoritativeAgentMeta(
+        {
+          nodeId: memberNode,
+          taskId: isOwner ? '_friday' : member.taskId,
+          sessionId: member.sessionId,
+        },
+        agentAvatarIndex,
+      );
+      if (authMeta?.name?.trim()) {
+        return isOwner ? formatOwnerDisplayName(authMeta.name) : authMeta.name.trim();
+      }
+      if (isOwner) {
+        return formatOwnerDisplayName(member.sessionLabel);
+      }
+      const matchedParticipant = channel.participants.find((p) => {
+        if (p.kind === 'user') return false;
+        if (normalizeAvatarNodeId(p.nodeId) !== memberNode) return false;
+        if (member.sessionId?.trim() && p.sessionId?.trim()) {
+          return p.sessionId.trim().toLowerCase() === member.sessionId.trim().toLowerCase();
+        }
+        return Boolean(member.taskId && p.taskId === member.taskId);
+      });
+      return (
+        matchedParticipant?.label?.trim()
+        || member.sessionLabel?.trim()
+        || member.taskTitle?.trim()
+        || member.taskId
+        || '成员'
+      );
+    };
+
+    const findFallbackProjectChannel = (member: GroupMemberRecord): GroupChannelSummary | null => {
+      const memberNode = normalizeAvatarNodeId(member.nodeId);
+      const memberTaskId = member.taskId?.trim() || '';
+      const memberSessionId = member.sessionId?.trim().toLowerCase() || '';
+
+      for (const ch of projectChannels) {
+        const matchedByParticipant = ch.participants.some((p) => {
+          if (p.kind === 'user') return false;
+          if (normalizeAvatarNodeId(p.nodeId) !== memberNode) return false;
+          if (memberSessionId && p.sessionId?.trim()) {
+            return p.sessionId.trim().toLowerCase() === memberSessionId;
+          }
+          return Boolean(memberTaskId && p.taskId?.trim() === memberTaskId);
+        });
+        if (matchedByParticipant) return ch;
+      }
+
+      if (!memberTaskId) return null;
+      for (const ch of projectChannels) {
+        const target = resolveProjectChannelTarget(ch);
+        if (
+          target
+          && normalizeAvatarNodeId(target.nodeId) === memberNode
+          && target.taskId === memberTaskId
+        ) {
+          return ch;
+        }
+      }
+      return null;
+    };
+
+    const seenMemberKeys = new Set<string>();
+    for (const member of members) {
+      if (!member.alive || !member.busy) continue;
+      const memberKey = getMemberBusyKey(member);
+      if (seenMemberKeys.has(memberKey)) continue;
+      seenMemberKeys.add(memberKey);
+
+      let targetChannel: GroupChannelSummary | null = null;
+      const attributedChannelId = busyChannelByMember.get(memberKey);
+      if (attributedChannelId) {
+        // Strictly respect resolved attribution (if attributed to a DM, do not light up any group).
+        targetChannel = groupChannelById.get(attributedChannelId) ?? null;
+      } else {
+        const isOwner = member.role === 'owner' || member.taskId === '_friday';
+        if (!isOwner) {
+          targetChannel = findFallbackProjectChannel(member);
+        }
+      }
+
+      if (!targetChannel) continue;
+      const displayName = resolveMemberBusyDisplayName(member, targetChannel);
+      const existing = result.get(targetChannel.id);
+      if (existing) {
+        if (!existing.includes(displayName)) {
+          existing.push(displayName);
+        }
+      } else {
+        result.set(targetChannel.id, [displayName]);
+      }
+    }
+
+    return result;
+  }, [agentAvatarIndex, busyChannelByMember, channels, members]);
 
   const mainGroupChannel = filteredChannels.find((ch) => ch.id === GROUP_MAIN_CHANNEL_ID) ?? null;
   const projectGroupChannels = useMemo(() => {
@@ -428,7 +586,9 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
     const isActive = channel.id === activeChannelId;
     const isMainGroup = channel.id === GROUP_MAIN_CHANNEL_ID;
     const isProjectGroup = isProjectGroupChannel(channel);
+    const isGroupRow = channel.kind === 'group' || isProjectGroup;
     const isPinned = !isMainGroup && pinnedSet.has(channel.id);
+    const busyMemberNames = isGroupRow ? (busyMembersByGroupChannel.get(channel.id) ?? []) : [];
     const display = resolveChannelDisplay(channel);
     const timeLabel = formatShortChannelTime(channel.lastMessageAt);
     const projectAgentCount = isProjectGroup
@@ -439,6 +599,7 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
       display,
       agentAvatarIndex,
       messagesByChannel,
+      knownUserDisplayNames,
     );
     const subtitle = channel.lastMessagePreview
       ? (resolvedLastSender ? `${resolvedLastSender}: ${channel.lastMessagePreview}` : channel.lastMessagePreview)
@@ -483,6 +644,9 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
             members={members}
             agentAvatarIndex={agentAvatarIndex}
             busyChannelByMember={busyChannelByMember}
+            groupBusyTooltip={
+              busyMemberNames.length > 0 ? `${busyMemberNames.join('、')} 正在处理中…` : undefined
+            }
             size="md"
           />
 

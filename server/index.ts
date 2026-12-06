@@ -44,6 +44,7 @@ import { fileTreeRoutes } from './modules/file-tree/index.js';
 import { createAgentsModule } from './modules/agents/index.js';
 import { createTasksModule } from './modules/tasks/index.js';
 import { createGroupChatModule } from './modules/group-chat/index.js';
+import { createImBridgeModule } from './modules/im-bridge/index.js';
 import { initializeDatabase, sessionsDb } from './modules/database/index.js';
 import { configureWebPush } from './modules/notifications/index.js';
 
@@ -105,6 +106,11 @@ const groupChatModule = createGroupChatModule({
     nodesService: nodesModule.service,
     serverPort: INITIAL_SERVER_PORT,
     resolveProviderSessionId: resolveShellProviderSessionId,
+});
+const imBridgeModule = createImBridgeModule({
+    groupChatService: groupChatModule.service,
+    agentsService: agentsModule.service,
+    appRoot: APP_ROOT,
 });
 tasksModule.setEnsureProjectGroupChannel((input) => groupChatModule.service.ensureProjectGroupChannel(input));
 tasksModule.setSyncProjectGroupChannel((input) => groupChatModule.service.syncProjectGroupChannel(input));
@@ -226,6 +232,9 @@ app.use('/api', validateApiKey);
 
 // Agent group chat REST API & SSE desktop notification stream
 app.use('/api/group', groupChatModule.router);
+
+// FRIDAY <-> External IM (Feishu) bidirectional bridge REST API (protected)
+app.use('/api/im/feishu', authenticateTokenOrLocalDispatch, parseAuthenticatedBody, imBridgeModule.router);
 
 // Authentication routes (public)
 app.use('/api/auth', parsePublicBody, authRoutes);
@@ -510,11 +519,19 @@ async function startServer() {
                 );
             }
             groupChatModule.start();
+            void imBridgeModule.startIfEnabled().catch((error) => {
+                console.warn('[WARN] Failed to start IM bridge on boot:', getErrorMessage(error));
+            });
         });
 
         await closeSessionsWatcher();
         // Clean up runtime resources on shutdown
         const shutdownRuntimeServices = async () => {
+            try {
+                await imBridgeModule.stop();
+            } catch (err) {
+                console.error('[ImBridge] Error stopping IM bridge during shutdown:', getErrorMessage(err));
+            }
             try {
                 groupChatModule.stop();
             } catch (err) {

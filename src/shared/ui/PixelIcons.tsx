@@ -140,6 +140,15 @@ export const PixelUsersIcon = createPixelIcon(
   + 'M11 8h3v1h-3zM14 9h1v4h-1zM11 13h3v1h-3z',
 );
 
+/** 16x16 slender 1px pixel handheld Pokédex silhouette (Pokédex). */
+export const PixelPokedexIcon = createPixelIcon(
+  'pokedex',
+  'M3 1h10v1H3zM2 2h1v12H2zM13 2h1v12h-1zM3 14h10v1H3z'
+  + 'M4 3h2v2H4zM8 3h1v1H8zM10 3h1v1h-1z'
+  + 'M4 6h8v1H4zM4 7h1v3H4zM11 7h1v3h-1zM4 10h8v1H4z'
+  + 'M4 12h2v1H4zM9 12h3v1H9z',
+);
+
 const POKEBALL_OUTLINE =
   'M5 0h6v1H5zM3 1h2v1H3zM11 1h2v1h-2zM2 2h1v1H2zM13 2h1v1h-1z'
   + 'M1 3h1v2H1zM14 3h1v2h-1zM0 5h1v6H0zM15 5h1v6h-1z'

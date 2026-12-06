@@ -12,6 +12,7 @@ import {
   GROUP_CHANNELS_TABLE_SCHEMA_SQL,
   GROUP_CURSORS_TABLE_SCHEMA_SQL,
   GROUP_MESSAGES_TABLE_SCHEMA_SQL,
+  IM_BRIDGE_TABLES_SCHEMA_SQL,
   LAST_SCANNED_AT_SQL,
   NOTIFICATION_CHANNEL_ENDPOINTS_TABLE_SCHEMA_SQL,
   PROJECTS_TABLE_SCHEMA_SQL,
@@ -519,6 +520,39 @@ const addGroupChannelsAvatarColumn = (db: Database): void => {
   addColumnToTableIfNotExists(db, 'group_channels', columnNames, 'avatar', 'TEXT');
 };
 
+const addGroupChannelsProjectRefColumns = (db: Database): void => {
+  if (!tableExists(db, 'group_channels')) return;
+  const columnNames = getTableInfo(db, 'group_channels').map((column) => column.name);
+  addColumnToTableIfNotExists(db, 'group_channels', columnNames, 'project_node_id', 'TEXT');
+  addColumnToTableIfNotExists(db, 'group_channels', columnNames, 'project_id', 'TEXT');
+  db.exec('CREATE INDEX IF NOT EXISTS idx_group_channels_project_ref ON group_channels(project_node_id, project_id)');
+
+  // Idempotently backfill project_node_id & project_id for legacy `project:<nodeId>:<taskId>` rows.
+  const legacyRows = db
+    .prepare(
+      "SELECT id FROM group_channels WHERE (project_id IS NULL OR trim(project_id) = '') AND id LIKE 'project:%'",
+    )
+    .all() as Array<{ id: string }>;
+
+  if (legacyRows.length === 0) return;
+  const updateStmt = db.prepare(`
+    UPDATE group_channels
+    SET project_node_id = COALESCE(NULLIF(trim(project_node_id), ''), ?),
+        project_id = ?
+    WHERE id = ?
+  `);
+
+  for (const row of legacyRows) {
+    const rest = row.id.slice('project:'.length);
+    const sepIndex = rest.indexOf(':');
+    if (sepIndex <= 0) continue;
+    const nodeId = rest.slice(0, sepIndex).trim();
+    const projectId = rest.slice(sepIndex + 1).trim();
+    if (!nodeId || !projectId) continue;
+    updateStmt.run(nodeId, projectId, row.id);
+  }
+};
+
 const addGroupMessagesChannelIdColumn = (db: Database): void => {
   const columnNames = getTableInfo(db, 'group_messages').map((column) => column.name);
   addColumnToTableIfNotExists(db, 'group_messages', columnNames, 'channel_id', "TEXT NOT NULL DEFAULT 'group'");
@@ -529,6 +563,26 @@ const addGroupMessagesChannelIdColumn = (db: Database): void => {
 const addGroupMessagesAttachmentsJsonColumn = (db: Database): void => {
   const columnNames = getTableInfo(db, 'group_messages').map((column) => column.name);
   addColumnToTableIfNotExists(db, 'group_messages', columnNames, 'attachments_json', "TEXT NOT NULL DEFAULT '[]'");
+};
+
+/**
+ * Idempotently adds Pokémon progression & evolution columns to `workbench_agents`:
+ * - `exp_tokens`: monotonically accumulated non-cached tokens across sessions
+ * - `session_token_snapshots_json`: `{ [sessionId]: lastObservedNonCachedTokens }` watermark map
+ * - `everstone`: 1 to lock current Pokémon form and hide evolution prompts
+ */
+const addWorkbenchAgentsEvolutionColumns = (db: Database): void => {
+  if (!tableExists(db, 'workbench_agents')) return;
+  const columnNames = getTableInfo(db, 'workbench_agents').map((column) => column.name);
+  addColumnToTableIfNotExists(db, 'workbench_agents', columnNames, 'exp_tokens', 'INTEGER NOT NULL DEFAULT 0');
+  addColumnToTableIfNotExists(
+    db,
+    'workbench_agents',
+    columnNames,
+    'session_token_snapshots_json',
+    "TEXT NOT NULL DEFAULT '{}'",
+  );
+  addColumnToTableIfNotExists(db, 'workbench_agents', columnNames, 'everstone', 'INTEGER NOT NULL DEFAULT 0');
 };
 
 /**
@@ -751,6 +805,7 @@ export const runMigrations = (db: Database) => {
     db.exec(SCHEDULED_MESSAGES_TABLE_SCHEMA_SQL);
     db.exec(GROUP_CHANNELS_TABLE_SCHEMA_SQL);
     addGroupChannelsAvatarColumn(db);
+    addGroupChannelsProjectRefColumns(db);
     db.exec(GROUP_MESSAGES_TABLE_SCHEMA_SQL);
     addGroupMessagesChannelIdColumn(db);
     addGroupMessagesAttachmentsJsonColumn(db);
@@ -758,7 +813,9 @@ export const runMigrations = (db: Database) => {
     db.exec(WORKBENCH_TASKS_TABLES_SCHEMA_SQL);
     upgradeWorkbenchTasksSchema(db);
     db.exec(WORKBENCH_AGENTS_TABLES_SCHEMA_SQL);
+    addWorkbenchAgentsEvolutionColumns(db);
     seedDefaultAgentTemplatesIfNeeded(db);
+    db.exec(IM_BRIDGE_TABLES_SCHEMA_SQL);
 
     db.exec('CREATE INDEX IF NOT EXISTS idx_session_ids_lookup ON sessions(session_id)');
     db.exec('CREATE INDEX IF NOT EXISTS idx_sessions_provider_session_id ON sessions(provider_session_id)');

@@ -283,11 +283,14 @@ CREATE TABLE IF NOT EXISTS group_channels (
     kind TEXT NOT NULL CHECK (kind IN ('group', 'dm')),
     title TEXT NOT NULL,
     avatar TEXT,
+    project_node_id TEXT,
+    project_id TEXT,
     participants_json TEXT NOT NULL DEFAULT '[]',
     created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 CREATE INDEX IF NOT EXISTS idx_group_channels_updated ON group_channels(updated_at DESC);
+-- NOTE: idx_group_channels_project_ref is created in migrations after upgrading legacy group_channels tables.
 INSERT OR IGNORE INTO group_channels (id, kind, title, participants_json)
 VALUES ('group', 'group', '总工作群', '[]');
 `;
@@ -408,6 +411,9 @@ CREATE TABLE IF NOT EXISTS workbench_agents (
     provider TEXT NOT NULL DEFAULT 'agy',
     session_id TEXT,
     avatar_pokemon_id INTEGER,
+    exp_tokens INTEGER NOT NULL DEFAULT 0,
+    session_token_snapshots_json TEXT NOT NULL DEFAULT '{}',
+    everstone INTEGER NOT NULL DEFAULT 0,
     workspace_dir TEXT NOT NULL DEFAULT '',
     launch_cwd TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'archived')),
@@ -446,6 +452,55 @@ CREATE TABLE IF NOT EXISTS workbench_agent_templates (
 CREATE UNIQUE INDEX IF NOT EXISTS idx_workbench_agent_templates_role_name
     ON workbench_agent_templates(role_name)
     WHERE kind = 'role';
+`;
+
+/** Database initialization and migrations create the FRIDAY <-> External IM (Feishu) bridge tables. */
+export const IM_BRIDGE_TABLES_SCHEMA_SQL = `
+CREATE TABLE IF NOT EXISTS im_bridge_settings (
+    platform TEXT PRIMARY KEY NOT NULL DEFAULT 'feishu',
+    enabled INTEGER NOT NULL DEFAULT 0,
+    mode TEXT NOT NULL DEFAULT 'lark-cli' CHECK (mode IN ('lark-cli', 'sdk')),
+    app_id TEXT NOT NULL DEFAULT '',
+    app_secret TEXT NOT NULL DEFAULT '',
+    owner_open_id TEXT NOT NULL DEFAULT '',
+    owner_name TEXT NOT NULL DEFAULT '',
+    default_sync_mode TEXT NOT NULL DEFAULT 'all' CHECK (default_sync_mode IN ('all', 'important')),
+    p2p_target_channel_id TEXT NOT NULL DEFAULT 'group',
+    p2p_chat_id TEXT,
+    updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS im_channel_bindings (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    platform TEXT NOT NULL DEFAULT 'feishu',
+    friday_channel_id TEXT NOT NULL,
+    friday_channel_title TEXT NOT NULL DEFAULT '',
+    friday_channel_kind TEXT NOT NULL DEFAULT 'project' CHECK (friday_channel_kind IN ('group', 'project', 'dm')),
+    external_chat_id TEXT NOT NULL,
+    external_chat_name TEXT NOT NULL DEFAULT '',
+    sync_mode TEXT NOT NULL DEFAULT 'all' CHECK (sync_mode IN ('all', 'important')),
+    enabled INTEGER NOT NULL DEFAULT 1,
+    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE (platform, friday_channel_id),
+    UNIQUE (platform, external_chat_id)
+);
+CREATE INDEX IF NOT EXISTS idx_im_channel_bindings_platform_enabled
+    ON im_channel_bindings(platform, enabled, id ASC);
+
+CREATE TABLE IF NOT EXISTS im_message_map (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    platform TEXT NOT NULL DEFAULT 'feishu',
+    friday_msg_uid TEXT NOT NULL,
+    external_msg_id TEXT NOT NULL,
+    direction TEXT NOT NULL CHECK (direction IN ('in', 'out')),
+    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE (platform, friday_msg_uid, external_msg_id)
+);
+CREATE INDEX IF NOT EXISTS idx_im_message_map_friday_uid
+    ON im_message_map(platform, friday_msg_uid);
+CREATE INDEX IF NOT EXISTS idx_im_message_map_external_id
+    ON im_message_map(platform, external_msg_id);
 `;
 
 export const INIT_SCHEMA_SQL = `
@@ -511,4 +566,6 @@ ${GROUP_CURSORS_TABLE_SCHEMA_SQL}
 ${WORKBENCH_TASKS_TABLES_SCHEMA_SQL}
 
 ${WORKBENCH_AGENTS_TABLES_SCHEMA_SQL}
+
+${IM_BRIDGE_TABLES_SCHEMA_SQL}
 `;

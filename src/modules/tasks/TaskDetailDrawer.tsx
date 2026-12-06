@@ -9,7 +9,6 @@ import {
   Loader2,
   MessageCircle,
   Pencil,
-  Sparkles,
   Trash2,
   UserMinus,
   UserPlus,
@@ -1443,10 +1442,8 @@ export default function TaskDetailDrawer({
                     onClick={() => void handleCloseProject('summarize_and_archive')}
                     className="friday-pixel-btn inline-flex items-center justify-center gap-1.5 bg-primary px-3 py-1.5 text-xs font-medium text-primary-foreground disabled:opacity-50"
                   >
-                    {closingMode === 'summarize_and_archive' ? (
+                    {closingMode === 'summarize_and_archive' && (
                       <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                    ) : (
-                      <Sparkles className="h-3.5 w-3.5" />
                     )}
                     通知成员沉淀总结并归档
                   </button>

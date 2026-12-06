@@ -38,7 +38,20 @@ export { ImageLightboxModal, type ImageLightboxModalProps } from '@/shared/ui/Im
 export { Input } from '@/shared/ui/Input';
 export { LLMProviderLogo } from '@/shared/ui/LLMProviderLogo';
 export { PillBar, Pill } from '@/shared/ui/PillBar';
-export { DINO_PIXEL_PATH, PixelDinoMark } from '@/shared/ui/PixelDinoMark';
+export {
+  DINO_PIXEL_PATH,
+  PixelDinoMark,
+  PixelPokeBallBrandMark,
+  POKEBALL_BELT_PATH,
+  POKEBALL_GLINT_PATH,
+  POKEBALL_HIGHLIGHT_PATH,
+  POKEBALL_LOWER_PATH,
+  POKEBALL_LOWER_SHADE_PATH,
+  POKEBALL_MONO_PATH,
+  POKEBALL_OUTLINE_PATH,
+  POKEBALL_UPPER_PATH,
+  type PixelPokeBallBrandMarkProps,
+} from '@/shared/ui/PixelDinoMark';
 export {
   PixelAtIcon,
   PixelChatIcon,
@@ -52,6 +65,7 @@ export {
   PixelPinOffIcon,
   PixelPlusIcon,
   PixelPokeBallIcon,
+  PixelPokedexIcon,
   PixelSearchIcon,
   PixelSendIcon,
   PixelTaskIcon,

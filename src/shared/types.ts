@@ -1503,7 +1503,7 @@ export type AgentContext = {
 };
 
 /** Identifier of a top-level section in the settings dialog; use it whenever a tab is stored, compared or requested so deep links, the sidebar and the command palette all agree on the same set of names. */
-export type SettingsMainTab = 'agents' | 'appearance' | 'git' | 'api' | 'voice' | 'tasks' | 'browser' | 'notifications' | 'plugins' | 'about';
+export type SettingsMainTab = 'agents' | 'appearance' | 'git' | 'api' | 'voice' | 'tasks' | 'browser' | 'notifications' | 'plugins' | 'im' | 'about';
 
 /** The coding-agent CLI a settings screen is configuring, aliasing LLMProvider so agent-scoped settings read as being about an agent rather than a chat model. */
 export type AgentProvider = LLMProvider;
@@ -2181,11 +2181,13 @@ export type GroupChannelParticipant = {
   label: string;
 };
 
-/** Persisted chat channel record (`group` or `dm:<sortedKeyA>__<sortedKeyB>`). */
+/** Persisted chat channel record (`group`, `project:<uuid>`, or `dm:<sortedKeyA>__<sortedKeyB>`). */
 export type GroupChannelRecord = {
   id: string;
   kind: GroupChannelKind;
   title: string;
+  projectNodeId?: string | null;
+  projectId?: string | null;
   participants: GroupChannelParticipant[];
   createdAt: string;
   updatedAt: string;
@@ -2378,4 +2380,196 @@ export type GroupNotification = {
   senderType: GroupMessageSenderType;
   senderName: string;
   createdAt: string;
+};
+
+/** Transport mode for the FRIDAY <-> Feishu IM bridge. */
+export type FeishuBridgeMode = 'lark-cli' | 'sdk';
+
+/** Outbound sync filter mode for a Feishu bridged channel. */
+export type ImSyncMode = 'all' | 'important';
+
+/** Live runtime connection state of the Feishu IM bridge. */
+export type FeishuBridgeConnectionState =
+  | 'connected'
+  | 'connecting'
+  | 'disconnected'
+  | 'disabled'
+  | 'error';
+
+/** Persisted Feishu IM bridge configuration returned by `GET /api/im/feishu/status` (appSecret is never returned in plaintext). */
+export type FeishuBridgeConfig = {
+  platform?: 'feishu';
+  enabled: boolean;
+  mode: FeishuBridgeMode;
+  appId: string;
+  hasAppSecret: boolean;
+  appSecretMasked?: string | null;
+  ownerOpenId: string;
+  ownerName: string;
+  defaultSyncMode: ImSyncMode;
+  p2pTargetChannelId: string;
+  p2pChatId?: string | null;
+  updatedAt?: string | null;
+};
+
+/** Patch payload accepted by `PUT /api/im/feishu/config`. */
+export type FeishuBridgeConfigPatch = {
+  enabled?: boolean;
+  mode?: FeishuBridgeMode;
+  appId?: string;
+  appSecret?: string;
+  ownerOpenId?: string;
+  ownerName?: string;
+  defaultSyncMode?: ImSyncMode;
+  p2pTargetChannelId?: string;
+};
+
+/** Runtime connectivity and probe metadata returned by `GET /api/im/feishu/status`. */
+export type FeishuBridgeRuntime = {
+  state: FeishuBridgeConnectionState;
+  connected?: boolean;
+  mode?: FeishuBridgeMode;
+  botName?: string | null;
+  botOpenId?: string | null;
+  ownerOpenId?: string | null;
+  ownerName?: string | null;
+  larkCliAvailable?: boolean;
+  larkCliBotReady?: boolean;
+  larkCliOwnerOpenId?: string | null;
+  larkCliOwnerName?: string | null;
+  lastConnectedAt?: string | null;
+  lastError?: string | null;
+};
+
+/** 1:1 channel binding between a FRIDAY group/DM channel and a Feishu chat. */
+export type ImChannelBinding = {
+  id: number | string;
+  platform: 'feishu' | string;
+  fridayChannelId: string;
+  fridayChannelTitle: string;
+  fridayChannelKind?: string;
+  externalChatId: string;
+  externalChatName: string;
+  syncMode: ImSyncMode;
+  enabled: boolean;
+  createdAt?: string;
+  updatedAt?: string;
+};
+
+/** Response returned by `GET /api/im/feishu/status`. */
+export type FeishuBridgeStatusResponse = {
+  ok: boolean;
+  config: FeishuBridgeConfig;
+  runtime: FeishuBridgeRuntime;
+  bindings: ImChannelBinding[];
+};
+
+/** Summary of an existing Feishu group chat returned by `GET /api/im/feishu/chats`. */
+export type FeishuChatSummary = {
+  chatId: string;
+  name: string;
+  description?: string | null;
+  avatar?: string | null;
+};
+
+/** Payload accepted by `POST /api/im/feishu/test`. */
+export type FeishuBridgeTestPayload = {
+  mode?: FeishuBridgeMode;
+  appId?: string;
+  appSecret?: string;
+};
+
+/** Response returned by `POST /api/im/feishu/test`. */
+export type FeishuBridgeTestResponse = {
+  ok: boolean;
+  reachable: boolean;
+  botName?: string | null;
+  botOpenId?: string | null;
+  ownerOpenId?: string | null;
+  ownerName?: string | null;
+  error?: string | null;
+};
+
+/** Payload accepted by `POST /api/im/feishu/bindings`. */
+export type FeishuCreateBindingPayload = {
+  fridayChannelId: string;
+  fridayChannelTitle?: string;
+  fridayChannelKind?: string;
+  externalChatId: string;
+  externalChatName?: string;
+  syncMode?: ImSyncMode;
+  enabled?: boolean;
+};
+
+/** Patch payload accepted by `PATCH /api/im/feishu/bindings/:id`. */
+export type FeishuUpdateBindingPayload = {
+  syncMode?: ImSyncMode;
+  enabled?: boolean;
+  externalChatName?: string;
+};
+
+/** Payload accepted by `POST /api/im/feishu/sync-channel`. */
+export type FeishuSyncChannelPayload = {
+  fridayChannelId: string;
+  syncMode?: ImSyncMode;
+  chatName?: string;
+};
+
+/** Response returned by `POST /api/im/feishu/sync-channel`. */
+export type FeishuSyncChannelResponse = {
+  ok: boolean;
+  binding: ImChannelBinding;
+  created: boolean;
+};
+
+/** Response returned by `POST /api/im/feishu/sync-all-projects`. */
+export type FeishuSyncAllProjectsResponse = {
+  ok: boolean;
+  synced: ImChannelBinding[];
+  errors: Array<{ fridayChannelId?: string; title?: string; error: string }>;
+};
+
+// ----------------- POKEMON AGENT PROGRESSION & EVOLUTION -----------------
+
+/** Canonical evolution trigger category normalized from official Pokémon evolution chains. */
+export type PokemonEvolutionTrigger = 'level-up' | 'item' | 'happiness' | 'trade' | 'other';
+
+/** Single directed evolution step from one National Pokédex species ID (1..1025) to another. */
+export type PokemonEvolutionEdge = {
+  to: number;
+  minLevel: number;
+  trigger: PokemonEvolutionTrigger;
+};
+
+/** Optional progression & evolution fields attached to hydrated `AgentRecord` payloads. */
+export type AgentProgressionFields = {
+  expTokens?: number;
+  exp?: number;
+  level?: number;
+  currentLevelExp?: number;
+  nextLevelExp?: number;
+  levelProgressPct?: number;
+  isMaxLevel?: boolean;
+  everstone?: boolean;
+  availableEvolutions?: PokemonEvolutionEdge[];
+};
+
+/** Shared canonical workbench Agent record contract (mirroring server `AgentRecord`). */
+export type AgentRecord = AgentProgressionFields & {
+  id: string;
+  nodeId: string;
+  nodeName?: string;
+  name: string;
+  role: string;
+  provider: string;
+  sessionId: string | null;
+  avatarPokemonId: number | null;
+  workspaceDir: string;
+  launchCwd: string;
+  status: 'active' | 'archived';
+  createdAt: string;
+  updatedAt: string;
+  alive?: boolean;
+  busy?: boolean;
+  ptyState?: GroupMemberPtyState;
 };

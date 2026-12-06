@@ -3,7 +3,7 @@ import { Check, ChevronDown, Server } from 'lucide-react';
 
 import { NodeManagerModal, useNodes } from '@/modules/nodes';
 import type { WorkbenchNodeInfo } from '@/shared/types';
-import { PixelPokeBallIcon } from '@/shared/ui';
+import { PixelPokeBallBrandMark, PixelPokeBallIcon } from '@/shared/ui';
 
 export function formatUltraCompactNodeLabel(node: WorkbenchNodeInfo): string {
   const raw = (node.displayName || '').trim();
@@ -29,8 +29,12 @@ function formatNodeTooltip(node: WorkbenchNodeInfo): string {
 }
 
 type SidebarNodeSwitcherMenuProps = {
-  /** `rail` renders an ultra-compact single-glyph trigger inside the 44px Activity Rail with upper-right popover. */
-  variant?: 'default' | 'rail';
+  /**
+   * - `default`: labeled dropdown capsule for mobile drawer headers.
+   * - `rail`: compact lower Activity Rail utility trigger with upward-right popover.
+   * - `rail-brand`: full top-left 40px brand slot showing a 22px color pixel Poké Ball + status dot with downward-right popover.
+   */
+  variant?: 'default' | 'rail' | 'rail-brand';
 };
 
 /** Compact machine switcher dropdown capsule mounted inside the 44px Activity Rail or mobile drawer header. */
@@ -62,10 +66,37 @@ export default function SidebarNodeSwitcherMenu({ variant = 'default' }: Sidebar
 
   const activeCompactLabel = formatUltraCompactNodeLabel(activeNode);
   const isRail = variant === 'rail';
+  const isRailBrand = variant === 'rail-brand';
 
   return (
-    <div ref={containerRef} data-testid="node-switcher" className="relative shrink-0">
-      {isRail ? (
+    <div
+      ref={containerRef}
+      data-testid="node-switcher"
+      className={isRailBrand ? 'relative w-full shrink-0' : 'relative shrink-0'}
+    >
+      {isRailBrand ? (
+        <button
+          type="button"
+          data-testid="node-switcher-trigger"
+          aria-haspopup="menu"
+          aria-expanded={menuOpen}
+          aria-label={`FRIDAY · 切换机器：${activeCompactLabel}`}
+          title={`FRIDAY · ${formatNodeTooltip(activeNode)}`}
+          onClick={() => setMenuOpen((prev) => !prev)}
+          className={`relative flex h-10 w-full shrink-0 items-center justify-center transition-colors ${
+            menuOpen ? 'bg-accent/75' : 'hover:bg-accent/60'
+          }`}
+        >
+          <PixelPokeBallBrandMark variant="color" className="h-[22px] w-[22px] shrink-0" />
+          <span
+            data-testid="friday-online-dot"
+            aria-hidden="true"
+            className={`absolute bottom-1.5 right-1.5 h-1.5 w-1.5 rounded-[1px] ring-1 ring-background ${
+              activeNode.status === 'online' ? 'bg-[#16A34A] dark:bg-[#34D399]' : 'bg-muted-foreground/45'
+            }`}
+          />
+        </button>
+      ) : isRail ? (
         <button
           type="button"
           data-testid="node-switcher-trigger"
@@ -126,9 +157,11 @@ export default function SidebarNodeSwitcherMenu({ variant = 'default' }: Sidebar
           data-testid="node-switcher-menu"
           aria-label="选择工作机器"
           className={
-            isRail
-              ? 'absolute bottom-0 left-full z-50 ml-1.5 w-56 overflow-hidden rounded-lg border border-border/75 bg-popover/95 p-1 shadow-xl backdrop-blur-md'
-              : 'absolute right-0 top-full z-40 mt-1.5 w-56 overflow-hidden rounded-lg border border-border/75 bg-popover/95 p-1 shadow-xl backdrop-blur-md'
+            isRailBrand
+              ? 'absolute left-[calc(100%+6px)] top-1 z-50 w-56 overflow-hidden rounded-lg border border-border/75 bg-popover/95 p-1 shadow-xl backdrop-blur-md'
+              : isRail
+                ? 'absolute bottom-0 left-full z-50 ml-1.5 w-56 overflow-hidden rounded-lg border border-border/75 bg-popover/95 p-1 shadow-xl backdrop-blur-md'
+                : 'absolute right-0 top-full z-40 mt-1.5 w-56 overflow-hidden rounded-lg border border-border/75 bg-popover/95 p-1 shadow-xl backdrop-blur-md'
           }
         >
           <div className="space-y-0.5">

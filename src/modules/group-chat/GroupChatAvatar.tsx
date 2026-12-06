@@ -7,8 +7,25 @@ import {
 import {
   resolveChannelDisplay,
   resolveParticipantStatus,
+  resolveProjectChannelBadgeSeed,
   type ParticipantLiveStatus,
 } from '@/modules/group-chat/channelDisplay';
+import {
+  GYM_BADGE_BY_VALUE,
+  GYM_BADGE_OPTIONS,
+  GYM_BADGE_REGIONS,
+  getGymBadgeRegionForValue,
+  isKantoGymBadgeKey,
+  KANTO_GYM_BADGE_OPTIONS,
+  LEAGUE_BADGE_OPTION,
+  type GymBadgeKey,
+  type GymBadgeOption,
+  type GymBadgeRegionGroup,
+  type GymBadgeRegionKey,
+  type KantoGymBadgeKey,
+  type ProjectBadgeId,
+  type ProjectBadgeKey,
+} from '@/modules/group-chat/gymBadges';
 import {
   getAvatarFallbackInitial,
   getPokemonAvatarById,
@@ -24,42 +41,18 @@ import type { GroupChannelParticipant, GroupChannelSummary, GroupMemberRecord } 
 
 export type AvatarSize = 'xs' | 'sm' | 'md' | 'lg' | 'xl';
 
-export type GymBadgeKey =
-  | 'boulder'
-  | 'cascade'
-  | 'thunder'
-  | 'rainbow'
-  | 'soul'
-  | 'marsh'
-  | 'volcano'
-  | 'earth';
-
-export type ProjectBadgeKey = GymBadgeKey | 'league';
-
-export type ProjectBadgeId = `badge:${ProjectBadgeKey}`;
-
-export type GymBadgeOption = {
-  value: `badge:${GymBadgeKey}`;
-  key: GymBadgeKey;
-  label: string;
-};
-
-/** 8 classic 16x16 crispEdges Kanto pixel Gym Badges for project & project-group avatars. */
-export const GYM_BADGE_OPTIONS: readonly GymBadgeOption[] = [
-  { value: 'badge:boulder', key: 'boulder', label: '灰色徽章' },
-  { value: 'badge:cascade', key: 'cascade', label: '蓝色徽章' },
-  { value: 'badge:thunder', key: 'thunder', label: '橙色徽章' },
-  { value: 'badge:rainbow', key: 'rainbow', label: '彩虹徽章' },
-  { value: 'badge:soul', key: 'soul', label: '粉红徽章' },
-  { value: 'badge:marsh', key: 'marsh', label: '金色徽章' },
-  { value: 'badge:volcano', key: 'volcano', label: '深红徽章' },
-  { value: 'badge:earth', key: 'earth', label: '绿色徽章' },
-] as const;
-
-export const LEAGUE_BADGE_OPTION = {
-  value: 'badge:league' as const,
-  key: 'league' as const,
-  label: '联盟徽章',
+export {
+  getGymBadgeRegionForValue,
+  GYM_BADGE_OPTIONS,
+  GYM_BADGE_REGIONS,
+  KANTO_GYM_BADGE_OPTIONS,
+  LEAGUE_BADGE_OPTION,
+  type GymBadgeKey,
+  type GymBadgeOption,
+  type GymBadgeRegionGroup,
+  type GymBadgeRegionKey,
+  type ProjectBadgeId,
+  type ProjectBadgeKey,
 };
 
 export type PixelBallId = 'ball:master' | 'ball:poke' | 'ball:great' | 'ball:ultra' | 'ball:premier';
@@ -96,20 +89,20 @@ function normalizeProjectBadgeSeed(seed?: string | null): string {
 
 function pickDeterministicGymBadge(seed?: string | null): GymBadgeOption {
   const normalized = normalizeProjectBadgeSeed(seed);
-  if (!normalized) return GYM_BADGE_OPTIONS[0];
+  if (!normalized) return KANTO_GYM_BADGE_OPTIONS[0];
   let hash = 2166136261;
   for (let i = 0; i < normalized.length; i += 1) {
     hash ^= normalized.charCodeAt(i);
     hash = Math.imul(hash, 16777619);
   }
-  const index = (hash >>> 0) % GYM_BADGE_OPTIONS.length;
-  return GYM_BADGE_OPTIONS[index] ?? GYM_BADGE_OPTIONS[0];
+  const index = (hash >>> 0) % KANTO_GYM_BADGE_OPTIONS.length;
+  return KANTO_GYM_BADGE_OPTIONS[index] ?? KANTO_GYM_BADGE_OPTIONS[0];
 }
 
 /**
  * Parses a persisted project/channel `avatar` string (`null` | `'badge:*'` | `'ball:*'` | `'pokemon:<1..1025>'`).
  * When unset/invalid: returns the golden League Emblem (`badge:league`) for `'group'`, or deterministically
- * picks one of the 8 Kanto Gym Badges from `seed` (project ID / channel ID) so projects never look identical.
+ * picks one of the 8 classic Kanto Gym Badges from `seed` (project ID / channel ID) so projects stay stable.
  */
 export function parseProjectAvatar(avatar?: string | null, seed?: string | null): ParsedProjectAvatar {
   const trimmed = avatar?.trim() || '';
@@ -122,7 +115,7 @@ export function parseProjectAvatar(avatar?: string | null, seed?: string | null)
         label: LEAGUE_BADGE_OPTION.label,
       };
     }
-    const matchedBadge = GYM_BADGE_OPTIONS.find((opt) => opt.value === trimmed);
+    const matchedBadge = GYM_BADGE_BY_VALUE.get(trimmed);
     if (matchedBadge) {
       return {
         kind: 'badge',
@@ -527,8 +520,58 @@ function renderPixelBallSvg(ballKey: PixelBallKey) {
   );
 }
 
+function renderGenericPixelBadgeFallbackSvg(badgeKey: GymBadgeKey) {
+  let hash = 2166136261;
+  for (let i = 0; i < badgeKey.length; i += 1) {
+    hash ^= badgeKey.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  const palettes = [
+    ['#38bdf8', '#0284c7', '#bae6fd'],
+    ['#a78bfa', '#6d28d9', '#ede9fe'],
+    ['#fb923c', '#c2410c', '#ffedd5'],
+    ['#34d399', '#047857', '#d1fae5'],
+    ['#f472b6', '#be185d', '#fce7f3'],
+    ['#facc15', '#a16207', '#fef9c3'],
+  ] as const;
+  const [fill, shade, glint] = palettes[(hash >>> 0) % palettes.length] ?? palettes[0];
+  return (
+    <svg viewBox="0 0 16 16" shapeRendering="crispEdges" className="h-full w-full select-none" role="presentation">
+      <path
+        d="M6 1h4v1H6zM4 2h2v1H4zM10 2h2v1h-2zM2 3h2v2H2zM12 3h2v2h-2zM1 5h1v6H1zM14 5h1v6h-1zM2 11h2v2H2zM12 11h2v2h-2zM4 13h2v1H4zM10 13h2v1h-2zM6 14h4v1H6z"
+        fill="#1e1b2e"
+      />
+      <path d="M6 2h4v1H6zM4 3h8v2H4zM2 5h12v6H2zM4 11h8v2H4zM6 13h4v1H6z" fill={fill} />
+      <path d="M9 6h5v5H9zM6 12h6v1H6z" fill={shade} />
+      <path d="M5 4h2v2H5zM4 6h1v2H4z" fill={glint} />
+    </svg>
+  );
+}
+
+function GymBadgeArtwork({ badgeKey, label }: { badgeKey: GymBadgeKey; label: string }) {
+  const [imgFailed, setImgFailed] = useState(false);
+
+  if (imgFailed) {
+    return isKantoGymBadgeKey(badgeKey)
+      ? renderPixelBadgeSvg(badgeKey)
+      : renderGenericPixelBadgeFallbackSvg(badgeKey);
+  }
+
+  return (
+    <img
+      src={`/avatars/badges/${badgeKey}.png`}
+      alt={label}
+      loading="lazy"
+      decoding="async"
+      onError={() => setImgFailed(true)}
+      style={{ imageRendering: 'pixelated' }}
+      className="h-full w-full select-none object-contain drop-shadow-[0_1px_1px_rgba(0,0,0,0.22)] [image-rendering:pixelated]"
+    />
+  );
+}
+
 /** 16x16 crispEdges pixel-art Kanto Gym Badges (8) + Main Group Golden League Emblem. */
-function renderPixelBadgeSvg(badgeKey: ProjectBadgeKey) {
+function renderPixelBadgeSvg(badgeKey: KantoGymBadgeKey | 'league') {
   if (badgeKey === 'league') {
     // Golden Champion Crown-Shield crest for Main Work Group.
     return (
@@ -798,7 +841,11 @@ export function ProjectAvatar({
         title={label ? `${label} · ${parsed.label}` : parsed.label}
         className={`inline-flex shrink-0 items-center justify-center ${boxClassName ?? dims.box} ${className}`}
       >
-        {renderPixelBadgeSvg(parsed.badgeKey)}
+        {parsed.badgeKey === 'league' ? (
+          renderPixelBadgeSvg('league')
+        ) : (
+          <GymBadgeArtwork key={parsed.badgeKey} badgeKey={parsed.badgeKey} label={parsed.label} />
+        )}
       </span>
     );
   }
@@ -826,31 +873,56 @@ export function GroupChannelAvatar({
   members,
   agentAvatarIndex,
   busyChannelByMember,
+  groupBusyTooltip,
   size = 'md',
 }: {
   channel: GroupChannelSummary;
   members?: readonly GroupMemberRecord[];
   agentAvatarIndex?: AgentAvatarIndex | null;
   busyChannelByMember?: ReadonlyMap<string, string>;
+  /** When set on a group/project-group channel, overlays the DM-style 2x2 PixelBusyMatrix badge at bottom-right. */
+  groupBusyTooltip?: string | null;
   size?: AvatarSize;
 }) {
   const display = resolveChannelDisplay(channel);
+  const dims = SIZE_CLASSES[size];
   if (display.avatarMode === 'group') {
     const isMainGroup = channel.id === 'group';
     const resolvedAvatar = isMainGroup
       ? LEAGUE_BADGE_OPTION.value
       : readChannelAvatar(channel as GroupChannelSummary & { avatar?: string | null });
-    return (
+    const projectEmblem = (
       <ProjectAvatar
         avatar={resolvedAvatar}
-        seed={channel.id}
+        seed={resolveProjectChannelBadgeSeed(channel)}
         label={display.title}
         size={size}
       />
     );
+    const trimmedBusyTooltip = groupBusyTooltip?.trim() || '';
+    if (!trimmedBusyTooltip) {
+      return projectEmblem;
+    }
+    return (
+      <span
+        data-testid={`chat-channel-busy-badge-${channel.id}`}
+        title={trimmedBusyTooltip}
+        aria-label={trimmedBusyTooltip}
+        className={`relative inline-flex shrink-0 items-center justify-center ${dims.box}`}
+      >
+        {projectEmblem}
+        <span
+          aria-hidden="true"
+          data-avatar-status-badge="busy"
+          data-badge-position="bottom-right"
+          className={`pointer-events-none absolute bottom-0 right-0 z-10 inline-flex items-center justify-center rounded-[2px] bg-background/95 ring-1 ring-emerald-500/40 ${dims.spinnerBox}`}
+        >
+          <PixelBusyMatrix className={dims.spinnerIcon} />
+        </span>
+      </span>
+    );
   }
 
-  const dims = SIZE_CLASSES[size];
   const statusOptions = busyChannelByMember
     ? { channelId: channel.id, busyChannelByMember }
     : undefined;

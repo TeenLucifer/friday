@@ -25,7 +25,7 @@ type ClaudeSettingsStorage = {
   skipPermissions?: boolean;
 };
 
-const KNOWN_MAIN_TABS: SettingsMainTab[] = ['appearance', 'about'];
+const KNOWN_MAIN_TABS: SettingsMainTab[] = ['appearance', 'im', 'about'];
 
 function normalizeMainTab(tab: string): SettingsMainTab {
   return KNOWN_MAIN_TABS.includes(tab as SettingsMainTab) ? (tab as SettingsMainTab) : 'appearance';

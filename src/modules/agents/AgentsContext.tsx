@@ -4,7 +4,7 @@ import type { ReactNode } from 'react';
 import { useAuth } from '@/modules/auth';
 import { api, authenticatedFetch, readApiJson } from '@/shared/api';
 import { useBusySessionIdSetOptional } from '@/shared/context/SessionProtectionContext';
-import { LOCAL_NODE_ID, normalizeNodeId } from '@/shared/nodeRouting';
+import { LOCAL_NODE_ID, normalizeNodeId, withNodeApiPrefix } from '@/shared/nodeRouting';
 import { IS_PLATFORM } from '@/shared/utils';
 import {
   getProjectMemberKey,
@@ -14,6 +14,7 @@ import {
   type AgentTemplatesResponse,
   type CloseTaskResult,
   type CreateAgentInput,
+  type EvolveAgentResult,
   type ProjectMemberRecord,
   type TaskCloseMode,
   type UpdateAgentInput,
@@ -49,6 +50,12 @@ export type AgentsContextValue = {
   refreshAgents: () => Promise<AgentRecord[]>;
   createAgent: (input: CreateAgentInput, nodeId?: string) => Promise<AgentRecord>;
   updateAgent: (agentId: string, patch: UpdateAgentInput, nodeId?: string) => Promise<AgentRecord>;
+  toggleEverstone: (agentId: string, everstone: boolean, nodeId?: string) => Promise<AgentRecord>;
+  evolveAgent: (
+    agentId: string,
+    targetPokemonId?: number,
+    nodeId?: string,
+  ) => Promise<EvolveAgentResult>;
   renameRoleGroup: (oldRole: string, newRole: string) => Promise<void>;
   refreshProjectMembers: (projectId: string, projectNodeId?: string) => Promise<ProjectMemberRecord[]>;
   addProjectMember: (
@@ -366,7 +373,7 @@ export function AgentsProvider({ children }: { children: ReactNode }) {
       const targetNode = normalizeNodeId(nodeId ?? LOCAL_NODE_ID);
       const response = await api.agents.update(
         agentId,
-        patch,
+        patch as Parameters<typeof api.agents.update>[1],
         targetNode === LOCAL_NODE_ID ? undefined : targetNode,
       );
       const payload = await readApiJson<AgentSingleResponse & Partial<AgentRecord>>(response);
@@ -383,6 +390,74 @@ export function AgentsProvider({ children }: { children: ReactNode }) {
       return updated;
     },
     [],
+  );
+
+  const toggleEverstone = useCallback(
+    async (agentId: string, everstone: boolean, nodeId?: string): Promise<AgentRecord> => {
+      const targetNode = normalizeNodeId(nodeId ?? LOCAL_NODE_ID);
+      const url = withNodeApiPrefix(
+        `/api/agents/${encodeURIComponent(agentId)}`,
+        targetNode === LOCAL_NODE_ID ? undefined : targetNode,
+      );
+      const response = await authenticatedFetch(url, {
+        method: 'PATCH',
+        body: JSON.stringify({ everstone }),
+      });
+      const payload = await readApiJson<AgentSingleResponse & Partial<AgentRecord>>(response);
+      const updated = (payload.agent ?? payload) as AgentRecord;
+      if (mountedRef.current && updated?.id) {
+        setRawAgents((prev) =>
+          prev.map((item) =>
+            item.id === updated.id && normalizeNodeId(item.nodeId) === normalizeNodeId(updated.nodeId)
+              ? { ...item, ...updated }
+              : item,
+          ),
+        );
+      }
+      return updated;
+    },
+    [],
+  );
+
+  const evolveAgent = useCallback(
+    async (
+      agentId: string,
+      targetPokemonId?: number,
+      nodeId?: string,
+    ): Promise<EvolveAgentResult> => {
+      const targetNode = normalizeNodeId(nodeId ?? LOCAL_NODE_ID);
+      const url = withNodeApiPrefix(
+        `/api/agents/${encodeURIComponent(agentId)}/evolve`,
+        targetNode === LOCAL_NODE_ID ? undefined : targetNode,
+      );
+      const response = await authenticatedFetch(url, {
+        method: 'POST',
+        body: JSON.stringify(
+          typeof targetPokemonId === 'number' ? { targetPokemonId } : {},
+        ),
+      });
+      const result = await readApiJson<EvolveAgentResult>(response);
+      if (mountedRef.current && result?.agent?.id) {
+        setRawAgents((prev) =>
+          prev.map((item) =>
+            item.id === result.agent.id
+            && normalizeNodeId(item.nodeId) === normalizeNodeId(result.agent.nodeId)
+              ? { ...item, ...result.agent }
+              : item,
+          ),
+        );
+      }
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(
+          new CustomEvent('friday:agents-changed', {
+            detail: { agentId, nodeId: targetNode },
+          }),
+        );
+      }
+      void refreshAgents();
+      return result;
+    },
+    [refreshAgents],
   );
 
   const rawAgentsRef = useRef<AgentRecord[]>(rawAgents);
@@ -561,6 +636,8 @@ export function AgentsProvider({ children }: { children: ReactNode }) {
       refreshAgents,
       createAgent,
       updateAgent,
+      toggleEverstone,
+      evolveAgent,
       renameRoleGroup,
       refreshProjectMembers,
       addProjectMember,
@@ -573,6 +650,7 @@ export function AgentsProvider({ children }: { children: ReactNode }) {
       closeTask,
       createAgent,
       error,
+      evolveAgent,
       getProjectMembers,
       globalTemplate,
       isLoading,
@@ -584,6 +662,7 @@ export function AgentsProvider({ children }: { children: ReactNode }) {
       removeProjectMember,
       renameRoleGroup,
       roleTemplates,
+      toggleEverstone,
       updateAgent,
     ],
   );

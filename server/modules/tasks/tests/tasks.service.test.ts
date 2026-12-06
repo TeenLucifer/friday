@@ -619,48 +619,12 @@ test('REST /api/tasks supports 5-state status, assigneeAgentId, project<->agent 
   }
 });
 
-test('POST /api/tasks/:taskId/group-chat creates and reuses project:<nodeId>:<taskId> channel while syncing active members', async () => {
+test('POST /api/tasks/:taskId/group-chat creates and reuses global immutable project:<uuid> channel while syncing active members', async () => {
   const root = createTempWorkbench();
   const { db, repository, agentsRepository } = createMemoryTasksRepo();
-  db.exec(`
-    CREATE TABLE IF NOT EXISTS group_channels (
-      id TEXT PRIMARY KEY NOT NULL,
-      kind TEXT NOT NULL CHECK (kind IN ('group', 'dm')),
-      title TEXT NOT NULL,
-      participants_json TEXT NOT NULL DEFAULT '[]',
-      created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-      updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
-    );
-    INSERT OR IGNORE INTO group_channels (id, kind, title, participants_json)
-    VALUES ('group', 'group', '总工作群', '[]');
-    CREATE TABLE IF NOT EXISTS group_messages (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      msg_uid TEXT NOT NULL UNIQUE,
-      channel_id TEXT NOT NULL DEFAULT 'group',
-      sender_type TEXT NOT NULL CHECK (sender_type IN ('owner', 'member', 'user', 'system')),
-      sender_name TEXT NOT NULL,
-      node_id TEXT NOT NULL DEFAULT 'local',
-      node_name TEXT NOT NULL DEFAULT '',
-      task_id TEXT,
-      task_title TEXT,
-      session_id TEXT,
-      provider TEXT,
-      kind TEXT NOT NULL CHECK (kind IN ('report', 'chat', 'system_fallback')),
-      background TEXT,
-      conclusion TEXT,
-      content TEXT NOT NULL DEFAULT '',
-      artifacts_json TEXT NOT NULL DEFAULT '[]',
-      attachments_json TEXT NOT NULL DEFAULT '[]',
-      mentions_json TEXT NOT NULL DEFAULT '[]',
-      needs_user_attention INTEGER NOT NULL DEFAULT 0,
-      created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
-    );
-    CREATE TABLE IF NOT EXISTS group_cursors (
-      reader_id TEXT PRIMARY KEY NOT NULL,
-      last_message_id INTEGER NOT NULL DEFAULT 0,
-      updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
-    );
-  `);
+  db.exec(GROUP_CHANNELS_TABLE_SCHEMA_SQL);
+  db.exec(GROUP_MESSAGES_TABLE_SCHEMA_SQL);
+  db.exec(GROUP_CURSORS_TABLE_SCHEMA_SQL);
 
   const groupRepo = createGroupChatRepository(() => db);
   const groupService = createGroupChatService({ repository: groupRepo, getNodeName: () => 'Mac-Hub' });
@@ -726,7 +690,7 @@ test('POST /api/tasks/:taskId/group-chat creates and reuses project:<nodeId>:<ta
       ],
     });
 
-    // 1. First POST creates `project:local:proj-room` (kind='group', title='自动驾驶重构 · 项目群') with user + pm + dev.
+    // 1. First POST creates global immutable `project:<uuid>` (kind='group', title='自动驾驶重构 · 项目群') with user + pm + dev.
     const firstRes = await fetch(`${server.baseUrl}/api/tasks/proj-room/group-chat`, { method: 'POST' });
     assert.equal(firstRes.status, 201);
     const firstJson = (await firstRes.json()) as {
@@ -736,12 +700,16 @@ test('POST /api/tasks/:taskId/group-chat creates and reuses project:<nodeId>:<ta
         id: string;
         kind: string;
         title: string;
+        projectNodeId?: string | null;
+        projectId?: string | null;
         participants: Array<{ key: string; agentId?: string; memberRole?: string; taskId?: string }>;
       };
     };
     assert.equal(firstJson.ok, true);
     assert.equal(firstJson.created, true);
-    assert.equal(firstJson.channel.id, 'project:local:proj-room');
+    assert.match(firstJson.channel.id, /^project:[0-9a-f-]{36}$/i);
+    assert.equal(firstJson.channel.projectNodeId, 'local');
+    assert.equal(firstJson.channel.projectId, 'proj-room');
     assert.equal(firstJson.channel.kind, 'group');
     assert.equal(firstJson.channel.title, '自动驾驶重构 · 项目群');
     assert.equal(firstJson.channel.participants.length, 3);
@@ -760,7 +728,7 @@ test('POST /api/tasks/:taskId/group-chat creates and reuses project:<nodeId>:<ta
     };
     assert.equal(secondJson.ok, true);
     assert.equal(secondJson.created, false);
-    assert.equal(secondJson.channel.id, 'project:local:proj-room');
+    assert.equal(secondJson.channel.id, firstJson.channel.id);
     assert.equal(secondJson.channel.participants.length, 4);
     assert.ok(secondJson.channel.participants.some((p) => p.agentId === 'fe-dev'));
   } finally {
@@ -773,45 +741,9 @@ test('POST /api/tasks/:taskId/group-chat creates and reuses project:<nodeId>:<ta
 test('Project group chat auto-lifecycle: create with members, bind/unbind (REST & MCP), closeTask, and idempotent startup backfill', async () => {
   const root = createTempWorkbench();
   const { db, repository: tasksRepository, agentsRepository } = createMemoryTasksRepo();
-  db.exec(`
-    CREATE TABLE IF NOT EXISTS group_channels (
-      id TEXT PRIMARY KEY NOT NULL,
-      kind TEXT NOT NULL CHECK (kind IN ('group', 'dm')),
-      title TEXT NOT NULL,
-      participants_json TEXT NOT NULL DEFAULT '[]',
-      created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-      updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
-    );
-    INSERT OR IGNORE INTO group_channels (id, kind, title, participants_json)
-    VALUES ('group', 'group', '总工作群', '[]');
-    CREATE TABLE IF NOT EXISTS group_messages (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      msg_uid TEXT NOT NULL UNIQUE,
-      channel_id TEXT NOT NULL DEFAULT 'group',
-      sender_type TEXT NOT NULL CHECK (sender_type IN ('owner', 'member', 'user', 'system')),
-      sender_name TEXT NOT NULL,
-      node_id TEXT NOT NULL DEFAULT 'local',
-      node_name TEXT NOT NULL DEFAULT '',
-      task_id TEXT,
-      task_title TEXT,
-      session_id TEXT,
-      provider TEXT,
-      kind TEXT NOT NULL CHECK (kind IN ('report', 'chat', 'system_fallback')),
-      background TEXT,
-      conclusion TEXT,
-      content TEXT NOT NULL DEFAULT '',
-      artifacts_json TEXT NOT NULL DEFAULT '[]',
-      attachments_json TEXT NOT NULL DEFAULT '[]',
-      mentions_json TEXT NOT NULL DEFAULT '[]',
-      needs_user_attention INTEGER NOT NULL DEFAULT 0,
-      created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
-    );
-    CREATE TABLE IF NOT EXISTS group_cursors (
-      reader_id TEXT PRIMARY KEY NOT NULL,
-      last_message_id INTEGER NOT NULL DEFAULT 0,
-      updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
-    );
-  `);
+  db.exec(GROUP_CHANNELS_TABLE_SCHEMA_SQL);
+  db.exec(GROUP_MESSAGES_TABLE_SCHEMA_SQL);
+  db.exec(GROUP_CURSORS_TABLE_SCHEMA_SQL);
   const groupRepository = createGroupChatRepository(() => db);
   const groupService = createGroupChatService({
     repository: groupRepository,
@@ -881,7 +813,7 @@ test('Project group chat auto-lifecycle: create with members, bind/unbind (REST 
       sessions: [{ provider: 'agy', id: 'f-high-sid', label: 'high' }],
     });
 
-    // 1. Creating a top-level project WITH initial members auto-creates `project:local:<id>` + quiet system notice (no notification/unread).
+    // 1. Creating a top-level project WITH initial members auto-creates a global immutable `project:<uuid>` + quiet system notice (no notification/unread).
     const createRes = await fetch(`${server.baseUrl}/api/tasks`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -893,12 +825,15 @@ test('Project group chat auto-lifecycle: create with members, bind/unbind (REST 
     });
     assert.equal(createRes.status, 201);
 
-    const autoChannel = groupRepository.getChannelById('project:local:proj-auto');
+    const autoChannel = groupRepository.findProjectChannel('local', 'proj-auto');
     assert.ok(autoChannel);
+    assert.match(autoChannel.id, /^project:[0-9a-f-]{36}$/i);
+    assert.equal(autoChannel.projectNodeId, 'local');
+    assert.equal(autoChannel.projectId, 'proj-auto');
     assert.equal(autoChannel.title, '自动建群项目 · 项目群');
     assert.equal(autoChannel.participants.length, 2);
     assert.ok(autoChannel.participants.some((p) => p.agentId === 'friday-high' && p.memberRole === 'pm'));
-    const initialMsgs = groupRepository.listMessages({ channelId: 'project:local:proj-auto' }).messages;
+    const initialMsgs = groupRepository.listMessages({ channelId: autoChannel.id }).messages;
     assert.equal(initialMsgs.length, 1);
     assert.equal(initialMsgs[0].senderType, 'system');
     assert.equal(initialMsgs[0].needsUserAttention, false);
@@ -908,8 +843,8 @@ test('Project group chat auto-lifecycle: create with members, bind/unbind (REST 
     // 2. Creating a subtask or a memberless project does NOT create a project group yet.
     await tasksService.createTask({ id: 'sub-no-group', title: '子任务不建群', parentId: 'proj-auto' });
     await tasksService.createTask({ id: 'proj-empty', title: '空成员项目' });
-    assert.equal(groupRepository.getChannelById('project:local:sub-no-group'), null);
-    assert.equal(groupRepository.getChannelById('project:local:proj-empty'), null);
+    assert.equal(groupRepository.findProjectChannel('local', 'sub-no-group'), null);
+    assert.equal(groupRepository.findProjectChannel('local', 'proj-empty'), null);
 
     // 3. Binding first member to `proj-empty` via REST auto-creates its project group and posts join notice.
     const bindFirstRes = await fetch(`${server.baseUrl}/api/tasks/proj-empty/members`, {
@@ -918,26 +853,26 @@ test('Project group chat auto-lifecycle: create with members, bind/unbind (REST 
       body: JSON.stringify({ agentId: 'fe-dev', memberRole: 'dev' }),
     });
     assert.equal(bindFirstRes.status, 201);
-    const emptyProjChannel = groupRepository.getChannelById('project:local:proj-empty');
+    const emptyProjChannel = groupRepository.findProjectChannel('local', 'proj-empty');
     assert.ok(emptyProjChannel);
     assert.ok(emptyProjChannel.participants.some((p) => p.agentId === 'fe-dev'));
-    const emptyMsgs = groupRepository.listMessages({ channelId: 'project:local:proj-empty' }).messages;
+    const emptyMsgs = groupRepository.listMessages({ channelId: emptyProjChannel.id }).messages;
     assert.ok(emptyMsgs.some((m) => m.senderType === 'system' && m.content.includes('已将 小火龙前端 加入项目群')));
 
     // 4. Binding a new member into existing `proj-auto` (same service path as MCP `bind_project_member`) adds participant, broadcasts channel update, and posts join notice.
     wsFrames.length = 0;
     await tasksService.bindTaskMember('proj-auto', { agentId: 'fe-dev', memberRole: 'dev' });
-    const afterJoin = groupRepository.getChannelById('project:local:proj-auto')!;
+    const afterJoin = groupRepository.getChannelById(autoChannel.id)!;
     assert.equal(afterJoin.participants.length, 3);
     assert.ok(afterJoin.participants.some((p) => p.agentId === 'fe-dev'));
     assert.ok(wsFrames.some((f) => f.type === 'group_chat.channel'));
     assert.equal(wsFrames.some((f) => f.type === 'group_chat.notification'), false);
-    const msgsAfterJoin = groupRepository.listMessages({ channelId: 'project:local:proj-auto' }).messages;
+    const msgsAfterJoin = groupRepository.listMessages({ channelId: autoChannel.id }).messages;
     assert.ok(msgsAfterJoin.some((m) => m.senderType === 'system' && m.content.includes('已将 小火龙前端 加入项目群')));
 
     // Post a real chat message so we can prove kicking/closing preserves history.
     await groupService.sendMessage({
-      channelId: 'project:local:proj-auto',
+      channelId: autoChannel.id,
       senderType: 'user',
       content: '历史聊天记录必须完整保留',
     });
@@ -946,11 +881,11 @@ test('Project group chat auto-lifecycle: create with members, bind/unbind (REST 
     wsFrames.length = 0;
     const unbindRes = await fetch(`${server.baseUrl}/api/tasks/proj-auto/members/fe-dev`, { method: 'DELETE' });
     assert.equal(unbindRes.status, 200);
-    const afterKick = groupRepository.getChannelById('project:local:proj-auto')!;
+    const afterKick = groupRepository.getChannelById(autoChannel.id)!;
     assert.equal(afterKick.participants.some((p) => p.agentId === 'fe-dev'), false);
     assert.equal(afterKick.participants.length, 2);
     assert.ok(wsFrames.some((f) => f.type === 'group_chat.channel'));
-    const msgsAfterKick = groupRepository.listMessages({ channelId: 'project:local:proj-auto' }).messages;
+    const msgsAfterKick = groupRepository.listMessages({ channelId: autoChannel.id }).messages;
     assert.ok(msgsAfterKick.some((m) => m.content === '历史聊天记录必须完整保留'));
     assert.ok(msgsAfterKick.some((m) => m.senderType === 'system' && m.content.includes('已将 小火龙前端 移出项目群')));
 
@@ -961,10 +896,10 @@ test('Project group chat auto-lifecycle: create with members, bind/unbind (REST 
       body: JSON.stringify({ mode: 'archive_only' }),
     });
     assert.equal(closeRes.status, 200);
-    const afterClose = groupRepository.getChannelById('project:local:proj-auto')!;
+    const afterClose = groupRepository.getChannelById(autoChannel.id)!;
     assert.equal(afterClose.participants.length, 1);
     assert.equal(afterClose.participants[0].key, 'user:local');
-    const msgsAfterClose = groupRepository.listMessages({ channelId: 'project:local:proj-auto' }).messages;
+    const msgsAfterClose = groupRepository.listMessages({ channelId: autoChannel.id }).messages;
     assert.ok(msgsAfterClose.some((m) => m.content === '历史聊天记录必须完整保留'));
     assert.ok(msgsAfterClose.some((m) => m.senderType === 'system' && m.content.includes('结项归档')));
 
@@ -1007,13 +942,14 @@ test('Project group chat auto-lifecycle: create with members, bind/unbind (REST 
     });
 
     const firstBackfill = await tasksService.backfillActiveProjectGroupChats();
-    assert.ok(firstBackfill.createdChannels.includes('project:local:proj-legacy-active'));
-    assert.equal(groupRepository.getChannelById('project:local:proj-legacy-archived'), null);
-    assert.equal(groupRepository.getChannelById('project:local:_friday'), null);
-    const legacyChannel = groupRepository.getChannelById('project:local:proj-legacy-active')!;
+    const legacyChannel = groupRepository.findProjectChannel('local', 'proj-legacy-active');
+    assert.ok(legacyChannel);
+    assert.ok(firstBackfill.createdChannels.includes(legacyChannel.id));
+    assert.equal(groupRepository.findProjectChannel('local', 'proj-legacy-archived'), null);
+    assert.equal(groupRepository.findProjectChannel('local', '_friday'), null);
     assert.ok(legacyChannel.participants.some((p) => p.agentId === 'qa-dev'));
     // Backfill MUST be completely silent (zero spam messages).
-    assert.equal(groupRepository.listMessages({ channelId: 'project:local:proj-legacy-active' }).messages.length, 0);
+    assert.equal(groupRepository.listMessages({ channelId: legacyChannel.id }).messages.length, 0);
 
     // Second run is 100% idempotent (zero newly created channels).
     const secondBackfill = await tasksService.backfillActiveProjectGroupChats();
@@ -1132,8 +1068,12 @@ test('Custom avatars: PATCH /api/tasks/:id & PATCH /api/group/channels/:channelI
     });
 
     // 1. Auto-created project group carries project's initial `avatar` and member's `avatarPokemonId`.
-    const initialChannel = groupService.listChannels().channels.find((ch) => ch.id === 'project:local:proj-avatar');
+    const initialChannel = groupService
+      .listChannels()
+      .channels.find((ch) => ch.projectNodeId === 'local' && ch.projectId === 'proj-avatar');
     assert.ok(initialChannel);
+    const projAvatarChannelId = initialChannel.id;
+    assert.match(projAvatarChannelId, /^project:[0-9a-f-]{36}$/i);
     assert.equal(initialChannel.avatar, 'ball:master');
     assert.equal(
       initialChannel.participants.find((p) => p.agentId === 'fe-avatar')?.avatarPokemonId,
@@ -1159,7 +1099,7 @@ test('Custom avatars: PATCH /api/tasks/:id & PATCH /api/group/channels/:channelI
     assert.equal(patchTaskRes.status, 200);
     const patchTaskJson = (await patchTaskRes.json()) as { task: { avatar: string | null } };
     assert.equal(patchTaskJson.task.avatar, 'pokemon:25');
-    assert.equal(groupRepository.getChannelById('project:local:proj-avatar')?.avatar, 'pokemon:25');
+    assert.equal(groupRepository.getChannelById(projAvatarChannelId)?.avatar, 'pokemon:25');
     assert.ok(wsFrames.some((f) => f.type === 'group_chat.channel'));
 
     // 3. `PATCH /api/group/channels/:channelId/avatar` rejects non-project channels (400) and invalid formats (400),
@@ -1171,7 +1111,7 @@ test('Custom avatars: PATCH /api/tasks/:id & PATCH /api/group/channels/:channelI
     });
     assert.equal(badChannelRes.status, 400);
 
-    const badFormatRes = await fetch(`${baseUrl}/api/group/channels/${encodeURIComponent('project:local:proj-avatar')}/avatar`, {
+    const badFormatRes = await fetch(`${baseUrl}/api/group/channels/${encodeURIComponent(projAvatarChannelId)}/avatar`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ avatar: 'pokemon:9999' }),
@@ -1179,7 +1119,7 @@ test('Custom avatars: PATCH /api/tasks/:id & PATCH /api/group/channels/:channelI
     assert.equal(badFormatRes.status, 400);
 
     wsFrames.length = 0;
-    const patchChannelRes = await fetch(`${baseUrl}/api/group/channels/${encodeURIComponent('project:local:proj-avatar')}/avatar`, {
+    const patchChannelRes = await fetch(`${baseUrl}/api/group/channels/${encodeURIComponent(projAvatarChannelId)}/avatar`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ avatar: 'ball:premier' }),
@@ -1190,35 +1130,71 @@ test('Custom avatars: PATCH /api/tasks/:id & PATCH /api/group/channels/:channelI
     assert.equal((await tasksService.readTask('proj-avatar'))?.avatar, 'ball:premier');
     assert.ok(wsFrames.some((f) => f.type === 'group_chat.channel'));
 
-    // 3b. Kanto Gym Badges (`badge:*`) and Main Group League Emblem (`badge:league`) are also accepted and bidirectionally synced.
-    for (const validBadge of [
-      'badge:boulder',
-      'badge:cascade',
-      'badge:thunder',
-      'badge:rainbow',
-      'badge:soul',
-      'badge:marsh',
-      'badge:volcano',
-      'badge:earth',
+    // 3b. All-generation Gym Badges (Gen 1 Kanto ~ Gen 9 Paldea, 82 badges) + Main Group League Emblem (`badge:league`)
+    //     are accepted, persisted, and bidirectionally synced to the project group channel.
+    const allGenBadges = [
+      // Gen 1 Kanto (8)
+      'badge:boulder', 'badge:cascade', 'badge:thunder', 'badge:rainbow',
+      'badge:soul', 'badge:marsh', 'badge:volcano', 'badge:earth',
+      // Gen 2 Johto (8)
+      'badge:zephyr', 'badge:hive', 'badge:plain', 'badge:fog',
+      'badge:storm', 'badge:mineral', 'badge:glacier', 'badge:rising',
+      // Gen 3 Hoenn (8)
+      'badge:stone', 'badge:knuckle', 'badge:dynamo', 'badge:heat',
+      'badge:balance', 'badge:feather', 'badge:mind', 'badge:rain',
+      // Gen 4 Sinnoh (8)
+      'badge:coal', 'badge:forest', 'badge:cobble', 'badge:fen',
+      'badge:relic', 'badge:mine', 'badge:icicle', 'badge:beacon',
+      // Gen 5 Unova (10)
+      'badge:trio', 'badge:basic', 'badge:insect', 'badge:bolt', 'badge:quake',
+      'badge:jet', 'badge:freeze', 'badge:legend', 'badge:toxic', 'badge:wave',
+      // Gen 6 Kalos (8)
+      'badge:bug', 'badge:cliff', 'badge:rumble', 'badge:plant',
+      'badge:voltage', 'badge:fairy', 'badge:psychic', 'badge:iceberg',
+      // Gen 7 Alola (4)
+      'badge:alola-melemele', 'badge:alola-akala', 'badge:alola-ulaula', 'badge:alola-poni',
+      // Gen 8 Galar (10)
+      'badge:galar-grass', 'badge:galar-water', 'badge:galar-fire', 'badge:galar-fighting', 'badge:galar-ghost',
+      'badge:galar-fairy', 'badge:galar-rock', 'badge:galar-ice', 'badge:galar-dark', 'badge:galar-dragon',
+      // Gen 9 Paldea (18)
+      'badge:paldea-bug', 'badge:paldea-grass', 'badge:paldea-electric', 'badge:paldea-water',
+      'badge:paldea-normal', 'badge:paldea-ghost', 'badge:paldea-psychic', 'badge:paldea-ice',
+      'badge:paldea-rock', 'badge:paldea-flying', 'badge:paldea-steel', 'badge:paldea-ground',
+      'badge:paldea-dragon', 'badge:paldea-dark', 'badge:paldea-fire', 'badge:paldea-poison',
+      'badge:paldea-fairy', 'badge:paldea-fighting',
+      // League Emblem
       'badge:league',
-    ]) {
+    ];
+    assert.equal(new Set(allGenBadges).size, 83, '82 regional badges + badge:league must all be distinct');
+    for (const validBadge of allGenBadges) {
       const badgeRes = await fetch(`${baseUrl}/api/tasks/proj-avatar`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ avatar: validBadge }),
       });
       assert.equal(badgeRes.status, 200, `expected ${validBadge} to be accepted`);
-      assert.equal(groupRepository.getChannelById('project:local:proj-avatar')?.avatar, validBadge);
+      assert.equal((await tasksService.readTask('proj-avatar'))?.avatar, validBadge);
+      assert.equal(groupRepository.getChannelById(projAvatarChannelId)?.avatar, validBadge);
     }
 
+    // Invalid badge key must still be rejected with 400 INVALID_AVATAR.
+    const badBadgeRes = await fetch(`${baseUrl}/api/tasks/proj-avatar`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ avatar: 'badge:not-a-real-gym' }),
+    });
+    assert.equal(badBadgeRes.status, 400);
+    const badBadgeBody = (await badBadgeRes.json()) as { code?: string };
+    assert.equal(badBadgeBody.code, 'INVALID_AVATAR');
+
     // Resetting to null also syncs bidirectionally.
-    const resetRes = await fetch(`${baseUrl}/api/group/channels/${encodeURIComponent('project:local:proj-avatar')}/avatar`, {
+    const resetRes = await fetch(`${baseUrl}/api/group/channels/${encodeURIComponent(projAvatarChannelId)}/avatar`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ avatar: null }),
     });
     assert.equal(resetRes.status, 200);
-    assert.equal(groupRepository.getChannelById('project:local:proj-avatar')?.avatar, null);
+    assert.equal(groupRepository.getChannelById(projAvatarChannelId)?.avatar, null);
     assert.equal((await tasksService.readTask('proj-avatar'))?.avatar, null);
 
     // 4. Create a DM channel with `fe-avatar` -> participant carries `avatarPokemonId: 4`, and `listMembers()` includes it.
@@ -1236,26 +1212,46 @@ test('Custom avatars: PATCH /api/tasks/:id & PATCH /api/group/channels/:channelI
       4,
     );
 
-    // 5. `PATCH /api/agents/:id { avatarPokemonId: 94 }` propagates in real time to BOTH project group & DM participants + broadcasts WS update + reflects in `listMembers()`.
-    wsFrames.length = 0;
-    const patchAgentRes = await fetch(`${baseUrl}/api/agents/fe-avatar`, {
+    // 5. Lifelong partner lock: `PATCH /api/agents/:id { avatarPokemonId: 94 }` is rejected with 400 `AVATAR_LOCKED`;
+    //    evolving Charmander (#4 -> Charmeleon #5 @Lv.16) via `POST /api/agents/:id/evolve` propagates in real time
+    //    to BOTH project group & DM participants + broadcasts WS update + reflects in `listMembers()`.
+    const lockedPatchRes = await fetch(`${baseUrl}/api/agents/fe-avatar`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ avatarPokemonId: 94 }),
     });
-    assert.equal(patchAgentRes.status, 200);
+    assert.equal(lockedPatchRes.status, 400);
+    const lockedPatchJson = (await lockedPatchRes.json()) as { code?: string };
+    assert.equal(lockedPatchJson.code, 'AVATAR_LOCKED');
+
+    agentsRepository.recordSessionTokens('fe-avatar', 'sess-fe-avatar', 41_000_000, 'local');
+    wsFrames.length = 0;
+    const evolveAgentRes = await fetch(`${baseUrl}/api/agents/fe-avatar/evolve`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    assert.equal(evolveAgentRes.status, 200);
+    const evolveAgentJson = (await evolveAgentRes.json()) as {
+      ok: boolean;
+      fromPokemonId: number;
+      toPokemonId: number;
+    };
+    assert.equal(evolveAgentJson.ok, true);
+    assert.equal(evolveAgentJson.fromPokemonId, 4);
+    assert.equal(evolveAgentJson.toPokemonId, 5);
 
     const channelsAfterAgentUpdate = groupService.listChannels().channels;
-    const updatedProjChannel = channelsAfterAgentUpdate.find((ch) => ch.id === 'project:local:proj-avatar');
+    const updatedProjChannel = channelsAfterAgentUpdate.find((ch) => ch.id === projAvatarChannelId);
     const updatedDmChannel = channelsAfterAgentUpdate.find((ch) => ch.id === dmCreated.channel.id);
-    assert.equal(updatedProjChannel?.participants.find((p) => p.agentId === 'fe-avatar')?.avatarPokemonId, 94);
-    assert.equal(updatedDmChannel?.participants.find((p) => p.sessionId === 'sess-fe-avatar')?.avatarPokemonId, 94);
+    assert.equal(updatedProjChannel?.participants.find((p) => p.agentId === 'fe-avatar')?.avatarPokemonId, 5);
+    assert.equal(updatedDmChannel?.participants.find((p) => p.sessionId === 'sess-fe-avatar')?.avatarPokemonId, 5);
     assert.ok(wsFrames.filter((f) => f.type === 'group_chat.channel').length >= 2);
 
     const membersAfter = await groupService.listMembers({ scope: 'local' });
     assert.equal(
       membersAfter.members.find((m) => m.sessionId === 'sess-fe-avatar')?.avatarPokemonId,
-      94,
+      5,
     );
 
     // 6. Backfill preserves project custom `avatar` when creating missing project group channels.
@@ -1279,8 +1275,10 @@ test('Custom avatars: PATCH /api/tasks/:id & PATCH /api/group/channels/:channelI
       memberRole: 'dev',
     });
     const backfillRes = await tasksService.backfillActiveProjectGroupChats();
-    assert.ok(backfillRes.createdChannels.includes('project:local:proj-backfill-avatar'));
-    assert.equal(groupRepository.getChannelById('project:local:proj-backfill-avatar')?.avatar, 'ball:great');
+    const backfilledChannel = groupRepository.findProjectChannel('local', 'proj-backfill-avatar');
+    assert.ok(backfilledChannel);
+    assert.ok(backfillRes.createdChannels.includes(backfilledChannel.id));
+    assert.equal(backfilledChannel.avatar, 'ball:great');
   } finally {
     await new Promise<void>((resolve) => httpServer.close(() => resolve()));
     db.close();
@@ -1355,6 +1353,91 @@ test('bindTaskMember triggers onProjectMemberNewlyBound ONLY for newly bound act
     await tasksService.bindTaskMember(subtask.id, { agentId: 'adas-pm', memberRole: 'member' });
     await new Promise((resolve) => setTimeout(resolve, 15));
     assert.equal(onboardingCalls.length, 1);
+  } finally {
+    db.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('Plan A: subtasks reuse parent project taskDir without creating standalone folders, fall back on missing legacy dir, and deleteTask never harms parent dir', async () => {
+  const root = createTempWorkbench();
+  const { db, repository, agentsRepository } = createMemoryTasksRepo();
+  const service = createTasksService({
+    workbenchRoot: root,
+    repository,
+    agentsRepository,
+    broadcast: () => undefined,
+    ensureWorkbenchProject: () => 'proj-root',
+    resolveRepoProjectId: () => null,
+    listAllPtySnapshots: () => [],
+  });
+
+  try {
+    // 1. Top-level project creates its own `tasks/<id>` directory.
+    const parent = await service.createTask({
+      id: 'parent-proj',
+      title: '主项目',
+    });
+    const parentDir = path.join(root, 'tasks', 'parent-proj');
+    assert.equal(parent.taskDir, parentDir);
+    assert.equal(fs.existsSync(parentDir), true);
+
+    const parentReadme = path.join(parentDir, 'README.md');
+    fs.writeFileSync(parentReadme, '# 主项目核心文档\n不能被删除\n', 'utf8');
+
+    // 2. Creating a subtask MUST NOT create `tasks/<subtaskId>` and MUST reuse parent's `taskDir`.
+    const subtask = await service.createTask({
+      id: 'sub-no-dir',
+      title: '不建独立目录的子任务',
+      parentId: 'parent-proj',
+    });
+    const standaloneSubDir = path.join(root, 'tasks', 'sub-no-dir');
+    assert.equal(fs.existsSync(standaloneSubDir), false, 'subtask must NOT create a standalone folder under tasks/');
+    assert.equal(subtask.taskDir, parentDir);
+    assert.equal(repository.getTask('sub-no-dir', 'local')?.taskDir, parentDir);
+    assert.ok(subtask.files.some((f) => f.relativePath === 'README.md'));
+
+    // 3. Legacy subtask in DB pointing to a non-existent `tasks/<legacySubId>` falls back to parent `taskDir` on read & heals on update.
+    const nowIso = new Date().toISOString();
+    const missingLegacySubDir = path.join(root, 'tasks', 'legacy-deleted-shell');
+    assert.equal(fs.existsSync(missingLegacySubDir), false);
+    repository.createTask({
+      id: 'legacy-deleted-shell',
+      nodeId: 'local',
+      title: '旧空壳子任务',
+      parentId: 'parent-proj',
+      status: 'in_progress',
+      priority: 'medium',
+      taskDir: missingLegacySubDir,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    });
+
+    const hydratedLegacy = await service.readTask('legacy-deleted-shell');
+    assert.ok(hydratedLegacy);
+    assert.equal(hydratedLegacy.taskDir, parentDir);
+    assert.equal(fs.existsSync(missingLegacySubDir), false);
+
+    const updatedLegacy = await service.updateTask('legacy-deleted-shell', { status: 'done' });
+    assert.equal(updatedLegacy.taskDir, parentDir);
+    assert.equal(repository.getTask('legacy-deleted-shell', 'local')?.taskDir, parentDir);
+
+    // 4. Deleting subtasks MUST NEVER delete or modify the parent project directory or its files.
+    const delSub1 = await service.deleteTask('sub-no-dir');
+    assert.equal(delSub1.deleted, true);
+    assert.equal(await service.readTask('sub-no-dir'), null);
+    assert.equal(fs.existsSync(parentDir), true, 'parent project directory must remain intact after deleting subtask');
+    assert.equal(fs.readFileSync(parentReadme, 'utf8'), '# 主项目核心文档\n不能被删除\n');
+
+    const delSub2 = await service.deleteTask('legacy-deleted-shell');
+    assert.equal(delSub2.deleted, true);
+    assert.equal(fs.existsSync(parentDir), true);
+    assert.equal(fs.readFileSync(parentReadme, 'utf8'), '# 主项目核心文档\n不能被删除\n');
+
+    // 5. Deleting the top-level project itself still cleans up its own dedicated folder.
+    const delParent = await service.deleteTask('parent-proj');
+    assert.equal(delParent.deleted, true);
+    assert.equal(fs.existsSync(parentDir), false);
   } finally {
     db.close();
     fs.rmSync(root, { recursive: true, force: true });

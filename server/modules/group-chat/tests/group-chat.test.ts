@@ -46,6 +46,9 @@ CREATE TABLE IF NOT EXISTS group_channels (
     id TEXT PRIMARY KEY NOT NULL,
     kind TEXT NOT NULL CHECK (kind IN ('group', 'dm')),
     title TEXT NOT NULL,
+    avatar TEXT,
+    project_node_id TEXT,
+    project_id TEXT,
     participants_json TEXT NOT NULL DEFAULT '[]',
     created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
@@ -2120,7 +2123,9 @@ describe('group-chat coordinator: main-group owner-only wakeup, DM multi-target 
           },
         ],
       });
-      assert.equal(channel.id, 'project:local:proj-v2');
+      assert.match(channel.id, /^project:[0-9a-f-]{36}$/i);
+      assert.equal(channel.projectNodeId, 'local');
+      assert.equal(channel.projectId, 'proj-v2');
       assert.equal(channel.kind, 'group');
       assert.equal(channel.title, 'FRIDAY 2.0 · 项目群');
 
@@ -2668,7 +2673,7 @@ describe('cross-node remote agent avatar hydration (channels / messages / member
       assert.equal(winParticipant?.avatarPokemonId, 626);
 
       // 3. listChannels hydrates both DM and project-group remote participants.
-      await service.ensureProjectGroupChannel({
+      const createdProj = service.ensureProjectGroupChannel({
         projectId: 'proj-adas',
         projectNodeId: 'local',
         projectTitle: 'ADAS 项目',
@@ -2684,7 +2689,7 @@ describe('cross-node remote agent avatar hydration (channels / messages / member
         ],
       });
       const listedChannels = service.listChannels().channels;
-      const projectChannel = listedChannels.find((ch) => ch.id === 'project:local:proj-adas');
+      const projectChannel = listedChannels.find((ch) => ch.id === createdProj.channel.id);
       const projectWinMember = projectChannel?.participants.find((p) => p.nodeId === 'node-win');
       assert.equal(projectWinMember?.avatarPokemonId, 626);
 
@@ -2833,7 +2838,7 @@ describe('cross-node remote agent avatar hydration (channels / messages / member
       await service.refreshRemoteAgentAvatars({ force: true });
       const hydratedChannel = service
         .listChannels()
-        .channels.find((ch) => ch.id === 'project:local:adas-development');
+        .channels.find((ch) => ch.id === initial.channel.id);
       const winHydratedOnRead = hydratedChannel?.participants.find((p) => p.agentId === 'yolo-lane-train-3d7db6');
       assert.equal(winHydratedOnRead?.label, 'YOLO 车道线训练');
       assert.equal(winHydratedOnRead?.sessionId, 'sess-win-yolo');
@@ -4162,5 +4167,297 @@ describe('stripMarkdownCodeForMentions & anti-false-wakeup in code blocks / inli
       listLocalMembers,
     });
     assert.deepEqual(mainGroupRealPing, [{ taskId: 'task-management', sessionId: 'eng2-sid' }]);
+  });
+
+  it('hydrates authoritative agent senderName onto historical member messages and onMessageCreated events (keeping user/system/owner untouched)', async () => {
+    const { db, repository } = createMemoryRepository();
+    try {
+      const remoteWinNode = {
+        id: 'node-win-qa',
+        name: 'DESKTOP-WIN',
+        url: 'https://10.10.24.218:3443',
+        token: 'tok',
+        insecureTls: true,
+        createdAt: '2026-12-06T00:00:00.000Z',
+        updatedAt: '2026-12-06T00:00:00.000Z',
+      };
+
+      const service = createGroupChatService({
+        repository,
+        listRemoteNodes: () => [remoteWinNode],
+        fetchRemoteNodeAgents: async () => [
+          {
+            id: 'win-qa-1',
+            name: 'Win 验收 1 号',
+            sessionId: 'sess-win-qa-1',
+            avatarPokemonId: 196,
+          },
+        ],
+      });
+
+      await service.refreshRemoteAgentAvatars({ force: true });
+
+      // 1. Insert a historical member message with legacy task title as senderName, plus owner/user/system messages.
+      repository.insertMessage({
+        msgUid: 'hist-win-qa-1',
+        channelId: MAIN_GROUP_CHANNEL_ID,
+        senderType: 'member',
+        senderName: '双 Beta 分流压测与多模型切换验证',
+        nodeId: 'node-win-qa',
+        nodeName: 'DESKTOP-WIN',
+        taskId: 'beta-stress',
+        sessionId: 'sess-win-qa-1',
+        kind: 'chat',
+        content: '历史验收结论已提交',
+      });
+      repository.insertMessage({
+        msgUid: 'hist-owner-1',
+        channelId: MAIN_GROUP_CHANNEL_ID,
+        senderType: 'owner',
+        senderName: '星期五 · high',
+        nodeId: 'local',
+        nodeName: 'MacBook',
+        taskId: '_friday',
+        sessionId: 'sess-friday-high',
+        kind: 'chat',
+        content: '总控回复',
+      });
+      repository.insertMessage({
+        msgUid: 'hist-user-1',
+        channelId: MAIN_GROUP_CHANNEL_ID,
+        senderType: 'user',
+        senderName: '我',
+        nodeId: 'local',
+        nodeName: 'MacBook',
+        kind: 'chat',
+        content: '老板提问',
+      });
+
+      const readRes = service.readMessages({ channelId: MAIN_GROUP_CHANNEL_ID });
+      const hydratedMember = readRes.messages.find((m) => m.msgUid === 'hist-win-qa-1');
+      assert.equal(hydratedMember?.senderName, 'Win 验收 1 号');
+      assert.equal((hydratedMember as { avatarPokemonId?: number } | undefined)?.avatarPokemonId, 196);
+
+      const ownerMsg = readRes.messages.find((m) => m.msgUid === 'hist-owner-1');
+      assert.equal(ownerMsg?.senderName, '星期五 · high');
+      const userMsg = readRes.messages.find((m) => m.msgUid === 'hist-user-1');
+      assert.equal(userMsg?.senderName, '我');
+
+      // 2. Live message creation/ingestion also emits hydrated senderName to onMessageCreated (e.g. Feishu IM bridge).
+      const emitted: GroupMessageRecord[] = [];
+      const unsub = service.onMessageCreated((msg) => {
+        emitted.push(msg);
+      });
+      try {
+        await service.sendMessage({
+          msgUid: 'live-win-qa-2',
+          channelId: MAIN_GROUP_CHANNEL_ID,
+          senderType: 'member',
+          senderName: '双 Beta 分流压测与多模型切换验证',
+          nodeId: 'node-win-qa',
+          nodeName: 'DESKTOP-WIN',
+          taskId: 'beta-stress',
+          sessionId: 'sess-win-qa-1',
+          content: '最新验收已通过',
+        });
+      } finally {
+        unsub();
+      }
+
+      assert.equal(emitted.length, 1);
+      assert.equal(emitted[0].senderName, 'Win 验收 1 号');
+      assert.equal((emitted[0] as { avatarPokemonId?: number }).avatarPokemonId, 196);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('POST /api/group/focus-client broadcasts focus_channel to active /ws/group clients, handles empty/stale sockets, and desktop SSE notifications carry channelId', async () => {
+    const { db, repository } = createMemoryRepository();
+    const service = createGroupChatService({ repository });
+
+    const app = express();
+    app.use('/api/group', createGroupChatRouter(service));
+    const server = http.createServer(app);
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+    const address = server.address() as { port: number };
+    const baseUrl = `http://127.0.0.1:${address.port}`;
+    const dispatchToken = getOrCreateLocalDispatchToken();
+
+    try {
+      // 1. Desktop notification listener (backing SSE /notifications/stream) receives channelId.
+      const ensuredProj = service.ensureProjectGroupChannel({
+        projectNodeId: 'local',
+        projectId: 'task-management',
+        projectTitle: 'Agent 任务管理系统',
+        members: [],
+      });
+      const projectChannelId = ensuredProj.channel.id;
+      assert.match(projectChannelId, /^project:[0-9a-f-]{36}$/i);
+      const desktopEvents: Array<{ channelId?: string; messageId: number }> = [];
+      const unsubNotify = service.subscribeDesktopNotifications((event) => {
+        desktopEvents.push({ channelId: event.channelId, messageId: event.messageId });
+      });
+      try {
+        await service.sendMessage({
+          channelId: projectChannelId,
+          senderType: 'owner',
+          taskId: '_friday',
+          content: '测试系统通知携带 channelId',
+          needsUserAttention: true,
+        });
+      } finally {
+        unsubNotify();
+      }
+      assert.equal(desktopEvents.length, 1);
+      assert.equal(desktopEvents[0].channelId, projectChannelId);
+
+      // 2. No active WS clients -> focusedExisting: false, clientCount: 0.
+      const noClientRes = await fetch(`${baseUrl}/api/group/focus-client`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Dispatch-Token': dispatchToken,
+        },
+        body: JSON.stringify({ channelId: projectChannelId, messageId: 1400 }),
+      });
+      assert.equal(noClientRes.status, 200);
+      assert.deepEqual(await noClientRes.json(), {
+        ok: true,
+        focusedExisting: false,
+        clientCount: 0,
+      });
+
+      // 3. Attach 1 open WS client + 1 closed stale WS client -> broadcasts focus_channel ONLY to open client.
+      const receivedFrames: string[] = [];
+      const openWs = {
+        readyState: 1,
+        send: (data: string) => {
+          receivedFrames.push(data);
+        },
+        on: () => openWs,
+      };
+      const closedWs = {
+        readyState: 3,
+        send: () => {
+          throw new Error('closed socket should not receive frames');
+        },
+        on: () => closedWs,
+      };
+      service.attachWebSocketClient(openWs as never);
+      service.attachWebSocketClient(closedWs as never);
+      receivedFrames.length = 0;
+
+      const withClientRes = await fetch(`${baseUrl}/api/group/focus-client`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Dispatch-Token': dispatchToken,
+        },
+        body: JSON.stringify({ channelId: projectChannelId, messageId: 1400 }),
+      });
+      assert.equal(withClientRes.status, 200);
+      assert.deepEqual(await withClientRes.json(), {
+        ok: true,
+        focusedExisting: true,
+        clientCount: 1,
+      });
+      assert.deepEqual(
+        receivedFrames.map((raw) => JSON.parse(raw)),
+        [{ type: 'focus_channel', channelId: projectChannelId, messageId: 1400 }],
+      );
+    } finally {
+      await new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())));
+      db.close();
+    }
+  });
+
+  it('supports configurable userDisplayName (e.g. 黄皮耗子) across historical/new messages, channel participants, previews, and @mention alerts', async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'friday-user-display-name-'));
+    const { db, repository } = createMemoryRepository();
+    let currentUserDisplayName = '我';
+    const service = createGroupChatService({
+      repository,
+      agentsRepository: { listAgents: () => [] } as never,
+      workbenchRoot: tmpRoot,
+      getUserDisplayName: () => currentUserDisplayName,
+    });
+
+    try {
+      // 1. Create a project group and send an initial user message under default name `'我'`.
+      const created = service.ensureProjectGroupChannel({
+        projectNodeId: 'local',
+        projectId: 'pikachu-proj',
+        projectTitle: '皮卡丘项目',
+        members: [
+          {
+            agentId: 'eng-1',
+            agentNodeId: 'local',
+            name: '工程 1 号',
+            role: '工程全栈',
+            memberRole: 'member',
+            sessionId: 'sess-eng-1',
+          },
+        ],
+      });
+      assert.equal(created.channel.participants.find((p) => p.kind === 'user')?.label, '我');
+
+      const historicalUserMsg = await service.sendMessage({
+        channelId: created.channel.id,
+        senderType: 'user',
+        content: '历史消息测试',
+      });
+      assert.equal(historicalUserMsg.message.senderName, '我');
+
+      // 2. Dynamically change configured userDisplayName to `'黄皮耗子'`.
+      currentUserDisplayName = '黄皮耗子';
+      assert.equal(service.getUserDisplayName(), '黄皮耗子');
+
+      // 3. Historical user message, channel user participant label, and lastSenderName preview all reflect `'黄皮耗子'`.
+      const readAfterRename = service.readMessages({ channelId: created.channel.id });
+      assert.equal(readAfterRename.messages[0]?.senderName, '黄皮耗子');
+
+      const listedAfterRename = service.listChannels().channels.find((ch) => ch.id === created.channel.id);
+      assert.equal(listedAfterRename?.participants.find((p) => p.kind === 'user')?.label, '黄皮耗子');
+      assert.equal(listedAfterRename?.lastSenderName, '黄皮耗子');
+
+      // 4. New user message & newly created DM channel default to `'黄皮耗子'`.
+      const newUserMsg = await service.sendMessage({
+        channelId: created.channel.id,
+        senderType: 'user',
+        content: '新消息测试',
+      });
+      assert.equal(newUserMsg.message.senderName, '黄皮耗子');
+
+      const dm = await service.ensureDmChannel({
+        toAgentId: 'eng-1',
+        toNodeId: 'local',
+      });
+      assert.equal(dm.channel.participants.find((p) => p.kind === 'user')?.label, '黄皮耗子');
+
+      // 5. `@黄皮耗子` mention triggers user notification routing (`owner_mention` / `needs_attention`).
+      const notifications: Array<{ reason: string; channelId?: string }> = [];
+      const unsub = service.subscribeDesktopNotifications((event) => {
+        notifications.push({ reason: event.reason, channelId: event.channelId });
+      });
+      try {
+        await service.sendMessage({
+          channelId: created.channel.id,
+          senderType: 'member',
+          taskId: 'pikachu-proj',
+          sessionId: 'sess-eng-1',
+          senderName: '工程 1 号',
+          content: '@黄皮耗子 方案已就绪请拍板',
+        });
+      } finally {
+        unsub();
+      }
+      assert.equal(notifications.length, 1);
+      assert.equal(notifications[0].reason, 'needs_attention');
+      assert.equal(notifications[0].channelId, created.channel.id);
+    } finally {
+      db.close();
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
   });
 });

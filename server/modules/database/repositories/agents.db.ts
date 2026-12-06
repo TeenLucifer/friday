@@ -85,6 +85,9 @@ type AgentRow = {
   provider: string;
   session_id: string | null;
   avatar_pokemon_id: number | null;
+  exp_tokens?: number | null;
+  session_token_snapshots_json?: string | null;
+  everstone?: number | null;
   workspace_dir: string;
   launch_cwd: string;
   status: AgentStatus;
@@ -152,6 +155,9 @@ export type CreateWorkbenchAgentDbInput = {
   provider?: string;
   sessionId?: string | null;
   avatarPokemonId?: number | null;
+  expTokens?: number;
+  sessionTokenSnapshots?: Record<string, number>;
+  everstone?: boolean;
   workspaceDir?: string;
   launchCwd?: string;
   status?: AgentStatus;
@@ -165,10 +171,20 @@ export type UpdateWorkbenchAgentDbPatch = {
   provider?: string;
   sessionId?: string | null;
   avatarPokemonId?: number | null;
+  expTokens?: number;
+  sessionTokenSnapshots?: Record<string, number>;
+  everstone?: boolean;
   workspaceDir?: string;
   launchCwd?: string;
   status?: AgentStatus;
   updatedAt?: string;
+};
+
+export type RecordSessionTokensResult = {
+  updated: boolean;
+  delta: number;
+  expTokens: number;
+  agent: WorkbenchAgentDbRecord | null;
 };
 
 export type ListWorkbenchAgentsDbOptions = {
@@ -191,6 +207,34 @@ function normalizeNodeId(nodeId?: string): string {
   return nodeId?.trim() || DEFAULT_NODE_ID;
 }
 
+function normalizeNonNegativeInt(value: unknown): number {
+  const num = typeof value === 'number' ? value : Number(value);
+  if (!Number.isFinite(num) || num <= 0) return 0;
+  return Math.floor(num);
+}
+
+function normalizeSessionTokenSnapshots(raw: unknown): Record<string, number> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return {};
+  }
+  const clean: Record<string, number> = {};
+  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+    const cleanKey = key.trim();
+    if (!cleanKey) continue;
+    clean[cleanKey] = normalizeNonNegativeInt(value);
+  }
+  return clean;
+}
+
+function parseSessionTokenSnapshotsJson(raw: string | null | undefined): Record<string, number> {
+  if (!raw || typeof raw !== 'string') return {};
+  try {
+    return normalizeSessionTokenSnapshots(JSON.parse(raw));
+  } catch {
+    return {};
+  }
+}
+
 function mapAgentRow(row: AgentRow): WorkbenchAgentDbRecord {
   return {
     id: row.id,
@@ -200,6 +244,9 @@ function mapAgentRow(row: AgentRow): WorkbenchAgentDbRecord {
     provider: row.provider,
     sessionId: row.session_id ?? null,
     avatarPokemonId: row.avatar_pokemon_id ?? null,
+    expTokens: normalizeNonNegativeInt(row.exp_tokens),
+    sessionTokenSnapshots: parseSessionTokenSnapshotsJson(row.session_token_snapshots_json),
+    everstone: Boolean(row.everstone),
     workspaceDir: row.workspace_dir ?? '',
     launchCwd: row.launch_cwd ?? '',
     status: row.status,
@@ -392,11 +439,16 @@ export function createWorkbenchAgentsRepository(resolveDb: () => Database = getC
     const updatedAt = input.updatedAt?.trim() || createdAt;
     const nId = normalizeNodeId(input.nodeId);
 
+    const expTokens = normalizeNonNegativeInt(input.expTokens);
+    const snapshotsJson = JSON.stringify(normalizeSessionTokenSnapshots(input.sessionTokenSnapshots));
+    const everstone = input.everstone ? 1 : 0;
+
     db.prepare(`
       INSERT INTO workbench_agents (
         id, node_id, name, role, provider, session_id,
-        avatar_pokemon_id, workspace_dir, launch_cwd, status, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        avatar_pokemon_id, exp_tokens, session_token_snapshots_json, everstone,
+        workspace_dir, launch_cwd, status, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       input.id,
       nId,
@@ -405,6 +457,9 @@ export function createWorkbenchAgentsRepository(resolveDb: () => Database = getC
       input.provider?.trim() || 'agy',
       input.sessionId?.trim() || null,
       input.avatarPokemonId ?? null,
+      expTokens,
+      snapshotsJson,
+      everstone,
       input.workspaceDir ?? '',
       input.launchCwd ?? input.workspaceDir ?? '',
       input.status ?? 'active',
@@ -430,6 +485,19 @@ export function createWorkbenchAgentsRepository(resolveDb: () => Database = getC
     if (!existing) return null;
 
     const updatedAt = patch.updatedAt?.trim() || new Date().toISOString();
+    const nextExpTokens =
+      patch.expTokens !== undefined
+        ? normalizeNonNegativeInt(patch.expTokens)
+        : normalizeNonNegativeInt(existing.exp_tokens);
+    const nextSnapshotsJson =
+      patch.sessionTokenSnapshots !== undefined
+        ? JSON.stringify(normalizeSessionTokenSnapshots(patch.sessionTokenSnapshots))
+        : (existing.session_token_snapshots_json ?? '{}');
+    const nextEverstone =
+      patch.everstone !== undefined
+        ? (patch.everstone ? 1 : 0)
+        : (existing.everstone ? 1 : 0);
+
     db.prepare(`
       UPDATE workbench_agents
       SET name = ?,
@@ -437,6 +505,9 @@ export function createWorkbenchAgentsRepository(resolveDb: () => Database = getC
           provider = ?,
           session_id = ?,
           avatar_pokemon_id = ?,
+          exp_tokens = ?,
+          session_token_snapshots_json = ?,
+          everstone = ?,
           workspace_dir = ?,
           launch_cwd = ?,
           status = ?,
@@ -448,6 +519,9 @@ export function createWorkbenchAgentsRepository(resolveDb: () => Database = getC
       patch.provider !== undefined ? (patch.provider.trim() || 'agy') : existing.provider,
       patch.sessionId !== undefined ? (patch.sessionId?.trim() || null) : existing.session_id,
       patch.avatarPokemonId !== undefined ? patch.avatarPokemonId : existing.avatar_pokemon_id,
+      nextExpTokens,
+      nextSnapshotsJson,
+      nextEverstone,
       patch.workspaceDir !== undefined ? patch.workspaceDir : existing.workspace_dir,
       patch.launchCwd !== undefined ? patch.launchCwd : existing.launch_cwd,
       patch.status !== undefined ? patch.status : existing.status,
@@ -456,6 +530,87 @@ export function createWorkbenchAgentsRepository(resolveDb: () => Database = getC
     );
 
     return getAgent(id);
+  };
+
+  /**
+   * Atomically records the latest observed non-cached token total for one agent session.
+   * Monotonic & idempotent: only positive deltas (`observed > prevSnapshot`) are added to
+   * `exp_tokens` and persisted into `session_token_snapshots_json`.
+   */
+  const recordSessionTokens = (
+    agentId: string,
+    sessionId: string,
+    observedNonCachedTokens: number,
+    nodeId?: string,
+  ): RecordSessionTokensResult => {
+    const cleanAgentId = agentId.trim();
+    const cleanSessionId = sessionId.trim();
+    const observed = normalizeNonNegativeInt(observedNonCachedTokens);
+    if (!cleanAgentId || !cleanSessionId || !Number.isFinite(observedNonCachedTokens) || observedNonCachedTokens < 0) {
+      const existing = cleanAgentId ? getAgent(cleanAgentId) : null;
+      return {
+        updated: false,
+        delta: 0,
+        expTokens: existing?.expTokens ?? 0,
+        agent: existing,
+      };
+    }
+
+    const db = resolveDb();
+    const nId = nodeId?.trim();
+
+    const runTx = db.transaction((): RecordSessionTokensResult => {
+      const row = (
+        nId
+          ? db.prepare('SELECT * FROM workbench_agents WHERE id = ? AND node_id = ?').get(cleanAgentId, nId)
+          : db.prepare('SELECT * FROM workbench_agents WHERE id = ?').get(cleanAgentId)
+      ) as AgentRow | undefined;
+
+      if (!row) {
+        return { updated: false, delta: 0, expTokens: 0, agent: null };
+      }
+
+      const currentExpTokens = normalizeNonNegativeInt(row.exp_tokens);
+      const snapshots = parseSessionTokenSnapshotsJson(row.session_token_snapshots_json);
+      const prevSnapshot = snapshots[cleanSessionId] ?? 0;
+
+      if (observed <= prevSnapshot) {
+        return {
+          updated: false,
+          delta: 0,
+          expTokens: currentExpTokens,
+          agent: mapAgentRow(row),
+        };
+      }
+
+      const delta = observed - prevSnapshot;
+      const nextExpTokens = currentExpTokens + delta;
+      const nextSnapshots: Record<string, number> = {
+        ...snapshots,
+        [cleanSessionId]: observed,
+      };
+      const nextSnapshotsJson = JSON.stringify(nextSnapshots);
+
+      db.prepare(`
+        UPDATE workbench_agents
+        SET exp_tokens = ?,
+            session_token_snapshots_json = ?
+        WHERE id = ?
+      `).run(nextExpTokens, nextSnapshotsJson, row.id);
+
+      const reloaded = db
+        .prepare('SELECT * FROM workbench_agents WHERE id = ?')
+        .get(row.id) as AgentRow;
+
+      return {
+        updated: true,
+        delta,
+        expTokens: nextExpTokens,
+        agent: mapAgentRow(reloaded),
+      };
+    });
+
+    return runTx();
   };
 
   const hasProjectMembershipRecord = (options: {
@@ -922,6 +1077,7 @@ export function createWorkbenchAgentsRepository(resolveDb: () => Database = getC
     listAgents,
     createAgent,
     updateAgent,
+    recordSessionTokens,
     hasProjectMembershipRecord,
     bindProjectMember,
     unbindProjectMember,

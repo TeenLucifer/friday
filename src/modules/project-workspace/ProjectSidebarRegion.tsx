@@ -22,6 +22,12 @@ import type { ProjectWorkspaceShellProps } from '@/shared/types';
 
 const DESKTOP_DRAWER_DEFAULT_WIDTH = 236;
 
+function hasHomeDeepLinkOpenParam(): boolean {
+  if (typeof window === 'undefined') return false;
+  const params = new URLSearchParams(window.location.search);
+  return params.get('openGroup') === '1' || Boolean(params.get('channelId')?.trim());
+}
+
 /** Rendered by ProjectWorkspaceShell to host the permanent 44px Activity Rail + collapsible drawer on desktop, and a slide-over drawer on mobile. */
 function ProjectSidebarRegion({
   isMobile,
@@ -46,6 +52,7 @@ function ProjectSidebarRegion({
   const [searchExpanded, setSearchExpanded] = useState(false);
   const [activeDockPanel, setActiveDockPanel] = useState<string | null>(null);
   const prevGroupChatOpenRef = useRef(Boolean(groupChat?.isOpen));
+  const hasUserInteractedWithSidebarRef = useRef(false);
 
   // Drag origin; null while no resize is in progress.
   const resizeOriginRef = useRef<{ pointerX: number; width: number } | null>(null);
@@ -54,39 +61,67 @@ function ProjectSidebarRegion({
 
   const effectiveMode: SidebarMode = !groupChat && sidebarMode === 'chat' ? 'tasks' : sidebarMode;
 
+  // On pure Home entry (no active Dockview panel, not a `?openGroup=1`/`?channelId=` deep link, and no
+  // explicit user toggle yet), keep the desktop drawer collapsed even if historical preferences stored `true`.
+  useEffect(() => {
+    if (isMobile) return;
+    if (hasUserInteractedWithSidebarRef.current) return;
+    if (activeDockPanel !== null || groupChat?.isOpen || hasHomeDeepLinkOpenParam()) return;
+    if (sidebarVisible) {
+      setPreference('sidebarVisible', false);
+    }
+  }, [activeDockPanel, groupChat?.isOpen, isMobile, setPreference, sidebarVisible]);
+
   // Sync desktop Activity Rail active highlight & drawer mode with middle Dockview tab switches.
   useEffect(() => {
     if (isMobile) return undefined;
     const handleActiveDockPanel = (event: Event) => {
       const component = (event as CustomEvent<{ component?: string }>).detail?.component;
       if (!component) return;
+      const shouldAutoExpandFromHome = !hasUserInteractedWithSidebarRef.current;
       setActiveDockPanel(component);
       if (component === 'groupChat') {
         if (groupChat) {
           openRepoDrawer(null);
           setSidebarMode('chat');
+          if (shouldAutoExpandFromHome) {
+            hasUserInteractedWithSidebarRef.current = true;
+            setPreference('sidebarVisible', true);
+          }
         }
       } else if (component === 'team-board') {
         openRepoDrawer(null);
         setSidebarMode('agents');
+        if (shouldAutoExpandFromHome) {
+          hasUserInteractedWithSidebarRef.current = true;
+          setPreference('sidebarVisible', true);
+        }
       } else if (component === 'kanban' || component === 'terminal') {
         setSidebarMode('tasks');
+        if (shouldAutoExpandFromHome && component === 'kanban') {
+          hasUserInteractedWithSidebarRef.current = true;
+          setPreference('sidebarVisible', true);
+        }
       }
     };
     window.addEventListener('workbench:active-dock-panel', handleActiveDockPanel);
     return () => window.removeEventListener('workbench:active-dock-panel', handleActiveDockPanel);
-  }, [groupChat, isMobile, openRepoDrawer]);
+  }, [groupChat, isMobile, openRepoDrawer, setPreference]);
 
-  // Switch desktop drawer mode to Chat when GroupChat opens programmatically (e.g. Toast or DM jump).
+  // Switch desktop drawer mode to Chat when GroupChat opens programmatically (e.g. Toast, Home button, or deep link).
   useEffect(() => {
     if (isMobile) return;
     const isNowOpen = Boolean(groupChat?.isOpen);
     if (isNowOpen && !prevGroupChatOpenRef.current) {
       openRepoDrawer(null);
       setSidebarMode('chat');
+      if (!hasUserInteractedWithSidebarRef.current) {
+        hasUserInteractedWithSidebarRef.current = true;
+        setPreference('sidebarVisible', true);
+      }
     }
     prevGroupChatOpenRef.current = isNowOpen;
-  }, [groupChat?.isOpen, isMobile, openRepoDrawer]);
+  }, [groupChat?.isOpen, isMobile, openRepoDrawer, setPreference]);
 
   const handleBackdropClick = useCallback((event: ReactMouseEvent<HTMLButtonElement>) => {
     event.stopPropagation();
@@ -200,6 +235,7 @@ function ProjectSidebarRegion({
       }
 
       event.preventDefault();
+      hasUserInteractedWithSidebarRef.current = true;
       setPreference('sidebarVisible', !sidebarVisible);
     };
     window.addEventListener('keydown', handleKeyDown, true);
@@ -223,6 +259,7 @@ function ProjectSidebarRegion({
         return;
       }
       event.preventDefault();
+      hasUserInteractedWithSidebarRef.current = true;
       if (!sidebarVisible) {
         setPreference('sidebarVisible', true);
       }
@@ -235,6 +272,7 @@ function ProjectSidebarRegion({
   // VS Code Activity Rail interaction: re-clicking the active expanded mode collapses the drawer,
   // unless the right Dockview pane is currently showing another panel — in which case re-focus it first.
   const handleRailSelectMode = useCallback((nextMode: SidebarMode) => {
+    hasUserInteractedWithSidebarRef.current = true;
     if (sidebarVisible && effectiveMode === nextMode) {
       if (nextMode === 'agents' && activeDockPanel !== 'team-board') {
         openRepoDrawer(null);
@@ -275,6 +313,7 @@ function ProjectSidebarRegion({
   }, [workspaceActions]);
 
   const handleRailToggleSidebar = useCallback(() => {
+    hasUserInteractedWithSidebarRef.current = true;
     setPreference('sidebarVisible', !sidebarVisible);
   }, [setPreference, sidebarVisible]);
 

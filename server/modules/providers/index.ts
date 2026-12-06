@@ -36,3 +36,15 @@ export {
   MAX_SIDE_QUESTIONS_PER_SESSION,
   sideQuestionsService,
 } from './services/side-questions.service.js';
+
+export {
+  collectSessionNonCachedTokens,
+  createAgentTokenCollector,
+  defaultAgentTokenCollector,
+  parseAgyTranscriptNonCachedTokens,
+  parseClaudeTranscriptNonCachedTokens,
+  parseCodexTranscriptNonCachedTokens,
+  type AgentTokenCollectorDependencies,
+  type CollectSessionNonCachedTokensInput,
+  type SupportedTokenCollectorProvider,
+} from './services/agent-token-collector.service.js';

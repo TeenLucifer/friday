@@ -1,9 +1,10 @@
 import { memo } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
 
-import { AgentsProvider } from '@/modules/agents';
+import { AgentsProvider, GlobalAutoEvolutionWatcher } from '@/modules/agents';
 import { PaletteOpsProvider } from '@/modules/command-palette';
 import { GroupChatProvider } from '@/modules/group-chat';
+import { ImBridgeProvider } from '@/modules/im-bridge';
 import { NodesProvider } from '@/modules/nodes';
 import { TasksProvider } from '@/modules/tasks';
 import { ProjectsStateProvider } from '@/modules/project-workspace/context/ProjectsStateContext';
@@ -25,10 +26,13 @@ export default function ProjectWorkspaceRoute() {
       <NodesProvider>
         <SessionProtectionProvider>
           <AgentsProvider>
+            <GlobalAutoEvolutionWatcher />
             <TasksProvider>
-              <GroupChatProvider>
-                <MemoizedProjectWorkspaceRouteContent />
-              </GroupChatProvider>
+              <ImBridgeProvider>
+                <GroupChatProvider>
+                  <MemoizedProjectWorkspaceRouteContent />
+                </GroupChatProvider>
+              </ImBridgeProvider>
             </TasksProvider>
           </AgentsProvider>
         </SessionProtectionProvider>

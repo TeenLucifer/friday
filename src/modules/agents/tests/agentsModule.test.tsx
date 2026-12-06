@@ -182,6 +182,8 @@ vi.mock('@/modules/group-chat', async (importOriginal) => {
     PokemonAvatarPickerModal: (props: {
       open: boolean;
       mode: string;
+      defaultBaseFormOnly?: boolean;
+      hideRandom?: boolean;
       currentPokemonId?: number | null;
       onSelectPokemon?: (id: number) => void | Promise<void>;
       onClose: () => void;
@@ -191,8 +193,17 @@ vi.mock('@/modules/group-chat', async (importOriginal) => {
         <div
           data-testid="mock-pokemon-avatar-picker"
           data-mode={props.mode}
+          data-base-form-only={String(Boolean(props.defaultBaseFormOnly))}
+          data-hide-random={String(Boolean(props.hideRandom))}
           data-current-pokemon-id={String(props.currentPokemonId ?? '')}
         >
+          <button
+            type="button"
+            data-testid="mock-picker-select-squirtle"
+            onClick={() => void props.onSelectPokemon?.(7)}
+          >
+            选择杰尼龟
+          </button>
           <button
             type="button"
             data-testid="mock-picker-select-eevee"
@@ -521,8 +532,28 @@ test('AgentCreateModal restricts roles to DB templates, defaults to 工程全栈
   assert.ok(preview.textContent?.includes('通用团队规范'));
   assert.ok(preview.textContent?.includes('工程全栈职能规范'));
 
-  // Submitting empty name shows inline validation error.
-  fireEvent.click(screen.getByTestId('agent-create-submit'));
+  // Submit button is disabled until a starter partner Pokémon is hand-picked (no random blind box).
+  const submitBtn = screen.getByTestId('agent-create-submit') as HTMLButtonElement;
+  assert.equal(submitBtn.disabled, true);
+  assert.equal(mockAgentsCreate.mock.calls.length, 0);
+
+  // Unselected state omits verbose helper copy; clicking placeholder Poké Ball opens full-Pokédex picker (hideRandom).
+  const starterSection = screen.getByTestId('agent-create-starter-section');
+  assert.equal(starterSection.textContent?.includes('尚未挑选初始伙伴'), false);
+  assert.equal(starterSection.textContent?.includes('亲手挑选'), false);
+  fireEvent.click(screen.getByTestId('agent-create-starter-placeholder'));
+  const picker = screen.getByTestId('mock-pokemon-avatar-picker');
+  assert.equal(picker.getAttribute('data-mode'), 'pokemon-only');
+  assert.equal(picker.getAttribute('data-base-form-only'), 'false');
+  assert.equal(picker.getAttribute('data-hide-random'), 'true');
+  fireEvent.click(screen.getByTestId('mock-picker-select-squirtle'));
+  assert.equal(Boolean(screen.queryByTestId('mock-pokemon-avatar-picker')), false);
+  assert.equal(screen.getByTestId('agent-create-starter-name').textContent, '杰尼龟');
+  assert.equal(screen.queryByTestId('agent-create-starter-evolution-preview'), null);
+  assert.equal(submitBtn.disabled, false);
+
+  // Submitting empty name after picking starter shows inline validation error.
+  fireEvent.click(submitBtn);
   assert.ok(screen.getByTestId('agent-create-error').textContent?.includes('姓名'));
   assert.equal(mockAgentsCreate.mock.calls.length, 0);
 
@@ -548,6 +579,7 @@ test('AgentCreateModal restricts roles to DB templates, defaults to 工程全栈
     name: '验收同学',
     role: '项目验收',
     provider: 'codex',
+    avatarPokemonId: 7,
     initialProjects: [{ projectId: 'proj-alpha', projectNodeId: 'local', memberRole: 'member' }],
     extraInstructions: '负责回归测试',
   });
@@ -886,7 +918,7 @@ test('TeamBoard renders minimalist single-row toolbar, department/role headers w
   });
 });
 
-test('AgentEditModal allows changing Pokémon avatar via picker and submits avatarPokemonId on save', async () => {
+test('AgentEditModal keeps partner Pokémon read-only (lifetime binding) and never submits avatarPokemonId on save', async () => {
   const mutableAgents = SAMPLE_AGENTS.map((item) => ({ ...item }));
   mockAgentsList.mockImplementation(async () => makeJsonResponse({ agents: mutableAgents }));
   mockAgentsUpdate.mockImplementation(async (agentId: string, patch: Record<string, unknown>) => {
@@ -907,21 +939,17 @@ test('AgentEditModal allows changing Pokémon avatar via picker and submits avat
   fireEvent.click(screen.getByTestId('agent-action-edit-agent-fe'));
 
   const modal = screen.getByTestId('agent-edit-modal');
-  fireEvent.click(within(modal).getByTestId('agent-edit-change-avatar'));
-
-  const picker = screen.getByTestId('mock-pokemon-avatar-picker');
-  assert.equal(picker.getAttribute('data-mode'), 'pokemon-only');
-  assert.equal(picker.getAttribute('data-current-pokemon-id'), '658');
-
-  fireEvent.click(screen.getByTestId('mock-picker-select-eevee'));
-  assert.equal(screen.queryByTestId('mock-pokemon-avatar-picker'), null);
+  assert.equal(Boolean(within(modal).queryByTestId('agent-edit-change-avatar')), false);
+  const partnerCard = within(modal).getByTestId('agent-edit-partner-readonly');
+  assert.match(partnerCard.textContent ?? '', /#\d{4}/);
+  assert.equal(partnerCard.textContent?.includes('终身绑定'), false);
 
   await act(async () => {
     fireEvent.click(within(modal).getByTestId('agent-edit-submit'));
   });
 
   await waitFor(() => {
-    assert.equal(screen.queryByTestId('agent-edit-modal'), null);
+    assert.equal(Boolean(screen.queryByTestId('agent-edit-modal')), false);
   });
 
   const lastUpdateCall = mockAgentsUpdate.mock.calls.at(-1);
@@ -930,7 +958,6 @@ test('AgentEditModal allows changing Pokémon avatar via picker and submits avat
     name: '前端同学',
     role: '工程全栈',
     status: 'active',
-    avatarPokemonId: 133,
   });
 });
 

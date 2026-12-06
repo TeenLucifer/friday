@@ -5,6 +5,7 @@ import Database from 'better-sqlite3';
 
 import { runMigrations } from '@/modules/database/migrations.js';
 import { createGroupChatRepository } from '@/modules/database/repositories/group-chat.db.js';
+import { createImBridgeRepository } from '@/modules/database/repositories/im-bridge.db.js';
 import { INIT_SCHEMA_SQL } from '@/modules/database/schema.js';
 
 describe('group-chat SQLite migration from legacy schema', () => {
@@ -108,6 +109,112 @@ describe('group-chat SQLite migration from legacy schema', () => {
           name: 'app.py',
         },
       ]);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('migrates group_channels with project_node_id/project_id backfill, supports findProjectChannel, preserves metadata on upsertChannel, and atomically renames channel IDs across tables', () => {
+    const db = new Database(':memory:');
+    try {
+      db.exec(INIT_SCHEMA_SQL);
+      // Revert group_channels to pre-project-ref legacy schema (without project_node_id / project_id).
+      db.exec(`
+        DROP TABLE IF EXISTS group_channels;
+        CREATE TABLE group_channels (
+          id TEXT PRIMARY KEY NOT NULL,
+          kind TEXT NOT NULL CHECK (kind IN ('group', 'dm')),
+          title TEXT NOT NULL,
+          avatar TEXT,
+          participants_json TEXT NOT NULL DEFAULT '[]',
+          created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+          updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+      `);
+
+      db.prepare(`
+        INSERT INTO group_channels (id, kind, title, avatar, participants_json)
+        VALUES
+          ('group', 'group', '总工作群', NULL, '[]'),
+          ('project:local:adas-development', 'group', 'ADAS 开发 · 项目群', 'badge:thunder', '[]'),
+          ('project:node-win:ai-img', 'group', 'ai出图项目 · 项目群', 'badge:rainbow', '[]')
+      `).run();
+
+      // Re-run INIT_SCHEMA_SQL + runMigrations twice to verify safe upgrade and idempotency.
+      db.exec(INIT_SCHEMA_SQL);
+      runMigrations(db);
+      db.exec(INIT_SCHEMA_SQL);
+      runMigrations(db);
+
+      const repo = createGroupChatRepository(() => db);
+      const imRepo = createImBridgeRepository(() => db);
+
+      const adasBefore = repo.getChannelById('project:local:adas-development');
+      assert.equal(adasBefore?.projectNodeId, 'local');
+      assert.equal(adasBefore?.projectId, 'adas-development');
+
+      const winImg = repo.findProjectChannel('node-win', 'ai-img');
+      assert.equal(winImg?.id, 'project:node-win:ai-img');
+      assert.equal(winImg?.projectNodeId, 'node-win');
+      assert.equal(winImg?.projectId, 'ai-img');
+
+      // upsertChannel preserves existing projectNodeId/projectId when omitted in subsequent updates.
+      const updatedAdas = repo.upsertChannel({
+        id: 'project:local:adas-development',
+        kind: 'group',
+        title: 'ADAS 开发 · 项目群（新版）',
+      });
+      assert.equal(updatedAdas.created, false);
+      assert.equal(updatedAdas.channel.projectNodeId, 'local');
+      assert.equal(updatedAdas.channel.projectId, 'adas-development');
+
+      // Seed message, cursors, Feishu binding, and P2P target pointing at legacy channel ID.
+      const inserted = repo.insertMessage({
+        msgUid: 'msg-adas-pre-uuid-1',
+        channelId: 'project:local:adas-development',
+        senderType: 'member',
+        senderName: 'ADAS PM',
+        kind: 'chat',
+        content: '迁移前消息',
+      });
+      repo.setCursor('user:local', inserted.message.id, 'project:local:adas-development');
+      repo.setCursor('owner:_friday', inserted.message.id, 'project:local:adas-development');
+      imRepo.createBinding({
+        fridayChannelId: 'project:local:adas-development',
+        fridayChannelTitle: 'ADAS 开发 · 项目群',
+        fridayChannelKind: 'project',
+        externalChatId: 'oc_feishu_adas',
+        externalChatName: 'ADAS 开发',
+      });
+      imRepo.updateSettings({ p2pTargetChannelId: 'project:local:adas-development' });
+
+      // Atomically rename to immutable `project:<uuid>`.
+      const uuidChannelId = 'project:11111111-2222-3333-4444-555555555555';
+      const renamed = repo.renameChannelId('project:local:adas-development', uuidChannelId, {
+        projectNodeId: 'local',
+        projectId: 'adas-development',
+      });
+      assert.equal(renamed, true);
+
+      // Old ID gone; new UUID ID resolves via both getChannelById and findProjectChannel.
+      assert.equal(repo.getChannelById('project:local:adas-development'), null);
+      const foundByRef = repo.findProjectChannel('local', 'adas-development');
+      assert.equal(foundByRef?.id, uuidChannelId);
+      assert.equal(foundByRef?.avatar, 'badge:thunder');
+      assert.equal(foundByRef?.projectNodeId, 'local');
+      assert.equal(foundByRef?.projectId, 'adas-development');
+
+      // Messages, cursors, IM binding, and P2P target all migrated cleanly.
+      const migratedMsgs = repo.listMessages({ channelId: uuidChannelId });
+      assert.equal(migratedMsgs.messages.length, 1);
+      assert.equal(migratedMsgs.messages[0].msgUid, 'msg-adas-pre-uuid-1');
+      assert.equal(repo.getCursor('user:local', uuidChannelId).lastMessageId, inserted.message.id);
+      assert.equal(repo.getCursor('owner:_friday', uuidChannelId).lastMessageId, inserted.message.id);
+      assert.equal(repo.getCursor('user:local', 'project:local:adas-development').lastMessageId, 0);
+
+      const migratedBinding = imRepo.getBindingByExternalChatId('oc_feishu_adas');
+      assert.equal(migratedBinding?.fridayChannelId, uuidChannelId);
+      assert.equal(imRepo.getSettings('feishu').p2pTargetChannelId, uuidChannelId);
     } finally {
       db.close();
     }

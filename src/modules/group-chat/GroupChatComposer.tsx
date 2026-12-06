@@ -5,6 +5,7 @@ import {
 import {
   resolveChannelDisplay,
   resolveParticipantStatus,
+  resolveProjectChannelBadgeSeed,
 } from '@/modules/group-chat/channelDisplay';
 import {
   LEAGUE_BADGE_OPTION,
@@ -71,7 +72,8 @@ export function GroupChatComposerNameplate({
     const channelAvatar = isMainGroup
       ? LEAGUE_BADGE_OPTION.value
       : readChannelAvatar(channel as GroupChannelSummary & { avatar?: string | null });
-    const parsedAvatar = parseProjectAvatar(channelAvatar, channel.id);
+    const badgeSeed = resolveProjectChannelBadgeSeed(channel);
+    const parsedAvatar = parseProjectAvatar(channelAvatar, badgeSeed);
     const isPokemonAvatar = parsedAvatar.kind === 'pokemon';
     const nameplateTitle = display.title.trim() || channel.title || '工作群';
 
@@ -84,7 +86,7 @@ export function GroupChatComposerNameplate({
       >
         <ProjectAvatar
           avatar={channelAvatar}
-          seed={channel.id}
+          seed={badgeSeed}
           label={nameplateTitle}
           size={isPokemonAvatar ? 'md' : 'sm'}
           boxClassName={isPokemonAvatar ? 'h-7 w-7' : 'h-6 w-6'}

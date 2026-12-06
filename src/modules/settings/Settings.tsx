@@ -5,6 +5,7 @@ import { useTranslation } from 'react-i18next';
 import { Button } from '@/shared/ui';
 import SettingsSidebar from '@/modules/settings/SettingsSidebar';
 import AppearanceSettingsTab from '@/modules/settings/tabs/AppearanceSettingsTab';
+import ImBridgeSettingsTab from '@/modules/settings/tabs/ImBridgeSettingsTab';
 import AboutTab from '@/modules/settings/tabs/AboutTab';
 import { useSettingsController } from '@/modules/settings/hooks/useSettingsController';
 import type { AgentSettingsProject } from '@/shared/types';
@@ -114,6 +115,8 @@ function Settings({ isOpen, onClose, initialTab = 'appearance' }: SettingsProps)
                   onClaudeSkipPermissionsChange={setClaudeSkipPermissions}
                 />
               )}
+
+              {activeTab === 'im' && <ImBridgeSettingsTab />}
 
               {activeTab === 'about' && <AboutTab />}
             </div>

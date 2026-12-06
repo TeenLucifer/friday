@@ -12,13 +12,16 @@ import {
 import AgentCreateModal from '@/modules/agents/AgentCreateModal';
 import AgentEditModal from '@/modules/agents/AgentEditModal';
 import { useAgentsOptional } from '@/modules/agents/AgentsContext';
+import PokemonEvolutionModal from '@/modules/agents/PokemonEvolutionModal';
 import {
   AGENT_ROLE_PRESETS,
   joinAgentPath,
   resolveAgentLiveStatus,
   resolveAgentPokemonSpec,
+  resolveAgentProgression,
   toAgentProvider,
   type AgentRecord,
+  type PokemonEvolutionEdge,
 } from '@/modules/agents/types';
 import { PokemonAvatar, useGroupChatOptional } from '@/modules/group-chat';
 import { useNodes } from '@/modules/nodes';
@@ -70,6 +73,10 @@ function SidebarAgentsPanel({
 
   const [createModalOpen, setCreateModalOpen] = useState(false);
   const [editingAgent, setEditingAgent] = useState<AgentRecord | null>(null);
+  const [evolvingTarget, setEvolvingTarget] = useState<{
+    agent: AgentRecord;
+    evolutions: PokemonEvolutionEdge[];
+  } | null>(null);
   const [collapsedDepts, setCollapsedDepts] = useState<Record<string, boolean>>({});
   const [archivedExpanded, setArchivedExpanded] = useState(false);
   const [restoringAgentId, setRestoringAgentId] = useState<string | null>(null);
@@ -407,6 +414,8 @@ function SidebarAgentsPanel({
                             {roleAgents.map((agent) => {
                               const spec = resolveAgentPokemonSpec(agent);
                               const liveStatus = resolveAgentLiveStatus(agent, busySessionIds);
+                              const progression = resolveAgentProgression(agent);
+                              const canEvolve = progression.availableEvolutions.length > 0;
                               const activeProjects = (agent.projects ?? []).filter(
                                 (proj) => proj.projectStatus !== 'archived',
                               );
@@ -419,7 +428,7 @@ function SidebarAgentsPanel({
                                   key={`${normalizeNodeId(agent.nodeId)}:${agent.id}`}
                                   data-testid={`agent-row-${agent.id}`}
                                   data-agent-status={liveStatus}
-                                  className="group relative flex items-center gap-2 rounded-lg px-2 py-1 transition-colors hover:bg-accent/60"
+                                  className="group relative flex items-center gap-1.5 rounded-lg px-2 py-1 transition-colors hover:bg-accent/60"
                                 >
                                   <button
                                     type="button"
@@ -434,10 +443,61 @@ function SidebarAgentsPanel({
                                       size="sm"
                                       status={liveStatus}
                                     />
-                                    <span className="min-w-0 flex-1 truncate text-[13px] font-medium text-foreground">
-                                      {agent.name}
-                                    </span>
+                                    <div className="min-w-0 flex-1 space-y-0.5">
+                                      <div className="flex min-w-0 items-center gap-1">
+                                        <span className="min-w-0 truncate text-[13px] font-medium text-foreground">
+                                          {agent.name}
+                                        </span>
+                                        <span
+                                          data-testid={`sidebar-agent-level-${agent.id}`}
+                                          data-max-level={progression.isMaxLevel ? 'true' : 'false'}
+                                          className={`font-pixel shrink-0 rounded-[2px] border px-1 py-0.5 text-[7px] leading-none tabular-nums ${
+                                            progression.isMaxLevel
+                                              ? 'border-amber-400/75 bg-amber-400/20 text-amber-600 dark:text-amber-300'
+                                              : 'border-sky-500/35 bg-sky-500/10 text-sky-700 dark:text-sky-300'
+                                          }`}
+                                        >
+                                          Lv.{progression.level}
+                                        </span>
+                                      </div>
+                                      <div
+                                        role="progressbar"
+                                        aria-label={`${agent.name} 经验进度`}
+                                        aria-valuemin={0}
+                                        aria-valuemax={100}
+                                        aria-valuenow={progression.levelProgressPct}
+                                        data-testid={`sidebar-agent-exp-bar-${agent.id}`}
+                                        className="h-[2px] w-full max-w-[96px] overflow-hidden rounded-full bg-muted/80"
+                                      >
+                                        <div
+                                          className={`h-full transition-all duration-300 ${
+                                            progression.isMaxLevel
+                                              ? 'bg-gradient-to-r from-amber-400 to-yellow-300'
+                                              : 'bg-sky-500'
+                                          }`}
+                                          style={{ width: `${progression.levelProgressPct}%` }}
+                                        />
+                                      </div>
+                                    </div>
                                   </button>
+
+                                  {canEvolve && (
+                                    <button
+                                      type="button"
+                                      data-testid={`sidebar-agent-evolve-${agent.id}`}
+                                      title="已达到进化条件，点击触发进化演出"
+                                      onClick={(event) => {
+                                        event.stopPropagation();
+                                        setEvolvingTarget({
+                                          agent,
+                                          evolutions: progression.availableEvolutions,
+                                        });
+                                      }}
+                                      className="animate-pulse shrink-0 rounded-none border border-amber-400/80 bg-amber-400/20 px-1 py-0.5 text-[9px] font-semibold leading-none text-amber-700 transition-colors hover:bg-amber-400/35 dark:text-amber-200"
+                                    >
+                                      进化
+                                    </button>
+                                  )}
 
                                   {/* Hover quick actions: DM, AGENTS.md, memory.md, workspace folder, edit */}
                                   <div
@@ -613,6 +673,15 @@ function SidebarAgentsPanel({
           agent={editingAgent}
           existingRoles={allExistingRoles}
           onClose={() => setEditingAgent(null)}
+        />
+      )}
+
+      {evolvingTarget && (
+        <PokemonEvolutionModal
+          open
+          agent={evolvingTarget.agent}
+          evolutions={evolvingTarget.evolutions}
+          onClose={() => setEvolvingTarget(null)}
         />
       )}
     </div>

@@ -211,7 +211,7 @@ const VALID_PRIORITIES = new Set<TaskPriority>(['low', 'medium', 'high']);
 const VALID_PROVIDERS = new Set<LLMProvider>(['claude', 'codex', 'cursor', 'opencode', 'agy']);
 const TASK_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}$/;
 const VALID_PROJECT_EMBLEM_AVATARS = new Set([
-  // 8 Kanto Gym Badges + Main Group League Emblem
+  // Gen 1 — Kanto (8)
   'badge:boulder',
   'badge:cascade',
   'badge:thunder',
@@ -220,6 +220,89 @@ const VALID_PROJECT_EMBLEM_AVATARS = new Set([
   'badge:marsh',
   'badge:volcano',
   'badge:earth',
+  // Gen 2 — Johto (8)
+  'badge:zephyr',
+  'badge:hive',
+  'badge:plain',
+  'badge:fog',
+  'badge:storm',
+  'badge:mineral',
+  'badge:glacier',
+  'badge:rising',
+  // Gen 3 — Hoenn (8)
+  'badge:stone',
+  'badge:knuckle',
+  'badge:dynamo',
+  'badge:heat',
+  'badge:balance',
+  'badge:feather',
+  'badge:mind',
+  'badge:rain',
+  // Gen 4 — Sinnoh (8)
+  'badge:coal',
+  'badge:forest',
+  'badge:cobble',
+  'badge:fen',
+  'badge:relic',
+  'badge:mine',
+  'badge:icicle',
+  'badge:beacon',
+  // Gen 5 — Unova (10, including Black 2 / White 2)
+  'badge:trio',
+  'badge:basic',
+  'badge:insect',
+  'badge:bolt',
+  'badge:quake',
+  'badge:jet',
+  'badge:freeze',
+  'badge:legend',
+  'badge:toxic',
+  'badge:wave',
+  // Gen 6 — Kalos (8)
+  'badge:bug',
+  'badge:cliff',
+  'badge:rumble',
+  'badge:plant',
+  'badge:voltage',
+  'badge:fairy',
+  'badge:psychic',
+  'badge:iceberg',
+  // Gen 7 — Alola Grand Trial Z-Crystals (4)
+  'badge:alola-melemele',
+  'badge:alola-akala',
+  'badge:alola-ulaula',
+  'badge:alola-poni',
+  // Gen 8 — Galar (10, Sword & Shield)
+  'badge:galar-grass',
+  'badge:galar-water',
+  'badge:galar-fire',
+  'badge:galar-fighting',
+  'badge:galar-ghost',
+  'badge:galar-fairy',
+  'badge:galar-rock',
+  'badge:galar-ice',
+  'badge:galar-dark',
+  'badge:galar-dragon',
+  // Gen 9 — Paldea (18: 8 Gym + 5 Titan + 5 Team Star)
+  'badge:paldea-bug',
+  'badge:paldea-grass',
+  'badge:paldea-electric',
+  'badge:paldea-water',
+  'badge:paldea-normal',
+  'badge:paldea-ghost',
+  'badge:paldea-psychic',
+  'badge:paldea-ice',
+  'badge:paldea-rock',
+  'badge:paldea-flying',
+  'badge:paldea-steel',
+  'badge:paldea-ground',
+  'badge:paldea-dragon',
+  'badge:paldea-dark',
+  'badge:paldea-fire',
+  'badge:paldea-poison',
+  'badge:paldea-fairy',
+  'badge:paldea-fighting',
+  // Main Group League Emblem
   'badge:league',
   // Legacy Poké Ball emblems (retained for backward compatibility)
   'ball:master',
@@ -232,7 +315,7 @@ const VALID_PROJECT_EMBLEM_AVATARS = new Set([
 /**
  * Validates and normalizes a project / project-group custom avatar string.
  * Accepted values: `null` (reset to deterministic default gym badge),
- * `'badge:boulder|cascade|thunder|rainbow|soul|marsh|volcano|earth|league'`,
+ * any Gen 1-9 regional badge (`badge:<key>`, 82 badges + `badge:league`),
  * legacy `'ball:master|poke|great|ultra|premier'`,
  * or `'pokemon:<1..1025>'`. Throws 400 `INVALID_AVATAR` on malformed input.
  */
@@ -866,6 +949,32 @@ export function createTasksService(options: TasksServiceOptions) {
     return resolved;
   }
 
+  function resolveParentTaskDir(parentId: string): string {
+    const parentRow = repository.getTask(parentId, nodeId);
+    const parentDir = parentRow?.taskDir?.trim();
+    return parentDir || resolveTaskDir(parentId);
+  }
+
+  /**
+   * Resolves the effective directory for a task row:
+   * - Top-level projects own `tasks/<id>` (or their recorded `taskDir`).
+   * - Subtasks (`parentId` non-empty) reuse their parent project's `taskDir`; if a legacy
+   *   subtask's stored `taskDir` points to a standalone directory that no longer exists on disk,
+   *   automatically fall back to the parent project's `taskDir`.
+   */
+  function resolveEffectiveTaskDir(
+    row: Pick<WorkbenchTaskDbRecord, 'id' | 'parentId' | 'taskDir'>,
+  ): string {
+    const rawDir = row.taskDir?.trim();
+    if (row.parentId) {
+      if (rawDir && fsSync.existsSync(rawDir)) {
+        return rawDir;
+      }
+      return resolveParentTaskDir(row.parentId);
+    }
+    return rawDir || resolveTaskDir(row.id);
+  }
+
   async function listTaskFiles(taskDir: string): Promise<TaskFileItem[]> {
     const files: TaskFileItem[] = [];
     const entries = await fs.readdir(taskDir, { withFileTypes: true }).catch(() => []);
@@ -971,7 +1080,7 @@ export function createTasksService(options: TasksServiceOptions) {
       ptyBySession?: Map<string, ManagedPtyStatusSnapshot>;
     },
   ): Promise<WorkbenchTaskRecord> {
-    const taskDir = row.taskDir?.trim() ? row.taskDir : resolveTaskDir(row.id);
+    const taskDir = resolveEffectiveTaskDir(row);
     const readmePath = path.join(taskDir, 'README.md');
     const files = await listTaskFiles(taskDir);
 
@@ -1179,7 +1288,8 @@ export function createTasksService(options: TasksServiceOptions) {
     const sessions = normalizeSessions(input.sessions);
     const description = (input.description ?? input.goal ?? '').trim();
     const avatar = normalizeProjectAvatar(input.avatar) ?? null;
-    const taskDir = resolveTaskDir(id);
+    // Subtasks reuse their parent project's directory instead of creating standalone empty folders under `tasks/`.
+    const taskDir = parentId ? resolveParentTaskDir(parentId) : resolveTaskDir(id);
 
     const createdRow = repository.createTask({
       id,
@@ -1219,9 +1329,11 @@ export function createTasksService(options: TasksServiceOptions) {
       }
     }
 
-    // Ensure task directory exists. Only pinned `_friday` auto-generates `AGENTS.md`;
-    // ordinary project folders only hold project docs (`README.md` / `SUMMARY.md`).
-    await ensureTaskAgentsFile({ id, title, description, taskDir });
+    // Only top-level projects create a standalone folder under `tasks/`;
+    // subtasks share their parent project's directory without creating empty shell folders.
+    if (!parentId) {
+      await ensureTaskAgentsFile({ id, title, description, taskDir });
+    }
 
     const created = await hydrateTaskRecord(createdRow);
     broadcast({ type: 'tasks_updated', taskId: id });
@@ -1256,6 +1368,27 @@ export function createTasksService(options: TasksServiceOptions) {
       ? (normalizeProjectAvatar(patch.avatar) ?? null)
       : (existing.avatar ?? null);
 
+    let nextTaskDir: string | undefined;
+    if (nextParentId) {
+      const currentDir = existing.taskDir?.trim() || '';
+      const parentChanged = nextParentId !== existing.parentId;
+      const previousParentDir = existing.parentId ? resolveParentTaskDir(existing.parentId) : null;
+      const pointsToMissingLegacyDir = !currentDir || !fsSync.existsSync(currentDir);
+      if (
+        pointsToMissingLegacyDir
+        || (parentChanged && previousParentDir !== null && path.resolve(currentDir) === path.resolve(previousParentDir))
+      ) {
+        nextTaskDir = resolveParentTaskDir(nextParentId);
+      }
+    } else if (existing.parentId) {
+      // Promoted from subtask to top-level project: allocate its own directory if it was sharing parent's dir.
+      const ownDir = resolveTaskDir(existing.id);
+      if (existing.taskDir?.trim() !== ownDir) {
+        nextTaskDir = ownDir;
+      }
+    }
+
+    const nextDescription = patch.description !== undefined ? patch.description.trim() : existing.description;
     const updatedRow = repository.updateTask(
       existing.id,
       {
@@ -1264,18 +1397,28 @@ export function createTasksService(options: TasksServiceOptions) {
         status: patch.status !== undefined ? normalizeStatus(patch.status, existing.status) : existing.status,
         priority: patch.priority !== undefined ? normalizePriority(patch.priority, existing.priority) : existing.priority,
         sortOrder: patch.sortOrder !== undefined ? patch.sortOrder : existing.sortOrder,
-        description: patch.description !== undefined ? patch.description.trim() : existing.description,
+        description: nextDescription,
         avatar: nextAvatar,
         avatarPokemonId: patch.avatarPokemonId !== undefined ? patch.avatarPokemonId : existing.avatarPokemonId,
         assigneeAgentId: patch.assigneeAgentId !== undefined
           ? (patch.assigneeAgentId?.trim() || null)
           : existing.assigneeAgentId,
+        ...(nextTaskDir !== undefined ? { taskDir: nextTaskDir } : {}),
         repos: patch.repos !== undefined ? normalizeRepos(patch.repos) : undefined,
         sessions: patch.sessions !== undefined ? normalizeSessions(patch.sessions) : undefined,
         updatedAt: new Date().toISOString(),
       },
       nodeId,
     );
+
+    if (!nextParentId && nextTaskDir) {
+      await ensureTaskAgentsFile({
+        id: existing.id,
+        title: nextTitle,
+        description: nextDescription,
+        taskDir: nextTaskDir,
+      });
+    }
 
     const updated = await hydrateTaskRecord(updatedRow!);
     broadcast({ type: 'tasks_updated', taskId: existing.id });
@@ -1721,14 +1864,34 @@ export function createTasksService(options: TasksServiceOptions) {
   async function deleteTask(taskId: string): Promise<{ deleted: boolean; id: string }> {
     const safeId = assertValidTaskId(taskId);
     const existing = repository.getTask(safeId, nodeId);
-    const taskDir = existing?.taskDir?.trim() ? existing.taskDir : resolveTaskDir(safeId);
-    if (!existing && !fsSync.existsSync(taskDir)) {
+    const ownTaskDir = resolveTaskDir(safeId);
+    if (!existing && !fsSync.existsSync(ownTaskDir)) {
       throw new AppError(`Task "${taskId}" not found`, { code: 'TASK_NOT_FOUND', statusCode: 404 });
     }
 
+    const isSubtask = Boolean(existing?.parentId);
+    const storedTaskDir = existing?.taskDir?.trim() || ownTaskDir;
     repository.deleteTask(safeId, nodeId);
-    if (fsSync.existsSync(taskDir)) {
-      await fs.rm(taskDir, { recursive: true, force: true });
+
+    // Safety guard: subtasks share their parent project's directory and MUST NEVER delete
+    // or clear the parent project directory (or any folder on disk) when deleted.
+    if (!isSubtask) {
+      const normalizedTasksRoot = path.resolve(tasksRoot);
+      const normalizedOwnDir = path.resolve(ownTaskDir);
+      const normalizedStoredDir = path.resolve(storedTaskDir);
+      const insideTasksRoot = normalizedStoredDir.startsWith(`${normalizedTasksRoot}${path.sep}`);
+      const isOwnDedicatedDir = normalizedStoredDir === normalizedOwnDir;
+      const sharedWithOtherTopLevel = repository
+        .listTasks({ nodeId, includeArchived: true })
+        .some(
+          (other) =>
+            !other.parentId
+            && other.taskDir?.trim()
+            && path.resolve(other.taskDir.trim()) === normalizedStoredDir,
+        );
+      if (insideTasksRoot && isOwnDedicatedDir && !sharedWithOtherTopLevel && fsSync.existsSync(normalizedStoredDir)) {
+        await fs.rm(normalizedStoredDir, { recursive: true, force: true });
+      }
     }
     broadcast({ type: 'tasks_updated', taskId: safeId });
     return { deleted: true, id: safeId };

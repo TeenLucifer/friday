@@ -168,6 +168,7 @@ function WorkspaceMain({
   isMobile,
   onMenuClick,
   isLoading,
+  onShowSettings,
   newSessionTrigger,
   sessionSelectTrigger = 0,
   onDockSessionFocus,
@@ -1258,6 +1259,7 @@ function WorkspaceMain({
       openKanban,
       openTeamBoard,
       openNewTerminal: openPlainShellTerminal,
+      openSettings: onShowSettings,
       openTaskFile,
       openTaskSession,
       launchTaskTerminal,
@@ -1265,6 +1267,7 @@ function WorkspaceMain({
     });
   }, [
     launchTaskTerminal,
+    onShowSettings,
     openKanban,
     openPlainShellTerminal,
     openTaskFile,

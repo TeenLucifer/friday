@@ -3,6 +3,7 @@ import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 
 import ProjectSidebarRegion from '@/modules/project-workspace/ProjectSidebarRegion';
 import { UiPreferencesProvider } from '@/shared/context/UiPreferencesContext';
+import { resetUserPreferences, writeUserPreference } from '@/shared/userSettings';
 
 const mockOpenGroupChat = vi.fn();
 const mockOpenKanban = vi.fn();
@@ -12,6 +13,7 @@ const mockOpenRepoDrawer = vi.fn();
 
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({ t: (key: string) => key }),
+  initReactI18next: { type: '3rdParty', init: () => undefined },
 }));
 
 vi.mock('@/modules/project-workspace/context/ProjectsStateContext', () => ({
@@ -99,13 +101,17 @@ afterEach(() => {
   cleanup();
   window.localStorage.removeItem('sidebarVisible');
   window.localStorage.removeItem('sidebar-drawer-width');
+  resetUserPreferences();
 });
 
-test('Desktop keeps 44px Activity Rail permanently visible while drawer collapses cleanly to 0px via Cmd+B without hijacking Ctrl+B in xterm', () => {
+test('Desktop keeps 44px Activity Rail permanently visible, defaults Home to collapsed 0px with zero nav selection, and toggles cleanly via Cmd+B without hijacking Ctrl+B in xterm', () => {
   Object.defineProperty(window.navigator, 'platform', {
     value: 'MacIntel',
     configurable: true,
   });
+
+  // Even when historical persisted preferences stored `sidebarVisible: true`, pure Home starts collapsed.
+  writeUserPreference('uiPreferences', { sidebarVisible: true });
 
   render(
     <UiPreferencesProvider>
@@ -122,8 +128,12 @@ test('Desktop keeps 44px Activity Rail permanently visible while drawer collapse
   expect(within(rail).getByTestId('pixel-dino-mark')).toBeTruthy();
   expect(within(rail).getByTestId('friday-online-dot')).toBeTruthy();
   expect(within(rail).getByTestId('rail-chat-unread-badge').textContent).toBe('4');
-  expect(drawer.getAttribute('data-collapsed')).toBe('false');
-  expect(drawer.style.width).toBe('236px');
+  expect(drawer.getAttribute('data-collapsed')).toBe('true');
+  expect(drawer.style.width).toBe('0px');
+  expect(screen.queryByTestId('rail-active-bar-chat')).toBeNull();
+  expect(screen.queryByTestId('rail-active-bar-agents')).toBeNull();
+  expect(screen.queryByTestId('rail-active-bar-tasks')).toBeNull();
+  expect(screen.getByTestId('rail-toggle-sidebar').getAttribute('aria-label')).toBe('展开侧边栏');
 
   // Ctrl+B inside xterm (tmux prefix on macOS) MUST NOT toggle drawer or call preventDefault!
   const xtermTextarea = screen.getByTestId('mock-xterm-textarea');
@@ -137,9 +147,24 @@ test('Desktop keeps 44px Activity Rail permanently visible while drawer collapse
     xtermTextarea.dispatchEvent(ctrlB);
   });
   expect(ctrlB.defaultPrevented).toBe(false);
-  expect(drawer.getAttribute('data-collapsed')).toBe('false');
+  expect(drawer.getAttribute('data-collapsed')).toBe('true');
 
-  // Cmd+B collapses desktop drawer cleanly to 0px (overflow-hidden, no right border) while 44px Activity Rail stays mounted.
+  // Cmd+B expands desktop drawer cleanly to 236px and hides the duplicate bottom-left toggle.
+  const cmdBExpand = new KeyboardEvent('keydown', {
+    key: 'b',
+    metaKey: true,
+    bubbles: true,
+    cancelable: true,
+  });
+  act(() => {
+    window.dispatchEvent(cmdBExpand);
+  });
+  expect(cmdBExpand.defaultPrevented).toBe(true);
+  expect(drawer.getAttribute('data-collapsed')).toBe('false');
+  expect(drawer.style.width).toBe('236px');
+  expect(screen.queryByTestId('rail-toggle-sidebar')).toBeNull();
+
+  // Cmd+B again collapses desktop drawer cleanly to 0px (overflow-hidden, no right border) while 44px Activity Rail stays mounted.
   const cmdBCollapse = new KeyboardEvent('keydown', {
     key: 'b',
     metaKey: true,
@@ -156,20 +181,6 @@ test('Desktop keeps 44px Activity Rail permanently visible while drawer collapse
   expect(drawer.className.includes('border-r')).toBe(false);
   expect(screen.getByTestId('sidebar-activity-rail')).toBeTruthy();
   expect(screen.getByTestId('rail-toggle-sidebar').getAttribute('aria-label')).toBe('展开侧边栏');
-
-  // Cmd+B again restores drawer width.
-  const cmdBExpand = new KeyboardEvent('keydown', {
-    key: 'b',
-    metaKey: true,
-    bubbles: true,
-    cancelable: true,
-  });
-  act(() => {
-    window.dispatchEvent(cmdBExpand);
-  });
-  expect(cmdBExpand.defaultPrevented).toBe(true);
-  expect(drawer.getAttribute('data-collapsed')).toBe('false');
-  expect(drawer.style.width).toBe('236px');
 });
 
 test('Activity Rail supports VS Code re-click-to-collapse, auto-expand on Search/slash, Kanban, and New Terminal actions', () => {
@@ -182,12 +193,19 @@ test('Activity Rail supports VS Code re-click-to-collapse, auto-expand on Search
   const drawer = screen.getByTestId('sidebar-drawer');
   const inner = screen.getByTestId('mock-sidebar-inner');
 
-  // Starts expanded in Tasks mode with left active indicator bar on Tasks.
+  // Starts collapsed on pure Home with zero active nav highlights.
+  expect(drawer.getAttribute('data-collapsed')).toBe('true');
+  expect(screen.queryByTestId('rail-active-bar-tasks')).toBeNull();
+  expect(screen.queryByTestId('rail-active-bar-chat')).toBeNull();
+  expect(screen.queryByTestId('rail-active-bar-agents')).toBeNull();
+
+  // Clicking Tasks expands the drawer into Tasks mode and opens Kanban; re-clicking collapses it.
+  fireEvent.click(screen.getByTestId('rail-mode-tasks'));
   expect(drawer.getAttribute('data-collapsed')).toBe('false');
   expect(inner.getAttribute('data-mode')).toBe('tasks');
   expect(screen.getByTestId('rail-active-bar-tasks')).toBeTruthy();
+  expect(mockOpenKanban).toHaveBeenCalledTimes(1);
 
-  // Re-clicking already-active Tasks icon collapses the drawer.
   fireEvent.click(screen.getByTestId('rail-mode-tasks'));
   expect(drawer.getAttribute('data-collapsed')).toBe('true');
   expect(drawer.style.width).toBe('0px');
@@ -259,7 +277,7 @@ test('Activity Rail supports VS Code re-click-to-collapse, auto-expand on Search
   expect(screen.queryByTestId('rail-open-kanban')).toBeNull();
   fireEvent.click(screen.getByTestId('rail-mode-tasks'));
   expect(inner.getAttribute('data-mode')).toBe('tasks');
-  expect(mockOpenKanban).toHaveBeenCalledTimes(1);
+  expect(mockOpenKanban).toHaveBeenCalledTimes(2);
 
   // When on Projects drawer while right pane is on 'terminal', clicking Projects focuses Kanban instead of collapsing.
   act(() => {
@@ -267,8 +285,28 @@ test('Activity Rail supports VS Code re-click-to-collapse, auto-expand on Search
   });
   fireEvent.click(screen.getByTestId('rail-mode-tasks'));
   expect(drawer.getAttribute('data-collapsed')).toBe('false');
-  expect(mockOpenKanban).toHaveBeenCalledTimes(2);
+  expect(mockOpenKanban).toHaveBeenCalledTimes(3);
 
   fireEvent.click(screen.getByTestId('rail-new-terminal'));
   expect(mockOpenNewTerminal).toHaveBeenCalledTimes(1);
+});
+
+test('Opening a panel from Home shortcut buttons auto-expands the matching left drawer mode', () => {
+  render(
+    <UiPreferencesProvider>
+      <ProjectSidebarRegion isMobile={false} />
+    </UiPreferencesProvider>,
+  );
+
+  const drawer = screen.getByTestId('sidebar-drawer');
+  const inner = screen.getByTestId('mock-sidebar-inner');
+  expect(drawer.getAttribute('data-collapsed')).toBe('true');
+
+  act(() => {
+    window.dispatchEvent(new CustomEvent('workbench:active-dock-panel', { detail: { component: 'groupChat' } }));
+  });
+
+  expect(drawer.getAttribute('data-collapsed')).toBe('false');
+  expect(inner.getAttribute('data-mode')).toBe('chat');
+  expect(screen.getByTestId('rail-active-bar-chat')).toBeTruthy();
 });

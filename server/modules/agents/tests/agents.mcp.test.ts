@@ -241,9 +241,9 @@ describe('friday-agents Streamable HTTP MCP (/mcp/agents)', () => {
       assert.equal(bound.member.agentId, 'agent-alice');
       assert.equal(bound.member.memberRole, 'dev');
 
-      const projectChannelId = buildProjectChannelId('local', 'proj-alpha');
-      const channelAfterBind = groupRepo.getChannelById(projectChannelId);
+      const channelAfterBind = groupRepo.findProjectChannel('local', 'proj-alpha');
       assert.ok(channelAfterBind, 'project group channel should be auto-created on member bind');
+      const projectChannelId = channelAfterBind.id ?? buildProjectChannelId('local', 'proj-alpha');
       assert.ok(channelAfterBind.participants.some((p) => p.sessionId === 'sess-alice-mcp'));
 
       // Assign a subtask to agent-alice so get_agent returns both `projects` and `assignedTasks`.
@@ -291,6 +291,23 @@ describe('friday-agents Streamable HTTP MCP (/mcp/agents)', () => {
       assert.equal(badUpdate.code, 'INVALID_AGENT_ROLE');
 
       const secondRole = roleTemplates.length > 1 ? roleTemplates[1].roleName : validRoleName;
+      // 7b. Trying to swap an already-bound avatarPokemonId via update_agent is rejected with AVATAR_LOCKED.
+      const lockedAvatarResp = await mcpCall({
+        jsonrpc: '2.0',
+        id: 89,
+        method: 'tools/call',
+        params: {
+          name: 'update_agent',
+          arguments: {
+            agentId: 'agent-alice',
+            avatarPokemonId: 25,
+          },
+        },
+      });
+      assert.equal(lockedAvatarResp.result.isError, true);
+      assert.equal(JSON.parse(lockedAvatarResp.result.content[0].text).code, 'AVATAR_LOCKED');
+
+      // 7c. Updating name, valid role, everstone, and status succeeds while preserving original avatarPokemonId.
       const goodUpdateResp = await mcpCall({
         jsonrpc: '2.0',
         id: 9,
@@ -301,7 +318,7 @@ describe('friday-agents Streamable HTTP MCP (/mcp/agents)', () => {
             agentId: 'agent-alice',
             name: '爱丽丝-高级',
             role: secondRole,
-            avatarPokemonId: 25,
+            everstone: true,
             status: 'archived',
           },
         },
@@ -310,7 +327,8 @@ describe('friday-agents Streamable HTTP MCP (/mcp/agents)', () => {
       assert.equal(updated.ok, true);
       assert.equal(updated.agent.name, '爱丽丝-高级');
       assert.equal(updated.agent.role, secondRole);
-      assert.equal(updated.agent.avatarPokemonId, 25);
+      assert.equal(updated.agent.avatarPokemonId, 133);
+      assert.equal(updated.agent.everstone, true);
       assert.equal(updated.agent.status, 'archived');
 
       // 8. list_agents filters by status (`active` vs `archived`) & role.

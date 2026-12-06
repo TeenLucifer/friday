@@ -235,6 +235,7 @@ test('AgentDetailDrawer fetches full profile, renders active/archived projects a
   const onOpenTerminal = vi.fn();
   const onOpenDm = vi.fn();
   const onOpenWorkspace = vi.fn();
+  const onOpenFile = vi.fn();
   const onSelectProject = vi.fn();
   const onEditAgent = vi.fn();
 
@@ -246,6 +247,7 @@ test('AgentDetailDrawer fetches full profile, renders active/archived projects a
       onOpenTerminal={onOpenTerminal}
       onOpenDm={onOpenDm}
       onOpenWorkspace={onOpenWorkspace}
+      onOpenFile={onOpenFile}
       onSelectProject={onSelectProject}
       onEditAgent={onEditAgent}
     />,
@@ -269,12 +271,12 @@ test('AgentDetailDrawer fetches full profile, renders active/archived projects a
   assert.equal(onOpenWorkspace.mock.calls.length, 1);
   assert.equal(onEditAgent.mock.calls.length, 1);
 
-  // Wait for fetched full profile: active projects, archived projects, assigned tasks.
+  // Wait for fetched full profile: active projects and archived projects (assigned tasks section removed).
   await waitFor(() => {
     assert.ok(screen.getByTestId('agent-drawer-project-proj-beta'));
     assert.ok(screen.getByTestId('agent-drawer-archived-project-proj-old'));
-    assert.ok(screen.getByTestId('agent-drawer-assigned-task-sub-drawer'));
   });
+  assert.equal(screen.queryByTestId('agent-drawer-assigned-tasks'), null);
 
   const activeProjectBtn = screen.getByTestId('agent-drawer-project-proj-alpha');
   assert.ok(activeProjectBtn.textContent?.includes('PM'));
@@ -286,38 +288,13 @@ test('AgentDetailDrawer fetches full profile, renders active/archived projects a
   fireEvent.click(archivedProjectBtn);
   assert.deepEqual(onSelectProject.mock.calls[1], ['proj-old', 'local']);
 
-  const assignedTaskBtn = screen.getByTestId('agent-drawer-assigned-task-sub-review');
-  assert.ok(assignedTaskBtn.textContent?.includes('所属项目：FRIDAY 2.0'));
-  assert.ok(assignedTaskBtn.textContent?.includes('待验收'));
-
-  // Inline document editor loads AGENTS.md first, then switches to memory.md and saves via PUT.
-  await waitFor(() => {
-    const textarea = screen.getByTestId('agent-drawer-doc-textarea') as HTMLTextAreaElement;
-    assert.equal(textarea.value, '# 小火龙前端 AGENTS.md\n专注交互细节。');
-  });
-
-  fireEvent.click(screen.getByTestId('agent-drawer-doc-tab-memory.md'));
-  await waitFor(() => {
-    const textarea = screen.getByTestId('agent-drawer-doc-textarea') as HTMLTextAreaElement;
-    assert.equal(textarea.value, '# Memory\n初始记忆内容');
-  });
-
-  fireEvent.change(screen.getByTestId('agent-drawer-doc-textarea'), {
-    target: { value: '# Memory\n已更新长期记忆' },
-  });
-  fireEvent.click(screen.getByTestId('agent-drawer-doc-save'));
-
-  await waitFor(() => {
-    const putCall = mockAuthenticatedFetch.mock.calls.find(
-      ([url, init]) =>
-        url === '/api/agents/agent-fe-1/files/memory.md' && (init as RequestInit)?.method === 'PUT',
-    );
-    assert.ok(putCall);
-    assert.deepEqual(JSON.parse(String((putCall[1] as RequestInit).body)), {
-      content: '# Memory\n已更新长期记忆',
-    });
-    assert.ok(screen.getByTestId('agent-drawer-doc-feedback').textContent?.includes('已保存 memory.md'));
-  });
+  // Personal documents section renders quick-open buttons without inline textarea preview.
+  assert.equal(screen.queryByTestId('agent-drawer-doc-textarea'), null);
+  fireEvent.click(screen.getByTestId('agent-drawer-doc-open-AGENTS.md'));
+  fireEvent.click(screen.getByTestId('agent-drawer-doc-open-memory.md'));
+  assert.equal(onOpenFile.mock.calls.length, 2);
+  assert.equal(onOpenFile.mock.calls[0]?.[1], 'AGENTS.md');
+  assert.equal(onOpenFile.mock.calls[1]?.[1], 'memory.md');
 
   // Escape closes drawer.
   fireEvent.keyDown(window, { key: 'Escape' });
@@ -362,12 +339,8 @@ test('AgentDetailDrawer proxies remote WIN node requests via /api/nodes/:nodeId/
         ([url]) => url === '/api/nodes/node-win/proxy/api/agents/agent-win-1',
       ),
     );
-    assert.ok(
-      mockAuthenticatedFetch.mock.calls.some(
-        ([url]) => url === '/api/nodes/node-win/proxy/api/agents/agent-win-1/files/AGENTS.md',
-      ),
-    );
   });
+  assert.equal(screen.queryByTestId('agent-drawer-doc-textarea'), null);
 });
 
 test('AgentTemplatesModal supports global template editing, read-only role body editing, new role creation, and deletion with change event broadcast', async () => {
@@ -623,7 +596,7 @@ test('AgentTemplatesModal with initialCreatingRole=true opens directly on roles 
   }
 });
 
-test('AgentDetailDrawer changes Pokémon avatar via picker, PATCHes remote/local agent API, updates display, and broadcasts friday:agents-changed', async () => {
+test('AgentDetailDrawer renders lifetime-bound partner avatar as read-only without manual avatar picker', async () => {
   const remoteAgent = makeAgent({
     id: 'agent-gpu-1',
     nodeId: 'node-win',
@@ -640,59 +613,24 @@ test('AgentDetailDrawer changes Pokémon avatar via picker, PATCHes remote/local
     if (url === '/api/nodes/node-win/proxy/api/agents/agent-gpu-1/files/AGENTS.md' && method === 'GET') {
       return jsonResponse({ content: '# AGENTS', path: 'D:/agents/agent-gpu-1/AGENTS.md' });
     }
-    if (url === '/api/nodes/node-win/proxy/api/agents/agent-gpu-1' && method === 'PATCH') {
-      const body = JSON.parse(String(init?.body ?? '{}')) as { avatarPokemonId: number };
-      return jsonResponse({ agent: { ...remoteAgent, avatarPokemonId: body.avatarPokemonId } });
-    }
     return jsonResponse({});
   });
 
-  const agentsChangedListener = vi.fn();
-  window.addEventListener('friday:agents-changed', agentsChangedListener);
+  render(
+    <AgentDetailDrawer
+      agent={remoteAgent}
+      open
+      onClose={vi.fn()}
+      onOpenTerminal={vi.fn()}
+      onOpenWorkspace={vi.fn()}
+    />,
+  );
 
-  try {
-    render(
-      <AgentDetailDrawer
-        agent={remoteAgent}
-        open
-        onClose={vi.fn()}
-        onOpenTerminal={vi.fn()}
-        onOpenWorkspace={vi.fn()}
-      />,
-    );
-
-    const avatarBtn = await screen.findByTestId('agent-detail-change-avatar');
-    assert.equal(avatarBtn.getAttribute('title'), '点击更换宝可梦头像');
-    fireEvent.click(avatarBtn);
-
-    const picker = screen.getByTestId('pokemon-avatar-picker-modal');
-    assert.equal(within(picker).queryByTestId('pokemon-picker-balls-section'), null);
-    assert.equal(
-      within(picker).getByTestId('pokemon-picker-item-7').getAttribute('aria-pressed'),
-      'true',
-    );
-
-    fireEvent.click(within(picker).getByTestId('pokemon-picker-item-25'));
-
-    await waitFor(() => {
-      const patchCall = mockAuthenticatedFetch.mock.calls.find(
-        ([url, init]) =>
-          url === '/api/nodes/node-win/proxy/api/agents/agent-gpu-1'
-          && (init as RequestInit)?.method === 'PATCH',
-      );
-      assert.ok(patchCall);
-      assert.deepEqual(JSON.parse(String((patchCall[1] as RequestInit).body)), {
-        avatarPokemonId: 25,
-      });
-      assert.equal(Boolean(screen.queryByTestId('pokemon-avatar-picker-modal')), false);
-      assert.equal(agentsChangedListener.mock.calls.length, 1);
-    });
-
-    const avatarImg = avatarBtn.querySelector('img');
-    assert.ok(avatarImg?.getAttribute('src')?.includes('/avatars/pokemon/25.png'));
-  } finally {
-    window.removeEventListener('friday:agents-changed', agentsChangedListener);
-  }
+  const avatarContainer = await screen.findByTestId('agent-detail-avatar');
+  assert.equal(screen.queryByTestId('agent-detail-change-avatar'), null);
+  assert.equal(screen.queryByTestId('pokemon-avatar-picker-modal'), null);
+  const avatarImg = avatarContainer.querySelector('img');
+  assert.ok(avatarImg?.getAttribute('src')?.includes('/avatars/pokemon/7.png'));
 });
 
 test('AgentTemplatesModal supports cross-node switching and one-click sync to other online nodes', async () => {

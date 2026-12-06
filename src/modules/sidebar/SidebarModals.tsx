@@ -2,6 +2,7 @@ import ReactDOM from 'react-dom';
 import { AlertTriangle, EyeOff, Trash2 } from 'lucide-react';
 import type { TFunction } from 'i18next';
 
+import { Settings } from '@/modules/settings';
 import { Button } from '@/shared/ui';
 import type { PendingSidebarDeletion, Project } from '@/shared/types';
 
@@ -25,6 +26,9 @@ type SidebarModalsProps = {
 
 /** Rendered by Sidebar to host its delete-confirmation modals in one place. */
 export default function SidebarModals({
+  showSettings,
+  settingsInitialTab,
+  onCloseSettings,
   pendingDeletion,
   onCancelDeletion,
   onConfirmDeleteProject,
@@ -34,6 +38,16 @@ export default function SidebarModals({
 }: SidebarModalsProps) {
   return (
     <>
+      {showSettings &&
+        ReactDOM.createPortal(
+          <Settings
+            isOpen={showSettings}
+            onClose={onCloseSettings}
+            initialTab={settingsInitialTab}
+          />,
+          document.body,
+        )}
+
       {pendingDeletion?.kind === 'project' &&
         ReactDOM.createPortal(
           <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm">

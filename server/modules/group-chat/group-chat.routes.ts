@@ -18,7 +18,7 @@ import {
   type GroupChatService,
 } from '@/modules/group-chat/group-chat.service.js';
 import { LOCAL_NODE_ID, type StoredRemoteNode } from '@/modules/nodes/index.js';
-import { listFridayAssetDirectories } from '@/shared/data-dir.js';
+import { listFridayAssetDirectories } from '@/shared/index.js';
 import type { GroupArtifactInput, GroupMessageSenderType } from '@/shared/types.js';
 import { AppError } from '@/shared/utils.js';
 
@@ -531,6 +531,21 @@ export function createGroupChatRouter(
 
     const result = service.markRead({ channelId, readerId, lastMessageId });
     response.json(result);
+  }));
+
+  router.post('/focus-client', wrapRoute(async (request, response) => {
+    const body = readBody(request);
+    const channelId = readOptionalString(body.channelId);
+    const messageId = body.messageId === undefined || body.messageId === null
+      ? undefined
+      : readOptionalInt(body.messageId);
+
+    const result = service.focusConnectedClients({ channelId, messageId });
+    response.json({
+      ok: true,
+      focusedExisting: result.focusedExisting,
+      clientCount: result.clientCount,
+    });
   }));
 
   router.get('/notifications/stream', (request, response) => {

@@ -1,12 +1,12 @@
-import { memo } from 'react';
+import { memo, useState } from 'react';
 
+import { PokedexModal } from '@/modules/agents';
 import { useGroupChatOptional } from '@/modules/group-chat';
 import SidebarNodeSwitcherMenu from '@/modules/sidebar/SidebarNodeSwitcherMenu';
 import {
   PixelChatIcon,
-  PixelChevronsLeftIcon,
   PixelChevronsRightIcon,
-  PixelDinoMark,
+  PixelPokedexIcon,
   PixelTaskIcon,
   PixelTerminalIcon,
   PixelUsersIcon,
@@ -33,9 +33,9 @@ export type SidebarActivityRailProps = {
 
 /**
  * VS Code-inspired permanent 44px desktop pixel Activity Rail docked at the far left edge:
- * - Top 40px FRIDAY pixel dino brand mark (with emerald online dot) aligned flush with drawer & Dockview headers.
- * - Upper 3-icon navigation: Chat (with pixel unread badge), Team (Agents), Projects (auto-opens Kanban).
- * - Lower utilities: New Terminal, compact Node Switcher (`M`/`W`), and Collapse/Expand drawer toggle.
+ * - Top 40px unified FRIDAY pixel Poké Ball brand mark & Node Switcher aligned flush with drawer & Dockview headers.
+ * - Upper 4-icon navigation: Chat (with pixel unread badge), Team (Agents), Projects (auto-opens Kanban), New Terminal.
+ * - Lower utility: Collapsed-state Expand drawer toggle (`>>`).
  */
 function SidebarActivityRail({
   activeMode,
@@ -46,6 +46,7 @@ function SidebarActivityRail({
   onToggleSidebar,
 }: SidebarActivityRailProps) {
   const groupChat = useGroupChatOptional();
+  const [pokedexOpen, setPokedexOpen] = useState(false);
   const normalizedMode = normalizeSidebarMode(activeMode);
   const totalUnread = groupChat?.totalUnreadCount ?? 0;
   const isChatActive = sidebarVisible && normalizedMode === 'chat';
@@ -53,27 +54,14 @@ function SidebarActivityRail({
   const isTasksActive = sidebarVisible && normalizedMode === 'tasks';
 
   return (
-    <nav
-      data-testid="sidebar-activity-rail"
+    <>
+      <nav
+        data-testid="sidebar-activity-rail"
       aria-label="主导航栏"
       className="relative z-20 flex h-full w-11 shrink-0 select-none flex-col items-center border-r border-border/50 bg-background/95"
     >
-      {/* Top 40px brand slot flush with drawer header and Dockview tab bar */}
-      <button
-        type="button"
-        data-testid="rail-brand-button"
-        aria-label="FRIDAY"
-        title="FRIDAY"
-        onClick={onToggleSidebar}
-        className="relative flex h-10 w-full shrink-0 items-center justify-center text-foreground transition-colors hover:bg-accent/60"
-      >
-        <PixelDinoMark className="h-5 w-auto text-foreground" />
-        <span
-          data-testid="friday-online-dot"
-          aria-hidden="true"
-          className="absolute right-2 top-2 h-1 w-1 rounded-[1px] bg-[#16A34A] dark:bg-[#34D399]"
-        />
-      </button>
+      {/* Top 40px unified FRIDAY Poké Ball brand mark + Node Switcher flush with drawer header and Dockview tab bar */}
+      <SidebarNodeSwitcherMenu variant="rail-brand" />
 
       <div aria-hidden="true" className="friday-pixel-divider shrink-0" />
 
@@ -163,40 +151,57 @@ function SidebarActivityRail({
           )}
           <PixelTaskIcon className="h-4 w-4" />
         </button>
-      </div>
 
-      {/* Lower utility actions */}
-      <div aria-hidden="true" className="friday-pixel-divider shrink-0" />
-      <div className="flex w-full shrink-0 flex-col items-center gap-1.5 py-2">
         <button
           type="button"
           data-testid="rail-new-terminal"
           aria-label="新建终端"
           title="新建终端 (Ctrl+`)"
           onClick={onNewTerminal}
-          className="flex h-8 w-8 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent/60 hover:text-foreground"
+          className="relative flex h-9 w-9 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent/50 hover:text-foreground"
         >
           <PixelTerminalIcon className="h-4 w-4" />
         </button>
 
-        <SidebarNodeSwitcherMenu variant="rail" />
-
         <button
           type="button"
-          data-testid="rail-toggle-sidebar"
-          aria-label={sidebarVisible ? '收起侧边栏' : '展开侧边栏'}
-          title={sidebarVisible ? '收起侧边栏 (⌘B)' : '展开侧边栏 (⌘B)'}
-          onClick={onToggleSidebar}
-          className="flex h-8 w-8 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent/60 hover:text-foreground"
+          data-testid="rail-open-pokedex"
+          aria-label="精灵图鉴"
+          aria-pressed={pokedexOpen}
+          title="精灵图鉴"
+          onClick={() => setPokedexOpen((prev) => !prev)}
+          className={`relative flex h-9 w-9 items-center justify-center rounded-md transition-colors ${
+            pokedexOpen
+              ? 'bg-accent/70 text-foreground'
+              : 'text-muted-foreground hover:bg-accent/50 hover:text-foreground'
+          }`}
         >
-          {sidebarVisible ? (
-            <PixelChevronsLeftIcon className="h-4 w-4" />
-          ) : (
-            <PixelChevronsRightIcon className="h-4 w-4" />
-          )}
+          <PixelPokedexIcon className="h-4 w-4" />
         </button>
       </div>
-    </nav>
+
+      {/* Collapsed-state drawer expand utility */}
+      {!sidebarVisible && (
+        <>
+          <div aria-hidden="true" className="friday-pixel-divider shrink-0" />
+          <div className="flex w-full shrink-0 flex-col items-center py-2">
+            <button
+              type="button"
+              data-testid="rail-toggle-sidebar"
+              aria-label="展开侧边栏"
+              title="展开侧边栏 (⌘B)"
+              onClick={onToggleSidebar}
+              className="flex h-8 w-8 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent/60 hover:text-foreground"
+            >
+              <PixelChevronsRightIcon className="h-4 w-4" />
+            </button>
+          </div>
+        </>
+      )}
+      </nav>
+
+      {pokedexOpen && <PokedexModal open onClose={() => setPokedexOpen(false)} />}
+    </>
   );
 }
 

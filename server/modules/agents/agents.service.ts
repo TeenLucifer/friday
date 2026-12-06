@@ -20,10 +20,18 @@ import {
   type StoredRemoteNode,
 } from '@/modules/nodes/index.js';
 import {
+  collectSessionNonCachedTokens,
+  type CollectSessionNonCachedTokensInput,
+} from '@/modules/providers/index.js';
+import {
   broadcastToConnectedClients,
   listAllManagedPtySnapshots,
   type ManagedPtyStatusSnapshot,
 } from '@/modules/websocket/index.js';
+import {
+  BASE_FORM_POKEMON_IDS,
+  calcAgentProgression,
+} from '@/shared/index.js';
 import type {
   AgentArchivedProjectSummary,
   AgentAssignedTaskSummary,
@@ -54,6 +62,9 @@ const AGENT_POKEMON_POOL: readonly number[] = Array.from(
   { length: POKEDEX_MAX_ID - POKEDEX_MIN_ID + 1 },
   (_, index) => POKEDEX_MIN_ID + index,
 ).filter((id) => !RESERVED_POKEMON_IDS.has(id));
+const BASE_FORM_AGENT_POKEMON_POOL: readonly number[] = Array.from(BASE_FORM_POKEMON_IDS)
+  .filter((id) => !RESERVED_POKEMON_IDS.has(id))
+  .sort((a, b) => a - b);
 
 const KNOWN_TASK_ROLES: Record<string, string> = {
   _friday: '总控',
@@ -117,8 +128,20 @@ export type UpdateAgentInput = {
   provider?: string;
   sessionId?: string | null;
   avatarPokemonId?: number | null;
+  everstone?: boolean;
   launchCwd?: string;
   status?: AgentStatus;
+};
+
+export type EvolveAgentInput = {
+  targetPokemonId?: number;
+};
+
+export type EvolveAgentResult = {
+  ok: true;
+  agent: AgentRecord;
+  fromPokemonId: number;
+  toPokemonId: number;
 };
 
 export type ListAgentsQueryOptions = {
@@ -167,6 +190,7 @@ export type AgentsServiceOptions = {
   nodeName?: string;
   broadcast?: (payload: Record<string, unknown>) => void;
   listAllPtySnapshots?: typeof listAllManagedPtySnapshots;
+  collectSessionTokens?: (input: CollectSessionNonCachedTokensInput) => Promise<number | null>;
   resolveSessionProjectPath?: (sessionId: string) => string | null;
   getOnProjectMemberBound?: () =>
     | ((input: { projectId: string; agentId: string; agentName: string }) => void | Promise<void>)
@@ -209,6 +233,28 @@ export function resolveDeterministicPokemonId(options: {
     : `${normalizedNode}:agent:${options.agentId?.trim() || 'agent'}`;
   const index = hashFnv1a32(seed) % AGENT_POKEMON_POOL.length;
   return AGENT_POKEMON_POOL[index];
+}
+
+/**
+ * Resolves a deterministic 1st-stage base-form starter Pokémon ID (`BASE_FORM_POKEMON_IDS`,
+ * excluding #25 Pikachu & #493 Arceus) when an agent is created without an explicit partner.
+ */
+export function resolveDeterministicBaseFormPokemonId(options: {
+  taskId?: string | null;
+  nodeId?: string | null;
+  sessionId?: string | null;
+  agentId?: string | null;
+}): number {
+  if (options.taskId?.trim() === PINNED_FRIDAY_TASK_ID) {
+    return FRIDAY_POKEMON_ID;
+  }
+  const normalizedNode = options.nodeId?.trim() || LOCAL_NODE_ID;
+  const cleanSession = options.sessionId?.trim();
+  const seed = cleanSession
+    ? `${normalizedNode}:session:${cleanSession}`
+    : `${normalizedNode}:agent:${options.agentId?.trim() || 'agent'}`;
+  const index = hashFnv1a32(seed) % BASE_FORM_AGENT_POKEMON_POOL.length;
+  return BASE_FORM_AGENT_POKEMON_POOL[index];
 }
 
 /** Infers one of the 4 canonical roles (`总控` | `工程全栈` | `算法全栈` | `项目验收`) for a legacy task/session. */
@@ -588,6 +634,7 @@ export function createAgentsService(options: AgentsServiceOptions) {
   const nodeName = options.nodeName?.trim() || getLocalMachineName();
   const broadcast = options.broadcast ?? ((payload) => broadcastToConnectedClients(JSON.stringify(payload)));
   const listAllPtySnapshots = options.listAllPtySnapshots ?? listAllManagedPtySnapshots;
+  const collectSessionTokens = options.collectSessionTokens ?? collectSessionNonCachedTokens;
   const resolveSessionProjectPath = options.resolveSessionProjectPath ?? ((sessionId: string) => {
     try {
       const row = sessionsDb.getSessionById(sessionId)
@@ -611,6 +658,28 @@ export function createAgentsService(options: AgentsServiceOptions) {
     return bySessionId;
   };
 
+  const syncAgentSessionTokens = async (row: WorkbenchAgentDbRecord): Promise<WorkbenchAgentDbRecord> => {
+    if (row.nodeId !== nodeId) return row;
+    const cleanSessionId = row.sessionId?.trim();
+    const cleanProvider = row.provider?.trim();
+    if (!cleanSessionId || !cleanProvider) return row;
+    try {
+      const observed = await collectSessionTokens({
+        provider: cleanProvider,
+        sessionId: cleanSessionId,
+      });
+      if (typeof observed === 'number' && Number.isFinite(observed) && observed > 0) {
+        const recorded = agentsRepository.recordSessionTokens(row.id, cleanSessionId, observed, row.nodeId);
+        if (recorded.agent) {
+          return recorded.agent;
+        }
+      }
+    } catch {
+      // Non-fatal: never block agent listing/reading if a transcript log is temporarily unreadable.
+    }
+    return row;
+  };
+
   const hydrateAgentRecord = (
     row: WorkbenchAgentDbRecord,
     maps: {
@@ -622,6 +691,11 @@ export function createAgentsService(options: AgentsServiceOptions) {
   ): AgentRecord => {
     const pty = row.sessionId ? ptyBySession.get(row.sessionId.toLowerCase()) : undefined;
     const ptyState: GroupMemberPtyState = pty?.state ?? 'unknown';
+    const progression = calcAgentProgression(
+      row.expTokens ?? 0,
+      row.avatarPokemonId,
+      Boolean(row.everstone),
+    );
     return {
       ...row,
       nodeName: row.nodeId === nodeId ? nodeName : row.nodeId,
@@ -631,6 +705,15 @@ export function createAgentsService(options: AgentsServiceOptions) {
       alive: pty?.alive ?? false,
       busy: pty?.busy ?? false,
       ptyState,
+      expTokens: progression.expTokens,
+      exp: progression.exp,
+      level: progression.level,
+      currentLevelExp: progression.currentLevelExp,
+      nextLevelExp: progression.nextLevelExp,
+      levelProgressPct: progression.progressPct,
+      isMaxLevel: progression.isMaxLevel,
+      everstone: progression.everstone,
+      availableEvolutions: progression.availableEvolutions,
     };
   };
 
@@ -910,11 +993,12 @@ export function createAgentsService(options: AgentsServiceOptions) {
       role: queryOptions.role,
       query: queryOptions.query,
     });
+    const refreshedLocalRows = await Promise.all(localRows.map((row) => syncAgentSessionTokens(row)));
     const projectsMap = agentsRepository.listAgentProjectsMap({ agentNodeId: nodeId });
     const archivedProjectsMap = agentsRepository.listAgentArchivedProjectsMap({ agentNodeId: nodeId });
     const assignedTasksMap = agentsRepository.listAgentAssignedTasksMap({ nodeId });
     const ptyBySession = buildLivePtyIndex();
-    const localAgents = localRows.map((row) =>
+    const localAgents = refreshedLocalRows.map((row) =>
       hydrateAgentRecord(row, { projectsMap, archivedProjectsMap, assignedTasksMap }, ptyBySession),
     );
 
@@ -1003,6 +1087,19 @@ export function createAgentsService(options: AgentsServiceOptions) {
     return hydrateAgentRecord(row, { projectsMap, archivedProjectsMap, assignedTasksMap }, ptyBySession);
   };
 
+  /** Async variant of `readAgent` that first syncs latest CLI non-cached tokens for local agents. */
+  const getAgent = async (agentId: string): Promise<AgentRecord | null> => {
+    const safeId = assertValidAgentId(agentId);
+    const row = agentsRepository.getAgent(safeId);
+    if (!row) return null;
+    const refreshed = await syncAgentSessionTokens(row);
+    const projectsMap = agentsRepository.listAgentProjectsMap({ agentNodeId: refreshed.nodeId });
+    const archivedProjectsMap = agentsRepository.listAgentArchivedProjectsMap({ agentNodeId: refreshed.nodeId });
+    const assignedTasksMap = agentsRepository.listAgentAssignedTasksMap({ nodeId: refreshed.nodeId });
+    const ptyBySession = buildLivePtyIndex();
+    return hydrateAgentRecord(refreshed, { projectsMap, archivedProjectsMap, assignedTasksMap }, ptyBySession);
+  };
+
   const createAgent = async (input: CreateAgentInput): Promise<AgentRecord> => {
     const name = input.name?.trim() || '';
     if (!name) {
@@ -1034,7 +1131,7 @@ export function createAgentsService(options: AgentsServiceOptions) {
     const explicitPokemon = normalizePokemonId(input.avatarPokemonId);
     const avatarPokemonId = explicitPokemon !== undefined
       ? explicitPokemon
-      : resolveDeterministicPokemonId({ nodeId, sessionId, agentId: id });
+      : resolveDeterministicBaseFormPokemonId({ nodeId, sessionId, agentId: id });
     const workspaceDir = path.join(agentsRoot, id);
     const launchCwd = input.launchCwd?.trim() ? path.resolve(input.launchCwd.trim()) : workspaceDir;
 
@@ -1121,6 +1218,16 @@ export function createAgentsService(options: AgentsServiceOptions) {
     }
 
     const nextPokemon = normalizePokemonId(patch.avatarPokemonId);
+    if (
+      existing.avatarPokemonId != null
+      && nextPokemon !== undefined
+      && nextPokemon !== existing.avatarPokemonId
+    ) {
+      throw new AppError('伙伴精灵选定后终身绑定，仅可通过升级进化改变形态', {
+        code: 'AVATAR_LOCKED',
+        statusCode: 400,
+      });
+    }
     const nextStatus = patch.status !== undefined ? normalizeAgentStatus(patch.status, existing.status) : existing.status;
 
     agentsRepository.updateAgent(safeId, {
@@ -1129,6 +1236,7 @@ export function createAgentsService(options: AgentsServiceOptions) {
       provider: nextProvider,
       sessionId: nextSessionId,
       avatarPokemonId: nextPokemon !== undefined ? nextPokemon : existing.avatarPokemonId,
+      ...(patch.everstone !== undefined ? { everstone: Boolean(patch.everstone) } : {}),
       launchCwd: patch.launchCwd !== undefined ? path.resolve(patch.launchCwd.trim() || existing.workspaceDir) : existing.launchCwd,
       status: nextStatus,
       updatedAt: new Date().toISOString(),
@@ -1147,6 +1255,85 @@ export function createAgentsService(options: AgentsServiceOptions) {
       }
     }
     return updated;
+  };
+
+  /**
+   * Evolves a local agent's bound Pokémon partner once its accumulated non-cached token EXP
+   * reaches a valid evolution threshold and Everstone is not enabled.
+   */
+  const evolveAgent = async (
+    agentId: string,
+    input: EvolveAgentInput = {},
+  ): Promise<EvolveAgentResult> => {
+    const safeId = assertValidAgentId(agentId);
+    const existing = agentsRepository.getAgent(safeId);
+    if (!existing) {
+      throw new AppError(`Agent "${agentId}" not found`, { code: 'AGENT_NOT_FOUND', statusCode: 404 });
+    }
+
+    const refreshed = await syncAgentSessionTokens(existing);
+    const fromPokemonId = refreshed.avatarPokemonId;
+    if (!fromPokemonId) {
+      throw new AppError('该员工尚未绑定伙伴精灵，无法进化', {
+        code: 'EVOLUTION_NOT_AVAILABLE',
+        statusCode: 400,
+      });
+    }
+    if (refreshed.everstone) {
+      throw new AppError('该员工已佩戴不变之石，无法进化', {
+        code: 'EVOLUTION_NOT_AVAILABLE',
+        statusCode: 400,
+      });
+    }
+
+    const progression = calcAgentProgression(refreshed.expTokens ?? 0, fromPokemonId, false);
+    if (progression.availableEvolutions.length === 0) {
+      throw new AppError('当前等级尚未满足任何进化条件', {
+        code: 'EVOLUTION_NOT_AVAILABLE',
+        statusCode: 400,
+      });
+    }
+
+    let toPokemonId: number;
+    if (input.targetPokemonId !== undefined) {
+      const requested = input.targetPokemonId;
+      if (
+        !Number.isInteger(requested)
+        || !progression.availableEvolutions.some((edge) => edge.to === requested)
+      ) {
+        throw new AppError(`目标形态 #${requested} 当前不可进化`, {
+          code: 'EVOLUTION_NOT_AVAILABLE',
+          statusCode: 400,
+        });
+      }
+      toPokemonId = requested;
+    } else if (progression.availableEvolutions.length === 1) {
+      toPokemonId = progression.availableEvolutions[0].to;
+    } else {
+      throw new AppError('存在多条进化分支，请指定 targetPokemonId', {
+        code: 'EVOLUTION_NOT_AVAILABLE',
+        statusCode: 400,
+      });
+    }
+
+    agentsRepository.updateAgent(safeId, {
+      avatarPokemonId: toPokemonId,
+      updatedAt: new Date().toISOString(),
+    });
+
+    const updated = readAgent(safeId)!;
+    broadcast({ type: 'agents_updated', agentId: safeId });
+    const onUpdated = options.getOnAgentUpdated?.();
+    if (onUpdated) {
+      await onUpdated(updated, refreshed);
+    }
+
+    return {
+      ok: true,
+      agent: updated,
+      fromPokemonId,
+      toPokemonId,
+    };
   };
 
   const resolveAgentWorkspaceDir = (agentId: string): { agent: WorkbenchAgentDbRecord; workspaceDir: string } => {
@@ -1357,8 +1544,10 @@ export function createAgentsService(options: AgentsServiceOptions) {
     backfillLegacySessions,
     listAgents,
     readAgent,
+    getAgent,
     createAgent,
     updateAgent,
+    evolveAgent,
     listAgentFiles,
     readAgentFile,
     writeAgentFile,

@@ -28,7 +28,7 @@ const DEFAULTS: UiPreferences = {
   showRawParameters: false,
   showThinking: true,
   sendByCtrlEnter: false,
-  sidebarVisible: true,
+  sidebarVisible: false,
   keepProjectsExpanded: false,
   voiceEnabled: false,
 };

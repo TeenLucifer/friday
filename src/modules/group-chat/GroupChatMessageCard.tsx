@@ -52,8 +52,12 @@ type GroupChatMessageCardProps = {
   grouped?: boolean;
   /** Optional session label resolved from live members for owner (`_friday`) messages whose raw `senderName` is bare `星期五`. */
   ownerSessionLabel?: string | null;
+  /** Optional latest member display name resolved from channel participants when authoritative agent meta is temporarily unavailable. */
+  participantNameFallback?: string | null;
   /** Optional custom 1..1025 Pokémon avatar ID resolved from live members for this sender. */
   senderAvatarPokemonId?: number | null;
+  /** Optional Pokémon progression level (1..100) rendered as a compact pixel `Lv.xx` badge beneath the sender's avatar. */
+  senderLevel?: number | null;
   /** Optional full-network authoritative agent index (falls back to GroupChatContext when mounted inside provider). */
   agentAvatarIndex?: AgentAvatarIndex | null;
   /** Optional resolver mapping a raw legacy artifact string to its authoritative node and workbench path. */
@@ -286,7 +290,9 @@ export function GroupChatMessageCard({
   message,
   grouped = false,
   ownerSessionLabel = null,
+  participantNameFallback = null,
   senderAvatarPokemonId = null,
+  senderLevel = null,
   agentAvatarIndex,
   resolveArtifact,
   onOpenArtifact,
@@ -316,6 +322,7 @@ export function GroupChatMessageCard({
       )
     : null;
   const authoritativeName = authoritativeAgentMeta?.name?.trim() || null;
+  const cleanParticipantName = participantNameFallback?.trim() || null;
   const rawSenderName = message.senderName?.trim() || '';
   const cleanOwnerSession = ownerSessionLabel?.trim() || '';
   const senderDisplayName = isOwner
@@ -323,11 +330,20 @@ export function GroupChatMessageCard({
       || (rawSenderName && rawSenderName !== '星期五'
         ? (/^星期五\s*[·-]/.test(rawSenderName) ? formatOwnerDisplayName(rawSenderName) : rawSenderName)
         : formatOwnerDisplayName(cleanOwnerSession))
-    : authoritativeName || message.senderName;
+    : authoritativeName || cleanParticipantName || message.senderName;
   const resolvedAvatarPokemonId =
     senderAvatarPokemonId
     ?? authoritativeAgentMeta?.avatarPokemonId
     ?? readAvatarPokemonId(message as GroupMessage & { avatarPokemonId?: number | null });
+  const resolvedSenderLevel = (() => {
+    if (isUser || isSystem) return null;
+    const candidate = senderLevel ?? authoritativeAgentMeta?.level ?? null;
+    return typeof candidate === 'number' && Number.isInteger(candidate) && candidate >= 1 && candidate <= 100
+      ? candidate
+      : null;
+  })();
+  const isMaxSenderLevel =
+    resolvedSenderLevel === 100 || Boolean(authoritativeAgentMeta?.isMaxLevel);
 
   // Active lightbox image preview opened when clicking an in-bubble image thumbnail.
   const [lightboxImage, setLightboxImage] = useState<{
@@ -601,7 +617,9 @@ export function GroupChatMessageCard({
                 </time>
               )}
               <span className="text-xs font-medium text-foreground/85">
-                {message.senderName || '我'}
+                {rawSenderName && rawSenderName !== '我'
+                  ? rawSenderName
+                  : cleanParticipantName || rawSenderName || '我'}
               </span>
             </header>
           )}
@@ -687,34 +705,50 @@ export function GroupChatMessageCard({
     >
       {grouped ? (
         <span aria-hidden="true" className="h-8 w-8 shrink-0" />
-      ) : isActionableSender ? (
-        <button
-          type="button"
-          data-testid={avatarActionTestId}
-          title={senderActionTitle}
-          aria-label={avatarActionAriaLabel}
-          onClick={handleAvatarOrSenderClick}
-          className="mt-0.5 shrink-0 cursor-pointer rounded-md transition-transform hover:scale-105 focus:outline-none focus-visible:ring-2 focus-visible:ring-primary/50"
-        >
-          <PokemonAvatar
-            taskId={isOwner ? '_friday' : message.taskId}
-            nodeId={targetNodeId}
-            sessionId={message.sessionId}
-            avatarPokemonId={resolvedAvatarPokemonId}
-            label={senderDisplayName || message.taskTitle}
-            size="lg"
-          />
-        </button>
       ) : (
-        <PokemonAvatar
-          taskId={isOwner ? '_friday' : message.taskId}
-          nodeId={targetNodeId}
-          sessionId={message.sessionId}
-          avatarPokemonId={resolvedAvatarPokemonId}
-          label={senderDisplayName || message.taskTitle}
-          size="lg"
-          className="mt-0.5"
-        />
+        <div className="mt-0.5 flex w-8 shrink-0 flex-col items-center gap-0.5">
+          {isActionableSender ? (
+            <button
+              type="button"
+              data-testid={avatarActionTestId}
+              title={senderActionTitle}
+              aria-label={avatarActionAriaLabel}
+              onClick={handleAvatarOrSenderClick}
+              className="shrink-0 cursor-pointer rounded-md transition-transform hover:scale-105 focus:outline-none focus-visible:ring-2 focus-visible:ring-primary/50"
+            >
+              <PokemonAvatar
+                taskId={isOwner ? '_friday' : message.taskId}
+                nodeId={targetNodeId}
+                sessionId={message.sessionId}
+                avatarPokemonId={resolvedAvatarPokemonId}
+                label={senderDisplayName || message.taskTitle}
+                size="lg"
+              />
+            </button>
+          ) : (
+            <PokemonAvatar
+              taskId={isOwner ? '_friday' : message.taskId}
+              nodeId={targetNodeId}
+              sessionId={message.sessionId}
+              avatarPokemonId={resolvedAvatarPokemonId}
+              label={senderDisplayName || message.taskTitle}
+              size="lg"
+            />
+          )}
+          {resolvedSenderLevel !== null && (
+            <span
+              data-testid="message-sender-level"
+              data-max-level={isMaxSenderLevel ? 'true' : 'false'}
+              className={`font-pixel select-none text-[8px] leading-none tabular-nums ${
+                isMaxSenderLevel
+                  ? 'text-amber-500 dark:text-amber-400'
+                  : 'text-muted-foreground/85'
+              }`}
+            >
+              Lv.{resolvedSenderLevel}
+            </span>
+          )}
+        </div>
       )}
 
       <div className={`flex min-w-0 ${columnWidthClass} flex-col items-start`}>

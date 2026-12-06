@@ -1,4 +1,4 @@
-import { Info, Palette } from 'lucide-react';
+import { Info, MessageSquare, Palette } from 'lucide-react';
 import type { ComponentType } from 'react';
 
 import type { FileStatusCode, LLMProvider, McpProvider, McpScope, McpTransport, SettingsMainTab } from '@/shared/types';
@@ -46,6 +46,7 @@ type SettingsMainTabMeta = {
  */
 export const SETTINGS_MAIN_TABS: SettingsMainTabMeta[] = [
   { id: 'appearance', label: 'Appearance', keywords: 'appearance theme dark light language editor terminal', icon: Palette },
+  { id: 'im', label: 'Feishu IM', keywords: 'im feishu lark bridge sync chat 飞书 桥接 同步', icon: MessageSquare },
   { id: 'about', label: 'About', keywords: 'about version info', icon: Info },
 ];
 

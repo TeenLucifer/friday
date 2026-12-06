@@ -6,6 +6,14 @@ import {
 import { withNodeApiPrefix } from '@/shared/nodeRouting';
 import { IS_PLATFORM } from '@/shared/utils';
 import { readVoiceConfig, voiceConfigHeaders } from '@/shared/voiceConfig';
+import type {
+  FeishuBridgeConfigPatch,
+  FeishuBridgeTestPayload,
+  FeishuCreateBindingPayload,
+  FeishuSyncChannelPayload,
+  FeishuUpdateBindingPayload,
+  ImSyncMode,
+} from '@/shared/types';
 
 // Headers are a plain record rather than the full `HeadersInit` union so the
 // defaults below can be merged with a caller's headers by spreading.
@@ -791,6 +799,23 @@ export const api = {
         `/api/group/artifact-image?path=${encodeURIComponent(artifactPath)}&nodeId=${encodeURIComponent(nodeId?.trim() || 'local')}`,
         options,
       ),
+  },
+
+  im: {
+    feishu: {
+      getStatus: () => get('/api/im/feishu/status'),
+      updateConfig: (patchBody: FeishuBridgeConfigPatch) => put('/api/im/feishu/config', patchBody),
+      testConnection: (payload?: FeishuBridgeTestPayload) => post('/api/im/feishu/test', payload ?? {}),
+      listChats: () => get('/api/im/feishu/chats'),
+      createBinding: (payload: FeishuCreateBindingPayload) => post('/api/im/feishu/bindings', payload),
+      updateBinding: (id: number | string, patchBody: FeishuUpdateBindingPayload) =>
+        patch(`/api/im/feishu/bindings/${encodeURIComponent(String(id))}`, patchBody),
+      deleteBinding: (id: number | string) =>
+        del(`/api/im/feishu/bindings/${encodeURIComponent(String(id))}`),
+      syncChannel: (payload: FeishuSyncChannelPayload) => post('/api/im/feishu/sync-channel', payload),
+      syncAllProjects: (payload?: { syncMode?: ImSyncMode }) =>
+        post('/api/im/feishu/sync-all-projects', payload ?? {}),
+    },
   },
 
   plugins: {

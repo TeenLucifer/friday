@@ -140,7 +140,7 @@ export function createAgentsRouter(service: AgentsService): express.Router {
 
   router.get('/:agentId', wrapRoute(async (request, response) => {
     const agentId = String(request.params.agentId);
-    const agent = service.readAgent(agentId);
+    const agent = await service.getAgent(agentId);
     if (!agent) {
       throw new AppError(`Agent "${agentId}" not found`, { code: 'AGENT_NOT_FOUND', statusCode: 404 });
     }
@@ -157,11 +157,28 @@ export function createAgentsRouter(service: AgentsService): express.Router {
       avatarPokemonId: body.avatarPokemonId === null
         ? null
         : (typeof body.avatarPokemonId === 'number' ? body.avatarPokemonId : undefined),
+      everstone: typeof body.everstone === 'boolean' ? body.everstone : undefined,
       launchCwd: typeof body.launchCwd === 'string' ? body.launchCwd : undefined,
       status: body.status as AgentStatus | undefined,
     };
     const agent = await service.updateAgent(String(request.params.agentId), patch);
     response.json({ agent });
+  }));
+
+  router.post('/:agentId/evolve', wrapRoute(async (request, response) => {
+    const body = readBody(request);
+    let targetPokemonId: number | undefined;
+    if (body.targetPokemonId !== undefined && body.targetPokemonId !== null) {
+      if (typeof body.targetPokemonId !== 'number' || !Number.isInteger(body.targetPokemonId)) {
+        throw new AppError('targetPokemonId must be an integer', {
+          code: 'EVOLUTION_NOT_AVAILABLE',
+          statusCode: 400,
+        });
+      }
+      targetPokemonId = body.targetPokemonId;
+    }
+    const result = await service.evolveAgent(String(request.params.agentId), { targetPokemonId });
+    response.json(result);
   }));
 
   router.get('/:agentId/files', wrapRoute(async (request, response) => {

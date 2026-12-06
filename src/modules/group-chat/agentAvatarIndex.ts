@@ -20,6 +20,8 @@ export type AgentAvatarSourceRecord = {
   busy?: boolean;
   workspaceDir?: string | null;
   avatarPokemonId?: number | null;
+  level?: number | null;
+  isMaxLevel?: boolean;
   projects?: AgentAvatarSourceProject[] | null;
 };
 
@@ -36,6 +38,8 @@ export type AuthoritativeAgentMeta = {
   busy?: boolean;
   workspaceDir?: string | null;
   avatarPokemonId: number | null;
+  level?: number | null;
+  isMaxLevel?: boolean;
   primaryProjectId?: string | null;
   primaryProjectTitle?: string | null;
 };
@@ -56,6 +60,12 @@ export const EMPTY_AGENT_AVATAR_INDEX: AgentAvatarIndex = {
 
 function readValidPokemonId(value?: number | null): number | null {
   return typeof value === 'number' && Number.isInteger(value) && value >= POKEDEX_MIN_ID && value <= POKEDEX_MAX_ID
+    ? value
+    : null;
+}
+
+function readValidPokemonLevel(value?: number | null): number | null {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= 100
     ? value
     : null;
 }
@@ -89,6 +99,10 @@ export function buildAgentAvatarIndex(agents: readonly AgentAvatarSourceRecord[]
     const cleanSessionRaw = agent.sessionId?.trim() || null;
     const cleanSessionLower = cleanSessionRaw?.toLowerCase() || '';
     const avatarId = readValidPokemonId(agent.avatarPokemonId);
+    const validLevel = readValidPokemonLevel(agent.level);
+    const isMaxLevel = typeof agent.isMaxLevel === 'boolean'
+      ? agent.isMaxLevel
+      : validLevel === 100;
     const firstProject = Array.isArray(agent.projects)
       ? agent.projects.find((project) => Boolean(project?.projectId?.trim()))
       : undefined;
@@ -107,6 +121,8 @@ export function buildAgentAvatarIndex(agents: readonly AgentAvatarSourceRecord[]
       busy: isBusy,
       workspaceDir: agent.workspaceDir?.trim() || null,
       avatarPokemonId: avatarId,
+      level: validLevel,
+      isMaxLevel,
       primaryProjectId: firstProject?.projectId?.trim() || null,
       primaryProjectTitle: firstProject?.projectTitle?.trim() || null,
     };

@@ -1,6 +1,16 @@
-import { DINO_PIXEL_PATH, PixelDinoMark } from '@/shared/ui';
+import {
+  PixelDinoMark,
+  PixelPokeBallBrandMark,
+  POKEBALL_BELT_PATH,
+  POKEBALL_GLINT_PATH,
+  POKEBALL_HIGHLIGHT_PATH,
+  POKEBALL_LOWER_PATH,
+  POKEBALL_LOWER_SHADE_PATH,
+  POKEBALL_OUTLINE_PATH,
+  POKEBALL_UPPER_PATH,
+} from '@/shared/ui';
 
-export { PixelDinoMark };
+export { PixelDinoMark, PixelPokeBallBrandMark };
 
 type FridayBrandLogoProps = {
   className?: string;
@@ -21,7 +31,7 @@ const FRIDAY_WORDMARK_PATH =
   + 'M138 22h3v3h-3zM151.5 22h3v3h-3zM48 25h3v3h-3zM67.5 25h3v3h-3zM79.5 25h3v3h-3z'
   + 'M87 25h15v3h-15zM106.5 25h12v3h-12zM126 25h3v3h-3zM138 25h3v3h-3zM151.5 25h3v3h-3z';
 
-/** Concept 1 crisp 8-bit pixel dinosaur + FRIDAY wordmark with emerald online pixel dot for SidebarHeader. */
+/** Crisp 8-bit red-white pixel Poké Ball + FRIDAY wordmark with emerald online pixel dot for SidebarHeader. */
 export default function FridayBrandLogo({ className = 'h-5 w-auto shrink-0 text-foreground' }: FridayBrandLogoProps) {
   return (
     <svg
@@ -32,8 +42,17 @@ export default function FridayBrandLogo({ className = 'h-5 w-auto shrink-0 text-
       shapeRendering="crispEdges"
       className={className}
     >
-      <path d={DINO_PIXEL_PATH} fill="currentColor" />
-      <path d={FRIDAY_WORDMARK_PATH} fill="currentColor" />
+      <g transform="translate(2 2) scale(2.125)" data-testid="friday-brand-pokeball">
+        <path d={POKEBALL_UPPER_PATH} fill="#dc2626" />
+        <path d={POKEBALL_HIGHLIGHT_PATH} fill="#ef4444" />
+        <path d={POKEBALL_GLINT_PATH} fill="#fca5a5" />
+        <path d={POKEBALL_LOWER_PATH} fill="#f8fafc" />
+        <path d={POKEBALL_LOWER_SHADE_PATH} fill="#cbd5e1" />
+        <path d={POKEBALL_BELT_PATH} fill="#181826" />
+        <rect x="7" y="7" width="2" height="2" fill="#ffffff" />
+        <path d={POKEBALL_OUTLINE_PATH} fill="#1e1b2e" />
+      </g>
+      <path d={FRIDAY_WORDMARK_PATH} fill="currentColor" data-testid="friday-brand-wordmark" />
       <rect
         x="168"
         y="4"

@@ -12,6 +12,7 @@ import { isRemoteNodeId, LOCAL_NODE_ID, normalizeNodeId } from '@/shared/nodeRou
 import type {
   GitStatusResponse,
   LLMProvider,
+  SettingsMainTab,
   WorkbenchRepoInfo,
   WorkbenchTask,
   WorkbenchTaskPriority,
@@ -49,6 +50,7 @@ export type TaskWorkspaceActions = {
   openKanban: () => void;
   openTeamBoard?: () => void;
   openNewTerminal?: () => void;
+  openSettings?: (tab?: SettingsMainTab) => void;
   openTaskFile: (filePath: string, nodeId?: string) => void;
   openTaskSession: (
     session: WorkbenchTaskSessionBinding,
@@ -804,6 +806,7 @@ export function TasksProvider({ children }: { children: ReactNode }) {
     openKanban: () => actionsRef.current.openKanban(),
     openTeamBoard: () => actionsRef.current.openTeamBoard?.(),
     openNewTerminal: () => actionsRef.current.openNewTerminal?.(),
+    openSettings: (tab) => actionsRef.current.openSettings?.(tab),
     openTaskFile: (filePath, nodeId) => actionsRef.current.openTaskFile(filePath, nodeId),
     openTaskSession: (session, preferredRepo, taskId, nodeId) =>
       actionsRef.current.openTaskSession(session, preferredRepo, taskId, nodeId),

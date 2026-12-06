@@ -16,6 +16,7 @@ import {
   buildAgentMemoryTemplate,
   createAgentsService,
   inferLegacyAgentRole,
+  resolveDeterministicBaseFormPokemonId,
   resolveDeterministicPokemonId,
   type AgentNodeQueryStatus,
   type AgentsService,
@@ -23,6 +24,8 @@ import {
   type AgentWorkspaceFileItem,
   type CreateAgentInput,
   type CreateRoleTemplateInput,
+  type EvolveAgentInput,
+  type EvolveAgentResult,
   type InitialProjectAssignment,
   type LegacySessionsBackfillResult,
   type ListAgentsPayload,
@@ -44,6 +47,7 @@ export {
   createAgentsRouter,
   createAgentsService,
   inferLegacyAgentRole,
+  resolveDeterministicBaseFormPokemonId,
   resolveDeterministicPokemonId,
 };
 
@@ -57,6 +61,8 @@ export type {
   AgentWorkspaceFileItem,
   CreateAgentInput,
   CreateRoleTemplateInput,
+  EvolveAgentInput,
+  EvolveAgentResult,
   InitialProjectAssignment,
   LegacySessionsBackfillResult,
   ListAgentsPayload,

@@ -73,6 +73,11 @@ type GroupWsIncomingFrame =
       type: 'group_chat.notification';
       channelId?: string;
       notification?: GroupNotification;
+    }
+  | {
+      type: 'focus_channel';
+      channelId?: string | null;
+      messageId?: number | null;
     };
 
 export type StartDmTarget = {
@@ -141,6 +146,7 @@ export type GroupChatContextValue = {
   registerOpenGroupChatPanel: (handler: () => void) => () => void;
   refreshChannels: () => Promise<void>;
   refreshMembers: () => Promise<void>;
+  refreshAgentAvatars: () => Promise<void>;
   refreshMessages: (channelId?: string) => Promise<void>;
   loadOlderMessages: (channelId?: string) => Promise<void>;
   sendMessage: (
@@ -274,9 +280,10 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
   const hasAuthenticatedUser = Boolean(user);
 
   const initialDeepLink = useMemo(() => readDeepLinkParams(), []);
+  const initialShouldOpen = initialDeepLink.openGroup || Boolean(initialDeepLink.channelId);
 
   // Tracks whether the chat Dockview tab is currently open and visible.
-  const [isOpen, setIsOpen] = useState<boolean>(initialDeepLink.openGroup);
+  const [isOpen, setIsOpen] = useState<boolean>(initialShouldOpen);
   // Ordered channel list: pinned main group followed by transparent DMs sorted by recency.
   const [channels, setChannels] = useState<GroupChannelSummary[]>(() => [createDefaultGroupChannel()]);
   // Authoritative local + remote agent avatar lookup fetched from `/api/agents?scope=all&includeArchived=true`.
@@ -416,6 +423,7 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
   const prevBusyMembershipKeyRef = useRef<string | null>(null);
   const toastTimersRef = useRef(new Map<string, ReturnType<typeof setTimeout>>());
   const messagesByChannelRef = useRef<Record<string, GroupMessage[]>>(messagesByChannel);
+  const channelsRef = useRef<GroupChannelSummary[]>(channels);
   const activeChannelIdRef = useRef<string>(activeChannelId);
   const hasMoreByChannelRef = useRef<Record<string, boolean>>(hasMoreByChannel);
   const isLoadingOlderRef = useRef<boolean>(false);
@@ -425,11 +433,16 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
   const lastReportedVisibilityRef = useRef<'visible' | 'hidden' | null>(null);
   const unmountedRef = useRef(false);
   const openPanelHandlerRef = useRef<(() => void) | null>(null);
-  const pendingAutoOpenRef = useRef<boolean>(initialDeepLink.openGroup);
+  const openGroupChatRef = useRef<(channelId?: string) => void>(() => {});
+  const pendingAutoOpenRef = useRef<boolean>(initialShouldOpen);
 
   useEffect(() => {
     messagesByChannelRef.current = messagesByChannel;
   }, [messagesByChannel]);
+
+  useEffect(() => {
+    channelsRef.current = channels;
+  }, [channels]);
 
   useEffect(() => {
     activeChannelIdRef.current = activeChannelId;
@@ -446,10 +459,15 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
   // Honor one-shot ?openGroup=1&channelId=... deep-links and strip query parameters immediately.
   useEffect(() => {
     const consumed = consumeDeepLinkParams();
-    if (consumed.channelId) {
-      activeChannelIdRef.current = consumed.channelId;
+    const targetChannelId = consumed.channelId || initialDeepLink.channelId;
+    const shouldOpen = consumed.openGroup || initialDeepLink.openGroup || Boolean(targetChannelId);
+    if (targetChannelId) {
+      if (targetChannelId !== GROUP_MAIN_CHANNEL_ID) {
+        unhideChannel(targetChannelId);
+      }
+      activeChannelIdRef.current = targetChannelId;
     }
-    if (consumed.openGroup) {
+    if (shouldOpen) {
       pendingAutoOpenRef.current = true;
       isOpenRef.current = true;
       if (openPanelHandlerRef.current) {
@@ -457,7 +475,7 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
         openPanelHandlerRef.current();
       }
     }
-  }, []);
+  }, [initialDeepLink]);
 
   const dismissNotification = useCallback((id: string) => {
     const timer = toastTimersRef.current.get(id);
@@ -662,6 +680,10 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
     },
     [selectChannel],
   );
+
+  useEffect(() => {
+    openGroupChatRef.current = openGroupChat;
+  }, [openGroupChat]);
 
   const startDmChannel = useCallback(
     async (target: StartDmTarget): Promise<GroupChannelSummary | null> => {
@@ -1100,6 +1122,25 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
             return;
           }
 
+          if (frame.type === 'focus_channel') {
+            const targetChannelId =
+              typeof frame.channelId === 'string' && frame.channelId.trim()
+                ? frame.channelId.trim()
+                : undefined;
+            openGroupChatRef.current(targetChannelId);
+            if (targetChannelId && !channelsRef.current.some((ch) => ch.id === targetChannelId)) {
+              void refreshChannels();
+            }
+            try {
+              if (typeof window !== 'undefined' && typeof window.focus === 'function') {
+                window.focus();
+              }
+            } catch {
+              // Ignore browser focus restrictions.
+            }
+            return;
+          }
+
           if (frame.type === 'group_chat.notification' && frame.notification) {
             const notifChannelId = frame.channelId?.trim()
               || frame.notification.channelId?.trim()
@@ -1273,6 +1314,7 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
       registerOpenGroupChatPanel,
       refreshChannels,
       refreshMembers,
+      refreshAgentAvatars,
       refreshMessages,
       loadOlderMessages,
       sendMessage,
@@ -1304,6 +1346,7 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
       messagesByChannel,
       notifications,
       openGroupChat,
+      refreshAgentAvatars,
       refreshChannels,
       refreshMembers,
       refreshMessages,

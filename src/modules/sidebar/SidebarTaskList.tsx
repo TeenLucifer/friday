@@ -13,7 +13,6 @@ import {
   MessageCircle,
   Pencil,
   RefreshCw,
-  Sparkles,
   Trash2,
   UserPlus,
   WifiOff,
@@ -1018,7 +1017,7 @@ export default function SidebarTaskList({
                             }}
                             className="rounded p-0.5 text-muted-foreground hover:bg-primary/15 hover:text-primary"
                           >
-                            <Sparkles className="h-3 w-3" />
+                            <PixelPlusIcon className="h-3 w-3" />
                           </button>
                           {onDeleteSession && !isBusy && (
                             <button

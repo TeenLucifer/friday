@@ -2,9 +2,11 @@ import { useEffect, useMemo, useState } from 'react';
 import { Check, Loader2, Shuffle } from 'lucide-react';
 
 import {
-  GYM_BADGE_OPTIONS,
+  getGymBadgeRegionForValue,
+  GYM_BADGE_REGIONS,
   parseProjectAvatar,
   ProjectAvatar,
+  type GymBadgeRegionKey,
 } from '@/modules/group-chat/GroupChatAvatar';
 import { POKEDEX_MAX_ID, POKEDEX_MIN_ID } from '@/modules/group-chat/pokemonAvatars';
 import { POKEMON_CHINESE_NAMES } from '@/modules/group-chat/pokemonChineseNames';
@@ -15,6 +17,10 @@ export type PokemonAvatarPickerModalProps = {
   open: boolean;
   title?: string;
   mode: 'pokemon-only' | 'project';
+  /** Legacy optional prop retained for caller compatibility; picker always displays the full 1,025 Pokédex. */
+  defaultBaseFormOnly?: boolean;
+  /** When true, hides the random blind-box button (e.g. mandatory hand-picked starter partner on agent creation). */
+  hideRandom?: boolean;
   currentPokemonId?: number | null;
   currentProjectAvatar?: string | null;
   /** Optional project ID / channel ID seed for deterministic default Gym Badge highlight. */
@@ -56,11 +62,12 @@ const ALL_POKEDEX_ENTRIES: readonly PokedexEntry[] = Array.from(
   },
 );
 
-/** Universal pixel avatar picker supporting 8 Kanto 16x16 Gym Badges (in `project` mode) and all 1,025 Pokémon with instant zh-Hans / EN / #ID search. */
+/** Universal pixel avatar picker supporting 82 all-generation Gym Badges (in `project` mode) and all 1,025 Pokémon with instant zh-Hans / EN / #ID search. */
 export function PokemonAvatarPickerModal({
   open,
   title,
   mode,
+  hideRandom = false,
   currentPokemonId = null,
   currentProjectAvatar = null,
   projectSeed = null,
@@ -72,6 +79,7 @@ export function PokemonAvatarPickerModal({
   const [visibleCount, setVisibleCount] = useState(PAGE_SIZE);
   const [savingKey, setSavingKey] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [selectedRegion, setSelectedRegion] = useState<GymBadgeRegionKey | null>(null);
 
   useEffect(() => {
     if (!open) return undefined;
@@ -98,6 +106,16 @@ export function PokemonAvatarPickerModal({
     mode === 'project' && parsedCurrentProject?.kind === 'badge'
       ? parsedCurrentProject.value
       : null;
+
+  const activeBadgeRegion = useMemo(
+    () => getGymBadgeRegionForValue(activeBadgeValue),
+    [activeBadgeValue],
+  );
+  const currentRegionKey = selectedRegion ?? activeBadgeRegion;
+  const currentRegionGroup = useMemo(
+    () => GYM_BADGE_REGIONS.find((region) => region.key === currentRegionKey) ?? GYM_BADGE_REGIONS[0],
+    [currentRegionKey],
+  );
 
   const filteredEntries = useMemo(() => {
     const normalized = query.trim().toLowerCase();
@@ -192,7 +210,7 @@ export function PokemonAvatarPickerModal({
             ) : null}
             <h2 className="text-sm font-semibold text-foreground">{resolvedTitle}</h2>
             <span className="font-pixel rounded bg-muted px-1.5 py-0.5 text-[9px] text-muted-foreground">
-              1025 DEX
+              {ALL_POKEDEX_ENTRIES.length} DEX
             </span>
           </div>
 
@@ -209,15 +227,58 @@ export function PokemonAvatarPickerModal({
 
         {/* Body */}
         <div className="flex min-h-0 flex-1 flex-col overflow-hidden p-4">
-          {/* 8 Kanto Pixel Gym Badges 4x2 grid (project mode only) */}
+          {/* All-Generations Gym Badges (Gen 1 Kanto ～ Gen 9 Paldea) with 9-region switcher (project mode only) */}
           {mode === 'project' && (
-            <section data-testid="pokemon-picker-badges-section" className="mb-3.5 shrink-0 space-y-2">
-              <div className="flex items-center justify-between">
-                <span className="text-xs font-medium text-foreground">关都道馆徽章</span>
+            <section data-testid="pokemon-picker-badges-section" className="mb-3 shrink-0 space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5">
+                  <span className="text-xs font-medium text-foreground">
+                    {currentRegionGroup.label}道馆徽章
+                  </span>
+                  <span className="font-pixel rounded bg-muted px-1.5 py-0.5 text-[9px] text-muted-foreground">
+                    {currentRegionGroup.generation} · {currentRegionGroup.badges.length}
+                  </span>
+                </div>
                 <span className="text-[11px] text-muted-foreground">按项目自动分配道馆徽章</span>
               </div>
-              <div className="grid grid-cols-4 gap-2">
-                {GYM_BADGE_OPTIONS.map((opt) => {
+
+              <div
+                data-testid="pokemon-picker-badge-regions"
+                role="tablist"
+                aria-label="选择道馆徽章地区"
+                className="flex flex-wrap items-center gap-1"
+              >
+                {GYM_BADGE_REGIONS.map((region) => {
+                  const isActiveRegion = region.key === currentRegionGroup.key;
+                  const containsSelectedBadge = Boolean(activeBadgeValue) && activeBadgeRegion === region.key;
+                  return (
+                    <button
+                      key={region.key}
+                      type="button"
+                      role="tab"
+                      aria-selected={isActiveRegion}
+                      data-testid={`pokemon-picker-region-${region.key}`}
+                      onClick={() => setSelectedRegion(region.key)}
+                      className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] font-medium transition-colors ${
+                        isActiveRegion
+                          ? 'border-primary bg-primary/10 text-primary'
+                          : 'border-border/70 bg-background/70 text-muted-foreground hover:border-primary/40 hover:bg-accent/60 hover:text-foreground'
+                      }`}
+                    >
+                      <span>{region.label}</span>
+                      {containsSelectedBadge && (
+                        <span
+                          aria-hidden="true"
+                          className="h-1.5 w-1.5 rounded-full bg-primary"
+                        />
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div className="grid max-h-[164px] grid-cols-4 gap-1.5 overflow-y-auto pr-0.5">
+                {currentRegionGroup.badges.map((opt) => {
                   const isSelected = activeBadgeValue === opt.value;
                   const isSavingThis = savingKey === opt.value;
                   return (
@@ -228,7 +289,7 @@ export function PokemonAvatarPickerModal({
                       aria-pressed={isSelected}
                       disabled={Boolean(savingKey)}
                       onClick={() => void commitBall(opt.value)}
-                      className={`relative flex flex-col items-center justify-center gap-1.5 rounded-lg border px-2 py-2.5 text-center transition-all ${
+                      className={`relative flex flex-col items-center justify-center gap-1 rounded-lg border px-2 py-2 text-center transition-all ${
                         isSelected
                           ? 'border-primary bg-primary/10 text-foreground ring-1 ring-primary/40'
                           : 'border-border/75 bg-background/80 text-muted-foreground hover:border-primary/45 hover:bg-accent/60 hover:text-foreground'
@@ -247,7 +308,7 @@ export function PokemonAvatarPickerModal({
                       ) : (
                         <ProjectAvatar avatar={opt.value} size="sm" boxClassName="h-6 w-6" />
                       )}
-                      <span className="font-pixel-zh text-[11px] leading-none">{opt.label}</span>
+                      <span className="font-pixel-zh w-full truncate text-[11px] leading-none">{opt.label}</span>
                     </button>
                   );
                 })}
@@ -267,21 +328,23 @@ export function PokemonAvatarPickerModal({
                   setQuery(event.target.value);
                   setVisibleCount(PAGE_SIZE);
                 }}
-                placeholder="搜索中文名（如 喷火龙 / 皮卡丘）、英文名或编号 #0006…"
+                placeholder="搜索中文名（如 杰尼龟 / 皮卡丘）、英文名或编号 #0007…"
                 className="h-8 w-full rounded-md border border-border/75 bg-background pl-8 pr-3 text-xs text-foreground placeholder:text-muted-foreground/60 focus:border-primary/60 focus:outline-none"
               />
             </div>
 
-            <button
-              type="button"
-              data-testid="pokemon-picker-random"
-              disabled={Boolean(savingKey)}
-              onClick={handleRandomPick}
-              className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-md border border-border/75 bg-background px-3 text-xs font-medium text-foreground transition-colors hover:border-primary/50 hover:bg-accent disabled:opacity-50"
-            >
-              {savingKey ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Shuffle className="h-3.5 w-3.5 text-primary" />}
-              <span>随机一只</span>
-            </button>
+            {!hideRandom && (
+              <button
+                type="button"
+                data-testid="pokemon-picker-random"
+                disabled={Boolean(savingKey)}
+                onClick={handleRandomPick}
+                className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-md border border-border/75 bg-background px-3 text-xs font-medium text-foreground transition-colors hover:border-primary/50 hover:bg-accent disabled:opacity-50"
+              >
+                {savingKey ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Shuffle className="h-3.5 w-3.5 text-primary" />}
+                <span>随机一只</span>
+              </button>
+            )}
           </div>
 
           {errorMessage && (

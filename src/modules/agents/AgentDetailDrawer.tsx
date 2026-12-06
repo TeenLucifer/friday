@@ -2,41 +2,40 @@ import { useEffect, useMemo, useState } from 'react';
 import {
   Archive,
   BookOpen,
-  Check,
   ChevronDown,
   ChevronRight,
+  ExternalLink,
   FileText,
   FolderKanban,
-  ListTodo,
   Loader2,
   MessageCircle,
   Pencil,
-  Save,
   X,
+  Zap,
 } from 'lucide-react';
 
+import PokemonEvolutionModal from '@/modules/agents/PokemonEvolutionModal';
 import {
+  formatCompactTokens,
   resolveAgentLiveStatus,
   resolveAgentPokemonSpec,
+  resolveAgentProgression,
   type AgentProjectStatus,
   type AgentRecord,
+  type PokemonEvolutionEdge,
   type ProjectMemberRole,
 } from '@/modules/agents/types';
 import {
   asFullAgentProfile,
-  buildNodeApiUrl,
-  fetchAgentFile,
   fetchAgentProfile,
-  saveAgentFile,
   type AgentDocumentFilename,
   type AgentFullProfileRecord,
 } from '@/modules/agents/utils/agentTemplatesApi';
 import {
+  getPokemonChineseName,
   PokemonAvatar,
-  PokemonAvatarPickerModal,
   type ParticipantLiveStatus,
 } from '@/modules/group-chat';
-import { authenticatedFetch, readApiJson } from '@/shared/api';
 import { useBusySessionIdSetOptional } from '@/shared/context/SessionProtectionContext';
 import { isRemoteNodeId, normalizeNodeId } from '@/shared/nodeRouting';
 import { PixelFolderIcon, PixelTerminalIcon } from '@/shared/ui';
@@ -48,6 +47,7 @@ export type AgentDetailDrawerProps = {
   onOpenTerminal: (agent: AgentRecord) => void;
   onOpenDm?: (agent: AgentRecord) => void;
   onOpenWorkspace: (agent: AgentRecord) => void;
+  onOpenFile?: (agent: AgentRecord, filename: AgentDocumentFilename) => void;
   onSelectProject?: (projectId: string, projectNodeId: string) => void;
   onEditAgent?: (agent: AgentRecord) => void;
 };
@@ -148,6 +148,7 @@ function AgentDetailDrawerContent({
   onOpenTerminal,
   onOpenDm,
   onOpenWorkspace,
+  onOpenFile,
   onSelectProject,
   onEditAgent,
 }: AgentDetailDrawerContentProps) {
@@ -157,33 +158,25 @@ function AgentDetailDrawerContent({
   const [loadingProfile, setLoadingProfile] = useState(true);
   const [archivedOpen, setArchivedOpen] = useState(true);
 
-  const [avatarPickerOpen, setAvatarPickerOpen] = useState(false);
-  const [overridePokemonId, setOverridePokemonId] = useState<number | null>(null);
-  const [savingAvatar, setSavingAvatar] = useState(false);
-  const [avatarError, setAvatarError] = useState<string | null>(null);
-
-  const [activeDocTab, setActiveDocTab] = useState<AgentDocumentFilename>('AGENTS.md');
-  const [docContent, setDocContent] = useState('');
-  const [savedDocContent, setSavedDocContent] = useState('');
-  const [docPath, setDocPath] = useState('');
-  const [loadingDoc, setLoadingDoc] = useState(true);
-  const [savingDoc, setSavingDoc] = useState(false);
-  const [docFeedback, setDocFeedback] = useState<{ kind: 'success' | 'error'; message: string } | null>(null);
+  const [evolutionModal, setEvolutionModal] = useState<{
+    evolutions: readonly PokemonEvolutionEdge[];
+    previewOnly: boolean;
+  } | null>(null);
 
   const nodeId = normalizeNodeId(agent.nodeId);
 
-  // Close on Escape key (yield to nested avatar picker modal when open).
+  // Close on Escape key (yield to nested evolution modal when open).
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape' && !avatarPickerOpen) {
+      if (event.key === 'Escape' && !evolutionModal) {
         onClose();
       }
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [avatarPickerOpen, onClose]);
+  }, [evolutionModal, onClose]);
 
-  // Silently refresh full profile (`projects`, `archivedProjects`, `assignedTasks`) whenever drawer opens.
+  // Silently refresh full profile (`projects`, `archivedProjects`) whenever drawer opens.
   useEffect(() => {
     let cancelled = false;
     void fetchAgentProfile(agent.id, nodeId)
@@ -203,114 +196,19 @@ function AgentDetailDrawerContent({
     };
   }, [agent.id, nodeId]);
 
-  // Fetch active document (`AGENTS.md` / `memory.md`) when drawer opens or tab switches.
-  useEffect(() => {
-    let cancelled = false;
-    void fetchAgentFile(agent.id, activeDocTab, nodeId)
-      .then((result) => {
-        if (cancelled) return;
-        setDocContent(result.content);
-        setSavedDocContent(result.content);
-        setDocPath(result.path);
-        setDocFeedback(null);
-      })
-      .catch((err) => {
-        if (cancelled) return;
-        setDocContent('');
-        setSavedDocContent('');
-        setDocPath('');
-        setDocFeedback({
-          kind: 'error',
-          message: err instanceof Error ? err.message : `读取 ${activeDocTab} 失败`,
-        });
-      })
-      .finally(() => {
-        if (!cancelled) setLoadingDoc(false);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [activeDocTab, agent.id, nodeId]);
-
-  const handleSelectDocTab = (filename: AgentDocumentFilename) => {
-    if (filename === activeDocTab) return;
-    setActiveDocTab(filename);
-    setLoadingDoc(true);
-    setDocFeedback(null);
-  };
-
-  const handleSaveDocument = async () => {
-    if (savingDoc || loadingDoc) return;
-    setSavingDoc(true);
-    setDocFeedback(null);
-    try {
-      const result = await saveAgentFile(agent.id, activeDocTab, docContent, nodeId);
-      setSavedDocContent(docContent);
-      if (result.path) setDocPath(result.path);
-      setDocFeedback({ kind: 'success', message: `已保存 ${activeDocTab}` });
-    } catch (err) {
-      setDocFeedback({
-        kind: 'error',
-        message: err instanceof Error ? err.message : `保存 ${activeDocTab} 失败`,
-      });
-    } finally {
-      setSavingDoc(false);
-    }
-  };
-
-  const handleSelectPokemonAvatar = async (pokemonId: number) => {
-    if (savingAvatar) return;
-    setSavingAvatar(true);
-    setAvatarError(null);
-    try {
-      const response = await authenticatedFetch(
-        buildNodeApiUrl(`/api/agents/${encodeURIComponent(agent.id)}`, nodeId),
-        {
-          method: 'PATCH',
-          body: JSON.stringify({ avatarPokemonId: pokemonId }),
-        },
-      );
-      const data = await readApiJson<{ agent?: AgentFullProfileRecord }>(response);
-      setOverridePokemonId(pokemonId);
-      if (data?.agent) {
-        setFetchedProfile((prev) => ({
-          ...(prev ?? asFullAgentProfile(agent)),
-          ...data.agent,
-          avatarPokemonId: pokemonId,
-        }));
-      }
-      setAvatarPickerOpen(false);
-      if (typeof window !== 'undefined') {
-        window.dispatchEvent(
-          new CustomEvent('friday:agents-changed', {
-            detail: { agentId: agent.id, nodeId },
-          }),
-        );
-      }
-    } catch (err) {
-      setAvatarError(err instanceof Error ? err.message : '更换头像失败，请重试');
-    } finally {
-      setSavingAvatar(false);
-    }
-  };
-
   // Merge passed-in agent fields with fetched full profile (preserving immediate rendering while refreshing).
   const displayAgent = useMemo<AgentFullProfileRecord>(() => {
     const base = asFullAgentProfile(agent);
-    const merged: AgentFullProfileRecord = fetchedProfile
-      ? {
-          ...base,
-          ...fetchedProfile,
-          projects: fetchedProfile.projects ?? base.projects,
-          archivedProjects: fetchedProfile.archivedProjects ?? base.archivedProjects,
-          assignedTasks: fetchedProfile.assignedTasks ?? base.assignedTasks,
-        }
-      : base;
-    if (overridePokemonId !== null) {
-      return { ...merged, avatarPokemonId: overridePokemonId };
-    }
-    return merged;
-  }, [agent, fetchedProfile, overridePokemonId]);
+    if (!fetchedProfile) return base;
+    return {
+      ...base,
+      ...fetchedProfile,
+      projects: fetchedProfile.projects ?? base.projects,
+      archivedProjects: fetchedProfile.archivedProjects ?? base.archivedProjects,
+    };
+  }, [agent, fetchedProfile]);
+
+  const progression = useMemo(() => resolveAgentProgression(displayAgent), [displayAgent]);
 
   const activeProjects = useMemo(
     () => (displayAgent.projects ?? []).filter((proj) => proj.projectStatus !== 'archived'),
@@ -340,13 +238,12 @@ function AgentDetailDrawerContent({
     return merged;
   }, [displayAgent.archivedProjects, displayAgent.projects]);
 
-  const assignedTasks = displayAgent.assignedTasks ?? [];
-
   const pokemonSpec = resolveAgentPokemonSpec(displayAgent);
+  const currentPokemonId = displayAgent.avatarPokemonId ?? pokemonSpec.id;
+  const partnerName = getPokemonChineseName(currentPokemonId) || pokemonSpec.name;
   const liveStatus = resolveAgentLiveStatus(displayAgent, busySessionIds);
   const liveStatusMeta = getLiveStatusMeta(liveStatus);
   const platformTag = getPlatformTag(displayAgent);
-  const isDocDirty = docContent !== savedDocContent;
 
   return (
     <div
@@ -364,21 +261,14 @@ function AgentDetailDrawerContent({
         data-testid="agent-detail-drawer"
         className="flex h-full w-[460px] max-w-[92vw] flex-col rounded-none border-l border-border bg-card text-card-foreground shadow-2xl"
       >
-        {/* Drawer Header: Avatar + Identity + Platform/Provider + Quick Actions */}
+        {/* Drawer Header: Read-only Lifetime-Bound Partner Avatar + Identity + Platform/Provider + Quick Actions */}
         <div className="shrink-0 border-b border-border bg-background/40 px-4 py-3.5">
           <div className="flex items-start justify-between gap-2">
             <div className="flex min-w-0 items-center gap-3">
-              <button
-                type="button"
-                data-testid="agent-detail-change-avatar"
-                aria-label="更换宝可梦头像"
-                title="点击更换宝可梦头像"
-                disabled={savingAvatar}
-                onClick={() => {
-                  setAvatarError(null);
-                  setAvatarPickerOpen(true);
-                }}
-                className="group/avatar relative shrink-0 cursor-pointer rounded-md transition-transform hover:scale-105 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/60 disabled:cursor-wait disabled:opacity-70"
+              <div
+                data-testid="agent-detail-avatar"
+                title={partnerName}
+                className="relative shrink-0 rounded-md"
               >
                 <PokemonAvatar
                   taskId={displayAgent.id}
@@ -390,17 +280,7 @@ function AgentDetailDrawerContent({
                   boxClassName="h-10 w-10"
                   status={liveStatus}
                 />
-                <span
-                  aria-hidden="true"
-                  className="pointer-events-none absolute -bottom-1 -right-1 flex h-4 w-4 items-center justify-center rounded-full border border-border bg-card text-muted-foreground opacity-0 shadow-sm transition-opacity group-hover/avatar:opacity-100 group-focus-visible/avatar:opacity-100"
-                >
-                  {savingAvatar ? (
-                    <Loader2 className="h-2.5 w-2.5 animate-spin" />
-                  ) : (
-                    <Pencil className="h-2.5 w-2.5" />
-                  )}
-                </span>
-              </button>
+              </div>
               <div className="min-w-0 space-y-1">
                 <div className="flex flex-wrap items-center gap-1.5">
                   <h2 className="truncate text-base font-semibold text-foreground">
@@ -490,15 +370,91 @@ function AgentDetailDrawerContent({
               </button>
             )}
           </div>
-          {avatarError && (
-            <p role="alert" data-testid="agent-detail-avatar-error" className="mt-2 text-[11px] text-destructive">
-              {avatarError}
-            </p>
-          )}
         </div>
 
         {/* Scrollable Body */}
         <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-4 py-3.5 text-xs">
+          {/* Section 0: Compact Partner Level & EXP */}
+          <section
+            data-testid="agent-drawer-progression"
+            className="space-y-2.5 rounded-md border border-border/80 bg-background/55 p-3"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span
+                data-testid="agent-drawer-partner-name"
+                className="truncate text-xs font-semibold text-foreground"
+              >
+                {partnerName}
+              </span>
+              <span
+                data-testid="agent-drawer-level"
+                data-max-level={progression.isMaxLevel ? 'true' : 'false'}
+                className={`font-pixel shrink-0 rounded-[2px] border px-1.5 py-0.5 text-[9px] leading-none tabular-nums ${
+                  progression.isMaxLevel
+                    ? 'border-amber-400/75 bg-amber-400/20 text-amber-600 shadow-[0_0_8px_rgba(245,158,11,0.35)] dark:text-amber-300'
+                    : 'border-sky-500/40 bg-sky-500/10 text-sky-700 dark:text-sky-300'
+                }`}
+              >
+                Lv.{progression.level}
+                {progression.isMaxLevel ? ' MAX' : ''}
+              </span>
+            </div>
+
+            {/* EXP Progress Bar & Numeric Readout */}
+            <div className="space-y-1">
+              <div
+                role="progressbar"
+                aria-label="伙伴经验进度"
+                aria-valuemin={0}
+                aria-valuemax={100}
+                aria-valuenow={progression.levelProgressPct}
+                data-testid="agent-drawer-exp-bar"
+                className="h-2 w-full overflow-hidden rounded-full bg-muted/85"
+              >
+                <div
+                  className={`h-full transition-all duration-300 ${
+                    progression.isMaxLevel
+                      ? 'bg-gradient-to-r from-amber-400 via-yellow-300 to-amber-500'
+                      : 'bg-gradient-to-r from-sky-500 to-blue-500'
+                  }`}
+                  style={{ width: `${progression.levelProgressPct}%` }}
+                />
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-1 text-[10px] tabular-nums text-muted-foreground">
+                <span data-testid="agent-drawer-exp-summary">
+                  {progression.isMaxLevel
+                    ? `MAX · ${progression.exp.toLocaleString('en-US')} EXP`
+                    : `${progression.exp.toLocaleString('en-US')} / ${progression.nextLevelExp.toLocaleString('en-US')} EXP`}
+                </span>
+                <span data-testid="agent-drawer-exp-tokens">
+                  累计非缓存 Token：{formatCompactTokens(progression.expTokens)}
+                </span>
+              </div>
+            </div>
+
+            {/* Live Evolve Action (only shown when partner has actually reached evolution threshold) */}
+            {progression.availableEvolutions.length > 0 && (
+              <div className="flex justify-end pt-0.5">
+                <button
+                  type="button"
+                  data-testid="agent-drawer-evolve-btn"
+                  onClick={() =>
+                    setEvolutionModal({
+                      evolutions: progression.availableEvolutions,
+                      previewOnly: false,
+                    })
+                  }
+                  className="friday-pixel-btn animate-pulse inline-flex h-7 items-center gap-1 bg-amber-400 px-2.5 text-[11px] font-bold text-slate-950 shadow-[0_0_10px_rgba(245,158,11,0.45)] transition-colors hover:bg-amber-300"
+                >
+                  <Zap className="h-3 w-3" />
+                  <span>立即进化</span>
+                </button>
+              </div>
+            )}
+          </section>
+
+          <div aria-hidden="true" className="friday-pixel-divider" />
+
           {/* Section 1: Active Projects */}
           <section data-testid="agent-drawer-active-projects" className="space-y-2">
             <div className="flex items-center justify-between gap-2">
@@ -630,169 +586,57 @@ function AgentDetailDrawerContent({
 
           <div aria-hidden="true" className="friday-pixel-divider" />
 
-          {/* Section 3: Assigned Tasks */}
-          <section data-testid="agent-drawer-assigned-tasks" className="space-y-2">
+          {/* Section 3: Personal Document Quick Links (opens in workspace editor tab) */}
+          <section data-testid="agent-drawer-docs-section" className="space-y-2">
             <div className="flex items-center gap-1.5">
-              <ListTodo className="h-3.5 w-3.5 text-primary/80" />
+              <BookOpen className="h-3.5 w-3.5 text-primary/80" />
               <h3 className="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
-                名下负责的任务
+                个人文档
               </h3>
-              <span className="font-pixel rounded-sm bg-muted px-1.5 py-0.5 text-[9px] tabular-nums text-muted-foreground">
-                {assignedTasks.length}
-              </span>
             </div>
 
-            {assignedTasks.length === 0 ? (
-              <div className="rounded border border-dashed border-border/70 px-3 py-2.5 text-center text-[11px] text-muted-foreground/80">
-                暂无指派的任务或子任务
-              </div>
-            ) : (
-              <div className="space-y-1.5">
-                {assignedTasks.map((item, idx) => {
-                  const id = item.id || `task-${idx}`;
-                  const statusMeta =
-                    STATUS_BADGE_META[item.status as AgentProjectStatus] ?? STATUS_BADGE_META.todo;
-                  const targetProjectId = item.parentId || id;
-                  const targetNodeId = normalizeNodeId(item.nodeId ?? displayAgent.nodeId);
-                  return (
-                    <button
-                      key={id}
-                      type="button"
-                      data-testid={`agent-drawer-assigned-task-${id}`}
-                      onClick={() => onSelectProject?.(targetProjectId, targetNodeId)}
-                      className="flex w-full items-start justify-between gap-2 rounded border border-border/70 bg-background/60 px-2.5 py-2 text-left transition-colors hover:border-primary/50 hover:bg-accent/50"
-                    >
-                      <div className="min-w-0 flex-1 space-y-0.5">
-                        <div className="truncate font-medium text-foreground">{item.title}</div>
-                        {(item.parentTitle || item.parentId) && (
-                          <div className="truncate text-[10px] text-muted-foreground">
-                            所属项目：{item.parentTitle || item.parentId}
-                          </div>
-                        )}
-                      </div>
-                      <span
-                        className={`mt-0.5 shrink-0 rounded border px-1.5 py-0.5 text-[10px] leading-none ${statusMeta.className}`}
-                      >
-                        {statusMeta.label}
-                      </span>
-                    </button>
-                  );
-                })}
-              </div>
-            )}
-          </section>
-
-          <div aria-hidden="true" className="friday-pixel-divider" />
-
-          {/* Section 4: Inline Markdown Editor for AGENTS.md / memory.md */}
-          <section data-testid="agent-drawer-docs-section" className="space-y-2.5">
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-1.5">
-                <BookOpen className="h-3.5 w-3.5 text-primary/80" />
-                <h3 className="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
-                  个人文档
-                </h3>
-              </div>
-
-              <div role="tablist" aria-label="个人文档切换" className="inline-flex rounded border border-border bg-background/80 p-0.5">
-                {DOC_TABS.map((tab) => {
-                  const isActive = activeDocTab === tab.filename;
-                  return (
-                    <button
-                      key={tab.filename}
-                      type="button"
-                      role="tab"
-                      aria-selected={isActive}
-                      data-testid={`agent-drawer-doc-tab-${tab.filename}`}
-                      onClick={() => handleSelectDocTab(tab.filename)}
-                      className={`inline-flex items-center gap-1 rounded px-2 py-0.5 font-mono text-[11px] transition-colors ${
-                        isActive
-                          ? 'bg-primary text-primary-foreground'
-                          : 'text-muted-foreground hover:text-foreground'
-                      }`}
-                    >
-                      <FileText className="h-3 w-3" />
-                      {tab.label}
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-
-            {docPath && (
-              <div className="truncate font-mono text-[10px] text-muted-foreground/75" title={docPath}>
-                {docPath}
-              </div>
-            )}
-
-            {loadingDoc ? (
-              <div className="flex h-40 items-center justify-center gap-1.5 rounded border border-border/70 bg-background/50 text-xs text-muted-foreground">
-                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                <span>正在加载 {activeDocTab}…</span>
-              </div>
-            ) : (
-              <textarea
-                aria-label={`编辑 ${activeDocTab}`}
-                data-testid="agent-drawer-doc-textarea"
-                rows={10}
-                value={docContent}
-                onChange={(event) => {
-                  setDocContent(event.target.value);
-                  if (docFeedback?.kind === 'success') setDocFeedback(null);
-                }}
-                placeholder={`在此编写 ${activeDocTab} 内容…`}
-                className="w-full resize-y rounded border border-input bg-background px-2.5 py-2 font-mono text-[11px] leading-relaxed text-foreground placeholder:text-muted-foreground/60 focus:border-primary focus:outline-none"
-              />
-            )}
-
-            <div className="flex items-center justify-between gap-2">
-              <div className="min-w-0 flex-1 text-[11px]">
-                {docFeedback && (
-                  <span
-                    role={docFeedback.kind === 'error' ? 'alert' : 'status'}
-                    data-testid="agent-drawer-doc-feedback"
-                    className={`inline-flex items-center gap-1 ${
-                      docFeedback.kind === 'error'
-                        ? 'text-destructive'
-                        : 'text-emerald-600 dark:text-emerald-400'
-                    }`}
-                  >
-                    {docFeedback.kind === 'success' && <Check className="h-3 w-3" />}
-                    {docFeedback.message}
+            <div className="grid grid-cols-2 gap-2">
+              {DOC_TABS.map((tab) => (
+                <button
+                  key={tab.filename}
+                  type="button"
+                  data-testid={`agent-drawer-doc-open-${tab.filename}`}
+                  onClick={() => onOpenFile?.(displayAgent, tab.filename)}
+                  className="flex items-center justify-between gap-2 rounded border border-border/70 bg-background/60 px-2.5 py-2 text-left font-mono text-[11px] text-foreground transition-colors hover:border-primary/55 hover:bg-accent/50"
+                >
+                  <span className="flex min-w-0 items-center gap-1.5">
+                    <FileText className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+                    <span className="truncate">{tab.label}</span>
                   </span>
-                )}
-                {!docFeedback && isDocDirty && (
-                  <span className="text-amber-600 dark:text-amber-400">有未保存的修改</span>
-                )}
-              </div>
-
-              <button
-                type="button"
-                data-testid="agent-drawer-doc-save"
-                disabled={savingDoc || loadingDoc}
-                onClick={() => void handleSaveDocument()}
-                className="friday-pixel-btn inline-flex h-7 items-center gap-1.5 bg-primary px-3 text-[11px] font-medium text-primary-foreground transition-opacity hover:opacity-90 disabled:opacity-50"
-              >
-                {savingDoc ? (
-                  <Loader2 className="h-3 w-3 animate-spin" />
-                ) : (
-                  <Save className="h-3 w-3" />
-                )}
-                <span>{savingDoc ? '保存中…' : '保存'}</span>
-              </button>
+                  <ExternalLink className="h-3 w-3 shrink-0 text-muted-foreground/70" />
+                </button>
+              ))}
             </div>
           </section>
         </div>
       </aside>
 
-      <PokemonAvatarPickerModal
-        open={avatarPickerOpen}
-        title={`更换「${displayAgent.name}」的头像`}
-        mode="pokemon-only"
-        currentPokemonId={displayAgent.avatarPokemonId}
-        onSelectPokemon={handleSelectPokemonAvatar}
-        onClose={() => setAvatarPickerOpen(false)}
-      />
+      {evolutionModal && (
+        <PokemonEvolutionModal
+          open
+          agent={displayAgent}
+          evolutions={evolutionModal.evolutions}
+          previewOnly={evolutionModal.previewOnly}
+          onEvolved={({ toPokemonId }) => {
+            setFetchedProfile((prev) => ({
+              ...(prev ?? asFullAgentProfile(displayAgent)),
+              avatarPokemonId: toPokemonId,
+              availableEvolutions: undefined,
+            }));
+            void fetchAgentProfile(displayAgent.id, nodeId)
+              .then((fresh) => {
+                if (fresh) setFetchedProfile(fresh);
+              })
+              .catch(() => {});
+          }}
+          onClose={() => setEvolutionModal(null)}
+        />
+      )}
     </div>
   );
 }

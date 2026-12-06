@@ -1910,13 +1910,16 @@ export type GroupChannelParticipant = {
 };
 
 /**
- * Persisted chat channel record (`group` or `dm:<sortedKeyA>__<sortedKeyB>`).
+ * Persisted chat channel record (`group`, `project:<uuid>`, legacy `project:<nodeId>:<taskId>`,
+ * or `dm:<sortedKeyA>__<sortedKeyB>`).
  */
 export type GroupChannelRecord = {
   id: string;
   kind: GroupChannelKind;
   title: string;
   avatar?: string | null;
+  projectNodeId?: string | null;
+  projectId?: string | null;
   participants: GroupChannelParticipant[];
   createdAt: string;
   updatedAt: string;
@@ -1941,6 +1944,8 @@ export type UpsertGroupChannelDbInput = {
   kind: GroupChannelKind;
   title: string;
   avatar?: string | null;
+  projectNodeId?: string | null;
+  projectId?: string | null;
   participants?: GroupChannelParticipant[];
   createdAt?: string;
   updatedAt?: string;
@@ -2222,6 +2227,16 @@ export type AgentTemplatesPayload = {
   roleTemplates: AgentTemplateRecord[];
 };
 
+/** Canonical evolution trigger category normalized from official Pokémon evolution chains. */
+export type PokemonEvolutionTrigger = 'level-up' | 'item' | 'happiness' | 'trade' | 'other';
+
+/** Single directed evolution step from one National Pokédex species ID (1..1025) to another. */
+export type PokemonEvolutionEdge = {
+  to: number;
+  minLevel: number;
+  trigger: PokemonEvolutionTrigger;
+};
+
 /** Persistent workbench Agent row stored in `workbench_agents`. */
 export type WorkbenchAgentDbRecord = {
   id: string;
@@ -2231,6 +2246,9 @@ export type WorkbenchAgentDbRecord = {
   provider: string;
   sessionId: string | null;
   avatarPokemonId: number | null;
+  expTokens?: number;
+  sessionTokenSnapshots?: Record<string, number>;
+  everstone?: boolean;
   workspaceDir: string;
   launchCwd: string;
   status: AgentStatus;
@@ -2247,6 +2265,13 @@ export type AgentRecord = WorkbenchAgentDbRecord & {
   alive?: boolean;
   busy?: boolean;
   ptyState?: GroupMemberPtyState;
+  exp?: number;
+  level?: number;
+  currentLevelExp?: number;
+  nextLevelExp?: number;
+  levelProgressPct?: number;
+  isMaxLevel?: boolean;
+  availableEvolutions?: PokemonEvolutionEdge[];
 };
 
 /** Project <-> Agent bidirectional membership record stored in `workbench_project_members`. */

@@ -9,7 +9,7 @@ import {
 import {
   isProjectGroupChannelId,
   MAIN_GROUP_CHANNEL_ID,
-  parseProjectChannelId,
+  resolveProjectChannelRef,
   type GroupChatService,
   type RemoteNodeMembersQueryOutcome,
 } from '@/modules/group-chat/group-chat.service.js';
@@ -276,11 +276,23 @@ function parseSyncChannelPayload(raw: unknown): GroupChannelRecord | null {
     : record.avatar === null
       ? null
       : undefined;
+  const projectNodeId = typeof record.projectNodeId === 'string' && record.projectNodeId.trim()
+    ? record.projectNodeId.trim()
+    : record.projectNodeId === null
+      ? null
+      : undefined;
+  const projectId = typeof record.projectId === 'string' && record.projectId.trim()
+    ? record.projectId.trim()
+    : record.projectId === null
+      ? null
+      : undefined;
   return {
     id,
     kind: kind as GroupChannelKind,
     title: typeof record.title === 'string' && record.title.trim() ? record.title.trim() : id,
     ...(avatar !== undefined ? { avatar } : {}),
+    ...(projectNodeId !== undefined ? { projectNodeId } : {}),
+    ...(projectId !== undefined ? { projectId } : {}),
     participants,
     createdAt: typeof record.createdAt === 'string' && record.createdAt.trim() ? record.createdAt.trim() : nowIso,
     updatedAt: typeof record.updatedAt === 'string' && record.updatedAt.trim() ? record.updatedAt.trim() : nowIso,
@@ -996,8 +1008,8 @@ export function createGroupChatSyncManager(dependencies: GroupChatSyncManagerDep
       // ONLY local-origin active project group channels are pushed upstream to connected Hubs.
       if (meta.origin !== 'local') return;
       if (!isProjectGroupChannelId(channel.id)) return;
-      const parsed = parseProjectChannelId(channel.id);
-      if (!parsed || parsed.nodeId !== LOCAL_NODE_ID) return;
+      const projectRef = resolveProjectChannelRef(channel);
+      if (!projectRef || projectRef.projectNodeId !== LOCAL_NODE_ID) return;
       if (inboundHubPeers.size === 0) return;
 
       void groupChatService
@@ -1047,8 +1059,8 @@ export function createGroupChatSyncManager(dependencies: GroupChatSyncManagerDep
       // strictly excluding the originating node and never echoing downstream messages.
       if (meta.origin === 'local' || meta.origin === 'upstream') {
         const isProjectGroupMsg = isProjectGroupChannelId(syncChannel?.id ?? message.channelId);
-        const parsedProject = isProjectGroupMsg
-          ? parseProjectChannelId(syncChannel?.id ?? message.channelId)
+        const projectRef = isProjectGroupMsg
+          ? resolveProjectChannelRef(syncChannel ?? { id: message.channelId })
           : null;
         for (const [nodeId, entry] of outboundNodes.entries()) {
           if (meta.origin === 'upstream' && meta.sourceNodeId === nodeId) {
@@ -1058,7 +1070,7 @@ export function createGroupChatSyncManager(dependencies: GroupChatSyncManagerDep
             const matchedRemoteParticipants = syncChannel
               ? syncChannel.participants.filter((participant) => participant.nodeId === nodeId)
               : [];
-            const isProjectOwnedByNode = parsedProject?.nodeId === nodeId;
+            const isProjectOwnedByNode = projectRef?.projectNodeId === nodeId;
             const isTargetNode = matchedRemoteParticipants.length > 0 || isProjectOwnedByNode;
             // Scope project group downstream delivery strictly to nodes owning or participating in the project.
             if (isProjectGroupMsg && !isTargetNode) {

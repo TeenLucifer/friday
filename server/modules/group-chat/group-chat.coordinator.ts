@@ -22,7 +22,7 @@ import {
   OWNER_TASK_ID,
   parseGroupMemberIdTarget,
   parseParticipantKey,
-  parseProjectChannelId,
+  resolveProjectChannelRef,
   stripMarkdownCodeForMentions,
   USER_PARTICIPANT_KEY,
   type GroupChatService,
@@ -1271,10 +1271,10 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
               clearChannelPending(wakeKey, ch);
               continue;
             }
-            const parsedProject = parseProjectChannelId(ch);
-            if (parsedProject && parsedProject.nodeId === LOCAL_NODE_ID && typeof tasksService.listTaskMembers === 'function') {
+            const projectRef = resolveProjectChannelRef(latestProjectChannel);
+            if (projectRef && projectRef.projectNodeId === LOCAL_NODE_ID && typeof tasksService.listTaskMembers === 'function') {
               try {
-                const activeMembers = await tasksService.listTaskMembers(parsedProject.taskId, { includeUnbound: false });
+                const activeMembers = await tasksService.listTaskMembers(projectRef.projectId, { includeUnbound: false });
                 const stillActiveMember = activeMembers.some((member) => {
                   if (cleanAgentId) {
                     return member.agentId === cleanAgentId;
@@ -1400,14 +1400,17 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
         return { status: 'skipped_no_target', pendingCount: unread.length };
       }
 
+      const latestProjectChannelRecord = isProjectGroupChannel
+        ? groupChatService.repository.getChannelById(selectedChannelId)
+        : null;
       const projectChannelTitle = isProjectGroupChannel
-        ? (groupChatService.repository.getChannelById(selectedChannelId)?.title || selectedChannelId)
+        ? (latestProjectChannelRecord?.title || selectedChannelId)
         : '';
       let projectContextTask: WorkbenchTaskRecord | null = null;
       if (isProjectGroupChannel) {
-        const parsedProjectChannel = parseProjectChannelId(selectedChannelId);
-        if (parsedProjectChannel && parsedProjectChannel.taskId !== taskId) {
-          projectContextTask = await tasksService.readTask(parsedProjectChannel.taskId).catch(() => null);
+        const projectRef = resolveProjectChannelRef(latestProjectChannelRecord ?? { id: selectedChannelId });
+        if (projectRef && projectRef.projectId !== taskId && projectRef.projectNodeId === LOCAL_NODE_ID) {
+          projectContextTask = await tasksService.readTask(projectRef.projectId).catch(() => null);
         }
         if (!projectContextTask) {
           projectContextTask = task;
@@ -1756,7 +1759,14 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
   ): Promise<ProjectOnboardingWakeupResult> => {
     const cleanProjectId = input.projectId?.trim() || '';
     const cleanAgentId = input.agentId?.trim() || '';
-    const cleanChannelId = input.projectChannelId?.trim() || (cleanProjectId ? `project:${LOCAL_NODE_ID}:${cleanProjectId}` : '');
+    const rawChannelId = input.projectChannelId?.trim() || '';
+    const existingProjectChannel =
+      (rawChannelId ? groupChatService.repository.getChannelById(rawChannelId) : null)
+      ?? (cleanProjectId ? groupChatService.repository.findProjectChannel(LOCAL_NODE_ID, cleanProjectId) : null);
+    const cleanChannelId =
+      existingProjectChannel?.id
+      || rawChannelId
+      || (cleanProjectId ? `project:${LOCAL_NODE_ID}:${cleanProjectId}` : '');
     if (!cleanProjectId || !cleanAgentId) {
       return { status: 'skipped', reason: 'invalid_input' };
     }
