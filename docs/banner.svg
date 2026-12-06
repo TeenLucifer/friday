@@ -1,0 +1,47 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 300" width="1200" height="300" role="img" aria-label="FRIDAY — Distributed AI Agent Team OS">
+  <defs>
+    <pattern id="dot-grid" width="24" height="24" patternUnits="userSpaceOnUse">
+      <rect x="0" y="0" width="1.5" height="1.5" fill="#30363d" opacity="0.55"/>
+    </pattern>
+    <clipPath id="card-clip">
+      <rect x="0.5" y="0.5" width="1199" height="299" rx="14"/>
+    </clipPath>
+  </defs>
+
+  <!-- Dark matte canvas + subtle dot-grid texture -->
+  <rect x="0.5" y="0.5" width="1199" height="299" rx="14" fill="#0d1117"/>
+  <rect x="0.5" y="0.5" width="1199" height="299" rx="14" fill="url(#dot-grid)" clip-path="url(#card-clip)"/>
+  <rect x="0.5" y="0.5" width="1199" height="299" rx="14" fill="none" stroke="#21262d" stroke-width="1"/>
+
+  <!-- Centered lockup: 16x16 pixel Poké Ball (7x = 112x112) + FRIDAY wordmark -->
+  <g transform="translate(362, 94) scale(7)" shape-rendering="crispEdges">
+    <path d="M5 1h6v1H5zM3 2h10v1H3zM2 3h12v2H2zM1 5h14v2H1z" fill="#dc2626"/>
+    <path d="M6 1h3v1H6zM7 2h2v1H7z" fill="#ef4444"/>
+    <path d="M4 2h2v1H4zM3 3h2v1H3zM3 4h1v1H3z" fill="#fca5a5"/>
+    <path d="M1 9h14v2H1zM2 11h12v2H2zM3 13h10v1H3zM5 14h6v1H5z" fill="#f8fafc"/>
+    <path d="M13 11h1v1h-1zM12 12h2v1h-2zM9 13h4v1H9zM5 14h6v1H5z" fill="#cbd5e1"/>
+    <path d="M1 7h14v2H1zM6 6h4v4H6z" fill="#181826"/>
+    <rect x="7" y="7" width="2" height="2" fill="#ffffff"/>
+    <path d="M5 0h6v1H5zM3 1h2v1H3zM11 1h2v1h-2zM2 2h1v1H2zM13 2h1v1h-1zM1 3h1v2H1zM14 3h1v2h-1zM0 5h1v6H0zM15 5h1v6h-1zM1 11h1v2H1zM14 11h1v2h-1zM2 13h1v1H2zM13 13h1v1h-1zM3 14h2v1H3zM11 14h2v1h-2zM5 15h6v1H5z" fill="#1e1b2e"/>
+  </g>
+
+  <text
+    x="508"
+    y="156"
+    fill="#f0f6fc"
+    font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace"
+    font-size="68"
+    font-weight="800"
+    letter-spacing="10"
+  >FRIDAY</text>
+
+  <text
+    x="512"
+    y="196"
+    fill="#8b949e"
+    font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace"
+    font-size="18"
+    font-weight="500"
+    letter-spacing="1.4"
+  >Distributed AI Agent Team OS</text>
+</svg>
