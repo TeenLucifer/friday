@@ -9,6 +9,7 @@ import { isProjectGroupChannel } from '@/modules/group-chat/channelDisplay';
 import { PokemonAvatar, readAvatarPokemonId } from '@/modules/group-chat/GroupChatAvatar';
 import { getPokemonAvatarForTask } from '@/modules/group-chat/pokemonAvatars';
 import { getTaskStatusLabel } from '@/modules/group-chat/taskMemberAggregation';
+import { matchesAnyFuzzyField } from '@/shared/fuzzySearch';
 import { LOCAL_NODE_ID, normalizeNodeId } from '@/shared/nodeRouting';
 import type {
   GroupChannelSummary,
@@ -458,27 +459,27 @@ export function buildMentionCandidates(options: {
   return [...pinnedFriday, ...allOthers];
 }
 
-/** Fuzzy substring matcher across `任务名-会话名`, taskTitle, sessionLabel, taskId, nodeName, and Pokémon name. */
+/** Fuzzy + pinyin matcher across `任务名-会话名`, taskTitle, sessionLabel, taskId, nodeName, and Pokémon name. */
 export function filterMentionCandidates(
   candidates: MentionCandidate[],
   rawQuery: string,
 ): MentionCandidate[] {
-  const query = rawQuery.trim().toLowerCase();
+  const query = rawQuery.trim();
   if (!query) return candidates;
-  return candidates.filter((candidate) => {
-    const haystack = [
-      candidate.displayName,
-      candidate.taskTitle,
-      candidate.sessionLabel ?? '',
-      candidate.taskId,
-      candidate.mentionHandle,
-      candidate.nodeName,
-      candidate.pokemonName,
-    ]
-      .join(' ')
-      .toLowerCase();
-    return haystack.includes(query);
-  });
+  return candidates.filter((candidate) =>
+    matchesAnyFuzzyField(
+      [
+        candidate.displayName,
+        candidate.taskTitle,
+        candidate.sessionLabel,
+        candidate.taskId,
+        candidate.mentionHandle,
+        candidate.nodeName,
+        candidate.pokemonName,
+      ],
+      query,
+    ),
+  );
 }
 
 type GroupChatMentionMenuProps = {

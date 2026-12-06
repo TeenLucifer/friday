@@ -8,6 +8,7 @@ import {
   POKEMON_CHINESE_NAMES,
   POKEMON_ENGLISH_NAMES,
 } from '@/modules/group-chat';
+import { scoreAnyFuzzyField } from '@/shared/fuzzySearch';
 import { LOCAL_NODE_ID } from '@/shared/nodeRouting';
 import { POKEMON_EVOLUTIONS, type PokemonEvolutionEdge } from '@/shared/pokemonEvolution';
 import { PixelCloseIcon, PixelPokedexIcon, PixelSearchIcon } from '@/shared/ui';
@@ -198,17 +199,27 @@ export default function PokedexModal({ open, onClose }: PokedexModalProps) {
       filterMode === 'collected'
         ? ALL_POKEDEX_ENTRIES.filter((entry) => collectedIds.has(entry.id))
         : ALL_POKEDEX_ENTRIES;
-    const normalized = query.trim().toLowerCase();
-    if (!normalized) return baseList;
-    const strippedHash = normalized.startsWith('#') ? normalized.slice(1) : normalized;
+    const trimmed = query.trim();
+    if (!trimmed) return baseList;
+    const strippedHash = trimmed.startsWith('#') ? trimmed.slice(1) : trimmed;
     const numericId = /^\d+$/.test(strippedHash) ? Number.parseInt(strippedHash, 10) : null;
-    return baseList.filter((entry) => {
-      if (numericId !== null && entry.id === numericId) return true;
-      return (
-        entry.searchLower.includes(normalized)
-        || (strippedHash !== normalized && entry.searchLower.includes(strippedHash))
+
+    const scored: Array<{ entry: PokedexEntry; score: number }> = [];
+    for (const entry of baseList) {
+      if (numericId !== null && entry.id === numericId) {
+        scored.push({ entry, score: 1100 });
+        continue;
+      }
+      const score = scoreAnyFuzzyField(
+        [entry.zhName, entry.enName, entry.dexLabel, entry.paddedId, String(entry.id)],
+        trimmed,
       );
-    });
+      if (score > 0) {
+        scored.push({ entry, score });
+      }
+    }
+    scored.sort((a, b) => b.score - a.score || a.entry.id - b.entry.id);
+    return scored.map((item) => item.entry);
   }, [collectedIds, filterMode, query]);
 
   if (!open) return null;

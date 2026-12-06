@@ -1,5 +1,6 @@
 import type { TFunction } from 'i18next';
 
+import { matchesAnyFuzzyField } from '@/shared/fuzzySearch';
 import type { FileTreeNode } from '@/shared/types';
 
 const IMAGE_FILE_EXTENSIONS = new Set([
@@ -14,10 +15,12 @@ const IMAGE_FILE_EXTENSIONS = new Set([
 ]);
 
 export function filterFileTree(items: FileTreeNode[], query: string): FileTreeNode[] {
+  const trimmed = query.trim();
+  if (!trimmed) return items;
   return items.reduce<FileTreeNode[]>((filteredItems, item) => {
-    const matchesName = item.name.toLowerCase().includes(query);
+    const matchesName = matchesAnyFuzzyField([item.name, item.path], trimmed);
     const filteredChildren =
-      item.type === 'directory' && item.children ? filterFileTree(item.children, query) : [];
+      item.type === 'directory' && item.children ? filterFileTree(item.children, trimmed) : [];
 
     if (matchesName || filteredChildren.length > 0) {
       filteredItems.push({

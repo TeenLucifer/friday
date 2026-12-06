@@ -1,5 +1,6 @@
 import type { TFunction } from 'i18next';
 
+import { matchesAnyFuzzyField } from '@/shared/fuzzySearch';
 import { getSessionActivityTime } from '@/shared/utils';
 
 import type {
@@ -150,18 +151,17 @@ export const sortProjects = (
 };
 
 export const filterProjects = (projects: Project[], searchFilter: string): Project[] => {
-  const normalizedSearch = searchFilter.trim().toLowerCase();
+  const normalizedSearch = searchFilter.trim();
   if (!normalizedSearch) {
     return projects;
   }
 
-  return projects.filter((project) => {
-    const displayName = (project.displayName || project.projectId).toLowerCase();
-    // `project.path`/`fullPath` is the most useful search target now that the
-    // folder-derived name is gone; fall back to displayName above.
-    const searchPath = (project.path || project.fullPath || '').toLowerCase();
-    return displayName.includes(normalizedSearch) || searchPath.includes(normalizedSearch);
-  });
+  return projects.filter((project) =>
+    matchesAnyFuzzyField(
+      [project.displayName || project.projectId, project.projectId, project.path, project.fullPath],
+      normalizedSearch,
+    ),
+  );
 };
 
 export const getTaskIndicatorStatus = (

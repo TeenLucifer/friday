@@ -11,6 +11,7 @@ import {
 import { PokemonAvatar, useGroupChatOptional } from '@/modules/group-chat';
 import { api, readApiJson } from '@/shared/api';
 import { useBusySessionIdSetOptional } from '@/shared/context/SessionProtectionContext';
+import { matchesAnyFuzzyField } from '@/shared/fuzzySearch';
 import { isRemoteNodeId, normalizeNodeId } from '@/shared/nodeRouting';
 import type { GroupChannelSummary } from '@/shared/types';
 import { PixelChatIcon, PixelCloseIcon, PixelPlusIcon, PixelSearchIcon } from '@/shared/ui';
@@ -89,13 +90,12 @@ export default function ProjectMembersPopover({
   );
 
   const filteredAgents = useMemo(() => {
-    const q = filterQuery.trim().toLowerCase();
-    if (!q) return activeAgents;
-    return activeAgents.filter(
-      (agent) =>
-        agent.name.toLowerCase().includes(q)
-        || agent.role.toLowerCase().includes(q)
-        || (agent.nodeName?.toLowerCase().includes(q) ?? false),
+    if (!filterQuery.trim()) return activeAgents;
+    return activeAgents.filter((agent) =>
+      matchesAnyFuzzyField(
+        [agent.name, agent.role, agent.nodeName, resolveAgentPokemonSpec(agent).name],
+        filterQuery,
+      ),
     );
   }, [activeAgents, filterQuery]);
 

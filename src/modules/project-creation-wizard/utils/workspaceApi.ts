@@ -108,8 +108,8 @@ export const fetchGithubTokenCredentials = async () => {
   return (data.credentials || []).filter((credential) => credential.is_active);
 };
 
-export const browseFilesystemFolders = async (pathToBrowse: string) => {
-  const response = await api.browseFilesystem(pathToBrowse);
+export const browseFilesystemFolders = async (pathToBrowse: string, nodeId?: string) => {
+  const response = await api.browseFilesystem(pathToBrowse, false, nodeId);
   const data = await parseJson<BrowseFilesystemResponse>(response);
 
   if (!response.ok) {
@@ -122,8 +122,8 @@ export const browseFilesystemFolders = async (pathToBrowse: string) => {
   };
 };
 
-export const createFolderInFilesystem = async (folderPath: string) => {
-  const response = await api.createFolder(folderPath);
+export const createFolderInFilesystem = async (folderPath: string, nodeId?: string) => {
+  const response = await api.createFolder(folderPath, nodeId);
   const data = await parseJson<CreateFolderResponse>(response);
 
   if (!response.ok) {

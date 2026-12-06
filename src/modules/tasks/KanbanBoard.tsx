@@ -31,6 +31,7 @@ import { useNodes } from '@/modules/nodes';
 import { useTasks, type TaskWorkspaceActions } from '@/modules/tasks/context/TasksContext';
 import TaskDetailDrawer from '@/modules/tasks/TaskDetailDrawer';
 import TaskFormModal from '@/modules/tasks/TaskFormModal';
+import { matchesAnyFuzzyField } from '@/shared/fuzzySearch';
 import {
   BOARD_COLUMNS,
   asExtendedTask,
@@ -676,13 +677,12 @@ export default function KanbanBoard() {
 
   // Always show top-level active project cards across the 4 columns.
   const filteredCards = useMemo(() => {
-    const q = queryText.trim().toLowerCase();
-    const matchesText = (task: ExtendedWorkbenchTask) => (
-      task.title.toLowerCase().includes(q)
-      || task.id.toLowerCase().includes(q)
-      || (task.description?.toLowerCase().includes(q) ?? false)
-      || task.repos.some((repo) => repo.toLowerCase().includes(q))
-    );
+    const q = queryText.trim();
+    const matchesText = (task: ExtendedWorkbenchTask) =>
+      matchesAnyFuzzyField(
+        [task.title, task.id, task.description, ...task.repos],
+        q,
+      );
     const matchesMember = (task: ExtendedWorkbenchTask) => {
       if (memberFilter === 'all') return true;
       if (task.assigneeAgentId === memberFilter) return true;
@@ -716,15 +716,11 @@ export default function KanbanBoard() {
   }, [filteredCards, getEffectiveStatus]);
 
   const archivedBoardTasks = useMemo(() => {
-    const q = queryText.trim().toLowerCase();
+    const q = queryText.trim();
     return topLevelProjects.filter((task) => {
       if (getEffectiveStatus(task) !== 'archived') return false;
       if (!q) return true;
-      return (
-        task.title.toLowerCase().includes(q)
-        || task.id.toLowerCase().includes(q)
-        || task.repos.some((repo) => repo.toLowerCase().includes(q))
-      );
+      return matchesAnyFuzzyField([task.title, task.id, ...task.repos], q);
     });
   }, [getEffectiveStatus, queryText, topLevelProjects]);
 

@@ -353,7 +353,8 @@ export const api = {
     return url.toString();
   },
 
-  createFolder: (folderPath: string) => post('/api/file-tree/create-folder', { path: folderPath }),
+  createFolder: (folderPath: string, nodeId?: string) =>
+    post(withNodeApiPrefix('/api/file-tree/create-folder', nodeId), { path: folderPath }),
 
   // Git endpoints. The `project` param carries the DB projectId post-migration.
   git: {

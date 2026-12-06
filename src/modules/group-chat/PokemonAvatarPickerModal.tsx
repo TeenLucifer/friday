@@ -11,6 +11,7 @@ import {
 import { POKEDEX_MAX_ID, POKEDEX_MIN_ID } from '@/modules/group-chat/pokemonAvatars';
 import { POKEMON_CHINESE_NAMES } from '@/modules/group-chat/pokemonChineseNames';
 import { POKEMON_ENGLISH_NAMES } from '@/modules/group-chat/pokemonEnglishNames';
+import { matchesAnyFuzzyField, scoreAnyFuzzyField } from '@/shared/fuzzySearch';
 import { PixelCloseIcon, PixelSearchIcon } from '@/shared/ui';
 
 export type PokemonAvatarPickerModalProps = {
@@ -117,16 +118,43 @@ export function PokemonAvatarPickerModal({
     [currentRegionKey],
   );
 
+  const trimmedQuery = query.trim();
+
+  const displayedBadges = useMemo(() => {
+    if (mode !== 'project') return [];
+    if (!trimmedQuery) return currentRegionGroup.badges;
+    return GYM_BADGE_REGIONS.flatMap((region) =>
+      region.badges.filter((opt) =>
+        matchesAnyFuzzyField(
+          [opt.label, opt.key, region.label, region.generation],
+          trimmedQuery,
+        ),
+      ),
+    );
+  }, [currentRegionGroup.badges, mode, trimmedQuery]);
+
   const filteredEntries = useMemo(() => {
-    const normalized = query.trim().toLowerCase();
-    if (!normalized) return ALL_POKEDEX_ENTRIES;
-    const strippedHash = normalized.startsWith('#') ? normalized.slice(1) : normalized;
+    if (!trimmedQuery) return ALL_POKEDEX_ENTRIES;
+    const strippedHash = trimmedQuery.startsWith('#') ? trimmedQuery.slice(1) : trimmedQuery;
     const numericId = /^\d+$/.test(strippedHash) ? Number.parseInt(strippedHash, 10) : null;
-    return ALL_POKEDEX_ENTRIES.filter((entry) => {
-      if (numericId !== null && entry.id === numericId) return true;
-      return entry.searchLower.includes(normalized) || (strippedHash !== normalized && entry.searchLower.includes(strippedHash));
-    });
-  }, [query]);
+
+    const scored: Array<{ entry: PokedexEntry; score: number }> = [];
+    for (const entry of ALL_POKEDEX_ENTRIES) {
+      if (numericId !== null && entry.id === numericId) {
+        scored.push({ entry, score: 1100 });
+        continue;
+      }
+      const score = scoreAnyFuzzyField(
+        [entry.zhName, entry.enName, entry.dexLabel, entry.paddedId, String(entry.id)],
+        trimmedQuery,
+      );
+      if (score > 0) {
+        scored.push({ entry, score });
+      }
+    }
+    scored.sort((a, b) => b.score - a.score || a.entry.id - b.entry.id);
+    return scored.map((item) => item.entry);
+  }, [trimmedQuery]);
 
   if (!open) return null;
 
@@ -233,10 +261,12 @@ export function PokemonAvatarPickerModal({
               <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-1.5">
                   <span className="text-xs font-medium text-foreground">
-                    {currentRegionGroup.label}道馆徽章
+                    {trimmedQuery ? '匹配道馆徽章' : `${currentRegionGroup.label}道馆徽章`}
                   </span>
                   <span className="font-pixel rounded bg-muted px-1.5 py-0.5 text-[9px] text-muted-foreground">
-                    {currentRegionGroup.generation} · {currentRegionGroup.badges.length}
+                    {trimmedQuery
+                      ? `${displayedBadges.length} / 82`
+                      : `${currentRegionGroup.generation} · ${currentRegionGroup.badges.length}`}
                   </span>
                 </div>
                 <span className="text-[11px] text-muted-foreground">按项目自动分配道馆徽章</span>
@@ -277,42 +307,48 @@ export function PokemonAvatarPickerModal({
                 })}
               </div>
 
-              <div className="grid max-h-[164px] grid-cols-4 gap-1.5 overflow-y-auto pr-0.5">
-                {currentRegionGroup.badges.map((opt) => {
-                  const isSelected = activeBadgeValue === opt.value;
-                  const isSavingThis = savingKey === opt.value;
-                  return (
-                    <button
-                      key={opt.value}
-                      type="button"
-                      data-testid={`pokemon-picker-badge-${opt.key}`}
-                      aria-pressed={isSelected}
-                      disabled={Boolean(savingKey)}
-                      onClick={() => void commitBall(opt.value)}
-                      className={`relative flex flex-col items-center justify-center gap-1 rounded-lg border px-2 py-2 text-center transition-all ${
-                        isSelected
-                          ? 'border-primary bg-primary/10 text-foreground ring-1 ring-primary/40'
-                          : 'border-border/75 bg-background/80 text-muted-foreground hover:border-primary/45 hover:bg-accent/60 hover:text-foreground'
-                      } disabled:opacity-50`}
-                    >
-                      {isSelected && (
-                        <span
-                          aria-hidden="true"
-                          className="absolute right-1.5 top-1.5 flex h-3.5 w-3.5 items-center justify-center rounded-full bg-primary text-primary-foreground"
-                        >
-                          <Check className="h-2.5 w-2.5" />
-                        </span>
-                      )}
-                      {isSavingThis ? (
-                        <Loader2 className="h-6 w-6 animate-spin text-primary" />
-                      ) : (
-                        <ProjectAvatar avatar={opt.value} size="sm" boxClassName="h-6 w-6" />
-                      )}
-                      <span className="font-pixel-zh w-full truncate text-[11px] leading-none">{opt.label}</span>
-                    </button>
-                  );
-                })}
-              </div>
+              {displayedBadges.length === 0 ? (
+                <div className="rounded-md border border-dashed border-border/60 py-3 text-center text-[11px] text-muted-foreground">
+                  没有匹配的道馆徽章
+                </div>
+              ) : (
+                <div className="grid max-h-[164px] grid-cols-4 gap-1.5 overflow-y-auto pr-0.5">
+                  {displayedBadges.map((opt) => {
+                    const isSelected = activeBadgeValue === opt.value;
+                    const isSavingThis = savingKey === opt.value;
+                    return (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        data-testid={`pokemon-picker-badge-${opt.key}`}
+                        aria-pressed={isSelected}
+                        disabled={Boolean(savingKey)}
+                        onClick={() => void commitBall(opt.value)}
+                        className={`relative flex flex-col items-center justify-center gap-1 rounded-lg border px-2 py-2 text-center transition-all ${
+                          isSelected
+                            ? 'border-primary bg-primary/10 text-foreground ring-1 ring-primary/40'
+                            : 'border-border/75 bg-background/80 text-muted-foreground hover:border-primary/45 hover:bg-accent/60 hover:text-foreground'
+                        } disabled:opacity-50`}
+                      >
+                        {isSelected && (
+                          <span
+                            aria-hidden="true"
+                            className="absolute right-1.5 top-1.5 flex h-3.5 w-3.5 items-center justify-center rounded-full bg-primary text-primary-foreground"
+                          >
+                            <Check className="h-2.5 w-2.5" />
+                          </span>
+                        )}
+                        {isSavingThis ? (
+                          <Loader2 className="h-6 w-6 animate-spin text-primary" />
+                        ) : (
+                          <ProjectAvatar avatar={opt.value} size="sm" boxClassName="h-6 w-6" />
+                        )}
+                        <span className="font-pixel-zh w-full truncate text-[11px] leading-none">{opt.label}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
             </section>
           )}
 

@@ -210,33 +210,92 @@ test('renders _friday dedicated AGENTS.md and memory shortcuts without README', 
   assert.equal(mockTasksContext.workspaceActions.openTaskFile.mock.calls.at(-1)?.[0], 'D:/workbench/tasks/_friday/memory.md');
 });
 
-test('toggles associated repos via the + Repo popover and calls updateTask immediately', () => {
-  const task = makeTask({ id: 'task-1', title: '任务管理工作台', status: 'in_progress', repos: ['claudecodeui'] });
-  mockTasksContext = createContext([task], 'task-1');
+test('places + folder button on the far left, binds arbitrary folders via FolderBrowserModal, and removes pills via hover X', async () => {
+  const fetchRequests: string[] = [];
+  const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    fetchRequests.push(url);
+    return new Response(
+      JSON.stringify({
+        path: 'D:/external',
+        suggestions: [
+          { name: 'demo-app', path: 'D:/external/demo-app', type: 'directory' },
+          { name: 'claudecodeui', path: 'D:/workbench/claudecodeui', type: 'directory' },
+        ],
+      }),
+      { status: 200, headers: { 'content-type': 'application/json' } },
+    );
+  });
 
-  render(<WorkspaceTaskContextBar />);
+  try {
+    const task = makeTask({
+      id: 'task-1',
+      title: '任务管理工作台',
+      status: 'in_progress',
+      repos: ['claudecodeui', '/Users/alice/projects/custom-lib'],
+    });
+    mockTasksContext = createContext([task], 'task-1', {
+      activeRepoDrawer: { name: 'custom-lib', path: '/Users/alice/projects/custom-lib' },
+    });
 
-  fireEvent.click(screen.getByRole('button', { name: '关联目录' }));
-  const addItem = screen.getByRole('menuitemcheckbox', { name: /maas-workflow/ });
-  assert.equal(addItem.getAttribute('aria-checked'), 'false');
+    render(<WorkspaceTaskContextBar />);
 
-  fireEvent.click(addItem);
-  assert.deepEqual(mockTasksContext.updateTask.mock.calls.at(-1), [
-    'task-1',
-    { repos: ['claudecodeui', 'maas-workflow'] },
-  ]);
+    const addBtn = screen.getByRole('button', { name: '关联目录' });
+    const firstRepoBtn = screen.getByRole('button', { name: /claudecodeui/ });
+    // `+` button is pinned to the far left, before all linked repo pills.
+    assert.ok(
+      Boolean(addBtn.compareDocumentPosition(firstRepoBtn) & Node.DOCUMENT_POSITION_FOLLOWING),
+      'expected `+` 关联目录 button to appear before linked directory pills',
+    );
 
-  const removeItem = screen.getByRole('menuitemcheckbox', { name: /claudecodeui/ });
-  assert.equal(removeItem.getAttribute('aria-checked'), 'true');
-  fireEvent.click(removeItem);
-  assert.deepEqual(mockTasksContext.updateTask.mock.calls.at(-1), [
-    'task-1',
-    { repos: [] },
-  ]);
+    // Arbitrary absolute path renders basename label, full path tooltip, and active border highlight.
+    const customRepoBtn = screen.getByRole('button', { name: /custom-lib/ });
+    assert.ok(customRepoBtn.getAttribute('title')?.includes('/Users/alice/projects/custom-lib'));
+    assert.ok(customRepoBtn.className.includes('border-primary'));
 
-  // Task working folder button is clearly labeled "任务目录" next to "+ 关联目录".
-  const taskDirBtn = screen.getByRole('button', { name: '任务目录' });
-  assert.ok(taskDirBtn.getAttribute('title')?.includes('打开任务工作目录'));
+    // Clicking `+` opens FolderBrowserModal initialized to workbenchRoot on the task's node.
+    fireEvent.click(addBtn);
+    const dialog = await screen.findByRole('dialog', { name: '选择关联目录' });
+    await waitFor(() => {
+      assert.ok(within(dialog).getByText('demo-app'));
+    });
+    assert.ok(fetchRequests.some((url) => url.includes('/api/file-tree/browse-filesystem?path=D%3A%2Fworkbench')));
+
+    // Selecting an arbitrary folder outside workbench appends its full absolute path.
+    const demoRow = within(dialog).getByText('demo-app').closest('div')!;
+    fireEvent.click(within(demoRow).getByRole('button', { name: /Select|folderBrowser\.select/i }));
+    assert.deepEqual(mockTasksContext.updateTask.mock.calls.at(-1), [
+      'task-1',
+      { repos: ['claudecodeui', '/Users/alice/projects/custom-lib', 'D:/external/demo-app'] },
+    ]);
+    assert.equal(Boolean(screen.queryByRole('dialog', { name: '选择关联目录' })), false);
+
+    // Re-opening and picking an already-linked directory deduplicates cleanly without calling updateTask.
+    const callsBeforeDedup = mockTasksContext.updateTask.mock.calls.length;
+    fireEvent.click(addBtn);
+    const dialogAgain = await screen.findByRole('dialog', { name: '选择关联目录' });
+    await waitFor(() => {
+      assert.ok(within(dialogAgain).getByText('claudecodeui'));
+    });
+    const dupRow = within(dialogAgain).getByText('claudecodeui').closest('div')!;
+    fireEvent.click(within(dupRow).getByRole('button', { name: /Select|folderBrowser\.select/i }));
+    assert.equal(mockTasksContext.updateTask.mock.calls.length, callsBeforeDedup);
+
+    // Clicking hover `×` removes the repo without triggering toggleRepoByName.
+    const toggleCallsBefore = mockTasksContext.toggleRepoByName.mock.calls.length;
+    fireEvent.click(screen.getByTestId('task-repo-remove-claudecodeui'));
+    assert.equal(mockTasksContext.toggleRepoByName.mock.calls.length, toggleCallsBefore);
+    assert.deepEqual(mockTasksContext.updateTask.mock.calls.at(-1), [
+      'task-1',
+      { repos: ['/Users/alice/projects/custom-lib'] },
+    ]);
+
+    // Task working folder button is clearly labeled "任务目录".
+    const taskDirBtn = screen.getByRole('button', { name: '任务目录' });
+    assert.ok(taskDirBtn.getAttribute('title')?.includes('打开任务工作目录'));
+  } finally {
+    fetchSpy.mockRestore();
+  }
 });
 
 test('collapses and expands cleanly while persisting state in localStorage', () => {
@@ -254,7 +313,7 @@ test('collapses and expands cleanly while persisting state in localStorage', () 
   assert.ok(screen.getByRole('button', { name: 'README' }));
 });
 
-test('renders independent task context bars for explicit taskId/nodeId props without cross-talk and hides when taskId is null', () => {
+test('renders independent task context bars for explicit taskId/nodeId props without cross-talk and hides when taskId is null', async () => {
   const localTask = makeTask({
     id: 'task-mac',
     title: 'Mac 前端任务',
@@ -338,6 +397,39 @@ test('renders independent task context bars for explicit taskId/nodeId props wit
     'D:/workbench/tasks/task-win/AGENTS.md',
     'node-win',
   ]);
+
+  // Remote node `+` 关联目录 opens FolderBrowserModal proxying through node-win with D:/workbench as initialPath.
+  const remoteBrowseUrls: string[] = [];
+  const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    remoteBrowseUrls.push(url);
+    return new Response(
+      JSON.stringify({
+        path: 'D:/workbench',
+        suggestions: [{ name: 'win-extra', path: 'D:/code/win-extra', type: 'directory' }],
+      }),
+      { status: 200, headers: { 'content-type': 'application/json' } },
+    );
+  });
+  try {
+    fireEvent.click(within(winPane).getByRole('button', { name: '关联目录' }));
+    const remoteDialog = await screen.findByRole('dialog', { name: '选择关联目录' });
+    await waitFor(() => {
+      assert.ok(within(remoteDialog).getByText('win-extra'));
+    });
+    assert.ok(
+      remoteBrowseUrls.some((url) => url.includes('/api/nodes/node-win/proxy/api/file-tree/browse-filesystem?path=D%3A%2Fworkbench')),
+    );
+    const extraRow = within(remoteDialog).getByText('win-extra').closest('div')!;
+    fireEvent.click(within(extraRow).getByRole('button', { name: /Select|folderBrowser\.select/i }));
+    assert.deepEqual(mockTasksContext.updateTask.mock.calls.at(-1), [
+      'task-win',
+      { repos: ['fast_flux2', 'D:/code/win-extra'] },
+      'node-win',
+    ]);
+  } finally {
+    fetchSpy.mockRestore();
+  }
 });
 
 test('supports breadcrumb inline session renaming with IME protection and uses unified neutral/indigo styling for _friday', async () => {

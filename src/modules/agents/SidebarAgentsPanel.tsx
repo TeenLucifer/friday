@@ -27,6 +27,7 @@ import { PokemonAvatar, useGroupChatOptional } from '@/modules/group-chat';
 import { useNodes } from '@/modules/nodes';
 import { useTasks } from '@/modules/tasks';
 import { useBusySessionIdSetOptional } from '@/shared/context/SessionProtectionContext';
+import { matchesAnyFuzzyField } from '@/shared/fuzzySearch';
 import { isRemoteNodeId, LOCAL_NODE_ID, normalizeNodeId } from '@/shared/nodeRouting';
 import { PixelDinoMark, PixelFolderIcon, PixelPlusIcon } from '@/shared/ui';
 
@@ -115,16 +116,18 @@ function SidebarAgentsPanel({
 
   const matchesQuery = (agent: AgentRecord): boolean => {
     if (!normalizedQuery) return true;
-    if (agent.name.toLowerCase().includes(normalizedQuery)) return true;
-    if (agent.role.toLowerCase().includes(normalizedQuery)) return true;
-    if (agent.nodeName?.toLowerCase().includes(normalizedQuery)) return true;
     const nodeInfo = nodesById.get(normalizeNodeId(agent.nodeId));
-    if (nodeInfo?.displayName?.toLowerCase().includes(normalizedQuery)) return true;
-    return (agent.projects ?? []).some(
-      (proj) =>
-        proj.projectTitle.toLowerCase().includes(normalizedQuery)
-        || proj.projectId.toLowerCase().includes(normalizedQuery),
-    );
+    const fields: Array<string | null | undefined> = [
+      agent.name,
+      agent.role,
+      agent.nodeName,
+      nodeInfo?.displayName,
+      resolveAgentPokemonSpec(agent).name,
+    ];
+    for (const proj of agent.projects ?? []) {
+      fields.push(proj.projectTitle, proj.projectId);
+    }
+    return matchesAnyFuzzyField(fields, searchFilter);
   };
 
   const allExistingRoles = useMemo(() => {

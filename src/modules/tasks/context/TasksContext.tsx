@@ -3,7 +3,9 @@ import type { ReactNode } from 'react';
 
 import { useNodes } from '@/modules/nodes';
 import {
+  getRepoDisplayLabel,
   normalizeBoardTaskStatus,
+  resolveRepoPath,
   type BoardTaskStatus,
 } from '@/modules/tasks/utils/taskBoardApi';
 import { ApiRequestError, api, readApiJson } from '@/shared/api';
@@ -279,11 +281,11 @@ export function TasksProvider({ children }: { children: ReactNode }) {
     if (!trimmed) return;
     const targetNodeId = normalizeNodeId(nodeId ?? activeNodeIdRef.current);
     const snapshot = snapshotsRef.current[targetNodeId] ?? EMPTY_SNAPSHOT;
-    const matched = snapshot.availableRepos.find((repo) => repo.name.toLowerCase() === trimmed.toLowerCase());
-    const targetPath = matched?.path
-      ?? (snapshot.workbenchRoot ? `${snapshot.workbenchRoot.replace(/[\\/]+$/, '')}/${trimmed}` : '');
+    const targetPath = resolveRepoPath(trimmed, snapshot.availableRepos, snapshot.workbenchRoot);
     if (!targetPath) return;
-    toggleRepoDrawer({ name: matched?.name ?? trimmed, path: targetPath, nodeId: targetNodeId });
+    const matched = snapshot.availableRepos.find((repo) => repo.name.toLowerCase() === trimmed.toLowerCase());
+    const displayName = matched?.name ?? getRepoDisplayLabel(trimmed);
+    toggleRepoDrawer({ name: displayName, path: targetPath, nodeId: targetNodeId });
   }, [toggleRepoDrawer]);
 
   const setFocusedTask = useCallback((taskId: string | null, nodeId?: string) => {
@@ -479,8 +481,7 @@ export function TasksProvider({ children }: { children: ReactNode }) {
       const updates: Record<string, RepoGitSummary> = {};
       await Promise.all(
         repoNames.map(async (repoName) => {
-          const matched = availRepos.find((r) => r.name.toLowerCase() === repoName.toLowerCase());
-          const repoPath = matched?.path ?? (wbRoot ? `${wbRoot.replace(/[\\/]+$/, '')}/${repoName}` : '');
+          const repoPath = resolveRepoPath(repoName, availRepos, wbRoot);
           if (!repoPath) return;
           try {
             const response = await api.git.status(wbProjectId, {}, repoPath, targetNodeId);

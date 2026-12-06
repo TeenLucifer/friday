@@ -16,6 +16,7 @@ import {
   resolveProjectChannelTarget,
 } from '@/modules/group-chat/channelDisplay';
 import { GroupChannelAvatar, PokemonAvatar, readAvatarPokemonId } from '@/modules/group-chat/GroupChatAvatar';
+import { matchesAnyFuzzyField } from '@/shared/fuzzySearch';
 import { LOCAL_NODE_ID } from '@/shared/nodeRouting';
 import {
   PixelCloseIcon,
@@ -319,18 +320,18 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
     };
   }, [onPickerOpenChange, pickerOpen]);
 
-  const normalizedSearch = effectiveSearchQuery.trim().toLowerCase();
+  const normalizedSearch = effectiveSearchQuery.trim();
   const filteredChannels = useMemo(() => {
     if (!normalizedSearch) return channels;
     return channels.filter((channel) => {
-      if (channel.title.toLowerCase().includes(normalizedSearch)) return true;
-      if (channel.lastMessagePreview?.toLowerCase().includes(normalizedSearch)) return true;
-      return channel.participants.some(
-        (p) =>
-          p.label.toLowerCase().includes(normalizedSearch)
-          || (p.taskId?.toLowerCase().includes(normalizedSearch) ?? false)
-          || (p.nodeName?.toLowerCase().includes(normalizedSearch) ?? false),
-      );
+      const fields: Array<string | null | undefined> = [
+        channel.title,
+        channel.lastMessagePreview,
+      ];
+      for (const p of channel.participants) {
+        fields.push(p.label, p.taskId, p.nodeName);
+      }
+      return matchesAnyFuzzyField(fields, normalizedSearch);
     });
   }, [channels, normalizedSearch]);
 
@@ -545,16 +546,20 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
     [agentAvatarIndex, members, unassignedTasks],
   );
   const filteredCandidates = useMemo(() => {
-    const q = pickerQuery.trim().toLowerCase();
+    const q = pickerQuery.trim();
     if (!q) return dmCandidates;
-    return dmCandidates.filter(
-      (item) =>
-        item.displayName.toLowerCase().includes(q)
-        || (item.agentRole?.toLowerCase().includes(q) ?? false)
-        || item.taskTitle.toLowerCase().includes(q)
-        || item.taskId.toLowerCase().includes(q)
-        || (item.agentId?.toLowerCase().includes(q) ?? false)
-        || item.nodeName.toLowerCase().includes(q),
+    return dmCandidates.filter((item) =>
+      matchesAnyFuzzyField(
+        [
+          item.displayName,
+          item.agentRole,
+          item.taskTitle,
+          item.taskId,
+          item.agentId,
+          item.nodeName,
+        ],
+        q,
+      ),
     );
   }, [dmCandidates, pickerQuery]);
 

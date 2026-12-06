@@ -1,14 +1,16 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Check,
   FileText,
   Folder,
   FolderGit2,
   Pencil,
   Plus,
+  X,
 } from 'lucide-react';
 
+import { FolderBrowserModal } from '@/modules/project-creation-wizard';
 import { useTasks, type RepoGitSummary } from '@/modules/tasks/context/TasksContext';
+import { getRepoDisplayLabel, resolveRepoPath } from '@/modules/tasks/utils/taskBoardApi';
 import { isRemoteNodeId, LOCAL_NODE_ID, normalizeNodeId } from '@/shared/nodeRouting';
 import type { LLMProvider, WorkbenchRepoInfo, WorkbenchTask } from '@/shared/types';
 
@@ -18,6 +20,15 @@ const EMPTY_GIT_SUMMARIES: Record<string, RepoGitSummary> = {};
 
 function normalizePathKey(raw: string): string {
   return raw.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+}
+
+function normalizeSelectedRepoPath(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  if (trimmed === '/' || /^[A-Za-z]:[\\/]?$/.test(trimmed)) {
+    return trimmed;
+  }
+  return trimmed.replace(/[\\/]+$/, '');
 }
 
 export type ResolvedTaskContext = {
@@ -101,8 +112,9 @@ export function useResolvedTaskContext(
     const merged: string[] = [];
     const seen = new Set<string>();
     const appendRepo = (repo: string) => {
-      const key = repo.toLowerCase();
-      if (seen.has(key)) return;
+      const resolved = resolveRepoPath(repo, availableRepos, workbenchRoot) || repo;
+      const key = normalizePathKey(resolved);
+      if (!key || seen.has(key)) return;
       seen.add(key);
       merged.push(repo);
     };
@@ -115,7 +127,7 @@ export function useResolvedTaskContext(
       }
     }
     return merged;
-  }, [parentTask, selectedTask]);
+  }, [availableRepos, parentTask, selectedTask, workbenchRoot]);
 
   const isFriday = selectedTask?.id === '_friday';
   const taskNodeId = isFriday ? LOCAL_NODE_ID : effectiveNodeId;
@@ -319,11 +331,10 @@ export type TaskContextQuickActionsProps = {
   className?: string;
 };
 
-/** Compact repo pills, + Repo binding popover, and folder / AGENTS.md / README(memory) shortcuts shared across CLI and project group headers. */
+/** Compact repo pills, filesystem folder picker modal, and folder / AGENTS.md / README(memory) shortcuts shared across CLI and project group headers. */
 export function TaskContextQuickActions({
   taskId,
   nodeId,
-  popoverAlign = 'left',
   mode = 'default',
   className = '',
 }: TaskContextQuickActionsProps) {
@@ -337,7 +348,6 @@ export function TaskContextQuickActions({
 
   const {
     selectedTask,
-    parentTask,
     taskNodeId,
     isFriday,
     isRemoteTask,
@@ -347,39 +357,10 @@ export function TaskContextQuickActions({
     displayedRepos,
   } = useResolvedTaskContext(taskId, nodeId);
 
-  const [repoPopoverOpen, setRepoPopoverOpen] = useState(false);
-  const [popoverTaskId, setPopoverTaskId] = useState<string | null>(null);
-  const popoverContainerRef = useRef<HTMLDivElement>(null);
+  const [folderBrowserOpen, setFolderBrowserOpen] = useState(false);
+  const [folderBrowserTaskId, setFolderBrowserTaskId] = useState<string | null>(null);
 
-  const isPopoverVisible = repoPopoverOpen && popoverTaskId === selectedTask?.id;
-
-  useEffect(() => {
-    if (!isPopoverVisible) return;
-    const handlePointerDown = (event: MouseEvent) => {
-      if (!popoverContainerRef.current?.contains(event.target as Node)) {
-        setRepoPopoverOpen(false);
-      }
-    };
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        setRepoPopoverOpen(false);
-      }
-    };
-    document.addEventListener('mousedown', handlePointerDown);
-    document.addEventListener('keydown', handleKeyDown);
-    return () => {
-      document.removeEventListener('mousedown', handlePointerDown);
-      document.removeEventListener('keydown', handleKeyDown);
-    };
-  }, [isPopoverVisible]);
-
-  const repoPathByName = useMemo(() => {
-    const map = new Map<string, string>();
-    for (const repo of availableRepos) {
-      map.set(repo.name.toLowerCase(), repo.path);
-    }
-    return map;
-  }, [availableRepos]);
+  const isFolderBrowserVisible = folderBrowserOpen && folderBrowserTaskId === selectedTask?.id;
 
   if (!selectedTask) {
     return null;
@@ -389,27 +370,45 @@ export function TaskContextQuickActions({
     ? normalizePathKey(activeRepoDrawer.path)
     : null;
   const taskDirActive = Boolean(activeDrawerKey && normalizePathKey(selectedTask.taskDir) === activeDrawerKey);
-  const selectedRepoKeys = new Set(selectedTask.repos.map((repo) => repo.toLowerCase()));
-  const parentRepoKeys = new Set((parentTask?.repos ?? []).map((repo) => repo.toLowerCase()));
+  const selectedRepoKeys = new Set(
+    selectedTask.repos.map((repo) => normalizePathKey(resolveRepoPath(repo, availableRepos, workbenchRoot) || repo)),
+  );
 
   const isRepoDrawerActive = (repoName: string): boolean => {
     if (!activeDrawerKey) return false;
-    const targetPath = repoPathByName.get(repoName.toLowerCase())
-      ?? (workbenchRoot ? `${workbenchRoot.replace(/[\\/]+$/, '')}/${repoName}` : '');
+    const targetPath = resolveRepoPath(repoName, availableRepos, workbenchRoot);
     return Boolean(targetPath && normalizePathKey(targetPath) === activeDrawerKey);
   };
 
-  const handleToggleRepoBinding = (repoName: string) => {
-    const targetKey = repoName.toLowerCase();
-    const exists = selectedTask.repos.some((repo) => repo.toLowerCase() === targetKey);
-    const nextRepos = exists
-      ? selectedTask.repos.filter((repo) => repo.toLowerCase() !== targetKey)
-      : [...selectedTask.repos, repoName];
+  const persistRepos = (nextRepos: string[]) => {
     if (isRemoteTask) {
       void updateTask(selectedTask.id, { repos: nextRepos }, taskNodeId);
     } else {
       void updateTask(selectedTask.id, { repos: nextRepos });
     }
+  };
+
+  const handleFolderSelected = (folderPath: string) => {
+    setFolderBrowserOpen(false);
+    const cleaned = normalizeSelectedRepoPath(folderPath);
+    if (!cleaned) return;
+    const targetKey = normalizePathKey(cleaned);
+    if (selectedRepoKeys.has(targetKey)) {
+      return;
+    }
+    const matchedRepo = availableRepos.find((item) => normalizePathKey(item.path) === targetKey);
+    const nextEntry = matchedRepo?.name ?? cleaned;
+    persistRepos([...selectedTask.repos, nextEntry]);
+  };
+
+  const handleRemoveRepoBinding = (repoToRemove: string) => {
+    const removeKey = normalizePathKey(resolveRepoPath(repoToRemove, availableRepos, workbenchRoot) || repoToRemove);
+    const nextRepos = selectedTask.repos.filter((repo) => {
+      const repoKey = normalizePathKey(resolveRepoPath(repo, availableRepos, workbenchRoot) || repo);
+      return repoKey !== removeKey;
+    });
+    if (nextRepos.length === selectedTask.repos.length) return;
+    persistRepos(nextRepos);
   };
 
   const neutralPillClass =
@@ -418,126 +417,92 @@ export function TaskContextQuickActions({
   return (
     <div data-testid="task-context-quick-actions" className={`flex min-w-0 items-center gap-1.5 ${className}`}>
       <div className="flex min-w-0 items-center gap-1">
+        <button
+          type="button"
+          title="关联目录"
+          aria-label="关联目录"
+          onClick={() => {
+            setFolderBrowserTaskId(selectedTask.id);
+            setFolderBrowserOpen(true);
+          }}
+          className={`inline-flex shrink-0 items-center gap-0.5 rounded border px-1.5 py-0.5 text-[10px] transition-colors ${
+            isFolderBrowserVisible
+              ? 'border-primary bg-primary/15 text-primary'
+              : 'border-dashed border-border/80 bg-card/70 text-muted-foreground hover:border-primary/50 hover:text-foreground'
+          }`}
+        >
+          <Plus className="h-2.5 w-2.5 shrink-0" />
+          {displayedRepos.length === 0 && <span>关联目录</span>}
+        </button>
+
         {displayedRepos.length > 0 && (
           <div className="flex min-w-0 items-center gap-1 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
             {displayedRepos.map((repo) => {
               const active = isRepoDrawerActive(repo);
+              const displayLabel = getRepoDisplayLabel(repo);
+              const resolvedPath = resolveRepoPath(repo, availableRepos, workbenchRoot) || repo;
+              const repoKey = normalizePathKey(resolvedPath);
+              const isOwnRepo = selectedRepoKeys.has(repoKey);
               const git = repoGitSummaries[repo.toLowerCase()];
               const gitTooltip = git
-                ? `${repo} (${git.branch || 'git'}) · +${git.added} ~${git.modified} -${git.deleted}`
-                : `打开 ${repo} 文件栏`;
+                ? `${resolvedPath} (${git.branch || 'git'}) · +${git.added} ~${git.modified} -${git.deleted}`
+                : `打开 ${resolvedPath} 文件栏`;
               return (
-                <button
+                <div
                   key={repo}
-                  type="button"
-                  onClick={() => (isRemoteTask ? toggleRepoByName(repo, taskNodeId) : toggleRepoByName(repo))}
-                  title={gitTooltip}
-                  className={`inline-flex shrink-0 items-center gap-1 rounded border px-1.5 py-0.5 font-mono text-[10px] transition-colors ${
-                    active
-                      ? 'border-primary bg-primary/15 text-primary'
-                      : neutralPillClass
-                  }`}
+                  data-testid="task-repo-pill"
+                  className="group/repo relative inline-flex shrink-0 items-center"
                 >
-                  <FolderGit2 className="h-2.5 w-2.5 shrink-0" />
-                  <span>{repo}</span>
-                  {git && git.total > 0 && (
-                    <span className="rounded bg-amber-500/15 px-1 text-[9px] font-semibold tabular-nums text-amber-600 dark:text-amber-400">
-                      {git.total}
-                    </span>
+                  <button
+                    type="button"
+                    onClick={() => (isRemoteTask ? toggleRepoByName(repo, taskNodeId) : toggleRepoByName(repo))}
+                    title={gitTooltip}
+                    className={`inline-flex shrink-0 items-center gap-1 rounded border px-1.5 py-0.5 font-mono text-[10px] transition-colors ${
+                      isOwnRepo ? 'group-focus-within/repo:pr-5 group-hover/repo:pr-5' : ''
+                    } ${
+                      active
+                        ? 'border-primary bg-primary/15 text-primary'
+                        : neutralPillClass
+                    }`}
+                  >
+                    <FolderGit2 className="h-2.5 w-2.5 shrink-0" />
+                    <span>{displayLabel}</span>
+                    {git && git.total > 0 && (
+                      <span className="rounded bg-amber-500/15 px-1 text-[9px] font-semibold tabular-nums text-amber-600 dark:text-amber-400">
+                        {git.total}
+                      </span>
+                    )}
+                  </button>
+                  {isOwnRepo && (
+                    <button
+                      type="button"
+                      data-testid={`task-repo-remove-${displayLabel}`}
+                      title={`移除关联目录：${resolvedPath}`}
+                      aria-label="移除关联目录"
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        handleRemoveRepoBinding(repo);
+                      }}
+                      className="pointer-events-none absolute right-0.5 top-1/2 inline-flex h-3.5 w-3.5 -translate-y-1/2 items-center justify-center rounded-sm text-muted-foreground opacity-0 transition-opacity hover:bg-destructive/15 hover:text-destructive focus-visible:pointer-events-auto focus-visible:opacity-100 group-hover/repo:pointer-events-auto group-hover/repo:opacity-100 group-focus-within/repo:pointer-events-auto group-focus-within/repo:opacity-100"
+                    >
+                      <X className="h-2.5 w-2.5" />
+                    </button>
                   )}
-                </button>
+                </div>
               );
             })}
           </div>
         )}
-
-        <div ref={popoverContainerRef} className="relative shrink-0">
-          <button
-            type="button"
-            title="关联目录"
-            aria-label="关联目录"
-            aria-expanded={isPopoverVisible}
-            onClick={() => {
-              if (isPopoverVisible) {
-                setRepoPopoverOpen(false);
-              } else {
-                setPopoverTaskId(selectedTask.id);
-                setRepoPopoverOpen(true);
-              }
-            }}
-            className={`inline-flex items-center gap-0.5 rounded border px-1.5 py-0.5 text-[10px] transition-colors ${
-              isPopoverVisible
-                ? 'border-primary bg-primary/15 text-primary'
-                : 'border-dashed border-border/80 bg-card/70 text-muted-foreground hover:border-primary/50 hover:text-foreground'
-            }`}
-          >
-            <Plus className="h-2.5 w-2.5 shrink-0" />
-            {displayedRepos.length === 0 && <span>关联目录</span>}
-          </button>
-
-          {isPopoverVisible && (
-            <div
-              role="dialog"
-              aria-label="管理关联目录"
-              className={`absolute top-full z-50 mt-1 w-56 rounded-lg border border-border bg-popover p-1.5 shadow-lg ${
-                popoverAlign === 'right' ? 'right-0' : 'left-0'
-              }`}
-            >
-              <div className="mb-1 flex items-center justify-between px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
-                <span>关联目录</span>
-                <span className="font-mono tabular-nums">{selectedTask.repos.length}</span>
-              </div>
-              {availableRepos.length === 0 ? (
-                <p className="px-1.5 py-2 text-center text-[11px] text-muted-foreground">暂无可选目录</p>
-              ) : (
-                <div className="max-h-56 space-y-0.5 overflow-y-auto">
-                  {availableRepos.map((repo) => {
-                    const key = repo.name.toLowerCase();
-                    const checked = selectedRepoKeys.has(key);
-                    const inheritedOnly = !checked && parentRepoKeys.has(key);
-                    const git = repoGitSummaries[key];
-                    return (
-                      <button
-                        key={repo.name}
-                        type="button"
-                        role="menuitemcheckbox"
-                        aria-checked={checked}
-                        onClick={() => handleToggleRepoBinding(repo.name)}
-                        className={`flex w-full items-center gap-1.5 rounded-md px-1.5 py-1 text-left text-[11px] transition-colors ${
-                          checked
-                            ? 'bg-primary/10 text-foreground'
-                            : 'text-muted-foreground hover:bg-accent/70 hover:text-foreground'
-                        }`}
-                      >
-                        <span
-                          className={`flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded border ${
-                            checked
-                              ? 'border-primary bg-primary text-primary-foreground'
-                              : 'border-border bg-background'
-                          }`}
-                        >
-                          {checked && <Check className="h-2.5 w-2.5" />}
-                        </span>
-                        <span className="min-w-0 flex-1 truncate font-mono text-[10px]">{repo.name}</span>
-                        {inheritedOnly && (
-                          <span className="shrink-0 rounded bg-muted px-1 text-[9px] text-muted-foreground">
-                            父任务
-                          </span>
-                        )}
-                        {git && git.total > 0 && (
-                          <span className="shrink-0 rounded bg-amber-500/15 px-1 font-mono text-[9px] font-semibold tabular-nums text-amber-600 dark:text-amber-400">
-                            {git.total}
-                          </span>
-                        )}
-                      </button>
-                    );
-                  })}
-                </div>
-              )}
-            </div>
-          )}
-        </div>
       </div>
+
+      <FolderBrowserModal
+        isOpen={isFolderBrowserVisible}
+        nodeId={taskNodeId}
+        initialPath={workbenchRoot || '~'}
+        title="选择关联目录"
+        onClose={() => setFolderBrowserOpen(false)}
+        onFolderSelected={handleFolderSelected}
+      />
 
       <span className="h-3.5 w-px shrink-0 bg-border/70" />
 

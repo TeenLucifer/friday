@@ -180,7 +180,7 @@ export function FeishuChannelSyncButton({
         aria-haspopup="dialog"
         title={binding ? `已绑定飞书群：${binding.externalChatName || binding.externalChatId}` : '连接飞书同步'}
         onClick={() => setOpen((prev) => !prev)}
-        className={`inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md border px-2 text-[11px] font-medium transition-colors ${
+        className={`inline-flex shrink-0 items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] font-medium transition-colors ${
           binding
             ? 'border-emerald-500/45 bg-emerald-500/10 text-emerald-700 hover:bg-emerald-500/15 dark:text-emerald-300'
             : 'border-border/65 bg-card/80 text-muted-foreground hover:border-border hover:bg-accent hover:text-foreground'
@@ -193,7 +193,7 @@ export function FeishuChannelSyncButton({
           </>
         ) : (
           <>
-            <MessageSquare className="h-3 w-3 shrink-0" />
+            <MessageSquare className="h-2.5 w-2.5 shrink-0" />
             <span>飞书</span>
           </>
         )}

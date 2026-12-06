@@ -84,3 +84,65 @@ test('TasksProvider forwards registered openTeamBoard and openNewTerminal throug
     fetchSpy.mockRestore();
   }
 });
+
+test('TasksProvider toggleRepoByName resolves both workbench repos and arbitrary absolute paths', async () => {
+  const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => (
+    new Response(
+      JSON.stringify({
+        tasks: [],
+        availableRepos: [{ name: 'friday', path: '/Users/dev/workbench/friday', projectId: 'p1' }],
+        workbenchRoot: '/Users/dev/workbench',
+        workbenchProjectId: 'wb-1',
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } },
+    )
+  ));
+
+  function RepoHarness() {
+    const { activeRepoDrawer, toggleRepoByName } = useTasks();
+
+    return (
+      <div>
+        <div data-testid="active-drawer">
+          {activeRepoDrawer ? `${activeRepoDrawer.name}|${activeRepoDrawer.path}|${activeRepoDrawer.nodeId}` : 'none'}
+        </div>
+        <button type="button" data-testid="open-abs-unix" onClick={() => toggleRepoByName('/Users/dev/external/demo-app')}>
+          open-abs-unix
+        </button>
+        <button type="button" data-testid="open-abs-win" onClick={() => toggleRepoByName('D:/projects/win-tool', 'node-win')}>
+          open-abs-win
+        </button>
+        <button type="button" data-testid="open-rel" onClick={() => toggleRepoByName('friday')}>
+          open-rel
+        </button>
+      </div>
+    );
+  }
+
+  try {
+    render(
+      <TasksProvider>
+        <RepoHarness />
+      </TasksProvider>,
+    );
+
+    fireEvent.click(screen.getByTestId('open-abs-unix'));
+    expect(screen.getByTestId('active-drawer').textContent).toBe('demo-app|/Users/dev/external/demo-app|local');
+
+    // Clicking the same absolute path again toggles the drawer closed.
+    fireEvent.click(screen.getByTestId('open-abs-unix'));
+    expect(screen.getByTestId('active-drawer').textContent).toBe('none');
+
+    // Remote Windows absolute path resolves directly without prepending workbenchRoot.
+    fireEvent.click(screen.getByTestId('open-abs-win'));
+    expect(screen.getByTestId('active-drawer').textContent).toBe('win-tool|D:/projects/win-tool|node-win');
+
+    // Relative workbench repo continues to resolve against workbenchRoot / availableRepos.
+    await vi.waitFor(() => {
+      fireEvent.click(screen.getByTestId('open-rel'));
+      expect(screen.getByTestId('active-drawer').textContent).toBe('friday|/Users/dev/workbench/friday|local');
+    });
+  } finally {
+    fetchSpy.mockRestore();
+  }
+});

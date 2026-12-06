@@ -34,6 +34,7 @@ import { useNodes } from '@/modules/nodes';
 import { api, readApiJson } from '@/shared/api';
 import { useBusySessionIdSet } from '@/shared/context/SessionProtectionContext';
 import { TaskFormModal, useTasks } from '@/modules/tasks';
+import { matchesAnyFuzzyField } from '@/shared/fuzzySearch';
 import { isRemoteNodeId, LOCAL_NODE_ID } from '@/shared/nodeRouting';
 import {
   LLMProviderLogo,
@@ -270,16 +271,20 @@ export default function SidebarTaskList({
     [availableRepos],
   );
 
-  const normalizedQuery = searchFilter.trim().toLowerCase();
+  const normalizedQuery = searchFilter.trim();
   const hasSearchQuery = normalizedQuery.length > 0;
 
   const filteredTopLevelTasks = useMemo(() => {
-    const matchesTask = (task: WorkbenchTask): boolean => (
-      task.title.toLowerCase().includes(normalizedQuery)
-      || task.id.toLowerCase().includes(normalizedQuery)
-      || task.repos.some((repo) => repo.toLowerCase().includes(normalizedQuery))
-      || task.sessions.some((s) => (s.label || s.id).toLowerCase().includes(normalizedQuery))
-    );
+    const matchesTask = (task: WorkbenchTask): boolean =>
+      matchesAnyFuzzyField(
+        [
+          task.title,
+          task.id,
+          ...task.repos,
+          ...task.sessions.map((s) => s.label || s.id),
+        ],
+        normalizedQuery,
+      );
 
     if (!normalizedQuery) {
       return topLevelTasks;
@@ -336,11 +341,10 @@ export default function SidebarTaskList({
       const tb = Date.parse(String(b.session.lastActivity || b.session.updated_at || b.session.created_at || 0)) || 0;
       return tb - ta;
     });
-    const q = searchFilter.trim().toLowerCase();
+    const q = searchFilter.trim();
     const filtered = q
       ? items.filter(({ project, session }) =>
-          getSessionTitle(session).toLowerCase().includes(q)
-          || project.displayName.toLowerCase().includes(q))
+          matchesAnyFuzzyField([getSessionTitle(session), project.displayName], q))
       : items;
     return filtered.slice(0, 20);
   }, [boundSessionKeys, busySessionIds, projects, searchFilter]);
@@ -351,10 +355,15 @@ export default function SidebarTaskList({
       : (isRemoteActiveNode ? null : (tasks.find((task) => task.id === '_friday') ?? null));
     if (!candidate) return null;
     if (!hasSearchQuery) return candidate;
-    const matches = candidate.title.toLowerCase().includes(normalizedQuery)
-      || candidate.id.toLowerCase().includes(normalizedQuery)
-      || candidate.repos.some((repo) => repo.toLowerCase().includes(normalizedQuery))
-      || candidate.sessions.some((s) => (s.label || s.id).toLowerCase().includes(normalizedQuery));
+    const matches = matchesAnyFuzzyField(
+      [
+        candidate.title,
+        candidate.id,
+        ...candidate.repos,
+        ...candidate.sessions.map((s) => s.label || s.id),
+      ],
+      normalizedQuery,
+    );
     return matches ? candidate : null;
   }, [hasSearchQuery, isRemoteActiveNode, localFridayTask, normalizedQuery, tasks]);
 

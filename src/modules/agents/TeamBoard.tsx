@@ -29,6 +29,7 @@ import { PokemonAvatar, useGroupChatOptional } from '@/modules/group-chat';
 import { useNodes } from '@/modules/nodes';
 import { useTasks } from '@/modules/tasks';
 import { useBusySessionIdSetOptional } from '@/shared/context/SessionProtectionContext';
+import { matchesAnyFuzzyField } from '@/shared/fuzzySearch';
 import { isRemoteNodeId, LOCAL_NODE_ID, normalizeNodeId } from '@/shared/nodeRouting';
 import {
   FridaySelect,
@@ -221,30 +222,25 @@ function TeamBoard() {
     }
 
     if (!normalizedQuery) return true;
-    if (agent.name.toLowerCase().includes(normalizedQuery)) return true;
-    if (agent.role.toLowerCase().includes(normalizedQuery)) return true;
-    if (agent.nodeName?.toLowerCase().includes(normalizedQuery)) return true;
     const deptLabel = departments.find((d) => d.nodeId === nid)?.label;
-    if (deptLabel?.toLowerCase().includes(normalizedQuery)) return true;
-    if (
-      (agent.projects ?? []).some(
-        (proj) =>
-          proj.projectTitle.toLowerCase().includes(normalizedQuery)
-          || proj.projectId.toLowerCase().includes(normalizedQuery),
-      )
-    ) {
-      return true;
+    const pokemonName = resolveAgentPokemonSpec(agent).name;
+    const fields: Array<string | null | undefined> = [
+      agent.name,
+      agent.role,
+      agent.nodeName,
+      deptLabel,
+      pokemonName,
+    ];
+    for (const proj of agent.projects ?? []) {
+      fields.push(proj.projectTitle, proj.projectId);
     }
-    if (
-      (agent.archivedProjects ?? []).some((proj) =>
-        proj.projectTitle.toLowerCase().includes(normalizedQuery),
-      )
-    ) {
-      return true;
+    for (const proj of agent.archivedProjects ?? []) {
+      fields.push(proj.projectTitle);
     }
-    return (agent.assignedTasks ?? []).some((task) =>
-      task.title.toLowerCase().includes(normalizedQuery),
-    );
+    for (const task of agent.assignedTasks ?? []) {
+      fields.push(task.title);
+    }
+    return matchesAnyFuzzyField(fields, searchQuery);
   };
 
   const departmentSections = useMemo<DepartmentBoardSection[]>(() => {

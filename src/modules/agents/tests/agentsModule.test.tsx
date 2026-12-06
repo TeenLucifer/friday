@@ -519,18 +519,19 @@ test('AgentCreateModal restricts roles to DB templates, defaults to 工程全栈
     </AgentsProvider>,
   );
 
-  // Wait for DB templates to hydrate: defaults to 工程全栈 and removes free custom role input toggle.
-  await screen.findByTestId('agent-create-role-template-badge');
+  // Wait for DB templates to hydrate: defaults to 工程全栈 and removes redundant template badge & custom role input toggle.
+  fireEvent.click(screen.getByTestId('agent-create-preview-toggle'));
+  await waitFor(() => {
+    const preview = screen.getByTestId('agent-create-preview-content');
+    assert.ok(preview.textContent?.includes('通用团队规范'));
+    assert.ok(preview.textContent?.includes('工程全栈职能规范'));
+  });
+  assert.equal(screen.queryByTestId('agent-create-role-template-badge'), null);
   assert.equal(screen.queryByTestId('agent-create-toggle-custom-role'), null);
   assert.equal(screen.queryByTestId('agent-create-role-input'), null);
   const roleSelect = screen.getByTestId('agent-create-role-select');
   assert.equal(roleSelect.getAttribute('role'), 'combobox');
   assert.equal(roleSelect.getAttribute('data-value'), '工程全栈');
-
-  fireEvent.click(screen.getByTestId('agent-create-preview-toggle'));
-  const preview = screen.getByTestId('agent-create-preview-content');
-  assert.ok(preview.textContent?.includes('通用团队规范'));
-  assert.ok(preview.textContent?.includes('工程全栈职能规范'));
 
   // Submit button is disabled until a starter partner Pokémon is hand-picked (no random blind box).
   const submitBtn = screen.getByTestId('agent-create-submit') as HTMLButtonElement;

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
 import { Eye, EyeOff, FolderOpen, FolderPlus, Loader2, Plus, X } from 'lucide-react';
 
@@ -7,22 +8,30 @@ import { browseFilesystemFolders, createFolderInFilesystem } from '@/modules/pro
 import { getParentPath, joinFolderPath } from '@/modules/project-creation-wizard/utils/pathUtils';
 import type { FolderSuggestion } from '@/shared/types';
 
-type FolderBrowserModalProps = {
+export type FolderBrowserModalProps = {
   isOpen: boolean;
-  autoAdvanceOnSelect: boolean;
+  autoAdvanceOnSelect?: boolean;
+  nodeId?: string;
+  initialPath?: string;
+  title?: string;
   onClose: () => void;
   onFolderSelected: (folderPath: string, advanceToConfirm: boolean) => void;
 };
 
-/** Opened by WorkspacePathField so the user can browse the filesystem and pick or create the workspace folder. */
+/** Filesystem folder picker modal supporting local and Hub-proxied remote nodes. */
 export default function FolderBrowserModal({
   isOpen,
-  autoAdvanceOnSelect,
+  autoAdvanceOnSelect = false,
+  nodeId,
+  initialPath,
+  title,
   onClose,
   onFolderSelected,
 }: FolderBrowserModalProps) {
   const { t } = useTranslation();
-  const [currentPath, setCurrentPath] = useState('~');
+  const resolvedInitialPath = initialPath?.trim() || '~';
+  const modalTitle = title?.trim() || t('folderBrowser.title');
+  const [currentPath, setCurrentPath] = useState(resolvedInitialPath);
   const [folders, setFolders] = useState<FolderSuggestion[]>([]);
   const [loadingFolders, setLoadingFolders] = useState(false);
   const [showHiddenFolders, setShowHiddenFolders] = useState(false);
@@ -32,7 +41,7 @@ export default function FolderBrowserModal({
   const [error, setError] = useState<string | null>(null);
 
   // Keep the loader stable across locale changes: t lands in a ref so an
-  // open browser does not reload and snap back to the home folder when the
+  // open browser does not reload and snap back to the initial folder when the
   // user switches language.
   const loadFoldersRef = useRef<(pathToLoad: string) => Promise<void>>();
 
@@ -41,7 +50,7 @@ export default function FolderBrowserModal({
     setError(null);
 
     try {
-      const result = await browseFilesystemFolders(pathToLoad);
+      const result = await browseFilesystemFolders(pathToLoad, nodeId);
       setCurrentPath(result.path);
       setFolders(result.suggestions);
     } catch (loadError) {
@@ -49,7 +58,7 @@ export default function FolderBrowserModal({
     } finally {
       setLoadingFolders(false);
     }
-  }, [t]);
+  }, [nodeId, t]);
 
   useEffect(() => {
     loadFoldersRef.current = loadFolders;
@@ -59,8 +68,8 @@ export default function FolderBrowserModal({
     if (!isOpen) {
       return;
     }
-    void loadFoldersRef.current?.('~');
-  }, [isOpen]);
+    void loadFoldersRef.current?.(resolvedInitialPath);
+  }, [isOpen, nodeId, resolvedInitialPath]);
 
   const visibleFolders = useMemo(
     () =>
@@ -72,16 +81,30 @@ export default function FolderBrowserModal({
     [folders, showHiddenFolders],
   );
 
-  const resetNewFolderState = () => {
+  const resetNewFolderState = useCallback(() => {
     setShowNewFolderInput(false);
     setNewFolderName('');
-  };
+  }, []);
 
-  const handleClose = () => {
+  const handleClose = useCallback(() => {
     setError(null);
     resetNewFolderState();
     onClose();
-  };
+  }, [onClose, resetNewFolderState]);
+
+  useEffect(() => {
+    if (!isOpen) {
+      return;
+    }
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && !showNewFolderInput) {
+        event.preventDefault();
+        handleClose();
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [handleClose, isOpen, showNewFolderInput]);
 
   const handleCreateFolder = useCallback(async () => {
     if (!newFolderName.trim()) {
@@ -93,7 +116,7 @@ export default function FolderBrowserModal({
 
     try {
       const folderPath = joinFolderPath(currentPath, newFolderName);
-      const createdPath = await createFolderInFilesystem(folderPath);
+      const createdPath = await createFolderInFilesystem(folderPath, nodeId);
       resetNewFolderState();
       await loadFolders(createdPath);
     } catch (createError) {
@@ -101,7 +124,7 @@ export default function FolderBrowserModal({
     } finally {
       setCreatingFolder(false);
     }
-  }, [currentPath, loadFolders, newFolderName, t]);
+  }, [currentPath, loadFolders, newFolderName, nodeId, resetNewFolderState, t]);
 
   const parentPath = getParentPath(currentPath);
 
@@ -109,15 +132,26 @@ export default function FolderBrowserModal({
     return null;
   }
 
-  return (
-    <div className="fixed inset-0 z-[70] flex items-center justify-center bg-black/50 p-4 backdrop-blur-sm">
+  const modalContent = (
+    <div
+      data-testid="folder-browser-modal"
+      role="dialog"
+      aria-modal="true"
+      aria-label={modalTitle}
+      onClick={(event) => {
+        if (event.target === event.currentTarget) {
+          handleClose();
+        }
+      }}
+      className="fixed inset-0 z-[70] flex items-center justify-center bg-black/50 p-4 backdrop-blur-sm"
+    >
       <div className="flex max-h-[80vh] w-full max-w-2xl flex-col rounded-lg border border-gray-200 bg-white shadow-xl dark:border-gray-700 dark:bg-gray-800">
         <div className="flex items-center justify-between border-b border-gray-200 p-4 dark:border-gray-700">
           <div className="flex items-center gap-3">
             <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-blue-100 dark:bg-blue-900/50">
               <FolderOpen className="h-4 w-4 text-blue-600 dark:text-blue-400" />
             </div>
-            <h3 className="text-lg font-semibold text-gray-900 dark:text-white">{t('folderBrowser.title')}</h3>
+            <h3 className="text-lg font-semibold text-gray-900 dark:text-white">{modalTitle}</h3>
           </div>
 
           <div className="flex items-center gap-2">
@@ -261,4 +295,6 @@ export default function FolderBrowserModal({
       </div>
     </div>
   );
+
+  return typeof document !== 'undefined' ? createPortal(modalContent, document.body) : modalContent;
 }

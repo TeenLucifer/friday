@@ -388,24 +388,9 @@ export default function AgentCreateModal({
 
             {/* Role: select strictly from database-backed roles */}
             <div className="space-y-1.5">
-              <div className="flex flex-wrap items-center justify-between gap-1.5">
-                <div className="flex items-center gap-2">
-                  <label htmlFor="agent-create-role" className="text-xs font-medium text-foreground">
-                    职能
-                  </label>
-                  {matchedRoleTemplate && (
-                    <span
-                      data-testid="agent-create-role-template-badge"
-                      className="rounded border border-primary/30 bg-primary/10 px-1.5 py-0.5 text-[10px] text-primary"
-                    >
-                      已关联模板
-                    </span>
-                  )}
-                </div>
-                <span className="text-[11px] text-muted-foreground">
-                  如需新增职能，请通过团队看板顶栏 + 新建职能创建
-                </span>
-              </div>
+              <label htmlFor="agent-create-role" className="block text-xs font-medium text-foreground">
+                职能
+              </label>
 
               <FridaySelect
                 id="agent-create-role"
@@ -449,11 +434,11 @@ export default function AgentCreateModal({
 
               <div className="space-y-1">
                 <label htmlFor="agent-create-node" className="block text-xs font-medium text-foreground">
-                  驻扎部门（节点）
+                  节点
                 </label>
                 <FridaySelect
                   id="agent-create-node"
-                  ariaLabel="选择驻扎部门（节点）"
+                  ariaLabel="选择节点"
                   data-testid="agent-create-node-select"
                   size="md"
                   value={hostNodeId}
@@ -468,7 +453,7 @@ export default function AgentCreateModal({
             {activeProjects.length > 0 && (
               <div className="space-y-1.5">
                 <span className="block text-xs font-medium text-foreground">
-                  绑定初始项目 <span className="font-normal text-muted-foreground">（可选）</span>
+                  绑定初始项目
                 </span>
                 <div className="max-h-28 space-y-1 overflow-y-auto rounded-md border border-border/60 bg-background/60 p-1.5">
                   {activeProjects.map((project) => {
@@ -512,7 +497,7 @@ export default function AgentCreateModal({
             {/* Personal extra instructions */}
             <div className="space-y-1">
               <label htmlFor="agent-create-agents-md" className="block text-xs font-medium text-foreground">
-                个人补充说明 <span className="font-normal text-muted-foreground">（可选，追加写入 AGENTS.md）</span>
+                个人补充说明
               </label>
               <textarea
                 id="agent-create-agents-md"
