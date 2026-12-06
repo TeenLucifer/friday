@@ -20,6 +20,7 @@ import {
   resolveArtifactNodeId,
   type ResolvedArtifactTarget,
 } from '@/modules/group-chat/artifactRouting';
+import { formatOwnerDisplayName } from '@/modules/group-chat/channelDisplay';
 import {
   extractCloudCliAssetImageFilename,
   isImageArtifactPath,
@@ -320,10 +321,8 @@ export function GroupChatMessageCard({
   const senderDisplayName = isOwner
     ? authoritativeName
       || (rawSenderName && rawSenderName !== '星期五'
-        ? rawSenderName
-        : cleanOwnerSession && cleanOwnerSession !== '星期五'
-          ? `星期五 · ${cleanOwnerSession}`
-          : '星期五')
+        ? (/^星期五\s*[·-]/.test(rawSenderName) ? formatOwnerDisplayName(rawSenderName) : rawSenderName)
+        : formatOwnerDisplayName(cleanOwnerSession))
     : authoritativeName || message.senderName;
   const resolvedAvatarPokemonId =
     senderAvatarPokemonId

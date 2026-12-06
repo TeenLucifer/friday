@@ -9,6 +9,7 @@ import {
 import {
   isProjectGroupChannelId,
   MAIN_GROUP_CHANNEL_ID,
+  parseProjectChannelId,
   type GroupChatService,
   type RemoteNodeMembersQueryOutcome,
 } from '@/modules/group-chat/group-chat.service.js';
@@ -44,6 +45,9 @@ const REPLAY_BATCH_SIZE = 200;
 
 /** Capability advertised in `/ws/group-sync` `hello` and `hello_ack` frames for real-time member RPC. */
 export const GROUP_SYNC_CAPABILITY_MEMBERS_RPC = 'members_rpc';
+
+/** Capability advertised in `/ws/group-sync` `hello` and `hello_ack` frames for active project group channel sync. */
+export const GROUP_SYNC_CAPABILITY_CHANNEL_SYNC = 'channel_sync';
 
 const VALID_SENDER_TYPES = new Set<GroupMessageSenderType>(['owner', 'member', 'user', 'system']);
 const VALID_KINDS = new Set<GroupMessageKind>(['report', 'chat', 'system_fallback']);
@@ -257,15 +261,26 @@ function parseSyncChannelPayload(raw: unknown): GroupChannelRecord | null {
       ...(typeof p.sessionLabel === 'string' && p.sessionLabel.trim() ? { sessionLabel: p.sessionLabel.trim() } : {}),
       ...(typeof p.agentId === 'string' && p.agentId.trim() ? { agentId: p.agentId.trim() } : {}),
       ...(typeof p.memberRole === 'string' && p.memberRole.trim() ? { memberRole: p.memberRole.trim() } : {}),
+      ...(typeof p.avatarPokemonId === 'number' && Number.isInteger(p.avatarPokemonId)
+        ? { avatarPokemonId: p.avatarPokemonId }
+        : p.avatarPokemonId === null
+          ? { avatarPokemonId: null }
+          : {}),
       label: label || key,
     });
   }
 
   const nowIso = new Date().toISOString();
+  const avatar = typeof record.avatar === 'string' && record.avatar.trim()
+    ? record.avatar.trim()
+    : record.avatar === null
+      ? null
+      : undefined;
   return {
     id,
     kind: kind as GroupChannelKind,
     title: typeof record.title === 'string' && record.title.trim() ? record.title.trim() : id,
+    ...(avatar !== undefined ? { avatar } : {}),
     participants,
     createdAt: typeof record.createdAt === 'string' && record.createdAt.trim() ? record.createdAt.trim() : nowIso,
     updatedAt: typeof record.updatedAt === 'string' && record.updatedAt.trim() ? record.updatedAt.trim() : nowIso,
@@ -409,6 +424,7 @@ export function createGroupChatSyncManager(dependencies: GroupChatSyncManagerDep
   const outboundNodes = new Map<string, OutboundNodeConnection>();
   const pendingMemberRequests = new Map<string, PendingMemberRequest>();
   let unsubscribeMessages: (() => void) | null = null;
+  let unsubscribeChannels: (() => void) | null = null;
   let unsubscribeNodes: (() => void) | null = null;
   let started = false;
 
@@ -608,8 +624,31 @@ export function createGroupChatSyncManager(dependencies: GroupChatSyncManagerDep
     return replayedCount;
   };
 
+  const syncActiveProjectChannelsToHub = async (ws: WebSocket): Promise<number> => {
+    if (ws.readyState !== WS_OPEN_STATE) return 0;
+    let activeChannels: GroupChannelRecord[] = [];
+    try {
+      activeChannels = await groupChatService.listActiveLocalProjectChannels();
+    } catch {
+      return 0;
+    }
+    let syncedCount = 0;
+    for (const channel of activeChannels) {
+      if (ws.readyState !== WS_OPEN_STATE) break;
+      const sent = sendJson(ws, {
+        type: 'channel_upsert',
+        channel,
+      });
+      if (!sent) break;
+      syncedCount += 1;
+    }
+    return syncedCount;
+  };
+
   /** Handles an inbound `/ws/group-sync` connection from a paired Hub server (Node side). */
   const handleSyncConnection = (ws: WebSocket): void => {
+    ensureMessageSubscription();
+    ensureChannelSubscription();
     const peer: InboundHubPeer = {
       ws,
       greeted: false,
@@ -640,15 +679,39 @@ export function createGroupChatSyncManager(dependencies: GroupChatSyncManagerDep
         }
         peer.capabilities = parseCapabilities(frame.capabilities);
 
-        const replayedCount = replayLocalBacklogToHub(ws, sinceId, lastSeenUid);
-        peer.greeted = true;
-        sendJson(ws, {
-          type: 'hello_ack',
-          nodeName: groupChatService.getNodeName(),
-          latestId: groupChatService.repository.getLatestMessageId(),
-          replayedCount,
-          capabilities: [GROUP_SYNC_CAPABILITY_MEMBERS_RPC],
-        });
+        void syncActiveProjectChannelsToHub(ws)
+          .then((syncedChannelCount) => {
+            if (ws.readyState !== WS_OPEN_STATE || !inboundHubPeers.has(ws)) return;
+            const replayedCount = replayLocalBacklogToHub(ws, sinceId, lastSeenUid);
+            peer.greeted = true;
+            sendJson(ws, {
+              type: 'hello_ack',
+              nodeName: groupChatService.getNodeName(),
+              latestId: groupChatService.repository.getLatestMessageId(),
+              replayedCount,
+              syncedChannelCount,
+              capabilities: [
+                GROUP_SYNC_CAPABILITY_MEMBERS_RPC,
+                GROUP_SYNC_CAPABILITY_CHANNEL_SYNC,
+              ],
+            });
+          })
+          .catch(() => {
+            if (ws.readyState !== WS_OPEN_STATE || !inboundHubPeers.has(ws)) return;
+            const replayedCount = replayLocalBacklogToHub(ws, sinceId, lastSeenUid);
+            peer.greeted = true;
+            sendJson(ws, {
+              type: 'hello_ack',
+              nodeName: groupChatService.getNodeName(),
+              latestId: groupChatService.repository.getLatestMessageId(),
+              replayedCount,
+              syncedChannelCount: 0,
+              capabilities: [
+                GROUP_SYNC_CAPABILITY_MEMBERS_RPC,
+                GROUP_SYNC_CAPABILITY_CHANNEL_SYNC,
+              ],
+            });
+          });
         return;
       }
 
@@ -778,7 +841,10 @@ export function createGroupChatSyncManager(dependencies: GroupChatSyncManagerDep
         hubNodeName: groupChatService.getNodeName(),
         assignedNodeId: entry.node.id,
         sinceId: cursor.lastMessageId,
-        capabilities: [GROUP_SYNC_CAPABILITY_MEMBERS_RPC],
+        capabilities: [
+          GROUP_SYNC_CAPABILITY_MEMBERS_RPC,
+          GROUP_SYNC_CAPABILITY_CHANNEL_SYNC,
+        ],
         ...(entry.lastSeenUid ? { lastSeenUid: entry.lastSeenUid } : {}),
       });
     });
@@ -820,6 +886,23 @@ export function createGroupChatSyncManager(dependencies: GroupChatSyncManagerDep
           type: 'ack',
           remoteId,
           msgUid: message.msgUid,
+        });
+        return;
+      }
+
+      if (frame.type === 'channel_upsert') {
+        const channel = parseSyncChannelPayload(frame.channel);
+        if (!channel) return;
+        const displayName = deriveNodeDisplayName(
+          entry.node.name,
+          entry.node.url,
+          entry.node.remoteHostname,
+        );
+        groupChatService.ingestRemoteChannel({
+          channel,
+          direction: 'upstream',
+          sourceNodeId: entry.node.id,
+          sourceNodeName: displayName,
         });
         return;
       }
@@ -907,6 +990,31 @@ export function createGroupChatSyncManager(dependencies: GroupChatSyncManagerDep
     }
   };
 
+  const ensureChannelSubscription = (): void => {
+    if (unsubscribeChannels) return;
+    unsubscribeChannels = groupChatService.onChannelUpserted((channel, meta) => {
+      // ONLY local-origin active project group channels are pushed upstream to connected Hubs.
+      if (meta.origin !== 'local') return;
+      if (!isProjectGroupChannelId(channel.id)) return;
+      const parsed = parseProjectChannelId(channel.id);
+      if (!parsed || parsed.nodeId !== LOCAL_NODE_ID) return;
+      if (inboundHubPeers.size === 0) return;
+
+      void groupChatService
+        .isActiveLocalProjectChannel(channel.id)
+        .then((isActive) => {
+          if (!isActive) return;
+          for (const [ws, peer] of [...inboundHubPeers.entries()]) {
+            if (!peer.greeted) continue;
+            if (!sendJson(ws, { type: 'channel_upsert', channel })) {
+              inboundHubPeers.delete(ws);
+            }
+          }
+        })
+        .catch(() => undefined);
+    });
+  };
+
   const ensureMessageSubscription = (): void => {
     if (unsubscribeMessages) return;
     unsubscribeMessages = groupChatService.onMessageCreated((message, meta) => {
@@ -938,6 +1046,10 @@ export function createGroupChatSyncManager(dependencies: GroupChatSyncManagerDep
       // 2. Hub -> remote Nodes downstream: forward local and other-node upstream messages,
       // strictly excluding the originating node and never echoing downstream messages.
       if (meta.origin === 'local' || meta.origin === 'upstream') {
+        const isProjectGroupMsg = isProjectGroupChannelId(syncChannel?.id ?? message.channelId);
+        const parsedProject = isProjectGroupMsg
+          ? parseProjectChannelId(syncChannel?.id ?? message.channelId)
+          : null;
         for (const [nodeId, entry] of outboundNodes.entries()) {
           if (meta.origin === 'upstream' && meta.sourceNodeId === nodeId) {
             continue;
@@ -946,7 +1058,12 @@ export function createGroupChatSyncManager(dependencies: GroupChatSyncManagerDep
             const matchedRemoteParticipants = syncChannel
               ? syncChannel.participants.filter((participant) => participant.nodeId === nodeId)
               : [];
-            const isTargetNode = matchedRemoteParticipants.length > 0;
+            const isProjectOwnedByNode = parsedProject?.nodeId === nodeId;
+            const isTargetNode = matchedRemoteParticipants.length > 0 || isProjectOwnedByNode;
+            // Scope project group downstream delivery strictly to nodes owning or participating in the project.
+            if (isProjectGroupMsg && !isTargetNode) {
+              continue;
+            }
             const targetSessionIds = matchedRemoteParticipants
               .map((participant) => participant.sessionId?.trim())
               .filter((sid): sid is string => Boolean(sid));
@@ -967,6 +1084,7 @@ export function createGroupChatSyncManager(dependencies: GroupChatSyncManagerDep
   const start = (): void => {
     started = true;
     ensureMessageSubscription();
+    ensureChannelSubscription();
     if (nodesService) {
       reconcileNodes(nodesService.listStoredRemoteNodes());
       if (!unsubscribeNodes) {
@@ -983,6 +1101,8 @@ export function createGroupChatSyncManager(dependencies: GroupChatSyncManagerDep
     unsubscribeNodes = null;
     unsubscribeMessages?.();
     unsubscribeMessages = null;
+    unsubscribeChannels?.();
+    unsubscribeChannels = null;
 
     for (const entry of [...outboundNodes.values()]) {
       closeOutboundConnection(entry);

@@ -144,6 +144,7 @@ agentsModule.setOnAgentUpdated((updated) => {
         sessionId: updated.sessionId,
         avatarPokemonId: updated.avatarPokemonId,
         name: updated.name,
+        role: updated.role,
     });
 });
 console.log('SERVER_PORT from env:', process.env.SERVER_PORT);

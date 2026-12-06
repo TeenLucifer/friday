@@ -90,7 +90,12 @@ function isLastMessageFromMember(
     if (lastSender.startsWith('星期五 · ') || lastSender.startsWith('星期五-')) {
       const memberSessionLabel = member.sessionLabel?.trim();
       if (!memberSessionLabel) return true;
-      return lastSender === `星期五 · ${memberSessionLabel}` || lastSender === `星期五-${memberSessionLabel}`;
+      const normalizedOwner = formatOwnerDisplayName(memberSessionLabel);
+      return (
+        formatOwnerDisplayName(lastSender) === normalizedOwner
+        || lastSender === normalizedOwner
+        || lastSender === normalizedOwner.replace(/^星期五 · /, '星期五-')
+      );
     }
     return false;
   }
@@ -154,8 +159,11 @@ function collectMemberMentionTokens(member: GroupMemberRecord): string[] {
   if (member.role === 'owner' || member.taskId === '_friday') {
     push('星期五');
     if (member.sessionLabel?.trim()) {
-      push(`星期五-${member.sessionLabel.trim()}`);
-      push(`星期五 · ${member.sessionLabel.trim()}`);
+      const formatted = formatOwnerDisplayName(member.sessionLabel);
+      push(formatted);
+      if (formatted.startsWith('星期五 · ')) {
+        push(`星期五-${formatted.slice('星期五 · '.length)}`);
+      }
     }
   }
   return Array.from(tokens);
@@ -331,6 +339,24 @@ export function resolveParticipantStatus(
   return hasAlive ? 'idle' : 'offline';
 }
 
+const OWNER_PREFIX_CHECK_REGEX = /^星期五\s*[·-]/;
+const OWNER_PREFIX_STRIP_REGEX = /^(?:星期五\s*[·-]\s*)+/;
+
+/**
+ * Formats the coordinator ("星期五") display name without ever stacking duplicate
+ * `星期五 · 星期五 · ...` prefixes (e.g. when `sessionLabel` is already `星期五 · high`).
+ */
+export function formatOwnerDisplayName(rawLabel?: string | null): string {
+  const clean = rawLabel?.trim() ?? '';
+  if (!clean || clean === '星期五') return '星期五';
+  if (OWNER_PREFIX_CHECK_REGEX.test(clean)) {
+    const suffix = clean.replace(OWNER_PREFIX_STRIP_REGEX, '').trim();
+    if (!suffix || suffix === '星期五') return '星期五';
+    return `星期五 · ${suffix}`;
+  }
+  return `星期五 · ${clean}`;
+}
+
 export type ChannelDisplayInfo = {
   /** Clean display title with redundant `我 ↔ ` / `星期五 ↔ ` prefixes stripped. */
   title: string;
@@ -350,8 +376,7 @@ function isOwnerParticipant(participant: GroupChannelParticipant): boolean {
 
 function formatParticipantDisplayName(participant: GroupChannelParticipant): string {
   if (isOwnerParticipant(participant)) {
-    const sessionLabel = participant.sessionLabel?.trim();
-    return sessionLabel && sessionLabel !== '星期五' ? `星期五 · ${sessionLabel}` : '星期五';
+    return formatOwnerDisplayName(participant.sessionLabel);
   }
   return (
     participant.label?.trim()
@@ -364,8 +389,7 @@ function formatParticipantDisplayName(participant: GroupChannelParticipant): str
 
 function formatShortDualParticipantName(participant: GroupChannelParticipant): string {
   if (isOwnerParticipant(participant)) {
-    const sessionLabel = participant.sessionLabel?.trim();
-    return sessionLabel && sessionLabel !== '星期五' ? `星期五 · ${sessionLabel}` : '星期五';
+    return formatOwnerDisplayName(participant.sessionLabel);
   }
   return (
     participant.label?.trim()

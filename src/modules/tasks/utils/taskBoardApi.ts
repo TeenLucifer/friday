@@ -192,9 +192,14 @@ export function getRepoDisplayLabel(repo: string): string {
   return normalized.split('/').pop() || normalized;
 }
 
-export function isFridayAgent(agent: Pick<TaskAgentRecord, 'id' | 'name'>): boolean {
-  const idLower = agent.id.trim().toLowerCase();
-  return idLower === '_friday' || idLower === 'friday' || agent.name.includes('星期五');
+export function isFridayAgent(
+  agent: Pick<TaskAgentRecord, 'id'> & { name?: string | null; role?: string | null },
+): boolean {
+  const cleanRole = agent.role?.trim();
+  if (cleanRole) {
+    return cleanRole === '总控';
+  }
+  return agent.id.trim().toLowerCase() === '_friday';
 }
 
 /** Fetches active workbench agents across nodes via `GET /api/agents?scope=all`. */

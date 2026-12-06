@@ -294,11 +294,7 @@ function SidebarAgentsPanel({
     const baseDir = agent.workspaceDir || agent.launchCwd;
     const filePath = joinAgentPath(baseDir, filename);
     const normalizedNode = normalizeNodeId(agent.nodeId);
-    if (isRemoteNodeId(normalizedNode)) {
-      workspaceActions.openTaskFile(filePath, normalizedNode);
-    } else {
-      workspaceActions.openTaskFile(filePath);
-    }
+    workspaceActions.openTaskFile(filePath, normalizedNode);
   };
 
   const handleOpenAgentWorkspace = (agent: AgentRecord) => {

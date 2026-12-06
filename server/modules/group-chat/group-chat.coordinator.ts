@@ -12,6 +12,7 @@ import {
   buildSessionParticipantKey,
   buildTaskParticipantKey,
   extractInlineMentions,
+  isCoordinatorAgentId,
   isProjectGroupChannelId,
   MAIN_GROUP_CHANNEL_ID,
   messageMentionsOwner,
@@ -22,6 +23,7 @@ import {
   parseGroupMemberIdTarget,
   parseParticipantKey,
   parseProjectChannelId,
+  stripMarkdownCodeForMentions,
   USER_PARTICIPANT_KEY,
   type GroupChatService,
 } from '@/modules/group-chat/group-chat.service.js';
@@ -253,11 +255,12 @@ function participantMatchesFullNameInContent(
   participant: GroupChannelParticipant,
   rawContent?: string | null,
 ): string | null {
-  if (!rawContent || !rawContent.includes('@')) return null;
+  const sanitizedContent = stripMarkdownCodeForMentions(rawContent);
+  if (!sanitizedContent || !sanitizedContent.includes('@')) return null;
   const names = [participant.label, participant.sessionLabel];
   for (const name of names) {
     const clean = name?.trim();
-    if (clean && contentMentionsFullName(rawContent, clean)) {
+    if (clean && contentMentionsFullName(sanitizedContent, clean)) {
       return clean;
     }
   }
@@ -268,6 +271,7 @@ function participantMatchesMention(
   participant: GroupChannelParticipant,
   mentionTokens: Set<string>,
   rawContent?: string | null,
+  assignedNodeIdOnHub?: string | null,
 ): boolean {
   if (participantMatchesFullNameInContent(participant, rawContent)) {
     return true;
@@ -288,6 +292,7 @@ function participantMatchesMention(
   if (participant.label && mentionTokens.has(participant.label.trim().toLowerCase())) {
     return true;
   }
+  const normalizedAssignedNode = assignedNodeIdOnHub?.trim().toLowerCase() || '';
   for (const token of mentionTokens) {
     if (token.includes(':')) {
       const parsedAgent = parseAgentMentionToken(token);
@@ -295,7 +300,8 @@ function participantMatchesMention(
         const pNode = (participant.nodeId || LOCAL_NODE_ID).trim().toLowerCase();
         const sameNode =
           pNode === parsedAgent.nodeId
-          || (parsedAgent.nodeId === LOCAL_NODE_ID && pNode === 'hub');
+          || (parsedAgent.nodeId === LOCAL_NODE_ID && pNode === 'hub')
+          || (Boolean(normalizedAssignedNode) && pNode === LOCAL_NODE_ID && parsedAgent.nodeId === normalizedAssignedNode);
         if (sameNode && participant.agentId?.trim().toLowerCase() === parsedAgent.agentId) {
           return true;
         }
@@ -505,9 +511,10 @@ export function resolveProjectGroupWakeTargets(options: {
     return false;
   };
 
+  const sanitizedContent = stripMarkdownCodeForMentions(message.content);
   const consumedInlinePrefixes = new Set<string>();
   for (const participant of allAgentParticipants) {
-    const matchedFullName = participantMatchesFullNameInContent(participant, message.content);
+    const matchedFullName = participantMatchesFullNameInContent(participant, sanitizedContent);
     if (matchedFullName && /\s/.test(matchedFullName)) {
       const firstWord = matchedFullName.split(/\s+/)[0]?.trim().toLowerCase();
       if (firstWord) consumedInlinePrefixes.add(firstWord);
@@ -519,7 +526,7 @@ export function resolveProjectGroupWakeTargets(options: {
     const normalized = normalizeMentionToken(token);
     if (normalized) mentionTokens.add(normalized);
   }
-  for (const token of extractInlineMentions(message.content)) {
+  for (const token of extractInlineMentions(sanitizedContent)) {
     const normalized = normalizeMentionToken(token);
     if (normalized && !consumedInlinePrefixes.has(normalized)) {
       mentionTokens.add(normalized);
@@ -532,7 +539,7 @@ export function resolveProjectGroupWakeTargets(options: {
     selectedParticipants = allAgentParticipants.filter(
       (participant) =>
         !isSenderParticipant(participant)
-        && participantMatchesMention(participant, mentionTokens, message.content),
+        && participantMatchesMention(participant, mentionTokens, sanitizedContent, assignedNodeIdOnHub),
     );
   }
 
@@ -819,6 +826,9 @@ export function buildOwnerWakeupPrompt(
   return `${header}\n${lines.join('\n')}`;
 }
 
+const BOSS_MUST_REPLY_NOTICE =
+  '老板亲自发来的消息（哪怕只是 `hello` 或简短问候）务必调用 `send_group_message` 简短回复，切勿沉默';
+
 /** Formats a wakeup prompt for a task or specific session receiving unread messages inside a transparent 1-on-1 DM channel. */
 export function buildDmWakeupPrompt(options: {
   channelId: string;
@@ -828,7 +838,11 @@ export function buildDmWakeupPrompt(options: {
 }): string {
   const { channelId, targetTaskId, targetSessionId, messages } = options;
   const sessionHint = targetSessionId ? `、sessionId="${targetSessionId}"` : '';
-  const header = `[单聊新消息 · 频道 ${channelId} · 共 ${messages.length} 条] 请审阅以下单聊消息并按需处理（如需回复对方请调用 friday-group MCP 的 send_group_message，传入 channelId="${channelId}"、taskId="${targetTaskId}"${sessionHint} 和自然聊天 content；${MCP_REPLY_VISIBILITY_NOTICE}如果只是确认收到且无实质补充或新任务，无需再发客套回复以免造成无效循环对话）：`;
+  const hasUserMessage = messages.some((msg) => msg.senderType === 'user');
+  const replyPolicy = hasUserMessage
+    ? BOSS_MUST_REPLY_NOTICE
+    : '如果只是确认收到且无实质补充或新任务，无需再发客套回复以免造成无效循环对话';
+  const header = `[单聊新消息 · 频道 ${channelId} · 共 ${messages.length} 条] 请审阅以下单聊消息并按需处理（如需回复对方请调用 friday-group MCP 的 send_group_message，传入 channelId="${channelId}"、taskId="${targetTaskId}"${sessionHint} 和自然聊天 content；${MCP_REPLY_VISIBILITY_NOTICE}${replyPolicy}）：`;
   const lines = messages.map((msg) => {
     const origin = msg.senderType === 'user'
       ? '用户'
@@ -856,7 +870,11 @@ export function buildProjectGroupWakeupPrompt(options: {
 }): string {
   const { channelId, channelTitle, targetTaskId, targetSessionId, projectDir, repos, messages } = options;
   const sessionHint = targetSessionId ? `、sessionId="${targetSessionId}"` : '';
-  const header = `[项目群新消息 · ${channelTitle} (${channelId}) · 共 ${messages.length} 条] 请审阅以下项目群消息并按需处理（如需在项目群回复请调用 friday-group MCP 的 send_group_message，传入 channelId="${channelId}"、taskId="${targetTaskId}"${sessionHint} 和自然聊天 content；${MCP_REPLY_VISIBILITY_NOTICE}如果只是确认收到且无实质补充，无需回复以免造成无效循环对话）：`;
+  const hasUserMessage = messages.some((msg) => msg.senderType === 'user');
+  const replyPolicy = hasUserMessage
+    ? BOSS_MUST_REPLY_NOTICE
+    : '如果只是确认收到且无实质补充，无需回复以免造成无效循环对话';
+  const header = `[项目群新消息 · ${channelTitle} (${channelId}) · 共 ${messages.length} 条] 请审阅以下项目群消息并按需处理（如需在项目群回复请调用 friday-group MCP 的 send_group_message，传入 channelId="${channelId}"、taskId="${targetTaskId}"${sessionHint} 和自然聊天 content；${MCP_REPLY_VISIBILITY_NOTICE}${replyPolicy}）：`;
   const cleanProjectDir = projectDir?.trim() || '';
   const cleanRepos = (repos ?? []).map((item) => item.trim()).filter(Boolean);
   const contextParts = [
@@ -1267,8 +1285,10 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
                   }
                   if (taskId === OWNER_TASK_ID) {
                     return member.agent?.avatarPokemonId === 493
-                      || member.agentId.startsWith('friday-')
-                      || member.agentId === OWNER_TASK_ID;
+                      || isCoordinatorAgentId(member.agentId, {
+                        role: member.agent?.role,
+                        nodeId: member.agentNodeId,
+                      });
                   }
                   return member.agentId === taskId || (!cleanPinnedSession && !memberSession);
                 });
@@ -1741,11 +1761,18 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
       return { status: 'skipped', reason: 'invalid_input' };
     }
 
-    // Never self-wake `_friday` / `friday-*` coordinator sessions or the pinned `_friday` task.
+    const rawNodeId = input.agentNodeId?.trim() || LOCAL_NODE_ID;
+    const normalizedNodeId = rawNodeId === 'hub' ? LOCAL_NODE_ID : rawNodeId;
+    const onboardingAgentRecord = normalizedNodeId === LOCAL_NODE_ID ? safeGetAgent(cleanAgentId) : null;
+
+    // Never self-wake `_friday` / `friday-(high|medium|fast)` coordinator sessions or the pinned `_friday` task.
+    // Project-derived member IDs like `friday-desktop-056fdd` or `friday-group-chat-a06f1a` are NOT coordinators!
     if (
-      cleanAgentId === OWNER_TASK_ID
-      || cleanAgentId.startsWith('friday-')
-      || cleanProjectId === OWNER_TASK_ID
+      cleanProjectId === OWNER_TASK_ID
+      || isCoordinatorAgentId(cleanAgentId, {
+        role: onboardingAgentRecord?.role,
+        nodeId: normalizedNodeId,
+      })
     ) {
       return { status: 'skipped', reason: 'owner_self' };
     }
@@ -1755,8 +1782,6 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
       return { status: 'skipped', reason: 'subtask_or_archived' };
     }
 
-    const rawNodeId = input.agentNodeId?.trim() || LOCAL_NODE_ID;
-    const normalizedNodeId = rawNodeId === 'hub' ? LOCAL_NODE_ID : rawNodeId;
     const dedupeKey = `${cleanProjectId}::${normalizedNodeId}::${cleanAgentId}`;
     const currentTime = now();
     const lastTriggeredAt = recentOnboardingDispatches.get(dedupeKey);

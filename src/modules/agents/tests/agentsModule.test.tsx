@@ -475,6 +475,7 @@ test('SidebarAgentsPanel groups agents by machine department then fixed roles, o
 
   fireEvent.click(screen.getByTestId('agent-action-memory-md-agent-fe'));
   assert.equal(mockOpenTaskFile.mock.calls[1]?.[0], '/Users/wangjintao/workbench/agents/agent-fe/memory.md');
+  assert.equal(mockOpenTaskFile.mock.calls[1]?.[1], 'local');
 
   fireEvent.click(screen.getByTestId('agent-action-workspace-agent-fe'));
   assert.equal(mockOpenRepoDrawer.mock.calls[0]?.[0]?.path, '/Users/wangjintao/workbench/agents/agent-fe');

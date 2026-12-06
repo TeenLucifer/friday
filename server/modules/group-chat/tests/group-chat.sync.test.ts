@@ -25,6 +25,7 @@ CREATE TABLE IF NOT EXISTS group_channels (
     id TEXT PRIMARY KEY NOT NULL,
     kind TEXT NOT NULL CHECK (kind IN ('group', 'dm')),
     title TEXT NOT NULL,
+    avatar TEXT,
     participants_json TEXT NOT NULL DEFAULT '[]',
     created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
@@ -1168,6 +1169,340 @@ describe('group-chat multi-node /ws/group-sync', () => {
       assert.ok(fs.existsSync(hubArchivedPath));
       assert.deepEqual(fs.readFileSync(hubArchivedPath), winImageBytes);
     } finally {
+      hubSync.stop();
+      nodeSync.stop();
+      await nodeServer.close();
+      nodeStore.db.close();
+      hubStore.db.close();
+      fs.rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('syncs active remote project groups on handshake and live upsert with node-scoped IDs (preventing collisions), skips done/archived, and routes bidirectional messages + wakeups', async () => {
+    const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'friday-sync-proj-test-'));
+    const nodeStore = createMemoryRepo();
+    const hubStore = createMemoryRepo();
+
+    const nodeTasks = new Map<string, { id: string; title: string; status: string; taskDir: string; repos: string[]; sessions: Array<{ id: string; provider: string; label?: string }> }>([
+      [
+        'ai-draw',
+        {
+          id: 'ai-draw',
+          title: 'ai出图项目',
+          status: 'in_progress',
+          taskDir: path.join(tempRoot, 'win', 'tasks', 'ai-draw'),
+          repos: ['comfyui'],
+          sessions: [{ id: 'sess-win-pm', provider: 'codex', label: 'Win PM' }],
+        },
+      ],
+      [
+        'friday-desktop',
+        {
+          id: 'friday-desktop',
+          title: 'Win 桌面端',
+          status: 'todo',
+          taskDir: path.join(tempRoot, 'win', 'tasks', 'friday-desktop'),
+          repos: [],
+          sessions: [{ id: 'sess-win-desk', provider: 'codex', label: 'Win 桌面' }],
+        },
+      ],
+      [
+        'old-done',
+        {
+          id: 'old-done',
+          title: '已完成旧项目',
+          status: 'done',
+          taskDir: path.join(tempRoot, 'win', 'tasks', 'old-done'),
+          repos: [],
+          sessions: [],
+        },
+      ],
+      [
+        'old-archived',
+        {
+          id: 'old-archived',
+          title: '已归档旧项目',
+          status: 'archived',
+          taskDir: path.join(tempRoot, 'win', 'tasks', 'old-archived'),
+          repos: [],
+          sessions: [],
+        },
+      ],
+      [
+        'live-new-proj',
+        {
+          id: 'live-new-proj',
+          title: '实时新建项目',
+          status: 'in_review',
+          taskDir: path.join(tempRoot, 'win', 'tasks', 'live-new-proj'),
+          repos: [],
+          sessions: [],
+        },
+      ],
+    ]);
+    for (const task of nodeTasks.values()) {
+      fs.mkdirSync(task.taskDir, { recursive: true });
+    }
+
+    const nodeAgents = new Map<string, any>([
+      [
+        'win-pm',
+        {
+          id: 'win-pm',
+          nodeId: 'local',
+          name: 'Win PM',
+          role: '项目经理',
+          provider: 'codex',
+          sessionId: 'sess-win-pm',
+          avatarPokemonId: 384,
+          workspaceDir: path.join(tempRoot, 'win', 'agents', 'win-pm'),
+          launchCwd: path.join(tempRoot, 'win', 'agents', 'win-pm'),
+          status: 'active',
+        },
+      ],
+      [
+        'win-dev',
+        {
+          id: 'win-dev',
+          nodeId: 'local',
+          name: 'Win 成员',
+          role: '算法全栈',
+          provider: 'codex',
+          sessionId: null,
+          avatarPokemonId: 133,
+          workspaceDir: path.join(tempRoot, 'win', 'agents', 'win-dev'),
+          launchCwd: path.join(tempRoot, 'win', 'agents', 'win-dev'),
+          status: 'active',
+        },
+      ],
+    ]);
+    for (const ag of nodeAgents.values()) {
+      fs.mkdirSync(ag.workspaceDir, { recursive: true });
+    }
+
+    const nodeTasksService = {
+      readTask: async (taskId: string) => nodeTasks.get(taskId) ?? null,
+      bindSession: async () => null,
+    } as never;
+    const nodeAgentsRepo = {
+      listAgents: () => [...nodeAgents.values()],
+      getAgent: (id: string) => nodeAgents.get(id) ?? null,
+      updateAgent: (id: string, patch: Record<string, unknown>) => {
+        const cur = nodeAgents.get(id);
+        if (!cur) return null;
+        const next = { ...cur, ...patch };
+        nodeAgents.set(id, next);
+        return next;
+      },
+    } as never;
+
+    const nodeService = createGroupChatService({
+      repository: nodeStore.repository,
+      tasksService: nodeTasksService,
+      agentsRepository: nodeAgentsRepo,
+      workbenchRoot: path.join(tempRoot, 'win'),
+      getNodeName: () => 'Win工作机',
+    });
+    const hubService = createGroupChatService({
+      repository: hubStore.repository,
+      workbenchRoot: path.join(tempRoot, 'mac'),
+      getNodeName: () => 'Mac-Hub',
+    });
+
+    // Mac Hub already has its own `project:local:friday-desktop` — Win's `friday-desktop` MUST NOT collide!
+    hubService.ensureProjectGroupChannel({
+      projectId: 'friday-desktop',
+      projectTitle: 'Mac 桌面端',
+      avatar: 'badge:boulder',
+      members: [
+        { agentId: 'mac-eng', taskId: 'friday-desktop', sessionId: 'sess-mac-1', name: 'Mac 工程', memberRole: 'pm', avatarPokemonId: 7 },
+      ],
+    });
+
+    // Pre-create 2 active + 2 inactive project groups on Win BEFORE Hub connects (all with 0 messages!).
+    nodeService.ensureProjectGroupChannel({
+      projectId: 'ai-draw',
+      projectTitle: 'ai出图项目',
+      avatar: 'badge:volcano',
+      members: [
+        { agentId: 'win-pm', taskId: 'ai-draw', sessionId: 'sess-win-pm', name: 'Win PM', memberRole: 'pm', avatarPokemonId: 384 },
+        { agentId: 'win-dev', taskId: 'ai-draw', sessionId: null, name: 'Win 成员', memberRole: 'member', avatarPokemonId: 133 },
+      ],
+    });
+    nodeService.ensureProjectGroupChannel({
+      projectId: 'friday-desktop',
+      projectTitle: 'Win 桌面端',
+      avatar: 'badge:thunder',
+      members: [
+        { agentId: 'win-desk', taskId: 'friday-desktop', sessionId: 'sess-win-desk', name: 'Win 桌面', memberRole: 'pm', avatarPokemonId: 25 },
+      ],
+    });
+    nodeService.ensureProjectGroupChannel({
+      projectId: 'old-done',
+      projectTitle: '已完成旧项目',
+      members: [{ agentId: 'win-pm', taskId: 'old-done', sessionId: 'sess-win-pm', name: 'Win PM', memberRole: 'pm' }],
+    });
+    nodeService.ensureProjectGroupChannel({
+      projectId: 'old-archived',
+      projectTitle: '已归档旧项目',
+      members: [{ agentId: 'win-pm', taskId: 'old-archived', sessionId: 'sess-win-pm', name: 'Win PM', memberRole: 'pm' }],
+    });
+
+    const nodeDispatches: Array<{ taskId: string; sessionId?: string; cwd: string; prompt: string }> = [];
+    const nodeCoordinator = createGroupChatCoordinator({
+      workbenchRoot: path.join(tempRoot, 'win'),
+      groupChatService: nodeService,
+      tasksService: nodeTasksService,
+      agentsRepository: nodeAgentsRepo,
+      broadcastAgentsUpdated: () => undefined,
+      listTaskPtySnapshots: () => [],
+      listAllPtySnapshots: () => [],
+      dispatchPty: (input) => {
+        nodeDispatches.push({
+          taskId: input.taskId,
+          sessionId: input.sessionId,
+          cwd: input.cwd,
+          prompt: input.prompt,
+        });
+        const boundId = input.sessionId ?? 'sess-win-dev-new';
+        if (!input.sessionId) {
+          input.onSessionBound?.(boundId);
+        }
+        return {
+          status: input.sessionId ? 'reused' : 'created',
+          ptyKey: `task:${input.taskId}:${input.provider}:${boundId}`,
+          sessionId: boundId,
+          provider: input.provider,
+          cwd: input.cwd,
+        };
+      },
+      subscribePtyLifecycle: () => () => undefined,
+      pollIntervalMs: 0,
+      wakeupDebounceMs: 0,
+    });
+
+    const nodeSync = createGroupChatSyncManager({ groupChatService: nodeService });
+    const nodeServer = await startNodeSyncServer({
+      expectedToken: 'sync-proj-token',
+      onSyncSocket: (ws) => nodeSync.handleSyncConnection(ws),
+    });
+
+    const remoteNode: StoredRemoteNode = {
+      id: 'node-win',
+      name: 'Win工作机',
+      url: nodeServer.baseUrl,
+      token: 'sync-proj-token',
+      insecureTls: false,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    };
+    const hubSync = createGroupChatSyncManager({
+      groupChatService: hubService,
+      nodesService: {
+        listStoredRemoteNodes: () => [remoteNode],
+        onNodesChanged: () => () => undefined,
+      },
+      initialBackoffMs: 40,
+      maxBackoffMs: 120,
+    });
+
+    try {
+      nodeCoordinator.start();
+      nodeSync.start();
+      hubSync.start();
+
+      // 1. Handshake automatically syncs active empty Win project groups to Hub under `project:node-win:<taskId>`.
+      await waitForCondition(() =>
+        Boolean(
+          hubService.repository.getChannelById('project:node-win:ai-draw')
+          && hubService.repository.getChannelById('project:node-win:friday-desktop'),
+        ),
+      );
+
+      // Inactive (`done` / `archived`) Win project groups MUST NOT be synced to Hub!
+      assert.equal(hubService.repository.getChannelById('project:node-win:old-done'), null);
+      assert.equal(hubService.repository.getChannelById('project:node-win:old-archived'), null);
+
+      // Mac's own `project:local:friday-desktop` remains completely untouched and distinct!
+      const macDesktop = hubService.repository.getChannelById('project:local:friday-desktop');
+      const winDesktop = hubService.repository.getChannelById('project:node-win:friday-desktop');
+      assert.equal(macDesktop?.title, 'Mac 桌面端 · 项目群');
+      assert.equal(macDesktop?.avatar, 'badge:boulder');
+      assert.equal(winDesktop?.title, 'Win 桌面端 · 项目群');
+      assert.equal(winDesktop?.avatar, 'badge:thunder');
+
+      // Rewritten participants preserve `nodeId: 'node-win'`, key prefix, `memberRole`, `agentId`, and `avatarPokemonId`.
+      const hubAiDraw = hubService.repository.getChannelById('project:node-win:ai-draw')!;
+      assert.equal(hubAiDraw.avatar, 'badge:volcano');
+      const hubWinPm = hubAiDraw.participants.find((p) => p.agentId === 'win-pm');
+      const hubWinDev = hubAiDraw.participants.find((p) => p.agentId === 'win-dev');
+      assert.equal(hubWinPm?.nodeId, 'node-win');
+      assert.equal(hubWinPm?.key, 'session:node-win:ai-draw:sess-win-pm');
+      assert.equal(hubWinPm?.memberRole, 'pm');
+      assert.equal(hubWinPm?.avatarPokemonId, 384);
+      assert.equal(hubWinDev?.nodeId, 'node-win');
+      assert.equal(hubWinDev?.key, 'agent:node-win:win-dev');
+      assert.equal(hubWinDev?.avatarPokemonId, 133);
+
+      // 2. Live upsert: creating a new active project group on Win pushes `channel_upsert` to Hub immediately!
+      nodeService.ensureProjectGroupChannel({
+        projectId: 'live-new-proj',
+        projectTitle: '实时新建项目',
+        avatar: 'badge:marsh',
+        members: [
+          { agentId: 'win-pm', taskId: 'live-new-proj', sessionId: 'sess-win-pm', name: 'Win PM', memberRole: 'pm', avatarPokemonId: 384 },
+        ],
+      });
+      await waitForCondition(() => Boolean(hubService.repository.getChannelById('project:node-win:live-new-proj')));
+      assert.equal(hubService.repository.getChannelById('project:node-win:live-new-proj')?.avatar, 'badge:marsh');
+
+      // 3. Boss on Hub posts unmentioned message in `project:node-win:ai-draw`:
+      //    Hub forwards downstream -> Win stores in `project:local:ai-draw` (NO duplicate `project:node-win:ai-draw` on Win!)
+      //    and wakes Win's default PM (`sess-win-pm`).
+      await hubService.sendMessage({
+        channelId: 'project:node-win:ai-draw',
+        senderType: 'user',
+        content: '出图进度同步一下',
+      });
+      await waitForCondition(() => nodeDispatches.length === 1);
+      assert.equal(nodeService.repository.getChannelById('project:node-win:ai-draw'), null);
+      assert.equal(nodeService.readMessages({ channelId: 'project:local:ai-draw', limit: 10 }).messages.length, 1);
+      assert.equal(nodeDispatches[0].taskId, 'ai-draw');
+      assert.equal(nodeDispatches[0].sessionId, 'sess-win-pm');
+      assert.ok(nodeDispatches[0].prompt.includes('出图进度同步一下'));
+
+      // 4. Win PM replies in `project:local:ai-draw` -> Hub maps reply back into `project:node-win:ai-draw`!
+      await nodeService.sendMessage({
+        channelId: 'project:local:ai-draw',
+        senderType: 'member',
+        taskId: 'ai-draw',
+        sessionId: 'sess-win-pm',
+        senderName: 'Win PM',
+        content: '收到，Flux 出图管线已跑通',
+      });
+      await waitForCondition(
+        () => hubService.readMessages({ channelId: 'project:node-win:ai-draw', limit: 10 }).messages.length === 2,
+      );
+      const hubMsgs = hubService.readMessages({ channelId: 'project:node-win:ai-draw', limit: 10 }).messages;
+      assert.equal(hubMsgs[1].nodeId, 'node-win');
+      assert.equal(hubMsgs[1].content, '收到，Flux 出图管线已跑通');
+      // Zero duplicate `project:local:ai-draw` created on Hub!
+      assert.equal(hubService.repository.getChannelById('project:local:ai-draw'), null);
+
+      // 5. Boss on Hub @mentions sessionless Win dev (`agent:node-win:win-dev`) -> wakes ONLY `win-dev` in its workspace!
+      await hubService.sendMessage({
+        channelId: 'project:node-win:ai-draw',
+        senderType: 'user',
+        content: '@Win 成员 帮看下显存占用',
+        mentions: ['agent:node-win:win-dev'],
+      });
+      await waitForCondition(() => nodeDispatches.length === 2);
+      assert.equal(nodeDispatches[1].taskId, 'ai-draw');
+      assert.equal(nodeDispatches[1].sessionId, undefined);
+      assert.equal(nodeDispatches[1].cwd, nodeAgents.get('win-dev').workspaceDir);
+      assert.ok(nodeDispatches[1].prompt.includes('帮看下显存占用'));
+    } finally {
+      nodeCoordinator.stop();
       hubSync.stop();
       nodeSync.stop();
       await nodeServer.close();

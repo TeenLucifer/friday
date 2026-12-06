@@ -48,7 +48,7 @@ import {
   type TaskProjectMemberRecord,
 } from '@/modules/tasks/utils/taskBoardApi';
 import { authenticatedFetch, readApiJson } from '@/shared/api';
-import { isRemoteNodeId, normalizeNodeId, withNodeApiPrefix } from '@/shared/nodeRouting';
+import { isRemoteNodeId, LOCAL_NODE_ID, normalizeNodeId, withNodeApiPrefix } from '@/shared/nodeRouting';
 import {
   FridaySelect,
   PixelFolderIcon,
@@ -198,6 +198,9 @@ export default function TaskDetailDrawer({
   const safeStatus = normalizeBoardTaskStatus(task.status);
   const isTopLevelProject = !task.parentId;
   const isFriday = task.id === '_friday';
+  const taskNodeId = isFriday
+    ? LOCAL_NODE_ID
+    : normalizeNodeId((task as { nodeId?: string | null }).nodeId ?? activeNodeId);
 
   const [titleDraft, setTitleDraft] = useState(task.title);
   const [savingTitle, setSavingTitle] = useState(false);
@@ -1329,7 +1332,7 @@ export default function TaskDetailDrawer({
             <div className="flex flex-wrap gap-1.5">
               <button
                 type="button"
-                onClick={() => workspaceActions.openTaskFile(joinTaskDocPath(task.taskDir, 'AGENTS.md'))}
+                onClick={() => workspaceActions.openTaskFile(joinTaskDocPath(task.taskDir, 'AGENTS.md'), taskNodeId)}
                 className="inline-flex items-center gap-1 rounded border border-border/70 bg-background/70 px-2 py-1 font-mono text-[11px] text-foreground/85 transition-colors hover:border-primary/50 hover:text-primary"
               >
                 <FileText className="h-3 w-3 text-primary/80" />
@@ -1337,7 +1340,7 @@ export default function TaskDetailDrawer({
               </button>
               <button
                 type="button"
-                onClick={() => workspaceActions.openTaskFile(task.readmePath || joinTaskDocPath(task.taskDir, 'README.md'))}
+                onClick={() => workspaceActions.openTaskFile(task.readmePath || joinTaskDocPath(task.taskDir, 'README.md'), taskNodeId)}
                 className="inline-flex items-center gap-1 rounded border border-border/70 bg-background/70 px-2 py-1 font-mono text-[11px] text-foreground/85 transition-colors hover:border-primary/50 hover:text-primary"
               >
                 <FileText className="h-3 w-3 text-primary/80" />
@@ -1345,7 +1348,7 @@ export default function TaskDetailDrawer({
               </button>
               <button
                 type="button"
-                onClick={() => workspaceActions.openTaskFile(joinTaskDocPath(task.taskDir, 'SUMMARY.md'))}
+                onClick={() => workspaceActions.openTaskFile(joinTaskDocPath(task.taskDir, 'SUMMARY.md'), taskNodeId)}
                 className="inline-flex items-center gap-1 rounded border border-border/70 bg-background/70 px-2 py-1 font-mono text-[11px] text-foreground/85 transition-colors hover:border-primary/50 hover:text-primary"
               >
                 <FileText className="h-3 w-3 text-primary/80" />
@@ -1369,7 +1372,7 @@ export default function TaskDetailDrawer({
                     key={artifact.id}
                     type="button"
                     title={artifact.path}
-                    onClick={() => workspaceActions.openTaskFile(artifact.path)}
+                    onClick={() => workspaceActions.openTaskFile(artifact.path, taskNodeId)}
                     className="inline-flex max-w-full items-center gap-1 rounded border border-border/60 bg-muted/40 px-2 py-0.5 font-mono text-[11px] text-muted-foreground hover:border-primary/50 hover:text-primary"
                   >
                     <FileText className="h-3 w-3 shrink-0" />

@@ -7,11 +7,14 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testi
 import { afterEach, beforeEach, test, vi } from 'vitest';
 
 import { hydrateMembersWithAgentAvatarIndex } from '@/modules/group-chat/agentAvatarIndex';
+import { groupSessionMembersByTask } from '@/modules/group-chat/taskMemberAggregation';
 import {
   AGENT_POKEMON_POOL,
   buildAgentAvatarIndex,
   buildMentionCandidates,
   clearAssetImageUrlCache,
+  formatCompactNodeTag,
+  formatOwnerDisplayName,
   FRIDAY_POKEMON,
   getMemberBusyKey,
   getPokemonAvatarById,
@@ -106,6 +109,7 @@ const mockFetchArtifactImage = vi.fn();
 const mockAuthenticatedFetch = vi.fn();
 const createdSockets: MockSocketInstance[] = [];
 let mockLiveBusySessionIds: ReadonlySet<string> = new Set();
+let mockActiveNodeId = 'local';
 
 const SAMPLE_CHANNELS: GroupChannelSummary[] = [
   {
@@ -307,8 +311,8 @@ vi.mock('@/modules/tasks/context/TasksContext', () => ({
   useTasks: () => ({
     tasks: SAMPLE_TASKS,
     localFridayTask: SAMPLE_TASKS[0],
-    activeNodeId: 'local',
-    focusedNodeId: 'local',
+    activeNodeId: mockActiveNodeId,
+    focusedNodeId: mockActiveNodeId,
     availableRepos: [{ name: 'claudecodeui', path: '/workbench/claudecodeui', projectId: 'p1' }],
     workbenchRoot: '/workbench',
     selectedTaskId: '_friday',
@@ -393,6 +397,7 @@ beforeEach(() => {
   mockAuthenticatedFetch.mockReset();
   mockAuthenticatedFetch.mockImplementation(async () => makeJsonResponse({ ok: true }));
   mockLiveBusySessionIds = new Set();
+  mockActiveNodeId = 'local';
 
   mockUploadImages.mockImplementation(async (formData: FormData) => {
     const uploadedFiles = formData.getAll('images') as File[];
@@ -2158,20 +2163,24 @@ test('auto-routes cross-machine Windows/Mac artifact paths to the owning node an
       'node-win',
     ]);
 
-    // 3. Single-repo relative path gets prefixed with `claudecodeui/`; already-prefixed & `tasks/` stay untouched.
+    // 3. Single-repo relative path gets prefixed with `claudecodeui/`; already-prefixed & `tasks/` stay untouched,
+    //    and local attachments always pass explicit `'local'` nodeId (never omitting nodeId to fall back to activeNodeId).
     fireEvent.click(screen.getByRole('button', { name: 'GroupChatSidebar.tsx' }));
     assert.deepEqual(mockOpenTaskFile.mock.calls.at(-1), [
       'claudecodeui/src/modules/group-chat/GroupChatSidebar.tsx',
+      'local',
     ]);
 
     fireEvent.click(screen.getByRole('button', { name: 'api.ts' }));
     assert.deepEqual(mockOpenTaskFile.mock.calls.at(-1), [
       'claudecodeui/src/shared/api.ts',
+      'local',
     ]);
 
     fireEvent.click(screen.getByRole('button', { name: 'README.md' }));
     assert.deepEqual(mockOpenTaskFile.mock.calls.at(-1), [
       'tasks/friday-group-chat/README.md',
+      'local',
     ]);
 
     // 4. Mac /Users/... image attached on a Windows ('node-win') message auto-routes back to 'local'.
@@ -3918,6 +3927,7 @@ test('GroupChatProvider overlays live busySessionIds onto members in 0ms and ref
   // 2. Session leaves busySessionIds -> immediately reverts to idle AND triggers debounced refreshMembers() (~300ms).
   const memberCallsBeforeExit = mockListMembers.mock.calls.length;
   mockLiveBusySessionIds = new Set();
+  mockActiveNodeId = 'local';
   rerender(
     <GroupChatProvider>
       <LiveChannelList />
@@ -6674,9 +6684,9 @@ test('separates people vs projects in chat headers: DM shows personal workspaceD
     path: '/workbench/agents/pet-collar-pm',
   });
   fireEvent.click(within(personalActions).getByRole('button', { name: 'AGENTS.md' }));
-  assert.equal(mockOpenTaskFile.mock.calls.at(-1)?.[0], '/workbench/agents/pet-collar-pm/AGENTS.md');
+  assert.deepEqual(mockOpenTaskFile.mock.calls.at(-1), ['/workbench/agents/pet-collar-pm/AGENTS.md', 'local']);
   fireEvent.click(within(personalActions).getByRole('button', { name: 'memory' }));
-  assert.equal(mockOpenTaskFile.mock.calls.at(-1)?.[0], '/workbench/agents/pet-collar-pm/memory.md');
+  assert.deepEqual(mockOpenTaskFile.mock.calls.at(-1), ['/workbench/agents/pet-collar-pm/memory.md', 'local']);
 
   // 2. Remote Win DM: forwards `node-win` to toggleRepoDrawer and openTaskFile!
   fireEvent.click(screen.getByTestId(`chat-channel-item-${winDmId}`));
@@ -6716,7 +6726,7 @@ test('separates people vs projects in chat headers: DM shows personal workspaceD
     path: '/workbench/tasks/friday-group-chat',
   });
   fireEvent.click(within(projectActions).getByRole('button', { name: 'README' }));
-  assert.equal(mockOpenTaskFile.mock.calls.at(-1)?.[0], '/workbench/tasks/friday-group-chat/README.md');
+  assert.deepEqual(mockOpenTaskFile.mock.calls.at(-1), ['/workbench/tasks/friday-group-chat/README.md', 'local']);
 
   // 5. In project group, clicking a member row in the right members sidebar opens their terminal directly,
   //    while clicking the hover chat bubble icon starts a DM!
@@ -6742,4 +6752,553 @@ test('separates people vs projects in chat headers: DM shows personal workspaceD
     toNodeId: 'local',
     toSessionId: 'sess-pet-pm',
   });
+});
+
+test('DM picker uses role === 总控 instead of friday- prefix so Win 工程 4 号 appears and custom-named coordinator is recognized', async () => {
+  const agentIndex = buildAgentAvatarIndex([
+    {
+      id: 'chief-orchestrator',
+      nodeId: 'local',
+      nodeName: '本机',
+      name: '大管家',
+      sessionId: 'sess-chief',
+      role: '总控',
+      provider: 'agy',
+      status: 'active',
+      alive: true,
+      busy: false,
+      avatarPokemonId: 493,
+      projects: [{ projectId: 'ops-center', projectTitle: '总控中心' }],
+    },
+    {
+      id: 'friday-desktop-056fdd',
+      nodeId: 'node-win',
+      nodeName: 'Win工作机',
+      name: 'Win 工程 4 号',
+      sessionId: 'sess-win-eng4',
+      role: '工程全栈',
+      provider: 'codex',
+      status: 'active',
+      alive: true,
+      busy: false,
+      avatarPokemonId: 123,
+      projects: [{ projectId: 'friday-desktop', projectTitle: 'Friday Desktop' }],
+    },
+    {
+      id: 'friday-group-chat-a06f1a',
+      nodeId: 'local',
+      nodeName: '本机',
+      name: 'friday 工程 3 号',
+      sessionId: null,
+      role: '工程全栈',
+      provider: 'agy',
+      status: 'active',
+      alive: false,
+      busy: false,
+      avatarPokemonId: 113,
+      projects: [{ projectId: 'task-management', projectTitle: 'Agent 任务管理系统' }],
+    },
+    {
+      id: 'win-coord-ghost',
+      nodeId: 'node-win',
+      nodeName: 'Win工作机',
+      name: '远端总控幽灵',
+      sessionId: null,
+      role: '总控',
+      provider: 'agy',
+      status: 'active',
+      alive: false,
+      busy: false,
+      avatarPokemonId: 493,
+      projects: [],
+    },
+  ]);
+
+  const roster = groupSessionMembersByTask([], [], agentIndex);
+
+  const chief = roster.dmCandidates.find((c) => c.agentId === 'chief-orchestrator');
+  const winEng4 = roster.dmCandidates.find((c) => c.agentId === 'friday-desktop-056fdd');
+  const localEng3 = roster.dmCandidates.find((c) => c.agentId === 'friday-group-chat-a06f1a');
+  const remoteGhost = roster.dmCandidates.find((c) => c.agentId === 'win-coord-ghost');
+
+  assert.ok(chief, 'custom-named local role === 总控 agent must appear');
+  assert.equal(chief.isOwner, true);
+  assert.equal(chief.displayName, '大管家');
+
+  assert.ok(winEng4, 'Win 工程 4 号 (friday-desktop-056fdd) MUST appear in DM picker candidates');
+  assert.equal(winEng4.isOwner, false);
+  assert.equal(winEng4.nodeId, 'node-win');
+  assert.equal(winEng4.displayName, 'Win 工程 4 号');
+
+  assert.ok(localEng3, 'local friday-* non-coordinator must appear with isOwner === false');
+  assert.equal(localEng3.isOwner, false);
+
+  assert.equal(remoteGhost, undefined, 'remote role === 总控 ghost must still be filtered out');
+
+  render(
+    <GroupChatChannelSidebar
+      channels={[
+        {
+          id: 'group',
+          kind: 'group',
+          title: 'Agent 群聊',
+          participants: [],
+          lastMessageId: 0,
+          lastMessageAt: null,
+          lastMessagePreview: null,
+          lastSenderName: null,
+          unreadCount: 0,
+          createdAt: '2026-12-06T00:00:00.000Z',
+          updatedAt: '2026-12-06T00:00:00.000Z',
+        },
+      ]}
+      activeChannelId="group"
+      members={[]}
+      unassignedTasks={[]}
+      agentAvatarIndex={agentIndex}
+      onlineMemberCount={2}
+      onSelectChannel={() => undefined}
+      onStartDm={async () => null}
+    />,
+  );
+
+  fireEvent.click(screen.getByTestId('chat-new-dm-button'));
+  const dmMenu = screen.getByTestId('chat-new-dm-popover');
+  assert.ok(within(dmMenu).getByText('Win 工程 4 号'));
+  assert.ok(within(dmMenu).getByText(/大管家/));
+  assert.ok(within(dmMenu).getByText('群主'));
+  assert.ok(within(dmMenu).getByText('friday 工程 3 号'));
+  assert.equal(within(dmMenu).queryByText('远端总控幽灵'), null);
+});
+
+test('Mac client switched to WIN view explicitly passes local nodeId when opening Mac message attachments and header docs', async () => {
+  mockActiveNodeId = 'node-win';
+  const projectGroupId = 'project:local:friday-group-chat';
+
+  mockListChannels.mockResolvedValue(
+    makeJsonResponse({
+      channels: [
+        {
+          id: projectGroupId,
+          kind: 'group',
+          title: '宠物项圈 · 项目群',
+          participants: [],
+          createdAt: '2026-12-06T00:00:00.000Z',
+          updatedAt: '2026-12-06T10:50:00.000Z',
+          lastMessageId: 1200,
+          lastMessagePreview: '请查看运营交接文档',
+          lastMessageAt: '2026-12-06T10:50:00.000Z',
+          lastSenderName: '宠物项圈PM',
+          unreadCount: 0,
+        },
+      ],
+      totalUnreadCount: 0,
+    }),
+  );
+
+  mockListMessages.mockResolvedValue(
+    makeJsonResponse({
+      channelId: projectGroupId,
+      messages: [
+        {
+          id: 1200,
+          msgUid: 'uid-1200',
+          channelId: projectGroupId,
+          senderType: 'member',
+          senderName: '宠物项圈PM',
+          nodeId: 'local',
+          nodeName: '王锦涛的MacBook Air',
+          taskId: 'friday-group-chat',
+          taskTitle: '宠物项圈',
+          sessionId: 'sess-pet',
+          provider: 'codex',
+          kind: 'chat',
+          background: null,
+          conclusion: null,
+          content: '请查看最新交接文档',
+          artifacts: ['/Users/wangjintao/workbench/宠物项圈/运营交接.md'],
+          attachments: [
+            {
+              kind: 'file',
+              nodeId: 'local',
+              path: '/Users/wangjintao/workbench/宠物项圈/运营交接.md',
+              name: '运营交接.md',
+            },
+          ],
+          mentions: [],
+          needsUserAttention: false,
+          createdAt: '2026-12-06T10:50:00.000Z',
+        },
+      ],
+      hasMore: false,
+      latestId: 1200,
+      unreadCount: 0,
+      totalUnreadCount: 0,
+    }),
+  );
+
+  renderWorkspaceGroupChat({ initialTabOpen: true, withChannelSidebar: true });
+
+  const projectRow = await screen.findByTestId(`chat-channel-item-${projectGroupId}`);
+  fireEvent.click(projectRow);
+
+  const docButton = await screen.findByRole('button', { name: '运营交接.md' });
+  fireEvent.click(docButton);
+  assert.deepEqual(mockOpenTaskFile.mock.calls.at(-1), [
+    '/Users/wangjintao/workbench/宠物项圈/运营交接.md',
+    'local',
+  ]);
+
+  const projectActions = await screen.findByTestId('task-context-quick-actions');
+  fireEvent.click(within(projectActions).getByRole('button', { name: 'README' }));
+  assert.deepEqual(mockOpenTaskFile.mock.calls.at(-1), [
+    '/workbench/tasks/friday-group-chat/README.md',
+    'local',
+  ]);
+});
+
+test('Windows client (DESKTOP-TAC2FP7) routes synced Mac /Users/... attachment to remote Mac node instead of local', async () => {
+  mockListMembers.mockResolvedValue(
+    makeJsonResponse({
+      members: SAMPLE_MEMBERS,
+      unassignedTasks: [],
+      nodes: [
+        { nodeId: 'local', nodeName: 'DESKTOP-TAC2FP7', reachable: true, isLocal: true },
+        { nodeId: 'node-mac', nodeName: '王锦涛的MacBook Air', reachable: true, isLocal: false },
+      ],
+      queriedAt: '2026-12-06T10:52:00.000Z',
+    }),
+  );
+
+  mockListMessages.mockResolvedValue(
+    makeJsonResponse({
+      channelId: 'group',
+      messages: [
+        {
+          id: 1201,
+          msgUid: 'uid-1201',
+          channelId: 'group',
+          senderType: 'member',
+          senderName: '宠物项圈PM',
+          nodeId: 'node-mac',
+          nodeName: '王锦涛的MacBook Air',
+          taskId: 'pet-collar',
+          taskTitle: '宠物项圈',
+          sessionId: 'sess-pet',
+          provider: 'codex',
+          kind: 'chat',
+          background: null,
+          conclusion: null,
+          content: '从 Mac 同步过来的文档：',
+          artifacts: ['/Users/wangjintao/workbench/宠物项圈/运营交接.md'],
+          mentions: [],
+          needsUserAttention: false,
+          createdAt: '2026-12-06T10:52:00.000Z',
+        },
+      ],
+      hasMore: false,
+      latestId: 1201,
+      unreadCount: 0,
+      totalUnreadCount: 0,
+    }),
+  );
+
+  renderWorkspaceGroupChat({ initialTabOpen: true });
+
+  const docButton = await screen.findByRole('button', { name: '运营交接.md' });
+  fireEvent.click(docButton);
+  assert.deepEqual(mockOpenTaskFile.mock.calls.at(-1), [
+    '/Users/wangjintao/workbench/宠物项圈/运营交接.md',
+    'node-mac',
+  ]);
+});
+
+test('formatOwnerDisplayName and group-chat UI never stack duplicate 星期五 · 星期五 prefixes', async () => {
+  assert.equal(formatOwnerDisplayName('星期五 · high'), '星期五 · high');
+  assert.equal(formatOwnerDisplayName('星期五 · 星期五 · high'), '星期五 · high');
+  assert.equal(formatOwnerDisplayName('星期五-high'), '星期五 · high');
+  assert.equal(formatOwnerDisplayName('high'), '星期五 · high');
+  assert.equal(formatOwnerDisplayName('星期五'), '星期五');
+  assert.equal(formatOwnerDisplayName('星期五 · 星期五'), '星期五');
+  assert.equal(formatOwnerDisplayName(''), '星期五');
+  assert.equal(formatOwnerDisplayName(null), '星期五');
+  assert.equal(formatOwnerDisplayName(undefined), '星期五');
+
+  const ownerDmId = 'dm:session:local:_friday:friday-1__user:local';
+  const twoAgentDmId = 'dm:session:local:_friday:friday-1__session:local:friday-group-chat:sess-2';
+  const ownerParticipant = {
+    key: 'session:local:_friday:friday-1',
+    kind: 'owner' as const,
+    nodeId: 'local',
+    nodeName: '王锦涛的MacBook Air',
+    taskId: '_friday',
+    taskTitle: '星期五',
+    sessionId: 'friday-1',
+    sessionLabel: '星期五 · high',
+    label: '星期五 · high',
+  };
+  const engParticipant = {
+    key: 'session:local:friday-group-chat:sess-2',
+    kind: 'session' as const,
+    nodeId: 'local',
+    nodeName: '王锦涛的MacBook Air',
+    taskId: 'friday-group-chat',
+    taskTitle: 'Agent 任务管理系统',
+    sessionId: 'sess-2',
+    sessionLabel: '工程 2 号',
+    label: '工程 2 号',
+  };
+
+  const ownerDmChannel: GroupChannelSummary = {
+    id: ownerDmId,
+    kind: 'dm',
+    title: '星期五 · high',
+    participants: [
+      { key: 'user:local', kind: 'user', nodeId: 'local', label: '我' },
+      ownerParticipant,
+    ],
+    createdAt: '2026-12-06T00:00:00.000Z',
+    updatedAt: '2026-12-06T11:20:00.000Z',
+    lastMessageId: 1301,
+    lastMessagePreview: '已检查完毕',
+    lastMessageAt: '2026-12-06T11:20:00.000Z',
+    lastSenderName: '星期五 · high',
+    unreadCount: 0,
+  };
+  const twoAgentDmChannel: GroupChannelSummary = {
+    id: twoAgentDmId,
+    kind: 'dm',
+    title: '星期五 ↔ 工程 2 号',
+    participants: [ownerParticipant, engParticipant],
+    createdAt: '2026-12-06T00:00:00.000Z',
+    updatedAt: '2026-12-06T11:21:00.000Z',
+    lastMessageId: 1302,
+    lastMessagePreview: '请修一下标题叠字',
+    lastMessageAt: '2026-12-06T11:21:00.000Z',
+    lastSenderName: '星期五 · high',
+    unreadCount: 0,
+  };
+
+  assert.equal(resolveChannelDisplay(ownerDmChannel).title, '星期五 · high');
+
+  mockListChannels.mockResolvedValue(
+    makeJsonResponse({
+      channels: [ownerDmChannel, twoAgentDmChannel],
+      totalUnreadCount: 0,
+    }),
+  );
+  mockListMembers.mockResolvedValue(
+    makeJsonResponse({
+      members: [
+        {
+          memberId: 'local:_friday:friday-1',
+          role: 'owner',
+          nodeId: 'local',
+          nodeName: '王锦涛的MacBook Air',
+          taskId: '_friday',
+          taskTitle: '星期五',
+          sessionId: 'friday-1',
+          sessionLabel: '星期五 · high',
+          provider: 'agy',
+          repos: [],
+          alive: true,
+          busy: false,
+          mentionHandle: '@星期五',
+        },
+        {
+          memberId: 'local:friday-group-chat:sess-2',
+          role: 'member',
+          nodeId: 'local',
+          nodeName: '王锦涛的MacBook Air',
+          taskId: 'friday-group-chat',
+          taskTitle: 'Agent 任务管理系统',
+          sessionId: 'sess-2',
+          sessionLabel: '工程 2 号',
+          provider: 'agy',
+          repos: ['friday'],
+          alive: true,
+          busy: false,
+          mentionHandle: '@工程2号',
+        },
+      ],
+      unassignedTasks: [],
+      nodes: [{ nodeId: 'local', nodeName: '王锦涛的MacBook Air', reachable: true, isLocal: true }],
+      queriedAt: '2026-12-06T11:25:00.000Z',
+    }),
+  );
+  mockListMessages.mockImplementation(async (params?: { channelId?: string }) =>
+    makeJsonResponse({
+      channelId: params?.channelId || ownerDmId,
+      messages: [
+        {
+          id: 1301,
+          msgUid: 'uid-1301',
+          channelId: params?.channelId || ownerDmId,
+          senderType: 'owner',
+          senderName: '星期五',
+          nodeId: 'local',
+          nodeName: '王锦涛的MacBook Air',
+          taskId: '_friday',
+          taskTitle: '星期五',
+          sessionId: 'friday-1',
+          provider: 'agy',
+          kind: 'chat',
+          background: null,
+          conclusion: null,
+          content: '收到，马上核对。',
+          artifacts: [],
+          mentions: [],
+          needsUserAttention: false,
+          createdAt: '2026-12-06T11:20:00.000Z',
+        },
+      ],
+      hasMore: false,
+      latestId: 1301,
+      unreadCount: 0,
+      totalUnreadCount: 0,
+    }),
+  );
+
+  renderWorkspaceGroupChat({ initialTabOpen: true, withChannelSidebar: true });
+
+  // 1. User ↔ Owner DM: sidebar item, header title, and message card all show single-layer `星期五 · high`.
+  const ownerDmRow = await screen.findByTestId(`chat-channel-item-${ownerDmId}`);
+  assert.equal(ownerDmRow.textContent?.includes('星期五 · 星期五'), false);
+  assert.ok(ownerDmRow.textContent?.includes('星期五 · high'));
+  fireEvent.click(ownerDmRow);
+
+  const headerTitle = await screen.findByTestId('chat-active-channel-title');
+  assert.equal(headerTitle.textContent?.includes('星期五 · 星期五'), false);
+  assert.ok(headerTitle.textContent?.includes('星期五 · high'));
+  assert.equal(document.body.textContent?.includes('星期五 · 星期五'), false);
+
+  // 2. Two-agent DM (Friday ↔ 工程 2 号): opening owner terminal passes single-layer `星期五 · high`.
+  fireEvent.click(screen.getByTestId(`chat-channel-item-${twoAgentDmId}`));
+  const ownerTermBtn = await screen.findByTestId('chat-header-open-terminal-_friday-friday-1');
+  assert.equal(ownerTermBtn.getAttribute('aria-label'), '打开 星期五 · high 终端 CLI');
+  fireEvent.click(ownerTermBtn);
+  assert.equal(mockOpenTaskSession.mock.calls.at(-1)?.[0]?.label, '星期五 · high');
+  assert.equal(document.body.textContent?.includes('星期五 · 星期五'), false);
+});
+
+test('GroupChatMembersSidebar displays symmetric Mac and Win tags for both local and remote members from either host', () => {
+  const macHostNodes = [
+    { nodeId: 'local', nodeName: '王锦涛的MacBook Air', reachable: true, isLocal: true },
+    { nodeId: 'node-63b0110dc139', nodeName: 'DESKTOP-TAC2FP7', reachable: true, isLocal: false },
+  ];
+  const winHostNodes = [
+    { nodeId: 'local', nodeName: 'DESKTOP-TAC2FP7', reachable: true, isLocal: true },
+    { nodeId: 'node-mac-air', nodeName: '王锦涛的MacBook Air', reachable: true, isLocal: false },
+  ];
+
+  // Unit assertions for formatCompactNodeTag
+  assert.equal(formatCompactNodeTag('local', '本机', macHostNodes), 'Mac');
+  assert.equal(formatCompactNodeTag('local', '王锦涛的MacBook Air', macHostNodes), 'Mac');
+  assert.equal(formatCompactNodeTag('node-63b0110dc139', 'DESKTOP-TAC2FP7', macHostNodes), 'Win');
+  assert.equal(formatCompactNodeTag('local', '本机', winHostNodes), 'Win');
+  assert.equal(formatCompactNodeTag('node-mac-air', '王锦涛的MacBook Air', winHostNodes), 'Mac');
+  assert.equal(formatCompactNodeTag('node-darwin', 'darwin-arm64', []), 'Mac');
+  assert.equal(formatCompactNodeTag('node-linux', 'ubuntu-gpu-cluster', []), 'ubuntu-g…');
+
+  // 1. Rendered from Mac host: local Mac member shows `Mac`, remote Win member shows `Win`.
+  const macProjectChannel: GroupChannelSummary = {
+    id: 'project:local:task-management',
+    kind: 'group',
+    title: 'Agent 任务管理系统 · 项目群',
+    participants: [
+      {
+        key: 'session:local:task-management:sess-mac',
+        kind: 'session',
+        nodeId: 'local',
+        nodeName: '本机',
+        taskId: 'task-management',
+        taskTitle: 'Agent 任务管理系统',
+        sessionId: 'sess-mac',
+        sessionLabel: '工程 2 号',
+        label: '工程 2 号',
+      },
+      {
+        key: 'session:node-63b0110dc139:task-management:sess-win',
+        kind: 'session',
+        nodeId: 'node-63b0110dc139',
+        nodeName: 'DESKTOP-TAC2FP7',
+        taskId: 'task-management',
+        taskTitle: 'Agent 任务管理系统',
+        sessionId: 'sess-win',
+        sessionLabel: 'Win 工程 4 号',
+        label: 'Win 工程 4 号',
+      },
+    ],
+    createdAt: '2026-12-06T00:00:00.000Z',
+    updatedAt: '2026-12-06T11:25:00.000Z',
+    lastMessageId: 1,
+    lastMessagePreview: null,
+    lastMessageAt: null,
+    lastSenderName: null,
+    unreadCount: 0,
+  };
+
+  const { rerender } = render(
+    <GroupChatMembersSidebar
+      activeChannel={macProjectChannel}
+      members={[]}
+      unassignedTasks={[]}
+      nodes={macHostNodes}
+      isLoading={false}
+      onStartDm={async () => null}
+      onFocusTask={() => undefined}
+    />,
+  );
+
+  const macRow = screen.getByTestId('chat-member-row-local-task-management-sess-mac');
+  const winRow = screen.getByTestId('chat-member-row-node-63b0110dc139-task-management-sess-win');
+  assert.ok(within(macRow).getByText('Mac'));
+  assert.ok(within(winRow).getByText('Win'));
+
+  // 2. Rendered from Windows host: local Win member shows `Win`, remote Mac member shows concise `Mac` (NOT `王锦涛的Mac…`).
+  const winViewProjectChannel: GroupChannelSummary = {
+    ...macProjectChannel,
+    participants: [
+      {
+        key: 'session:local:task-management:sess-win-local',
+        kind: 'session',
+        nodeId: 'local',
+        nodeName: '本机',
+        taskId: 'task-management',
+        taskTitle: 'Agent 任务管理系统',
+        sessionId: 'sess-win-local',
+        sessionLabel: 'Win 工程 4 号',
+        label: 'Win 工程 4 号',
+      },
+      {
+        key: 'session:node-mac-air:task-management:sess-mac-remote',
+        kind: 'session',
+        nodeId: 'node-mac-air',
+        nodeName: '王锦涛的MacBook Air',
+        taskId: 'task-management',
+        taskTitle: 'Agent 任务管理系统',
+        sessionId: 'sess-mac-remote',
+        sessionLabel: '工程 2 号',
+        label: '工程 2 号',
+      },
+    ],
+  };
+
+  rerender(
+    <GroupChatMembersSidebar
+      activeChannel={winViewProjectChannel}
+      members={[]}
+      unassignedTasks={[]}
+      nodes={winHostNodes}
+      isLoading={false}
+      onStartDm={async () => null}
+      onFocusTask={() => undefined}
+    />,
+  );
+
+  const winLocalRow = screen.getByTestId('chat-member-row-local-task-management-sess-win-local');
+  const macRemoteRow = screen.getByTestId('chat-member-row-node-mac-air-task-management-sess-mac-remote');
+  assert.ok(within(winLocalRow).getByText('Win'));
+  assert.ok(within(macRemoteRow).getByText('Mac'));
+  assert.equal(macRemoteRow.textContent?.includes('王锦涛的Mac'), false);
 });

@@ -7,6 +7,13 @@ export type ArtifactRoutingNode = {
   status?: string;
   name?: string;
   displayName?: string;
+  hostname?: string;
+  machineName?: string;
+  remoteHostname?: string;
+};
+
+export type ResolveArtifactNodeOptions = {
+  localWorkbenchRoot?: string | null;
 };
 
 export type ArtifactRoutingTask = {
@@ -25,7 +32,50 @@ export type ResolvedArtifactTarget = {
 
 const WINDOWS_DRIVE_PATH_REGEX = /^[A-Za-z]:[\\/]/;
 const MAC_USERS_PATH_REGEX = /^\/Users\//;
-const WINDOWS_NODE_HINT_REGEX = /\bwin(?:dows)?\b|win/i;
+const WINDOWS_NODE_HINT_REGEX = /(?:^|[^a-z])win(?:dows)?|\b(?:desktop|laptop)-[a-z0-9-]+/i;
+const MAC_NODE_HINT_REGEX = /(?:^|[^a-z])(?:mac(?:book|os)?|darwin|imac|mbp|mba)(?:$|[^a-z])/i;
+
+/** Returns true when a node's metadata indicates a Windows host (e.g. `DESKTOP-*`, `Win工作机`, `node-win`). */
+export function isWindowsRoutingNode(node: ArtifactRoutingNode | null | undefined): boolean {
+  if (!node) return false;
+  return (
+    WINDOWS_NODE_HINT_REGEX.test(node.displayName || '')
+    || WINDOWS_NODE_HINT_REGEX.test(node.name || '')
+    || WINDOWS_NODE_HINT_REGEX.test(node.hostname || '')
+    || WINDOWS_NODE_HINT_REGEX.test(node.machineName || '')
+    || WINDOWS_NODE_HINT_REGEX.test(node.remoteHostname || '')
+    || WINDOWS_NODE_HINT_REGEX.test(node.id)
+  );
+}
+
+/** Returns true when a node's metadata indicates a macOS host. */
+function isMacRoutingNode(node: ArtifactRoutingNode | null | undefined): boolean {
+  if (!node) return false;
+  return (
+    MAC_NODE_HINT_REGEX.test(node.displayName || '')
+    || MAC_NODE_HINT_REGEX.test(node.name || '')
+    || MAC_NODE_HINT_REGEX.test(node.hostname || '')
+    || MAC_NODE_HINT_REGEX.test(node.machineName || '')
+    || MAC_NODE_HINT_REGEX.test(node.remoteHostname || '')
+    || MAC_NODE_HINT_REGEX.test(node.id)
+  );
+}
+
+/** Detects whether the current `'local'` client host is running Windows. */
+export function isLocalNodeWindows(
+  nodes: readonly ArtifactRoutingNode[],
+  localWorkbenchRoot?: string | null,
+): boolean {
+  const trimmedRoot = localWorkbenchRoot?.trim();
+  if (trimmedRoot) {
+    if (isWindowsDrivePath(trimmedRoot)) return true;
+    if (trimmedRoot.startsWith('/')) return false;
+  }
+  const localNode = nodes.find(
+    (node) => node.isLocal || normalizeNodeId(node.id) === LOCAL_NODE_ID,
+  );
+  return isWindowsRoutingNode(localNode);
+}
 
 /** Returns true when a file path starts with a Windows drive prefix such as `D:/...` or `C:\...`. */
 export function isWindowsDrivePath(filePath: string): boolean {
@@ -55,6 +105,9 @@ export function mergeRoutingNodes(
       status: node.status,
       name: node.name,
       displayName: node.displayName,
+      hostname: node.hostname,
+      machineName: node.machineName,
+      remoteHostname: node.remoteHostname,
     });
   }
 
@@ -81,37 +134,82 @@ export function pickPreferredRemoteNodeId(nodes: readonly ArtifactRoutingNode[])
   );
   if (remoteNodes.length === 0) return null;
 
-  const isWindowsHinted = (node: ArtifactRoutingNode) =>
-    WINDOWS_NODE_HINT_REGEX.test(node.displayName || '')
-    || WINDOWS_NODE_HINT_REGEX.test(node.name || '')
-    || WINDOWS_NODE_HINT_REGEX.test(node.id);
-
   const onlineNodes = remoteNodes.filter((node) => node.status === 'online');
   const pool = onlineNodes.length > 0 ? onlineNodes : remoteNodes;
-  const preferred = pool.find(isWindowsHinted) ?? pool[0];
+  const preferred = pool.find(isWindowsRoutingNode) ?? pool[0];
+  return preferred ? normalizeNodeId(preferred.id) : null;
+}
+
+/** Picks the best paired non-Windows remote node for cross-machine macOS artifacts (online + Mac-hinted first). */
+export function pickPreferredNonWindowsRemoteNodeId(nodes: readonly ArtifactRoutingNode[]): string | null {
+  const remoteNonWindows = nodes.filter(
+    (node) =>
+      !node.isLocal
+      && normalizeNodeId(node.id) !== LOCAL_NODE_ID
+      && !isWindowsRoutingNode(node),
+  );
+  if (remoteNonWindows.length === 0) return null;
+
+  const onlineNodes = remoteNonWindows.filter((node) => node.status === 'online');
+  const pool = onlineNodes.length > 0 ? onlineNodes : remoteNonWindows;
+  const preferred = pool.find(isMacRoutingNode) ?? pool[0];
   return preferred ? normalizeNodeId(preferred.id) : null;
 }
 
 /**
- * Resolves the authoritative node that actually owns `artifactPath`:
- * - macOS `/Users/...` paths always route to `'local'`;
- * - Windows drive paths (`D:/...`, `C:\...`) attached on `'local'` messages auto-route to the paired remote node;
+ * Resolves the authoritative node that actually owns `artifactPath` symmetrically across Mac ↔ Windows:
+ * - macOS `/Users/...` paths:
+ *   - if `baseNodeId` is a remote non-Windows node, preserve `baseNodeId`;
+ *   - if the local client is macOS, route to `'local'`;
+ *   - if the local client is Windows, route to the paired non-Windows remote node (or keep `baseNodeId`).
+ * - Windows drive paths (`D:/...`, `C:\...`):
+ *   - if `baseNodeId` is a remote Windows node (or unknown remote), preserve `baseNodeId`;
+ *   - if the local client is Windows, route to `'local'`;
+ *   - if the local client is macOS, route to the paired Windows remote node (or keep `baseNodeId`).
  * - all other paths preserve the message's normalized node ID.
  */
 export function resolveArtifactNodeId(
   artifactPath: string,
   messageNodeId: string | null | undefined,
   nodes: readonly ArtifactRoutingNode[],
+  options?: ResolveArtifactNodeOptions,
 ): string {
   const cleanPath = artifactPath.trim();
   const baseNodeId = normalizeNodeId(messageNodeId);
   if (!cleanPath) return baseNodeId;
 
+  const localIsWindows = isLocalNodeWindows(nodes, options?.localWorkbenchRoot);
+  const baseNode = nodes.find((node) => normalizeNodeId(node.id) === baseNodeId);
+
   if (isMacUsersPath(cleanPath)) {
-    return LOCAL_NODE_ID;
+    if (baseNodeId !== LOCAL_NODE_ID) {
+      if (!isWindowsRoutingNode(baseNode)) {
+        return baseNodeId;
+      }
+      if (!localIsWindows) {
+        return LOCAL_NODE_ID;
+      }
+      return pickPreferredNonWindowsRemoteNodeId(nodes) ?? baseNodeId;
+    }
+    if (!localIsWindows) {
+      return LOCAL_NODE_ID;
+    }
+    return pickPreferredNonWindowsRemoteNodeId(nodes) ?? baseNodeId;
   }
 
-  if (isWindowsDrivePath(cleanPath) && baseNodeId === LOCAL_NODE_ID) {
+  if (isWindowsDrivePath(cleanPath)) {
+    if (baseNodeId !== LOCAL_NODE_ID) {
+      if (baseNode && !isWindowsRoutingNode(baseNode)) {
+        if (localIsWindows) {
+          return LOCAL_NODE_ID;
+        }
+        return pickPreferredRemoteNodeId(nodes) ?? baseNodeId;
+      }
+      return baseNodeId;
+    }
+    if (localIsWindows) {
+      return LOCAL_NODE_ID;
+    }
     return pickPreferredRemoteNodeId(nodes) ?? baseNodeId;
   }
 
@@ -191,6 +289,7 @@ export function resolveMessageArtifactTarget(options: {
   messageNodeId?: string | null;
   taskId?: string | null;
   nodes: readonly ArtifactRoutingNode[];
+  localWorkbenchRoot?: string | null;
   getNodeTasksAndRepos?: (nodeId: string) => {
     tasks?: readonly ArtifactRoutingTask[];
     availableRepos?: readonly ArtifactRoutingRepo[];
@@ -200,6 +299,7 @@ export function resolveMessageArtifactTarget(options: {
     options.artifactPath,
     options.messageNodeId,
     options.nodes,
+    { localWorkbenchRoot: options.localWorkbenchRoot },
   );
   const context = options.getNodeTasksAndRepos?.(targetNodeId);
   const resolvedPath = resolveRelativeArtifactPath({

@@ -26,7 +26,7 @@ import {
   resolveMessageArtifactTarget,
 } from '@/modules/group-chat/artifactRouting';
 import {
-  getMemberBusyKey,
+  formatOwnerDisplayName,
   isProjectGroupChannel,
   resolveBusyChannelByMember,
   resolveChannelDisplay,
@@ -185,6 +185,7 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
     () => mergeRoutingNodes(workbenchNodes, memberNodes),
     [memberNodes, workbenchNodes],
   );
+  const localWorkbenchRoot = getNodeSnapshot?.(LOCAL_NODE_ID)?.workbenchRoot;
 
   const getNodeTasksAndRepos = useCallback(
     (nodeId: string) => {
@@ -626,14 +627,12 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
 
   const handleOpenArtifact = useCallback(
     (artifactPath: string, nodeId?: string) => {
-      const normalized = resolveArtifactNodeId(artifactPath, nodeId, routingNodes);
-      if (normalized === LOCAL_NODE_ID) {
-        workspaceActions.openTaskFile(artifactPath);
-      } else {
-        workspaceActions.openTaskFile(artifactPath, normalized);
-      }
+      const normalized = resolveArtifactNodeId(artifactPath, nodeId, routingNodes, {
+        localWorkbenchRoot,
+      });
+      workspaceActions.openTaskFile(artifactPath, normalized);
     },
-    [routingNodes, workspaceActions],
+    [localWorkbenchRoot, routingNodes, workspaceActions],
   );
 
   const handleFocusTask = useCallback(
@@ -1489,7 +1488,9 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
                     data-testid="chat-active-channel-title"
                     className="flex min-w-0 items-center text-[13px] font-semibold text-foreground"
                   >
-                    {primaryDmTarget.isOwner && primaryDmTarget.sessionLabel !== primaryDmTarget.taskTitle && (
+                    {primaryDmTarget.isOwner
+                      && primaryDmTarget.sessionLabel.trim() !== primaryDmTarget.taskTitle.trim()
+                      && !/^星期五(?:\s*[·-]|$)/.test(primaryDmTarget.sessionLabel.trim()) && (
                       <span className="max-w-[140px] shrink-0 truncate">
                         {primaryDmTarget.taskTitle}
                         {' · '}
@@ -1500,7 +1501,11 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
                       nodeId={primaryDmTarget.nodeId}
                       sessionId={primaryDmTarget.sessionId}
                       provider={primaryDmTarget.provider}
-                      currentLabel={primaryDmTarget.sessionLabel}
+                      currentLabel={
+                        primaryDmTarget.isOwner && /^星期五\s*[·-]/.test(primaryDmTarget.sessionLabel.trim())
+                          ? formatOwnerDisplayName(primaryDmTarget.sessionLabel)
+                          : primaryDmTarget.sessionLabel
+                      }
                       hasExplicitLabel={primaryDmTarget.hasExplicitLabel}
                       fallbackTitle={primaryDmTarget.sessionId.slice(0, 12)}
                       testIdPrefix="chat-header-session-rename"
@@ -1579,11 +1584,7 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
                   type="button"
                   onClick={() => {
                     const agentsPath = `${dmPersonalContext.cleanWorkspaceDir}/AGENTS.md`;
-                    if (dmPersonalContext.isRemote) {
-                      workspaceActions.openTaskFile(agentsPath, dmPersonalContext.nodeId);
-                    } else {
-                      workspaceActions.openTaskFile(agentsPath);
-                    }
+                    workspaceActions.openTaskFile(agentsPath, dmPersonalContext.nodeId || LOCAL_NODE_ID);
                   }}
                   title={`${dmPersonalContext.cleanWorkspaceDir}/AGENTS.md`}
                   className="inline-flex items-center gap-1 rounded border border-border/80 bg-card px-1.5 py-0.5 text-[10px] text-muted-foreground transition-colors hover:border-primary/50 hover:text-foreground"
@@ -1595,11 +1596,7 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
                   type="button"
                   onClick={() => {
                     const memoryPath = `${dmPersonalContext.cleanWorkspaceDir}/memory.md`;
-                    if (dmPersonalContext.isRemote) {
-                      workspaceActions.openTaskFile(memoryPath, dmPersonalContext.nodeId);
-                    } else {
-                      workspaceActions.openTaskFile(memoryPath);
-                    }
+                    workspaceActions.openTaskFile(memoryPath, dmPersonalContext.nodeId || LOCAL_NODE_ID);
                   }}
                   title={`${dmPersonalContext.cleanWorkspaceDir}/memory.md`}
                   className="inline-flex items-center gap-1 rounded border border-border/80 bg-card px-1.5 py-0.5 text-[10px] text-muted-foreground transition-colors hover:border-primary/50 hover:text-foreground"
@@ -1657,9 +1654,7 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
                   .map((participant) => {
                     const isOwnerParticipant = participant.kind === 'owner' || participant.taskId === '_friday';
                     const shortLabel = isOwnerParticipant
-                      ? participant.sessionLabel?.trim()
-                        ? `星期五 · ${participant.sessionLabel.trim()}`
-                        : '星期五'
+                      ? formatOwnerDisplayName(participant.sessionLabel)
                       : participant.sessionLabel?.trim() || participant.taskTitle?.trim() || participant.label || participant.taskId!;
                     return (
                       <button
@@ -1829,6 +1824,7 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
                             messageNodeId: message.nodeId,
                             taskId: message.taskId,
                             nodes: routingNodes,
+                            localWorkbenchRoot,
                             getNodeTasksAndRepos,
                           })
                         }

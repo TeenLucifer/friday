@@ -6,7 +6,7 @@ import {
   lookupAuthoritativeAvatarPokemonId,
   type AgentAvatarIndex,
 } from '@/modules/group-chat/agentAvatarIndex';
-import { isProjectGroupChannel } from '@/modules/group-chat/channelDisplay';
+import { formatOwnerDisplayName, isProjectGroupChannel } from '@/modules/group-chat/channelDisplay';
 import { PokemonAvatar, readAvatarPokemonId } from '@/modules/group-chat/GroupChatAvatar';
 import { PixelChatIcon } from '@/shared/ui';
 import type { StartDmTarget } from '@/modules/group-chat/context/GroupChatContext';
@@ -135,7 +135,7 @@ function buildProjectParticipantItems(
       : (participant.taskTitle?.trim() || matched?.taskTitle?.trim() || participant.label?.trim() || taskId);
     const sessionLabel = participant.sessionLabel?.trim() || matched?.sessionLabel?.trim() || null;
     const displayName = isOwner
-      ? (sessionLabel && sessionLabel !== '星期五' ? `星期五 · ${sessionLabel}` : '星期五')
+      ? formatOwnerDisplayName(sessionLabel)
       : (authMeta?.name?.trim() || participant.label?.trim() || sessionLabel || taskTitle);
     const nodeName =
       matched?.nodeName?.trim()
@@ -181,12 +181,40 @@ function buildProjectParticipantItems(
   });
 }
 
-function formatCompactRemoteNodeTag(nodeId: string, nodeName: string): string | null {
-  if (nodeId === LOCAL_NODE_ID) return null;
-  if (/win|desktop-/i.test(nodeName) || /win/i.test(nodeId)) return 'Win';
-  const trimmed = nodeName.trim();
-  if (!trimmed) return nodeId.slice(0, 8);
-  return trimmed.length > 8 ? `${trimmed.slice(0, 8)}…` : trimmed;
+const MAC_NODE_TAG_REGEX = /mac|darwin|macbook|imac/i;
+const WIN_NODE_TAG_REGEX = /(?:^|[^a-z])win(?:dows)?|\b(?:desktop|laptop)-[a-z0-9-]+/i;
+
+/** Formats a symmetric compact machine tag (`Mac` / `Win` / truncated hostname) for both local and remote members. */
+export function formatCompactNodeTag(
+  nodeId: string,
+  nodeName: string,
+  nodes: readonly GroupMemberNodeStatus[] = [],
+): string | null {
+  const normalizedId = normalizeParticipantNode(nodeId);
+  const rawName = nodeName.trim();
+  const matchedNodeName = nodes
+    .find((node) => normalizeParticipantNode(node.nodeId) === normalizedId)
+    ?.nodeName?.trim() || '';
+  const effectiveName = !rawName || rawName === '本机' || rawName === normalizedId
+    ? (matchedNodeName || rawName)
+    : rawName;
+
+  const probe = `${effectiveName} ${matchedNodeName} ${normalizedId}`;
+  if (MAC_NODE_TAG_REGEX.test(probe)) return 'Mac';
+  if (WIN_NODE_TAG_REGEX.test(probe)) return 'Win';
+
+  if (effectiveName && effectiveName !== '本机' && effectiveName !== LOCAL_NODE_ID) {
+    return effectiveName.length > 8 ? `${effectiveName.slice(0, 8)}…` : effectiveName;
+  }
+
+  if (normalizedId === LOCAL_NODE_ID && typeof navigator !== 'undefined') {
+    const ua = `${navigator.platform || ''} ${navigator.userAgent || ''}`;
+    if (/mac|iphone|ipad|ipod/i.test(ua)) return 'Mac';
+    if (/(?:^|[^a-z])win/i.test(ua)) return 'Win';
+    return null;
+  }
+
+  return normalizedId === LOCAL_NODE_ID ? null : normalizedId.slice(0, 8);
 }
 
 /** Right column of the 3-column IM workspace showing flat, compact task-grouped session members (QQ/Discord style). */
@@ -373,7 +401,7 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
   };
 
   const renderTaskGroup = (group: TaskSessionGroup) => {
-    const remoteTag = formatCompactRemoteNodeTag(group.nodeId, group.nodeName);
+    const nodeTag = formatCompactNodeTag(group.nodeId, group.nodeName, nodes);
 
     return (
       <section
@@ -392,13 +420,13 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
           >
             {group.taskTitle}
           </span>
-          {remoteTag && (
+          {nodeTag && (
             <span
               className={`shrink-0 font-normal text-muted-foreground/65 ${
-                /^[A-Za-z0-9._-]+$/.test(remoteTag) ? 'font-pixel text-[9px]' : 'text-[10px]'
+                /^[A-Za-z0-9._-]+$/.test(nodeTag) ? 'font-pixel text-[9px]' : 'text-[10px]'
               }`}
             >
-              {remoteTag}
+              {nodeTag}
             </span>
           )}
         </div>
@@ -412,7 +440,7 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
     const isOffline = session.status === 'offline';
     const isPm = session.memberRole?.toLowerCase() === 'pm';
     const statusLabel = getTaskStatusLabel(session.status);
-    const remoteTag = formatCompactRemoteNodeTag(session.nodeId, session.nodeName);
+    const nodeTag = formatCompactNodeTag(session.nodeId, session.nodeName, nodes);
     const providerTag = session.provider ? session.provider.toUpperCase() : null;
     const rowTitle = [
       session.displayName,
@@ -475,9 +503,13 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
                 群主
               </span>
             )}
-            {remoteTag && (
-              <span className="font-pixel shrink-0 text-[8px] text-muted-foreground/70">
-                {remoteTag}
+            {nodeTag && (
+              <span
+                className={`shrink-0 text-muted-foreground/70 ${
+                  /^[A-Za-z0-9._-]+$/.test(nodeTag) ? 'font-pixel text-[8px]' : 'text-[9px]'
+                }`}
+              >
+                {nodeTag}
               </span>
             )}
           </div>

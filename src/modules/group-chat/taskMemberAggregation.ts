@@ -417,10 +417,10 @@ export function groupSessionMembersByTask(
       if (!cleanId) continue;
       if (meta.status === 'archived') continue;
       const normNode = normalizeAvatarNodeId(meta.nodeId);
-      const isOwner =
-        cleanId === '_friday'
-        || cleanId.startsWith('friday-')
-        || meta.primaryProjectId === '_friday';
+      const cleanRole = meta.role?.trim() || '';
+      const isOwner = cleanRole
+        ? cleanRole === '总控'
+        : (cleanId === '_friday' || meta.primaryProjectId === '_friday');
       // Global single coordinator rule: filter out remote `_friday` ghosts.
       if (isOwner && normNode !== LOCAL_NODE_ID) continue;
 

@@ -40,6 +40,7 @@ export type {
   StartDmTarget,
 } from '@/modules/group-chat/context/GroupChatContext';
 export {
+  formatOwnerDisplayName,
   getMemberBusyKey,
   isProjectGroupChannel,
   resolveBusyChannelByMember,
@@ -104,7 +105,7 @@ export {
   usePinnedDmChannels,
 } from '@/modules/group-chat/pinnedChannelsStore';
 export { GroupChatChannelSidebar } from '@/modules/group-chat/GroupChatChannelSidebar';
-export { GroupChatMembersSidebar } from '@/modules/group-chat/GroupChatMembersSidebar';
+export { formatCompactNodeTag, GroupChatMembersSidebar } from '@/modules/group-chat/GroupChatMembersSidebar';
 export {
   buildMentionCandidates,
   filterMentionCandidates,

@@ -563,11 +563,7 @@ export function TaskContextQuickActions({
         {mode === 'project' ? (
           <button
             type="button"
-            onClick={() => (
-              isRemoteTask
-                ? workspaceActions.openTaskFile(selectedTask.readmePath, taskNodeId)
-                : workspaceActions.openTaskFile(selectedTask.readmePath)
-            )}
+            onClick={() => workspaceActions.openTaskFile(selectedTask.readmePath, taskNodeId || LOCAL_NODE_ID)}
             title={selectedTask.readmePath}
             className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] transition-colors ${neutralPillClass}`}
           >
@@ -578,7 +574,7 @@ export function TaskContextQuickActions({
           <>
             <button
               type="button"
-              onClick={() => workspaceActions.openTaskFile(`${selectedTask.taskDir.replace(/[\\/]+$/, '')}/AGENTS.md`)}
+              onClick={() => workspaceActions.openTaskFile(`${selectedTask.taskDir.replace(/[\\/]+$/, '')}/AGENTS.md`, taskNodeId || LOCAL_NODE_ID)}
               title={`${selectedTask.taskDir}/AGENTS.md`}
               className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] transition-colors ${neutralPillClass}`}
             >
@@ -587,7 +583,7 @@ export function TaskContextQuickActions({
             </button>
             <button
               type="button"
-              onClick={() => workspaceActions.openTaskFile(`${selectedTask.taskDir.replace(/[\\/]+$/, '')}/memory.md`)}
+              onClick={() => workspaceActions.openTaskFile(`${selectedTask.taskDir.replace(/[\\/]+$/, '')}/memory.md`, taskNodeId || LOCAL_NODE_ID)}
               title={`${selectedTask.taskDir}/memory.md`}
               className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] transition-colors ${neutralPillClass}`}
             >
@@ -601,11 +597,7 @@ export function TaskContextQuickActions({
               type="button"
               onClick={() => {
                 const agentsPath = `${selectedTask.taskDir.replace(/[\\/]+$/, '')}/AGENTS.md`;
-                if (isRemoteTask) {
-                  workspaceActions.openTaskFile(agentsPath, taskNodeId);
-                } else {
-                  workspaceActions.openTaskFile(agentsPath);
-                }
+                workspaceActions.openTaskFile(agentsPath, taskNodeId || LOCAL_NODE_ID);
               }}
               title={`${selectedTask.taskDir}/AGENTS.md`}
               className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] transition-colors ${neutralPillClass}`}
@@ -615,11 +607,7 @@ export function TaskContextQuickActions({
             </button>
             <button
               type="button"
-              onClick={() => (
-                isRemoteTask
-                  ? workspaceActions.openTaskFile(selectedTask.readmePath, taskNodeId)
-                  : workspaceActions.openTaskFile(selectedTask.readmePath)
-              )}
+              onClick={() => workspaceActions.openTaskFile(selectedTask.readmePath, taskNodeId || LOCAL_NODE_ID)}
               title={selectedTask.readmePath}
               className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] transition-colors ${neutralPillClass}`}
             >

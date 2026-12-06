@@ -76,6 +76,13 @@ export function formatMentionDisplayName(
   if (!cleanSession || cleanSession === cleanTask) {
     return cleanTask;
   }
+  if (
+    cleanSession.startsWith(`${cleanTask} ·`)
+    || cleanSession.startsWith(`${cleanTask}-`)
+    || cleanSession.startsWith(`${cleanTask} `)
+  ) {
+    return cleanSession;
+  }
   return `${cleanTask}-${cleanSession}`;
 }
 

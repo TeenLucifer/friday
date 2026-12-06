@@ -3,10 +3,11 @@ import assert from 'node:assert/strict';
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, test, vi } from 'vitest';
 
-import type {
-  ExtendedWorkbenchTask,
-  TaskAgentRecord,
-  TaskProjectMemberRecord,
+import {
+  isFridayAgent,
+  type ExtendedWorkbenchTask,
+  type TaskAgentRecord,
+  type TaskProjectMemberRecord,
 } from '@/modules/tasks/utils/taskBoardApi';
 import type { WorkbenchTask } from '@/shared/types';
 
@@ -152,7 +153,7 @@ const SAMPLE_AGENTS: TaskAgentRecord[] = [
     id: '_friday',
     nodeId: 'local',
     name: '星期五',
-    role: 'PM',
+    role: '总控',
     provider: 'agy',
     sessionId: 'sess-friday',
     avatarPokemonId: 493,
@@ -637,8 +638,8 @@ test('TaskDetailDrawer uses FridaySelect everywhere, normalizes 添加成员 cop
   fireEvent.click(within(drawer).getByRole('button', { name: 'AGENTS.md' }));
   fireEvent.click(within(drawer).getByRole('button', { name: 'SUMMARY.md' }));
   assert.deepEqual(mockTasksContext.workspaceActions.openTaskFile.mock.calls, [
-    ['/Users/wangjintao/workbench/tasks/proj-alpha/AGENTS.md'],
-    ['/Users/wangjintao/workbench/tasks/proj-alpha/SUMMARY.md'],
+    ['/Users/wangjintao/workbench/tasks/proj-alpha/AGENTS.md', 'local'],
+    ['/Users/wangjintao/workbench/tasks/proj-alpha/SUMMARY.md', 'local'],
   ]);
 
   // Bottom "删除项目" opens 2-step confirmation; cancel dismisses without deleting.
@@ -1090,4 +1091,61 @@ test('KanbanBoard renders compact node switcher capsule when multiple nodes exis
 
   fireEvent.click(screen.getByTestId('kanban-node-tab-node-win'));
   assert.deepEqual(mockSetActiveNodeId.mock.calls, [['node-win']]);
+});
+
+test('isFridayAgent and TaskFormModal identify coordinator strictly by role === 总控 without name/prefix guessing', async () => {
+  // 1. Direct unit checks for isFridayAgent:
+  assert.equal(isFridayAgent({ id: 'chief-01', name: '大管家', role: '总控' }), true);
+  assert.equal(isFridayAgent({ id: 'friday-desktop-056fdd', name: '星期五桌面端工程 4 号', role: '工程全栈' }), false);
+  assert.equal(isFridayAgent({ id: 'friday-high', name: '星期五 · high', role: '工程全栈' }), false);
+  assert.equal(isFridayAgent({ id: '_friday', name: '星期五', role: '' }), true);
+  assert.equal(isFridayAgent({ id: '_friday' }), true);
+  assert.equal(isFridayAgent({ id: 'friday', name: '星期五分身' }), false);
+
+  // 2. TaskFormModal pre-selects the custom-named `role === '总控'` agent even when an earlier agent has `星期五` in its name.
+  const customAgents: TaskAgentRecord[] = [
+    {
+      id: 'friday-desktop-056fdd',
+      nodeId: 'node-win',
+      nodeName: 'Win工作机',
+      name: '星期五桌面端工程 4 号',
+      role: '工程全栈',
+      provider: 'codex',
+      sessionId: 'sess-win-4',
+      avatarPokemonId: 123,
+      workspaceDir: 'D:/workbench/agents/friday-desktop-056fdd',
+      launchCwd: 'D:/workbench/agents/friday-desktop-056fdd',
+      status: 'active',
+      createdAt: '2026-12-06T00:00:00.000Z',
+      updatedAt: '2026-12-06T00:00:00.000Z',
+    },
+    {
+      id: 'chief-01',
+      nodeId: 'local',
+      nodeName: '本机',
+      name: '大管家',
+      role: '总控',
+      provider: 'agy',
+      sessionId: 'sess-chief',
+      avatarPokemonId: 493,
+      workspaceDir: '/Users/wangjintao/workbench/tasks/_friday',
+      launchCwd: '/Users/wangjintao/workbench',
+      status: 'active',
+      createdAt: '2026-12-06T00:00:00.000Z',
+      updatedAt: '2026-12-06T00:00:00.000Z',
+    },
+  ];
+
+  render(
+    <TaskFormModal
+      defaultStatus="todo"
+      availableRepos={[]}
+      availableAgents={customAgents}
+      onClose={() => undefined}
+      onSubmit={async () => makeBoardTask({ id: 'tmp', title: 'tmp', status: 'todo' })}
+    />,
+  );
+
+  const pmSelect = screen.getByTestId('task-form-pm-select');
+  assert.equal(pmSelect.getAttribute('data-value'), 'chief-01');
 });

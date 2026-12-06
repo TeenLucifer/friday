@@ -24,10 +24,16 @@ import {
   createGroupChatRouter,
   createGroupChatService,
   evaluateUserNotificationReason,
+  extractInlineMentions,
+  isCoordinatorAgentId,
   MAIN_GROUP_CHANNEL_ID,
+  messageMentionsOwner,
   OWNER_READER_ID,
+  parseParticipantKey,
+  resolveMainGroupUserMentionTargets,
   resolveProjectGroupWakeTargets,
   shouldWakeGroupOwner,
+  stripMarkdownCodeForMentions,
   USER_READER_ID,
   type GroupWebSocketLike,
 } from '@/modules/group-chat/index.js';
@@ -3137,6 +3143,23 @@ describe('cross-node remote agent avatar hydration (channels / messages / member
       updatedAt: string;
     }>([
       [
+        'friday-high',
+        {
+          id: 'friday-high',
+          nodeId: 'local',
+          name: '星期五 · high',
+          role: '总控',
+          provider: 'agy',
+          sessionId: 'sess-friday-high',
+          avatarPokemonId: 493,
+          workspaceDir: path.join(tmpRoot, 'tasks', '_friday'),
+          launchCwd: tmpRoot,
+          status: 'active',
+          createdAt: '2026-12-06T00:00:00.000Z',
+          updatedAt: '2026-12-06T00:00:00.000Z',
+        },
+      ],
+      [
         'adas-pm',
         {
           id: 'adas-pm',
@@ -3672,5 +3695,472 @@ describe('cross-node remote agent avatar hydration (channels / messages / member
       assert.ok(prompt.includes('`send_group_message`'), `missing send_group_message instruction in: ${prompt}`);
       assert.ok(prompt.includes('`ToolSearch`'), `missing ToolSearch hint in: ${prompt}`);
     }
+
+    // When a boss (senderType='user') message is present, DM and project-group prompts MUST require replying
+    // (never include the anti-loop silence hint); peer-only batches retain the anti-loop silence hint.
+    const bossDmPrompt = prompts[1];
+    const bossProjectPrompt = prompts[2];
+    for (const bossPrompt of [bossDmPrompt, bossProjectPrompt]) {
+      assert.ok(bossPrompt.includes('老板亲自发来的消息（哪怕只是 `hello` 或简短问候）务必调用 `send_group_message` 简短回复，切勿沉默'));
+      assert.equal(bossPrompt.includes('无需再发客套回复'), false);
+      assert.equal(bossPrompt.includes('无需回复以免造成无效循环对话'), false);
+    }
+
+    const peerMessage: GroupMessageRecord = {
+      ...sampleMessage,
+      id: 102,
+      msgUid: 'uid-wakeup-visibility-peer',
+      senderType: 'member',
+      senderName: '工程 1 号',
+      taskId: 'task-management',
+      content: '收到',
+    };
+    const peerDmPrompt = buildDmWakeupPrompt({
+      channelId: 'dm:session:local:task-management:sess-1__session:local:task-management:sess-2',
+      targetTaskId: 'task-management',
+      targetSessionId: 'sess-1',
+      messages: [peerMessage],
+    });
+    const peerProjectPrompt = buildProjectGroupWakeupPrompt({
+      channelId: 'project:local:task-management',
+      channelTitle: 'Agent 任务管理系统 · 项目群',
+      targetTaskId: 'task-management',
+      targetSessionId: 'sess-1',
+      messages: [peerMessage],
+    });
+    assert.ok(peerDmPrompt.includes('无需再发客套回复以免造成无效循环对话'));
+    assert.equal(peerDmPrompt.includes('切勿沉默'), false);
+    assert.ok(peerProjectPrompt.includes('无需回复以免造成无效循环对话'));
+    assert.equal(peerProjectPrompt.includes('切勿沉默'), false);
+  });
+
+  it('precisely identifies coordinator agents by role === 总控 without prefix/name guessing or skipping friday-* onboarding', async () => {
+    // 1. Unit checks for isCoordinatorAgentId (single source of truth: role === '总控', legacy fallback '_friday' only):
+    assert.equal(isCoordinatorAgentId('_friday'), true);
+    assert.equal(isCoordinatorAgentId('_friday', { nodeId: 'node-win' }), false);
+    assert.equal(isCoordinatorAgentId('friday-high'), false);
+    assert.equal(isCoordinatorAgentId('friday-medium'), false);
+    assert.equal(isCoordinatorAgentId('friday-fast'), false);
+    assert.equal(isCoordinatorAgentId('friday-high', { nodeId: 'local' }), false);
+    assert.equal(isCoordinatorAgentId('friday-high', { role: '总控', nodeId: 'local' }), true);
+    assert.equal(isCoordinatorAgentId('friday-high', { role: '总控', nodeId: 'node-win' }), false);
+    assert.equal(isCoordinatorAgentId('custom-boss-coord', { role: '总控', nodeId: 'local' }), true);
+    assert.equal(isCoordinatorAgentId('custom-boss-coord', { role: '总控', nodeId: 'node-win' }), false);
+    assert.equal(isCoordinatorAgentId('friday-desktop-056fdd', { role: '工程全栈', nodeId: 'node-win' }), false);
+    assert.equal(isCoordinatorAgentId('friday-desktop-056fdd', { nodeId: 'local' }), false);
+    assert.equal(isCoordinatorAgentId('friday-group-chat-a06f1a', { role: '工程全栈', nodeId: 'local' }), false);
+    assert.equal(isCoordinatorAgentId('friday-high', { role: '工程全栈', nodeId: 'local' }), false);
+
+    // 1b. Unit checks for messageMentionsOwner: `@friday-desktop-*` / `@friday-group-chat-*` MUST NOT be treated as @总控.
+    assert.equal(messageMentionsOwner({ mentions: ['friday-desktop-056fdd'], content: '@friday-desktop-056fdd 请看', conclusion: null }), false);
+    assert.equal(messageMentionsOwner({ mentions: ['friday-group-chat-a06f1a'], content: '@friday-group-chat-a06f1a', conclusion: null }), false);
+    assert.equal(messageMentionsOwner({ mentions: ['_friday-custom'], content: '@_friday-custom', conclusion: null }), false);
+    assert.equal(messageMentionsOwner({ mentions: [], content: '@星期五-high 请确认', conclusion: null }), true);
+    assert.equal(messageMentionsOwner({ mentions: ['_friday'], content: 'hello', conclusion: null }), true);
+
+    // 1c. parseParticipantKey resolves agent:<nodeId>:<agentId> coordinator kind via resolveAgentRole callback.
+    assert.equal(
+      parseParticipantKey('agent:local:custom-boss-coord', {
+        resolveAgentRole: (_node, id) => (id === 'custom-boss-coord' ? '总控' : null),
+      })?.kind,
+      'owner',
+    );
+    assert.equal(
+      parseParticipantKey('agent:local:friday-high', {
+        resolveAgentRole: () => '工程全栈',
+      })?.kind,
+      'task',
+    );
+
+    // 2. Binding `friday-desktop-056fdd` (remote Win 工程 4 号) and `friday-group-chat-a06f1a` (local 工程 3 号)
+    //    into a project group MUST NOT mark them as `taskId: "_friday"`, `kind: "owner"`, or Arceus (#493)!
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'friday-coord-id-guard-'));
+    const { db, repository } = createMemoryRepository();
+    const mockAgents = [
+      {
+        id: 'friday-high',
+        nodeId: 'local',
+        name: '星期五 · high',
+        role: '总控',
+        provider: 'agy',
+        sessionId: 'sess-fri-high',
+        avatarPokemonId: 493,
+        workspaceDir: path.join(tmpRoot, 'tasks', '_friday'),
+        launchCwd: tmpRoot,
+        status: 'active' as const,
+        createdAt: '2026-12-06T00:00:00.000Z',
+        updatedAt: '2026-12-06T00:00:00.000Z',
+      },
+      {
+        id: 'custom-boss-coord',
+        nodeId: 'local',
+        name: '大管家',
+        role: '总控',
+        provider: 'agy',
+        sessionId: null,
+        avatarPokemonId: 493,
+        workspaceDir: path.join(tmpRoot, 'tasks', '_friday'),
+        launchCwd: tmpRoot,
+        status: 'active' as const,
+        createdAt: '2026-12-06T00:00:00.000Z',
+        updatedAt: '2026-12-06T00:00:00.000Z',
+      },
+      {
+        id: 'friday-group-chat-a06f1a',
+        nodeId: 'local',
+        name: '工程 3 号',
+        role: '工程全栈',
+        provider: 'agy',
+        sessionId: null,
+        avatarPokemonId: 113,
+        workspaceDir: path.join(tmpRoot, 'tasks', 'task-management'),
+        launchCwd: tmpRoot,
+        status: 'active' as const,
+        createdAt: '2026-12-06T00:00:00.000Z',
+        updatedAt: '2026-12-06T00:00:00.000Z',
+      },
+    ];
+    const mockAgentsRepo = {
+      listAgents: () => mockAgents,
+      getAgent: (id: string) => mockAgents.find((a) => a.id === id) ?? null,
+    };
+    const service = createGroupChatService({
+      repository,
+      agentsRepository: mockAgentsRepo as never,
+      workbenchRoot: tmpRoot,
+    });
+
+    try {
+      const { channel } = service.ensureProjectGroupChannel({
+        projectId: 'task-management',
+        projectTitle: 'Agent 任务管理系统',
+        members: [
+          {
+            agentId: 'friday-high',
+            agentNodeId: 'local',
+            name: '星期五 · high',
+            role: '总控',
+            memberRole: 'pm',
+            sessionId: 'sess-fri-high',
+            avatarPokemonId: 493,
+          },
+          {
+            agentId: 'friday-desktop-056fdd',
+            agentNodeId: 'node-win',
+            name: 'Win 工程 4 号',
+            role: '工程全栈',
+            memberRole: 'member',
+            sessionId: 'sess-win-eng4',
+            avatarPokemonId: 123,
+          },
+          {
+            agentId: 'friday-group-chat-a06f1a',
+            agentNodeId: 'local',
+            name: '工程 3 号',
+            role: '工程全栈',
+            memberRole: 'member',
+            sessionId: null,
+            avatarPokemonId: 113,
+          },
+        ],
+      });
+
+      const friParticipant = channel.participants.find((p) => p.agentId === 'friday-high');
+      const winEng4 = channel.participants.find((p) => p.agentId === 'friday-desktop-056fdd');
+      const localEng3 = channel.participants.find((p) => p.agentId === 'friday-group-chat-a06f1a');
+
+      assert.equal(friParticipant?.taskId, '_friday');
+      assert.equal(winEng4?.taskId, 'task-management');
+      assert.equal(winEng4?.kind, 'session');
+      assert.equal(winEng4?.label, 'Win 工程 4 号');
+      assert.equal(winEng4?.avatarPokemonId, 123);
+      assert.equal(localEng3?.taskId, 'task-management');
+      assert.equal(localEng3?.kind, 'task');
+      assert.equal(localEng3?.key, 'agent:local:friday-group-chat-a06f1a');
+      assert.equal(localEng3?.label, '工程 3 号');
+
+      // 2b. syncAgentAvatarInChannels resolves local role from agentsRepository for custom-named coordinator.
+      repository.upsertChannel({
+        id: 'dm:task:local:_friday__user:local',
+        kind: 'dm',
+        title: '星期五',
+        participants: [
+          { key: 'user:local', kind: 'user', nodeId: 'local', label: '我' },
+          { key: 'task:local:_friday', kind: 'owner', nodeId: 'local', taskId: '_friday', label: '星期五', avatarPokemonId: 493 },
+        ],
+      });
+      service.syncAgentAvatarInChannels({
+        agentId: 'custom-boss-coord',
+        agentNodeId: 'local',
+        avatarPokemonId: 151,
+      });
+      const syncedDm = repository.getChannelById('dm:task:local:_friday__user:local');
+      assert.equal(syncedDm?.participants.find((p) => p.taskId === '_friday')?.avatarPokemonId, 151);
+
+      // 3. `wakeAgentForProjectOnboarding` skips real `role === '总控'` coordinators (even custom-named),
+      //    while NEVER skipping `friday-desktop-056fdd`!
+      const coordinator = createGroupChatCoordinator({
+        workbenchRoot: tmpRoot,
+        groupChatService: service,
+        agentsRepository: mockAgentsRepo as never,
+        tasksService: {
+          readTask: async (taskId) =>
+            taskId === 'task-management'
+              ? ({
+                  id: 'task-management',
+                  title: 'Agent 任务管理系统',
+                  status: 'in_progress',
+                  repos: ['friday'],
+                  sessions: [],
+                  taskDir: path.join(tmpRoot, 'tasks', 'task-management'),
+                } as never)
+              : null,
+          bindSession: async () => null as never,
+        },
+        listTaskPtySnapshots: () => [],
+        listAllPtySnapshots: () => [],
+        dispatchPty: () => ({ status: 'created', ptyKey: 'k', sessionId: 's', provider: 'agy', cwd: tmpRoot }),
+        subscribePtyLifecycle: () => () => undefined,
+        pollIntervalMs: 0,
+        wakeupDebounceMs: 0,
+      });
+
+      const skippedOwner = await coordinator.wakeAgentForProjectOnboarding({
+        projectId: 'task-management',
+        projectTitle: 'Agent 任务管理系统',
+        projectChannelId: channel.id,
+        agentId: 'friday-high',
+        agentNodeId: 'local',
+      });
+      assert.equal(skippedOwner.status, 'skipped');
+      assert.equal(skippedOwner.reason, 'owner_self');
+
+      const skippedCustomOwner = await coordinator.wakeAgentForProjectOnboarding({
+        projectId: 'task-management',
+        projectTitle: 'Agent 任务管理系统',
+        projectChannelId: channel.id,
+        agentId: 'custom-boss-coord',
+        agentNodeId: 'local',
+      });
+      assert.equal(skippedCustomOwner.status, 'skipped');
+      assert.equal(skippedCustomOwner.reason, 'owner_self');
+
+      const winEng4Onboarding = await coordinator.wakeAgentForProjectOnboarding({
+        projectId: 'task-management',
+        projectTitle: 'Agent 任务管理系统',
+        projectChannelId: channel.id,
+        agentId: 'friday-desktop-056fdd',
+        agentNodeId: 'node-win',
+      });
+      assert.equal(winEng4Onboarding.status, 'remote_notified');
+    } finally {
+      db.close();
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('stripMarkdownCodeForMentions & anti-false-wakeup in code blocks / inline backticks', () => {
+  it('ignores @mentions inside single/multi backticks and ``` / ~~~ fenced blocks while keeping real body mentions', async () => {
+    // 1. Unit assertions on stripMarkdownCodeForMentions & extractInlineMentions
+    assert.deepEqual(
+      extractInlineMentions('比如在飞书群里打 `@工程 2 号` 或 `` `@ADAS PM` `` 来举例说明'),
+      [],
+    );
+    assert.deepEqual(
+      extractInlineMentions(
+        '示例代码：\n```markdown\n@工程 1 号 请检查\n@星期五\n```\n还有波浪线块：\n~~~text\n@工程 2 号\n~~~\n普通正文没有任何点名。',
+      ),
+      [],
+    );
+    assert.deepEqual(
+      extractInlineMentions('不要用 `@工程 1 号` 举例，请 @工程 2 号 顺手修一下'),
+      ['工程'],
+    );
+    assert.equal(
+      stripMarkdownCodeForMentions('普通正文 `@工程 2 号` 与 ``@ADAS PM`` 和正常 @工程 2 号').includes('@工程 2 号'),
+      true,
+    );
+    assert.equal(
+      stripMarkdownCodeForMentions('单反引号 `@工程 2 号` 和双反引号 `` `@ADAS PM` ``').includes('@'),
+      false,
+    );
+    // Unmatched stray backtick must NOT swallow real mentions after it.
+    assert.deepEqual(extractInlineMentions('顺手修了 ` 引号问题，@工程 2 号 帮看看'), ['工程']);
+
+    // 2. Project group wakeup: backticked `@工程 2 号` / ``@ADAS PM`` / fenced `@工程 1 号` MUST NOT wake members!
+    const projectChannel: GroupChannelRecord = {
+      id: 'project:local:task-management',
+      kind: 'group',
+      title: 'Agent 任务管理系统 · 项目群',
+      participants: [
+        {
+          key: 'session:local:_friday:friday-sid',
+          kind: 'owner',
+          nodeId: 'local',
+          taskId: '_friday',
+          taskTitle: '星期五',
+          sessionId: 'friday-sid',
+          sessionLabel: '星期五 · high',
+          agentId: 'friday-high',
+          memberRole: 'pm',
+          label: '星期五 · high',
+        },
+        {
+          key: 'session:local:task-management:eng1-sid',
+          kind: 'session',
+          nodeId: 'local',
+          taskId: 'task-management',
+          taskTitle: 'Agent 任务管理系统',
+          sessionId: 'eng1-sid',
+          sessionLabel: '工程 1 号',
+          agentId: 'task-management-eng1',
+          memberRole: 'member',
+          label: '工程 1 号',
+        },
+        {
+          key: 'session:local:task-management:eng2-sid',
+          kind: 'session',
+          nodeId: 'local',
+          taskId: 'task-management',
+          taskTitle: 'Agent 任务管理系统',
+          sessionId: 'eng2-sid',
+          sessionLabel: '工程 2 号',
+          agentId: 'task-management-eng2',
+          memberRole: 'member',
+          label: '工程 2 号',
+        },
+        {
+          key: 'session:local:adas:adas-pm-sid',
+          kind: 'session',
+          nodeId: 'local',
+          taskId: 'adas',
+          taskTitle: 'ADAS 开发',
+          sessionId: 'adas-pm-sid',
+          sessionLabel: 'ADAS PM',
+          agentId: 'adas-pm',
+          memberRole: 'member',
+          label: 'ADAS PM',
+        },
+      ],
+      createdAt: '2026-12-06T00:00:00.000Z',
+      updatedAt: '2026-12-06T00:00:00.000Z',
+    };
+
+    const makeProjectMsg = (content: string, senderType: 'owner' | 'user' = 'owner'): GroupMessageRecord => ({
+      id: 9001,
+      msgUid: 'uid-9001',
+      channelId: projectChannel.id,
+      senderType,
+      senderName: senderType === 'owner' ? '星期五 · high' : '我',
+      nodeId: 'local',
+      nodeName: 'MacBook',
+      taskId: senderType === 'owner' ? '_friday' : null,
+      taskTitle: senderType === 'owner' ? '星期五' : null,
+      sessionId: senderType === 'owner' ? 'friday-sid' : null,
+      provider: null,
+      kind: 'chat',
+      background: null,
+      conclusion: null,
+      content,
+      artifacts: [],
+      mentions: extractInlineMentions(content),
+      needsUserAttention: false,
+      createdAt: '2026-12-06T12:05:00.000Z',
+    });
+
+    // Example message in backticks & fenced code blocks -> zero wakeups!
+    const falseExampleTargets = resolveProjectGroupWakeTargets({
+      message: makeProjectMsg(
+        '比如在手机飞书群里打 `@工程 2 号` 或 ``@ADAS PM``，或者写：\n```\n@工程 1 号 跑单测\n```\n~~~md\n@工程 2 号\n~~~',
+      ),
+      channel: projectChannel,
+      origin: 'local',
+      assignedNodeIdOnHub: null,
+    });
+    assert.deepEqual(falseExampleTargets, []);
+
+    // Real body mentions (outside backticks) still wake the exact target members (`@工程 2 号` & `@ADAS PM`), ignoring backticked `@工程 1 号`.
+    const realTargets = resolveProjectGroupWakeTargets({
+      message: makeProjectMsg('文档里 `@工程 1 号` 只是示例，请 @工程 2 号 和 @ADAS PM 核对一下。'),
+      channel: projectChannel,
+      origin: 'local',
+      assignedNodeIdOnHub: null,
+    });
+    assert.deepEqual(
+      realTargets.map((t) => t.sessionId).sort(),
+      ['adas-pm-sid', 'eng2-sid'],
+    );
+
+    // 3. Main group user mention routing: backticked `@工程 2 号` / fenced `@工程 1 号` MUST NOT wake anyone,
+    //    while plain `@工程 2 号` wakes eng2 cleanly.
+    const listLocalMembers: Parameters<typeof resolveMainGroupUserMentionTargets>[0]['listLocalMembers'] = async () => ({
+      nodeId: 'local',
+      nodeName: 'MacBook',
+      members: [
+        {
+          memberId: 'local:task-management:eng1-sid',
+          role: 'member',
+          nodeId: 'local',
+          nodeName: 'MacBook',
+          taskId: 'task-management',
+          taskTitle: 'Agent 任务管理系统',
+          taskStatus: 'in_progress',
+          sessionId: 'eng1-sid',
+          sessionLabel: '工程1号',
+          provider: 'agy',
+          repos: ['friday'],
+          alive: true,
+          busy: false,
+          state: 'idle',
+          mentionHandle: '@工程1号',
+          lastMessageAt: null,
+          messageCount: 0,
+        },
+        {
+          memberId: 'local:task-management:eng2-sid',
+          role: 'member',
+          nodeId: 'local',
+          nodeName: 'MacBook',
+          taskId: 'task-management',
+          taskTitle: 'Agent 任务管理系统',
+          taskStatus: 'in_progress',
+          sessionId: 'eng2-sid',
+          sessionLabel: '工程2号',
+          provider: 'agy',
+          repos: ['friday'],
+          alive: true,
+          busy: false,
+          state: 'idle',
+          mentionHandle: '@工程2号',
+          lastMessageAt: null,
+          messageCount: 0,
+        },
+      ],
+      unassignedTasks: [],
+      queriedAt: '2026-12-06T12:05:00.000Z',
+    });
+
+    const mainGroupCodeOnly = await resolveMainGroupUserMentionTargets({
+      message: {
+        ...makeProjectMsg('示例：`@工程2号` 和 ```\n@工程1号\n```', 'user'),
+        channelId: MAIN_GROUP_CHANNEL_ID,
+      },
+      origin: 'local',
+      assignedNodeIdOnHub: null,
+      listLocalMembers,
+    });
+    assert.deepEqual(mainGroupCodeOnly, []);
+
+    const mainGroupRealPing = await resolveMainGroupUserMentionTargets({
+      message: {
+        ...makeProjectMsg('先忽略 `@工程1号`，请 @工程2号 看一下', 'user'),
+        channelId: MAIN_GROUP_CHANNEL_ID,
+      },
+      origin: 'local',
+      assignedNodeIdOnHub: null,
+      listLocalMembers,
+    });
+    assert.deepEqual(mainGroupRealPing, [{ taskId: 'task-management', sessionId: 'eng2-sid' }]);
   });
 });

@@ -8,6 +8,7 @@ import {
   type AgentAvatarIndex,
 } from '@/modules/group-chat/agentAvatarIndex';
 import {
+  formatOwnerDisplayName,
   isProjectGroupChannel,
   resolveBusyChannelByMember,
   resolveChannelDisplay,
@@ -95,8 +96,7 @@ function resolveParticipantLatestName(
 ): string | null {
   const isOwner = participant.kind === 'owner' || participant.taskId === '_friday';
   if (isOwner) {
-    const sessionLabel = participant.sessionLabel?.trim();
-    return sessionLabel && sessionLabel !== '星期五' ? `星期五 · ${sessionLabel}` : '星期五';
+    return formatOwnerDisplayName(participant.sessionLabel);
   }
   const pWithMeta = participant as ParticipantWithAgentId;
   const meta = lookupAuthoritativeAgentMeta(
@@ -133,8 +133,11 @@ function doesParticipantMatchLegacySenderName(
   if (participant.kind === 'owner' || participant.taskId === '_friday') {
     push('星期五');
     if (participant.sessionLabel?.trim()) {
-      push(`星期五 · ${participant.sessionLabel.trim()}`);
-      push(`星期五-${participant.sessionLabel.trim()}`);
+      const formatted = formatOwnerDisplayName(participant.sessionLabel);
+      push(formatted);
+      if (formatted.startsWith('星期五 · ')) {
+        push(`星期五-${formatted.slice('星期五 · '.length)}`);
+      }
     }
   }
   return candidates.has(rawSenderName);
@@ -629,7 +632,7 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
           filteredCandidates.map((candidate) => {
             const statusLabel = getTaskStatusLabel(candidate.status);
             const labelText = candidate.isOwner
-              ? (candidate.displayName && candidate.displayName !== '星期五' ? `星期五 · ${candidate.displayName}` : '星期五')
+              ? formatOwnerDisplayName(candidate.displayName)
               : candidate.displayName;
             const roleOrProject = candidate.isOwner
               ? null
