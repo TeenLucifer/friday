@@ -171,7 +171,7 @@ export function FeishuChannelSyncButton({
     : chats;
 
   return (
-    <div ref={containerRef} className="relative shrink-0">
+    <div ref={containerRef} className="relative inline-flex shrink-0 items-center">
       <button
         type="button"
         data-testid="feishu-sync-trigger"
@@ -180,7 +180,7 @@ export function FeishuChannelSyncButton({
         aria-haspopup="dialog"
         title={binding ? `已绑定飞书群：${binding.externalChatName || binding.externalChatId}` : '连接飞书同步'}
         onClick={() => setOpen((prev) => !prev)}
-        className={`inline-flex shrink-0 items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] font-medium transition-colors ${
+        className={`inline-flex h-[22px] shrink-0 items-center gap-1 rounded border px-1.5 text-[10px] font-medium leading-none transition-colors ${
           binding
             ? 'border-emerald-500/45 bg-emerald-500/10 text-emerald-700 hover:bg-emerald-500/15 dark:text-emerald-300'
             : 'border-border/65 bg-card/80 text-muted-foreground hover:border-border hover:bg-accent hover:text-foreground'

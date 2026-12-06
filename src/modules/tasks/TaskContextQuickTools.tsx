@@ -425,7 +425,9 @@ export function TaskContextQuickActions({
             setFolderBrowserTaskId(selectedTask.id);
             setFolderBrowserOpen(true);
           }}
-          className={`inline-flex shrink-0 items-center gap-0.5 rounded border px-1.5 py-0.5 text-[10px] transition-colors ${
+          className={`inline-flex h-[22px] shrink-0 items-center rounded border text-[10px] leading-none transition-colors ${
+            displayedRepos.length > 0 ? 'w-[22px] justify-center px-0' : 'gap-0.5 px-1.5'
+          } ${
             isFolderBrowserVisible
               ? 'border-primary bg-primary/15 text-primary'
               : 'border-dashed border-border/80 bg-card/70 text-muted-foreground hover:border-primary/50 hover:text-foreground'
@@ -457,7 +459,7 @@ export function TaskContextQuickActions({
                     type="button"
                     onClick={() => (isRemoteTask ? toggleRepoByName(repo, taskNodeId) : toggleRepoByName(repo))}
                     title={gitTooltip}
-                    className={`inline-flex shrink-0 items-center gap-1 rounded border px-1.5 py-0.5 font-mono text-[10px] transition-colors ${
+                    className={`inline-flex h-[22px] shrink-0 items-center gap-1 rounded border px-1.5 font-mono text-[10px] leading-none transition-colors ${
                       isOwnRepo ? 'group-focus-within/repo:pr-5 group-hover/repo:pr-5' : ''
                     } ${
                       active
@@ -515,7 +517,7 @@ export function TaskContextQuickActions({
               : { name: `tasks/${selectedTask.id}`, path: selectedTask.taskDir },
           )}
           title={mode === 'project' ? `打开项目目录：${selectedTask.taskDir}` : `打开任务工作目录：${selectedTask.taskDir}`}
-          className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 font-mono text-[10px] transition-colors ${
+          className={`inline-flex h-[22px] items-center gap-1 rounded border px-1.5 font-mono text-[10px] leading-none transition-colors ${
             taskDirActive
               ? 'border-primary bg-primary/15 text-primary'
               : neutralPillClass
@@ -530,7 +532,7 @@ export function TaskContextQuickActions({
             type="button"
             onClick={() => workspaceActions.openTaskFile(selectedTask.readmePath, taskNodeId || LOCAL_NODE_ID)}
             title={selectedTask.readmePath}
-            className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] transition-colors ${neutralPillClass}`}
+            className={`inline-flex h-[22px] items-center gap-1 rounded border px-1.5 text-[10px] leading-none transition-colors ${neutralPillClass}`}
           >
             <FileText className="h-2.5 w-2.5 shrink-0" />
             README
@@ -541,7 +543,7 @@ export function TaskContextQuickActions({
               type="button"
               onClick={() => workspaceActions.openTaskFile(`${selectedTask.taskDir.replace(/[\\/]+$/, '')}/AGENTS.md`, taskNodeId || LOCAL_NODE_ID)}
               title={`${selectedTask.taskDir}/AGENTS.md`}
-              className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] transition-colors ${neutralPillClass}`}
+              className={`inline-flex h-[22px] items-center gap-1 rounded border px-1.5 text-[10px] leading-none transition-colors ${neutralPillClass}`}
             >
               <FileText className="h-2.5 w-2.5 shrink-0" />
               AGENTS.md
@@ -550,7 +552,7 @@ export function TaskContextQuickActions({
               type="button"
               onClick={() => workspaceActions.openTaskFile(`${selectedTask.taskDir.replace(/[\\/]+$/, '')}/memory.md`, taskNodeId || LOCAL_NODE_ID)}
               title={`${selectedTask.taskDir}/memory.md`}
-              className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] transition-colors ${neutralPillClass}`}
+              className={`inline-flex h-[22px] items-center gap-1 rounded border px-1.5 text-[10px] leading-none transition-colors ${neutralPillClass}`}
             >
               <FileText className="h-2.5 w-2.5 shrink-0" />
               memory
@@ -565,7 +567,7 @@ export function TaskContextQuickActions({
                 workspaceActions.openTaskFile(agentsPath, taskNodeId || LOCAL_NODE_ID);
               }}
               title={`${selectedTask.taskDir}/AGENTS.md`}
-              className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] transition-colors ${neutralPillClass}`}
+              className={`inline-flex h-[22px] items-center gap-1 rounded border px-1.5 text-[10px] leading-none transition-colors ${neutralPillClass}`}
             >
               <FileText className="h-2.5 w-2.5 shrink-0" />
               AGENTS.md
@@ -574,7 +576,7 @@ export function TaskContextQuickActions({
               type="button"
               onClick={() => workspaceActions.openTaskFile(selectedTask.readmePath, taskNodeId || LOCAL_NODE_ID)}
               title={selectedTask.readmePath}
-              className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] transition-colors ${neutralPillClass}`}
+              className={`inline-flex h-[22px] items-center gap-1 rounded border px-1.5 text-[10px] leading-none transition-colors ${neutralPillClass}`}
             >
               <FileText className="h-2.5 w-2.5 shrink-0" />
               README
