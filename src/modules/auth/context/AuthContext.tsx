@@ -4,7 +4,6 @@ import type { ReactNode } from 'react';
 
 import { api } from '@/shared/api';
 import { AUTH_SESSION_EXPIRED_EVENT, AUTH_TOKEN_REFRESHED_EVENT, getAuthTokenRefreshDelay, isValidRefreshedToken, storeAuthToken } from '@/shared/authToken';
-import { hydrateChatDrafts } from '@/shared/chatDrafts';
 import { hydrateUserPreferences } from '@/shared/userSettings';
 
 type LocalUser = { id?: number | string; username: string; [key: string]: unknown };
@@ -47,7 +46,6 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     if (!userKey) return;
     void hydrateUserPreferences();
-    void hydrateChatDrafts();
   }, [userKey]);
 
   const refreshOnboardingStatus = useCallback(async () => {

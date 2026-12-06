@@ -81,7 +81,6 @@ vi.mock('@xterm/addon-fit', () => ({
 }));
 vi.mock('@xterm/addon-clipboard', () => ({ ClipboardAddon: class {} }));
 vi.mock('@xterm/addon-image', () => ({ ImageAddon: class {} }));
-vi.mock('@xterm/addon-web-links', () => ({ WebLinksAddon: class {} }));
 vi.mock('@xterm/addon-webgl', () => ({ WebglAddon: class {} }));
 vi.mock('@/modules/shell/utils/mobileTerminalSelection', () => ({
   installMobileTerminalSelection: () => ({ dispose() {} }),

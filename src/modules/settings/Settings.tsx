@@ -1,19 +1,16 @@
 import { useCallback, useEffect, useRef } from 'react';
-import { X } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 
-import { Button } from '@/shared/ui';
+import { Button, PixelCloseIcon } from '@/shared/ui';
 import SettingsSidebar from '@/modules/settings/SettingsSidebar';
 import AppearanceSettingsTab from '@/modules/settings/tabs/AppearanceSettingsTab';
 import ImBridgeSettingsTab from '@/modules/settings/tabs/ImBridgeSettingsTab';
 import AboutTab from '@/modules/settings/tabs/AboutTab';
 import { useSettingsController } from '@/modules/settings/hooks/useSettingsController';
-import type { AgentSettingsProject } from '@/shared/types';
 
 type SettingsProps = {
   isOpen: boolean;
   onClose: () => void;
-  projects?: AgentSettingsProject[];
   initialTab?: string;
 };
 
@@ -23,8 +20,6 @@ function Settings({ isOpen, onClose, initialTab = 'appearance' }: SettingsProps)
   const {
     activeTab,
     setActiveTab,
-    projectSortOrder,
-    setProjectSortOrder,
     codeEditorSettings,
     updateCodeEditorSetting,
     claudeSkipPermissions,
@@ -91,9 +86,10 @@ function Settings({ isOpen, onClose, initialTab = 'appearance' }: SettingsProps)
             variant="ghost"
             size="sm"
             onClick={onClose}
+            aria-label="关闭设置"
             className="h-9 w-9 touch-manipulation p-0 text-muted-foreground hover:text-foreground active:bg-accent/50"
           >
-            <X className="h-5 w-5" />
+            <PixelCloseIcon className="h-4 w-4" />
           </Button>
         </div>
 
@@ -104,8 +100,6 @@ function Settings({ isOpen, onClose, initialTab = 'appearance' }: SettingsProps)
             <div key={activeTab} className="settings-content-enter min-w-0 space-y-6 overflow-x-hidden p-4 pb-safe-area-inset-bottom md:space-y-8 md:p-6">
               {activeTab === 'appearance' && (
                 <AppearanceSettingsTab
-                  projectSortOrder={projectSortOrder}
-                  onProjectSortOrderChange={setProjectSortOrder}
                   codeEditorSettings={codeEditorSettings}
                   onCodeEditorWordWrapChange={(value) => updateCodeEditorSetting('wordWrap', value)}
                   onCodeEditorLineNumbersChange={(value) => updateCodeEditorSetting('lineNumbers', value)}

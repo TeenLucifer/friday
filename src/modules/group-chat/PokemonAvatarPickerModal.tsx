@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { Check, Loader2, Shuffle } from 'lucide-react';
+import { Check, Shuffle } from 'lucide-react';
 
 import {
   getGymBadgeRegionForValue,
@@ -12,7 +12,7 @@ import { POKEDEX_MAX_ID, POKEDEX_MIN_ID } from '@/modules/group-chat/pokemonAvat
 import { POKEMON_CHINESE_NAMES } from '@/modules/group-chat/pokemonChineseNames';
 import { POKEMON_ENGLISH_NAMES } from '@/modules/group-chat/pokemonEnglishNames';
 import { matchesAnyFuzzyField, scoreAnyFuzzyField } from '@/shared/fuzzySearch';
-import { PixelCloseIcon, PixelSearchIcon } from '@/shared/ui';
+import { PixelBusyMatrix, PixelCloseIcon, PixelSearchIcon } from '@/shared/ui';
 
 export type PokemonAvatarPickerModalProps = {
   open: boolean;
@@ -339,7 +339,9 @@ export function PokemonAvatarPickerModal({
                           </span>
                         )}
                         {isSavingThis ? (
-                          <Loader2 className="h-6 w-6 animate-spin text-primary" />
+                          <div className="flex h-6 w-6 items-center justify-center">
+                            <PixelBusyMatrix className="h-3.5 w-3.5" />
+                          </div>
                         ) : (
                           <ProjectAvatar avatar={opt.value} size="sm" boxClassName="h-6 w-6" />
                         )}
@@ -377,7 +379,7 @@ export function PokemonAvatarPickerModal({
                 onClick={handleRandomPick}
                 className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-md border border-border/75 bg-background px-3 text-xs font-medium text-foreground transition-colors hover:border-primary/50 hover:bg-accent disabled:opacity-50"
               >
-                {savingKey ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Shuffle className="h-3.5 w-3.5 text-primary" />}
+                {savingKey ? <PixelBusyMatrix className="h-3 w-3 shrink-0" /> : <Shuffle className="h-3.5 w-3.5 text-primary" />}
                 <span>随机一只</span>
               </button>
             )}
@@ -429,7 +431,7 @@ export function PokemonAvatarPickerModal({
                         )}
                         {isSavingThis ? (
                           <div className="flex h-9 w-9 items-center justify-center">
-                            <Loader2 className="h-4 w-4 animate-spin text-primary" />
+                            <PixelBusyMatrix className="h-3.5 w-3.5" />
                           </div>
                         ) : (
                           <img

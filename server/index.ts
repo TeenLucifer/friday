@@ -14,10 +14,8 @@ import { AppError, findApplicationRoot, getModuleDirectory, IS_PLATFORM, termina
 import {
     closeSessionsWatcher,
     initializeSessionsWatcher,
-    providerRuntimeService,
-    reapOrphanedOpenCodeServers,
 } from '@/modules/providers/index.js';
-import { chatRunRegistry, createWebSocketServer } from '@/modules/websocket/index.js';
+import { createWebSocketServer } from '@/modules/websocket/index.js';
 
 import { getConnectableHost } from '../shared/networkHosts.js';
 
@@ -33,10 +31,7 @@ import {
     validateApiKey,
 } from './modules/auth/index.js';
 import { createNodesModule } from './modules/nodes/index.js';
-import { settingsRoutes } from './modules/settings/index.js';
-import { createSystemModule } from './modules/system/index.js';
 import projectModuleRoutes from './modules/projects/projects.routes.js';
-import notificationRoutes from './modules/notifications/notifications.routes.js';
 import { userRoutes } from './modules/user/index.js';
 import providerRoutes from './modules/providers/provider.routes.js';
 import { assetsRoutes } from './modules/assets/index.js';
@@ -46,7 +41,6 @@ import { createTasksModule } from './modules/tasks/index.js';
 import { createGroupChatModule } from './modules/group-chat/index.js';
 import { createImBridgeModule } from './modules/im-bridge/index.js';
 import { initializeDatabase, sessionsDb } from './modules/database/index.js';
-import { configureWebPush } from './modules/notifications/index.js';
 
 const __dirname = getModuleDirectory(import.meta.url);
 // The server source runs from /server, while the compiled output runs from /dist-server/server.
@@ -66,11 +60,6 @@ const RUNNING_VERSION = (() => {
         return null;
     }
 })();
-const systemRoutes = createSystemModule({
-    appRoot: APP_ROOT,
-    installMode,
-    isPlatform: IS_PLATFORM,
-});
 const UUID_SESSION_ID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 function resolveShellProviderSessionId(sessionId: string): string | null {
@@ -157,26 +146,14 @@ console.log('SERVER_PORT from env:', process.env.SERVER_PORT);
 
 const app = express();
 const server = http.createServer(app);
-const queryClaude = providerRuntimeService.getRunner('claude');
-const queryCursor = providerRuntimeService.getRunner('cursor');
-const gitRoutes = createGitModule({
-    queryClaude,
-    queryCursor,
-});
+const gitRoutes = createGitModule();
 
-// Single WebSocket server that handles chat, shell, and file-tree paths.
-// A completed run stays subscribable while its session's background work
-// (agents, workflows, backgrounded commands) is still reporting through it.
-chatRunRegistry.setRetentionGuard((sessionId) => providerRuntimeService.hasBackgroundWork(sessionId));
-
+// Single WebSocket server that handles broadcast updates, shell, file-tree, and group-chat paths.
 createWebSocketServer(server, {
     verifyClient: {
         isPlatform: IS_PLATFORM,
         authenticateWebSocket,
         authenticateNodeToken: authenticateNodeWebSocket,
-    },
-    chat: {
-        runtime: providerRuntimeService,
     },
     shell: {
         resolveCodexSessionIdPrefix: (prefix) => sessionsDb.findCodexSessionByPrefix(prefix)?.provider_session_id ?? null,
@@ -265,13 +242,6 @@ app.use('/api/assets', authenticateToken, parseAuthenticatedBody, assetsRoutes);
 
 // Git API Routes (protected)
 app.use('/api/git', authenticateToken, parseAuthenticatedBody, gitRoutes);
-
-// Settings API Routes (protected)
-app.use('/api/settings', authenticateToken, parseAuthenticatedBody, settingsRoutes);
-
-app.use('/api/system', authenticateToken, parseAuthenticatedBody, systemRoutes);
-
-app.use('/api/notifications', authenticateToken, parseAuthenticatedBody, notificationRoutes);
 
 // User API Routes (protected)
 app.use('/api/user', authenticateToken, parseAuthenticatedBody, userRoutes);
@@ -462,16 +432,9 @@ async function startServer() {
             );
         }
 
-        // Configure Web Push (VAPID keys)
-        configureWebPush();
-
         // Check if running in production mode (dist folder exists)
         const distIndexPath = path.join(APP_ROOT, 'dist', 'index.html');
         const isProduction = fs.existsSync(distIndexPath);
-
-        // Log Claude implementation mode
-        console.log(`${terminalTextStyles.info('[INFO]')} Using Claude Agents SDK for Claude integration`);
-        console.log('');
 
         if (isProduction) {
             console.log(`${terminalTextStyles.info('[INFO]')} To run in production mode, go to http://${DISPLAY_HOST}:${SERVER_PORT}`);
@@ -494,18 +457,6 @@ async function startServer() {
             console.log(`${terminalTextStyles.info('[INFO]')} Installed at: ${terminalTextStyles.dim(appInstallPath)}`);
             console.log(`${terminalTextStyles.tip('[TIP]')}  Run "cloudcli status" for full configuration details`);
             console.log('');
-
-            // OpenCode turn servers a killed CloudCLI process left behind keep
-            // running until stopped; this is the first chance to do so.
-            void reapOrphanedOpenCodeServers()
-                .then((count) => {
-                    if (count > 0) {
-                        console.log(`${terminalTextStyles.info('[INFO]')} Stopped ${count} OpenCode server(s) left running by an earlier CloudCLI process`);
-                    }
-                })
-                .catch((error) => {
-                    console.warn('[WARN] Could not check for leftover OpenCode servers:', getErrorMessage(error));
-                });
 
             // Start watching the projects folder for session changes (tasks now live in SQLite)
             await initializeSessionsWatcher();

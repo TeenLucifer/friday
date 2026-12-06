@@ -850,17 +850,12 @@ test('TeamBoard renders minimalist single-row toolbar, department/role headers w
   assert.equal(screen.queryByTestId('team-card-subtasks-agent-gpu'), null);
   assert.equal(screen.queryByTestId('team-card-history-agent-gpu'), null);
 
-  // Top-bar "模板" button opens AgentTemplatesModal on global tab.
+  // Top-bar "模板" button opens AgentTemplatesModal on global tab; duplicate "+ 职能" button is omitted.
+  assert.equal(screen.queryByTestId('team-board-create-role-btn'), null);
   fireEvent.click(screen.getByTestId('team-board-templates-button'));
   const globalTplModal = screen.getByTestId('mock-agent-templates-modal');
   assert.equal(globalTplModal.getAttribute('data-initial-tab'), 'global');
   assert.equal(globalTplModal.getAttribute('data-initial-creating-role'), 'false');
-
-  // Top-bar "+ 职能" button opens AgentTemplatesModal directly in creating-role mode.
-  fireEvent.click(screen.getByTestId('team-board-create-role-btn'));
-  const createRoleTplModal = screen.getByTestId('mock-agent-templates-modal');
-  assert.equal(createRoleTplModal.getAttribute('data-initial-tab'), 'roles');
-  assert.equal(createRoleTplModal.getAttribute('data-initial-creating-role'), 'true');
 
   // Top-bar "+ 人员" button opens AgentCreateModal with existing roles available.
   fireEvent.click(screen.getByTestId('team-board-create-button'));

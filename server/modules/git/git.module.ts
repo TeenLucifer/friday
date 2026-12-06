@@ -6,17 +6,11 @@ import { projectsDb } from '@/modules/database/index.js';
 
 import { createGitRouter } from './git.routes.js';
 
-type GitExternalDependencies = Pick<
-  Parameters<typeof createGitRouter>[0],
-  'queryClaude' | 'queryCursor'
->;
-
-/** Assembles the Git router with runners from the centralized provider runtime service. */
-export function createGitModule(externalDependencies: GitExternalDependencies) {
+/** Assembles the Git router around local filesystem, subprocess, and project lookups. */
+export function createGitModule() {
   return createGitRouter({
     fileSystem: fs,
     spawnProcess: spawn,
     resolveProjectPathById: (projectId) => projectsDb.getProjectPathById(projectId),
-    ...externalDependencies,
   });
 }

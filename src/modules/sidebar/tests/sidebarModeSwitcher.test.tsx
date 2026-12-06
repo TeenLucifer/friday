@@ -7,7 +7,6 @@ import { afterEach, beforeEach, test, vi } from 'vitest';
 import type {
   GroupChannelSummary,
   GroupMemberRecord,
-  SidebarProjectListProps,
   WorkbenchTask,
 } from '@/shared/types';
 
@@ -216,16 +215,6 @@ const { default: SidebarActivityRail, normalizeSidebarMode } = await import('@/m
 
 const fakeT = ((key: string) => key) as unknown as TFunction;
 
-const stubProjectListProps = {
-  projects: [],
-  selectedProject: null,
-  selectedSession: null,
-  onProjectSelect: vi.fn(),
-  onSessionSelect: vi.fn(),
-  onNewSession: vi.fn(),
-  onDeleteSession: vi.fn(),
-} as unknown as SidebarProjectListProps;
-
 beforeEach(() => {
   mockOpenGroupChat.mockReset();
   mockStartDmChannel.mockReset();
@@ -245,16 +234,12 @@ test('Desktop SidebarContent renders minimalist drawer header without horizontal
       isMobile={false}
       isLoading={false}
       projects={[]}
+      selectedSession={null}
       searchFilter=""
       onSearchFilterChange={vi.fn()}
       onClearSearchFilter={vi.fn()}
-      onRefresh={vi.fn()}
-      isRefreshing={false}
-      onCreateProject={vi.fn()}
+      onDeleteSession={vi.fn()}
       onCollapseSidebar={onCollapseSidebar}
-      currentVersion="1.37.10"
-      onShowSettings={vi.fn()}
-      projectListProps={stubProjectListProps}
       t={fakeT}
     />,
   );
@@ -333,16 +318,12 @@ test('Desktop SidebarContent renders Team (agents) mode with "团队" header and
       isMobile={false}
       isLoading={false}
       projects={[]}
+      selectedSession={null}
       searchFilter=""
       onSearchFilterChange={vi.fn()}
       onClearSearchFilter={vi.fn()}
-      onRefresh={vi.fn()}
-      isRefreshing={false}
-      onCreateProject={vi.fn()}
+      onDeleteSession={vi.fn()}
       onCollapseSidebar={vi.fn()}
-      currentVersion="1.37.10"
-      onShowSettings={vi.fn()}
-      projectListProps={stubProjectListProps}
       sidebarMode="agents"
       onSidebarModeChange={vi.fn()}
       t={fakeT}
@@ -362,16 +343,12 @@ test('Mobile SidebarContent retains top segmented [ 聊天 | 团队 | 项目 ] s
       isMobile
       isLoading={false}
       projects={[]}
+      selectedSession={null}
       searchFilter=""
       onSearchFilterChange={vi.fn()}
       onClearSearchFilter={vi.fn()}
-      onRefresh={vi.fn()}
-      isRefreshing={false}
-      onCreateProject={vi.fn()}
+      onDeleteSession={vi.fn()}
       onCollapseSidebar={vi.fn()}
-      currentVersion="1.37.10"
-      onShowSettings={vi.fn()}
-      projectListProps={stubProjectListProps}
       t={fakeT}
     />,
   );

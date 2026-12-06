@@ -2,16 +2,14 @@ import type { Server as HttpServer } from 'node:http';
 
 import { WebSocket, WebSocketServer, type VerifyClientCallbackSync } from 'ws';
 
-import { handleChatConnection } from '@/modules/websocket/services/chat-websocket.service.js';
 import { verifyWebSocketClient } from '@/modules/websocket/services/websocket-auth.service.js';
 import { handleShellConnection } from '@/modules/websocket/services/shell-websocket.service.js';
 import { handleFileTreeConnection } from '@/modules/websocket/services/file-tree-websocket.service.js';
-import { handleDesktopNotificationsConnection } from '@/modules/notifications/index.js';
+import { connectedClients } from '@/modules/websocket/services/websocket-state.service.js';
 import type { AuthenticatedWebSocketRequest } from '@/shared/types.js';
 
 type WebSocketServerDependencies = {
   verifyClient: Parameters<typeof verifyWebSocketClient>[1];
-  chat: Parameters<typeof handleChatConnection>[2];
   shell: Parameters<typeof handleShellConnection>[1];
   nodeShellProxy?: (ws: WebSocket, nodeId: string, search: string) => void;
   groupChat?: (ws: WebSocket) => void;
@@ -19,6 +17,21 @@ type WebSocketServerDependencies = {
 };
 
 const NODE_SHELL_PROXY_PATH_REGEX = /^\/ws\/nodes\/([^/]+)\/shell$/;
+
+/**
+ * Registers a passive `/ws` broadcast client so project, task, agent, and
+ * session-upsert deltas fan out to connected workbench UI windows.
+ */
+function handleBroadcastConnection(ws: WebSocket): void {
+  connectedClients.add(ws);
+
+  const cleanup = () => {
+    connectedClients.delete(ws);
+  };
+
+  ws.on('close', cleanup);
+  ws.on('error', cleanup);
+}
 
 /**
  * Used by this module's websocket gateway to keep active transports alive and
@@ -81,8 +94,8 @@ export function attachWebSocketHeartbeat(
 }
 
 /**
- * Creates and wires the server-wide websocket gateway used for chat, shell, and
- * plugin proxy routes. Exported through the websocket module for server startup.
+ * Creates and wires the server-wide websocket gateway used for broadcast
+ * updates, shell terminals, file-tree watching, and group-chat streams.
  */
 export function createWebSocketServer(
   server: HttpServer,
@@ -122,12 +135,7 @@ export function createWebSocketServer(
     }
 
     if (pathname === '/ws') {
-      handleChatConnection(ws, incomingRequest, dependencies.chat);
-      return;
-    }
-
-    if (pathname === '/desktop-notifications') {
-      handleDesktopNotificationsConnection(ws, incomingRequest);
+      handleBroadcastConnection(ws);
       return;
     }
 

@@ -720,7 +720,7 @@ function TeamBoard() {
           </div>
         </div>
 
-        {/* Right: Archived toggle + Templates + +Role + +Member */}
+        {/* Right: Archived toggle + Templates + +Member */}
         <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
@@ -748,16 +748,6 @@ function TeamBoard() {
           >
             <FileCode2 className="h-3.5 w-3.5" />
             <span>模板</span>
-          </button>
-
-          <button
-            type="button"
-            data-testid="team-board-create-role-btn"
-            onClick={() => openTemplatesModal('roles', null, true)}
-            className="inline-flex h-7 items-center gap-1 rounded-md border border-border bg-background px-2 text-xs font-medium text-foreground transition-colors hover:border-primary/50 hover:bg-accent"
-          >
-            <PixelPlusIcon className="h-3 w-3" />
-            <span>职能</span>
           </button>
 
           <button

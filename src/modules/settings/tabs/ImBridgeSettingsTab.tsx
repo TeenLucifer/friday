@@ -4,7 +4,6 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronRight,
-  Loader2,
   MessageSquare,
   RefreshCw,
   Save,
@@ -12,6 +11,7 @@ import {
 } from 'lucide-react';
 
 import { useImBridgeOptional } from '@/modules/im-bridge';
+import { PixelBusyMatrix } from '@/shared/ui';
 import type {
   FeishuBridgeConfigPatch,
   FeishuBridgeMode,
@@ -284,13 +284,9 @@ export default function ImBridgeSettingsTab() {
             onClick={() => void handleSyncAllProjects()}
             className="inline-flex items-center gap-1.5 rounded-lg bg-primary px-3.5 py-2 text-xs font-medium text-primary-foreground shadow-sm transition-colors hover:bg-primary/90 disabled:cursor-not-allowed disabled:opacity-45"
           >
-            {syncingAll ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <RefreshCw className="h-3.5 w-3.5" />}
-            <span>一键同步所有项目群</span>
+            {syncingAll ? <PixelBusyMatrix className="h-3 w-3 shrink-0" /> : <RefreshCw className="h-3.5 w-3.5" />}
+            <span>{syncingAll ? '同步中…' : '一键同步所有项目群'}</span>
           </button>
-
-          {!enabled && (
-            <span className="text-[11px] text-muted-foreground">打开开关即可同步项目群</span>
-          )}
 
           {syncAllSummary && (
             <span
@@ -302,10 +298,6 @@ export default function ImBridgeSettingsTab() {
             </span>
           )}
         </div>
-
-        <p className="text-[11px] leading-relaxed text-muted-foreground">
-          仅响应你的飞书账号 · 在群内可 @机器人 对话，开通群全量消息权限后免 @
-        </p>
 
         {(runtime?.lastError || saveError || imBridge.error) && (
           <div
@@ -328,7 +320,7 @@ export default function ImBridgeSettingsTab() {
 
         {bindings.length === 0 ? (
           <div className="rounded-xl border border-dashed border-border/80 px-4 py-5 text-center text-xs text-muted-foreground">
-            暂无已同步的群，点击上方「一键同步所有项目群」或在聊天顶栏点「飞书」即可同步
+            暂无已同步的群
           </div>
         ) : (
           <div className="divide-y divide-border/60 rounded-xl border border-border bg-card">
@@ -390,7 +382,7 @@ export default function ImBridgeSettingsTab() {
                       onClick={() => void handleBindingDelete(binding)}
                       className="inline-flex h-7 w-7 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-destructive/10 hover:text-destructive disabled:opacity-50"
                     >
-                      {rowBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Unlink className="h-3.5 w-3.5" />}
+                      {rowBusy ? <PixelBusyMatrix className="h-3 w-3 shrink-0" /> : <Unlink className="h-3.5 w-3.5" />}
                     </button>
                   </div>
                 </div>
@@ -577,8 +569,8 @@ export default function ImBridgeSettingsTab() {
                 onClick={() => void handleTestConnection()}
                 className="inline-flex items-center gap-1.5 rounded-lg border border-border bg-background px-3 py-1.5 text-xs font-medium text-foreground transition-colors hover:bg-accent disabled:opacity-50"
               >
-                {testing ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <RefreshCw className="h-3.5 w-3.5" />}
-                <span>测试连接</span>
+                {testing ? <PixelBusyMatrix className="h-3 w-3 shrink-0" /> : <RefreshCw className="h-3.5 w-3.5" />}
+                <span>{testing ? '测试中…' : '测试连接'}</span>
               </button>
 
               <button
@@ -587,8 +579,8 @@ export default function ImBridgeSettingsTab() {
                 disabled={saving}
                 className="inline-flex items-center gap-1.5 rounded-lg bg-primary px-3.5 py-1.5 text-xs font-medium text-primary-foreground transition-colors hover:bg-primary/90 disabled:opacity-50"
               >
-                {saving ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Save className="h-3.5 w-3.5" />}
-                <span>保存设置</span>
+                {saving ? <PixelBusyMatrix className="h-3 w-3 shrink-0" /> : <Save className="h-3.5 w-3.5" />}
+                <span>{saving ? '保存中…' : '保存设置'}</span>
               </button>
             </div>
           </form>

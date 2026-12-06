@@ -8,7 +8,7 @@ import {
   X,
 } from 'lucide-react';
 
-import { FolderBrowserModal } from '@/modules/project-creation-wizard';
+import { FolderBrowserModal } from '@/shared/folder-browser';
 import { useTasks, type RepoGitSummary } from '@/modules/tasks/context/TasksContext';
 import { getRepoDisplayLabel, resolveRepoPath } from '@/modules/tasks/utils/taskBoardApi';
 import { isRemoteNodeId, LOCAL_NODE_ID, normalizeNodeId } from '@/shared/nodeRouting';

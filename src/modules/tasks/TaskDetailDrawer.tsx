@@ -6,13 +6,11 @@ import {
   Crown,
   FileText,
   FolderGit2,
-  Loader2,
   MessageCircle,
   Pencil,
   Trash2,
   UserMinus,
   UserPlus,
-  X,
 } from 'lucide-react';
 
 import {
@@ -50,6 +48,8 @@ import { authenticatedFetch, readApiJson } from '@/shared/api';
 import { isRemoteNodeId, LOCAL_NODE_ID, normalizeNodeId, withNodeApiPrefix } from '@/shared/nodeRouting';
 import {
   FridaySelect,
+  PixelBusyMatrix,
+  PixelCloseIcon,
   PixelFolderIcon,
   PixelPlusIcon,
   PixelTerminalIcon,
@@ -756,11 +756,11 @@ export default function TaskDetailDrawer({
         data-testid="task-detail-drawer"
         className="flex h-full w-[460px] max-w-[92vw] flex-col rounded-none border-l border-border bg-card text-card-foreground shadow-2xl"
       >
-        {/* Top bar: breadcrumb + editable title + status/priority controls */}
+        {/* Top bar: optional parent breadcrumb + editable title + status/priority controls */}
         <div className="shrink-0 border-b border-border bg-background/40 px-4 py-3">
-          <div className="mb-2 flex items-center justify-between gap-2">
-            <div className="flex min-w-0 items-center gap-1.5 text-[11px] text-muted-foreground">
-              {parentTask ? (
+          {parentTask && (
+            <div className="mb-2 flex items-center justify-between gap-2">
+              <div className="flex min-w-0 items-center gap-1.5 text-[11px] text-muted-foreground">
                 <button
                   type="button"
                   onClick={() => onSelectTask(parentTask.id)}
@@ -769,21 +769,17 @@ export default function TaskDetailDrawer({
                   <ChevronLeft className="h-3 w-3 shrink-0" />
                   <span className="truncate">{parentTask.title}</span>
                 </button>
-              ) : (
-                <span className="font-pixel text-[9px] uppercase tracking-wider text-muted-foreground/80">
-                  PROJECT · {task.id}
-                </span>
-              )}
+              </div>
+              <button
+                type="button"
+                aria-label="关闭详情抽屉"
+                onClick={onClose}
+                className="rounded p-1 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+              >
+                <PixelCloseIcon className="h-3.5 w-3.5" />
+              </button>
             </div>
-            <button
-              type="button"
-              aria-label="关闭详情抽屉"
-              onClick={onClose}
-              className="rounded p-1 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
-            >
-              <X className="h-4 w-4" />
-            </button>
-          </div>
+          )}
 
           <div className="flex items-center gap-2.5">
             {isTopLevelProject && (
@@ -810,7 +806,7 @@ export default function TaskDetailDrawer({
                   className="pointer-events-none absolute -bottom-1 -right-1 flex h-4 w-4 items-center justify-center rounded-full border border-border bg-card text-muted-foreground opacity-0 shadow-sm transition-opacity group-hover/avatar:opacity-100 group-focus-visible/avatar:opacity-100"
                 >
                   {savingAvatar ? (
-                    <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                    <PixelBusyMatrix className="h-2.5 w-2.5" />
                   ) : (
                     <Pencil className="h-2.5 w-2.5" />
                   )}
@@ -830,6 +826,16 @@ export default function TaskDetailDrawer({
               }}
               className="min-w-0 flex-1 rounded border border-transparent bg-transparent px-1 py-0.5 text-base font-semibold text-foreground transition-colors hover:border-border/70 focus:border-primary focus:bg-background focus:outline-none"
             />
+            {!parentTask && (
+              <button
+                type="button"
+                aria-label="关闭详情抽屉"
+                onClick={onClose}
+                className="shrink-0 rounded p-1 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+              >
+                <PixelCloseIcon className="h-3.5 w-3.5" />
+              </button>
+            )}
           </div>
 
           <div className="mt-2.5 flex flex-wrap items-center gap-2">
@@ -887,7 +893,7 @@ export default function TaskDetailDrawer({
                   <span className="font-pixel rounded-sm bg-muted px-1.5 py-0.5 text-[9px] tabular-nums text-muted-foreground">
                     {activeMembers.length}
                   </span>
-                  {loadingMembers && <Loader2 className="h-3 w-3 animate-spin text-muted-foreground" />}
+                  {loadingMembers && <PixelBusyMatrix className="h-2.5 w-2.5" />}
                 </div>
                 <button
                   type="button"
@@ -926,7 +932,7 @@ export default function TaskDetailDrawer({
 
               {activeMembers.length === 0 ? (
                 <div className="rounded border border-dashed border-border/70 px-3 py-3 text-center text-[11px] text-muted-foreground/80">
-                  暂未添加项目成员，点击「添加成员」开始协作
+                  暂无项目成员
                 </div>
               ) : (
                 <div className="space-y-1.5">
@@ -1096,7 +1102,7 @@ export default function TaskDetailDrawer({
                 {task.description?.trim() ? (
                   <span className="whitespace-pre-wrap">{task.description.trim()}</span>
                 ) : (
-                  <span className="text-muted-foreground/70">点击添加项目/任务描述…</span>
+                  <span className="text-muted-foreground/70">添加描述…</span>
                 )}
               </button>
             )}
@@ -1360,7 +1366,7 @@ export default function TaskDetailDrawer({
                 className="inline-flex items-center gap-1 rounded border border-border/70 bg-background/70 px-2 py-1 font-mono text-[11px] text-foreground/85 transition-colors hover:border-primary/50 hover:text-primary"
               >
                 <PixelFolderIcon className="h-3 w-3" />
-                任务目录
+                {isTopLevelProject ? '项目目录' : '任务目录'}
               </button>
             </div>
 
@@ -1414,7 +1420,7 @@ export default function TaskDetailDrawer({
                     className="inline-flex items-center gap-1 rounded bg-destructive px-2.5 py-1 text-[11px] font-medium text-destructive-foreground transition-opacity hover:opacity-90 disabled:opacity-50"
                   >
                     {deletingTask ? (
-                      <Loader2 className="h-3 w-3 animate-spin" />
+                      <PixelBusyMatrix className="h-2.5 w-2.5 shrink-0" />
                     ) : (
                       <Trash2 className="h-3 w-3" />
                     )}
@@ -1443,7 +1449,7 @@ export default function TaskDetailDrawer({
                     className="friday-pixel-btn inline-flex items-center justify-center gap-1.5 bg-primary px-3 py-1.5 text-xs font-medium text-primary-foreground disabled:opacity-50"
                   >
                     {closingMode === 'summarize_and_archive' && (
-                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      <PixelBusyMatrix className="h-2.5 w-2.5 shrink-0" />
                     )}
                     通知成员沉淀总结并归档
                   </button>
@@ -1455,7 +1461,7 @@ export default function TaskDetailDrawer({
                     className="inline-flex items-center justify-center gap-1.5 rounded border border-border bg-background px-3 py-1.5 text-xs font-medium text-muted-foreground transition-colors hover:border-foreground/40 hover:text-foreground disabled:opacity-50"
                   >
                     {closingMode === 'archive_only' ? (
-                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      <PixelBusyMatrix className="h-2.5 w-2.5 shrink-0" />
                     ) : (
                       <Archive className="h-3.5 w-3.5" />
                     )}

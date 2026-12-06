@@ -3,9 +3,7 @@ import {
   Check,
   FileCode2,
   Globe,
-  Info,
   Layers,
-  Loader2,
   Plus,
   RefreshCw,
   Save,
@@ -25,7 +23,7 @@ import {
 } from '@/modules/agents/utils/agentTemplatesApi';
 import { useNodes } from '@/modules/nodes';
 import { isRemoteNodeId, LOCAL_NODE_ID, normalizeNodeId } from '@/shared/nodeRouting';
-import { PixelCloseIcon } from '@/shared/ui';
+import { PixelBusyMatrix, PixelCloseIcon } from '@/shared/ui';
 
 export type AgentTemplatesModalProps = {
   open: boolean;
@@ -588,18 +586,11 @@ function AgentTemplatesModalContent({
         {/* Modal Body */}
         {loading ? (
           <div className="flex flex-1 items-center justify-center gap-2 text-xs text-muted-foreground">
-            <Loader2 className="h-4 w-4 animate-spin" />
+            <PixelBusyMatrix className="h-3 w-3 shrink-0" />
             <span>正在加载模板配置…</span>
           </div>
         ) : activeTab === 'global' ? (
           <div data-testid="agent-templates-global-panel" className="flex min-h-0 flex-1 flex-col gap-3 p-4">
-            <div className="flex items-start gap-2 rounded-md border border-primary/30 bg-primary/5 px-3 py-2 text-xs text-foreground/90">
-              <Info className="mt-0.5 h-3.5 w-3.5 shrink-0 text-primary" />
-              <span>
-                新建任意人员时自动拼入其 <code className="font-mono text-[11px]">AGENTS.md</code>，不影响已有人员已定制文件。
-              </span>
-            </div>
-
             <textarea
               aria-label="通用人员模板内容"
               data-testid="agent-templates-global-textarea"
@@ -608,7 +599,7 @@ function AgentTemplatesModalContent({
                 setGlobalDraft(event.target.value);
                 if (globalFeedback?.kind === 'success') setGlobalFeedback(null);
               }}
-              placeholder="编写面向所有新建人员的通用工作规范、协作协议与汇报要求（Markdown）…"
+              placeholder="输入通用人员规范（Markdown）…"
               className="min-h-0 flex-1 resize-none rounded-md border border-input bg-background p-3 font-mono text-xs leading-relaxed text-foreground placeholder:text-muted-foreground/60 focus:border-primary focus:outline-none"
             />
 
@@ -637,7 +628,7 @@ function AgentTemplatesModalContent({
                 onClick={() => void handleSaveGlobal()}
                 className="friday-pixel-btn inline-flex h-8 items-center gap-1.5 bg-primary px-3.5 text-xs font-medium text-primary-foreground transition-opacity hover:opacity-90 disabled:opacity-50"
               >
-                {savingGlobal ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Save className="h-3.5 w-3.5" />}
+                {savingGlobal ? <PixelBusyMatrix className="h-3 w-3 shrink-0" /> : <Save className="h-3.5 w-3.5" />}
                 <span>{savingGlobal ? '保存中…' : '保存通用模板'}</span>
               </button>
             </div>
@@ -704,7 +695,7 @@ function AgentTemplatesModalContent({
                       setNewRoleNameDraft(event.target.value);
                       if (roleFeedback?.kind === 'success') setRoleFeedback(null);
                     }}
-                    placeholder="例如：工程全栈、算法全栈、项目验收…"
+                    placeholder="如：工程全栈、算法全栈"
                     className="h-8 w-full rounded-md border border-input bg-background px-2.5 text-xs text-foreground placeholder:text-muted-foreground/60 focus:border-primary focus:outline-none"
                   />
                 </label>
@@ -739,7 +730,7 @@ function AgentTemplatesModalContent({
                     setRoleContentDraft(event.target.value);
                     if (roleFeedback?.kind === 'success') setRoleFeedback(null);
                   }}
-                  placeholder="编写该职能的职责边界、技术栈约定与自测清单（新建该职能人员时自动拼入 AGENTS.md）…"
+                  placeholder="输入职能描述（Markdown）…"
                   className="min-h-0 flex-1 resize-none rounded-md border border-input bg-background p-3 font-mono text-xs leading-relaxed text-foreground placeholder:text-muted-foreground/60 focus:border-primary focus:outline-none"
                 />
               </label>
@@ -810,7 +801,7 @@ function AgentTemplatesModalContent({
                   onClick={() => void handleSaveRole()}
                   className="friday-pixel-btn inline-flex h-8 items-center gap-1.5 bg-primary px-3.5 text-xs font-medium text-primary-foreground transition-opacity hover:opacity-90 disabled:opacity-50"
                 >
-                  {savingRole ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Save className="h-3.5 w-3.5" />}
+                  {savingRole ? <PixelBusyMatrix className="h-3 w-3 shrink-0" /> : <Save className="h-3.5 w-3.5" />}
                   <span>{savingRole ? '保存中…' : isCreatingRole ? '创建职能模板' : '保存'}</span>
                 </button>
               </div>

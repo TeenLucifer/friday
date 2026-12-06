@@ -13,7 +13,6 @@ export {
   type Dec2026SyncCoalescerOptions,
   type Dec2026SyncEmitMeta,
 } from './services/dec2026-sync.service.js';
-export { chatRunRegistry, onRunSettled } from './services/chat-run-registry.service.js';
 export {
   applyBrowserUserInputState,
   BRACKETED_PASTE_END,
@@ -31,6 +30,7 @@ export {
   handleShellConnection,
   isUserTypingActive,
   listAllManagedPtySnapshots,
+  listBusyClaudeShellSessions,
   listBusyCodexShellSessions,
   listManagedPtySnapshotsForTask,
   registerHotPtyProtectionCheck,
@@ -50,11 +50,4 @@ export {
   type ManagedPtyLifecycleEvent,
   type ManagedPtyStatusSnapshot,
 } from './services/shell-websocket.service.js';
-// Consumed by the providers module's sessions watcher, which announces the
-// sessions it (re)indexed from disk through the same builder the chat gateway
-// uses, so both paths put the identical delta on the wire.
 export { broadcastSessionUpserted, broadcastSessionUpsertedBatch } from './services/session-upsert-broadcast.service.js';
-// runDetachedChatTurn: used by the scheduled-messages module to run a turn
-// from a timer, with no socket to stream to or report errors on.
-export { runDetachedChatTurn } from './services/chat-websocket.service.js';
-export type { ProviderRuntimeGateway } from './services/chat-websocket.service.js';

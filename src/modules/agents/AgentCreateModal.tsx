@@ -1,6 +1,6 @@
 import { useMemo, useState } from 'react';
 import type { FormEvent } from 'react';
-import { ChevronDown, ChevronRight, FileText, Loader2 } from 'lucide-react';
+import { ChevronDown, ChevronRight, FileText } from 'lucide-react';
 
 import { useAgentsOptional } from '@/modules/agents/AgentsContext';
 import type { AgentRecord, ProjectMemberRole } from '@/modules/agents/types';
@@ -16,6 +16,7 @@ import type { LLMProvider } from '@/shared/types';
 import {
   FridaySelect,
   LLMProviderLogo,
+  PixelBusyMatrix,
   PixelCloseIcon,
   PixelDinoMark,
   PixelUsersIcon,
@@ -564,7 +565,7 @@ export default function AgentCreateModal({
               title={avatarPokemonId === null ? '请先选择初始伙伴精灵' : undefined}
               className="friday-pixel-btn inline-flex h-8 items-center gap-1.5 bg-primary px-3.5 text-xs font-medium text-primary-foreground transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-45"
             >
-              {submitting && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+              {submitting && <PixelBusyMatrix className="h-2.5 w-2.5 shrink-0" />}
               <span>创建人员</span>
             </button>
           </div>

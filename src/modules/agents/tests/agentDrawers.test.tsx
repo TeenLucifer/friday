@@ -422,12 +422,12 @@ test('AgentTemplatesModal supports global template editing, read-only role body 
       />,
     );
 
-    // 1. Global template tab loads content, displays non-retroactive notice, and saves via PUT.
+    // 1. Global template tab loads content cleanly without the legacy verbose info banner, and saves via PUT.
     await waitFor(() => {
       const textarea = screen.getByTestId('agent-templates-global-textarea') as HTMLTextAreaElement;
       assert.equal(textarea.value, SAMPLE_GLOBAL_TEMPLATE.content);
     });
-    assert.ok(screen.getByText(/不影响已有人员已定制文件/));
+    assert.equal(screen.queryByText(/不影响已有人员已定制文件/), null);
 
     fireEvent.change(screen.getByTestId('agent-templates-global-textarea'), {
       target: { value: '# 新全局规范\n所有新建成员必须先跑单测。' },

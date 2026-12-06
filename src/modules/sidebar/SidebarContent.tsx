@@ -15,7 +15,7 @@ import {
   PixelTaskIcon,
   PixelUsersIcon,
 } from '@/shared/ui';
-import type { Project, SidebarProjectListProps, WorkbenchNodeInfo } from '@/shared/types';
+import type { Project, ProjectSession, WorkbenchNodeInfo } from '@/shared/types';
 import { normalizeSidebarMode, type SidebarMode } from '@/modules/sidebar/SidebarActivityRail';
 import SidebarHeader from '@/modules/sidebar/SidebarHeader';
 import SidebarNodeSwitcherMenu, { formatUltraCompactNodeLabel } from '@/modules/sidebar/SidebarNodeSwitcherMenu';
@@ -37,16 +37,12 @@ type SidebarContentProps = {
   isMobile: boolean;
   isLoading: boolean;
   projects: Project[];
+  selectedSession: ProjectSession | null;
   searchFilter: string;
   onSearchFilterChange: (value: string) => void;
   onClearSearchFilter: () => void;
-  onRefresh: () => Promise<void> | void;
-  isRefreshing: boolean;
-  onCreateProject: () => void;
+  onDeleteSession?: (sessionId: string, sessionTitle: string) => void;
   onCollapseSidebar: () => void;
-  currentVersion: string;
-  onShowSettings: () => void;
-  projectListProps: SidebarProjectListProps;
   /** Optional controlled sidebar mode owned by ProjectSidebarRegion on desktop (shared with 44px Activity Rail). */
   sidebarMode?: SidebarMode;
   onSidebarModeChange?: (mode: SidebarMode) => void;
@@ -66,11 +62,12 @@ export default function SidebarContent({
   isMobile,
   isLoading,
   projects,
+  selectedSession,
   searchFilter,
   onSearchFilterChange,
   onClearSearchFilter,
+  onDeleteSession,
   onCollapseSidebar,
-  projectListProps,
   sidebarMode: controlledSidebarMode,
   onSidebarModeChange,
   searchExpanded: controlledSearchExpanded,
@@ -398,7 +395,6 @@ export default function SidebarContent({
             target={activeRepoDrawer}
             projects={projects}
             workbenchProjectId={workbenchProjectId}
-            projectListProps={projectListProps}
             directoryRefreshVersion={0}
             width={sessionPanelWidth}
             onWidthChange={onSessionPanelWidthChange}
@@ -410,9 +406,9 @@ export default function SidebarContent({
         <div className="min-h-0 flex-1 overflow-hidden">
           <SidebarTaskList
             projects={projects}
-            selectedSession={projectListProps.selectedSession}
+            selectedSession={selectedSession}
             searchFilter={searchFilter}
-            onDeleteSession={projectListProps.onDeleteSession}
+            onDeleteSession={onDeleteSession}
             hideSectionHeader={!isMobile}
             createTaskRequestNonce={createTaskRequestNonce}
           />
@@ -424,7 +420,6 @@ export default function SidebarContent({
           target={activeRepoDrawer}
           projects={projects}
           workbenchProjectId={workbenchProjectId}
-          projectListProps={projectListProps}
           directoryRefreshVersion={0}
           width={sessionPanelWidth}
           onWidthChange={onSessionPanelWidthChange}

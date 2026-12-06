@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { Check, X } from 'lucide-react';
+import { Check } from 'lucide-react';
 
 import { PokemonAvatar } from '@/modules/group-chat';
 import {
@@ -13,7 +13,7 @@ import {
   type TaskAgentRecord,
 } from '@/modules/tasks/utils/taskBoardApi';
 import { isRemoteNodeId, normalizeNodeId } from '@/shared/nodeRouting';
-import { FridaySelect, type FridaySelectOption } from '@/shared/ui';
+import { FridaySelect, PixelCloseIcon, type FridaySelectOption } from '@/shared/ui';
 import type {
   WorkbenchRepoInfo,
   WorkbenchTask,
@@ -296,8 +296,8 @@ export default function TaskFormModal({
       >
         <div className="flex items-center justify-between border-b border-border pb-3">
           <h3 className="text-sm font-semibold">{modalTitle}</h3>
-          <button type="button" onClick={onClose} className="rounded p-1 text-muted-foreground hover:bg-accent hover:text-foreground">
-            <X className="h-4 w-4" />
+          <button type="button" onClick={onClose} aria-label="关闭" className="rounded p-1 text-muted-foreground hover:bg-accent hover:text-foreground">
+            <PixelCloseIcon className="h-3.5 w-3.5" />
           </button>
         </div>
 

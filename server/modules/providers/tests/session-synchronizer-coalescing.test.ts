@@ -5,7 +5,7 @@ import path from 'node:path';
 import test from 'node:test';
 
 import { closeConnection, initializeDatabase } from '@/modules/database/index.js';
-import type { IProvider } from '@/shared/interfaces.js';
+import type { RegisteredProvider } from '@/modules/providers/provider.registry.js';
 
 // Each provider synchronizer resolves `os.homedir()` when the registry module is
 // first imported, so HOME has to point at an empty fixture home *before* that
@@ -76,7 +76,7 @@ function stubSlowProvider() {
           return 7;
         },
       },
-    } as unknown as IProvider;
+    } as unknown as RegisteredProvider;
 
     providerRegistry.listProviders = () => [fakeProvider];
   });

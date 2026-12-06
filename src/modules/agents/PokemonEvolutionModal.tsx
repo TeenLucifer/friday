@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { CSSProperties } from 'react';
-import { FastForward, Volume2, VolumeX, X } from 'lucide-react';
+import { FastForward, Volume2, VolumeX } from 'lucide-react';
 
 import { useAgentsOptional } from '@/modules/agents/AgentsContext';
 import {
@@ -13,6 +13,7 @@ import {
 import { getPokemonChineseName, getPokemonEnglishName } from '@/modules/group-chat';
 import { authenticatedFetch, readApiJson } from '@/shared/api';
 import { LOCAL_NODE_ID, normalizeNodeId, withNodeApiPrefix } from '@/shared/nodeRouting';
+import { PixelCloseIcon } from '@/shared/ui';
 
 export type EvolutionCutsceneStage = 'select' | 'stage1' | 'stage2' | 'stage3' | 'stage4' | 'error';
 
@@ -672,7 +673,7 @@ function PokemonEvolutionModalInner({
                 onClick={stage === 'select' && canCancelAutoEvolution ? handleCancelEvolution : onClose}
                 className="inline-flex h-6 w-6 items-center justify-center rounded-none border border-slate-700 bg-slate-900/80 text-slate-300 transition-colors hover:border-slate-500 hover:text-white"
               >
-                <X className="h-3.5 w-3.5" />
+                <PixelCloseIcon className="h-3.5 w-3.5" />
               </button>
             )}
           </div>

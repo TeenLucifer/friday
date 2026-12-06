@@ -10,13 +10,12 @@ import SidebarProjectTree from '@/modules/sidebar/SidebarProjectTree';
 import { useTasks, type TaskRepoDrawerTarget } from '@/modules/tasks';
 import { api } from '@/shared/api';
 import { isRemoteNodeId, normalizeNodeId } from '@/shared/nodeRouting';
-import type { GitStatusResponse, Project, SidebarProjectListProps, WorkspaceGitStatus } from '@/shared/types';
+import type { GitStatusResponse, Project, WorkspaceGitStatus } from '@/shared/types';
 
 type SidebarRepoFilesPanelProps = {
   target: TaskRepoDrawerTarget;
   projects: Project[];
   workbenchProjectId: string | null;
-  projectListProps: SidebarProjectListProps;
   directoryRefreshVersion: number;
   width: number;
   onWidthChange?: (width: number, persist?: boolean) => void;
@@ -75,7 +74,6 @@ export default function SidebarRepoFilesPanel({
   target,
   projects,
   workbenchProjectId,
-  projectListProps,
   directoryRefreshVersion,
   width,
   onWidthChange,
@@ -581,19 +579,11 @@ export default function SidebarRepoFilesPanel({
             onFilesystemChange={handleFilesystemChange}
             t={t}
             onOpenFile={handleOpenFile}
-            renderProject={(project, toggleDirectory, directoryExpanded, gitDecoration) => (
+            renderProject={(project, toggleDirectory, _directoryExpanded, gitDecoration) => (
               <SidebarProjectItem
                 project={project}
                 onToggleDirectory={toggleDirectory}
-                directoryExpanded={directoryExpanded}
                 gitDecoration={gitDecoration}
-                isEditing={false}
-                renameDraft=""
-                onRenameDraftChange={projectListProps.onRenameDraftChange}
-                onStartEditingProject={projectListProps.onStartEditingProject}
-                onCancelEditingProject={projectListProps.onCancelEditingProject}
-                onSaveProjectName={projectListProps.onSaveProjectName}
-                t={t}
               />
             )}
           />

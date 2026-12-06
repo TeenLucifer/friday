@@ -1,7 +1,7 @@
-import { Terminal } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 
 import { APP_VERSION, CLOUDCLI_WORDMARK_FONT_FAMILY } from '@/shared/constants';
+import { PixelPokeBallBrandMark } from '@/shared/ui';
 
 /** Rendered by Settings for the "about" tab, showing local workbench version and license info. */
 export default function AboutTab() {
@@ -10,8 +10,8 @@ export default function AboutTab() {
   return (
     <div className="space-y-6">
       <div className="flex items-center gap-3">
-        <div className="flex h-10 w-10 flex-shrink-0 items-center justify-center rounded-xl bg-primary/90 shadow-sm">
-          <Terminal className="h-5 w-5 text-primary-foreground" />
+        <div className="flex h-10 w-10 flex-shrink-0 items-center justify-center rounded-xl border border-border/70 bg-muted/40 shadow-sm">
+          <PixelPokeBallBrandMark variant="color" className="h-6 w-6" />
         </div>
         <div>
           <div className="flex items-center gap-2">

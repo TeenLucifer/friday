@@ -3,17 +3,16 @@ import {
   Check,
   Copy,
   KeyRound,
-  Loader2,
   Pencil,
   PlugZap,
   Plus,
   RefreshCw,
   Server,
   Trash2,
-  X,
 } from 'lucide-react';
 
 import { useNodes } from '@/modules/nodes/NodesContext';
+import { PixelBusyMatrix, PixelCloseIcon } from '@/shared/ui';
 import type {
   WorkbenchNodeInfo,
   WorkbenchNodeProbeResult,
@@ -252,7 +251,7 @@ export default function NodeManagerModal({ isOpen, onClose }: NodeManagerModalPr
               aria-label="关闭"
               className="rounded-md p-1 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
             >
-              <X className="h-4 w-4" />
+              <PixelCloseIcon className="h-3.5 w-3.5" />
             </button>
           </div>
         </div>
@@ -318,9 +317,6 @@ export default function NodeManagerModal({ isOpen, onClose }: NodeManagerModalPr
                 </button>
               </form>
             )}
-            <p className="mb-2 text-[11px] text-muted-foreground">
-              在另一台电脑的「添加远程机器」中粘贴此密钥，即可直连控制本机（密钥保存在 <code className="font-mono">~/.friday/node-token</code>）。
-            </p>
             <div className="flex items-center gap-2">
               <code className="min-w-0 flex-1 truncate rounded border border-border bg-background px-2 py-1 font-mono text-[11px] text-foreground">
                 {selfInfo?.nodeToken || '加载中…'}
@@ -355,7 +351,7 @@ export default function NodeManagerModal({ isOpen, onClose }: NodeManagerModalPr
 
             {remoteNodes.length === 0 ? (
               <div className="rounded-lg border border-dashed border-border/80 px-3 py-4 text-center text-[11px] text-muted-foreground">
-                尚未添加远程机器。点击右上角「添加远程机器」配对内网或 VPN 另一台工作机。
+                尚未添加远程机器
               </div>
             ) : (
               <div className="space-y-1.5">
@@ -428,15 +424,15 @@ export default function NodeManagerModal({ isOpen, onClose }: NodeManagerModalPr
 
               <div className="space-y-2">
                 <label className="block space-y-1">
-                  <span className="text-[11px] text-muted-foreground">机器别名（可选，留空自动显示真实机器名）</span>
+                  <span className="text-[11px] text-muted-foreground">机器别名</span>
                   <input
                     type="text"
                     value={name}
                     onChange={(event) => setName(event.target.value)}
                     placeholder={
                       formMode.kind === 'edit' && formMode.node.remoteHostname
-                        ? `留空恢复默认机器名：${formMode.node.remoteHostname}`
-                        : '留空将自动显示远端机器名（例如 DESKTOP-TAC2FP7）'
+                        ? `留空恢复：${formMode.node.remoteHostname}`
+                        : '留空默认显示真实机器名'
                     }
                     className="w-full rounded-md border border-input bg-background px-2.5 py-1.5 text-xs text-foreground focus:border-primary focus:outline-none"
                   />
@@ -455,13 +451,13 @@ export default function NodeManagerModal({ isOpen, onClose }: NodeManagerModalPr
 
                 <label className="block space-y-1">
                   <span className="text-[11px] text-muted-foreground">
-                    {formMode.kind === 'create' ? '配对密钥 (node-token) *' : '配对密钥（留空保持原密钥不变）'}
+                    {formMode.kind === 'create' ? '配对密钥 *' : '配对密钥'}
                   </span>
                   <input
                     type="password"
                     value={token}
                     onChange={(event) => setToken(event.target.value)}
-                    placeholder={formMode.kind === 'edit' ? '已保存密钥（如需更换请重新粘贴）' : '粘贴目标机器的本机配对密钥'}
+                    placeholder={formMode.kind === 'edit' ? '留空保持原密钥不变' : '粘贴目标机器配对密钥'}
                     className="w-full rounded-md border border-input bg-background px-2.5 py-1.5 font-mono text-xs text-foreground focus:border-primary focus:outline-none"
                   />
                 </label>
@@ -473,7 +469,7 @@ export default function NodeManagerModal({ isOpen, onClose }: NodeManagerModalPr
                     onChange={(event) => setInsecureTls(event.target.checked)}
                     className="rounded border-border"
                   />
-                  <span>信任内网自签 HTTPS 证书（默认开启）</span>
+                  <span>信任自签 HTTPS 证书</span>
                 </label>
               </div>
 
@@ -504,16 +500,16 @@ export default function NodeManagerModal({ isOpen, onClose }: NodeManagerModalPr
                   onClick={() => void handleTest()}
                   className="inline-flex items-center gap-1 rounded-md border border-border bg-card px-2.5 py-1.5 text-[11px] font-medium text-foreground transition-colors hover:bg-accent disabled:opacity-50"
                 >
-                  {isTesting ? <Loader2 className="h-3 w-3 animate-spin" /> : <PlugZap className="h-3 w-3" />}
-                  测试连接
+                  {isTesting ? <PixelBusyMatrix className="h-2.5 w-2.5 shrink-0" /> : <PlugZap className="h-3 w-3" />}
+                  {isTesting ? '测试中…' : '测试连接'}
                 </button>
                 <button
                   type="submit"
                   disabled={isSaving}
                   className="inline-flex items-center gap-1 rounded-md bg-primary px-3 py-1.5 text-[11px] font-medium text-primary-foreground hover:opacity-90 disabled:opacity-50"
                 >
-                  {isSaving && <Loader2 className="h-3 w-3 animate-spin" />}
-                  保存
+                  {isSaving && <PixelBusyMatrix className="h-2.5 w-2.5 shrink-0" />}
+                  {isSaving ? '保存中…' : '保存'}
                 </button>
               </div>
             </form>

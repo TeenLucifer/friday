@@ -1,22 +1,16 @@
-import { execFileSync, execSync } from 'node:child_process';
+import { execSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-
-import spawn from 'cross-spawn';
 
 import { resolveFridayDatabasePath } from '@/shared/data-dir.js';
 import type { CliApplication, CliPackageMetadata } from '@/shared/types.js';
 import { findApplicationRoot, getModuleDirectory } from '@/shared/utils.js';
 
 import { createCliService } from './cli.service.js';
-import { createSandboxCommandService } from './sandbox.service.js';
 
 /**
- * Creates the production CLI application for the executable entrypoint. This is
- * the CLI module's single composition root: it reads package metadata and wires
- * all concrete Node filesystem, subprocess, environment, clock, and module-start
- * adapters before passing them into otherwise isolated services.
+ * Creates the production CLI application for the executable entrypoint.
  */
 export function createCliApplication(): CliApplication {
   const applicationRoot = findApplicationRoot(getModuleDirectory(import.meta.url));
@@ -40,26 +34,6 @@ export function createCliApplication(): CliApplication {
     error: (message?: string) => console.error(message),
   };
   const homeDirectory = os.homedir();
-  const sandboxService = createSandboxCommandService({
-    homeDirectory,
-    fileSystem,
-    output,
-    runSandboxCommand: (argumentsList, inheritOutput = false) => {
-      const result = execFileSync('sbx', argumentsList, {
-        encoding: 'utf8',
-        stdio: inheritOutput ? 'inherit' : 'pipe',
-      });
-      return result || '';
-    },
-    spawnDetachedSandbox: (argumentsList) => {
-      const childProcess = spawn('sbx', argumentsList, {
-        detached: true,
-        stdio: ['ignore', 'ignore', 'ignore'],
-      });
-      childProcess.unref();
-    },
-    wait: (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds)),
-  });
 
   return createCliService({
     applicationRoot,
@@ -69,10 +43,7 @@ export function createCliApplication(): CliApplication {
     environment: process.env,
     fileSystem,
     output,
-    sandboxService,
     getLatestPackageVersion: async () => {
-      // Yield first so the default `start` command can begin loading the server
-      // before this best-effort npm registry check runs.
       await new Promise<void>((resolve) => setImmediate(resolve));
       return execSync(
         'npm show @cloudcli-ai/cloudcli version',
@@ -83,13 +54,8 @@ export function createCliApplication(): CliApplication {
       execSync('npm update -g @cloudcli-ai/cloudcli', { stdio: 'inherit' });
     },
     startServer: async () => {
-      // The server executable is an entrypoint rather than a feature module,
-      // so it has no barrel contract to import through.
       // eslint-disable-next-line boundaries/no-unknown
       await import('../../index.js');
-    },
-    startBrowserUseMcp: async () => {
-      throw new Error('Browser-use MCP module has been removed in this workbench build.');
     },
   });
 }

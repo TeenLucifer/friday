@@ -11,7 +11,6 @@ import {
   Eye,
   FileText,
   Folder,
-  Loader2,
   PanelLeft,
   WifiOff,
 } from 'lucide-react';
@@ -58,6 +57,7 @@ import {
 import {
   ImageLightboxModal,
   PixelAtIcon,
+  PixelBusyMatrix,
   PixelChevronsLeftIcon,
   PixelCloseIcon,
   PixelDinoMark,
@@ -1787,7 +1787,7 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
                 {connectionStatus === 'disconnected' ? (
                   <WifiOff className="h-3 w-3 shrink-0" />
                 ) : (
-                  <Loader2 className="h-3 w-3 shrink-0 animate-spin" />
+                  <PixelBusyMatrix className="h-2.5 w-2.5 shrink-0" />
                 )}
                 <span>{connectionStatus === 'disconnected' ? '连接中断' : '连接中…'}</span>
               </div>
@@ -1816,7 +1816,7 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
                   role="status"
                   className="flex items-center justify-center gap-1.5 py-1.5 text-[11px] text-muted-foreground"
                 >
-                  <Loader2 className="h-3.5 w-3.5 animate-spin text-primary/80" />
+                  <PixelBusyMatrix className="h-2.5 w-2.5 shrink-0" />
                   <span>加载更早消息…</span>
                 </div>
               ) : !hasMore && messages.length >= ALL_HISTORY_HINT_MIN_COUNT ? (
@@ -1830,7 +1830,7 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
 
               {isLoading && messages.length === 0 ? (
                 <div className="flex h-40 items-center justify-center gap-2 text-xs text-muted-foreground">
-                  <Loader2 className="h-4 w-4 animate-spin" />
+                  <PixelBusyMatrix className="h-3 w-3 shrink-0" />
                   <span>正在加载消息…</span>
                 </div>
               ) : messages.length === 0 ? (
@@ -2082,7 +2082,7 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
 
                       {image.status === 'uploading' && (
                         <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-background/45">
-                          <Loader2 className="h-4 w-4 animate-spin text-primary" />
+                          <PixelBusyMatrix className="h-3.5 w-3.5" />
                         </div>
                       )}
 
@@ -2189,7 +2189,7 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
                     aria-label="发送消息"
                     className="friday-pixel-btn inline-flex h-8 items-center justify-center gap-1.5 bg-primary px-3 text-xs font-medium text-primary-foreground transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-35"
                   >
-                    {isSending ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <PixelSendIcon className="h-3.5 w-3.5" />}
+                    {isSending ? <PixelBusyMatrix className="h-3 w-3 shrink-0" /> : <PixelSendIcon className="h-3.5 w-3.5" />}
                     <span>发送</span>
                   </button>
                 </div>

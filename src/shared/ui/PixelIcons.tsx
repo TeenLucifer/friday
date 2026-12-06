@@ -1,5 +1,15 @@
 import type { SVGProps } from 'react';
 
+import {
+  POKEBALL_BELT_PATH,
+  POKEBALL_GLINT_PATH,
+  POKEBALL_HIGHLIGHT_PATH,
+  POKEBALL_LOWER_PATH,
+  POKEBALL_LOWER_SHADE_PATH,
+  POKEBALL_OUTLINE_PATH,
+  POKEBALL_UPPER_PATH,
+} from '@/shared/ui/PixelDinoMark';
+
 export type PixelIconProps = Omit<SVGProps<SVGSVGElement>, 'viewBox' | 'shapeRendering' | 'fill'>;
 
 function createPixelIcon(name: string, path: string) {
@@ -149,18 +159,6 @@ export const PixelPokedexIcon = createPixelIcon(
   + 'M4 12h2v1H4zM9 12h3v1H9z',
 );
 
-const POKEBALL_OUTLINE =
-  'M5 0h6v1H5zM3 1h2v1H3zM11 1h2v1h-2zM2 2h1v1H2zM13 2h1v1h-1z'
-  + 'M1 3h1v2H1zM14 3h1v2h-1zM0 5h1v6H0zM15 5h1v6h-1z'
-  + 'M1 11h1v2H1zM14 11h1v2h-1zM2 13h1v1H2zM13 13h1v1h-1z'
-  + 'M3 14h2v1H3zM11 14h2v1h-2zM5 15h6v1H5z';
-const POKEBALL_UPPER = 'M5 1h6v1H5zM3 2h10v1H3zM2 3h12v2H2zM1 5h14v2H1z';
-const POKEBALL_HIGHLIGHT = 'M6 1h3v1H6zM7 2h2v1H7z';
-const POKEBALL_GLINT = 'M4 2h2v1H4zM3 3h2v1H3zM3 4h1v1H3z';
-const POKEBALL_BELT = 'M1 7h14v2H1zM7 6h2v1H7zM7 9h2v1H7z';
-const POKEBALL_LOWER = 'M1 9h14v2H1zM2 11h12v2H2zM3 13h10v1H3zM5 14h6v1H5z';
-const POKEBALL_LOWER_SHADE = 'M13 11h1v1h-1zM12 12h2v1h-2zM9 13h4v1H9zM5 14h6v1H5z';
-
 /** Crisp 16x16 pixel-art red-white Poké Ball emblem representing a workbench machine node. */
 export function PixelPokeBallIcon({ className = 'h-3.5 w-3.5 shrink-0' }: PixelIconProps) {
   return (
@@ -172,14 +170,32 @@ export function PixelPokeBallIcon({ className = 'h-3.5 w-3.5 shrink-0' }: PixelI
       data-pixel-icon="pokeball"
       className={className}
     >
-      <path d={POKEBALL_UPPER} fill="#dc2626" />
-      <path d={POKEBALL_HIGHLIGHT} fill="#ef4444" />
-      <path d={POKEBALL_GLINT} fill="#fca5a5" />
-      <path d={POKEBALL_LOWER} fill="#f8fafc" />
-      <path d={POKEBALL_LOWER_SHADE} fill="#cbd5e1" />
-      <path d={POKEBALL_BELT} fill="#181826" />
-      <rect x="7" y="7" width="2" height="2" fill="#f8fafc" />
-      <path d={POKEBALL_OUTLINE} fill="#1e1b2e" />
+      <path d={POKEBALL_UPPER_PATH} fill="#dc2626" />
+      <path d={POKEBALL_HIGHLIGHT_PATH} fill="#ef4444" />
+      <path d={POKEBALL_GLINT_PATH} fill="#fca5a5" />
+      <path d={POKEBALL_LOWER_PATH} fill="#f8fafc" />
+      <path d={POKEBALL_LOWER_SHADE_PATH} fill="#cbd5e1" />
+      <path d={POKEBALL_BELT_PATH} fill="#181826" />
+      <rect x="7" y="7" width="2" height="2" fill="#ffffff" />
+      <path d={POKEBALL_OUTLINE_PATH} fill="#1e1b2e" />
+    </svg>
+  );
+}
+
+/** Nothing OS style 2x2 clockwise-chasing pixel matrix indicator for active/loading states. */
+export function PixelBusyMatrix({ className = 'h-2.5 w-2.5 shrink-0' }: { className?: string }) {
+  return (
+    <svg
+      viewBox="0 0 6 6"
+      shapeRendering="crispEdges"
+      aria-hidden="true"
+      data-pixel-busy-matrix="true"
+      className={className}
+    >
+      <rect x="0" y="0" width="2" height="2" className="friday-pixel-dot-0 fill-[#16A34A] dark:fill-[#34D399]" />
+      <rect x="4" y="0" width="2" height="2" className="friday-pixel-dot-1 fill-[#16A34A] dark:fill-[#34D399]" />
+      <rect x="4" y="4" width="2" height="2" className="friday-pixel-dot-2 fill-[#16A34A] dark:fill-[#34D399]" />
+      <rect x="0" y="4" width="2" height="2" className="friday-pixel-dot-3 fill-[#16A34A] dark:fill-[#34D399]" />
     </svg>
   );
 }

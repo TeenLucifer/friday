@@ -6,7 +6,6 @@ import type {
   CliFileSystem,
   CliOutput,
   CliPackageMetadata,
-  SandboxCommandService,
 } from '@/shared/types.js';
 import { terminalTextStyles } from '@/shared/utils.js';
 
@@ -18,11 +17,9 @@ type CliServiceDependencies = {
   environment: CliEnvironment;
   fileSystem: CliFileSystem;
   output: CliOutput;
-  sandboxService: SandboxCommandService;
   getLatestPackageVersion(): Promise<string>;
   updateGlobalPackage(): void;
   startServer(): Promise<void>;
-  startBrowserUseMcp(): Promise<void>;
 };
 
 type ParsedCliArguments = {
@@ -57,10 +54,6 @@ function parseCliArguments(argumentsList: string[]): ParsedCliArguments {
       parsedArguments.command = 'version';
     } else if (!argument.startsWith('-')) {
       parsedArguments.command = argument;
-      if (argument === 'sandbox') {
-        parsedArguments.remainingArguments = argumentsList.slice(argumentIndex + 1);
-        break;
-      }
     }
   }
 
@@ -232,11 +225,6 @@ export function createCliService(dependencies: CliServiceDependencies): CliAppli
         case 'start':
           void checkForUpdates(true);
           await dependencies.startServer();
-          return 0;
-        case 'sandbox':
-          return dependencies.sandboxService.execute(parsedArguments.remainingArguments);
-        case 'browser-use-mcp':
-          await dependencies.startBrowserUseMcp();
           return 0;
         case 'status':
         case 'info':

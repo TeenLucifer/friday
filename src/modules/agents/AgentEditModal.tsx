@@ -1,6 +1,6 @@
 import { useMemo, useState } from 'react';
 import type { FormEvent } from 'react';
-import { Archive, ArchiveRestore, Loader2 } from 'lucide-react';
+import { Archive, ArchiveRestore } from 'lucide-react';
 
 import { useAgentsOptional } from '@/modules/agents/AgentsContext';
 import {
@@ -10,7 +10,7 @@ import {
   type AgentStatus,
 } from '@/modules/agents/types';
 import { PokemonAvatar } from '@/modules/group-chat';
-import { PixelCloseIcon, PixelUsersIcon } from '@/shared/ui';
+import { PixelBusyMatrix, PixelCloseIcon, PixelUsersIcon } from '@/shared/ui';
 
 export type AgentEditModalProps = {
   open: boolean;
@@ -257,7 +257,7 @@ export default function AgentEditModal({
               disabled={submitting}
               className="friday-pixel-btn inline-flex h-8 items-center gap-1.5 bg-primary px-3.5 text-xs font-medium text-primary-foreground transition-opacity hover:opacity-90 disabled:opacity-50"
             >
-              {submitting && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+              {submitting && <PixelBusyMatrix className="h-2.5 w-2.5 shrink-0" />}
               <span>保存</span>
             </button>
           </div>

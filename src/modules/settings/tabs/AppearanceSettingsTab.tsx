@@ -1,8 +1,7 @@
 import { useTranslation } from 'react-i18next';
 
-import { useUiPreferences, useSetUiPreference } from '@/shared/context/UiPreferencesContext';
 import { useTheme } from '@/shared/context/ThemeContext';
-import type { CodeEditorSettingsState, ProjectSortOrder, ThemeMode } from '@/shared/types';
+import type { CodeEditorSettingsState, ThemeMode } from '@/shared/types';
 import { LanguageSelector } from '@/modules/i18n';
 import SettingsCard from '@/modules/settings/SettingsCard';
 import SettingsRow from '@/modules/settings/SettingsRow';
@@ -10,8 +9,6 @@ import SettingsSection from '@/modules/settings/SettingsSection';
 import SettingsToggle from '@/modules/settings/SettingsToggle';
 
 type AppearanceSettingsTabProps = {
-  projectSortOrder: ProjectSortOrder;
-  onProjectSortOrderChange: (value: ProjectSortOrder) => void;
   codeEditorSettings: CodeEditorSettingsState;
   onCodeEditorWordWrapChange: (value: boolean) => void;
   onCodeEditorLineNumbersChange: (value: boolean) => void;
@@ -21,10 +18,8 @@ type AppearanceSettingsTabProps = {
   onClaudeSkipPermissionsChange: (value: boolean) => void;
 };
 
-/** Rendered by Settings for the "appearance" tab, covering theme, project sorting, editor and terminal preferences. */
+/** Rendered by Settings for the "appearance" tab, covering theme, editor and terminal preferences. */
 export default function AppearanceSettingsTab({
-  projectSortOrder,
-  onProjectSortOrderChange,
   codeEditorSettings,
   onCodeEditorWordWrapChange,
   onCodeEditorLineNumbersChange,
@@ -35,8 +30,6 @@ export default function AppearanceSettingsTab({
 }: AppearanceSettingsTabProps) {
   const { t } = useTranslation('settings');
   const { themeMode, setThemeMode } = useTheme();
-  const preferences = useUiPreferences();
-  const setPreference = useSetUiPreference();
 
   return (
     <div className="space-y-8">
@@ -58,35 +51,6 @@ export default function AppearanceSettingsTab({
             </select>
           </SettingsRow>
           <LanguageSelector />
-        </SettingsCard>
-      </SettingsSection>
-
-      <SettingsSection title={t('appearanceSettings.projectSorting.label')}>
-        <SettingsCard divided>
-          <SettingsRow
-            label={t('appearanceSettings.projectSorting.label')}
-            description={t('appearanceSettings.projectSorting.description')}
-          >
-            <select
-              value={projectSortOrder}
-              onChange={(event) => onProjectSortOrderChange(event.target.value as ProjectSortOrder)}
-              className="w-full touch-manipulation rounded-lg border border-input bg-card p-2.5 text-sm text-foreground focus:border-primary focus:ring-1 focus:ring-primary sm:w-36"
-            >
-              <option value="name">{t('appearanceSettings.projectSorting.alphabetical')}</option>
-              <option value="date">{t('appearanceSettings.projectSorting.recentActivity')}</option>
-            </select>
-          </SettingsRow>
-
-          <SettingsRow
-            label={t('appearanceSettings.keepProjectsExpanded.label', { defaultValue: 'Keep projects expanded' })}
-            description={t('appearanceSettings.keepProjectsExpanded.description', { defaultValue: 'Open several projects together and remember them after reloading.' })}
-          >
-            <SettingsToggle
-              checked={preferences.keepProjectsExpanded}
-              onChange={(value) => setPreference('keepProjectsExpanded', value)}
-              ariaLabel={t('appearanceSettings.keepProjectsExpanded.label', { defaultValue: 'Keep projects expanded' })}
-            />
-          </SettingsRow>
         </SettingsCard>
       </SettingsSection>
 

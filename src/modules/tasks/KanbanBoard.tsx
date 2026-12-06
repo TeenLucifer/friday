@@ -17,7 +17,6 @@ import {
   ArchiveRestore,
   ChevronDown,
   ChevronRight,
-  Loader2,
   Trash2,
 } from 'lucide-react';
 
@@ -850,24 +849,6 @@ export default function KanbanBoard() {
             />
           </div>
 
-          {(archivedBoardTasks.length > 0 || typeof loadArchivedTasks === 'function') && (
-            <button
-              type="button"
-              onClick={handleToggleArchivedDrawer}
-              className={`inline-flex h-7 items-center gap-1 rounded-md border px-2 text-xs font-medium transition-colors ${
-                archivedExpanded
-                  ? 'border-primary/60 bg-primary/10 text-primary'
-                  : 'border-border bg-background text-muted-foreground hover:text-foreground'
-              }`}
-            >
-              <Archive className="h-3.5 w-3.5" />
-              <span>已归档</span>
-              {archivedBoardTasks.length > 0 && (
-                <span className="font-pixel text-[9px] tabular-nums">{archivedBoardTasks.length}</span>
-              )}
-            </button>
-          )}
-
           <button
             type="button"
             onClick={() => setModalState({ defaultStatus: 'todo' })}
@@ -983,7 +964,7 @@ export default function KanbanBoard() {
                   {archivedBoardTasks.length}
                 </span>
               )}
-              {isLoadingArchived && <Loader2 className="h-3 w-3 animate-spin" />}
+              {isLoadingArchived && <PixelBusyMatrix className="h-2.5 w-2.5" />}
             </button>
 
             {archivedExpanded && (

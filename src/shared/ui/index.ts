@@ -39,7 +39,6 @@ export { Input } from '@/shared/ui/Input';
 export { LLMProviderLogo } from '@/shared/ui/LLMProviderLogo';
 export { PillBar, Pill } from '@/shared/ui/PillBar';
 export {
-  DINO_PIXEL_PATH,
   PixelDinoMark,
   PixelPokeBallBrandMark,
   POKEBALL_BELT_PATH,
@@ -54,6 +53,7 @@ export {
 } from '@/shared/ui/PixelDinoMark';
 export {
   PixelAtIcon,
+  PixelBusyMatrix,
   PixelChatIcon,
   PixelChevronsLeftIcon,
   PixelChevronsRightIcon,

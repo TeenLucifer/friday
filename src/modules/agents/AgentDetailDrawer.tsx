@@ -7,10 +7,8 @@ import {
   ExternalLink,
   FileText,
   FolderKanban,
-  Loader2,
   MessageCircle,
   Pencil,
-  X,
   Zap,
 } from 'lucide-react';
 
@@ -38,7 +36,7 @@ import {
 } from '@/modules/group-chat';
 import { useBusySessionIdSetOptional } from '@/shared/context/SessionProtectionContext';
 import { isRemoteNodeId, normalizeNodeId } from '@/shared/nodeRouting';
-import { PixelFolderIcon, PixelTerminalIcon } from '@/shared/ui';
+import { PixelBusyMatrix, PixelCloseIcon, PixelFolderIcon, PixelTerminalIcon } from '@/shared/ui';
 
 export type AgentDetailDrawerProps = {
   agent: AgentRecord | null;
@@ -323,7 +321,7 @@ function AgentDetailDrawerContent({
               onClick={onClose}
               className="rounded p-1 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
             >
-              <X className="h-4 w-4" />
+              <PixelCloseIcon className="h-3.5 w-3.5" />
             </button>
           </div>
 
@@ -466,7 +464,7 @@ function AgentDetailDrawerContent({
                 <span className="font-pixel rounded-sm bg-muted px-1.5 py-0.5 text-[9px] tabular-nums text-muted-foreground">
                   {activeProjects.length}
                 </span>
-                {loadingProfile && <Loader2 className="h-3 w-3 animate-spin text-muted-foreground" />}
+                {loadingProfile && <PixelBusyMatrix className="h-2.5 w-2.5" />}
               </div>
             </div>
 

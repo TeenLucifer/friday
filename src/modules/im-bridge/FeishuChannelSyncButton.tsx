@@ -4,7 +4,6 @@ import {
   ChevronDown,
   ChevronRight,
   Link2,
-  Loader2,
   MessageSquare,
   RefreshCw,
   Settings2,
@@ -12,6 +11,7 @@ import {
 } from 'lucide-react';
 
 import { useImBridgeOptional } from '@/modules/im-bridge/ImBridgeContext';
+import { PixelBusyMatrix } from '@/shared/ui';
 import type { FeishuChatSummary, GroupChannelSummary, ImSyncMode } from '@/shared/types';
 
 export type FeishuChannelSyncButtonProps = {
@@ -312,7 +312,7 @@ export function FeishuChannelSyncButton({
                   className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium text-destructive transition-colors hover:bg-destructive/10 disabled:opacity-50"
                 >
                   {busyAction === 'unbind' ? (
-                    <Loader2 className="h-3 w-3 animate-spin" />
+                    <PixelBusyMatrix className="h-2.5 w-2.5 shrink-0" />
                   ) : (
                     <Unlink className="h-3 w-3" />
                   )}
@@ -346,7 +346,7 @@ export function FeishuChannelSyncButton({
                 className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg bg-primary px-3 py-1.5 text-xs font-medium text-primary-foreground transition-colors hover:bg-primary/90 disabled:opacity-50"
               >
                 {busyAction === 'sync' ? (
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  <PixelBusyMatrix className="h-3 w-3 shrink-0" />
                 ) : (
                   <RefreshCw className="h-3.5 w-3.5" />
                 )}
@@ -390,7 +390,7 @@ export function FeishuChannelSyncButton({
 
                     {loadingChats ? (
                       <div className="flex items-center justify-center gap-1.5 py-3 text-[11px] text-muted-foreground">
-                        <Loader2 className="h-3 w-3 animate-spin" />
+                        <PixelBusyMatrix className="h-2.5 w-2.5 shrink-0" />
                         <span>正在获取飞书群…</span>
                       </div>
                     ) : filteredChats.length === 0 ? (
@@ -410,7 +410,7 @@ export function FeishuChannelSyncButton({
                           >
                             <span className="truncate font-medium text-foreground">{chat.name || chat.chatId}</span>
                             {busyAction === `bind:${chat.chatId}` ? (
-                              <Loader2 className="h-3 w-3 shrink-0 animate-spin text-primary" />
+                              <PixelBusyMatrix className="h-2.5 w-2.5 shrink-0" />
                             ) : (
                               <span className="shrink-0 text-[10px] text-primary">绑定</span>
                             )}

@@ -15,9 +15,6 @@ export const POKEBALL_LOWER_SHADE_PATH = 'M13 11h1v1h-1zM12 12h2v1h-2zM9 13h4v1H
 export const POKEBALL_MONO_PATH =
   `${POKEBALL_OUTLINE_PATH}M1 7h5v2H1zM10 7h5v2h-5zM6 6h4v1H6zM6 9h4v1H6zM6 7h1v2H6zM9 7h1v2H9z`;
 
-/** Backwards-compatible export alias retained for existing brand consumers. */
-export const DINO_PIXEL_PATH = POKEBALL_MONO_PATH;
-
 export type PixelPokeBallBrandMarkProps = {
   className?: string;
   /** `mono` renders a subtle `currentColor` silhouette for empty states; `color` renders the classic red-white pixel Poké Ball. */
