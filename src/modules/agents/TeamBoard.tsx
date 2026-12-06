@@ -456,11 +456,6 @@ function TeamBoard() {
     );
     const visibleProjects = activeProjects.slice(0, MAX_VISIBLE_PROJECTS);
     const hiddenProjectCount = Math.max(0, activeProjects.length - visibleProjects.length);
-    const activeSubtaskCount = (agent.assignedTasks ?? []).filter(
-      (task) => task.status !== 'done' && task.status !== 'archived',
-    ).length;
-    const archivedProjectCount = (agent.archivedProjects ?? []).length;
-    const hasMetrics = activeSubtaskCount > 0 || archivedProjectCount > 0;
     const cardKey = getAgentKey(agent);
 
     return (
@@ -621,25 +616,6 @@ function TeamBoard() {
             {hiddenProjectCount > 0 && (
               <span className="text-[11px] tabular-nums text-muted-foreground">
                 +{hiddenProjectCount}
-              </span>
-            )}
-          </div>
-        )}
-
-        {/* Non-zero metrics only (no zero-count noise, no footer action bar) */}
-        {hasMetrics && (
-          <div className="flex items-center gap-2 text-[11px] tabular-nums text-muted-foreground/80">
-            {activeSubtaskCount > 0 && (
-              <span data-testid={`team-card-subtasks-${agent.id}`}>
-                {activeSubtaskCount} 个子任务
-              </span>
-            )}
-            {activeSubtaskCount > 0 && archivedProjectCount > 0 && (
-              <span className="opacity-40">·</span>
-            )}
-            {archivedProjectCount > 0 && (
-              <span data-testid={`team-card-history-${agent.id}`}>
-                {archivedProjectCount} 个历史项目
               </span>
             )}
           </div>

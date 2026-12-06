@@ -844,9 +844,9 @@ test('TeamBoard renders minimalist single-row toolbar, department/role headers w
   assert.equal(screen.getByTestId('team-card-provider-agent-fe').textContent?.trim(), '');
   assert.equal(screen.queryByText('暂未绑定活跃项目'), null);
 
-  // Non-zero metrics render concisely on agent-fe, while zero metrics are omitted on agent-gpu.
-  assert.equal(screen.getByTestId('team-card-subtasks-agent-fe').textContent, '1 个子任务');
-  assert.equal(screen.getByTestId('team-card-history-agent-fe').textContent, '1 个历史项目');
+  // Subtask / archived project metrics footer row is omitted from TeamBoard cards.
+  assert.equal(screen.queryByTestId('team-card-subtasks-agent-fe'), null);
+  assert.equal(screen.queryByTestId('team-card-history-agent-fe'), null);
   assert.equal(screen.queryByTestId('team-card-subtasks-agent-gpu'), null);
   assert.equal(screen.queryByTestId('team-card-history-agent-gpu'), null);
 
