@@ -9,6 +9,11 @@ import {
 } from '@/modules/group-chat';
 import { useNodes } from '@/modules/nodes';
 import { useTasks } from '@/modules/tasks';
+import {
+  ACTIVE_DOCK_PANEL_EVENT,
+  parseActiveDockPanelEvent,
+  type ActiveDockPanelState,
+} from '@/shared/hooks/useActiveDockPanel';
 import { formatPlatformBadge } from '@/shared/nodeRouting';
 import {
   PixelChatIcon,
@@ -50,6 +55,8 @@ type SidebarContentProps = {
   /** Optional controlled sidebar mode owned by ProjectSidebarRegion on desktop (shared with 44px Activity Rail). */
   sidebarMode?: SidebarMode;
   onSidebarModeChange?: (mode: SidebarMode) => void;
+  /** Optional controlled active Dockview panel metadata owned by ProjectSidebarRegion. */
+  activeDockPanel?: ActiveDockPanelState | null;
   /** Optional controlled search-bar expansion state owned by ProjectSidebarRegion on desktop. */
   searchExpanded?: boolean;
   onSearchExpandedChange?: (expanded: boolean) => void;
@@ -74,6 +81,7 @@ export default function SidebarContent({
   onCollapseSidebar,
   sidebarMode: controlledSidebarMode,
   onSidebarModeChange,
+  activeDockPanel: controlledActiveDockPanel,
   searchExpanded: controlledSearchExpanded,
   onSearchExpandedChange,
   onHasActiveSearchQueryChange,
@@ -117,24 +125,38 @@ export default function SidebarContent({
   const [createAgentRequestNonce, setCreateAgentRequestNonce] = useState(0);
   const prevGroupChatOpenRef = useRef(Boolean(groupChat?.isOpen));
 
-  // Sync left sidebar mode bidirectionally when the user clicks middle Dockview tabs (Chat vs Kanban/Terminal).
-  // When controlled by ProjectSidebarRegion, ProjectSidebarRegion already manages this sync.
+  // Tracks active Dockview panel when SidebarContent is rendered standalone without ProjectSidebarRegion.
+  const [internalActiveDockPanel, setInternalActiveDockPanel] = useState<ActiveDockPanelState | null>(null);
+  const resolvedActiveDockPanel = controlledActiveDockPanel !== undefined
+    ? controlledActiveDockPanel
+    : internalActiveDockPanel;
+
+  // Sync left sidebar mode and active Dockview panel state when rendered standalone without ProjectSidebarRegion.
   useEffect(() => {
-    if (onSidebarModeChange) return undefined;
+    if (onSidebarModeChange && controlledActiveDockPanel !== undefined) return undefined;
     const handleActiveDockPanel = (event: Event) => {
-      const component = (event as CustomEvent<{ component?: string }>).detail?.component;
+      const parsed = parseActiveDockPanelEvent(event);
+      if (!parsed) return;
+      if (controlledActiveDockPanel === undefined) {
+        setInternalActiveDockPanel(parsed);
+      }
+      if (onSidebarModeChange) return;
+      const component = parsed.component;
       if (component === 'groupChat') {
         if (groupChat) {
           openRepoDrawer(null);
           setInternalSidebarMode('chat');
         }
+      } else if (component === 'team-board') {
+        openRepoDrawer(null);
+        setInternalSidebarMode('agents');
       } else if (component === 'kanban') {
         setInternalSidebarMode('tasks');
       }
     };
-    window.addEventListener('workbench:active-dock-panel', handleActiveDockPanel);
-    return () => window.removeEventListener('workbench:active-dock-panel', handleActiveDockPanel);
-  }, [groupChat, onSidebarModeChange, openRepoDrawer]);
+    window.addEventListener(ACTIVE_DOCK_PANEL_EVENT, handleActiveDockPanel);
+    return () => window.removeEventListener(ACTIVE_DOCK_PANEL_EVENT, handleActiveDockPanel);
+  }, [controlledActiveDockPanel, groupChat, onSidebarModeChange, openRepoDrawer]);
 
   // Also switch left sidebar to Chat when GroupChat opens programmatically (e.g. Toast click or session DM button).
   useEffect(() => {
@@ -156,6 +178,10 @@ export default function SidebarContent({
   );
 
   const effectiveMode: SidebarMode = !groupChat && sidebarMode === 'chat' ? 'tasks' : sidebarMode;
+  const activeDockComponent = resolvedActiveDockPanel?.component ?? null;
+  const isChatPanelActive = activeDockComponent !== null
+    ? activeDockComponent === 'groupChat'
+    : Boolean(groupChat?.isOpen);
   const totalUnread = groupChat?.totalUnreadCount ?? 0;
   const drawerNodeBadge = formatDrawerNodePixelBadge(activeNode);
   const isDmPickerOpen = effectiveMode === 'chat' && dmPickerOpen;
@@ -375,7 +401,7 @@ export default function SidebarContent({
             onPickerOpenChange={!isMobile ? setDmPickerOpen : undefined}
             externalSearchQuery={chatSearchQuery}
             channels={groupChat.channels}
-            activeChannelId={groupChat.activeChannelId}
+            activeChannelId={isChatPanelActive ? groupChat.activeChannelId : null}
             members={groupChat.members}
             unassignedTasks={groupChat.unassignedTasks}
             onlineMemberCount={onlineSessionCount}
@@ -411,6 +437,7 @@ export default function SidebarContent({
           <SidebarTaskList
             projects={projects}
             selectedSession={selectedSession}
+            activeDockPanel={resolvedActiveDockPanel}
             searchFilter={searchFilter}
             onDeleteSession={onDeleteSession}
             hideSectionHeader={!isMobile}

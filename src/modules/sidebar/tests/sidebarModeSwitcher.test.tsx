@@ -285,6 +285,7 @@ test('Desktop SidebarContent renders minimalist drawer header without horizontal
     window.dispatchEvent(new CustomEvent('workbench:active-dock-panel', { detail: { component: 'groupChat' } }));
   });
   assert.equal(screen.getByTestId('sidebar-drawer-title').textContent?.includes('聊天'), true);
+  assert.equal(screen.getByTestId('chat-channel-item-group').getAttribute('data-active'), 'true');
   assert.equal(Boolean(screen.queryByTestId('sidebar-chat-footer')), false);
   fireEvent.click(screen.getByTestId('sidebar-header-collapse-button'));
   assert.equal(onCollapseSidebar.mock.calls.length, 2);
@@ -303,11 +304,27 @@ test('Desktop SidebarContent renders minimalist drawer header without horizontal
     'dm:session:local:task-management:s1__task:local:_friday',
   );
 
-  // Focusing a terminal tab keeps SidebarContent on its current mode ('chat') instead of jumping to 'tasks'.
+  // Switching right pane to quota-board clears strong active selection on left chat channels while keeping click-to-reopen working.
+  act(() => {
+    window.dispatchEvent(new CustomEvent('workbench:active-dock-panel', { detail: { component: 'quota-board' } }));
+  });
+  assert.equal(screen.getByTestId('sidebar-drawer-title').textContent?.includes('聊天'), true);
+  assert.equal(screen.getByTestId('chat-channel-item-group').getAttribute('data-active'), 'false');
+  assert.equal(
+    screen.getByTestId('chat-channel-item-dm:session:local:task-management:s1__task:local:_friday').getAttribute('data-active'),
+    'false',
+  );
+  // Clicking even the previously viewed channel ('group') immediately reopens GroupChat on that channel.
+  fireEvent.click(screen.getByTestId('chat-channel-item-group'));
+  assert.equal(mockOpenGroupChat.mock.calls.length, 2);
+  assert.equal(mockOpenGroupChat.mock.calls[1]?.[0], 'group');
+
+  // Focusing a terminal tab keeps SidebarContent on its current mode ('chat') instead of jumping to 'tasks', and clears channel highlight.
   act(() => {
     window.dispatchEvent(new CustomEvent('workbench:active-dock-panel', { detail: { component: 'terminal' } }));
   });
   assert.equal(screen.getByTestId('sidebar-drawer-title').textContent?.includes('聊天'), true);
+  assert.equal(screen.getByTestId('chat-channel-item-group').getAttribute('data-active'), 'false');
 
   // Switching back to Kanban returns drawer to Projects mode.
   act(() => {

@@ -13,6 +13,11 @@ import { Sidebar, SidebarActivityRail, useQuotaSnapshot, type SidebarMode } from
 import { useTasks } from '@/modules/tasks';
 import { useSetUiPreference, useUiPreferences } from '@/shared/context/UiPreferencesContext';
 import {
+  ACTIVE_DOCK_PANEL_EVENT,
+  parseActiveDockPanelEvent,
+  type ActiveDockPanelState,
+} from '@/shared/hooks/useActiveDockPanel';
+import {
   SIDEBAR_WIDTH_KEYBOARD_STEP,
   SIDEBAR_WIDTH_MAX,
   SIDEBAR_WIDTH_MIN,
@@ -54,7 +59,8 @@ function ProjectSidebarRegion({
   // Shared desktop Activity Rail + drawer state.
   const [sidebarMode, setSidebarMode] = useState<SidebarMode>('tasks');
   const [searchExpanded, setSearchExpanded] = useState(false);
-  const [activeDockPanel, setActiveDockPanel] = useState<string | null>(null);
+  const [activeDockPanelState, setActiveDockPanelState] = useState<ActiveDockPanelState | null>(null);
+  const activeDockPanel = activeDockPanelState?.component ?? null;
   const prevGroupChatOpenRef = useRef(Boolean(groupChat?.isOpen));
   const hasUserInteractedWithSidebarRef = useRef(false);
 
@@ -76,14 +82,15 @@ function ProjectSidebarRegion({
     }
   }, [activeDockPanel, groupChat?.isOpen, isMobile, setPreference, sidebarVisible]);
 
-  // Sync desktop Activity Rail active highlight & drawer mode with middle Dockview tab switches.
+  // Sync active Dockview panel state (desktop + mobile) and desktop Activity Rail / drawer mode with Dockview tab switches.
   useEffect(() => {
-    if (isMobile) return undefined;
     const handleActiveDockPanel = (event: Event) => {
-      const component = (event as CustomEvent<{ component?: string }>).detail?.component;
-      if (!component) return;
+      const parsed = parseActiveDockPanelEvent(event);
+      if (!parsed) return;
+      setActiveDockPanelState(parsed);
+      if (isMobile) return;
+      const component = parsed.component;
       const shouldAutoExpandFromHome = !hasUserInteractedWithSidebarRef.current;
-      setActiveDockPanel(component);
       if (component === 'groupChat') {
         if (groupChat) {
           openRepoDrawer(null);
@@ -108,8 +115,8 @@ function ProjectSidebarRegion({
         }
       }
     };
-    window.addEventListener('workbench:active-dock-panel', handleActiveDockPanel);
-    return () => window.removeEventListener('workbench:active-dock-panel', handleActiveDockPanel);
+    window.addEventListener(ACTIVE_DOCK_PANEL_EVENT, handleActiveDockPanel);
+    return () => window.removeEventListener(ACTIVE_DOCK_PANEL_EVENT, handleActiveDockPanel);
   }, [groupChat, isMobile, openRepoDrawer, setPreference]);
 
   // Switch desktop drawer mode to Chat when GroupChat opens programmatically (e.g. Toast, Home button, or deep link).
@@ -305,12 +312,10 @@ function ProjectSidebarRegion({
     } else if (nextMode === 'agents') {
       openRepoDrawer(null);
       workspaceActions?.openTeamBoard?.();
+    } else if (nextMode === 'tasks' && activeDockPanel !== 'kanban') {
+      workspaceActions?.openKanban?.();
     }
   }, [activeDockPanel, effectiveMode, groupChat, openRepoDrawer, setPreference, sidebarVisible, workspaceActions]);
-
-  const handleRailOpenKanban = useCallback(() => {
-    workspaceActions?.openKanban?.();
-  }, [workspaceActions]);
 
   const handleRailOpenQuotaBoard = useCallback(() => {
     workspaceActions?.openQuotaBoard?.();
@@ -339,7 +344,6 @@ function ProjectSidebarRegion({
           activeDockPanel={activeDockPanel}
           lowestQuotaPercent={lowestQuotaPercent}
           onSelectMode={handleRailSelectMode}
-          onOpenKanban={handleRailOpenKanban}
           onOpenQuotaBoard={handleRailOpenQuotaBoard}
           onNewTerminal={handleRailNewTerminal}
           onToggleSidebar={handleRailToggleSidebar}
@@ -357,6 +361,7 @@ function ProjectSidebarRegion({
             onSessionPanelWidthChange={setSessionPanelWidth}
             sidebarMode={effectiveMode}
             onSidebarModeChange={setSidebarMode}
+            activeDockPanel={activeDockPanelState}
             searchExpanded={searchExpanded}
             onSearchExpandedChange={setSearchExpanded}
           />
@@ -402,7 +407,12 @@ function ProjectSidebarRegion({
         onClick={(event) => event.stopPropagation()}
         onTouchStart={(event) => event.stopPropagation()}
       >
-        <Sidebar {...sidebarSharedProps} sessionPanelWidth={sessionPanelWidth} onSessionPanelWidthChange={setSessionPanelWidth} />
+        <Sidebar
+          {...sidebarSharedProps}
+          activeDockPanel={activeDockPanelState}
+          sessionPanelWidth={sessionPanelWidth}
+          onSessionPanelWidthChange={setSessionPanelWidth}
+        />
       </div>
     </div>
   );

@@ -14,12 +14,48 @@ import {
 } from '@/shared/ui';
 
 export type SidebarMode = 'chat' | 'agents' | 'tasks';
+export type ActiveRailItem = 'pokedex' | 'quota' | 'chat' | 'agents' | 'tasks' | null;
 
 /** Normalizes any persisted/legacy Activity Rail tab value (`kanban`, `projects`, etc.) onto the canonical 3-mode union. */
 export function normalizeSidebarMode(raw: unknown): SidebarMode {
   if (raw === 'chat') return 'chat';
   if (raw === 'agents') return 'agents';
   return 'tasks';
+}
+
+/**
+ * Resolves the single mutually-exclusive active icon on the left Activity Rail:
+ * 1. Open Pokédex modal exclusively highlights `pokedex`.
+ * 2. Active `quota-board` Dockview tab exclusively highlights `quota`.
+ * 3. Expanded drawer highlights its active drawer mode (`chat` / `agents` / `tasks`).
+ * 4. Collapsed drawer mirrors the active primary workspace panel (`groupChat` / `team-board` / `kanban`);
+ *    on `terminal` / `file` / `home` / `null` with drawer collapsed, zero icons are highlighted.
+ */
+export function resolveActiveRailItem({
+  pokedexOpen,
+  activeDockPanel,
+  sidebarVisible,
+  sidebarMode,
+  hasGroupChat = true,
+}: {
+  pokedexOpen: boolean;
+  activeDockPanel: string | null;
+  sidebarVisible: boolean;
+  sidebarMode: SidebarMode | string;
+  hasGroupChat?: boolean;
+}): ActiveRailItem {
+  if (pokedexOpen) return 'pokedex';
+  if (activeDockPanel === 'quota-board') return 'quota';
+
+  if (sidebarVisible) {
+    const normalized = normalizeSidebarMode(sidebarMode);
+    return !hasGroupChat && normalized === 'chat' ? 'tasks' : normalized;
+  }
+
+  if (activeDockPanel === 'groupChat' && hasGroupChat) return 'chat';
+  if (activeDockPanel === 'team-board') return 'agents';
+  if (activeDockPanel === 'kanban') return 'tasks';
+  return null;
 }
 
 export type SidebarActivityRailProps = {
@@ -55,10 +91,18 @@ function SidebarActivityRail({
   const [pokedexOpen, setPokedexOpen] = useState(false);
   const normalizedMode = normalizeSidebarMode(activeMode);
   const totalUnread = groupChat?.totalUnreadCount ?? 0;
-  const isChatActive = sidebarVisible && normalizedMode === 'chat';
-  const isAgentsActive = sidebarVisible && normalizedMode === 'agents';
-  const isTasksActive = sidebarVisible && normalizedMode === 'tasks';
-  const isQuotaActive = activeDockPanel === 'quota-board';
+  const activeRailItem = resolveActiveRailItem({
+    pokedexOpen,
+    activeDockPanel,
+    sidebarVisible,
+    sidebarMode: normalizedMode,
+    hasGroupChat: Boolean(groupChat),
+  });
+  const isChatActive = activeRailItem === 'chat';
+  const isAgentsActive = activeRailItem === 'agents';
+  const isTasksActive = activeRailItem === 'tasks';
+  const isQuotaActive = activeRailItem === 'quota';
+  const isPokedexActive = activeRailItem === 'pokedex';
   const isQuotaLow = typeof lowestQuotaPercent === 'number'
     && Number.isFinite(lowestQuotaPercent)
     && lowestQuotaPercent <= 20;
@@ -88,7 +132,10 @@ function SidebarActivityRail({
             aria-label="聊天"
             aria-pressed={isChatActive}
             title="聊天"
-            onClick={() => onSelectMode('chat')}
+            onClick={() => {
+              setPokedexOpen(false);
+              onSelectMode('chat');
+            }}
             className={`relative flex h-9 w-9 items-center justify-center rounded-md transition-colors ${
               isChatActive
                 ? 'bg-accent/70 text-foreground'
@@ -120,7 +167,10 @@ function SidebarActivityRail({
           aria-label="团队"
           aria-pressed={isAgentsActive}
           title="团队"
-          onClick={() => onSelectMode('agents')}
+          onClick={() => {
+            setPokedexOpen(false);
+            onSelectMode('agents');
+          }}
           className={`relative flex h-9 w-9 items-center justify-center rounded-md transition-colors ${
             isAgentsActive
               ? 'bg-accent/70 text-foreground'
@@ -145,6 +195,7 @@ function SidebarActivityRail({
           title="项目与看板"
           onClick={() => {
             const shouldFocusKanban = !isTasksActive;
+            setPokedexOpen(false);
             onSelectMode('tasks');
             if (shouldFocusKanban) {
               onOpenKanban?.();
@@ -172,7 +223,10 @@ function SidebarActivityRail({
           aria-label="额度"
           aria-pressed={isQuotaActive}
           title={quotaTitle}
-          onClick={() => onOpenQuotaBoard?.()}
+          onClick={() => {
+            setPokedexOpen(false);
+            onOpenQuotaBoard?.();
+          }}
           className={`relative flex h-9 w-9 items-center justify-center rounded-md transition-colors ${
             isQuotaActive
               ? 'bg-accent/70 text-foreground'
@@ -214,15 +268,22 @@ function SidebarActivityRail({
           type="button"
           data-testid="rail-open-pokedex"
           aria-label="精灵图鉴"
-          aria-pressed={pokedexOpen}
+          aria-pressed={isPokedexActive}
           title="精灵图鉴"
           onClick={() => setPokedexOpen((prev) => !prev)}
           className={`relative flex h-9 w-9 items-center justify-center rounded-md transition-colors ${
-            pokedexOpen
+            isPokedexActive
               ? 'bg-accent/70 text-foreground'
               : 'text-muted-foreground hover:bg-accent/50 hover:text-foreground'
           }`}
         >
+          {isPokedexActive && (
+            <span
+              aria-hidden="true"
+              data-testid="rail-active-bar-pokedex"
+              className="absolute inset-y-1.5 -left-1 w-0.5 bg-primary"
+            />
+          )}
           <PixelPokedexIcon className="h-4 w-4" />
         </button>
       </div>

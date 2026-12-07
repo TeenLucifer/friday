@@ -49,6 +49,7 @@ const harness = vi.hoisted(() => ({
   registeredWorkspaceActions: null as null | {
     openKanban: () => void;
     openTeamBoard?: () => void;
+    openQuotaBoard?: () => void;
     openTaskFile: (filePath: string, nodeId?: string) => void;
     openTaskSession: (
       binding: { provider: 'agy' | 'codex' | 'claude' | 'cursor'; id: string; label?: string },
@@ -923,4 +924,110 @@ test('DockWatermark falls back to FRIDAY ONLINE when node context has only gener
   expect(openGroupChat).toHaveBeenCalledTimes(1);
   expect(openTeamBoard).toHaveBeenCalledTimes(1);
   expect(openKanban).toHaveBeenCalledTimes(1);
+});
+
+test('WorkspaceMain enriches workbench:active-dock-panel events with panelId, sessionId, and nodeId across terminal, quota-board, and close transitions', () => {
+  const details: Array<{ component?: string; panelId?: string | null; sessionId?: string | null; nodeId?: string | null }> = [];
+  const handleActivePanel = (event: Event) => {
+    const detail = (event as CustomEvent<{
+      component?: string;
+      panelId?: string | null;
+      sessionId?: string | null;
+      nodeId?: string | null;
+    }>).detail;
+    if (detail) details.push(detail);
+  };
+  window.addEventListener('workbench:active-dock-panel', handleActivePanel);
+
+  const winProject: Project = {
+    projectId: 'win-wb',
+    path: 'D:\\workbench',
+    fullPath: 'D:\\workbench',
+    displayName: 'win-workbench',
+    nodeId: 'win-1',
+  };
+  harness.nodes = [
+    { id: 'local', name: 'MacBook', displayName: 'MacBook', status: 'online', isLocal: true },
+    { id: 'win-1', name: 'Win', displayName: 'Win工作机', status: 'online', isLocal: false, platform: 'win32' },
+  ];
+
+  try {
+    render(
+      <PaletteOpsProvider>
+        <WorkspaceMain
+          projects={[MAC_PROJECT, winProject]}
+          selectedProject={MAC_PROJECT}
+          selectedSession={null}
+          activeTab="shell"
+          setActiveTab={vi.fn()}
+          isMobile={false}
+          onMenuClick={vi.fn()}
+          isLoading={false}
+          onShowSettings={vi.fn()}
+          newSessionTrigger={0}
+          onProjectSelect={vi.fn()}
+          onProjectsRefresh={vi.fn()}
+          onRenameSession={vi.fn(async () => true)}
+        />
+      </PaletteOpsProvider>,
+    );
+
+    // 1. Open local session terminal -> emits terminal with nodeId='local' and sessionId='sess-local-1'.
+    act(() => {
+      harness.registeredWorkspaceActions?.openTaskSession(
+        { provider: 'agy', id: 'sess-local-1', label: '星期五 · high' },
+        undefined,
+        '_friday',
+        'local',
+      );
+    });
+    expect(details[details.length - 1]).toEqual({
+      component: 'terminal',
+      panelId: 'session:sess-local-1',
+      sessionId: 'sess-local-1',
+      nodeId: 'local',
+    });
+
+    // 2. Open remote session terminal -> emits terminal with nodeId='win-1' and sessionId='sess-win-1'.
+    act(() => {
+      harness.registeredWorkspaceActions?.openTaskSession(
+        { provider: 'codex', id: 'sess-win-1', label: 'Win 验收 1 号' },
+        undefined,
+        'task-win',
+        'win-1',
+      );
+    });
+    expect(details[details.length - 1]).toEqual({
+      component: 'terminal',
+      panelId: 'session:win-1:sess-win-1',
+      sessionId: 'sess-win-1',
+      nodeId: 'win-1',
+    });
+
+    // 3. Open Quota Board -> emits quota-board with null sessionId & nodeId.
+    act(() => {
+      harness.registeredWorkspaceActions?.openQuotaBoard?.();
+    });
+    expect(details[details.length - 1]).toEqual({
+      component: 'quota-board',
+      panelId: 'quota-board',
+      sessionId: null,
+      nodeId: null,
+    });
+
+    // 4. Close all panels -> emits home with null sessionId & nodeId.
+    act(() => {
+      while (harness.dockApi && harness.dockApi.panels.length > 0) {
+        harness.dockApi.panels[0]?.api?.close();
+      }
+    });
+    expect(details[details.length - 1]).toEqual({
+      component: 'home',
+      panelId: null,
+      sessionId: null,
+      nodeId: null,
+    });
+  } finally {
+    window.removeEventListener('workbench:active-dock-panel', handleActivePanel);
+  }
 });

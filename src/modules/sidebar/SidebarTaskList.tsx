@@ -34,8 +34,12 @@ import { useNodes } from '@/modules/nodes';
 import { api, readApiJson } from '@/shared/api';
 import { useBusySessionIdSet } from '@/shared/context/SessionProtectionContext';
 import { TaskFormModal, useTasks } from '@/modules/tasks';
+import {
+  useActiveDockPanel,
+  type ActiveDockPanelState,
+} from '@/shared/hooks/useActiveDockPanel';
 import { matchesAnyFuzzyField } from '@/shared/fuzzySearch';
-import { isRemoteNodeId, LOCAL_NODE_ID } from '@/shared/nodeRouting';
+import { isRemoteNodeId, LOCAL_NODE_ID, normalizeNodeId } from '@/shared/nodeRouting';
 import {
   LLMProviderLogo,
   PixelChatIcon,
@@ -57,6 +61,7 @@ import { getAllSessions } from '@/modules/sidebar/utils/sidebarProjectFormatting
 type SidebarTaskListProps = {
   projects: Project[];
   selectedSession: ProjectSession | null;
+  activeDockPanel?: ActiveDockPanelState | null;
   searchFilter: string;
   onDeleteSession?: (sessionId: string, sessionTitle: string) => void;
   /** Optional action pinned to the right edge of the bottom Inbox footer bar (e.g. collapse sidebar). */
@@ -99,7 +104,8 @@ function formatFridayPillLabel(raw: string): string {
 /** Single-column task tree with sessions nested directly under each task, on-demand repo file triggers and an unbound Inbox. */
 export default function SidebarTaskList({
   projects,
-  selectedSession,
+  selectedSession: _selectedSession,
+  activeDockPanel: controlledActiveDockPanel,
   searchFilter,
   onDeleteSession,
   footerRightAction,
@@ -154,6 +160,21 @@ export default function SidebarTaskList({
   } = useTasks();
   const busySessionIds = useBusySessionIdSet();
   const isRemoteActiveNode = isRemoteNodeId(activeNodeId);
+  const resolvedActiveDockPanel = useActiveDockPanel(controlledActiveDockPanel);
+
+  const activeDockComponent = resolvedActiveDockPanel?.component ?? null;
+  const activeTerminalSessionId =
+    activeDockComponent === 'terminal' ? (resolvedActiveDockPanel?.sessionId ?? null) : null;
+  const activeTerminalNodeId =
+    activeDockComponent === 'terminal' ? normalizeNodeId(resolvedActiveDockPanel?.nodeId) : null;
+
+  const isTerminalSessionActive = (sessionId: string, nodeId: string): boolean =>
+    Boolean(
+      activeTerminalSessionId
+      && activeTerminalSessionId === sessionId
+      && activeTerminalNodeId === normalizeNodeId(nodeId),
+    );
+
   // Controls create/edit task modal opened from the sidebar (optionally prefilled with a parent task ID).
   const [modalState, setModalState] = useState<{
     mode: 'create' | 'edit';
@@ -421,7 +442,8 @@ export default function SidebarTaskList({
   };
 
   const renderFridayCompactRow = (task: WorkbenchTask) => {
-    const isFridaySelected = selectedTask?.id === '_friday';
+    const hasActiveFridaySession = task.sessions.some((s) => isTerminalSessionActive(s.id, LOCAL_NODE_ID));
+    const isFridaySelected = hasActiveFridaySession;
     const fallbackRepo = task.repos[0];
     const fridayAvatarStatus: ParticipantLiveStatus | null = task.sessions.some((s) => busySessionIds.has(s.id))
       ? 'busy'
@@ -446,6 +468,7 @@ export default function SidebarTaskList({
           else taskCardRefs.current.delete(task.id);
         }}
         data-testid="sidebar-friday-row"
+        data-selected={isFridaySelected ? 'true' : 'false'}
         className={`group flex items-center gap-1.5 rounded-md px-1.5 py-1 transition-colors ${
           isFridaySelected
             ? 'bg-primary/10'
@@ -487,7 +510,7 @@ export default function SidebarTaskList({
         <div className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
           {task.sessions.map((session) => {
             const isBusy = busySessionIds.has(session.id);
-            const isSessionActive = selectedSession?.id === session.id;
+            const isSessionActive = isTerminalSessionActive(session.id, LOCAL_NODE_ID);
             const fallbackTitle = sessionTitleById.get(session.id) || session.id.slice(0, 12);
             const baseTitle = session.label || sessionTitleById.get(session.id) || session.id;
             const displayLabel = session.label || fallbackTitle;
@@ -586,8 +609,11 @@ export default function SidebarTaskList({
   const renderTaskCard = (task: WorkbenchTask) => {
     const cardNodeId = activeNodeId;
     const safeStatus = normalizeTaskStatus(task.status);
-    const isSelected = selectedTask?.id === task.id;
     const allSubtasks = childrenByParentId.get(task.id) ?? [];
+    const hasActiveTaskSession =
+      task.sessions.some((s) => isTerminalSessionActive(s.id, cardNodeId))
+      || allSubtasks.some((child) => child.sessions.some((s) => isTerminalSessionActive(s.id, cardNodeId)));
+    const isSelected = activeDockComponent === 'kanban' ? selectedTaskId === task.id : hasActiveTaskSession;
     const doneSubtaskCount = allSubtasks.filter((child) => normalizeTaskStatus(child.status) === 'done').length;
     const isMembersPopoverOpen = membersPopoverTaskId === task.id;
     const hasRunning = task.sessions.some((s) => resolveSessionAvatarStatus(task.id, cardNodeId, s.id) === 'busy')
@@ -600,6 +626,8 @@ export default function SidebarTaskList({
           if (node) taskCardRefs.current.set(task.id, node);
           else taskCardRefs.current.delete(task.id);
         }}
+        data-testid={`sidebar-task-card-${task.id}`}
+        data-selected={isSelected ? 'true' : 'false'}
         className={`relative rounded-md transition-colors ${
           isSelected ? 'bg-primary/10' : ''
         }`}
@@ -966,11 +994,13 @@ export default function SidebarTaskList({
                   {inboxSessions.map(({ project, session }) => {
                     const title = getSessionTitle(session);
                     const isBusy = busySessionIds.has(session.id);
-                    const isSessionActive = selectedSession?.id === session.id;
+                    const isSessionActive = isTerminalSessionActive(session.id, activeNodeId);
                     const repoName = inferRepoNameFromProject(project, availableRepoNames);
                     return (
                       <div
                         key={`${session.__provider}:${session.id}`}
+                        data-testid={`inbox-session-row-${session.id}`}
+                        data-active={isSessionActive ? 'true' : 'false'}
                         className={`group flex items-center gap-1 rounded-md px-1.5 py-1 transition-colors ${
                           isSessionActive ? 'bg-primary/15 text-foreground' : 'hover:bg-accent/60'
                         }`}

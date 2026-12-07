@@ -14,6 +14,7 @@ import { useNodes } from '@/modules/nodes';
 import type { TerminalFileLinkTarget } from '@/modules/shell';
 import { useTasks } from '@/modules/tasks';
 import { api as cloudcliApi } from '@/shared/api';
+import { dispatchActiveDockPanel, type ActiveDockPanelState } from '@/shared/hooks/useActiveDockPanel';
 import { useTheme } from '@/shared/context/ThemeContext';
 import { isRemoteNodeId, LOCAL_NODE_ID, normalizeNodeId } from '@/shared/nodeRouting';
 import { getSessionTitle, resolveSessionProvider } from '@/shared/utils';
@@ -160,9 +161,13 @@ function toSupportedProvider(provider: string): LLMProvider {
   return 'claude';
 }
 
-function notifyActiveDockPanel(component: string | undefined): void {
-  if (!component || typeof window === 'undefined') return;
-  window.dispatchEvent(new CustomEvent('workbench:active-dock-panel', { detail: { component } }));
+function notifyActiveDockPanel(panel: ActiveDockPanelState | string | undefined): void {
+  if (!panel) return;
+  if (typeof panel === 'string') {
+    dispatchActiveDockPanel({ component: panel, panelId: null, sessionId: null, nodeId: null });
+    return;
+  }
+  dispatchActiveDockPanel(panel);
 }
 
 /** Rendered by ProjectMainRegion to provide a freely splittable dockview canvas of Kanban, terminals and file previews. */
@@ -430,14 +435,54 @@ function WorkspaceMain({
     [resolveTaskForPanel, setFocusedTask, setSelectedTaskId],
   );
 
+  const describeDockPanel = useCallback(
+    (panel: { id: string; api?: { component?: string }; params?: unknown } | null | undefined): ActiveDockPanelState => {
+      if (!panel || !panel.api?.component) {
+        return { component: 'home', panelId: null, sessionId: null, nodeId: null };
+      }
+      const component = panel.api.component;
+      if (component === 'terminal') {
+        const params = panel.params as Partial<TerminalDockParams> | undefined;
+        const bound = boundSessionsRef.current.get(panel.id);
+        const explicitMeta = panelTaskMetaRef.current.get(panel.id);
+        const sessionId = params?.session?.id ?? bound?.sessionId ?? null;
+        const nodeId = normalizeNodeId(bound?.nodeId ?? explicitMeta?.nodeId ?? params?.nodeId);
+        return {
+          component: 'terminal',
+          panelId: panel.id,
+          sessionId,
+          nodeId,
+        };
+      }
+      if (component === 'file') {
+        const params = panel.params as Partial<FileDockParams> | undefined;
+        const nodeId = normalizeNodeId(params?.nodeId ?? params?.file?.nodeId);
+        return {
+          component: 'file',
+          panelId: panel.id,
+          sessionId: null,
+          nodeId,
+        };
+      }
+      return {
+        component,
+        panelId: panel.id,
+        sessionId: null,
+        nodeId: null,
+      };
+    },
+    [],
+  );
+
   const handlePanelFocus = useCallback(
     (panelId: string) => {
       const panel = dockApiRef.current?.getPanel(panelId);
       if (panel) {
+        notifyActiveDockPanel(describeDockPanel(panel));
         syncSelectedTaskForPanel(panel);
       }
     },
-    [syncSelectedTaskForPanel],
+    [describeDockPanel, syncSelectedTaskForPanel],
   );
 
   const handleRegisterPanelKill = useCallback((panelId: string, kill: () => void) => {
@@ -455,6 +500,15 @@ function WorkspaceMain({
       const taskMeta = panelTaskMetaRef.current.get(panelId);
       const targetNodeId = normalizeNodeId(taskMeta?.nodeId ?? previous?.nodeId);
       boundSessionsRef.current.set(panelId, { sessionId, provider, nodeId: targetNodeId });
+
+      if (dockApiRef.current?.activePanel?.id === panelId) {
+        notifyActiveDockPanel({
+          component: 'terminal',
+          panelId,
+          sessionId,
+          nodeId: targetNodeId,
+        });
+      }
 
       if (!previous || previous.sessionId !== sessionId) {
         if (taskMeta?.agentId) {
@@ -502,7 +556,7 @@ function WorkspaceMain({
     const existing = api.getPanel('kanban');
     if (existing) {
       existing.api.setActive();
-      notifyActiveDockPanel('kanban');
+      notifyActiveDockPanel({ component: 'kanban', panelId: 'kanban', sessionId: null, nodeId: null });
       return;
     }
 
@@ -513,7 +567,7 @@ function WorkspaceMain({
       title: '任务看板',
       position: referenceGroup ? { referenceGroup: referenceGroup.id } : undefined,
     });
-    notifyActiveDockPanel('kanban');
+    notifyActiveDockPanel({ component: 'kanban', panelId: 'kanban', sessionId: null, nodeId: null });
   }, []);
 
   const openTeamBoard = useCallback(() => {
@@ -523,7 +577,7 @@ function WorkspaceMain({
     const existing = api.getPanel(TEAM_BOARD_PANEL_ID);
     if (existing) {
       existing.api.setActive();
-      notifyActiveDockPanel('team-board');
+      notifyActiveDockPanel({ component: 'team-board', panelId: TEAM_BOARD_PANEL_ID, sessionId: null, nodeId: null });
       return;
     }
 
@@ -535,7 +589,7 @@ function WorkspaceMain({
       title: '团队看板',
       position: referenceGroup ? { referenceGroup: referenceGroup.id } : undefined,
     });
-    notifyActiveDockPanel('team-board');
+    notifyActiveDockPanel({ component: 'team-board', panelId: TEAM_BOARD_PANEL_ID, sessionId: null, nodeId: null });
   }, []);
 
   const openQuotaBoard = useCallback(() => {
@@ -545,7 +599,7 @@ function WorkspaceMain({
     const existing = api.getPanel(QUOTA_BOARD_PANEL_ID);
     if (existing) {
       existing.api.setActive();
-      notifyActiveDockPanel('quota-board');
+      notifyActiveDockPanel({ component: 'quota-board', panelId: QUOTA_BOARD_PANEL_ID, sessionId: null, nodeId: null });
       return;
     }
 
@@ -557,7 +611,7 @@ function WorkspaceMain({
       title: '额度',
       position: referenceGroup ? { referenceGroup: referenceGroup.id } : undefined,
     });
-    notifyActiveDockPanel('quota-board');
+    notifyActiveDockPanel({ component: 'quota-board', panelId: QUOTA_BOARD_PANEL_ID, sessionId: null, nodeId: null });
   }, []);
 
   const groupChat = useGroupChatOptional();
@@ -579,7 +633,7 @@ function WorkspaceMain({
     if (existing) {
       existing.api.setActive();
       groupChatRef.current?.setPanelActive(true);
-      notifyActiveDockPanel('groupChat');
+      notifyActiveDockPanel({ component: 'groupChat', panelId: GROUP_CHAT_PANEL_ID, sessionId: null, nodeId: null });
       return;
     }
 
@@ -591,7 +645,7 @@ function WorkspaceMain({
       position: referenceGroup ? { referenceGroup: referenceGroup.id, index: 0 } : undefined,
     });
     groupChatRef.current?.setPanelActive(true);
-    notifyActiveDockPanel('groupChat');
+    notifyActiveDockPanel({ component: 'groupChat', panelId: GROUP_CHAT_PANEL_ID, sessionId: null, nodeId: null });
   }, []);
 
   useEffect(() => {
@@ -661,6 +715,7 @@ function WorkspaceMain({
           onPanelFocus: handlePanelFocus,
         } satisfies FileDockParams);
         existing.api.setActive();
+        notifyActiveDockPanel({ component: 'file', panelId: id, sessionId: null, nodeId: normalizedNode });
         syncSelectedTaskForPanel(existing);
         return true;
       }
@@ -683,6 +738,7 @@ function WorkspaceMain({
         } satisfies FileDockParams,
         position,
       });
+      notifyActiveDockPanel({ component: 'file', panelId: id, sessionId: null, nodeId: normalizedNode });
       syncSelectedTaskForPanel({
         id,
         api: { component: 'file' },
@@ -898,6 +954,7 @@ function WorkspaceMain({
         params,
         position,
       });
+      notifyActiveDockPanel({ component: 'terminal', panelId: id, sessionId: null, nodeId: normalizedNode });
       if (options?.taskId) {
         if (setFocusedTask) setFocusedTask(options.taskId, normalizedNode);
         else setSelectedTaskId(options.taskId);
@@ -936,6 +993,12 @@ function WorkspaceMain({
           existingById.api.setTitle(resolvedTitle);
         }
         existingById.api.setActive();
+        notifyActiveDockPanel({
+          component: 'terminal',
+          panelId: existingById.id,
+          sessionId: normalizedSession.id,
+          nodeId: normalizedNode,
+        });
         syncSelectedTaskForPanel(existingById);
         return;
       }
@@ -951,6 +1014,12 @@ function WorkspaceMain({
             panel.api.setTitle(resolvedTitle);
           }
           panel.api.setActive();
+          notifyActiveDockPanel({
+            component: 'terminal',
+            panelId: panel.id,
+            sessionId: normalizedSession.id,
+            nodeId: normalizedNode,
+          });
           syncSelectedTaskForPanel(panel);
           return;
         }
@@ -964,6 +1033,12 @@ function WorkspaceMain({
               panel.api.setTitle(resolvedTitle);
             }
             panel.api.setActive();
+            notifyActiveDockPanel({
+              component: 'terminal',
+              panelId: panel.id,
+              sessionId: normalizedSession.id,
+              nodeId: normalizedNode,
+            });
             syncSelectedTaskForPanel(panel);
             return;
           }
@@ -999,6 +1074,12 @@ function WorkspaceMain({
         title: resolvedTitle,
         params,
         position,
+      });
+      notifyActiveDockPanel({
+        component: 'terminal',
+        panelId: panelKey,
+        sessionId: normalizedSession.id,
+        nodeId: normalizedNode,
       });
       if (owningTaskId) {
         if (setFocusedTask) setFocusedTask(owningTaskId, normalizedNode);
@@ -1467,15 +1548,18 @@ function WorkspaceMain({
         if (removedLocalSessionId && selectedSessionRef.current?.id === removedLocalSessionId) {
           lastOpenedSessionKeyRef.current = null;
         }
+        if ((event.api.panels?.length ?? 0) === 0) {
+          notifyActiveDockPanel({ component: 'home', panelId: null, sessionId: null, nodeId: null });
+        }
       });
       event.api.onDidActivePanelChange((activeEvent) => {
         syncGroupChatPanelState();
         const panel = activeEvent.panel;
         if (!panel) {
-          notifyActiveDockPanel('home');
+          notifyActiveDockPanel({ component: 'home', panelId: null, sessionId: null, nodeId: null });
           return;
         }
-        notifyActiveDockPanel(panel.api.component);
+        notifyActiveDockPanel(describeDockPanel(panel));
         syncSelectedTaskForPanel(panel);
         if (panel.api.component !== 'terminal') return;
         const params = panel.params as Partial<TerminalDockParams> | undefined;
@@ -1530,7 +1614,7 @@ function WorkspaceMain({
         syncGroupChatPanelState();
       }
     },
-    [newSessionTrigger, openGroupChat, openNewTerminal, openSessionPanel, selectedSession, syncSelectedTaskForPanel],
+    [describeDockPanel, newSessionTrigger, openGroupChat, openNewTerminal, openSessionPanel, selectedSession, syncSelectedTaskForPanel],
   );
 
   if (isLoading) {

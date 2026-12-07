@@ -2,6 +2,8 @@ export { default as Sidebar } from '@/modules/sidebar/Sidebar';
 export {
   default as SidebarActivityRail,
   normalizeSidebarMode,
+  resolveActiveRailItem,
+  type ActiveRailItem,
   type SidebarActivityRailProps,
   type SidebarMode,
 } from '@/modules/sidebar/SidebarActivityRail';

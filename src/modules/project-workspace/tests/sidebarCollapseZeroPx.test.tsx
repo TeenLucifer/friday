@@ -226,12 +226,16 @@ test('Activity Rail supports VS Code re-click-to-collapse, auto-expand on Search
   expect(drawer.getAttribute('data-collapsed')).toBe('false');
   expect(mockOpenGroupChat).toHaveBeenCalledTimes(2);
 
-  // Once Dockview is already on 'groupChat', re-clicking Chat icon collapses the drawer.
+  // Once Dockview is already on 'groupChat', re-clicking Chat icon collapses the drawer while keeping only Chat active.
   act(() => {
     window.dispatchEvent(new CustomEvent('workbench:active-dock-panel', { detail: { component: 'groupChat' } }));
   });
   fireEvent.click(screen.getByTestId('rail-mode-chat'));
   expect(drawer.getAttribute('data-collapsed')).toBe('true');
+  expect(screen.getByTestId('rail-active-bar-chat')).toBeTruthy();
+  expect(screen.queryByTestId('rail-active-bar-agents')).toBeNull();
+  expect(screen.queryByTestId('rail-active-bar-tasks')).toBeNull();
+  expect(screen.queryByTestId('rail-active-bar-quota')).toBeNull();
 
   // Clicking Team (agents) icon while collapsed expands drawer, switches to agents mode, and opens TeamBoard.
   fireEvent.click(screen.getByTestId('rail-mode-agents'));
@@ -245,12 +249,16 @@ test('Activity Rail supports VS Code re-click-to-collapse, auto-expand on Search
   expect(drawer.getAttribute('data-collapsed')).toBe('false');
   expect(mockOpenTeamBoard).toHaveBeenCalledTimes(2);
 
-  // Once Dockview switches to 'team-board', re-clicking Team icon collapses the drawer.
+  // Once Dockview switches to 'team-board', re-clicking Team icon collapses the drawer while keeping only Team active.
   act(() => {
     window.dispatchEvent(new CustomEvent('workbench:active-dock-panel', { detail: { component: 'team-board' } }));
   });
   fireEvent.click(screen.getByTestId('rail-mode-agents'));
   expect(drawer.getAttribute('data-collapsed')).toBe('true');
+  expect(screen.getByTestId('rail-active-bar-agents')).toBeTruthy();
+  expect(screen.queryByTestId('rail-active-bar-chat')).toBeNull();
+  expect(screen.queryByTestId('rail-active-bar-tasks')).toBeNull();
+  expect(screen.queryByTestId('rail-active-bar-quota')).toBeNull();
 
   // Switching middle Dockview tab to 'team-board' syncs drawer mode back to 'agents'.
   act(() => {
@@ -306,8 +314,51 @@ test('Activity Rail supports VS Code re-click-to-collapse, auto-expand on Search
     window.dispatchEvent(new CustomEvent('workbench:active-dock-panel', { detail: { component: 'quota-board' } }));
   });
   expect(screen.getByTestId('rail-active-bar-quota')).toBeTruthy();
+  expect(screen.queryByTestId('rail-active-bar-tasks')).toBeNull();
+  expect(screen.queryByTestId('rail-active-bar-chat')).toBeNull();
+  expect(screen.queryByTestId('rail-active-bar-agents')).toBeNull();
+  expect(screen.getByTestId('rail-mode-tasks').getAttribute('aria-pressed')).toBe('false');
+  expect(screen.getByTestId('rail-mode-chat').getAttribute('aria-pressed')).toBe('false');
+  expect(screen.getByTestId('rail-mode-agents').getAttribute('aria-pressed')).toBe('false');
   expect(drawer.getAttribute('data-collapsed')).toBe(drawerCollapsedBeforeQuota);
   expect(inner.getAttribute('data-mode')).toBe(drawerModeBeforeQuota);
+
+  // Clicking Projects while on quota-board (with drawer already in 'tasks' mode) focuses Kanban ONCE without collapsing drawer.
+  const kanbanCallsBefore = mockOpenKanban.mock.calls.length;
+  fireEvent.click(screen.getByTestId('rail-mode-tasks'));
+  expect(drawer.getAttribute('data-collapsed')).toBe('false');
+  expect(mockOpenKanban).toHaveBeenCalledTimes(kanbanCallsBefore + 1);
+
+  // Same guarantee for Chat & Team: when drawer is on 'chat' and right pane switches to 'quota-board',
+  // clicking Chat re-focuses GroupChat without collapsing drawer.
+  act(() => {
+    window.dispatchEvent(new CustomEvent('workbench:active-dock-panel', { detail: { component: 'groupChat' } }));
+  });
+  expect(inner.getAttribute('data-mode')).toBe('chat');
+  act(() => {
+    window.dispatchEvent(new CustomEvent('workbench:active-dock-panel', { detail: { component: 'quota-board' } }));
+  });
+  expect(screen.getByTestId('rail-active-bar-quota')).toBeTruthy();
+  expect(screen.queryByTestId('rail-active-bar-chat')).toBeNull();
+  const groupChatCallsBefore = mockOpenGroupChat.mock.calls.length;
+  fireEvent.click(screen.getByTestId('rail-mode-chat'));
+  expect(drawer.getAttribute('data-collapsed')).toBe('false');
+  expect(mockOpenGroupChat).toHaveBeenCalledTimes(groupChatCallsBefore + 1);
+
+  // And for Team: drawer on 'agents', right pane on 'quota-board' -> clicking Team re-focuses TeamBoard without collapsing.
+  act(() => {
+    window.dispatchEvent(new CustomEvent('workbench:active-dock-panel', { detail: { component: 'team-board' } }));
+  });
+  expect(inner.getAttribute('data-mode')).toBe('agents');
+  act(() => {
+    window.dispatchEvent(new CustomEvent('workbench:active-dock-panel', { detail: { component: 'quota-board' } }));
+  });
+  expect(screen.getByTestId('rail-active-bar-quota')).toBeTruthy();
+  expect(screen.queryByTestId('rail-active-bar-agents')).toBeNull();
+  const teamBoardCallsBefore = mockOpenTeamBoard.mock.calls.length;
+  fireEvent.click(screen.getByTestId('rail-mode-agents'));
+  expect(drawer.getAttribute('data-collapsed')).toBe('false');
+  expect(mockOpenTeamBoard).toHaveBeenCalledTimes(teamBoardCallsBefore + 1);
 });
 
 test('Opening a panel from Home shortcut buttons auto-expands the matching left drawer mode', () => {

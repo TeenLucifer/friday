@@ -4,6 +4,7 @@ import { useTranslation } from 'react-i18next';
 import { useDeviceSettings } from '@/shared/hooks/useDeviceSettings';
 import { useUiPreferences, useSetUiPreference } from '@/shared/context/UiPreferencesContext';
 import { useSidebarController } from '@/modules/sidebar/hooks/useSidebarController';
+import type { ActiveDockPanelState } from '@/shared/hooks/useActiveDockPanel';
 import type { LoadingProgress, Project, ProjectSession } from '@/shared/types';
 import SidebarContent from '@/modules/sidebar/SidebarContent';
 import type { SidebarMode } from '@/modules/sidebar/SidebarActivityRail';
@@ -32,6 +33,7 @@ type SidebarProps = {
   isMobile: boolean;
   sidebarMode?: SidebarMode;
   onSidebarModeChange?: (mode: SidebarMode) => void;
+  activeDockPanel?: ActiveDockPanelState | null;
   searchExpanded?: boolean;
   onSearchExpandedChange?: (expanded: boolean) => void;
   onHasActiveSearchQueryChange?: (hasQuery: boolean) => void;
@@ -51,6 +53,7 @@ function Sidebar({
   isMobile,
   sidebarMode,
   onSidebarModeChange,
+  activeDockPanel,
   searchExpanded,
   onSearchExpandedChange,
   onHasActiveSearchQueryChange,
@@ -114,6 +117,7 @@ function Sidebar({
           onCollapseSidebar={handleCollapseSidebar}
           sidebarMode={sidebarMode}
           onSidebarModeChange={onSidebarModeChange}
+          activeDockPanel={activeDockPanel}
           searchExpanded={searchExpanded}
           onSearchExpandedChange={onSearchExpandedChange}
           onHasActiveSearchQueryChange={onHasActiveSearchQueryChange}

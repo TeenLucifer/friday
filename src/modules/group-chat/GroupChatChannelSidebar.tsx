@@ -46,7 +46,7 @@ import type {
 
 type GroupChatChannelSidebarProps = {
   channels: GroupChannelSummary[];
-  activeChannelId: string;
+  activeChannelId: string | null;
   members: GroupMemberRecord[];
   unassignedTasks: GroupUnassignedTaskRecord[];
   agentAvatarIndex?: AgentAvatarIndex | null;
@@ -588,7 +588,7 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
   };
 
   const renderChannelItem = (channel: GroupChannelSummary) => {
-    const isActive = channel.id === activeChannelId;
+    const isActive = Boolean(activeChannelId) && channel.id === activeChannelId;
     const isMainGroup = channel.id === GROUP_MAIN_CHANNEL_ID;
     const isProjectGroup = isProjectGroupChannel(channel);
     const isGroupRow = channel.kind === 'group' || isProjectGroup;
