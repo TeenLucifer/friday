@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, test, vi } from 'vitest';
 
@@ -1056,4 +1056,161 @@ test('FridaySelect portals listbox to document.body, supports keyboard navigatio
     trigger.getBoundingClientRect = origRect;
     Object.defineProperty(window, 'innerHeight', { configurable: true, value: origInnerHeight });
   }
+});
+
+test('AgentsProvider normalizes self-relative local nodeIds returned by remote create/update/toggleEverstone/evolve responses', async () => {
+  const buildRemoteAgent = (overrides: Partial<AgentRecord> = {}): AgentRecord => ({
+    id: 'win-qa-2',
+    nodeId: 'node-win',
+    nodeName: 'Win工作机',
+    name: 'Win 验收 2 号',
+    role: '项目验收',
+    provider: 'agy',
+    sessionId: 'ee190bd5-3322-4a3a-bf0c-4189f12df6ae',
+    avatarPokemonId: 7,
+    workspaceDir: 'D:/workbench/agents/win-qa-2',
+    launchCwd: 'D:/workbench/friday',
+    status: 'active',
+    createdAt: '2026-12-01T00:00:00.000Z',
+    updatedAt: '2026-12-07T00:00:00.000Z',
+    everstone: false,
+    ...overrides,
+  });
+
+  const initialRemoteAgent = buildRemoteAgent();
+
+  mockAgentsList.mockResolvedValue(makeJsonResponse({ agents: [initialRemoteAgent] }));
+
+  mockAgentsCreate.mockResolvedValue(
+    makeJsonResponse({
+      agent: buildRemoteAgent({
+        id: 'win-dev-3',
+        nodeId: 'local',
+        nodeName: undefined,
+        name: 'Win 工程 3 号',
+        projects: [
+          {
+            projectId: 'win-proj-1',
+            projectNodeId: 'local',
+            projectTitle: 'Win 项目',
+            projectStatus: 'in_progress',
+            memberRole: 'dev',
+            joinedAt: '2026-12-07T00:00:00.000Z',
+          },
+        ],
+      }),
+    }),
+  );
+
+  mockAgentsUpdate.mockResolvedValue(
+    makeJsonResponse({
+      agent: buildRemoteAgent({
+        id: 'win-qa-2',
+        nodeId: 'local',
+        nodeName: undefined,
+        name: 'Win 验收 2 号（已改名）',
+      }),
+    }),
+  );
+
+  mockAuthenticatedFetch.mockImplementation(async (url: string, init?: RequestInit) => {
+    const method = (init?.method ?? 'GET').toUpperCase();
+    if (url === '/api/agents/templates') {
+      return makeJsonResponse({ globalTemplate: null, roleTemplates: [] });
+    }
+    if (url === '/api/nodes/node-win/proxy/api/agents/win-qa-2' && method === 'PATCH') {
+      return makeJsonResponse({
+        agent: buildRemoteAgent({
+          id: 'win-qa-2',
+          nodeId: 'local',
+          nodeName: undefined,
+          name: 'Win 验收 2 号（已改名）',
+          everstone: true,
+        }),
+      });
+    }
+    if (url === '/api/nodes/node-win/proxy/api/agents/win-qa-2/evolve' && method === 'POST') {
+      return makeJsonResponse({
+        ok: true,
+        fromPokemonId: 7,
+        toPokemonId: 8,
+        agent: buildRemoteAgent({
+          id: 'win-qa-2',
+          nodeId: 'local',
+          nodeName: undefined,
+          name: 'Win 验收 2 号（已改名）',
+          avatarPokemonId: 8,
+          everstone: false,
+        }),
+      });
+    }
+    return makeJsonResponse({});
+  });
+
+  const ctxHolder: { current: ReturnType<typeof useAgents> | null } = { current: null };
+  function RemoteOpsHarness() {
+    const ctx = useAgents();
+    useEffect(() => {
+      ctxHolder.current = ctx;
+    }, [ctx]);
+    return <div data-testid="remote-agent-count">{ctx.agents.length}</div>;
+  }
+
+  render(
+    <AgentsProvider>
+      <RemoteOpsHarness />
+    </AgentsProvider>,
+  );
+
+  await waitFor(() => {
+    assert.equal(ctxHolder.current?.agents.length, 1);
+  });
+
+  // Pause background refreshAgents from clobbering optimistic updates during assertions.
+  let createdAgent!: AgentRecord;
+  let updatedAgent!: AgentRecord;
+  let everstoneAgent!: AgentRecord;
+  let evolvedResult!: Awaited<ReturnType<ReturnType<typeof useAgents>['evolveAgent']>>;
+
+  mockAgentsList.mockImplementation(
+    () => new Promise(() => undefined),
+  );
+
+  await act(async () => {
+    createdAgent = await ctxHolder.current!.createAgent(
+      { name: 'Win 工程 3 号', role: '工程全栈', provider: 'agy' },
+      'node-win',
+    );
+  });
+  assert.equal(createdAgent.nodeId, 'node-win');
+  assert.equal(createdAgent.projects?.[0]?.projectNodeId, 'node-win');
+
+  await act(async () => {
+    updatedAgent = await ctxHolder.current!.updateAgent(
+      'win-qa-2',
+      { name: 'Win 验收 2 号（已改名）' },
+      'node-win',
+    );
+  });
+  assert.equal(updatedAgent.nodeId, 'node-win');
+
+  await act(async () => {
+    everstoneAgent = await ctxHolder.current!.toggleEverstone('win-qa-2', true, 'node-win');
+  });
+  assert.equal(everstoneAgent.nodeId, 'node-win');
+  assert.equal(everstoneAgent.everstone, true);
+
+  await act(async () => {
+    evolvedResult = await ctxHolder.current!.evolveAgent('win-qa-2', 8, 'node-win');
+  });
+  assert.equal(evolvedResult.agent.nodeId, 'node-win');
+  assert.equal(evolvedResult.agent.avatarPokemonId, 8);
+
+  const storedQa = ctxHolder.current!.agents.find((a) => a.id === 'win-qa-2');
+  const storedDev = ctxHolder.current!.agents.find((a) => a.id === 'win-dev-3');
+  assert.equal(storedQa?.nodeId, 'node-win');
+  assert.equal(storedQa?.nodeName, 'Win工作机');
+  assert.equal(storedQa?.avatarPokemonId, 8);
+  assert.equal(storedDev?.nodeId, 'node-win');
+  assert.equal(storedDev?.projects?.[0]?.projectNodeId, 'node-win');
 });

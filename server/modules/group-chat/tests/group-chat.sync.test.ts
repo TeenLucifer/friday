@@ -15,6 +15,8 @@ import {
   createGroupChatCoordinator,
   createGroupChatService,
   createGroupChatSyncManager,
+  ingestSyncedAttachmentsToHubAssets,
+  ingestSyncedAttachmentsToLocalAssets,
 } from '@/modules/group-chat/index.js';
 import type { StoredRemoteNode } from '@/modules/nodes/index.js';
 import type { WorkbenchTaskRecord } from '@/modules/tasks/index.js';
@@ -1170,6 +1172,9 @@ describe('group-chat multi-node /ws/group-sync', () => {
       const hubArchivedPath = path.join(hubAssets, hubImg.filename);
       assert.ok(fs.existsSync(hubArchivedPath));
       assert.deepEqual(fs.readFileSync(hubArchivedPath), winImageBytes);
+
+      // Hub's persisted `artifacts` rewrites the image entry to Hub's local absolute path while keeping non-image files intact.
+      assert.deepEqual(hubMsg.artifacts, [hubArchivedPath, 'tasks/win-img/eval.py']);
     } finally {
       hubSync.stop();
       nodeSync.stop();
@@ -1835,6 +1840,308 @@ describe('group-chat multi-node /ws/group-sync', () => {
       assert.equal(hubMessagesAfterLegacy.length, 4);
       assert.equal(hubMessagesAfterLegacy[2].content, '旧版节点回流消息（带 channel）');
       assert.equal(hubMessagesAfterLegacy[3].content, '旧版节点回流消息（无 channel）');
+    } finally {
+      nodeCoordinator.stop();
+      hubSync.stop();
+      nodeSync.stop();
+      await nodeServer.close();
+      nodeStore.db.close();
+      hubStore.db.close();
+      fs.rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('replicates Hub -> Node downstream image blobs into remote assetsDir, rewrites artifacts to local absolute paths, preserves non-image files, and stays idempotent', async () => {
+    const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'friday-sync-downstream-img-test-'));
+    const hubWorkbench = path.join(tempRoot, 'mac-workbench');
+    const hubHome = path.join(tempRoot, 'mac-home');
+    const hubAssets = path.join(hubHome, '.friday', 'assets');
+    const nodeWorkbench = path.join(tempRoot, 'win-workbench');
+    const nodeHome = path.join(tempRoot, 'win-home');
+    const nodeAssets = path.join(nodeHome, '.friday', 'assets');
+    const winAgentWorkspace = path.join(nodeWorkbench, 'agents', 'win-vision');
+
+    fs.mkdirSync(path.join(hubWorkbench, 'tasks', 'vision'), { recursive: true });
+    fs.mkdirSync(hubAssets, { recursive: true });
+    fs.mkdirSync(winAgentWorkspace, { recursive: true });
+    // Intentionally do NOT pre-create `nodeAssets` to verify atomic mkdirSync on first downstream image receipt.
+
+    const macShotPath = path.join(hubWorkbench, 'tasks', 'vision', 'ui-bug.png');
+    const macShotBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 10, 20, 30, 40]);
+    fs.writeFileSync(macShotPath, macShotBytes);
+
+    const macPastedFilename = '1796612051906-420024-pasted.png';
+    const macPastedPath = path.join(hubAssets, macPastedFilename);
+    const macPastedBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 55, 66, 77, 88]);
+    fs.writeFileSync(macPastedPath, macPastedBytes);
+
+    const hubStore = createMemoryRepo();
+    const nodeStore = createMemoryRepo();
+
+    const nodeAgents = new Map<string, any>([
+      [
+        'win-vision',
+        {
+          id: 'win-vision',
+          nodeId: 'local',
+          name: 'Win 视觉工程',
+          role: '工程',
+          provider: 'codex',
+          sessionId: 'sess-win-vision-1',
+          avatarPokemonId: 25,
+          workspaceDir: winAgentWorkspace,
+          launchCwd: winAgentWorkspace,
+          status: 'active',
+          createdAt: '2026-12-07T00:00:00.000Z',
+          updatedAt: '2026-12-07T00:00:00.000Z',
+        },
+      ],
+    ]);
+    const nodeAgentsRepo: any = {
+      listAgents: () => [...nodeAgents.values()],
+      getAgent: (id: string) => nodeAgents.get(id) ?? null,
+      updateAgent: (id: string, patch: any) => {
+        const cur = nodeAgents.get(id);
+        if (!cur) return null;
+        const next = { ...cur, ...patch };
+        nodeAgents.set(id, next);
+        return next;
+      },
+    };
+
+    const nodeService = createGroupChatService({
+      repository: nodeStore.repository,
+      agentsRepository: nodeAgentsRepo,
+      workbenchRoot: nodeWorkbench,
+      homeDir: nodeHome,
+      assetsDir: nodeAssets,
+      getNodeName: () => 'Win工作机',
+    });
+    const hubService = createGroupChatService({
+      repository: hubStore.repository,
+      workbenchRoot: hubWorkbench,
+      homeDir: hubHome,
+      assetsDir: hubAssets,
+      getNodeName: () => 'Mac-Hub',
+    });
+
+    const nodeDispatches: Array<{ taskId: string; sessionId?: string; prompt: string }> = [];
+    const nodeCoordinator = createGroupChatCoordinator({
+      workbenchRoot: nodeWorkbench,
+      groupChatService: nodeService,
+      tasksService: {
+        readTask: async () => null,
+        bindSession: async () => null as never,
+      },
+      agentsRepository: nodeAgentsRepo,
+      broadcastAgentsUpdated: () => undefined,
+      listTaskPtySnapshots: () => [],
+      listAllPtySnapshots: () => [],
+      dispatchPty: (input) => {
+        nodeDispatches.push({
+          taskId: input.taskId,
+          sessionId: input.sessionId,
+          prompt: input.prompt,
+        });
+        return {
+          status: 'reused',
+          ptyKey: `task:${input.taskId}:${input.provider}:${input.sessionId ?? 'sess-win-vision-1'}`,
+          sessionId: input.sessionId ?? 'sess-win-vision-1',
+          provider: input.provider,
+          cwd: input.cwd,
+        };
+      },
+      subscribePtyLifecycle: () => () => undefined,
+      pollIntervalMs: 0,
+      wakeupDebounceMs: 0,
+    });
+
+    const nodeSync = createGroupChatSyncManager({ groupChatService: nodeService });
+    const nodeServer = await startNodeSyncServer({
+      expectedToken: 'downstream-img-token',
+      onSyncSocket: (ws) => nodeSync.handleSyncConnection(ws),
+    });
+
+    const remoteNode: StoredRemoteNode = {
+      id: 'node-win-vision',
+      name: 'Win工作机',
+      url: nodeServer.baseUrl,
+      token: 'downstream-img-token',
+      insecureTls: false,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    };
+    const hubSync = createGroupChatSyncManager({
+      groupChatService: hubService,
+      nodesService: {
+        listStoredRemoteNodes: () => [remoteNode],
+        onNodesChanged: () => () => undefined,
+      },
+      initialBackoffMs: 40,
+      maxBackoffMs: 120,
+    });
+
+    try {
+      nodeCoordinator.start();
+      nodeSync.start();
+      hubSync.start();
+
+      await waitForCondition(() => hubSync.getSyncStatuses()[0]?.state === 'connected');
+      await waitForCondition(() => nodeService.getAssignedNodeIdOnHub() === 'node-win-vision');
+
+      // Shared project group on Hub with borrowed Win member.
+      const proj = hubService.ensureProjectGroupChannel({
+        projectId: 'vision-sync',
+        projectTitle: '视觉联调',
+        members: [
+          {
+            agentId: 'win-vision',
+            agentNodeId: 'node-win-vision',
+            taskId: 'vision-sync',
+            sessionId: 'sess-win-vision-1',
+            name: 'Win 视觉工程',
+            memberRole: 'pm',
+          },
+        ],
+      });
+
+      // 1. Boss on Mac Hub sends 2 images (1 workbench screenshot + 1 pasted asset) + 1 non-image code path.
+      const sentOnHub = await hubService.sendMessage({
+        channelId: proj.channel.id,
+        senderType: 'user',
+        content: '@Win 视觉工程 看下这两张截图和代码文件',
+        mentions: ['Win 视觉工程'],
+        artifacts: [
+          'tasks/vision/ui-bug.png',
+          macPastedPath,
+          'server/modules/group-chat/group-chat.sync.ts',
+        ],
+      });
+
+      const hubImg0 = sentOnHub.message.attachments?.[0];
+      const hubImg1 = sentOnHub.message.attachments?.[1];
+      assert.equal(hubImg0?.kind, 'image');
+      assert.equal(hubImg1?.kind, 'image');
+      assert.equal(hubImg1.filename, macPastedFilename);
+
+      // 2. Wait until Windows Node receives downstream message & wakes `Win 视觉工程`.
+      await waitForCondition(() => nodeDispatches.length === 1);
+      const nodeMsgs = nodeService.readMessages({ channelId: proj.channel.id, limit: 10 }).messages;
+      assert.equal(nodeMsgs.length, 1);
+      const nodeMsg = nodeMsgs[0];
+
+      // Delete Mac originals to prove Windows Node wrote its own independent local copies.
+      fs.unlinkSync(macShotPath);
+      fs.unlinkSync(macPastedPath);
+
+      const expectedNodeImg0Path = path.join(nodeAssets, hubImg0.filename);
+      const expectedNodeImg1Path = path.join(nodeAssets, macPastedFilename);
+      assert.ok(fs.existsSync(expectedNodeImg0Path));
+      assert.ok(fs.existsSync(expectedNodeImg1Path));
+      assert.deepEqual(fs.readFileSync(expectedNodeImg0Path), macShotBytes);
+      assert.deepEqual(fs.readFileSync(expectedNodeImg1Path), macPastedBytes);
+
+      // Windows Node's `artifacts` rewrites both images to Windows local absolute paths, drops Mac paths, and preserves the code file!
+      assert.deepEqual(nodeMsg.artifacts, [
+        expectedNodeImg0Path,
+        expectedNodeImg1Path,
+        'server/modules/group-chat/group-chat.sync.ts',
+      ]);
+
+      // Windows Node's structured `attachments` normalize `nodeId: 'hub'` and keep `/api/assets/images/...` URLs.
+      assert.equal(nodeMsg.attachments?.length, 3);
+      assert.equal(nodeMsg.attachments![0].kind, 'image');
+      assert.equal(nodeMsg.attachments![0].nodeId, 'hub');
+      assert.equal(nodeMsg.attachments![1].kind, 'image');
+      assert.equal(nodeMsg.attachments![1].nodeId, 'hub');
+      assert.equal(nodeMsg.attachments![2].kind, 'file');
+      assert.equal(nodeMsg.attachments![2].nodeId, 'hub');
+
+      // Wake-up prompt delivered to the Windows Agent exposes Windows local absolute paths (never Mac foreign paths!).
+      assert.ok(nodeDispatches[0].prompt.includes(expectedNodeImg0Path));
+      assert.ok(nodeDispatches[0].prompt.includes(expectedNodeImg1Path));
+      assert.ok(nodeDispatches[0].prompt.includes('server/modules/group-chat/group-chat.sync.ts'));
+      assert.ok(!nodeDispatches[0].prompt.includes(macPastedPath));
+
+      // 3. Idempotency & edge-case checks on `ingestSyncedAttachmentsToLocalAssets` and legacy `ingestSyncedAttachmentsToHubAssets`:
+      const existingFilename = '1799999999999-aaaa1111-keep.png';
+      const existingTargetPath = path.join(nodeAssets, existingFilename);
+      const originalSentinelBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 1, 2, 3, 4]);
+      const differentIncomingBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 9, 9, 9, 9]);
+      fs.writeFileSync(existingTargetPath, originalSentinelBytes);
+
+      const idempotentResult = ingestSyncedAttachmentsToLocalAssets({
+        assetsDir: nodeAssets,
+        sourceNodeId: 'hub',
+        artifacts: [
+          `/Users/mac-boss/.friday/assets/${existingFilename}`,
+          `/api/assets/images/${existingFilename}`,
+          'README.md',
+        ],
+        attachments: [
+          {
+            kind: 'image',
+            filename: existingFilename,
+            url: `/api/assets/images/${existingFilename}`,
+            name: 'keep.png',
+            nodeId: 'local',
+            originalPath: `/Users/mac-boss/.friday/assets/${existingFilename}`,
+          },
+          {
+            kind: 'file',
+            nodeId: 'local',
+            path: '/Users/mac-boss/workbench/README.md',
+            name: 'README.md',
+          },
+        ],
+        attachmentBlobs: [
+          {
+            filename: existingFilename,
+            name: 'keep.png',
+            dataBase64: differentIncomingBytes.toString('base64'),
+          },
+        ],
+      });
+      // Must NOT overwrite existing file and must deduplicate rewritten image path while preserving non-image artifact.
+      assert.deepEqual(fs.readFileSync(existingTargetPath), originalSentinelBytes);
+      assert.deepEqual(idempotentResult.artifacts, [existingTargetPath, 'README.md']);
+
+      // Re-ingesting without blobs when file already exists in assetsDir still rewrites foreign path & appends missing artifacts.
+      const withoutBlobResult = ingestSyncedAttachmentsToLocalAssets({
+        assetsDir: nodeAssets,
+        sourceNodeId: 'hub',
+        artifacts: [],
+        attachments: [
+          {
+            kind: 'image',
+            filename: existingFilename,
+            url: `/api/assets/images/${existingFilename}`,
+            name: 'keep.png',
+            nodeId: 'local',
+          },
+        ],
+        attachmentBlobs: undefined,
+      });
+      assert.deepEqual(withoutBlobResult.artifacts, [existingTargetPath]);
+
+      // Backward-compatible `ingestSyncedAttachmentsToHubAssets` export keeps returning `GroupMessageAttachment[]`.
+      const legacyAttachments = ingestSyncedAttachmentsToHubAssets({
+        assetsDir: nodeAssets,
+        sourceNodeId: 'node-win-vision',
+        attachments: [
+          {
+            kind: 'image',
+            filename: existingFilename,
+            url: `/api/assets/images/${existingFilename}`,
+            name: 'keep.png',
+            nodeId: 'local',
+          },
+        ],
+        attachmentBlobs: undefined,
+      });
+      assert.equal(legacyAttachments.length, 1);
+      assert.equal(legacyAttachments[0].kind, 'image');
+      assert.equal(legacyAttachments[0].nodeId, 'node-win-vision');
     } finally {
       nodeCoordinator.stop();
       hubSync.stop();

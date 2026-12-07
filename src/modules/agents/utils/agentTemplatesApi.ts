@@ -1,6 +1,6 @@
 import type { AgentRecord } from '@/modules/agents/types';
 import { authenticatedFetch, readApiJson } from '@/shared/api';
-import { withNodeApiPrefix } from '@/shared/nodeRouting';
+import { isRemoteNodeId, normalizeNodeId, withNodeApiPrefix } from '@/shared/nodeRouting';
 
 /** Custom window event dispatched whenever global or role templates are created, updated, or deleted. */
 export const AGENT_TEMPLATES_CHANGED_EVENT = 'friday:agent-templates-changed';
@@ -87,6 +87,55 @@ export function buildNodeApiUrl(apiPath: string, nodeId?: string | null): string
 /** Narrowing helper that views an `AgentRecord` as an `AgentFullProfileRecord`. */
 export function asFullAgentProfile(agent: AgentRecord): AgentFullProfileRecord {
   return agent as AgentFullProfileRecord;
+}
+
+/**
+ * Normalizes a proxied remote Agent payload so self-relative `'local'` / empty
+ * node IDs on the agent and its nested projects / archivedProjects / assignedTasks
+ * are rewritten to the true `requestedNodeId`.
+ */
+export function normalizeRemoteAgentRecord<T extends AgentRecord>(
+  agent: T,
+  requestedNodeId?: string | null,
+): T {
+  const targetNodeId = normalizeNodeId(requestedNodeId);
+  if (!isRemoteNodeId(targetNodeId)) {
+    return agent;
+  }
+
+  const resolveScopedNodeId = (value?: string | null): string => {
+    const normalized = normalizeNodeId(value);
+    return isRemoteNodeId(normalized) ? normalized : targetNodeId;
+  };
+
+  return {
+    ...agent,
+    nodeId: resolveScopedNodeId(agent.nodeId),
+    ...(Array.isArray(agent.projects)
+      ? {
+          projects: agent.projects.map((proj) => ({
+            ...proj,
+            projectNodeId: resolveScopedNodeId(proj.projectNodeId),
+          })),
+        }
+      : {}),
+    ...(Array.isArray(agent.archivedProjects)
+      ? {
+          archivedProjects: agent.archivedProjects.map((proj) => ({
+            ...proj,
+            projectNodeId: resolveScopedNodeId(proj.projectNodeId),
+          })),
+        }
+      : {}),
+    ...(Array.isArray(agent.assignedTasks)
+      ? {
+          assignedTasks: agent.assignedTasks.map((task) => ({
+            ...task,
+            nodeId: resolveScopedNodeId(task.nodeId),
+          })),
+        }
+      : {}),
+  };
 }
 
 /** Broadcasts a global event so TeamBoard, AgentCreateModal, and Sidebar panels refresh templates immediately. */
@@ -183,7 +232,7 @@ export async function fetchAgentProfile(
     buildNodeApiUrl(`/api/agents/${encodeURIComponent(agentId)}`, nodeId),
   );
   const data = await readApiJson<{ agent?: AgentFullProfileRecord }>(response);
-  return data.agent ?? null;
+  return data.agent ? normalizeRemoteAgentRecord(data.agent, nodeId) : null;
 }
 
 /** Reads an agent workspace Markdown document (`AGENTS.md` or `memory.md`) (`GET /api/agents/:id/files/:filename`). */

@@ -53,7 +53,10 @@ vi.mock('@/modules/agents/AgentsContext', () => ({
 
 const { default: AgentDetailDrawer } = await import('@/modules/agents/AgentDetailDrawer');
 const { default: AgentTemplatesModal } = await import('@/modules/agents/AgentTemplatesModal');
-const { AGENT_TEMPLATES_CHANGED_EVENT } = await import('@/modules/agents/utils/agentTemplatesApi');
+const {
+  AGENT_TEMPLATES_CHANGED_EVENT,
+  normalizeRemoteAgentRecord,
+} = await import('@/modules/agents/utils/agentTemplatesApi');
 
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -706,4 +709,184 @@ test('AgentTemplatesModal supports cross-node switching and one-click sync to ot
     assert.equal(winTextarea.value, '# Win 旧全局规范');
   });
   assert.equal(screen.getByTestId('agent-templates-node-tab-node-win').getAttribute('aria-pressed'), 'true');
+});
+
+test('normalizeRemoteAgentRecord rewrites self-relative local nodeIds to the requested remote nodeId', () => {
+  const remotePayload = makeAgent({
+    id: 'win-qa-2',
+    nodeId: 'local',
+    name: 'Win 验收 2 号',
+    projects: [
+      {
+        projectId: 'win-proj',
+        projectNodeId: 'local',
+        projectTitle: 'Win 本地项目',
+        projectStatus: 'in_progress',
+        memberRole: 'qa',
+        joinedAt: '2026-12-01T00:00:00.000Z',
+      },
+      {
+        projectId: 'other-node-proj',
+        projectNodeId: 'node-other',
+        projectTitle: '其他节点项目',
+        projectStatus: 'in_progress',
+        memberRole: 'member',
+        joinedAt: '2026-12-01T00:00:00.000Z',
+      },
+    ],
+    archivedProjects: [
+      {
+        projectId: 'win-arch',
+        projectNodeId: '',
+        projectTitle: 'Win 历史项目',
+        projectStatus: 'archived',
+        memberRole: 'qa',
+        joinedAt: '2026-11-01T00:00:00.000Z',
+        unboundAt: '2026-12-01T00:00:00.000Z',
+      },
+    ],
+    assignedTasks: [
+      {
+        id: 'sub-1',
+        nodeId: 'local',
+        parentId: 'win-proj',
+        parentTitle: 'Win 本地项目',
+        title: '回归验收',
+        status: 'in_progress',
+        priority: 'high',
+        updatedAt: '2026-12-06T00:00:00.000Z',
+      },
+    ],
+  });
+
+  const normalized = normalizeRemoteAgentRecord(remotePayload, 'node-win');
+  assert.equal(normalized.nodeId, 'node-win');
+  assert.equal(normalized.projects?.[0]?.projectNodeId, 'node-win');
+  assert.equal(normalized.projects?.[1]?.projectNodeId, 'node-other');
+  assert.equal(normalized.archivedProjects?.[0]?.projectNodeId, 'node-win');
+  assert.equal(normalized.assignedTasks?.[0]?.nodeId, 'node-win');
+
+  const untouchedLocal = normalizeRemoteAgentRecord(remotePayload, 'local');
+  assert.equal(untouchedLocal.nodeId, 'local');
+  assert.equal(untouchedLocal.projects?.[0]?.projectNodeId, 'local');
+});
+
+test('AgentDetailDrawer preserves remote nodeId, nodeName, and project routing even when proxied GET /api/agents/:id returns local', async () => {
+  const remoteAgent = makeAgent({
+    id: 'win-qa-2',
+    nodeId: 'node-win',
+    nodeName: 'DESKTOP-TAC2FP7',
+    name: 'Win 验收 2 号',
+    provider: 'agy',
+    sessionId: 'ee190bd5-3322-4a3a-bf0c-4189f12df6ae',
+    workspaceDir: 'D:/workbench/agents/win-qa-2',
+    launchCwd: 'D:/workbench/friday',
+    projects: [
+      {
+        projectId: 'hub-task-mgmt',
+        projectNodeId: 'local',
+        projectTitle: 'Agent 任务管理系统',
+        projectStatus: 'in_progress',
+        memberRole: 'qa',
+        joinedAt: '2026-12-01T00:00:00.000Z',
+      },
+    ],
+  });
+
+  // Remote Windows node returns its own self-relative `'local'` nodeId & projectNodeId.
+  const proxiedWindowsProfile: AgentFullProfileRecord = {
+    ...remoteAgent,
+    nodeId: 'local',
+    nodeName: undefined,
+    projects: [
+      {
+        projectId: 'win-native-proj',
+        projectNodeId: 'local',
+        projectTitle: 'Windows 本地专项',
+        projectStatus: 'in_progress',
+        memberRole: 'qa',
+        joinedAt: '2026-12-02T00:00:00.000Z',
+      },
+    ],
+    archivedProjects: [
+      {
+        projectId: 'win-old-proj',
+        projectNodeId: 'local',
+        projectTitle: 'Windows 归档专项',
+        projectStatus: 'archived',
+        memberRole: 'qa',
+        joinedAt: '2026-11-01T00:00:00.000Z',
+        unboundAt: '2026-11-20T00:00:00.000Z',
+      },
+    ],
+    assignedTasks: [
+      {
+        id: 'win-subtask-1',
+        nodeId: 'local',
+        parentId: 'win-native-proj',
+        parentTitle: 'Windows 本地专项',
+        title: '验证跨节点 resume',
+        status: 'in_progress',
+        priority: 'high',
+        updatedAt: '2026-12-07T00:00:00.000Z',
+      },
+    ],
+  };
+
+  mockAuthenticatedFetch.mockImplementation(async (url: string) => {
+    if (url === '/api/nodes/node-win/proxy/api/agents/win-qa-2') {
+      return jsonResponse({ agent: proxiedWindowsProfile });
+    }
+    return jsonResponse({});
+  });
+
+  const onOpenTerminal = vi.fn();
+  const onOpenDm = vi.fn();
+  const onOpenWorkspace = vi.fn();
+  const onEditAgent = vi.fn();
+  const onOpenFile = vi.fn();
+  const onSelectProject = vi.fn();
+
+  render(
+    <AgentDetailDrawer
+      open
+      agent={remoteAgent}
+      onClose={vi.fn()}
+      onOpenTerminal={onOpenTerminal}
+      onOpenDm={onOpenDm}
+      onOpenWorkspace={onOpenWorkspace}
+      onEditAgent={onEditAgent}
+      onOpenFile={onOpenFile}
+      onSelectProject={onSelectProject}
+    />,
+  );
+
+  // Wait for proxied remote profile refresh to merge into displayAgent.
+  await screen.findByTestId('agent-drawer-project-win-native-proj');
+  assert.equal(screen.getByTestId('agent-drawer-platform-badge').textContent, 'WIN');
+
+  fireEvent.click(screen.getByTestId('agent-drawer-action-terminal'));
+  fireEvent.click(screen.getByTestId('agent-drawer-action-dm'));
+  fireEvent.click(screen.getByTestId('agent-drawer-action-workspace'));
+  fireEvent.click(screen.getByTestId('agent-drawer-action-edit'));
+  fireEvent.click(screen.getByTestId('agent-drawer-doc-open-AGENTS.md'));
+
+  for (const spy of [onOpenTerminal, onOpenDm, onOpenWorkspace, onEditAgent, onOpenFile]) {
+    assert.equal(spy.mock.calls.length, 1);
+    const passedAgent = spy.mock.calls[0]![0] as AgentRecord;
+    assert.equal(passedAgent.nodeId, 'node-win');
+    assert.equal(passedAgent.nodeName, 'DESKTOP-TAC2FP7');
+    assert.equal(passedAgent.assignedTasks?.[0]?.nodeId, 'node-win');
+  }
+
+  // Remote native active & archived projects route to 'node-win'; Hub-borrowed project remains 'local'.
+  fireEvent.click(screen.getByTestId('agent-drawer-project-win-native-proj'));
+  fireEvent.click(screen.getByTestId('agent-drawer-project-hub-task-mgmt'));
+  fireEvent.click(screen.getByTestId('agent-drawer-archived-project-win-old-proj'));
+
+  assert.deepEqual(onSelectProject.mock.calls, [
+    ['win-native-proj', 'node-win'],
+    ['hub-task-mgmt', 'local'],
+    ['win-old-proj', 'node-win'],
+  ]);
 });

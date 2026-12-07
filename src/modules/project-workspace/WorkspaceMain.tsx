@@ -1096,24 +1096,62 @@ function WorkspaceMain({
         }
       }
 
-      const owner = fridayProject ?? resolveProjectForRepo(preferredRepo, normalizedNode);
-      if (!owner) return;
-      const fallbackSession: ProjectSession = {
-        id: binding.id,
-        provider: binding.provider,
-        __provider: binding.provider,
-        __projectId: owner.projectId,
-        summary: binding.label || binding.id,
+      const openWithOwner = (owner: Project) => {
+        const fallbackSession: ProjectSession = {
+          id: binding.id,
+          provider: binding.provider,
+          __provider: binding.provider,
+          __projectId: owner.projectId,
+          summary: binding.label || binding.id,
+        };
+        if (!isRemoteNodeId(normalizedNode)) {
+          lastOpenedSessionKeyRef.current = `${sessionSelectTriggerRef.current}:${fallbackSession.id}`;
+        }
+        openSessionPanel(owner, fallbackSession, normalizedNode, taskId);
+        if (!isRemoteNodeId(normalizedNode)) {
+          onDockSessionFocusRef.current?.(owner, fallbackSession);
+        }
       };
-      if (!isRemoteNodeId(normalizedNode)) {
-        lastOpenedSessionKeyRef.current = `${sessionSelectTriggerRef.current}:${fallbackSession.id}`;
+
+      const owner = fridayProject ?? resolveProjectForRepo(preferredRepo, normalizedNode);
+      if (owner) {
+        openWithOwner(owner);
+        return;
       }
-      openSessionPanel(owner, fallbackSession, normalizedNode, taskId);
-      if (!isRemoteNodeId(normalizedNode)) {
-        onDockSessionFocusRef.current?.(owner, fallbackSession);
-      }
+
+      if (!isRemoteNodeId(normalizedNode)) return;
+
+      void ensureRemoteWorkbenchProject(normalizedNode).then((remoteOwner) => {
+        const trimmedRepo = preferredRepo?.trim();
+        if (remoteOwner) {
+          if (trimmedRepo) {
+            const baseRoot = (remoteOwner.fullPath || remoteOwner.path || '').replace(/[\\/]+$/, '');
+            const repoPath = isAbsoluteFilePath(trimmedRepo.replace(/\\/g, '/'))
+              ? trimmedRepo
+              : (baseRoot ? `${baseRoot}/${trimmedRepo}` : trimmedRepo);
+            openWithOwner({
+              ...remoteOwner,
+              path: repoPath,
+              fullPath: repoPath,
+              displayName: trimmedRepo,
+            });
+            return;
+          }
+          openWithOwner(remoteOwner);
+          return;
+        }
+
+        const fallbackDisplayName = trimmedRepo || 'workbench';
+        const fallbackOwner: Project = {
+          projectId: `workbench:${normalizedNode}`,
+          path: fallbackDisplayName,
+          fullPath: fallbackDisplayName,
+          displayName: fallbackDisplayName,
+        };
+        openWithOwner(fallbackOwner);
+      });
     },
-    [openSessionPanel, resolveFridayProject, resolveProjectForRepo],
+    [ensureRemoteWorkbenchProject, openSessionPanel, resolveFridayProject, resolveProjectForRepo],
   );
 
   const resolveTaskDirProject = useCallback(

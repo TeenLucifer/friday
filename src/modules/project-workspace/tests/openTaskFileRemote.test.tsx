@@ -146,6 +146,10 @@ vi.mock('@/modules/project-workspace/WorkspaceTerminal', () => ({
   default: () => <div data-testid="terminal" />,
 }));
 
+vi.mock('@/modules/project-workspace/WorkspaceTaskContextBar', () => ({
+  default: () => null,
+}));
+
 vi.mock('dockview-react', () => {
   type PanelItem = {
     id: string;
@@ -154,9 +158,13 @@ vi.mock('dockview-react', () => {
     params: Record<string, unknown>;
     api?: {
       component: string;
+      isActive: boolean;
+      isVisible: boolean;
       setActive: ReturnType<typeof vi.fn>;
       setTitle: ReturnType<typeof vi.fn>;
       updateParameters: ReturnType<typeof vi.fn>;
+      onDidActiveChange: () => { dispose: () => void };
+      onDidVisibilityChange: () => { dispose: () => void };
     };
   };
 
@@ -186,9 +194,13 @@ vi.mock('dockview-react', () => {
             ...item,
             api: {
               component: item.component,
+              isActive: true,
+              isVisible: true,
               setActive: vi.fn(),
               setTitle: vi.fn(),
               updateParameters: vi.fn(),
+              onDidActiveChange: () => ({ dispose: () => undefined }),
+              onDidVisibilityChange: () => ({ dispose: () => undefined }),
             },
           };
           state.addPanelCalls.push({
@@ -336,4 +348,90 @@ test('still opens a remote file tab with fallback workbench root when remote met
   expect(remoteFallbackFile?.nodeId).toBe('node-win');
   expect(remoteFallbackFile?.projectPath).toBe('D:/workbench');
   expect(remoteFallbackFile?.path).toBe('D:/workbench/tasks/ego-speed-train/sandbox/offline.png');
+});
+
+test('lazily resolves remote workbench metadata for openTaskSession on cold start instead of silently dropping clicks', async () => {
+  state.listTasksMock.mockResolvedValue(
+    new Response(
+      JSON.stringify({
+        workbenchRoot: 'D:/workbench',
+        workbenchProjectId: 'win-wb-id',
+        tasks: [],
+        availableRepos: [],
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } },
+    ),
+  );
+
+  renderWorkspace();
+  expect(state.registeredWorkspaceActions).not.toBeNull();
+
+  act(() => {
+    state.registeredWorkspaceActions?.openTaskSession(
+      {
+        provider: 'agy',
+        id: 'ee190bd5-3322-4a3a-bf0c-4189f12df6ae',
+        label: 'Win 验收 2 号',
+      },
+      'friday',
+      'task-management',
+      'node-win',
+    );
+  });
+
+  await waitFor(() => {
+    const termPanel = state.addPanelCalls.find((call) => call.component === 'terminal');
+    expect(termPanel).toBeDefined();
+  });
+
+  expect(state.listTasksMock).toHaveBeenCalledWith('node-win');
+  const termPanel = state.addPanelCalls.find((call) => call.component === 'terminal');
+  const params = termPanel?.params as {
+    nodeId?: string;
+    project?: Project;
+    session?: { id?: string; provider?: string; summary?: string };
+  } | undefined;
+  expect(termPanel?.id).toBe('session:node-win:ee190bd5-3322-4a3a-bf0c-4189f12df6ae');
+  expect(termPanel?.title).toBe('[Win工作机] Win 验收 2 号');
+  expect(params?.nodeId).toBe('node-win');
+  expect(params?.project?.projectId).toBe('win-wb-id');
+  expect(params?.project?.fullPath).toBe('D:/workbench/friday');
+  expect(params?.session?.id).toBe('ee190bd5-3322-4a3a-bf0c-4189f12df6ae');
+  expect(params?.session?.provider).toBe('agy');
+});
+
+test('still opens a remote session panel with safe fallback project when cold-start metadata fetch fails', async () => {
+  state.listTasksMock.mockRejectedValue(new Error('Remote node unreachable'));
+
+  renderWorkspace();
+  expect(state.registeredWorkspaceActions).not.toBeNull();
+
+  act(() => {
+    state.registeredWorkspaceActions?.openTaskSession(
+      {
+        provider: 'agy',
+        id: 'ee190bd5-3322-4a3a-bf0c-4189f12df6ae',
+        label: 'Win 验收 2 号',
+      },
+      undefined,
+      'win-qa-2',
+      'node-win',
+    );
+  });
+
+  await waitFor(() => {
+    const termPanel = state.addPanelCalls.find((call) => call.component === 'terminal');
+    expect(termPanel).toBeDefined();
+  });
+
+  const termPanel = state.addPanelCalls.find((call) => call.component === 'terminal');
+  const params = termPanel?.params as {
+    nodeId?: string;
+    project?: Project;
+    session?: { id?: string };
+  } | undefined;
+  expect(termPanel?.title).toBe('[Win工作机] Win 验收 2 号');
+  expect(params?.nodeId).toBe('node-win');
+  expect(params?.project?.projectId).toBe('workbench:node-win');
+  expect(params?.session?.id).toBe('ee190bd5-3322-4a3a-bf0c-4189f12df6ae');
 });

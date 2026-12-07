@@ -26,6 +26,7 @@ import {
 import {
   asFullAgentProfile,
   fetchAgentProfile,
+  normalizeRemoteAgentRecord,
   type AgentDocumentFilename,
   type AgentFullProfileRecord,
 } from '@/modules/agents/utils/agentTemplatesApi';
@@ -136,6 +137,33 @@ function formatShortDate(iso?: string | null): string {
   return parsed.toISOString().slice(0, 10);
 }
 
+function mergeRemoteProjectLists<T extends { projectId: string; projectNodeId: string }>(
+  fetchedList: T[] | undefined,
+  baseList: T[] | undefined,
+  agentNodeId: string,
+): T[] | undefined {
+  if (!fetchedList) return baseList;
+  if (!isRemoteNodeId(agentNodeId) || !baseList || baseList.length === 0) {
+    return fetchedList;
+  }
+  const merged = [...fetchedList];
+  const seen = new Set(
+    merged.map((item) => `${normalizeNodeId(item.projectNodeId)}:${item.projectId}`),
+  );
+  for (const item of baseList) {
+    // Keep Hub-borrowed local memberships aggregated by `GET /api/agents?scope=all`
+    // that the remote node's own `GET /api/agents/:id` does not store locally.
+    if (!isRemoteNodeId(item.projectNodeId)) {
+      const key = `${normalizeNodeId(item.projectNodeId)}:${item.projectId}`;
+      if (!seen.has(key)) {
+        seen.add(key);
+        merged.push(item);
+      }
+    }
+  }
+  return merged;
+}
+
 type AgentDetailDrawerContentProps = Omit<AgentDetailDrawerProps, 'agent' | 'open'> & {
   agent: AgentRecord;
 };
@@ -195,16 +223,30 @@ function AgentDetailDrawerContent({
   }, [agent.id, nodeId]);
 
   // Merge passed-in agent fields with fetched full profile (preserving immediate rendering while refreshing).
+  // Defensively preserve the authoritative remote `nodeId` / `nodeName` and normalize proxied `'local'` project IDs.
   const displayAgent = useMemo<AgentFullProfileRecord>(() => {
     const base = asFullAgentProfile(agent);
-    if (!fetchedProfile) return base;
+    if (!fetchedProfile) {
+      return {
+        ...base,
+        nodeId,
+      };
+    }
+    const normalizedFetched = normalizeRemoteAgentRecord(fetchedProfile, nodeId);
     return {
       ...base,
-      ...fetchedProfile,
-      projects: fetchedProfile.projects ?? base.projects,
-      archivedProjects: fetchedProfile.archivedProjects ?? base.archivedProjects,
+      ...normalizedFetched,
+      nodeId,
+      nodeName: normalizedFetched.nodeName || base.nodeName,
+      projects: mergeRemoteProjectLists(normalizedFetched.projects, base.projects, nodeId),
+      archivedProjects: mergeRemoteProjectLists(
+        normalizedFetched.archivedProjects,
+        base.archivedProjects,
+        nodeId,
+      ),
+      assignedTasks: normalizedFetched.assignedTasks ?? base.assignedTasks,
     };
-  }, [agent, fetchedProfile]);
+  }, [agent, fetchedProfile, nodeId]);
 
   const progression = useMemo(() => resolveAgentProgression(displayAgent), [displayAgent]);
 

@@ -731,6 +731,7 @@ export function createGroupChatSyncManager(dependencies: GroupChatSyncManagerDep
         const message = parseSyncMessagePayload(frame.message);
         if (!message) return;
         const channel = parseSyncChannelPayload(frame.channel);
+        const attachmentBlobs = parseSyncAttachmentBlobs(frame.attachmentBlobs);
         const targetNodeId = typeof frame.targetNodeId === 'string' && frame.targetNodeId.trim()
           ? frame.targetNodeId.trim()
           : undefined;
@@ -745,6 +746,7 @@ export function createGroupChatSyncManager(dependencies: GroupChatSyncManagerDep
           sourceNodeName: peer.hubNodeName,
           targetNodeId,
           targetSessionId,
+          ...(attachmentBlobs.length > 0 ? { attachmentBlobs } : {}),
         });
         return;
       }
@@ -1062,6 +1064,7 @@ export function createGroupChatSyncManager(dependencies: GroupChatSyncManagerDep
         const projectRef = isProjectGroupMsg
           ? resolveProjectChannelRef(syncChannel ?? { id: message.channelId })
           : null;
+        let downstreamAttachmentBlobs: GroupAttachmentSyncBlob[] | null = null;
         for (const [nodeId, entry] of outboundNodes.entries()) {
           if (meta.origin === 'upstream' && meta.sourceNodeId === nodeId) {
             continue;
@@ -1076,6 +1079,12 @@ export function createGroupChatSyncManager(dependencies: GroupChatSyncManagerDep
             if (isProjectGroupMsg && !isTargetNode) {
               continue;
             }
+            if (downstreamAttachmentBlobs === null) {
+              downstreamAttachmentBlobs = readAttachmentBlobsForSync(
+                message.attachments,
+                groupChatService.getAssetsDir(),
+              );
+            }
             const targetSessionIds = matchedRemoteParticipants
               .map((participant) => participant.sessionId?.trim())
               .filter((sid): sid is string => Boolean(sid));
@@ -1084,6 +1093,7 @@ export function createGroupChatSyncManager(dependencies: GroupChatSyncManagerDep
               type: 'downstream_message',
               message,
               ...(syncChannel ? { channel: syncChannel } : {}),
+              ...(downstreamAttachmentBlobs.length > 0 ? { attachmentBlobs: downstreamAttachmentBlobs } : {}),
               ...(isTargetNode ? { targetNodeId: nodeId } : {}),
               ...(targetSessionId ? { targetSessionId } : {}),
             });

@@ -430,8 +430,8 @@ export async function resolveGroupMessageAttachments(
 }
 
 /**
- * Reads local image attachment bytes from `~/.cloudcli/assets/` for upstream `/ws/group-sync`
- * replication from a remote Node (e.g. Windows) to Hub (Mac).
+ * Reads local image attachment bytes from `~/.friday/assets/` (or `~/.cloudcli/assets/`)
+ * for bidirectional `/ws/group-sync` replication (both upstream Node -> Hub and downstream Hub -> Node).
  */
 export function readAttachmentBlobsForSync(
   attachments: GroupMessageAttachment[] | undefined,
@@ -468,18 +468,165 @@ export function readAttachmentBlobsForSync(
   return blobs;
 }
 
-/**
- * Persists upstream image blobs received over `/ws/group-sync` into Hub's local `~/.cloudcli/assets/`
- * synchronously and rewrites attachment metadata (`filename`, `url`, `nodeId`) to point to Hub's permanent store.
- */
-export function ingestSyncedAttachmentsToHubAssets(options: {
+export type IngestSyncedAttachmentsOptions = {
   attachments: GroupMessageAttachment[] | undefined;
+  artifacts?: string[] | undefined;
   attachmentBlobs: GroupAttachmentSyncBlob[] | undefined;
   sourceNodeId: string;
   assetsDir?: string;
-}): GroupMessageAttachment[] {
+};
+
+export type IngestSyncedAttachmentsResult = {
+  attachments: GroupMessageAttachment[];
+  artifacts: string[];
+};
+
+type LocalSyncedImageRewriteEntry = {
+  targetPath: string;
+  sourceFilename: string;
+  targetFilename: string;
+  sourceUrl: string;
+  targetUrl: string;
+  name: string;
+  originalPath?: string;
+};
+
+function normalizeSlashLower(raw: string): string {
+  return raw.trim().replace(/\\/g, '/').toLowerCase();
+}
+
+function safeDecodeUriLower(raw: string): string {
+  try {
+    return decodeURIComponent(raw).toLowerCase();
+  } catch {
+    return raw.toLowerCase();
+  }
+}
+
+function findMatchingLocalImageIndex(
+  rawArtifact: string,
+  localImages: LocalSyncedImageRewriteEntry[],
+  matchedIndices: Set<number>,
+): number {
+  const norm = normalizeSlashLower(rawArtifact);
+  if (!norm) return -1;
+  const normDecoded = safeDecodeUriLower(norm);
+  const normNoLeading = norm.replace(/^(?:\.\/)+/, '').replace(/^\/+/, '');
+
+  const searchOrder = [
+    ...localImages.map((entry, idx) => ({ entry, idx })).filter(({ idx }) => !matchedIndices.has(idx)),
+    ...localImages.map((entry, idx) => ({ entry, idx })).filter(({ idx }) => matchedIndices.has(idx)),
+  ];
+
+  // Pass 1: exact match against targetPath, originalPath, URL, or filename.
+  for (const { entry, idx } of searchOrder) {
+    const targetNorm = normalizeSlashLower(entry.targetPath);
+    const origNorm = entry.originalPath ? normalizeSlashLower(entry.originalPath) : '';
+    const srcUrlNorm = normalizeSlashLower(entry.sourceUrl);
+    const tgtUrlNorm = normalizeSlashLower(entry.targetUrl);
+    const srcFileLower = entry.sourceFilename.toLowerCase();
+    const tgtFileLower = entry.targetFilename.toLowerCase();
+    if (
+      norm === targetNorm
+      || (origNorm && norm === origNorm)
+      || norm === srcUrlNorm
+      || normDecoded === safeDecodeUriLower(srcUrlNorm)
+      || norm === tgtUrlNorm
+      || normDecoded === safeDecodeUriLower(tgtUrlNorm)
+      || (srcFileLower && norm === srcFileLower)
+      || norm === tgtFileLower
+    ) {
+      return idx;
+    }
+  }
+
+  // Pass 2: path suffix match (relative path against sender's originalPath, or path ending with archived filename).
+  for (const { entry, idx } of searchOrder) {
+    const origNorm = entry.originalPath ? normalizeSlashLower(entry.originalPath) : '';
+    const srcFileLower = entry.sourceFilename.toLowerCase();
+    const tgtFileLower = entry.targetFilename.toLowerCase();
+    if (
+      (origNorm && normNoLeading && origNorm.endsWith(`/${normNoLeading}`))
+      || (srcFileLower && (norm.endsWith(`/${srcFileLower}`) || normDecoded.endsWith(`/${srcFileLower}`)))
+      || norm.endsWith(`/${tgtFileLower}`)
+      || normDecoded.endsWith(`/${tgtFileLower}`)
+    ) {
+      return idx;
+    }
+  }
+
+  // Pass 3: basename fallback for supported image paths only (prefer strictly unmatched entries).
+  if (isSupportedGroupImagePath(rawArtifact)) {
+    const rawBase = extractDisplayName(rawArtifact).toLowerCase();
+    if (rawBase) {
+      for (const { entry, idx } of searchOrder) {
+        if (matchedIndices.has(idx)) continue;
+        if (
+          entry.name.toLowerCase() === rawBase
+          || entry.sourceFilename.toLowerCase() === rawBase
+          || entry.targetFilename.toLowerCase() === rawBase
+        ) {
+          return idx;
+        }
+      }
+    }
+  }
+
+  return -1;
+}
+
+function rewriteSyncedImageArtifacts(
+  incomingArtifacts: string[],
+  localImages: LocalSyncedImageRewriteEntry[],
+): string[] {
+  if (localImages.length === 0) return incomingArtifacts;
+
+  const rewritten: string[] = [];
+  const seenKeys = new Set<string>();
+  const matchedIndices = new Set<number>();
+
+  const pushUnique = (value: string) => {
+    const key = normalizeSlashLower(value);
+    if (!key || seenKeys.has(key)) return;
+    seenKeys.add(key);
+    rewritten.push(value);
+  };
+
+  for (const rawArtifact of incomingArtifacts) {
+    const matchedIdx = findMatchingLocalImageIndex(rawArtifact, localImages, matchedIndices);
+    if (matchedIdx >= 0) {
+      matchedIndices.add(matchedIdx);
+      pushUnique(localImages[matchedIdx].targetPath);
+    } else {
+      pushUnique(rawArtifact);
+    }
+  }
+
+  // Ensure every locally persisted image attachment is reachable via `artifacts` even if sender omitted it.
+  for (const entry of localImages) {
+    pushUnique(entry.targetPath);
+  }
+
+  return rewritten;
+}
+
+/**
+ * Persists synced image blobs received over `/ws/group-sync` (both upstream Node -> Hub
+ * and downstream Hub -> Node) into the receiver's local `~/.friday/assets/` (or `~/.cloudcli/assets/`)
+ * synchronously & idempotently, normalizes attachment metadata (`filename`, `url`, `nodeId`),
+ * and rewrites `artifacts` image paths to the receiver's local absolute paths while preserving
+ * non-image file artifacts untouched.
+ */
+export function ingestSyncedAttachmentsToLocalAssets(
+  options: IngestSyncedAttachmentsOptions,
+): IngestSyncedAttachmentsResult {
   const { attachments, attachmentBlobs, sourceNodeId } = options;
-  if (!Array.isArray(attachments) || attachments.length === 0) return [];
+  const incomingArtifacts = Array.isArray(options.artifacts)
+    ? options.artifacts.map((item) => item.trim()).filter(Boolean)
+    : [];
+  if (!Array.isArray(attachments) || attachments.length === 0) {
+    return { attachments: [], artifacts: incomingArtifacts };
+  }
 
   const resolvedAssetsDir = path.resolve(options.assetsDir ?? getDefaultGroupAssetsDir());
   const blobByFilename = new Map<string, GroupAttachmentSyncBlob>();
@@ -490,6 +637,8 @@ export function ingestSyncedAttachmentsToHubAssets(options: {
   }
 
   const result: GroupMessageAttachment[] = [];
+  const localImages: LocalSyncedImageRewriteEntry[] = [];
+
   for (const att of attachments) {
     if (att.kind === 'file') {
       result.push({
@@ -499,43 +648,110 @@ export function ingestSyncedAttachmentsToHubAssets(options: {
       continue;
     }
 
-    const blob = blobByFilename.get(att.filename);
+    const rawFilename = att.filename.trim();
+    const hasPathSeparatorOrTraversal =
+      rawFilename.includes('/') || rawFilename.includes('\\') || rawFilename.includes('..');
+    const safeOriginal = !hasPathSeparatorOrTraversal && rawFilename
+      ? path.basename(rawFilename).replace(/[^a-zA-Z0-9._-]/g, '_')
+      : '';
+    const safeExt = path.extname(safeOriginal).toLowerCase();
+    const isSafeOriginal = Boolean(
+      safeOriginal
+      && !safeOriginal.includes('..')
+      && SUPPORTED_IMAGE_EXTENSIONS.has(safeExt),
+    );
+    const normalizedNodeId = att.nodeId && att.nodeId !== LOCAL_NODE_ID ? att.nodeId : sourceNodeId;
+
+    const blob = blobByFilename.get(rawFilename) ?? blobByFilename.get(att.filename);
     if (blob) {
       try {
         const bytes = Buffer.from(blob.dataBase64, 'base64');
         if (bytes.length > 0 && bytes.length <= MAX_GROUP_IMAGE_ATTACHMENT_BYTES) {
-          const safeOriginal = path.basename(att.filename).replace(/[^a-zA-Z0-9._-]/g, '_');
-          const safeExt = path.extname(safeOriginal).toLowerCase();
-          const targetFilename =
-            safeOriginal
-            && !safeOriginal.includes('..')
-            && SUPPORTED_IMAGE_EXTENSIONS.has(safeExt)
-              ? safeOriginal
-              : buildArchivedAssetFilename(att.name || 'image.png');
-          const targetPath = path.join(resolvedAssetsDir, targetFilename);
-          if (!fsSync.existsSync(targetPath)) {
-            writeBufferAtomicallySync(targetPath, bytes);
+          const targetFilename = isSafeOriginal
+            ? safeOriginal
+            : buildArchivedAssetFilename(att.name || 'image.png');
+          const targetPath = path.resolve(resolvedAssetsDir, targetFilename);
+          if (isPathInsideRoot(targetPath, resolvedAssetsDir)) {
+            if (!fsSync.existsSync(targetPath)) {
+              writeBufferAtomicallySync(targetPath, bytes);
+            }
+            const targetUrl = `/api/assets/images/${encodeURIComponent(targetFilename)}`;
+            result.push({
+              kind: 'image',
+              filename: targetFilename,
+              url: targetUrl,
+              name: att.name || targetFilename,
+              nodeId: normalizedNodeId,
+              ...(att.originalPath ? { originalPath: att.originalPath } : {}),
+            });
+            localImages.push({
+              targetPath,
+              sourceFilename: rawFilename,
+              targetFilename,
+              sourceUrl: att.url,
+              targetUrl,
+              name: att.name || targetFilename,
+              originalPath: att.originalPath,
+            });
+            continue;
           }
-          result.push({
-            kind: 'image',
-            filename: targetFilename,
-            url: `/api/assets/images/${encodeURIComponent(targetFilename)}`,
-            name: att.name || targetFilename,
-            nodeId: att.nodeId && att.nodeId !== LOCAL_NODE_ID ? att.nodeId : sourceNodeId,
-            ...(att.originalPath ? { originalPath: att.originalPath } : {}),
-          });
-          continue;
         }
       } catch {
         // Fall through to preserve attachment metadata if blob decode fails.
       }
     }
 
+    // Idempotent reuse: if target image is already present locally in assetsDir even without a blob, still rewrite artifacts locally.
+    if (isSafeOriginal) {
+      const existingPath = path.resolve(resolvedAssetsDir, safeOriginal);
+      try {
+        if (isPathInsideRoot(existingPath, resolvedAssetsDir) && fsSync.statSync(existingPath).isFile()) {
+          const targetUrl = `/api/assets/images/${encodeURIComponent(safeOriginal)}`;
+          result.push({
+            kind: 'image',
+            filename: safeOriginal,
+            url: targetUrl,
+            name: att.name || safeOriginal,
+            nodeId: normalizedNodeId,
+            ...(att.originalPath ? { originalPath: att.originalPath } : {}),
+          });
+          localImages.push({
+            targetPath: existingPath,
+            sourceFilename: rawFilename,
+            targetFilename: safeOriginal,
+            sourceUrl: att.url,
+            targetUrl,
+            name: att.name || safeOriginal,
+            originalPath: att.originalPath,
+          });
+          continue;
+        }
+      } catch {
+        // File does not exist locally yet; fall through to preserve original metadata.
+      }
+    }
+
     result.push({
       ...att,
-      nodeId: att.nodeId && att.nodeId !== LOCAL_NODE_ID ? att.nodeId : sourceNodeId,
+      nodeId: normalizedNodeId,
     });
   }
 
-  return result;
+  return {
+    attachments: result,
+    artifacts: rewriteSyncedImageArtifacts(incomingArtifacts, localImages),
+  };
+}
+
+/**
+ * Backward-compatible alias that persists synced image blobs received over `/ws/group-sync`
+ * into the local assets directory and returns the normalized attachment metadata list.
+ */
+export function ingestSyncedAttachmentsToHubAssets(options: {
+  attachments: GroupMessageAttachment[] | undefined;
+  attachmentBlobs: GroupAttachmentSyncBlob[] | undefined;
+  sourceNodeId: string;
+  assetsDir?: string;
+}): GroupMessageAttachment[] {
+  return ingestSyncedAttachmentsToLocalAssets(options).attachments;
 }

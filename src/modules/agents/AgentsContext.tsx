@@ -19,6 +19,7 @@ import {
   type TaskCloseMode,
   type UpdateAgentInput,
 } from '@/modules/agents/types';
+import { normalizeRemoteAgentRecord } from '@/modules/agents/utils/agentTemplatesApi';
 
 type AgentsListResponse = {
   agents?: AgentRecord[];
@@ -335,7 +336,10 @@ export function AgentsProvider({ children }: { children: ReactNode }) {
         targetNode === LOCAL_NODE_ID ? undefined : targetNode,
       );
       const payload = await readApiJson<AgentSingleResponse & Partial<AgentRecord>>(response);
-      const created = (payload.agent ?? payload) as AgentRecord;
+      const created = normalizeRemoteAgentRecord(
+        (payload.agent ?? payload) as AgentRecord,
+        targetNode,
+      );
       if (mountedRef.current && created?.id) {
         setRawAgents((prev) => {
           const exists = prev.some(
@@ -344,7 +348,7 @@ export function AgentsProvider({ children }: { children: ReactNode }) {
           if (exists) {
             return prev.map((item) =>
               item.id === created.id && normalizeNodeId(item.nodeId) === normalizeNodeId(created.nodeId)
-                ? created
+                ? { ...item, ...created, nodeId: targetNode, nodeName: created.nodeName || item.nodeName }
                 : item,
             );
           }
@@ -377,12 +381,15 @@ export function AgentsProvider({ children }: { children: ReactNode }) {
         targetNode === LOCAL_NODE_ID ? undefined : targetNode,
       );
       const payload = await readApiJson<AgentSingleResponse & Partial<AgentRecord>>(response);
-      const updated = (payload.agent ?? payload) as AgentRecord;
+      const updated = normalizeRemoteAgentRecord(
+        (payload.agent ?? payload) as AgentRecord,
+        targetNode,
+      );
       if (mountedRef.current && updated?.id) {
         setRawAgents((prev) =>
           prev.map((item) =>
             item.id === updated.id && normalizeNodeId(item.nodeId) === normalizeNodeId(updated.nodeId)
-              ? { ...item, ...updated }
+              ? { ...item, ...updated, nodeId: targetNode, nodeName: updated.nodeName || item.nodeName }
               : item,
           ),
         );
@@ -404,12 +411,15 @@ export function AgentsProvider({ children }: { children: ReactNode }) {
         body: JSON.stringify({ everstone }),
       });
       const payload = await readApiJson<AgentSingleResponse & Partial<AgentRecord>>(response);
-      const updated = (payload.agent ?? payload) as AgentRecord;
+      const updated = normalizeRemoteAgentRecord(
+        (payload.agent ?? payload) as AgentRecord,
+        targetNode,
+      );
       if (mountedRef.current && updated?.id) {
         setRawAgents((prev) =>
           prev.map((item) =>
             item.id === updated.id && normalizeNodeId(item.nodeId) === normalizeNodeId(updated.nodeId)
-              ? { ...item, ...updated }
+              ? { ...item, ...updated, nodeId: targetNode, nodeName: updated.nodeName || item.nodeName }
               : item,
           ),
         );
@@ -436,13 +446,24 @@ export function AgentsProvider({ children }: { children: ReactNode }) {
           typeof targetPokemonId === 'number' ? { targetPokemonId } : {},
         ),
       });
-      const result = await readApiJson<EvolveAgentResult>(response);
+      const rawResult = await readApiJson<EvolveAgentResult>(response);
+      const normalizedAgent = rawResult?.agent
+        ? normalizeRemoteAgentRecord(rawResult.agent, targetNode)
+        : rawResult?.agent;
+      const result: EvolveAgentResult = normalizedAgent
+        ? { ...rawResult, agent: normalizedAgent }
+        : rawResult;
       if (mountedRef.current && result?.agent?.id) {
         setRawAgents((prev) =>
           prev.map((item) =>
             item.id === result.agent.id
             && normalizeNodeId(item.nodeId) === normalizeNodeId(result.agent.nodeId)
-              ? { ...item, ...result.agent }
+              ? {
+                  ...item,
+                  ...result.agent,
+                  nodeId: targetNode,
+                  nodeName: result.agent.nodeName || item.nodeName,
+                }
               : item,
           ),
         );

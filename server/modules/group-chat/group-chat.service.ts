@@ -16,7 +16,7 @@ import {
 } from '@/modules/database/index.js';
 import {
   getDefaultGroupAssetsDir,
-  ingestSyncedAttachmentsToHubAssets,
+  ingestSyncedAttachmentsToLocalAssets,
   resolveGroupMessageAttachments,
   type GroupAttachmentSyncBlob,
 } from '@/modules/group-chat/group-chat.attachments.js';
@@ -2800,17 +2800,16 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
       }
     }
 
-    const normalizedAttachments: GroupMessageAttachment[] = isUpstream
-      ? ingestSyncedAttachmentsToHubAssets({
-          attachments: incoming.attachments,
-          attachmentBlobs: input.attachmentBlobs,
-          sourceNodeId: resolvedNodeId,
-          assetsDir,
-        })
-      : (incoming.attachments ?? []).map((att) => ({
-          ...att,
-          ...(att.nodeId === LOCAL_NODE_ID ? { nodeId: 'hub' } : {}),
-        }));
+    const {
+      attachments: normalizedAttachments,
+      artifacts: rewrittenArtifacts,
+    } = ingestSyncedAttachmentsToLocalAssets({
+      attachments: incoming.attachments,
+      artifacts: incoming.artifacts,
+      attachmentBlobs: input.attachmentBlobs,
+      sourceNodeId: resolvedNodeId,
+      assetsDir,
+    });
 
     const inserted = repository.insertMessage({
       msgUid: incoming.msgUid,
@@ -2827,7 +2826,7 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
       background: incoming.background,
       conclusion: incoming.conclusion,
       content: incoming.content,
-      artifacts: incoming.artifacts,
+      artifacts: rewrittenArtifacts,
       attachments: normalizedAttachments,
       mentions: incoming.mentions,
       needsUserAttention: incoming.needsUserAttention,

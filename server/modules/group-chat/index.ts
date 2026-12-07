@@ -3,11 +3,14 @@ import type { WebSocket } from 'ws';
 import {
   getDefaultGroupAssetsDir,
   ingestSyncedAttachmentsToHubAssets,
+  ingestSyncedAttachmentsToLocalAssets,
   isSupportedGroupImagePath,
   MAX_GROUP_IMAGE_ATTACHMENT_BYTES,
   readAttachmentBlobsForSync,
   resolveGroupMessageAttachments,
   type GroupAttachmentSyncBlob,
+  type IngestSyncedAttachmentsOptions,
+  type IngestSyncedAttachmentsResult,
   type ResolveGroupAttachmentsOptions,
 } from '@/modules/group-chat/group-chat.attachments.js';
 import {
@@ -143,6 +146,7 @@ export {
   GROUP_SYNC_CAPABILITY_CHANNEL_SYNC,
   GROUP_SYNC_CAPABILITY_MEMBERS_RPC,
   ingestSyncedAttachmentsToHubAssets,
+  ingestSyncedAttachmentsToLocalAssets,
   isCoordinatorAgentId,
   isProjectGroupChannelId,
   isSupportedGroupImagePath,
@@ -197,6 +201,8 @@ export type {
   GroupWebSocketLike,
   IngestRemoteGroupChannelInput,
   IngestRemoteGroupMessageInput,
+  IngestSyncedAttachmentsOptions,
+  IngestSyncedAttachmentsResult,
   ListGroupMembersOptions,
   LocalGroupMembersSnapshot,
   McpClientRegistrationOutcome,
