@@ -29,6 +29,8 @@ import {
   isCoordinatorAgentId,
   isSameParticipantNode,
   MAIN_GROUP_CHANNEL_ID,
+  MAX_WAKEUP_BATCH_BODY_CHARS,
+  MAX_WAKEUP_MESSAGE_BODY_CHARS,
   messageMentionsOwner,
   OWNER_READER_ID,
   parseParticipantKey,
@@ -4865,6 +4867,521 @@ describe('stripMarkdownCodeForMentions & anti-false-wakeup in code blocks / inli
     } finally {
       db.close();
       fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('group-chat coordinator: delivery confirmation & two-stage rate-limited compensation', () => {
+  const waitMs = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+  function setupDeliveryTestEnv(options?: {
+    provider?: 'agy' | 'claude' | 'codex';
+    initialSnapshot?: Partial<ManagedPtyStatusSnapshot>;
+    dispatchResult?: Partial<import('@/modules/websocket/index.js').DispatchManagedPtyResult>;
+    deliveryConfirmDelayMs?: number;
+    deliveryRetryDelayMs?: number;
+    deliveryInjectionPollMs?: number;
+    onNudge?: (ptyKey: string) => import('@/modules/websocket/index.js').NudgeManagedPtyEnterResult;
+  }) {
+    const { db, repository } = createMemoryRepository();
+    const service = createGroupChatService({ repository, getNodeName: () => 'WinNode' });
+    const provider = options?.provider ?? 'agy';
+    const sessionId = `sess-confirm-${provider}-1`;
+    const ptyKey = `pty-${provider}-1`;
+    const taskId = 'task-qa';
+    const { channel } = service.ensureProjectGroupChannel({
+      projectId: 'proj-confirm',
+      projectNodeId: 'local',
+      projectTitle: '验收项目群',
+      members: [
+        {
+          agentId: 'win-qa-2',
+          agentNodeId: 'local',
+          taskId,
+          sessionId,
+          name: 'Win 验收 2 号',
+          memberRole: 'qa',
+        },
+      ],
+    });
+    const channelId = channel.id;
+
+    let liveSnapshot: ManagedPtyStatusSnapshot = makeSnapshot({
+      taskId,
+      provider,
+      sessionId,
+      ptyKey,
+      alive: true,
+      busy: false,
+      state: 'idle',
+      pendingInjection: false,
+      ...options?.initialSnapshot,
+    });
+
+    const dispatches: DispatchManagedPtyInput[] = [];
+    const nudges: string[] = [];
+
+    const coordinator = createGroupChatCoordinator({
+      workbenchRoot: os.tmpdir(),
+      groupChatService: service,
+      tasksService: {
+        readTask: async (id) =>
+          id === taskId ? makeTask(taskId, 'Win 验收 2 号', [{ provider, id: sessionId, label: 'qa' }]) : null,
+        bindSession: async () => makeTask(taskId, 'Win 验收 2 号'),
+      },
+      listTaskPtySnapshots: () => [liveSnapshot],
+      listAllPtySnapshots: () => [liveSnapshot],
+      getPtySnapshot: () => liveSnapshot,
+      dispatchPty: (input) => {
+        dispatches.push(input);
+        return {
+          status: 'reused',
+          ptyKey,
+          sessionId,
+          provider,
+          cwd: input.cwd,
+          dispatchedAt: Date.now(),
+          pendingInjection: false,
+          ...options?.dispatchResult,
+        };
+      },
+      nudgePtyEnter: (key) => {
+        nudges.push(key);
+        return options?.onNudge ? options.onNudge(key) : { nudged: true };
+      },
+      subscribePtyLifecycle: () => () => undefined,
+      pollIntervalMs: 0,
+      wakeupDebounceMs: 0,
+      deliveryConfirmDelayMs: options?.deliveryConfirmDelayMs ?? 35,
+      deliveryRetryDelayMs: options?.deliveryRetryDelayMs ?? 35,
+      deliveryInjectionPollMs: options?.deliveryInjectionPollMs ?? 15,
+    });
+
+    const postTriggerMessage = (text = '@Win 验收 2 号 请开始验收') =>
+      service.sendMessage({
+        channelId,
+        senderType: 'member',
+        senderName: 'Win 工程 1 号',
+        taskId: 'task-eng',
+        sessionId: 'sess-eng-1',
+        content: text,
+        mentions: ['Win 验收 2 号'],
+      });
+
+    return {
+      db,
+      repository,
+      service,
+      coordinator,
+      channelId,
+      taskId,
+      sessionId,
+      ptyKey,
+      dispatches,
+      nudges,
+      postTriggerMessage,
+      setSnapshot: (patch: Partial<ManagedPtyStatusSnapshot>) => {
+        liveSnapshot = { ...liveSnapshot, ...patch };
+      },
+    };
+  }
+
+  it('confirms delivery with zero compensation on fast busy, turn_idle, provider activity timestamp, or channel reply', async () => {
+    // 1a. Fast transition to busy/running
+    {
+      const env = setupDeliveryTestEnv();
+      try {
+        await env.postTriggerMessage();
+        const res = await env.coordinator.flushTaskWakeup(env.taskId, env.channelId, env.sessionId);
+        assert.equal(res.status, 'dispatched');
+        env.setSnapshot({ busy: true, state: 'running' });
+        await waitMs(110);
+        assert.equal(env.nudges.length, 0);
+        assert.equal(env.dispatches.length, 1);
+      } finally {
+        env.coordinator.stop();
+        env.db.close();
+      }
+    }
+
+    // 1b. Fast completion via turn_idle lifecycle event
+    {
+      const env = setupDeliveryTestEnv({ provider: 'codex' });
+      try {
+        await env.postTriggerMessage();
+        const res = await env.coordinator.flushTaskWakeup(env.taskId, env.channelId, env.sessionId);
+        assert.equal(res.status, 'dispatched');
+        await env.coordinator.handleLifecycleEvent({
+          type: 'turn_idle',
+          ptyKey: env.ptyKey,
+          taskId: env.taskId,
+          provider: 'codex',
+          sessionId: env.sessionId,
+          cwd: os.tmpdir(),
+          recentOutput: 'Done',
+          lastDispatchedAt: Date.now(),
+        });
+        await waitMs(110);
+        assert.equal(env.nudges.length, 0);
+        assert.equal(env.dispatches.length, 1);
+      } finally {
+        env.coordinator.stop();
+        env.db.close();
+      }
+    }
+
+    // 1c. Fast completion via AGY lastModifiedAt advancement while already back to idle
+    {
+      const oldTimestamp = new Date(Date.now() - 60_000).toISOString();
+      const env = setupDeliveryTestEnv({
+        provider: 'agy',
+        initialSnapshot: {
+          agySummary: {
+            conversationId: 'sess-confirm-agy-1',
+            status: 'idle',
+            lastModifiedAt: oldTimestamp,
+            title: null,
+            preview: null,
+            lastTranscriptEntry: null,
+          } as never,
+        },
+      });
+      try {
+        await env.postTriggerMessage();
+        const res = await env.coordinator.flushTaskWakeup(env.taskId, env.channelId, env.sessionId);
+        assert.equal(res.status, 'dispatched');
+        env.setSnapshot({
+          busy: false,
+          state: 'idle',
+          agySummary: {
+            conversationId: env.sessionId,
+            status: 'idle',
+            lastModifiedAt: new Date(Date.now() + 100).toISOString(),
+            title: null,
+            preview: null,
+            lastTranscriptEntry: null,
+          } as never,
+        });
+        await waitMs(110);
+        assert.equal(env.nudges.length, 0);
+        assert.equal(env.dispatches.length, 1);
+      } finally {
+        env.coordinator.stop();
+        env.db.close();
+      }
+    }
+
+    // 1d. Fast completion via Claude statusUpdatedAt advancement
+    {
+      const env = setupDeliveryTestEnv({
+        provider: 'claude',
+        initialSnapshot: { claudeStatusUpdatedAt: Date.now() - 60_000 },
+      });
+      try {
+        await env.postTriggerMessage();
+        const res = await env.coordinator.flushTaskWakeup(env.taskId, env.channelId, env.sessionId);
+        assert.equal(res.status, 'dispatched');
+        env.setSnapshot({ busy: false, state: 'idle', claudeStatusUpdatedAt: Date.now() + 50 });
+        await waitMs(110);
+        assert.equal(env.nudges.length, 0);
+        assert.equal(env.dispatches.length, 1);
+      } finally {
+        env.coordinator.stop();
+        env.db.close();
+      }
+    }
+
+    // 1e. Target session sends a reply message in the channel (auto-woken via start() + confirmed via onMessageCreated)
+    {
+      const env = setupDeliveryTestEnv();
+      try {
+        env.coordinator.start();
+        await env.postTriggerMessage();
+        await waitMs(20);
+        assert.equal(env.dispatches.length, 1);
+        await env.service.sendMessage({
+          channelId: env.channelId,
+          senderType: 'member',
+          senderName: 'Win 验收 2 号',
+          taskId: env.taskId,
+          sessionId: env.sessionId,
+          content: '收到，立刻开始验收！',
+        });
+        await waitMs(110);
+        assert.equal(env.nudges.length, 0);
+        assert.equal(env.dispatches.length, 1);
+      } finally {
+        env.coordinator.stop();
+        env.db.close();
+      }
+    }
+  });
+
+  it('recovers via stage 1 Enter nudge without triggering stage 2 re-dispatch', async () => {
+    const env = setupDeliveryTestEnv({
+      onNudge: () => {
+        // Simulate swallowed Enter: nudging \r submits the buffered paste and moves PTY to running.
+        env.setSnapshot({ busy: true, state: 'running' });
+        return { nudged: true };
+      },
+    });
+    try {
+      await env.postTriggerMessage();
+      const res = await env.coordinator.flushTaskWakeup(env.taskId, env.channelId, env.sessionId);
+      assert.equal(res.status, 'dispatched');
+
+      await waitMs(130);
+      assert.deepEqual(env.nudges, [env.ptyKey]);
+      assert.equal(env.dispatches.length, 1, 'stage 2 must NOT re-dispatch after stage 1 nudge recovers');
+    } finally {
+      env.coordinator.stop();
+      env.db.close();
+    }
+  });
+
+  it('executes stage 2 single full re-dispatch after unconfirmed stage 1 nudge and strictly stops (no infinite loop)', async () => {
+    const env = setupDeliveryTestEnv({
+      deliveryConfirmDelayMs: 30,
+      deliveryRetryDelayMs: 30,
+    });
+    try {
+      await env.postTriggerMessage();
+      const res = await env.coordinator.flushTaskWakeup(env.taskId, env.channelId, env.sessionId);
+      assert.equal(res.status, 'dispatched');
+
+      // Wait well past stage 1 + stage 2 + several extra intervals to prove zero looping.
+      await waitMs(220);
+      assert.deepEqual(env.nudges, [env.ptyKey]);
+      assert.equal(env.dispatches.length, 2, 'must re-dispatch strictly once after unconfirmed nudge');
+      assert.equal(env.dispatches[1].prompt, env.dispatches[0].prompt);
+      assert.equal(env.dispatches[1].prompt.includes('\x03'), false, 'retry must never inject Ctrl+C');
+    } finally {
+      env.coordinator.stop();
+      env.db.close();
+    }
+  });
+
+  it('waits for created PTY pendingInjection === false before starting stage 1 confirmation countdown', async () => {
+    const env = setupDeliveryTestEnv({
+      initialSnapshot: { pendingInjection: true, busy: true, state: 'running' },
+      dispatchResult: { status: 'created', pendingInjection: true },
+      deliveryConfirmDelayMs: 45,
+      deliveryRetryDelayMs: 45,
+      deliveryInjectionPollMs: 15,
+    });
+    try {
+      // Override listTaskPtySnapshots to return [] before dispatch so flushTaskWakeup proceeds to dispatchPty.
+      env.setSnapshot({ alive: false, busy: false, state: 'exited', pendingInjection: false });
+      await env.postTriggerMessage();
+      const res = await env.coordinator.flushTaskWakeup(env.taskId, env.channelId, env.sessionId);
+      assert.equal(res.status, 'dispatched');
+      assert.equal(res.dispatchStatus, 'created');
+
+      // Newly created PTY is alive and still waiting for TUI ready (`pendingInjection: true`).
+      env.setSnapshot({ alive: true, busy: true, state: 'running', pendingInjection: true });
+      await waitMs(90);
+      assert.equal(env.nudges.length, 0, 'must not nudge while pendingInjection is still true');
+
+      // Injection completes (`pendingInjection: false`) and PTY stays idle -> stage 1 fires after deliveryConfirmDelayMs.
+      env.setSnapshot({
+        alive: true,
+        busy: false,
+        state: 'idle',
+        pendingInjection: false,
+        lastInjectionCompletedAt: new Date().toISOString(),
+      });
+      await waitMs(25);
+      assert.equal(env.nudges.length, 0, 'stage 1 countdown must start only after pendingInjection clears');
+      await waitMs(50);
+      assert.deepEqual(env.nudges, [env.ptyKey]);
+    } finally {
+      env.coordinator.stop();
+      env.db.close();
+    }
+  });
+
+  it('aborts compensation when userTypingActive, externalLockDetected, PTY exit, or coordinator.stop() occurs', async () => {
+    // 5a. userTypingActive cancels compensation
+    {
+      const env = setupDeliveryTestEnv();
+      try {
+        await env.postTriggerMessage();
+        await env.coordinator.flushTaskWakeup(env.taskId, env.channelId, env.sessionId);
+        env.setSnapshot({ userTypingActive: true });
+        await waitMs(120);
+        assert.equal(env.nudges.length, 0);
+        assert.equal(env.dispatches.length, 1);
+      } finally {
+        env.coordinator.stop();
+        env.db.close();
+      }
+    }
+
+    // 5b. externalLockDetected cancels compensation
+    {
+      const env = setupDeliveryTestEnv();
+      try {
+        await env.postTriggerMessage();
+        await env.coordinator.flushTaskWakeup(env.taskId, env.channelId, env.sessionId);
+        env.setSnapshot({ externalLockDetected: true, state: 'external_locked' });
+        await waitMs(120);
+        assert.equal(env.nudges.length, 0);
+        assert.equal(env.dispatches.length, 1);
+      } finally {
+        env.coordinator.stop();
+        env.db.close();
+      }
+    }
+
+    // 5c. PTY exit lifecycle event cancels compensation
+    {
+      const env = setupDeliveryTestEnv();
+      try {
+        await env.postTriggerMessage();
+        await env.coordinator.flushTaskWakeup(env.taskId, env.channelId, env.sessionId);
+        await env.coordinator.handleLifecycleEvent({
+          type: 'exit',
+          ptyKey: env.ptyKey,
+          taskId: env.taskId,
+          provider: 'agy',
+          sessionId: env.sessionId,
+          cwd: os.tmpdir(),
+          exitCode: 0,
+          recentOutput: '',
+          lastDispatchedAt: Date.now(),
+        });
+        await waitMs(120);
+        assert.equal(env.nudges.length, 0);
+        assert.equal(env.dispatches.length, 1);
+      } finally {
+        env.coordinator.stop();
+        env.db.close();
+      }
+    }
+
+    // 5d. coordinator.stop() immediately clears pending confirmation timers
+    {
+      const env = setupDeliveryTestEnv({
+        deliveryConfirmDelayMs: 30,
+        deliveryRetryDelayMs: 30,
+      });
+      try {
+        await env.postTriggerMessage();
+        await env.coordinator.flushTaskWakeup(env.taskId, env.channelId, env.sessionId);
+        env.coordinator.stop();
+        await waitMs(120);
+        assert.equal(env.nudges.length, 0);
+        assert.equal(env.dispatches.length, 1);
+      } finally {
+        env.db.close();
+      }
+    }
+  });
+
+  it('retains ~1000-char wakeup messages intact, truncates >3000-char messages with hint + attachments, and enforces 8000-char batch budget prioritizing newest', () => {
+    assert.equal(MAX_WAKEUP_MESSAGE_BODY_CHARS, 3_000);
+    assert.equal(MAX_WAKEUP_BATCH_BODY_CHARS, 8_000);
+
+    const makeWakeMessage = (id: number, content: string, artifacts: string[] = []): GroupMessageRecord => ({
+      id,
+      msgUid: `wake-len-${id}`,
+      channelId: 'project:local:proj-len',
+      senderType: 'owner',
+      senderName: '星期五 · high',
+      nodeId: 'local',
+      nodeName: 'MacBook',
+      taskId: '_friday',
+      taskTitle: '星期五',
+      sessionId: 'sess-friday',
+      provider: 'agy',
+      kind: 'chat',
+      background: null,
+      conclusion: null,
+      content,
+      artifacts,
+      attachments: [],
+      mentions: [],
+      needsUserAttention: false,
+      createdAt: new Date().toISOString(),
+    });
+
+    // 1. ~1000-char message must NOT be truncated and must NOT carry a truncation notice.
+    const mediumContent = `START_MEDIUM_${'需求条目说明内容'.repeat(120)}_END_MEDIUM`;
+    assert.ok(mediumContent.length > 950 && mediumContent.length < 1500);
+    const mediumPrompt = buildProjectGroupWakeupPrompt({
+      channelId: 'project:local:proj-len',
+      channelTitle: '长度测试项目群',
+      targetTaskId: 'task-dev',
+      targetSessionId: 'sess-dev',
+      messages: [makeWakeMessage(101, mediumContent)],
+    });
+    assert.ok(mediumPrompt.includes('START_MEDIUM_'));
+    assert.ok(mediumPrompt.includes('_END_MEDIUM'));
+    assert.equal(mediumPrompt.includes('read_group_messages'), false);
+
+    // 2. Single message > 3000 chars (with emoji at the exact 3000 boundary + attachment):
+    //    must truncate cleanly without splitting UTF-16 surrogate pair, append read_group_messages hint,
+    //    and preserve attachments after the hint.
+    const longContent = `${'A'.repeat(2999)}🚀${'尾部超长内容'.repeat(120)}_TAIL_MARKER`;
+    const attachmentPath = '/Users/wangjintao/.cloudcli/assets/spec-screenshot.png';
+    const longPrompt = buildDmWakeupPrompt({
+      channelId: 'dm:task:local:task-dev__owner:local',
+      targetTaskId: 'task-dev',
+      targetSessionId: 'sess-dev',
+      messages: [makeWakeMessage(102, longContent, [attachmentPath])],
+    });
+    const expectedHint = `…（原文共 ${longContent.length} 字，完整内容请调用 read_group_messages 查看）`;
+    assert.ok(longPrompt.includes(expectedHint), 'over-3000 message must include explicit truncation hint');
+    assert.equal(longPrompt.includes('_TAIL_MARKER'), false, 'tail beyond 3000 chars must be truncated');
+    // Verify no lone high surrogate immediately before `…`
+    const ellipsisIdx = longPrompt.indexOf('…（原文共 ');
+    assert.ok(ellipsisIdx > 0);
+    const charBeforeEllipsis = longPrompt.charCodeAt(ellipsisIdx - 1);
+    assert.equal(charBeforeEllipsis >= 0xd800 && charBeforeEllipsis <= 0xdbff, false, 'must not split UTF-16 surrogate pair');
+    const attachmentText = `| 附件：${attachmentPath}`;
+    const attachIdx = longPrompt.indexOf(attachmentText);
+    assert.ok(attachIdx > ellipsisIdx, 'attachments must be preserved intact after truncation hint');
+
+    // 3. Batch of multiple long messages (> 8000 chars total) across all 4 prompt builders:
+    //    newest messages are preserved intact while oldest messages are trimmed with read_group_messages hint.
+    const msgOldest = makeWakeMessage(201, `OLDEST_HEAD_${'旧工单背景'.repeat(550)}_OLDEST_TAIL`, ['/tmp/old.png']);
+    const msgMid = makeWakeMessage(202, `MID_HEAD_${'中间讨论'.repeat(550)}_MID_TAIL`);
+    const msgRecent = makeWakeMessage(203, `RECENT_HEAD_${'较新消息'.repeat(550)}_RECENT_TAIL`);
+    const msgNewest = makeWakeMessage(204, `NEWEST_HEAD_${'最新指令'.repeat(550)}_NEWEST_TAIL`, ['/tmp/new.png']);
+    const batch = [msgOldest, msgMid, msgRecent, msgNewest];
+
+    const allPrompts = [
+      buildOwnerWakeupPrompt(batch, { targetSessionId: 'sess-friday' }),
+      buildDmWakeupPrompt({
+        channelId: 'dm:task:local:task-dev__owner:local',
+        targetTaskId: 'task-dev',
+        targetSessionId: 'sess-dev',
+        messages: batch,
+      }),
+      buildProjectGroupWakeupPrompt({
+        channelId: 'project:local:proj-len',
+        channelTitle: '长度测试项目群',
+        targetTaskId: 'task-dev',
+        targetSessionId: 'sess-dev',
+        messages: batch,
+      }),
+      buildMainGroupUserMentionPrompt({
+        targetTaskId: 'task-dev',
+        targetSessionId: 'sess-dev',
+        messages: batch,
+      }),
+    ];
+
+    for (const prompt of allPrompts) {
+      // Newest and second-newest messages fit in the 8000-char budget and stay 100% intact.
+      assert.ok(prompt.includes('NEWEST_HEAD_') && prompt.includes('_NEWEST_TAIL'));
+      assert.ok(prompt.includes('RECENT_HEAD_') && prompt.includes('_RECENT_TAIL'));
+      // Oldest message is trimmed with readable prefix, explicit hint, and preserved attachment.
+      assert.ok(prompt.includes('OLDEST_HEAD_'));
+      assert.equal(prompt.includes('_OLDEST_TAIL'), false);
+      assert.ok(prompt.includes(`…（原文共 ${msgOldest.content.length} 字，完整内容请调用 read_group_messages 查看）`));
+      assert.ok(prompt.includes('| 附件：/tmp/old.png'));
+      assert.ok(prompt.includes('| 附件：/tmp/new.png'));
     }
   });
 });

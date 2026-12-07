@@ -60,6 +60,8 @@ type PtySessionEntry = {
   createdAt: number;
   lastOutputAt: number | null;
   lastDispatchedAt: number | null;
+  lastInjectionCompletedAt: number | null;
+  lastClaudeStatusUpdatedAt: number | null;
   lastUserInputAt: number | null;
   hasUnsubmittedUserInput: boolean;
   pendingInjection: boolean;
@@ -106,6 +108,9 @@ const CURSOR_SHOW_MARKER = '\x1b[?25h';
 const TUI_REDRAW_CONTROL_REGEX =
   /\x1b(?:\[(?:[0-3]?[JK]|[0-9;]*[Hf]|[0-9]*[AEFGd]|\?25[lh]|\?1049[hl]|[su])|[78])/;
 const DEFAULT_DISPATCH_SUBMIT_DELAY_MS = 80;
+const DEFAULT_WINDOWS_DISPATCH_SUBMIT_DELAY_MS = 200;
+const DEFAULT_WINDOWS_PASTE_CHUNK_CHARS = 256;
+const DEFAULT_WINDOWS_PASTE_CHUNK_DELAY_MS = 12;
 const DEFAULT_DISPATCH_READY_SETTLE_MS = 250;
 const PINNED_COORDINATOR_TASK_ID = '_friday';
 
@@ -219,6 +224,55 @@ const AGY_CONVERSATION_LOG_REGEX =
 export function formatBracketedPaste(prompt: string): string {
   const safe = prompt.replace(/\x1b\[201~/g, '').replace(/\r?\n/g, '\r');
   return `${BRACKETED_PASTE_START}${safe}${BRACKETED_PASTE_END}`;
+}
+
+function splitBracketedPasteChunks(prompt: string, chunkChars: number): string[] {
+  const formatted = formatBracketedPaste(prompt);
+  if (chunkChars <= 0) {
+    return [formatted];
+  }
+  const safe = formatted.slice(BRACKETED_PASTE_START.length, formatted.length - BRACKETED_PASTE_END.length);
+  if (safe.length <= chunkChars) {
+    return [formatted];
+  }
+  const chunks: string[] = [];
+  let offset = 0;
+  while (offset < safe.length) {
+    let end = Math.min(safe.length, offset + chunkChars);
+    if (end < safe.length) {
+      const lastCode = safe.charCodeAt(end - 1);
+      if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
+        end += 1;
+      }
+    }
+    chunks.push(safe.slice(offset, end));
+    offset = end;
+  }
+  if (chunks.length === 1) {
+    return [formatted];
+  }
+  chunks[0] = `${BRACKETED_PASTE_START}${chunks[0]}`;
+  chunks[chunks.length - 1] = `${chunks[chunks.length - 1]}${BRACKETED_PASTE_END}`;
+  return chunks;
+}
+
+function resolvePasteInjectionTiming(timing?: DispatchManagedPtyTiming): {
+  platform: NodeJS.Platform;
+  submitDelayMs: number;
+  pasteChunkChars: number;
+  pasteChunkDelayMs: number;
+} {
+  const platform = timing?.platform ?? process.platform;
+  const isWin32 = platform === 'win32';
+  const submitDelayMs = timing?.submitDelayMs
+    ?? (isWin32 ? DEFAULT_WINDOWS_DISPATCH_SUBMIT_DELAY_MS : DEFAULT_DISPATCH_SUBMIT_DELAY_MS);
+  const pasteChunkChars = timing?.pasteChunkChars !== undefined
+    ? Math.max(0, Math.floor(timing.pasteChunkChars))
+    : (isWin32 ? DEFAULT_WINDOWS_PASTE_CHUNK_CHARS : 0);
+  const pasteChunkDelayMs = timing?.pasteChunkDelayMs !== undefined
+    ? Math.max(0, Math.floor(timing.pasteChunkDelayMs))
+    : (isWin32 ? DEFAULT_WINDOWS_PASTE_CHUNK_DELAY_MS : 0);
+  return { platform, submitDelayMs, pasteChunkChars, pasteChunkDelayMs };
 }
 
 function clearPendingOutput(session: PtySessionEntry | undefined): void {
@@ -1383,6 +1437,9 @@ export type DispatchManagedPtyTiming = {
   idleSettleMs?: number;
   maxWaitMs?: number;
   busyGraceMs?: number;
+  platform?: NodeJS.Platform;
+  pasteChunkChars?: number;
+  pasteChunkDelayMs?: number;
 };
 
 export type DispatchManagedPtyInput = {
@@ -1406,6 +1463,13 @@ export type DispatchManagedPtyResult = {
   provider: DispatchProvider;
   cwd: string;
   externalLocked?: boolean;
+  dispatchedAt?: number;
+  pendingInjection?: boolean;
+};
+
+export type NudgeManagedPtyEnterResult = {
+  nudged: boolean;
+  reason?: 'not_found' | 'pending_injection' | 'external_locked' | 'user_typing' | 'write_failed';
 };
 
 export type ManagedPtyStatusSnapshot = {
@@ -1425,6 +1489,9 @@ export type ManagedPtyStatusSnapshot = {
   userTypingActive: boolean;
   externalLockDetected: boolean;
   agySummary: AgyConversationStatusSummary | null;
+  pendingInjection?: boolean;
+  lastInjectionCompletedAt?: string | null;
+  claudeStatusUpdatedAt?: number | null;
 };
 
 /**
@@ -1626,6 +1693,9 @@ function isManagedPtyBusy(
     const claudeStatus = (pid !== null || nativeId)
       ? normalizeClaudeSessionBusyResult(reader({ pid, sessionId: nativeId }))
       : null;
+    if (typeof claudeStatus?.statusUpdatedAt === 'number' && Number.isFinite(claudeStatus.statusUpdatedAt)) {
+      session.lastClaudeStatusUpdatedAt = claudeStatus.statusUpdatedAt;
+    }
     const wasBusy = session.busyStartedAt !== null;
 
     if (claudeStatus?.busy) {
@@ -1704,40 +1774,93 @@ function isManagedPtyBusy(
 function injectBracketedPastePrompt(
   session: PtySessionEntry,
   prompt: string,
-  submitDelayMs = DEFAULT_DISPATCH_SUBMIT_DELAY_MS,
+  timing?: DispatchManagedPtyTiming | number,
 ): () => void {
-  let cancelled = false;
-  let submitTimer: ReturnType<typeof setTimeout> | null = null;
-  const formatted = formatBracketedPaste(prompt);
+  const resolvedTiming = typeof timing === 'number'
+    ? resolvePasteInjectionTiming({ submitDelayMs: timing })
+    : resolvePasteInjectionTiming(timing);
+  const { submitDelayMs, pasteChunkChars, pasteChunkDelayMs } = resolvedTiming;
+  const chunks = splitBracketedPasteChunks(prompt, pasteChunkChars);
 
-  session.pty.write(formatted);
+  let cancelled = false;
+  let chunkTimer: ReturnType<typeof setTimeout> | null = null;
+  let submitTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const finishInjection = () => {
+    if (session.cancelPendingInjection === cancel) {
+      session.cancelPendingInjection = undefined;
+    }
+    session.pendingInjection = false;
+  };
+
+  const cancel = () => {
+    cancelled = true;
+    if (chunkTimer) {
+      clearTimeout(chunkTimer);
+      chunkTimer = null;
+    }
+    if (submitTimer) {
+      clearTimeout(submitTimer);
+      submitTimer = null;
+    }
+    finishInjection();
+  };
+
+  session.pendingInjection = true;
+  session.cancelPendingInjection = cancel;
 
   const sendEnter = () => {
     submitTimer = null;
-    if (cancelled || session.externalLockDetected) return;
+    if (cancelled || session.externalLockDetected) {
+      finishInjection();
+      return;
+    }
     session.pty.write('\r');
-    session.lastDispatchedAt = Date.now();
+    const completedAt = Date.now();
+    session.lastDispatchedAt = completedAt;
+    session.lastInjectionCompletedAt = completedAt;
     if (session.pendingClaudeSessionId) {
       const committedId = session.pendingClaudeSessionId;
       session.pendingClaudeSessionId = null;
       bindProviderSession(session, committedId);
     }
+    finishInjection();
   };
 
-  if (submitDelayMs <= 0) {
-    sendEnter();
-  } else {
-    submitTimer = setTimeout(sendEnter, submitDelayMs);
-    submitTimer.unref?.();
-  }
-
-  return () => {
-    cancelled = true;
-    if (submitTimer) {
-      clearTimeout(submitTimer);
-      submitTimer = null;
+  const scheduleEnter = () => {
+    if (cancelled || session.externalLockDetected) {
+      finishInjection();
+      return;
+    }
+    if (submitDelayMs <= 0) {
+      sendEnter();
+    } else {
+      submitTimer = setTimeout(sendEnter, submitDelayMs);
+      submitTimer.unref?.();
     }
   };
+
+  const writeChunkAt = (index: number) => {
+    chunkTimer = null;
+    if (cancelled || session.externalLockDetected) {
+      finishInjection();
+      return;
+    }
+    session.pty.write(chunks[index]);
+    if (index + 1 < chunks.length) {
+      if (pasteChunkDelayMs <= 0) {
+        writeChunkAt(index + 1);
+      } else {
+        chunkTimer = setTimeout(() => writeChunkAt(index + 1), pasteChunkDelayMs);
+        chunkTimer.unref?.();
+      }
+      return;
+    }
+    scheduleEnter();
+  };
+
+  writeChunkAt(0);
+  return cancel;
 }
 
 function schedulePromptInjectionWhenReady(
@@ -1746,7 +1869,6 @@ function schedulePromptInjectionWhenReady(
   timing?: DispatchManagedPtyTiming,
 ): void {
   const isAgy = session.provider === 'agy';
-  const submitDelayMs = timing?.submitDelayMs ?? DEFAULT_DISPATCH_SUBMIT_DELAY_MS;
   const readySettleMs = timing?.readySettleMs ?? (isAgy ? DEFAULT_AGY_READY_SETTLE_MS : DEFAULT_DISPATCH_READY_SETTLE_MS);
   const idleSettleMs = timing?.idleSettleMs ?? DEFAULT_DISPATCH_IDLE_SETTLE_MS;
   const maxWaitMs = timing?.maxWaitMs ?? (isAgy ? DEFAULT_AGY_MAX_WAIT_MS : DEFAULT_DISPATCH_MAX_WAIT_MS);
@@ -1780,10 +1902,14 @@ function schedulePromptInjectionWhenReady(
     if (done) return;
     done = true;
     cleanupTimersAndHook();
-    session.pendingInjection = false;
-    session.cancelPendingInjection = undefined;
-    if (session.externalLockDetected) return;
-    cancelSubmit = injectBracketedPastePrompt(session, prompt, submitDelayMs);
+    if (session.cancelPendingInjection === cancel) {
+      session.cancelPendingInjection = undefined;
+    }
+    if (session.externalLockDetected) {
+      session.pendingInjection = false;
+      return;
+    }
+    cancelSubmit = injectBracketedPastePrompt(session, prompt, timing);
   };
 
   const scheduleReadyInjection = () => {
@@ -2007,6 +2133,8 @@ function spawnManagedPtyEntry(options: SpawnManagedPtyOptions): {
     createdAt: Date.now(),
     lastOutputAt: null,
     lastDispatchedAt: null,
+    lastInjectionCompletedAt: null,
+    lastClaudeStatusUpdatedAt: null,
     lastUserInputAt: null,
     hasUnsubmittedUserInput: false,
     pendingInjection: false,
@@ -2536,6 +2664,17 @@ export function dispatchManagedPtySession(
 
   const readAgySummary = dependencies.readAgyConversationSummary ?? readAgyConversationSummary;
   const readClaudeBusy = dependencies.readClaudeSessionBusy;
+  const promptBytes = Buffer.byteLength(prompt, 'utf8');
+  const dispatchPlatform = input.timing?.platform ?? process.platform;
+  const logDispatchOutcome = (result: DispatchManagedPtyResult): DispatchManagedPtyResult => {
+    const summary = `taskId=${input.taskId} provider=${result.provider} sessionId=${result.sessionId ?? '-'} ptyKey=${result.ptyKey ?? '-'} status=${result.status}${result.externalLocked ? ' externalLocked=true' : ''} promptBytes=${promptBytes} platform=${dispatchPlatform}`;
+    if (result.status === 'busy' || result.externalLocked) {
+      console.warn(`[WARN] PTY dispatch ${summary}`);
+    } else {
+      console.log(`[INFO] PTY dispatch ${summary}`);
+    }
+    return result;
+  };
   let resolvedResumeId: string | null = null;
   if (requestedSessionId) {
     let resolved: string | null | undefined;
@@ -2557,13 +2696,13 @@ export function dispatchManagedPtySession(
     if (existing && !existing[1].externalLockDetected) {
       const [existingKey, existingSession] = existing;
       if (isManagedPtyBusy(existingSession, { readAgySummary, readClaudeSessionBusy: readClaudeBusy, busyGraceMs: input.timing?.busyGraceMs })) {
-        return {
+        return logDispatchOutcome({
           status: 'busy',
           ptyKey: existingKey,
           sessionId: existingSession.providerSessionId ?? existingSession.sessionId ?? resolvedResumeId,
           provider: input.provider,
           cwd: existingSession.projectPath,
-        };
+        });
       }
 
       if (input.onSessionBound && !existingSession.onSessionBound) {
@@ -2572,32 +2711,31 @@ export function dispatchManagedPtySession(
       if (!existingSession.taskId) {
         existingSession.taskId = input.taskId;
       }
-      existingSession.lastDispatchedAt = Date.now();
-      injectBracketedPastePrompt(
-        existingSession,
-        prompt,
-        input.timing?.submitDelayMs ?? DEFAULT_DISPATCH_SUBMIT_DELAY_MS,
-      );
-      return {
+      const dispatchedAt = Date.now();
+      existingSession.lastDispatchedAt = dispatchedAt;
+      injectBracketedPastePrompt(existingSession, prompt, input.timing);
+      return logDispatchOutcome({
         status: 'reused',
         ptyKey: existingKey,
         sessionId: existingSession.providerSessionId ?? existingSession.sessionId ?? resolvedResumeId,
         provider: input.provider,
         cwd: existingSession.projectPath,
-      };
+        dispatchedAt: existingSession.lastDispatchedAt ?? dispatchedAt,
+        pendingInjection: existingSession.pendingInjection,
+      });
     }
 
     if (input.provider === 'agy' && resolvedResumeId) {
       const agySummary = readAgySummary(resolvedResumeId);
       if (agySummary?.status === 'running') {
-        return {
+        return logDispatchOutcome({
           status: 'busy',
           ptyKey: null,
           sessionId: resolvedResumeId,
           provider: 'agy',
           cwd: resolvedCwd,
           externalLocked: true,
-        };
+        });
       }
     }
   } else {
@@ -2607,31 +2745,30 @@ export function dispatchManagedPtySession(
     if (unbound) {
       const [unboundKey, unboundSession] = unbound;
       if (isManagedPtyBusy(unboundSession, { readAgySummary, readClaudeSessionBusy: readClaudeBusy, busyGraceMs: input.timing?.busyGraceMs })) {
-        return {
+        return logDispatchOutcome({
           status: 'busy',
           ptyKey: unboundKey,
           sessionId: null,
           provider: input.provider,
           cwd: unboundSession.projectPath,
-        };
+        });
       }
 
       if (input.onSessionBound) {
         unboundSession.onSessionBound = input.onSessionBound;
       }
-      unboundSession.lastDispatchedAt = Date.now();
-      injectBracketedPastePrompt(
-        unboundSession,
-        prompt,
-        input.timing?.submitDelayMs ?? DEFAULT_DISPATCH_SUBMIT_DELAY_MS,
-      );
-      return {
+      const dispatchedAt = Date.now();
+      unboundSession.lastDispatchedAt = dispatchedAt;
+      injectBracketedPastePrompt(unboundSession, prompt, input.timing);
+      return logDispatchOutcome({
         status: 'reused',
         ptyKey: unboundKey,
         sessionId: null,
         provider: input.provider,
         cwd: unboundSession.projectPath,
-      };
+        dispatchedAt: unboundSession.lastDispatchedAt ?? dispatchedAt,
+        pendingInjection: unboundSession.pendingInjection,
+      });
     }
   }
 
@@ -2682,16 +2819,45 @@ export function dispatchManagedPtySession(
     },
   });
 
-  sessionEntry.lastDispatchedAt = Date.now();
+  const dispatchedAt = Date.now();
+  sessionEntry.lastDispatchedAt = dispatchedAt;
   schedulePromptInjectionWhenReady(sessionEntry, prompt, input.timing);
 
-  return {
+  return logDispatchOutcome({
     status: 'created',
     ptyKey,
     sessionId: sessionEntry.providerSessionId ?? sessionEntry.pendingClaudeSessionId ?? resolvedResumeId,
     provider: input.provider,
     cwd: resolvedCwd,
-  };
+    dispatchedAt: sessionEntry.lastDispatchedAt ?? dispatchedAt,
+    pendingInjection: sessionEntry.pendingInjection,
+  });
+}
+
+/**
+ * Safely writes a single carriage return (`\r`) to an active managed PTY when it is neither
+ * mid-injection, externally locked, nor receiving human keyboard input.
+ */
+export function nudgeManagedPtyEnter(ptyKey: string): NudgeManagedPtyEnterResult {
+  const session = ptySessionsMap.get(ptyKey);
+  if (!session) {
+    return { nudged: false, reason: 'not_found' };
+  }
+  if (session.externalLockDetected) {
+    return { nudged: false, reason: 'external_locked' };
+  }
+  if (session.pendingInjection) {
+    return { nudged: false, reason: 'pending_injection' };
+  }
+  if (isUserTypingActive(session)) {
+    return { nudged: false, reason: 'user_typing' };
+  }
+  try {
+    session.pty.write('\r');
+    return { nudged: true };
+  } catch {
+    return { nudged: false, reason: 'write_failed' };
+  }
 }
 
 /** Builds a read-only status snapshot for one managed or disk-backed session. */
@@ -2702,6 +2868,7 @@ export function getManagedPtySnapshot(options: {
   ptyKey?: string | null;
   readAgySummary?: (conversationId: string) => AgyConversationStatusSummary | null;
   readClaudeSessionBusy?: ReadClaudeSessionBusyFn;
+  busyGraceMs?: number;
 }): ManagedPtyStatusSnapshot {
   const readAgySummary = options.readAgySummary ?? readAgyConversationSummary;
   let matchedKey: string | null = null;
@@ -2760,12 +2927,16 @@ export function getManagedPtySnapshot(options: {
       userTypingActive: false,
       externalLockDetected: externalRunning,
       agySummary,
+      pendingInjection: false,
+      lastInjectionCompletedAt: null,
+      claudeStatusUpdatedAt: null,
     };
   }
 
   const busy = isManagedPtyBusy(matchedSession, {
     readAgySummary,
     readClaudeSessionBusy: options.readClaudeSessionBusy,
+    busyGraceMs: options.busyGraceMs,
   });
   const lastModifiedMs = agySummary?.lastModifiedAt ? Date.parse(agySummary.lastModifiedAt) : Number.NaN;
   const agyTurnCompleted = agySummary
@@ -2802,6 +2973,11 @@ export function getManagedPtySnapshot(options: {
     userTypingActive: isUserTypingActive(matchedSession),
     externalLockDetected: matchedSession.externalLockDetected,
     agySummary,
+    pendingInjection: matchedSession.pendingInjection,
+    lastInjectionCompletedAt: matchedSession.lastInjectionCompletedAt
+      ? new Date(matchedSession.lastInjectionCompletedAt).toISOString()
+      : null,
+    claudeStatusUpdatedAt: matchedSession.lastClaudeStatusUpdatedAt,
   };
 }
 

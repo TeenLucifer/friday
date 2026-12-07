@@ -12,15 +12,19 @@ import { WebSocket } from 'ws';
 import {
   applyBrowserUserInputState,
   bindIndexedCodexShellSession,
+  BRACKETED_PASTE_END,
+  BRACKETED_PASTE_START,
   createClaudeSessionBusyReader,
   dispatchManagedPtySession,
   evictHotPtys,
+  formatBracketedPaste,
   getManagedPtySnapshot,
   handleShellConnection,
   isUserTypingActive,
   listAllManagedPtySnapshots,
   listBusyClaudeShellSessions,
   listBusyCodexShellSessions,
+  nudgeManagedPtyEnter,
   resolvePlainShellLaunch,
   subscribeManagedPtyLifecycle,
   type ClaudeSessionBusyState,
@@ -1874,6 +1878,208 @@ test('Claude managed PTY real-time busy state blocks overlapping dispatch, prote
     assert.equal(listBusyClaudeShellSessions().some((entry) => entry.sessionId === sessionId), false);
   } finally {
     unsubscribe();
+    proc.emitExit();
+  }
+});
+
+test('Windows ConPTY chunked bracketed paste preserves order, enforces pendingInjection mutual exclusion, and relaxes default submitDelayMs', async () => {
+  const sessionId = `win-chunk-paste-${Date.now()}`;
+  const proc = createFakePty();
+  const deps = {
+    resolveProviderSessionId: (id: string) => id,
+    readAgyConversationSummary: () => null,
+    spawnPty: (() => proc as never) as never,
+  };
+
+  try {
+    // 1. Seed a live AGY PTY and complete initial ready injection synchronously.
+    const created = dispatchManagedPtySession(
+      {
+        taskId: 'win-conpty-task',
+        provider: 'agy',
+        sessionId,
+        prompt: 'seed',
+        cwd: os.tmpdir(),
+        timing: { platform: 'darwin', submitDelayMs: 0, readySettleMs: 0, maxWaitMs: 5000, busyGraceMs: 0 },
+      },
+      deps,
+    );
+    assert.equal(created.status, 'created');
+    assert.equal(created.pendingInjection, true);
+    proc.emitData('? for shortcuts');
+    assert.equal(getManagedPtySnapshot({ ptyKey: created.ptyKey, busyGraceMs: 0 }).pendingInjection, false);
+    proc.inputs.length = 0;
+
+    // 2. Reuse under simulated Windows ConPTY with chunked writes + submitDelayMs.
+    const longPrompt = `【项目群唤醒】请验收 Windows ConPTY 分片粘贴稳定性 🚀🔥 ${'中文测试数据片段0123456789'.repeat(6)}`;
+    const reused = dispatchManagedPtySession(
+      {
+        taskId: 'win-conpty-task',
+        provider: 'agy',
+        sessionId,
+        prompt: longPrompt,
+        cwd: os.tmpdir(),
+        timing: {
+          platform: 'win32',
+          pasteChunkChars: 40,
+          pasteChunkDelayMs: 12,
+          submitDelayMs: 50,
+          busyGraceMs: 0,
+        },
+      },
+      deps,
+    );
+    assert.equal(reused.status, 'reused');
+    assert.equal(reused.pendingInjection, true);
+    assert.equal(typeof reused.dispatchedAt, 'number');
+
+    // Immediately after dispatch: chunk 0 is written, pendingInjection is true, concurrent dispatch & Enter nudge are blocked.
+    assert.equal(proc.inputs.length, 1);
+    assert.ok(proc.inputs[0].startsWith(BRACKETED_PASTE_START));
+    assert.equal(getManagedPtySnapshot({ ptyKey: reused.ptyKey, busyGraceMs: 0 }).pendingInjection, true);
+    assert.equal(getManagedPtySnapshot({ ptyKey: reused.ptyKey, busyGraceMs: 0 }).busy, true);
+
+    const overlapping = dispatchManagedPtySession(
+      {
+        taskId: 'win-conpty-task',
+        provider: 'agy',
+        sessionId,
+        prompt: 'concurrent overlapping prompt',
+        cwd: os.tmpdir(),
+        timing: { platform: 'win32', submitDelayMs: 0, busyGraceMs: 0 },
+      },
+      deps,
+    );
+    assert.equal(overlapping.status, 'busy');
+    assert.deepEqual(nudgeManagedPtyEnter(reused.ptyKey!), { nudged: false, reason: 'pending_injection' });
+
+    // Wait for all chunks + submitDelayMs to finish.
+    await new Promise((resolve) => setTimeout(resolve, 260));
+    const snapAfter = getManagedPtySnapshot({ ptyKey: reused.ptyKey, busyGraceMs: 0 });
+    assert.equal(snapAfter.pendingInjection, false);
+    assert.equal(snapAfter.busy, false);
+    assert.ok(snapAfter.lastInjectionCompletedAt);
+    assert.ok(proc.inputs.length >= 4, `expected multi-chunk paste + Enter, got ${proc.inputs.length} writes`);
+    assert.equal(proc.inputs[proc.inputs.length - 1], '\r');
+    const pasteChunks = proc.inputs.slice(0, -1);
+    assert.ok(pasteChunks[0].startsWith(BRACKETED_PASTE_START));
+    assert.ok(pasteChunks[pasteChunks.length - 1].endsWith(BRACKETED_PASTE_END));
+    assert.equal(pasteChunks.join(''), formatBracketedPaste(longPrompt));
+
+    // Safe Enter nudge succeeds once injection is finished.
+    assert.deepEqual(nudgeManagedPtyEnter(reused.ptyKey!), { nudged: true });
+    assert.equal(proc.inputs[proc.inputs.length - 1], '\r');
+
+    // 3. Verify Windows default submitDelayMs (200ms) vs non-Windows default (80ms) and explicit 0 override.
+    proc.inputs.length = 0;
+    const winDefault = dispatchManagedPtySession(
+      {
+        taskId: 'win-conpty-task',
+        provider: 'agy',
+        sessionId,
+        prompt: 'short win prompt',
+        cwd: os.tmpdir(),
+        timing: { platform: 'win32', busyGraceMs: 0 },
+      },
+      deps,
+    );
+    assert.equal(winDefault.status, 'reused');
+    assert.equal(winDefault.pendingInjection, true);
+    await new Promise((resolve) => setTimeout(resolve, 110));
+    assert.equal(proc.inputs.includes('\r'), false, 'win32 default submitDelayMs (200ms) must not submit at 110ms');
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    assert.equal(proc.inputs[proc.inputs.length - 1], '\r');
+    assert.equal(getManagedPtySnapshot({ ptyKey: reused.ptyKey, busyGraceMs: 0 }).pendingInjection, false);
+
+    proc.inputs.length = 0;
+    const posixDefault = dispatchManagedPtySession(
+      {
+        taskId: 'win-conpty-task',
+        provider: 'agy',
+        sessionId,
+        prompt: 'short posix prompt',
+        cwd: os.tmpdir(),
+        timing: { platform: 'darwin', busyGraceMs: 0 },
+      },
+      deps,
+    );
+    assert.equal(posixDefault.status, 'reused');
+    await new Promise((resolve) => setTimeout(resolve, 130));
+    assert.equal(proc.inputs[proc.inputs.length - 1], '\r');
+    assert.equal(getManagedPtySnapshot({ ptyKey: reused.ptyKey, busyGraceMs: 0 }).pendingInjection, false);
+
+    // Explicit timing.submitDelayMs: 0 overrides Windows default immediately.
+    proc.inputs.length = 0;
+    const winImmediate = dispatchManagedPtySession(
+      {
+        taskId: 'win-conpty-task',
+        provider: 'agy',
+        sessionId,
+        prompt: 'override immediate',
+        cwd: os.tmpdir(),
+        timing: { platform: 'win32', submitDelayMs: 0, pasteChunkDelayMs: 0, busyGraceMs: 0 },
+      },
+      deps,
+    );
+    assert.equal(winImmediate.status, 'reused');
+    assert.equal(winImmediate.pendingInjection, false);
+    assert.equal(proc.inputs[proc.inputs.length - 1], '\r');
+  } finally {
+    proc.emitExit();
+  }
+});
+
+test('dispatchManagedPtySession logs metadata without prompt body and nudgeManagedPtyEnter enforces safety guards', () => {
+  const sessionId = `dispatch-log-guard-${Date.now()}`;
+  const proc = createFakePty();
+  const infoLogs: string[] = [];
+  const warnLogs: string[] = [];
+  const origLog = console.log;
+  const origWarn = console.warn;
+  console.log = (...args: unknown[]) => {
+    infoLogs.push(args.map(String).join(' '));
+  };
+  console.warn = (...args: unknown[]) => {
+    warnLogs.push(args.map(String).join(' '));
+  };
+
+  try {
+    assert.deepEqual(nudgeManagedPtyEnter('missing-pty-key'), { nudged: false, reason: 'not_found' });
+
+    const secretBody = 'TOP_SECRET_PROMPT_BODY_SHOULD_NEVER_APPEAR_IN_LOGS';
+    const created = dispatchManagedPtySession(
+      {
+        taskId: 'log-check-task',
+        provider: 'agy',
+        sessionId,
+        prompt: secretBody,
+        cwd: os.tmpdir(),
+        timing: { platform: 'win32', submitDelayMs: 0, readySettleMs: 0, maxWaitMs: 5000, busyGraceMs: 0 },
+      },
+      {
+        resolveProviderSessionId: (id: string) => id,
+        readAgyConversationSummary: () => null,
+        spawnPty: (() => proc as never) as never,
+      },
+    );
+    assert.equal(created.status, 'created');
+    const dispatchLog = infoLogs.find((line) => line.includes('[INFO] PTY dispatch'));
+    assert.ok(dispatchLog, 'expected [INFO] PTY dispatch log line');
+    assert.ok(dispatchLog.includes('taskId=log-check-task'));
+    assert.ok(dispatchLog.includes('provider=agy'));
+    assert.ok(dispatchLog.includes(`sessionId=${sessionId}`));
+    assert.ok(dispatchLog.includes(`ptyKey=${created.ptyKey}`));
+    assert.ok(dispatchLog.includes('status=created'));
+    assert.ok(dispatchLog.includes(`promptBytes=${Buffer.byteLength(secretBody, 'utf8')}`));
+    assert.ok(dispatchLog.includes('platform=win32'));
+    assert.equal(dispatchLog.includes(secretBody), false, 'dispatch log must never print prompt body');
+
+    // Trigger AGY startup external lock -> nudgeManagedPtyEnter must refuse with external_locked.
+    proc.emitData('Error: This conversation is already open in another process');
+    assert.deepEqual(nudgeManagedPtyEnter(created.ptyKey!), { nudged: false, reason: 'external_locked' });
+  } finally {
+    console.log = origLog;
+    console.warn = origWarn;
     proc.emitExit();
   }
 });

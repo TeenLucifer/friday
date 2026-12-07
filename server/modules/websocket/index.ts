@@ -33,6 +33,7 @@ export {
   listBusyClaudeShellSessions,
   listBusyCodexShellSessions,
   listManagedPtySnapshotsForTask,
+  nudgeManagedPtyEnter,
   registerHotPtyProtectionCheck,
   resolveIdlePtyTtlMs,
   resolveMaxHotPtys,
@@ -41,6 +42,7 @@ export {
   subscribeManagedPtyLifecycle,
   type DispatchManagedPtyInput,
   type DispatchManagedPtyResult,
+  type DispatchManagedPtyTiming,
   type DispatchProvider,
   type EvictHotPtysOptions,
   type EvictHotPtysResult,
@@ -49,5 +51,6 @@ export {
   type HotPtyProtectionCheck,
   type ManagedPtyLifecycleEvent,
   type ManagedPtyStatusSnapshot,
+  type NudgeManagedPtyEnterResult,
 } from './services/shell-websocket.service.js';
 export { broadcastSessionUpserted, broadcastSessionUpsertedBatch } from './services/session-upsert-broadcast.service.js';

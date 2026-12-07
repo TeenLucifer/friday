@@ -34,14 +34,17 @@ import type { TasksService, WorkbenchTaskRecord } from '@/modules/tasks/index.js
 import {
   broadcastToConnectedClients,
   dispatchManagedPtySession,
+  getManagedPtySnapshot,
   listAllManagedPtySnapshots,
   listManagedPtySnapshotsForTask,
+  nudgeManagedPtyEnter,
   subscribeManagedPtyLifecycle,
   type DispatchManagedPtyInput,
   type DispatchManagedPtyResult,
   type DispatchProvider,
   type ManagedPtyLifecycleEvent,
   type ManagedPtyStatusSnapshot,
+  type NudgeManagedPtyEnterResult,
 } from '@/modules/websocket/index.js';
 import type {
   GroupChannelParticipant,
@@ -50,8 +53,15 @@ import type {
 } from '@/shared/types.js';
 
 const VALID_DISPATCH_PROVIDERS = new Set<DispatchProvider>(['agy', 'codex', 'claude']);
+export const MAX_WAKEUP_MESSAGE_BODY_CHARS = 3_000;
+export const MAX_WAKEUP_BATCH_BODY_CHARS = 8_000;
+const MIN_WAKEUP_OLDER_MESSAGE_BODY_CHARS = 200;
 const DEFAULT_POLL_INTERVAL_MS = 2_000;
 const DEFAULT_WAKEUP_DEBOUNCE_MS = 150;
+const DEFAULT_DELIVERY_CONFIRM_DELAY_MS = 2_800;
+const DEFAULT_DELIVERY_RETRY_DELAY_MS = 3_000;
+const DEFAULT_DELIVERY_INJECTION_POLL_MS = 250;
+const DEFAULT_DELIVERY_INJECTION_MAX_WAIT_MS = 25_000;
 const DEFAULT_MAX_AGENT_DM_HOPS = 6;
 const DEFAULT_AGENT_DM_HOP_WINDOW_MS = 10 * 60 * 1_000;
 const DEFAULT_ONBOARDING_DEDUPE_WINDOW_MS = 10_000;
@@ -113,11 +123,27 @@ export type GroupChatCoordinatorDependencies = {
   broadcastAgentsUpdated?: (agentId: string) => void;
   resolveProviderSessionId?: (sessionId: string, provider: string) => string | null | undefined;
   dispatchPty?: (input: DispatchManagedPtyInput) => DispatchManagedPtyResult;
+  getPtySnapshot?: (options: {
+    taskId?: string | null;
+    provider?: string;
+    sessionId?: string | null;
+    ptyKey?: string | null;
+    busyGraceMs?: number;
+  }) => ManagedPtyStatusSnapshot;
+  nudgePtyEnter?: (ptyKey: string) => NudgeManagedPtyEnterResult;
   listTaskPtySnapshots?: typeof listManagedPtySnapshotsForTask;
   listAllPtySnapshots?: typeof listAllManagedPtySnapshots;
   subscribePtyLifecycle?: typeof subscribeManagedPtyLifecycle;
   pollIntervalMs?: number;
   wakeupDebounceMs?: number;
+  /** Delay after injection completes before Stage 1 Enter nudge (0 disables delivery confirmation). */
+  deliveryConfirmDelayMs?: number;
+  /** Delay after Stage 1 Enter nudge before Stage 2 single full re-dispatch. */
+  deliveryRetryDelayMs?: number;
+  /** Polling interval while waiting for `pendingInjection` to finish on newly created/chunked PTYs. */
+  deliveryInjectionPollMs?: number;
+  /** Max wait for `pendingInjection` to clear before abandoning confirmation. */
+  deliveryInjectionMaxWaitMs?: number;
   maxAgentDmHops?: number;
   agentDmHopWindowMs?: number;
   onboardingDedupeWindowMs?: number;
@@ -153,6 +179,36 @@ type DmHopWindowState = {
   windowStartAt: number;
   paused: boolean;
 };
+
+type PendingDeliveryConfirmation = {
+  id: number;
+  confirmKey: string;
+  wakeKey: string;
+  taskId: string;
+  channelId: string;
+  provider: DispatchProvider;
+  sessionId: string | null;
+  ptyKey: string | null;
+  cwd: string;
+  prompt: string;
+  dispatchStatus: 'reused' | 'created';
+  dispatchedAt: number;
+  baselineMessageId: number;
+  baselineAgyLastModifiedMs: number | null;
+  baselineClaudeStatusUpdatedAt: number | null;
+  onSessionBound?: (sessionId: string) => void;
+  stage: 'awaiting_injection' | 'awaiting_confirm' | 'awaiting_retry' | 'done';
+  injectionWaitStartedAt: number;
+  turnIdleObserved: boolean;
+  repliedObserved: boolean;
+  timer: ReturnType<typeof setTimeout> | null;
+};
+
+type DeliveryCheckOutcome =
+  | { status: 'pending_injection' }
+  | { status: 'confirmed'; reason: 'turn_idle' | 'replied' | 'pty_busy' | 'agy_activity' | 'claude_activity' }
+  | { status: 'aborted'; reason: 'pty_exited' | 'user_typing' | 'external_locked' }
+  | { status: 'unconfirmed'; snapshot: ManagedPtyStatusSnapshot };
 
 function isDispatchProvider(value: string | null | undefined): value is DispatchProvider {
   return typeof value === 'string' && VALID_DISPATCH_PROVIDERS.has(value as DispatchProvider);
@@ -1030,19 +1086,88 @@ function summarizeRecentOutput(raw: string): string {
   return tail.length > 220 ? `${tail.slice(0, 217)}...` : tail;
 }
 
-function formatMessageSummaryBody(msg: GroupMessageRecord): string {
+function extractNormalizedMessageBody(msg: GroupMessageRecord): string {
   if (msg.kind === 'report') {
     const parts = [
       msg.background ? `背景：${msg.background}` : null,
       msg.conclusion ? `结论：${msg.conclusion}` : null,
       !msg.background && !msg.conclusion ? msg.content : null,
     ].filter(Boolean);
-    const base = parts.join(' | ').replace(/\s+/g, ' ').slice(0, 360);
-    return msg.artifacts.length > 0 ? `${base} | 附件：${msg.artifacts.join(', ')}` : base;
+    return parts.join(' | ').replace(/\s+/g, ' ').trim();
+  }
+  return (msg.content || msg.conclusion || '').replace(/\s+/g, ' ').trim();
+}
+
+function sliceSafeUtf16(text: string, maxChars: number): string {
+  if (maxChars <= 0) return '';
+  if (text.length <= maxChars) return text;
+  let end = maxChars;
+  const lastCode = text.charCodeAt(end - 1);
+  if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
+    end -= 1;
+  }
+  return text.slice(0, end);
+}
+
+function formatMessageSummaryBody(
+  msg: GroupMessageRecord,
+  maxBodyChars = MAX_WAKEUP_MESSAGE_BODY_CHARS,
+): string {
+  const raw = extractNormalizedMessageBody(msg);
+  let body = raw;
+  if (raw.length > maxBodyChars) {
+    const clipped = sliceSafeUtf16(raw, maxBodyChars).trimEnd();
+    body = `${clipped}…（原文共 ${raw.length} 字，完整内容请调用 read_group_messages 查看）`;
+  }
+  return msg.artifacts.length > 0 ? `${body} | 附件：${msg.artifacts.join(', ')}` : body;
+}
+
+function formatBatchMessageSummaryBodies(
+  messages: GroupMessageRecord[],
+  options?: {
+    maxMessageChars?: number;
+    maxBatchChars?: number;
+  },
+): string[] {
+  if (messages.length === 0) return [];
+  const maxMessageChars = Math.max(1, options?.maxMessageChars ?? MAX_WAKEUP_MESSAGE_BODY_CHARS);
+  const maxBatchChars = Math.max(maxMessageChars, options?.maxBatchChars ?? MAX_WAKEUP_BATCH_BODY_CHARS);
+
+  const desired = messages.map((msg) => Math.min(extractNormalizedMessageBody(msg).length, maxMessageChars));
+  const totalDesired = desired.reduce((acc, len) => acc + len, 0);
+
+  if (totalDesired <= maxBatchChars) {
+    return messages.map((msg) => formatMessageSummaryBody(msg, maxMessageChars));
   }
 
-  const base = (msg.content || msg.conclusion || '').replace(/\s+/g, ' ').trim().slice(0, 360);
-  return msg.artifacts.length > 0 ? `${base} | 附件：${msg.artifacts.join(', ')}` : base;
+  // Over batch budget: guarantee the newest message can retain up to `maxMessageChars`,
+  // reserve a readable floor for earlier messages, then distribute remaining budget newest-first.
+  const count = messages.length;
+  const newestDesired = desired[count - 1];
+  const olderFloor = count <= 1
+    ? maxMessageChars
+    : Math.max(
+        1,
+        Math.min(
+          MIN_WAKEUP_OLDER_MESSAGE_BODY_CHARS,
+          Math.floor((maxBatchChars - newestDesired) / (count - 1)),
+        ),
+      );
+
+  const allocated = desired.map((len, idx) =>
+    idx === count - 1 ? newestDesired : Math.min(len, olderFloor),
+  );
+  let remaining = Math.max(0, maxBatchChars - allocated.reduce((acc, len) => acc + len, 0));
+
+  for (let i = count - 2; i >= 0 && remaining > 0; i -= 1) {
+    const extraNeed = desired[i] - allocated[i];
+    if (extraNeed <= 0) continue;
+    const grant = Math.min(extraNeed, remaining);
+    allocated[i] += grant;
+    remaining -= grant;
+  }
+
+  return messages.map((msg, idx) => formatMessageSummaryBody(msg, allocated[idx]));
 }
 
 const MCP_REPLY_VISIBILITY_NOTICE =
@@ -1055,7 +1180,8 @@ export function buildOwnerWakeupPrompt(
 ): string {
   const sessionHint = options?.targetSessionId ? `、sessionId="${options.targetSessionId}"` : '';
   const header = `[总工作群新消息 · 共 ${messages.length} 条] 请审阅以下消息并决定下一步统筹动作（可调用 list_group_members 查看全群在线成员；回复总工作群请调用 send_group_message 且务必带 taskId="_friday"${sessionHint}；如需私下跟进某个任务或具体会话请直接用 send_group_message 指定 toTaskId / toSessionId / toNodeId / toMemberId 发起单聊；仅在需要用户拍板、审批或存在阻塞异常时再 @用户 或设置 needsUserAttention=true；${MCP_REPLY_VISIBILITY_NOTICE}）：`;
-  const lines = messages.map((msg) => {
+  const bodies = formatBatchMessageSummaryBodies(messages);
+  const lines = messages.map((msg, idx) => {
     const origin = [msg.nodeName || msg.nodeId, msg.taskTitle || msg.taskId || msg.senderName]
       .filter(Boolean)
       .join(' · ');
@@ -1073,7 +1199,7 @@ export function buildOwnerWakeupPrompt(
       mentionHandle ? `handle=${mentionHandle}` : null,
     ].filter(Boolean);
     const identitySuffix = identityTags.length > 0 ? ` (${identityTags.join(', ')})` : '';
-    const body = formatMessageSummaryBody(msg);
+    const body = bodies[idx];
     const attentionFlag = msg.needsUserAttention ? ' [需关注]' : '';
     return `- #${msg.id} [${kindLabel}][${origin}]${identitySuffix}${attentionFlag} ${body}`;
   });
@@ -1097,7 +1223,8 @@ export function buildDmWakeupPrompt(options: {
     ? BOSS_MUST_REPLY_NOTICE
     : '如果只是确认收到且无实质补充或新任务，无需再发客套回复以免造成无效循环对话';
   const header = `[单聊新消息 · 频道 ${channelId} · 共 ${messages.length} 条] 请审阅以下单聊消息并按需处理（如需回复对方请调用 friday-group MCP 的 send_group_message，传入 channelId="${channelId}"、taskId="${targetTaskId}"${sessionHint} 和自然聊天 content；${MCP_REPLY_VISIBILITY_NOTICE}${replyPolicy}）：`;
-  const lines = messages.map((msg) => {
+  const bodies = formatBatchMessageSummaryBodies(messages);
+  const lines = messages.map((msg, idx) => {
     const origin = msg.senderType === 'user'
       ? '用户'
       : msg.senderType === 'owner'
@@ -1105,7 +1232,7 @@ export function buildDmWakeupPrompt(options: {
         : [msg.nodeName || msg.nodeId, msg.taskTitle || msg.taskId || msg.senderName]
           .filter(Boolean)
           .join(' · ');
-    const body = formatMessageSummaryBody(msg);
+    const body = bodies[idx];
     const attentionFlag = msg.needsUserAttention ? ' [需关注]' : '';
     return `- #${msg.id} [${origin}]${attentionFlag} ${body}`;
   });
@@ -1136,7 +1263,8 @@ export function buildProjectGroupWakeupPrompt(options: {
     cleanRepos.length > 0 ? `关联仓库：${cleanRepos.map((repo) => `\`${repo}\``).join('、')}` : null,
   ].filter(Boolean);
   const contextLine = contextParts.length > 0 ? `\n${contextParts.join(' · ')}` : '';
-  const lines = messages.map((msg) => {
+  const bodies = formatBatchMessageSummaryBodies(messages);
+  const lines = messages.map((msg, idx) => {
     const origin = msg.senderType === 'user'
       ? '老板'
       : msg.senderType === 'owner'
@@ -1144,7 +1272,7 @@ export function buildProjectGroupWakeupPrompt(options: {
         : [msg.nodeName || msg.nodeId, msg.senderName || msg.taskTitle || msg.taskId]
           .filter(Boolean)
           .join(' · ');
-    const body = formatMessageSummaryBody(msg);
+    const body = bodies[idx];
     const attentionFlag = msg.needsUserAttention ? ' [需关注]' : '';
     return `- #${msg.id} [${origin}]${attentionFlag} ${body}`;
   });
@@ -1160,8 +1288,9 @@ export function buildMainGroupUserMentionPrompt(options: {
   const { targetTaskId, targetSessionId, messages } = options;
   const sessionHint = targetSessionId ? `、sessionId="${targetSessionId}"` : '';
   const header = `[总工作群 · 老板 @了你 · 共 ${messages.length} 条] 老板在总工作群点名了你，请审阅并按需处理（如需在总工作群回复请调用 friday-group MCP 的 send_group_message，传入 channelId="group"、taskId="${targetTaskId}"${sessionHint} 和自然聊天 content；${MCP_REPLY_VISIBILITY_NOTICE}若需私下跟进也可直接发单聊）：`;
-  const lines = messages.map((msg) => {
-    const body = formatMessageSummaryBody(msg);
+  const bodies = formatBatchMessageSummaryBodies(messages);
+  const lines = messages.map((msg, idx) => {
+    const body = bodies[idx];
     const attentionFlag = msg.needsUserAttention ? ' [需关注]' : '';
     return `- #${msg.id} [老板]${attentionFlag} ${body}`;
   });
@@ -1284,16 +1413,24 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
     },
     resolveProviderSessionId = (sessionId) => sessionId,
     dispatchPty = (input) => dispatchManagedPtySession(input, { resolveProviderSessionId }),
+    nudgePtyEnter = nudgeManagedPtyEnter,
     listTaskPtySnapshots = listManagedPtySnapshotsForTask,
     listAllPtySnapshots = listAllManagedPtySnapshots,
     subscribePtyLifecycle = subscribeManagedPtyLifecycle,
     pollIntervalMs = DEFAULT_POLL_INTERVAL_MS,
     wakeupDebounceMs = DEFAULT_WAKEUP_DEBOUNCE_MS,
+    deliveryConfirmDelayMs = DEFAULT_DELIVERY_CONFIRM_DELAY_MS,
+    deliveryRetryDelayMs = DEFAULT_DELIVERY_RETRY_DELAY_MS,
+    deliveryInjectionPollMs = DEFAULT_DELIVERY_INJECTION_POLL_MS,
+    deliveryInjectionMaxWaitMs = DEFAULT_DELIVERY_INJECTION_MAX_WAIT_MS,
     maxAgentDmHops = DEFAULT_MAX_AGENT_DM_HOPS,
     agentDmHopWindowMs = DEFAULT_AGENT_DM_HOP_WINDOW_MS,
     onboardingDedupeWindowMs = DEFAULT_ONBOARDING_DEDUPE_WINDOW_MS,
     now = () => Date.now(),
   } = dependencies;
+  const hasCustomSnapshotProvider = Boolean(
+    dependencies.getPtySnapshot || dependencies.listAllPtySnapshots || dependencies.listTaskPtySnapshots,
+  );
 
   const safeGetAgent = (agentId?: string | null): CoordinatorAgentRecord | null => {
     const cleanId = agentId?.trim();
@@ -1335,9 +1472,383 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
   const recentOnboardingDispatches = new Map<string, number>();
   // Queued onboarding wakeups deferred while a local agent's bound PTY is mid-turn.
   const pendingOnboardings = new Map<string, ProjectOnboardingWakeupInput>();
+  const pendingDeliveryConfirmations = new Map<string, PendingDeliveryConfirmation>();
+  let deliveryConfirmationSeq = 0;
+  let isStopped = false;
   let pollTimer: ReturnType<typeof setInterval> | null = null;
   let unsubscribeLifecycle: (() => void) | null = null;
   let unsubscribeMessageCreated: (() => void) | null = null;
+
+  const clearDeliveryConfirmationTimer = (conf: PendingDeliveryConfirmation): void => {
+    if (conf.timer) {
+      clearTimeout(conf.timer);
+      conf.timer = null;
+    }
+  };
+
+  const completeDeliveryConfirmation = (conf: PendingDeliveryConfirmation): void => {
+    clearDeliveryConfirmationTimer(conf);
+    conf.stage = 'done';
+    const current = pendingDeliveryConfirmations.get(conf.confirmKey);
+    if (current && current.id === conf.id) {
+      pendingDeliveryConfirmations.delete(conf.confirmKey);
+    }
+  };
+
+  const resolveDeliverySnapshot = (conf: PendingDeliveryConfirmation): ManagedPtyStatusSnapshot | null => {
+    if (dependencies.getPtySnapshot) {
+      return dependencies.getPtySnapshot({
+        taskId: conf.taskId,
+        provider: conf.provider,
+        sessionId: conf.sessionId,
+        ptyKey: conf.ptyKey,
+        busyGraceMs: 0,
+      });
+    }
+    if (!hasCustomSnapshotProvider) {
+      return getManagedPtySnapshot({
+        taskId: conf.taskId,
+        provider: conf.provider,
+        sessionId: conf.sessionId,
+        ptyKey: conf.ptyKey,
+        busyGraceMs: 0,
+      });
+    }
+    const findMatch = (snapshots: ManagedPtyStatusSnapshot[]): ManagedPtyStatusSnapshot | null => {
+      if (conf.ptyKey) {
+        const byKey = snapshots.find((snap) => snap.ptyKey === conf.ptyKey);
+        if (byKey) return byKey;
+      }
+      if (conf.sessionId) {
+        const targetLower = conf.sessionId.toLowerCase();
+        const bySession = snapshots.find(
+          (snap) => snap.provider === conf.provider && snap.sessionId?.toLowerCase() === targetLower,
+        );
+        if (bySession) return bySession;
+      }
+      return null;
+    };
+    const fromAll = findMatch(listAllPtySnapshots());
+    if (fromAll) return fromAll;
+    const boundSessions = conf.sessionId ? [{ provider: conf.provider, id: conf.sessionId }] : [];
+    return findMatch(listTaskPtySnapshots(conf.taskId, boundSessions));
+  };
+
+  const isMessageFromConfirmationTarget = (
+    message: GroupMessageRecord,
+    conf: PendingDeliveryConfirmation,
+  ): boolean => {
+    if (message.nodeId && message.nodeId !== LOCAL_NODE_ID) return false;
+    if (message.senderType !== 'member' && message.senderType !== 'owner') return false;
+    if (conf.sessionId) {
+      if (message.sessionId) {
+        return message.sessionId.toLowerCase() === conf.sessionId.toLowerCase();
+      }
+      return conf.taskId === OWNER_TASK_ID && message.senderType === 'owner';
+    }
+    if (message.taskId && message.taskId === conf.taskId) return true;
+    return conf.taskId === OWNER_TASK_ID && message.senderType === 'owner';
+  };
+
+  const hasTargetRepliedAfterDispatch = (conf: PendingDeliveryConfirmation): boolean => {
+    if (conf.repliedObserved) return true;
+    const recent = groupChatService.repository.listMessages({
+      channelId: conf.channelId,
+      sinceId: conf.baselineMessageId,
+      limit: 50,
+    });
+    if (recent.messages.some((msg) => msg.id > conf.baselineMessageId && isMessageFromConfirmationTarget(msg, conf))) {
+      conf.repliedObserved = true;
+      return true;
+    }
+    return false;
+  };
+
+  const evaluateDeliveryConfirmation = (conf: PendingDeliveryConfirmation): DeliveryCheckOutcome => {
+    if (conf.turnIdleObserved) {
+      return { status: 'confirmed', reason: 'turn_idle' };
+    }
+    if (hasTargetRepliedAfterDispatch(conf)) {
+      return { status: 'confirmed', reason: 'replied' };
+    }
+
+    const snapshot = resolveDeliverySnapshot(conf);
+    if (!snapshot || !snapshot.alive || snapshot.state === 'exited') {
+      return { status: 'aborted', reason: 'pty_exited' };
+    }
+    if (snapshot.externalLockDetected || snapshot.state === 'external_locked') {
+      return { status: 'aborted', reason: 'external_locked' };
+    }
+    if (snapshot.userTypingActive) {
+      return { status: 'aborted', reason: 'user_typing' };
+    }
+    if (snapshot.pendingInjection === true) {
+      return { status: 'pending_injection' };
+    }
+
+    if (snapshot.busy || snapshot.state === 'running') {
+      return { status: 'confirmed', reason: 'pty_busy' };
+    }
+
+    const agyModifiedMs = snapshot.agySummary?.lastModifiedAt
+      ? Date.parse(snapshot.agySummary.lastModifiedAt)
+      : Number.NaN;
+    if (
+      snapshot.agySummary?.status === 'running'
+      || (
+        Number.isFinite(agyModifiedMs)
+        && agyModifiedMs >= conf.dispatchedAt - 500
+        && (conf.baselineAgyLastModifiedMs === null || agyModifiedMs > conf.baselineAgyLastModifiedMs)
+      )
+    ) {
+      return { status: 'confirmed', reason: 'agy_activity' };
+    }
+
+    if (
+      typeof snapshot.claudeStatusUpdatedAt === 'number'
+      && Number.isFinite(snapshot.claudeStatusUpdatedAt)
+      && snapshot.claudeStatusUpdatedAt >= conf.dispatchedAt
+      && (conf.baselineClaudeStatusUpdatedAt === null || snapshot.claudeStatusUpdatedAt > conf.baselineClaudeStatusUpdatedAt)
+    ) {
+      return { status: 'confirmed', reason: 'claude_activity' };
+    }
+
+    return { status: 'unconfirmed', snapshot };
+  };
+
+  const notifyDeliveryConfirmationMessageCreated = (message: GroupMessageRecord): void => {
+    if (pendingDeliveryConfirmations.size === 0) return;
+    const messageChannelId = message.channelId || MAIN_GROUP_CHANNEL_ID;
+    for (const conf of [...pendingDeliveryConfirmations.values()]) {
+      if (conf.channelId !== messageChannelId) continue;
+      if (message.id <= conf.baselineMessageId) continue;
+      if (isMessageFromConfirmationTarget(message, conf)) {
+        conf.repliedObserved = true;
+        completeDeliveryConfirmation(conf);
+      }
+    }
+  };
+
+  const notifyDeliveryConfirmationLifecycle = (event: ManagedPtyLifecycleEvent): void => {
+    if (pendingDeliveryConfirmations.size === 0) return;
+    for (const conf of [...pendingDeliveryConfirmations.values()]) {
+      const matchesKey = Boolean(conf.ptyKey && event.ptyKey === conf.ptyKey);
+      const matchesSession = !conf.ptyKey
+        && event.taskId === conf.taskId
+        && Boolean(event.sessionId && conf.sessionId && event.sessionId.toLowerCase() === conf.sessionId.toLowerCase());
+      if (!matchesKey && !matchesSession) continue;
+
+      if (event.type === 'exit') {
+        completeDeliveryConfirmation(conf);
+        continue;
+      }
+      if (event.type === 'turn_idle') {
+        const afterDispatch = conf.stage !== 'awaiting_injection'
+          || (event.lastDispatchedAt !== null && event.lastDispatchedAt >= conf.dispatchedAt - 500);
+        if (afterDispatch) {
+          conf.turnIdleObserved = true;
+          completeDeliveryConfirmation(conf);
+        }
+      }
+    }
+  };
+
+  const scheduleDeliveryConfirmation = (params: {
+    wakeKey: string;
+    taskId: string;
+    channelId: string;
+    provider: DispatchProvider;
+    sessionId: string | null;
+    ptyKey: string | null;
+    cwd: string;
+    prompt: string;
+    dispatchStatus: 'reused' | 'created';
+    dispatchedAt: number;
+    pendingInjection?: boolean;
+    baselineMessageId: number;
+    baselineAgyLastModifiedMs: number | null;
+    baselineClaudeStatusUpdatedAt: number | null;
+    onSessionBound?: (sessionId: string) => void;
+  }): PendingDeliveryConfirmation | null => {
+    if (isStopped || deliveryConfirmDelayMs <= 0) {
+      return null;
+    }
+
+    const confirmKey = params.ptyKey || params.wakeKey;
+    const existing = pendingDeliveryConfirmations.get(confirmKey);
+    if (existing) {
+      completeDeliveryConfirmation(existing);
+    }
+
+    const shouldAwaitInjection = params.dispatchStatus === 'created' || params.pendingInjection === true;
+    const conf: PendingDeliveryConfirmation = {
+      id: ++deliveryConfirmationSeq,
+      confirmKey,
+      wakeKey: params.wakeKey,
+      taskId: params.taskId,
+      channelId: params.channelId,
+      provider: params.provider,
+      sessionId: params.sessionId,
+      ptyKey: params.ptyKey,
+      cwd: params.cwd,
+      prompt: params.prompt,
+      dispatchStatus: params.dispatchStatus,
+      dispatchedAt: params.dispatchedAt,
+      baselineMessageId: params.baselineMessageId,
+      baselineAgyLastModifiedMs: params.baselineAgyLastModifiedMs,
+      baselineClaudeStatusUpdatedAt: params.baselineClaudeStatusUpdatedAt,
+      onSessionBound: params.onSessionBound,
+      stage: shouldAwaitInjection ? 'awaiting_injection' : 'awaiting_confirm',
+      injectionWaitStartedAt: now(),
+      turnIdleObserved: false,
+      repliedObserved: false,
+      timer: null,
+    };
+
+    const isStale = (): boolean =>
+      isStopped
+      || conf.stage === 'done'
+      || pendingDeliveryConfirmations.get(confirmKey)?.id !== conf.id;
+
+    const scheduleStep = (delayMs: number, handler: () => void): void => {
+      clearDeliveryConfirmationTimer(conf);
+      if (isStale()) return;
+      const timer = setTimeout(() => {
+        conf.timer = null;
+        if (isStale()) return;
+        try {
+          handler();
+        } catch (error) {
+          console.warn(
+            `[WARN] GroupChat delivery confirmation error for ${conf.confirmKey}:`,
+            error instanceof Error ? error.message : String(error),
+          );
+          completeDeliveryConfirmation(conf);
+        }
+      }, Math.max(0, delayMs));
+      timer.unref?.();
+      conf.timer = timer;
+    };
+
+    const runStage2RetryCheck = (): void => {
+      const outcome = evaluateDeliveryConfirmation(conf);
+      if (outcome.status === 'confirmed') {
+        console.log(
+          `[INFO] GroupChat delivery confirmed after stage 1 Enter nudge taskId=${conf.taskId} provider=${conf.provider} sessionId=${conf.sessionId ?? '-'} ptyKey=${conf.ptyKey ?? '-'} channelId=${conf.channelId} reason=${outcome.reason}`,
+        );
+        completeDeliveryConfirmation(conf);
+        return;
+      }
+      if (outcome.status === 'aborted' || outcome.status === 'pending_injection') {
+        completeDeliveryConfirmation(conf);
+        return;
+      }
+
+      // Strictly rate-limited to at most ONE full re-dispatch (never sends Ctrl+C, never re-arms confirmation).
+      completeDeliveryConfirmation(conf);
+      try {
+        const retryResult = dispatchPty({
+          taskId: conf.taskId,
+          provider: conf.provider,
+          sessionId: conf.sessionId ?? undefined,
+          cwd: conf.cwd,
+          prompt: conf.prompt,
+          onSessionBound: conf.onSessionBound,
+        });
+        console.warn(
+          `[WARN] GroupChat delivery unconfirmed after stage 1 Enter nudge (stage 2: single re-dispatch) taskId=${conf.taskId} provider=${conf.provider} sessionId=${conf.sessionId ?? '-'} ptyKey=${conf.ptyKey ?? '-'} channelId=${conf.channelId} retryStatus=${retryResult.status} retryPtyKey=${retryResult.ptyKey ?? '-'}`,
+        );
+      } catch (error) {
+        console.warn(
+          `[WARN] GroupChat delivery stage 2 re-dispatch failed taskId=${conf.taskId} provider=${conf.provider} sessionId=${conf.sessionId ?? '-'} ptyKey=${conf.ptyKey ?? '-'} channelId=${conf.channelId}:`,
+          error instanceof Error ? error.message : String(error),
+        );
+      }
+    };
+
+    const runStage1ConfirmCheck = (): void => {
+      const outcome = evaluateDeliveryConfirmation(conf);
+      if (outcome.status === 'confirmed' || outcome.status === 'aborted') {
+        completeDeliveryConfirmation(conf);
+        return;
+      }
+      if (outcome.status === 'pending_injection') {
+        if (now() - conf.injectionWaitStartedAt >= deliveryInjectionMaxWaitMs) {
+          completeDeliveryConfirmation(conf);
+          return;
+        }
+        conf.stage = 'awaiting_injection';
+        scheduleStep(Math.max(10, deliveryInjectionPollMs), runInjectionWaitPoll);
+        return;
+      }
+
+      const targetPtyKey = conf.ptyKey ?? outcome.snapshot.ptyKey;
+      if (!targetPtyKey) {
+        console.warn(
+          `[WARN] GroupChat delivery unconfirmed after ${deliveryConfirmDelayMs}ms (stage 1 skipped: missing ptyKey) taskId=${conf.taskId} provider=${conf.provider} sessionId=${conf.sessionId ?? '-'} channelId=${conf.channelId}`,
+        );
+        completeDeliveryConfirmation(conf);
+        return;
+      }
+
+      const nudge = nudgePtyEnter(targetPtyKey);
+      console.warn(
+        `[WARN] GroupChat delivery unconfirmed after ${deliveryConfirmDelayMs}ms (stage 1: Enter nudge) taskId=${conf.taskId} provider=${conf.provider} sessionId=${conf.sessionId ?? '-'} ptyKey=${targetPtyKey} channelId=${conf.channelId} nudged=${nudge.nudged}${nudge.reason ? ` reason=${nudge.reason}` : ''}`,
+      );
+      if (
+        !nudge.nudged
+        && (nudge.reason === 'not_found' || nudge.reason === 'external_locked' || nudge.reason === 'user_typing')
+      ) {
+        completeDeliveryConfirmation(conf);
+        return;
+      }
+
+      if (deliveryRetryDelayMs <= 0) {
+        completeDeliveryConfirmation(conf);
+        return;
+      }
+
+      conf.stage = 'awaiting_retry';
+      scheduleStep(deliveryRetryDelayMs, runStage2RetryCheck);
+    };
+
+    const runInjectionWaitPoll = (): void => {
+      const outcome = evaluateDeliveryConfirmation(conf);
+      if (outcome.status === 'confirmed' || outcome.status === 'aborted') {
+        completeDeliveryConfirmation(conf);
+        return;
+      }
+      if (outcome.status === 'pending_injection') {
+        if (now() - conf.injectionWaitStartedAt >= deliveryInjectionMaxWaitMs) {
+          console.warn(
+            `[WARN] GroupChat delivery confirmation timed out waiting for injection to complete taskId=${conf.taskId} provider=${conf.provider} sessionId=${conf.sessionId ?? '-'} ptyKey=${conf.ptyKey ?? '-'} channelId=${conf.channelId}`,
+          );
+          completeDeliveryConfirmation(conf);
+          return;
+        }
+        scheduleStep(Math.max(10, deliveryInjectionPollMs), runInjectionWaitPoll);
+        return;
+      }
+
+      // Injection finished (`pendingInjection === false`): start Stage 1 confirmation window now.
+      const completedAtMs = outcome.snapshot.lastInjectionCompletedAt
+        ? Date.parse(outcome.snapshot.lastInjectionCompletedAt)
+        : Number.NaN;
+      if (Number.isFinite(completedAtMs) && completedAtMs > conf.dispatchedAt) {
+        conf.dispatchedAt = completedAtMs;
+      }
+      conf.stage = 'awaiting_confirm';
+      scheduleStep(deliveryConfirmDelayMs, runStage1ConfirmCheck);
+    };
+
+    pendingDeliveryConfirmations.set(confirmKey, conf);
+    if (shouldAwaitInjection) {
+      scheduleStep(Math.max(10, deliveryInjectionPollMs), runInjectionWaitPoll);
+    } else {
+      scheduleStep(deliveryConfirmDelayMs, runStage1ConfirmCheck);
+    }
+    return conf;
+  };
 
   const markChannelPending = (wakeKey: string, channelId: string): void => {
     let channels = pendingWakeups.get(wakeKey);
@@ -1697,10 +2208,27 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
         ? resolveAgentLaunchCwd(agentRecord, task, workbenchRoot, { isNewSession: !targetSessionId })
         : resolveTaskLaunchCwd(task, workbenchRoot, { isNewSession: !targetSessionId });
       const maxMessageId = unread[unread.length - 1].id;
+      const baselineMessageId = Math.max(
+        maxMessageId,
+        groupChatService.repository.getLatestMessageId(selectedChannelId),
+      );
+      const parsedBaselineAgyMs = idleLiveSnapshot?.agySummary?.lastModifiedAt
+        ? Date.parse(idleLiveSnapshot.agySummary.lastModifiedAt)
+        : Number.NaN;
+      const baselineAgyLastModifiedMs = Number.isFinite(parsedBaselineAgyMs) ? parsedBaselineAgyMs : null;
+      const baselineClaudeStatusUpdatedAt =
+        typeof idleLiveSnapshot?.claudeStatusUpdatedAt === 'number'
+        && Number.isFinite(idleLiveSnapshot.claudeStatusUpdatedAt)
+          ? idleLiveSnapshot.claudeStatusUpdatedAt
+          : null;
 
       let lastPersistedSessionId: string | null = null;
+      let activeDeliveryConfirmation: PendingDeliveryConfirmation | null = null;
       const persistNewlyBoundSession = (boundId: string, boundProvider: DispatchProvider): void => {
         const cleanBoundId = boundId.trim();
+        if (cleanBoundId && activeDeliveryConfirmation) {
+          activeDeliveryConfirmation.sessionId = cleanBoundId;
+        }
         if (!cleanBoundId || lastPersistedSessionId === cleanBoundId) return;
         lastPersistedSessionId = cleanBoundId;
         if (task) {
@@ -1730,6 +2258,7 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
         }
       };
 
+      const dispatchRequestedAt = now();
       const result = dispatchPty({
         taskId,
         provider: targetProvider,
@@ -1784,6 +2313,25 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
       }
 
       const effectiveDispatchedSessionId = result.sessionId || targetSessionId;
+      activeDeliveryConfirmation = scheduleDeliveryConfirmation({
+        wakeKey,
+        taskId,
+        channelId: selectedChannelId,
+        provider: result.provider,
+        sessionId: effectiveDispatchedSessionId ?? null,
+        ptyKey: result.ptyKey,
+        cwd,
+        prompt,
+        dispatchStatus: result.status,
+        dispatchedAt: result.dispatchedAt ?? dispatchRequestedAt,
+        pendingInjection: result.pendingInjection,
+        baselineMessageId,
+        baselineAgyLastModifiedMs,
+        baselineClaudeStatusUpdatedAt,
+        onSessionBound: (boundId) => {
+          persistNewlyBoundSession(boundId, result.provider);
+        },
+      });
       return {
         status: 'dispatched',
         deliveredCount: unread.length,
@@ -2136,6 +2684,7 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
   };
 
   const handleLifecycleEvent = async (event: ManagedPtyLifecycleEvent): Promise<void> => {
+    notifyDeliveryConfirmationLifecycle(event);
     const previous = trackedPtys.get(event.ptyKey);
     const turnStartedAt = previous?.turnStartedAt ?? event.lastDispatchedAt;
 
@@ -2248,8 +2797,10 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
   };
 
   const start = (): void => {
+    isStopped = false;
     if (!unsubscribeMessageCreated) {
       unsubscribeMessageCreated = groupChatService.onMessageCreated((message, meta) => {
+        notifyDeliveryConfirmationMessageCreated(message);
         const channelId = message.channelId || MAIN_GROUP_CHANNEL_ID;
 
         // 1. Main group:
@@ -2403,10 +2954,15 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
   };
 
   const stop = (): void => {
+    isStopped = true;
     for (const timer of wakeupDebounceTimers.values()) {
       clearTimeout(timer);
     }
     wakeupDebounceTimers.clear();
+    for (const conf of [...pendingDeliveryConfirmations.values()]) {
+      completeDeliveryConfirmation(conf);
+    }
+    pendingDeliveryConfirmations.clear();
     if (pollTimer) {
       clearInterval(pollTimer);
       pollTimer = null;
