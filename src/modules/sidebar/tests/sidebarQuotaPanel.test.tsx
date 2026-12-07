@@ -3,16 +3,19 @@ import assert from 'node:assert/strict';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, test, vi } from 'vitest';
 
+import QuotaBoardPanel from '@/modules/sidebar/QuotaBoardPanel';
 import SidebarActivityRail from '@/modules/sidebar/SidebarActivityRail';
-import SidebarQuotaPanel from '@/modules/sidebar/SidebarQuotaPanel';
+import { resetQuotaStoreForTests } from '@/modules/sidebar/hooks/useQuotaSnapshot';
 import {
+  formatBalanceMeta,
   formatEndpointHost,
   formatRelativeUpdatedAt,
+  formatResetClock,
   formatResetCountdown,
   getQuotaBarTone,
+  shouldShowGroupHeader,
   sortQuotaItems,
 } from '@/modules/sidebar/utils/quotaFormat';
-import { resetQuotaStoreForTests } from '@/modules/sidebar/hooks/useQuotaSnapshot';
 import type { ProviderQuotaSnapshot, QuotaResponse } from '@/shared/types';
 
 const mockQuotaGet = vi.fn();
@@ -88,20 +91,20 @@ function buildSampleQuotaResponse(nowMs: number): QuotaResponse {
         planLabel: 'Pro',
         groups: [
           {
-            name: 'Codex',
+            name: 'Codex Pro',
             windows: [
               {
                 id: 'codex-5h',
-                label: '5h',
+                label: '5h 额度',
                 remainingPercent: 38,
                 usedPercent: 62,
                 resetAt: iso(46 * 60_000),
               },
               {
                 id: 'codex-week',
-                label: '周',
-                remainingPercent: 84,
-                usedPercent: 16,
+                label: '周额度',
+                remainingPercent: 95,
+                usedPercent: 5,
                 resetAt: iso((5 * 24 + 22) * 60 * 60_000),
               },
             ],
@@ -110,8 +113,9 @@ function buildSampleQuotaResponse(nowMs: number): QuotaResponse {
         balances: [
           {
             currency: 'credits',
-            amount: 37186.6,
-            display: '37,186.6',
+            amount: 37186.56,
+            display: '37,186.56',
+            note: 'Credits',
           },
         ],
         lowestRemainingPercent: 38,
@@ -125,14 +129,14 @@ function buildSampleQuotaResponse(nowMs: number): QuotaResponse {
         nodeName: 'MacBook',
         platform: 'darwin',
         status: 'ok',
-        planLabel: 'Ultra',
         groups: [
           {
-            name: 'Gemini',
+            name: 'Gemini Models',
+            description: 'Models within this group: Gemini 4 Neon, Gemini 3 Pro',
             windows: [
               {
                 id: 'agy-gemini-5h',
-                label: '5h',
+                label: '5h 额度',
                 remainingPercent: 92,
                 usedPercent: 8,
                 resetAt: iso(135 * 60_000),
@@ -140,11 +144,12 @@ function buildSampleQuotaResponse(nowMs: number): QuotaResponse {
             ],
           },
           {
-            name: 'Claude & GPT',
+            name: 'Claude and GPT models',
+            description: 'Models within this group: Claude Opus, GPT-5',
             windows: [
               {
                 id: 'agy-claude-5h',
-                label: '5h',
+                label: '5h 额度',
                 remainingPercent: 15,
                 usedPercent: 85,
                 resetAt: iso(30 * 1000),
@@ -170,7 +175,7 @@ function buildSampleQuotaResponse(nowMs: number): QuotaResponse {
             currency: 'CNY',
             amount: 51.89,
             display: '¥51.89',
-            note: '含赠金',
+            note: 'deepseek-flash',
           },
         ],
         lowestRemainingPercent: null,
@@ -190,7 +195,7 @@ afterEach(() => {
   resetQuotaStoreForTests();
 });
 
-test('Quota formatting helpers handle thresholds, reset countdowns, relative time, endpoint host, and sorting', () => {
+test('Quota formatting helpers handle thresholds, reset countdown/clock, deduplication, endpoint host, and sorting', () => {
   assert.equal(getQuotaBarTone(80), 'healthy');
   assert.equal(getQuotaBarTone(51), 'healthy');
   assert.equal(getQuotaBarTone(50), 'warning');
@@ -198,19 +203,36 @@ test('Quota formatting helpers handle thresholds, reset countdowns, relative tim
   assert.equal(getQuotaBarTone(19.9), 'critical');
   assert.equal(getQuotaBarTone(0), 'critical');
 
-  const now = Date.parse('2026-12-07T12:00:00.000Z');
+  const now = new Date(2026, 11, 7, 12, 0, 0).getTime();
   assert.equal(formatResetCountdown(null, now), null);
   assert.equal(formatResetCountdown('invalid', now), null);
-  assert.equal(formatResetCountdown('2026-12-07T12:00:30.000Z', now), '即将重置');
-  assert.equal(formatResetCountdown('2026-12-07T11:55:00.000Z', now), '即将重置');
-  assert.equal(formatResetCountdown('2026-12-07T12:46:00.000Z', now), '46m 后重置');
-  assert.equal(formatResetCountdown('2026-12-07T14:15:00.000Z', now), '2h15m 后重置');
-  assert.equal(formatResetCountdown('2026-12-13T10:00:00.000Z', now), '5天22h 后重置');
+  assert.equal(formatResetCountdown(new Date(2026, 11, 7, 12, 0, 30).toISOString(), now), '即将重置');
+  assert.equal(formatResetCountdown(new Date(2026, 11, 7, 11, 55, 0).toISOString(), now), '即将重置');
+  assert.equal(formatResetCountdown(new Date(2026, 11, 7, 12, 46, 0).toISOString(), now), '46m 后重置');
+  assert.equal(formatResetCountdown(new Date(2026, 11, 7, 14, 15, 0).toISOString(), now), '2h15m 后重置');
+  assert.equal(formatResetCountdown(new Date(2026, 11, 13, 10, 0, 0).toISOString(), now), '5天22h 后重置');
 
-  assert.equal(formatRelativeUpdatedAt('2026-12-07T11:59:35.000Z', now), '刚刚');
-  assert.equal(formatRelativeUpdatedAt('2026-12-07T11:58:00.000Z', now), '2m 前');
-  assert.equal(formatRelativeUpdatedAt('2026-12-07T09:00:00.000Z', now), '3h 前');
-  assert.equal(formatRelativeUpdatedAt('2026-12-05T12:00:00.000Z', now), '2天前');
+  assert.equal(formatResetClock(new Date(2026, 11, 7, 14, 15, 0).toISOString(), now), '14:15');
+  assert.equal(formatResetClock(new Date(2026, 11, 13, 10, 5, 0).toISOString(), now), '12/13 10:05');
+
+  assert.equal(formatRelativeUpdatedAt(new Date(now - 25_000).toISOString(), now), '刚刚');
+  assert.equal(formatRelativeUpdatedAt(new Date(now - 120_000).toISOString(), now), '2m 前');
+  assert.equal(formatRelativeUpdatedAt(new Date(now - 3 * 3600_000).toISOString(), now), '3h 前');
+  assert.equal(formatRelativeUpdatedAt(new Date(now - 2 * 86400_000).toISOString(), now), '2天前');
+
+  // Deduplication rules for Codex Pro & Credits
+  assert.equal(shouldShowGroupHeader('Codex Pro', { displayName: 'Codex', planLabel: 'Pro' }), false);
+  assert.equal(shouldShowGroupHeader('Codex', { displayName: 'Codex', planLabel: 'Pro' }), false);
+  assert.equal(shouldShowGroupHeader('Gemini Models', { displayName: 'AGY', planLabel: null }), true);
+
+  assert.deepEqual(
+    formatBalanceMeta({ currency: 'credits', amount: 37186.56, display: '37,186.56', note: 'Credits' }),
+    { label: 'Credits', note: null },
+  );
+  assert.deepEqual(
+    formatBalanceMeta({ currency: 'CNY', amount: 51.89, display: '¥51.89', note: 'deepseek-flash' }),
+    { label: '余额', note: 'deepseek-flash' },
+  );
 
   assert.equal(formatEndpointHost('https://api.deepseek.com/anthropic?token=xyz'), 'api.deepseek.com');
   assert.equal(formatEndpointHost(''), null);
@@ -267,7 +289,7 @@ test('Quota formatting helpers handle thresholds, reset countdowns, relative tim
   );
 });
 
-test('SidebarQuotaPanel renders AGY/Codex/Claude windows, color tones, balances, degraded states, and manual refresh', async () => {
+test('QuotaBoardPanel renders wide-screen responsive grid, full AGY group info, deduplicated Codex/Credits, reset clocks, and manual refresh', async () => {
   const nowMs = Date.now();
   const initialPayload = buildSampleQuotaResponse(nowMs);
   const refreshedPayload: QuotaResponse = {
@@ -280,11 +302,11 @@ test('SidebarQuotaPanel renders AGY/Codex/Claude windows, color tones, balances,
             lowestRemainingPercent: 75,
             groups: [
               {
-                name: 'Gemini',
+                name: 'Gemini Models',
                 windows: [
                   {
                     id: 'agy-gemini-5h',
-                    label: '5h',
+                    label: '5h 额度',
                     remainingPercent: 75,
                     usedPercent: 25,
                     resetAt: new Date(nowMs + 120 * 60_000).toISOString(),
@@ -301,7 +323,7 @@ test('SidebarQuotaPanel renders AGY/Codex/Claude windows, color tones, balances,
     .mockResolvedValueOnce(makeJsonResponse(initialPayload))
     .mockResolvedValueOnce(makeJsonResponse(refreshedPayload));
 
-  render(<SidebarQuotaPanel />);
+  render(<QuotaBoardPanel />);
 
   await waitFor(() => {
     assert.ok(screen.getByTestId('quota-provider-section-agy-local'));
@@ -310,8 +332,17 @@ test('SidebarQuotaPanel renders AGY/Codex/Claude windows, color tones, balances,
   // Verify initial fetch used scope=all without refresh=1.
   assert.deepEqual(mockQuotaGet.mock.calls[0]?.[0], { scope: 'all', refresh: undefined });
 
-  // Verify canonical section order: AGY -> Codex -> Claude (MAC) -> Claude (WIN).
-  const panel = screen.getByTestId('sidebar-quota-panel');
+  // Verify toolbar metadata: node badges (MAC, WIN), low-quota pill, updated label.
+  const panel = screen.getByTestId('quota-board-panel');
+  const grid = screen.getByTestId('quota-board-grid');
+  assert.ok(grid.className.includes('lg:grid-cols-2'));
+  assert.ok(grid.className.includes('xl:grid-cols-3'));
+  assert.ok(within(screen.getByTestId('quota-board-node-badges')).getByText('MAC'));
+  assert.ok(within(screen.getByTestId('quota-board-node-badges')).getByText('WIN'));
+  assert.equal(screen.getByTestId('quota-board-low-pill').textContent, '最低剩余 15%');
+  assert.equal(screen.getByTestId('quota-updated-at').textContent, '更新于 刚刚');
+
+  // Verify canonical card order: AGY -> Codex -> Claude (MAC) -> Claude (WIN).
   const sectionIds = Array.from(panel.querySelectorAll('section[data-provider]')).map((el) =>
     el.getAttribute('data-testid'),
   );
@@ -322,34 +353,37 @@ test('SidebarQuotaPanel renders AGY/Codex/Claude windows, color tones, balances,
     'quota-provider-section-claude-win-1',
   ]);
 
-  // Verify header updated time.
-  assert.equal(screen.getByTestId('quota-updated-at').textContent, '刚刚');
-
-  // Verify AGY groups & color tones (>50 healthy, <20 critical).
+  // Verify AGY full non-truncated group headings, descriptions, and color tones.
   const agySection = screen.getByTestId('quota-provider-section-agy-local');
-  assert.ok(within(agySection).getByText('Gemini'));
-  assert.ok(within(agySection).getByText('Claude & GPT'));
+  assert.ok(within(agySection).getByText('Gemini Models'));
+  assert.ok(within(agySection).getByText('Models within this group: Gemini 4 Neon, Gemini 3 Pro'));
+  assert.ok(within(agySection).getByText('Claude and GPT models'));
+  assert.ok(within(agySection).getByText('Models within this group: Claude Opus, GPT-5'));
   assert.equal(screen.getByTestId('quota-window-bar-agy-gemini-5h').getAttribute('data-tone'), 'healthy');
   assert.equal(screen.getByTestId('quota-window-bar-agy-claude-5h').getAttribute('data-tone'), 'critical');
   assert.ok(within(agySection).getByText('剩 15%'));
-  assert.ok(within(agySection).getByText('即将重置'));
+  assert.ok((screen.getByTestId('quota-window-reset-agy-claude-5h').textContent ?? '').includes('即将重置'));
 
-  // Verify Codex warning tone (38%), healthy weekly window, stale badge, and Credits balance.
+  // Verify Codex omits duplicate "Codex Pro" group title and duplicate "Credits Credits" note, while displaying concrete reset clock.
   const codexSection = screen.getByTestId('quota-provider-section-codex-local');
+  assert.equal(within(codexSection).queryByText('Codex Pro'), null);
+  assert.equal(within(codexSection).getAllByText('Credits').length, 1);
   assert.equal(screen.getByTestId('quota-window-bar-codex-5h').getAttribute('data-tone'), 'warning');
   assert.equal(screen.getByTestId('quota-window-bar-codex-week').getAttribute('data-tone'), 'healthy');
   assert.ok(screen.getByTestId('quota-stale-badge-codex-local'));
-  assert.ok(within(codexSection).getByText('Credits'));
-  assert.ok(within(codexSection).getByText('37,186.6'));
-  assert.ok(within(codexSection).getByText('46m 后重置'));
-  assert.ok(within(codexSection).getByText('5天22h 后重置'));
+  assert.ok(within(codexSection).getByText('37,186.56'));
+  const codex5hResetText = screen.getByTestId('quota-window-reset-codex-5h').textContent ?? '';
+  assert.ok(codex5hResetText.includes('46m 后重置'));
+  assert.ok(codex5hResetText.includes('·'));
+  const codexWeekResetText = screen.getByTestId('quota-window-reset-codex-week').textContent ?? '';
+  assert.ok(codexWeekResetText.includes('5天22h 后重置'));
 
   // Verify Claude MAC balance display & platform badge.
   const claudeMac = screen.getByTestId('quota-provider-section-claude-local');
   assert.equal(screen.getByTestId('quota-platform-badge-claude-local').textContent, 'MAC');
   assert.ok(within(claudeMac).getByText('余额'));
+  assert.ok(within(claudeMac).getByText('deepseek-flash'));
   assert.ok(within(claudeMac).getByText('¥51.89'));
-  assert.ok(within(claudeMac).getByText('含赠金'));
 
   // Verify Claude WIN unsupported muted state strips query params from endpoint and uses WIN badge.
   const claudeWin = screen.getByTestId('quota-provider-section-claude-win-1');
@@ -367,9 +401,10 @@ test('SidebarQuotaPanel renders AGY/Codex/Claude windows, color tones, balances,
     assert.ok(within(screen.getByTestId('quota-provider-section-agy-local')).getByText('剩 75%'));
   });
   assert.deepEqual(mockQuotaGet.mock.calls[1]?.[0], { scope: 'all', refresh: true });
+  assert.equal(screen.queryByTestId('quota-board-low-pill'), null);
 });
 
-test('SidebarQuotaPanel renders unconfigured, auth_expired, error states and supports inline retry', async () => {
+test('QuotaBoardPanel renders unconfigured, auth_expired, error states and supports inline retry', async () => {
   const nowIso = new Date().toISOString();
   mockQuotaGet
     .mockResolvedValueOnce(
@@ -434,11 +469,11 @@ test('SidebarQuotaPanel renders unconfigured, auth_expired, error states and sup
             status: 'ok',
             groups: [
               {
-                name: 'Gemini',
+                name: 'Gemini Models',
                 windows: [
                   {
                     id: 'agy-5h',
-                    label: '5h',
+                    label: '5h 额度',
                     remainingPercent: 90,
                     usedPercent: 10,
                     resetAt: null,
@@ -454,7 +489,7 @@ test('SidebarQuotaPanel renders unconfigured, auth_expired, error states and sup
       }),
     );
 
-  render(<SidebarQuotaPanel />);
+  render(<QuotaBoardPanel />);
 
   await waitFor(() => {
     assert.ok(screen.getByTestId('quota-error-state-agy-local'));
@@ -476,39 +511,54 @@ test('SidebarQuotaPanel renders unconfigured, auth_expired, error states and sup
   assert.deepEqual(mockQuotaGet.mock.calls[1]?.[0], { scope: 'all', refresh: true });
 });
 
-test('SidebarActivityRail shows low-quota warning dot only when lowestQuotaPercent <= 20', () => {
+test('SidebarActivityRail opens QuotaBoard via onOpenQuotaBoard, highlights when activeDockPanel=quota-board, and shows low-quota dot only when <= 20', () => {
+  const onSelectMode = vi.fn();
+  const onOpenQuotaBoard = vi.fn();
   const noop = () => undefined;
+
   const { rerender } = render(
     <SidebarActivityRail
       activeMode="tasks"
-      sidebarVisible
+      sidebarVisible={false}
+      activeDockPanel={null}
       lowestQuotaPercent={null}
-      onSelectMode={noop}
+      onSelectMode={onSelectMode}
+      onOpenQuotaBoard={onOpenQuotaBoard}
       onNewTerminal={noop}
       onToggleSidebar={noop}
     />,
   );
 
   assert.equal(screen.queryByTestId('rail-quota-alert-dot'), null);
+  assert.equal(screen.queryByTestId('rail-active-bar-quota'), null);
+
+  fireEvent.click(screen.getByTestId('rail-mode-quota'));
+  assert.equal(onOpenQuotaBoard.mock.calls.length, 1);
+  assert.equal(onSelectMode.mock.calls.length, 0);
 
   rerender(
     <SidebarActivityRail
       activeMode="tasks"
-      sidebarVisible
+      sidebarVisible={false}
+      activeDockPanel="groupChat"
       lowestQuotaPercent={21}
-      onSelectMode={noop}
+      onSelectMode={onSelectMode}
+      onOpenQuotaBoard={onOpenQuotaBoard}
       onNewTerminal={noop}
       onToggleSidebar={noop}
     />,
   );
   assert.equal(screen.queryByTestId('rail-quota-alert-dot'), null);
+  assert.equal(screen.queryByTestId('rail-active-bar-quota'), null);
 
   rerender(
     <SidebarActivityRail
       activeMode="tasks"
-      sidebarVisible
+      sidebarVisible={false}
+      activeDockPanel="quota-board"
       lowestQuotaPercent={20}
-      onSelectMode={noop}
+      onSelectMode={onSelectMode}
+      onOpenQuotaBoard={onOpenQuotaBoard}
       onNewTerminal={noop}
       onToggleSidebar={noop}
     />,
@@ -516,13 +566,16 @@ test('SidebarActivityRail shows low-quota warning dot only when lowestQuotaPerce
   const warnDot = screen.getByTestId('rail-quota-alert-dot');
   assert.equal(warnDot.getAttribute('data-severity'), 'warning');
   assert.equal(screen.getByTestId('rail-mode-quota').getAttribute('title'), '额度（最低剩余 20%）');
+  assert.ok(screen.getByTestId('rail-active-bar-quota'));
 
   rerender(
     <SidebarActivityRail
-      activeMode="quota"
+      activeMode="tasks"
       sidebarVisible
+      activeDockPanel="quota-board"
       lowestQuotaPercent={8}
-      onSelectMode={noop}
+      onSelectMode={onSelectMode}
+      onOpenQuotaBoard={onOpenQuotaBoard}
       onNewTerminal={noop}
       onToggleSidebar={noop}
     />,

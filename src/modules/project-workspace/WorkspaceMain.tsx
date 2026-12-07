@@ -37,6 +37,9 @@ import {
   GROUP_CHAT_PANEL_ID,
   GroupChatDockPanel,
   KanbanDockPanel,
+  QUOTA_BOARD_PANEL_ID,
+  QuotaBoardDockPanel,
+  QuotaBoardDockTab,
   TEAM_BOARD_PANEL_ID,
   TeamBoardDockPanel,
   TeamBoardDockTab,
@@ -67,6 +70,7 @@ type WorkspaceMainProps = {
 const DOCK_COMPONENTS = {
   kanban: KanbanDockPanel,
   'team-board': TeamBoardDockPanel,
+  'quota-board': QuotaBoardDockPanel,
   groupChat: GroupChatDockPanel,
   terminal: TerminalDockPanel,
   file: FileDockPanel,
@@ -74,6 +78,7 @@ const DOCK_COMPONENTS = {
 
 const DOCK_TAB_COMPONENTS = {
   'team-board': TeamBoardDockTab,
+  'quota-board': QuotaBoardDockTab,
 };
 
 const EMPTY_PROJECTS: Project[] = [];
@@ -531,6 +536,28 @@ function WorkspaceMain({
       position: referenceGroup ? { referenceGroup: referenceGroup.id } : undefined,
     });
     notifyActiveDockPanel('team-board');
+  }, []);
+
+  const openQuotaBoard = useCallback(() => {
+    const api = dockApiRef.current;
+    if (!api) return;
+
+    const existing = api.getPanel(QUOTA_BOARD_PANEL_ID);
+    if (existing) {
+      existing.api.setActive();
+      notifyActiveDockPanel('quota-board');
+      return;
+    }
+
+    const referenceGroup = api.activeGroup ?? api.groups[0];
+    api.addPanel({
+      id: QUOTA_BOARD_PANEL_ID,
+      component: 'quota-board',
+      tabComponent: 'quota-board',
+      title: '额度',
+      position: referenceGroup ? { referenceGroup: referenceGroup.id } : undefined,
+    });
+    notifyActiveDockPanel('quota-board');
   }, []);
 
   const groupChat = useGroupChatOptional();
@@ -1296,6 +1323,7 @@ function WorkspaceMain({
     return registerWorkspaceActions({
       openKanban,
       openTeamBoard,
+      openQuotaBoard,
       openNewTerminal: openPlainShellTerminal,
       openSettings: onShowSettings,
       openTaskFile,
@@ -1308,6 +1336,7 @@ function WorkspaceMain({
     onShowSettings,
     openKanban,
     openPlainShellTerminal,
+    openQuotaBoard,
     openTaskFile,
     openTaskSession,
     openTeamBoard,
@@ -1392,8 +1421,8 @@ function WorkspaceMain({
   }, [newSessionTrigger, openNewTerminal, selectedProject]);
 
   const dockActions = useMemo(
-    () => ({ isMobile, openKanban, openTeamBoard, openGroupChat, openNewTerminal }),
-    [isMobile, openGroupChat, openKanban, openNewTerminal, openTeamBoard],
+    () => ({ isMobile, openKanban, openTeamBoard, openQuotaBoard, openGroupChat, openNewTerminal }),
+    [isMobile, openGroupChat, openKanban, openNewTerminal, openQuotaBoard, openTeamBoard],
   );
 
   const handleDockReady = useCallback(

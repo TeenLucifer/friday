@@ -6,9 +6,8 @@ export {
   type SidebarMode,
 } from '@/modules/sidebar/SidebarActivityRail';
 export {
-  default as SidebarQuotaPanel,
-  SidebarQuotaHeaderActions,
-} from '@/modules/sidebar/SidebarQuotaPanel';
+  default as QuotaBoardPanel,
+} from '@/modules/sidebar/QuotaBoardPanel';
 export {
   useQuotaSnapshot,
   fetchQuotaSnapshot,

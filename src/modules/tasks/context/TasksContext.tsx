@@ -51,6 +51,7 @@ export type NodeTaskSnapshot = {
 export type TaskWorkspaceActions = {
   openKanban: () => void;
   openTeamBoard?: () => void;
+  openQuotaBoard?: () => void;
   openNewTerminal?: () => void;
   openSettings?: (tab?: SettingsMainTab) => void;
   openTaskFile: (filePath: string, nodeId?: string) => void;
@@ -171,6 +172,7 @@ type TasksContextValue = {
 const DEFAULT_ACTIONS: TaskWorkspaceActions = {
   openKanban: () => undefined,
   openTeamBoard: () => undefined,
+  openQuotaBoard: () => undefined,
   openNewTerminal: () => undefined,
   openTaskFile: () => undefined,
   openTaskSession: () => undefined,
@@ -806,6 +808,7 @@ export function TasksProvider({ children }: { children: ReactNode }) {
   const workspaceActions = useMemo<TaskWorkspaceActions>(() => ({
     openKanban: () => actionsRef.current.openKanban(),
     openTeamBoard: () => actionsRef.current.openTeamBoard?.(),
+    openQuotaBoard: () => actionsRef.current.openQuotaBoard?.(),
     openNewTerminal: () => actionsRef.current.openNewTerminal?.(),
     openSettings: (tab) => actionsRef.current.openSettings?.(tab),
     openTaskFile: (filePath, nodeId) => actionsRef.current.openTaskFile(filePath, nodeId),

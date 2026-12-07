@@ -1,0 +1,434 @@
+import { useEffect, useMemo, useState } from 'react';
+import { RefreshCw } from 'lucide-react';
+
+import { useQuotaSnapshot } from '@/modules/sidebar/hooks/useQuotaSnapshot';
+import {
+  formatBalanceMeta,
+  formatEndpointHost,
+  formatRelativeUpdatedAt,
+  formatResetClock,
+  formatResetCountdown,
+  getQuotaBarTone,
+  shouldShowGroupHeader,
+  sortQuotaItems,
+  type QuotaBarTone,
+} from '@/modules/sidebar/utils/quotaFormat';
+import { formatPlatformBadge, isRemoteNodeId } from '@/shared/nodeRouting';
+import { PixelQuotaIcon } from '@/shared/ui';
+import type {
+  ProviderQuotaSnapshot,
+  QuotaBalanceSnapshot,
+  QuotaWindowSnapshot,
+} from '@/shared/types';
+
+function getBarFillClass(tone: QuotaBarTone): string {
+  if (tone === 'healthy') return 'bg-emerald-500';
+  if (tone === 'warning') return 'bg-amber-500';
+  return 'bg-rose-500';
+}
+
+function getPercentTextClass(tone: QuotaBarTone): string {
+  if (tone === 'warning') return 'text-amber-600 dark:text-amber-400';
+  if (tone === 'critical') return 'text-rose-600 dark:text-rose-400';
+  return 'text-emerald-600 dark:text-emerald-400';
+}
+
+function QuotaWindowRow({
+  windowItem,
+  nowMs,
+}: {
+  windowItem: QuotaWindowSnapshot;
+  nowMs: number;
+}) {
+  const clampedPercent = Math.max(0, Math.min(100, Math.round(windowItem.remainingPercent)));
+  const tone = getQuotaBarTone(windowItem.remainingPercent);
+  const countdown = formatResetCountdown(windowItem.resetAt, nowMs);
+  const resetClock = formatResetClock(windowItem.resetAt, nowMs);
+  const resetSummary = countdown && resetClock
+    ? `${countdown} · ${resetClock}`
+    : countdown || resetClock;
+
+  return (
+    <div data-testid={`quota-window-${windowItem.id}`} className="space-y-1.5">
+      <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-0.5 text-xs">
+        <div className="flex items-baseline gap-2">
+          <span className="font-medium text-foreground/90">{windowItem.label}</span>
+          <span
+            data-testid={`quota-window-pct-${windowItem.id}`}
+            data-tone={tone}
+            className={`font-semibold tabular-nums ${getPercentTextClass(tone)}`}
+          >
+            剩 {clampedPercent}%
+          </span>
+        </div>
+        {resetSummary && (
+          <span
+            data-testid={`quota-window-reset-${windowItem.id}`}
+            className="text-[11px] tabular-nums text-muted-foreground"
+          >
+            {resetSummary}
+          </span>
+        )}
+      </div>
+      <div className="h-1.5 w-full overflow-hidden rounded-full bg-muted/85">
+        <div
+          data-testid={`quota-window-bar-${windowItem.id}`}
+          data-tone={tone}
+          className={`h-full rounded-full transition-[width] duration-200 ${getBarFillClass(tone)}`}
+          style={{ width: `${clampedPercent}%` }}
+        />
+      </div>
+    </div>
+  );
+}
+
+function QuotaBalanceMetric({ balance }: { balance: QuotaBalanceSnapshot }) {
+  const { label, note } = formatBalanceMeta(balance);
+
+  return (
+    <div
+      data-testid={`quota-balance-${balance.currency.toLowerCase()}`}
+      className="flex items-baseline justify-between gap-3"
+    >
+      <div className="flex min-w-0 flex-wrap items-baseline gap-1.5">
+        <span className="text-xs font-medium text-muted-foreground">{label}</span>
+        {note && (
+          <span className="rounded-[3px] bg-muted/70 px-1.5 py-0.5 text-[11px] leading-none text-muted-foreground">
+            {note}
+          </span>
+        )}
+      </div>
+      <span className="shrink-0 text-xl font-semibold tabular-nums tracking-tight text-foreground">
+        {balance.display}
+      </span>
+    </div>
+  );
+}
+
+function ProviderQuotaCard({
+  item,
+  nowMs,
+  isRefreshing,
+  onRetry,
+}: {
+  item: ProviderQuotaSnapshot;
+  nowMs: number;
+  isRefreshing: boolean;
+  onRetry: () => void;
+}) {
+  const platformBadge = formatPlatformBadge(item.platform, isRemoteNodeId(item.nodeId));
+  const endpointHost = formatEndpointHost(item.endpoint);
+  const itemKey = `${item.provider}-${item.nodeId}`;
+
+  return (
+    <section
+      data-testid={`quota-provider-section-${itemKey}`}
+      data-provider={item.provider}
+      data-status={item.status}
+      className="flex flex-col gap-4 rounded-lg border border-border/70 bg-card/60 p-4"
+    >
+      {/* Card Header: Provider + Plan + Stale + Node Platform Badge */}
+      <div className="flex items-center justify-between gap-3 border-b border-border/50 pb-2.5">
+        <div className="flex min-w-0 flex-wrap items-center gap-2">
+          <h2 className="text-[15px] font-semibold tracking-tight text-foreground">
+            {item.displayName}
+          </h2>
+          {item.planLabel && (
+            <span className="rounded-[3px] border border-border/60 bg-muted/70 px-1.5 py-0.5 text-[11px] font-medium leading-none text-muted-foreground">
+              {item.planLabel}
+            </span>
+          )}
+        </div>
+
+        <div className="flex shrink-0 items-center gap-1.5">
+          {item.stale && (
+            <span
+              data-testid={`quota-stale-badge-${itemKey}`}
+              title="当前展示的是缓存数据"
+              className="rounded-[3px] bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium leading-none text-amber-600 dark:text-amber-400"
+            >
+              缓存
+            </span>
+          )}
+          <span
+            data-testid={`quota-platform-badge-${itemKey}`}
+            title={item.nodeName || platformBadge}
+            className="font-pixel shrink-0 rounded-[2px] border border-border/60 bg-muted/60 px-1.5 py-0.5 text-[9px] leading-none text-muted-foreground"
+          >
+            {platformBadge}
+          </span>
+        </div>
+      </div>
+
+      {/* Status-dependent Body */}
+      {item.status === 'ok' ? (
+        <div className="space-y-4">
+          {item.groups.length > 0 && (
+            <div className="space-y-4">
+              {item.groups.map((group, groupIdx) => {
+                const showName = shouldShowGroupHeader(group.name, item);
+                const description = group.description?.trim() || null;
+
+                return (
+                  <div
+                    key={`${group.name || 'group'}-${groupIdx}`}
+                    className={groupIdx > 0 ? 'space-y-2.5 border-t border-border/40 pt-3.5' : 'space-y-2.5'}
+                  >
+                    {(showName || description) && (
+                      <div className="space-y-0.5">
+                        {showName && (
+                          <div className="text-[13px] font-medium text-foreground">
+                            {group.name}
+                          </div>
+                        )}
+                        {description && (
+                          <p className="text-[11px] leading-relaxed text-muted-foreground">
+                            {description}
+                          </p>
+                        )}
+                      </div>
+                    )}
+                    <div className="space-y-2.5">
+                      {group.windows.map((windowItem) => (
+                        <QuotaWindowRow
+                          key={windowItem.id}
+                          windowItem={windowItem}
+                          nowMs={nowMs}
+                        />
+                      ))}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+          {item.balances.length > 0 && (
+            <div
+              className={
+                item.groups.length > 0
+                  ? 'space-y-2.5 border-t border-border/50 pt-3.5'
+                  : 'space-y-2.5'
+              }
+            >
+              {item.balances.map((balance, idx) => (
+                <QuotaBalanceMetric
+                  key={`${balance.currency}-${idx}`}
+                  balance={balance}
+                />
+              ))}
+            </div>
+          )}
+
+          {item.groups.length === 0 && item.balances.length === 0 && (
+            <p className="text-xs text-muted-foreground">暂无额度明细</p>
+          )}
+        </div>
+      ) : item.status === 'unsupported' || item.status === 'unconfigured' ? (
+        <div
+          data-testid={`quota-muted-state-${itemKey}`}
+          className="space-y-1 text-xs text-muted-foreground"
+        >
+          <p className="leading-relaxed">
+            {item.errorMessage?.trim()
+              || (item.status === 'unsupported' ? '当前通道不支持额度查询' : '未检测到本地配置')}
+          </p>
+          {endpointHost && (
+            <p
+              className="break-all font-mono text-[11px] text-muted-foreground/80"
+              title={item.endpoint ?? undefined}
+            >
+              {endpointHost}
+            </p>
+          )}
+        </div>
+      ) : (
+        <div
+          data-testid={`quota-error-state-${itemKey}`}
+          className="flex items-start justify-between gap-3 text-xs"
+        >
+          <p className="min-w-0 leading-relaxed text-rose-600/90 dark:text-rose-400/90">
+            {item.errorMessage?.trim()
+              || (item.status === 'auth_expired' ? '登录凭证已过期，请重新登录' : '额度查询失败')}
+          </p>
+          <button
+            type="button"
+            data-testid={`quota-retry-btn-${itemKey}`}
+            disabled={isRefreshing}
+            onClick={onRetry}
+            className="shrink-0 rounded-md border border-border bg-background px-2 py-1 text-[11px] font-medium text-foreground transition-colors hover:bg-accent disabled:opacity-45"
+          >
+            重试
+          </button>
+        </div>
+      )}
+    </section>
+  );
+}
+
+/** Wide-screen Dockview panel displaying live Coding Agent quota snapshots (AGY / Codex / Claude). */
+export default function QuotaBoardPanel() {
+  const { data, isLoading, isRefreshing, error, refresh } = useQuotaSnapshot({
+    autoFetch: true,
+    silent: false,
+  });
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  useEffect(() => {
+    const id = window.setInterval(() => setNowMs(Date.now()), 30_000);
+    return () => window.clearInterval(id);
+  }, []);
+
+  const items = data?.items;
+  const sortedItems = useMemo(
+    () => (items ? sortQuotaItems(items) : []),
+    [items],
+  );
+
+  const nodeBadges = useMemo(() => {
+    const seen = new Set<string>();
+    const badges: string[] = [];
+    for (const item of sortedItems) {
+      const badge = formatPlatformBadge(item.platform, isRemoteNodeId(item.nodeId));
+      if (!seen.has(badge)) {
+        seen.add(badge);
+        badges.push(badge);
+      }
+    }
+    return badges;
+  }, [sortedItems]);
+
+  const updatedLabel = formatRelativeUpdatedAt(data?.queriedAt, nowMs);
+  const lowestPercent = data?.lowestRemainingPercent ?? null;
+  const isLowQuota = typeof lowestPercent === 'number' && Number.isFinite(lowestPercent) && lowestPercent <= 20;
+
+  return (
+    <div
+      data-testid="quota-board-panel"
+      className="flex h-full min-h-0 flex-col overflow-hidden bg-background"
+    >
+      {/* Single-row top toolbar aligned with TeamBoard / KanbanBoard */}
+      <header className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border bg-card/60 px-4 py-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="flex items-center gap-2">
+            <PixelQuotaIcon className="h-4 w-4 shrink-0 text-foreground/85" />
+            <h1 className="text-sm font-semibold tracking-tight text-foreground">额度</h1>
+          </div>
+
+          {nodeBadges.length > 0 && (
+            <div className="flex items-center gap-1" data-testid="quota-board-node-badges">
+              {nodeBadges.map((badge) => (
+                <span
+                  key={badge}
+                  className="font-pixel rounded-[2px] border border-border/60 bg-muted/60 px-1.5 py-0.5 text-[9px] leading-none text-muted-foreground"
+                >
+                  {badge}
+                </span>
+              ))}
+            </div>
+          )}
+
+          {isLowQuota && (
+            <span
+              data-testid="quota-board-low-pill"
+              className={`rounded-[3px] px-1.5 py-0.5 text-[11px] font-medium tabular-nums leading-none ${
+                lowestPercent < 10
+                  ? 'bg-rose-500/15 text-rose-600 dark:text-rose-400'
+                  : 'bg-amber-500/15 text-amber-600 dark:text-amber-400'
+              }`}
+            >
+              最低剩余 {Math.max(0, Math.round(lowestPercent))}%
+            </span>
+          )}
+        </div>
+
+        <div className="flex items-center gap-2.5">
+          {updatedLabel && (
+            <span
+              data-testid="quota-updated-at"
+              className="text-xs tabular-nums text-muted-foreground"
+            >
+              更新于 {updatedLabel}
+            </span>
+          )}
+          <button
+            type="button"
+            data-testid="quota-refresh-btn"
+            aria-label="刷新额度"
+            title="刷新额度"
+            disabled={isRefreshing}
+            onClick={() => void refresh()}
+            className="inline-flex h-7 items-center gap-1.5 rounded-md border border-border bg-background px-2.5 text-xs font-medium text-muted-foreground transition-colors hover:border-primary/50 hover:text-foreground disabled:opacity-50"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${isRefreshing ? 'animate-spin' : ''}`} />
+            <span>刷新</span>
+          </button>
+        </div>
+      </header>
+
+      {/* Responsive full-width quota grid */}
+      <div className="min-h-0 flex-1 overflow-y-auto px-5 py-4">
+        <div className="mx-auto max-w-[1360px]">
+          {isLoading && !data ? (
+            <div
+              data-testid="quota-loading-skeleton"
+              className="grid grid-cols-1 gap-4 lg:grid-cols-2 xl:grid-cols-3"
+            >
+              {[0, 1, 2].map((index) => (
+                <div
+                  key={index}
+                  className="space-y-3 rounded-lg border border-border/60 bg-card/50 p-4"
+                >
+                  <div className="flex items-center justify-between">
+                    <div className="h-4 w-24 animate-pulse rounded bg-muted/70" />
+                    <div className="h-4 w-10 animate-pulse rounded bg-muted/60" />
+                  </div>
+                  <div className="h-1.5 w-full animate-pulse rounded-full bg-muted/70" />
+                  <div className="h-1.5 w-4/5 animate-pulse rounded-full bg-muted/60" />
+                </div>
+              ))}
+            </div>
+          ) : error && !data ? (
+            <div
+              data-testid="quota-top-error"
+              className="flex flex-col items-start gap-3 rounded-lg border border-border/70 bg-card/60 p-4 text-xs"
+            >
+              <p className="text-rose-600/90 dark:text-rose-400/90">{error}</p>
+              <button
+                type="button"
+                data-testid="quota-top-retry-btn"
+                disabled={isRefreshing}
+                onClick={() => void refresh()}
+                className="rounded-md border border-border bg-background px-2.5 py-1 text-xs font-medium text-foreground transition-colors hover:bg-accent disabled:opacity-50"
+              >
+                重试
+              </button>
+            </div>
+          ) : sortedItems.length === 0 ? (
+            <div
+              data-testid="quota-empty-state"
+              className="flex h-44 items-center justify-center text-xs text-muted-foreground"
+            >
+              暂未检测到可用的 Coding Agent 额度信息
+            </div>
+          ) : (
+            <div
+              data-testid="quota-board-grid"
+              className="grid grid-cols-1 items-start gap-4 lg:grid-cols-2 xl:grid-cols-3"
+            >
+              {sortedItems.map((item) => (
+                <ProviderQuotaCard
+                  key={`${item.provider}:${item.nodeId}`}
+                  item={item}
+                  nowMs={nowMs}
+                  isRefreshing={isRefreshing}
+                  onRetry={() => void refresh()}
+                />
+              ))}
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}

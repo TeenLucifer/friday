@@ -8,6 +8,7 @@ import { resetUserPreferences, writeUserPreference } from '@/shared/userSettings
 const mockOpenGroupChat = vi.fn();
 const mockOpenKanban = vi.fn();
 const mockOpenTeamBoard = vi.fn();
+const mockOpenQuotaBoard = vi.fn();
 const mockOpenNewTerminal = vi.fn();
 const mockOpenRepoDrawer = vi.fn();
 
@@ -31,6 +32,7 @@ vi.mock('@/modules/tasks', () => ({
     workspaceActions: {
       openKanban: mockOpenKanban,
       openTeamBoard: mockOpenTeamBoard,
+      openQuotaBoard: mockOpenQuotaBoard,
       openNewTerminal: mockOpenNewTerminal,
     },
   }),
@@ -93,6 +95,7 @@ beforeEach(() => {
   mockOpenGroupChat.mockReset();
   mockOpenKanban.mockReset();
   mockOpenTeamBoard.mockReset();
+  mockOpenQuotaBoard.mockReset();
   mockOpenNewTerminal.mockReset();
   mockOpenRepoDrawer.mockReset();
 });
@@ -290,21 +293,21 @@ test('Activity Rail supports VS Code re-click-to-collapse, auto-expand on Search
   fireEvent.click(screen.getByTestId('rail-new-terminal'));
   expect(mockOpenNewTerminal).toHaveBeenCalledTimes(1);
 
-  // Clicking Quota opens the left drawer in 'quota' mode without hijacking Dockview, and re-clicking collapses it.
-  const kanbanCallsBeforeQuota = mockOpenKanban.mock.calls.length;
-  const chatCallsBeforeQuota = mockOpenGroupChat.mock.calls.length;
-  const teamCallsBeforeQuota = mockOpenTeamBoard.mock.calls.length;
+  // Clicking Quota opens the right Dockview 'quota-board' tab without changing the left drawer state,
+  // and activating 'quota-board' highlights rail-mode-quota without forcing the left drawer open/switched.
+  const drawerCollapsedBeforeQuota = drawer.getAttribute('data-collapsed');
+  const drawerModeBeforeQuota = inner.getAttribute('data-mode');
   fireEvent.click(screen.getByTestId('rail-mode-quota'));
-  expect(drawer.getAttribute('data-collapsed')).toBe('false');
-  expect(inner.getAttribute('data-mode')).toBe('quota');
-  expect(screen.getByTestId('rail-active-bar-quota')).toBeTruthy();
-  expect(mockOpenKanban).toHaveBeenCalledTimes(kanbanCallsBeforeQuota);
-  expect(mockOpenGroupChat).toHaveBeenCalledTimes(chatCallsBeforeQuota);
-  expect(mockOpenTeamBoard).toHaveBeenCalledTimes(teamCallsBeforeQuota);
+  expect(mockOpenQuotaBoard).toHaveBeenCalledTimes(1);
+  expect(drawer.getAttribute('data-collapsed')).toBe(drawerCollapsedBeforeQuota);
+  expect(inner.getAttribute('data-mode')).toBe(drawerModeBeforeQuota);
 
-  fireEvent.click(screen.getByTestId('rail-mode-quota'));
-  expect(drawer.getAttribute('data-collapsed')).toBe('true');
-  expect(screen.queryByTestId('rail-active-bar-quota')).toBeNull();
+  act(() => {
+    window.dispatchEvent(new CustomEvent('workbench:active-dock-panel', { detail: { component: 'quota-board' } }));
+  });
+  expect(screen.getByTestId('rail-active-bar-quota')).toBeTruthy();
+  expect(drawer.getAttribute('data-collapsed')).toBe(drawerCollapsedBeforeQuota);
+  expect(inner.getAttribute('data-mode')).toBe(drawerModeBeforeQuota);
 });
 
 test('Opening a panel from Home shortcut buttons auto-expands the matching left drawer mode', () => {

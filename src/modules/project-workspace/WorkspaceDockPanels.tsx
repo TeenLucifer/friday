@@ -12,6 +12,7 @@ import { TeamBoard } from '@/modules/agents';
 import { CodeEditor } from '@/modules/code-editor';
 import { GroupChatPanel, useGroupChatOptional } from '@/modules/group-chat';
 import { useNodes } from '@/modules/nodes';
+import { QuotaBoardPanel } from '@/modules/sidebar';
 import { KanbanBoard, useTasks } from '@/modules/tasks';
 import type { TerminalFileLinkTarget } from '@/modules/shell';
 import WorkspaceErrorBoundary from '@/modules/project-workspace/WorkspaceErrorBoundary';
@@ -24,6 +25,7 @@ import {
   PixelChatIcon,
   PixelKanbanIcon,
   PixelPokeBallBrandMark,
+  PixelQuotaIcon,
   PixelUsersIcon,
 } from '@/shared/ui';
 
@@ -54,11 +56,13 @@ export type FileDockParams = {
 
 export const GROUP_CHAT_PANEL_ID = 'group-chat';
 export const TEAM_BOARD_PANEL_ID = 'team-board';
+export const QUOTA_BOARD_PANEL_ID = 'quota-board';
 
 export type DockActions = {
   isMobile?: boolean;
   openKanban: () => void;
   openTeamBoard?: () => void;
+  openQuotaBoard?: () => void;
   openGroupChat: () => void;
   openNewTerminal: (options?: {
     groupId?: string;
@@ -75,6 +79,7 @@ const DockActionsContext = createContext<DockActions>({
   isMobile: false,
   openKanban: () => undefined,
   openTeamBoard: () => undefined,
+  openQuotaBoard: () => undefined,
   openGroupChat: () => undefined,
   openNewTerminal: () => undefined,
 });
@@ -130,6 +135,43 @@ export function TeamBoardDockPanel({ api }: IDockviewPanelProps) {
     >
       <WorkspaceErrorBoundary showDetails>
         <TeamBoard />
+      </WorkspaceErrorBoundary>
+    </div>
+  );
+}
+
+/** Custom Dockview tab header for the Quota Board panel showing the pixel quota icon. */
+export function QuotaBoardDockTab({ api }: IDockviewPanelHeaderProps) {
+  return (
+    <div className="dv-default-tab flex items-center gap-1.5">
+      <PixelQuotaIcon className="h-3.5 w-3.5 shrink-0 opacity-85" />
+      <span className="dv-default-tab-content">{api.title ?? '额度'}</span>
+      <button
+        type="button"
+        className="dv-default-tab-action"
+        aria-label="关闭额度"
+        onClick={(event) => {
+          event.stopPropagation();
+          api.close();
+        }}
+      >
+        ×
+      </button>
+    </div>
+  );
+}
+
+/** Dockview content renderer for the wide-screen Coding Agent Quota Board. */
+export function QuotaBoardDockPanel({ api }: IDockviewPanelProps) {
+  return (
+    <div
+      className="h-full w-full overflow-hidden bg-background"
+      onMouseDownCapture={() => {
+        if (!api.isGroupActive) api.setActive();
+      }}
+    >
+      <WorkspaceErrorBoundary showDetails>
+        <QuotaBoardPanel />
       </WorkspaceErrorBoundary>
     </div>
   );
@@ -397,7 +439,9 @@ export function DockHeaderActions({ containerApi, group, activePanel }: IDockvie
   const isKanbanActive = activePanel?.id === 'kanban' || activeComponent === 'kanban';
   const isTeamBoardActive =
     activePanel?.id === TEAM_BOARD_PANEL_ID || activeComponent === 'team-board';
-  const canSplit = !isGroupChatActive && !isKanbanActive && !isTeamBoardActive;
+  const isQuotaBoardActive =
+    activePanel?.id === QUOTA_BOARD_PANEL_ID || activeComponent === 'quota-board';
+  const canSplit = !isGroupChatActive && !isKanbanActive && !isTeamBoardActive && !isQuotaBoardActive;
   const canToggleMaximize = groupCount > 1 || maximized;
 
   useEffect(() => {

@@ -1,5 +1,9 @@
 import { isRemoteNodeId } from '@/shared/nodeRouting';
-import type { ProviderQuotaSnapshot, QuotaProviderId } from '@/shared/types';
+import type {
+  ProviderQuotaSnapshot,
+  QuotaBalanceSnapshot,
+  QuotaProviderId,
+} from '@/shared/types';
 
 export type QuotaBarTone = 'healthy' | 'warning' | 'critical';
 
@@ -8,6 +12,14 @@ const PROVIDER_ORDER: Record<QuotaProviderId, number> = {
   codex: 1,
   claude: 2,
 };
+
+function padTwo(value: number): string {
+  return String(value).padStart(2, '0');
+}
+
+function normalizeLabel(value: string | null | undefined): string {
+  return (value ?? '').trim().replace(/\s+/g, ' ').toLowerCase();
+}
 
 /** Maps remaining percentage onto color thresholds: >50% healthy, 20-50% warning, <20% critical. */
 export function getQuotaBarTone(remainingPercent: number): QuotaBarTone {
@@ -43,6 +55,64 @@ export function formatResetCountdown(
     return minutes > 0 ? `${hours}h${minutes}m 后重置` : `${hours}h 后重置`;
   }
   return `${minutes}m 后重置`;
+}
+
+/** Formats an ISO reset timestamp into a concrete local wall-clock time (`HH:mm` today, else `MM/DD HH:mm`). */
+export function formatResetClock(
+  resetAt: string | null | undefined,
+  nowMs: number = Date.now(),
+): string | null {
+  if (!resetAt) return null;
+  const targetMs = Date.parse(resetAt);
+  if (Number.isNaN(targetMs)) return null;
+
+  const target = new Date(targetMs);
+  const now = new Date(nowMs);
+  const timePart = `${padTwo(target.getHours())}:${padTwo(target.getMinutes())}`;
+  const isSameDay =
+    target.getFullYear() === now.getFullYear()
+    && target.getMonth() === now.getMonth()
+    && target.getDate() === now.getDate();
+
+  if (isSameDay) {
+    return timePart;
+  }
+  return `${padTwo(target.getMonth() + 1)}/${padTwo(target.getDate())} ${timePart}`;
+}
+
+/** Returns false when a group heading merely duplicates the card header (e.g. `Codex` + `Pro` -> `Codex Pro`). */
+export function shouldShowGroupHeader(
+  groupName: string | undefined,
+  item: Pick<ProviderQuotaSnapshot, 'displayName' | 'planLabel'>,
+): boolean {
+  const normalizedGroup = normalizeLabel(groupName);
+  if (!normalizedGroup) return false;
+  const normalizedDisplay = normalizeLabel(item.displayName);
+  if (normalizedGroup === normalizedDisplay) return false;
+  const normalizedPlan = normalizeLabel(item.planLabel);
+  if (normalizedPlan && normalizedGroup === `${normalizedDisplay} ${normalizedPlan}`) {
+    return false;
+  }
+  return true;
+}
+
+/** Resolves display label and non-redundant note for a balance entry (avoids duplicate `Credits Credits`). */
+export function formatBalanceMeta(balance: QuotaBalanceSnapshot): {
+  label: string;
+  note: string | null;
+} {
+  const normalizedCurrency = normalizeLabel(balance.currency);
+  const label = normalizedCurrency === 'credits' ? 'Credits' : '余额';
+  const rawNote = balance.note?.trim() ?? '';
+  const normalizedNote = normalizeLabel(rawNote);
+  if (
+    !rawNote
+    || normalizedNote === normalizeLabel(label)
+    || normalizedNote === normalizedCurrency
+  ) {
+    return { label, note: null };
+  }
+  return { label, note: rawNote };
 }
 
 /** Formats a snapshot update timestamp into a compact relative label (`刚刚`, `2m 前`, `1h 前`). */

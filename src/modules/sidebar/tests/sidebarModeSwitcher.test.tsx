@@ -364,7 +364,7 @@ test('Mobile SidebarContent retains top segmented [ 聊天 | 团队 | 项目 ] s
   assert.equal(switcherTabs[0]?.getAttribute('data-testid'), 'sidebar-mode-chat');
   assert.equal(switcherTabs[1]?.getAttribute('data-testid'), 'sidebar-mode-agents');
   assert.equal(switcherTabs[2]?.getAttribute('data-testid'), 'sidebar-mode-tasks');
-  assert.equal(switcherTabs[3]?.getAttribute('data-testid'), 'sidebar-mode-quota');
+  assert.equal(switcherTabs.length, 3);
   assert.equal(screen.getByTestId('sidebar-chat-unread-badge').textContent, '5');
   assert.ok(screen.getByTestId('node-switcher-trigger'));
   assert.ok(screen.getByTestId('sidebar-inline-search-toggle'));
@@ -393,6 +393,7 @@ test('Mobile SidebarContent retains top segmented [ 聊天 | 团队 | 项目 ] s
 test('SidebarActivityRail trims upper navigation to 3 core icons (Chat -> Team -> Projects) without search button and normalizes legacy kanban mode', () => {
   const onSelectMode = vi.fn();
   const onOpenKanban = vi.fn();
+  const onOpenQuotaBoard = vi.fn();
   const onNewTerminal = vi.fn();
   const onToggleSidebar = vi.fn();
 
@@ -400,7 +401,6 @@ test('SidebarActivityRail trims upper navigation to 3 core icons (Chat -> Team -
   assert.equal(normalizeSidebarMode('projects'), 'tasks');
   assert.equal(normalizeSidebarMode('agents'), 'agents');
   assert.equal(normalizeSidebarMode('chat'), 'chat');
-  assert.equal(normalizeSidebarMode('quota'), 'quota');
 
   const { rerender } = render(
     <SidebarActivityRail
@@ -408,6 +408,7 @@ test('SidebarActivityRail trims upper navigation to 3 core icons (Chat -> Team -
       sidebarVisible
       onSelectMode={onSelectMode}
       onOpenKanban={onOpenKanban}
+      onOpenQuotaBoard={onOpenQuotaBoard}
       onNewTerminal={onNewTerminal}
       onToggleSidebar={onToggleSidebar}
     />,
@@ -457,6 +458,8 @@ test('SidebarActivityRail trims upper navigation to 3 core icons (Chat -> Team -
 
   fireEvent.click(screen.getByTestId('rail-mode-agents'));
   assert.equal(onSelectMode.mock.calls[1]?.[0], 'agents');
+  fireEvent.click(screen.getByTestId('rail-mode-quota'));
+  assert.equal(onOpenQuotaBoard.mock.calls.length, 1);
   fireEvent.click(screen.getByTestId('rail-new-terminal'));
   assert.equal(onNewTerminal.mock.calls.length, 1);
 

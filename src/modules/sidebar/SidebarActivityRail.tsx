@@ -13,13 +13,12 @@ import {
   PixelUsersIcon,
 } from '@/shared/ui';
 
-export type SidebarMode = 'chat' | 'agents' | 'tasks' | 'quota';
+export type SidebarMode = 'chat' | 'agents' | 'tasks';
 
-/** Normalizes any persisted/legacy Activity Rail tab value (`kanban`, `projects`, etc.) onto the canonical 4-mode union. */
+/** Normalizes any persisted/legacy Activity Rail tab value (`kanban`, `projects`, etc.) onto the canonical 3-mode union. */
 export function normalizeSidebarMode(raw: unknown): SidebarMode {
   if (raw === 'chat') return 'chat';
   if (raw === 'agents') return 'agents';
-  if (raw === 'quota') return 'quota';
   return 'tasks';
 }
 
@@ -30,6 +29,7 @@ export type SidebarActivityRailProps = {
   lowestQuotaPercent?: number | null;
   onSelectMode: (mode: SidebarMode) => void;
   onOpenKanban?: () => void;
+  onOpenQuotaBoard?: () => void;
   onNewTerminal: () => void;
   onToggleSidebar: () => void;
 };
@@ -43,9 +43,11 @@ export type SidebarActivityRailProps = {
 function SidebarActivityRail({
   activeMode,
   sidebarVisible,
+  activeDockPanel = null,
   lowestQuotaPercent = null,
   onSelectMode,
   onOpenKanban,
+  onOpenQuotaBoard,
   onNewTerminal,
   onToggleSidebar,
 }: SidebarActivityRailProps) {
@@ -56,7 +58,7 @@ function SidebarActivityRail({
   const isChatActive = sidebarVisible && normalizedMode === 'chat';
   const isAgentsActive = sidebarVisible && normalizedMode === 'agents';
   const isTasksActive = sidebarVisible && normalizedMode === 'tasks';
-  const isQuotaActive = sidebarVisible && normalizedMode === 'quota';
+  const isQuotaActive = activeDockPanel === 'quota-board';
   const isQuotaLow = typeof lowestQuotaPercent === 'number'
     && Number.isFinite(lowestQuotaPercent)
     && lowestQuotaPercent <= 20;
@@ -170,7 +172,7 @@ function SidebarActivityRail({
           aria-label="额度"
           aria-pressed={isQuotaActive}
           title={quotaTitle}
-          onClick={() => onSelectMode('quota')}
+          onClick={() => onOpenQuotaBoard?.()}
           className={`relative flex h-9 w-9 items-center justify-center rounded-md transition-colors ${
             isQuotaActive
               ? 'bg-accent/70 text-foreground'

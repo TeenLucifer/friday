@@ -305,13 +305,15 @@ function ProjectSidebarRegion({
     } else if (nextMode === 'agents') {
       openRepoDrawer(null);
       workspaceActions?.openTeamBoard?.();
-    } else if (nextMode === 'quota') {
-      openRepoDrawer(null);
     }
   }, [activeDockPanel, effectiveMode, groupChat, openRepoDrawer, setPreference, sidebarVisible, workspaceActions]);
 
   const handleRailOpenKanban = useCallback(() => {
     workspaceActions?.openKanban?.();
+  }, [workspaceActions]);
+
+  const handleRailOpenQuotaBoard = useCallback(() => {
+    workspaceActions?.openQuotaBoard?.();
   }, [workspaceActions]);
 
   const handleRailNewTerminal = useCallback(() => {
@@ -338,6 +340,7 @@ function ProjectSidebarRegion({
           lowestQuotaPercent={lowestQuotaPercent}
           onSelectMode={handleRailSelectMode}
           onOpenKanban={handleRailOpenKanban}
+          onOpenQuotaBoard={handleRailOpenQuotaBoard}
           onNewTerminal={handleRailNewTerminal}
           onToggleSidebar={handleRailToggleSidebar}
         />
