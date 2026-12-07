@@ -289,6 +289,22 @@ test('Activity Rail supports VS Code re-click-to-collapse, auto-expand on Search
 
   fireEvent.click(screen.getByTestId('rail-new-terminal'));
   expect(mockOpenNewTerminal).toHaveBeenCalledTimes(1);
+
+  // Clicking Quota opens the left drawer in 'quota' mode without hijacking Dockview, and re-clicking collapses it.
+  const kanbanCallsBeforeQuota = mockOpenKanban.mock.calls.length;
+  const chatCallsBeforeQuota = mockOpenGroupChat.mock.calls.length;
+  const teamCallsBeforeQuota = mockOpenTeamBoard.mock.calls.length;
+  fireEvent.click(screen.getByTestId('rail-mode-quota'));
+  expect(drawer.getAttribute('data-collapsed')).toBe('false');
+  expect(inner.getAttribute('data-mode')).toBe('quota');
+  expect(screen.getByTestId('rail-active-bar-quota')).toBeTruthy();
+  expect(mockOpenKanban).toHaveBeenCalledTimes(kanbanCallsBeforeQuota);
+  expect(mockOpenGroupChat).toHaveBeenCalledTimes(chatCallsBeforeQuota);
+  expect(mockOpenTeamBoard).toHaveBeenCalledTimes(teamCallsBeforeQuota);
+
+  fireEvent.click(screen.getByTestId('rail-mode-quota'));
+  expect(drawer.getAttribute('data-collapsed')).toBe('true');
+  expect(screen.queryByTestId('rail-active-bar-quota')).toBeNull();
 });
 
 test('Opening a panel from Home shortcut buttons auto-expands the matching left drawer mode', () => {

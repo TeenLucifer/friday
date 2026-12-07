@@ -2577,3 +2577,64 @@ export type AgentRecord = AgentProgressionFields & {
   busy?: boolean;
   ptyState?: GroupMemberPtyState;
 };
+
+// ----------------- CODING AGENT QUOTA -----------------
+
+/** Supported Coding Agent quota provider identifiers. */
+export type QuotaProviderId = 'agy' | 'codex' | 'claude';
+
+/** Availability / health status of a single provider quota snapshot. */
+export type QuotaStatus = 'ok' | 'unconfigured' | 'auth_expired' | 'unsupported' | 'error';
+
+/** Single rate-limit / quota window (e.g. 5h rolling or weekly window). */
+export type QuotaWindowSnapshot = {
+  id: string;
+  label: string;
+  remainingPercent: number;
+  usedPercent: number;
+  resetAt: string | null;
+  windowSeconds?: number;
+};
+
+/** Logical model/quota group containing one or more rolling windows. */
+export type QuotaGroupSnapshot = {
+  name: string;
+  description?: string;
+  windows: QuotaWindowSnapshot[];
+};
+
+/** Monetary or credit balance entry (e.g. CNY balance or Codex Credits). */
+export type QuotaBalanceSnapshot = {
+  currency: string;
+  amount: number;
+  display: string;
+  note?: string;
+};
+
+/** Sanitized quota snapshot for one Coding Agent provider on one workbench node. */
+export type ProviderQuotaSnapshot = {
+  provider: QuotaProviderId;
+  displayName: string;
+  nodeId: string;
+  nodeName: string;
+  platform?: string;
+  status: QuotaStatus;
+  source?: string;
+  planLabel?: string | null;
+  endpoint?: string | null;
+  accountFingerprint?: string | null;
+  groups: QuotaGroupSnapshot[];
+  balances: QuotaBalanceSnapshot[];
+  lowestRemainingPercent: number | null;
+  fetchedAt: string;
+  stale?: boolean;
+  errorMessage?: string | null;
+};
+
+/** Response payload returned by `GET /api/quota`. */
+export type QuotaResponse = {
+  items: ProviderQuotaSnapshot[];
+  lowestRemainingPercent: number | null;
+  queriedAt: string;
+  cached: boolean;
+};

@@ -9,7 +9,7 @@ import { useTranslation } from 'react-i18next';
 
 import { useGroupChatOptional } from '@/modules/group-chat';
 import { useProjectSidebarState } from '@/modules/project-workspace/context/ProjectsStateContext';
-import { Sidebar, SidebarActivityRail, type SidebarMode } from '@/modules/sidebar';
+import { Sidebar, SidebarActivityRail, useQuotaSnapshot, type SidebarMode } from '@/modules/sidebar';
 import { useTasks } from '@/modules/tasks';
 import { useSetUiPreference, useUiPreferences } from '@/shared/context/UiPreferencesContext';
 import {
@@ -46,6 +46,10 @@ function ProjectSidebarRegion({
   const { sidebarVisible } = useUiPreferences();
   const setPreference = useSetUiPreference();
   const isSidebarResizable = !isMobile && sidebarVisible;
+  const { lowestRemainingPercent: lowestQuotaPercent } = useQuotaSnapshot({
+    autoFetch: !isMobile,
+    silent: true,
+  });
 
   // Shared desktop Activity Rail + drawer state.
   const [sidebarMode, setSidebarMode] = useState<SidebarMode>('tasks');
@@ -301,6 +305,8 @@ function ProjectSidebarRegion({
     } else if (nextMode === 'agents') {
       openRepoDrawer(null);
       workspaceActions?.openTeamBoard?.();
+    } else if (nextMode === 'quota') {
+      openRepoDrawer(null);
     }
   }, [activeDockPanel, effectiveMode, groupChat, openRepoDrawer, setPreference, sidebarVisible, workspaceActions]);
 
@@ -329,6 +335,7 @@ function ProjectSidebarRegion({
           activeMode={effectiveMode}
           sidebarVisible={sidebarVisible}
           activeDockPanel={activeDockPanel}
+          lowestQuotaPercent={lowestQuotaPercent}
           onSelectMode={handleRailSelectMode}
           onOpenKanban={handleRailOpenKanban}
           onNewTerminal={handleRailNewTerminal}

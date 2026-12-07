@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import type { ReactNode } from 'react';
+import type { ComponentProps, ReactNode } from 'react';
 import {
   AlertTriangle,
   ChevronDown,
@@ -9,7 +9,10 @@ import {
   Info,
 } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
+import rehypeKatex from 'rehype-katex';
 import remarkGfm from 'remark-gfm';
+import remarkMath from 'remark-math';
+import 'katex/dist/katex.min.css';
 
 import {
   lookupAuthoritativeAgentMeta,
@@ -33,6 +36,7 @@ import {
 } from '@/modules/group-chat/context/GroupChatContext';
 import { PokeBallAvatar, PokemonAvatar, readAvatarPokemonId } from '@/modules/group-chat/GroupChatAvatar';
 import '@/modules/group-chat/groupChatMarkdown.css';
+import { preprocessMathMarkdown } from '@/modules/group-chat/mathMarkdown';
 import { useNodes } from '@/modules/nodes';
 import { formatPlatformDisplayName, LOCAL_NODE_ID, normalizeNodeId } from '@/shared/nodeRouting';
 import { ImageLightboxModal } from '@/shared/ui';
@@ -69,7 +73,13 @@ type GroupChatMessageCardProps = {
   onOpenTerminal?: (target: OpenMessageTerminalTarget) => void;
 };
 
-const REMARK_PLUGINS = [remarkGfm];
+const REMARK_PLUGINS: ComponentProps<typeof ReactMarkdown>['remarkPlugins'] = [
+  remarkGfm,
+  remarkMath,
+];
+const REHYPE_PLUGINS: ComponentProps<typeof ReactMarkdown>['rehypePlugins'] = [
+  [rehypeKatex, { throwOnError: false, strict: false }],
+];
 const COLLAPSED_CONTENT_MAX_HEIGHT_PX = 420;
 const COLLAPSED_BACKGROUND_MAX_HEIGHT_PX = 220;
 const OVERFLOW_TOLERANCE_PX = 6;
@@ -593,7 +603,9 @@ export function GroupChatMessageCard({
             testId="group-message-body"
           >
             <div className={`${GROUP_MARKDOWN_PROSE_CLASS} text-center`}>
-              <ReactMarkdown remarkPlugins={REMARK_PLUGINS}>{message.content}</ReactMarkdown>
+              <ReactMarkdown remarkPlugins={REMARK_PLUGINS} rehypePlugins={REHYPE_PLUGINS}>
+                {preprocessMathMarkdown(message.content)}
+              </ReactMarkdown>
             </div>
           </CollapsibleContent>
 
@@ -640,7 +652,9 @@ export function GroupChatMessageCard({
                 testId="group-message-body"
               >
                 <div className={GROUP_MARKDOWN_PROSE_CLASS}>
-                  <ReactMarkdown remarkPlugins={REMARK_PLUGINS}>{message.content}</ReactMarkdown>
+                  <ReactMarkdown remarkPlugins={REMARK_PLUGINS} rehypePlugins={REHYPE_PLUGINS as never}>
+                    {preprocessMathMarkdown(message.content)}
+                  </ReactMarkdown>
                 </div>
               </CollapsibleContent>
             )}
@@ -661,7 +675,9 @@ export function GroupChatMessageCard({
   // 3. Owner (_friday) & Agent member messages: left-aligned Pokémon avatar + clean bubble.
   const hasRichBlock = isReport
     || message.content.includes('```')
-    || message.content.includes('\n|');
+    || message.content.includes('\n|')
+    || message.content.includes('$$')
+    || message.content.includes('\\[');
   const columnWidthClass = hasRichBlock ? 'max-w-[min(88%,780px)]' : 'max-w-[min(78%,680px)]';
   const bubbleSurfaceClass = isOwner
     ? 'border-border/70 border-l-2 border-l-primary/70 bg-card'
@@ -851,7 +867,9 @@ export function GroupChatMessageCard({
                     testId="group-report-conclusion"
                   >
                     <div className={GROUP_MARKDOWN_PROSE_CLASS}>
-                      <ReactMarkdown remarkPlugins={REMARK_PLUGINS}>{message.conclusion}</ReactMarkdown>
+                      <ReactMarkdown remarkPlugins={REMARK_PLUGINS} rehypePlugins={REHYPE_PLUGINS}>
+                        {preprocessMathMarkdown(message.conclusion)}
+                      </ReactMarkdown>
                     </div>
                   </CollapsibleContent>
                 </div>
@@ -866,7 +884,9 @@ export function GroupChatMessageCard({
               testId="group-message-body"
             >
               <div className={GROUP_MARKDOWN_PROSE_CLASS}>
-                <ReactMarkdown remarkPlugins={REMARK_PLUGINS}>{message.content}</ReactMarkdown>
+                <ReactMarkdown remarkPlugins={REMARK_PLUGINS} rehypePlugins={REHYPE_PLUGINS as never}>
+                  {preprocessMathMarkdown(message.content)}
+                </ReactMarkdown>
               </div>
             </CollapsibleContent>
           ) : null}

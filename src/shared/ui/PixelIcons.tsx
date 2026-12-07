@@ -159,6 +159,13 @@ export const PixelPokedexIcon = createPixelIcon(
   + 'M4 12h2v1H4zM9 12h3v1H9z',
 );
 
+/** 16x16 slender 1px pixel energy/quota gauge (Quota). */
+export const PixelQuotaIcon = createPixelIcon(
+  'quota',
+  'M2 4h10v1H2zM2 11h10v1H2zM1 5h1v6H1zM12 5h1v6h-1zM13 6h1v4h-1zM14 7h1v2h-1z'
+  + 'M3 6h2v4H3zM6 6h2v4H6zM9 6h2v4H9z',
+);
+
 /** Crisp 16x16 pixel-art red-white Poké Ball emblem representing a workbench machine node. */
 export function PixelPokeBallIcon({ className = 'h-3.5 w-3.5 shrink-0' }: PixelIconProps) {
   return (

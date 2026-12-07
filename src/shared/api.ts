@@ -469,4 +469,18 @@ export const api = {
         post('/api/im/feishu/sync-all-projects', payload ?? {}),
     },
   },
+
+  quota: {
+    get: (
+      params?: { scope?: 'local' | 'all'; refresh?: boolean | number },
+      options?: ApiRequestOptions,
+    ) =>
+      get(
+        `/api/quota${query({
+          scope: params?.scope,
+          refresh: params?.refresh ? 1 : undefined,
+        })}`,
+        options,
+      ),
+  },
 };

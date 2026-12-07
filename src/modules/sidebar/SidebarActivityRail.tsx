@@ -7,17 +7,19 @@ import {
   PixelChatIcon,
   PixelChevronsRightIcon,
   PixelPokedexIcon,
+  PixelQuotaIcon,
   PixelTaskIcon,
   PixelTerminalIcon,
   PixelUsersIcon,
 } from '@/shared/ui';
 
-export type SidebarMode = 'chat' | 'agents' | 'tasks';
+export type SidebarMode = 'chat' | 'agents' | 'tasks' | 'quota';
 
-/** Normalizes any persisted/legacy Activity Rail tab value (`kanban`, `projects`, etc.) onto the canonical 3-mode union. */
+/** Normalizes any persisted/legacy Activity Rail tab value (`kanban`, `projects`, etc.) onto the canonical 4-mode union. */
 export function normalizeSidebarMode(raw: unknown): SidebarMode {
   if (raw === 'chat') return 'chat';
   if (raw === 'agents') return 'agents';
+  if (raw === 'quota') return 'quota';
   return 'tasks';
 }
 
@@ -25,6 +27,7 @@ export type SidebarActivityRailProps = {
   activeMode: SidebarMode | string;
   sidebarVisible: boolean;
   activeDockPanel?: string | null;
+  lowestQuotaPercent?: number | null;
   onSelectMode: (mode: SidebarMode) => void;
   onOpenKanban?: () => void;
   onNewTerminal: () => void;
@@ -40,6 +43,7 @@ export type SidebarActivityRailProps = {
 function SidebarActivityRail({
   activeMode,
   sidebarVisible,
+  lowestQuotaPercent = null,
   onSelectMode,
   onOpenKanban,
   onNewTerminal,
@@ -52,6 +56,14 @@ function SidebarActivityRail({
   const isChatActive = sidebarVisible && normalizedMode === 'chat';
   const isAgentsActive = sidebarVisible && normalizedMode === 'agents';
   const isTasksActive = sidebarVisible && normalizedMode === 'tasks';
+  const isQuotaActive = sidebarVisible && normalizedMode === 'quota';
+  const isQuotaLow = typeof lowestQuotaPercent === 'number'
+    && Number.isFinite(lowestQuotaPercent)
+    && lowestQuotaPercent <= 20;
+  const isQuotaCritical = isQuotaLow && lowestQuotaPercent < 10;
+  const quotaTitle = isQuotaLow
+    ? `额度（最低剩余 ${Math.max(0, Math.round(lowestQuotaPercent))}%）`
+    : '额度';
 
   return (
     <>
@@ -150,6 +162,39 @@ function SidebarActivityRail({
             />
           )}
           <PixelTaskIcon className="h-4 w-4" />
+        </button>
+
+        <button
+          type="button"
+          data-testid="rail-mode-quota"
+          aria-label="额度"
+          aria-pressed={isQuotaActive}
+          title={quotaTitle}
+          onClick={() => onSelectMode('quota')}
+          className={`relative flex h-9 w-9 items-center justify-center rounded-md transition-colors ${
+            isQuotaActive
+              ? 'bg-accent/70 text-foreground'
+              : 'text-muted-foreground hover:bg-accent/50 hover:text-foreground'
+          }`}
+        >
+          {isQuotaActive && (
+            <span
+              aria-hidden="true"
+              data-testid="rail-active-bar-quota"
+              className="absolute inset-y-1.5 -left-1 w-0.5 bg-primary"
+            />
+          )}
+          <PixelQuotaIcon className="h-4 w-4" />
+          {isQuotaLow && (
+            <span
+              aria-hidden="true"
+              data-testid="rail-quota-alert-dot"
+              data-severity={isQuotaCritical ? 'critical' : 'warning'}
+              className={`absolute right-1 top-1 h-1.5 w-1.5 rounded-full ring-1 ring-background ${
+                isQuotaCritical ? 'bg-rose-500' : 'bg-amber-500'
+              }`}
+            />
+          )}
         </button>
 
         <button

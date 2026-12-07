@@ -13,6 +13,7 @@ import { formatPlatformBadge } from '@/shared/nodeRouting';
 import {
   PixelChatIcon,
   PixelPlusIcon,
+  PixelQuotaIcon,
   PixelTaskIcon,
   PixelUsersIcon,
 } from '@/shared/ui';
@@ -20,6 +21,7 @@ import type { Project, ProjectSession, WorkbenchNodeInfo } from '@/shared/types'
 import { normalizeSidebarMode, type SidebarMode } from '@/modules/sidebar/SidebarActivityRail';
 import SidebarHeader from '@/modules/sidebar/SidebarHeader';
 import SidebarNodeSwitcherMenu, { formatUltraCompactNodeLabel } from '@/modules/sidebar/SidebarNodeSwitcherMenu';
+import SidebarQuotaPanel, { SidebarQuotaHeaderActions } from '@/modules/sidebar/SidebarQuotaPanel';
 import SidebarRepoFilesPanel from '@/modules/sidebar/SidebarRepoFilesPanel';
 import SidebarTaskList from '@/modules/sidebar/SidebarTaskList';
 
@@ -128,7 +130,7 @@ export default function SidebarContent({
           openRepoDrawer(null);
           setInternalSidebarMode('chat');
         }
-      } else if (component === 'kanban' || component === 'terminal') {
+      } else if (component === 'kanban') {
         setInternalSidebarMode('tasks');
       }
     };
@@ -165,7 +167,7 @@ export default function SidebarContent({
     if (nextMode === 'chat' && groupChat) {
       openRepoDrawer(null);
       groupChat.openGroupChat();
-    } else if (nextMode === 'agents') {
+    } else if (nextMode === 'agents' || nextMode === 'quota') {
       openRepoDrawer(null);
     }
   };
@@ -176,7 +178,7 @@ export default function SidebarContent({
       role="tablist"
       aria-label="侧边栏模式切换"
       data-testid="sidebar-mode-switcher"
-      className={`grid gap-1 rounded-md bg-muted/70 p-0.5 ${groupChat ? 'grid-cols-3' : 'grid-cols-2'}`}
+      className={`grid gap-1 rounded-md bg-muted/70 p-0.5 ${groupChat ? 'grid-cols-4' : 'grid-cols-3'}`}
     >
       {groupChat && (
         <button
@@ -235,6 +237,22 @@ export default function SidebarContent({
         <PixelTaskIcon className="h-3.5 w-3.5 shrink-0" />
         <span>项目</span>
       </button>
+
+      <button
+        type="button"
+        role="tab"
+        aria-selected={effectiveMode === 'quota'}
+        data-testid="sidebar-mode-quota"
+        onClick={() => handleSelectSidebarMode('quota')}
+        className={`inline-flex h-7 items-center justify-center gap-1 rounded-[3px] text-xs font-medium transition-all ${
+          effectiveMode === 'quota'
+            ? 'border border-border/75 border-b-primary/70 bg-background text-foreground shadow-sm'
+            : 'border border-transparent text-muted-foreground hover:text-foreground'
+        }`}
+      >
+        <PixelQuotaIcon className="h-3.5 w-3.5 shrink-0" />
+        <span>额度</span>
+      </button>
     </div>
   ) : null;
 
@@ -242,8 +260,10 @@ export default function SidebarContent({
     ? chatSearchQuery
     : effectiveMode === 'agents'
       ? agentsSearchQuery
-      : searchFilter;
-  const hasActiveSearchQuery = activeSearchValue.trim().length > 0;
+      : effectiveMode === 'quota'
+        ? ''
+        : searchFilter;
+  const hasActiveSearchQuery = effectiveMode !== 'quota' && activeSearchValue.trim().length > 0;
 
   useEffect(() => {
     onHasActiveSearchQueryChange?.(hasActiveSearchQuery);
@@ -314,6 +334,8 @@ export default function SidebarContent({
       <PixelPlusIcon className="h-3 w-3" />
       <span>新建人员</span>
     </button>
+  ) : effectiveMode === 'quota' ? (
+    <SidebarQuotaHeaderActions />
   ) : (
     <button
       type="button"
@@ -333,7 +355,9 @@ export default function SidebarContent({
     ? '聊天'
     : effectiveMode === 'agents'
       ? '团队'
-      : '项目';
+      : effectiveMode === 'quota'
+        ? '额度'
+        : '项目';
 
   const searchPlaceholder = effectiveMode === 'chat'
     ? '搜索会话或成员…'
@@ -355,13 +379,13 @@ export default function SidebarContent({
         headerRightSlot={headerRightSlot}
         modeSwitcher={modeSwitcher}
         drawerTitle={!isMobile ? drawerTitle : undefined}
-        drawerNodeBadge={!isMobile ? drawerNodeBadge : undefined}
-        showSearchToggleButton
+        drawerNodeBadge={!isMobile && effectiveMode !== 'quota' ? drawerNodeBadge : undefined}
+        showSearchToggleButton={effectiveMode !== 'quota'}
         disableGlobalSearchShortcut={Boolean(onSearchExpandedChange)}
         searchPlaceholder={searchPlaceholder}
-        searchExpanded={searchExpanded}
+        searchExpanded={effectiveMode !== 'quota' && searchExpanded}
         onSearchExpandedChange={setSearchExpanded}
-        showSearch
+        showSearch={effectiveMode !== 'quota'}
         t={t}
       />
 
@@ -391,6 +415,10 @@ export default function SidebarContent({
             searchFilter={agentsSearchQuery}
             createAgentRequestNonce={createAgentRequestNonce}
           />
+        </div>
+      ) : effectiveMode === 'quota' ? (
+        <div className="min-h-0 flex-1 overflow-hidden">
+          <SidebarQuotaPanel hideHeader={!isMobile} />
         </div>
       ) : isMobile && activeRepoDrawer ? (
         <div className="min-h-0 flex-1 overflow-hidden">

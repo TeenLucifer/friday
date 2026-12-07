@@ -44,3 +44,29 @@
 .group-chat-markdown blockquote {
   padding-inline-start: 0.65rem;
 }
+
+/* KaTeX inline & display formula styling for light/dark chat bubbles */
+.group-chat-markdown .katex {
+  font-size: 1.02em;
+  line-height: 1.35;
+  color: inherit;
+}
+
+.group-chat-markdown .katex-display {
+  max-width: 100%;
+  margin: 0.45rem 0;
+  padding: 0.15rem 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+  -webkit-overflow-scrolling: touch;
+}
+
+.group-chat-markdown .katex-display > .katex {
+  white-space: nowrap;
+}
+
+.group-chat-markdown .katex-error {
+  color: hsl(var(--destructive));
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.85em;
+}

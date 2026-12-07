@@ -40,6 +40,7 @@ import { createAgentsModule } from './modules/agents/index.js';
 import { createTasksModule } from './modules/tasks/index.js';
 import { createGroupChatModule } from './modules/group-chat/index.js';
 import { createImBridgeModule } from './modules/im-bridge/index.js';
+import { createQuotaModule } from './modules/quota/index.js';
 import { initializeDatabase, sessionsDb } from './modules/database/index.js';
 
 const __dirname = getModuleDirectory(import.meta.url);
@@ -100,6 +101,9 @@ const imBridgeModule = createImBridgeModule({
     groupChatService: groupChatModule.service,
     agentsService: agentsModule.service,
     appRoot: APP_ROOT,
+});
+const quotaModule = createQuotaModule({
+    nodesService: nodesModule.service,
 });
 tasksModule.setEnsureProjectGroupChannel((input) => groupChatModule.service.ensureProjectGroupChannel(input));
 tasksModule.setSyncProjectGroupChannel((input) => groupChatModule.service.syncProjectGroupChannel(input));
@@ -234,6 +238,9 @@ app.use('/api/tasks', authenticateToken, parseAuthenticatedBody, tasksModule.rou
 
 // FRIDAY 2.0 Persistent Agents API Routes (JWT, X-Node-Token, or loopback dispatch token)
 app.use('/api/agents', authenticateTokenOrLocalDispatch, parseAuthenticatedBody, agentsModule.router);
+
+// Coding Agent Quota API Routes (JWT, X-Node-Token, or loopback dispatch token)
+app.use('/api/quota', authenticateTokenOrLocalDispatch, quotaModule.router);
 
 // Projects API Routes (protected)
 app.use('/api/projects', authenticateToken, parseAuthenticatedBody, projectModuleRoutes);

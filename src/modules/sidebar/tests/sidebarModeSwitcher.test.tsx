@@ -303,7 +303,13 @@ test('Desktop SidebarContent renders minimalist drawer header without horizontal
     'dm:session:local:task-management:s1__task:local:_friday',
   );
 
-  // Switching back to Kanban/Terminal returns drawer to Projects mode.
+  // Focusing a terminal tab keeps SidebarContent on its current mode ('chat') instead of jumping to 'tasks'.
+  act(() => {
+    window.dispatchEvent(new CustomEvent('workbench:active-dock-panel', { detail: { component: 'terminal' } }));
+  });
+  assert.equal(screen.getByTestId('sidebar-drawer-title').textContent?.includes('聊天'), true);
+
+  // Switching back to Kanban returns drawer to Projects mode.
   act(() => {
     window.dispatchEvent(new CustomEvent('workbench:active-dock-panel', { detail: { component: 'kanban' } }));
   });
@@ -358,6 +364,7 @@ test('Mobile SidebarContent retains top segmented [ 聊天 | 团队 | 项目 ] s
   assert.equal(switcherTabs[0]?.getAttribute('data-testid'), 'sidebar-mode-chat');
   assert.equal(switcherTabs[1]?.getAttribute('data-testid'), 'sidebar-mode-agents');
   assert.equal(switcherTabs[2]?.getAttribute('data-testid'), 'sidebar-mode-tasks');
+  assert.equal(switcherTabs[3]?.getAttribute('data-testid'), 'sidebar-mode-quota');
   assert.equal(screen.getByTestId('sidebar-chat-unread-badge').textContent, '5');
   assert.ok(screen.getByTestId('node-switcher-trigger'));
   assert.ok(screen.getByTestId('sidebar-inline-search-toggle'));
@@ -393,6 +400,7 @@ test('SidebarActivityRail trims upper navigation to 3 core icons (Chat -> Team -
   assert.equal(normalizeSidebarMode('projects'), 'tasks');
   assert.equal(normalizeSidebarMode('agents'), 'agents');
   assert.equal(normalizeSidebarMode('chat'), 'chat');
+  assert.equal(normalizeSidebarMode('quota'), 'quota');
 
   const { rerender } = render(
     <SidebarActivityRail
@@ -421,7 +429,7 @@ test('SidebarActivityRail trims upper navigation to 3 core icons (Chat -> Team -
   assert.equal(nodeSwitcherTrigger.textContent?.trim(), '');
   assert.equal(Boolean(screen.queryByTestId('rail-brand-button')), false);
 
-  // Verify unified order: Top Brand+NodeSwitcher -> Chat -> Team (agents) -> Projects (tasks) -> lower New Terminal (no duplicate lower node switcher).
+  // Verify unified order: Top Brand+NodeSwitcher -> Chat -> Team (agents) -> Projects (tasks) -> Quota -> lower New Terminal -> Pokédex.
   const navButtons = within(rail)
     .getAllByRole('button')
     .map((btn) => btn.getAttribute('data-testid'));
@@ -430,6 +438,7 @@ test('SidebarActivityRail trims upper navigation to 3 core icons (Chat -> Team -
     'rail-mode-chat',
     'rail-mode-agents',
     'rail-mode-tasks',
+    'rail-mode-quota',
     'rail-new-terminal',
     'rail-open-pokedex',
   ]);

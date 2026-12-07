@@ -66,6 +66,7 @@ export {
   PixelPlusIcon,
   PixelPokeBallIcon,
   PixelPokedexIcon,
+  PixelQuotaIcon,
   PixelSearchIcon,
   PixelSendIcon,
   PixelTaskIcon,
