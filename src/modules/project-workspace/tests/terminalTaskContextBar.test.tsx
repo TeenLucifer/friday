@@ -1,5 +1,9 @@
 import { act, fireEvent, render, screen, within } from '@testing-library/react';
-import type { IDockviewHeaderActionsProps, IWatermarkPanelProps } from 'dockview-react';
+import type {
+  IDockviewHeaderActionsProps,
+  IDockviewPanelHeaderProps,
+  IWatermarkPanelProps,
+} from 'dockview-react';
 import { useEffect, useState } from 'react';
 import type { ReactNode } from 'react';
 import { afterEach, expect, test, vi } from 'vitest';
@@ -10,6 +14,8 @@ import {
   DockHeaderActions,
   DockLeftHeaderActions,
   DockWatermark,
+  QuotaBoardDockTab,
+  TeamBoardDockTab,
 } from '@/modules/project-workspace/WorkspaceDockPanels';
 import WorkspaceMain from '@/modules/project-workspace/WorkspaceMain';
 import { UiPreferencesProvider, useSetUiPreference } from '@/shared/context/UiPreferencesContext';
@@ -1029,5 +1035,95 @@ test('WorkspaceMain enriches workbench:active-dock-panel events with panelId, se
     });
   } finally {
     window.removeEventListener('workbench:active-dock-panel', handleActivePanel);
+  }
+});
+
+test('QuotaBoardDockTab and TeamBoardDockTab match DockviewDefaultTab native SVG close button and middle-click close behavior', () => {
+  const cases = [
+    {
+      Component: QuotaBoardDockTab,
+      fallbackTitle: '额度',
+      updatedTitle: '额度 (双机)',
+      closeLabel: '关闭额度',
+    },
+    {
+      Component: TeamBoardDockTab,
+      fallbackTitle: '团队看板',
+      updatedTitle: '团队看板 (6)',
+      closeLabel: '关闭团队看板',
+    },
+  ] as const;
+
+  for (const { Component, fallbackTitle, updatedTitle, closeLabel } of cases) {
+    const close = vi.fn();
+    let titleListener: ((event: { title: string }) => void) | null = null;
+    const dispose = vi.fn();
+    const api = {
+      title: fallbackTitle,
+      close,
+      onDidTitleChange: (cb: (event: { title: string }) => void) => {
+        titleListener = cb;
+        return { dispose };
+      },
+    } as unknown as IDockviewPanelHeaderProps['api'];
+
+    const { container, unmount } = render(
+      <Component
+        api={api}
+        containerApi={{} as IDockviewPanelHeaderProps['containerApi']}
+        params={{}}
+        tabLocation="header"
+      />,
+    );
+
+    const tabEl = container.querySelector('.dv-default-tab');
+    expect(tabEl).toBeTruthy();
+    expect(tabEl?.className).toBe('dv-default-tab');
+    expect(tabEl?.textContent).toContain(fallbackTitle);
+
+    const closeBtn = within(container).getByRole('button', { name: closeLabel });
+    expect(closeBtn.className).toBe('dv-default-tab-action');
+    // Must render native Dockview 11x11 SVG close glyph instead of a raw text '×'.
+    expect(closeBtn.textContent).toBe('');
+    const svg = closeBtn.querySelector('svg.dv-svg');
+    expect(svg).toBeTruthy();
+    expect(svg?.getAttribute('width')).toBe('11');
+    expect(svg?.getAttribute('height')).toBe('11');
+    expect(svg?.getAttribute('viewBox')).toBe('0 0 28 28');
+
+    // pointerDown on close button prevents Dockview drag/focus stealing.
+    const pointerDownEvent = new MouseEvent('pointerdown', { bubbles: true, cancelable: true });
+    closeBtn.dispatchEvent(pointerDownEvent);
+    expect(pointerDownEvent.defaultPrevented).toBe(true);
+
+    // Click closes once.
+    fireEvent.click(closeBtn);
+    expect(close).toHaveBeenCalledTimes(1);
+
+    // Middle-click (button=1) closes when pointer stays on tab.
+    act(() => {
+      tabEl!.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, cancelable: true, button: 1 }));
+      tabEl!.dispatchEvent(new MouseEvent('pointerup', { bubbles: true, cancelable: true, button: 1 }));
+    });
+    expect(close).toHaveBeenCalledTimes(2);
+
+    // Leaving tab before pointerUp cancels middle-click close.
+    act(() => {
+      tabEl!.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, cancelable: true, button: 1 }));
+    });
+    fireEvent.pointerLeave(tabEl!);
+    act(() => {
+      tabEl!.dispatchEvent(new MouseEvent('pointerup', { bubbles: true, cancelable: true, button: 1 }));
+    });
+    expect(close).toHaveBeenCalledTimes(2);
+
+    // Live title updates propagate via api.onDidTitleChange.
+    act(() => {
+      titleListener?.({ title: updatedTitle });
+    });
+    expect(tabEl?.textContent).toContain(updatedTitle);
+
+    unmount();
+    expect(dispose).toHaveBeenCalledTimes(1);
   }
 });

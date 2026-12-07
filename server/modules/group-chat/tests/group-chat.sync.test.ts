@@ -1062,7 +1062,7 @@ describe('group-chat multi-node /ws/group-sync', () => {
       assert.equal(nodeDispatches[2].taskId, 'win-gpu-task');
       assert.equal(nodeDispatches[2].sessionId, 'win-gpu-sess-2');
       assert.equal(nodeDispatches[2].provider, 'agy');
-      assert.ok(nodeDispatches[2].prompt.includes('[总工作群 · 老板 @了你'));
+      assert.ok(nodeDispatches[2].prompt.includes('[总工作群 · 用户 @了你'));
       assert.ok(nodeDispatches[2].prompt.includes('显存占用'));
     } finally {
       hubSync.stop();

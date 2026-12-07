@@ -1,5 +1,5 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
-import type { CSSProperties } from 'react';
+import type { CSSProperties, MouseEvent as ReactMouseEvent, PointerEvent as ReactPointerEvent, ReactNode } from 'react';
 import { Columns2, Maximize2, Minimize2, Rows2 } from 'lucide-react';
 import type {
   IDockviewHeaderActionsProps,
@@ -103,24 +103,110 @@ export function KanbanDockPanel({ api }: IDockviewPanelProps) {
   );
 }
 
-/** Custom Dockview tab header for the Team Board panel showing the pixel team icon. */
-export function TeamBoardDockTab({ api }: IDockviewPanelHeaderProps) {
+/** Native Dockview close glyph (`11x11`, `.dv-svg`) matching `DockviewDefaultTab` used by terminal/chat tabs. */
+function DockviewCloseIcon() {
   return (
-    <div className="dv-default-tab flex items-center gap-1.5">
-      <PixelUsersIcon className="h-3.5 w-3.5 shrink-0 opacity-85" />
-      <span className="dv-default-tab-content">{api.title ?? '团队看板'}</span>
+    <svg
+      height="11"
+      width="11"
+      viewBox="0 0 28 28"
+      aria-hidden="true"
+      focusable="false"
+      className="dv-svg"
+    >
+      <path d="M2.1 27.3L0 25.2L11.55 13.65L0 2.1L2.1 0L13.65 11.55L25.2 0L27.3 2.1L15.75 13.65L27.3 25.2L25.2 27.3L13.65 15.75L2.1 27.3Z" />
+    </svg>
+  );
+}
+
+type IconDockTabProps = {
+  api: IDockviewPanelHeaderProps['api'];
+  fallbackTitle: string;
+  closeAriaLabel: string;
+  icon: ReactNode;
+};
+
+/** Shared custom Dockview tab header matching `DockviewDefaultTab` close icon, spacing, and middle-click close behavior. */
+function IconDockTab({ api, fallbackTitle, closeAriaLabel, icon }: IconDockTabProps) {
+  const [titleState, setTitleState] = useState<{ api: IDockviewPanelHeaderProps['api']; title?: string }>(() => ({
+    api,
+    title: api.title,
+  }));
+  const isMiddleMouseButtonRef = useRef(false);
+
+  useEffect(() => {
+    const disposable = api.onDidTitleChange?.((event) => {
+      setTitleState({ api, title: event.title });
+    });
+    return () => disposable?.dispose();
+  }, [api]);
+
+  const title = (titleState.api === api ? titleState.title : api.title) ?? fallbackTitle;
+
+  const handleClose = useCallback(
+    (event: ReactMouseEvent<HTMLButtonElement> | ReactPointerEvent<HTMLDivElement>) => {
+      event.preventDefault();
+      event.stopPropagation();
+      api.close();
+    },
+    [api],
+  );
+
+  const handleClosePointerDown = useCallback((event: ReactPointerEvent<HTMLButtonElement>) => {
+    event.preventDefault();
+  }, []);
+
+  const handleTabPointerDown = useCallback((event: ReactPointerEvent<HTMLDivElement>) => {
+    isMiddleMouseButtonRef.current = event.button === 1;
+  }, []);
+
+  const handleTabPointerUp = useCallback(
+    (event: ReactPointerEvent<HTMLDivElement>) => {
+      if (isMiddleMouseButtonRef.current && event.button === 1) {
+        isMiddleMouseButtonRef.current = false;
+        handleClose(event);
+      }
+    },
+    [handleClose],
+  );
+
+  const handleTabPointerLeave = useCallback(() => {
+    isMiddleMouseButtonRef.current = false;
+  }, []);
+
+  return (
+    <div
+      className="dv-default-tab"
+      onPointerDown={handleTabPointerDown}
+      onPointerUp={handleTabPointerUp}
+      onPointerLeave={handleTabPointerLeave}
+    >
+      <span className="dv-default-tab-content flex min-w-0 items-center gap-1.5">
+        {icon}
+        <span className="truncate">{title}</span>
+      </span>
       <button
         type="button"
         className="dv-default-tab-action"
-        aria-label="关闭团队看板"
-        onClick={(event) => {
-          event.stopPropagation();
-          api.close();
-        }}
+        aria-label={closeAriaLabel}
+        onPointerDown={handleClosePointerDown}
+        onClick={handleClose}
       >
-        ×
+        <DockviewCloseIcon />
       </button>
     </div>
+  );
+}
+
+/** Custom Dockview tab header for the Team Board panel showing the pixel team icon. */
+export function TeamBoardDockTab({ api }: IDockviewPanelHeaderProps) {
+  return (
+    <IconDockTab
+      api={api}
+      fallbackTitle="团队看板"
+      closeAriaLabel="关闭团队看板"
+      icon={<PixelUsersIcon className="h-3.5 w-3.5 shrink-0 opacity-85" />}
+    />
   );
 }
 
@@ -143,21 +229,12 @@ export function TeamBoardDockPanel({ api }: IDockviewPanelProps) {
 /** Custom Dockview tab header for the Quota Board panel showing the pixel quota icon. */
 export function QuotaBoardDockTab({ api }: IDockviewPanelHeaderProps) {
   return (
-    <div className="dv-default-tab flex items-center gap-1.5">
-      <PixelQuotaIcon className="h-3.5 w-3.5 shrink-0 opacity-85" />
-      <span className="dv-default-tab-content">{api.title ?? '额度'}</span>
-      <button
-        type="button"
-        className="dv-default-tab-action"
-        aria-label="关闭额度"
-        onClick={(event) => {
-          event.stopPropagation();
-          api.close();
-        }}
-      >
-        ×
-      </button>
-    </div>
+    <IconDockTab
+      api={api}
+      fallbackTitle="额度"
+      closeAriaLabel="关闭额度"
+      icon={<PixelQuotaIcon className="h-3.5 w-3.5 shrink-0 opacity-85" />}
+    />
   );
 }
 

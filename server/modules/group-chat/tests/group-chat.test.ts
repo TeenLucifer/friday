@@ -26,6 +26,7 @@ import {
   createGroupChatService,
   evaluateUserNotificationReason,
   extractInlineMentions,
+  formatWakeupMessageTime,
   isCoordinatorAgentId,
   isSameParticipantNode,
   MAIN_GROUP_CHANNEL_ID,
@@ -1563,7 +1564,7 @@ describe('group-chat coordinator: main-group owner-only wakeup, DM multi-target 
       const adasDispatches1 = dispatches.filter((d) => d.taskId === 'adas-development');
       assert.equal(adasDispatches1.length, 1);
       assert.equal(adasDispatches1[0].sessionId, 'sess-1');
-      assert.ok(adasDispatches1[0].prompt.includes('[总工作群 · 老板 @了你'));
+      assert.ok(adasDispatches1[0].prompt.includes('[总工作群 · 用户 @了你'));
       assert.ok(adasDispatches1[0].prompt.includes('请帮我核查感知延迟'));
       assert.equal(adasDispatches1[0].prompt.includes('历史无关群聊消息不应该发给被点名成员'), false);
       assert.equal(dispatches.filter((d) => d.taskId === '_friday').length, 2);
@@ -1579,7 +1580,7 @@ describe('group-chat coordinator: main-group owner-only wakeup, DM multi-target 
       assert.equal(adasDispatches2.length, 2);
       assert.equal(adasDispatches2[1].sessionId, 'sess-2');
       assert.equal(adasDispatches2[1].provider, 'codex');
-      assert.ok(adasDispatches2[1].prompt.includes('[总工作群 · 老板 @了你'));
+      assert.ok(adasDispatches2[1].prompt.includes('[总工作群 · 用户 @了你'));
 
       // 4. Boss mentions remote node memberId -> local machine does NOT wake any local member!
       const countBeforeRemoteMention = dispatches.length;
@@ -1773,7 +1774,7 @@ describe('group-chat coordinator: main-group owner-only wakeup, DM multi-target 
       assert.equal(ownerHit.sessionId, 'friday-fast-sid');
       assert.ok(memberHit);
       assert.equal(memberHit.sessionId, 'adas-sess-1');
-      assert.ok(memberHit.prompt.includes('[总工作群 · 老板 @了你'));
+      assert.ok(memberHit.prompt.includes('[总工作群 · 用户 @了你'));
 
       // 6. Ordinary member (`senderType: 'member'`) posts `@星期五-high @感知联调` in main group
       //    -> wakes ONLY `_friday` (owner), NEVER escalates to wake ordinary member `adas-development`!
@@ -3711,7 +3712,8 @@ describe('cross-node remote agent avatar hydration (channels / messages / member
     const bossDmPrompt = prompts[1];
     const bossProjectPrompt = prompts[2];
     for (const bossPrompt of [bossDmPrompt, bossProjectPrompt]) {
-      assert.ok(bossPrompt.includes('老板亲自发来的消息（哪怕只是 `hello` 或简短问候）务必调用 `send_group_message` 简短回复，切勿沉默'));
+      assert.ok(bossPrompt.includes('用户亲自发来的消息（哪怕只是 `hello` 或简短问候）务必调用 `send_group_message` 简短回复，切勿沉默'));
+      assert.equal(bossPrompt.includes('老板'), false, 'wakeup prompt template must not hardcode 老板');
       assert.equal(bossPrompt.includes('无需再发客套回复'), false);
       assert.equal(bossPrompt.includes('无需回复以免造成无效循环对话'), false);
     }
@@ -5383,5 +5385,104 @@ describe('group-chat coordinator: delivery confirmation & two-stage rate-limited
       assert.ok(prompt.includes('| 附件：/tmp/old.png'));
       assert.ok(prompt.includes('| 附件：/tmp/new.png'));
     }
+  });
+
+  it('replaces internal #id prefixes with local [HH:mm] / [MM-DD HH:mm] timestamps and smoothly omits invalid createdAt across all 4 wakeup prompt builders', () => {
+    const nowDate = new Date(2026, 11, 7, 20, 30, 0); // local 2026-12-07 20:30
+    const nowMs = nowDate.getTime();
+    const sameDayDate = new Date(2026, 11, 7, 20, 18, 0); // local 2026-12-07 20:18
+    const prevDayDate = new Date(2026, 11, 6, 18, 30, 0); // local 2026-12-06 18:30
+
+    assert.equal(formatWakeupMessageTime(sameDayDate.toISOString(), nowMs), '[20:18]');
+    assert.equal(formatWakeupMessageTime(prevDayDate.toISOString(), nowMs), '[12-06 18:30]');
+    assert.equal(formatWakeupMessageTime('', nowMs), '');
+    assert.equal(formatWakeupMessageTime('not-a-timestamp', nowMs), '');
+    assert.equal(formatWakeupMessageTime(null, nowMs), '');
+    assert.equal(formatWakeupMessageTime(undefined, nowMs), '');
+
+    // Also accepts bare SQLite UTC timestamp format (`YYYY-MM-DD HH:mm:ss`).
+    const sqliteUtcStr = sameDayDate.toISOString().replace('T', ' ').replace(/\.\d+Z$/, '');
+    assert.equal(formatWakeupMessageTime(sqliteUtcStr, nowMs), '[20:18]');
+
+    const makeMsg = (
+      id: number,
+      createdAt: string,
+      senderType: 'user' | 'member' = 'user',
+      senderName?: string,
+    ): GroupMessageRecord => ({
+      id,
+      msgUid: `time-fmt-${id}`,
+      channelId: 'project:local:proj-time',
+      senderType,
+      senderName: senderName !== undefined ? senderName : (senderType === 'user' ? '黄皮耗子' : '工程 3 号'),
+      nodeId: 'local',
+      nodeName: 'MacBook',
+      taskId: senderType === 'user' ? null : 'task-dev',
+      taskTitle: senderType === 'user' ? null : '研发任务',
+      sessionId: senderType === 'user' ? null : 'sess-dev',
+      provider: senderType === 'user' ? null : 'agy',
+      kind: 'chat',
+      background: null,
+      conclusion: null,
+      content: `消息内容-${id}`,
+      artifacts: [],
+      attachments: [],
+      mentions: [],
+      needsUserAttention: false,
+      createdAt,
+    });
+
+    const msgs = [
+      makeMsg(2197, sameDayDate.toISOString(), 'user', '黄皮耗子'),
+      makeMsg(2198, prevDayDate.toISOString(), 'member'),
+      makeMsg(2199, 'invalid-date', 'user', ''),
+    ];
+
+    const ownerPrompt = buildOwnerWakeupPrompt(msgs, { targetSessionId: 'sess-friday', nowMs });
+    const dmPrompt = buildDmWakeupPrompt({
+      channelId: 'dm:task:local:task-dev__user:local',
+      targetTaskId: 'task-dev',
+      targetSessionId: 'sess-dev',
+      messages: msgs,
+      nowMs,
+    });
+    const projectPrompt = buildProjectGroupWakeupPrompt({
+      channelId: 'project:local:proj-time',
+      channelTitle: '时间格式测试群',
+      targetTaskId: 'task-dev',
+      targetSessionId: 'sess-dev',
+      messages: msgs,
+      nowMs,
+    });
+    const mainMentionPrompt = buildMainGroupUserMentionPrompt({
+      targetTaskId: 'task-dev',
+      targetSessionId: 'sess-dev',
+      messages: msgs,
+      nowMs,
+    });
+
+    for (const prompt of [ownerPrompt, dmPrompt, projectPrompt, mainMentionPrompt]) {
+      assert.equal(prompt.includes('#2197'), false, 'must not expose internal DB #id');
+      assert.equal(prompt.includes('#2198'), false, 'must not expose internal DB #id');
+      assert.equal(prompt.includes('#2199'), false, 'must not expose internal DB #id');
+      assert.equal(prompt.includes('老板'), false, 'must not hardcode 老板 in wakeup prompts');
+    }
+
+    // Configured user nickname (`黄皮耗子`) is displayed directly; empty senderName falls back to `用户`.
+    assert.ok(ownerPrompt.includes('- [20:18] [黄皮耗子] 消息内容-2197'));
+    assert.ok(ownerPrompt.includes('- [12-06 18:30] [群聊][MacBook · 研发任务]'));
+    assert.ok(ownerPrompt.includes('- [用户] 消息内容-2199'));
+
+    assert.ok(dmPrompt.includes('- [20:18] [黄皮耗子] 消息内容-2197'));
+    assert.ok(dmPrompt.includes('- [12-06 18:30] [MacBook · 研发任务] 消息内容-2198'));
+    assert.ok(dmPrompt.includes('- [用户] 消息内容-2199'));
+
+    assert.ok(projectPrompt.includes('- [20:18] [黄皮耗子] 消息内容-2197'));
+    assert.ok(projectPrompt.includes('- [12-06 18:30] [MacBook · 工程 3 号] 消息内容-2198'));
+    assert.ok(projectPrompt.includes('- [用户] 消息内容-2199'));
+
+    assert.ok(mainMentionPrompt.includes('- [20:18] [黄皮耗子] 消息内容-2197'));
+    assert.ok(mainMentionPrompt.includes('- [12-06 18:30] [工程 3 号] 消息内容-2198'));
+    assert.ok(mainMentionPrompt.includes('- [用户] 消息内容-2199'));
   });
 });
