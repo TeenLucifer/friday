@@ -96,9 +96,9 @@ function ProjectSidebarRegion({
           hasUserInteractedWithSidebarRef.current = true;
           setPreference('sidebarVisible', true);
         }
-      } else if (component === 'kanban' || component === 'terminal') {
+      } else if (component === 'kanban') {
         setSidebarMode('tasks');
-        if (shouldAutoExpandFromHome && component === 'kanban') {
+        if (shouldAutoExpandFromHome) {
           hasUserInteractedWithSidebarRef.current = true;
           setPreference('sidebarVisible', true);
         }

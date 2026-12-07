@@ -2130,6 +2130,7 @@ export type WorkbenchNodeInfo = {
   status: 'online' | 'offline';
   isLocal: boolean;
   hostname?: string;
+  platform?: string;
   createdAt?: string;
   updatedAt?: string;
 };
@@ -2139,6 +2140,7 @@ export type WorkbenchNodeSelfPairingInfo = {
   id: 'local';
   machineName?: string;
   hostname: string;
+  platform?: string;
   port: number;
   nodeToken: string;
 };
@@ -2149,6 +2151,7 @@ export type WorkbenchNodeProbeResult = {
   statusCode?: number;
   latencyMs: number;
   machineName?: string;
+  platform?: string;
   error?: string;
 };
 
@@ -2305,6 +2308,7 @@ export type GroupMemberNodeFailureReason = 'disconnected' | 'unsupported_version
 export type GroupMemberNodeStatus = {
   nodeId: string;
   nodeName: string;
+  platform?: string;
   reachable: boolean;
   isLocal: boolean;
   reason?: GroupMemberNodeFailureReason;

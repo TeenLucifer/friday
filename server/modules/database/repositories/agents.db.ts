@@ -617,15 +617,24 @@ export function createWorkbenchAgentsRepository(resolveDb: () => Database = getC
     projectNodeId?: string;
     projectId: string;
     agentId: string;
+    agentNodeId?: string;
   }): boolean => {
     const db = resolveDb();
-    const row = db
-      .prepare(
-        'SELECT 1 AS found FROM workbench_project_members WHERE project_node_id = ? AND project_id = ? AND agent_id = ? LIMIT 1',
-      )
-      .get(normalizeNodeId(options.projectNodeId), options.projectId, options.agentId) as
-      | { found: number }
-      | undefined;
+    const projectNodeId = normalizeNodeId(options.projectNodeId);
+    const cleanAgentNodeId = options.agentNodeId?.trim();
+    const row = (
+      cleanAgentNodeId
+        ? db
+            .prepare(
+              'SELECT 1 AS found FROM workbench_project_members WHERE project_node_id = ? AND project_id = ? AND agent_node_id = ? AND agent_id = ? LIMIT 1',
+            )
+            .get(projectNodeId, options.projectId, cleanAgentNodeId, options.agentId)
+        : db
+            .prepare(
+              'SELECT 1 AS found FROM workbench_project_members WHERE project_node_id = ? AND project_id = ? AND agent_id = ? LIMIT 1',
+            )
+            .get(projectNodeId, options.projectId, options.agentId)
+    ) as { found: number } | undefined;
     return Boolean(row);
   };
 
@@ -640,8 +649,7 @@ export function createWorkbenchAgentsRepository(resolveDb: () => Database = getC
       INSERT INTO workbench_project_members (
         project_node_id, project_id, agent_id, agent_node_id, member_role, joined_at, unbound_at
       ) VALUES (?, ?, ?, ?, ?, ?, NULL)
-      ON CONFLICT(project_node_id, project_id, agent_id) DO UPDATE SET
-        agent_node_id = excluded.agent_node_id,
+      ON CONFLICT(project_node_id, project_id, agent_node_id, agent_id) DO UPDATE SET
         member_role = excluded.member_role,
         joined_at = CASE
           WHEN workbench_project_members.unbound_at IS NOT NULL THEN excluded.joined_at
@@ -660,10 +668,10 @@ export function createWorkbenchAgentsRepository(resolveDb: () => Database = getC
           a.workspace_dir AS agent_workspace_dir, a.launch_cwd AS agent_launch_cwd,
           a.status AS agent_status
         FROM workbench_project_members m
-        LEFT JOIN workbench_agents a ON a.id = m.agent_id
-        WHERE m.project_node_id = ? AND m.project_id = ? AND m.agent_id = ?
+        LEFT JOIN workbench_agents a ON a.id = m.agent_id AND a.node_id = m.agent_node_id
+        WHERE m.project_node_id = ? AND m.project_id = ? AND m.agent_node_id = ? AND m.agent_id = ?
       `)
-      .get(projectNodeId, input.projectId, input.agentId) as ProjectMemberRow;
+      .get(projectNodeId, input.projectId, agentNodeId, input.agentId) as ProjectMemberRow;
     return mapProjectMemberRow(row);
   };
 
@@ -671,18 +679,28 @@ export function createWorkbenchAgentsRepository(resolveDb: () => Database = getC
     projectNodeId?: string;
     projectId: string;
     agentId: string;
+    agentNodeId?: string;
     unboundAt?: string;
   }): boolean => {
     const db = resolveDb();
     const projectNodeId = normalizeNodeId(options.projectNodeId);
     const unboundAt = options.unboundAt?.trim() || new Date().toISOString();
-    const info = db
-      .prepare(`
-        UPDATE workbench_project_members
-        SET unbound_at = ?
-        WHERE project_node_id = ? AND project_id = ? AND agent_id = ? AND unbound_at IS NULL
-      `)
-      .run(unboundAt, projectNodeId, options.projectId, options.agentId);
+    const cleanAgentNodeId = options.agentNodeId?.trim();
+    const info = cleanAgentNodeId
+      ? db
+          .prepare(`
+            UPDATE workbench_project_members
+            SET unbound_at = ?
+            WHERE project_node_id = ? AND project_id = ? AND agent_node_id = ? AND agent_id = ? AND unbound_at IS NULL
+          `)
+          .run(unboundAt, projectNodeId, options.projectId, cleanAgentNodeId, options.agentId)
+      : db
+          .prepare(`
+            UPDATE workbench_project_members
+            SET unbound_at = ?
+            WHERE project_node_id = ? AND project_id = ? AND agent_id = ? AND unbound_at IS NULL
+          `)
+          .run(unboundAt, projectNodeId, options.projectId, options.agentId);
     return info.changes > 0;
   };
 
@@ -704,7 +722,7 @@ export function createWorkbenchAgentsRepository(resolveDb: () => Database = getC
           a.workspace_dir AS agent_workspace_dir, a.launch_cwd AS agent_launch_cwd,
           a.status AS agent_status
         FROM workbench_project_members m
-        LEFT JOIN workbench_agents a ON a.id = m.agent_id
+        LEFT JOIN workbench_agents a ON a.id = m.agent_id AND a.node_id = m.agent_node_id
         WHERE m.project_node_id = ? AND m.project_id = ? ${unboundFilter}
         ORDER BY
           CASE WHEN lower(m.member_role) = 'pm' THEN 0 ELSE 1 END ASC,
@@ -759,7 +777,7 @@ export function createWorkbenchAgentsRepository(resolveDb: () => Database = getC
           a.workspace_dir AS agent_workspace_dir, a.launch_cwd AS agent_launch_cwd,
           a.status AS agent_status
         FROM workbench_project_members m
-        LEFT JOIN workbench_agents a ON a.id = m.agent_id
+        LEFT JOIN workbench_agents a ON a.id = m.agent_id AND a.node_id = m.agent_node_id
         WHERE m.project_node_id = ? ${unboundFilter}
         ORDER BY
           CASE WHEN lower(m.member_role) = 'pm' THEN 0 ELSE 1 END ASC,

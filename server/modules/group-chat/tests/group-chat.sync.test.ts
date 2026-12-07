@@ -17,6 +17,7 @@ import {
   createGroupChatSyncManager,
   ingestSyncedAttachmentsToHubAssets,
   ingestSyncedAttachmentsToLocalAssets,
+  resolveProjectGroupWakeTargets,
 } from '@/modules/group-chat/index.js';
 import type { StoredRemoteNode } from '@/modules/nodes/index.js';
 import type { WorkbenchTaskRecord } from '@/modules/tasks/index.js';
@@ -2150,6 +2151,242 @@ describe('group-chat multi-node /ws/group-sync', () => {
       nodeStore.db.close();
       hubStore.db.close();
       fs.rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('self-heals member nodeId in syncProjectGroupChannel and applies dual-insurance (nodeId + hasLocalAgent) wakeup without waking foreign nodes', () => {
+    const nodeStore = createMemoryRepo();
+    try {
+      const localAgents = [
+        {
+          id: 'win-qa-2',
+          nodeId: 'local',
+          name: 'Win 验收 2 号',
+          role: '验收',
+          provider: 'codex',
+          sessionId: 'sess-win-qa-2',
+          avatarPokemonId: 196,
+          workspaceDir: '/win/agents/win-qa-2',
+          launchCwd: '/win/agents/win-qa-2',
+          status: 'active',
+        },
+        {
+          id: 'win-eng-1',
+          nodeId: 'local',
+          name: 'Win 工程 1 号',
+          role: '工程',
+          provider: 'codex',
+          sessionId: 'sess-win-eng-1',
+          avatarPokemonId: 25,
+          workspaceDir: '/win/agents/win-eng-1',
+          launchCwd: '/win/agents/win-eng-1',
+          status: 'active',
+        },
+      ];
+      const nodeService = createGroupChatService({
+        repository: nodeStore.repository,
+        agentsRepository: {
+          listAgents: () => localAgents as never,
+        },
+        getNodeName: () => 'DESKTOP-TAC2FP7',
+      });
+
+      // 1. Cold-start (assignedNodeIdOnHub === null): `syncProjectGroupChannel` normalizes local agent's
+      //    stale remote nodeId to `'local'` while keeping `'hub'` and truly remote `'node-other'` intact.
+      const coldSynced = nodeService.syncProjectGroupChannel({
+        projectId: 'app-core',
+        projectTitle: 'app-core标记改图',
+        members: [
+          { agentId: 'win-qa-2', agentNodeId: 'node-63b0110dc139', name: 'Win 验收 2 号', memberRole: 'pm' },
+          { agentId: 'mac-pm', agentNodeId: 'hub', name: 'Mac PM', sessionId: 'sess-mac-pm', memberRole: 'member' },
+          { agentId: 'other-dev', agentNodeId: 'node-other', name: 'Other Dev', sessionId: 'sess-other', memberRole: 'member' },
+        ],
+      });
+      assert.ok(coldSynced.channel);
+      const coldWinQa = coldSynced.channel.participants.find((p) => p.agentId === 'win-qa-2');
+      const coldMacPm = coldSynced.channel.participants.find((p) => p.agentId === 'mac-pm');
+      const coldOtherDev = coldSynced.channel.participants.find((p) => p.agentId === 'other-dev');
+      assert.equal(coldWinQa?.nodeId, 'local');
+      assert.equal(coldWinQa?.sessionId, 'sess-win-qa-2');
+      assert.equal(coldWinQa?.key, 'session:local:app-core:sess-win-qa-2');
+      assert.equal(coldMacPm?.nodeId, 'hub');
+      assert.equal(coldOtherDev?.nodeId, 'node-other');
+
+      // 2. Handshake completed (`assignedNodeIdOnHub === 'node-63b0110dc139'`):
+      //    even an agent not yet in `listAgents` with `agentNodeId === assignedNodeIdOnHub` normalizes to `'local'`.
+      nodeService.setAssignedNodeIdOnHub('node-63b0110dc139');
+      const postHandshake = nodeService.syncProjectGroupChannel({
+        projectId: 'app-core',
+        projectTitle: 'app-core标记改图',
+        members: [
+          { agentId: 'win-fresh', agentNodeId: 'node-63b0110dc139', name: 'Win 新人', memberRole: 'member' },
+        ],
+      });
+      const freshParticipant = postHandshake.channel?.participants.find((p) => p.agentId === 'win-fresh');
+      assert.equal(freshParticipant?.nodeId, 'local');
+      assert.equal(freshParticipant?.key, 'agent:local:win-fresh');
+
+      // 3. `resolveProjectGroupWakeTargets` dual-insurance wakeup & anti-false-wakeup checks:
+      const dirtyProjectChannel = {
+        id: 'project:00000000-0000-4000-8000-000000000123',
+        kind: 'group' as const,
+        title: 'app-core标记改图 · 项目群',
+        projectNodeId: 'local',
+        projectId: 'app-core',
+        participants: [
+          { key: 'user:local', kind: 'user' as const, nodeId: 'local', label: '黄皮耗子' },
+          // Dirty legacy participant stored with remote nodeId instead of `'local'`.
+          {
+            key: 'session:node-63b0110dc139:app-core:sess-win-qa-2',
+            kind: 'session' as const,
+            nodeId: 'node-63b0110dc139',
+            taskId: 'app-core',
+            sessionId: 'sess-win-qa-2',
+            agentId: 'win-qa-2',
+            memberRole: 'pm',
+            label: 'Win 验收 2 号',
+          },
+          // Borrowed Hub participant (must NEVER be woken on Windows!).
+          {
+            key: 'session:hub:app-core:sess-mac-pm',
+            kind: 'session' as const,
+            nodeId: 'hub',
+            taskId: 'app-core',
+            sessionId: 'sess-mac-pm',
+            agentId: 'mac-pm',
+            memberRole: 'member',
+            label: 'Mac PM',
+          },
+          // Truly foreign third-node participant (must NEVER be woken on Windows!).
+          {
+            key: 'session:node-other:app-core:sess-other-1',
+            kind: 'session' as const,
+            nodeId: 'node-other',
+            taskId: 'app-core',
+            sessionId: 'sess-other-1',
+            agentId: 'other-dev',
+            memberRole: 'member',
+            label: 'Other Dev',
+          },
+        ],
+        createdAt: '2026-12-07T00:00:00.000Z',
+        updatedAt: '2026-12-07T00:00:00.000Z',
+      };
+
+      const makeBossMsg = (content: string, mentions: string[] = []) => ({
+        id: 1,
+        msgUid: `msg-${Math.random()}`,
+        channelId: dirtyProjectChannel.id,
+        senderType: 'user' as const,
+        senderName: '黄皮耗子',
+        nodeId: 'hub',
+        nodeName: 'MacBook',
+        taskId: null,
+        taskTitle: null,
+        sessionId: null,
+        provider: null,
+        kind: 'chat' as const,
+        background: null,
+        conclusion: null,
+        content,
+        artifacts: [],
+        attachments: [],
+        mentions,
+        needsUserAttention: false,
+        createdAt: '2026-12-07T03:40:00.000Z',
+      });
+
+      const localAgentIds = new Set(['win-qa-2', 'win-eng-1']);
+      const hasLocalAgent = (id: string) => localAgentIds.has(id);
+
+      // 3a. Insurance #1 (`assignedNodeIdOnHub` matches dirty participant even when `targetNodeId === 'local'`).
+      const wokenByAssignedNodeId = resolveProjectGroupWakeTargets({
+        message: makeBossMsg('@Win 验收 2 号 看下这张改图', ['Win 验收 2 号']),
+        channel: dirtyProjectChannel,
+        origin: 'downstream',
+        assignedNodeIdOnHub: 'node-63b0110dc139',
+        targetNodeId: 'local',
+      });
+      assert.deepEqual(wokenByAssignedNodeId, [
+        { taskId: 'app-core', sessionId: 'sess-win-qa-2', agentId: 'win-qa-2' },
+      ]);
+
+      // 3b. Insurance #2 (cold-start: `assignedNodeIdOnHub === null`, `hasLocalAgent` hits local `workbench_agents`).
+      const wokenByLocalAgentTable = resolveProjectGroupWakeTargets({
+        message: makeBossMsg('老板未点名直接发消息，应默认唤醒本机 PM'),
+        channel: dirtyProjectChannel,
+        origin: 'downstream',
+        assignedNodeIdOnHub: null,
+        targetNodeId: 'local',
+        hasLocalAgent,
+      });
+      assert.deepEqual(wokenByLocalAgentTable, [
+        { taskId: 'app-core', sessionId: 'sess-win-qa-2', agentId: 'win-qa-2' },
+      ]);
+
+      // 3c. Anti-false-wakeup: mentioning Hub member (`nodeId: 'hub'`) NEVER wakes on remote Node,
+      //     even if `hasLocalAgent` hypothetically returned true.
+      const hubMentionTargets = resolveProjectGroupWakeTargets({
+        message: makeBossMsg('@Mac PM 请审核方案', ['Mac PM']),
+        channel: dirtyProjectChannel,
+        origin: 'downstream',
+        assignedNodeIdOnHub: 'node-63b0110dc139',
+        targetNodeId: 'local',
+        hasLocalAgent: () => true,
+      });
+      assert.deepEqual(hubMentionTargets, []);
+
+      // 3d. Anti-false-wakeup: mentioning foreign third-node member (`nodeId: 'node-other'`) NEVER wakes on this Node.
+      const foreignMentionTargets = resolveProjectGroupWakeTargets({
+        message: makeBossMsg('@Other Dev 跑个测试', ['Other Dev']),
+        channel: dirtyProjectChannel,
+        origin: 'downstream',
+        assignedNodeIdOnHub: 'node-63b0110dc139',
+        targetNodeId: 'local',
+        hasLocalAgent,
+      });
+      assert.deepEqual(foreignMentionTargets, []);
+
+      // 3e. Anti-false-wakeup on un-normalized Hub-perspective downstream channel:
+      //     Hub's own PM still carries `nodeId: 'local'`, while `targetNodeId === 'node-63b0110dc139'` -> MUST NOT wake Hub PM!
+      const unnormalizedHubChannel = {
+        ...dirtyProjectChannel,
+        projectNodeId: undefined,
+        participants: [
+          { key: 'user:local', kind: 'user' as const, nodeId: 'local', label: '黄皮耗子' },
+          {
+            key: 'session:local:app-core:sess-mac-pm',
+            kind: 'session' as const,
+            nodeId: 'local',
+            taskId: 'app-core',
+            sessionId: 'sess-mac-pm',
+            agentId: 'mac-pm',
+            memberRole: 'pm',
+            label: 'Mac PM',
+          },
+          {
+            key: 'session:node-63b0110dc139:app-core:sess-win-qa-2',
+            kind: 'session' as const,
+            nodeId: 'node-63b0110dc139',
+            taskId: 'app-core',
+            sessionId: 'sess-win-qa-2',
+            agentId: 'win-qa-2',
+            memberRole: 'member',
+            label: 'Win 验收 2 号',
+          },
+        ],
+      };
+      const unnormalizedMacPmTargets = resolveProjectGroupWakeTargets({
+        message: makeBossMsg('@Mac PM 请确认', ['Mac PM']),
+        channel: unnormalizedHubChannel,
+        origin: 'downstream',
+        assignedNodeIdOnHub: 'node-63b0110dc139',
+        targetNodeId: 'node-63b0110dc139',
+        hasLocalAgent,
+      });
+      assert.deepEqual(unnormalizedMacPmTargets, []);
+    } finally {
+      nodeStore.db.close();
     }
   });
 });

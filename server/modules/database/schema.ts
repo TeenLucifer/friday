@@ -433,7 +433,7 @@ CREATE TABLE IF NOT EXISTS workbench_project_members (
     member_role TEXT NOT NULL DEFAULT 'member',
     joined_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
     unbound_at DATETIME,
-    PRIMARY KEY (project_node_id, project_id, agent_id)
+    PRIMARY KEY (project_node_id, project_id, agent_node_id, agent_id)
 );
 CREATE INDEX IF NOT EXISTS idx_workbench_project_members_agent
     ON workbench_project_members(agent_node_id, agent_id, unbound_at);

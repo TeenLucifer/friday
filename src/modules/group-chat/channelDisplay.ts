@@ -1,4 +1,4 @@
-import { LOCAL_NODE_ID, normalizeNodeId } from '@/shared/nodeRouting';
+import { normalizeNodeId } from '@/shared/nodeRouting';
 import type {
   GroupChannelParticipant,
   GroupChannelSummary,
@@ -18,8 +18,7 @@ export type ResolveParticipantStatusOptions = {
 const RECENT_DM_ACTIVITY_WINDOW_MS = 30 * 60 * 1_000;
 
 function normalizeParticipantNodeId(nodeId?: string | null): string {
-  const normalized = normalizeNodeId(nodeId);
-  return normalized === 'hub' ? LOCAL_NODE_ID : normalized;
+  return normalizeNodeId(nodeId);
 }
 
 /** Canonical member key (`nodeId:taskId:sessionId` or `nodeId:taskId`) used for per-channel busy attribution. */
@@ -189,11 +188,25 @@ function isMessageFromMember(msg: GroupMessage, member: GroupMemberRecord): bool
   return true;
 }
 
-function doesTextMentionMember(text: string, mentionTokens: readonly string[]): boolean {
+function escapeMentionRegex(raw: string): string {
+  return raw.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * Checks whether `text` contains an `@token` mention with proper word/CJK/numbering
+ * boundaries so shorter prefixes (e.g. `@工程`) never falsely match longer names
+ * (`@工程 1 号`, `@工程1号`, `@工程全栈`, `@工程-1`, or `email@工程`).
+ */
+export function doesTextMentionMember(text: string, mentionTokens: readonly string[]): boolean {
   const lower = text.toLowerCase();
   if (!lower.includes('@')) return false;
   for (const token of mentionTokens) {
-    if (token && lower.includes(`@${token}`)) {
+    const clean = token.trim().toLowerCase();
+    if (!clean) continue;
+    const pattern = new RegExp(
+      `(?:^|[\\s(（[【,，。:：;；!?！？"'\`])${escapeMentionRegex(`@${clean}`)}(?![a-z0-9_\\u4e00-\\u9fff-])(?!(?:\\s+\\d+\\s*号)(?=$|[\\s,，。:：;；!?！？)）\\]】"'\`]))`,
+    );
+    if (pattern.test(lower)) {
       return true;
     }
   }
@@ -325,11 +338,17 @@ export function resolveParticipantStatus(
 
   const targetNodeId = normalizeParticipantNodeId(participant.nodeId);
   const targetSessionId = participant.sessionId?.trim() || '';
+  const isGlobalCoordinator = targetTaskId === '_friday';
 
   let hasAlive = false;
   for (const member of members) {
     if (member.taskId?.trim() !== targetTaskId) continue;
-    if (normalizeParticipantNodeId(member.nodeId) !== targetNodeId) continue;
+    const memberNodeId = normalizeParticipantNodeId(member.nodeId);
+    const isSameNode = memberNodeId === targetNodeId
+      || (isGlobalCoordinator
+        && (memberNodeId === 'local' || memberNodeId === 'hub')
+        && (targetNodeId === 'local' || targetNodeId === 'hub'));
+    if (!isSameNode) continue;
     if (targetSessionId && (member.sessionId?.trim() || '') !== targetSessionId) continue;
 
     const isAlive = Boolean(member.alive);

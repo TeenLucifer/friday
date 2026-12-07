@@ -9,10 +9,11 @@ import {
   type ProjectMemberRole,
 } from '@/modules/agents/types';
 import { PokemonAvatar, useGroupChatOptional } from '@/modules/group-chat';
+import { useNodes } from '@/modules/nodes';
 import { api, readApiJson } from '@/shared/api';
 import { useBusySessionIdSetOptional } from '@/shared/context/SessionProtectionContext';
 import { matchesAnyFuzzyField } from '@/shared/fuzzySearch';
-import { isRemoteNodeId, normalizeNodeId } from '@/shared/nodeRouting';
+import { formatPlatformBadge, isRemoteNodeId, normalizeNodeId } from '@/shared/nodeRouting';
 import type { GroupChannelSummary } from '@/shared/types';
 import { PixelChatIcon, PixelCloseIcon, PixelPlusIcon, PixelSearchIcon } from '@/shared/ui';
 
@@ -37,6 +38,7 @@ export default function ProjectMembersPopover({
 }: ProjectMembersPopoverProps) {
   const agentsCtx = useAgentsOptional();
   const groupChat = useGroupChatOptional();
+  const { nodes } = useNodes();
   const busySessionIds = useBusySessionIdSetOptional();
   const [filterQuery, setFilterQuery] = useState('');
   const [busyAgentId, setBusyAgentId] = useState<string | null>(null);
@@ -253,7 +255,10 @@ export default function ProjectMembersPopover({
                       <span className="truncate text-xs font-medium text-foreground">{agent.name}</span>
                       {isRemote && (
                         <span className="font-pixel shrink-0 rounded-[2px] border border-border/60 bg-muted/60 px-1 text-[8px] text-muted-foreground">
-                          WIN
+                          {formatPlatformBadge(
+                            nodes.find((n) => normalizeNodeId(n.id) === normalizeNodeId(agent.nodeId))?.platform,
+                            isRemote,
+                          )}
                         </span>
                       )}
                     </div>

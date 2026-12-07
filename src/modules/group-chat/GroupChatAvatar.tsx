@@ -36,7 +36,7 @@ import {
   type PokemonAvatarSpec,
 } from '@/modules/group-chat/pokemonAvatars';
 import { getPokemonChineseName } from '@/modules/group-chat/pokemonChineseNames';
-import { LOCAL_NODE_ID, normalizeNodeId } from '@/shared/nodeRouting';
+import { normalizeNodeId } from '@/shared/nodeRouting';
 import type { GroupChannelParticipant, GroupChannelSummary, GroupMemberRecord } from '@/shared/types';
 
 export type AvatarSize = 'xs' | 'sm' | 'md' | 'lg' | 'xl';
@@ -205,14 +205,12 @@ export function resolveParticipantAvatarPokemonId(
 
   const targetTaskId = participant.taskId?.trim() || '';
   if (!targetTaskId) return null;
-  const targetNode = normalizeNodeId(participant.nodeId);
-  const normalizedTargetNode = targetNode === 'hub' ? LOCAL_NODE_ID : targetNode;
+  const normalizedTargetNode = normalizeNodeId(participant.nodeId);
   const targetSessionId = participant.sessionId?.trim() || '';
 
   if (targetSessionId) {
     const bySession = members.find((m) => {
-      const mNode = normalizeNodeId(m.nodeId);
-      const normMNode = mNode === 'hub' ? LOCAL_NODE_ID : mNode;
+      const normMNode = normalizeNodeId(m.nodeId);
       return normMNode === normalizedTargetNode && (m.sessionId?.trim() || '') === targetSessionId;
     });
     const sessionAvatar = readAvatarPokemonId(bySession as (GroupMemberRecord & { avatarPokemonId?: number | null }) | undefined);
@@ -220,8 +218,7 @@ export function resolveParticipantAvatarPokemonId(
   }
 
   const byTask = members.find((m) => {
-    const mNode = normalizeNodeId(m.nodeId);
-    const normMNode = mNode === 'hub' ? LOCAL_NODE_ID : mNode;
+    const normMNode = normalizeNodeId(m.nodeId);
     return normMNode === normalizedTargetNode && m.taskId === targetTaskId;
   });
   return readAvatarPokemonId(byTask as (GroupMemberRecord & { avatarPokemonId?: number | null }) | undefined);

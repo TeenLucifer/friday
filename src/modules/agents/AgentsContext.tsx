@@ -4,7 +4,12 @@ import type { ReactNode } from 'react';
 import { useAuth } from '@/modules/auth';
 import { api, authenticatedFetch, readApiJson } from '@/shared/api';
 import { useBusySessionIdSetOptional } from '@/shared/context/SessionProtectionContext';
-import { LOCAL_NODE_ID, normalizeNodeId, withNodeApiPrefix } from '@/shared/nodeRouting';
+import {
+  LOCAL_NODE_ID,
+  normalizeNodeId,
+  toTargetNodePerspective,
+  withNodeApiPrefix,
+} from '@/shared/nodeRouting';
 import { IS_PLATFORM } from '@/shared/utils';
 import {
   getProjectMemberKey,
@@ -19,7 +24,10 @@ import {
   type TaskCloseMode,
   type UpdateAgentInput,
 } from '@/modules/agents/types';
-import { normalizeRemoteAgentRecord } from '@/modules/agents/utils/agentTemplatesApi';
+import {
+  normalizeRemoteAgentRecord,
+  normalizeRemoteProjectMemberRecord,
+} from '@/modules/agents/utils/agentTemplatesApi';
 
 type AgentsListResponse = {
   agents?: AgentRecord[];
@@ -532,7 +540,9 @@ export function AgentsProvider({ children }: { children: ReactNode }) {
           return [];
         }
         const payload = await readApiJson<ProjectMembersResponse>(response);
-        const list = Array.isArray(payload.members) ? payload.members : [];
+        const list = Array.isArray(payload.members)
+          ? payload.members.map((item) => normalizeRemoteProjectMemberRecord(item, targetNode))
+          : [];
         if (mountedRef.current) {
           setExplicitMembersByKey((prev) => ({ ...prev, [key]: list }));
         }
@@ -552,11 +562,14 @@ export function AgentsProvider({ children }: { children: ReactNode }) {
     ): Promise<ProjectMemberRecord[]> => {
       const targetNode = normalizeNodeId(projectNodeId ?? LOCAL_NODE_ID);
       const key = getProjectMemberKey(projectId, targetNode);
+      const outboundAgentNodeId = input.agentNodeId?.trim()
+        ? toTargetNodePerspective(input.agentNodeId, targetNode)
+        : undefined;
       const response = await api.tasks.addMember(
         projectId,
         {
           agentId: input.agentId,
-          ...(input.agentNodeId ? { agentNodeId: input.agentNodeId } : {}),
+          ...(outboundAgentNodeId ? { agentNodeId: outboundAgentNodeId } : {}),
           ...(input.memberRole ? { memberRole: input.memberRole } : {}),
         },
         targetNode === LOCAL_NODE_ID ? undefined : targetNode,
@@ -564,18 +577,20 @@ export function AgentsProvider({ children }: { children: ReactNode }) {
       const payload = await readApiJson<ProjectMemberSingleResponse>(response);
       let nextList: ProjectMemberRecord[];
       if (Array.isArray(payload.members)) {
-        nextList = payload.members;
+        nextList = payload.members.map((item) => normalizeRemoteProjectMemberRecord(item, targetNode));
       } else {
         const existing = membersByProjectKey[key] ?? EMPTY_MEMBERS;
-        const added: ProjectMemberRecord = payload.member ?? {
-          projectNodeId: targetNode,
-          projectId,
-          agentId: input.agentId,
-          agentNodeId: normalizeNodeId(input.agentNodeId ?? targetNode),
-          memberRole: input.memberRole ?? 'member',
-          joinedAt: new Date().toISOString(),
-          unboundAt: null,
-        };
+        const added: ProjectMemberRecord = payload.member
+          ? normalizeRemoteProjectMemberRecord(payload.member, targetNode)
+          : {
+              projectNodeId: targetNode,
+              projectId,
+              agentId: input.agentId,
+              agentNodeId: normalizeNodeId(input.agentNodeId ?? targetNode),
+              memberRole: input.memberRole ?? 'member',
+              joinedAt: new Date().toISOString(),
+              unboundAt: null,
+            };
         const filtered = existing.filter(
           (item) =>
             !(
@@ -609,7 +624,7 @@ export function AgentsProvider({ children }: { children: ReactNode }) {
       );
       const payload = await readApiJson<ProjectMemberSingleResponse>(response);
       const nextList = Array.isArray(payload.members)
-        ? payload.members
+        ? payload.members.map((item) => normalizeRemoteProjectMemberRecord(item, targetNode))
         : (membersByProjectKey[key] ?? EMPTY_MEMBERS).filter((item) => item.agentId !== agentId);
       if (mountedRef.current) {
         setExplicitMembersByKey((prev) => ({ ...prev, [key]: nextList }));
@@ -633,7 +648,16 @@ export function AgentsProvider({ children }: { children: ReactNode }) {
         { mode },
         targetNode === LOCAL_NODE_ID ? undefined : targetNode,
       );
-      const result = await readApiJson<CloseTaskResult>(response);
+      const rawResult = await readApiJson<CloseTaskResult>(response);
+      const result: CloseTaskResult = {
+        ...rawResult,
+        unboundMembers: Array.isArray(rawResult.unboundMembers)
+          ? rawResult.unboundMembers.map((item) => normalizeRemoteProjectMemberRecord(item, targetNode))
+          : [],
+        notifyMembers: Array.isArray(rawResult.notifyMembers)
+          ? rawResult.notifyMembers.map((item) => normalizeRemoteProjectMemberRecord(item, targetNode))
+          : [],
+      };
       if (mountedRef.current) {
         setExplicitMembersByKey((prev) => ({ ...prev, [key]: [] }));
       }

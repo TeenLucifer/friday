@@ -586,6 +586,101 @@ const addWorkbenchAgentsEvolutionColumns = (db: Database): void => {
 };
 
 /**
+ * Idempotently upgrades `workbench_project_members` from the legacy 3-column primary key
+ * `(project_node_id, project_id, agent_id)` to the 4-column composite primary key
+ * `(project_node_id, project_id, agent_node_id, agent_id)` inside a transaction without losing rows.
+ */
+const upgradeWorkbenchProjectMembersPrimaryKey = (db: Database): void => {
+  if (!tableExists(db, 'workbench_project_members')) {
+    return;
+  }
+
+  const tableInfo = getTableInfo(db, 'workbench_project_members');
+  const columnNames = tableInfo.map((column) => column.name);
+  const pkColumns = tableInfo
+    .filter((column) => column.pk > 0)
+    .sort((a, b) => a.pk - b.pk)
+    .map((column) => column.name);
+
+  const hasCompositeFourColumnPk =
+    pkColumns.length === 4
+    && pkColumns[0] === 'project_node_id'
+    && pkColumns[1] === 'project_id'
+    && pkColumns[2] === 'agent_node_id'
+    && pkColumns[3] === 'agent_id';
+
+  if (hasCompositeFourColumnPk) {
+    return;
+  }
+
+  console.log(
+    'Running migration: Rebuilding workbench_project_members table to 4-column primary key (project_node_id, project_id, agent_node_id, agent_id)',
+  );
+
+  const projectNodeExpr = columnNames.includes('project_node_id')
+    ? "COALESCE(NULLIF(trim(project_node_id), ''), 'local')"
+    : "'local'";
+  const agentNodeExpr = columnNames.includes('agent_node_id')
+    ? "COALESCE(NULLIF(trim(agent_node_id), ''), 'local')"
+    : "'local'";
+  const memberRoleExpr = columnNames.includes('member_role')
+    ? "COALESCE(NULLIF(trim(member_role), ''), 'member')"
+    : "'member'";
+  const joinedAtExpr = columnNames.includes('joined_at')
+    ? 'COALESCE(joined_at, CURRENT_TIMESTAMP)'
+    : 'CURRENT_TIMESTAMP';
+  const unboundAtExpr = columnNames.includes('unbound_at') ? 'unbound_at' : 'NULL';
+
+  db.exec('PRAGMA foreign_keys = OFF');
+  try {
+    db.exec('BEGIN TRANSACTION');
+    db.exec('DROP TABLE IF EXISTS workbench_project_members__new');
+    db.exec(`
+      CREATE TABLE workbench_project_members__new (
+        project_node_id TEXT NOT NULL DEFAULT 'local',
+        project_id TEXT NOT NULL,
+        agent_id TEXT NOT NULL,
+        agent_node_id TEXT NOT NULL DEFAULT 'local',
+        member_role TEXT NOT NULL DEFAULT 'member',
+        joined_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        unbound_at DATETIME,
+        PRIMARY KEY (project_node_id, project_id, agent_node_id, agent_id)
+      )
+    `);
+    db.exec(`
+      INSERT OR REPLACE INTO workbench_project_members__new (
+        project_node_id, project_id, agent_id, agent_node_id, member_role, joined_at, unbound_at
+      )
+      SELECT
+        ${projectNodeExpr},
+        project_id,
+        agent_id,
+        ${agentNodeExpr},
+        ${memberRoleExpr},
+        ${joinedAtExpr},
+        ${unboundAtExpr}
+      FROM workbench_project_members
+    `);
+    db.exec('DROP TABLE workbench_project_members');
+    db.exec('ALTER TABLE workbench_project_members__new RENAME TO workbench_project_members');
+    db.exec(`
+      CREATE INDEX IF NOT EXISTS idx_workbench_project_members_agent
+        ON workbench_project_members(agent_node_id, agent_id, unbound_at)
+    `);
+    db.exec(`
+      CREATE INDEX IF NOT EXISTS idx_workbench_project_members_project
+        ON workbench_project_members(project_node_id, project_id, unbound_at)
+    `);
+    db.exec('COMMIT');
+  } catch (migrationError) {
+    db.exec('ROLLBACK');
+    throw migrationError;
+  } finally {
+    db.exec('PRAGMA foreign_keys = ON');
+  }
+};
+
+/**
  * Safely upgrades `workbench_tasks` from the legacy 3-state status CHECK constraint
  * (`in_progress`, `done`, `archived`) to the FRIDAY 2.0 5-state constraint
  * (`todo`, `in_progress`, `in_review`, `done`, `archived`) and adds `assignee_agent_id`.
@@ -814,6 +909,7 @@ export const runMigrations = (db: Database) => {
     upgradeWorkbenchTasksSchema(db);
     db.exec(WORKBENCH_AGENTS_TABLES_SCHEMA_SQL);
     addWorkbenchAgentsEvolutionColumns(db);
+    upgradeWorkbenchProjectMembersPrimaryKey(db);
     seedDefaultAgentTemplatesIfNeeded(db);
     db.exec(IM_BRIDGE_TABLES_SCHEMA_SQL);
 

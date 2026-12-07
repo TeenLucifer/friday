@@ -20,6 +20,7 @@ import {
   useGroupChatOptional,
   type ParticipantLiveStatus,
 } from '@/modules/group-chat';
+import { useNodes } from '@/modules/nodes';
 import {
   useTasks,
   type RepoGitSummary,
@@ -45,7 +46,13 @@ import {
   type TaskProjectMemberRecord,
 } from '@/modules/tasks/utils/taskBoardApi';
 import { authenticatedFetch, readApiJson } from '@/shared/api';
-import { isRemoteNodeId, LOCAL_NODE_ID, normalizeNodeId, withNodeApiPrefix } from '@/shared/nodeRouting';
+import {
+  formatPlatformBadge,
+  isRemoteNodeId,
+  LOCAL_NODE_ID,
+  normalizeNodeId,
+  withNodeApiPrefix,
+} from '@/shared/nodeRouting';
 import {
   FridaySelect,
   PixelBusyMatrix,
@@ -113,11 +120,30 @@ const CANONICAL_ROLE_RANK = new Map<string, number>([
   ['项目验收', 3],
 ]);
 
-function formatAgentNodeGroup(nodeId?: string | null, nodeName?: string | null): string {
+function makeMemberCompositeKey(nodeId?: string | null, agentId?: string | null): string {
+  return `${normalizeNodeId(nodeId)}:${agentId ?? ''}`;
+}
+
+function parseMemberCompositeKey(rawKey: string): { nodeId?: string; agentId: string } {
+  const separatorIndex = rawKey.indexOf(':');
+  if (separatorIndex <= 0) {
+    return { agentId: rawKey };
+  }
+  return {
+    nodeId: rawKey.slice(0, separatorIndex),
+    agentId: rawKey.slice(separatorIndex + 1),
+  };
+}
+
+function formatAgentNodeGroup(
+  nodeId?: string | null,
+  nodeName?: string | null,
+  platform?: string | null,
+): string {
   const normalized = normalizeNodeId(nodeId);
   const remote = isRemoteNodeId(normalized);
   const displayName = nodeName?.trim() || (remote ? normalized : '本机');
-  return `${remote ? 'WIN' : 'MAC'} · ${displayName}`;
+  return `${formatPlatformBadge(platform, remote)} · ${displayName}`;
 }
 
 function compareGroupedAgents(
@@ -274,10 +300,29 @@ export default function TaskDetailDrawer({
     }
   }, []);
 
+  const { nodes } = useNodes();
+  const platformByNodeId = useMemo(() => {
+    const map = new Map<string, string | undefined>();
+    for (const node of nodes) {
+      map.set(normalizeNodeId(node.id), node.platform);
+    }
+    return map;
+  }, [nodes]);
+
+  const agentByCompositeKey = useMemo(() => {
+    const map = new Map<string, TaskAgentRecord>();
+    for (const agent of allAgents) {
+      map.set(makeMemberCompositeKey(agent.nodeId, agent.id), agent);
+    }
+    return map;
+  }, [allAgents]);
+
   const agentById = useMemo(() => {
     const map = new Map<string, TaskAgentRecord>();
     for (const agent of allAgents) {
-      map.set(agent.id, agent);
+      if (!map.has(agent.id)) {
+        map.set(agent.id, agent);
+      }
     }
     return map;
   }, [allAgents]);
@@ -287,20 +332,24 @@ export default function TaskDetailDrawer({
     [members],
   );
 
-  const boundAgentIds = useMemo(
-    () => new Set(activeMembers.map((member) => member.agentId)),
+  const boundMemberKeys = useMemo(
+    () => new Set(activeMembers.map((member) => makeMemberCompositeKey(member.agentNodeId, member.agentId))),
     [activeMembers],
   );
 
   const unboundAgents = useMemo(
     () =>
       allAgents
-        .filter((agent) => agent.status !== 'archived' && !boundAgentIds.has(agent.id))
+        .filter(
+          (agent) =>
+            agent.status !== 'archived'
+            && !boundMemberKeys.has(makeMemberCompositeKey(agent.nodeId, agent.id)),
+        )
         .sort(compareGroupedAgents),
-    [allAgents, boundAgentIds],
+    [allAgents, boundMemberKeys],
   );
 
-  // Candidates for subtask assignee dropdown: active agents + bound members, grouped by node (MAC first, WIN second) and sorted by role.
+  // Candidates for subtask assignee dropdown: active agents + bound members, grouped by node and sorted by role.
   const assigneeOptions = useMemo(() => {
     const collected: Array<{
       id: string;
@@ -314,9 +363,10 @@ export default function TaskDetailDrawer({
     const seen = new Set<string>();
     const sourceMembers = isTopLevelProject ? activeMembers : (parentTask?.members ?? []);
     for (const member of sourceMembers) {
-      if (member.unboundAt || seen.has(member.agentId)) continue;
-      seen.add(member.agentId);
-      const fromPool = agentById.get(member.agentId);
+      const compositeKey = makeMemberCompositeKey(member.agentNodeId, member.agentId);
+      if (member.unboundAt || seen.has(compositeKey)) continue;
+      seen.add(compositeKey);
+      const fromPool = agentByCompositeKey.get(compositeKey) ?? agentById.get(member.agentId);
       collected.push({
         id: member.agentId,
         name: member.agent?.name ?? fromPool?.name ?? member.agentId,
@@ -328,8 +378,9 @@ export default function TaskDetailDrawer({
       });
     }
     for (const agent of allAgents) {
-      if (agent.status === 'archived' || seen.has(agent.id)) continue;
-      seen.add(agent.id);
+      const compositeKey = makeMemberCompositeKey(agent.nodeId, agent.id);
+      if (agent.status === 'archived' || seen.has(compositeKey)) continue;
+      seen.add(compositeKey);
       collected.push({
         id: agent.id,
         name: agent.name,
@@ -341,7 +392,7 @@ export default function TaskDetailDrawer({
       });
     }
     return collected.sort(compareGroupedAgents);
-  }, [activeMembers, agentById, allAgents, isTopLevelProject, parentTask?.members]);
+  }, [activeMembers, agentByCompositeKey, agentById, allAgents, isTopLevelProject, parentTask?.members]);
 
   const doneSubtasks = useMemo(
     () => subtasks.filter((child) => normalizeBoardTaskStatus(child.status) === 'done').length,
@@ -386,11 +437,15 @@ export default function TaskDetailDrawer({
             boxClassName="h-4 w-4"
           />
         ),
-        group: formatAgentNodeGroup(opt.nodeId, opt.nodeName),
+        group: formatAgentNodeGroup(
+          opt.nodeId,
+          opt.nodeName,
+          platformByNodeId.get(normalizeNodeId(opt.nodeId)),
+        ),
         badge: opt.role || undefined,
       })),
     ],
-    [assigneeOptions],
+    [assigneeOptions, platformByNodeId],
   );
 
   const subtaskAssigneeSelectOptions = useMemo<FridaySelectOption[]>(
@@ -410,11 +465,15 @@ export default function TaskDetailDrawer({
             boxClassName="h-4 w-4"
           />
         ),
-        group: formatAgentNodeGroup(opt.nodeId, opt.nodeName),
+        group: formatAgentNodeGroup(
+          opt.nodeId,
+          opt.nodeName,
+          platformByNodeId.get(normalizeNodeId(opt.nodeId)),
+        ),
         badge: opt.role || undefined,
       })),
     ],
-    [assigneeOptions],
+    [assigneeOptions, platformByNodeId],
   );
 
   const newSubtaskAssigneeOptions = useMemo<FridaySelectOption[]>(
@@ -434,17 +493,21 @@ export default function TaskDetailDrawer({
             boxClassName="h-4 w-4"
           />
         ),
-        group: formatAgentNodeGroup(opt.nodeId, opt.nodeName),
+        group: formatAgentNodeGroup(
+          opt.nodeId,
+          opt.nodeName,
+          platformByNodeId.get(normalizeNodeId(opt.nodeId)),
+        ),
         badge: opt.role || undefined,
       })),
     ],
-    [assigneeOptions],
+    [assigneeOptions, platformByNodeId],
   );
 
   const unboundAgentOptions = useMemo<FridaySelectOption[]>(
     () =>
       unboundAgents.map((agent) => ({
-        value: agent.id,
+        value: makeMemberCompositeKey(agent.nodeId, agent.id),
         label: agent.name,
         icon: (
           <PokemonAvatar
@@ -457,10 +520,14 @@ export default function TaskDetailDrawer({
             boxClassName="h-4 w-4"
           />
         ),
-        group: formatAgentNodeGroup(agent.nodeId, agent.nodeName),
+        group: formatAgentNodeGroup(
+          agent.nodeId,
+          agent.nodeName,
+          platformByNodeId.get(normalizeNodeId(agent.nodeId)),
+        ),
         badge: agent.role?.trim() || '成员',
       })),
-    [unboundAgents],
+    [platformByNodeId, unboundAgents],
   );
 
   const handleCommitTitle = async () => {
@@ -504,23 +571,32 @@ export default function TaskDetailDrawer({
     }
   };
 
-  const handleBindMember = async (targetAgentId: string) => {
-    if (!targetAgentId || memberActionBusy) return;
-    const chosenAgent = allAgents.find((agent) => agent.id === targetAgentId);
+  const handleBindMember = async (targetSelectionKey: string) => {
+    if (!targetSelectionKey || memberActionBusy) return;
+    const parsed = parseMemberCompositeKey(targetSelectionKey);
+    const chosenAgent =
+      agentByCompositeKey.get(targetSelectionKey)
+      ?? (parsed.nodeId ? agentByCompositeKey.get(makeMemberCompositeKey(parsed.nodeId, parsed.agentId)) : undefined)
+      ?? agentById.get(parsed.agentId);
+    const resolvedAgentId = chosenAgent?.id ?? parsed.agentId;
+    const resolvedAgentNodeId = chosenAgent?.nodeId ?? parsed.nodeId;
     setMemberActionBusy(true);
     setActionError('');
     try {
       const result = await bindTaskMember(
         task.id,
         {
-          agentId: targetAgentId,
-          agentNodeId: chosenAgent?.nodeId,
+          agentId: resolvedAgentId,
+          agentNodeId: resolvedAgentNodeId,
           memberRole: 'member',
         },
         activeNodeId,
       );
+      const boundKey = makeMemberCompositeKey(result.member.agentNodeId, result.member.agentId);
       setMembers((prev) => {
-        const filtered = prev.filter((item) => item.agentId !== result.member.agentId);
+        const filtered = prev.filter(
+          (item) => makeMemberCompositeKey(item.agentNodeId, item.agentId) !== boundKey,
+        );
         return [...filtered, result.member];
       });
       setAddMemberOpen(false);
@@ -535,6 +611,7 @@ export default function TaskDetailDrawer({
   const handleToggleMemberPm = async (targetMember: TaskProjectMemberRecord) => {
     if (memberActionBusy) return;
     const isCurrentlyPm = targetMember.memberRole.toLowerCase() === 'pm';
+    const targetKey = makeMemberCompositeKey(targetMember.agentNodeId, targetMember.agentId);
     setMemberActionBusy(true);
     setActionError('');
     try {
@@ -559,7 +636,9 @@ export default function TaskDetailDrawer({
           activeNodeId,
         );
         const previousPms = activeMembers.filter(
-          (item) => item.agentId !== targetMember.agentId && item.memberRole.toLowerCase() === 'pm',
+          (item) =>
+            makeMemberCompositeKey(item.agentNodeId, item.agentId) !== targetKey
+            && item.memberRole.toLowerCase() === 'pm',
         );
         if (previousPms.length > 0) {
           await Promise.all(
@@ -583,7 +662,7 @@ export default function TaskDetailDrawer({
       } catch {
         setMembers((prev) =>
           prev.map((item) => {
-            if (item.agentId === targetMember.agentId) {
+            if (makeMemberCompositeKey(item.agentNodeId, item.agentId) === targetKey) {
               return { ...item, memberRole: isCurrentlyPm ? 'member' : 'pm' };
             }
             if (!isCurrentlyPm && item.memberRole.toLowerCase() === 'pm') {
@@ -601,13 +680,16 @@ export default function TaskDetailDrawer({
     }
   };
 
-  const handleUnbindMember = async (agentId: string) => {
+  const handleUnbindMember = async (targetMember: TaskProjectMemberRecord) => {
     if (memberActionBusy) return;
+    const targetKey = makeMemberCompositeKey(targetMember.agentNodeId, targetMember.agentId);
     setMemberActionBusy(true);
     setActionError('');
     try {
-      await unbindTaskMember(task.id, agentId, activeNodeId);
-      setMembers((prev) => prev.filter((item) => item.agentId !== agentId));
+      await unbindTaskMember(task.id, targetMember.agentId, activeNodeId);
+      setMembers((prev) =>
+        prev.filter((item) => makeMemberCompositeKey(item.agentNodeId, item.agentId) !== targetKey),
+      );
       void onRefreshTasks();
     } catch (err) {
       setActionError(err instanceof Error ? err.message : '解绑成员失败');
@@ -617,7 +699,8 @@ export default function TaskDetailDrawer({
   };
 
   const handleOpenMemberTerminal = (member: TaskProjectMemberRecord) => {
-    const agent = member.agent ?? agentById.get(member.agentId);
+    const compositeKey = makeMemberCompositeKey(member.agentNodeId, member.agentId);
+    const agent = member.agent ?? agentByCompositeKey.get(compositeKey) ?? agentById.get(member.agentId);
     if (!agent?.sessionId) return;
     const preferredRepo = task.repos[0];
     workspaceActions.openTaskSession(
@@ -634,10 +717,12 @@ export default function TaskDetailDrawer({
 
   const handleStartMemberDm = async (member: TaskProjectMemberRecord) => {
     if (!groupChat) return;
-    const agent = member.agent ?? agentById.get(member.agentId);
+    const compositeKey = makeMemberCompositeKey(member.agentNodeId, member.agentId);
+    const agent = member.agent ?? agentByCompositeKey.get(compositeKey) ?? agentById.get(member.agentId);
     const channel = await groupChat.startDmChannel({
       toTaskId: task.id,
       toNodeId: member.agentNodeId || activeNodeId,
+      toAgentId: member.agentId,
       toSessionId: agent?.sessionId ?? undefined,
     });
     if (channel) {
@@ -937,7 +1022,8 @@ export default function TaskDetailDrawer({
               ) : (
                 <div className="space-y-1.5">
                   {activeMembers.map((member) => {
-                    const agent = member.agent ?? agentById.get(member.agentId);
+                    const memberKey = makeMemberCompositeKey(member.agentNodeId, member.agentId);
+                    const agent = member.agent ?? agentByCompositeKey.get(memberKey) ?? agentById.get(member.agentId);
                     const memberName = agent?.name ?? member.agentId;
                     const roleLabel = agent?.role?.trim() || '成员';
                     const isPm = member.memberRole.toLowerCase() === 'pm';
@@ -1029,7 +1115,7 @@ export default function TaskDetailDrawer({
                             disabled={memberActionBusy}
                             title={`解绑 ${memberName}`}
                             aria-label={`解绑「${memberName}」`}
-                            onClick={() => void handleUnbindMember(member.agentId)}
+                            onClick={() => void handleUnbindMember(member)}
                             className="rounded p-1 text-muted-foreground transition-colors hover:bg-destructive/15 hover:text-destructive disabled:opacity-50"
                           >
                             <UserMinus className="h-3.5 w-3.5" />

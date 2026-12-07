@@ -28,7 +28,7 @@ import { useNodes } from '@/modules/nodes';
 import { useTasks } from '@/modules/tasks';
 import { useBusySessionIdSetOptional } from '@/shared/context/SessionProtectionContext';
 import { matchesAnyFuzzyField } from '@/shared/fuzzySearch';
-import { isRemoteNodeId, LOCAL_NODE_ID, normalizeNodeId } from '@/shared/nodeRouting';
+import { formatPlatformBadge, isRemoteNodeId, LOCAL_NODE_ID, normalizeNodeId } from '@/shared/nodeRouting';
 import { PixelDinoMark, PixelFolderIcon, PixelPlusIcon } from '@/shared/ui';
 
 export type SidebarAgentsPanelProps = {
@@ -290,12 +290,13 @@ function SidebarAgentsPanel({
     const normalizedNode = normalizeNodeId(agent.nodeId);
     const activeProject = (agent.projects ?? []).find((proj) => proj.projectStatus !== 'archived')
       ?? agent.projects?.[0];
-    const toTaskId = agent.id === '_friday' || agent.role === '总控'
+    const toTaskId = !isRemoteNodeId(normalizedNode) && (agent.id === '_friday' || agent.role === '总控')
       ? '_friday'
       : (activeProject?.projectId ?? agent.id);
     void groupChat.startDmChannel({
       toTaskId,
       toNodeId: normalizedNode,
+      toAgentId: agent.id,
       ...(agent.sessionId ? { toSessionId: agent.sessionId } : {}),
     });
   };
@@ -385,7 +386,10 @@ function SidebarAgentsPanel({
                             : 'border-sky-500/40 bg-sky-500/10 text-sky-700 dark:text-sky-300'
                         }`}
                       >
-                        {dept.isRemote ? 'WIN' : 'MAC'}
+                        {formatPlatformBadge(
+                          nodes.find((n) => normalizeNodeId(n.id) === dept.nodeId)?.platform,
+                          dept.isRemote,
+                        )}
                       </span>
                       <span className="truncate text-[11px] font-semibold text-foreground/90">
                         {dept.label}
@@ -629,7 +633,10 @@ function SidebarAgentsPanel({
                                 </span>
                                 {isRemote && (
                                   <span className="font-pixel shrink-0 rounded-[2px] border border-border/60 bg-muted/65 px-1 text-[8px]">
-                                    WIN
+                                    {formatPlatformBadge(
+                                      nodes.find((n) => normalizeNodeId(n.id) === normalizeNodeId(agent.nodeId))?.platform,
+                                      isRemote,
+                                    )}
                                   </span>
                                 )}
                               </div>

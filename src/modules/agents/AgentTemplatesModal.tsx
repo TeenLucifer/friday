@@ -22,7 +22,7 @@ import {
   type AgentTemplateRecord,
 } from '@/modules/agents/utils/agentTemplatesApi';
 import { useNodes } from '@/modules/nodes';
-import { isRemoteNodeId, LOCAL_NODE_ID, normalizeNodeId } from '@/shared/nodeRouting';
+import { formatPlatformBadge, isRemoteNodeId, LOCAL_NODE_ID, normalizeNodeId } from '@/shared/nodeRouting';
 import { PixelBusyMatrix, PixelCloseIcon } from '@/shared/ui';
 
 export type AgentTemplatesModalProps = {
@@ -540,7 +540,7 @@ function AgentTemplatesModalContent({
                     }`}
                   >
                     <span className="font-pixel text-[8px] uppercase opacity-70">
-                      {isRemote ? 'WIN' : 'MAC'}
+                      {formatPlatformBadge(node.platform, isRemote)}
                     </span>
                     <span className="max-w-[130px] truncate">{label}</span>
                   </button>

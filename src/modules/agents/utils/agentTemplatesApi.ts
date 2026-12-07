@@ -1,6 +1,11 @@
-import type { AgentRecord } from '@/modules/agents/types';
+import type { AgentRecord, ProjectMemberRecord } from '@/modules/agents/types';
 import { authenticatedFetch, readApiJson } from '@/shared/api';
-import { isRemoteNodeId, normalizeNodeId, withNodeApiPrefix } from '@/shared/nodeRouting';
+import {
+  fromTargetNodePerspective,
+  isRemoteNodeId,
+  normalizeNodeId,
+  withNodeApiPrefix,
+} from '@/shared/nodeRouting';
 
 /** Custom window event dispatched whenever global or role templates are created, updated, or deleted. */
 export const AGENT_TEMPLATES_CHANGED_EVENT = 'friday:agent-templates-changed';
@@ -91,8 +96,7 @@ export function asFullAgentProfile(agent: AgentRecord): AgentFullProfileRecord {
 
 /**
  * Normalizes a proxied remote Agent payload so self-relative `'local'` / empty
- * node IDs on the agent and its nested projects / archivedProjects / assignedTasks
- * are rewritten to the true `requestedNodeId`.
+ * node IDs are rewritten to `requestedNodeId` and `'hub'` is restored to `'local'`.
  */
 export function normalizeRemoteAgentRecord<T extends AgentRecord>(
   agent: T,
@@ -103,19 +107,14 @@ export function normalizeRemoteAgentRecord<T extends AgentRecord>(
     return agent;
   }
 
-  const resolveScopedNodeId = (value?: string | null): string => {
-    const normalized = normalizeNodeId(value);
-    return isRemoteNodeId(normalized) ? normalized : targetNodeId;
-  };
-
   return {
     ...agent,
-    nodeId: resolveScopedNodeId(agent.nodeId),
+    nodeId: fromTargetNodePerspective(agent.nodeId, targetNodeId),
     ...(Array.isArray(agent.projects)
       ? {
           projects: agent.projects.map((proj) => ({
             ...proj,
-            projectNodeId: resolveScopedNodeId(proj.projectNodeId),
+            projectNodeId: fromTargetNodePerspective(proj.projectNodeId, targetNodeId),
           })),
         }
       : {}),
@@ -123,7 +122,7 @@ export function normalizeRemoteAgentRecord<T extends AgentRecord>(
       ? {
           archivedProjects: agent.archivedProjects.map((proj) => ({
             ...proj,
-            projectNodeId: resolveScopedNodeId(proj.projectNodeId),
+            projectNodeId: fromTargetNodePerspective(proj.projectNodeId, targetNodeId),
           })),
         }
       : {}),
@@ -131,8 +130,36 @@ export function normalizeRemoteAgentRecord<T extends AgentRecord>(
       ? {
           assignedTasks: agent.assignedTasks.map((task) => ({
             ...task,
-            nodeId: resolveScopedNodeId(task.nodeId),
+            nodeId: fromTargetNodePerspective(task.nodeId, targetNodeId),
           })),
+        }
+      : {}),
+  };
+}
+
+/**
+ * Normalizes a proxied project member record returned by `sourceNodeId` back into
+ * the Hub's global node perspective (`'local'` -> `sourceNodeId`, `'hub'` -> `'local'`).
+ */
+export function normalizeRemoteProjectMemberRecord<T extends ProjectMemberRecord>(
+  member: T,
+  sourceNodeId?: string | null,
+): T {
+  const normalizedSource = normalizeNodeId(sourceNodeId);
+  if (!isRemoteNodeId(normalizedSource)) {
+    return member;
+  }
+
+  return {
+    ...member,
+    projectNodeId: fromTargetNodePerspective(member.projectNodeId, normalizedSource),
+    agentNodeId: fromTargetNodePerspective(member.agentNodeId, normalizedSource),
+    ...(member.agent
+      ? {
+          agent: {
+            ...member.agent,
+            nodeId: fromTargetNodePerspective(member.agent.nodeId, normalizedSource),
+          },
         }
       : {}),
   };

@@ -219,7 +219,7 @@ export function resolveAgentPokemonSpec(agent: {
   sessionId?: string | null;
   avatarPokemonId?: number | null;
 }): PokemonAvatarSpec {
-  if (agent.id === '_friday' || agent.avatarPokemonId === FRIDAY_POKEMON.id) {
+  if (agent.id === '_friday') {
     return FRIDAY_POKEMON;
   }
   if (typeof agent.avatarPokemonId === 'number' && Number.isInteger(agent.avatarPokemonId) && agent.avatarPokemonId > 0) {

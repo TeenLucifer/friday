@@ -94,12 +94,14 @@ export function createTasksModule(
   let ensureProjectGroupChannelHandler: EnsureProjectGroupChannelHandler | null = null;
   let syncProjectGroupChannelHandler: SyncProjectGroupChannelFn | null = null;
   let onProjectMemberNewlyBoundHandler: OnProjectMemberNewlyBoundFn | null = null;
+  let selfRemoteNodeIdResolver: (() => string | null | undefined) | null = null;
   const service = createTasksService({
     workbenchRoot,
     serverPort: options?.serverPort,
     getEnsureProjectGroupChannel: () => ensureProjectGroupChannelHandler,
     getSyncProjectGroupChannel: () => syncProjectGroupChannelHandler,
     getOnProjectMemberNewlyBound: () => onProjectMemberNewlyBoundHandler,
+    getSelfRemoteNodeId: () => selfRemoteNodeIdResolver?.() ?? null,
   });
   const router = createTasksRouter(service, {
     getEnsureProjectGroupChannel: () => ensureProjectGroupChannelHandler,
@@ -124,6 +126,9 @@ export function createTasksModule(
     },
     setOnProjectMemberNewlyBound: (handler: OnProjectMemberNewlyBoundFn | null) => {
       onProjectMemberNewlyBoundHandler = handler;
+    },
+    setSelfRemoteNodeIdResolver: (resolver: (() => string | null | undefined) | null) => {
+      selfRemoteNodeIdResolver = resolver;
     },
     ensureFridayBootstrap: () => service.ensureFridayBootstrap(),
     migrateLegacyTasksToDatabase: () => service.migrateLegacyTasksToDatabase(),

@@ -85,6 +85,7 @@ export type StartDmTarget = {
   toNodeId?: string;
   toSessionId?: string;
   toMemberId?: string;
+  toAgentId?: string;
 };
 
 export type PendingChatImage = {

@@ -30,7 +30,7 @@ import { useNodes } from '@/modules/nodes';
 import { useTasks } from '@/modules/tasks';
 import { useBusySessionIdSetOptional } from '@/shared/context/SessionProtectionContext';
 import { matchesAnyFuzzyField } from '@/shared/fuzzySearch';
-import { isRemoteNodeId, LOCAL_NODE_ID, normalizeNodeId } from '@/shared/nodeRouting';
+import { formatPlatformBadge, isRemoteNodeId, LOCAL_NODE_ID, normalizeNodeId } from '@/shared/nodeRouting';
 import {
   FridaySelect,
   LLMProviderLogo,
@@ -398,12 +398,13 @@ function TeamBoard() {
       (agent.projects ?? []).find((proj) => proj.projectStatus !== 'archived')
       ?? agent.projects?.[0];
     const toTaskId =
-      agent.id === '_friday' || agent.role === '总控'
+      !isRemoteNodeId(normalizedNode) && (agent.id === '_friday' || agent.role === '总控')
         ? '_friday'
         : (activeProject?.projectId ?? agent.id);
     void groupChat.startDmChannel({
       toTaskId,
       toNodeId: normalizedNode,
+      toAgentId: agent.id,
       ...(agent.sessionId ? { toSessionId: agent.sessionId } : {}),
     });
   };
@@ -803,7 +804,10 @@ function TeamBoard() {
                         : 'border-sky-500/40 bg-sky-500/10 text-sky-700 dark:text-sky-300'
                     }`}
                   >
-                    {dept.isRemote ? 'WIN' : 'MAC'}
+                    {formatPlatformBadge(
+                      nodes.find((n) => normalizeNodeId(n.id) === dept.nodeId)?.platform,
+                      dept.isRemote,
+                    )}
                   </span>
                   <h2 className="truncate text-sm font-semibold text-foreground">
                     {dept.label}

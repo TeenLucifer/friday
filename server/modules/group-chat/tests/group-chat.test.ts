@@ -19,6 +19,7 @@ import {
 import {
   buildDmChannelId,
   buildSessionParticipantKey,
+  contentMentionsFullName,
   createGroupChatCoordinator,
   createGroupChatMcpRouter,
   createGroupChatRouter,
@@ -26,10 +27,12 @@ import {
   evaluateUserNotificationReason,
   extractInlineMentions,
   isCoordinatorAgentId,
+  isSameParticipantNode,
   MAIN_GROUP_CHANNEL_ID,
   messageMentionsOwner,
   OWNER_READER_ID,
   parseParticipantKey,
+  resolveDmWakeTargets,
   resolveMainGroupUserMentionTargets,
   resolveProjectGroupWakeTargets,
   shouldWakeGroupOwner,
@@ -4455,6 +4458,410 @@ describe('stripMarkdownCodeForMentions & anti-false-wakeup in code blocks / inli
       assert.equal(notifications.length, 1);
       assert.equal(notifications[0].reason, 'needs_attention');
       assert.equal(notifications[0].channelId, created.channel.id);
+    } finally {
+      db.close();
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('enforces CJK word boundaries, symmetric node matching, agent: keys in main group/DM/upstream, non-493 coordinator rules, and toAgentId DM routing', async () => {
+    const { db, repository } = createMemoryRepository();
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'friday-p0-mention-fix-'));
+    try {
+      // 1. Symmetric node equivalence (`isSameParticipantNode`).
+      assert.equal(isSameParticipantNode('local', 'local', null), true);
+      assert.equal(isSameParticipantNode('local', 'hub', null), true);
+      assert.equal(isSameParticipantNode('hub', 'local', null), true);
+      assert.equal(isSameParticipantNode('local', 'node-win-1', 'node-win-1'), true);
+      assert.equal(isSameParticipantNode('node-win-1', 'local', 'node-win-1'), true);
+      assert.equal(isSameParticipantNode('local', 'node-win-1', null), false);
+      assert.equal(isSameParticipantNode('node-win-1', 'node-win-2', 'node-win-1'), false);
+
+      // 2. `contentMentionsFullName` CJK & ASCII word-boundary guards + code-block stripping.
+      assert.equal(contentMentionsFullName('@工程 请看下', '工程'), true);
+      assert.equal(contentMentionsFullName('@工程，麻烦核对', '工程'), true);
+      assert.equal(contentMentionsFullName('@工程', '工程'), true);
+      assert.equal(contentMentionsFullName('@工程 1 号 请看下', '工程'), false);
+      assert.equal(contentMentionsFullName('@工程1号 请看下', '工程'), false);
+      assert.equal(contentMentionsFullName('@工程组 请看下', '工程'), false);
+      assert.equal(contentMentionsFullName('@工程A 请看下', '工程'), false);
+      assert.equal(contentMentionsFullName('`@工程` 仅作示例', '工程'), false);
+      assert.equal(contentMentionsFullName('```\n@工程 请看下\n```', '工程'), false);
+      assert.equal(contentMentionsFullName('@Win 验收 2 号 帮看看', 'Win 验收 2 号'), true);
+
+      // 3. Project group `<nodeId>:<taskId>:<sessionId>` checks nodeId + case-insensitive taskId.
+      const upperProjectChannel: GroupChannelRecord = {
+        id: 'project:00000000-0000-4000-8000-000000000999',
+        kind: 'group',
+        title: 'ADAS-Core · 项目群',
+        projectNodeId: 'local',
+        projectId: 'ADAS-Core',
+        participants: [
+          { key: 'user:local', kind: 'user', nodeId: 'local', label: '老板' },
+          {
+            key: 'session:local:ADAS-Core:sess-mac-1',
+            kind: 'session',
+            nodeId: 'local',
+            taskId: 'ADAS-Core',
+            sessionId: 'sess-mac-1',
+            agentId: 'mac-eng',
+            memberRole: 'pm',
+            label: 'Mac 工程',
+          },
+          {
+            key: 'session:node-win:ADAS-Core:sess-win-1',
+            kind: 'session',
+            nodeId: 'node-win',
+            taskId: 'ADAS-Core',
+            sessionId: 'sess-win-1',
+            agentId: 'win-eng',
+            memberRole: 'member',
+            label: 'Win 工程',
+          },
+        ],
+        createdAt: '2026-12-07T00:00:00.000Z',
+        updatedAt: '2026-12-07T00:00:00.000Z',
+      };
+      const mkMsg = (overrides: Partial<GroupMessageRecord>): GroupMessageRecord => ({
+        id: 1,
+        msgUid: `uid-${Math.random()}`,
+        channelId: upperProjectChannel.id,
+        senderType: 'user',
+        senderName: '老板',
+        nodeId: 'local',
+        nodeName: 'MacBook',
+        taskId: null,
+        taskTitle: null,
+        sessionId: null,
+        provider: null,
+        kind: 'chat',
+        background: null,
+        conclusion: null,
+        content: '',
+        artifacts: [],
+        attachments: [],
+        mentions: [],
+        needsUserAttention: false,
+        createdAt: '2026-12-07T00:00:00.000Z',
+        ...overrides,
+      });
+
+      // Uppercase taskId matches case-insensitively when nodeId matches.
+      const upperMatched = resolveProjectGroupWakeTargets({
+        message: mkMsg({ content: 'ping', mentions: ['local:ADAS-Core:sess-mac-1'] }),
+        channel: upperProjectChannel,
+        origin: 'local',
+        assignedNodeIdOnHub: null,
+      });
+      assert.deepEqual(upperMatched, [{ taskId: 'ADAS-Core', sessionId: 'sess-mac-1', agentId: 'mac-eng' }]);
+
+      // Different nodeId (`node-other:ADAS-Core:sess-mac-1`) MUST NOT wake `local:ADAS-Core:sess-mac-1`.
+      const wrongNodeTargets = resolveProjectGroupWakeTargets({
+        message: mkMsg({ content: 'ping', mentions: ['node-other:ADAS-Core:sess-mac-1'] }),
+        channel: upperProjectChannel,
+        origin: 'local',
+        assignedNodeIdOnHub: null,
+      });
+      assert.deepEqual(wrongNodeTargets, []);
+
+      // 4. Main group `resolveMainGroupUserMentionTargets`: spaced full names & `agent:<nodeId>:<agentId>` (never split as `nodeId = 'agent'`).
+      const listLocalMembers: Parameters<typeof resolveMainGroupUserMentionTargets>[0]['listLocalMembers'] = async () => ({
+        nodeId: 'local',
+        nodeName: 'Win机',
+        members: [
+          {
+            memberId: 'local:app-core:sess-win-qa-2',
+            role: 'member',
+            nodeId: 'local',
+            nodeName: 'Win机',
+            taskId: 'app-core',
+            taskTitle: 'app-core',
+            taskStatus: 'in_progress',
+            repos: [],
+            sessionId: 'sess-win-qa-2',
+            provider: 'codex',
+            sessionLabel: 'Win 验收 2 号',
+            mentionHandle: '@app-core',
+            alive: true,
+            busy: false,
+            state: 'idle',
+            lastMessageAt: null,
+            messageCount: 0,
+          },
+          {
+            memberId: 'local:generic-eng:sess-generic-eng',
+            role: 'member',
+            nodeId: 'local',
+            nodeName: 'Win机',
+            taskId: 'generic-eng',
+            taskTitle: '工程',
+            taskStatus: 'in_progress',
+            repos: [],
+            sessionId: 'sess-generic-eng',
+            provider: 'codex',
+            sessionLabel: '工程',
+            mentionHandle: '@generic-eng',
+            alive: true,
+            busy: false,
+            state: 'idle',
+            lastMessageAt: null,
+            messageCount: 0,
+          },
+        ],
+        unassignedTasks: [],
+      });
+
+      const localAgents = [
+        { id: 'win-qa-2', name: 'Win 验收 2 号', role: '验收', sessionId: 'sess-win-qa-2' },
+        { id: 'win-solo', name: '工程 1 号', role: '工程', sessionId: null },
+      ];
+
+      // 4a. Spaced `@Win 验收 2 号` in Main Group wakes `sess-win-qa-2` cleanly on downstream node.
+      const mainSpacedTargets = await resolveMainGroupUserMentionTargets({
+        message: mkMsg({ channelId: MAIN_GROUP_CHANNEL_ID, content: '@Win 验收 2 号 汇报一下进度' }),
+        origin: 'downstream',
+        assignedNodeIdOnHub: 'node-win',
+        listLocalMembers,
+        listLocalAgents: () => localAgents,
+      });
+      assert.deepEqual(mainSpacedTargets, [{ taskId: 'app-core', sessionId: 'sess-win-qa-2' }]);
+
+      // 4b. `@工程 1 号` wakes ONLY `win-solo` and does NOT falsely wake `工程` (`sess-generic-eng`)!
+      const mainBoundaryTargets = await resolveMainGroupUserMentionTargets({
+        message: mkMsg({ channelId: MAIN_GROUP_CHANNEL_ID, content: '@工程 1 号 跑下测试' }),
+        origin: 'local',
+        assignedNodeIdOnHub: null,
+        listLocalMembers,
+        listLocalAgents: () => localAgents,
+      });
+      assert.deepEqual(mainBoundaryTargets, [{ taskId: 'win-solo', agentId: 'win-solo' }]);
+
+      // 4c. Structured `agent:node-win:win-solo` wakes ONLY `win-solo` on `node-win`, never silently dropped as `nodeId = 'agent'`.
+      const mainStructuredAgent = await resolveMainGroupUserMentionTargets({
+        message: mkMsg({
+          channelId: MAIN_GROUP_CHANNEL_ID,
+          content: '请处理',
+          mentions: ['agent:node-win:win-solo'],
+        }),
+        origin: 'downstream',
+        assignedNodeIdOnHub: 'node-win',
+        listLocalMembers,
+        listLocalAgents: () => localAgents,
+      });
+      assert.deepEqual(mainStructuredAgent, [{ taskId: 'win-solo', agentId: 'win-solo' }]);
+
+      // 4d. `messageMentionsOwner` handles `agent:local:_friday` without falsely triggering on ordinary `agent:` tokens.
+      assert.equal(messageMentionsOwner({ mentions: ['agent:local:_friday'], content: 'hi', conclusion: null }), true);
+      assert.equal(messageMentionsOwner({ mentions: ['agent:node-win:win-solo'], content: 'hi', conclusion: null }), false);
+
+      // 5. DM `resolveDmWakeTargets`: spaced `@Win 验收 2 号` narrows to ONE participant, and sessionless `agent:` sender never self-wakes.
+      const twoAgentDm: GroupChannelRecord = {
+        id: 'dm:agent:local:solo-a__session:local:app-core:sess-win-qa-2',
+        kind: 'dm',
+        title: '双员工单聊',
+        participants: [
+          {
+            key: 'agent:local:solo-a',
+            kind: 'task',
+            nodeId: 'local',
+            taskId: 'solo-a',
+            agentId: 'solo-a',
+            label: '工程 1 号',
+          },
+          {
+            key: 'session:local:app-core:sess-win-qa-2',
+            kind: 'session',
+            nodeId: 'local',
+            taskId: 'app-core',
+            sessionId: 'sess-win-qa-2',
+            agentId: 'win-qa-2',
+            label: 'Win 验收 2 号',
+          },
+        ],
+        createdAt: '2026-12-07T00:00:00.000Z',
+        updatedAt: '2026-12-07T00:00:00.000Z',
+      };
+      const dmNarrowed = resolveDmWakeTargets({
+        message: mkMsg({
+          channelId: twoAgentDm.id,
+          senderType: 'user',
+          content: '忽略 `@工程 1 号` 示例，请 @Win 验收 2 号 单独核对',
+        }),
+        channel: twoAgentDm,
+        origin: 'local',
+        assignedNodeIdOnHub: null,
+      });
+      assert.deepEqual(dmNarrowed, [{ taskId: 'app-core', sessionId: 'sess-win-qa-2', agentId: 'win-qa-2' }]);
+
+      // Sessionless `solo-a` sending in DM must NOT self-wake (only wakes peer `win-qa-2`).
+      const dmNoSelfWake = resolveDmWakeTargets({
+        message: mkMsg({
+          channelId: twoAgentDm.id,
+          senderType: 'member',
+          taskId: 'solo-a',
+          sessionId: null,
+          content: '我这边好了',
+        }),
+        channel: twoAgentDm,
+        origin: 'local',
+        assignedNodeIdOnHub: null,
+      });
+      assert.deepEqual(dmNoSelfWake, [{ taskId: 'app-core', sessionId: 'sess-win-qa-2', agentId: 'win-qa-2' }]);
+
+      // 6. Removing magic avatar 493 coordinator check + `normalizeUpstreamDmChannel` / `ingestRemoteMessage` `agent:` preservation + `POST /api/group/messages` `toAgentId`.
+      const service = createGroupChatService({
+        repository,
+        workbenchRoot: tmpRoot,
+        agentsRepository: {
+          listAgents: () => [
+            {
+              id: 'arceus-fan-dev',
+              nodeId: 'local',
+              name: '普通员工爱阿尔宙斯',
+              role: '工程全栈',
+              provider: 'codex',
+              sessionId: null,
+              avatarPokemonId: 493,
+              workspaceDir: tmpRoot,
+              launchCwd: tmpRoot,
+              status: 'active',
+            },
+            {
+              id: 'solo-dev-1',
+              nodeId: 'local',
+              name: '无会话 1 号',
+              role: '工程',
+              provider: 'codex',
+              sessionId: null,
+              avatarPokemonId: 25,
+              workspaceDir: tmpRoot,
+              launchCwd: tmpRoot,
+              status: 'active',
+            },
+            {
+              id: 'solo-dev-2',
+              nodeId: 'local',
+              name: '无会话 2 号',
+              role: '工程',
+              provider: 'codex',
+              sessionId: null,
+              avatarPokemonId: 7,
+              workspaceDir: tmpRoot,
+              launchCwd: tmpRoot,
+              status: 'active',
+            },
+          ] as never,
+        },
+      });
+
+      // 6a. Normal agent with `avatarPokemonId: 493` MUST NOT become `kind: 'owner'` or `taskId: '_friday'`.
+      const projWithArceusFan = service.ensureProjectGroupChannel({
+        projectId: 'normal-proj',
+        projectTitle: '普通项目',
+        members: [
+          {
+            agentId: 'arceus-fan-dev',
+            agentNodeId: 'local',
+            name: '普通员工爱阿尔宙斯',
+            role: '工程全栈',
+            avatarPokemonId: 493,
+            memberRole: 'member',
+          },
+        ],
+      });
+      const arceusFanP = projWithArceusFan.channel.participants.find((p) => p.agentId === 'arceus-fan-dev');
+      assert.equal(arceusFanP?.kind, 'task');
+      assert.equal(arceusFanP?.taskId, 'normal-proj');
+      assert.equal(arceusFanP?.key, 'agent:local:arceus-fan-dev');
+
+      // 6b. `normalizeUpstreamDmChannel` preserves `agent:<sourceNodeId>:<agentId>` key!
+      service.ingestRemoteMessage({
+        direction: 'upstream',
+        sourceNodeId: 'node-win',
+        sourceNodeName: 'Win机',
+        channel: {
+          id: 'dm:agent:local:win-solo__user:local',
+          kind: 'dm',
+          title: 'Win 无会话单聊',
+          participants: [
+            { key: 'user:local', kind: 'user', nodeId: 'local', label: '老板' },
+            { key: 'agent:local:win-solo', kind: 'task', nodeId: 'local', taskId: 'win-solo', agentId: 'win-solo', label: 'Win 独行侠' },
+          ],
+          createdAt: '2026-12-07T00:00:00.000Z',
+          updatedAt: '2026-12-07T00:00:00.000Z',
+        },
+        message: mkMsg({
+          msgUid: 'upstream-agent-dm-1',
+          channelId: 'dm:agent:local:win-solo__user:local',
+          senderType: 'member',
+          taskId: 'win-solo',
+          content: '上游无会话单聊保留 agent key',
+        }),
+      });
+      const normalizedDm = repository.getChannelById('dm:agent:node-win:win-solo__user:local');
+      assert.ok(normalizedDm, 'Upstream DM channel must preserve agent:<sourceNodeId>:<agentId> key');
+      assert.equal(normalizedDm.participants.find((p) => p.agentId === 'win-solo')?.key, 'agent:node-win:win-solo');
+
+      // 6c. `ingestRemoteMessage` DM fallback without `channel` payload preserves `agentId`.
+      service.ingestRemoteMessage({
+        direction: 'downstream',
+        sourceNodeId: 'hub',
+        sourceNodeName: 'MacHub',
+        message: mkMsg({
+          msgUid: 'downstream-agent-dm-fallback',
+          channelId: 'dm:agent:local:solo-dev-1__user:local',
+          senderType: 'user',
+          content: '无 channel 元数据回退重建 DM',
+        }),
+      });
+      const fallbackDm = repository.getChannelById('dm:agent:local:solo-dev-1__user:local');
+      assert.equal(fallbackDm?.participants.find((p) => p.key === 'agent:local:solo-dev-1')?.agentId, 'solo-dev-1');
+
+      // 6d. `POST /api/group/messages` passes `toAgentId` so two sessionless agents under the same project open distinct DM channels.
+      const app = express();
+      app.use(express.json());
+      app.use('/api/group', createGroupChatRouter(service));
+      const server = await startEphemeralServer(app);
+      const dispatchToken = getOrCreateLocalDispatchToken();
+      try {
+        const res1 = await fetch(`${server.baseUrl}/api/group/messages`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Dispatch-Token': dispatchToken,
+          },
+          body: JSON.stringify({
+            toTaskId: 'shared-proj',
+            toAgentId: 'solo-dev-1',
+            toNodeId: 'local',
+            content: '给无会话 1 号发消息',
+          }),
+        });
+        assert.equal(res1.status, 201);
+        const body1 = (await res1.json()) as { channelId: string };
+
+        const res2 = await fetch(`${server.baseUrl}/api/group/messages`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Dispatch-Token': dispatchToken,
+          },
+          body: JSON.stringify({
+            toTaskId: 'shared-proj',
+            toAgentId: 'solo-dev-2',
+            toNodeId: 'local',
+            content: '给无会话 2 号发消息',
+          }),
+        });
+        assert.equal(res2.status, 201);
+        const body2 = (await res2.json()) as { channelId: string };
+
+        assert.equal(body1.channelId, 'dm:agent:local:solo-dev-1__user:local');
+        assert.equal(body2.channelId, 'dm:agent:local:solo-dev-2__user:local');
+        assert.notEqual(body1.channelId, body2.channelId);
+      } finally {
+        await server.close();
+      }
     } finally {
       db.close();
       fs.rmSync(tmpRoot, { recursive: true, force: true });

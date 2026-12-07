@@ -502,6 +502,7 @@ export function createGroupChatRouter(
       toNodeId: readOptionalString(body.toNodeId),
       toSessionId: readOptionalString(body.toSessionId),
       toMemberId: readOptionalString(body.toMemberId),
+      toAgentId: readOptionalString(body.toAgentId),
       senderType,
       senderName: readOptionalString(body.senderName),
       nodeId: readOptionalString(body.nodeId),

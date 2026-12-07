@@ -34,7 +34,7 @@ import {
 import { PokeBallAvatar, PokemonAvatar, readAvatarPokemonId } from '@/modules/group-chat/GroupChatAvatar';
 import '@/modules/group-chat/groupChatMarkdown.css';
 import { useNodes } from '@/modules/nodes';
-import { LOCAL_NODE_ID } from '@/shared/nodeRouting';
+import { formatPlatformDisplayName, LOCAL_NODE_ID, normalizeNodeId } from '@/shared/nodeRouting';
 import { ImageLightboxModal } from '@/shared/ui';
 import type { GroupMessage } from '@/shared/types';
 
@@ -310,7 +310,7 @@ export function GroupChatMessageCard({
   const timeLabel = formatMessageTime(message.createdAt);
 
   const dmTaskId = isOwner ? '_friday' : message.taskId?.trim() || null;
-  const targetNodeId = isOwner ? LOCAL_NODE_ID : message.nodeId;
+  const targetNodeId = isOwner ? (message.nodeId?.trim() || LOCAL_NODE_ID) : message.nodeId;
   const authoritativeAgentMeta = !isUser && !isSystem
     ? lookupAuthoritativeAgentMeta(
         {
@@ -408,7 +408,13 @@ export function GroupChatMessageCard({
   const isPureImageMessage = !isReport && assetImages.length > 0 && message.content.trim() === '[图片]';
 
   const isRemoteSender = normalizeAvatarNodeId(targetNodeId) !== LOCAL_NODE_ID;
+  const matchedSenderNode = nodes.find(
+    (node) => normalizeNodeId(node.id) === normalizeAvatarNodeId(targetNodeId),
+  );
   const compactRemoteLabel = (() => {
+    if (matchedSenderNode?.platform) {
+      return formatPlatformDisplayName(matchedSenderNode.platform, isRemoteSender);
+    }
     const rawNodeName = message.nodeName?.trim() || '';
     if (/win|desktop-/i.test(rawNodeName) || /win/i.test(targetNodeId || '')) {
       return 'Win';

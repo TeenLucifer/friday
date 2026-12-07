@@ -136,7 +136,8 @@ function validateExistingRoleName(
 }
 
 /**
- * Verifies that `callerSessionId` belongs to an active (non-archived) local coordinator (`role === '总控'`)
+ * Verifies that `callerSessionId` belongs to an active (non-archived) local coordinator
+ * (canonical coordinator ID `_friday` / `friday-*`, or legacy role `'总控'`)
  * in `workbench_agents` (case-insensitive match on `session_id`). Throws `FORBIDDEN_COORDINATOR_ONLY` otherwise.
  */
 export function assertCoordinatorCaller(
@@ -153,13 +154,21 @@ export function assertCoordinatorCaller(
 
   const normalizedSessionId = cleanSessionId.toLowerCase();
   const localAgents = agentsService.repository.listAgents({ includeArchived: true });
-  const matched = localAgents.find(
-    (agent) =>
-      agent.status === 'active'
-      && agent.role.trim() === COORDINATOR_ROLE_NAME
+  const matched = localAgents.find((agent) => {
+    if (agent.status !== 'active') return false;
+    const isLocalNode = (agent.nodeId?.trim() || 'local') === 'local';
+    if (!isLocalNode) return false;
+    const cleanId = agent.id.trim();
+    const isCoordinator =
+      agent.role.trim() === COORDINATOR_ROLE_NAME
+      || cleanId === '_friday'
+      || cleanId.startsWith('friday-');
+    return (
+      isCoordinator
       && typeof agent.sessionId === 'string'
-      && agent.sessionId.trim().toLowerCase() === normalizedSessionId,
-  );
+      && agent.sessionId.trim().toLowerCase() === normalizedSessionId
+    );
+  });
 
   if (!matched) {
     throw new AppError(

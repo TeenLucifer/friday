@@ -56,6 +56,7 @@ const { default: AgentTemplatesModal } = await import('@/modules/agents/AgentTem
 const {
   AGENT_TEMPLATES_CHANGED_EVENT,
   normalizeRemoteAgentRecord,
+  normalizeRemoteProjectMemberRecord,
 } = await import('@/modules/agents/utils/agentTemplatesApi');
 
 function jsonResponse(body: unknown, status = 200): Response {
@@ -765,6 +766,55 @@ test('normalizeRemoteAgentRecord rewrites self-relative local nodeIds to the req
   assert.equal(normalized.projects?.[1]?.projectNodeId, 'node-other');
   assert.equal(normalized.archivedProjects?.[0]?.projectNodeId, 'node-win');
   assert.equal(normalized.assignedTasks?.[0]?.nodeId, 'node-win');
+
+  // Also restores remote `'hub'` references back to Hub `'local'`.
+  const hubRefNormalized = normalizeRemoteAgentRecord(
+    makeAgent({
+      id: 'win-qa-2',
+      nodeId: 'local',
+      projects: [
+        {
+          projectId: 'mac-proj',
+          projectNodeId: 'hub',
+          projectTitle: 'Mac 借调项目',
+          projectStatus: 'in_progress',
+          memberRole: 'qa',
+          joinedAt: '2026-12-01T00:00:00.000Z',
+        },
+      ],
+    }),
+    'node-win',
+  );
+  assert.equal(hubRefNormalized.nodeId, 'node-win');
+  assert.equal(hubRefNormalized.projects?.[0]?.projectNodeId, 'local');
+
+  const normalizedMember = normalizeRemoteProjectMemberRecord(
+    {
+      projectNodeId: 'local',
+      projectId: 'app-core',
+      agentId: 'mac-eng-1',
+      agentNodeId: 'hub',
+      memberRole: 'dev',
+      joinedAt: '2026-12-07T00:00:00.000Z',
+      unboundAt: null,
+      agent: {
+        id: 'mac-eng-1',
+        nodeId: 'hub',
+        name: '工程 1 号',
+        role: '工程全栈',
+        provider: 'agy',
+        sessionId: 'sess-1',
+        avatarPokemonId: 7,
+        workspaceDir: '/Users/wangjintao/workbench/agents/mac-eng-1',
+        launchCwd: '/Users/wangjintao/workbench/friday',
+        status: 'active',
+      },
+    },
+    'node-win',
+  );
+  assert.equal(normalizedMember.projectNodeId, 'node-win');
+  assert.equal(normalizedMember.agentNodeId, 'local');
+  assert.equal(normalizedMember.agent?.nodeId, 'local');
 
   const untouchedLocal = normalizeRemoteAgentRecord(remotePayload, 'local');
   assert.equal(untouchedLocal.nodeId, 'local');

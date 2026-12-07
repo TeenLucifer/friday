@@ -93,13 +93,44 @@ function validateFilename(name: string): void {
   }
 }
 
-function resolvePathInsideProject(projectRoot: string, targetPath: string): string {
-  const resolvedPath = path.isAbsolute(targetPath)
-    ? path.resolve(targetPath)
-    : path.resolve(projectRoot, targetPath);
-  const normalizedProjectRoot = path.resolve(projectRoot) + path.sep;
+export function isPathInsideRoot(
+  rootPath: string,
+  targetPath: string,
+  options?: { allowEqual?: boolean; platform?: NodeJS.Platform },
+): boolean {
+  const allowEqual = options?.allowEqual ?? false;
+  const isWin32 = (options?.platform ?? process.platform) === 'win32';
+  const pathImpl = isWin32 ? path.win32 : path.posix;
 
-  if (!resolvedPath.startsWith(normalizedProjectRoot)) {
+  const resolvedRoot = pathImpl.resolve(rootPath);
+  const resolvedTarget = pathImpl.isAbsolute(targetPath)
+    ? pathImpl.resolve(targetPath)
+    : pathImpl.resolve(resolvedRoot, targetPath);
+
+  const comparableRoot = isWin32 ? resolvedRoot.toLowerCase() : resolvedRoot;
+  const comparableTarget = isWin32 ? resolvedTarget.toLowerCase() : resolvedTarget;
+
+  const relative = pathImpl.relative(comparableRoot, comparableTarget);
+  if (relative === '') {
+    return allowEqual;
+  }
+  if (relative === '..' || relative.startsWith(`..${pathImpl.sep}`) || pathImpl.isAbsolute(relative)) {
+    return false;
+  }
+  return true;
+}
+
+export function resolvePathInsideProject(
+  projectRoot: string,
+  targetPath: string,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  const pathImpl = platform === 'win32' ? path.win32 : path.posix;
+  const resolvedPath = pathImpl.isAbsolute(targetPath)
+    ? pathImpl.resolve(targetPath)
+    : pathImpl.resolve(projectRoot, targetPath);
+
+  if (!isPathInsideRoot(projectRoot, resolvedPath, { allowEqual: false, platform })) {
     throw createFileTreeError('Path must be under project root', 403, 'PATH_OUTSIDE_PROJECT');
   }
 

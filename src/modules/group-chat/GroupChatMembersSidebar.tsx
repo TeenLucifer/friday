@@ -16,7 +16,7 @@ import {
   type SessionMemberItem,
   type TaskSessionGroup,
 } from '@/modules/group-chat/taskMemberAggregation';
-import { LOCAL_NODE_ID, normalizeNodeId } from '@/shared/nodeRouting';
+import { formatPlatformDisplayName, LOCAL_NODE_ID, normalizeNodeId } from '@/shared/nodeRouting';
 import type {
   GroupChannelParticipant,
   GroupChannelSummary,
@@ -39,8 +39,7 @@ type GroupChatMembersSidebarProps = {
 };
 
 function normalizeParticipantNode(nodeId?: string | null): string {
-  const normalized = normalizeNodeId(nodeId);
-  return normalized === 'hub' ? LOCAL_NODE_ID : normalized;
+  return normalizeNodeId(nodeId);
 }
 
 type ParticipantWithAgentMeta = GroupChannelParticipant & {
@@ -185,17 +184,19 @@ function buildProjectParticipantItems(
 const MAC_NODE_TAG_REGEX = /mac|darwin|macbook|imac/i;
 const WIN_NODE_TAG_REGEX = /(?:^|[^a-z])win(?:dows)?|\b(?:desktop|laptop)-[a-z0-9-]+/i;
 
-/** Formats a symmetric compact machine tag (`Mac` / `Win` / truncated hostname) for both local and remote members. */
+/** Formats a symmetric compact machine tag (`Mac` / `Win` / `Linux` / truncated hostname) preferring real `platform`. */
 export function formatCompactNodeTag(
   nodeId: string,
   nodeName: string,
   nodes: readonly GroupMemberNodeStatus[] = [],
 ): string | null {
   const normalizedId = normalizeParticipantNode(nodeId);
+  const matchedNode = nodes.find((node) => normalizeParticipantNode(node.nodeId) === normalizedId);
+  if (matchedNode?.platform) {
+    return formatPlatformDisplayName(matchedNode.platform, normalizedId !== LOCAL_NODE_ID);
+  }
   const rawName = nodeName.trim();
-  const matchedNodeName = nodes
-    .find((node) => normalizeParticipantNode(node.nodeId) === normalizedId)
-    ?.nodeName?.trim() || '';
+  const matchedNodeName = matchedNode?.nodeName?.trim() || '';
   const effectiveName = !rawName || rawName === '本机' || rawName === normalizedId
     ? (matchedNodeName || rawName)
     : rawName;

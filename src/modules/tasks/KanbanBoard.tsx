@@ -45,7 +45,7 @@ import {
   type TaskAgentRecord,
 } from '@/modules/tasks/utils/taskBoardApi';
 import { useBusySessionIdSet } from '@/shared/context/SessionProtectionContext';
-import { isRemoteNodeId, LOCAL_NODE_ID, normalizeNodeId } from '@/shared/nodeRouting';
+import { formatPlatformBadge, isRemoteNodeId, LOCAL_NODE_ID, normalizeNodeId } from '@/shared/nodeRouting';
 import {
   FridaySelect,
   PixelDinoMark,
@@ -65,11 +65,15 @@ const CANONICAL_ROLE_RANK = new Map<string, number>([
   ['项目验收', 3],
 ]);
 
-function formatAgentNodeGroup(nodeId?: string | null, nodeName?: string | null): string {
+function formatAgentNodeGroup(
+  nodeId?: string | null,
+  nodeName?: string | null,
+  platform?: string | null,
+): string {
   const normalized = normalizeNodeId(nodeId);
   const remote = isRemoteNodeId(normalized);
   const displayName = nodeName?.trim() || (remote ? normalized : '本机');
-  return `${remote ? 'WIN' : 'MAC'} · ${displayName}`;
+  return `${formatPlatformBadge(platform, remote)} · ${displayName}`;
 }
 
 function compareGroupedAgents(
@@ -668,11 +672,15 @@ export default function KanbanBoard() {
             boxClassName="h-4 w-4"
           />
         ),
-        group: formatAgentNodeGroup(entry.nodeId, entry.nodeName),
+        group: formatAgentNodeGroup(
+          entry.nodeId,
+          entry.nodeName,
+          nodes.find((node) => normalizeNodeId(node.id) === normalizeNodeId(entry.nodeId))?.platform,
+        ),
         badge: entry.role,
       })),
     ];
-  }, [availableAgents, extendedTasks]);
+  }, [availableAgents, extendedTasks, nodes]);
 
   // Always show top-level active project cards across the 4 columns.
   const filteredCards = useMemo(() => {
@@ -804,7 +812,7 @@ export default function KanbanBoard() {
                   >
                     <PixelPokeBallIcon className="h-3.5 w-3.5 shrink-0" />
                     <span className="font-pixel text-[8px] uppercase opacity-70">
-                      {isRemote ? 'WIN' : 'MAC'}
+                      {formatPlatformBadge(node.platform, isRemote)}
                     </span>
                     <span className="max-w-[120px] truncate">{label}</span>
                     {isOffline && (

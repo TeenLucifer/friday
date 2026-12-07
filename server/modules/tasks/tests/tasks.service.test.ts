@@ -1443,3 +1443,131 @@ test('Plan A: subtasks reuse parent project taskDir without creating standalone 
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('normalizes self remote agentNodeId (assignedNodeIdOnHub & cold-start hasAgent) on write/read while preserving hub and foreign remote members', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'tasks-self-node-normalize-'));
+  const { db, repository, agentsRepository } = createMemoryTasksRepo();
+  let selfRemoteNodeId: string | null = 'node-63b0110dc139';
+  const syncedGroupInputs: Array<{ projectId: string; members: Array<{ agentId: string; agentNodeId?: string }> }> = [];
+  const newlyBoundPayloads: Array<{ agentId: string; agentNodeId: string }> = [];
+
+  const service = createTasksService({
+    workbenchRoot: root,
+    repository,
+    agentsRepository,
+    broadcast: () => undefined,
+    ensureWorkbenchProject: () => 'proj-root',
+    resolveRepoProjectId: () => null,
+    listAllPtySnapshots: () => [],
+    getSelfRemoteNodeId: () => selfRemoteNodeId,
+    getSyncProjectGroupChannel: () => (input) => {
+      syncedGroupInputs.push({
+        projectId: input.projectId,
+        members: input.members.map((m) => ({ agentId: m.agentId, agentNodeId: m.agentNodeId })),
+      });
+      return { channel: null, created: false };
+    },
+    getOnProjectMemberNewlyBound: () => (payload) => {
+      newlyBoundPayloads.push({ agentId: payload.agentId, agentNodeId: payload.agentNodeId });
+    },
+  });
+
+  try {
+    agentsRepository.createAgent({
+      id: 'win-qa-2',
+      name: 'Win 验收 2 号',
+      role: '验收',
+      provider: 'codex',
+      workspaceDir: path.join(root, 'agents', 'win-qa-2'),
+    });
+    agentsRepository.createAgent({
+      id: 'win-eng-1',
+      name: 'Win 工程 1 号',
+      role: '工程',
+      provider: 'codex',
+      workspaceDir: path.join(root, 'agents', 'win-eng-1'),
+    });
+
+    // 1. `createTask` initial members carrying `assignedNodeIdOnHub` normalize to `'local'`,
+    //    while borrowed `'hub'` and foreign `'node-other'` members remain untouched.
+    const created = await service.createTask({
+      id: 'app-core',
+      title: 'app-core 标记改图',
+      members: [
+        { agentId: 'win-eng-1', agentNodeId: 'node-63b0110dc139', memberRole: 'member' },
+        { agentId: 'mac-pm', agentNodeId: 'hub', memberRole: 'member' },
+        { agentId: 'other-dev', agentNodeId: 'node-other', memberRole: 'member' },
+      ],
+    });
+    const rawCreatedRows = agentsRepository.listProjectMembers({ projectNodeId: 'local', projectId: 'app-core' });
+    assert.equal(rawCreatedRows.find((m) => m.agentId === 'win-eng-1')?.agentNodeId, 'local');
+    assert.equal(rawCreatedRows.find((m) => m.agentId === 'mac-pm')?.agentNodeId, 'hub');
+    assert.equal(rawCreatedRows.find((m) => m.agentId === 'other-dev')?.agentNodeId, 'node-other');
+    assert.equal(created.members?.find((m) => m.agentId === 'win-eng-1')?.agentNodeId, 'local');
+
+    // 2. `bindTaskMember` with `assignedNodeIdOnHub` normalizes to `'local'` both in SQLite and in group sync / onboarding hooks.
+    const boundAssigned = await service.bindTaskMember('app-core', {
+      agentId: 'win-qa-2',
+      agentNodeId: 'node-63b0110dc139',
+      memberRole: 'pm',
+    });
+    assert.equal(boundAssigned.member.agentNodeId, 'local');
+    assert.equal(
+      agentsRepository.listProjectMembers({ projectNodeId: 'local', projectId: 'app-core' }).find((m) => m.agentId === 'win-qa-2')?.agentNodeId,
+      'local',
+    );
+    assert.equal(newlyBoundPayloads.at(-1)?.agentId, 'win-qa-2');
+    assert.equal(newlyBoundPayloads.at(-1)?.agentNodeId, 'local');
+
+    // Passing `assignedNodeIdOnHub` for a non-existent local agent still fails with AGENT_NOT_FOUND.
+    await assert.rejects(
+      () => service.bindTaskMember('app-core', { agentId: 'ghost-agent', agentNodeId: 'node-63b0110dc139' }),
+      /not found/i,
+    );
+
+    // 3. Cold-start before `/ws/group-sync` handshake (`getSelfRemoteNodeId() === null`):
+    //    `bindTaskMember` with stale remote ID falls back to `agentsRepository.hasAgent(agentId)` and still normalizes to `'local'`.
+    selfRemoteNodeId = null;
+    await service.unbindTaskMember('app-core', 'win-qa-2');
+    const boundColdStart = await service.bindTaskMember('app-core', {
+      agentId: 'win-qa-2',
+      agentNodeId: 'node-63b0110dc139',
+      memberRole: 'pm',
+    });
+    assert.equal(boundColdStart.member.agentNodeId, 'local');
+    assert.equal(
+      agentsRepository.listProjectMembers({ projectNodeId: 'local', projectId: 'app-core' }).find((m) => m.agentId === 'win-qa-2')?.agentNodeId,
+      'local',
+    );
+
+    // 4. Defensive read normalization for legacy dirty rows already stored in DB as `node-63b0110dc139`.
+    agentsRepository.bindProjectMember({
+      projectNodeId: 'local',
+      projectId: 'app-core',
+      agentId: 'win-qa-2',
+      agentNodeId: 'node-63b0110dc139',
+      memberRole: 'pm',
+    });
+    selfRemoteNodeId = 'node-63b0110dc139';
+    const listedMembers = await service.listTaskMembers('app-core');
+    assert.equal(listedMembers.find((m) => m.agentId === 'win-qa-2')?.agentNodeId, 'local');
+    assert.equal(listedMembers.find((m) => m.agentId === 'mac-pm')?.agentNodeId, 'hub');
+    assert.equal(listedMembers.find((m) => m.agentId === 'other-dev')?.agentNodeId, 'node-other');
+
+    const hydratedTask = await service.readTask('app-core');
+    assert.equal(hydratedTask?.members?.find((m) => m.agentId === 'win-qa-2')?.agentNodeId, 'local');
+
+    const payload = await service.listTasksPayload();
+    const listedTask = payload.tasks.find((t) => t.id === 'app-core');
+    assert.equal(listedTask?.members?.find((m) => m.agentId === 'win-qa-2')?.agentNodeId, 'local');
+
+    syncedGroupInputs.length = 0;
+    await service.syncProjectGroupChat('app-core', { onlyIfExists: false });
+    assert.equal(syncedGroupInputs.at(-1)?.members.find((m) => m.agentId === 'win-qa-2')?.agentNodeId, 'local');
+    assert.equal(syncedGroupInputs.at(-1)?.members.find((m) => m.agentId === 'mac-pm')?.agentNodeId, 'hub');
+    assert.equal(syncedGroupInputs.at(-1)?.members.find((m) => m.agentId === 'other-dev')?.agentNodeId, 'node-other');
+  } finally {
+    db.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

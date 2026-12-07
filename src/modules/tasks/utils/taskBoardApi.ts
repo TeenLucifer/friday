@@ -1,6 +1,12 @@
 import { AGENT_POKEMON_POOL, FRIDAY_POKEMON, type PokemonAvatarSpec } from '@/modules/group-chat';
 import { authenticatedFetch, readApiJson } from '@/shared/api';
-import { withNodeApiPrefix } from '@/shared/nodeRouting';
+import {
+  fromTargetNodePerspective,
+  isRemoteNodeId,
+  normalizeNodeId,
+  toTargetNodePerspective,
+  withNodeApiPrefix,
+} from '@/shared/nodeRouting';
 import type { WorkbenchRepoInfo, WorkbenchTask } from '@/shared/types';
 
 /** Full 5-state lifecycle status aligned with `shared/types.ts` (FRIDAY 2.0). */
@@ -209,6 +215,43 @@ export async function fetchAllAgents(scope: 'all' | 'local' = 'all'): Promise<Ta
   return Array.isArray(data.agents) ? data.agents : [];
 }
 
+function normalizeTaskProjectMemberRecord(
+  member: TaskProjectMemberRecord,
+  sourceNodeId?: string | null,
+): TaskProjectMemberRecord {
+  const normalizedSource = normalizeNodeId(sourceNodeId);
+  if (!isRemoteNodeId(normalizedSource)) {
+    return member;
+  }
+
+  return {
+    ...member,
+    projectNodeId: fromTargetNodePerspective(member.projectNodeId, normalizedSource),
+    agentNodeId: fromTargetNodePerspective(member.agentNodeId, normalizedSource),
+    ...(member.agent
+      ? {
+          agent: {
+            ...member.agent,
+            nodeId: fromTargetNodePerspective(member.agent.nodeId, normalizedSource),
+          },
+        }
+      : {}),
+  };
+}
+
+function normalizeExtendedTaskMembers(
+  task: ExtendedWorkbenchTask | undefined,
+  sourceNodeId?: string | null,
+): ExtendedWorkbenchTask | undefined {
+  if (!task || !Array.isArray(task.members)) return task;
+  const normalizedSource = normalizeNodeId(sourceNodeId);
+  if (!isRemoteNodeId(normalizedSource)) return task;
+  return {
+    ...task,
+    members: task.members.map((member) => normalizeTaskProjectMemberRecord(member, normalizedSource)),
+  };
+}
+
 /** Fetches active bound members of a project via `GET /api/tasks/:taskId/members`. */
 export async function fetchTaskMembers(
   taskId: string,
@@ -218,7 +261,9 @@ export async function fetchTaskMembers(
     withNodeApiPrefix(`/api/tasks/${encodeURIComponent(taskId)}/members`, nodeId),
   );
   const data = await readApiJson<{ members?: TaskProjectMemberRecord[] }>(response);
-  return Array.isArray(data.members) ? data.members : [];
+  return Array.isArray(data.members)
+    ? data.members.map((member) => normalizeTaskProjectMemberRecord(member, nodeId))
+    : [];
 }
 
 /** Binds an existing agent to a project via `POST /api/tasks/:taskId/members`. */
@@ -227,14 +272,25 @@ export async function bindTaskMember(
   payload: { agentId: string; agentNodeId?: string; memberRole?: TaskProjectMemberRole },
   nodeId?: string,
 ): Promise<{ member: TaskProjectMemberRecord; task?: ExtendedWorkbenchTask }> {
+  const outboundPayload = {
+    ...payload,
+    ...(payload.agentNodeId?.trim()
+      ? { agentNodeId: toTargetNodePerspective(payload.agentNodeId, nodeId) }
+      : {}),
+  };
   const response = await authenticatedFetch(
     withNodeApiPrefix(`/api/tasks/${encodeURIComponent(taskId)}/members`, nodeId),
     {
       method: 'POST',
-      body: JSON.stringify(payload),
+      body: JSON.stringify(outboundPayload),
     },
   );
-  return readApiJson<{ member: TaskProjectMemberRecord; task?: ExtendedWorkbenchTask }>(response);
+  const result = await readApiJson<{ member: TaskProjectMemberRecord; task?: ExtendedWorkbenchTask }>(response);
+  return {
+    ...result,
+    member: result.member ? normalizeTaskProjectMemberRecord(result.member, nodeId) : result.member,
+    ...(result.task ? { task: normalizeExtendedTaskMembers(result.task, nodeId) } : {}),
+  };
 }
 
 /** Unbinds an agent from a project via `DELETE /api/tasks/:taskId/members/:agentId`. */
@@ -250,7 +306,11 @@ export async function unbindTaskMember(
     ),
     { method: 'DELETE' },
   );
-  return readApiJson<{ removed: boolean; agentId: string; task?: ExtendedWorkbenchTask }>(response);
+  const result = await readApiJson<{ removed: boolean; agentId: string; task?: ExtendedWorkbenchTask }>(response);
+  return {
+    ...result,
+    ...(result.task ? { task: normalizeExtendedTaskMembers(result.task, nodeId) } : {}),
+  };
 }
 
 /** Closes & archives a project via `POST /api/tasks/:taskId/close`. */
@@ -266,5 +326,15 @@ export async function closeWorkbenchTask(
       body: JSON.stringify({ mode }),
     },
   );
-  return readApiJson<CloseTaskResult>(response);
+  const result = await readApiJson<CloseTaskResult>(response);
+  return {
+    ...result,
+    ...(result.task ? { task: normalizeExtendedTaskMembers(result.task, nodeId) ?? result.task } : {}),
+    unboundMembers: Array.isArray(result.unboundMembers)
+      ? result.unboundMembers.map((member) => normalizeTaskProjectMemberRecord(member, nodeId))
+      : [],
+    notifyMembers: Array.isArray(result.notifyMembers)
+      ? result.notifyMembers.map((member) => normalizeTaskProjectMemberRecord(member, nodeId))
+      : [],
+  };
 }

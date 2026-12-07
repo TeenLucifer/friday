@@ -17,12 +17,15 @@ import {
   type UpdateImChannelBindingPatch,
 } from '@/modules/database/index.js';
 import {
+  contentMentionsFullName,
+  extractInlineMentions,
   isProjectGroupChannelId,
   MAIN_GROUP_CHANNEL_ID,
   messageMentionsUser,
   USER_PARTICIPANT_KEY,
   type GroupChatService,
 } from '@/modules/group-chat/index.js';
+import { LOCAL_NODE_ID } from '@/modules/nodes/index.js';
 import {
   buildFeishuSystemInfoCard,
   buildFeishuWelcomeCard,
@@ -214,15 +217,23 @@ function messageMentionsDisplayName(
 ): boolean {
   const normalized = displayName?.trim().toLowerCase();
   if (!normalized) return false;
+  if (contentMentionsFullName(message.content, displayName)) return true;
+  if (contentMentionsFullName(message.conclusion, displayName)) return true;
   if (
     Array.isArray(message.mentions)
     && message.mentions.some((m) => m.trim().replace(/^@+/, '').toLowerCase() === normalized)
   ) {
-    return true;
+    // Do not let an auto-extracted inline prefix (e.g. `@工程 1 号` -> `'工程'`) bypass the CJK word-boundary check.
+    const extractedFromBody = new Set(
+      [
+        ...extractInlineMentions(message.content),
+        ...extractInlineMentions(message.conclusion),
+      ].map((t) => t.trim().toLowerCase()),
+    );
+    if (!extractedFromBody.has(normalized)) {
+      return true;
+    }
   }
-  const needle = `@${normalized}`;
-  if (message.content?.toLowerCase().includes(needle)) return true;
-  if (message.conclusion?.toLowerCase().includes(needle)) return true;
   return false;
 }
 
@@ -424,6 +435,67 @@ export function createImBridgeService(deps: ImBridgeServiceDependencies) {
     return '';
   };
 
+  type AgentLookupCandidate = {
+    id: string;
+    nodeId?: string | null;
+    name?: string | null;
+    role?: string | null;
+    sessionId?: string | null;
+    avatarPokemonId?: number | null;
+  };
+  const REMOTE_AGENTS_CACHE_TTL_MS = 15_000;
+  let cachedRemoteAgents: { fetchedAt: number; agents: AgentLookupCandidate[] } | null = null;
+
+  const findAgentMetadataForNode = async (lookup: {
+    nodeId: string;
+    agentId?: string | null;
+    sessionId?: string | null;
+  }): Promise<AgentLookupCandidate | null> => {
+    if (!agentsService) return null;
+    const targetNodeId = lookup.nodeId.trim() || LOCAL_NODE_ID;
+    const cleanAgentId = lookup.agentId?.trim() || '';
+    const cleanSessionLower = lookup.sessionId?.trim().toLowerCase() || '';
+    if (!cleanAgentId && !cleanSessionLower) return null;
+
+    const pickMatch = (candidates: AgentLookupCandidate[]) => {
+      const nodeScoped = candidates.filter((a) => (a.nodeId?.trim() || LOCAL_NODE_ID) === targetNodeId);
+      if (cleanAgentId) {
+        const byId = nodeScoped.find((a) => a.id === cleanAgentId);
+        if (byId) return byId;
+      }
+      if (cleanSessionLower) {
+        const bySession = nodeScoped.find((a) => a.sessionId?.trim().toLowerCase() === cleanSessionLower);
+        if (bySession) return bySession;
+      }
+      return null;
+    };
+
+    if (targetNodeId === LOCAL_NODE_ID) {
+      try {
+        const localAgents = agentsService.repository.listAgents({ includeArchived: true });
+        return pickMatch(localAgents);
+      } catch {
+        return null;
+      }
+    }
+
+    // Remote node (e.g. Windows): never query local `agentsService.repository` (avoids same-id cross-node collisions
+    // and missing role badges); read from TTL-cached cross-node `agentsService.listAgents({ scope: 'all' })`.
+    const nowMs = Date.now();
+    if (!cachedRemoteAgents || nowMs - cachedRemoteAgents.fetchedAt > REMOTE_AGENTS_CACHE_TTL_MS) {
+      try {
+        const aggregated = await agentsService.listAgents({ scope: 'all', includeArchived: true });
+        cachedRemoteAgents = {
+          fetchedAt: nowMs,
+          agents: aggregated.agents.filter((a) => (a.nodeId?.trim() || LOCAL_NODE_ID) !== LOCAL_NODE_ID),
+        };
+      } catch {
+        // Keep stale remote cache if available; never fall back to local agents for a remote nodeId.
+      }
+    }
+    return cachedRemoteAgents ? pickMatch(cachedRemoteAgents.agents) : null;
+  };
+
   const resolveSenderMetadata = async (
     message: GroupMessageRecord,
   ): Promise<{
@@ -460,31 +532,40 @@ export function createImBridgeService(deps: ImBridgeServiceDependencies) {
     let displayName = message.senderName;
     let roleLabel: string | null = message.senderType === 'owner' ? '总控' : null;
     let memberRole: string | null = null;
+    const messageNodeId = message.nodeId?.trim() || LOCAL_NODE_ID;
+    let matchedAgentId: string | null = null;
 
     const channel = groupChatService.repository.getChannelById(message.channelId);
-    if (channel && message.sessionId) {
-      const participant = channel.participants.find(
-        (p) => p.sessionId?.trim().toLowerCase() === message.sessionId?.trim().toLowerCase(),
-      );
+    if (channel && (message.sessionId || message.taskId)) {
+      const participant = channel.participants.find((p) => {
+        if (p.kind === 'user') return false;
+        const pNodeId = p.nodeId?.trim() || LOCAL_NODE_ID;
+        if (pNodeId !== messageNodeId) return false;
+        if (message.sessionId && p.sessionId?.trim().toLowerCase() === message.sessionId.trim().toLowerCase()) {
+          return true;
+        }
+        if (!message.sessionId && message.taskId && p.agentId?.trim() === message.taskId.trim()) {
+          return true;
+        }
+        return false;
+      });
       if (participant) {
         if (participant.sessionLabel?.trim()) displayName = participant.sessionLabel.trim();
         else if (participant.label?.trim()) displayName = participant.label.trim();
         if (participant.memberRole) memberRole = participant.memberRole;
+        if (participant.agentId?.trim()) matchedAgentId = participant.agentId.trim();
       }
     }
 
-    if (agentsService && message.sessionId) {
-      try {
-        const localAgents = agentsService.repository.listAgents({ includeArchived: true });
-        const matched = localAgents.find(
-          (a) => a.sessionId?.trim().toLowerCase() === message.sessionId?.trim().toLowerCase(),
-        );
-        if (matched) {
-          displayName = matched.name || displayName;
-          roleLabel = matched.role || roleLabel;
-        }
-      } catch {
-        // Non-fatal fallback to message metadata.
+    if (agentsService && (message.sessionId || matchedAgentId || message.taskId)) {
+      const matched = await findAgentMetadataForNode({
+        nodeId: messageNodeId,
+        agentId: matchedAgentId ?? (message.sessionId ? null : message.taskId),
+        sessionId: message.sessionId,
+      });
+      if (matched) {
+        displayName = matched.name || displayName;
+        roleLabel = matched.role || roleLabel;
       }
     }
 
@@ -688,12 +769,12 @@ export function createImBridgeService(deps: ImBridgeServiceDependencies) {
       let avatarPokemonId: number | null = peer?.avatarPokemonId ?? null;
 
       if (agentsService && peer) {
-        const localAgents = agentsService.repository.listAgents({ includeArchived: true });
-        const byAgent = peer.agentId ? localAgents.find((a) => a.id === peer.agentId) : undefined;
-        const bySession = !byAgent && peer.sessionId
-          ? localAgents.find((a) => a.sessionId?.toLowerCase() === peer.sessionId?.toLowerCase())
-          : undefined;
-        const found = byAgent ?? bySession;
+        const peerNodeId = peer.nodeId?.trim() || LOCAL_NODE_ID;
+        const found = await findAgentMetadataForNode({
+          nodeId: peerNodeId,
+          agentId: peer.agentId,
+          sessionId: peer.sessionId,
+        });
         if (found) {
           peerName = found.name || peerName;
           avatarPokemonId = found.avatarPokemonId ?? avatarPokemonId;

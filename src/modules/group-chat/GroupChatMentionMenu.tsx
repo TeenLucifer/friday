@@ -48,7 +48,10 @@ export type ActiveMentionQuery = {
   query: string;
 };
 
-const ACTIVE_MENTION_REGEX = /(?:^|[\s(（[【,，。:：;；])@([^\s@]*)$/;
+// Allow single spaces inside `@query` so multi-word names like `@Win 验收 2 号` keep the menu open,
+// while rejecting leading spaces (`@ `), double spaces, newlines, or sentence punctuation.
+const ACTIVE_MENTION_REGEX =
+  /(?:^|[\s(（[【,，。:：;；])@((?:[^\s@,，。:：;；!?！？)）\]】]+(?: [^\s@,，。:：;；!?！？)）\]】]+)* ?)?)$/;
 
 /** Detects an active `@query` mention trigger immediately preceding the caret. */
 export function findActiveMentionQuery(text: string, caretPos: number): ActiveMentionQuery | null {
@@ -374,40 +377,61 @@ export function buildMentionCandidates(options: {
         continue;
       }
 
-      const sessionId = participant.sessionId?.trim() || null;
+      const participantWithMeta = participant as typeof participant & {
+        agentId?: string | null;
+        avatarPokemonId?: number | null;
+      };
+      const participantAgentId = participantWithMeta.agentId?.trim() || null;
+      const authMeta = lookupAuthoritativeAgentMeta(
+        { nodeId, agentId: participantAgentId, taskId: participant.taskId, sessionId: participant.sessionId },
+        agentAvatarIndex,
+      );
+      const sessionId = participant.sessionId?.trim() || authMeta?.sessionId?.trim() || null;
       const matched = sessionId
         ? sessionByKey.get(`${nodeId}:${participant.taskId}:${sessionId}`)
-        : bestByTaskKey.get(`${nodeId}:${participant.taskId}`);
+        : participantAgentId
+          ? undefined
+          : bestByTaskKey.get(`${nodeId}:${participant.taskId}`);
 
       if (matched) {
-        if (!addedKeys.has(matched.key)) {
-          addedKeys.add(matched.key);
-          dmCandidates.push(matched);
+        const displayOverride = !participantAgentId ? matched.displayName : (authMeta?.name?.trim() || matched.displayName);
+        const resolvedCandidate: MentionCandidate = displayOverride !== matched.displayName
+          ? { ...matched, displayName: displayOverride, insertToken: displayOverride, mentionHandle: `@${displayOverride}` }
+          : matched;
+        if (!addedKeys.has(resolvedCandidate.key)) {
+          addedKeys.add(resolvedCandidate.key);
+          dmCandidates.push(resolvedCandidate);
         }
       } else {
         const taskTitle = participant.taskTitle?.trim() || participant.label || participant.taskId;
         const sessionLabel = participant.sessionLabel?.trim() || null;
-        const displayName = formatMentionDisplayName(taskTitle, sessionLabel, participant.taskId);
+        const displayName =
+          authMeta?.name?.trim()
+          || (participantAgentId
+            ? (participant.label?.trim() || sessionLabel || participantAgentId)
+            : formatMentionDisplayName(taskTitle, sessionLabel, participant.taskId));
         const targetKey = sessionId
           ? `${nodeId}:${participant.taskId}:${sessionId}`
-          : `${nodeId}:${participant.taskId}`;
+          : participantAgentId
+            ? `${nodeId}:agent:${participantAgentId}`
+            : `${nodeId}:${participant.taskId}`;
         if (addedKeys.has(targetKey)) continue;
         addedKeys.add(targetKey);
         const nodeName = participant.nodeName || (nodeId === LOCAL_NODE_ID ? '本机' : nodeId);
-        const participantWithMeta = participant as typeof participant & {
-          agentId?: string | null;
-          avatarPokemonId?: number | null;
-        };
         const participantAvatarId =
           lookupAuthoritativeAvatarPokemonId(
-            { nodeId, agentId: participantWithMeta.agentId, taskId: participant.taskId, sessionId },
+            { nodeId, agentId: participantAgentId, taskId: participant.taskId, sessionId },
             agentAvatarIndex,
           )
           ?? readAvatarPokemonId(participantWithMeta);
         const pokemon = getPokemonAvatarForTask(participant.taskId, nodeId, displayName, sessionId, participantAvatarId);
         dmCandidates.push({
           key: targetKey,
-          mentionTarget: targetKey,
+          mentionTarget: sessionId
+            ? `${nodeId}:${participant.taskId}:${sessionId}`
+            : participantAgentId
+              ? `agent:${nodeId}:${participantAgentId}`
+              : `${nodeId}:${participant.taskId}`,
           insertToken: displayName,
           displayName,
           taskId: participant.taskId,

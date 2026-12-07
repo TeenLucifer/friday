@@ -380,15 +380,15 @@ test('TaskFormModal replaces all native <select> elements with FridaySelect and 
   const pmOptionValues = Array.from(pmMenu.querySelectorAll('[role="option"]')).map((el) =>
     el.getAttribute('data-option-value'),
   );
-  assert.deepEqual(pmOptionValues, ['', '_friday', 'agent-fe', 'agent-win']);
-  const fePmOption = screen.getByTestId('task-form-pm-select-option-agent-fe');
+  assert.deepEqual(pmOptionValues, ['', 'local:_friday', 'local:agent-fe', 'node-win:agent-win']);
+  const fePmOption = screen.getByTestId('task-form-pm-select-option-local:agent-fe');
   assert.equal(fePmOption.querySelector('[data-option-badge]')?.textContent, '工程全栈');
   assert.equal(
     fePmOption.querySelector('[data-option-icon="true"] [data-pokemon-id]')?.getAttribute('data-pokemon-id'),
     '658',
   );
   fireEvent.click(fePmOption);
-  assert.equal(pmSelect.getAttribute('data-value'), 'agent-fe');
+  assert.equal(pmSelect.getAttribute('data-value'), 'local:agent-fe');
   assert.equal(
     pmSelect.querySelector('[data-trigger-icon="true"] [data-pokemon-id]')?.getAttribute('data-pokemon-id'),
     '658',

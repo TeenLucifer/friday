@@ -17,7 +17,7 @@ import type { TerminalFileLinkTarget } from '@/modules/shell';
 import WorkspaceErrorBoundary from '@/modules/project-workspace/WorkspaceErrorBoundary';
 import WorkspaceTaskContextBar from '@/modules/project-workspace/WorkspaceTaskContextBar';
 import WorkspaceTerminal from '@/modules/project-workspace/WorkspaceTerminal';
-import { LOCAL_NODE_ID, normalizeNodeId } from '@/shared/nodeRouting';
+import { formatPlatformBadge, LOCAL_NODE_ID, normalizeNodeId } from '@/shared/nodeRouting';
 import type { CodeEditorFile, LLMProvider, Project, ProjectSession, WorkbenchNodeInfo } from '@/shared/types';
 import {
   FridayPokemonLogo,
@@ -466,6 +466,9 @@ export function DockHeaderActions({ containerApi, group, activePanel }: IDockvie
 }
 
 function resolveOnlineNodeToken(node: WorkbenchNodeInfo): string | null {
+  if (node.platform) {
+    return formatPlatformBadge(node.platform, !node.isLocal);
+  }
   const combined = [
     node.displayName,
     node.name,

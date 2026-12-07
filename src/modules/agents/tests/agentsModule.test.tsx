@@ -1214,3 +1214,186 @@ test('AgentsProvider normalizes self-relative local nodeIds returned by remote c
   assert.equal(storedDev?.nodeId, 'node-win');
   assert.equal(storedDev?.projects?.[0]?.projectNodeId, 'node-win');
 });
+
+test('AgentsProvider translates outbound agentNodeId and normalizes remote member responses for same-node and Hub-borrowed bindings', async () => {
+  mockAgentsList.mockResolvedValue(makeJsonResponse({ agents: [] }));
+  mockAuthenticatedFetch.mockImplementation(async (url: string) => {
+    if (url === '/api/agents/templates') {
+      return makeJsonResponse({ globalTemplate: null, roleTemplates: [] });
+    }
+    return makeJsonResponse({});
+  });
+
+  mockTaskAddMember.mockImplementation(
+    async (_projectId: string, body: { agentId: string; agentNodeId?: string; memberRole?: string }) =>
+      makeJsonResponse({
+        members: [
+          {
+            projectNodeId: 'local',
+            projectId: 'app-core',
+            agentId: body.agentId,
+            agentNodeId: body.agentNodeId ?? 'local',
+            memberRole: body.memberRole ?? 'member',
+            joinedAt: '2026-12-07T00:00:00.000Z',
+            unboundAt: null,
+            agent: {
+              id: body.agentId,
+              nodeId: body.agentNodeId ?? 'local',
+              name: body.agentId,
+              role: '项目验收',
+              provider: 'agy',
+              sessionId: 'sess-1',
+              avatarPokemonId: 7,
+              workspaceDir: 'D:/workbench/agents/x',
+              launchCwd: 'D:/workbench/friday',
+              status: 'active',
+            },
+          },
+        ],
+      }),
+  );
+
+  mockTaskListMembers.mockResolvedValue(
+    makeJsonResponse({
+      members: [
+        {
+          projectNodeId: 'local',
+          projectId: 'app-core',
+          agentId: 'win-qa-2',
+          agentNodeId: 'local',
+          memberRole: 'pm',
+          joinedAt: '2026-12-07T00:00:00.000Z',
+          unboundAt: null,
+          agent: {
+            id: 'win-qa-2',
+            nodeId: 'local',
+            name: 'Win 验收 2 号',
+            role: '项目验收',
+            provider: 'agy',
+            sessionId: 'sess-win',
+            avatarPokemonId: 7,
+            workspaceDir: 'D:/workbench/agents/win-qa-2',
+            launchCwd: 'D:/workbench/friday',
+            status: 'active',
+          },
+        },
+        {
+          projectNodeId: 'local',
+          projectId: 'app-core',
+          agentId: 'mac-eng-1',
+          agentNodeId: 'hub',
+          memberRole: 'dev',
+          joinedAt: '2026-12-07T00:00:00.000Z',
+          unboundAt: null,
+          agent: {
+            id: 'mac-eng-1',
+            nodeId: 'hub',
+            name: '工程 1 号',
+            role: '工程全栈',
+            provider: 'agy',
+            sessionId: 'sess-mac',
+            avatarPokemonId: 7,
+            workspaceDir: '/Users/wangjintao/workbench/agents/mac-eng-1',
+            launchCwd: '/Users/wangjintao/workbench/friday',
+            status: 'active',
+          },
+        },
+      ],
+    }),
+  );
+
+  const ctxHolder: { current: ReturnType<typeof useAgents> | null } = { current: null };
+  function MemberPerspectiveHarness() {
+    const ctx = useAgents();
+    useEffect(() => {
+      ctxHolder.current = ctx;
+    }, [ctx]);
+    return <div data-testid="member-harness" />;
+  }
+
+  render(
+    <AgentsProvider>
+      <MemberPerspectiveHarness />
+    </AgentsProvider>,
+  );
+
+  await waitFor(() => {
+    assert.ok(ctxHolder.current !== null);
+  });
+
+  // 1. Same-node binding: Win agent ('node-win') into Win project ('node-win') -> sends agentNodeId: 'local', restores to 'node-win'.
+  let sameNodeResult!: ProjectMemberRecord[];
+  await act(async () => {
+    sameNodeResult = await ctxHolder.current!.addProjectMember(
+      'app-core',
+      { agentId: 'win-qa-2', agentNodeId: 'node-win', memberRole: 'pm' },
+      'node-win',
+    );
+  });
+  assert.deepEqual(mockTaskAddMember.mock.calls[0], [
+    'app-core',
+    { agentId: 'win-qa-2', agentNodeId: 'local', memberRole: 'pm' },
+    'node-win',
+  ]);
+  assert.equal(sameNodeResult[0]?.projectNodeId, 'node-win');
+  assert.equal(sameNodeResult[0]?.agentNodeId, 'node-win');
+  assert.equal(sameNodeResult[0]?.agent?.nodeId, 'node-win');
+
+  // 2. Borrowed Hub binding: Mac agent ('local') into Win project ('node-win') -> sends agentNodeId: 'hub', restores to 'local'.
+  let borrowedHubResult!: ProjectMemberRecord[];
+  await act(async () => {
+    borrowedHubResult = await ctxHolder.current!.addProjectMember(
+      'app-core',
+      { agentId: 'mac-eng-1', agentNodeId: 'local', memberRole: 'dev' },
+      'node-win',
+    );
+  });
+  assert.deepEqual(mockTaskAddMember.mock.calls[1], [
+    'app-core',
+    { agentId: 'mac-eng-1', agentNodeId: 'hub', memberRole: 'dev' },
+    'node-win',
+  ]);
+  assert.equal(borrowedHubResult[0]?.projectNodeId, 'node-win');
+  assert.equal(borrowedHubResult[0]?.agentNodeId, 'local');
+  assert.equal(borrowedHubResult[0]?.agent?.nodeId, 'local');
+
+  // 3. refreshProjectMembers restores both local (remote self) and hub (Mac Hub) rows accurately.
+  let refreshed!: ProjectMemberRecord[];
+  await act(async () => {
+    refreshed = await ctxHolder.current!.refreshProjectMembers('app-core', 'node-win');
+  });
+  assert.deepEqual(
+    refreshed.map((m) => ({
+      agentId: m.agentId,
+      projectNodeId: m.projectNodeId,
+      agentNodeId: m.agentNodeId,
+      nestedNodeId: m.agent?.nodeId,
+    })),
+    [
+      { agentId: 'win-qa-2', projectNodeId: 'node-win', agentNodeId: 'node-win', nestedNodeId: 'node-win' },
+      { agentId: 'mac-eng-1', projectNodeId: 'node-win', agentNodeId: 'local', nestedNodeId: 'local' },
+    ],
+  );
+});
+
+test('resolveAgentPokemonSpec only locks FRIDAY_POKEMON by canonical id === _friday, not magic avatarPokemonId 493', async () => {
+  const { resolveAgentPokemonSpec } = await import('@/modules/agents/types');
+  const { FRIDAY_POKEMON } = await import('@/modules/group-chat');
+
+  const fridaySpec = resolveAgentPokemonSpec({
+    id: '_friday',
+    nodeId: 'local',
+    name: '星期五',
+    avatarPokemonId: 7,
+  });
+  assert.equal(fridaySpec, FRIDAY_POKEMON);
+
+  const regularWith493 = resolveAgentPokemonSpec({
+    id: 'regular-eng',
+    nodeId: 'local',
+    name: '普通工程',
+    avatarPokemonId: 493,
+  });
+  assert.notEqual(regularWith493, FRIDAY_POKEMON);
+  assert.equal(regularWith493.id, 493);
+});

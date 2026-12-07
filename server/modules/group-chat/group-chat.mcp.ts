@@ -96,6 +96,10 @@ export function createGroupChatMcpServer(service: GroupChatService): McpServer {
           .string()
           .optional()
           .describe('Optional memberId returned by list_group_members (e.g. "node-abc:beta-stress-test:sess-1") to auto-resolve toNodeId, toTaskId, and toSessionId.'),
+        toAgentId: z
+          .string()
+          .optional()
+          .describe('Optional target persistent agent ID to open/reuse an agent-scoped DM ("agent:<nodeId>:<agentId>"), isolating sessionless agents sharing a project.'),
         artifacts: z
           .array(ARTIFACT_INPUT_SCHEMA)
           .optional()
@@ -132,6 +136,7 @@ export function createGroupChatMcpServer(service: GroupChatService): McpServer {
         toNodeId: args.toNodeId,
         toSessionId: args.toSessionId,
         toMemberId: args.toMemberId,
+        toAgentId: args.toAgentId,
         artifacts: args.artifacts,
         attachments: args.attachments,
         mentions: args.mentions,

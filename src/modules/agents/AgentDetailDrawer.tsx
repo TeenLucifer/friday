@@ -35,8 +35,9 @@ import {
   PokemonAvatar,
   type ParticipantLiveStatus,
 } from '@/modules/group-chat';
+import { useNodes } from '@/modules/nodes';
 import { useBusySessionIdSetOptional } from '@/shared/context/SessionProtectionContext';
-import { isRemoteNodeId, normalizeNodeId } from '@/shared/nodeRouting';
+import { formatPlatformBadge, isRemoteNodeId, normalizeNodeId } from '@/shared/nodeRouting';
 import { PixelBusyMatrix, PixelCloseIcon, PixelFolderIcon, PixelTerminalIcon } from '@/shared/ui';
 
 export type AgentDetailDrawerProps = {
@@ -118,12 +119,8 @@ function getLiveStatusMeta(status: ParticipantLiveStatus): {
   };
 }
 
-function getPlatformTag(agent: AgentRecord): 'WIN' | 'MAC' {
-  const lowerName = (agent.nodeName ?? '').toLowerCase();
-  if (isRemoteNodeId(agent.nodeId) || lowerName.includes('win')) {
-    return 'WIN';
-  }
-  return 'MAC';
+function getPlatformTag(agent: AgentRecord, nodePlatform?: string | null): 'WIN' | 'MAC' | 'LINUX' {
+  return formatPlatformBadge(nodePlatform, isRemoteNodeId(agent.nodeId));
 }
 
 function formatShortDate(iso?: string | null): string {
@@ -179,6 +176,7 @@ function AgentDetailDrawerContent({
   onEditAgent,
 }: AgentDetailDrawerContentProps) {
   const busySessionIds = useBusySessionIdSetOptional();
+  const { nodes } = useNodes();
 
   const [fetchedProfile, setFetchedProfile] = useState<AgentFullProfileRecord | null>(null);
   const [loadingProfile, setLoadingProfile] = useState(true);
@@ -283,7 +281,8 @@ function AgentDetailDrawerContent({
   const partnerName = getPokemonChineseName(currentPokemonId) || pokemonSpec.name;
   const liveStatus = resolveAgentLiveStatus(displayAgent, busySessionIds);
   const liveStatusMeta = getLiveStatusMeta(liveStatus);
-  const platformTag = getPlatformTag(displayAgent);
+  const matchedNodePlatform = nodes.find((n) => normalizeNodeId(n.id) === nodeId)?.platform;
+  const platformTag = getPlatformTag(displayAgent, matchedNodePlatform);
 
   return (
     <div

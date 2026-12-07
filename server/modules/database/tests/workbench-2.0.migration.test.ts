@@ -228,4 +228,120 @@ describe('FRIDAY 2.0 SQLite schema migration (workbench_tasks 5-state + workbenc
       db.close();
     }
   });
+
+  it('losslessly migrates legacy 3-column workbench_project_members PK to 4-column composite PK and isolates cross-node same agentId', () => {
+    const db = new Database(':memory:');
+    try {
+      db.exec(INIT_SCHEMA_SQL);
+      db.exec('PRAGMA foreign_keys = OFF');
+      db.exec(`
+        DROP TABLE IF EXISTS workbench_project_members;
+        CREATE TABLE workbench_project_members (
+          project_node_id TEXT NOT NULL DEFAULT 'local',
+          project_id TEXT NOT NULL,
+          agent_id TEXT NOT NULL,
+          agent_node_id TEXT NOT NULL DEFAULT 'local',
+          member_role TEXT NOT NULL DEFAULT 'member',
+          joined_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+          unbound_at DATETIME,
+          PRIMARY KEY (project_node_id, project_id, agent_id)
+        );
+      `);
+      db.exec('PRAGMA foreign_keys = ON');
+
+      // Seed legacy rows before migration (both active and unbound).
+      db.prepare(`
+        INSERT INTO workbench_project_members (project_node_id, project_id, agent_id, agent_node_id, member_role, joined_at, unbound_at)
+        VALUES
+          ('local', 'proj-1', 'legacy-active', 'local', 'pm', '2026-12-01T00:00:00.000Z', NULL),
+          ('local', 'proj-1', 'legacy-unbound', 'node-win', 'member', '2026-12-01T00:00:00.000Z', '2026-12-02T00:00:00.000Z')
+      `).run();
+
+      // Run migration twice to verify lossless upgrade and idempotency.
+      db.exec(INIT_SCHEMA_SQL);
+      runMigrations(db);
+      db.exec(INIT_SCHEMA_SQL);
+      runMigrations(db);
+
+      const pkCols = (db.prepare('PRAGMA table_info(workbench_project_members)').all() as Array<{ name: string; pk: number }>)
+        .filter((col) => col.pk > 0)
+        .sort((a, b) => a.pk - b.pk)
+        .map((col) => col.name);
+      assert.deepEqual(pkCols, ['project_node_id', 'project_id', 'agent_node_id', 'agent_id']);
+
+      const agentsRepo = createWorkbenchAgentsRepository(() => db);
+      const preserved = agentsRepo.listProjectMembers({ projectNodeId: 'local', projectId: 'proj-1', includeUnbound: true });
+      assert.equal(preserved.length, 2);
+      assert.equal(preserved.find((m) => m.agentId === 'legacy-active')?.memberRole, 'pm');
+      assert.equal(preserved.find((m) => m.agentId === 'legacy-unbound')?.unboundAt, '2026-12-02T00:00:00.000Z');
+
+      // Create a local agent with id `shared-eng` and bind BOTH local and remote `shared-eng` to `proj-2`.
+      agentsRepo.createAgent({
+        id: 'shared-eng',
+        nodeId: 'local',
+        name: 'Mac 工程 1 号',
+        role: '工程全栈',
+      });
+
+      const localMember = agentsRepo.bindProjectMember({
+        projectNodeId: 'local',
+        projectId: 'proj-2',
+        agentNodeId: 'local',
+        agentId: 'shared-eng',
+        memberRole: 'pm',
+      });
+      const remoteMember = agentsRepo.bindProjectMember({
+        projectNodeId: 'local',
+        projectId: 'proj-2',
+        agentNodeId: 'node-win',
+        agentId: 'shared-eng',
+        memberRole: 'member',
+      });
+
+      // Local join populates local agent; remote join MUST NOT cross-contaminate with local agent row.
+      assert.equal(localMember.agent?.name, 'Mac 工程 1 号');
+      assert.equal(remoteMember.agent, undefined);
+
+      // Both rows coexist under the same (project_node_id, project_id) without overwriting each other.
+      const members = agentsRepo.listProjectMembers({ projectNodeId: 'local', projectId: 'proj-2' });
+      assert.equal(members.length, 2);
+      const listedLocal = members.find((m) => m.agentNodeId === 'local');
+      const listedRemote = members.find((m) => m.agentNodeId === 'node-win');
+      assert.equal(listedLocal?.memberRole, 'pm');
+      assert.equal(listedLocal?.agent?.name, 'Mac 工程 1 号');
+      assert.equal(listedRemote?.memberRole, 'member');
+      assert.equal(listedRemote?.agent, undefined);
+
+      const byNode = agentsRepo.listProjectMembersByNode({ projectNodeId: 'local' }).get('proj-2') ?? [];
+      assert.equal(byNode.length, 2);
+      assert.equal(byNode.find((m) => m.agentNodeId === 'node-win')?.agent, undefined);
+
+      // Precise unbind with agentNodeId only unbinds the remote member while keeping local member active.
+      assert.equal(
+        agentsRepo.unbindProjectMember({
+          projectNodeId: 'local',
+          projectId: 'proj-2',
+          agentNodeId: 'node-win',
+          agentId: 'shared-eng',
+        }),
+        true,
+      );
+      const remainingAfterRemoteUnbind = agentsRepo.listProjectMembers({ projectNodeId: 'local', projectId: 'proj-2' });
+      assert.equal(remainingAfterRemoteUnbind.length, 1);
+      assert.equal(remainingAfterRemoteUnbind[0]?.agentNodeId, 'local');
+
+      // Legacy unbind without agentNodeId continues to work cleanly.
+      assert.equal(
+        agentsRepo.unbindProjectMember({
+          projectNodeId: 'local',
+          projectId: 'proj-2',
+          agentId: 'shared-eng',
+        }),
+        true,
+      );
+      assert.equal(agentsRepo.listProjectMembers({ projectNodeId: 'local', projectId: 'proj-2' }).length, 0);
+    } finally {
+      db.close();
+    }
+  });
 });

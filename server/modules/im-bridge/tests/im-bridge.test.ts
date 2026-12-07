@@ -1253,4 +1253,129 @@ describe('FRIDAY <-> Feishu IM bridge (backend full pipeline)', () => {
       fs.rmSync(tempDir, { recursive: true, force: true });
     }
   });
+
+  it('guards messageMentionsDisplayName against code blocks / CJK substrings and scopes agent lookup strictly by nodeId for remote Feishu cards and DMs', async () => {
+    const h = await createTestHarness({ getUserDisplayName: () => '黄皮耗子' });
+    try {
+      // Create a local Mac agent whose id (`shared-dev`) collides with a remote Win agent's id.
+      const macAgent = await h.agentsService.createAgent({
+        id: 'shared-dev',
+        name: 'Mac 工程',
+        role: '工程',
+        provider: 'codex',
+        avatarPokemonId: 7,
+      });
+      h.agentsService.repository.updateAgent(macAgent.id, { sessionId: 'sess-mac-shared' });
+
+      // Stub cross-node `listAgents({ scope: 'all' })` so remote Win agent is returned under `node-win`.
+      const origListAgents = h.agentsService.listAgents.bind(h.agentsService);
+      (h.agentsService as { listAgents: typeof origListAgents }).listAgents = async (
+        opts?: Parameters<typeof origListAgents>[0],
+      ) => {
+        const base = await origListAgents(opts);
+        if (opts?.scope === 'all') {
+          return {
+            ...base,
+            agents: [
+              ...base.agents,
+              {
+                ...base.agents[0],
+                id: 'shared-dev',
+                nodeId: 'node-win',
+                name: 'Win 算法',
+                role: '算法',
+                sessionId: 'sess-win-shared',
+                avatarPokemonId: 445,
+              },
+            ],
+          };
+        }
+        return base;
+      };
+
+      await h.service.updateConfig({ enabled: true, mode: 'lark-cli', defaultSyncMode: 'important' });
+      const transport = h.getMockTransport();
+
+      // 1. Bind a quiet (`important`) project group to test display-name code-block & CJK boundary guards + remote role badge.
+      const proj = h.groupService.ensureProjectGroupChannel({
+        projectId: 'feishu-cross-node',
+        projectTitle: '跨机飞书测试',
+        members: [
+          {
+            agentId: 'shared-dev',
+            agentNodeId: 'node-win',
+            sessionId: 'sess-win-shared',
+            name: 'Win 算法',
+            memberRole: 'member',
+          },
+        ],
+      });
+      await h.service.createBinding({
+        fridayChannelId: proj.channel.id,
+        externalChatId: 'oc_cross_node_proj',
+        externalChatName: '跨机飞书测试',
+        syncMode: 'important',
+      });
+
+      // 1a. Backticked `@黄皮耗子`, fenced code block, and CJK substring `@黄皮耗子大王` / `@黄皮耗子 1 号` MUST NOT forward in `important` mode.
+      const cardsStart = transport.sentCards.length;
+      for (const content of [
+        '文档示例：`@黄皮耗子` 不会触发提醒',
+        '```md\n@黄皮耗子 代码块里不触发\n```',
+        '@黄皮耗子大王 只是重名前缀',
+        '@黄皮耗子 1 号 编号后缀也不该误中',
+      ]) {
+        await h.groupService.sendMessage({
+          channelId: proj.channel.id,
+          senderType: 'member',
+          nodeId: 'node-win',
+          nodeName: 'DESKTOP-TAC2FP7',
+          taskId: 'feishu-cross-node',
+          sessionId: 'sess-win-shared',
+          senderName: 'Win 算法',
+          content,
+        });
+      }
+      await flushMicrotasks();
+      assert.equal(transport.sentCards.length, cardsStart, 'Code-blocked or substring mentions must not forward');
+
+      // 1b. Real `@黄皮耗子 请确认` from remote Win agent forwards with Win's role (`算法`, NOT local Mac's `工程` / `Mac 工程`!).
+      await h.groupService.sendMessage({
+        channelId: proj.channel.id,
+        senderType: 'member',
+        nodeId: 'node-win',
+        nodeName: 'DESKTOP-TAC2FP7',
+        taskId: 'feishu-cross-node',
+        sessionId: 'sess-win-shared',
+        senderName: 'Win 算法',
+        content: '@黄皮耗子 请确认模型评测结论',
+      });
+      await flushMicrotasks();
+      assert.equal(transport.sentCards.length, cardsStart + 1);
+      const sentWinCard = transport.sentCards[cardsStart].card;
+      assert.ok(
+        sentWinCard.header?.title.content.includes('Win 算法'),
+        `Expected remote Win agent name, got: ${sentWinCard.header?.title.content}`,
+      );
+      assert.ok(
+        sentWinCard.header?.title.content.includes('算法'),
+        `Expected remote Win agent role badge '算法', got: ${sentWinCard.header?.title.content}`,
+      );
+      assert.ok(
+        !sentWinCard.header?.title.content.includes('Mac 工程'),
+        `Must never hijack same-id local Mac agent, got: ${sentWinCard.header?.title.content}`,
+      );
+
+      // 2. Syncing a DM channel with remote Win agent (`shared-dev` on `node-win`) resolves Win's name (`Win 算法`),
+      //    never hijacking local Mac's `shared-dev` (`Mac 工程`, avatar 7)!
+      const winDm = await h.groupService.ensureDmChannel({
+        toAgentId: 'shared-dev',
+        toNodeId: 'node-win',
+      });
+      const syncedDm = await h.service.syncChannel({ fridayChannelId: winDm.channel.id });
+      assert.equal(syncedDm.binding.externalChatName, 'Win 算法');
+    } finally {
+      await h.close();
+    }
+  });
 });

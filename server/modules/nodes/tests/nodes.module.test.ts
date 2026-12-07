@@ -137,11 +137,12 @@ test('nodes service manages nodes.json CRUD, validates URLs, and never exposes r
       serverPort: 3001,
       getLocalNodeToken: () => 'local-secret-token-1234567890abcdef1234567890abcdef1234567890ab',
       getLocalMachineName: () => '王锦涛的MacBook Air',
+      getLocalPlatform: () => 'darwin',
       probeNode: async (target) => ({
         ok: target.url.includes('online'),
         statusCode: target.url.includes('online') ? 200 : 502,
         latencyMs: 5,
-        ...(target.url.includes('online') ? { machineName: 'DESKTOP-TAC2FP7' } : {}),
+        ...(target.url.includes('online') ? { machineName: 'DESKTOP-TAC2FP7', platform: 'win32' } : {}),
       }),
     });
 
@@ -153,6 +154,7 @@ test('nodes service manages nodes.json CRUD, validates URLs, and never exposes r
     });
     assert.equal(created.displayName, 'Win工作机');
     assert.equal(created.remoteHostname, 'DESKTOP-TAC2FP7');
+    assert.equal(created.platform, 'win32');
     assert.equal(created.hasToken, true);
     assert.equal('token' in created, false);
 
@@ -174,7 +176,9 @@ test('nodes service manages nodes.json CRUD, validates URLs, and never exposes r
     assert.equal(list[0]?.isLocal, true);
     assert.equal(list[0]?.displayName, '王锦涛的MacBook Air');
     assert.equal(list[0]?.machineName, '王锦涛的MacBook Air');
+    assert.equal(list[0]?.platform, 'darwin');
     assert.equal(list[1]?.displayName, 'Windows 主力机');
+    assert.equal(list[1]?.platform, 'win32');
     assert.equal(list[1]?.status, 'online');
     assert.equal('token' in list[1], false);
     assert.equal(list[2]?.status, 'offline');
@@ -193,6 +197,7 @@ test('nodes service manages nodes.json CRUD, validates URLs, and never exposes r
     const selfInfo = service.getSelfPairingInfo();
     assert.equal(selfInfo.port, 3001);
     assert.equal(selfInfo.machineName, '王锦涛的MacBook Air');
+    assert.equal(selfInfo.platform, 'darwin');
     assert.equal(selfInfo.nodeToken, 'local-secret-token-1234567890abcdef1234567890abcdef1234567890ab');
 
     service.deleteNode(unnamed.id);
@@ -242,7 +247,7 @@ test('getLocalMachineName and remote machine name discovery handle macOS/Windows
       res.status(401).json({ error: 'unauthorized' });
       return;
     }
-    res.json({ success: true, id: 'local', machineName: 'DESKTOP-TAC2FP7', hostname: 'DESKTOP-TAC2FP7', port: 3001, nodeToken: token });
+    res.json({ success: true, id: 'local', machineName: 'DESKTOP-TAC2FP7', hostname: 'DESKTOP-TAC2FP7', platform: 'win32', port: 3001, nodeToken: token });
   });
   const modernServer = http.createServer(modernApp);
   const modernPort = await listenServer(modernServer);
@@ -265,24 +270,28 @@ test('getLocalMachineName and remote machine name discovery handle macOS/Windows
     const testModern = await service.testConnection({ url: `http://127.0.0.1:${modernPort}`, token });
     assert.equal(testModern.ok, true);
     assert.equal(testModern.machineName, 'DESKTOP-TAC2FP7');
+    assert.equal(testModern.platform, 'win32');
 
-    // Create unnamed node -> auto-discovers and caches remoteHostname
+    // Create unnamed node -> auto-discovers and caches remoteHostname & platform
     const createdModern = await service.createNode({ url: `http://127.0.0.1:${modernPort}`, token });
     assert.equal(createdModern.displayName, 'DESKTOP-TAC2FP7');
     assert.equal(createdModern.remoteHostname, 'DESKTOP-TAC2FP7');
+    assert.equal(createdModern.platform, 'win32');
 
     // Legacy node without /api/nodes/self still passes online check and falls back to host:port
     const createdLegacy = await service.createNode({ url: `http://127.0.0.1:${legacyPort}`, token });
     assert.equal(createdLegacy.status, 'online');
     assert.equal(createdLegacy.displayName, `127.0.0.1:${legacyPort}`);
+    assert.equal(createdLegacy.platform, undefined);
 
-    // Stop modern remote server -> cached remoteHostname still renders while offline
+    // Stop modern remote server -> cached remoteHostname & platform still render while offline
     await closeServer(modernServer);
     const listAfterOffline = await service.listNodes();
     const offlineModern = listAfterOffline.find((item) => item.id === createdModern.id);
     assert.equal(offlineModern?.status, 'offline');
     assert.equal(offlineModern?.displayName, 'DESKTOP-TAC2FP7');
     assert.equal(offlineModern?.remoteHostname, 'DESKTOP-TAC2FP7');
+    assert.equal(offlineModern?.platform, 'win32');
   } finally {
     await closeServer(modernServer).catch(() => undefined);
     await closeServer(legacyServer);

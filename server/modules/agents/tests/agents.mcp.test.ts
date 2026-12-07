@@ -29,6 +29,7 @@ import {
   createGroupChatService,
 } from '@/modules/group-chat/index.js';
 import { createTasksService } from '@/modules/tasks/index.js';
+import { AppError } from '@/shared/utils.js';
 
 async function startMcpServer(app: express.Express): Promise<{ baseUrl: string; close: () => Promise<void> }> {
   const server = http.createServer(app);
@@ -643,6 +644,46 @@ describe('friday-agents Streamable HTTP MCP (/mcp/agents)', () => {
       });
       const names = (toolsResp.result.tools as Array<{ name: string }>).map((t) => t.name);
       assert.equal(names.some((n) => n.toLowerCase().includes('delete')), false);
+
+      // 6. Renaming the coordinator role template must NOT lock out active local `friday-high`;
+      //    ordinary members, archived coordinators, and remote `friday-*` records remain rejected with 403.
+      localAgentsRepo.updateAgent('friday-high', { role: '首席统筹' });
+      localAgentsRepo.createAgent({
+        id: 'friday-remote',
+        nodeId: 'win-node',
+        name: '远端同名',
+        role: '工程全栈',
+        provider: 'agy',
+        sessionId: 'sess-friday-remote-xyz',
+        status: 'active',
+      });
+      assert.equal(
+        assertCoordinatorCaller(localAgentsService, 'sess-friday-high-abc').id,
+        'friday-high',
+      );
+      assert.throws(
+        () => assertCoordinatorCaller(localAgentsService, 'sess-eng-1'),
+        (err: unknown) => err instanceof AppError && err.statusCode === 403 && err.code === 'FORBIDDEN_COORDINATOR_ONLY',
+      );
+      assert.throws(
+        () => assertCoordinatorCaller(localAgentsService, 'sess-friday-remote-xyz'),
+        (err: unknown) => err instanceof AppError && err.statusCode === 403 && err.code === 'FORBIDDEN_COORDINATOR_ONLY',
+      );
+      const renamedRoleCallResp = await mcpCall({
+        jsonrpc: '2.0',
+        id: 6,
+        method: 'tools/call',
+        params: {
+          name: 'update_agent_role',
+          arguments: {
+            callerSessionId: 'sess-friday-high-abc',
+            roleName: '硬件驱动专家',
+            content: '## 硬件驱动职责（V3）\n总控改名角色后仍可更新模板。\n',
+          },
+        },
+      });
+      assert.notEqual(renamedRoleCallResp.result.isError, true);
+      assert.equal(JSON.parse(renamedRoleCallResp.result.content[0].text).ok, true);
     } finally {
       await localServer.close();
       await remoteServer.close();

@@ -35,6 +35,7 @@ type NodesContextValue = {
   deleteNode: (nodeId: string) => Promise<void>;
   testNode: (input: { url: string; token?: string; nodeId?: string; insecureTls?: boolean }) => Promise<WorkbenchNodeProbeResult>;
   getNodeLabel: (nodeId?: string | null) => string;
+  getNodePlatform?: (nodeId?: string | null) => string | undefined;
 };
 
 const NodesContext = createContext<NodesContextValue | null>(null);
@@ -64,6 +65,7 @@ function areNodeListsEqual(left: WorkbenchNodeInfo[], right: WorkbenchNodeInfo[]
       || a.status !== b.status
       || a.isLocal !== b.isLocal
       || a.hostname !== b.hostname
+      || a.platform !== b.platform
       || a.createdAt !== b.createdAt
       || a.updatedAt !== b.updatedAt
     ) {
@@ -162,6 +164,14 @@ export function NodesProvider({ children }: { children: ReactNode }) {
     [nodes],
   );
 
+  const getNodePlatform = useCallback(
+    (nodeId?: string | null) => {
+      const normalized = normalizeNodeId(nodeId);
+      return nodes.find((node) => normalizeNodeId(node.id) === normalized)?.platform;
+    },
+    [nodes],
+  );
+
   const value = useMemo<NodesContextValue>(() => ({
     nodes,
     activeNodeId,
@@ -175,6 +185,7 @@ export function NodesProvider({ children }: { children: ReactNode }) {
     deleteNode,
     testNode,
     getNodeLabel,
+    getNodePlatform,
   }), [
     nodes,
     activeNodeId,
@@ -188,6 +199,7 @@ export function NodesProvider({ children }: { children: ReactNode }) {
     deleteNode,
     testNode,
     getNodeLabel,
+    getNodePlatform,
   ]);
 
   return <NodesContext.Provider value={value}>{children}</NodesContext.Provider>;
@@ -206,6 +218,7 @@ const FALLBACK_NODES_CONTEXT: NodesContextValue = {
   deleteNode: async () => undefined,
   testNode: async () => ({ ok: false, latencyMs: 0, error: 'NodesProvider not mounted' }),
   getNodeLabel: (nodeId?: string | null) => (normalizeNodeId(nodeId) === LOCAL_NODE_ID ? '本机' : normalizeNodeId(nodeId)),
+  getNodePlatform: () => undefined,
 };
 
 /** Used by Sidebar, TasksProvider, WorkspaceMain and WorkspaceTaskContextBar to inspect or switch Hub/Node targets. */

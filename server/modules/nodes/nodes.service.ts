@@ -16,6 +16,7 @@ export type StoredRemoteNode = {
   id: string;
   name?: string;
   remoteHostname?: string;
+  platform?: string;
   url: string;
   token: string;
   insecureTls: boolean;
@@ -29,6 +30,7 @@ export type PublicNodeInfo = {
   displayName: string;
   machineName?: string;
   remoteHostname?: string;
+  platform?: string;
   url?: string;
   insecureTls?: boolean;
   hasToken?: boolean;
@@ -43,6 +45,7 @@ export type SelfPairingInfo = {
   id: typeof LOCAL_NODE_ID;
   machineName: string;
   hostname: string;
+  platform: string;
   port: number;
   nodeToken: string;
 };
@@ -73,6 +76,7 @@ export type NodeProbeResult = {
   statusCode?: number;
   latencyMs: number;
   machineName?: string;
+  platform?: string;
   error?: string;
 };
 
@@ -86,6 +90,7 @@ type NodesServiceOptions = {
   serverPort?: number;
   getLocalNodeToken?: () => string;
   getLocalMachineName?: () => string;
+  getLocalPlatform?: () => string;
   probeTimeoutMs?: number;
   probeNode?: (target: { url: string; token: string; insecureTls: boolean }, timeoutMs: number) => Promise<NodeProbeResult>;
 };
@@ -198,6 +203,7 @@ export function sanitizeRemoteNode(node: StoredRemoteNode, status: 'online' | 'o
     id: node.id,
     ...(node.name ? { name: node.name } : {}),
     ...(node.remoteHostname ? { remoteHostname: node.remoteHostname, machineName: node.remoteHostname } : {}),
+    ...(node.platform ? { platform: node.platform } : {}),
     displayName: deriveNodeDisplayName(node.name, node.url, node.remoteHostname),
     url: node.url,
     insecureTls: node.insecureTls,
@@ -293,6 +299,12 @@ function extractRemoteMachineName(body: Record<string, unknown> | null): string 
   return hostname || undefined;
 }
 
+function extractRemotePlatform(body: Record<string, unknown> | null): string | undefined {
+  if (!body) return undefined;
+  const platform = typeof body.platform === 'string' ? body.platform.trim() : '';
+  return platform || undefined;
+}
+
 /**
  * Probes a remote CloudCLI node via GET /api/nodes/self with X-Node-Token to verify reachability,
  * auth and read `machineName || hostname`. Smoothly falls back to GET /api/auth/user for older nodes.
@@ -325,11 +337,13 @@ export async function defaultProbeNode(
   }
 
   if (selfRes.statusCode >= 200 && selfRes.statusCode < 300) {
+    const platform = extractRemotePlatform(selfRes.body);
     return {
       ok: true,
       statusCode: selfRes.statusCode,
       latencyMs: Date.now() - startedAt,
       machineName: extractRemoteMachineName(selfRes.body),
+      ...(platform ? { platform } : {}),
     };
   }
 
@@ -400,6 +414,7 @@ export function createNodesService(options: NodesServiceOptions = {}) {
   const serverPort = options.serverPort ?? (Number.parseInt(process.env.SERVER_PORT || '3001', 10) || 3001);
   const getLocalNodeToken = options.getLocalNodeToken ?? (() => getOrCreateNodeToken());
   const resolveLocalMachineName = options.getLocalMachineName ?? (() => getLocalMachineName());
+  const resolveLocalPlatform = options.getLocalPlatform ?? (() => process.platform);
   const probeTimeoutMs = options.probeTimeoutMs ?? 2500;
   const probeNode = options.probeNode ?? defaultProbeNode;
 
@@ -421,6 +436,9 @@ export function createNodesService(options: NodesServiceOptions = {}) {
             ...(typeof node.name === 'string' && node.name.trim() ? { name: node.name.trim() } : {}),
             ...(typeof node.remoteHostname === 'string' && node.remoteHostname.trim()
               ? { remoteHostname: node.remoteHostname.trim() }
+              : {}),
+            ...(typeof node.platform === 'string' && node.platform.trim()
+              ? { platform: node.platform.trim() }
               : {}),
             url: node.url.trim().replace(/\/+$/, ''),
             token: node.token.trim(),
@@ -485,6 +503,7 @@ export function createNodesService(options: NodesServiceOptions = {}) {
       ...(customName ? { name: customName } : {}),
       displayName: customName || machineName,
       machineName,
+      platform: resolveLocalPlatform(),
       status: 'online',
       isLocal: true,
       hostname: os.hostname(),
@@ -502,6 +521,7 @@ export function createNodesService(options: NodesServiceOptions = {}) {
       id: LOCAL_NODE_ID,
       machineName: resolveLocalMachineName(),
       hostname: os.hostname(),
+      platform: resolveLocalPlatform(),
       port: serverPort,
       nodeToken: getLocalNodeToken(),
     };
@@ -511,18 +531,23 @@ export function createNodesService(options: NodesServiceOptions = {}) {
     const store = readStore();
     const localNode = buildLocalNodeInfo(store.localName);
 
-    let remoteNamesChanged = false;
+    let remoteMetaChanged = false;
     const probedPairs = await Promise.all(
       store.nodes.map(async (node) => {
         const probe = await probeNode(
           { url: node.url, token: node.token, insecureTls: node.insecureTls },
           probeTimeoutMs,
         );
-        const discovered = probe.ok && probe.machineName?.trim() ? probe.machineName.trim() : undefined;
+        const discoveredHostname = probe.ok && probe.machineName?.trim() ? probe.machineName.trim() : undefined;
+        const discoveredPlatform = probe.ok && probe.platform?.trim() ? probe.platform.trim() : undefined;
         let effectiveNode = node;
-        if (discovered && discovered !== node.remoteHostname) {
-          remoteNamesChanged = true;
-          effectiveNode = { ...node, remoteHostname: discovered };
+        if (discoveredHostname && discoveredHostname !== node.remoteHostname) {
+          remoteMetaChanged = true;
+          effectiveNode = { ...effectiveNode, remoteHostname: discoveredHostname };
+        }
+        if (discoveredPlatform && discoveredPlatform !== node.platform) {
+          remoteMetaChanged = true;
+          effectiveNode = { ...effectiveNode, platform: discoveredPlatform };
         }
         return {
           stored: effectiveNode,
@@ -531,14 +556,14 @@ export function createNodesService(options: NodesServiceOptions = {}) {
       }),
     );
 
-    if (remoteNamesChanged) {
+    if (remoteMetaChanged) {
       try {
         writeStore({
           ...store,
           nodes: probedPairs.map((item) => item.stored),
         });
       } catch {
-        // Non-fatal: still return freshly probed remote machine names in memory.
+        // Non-fatal: still return freshly probed remote metadata in memory.
       }
     }
 
@@ -559,12 +584,14 @@ export function createNodesService(options: NodesServiceOptions = {}) {
       (): NodeProbeResult => ({ ok: false, latencyMs: 0 }),
     );
     const discoveredHostname = probe.ok && probe.machineName?.trim() ? probe.machineName.trim() : undefined;
+    const discoveredPlatform = probe.ok && probe.platform?.trim() ? probe.platform.trim() : undefined;
 
     const store = readStore();
     const created: StoredRemoteNode = {
       id: `node-${crypto.randomBytes(6).toString('hex')}`,
       ...(name ? { name } : {}),
       ...(discoveredHostname ? { remoteHostname: discoveredHostname } : {}),
+      ...(discoveredPlatform ? { platform: discoveredPlatform } : {}),
       url,
       token,
       insecureTls,
@@ -622,6 +649,7 @@ export function createNodesService(options: NodesServiceOptions = {}) {
     }
     if (urlChanged) {
       delete updated.remoteHostname;
+      delete updated.platform;
     }
 
     const nextNodes = store.nodes.map((item, idx) => (idx === index ? updated : item));
@@ -659,17 +687,29 @@ export function createNodesService(options: NodesServiceOptions = {}) {
       : (existing?.insecureTls ?? true);
     const result = await probeNode({ url, token, insecureTls }, probeTimeoutMs);
 
-    if (existing && result.ok && result.machineName?.trim() && result.machineName.trim() !== existing.remoteHostname) {
-      try {
-        const store = readStore();
-        writeStore({
-          ...store,
-          nodes: store.nodes.map((item) => (
-            item.id === existing.id ? { ...item, remoteHostname: result.machineName!.trim() } : item
-          )),
-        });
-      } catch {
-        // Non-fatal: still return test probe result.
+    if (existing && result.ok) {
+      const nextHostname = result.machineName?.trim();
+      const nextPlatform = result.platform?.trim();
+      const hostnameChanged = Boolean(nextHostname && nextHostname !== existing.remoteHostname);
+      const platformChanged = Boolean(nextPlatform && nextPlatform !== existing.platform);
+      if (hostnameChanged || platformChanged) {
+        try {
+          const store = readStore();
+          writeStore({
+            ...store,
+            nodes: store.nodes.map((item) => (
+              item.id === existing.id
+                ? {
+                    ...item,
+                    ...(hostnameChanged && nextHostname ? { remoteHostname: nextHostname } : {}),
+                    ...(platformChanged && nextPlatform ? { platform: nextPlatform } : {}),
+                  }
+                : item
+            )),
+          });
+        } catch {
+          // Non-fatal: still return test probe result.
+        }
       }
     }
 

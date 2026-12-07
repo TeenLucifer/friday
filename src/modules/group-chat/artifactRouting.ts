@@ -5,6 +5,7 @@ export type ArtifactRoutingNode = {
   id: string;
   isLocal?: boolean;
   status?: string;
+  platform?: string;
   name?: string;
   displayName?: string;
   hostname?: string;
@@ -35,9 +36,13 @@ const MAC_USERS_PATH_REGEX = /^\/Users\//;
 const WINDOWS_NODE_HINT_REGEX = /(?:^|[^a-z])win(?:dows)?|\b(?:desktop|laptop)-[a-z0-9-]+/i;
 const MAC_NODE_HINT_REGEX = /(?:^|[^a-z])(?:mac(?:book|os)?|darwin|imac|mbp|mba)(?:$|[^a-z])/i;
 
-/** Returns true when a node's metadata indicates a Windows host (e.g. `DESKTOP-*`, `Win工作机`, `node-win`). */
+/** Returns true when a node's metadata indicates a Windows host (preferring authoritative `platform`). */
 export function isWindowsRoutingNode(node: ArtifactRoutingNode | null | undefined): boolean {
   if (!node) return false;
+  const normalizedPlatform = node.platform?.trim().toLowerCase();
+  if (normalizedPlatform) {
+    return normalizedPlatform === 'win32' || normalizedPlatform === 'win' || normalizedPlatform === 'windows';
+  }
   return (
     WINDOWS_NODE_HINT_REGEX.test(node.displayName || '')
     || WINDOWS_NODE_HINT_REGEX.test(node.name || '')
@@ -48,9 +53,13 @@ export function isWindowsRoutingNode(node: ArtifactRoutingNode | null | undefine
   );
 }
 
-/** Returns true when a node's metadata indicates a macOS host. */
+/** Returns true when a node's metadata indicates a macOS host (preferring authoritative `platform`). */
 function isMacRoutingNode(node: ArtifactRoutingNode | null | undefined): boolean {
   if (!node) return false;
+  const normalizedPlatform = node.platform?.trim().toLowerCase();
+  if (normalizedPlatform) {
+    return normalizedPlatform === 'darwin' || normalizedPlatform === 'mac' || normalizedPlatform === 'macos';
+  }
   return (
     MAC_NODE_HINT_REGEX.test(node.displayName || '')
     || MAC_NODE_HINT_REGEX.test(node.name || '')
@@ -103,6 +112,7 @@ export function mergeRoutingNodes(
       id,
       isLocal: node.isLocal || id === LOCAL_NODE_ID,
       status: node.status,
+      platform: node.platform,
       name: node.name,
       displayName: node.displayName,
       hostname: node.hostname,
@@ -119,6 +129,7 @@ export function mergeRoutingNodes(
       id,
       isLocal: node.isLocal || id === LOCAL_NODE_ID,
       status: node.reachable ? 'online' : 'offline',
+      platform: node.platform,
       name: node.nodeName,
       displayName: node.nodeName,
     });

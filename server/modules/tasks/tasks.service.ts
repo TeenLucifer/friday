@@ -741,6 +741,7 @@ type TasksServiceOptions = {
   getEnsureProjectGroupChannel?: () => EnsureProjectGroupChannelFn | null | undefined;
   getSyncProjectGroupChannel?: () => SyncProjectGroupChannelFn | null | undefined;
   getOnProjectMemberNewlyBound?: () => OnProjectMemberNewlyBoundFn | null | undefined;
+  getSelfRemoteNodeId?: () => string | null | undefined;
 };
 
 /**
@@ -779,6 +780,43 @@ export function createTasksService(options: TasksServiceOptions) {
   const syncNativeTitle = options.syncNativeSessionTitle
     ?? ((input: SyncNativeSessionTitleInput) => syncNativeSessionTitle(input, options.nativeTitleSyncOptions));
 
+  /**
+   * Normalizes an incoming or stored project member `agentNodeId` into this machine's local perspective:
+   * - Empty / `'local'` -> `LOCAL_NODE_ID`;
+   * - Matches this node's `assignedNodeIdOnHub` (via `getSelfRemoteNodeId`) -> `LOCAL_NODE_ID`;
+   * - Non-`'local'` / non-`'hub'` remote ID whose `agentId` actually exists in this machine's
+   *   `workbench_agents` table (e.g. cold start before `/ws/group-sync` handshake or legacy dirty row)
+   *   -> `LOCAL_NODE_ID`.
+   */
+  function normalizeIncomingAgentNodeId(
+    rawAgentNodeId: string | null | undefined,
+    agentId: string,
+  ): string {
+    const trimmed = rawAgentNodeId?.trim() || '';
+    if (!trimmed || trimmed === LOCAL_NODE_ID) {
+      return LOCAL_NODE_ID;
+    }
+    const selfRemoteNodeId = options.getSelfRemoteNodeId?.()?.trim() || '';
+    if (selfRemoteNodeId && trimmed === selfRemoteNodeId) {
+      return LOCAL_NODE_ID;
+    }
+    if (trimmed !== 'hub' && agentId && agentsRepository.hasAgent(agentId)) {
+      return LOCAL_NODE_ID;
+    }
+    return trimmed;
+  }
+
+  function normalizeMemberRecord(member: ProjectMemberRecord): ProjectMemberRecord {
+    const normalizedAgentNodeId = normalizeIncomingAgentNodeId(member.agentNodeId, member.agentId);
+    if (normalizedAgentNodeId === member.agentNodeId) {
+      return member;
+    }
+    return {
+      ...member,
+      agentNodeId: normalizedAgentNodeId,
+    };
+  }
+
   function buildTaskIdBySessionIdMap(): Map<string, string> {
     const map = new Map<string, string>();
     const allTasks = repository.listTasks({ nodeId, includeArchived: true });
@@ -804,7 +842,8 @@ export function createTasksService(options: TasksServiceOptions) {
     });
     if (activeMembers.length === 0) return [];
     const taskIdBySessionId = precomputedTaskIdBySessionId ?? buildTaskIdBySessionIdMap();
-    return activeMembers.map((member) => {
+    return activeMembers.map((rawMember) => {
+      const member = normalizeMemberRecord(rawMember);
       const sessionId = member.agent?.sessionId?.trim() || null;
       const matchedTaskId = sessionId ? (taskIdBySessionId.get(sessionId.toLowerCase()) ?? null) : null;
       return {
@@ -1038,7 +1077,8 @@ export function createTasksService(options: TasksServiceOptions) {
     members: ProjectMemberRecord[],
     ptyBySession: Map<string, ManagedPtyStatusSnapshot>,
   ): ProjectMemberRecord[] {
-    return members.map((member) => {
+    return members.map((rawMember) => {
+      const member = normalizeMemberRecord(rawMember);
       if (!member.agent) return member;
       const pty = member.agent.sessionId
         ? ptyBySession.get(member.agent.sessionId.toLowerCase())
@@ -1319,11 +1359,12 @@ export function createTasksService(options: TasksServiceOptions) {
       for (const member of input.members) {
         const agentId = member.agentId?.trim();
         if (!agentId) continue;
+        const agentNodeId = normalizeIncomingAgentNodeId(member.agentNodeId, agentId);
         agentsRepository.bindProjectMember({
           projectNodeId: nodeId,
           projectId: id,
           agentId,
-          agentNodeId: member.agentNodeId?.trim() || nodeId,
+          agentNodeId,
           memberRole: member.memberRole?.trim() || 'member',
         });
       }
@@ -1676,7 +1717,7 @@ export function createTasksService(options: TasksServiceOptions) {
     if (!agentId) {
       throw new AppError('agentId is required', { code: 'INVALID_AGENT_ID', statusCode: 400 });
     }
-    const agentNodeId = input.agentNodeId?.trim() || nodeId;
+    const agentNodeId = normalizeIncomingAgentNodeId(input.agentNodeId, agentId);
     if (agentNodeId === nodeId && !agentsRepository.hasAgent(agentId)) {
       throw new AppError(`Agent "${agentId}" not found`, { code: 'AGENT_NOT_FOUND', statusCode: 404 });
     }
@@ -1687,7 +1728,9 @@ export function createTasksService(options: TasksServiceOptions) {
       includeUnbound: false,
     });
     const wasAlreadyActive = existingActiveMembers.some(
-      (existingMember) => existingMember.agentId === agentId && existingMember.agentNodeId === agentNodeId,
+      (existingMember) =>
+        existingMember.agentId === agentId
+        && normalizeIncomingAgentNodeId(existingMember.agentNodeId, existingMember.agentId) === agentNodeId,
     );
 
     const bound = agentsRepository.bindProjectMember({

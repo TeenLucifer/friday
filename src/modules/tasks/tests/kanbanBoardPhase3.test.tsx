@@ -62,7 +62,7 @@ type MockTasksContextValue = {
 };
 
 let mockTasksContext: MockTasksContextValue;
-const mockStartDmChannel = vi.fn(async () => ({ id: 'dm:test-channel' }));
+const mockStartDmChannel = vi.fn(async (_target?: unknown) => ({ id: 'dm:test-channel' }));
 const mockOpenGroupChat = vi.fn();
 const mockAuthenticatedFetch = vi.fn();
 const mockSetActiveNodeId = vi.fn();
@@ -549,7 +549,7 @@ test('TaskDetailDrawer uses FridaySelect everywhere, normalizes 添加成员 cop
 
   // Menu auto-opens via defaultOpen: clicking an option immediately binds the member and closes the picker.
   const autoOpenedMenu = screen.getByTestId('drawer-add-member-agent-select-menu');
-  const qaOption = within(autoOpenedMenu).getByTestId('drawer-add-member-agent-select-option-agent-qa');
+  const qaOption = within(autoOpenedMenu).getByTestId('drawer-add-member-agent-select-option-local:agent-qa');
   assert.ok(qaOption.querySelector('[data-option-icon="true"] [data-avatar-kind="pokemon"]'));
   fireEvent.click(qaOption);
 
@@ -704,7 +704,7 @@ test('TaskFormModal pre-selects Friday as PM, supports 4 initial statuses and in
 
   // PM defaults to Friday (_friday) via FridaySelect.
   const pmSelect = screen.getByTestId('task-form-pm-select');
-  assert.equal(pmSelect.getAttribute('data-value'), '_friday');
+  assert.equal(pmSelect.getAttribute('data-value'), 'local:_friday');
 
   // Fill title, switch initial status to in_review via FridaySelect, select an initial member, and submit.
   fireEvent.change(screen.getByPlaceholderText('项目名称'), { target: { value: 'FRIDAY 2.0 看板升级' } });
@@ -955,8 +955,8 @@ test('KanbanBoard member filter and TaskDetailDrawer add-member / assignee Frida
   const addOptionValues = Array.from(addMenu.querySelectorAll('[role="option"]')).map((el) =>
     el.getAttribute('data-option-value'),
   );
-  assert.deepEqual(addOptionValues, ['agent-mac-fe', 'agent-mac-qa', 'agent-win-algo']);
-  const macFeOption = within(addMenu).getByTestId('drawer-add-member-agent-select-option-agent-mac-fe');
+  assert.deepEqual(addOptionValues, ['local:agent-mac-fe', 'local:agent-mac-qa', 'node-win:agent-win-algo']);
+  const macFeOption = within(addMenu).getByTestId('drawer-add-member-agent-select-option-local:agent-mac-fe');
   assert.equal(macFeOption.querySelector('[data-option-badge]')?.textContent, '工程全栈');
   assert.equal(
     macFeOption.querySelector('[data-option-icon="true"] [data-pokemon-id]')?.getAttribute('data-pokemon-id'),
@@ -1147,5 +1147,128 @@ test('isFridayAgent and TaskFormModal identify coordinator strictly by role === 
   );
 
   const pmSelect = screen.getByTestId('task-form-pm-select');
-  assert.equal(pmSelect.getAttribute('data-value'), 'chief-01');
+  assert.equal(pmSelect.getAttribute('data-value'), 'local:chief-01');
+});
+
+test('TaskDetailDrawer isolates cross-node members sharing the same agentId by composite key and forwards toAgentId on DM', async () => {
+  const sameIdMac: TaskAgentRecord = {
+    id: 'shared-eng',
+    nodeId: 'local',
+    nodeName: 'MacBook',
+    name: 'Mac 同名工程',
+    role: '工程全栈',
+    provider: 'agy',
+    sessionId: 'sess-mac-shared',
+    avatarPokemonId: 7,
+    workspaceDir: '/Users/wangjintao/workbench/agents/shared-eng',
+    launchCwd: '/Users/wangjintao/workbench/friday',
+    status: 'active',
+    createdAt: '2026-12-01T00:00:00.000Z',
+    updatedAt: '2026-12-07T00:00:00.000Z',
+  };
+  const sameIdWin: TaskAgentRecord = {
+    id: 'shared-eng',
+    nodeId: 'node-win',
+    nodeName: 'Win工作机',
+    name: 'Win 同名工程',
+    role: '项目验收',
+    provider: 'agy',
+    sessionId: null,
+    avatarPokemonId: 25,
+    workspaceDir: 'D:/workbench/agents/shared-eng',
+    launchCwd: 'D:/workbench/friday',
+    status: 'active',
+    createdAt: '2026-12-01T00:00:00.000Z',
+    updatedAt: '2026-12-07T00:00:00.000Z',
+  };
+
+  const initialMembers: TaskProjectMemberRecord[] = [
+    {
+      projectNodeId: 'local',
+      projectId: 'proj-cross',
+      agentId: 'shared-eng',
+      agentNodeId: 'local',
+      memberRole: 'pm',
+      joinedAt: '2026-12-07T00:00:00.000Z',
+      unboundAt: null,
+      agent: sameIdMac,
+    },
+  ];
+  const projectTask = makeBoardTask({
+    id: 'proj-cross',
+    title: '跨机同名验证',
+    status: 'in_progress',
+    members: initialMembers,
+  });
+
+  mockAuthenticatedFetch.mockImplementation(async (url: string, init?: RequestInit) => {
+    const method = (init?.method ?? 'GET').toUpperCase();
+    if (url.includes('/api/tasks/proj-cross/members') && method === 'GET') {
+      return jsonResponse({ members: initialMembers });
+    }
+    if (url.includes('/api/tasks/proj-cross/members') && method === 'POST') {
+      const body = JSON.parse(String(init?.body)) as { agentId: string; agentNodeId?: string; memberRole?: string };
+      return jsonResponse({
+        member: {
+          projectNodeId: 'local',
+          projectId: 'proj-cross',
+          agentId: body.agentId,
+          agentNodeId: body.agentNodeId ?? 'local',
+          memberRole: body.memberRole ?? 'member',
+          joinedAt: '2026-12-07T00:00:00.000Z',
+          unboundAt: null,
+          agent: body.agentNodeId === 'node-win' ? sameIdWin : sameIdMac,
+        },
+      });
+    }
+    if (url.includes('/api/agents')) {
+      return jsonResponse({ agents: [sameIdMac, sameIdWin] });
+    }
+    return jsonResponse({});
+  });
+
+  const { default: TaskDetailDrawerComponent } = await import('@/modules/tasks/TaskDetailDrawer');
+
+  render(
+    <TaskDetailDrawerComponent
+      task={projectTask as unknown as ExtendedWorkbenchTask}
+      subtasks={[]}
+      availableAgents={[sameIdMac, sameIdWin]}
+      availableRepos={[]}
+      workbenchRoot="/Users/wangjintao/workbench"
+      activeNodeId="local"
+      activeRepoDrawer={null}
+      repoGitSummaries={{}}
+      busySessionIds={new Set()}
+      workspaceActions={mockTasksContext.workspaceActions}
+      onClose={() => undefined}
+      onSelectTask={() => undefined}
+      onToggleRepoByName={() => undefined}
+      onToggleRepoDrawer={() => undefined}
+      onUpdateTask={async () => undefined}
+      onUpdateTaskStatus={async () => undefined}
+      onCreateSubtask={async () => undefined}
+      onRefreshTasks={async () => undefined}
+    />,
+  );
+
+  // Even though `local:shared-eng` is already bound, `node-win:shared-eng` MUST still appear in unbound add-member list.
+  fireEvent.click(screen.getByTestId('drawer-add-member-toggle'));
+  const menu = await screen.findByTestId('drawer-add-member-agent-select-menu');
+  const winOption = within(menu).getByTestId('drawer-add-member-agent-select-option-node-win:shared-eng');
+  fireEvent.click(winOption);
+
+  // After binding `node-win:shared-eng`, both rows coexist without clobbering each other.
+  await screen.findByRole('button', { name: '单聊「Win 同名工程」' });
+  fireEvent.click(screen.getByRole('button', { name: '单聊「Win 同名工程」' }));
+
+  await waitFor(() => {
+    assert.equal(mockStartDmChannel.mock.calls.length, 1);
+  });
+  assert.deepEqual(mockStartDmChannel.mock.calls[0]?.[0], {
+    toTaskId: 'proj-cross',
+    toNodeId: 'node-win',
+    toAgentId: 'shared-eng',
+    toSessionId: undefined,
+  });
 });

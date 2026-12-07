@@ -648,6 +648,29 @@ export function extractInlineMentions(text: string | null | undefined): string[]
   return results;
 }
 
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * Checks whether `rawContent` explicitly `@mentions` `candidateName` outside Markdown code blocks
+ * and inline backticks, with both ASCII & CJK word-boundary guards so prefixes like `@工程`
+ * never falsely match `@工程 1 号`, `@工程1号`, or `@工程组`.
+ */
+export function contentMentionsFullName(
+  rawContent: string | null | undefined,
+  candidateName?: string | null,
+): boolean {
+  const cleanName = candidateName?.trim();
+  if (!cleanName || !rawContent) return false;
+  const sanitized = stripMarkdownCodeForMentions(rawContent);
+  if (!sanitized || !sanitized.includes('@')) return false;
+  const escaped = escapeRegExp(cleanName);
+  const trailingGuard = '(?![A-Za-z0-9_\\-\\u4e00-\\u9fff])(?!\\s+\\d+\\s*号)';
+  const pattern = new RegExp(`(?:^|(?<![A-Za-z0-9._-]))@${escaped}${trailingGuard}`, 'i');
+  return pattern.test(sanitized);
+}
+
 function normalizeMentionToken(raw: string): string {
   return raw.trim().replace(/^@+/, '').toLowerCase();
 }
@@ -717,11 +740,22 @@ function isOwnerMentionToken(raw: string): boolean {
   if (normalized.startsWith('星期五-')) {
     return normalized.length > normalized.indexOf('-') + 1;
   }
+  if (normalized.startsWith('agent:')) {
+    const parsed = parseParticipantKey(normalized);
+    return Boolean(
+      parsed
+      && parsed.agentId
+      && (parsed.nodeId === LOCAL_NODE_ID || parsed.nodeId === 'hub')
+      && (parsed.agentId === OWNER_TASK_ID || parsed.taskId === OWNER_TASK_ID),
+    );
+  }
   if (normalized.startsWith('session:') || normalized.startsWith('task:')) {
     const parsed = parseParticipantKey(normalized);
-    if (parsed && parsed.taskId === OWNER_TASK_ID && (parsed.nodeId === LOCAL_NODE_ID || parsed.nodeId === 'hub')) {
-      return true;
-    }
+    return Boolean(
+      parsed
+      && parsed.taskId === OWNER_TASK_ID
+      && (parsed.nodeId === LOCAL_NODE_ID || parsed.nodeId === 'hub'),
+    );
   }
   if (normalized.includes(':')) {
     const parsed = parseGroupMemberIdTarget(normalized);
@@ -1821,10 +1855,24 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
       },
     ];
 
+    const selfRemoteNodeId = assignedNodeIdOnHub?.trim() || '';
+    const normalizeProjectMemberNodeId = (rawNodeId: string, agentId: string): string => {
+      const trimmed = rawNodeId.trim();
+      if (!trimmed || trimmed === LOCAL_NODE_ID) return LOCAL_NODE_ID;
+      if (selfRemoteNodeId && trimmed === selfRemoteNodeId) return LOCAL_NODE_ID;
+      if (trimmed !== 'hub' && avatarLookup.byNodeAgentId.has(`${LOCAL_NODE_ID}:${agentId}`)) {
+        return LOCAL_NODE_ID;
+      }
+      return trimmed;
+    };
+
     for (const member of input.members) {
       const agentId = member.agentId?.trim();
       if (!agentId) continue;
-      const memberNodeId = member.agentNodeId?.trim() || projectNodeId;
+      const memberNodeId = normalizeProjectMemberNodeId(
+        member.agentNodeId?.trim() || projectNodeId,
+        agentId,
+      );
       const agentMeta = resolveAgentMeta(
         { nodeId: memberNodeId, agentId, sessionId: member.sessionId, taskId: member.taskId },
         avatarLookup,
@@ -1832,8 +1880,6 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
       const isLocalOrHubMember = memberNodeId === LOCAL_NODE_ID || memberNodeId === 'hub';
       const isFridayAgent = isLocalOrHubMember && (
         member.taskId?.trim() === OWNER_TASK_ID
-        || member.avatarPokemonId === 493
-        || agentMeta?.avatarPokemonId === 493
         || isCoordinatorAgentId(agentId, { role: member.role ?? agentMeta?.role, nodeId: memberNodeId })
       );
       const resolvedTaskId = member.taskId?.trim() || (isFridayAgent ? OWNER_TASK_ID : projectId);
@@ -2305,31 +2351,14 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
     }
     const rewrittenParticipants = rawChannel.participants.map((p) => {
       if (p.kind === 'user') return p;
-      if (p.nodeId === LOCAL_NODE_ID && p.taskId) {
-        // Remote node's own `local` participant becomes `sourceNodeId` in Hub's canonical namespace.
-        return {
-          ...p,
-          nodeId: sourceNodeId,
-          nodeName: p.nodeName || sourceNodeName,
-          key: p.kind === 'session' && p.sessionId
-            ? buildSessionParticipantKey(sourceNodeId, p.taskId, p.sessionId)
-            : buildTaskParticipantKey(sourceNodeId, p.taskId),
-        };
+      if (p.nodeId === LOCAL_NODE_ID && (p.taskId || p.agentId)) {
+        // Remote node's own `local` participant becomes `sourceNodeId` in Hub's canonical namespace,
+        // preserving `session:` / `agent:` / `task:` participant keys uniformly.
+        return rewriteParticipantForNode(p, sourceNodeId, p.nodeName || sourceNodeName);
       }
-      if (p.nodeId === 'hub' && p.taskId) {
+      if (p.nodeId === 'hub' && (p.taskId || p.agentId)) {
         // Remote node addressing `hub` refers to Hub's own `local`.
-        const kind: GroupChannelParticipantKind = p.kind === 'session' && p.sessionId
-          ? 'session'
-          : (p.taskId === OWNER_TASK_ID ? 'owner' : 'task');
-        return {
-          ...p,
-          kind,
-          nodeId: LOCAL_NODE_ID,
-          nodeName: getNodeName(),
-          key: kind === 'session' && p.sessionId
-            ? buildSessionParticipantKey(LOCAL_NODE_ID, p.taskId, p.sessionId)
-            : buildTaskParticipantKey(LOCAL_NODE_ID, p.taskId),
-        };
+        return rewriteParticipantForNode(p, LOCAL_NODE_ID, getNodeName());
       }
       return p;
     });
@@ -2781,13 +2810,22 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
         for (const key of parsedPair ?? []) {
           const p = parseParticipantKey(key, { resolveAgentRole: resolveRoleForKey });
           if (!p) continue;
+          const meta = p.agentId
+            ? resolveAgentMeta({ nodeId: p.nodeId, agentId: p.agentId }, avatarLookup)
+            : undefined;
           fallbackParticipants.push({
             key,
             kind: p.kind,
             nodeId: p.nodeId,
             ...(p.taskId ? { taskId: p.taskId } : {}),
+            ...(p.agentId ? { agentId: p.agentId } : {}),
             ...(p.sessionId ? { sessionId: p.sessionId } : {}),
-            label: p.kind === 'user' ? resolveUserDisplayName() : p.kind === 'owner' ? OWNER_DISPLAY_NAME : (p.taskId || key),
+            label:
+              p.kind === 'user'
+                ? resolveUserDisplayName()
+                : p.kind === 'owner'
+                  ? OWNER_DISPLAY_NAME
+                  : (meta?.name || p.taskId || p.agentId || key),
           });
         }
         const upserted = repository.upsertChannel({
@@ -2874,7 +2912,7 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
     const localNodeName = input.nodeName?.trim() || getNodeName();
 
     const hasExplicitTarget = Boolean(
-      input.toTaskId?.trim() || input.toMemberId?.trim(),
+      input.toTaskId?.trim() || input.toAgentId?.trim() || input.toMemberId?.trim(),
     );
     const requestedChannelId = input.channelId?.trim() || '';
     const hasExplicitDmChannelId = Boolean(
@@ -2925,6 +2963,7 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
         toNodeId: input.toNodeId,
         toSessionId: input.toSessionId,
         toMemberId: input.toMemberId,
+        toAgentId: input.toAgentId,
       });
 
       // Resolve sender participant key for symmetric DM creation.

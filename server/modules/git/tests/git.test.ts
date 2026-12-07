@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import { parseGitLogWithStats, parseGitStatusOutput } from '../git-parsing.service.js';
+import { validateGitFilePath } from '../git.routes.js';
 
 // Builds `git status --porcelain=v1 -z` output: NUL-separated entries with a
 // trailing NUL, exactly as git emits it.
@@ -103,4 +104,20 @@ test('parseGitLogWithStats parses commits with parents, refs, and shortstat line
 
 test('parseGitLogWithStats handles empty output', () => {
   assert.deepEqual(parseGitLogWithStats(''), []);
+});
+
+test('validateGitFilePath handles Windows case-insensitive drive letters, drive roots, and rejects traversal', () => {
+  assert.equal(validateGitFilePath('d:\\repo\\src\\index.ts', 'D:\\repo', 'win32'), 'd:\\repo\\src\\index.ts');
+  assert.equal(validateGitFilePath('src/index.ts', 'D:\\repo', 'win32'), 'src/index.ts');
+  assert.equal(validateGitFilePath('d:\\repo\\src\\index.ts', 'D:\\', 'win32'), 'd:\\repo\\src\\index.ts');
+  assert.equal(validateGitFilePath('d:\\repo', 'D:\\repo', 'win32'), 'd:\\repo');
+  assert.equal(validateGitFilePath('..notes.txt', 'D:\\repo', 'win32'), '..notes.txt');
+
+  for (const bad of ['..\\outside.txt', 'D:\\repo2\\file.ts', 'E:\\repo\\file.ts']) {
+    assert.throws(() => validateGitFilePath(bad, 'D:\\repo', 'win32'), /path traversal detected/i);
+  }
+  assert.throws(() => validateGitFilePath('bad\0path', 'D:\\repo', 'win32'), /Invalid file path/);
+
+  assert.equal(validateGitFilePath('src/a.ts', '/Users/dev/repo', 'darwin'), 'src/a.ts');
+  assert.throws(() => validateGitFilePath('../escape.ts', '/Users/dev/repo', 'darwin'), /path traversal detected/i);
 });

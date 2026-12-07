@@ -309,4 +309,17 @@ test('Opening a panel from Home shortcut buttons auto-expands the matching left 
   expect(drawer.getAttribute('data-collapsed')).toBe('false');
   expect(inner.getAttribute('data-mode')).toBe('chat');
   expect(screen.getByTestId('rail-active-bar-chat')).toBeTruthy();
+
+  // Focusing a terminal tab keeps the left sidebar on its current mode ('chat') instead of jumping to 'tasks'.
+  act(() => {
+    window.dispatchEvent(new CustomEvent('workbench:active-dock-panel', { detail: { component: 'terminal' } }));
+  });
+  expect(inner.getAttribute('data-mode')).toBe('chat');
+  expect(screen.getByTestId('rail-active-bar-chat')).toBeTruthy();
+
+  // Focusing 'kanban' still syncs the left sidebar to 'tasks'.
+  act(() => {
+    window.dispatchEvent(new CustomEvent('workbench:active-dock-panel', { detail: { component: 'kanban' } }));
+  });
+  expect(inner.getAttribute('data-mode')).toBe('tasks');
 });

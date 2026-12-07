@@ -103,6 +103,7 @@ const imBridgeModule = createImBridgeModule({
 });
 tasksModule.setEnsureProjectGroupChannel((input) => groupChatModule.service.ensureProjectGroupChannel(input));
 tasksModule.setSyncProjectGroupChannel((input) => groupChatModule.service.syncProjectGroupChannel(input));
+tasksModule.setSelfRemoteNodeIdResolver(() => groupChatModule.service.getAssignedNodeIdOnHub());
 tasksModule.setOnProjectMemberNewlyBound((payload) =>
     groupChatModule.coordinator.wakeAgentForProjectOnboarding(payload).then(() => undefined),
 );

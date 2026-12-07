@@ -7,7 +7,11 @@ import { Readable } from 'node:stream';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
-import { createFileTreeService } from '@/modules/file-tree/file-tree.service.js';
+import {
+  createFileTreeService,
+  isPathInsideRoot,
+  resolvePathInsideProject,
+} from '@/modules/file-tree/file-tree.service.js';
 import type {
   FileTreeDirectoryEntry,
   FileTreeFileSystem,
@@ -750,4 +754,40 @@ test('browseWorkspace allows read-only browsing of arbitrary absolute and ~/ dir
     await fsPromises.rm(workspaceRoot, { recursive: true, force: true });
     await fsPromises.rm(outsideDirectory, { recursive: true, force: true });
   }
+});
+
+test('resolvePathInsideProject handles Windows case-insensitive drive letters, drive roots, and rejects traversal/sibling prefixes', () => {
+  // Windows case-insensitive drive & path comparison succeeds.
+  assert.equal(
+    resolvePathInsideProject('D:\\workbench\\friday', 'd:\\workbench\\friday\\src\\app.ts', 'win32'),
+    'd:\\workbench\\friday\\src\\app.ts',
+  );
+  // Windows drive root (`D:\`) containment works without double-backslash false 403.
+  assert.equal(
+    resolvePathInsideProject('D:\\', 'd:\\repo\\README.md', 'win32'),
+    'd:\\repo\\README.md',
+  );
+  // Files inside root starting with `..` are allowed.
+  assert.equal(
+    resolvePathInsideProject('D:\\workbench\\friday', '..notes.md', 'win32'),
+    'D:\\workbench\\friday\\..notes.md',
+  );
+
+  // Sibling prefix, cross-drive, parent traversal, and equal root are all rejected with 403.
+  for (const badTarget of [
+    'D:\\workbench\\friday2\\secret.ts',
+    'E:\\workbench\\friday\\secret.ts',
+    '..\\outside.txt',
+    'D:\\workbench\\friday',
+  ]) {
+    assert.throws(
+      () => resolvePathInsideProject('D:\\workbench\\friday', badTarget, 'win32'),
+      (error: unknown) => error instanceof AppError && error.statusCode === 403 && error.code === 'PATH_OUTSIDE_PROJECT',
+    );
+  }
+
+  // POSIX check preserves case sensitivity and blocks sibling prefixes.
+  assert.equal(isPathInsideRoot('/Users/dev/friday', '/Users/dev/friday/src/a.ts', { platform: 'darwin' }), true);
+  assert.equal(isPathInsideRoot('/Users/dev/friday', '/Users/dev/friday-2/src/a.ts', { platform: 'darwin' }), false);
+  assert.equal(isPathInsideRoot('/Users/dev/friday', '/Users/dev/friday', { allowEqual: true, platform: 'darwin' }), true);
 });

@@ -414,7 +414,13 @@ export const api = {
 
   groupChat: {
     listChannels: () => get('/api/group/channels'),
-    ensureDmChannel: (body: { toTaskId?: string; toNodeId?: string; toSessionId?: string; toMemberId?: string }) =>
+    ensureDmChannel: (body: {
+      toTaskId?: string;
+      toNodeId?: string;
+      toSessionId?: string;
+      toMemberId?: string;
+      toAgentId?: string;
+    }) =>
       post('/api/group/channels/dm', body),
     listMembers: (params?: { scope?: 'all' | 'local'; includeDone?: boolean }) =>
       get(`/api/group/members${query(params ?? {})}`),
@@ -426,6 +432,7 @@ export const api = {
       toNodeId?: string;
       toSessionId?: string;
       toMemberId?: string;
+      toAgentId?: string;
       content: string;
       artifacts?: string[];
       senderType?: 'user' | 'owner' | 'member' | 'system';

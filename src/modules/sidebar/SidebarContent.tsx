@@ -9,6 +9,7 @@ import {
 } from '@/modules/group-chat';
 import { useNodes } from '@/modules/nodes';
 import { useTasks } from '@/modules/tasks';
+import { formatPlatformBadge } from '@/shared/nodeRouting';
 import {
   PixelChatIcon,
   PixelPlusIcon,
@@ -23,6 +24,9 @@ import SidebarRepoFilesPanel from '@/modules/sidebar/SidebarRepoFilesPanel';
 import SidebarTaskList from '@/modules/sidebar/SidebarTaskList';
 
 function formatDrawerNodePixelBadge(node: WorkbenchNodeInfo): string {
+  if (node.platform) {
+    return formatPlatformBadge(node.platform, !node.isLocal);
+  }
   const compact = formatUltraCompactNodeLabel(node);
   if (/^mac/i.test(compact)) return 'MAC';
   if (/^win/i.test(compact)) return 'WIN';

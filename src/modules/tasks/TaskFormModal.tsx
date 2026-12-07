@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { Check } from 'lucide-react';
 
 import { PokemonAvatar } from '@/modules/group-chat';
+import { useNodes } from '@/modules/nodes';
 import {
   BOARD_COLUMNS,
   bindTaskMember,
@@ -12,7 +13,7 @@ import {
   type BoardTaskStatus,
   type TaskAgentRecord,
 } from '@/modules/tasks/utils/taskBoardApi';
-import { isRemoteNodeId, normalizeNodeId } from '@/shared/nodeRouting';
+import { formatPlatformBadge, isRemoteNodeId, normalizeNodeId } from '@/shared/nodeRouting';
 import { FridaySelect, PixelCloseIcon, type FridaySelectOption } from '@/shared/ui';
 import type {
   WorkbenchRepoInfo,
@@ -47,11 +48,30 @@ const CANONICAL_ROLE_RANK = new Map<string, number>([
   ['项目验收', 3],
 ]);
 
-function formatAgentNodeGroup(nodeId?: string | null, nodeName?: string | null): string {
+function makeMemberCompositeKey(nodeId?: string | null, agentId?: string | null): string {
+  return `${normalizeNodeId(nodeId)}:${agentId ?? ''}`;
+}
+
+function parseMemberCompositeKey(rawKey: string): { nodeId?: string; agentId: string } {
+  const separatorIndex = rawKey.indexOf(':');
+  if (separatorIndex <= 0) {
+    return { agentId: rawKey };
+  }
+  return {
+    nodeId: rawKey.slice(0, separatorIndex),
+    agentId: rawKey.slice(separatorIndex + 1),
+  };
+}
+
+function formatAgentNodeGroup(
+  nodeId?: string | null,
+  nodeName?: string | null,
+  platform?: string | null,
+): string {
   const normalized = normalizeNodeId(nodeId);
   const remote = isRemoteNodeId(normalized);
   const displayName = nodeName?.trim() || (remote ? normalized : '本机');
-  return `${remote ? 'WIN' : 'MAC'} · ${displayName}`;
+  return `${formatPlatformBadge(platform, remote)} · ${displayName}`;
 }
 
 function compareGroupedAgents(
@@ -115,10 +135,19 @@ export default function TaskFormModal({
   const [reposManuallyEdited, setReposManuallyEdited] = useState(false);
   const [goal, setGoal] = useState('');
 
-  // Project creation member selection (PM defaults to Friday; optional extra members).
+  const { nodes } = useNodes();
+  const platformByNodeId = useMemo(() => {
+    const map = new Map<string, string | undefined>();
+    for (const node of nodes) {
+      map.set(normalizeNodeId(node.id), node.platform);
+    }
+    return map;
+  }, [nodes]);
+
+  // Project creation member selection (PM defaults to Friday; optional extra members, keyed by `nodeId:agentId`).
   const [fetchedAgents, setFetchedAgents] = useState<TaskAgentRecord[]>([]);
   const [pmOverride, setPmOverride] = useState<string | null>(null);
-  const [memberAgentIds, setMemberAgentIds] = useState<string[]>([]);
+  const [memberAgentKeys, setMemberAgentKeys] = useState<string[]>([]);
 
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
@@ -147,15 +176,23 @@ export default function TaskFormModal({
     [agents],
   );
 
-  const defaultFridayPmId = useMemo(
-    () => activeAgents.find((agent) => isFridayAgent(agent))?.id ?? '',
-    [activeAgents],
-  );
-  const pmAgentId = pmOverride ?? defaultFridayPmId;
+  const activeAgentByCompositeKey = useMemo(() => {
+    const map = new Map<string, TaskAgentRecord>();
+    for (const agent of activeAgents) {
+      map.set(makeMemberCompositeKey(agent.nodeId, agent.id), agent);
+    }
+    return map;
+  }, [activeAgents]);
+
+  const defaultFridayPmKey = useMemo(() => {
+    const found = activeAgents.find((agent) => isFridayAgent(agent));
+    return found ? makeMemberCompositeKey(found.nodeId, found.id) : '';
+  }, [activeAgents]);
+  const pmAgentKey = pmOverride ?? defaultFridayPmKey;
 
   const memberCandidates = useMemo(
-    () => activeAgents.filter((agent) => agent.id !== pmAgentId),
-    [activeAgents, pmAgentId],
+    () => activeAgents.filter((agent) => makeMemberCompositeKey(agent.nodeId, agent.id) !== pmAgentKey),
+    [activeAgents, pmAgentKey],
   );
 
   const statusSelectOptions = useMemo<readonly FridaySelectOption[]>(() => {
@@ -185,7 +222,7 @@ export default function TaskFormModal({
     return [
       { value: '', label: '暂不指定 PM' },
       ...sorted.map((agent) => ({
-        value: agent.id,
+        value: makeMemberCompositeKey(agent.nodeId, agent.id),
         label: agent.name,
         icon: (
           <PokemonAvatar
@@ -198,11 +235,15 @@ export default function TaskFormModal({
             boxClassName="h-4 w-4"
           />
         ),
-        group: formatAgentNodeGroup(agent.nodeId, agent.nodeName),
+        group: formatAgentNodeGroup(
+          agent.nodeId,
+          agent.nodeName,
+          platformByNodeId.get(normalizeNodeId(agent.nodeId)),
+        ),
         badge: agent.role?.trim() || (isFridayAgent(agent) ? '总控' : undefined),
       })),
     ];
-  }, [activeAgents]);
+  }, [activeAgents, platformByNodeId]);
 
   const selectedParent = parentId
     ? selectableParents.find((candidate) => candidate.id === parentId) ?? null
@@ -223,13 +264,13 @@ export default function TaskFormModal({
     setRepos((previous) => (previous.includes(name) ? previous.filter((item) => item !== name) : [...previous, name]));
   };
 
-  const toggleMember = (agentId: string) => {
-    setMemberAgentIds((prev) => (prev.includes(agentId) ? prev.filter((id) => id !== agentId) : [...prev, agentId]));
+  const toggleMember = (memberKey: string) => {
+    setMemberAgentKeys((prev) => (prev.includes(memberKey) ? prev.filter((key) => key !== memberKey) : [...prev, memberKey]));
   };
 
-  const handlePmChange = (nextPmId: string) => {
-    setPmOverride(nextPmId);
-    setMemberAgentIds((prev) => prev.filter((id) => id !== nextPmId));
+  const handlePmChange = (nextPmKey: string) => {
+    setPmOverride(nextPmKey);
+    setMemberAgentKeys((prev) => prev.filter((key) => key !== nextPmKey));
   };
 
   const handleSubmit = async (event: React.FormEvent) => {
@@ -252,14 +293,24 @@ export default function TaskFormModal({
       // Automatically bind selected PM and initial members when creating a top-level project.
       if (isCreatingProject && created && typeof created === 'object' && 'id' in created && created.id) {
         const bindings: Array<{ agentId: string; agentNodeId?: string; memberRole: 'pm' | 'member' }> = [];
-        if (pmAgentId) {
-          const pmAgent = activeAgents.find((agent) => agent.id === pmAgentId);
-          bindings.push({ agentId: pmAgentId, agentNodeId: pmAgent?.nodeId, memberRole: 'pm' });
+        if (pmAgentKey) {
+          const pmAgent = activeAgentByCompositeKey.get(pmAgentKey);
+          const parsedPm = parseMemberCompositeKey(pmAgentKey);
+          bindings.push({
+            agentId: pmAgent?.id ?? parsedPm.agentId,
+            agentNodeId: pmAgent?.nodeId ?? parsedPm.nodeId,
+            memberRole: 'pm',
+          });
         }
-        for (const agentId of memberAgentIds) {
-          if (!agentId || agentId === pmAgentId) continue;
-          const memberAgent = activeAgents.find((agent) => agent.id === agentId);
-          bindings.push({ agentId, agentNodeId: memberAgent?.nodeId, memberRole: 'member' });
+        for (const memberKey of memberAgentKeys) {
+          if (!memberKey || memberKey === pmAgentKey) continue;
+          const memberAgent = activeAgentByCompositeKey.get(memberKey);
+          const parsedMember = parseMemberCompositeKey(memberKey);
+          bindings.push({
+            agentId: memberAgent?.id ?? parsedMember.agentId,
+            agentNodeId: memberAgent?.nodeId ?? parsedMember.nodeId,
+            memberRole: 'member',
+          });
         }
         if (bindings.length > 0) {
           await Promise.allSettled(
@@ -379,7 +430,7 @@ export default function TaskFormModal({
                   ariaLabel="项目经理"
                   data-testid="task-form-pm-select"
                   size="md"
-                  value={pmAgentId}
+                  value={pmAgentKey}
                   options={pmSelectOptions}
                   onChange={handlePmChange}
                   className="w-full bg-card"
@@ -391,14 +442,15 @@ export default function TaskFormModal({
                   <span className="font-medium text-muted-foreground">初始项目成员（可选）</span>
                   <div className="flex max-h-28 flex-wrap gap-1.5 overflow-y-auto">
                     {memberCandidates.map((agent) => {
-                      const selected = memberAgentIds.includes(agent.id);
+                      const memberKey = makeMemberCompositeKey(agent.nodeId, agent.id);
+                      const selected = memberAgentKeys.includes(memberKey);
                       return (
                         <button
-                          key={agent.id}
+                          key={memberKey}
                           type="button"
                           data-testid={`task-form-member-chip-${agent.id}`}
                           aria-pressed={selected}
-                          onClick={() => toggleMember(agent.id)}
+                          onClick={() => toggleMember(memberKey)}
                           className={`inline-flex items-center gap-1.5 rounded-md border px-2 py-1 text-xs transition-colors ${
                             selected
                               ? 'border-primary bg-primary/15 font-medium text-primary'

@@ -14,6 +14,34 @@ type GitRouterDependencies = {
   resolveProjectPathById(projectId: string): string | null;
 };
 
+export function validateGitFilePath(
+  file: string,
+  projectPath?: string,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  if (!file || file.includes('\0')) {
+    throw new Error('Invalid file path');
+  }
+  if (projectPath) {
+    const isWin32 = platform === 'win32';
+    const pathImpl = isWin32 ? path.win32 : path.posix;
+    const resolvedRoot = pathImpl.resolve(projectPath);
+    const resolved = pathImpl.isAbsolute(file)
+      ? pathImpl.resolve(file)
+      : pathImpl.resolve(resolvedRoot, file);
+    const comparableRoot = isWin32 ? resolvedRoot.toLowerCase() : resolvedRoot;
+    const comparableTarget = isWin32 ? resolved.toLowerCase() : resolved;
+    const relative = pathImpl.relative(comparableRoot, comparableTarget);
+    if (
+      relative !== ''
+      && (relative === '..' || relative.startsWith(`..${pathImpl.sep}`) || pathImpl.isAbsolute(relative))
+    ) {
+      throw new Error('Invalid file path: path traversal detected');
+    }
+  }
+  return file;
+}
+
 /** Creates Git routes around explicit repository, filesystem, and subprocess adapters. */
 export function createGitRouter(dependencies: GitRouterDependencies): express.Router {
   const fs = dependencies.fileSystem;
@@ -66,17 +94,7 @@ export function createGitRouter(dependencies: GitRouterDependencies): express.Ro
   }
 
   function validateFilePath(file, projectPath) {
-    if (!file || file.includes('\0')) {
-      throw new Error('Invalid file path');
-    }
-    if (projectPath) {
-      const resolved = path.resolve(projectPath, file);
-      const normalizedRoot = path.resolve(projectPath) + path.sep;
-      if (!resolved.startsWith(normalizedRoot) && resolved !== path.resolve(projectPath)) {
-        throw new Error('Invalid file path: path traversal detected');
-      }
-    }
-    return file;
+    return validateGitFilePath(file, projectPath);
   }
 
   function validateRemoteName(remote) {
