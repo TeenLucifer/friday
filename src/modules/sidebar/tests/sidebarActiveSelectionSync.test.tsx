@@ -193,7 +193,7 @@ test('SidebarTaskList highlights Friday session pills and Inbox rows strictly wh
   });
   assert.equal(highPill.getAttribute('aria-pressed'), 'true');
 
-  for (const nonTerminalComponent of ['quota-board', 'groupChat', 'team-board', 'file', 'home']) {
+  for (const nonTerminalComponent of ['quota-board', 'pokedex-board', 'groupChat', 'team-board', 'file', 'home']) {
     emitActiveDockPanel({ component: nonTerminalComponent, panelId: nonTerminalComponent, sessionId: null, nodeId: null });
     assert.equal(highPill.getAttribute('aria-pressed'), 'false');
     assert.equal(fridayRow.getAttribute('data-selected'), 'false');

@@ -8,7 +8,7 @@ import type {
   IWatermarkPanelProps,
 } from 'dockview-react';
 
-import { TeamBoard } from '@/modules/agents';
+import { PokedexPanel, TeamBoard } from '@/modules/agents';
 import { CodeEditor } from '@/modules/code-editor';
 import { GroupChatPanel, useGroupChatOptional } from '@/modules/group-chat';
 import { useNodes } from '@/modules/nodes';
@@ -25,6 +25,7 @@ import {
   PixelChatIcon,
   PixelKanbanIcon,
   PixelPokeBallBrandMark,
+  PixelPokedexIcon,
   PixelQuotaIcon,
   PixelUsersIcon,
 } from '@/shared/ui';
@@ -57,12 +58,14 @@ export type FileDockParams = {
 export const GROUP_CHAT_PANEL_ID = 'group-chat';
 export const TEAM_BOARD_PANEL_ID = 'team-board';
 export const QUOTA_BOARD_PANEL_ID = 'quota-board';
+export const POKEDEX_BOARD_PANEL_ID = 'pokedex-board';
 
 export type DockActions = {
   isMobile?: boolean;
   openKanban: () => void;
   openTeamBoard?: () => void;
   openQuotaBoard?: () => void;
+  openPokedexBoard?: () => void;
   openGroupChat: () => void;
   openNewTerminal: (options?: {
     groupId?: string;
@@ -80,6 +83,7 @@ const DockActionsContext = createContext<DockActions>({
   openKanban: () => undefined,
   openTeamBoard: () => undefined,
   openQuotaBoard: () => undefined,
+  openPokedexBoard: () => undefined,
   openGroupChat: () => undefined,
   openNewTerminal: () => undefined,
 });
@@ -249,6 +253,34 @@ export function QuotaBoardDockPanel({ api }: IDockviewPanelProps) {
     >
       <WorkspaceErrorBoundary showDetails>
         <QuotaBoardPanel />
+      </WorkspaceErrorBoundary>
+    </div>
+  );
+}
+
+/** Custom Dockview tab header for the Pokédex panel showing the pixel Pokédex icon. */
+export function PokedexBoardDockTab({ api }: IDockviewPanelHeaderProps) {
+  return (
+    <IconDockTab
+      api={api}
+      fallbackTitle="精灵图鉴"
+      closeAriaLabel="关闭精灵图鉴"
+      icon={<PixelPokedexIcon className="h-3.5 w-3.5 shrink-0 opacity-85" />}
+    />
+  );
+}
+
+/** Dockview content renderer for the wide-screen National Pokédex panel. */
+export function PokedexBoardDockPanel({ api }: IDockviewPanelProps) {
+  return (
+    <div
+      className="h-full w-full overflow-hidden bg-background"
+      onMouseDownCapture={() => {
+        if (!api.isGroupActive) api.setActive();
+      }}
+    >
+      <WorkspaceErrorBoundary showDetails>
+        <PokedexPanel />
       </WorkspaceErrorBoundary>
     </div>
   );
@@ -518,7 +550,14 @@ export function DockHeaderActions({ containerApi, group, activePanel }: IDockvie
     activePanel?.id === TEAM_BOARD_PANEL_ID || activeComponent === 'team-board';
   const isQuotaBoardActive =
     activePanel?.id === QUOTA_BOARD_PANEL_ID || activeComponent === 'quota-board';
-  const canSplit = !isGroupChatActive && !isKanbanActive && !isTeamBoardActive && !isQuotaBoardActive;
+  const isPokedexBoardActive =
+    activePanel?.id === POKEDEX_BOARD_PANEL_ID || activeComponent === 'pokedex-board';
+  const canSplit =
+    !isGroupChatActive
+    && !isKanbanActive
+    && !isTeamBoardActive
+    && !isQuotaBoardActive
+    && !isPokedexBoardActive;
   const canToggleMaximize = groupCount > 1 || maximized;
 
   useEffect(() => {

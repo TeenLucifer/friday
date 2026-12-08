@@ -514,6 +514,7 @@ test('QuotaBoardPanel renders unconfigured, auth_expired, error states and suppo
 test('SidebarActivityRail opens QuotaBoard via onOpenQuotaBoard, highlights when activeDockPanel=quota-board, and shows low-quota dot only when <= 20', () => {
   const onSelectMode = vi.fn();
   const onOpenQuotaBoard = vi.fn();
+  const onOpenPokedexBoard = vi.fn();
   const noop = () => undefined;
 
   const { rerender } = render(
@@ -524,6 +525,7 @@ test('SidebarActivityRail opens QuotaBoard via onOpenQuotaBoard, highlights when
       lowestQuotaPercent={null}
       onSelectMode={onSelectMode}
       onOpenQuotaBoard={onOpenQuotaBoard}
+      onOpenPokedexBoard={onOpenPokedexBoard}
       onNewTerminal={noop}
       onToggleSidebar={noop}
     />,
@@ -544,6 +546,7 @@ test('SidebarActivityRail opens QuotaBoard via onOpenQuotaBoard, highlights when
       lowestQuotaPercent={21}
       onSelectMode={onSelectMode}
       onOpenQuotaBoard={onOpenQuotaBoard}
+      onOpenPokedexBoard={onOpenPokedexBoard}
       onNewTerminal={noop}
       onToggleSidebar={noop}
     />,
@@ -559,6 +562,7 @@ test('SidebarActivityRail opens QuotaBoard via onOpenQuotaBoard, highlights when
       lowestQuotaPercent={20}
       onSelectMode={onSelectMode}
       onOpenQuotaBoard={onOpenQuotaBoard}
+      onOpenPokedexBoard={onOpenPokedexBoard}
       onNewTerminal={noop}
       onToggleSidebar={noop}
     />,
@@ -576,6 +580,7 @@ test('SidebarActivityRail opens QuotaBoard via onOpenQuotaBoard, highlights when
       lowestQuotaPercent={8}
       onSelectMode={onSelectMode}
       onOpenQuotaBoard={onOpenQuotaBoard}
+      onOpenPokedexBoard={onOpenPokedexBoard}
       onNewTerminal={noop}
       onToggleSidebar={noop}
     />,
@@ -592,8 +597,23 @@ test('SidebarActivityRail opens QuotaBoard via onOpenQuotaBoard, highlights when
   assert.equal(screen.queryByTestId('rail-active-bar-agents'), null);
   assert.equal(screen.queryByTestId('rail-active-bar-pokedex'), null);
 
-  // Opening Pokédex modal exclusively highlights rail-open-pokedex and clears quota/tasks/agents bars; closing restores quota.
+  // Clicking Pokédex delegates to onOpenPokedexBoard; activating pokedex-board exclusively highlights rail-open-pokedex.
   fireEvent.click(screen.getByTestId('rail-open-pokedex'));
+  assert.equal(onOpenPokedexBoard.mock.calls.length, 1);
+
+  rerender(
+    <SidebarActivityRail
+      activeMode="tasks"
+      sidebarVisible
+      activeDockPanel="pokedex-board"
+      lowestQuotaPercent={8}
+      onSelectMode={onSelectMode}
+      onOpenQuotaBoard={onOpenQuotaBoard}
+      onOpenPokedexBoard={onOpenPokedexBoard}
+      onNewTerminal={noop}
+      onToggleSidebar={noop}
+    />,
+  );
   assert.equal(screen.getByTestId('rail-open-pokedex').getAttribute('aria-pressed'), 'true');
   assert.ok(screen.getByTestId('rail-active-bar-pokedex'));
   assert.equal(screen.getByTestId('rail-mode-quota').getAttribute('aria-pressed'), 'false');
@@ -601,7 +621,19 @@ test('SidebarActivityRail opens QuotaBoard via onOpenQuotaBoard, highlights when
   assert.equal(screen.getByTestId('rail-mode-tasks').getAttribute('aria-pressed'), 'false');
   assert.equal(screen.queryByTestId('rail-active-bar-tasks'), null);
 
-  fireEvent.keyDown(window, { key: 'Escape' });
+  rerender(
+    <SidebarActivityRail
+      activeMode="tasks"
+      sidebarVisible
+      activeDockPanel="quota-board"
+      lowestQuotaPercent={8}
+      onSelectMode={onSelectMode}
+      onOpenQuotaBoard={onOpenQuotaBoard}
+      onOpenPokedexBoard={onOpenPokedexBoard}
+      onNewTerminal={noop}
+      onToggleSidebar={noop}
+    />,
+  );
   assert.equal(screen.getByTestId('rail-open-pokedex').getAttribute('aria-pressed'), 'false');
   assert.equal(screen.queryByTestId('rail-active-bar-pokedex'), null);
   assert.equal(screen.getByTestId('rail-mode-quota').getAttribute('aria-pressed'), 'true');
@@ -609,52 +641,56 @@ test('SidebarActivityRail opens QuotaBoard via onOpenQuotaBoard, highlights when
 });
 
 test('resolveActiveRailItem enforces strict single active item across pokedex, quota, collapsed primary panels, and terminal/home', () => {
-  // 1. Open Pokédex always takes exclusive precedence.
+  // 1. Active pokedex-board takes exclusive precedence over expanded drawer modes.
   assert.equal(
-    resolveActiveRailItem({ pokedexOpen: true, activeDockPanel: 'quota-board', sidebarVisible: true, sidebarMode: 'chat' }),
+    resolveActiveRailItem({ activeDockPanel: 'pokedex-board', sidebarVisible: true, sidebarMode: 'chat' }),
+    'pokedex',
+  );
+  assert.equal(
+    resolveActiveRailItem({ activeDockPanel: 'pokedex-board', sidebarVisible: false, sidebarMode: 'tasks' }),
     'pokedex',
   );
   // 2. Active quota-board takes exclusive precedence over expanded drawer modes.
   assert.equal(
-    resolveActiveRailItem({ pokedexOpen: false, activeDockPanel: 'quota-board', sidebarVisible: true, sidebarMode: 'chat' }),
+    resolveActiveRailItem({ activeDockPanel: 'quota-board', sidebarVisible: true, sidebarMode: 'chat' }),
     'quota',
   );
   assert.equal(
-    resolveActiveRailItem({ pokedexOpen: false, activeDockPanel: 'quota-board', sidebarVisible: false, sidebarMode: 'tasks' }),
+    resolveActiveRailItem({ activeDockPanel: 'quota-board', sidebarVisible: false, sidebarMode: 'tasks' }),
     'quota',
   );
   // 3. Collapsed drawer mirrors active primary workspace panels (unified rule).
   assert.equal(
-    resolveActiveRailItem({ pokedexOpen: false, activeDockPanel: 'groupChat', sidebarVisible: false, sidebarMode: 'tasks' }),
+    resolveActiveRailItem({ activeDockPanel: 'groupChat', sidebarVisible: false, sidebarMode: 'tasks' }),
     'chat',
   );
   assert.equal(
-    resolveActiveRailItem({ pokedexOpen: false, activeDockPanel: 'team-board', sidebarVisible: false, sidebarMode: 'tasks' }),
+    resolveActiveRailItem({ activeDockPanel: 'team-board', sidebarVisible: false, sidebarMode: 'tasks' }),
     'agents',
   );
   assert.equal(
-    resolveActiveRailItem({ pokedexOpen: false, activeDockPanel: 'kanban', sidebarVisible: false, sidebarMode: 'chat' }),
+    resolveActiveRailItem({ activeDockPanel: 'kanban', sidebarVisible: false, sidebarMode: 'chat' }),
     'tasks',
   );
   // 4. Terminal / file / home: highlights drawer mode when expanded, zero highlights when collapsed.
   assert.equal(
-    resolveActiveRailItem({ pokedexOpen: false, activeDockPanel: 'terminal', sidebarVisible: true, sidebarMode: 'chat' }),
+    resolveActiveRailItem({ activeDockPanel: 'terminal', sidebarVisible: true, sidebarMode: 'chat' }),
     'chat',
   );
   assert.equal(
-    resolveActiveRailItem({ pokedexOpen: false, activeDockPanel: 'terminal', sidebarVisible: false, sidebarMode: 'chat' }),
+    resolveActiveRailItem({ activeDockPanel: 'terminal', sidebarVisible: false, sidebarMode: 'chat' }),
     null,
   );
   assert.equal(
-    resolveActiveRailItem({ pokedexOpen: false, activeDockPanel: 'file', sidebarVisible: false, sidebarMode: 'tasks' }),
+    resolveActiveRailItem({ activeDockPanel: 'file', sidebarVisible: false, sidebarMode: 'tasks' }),
     null,
   );
   assert.equal(
-    resolveActiveRailItem({ pokedexOpen: false, activeDockPanel: 'home', sidebarVisible: false, sidebarMode: 'tasks' }),
+    resolveActiveRailItem({ activeDockPanel: 'home', sidebarVisible: false, sidebarMode: 'tasks' }),
     null,
   );
   assert.equal(
-    resolveActiveRailItem({ pokedexOpen: false, activeDockPanel: null, sidebarVisible: false, sidebarMode: 'tasks' }),
+    resolveActiveRailItem({ activeDockPanel: null, sidebarVisible: false, sidebarMode: 'tasks' }),
     null,
   );
 });

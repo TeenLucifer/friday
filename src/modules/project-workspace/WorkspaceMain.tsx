@@ -38,6 +38,9 @@ import {
   GROUP_CHAT_PANEL_ID,
   GroupChatDockPanel,
   KanbanDockPanel,
+  POKEDEX_BOARD_PANEL_ID,
+  PokedexBoardDockPanel,
+  PokedexBoardDockTab,
   QUOTA_BOARD_PANEL_ID,
   QuotaBoardDockPanel,
   QuotaBoardDockTab,
@@ -72,6 +75,7 @@ const DOCK_COMPONENTS = {
   kanban: KanbanDockPanel,
   'team-board': TeamBoardDockPanel,
   'quota-board': QuotaBoardDockPanel,
+  'pokedex-board': PokedexBoardDockPanel,
   groupChat: GroupChatDockPanel,
   terminal: TerminalDockPanel,
   file: FileDockPanel,
@@ -80,6 +84,7 @@ const DOCK_COMPONENTS = {
 const DOCK_TAB_COMPONENTS = {
   'team-board': TeamBoardDockTab,
   'quota-board': QuotaBoardDockTab,
+  'pokedex-board': PokedexBoardDockTab,
 };
 
 const EMPTY_PROJECTS: Project[] = [];
@@ -612,6 +617,28 @@ function WorkspaceMain({
       position: referenceGroup ? { referenceGroup: referenceGroup.id } : undefined,
     });
     notifyActiveDockPanel({ component: 'quota-board', panelId: QUOTA_BOARD_PANEL_ID, sessionId: null, nodeId: null });
+  }, []);
+
+  const openPokedexBoard = useCallback(() => {
+    const api = dockApiRef.current;
+    if (!api) return;
+
+    const existing = api.getPanel(POKEDEX_BOARD_PANEL_ID);
+    if (existing) {
+      existing.api.setActive();
+      notifyActiveDockPanel({ component: 'pokedex-board', panelId: POKEDEX_BOARD_PANEL_ID, sessionId: null, nodeId: null });
+      return;
+    }
+
+    const referenceGroup = api.activeGroup ?? api.groups[0];
+    api.addPanel({
+      id: POKEDEX_BOARD_PANEL_ID,
+      component: 'pokedex-board',
+      tabComponent: 'pokedex-board',
+      title: '精灵图鉴',
+      position: referenceGroup ? { referenceGroup: referenceGroup.id } : undefined,
+    });
+    notifyActiveDockPanel({ component: 'pokedex-board', panelId: POKEDEX_BOARD_PANEL_ID, sessionId: null, nodeId: null });
   }, []);
 
   const groupChat = useGroupChatOptional();
@@ -1405,6 +1432,7 @@ function WorkspaceMain({
       openKanban,
       openTeamBoard,
       openQuotaBoard,
+      openPokedexBoard,
       openNewTerminal: openPlainShellTerminal,
       openSettings: onShowSettings,
       openTaskFile,
@@ -1417,6 +1445,7 @@ function WorkspaceMain({
     onShowSettings,
     openKanban,
     openPlainShellTerminal,
+    openPokedexBoard,
     openQuotaBoard,
     openTaskFile,
     openTaskSession,
@@ -1502,8 +1531,8 @@ function WorkspaceMain({
   }, [newSessionTrigger, openNewTerminal, selectedProject]);
 
   const dockActions = useMemo(
-    () => ({ isMobile, openKanban, openTeamBoard, openQuotaBoard, openGroupChat, openNewTerminal }),
-    [isMobile, openGroupChat, openKanban, openNewTerminal, openQuotaBoard, openTeamBoard],
+    () => ({ isMobile, openKanban, openTeamBoard, openQuotaBoard, openPokedexBoard, openGroupChat, openNewTerminal }),
+    [isMobile, openGroupChat, openKanban, openNewTerminal, openPokedexBoard, openQuotaBoard, openTeamBoard],
   );
 
   const handleDockReady = useCallback(

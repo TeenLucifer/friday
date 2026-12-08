@@ -321,6 +321,10 @@ function ProjectSidebarRegion({
     workspaceActions?.openQuotaBoard?.();
   }, [workspaceActions]);
 
+  const handleRailOpenPokedexBoard = useCallback(() => {
+    workspaceActions?.openPokedexBoard?.();
+  }, [workspaceActions]);
+
   const handleRailNewTerminal = useCallback(() => {
     workspaceActions?.openNewTerminal?.();
   }, [workspaceActions]);
@@ -345,6 +349,7 @@ function ProjectSidebarRegion({
           lowestQuotaPercent={lowestQuotaPercent}
           onSelectMode={handleRailSelectMode}
           onOpenQuotaBoard={handleRailOpenQuotaBoard}
+          onOpenPokedexBoard={handleRailOpenPokedexBoard}
           onNewTerminal={handleRailNewTerminal}
           onToggleSidebar={handleRailToggleSidebar}
         />

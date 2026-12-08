@@ -14,6 +14,7 @@ import {
   DockHeaderActions,
   DockLeftHeaderActions,
   DockWatermark,
+  PokedexBoardDockTab,
   QuotaBoardDockTab,
   TeamBoardDockTab,
 } from '@/modules/project-workspace/WorkspaceDockPanels';
@@ -56,6 +57,7 @@ const harness = vi.hoisted(() => ({
     openKanban: () => void;
     openTeamBoard?: () => void;
     openQuotaBoard?: () => void;
+    openPokedexBoard?: () => void;
     openTaskFile: (filePath: string, nodeId?: string) => void;
     openTaskSession: (
       binding: { provider: 'agy' | 'codex' | 'claude' | 'cursor'; id: string; label?: string },
@@ -132,6 +134,7 @@ vi.mock('@/modules/agents', async (importOriginal) => {
   const actual = (await importOriginal()) as Record<string, unknown>;
   return {
     ...actual,
+    PokedexPanel: () => <div data-testid="mock-pokedex-panel">精灵图鉴</div>,
     TeamBoard: () => <div data-testid="mock-team-board">团队看板</div>,
   };
 });
@@ -1021,7 +1024,24 @@ test('WorkspaceMain enriches workbench:active-dock-panel events with panelId, se
       nodeId: null,
     });
 
-    // 4. Close all panels -> emits home with null sessionId & nodeId.
+    // 4. Open Pokédex Board -> emits pokedex-board with null sessionId & nodeId, and repeat calls focus existing tab without duplicating.
+    act(() => {
+      harness.registeredWorkspaceActions?.openPokedexBoard?.();
+    });
+    expect(details[details.length - 1]).toEqual({
+      component: 'pokedex-board',
+      panelId: 'pokedex-board',
+      sessionId: null,
+      nodeId: null,
+    });
+    expect(screen.getByTestId('mock-pokedex-panel')).toBeTruthy();
+    const panelCountAfterPokedex = harness.dockApi?.panels.length;
+    act(() => {
+      harness.registeredWorkspaceActions?.openPokedexBoard?.();
+    });
+    expect(harness.dockApi?.panels.length).toBe(panelCountAfterPokedex);
+
+    // 5. Close all panels -> emits home with null sessionId & nodeId.
     act(() => {
       while (harness.dockApi && harness.dockApi.panels.length > 0) {
         harness.dockApi.panels[0]?.api?.close();
@@ -1038,7 +1058,7 @@ test('WorkspaceMain enriches workbench:active-dock-panel events with panelId, se
   }
 });
 
-test('QuotaBoardDockTab and TeamBoardDockTab match DockviewDefaultTab native SVG close button and middle-click close behavior', () => {
+test('QuotaBoardDockTab, TeamBoardDockTab, and PokedexBoardDockTab match DockviewDefaultTab native SVG close button and middle-click close behavior', () => {
   const cases = [
     {
       Component: QuotaBoardDockTab,
@@ -1051,6 +1071,12 @@ test('QuotaBoardDockTab and TeamBoardDockTab match DockviewDefaultTab native SVG
       fallbackTitle: '团队看板',
       updatedTitle: '团队看板 (6)',
       closeLabel: '关闭团队看板',
+    },
+    {
+      Component: PokedexBoardDockTab,
+      fallbackTitle: '精灵图鉴',
+      updatedTitle: '精灵图鉴 (1025)',
+      closeLabel: '关闭精灵图鉴',
     },
   ] as const;
 

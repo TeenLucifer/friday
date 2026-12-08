@@ -12,11 +12,10 @@ export {
   readDismissedAutoEvolutionKeys,
 } from '@/modules/agents/GlobalAutoEvolutionWatcher';
 export {
-  default as PokedexModal,
+  default as PokedexPanel,
   collectPreEvolutionAncestors,
   formatPokedexEvolutionChain,
-} from '@/modules/agents/PokedexModal';
-export type { PokedexModalProps } from '@/modules/agents/PokedexModal';
+} from '@/modules/agents/PokedexPanel';
 export {
   default as PokemonEvolutionModal,
   EVOLUTION_STAGE_TIMINGS_MS,

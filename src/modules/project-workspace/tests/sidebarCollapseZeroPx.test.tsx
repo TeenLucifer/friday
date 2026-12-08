@@ -9,6 +9,7 @@ const mockOpenGroupChat = vi.fn();
 const mockOpenKanban = vi.fn();
 const mockOpenTeamBoard = vi.fn();
 const mockOpenQuotaBoard = vi.fn();
+const mockOpenPokedexBoard = vi.fn();
 const mockOpenNewTerminal = vi.fn();
 const mockOpenRepoDrawer = vi.fn();
 
@@ -33,6 +34,7 @@ vi.mock('@/modules/tasks', () => ({
       openKanban: mockOpenKanban,
       openTeamBoard: mockOpenTeamBoard,
       openQuotaBoard: mockOpenQuotaBoard,
+      openPokedexBoard: mockOpenPokedexBoard,
       openNewTerminal: mockOpenNewTerminal,
     },
   }),
@@ -359,6 +361,31 @@ test('Activity Rail supports VS Code re-click-to-collapse, auto-expand on Search
   fireEvent.click(screen.getByTestId('rail-mode-agents'));
   expect(drawer.getAttribute('data-collapsed')).toBe('false');
   expect(mockOpenTeamBoard).toHaveBeenCalledTimes(teamBoardCallsBefore + 1);
+
+  // Clicking Pokédex opens the standalone 'pokedex-board' tab without altering drawer state,
+  // highlights ONLY rail-open-pokedex when active, and clicking Team re-focuses TeamBoard without collapsing.
+  const drawerCollapsedBeforePokedex = drawer.getAttribute('data-collapsed');
+  const drawerModeBeforePokedex = inner.getAttribute('data-mode');
+  fireEvent.click(screen.getByTestId('rail-open-pokedex'));
+  expect(mockOpenPokedexBoard).toHaveBeenCalledTimes(1);
+  expect(drawer.getAttribute('data-collapsed')).toBe(drawerCollapsedBeforePokedex);
+  expect(inner.getAttribute('data-mode')).toBe(drawerModeBeforePokedex);
+
+  act(() => {
+    window.dispatchEvent(new CustomEvent('workbench:active-dock-panel', { detail: { component: 'pokedex-board' } }));
+  });
+  expect(screen.getByTestId('rail-active-bar-pokedex')).toBeTruthy();
+  expect(screen.getByTestId('rail-open-pokedex').getAttribute('aria-pressed')).toBe('true');
+  expect(screen.queryByTestId('rail-active-bar-quota')).toBeNull();
+  expect(screen.queryByTestId('rail-active-bar-agents')).toBeNull();
+  expect(screen.queryByTestId('rail-active-bar-chat')).toBeNull();
+  expect(screen.queryByTestId('rail-active-bar-tasks')).toBeNull();
+  expect(drawer.getAttribute('data-collapsed')).toBe(drawerCollapsedBeforePokedex);
+  expect(inner.getAttribute('data-mode')).toBe(drawerModeBeforePokedex);
+
+  fireEvent.click(screen.getByTestId('rail-mode-agents'));
+  expect(drawer.getAttribute('data-collapsed')).toBe('false');
+  expect(mockOpenTeamBoard).toHaveBeenCalledTimes(teamBoardCallsBefore + 2);
 });
 
 test('Opening a panel from Home shortcut buttons auto-expands the matching left drawer mode', () => {

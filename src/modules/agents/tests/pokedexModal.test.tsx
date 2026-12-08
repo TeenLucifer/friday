@@ -100,23 +100,100 @@ vi.mock('@/modules/nodes', () => ({
 }));
 
 const { SidebarActivityRail } = await import('@/modules/sidebar');
-const { formatPokedexEvolutionChain } = await import('@/modules/agents');
+const { PokedexPanel, formatPokedexEvolutionChain } = await import('@/modules/agents');
 
 afterEach(() => {
   cleanup();
 });
 
-test('SidebarActivityRail opens lightweight PokedexModal, lights up owned Mac+Win Pokémon and pre-evolutions, filters collected, searches, and shows evolution chain', () => {
+test('PokedexPanel renders full-height workspace panel without modal backdrop, lights up owned Mac+Win Pokémon and pre-evolutions, filters, searches, and previews evolutions', () => {
   assert.equal(formatPokedexEvolutionChain(8), '杰尼龟 → Lv.16 卡咪龟 → Lv.36 水箭龟');
   assert.equal(formatPokedexEvolutionChain(493), '无进化形态');
 
-  render(
+  render(<PokedexPanel />);
+
+  const panel = screen.getByTestId('pokedex-board-panel');
+  // Must render as a standalone panel (no modal dialog / overlay / modal close button).
+  assert.equal(panel.getAttribute('role'), null);
+  assert.equal(screen.queryByTestId('pokedex-modal'), null);
+  assert.equal(screen.queryByRole('button', { name: '关闭精灵图鉴' }), null);
+
+  // 6 collected: #7 杰尼龟 + #8 卡咪龟 + #172 皮丘 + #25 皮卡丘 + #26 雷丘 + #493 阿尔宙斯.
+  assert.equal(within(panel).getByTestId('pokedex-collected-count').textContent, '已收录 6 / 1,025');
+
+  // Pre-evolution #7 杰尼龟 and owned #8 卡咪龟 are lit (pure species view without agent names); #4 小火龙 stays silhouetted.
+  assert.equal(within(panel).getByTestId('pokedex-entry-7').getAttribute('data-collected'), 'true');
+  assert.equal(within(panel).getByTestId('pokedex-entry-8').getAttribute('data-collected'), 'true');
+  assert.equal(Boolean(within(panel).queryByTestId('pokedex-entry-owners-8')), false);
+  assert.equal(within(panel).getByTestId('pokedex-entry-4').getAttribute('data-collected'), 'false');
+
+  // Switch to 「已收录」 filter: only the 6 collected entries appear.
+  fireEvent.click(within(panel).getByTestId('pokedex-filter-collected'));
+  assert.equal(within(panel).getByTestId('pokedex-filter-collected').getAttribute('aria-selected'), 'true');
+  assert.equal(within(panel).getByTestId('pokedex-grid').children.length, 6);
+  assert.ok(within(panel).getByTestId('pokedex-entry-7'));
+  assert.ok(within(panel).getByTestId('pokedex-entry-8'));
+  assert.ok(within(panel).getByTestId('pokedex-entry-25'));
+  assert.ok(within(panel).getByTestId('pokedex-entry-26'));
+  assert.ok(within(panel).getByTestId('pokedex-entry-172'));
+  assert.ok(within(panel).getByTestId('pokedex-entry-493'));
+
+  // Clicking #8 卡咪龟 opens the lightweight detail panel with full evolution chain and preview button (no agent owner binding).
+  fireEvent.click(within(panel).getByTestId('pokedex-entry-8'));
+  const detail = within(panel).getByTestId('pokedex-detail-panel');
+  assert.equal(Boolean(within(detail).queryByTestId('pokedex-detail-owners')), false);
+  assert.equal(
+    within(detail).getByTestId('pokedex-detail-evolution').textContent,
+    '杰尼龟 → Lv.16 卡咪龟 → Lv.36 水箭龟',
+  );
+  assert.ok(within(detail).getByTestId('pokedex-preview-evolve-btn'));
+
+  // Clicking #7 杰尼龟 and hitting 「预览进化动画」 launches preview-only PokemonEvolutionModal cleanly.
+  fireEvent.click(within(panel).getByTestId('pokedex-entry-7'));
+  const previewBtn = within(detail).getByTestId('pokedex-preview-evolve-btn');
+  fireEvent.click(previewBtn);
+  const evoModal = screen.getByTestId('pokemon-evolution-modal');
+  assert.ok(within(evoModal).getByTestId('pokemon-evolution-preview-badge'));
+  const closePreviewBtn = screen.queryByTestId('pokemon-evolution-close-btn');
+  if (closePreviewBtn) {
+    fireEvent.click(closePreviewBtn);
+  }
+  assert.equal(Boolean(screen.queryByTestId('pokemon-evolution-modal')), false);
+  assert.ok(screen.getByTestId('pokedex-board-panel'));
+
+  // Clicking #493 阿尔宙斯 (single-stage) shows 无进化形态 and hides preview evolution button.
+  fireEvent.click(within(panel).getByTestId('pokedex-entry-493'));
+  assert.equal(within(detail).getByTestId('pokedex-detail-evolution').textContent, '无进化形态');
+  assert.equal(Boolean(within(detail).queryByTestId('pokedex-detail-owners')), false);
+  assert.equal(Boolean(within(detail).queryByTestId('pokedex-preview-evolve-btn')), false);
+
+  // Search by Chinese name & #ID across all 1,025 species.
+  fireEvent.click(within(panel).getByTestId('pokedex-filter-all'));
+  const searchInput = within(panel).getByTestId('pokedex-search');
+  fireEvent.change(searchInput, { target: { value: '#0493' } });
+  assert.equal(within(panel).getByTestId('pokedex-grid').children.length, 1);
+  assert.ok(within(panel).getByTestId('pokedex-entry-493'));
+
+  fireEvent.change(searchInput, { target: { value: '雷丘' } });
+  assert.ok(within(panel).getByTestId('pokedex-entry-26'));
+  assert.equal(within(panel).getByTestId('pokedex-entry-26').getAttribute('data-collected'), 'true');
+  assert.equal(Boolean(within(panel).queryByTestId('pokedex-entry-owners-26')), false);
+});
+
+test('SidebarActivityRail opens standalone pokedex-board tab via onOpenPokedexBoard and highlights exclusively when activeDockPanel=pokedex-board', () => {
+  const onOpenPokedexBoard = vi.fn();
+  const onSelectMode = vi.fn();
+  const noop = () => undefined;
+
+  const { rerender } = render(
     <SidebarActivityRail
       activeMode="tasks"
-      sidebarVisible={false}
-      onSelectMode={() => {}}
-      onNewTerminal={() => {}}
-      onToggleSidebar={() => {}}
+      sidebarVisible
+      activeDockPanel="kanban"
+      onSelectMode={onSelectMode}
+      onOpenPokedexBoard={onOpenPokedexBoard}
+      onNewTerminal={noop}
+      onToggleSidebar={noop}
     />,
   );
 
@@ -126,78 +203,29 @@ test('SidebarActivityRail opens lightweight PokedexModal, lights up owned Mac+Wi
   const iconSvg = pokedexBtn.querySelector('svg[data-pixel-icon="pokedex"]');
   assert.equal(iconSvg?.getAttribute('viewBox'), '0 0 16 16');
   assert.equal(iconSvg?.getAttribute('shape-rendering'), 'crispEdges');
+  assert.equal(pokedexBtn.getAttribute('aria-pressed'), 'false');
+  assert.equal(screen.queryByTestId('rail-active-bar-pokedex'), null);
 
-  // Modal is closed initially, opens on click.
-  assert.equal(Boolean(screen.queryByTestId('pokedex-modal')), false);
+  // Clicking opens standalone tab via callback without rendering any modal overlay.
   fireEvent.click(pokedexBtn);
+  assert.equal(onOpenPokedexBoard.mock.calls.length, 1);
+  assert.equal(onSelectMode.mock.calls.length, 0);
+  assert.equal(screen.queryByTestId('pokedex-modal'), null);
 
-  const modal = screen.getByTestId('pokedex-modal');
-  // 6 collected: #7 杰尼龟 + #8 卡咪龟 + #172 皮丘 + #25 皮卡丘 + #26 雷丘 + #493 阿尔宙斯.
-  assert.equal(within(modal).getByTestId('pokedex-collected-count').textContent, '已收录 6 / 1,025');
-
-  // Pre-evolution #7 杰尼龟 and owned #8 卡咪龟 are lit (pure species view without agent names); #4 小火龙 stays silhouetted.
-  assert.equal(within(modal).getByTestId('pokedex-entry-7').getAttribute('data-collected'), 'true');
-  assert.equal(within(modal).getByTestId('pokedex-entry-8').getAttribute('data-collected'), 'true');
-  assert.equal(Boolean(within(modal).queryByTestId('pokedex-entry-owners-8')), false);
-  assert.equal(within(modal).getByTestId('pokedex-entry-4').getAttribute('data-collected'), 'false');
-
-  // Switch to 「已收录」 filter: only the 6 collected entries appear.
-  fireEvent.click(within(modal).getByTestId('pokedex-filter-collected'));
-  assert.equal(within(modal).getByTestId('pokedex-filter-collected').getAttribute('aria-selected'), 'true');
-  assert.equal(within(modal).getByTestId('pokedex-grid').children.length, 6);
-  assert.ok(within(modal).getByTestId('pokedex-entry-7'));
-  assert.ok(within(modal).getByTestId('pokedex-entry-8'));
-  assert.ok(within(modal).getByTestId('pokedex-entry-25'));
-  assert.ok(within(modal).getByTestId('pokedex-entry-26'));
-  assert.ok(within(modal).getByTestId('pokedex-entry-172'));
-  assert.ok(within(modal).getByTestId('pokedex-entry-493'));
-
-  // Clicking #8 卡咪龟 opens the lightweight detail panel with full evolution chain and preview button (no agent owner binding).
-  fireEvent.click(within(modal).getByTestId('pokedex-entry-8'));
-  const detail = within(modal).getByTestId('pokedex-detail-panel');
-  assert.equal(Boolean(within(detail).queryByTestId('pokedex-detail-owners')), false);
-  assert.equal(
-    within(detail).getByTestId('pokedex-detail-evolution').textContent,
-    '杰尼龟 → Lv.16 卡咪龟 → Lv.36 水箭龟',
+  // When Dockview activates pokedex-board, ONLY rail-open-pokedex is highlighted.
+  rerender(
+    <SidebarActivityRail
+      activeMode="tasks"
+      sidebarVisible
+      activeDockPanel="pokedex-board"
+      onSelectMode={onSelectMode}
+      onOpenPokedexBoard={onOpenPokedexBoard}
+      onNewTerminal={noop}
+      onToggleSidebar={noop}
+    />,
   );
-  assert.ok(within(detail).getByTestId('pokedex-preview-evolve-btn'));
-
-  // Clicking #7 杰尼龟 and hitting 「预览进化动画」 launches preview-only PokemonEvolutionModal without closing Pokédex on Escape.
-  fireEvent.click(within(modal).getByTestId('pokedex-entry-7'));
-  const previewBtn = within(detail).getByTestId('pokedex-preview-evolve-btn');
-  fireEvent.click(previewBtn);
-  const evoModal = screen.getByTestId('pokemon-evolution-modal');
-  assert.ok(within(evoModal).getByTestId('pokemon-evolution-preview-badge'));
-  // Pressing Escape while preview is open must NOT dismiss the underlying Pokédex modal.
-  fireEvent.keyDown(window, { key: 'Escape' });
-  assert.ok(screen.getByTestId('pokedex-modal'));
-  // Close preview modal cleanly via its dedicated close button (if still open after Escape).
-  const closePreviewBtn = screen.queryByTestId('pokemon-evolution-close-btn');
-  if (closePreviewBtn) {
-    fireEvent.click(closePreviewBtn);
-  }
-  assert.equal(Boolean(screen.queryByTestId('pokemon-evolution-modal')), false);
-  assert.ok(screen.getByTestId('pokedex-modal'));
-
-  // Clicking #493 阿尔宙斯 (single-stage) shows 无进化形态 and hides preview evolution button.
-  fireEvent.click(within(modal).getByTestId('pokedex-entry-493'));
-  assert.equal(within(detail).getByTestId('pokedex-detail-evolution').textContent, '无进化形态');
-  assert.equal(Boolean(within(detail).queryByTestId('pokedex-detail-owners')), false);
-  assert.equal(Boolean(within(detail).queryByTestId('pokedex-preview-evolve-btn')), false);
-
-  // Search by Chinese name & #ID across all 1,025 species.
-  fireEvent.click(within(modal).getByTestId('pokedex-filter-all'));
-  const searchInput = within(modal).getByTestId('pokedex-search');
-  fireEvent.change(searchInput, { target: { value: '#0493' } });
-  assert.equal(within(modal).getByTestId('pokedex-grid').children.length, 1);
-  assert.ok(within(modal).getByTestId('pokedex-entry-493'));
-
-  fireEvent.change(searchInput, { target: { value: '雷丘' } });
-  assert.ok(within(modal).getByTestId('pokedex-entry-26'));
-  assert.equal(within(modal).getByTestId('pokedex-entry-26').getAttribute('data-collected'), 'true');
-  assert.equal(Boolean(within(modal).queryByTestId('pokedex-entry-owners-26')), false);
-
-  // Escape closes the modal cleanly.
-  fireEvent.keyDown(window, { key: 'Escape' });
-  assert.equal(Boolean(screen.queryByTestId('pokedex-modal')), false);
+  assert.equal(screen.getByTestId('rail-open-pokedex').getAttribute('aria-pressed'), 'true');
+  assert.ok(screen.getByTestId('rail-active-bar-pokedex'));
+  assert.equal(screen.getByTestId('rail-mode-tasks').getAttribute('aria-pressed'), 'false');
+  assert.equal(screen.queryByTestId('rail-active-bar-tasks'), null);
 });

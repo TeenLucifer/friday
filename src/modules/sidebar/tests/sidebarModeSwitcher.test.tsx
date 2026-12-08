@@ -319,6 +319,16 @@ test('Desktop SidebarContent renders minimalist drawer header without horizontal
   assert.equal(mockOpenGroupChat.mock.calls.length, 2);
   assert.equal(mockOpenGroupChat.mock.calls[1]?.[0], 'group');
 
+  // Switching right pane to pokedex-board likewise clears strong active selection on left chat channels.
+  act(() => {
+    window.dispatchEvent(new CustomEvent('workbench:active-dock-panel', { detail: { component: 'pokedex-board' } }));
+  });
+  assert.equal(screen.getByTestId('sidebar-drawer-title').textContent?.includes('聊天'), true);
+  assert.equal(screen.getByTestId('chat-channel-item-group').getAttribute('data-active'), 'false');
+  fireEvent.click(screen.getByTestId('chat-channel-item-group'));
+  assert.equal(mockOpenGroupChat.mock.calls.length, 3);
+  assert.equal(mockOpenGroupChat.mock.calls[2]?.[0], 'group');
+
   // Focusing a terminal tab keeps SidebarContent on its current mode ('chat') instead of jumping to 'tasks', and clears channel highlight.
   act(() => {
     window.dispatchEvent(new CustomEvent('workbench:active-dock-panel', { detail: { component: 'terminal' } }));
