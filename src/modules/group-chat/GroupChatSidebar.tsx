@@ -87,16 +87,15 @@ import { usePinnedDmChannels } from '@/modules/group-chat/pinnedChannelsStore';
 import { FeishuChannelSyncButton } from '@/modules/im-bridge';
 import { useNodes } from '@/modules/nodes';
 import { SessionInlineRenameControl, TaskContextQuickActions, useTasks } from '@/modules/tasks';
-import { api, authenticatedFetch, readApiErrorMessage } from '@/shared/api';
-import { isRemoteNodeId, LOCAL_NODE_ID, normalizeNodeId } from '@/shared/nodeRouting';
-import type { GroupMessage, LLMProvider } from '@/shared/types';
-
-function toSupportedProvider(provider?: string | null): LLMProvider {
-  if (provider === 'codex' || provider === 'agy' || provider === 'claude' || provider === 'cursor') {
-    return provider;
-  }
-  return 'claude';
-}
+import { api, readApiErrorMessage } from '@/shared/api';
+import {
+  COORDINATOR_TASK_ID,
+  isRemoteNodeId,
+  LOCAL_NODE_ID,
+  normalizeNodeId,
+  toSupportedProvider,
+} from '@/shared/nodeRouting';
+import type { GroupMessage } from '@/shared/types';
 
 const BOTTOM_THRESHOLD_PX = 48;
 const AWAY_FROM_BOTTOM_THRESHOLD_PX = 240;
@@ -708,7 +707,7 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
 
   const handleOpenMemberTerminal = useCallback(
     (session: SessionMemberItem) => {
-      const targetNodeId = session.taskId === '_friday' ? LOCAL_NODE_ID : normalizeNodeId(session.nodeId);
+      const targetNodeId = session.taskId === COORDINATOR_TASK_ID ? LOCAL_NODE_ID : normalizeNodeId(session.nodeId);
       const authMeta = lookupAuthoritativeAgentMeta(
         {
           nodeId: targetNodeId,
@@ -731,7 +730,7 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
       if (resolvedSessionId) {
         workspaceActions.openTaskSession(
           {
-            provider: toSupportedProvider(resolvedProvider),
+            provider: toSupportedProvider(resolvedProvider, 'claude'),
             id: resolvedSessionId,
             label: resolvedLabel,
           },
@@ -750,7 +749,7 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
     (target: OpenMessageTerminalTarget) => {
       const targetTaskId = target.taskId?.trim();
       if (!targetTaskId) return;
-      const targetNodeId = targetTaskId === '_friday' ? LOCAL_NODE_ID : normalizeNodeId(target.nodeId);
+      const targetNodeId = targetTaskId === COORDINATOR_TASK_ID ? LOCAL_NODE_ID : normalizeNodeId(target.nodeId);
       const requestedSessionId = target.sessionId?.trim() || null;
 
       // Match live member metadata first so we pick the exact provider, repo, and label.
@@ -811,7 +810,7 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
       if (resolvedSessionId) {
         workspaceActions.openTaskSession(
           {
-            provider: toSupportedProvider(resolvedProvider),
+            provider: toSupportedProvider(resolvedProvider, 'claude'),
             id: resolvedSessionId,
             label: resolvedLabel,
           },
@@ -829,7 +828,7 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
   const ownerSessionLabelById = useMemo(() => {
     const map = new Map<string, string>();
     for (const member of members) {
-      const isOwnerMember = member.role === 'owner' || member.taskId === '_friday';
+      const isOwnerMember = member.role === 'owner' || member.taskId === COORDINATOR_TASK_ID;
       const sid = member.sessionId?.trim();
       const label = member.sessionLabel?.trim();
       if (isOwnerMember && sid && label) {
@@ -1193,7 +1192,7 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
     const primary = channelDisplay.focusAgent;
     const taskId = primary?.taskId?.trim();
     if (!primary || !taskId) return null;
-    const isOwner = primary.kind === 'owner' || taskId === '_friday';
+    const isOwner = primary.kind === 'owner' || taskId === COORDINATOR_TASK_ID;
     const nodeId = isOwner ? LOCAL_NODE_ID : normalizeNodeId(primary.nodeId);
     const sessionId = primary.sessionId?.trim() || null;
     const primaryAgentId = (primary as typeof primary & { agentId?: string | null }).agentId?.trim() || null;
@@ -1227,7 +1226,7 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
           || primary.sessionLabel?.trim()
           || sessionId.slice(0, 12))
       : null;
-    const provider = matchedSession?.provider ?? (matchedMember?.provider ? toSupportedProvider(matchedMember.provider) : null);
+    const provider = matchedSession?.provider ?? (matchedMember?.provider ? toSupportedProvider(matchedMember.provider, 'claude') : null);
     return {
       taskId,
       nodeId,
@@ -1245,12 +1244,12 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
     if (isGroupChannel) return null;
     const candidate =
       channelDisplay.focusAgent
-      ?? agentParticipants.find((p) => p.kind !== 'owner' && p.taskId !== '_friday')
+      ?? agentParticipants.find((p) => p.kind !== 'owner' && p.taskId !== COORDINATOR_TASK_ID)
       ?? agentParticipants[0]
       ?? null;
     if (!candidate) return null;
     const taskId = candidate.taskId?.trim() || null;
-    const isOwner = candidate.kind === 'owner' || taskId === '_friday';
+    const isOwner = candidate.kind === 'owner' || taskId === COORDINATOR_TASK_ID;
     const rawNodeId = isOwner ? LOCAL_NODE_ID : normalizeNodeId(candidate.nodeId);
     const candidateAgentId = (candidate as typeof candidate & { agentId?: string | null }).agentId?.trim() || null;
     const sessionId = candidate.sessionId?.trim() || null;
@@ -1315,7 +1314,7 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
     const taskParticipantCount = new Map<string, number>();
 
     for (const participant of activeChannel.participants) {
-      if (participant.kind === 'user' || participant.kind === 'owner' || participant.taskId === '_friday') continue;
+      if (participant.kind === 'user' || participant.kind === 'owner' || participant.taskId === COORDINATOR_TASK_ID) continue;
       const pNode = normalizeNodeId(participant.nodeId);
       const name = participant.label?.trim() || participant.sessionLabel?.trim() || '';
       if (!name) continue;
@@ -1337,7 +1336,7 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
     }
 
     const soleDmPeerName =
-      !isGroupChannel && agentParticipants.length === 1 && agentParticipants[0].kind !== 'owner' && agentParticipants[0].taskId !== '_friday'
+      !isGroupChannel && agentParticipants.length === 1 && agentParticipants[0].kind !== 'owner' && agentParticipants[0].taskId !== COORDINATOR_TASK_ID
         ? (agentParticipants[0].label?.trim() || agentParticipants[0].sessionLabel?.trim() || null)
         : null;
 
@@ -1362,13 +1361,7 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
 
   const handleUpdateProjectGroupAvatar = useCallback(
     async (avatar: string) => {
-      const response = await authenticatedFetch(
-        `/api/group/channels/${encodeURIComponent(activeChannel.id)}/avatar`,
-        {
-          method: 'PATCH',
-          body: JSON.stringify({ avatar }),
-        },
-      );
+      const response = await api.groupChat.updateChannelAvatar(activeChannel.id, avatar);
       if (!response.ok) {
         const payload = await response.json().catch(() => null);
         const message = readApiErrorMessage(payload) || '更新项目群头像失败';
@@ -1399,13 +1392,13 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
       (member) =>
         member.alive
         && member.busy
-        && !(member.taskId === '_friday' && normalizeNodeId(member.nodeId) !== LOCAL_NODE_ID),
+        && !(member.taskId === COORDINATOR_TASK_ID && normalizeNodeId(member.nodeId) !== LOCAL_NODE_ID),
     );
     if (busyMembers.length === 0) return null;
 
     const toActor = (member: (typeof busyMembers)[number]): BusyActor => {
       const nodeId = normalizeNodeId(member.nodeId);
-      const isOwner = member.role === 'owner' || member.taskId === '_friday';
+      const isOwner = member.role === 'owner' || member.taskId === COORDINATOR_TASK_ID;
       const authMeta = lookupAuthoritativeAgentMeta(
         { nodeId, taskId: member.taskId, sessionId: member.sessionId },
         agentAvatarIndex,
@@ -1791,7 +1784,7 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
                 {agentParticipants
                   .filter((participant) => Boolean(participant.taskId))
                   .map((participant) => {
-                    const isOwnerParticipant = participant.kind === 'owner' || participant.taskId === '_friday';
+                    const isOwnerParticipant = participant.kind === 'owner' || participant.taskId === COORDINATOR_TASK_ID;
                     const shortLabel = isOwnerParticipant
                       ? formatOwnerDisplayName(participant.sessionLabel)
                       : participant.sessionLabel?.trim() || participant.taskTitle?.trim() || participant.label || participant.taskId!;
@@ -1961,7 +1954,7 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
                         senderAvatarPokemonId={
                           (() => {
                             const msgNode = normalizeNodeId(message.nodeId);
-                            const msgTask = message.senderType === 'owner' ? '_friday' : message.taskId?.trim();
+                            const msgTask = message.senderType === 'owner' ? COORDINATOR_TASK_ID : message.taskId?.trim();
                             const authoritative = lookupAuthoritativeAvatarPokemonId(
                               {
                                 nodeId: msgNode,
@@ -1988,7 +1981,7 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
                               message.senderType === 'owner'
                                 ? LOCAL_NODE_ID
                                 : normalizeNodeId(message.nodeId);
-                            const msgTask = message.senderType === 'owner' ? '_friday' : message.taskId?.trim();
+                            const msgTask = message.senderType === 'owner' ? COORDINATOR_TASK_ID : message.taskId?.trim();
                             return (
                               lookupAuthoritativeAgentMeta(
                                 {

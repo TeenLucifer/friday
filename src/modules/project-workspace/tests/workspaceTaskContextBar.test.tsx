@@ -319,8 +319,8 @@ test('renders independent task context bars for explicit taskId/nodeId props wit
     title: 'Mac 前端任务',
     status: 'in_progress',
     repos: ['claudecodeui'],
-    taskDir: '/Users/wangjintao/workbench/tasks/task-mac',
-    readmePath: '/Users/wangjintao/workbench/tasks/task-mac/README.md',
+    taskDir: '/Users/dev/workbench/tasks/task-mac',
+    readmePath: '/Users/dev/workbench/tasks/task-mac/README.md',
   });
   const remoteTask = makeTask({
     id: 'task-win',
@@ -351,8 +351,8 @@ test('renders independent task context bars for explicit taskId/nodeId props wit
       }
       return {
         tasks: [localTask],
-        availableRepos: [{ name: 'claudecodeui', path: '/Users/wangjintao/workbench/claudecodeui', projectId: 'p-mac' }],
-        workbenchRoot: '/Users/wangjintao/workbench',
+        availableRepos: [{ name: 'claudecodeui', path: '/Users/dev/workbench/claudecodeui', projectId: 'p-mac' }],
+        workbenchRoot: '/Users/dev/workbench',
         workbenchProjectId: 'mac-wb',
         repoGitSummaries: {
           claudecodeui: { branch: 'main', added: 1, modified: 1, deleted: 0, total: 2 },

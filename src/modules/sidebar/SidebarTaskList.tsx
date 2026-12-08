@@ -39,7 +39,12 @@ import {
   type ActiveDockPanelState,
 } from '@/shared/hooks/useActiveDockPanel';
 import { matchesAnyFuzzyField } from '@/shared/fuzzySearch';
-import { isRemoteNodeId, LOCAL_NODE_ID, normalizeNodeId } from '@/shared/nodeRouting';
+import {
+  COORDINATOR_TASK_ID,
+  isRemoteNodeId,
+  LOCAL_NODE_ID,
+  normalizeNodeId,
+} from '@/shared/nodeRouting';
 import {
   LLMProviderLogo,
   PixelChatIcon,
@@ -218,10 +223,10 @@ export default function SidebarTaskList({
     const parentMap = new Map<string, string>();
 
     for (const task of tasks) {
-      const parentCandidate = task.parentId && task.id !== '_friday' ? byId.get(task.parentId) : undefined;
+      const parentCandidate = task.parentId && task.id !== COORDINATOR_TASK_ID ? byId.get(task.parentId) : undefined;
       const validParent = parentCandidate
         && parentCandidate.id !== task.id
-        && parentCandidate.id !== '_friday'
+        && parentCandidate.id !== COORDINATOR_TASK_ID
         && !parentCandidate.parentId
         ? parentCandidate
         : undefined;
@@ -246,7 +251,7 @@ export default function SidebarTaskList({
   if (trackedSelectedId !== selectedTaskId) {
     setTrackedSelectedId(selectedTaskId);
     const newlySelected = tasks.find((task) => task.id === selectedTaskId);
-    if (newlySelected && newlySelected.id !== '_friday') {
+    if (newlySelected && newlySelected.id !== COORDINATOR_TASK_ID) {
       const parentId = effectiveParentById.get(newlySelected.id);
       const parentTask = parentId ? tasks.find((task) => task.id === parentId) : undefined;
       if (parentTask) {
@@ -373,7 +378,7 @@ export default function SidebarTaskList({
   const pinnedFridayTask = useMemo(() => {
     const candidate = localFridayTask !== undefined
       ? localFridayTask
-      : (isRemoteActiveNode ? null : (tasks.find((task) => task.id === '_friday') ?? null));
+      : (isRemoteActiveNode ? null : (tasks.find((task) => task.id === COORDINATOR_TASK_ID) ?? null));
     if (!candidate) return null;
     if (!hasSearchQuery) return candidate;
     const matches = matchesAnyFuzzyField(
@@ -389,7 +394,7 @@ export default function SidebarTaskList({
   }, [hasSearchQuery, isRemoteActiveNode, localFridayTask, normalizedQuery, tasks]);
 
   const selectTaskOnNode = (taskId: string, nodeId?: string) => {
-    const targetNode = taskId === '_friday' ? LOCAL_NODE_ID : (nodeId ?? activeNodeId);
+    const targetNode = taskId === COORDINATOR_TASK_ID ? LOCAL_NODE_ID : (nodeId ?? activeNodeId);
     if (setFocusedTask) {
       setFocusedTask(taskId, targetNode);
     } else {
@@ -398,24 +403,24 @@ export default function SidebarTaskList({
   };
 
   const activeTasks = useMemo(
-    () => filteredTopLevelTasks.filter((task) => task.id !== '_friday' && normalizeTaskStatus(task.status) === 'in_progress'),
+    () => filteredTopLevelTasks.filter((task) => task.id !== COORDINATOR_TASK_ID && normalizeTaskStatus(task.status) === 'in_progress'),
     [filteredTopLevelTasks],
   );
 
   const archivedTasks = useMemo(
-    () => filteredTopLevelTasks.filter((task) => task.id !== '_friday' && normalizeTaskStatus(task.status) !== 'in_progress'),
+    () => filteredTopLevelTasks.filter((task) => task.id !== COORDINATOR_TASK_ID && normalizeTaskStatus(task.status) !== 'in_progress'),
     [filteredTopLevelTasks],
   );
 
   const parentCandidates = useMemo(
-    () => topLevelTasks.filter((task) => task.id !== '_friday'),
+    () => topLevelTasks.filter((task) => task.id !== COORDINATOR_TASK_ID),
     [topLevelTasks],
   );
 
   const isArchivedSectionOpen = (hasSearchQuery && archivedTasks.length > 0) || archivedSectionExpanded;
 
   const handleToggleTaskStatus = async (targetTask: WorkbenchTask) => {
-    if (targetTask.id === '_friday') return;
+    if (targetTask.id === COORDINATOR_TASK_ID) return;
     if (pendingStatusTaskIdsRef.current.has(targetTask.id)) return;
     const nextStatus: WorkbenchTaskStatus = normalizeTaskStatus(targetTask.status) === 'done'
       ? 'in_progress'
@@ -453,7 +458,7 @@ export default function SidebarTaskList({
             key: 'task:local:_friday',
             kind: 'owner',
             nodeId: LOCAL_NODE_ID,
-            taskId: '_friday',
+            taskId: COORDINATOR_TASK_ID,
             label: task.title,
           },
           groupChat.members,
@@ -479,7 +484,7 @@ export default function SidebarTaskList({
           type="button"
           title={`${task.title}（统筹助手 · 置顶）`}
           onClick={() => {
-            selectTaskOnNode('_friday', LOCAL_NODE_ID);
+            selectTaskOnNode(COORDINATOR_TASK_ID, LOCAL_NODE_ID);
             const firstSession = task.sessions[0];
             if (firstSession) {
               const fallbackTitle = sessionTitleById.get(firstSession.id) || firstSession.id.slice(0, 12);
@@ -487,7 +492,7 @@ export default function SidebarTaskList({
               const sessionPayload = displayLabel !== firstSession.id.slice(0, 12)
                 ? { ...firstSession, label: displayLabel }
                 : firstSession;
-              workspaceActions.openTaskSession(sessionPayload, fallbackRepo, '_friday', LOCAL_NODE_ID);
+              workspaceActions.openTaskSession(sessionPayload, fallbackRepo, COORDINATOR_TASK_ID, LOCAL_NODE_ID);
             }
           }}
           className="flex shrink-0 items-center gap-1.5 text-left"
@@ -524,11 +529,11 @@ export default function SidebarTaskList({
                 title={`${baseTitle} · ${session.provider.toUpperCase()}`}
                 onClick={(event) => {
                   event.stopPropagation();
-                  selectTaskOnNode('_friday', LOCAL_NODE_ID);
+                  selectTaskOnNode(COORDINATOR_TASK_ID, LOCAL_NODE_ID);
                   const sessionPayload = displayLabel !== session.id.slice(0, 12)
                     ? { ...session, label: displayLabel }
                     : session;
-                  workspaceActions.openTaskSession(sessionPayload, fallbackRepo, '_friday', LOCAL_NODE_ID);
+                  workspaceActions.openTaskSession(sessionPayload, fallbackRepo, COORDINATOR_TASK_ID, LOCAL_NODE_ID);
                 }}
                 className={`inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[10px] leading-tight transition-colors ${
                   isSessionActive
@@ -566,7 +571,7 @@ export default function SidebarTaskList({
                 event.stopPropagation();
                 void groupChat
                   .startDmChannel({
-                    toTaskId: '_friday',
+                    toTaskId: COORDINATOR_TASK_ID,
                     toNodeId: LOCAL_NODE_ID,
                   })
                   .then((channel) => {

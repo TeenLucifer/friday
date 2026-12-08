@@ -92,8 +92,8 @@ const SAMPLE_TASKS: WorkbenchTask[] = [
     createdAt: '2026-12-04T00:00:00.000Z',
     updatedAt: '2026-12-04T00:00:00.000Z',
     checklist: { done: 0, total: 0 },
-    taskDir: '/Users/wangjintao/workbench/tasks/task-1',
-    readmePath: '/Users/wangjintao/workbench/tasks/task-1/README.md',
+    taskDir: '/Users/dev/workbench/tasks/task-1',
+    readmePath: '/Users/dev/workbench/tasks/task-1/README.md',
     files: [],
   },
 ];
@@ -139,9 +139,6 @@ vi.mock('@/modules/group-chat', async () => {
       selectChannel: vi.fn(),
       startDmChannel: mockStartDmChannel,
       openGroupChat: mockOpenGroupChat,
-      openSidebar: mockOpenGroupChat,
-      closeSidebar: vi.fn(),
-      toggleSidebar: vi.fn(),
       setPanelActive: vi.fn(),
       registerOpenGroupChatPanel: vi.fn(() => () => undefined),
       refreshChannels: mockRefreshChannels,
@@ -169,7 +166,7 @@ vi.mock('@/modules/tasks', () => ({
     activeNodeId: 'local',
     focusedNodeId: 'local',
     availableRepos: [],
-    workbenchRoot: '/Users/wangjintao/workbench',
+    workbenchRoot: '/Users/dev/workbench',
     workbenchProjectId: 'p1',
     selectedTaskId: 'task-1',
     setSelectedTaskId: vi.fn(),
@@ -212,9 +209,9 @@ vi.mock('@/modules/tasks', () => ({
 
 vi.mock('@/modules/nodes', () => ({
   useNodes: () => ({
-    nodes: [{ id: 'local', displayName: '本机', isLocal: true, status: 'online' }],
+    nodes: [{ id: 'local', displayName: '本机', isLocal: true, status: 'online', platform: 'darwin' }],
     activeNodeId: 'local',
-    activeNode: { id: 'local', displayName: '本机', isLocal: true, status: 'online' },
+    activeNode: { id: 'local', displayName: '本机', isLocal: true, status: 'online', platform: 'darwin' },
     setActiveNodeId: vi.fn(),
     refreshNodes: vi.fn(),
   }),
@@ -440,7 +437,6 @@ test('Mobile SidebarContent retains top segmented [ 聊天 | 团队 | 项目 ] s
 
 test('SidebarActivityRail trims upper navigation to 3 core icons (Chat -> Team -> Projects) without search button and normalizes legacy kanban mode', () => {
   const onSelectMode = vi.fn();
-  const onOpenKanban = vi.fn();
   const onOpenQuotaBoard = vi.fn();
   const onNewTerminal = vi.fn();
   const onToggleSidebar = vi.fn();
@@ -455,7 +451,6 @@ test('SidebarActivityRail trims upper navigation to 3 core icons (Chat -> Team -
       activeMode="agents"
       sidebarVisible
       onSelectMode={onSelectMode}
-      onOpenKanban={onOpenKanban}
       onOpenQuotaBoard={onOpenQuotaBoard}
       onNewTerminal={onNewTerminal}
       onToggleSidebar={onToggleSidebar}
@@ -499,10 +494,9 @@ test('SidebarActivityRail trims upper navigation to 3 core icons (Chat -> Team -
   assert.ok(switcherMenu.className.includes('left-[calc(100%+6px)]'));
   fireEvent.click(nodeSwitcherTrigger);
 
-  // Clicking Projects switches to tasks AND opens/focuses Kanban automatically.
+  // Clicking Projects switches to tasks (ProjectSidebarRegion handles opening Kanban).
   fireEvent.click(screen.getByTestId('rail-mode-tasks'));
   assert.equal(onSelectMode.mock.calls[0]?.[0], 'tasks');
-  assert.equal(onOpenKanban.mock.calls.length, 1);
 
   fireEvent.click(screen.getByTestId('rail-mode-agents'));
   assert.equal(onSelectMode.mock.calls[1]?.[0], 'agents');
@@ -520,7 +514,6 @@ test('SidebarActivityRail trims upper navigation to 3 core icons (Chat -> Team -
       activeMode="agents"
       sidebarVisible={false}
       onSelectMode={onSelectMode}
-      onOpenKanban={onOpenKanban}
       onNewTerminal={onNewTerminal}
       onToggleSidebar={onToggleSidebar}
     />,

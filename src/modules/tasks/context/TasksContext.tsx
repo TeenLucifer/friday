@@ -8,9 +8,15 @@ import {
   resolveRepoPath,
   type BoardTaskStatus,
 } from '@/modules/tasks/utils/taskBoardApi';
-import { ApiRequestError, api, readApiJson } from '@/shared/api';
+import { ApiRequestError, api, fetchDeduplicatedGitStatus, readApiJson } from '@/shared/api';
 import { useWebSocket } from '@/shared/context/WebSocketContext';
-import { isRemoteNodeId, LOCAL_NODE_ID, normalizeNodeId } from '@/shared/nodeRouting';
+import {
+  COORDINATOR_TASK_ID,
+  isRemoteNodeId,
+  LOCAL_NODE_ID,
+  normalizeNodeId,
+  normalizePathKey,
+} from '@/shared/nodeRouting';
 import type {
   GitStatusResponse,
   LLMProvider,
@@ -262,8 +268,6 @@ export function TasksProvider({ children }: { children: ReactNode }) {
     return snapshotsRef.current[key] ?? EMPTY_SNAPSHOT;
   }, []);
 
-  const normalizeDrawerPath = (raw: string) => raw.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
-
   const openRepoDrawer = useCallback((target: TaskRepoDrawerTarget | null) => {
     setActiveRepoDrawer(target ? { ...target, nodeId: normalizeNodeId(target.nodeId) } : null);
   }, []);
@@ -276,7 +280,7 @@ export function TasksProvider({ children }: { children: ReactNode }) {
     setActiveRepoDrawer((current) => (
       current
         && normalizeNodeId(current.nodeId) === normalizedTarget.nodeId
-        && normalizeDrawerPath(current.path) === normalizeDrawerPath(normalizedTarget.path)
+        && normalizePathKey(current.path) === normalizePathKey(normalizedTarget.path)
         ? null
         : normalizedTarget
     ));
@@ -295,7 +299,7 @@ export function TasksProvider({ children }: { children: ReactNode }) {
   }, [toggleRepoDrawer]);
 
   const setFocusedTask = useCallback((taskId: string | null, nodeId?: string) => {
-    const resolvedNodeId = taskId === '_friday'
+    const resolvedNodeId = taskId === COORDINATOR_TASK_ID
       ? LOCAL_NODE_ID
       : normalizeNodeId(nodeId ?? activeNodeIdRef.current);
     setFocusedNodeId(resolvedNodeId);
@@ -309,7 +313,7 @@ export function TasksProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const setSelectedTaskId = useCallback((taskId: string | null) => {
-    setFocusedTask(taskId, taskId === '_friday' ? LOCAL_NODE_ID : activeNodeIdRef.current);
+    setFocusedTask(taskId, taskId === COORDINATOR_TASK_ID ? LOCAL_NODE_ID : activeNodeIdRef.current);
   }, [setFocusedTask]);
 
   const fetchTasksForNode = useCallback(async (targetNodeId: string, options?: { includeArchived?: boolean }) => {
@@ -336,7 +340,7 @@ export function TasksProvider({ children }: { children: ReactNode }) {
       // Global single coordinator rule: ignore remote _friday so only local _friday is pinned.
       const normalizedTasks = payload.tasks
         .map(normalizeWorkbenchTask)
-        .filter((task) => normalizedNode === LOCAL_NODE_ID || task.id !== '_friday');
+        .filter((task) => normalizedNode === LOCAL_NODE_ID || task.id !== COORDINATOR_TASK_ID);
 
       const nextNodeSnapshot: NodeTaskSnapshot = {
         tasks: normalizedTasks,
@@ -362,7 +366,7 @@ export function TasksProvider({ children }: { children: ReactNode }) {
 
       if (normalizedNode === activeNodeIdRef.current) {
         setSelectedTaskIdState((current) => {
-          if (current === '_friday') return current;
+          if (current === COORDINATOR_TASK_ID) return current;
           if (current && normalizedTasks.some((task) => task.id === current)) return current;
           return normalizedTasks[0]?.id ?? null;
         });
@@ -507,7 +511,7 @@ export function TasksProvider({ children }: { children: ReactNode }) {
   const focusedSnapshot = snapshotsByNode[focusedNodeId] ?? activeSnapshot;
 
   const localFridayTask = useMemo(
-    () => localSnapshot.tasks.find((task) => task.id === '_friday') ?? null,
+    () => localSnapshot.tasks.find((task) => task.id === COORDINATOR_TASK_ID) ?? null,
     [localSnapshot.tasks],
   );
 
@@ -527,6 +531,8 @@ export function TasksProvider({ children }: { children: ReactNode }) {
     const snap = snapshotsRef.current[targetNodeId];
     if (!snap?.workbenchProjectId || !focusedLinkedRepoKey || snap.isOffline) return;
     let disposed = false;
+    let lastFocusFetchAt = 0;
+    const FOCUS_COOLDOWN_MS = 3_000;
     const repoNames = focusedLinkedRepoKey.split('\n').filter(Boolean);
     const wbProjectId = snap.workbenchProjectId;
     const wbRoot = snap.workbenchRoot;
@@ -539,10 +545,10 @@ export function TasksProvider({ children }: { children: ReactNode }) {
           const repoPath = resolveRepoPath(repoName, availRepos, wbRoot);
           if (!repoPath) return;
           try {
-            const response = await api.git.status(wbProjectId, {}, repoPath, targetNodeId);
-            if (!response.ok) return;
-            const status = await response.json() as GitStatusResponse;
-            if (status.error || status.notGitRepository) return;
+            const status = await fetchDeduplicatedGitStatus(wbProjectId, repoPath, targetNodeId, {
+              statusFetcher: api.git.status,
+            });
+            if (!status || status.error || status.notGitRepository) return;
             const deletedSet = new Set(status.deleted ?? []);
             const addedSet = new Set([...(status.added ?? []), ...(status.untracked ?? [])]);
             const modifiedSet = new Set((status.modified ?? []).filter((f) => !deletedSet.has(f) && !addedSet.has(f)));
@@ -581,7 +587,12 @@ export function TasksProvider({ children }: { children: ReactNode }) {
     const timer = window.setInterval(() => {
       if (!document.hidden) void fetchCounts();
     }, 15_000);
-    const onFocus = () => { void fetchCounts(); };
+    const onFocus = () => {
+      const now = Date.now();
+      if (now - lastFocusFetchAt < FOCUS_COOLDOWN_MS) return;
+      lastFocusFetchAt = now;
+      void fetchCounts();
+    };
     window.addEventListener('focus', onFocus);
     return () => {
       disposed = true;
@@ -616,7 +627,7 @@ export function TasksProvider({ children }: { children: ReactNode }) {
   }, [setFocusedTask, upsertTaskState]);
 
   const updateTask = useCallback<TasksContextValue['updateTask']>(async (taskId, patch, nodeId) => {
-    const targetNode = taskId === '_friday'
+    const targetNode = taskId === COORDINATOR_TASK_ID
       ? LOCAL_NODE_ID
       : normalizeNodeId(nodeId ?? activeNodeIdRef.current);
 
@@ -667,7 +678,7 @@ export function TasksProvider({ children }: { children: ReactNode }) {
   );
 
   const bindSession = useCallback<TasksContextValue['bindSession']>(async (taskId, binding, nodeId) => {
-    const targetNode = taskId === '_friday'
+    const targetNode = taskId === COORDINATOR_TASK_ID
       ? LOCAL_NODE_ID
       : normalizeNodeId(nodeId ?? activeNodeIdRef.current);
     const data = await readApiJson<{ task: WorkbenchTask }>(await api.tasks.bindSession(taskId, binding, targetNode));
@@ -677,7 +688,7 @@ export function TasksProvider({ children }: { children: ReactNode }) {
 
   const renameSession = useCallback<TasksContextValue['renameSession']>(
     async (taskId, sessionId, label, provider, nodeId) => {
-      const targetNode = taskId === '_friday'
+      const targetNode = taskId === COORDINATOR_TASK_ID
         ? LOCAL_NODE_ID
         : normalizeNodeId(nodeId ?? activeNodeIdRef.current);
       const trimmed = label.trim();
@@ -723,7 +734,7 @@ export function TasksProvider({ children }: { children: ReactNode }) {
   );
 
   const unbindSession = useCallback<TasksContextValue['unbindSession']>(async (taskId, sessionId, provider, nodeId) => {
-    const targetNode = taskId === '_friday'
+    const targetNode = taskId === COORDINATOR_TASK_ID
       ? LOCAL_NODE_ID
       : normalizeNodeId(nodeId ?? activeNodeIdRef.current);
     const data = await readApiJson<{ task: WorkbenchTask }>(
@@ -734,7 +745,7 @@ export function TasksProvider({ children }: { children: ReactNode }) {
   }, [upsertTaskState]);
 
   const addChecklistItem = useCallback<TasksContextValue['addChecklistItem']>(async (taskId, payload, nodeId) => {
-    const targetNode = taskId === '_friday'
+    const targetNode = taskId === COORDINATOR_TASK_ID
       ? LOCAL_NODE_ID
       : normalizeNodeId(nodeId ?? activeNodeIdRef.current);
     const data = await readApiJson<{ task: WorkbenchTask }>(
@@ -746,7 +757,7 @@ export function TasksProvider({ children }: { children: ReactNode }) {
 
   const updateChecklistItem = useCallback<TasksContextValue['updateChecklistItem']>(
     async (taskId, itemId, patchBody, nodeId) => {
-      const targetNode = taskId === '_friday'
+      const targetNode = taskId === COORDINATOR_TASK_ID
         ? LOCAL_NODE_ID
         : normalizeNodeId(nodeId ?? activeNodeIdRef.current);
 
@@ -798,7 +809,7 @@ export function TasksProvider({ children }: { children: ReactNode }) {
 
   const deleteChecklistItem = useCallback<TasksContextValue['deleteChecklistItem']>(
     async (taskId, itemId, nodeId) => {
-      const targetNode = taskId === '_friday'
+      const targetNode = taskId === COORDINATOR_TASK_ID
         ? LOCAL_NODE_ID
         : normalizeNodeId(nodeId ?? activeNodeIdRef.current);
       const data = await readApiJson<{ task: WorkbenchTask }>(
@@ -811,7 +822,7 @@ export function TasksProvider({ children }: { children: ReactNode }) {
   );
 
   const addArtifact = useCallback<TasksContextValue['addArtifact']>(async (taskId, payload, nodeId) => {
-    const targetNode = taskId === '_friday'
+    const targetNode = taskId === COORDINATOR_TASK_ID
       ? LOCAL_NODE_ID
       : normalizeNodeId(nodeId ?? activeNodeIdRef.current);
     const data = await readApiJson<{ task: WorkbenchTask }>(
@@ -822,7 +833,7 @@ export function TasksProvider({ children }: { children: ReactNode }) {
   }, [upsertTaskState]);
 
   const deleteArtifact = useCallback<TasksContextValue['deleteArtifact']>(async (taskId, artifactId, nodeId) => {
-    const targetNode = taskId === '_friday'
+    const targetNode = taskId === COORDINATOR_TASK_ID
       ? LOCAL_NODE_ID
       : normalizeNodeId(nodeId ?? activeNodeIdRef.current);
     const data = await readApiJson<{ task: WorkbenchTask }>(

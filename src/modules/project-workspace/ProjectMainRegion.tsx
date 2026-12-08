@@ -12,8 +12,6 @@ function ProjectMainRegion({
     projects,
     selectedProject,
     selectedSession,
-    activeTab,
-    setActiveTab,
     setSidebarOpen,
     isLoadingProjects,
     openSettings,
@@ -38,8 +36,6 @@ function ProjectMainRegion({
       projects={projects}
       selectedProject={selectedProject}
       selectedSession={selectedSession}
-      activeTab={activeTab}
-      setActiveTab={setActiveTab}
       isMobile={isMobile}
       onMenuClick={handleOpenSidebar}
       isLoading={isLoadingProjects}

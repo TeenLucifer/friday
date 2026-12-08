@@ -11,16 +11,17 @@ import {
 import { FolderBrowserModal } from '@/shared/folder-browser';
 import { useTasks, type RepoGitSummary } from '@/modules/tasks/context/TasksContext';
 import { getRepoDisplayLabel, resolveRepoPath } from '@/modules/tasks/utils/taskBoardApi';
-import { isRemoteNodeId, LOCAL_NODE_ID, normalizeNodeId } from '@/shared/nodeRouting';
+import {
+  isRemoteNodeId,
+  LOCAL_NODE_ID,
+  normalizeNodeId,
+  normalizePathKey,
+} from '@/shared/nodeRouting';
 import type { LLMProvider, WorkbenchRepoInfo, WorkbenchTask } from '@/shared/types';
 
 const EMPTY_TASKS: WorkbenchTask[] = [];
 const EMPTY_REPOS: WorkbenchRepoInfo[] = [];
 const EMPTY_GIT_SUMMARIES: Record<string, RepoGitSummary> = {};
-
-function normalizePathKey(raw: string): string {
-  return raw.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
-}
 
 function normalizeSelectedRepoPath(raw: string): string {
   const trimmed = raw.trim();

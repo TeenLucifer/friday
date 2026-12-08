@@ -3,6 +3,7 @@ export {
   default as SidebarActivityRail,
   normalizeSidebarMode,
   resolveActiveRailItem,
+  resolveSidebarSyncForDockPanel,
   type ActiveRailItem,
   type SidebarActivityRailProps,
   type SidebarMode,

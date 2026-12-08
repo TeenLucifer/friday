@@ -32,9 +32,10 @@ export type ResolvedArtifactTarget = {
 };
 
 const WINDOWS_DRIVE_PATH_REGEX = /^[A-Za-z]:[\\/]/;
-const MAC_USERS_PATH_REGEX = /^\/Users\//;
+const POSIX_HOME_PATH_REGEX = /^\/(?:Users|home)\//;
 const WINDOWS_NODE_HINT_REGEX = /(?:^|[^a-z])win(?:dows)?|\b(?:desktop|laptop)-[a-z0-9-]+/i;
 const MAC_NODE_HINT_REGEX = /(?:^|[^a-z])(?:mac(?:book|os)?|darwin|imac|mbp|mba)(?:$|[^a-z])/i;
+const LINUX_NODE_HINT_REGEX = /(?:^|[^a-z])(?:linux|ubuntu|debian|fedora|centos|arch)(?:$|[^a-z])/i;
 
 /** Returns true when a node's metadata indicates a Windows host (preferring authoritative `platform`). */
 export function isWindowsRoutingNode(node: ArtifactRoutingNode | null | undefined): boolean {
@@ -70,6 +71,23 @@ function isMacRoutingNode(node: ArtifactRoutingNode | null | undefined): boolean
   );
 }
 
+/** Returns true when a node's metadata indicates a Linux host (preferring authoritative `platform`). */
+function isLinuxRoutingNode(node: ArtifactRoutingNode | null | undefined): boolean {
+  if (!node) return false;
+  const normalizedPlatform = node.platform?.trim().toLowerCase();
+  if (normalizedPlatform) {
+    return normalizedPlatform === 'linux';
+  }
+  return (
+    LINUX_NODE_HINT_REGEX.test(node.displayName || '')
+    || LINUX_NODE_HINT_REGEX.test(node.name || '')
+    || LINUX_NODE_HINT_REGEX.test(node.hostname || '')
+    || LINUX_NODE_HINT_REGEX.test(node.machineName || '')
+    || LINUX_NODE_HINT_REGEX.test(node.remoteHostname || '')
+    || LINUX_NODE_HINT_REGEX.test(node.id)
+  );
+}
+
 /** Detects whether the current `'local'` client host is running Windows. */
 export function isLocalNodeWindows(
   nodes: readonly ArtifactRoutingNode[],
@@ -91,9 +109,14 @@ export function isWindowsDrivePath(filePath: string): boolean {
   return WINDOWS_DRIVE_PATH_REGEX.test(filePath.trim());
 }
 
-/** Returns true when a file path starts with the macOS `/Users/` prefix. */
+/** Returns true when a file path starts with a POSIX home prefix (`/Users/` on macOS or `/home/` on Linux). */
+export function isPosixHomePath(filePath: string): boolean {
+  return POSIX_HOME_PATH_REGEX.test(filePath.trim());
+}
+
+/** Alias retained for callers checking macOS/POSIX `/Users/` or `/home/` home paths. */
 export function isMacUsersPath(filePath: string): boolean {
-  return MAC_USERS_PATH_REGEX.test(filePath.trim());
+  return isPosixHomePath(filePath);
 }
 
 /** Merges paired Hub nodes from `useNodes()` with group member node metadata, deduplicated by node ID. */
@@ -138,7 +161,7 @@ export function mergeRoutingNodes(
   return merged;
 }
 
-/** Picks the best paired remote node for cross-machine Windows artifacts (online + Windows-hinted first). */
+/** Picks the unique paired remote Windows node for cross-machine Windows artifacts; returns null when multiple Windows remotes are ambiguous. */
 export function pickPreferredRemoteNodeId(nodes: readonly ArtifactRoutingNode[]): string | null {
   const remoteNodes = nodes.filter(
     (node) => !node.isLocal && normalizeNodeId(node.id) !== LOCAL_NODE_ID,
@@ -147,12 +170,21 @@ export function pickPreferredRemoteNodeId(nodes: readonly ArtifactRoutingNode[])
 
   const onlineNodes = remoteNodes.filter((node) => node.status === 'online');
   const pool = onlineNodes.length > 0 ? onlineNodes : remoteNodes;
-  const preferred = pool.find(isWindowsRoutingNode) ?? pool[0];
-  return preferred ? normalizeNodeId(preferred.id) : null;
+  const windowsCandidates = pool.filter(isWindowsRoutingNode);
+  if (windowsCandidates.length === 1) {
+    return normalizeNodeId(windowsCandidates[0].id);
+  }
+  if (windowsCandidates.length > 1) {
+    return null;
+  }
+  return pool.length === 1 ? normalizeNodeId(pool[0].id) : null;
 }
 
-/** Picks the best paired non-Windows remote node for cross-machine macOS artifacts (online + Mac-hinted first). */
-export function pickPreferredNonWindowsRemoteNodeId(nodes: readonly ArtifactRoutingNode[]): string | null {
+/** Picks the unique paired non-Windows remote node for cross-machine POSIX artifacts (`/Users/` or `/home/`). */
+export function pickPreferredNonWindowsRemoteNodeId(
+  nodes: readonly ArtifactRoutingNode[],
+  artifactPath?: string,
+): string | null {
   const remoteNonWindows = nodes.filter(
     (node) =>
       !node.isLocal
@@ -163,8 +195,17 @@ export function pickPreferredNonWindowsRemoteNodeId(nodes: readonly ArtifactRout
 
   const onlineNodes = remoteNonWindows.filter((node) => node.status === 'online');
   const pool = onlineNodes.length > 0 ? onlineNodes : remoteNonWindows;
-  const preferred = pool.find(isMacRoutingNode) ?? pool[0];
-  return preferred ? normalizeNodeId(preferred.id) : null;
+  const trimmedPath = artifactPath?.trim() ?? '';
+  if (trimmedPath.startsWith('/home/')) {
+    const linuxCandidates = pool.filter(isLinuxRoutingNode);
+    if (linuxCandidates.length === 1) return normalizeNodeId(linuxCandidates[0].id);
+    if (linuxCandidates.length > 1) return null;
+  } else {
+    const macCandidates = pool.filter(isMacRoutingNode);
+    if (macCandidates.length === 1) return normalizeNodeId(macCandidates[0].id);
+    if (macCandidates.length > 1) return null;
+  }
+  return pool.length === 1 ? normalizeNodeId(pool[0].id) : null;
 }
 
 /**
@@ -192,7 +233,7 @@ export function resolveArtifactNodeId(
   const localIsWindows = isLocalNodeWindows(nodes, options?.localWorkbenchRoot);
   const baseNode = nodes.find((node) => normalizeNodeId(node.id) === baseNodeId);
 
-  if (isMacUsersPath(cleanPath)) {
+  if (isPosixHomePath(cleanPath)) {
     if (baseNodeId !== LOCAL_NODE_ID) {
       if (!isWindowsRoutingNode(baseNode)) {
         return baseNodeId;
@@ -200,12 +241,12 @@ export function resolveArtifactNodeId(
       if (!localIsWindows) {
         return LOCAL_NODE_ID;
       }
-      return pickPreferredNonWindowsRemoteNodeId(nodes) ?? baseNodeId;
+      return pickPreferredNonWindowsRemoteNodeId(nodes, cleanPath) ?? baseNodeId;
     }
     if (!localIsWindows) {
       return LOCAL_NODE_ID;
     }
-    return pickPreferredNonWindowsRemoteNodeId(nodes) ?? baseNodeId;
+    return pickPreferredNonWindowsRemoteNodeId(nodes, cleanPath) ?? baseNodeId;
   }
 
   if (isWindowsDrivePath(cleanPath)) {

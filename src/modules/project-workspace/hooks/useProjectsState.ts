@@ -2,14 +2,15 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { NavigateFunction } from 'react-router-dom';
 
 import { api, readApiJson } from '@/shared/api';
-import type { ServerEvent,
-  AppTab,
+import type {
+  IsSessionProcessing,
   LLMProvider,
   LoadingProgress,
   Project,
-  ProjectSession,IsSessionProcessing } from '@/shared/types';
+  ProjectSession,
+  ServerEvent,
+} from '@/shared/types';
 import { mergeProjectSelectionMetadata } from '@/modules/project-workspace/utils/projectSelectionMetadata';
-import { readSelectedProvider } from '@/shared/selectedProvider';
 
 type UseProjectsStateArgs = {
   sessionId?: string;
@@ -54,45 +55,9 @@ type RegisterOptimisticSessionArgs = {
   summary?: string | null;
 };
 
-/**
- * Shape of `GET /api/providers/sessions/:sessionId` — the authoritative
- * session → owning-project resolution used when a `/session/<id>` URL points
- * at a session that is not present in the paginated project payloads.
- */
-type SessionDetailsApiPayload = {
-  data?: {
-    sessionId?: string;
-    provider?: string;
-    summary?: string;
-    createdAt?: string | null;
-    lastActivity?: string | null;
-    project?: {
-      projectId?: string;
-      path?: string;
-      fullPath?: string;
-      displayName?: string;
-      isStarred?: boolean;
-    } | null;
-  };
-};
-
 type ProjectSessionPage = Pick<Project, 'sessions' | 'sessionMeta'>;
 
-const DEFAULT_PROVIDER: LLMProvider = 'claude';
-
 const serialize = (value: unknown) => JSON.stringify(value ?? null);
-
-const getSessionProvider = (session: ProjectSession): LLMProvider => {
-  const provider = session.__provider ?? session.provider;
-  return typeof provider === 'string' && provider.trim()
-    ? provider as LLMProvider
-    : DEFAULT_PROVIDER;
-};
-
-const normalizeSessionProvider = (session: ProjectSession): ProjectSession => ({
-  ...session,
-  __provider: getSessionProvider(session),
-});
 
 const projectsHaveChanges = (
   prevProjects: Project[],
@@ -377,24 +342,6 @@ const renameSessionInProject = (project: Project, sessionIdToRename: string, sum
   return changed ? { ...project, sessions: nextSessions } : project;
 };
 
-const VALID_TABS: Set<string> = new Set(['shell', 'files', 'git', 'tasks', 'browser']);
-
-const isValidTab = (tab: string): tab is AppTab => {
-  return VALID_TABS.has(tab) || tab.startsWith('plugin:');
-};
-
-const readPersistedTab = (): AppTab => {
-  try {
-    const stored = localStorage.getItem('activeTab');
-    if (stored && isValidTab(stored)) {
-      return stored as AppTab;
-    }
-  } catch {
-    // localStorage unavailable
-  }
-  return 'shell';
-};
-
 export function useProjectsState({
   sessionId,
   navigate,
@@ -415,21 +362,12 @@ export function useProjectsState({
   useEffect(() => {
     try { localStorage.setItem('cloudcli.unread-sessions', JSON.stringify([...attentionSessionIds])); } catch { /* Reading replies still works without storage. */ }
   }, [attentionSessionIds]);
-  const [activeTab, setActiveTab] = useState<AppTab>(readPersistedTab);
-
-  useEffect(() => {
-    try {
-      localStorage.setItem('activeTab', activeTab);
-    } catch {
-      // Silently ignore storage errors
-    }
-  }, [activeTab]);
 
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [isLoadingProjects, setIsLoadingProjects] = useState(true);
   const [loadingProgress, setLoadingProgress] = useState<LoadingProgress | null>(null);
   const [showSettings, setShowSettings] = useState(false);
-  const [settingsInitialTab, setSettingsInitialTab] = useState('agents');
+  const [settingsInitialTab, setSettingsInitialTab] = useState('appearance');
   // Monotonic counter incremented on every explicit sidebar session click so re-selecting an already active session focuses its dock tab.
   const [sessionSelectTrigger, setSessionSelectTrigger] = useState(0);
   /**
@@ -479,10 +417,6 @@ export function useProjectsState({
   selectedProjectRef.current = selectedProject;
   const projectsRef = useRef(projects);
   projectsRef.current = projects;
-  const sessionIdRef = useRef(sessionId);
-  sessionIdRef.current = sessionId;
-  /** URL session id whose backend lookup already ran (or is in flight) — one attempt per id. */
-  const sessionLookupRef = useRef<string | null>(null);
   /**
    * Generation of the newest `/api/projects` request. Several independent
    * triggers call refreshProjectsSilently (a rename, a service-worker
@@ -492,10 +426,6 @@ export function useProjectsState({
    * same payload — the workspace header and document title.
    */
   const projectsRequestIdRef = useRef(0);
-
-  useEffect(() => {
-    sessionLookupRef.current = null;
-  }, [sessionId]);
 
   const markSessionAttention = useCallback((targetSessionId?: string | null) => {
     if (!targetSessionId) {
@@ -672,7 +602,7 @@ export function useProjectsState({
     ));
   }, []);
 
-  const openSettings = useCallback((tab = 'tools') => {
+  const openSettings = useCallback((tab = 'appearance') => {
     setSettingsInitialTab(tab);
     setShowSettings(true);
   }, []);
@@ -863,136 +793,6 @@ export function useProjectsState({
     clearSessionAttention(selectedSession?.id ?? sessionId ?? null);
   }, [clearSessionAttention, selectedSession?.id, sessionId]);
 
-  useEffect(() => {
-    if (!sessionId) {
-      return;
-    }
-
-    // Project membership is resolved through `projectId` after the migration.
-    for (const project of projects) {
-      const match = project.sessions?.find((session) => session.id === sessionId);
-      if (match) {
-        const normalizedSession = normalizeSessionProvider(match);
-        const shouldUpdateProject = selectedProject?.projectId !== project.projectId;
-        const shouldUpdateSession =
-          selectedSession?.id !== sessionId || selectedSession.__provider !== normalizedSession.__provider;
-
-        if (shouldUpdateProject) {
-          setSelectedProject(project);
-        }
-        if (shouldUpdateSession) {
-          setSelectedSession(normalizedSession);
-        }
-        return;
-      }
-    }
-
-    if (selectedSession?.id === sessionId) {
-      return;
-    }
-
-    // Session id is in the URL but not present on any loaded project payload.
-    // The payloads are paginated (only each project's first session page is
-    // loaded), so this is normal for deep links to older sessions. Never guess
-    // the owning project from local state — that used to bind the session to
-    // whatever project happened to be selected. Ask the backend instead; one
-    // lookup per URL id.
-    if (sessionLookupRef.current === sessionId) {
-      return;
-    }
-    sessionLookupRef.current = sessionId;
-
-    void (async () => {
-      let details: SessionDetailsApiPayload['data'] | null = null;
-      try {
-        const response = await api.sessionDetails(sessionId);
-        if (response.ok) {
-          const payload = (await response.json()) as SessionDetailsApiPayload;
-          details = payload.data ?? null;
-        }
-      } catch (error) {
-        console.error(`Error resolving session ${sessionId}:`, error);
-      }
-
-      // The user navigated elsewhere while the lookup was in flight.
-      if (sessionIdRef.current !== sessionId) {
-        return;
-      }
-
-      if (!details) {
-        // Unknown session id (or lookup failed). Fall back to the legacy
-        // behavior: host a placeholder under the currently selected project so
-        // chat state stays alive (without a `selectedSession`, chat clears
-        // `currentSessionId` and stops reading the session store).
-        const fallbackProject = selectedProjectRef.current;
-        if (!fallbackProject || selectedSessionRef.current?.id === sessionId) {
-          return;
-        }
-
-        setSelectedSession({
-          id: sessionId,
-          __provider: readSelectedProvider(),
-          __projectId: fallbackProject.projectId,
-          summary: '',
-        });
-        return;
-      }
-
-      // The URL carried a provider-native alias id: swap it for the canonical
-      // app-facing id and let this effect re-run against the new URL.
-      if (typeof details.sessionId === 'string' && details.sessionId && details.sessionId !== sessionId) {
-        navigate(`/session/${details.sessionId}`, { replace: true });
-        return;
-      }
-
-      const resolvedProjectId = details.project?.projectId;
-      if (resolvedProjectId) {
-        setSelectedProject((previousProject) => {
-          if (previousProject?.projectId === resolvedProjectId) {
-            return previousProject;
-          }
-
-          const loadedProject = projectsRef.current.find(
-            (candidate) => candidate.projectId === resolvedProjectId,
-          );
-          if (loadedProject) {
-            return loadedProject;
-          }
-
-          // Owning project is not in the active project list (e.g. archived):
-          // synthesize a minimal entry so the chat view still gets its paths.
-          return {
-            projectId: resolvedProjectId,
-            path: details.project?.path ?? details.project?.fullPath ?? '',
-            fullPath: details.project?.fullPath ?? details.project?.path ?? '',
-            displayName: details.project?.displayName ?? '',
-            isStarred: Boolean(details.project?.isStarred),
-            sessions: [],
-            sessionMeta: { hasMore: false, total: 0 },
-          };
-        });
-      }
-
-      const resolvedSession: ProjectSession = {
-        id: sessionId,
-        summary: details.summary ?? '',
-        createdAt: details.createdAt ?? undefined,
-        lastActivity: details.lastActivity ?? undefined,
-        __provider:
-          typeof details.provider === 'string' && details.provider.trim()
-            ? (details.provider as LLMProvider)
-            : readSelectedProvider(),
-        __projectId: resolvedProjectId,
-      };
-
-      setSelectedSession((previousSession) =>
-        previousSession?.id === sessionId
-          ? { ...previousSession, ...resolvedSession }
-          : resolvedSession,
-      );
-    })();
-  }, [navigate, sessionId, projects, selectedProject, selectedSession?.id, selectedSession?.__provider]);
-
   const handleProjectSelect = useCallback(
     (project: Project) => {
       setSelectedProject(project);
@@ -1020,8 +820,6 @@ export function useProjectsState({
       setNewSessionTrigger(0);
       setSessionSelectTrigger((previous) => previous + 1);
 
-      setActiveTab('shell');
-
       if (isMobile) {
         // Sessions are tagged with the owning project's DB `projectId` when
         // picked from the sidebar (see useSidebarController); compare against
@@ -1035,7 +833,7 @@ export function useProjectsState({
         }
       }
     },
-    [activeTab, clearSessionAttention, isMobile, selectedProject?.projectId],
+    [clearSessionAttention, isMobile, selectedProject?.projectId],
   );
 
   // Keeps the sidebar highlight synced when the user switches between open dockview session tabs.
@@ -1073,7 +871,6 @@ export function useProjectsState({
     (project: Project) => {
       setSelectedProject(project);
       setSelectedSession(null);
-      setActiveTab('shell');
       setNewSessionTrigger((previous) => previous + 1);
       navigate('/');
 
@@ -1264,43 +1061,29 @@ export function useProjectsState({
     [navigate, selectedProject?.projectId],
   );
 
+  const closeSettings = useCallback(() => {
+    setShowSettings(false);
+  }, []);
+
   const sidebarSharedProps = useMemo(
     () => ({
       projects,
-      selectedProject,
       selectedSession,
-      attentionSessionIds,
-      onProjectSelect: handleProjectSelect,
-      onSessionSelect: handleSessionSelect,
-      onNewSession: handleNewSession,
       onSessionDelete: handleSessionDelete,
-      onLoadMoreSessions: loadMoreProjectSessions,
-      onProjectDelete: handleProjectDelete,
       isLoading: isLoadingProjects,
-      loadingProgress,
-      onRefresh: handleSidebarRefresh,
-      onShowSettings: () => setShowSettings(true),
       showSettings,
       settingsInitialTab,
-      onCloseSettings: () => setShowSettings(false),
+      onCloseSettings: closeSettings,
       isMobile,
     }),
     [
-      attentionSessionIds,
-      handleNewSession,
-      handleProjectDelete,
-      handleProjectSelect,
+      closeSettings,
       handleSessionDelete,
-      loadMoreProjectSessions,
-      handleSessionSelect,
-      handleSidebarRefresh,
       isLoadingProjects,
       isMobile,
-      loadingProgress,
       projects,
-      settingsInitialTab,
-      selectedProject,
       selectedSession,
+      settingsInitialTab,
       showSettings,
     ],
   );
@@ -1309,7 +1092,7 @@ export function useProjectsState({
     projects,
     selectedProject,
     selectedSession,
-    activeTab,
+    attentionSessionIds,
     sidebarOpen,
     isLoadingProjects,
     loadingProgress,
@@ -1317,7 +1100,6 @@ export function useProjectsState({
     settingsInitialTab,
     newSessionTrigger,
     sessionSelectTrigger,
-    setActiveTab,
     setSidebarOpen,
     setShowSettings,
     openSettings,

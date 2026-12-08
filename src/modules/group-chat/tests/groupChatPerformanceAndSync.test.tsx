@@ -32,15 +32,17 @@ vi.mock('@/shared/context/SessionProtectionContext', () => ({
 
 vi.mock('@/shared/api', async (importOriginal) => {
   const actual = (await importOriginal()) as Record<string, unknown>;
-  const actualApi = actual.api as Record<string, unknown>;
-  const actualGroupChat = actualApi.groupChat as Record<string, unknown>;
+  const createApi = actual.createApi as (fn: (...args: unknown[]) => unknown) => Record<string, unknown>;
+  const wrappedFetch = (...args: unknown[]) => mocks.authenticatedFetch(...args);
+  const proxiedApi = createApi(wrappedFetch);
+  const proxiedGroupChat = proxiedApi.groupChat as Record<string, unknown>;
   return {
     ...actual,
-    authenticatedFetch: (...args: unknown[]) => mocks.authenticatedFetch(...args),
+    authenticatedFetch: wrappedFetch,
     api: {
-      ...actualApi,
+      ...proxiedApi,
       groupChat: {
-        ...actualGroupChat,
+        ...proxiedGroupChat,
         listChannels: (...args: unknown[]) => mocks.listChannels(...args),
         listMembers: (...args: unknown[]) => mocks.listMembers(...args),
         listMessages: (...args: unknown[]) => mocks.listMessages(...args),

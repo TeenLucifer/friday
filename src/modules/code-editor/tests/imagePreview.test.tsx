@@ -19,9 +19,9 @@ vi.mock('@/modules/code-editor/hooks/useCodeEditorSettings', () => ({
 
 const chineseImageFile = {
   name: '产品图片.jpg',
-  path: '/Users/wangjintao/workbench/宠物项圈/产品图片.jpg',
+  path: '/Users/dev/workbench/宠物项圈/产品图片.jpg',
   projectId: 'wb-1',
-  projectPath: '/Users/wangjintao/workbench',
+  projectPath: '/Users/dev/workbench',
 };
 
 const originalCreateObjectUrl = URL.createObjectURL;
@@ -60,7 +60,7 @@ test('CodeEditor renders Chinese-filename image via static ImagePreview and prop
   const requestedUrl = String(fetchSpy.mock.calls[0][0]);
   expect(requestedUrl).toContain('/api/file-tree/projects/wb-1/files/content?path=');
   const parsed = new URL(requestedUrl, 'http://127.0.0.1:3001');
-  expect(parsed.searchParams.get('path')).toBe('/Users/wangjintao/workbench/宠物项圈/产品图片.jpg');
+  expect(parsed.searchParams.get('path')).toBe('/Users/dev/workbench/宠物项圈/产品图片.jpg');
 
   // Zoom controls from real react-zoom-pan-pinch render and do not throw when clicked.
   fireEvent.click(screen.getByRole('button', { name: 'filePreview.zoomIn' }));
@@ -74,7 +74,7 @@ test('api.readFileBlob encodes Chinese projectId, Chinese filePath, and remote n
     new Response(new Uint8Array([1, 2, 3]), { status: 200 }),
   );
 
-  await api.readFileBlob('repo:宠物项圈', '/Users/wangjintao/workbench/宠物项圈/产品图片.jpg', {}, 'node-win');
+  await api.readFileBlob('repo:宠物项圈', '/Users/dev/workbench/宠物项圈/产品图片.jpg', {}, 'node-win');
 
   expect(fetchSpy).toHaveBeenCalledTimes(1);
   const requestedUrl = String(fetchSpy.mock.calls[0][0]);
@@ -82,7 +82,7 @@ test('api.readFileBlob encodes Chinese projectId, Chinese filePath, and remote n
     `/api/nodes/node-win/proxy/api/file-tree/projects/${encodeURIComponent('repo:宠物项圈')}/files/content?path=`,
   );
   const parsed = new URL(requestedUrl, 'http://127.0.0.1:3001');
-  expect(parsed.searchParams.get('path')).toBe('/Users/wangjintao/workbench/宠物项圈/产品图片.jpg');
+  expect(parsed.searchParams.get('path')).toBe('/Users/dev/workbench/宠物项圈/产品图片.jpg');
 });
 
 test('CodeEditor shows error fallback instead of mounting ImagePreview with empty src when blob fetch fails', async () => {

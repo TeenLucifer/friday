@@ -3,7 +3,7 @@ import {
   getStoredAuthToken,
   storeAuthToken,
 } from '@/shared/authToken';
-import { withNodeApiPrefix } from '@/shared/nodeRouting';
+import { normalizeNodeId, normalizePathKey, withNodeApiPrefix } from '@/shared/nodeRouting';
 import { IS_PLATFORM } from '@/shared/utils';
 import type {
   FeishuBridgeConfigPatch,
@@ -11,6 +11,7 @@ import type {
   FeishuCreateBindingPayload,
   FeishuSyncChannelPayload,
   FeishuUpdateBindingPayload,
+  GitStatusResponse,
   ImSyncMode,
 } from '@/shared/types';
 
@@ -118,21 +119,7 @@ export function readApiErrorMessage(body: unknown): string | null {
   return readable ?? null;
 }
 
-const get = (url: string, options: ApiRequestOptions = {}) => authenticatedFetch(url, options);
-
-const withBody =
-  (method: string) =>
-    (url: string, body?: unknown, options: ApiRequestOptions = {}) =>
-      authenticatedFetch(url, {
-        method,
-        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-        ...options,
-      });
-
-const post = withBody('POST');
-const put = withBody('PUT');
-const patch = withBody('PATCH');
-const del = withBody('DELETE');
+type FetchImpl = (url: string, options?: ApiRequestOptions) => Promise<Response>;
 
 const fileContentPath = (projectId: string, filePath: string, nodeId?: string) =>
   withNodeApiPrefix(
@@ -142,7 +129,22 @@ const fileContentPath = (projectId: string, filePath: string, nodeId?: string) =
 
 // ─── API endpoints ──────────────────────────────────────────────────────────
 
-export const api = {
+export function createApi(fetchFn: FetchImpl = authenticatedFetch) {
+  const get = (url: string, options: ApiRequestOptions = {}) => fetchFn(url, options);
+  const withBody =
+    (method: string) =>
+      (url: string, body?: unknown, options: ApiRequestOptions = {}) =>
+        fetchFn(url, {
+          method,
+          ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+          ...options,
+        });
+  const post = withBody('POST');
+  const put = withBody('PUT');
+  const patch = withBody('PATCH');
+  const del = withBody('DELETE');
+
+  return {
   auth: {
     status: () => fetch('/api/auth/status', { cache: 'no-store' }),
     refresh: () => post('/api/auth/refresh'),
@@ -364,8 +366,17 @@ export const api = {
   },
 
   agents: {
-    list: (params?: { scope?: 'all' | 'local'; status?: string; nodeId?: string }) =>
-      get(withNodeApiPrefix(`/api/agents${query({ scope: params?.scope, status: params?.status })}`, params?.nodeId)),
+    list: (params?: { scope?: 'all' | 'local'; status?: string; includeArchived?: boolean; nodeId?: string }) =>
+      get(
+        withNodeApiPrefix(
+          `/api/agents${query({
+            scope: params?.scope,
+            status: params?.status,
+            includeArchived: params?.includeArchived ? 'true' : undefined,
+          })}`,
+          params?.nodeId,
+        ),
+      ),
     get: (agentId: string, nodeId?: string) =>
       get(withNodeApiPrefix(`/api/agents/${encodeURIComponent(agentId)}`, nodeId)),
     create: (
@@ -391,11 +402,42 @@ export const api = {
         avatarPokemonId?: number | null;
         status?: 'active' | 'archived';
         launchCwd?: string;
+        everstone?: boolean;
       },
       nodeId?: string,
     ) => patch(withNodeApiPrefix(`/api/agents/${encodeURIComponent(agentId)}`, nodeId), payload),
+    evolve: (
+      agentId: string,
+      payload?: { targetPokemonId?: number },
+      nodeId?: string,
+    ) => post(withNodeApiPrefix(`/api/agents/${encodeURIComponent(agentId)}/evolve`, nodeId), payload ?? {}),
     remove: (agentId: string, nodeId?: string) =>
       del(withNodeApiPrefix(`/api/agents/${encodeURIComponent(agentId)}`, nodeId)),
+    listTemplates: (nodeId?: string) =>
+      get(withNodeApiPrefix('/api/agents/templates', nodeId)),
+    updateGlobalTemplate: (content: string, nodeId?: string) =>
+      put(withNodeApiPrefix('/api/agents/templates/global', nodeId), { content }),
+    createRoleTemplate: (
+      input: { roleName: string; content?: string; sortOrder?: number },
+      nodeId?: string,
+    ) => post(withNodeApiPrefix('/api/agents/templates/roles', nodeId), input),
+    updateRoleTemplate: (
+      roleName: string,
+      input: {
+        roleName?: string;
+        newRoleName?: string;
+        content?: string;
+        sortOrder?: number;
+        syncExistingAgents?: boolean;
+      },
+      nodeId?: string,
+    ) =>
+      put(
+        withNodeApiPrefix(`/api/agents/templates/roles/${encodeURIComponent(roleName)}`, nodeId),
+        input,
+      ),
+    deleteRoleTemplate: (roleName: string, nodeId?: string) =>
+      del(withNodeApiPrefix(`/api/agents/templates/roles/${encodeURIComponent(roleName)}`, nodeId)),
   },
 
   nodes: {
@@ -444,6 +486,8 @@ export const api = {
     }) => post('/api/group/messages', body),
     markRead: (body?: { channelId?: string; lastMessageId?: number; readerId?: string }) =>
       post('/api/group/read', body ?? {}),
+    updateChannelAvatar: (channelId: string, avatar: string) =>
+      patch(`/api/group/channels/${encodeURIComponent(channelId)}/avatar`, { avatar }),
     artifactImage: (artifactPath: string, nodeId?: string, options: ApiRequestOptions = {}) =>
       get(
         `/api/group/artifact-image?path=${encodeURIComponent(artifactPath)}&nodeId=${encodeURIComponent(nodeId?.trim() || 'local')}`,
@@ -481,4 +525,99 @@ export const api = {
         options,
       ),
   },
+  };
+}
+
+export const api = createApi(authenticatedFetch);
+
+// ─── Shared /api/agents snapshot bus (prevents duplicate startup fetches across Agents & GroupChat) ───
+
+type AgentsSnapshotListener = (agents: ReadonlyArray<Record<string, unknown>>) => void;
+
+const AGENTS_SNAPSHOT_FRESH_MS = 5_000;
+let lastAgentsSnapshot: { agents: ReadonlyArray<Record<string, unknown>>; updatedAt: number } | null = null;
+const agentsSnapshotListeners = new Set<AgentsSnapshotListener>();
+
+/** Publishes the latest `/api/agents` list so peer contexts (e.g. GroupChat) reuse it without re-fetching. */
+export function publishAgentsSnapshot(agents: ReadonlyArray<Record<string, unknown>>): void {
+  lastAgentsSnapshot = { agents, updatedAt: Date.now() };
+  for (const listener of agentsSnapshotListeners) {
+    try {
+      listener(agents);
+    } catch {
+      // Ignore individual subscriber errors.
+    }
+  }
+}
+
+/** Returns the most recent published `/api/agents` snapshot when it is still fresh within `maxAgeMs`. */
+export function getFreshAgentsSnapshot(maxAgeMs = AGENTS_SNAPSHOT_FRESH_MS): ReadonlyArray<Record<string, unknown>> | null {
+  if (!lastAgentsSnapshot) return null;
+  if (Date.now() - lastAgentsSnapshot.updatedAt > maxAgeMs) return null;
+  return lastAgentsSnapshot.agents;
+}
+
+/** Subscribes to `/api/agents` snapshot updates published by `AgentsContext`. */
+export function subscribeAgentsSnapshot(listener: AgentsSnapshotListener): () => void {
+  agentsSnapshotListeners.add(listener);
+  return () => {
+    agentsSnapshotListeners.delete(listener);
+  };
+}
+
+// ─── Shared /api/git/status coalescing & short-TTL cache (dedupes TasksContext & SidebarRepoFilesPanel) ───
+
+type CachedGitStatusEntry = {
+  status: GitStatusResponse | null;
+  fetchedAt: number;
 };
+
+const DEFAULT_GIT_STATUS_CACHE_MS = 2_500;
+const gitStatusCache = new Map<string, CachedGitStatusEntry>();
+const gitStatusInFlight = new Map<string, Promise<GitStatusResponse | null>>();
+
+/**
+ * Fetches `/api/git/status` with in-flight request coalescing and a short TTL cache
+ * keyed by `(nodeId, path)` so concurrent pollers (`TasksContext` & `SidebarRepoFilesPanel`)
+ * never fire duplicate status requests for the same repository.
+ */
+export async function fetchDeduplicatedGitStatus(
+  projectId: string,
+  repoPath?: string,
+  nodeId?: string,
+  options?: { maxAgeMs?: number; statusFetcher?: typeof api.git.status },
+): Promise<GitStatusResponse | null> {
+  const normalizedNode = normalizeNodeId(nodeId);
+  const cacheKey = `${normalizedNode}:${normalizePathKey(repoPath || projectId)}`;
+  const maxAgeMs = options?.maxAgeMs ?? DEFAULT_GIT_STATUS_CACHE_MS;
+
+  if (maxAgeMs > 0) {
+    const cached = gitStatusCache.get(cacheKey);
+    if (cached && Date.now() - cached.fetchedAt <= maxAgeMs) {
+      return cached.status;
+    }
+  }
+
+  const existing = gitStatusInFlight.get(cacheKey);
+  if (existing) {
+    return existing;
+  }
+
+  const fetcher = options?.statusFetcher ?? api.git.status;
+  const promise = (async (): Promise<GitStatusResponse | null> => {
+    try {
+      const response = await fetcher(projectId, {}, repoPath, normalizedNode);
+      if (!response.ok) return null;
+      const data = (await response.json()) as GitStatusResponse;
+      gitStatusCache.set(cacheKey, { status: data, fetchedAt: Date.now() });
+      return data;
+    } catch {
+      return null;
+    } finally {
+      gitStatusInFlight.delete(cacheKey);
+    }
+  })();
+
+  gitStatusInFlight.set(cacheKey, promise);
+  return promise;
+}

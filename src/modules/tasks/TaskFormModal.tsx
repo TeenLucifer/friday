@@ -6,14 +6,18 @@ import { useNodes } from '@/modules/nodes';
 import {
   BOARD_COLUMNS,
   bindTaskMember,
+  compareGroupedAgents,
   fetchAllAgents,
+  formatAgentNodeGroup,
   isFridayAgent,
+  makeMemberCompositeKey,
   normalizeBoardTaskStatus,
+  parseMemberCompositeKey,
   resolvePokemonSpecById,
   type BoardTaskStatus,
   type TaskAgentRecord,
 } from '@/modules/tasks/utils/taskBoardApi';
-import { formatPlatformBadge, isRemoteNodeId, normalizeNodeId } from '@/shared/nodeRouting';
+import { COORDINATOR_TASK_ID, normalizeNodeId } from '@/shared/nodeRouting';
 import { FridaySelect, PixelCloseIcon, type FridaySelectOption } from '@/shared/ui';
 import type {
   WorkbenchRepoInfo,
@@ -41,61 +45,6 @@ type TaskFormModalProps = {
   }) => Promise<WorkbenchTask | { id: string } | void>;
 };
 
-const CANONICAL_ROLE_RANK = new Map<string, number>([
-  ['总控', 0],
-  ['工程全栈', 1],
-  ['算法全栈', 2],
-  ['项目验收', 3],
-]);
-
-function makeMemberCompositeKey(nodeId?: string | null, agentId?: string | null): string {
-  return `${normalizeNodeId(nodeId)}:${agentId ?? ''}`;
-}
-
-function parseMemberCompositeKey(rawKey: string): { nodeId?: string; agentId: string } {
-  const separatorIndex = rawKey.indexOf(':');
-  if (separatorIndex <= 0) {
-    return { agentId: rawKey };
-  }
-  return {
-    nodeId: rawKey.slice(0, separatorIndex),
-    agentId: rawKey.slice(separatorIndex + 1),
-  };
-}
-
-function formatAgentNodeGroup(
-  nodeId?: string | null,
-  nodeName?: string | null,
-  platform?: string | null,
-): string {
-  const normalized = normalizeNodeId(nodeId);
-  const remote = isRemoteNodeId(normalized);
-  const displayName = nodeName?.trim() || (remote ? normalized : '本机');
-  return `${formatPlatformBadge(platform, remote)} · ${displayName}`;
-}
-
-function compareGroupedAgents(
-  a: { nodeId?: string | null; nodeName?: string | null; role?: string | null; name: string },
-  b: { nodeId?: string | null; nodeName?: string | null; role?: string | null; name: string },
-): number {
-  const aRemote = isRemoteNodeId(normalizeNodeId(a.nodeId));
-  const bRemote = isRemoteNodeId(normalizeNodeId(b.nodeId));
-  if (aRemote !== bRemote) return aRemote ? 1 : -1;
-
-  const aGroup = formatAgentNodeGroup(a.nodeId, a.nodeName);
-  const bGroup = formatAgentNodeGroup(b.nodeId, b.nodeName);
-  if (aGroup !== bGroup) return aGroup.localeCompare(bGroup, 'zh-CN');
-
-  const aRole = a.role?.trim() || '';
-  const bRole = b.role?.trim() || '';
-  const aRank = CANONICAL_ROLE_RANK.get(aRole) ?? 99;
-  const bRank = CANONICAL_ROLE_RANK.get(bRole) ?? 99;
-  if (aRank !== bRank) return aRank - bRank;
-  if (aRole !== bRole) return aRole.localeCompare(bRole, 'zh-CN');
-
-  return a.name.localeCompare(b.name, 'zh-CN');
-}
-
 /** Used by KanbanBoard and SidebarTaskPanel to create or edit a workbench project/subtask. */
 export default function TaskFormModal({
   initialTask,
@@ -111,10 +60,10 @@ export default function TaskFormModal({
   onSubmit,
 }: TaskFormModalProps) {
   const isEditing = Boolean(initialTask);
-  const isFriday = initialTask?.id === '_friday';
+  const isFriday = initialTask?.id === COORDINATOR_TASK_ID;
   // Only allow selecting top-level regular tasks (exclude self, _friday, and any task that is already a subtask).
   const selectableParents = parentCandidates.filter(
-    (candidate) => candidate.id !== '_friday' && !candidate.parentId && candidate.id !== initialTask?.id,
+    (candidate) => candidate.id !== COORDINATOR_TASK_ID && !candidate.parentId && candidate.id !== initialTask?.id,
   );
   const canSelectParent = !isFriday && !hasSubtasks;
 

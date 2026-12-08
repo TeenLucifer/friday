@@ -34,7 +34,9 @@ import { matchesAnyFuzzyField } from '@/shared/fuzzySearch';
 import {
   BOARD_COLUMNS,
   asExtendedTask,
+  compareGroupedAgents,
   fetchAllAgents,
+  formatAgentNodeGroup,
   isActiveBoardStatus,
   normalizeBoardTaskStatus,
   resolvePokemonSpecById,
@@ -45,7 +47,13 @@ import {
   type TaskAgentRecord,
 } from '@/modules/tasks/utils/taskBoardApi';
 import { useBusySessionIdSet } from '@/shared/context/SessionProtectionContext';
-import { formatPlatformBadge, isRemoteNodeId, LOCAL_NODE_ID, normalizeNodeId } from '@/shared/nodeRouting';
+import {
+  COORDINATOR_TASK_ID,
+  formatPlatformBadge,
+  isRemoteNodeId,
+  LOCAL_NODE_ID,
+  normalizeNodeId,
+} from '@/shared/nodeRouting';
 import {
   FridaySelect,
   PixelDinoMark,
@@ -57,46 +65,6 @@ import {
 import type { LLMProvider, WorkbenchTask } from '@/shared/types';
 
 const MAX_CARD_MEMBER_AVATARS = 8;
-
-const CANONICAL_ROLE_RANK = new Map<string, number>([
-  ['总控', 0],
-  ['工程全栈', 1],
-  ['算法全栈', 2],
-  ['项目验收', 3],
-]);
-
-function formatAgentNodeGroup(
-  nodeId?: string | null,
-  nodeName?: string | null,
-  platform?: string | null,
-): string {
-  const normalized = normalizeNodeId(nodeId);
-  const remote = isRemoteNodeId(normalized);
-  const displayName = nodeName?.trim() || (remote ? normalized : '本机');
-  return `${formatPlatformBadge(platform, remote)} · ${displayName}`;
-}
-
-function compareGroupedAgents(
-  a: { nodeId?: string | null; nodeName?: string | null; role?: string | null; name: string },
-  b: { nodeId?: string | null; nodeName?: string | null; role?: string | null; name: string },
-): number {
-  const aRemote = isRemoteNodeId(normalizeNodeId(a.nodeId));
-  const bRemote = isRemoteNodeId(normalizeNodeId(b.nodeId));
-  if (aRemote !== bRemote) return aRemote ? 1 : -1;
-
-  const aGroup = formatAgentNodeGroup(a.nodeId, a.nodeName);
-  const bGroup = formatAgentNodeGroup(b.nodeId, b.nodeName);
-  if (aGroup !== bGroup) return aGroup.localeCompare(bGroup, 'zh-CN');
-
-  const aRole = a.role?.trim() || '';
-  const bRole = b.role?.trim() || '';
-  const aRank = CANONICAL_ROLE_RANK.get(aRole) ?? 99;
-  const bRank = CANONICAL_ROLE_RANK.get(bRole) ?? 99;
-  if (aRank !== bRank) return aRank - bRank;
-  if (aRole !== bRole) return aRole.localeCompare(bRole, 'zh-CN');
-
-  return a.name.localeCompare(b.name, 'zh-CN');
-}
 
 function readTaskAvatar(task: ExtendedWorkbenchTask): string | null {
   const raw = (task as { avatar?: string | null }).avatar;
@@ -584,7 +552,7 @@ export default function KanbanBoard() {
   );
 
   const { topLevelProjects, childrenByParentId } = useMemo(() => {
-    const nonFriday = extendedTasks.filter((task) => task.id !== '_friday');
+    const nonFriday = extendedTasks.filter((task) => task.id !== COORDINATOR_TASK_ID);
     const byId = new Map(nonFriday.map((task) => [task.id, task]));
     const topLevel: ExtendedWorkbenchTask[] = [];
     const childrenMap = new Map<string, ExtendedWorkbenchTask[]>();
@@ -733,7 +701,7 @@ export default function KanbanBoard() {
 
   const activeAgentCount = useMemo(
     () => tasks
-      .filter((task) => task.id !== '_friday')
+      .filter((task) => task.id !== COORDINATOR_TASK_ID)
       .reduce((count, task) => count + task.sessions.filter((s) => busySessionIds.has(s.id)).length, 0),
     [busySessionIds, tasks],
   );

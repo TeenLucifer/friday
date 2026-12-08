@@ -2,13 +2,12 @@ import { createContext, useCallback, useContext, useEffect, useMemo, useRef, use
 import type { ReactNode } from 'react';
 
 import { useAuth } from '@/modules/auth';
-import { api, authenticatedFetch, readApiJson } from '@/shared/api';
+import { api, publishAgentsSnapshot, readApiJson } from '@/shared/api';
 import { useBusySessionIdSetOptional } from '@/shared/context/SessionProtectionContext';
 import {
   LOCAL_NODE_ID,
   normalizeNodeId,
   toTargetNodePerspective,
-  withNodeApiPrefix,
 } from '@/shared/nodeRouting';
 import { IS_PLATFORM } from '@/shared/utils';
 import {
@@ -201,6 +200,7 @@ export function AgentsProvider({ children }: { children: ReactNode }) {
       }
       const payload = await readApiJson<AgentsListResponse>(response);
       const list = Array.isArray(payload.agents) ? payload.agents : [];
+      publishAgentsSnapshot(list);
       if (mountedRef.current) {
         setRawAgents(list);
       }
@@ -221,7 +221,7 @@ export function AgentsProvider({ children }: { children: ReactNode }) {
   const refreshTemplates = useCallback(async (): Promise<AgentTemplatesResponse | null> => {
     setIsLoadingTemplates(true);
     try {
-      const response = await authenticatedFetch('/api/agents/templates');
+      const response = await api.agents.listTemplates();
       if (response.status === 404 || response.status === 501) {
         if (mountedRef.current) {
           setGlobalTemplate(null);
@@ -410,27 +410,26 @@ export function AgentsProvider({ children }: { children: ReactNode }) {
   const toggleEverstone = useCallback(
     async (agentId: string, everstone: boolean, nodeId?: string): Promise<AgentRecord> => {
       const targetNode = normalizeNodeId(nodeId ?? LOCAL_NODE_ID);
-      const url = withNodeApiPrefix(
-        `/api/agents/${encodeURIComponent(agentId)}`,
+      const response = await api.agents.update(
+        agentId,
+        { everstone },
         targetNode === LOCAL_NODE_ID ? undefined : targetNode,
       );
-      const response = await authenticatedFetch(url, {
-        method: 'PATCH',
-        body: JSON.stringify({ everstone }),
-      });
       const payload = await readApiJson<AgentSingleResponse & Partial<AgentRecord>>(response);
       const updated = normalizeRemoteAgentRecord(
         (payload.agent ?? payload) as AgentRecord,
         targetNode,
       );
       if (mountedRef.current && updated?.id) {
-        setRawAgents((prev) =>
-          prev.map((item) =>
+        setRawAgents((prev) => {
+          const next = prev.map((item) =>
             item.id === updated.id && normalizeNodeId(item.nodeId) === normalizeNodeId(updated.nodeId)
               ? { ...item, ...updated, nodeId: targetNode, nodeName: updated.nodeName || item.nodeName }
               : item,
-          ),
-        );
+          );
+          publishAgentsSnapshot(next);
+          return next;
+        });
       }
       return updated;
     },
@@ -444,16 +443,11 @@ export function AgentsProvider({ children }: { children: ReactNode }) {
       nodeId?: string,
     ): Promise<EvolveAgentResult> => {
       const targetNode = normalizeNodeId(nodeId ?? LOCAL_NODE_ID);
-      const url = withNodeApiPrefix(
-        `/api/agents/${encodeURIComponent(agentId)}/evolve`,
+      const response = await api.agents.evolve(
+        agentId,
+        typeof targetPokemonId === 'number' ? { targetPokemonId } : {},
         targetNode === LOCAL_NODE_ID ? undefined : targetNode,
       );
-      const response = await authenticatedFetch(url, {
-        method: 'POST',
-        body: JSON.stringify(
-          typeof targetPokemonId === 'number' ? { targetPokemonId } : {},
-        ),
-      });
       const rawResult = await readApiJson<EvolveAgentResult>(response);
       const normalizedAgent = rawResult?.agent
         ? normalizeRemoteAgentRecord(rawResult.agent, targetNode)
@@ -462,8 +456,8 @@ export function AgentsProvider({ children }: { children: ReactNode }) {
         ? { ...rawResult, agent: normalizedAgent }
         : rawResult;
       if (mountedRef.current && result?.agent?.id) {
-        setRawAgents((prev) =>
-          prev.map((item) =>
+        setRawAgents((prev) => {
+          const next = prev.map((item) =>
             item.id === result.agent.id
             && normalizeNodeId(item.nodeId) === normalizeNodeId(result.agent.nodeId)
               ? {
@@ -473,8 +467,10 @@ export function AgentsProvider({ children }: { children: ReactNode }) {
                   nodeName: result.agent.nodeName || item.nodeName,
                 }
               : item,
-          ),
-        );
+          );
+          publishAgentsSnapshot(next);
+          return next;
+        });
       }
       if (typeof window !== 'undefined') {
         // Dispatching `friday:agents-changed` notifies both GroupChatContext and this provider's listener once.

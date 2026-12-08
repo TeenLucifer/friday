@@ -1,4 +1,5 @@
 import { memo } from 'react';
+import type { ReactNode } from 'react';
 
 import { useGroupChatOptional } from '@/modules/group-chat';
 import SidebarNodeSwitcherMenu from '@/modules/sidebar/SidebarNodeSwitcherMenu';
@@ -55,18 +56,88 @@ export function resolveActiveRailItem({
   return null;
 }
 
+/**
+ * Resolves the target sidebar drawer mode (and whether to close the repo drawer)
+ * when the right Dockview switches to a primary singleton panel.
+ */
+export function resolveSidebarSyncForDockPanel(
+  component: string | null | undefined,
+  hasGroupChat: boolean,
+): { mode: SidebarMode; closeRepoDrawer: boolean } | null {
+  if (component === 'groupChat') {
+    return hasGroupChat ? { mode: 'chat', closeRepoDrawer: true } : null;
+  }
+  if (component === 'team-board') {
+    return { mode: 'agents', closeRepoDrawer: true };
+  }
+  if (component === 'kanban') {
+    return { mode: 'tasks', closeRepoDrawer: false };
+  }
+  return null;
+}
+
+type RailIconButtonProps = {
+  testId: string;
+  label: string;
+  title?: string;
+  active?: boolean;
+  activeBarTestId?: string;
+  onClick: () => void;
+  children: ReactNode;
+};
+
+function RailIconButton({
+  testId,
+  label,
+  title,
+  active,
+  activeBarTestId,
+  onClick,
+  children,
+}: RailIconButtonProps) {
+  const isToggle = active !== undefined;
+  return (
+    <button
+      type="button"
+      data-testid={testId}
+      aria-label={label}
+      {...(isToggle ? { 'aria-pressed': active } : {})}
+      title={title ?? label}
+      onClick={onClick}
+      className={`relative flex h-9 w-9 items-center justify-center rounded-md transition-colors ${
+        active
+          ? 'bg-accent/70 text-foreground'
+          : 'text-muted-foreground hover:bg-accent/50 hover:text-foreground'
+      }`}
+    >
+      {active && activeBarTestId && (
+        <span
+          aria-hidden="true"
+          data-testid={activeBarTestId}
+          className="absolute inset-y-1.5 -left-1 w-0.5 bg-primary"
+        />
+      )}
+      {children}
+    </button>
+  );
+}
+
 export type SidebarActivityRailProps = {
   activeMode: SidebarMode | string;
   sidebarVisible: boolean;
   activeDockPanel?: string | null;
   lowestQuotaPercent?: number | null;
   onSelectMode: (mode: SidebarMode) => void;
-  onOpenKanban?: () => void;
   onOpenQuotaBoard?: () => void;
   onOpenPokedexBoard?: () => void;
   onNewTerminal: () => void;
   onToggleSidebar: () => void;
 };
+
+const EXPAND_SIDEBAR_SHORTCUT_HINT =
+  typeof navigator !== 'undefined' && /mac|iphone|ipad|ipod/i.test(`${navigator.platform || ''} ${navigator.userAgent || ''}`)
+    ? '⌘B'
+    : 'Ctrl+B';
 
 /**
  * VS Code-inspired permanent 44px desktop pixel Activity Rail docked at the far left edge:
@@ -80,7 +151,6 @@ function SidebarActivityRail({
   activeDockPanel = null,
   lowestQuotaPercent = null,
   onSelectMode,
-  onOpenKanban,
   onOpenQuotaBoard,
   onOpenPokedexBoard,
   onNewTerminal,
@@ -122,26 +192,13 @@ function SidebarActivityRail({
       {/* Upper main navigation icons */}
       <div className="flex w-full flex-1 flex-col items-center gap-1 py-2">
         {groupChat && (
-          <button
-            type="button"
-            data-testid="rail-mode-chat"
-            aria-label="聊天"
-            aria-pressed={isChatActive}
-            title="聊天"
+          <RailIconButton
+            testId="rail-mode-chat"
+            label="聊天"
+            active={isChatActive}
+            activeBarTestId="rail-active-bar-chat"
             onClick={() => onSelectMode('chat')}
-            className={`relative flex h-9 w-9 items-center justify-center rounded-md transition-colors ${
-              isChatActive
-                ? 'bg-accent/70 text-foreground'
-                : 'text-muted-foreground hover:bg-accent/50 hover:text-foreground'
-            }`}
           >
-            {isChatActive && (
-              <span
-                aria-hidden="true"
-                data-testid="rail-active-bar-chat"
-                className="absolute inset-y-1.5 -left-1 w-0.5 bg-primary"
-              />
-            )}
             <PixelChatIcon className="h-4 w-4" />
             {totalUnread > 0 && (
               <span
@@ -151,81 +208,38 @@ function SidebarActivityRail({
                 {totalUnread > 99 ? '99+' : totalUnread}
               </span>
             )}
-          </button>
+          </RailIconButton>
         )}
 
-        <button
-          type="button"
-          data-testid="rail-mode-agents"
-          aria-label="团队"
-          aria-pressed={isAgentsActive}
-          title="团队"
+        <RailIconButton
+          testId="rail-mode-agents"
+          label="团队"
+          active={isAgentsActive}
+          activeBarTestId="rail-active-bar-agents"
           onClick={() => onSelectMode('agents')}
-          className={`relative flex h-9 w-9 items-center justify-center rounded-md transition-colors ${
-            isAgentsActive
-              ? 'bg-accent/70 text-foreground'
-              : 'text-muted-foreground hover:bg-accent/50 hover:text-foreground'
-          }`}
         >
-          {isAgentsActive && (
-            <span
-              aria-hidden="true"
-              data-testid="rail-active-bar-agents"
-              className="absolute inset-y-1.5 -left-1 w-0.5 bg-primary"
-            />
-          )}
           <PixelUsersIcon className="h-4 w-4" />
-        </button>
+        </RailIconButton>
 
-        <button
-          type="button"
-          data-testid="rail-mode-tasks"
-          aria-label="项目"
-          aria-pressed={isTasksActive}
+        <RailIconButton
+          testId="rail-mode-tasks"
+          label="项目"
           title="项目与看板"
-          onClick={() => {
-            const shouldFocusKanban = !isTasksActive;
-            onSelectMode('tasks');
-            if (shouldFocusKanban) {
-              onOpenKanban?.();
-            }
-          }}
-          className={`relative flex h-9 w-9 items-center justify-center rounded-md transition-colors ${
-            isTasksActive
-              ? 'bg-accent/70 text-foreground'
-              : 'text-muted-foreground hover:bg-accent/50 hover:text-foreground'
-          }`}
+          active={isTasksActive}
+          activeBarTestId="rail-active-bar-tasks"
+          onClick={() => onSelectMode('tasks')}
         >
-          {isTasksActive && (
-            <span
-              aria-hidden="true"
-              data-testid="rail-active-bar-tasks"
-              className="absolute inset-y-1.5 -left-1 w-0.5 bg-primary"
-            />
-          )}
           <PixelTaskIcon className="h-4 w-4" />
-        </button>
+        </RailIconButton>
 
-        <button
-          type="button"
-          data-testid="rail-mode-quota"
-          aria-label="额度"
-          aria-pressed={isQuotaActive}
+        <RailIconButton
+          testId="rail-mode-quota"
+          label="额度"
           title={quotaTitle}
+          active={isQuotaActive}
+          activeBarTestId="rail-active-bar-quota"
           onClick={() => onOpenQuotaBoard?.()}
-          className={`relative flex h-9 w-9 items-center justify-center rounded-md transition-colors ${
-            isQuotaActive
-              ? 'bg-accent/70 text-foreground'
-              : 'text-muted-foreground hover:bg-accent/50 hover:text-foreground'
-          }`}
         >
-          {isQuotaActive && (
-            <span
-              aria-hidden="true"
-              data-testid="rail-active-bar-quota"
-              className="absolute inset-y-1.5 -left-1 w-0.5 bg-primary"
-            />
-          )}
           <PixelQuotaIcon className="h-4 w-4" />
           {isQuotaLow && (
             <span
@@ -237,41 +251,26 @@ function SidebarActivityRail({
               }`}
             />
           )}
-        </button>
+        </RailIconButton>
 
-        <button
-          type="button"
-          data-testid="rail-new-terminal"
-          aria-label="新建终端"
+        <RailIconButton
+          testId="rail-new-terminal"
+          label="新建终端"
           title="新建终端 (Ctrl+`)"
           onClick={onNewTerminal}
-          className="relative flex h-9 w-9 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent/50 hover:text-foreground"
         >
           <PixelTerminalIcon className="h-4 w-4" />
-        </button>
+        </RailIconButton>
 
-        <button
-          type="button"
-          data-testid="rail-open-pokedex"
-          aria-label="精灵图鉴"
-          aria-pressed={isPokedexActive}
-          title="精灵图鉴"
+        <RailIconButton
+          testId="rail-open-pokedex"
+          label="精灵图鉴"
+          active={isPokedexActive}
+          activeBarTestId="rail-active-bar-pokedex"
           onClick={() => onOpenPokedexBoard?.()}
-          className={`relative flex h-9 w-9 items-center justify-center rounded-md transition-colors ${
-            isPokedexActive
-              ? 'bg-accent/70 text-foreground'
-              : 'text-muted-foreground hover:bg-accent/50 hover:text-foreground'
-          }`}
         >
-          {isPokedexActive && (
-            <span
-              aria-hidden="true"
-              data-testid="rail-active-bar-pokedex"
-              className="absolute inset-y-1.5 -left-1 w-0.5 bg-primary"
-            />
-          )}
           <PixelPokedexIcon className="h-4 w-4" />
-        </button>
+        </RailIconButton>
       </div>
 
       {/* Collapsed-state drawer expand utility */}
@@ -283,7 +282,7 @@ function SidebarActivityRail({
               type="button"
               data-testid="rail-toggle-sidebar"
               aria-label="展开侧边栏"
-              title="展开侧边栏 (⌘B)"
+              title={`展开侧边栏 (${EXPAND_SIDEBAR_SHORTCUT_HINT})`}
               onClick={onToggleSidebar}
               className="flex h-8 w-8 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent/60 hover:text-foreground"
             >

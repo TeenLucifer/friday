@@ -37,6 +37,20 @@ let mockTasksContext: MockTasksContextValue;
 let mockBusySessionIds = new Set<string>();
 let mockGroupMembers: GroupMemberRecord[] = [];
 
+vi.mock('@/modules/nodes', () => ({
+  useNodes: () => ({
+    nodes: [
+      { id: 'local', displayName: '测试用户的MacBook Air', isLocal: true, status: 'online', platform: 'darwin' },
+      { id: 'node-win', displayName: 'Win工作机', isLocal: false, status: 'online', platform: 'win32' },
+    ],
+    activeNodeId: 'local',
+    activeNode: { id: 'local', displayName: '测试用户的MacBook Air', isLocal: true, status: 'online', platform: 'darwin' },
+    setActiveNodeId: vi.fn(),
+    isLoading: false,
+    refreshNodes: vi.fn(),
+  }),
+}));
+
 vi.mock('@/modules/tasks/context/TasksContext', () => ({
   useTasks: () => mockTasksContext,
 }));
@@ -107,8 +121,8 @@ function makeTask(
     checklistItems: overrides.checklistItems,
     artifacts: overrides.artifacts,
     description: overrides.description,
-    taskDir: `/Users/wangjintao/workbench/tasks/${overrides.id}`,
-    readmePath: `/Users/wangjintao/workbench/tasks/${overrides.id}/README.md`,
+    taskDir: `/Users/dev/workbench/tasks/${overrides.id}`,
+    readmePath: `/Users/dev/workbench/tasks/${overrides.id}/README.md`,
     files: [],
     ...(overrides.avatar !== undefined ? { avatar: overrides.avatar } : {}),
     ...(overrides.members !== undefined ? { members: overrides.members } : {}),
@@ -119,8 +133,8 @@ function createContext(tasks: WorkbenchTask[]): MockTasksContextValue {
   return {
     tasks,
     activeNodeId: 'local',
-    availableRepos: [{ name: 'claudecodeui', path: '/Users/wangjintao/workbench/claudecodeui', projectId: 'p1' }],
-    workbenchRoot: '/Users/wangjintao/workbench',
+    availableRepos: [{ name: 'claudecodeui', path: '/Users/dev/workbench/claudecodeui', projectId: 'p1' }],
+    workbenchRoot: '/Users/dev/workbench',
     selectedTaskId: null,
     setSelectedTaskId: vi.fn(),
     activeRepoDrawer: null,
@@ -161,7 +175,7 @@ test('KanbanBoard renders ultra-minimal 3-element project cards without card sel
     avatar: 'ball:ultra',
     description: '这段两行描述正文绝对不能出现在极简项目卡片上',
     artifacts: [
-      { id: 21, path: '/Users/wangjintao/workbench/tasks/proj-alpha/report.md', label: '验收报告.md', createdAt: '' },
+      { id: 21, path: '/Users/dev/workbench/tasks/proj-alpha/report.md', label: '验收报告.md', createdAt: '' },
     ],
     members: [
       {
@@ -302,7 +316,7 @@ test('TaskFormModal replaces all native <select> elements with FridaySelect and 
     <TaskFormModal
       defaultStatus="todo"
       parentCandidates={[parentProject]}
-      availableRepos={[{ name: 'claudecodeui', path: '/Users/wangjintao/workbench/claudecodeui', projectId: 'p1' }]}
+      availableRepos={[{ name: 'claudecodeui', path: '/Users/dev/workbench/claudecodeui', projectId: 'p1' }]}
       availableAgents={[
         {
           id: 'agent-win',
@@ -322,14 +336,14 @@ test('TaskFormModal replaces all native <select> elements with FridaySelect and 
         {
           id: 'agent-fe',
           nodeId: 'local',
-          nodeName: '王锦涛的MacBook Air',
+          nodeName: '测试用户的MacBook Air',
           name: '前端同学',
           role: '工程全栈',
           provider: 'agy',
           sessionId: 'sess-fe',
           avatarPokemonId: 658,
-          workspaceDir: '/Users/wangjintao/workbench/agents/agent-fe',
-          launchCwd: '/Users/wangjintao/workbench/claudecodeui',
+          workspaceDir: '/Users/dev/workbench/agents/agent-fe',
+          launchCwd: '/Users/dev/workbench/claudecodeui',
           status: 'active',
           createdAt: '2026-12-01T00:00:00.000Z',
           updatedAt: '2026-12-05T00:00:00.000Z',
@@ -337,14 +351,14 @@ test('TaskFormModal replaces all native <select> elements with FridaySelect and 
         {
           id: '_friday',
           nodeId: 'local',
-          nodeName: '王锦涛的MacBook Air',
+          nodeName: '测试用户的MacBook Air',
           name: '星期五',
           role: '总控',
           provider: 'agy',
           sessionId: 'sess-friday',
           avatarPokemonId: 493,
-          workspaceDir: '/Users/wangjintao/workbench/tasks/_friday',
-          launchCwd: '/Users/wangjintao/workbench/tasks/_friday',
+          workspaceDir: '/Users/dev/workbench/tasks/_friday',
+          launchCwd: '/Users/dev/workbench/tasks/_friday',
           status: 'active',
           createdAt: '2026-12-01T00:00:00.000Z',
           updatedAt: '2026-12-05T00:00:00.000Z',
@@ -376,7 +390,7 @@ test('TaskFormModal replaces all native <select> elements with FridaySelect and 
   const pmGroups = Array.from(pmMenu.querySelectorAll('[data-select-group]')).map((el) =>
     el.getAttribute('data-select-group'),
   );
-  assert.deepEqual(pmGroups, ['MAC · 王锦涛的MacBook Air', 'WIN · Win工作机']);
+  assert.deepEqual(pmGroups, ['MAC · 测试用户的MacBook Air', 'WIN · Win工作机']);
   const pmOptionValues = Array.from(pmMenu.querySelectorAll('[role="option"]')).map((el) =>
     el.getAttribute('data-option-value'),
   );

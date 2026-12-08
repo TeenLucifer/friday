@@ -90,8 +90,8 @@ function makeTask(overrides: Partial<WorkbenchTask> & Pick<WorkbenchTask, 'id' |
     createdAt: '2026-12-04T00:00:00.000Z',
     updatedAt: '2026-12-04T00:00:00.000Z',
     checklist: { done: 0, total: 0 },
-    taskDir: `/Users/wangjintao/workbench/tasks/${overrides.id}`,
-    readmePath: `/Users/wangjintao/workbench/tasks/${overrides.id}/README.md`,
+    taskDir: `/Users/dev/workbench/tasks/${overrides.id}`,
+    readmePath: `/Users/dev/workbench/tasks/${overrides.id}/README.md`,
     files: [],
   };
 }
@@ -102,7 +102,7 @@ function createContext(tasks: WorkbenchTask[], updateTaskImpl?: (...args: unknow
     localFridayTask: tasks.find((t) => t.id === '_friday') ?? null,
     activeNodeId: 'local',
     availableRepos: [],
-    workbenchRoot: '/Users/wangjintao/workbench',
+    workbenchRoot: '/Users/dev/workbench',
     workbenchProjectId: 'wb',
     selectedTaskId: 'parent-1',
     setSelectedTaskId: vi.fn(),

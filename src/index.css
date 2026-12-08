@@ -70,15 +70,7 @@
     --ring: 224 76% 52%;
     --radius: 0.5rem;
 
-    /* Nav design tokens */
-    --nav-glass-bg: 220 20% 97% / 0.85;
-    --nav-glass-blur: 20px;
-    --nav-glass-saturate: 1.6;
-    --nav-tab-glow: 224 76% 52% / 0.16;
-    --nav-tab-ring: 224 76% 52% / 0.10;
-    --nav-float-shadow: 0 0% 0% / 0.06;
-    --nav-float-ring: 220 13% 88% / 0.6;
-    --nav-divider-color: 220 13% 88% / 0.7;
+    /* Nav input design tokens */
     --nav-input-bg: 220 14% 93% / 0.7;
     --nav-input-focus-ring: 224 76% 52% / 0.22;
 
@@ -87,12 +79,6 @@
     --safe-area-inset-right: env(safe-area-inset-right);
     --safe-area-inset-bottom: env(safe-area-inset-bottom);
     --safe-area-inset-left: env(safe-area-inset-left);
-
-    /* Mobile navigation dimensions - Single source of truth */
-    /* Floating nav: ~52px bar + 8px bottom margin + 12px px-3 top spacing */
-    --mobile-nav-height: 52px;
-    --mobile-nav-padding: 20px;
-    --mobile-nav-total: calc(var(--mobile-nav-height) + var(--mobile-nav-padding) + env(safe-area-inset-bottom, 0px));
 
     /* Header safe area dimensions */
     --header-safe-area-top: env(safe-area-inset-top, 0px);
@@ -132,15 +118,7 @@
     --input: 225 10% 22%;
     --ring: 224 82% 64%;
 
-    /* Nav design tokens — dark overrides */
-    --nav-glass-bg: 225 13% 14.5% / 0.9;
-    --nav-glass-blur: 24px;
-    --nav-glass-saturate: 1.6;
-    --nav-tab-glow: 224 82% 64% / 0.2;
-    --nav-tab-ring: 224 82% 64% / 0.15;
-    --nav-float-shadow: 0 0% 0% / 0.35;
-    --nav-float-ring: 225 10% 22% / 0.6;
-    --nav-divider-color: 225 10% 22% / 0.7;
+    /* Nav input design tokens — dark overrides */
     --nav-input-bg: 225 11% 18.5% / 0.75;
     --nav-input-focus-ring: 224 82% 64% / 0.3;
   }
@@ -251,11 +229,6 @@
     transition: opacity 200ms ease-in-out;
   }
   
-  /* Scale transitions for interactions */
-  .transition-scale {
-    transition: transform 100ms cubic-bezier(0.4, 0, 0.2, 1);
-  }
-  
   /* Shadow transitions */
   .transition-shadow {
     transition: box-shadow 200ms ease-in-out;
@@ -298,37 +271,6 @@
     transition: outline-offset 150ms ease-out, box-shadow 150ms ease-out;
   }
   
-  /* Sidebar transitions */
-  .sidebar-transition {
-    transition: transform 300ms cubic-bezier(0.4, 0, 0.2, 1),
-                opacity 300ms ease-in-out;
-  }
-
-  /* Nav glass surface — uses theme tokens */
-  .nav-glass {
-    background: hsl(var(--nav-glass-bg));
-    backdrop-filter: blur(var(--nav-glass-blur)) saturate(var(--nav-glass-saturate));
-    -webkit-backdrop-filter: blur(var(--nav-glass-blur)) saturate(var(--nav-glass-saturate));
-  }
-
-  /* Nav tab active pill glow — uses theme tokens */
-  .nav-tab-active {
-    box-shadow: 0 1px 8px hsl(var(--nav-tab-glow)),
-                0 0 0 1px hsl(var(--nav-tab-ring));
-  }
-
-  /* Floating mobile nav bar — uses theme tokens */
-  .mobile-nav-float {
-    box-shadow: 0 -1px 20px hsl(var(--nav-float-shadow)),
-                0 0 0 1px hsl(var(--nav-float-ring));
-  }
-
-  /* Subtle sidebar divider — uses theme tokens */
-  .nav-divider {
-    height: 1px;
-    background: linear-gradient(90deg, transparent, hsl(var(--nav-divider-color)) 20%, hsl(var(--nav-divider-color)) 80%, transparent);
-  }
-
   /* Nav search input surface — uses theme tokens */
   .nav-search-input {
     background: hsl(var(--nav-input-bg));
@@ -338,65 +280,6 @@
   .nav-search-input:focus-within {
     background: hsl(var(--background));
     box-shadow: 0 0 0 2px hsl(var(--nav-input-focus-ring));
-  }
-  
-  /* Modal and dropdown transitions */
-  .modal-transition {
-    transition: opacity 200ms ease-in-out,
-                transform 200ms cubic-bezier(0.4, 0, 0.2, 1);
-  }
-  
-  /* Chat message transitions */
-  .message-transition {
-    transition: opacity 300ms ease-in-out,
-                transform 300ms cubic-bezier(0.4, 0, 0.2, 1);
-  }
-  
-  /* Height transitions for expanding elements */
-  .height-transition {
-    transition: height 200ms ease-in-out,
-                max-height 200ms ease-in-out;
-  }
-  
-  .scrollbar-thin {
-    scrollbar-width: thin;
-    scrollbar-color: hsl(var(--muted-foreground)) transparent;
-  }
-  
-  .scrollbar-thin::-webkit-scrollbar {
-    width: 6px;
-    height: 6px;
-  }
-  
-  .scrollbar-thin::-webkit-scrollbar-track {
-    background: transparent;
-  }
-  
-  .scrollbar-thin::-webkit-scrollbar-thumb {
-    background-color: hsl(var(--muted-foreground));
-    border-radius: 3px;
-  }
-  
-  .scrollbar-thin::-webkit-scrollbar-thumb:hover {
-    background-color: hsl(var(--muted-foreground) / 0.8);
-  }
-  
-  /* Dark mode scrollbar styles */
-  .dark .scrollbar-thin {
-    scrollbar-color: rgba(156, 163, 175, 0.5) transparent;
-  }
-  
-  .dark .scrollbar-thin::-webkit-scrollbar-track {
-    background: rgba(38, 38, 38, 0.3);
-  }
-  
-  .dark .scrollbar-thin::-webkit-scrollbar-thumb {
-    background-color: rgba(156, 163, 175, 0.5);
-    border-radius: 3px;
-  }
-  
-  .dark .scrollbar-thin::-webkit-scrollbar-thumb:hover {
-    background-color: rgba(156, 163, 175, 0.7);
   }
   
   /* Global scrollbar styles for main content areas */
@@ -541,29 +424,6 @@
     -webkit-text-fill-color: rgb(75 85 99) !important;
   }
   
-  /* Custom class for chat input placeholder */
-  .chat-input-placeholder::placeholder {
-    color: rgb(156 163 175) !important;
-    opacity: 1 !important;
-  }
-
-  .dark .chat-input-placeholder::placeholder {
-    color: rgb(75 85 99) !important;
-    opacity: 1 !important;
-    -webkit-text-fill-color: rgb(75 85 99) !important;
-  }
-
-  .chat-input-placeholder::-webkit-input-placeholder {
-    color: rgb(156 163 175) !important;
-    opacity: 1 !important;
-  }
-
-  .dark .chat-input-placeholder::-webkit-input-placeholder {
-    color: rgb(75 85 99) !important;
-    opacity: 1 !important;
-    -webkit-text-fill-color: rgb(75 85 99) !important;
-  }
-  
   /* WebKit specific placeholder styles */
   textarea::-webkit-input-placeholder {
     color: rgb(156 163 175) !important;
@@ -598,192 +458,115 @@
   }
 }
 
-/* Mobile optimizations and components */
+/* Mobile & touch optimizations (kept outside @layer components so Tailwind does not clone media rules into broken variant selectors) */
+@media (max-width: 768px) {
+  * {
+    touch-action: manipulation;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  /* Allow vertical scrolling in scroll containers */
+  .overflow-y-auto,
+  [data-scroll-container] {
+    touch-action: pan-y;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  /* Preserve checkbox visibility */
+  input[type="checkbox"] {
+    -webkit-tap-highlight-color: rgba(0, 0, 0, 0.1);
+    opacity: 1 !important;
+  }
+
+  button,
+  [role="button"],
+  .clickable,
+  a,
+  .cursor-pointer {
+    -webkit-tap-highlight-color: transparent;
+    user-select: none;
+    -webkit-user-select: none;
+    touch-action: manipulation;
+  }
+
+  /* Enable text selection on mobile for terminal */
+  .xterm,
+  .xterm .xterm-viewport {
+    -webkit-user-select: text !important;
+    user-select: text !important;
+    -webkit-touch-callout: default !important;
+  }
+
+  /* Fix hover states on mobile */
+  .group:active .group-hover\:opacity-100,
+  .group .group-hover\:opacity-100 {
+    opacity: 1 !important;
+  }
+}
+
+@media (max-width: 768px) and (hover: none) and (pointer: coarse) {
+  .group-hover\:opacity-100 {
+    opacity: 1 !important;
+  }
+
+  .hover\:bg-gray-50:hover,
+  .hover\:bg-gray-100:hover,
+  .hover\:bg-red-200:hover,
+  .dark\:hover\:bg-gray-700:hover,
+  .dark\:hover\:bg-red-900\/50:hover {
+    background-color: inherit;
+  }
+}
+
+/* Touch device optimizations for all screen sizes */
+@media (hover: none) and (pointer: coarse) {
+  .touch\:opacity-100 {
+    opacity: 1 !important;
+  }
+
+  /* Completely disable hover states on touch devices */
+  * {
+    -webkit-tap-highlight-color: transparent !important;
+  }
+
+  /* Preserve checkbox visibility on touch devices */
+  input[type="checkbox"] {
+    -webkit-tap-highlight-color: rgba(0, 0, 0, 0.1) !important;
+    opacity: 1 !important;
+  }
+
+  /* Only disable hover states for interactive elements, not containers */
+  button:hover,
+  [role="button"]:hover,
+  .cursor-pointer:hover,
+  a:hover,
+  .hover\:bg-gray-50:hover,
+  .hover\:bg-gray-100:hover,
+  .hover\:text-gray-900:hover,
+  .hover\:opacity-100:hover {
+    background-color: inherit !important;
+    color: inherit !important;
+    opacity: inherit !important;
+    transform: inherit !important;
+  }
+
+  /* Force buttons to be immediately clickable */
+  button,
+  [role="button"],
+  .cursor-pointer {
+    cursor: pointer !important;
+    pointer-events: auto !important;
+  }
+
+  /* Keep active states for immediate feedback */
+  .active\:scale-\[0\.98\]:active,
+  .active\:scale-95:active {
+    transform: scale(0.98) !important;
+  }
+}
+
+/* PWA and layout component helpers */
 @layer components {
-  .chat-messages-pane {
-    contain: layout style paint;
-  }
-
-  .chat-composer-shell {
-    contain: layout style;
-  }
-
-  .chat-activity-enter {
-    animation: chat-activity-enter 320ms cubic-bezier(0.22, 1, 0.36, 1) both;
-    transform-origin: bottom center;
-    will-change: transform, opacity, filter;
-  }
-
-  .chat-activity-exit {
-    animation: chat-activity-exit 220ms cubic-bezier(0.4, 0, 1, 1) both;
-    transform-origin: bottom center;
-    will-change: transform, opacity, filter;
-  }
-
-  .chat-activity-tab {
-    clip-path: inset(-8px -8px 0 -8px);
-  }
-
-  .chat-message {
-    contain: layout style paint;
-    content-visibility: auto;
-    contain-intrinsic-size: auto 180px;
-  }
-
-  .chat-message.assistant {
-    contain-intrinsic-size: auto 240px;
-  }
-
-  .chat-message.user,
-  .chat-message.tool,
-  .chat-message.error {
-    contain-intrinsic-size: auto 96px;
-  }
-
-  /* Mobile touch optimization and safe areas */
-  @media (max-width: 768px) {
-    * {
-      touch-action: manipulation;
-      -webkit-tap-highlight-color: transparent;
-    }
-    
-    /* Allow vertical scrolling in scroll containers */
-    .overflow-y-auto, [data-scroll-container] {
-      touch-action: pan-y;
-      -webkit-overflow-scrolling: touch;
-    }
-    
-    /* Preserve checkbox visibility */
-    input[type="checkbox"] {
-      -webkit-tap-highlight-color: rgba(0, 0, 0, 0.1);
-      opacity: 1 !important;
-    }
-    
-    button, 
-    [role="button"],
-    .clickable,
-    a,
-    .cursor-pointer {
-      -webkit-tap-highlight-color: transparent;
-      user-select: none;
-      -webkit-user-select: none;
-      touch-action: manipulation;
-    }
-    
-    /* Better mobile touch targets */
-    .mobile-touch-target {
-      @apply min-h-[44px] min-w-[44px];
-    }
-    
-    /* Chat message improvements */
-    .chat-message.user {
-      @apply justify-end;
-    }
-    
-    .chat-message.user > div {
-      @apply max-w-[85%];
-    }
-    
-    .chat-message.assistant > div,
-    .chat-message.error > div {
-      @apply w-full sm:max-w-[95%];
-    }
-    
-    /* Session name truncation on mobile */
-    .session-name-mobile {
-      @apply truncate;
-      max-width: calc(100vw - 120px); /* Account for sidebar padding and buttons */
-    }
-    
-    /* Enable text selection on mobile for terminal */
-    .xterm,
-    .xterm .xterm-viewport {
-      -webkit-user-select: text !important;
-      user-select: text !important;
-      -webkit-touch-callout: default !important;
-    }
-    
-    /* Fix mobile scrolling */
-    .overflow-y-auto {
-      touch-action: pan-y;
-      -webkit-overflow-scrolling: touch;
-    }
-    
-    .chat-message {
-      touch-action: pan-y;
-    }
-    
-    /* Fix hover states on mobile */
-    .group:active .group-hover\:opacity-100,
-    .group .group-hover\:opacity-100 {
-      opacity: 1 !important;
-    }
-    
-    @media (hover: none) and (pointer: coarse) {
-      .group-hover\:opacity-100 {
-        opacity: 1 !important;
-      }
-      
-      .hover\:bg-gray-50:hover,
-      .hover\:bg-gray-100:hover,
-      .hover\:bg-red-200:hover,
-      .dark\:hover\:bg-gray-700:hover,
-      .dark\:hover\:bg-red-900\/50:hover {
-        background-color: inherit;
-      }
-    }
-  }
-  
-  /* Touch device optimizations for all screen sizes */
-  @media (hover: none) and (pointer: coarse) {
-    .touch\:opacity-100 {
-      opacity: 1 !important;
-    }
-    
-    /* Completely disable hover states on touch devices */
-    * {
-      -webkit-tap-highlight-color: transparent !important;
-    }
-    
-    /* Preserve checkbox visibility on touch devices */
-    input[type="checkbox"] {
-      -webkit-tap-highlight-color: rgba(0, 0, 0, 0.1) !important;
-      opacity: 1 !important;
-    }
-    
-    /* Only disable hover states for interactive elements, not containers */
-    button:hover,
-    [role="button"]:hover,
-    .cursor-pointer:hover,
-    a:hover,
-    .hover\:bg-gray-50:hover,
-    .hover\:bg-gray-100:hover,
-    .hover\:text-gray-900:hover,
-    .hover\:opacity-100:hover {
-      background-color: inherit !important;
-      color: inherit !important;
-      opacity: inherit !important;
-      transform: inherit !important;
-    }
-    
-    /* Force buttons to be immediately clickable */
-    button, [role="button"], .cursor-pointer {
-      cursor: pointer !important;
-      pointer-events: auto !important;
-    }
-    
-    /* Keep active states for immediate feedback */
-    .active\:scale-\[0\.98\]:active,
-    .active\:scale-95:active {
-      transform: scale(0.98) !important;
-    }
-  }
-  
-  /* Safe area support for iOS devices */
-  .ios-bottom-safe {
-    padding-bottom: env(safe-area-inset-bottom);
-  }
-  
   /* PWA specific header adjustments - uses CSS variables for consistency */
   .pwa-header-safe {
     padding-top: var(--header-base-padding);
@@ -800,39 +583,6 @@
     body.pwa-mode .pwa-header-safe {
       padding-bottom: 8px;
     }
-  }
-  
-  @media screen and (max-width: 768px) {
-    .chat-input-mobile {
-      padding-bottom: calc(60px + env(safe-area-inset-bottom));
-    }
-  }
-
-  /* Scale transcript, composer, and status banners with the pane width (80%) instead of a fixed rem cap, keeping some breathing room at the sides. */
-  .chat-content-width {
-    min-width: 0;
-    max-width: 80%;
-  }
-
-  /* Text wrapping improvements */
-  .chat-message {
-    word-wrap: break-word;
-    overflow-wrap: break-word;
-    hyphens: auto;
-  }
-
-  /* Force wrap long URLs and code */
-  .chat-message pre,
-  .chat-message code {
-    white-space: pre-wrap !important;
-    word-break: break-all;
-    overflow-wrap: break-word;
-  }
-
-  /* Prevent horizontal scroll in chat area */
-  .chat-message * {
-    max-width: 100%;
-    box-sizing: border-box;
   }
 
   /* Hide scrollbar utility for horizontal scroll */
@@ -867,69 +617,7 @@
   .animate-spin {
     animation: spin 1s linear infinite;
   }
-  
-  /* Force hardware acceleration for smoother animation on mobile */
-  .loading-spinner {
-    animation: spin 1s linear infinite;
-    will-change: transform;
-    transform: translateZ(0);
-    -webkit-transform: translateZ(0);
-    backface-visibility: hidden;
-    -webkit-backface-visibility: hidden;
-  }
-  
-  /* Improved textarea styling */
-  .chat-input-placeholder {
-    display: block !important;
-    scrollbar-width: thin;
-    scrollbar-color: rgba(156, 163, 175, 0.3) transparent;
-  }
 
-  /* Ensure container fits textarea tightly */
-  .chat-input-placeholder:not(:focus) {
-    height: auto;
-  }
-  
-  .chat-input-placeholder::-webkit-scrollbar {
-    width: 6px;
-  }
-  
-  .chat-input-placeholder::-webkit-scrollbar-track {
-    background: transparent;
-    margin: 8px 0;
-  }
-  
-  .chat-input-placeholder::-webkit-scrollbar-thumb {
-    background-color: rgba(156, 163, 175, 0.3);
-    border-radius: 3px;
-    transition: background-color 0.2s;
-  }
-  
-  .chat-input-placeholder::-webkit-scrollbar-thumb:hover {
-    background-color: rgba(156, 163, 175, 0.5);
-  }
-  
-  .dark .chat-input-placeholder {
-    scrollbar-color: rgba(107, 114, 128, 0.3) transparent;
-  }
-  
-  .dark .chat-input-placeholder::-webkit-scrollbar-thumb {
-    background-color: rgba(107, 114, 128, 0.3);
-  }
-  
-  .dark .chat-input-placeholder::-webkit-scrollbar-thumb:hover {
-    background-color: rgba(107, 114, 128, 0.5);
-  }
-  
-  /* Enhanced box shadow when textarea expands */
-  .chat-input-expanded {
-    box-shadow: 0 -5px 15px -3px rgba(0, 0, 0, 0.1), 0 -4px 6px -2px rgba(0, 0, 0, 0.05);
-  }
-  
-  .dark .chat-input-expanded {
-    box-shadow: 0 -5px 15px -3px rgba(0, 0, 0, 0.3), 0 -4px 6px -2px rgba(0, 0, 0, 0.2);
-  }
-  
   /* Fix focus ring offset color in dark mode */
   .dark [class*="ring-offset"] {
     --tw-ring-offset-color: rgb(20 20 20);
@@ -984,18 +672,6 @@
     color: rgb(237 235 230) !important;
   }
 
-  /* Tool details chevron animation */
-  details[open] .details-chevron,
-  details[open] summary svg[class*="group-open"] {
-    transform: rotate(180deg);
-  }
-
-  /* Smooth chevron transition */
-  .details-chevron,
-  summary svg[class*="transition-transform"] {
-    transition: transform 200ms cubic-bezier(0.4, 0, 0.2, 1);
-  }
-
   /* Settings content fade-in transition */
   @keyframes settings-fade-in {
     from { opacity: 0; transform: translateY(4px); }
@@ -1004,56 +680,6 @@
 
   .settings-content-enter {
     animation: settings-fade-in 150ms ease-out;
-  }
-
-  @keyframes chat-activity-enter {
-    0% {
-      opacity: 0;
-      filter: blur(3px);
-      transform: translateY(18px) scaleY(0.92);
-    }
-    65% {
-      opacity: 1;
-      filter: blur(0);
-      transform: translateY(-2px) scaleY(1.01);
-    }
-    100% {
-      opacity: 1;
-      filter: blur(0);
-      transform: translateY(0) scaleY(1);
-    }
-  }
-
-  @keyframes chat-activity-exit {
-    0% {
-      opacity: 1;
-      filter: blur(0);
-      transform: translateY(0) scaleY(1);
-    }
-    100% {
-      opacity: 0;
-      filter: blur(2px);
-      transform: translateY(14px) scaleY(0.96);
-    }
-  }
-
-  /* Search result highlight flash */
-  .search-highlight-flash {
-    animation: search-flash 4s ease-out;
-  }
-
-  @keyframes search-flash {
-    0%, 50% {
-      outline: 3px solid hsl(var(--primary));
-      outline-offset: 4px;
-      border-radius: 8px;
-      background-color: hsl(var(--primary) / 0.06);
-    }
-    100% {
-      outline: 3px solid transparent;
-      outline-offset: 4px;
-      background-color: transparent;
-    }
   }
 
   /* Strictly for ultra-short EN/numeric metadata (timestamps, badges, Pokédex nameplates); never for CJK prose */

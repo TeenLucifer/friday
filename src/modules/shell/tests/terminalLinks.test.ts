@@ -215,8 +215,8 @@ afterEach(() => {
 describe('terminal link parsing', () => {
   test('parses OSC 8 http(s) and file:/// URIs including Windows drives, encoding, and line fragments', () => {
     assert.deepEqual(
-      parseTerminalUri('https://10.10.24.218:3443/path?foo=1#bar'),
-      { kind: 'web', url: 'https://10.10.24.218:3443/path?foo=1#bar' },
+      parseTerminalUri('https://192.0.2.10:3443/path?foo=1#bar'),
+      { kind: 'web', url: 'https://192.0.2.10:3443/path?foo=1#bar' },
     );
 
     assert.deepEqual(

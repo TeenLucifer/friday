@@ -37,7 +37,12 @@ import {
 } from '@/modules/group-chat';
 import { useNodes } from '@/modules/nodes';
 import { useBusySessionIdSetOptional } from '@/shared/context/SessionProtectionContext';
-import { formatPlatformBadge, isRemoteNodeId, normalizeNodeId } from '@/shared/nodeRouting';
+import {
+  formatPlatformBadge,
+  isRemoteNodeId,
+  normalizeNodeId,
+  type PlatformBadge,
+} from '@/shared/nodeRouting';
 import { PixelBusyMatrix, PixelCloseIcon, PixelFolderIcon, PixelTerminalIcon } from '@/shared/ui';
 
 export type AgentDetailDrawerProps = {
@@ -119,7 +124,7 @@ function getLiveStatusMeta(status: ParticipantLiveStatus): {
   };
 }
 
-function getPlatformTag(agent: AgentRecord, nodePlatform?: string | null): 'WIN' | 'MAC' | 'LINUX' {
+function getPlatformTag(agent: AgentRecord, nodePlatform?: string | null): PlatformBadge {
   return formatPlatformBadge(nodePlatform, isRemoteNodeId(agent.nodeId));
 }
 

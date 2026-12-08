@@ -48,9 +48,12 @@ vi.mock('@/modules/tasks', () => ({
 
 vi.mock('@/shared/api', async (importOriginal) => {
   const actual = (await importOriginal()) as Record<string, unknown>;
+  const createApi = actual.createApi as (fn: (...args: unknown[]) => unknown) => Record<string, unknown>;
+  const wrappedFetch = (...args: unknown[]) => mockAuthenticatedFetch(...args);
   return {
     ...actual,
-    authenticatedFetch: (...args: unknown[]) => mockAuthenticatedFetch(...args),
+    authenticatedFetch: wrappedFetch,
+    api: createApi(wrappedFetch),
   };
 });
 

@@ -59,8 +59,8 @@ vi.mock('@/modules/tasks', async (importOriginal) => {
     KanbanBoard: () => <div data-testid="kanban" />,
     useTasks: () => ({
       tasks: [],
-      availableRepos: [{ name: 'claudecodeui', path: '/Users/wangjintao/workbench/claudecodeui' }],
-      workbenchRoot: '/Users/wangjintao/workbench',
+      availableRepos: [{ name: 'claudecodeui', path: '/Users/dev/workbench/claudecodeui' }],
+      workbenchRoot: '/Users/dev/workbench',
       workbenchProjectId: 'mac-wb-id',
       selectedTaskId: null,
       setSelectedTaskId: vi.fn(),
@@ -92,8 +92,8 @@ vi.mock('@/modules/tasks', async (importOriginal) => {
         }
         return {
           tasks: [],
-          availableRepos: [{ name: 'claudecodeui', path: '/Users/wangjintao/workbench/claudecodeui' }],
-          workbenchRoot: '/Users/wangjintao/workbench',
+          availableRepos: [{ name: 'claudecodeui', path: '/Users/dev/workbench/claudecodeui' }],
+          workbenchRoot: '/Users/dev/workbench',
           workbenchProjectId: 'mac-wb-id',
           repoGitSummaries: {},
           isLoading: false,
@@ -243,8 +243,8 @@ vi.mock('dockview-react', () => {
 
 const MAC_WORKBENCH_PROJECT: Project = {
   projectId: 'mac-wb-id',
-  path: '/Users/wangjintao/workbench',
-  fullPath: '/Users/wangjintao/workbench',
+  path: '/Users/dev/workbench',
+  fullPath: '/Users/dev/workbench',
   displayName: 'workbench',
 };
 
@@ -263,8 +263,6 @@ function renderWorkspace() {
         projects={[MAC_WORKBENCH_PROJECT]}
         selectedProject={MAC_WORKBENCH_PROJECT}
         selectedSession={null}
-        activeTab="shell"
-        setActiveTab={vi.fn()}
         isMobile={false}
         onMenuClick={vi.fn()}
         isLoading={false}
@@ -342,7 +340,7 @@ test('still opens a remote file tab with fallback workbench root when remote met
 
   expect(localFile?.projectId).toBe('mac-wb-id');
   expect(localFile?.nodeId).toBe('local');
-  expect(localFile?.path).toBe('/Users/wangjintao/workbench/claudecodeui/src/modules/group-chat/GroupChatSidebar.tsx');
+  expect(localFile?.path).toBe('/Users/dev/workbench/claudecodeui/src/modules/group-chat/GroupChatSidebar.tsx');
 
   expect(remoteFallbackFile?.projectId).toBe('workbench:node-win');
   expect(remoteFallbackFile?.nodeId).toBe('node-win');

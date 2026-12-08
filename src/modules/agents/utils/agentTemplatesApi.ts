@@ -1,10 +1,9 @@
 import type { AgentRecord, ProjectMemberRecord } from '@/modules/agents/types';
-import { authenticatedFetch, readApiJson } from '@/shared/api';
+import { api, readApiJson } from '@/shared/api';
 import {
   fromTargetNodePerspective,
   isRemoteNodeId,
   normalizeNodeId,
-  withNodeApiPrefix,
 } from '@/shared/nodeRouting';
 
 /** Custom window event dispatched whenever global or role templates are created, updated, or deleted. */
@@ -61,16 +60,6 @@ export type AgentFullProfileRecord = AgentRecord;
 
 export type AgentDocumentFilename = 'AGENTS.md' | 'memory.md';
 
-export type AgentFileContentResponse = {
-  content: string;
-  path: string;
-};
-
-export type SaveAgentFileResponse = {
-  ok: boolean;
-  path: string;
-};
-
 export type CreateRoleTemplateInput = {
   roleName: string;
   content: string;
@@ -83,11 +72,6 @@ export type UpdateRoleTemplateInput = {
   sortOrder?: number;
   syncExistingAgents?: boolean;
 };
-
-/** Builds a local or remote-proxied `/api/...` URL using shared node routing. */
-export function buildNodeApiUrl(apiPath: string, nodeId?: string | null): string {
-  return withNodeApiPrefix(apiPath, nodeId);
-}
 
 /** Narrowing helper that views an `AgentRecord` as an `AgentFullProfileRecord`. */
 export function asFullAgentProfile(agent: AgentRecord): AgentFullProfileRecord {
@@ -171,9 +155,15 @@ export function dispatchAgentTemplatesChanged(): void {
   window.dispatchEvent(new CustomEvent(AGENT_TEMPLATES_CHANGED_EVENT));
 }
 
+/** Resolves optional `nodeId` onto `undefined` for local node so `api.agents.*` omits the proxy prefix. */
+function resolveRemoteNodeParam(nodeId?: string | null): string | undefined {
+  const normalized = normalizeNodeId(nodeId);
+  return isRemoteNodeId(normalized) ? normalized : undefined;
+}
+
 /** Fetches both the global template and all role templates (`GET /api/agents/templates`). */
 export async function fetchAgentTemplates(nodeId?: string | null): Promise<AgentTemplatesResponse> {
-  const response = await authenticatedFetch(buildNodeApiUrl('/api/agents/templates', nodeId));
+  const response = await api.agents.listTemplates(resolveRemoteNodeParam(nodeId));
   const data = await readApiJson<{
     globalTemplate?: AgentTemplateRecord;
     roleTemplates?: AgentTemplateRecord[];
@@ -196,10 +186,7 @@ export async function saveGlobalAgentTemplate(
   content: string,
   nodeId?: string | null,
 ): Promise<AgentTemplateRecord> {
-  const response = await authenticatedFetch(buildNodeApiUrl('/api/agents/templates/global', nodeId), {
-    method: 'PUT',
-    body: JSON.stringify({ content }),
-  });
+  const response = await api.agents.updateGlobalTemplate(content, resolveRemoteNodeParam(nodeId));
   const data = await readApiJson<{ template: AgentTemplateRecord }>(response);
   return data.template;
 }
@@ -209,10 +196,7 @@ export async function createRoleAgentTemplate(
   input: CreateRoleTemplateInput,
   nodeId?: string | null,
 ): Promise<AgentTemplateRecord> {
-  const response = await authenticatedFetch(buildNodeApiUrl('/api/agents/templates/roles', nodeId), {
-    method: 'POST',
-    body: JSON.stringify(input),
-  });
+  const response = await api.agents.createRoleTemplate(input, resolveRemoteNodeParam(nodeId));
   const data = await readApiJson<{ template: AgentTemplateRecord }>(response);
   return data.template;
 }
@@ -223,14 +207,7 @@ export async function updateRoleAgentTemplate(
   input: UpdateRoleTemplateInput,
   nodeId?: string | null,
 ): Promise<AgentTemplateRecord> {
-  const encodedRole = encodeURIComponent(roleName);
-  const response = await authenticatedFetch(
-    buildNodeApiUrl(`/api/agents/templates/roles/${encodedRole}`, nodeId),
-    {
-      method: 'PUT',
-      body: JSON.stringify(input),
-    },
-  );
+  const response = await api.agents.updateRoleTemplate(roleName, input, resolveRemoteNodeParam(nodeId));
   const data = await readApiJson<{ template: AgentTemplateRecord }>(response);
   return data.template;
 }
@@ -240,13 +217,7 @@ export async function deleteRoleAgentTemplate(
   roleName: string,
   nodeId?: string | null,
 ): Promise<{ ok: boolean }> {
-  const encodedRole = encodeURIComponent(roleName);
-  const response = await authenticatedFetch(
-    buildNodeApiUrl(`/api/agents/templates/roles/${encodedRole}`, nodeId),
-    {
-      method: 'DELETE',
-    },
-  );
+  const response = await api.agents.deleteRoleTemplate(roleName, resolveRemoteNodeParam(nodeId));
   return readApiJson<{ ok: boolean }>(response);
 }
 
@@ -255,52 +226,7 @@ export async function fetchAgentProfile(
   agentId: string,
   nodeId?: string | null,
 ): Promise<AgentFullProfileRecord | null> {
-  const response = await authenticatedFetch(
-    buildNodeApiUrl(`/api/agents/${encodeURIComponent(agentId)}`, nodeId),
-  );
+  const response = await api.agents.get(agentId, resolveRemoteNodeParam(nodeId));
   const data = await readApiJson<{ agent?: AgentFullProfileRecord }>(response);
   return data.agent ? normalizeRemoteAgentRecord(data.agent, nodeId) : null;
-}
-
-/** Reads an agent workspace Markdown document (`AGENTS.md` or `memory.md`) (`GET /api/agents/:id/files/:filename`). */
-export async function fetchAgentFile(
-  agentId: string,
-  filename: AgentDocumentFilename,
-  nodeId?: string | null,
-): Promise<AgentFileContentResponse> {
-  const response = await authenticatedFetch(
-    buildNodeApiUrl(
-      `/api/agents/${encodeURIComponent(agentId)}/files/${encodeURIComponent(filename)}`,
-      nodeId,
-    ),
-  );
-  const data = await readApiJson<{ content?: string; path?: string }>(response);
-  return {
-    content: typeof data.content === 'string' ? data.content : '',
-    path: typeof data.path === 'string' ? data.path : filename,
-  };
-}
-
-/** Writes an agent workspace Markdown document (`AGENTS.md` or `memory.md`) (`PUT /api/agents/:id/files/:filename`). */
-export async function saveAgentFile(
-  agentId: string,
-  filename: AgentDocumentFilename,
-  content: string,
-  nodeId?: string | null,
-): Promise<SaveAgentFileResponse> {
-  const response = await authenticatedFetch(
-    buildNodeApiUrl(
-      `/api/agents/${encodeURIComponent(agentId)}/files/${encodeURIComponent(filename)}`,
-      nodeId,
-    ),
-    {
-      method: 'PUT',
-      body: JSON.stringify({ content }),
-    },
-  );
-  const data = await readApiJson<{ ok?: boolean; path?: string }>(response);
-  return {
-    ok: data.ok !== false,
-    path: typeof data.path === 'string' ? data.path : filename,
-  };
 }

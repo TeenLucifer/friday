@@ -187,8 +187,8 @@ test('renders machine switcher, keeps only local Friday pinned on remote view, a
 
   setupContexts({
     nodes: [
-      { id: LOCAL_NODE_ID, displayName: '王锦涛的MacBook Air', machineName: '王锦涛的MacBook Air', status: 'online', isLocal: true },
-      { id: 'node-win', displayName: 'DESKTOP-TAC2FP7', remoteHostname: 'DESKTOP-TAC2FP7', url: 'https://10.10.24.218:3443', status: 'online', isLocal: false, hasToken: true },
+      { id: LOCAL_NODE_ID, displayName: '测试用户的MacBook Air', machineName: '测试用户的MacBook Air', status: 'online', isLocal: true },
+      { id: 'node-win', displayName: 'DESKTOP-TAC2FP7', remoteHostname: 'DESKTOP-TAC2FP7', url: 'https://192.0.2.10:3443', status: 'online', isLocal: false, hasToken: true },
     ],
     activeNodeId: 'node-win',
     tasks: [remoteFridayShouldBeIgnored, remoteTask],
@@ -211,11 +211,11 @@ test('renders machine switcher, keeps only local Friday pinned on remote view, a
 
   const menu = screen.getByTestId('node-switcher-menu');
   assert.equal(menu.querySelectorAll('[data-pixel-icon="pokeball"]').length, 2);
-  assert.ok(menu.textContent?.includes('王锦涛的MacBook Air'));
+  assert.ok(menu.textContent?.includes('测试用户的MacBook Air'));
   assert.ok(menu.textContent?.includes('DESKTOP-TAC2FP7'));
-  const localMachineBtn = screen.getByRole('menuitemradio', { name: /王锦涛的MacBook Air/ });
+  const localMachineBtn = screen.getByRole('menuitemradio', { name: /测试用户的MacBook Air/ });
   const remoteMachineBtn = screen.getByRole('menuitemradio', { name: /DESKTOP-TAC2FP7/ });
-  assert.ok(localMachineBtn.getAttribute('title')?.includes('王锦涛的MacBook Air'));
+  assert.ok(localMachineBtn.getAttribute('title')?.includes('测试用户的MacBook Air'));
   assert.ok(remoteMachineBtn.getAttribute('title')?.includes('DESKTOP-TAC2FP7'));
 
   fireEvent.click(screen.getByRole('menuitem', { name: /管理远程机器/ }));
@@ -242,7 +242,7 @@ test('renders machine switcher, keeps only local Friday pinned on remote view, a
 
   // Re-opening machine menu and picking Mac switches activeNodeId back to local.
   fireEvent.click(trigger);
-  fireEvent.click(screen.getByRole('menuitemradio', { name: /王锦涛的MacBook Air/ }));
+  fireEvent.click(screen.getByRole('menuitemradio', { name: /测试用户的MacBook Air/ }));
   assert.equal(mockNodesContext.setActiveNodeId.mock.calls.at(-1)?.[0], 'local');
 });
 
@@ -277,8 +277,8 @@ test('shows friendly offline state when selected remote machine is unreachable a
 test('rail variant renders only the centered pixel Poké Ball + status dot without M/W letter glyph', () => {
   setupContexts({
     nodes: [
-      { id: LOCAL_NODE_ID, displayName: '王锦涛的MacBook Air', machineName: '王锦涛的MacBook Air', status: 'online', isLocal: true },
-      { id: 'node-win', displayName: 'Win工作机', remoteHostname: 'DESKTOP-TAC2FP7', url: 'https://10.10.24.218:3443', status: 'online', isLocal: false, hasToken: true },
+      { id: LOCAL_NODE_ID, displayName: '测试用户的MacBook Air', machineName: '测试用户的MacBook Air', status: 'online', isLocal: true },
+      { id: 'node-win', displayName: 'Win工作机', remoteHostname: 'DESKTOP-TAC2FP7', url: 'https://192.0.2.10:3443', status: 'online', isLocal: false, hasToken: true },
     ],
     activeNodeId: LOCAL_NODE_ID,
     tasks: [],
@@ -290,7 +290,7 @@ test('rail variant renders only the centered pixel Poké Ball + status dot witho
   const trigger = screen.getByTestId('node-switcher-trigger');
   assert.ok(trigger.querySelector('[data-pixel-icon="pokeball"]'));
   assert.equal(trigger.textContent?.trim(), '');
-  assert.ok(trigger.getAttribute('title')?.includes('王锦涛的MacBook Air'));
+  assert.ok(trigger.getAttribute('title')?.includes('测试用户的MacBook Air'));
   assert.equal(trigger.getAttribute('aria-label'), '切换机器：Mac');
 
   fireEvent.click(trigger);

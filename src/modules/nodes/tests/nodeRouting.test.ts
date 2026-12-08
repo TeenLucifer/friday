@@ -37,19 +37,19 @@ test('withNodeApiPrefix and buildNodeShellWebSocketUrl route local and remote no
 
   assert.equal(
     buildNodeShellWebSocketUrl('local', {
-      location: { protocol: 'https:', host: '10.10.24.218:3443' },
+      location: { protocol: 'https:', host: '192.0.2.10:3443' },
       token: 'jwt-123',
       isPlatform: false,
     }),
-    'wss://10.10.24.218:3443/shell?token=jwt-123',
+    'wss://192.0.2.10:3443/shell?token=jwt-123',
   );
   assert.equal(
     buildNodeShellWebSocketUrl('node-win1', {
-      location: { protocol: 'https:', host: '10.10.24.218:3443' },
+      location: { protocol: 'https:', host: '192.0.2.10:3443' },
       token: 'jwt-123',
       isPlatform: false,
     }),
-    'wss://10.10.24.218:3443/ws/nodes/node-win1/shell?token=jwt-123',
+    'wss://192.0.2.10:3443/ws/nodes/node-win1/shell?token=jwt-123',
   );
   assert.equal(
     buildNodeShellWebSocketUrl('node-win1', {
@@ -97,14 +97,16 @@ test('toTargetNodePerspective and fromTargetNodePerspective translate node persp
   }
 });
 
-test('formatPlatformBadge and formatPlatformDisplayName prioritize real OS platform with graceful fallback', () => {
+test('formatPlatformBadge and formatPlatformDisplayName prioritize real OS platform with graceful neutral fallback', () => {
   assert.equal(formatPlatformBadge('darwin', true), 'MAC');
   assert.equal(formatPlatformBadge('win32', false), 'WIN');
   assert.equal(formatPlatformBadge('linux', true), 'LINUX');
-  assert.equal(formatPlatformBadge(undefined, false), 'MAC');
-  assert.equal(formatPlatformBadge(undefined, true), 'WIN');
+  assert.equal(formatPlatformBadge(undefined, false), 'LOCAL');
+  assert.equal(formatPlatformBadge(undefined, true), 'NODE');
 
   assert.equal(formatPlatformDisplayName('darwin', true), 'Mac');
   assert.equal(formatPlatformDisplayName('win32', false), 'Win');
   assert.equal(formatPlatformDisplayName('linux', true), 'Linux');
+  assert.equal(formatPlatformDisplayName(undefined, false), 'Local');
+  assert.equal(formatPlatformDisplayName(undefined, true), 'Node');
 });

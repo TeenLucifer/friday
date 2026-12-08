@@ -73,3 +73,38 @@ test('an editor watches its exact document and catches updates missed while disc
   expect(changed).toHaveBeenLastCalledWith(['/work/other.md']);
   unmount(); expect(socket.readyState).toBe(3);
 });
+
+test('multiple concurrent subscribers share a single /file-tree WebSocket and only close when all unmount', () => {
+  const onTreeChange = vi.fn();
+  const onEditorChange = vi.fn();
+
+  const treeHook = renderHook(() => useFileSystemWatch(['/repo-a'], onTreeChange));
+  const editorHook = renderHook(() => useFileSystemWatch([], onEditorChange, ['/repo-b/doc.md']));
+
+  // Only one shared WebSocket connection is opened across both subscribers.
+  expect(FakeSocket.instances).toHaveLength(1);
+  const socket = FakeSocket.instances[0];
+  socket.open();
+  expect(socket.sent.at(-1)).toEqual({
+    type: 'watch',
+    paths: ['/repo-a'],
+    files: ['/repo-b/doc.md'],
+  });
+
+  // Changes are routed to matching subscribers without waking unrelated ones.
+  socket.receive({ type: 'changed', paths: ['/repo-b/doc.md'] });
+  expect(onEditorChange).toHaveBeenLastCalledWith(['/repo-b/doc.md']);
+  expect(onTreeChange).not.toHaveBeenCalled();
+
+  socket.receive({ type: 'changed', paths: ['/repo-a/src/app.ts'] });
+  expect(onTreeChange).toHaveBeenLastCalledWith(['/repo-a/src/app.ts']);
+
+  // Unmounting one subscriber updates the watch payload without closing the shared socket.
+  editorHook.unmount();
+  expect(socket.readyState).toBe(1);
+  expect(socket.sent.at(-1)).toEqual({ type: 'watch', paths: ['/repo-a'] });
+
+  // Unmounting the final subscriber closes the shared socket cleanly.
+  treeHook.unmount();
+  expect(socket.readyState).toBe(3);
+});

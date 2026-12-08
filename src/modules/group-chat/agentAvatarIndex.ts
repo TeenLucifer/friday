@@ -1,5 +1,5 @@
 import { POKEDEX_MAX_ID, POKEDEX_MIN_ID } from '@/modules/group-chat/pokemonAvatars';
-import { normalizeNodeId } from '@/shared/nodeRouting';
+import { COORDINATOR_TASK_ID, normalizeNodeId } from '@/shared/nodeRouting';
 import type { GroupChannelSummary, GroupMemberRecord } from '@/shared/types';
 
 export type AgentAvatarSourceProject = {
@@ -242,7 +242,7 @@ export function hydrateChannelWithAgentAvatarIndex(
     const meta = lookupAuthoritativeAgentMeta(lookupTarget, index);
     const authoritativeAvatar = lookupAuthoritativeAvatarPokemonId(lookupTarget, index);
 
-    const isOwner = participant.kind === 'owner' || participant.taskId === '_friday';
+    const isOwner = participant.kind === 'owner' || participant.taskId === COORDINATOR_TASK_ID;
     const nextAvatar = authoritativeAvatar !== null ? authoritativeAvatar : participantWithMeta.avatarPokemonId;
     const nextSessionId = !participant.sessionId?.trim() && meta?.sessionId
       ? meta.sessionId
@@ -300,7 +300,7 @@ export function hydrateMembersWithAgentAvatarIndex(
     };
     const meta = lookupAuthoritativeAgentMeta(lookupTarget, index);
     const authoritative = lookupAuthoritativeAvatarPokemonId(lookupTarget, index);
-    const isOwner = member.role === 'owner' || member.taskId === '_friday';
+    const isOwner = member.role === 'owner' || member.taskId === COORDINATOR_TASK_ID;
 
     const existingAvatar = memberWithMeta.avatarPokemonId;
     const nextAvatar = authoritative !== null ? authoritative : existingAvatar;

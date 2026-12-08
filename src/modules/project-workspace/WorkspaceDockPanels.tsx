@@ -18,7 +18,7 @@ import type { TerminalFileLinkTarget } from '@/modules/shell';
 import WorkspaceErrorBoundary from '@/modules/project-workspace/WorkspaceErrorBoundary';
 import WorkspaceTaskContextBar from '@/modules/project-workspace/WorkspaceTaskContextBar';
 import WorkspaceTerminal from '@/modules/project-workspace/WorkspaceTerminal';
-import { formatPlatformBadge, LOCAL_NODE_ID, normalizeNodeId } from '@/shared/nodeRouting';
+import { formatPlatformBadge, KANBAN_PANEL_ID, LOCAL_NODE_ID, normalizeNodeId } from '@/shared/nodeRouting';
 import type { CodeEditorFile, LLMProvider, Project, ProjectSession, WorkbenchNodeInfo } from '@/shared/types';
 import {
   FridayPokemonLogo,
@@ -525,13 +525,21 @@ export function FileDockPanel({ api, params }: IDockviewPanelProps<FileDockParam
   );
 }
 
-/**
- * Left Dockview header actions slot: intentionally empty on desktop because the permanent 44px Activity Rail
- * owns sidebar expansion, keeping the Dockview tab bar clean in both expanded and collapsed drawer states.
- */
-export function DockLeftHeaderActions(_props: IDockviewHeaderActionsProps) {
-  return null;
-}
+const NON_SPLITTABLE_SINGLETON_IDS = new Set<string>([
+  GROUP_CHAT_PANEL_ID,
+  KANBAN_PANEL_ID,
+  TEAM_BOARD_PANEL_ID,
+  QUOTA_BOARD_PANEL_ID,
+  POKEDEX_BOARD_PANEL_ID,
+]);
+
+const NON_SPLITTABLE_SINGLETON_COMPONENTS = new Set<string>([
+  'groupChat',
+  'kanban',
+  'team-board',
+  'quota-board',
+  'pokedex-board',
+]);
 
 /** Per-group header actions: split right/down on terminal & file tabs, and dynamic maximize/restore only when split or maximized. */
 export function DockHeaderActions({ containerApi, group, activePanel }: IDockviewHeaderActionsProps) {
@@ -543,21 +551,9 @@ export function DockHeaderActions({ containerApi, group, activePanel }: IDockvie
     Array.isArray(containerApi.groups) ? containerApi.groups.length : 1,
   );
   const activeComponent = activePanel?.api?.component;
-  const isGroupChatActive =
-    activePanel?.id === GROUP_CHAT_PANEL_ID || activeComponent === 'groupChat';
-  const isKanbanActive = activePanel?.id === 'kanban' || activeComponent === 'kanban';
-  const isTeamBoardActive =
-    activePanel?.id === TEAM_BOARD_PANEL_ID || activeComponent === 'team-board';
-  const isQuotaBoardActive =
-    activePanel?.id === QUOTA_BOARD_PANEL_ID || activeComponent === 'quota-board';
-  const isPokedexBoardActive =
-    activePanel?.id === POKEDEX_BOARD_PANEL_ID || activeComponent === 'pokedex-board';
   const canSplit =
-    !isGroupChatActive
-    && !isKanbanActive
-    && !isTeamBoardActive
-    && !isQuotaBoardActive
-    && !isPokedexBoardActive;
+    !(activePanel?.id && NON_SPLITTABLE_SINGLETON_IDS.has(activePanel.id))
+    && !(activeComponent && NON_SPLITTABLE_SINGLETON_COMPONENTS.has(activeComponent));
   const canToggleMaximize = groupCount > 1 || maximized;
 
   useEffect(() => {

@@ -8,8 +8,8 @@ import SidebarFileIcon from '@/modules/sidebar/SidebarFileIcon';
 import SidebarProjectItem from '@/modules/sidebar/SidebarProjectItem';
 import SidebarProjectTree from '@/modules/sidebar/SidebarProjectTree';
 import { useTasks, type TaskRepoDrawerTarget } from '@/modules/tasks';
-import { api } from '@/shared/api';
-import { isRemoteNodeId, normalizeNodeId } from '@/shared/nodeRouting';
+import { api, fetchDeduplicatedGitStatus } from '@/shared/api';
+import { isRemoteNodeId, normalizeNodeId, normalizePathKey } from '@/shared/nodeRouting';
 import type { GitStatusResponse, Project, WorkspaceGitStatus } from '@/shared/types';
 
 type SidebarRepoFilesPanelProps = {
@@ -48,10 +48,6 @@ const KIND_BADGE: Record<ChangedFileKind, { letter: string; className: string; t
   untracked: { letter: 'U', className: 'text-emerald-500', title: '未跟踪新增' },
   deleted: { letter: 'D', className: 'text-red-500', title: '已删除' },
 };
-
-function normalizePath(raw: string): string {
-  return raw.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
-}
 
 function joinRepoFilePath(rootPath: string, relativePath: string): string {
   const cleanRoot = rootPath.replace(/[\\/]+$/, '');
@@ -128,16 +124,16 @@ export default function SidebarRepoFilesPanel({
       };
     }
 
-    const targetKey = normalizePath(target.path);
+    const targetKey = normalizePathKey(target.path);
     const exact = projects.find(
-      (project) => normalizePath(project.fullPath || project.path || '') === targetKey,
+      (project) => normalizePathKey(project.fullPath || project.path || '') === targetKey,
     );
     if (exact) return exact;
 
     // Fallback to the closest ancestor project (e.g. D:/workbench) so file reads/saves stay authorized.
     const ancestor = projects
       .filter((project) => {
-        const key = normalizePath(project.fullPath || project.path || '');
+        const key = normalizePathKey(project.fullPath || project.path || '');
         return key && targetKey.startsWith(`${key}/`);
       })
       .sort((a, b) => (b.fullPath || b.path || '').length - (a.fullPath || a.path || '').length)[0];
@@ -157,20 +153,25 @@ export default function SidebarRepoFilesPanel({
     if (isRemoteTarget) return target.path;
     const matchedExact = projects.some(
       (project) => project.projectId === targetProject.projectId
-        && normalizePath(project.fullPath || project.path || '') === normalizePath(target.path),
+        && normalizePathKey(project.fullPath || project.path || '') === normalizePathKey(target.path),
     );
     return matchedExact ? undefined : target.path;
   }, [isRemoteTarget, projects, target.path, targetProject.projectId]);
 
   useEffect(() => {
     let disposed = false;
-    const fetchStatus = async () => {
+    let lastFocusFetchAt = 0;
+    const FOCUS_COOLDOWN_MS = 3_000;
+    const fetchStatus = async (maxAgeMs = 2_500) => {
       try {
-        const response = await api.git.status(targetProject.projectId, {}, statusRequestPath, targetNodeId);
-        if (!response.ok) return;
-        const data = await response.json() as GitStatusResponse;
+        const data = await fetchDeduplicatedGitStatus(
+          targetProject.projectId,
+          statusRequestPath,
+          targetNodeId,
+          { maxAgeMs, statusFetcher: api.git.status },
+        );
         if (disposed) return;
-        if (data.error || data.notGitRepository) {
+        if (!data || data.error || data.notGitRepository) {
           setGitState(null);
           return;
         }
@@ -180,11 +181,16 @@ export default function SidebarRepoFilesPanel({
       }
     };
 
-    void fetchStatus();
+    void fetchStatus(gitRefreshTick > 0 ? 0 : 2_500);
     const timer = window.setInterval(() => {
       if (!document.hidden) void fetchStatus();
-    }, 5_000);
-    const onFocus = () => { void fetchStatus(); };
+    }, 15_000);
+    const onFocus = () => {
+      const now = Date.now();
+      if (now - lastFocusFetchAt < FOCUS_COOLDOWN_MS) return;
+      lastFocusFetchAt = now;
+      void fetchStatus();
+    };
     window.addEventListener('focus', onFocus);
     return () => {
       disposed = true;
@@ -193,12 +199,12 @@ export default function SidebarRepoFilesPanel({
     };
   }, [directoryRefreshVersion, gitRefreshTick, statusRequestPath, target.path, targetNodeId, targetProject.projectId]);
 
-  const activeGitState = gitState && normalizePath(gitState.path) === normalizePath(target.path) ? gitState : null;
+  const activeGitState = gitState && normalizePathKey(gitState.path) === normalizePathKey(target.path) ? gitState : null;
   const gitStatus = activeGitState?.status ?? null;
-  const activeBranches = branchesState && normalizePath(branchesState.path) === normalizePath(target.path)
+  const activeBranches = branchesState && normalizePathKey(branchesState.path) === normalizePathKey(target.path)
     ? branchesState
     : null;
-  const activeBranchError = branchError && normalizePath(branchError.path) === normalizePath(target.path)
+  const activeBranchError = branchError && normalizePathKey(branchError.path) === normalizePathKey(target.path)
     ? branchError.message
     : null;
 
@@ -291,10 +297,10 @@ export default function SidebarRepoFilesPanel({
 
   const resolveFileOwner = useCallback(
     (filePath: string) => {
-      const key = normalizePath(filePath);
+      const key = normalizePathKey(filePath);
       return projects
         .filter((project) => {
-          const pKey = normalizePath(project.fullPath || project.path || '');
+          const pKey = normalizePathKey(project.fullPath || project.path || '');
           return pKey && key.startsWith(`${pKey}/`);
         })
         .sort((a, b) => (b.fullPath || b.path || '').length - (a.fullPath || a.path || '').length)[0]

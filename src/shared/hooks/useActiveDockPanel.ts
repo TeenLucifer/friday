@@ -11,15 +11,11 @@ export type ActiveDockPanelState = {
   nodeId?: string | null;
 };
 
-/** Broadcasts the currently focused Dockview panel and optional terminal session/node metadata. */
-export function dispatchActiveDockPanel(detail: ActiveDockPanelState): void {
-  if (!detail.component || typeof window === 'undefined') return;
-  window.dispatchEvent(new CustomEvent<ActiveDockPanelState>(ACTIVE_DOCK_PANEL_EVENT, { detail }));
-}
+let lastKnownActiveDockPanel: ActiveDockPanelState | null = null;
 
-/** Parses a `workbench:active-dock-panel` window event into normalized active panel metadata. */
-export function parseActiveDockPanelEvent(event: Event): ActiveDockPanelState | null {
-  const detail = (event as CustomEvent<Partial<ActiveDockPanelState> | undefined>).detail;
+function normalizeActiveDockPanelDetail(
+  detail: Partial<ActiveDockPanelState> | undefined,
+): ActiveDockPanelState | null {
   const component = typeof detail?.component === 'string' ? detail.component.trim() : '';
   if (!component) return null;
   const panelId = typeof detail?.panelId === 'string' && detail.panelId.trim() ? detail.panelId.trim() : null;
@@ -33,11 +29,37 @@ export function parseActiveDockPanelEvent(event: Event): ActiveDockPanelState | 
   };
 }
 
+/** Returns the most recently dispatched active Dockview panel snapshot (for late-mounting subscribers). */
+export function getLastKnownActiveDockPanel(): ActiveDockPanelState | null {
+  return lastKnownActiveDockPanel;
+}
+
+/** Resets the cached active Dockview panel snapshot between isolated unit tests. */
+export function resetActiveDockPanelForTests(): void {
+  lastKnownActiveDockPanel = null;
+}
+
+/** Broadcasts the currently focused Dockview panel and optional terminal session/node metadata. */
+export function dispatchActiveDockPanel(detail: ActiveDockPanelState): void {
+  const normalized = normalizeActiveDockPanelDetail(detail);
+  if (!normalized || typeof window === 'undefined') return;
+  lastKnownActiveDockPanel = normalized;
+  window.dispatchEvent(new CustomEvent<ActiveDockPanelState>(ACTIVE_DOCK_PANEL_EVENT, { detail: normalized }));
+}
+
+/** Parses a `workbench:active-dock-panel` window event into normalized active panel metadata. */
+export function parseActiveDockPanelEvent(event: Event): ActiveDockPanelState | null {
+  const detail = (event as CustomEvent<Partial<ActiveDockPanelState> | undefined>).detail;
+  return normalizeActiveDockPanelDetail(detail);
+}
+
 /** Tracks `workbench:active-dock-panel` events when no parent-controlled active panel state is provided. */
 export function useActiveDockPanel(
   controlled?: ActiveDockPanelState | null,
 ): ActiveDockPanelState | null {
-  const [internalActiveDockPanel, setInternalActiveDockPanel] = useState<ActiveDockPanelState | null>(null);
+  const [internalActiveDockPanel, setInternalActiveDockPanel] = useState<ActiveDockPanelState | null>(
+    () => (controlled !== undefined ? null : lastKnownActiveDockPanel),
+  );
 
   useEffect(() => {
     if (controlled !== undefined) return undefined;

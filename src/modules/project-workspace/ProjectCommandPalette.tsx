@@ -9,7 +9,6 @@ function ProjectCommandPalette() {
     selectedProject,
     handleNewSession,
     openSettings,
-    setActiveTab,
   } = useProjectCommandState();
 
   return (
@@ -17,7 +16,6 @@ function ProjectCommandPalette() {
       selectedProject={selectedProject}
       onStartNewChat={handleNewSession}
       onOpenSettings={openSettings}
-      onShowTab={setActiveTab}
     />
   );
 }

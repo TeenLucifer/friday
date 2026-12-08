@@ -35,7 +35,7 @@ afterEach(() => {
 test('NodesProvider preserves nodes and getNodeLabel references when refreshNodes returns unchanged content', async () => {
   const payloadNodes: WorkbenchNodeInfo[] = [
     { id: 'local', name: '本机', displayName: 'MacBook', status: 'online', isLocal: true },
-    { id: 'node-win', name: 'Win工作机', displayName: 'Win工作机', url: 'https://10.10.24.218:3443', status: 'online', isLocal: false },
+    { id: 'node-win', name: 'Win工作机', displayName: 'Win工作机', url: 'https://192.0.2.10:3443', status: 'online', isLocal: false },
   ];
   nodesListMock.mockImplementation(async () => new Response(JSON.stringify({
     nodes: payloadNodes.map((node) => ({ ...node })),

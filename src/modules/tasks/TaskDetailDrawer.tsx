@@ -31,10 +31,14 @@ import {
   BOARD_COLUMNS,
   bindTaskMember,
   closeWorkbenchTask,
+  compareGroupedAgents,
   fetchAllAgents,
   fetchTaskMembers,
+  formatAgentNodeGroup,
   getRepoDisplayLabel,
+  makeMemberCompositeKey,
   normalizeBoardTaskStatus,
+  parseMemberCompositeKey,
   resolvePokemonSpecById,
   resolveRepoPath,
   unbindTaskMember,
@@ -47,7 +51,7 @@ import {
 } from '@/modules/tasks/utils/taskBoardApi';
 import { authenticatedFetch, readApiJson } from '@/shared/api';
 import {
-  formatPlatformBadge,
+  COORDINATOR_TASK_ID,
   isRemoteNodeId,
   LOCAL_NODE_ID,
   normalizeNodeId,
@@ -113,61 +117,6 @@ const PRIORITY_OPTIONS: ReadonlyArray<{ value: WorkbenchTaskPriority; label: str
   { value: 'low', label: '低优先级', dotClass: 'bg-slate-400' },
 ];
 
-const CANONICAL_ROLE_RANK = new Map<string, number>([
-  ['总控', 0],
-  ['工程全栈', 1],
-  ['算法全栈', 2],
-  ['项目验收', 3],
-]);
-
-function makeMemberCompositeKey(nodeId?: string | null, agentId?: string | null): string {
-  return `${normalizeNodeId(nodeId)}:${agentId ?? ''}`;
-}
-
-function parseMemberCompositeKey(rawKey: string): { nodeId?: string; agentId: string } {
-  const separatorIndex = rawKey.indexOf(':');
-  if (separatorIndex <= 0) {
-    return { agentId: rawKey };
-  }
-  return {
-    nodeId: rawKey.slice(0, separatorIndex),
-    agentId: rawKey.slice(separatorIndex + 1),
-  };
-}
-
-function formatAgentNodeGroup(
-  nodeId?: string | null,
-  nodeName?: string | null,
-  platform?: string | null,
-): string {
-  const normalized = normalizeNodeId(nodeId);
-  const remote = isRemoteNodeId(normalized);
-  const displayName = nodeName?.trim() || (remote ? normalized : '本机');
-  return `${formatPlatformBadge(platform, remote)} · ${displayName}`;
-}
-
-function compareGroupedAgents(
-  a: { nodeId?: string | null; nodeName?: string | null; role?: string | null; name: string },
-  b: { nodeId?: string | null; nodeName?: string | null; role?: string | null; name: string },
-): number {
-  const aRemote = isRemoteNodeId(normalizeNodeId(a.nodeId));
-  const bRemote = isRemoteNodeId(normalizeNodeId(b.nodeId));
-  if (aRemote !== bRemote) return aRemote ? 1 : -1;
-
-  const aGroup = formatAgentNodeGroup(a.nodeId, a.nodeName);
-  const bGroup = formatAgentNodeGroup(b.nodeId, b.nodeName);
-  if (aGroup !== bGroup) return aGroup.localeCompare(bGroup, 'zh-CN');
-
-  const aRole = a.role?.trim() || '';
-  const bRole = b.role?.trim() || '';
-  const aRank = CANONICAL_ROLE_RANK.get(aRole) ?? 99;
-  const bRank = CANONICAL_ROLE_RANK.get(bRole) ?? 99;
-  if (aRank !== bRank) return aRank - bRank;
-  if (aRole !== bRole) return aRole.localeCompare(bRole, 'zh-CN');
-
-  return a.name.localeCompare(b.name, 'zh-CN');
-}
-
 function readTaskAvatar(task: ExtendedWorkbenchTask): string | null {
   const raw = (task as { avatar?: string | null }).avatar;
   return typeof raw === 'string' && raw.trim() ? raw.trim() : null;
@@ -222,7 +171,7 @@ export default function TaskDetailDrawer({
   const { deleteTask } = useTasks();
   const safeStatus = normalizeBoardTaskStatus(task.status);
   const isTopLevelProject = !task.parentId;
-  const isFriday = task.id === '_friday';
+  const isFriday = task.id === COORDINATOR_TASK_ID;
   const taskNodeId = isFriday
     ? LOCAL_NODE_ID
     : normalizeNodeId((task as { nodeId?: string | null }).nodeId ?? activeNodeId);

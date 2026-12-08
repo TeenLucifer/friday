@@ -27,7 +27,7 @@ import {
 import { useTheme } from '@/shared/context/ThemeContext';
 import { usePaletteOps } from '@/modules/command-palette/context/PaletteOpsContext';
 import { SETTINGS_MAIN_TABS } from '@/shared/constants';
-import type { AppTab, Project } from '@/shared/types';
+import type { Project } from '@/shared/types';
 import { useFilesSource } from '@/modules/command-palette/hooks/useFilesSource';
 import { useBranchesSource } from '@/modules/command-palette/hooks/useBranchesSource';
 import { useGitActions } from '@/modules/command-palette/hooks/useGitActions';
@@ -38,19 +38,13 @@ type CommandPaletteProps = {
   selectedProject: Project | null;
   onStartNewChat: (project: Project) => void;
   onOpenSettings: (tab?: string) => void;
-  onShowTab?: (tab: AppTab) => void;
 };
-
-const NAV_TABS: Array<{ id: AppTab; labelKey: string; keywords: string }> = [
-  { id: 'shell', labelKey: 'commandPalette.navShell', keywords: 'shell terminal console' },
-];
 
 /** Rendered by the project-workspace module to search projects, sessions, files, branches and commits and run their actions. */
 function CommandPalette({
   selectedProject,
   onStartNewChat,
   onOpenSettings,
-  onShowTab,
 }: CommandPaletteProps) {
   const { t } = useTranslation();
   const [open, setOpen] = React.useState(false);
@@ -171,20 +165,6 @@ function CommandPalette({
                   <SunMoon className="h-4 w-4 shrink-0 text-muted-foreground" aria-hidden />
                   <span className="flex-1">{t('commandPalette.toggleTheme')}</span>
                 </CommandItem>
-              </CommandGroup>
-            )}
-
-            {showActions && (
-              <CommandGroup heading={t('commandPalette.groupNavigate')}>
-                {NAV_TABS.map((tab) => (
-                  <CommandItem
-                    key={tab.id as string}
-                    value={`${t(tab.labelKey)} ${tab.keywords}`}
-                    onSelect={() => run(() => onShowTab?.(tab.id))}
-                  >
-                    <span className="flex-1">{t(tab.labelKey)}</span>
-                  </CommandItem>
-                ))}
               </CommandGroup>
             )}
 

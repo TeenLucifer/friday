@@ -1,5 +1,4 @@
 import React, { useCallback, useEffect, useMemo, useRef } from 'react';
-import type { Dispatch, SetStateAction } from 'react';
 import {
   DockviewReact,
   themeDracula,
@@ -16,10 +15,17 @@ import { useTasks } from '@/modules/tasks';
 import { api as cloudcliApi } from '@/shared/api';
 import { dispatchActiveDockPanel, type ActiveDockPanelState } from '@/shared/hooks/useActiveDockPanel';
 import { useTheme } from '@/shared/context/ThemeContext';
-import { isRemoteNodeId, LOCAL_NODE_ID, normalizeNodeId } from '@/shared/nodeRouting';
+import {
+  COORDINATOR_TASK_ID,
+  isRemoteNodeId,
+  KANBAN_PANEL_ID,
+  LOCAL_NODE_ID,
+  normalizeNodeId,
+  normalizePathKey,
+  toSupportedProvider,
+} from '@/shared/nodeRouting';
 import { getSessionTitle, resolveSessionProvider } from '@/shared/utils';
 import type {
-  AppTab,
   CodeEditorDiffInfo,
   LLMProvider,
   Project,
@@ -57,8 +63,6 @@ type WorkspaceMainProps = {
   projects?: Project[];
   selectedProject: Project | null;
   selectedSession: ProjectSession | null;
-  activeTab: AppTab;
-  setActiveTab: Dispatch<SetStateAction<AppTab>>;
   isMobile: boolean;
   onMenuClick: () => void;
   isLoading: boolean;
@@ -89,9 +93,43 @@ const DOCK_TAB_COMPONENTS = {
 
 const EMPTY_PROJECTS: Project[] = [];
 
-function normalizePathKey(filePath: string): string {
-  return filePath.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
-}
+type SingletonDockPanelKey = 'kanban' | 'team-board' | 'quota-board' | 'pokedex-board' | 'groupChat';
+
+type SingletonDockPanelSpec = {
+  id: string;
+  component: SingletonDockPanelKey;
+  tabComponent?: string;
+  title: string;
+  positionIndex?: number;
+};
+
+const SINGLETON_DOCK_PANELS: Record<SingletonDockPanelKey, SingletonDockPanelSpec> = {
+  kanban: { id: KANBAN_PANEL_ID, component: 'kanban', title: '任务看板' },
+  'team-board': {
+    id: TEAM_BOARD_PANEL_ID,
+    component: 'team-board',
+    tabComponent: 'team-board',
+    title: '团队看板',
+  },
+  'quota-board': {
+    id: QUOTA_BOARD_PANEL_ID,
+    component: 'quota-board',
+    tabComponent: 'quota-board',
+    title: '额度',
+  },
+  'pokedex-board': {
+    id: POKEDEX_BOARD_PANEL_ID,
+    component: 'pokedex-board',
+    tabComponent: 'pokedex-board',
+    title: '精灵图鉴',
+  },
+  groupChat: {
+    id: GROUP_CHAT_PANEL_ID,
+    component: 'groupChat',
+    title: '聊天',
+    positionIndex: 0,
+  },
+};
 
 function joinNormalizedPath(baseDir: string, relativePath: string): string {
   const normalizedBase = baseDir.replace(/\\/g, '/').replace(/\/+$/, '');
@@ -157,13 +195,6 @@ function filePanelId(projectId: string | undefined, filePath: string, nodeId?: s
 function sessionPanelId(session: ProjectSession, nodeId?: string): string {
   const normalizedNode = normalizeNodeId(nodeId);
   return normalizedNode === LOCAL_NODE_ID ? `session:${session.id}` : `session:${normalizedNode}:${session.id}`;
-}
-
-function toSupportedProvider(provider: string): LLMProvider {
-  if (provider === 'codex' || provider === 'agy' || provider === 'claude' || provider === 'cursor') {
-    return provider;
-  }
-  return 'claude';
 }
 
 function notifyActiveDockPanel(panel: ActiveDockPanelState | string | undefined): void {
@@ -399,14 +430,14 @@ function WorkspaceMain({
         const panelNodeId = normalizeNodeId(explicitMeta?.nodeId ?? params?.nodeId);
         const explicitTaskId = explicitMeta?.taskId ?? params?.taskId;
         if (explicitTaskId) {
-          return { taskId: explicitTaskId, nodeId: explicitTaskId === '_friday' ? LOCAL_NODE_ID : panelNodeId };
+          return { taskId: explicitTaskId, nodeId: explicitTaskId === COORDINATOR_TASK_ID ? LOCAL_NODE_ID : panelNodeId };
         }
         const bound = boundSessionsRef.current.get(panel.id);
         const activeSessionId = params?.session?.id ?? bound?.sessionId;
         if (!activeSessionId) return null;
         const nodeTasks = readNodeContext(panelNodeId).tasks;
         const matchedTask = nodeTasks.find((task) => task.sessions.some((s) => s.id === activeSessionId));
-        return matchedTask ? { taskId: matchedTask.id, nodeId: matchedTask.id === '_friday' ? LOCAL_NODE_ID : panelNodeId } : null;
+        return matchedTask ? { taskId: matchedTask.id, nodeId: matchedTask.id === COORDINATOR_TASK_ID ? LOCAL_NODE_ID : panelNodeId } : null;
       }
       if (component === 'file') {
         const params = panel.params as Partial<FileDockParams> | undefined;
@@ -420,7 +451,7 @@ function WorkspaceMain({
           const taskDirKey = normalizePathKey(task.taskDir);
           return fileKey === readmeKey || fileKey === taskDirKey || fileKey.startsWith(`${taskDirKey}/`);
         });
-        return matchedTask ? { taskId: matchedTask.id, nodeId: matchedTask.id === '_friday' ? LOCAL_NODE_ID : panelNodeId } : null;
+        return matchedTask ? { taskId: matchedTask.id, nodeId: matchedTask.id === COORDINATOR_TASK_ID ? LOCAL_NODE_ID : panelNodeId } : null;
       }
       return null;
     },
@@ -524,7 +555,7 @@ function WorkspaceMain({
               boundAgentId,
               {
                 sessionId,
-                provider: toSupportedProvider(provider),
+                provider: toSupportedProvider(provider, 'claude'),
                 ...(boundCwd ? { launchCwd: boundCwd } : {}),
               },
               isRemoteNodeId(targetNodeId) ? targetNodeId : undefined,
@@ -543,7 +574,7 @@ function WorkspaceMain({
 
         if (taskMeta?.taskId && taskMeta.taskId !== taskMeta.agentId) {
           void bindSession(taskMeta.taskId, {
-            provider: toSupportedProvider(provider),
+            provider: toSupportedProvider(provider, 'claude'),
             id: sessionId,
           }, targetNodeId).catch((err: unknown) => {
             console.error('[WorkspaceMain] Failed to bind terminal session to task:', err);
@@ -554,120 +585,48 @@ function WorkspaceMain({
     [bindSession],
   );
 
-  const openKanban = useCallback(() => {
-    const api = dockApiRef.current;
-    if (!api) return;
-
-    const existing = api.getPanel('kanban');
-    if (existing) {
-      existing.api.setActive();
-      notifyActiveDockPanel({ component: 'kanban', panelId: 'kanban', sessionId: null, nodeId: null });
-      return;
-    }
-
-    const referenceGroup = api.activeGroup ?? api.groups[0];
-    api.addPanel({
-      id: 'kanban',
-      component: 'kanban',
-      title: '任务看板',
-      position: referenceGroup ? { referenceGroup: referenceGroup.id } : undefined,
-    });
-    notifyActiveDockPanel({ component: 'kanban', panelId: 'kanban', sessionId: null, nodeId: null });
-  }, []);
-
-  const openTeamBoard = useCallback(() => {
-    const api = dockApiRef.current;
-    if (!api) return;
-
-    const existing = api.getPanel(TEAM_BOARD_PANEL_ID);
-    if (existing) {
-      existing.api.setActive();
-      notifyActiveDockPanel({ component: 'team-board', panelId: TEAM_BOARD_PANEL_ID, sessionId: null, nodeId: null });
-      return;
-    }
-
-    const referenceGroup = api.activeGroup ?? api.groups[0];
-    api.addPanel({
-      id: TEAM_BOARD_PANEL_ID,
-      component: 'team-board',
-      tabComponent: 'team-board',
-      title: '团队看板',
-      position: referenceGroup ? { referenceGroup: referenceGroup.id } : undefined,
-    });
-    notifyActiveDockPanel({ component: 'team-board', panelId: TEAM_BOARD_PANEL_ID, sessionId: null, nodeId: null });
-  }, []);
-
-  const openQuotaBoard = useCallback(() => {
-    const api = dockApiRef.current;
-    if (!api) return;
-
-    const existing = api.getPanel(QUOTA_BOARD_PANEL_ID);
-    if (existing) {
-      existing.api.setActive();
-      notifyActiveDockPanel({ component: 'quota-board', panelId: QUOTA_BOARD_PANEL_ID, sessionId: null, nodeId: null });
-      return;
-    }
-
-    const referenceGroup = api.activeGroup ?? api.groups[0];
-    api.addPanel({
-      id: QUOTA_BOARD_PANEL_ID,
-      component: 'quota-board',
-      tabComponent: 'quota-board',
-      title: '额度',
-      position: referenceGroup ? { referenceGroup: referenceGroup.id } : undefined,
-    });
-    notifyActiveDockPanel({ component: 'quota-board', panelId: QUOTA_BOARD_PANEL_ID, sessionId: null, nodeId: null });
-  }, []);
-
-  const openPokedexBoard = useCallback(() => {
-    const api = dockApiRef.current;
-    if (!api) return;
-
-    const existing = api.getPanel(POKEDEX_BOARD_PANEL_ID);
-    if (existing) {
-      existing.api.setActive();
-      notifyActiveDockPanel({ component: 'pokedex-board', panelId: POKEDEX_BOARD_PANEL_ID, sessionId: null, nodeId: null });
-      return;
-    }
-
-    const referenceGroup = api.activeGroup ?? api.groups[0];
-    api.addPanel({
-      id: POKEDEX_BOARD_PANEL_ID,
-      component: 'pokedex-board',
-      tabComponent: 'pokedex-board',
-      title: '精灵图鉴',
-      position: referenceGroup ? { referenceGroup: referenceGroup.id } : undefined,
-    });
-    notifyActiveDockPanel({ component: 'pokedex-board', panelId: POKEDEX_BOARD_PANEL_ID, sessionId: null, nodeId: null });
-  }, []);
-
   const groupChat = useGroupChatOptional();
   const registerOpenGroupChatPanel = groupChat?.registerOpenGroupChatPanel;
   const pendingOpenGroupChatRef = useRef(false);
 
-  const openGroupChat = useCallback(() => {
+  const openSingletonPanel = useCallback((key: SingletonDockPanelKey) => {
+    const spec = SINGLETON_DOCK_PANELS[key];
     const api = dockApiRef.current;
     if (!api) {
-      pendingOpenGroupChatRef.current = true;
+      if (key === 'groupChat') {
+        pendingOpenGroupChatRef.current = true;
+      }
       return;
     }
 
-    const existing = api.getPanel(GROUP_CHAT_PANEL_ID);
+    const existing = api.getPanel(spec.id);
     if (existing) {
       existing.api.setActive();
-      notifyActiveDockPanel({ component: 'groupChat', panelId: GROUP_CHAT_PANEL_ID, sessionId: null, nodeId: null });
+      notifyActiveDockPanel({ component: spec.component, panelId: spec.id, sessionId: null, nodeId: null });
       return;
     }
 
     const referenceGroup = api.activeGroup ?? api.groups[0];
     api.addPanel({
-      id: GROUP_CHAT_PANEL_ID,
-      component: 'groupChat',
-      title: '聊天',
-      position: referenceGroup ? { referenceGroup: referenceGroup.id, index: 0 } : undefined,
+      id: spec.id,
+      component: spec.component,
+      ...(spec.tabComponent ? { tabComponent: spec.tabComponent } : {}),
+      title: spec.title,
+      position: referenceGroup
+        ? {
+            referenceGroup: referenceGroup.id,
+            ...(spec.positionIndex !== undefined ? { index: spec.positionIndex } : {}),
+          }
+        : undefined,
     });
-    notifyActiveDockPanel({ component: 'groupChat', panelId: GROUP_CHAT_PANEL_ID, sessionId: null, nodeId: null });
+    notifyActiveDockPanel({ component: spec.component, panelId: spec.id, sessionId: null, nodeId: null });
   }, []);
+
+  const openKanban = useCallback(() => openSingletonPanel('kanban'), [openSingletonPanel]);
+  const openTeamBoard = useCallback(() => openSingletonPanel('team-board'), [openSingletonPanel]);
+  const openQuotaBoard = useCallback(() => openSingletonPanel('quota-board'), [openSingletonPanel]);
+  const openPokedexBoard = useCallback(() => openSingletonPanel('pokedex-board'), [openSingletonPanel]);
+  const openGroupChat = useCallback(() => openSingletonPanel('groupChat'), [openSingletonPanel]);
 
   useEffect(() => {
     if (!registerOpenGroupChatPanel) return undefined;
@@ -911,7 +870,7 @@ function WorkspaceMain({
       label?: string;
     }) => {
       const api = dockApiRef.current;
-      const normalizedNode = options?.taskId === '_friday'
+      const normalizedNode = options?.taskId === COORDINATOR_TASK_ID
         ? LOCAL_NODE_ID
         : normalizeNodeId(options?.nodeId ?? activeNodeIdRef.current);
       const project = options?.project
@@ -1002,7 +961,7 @@ function WorkspaceMain({
       const normalizedSession: ProjectSession = resolvedProvider
         ? { ...session, provider: resolvedProvider, __provider: resolvedProvider }
         : session;
-      const normalizedNode = taskId === '_friday' ? LOCAL_NODE_ID : normalizeNodeId(nodeId);
+      const normalizedNode = taskId === COORDINATOR_TASK_ID ? LOCAL_NODE_ID : normalizeNodeId(nodeId);
       const baseTitle = getSessionTitle(normalizedSession) || `${resolvedProvider ?? 'CLI'} · ${project.displayName}`;
       const resolvedTitle = formatNodeTabTitle(baseTitle, normalizedNode);
 
@@ -1197,7 +1156,7 @@ function WorkspaceMain({
 
   const openTaskSession = useCallback(
     (binding: WorkbenchTaskSessionBinding, preferredRepo?: string, taskId?: string, nodeId?: string) => {
-      const isFridayTask = taskId === '_friday';
+      const isFridayTask = taskId === COORDINATOR_TASK_ID;
       const normalizedNode = isFridayTask ? LOCAL_NODE_ID : normalizeNodeId(nodeId ?? activeNodeIdRef.current);
       const fridayProject = isFridayTask ? resolveFridayProject() : null;
 
@@ -1319,7 +1278,7 @@ function WorkspaceMain({
       cwd?: string;
       label?: string;
     }) => {
-      const normalizedNode = options.taskId === '_friday'
+      const normalizedNode = options.taskId === COORDINATOR_TASK_ID
         ? LOCAL_NODE_ID
         : normalizeNodeId(options.nodeId ?? activeNodeIdRef.current);
       const explicitCwd = options.cwd?.trim();
@@ -1349,7 +1308,7 @@ function WorkspaceMain({
       } else {
         targetProject = options.repoName
           ? resolveProjectForRepo(options.repoName, normalizedNode)
-          : options.taskId === '_friday'
+          : options.taskId === COORDINATOR_TASK_ID
             ? resolveFridayProject()
             : (resolveTaskDirProject(options.taskId, normalizedNode) ?? resolveProjectForRepo(undefined, normalizedNode));
       }
@@ -1618,7 +1577,7 @@ function WorkspaceMain({
         if (!activeSessionId) return;
         if (selectedSessionRef.current?.id === activeSessionId) return;
 
-        const boundProvider = bound ? toSupportedProvider(bound.provider) : undefined;
+        const boundProvider = bound ? toSupportedProvider(bound.provider, 'claude') : undefined;
         let resolvedProject = params.project;
         let resolvedSession: ProjectSession = params.session ?? {
           id: activeSessionId,

@@ -23,8 +23,8 @@ const LOCAL_FRIDAY_TASK: WorkbenchTask = {
   createdAt: '2026-12-07T00:00:00.000Z',
   updatedAt: '2026-12-07T00:00:00.000Z',
   checklist: { done: 0, total: 0 },
-  taskDir: '/Users/wangjintao/workbench/tasks/_friday',
-  readmePath: '/Users/wangjintao/workbench/tasks/_friday/README.md',
+  taskDir: '/Users/dev/workbench/tasks/_friday',
+  readmePath: '/Users/dev/workbench/tasks/_friday/README.md',
   files: [],
 };
 
@@ -40,8 +40,8 @@ const SAMPLE_TASKS: WorkbenchTask[] = [
     createdAt: '2026-12-07T00:00:00.000Z',
     updatedAt: '2026-12-07T00:00:00.000Z',
     checklist: { done: 0, total: 0 },
-    taskDir: '/Users/wangjintao/workbench/tasks/task-main',
-    readmePath: '/Users/wangjintao/workbench/tasks/task-main/README.md',
+    taskDir: '/Users/dev/workbench/tasks/task-main',
+    readmePath: '/Users/dev/workbench/tasks/task-main/README.md',
     files: [],
   },
 ];
@@ -51,8 +51,8 @@ const SAMPLE_PROJECTS: Project[] = [
     projectId: 'proj-1',
     name: 'friday',
     displayName: 'friday',
-    path: '/Users/wangjintao/workbench/friday',
-    fullPath: '/Users/wangjintao/workbench/friday',
+    path: '/Users/dev/workbench/friday',
+    fullPath: '/Users/dev/workbench/friday',
     sessions: [
       {
         id: 'sess-inbox-1',

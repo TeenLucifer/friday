@@ -51,13 +51,18 @@ vi.mock('@/shared/context/SessionProtectionContext', () => ({
 
 vi.mock('@/shared/api', async (importOriginal) => {
   const actual = (await importOriginal()) as Record<string, unknown>;
-  const actualApi = actual.api as Record<string, unknown>;
+  const createApi = actual.createApi as (fn: (...args: unknown[]) => unknown) => Record<string, unknown>;
+  const wrappedFetch = (...args: unknown[]) => mockAuthenticatedFetch(...args);
+  const proxiedApi = createApi(wrappedFetch);
+  const proxiedAgents = proxiedApi.agents as Record<string, unknown>;
+  const proxiedTasks = proxiedApi.tasks as Record<string, unknown>;
   return {
     ...actual,
-    authenticatedFetch: (...args: unknown[]) => mockAuthenticatedFetch(...args),
+    authenticatedFetch: wrappedFetch,
     api: {
-      ...actualApi,
+      ...proxiedApi,
       agents: {
+        ...proxiedAgents,
         list: (...args: unknown[]) => mockAgentsList(...args),
         get: vi.fn(),
         create: (...args: unknown[]) => mockAgentsCreate(...args),
@@ -65,7 +70,7 @@ vi.mock('@/shared/api', async (importOriginal) => {
         remove: vi.fn(),
       },
       tasks: {
-        ...(actualApi.tasks as Record<string, unknown>),
+        ...proxiedTasks,
         listMembers: (...args: unknown[]) => mockTaskListMembers(...args),
         addMember: (...args: unknown[]) => mockTaskAddMember(...args),
         removeMember: (...args: unknown[]) => mockTaskRemoveMember(...args),
@@ -106,11 +111,11 @@ vi.mock('@/modules/agents/AgentTemplatesModal', () => ({
 vi.mock('@/modules/nodes', () => ({
   useNodes: () => ({
     nodes: [
-      { id: 'local', displayName: 'MacBook', isLocal: true, status: 'online' },
-      { id: 'node-win', displayName: 'Win工作机', isLocal: false, status: 'online' },
+      { id: 'local', displayName: 'MacBook', isLocal: true, status: 'online', platform: 'darwin' },
+      { id: 'node-win', displayName: 'Win工作机', isLocal: false, status: 'online', platform: 'win32' },
     ],
     activeNodeId: 'local',
-    activeNode: { id: 'local', displayName: 'MacBook', isLocal: true, status: 'online' },
+    activeNode: { id: 'local', displayName: 'MacBook', isLocal: true, status: 'online', platform: 'darwin' },
     setActiveNodeId: vi.fn(),
     refreshNodes: vi.fn(),
   }),
@@ -130,16 +135,16 @@ vi.mock('@/modules/tasks', () => ({
         createdAt: '2026-12-05T00:00:00.000Z',
         updatedAt: '2026-12-05T00:00:00.000Z',
         checklist: { done: 0, total: 0 },
-        taskDir: '/Users/wangjintao/workbench/tasks/proj-alpha',
-        readmePath: '/Users/wangjintao/workbench/tasks/proj-alpha/README.md',
+        taskDir: '/Users/dev/workbench/tasks/proj-alpha',
+        readmePath: '/Users/dev/workbench/tasks/proj-alpha/README.md',
         files: [],
       },
     ],
     localFridayTask: null,
     activeNodeId: 'local',
     focusedNodeId: 'local',
-    availableRepos: [{ name: 'claudecodeui', path: '/Users/wangjintao/workbench/claudecodeui', projectId: 'p1' }],
-    workbenchRoot: '/Users/wangjintao/workbench',
+    availableRepos: [{ name: 'claudecodeui', path: '/Users/dev/workbench/claudecodeui', projectId: 'p1' }],
+    workbenchRoot: '/Users/dev/workbench',
     workbenchProjectId: 'p1',
     selectedTaskId: 'proj-alpha',
     setSelectedTaskId: vi.fn(),
@@ -293,8 +298,8 @@ const SAMPLE_AGENTS: AgentRecord[] = [
     provider: 'agy',
     sessionId: 'sess-friday',
     avatarPokemonId: 493,
-    workspaceDir: '/Users/wangjintao/workbench/tasks/_friday',
-    launchCwd: '/Users/wangjintao/workbench/tasks/_friday',
+    workspaceDir: '/Users/dev/workbench/tasks/_friday',
+    launchCwd: '/Users/dev/workbench/tasks/_friday',
     status: 'active',
     createdAt: '2026-12-01T00:00:00.000Z',
     updatedAt: '2026-12-05T00:00:00.000Z',
@@ -321,8 +326,8 @@ const SAMPLE_AGENTS: AgentRecord[] = [
     provider: 'agy',
     sessionId: 'sess-fe',
     avatarPokemonId: 658,
-    workspaceDir: '/Users/wangjintao/workbench/agents/agent-fe',
-    launchCwd: '/Users/wangjintao/workbench/claudecodeui',
+    workspaceDir: '/Users/dev/workbench/agents/agent-fe',
+    launchCwd: '/Users/dev/workbench/claudecodeui',
     status: 'active',
     createdAt: '2026-12-01T00:00:00.000Z',
     updatedAt: '2026-12-05T00:00:00.000Z',
@@ -485,11 +490,11 @@ test('SidebarAgentsPanel groups agents by machine department then fixed roles, o
   assert.equal(mockOpenTaskFile.mock.calls[0]?.[1], 'node-win');
 
   fireEvent.click(screen.getByTestId('agent-action-memory-md-agent-fe'));
-  assert.equal(mockOpenTaskFile.mock.calls[1]?.[0], '/Users/wangjintao/workbench/agents/agent-fe/memory.md');
+  assert.equal(mockOpenTaskFile.mock.calls[1]?.[0], '/Users/dev/workbench/agents/agent-fe/memory.md');
   assert.equal(mockOpenTaskFile.mock.calls[1]?.[1], 'local');
 
   fireEvent.click(screen.getByTestId('agent-action-workspace-agent-fe'));
-  assert.equal(mockOpenRepoDrawer.mock.calls[0]?.[0]?.path, '/Users/wangjintao/workbench/agents/agent-fe');
+  assert.equal(mockOpenRepoDrawer.mock.calls[0]?.[0]?.path, '/Users/dev/workbench/agents/agent-fe');
 });
 
 test('AgentCreateModal restricts roles to DB templates, defaults to 工程全栈, previews AGENTS.md, and submits extraInstructions', async () => {
@@ -1102,15 +1107,17 @@ test('AgentsProvider normalizes self-relative local nodeIds returned by remote c
     }),
   );
 
-  mockAgentsUpdate.mockResolvedValue(
-    makeJsonResponse({
-      agent: buildRemoteAgent({
-        id: 'win-qa-2',
-        nodeId: 'local',
-        nodeName: undefined,
-        name: 'Win 验收 2 号（已改名）',
+  mockAgentsUpdate.mockImplementation(
+    async (_agentId: string, patchPayload?: { name?: string; everstone?: boolean }) =>
+      makeJsonResponse({
+        agent: buildRemoteAgent({
+          id: 'win-qa-2',
+          nodeId: 'local',
+          nodeName: undefined,
+          name: patchPayload?.name ?? 'Win 验收 2 号（已改名）',
+          ...(typeof patchPayload?.everstone === 'boolean' ? { everstone: patchPayload.everstone } : {}),
+        }),
       }),
-    }),
   );
 
   mockAuthenticatedFetch.mockImplementation(async (url: string, init?: RequestInit) => {
@@ -1293,8 +1300,8 @@ test('AgentsProvider translates outbound agentNodeId and normalizes remote membe
             provider: 'agy',
             sessionId: 'sess-mac',
             avatarPokemonId: 7,
-            workspaceDir: '/Users/wangjintao/workbench/agents/mac-eng-1',
-            launchCwd: '/Users/wangjintao/workbench/friday',
+            workspaceDir: '/Users/dev/workbench/agents/mac-eng-1',
+            launchCwd: '/Users/dev/workbench/friday',
             status: 'active',
           },
         },

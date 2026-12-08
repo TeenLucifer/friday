@@ -69,7 +69,7 @@ function makeStatus(overrides?: Partial<FeishuBridgeStatusResponse>): FeishuBrid
       hasAppSecret: true,
       appSecretMasked: '****9999',
       ownerOpenId: 'ou_owner_1',
-      ownerName: '王锦涛',
+      ownerName: '测试用户',
       defaultSyncMode: 'all',
       p2pTargetChannelId: 'group',
       p2pChatId: 'oc_p2p_1',
@@ -78,12 +78,12 @@ function makeStatus(overrides?: Partial<FeishuBridgeStatusResponse>): FeishuBrid
       state: 'connected',
       connected: true,
       mode: 'lark-cli',
-      botName: '王锦涛的飞书 CLI',
+      botName: '测试用户的飞书 CLI',
       botOpenId: 'ou_bot_1',
       larkCliAvailable: true,
       larkCliBotReady: true,
       larkCliOwnerOpenId: 'ou_owner_1',
-      larkCliOwnerName: '王锦涛',
+      larkCliOwnerName: '测试用户',
       lastError: null,
     },
     bindings: [],
@@ -150,10 +150,10 @@ describe('Feishu IM Bridge Settings Tab', () => {
       makeJsonResponse({
         ok: true,
         reachable: true,
-        botName: '王锦涛的飞书 CLI',
+        botName: '测试用户的飞书 CLI',
         botOpenId: 'ou_bot_1',
         ownerOpenId: 'ou_owner_1',
-        ownerName: '王锦涛',
+        ownerName: '测试用户',
       }),
     );
 
@@ -199,7 +199,7 @@ describe('Feishu IM Bridge Settings Tab', () => {
 
     // 1. Minimalist default view: status badge + sync-all button visible, while advanced technical fields stay collapsed.
     await waitFor(() => {
-      assert.ok(screen.getByTestId('im-feishu-status-badge').textContent?.includes('已连接 · 王锦涛的飞书 CLI'));
+      assert.ok(screen.getByTestId('im-feishu-status-badge').textContent?.includes('已连接 · 测试用户的飞书 CLI'));
     });
     assert.equal(Boolean(screen.queryByTestId('im-feishu-advanced-panel')), false);
     assert.equal(Boolean(screen.queryByTestId('im-feishu-app-id-input')), false);

@@ -7,7 +7,7 @@ import {
   type ParticipantLiveStatus,
   type PokemonAvatarSpec,
 } from '@/modules/group-chat';
-import { normalizeNodeId } from '@/shared/nodeRouting';
+import { normalizeNodeId, toSupportedProvider } from '@/shared/nodeRouting';
 import {
   calcAgentProgression,
   type PokemonEvolutionEdge,
@@ -351,8 +351,5 @@ export function joinAgentPath(baseDir: string, filename: string): string {
 
 /** Normalizes any backend provider string to a supported frontend `LLMProvider`. */
 export function toAgentProvider(provider?: string | null): LLMProvider {
-  if (provider === 'agy' || provider === 'codex' || provider === 'claude' || provider === 'cursor' || provider === 'opencode') {
-    return provider;
-  }
-  return 'agy';
+  return toSupportedProvider(provider);
 }

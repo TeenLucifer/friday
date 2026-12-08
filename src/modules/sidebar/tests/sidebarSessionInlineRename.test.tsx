@@ -54,7 +54,7 @@ const REMOTE_NODE: WorkbenchNodeInfo = {
   id: 'node-win',
   name: 'Win工作机',
   displayName: 'Win工作机',
-  url: 'https://10.10.24.218:3443',
+  url: 'https://192.0.2.10:3443',
   status: 'online',
   isLocal: false,
 };
@@ -102,8 +102,8 @@ function makeTask(overrides: Partial<WorkbenchTask> & Pick<WorkbenchTask, 'id' |
     createdAt: '2026-12-03T00:00:00.000Z',
     updatedAt: '2026-12-03T00:00:00.000Z',
     checklist: { done: 0, total: 0 },
-    taskDir: `/Users/wangjintao/workbench/tasks/${overrides.id}`,
-    readmePath: `/Users/wangjintao/workbench/tasks/${overrides.id}/README.md`,
+    taskDir: `/Users/dev/workbench/tasks/${overrides.id}`,
+    readmePath: `/Users/dev/workbench/tasks/${overrides.id}/README.md`,
     files: [],
   };
 }
@@ -127,7 +127,7 @@ function createContext(tasks: WorkbenchTask[], nodeId = 'local'): MockTasksConte
     localFridayTask: tasks.find((t) => t.id === '_friday') ?? null,
     activeNodeId: nodeId,
     availableRepos: [],
-    workbenchRoot: '/Users/wangjintao/workbench',
+    workbenchRoot: '/Users/dev/workbench',
     workbenchProjectId: 'wb',
     selectedTaskId: tasks[0]?.id ?? null,
     setSelectedTaskId: vi.fn(),

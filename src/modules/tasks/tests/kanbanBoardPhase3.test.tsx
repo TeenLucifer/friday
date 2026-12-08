@@ -72,8 +72,9 @@ let mockNodesList: Array<{
   displayName: string;
   status: 'online' | 'offline';
   isLocal: boolean;
+  platform?: string;
 }> = [
-  { id: 'local', name: 'MacBook', displayName: 'MacBook', status: 'online', isLocal: true },
+  { id: 'local', name: 'MacBook', displayName: 'MacBook', status: 'online', isLocal: true, platform: 'darwin' },
 ];
 
 vi.mock('@/modules/nodes', () => ({
@@ -139,9 +140,12 @@ vi.mock('@/modules/group-chat/PokemonAvatarPickerModal', () => ({
 
 vi.mock('@/shared/api', async (importOriginal) => {
   const actual = (await importOriginal()) as Record<string, unknown>;
+  const createApi = actual.createApi as (fn: (...args: unknown[]) => unknown) => Record<string, unknown>;
+  const wrappedFetch = (...args: unknown[]) => mockAuthenticatedFetch(...args);
   return {
     ...actual,
-    authenticatedFetch: (...args: unknown[]) => mockAuthenticatedFetch(...args),
+    authenticatedFetch: wrappedFetch,
+    api: createApi(wrappedFetch),
   };
 });
 
@@ -157,8 +161,8 @@ const SAMPLE_AGENTS: TaskAgentRecord[] = [
     provider: 'agy',
     sessionId: 'sess-friday',
     avatarPokemonId: 493,
-    workspaceDir: '/Users/wangjintao/workbench/tasks/_friday',
-    launchCwd: '/Users/wangjintao/workbench',
+    workspaceDir: '/Users/dev/workbench/tasks/_friday',
+    launchCwd: '/Users/dev/workbench',
     status: 'active',
     createdAt: '2026-12-05T00:00:00.000Z',
     updatedAt: '2026-12-05T00:00:00.000Z',
@@ -173,8 +177,8 @@ const SAMPLE_AGENTS: TaskAgentRecord[] = [
     provider: 'claude',
     sessionId: 'sess-dev-1',
     avatarPokemonId: 4,
-    workspaceDir: '/Users/wangjintao/workbench/agents/agent-dev',
-    launchCwd: '/Users/wangjintao/workbench',
+    workspaceDir: '/Users/dev/workbench/agents/agent-dev',
+    launchCwd: '/Users/dev/workbench',
     status: 'active',
     createdAt: '2026-12-05T00:00:00.000Z',
     updatedAt: '2026-12-05T00:00:00.000Z',
@@ -189,8 +193,8 @@ const SAMPLE_AGENTS: TaskAgentRecord[] = [
     provider: 'codex',
     sessionId: 'sess-qa-1',
     avatarPokemonId: 7,
-    workspaceDir: '/Users/wangjintao/workbench/agents/agent-qa',
-    launchCwd: '/Users/wangjintao/workbench',
+    workspaceDir: '/Users/dev/workbench/agents/agent-qa',
+    launchCwd: '/Users/dev/workbench',
     status: 'active',
     createdAt: '2026-12-05T00:00:00.000Z',
     updatedAt: '2026-12-05T00:00:00.000Z',
@@ -205,8 +209,8 @@ const SAMPLE_AGENTS: TaskAgentRecord[] = [
     provider: 'agy',
     sessionId: null,
     avatarPokemonId: 1,
-    workspaceDir: '/Users/wangjintao/workbench/agents/agent-new',
-    launchCwd: '/Users/wangjintao/workbench',
+    workspaceDir: '/Users/dev/workbench/agents/agent-new',
+    launchCwd: '/Users/dev/workbench',
     status: 'active',
     createdAt: '2026-12-05T00:00:00.000Z',
     updatedAt: '2026-12-05T00:00:00.000Z',
@@ -263,8 +267,8 @@ function makeBoardTask(
     updatedAt: '2026-12-05T00:00:00.000Z',
     checklist: overrides.checklist ?? { done: 0, total: 0 },
     artifacts: overrides.artifacts,
-    taskDir: `/Users/wangjintao/workbench/tasks/${overrides.id}`,
-    readmePath: `/Users/wangjintao/workbench/tasks/${overrides.id}/README.md`,
+    taskDir: `/Users/dev/workbench/tasks/${overrides.id}`,
+    readmePath: `/Users/dev/workbench/tasks/${overrides.id}/README.md`,
     files: [],
   };
   return full as unknown as WorkbenchTask;
@@ -286,8 +290,8 @@ function createContext(tasks: WorkbenchTask[]): MockTasksContextValue {
   return {
     tasks,
     activeNodeId: 'local',
-    availableRepos: [{ name: 'claudecodeui', path: '/Users/wangjintao/workbench/claudecodeui', projectId: 'p1' }],
-    workbenchRoot: '/Users/wangjintao/workbench',
+    availableRepos: [{ name: 'claudecodeui', path: '/Users/dev/workbench/claudecodeui', projectId: 'p1' }],
+    workbenchRoot: '/Users/dev/workbench',
     selectedTaskId: null,
     setSelectedTaskId: vi.fn(),
     activeRepoDrawer: null,
@@ -321,7 +325,7 @@ beforeEach(() => {
   mockAuthenticatedFetch.mockReset();
   mockSetActiveNodeId.mockReset();
   mockNodesList = [
-    { id: 'local', name: 'MacBook', displayName: 'MacBook', status: 'online', isLocal: true },
+    { id: 'local', name: 'MacBook', displayName: 'MacBook', status: 'online', isLocal: true, platform: 'darwin' },
   ];
   mockAuthenticatedFetch.mockImplementation(async (url: string, init?: RequestInit) => {
     const method = (init?.method ?? 'GET').toUpperCase();
@@ -638,8 +642,8 @@ test('TaskDetailDrawer uses FridaySelect everywhere, normalizes 添加成员 cop
   fireEvent.click(within(drawer).getByRole('button', { name: 'AGENTS.md' }));
   fireEvent.click(within(drawer).getByRole('button', { name: 'SUMMARY.md' }));
   assert.deepEqual(mockTasksContext.workspaceActions.openTaskFile.mock.calls, [
-    ['/Users/wangjintao/workbench/tasks/proj-alpha/AGENTS.md', 'local'],
-    ['/Users/wangjintao/workbench/tasks/proj-alpha/SUMMARY.md', 'local'],
+    ['/Users/dev/workbench/tasks/proj-alpha/AGENTS.md', 'local'],
+    ['/Users/dev/workbench/tasks/proj-alpha/SUMMARY.md', 'local'],
   ]);
 
   // Bottom "删除项目" opens 2-step confirmation; cancel dismisses without deleting.
@@ -694,7 +698,7 @@ test('TaskFormModal pre-selects Friday as PM, supports 4 initial statuses and in
   render(
     <TaskFormModal
       defaultStatus="todo"
-      availableRepos={[{ name: 'claudecodeui', path: '/Users/wangjintao/workbench/claudecodeui', projectId: 'p1' }]}
+      availableRepos={[{ name: 'claudecodeui', path: '/Users/dev/workbench/claudecodeui', projectId: 'p1' }]}
       availableAgents={SAMPLE_AGENTS}
       onMembersBound={onMembersBound}
       onClose={onClose}
@@ -855,14 +859,14 @@ test('KanbanBoard member filter and TaskDetailDrawer add-member / assignee Frida
     {
       id: 'agent-mac-qa',
       nodeId: 'local',
-      nodeName: '王锦涛的MacBook Air',
+      nodeName: '测试用户的MacBook Air',
       name: '验收同学',
       role: '项目验收',
       provider: 'agy',
       sessionId: 'sess-mac-qa',
       avatarPokemonId: 133,
-      workspaceDir: '/Users/wangjintao/workbench/agents/mac-qa',
-      launchCwd: '/Users/wangjintao/workbench/agents/mac-qa',
+      workspaceDir: '/Users/dev/workbench/agents/mac-qa',
+      launchCwd: '/Users/dev/workbench/agents/mac-qa',
       status: 'active',
       createdAt: '2026-12-01T00:00:00.000Z',
       updatedAt: '2026-12-05T00:00:00.000Z',
@@ -870,14 +874,14 @@ test('KanbanBoard member filter and TaskDetailDrawer add-member / assignee Frida
     {
       id: 'agent-mac-fe',
       nodeId: 'local',
-      nodeName: '王锦涛的MacBook Air',
+      nodeName: '测试用户的MacBook Air',
       name: '前端同学',
       role: '工程全栈',
       provider: 'agy',
       sessionId: 'sess-mac-fe',
       avatarPokemonId: 658,
-      workspaceDir: '/Users/wangjintao/workbench/agents/mac-fe',
-      launchCwd: '/Users/wangjintao/workbench/agents/mac-fe',
+      workspaceDir: '/Users/dev/workbench/agents/mac-fe',
+      launchCwd: '/Users/dev/workbench/agents/mac-fe',
       status: 'active',
       createdAt: '2026-12-01T00:00:00.000Z',
       updatedAt: '2026-12-05T00:00:00.000Z',
@@ -890,6 +894,10 @@ test('KanbanBoard member filter and TaskDetailDrawer add-member / assignee Frida
     status: 'in_progress',
     members: [],
   });
+  mockNodesList = [
+    { id: 'local', name: '测试用户的MacBook Air', displayName: '测试用户的MacBook Air', status: 'online', isLocal: true, platform: 'darwin' },
+    { id: 'node-win', name: 'Win工作机', displayName: 'Win工作机', status: 'online', isLocal: false, platform: 'win32' },
+  ];
   mockTasksContext = createContext([proj]);
   mockAuthenticatedFetch.mockImplementation(async (url: string, init?: RequestInit) => {
     const method = (init?.method ?? 'GET').toUpperCase();
@@ -926,7 +934,7 @@ test('KanbanBoard member filter and TaskDetailDrawer add-member / assignee Frida
   const filterGroups = Array.from(filterMenu.querySelectorAll('[data-select-group]')).map((el) =>
     el.getAttribute('data-select-group'),
   );
-  assert.deepEqual(filterGroups, ['MAC · 王锦涛的MacBook Air', 'WIN · Win工作机']);
+  assert.deepEqual(filterGroups, ['MAC · 测试用户的MacBook Air', 'WIN · Win工作机']);
   const filterOptions = Array.from(filterMenu.querySelectorAll('[role="option"]')).map((el) =>
     el.getAttribute('data-option-value'),
   );
@@ -951,7 +959,7 @@ test('KanbanBoard member filter and TaskDetailDrawer add-member / assignee Frida
   const addGroups = Array.from(addMenu.querySelectorAll('[data-select-group]')).map((el) =>
     el.getAttribute('data-select-group'),
   );
-  assert.deepEqual(addGroups, ['MAC · 王锦涛的MacBook Air', 'WIN · Win工作机']);
+  assert.deepEqual(addGroups, ['MAC · 测试用户的MacBook Air', 'WIN · Win工作机']);
   const addOptionValues = Array.from(addMenu.querySelectorAll('[role="option"]')).map((el) =>
     el.getAttribute('data-option-value'),
   );
@@ -970,7 +978,7 @@ test('KanbanBoard member filter and TaskDetailDrawer add-member / assignee Frida
   const assigneeGroups = Array.from(assigneeMenu.querySelectorAll('[data-select-group]')).map((el) =>
     el.getAttribute('data-select-group'),
   );
-  assert.deepEqual(assigneeGroups, ['MAC · 王锦涛的MacBook Air', 'WIN · Win工作机']);
+  assert.deepEqual(assigneeGroups, ['MAC · 测试用户的MacBook Air', 'WIN · Win工作机']);
   const qaAssigneeOption = within(assigneeMenu).getByTestId('drawer-new-subtask-assignee-select-option-agent-mac-qa');
   assert.equal(qaAssigneeOption.querySelector('[data-option-badge]')?.textContent, '项目验收');
   assert.equal(
@@ -994,6 +1002,10 @@ test('TaskDetailDrawer crown button promotes a member to PM (auto-demoting previ
     status: 'in_progress',
     members: liveMembers,
   });
+  mockNodesList = [
+    { id: 'local', name: '测试用户的MacBook Air', displayName: '测试用户的MacBook Air', status: 'online', isLocal: true, platform: 'darwin' },
+    { id: 'node-win', name: 'Win工作机', displayName: 'Win工作机', status: 'online', isLocal: false, platform: 'win32' },
+  ];
   mockTasksContext = createContext([proj]);
   mockAuthenticatedFetch.mockImplementation(async (url: string, init?: RequestInit) => {
     const method = (init?.method ?? 'GET').toUpperCase();
@@ -1075,8 +1087,8 @@ test('KanbanBoard renders compact node switcher capsule when multiple nodes exis
 
   // Multiple nodes -> renders MAC + WIN capsule; clicking WIN calls setActiveNodeId('node-win').
   mockNodesList = [
-    { id: 'node-win', name: 'Win工作机', displayName: 'Win工作机', status: 'online', isLocal: false },
-    { id: 'local', name: 'MacBook', displayName: 'MacBook', status: 'online', isLocal: true },
+    { id: 'node-win', name: 'Win工作机', displayName: 'Win工作机', status: 'online', isLocal: false, platform: 'win32' },
+    { id: 'local', name: 'MacBook', displayName: 'MacBook', status: 'online', isLocal: true, platform: 'darwin' },
   ];
   rerender(<KanbanBoard />);
 
@@ -1128,8 +1140,8 @@ test('isFridayAgent and TaskFormModal identify coordinator strictly by role === 
       provider: 'agy',
       sessionId: 'sess-chief',
       avatarPokemonId: 493,
-      workspaceDir: '/Users/wangjintao/workbench/tasks/_friday',
-      launchCwd: '/Users/wangjintao/workbench',
+      workspaceDir: '/Users/dev/workbench/tasks/_friday',
+      launchCwd: '/Users/dev/workbench',
       status: 'active',
       createdAt: '2026-12-06T00:00:00.000Z',
       updatedAt: '2026-12-06T00:00:00.000Z',
@@ -1160,8 +1172,8 @@ test('TaskDetailDrawer isolates cross-node members sharing the same agentId by c
     provider: 'agy',
     sessionId: 'sess-mac-shared',
     avatarPokemonId: 7,
-    workspaceDir: '/Users/wangjintao/workbench/agents/shared-eng',
-    launchCwd: '/Users/wangjintao/workbench/friday',
+    workspaceDir: '/Users/dev/workbench/agents/shared-eng',
+    launchCwd: '/Users/dev/workbench/friday',
     status: 'active',
     createdAt: '2026-12-01T00:00:00.000Z',
     updatedAt: '2026-12-07T00:00:00.000Z',
@@ -1235,7 +1247,7 @@ test('TaskDetailDrawer isolates cross-node members sharing the same agentId by c
       subtasks={[]}
       availableAgents={[sameIdMac, sameIdWin]}
       availableRepos={[]}
-      workbenchRoot="/Users/wangjintao/workbench"
+      workbenchRoot="/Users/dev/workbench"
       activeNodeId="local"
       activeRepoDrawer={null}
       repoGitSummaries={{}}
@@ -1286,8 +1298,8 @@ test('Kanban archived drawer cards display 已结项 badge and dimmed project av
     createdAt: '2026-12-01T00:00:00.000Z',
     updatedAt: '2026-12-07T00:00:00.000Z',
     checklist: { done: 0, total: 0 },
-    taskDir: '/Users/wangjintao/workbench/tasks/archived-proj',
-    readmePath: '/Users/wangjintao/workbench/tasks/archived-proj/README.md',
+    taskDir: '/Users/dev/workbench/tasks/archived-proj',
+    readmePath: '/Users/dev/workbench/tasks/archived-proj/README.md',
     files: [],
   };
 

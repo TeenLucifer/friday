@@ -23,12 +23,12 @@ type PokedexEntry = {
   zhName: string;
   enName: string;
   src: string;
-  searchLower: string;
 };
 
 type PokedexFilterMode = 'all' | 'collected';
 
 const PAGE_SIZE = 80;
+const POKEDEX_TOTAL_LABEL = POKEDEX_TOTAL_COUNT.toLocaleString('en-US');
 
 const ALL_POKEDEX_ENTRIES: readonly PokedexEntry[] = Array.from(
   { length: POKEDEX_MAX_ID - POKEDEX_MIN_ID + 1 },
@@ -45,7 +45,6 @@ const ALL_POKEDEX_ENTRIES: readonly PokedexEntry[] = Array.from(
       zhName,
       enName,
       src: `/avatars/pokemon/${id}.png`,
-      searchLower: `${zhName} ${enName} ${dexLabel} ${paddedId} ${id}`.toLowerCase(),
     };
   },
 );
@@ -247,7 +246,7 @@ export default function PokedexPanel() {
               data-testid="pokedex-collected-count"
               className="font-pixel rounded-[2px] border border-border/60 bg-muted/60 px-1.5 py-0.5 text-[9px] tabular-nums leading-none text-muted-foreground"
             >
-              已收录 {collectedIds.size} / 1,025
+              已收录 {collectedIds.size} / {POKEDEX_TOTAL_LABEL}
             </span>
           </div>
 

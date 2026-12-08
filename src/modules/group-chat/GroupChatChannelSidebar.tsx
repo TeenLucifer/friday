@@ -18,7 +18,7 @@ import {
 } from '@/modules/group-chat/channelDisplay';
 import { GroupChannelAvatar, PokemonAvatar, readAvatarPokemonId } from '@/modules/group-chat/GroupChatAvatar';
 import { matchesAnyFuzzyField } from '@/shared/fuzzySearch';
-import { LOCAL_NODE_ID } from '@/shared/nodeRouting';
+import { COORDINATOR_TASK_ID, LOCAL_NODE_ID } from '@/shared/nodeRouting';
 import {
   PixelCloseIcon,
   PixelDinoMark,
@@ -99,7 +99,7 @@ function resolveParticipantLatestName(
   participant: GroupChannelSummary['participants'][number],
   agentAvatarIndex?: AgentAvatarIndex | null,
 ): string | null {
-  const isOwner = participant.kind === 'owner' || participant.taskId === '_friday';
+  const isOwner = participant.kind === 'owner' || participant.taskId === COORDINATOR_TASK_ID;
   if (isOwner) {
     return formatOwnerDisplayName(participant.sessionLabel);
   }
@@ -135,7 +135,7 @@ function doesParticipantMatchLegacySenderName(
     push(`${participant.taskTitle.trim()} · ${participant.sessionLabel.trim()}`);
     push(`${participant.taskTitle.trim()}-${participant.sessionLabel.trim()}`);
   }
-  if (participant.kind === 'owner' || participant.taskId === '_friday') {
+  if (participant.kind === 'owner' || participant.taskId === COORDINATOR_TASK_ID) {
     push('星期五');
     if (participant.sessionLabel?.trim()) {
       const formatted = formatOwnerDisplayName(participant.sessionLabel);
@@ -178,7 +178,7 @@ function resolveLastSenderDisplayName(
       const meta = lookupAuthoritativeAgentMeta(
         {
           nodeId: msgNode,
-          taskId: lastMsg.senderType === 'owner' ? '_friday' : lastMsg.taskId,
+          taskId: lastMsg.senderType === 'owner' ? COORDINATOR_TASK_ID : lastMsg.taskId,
           sessionId: lastMsg.sessionId,
         },
         agentAvatarIndex,
@@ -231,7 +231,7 @@ function resolveLastSenderDisplayName(
 
   // 4. In a Friday ↔ Agent 2-agent DM, a non-Friday sender must be the sole non-owner peer.
   if (display.avatarMode === 'dual' && display.primaryAgent && display.secondaryAgent) {
-    const primaryIsOwner = display.primaryAgent.kind === 'owner' || display.primaryAgent.taskId === '_friday';
+    const primaryIsOwner = display.primaryAgent.kind === 'owner' || display.primaryAgent.taskId === COORDINATOR_TASK_ID;
     if (primaryIsOwner && !rawSender.startsWith('星期五')) {
       const latestName = resolveParticipantLatestName(display.secondaryAgent, agentAvatarIndex);
       if (latestName) return latestName;
@@ -397,12 +397,12 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
       member: GroupMemberRecord,
       channel: GroupChannelSummary,
     ): string => {
-      const isOwner = member.role === 'owner' || member.taskId === '_friday';
+      const isOwner = member.role === 'owner' || member.taskId === COORDINATOR_TASK_ID;
       const memberNode = normalizeAvatarNodeId(isOwner ? LOCAL_NODE_ID : member.nodeId);
       const authMeta = lookupAuthoritativeAgentMeta(
         {
           nodeId: memberNode,
-          taskId: isOwner ? '_friday' : member.taskId,
+          taskId: isOwner ? COORDINATOR_TASK_ID : member.taskId,
           sessionId: member.sessionId,
         },
         agentAvatarIndex,
@@ -474,7 +474,7 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
         // Strictly respect resolved attribution (if attributed to a DM, do not light up any group).
         targetChannel = groupChannelById.get(attributedChannelId) ?? null;
       } else {
-        const isOwner = member.role === 'owner' || member.taskId === '_friday';
+        const isOwner = member.role === 'owner' || member.taskId === COORDINATOR_TASK_ID;
         if (!isOwner) {
           targetChannel = findFallbackProjectChannel(member);
         }

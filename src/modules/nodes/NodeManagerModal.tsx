@@ -142,7 +142,7 @@ export default function NodeManagerModal({ isOpen, onClose }: NodeManagerModalPr
     setFormError(null);
     setTestResult(null);
     if (!url.trim()) {
-      setFormError('请填写远程机器地址（例如 https://10.10.24.218:3443）');
+      setFormError('请填写远程机器地址（例如 https://192.0.2.10:3443）');
       return;
     }
     if (formMode.kind === 'create' && !token.trim()) {
@@ -444,7 +444,7 @@ export default function NodeManagerModal({ isOpen, onClose }: NodeManagerModalPr
                     type="text"
                     value={url}
                     onChange={(event) => setUrl(event.target.value)}
-                    placeholder="https://10.10.24.218:3443"
+                    placeholder="https://192.0.2.10:3443"
                     className="w-full rounded-md border border-input bg-background px-2.5 py-1.5 font-mono text-xs text-foreground focus:border-primary focus:outline-none"
                   />
                 </label>

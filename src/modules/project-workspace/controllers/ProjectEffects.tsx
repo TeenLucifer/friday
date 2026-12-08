@@ -12,7 +12,6 @@ export default function ProjectEffects({
   const {
     openSettings,
     refreshProjectsSilently,
-    setActiveTab,
     setSidebarOpen,
   } = useProjectEffectsState();
 
@@ -36,15 +35,8 @@ export default function ProjectEffects({
         writeSelectedProvider(message.provider as LLMProvider);
       }
 
-      setActiveTab('shell');
       setSidebarOpen(false);
       void refreshProjectsSilently();
-
-      if (typeof message.sessionId === 'string' && message.sessionId) {
-        navigate(`/session/${message.sessionId}`);
-        return;
-      }
-
       navigate('/');
     };
 
@@ -53,7 +45,7 @@ export default function ProjectEffects({
     return () => {
       navigator.serviceWorker.removeEventListener('message', handleServiceWorkerMessage);
     };
-  }, [navigate, refreshProjectsSilently, setActiveTab, setSidebarOpen]);
+  }, [navigate, refreshProjectsSilently, setSidebarOpen]);
 
   return null;
 }

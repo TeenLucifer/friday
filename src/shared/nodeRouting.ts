@@ -1,15 +1,46 @@
 import { getStoredAuthToken } from '@/shared/authToken';
+import type { LLMProvider } from '@/shared/types';
 import { IS_PLATFORM } from '@/shared/utils';
 
 export const LOCAL_NODE_ID = 'local';
 export const HUB_NODE_ID = 'hub';
+export const COORDINATOR_TASK_ID = '_friday';
+export const KANBAN_PANEL_ID = 'kanban';
 
-export type PlatformBadge = 'MAC' | 'WIN' | 'LINUX';
+/** Returns true when `taskId` identifies the global coordinator task (`_friday`). */
+export function isCoordinatorTaskId(taskId?: string | null): boolean {
+  return typeof taskId === 'string' && taskId.trim() === COORDINATOR_TASK_ID;
+}
+
+/** Normalizes any POSIX or Windows file path for case-insensitive equality comparisons. */
+export function normalizePathKey(raw: string): string {
+  return raw.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+}
+
+/** Normalizes an arbitrary provider string onto the canonical `LLMProvider` union. */
+export function toSupportedProvider(
+  provider?: string | null,
+  fallback: LLMProvider = 'agy',
+): LLMProvider {
+  const normalized = (provider ?? '').trim().toLowerCase();
+  if (
+    normalized === 'claude'
+    || normalized === 'codex'
+    || normalized === 'cursor'
+    || normalized === 'opencode'
+    || normalized === 'agy'
+  ) {
+    return normalized;
+  }
+  return fallback;
+}
+
+export type PlatformBadge = 'MAC' | 'WIN' | 'LINUX' | 'LOCAL' | 'NODE';
 
 /**
  * Formats a node's reported OS platform (`'darwin'`, `'win32'`, `'linux'`) into a
- * compact uppercase pixel badge. Falls back gracefully when a remote or legacy node
- * has not reported `platform` yet.
+ * compact uppercase pixel badge. When `platform` is unavailable, returns a neutral
+ * `'LOCAL'` / `'NODE'` badge instead of assuming a Mac/Windows topology.
  */
 export function formatPlatformBadge(
   platform?: string | null,
@@ -25,18 +56,20 @@ export function formatPlatformBadge(
   if (normalized === 'linux') {
     return 'LINUX';
   }
-  return fallbackIsRemote ? 'WIN' : 'MAC';
+  return fallbackIsRemote ? 'NODE' : 'LOCAL';
 }
 
-/** Formats a node's reported OS platform into Title Case (`'Mac'` / `'Win'` / `'Linux'`). */
+/** Formats a node's reported OS platform into Title Case (`'Mac'` / `'Win'` / `'Linux'` / `'Local'` / `'Node'`). */
 export function formatPlatformDisplayName(
   platform?: string | null,
   fallbackIsRemote = false,
-): 'Mac' | 'Win' | 'Linux' {
+): 'Mac' | 'Win' | 'Linux' | 'Local' | 'Node' {
   const badge = formatPlatformBadge(platform, fallbackIsRemote);
   if (badge === 'MAC') return 'Mac';
   if (badge === 'WIN') return 'Win';
-  return 'Linux';
+  if (badge === 'LINUX') return 'Linux';
+  if (badge === 'NODE') return 'Node';
+  return 'Local';
 }
 
 /** Normalizes any empty or missing node identifier to `'local'`. */

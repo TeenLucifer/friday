@@ -17,8 +17,6 @@ type ProjectMainState = Pick<
   | 'projects'
   | 'selectedProject'
   | 'selectedSession'
-  | 'activeTab'
-  | 'setActiveTab'
   | 'setSidebarOpen'
   | 'isLoadingProjects'
   | 'openSettings'
@@ -33,17 +31,13 @@ type ProjectMainState = Pick<
 
 type ProjectCommandState = Pick<
   ProjectsState,
-  'selectedProject' | 'handleNewSession' | 'openSettings' | 'setActiveTab'
+  'selectedProject' | 'handleNewSession' | 'openSettings'
 >;
 
 type ProjectEffectsState = Pick<
   ProjectsState,
-  'openSettings' | 'refreshProjectsSilently' | 'setActiveTab' | 'setSidebarOpen'
+  'openSettings' | 'refreshProjectsSilently' | 'setSidebarOpen'
 >;
-
-type ProjectActiveSessionState = {
-  activeSessionId: string | null;
-};
 
 type ProjectsStateProviderProps = {
   children: ReactNode;
@@ -58,7 +52,6 @@ const ProjectSidebarContext = createContext<ProjectSidebarState | null>(null);
 const ProjectMainContext = createContext<ProjectMainState | null>(null);
 const ProjectCommandContext = createContext<ProjectCommandState | null>(null);
 const ProjectEffectsContext = createContext<ProjectEffectsState | null>(null);
-const ProjectActiveSessionContext = createContext<ProjectActiveSessionState | null>(null);
 
 /** Rendered by ProjectWorkspaceRoute to own the workspace's project and session state and expose it through this module's context hooks. */
 export function ProjectsStateProvider({
@@ -91,8 +84,6 @@ export function ProjectsStateProvider({
       projects: state.projects,
       selectedProject: state.selectedProject,
       selectedSession: state.selectedSession,
-      activeTab: state.activeTab,
-      setActiveTab: state.setActiveTab,
       setSidebarOpen: state.setSidebarOpen,
       isLoadingProjects: state.isLoadingProjects,
       openSettings: state.openSettings,
@@ -105,7 +96,6 @@ export function ProjectsStateProvider({
       renameSession: state.renameSession,
     }),
     [
-      state.activeTab,
       state.handleDockSessionFocus,
       state.handleProjectSelect,
       state.isLoadingProjects,
@@ -118,7 +108,6 @@ export function ProjectsStateProvider({
       state.selectedProject,
       state.selectedSession,
       state.sessionSelectTrigger,
-      state.setActiveTab,
       state.setSidebarOpen,
     ],
   );
@@ -128,29 +117,21 @@ export function ProjectsStateProvider({
       selectedProject: state.selectedProject,
       handleNewSession: state.handleNewSession,
       openSettings: state.openSettings,
-      setActiveTab: state.setActiveTab,
     }),
-    [state.handleNewSession, state.openSettings, state.selectedProject, state.setActiveTab],
+    [state.handleNewSession, state.openSettings, state.selectedProject],
   );
 
   const effectsState = useMemo<ProjectEffectsState>(
     () => ({
       openSettings: state.openSettings,
       refreshProjectsSilently: state.refreshProjectsSilently,
-      setActiveTab: state.setActiveTab,
       setSidebarOpen: state.setSidebarOpen,
     }),
     [
       state.openSettings,
       state.refreshProjectsSilently,
-      state.setActiveTab,
       state.setSidebarOpen,
     ],
-  );
-
-  const activeSessionState = useMemo<ProjectActiveSessionState>(
-    () => ({ activeSessionId: state.selectedSession?.id ?? sessionId ?? null }),
-    [sessionId, state.selectedSession?.id],
   );
 
   return (
@@ -158,9 +139,7 @@ export function ProjectsStateProvider({
       <ProjectCommandContext.Provider value={commandState}>
         <ProjectMainContext.Provider value={mainState}>
           <ProjectSidebarContext.Provider value={sidebarState}>
-            <ProjectActiveSessionContext.Provider value={activeSessionState}>
-              {children}
-            </ProjectActiveSessionContext.Provider>
+            {children}
           </ProjectSidebarContext.Provider>
         </ProjectMainContext.Provider>
       </ProjectCommandContext.Provider>
@@ -189,11 +168,4 @@ export function useProjectCommandState(): ProjectCommandState {
 
 export function useProjectEffectsState(): ProjectEffectsState {
   return useRequiredProjectContext(useContext(ProjectEffectsContext), 'useProjectEffectsState');
-}
-
-export function useProjectActiveSessionState(): ProjectActiveSessionState {
-  return useRequiredProjectContext(
-    useContext(ProjectActiveSessionContext),
-    'useProjectActiveSessionState',
-  );
 }

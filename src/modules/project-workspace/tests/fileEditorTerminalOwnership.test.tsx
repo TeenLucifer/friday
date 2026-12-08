@@ -252,8 +252,6 @@ test('an independent file owner opens in its own dock panel while the terminal r
       <WorkspaceMain
         selectedProject={terminalProject}
         selectedSession={{ id: 'running-session' }}
-        activeTab="shell"
-        setActiveTab={vi.fn()}
         isMobile={false}
         onMenuClick={vi.fn()}
         isLoading={false}
@@ -284,8 +282,6 @@ test('re-selecting the same session under a resolved provider focuses the existi
         projects={[terminalProject]}
         selectedProject={terminalProject}
         selectedSession={{ id: 'agy-1', __provider: 'codex' }}
-        activeTab="shell"
-        setActiveTab={vi.fn()}
         isMobile={false}
         onMenuClick={vi.fn()}
         isLoading={false}
@@ -307,8 +303,6 @@ test('re-selecting the same session under a resolved provider focuses the existi
         projects={[terminalProject]}
         selectedProject={terminalProject}
         selectedSession={{ id: 'agy-1', __provider: 'agy', summary: 'Resolved Title' }}
-        activeTab="shell"
-        setActiveTab={vi.fn()}
         isMobile={false}
         onMenuClick={vi.fn()}
         isLoading={false}
@@ -336,8 +330,6 @@ test('opening files, images, sessions and new task terminals always adds tabs in
         projects={[terminalProject]}
         selectedProject={terminalProject}
         selectedSession={null}
-        activeTab="shell"
-        setActiveTab={vi.fn()}
         isMobile={false}
         onMenuClick={vi.fn()}
         isLoading={false}
@@ -396,8 +388,6 @@ test('focusing a bound session or task file panel automatically selects its owni
         projects={[terminalProject]}
         selectedProject={terminalProject}
         selectedSession={null}
-        activeTab="shell"
-        setActiveTab={vi.fn()}
         isMobile={false}
         onMenuClick={vi.fn()}
         isLoading={false}
@@ -446,8 +436,6 @@ test('launching a terminal under the pinned _friday task starts in tasks/_friday
         projects={[terminalProject]}
         selectedProject={terminalProject}
         selectedSession={null}
-        activeTab="shell"
-        setActiveTab={vi.fn()}
         isMobile={false}
         onMenuClick={vi.fn()}
         isLoading={false}
@@ -499,8 +487,6 @@ test('launching a brand-new terminal for a regular task defaults cwd to task.tas
         projects={[projectWithExistingSession]}
         selectedProject={projectWithExistingSession}
         selectedSession={null}
-        activeTab="shell"
-        setActiveTab={vi.fn()}
         isMobile={false}
         onMenuClick={vi.fn()}
         isLoading={false}
@@ -537,7 +523,7 @@ test('openTaskSession preserves codex/claude provider when matched project.sessi
   const projectWithCodexAndClaude: Project = {
     projectId: 'wb-proj',
     displayName: 'workbench',
-    fullPath: '/Users/wangjintao/workbench',
+    fullPath: '/Users/dev/workbench',
     sessions: [
       { id: '01a23bee-9dea-7ca1-a638-edd3a530fbd2', summary: '排查 agy 慢速瓶颈', provider: 'codex' },
       { id: 'claude-sess-42', summary: 'Claude 调试', provider: 'claude' },
@@ -550,8 +536,6 @@ test('openTaskSession preserves codex/claude provider when matched project.sessi
         projects={[projectWithCodexAndClaude]}
         selectedProject={projectWithCodexAndClaude}
         selectedSession={null}
-        activeTab="shell"
-        setActiveTab={vi.fn()}
         isMobile={false}
         onMenuClick={vi.fn()}
         isLoading={false}
@@ -612,8 +596,6 @@ test('syncSessionTabTitle updates open Dockview terminal tab titles for both loc
         projects={[project]}
         selectedProject={project}
         selectedSession={null}
-        activeTab="shell"
-        setActiveTab={vi.fn()}
         isMobile={false}
         onMenuClick={vi.fn()}
         isLoading={false}
@@ -694,8 +676,6 @@ test('opening a remote session does not snap back to local selectedSession on no
         selectedProject={project}
         selectedSession={session}
         sessionSelectTrigger={sessionSelectTrigger}
-        activeTab="shell"
-        setActiveTab={vi.fn()}
         isMobile={false}
         onMenuClick={vi.fn()}
         isLoading={false}
@@ -780,8 +760,6 @@ test('launching a first-time agent terminal uses explicit cwd + label and writes
           projects={[terminalProject]}
           selectedProject={terminalProject}
           selectedSession={null}
-          activeTab="shell"
-          setActiveTab={vi.fn()}
           isMobile={false}
           onMenuClick={vi.fn()}
           isLoading={false}
@@ -802,7 +780,7 @@ test('launching a first-time agent terminal uses explicit cwd + label and writes
         provider: 'codex',
         nodeId: 'local',
         agentId: 'agent-new-1',
-        cwd: '/Users/wangjintao/workbench/claudecodeui',
+        cwd: '/Users/dev/workbench/claudecodeui',
         label: '新同学',
       });
     });
@@ -813,7 +791,7 @@ test('launching a first-time agent terminal uses explicit cwd + label and writes
       initialProvider?: string;
       onSessionBound?: (panelId: string, sessionId: string, provider: string) => void;
     };
-    expect(launchParams.project?.fullPath).toBe('/Users/wangjintao/workbench/claudecodeui');
+    expect(launchParams.project?.fullPath).toBe('/Users/dev/workbench/claudecodeui');
     expect(launchParams.initialProvider).toBe('codex');
     expect(launchParams.onSessionBound).toBeTruthy();
 
@@ -828,7 +806,7 @@ test('launching a first-time agent terminal uses explicit cwd + label and writes
       {
         sessionId: 'sess-first-run-99',
         provider: 'codex',
-        launchCwd: '/Users/wangjintao/workbench/claudecodeui',
+        launchCwd: '/Users/dev/workbench/claudecodeui',
       },
       undefined,
     );
@@ -851,8 +829,6 @@ test('openTeamBoard opens a single team-board Dockview tab with custom tabCompon
         projects={[terminalProject]}
         selectedProject={terminalProject}
         selectedSession={null}
-        activeTab="shell"
-        setActiveTab={vi.fn()}
         isMobile={false}
         onMenuClick={vi.fn()}
         isLoading={false}

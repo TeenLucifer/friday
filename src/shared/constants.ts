@@ -2,6 +2,11 @@ import { Info, MessageSquare, Palette } from 'lucide-react';
 import type { ComponentType } from 'react';
 
 import type { SettingsMainTab } from '@/shared/types';
+export {
+  COORDINATOR_TASK_ID,
+  isCoordinatorTaskId,
+  KANBAN_PANEL_ID,
+} from '@/shared/nodeRouting';
 
 //----------------- BRANDING ------------
 

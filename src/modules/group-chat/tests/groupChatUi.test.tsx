@@ -341,6 +341,15 @@ vi.mock('@/modules/tasks/context/TasksContext', () => ({
 
 vi.mock('@/shared/api', () => ({
   api: {
+    agents: {
+      list: (params?: { scope?: string; includeArchived?: boolean }) => {
+        const search = new URLSearchParams();
+        if (params?.scope) search.set('scope', params.scope);
+        if (params?.includeArchived) search.set('includeArchived', 'true');
+        const qs = search.toString();
+        return mockAuthenticatedFetch(`/api/agents${qs ? `?${qs}` : ''}`, {});
+      },
+    },
     assets: {
       uploadImages: (...args: unknown[]) => mockUploadImages(...args),
       image: (...args: unknown[]) => mockFetchAssetImage(...args),
@@ -352,10 +361,17 @@ vi.mock('@/shared/api', () => ({
       listMessages: (...args: unknown[]) => mockListMessages(...args),
       sendMessage: (...args: unknown[]) => mockSendMessage(...args),
       markRead: (...args: unknown[]) => mockMarkRead(...args),
+      updateChannelAvatar: (channelId: string, avatar: string) =>
+        mockAuthenticatedFetch(`/api/group/channels/${encodeURIComponent(channelId)}/avatar`, {
+          method: 'PATCH',
+          body: JSON.stringify({ avatar }),
+        }),
       artifactImage: (...args: unknown[]) => mockFetchArtifactImage(...args),
     },
   },
   authenticatedFetch: (...args: unknown[]) => mockAuthenticatedFetch(...args),
+  getFreshAgentsSnapshot: () => null,
+  subscribeAgentsSnapshot: () => () => undefined,
   readApiErrorMessage: (payload: unknown) =>
     payload && typeof payload === 'object' && 'error' in payload ? String((payload as { error?: unknown }).error ?? '') : null,
   readApiJson: async (response: Response) => response.json(),
@@ -408,7 +424,7 @@ beforeEach(() => {
     const uploadedFiles = formData.getAll('images') as File[];
     return makeJsonResponse({
       images: uploadedFiles.map((file, idx) => ({
-        path: `/Users/wangjintao/.cloudcli/assets/${file.name || `img-${idx + 1}.png`}`,
+        path: `/Users/dev/.cloudcli/assets/${file.name || `img-${idx + 1}.png`}`,
         filename: file.name || `img-${idx + 1}.png`,
       })),
     });
@@ -1561,7 +1577,7 @@ test('composer supports pasting screenshots, file picker image uploads, removing
     });
     assert.equal(mockSendMessage.mock.calls[0][0].content, '[图片]');
     assert.deepEqual(mockSendMessage.mock.calls[0][0].artifacts, [
-      '/Users/wangjintao/.cloudcli/assets/clipboard-shot.png',
+      '/Users/dev/.cloudcli/assets/clipboard-shot.png',
     ]);
     assert.equal(screen.queryByTestId('group-chat-pending-images'), null);
   } finally {
@@ -1592,7 +1608,7 @@ test('GroupChatMessageCard renders ~/.cloudcli/assets/ images inline as thumbnai
       conclusion: null,
       content: '[图片]',
       artifacts: [
-        '/Users/wangjintao/.cloudcli/assets/ui-screenshot.png',
+        '/Users/dev/.cloudcli/assets/ui-screenshot.png',
         'src/modules/group-chat/GroupChatSidebar.tsx',
       ],
       mentions: [],
@@ -1990,7 +2006,7 @@ test('GroupChatMessageCard renders local Mac and remote Windows agent artifact i
       background: null,
       conclusion: null,
       content: '这是 Mac 本机跑出来的曲线图：',
-      artifacts: ['/Users/wangjintao/workbench/tasks/adas-development/sandbox/loss_curve.png'],
+      artifacts: ['/Users/dev/workbench/tasks/adas-development/sandbox/loss_curve.png'],
       mentions: [],
       needsUserAttention: false,
       createdAt: '2026-12-04T16:41:00.000Z',
@@ -2039,7 +2055,7 @@ test('GroupChatMessageCard renders local Mac and remote Windows agent artifact i
     const macThumb = await screen.findByRole('button', { name: '预览图片 loss_curve.png' });
     assert.equal(mockFetchAssetImage.mock.calls.length, 0);
     assert.deepEqual(mockFetchArtifactImage.mock.calls[0], [
-      '/Users/wangjintao/workbench/tasks/adas-development/sandbox/loss_curve.png',
+      '/Users/dev/workbench/tasks/adas-development/sandbox/loss_curve.png',
       'local',
     ]);
     fireEvent.click(macThumb);
@@ -2122,7 +2138,7 @@ test('auto-routes cross-machine Windows/Mac artifact paths to the owning node an
         background: null,
         conclusion: null,
         content: '引用 Mac 本机图：',
-        artifacts: ['/Users/wangjintao/workbench/tasks/adas-development/sandbox/mac_view.png'],
+        artifacts: ['/Users/dev/workbench/tasks/adas-development/sandbox/mac_view.png'],
         mentions: [],
         needsUserAttention: false,
         createdAt: '2026-12-04T17:06:00.000Z',
@@ -2192,7 +2208,7 @@ test('auto-routes cross-machine Windows/Mac artifact paths to the owning node an
     const macThumb = await screen.findByRole('button', { name: '预览图片 mac_view.png' });
     assert.ok(
       mockFetchArtifactImage.mock.calls.some(
-        (call) => call[0] === '/Users/wangjintao/workbench/tasks/adas-development/sandbox/mac_view.png' && call[1] === 'local',
+        (call) => call[0] === '/Users/dev/workbench/tasks/adas-development/sandbox/mac_view.png' && call[1] === 'local',
       ),
     );
     fireEvent.click(macThumb);
@@ -6632,7 +6648,7 @@ test('separates people vs projects in chat headers: DM shows personal workspaceD
               key: 'session:local:friday-group-chat:sess-pet-pm',
               kind: 'session',
               nodeId: 'local',
-              nodeName: '王锦涛的MacBook Air',
+              nodeName: '测试用户的MacBook Air',
               taskId: 'friday-group-chat',
               taskTitle: 'Agent 工作群',
               sessionId: 'sess-pet-pm',
@@ -6966,7 +6982,7 @@ test('Mac client switched to WIN view explicitly passes local nodeId when openin
           senderType: 'member',
           senderName: '宠物项圈PM',
           nodeId: 'local',
-          nodeName: '王锦涛的MacBook Air',
+          nodeName: '测试用户的MacBook Air',
           taskId: 'friday-group-chat',
           taskTitle: '宠物项圈',
           sessionId: 'sess-pet',
@@ -6975,12 +6991,12 @@ test('Mac client switched to WIN view explicitly passes local nodeId when openin
           background: null,
           conclusion: null,
           content: '请查看最新交接文档',
-          artifacts: ['/Users/wangjintao/workbench/宠物项圈/运营交接.md'],
+          artifacts: ['/Users/dev/workbench/宠物项圈/运营交接.md'],
           attachments: [
             {
               kind: 'file',
               nodeId: 'local',
-              path: '/Users/wangjintao/workbench/宠物项圈/运营交接.md',
+              path: '/Users/dev/workbench/宠物项圈/运营交接.md',
               name: '运营交接.md',
             },
           ],
@@ -7004,7 +7020,7 @@ test('Mac client switched to WIN view explicitly passes local nodeId when openin
   const docButton = await screen.findByRole('button', { name: '运营交接.md' });
   fireEvent.click(docButton);
   assert.deepEqual(mockOpenTaskFile.mock.calls.at(-1), [
-    '/Users/wangjintao/workbench/宠物项圈/运营交接.md',
+    '/Users/dev/workbench/宠物项圈/运营交接.md',
     'local',
   ]);
 
@@ -7023,7 +7039,7 @@ test('Windows client (DESKTOP-TAC2FP7) routes synced Mac /Users/... attachment t
       unassignedTasks: [],
       nodes: [
         { nodeId: 'local', nodeName: 'DESKTOP-TAC2FP7', reachable: true, isLocal: true },
-        { nodeId: 'node-mac', nodeName: '王锦涛的MacBook Air', reachable: true, isLocal: false },
+        { nodeId: 'node-mac', nodeName: '测试用户的MacBook Air', reachable: true, isLocal: false },
       ],
       queriedAt: '2026-12-06T10:52:00.000Z',
     }),
@@ -7040,7 +7056,7 @@ test('Windows client (DESKTOP-TAC2FP7) routes synced Mac /Users/... attachment t
           senderType: 'member',
           senderName: '宠物项圈PM',
           nodeId: 'node-mac',
-          nodeName: '王锦涛的MacBook Air',
+          nodeName: '测试用户的MacBook Air',
           taskId: 'pet-collar',
           taskTitle: '宠物项圈',
           sessionId: 'sess-pet',
@@ -7049,7 +7065,7 @@ test('Windows client (DESKTOP-TAC2FP7) routes synced Mac /Users/... attachment t
           background: null,
           conclusion: null,
           content: '从 Mac 同步过来的文档：',
-          artifacts: ['/Users/wangjintao/workbench/宠物项圈/运营交接.md'],
+          artifacts: ['/Users/dev/workbench/宠物项圈/运营交接.md'],
           mentions: [],
           needsUserAttention: false,
           createdAt: '2026-12-06T10:52:00.000Z',
@@ -7067,7 +7083,7 @@ test('Windows client (DESKTOP-TAC2FP7) routes synced Mac /Users/... attachment t
   const docButton = await screen.findByRole('button', { name: '运营交接.md' });
   fireEvent.click(docButton);
   assert.deepEqual(mockOpenTaskFile.mock.calls.at(-1), [
-    '/Users/wangjintao/workbench/宠物项圈/运营交接.md',
+    '/Users/dev/workbench/宠物项圈/运营交接.md',
     'node-mac',
   ]);
 });
@@ -7089,7 +7105,7 @@ test('formatOwnerDisplayName and group-chat UI never stack duplicate 星期五 �
     key: 'session:local:_friday:friday-1',
     kind: 'owner' as const,
     nodeId: 'local',
-    nodeName: '王锦涛的MacBook Air',
+    nodeName: '测试用户的MacBook Air',
     taskId: '_friday',
     taskTitle: '星期五',
     sessionId: 'friday-1',
@@ -7100,7 +7116,7 @@ test('formatOwnerDisplayName and group-chat UI never stack duplicate 星期五 �
     key: 'session:local:friday-group-chat:sess-2',
     kind: 'session' as const,
     nodeId: 'local',
-    nodeName: '王锦涛的MacBook Air',
+    nodeName: '测试用户的MacBook Air',
     taskId: 'friday-group-chat',
     taskTitle: 'Agent 任务管理系统',
     sessionId: 'sess-2',
@@ -7153,7 +7169,7 @@ test('formatOwnerDisplayName and group-chat UI never stack duplicate 星期五 �
           memberId: 'local:_friday:friday-1',
           role: 'owner',
           nodeId: 'local',
-          nodeName: '王锦涛的MacBook Air',
+          nodeName: '测试用户的MacBook Air',
           taskId: '_friday',
           taskTitle: '星期五',
           sessionId: 'friday-1',
@@ -7168,7 +7184,7 @@ test('formatOwnerDisplayName and group-chat UI never stack duplicate 星期五 �
           memberId: 'local:friday-group-chat:sess-2',
           role: 'member',
           nodeId: 'local',
-          nodeName: '王锦涛的MacBook Air',
+          nodeName: '测试用户的MacBook Air',
           taskId: 'friday-group-chat',
           taskTitle: 'Agent 任务管理系统',
           sessionId: 'sess-2',
@@ -7181,7 +7197,7 @@ test('formatOwnerDisplayName and group-chat UI never stack duplicate 星期五 �
         },
       ],
       unassignedTasks: [],
-      nodes: [{ nodeId: 'local', nodeName: '王锦涛的MacBook Air', reachable: true, isLocal: true }],
+      nodes: [{ nodeId: 'local', nodeName: '测试用户的MacBook Air', reachable: true, isLocal: true }],
       queriedAt: '2026-12-06T11:25:00.000Z',
     }),
   );
@@ -7196,7 +7212,7 @@ test('formatOwnerDisplayName and group-chat UI never stack duplicate 星期五 �
           senderType: 'owner',
           senderName: '星期五',
           nodeId: 'local',
-          nodeName: '王锦涛的MacBook Air',
+          nodeName: '测试用户的MacBook Air',
           taskId: '_friday',
           taskTitle: '星期五',
           sessionId: 'friday-1',
@@ -7242,20 +7258,20 @@ test('formatOwnerDisplayName and group-chat UI never stack duplicate 星期五 �
 
 test('GroupChatMembersSidebar displays symmetric Mac and Win tags for both local and remote members from either host', () => {
   const macHostNodes = [
-    { nodeId: 'local', nodeName: '王锦涛的MacBook Air', reachable: true, isLocal: true },
+    { nodeId: 'local', nodeName: '测试用户的MacBook Air', reachable: true, isLocal: true },
     { nodeId: 'node-63b0110dc139', nodeName: 'DESKTOP-TAC2FP7', reachable: true, isLocal: false },
   ];
   const winHostNodes = [
     { nodeId: 'local', nodeName: 'DESKTOP-TAC2FP7', reachable: true, isLocal: true },
-    { nodeId: 'node-mac-air', nodeName: '王锦涛的MacBook Air', reachable: true, isLocal: false },
+    { nodeId: 'node-mac-air', nodeName: '测试用户的MacBook Air', reachable: true, isLocal: false },
   ];
 
   // Unit assertions for formatCompactNodeTag
   assert.equal(formatCompactNodeTag('local', '本机', macHostNodes), 'Mac');
-  assert.equal(formatCompactNodeTag('local', '王锦涛的MacBook Air', macHostNodes), 'Mac');
+  assert.equal(formatCompactNodeTag('local', '测试用户的MacBook Air', macHostNodes), 'Mac');
   assert.equal(formatCompactNodeTag('node-63b0110dc139', 'DESKTOP-TAC2FP7', macHostNodes), 'Win');
   assert.equal(formatCompactNodeTag('local', '本机', winHostNodes), 'Win');
-  assert.equal(formatCompactNodeTag('node-mac-air', '王锦涛的MacBook Air', winHostNodes), 'Mac');
+  assert.equal(formatCompactNodeTag('node-mac-air', '测试用户的MacBook Air', winHostNodes), 'Mac');
   assert.equal(formatCompactNodeTag('node-darwin', 'darwin-arm64', []), 'Mac');
   assert.equal(formatCompactNodeTag('node-linux', 'ubuntu-gpu-cluster', []), 'ubuntu-g…');
 
@@ -7314,7 +7330,7 @@ test('GroupChatMembersSidebar displays symmetric Mac and Win tags for both local
   assert.ok(within(macRow).getByText('Mac'));
   assert.ok(within(winRow).getByText('Win'));
 
-  // 2. Rendered from Windows host: local Win member shows `Win`, remote Mac member shows concise `Mac` (NOT `王锦涛的Mac…`).
+  // 2. Rendered from Windows host: local Win member shows `Win`, remote Mac member shows concise `Mac` (NOT `测试用户的Mac…`).
   const winViewProjectChannel: GroupChannelSummary = {
     ...macProjectChannel,
     participants: [
@@ -7333,7 +7349,7 @@ test('GroupChatMembersSidebar displays symmetric Mac and Win tags for both local
         key: 'session:node-mac-air:task-management:sess-mac-remote',
         kind: 'session',
         nodeId: 'node-mac-air',
-        nodeName: '王锦涛的MacBook Air',
+        nodeName: '测试用户的MacBook Air',
         taskId: 'task-management',
         taskTitle: 'Agent 任务管理系统',
         sessionId: 'sess-mac-remote',
@@ -7359,7 +7375,7 @@ test('GroupChatMembersSidebar displays symmetric Mac and Win tags for both local
   const macRemoteRow = screen.getByTestId('chat-member-row-node-mac-air-task-management-sess-mac-remote');
   assert.ok(within(winLocalRow).getByText('Win'));
   assert.ok(within(macRemoteRow).getByText('Mac'));
-  assert.equal(macRemoteRow.textContent?.includes('王锦涛的Mac'), false);
+  assert.equal(macRemoteRow.textContent?.includes('测试用户的Mac'), false);
 });
 
 test('message bubble falls back to channel participant latest name (Win 验收 1 号) when agent index lacks remote meta', async () => {

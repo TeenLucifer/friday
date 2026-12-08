@@ -121,7 +121,7 @@ describe('frontend DEC 2026 sync coalescing and session.provider init handling',
     } as unknown as Terminal;
     const fitAddon = { fit: vi.fn() } as unknown as FitAddon;
 
-    const project: Project = { projectId: 'p1', displayName: 'workbench', fullPath: '/Users/wangjintao/workbench' };
+    const project: Project = { projectId: 'p1', displayName: 'workbench', fullPath: '/Users/dev/workbench' };
     // Session carries `provider: 'codex'` WITHOUT `__provider`.
     const session: ProjectSession = {
       id: '01a23bee-9dea-7ca1-a638-edd3a530fbd2',

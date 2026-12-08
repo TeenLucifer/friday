@@ -81,12 +81,12 @@ test('a scheduled-message announcement does not mark its session as needing atte
   await waitFor(() => assert.equal(result.current.sidebarSharedProps.isLoading, false));
 
   emit({ kind: 'scheduled_messages_changed', sessionId: BACKGROUND_SESSION_ID, timestamp: '2026-10-19T17:22:09.000Z' });
-  assert.equal(result.current.sidebarSharedProps.attentionSessionIds.has(BACKGROUND_SESSION_ID), false);
+  assert.equal(result.current.attentionSessionIds.has(BACKGROUND_SESSION_ID), false);
 
   // The same session producing real output still does, so the check above
   // is not passing just because nothing can mark this session.
   emit({ kind: 'text', sessionId: BACKGROUND_SESSION_ID, content: 'DONE' });
-  assert.equal(result.current.sidebarSharedProps.attentionSessionIds.has(BACKGROUND_SESSION_ID), true);
+  assert.equal(result.current.attentionSessionIds.has(BACKGROUND_SESSION_ID), true);
 });
 
 
@@ -97,8 +97,8 @@ test('unread completions survive refresh and selecting that session marks them r
   await waitFor(() => assert.ok(localStorage.getItem('cloudcli.unread-sessions')?.includes(BACKGROUND_SESSION_ID)));
   first.unmount();
   const next = await renderProjectsState();
-  assert.equal(next.result.current.sidebarSharedProps.attentionSessionIds.has(BACKGROUND_SESSION_ID), true);
+  assert.equal(next.result.current.attentionSessionIds.has(BACKGROUND_SESSION_ID), true);
   act(() => next.result.current.handleSessionSelect({ id: BACKGROUND_SESSION_ID }));
-  assert.equal(next.result.current.sidebarSharedProps.attentionSessionIds.has(BACKGROUND_SESSION_ID), false);
+  assert.equal(next.result.current.attentionSessionIds.has(BACKGROUND_SESSION_ID), false);
   await waitFor(() => assert.equal(localStorage.getItem('cloudcli.unread-sessions'), '[]'));
 });

@@ -9,11 +9,18 @@ import { useTranslation } from 'react-i18next';
 
 import { useGroupChatOptional } from '@/modules/group-chat';
 import { useProjectSidebarState } from '@/modules/project-workspace/context/ProjectsStateContext';
-import { Sidebar, SidebarActivityRail, useQuotaSnapshot, type SidebarMode } from '@/modules/sidebar';
+import {
+  resolveSidebarSyncForDockPanel,
+  Sidebar,
+  SidebarActivityRail,
+  useQuotaSnapshot,
+  type SidebarMode,
+} from '@/modules/sidebar';
 import { useTasks } from '@/modules/tasks';
 import { useSetUiPreference, useUiPreferences } from '@/shared/context/UiPreferencesContext';
 import {
   ACTIVE_DOCK_PANEL_EVENT,
+  getLastKnownActiveDockPanel,
   parseActiveDockPanelEvent,
   type ActiveDockPanelState,
 } from '@/shared/hooks/useActiveDockPanel';
@@ -59,7 +66,9 @@ function ProjectSidebarRegion({
   // Shared desktop Activity Rail + drawer state.
   const [sidebarMode, setSidebarMode] = useState<SidebarMode>('tasks');
   const [searchExpanded, setSearchExpanded] = useState(false);
-  const [activeDockPanelState, setActiveDockPanelState] = useState<ActiveDockPanelState | null>(null);
+  const [activeDockPanelState, setActiveDockPanelState] = useState<ActiveDockPanelState | null>(
+    () => getLastKnownActiveDockPanel(),
+  );
   const activeDockPanel = activeDockPanelState?.component ?? null;
   const prevGroupChatOpenRef = useRef(Boolean(groupChat?.isOpen));
   const hasUserInteractedWithSidebarRef = useRef(false);
@@ -89,30 +98,15 @@ function ProjectSidebarRegion({
       if (!parsed) return;
       setActiveDockPanelState(parsed);
       if (isMobile) return;
-      const component = parsed.component;
-      const shouldAutoExpandFromHome = !hasUserInteractedWithSidebarRef.current;
-      if (component === 'groupChat') {
-        if (groupChat) {
-          openRepoDrawer(null);
-          setSidebarMode('chat');
-          if (shouldAutoExpandFromHome) {
-            hasUserInteractedWithSidebarRef.current = true;
-            setPreference('sidebarVisible', true);
-          }
-        }
-      } else if (component === 'team-board') {
+      const sync = resolveSidebarSyncForDockPanel(parsed.component, Boolean(groupChat));
+      if (!sync) return;
+      if (sync.closeRepoDrawer) {
         openRepoDrawer(null);
-        setSidebarMode('agents');
-        if (shouldAutoExpandFromHome) {
-          hasUserInteractedWithSidebarRef.current = true;
-          setPreference('sidebarVisible', true);
-        }
-      } else if (component === 'kanban') {
-        setSidebarMode('tasks');
-        if (shouldAutoExpandFromHome) {
-          hasUserInteractedWithSidebarRef.current = true;
-          setPreference('sidebarVisible', true);
-        }
+      }
+      setSidebarMode(sync.mode);
+      if (!hasUserInteractedWithSidebarRef.current) {
+        hasUserInteractedWithSidebarRef.current = true;
+        setPreference('sidebarVisible', true);
       }
     };
     window.addEventListener(ACTIVE_DOCK_PANEL_EVENT, handleActiveDockPanel);

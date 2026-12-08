@@ -12,14 +12,12 @@ import { PaletteOpsProvider } from '@/modules/command-palette';
 import {
   DockActionsProvider,
   DockHeaderActions,
-  DockLeftHeaderActions,
   DockWatermark,
   PokedexBoardDockTab,
   QuotaBoardDockTab,
   TeamBoardDockTab,
 } from '@/modules/project-workspace/WorkspaceDockPanels';
 import WorkspaceMain from '@/modules/project-workspace/WorkspaceMain';
-import { UiPreferencesProvider, useSetUiPreference } from '@/shared/context/UiPreferencesContext';
 import type { Project, WorkbenchNodeInfo, WorkbenchTask } from '@/shared/types';
 
 const TASK_ALPHA: WorkbenchTask = {
@@ -32,8 +30,8 @@ const TASK_ALPHA: WorkbenchTask = {
   createdAt: '2026-12-01T00:00:00.000Z',
   updatedAt: '2026-12-04T00:00:00.000Z',
   checklist: { done: 0, total: 0 },
-  taskDir: '/Users/wangjintao/workbench/tasks/task-alpha',
-  readmePath: '/Users/wangjintao/workbench/tasks/task-alpha/README.md',
+  taskDir: '/Users/dev/workbench/tasks/task-alpha',
+  readmePath: '/Users/dev/workbench/tasks/task-alpha/README.md',
   files: [],
 };
 
@@ -47,8 +45,8 @@ const TASK_BETA: WorkbenchTask = {
   createdAt: '2026-12-01T00:00:00.000Z',
   updatedAt: '2026-12-04T00:00:00.000Z',
   checklist: { done: 0, total: 0 },
-  taskDir: '/Users/wangjintao/workbench/tasks/task-beta',
-  readmePath: '/Users/wangjintao/workbench/tasks/task-beta/README.md',
+  taskDir: '/Users/dev/workbench/tasks/task-beta',
+  readmePath: '/Users/dev/workbench/tasks/task-beta/README.md',
   files: [],
 };
 
@@ -167,10 +165,10 @@ vi.mock('@/modules/tasks/context/TasksContext', () => ({
     activeNodeId: 'local',
     focusedNodeId: 'local',
     availableRepos: [
-      { name: 'adas-repo', path: '/Users/wangjintao/workbench/adas-repo', projectId: 'p-adas' },
-      { name: 'claudecodeui', path: '/Users/wangjintao/workbench/claudecodeui', projectId: 'p-ui' },
+      { name: 'adas-repo', path: '/Users/dev/workbench/adas-repo', projectId: 'p-adas' },
+      { name: 'claudecodeui', path: '/Users/dev/workbench/claudecodeui', projectId: 'p-ui' },
     ],
-    workbenchRoot: '/Users/wangjintao/workbench',
+    workbenchRoot: '/Users/dev/workbench',
     workbenchProjectId: 'mac-wb',
     selectedTaskId: 'task-alpha',
     setSelectedTaskId: vi.fn(),
@@ -178,10 +176,10 @@ vi.mock('@/modules/tasks/context/TasksContext', () => ({
     getNodeSnapshot: () => ({
       tasks: [TASK_ALPHA, TASK_BETA],
       availableRepos: [
-        { name: 'adas-repo', path: '/Users/wangjintao/workbench/adas-repo', projectId: 'p-adas' },
-        { name: 'claudecodeui', path: '/Users/wangjintao/workbench/claudecodeui', projectId: 'p-ui' },
+        { name: 'adas-repo', path: '/Users/dev/workbench/adas-repo', projectId: 'p-adas' },
+        { name: 'claudecodeui', path: '/Users/dev/workbench/claudecodeui', projectId: 'p-ui' },
       ],
-      workbenchRoot: '/Users/wangjintao/workbench',
+      workbenchRoot: '/Users/dev/workbench',
       workbenchProjectId: 'mac-wb',
       repoGitSummaries: {
         'adas-repo': { branch: 'main', added: 2, modified: 1, deleted: 0, total: 3 },
@@ -384,8 +382,8 @@ vi.mock('dockview-react', () => {
 
 const MAC_PROJECT: Project = {
   projectId: 'mac-wb',
-  path: '/Users/wangjintao/workbench',
-  fullPath: '/Users/wangjintao/workbench',
+  path: '/Users/dev/workbench',
+  fullPath: '/Users/dev/workbench',
   displayName: 'workbench',
 };
 
@@ -406,8 +404,6 @@ test('shows FRIDAY pixel home watermark on fresh load, opens Kanban via home ent
         projects={[MAC_PROJECT]}
         selectedProject={MAC_PROJECT}
         selectedSession={null}
-        activeTab="shell"
-        setActiveTab={vi.fn()}
         isMobile={false}
         onMenuClick={vi.fn()}
         isLoading={false}
@@ -600,51 +596,6 @@ test('DockHeaderActions declutters single-pane views (no +, dynamic maximize onl
   expect(screen.queryByRole('button', { name: '最大化当前分屏' })).toBeNull();
 });
 
-test('DockLeftHeaderActions keeps Dockview tab bar completely clean (no redundant expand button) in both expanded and collapsed states', () => {
-  const leftEl = document.createElement('div');
-  leftEl.getBoundingClientRect = () => ({ top: 0, left: 0, right: 400, bottom: 800, width: 400, height: 800, x: 0, y: 0, toJSON: () => ({}) });
-  const rightEl = document.createElement('div');
-  rightEl.getBoundingClientRect = () => ({ top: 0, left: 400, right: 800, bottom: 800, width: 400, height: 800, x: 400, y: 0, toJSON: () => ({}) });
-
-  const leftGroup = { id: 'group-left', element: leftEl };
-  const rightGroup = { id: 'group-right', element: rightEl };
-  const containerApi = {
-    groups: [leftGroup, rightGroup],
-    onDidAddGroup: () => ({ dispose: () => undefined }),
-    onDidRemoveGroup: () => ({ dispose: () => undefined }),
-    onDidLayoutChange: () => ({ dispose: () => undefined }),
-  };
-
-  function CollapseTrigger() {
-    const setPref = useSetUiPreference();
-    return (
-      <button type="button" data-testid="test-collapse-sidebar" onClick={() => setPref('sidebarVisible', false)}>
-        collapse
-      </button>
-    );
-  }
-
-  render(
-    <UiPreferencesProvider>
-      <DockActionsProvider value={{ isMobile: false, openKanban: vi.fn(), openGroupChat: vi.fn(), openNewTerminal: vi.fn() }}>
-        <CollapseTrigger />
-        <div data-testid="left-slot">
-          <DockLeftHeaderActions {...({ containerApi, group: leftGroup } as unknown as IDockviewHeaderActionsProps)} />
-        </div>
-        <div data-testid="right-slot">
-          <DockLeftHeaderActions {...({ containerApi, group: rightGroup } as unknown as IDockviewHeaderActionsProps)} />
-        </div>
-      </DockActionsProvider>
-    </UiPreferencesProvider>,
-  );
-
-  // Permanent 44px Activity Rail owns drawer expansion, so Dockview tab bar stays clean even after collapsing.
-  expect(screen.queryByTestId('dock-expand-sidebar-button')).toBeNull();
-  fireEvent.click(screen.getByTestId('test-collapse-sidebar'));
-  expect(within(screen.getByTestId('left-slot')).queryByTestId('dock-expand-sidebar-button')).toBeNull();
-  expect(within(screen.getByTestId('right-slot')).queryByTestId('dock-expand-sidebar-button')).toBeNull();
-});
-
 test('Ctrl+` shortcut opens a fresh terminal panel globally in WorkspaceMain', () => {
   render(
     <PaletteOpsProvider>
@@ -652,8 +603,6 @@ test('Ctrl+` shortcut opens a fresh terminal panel globally in WorkspaceMain', (
         projects={[MAC_PROJECT]}
         selectedProject={MAC_PROJECT}
         selectedSession={null}
-        activeTab="shell"
-        setActiveTab={vi.fn()}
         isMobile={false}
         onMenuClick={vi.fn()}
         isLoading={false}
@@ -688,8 +637,6 @@ test('Agent session terminal tab detaches without killing PTY on close, plain sh
         projects={[MAC_PROJECT]}
         selectedProject={MAC_PROJECT}
         selectedSession={null}
-        activeTab="shell"
-        setActiveTab={vi.fn()}
         isMobile={false}
         onMenuClick={vi.fn()}
         isLoading={false}
@@ -768,8 +715,6 @@ test('WorkspaceMain launchTaskTerminal with agentId/cwd/label binds real session
           projects={[MAC_PROJECT]}
           selectedProject={MAC_PROJECT}
           selectedSession={null}
-          activeTab="shell"
-          setActiveTab={vi.fn()}
           isMobile={false}
           onMenuClick={vi.fn()}
           isLoading={false}
@@ -788,7 +733,7 @@ test('WorkspaceMain launchTaskTerminal with agentId/cwd/label binds real session
         provider: 'codex',
         nodeId: 'local',
         agentId: 'agent-new-1',
-        cwd: '/Users/wangjintao/workbench/agents/agent-new-1',
+        cwd: '/Users/dev/workbench/agents/agent-new-1',
         label: '新同学小蓝',
       });
     });
@@ -801,7 +746,7 @@ test('WorkspaceMain launchTaskTerminal with agentId/cwd/label binds real session
       project: Project;
       onSessionBound?: (panelId: string, sessionId: string, provider: string) => void;
     };
-    expect(params.project.fullPath).toBe('/Users/wangjintao/workbench/agents/agent-new-1');
+    expect(params.project.fullPath).toBe('/Users/dev/workbench/agents/agent-new-1');
 
     // Simulate CLI reporting real sessionId -> calls api.agents.update and fires friday:agents-changed!
     await act(async () => {
@@ -815,7 +760,7 @@ test('WorkspaceMain launchTaskTerminal with agentId/cwd/label binds real session
       {
         sessionId: 'real-sess-999',
         provider: 'codex',
-        launchCwd: '/Users/wangjintao/workbench/agents/agent-new-1',
+        launchCwd: '/Users/dev/workbench/agents/agent-new-1',
       },
       undefined,
     );
@@ -827,7 +772,7 @@ test('WorkspaceMain launchTaskTerminal with agentId/cwd/label binds real session
 
 test('FRIDAY pixel home watermark renders dynamic online nodes and navigates to Chat, Team, and Projects via its 3 buttons', () => {
   harness.nodes = [
-    { id: 'local', name: 'MacBook Air', displayName: '王锦涛的MacBook Air', status: 'online', isLocal: true },
+    { id: 'local', name: 'MacBook Air', displayName: '测试用户的MacBook Air', status: 'online', isLocal: true },
     { id: 'win-1', name: 'Win工作机', displayName: 'Win工作机', status: 'online', isLocal: false },
   ];
 
@@ -845,8 +790,6 @@ test('FRIDAY pixel home watermark renders dynamic online nodes and navigates to 
           projects={[MAC_PROJECT]}
           selectedProject={MAC_PROJECT}
           selectedSession={null}
-          activeTab="shell"
-          setActiveTab={vi.fn()}
           isMobile={false}
           onMenuClick={vi.fn()}
           isLoading={false}
@@ -967,8 +910,6 @@ test('WorkspaceMain enriches workbench:active-dock-panel events with panelId, se
           projects={[MAC_PROJECT, winProject]}
           selectedProject={MAC_PROJECT}
           selectedSession={null}
-          activeTab="shell"
-          setActiveTab={vi.fn()}
           isMobile={false}
           onMenuClick={vi.fn()}
           isLoading={false}

@@ -11,6 +11,7 @@ import { useNodes } from '@/modules/nodes';
 import { useTasks } from '@/modules/tasks';
 import {
   ACTIVE_DOCK_PANEL_EVENT,
+  getLastKnownActiveDockPanel,
   parseActiveDockPanelEvent,
   type ActiveDockPanelState,
 } from '@/shared/hooks/useActiveDockPanel';
@@ -22,7 +23,11 @@ import {
   PixelUsersIcon,
 } from '@/shared/ui';
 import type { Project, ProjectSession, WorkbenchNodeInfo } from '@/shared/types';
-import { normalizeSidebarMode, type SidebarMode } from '@/modules/sidebar/SidebarActivityRail';
+import {
+  normalizeSidebarMode,
+  resolveSidebarSyncForDockPanel,
+  type SidebarMode,
+} from '@/modules/sidebar/SidebarActivityRail';
 import SidebarHeader from '@/modules/sidebar/SidebarHeader';
 import SidebarNodeSwitcherMenu, { formatUltraCompactNodeLabel } from '@/modules/sidebar/SidebarNodeSwitcherMenu';
 import SidebarRepoFilesPanel from '@/modules/sidebar/SidebarRepoFilesPanel';
@@ -35,8 +40,9 @@ function formatDrawerNodePixelBadge(node: WorkbenchNodeInfo): string {
   const compact = formatUltraCompactNodeLabel(node);
   if (/^mac/i.test(compact)) return 'MAC';
   if (/^win/i.test(compact)) return 'WIN';
-  if (node.isLocal) return 'MAC';
-  return compact.toUpperCase();
+  if (/^linux/i.test(compact)) return 'LINUX';
+  if (node.isLocal) return 'LOCAL';
+  return compact ? compact.toUpperCase() : 'NODE';
 }
 
 type SidebarContentProps = {
@@ -126,7 +132,9 @@ export default function SidebarContent({
   const prevGroupChatOpenRef = useRef(Boolean(groupChat?.isOpen));
 
   // Tracks active Dockview panel when SidebarContent is rendered standalone without ProjectSidebarRegion.
-  const [internalActiveDockPanel, setInternalActiveDockPanel] = useState<ActiveDockPanelState | null>(null);
+  const [internalActiveDockPanel, setInternalActiveDockPanel] = useState<ActiveDockPanelState | null>(
+    () => (controlledActiveDockPanel !== undefined ? null : getLastKnownActiveDockPanel()),
+  );
   const resolvedActiveDockPanel = controlledActiveDockPanel !== undefined
     ? controlledActiveDockPanel
     : internalActiveDockPanel;
@@ -141,18 +149,12 @@ export default function SidebarContent({
         setInternalActiveDockPanel(parsed);
       }
       if (onSidebarModeChange) return;
-      const component = parsed.component;
-      if (component === 'groupChat') {
-        if (groupChat) {
-          openRepoDrawer(null);
-          setInternalSidebarMode('chat');
-        }
-      } else if (component === 'team-board') {
+      const sync = resolveSidebarSyncForDockPanel(parsed.component, Boolean(groupChat));
+      if (!sync) return;
+      if (sync.closeRepoDrawer) {
         openRepoDrawer(null);
-        setInternalSidebarMode('agents');
-      } else if (component === 'kanban') {
-        setInternalSidebarMode('tasks');
       }
+      setInternalSidebarMode(sync.mode);
     };
     window.addEventListener(ACTIVE_DOCK_PANEL_EVENT, handleActiveDockPanel);
     return () => window.removeEventListener(ACTIVE_DOCK_PANEL_EVENT, handleActiveDockPanel);

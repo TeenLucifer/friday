@@ -12,7 +12,12 @@ import {
 import { unhideChannel } from '@/modules/group-chat/hiddenChannelsStore';
 import { isProjectGroupChannel } from '@/modules/group-chat/channelDisplay';
 import { useAuth } from '@/modules/auth';
-import { api, authenticatedFetch, readApiJson } from '@/shared/api';
+import {
+  api,
+  getFreshAgentsSnapshot,
+  readApiJson,
+  subscribeAgentsSnapshot,
+} from '@/shared/api';
 import { expireAuthSession, isAuthTokenExpired } from '@/shared/authToken';
 import { useBusySessionIdSetOptional } from '@/shared/context/SessionProtectionContext';
 import type {
@@ -143,9 +148,6 @@ export type GroupChatContextValue = {
   selectChannel: (channelId: string) => void;
   startDmChannel: (target: StartDmTarget) => Promise<GroupChannelSummary | null>;
   openGroupChat: (channelId?: string) => void;
-  openSidebar: (channelId?: string) => void;
-  closeSidebar: () => void;
-  toggleSidebar: () => void;
   setPanelActive: (active: boolean) => void;
   registerOpenGroupChatPanel: (handler: () => void) => () => void;
   refreshChannels: () => Promise<void>;
@@ -537,11 +539,25 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
     toastTimersRef.current.set(notification.id, timer);
   }, []);
 
+  useEffect(() => {
+    if (typeof subscribeAgentsSnapshot !== 'function') return undefined;
+    return subscribeAgentsSnapshot((agents) => {
+      if (Array.isArray(agents)) {
+        setAgentAvatarIndex(buildAgentAvatarIndex(agents as unknown as AgentAvatarSourceRecord[]));
+      }
+    });
+  }, []);
+
   const refreshAgentAvatars = useCallback(async () => {
     if (!IS_PLATFORM && (isAuthLoading || !hasAuthenticatedUser)) return;
-    if (typeof authenticatedFetch !== 'function') return;
+    const freshSnapshot = typeof getFreshAgentsSnapshot === 'function' ? getFreshAgentsSnapshot() : null;
+    if (freshSnapshot) {
+      setAgentAvatarIndex(buildAgentAvatarIndex(freshSnapshot as unknown as AgentAvatarSourceRecord[]));
+      return;
+    }
+    if (typeof api.agents?.list !== 'function') return;
     try {
-      const response = await authenticatedFetch('/api/agents?scope=all&includeArchived=true');
+      const response = await api.agents.list({ scope: 'all', includeArchived: true });
       if (!response || !response.ok) return;
       const contentType = response.headers?.get?.('content-type') ?? '';
       if (contentType && !contentType.includes('json')) return;
@@ -765,27 +781,6 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
     },
     [openGroupChat],
   );
-
-  const closeSidebar = useCallback(() => {
-    pendingAutoOpenRef.current = false;
-    isOpenRef.current = false;
-    setIsOpen(false);
-  }, []);
-
-  const toggleSidebar = useCallback(() => {
-    if (openPanelHandlerRef.current) {
-      pendingAutoOpenRef.current = false;
-      isOpenRef.current = true;
-      openPanelHandlerRef.current();
-      setIsOpen(true);
-      return;
-    }
-    setIsOpen((prev) => {
-      const next = !prev;
-      isOpenRef.current = next;
-      return next;
-    });
-  }, []);
 
   const loadOlderMessages = useCallback(
     async (targetChannelId?: string) => {
@@ -1390,9 +1385,6 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
       selectChannel,
       startDmChannel,
       openGroupChat,
-      openSidebar: openGroupChat,
-      closeSidebar,
-      toggleSidebar,
       setPanelActive,
       registerOpenGroupChatPanel,
       refreshChannels,
@@ -1408,7 +1400,6 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
       activeChannel,
       activeChannelId,
       agentAvatarIndex,
-      closeSidebar,
       connectionStatus,
       dismissNotification,
       error,
@@ -1437,7 +1428,6 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
       sendMessage,
       setPanelActive,
       startDmChannel,
-      toggleSidebar,
       totalUnreadCount,
       unassignedTasks,
     ],

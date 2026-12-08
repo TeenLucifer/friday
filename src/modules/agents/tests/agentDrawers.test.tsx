@@ -16,8 +16,10 @@ let mockNodesList: Array<{
   displayName: string;
   status: 'online' | 'offline';
   isLocal: boolean;
+  platform?: string;
 }> = [
-  { id: 'local', name: 'MacBook', displayName: 'MacBook', status: 'online', isLocal: true },
+  { id: 'local', name: 'MacBook', displayName: 'MacBook', status: 'online', isLocal: true, platform: 'darwin' },
+  { id: 'node-win', name: 'Win工作机', displayName: 'Win工作机', status: 'online', isLocal: false, platform: 'win32' },
 ];
 
 vi.mock('@/modules/nodes', () => ({
@@ -33,9 +35,12 @@ vi.mock('@/modules/nodes', () => ({
 
 vi.mock('@/shared/api', async (importOriginal) => {
   const actual = (await importOriginal()) as Record<string, unknown>;
+  const createApi = actual.createApi as (fn: (...args: unknown[]) => unknown) => Record<string, unknown>;
+  const wrappedFetch = (...args: unknown[]) => mockAuthenticatedFetch(...args);
   return {
     ...actual,
-    authenticatedFetch: (...args: unknown[]) => mockAuthenticatedFetch(...args),
+    authenticatedFetch: wrappedFetch,
+    api: createApi(wrappedFetch),
   };
 });
 
@@ -76,8 +81,8 @@ function makeAgent(overrides: Partial<AgentRecord> = {}): AgentRecord {
     provider: 'claude',
     sessionId: 'sess-fe-1',
     avatarPokemonId: 4,
-    workspaceDir: '/Users/wangjintao/workbench/agents/agent-fe-1',
-    launchCwd: '/Users/wangjintao/workbench/claudecodeui',
+    workspaceDir: '/Users/dev/workbench/agents/agent-fe-1',
+    launchCwd: '/Users/dev/workbench/claudecodeui',
     status: 'active',
     createdAt: '2026-12-01T00:00:00.000Z',
     updatedAt: '2026-12-05T00:00:00.000Z',
@@ -138,7 +143,7 @@ beforeEach(() => {
   mockRefreshAgents.mockReset();
   mockRefreshAgents.mockResolvedValue([]);
   mockNodesList = [
-    { id: 'local', name: 'MacBook', displayName: 'MacBook', status: 'online', isLocal: true },
+    { id: 'local', name: 'MacBook', displayName: 'MacBook', status: 'online', isLocal: true, platform: 'darwin' },
   ];
   mockAgentsList = [
     makeAgent({ id: 'agent-fe-1', role: '前端', status: 'active' }),
@@ -217,19 +222,19 @@ test('AgentDetailDrawer fetches full profile, renders active/archived projects a
     if (url === '/api/agents/agent-fe-1/files/AGENTS.md' && method === 'GET') {
       return jsonResponse({
         content: '# 小火龙前端 AGENTS.md\n专注交互细节。',
-        path: '/Users/wangjintao/workbench/agents/agent-fe-1/AGENTS.md',
+        path: '/Users/dev/workbench/agents/agent-fe-1/AGENTS.md',
       });
     }
     if (url === '/api/agents/agent-fe-1/files/memory.md' && method === 'GET') {
       return jsonResponse({
         content: '# Memory\n初始记忆内容',
-        path: '/Users/wangjintao/workbench/agents/agent-fe-1/memory.md',
+        path: '/Users/dev/workbench/agents/agent-fe-1/memory.md',
       });
     }
     if (url === '/api/agents/agent-fe-1/files/memory.md' && method === 'PUT') {
       return jsonResponse({
         ok: true,
-        path: '/Users/wangjintao/workbench/agents/agent-fe-1/memory.md',
+        path: '/Users/dev/workbench/agents/agent-fe-1/memory.md',
       });
     }
     return jsonResponse({});
@@ -306,6 +311,10 @@ test('AgentDetailDrawer fetches full profile, renders active/archived projects a
 });
 
 test('AgentDetailDrawer proxies remote WIN node requests via /api/nodes/:nodeId/proxy and displays WIN tag', async () => {
+  mockNodesList = [
+    { id: 'local', name: 'MacBook', displayName: 'MacBook', status: 'online', isLocal: true, platform: 'darwin' },
+    { id: 'node-win', name: 'Win工作机', displayName: 'Win工作机', status: 'online', isLocal: false, platform: 'win32' },
+  ];
   const remoteAgent = makeAgent({
     id: 'agent-win-1',
     nodeId: 'node-win',
@@ -639,8 +648,8 @@ test('AgentDetailDrawer renders lifetime-bound partner avatar as read-only witho
 
 test('AgentTemplatesModal supports cross-node switching and one-click sync to other online nodes', async () => {
   mockNodesList = [
-    { id: 'local', name: 'MacBook', displayName: 'MacBook', status: 'online', isLocal: true },
-    { id: 'node-win', name: 'Win工作机', displayName: 'Win工作机', status: 'online', isLocal: false },
+    { id: 'local', name: 'MacBook', displayName: 'MacBook', status: 'online', isLocal: true, platform: 'darwin' },
+    { id: 'node-win', name: 'Win工作机', displayName: 'Win工作机', status: 'online', isLocal: false, platform: 'win32' },
   ];
 
   const syncedCalls: Array<{ url: string; method: string; body?: unknown }> = [];
@@ -805,8 +814,8 @@ test('normalizeRemoteAgentRecord rewrites self-relative local nodeIds to the req
         provider: 'agy',
         sessionId: 'sess-1',
         avatarPokemonId: 7,
-        workspaceDir: '/Users/wangjintao/workbench/agents/mac-eng-1',
-        launchCwd: '/Users/wangjintao/workbench/friday',
+        workspaceDir: '/Users/dev/workbench/agents/mac-eng-1',
+        launchCwd: '/Users/dev/workbench/friday',
         status: 'active',
       },
     },
@@ -883,6 +892,10 @@ test('AgentDetailDrawer preserves remote nodeId, nodeName, and project routing e
     ],
   };
 
+  mockNodesList = [
+    { id: 'local', name: 'MacBook', displayName: 'MacBook', status: 'online', isLocal: true, platform: 'darwin' },
+    { id: 'node-win', name: 'Win工作机', displayName: 'Win工作机', status: 'online', isLocal: false, platform: 'win32' },
+  ];
   mockAuthenticatedFetch.mockImplementation(async (url: string) => {
     if (url === '/api/nodes/node-win/proxy/api/agents/win-qa-2') {
       return jsonResponse({ agent: proxiedWindowsProfile });
