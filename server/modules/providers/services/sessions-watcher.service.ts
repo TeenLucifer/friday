@@ -1,30 +1,35 @@
-import os from 'node:os';
 import path from 'node:path';
 import { promises as fsPromises } from 'node:fs';
 
 import chokidar, { type FSWatcher } from 'chokidar';
 
-import { getAgyDataDir } from '@/modules/providers/list/agy/agy-session-synchronizer.provider.js';
 import { sessionSynchronizerService } from '@/modules/providers/services/session-synchronizer.service.js';
 import { broadcastSessionUpsertedBatch } from '@/modules/websocket/index.js';
+import {
+  resolveAgyDataDir,
+  resolveClaudeConfigDir,
+  resolveCodexHomeDir,
+} from '@/shared/cli-paths.js';
 import type { LLMProvider } from '@/shared/types.js';
 
 type WatcherEventType = 'add' | 'change';
 
-const PROVIDER_WATCH_PATHS: Array<{ provider: LLMProvider; rootPath: string }> = [
-  {
-    provider: 'claude',
-    rootPath: path.join(os.homedir(), '.claude', 'projects'),
-  },
-  {
-    provider: 'codex',
-    rootPath: path.join(os.homedir(), '.codex', 'sessions'),
-  },
-  {
-    provider: 'agy',
-    rootPath: getAgyDataDir(),
-  },
-];
+function getProviderWatchPaths(): Array<{ provider: LLMProvider; rootPath: string }> {
+  return [
+    {
+      provider: 'claude',
+      rootPath: path.join(resolveClaudeConfigDir(), 'projects'),
+    },
+    {
+      provider: 'codex',
+      rootPath: path.join(resolveCodexHomeDir(), 'sessions'),
+    },
+    {
+      provider: 'agy',
+      rootPath: resolveAgyDataDir(),
+    },
+  ];
+}
 
 /**
  * What the watcher never descends into or reports. These used to be glob
@@ -241,7 +246,7 @@ export async function initializeSessionsWatcher(): Promise<void> {
     failures: initialSync.failures,
   });
 
-  for (const { provider, rootPath } of PROVIDER_WATCH_PATHS) {
+  for (const { provider, rootPath } of getProviderWatchPaths()) {
     try {
       await fsPromises.mkdir(rootPath, { recursive: true });
 

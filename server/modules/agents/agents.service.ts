@@ -66,25 +66,10 @@ const BASE_FORM_AGENT_POKEMON_POOL: readonly number[] = Array.from(BASE_FORM_POK
   .filter((id) => !RESERVED_POKEMON_IDS.has(id))
   .sort((a, b) => a - b);
 
-const KNOWN_TASK_ROLES: Record<string, string> = {
-  _friday: '总控',
-  'task-management': '工程全栈',
-  'friday-group-chat': '工程全栈',
-  'friday-desktop': '工程全栈',
-  'app-core': '工程全栈',
-  'adas-development': '算法全栈',
-  'yolo-lane-train': '算法全栈',
-  'ego-speed-train': '算法全栈',
-  'task-20261202022435': '算法全栈',
-  'pet-collar-promo': '项目验收',
-  'task-20261202150918': '项目验收',
-  'beta-stress-test': '项目验收',
-};
-
 const ROLE_RESPONSIBILITY_HINTS: Record<string, string> = {
   总控: '统筹跨机任务拆解、项目立项、成员编排、进度跟进与风险汇报。',
   工程全栈: '负责前端/后端/桌面端/全栈工程实现、数据库 Schema 迁移、API 与系统告警排查，交付前完成类型检查、Lint 与单测验证。',
-  算法全栈: '负责 ADAS 感知、模型调研、数据与评测管线、GPU 训练与推理优化、V853/ComfyUI/AIGC 工作流与量化指标对比沉淀。',
+  算法全栈: '负责模型调研、算法设计、数据与评测管线、GPU 训练与推理优化、多模态工作流与量化指标对比沉淀。',
   项目验收: '负责产品与竞品调研、压测与测试方案、核心链路回归验收、缺陷复现定位、述职/结项文档沉淀与质量把关。',
 };
 
@@ -264,32 +249,25 @@ export function inferLegacyAgentRole(options: {
   sessionLabel?: string | null;
 }): string {
   const cleanId = options.taskId.trim().toLowerCase();
-  if (KNOWN_TASK_ROLES[cleanId]) {
-    return KNOWN_TASK_ROLES[cleanId];
+  if (cleanId === PINNED_FRIDAY_TASK_ID) {
+    return '总控';
   }
 
   const combined = `${cleanId} ${options.taskTitle ?? ''} ${options.sessionLabel ?? ''}`.toLowerCase();
-  if (cleanId === PINNED_FRIDAY_TASK_ID || combined.includes('星期五') || combined.includes('总控')) {
+  if (combined.includes('星期五') || combined.includes('总控')) {
     return '总控';
   }
   if (
-    combined.includes('adas')
-    || combined.includes('感知')
-    || combined.includes('规控')
-    || combined.includes('gpu')
+    combined.includes('gpu')
     || combined.includes('训练')
     || combined.includes('train')
-    || combined.includes('yolo')
-    || combined.includes('v853')
-    || combined.includes('comfyui')
-    || combined.includes('comfy')
-    || combined.includes('aigc')
     || combined.includes('算法')
     || combined.includes('模型')
     || combined.includes('推理')
     || combined.includes('infer')
-    || combined.includes('美化')
-    || combined.includes('工作流')
+    || combined.includes('评测')
+    || /\beval\b/.test(combined)
+    || /\bml\b/.test(combined)
   ) {
     return '算法全栈';
   }
@@ -305,7 +283,6 @@ export function inferLegacyAgentRole(options: {
     || combined.includes('产品')
     || combined.includes('项目经理')
     || /\bpm\b/.test(combined)
-    || combined.includes('promo')
   ) {
     return '项目验收';
   }
@@ -318,14 +295,9 @@ export function inferLegacyAgentRole(options: {
     || combined.includes('mcp')
     || combined.includes('桌面')
     || combined.includes('desktop')
-    || combined.includes('electron')
     || combined.includes('全栈')
     || combined.includes('fullstack')
-    || combined.includes('cloudcli')
     || combined.includes('webui')
-    || combined.includes('app-core')
-    || combined.includes('水印')
-    || combined.includes('对比网页')
     || combined.includes('告警')
     || combined.includes('排查')
     || combined.includes('kanban')

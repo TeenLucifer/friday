@@ -1,18 +1,56 @@
-// @ts-nocheck -- temporary while Git workflows are extracted into the injected service.
-import path from 'path';
+import type { SpawnOptions } from 'node:child_process';
+import path from 'node:path';
 
-import express from 'express';
+import express, { type Request, type Response } from 'express';
 
 import { resolveGitStatusPath } from '@/modules/git/git-status-path.service.js';
 import { AppError, getGitErrorDetails } from '@/shared/utils.js';
 
 import { parseGitLogWithStats, parseGitStatusOutput } from './git-parsing.service.js';
 
+export const DEFAULT_GIT_COMMAND_TIMEOUT_MS = 30_000;
+export const DEFAULT_GIT_MAX_BUFFER_BYTES = 10 * 1024 * 1024;
+
 type GitRouterDependencies = {
   fileSystem: typeof import('node:fs/promises');
-  spawnProcess: typeof import('cross-spawn').default;
-  resolveProjectPathById(projectId: string): string | null;
+  spawnProcess: typeof import('cross-spawn');
+  resolveProjectPathById(projectId: string): string | null | Promise<string | null>;
+  commandTimeoutMs?: number;
+  maxBufferBytes?: number;
 };
+
+type SpawnGitError = Error & {
+  code?: number | string | null;
+  stdout?: string;
+  stderr?: string;
+};
+
+type SpawnGitOptions = SpawnOptions & {
+  timeoutMs?: number;
+  maxBufferBytes?: number;
+};
+
+function readQueryString(value: unknown): string | undefined {
+  if (typeof value === 'string') return value;
+  if (Array.isArray(value) && typeof value[0] === 'string') return value[0];
+  return undefined;
+}
+
+function readBodyRecord(req: Request): Record<string, unknown> {
+  return req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+}
+
+function getErrorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function getErrorStderr(error: unknown): string {
+  if (error && typeof error === 'object' && 'stderr' in error) {
+    const stderr = (error as { stderr?: unknown }).stderr;
+    if (typeof stderr === 'string') return stderr;
+  }
+  return '';
+}
 
 export function validateGitFilePath(
   file: string,
@@ -47,64 +85,126 @@ export function createGitRouter(dependencies: GitRouterDependencies): express.Ro
   const fs = dependencies.fileSystem;
   const spawn = dependencies.spawnProcess;
   const projectsDb = { getProjectPathById: dependencies.resolveProjectPathById };
+  const defaultTimeoutMs = dependencies.commandTimeoutMs ?? DEFAULT_GIT_COMMAND_TIMEOUT_MS;
+  const defaultMaxBufferBytes = dependencies.maxBufferBytes ?? DEFAULT_GIT_MAX_BUFFER_BYTES;
   const router = express.Router();
 
-  function spawnAsync(command, args, options = {}) {
+  function spawnAsync(
+    command: string,
+    args: string[],
+    options: SpawnGitOptions = {},
+  ): Promise<{ stdout: string; stderr: string }> {
+    const {
+      timeoutMs = defaultTimeoutMs,
+      maxBufferBytes = defaultMaxBufferBytes,
+      ...spawnOptions
+    } = options;
+
     return new Promise((resolve, reject) => {
       const child = spawn(command, args, {
-        ...options,
+        ...spawnOptions,
         shell: false,
       });
 
-      let stdout = '';
-      let stderr = '';
+      const stdoutChunks: Buffer[] = [];
+      const stderrChunks: Buffer[] = [];
+      let totalBytes = 0;
+      let settled = false;
 
-      child.stdout.on('data', (data) => {
-        stdout += data.toString();
-      });
+      const terminateChild = () => {
+        try {
+          child.kill('SIGTERM');
+        } catch {
+          // Ignore kill errors when process already exited.
+        }
+      };
 
-      child.stderr.on('data', (data) => {
-        stderr += data.toString();
-      });
+      const finish = (handler: () => void) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        handler();
+      };
 
-      child.on('error', (error) => {
-        reject(error);
-      });
+      const timer = setTimeout(() => {
+        finish(() => {
+          terminateChild();
+          const error: SpawnGitError = new Error(
+            `Git command timed out after ${timeoutMs}ms: ${command} ${args.join(' ')}`,
+          );
+          error.code = 'GIT_TIMEOUT';
+          error.stdout = Buffer.concat(stdoutChunks).toString('utf8');
+          error.stderr = Buffer.concat(stderrChunks).toString('utf8');
+          reject(error);
+        });
+      }, timeoutMs);
+      timer.unref?.();
 
-      child.on('close', (code) => {
-        if (code === 0) {
-          resolve({ stdout, stderr });
+      const appendChunk = (target: Buffer[], data: Buffer | string) => {
+        if (settled) return;
+        const buf = Buffer.isBuffer(data) ? data : Buffer.from(data);
+        totalBytes += buf.length;
+        if (totalBytes > maxBufferBytes) {
+          finish(() => {
+            terminateChild();
+            const error: SpawnGitError = new Error(
+              `Git command output exceeded maxBuffer (${maxBufferBytes} bytes): ${command} ${args.join(' ')}`,
+            );
+            error.code = 'GIT_MAX_BUFFER';
+            error.stdout = Buffer.concat(stdoutChunks).toString('utf8');
+            error.stderr = Buffer.concat(stderrChunks).toString('utf8');
+            reject(error);
+          });
           return;
         }
+        target.push(buf);
+      };
 
-        const error = new Error(`Command failed: ${command} ${args.join(' ')}`);
-        error.code = code;
-        error.stdout = stdout;
-        error.stderr = stderr;
-        reject(error);
+      child.stdout?.on('data', (data: Buffer | string) => appendChunk(stdoutChunks, data));
+      child.stderr?.on('data', (data: Buffer | string) => appendChunk(stderrChunks, data));
+
+      child.on('error', (error: Error) => {
+        finish(() => reject(error));
+      });
+
+      child.on('close', (code: number | null) => {
+        finish(() => {
+          const stdout = Buffer.concat(stdoutChunks).toString('utf8');
+          const stderr = Buffer.concat(stderrChunks).toString('utf8');
+          if (code === 0) {
+            resolve({ stdout, stderr });
+            return;
+          }
+
+          const error: SpawnGitError = new Error(`Command failed: ${command} ${args.join(' ')}`);
+          error.code = code;
+          error.stdout = stdout;
+          error.stderr = stderr;
+          reject(error);
+        });
       });
     });
   }
 
-  function validateBranchName(branch) {
+  function validateBranchName(branch: string): string {
     if (!/^[a-zA-Z0-9._\/-]+$/.test(branch)) {
       throw new Error('Invalid branch name');
     }
     return branch;
   }
 
-  function validateFilePath(file, projectPath) {
+  function validateFilePath(file: string, projectPath?: string): string {
     return validateGitFilePath(file, projectPath);
   }
 
-  function validateRemoteName(remote) {
+  function validateRemoteName(remote: string): string {
     if (!/^[a-zA-Z0-9._-]+$/.test(remote)) {
       throw new Error('Invalid remote name');
     }
     return remote;
   }
 
-  function validateProjectPath(projectPath) {
+  function validateProjectPath(projectPath: string): string {
     if (!projectPath || projectPath.includes('\0')) {
       throw new Error('Invalid project path');
     }
@@ -118,7 +218,7 @@ export function createGitRouter(dependencies: GitRouterDependencies): express.Ro
     return resolved;
   }
 
-  async function getActualProjectPath(projectId) {
+  async function getActualProjectPath(projectId: string): Promise<string> {
     const projectPath = await projectsDb.getProjectPathById(projectId);
     if (!projectPath) {
       throw new Error(`Unable to resolve project path for "${projectId}"`);
@@ -126,7 +226,7 @@ export function createGitRouter(dependencies: GitRouterDependencies): express.Ro
     return validateProjectPath(projectPath);
   }
 
-  async function validateGitRepository(projectPath) {
+  async function validateGitRepository(projectPath: string): Promise<void> {
     try {
       await fs.access(projectPath);
     } catch {
@@ -163,7 +263,7 @@ export function createGitRouter(dependencies: GitRouterDependencies): express.Ro
     }
   }
 
-  function isMissingHeadRevisionError(error) {
+  function isMissingHeadRevisionError(error: unknown): boolean {
     const errorDetails = getGitErrorDetails(error).toLowerCase();
     return errorDetails.includes('unknown revision')
       || errorDetails.includes('ambiguous argument')
@@ -171,7 +271,7 @@ export function createGitRouter(dependencies: GitRouterDependencies): express.Ro
       || errorDetails.includes('bad revision');
   }
 
-  async function getCurrentBranchName(projectPath) {
+  async function getCurrentBranchName(projectPath: string): Promise<string> {
     try {
       const { stdout } = await spawnAsync('git', ['symbolic-ref', '--short', 'HEAD'], { cwd: projectPath });
       const branchName = stdout.trim();
@@ -186,7 +286,7 @@ export function createGitRouter(dependencies: GitRouterDependencies): express.Ro
     return stdout.trim();
   }
 
-  async function repositoryHasCommits(projectPath) {
+  async function repositoryHasCommits(projectPath: string): Promise<boolean> {
     try {
       await spawnAsync('git', ['rev-parse', '--verify', 'HEAD'], { cwd: projectPath });
       return true;
@@ -198,12 +298,12 @@ export function createGitRouter(dependencies: GitRouterDependencies): express.Ro
     }
   }
 
-  async function getRepositoryRootPath(projectPath) {
+  async function getRepositoryRootPath(projectPath: string): Promise<string> {
     const { stdout } = await spawnAsync('git', ['rev-parse', '--show-toplevel'], { cwd: projectPath });
     return stdout.trim();
   }
 
-  function normalizeRepositoryRelativeFilePath(filePath) {
+  function normalizeRepositoryRelativeFilePath(filePath: string): string {
     return String(filePath)
       .replace(/\\/g, '/')
       .replace(/^\.\/+/, '')
@@ -211,7 +311,7 @@ export function createGitRouter(dependencies: GitRouterDependencies): express.Ro
       .trim();
   }
 
-  function parseStatusFilePaths(statusOutput) {
+  function parseStatusFilePaths(statusOutput: string): string[] {
     return statusOutput
       .split('\n')
       .map((line) => line.trimEnd())
@@ -224,7 +324,7 @@ export function createGitRouter(dependencies: GitRouterDependencies): express.Ro
       .filter(Boolean);
   }
 
-  function buildFilePathCandidates(projectPath, repositoryRootPath, filePath) {
+  function buildFilePathCandidates(projectPath: string, repositoryRootPath: string, filePath: string): string[] {
     const normalizedFilePath = normalizeRepositoryRelativeFilePath(filePath);
     const projectRelativePath = normalizeRepositoryRelativeFilePath(path.relative(repositoryRootPath, projectPath));
     const candidates = [normalizedFilePath];
@@ -240,7 +340,10 @@ export function createGitRouter(dependencies: GitRouterDependencies): express.Ro
     return Array.from(new Set(candidates.filter(Boolean)));
   }
 
-  async function resolveRepositoryFilePath(projectPath, filePath) {
+  async function resolveRepositoryFilePath(
+    projectPath: string,
+    filePath: string,
+  ): Promise<{ repositoryRootPath: string; repositoryRelativeFilePath: string }> {
     validateFilePath(filePath);
 
     const repositoryRootPath = await getRepositoryRootPath(projectPath);
@@ -279,17 +382,18 @@ export function createGitRouter(dependencies: GitRouterDependencies): express.Ro
   }
 
   // Get Git status for a project; parsing is isolated in git-parsing.service.ts.
-  router.get('/status', async (req, res) => {
-    const { project } = req.query;
+  router.get('/status', async (req: Request, res: Response) => {
+    const project = readQueryString(req.query.project);
 
     if (!project) {
-      return res.status(400).json({ error: 'Project id is required' });
+      res.status(400).json({ error: 'Project id is required' });
+      return;
     }
 
     try {
       const projectPath = await resolveGitStatusPath(
         await getActualProjectPath(project),
-        typeof req.query.path === 'string' ? req.query.path : undefined,
+        readQueryString(req.query.path),
         (candidate) => fs.realpath(candidate),
       );
 
@@ -317,26 +421,29 @@ export function createGitRouter(dependencies: GitRouterDependencies): express.Ro
       if (!isNotGitRepository) {
         console.error('Git status error:', error);
       }
+      const message = getErrorMessage(error);
       res.json({
         error: isNotGitRepository ? 'Not a git repository' : 'Git operation failed',
-        details: isNotGitRepository ? error.message : `Failed to get git status: ${error.message}`,
+        details: isNotGitRepository ? message : `Failed to get git status: ${message}`,
         notGitRepository: isNotGitRepository,
       });
     }
   });
 
   // Get file content with diff information for CodeEditor
-  router.get('/file-with-diff', async (req, res) => {
-    const { project, file } = req.query;
+  router.get('/file-with-diff', async (req: Request, res: Response) => {
+    const project = readQueryString(req.query.project);
+    const file = readQueryString(req.query.file);
 
     if (!project || !file) {
-      return res.status(400).json({ error: 'Project id and file path are required' });
+      res.status(400).json({ error: 'Project id and file path are required' });
+      return;
     }
 
     try {
       const projectPath = await resolveGitStatusPath(
         await getActualProjectPath(project),
-        typeof req.query.path === 'string' ? req.query.path : undefined,
+        readQueryString(req.query.path),
         (candidate) => fs.realpath(candidate),
       );
 
@@ -371,7 +478,8 @@ export function createGitRouter(dependencies: GitRouterDependencies): express.Ro
         const stats = await fs.stat(filePath);
 
         if (stats.isDirectory()) {
-          return res.status(400).json({ error: 'Cannot show diff for directories' });
+          res.status(400).json({ error: 'Cannot show diff for directories' });
+          return;
         }
 
         currentContent = await fs.readFile(filePath, 'utf-8');
@@ -398,22 +506,23 @@ export function createGitRouter(dependencies: GitRouterDependencies): express.Ro
       });
     } catch (error) {
       console.error('Git file-with-diff error:', error);
-      res.json({ error: error.message });
+      res.json({ error: getErrorMessage(error) });
     }
   });
 
   // Get list of branches
-  router.get('/branches', async (req, res) => {
-    const { project } = req.query;
+  router.get('/branches', async (req: Request, res: Response) => {
+    const project = readQueryString(req.query.project);
 
     if (!project) {
-      return res.status(400).json({ error: 'Project id is required' });
+      res.status(400).json({ error: 'Project id is required' });
+      return;
     }
 
     try {
       const projectPath = await resolveGitStatusPath(
         await getActualProjectPath(project),
-        typeof req.query.path === 'string' ? req.query.path : undefined,
+        readQueryString(req.query.path),
         (candidate) => fs.realpath(candidate),
       );
 
@@ -446,22 +555,26 @@ export function createGitRouter(dependencies: GitRouterDependencies): express.Ro
       res.json({ branches, localBranches, remoteBranches, remoteRefs });
     } catch (error) {
       console.error('Git branches error:', error);
-      res.json({ error: error.message });
+      res.json({ error: getErrorMessage(error) });
     }
   });
 
   // Checkout branch
-  router.post('/checkout', async (req, res) => {
-    const { project, branch, path: requestedPath } = req.body;
+  router.post('/checkout', async (req: Request, res: Response) => {
+    const body = readBodyRecord(req);
+    const project = typeof body.project === 'string' ? body.project : '';
+    const branch = typeof body.branch === 'string' ? body.branch : '';
+    const requestedPath = typeof body.path === 'string' ? body.path : undefined;
 
     if (!project || !branch) {
-      return res.status(400).json({ error: 'Project id and branch are required' });
+      res.status(400).json({ error: 'Project id and branch are required' });
+      return;
     }
 
     try {
       const projectPath = await resolveGitStatusPath(
         await getActualProjectPath(project),
-        typeof requestedPath === 'string' ? requestedPath : undefined,
+        requestedPath,
         (candidate) => fs.realpath(candidate),
       );
 
@@ -471,9 +584,8 @@ export function createGitRouter(dependencies: GitRouterDependencies): express.Ro
       res.json({ success: true, output: stdout });
     } catch (error) {
       console.error('Git checkout error:', error);
-      const details = typeof error.stderr === 'string' && error.stderr.trim()
-        ? error.stderr.trim()
-        : error.message;
+      const stderr = getErrorStderr(error).trim();
+      const details = stderr || getErrorMessage(error);
       res.status(error instanceof AppError ? error.statusCode : 500).json({ error: details });
     }
   });
@@ -482,17 +594,19 @@ export function createGitRouter(dependencies: GitRouterDependencies): express.Ro
   const GIT_LOG_PRETTY_FORMAT = '%H%x1f%P%x1f%D%x1f%an%x1f%ae%x1f%ad%x1f%s';
 
   // Get recent commits (across all branches, in graph order)
-  router.get('/commits', async (req, res) => {
-    const { project, limit = 10 } = req.query;
+  router.get('/commits', async (req: Request, res: Response) => {
+    const project = readQueryString(req.query.project);
+    const limit = readQueryString(req.query.limit) ?? '10';
 
     if (!project) {
-      return res.status(400).json({ error: 'Project id is required' });
+      res.status(400).json({ error: 'Project id is required' });
+      return;
     }
 
     try {
       const projectPath = await getActualProjectPath(project);
       await validateGitRepository(projectPath);
-      const parsedLimit = Number.parseInt(String(limit), 10);
+      const parsedLimit = Number.parseInt(limit, 10);
       const safeLimit = Number.isFinite(parsedLimit) && parsedLimit > 0
         ? Math.min(parsedLimit, 100)
         : 10;
@@ -516,16 +630,18 @@ export function createGitRouter(dependencies: GitRouterDependencies): express.Ro
       res.json({ commits: parseGitLogWithStats(stdout) });
     } catch (error) {
       console.error('Git commits error:', error);
-      res.json({ error: error.message });
+      res.json({ error: getErrorMessage(error) });
     }
   });
 
   // Fetch from remote (using smart remote detection)
-  router.post('/fetch', async (req, res) => {
-    const { project } = req.body;
+  router.post('/fetch', async (req: Request, res: Response) => {
+    const body = readBodyRecord(req);
+    const project = typeof body.project === 'string' ? body.project : '';
 
     if (!project) {
-      return res.status(400).json({ error: 'Project id is required' });
+      res.status(400).json({ error: 'Project id is required' });
+      return;
     }
 
     try {
@@ -548,23 +664,26 @@ export function createGitRouter(dependencies: GitRouterDependencies): express.Ro
       res.json({ success: true, output: stdout || 'Fetch completed successfully', remoteName });
     } catch (error) {
       console.error('Git fetch error:', error);
+      const message = getErrorMessage(error);
       res.status(500).json({
         error: 'Fetch failed',
-        details: error.message.includes('Could not resolve hostname')
+        details: message.includes('Could not resolve hostname')
           ? 'Unable to connect to remote repository. Check your internet connection.'
-          : error.message.includes('fatal: \'origin\' does not appear to be a git repository')
+          : message.includes('fatal: \'origin\' does not appear to be a git repository')
           ? 'No remote repository configured. Add a remote with: git remote add origin <url>'
-          : error.message,
+          : message,
       });
     }
   });
 
   // Pull from remote (fetch + merge using smart remote detection)
-  router.post('/pull', async (req, res) => {
-    const { project } = req.body;
+  router.post('/pull', async (req: Request, res: Response) => {
+    const body = readBodyRecord(req);
+    const project = typeof body.project === 'string' ? body.project : '';
 
     if (!project) {
-      return res.status(400).json({ error: 'Project id is required' });
+      res.status(400).json({ error: 'Project id is required' });
+      return;
     }
 
     try {
@@ -596,23 +715,24 @@ export function createGitRouter(dependencies: GitRouterDependencies): express.Ro
       });
     } catch (error) {
       console.error('Git pull error:', error);
+      const message = getErrorMessage(error);
 
       let errorMessage = 'Pull failed';
-      let details = error.message;
+      let details = message;
 
-      if (error.message.includes('CONFLICT')) {
+      if (message.includes('CONFLICT')) {
         errorMessage = 'Merge conflicts detected';
         details = 'Pull created merge conflicts. Please resolve conflicts manually in the editor, then commit the changes.';
-      } else if (error.message.includes('Please commit your changes or stash them')) {
+      } else if (message.includes('Please commit your changes or stash them')) {
         errorMessage = 'Uncommitted changes detected';
         details = 'Please commit or stash your local changes before pulling.';
-      } else if (error.message.includes('Could not resolve hostname')) {
+      } else if (message.includes('Could not resolve hostname')) {
         errorMessage = 'Network error';
         details = 'Unable to connect to remote repository. Check your internet connection.';
-      } else if (error.message.includes('fatal: \'origin\' does not appear to be a git repository')) {
+      } else if (message.includes('fatal: \'origin\' does not appear to be a git repository')) {
         errorMessage = 'Remote not configured';
         details = 'No remote repository configured. Add a remote with: git remote add origin <url>';
-      } else if (error.message.includes('diverged')) {
+      } else if (message.includes('diverged')) {
         errorMessage = 'Branches have diverged';
         details = 'Your local branch and remote branch have diverged. Consider fetching first to review changes.';
       }
@@ -625,11 +745,13 @@ export function createGitRouter(dependencies: GitRouterDependencies): express.Ro
   });
 
   // Push commits to remote repository
-  router.post('/push', async (req, res) => {
-    const { project } = req.body;
+  router.post('/push', async (req: Request, res: Response) => {
+    const body = readBodyRecord(req);
+    const project = typeof body.project === 'string' ? body.project : '';
 
     if (!project) {
-      return res.status(400).json({ error: 'Project id is required' });
+      res.status(400).json({ error: 'Project id is required' });
+      return;
     }
 
     try {
@@ -661,26 +783,27 @@ export function createGitRouter(dependencies: GitRouterDependencies): express.Ro
       });
     } catch (error) {
       console.error('Git push error:', error);
+      const message = getErrorMessage(error);
 
       let errorMessage = 'Push failed';
-      let details = error.message;
+      let details = message;
 
-      if (error.message.includes('rejected')) {
+      if (message.includes('rejected')) {
         errorMessage = 'Push rejected';
         details = 'The remote has newer commits. Pull first to merge changes before pushing.';
-      } else if (error.message.includes('non-fast-forward')) {
+      } else if (message.includes('non-fast-forward')) {
         errorMessage = 'Non-fast-forward push';
         details = 'Your branch is behind the remote. Pull the latest changes first.';
-      } else if (error.message.includes('Could not resolve hostname')) {
+      } else if (message.includes('Could not resolve hostname')) {
         errorMessage = 'Network error';
         details = 'Unable to connect to remote repository. Check your internet connection.';
-      } else if (error.message.includes('fatal: \'origin\' does not appear to be a git repository')) {
+      } else if (message.includes('fatal: \'origin\' does not appear to be a git repository')) {
         errorMessage = 'Remote not configured';
         details = 'No remote repository configured. Add a remote with: git remote add origin <url>';
-      } else if (error.message.includes('Permission denied')) {
+      } else if (message.includes('Permission denied')) {
         errorMessage = 'Authentication failed';
         details = 'Permission denied. Check your credentials or SSH keys.';
-      } else if (error.message.includes('no upstream branch')) {
+      } else if (message.includes('no upstream branch')) {
         errorMessage = 'No upstream branch';
         details = 'No upstream branch configured. Use: git push --set-upstream origin <branch>';
       }

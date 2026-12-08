@@ -64,7 +64,7 @@ class MockFeishuTransport implements FeishuTransport {
     botName: 'FRIDAY 飞书助手',
     botOpenId: 'ou_bot_friday',
     ownerOpenId: 'ou_owner_boss',
-    ownerName: '王锦涛',
+    ownerName: 'Alice',
     larkCliReady: true,
   };
 
@@ -220,7 +220,7 @@ async function createTestHarness(options?: {
       botReady: true,
       appId: 'cli_mock_app',
       ownerOpenId: 'ou_owner_boss',
-      ownerName: '王锦涛',
+      ownerName: 'Alice',
     }),
     getUserDisplayName: options?.getUserDisplayName ?? (() => null),
   });
@@ -466,7 +466,7 @@ describe('FRIDAY <-> Feishu IM bridge (backend full pipeline)', () => {
         enabled: true,
         mode: 'lark-cli',
         ownerOpenId: 'ou_owner_boss',
-        ownerName: '王锦涛',
+        ownerName: 'Alice',
       });
       const transport = h.getMockTransport();
 
@@ -785,7 +785,7 @@ describe('FRIDAY <-> Feishu IM bridge (backend full pipeline)', () => {
         botReady: true,
         appId: 'cli_lazy_app',
         ownerOpenId: 'ou_lazy_owner',
-        ownerName: '王锦涛',
+        ownerName: 'Alice',
       }),
     });
 
@@ -805,7 +805,7 @@ describe('FRIDAY <-> Feishu IM bridge (backend full pipeline)', () => {
       assert.equal(statusBeforeEnable.runtime.larkCliAvailable, true);
       assert.equal(statusBeforeEnable.runtime.larkCliBotReady, true);
       assert.equal(statusBeforeEnable.runtime.larkCliOwnerOpenId, 'ou_lazy_owner');
-      assert.equal(statusBeforeEnable.runtime.larkCliOwnerName, '王锦涛');
+      assert.equal(statusBeforeEnable.runtime.larkCliOwnerName, 'Alice');
 
       const enabledRes = await service.updateConfig({ enabled: true, mode: 'lark-cli' });
       assert.equal(enabledRes.runtime.state, 'connected');
@@ -813,7 +813,7 @@ describe('FRIDAY <-> Feishu IM bridge (backend full pipeline)', () => {
       assert.equal(enabledRes.runtime.larkCliAvailable, true);
       assert.equal(enabledRes.runtime.larkCliBotReady, true);
       assert.equal(enabledRes.runtime.larkCliOwnerOpenId, 'ou_owner_boss');
-      assert.equal(enabledRes.runtime.larkCliOwnerName, '王锦涛');
+      assert.equal(enabledRes.runtime.larkCliOwnerName, 'Alice');
     } finally {
       await service.stop();
       emptyDb.close();
@@ -954,7 +954,7 @@ describe('FRIDAY <-> Feishu IM bridge (backend full pipeline)', () => {
         enabled: true,
         mode: 'lark-cli',
         ownerOpenId: 'ou_owner_boss',
-        ownerName: '王锦涛',
+        ownerName: 'Alice',
         defaultSyncMode: 'all',
       });
       const transport = h.getMockTransport();
@@ -1087,7 +1087,7 @@ describe('FRIDAY <-> Feishu IM bridge (backend full pipeline)', () => {
         botReady: true,
         appId: 'cli_pref_app',
         ownerOpenId: 'ou_owner_boss',
-        ownerName: '王锦涛',
+        ownerName: 'Alice',
       }),
     });
 
@@ -1106,7 +1106,7 @@ describe('FRIDAY <-> Feishu IM bridge (backend full pipeline)', () => {
         enabled: true,
         mode: 'lark-cli',
         ownerOpenId: 'ou_owner_boss',
-        ownerName: '王锦涛',
+        ownerName: 'Alice',
         defaultSyncMode: 'all',
       });
       await service.createBinding({
@@ -1116,8 +1116,8 @@ describe('FRIDAY <-> Feishu IM bridge (backend full pipeline)', () => {
         syncMode: 'all',
       });
 
-      // Case 1: `userDisplayName = "黄皮耗子"` in userPreferencesDb overrides `settings.ownerName` ("王锦涛").
-      userPreferencesDb.savePreferences(1, { userDisplayName: '黄皮耗子' });
+      // Case 1: `userDisplayName = "小明"` in userPreferencesDb overrides `settings.ownerName` ("Alice").
+      userPreferencesDb.savePreferences(1, { userDisplayName: '小明' });
 
       await activeTransport.emitInbound({
         messageId: 'om_pref_in_group_1',
@@ -1146,11 +1146,11 @@ describe('FRIDAY <-> Feishu IM bridge (backend full pipeline)', () => {
       await flushMicrotasks();
 
       const groupMsgs1 = groupRepo.listMessages({ channelId: uuidChannelId }).messages;
-      assert.equal(groupMsgs1[0].senderName, '黄皮耗子');
+      assert.equal(groupMsgs1[0].senderName, '小明');
       const mainMsgs1 = groupRepo.listMessages({ channelId: MAIN_GROUP_CHANNEL_ID }).messages;
-      assert.equal(mainMsgs1[0].senderName, '黄皮耗子');
+      assert.equal(mainMsgs1[0].senderName, '小明');
 
-      // Outbound desktop user message uses `黄皮耗子 [电脑端]` even if raw message.senderName was '我'.
+      // Outbound desktop user message uses `小明 [电脑端]` even if raw message.senderName was '我'.
       await groupService.sendMessage({
         channelId: uuidChannelId,
         senderType: 'user',
@@ -1159,9 +1159,9 @@ describe('FRIDAY <-> Feishu IM bridge (backend full pipeline)', () => {
       });
       await flushMicrotasks();
       assert.equal(activeTransport.sentCards.length, 1);
-      assert.equal(activeTransport.sentCards[0].card.header?.title.content, '黄皮耗子 [电脑端]');
+      assert.equal(activeTransport.sentCards[0].card.header?.title.content, '小明 [电脑端]');
 
-      // In `important` mode, mentioning `@黄皮耗子` forwards to Feishu.
+      // In `important` mode, mentioning `@小明` forwards to Feishu.
       const quietUuidChannelId = 'project:660e8400-e29b-41d4-a716-446655440100';
       groupRepo.upsertChannel({
         id: quietUuidChannelId,
@@ -1182,13 +1182,13 @@ describe('FRIDAY <-> Feishu IM bridge (backend full pipeline)', () => {
         channelId: quietUuidChannelId,
         senderType: 'member',
         senderName: '工程 1 号',
-        content: '@黄皮耗子 这个方案麻烦确认下',
+        content: '@小明 这个方案麻烦确认下',
       });
       await flushMicrotasks();
       assert.equal(activeTransport.sentCards.length, cardsBeforeMention + 1);
       assert.equal(activeTransport.sentCards[cardsBeforeMention].chatId, 'oc_quiet_pika');
 
-      // Case 2: Removing `userDisplayName` falls back to `settings.ownerName` ("王锦涛").
+      // Case 2: Removing `userDisplayName` falls back to `settings.ownerName` ("Alice").
       userPreferencesDb.savePreferences(1, { userDisplayName: undefined });
       await activeTransport.emitInbound({
         messageId: 'om_pref_in_group_2',
@@ -1204,7 +1204,7 @@ describe('FRIDAY <-> Feishu IM bridge (backend full pipeline)', () => {
       });
       await flushMicrotasks();
       const groupMsgs2 = groupRepo.listMessages({ channelId: uuidChannelId }).messages;
-      assert.equal(groupMsgs2[groupMsgs2.length - 1].senderName, '王锦涛');
+      assert.equal(groupMsgs2[groupMsgs2.length - 1].senderName, 'Alice');
 
       const cardsBeforeFallback1 = activeTransport.sentCards.length;
       await groupService.sendMessage({
@@ -1214,7 +1214,7 @@ describe('FRIDAY <-> Feishu IM bridge (backend full pipeline)', () => {
         content: '回退 ownerName 出站',
       });
       await flushMicrotasks();
-      assert.equal(activeTransport.sentCards[cardsBeforeFallback1].card.header?.title.content, '王锦涛 [电脑端]');
+      assert.equal(activeTransport.sentCards[cardsBeforeFallback1].card.header?.title.content, 'Alice [电脑端]');
 
       // Case 3: Clearing `settings.ownerName` falls back to `'我'`.
       imRepo.updateSettings({ ownerName: '' }, 'feishu');
@@ -1256,7 +1256,7 @@ describe('FRIDAY <-> Feishu IM bridge (backend full pipeline)', () => {
   });
 
   it('guards messageMentionsDisplayName against code blocks / CJK substrings and scopes agent lookup strictly by nodeId for remote Feishu cards and DMs', async () => {
-    const h = await createTestHarness({ getUserDisplayName: () => '黄皮耗子' });
+    const h = await createTestHarness({ getUserDisplayName: () => '小明' });
     try {
       // Create a local Mac agent whose id (`shared-dev`) collides with a remote Win agent's id.
       const macAgent = await h.agentsService.createAgent({
@@ -1318,13 +1318,13 @@ describe('FRIDAY <-> Feishu IM bridge (backend full pipeline)', () => {
         syncMode: 'important',
       });
 
-      // 1a. Backticked `@黄皮耗子`, fenced code block, and CJK substring `@黄皮耗子大王` / `@黄皮耗子 1 号` MUST NOT forward in `important` mode.
+      // 1a. Backticked `@小明`, fenced code block, and CJK substring `@小明大王` / `@小明 1 号` MUST NOT forward in `important` mode.
       const cardsStart = transport.sentCards.length;
       for (const content of [
-        '文档示例：`@黄皮耗子` 不会触发提醒',
-        '```md\n@黄皮耗子 代码块里不触发\n```',
-        '@黄皮耗子大王 只是重名前缀',
-        '@黄皮耗子 1 号 编号后缀也不该误中',
+        '文档示例：`@小明` 不会触发提醒',
+        '```md\n@小明 代码块里不触发\n```',
+        '@小明大王 只是重名前缀',
+        '@小明 1 号 编号后缀也不该误中',
       ]) {
         await h.groupService.sendMessage({
           channelId: proj.channel.id,
@@ -1340,7 +1340,7 @@ describe('FRIDAY <-> Feishu IM bridge (backend full pipeline)', () => {
       await flushMicrotasks();
       assert.equal(transport.sentCards.length, cardsStart, 'Code-blocked or substring mentions must not forward');
 
-      // 1b. Real `@黄皮耗子 请确认` from remote Win agent forwards with Win's role (`算法`, NOT local Mac's `工程` / `Mac 工程`!).
+      // 1b. Real `@小明 请确认` from remote Win agent forwards with Win's role (`算法`, NOT local Mac's `工程` / `Mac 工程`!).
       await h.groupService.sendMessage({
         channelId: proj.channel.id,
         senderType: 'member',
@@ -1349,7 +1349,7 @@ describe('FRIDAY <-> Feishu IM bridge (backend full pipeline)', () => {
         taskId: 'feishu-cross-node',
         sessionId: 'sess-win-shared',
         senderName: 'Win 算法',
-        content: '@黄皮耗子 请确认模型评测结论',
+        content: '@小明 请确认模型评测结论',
       });
       await flushMicrotasks();
       assert.equal(transport.sentCards.length, cardsStart + 1);
@@ -1447,7 +1447,7 @@ describe('FRIDAY <-> Feishu IM bridge (backend full pipeline)', () => {
         botReady: true,
         appId: 'cli_mock_app',
         ownerOpenId: 'ou_owner_boss',
-        ownerName: '王锦涛',
+        ownerName: 'Alice',
       }),
     });
 
@@ -1456,7 +1456,7 @@ describe('FRIDAY <-> Feishu IM bridge (backend full pipeline)', () => {
         enabled: true,
         mode: 'lark-cli',
         ownerOpenId: 'ou_owner_boss',
-        ownerName: '王锦涛',
+        ownerName: 'Alice',
       });
 
       // 2. First start fails -> rolls back cleanly (transport stopped, started=false)

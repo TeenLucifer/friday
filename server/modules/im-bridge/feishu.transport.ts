@@ -12,6 +12,7 @@ import {
   type FeishuInboundMention,
   type FeishuInteractiveCard,
 } from '@/modules/im-bridge/feishu.cards.js';
+import { buildAugmentedCliEnv } from '@/shared/cli-paths.js';
 
 export type FeishuChatSummary = {
   chatId: string;
@@ -102,6 +103,23 @@ const CLI_COMMAND_TIMEOUT_MS = 25_000;
 const RECONNECT_BASE_DELAY_MS = 1_500;
 const RECONNECT_MAX_DELAY_MS = 30_000;
 
+export type FeishuDomainOption = 'feishu' | 'lark' | (string & {});
+
+function resolveLarkCliBinary(binary?: string): string {
+  const explicit = binary?.trim();
+  if (explicit) return explicit;
+  const fromEnv = process.env.LARK_CLI_PATH?.trim();
+  return fromEnv || 'lark-cli';
+}
+
+function resolveSdkDomain(domain?: FeishuDomainOption): lark.Domain | string {
+  const raw = (domain ?? process.env.FEISHU_DOMAIN ?? 'feishu').trim();
+  const lower = raw.toLowerCase();
+  if (!raw || lower === 'feishu') return lark.Domain.Feishu;
+  if (lower === 'lark') return lark.Domain.Lark;
+  return raw;
+}
+
 function runLarkCliCommand(
   args: string[],
   options?: {
@@ -112,52 +130,70 @@ function runLarkCliCommand(
   },
 ): Promise<ExecCliResult> {
   return new Promise((resolve, reject) => {
-    const binary = options?.binary ?? 'lark-cli';
-    const child = spawn(binary, args, {
-      cwd: options?.cwd,
-      stdio: ['pipe', 'pipe', 'pipe'],
-      windowsHide: true,
-    });
-
-    const stdoutChunks: Buffer[] = [];
-    const stderrChunks: Buffer[] = [];
-    let settled = false;
+    const initialBinary = resolveLarkCliBinary(options?.binary);
+    const env = buildAugmentedCliEnv();
     const timeoutMs = options?.timeoutMs ?? CLI_COMMAND_TIMEOUT_MS;
-    const timer = setTimeout(() => {
-      if (settled) return;
-      settled = true;
-      try {
-        child.kill('SIGTERM');
-      } catch {
-        // Ignore kill error on timeout.
-      }
-      reject(new Error(`lark-cli ${args.slice(0, 2).join(' ')} timed out after ${timeoutMs}ms`));
-    }, timeoutMs);
-    timer.unref?.();
 
-    child.stdout?.on('data', (chunk: Buffer) => stdoutChunks.push(chunk));
-    child.stderr?.on('data', (chunk: Buffer) => stderrChunks.push(chunk));
-    child.on('error', (error: Error) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      reject(error);
-    });
-    child.on('close', (code) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      resolve({
-        code,
-        stdout: Buffer.concat(stdoutChunks).toString('utf8'),
-        stderr: Buffer.concat(stderrChunks).toString('utf8'),
+    const run = (binary: string, useShell: boolean) => {
+      const child = spawn(binary, args, {
+        cwd: options?.cwd,
+        env,
+        stdio: ['pipe', 'pipe', 'pipe'],
+        windowsHide: true,
+        shell: useShell,
       });
-    });
 
-    if (options?.stdin !== undefined) {
-      child.stdin?.write(options.stdin, 'utf8');
-    }
-    child.stdin?.end();
+      const stdoutChunks: Buffer[] = [];
+      const stderrChunks: Buffer[] = [];
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        try {
+          child.kill('SIGTERM');
+        } catch {
+          // Ignore kill error on timeout.
+        }
+        reject(new Error(`lark-cli ${args.slice(0, 2).join(' ')} timed out after ${timeoutMs}ms`));
+      }, timeoutMs);
+      timer.unref?.();
+
+      child.stdout?.on('data', (chunk: Buffer) => stdoutChunks.push(chunk));
+      child.stderr?.on('data', (chunk: Buffer) => stderrChunks.push(chunk));
+      child.on('error', (error: NodeJS.ErrnoException) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (
+          process.platform === 'win32'
+          && !useShell
+          && error?.code === 'ENOENT'
+          && !binary.toLowerCase().endsWith('.cmd')
+          && !binary.toLowerCase().endsWith('.exe')
+        ) {
+          run(`${binary}.cmd`, true);
+          return;
+        }
+        reject(error);
+      });
+      child.on('close', (code) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve({
+          code,
+          stdout: Buffer.concat(stdoutChunks).toString('utf8'),
+          stderr: Buffer.concat(stderrChunks).toString('utf8'),
+        });
+      });
+
+      if (options?.stdin !== undefined) {
+        child.stdin?.write(options.stdin, 'utf8');
+      }
+      child.stdin?.end();
+    };
+
+    run(initialBinary, false);
   });
 }
 
@@ -204,9 +240,15 @@ function extractCliErrorMessage(parsed: Record<string, unknown> | null, stderr: 
  * Probes local `lark-cli auth status` without reading secrets, returning bot readiness and detected owner OpenID/name.
  * Used by `im-bridge.service.ts` for status display and zero-config setup.
  */
-export async function probeLarkCliAuthStatus(binary = 'lark-cli'): Promise<LarkCliAuthProbe> {
+export async function probeLarkCliAuthStatus(
+  binary?: string,
+  execCli: typeof runLarkCliCommand = runLarkCliCommand,
+): Promise<LarkCliAuthProbe> {
   try {
-    const result = await runLarkCliCommand(['auth', 'status'], { binary, timeoutMs: 8_000 });
+    const result = await execCli(['auth', 'status'], {
+      binary: resolveLarkCliBinary(binary),
+      timeoutMs: 8_000,
+    });
     const parsed = parseJsonObjectLenient(result.stdout);
     if (!parsed) {
       return {
@@ -375,8 +417,8 @@ export class FeishuLarkCliTransport implements FeishuTransport {
   private onEventHandler: ((event: FeishuInboundEvent) => void | Promise<void>) | null = null;
   private onStatusHandler: ((update: FeishuTransportStatusUpdate) => void) | null = null;
 
-  constructor(options?: { binary?: string; execCli?: typeof runLarkCliCommand }) {
-    this.binary = options?.binary ?? 'lark-cli';
+  constructor(options?: { binary?: string; larkCliPath?: string; execCli?: typeof runLarkCliCommand }) {
+    this.binary = resolveLarkCliBinary(options?.larkCliPath ?? options?.binary);
     this.execCli = options?.execCli ?? runLarkCliCommand;
   }
 
@@ -389,7 +431,7 @@ export class FeishuLarkCliTransport implements FeishuTransport {
     this.stopped = false;
     this.reconnectAttempt = 0;
 
-    const probe = await probeLarkCliAuthStatus(this.binary);
+    const probe = await probeLarkCliAuthStatus(this.binary, this.execCli);
     if (!probe.botReady) {
       const msg = probe.error || 'lark-cli bot identity is not ready';
       this.onStatusHandler?.({ status: 'error', error: msg });
@@ -405,98 +447,127 @@ export class FeishuLarkCliTransport implements FeishuTransport {
 
     return new Promise((resolve) => {
       let resolved = false;
+      let isConnected = false;
       const finishInitial = () => {
         if (resolved) return;
         resolved = true;
         resolve();
       };
+      const markConnected = () => {
+        if (this.stopped || isConnected) return;
+        isConnected = true;
+        this.reconnectAttempt = 0;
+        this.onStatusHandler?.({ status: 'connected', error: null });
+        finishInitial();
+      };
 
-      const child = spawn(this.binary, ['event', 'consume', 'im.message.receive_v1', '--as', 'bot'], {
-        stdio: ['pipe', 'pipe', 'pipe'],
-        windowsHide: true,
-      });
-      this.child = child;
-      // Keep child.stdin intentionally open (no EOF) so `lark-cli event consume` stays alive.
+      const env = buildAugmentedCliEnv();
+      const useWinCmdFallback =
+        process.platform === 'win32'
+        && !this.binary.toLowerCase().endsWith('.cmd')
+        && !this.binary.toLowerCase().endsWith('.exe');
+      const spawnConsumerChild = (binary: string, useShell: boolean): ChildProcess => spawn(
+        binary,
+        ['event', 'consume', 'im.message.receive_v1', '--as', 'bot'],
+        {
+          env,
+          stdio: ['pipe', 'pipe', 'pipe'],
+          windowsHide: true,
+          shell: useShell,
+        },
+      );
 
-      const MAX_STDOUT_CARRY_CHARS = 2 * 1024 * 1024;
-      let stdoutCarry = '';
-      let droppingOversizedLine = false;
-      child.stdout?.on('data', (chunk: Buffer) => {
-        const text = chunk.toString('utf8');
-        if (droppingOversizedLine) {
-          const newlineIdx = text.indexOf('\n');
-          if (newlineIdx < 0) return;
-          droppingOversizedLine = false;
-          stdoutCarry = text.slice(newlineIdx + 1);
-        } else {
-          stdoutCarry += text;
-        }
+      let retriedWithWinCmd = false;
+      const attachChild = (child: ChildProcess) => {
+        this.child = child;
+        // Keep child.stdin intentionally open (no EOF) so `lark-cli event consume` stays alive.
 
-        let newlineIdx = stdoutCarry.indexOf('\n');
-        while (newlineIdx >= 0) {
-          const line = stdoutCarry.slice(0, newlineIdx).trim();
-          stdoutCarry = stdoutCarry.slice(newlineIdx + 1);
-          if (line) {
-            const event = normalizeLarkCliInboundEvent(line);
-            if (event && this.onEventHandler) {
-              void Promise.resolve(this.onEventHandler(event)).catch((err) => {
-                console.error('[ImBridge] Error handling inbound lark-cli event:', err);
-              });
-            }
+        const MAX_STDOUT_CARRY_CHARS = 2 * 1024 * 1024;
+        let stdoutCarry = '';
+        let droppingOversizedLine = false;
+        child.stdout?.on('data', (chunk: Buffer) => {
+          const text = chunk.toString('utf8');
+          if (droppingOversizedLine) {
+            const newlineIdx = text.indexOf('\n');
+            if (newlineIdx < 0) return;
+            droppingOversizedLine = false;
+            stdoutCarry = text.slice(newlineIdx + 1);
+          } else {
+            stdoutCarry += text;
           }
-          newlineIdx = stdoutCarry.indexOf('\n');
-        }
 
-        if (stdoutCarry.length > MAX_STDOUT_CARRY_CHARS) {
-          console.warn(
-            `[ImBridge] lark-cli stdout line exceeded ${MAX_STDOUT_CARRY_CHARS} chars without newline; dropping oversized buffer.`,
-          );
-          stdoutCarry = '';
-          droppingOversizedLine = true;
-        }
-      });
+          let newlineIdx = stdoutCarry.indexOf('\n');
+          while (newlineIdx >= 0) {
+            const line = stdoutCarry.slice(0, newlineIdx).trim();
+            stdoutCarry = stdoutCarry.slice(newlineIdx + 1);
+            if (line) {
+              const event = normalizeLarkCliInboundEvent(line);
+              if (event) {
+                markConnected();
+                if (this.onEventHandler) {
+                  void Promise.resolve(this.onEventHandler(event)).catch((err) => {
+                    console.error('[ImBridge] Error handling inbound lark-cli event:', err);
+                  });
+                }
+              }
+            }
+            newlineIdx = stdoutCarry.indexOf('\n');
+          }
 
-      let stderrTail = '';
-      child.stderr?.on('data', (chunk: Buffer) => {
-        const text = chunk.toString('utf8');
-        stderrTail = `${stderrTail}${text}`.slice(-2000);
-        if (/\[event\]\s*ready/i.test(text) || /\bconnected\b/i.test(text)) {
-          this.reconnectAttempt = 0;
-          this.onStatusHandler?.({ status: 'connected', error: null });
+          if (stdoutCarry.length > MAX_STDOUT_CARRY_CHARS) {
+            console.warn(
+              `[ImBridge] lark-cli stdout line exceeded ${MAX_STDOUT_CARRY_CHARS} chars without newline; dropping oversized buffer.`,
+            );
+            stdoutCarry = '';
+            droppingOversizedLine = true;
+          }
+        });
+
+        let stderrTail = '';
+        child.stderr?.on('data', (chunk: Buffer) => {
+          const text = chunk.toString('utf8');
+          stderrTail = `${stderrTail}${text}`.slice(-2000);
+          if (/\[event\]\s*ready/i.test(text) || /\bconnected\b/i.test(text)) {
+            markConnected();
+          }
+        });
+
+        // Do not block `start()` indefinitely if the CLI takes longer to finish handshake,
+        // but never fabricate a `connected` status before receiving a real ready signal or event.
+        const initialWaitTimer = setTimeout(() => {
           finishInitial();
-        }
-      });
+        }, 4_000);
+        initialWaitTimer.unref?.();
 
-      const readyFallbackTimer = setTimeout(() => {
-        if (!this.stopped && this.child === child && child.exitCode === null) {
-          this.reconnectAttempt = 0;
-          this.onStatusHandler?.({ status: 'connected', error: null });
-        }
-        finishInitial();
-      }, 4_000);
-      readyFallbackTimer.unref?.();
+        let handledTermination = false;
 
-      let handledTermination = false;
+        child.on('error', (error: NodeJS.ErrnoException) => {
+          clearTimeout(initialWaitTimer);
+          if (useWinCmdFallback && !retriedWithWinCmd && error?.code === 'ENOENT') {
+            retriedWithWinCmd = true;
+            attachChild(spawnConsumerChild(`${this.binary}.cmd`, true));
+            return;
+          }
+          if (this.child === child) this.child = null;
+          this.onStatusHandler?.({ status: 'error', error: error.message });
+          finishInitial();
+          if (handledTermination) return;
+          handledTermination = true;
+          this.scheduleReconnect(error.message);
+        });
 
-      child.on('error', (error: Error) => {
-        clearTimeout(readyFallbackTimer);
-        if (this.child === child) this.child = null;
-        this.onStatusHandler?.({ status: 'error', error: error.message });
-        finishInitial();
-        if (handledTermination) return;
-        handledTermination = true;
-        this.scheduleReconnect(error.message);
-      });
+        child.on('exit', (code, signal) => {
+          clearTimeout(initialWaitTimer);
+          if (this.child === child) this.child = null;
+          finishInitial();
+          if (this.stopped || handledTermination) return;
+          handledTermination = true;
+          const reason = stderrTail.trim() || `lark-cli event stream exited (code=${code ?? 'null'}, signal=${signal ?? 'null'})`;
+          this.scheduleReconnect(reason);
+        });
+      };
 
-      child.on('exit', (code, signal) => {
-        clearTimeout(readyFallbackTimer);
-        if (this.child === child) this.child = null;
-        finishInitial();
-        if (this.stopped || handledTermination) return;
-        handledTermination = true;
-        const reason = stderrTail.trim() || `lark-cli event stream exited (code=${code ?? 'null'}, signal=${signal ?? 'null'})`;
-        this.scheduleReconnect(reason);
-      });
+      attachChild(spawnConsumerChild(this.binary, false));
     });
   }
 
@@ -563,7 +634,7 @@ export class FeishuLarkCliTransport implements FeishuTransport {
   }
 
   async getBotInfo(): Promise<FeishuBotInfo> {
-    const probe = await probeLarkCliAuthStatus(this.binary);
+    const probe = await probeLarkCliAuthStatus(this.binary, this.execCli);
     if (!probe.botReady) {
       return {
         reachable: false,
@@ -578,7 +649,7 @@ export class FeishuLarkCliTransport implements FeishuTransport {
     }
 
     try {
-      const result = await runLarkCliCommand(['api', 'GET', '/open-apis/bot/v3/info', '--as', 'bot'], {
+      const result = await this.execCli(['api', 'GET', '/open-apis/bot/v3/info', '--as', 'bot'], {
         binary: this.binary,
         timeoutMs: 10_000,
       });
@@ -613,7 +684,7 @@ export class FeishuLarkCliTransport implements FeishuTransport {
   }
 
   async listChats(): Promise<FeishuChatSummary[]> {
-    const result = await runLarkCliCommand(
+    const result = await this.execCli(
       ['im', '+chat-list', '--as', 'bot', '--page-all', '--page-size', '50', '--format', 'json'],
       { binary: this.binary },
     );
@@ -704,7 +775,7 @@ export class FeishuLarkCliTransport implements FeishuTransport {
           chat_mode: 'group',
           chat_type: 'private',
         };
-        const result = await runLarkCliCommand(
+        const result = await this.execCli(
           [
             'im',
             'chats',
@@ -752,7 +823,7 @@ export class FeishuLarkCliTransport implements FeishuTransport {
       args.push('--users', cleanUsers.join(','));
     }
 
-    const result = await runLarkCliCommand(args, { binary: this.binary });
+    const result = await this.execCli(args, { binary: this.binary });
     const parsed = parseJsonObjectLenient(result.stdout);
     const data = (parsed?.data as Record<string, unknown> | undefined) ?? parsed ?? {};
     const chatId = typeof data.chat_id === 'string' ? data.chat_id.trim() : '';
@@ -764,7 +835,7 @@ export class FeishuLarkCliTransport implements FeishuTransport {
   }
 
   async sendCard(chatId: string, card: FeishuInteractiveCard): Promise<{ messageId: string }> {
-    const result = await runLarkCliCommand(
+    const result = await this.execCli(
       [
         'im',
         '+messages-send',
@@ -877,15 +948,18 @@ export class FeishuSdkTransport implements FeishuTransport {
   readonly mode: FeishuBridgeMode = 'sdk';
   private readonly appId: string;
   private readonly appSecret: string;
+  private readonly domain: lark.Domain | string;
   private readonly client: lark.Client;
   private wsClient: lark.WSClient | null = null;
 
-  constructor(options: { appId: string; appSecret: string }) {
+  constructor(options: { appId: string; appSecret: string; domain?: FeishuDomainOption }) {
     this.appId = options.appId.trim();
     this.appSecret = options.appSecret.trim();
+    this.domain = resolveSdkDomain(options.domain);
     this.client = new lark.Client({
       appId: this.appId,
       appSecret: this.appSecret,
+      domain: this.domain,
       loggerLevel: lark.LoggerLevel.warn,
     });
   }
@@ -914,6 +988,7 @@ export class FeishuSdkTransport implements FeishuTransport {
     this.wsClient = new lark.WSClient({
       appId: this.appId,
       appSecret: this.appSecret,
+      domain: this.domain,
       loggerLevel: lark.LoggerLevel.warn,
     });
 
@@ -1133,13 +1208,19 @@ export function createFeishuTransport(options: {
   mode: FeishuBridgeMode;
   appId?: string;
   appSecret?: string;
+  domain?: FeishuDomainOption;
+  larkCliPath?: string;
   larkCliBinary?: string;
 }): FeishuTransport {
   if (options.mode === 'sdk') {
     return new FeishuSdkTransport({
       appId: options.appId ?? '',
       appSecret: options.appSecret ?? '',
+      domain: options.domain,
     });
   }
-  return new FeishuLarkCliTransport({ binary: options.larkCliBinary });
+  return new FeishuLarkCliTransport({
+    larkCliPath: options.larkCliPath,
+    binary: options.larkCliBinary,
+  });
 }

@@ -74,19 +74,15 @@ describe('FRIDAY 2.0 agents module (legacy backfill, workspace files, CRUD & rem
     assert.equal(inferLegacyAgentRole({ taskId: 'task-management' }), '工程全栈');
     assert.equal(inferLegacyAgentRole({ taskId: 'friday-group-chat' }), '工程全栈');
     assert.equal(inferLegacyAgentRole({ taskId: 'friday-desktop' }), '工程全栈');
-    assert.equal(inferLegacyAgentRole({ taskId: 'app-core' }), '工程全栈');
-    assert.equal(inferLegacyAgentRole({ taskId: 'custom-webui', taskTitle: '水印对比网页与告警排查' }), '工程全栈');
+    assert.equal(inferLegacyAgentRole({ taskId: 'web-dashboard', taskTitle: '前端看板与告警排查' }), '工程全栈');
     assert.equal(inferLegacyAgentRole({ taskId: 'unknown-new-task', taskTitle: '未分类需求' }), '工程全栈');
 
-    assert.equal(inferLegacyAgentRole({ taskId: 'adas-development' }), '算法全栈');
-    assert.equal(inferLegacyAgentRole({ taskId: 'yolo-lane-train' }), '算法全栈');
-    assert.equal(inferLegacyAgentRole({ taskId: 'ego-speed-train' }), '算法全栈');
-    assert.equal(inferLegacyAgentRole({ taskId: 'task-20261202022435' }), '算法全栈');
-    assert.equal(inferLegacyAgentRole({ taskId: 'chip-infer', taskTitle: 'V853 模型推理与 ComfyUI 美化' }), '算法全栈');
+    assert.equal(inferLegacyAgentRole({ taskId: 'model-train-pipeline' }), '算法全栈');
+    assert.equal(inferLegacyAgentRole({ taskId: 'gpu-infer-bench', taskTitle: 'GPU 模型推理与评测管线' }), '算法全栈');
+    assert.equal(inferLegacyAgentRole({ taskId: 'algo-research', taskTitle: '算法调研与量化优化' }), '算法全栈');
 
-    assert.equal(inferLegacyAgentRole({ taskId: 'pet-collar-promo' }), '项目验收');
-    assert.equal(inferLegacyAgentRole({ taskId: 'task-20261202150918' }), '项目验收');
-    assert.equal(inferLegacyAgentRole({ taskId: 'beta-stress-test' }), '项目验收');
+    assert.equal(inferLegacyAgentRole({ taskId: 'release-qa-check', taskTitle: '发布回归测试' }), '项目验收');
+    assert.equal(inferLegacyAgentRole({ taskId: 'load-stress-plan' }), '项目验收');
     assert.equal(inferLegacyAgentRole({ taskId: 'q4-review', taskTitle: '产品述职与项目验收 PM' }), '项目验收');
 
     assert.equal(resolveDeterministicPokemonId({ taskId: '_friday', sessionId: 'any-sid' }), 493);

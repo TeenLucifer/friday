@@ -112,31 +112,7 @@ export type ProviderModelsDefinition = {
 };
 
 /**
- * One persisted custom-model row in the provider model library.
- *
- * Provider modules use this shape at the database boundary. Predefined models
- * never use this type because they remain source-controlled in provider
- * adapters. `modelId` is sent to the provider runtime, while `model` is the
- * user-supplied display name shown in pickers.
- */
-export type CustomProviderModelRecord = {
-  recordId: number;
-  provider: LLMProvider;
-  modelId: string;
-  model: string;
-  sortOrder: number;
-  /** NULL for rows that never declared effort levels, including pre-existing rows. */
-  effort: CustomProviderModelEffort | null;
-};
-
-/**
  * Reasoning-effort levels a user declared for one custom model.
- *
- * `values` holds unique, non-empty level ids drawn from the levels the
- * provider's predefined models declare, and is never empty (an empty
- * declaration is stored as NULL). `default`, when present, is one of `values`
- * and documents the level the provider applies when the composer sends
- * `Default`, mirroring `ProviderModelOption['effort'].default`.
  */
 export type CustomProviderModelEffort = {
   values: string[];
@@ -145,19 +121,10 @@ export type CustomProviderModelEffort = {
 
 /**
  * User-editable values accepted when creating or changing a custom model.
- *
- * `id` must be the exact provider-facing model identifier and cannot contain
- * whitespace. `model` is a concise display name. The provider is supplied by
- * the route path so a row can never be moved across providers accidentally.
  */
 export type CustomProviderModelInput = {
   id: string;
   model: string;
-  /**
-   * Optional reasoning-effort declaration. `undefined` leaves stored metadata
-   * untouched on update (and stores none on create) so clients that predate
-   * effort metadata keep working; `null` clears it.
-   */
   effort?: CustomProviderModelEffort | null;
 };
 
@@ -166,12 +133,6 @@ export type CustomProviderModelInput = {
 /**
  * Provider-neutral result for the model that is actively driving a session or
  * provider runtime at the time of lookup.
- *
- * `model` must always be populated. Provider adapters should use the
- * provider-specific lookup method requested by the caller, and only fall back
- * to the provider catalog `DEFAULT` value when the active model cannot be read.
- * `isFallback` marks that case, so a session really running on the catalog
- * default can be told apart from a lookup that found nothing.
  */
 export type ProviderCurrentActiveModel = {
   model: string;
@@ -179,41 +140,7 @@ export type ProviderCurrentActiveModel = {
 };
 
 /**
- * Where a resolved session model came from.
- *
- * `session` means the app has recorded a model for this session (the user
- * picked one, or the session has been sent on at least once) and that value is
- * authoritative. `provider` means the session predates any app-recorded model
- * and the value was read back from the provider's own session state — the case
- * for sessions started directly in a provider CLI. `default` means neither was
- * available and the catalog default is standing in.
- *
- * Routes surface this so the frontend can tell a real selection apart from a
- * placeholder without re-deriving the precedence chain.
- */
-export type ProviderSessionModelSource = 'session' | 'provider' | 'default';
-
-/**
- * The model one session runs with, its persisted reasoning effort when one has
- * been recorded, and where the model answer came from.
- *
- * Returned by `providerModelsService.resolveSessionModel` and used by the
- * `/models`, `/cost` and `/status` commands, the active-model route, and the
- * composer's model picker so every surface agrees on one answer.
- */
-export type ProviderSessionModel = {
-  provider: LLMProvider;
-  sessionId: string | null;
-  model: string;
-  /** NULL means this session has not recorded an effort choice yet. */
-  effort: string | null;
-  source: ProviderSessionModelSource;
-};
-
-/**
  * Message/event variants emitted by provider adapters and normalized transports.
- *
- * Keep this union in sync with event kinds produced by provider session adapters.
  */
 export type MessageKind =
   | 'text'
@@ -233,32 +160,6 @@ export type MessageKind =
   | 'task_notification'
   | 'task_status';
 
-/**
- * Event kinds added by the chat gateway layer on top of provider message kinds.
- *
- * These are app-level realtime events (subscription acks, sidebar deltas,
- * project loading progress, protocol failures, scheduled-message changes) that
- * are not produced by any provider adapter. Together with `MessageKind` they
- * form the complete set of `kind` values a websocket client can receive, so
- * the frontend only ever needs one kind-based switch.
- */
-export type GatewayEventKind =
-  | 'chat_subscribed'
-  | 'session_upserted'
-  | 'loading_progress'
-  | 'protocol_error'
-  | 'side_question'
-  | 'scheduled_messages_changed';
-
-/**
- * Complete set of `kind` values emitted to websocket clients.
- *
- * Every server-to-client websocket frame carries a `kind` from this union.
- * Provider runtimes emit `MessageKind` values; gateway services emit
- * `GatewayEventKind` values.
- */
-export type ServerEventKind = MessageKind | GatewayEventKind;
-
 // ---------------------------
 //----------------- SIDE QUESTION TYPES ------------
 /**
@@ -266,13 +167,6 @@ export type ServerEventKind = MessageKind | GatewayEventKind;
  */
 export type SideQuestionStatus = 'running' | 'done' | 'error';
 
-/**
- * A question asked while a session runs, with its answer accumulated as it streams.
- *
- * Side questions run independently on the provider's runtime and are never
- * part of the main conversation history. The client can inspect their state
- * in real time and dismiss them if needed.
- */
 export type SideQuestion = {
   id: string;
   sessionId: string;        // app session id
@@ -285,16 +179,6 @@ export type SideQuestion = {
   finishedAt: string | null;
 };
 
-/**
- * Real-time event for side question state changes, broadcast to all chat clients.
- *
- * `started` and `done` include the whole row; `delta` carries incremental text;
- * `error` marks failure and may carry the existing row on a duplicate id or null
- * on other refusals. `dismissed` is sent when a side question is dismissed,
- * running or not, so every tab drops the id instead of leaving it pending
- * until a full reload. Every event is broadcast to every connected chat client
- * so side-by-side tabs stay in sync.
- */
 export type SideQuestionEvent = {
   kind: 'side_question';
   sessionId: string;            // app session id
@@ -306,81 +190,9 @@ export type SideQuestionEvent = {
   timestamp: string;            // ISO, when the server sent it
 };
 
-/**
- * Request payload for asking a side question on the provider runtime.
- *
- * `appSessionId` is the user-facing session being asked about; `providerSessionId`
- * is the provider's own native session id needed for context (or null). `projectPath`
- * is the working directory for read-only tools. `model` is what the client asked for.
- */
-export type SideQuestionRequest = {
-  appSessionId: string;
-  providerSessionId: string | null;
-  projectPath: string | null;
-  question: string;
-  model: string | null;     // what the client asked for
-  signal: AbortSignal;
-};
-
-/**
- * Output callback for receiving streamed text of a side question answer.
- *
- * Implementations call `delta(text)` each time a piece of the answer arrives.
- */
-export type SideQuestionSink = { delta(text: string): void };
-
-/**
- * Result of asking a side question on the provider runtime.
- *
- * `status: 'done'` carries the complete final answer; `status: 'error'` carries
- * what text was delivered before failure plus the error message.
- */
 export type SideQuestionOutcome =
   | { status: 'done'; answer: string }
   | { status: 'error'; error: string; answer: string };
-
-/**
- * Side-question capability of a provider runtime.
- *
- * The service layer calls this method on the runtime to ask a question on the
- * side while a session is active, using whatever path the provider's own
- * runtime implements. It never rejects: all failures are returned as error
- * outcomes.
- */
-export type SideQuestionRuntime = {
-  askSideQuestion(provider: LLMProvider, request: SideQuestionRequest, sink: SideQuestionSink): Promise<SideQuestionOutcome>;
-};
-
-/**
- * The one place a side question's mutable state lives.
- *
- * It holds `SideQuestion` objects directly, so the service, the history
- * route and the websocket handler all read and write the same object and no
- * row-to-wire mapping is needed. Side questions are deliberately in memory
- * only: a CloudCLI restart is a clean slate, and `createdAt`/`finishedAt` are
- * ISO strings, not database timestamps. Used by
- * `server/modules/providers/services/side-questions.store.ts` (the only
- * implementation) and `side-questions.service.ts` (the only consumer).
- */
-export type InMemorySideQuestionsStore = {
-  /** Inserts a fresh question as `running` and returns it. */
-  create(input: {
-    id: string;
-    sessionId: string;
-    question: string;
-    model: string | null;
-  }): SideQuestion;
-  /** The whole question, whatever its status, or null once deleted. */
-  getById(id: string): SideQuestion | null;
-  /** Appends streamed text to the answer; a no-op once deleted. */
-  appendAnswer(id: string, text: string): void;
-  /** Settles a running question; a no-op once deleted. */
-  finish(id: string, outcome: SideQuestionOutcome): void;
-  /** The session's questions, oldest first. */
-  listForSession(sessionId: string): SideQuestion[];
-  /** Deletes one question of one session. Reports whether anything went. */
-  delete(sessionId: string, id: string): boolean;
-};
 
 /** The owning project as it appears inside a `session_upserted` delta. */
 export type SessionUpsertedProject = {
@@ -795,185 +607,10 @@ export type SubagentInfo = {
   activityCount?: number;
 };
 
-/**
- * Output gateway shared by WebSocket and SSE provider runs.
- *
- * Runtime adapters only depend on this structural surface, which keeps them
- * independent from the transport that ultimately delivers normalized events.
- */
-export type ProviderRuntimeWriter = {
-  send(data: unknown): void;
-  setSessionId?(sessionId: string): void;
-  userId?: string | number | null;
-  isWebSocketWriter?: boolean;
-};
-
-export type ProviderPermissionDecision = {
-  allow: boolean;
-  updatedInput?: unknown;
-  message?: string;
-  rememberEntry?: unknown;
-};
-
-export type ProviderRuntimePermissionGateway = {
-  resolve(requestId: string, decision: ProviderPermissionDecision): void;
-  listPending(sessionId: string): unknown[];
-};
-
-/**
- * Provider-scoped application capabilities supplied to a runtime for one run.
- *
- * Keeping these lookups outside concrete SDK/CLI adapters prevents the
- * adapters from importing services that resolve back through providerRegistry.
- */
-export type ProviderRuntimeContext = {
-  resolveProviderSessionId(sessionId: string | null | undefined): string | null;
-  resolveResumeModel(
-    sessionId: string | undefined,
-    requestedModel?: string | null,
-  ): Promise<string | undefined>;
-  getProviderModels(): Promise<ProviderModelsDefinition>;
-  normalizeMessage(raw: unknown, sessionId: string | null): NormalizedMessage[];
-  isProviderInstalled(): Promise<boolean>;
-  /**
-   * Builds the SDK query for a run. Production leaves this unset and the
-   * runtime uses the SDK's own; tests supply a scripted stream so the hold
-   * and background-work paths can be driven without a CLI process.
-   */
-  // `interrupt()`'s return type is `unknown` rather than the SDK's own
-  // `SDKControlInterruptResponse | undefined` (@anthropic-ai/claude-agent-sdk
-  // 0.3.311): no caller here reads the resolved value, and widening it keeps
-  // this structural type assignable from both the real `query()` (whose
-  // return type is the SDK's own `Query`) and a test's scripted stand-in.
-  createQuery?: (input: { prompt: AsyncIterable<unknown>; options: AnyRecord }) => AsyncIterable<unknown> & {
-    interrupt(): Promise<unknown>;
-    stopTask?(taskId: string): Promise<void>;
-  };
-};
-
-export type ProviderRunFunction = (
-  command: string,
-  options: AnyRecord,
-  writer: ProviderRuntimeWriter,
-) => Promise<unknown>;
-
-/**
- * Shared options used to fetch historical provider messages.
- *
- * Consumers should pass provider-specific lookup hints (`projectPath`) only
- * when the selected provider requires them.
- *
- * `providerSessionId` is the provider-native session id from the sessions
- * index (transcript file name / provider database key). Provider adapters
- * must use it — never the app-facing session id they were called with — when
- * matching transcript rows on disk, because app-created sessions use an
- * app-allocated id that the provider has never seen.
- *
- * `transcriptPath` reads that transcript file instead of the one the session
- * row points at. It is how an earlier part of a conversation — one its context
- * was cleared off — is read back, and must be paired with that part's own
- * `providerSessionId`. Only readers that parse a per-session file honour it.
- */
-export type FetchHistoryOptions = {
-  projectPath?: string;
-  limit?: number | null;
-  offset?: number;
-  providerSessionId?: string;
-  transcriptPath?: string;
-};
-
-/**
- * Standardized response payload returned from provider history readers.
- *
- * Use this as the contract for APIs that return paginated conversation history.
- */
-export type FetchHistoryResult = {
-  messages: NormalizedMessage[];
-  total: number;
-  hasMore: boolean;
-  offset: number;
-  limit: number | null;
-  tokenUsage?: unknown;
-};
-
 // ---------------------------
 //----------------- PROVIDER SKILL TYPES ------------
-/**
- * Scope where a provider skill definition was discovered.
- *
- * Provider skill adapters should use this to describe the origin of each
- * skill markdown file without leaking provider-specific folder names into route
- * contracts. `repo` is used for Codex repository lookup locations, while
- * `project` is used for providers that treat workspace-local skills as project
- * scoped.
- */
 export type ProviderSkillScope = 'user' | 'project' | 'plugin' | 'repo' | 'admin' | 'system';
 
-/**
- * Shared input accepted by provider skill listing operations.
- *
- * Routes pass `workspacePath` when a caller wants project/repository skills for
- * a specific folder. Providers should fall back to the backend process cwd when
- * this option is omitted.
- */
-export type ProviderSkillListOptions = {
-  workspacePath?: string;
-};
-
-/**
- * One supporting file bundled with an uploaded provider skill.
- *
- * `relativePath` is resolved below the installed skill directory and must never
- * be absolute or contain traversal segments. Text files may use `utf8`; binary
- * scripts and assets should use `base64` so JSON transport does not corrupt
- * their bytes.
- */
-export type ProviderSkillCreateFile = {
-  relativePath: string;
-  content: string;
-  encoding: 'utf8' | 'base64';
-};
-
-/**
- * One skill markdown payload submitted for provider-managed installation.
- *
- * `content` is the raw markdown body that will be written to `SKILL.md`.
- * `directoryName` lets callers control the target folder name explicitly when
- * they want stable filesystem paths that differ from the markdown front matter
- * `name` field. `fileName` is optional upload metadata used only as a final
- * fallback when no directory name or front matter name is present. `files`
- * carries scripts, references, and other files from a complete skill folder.
- */
-export type ProviderSkillCreateEntry = {
-  content: string;
-  directoryName?: string;
-  fileName?: string;
-  files?: ProviderSkillCreateFile[];
-};
-
-/**
- * Shared input accepted by provider skill creation operations.
- *
- * The service layer batches multiple skill definitions in one request. Each
- * entry can contain only markdown or a complete skill folder.
- */
-export type ProviderSkillCreateInput = {
-  entries: ProviderSkillCreateEntry[];
-};
-
-export type ProviderSkillRemoveInput = {
-  directoryName: string;
-};
-
-/**
- * Normalized skill record returned by provider skill adapters.
- *
- * The `command` value is the exact invocation text the selected provider expects
- * for this skill. Claude plugin skills use a namespaced command such as
- * `/plugin-name:skill-name`, while Codex skills use the `$skill-name` form.
- * `sourcePath` points to the skill markdown file that produced the record so
- * callers can distinguish duplicate skill names across scopes.
- */
 export type ProviderSkill = {
   provider: LLMProvider;
   name: string;
@@ -981,25 +618,6 @@ export type ProviderSkill = {
   command: string;
   scope: ProviderSkillScope;
   sourcePath: string;
-  pluginName?: string;
-  pluginId?: string;
-};
-
-/**
- * Internal source descriptor consumed by shared provider skill discovery logic.
- *
- * Concrete provider adapters build these records from their native lookup rules.
- * The shared skills provider then scans `rootDir` for child skill markdown files
- * and uses `commandForSkill` or `commandPrefix` to produce the provider-specific
- * invocation command. Set `recursive` only when a provider stores skills under
- * arbitrary nested folders below the source root.
- */
-export type ProviderSkillSource = {
-  scope: ProviderSkillScope;
-  rootDir: string;
-  recursive?: boolean;
-  commandPrefix?: '/' | '$';
-  commandForSkill?: (skillName: string) => string;
   pluginName?: string;
   pluginId?: string;
 };
@@ -1035,37 +653,12 @@ export type McpTransport = 'stdio' | 'http' | 'sse';
 
 /**
  * Normalized MCP server model exposed to frontend and route handlers.
- *
- * Provider adapters should map provider-native config to this structure before
- * returning results.
  */
 export type ProviderMcpServer = {
   provider: LLMProvider;
   name: string;
   scope: McpScope;
   transport: McpTransport;
-  command?: string;
-  args?: string[];
-  env?: Record<string, string>;
-  cwd?: string;
-  url?: string;
-  headers?: Record<string, string>;
-  envVars?: string[];
-  bearerTokenEnvVar?: string;
-  envHttpHeaders?: Record<string, string>;
-};
-
-/**
- * Payload for create/update MCP server operations.
- *
- * Routes and services should accept this type, validate it, and then persist it
- * through provider-specific MCP repositories.
- */
-export type UpsertProviderMcpServerInput = {
-  name: string;
-  scope?: McpScope;
-  transport: McpTransport;
-  workspacePath?: string;
   command?: string;
   args?: string[];
   env?: Record<string, string>;
@@ -1141,35 +734,6 @@ export type CliVersionProbe = {
   installed: boolean;
   exitCode: number | null;
   version: string | null;
-};
-
-// ---------------------------
-//----------------- SHARED DATABASE CREDENTIAL TYPES ------------
-/**
- * Safe credential view returned by credential listing APIs.
- *
- * This intentionally excludes the raw credential secret while still exposing
- * metadata needed for UI rendering and management operations.
- */
-export type CredentialPublicRow = {
-  id: number;
-  credential_name: string;
-  credential_type: string;
-  description: string | null;
-  created_at: string;
-  is_active: number;
-};
-
-/**
- * Result returned after creating a credential record.
- *
- * Use this return shape when callers need the created id and display metadata,
- * but must never receive the stored secret value.
- */
-export type CreateCredentialResult = {
-  id: number | bigint;
-  credentialName: string;
-  credentialType: string;
 };
 
 // ---------------------------
@@ -1252,274 +816,6 @@ export type FileTreeWatchDependencies = {
 };
 
 // ---------------------------
-//----------------- GIT COMMAND EXECUTION AND WORKTREE MANAGEMENT ------------
-/**
- * Captured output of one completed `git` invocation.
- *
- * Returned by `GitCommandRunner` and `GitProcessRunner` implementations so the
- * git and worktree services can read both streams without caring about
- * process plumbing.
- */
-export type GitCommandResult = {
-  stdout: string;
-  stderr: string;
-};
-
-/**
- * Executes `git <args>` inside `cwd` and resolves with the captured output.
- *
- * All worktree services receive their git access through this contract so
- * tests can inject a fake runner instead of spawning real processes. The
- * promise must reject (with `stderr` attached when available) on a non-zero
- * exit code.
- */
-export type GitCommandRunner = (args: string[], cwd: string) => Promise<GitCommandResult>;
-
-/**
- * Executes `command args...` inside `options.cwd` and resolves with the captured output.
- *
- * This is the `spawnAsync` shape the Git routes module injects into its typed
- * services (branch deletion, branch compare) so their tests can substitute a
- * fake runner. Like `GitCommandRunner`, the promise must reject on a non-zero
- * exit code, with `stderr` attached to the error when available.
- */
-export type GitProcessRunner = (
-  command: string,
-  args: string[],
-  options: { cwd: string },
-) => Promise<GitCommandResult>;
-
-/**
- * One entry parsed from `git worktree list --porcelain`.
- *
- * This is the raw repository-level view (path/HEAD/branch/flags) before any
- * enrichment with project links or ahead/behind counts. `branch` is null for
- * detached-HEAD worktrees.
- */
-export type WorktreePorcelainEntry = {
-  path: string;
-  headSha: string | null;
-  branch: string | null;
-  isDetached: boolean;
-  isLocked: boolean;
-  isPrunable: boolean;
-};
-
-/**
- * Fully enriched worktree row served to the UI.
- *
- * Extends the porcelain entry with everything the Worktrees panel renders:
- * dirty-file count, ahead/behind relative to the base branch (the branch
- * checked out in the main worktree), last-commit metadata, and the CloudCLI
- * project row linked to the worktree directory (if one was registered).
- */
-export type WorktreeDescriptor = {
-  path: string;
-  branch: string | null;
-  headSha: string | null;
-  isMain: boolean;
-  isCurrent: boolean;
-  isLocked: boolean;
-  isDetached: boolean;
-  changedFileCount: number;
-  ahead: number;
-  behind: number;
-  lastCommitSubject: string | null;
-  lastCommitDate: string | null;
-  linkedProjectId: string | null;
-  linkedProjectArchived: boolean;
-};
-
-/**
- * Response payload of `GET /api/worktrees`.
- *
- * `baseBranch` is the branch checked out in the main worktree — the merge
- * target offered by the UI. `worktrees` always lists the main worktree first.
- */
-export type WorktreeListResult = {
-  repositoryRoot: string;
-  baseBranch: string | null;
-  worktrees: WorktreeDescriptor[];
-};
-
-// ---------------------------
-//----------------- WORKTREE SERVICE INPUTS AND RESULTS ------------
-/**
- * Input accepted by the worktree-listing workflow.
- *
- * `projectPath` may point at the main checkout or any linked worktree. The
- * service uses Git to resolve the complete repository-level worktree list.
- */
-export type ListWorktreesInput = {
-  projectPath: string;
-};
-
-/**
- * Input accepted when creating a linked Git worktree.
- *
- * `branch` is checked out when it already exists, otherwise it is created from
- * `baseBranch`. When `baseBranch` is omitted, the main worktree branch is used.
- */
-export type CreateWorktreeInput = {
-  projectPath: string;
-  branch: string;
-  baseBranch?: string | null;
-};
-
-/**
- * Result of successfully creating a linked Git worktree.
- *
- * `createdBranch` distinguishes a new branch from an existing branch checkout,
- * allowing API clients to accurately describe what Git changed.
- */
-export type CreateWorktreeResult = {
-  worktreePath: string;
-  branch: string;
-  createdBranch: boolean;
-};
-
-/**
- * Result of atomically creating and registering a worktree for project use.
- *
- * The Worktrees application service compensates the Git creation if project
- * registration fails, so routes only receive this shape after both steps pass.
- */
-export type CreateAndOpenWorktreeResult = CreateWorktreeResult & {
-  project: WorktreeProjectView;
-};
-
-/**
- * Input accepted when registering an existing worktree as a CloudCLI project.
- *
- * The service verifies that `worktreePath` belongs to the repository containing
- * `projectPath` before it creates or restores any project record.
- */
-export type OpenWorktreeInput = {
-  projectPath: string;
-  worktreePath: string;
-};
-
-/**
- * Project view returned after a worktree is opened in CloudCLI.
- *
- * This deliberately mirrors the project-selection payload used by the Projects
- * module so the frontend can switch to the worktree without another lookup.
- */
-export type WorktreeProjectView = {
-  projectId: string;
-  path: string;
-  fullPath: string;
-  displayName: string;
-  isStarred: boolean;
-  sessions: [];
-  sessionMeta: { hasMore: false; total: 0 };
-};
-
-/**
- * Input accepted when removing a linked Git worktree.
- *
- * `force` permits removal with local changes. `deleteBranch` requests
- * best-effort branch cleanup after the worktree directory is removed.
- */
-export type RemoveWorktreeInput = {
-  projectPath: string;
-  worktreePath: string;
-  force?: boolean;
-  deleteBranch?: boolean;
-};
-
-/**
- * Result of removing a linked Git worktree.
- *
- * `archivalError` reports best-effort project archival failure after Git has
- * already removed the worktree, allowing callers to represent partial success.
- */
-export type RemoveWorktreeResult = {
-  removedPath: string;
-  branch: string | null;
-  branchDeleted: boolean;
-  archivedProjectId: string | null;
-  archivalError: string | null;
-};
-
-/**
- * Input accepted when merging a linked worktree into the main worktree branch.
- *
- * The service verifies both worktrees are clean, supports squash and regular
- * merges, and may remove the source worktree after a successful merge.
- */
-export type MergeWorktreeInput = {
-  projectPath: string;
-  worktreePath: string;
-  squash?: boolean;
-  message?: string | null;
-  removeAfterMerge?: boolean;
-};
-
-/**
- * Result of a completed worktree merge.
- *
- * `removedWorktree` is populated only when post-merge removal succeeds.
- * `cleanupError` reports failed optional removal without misrepresenting the
- * already-completed merge as a failure.
- */
-export type MergeWorktreeResult = {
-  mergedBranch: string;
-  targetBranch: string;
-  squash: boolean;
-  removedWorktree: RemoveWorktreeResult | null;
-  cleanupError: string | null;
-};
-
-// ---------------------------
-//----------------- WORKTREE MODULE DEPENDENCY CONTRACTS ------------
-/**
- * Filesystem capability required by the Worktrees module.
- *
- * Production wiring checks the real filesystem; unit tests provide a small
- * deterministic fake so worktree creation never touches developer directories.
- */
-export type WorktreeFileSystem = {
-  pathExists(candidatePath: string): Promise<boolean>;
-};
-
-/**
- * Project-management boundary consumed by Worktrees workflows.
- *
- * The Worktrees module uses this contract instead of importing Database or
- * Projects internals. Production adapters delegate through those modules'
- * `index.ts` barrels, while unit tests supply in-memory functions.
- */
-export type WorktreeProjectGateway = {
-  getProjectPathById(projectId: string): string | null;
-  getProjectByPath(projectPath: string): ProjectRepositoryRow | null;
-  createProject(input: {
-    projectPath: string;
-    customName: string;
-  }): Promise<{
-    outcome: 'created' | 'reactivated_archived';
-    project: { projectId: string };
-  }>;
-  restoreProject(projectId: string): void | Promise<void>;
-  archiveProject(projectId: string): void | Promise<void>;
-};
-
-/**
- * Complete application-service surface used by the Worktrees HTTP router.
- *
- * Routes parse transport values and call these functions; they do not import
- * repositories, filesystem adapters, Git runners, or individual service files.
- */
-export type WorktreeServices = {
-  resolveProjectPath(projectId: string): string;
-  list(input: ListWorktreesInput): Promise<WorktreeListResult>;
-  create(input: CreateWorktreeInput): Promise<CreateWorktreeResult>;
-  createAndOpen(input: CreateWorktreeInput): Promise<CreateAndOpenWorktreeResult>;
-  open(input: OpenWorktreeInput): Promise<WorktreeProjectView>;
-  merge(input: MergeWorktreeInput): Promise<MergeWorktreeResult>;
-  remove(input: RemoveWorktreeInput): Promise<RemoveWorktreeResult>;
-};
-
 // ---------------------------
 //----------------- FILE TREE MODULE CONTRACTS ------------
 /**
@@ -1722,76 +1018,6 @@ export type FileTreeServices = {
 
 // ---------------------------
 //----------------- VOICE MODULE CONTRACTS ------------
-/**
- * Per-request voice settings parsed from authenticated HTTP headers.
- *
- * The Voice routes create this value from the optional `x-voice-*` headers and
- * pass it to the Voice service. Empty values mean "use the server-configured
- * default"; the backend base URL is intentionally absent because clients must
- * never control the server's outbound destination.
- */
-export type VoiceRequestOverrides = {
-  apiKey?: string;
-  sttModel?: string;
-  ttsModel?: string;
-  ttsVoice?: string;
-  ttsFormat?: string;
-};
-
-/**
- * Uploaded audio accepted by the Voice transcription service.
- *
- * Routes translate Multer's transport-specific file object into this minimal
- * shape so the service does not depend on Express or Multer types.
- */
-export type VoiceAudioUpload = {
-  bytes: Buffer;
-  mimeType: string;
-  fileName: string;
-};
-
-/**
- * Successful speech payload returned by the Voice service.
- *
- * The route copies `contentType` to the client response and pipes `body`
- * without buffering the complete synthesized audio in application memory.
- */
-export type VoiceSpeechPayload = {
-  contentType: string;
-  body: ReadableStream<Uint8Array> | null;
-};
-
-/**
- * Explicit service result used by Voice routes instead of transport-aware
- * exceptions.
- *
- * Services return `ok: false` with the exact client status/message for expected
- * backend, validation, and timeout failures. Routes only translate the result
- * into HTTP output, while unexpected programming errors still reject normally.
- */
-export type VoiceServiceResult<TValue> =
-  | { ok: true; value: TValue }
-  | { ok: false; status: number; error: string };
-
-/**
- * Complete application-service surface consumed by the Voice HTTP router.
- *
- * The composition root supplies a concrete implementation with environment
- * configuration and an injected outbound HTTP adapter. Unit tests use the same
- * contract with handwritten fetch fakes and never patch global state.
- */
-export type VoiceService = {
-  getHealth(): { configured: boolean };
-  transcribe(input: {
-    audio: VoiceAudioUpload;
-    overrides: VoiceRequestOverrides;
-  }): Promise<VoiceServiceResult<{ text: string }>>;
-  synthesizeSpeech(input: {
-    text: string;
-    overrides: VoiceRequestOverrides;
-  }): Promise<VoiceServiceResult<VoiceSpeechPayload>>;
-};
-
 // ---------------------------
 //----------------- CLI MODULE CONTRACTS ------------
 /**
@@ -1834,9 +1060,11 @@ export type CliEnvironment = Record<string, string | undefined>;
  * injects only the fields the service needs.
  */
 export type CliPackageMetadata = {
+  name?: string;
   version: string;
   homepage?: string;
   bugsUrl?: string;
+  repositoryUrl?: string;
 };
 
 /**
@@ -1848,17 +1076,6 @@ export type CliPackageMetadata = {
  */
 export type CliApplication = {
   run(argumentsList: string[]): Promise<number>;
-};
-
-/**
- * Sandbox command service consumed by the top-level CLI command dispatcher.
- *
- * Keeping this behind one required dependency lets CLI tests use a tiny fake,
- * while focused Sandbox tests exercise subprocess and filesystem behavior with
- * their own handwritten adapters.
- */
-export type SandboxCommandService = {
-  execute(argumentsList: string[]): Promise<number>;
 };
 
 // ---------------------------

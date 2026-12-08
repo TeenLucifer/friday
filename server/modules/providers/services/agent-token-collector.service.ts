@@ -3,6 +3,12 @@ import fsp from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 
+import {
+  resolveAgyDataDir,
+  resolveClaudeConfigDir,
+  resolveCodexHomeDir,
+} from '@/shared/cli-paths.js';
+
 export type SupportedTokenCollectorProvider = 'agy' | 'claude' | 'codex';
 
 export type CollectSessionNonCachedTokensInput = {
@@ -12,6 +18,7 @@ export type CollectSessionNonCachedTokensInput = {
 
 export type AgentTokenCollectorDependencies = {
   getHomeDirectory?: () => string;
+  env?: NodeJS.ProcessEnv;
   statFile?: (filePath: string) => Promise<Pick<Stats, 'mtimeMs' | 'size'>>;
   readDirectory?: (directoryPath: string) => Promise<Dirent[]>;
   readTextFile?: (filePath: string) => Promise<string>;
@@ -286,12 +293,11 @@ export function createAgentTokenCollector(dependencies: AgentTokenCollectorDepen
     sessionId: string,
   ): Promise<{ filePath: string; stats: Pick<Stats, 'mtimeMs' | 'size'> } | null> => {
     const homeDir = getHomeDirectory();
+    const pathOptions = { homeDir, env: dependencies.env ?? process.env };
 
     if (provider === 'agy') {
       const filePath = path.join(
-        homeDir,
-        '.gemini',
-        'antigravity-cli',
+        resolveAgyDataDir(pathOptions),
         'brain',
         sessionId,
         '.system_generated',
@@ -315,7 +321,7 @@ export function createAgentTokenCollector(dependencies: AgentTokenCollectorDepen
 
     let foundPath: string | null = null;
     if (provider === 'claude') {
-      const claudeProjectsDir = path.join(homeDir, '.claude', 'projects');
+      const claudeProjectsDir = path.join(resolveClaudeConfigDir(pathOptions), 'projects');
       const expectedFilename = `${sessionId}.jsonl`;
       foundPath = await findMatchingFileRecursive(
         claudeProjectsDir,
@@ -323,7 +329,7 @@ export function createAgentTokenCollector(dependencies: AgentTokenCollectorDepen
         MAX_CLAUDE_SEARCH_DEPTH,
       );
     } else {
-      const codexSessionsDir = path.join(homeDir, '.codex', 'sessions');
+      const codexSessionsDir = path.join(resolveCodexHomeDir(pathOptions), 'sessions');
       foundPath = await findMatchingFileRecursive(
         codexSessionsDir,
         (name) => name.includes(sessionId) && name.endsWith('.jsonl'),

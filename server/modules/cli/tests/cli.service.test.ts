@@ -19,9 +19,10 @@ function createHarness() {
     defaultDatabasePath: '/home/user/.cloudcli/auth.db',
     homeDirectory: '/home/user',
     packageMetadata: {
-      version: '1.2.3',
-      homepage: 'https://cloudcli.example',
-      bugsUrl: 'https://cloudcli.example/issues',
+      name: 'friday-workbench',
+      version: '2.0.0',
+      homepage: 'https://friday.example',
+      bugsUrl: 'https://friday.example/issues',
     },
     environment,
     fileSystem: {
@@ -67,4 +68,18 @@ test('returns a failure code for an unknown command without exiting the process'
 
   assert.equal(exitCode, 1);
   assert.match(harness.errorMessages[0], /Unknown command: unknown/);
+});
+
+test('help text reflects FRIDAY package metadata and omits unimplemented commands', async () => {
+  const harness = createHarness();
+
+  const exitCode = await harness.service.run(['help']);
+
+  assert.equal(exitCode, 0);
+  const output = harness.logMessages.join('\n');
+  assert.match(output, /friday-workbench/);
+  assert.match(output, /https:\/\/friday\.example/);
+  assert.doesNotMatch(output, /\bsandbox\b/);
+  assert.doesNotMatch(output, /browser-use-mcp/);
+  assert.doesNotMatch(output, /siteboon\/claudecodeui/);
 });

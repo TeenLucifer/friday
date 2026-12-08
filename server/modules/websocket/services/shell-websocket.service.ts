@@ -18,6 +18,11 @@ import {
   type Dec2026SyncCoalescer,
   type Dec2026SyncEmitMeta,
 } from '@/modules/websocket/services/dec2026-sync.service.js';
+import {
+  buildAugmentedCliEnv,
+  getPathEnvKey,
+  resolveClaudeConfigDir,
+} from '@/shared/cli-paths.js';
 import { resolveFridayDataDir } from '@/shared/data-dir.js';
 import { parseIncomingJsonObject, stripAnsiSequences } from '@/shared/utils.js';
 
@@ -449,46 +454,47 @@ function extractLatestAgyConversationId(text: string): string | null {
   return latest;
 }
 
-/** Tails a per-PTY AGY log file to discover the conversation UUID created or opened inside that terminal. */
+/** Tails a per-PTY AGY log file asynchronously to discover the conversation UUID created or opened inside that terminal. */
 function startAgyLogSessionTracker(logFilePath: string, onSessionId: (conversationId: string) => void): () => void {
   let offset = 0;
   let carry = '';
   let stopped = false;
+  let inFlight = false;
 
-  const poll = () => {
-    if (stopped) return;
-    let fd: number | null = null;
+  const poll = async (): Promise<void> => {
+    if (stopped || inFlight) return;
+    inFlight = true;
+    let handle: fs.promises.FileHandle | null = null;
     try {
-      const stats = fs.statSync(logFilePath);
-      if (stats.size <= offset) return;
+      const stats = await fs.promises.stat(logFilePath);
+      if (stopped || stats.size <= offset) return;
       const bytesToRead = Math.min(stats.size - offset, 64 * 1024);
       const buffer = Buffer.allocUnsafe(bytesToRead);
-      fd = fs.openSync(logFilePath, 'r');
-      const bytesRead = fs.readSync(fd, buffer, 0, bytesToRead, offset);
-      if (bytesRead <= 0) return;
+      handle = await fs.promises.open(logFilePath, 'r');
+      const { bytesRead } = await handle.read(buffer, 0, bytesToRead, offset);
+      if (stopped || bytesRead <= 0) return;
       offset += bytesRead;
       const text = `${carry}${buffer.subarray(0, bytesRead).toString('utf8')}`;
       const lastNewline = text.lastIndexOf('\n');
       const complete = lastNewline >= 0 ? text.slice(0, lastNewline + 1) : text;
       carry = lastNewline >= 0 ? text.slice(lastNewline + 1).slice(-256) : text.slice(-256);
       const conversationId = extractLatestAgyConversationId(complete);
-      if (conversationId) {
+      if (conversationId && !stopped) {
         onSessionId(conversationId);
       }
     } catch {
       // Log file may not exist yet right after PTY spawn.
     } finally {
-      if (fd !== null) {
-        try {
-          fs.closeSync(fd);
-        } catch {
-          // Ignore close errors.
-        }
+      if (handle !== null) {
+        await handle.close().catch(() => undefined);
       }
+      inFlight = false;
     }
   };
 
-  const timer = setInterval(poll, AGY_LOG_POLL_INTERVAL_MS);
+  const timer = setInterval(() => {
+    void poll();
+  }, AGY_LOG_POLL_INTERVAL_MS);
   timer.unref?.();
 
   return () => {
@@ -658,7 +664,7 @@ function isPreferredClaudeSessionState(
 export function createClaudeSessionBusyReader(
   options?: CreateClaudeSessionBusyReaderOptions,
 ): (lookup: ClaudeSessionBusyLookup) => ClaudeSessionBusyState | null {
-  const resolveSessionsDir = () => options?.sessionsDir ?? path.join(os.homedir(), '.claude', 'sessions');
+  const resolveSessionsDir = () => options?.sessionsDir ?? path.join(resolveClaudeConfigDir(), 'sessions');
   const cacheTtlMs = options?.cacheTtlMs ?? CLAUDE_SESSION_STATUS_CACHE_TTL_MS;
   const getNow = options?.now ?? Date.now;
   const isPidAlive = options?.isPidAlive ?? isRecordedProcessAliveSync;
@@ -1373,62 +1379,6 @@ function buildClaudeThemeLaunch(colorScheme: ShellColorScheme | null, projectPat
     : { flag: '', followsAppTheme: false };
 }
 
-function readEnvValue(env: NodeJS.ProcessEnv, key: string): string | undefined {
-  const resolvedKey = Object.keys(env).find((envKey) => envKey.toLowerCase() === key.toLowerCase());
-  return resolvedKey ? env[resolvedKey] : undefined;
-}
-
-function getPathEnvKey(env: NodeJS.ProcessEnv): string {
-  return Object.keys(env).find((key) => key.toLowerCase() === 'path') || 'PATH';
-}
-
-function prioritizeUserNpmGlobalBin(env: NodeJS.ProcessEnv): { key: string; value: string | undefined } {
-  const pathKey = getPathEnvKey(env);
-  const currentPath = env[pathKey];
-  if (!currentPath) {
-    return { key: pathKey, value: currentPath };
-  }
-
-  const delimiter = path.delimiter;
-  const pathEntries = currentPath.split(delimiter).filter(Boolean);
-  const npmPrefix = readEnvValue(env, 'npm_config_prefix');
-  const appData = readEnvValue(env, 'APPDATA');
-  const candidates = [
-    npmPrefix || '',
-    npmPrefix ? path.join(npmPrefix, 'bin') : '',
-    appData ? path.join(appData, 'npm') : '',
-    path.join(os.homedir(), 'AppData', 'Roaming', 'npm'),
-    path.join(os.homedir(), '.npm-global', 'bin'),
-  ].filter(Boolean);
-
-  const normalizedPathEntries = pathEntries.map((entry) => os.platform() === 'win32' ? entry.toLowerCase() : entry);
-  const preferredEntries = candidates.filter((candidate, index) => {
-    const normalizedCandidate = os.platform() === 'win32' ? candidate.toLowerCase() : candidate;
-    return (
-      candidates.indexOf(candidate) === index &&
-      normalizedPathEntries.includes(normalizedCandidate)
-    );
-  });
-
-  if (preferredEntries.length === 0) {
-    return { key: pathKey, value: currentPath };
-  }
-
-  const normalizedPreferredEntries = preferredEntries.map((entry) =>
-    os.platform() === 'win32' ? entry.toLowerCase() : entry
-  );
-
-  const value = [
-    ...preferredEntries,
-    ...pathEntries.filter((entry) => {
-      const normalizedEntry = os.platform() === 'win32' ? entry.toLowerCase() : entry;
-      return !normalizedPreferredEntries.includes(normalizedEntry);
-    }),
-  ].join(delimiter);
-
-  return { key: pathKey, value };
-}
-
 export type DispatchProvider = 'agy' | 'codex' | 'claude';
 
 export type DispatchManagedPtyTiming = {
@@ -1621,11 +1571,11 @@ export function applyBrowserUserInputState(
   state.lastUserInputAt = now;
 
   // Strip bracketed paste wrappers and ANSI CSI/OSC sequences so we inspect actual keystrokes.
-  const stripped = rawInput
-    .replaceAll(BRACKETED_PASTE_START, '')
-    .replaceAll(BRACKETED_PASTE_END, '')
-    .replace(/\x1b\[[0-9;?]*[A-Za-z~]/g, '')
-    .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '');
+  const stripped = stripAnsiSequences(
+    rawInput
+      .replaceAll(BRACKETED_PASTE_START, '')
+      .replaceAll(BRACKETED_PASTE_END, ''),
+  );
 
   if (!stripped) {
     return;
@@ -2092,7 +2042,12 @@ function spawnManagedPtyEntry(options: SpawnManagedPtyOptions): {
         : ['-l'];
   const termCols = clampTerminalDimension(message.cols, 80, 10, 500);
   const termRows = clampTerminalDimension(message.rows, 24, 4, 200);
-  const prioritizedPath = prioritizeUserNpmGlobalBin(process.env);
+  const augmentedEnv = buildAugmentedCliEnv({
+    env: process.env,
+    platform: os.platform(),
+    prioritizeNpmGlobal: true,
+  });
+  const pathKey = getPathEnvKey(augmentedEnv);
 
   const shellProcess = (dependencies.spawnPty ?? pty.spawn)(shell, shellArgs, {
     // Windows 10's system ConPTY swallows inline-image OSC sequences.
@@ -2102,9 +2057,9 @@ function spawnManagedPtyEntry(options: SpawnManagedPtyOptions): {
     rows: termRows,
     cwd: resolvedProjectPath,
     env: {
-      ...process.env,
+      ...augmentedEnv,
       ...(plainShellLaunch?.envShell ? { SHELL: plainShellLaunch.envShell } : {}),
-      [prioritizedPath.key]: prioritizedPath.value,
+      [pathKey]: augmentedEnv[pathKey],
       TERM: 'xterm-256color',
       COLORTERM: 'truecolor',
       FORCE_COLOR: '3',
@@ -3130,8 +3085,7 @@ export function handleShellConnection(
           return;
         }
 
-        const safeSessionIdPattern = /^[a-zA-Z0-9_.\-:]+$/;
-        if (sessionId && !safeSessionIdPattern.test(sessionId)) {
+        if (sessionId && !SAFE_SESSION_ID_PATTERN.test(sessionId)) {
           ws.send(JSON.stringify({ type: 'error', message: 'Invalid session ID' }));
           return;
         }
@@ -3209,7 +3163,6 @@ export function handleShellConnection(
         // AGY's single-writer "conversation is already open" error.
         if (!isPlainShell && provider === 'agy' && hasSession && resumeSessionId && !forceRestart) {
           const readAgySummary = dependencies.readAgyConversationSummary ?? readAgyConversationSummary;
-  const readClaudeBusy = dependencies.readClaudeSessionBusy;
           const externalSummary = readAgySummary(resumeSessionId);
           if (externalSummary?.status === 'running') {
             ptySessionKey = null;

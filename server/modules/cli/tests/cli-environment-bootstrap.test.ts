@@ -27,15 +27,25 @@ function sourceModuleUrl(...segments: string[]): string {
 async function runCliBootstrapFixture(isPlatform: boolean): Promise<BootstrapResult> {
   const fixtureRoot = await mkdtemp(path.join(os.tmpdir(), 'cloudcli-cli-bootstrap-'));
   const fixtureServerDirectory = path.join(fixtureRoot, 'server');
+  const fixtureSharedDirectory = path.join(fixtureServerDirectory, 'shared');
   const fixtureCliDirectory = path.join(fixtureServerDirectory, 'modules', 'cli');
   const fixtureDatabasePath = path.join(fixtureRoot, 'auth.db');
 
   try {
     await mkdir(fixtureCliDirectory, { recursive: true });
+    await mkdir(fixtureSharedDirectory, { recursive: true });
     await Promise.all([
       copyFile(
         path.join(applicationRoot, 'server', 'load-env.ts'),
         path.join(fixtureServerDirectory, 'load-env.ts'),
+      ),
+      copyFile(
+        path.join(applicationRoot, 'server', 'shared', 'data-dir.ts'),
+        path.join(fixtureSharedDirectory, 'data-dir.ts'),
+      ),
+      copyFile(
+        path.join(applicationRoot, 'server', 'shared', 'cli-paths.ts'),
+        path.join(fixtureSharedDirectory, 'cli-paths.ts'),
       ),
       copyFile(
         path.join(applicationRoot, 'server', 'modules', 'cli', 'cli.ts'),

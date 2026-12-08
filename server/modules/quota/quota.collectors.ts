@@ -12,6 +12,11 @@ import type {
   QuotaGroup,
   QuotaWindow,
 } from '@/modules/quota/quota.types.js';
+import {
+  buildAugmentedCliEnv,
+  resolveClaudeConfigDir,
+  resolveCodexHomeDir,
+} from '@/shared/cli-paths.js';
 
 export type HttpJsonResponse = {
   statusCode: number;
@@ -35,6 +40,7 @@ export type QuotaCollectorContext = {
   nodeName: string;
   platform: string;
   homeDir?: string;
+  env?: NodeJS.ProcessEnv;
   timeoutMs?: number;
   now?: () => Date;
   execCommand?: (
@@ -51,6 +57,28 @@ const DEFAULT_COLLECTOR_TIMEOUT_MS = 8_000;
 const ONEAPI_BILLING_TIMEOUT_MS = 5_000;
 const MAX_HTTP_RESPONSE_BYTES = 256 * 1024;
 const MAX_CODEX_SESSION_FILES_TO_SCAN = 10;
+
+export const DEFAULT_CODEX_USAGE_URL = 'https://chatgpt.com/backend-api/wham/usage';
+export const DEFAULT_ANTHROPIC_OAUTH_USAGE_URL = 'https://api.anthropic.com/api/oauth/usage';
+export const DEFAULT_ANTHROPIC_OAUTH_BETA = 'oauth-2025-04-20';
+
+const AGY_AUTH_ERROR_PATTERN = /\b(?:unauthenticated|unauthorized|not\s+logged\s+in|login\s+required|please\s+log\s*in|auth(?:entication)?\s*(?:failed|expired|required|error|invalid)|token\s*(?:expired|invalid)|401)\b/i;
+
+function resolveUrlEndpointHost(rawUrl: string, fallback: string): string {
+  try {
+    return new URL(rawUrl).hostname.toLowerCase() || fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function readConfiguredEnv(env: NodeJS.ProcessEnv | undefined, key: string, fallback: string): string {
+  const value = (env ?? process.env)[key];
+  if (typeof value === 'string' && value.trim()) {
+    return value.trim();
+  }
+  return fallback;
+}
 
 export function roundPercent(raw: number): number {
   if (!Number.isFinite(raw)) return 0;
@@ -135,28 +163,6 @@ function resolveWindowLabel(windowSeconds?: number, fallbackId?: string): string
   return fallbackId || '配额';
 }
 
-function buildAugmentedCliEnv(): NodeJS.ProcessEnv {
-  const env = { ...process.env };
-  if (process.platform === 'win32') {
-    return env;
-  }
-  const currentPath = env.PATH || '';
-  const home = os.homedir();
-  const extraDirs = [
-    path.join(home, '.local', 'bin'),
-    '/opt/homebrew/bin',
-    '/usr/local/bin',
-  ];
-  const segments = currentPath.split(path.delimiter).filter(Boolean);
-  for (const dir of extraDirs) {
-    if (!segments.includes(dir)) {
-      segments.push(dir);
-    }
-  }
-  env.PATH = segments.join(path.delimiter);
-  return env;
-}
-
 export function defaultExecCommand(
   command: string,
   args: string[],
@@ -235,10 +241,24 @@ export function defaultFetchJson(
         const chunks: Buffer[] = [];
         let totalBytes = 0;
         res.on('data', (chunk: Buffer) => {
-          if (totalBytes < MAX_HTTP_RESPONSE_BYTES) {
-            chunks.push(chunk);
-            totalBytes += chunk.length;
+          totalBytes += chunk.length;
+          if (totalBytes > MAX_HTTP_RESPONSE_BYTES) {
+            res.destroy();
+            finish({
+              statusCode: 0,
+              body: null,
+              error: `响应体积超过上限 (${MAX_HTTP_RESPONSE_BYTES} bytes)`,
+            });
+            return;
           }
+          chunks.push(chunk);
+        });
+        res.on('error', (error) => {
+          finish({
+            statusCode: 0,
+            body: null,
+            error: error.message || '读取响应失败',
+          });
         });
         res.on('end', () => {
           const statusCode = res.statusCode ?? 0;
@@ -355,8 +375,8 @@ export async function collectAgyQuota(ctx: QuotaCollectorContext): Promise<Provi
         errorMessage: '未检测到 agy CLI',
       };
     }
-    const combined = `${err.message || ''} ${err.stderr || ''}`.toLowerCase();
-    if (combined.includes('unauthenticated') || combined.includes('login') || combined.includes('auth')) {
+    const combined = `${err.message || ''} ${err.stderr || ''}`;
+    if (AGY_AUTH_ERROR_PATTERN.test(combined)) {
       return {
         ...base,
         status: 'auth_expired',
@@ -555,11 +575,11 @@ function parseCodexUsagePayload(payload: Record<string, unknown>): {
 }
 
 async function readCodexFallbackFromSessions(
-  homeDir: string,
+  codexHomeDir: string,
   readTextFile: (filePath: string) => Promise<string>,
   findFiles: (sessionsDir: string, limit: number) => Promise<string[]>,
 ): Promise<{ planLabel?: string; groups: QuotaGroup[]; balances: QuotaBalance[] } | null> {
-  const sessionsDir = path.join(homeDir, '.codex', 'sessions');
+  const sessionsDir = path.join(codexHomeDir, 'sessions');
   const files = await findFiles(sessionsDir, MAX_CODEX_SESSION_FILES_TO_SCAN);
 
   for (const filePath of files) {
@@ -594,6 +614,9 @@ async function readCodexFallbackFromSessions(
  */
 export async function collectCodexQuota(ctx: QuotaCollectorContext): Promise<ProviderQuotaSnapshot> {
   const homeDir = ctx.homeDir ?? os.homedir();
+  const codexHomeDir = resolveCodexHomeDir({ homeDir, env: ctx.env });
+  const usageUrl = readConfiguredEnv(ctx.env, 'FRIDAY_CODEX_USAGE_URL', DEFAULT_CODEX_USAGE_URL);
+  const endpointHost = resolveUrlEndpointHost(usageUrl, 'chatgpt.com');
   const timeoutMs = ctx.timeoutMs ?? DEFAULT_COLLECTOR_TIMEOUT_MS;
   const fetchJson = ctx.fetchJson ?? defaultFetchJson;
   const readTextFile = ctx.readTextFile ?? defaultReadTextFile;
@@ -603,7 +626,7 @@ export async function collectCodexQuota(ctx: QuotaCollectorContext): Promise<Pro
   let authObj: Record<string, unknown> | null = null;
   let authMissing = false;
   try {
-    const rawAuth = await readTextFile(path.join(homeDir, '.codex', 'auth.json'));
+    const rawAuth = await readTextFile(path.join(codexHomeDir, 'auth.json'));
     authObj = asRecord(JSON.parse(rawAuth));
   } catch (error) {
     const code = (error as NodeJS.ErrnoException)?.code;
@@ -621,7 +644,7 @@ export async function collectCodexQuota(ctx: QuotaCollectorContext): Promise<Pro
   let primaryError: string | undefined;
 
   if (accessToken) {
-    const res = await fetchJson('https://chatgpt.com/backend-api/wham/usage', {
+    const res = await fetchJson(usageUrl, {
       timeoutMs,
       headers: {
         Authorization: `Bearer ${accessToken}`,
@@ -638,7 +661,7 @@ export async function collectCodexQuota(ctx: QuotaCollectorContext): Promise<Pro
           ...base,
           status: 'ok',
           source: 'codex-wham-api',
-          endpoint: 'chatgpt.com',
+          endpoint: endpointHost,
           ...(parsed.planLabel ? { planLabel: parsed.planLabel } : {}),
           ...(accountFingerprint ? { accountFingerprint } : {}),
           groups: parsed.groups,
@@ -656,13 +679,13 @@ export async function collectCodexQuota(ctx: QuotaCollectorContext): Promise<Pro
   }
 
   // Fallback: read latest `rate_limits` snapshot from local Codex session logs.
-  const fallback = await readCodexFallbackFromSessions(homeDir, readTextFile, findFiles);
+  const fallback = await readCodexFallbackFromSessions(codexHomeDir, readTextFile, findFiles);
   if (fallback) {
     return {
       ...base,
       status: 'ok',
       source: 'codex-session-log',
-      endpoint: 'chatgpt.com',
+      endpoint: endpointHost,
       ...(fallback.planLabel ? { planLabel: fallback.planLabel } : {}),
       ...(accountFingerprint ? { accountFingerprint } : {}),
       groups: fallback.groups,
@@ -687,7 +710,7 @@ export async function collectCodexQuota(ctx: QuotaCollectorContext): Promise<Pro
   return {
     ...base,
     status: primaryAuthExpired ? 'auth_expired' : 'error',
-    endpoint: 'chatgpt.com',
+    endpoint: endpointHost,
     ...(accountFingerprint ? { accountFingerprint } : {}),
     groups: [],
     balances: [],
@@ -728,6 +751,18 @@ function formatDateYmd(date: Date): string {
  */
 export async function collectClaudeQuota(ctx: QuotaCollectorContext): Promise<ProviderQuotaSnapshot> {
   const homeDir = ctx.homeDir ?? os.homedir();
+  const claudeConfigDir = resolveClaudeConfigDir({ homeDir, env: ctx.env });
+  const anthropicOAuthUsageUrl = readConfiguredEnv(
+    ctx.env,
+    'FRIDAY_ANTHROPIC_OAUTH_USAGE_URL',
+    DEFAULT_ANTHROPIC_OAUTH_USAGE_URL,
+  );
+  const anthropicOAuthBeta = readConfiguredEnv(
+    ctx.env,
+    'FRIDAY_ANTHROPIC_OAUTH_BETA',
+    DEFAULT_ANTHROPIC_OAUTH_BETA,
+  );
+  const anthropicEndpointHost = resolveUrlEndpointHost(anthropicOAuthUsageUrl, 'api.anthropic.com');
   const timeoutMs = ctx.timeoutMs ?? DEFAULT_COLLECTOR_TIMEOUT_MS;
   const fetchJson = ctx.fetchJson ?? defaultFetchJson;
   const readTextFile = ctx.readTextFile ?? defaultReadTextFile;
@@ -736,7 +771,7 @@ export async function collectClaudeQuota(ctx: QuotaCollectorContext): Promise<Pr
 
   let settingsEnv: Record<string, unknown> = {};
   try {
-    const rawSettings = await readTextFile(path.join(homeDir, '.claude', 'settings.json'));
+    const rawSettings = await readTextFile(path.join(claudeConfigDir, 'settings.json'));
     const parsedSettings = asRecord(JSON.parse(rawSettings));
     settingsEnv = asRecord(parsedSettings?.env) ?? {};
   } catch {
@@ -767,7 +802,9 @@ export async function collectClaudeQuota(ctx: QuotaCollectorContext): Promise<Pr
   const hostname = parsedBaseUrl?.hostname.toLowerCase() ?? '';
 
   // Channel 1: DeepSeek Anthropic-compatible endpoint
-  if (hostname === 'deepseek.com' || hostname.endsWith('.deepseek.com')) {
+  if (parsedBaseUrl && (hostname === 'deepseek.com' || hostname.endsWith('.deepseek.com'))) {
+    const deepseekOrigin = parsedBaseUrl.origin;
+    const deepseekEndpoint = hostname;
     const fingerprint = authToken ? sha256Short(`deepseek:${authToken}`) : undefined;
     if (!authToken) {
       return {
@@ -775,7 +812,7 @@ export async function collectClaudeQuota(ctx: QuotaCollectorContext): Promise<Pr
         status: 'unconfigured',
         source: 'deepseek-balance-api',
         planLabel: 'DeepSeek',
-        endpoint: 'api.deepseek.com',
+        endpoint: deepseekEndpoint,
         groups: [],
         balances: [],
         lowestRemainingPercent: null,
@@ -783,7 +820,7 @@ export async function collectClaudeQuota(ctx: QuotaCollectorContext): Promise<Pr
       };
     }
 
-    const res = await fetchJson('https://api.deepseek.com/user/balance', {
+    const res = await fetchJson(`${deepseekOrigin}/user/balance`, {
       timeoutMs,
       headers: {
         Authorization: `Bearer ${authToken}`,
@@ -816,7 +853,7 @@ export async function collectClaudeQuota(ctx: QuotaCollectorContext): Promise<Pr
           status: 'ok',
           source: 'deepseek-balance-api',
           planLabel: 'DeepSeek',
-          endpoint: 'api.deepseek.com',
+          endpoint: deepseekEndpoint,
           ...(fingerprint ? { accountFingerprint: fingerprint } : {}),
           groups: [],
           balances,
@@ -828,7 +865,7 @@ export async function collectClaudeQuota(ctx: QuotaCollectorContext): Promise<Pr
         status: 'error',
         source: 'deepseek-balance-api',
         planLabel: 'DeepSeek',
-        endpoint: 'api.deepseek.com',
+        endpoint: deepseekEndpoint,
         ...(fingerprint ? { accountFingerprint: fingerprint } : {}),
         groups: [],
         balances: [],
@@ -843,7 +880,7 @@ export async function collectClaudeQuota(ctx: QuotaCollectorContext): Promise<Pr
         status: 'auth_expired',
         source: 'deepseek-balance-api',
         planLabel: 'DeepSeek',
-        endpoint: 'api.deepseek.com',
+        endpoint: deepseekEndpoint,
         ...(fingerprint ? { accountFingerprint: fingerprint } : {}),
         groups: [],
         balances: [],
@@ -857,7 +894,7 @@ export async function collectClaudeQuota(ctx: QuotaCollectorContext): Promise<Pr
       status: 'error',
       source: 'deepseek-balance-api',
       planLabel: 'DeepSeek',
-      endpoint: 'api.deepseek.com',
+      endpoint: deepseekEndpoint,
       ...(fingerprint ? { accountFingerprint: fingerprint } : {}),
       groups: [],
       balances: [],
@@ -948,10 +985,10 @@ export async function collectClaudeQuota(ctx: QuotaCollectorContext): Promise<Pr
     };
   }
 
-  // Channel 3: Official Anthropic OAuth (`~/.claude/.credentials.json`)
+  // Channel 3: Official Anthropic OAuth (`<CLAUDE_CONFIG_DIR>/.credentials.json`)
   let oauthToken = '';
   try {
-    const rawCreds = await readTextFile(path.join(homeDir, '.claude', '.credentials.json'));
+    const rawCreds = await readTextFile(path.join(claudeConfigDir, '.credentials.json'));
     const credsObj = asRecord(JSON.parse(rawCreds));
     const claudeOAuth = asRecord(credsObj?.claudeAiOauth) ?? asRecord(credsObj?.oauth);
     oauthToken = (
@@ -979,11 +1016,11 @@ export async function collectClaudeQuota(ctx: QuotaCollectorContext): Promise<Pr
   }
 
   const fingerprint = sha256Short(`anthropic-oauth:${oauthToken}`);
-  const res = await fetchJson('https://api.anthropic.com/api/oauth/usage', {
+  const res = await fetchJson(anthropicOAuthUsageUrl, {
     timeoutMs,
     headers: {
       Authorization: `Bearer ${oauthToken}`,
-      'anthropic-beta': 'oauth-2025-04-20',
+      'anthropic-beta': anthropicOAuthBeta,
     },
   });
 
@@ -1002,7 +1039,7 @@ export async function collectClaudeQuota(ctx: QuotaCollectorContext): Promise<Pr
         status: 'ok',
         source: 'anthropic-oauth-api',
         planLabel: 'Claude',
-        endpoint: 'api.anthropic.com',
+        endpoint: anthropicEndpointHost,
         accountFingerprint: fingerprint,
         groups,
         balances: [],
@@ -1015,7 +1052,7 @@ export async function collectClaudeQuota(ctx: QuotaCollectorContext): Promise<Pr
       status: 'error',
       source: 'anthropic-oauth-api',
       planLabel: 'Claude',
-      endpoint: 'api.anthropic.com',
+      endpoint: anthropicEndpointHost,
       accountFingerprint: fingerprint,
       groups: [],
       balances: [],
@@ -1030,7 +1067,7 @@ export async function collectClaudeQuota(ctx: QuotaCollectorContext): Promise<Pr
       status: 'auth_expired',
       source: 'anthropic-oauth-api',
       planLabel: 'Claude',
-      endpoint: 'api.anthropic.com',
+      endpoint: anthropicEndpointHost,
       accountFingerprint: fingerprint,
       groups: [],
       balances: [],
@@ -1044,7 +1081,7 @@ export async function collectClaudeQuota(ctx: QuotaCollectorContext): Promise<Pr
     status: 'error',
     source: 'anthropic-oauth-api',
     planLabel: 'Claude',
-    endpoint: 'api.anthropic.com',
+    endpoint: anthropicEndpointHost,
     accountFingerprint: fingerprint,
     groups: [],
     balances: [],

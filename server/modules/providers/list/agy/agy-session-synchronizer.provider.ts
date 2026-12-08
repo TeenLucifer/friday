@@ -1,11 +1,11 @@
 import fsSync from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import Database from 'better-sqlite3';
 
 import { sessionsDb } from '@/modules/database/index.js';
+import { resolveAgyDataDir } from '@/shared/cli-paths.js';
 import type { IProviderSessionSynchronizer } from '@/shared/interfaces.js';
 import { normalizeSessionName } from '@/shared/utils.js';
 
@@ -22,9 +22,9 @@ type AgySummaryRow = {
 const DEFAULT_UNTITLED_AGY_SESSION = 'Untitled AGY Session';
 const AGY_SUMMARY_DB_FILENAME = 'conversation_summaries.db';
 
-/** Returns the local Antigravity CLI data directory (~/.gemini/antigravity-cli). */
+/** Returns the local Antigravity CLI data directory (`ANTIGRAVITY_CLI_DIR` or `~/.gemini/antigravity-cli`). */
 export function getAgyDataDir(): string {
-  return process.env.ANTIGRAVITY_CLI_DIR || path.join(os.homedir(), '.gemini', 'antigravity-cli');
+  return resolveAgyDataDir();
 }
 
 /** Returns the path to AGY's SQLite conversation summaries database. */

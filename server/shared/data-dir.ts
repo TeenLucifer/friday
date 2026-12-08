@@ -92,3 +92,14 @@ export function listFridayAssetDirectories(options: ResolveFridayDataDirOptions 
   }
   return unique;
 }
+
+export {
+  buildAugmentedCliEnv,
+  getPathEnvKey,
+  resolveAgyDataDir,
+  resolveClaudeConfigDir,
+  resolveCodexHomeDir,
+  resolveWorkbenchRoot,
+  type BuildAugmentedCliEnvOptions,
+  type ResolveCliPathOptions,
+} from './cli-paths.js';

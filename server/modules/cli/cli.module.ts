@@ -9,6 +9,16 @@ import { findApplicationRoot, getModuleDirectory } from '@/shared/utils.js';
 
 import { createCliService } from './cli.service.js';
 
+function extractRepositoryUrl(repository: unknown): string | undefined {
+  const raw = typeof repository === 'string'
+    ? repository
+    : (repository && typeof repository === 'object' && typeof (repository as { url?: unknown }).url === 'string'
+      ? (repository as { url: string }).url
+      : '');
+  const trimmed = raw.trim().replace(/^git\+/, '').replace(/\.git$/, '');
+  return trimmed || undefined;
+}
+
 /**
  * Creates the production CLI application for the executable entrypoint.
  */
@@ -16,11 +26,21 @@ export function createCliApplication(): CliApplication {
   const applicationRoot = findApplicationRoot(getModuleDirectory(import.meta.url));
   const packageMetadataJson = JSON.parse(
     fs.readFileSync(path.join(applicationRoot, 'package.json'), 'utf8'),
-  ) as { version: string; homepage?: string; bugs?: { url?: string } };
+  ) as {
+    name?: string;
+    version: string;
+    homepage?: string;
+    bugs?: { url?: string };
+    repository?: string | { url?: string };
+  };
+  const packageName = packageMetadataJson.name?.trim() || 'friday-workbench';
+  const repositoryUrl = extractRepositoryUrl(packageMetadataJson.repository);
   const packageMetadata: CliPackageMetadata = {
+    name: packageName,
     version: packageMetadataJson.version,
-    homepage: packageMetadataJson.homepage,
-    bugsUrl: packageMetadataJson.bugs?.url,
+    homepage: packageMetadataJson.homepage || repositoryUrl,
+    bugsUrl: packageMetadataJson.bugs?.url || (repositoryUrl ? `${repositoryUrl}/issues` : undefined),
+    repositoryUrl,
   };
   const fileSystem = {
     pathExists: (filePath: string) => fs.existsSync(filePath),
@@ -46,12 +66,12 @@ export function createCliApplication(): CliApplication {
     getLatestPackageVersion: async () => {
       await new Promise<void>((resolve) => setImmediate(resolve));
       return execSync(
-        'npm show @cloudcli-ai/cloudcli version',
+        `npm show ${packageName} version`,
         { encoding: 'utf8' },
       ).trim();
     },
     updateGlobalPackage: () => {
-      execSync('npm update -g @cloudcli-ai/cloudcli', { stdio: 'inherit' });
+      execSync(`npm update -g ${packageName}`, { stdio: 'inherit' });
     },
     startServer: async () => {
       // eslint-disable-next-line boundaries/no-unknown

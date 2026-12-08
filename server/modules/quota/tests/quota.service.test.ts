@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import http from 'node:http';
+import path from 'node:path';
 import { describe, it } from 'node:test';
 
 import express from 'express';
@@ -21,7 +22,7 @@ const FIXED_NOW = new Date('2026-12-07T06:00:00.000Z');
 function baseCtx(overrides: Partial<QuotaCollectorContext> = {}): QuotaCollectorContext {
   return {
     nodeId: 'local',
-    nodeName: '王锦涛的MacBook Air',
+    nodeName: 'Dev MacBook',
     platform: 'darwin',
     homeDir: '/mock-home',
     now: () => FIXED_NOW,
@@ -312,7 +313,7 @@ describe('Coding Agent Quota collectors', () => {
           if (filePath.includes('settings.json')) {
             return JSON.stringify({
               env: {
-                ANTHROPIC_BASE_URL: 'https://oneapi.qunhequnhe.com',
+                ANTHROPIC_BASE_URL: 'https://gateway.example.com',
                 ANTHROPIC_AUTH_TOKEN: 'sk-oneapi-secret',
                 ANTHROPIC_MODEL: 'claude-sonnet-4-5',
               },
@@ -325,7 +326,7 @@ describe('Coding Agent Quota collectors', () => {
     );
 
     assert.equal(gatewaySnap.status, 'unsupported');
-    assert.equal(gatewaySnap.endpoint, 'oneapi.qunhequnhe.com');
+    assert.equal(gatewaySnap.endpoint, 'gateway.example.com');
     assert.equal(gatewaySnap.planLabel, 'claude-sonnet-4-5');
     assert.equal(gatewaySnap.errorMessage, undefined);
     assert.equal(JSON.stringify(gatewaySnap).includes('sk-oneapi-secret'), false);
@@ -474,7 +475,7 @@ describe('Quota service caching, cross-node deduplication, and Express routes', 
             status: 'unsupported',
             source: 'claude-custom-gateway',
             planLabel: 'claude-sonnet-4-5',
-            endpoint: 'oneapi.qunhequnhe.com',
+            endpoint: 'gateway.example.com',
             accountFingerprint: 'win-oneapi-fp',
             groups: [],
             balances: [],
@@ -618,7 +619,7 @@ describe('Quota service caching, cross-node deduplication, and Express routes', 
       assert.equal(codexItems[0]?.stale, undefined);
       assert.equal(claudeItems.length, 2);
       assert.equal(claudeItems[0]?.endpoint, 'api.deepseek.com');
-      assert.equal(claudeItems[1]?.endpoint, 'oneapi.qunhequnhe.com');
+      assert.equal(claudeItems[1]?.endpoint, 'gateway.example.com');
       assert.equal(claudeItems[1]?.nodeId, 'node-win');
       assert.equal(claudeItems[1]?.platform, 'win32');
 
@@ -661,5 +662,103 @@ describe('Quota service caching, cross-node deduplication, and Express routes', 
     const deduped = deduplicateQuotaItems([localUnconfigured, remoteOk]);
     assert.equal(deduped.length, 1);
     assert.equal(deduped[0]?.nodeId, 'node-win');
+  });
+
+  it('supports env overrides for Codex/Anthropic URLs, beta header, CLI dirs, DeepSeek origin, and tightened AGY auth matching', async () => {
+    const requestedUrls: string[] = [];
+    const requestedHeaders: Array<Record<string, string> | undefined> = [];
+    const readPaths: string[] = [];
+
+    const customEnv: NodeJS.ProcessEnv = {
+      CODEX_HOME: '/tmp/custom-codex-home',
+      CLAUDE_CONFIG_DIR: '/tmp/custom-claude-dir',
+      FRIDAY_CODEX_USAGE_URL: 'https://codex-proxy.example.com/v1/usage',
+      FRIDAY_ANTHROPIC_OAUTH_USAGE_URL: 'https://claude-proxy.example.com/oauth/usage',
+      FRIDAY_ANTHROPIC_OAUTH_BETA: 'oauth-custom-beta',
+    };
+
+    const codexSnap = await collectCodexQuota({
+      ...baseCtx(),
+      env: customEnv,
+      readTextFile: async (filePath) => {
+        readPaths.push(filePath);
+        return JSON.stringify({ tokens: { access_token: 'tok-x', account_id: 'acct-x' } });
+      },
+      fetchJson: async (url, opts) => {
+        requestedUrls.push(url);
+        requestedHeaders.push(opts?.headers);
+        return {
+          statusCode: 200,
+          body: {
+            plan_type: 'pro',
+            rate_limit: { primary_window: { used_percent: 20, limit_window_seconds: 18000 } },
+          },
+        };
+      },
+    });
+    assert.equal(codexSnap.status, 'ok');
+    assert.equal(codexSnap.endpoint, 'codex-proxy.example.com');
+    assert.equal(requestedUrls[0], 'https://codex-proxy.example.com/v1/usage');
+    assert.ok(readPaths[0]?.endsWith(path.join('custom-codex-home', 'auth.json')));
+
+    const deepseekSnap = await collectClaudeQuota({
+      ...baseCtx(),
+      env: customEnv,
+      readTextFile: async (filePath) => {
+        readPaths.push(filePath);
+        if (filePath.endsWith('settings.json')) {
+          return JSON.stringify({
+            env: {
+              ANTHROPIC_BASE_URL: 'https://beta.deepseek.com/anthropic',
+              ANTHROPIC_AUTH_TOKEN: 'ds-key',
+            },
+          });
+        }
+        throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+      },
+      fetchJson: async (url) => {
+        requestedUrls.push(url);
+        return {
+          statusCode: 200,
+          body: { balance_infos: [{ currency: 'CNY', total_balance: '12.50' }] },
+        };
+      },
+    });
+    assert.equal(deepseekSnap.status, 'ok');
+    assert.equal(deepseekSnap.endpoint, 'beta.deepseek.com');
+    assert.equal(requestedUrls[1], 'https://beta.deepseek.com/user/balance');
+    assert.ok(readPaths[1]?.endsWith(path.join('custom-claude-dir', 'settings.json')));
+
+    const oauthSnap = await collectClaudeQuota({
+      ...baseCtx(),
+      env: customEnv,
+      readTextFile: async (filePath) => {
+        if (filePath.endsWith('.credentials.json')) {
+          return JSON.stringify({ claudeAiOauth: { accessToken: 'oa-tok' } });
+        }
+        throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+      },
+      fetchJson: async (url, opts) => {
+        requestedUrls.push(url);
+        requestedHeaders.push(opts?.headers);
+        return {
+          statusCode: 200,
+          body: { five_hour: { utilization: 10 } },
+        };
+      },
+    });
+    assert.equal(oauthSnap.status, 'ok');
+    assert.equal(oauthSnap.endpoint, 'claude-proxy.example.com');
+    assert.equal(requestedUrls[2], 'https://claude-proxy.example.com/oauth/usage');
+    assert.equal(requestedHeaders[1]?.['anthropic-beta'], 'oauth-custom-beta');
+
+    // Non-auth error mentioning "author" must NOT be misclassified as auth_expired.
+    const agyAuthorErr = await collectAgyQuota({
+      ...baseCtx(),
+      execCommand: async () => {
+        throw Object.assign(new Error('author metadata corrupted'), { stderr: 'cannot parse author field' });
+      },
+    });
+    assert.equal(agyAuthorErr.status, 'error');
   });
 });

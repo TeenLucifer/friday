@@ -1,8 +1,9 @@
-import os from 'node:os';
 import path from 'node:path';
 import { readFile } from 'node:fs/promises';
 
 import { sessionsDb } from '@/modules/database/index.js';
+import { resolveCodexHomeDir } from '@/shared/cli-paths.js';
+import type { IProviderSessionSynchronizer } from '@/shared/interfaces.js';
 import {
   buildLookupMap,
   extractFirstValidJsonlData,
@@ -10,7 +11,6 @@ import {
   normalizeSessionName,
   readFileTimestamps,
 } from '@/shared/utils.js';
-import type { IProviderSessionSynchronizer } from '@/shared/interfaces.js';
 
 type ParsedSession = {
   sessionId: string;
@@ -23,7 +23,10 @@ type ParsedSession = {
  */
 export class CodexSessionSynchronizer implements IProviderSessionSynchronizer {
   private readonly provider = 'codex' as const;
-  private readonly codexHome = path.join(os.homedir(), '.codex');
+
+  private get codexHome(): string {
+    return resolveCodexHomeDir();
+  }
 
   /**
    * Scans ~/.codex/sessions and upserts discovered sessions into DB.

@@ -1,8 +1,13 @@
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
+import http from 'node:http';
+import type { AddressInfo } from 'node:net';
 import test from 'node:test';
 
+import express from 'express';
+
 import { parseGitLogWithStats, parseGitStatusOutput } from '../git-parsing.service.js';
-import { validateGitFilePath } from '../git.routes.js';
+import { createGitRouter, validateGitFilePath } from '../git.routes.js';
 
 // Builds `git status --porcelain=v1 -z` output: NUL-separated entries with a
 // trailing NUL, exactly as git emits it.
@@ -120,4 +125,91 @@ test('validateGitFilePath handles Windows case-insensitive drive letters, drive 
 
   assert.equal(validateGitFilePath('src/a.ts', '/Users/dev/repo', 'darwin'), 'src/a.ts');
   assert.throws(() => validateGitFilePath('../escape.ts', '/Users/dev/repo', 'darwin'), /path traversal detected/i);
+});
+
+async function runGitRouteRequest(
+  router: express.Router,
+  requestPath: string,
+): Promise<{ status: number; body: Record<string, unknown> }> {
+  const app = express();
+  app.use('/api/git', router);
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const port = (server.address() as AddressInfo).port;
+  try {
+    const res = await fetch(`http://127.0.0.1:${port}${requestPath}`);
+    const body = (await res.json()) as Record<string, unknown>;
+    return { status: res.status, body };
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+}
+
+test('createGitRouter terminates hung git subprocesses on timeout', async () => {
+  let killed = false;
+  const fakeSpawn = (() => {
+    const child = new EventEmitter() as EventEmitter & {
+      stdout: EventEmitter;
+      stderr: EventEmitter;
+      kill: () => boolean;
+    };
+    child.stdout = new EventEmitter();
+    child.stderr = new EventEmitter();
+    child.kill = () => {
+      killed = true;
+      return true;
+    };
+    return child;
+  }) as unknown as typeof import('cross-spawn');
+
+  const router = createGitRouter({
+    fileSystem: {
+      access: async () => undefined,
+      realpath: async (p: string) => p,
+    } as unknown as typeof import('node:fs/promises'),
+    spawnProcess: fakeSpawn,
+    resolveProjectPathById: () => '/Users/dev/repo',
+    commandTimeoutMs: 40,
+  });
+
+  const { status, body } = await runGitRouteRequest(router, '/api/git/status?project=demo');
+  assert.equal(status, 200);
+  assert.equal(killed, true);
+  assert.match(String(body.details ?? ''), /timed out/i);
+});
+
+test('createGitRouter aborts git subprocesses exceeding maxBufferBytes', async () => {
+  let killed = false;
+  const fakeSpawn = (() => {
+    const child = new EventEmitter() as EventEmitter & {
+      stdout: EventEmitter;
+      stderr: EventEmitter;
+      kill: () => boolean;
+    };
+    child.stdout = new EventEmitter();
+    child.stderr = new EventEmitter();
+    child.kill = () => {
+      killed = true;
+      return true;
+    };
+    queueMicrotask(() => {
+      child.stdout.emit('data', Buffer.alloc(128, 'x'));
+    });
+    return child;
+  }) as unknown as typeof import('cross-spawn');
+
+  const router = createGitRouter({
+    fileSystem: {
+      access: async () => undefined,
+      realpath: async (p: string) => p,
+    } as unknown as typeof import('node:fs/promises'),
+    spawnProcess: fakeSpawn,
+    resolveProjectPathById: () => '/Users/dev/repo',
+    maxBufferBytes: 32,
+  });
+
+  const { status, body } = await runGitRouteRequest(router, '/api/git/status?project=demo');
+  assert.equal(status, 200);
+  assert.equal(killed, true);
+  assert.match(String(body.details ?? ''), /maxBuffer/i);
 });
