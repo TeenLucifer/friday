@@ -1,3 +1,12 @@
+import type {
+  ChangeEvent as ReactChangeEvent,
+  ClipboardEvent as ReactClipboardEvent,
+  DragEvent as ReactDragEvent,
+  KeyboardEvent as ReactKeyboardEvent,
+  RefObject,
+} from 'react';
+import { AlertCircle } from 'lucide-react';
+
 import {
   lookupAuthoritativeAvatarPokemonId,
   type AgentAvatarIndex,
@@ -6,7 +15,9 @@ import {
   resolveChannelDisplay,
   resolveParticipantStatus,
   resolveProjectChannelBadgeSeed,
+  type ChannelDisplayInfo,
 } from '@/modules/group-chat/channelDisplay';
+import type { PendingChatImage } from '@/modules/group-chat/context/GroupChatContext';
 import {
   LEAGUE_BADGE_OPTION,
   parseProjectAvatar,
@@ -16,8 +27,18 @@ import {
   readChannelAvatar,
   resolveParticipantAvatarPokemonId,
 } from '@/modules/group-chat/GroupChatAvatar';
+import {
+  GroupChatMentionMenu,
+  type MentionCandidate,
+} from '@/modules/group-chat/GroupChatMentionMenu';
 import { getPokemonAvatarForTask } from '@/modules/group-chat/pokemonAvatars';
 import type { GroupChannelSummary, GroupMemberRecord } from '@/shared/types';
+import {
+  PixelAtIcon,
+  PixelCloseIcon,
+  PixelImageIcon,
+  PixelSendIcon,
+} from '@/shared/ui';
 
 export type ComposerBusyActor = {
   key: string;
@@ -303,6 +324,288 @@ export function GroupChatComposerCornerBrackets() {
         data-composer-corner="br"
         className="pointer-events-none absolute -bottom-[1px] -right-[1px] h-1.5 w-1.5 border-b-2 border-r-2 border-primary/85 opacity-0 transition-opacity group-focus-within/composer:opacity-100"
       />
+    </>
+  );
+}
+
+export type GroupChatComposerProps = {
+  activeChannel: GroupChannelSummary;
+  channelDisplay: ChannelDisplayInfo;
+  members: readonly GroupMemberRecord[];
+  agentAvatarIndex: AgentAvatarIndex;
+  busyChannelByMember: ReadonlyMap<string, string>;
+  busyStatus: ComposerBusyStatus | null;
+  isProjectGroup: boolean;
+  isMainGroup: boolean;
+  isTransparentAgentDm: boolean;
+  errorBannerMessage: string | null;
+  draft: string;
+  pendingImages: readonly PendingChatImage[];
+  isDraggingImages: boolean;
+  isSending: boolean;
+  canSendMessage: boolean;
+  mentionMenuOpen: boolean;
+  visibleMentionCandidates: MentionCandidate[];
+  safeMentionIndex: number;
+  textareaRef: RefObject<HTMLTextAreaElement>;
+  fileInputRef: RefObject<HTMLInputElement>;
+  onHighlightMention: (index: number) => void;
+  onSelectMention: (candidate: MentionCandidate) => void;
+  onDraftChange: (value: string, selectionStart: number | null) => void;
+  onSyncMentionAtCaret: (value: string, selectionStart: number | null) => void;
+  onCompositionStart: () => void;
+  onCompositionEnd: (value: string, selectionStart: number | null) => void;
+  onComposerKeyDown: (event: ReactKeyboardEvent<HTMLTextAreaElement>) => void;
+  onComposerPaste: (event: ReactClipboardEvent<HTMLTextAreaElement>) => void;
+  onComposerDragOver: (event: ReactDragEvent<HTMLDivElement>) => void;
+  onComposerDragLeave: (event: ReactDragEvent<HTMLDivElement>) => void;
+  onComposerDrop: (event: ReactDragEvent<HTMLDivElement>) => void;
+  onFileInputChange: (event: ReactChangeEvent<HTMLInputElement>) => void;
+  onPreviewPendingImage: (src: string, filename: string) => void;
+  onRemovePendingImage: (id: string) => void;
+  onTriggerAtMention: () => void;
+  onSend: () => void;
+};
+
+/** Bottom composer dock for GroupChatPanel: error strip, @mention popover, image drop/preview tray, textarea, and send controls. */
+export function GroupChatComposer({
+  activeChannel,
+  channelDisplay,
+  members,
+  agentAvatarIndex,
+  busyChannelByMember,
+  busyStatus,
+  isProjectGroup,
+  isMainGroup,
+  isTransparentAgentDm,
+  errorBannerMessage,
+  draft,
+  pendingImages,
+  isDraggingImages,
+  isSending,
+  canSendMessage,
+  mentionMenuOpen,
+  visibleMentionCandidates,
+  safeMentionIndex,
+  textareaRef,
+  fileInputRef,
+  onHighlightMention,
+  onSelectMention,
+  onDraftChange,
+  onSyncMentionAtCaret,
+  onCompositionStart,
+  onCompositionEnd,
+  onComposerKeyDown,
+  onComposerPaste,
+  onComposerDragOver,
+  onComposerDragLeave,
+  onComposerDrop,
+  onFileInputChange,
+  onPreviewPendingImage,
+  onRemovePendingImage,
+  onTriggerAtMention,
+  onSend,
+}: GroupChatComposerProps) {
+  return (
+    <>
+      {errorBannerMessage && (
+        <div className="border-t border-destructive/30 bg-destructive/10 px-5 py-1.5 text-xs text-destructive sm:px-6">
+          {errorBannerMessage}
+        </div>
+      )}
+
+      <footer className="shrink-0 bg-background px-5 pb-4 pt-7 sm:px-6">
+        <div className="relative">
+          {mentionMenuOpen && (
+            <GroupChatMentionMenu
+              candidates={visibleMentionCandidates}
+              highlightedIndex={safeMentionIndex}
+              onHighlight={onHighlightMention}
+              onSelect={onSelectMention}
+            />
+          )}
+
+          <div
+            data-testid="group-chat-composer-card"
+            onDragOver={onComposerDragOver}
+            onDragLeave={onComposerDragLeave}
+            onDrop={onComposerDrop}
+            className={`group/composer relative rounded-[4px] border bg-card transition-all focus-within:border-primary/70 focus-within:shadow-[2px_2px_0_0_hsl(var(--primary)/0.25)] ${
+              isDraggingImages
+                ? 'border-primary ring-2 ring-primary/25'
+                : 'border-border/75'
+            }`}
+          >
+            <GroupChatComposerNameplate
+              channel={activeChannel}
+              members={members}
+              agentAvatarIndex={agentAvatarIndex}
+              busyChannelByMember={busyChannelByMember}
+              busyStatus={busyStatus}
+            />
+            <GroupChatComposerCornerBrackets />
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept="image/png,image/jpeg,image/gif,image/webp"
+              multiple
+              aria-label="选择聊天图片"
+              data-testid="group-chat-image-input"
+              onChange={onFileInputChange}
+              className="hidden"
+            />
+
+            {pendingImages.length > 0 && (
+              <div
+                data-testid="group-chat-pending-images"
+                className="flex flex-wrap gap-2 px-3.5 pt-4"
+              >
+                {pendingImages.map((image) => (
+                  <div
+                    key={image.id}
+                    data-testid="group-chat-pending-image-item"
+                    data-upload-status={image.status}
+                    className="group relative h-16 w-16 overflow-hidden rounded-lg border border-border/70 bg-muted/40 shadow-sm"
+                  >
+                    {image.previewUrl ? (
+                      <button
+                        type="button"
+                        aria-label={`预览待发送图片 ${image.name}`}
+                        title="点击查看大图"
+                        onClick={() => onPreviewPendingImage(image.previewUrl, image.name)}
+                        className="block h-full w-full cursor-zoom-in"
+                      >
+                        <img
+                          src={image.previewUrl}
+                          alt={image.name}
+                          className={`h-full w-full object-cover ${
+                            image.status === 'uploading' ? 'opacity-60' : ''
+                          }`}
+                        />
+                      </button>
+                    ) : (
+                      <div className="flex h-full w-full items-center justify-center text-[10px] text-muted-foreground">
+                        图片
+                      </div>
+                    )}
+
+                    {image.status === 'uploading' && (
+                      <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-background/45">
+                        <PixelBusyMatrix className="h-3.5 w-3.5" />
+                      </div>
+                    )}
+
+                    {image.status === 'error' && (
+                      <div
+                        title={image.errorMessage || '上传失败'}
+                        className="pointer-events-none absolute inset-0 flex items-center justify-center bg-destructive/30 text-destructive-foreground"
+                      >
+                        <AlertCircle className="h-4 w-4" />
+                      </div>
+                    )}
+
+                    <button
+                      type="button"
+                      aria-label={`移除图片 ${image.name}`}
+                      title="移除图片"
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        onRemovePendingImage(image.id);
+                      }}
+                      className="absolute right-1 top-1 flex h-4 w-4 items-center justify-center rounded-sm bg-black/65 text-white transition-colors hover:bg-black/85"
+                    >
+                      <PixelCloseIcon className="h-2.5 w-2.5" />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            <textarea
+              ref={textareaRef}
+              aria-label="发送工作群消息"
+              rows={3}
+              value={draft}
+              onChange={(event) => {
+                onDraftChange(event.target.value, event.target.selectionStart);
+              }}
+              onPaste={onComposerPaste}
+              onClick={(event) => {
+                onSyncMentionAtCaret(event.currentTarget.value, event.currentTarget.selectionStart);
+              }}
+              onKeyUp={(event) => {
+                if (
+                  event.key === 'ArrowLeft'
+                  || event.key === 'ArrowRight'
+                  || event.key === 'Home'
+                  || event.key === 'End'
+                ) {
+                  onSyncMentionAtCaret(event.currentTarget.value, event.currentTarget.selectionStart);
+                }
+              }}
+              onCompositionStart={onCompositionStart}
+              onCompositionEnd={(event) => {
+                onCompositionEnd(event.currentTarget.value, event.currentTarget.selectionStart);
+              }}
+              onKeyDown={onComposerKeyDown}
+              placeholder={
+                isDraggingImages
+                  ? '松开即可上传图片…'
+                  : isProjectGroup
+                    ? `在 ${channelDisplay.title} 中发消息，输入 @ 提及项目成员，可粘贴截图，Enter 发送…`
+                    : isMainGroup
+                      ? '发消息到工作群，输入 @ 提及星期五或在线成员，可粘贴或拖放图片，Enter 发送…'
+                      : isTransparentAgentDm
+                        ? `在 ${channelDisplay.title} 中插话发消息，可粘贴截图，Enter 发送…`
+                        : `给 ${channelDisplay.title} 发消息，可粘贴截图，Enter 发送…`
+              }
+              className="max-h-[220px] min-h-[88px] w-full resize-none bg-transparent px-4 pb-2 pt-4 text-sm leading-relaxed text-foreground placeholder:text-muted-foreground/75 focus:outline-none"
+            />
+
+            <div className="flex items-center justify-between gap-2 px-3 pb-2.5 pt-1">
+              <div className="flex items-center gap-1">
+                <button
+                  type="button"
+                  aria-label="上传图片"
+                  title="上传图片（也支持 Cmd+V 粘贴截图或拖放）"
+                  onClick={() => fileInputRef.current?.click()}
+                  className="inline-flex h-7 items-center gap-1 rounded-lg px-2 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+                >
+                  <PixelImageIcon className="h-3.5 w-3.5" />
+                  <span>图片</span>
+                </button>
+
+                <button
+                  type="button"
+                  aria-label="插入 @"
+                  title="输入 @ 提及成员"
+                  onClick={onTriggerAtMention}
+                  className="inline-flex h-7 items-center gap-1 rounded-lg px-2 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+                >
+                  <PixelAtIcon className="h-3.5 w-3.5" />
+                  <span>提及</span>
+                </button>
+              </div>
+
+              <div className="flex items-center gap-2.5">
+                <span className="hidden text-[11px] text-muted-foreground/75 sm:inline">
+                  Enter 发送 · Shift+Enter 换行
+                </span>
+                <button
+                  type="button"
+                  disabled={!canSendMessage}
+                  onClick={onSend}
+                  aria-label="发送消息"
+                  className="friday-pixel-btn inline-flex h-8 items-center justify-center gap-1.5 bg-primary px-3 text-xs font-medium text-primary-foreground transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-35"
+                >
+                  {isSending ? <PixelBusyMatrix className="h-3 w-3 shrink-0" /> : <PixelSendIcon className="h-3.5 w-3.5" />}
+                  <span>发送</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </footer>
     </>
   );
 }

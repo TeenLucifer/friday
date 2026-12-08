@@ -1,0 +1,407 @@
+import { Eye, FileText, Folder, PanelLeft, WifiOff } from 'lucide-react';
+
+import type { AgentAvatarIndex } from '@/modules/group-chat/agentAvatarIndex';
+import {
+  formatOwnerDisplayName,
+  resolveProjectChannelBadgeSeed,
+  type ChannelDisplayInfo,
+} from '@/modules/group-chat/channelDisplay';
+import {
+  GroupChannelAvatar,
+  ProjectAvatar,
+  readChannelAvatar,
+} from '@/modules/group-chat/GroupChatAvatar';
+import type { OpenMessageTerminalTarget } from '@/modules/group-chat/GroupChatMessageCard';
+import { FeishuChannelSyncButton } from '@/modules/im-bridge';
+import { SessionInlineRenameControl, TaskContextQuickActions } from '@/modules/tasks';
+import { COORDINATOR_TASK_ID, LOCAL_NODE_ID } from '@/shared/nodeRouting';
+import type {
+  GroupChannelParticipant,
+  GroupChannelSummary,
+  GroupMemberRecord,
+  LLMProvider,
+} from '@/shared/types';
+import {
+  PixelBusyMatrix,
+  PixelChevronsLeftIcon,
+  PixelPinIcon,
+  PixelPinOffIcon,
+  PixelTerminalIcon,
+} from '@/shared/ui';
+
+export type PrimaryDmTargetInfo = {
+  taskId: string;
+  nodeId: string;
+  sessionId: string | null;
+  provider: LLMProvider | null;
+  isOwner: boolean;
+  taskTitle: string;
+  sessionLabel: string | null;
+  hasExplicitLabel: boolean;
+  hasResolvedTask: boolean;
+};
+
+export type DmPersonalContextInfo = {
+  nodeId: string;
+  isRemote: boolean;
+  workspaceDir: string;
+  cleanWorkspaceDir: string;
+  label: string;
+};
+
+export type GroupChatHeaderProps = {
+  activeChannel: GroupChannelSummary;
+  activeChannelId: string;
+  channelDisplay: ChannelDisplayInfo;
+  headerSubtitle: string;
+  members: readonly GroupMemberRecord[];
+  agentAvatarIndex: AgentAvatarIndex;
+  busyChannelByMember: ReadonlyMap<string, string>;
+  agentParticipants: readonly GroupChannelParticipant[];
+  isProjectGroup: boolean;
+  isArchivedProjectGroup: boolean;
+  isGroupChannel: boolean;
+  isTransparentAgentDm: boolean;
+  isActiveDmPinned: boolean;
+  membersSidebarOpen: boolean;
+  mobileChannelsOpen: boolean;
+  connectionStatus: 'connecting' | 'connected' | 'disconnected';
+  projectGroupTarget: { taskId: string; nodeId: string } | null;
+  primaryDmTarget: PrimaryDmTargetInfo | null;
+  dmPersonalContext: DmPersonalContextInfo | null;
+  isDmPersonalDirActive: boolean;
+  onToggleMobileChannels: () => void;
+  onOpenProjectAvatarPicker: () => void;
+  onRefreshMembersAndChannels: () => void;
+  onToggleRepoDrawer: (target: { name: string; path: string; nodeId?: string }) => void;
+  onOpenTaskFile: (filePath: string, nodeId: string) => void;
+  onOpenImSettings: () => void;
+  onToggleMembersSidebar: () => void;
+  onToggleChannelPin: (channelId: string) => void;
+  onOpenMessageTerminal: (target: OpenMessageTerminalTarget) => void;
+};
+
+/** Top channel bar for GroupChatPanel: avatar/title, project/DM quick actions, pin/members/terminal controls, and socket warning. */
+export function GroupChatHeader({
+  activeChannel,
+  activeChannelId,
+  channelDisplay,
+  headerSubtitle,
+  members,
+  agentAvatarIndex,
+  busyChannelByMember,
+  agentParticipants,
+  isProjectGroup,
+  isArchivedProjectGroup,
+  isGroupChannel,
+  isTransparentAgentDm,
+  isActiveDmPinned,
+  membersSidebarOpen,
+  mobileChannelsOpen,
+  connectionStatus,
+  projectGroupTarget,
+  primaryDmTarget,
+  dmPersonalContext,
+  isDmPersonalDirActive,
+  onToggleMobileChannels,
+  onOpenProjectAvatarPicker,
+  onRefreshMembersAndChannels,
+  onToggleRepoDrawer,
+  onOpenTaskFile,
+  onOpenImSettings,
+  onToggleMembersSidebar,
+  onToggleChannelPin,
+  onOpenMessageTerminal,
+}: GroupChatHeaderProps) {
+  return (
+    <header className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-border/60 bg-background/95 px-4">
+      <div className="flex min-w-0 shrink items-center gap-2.5">
+        <button
+          type="button"
+          data-testid="mobile-chat-channels-toggle"
+          aria-label="切换会话"
+          aria-expanded={mobileChannelsOpen}
+          title="切换会话"
+          onClick={onToggleMobileChannels}
+          className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-lg transition-colors md:hidden ${
+            mobileChannelsOpen
+              ? 'bg-primary/10 text-primary hover:bg-primary/15'
+              : 'text-muted-foreground hover:bg-accent hover:text-foreground'
+          }`}
+        >
+          <PanelLeft className="h-4 w-4" />
+        </button>
+
+        {isProjectGroup ? (
+          <button
+            type="button"
+            data-testid="project-group-avatar-trigger"
+            title="点击更换项目群头像"
+            aria-label="更换项目群头像"
+            onClick={onOpenProjectAvatarPicker}
+            className="inline-flex shrink-0 cursor-pointer items-center justify-center rounded-md p-0.5 transition-transform hover:scale-105 hover:bg-accent/70 focus:outline-none focus-visible:ring-2 focus-visible:ring-primary/50"
+          >
+            <ProjectAvatar
+              avatar={readChannelAvatar(activeChannel as typeof activeChannel & { avatar?: string | null })}
+              seed={resolveProjectChannelBadgeSeed(activeChannel)}
+              label={channelDisplay.title}
+              size="sm"
+              dimmed={isArchivedProjectGroup}
+            />
+          </button>
+        ) : (
+          <GroupChannelAvatar
+            channel={activeChannel}
+            members={members}
+            agentAvatarIndex={agentAvatarIndex}
+            busyChannelByMember={busyChannelByMember}
+            size="sm"
+          />
+        )}
+
+        <div className="min-w-0">
+          <div className="flex items-center gap-1.5">
+            {primaryDmTarget?.sessionId && primaryDmTarget.sessionLabel ? (
+              <h2
+                data-testid="chat-active-channel-title"
+                className="flex min-w-0 items-center text-[13px] font-semibold text-foreground"
+              >
+                {primaryDmTarget.isOwner
+                  && primaryDmTarget.sessionLabel.trim() !== primaryDmTarget.taskTitle.trim()
+                  && !/^星期五(?:\s*[·-]|$)/.test(primaryDmTarget.sessionLabel.trim()) && (
+                  <span className="max-w-[140px] shrink-0 truncate">
+                    {primaryDmTarget.taskTitle}
+                    {' · '}
+                  </span>
+                )}
+                <SessionInlineRenameControl
+                  taskId={primaryDmTarget.taskId}
+                  nodeId={primaryDmTarget.nodeId}
+                  sessionId={primaryDmTarget.sessionId}
+                  provider={primaryDmTarget.provider}
+                  currentLabel={
+                    primaryDmTarget.isOwner && /^星期五\s*[·-]/.test(primaryDmTarget.sessionLabel.trim())
+                      ? formatOwnerDisplayName(primaryDmTarget.sessionLabel)
+                      : primaryDmTarget.sessionLabel
+                  }
+                  hasExplicitLabel={primaryDmTarget.hasExplicitLabel}
+                  fallbackTitle={primaryDmTarget.sessionId.slice(0, 12)}
+                  testIdPrefix="chat-header-session-rename"
+                  triggerClassName="px-0.5 py-0 text-[13px] font-semibold text-foreground hover:bg-accent/70"
+                  inputClassName="h-5 w-36 max-w-[180px] text-xs font-normal"
+                  onRenamed={onRefreshMembersAndChannels}
+                />
+              </h2>
+            ) : (
+              <h2
+                data-testid="chat-active-channel-title"
+                className="truncate text-[13px] font-semibold text-foreground"
+              >
+                {channelDisplay.title}
+              </h2>
+            )}
+            {isArchivedProjectGroup && (
+              <span
+                data-testid="chat-header-archived-badge"
+                className="shrink-0 rounded-[2px] border border-border/80 bg-muted/85 px-1.5 py-0.5 text-[10px] font-medium leading-none text-muted-foreground"
+              >
+                已结项
+              </span>
+            )}
+            {channelDisplay.badge && (
+              <span className="shrink-0 rounded bg-muted px-1 py-0.5 text-[9px] font-medium text-muted-foreground">
+                {channelDisplay.badge}
+              </span>
+            )}
+          </div>
+          <p className="flex items-center gap-1 truncate text-[11px] text-muted-foreground">
+            {isTransparentAgentDm && <Eye className="h-3 w-3 shrink-0 text-primary/75" />}
+            <span className="truncate">{headerSubtitle}</span>
+          </p>
+        </div>
+      </div>
+
+      <div className="flex min-w-0 shrink items-center gap-2">
+        {isProjectGroup && projectGroupTarget && (
+          <TaskContextQuickActions
+            taskId={projectGroupTarget.taskId}
+            nodeId={projectGroupTarget.nodeId}
+            popoverAlign="right"
+            mode="project"
+            className="hidden min-w-0 justify-end sm:flex"
+          />
+        )}
+
+        {!isGroupChannel && dmPersonalContext && (
+          <div
+            data-testid="agent-context-quick-actions"
+            className="hidden min-w-0 shrink-0 items-center gap-1 sm:flex"
+          >
+            <button
+              type="button"
+              onClick={() =>
+                onToggleRepoDrawer(
+                  dmPersonalContext.isRemote
+                    ? {
+                        name: dmPersonalContext.label,
+                        path: dmPersonalContext.workspaceDir,
+                        nodeId: dmPersonalContext.nodeId,
+                      }
+                    : {
+                        name: dmPersonalContext.label,
+                        path: dmPersonalContext.workspaceDir,
+                      },
+                )
+              }
+              title={`打开个人目录：${dmPersonalContext.workspaceDir}`}
+              className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 font-mono text-[10px] transition-colors ${
+                isDmPersonalDirActive
+                  ? 'border-primary bg-primary/15 text-primary'
+                  : 'border-border/80 bg-card text-muted-foreground hover:border-primary/50 hover:text-foreground'
+              }`}
+            >
+              <Folder className="h-2.5 w-2.5 shrink-0" />
+              个人目录
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                const agentsPath = `${dmPersonalContext.cleanWorkspaceDir}/AGENTS.md`;
+                onOpenTaskFile(agentsPath, dmPersonalContext.nodeId || LOCAL_NODE_ID);
+              }}
+              title={`${dmPersonalContext.cleanWorkspaceDir}/AGENTS.md`}
+              className="inline-flex items-center gap-1 rounded border border-border/80 bg-card px-1.5 py-0.5 text-[10px] text-muted-foreground transition-colors hover:border-primary/50 hover:text-foreground"
+            >
+              <FileText className="h-2.5 w-2.5 shrink-0" />
+              AGENTS.md
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                const memoryPath = `${dmPersonalContext.cleanWorkspaceDir}/memory.md`;
+                onOpenTaskFile(memoryPath, dmPersonalContext.nodeId || LOCAL_NODE_ID);
+              }}
+              title={`${dmPersonalContext.cleanWorkspaceDir}/memory.md`}
+              className="inline-flex items-center gap-1 rounded border border-border/80 bg-card px-1.5 py-0.5 text-[10px] text-muted-foreground transition-colors hover:border-primary/50 hover:text-foreground"
+            >
+              <FileText className="h-2.5 w-2.5 shrink-0" />
+              memory
+            </button>
+          </div>
+        )}
+
+        <div className="flex shrink-0 items-center gap-1.5">
+          <FeishuChannelSyncButton
+            channel={activeChannel}
+            onOpenImSettings={onOpenImSettings}
+          />
+
+          {isGroupChannel && !membersSidebarOpen && (
+            <button
+              type="button"
+              data-testid="group-chat-toggle-members-sidebar"
+              aria-label="展开群成员"
+              title="展开群成员"
+              onClick={onToggleMembersSidebar}
+              className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+            >
+              <PixelChevronsLeftIcon className="h-3.5 w-3.5" />
+            </button>
+          )}
+
+          {!isGroupChannel && (
+            <button
+              type="button"
+              data-testid="chat-header-pin-button"
+              aria-pressed={isActiveDmPinned}
+              aria-label={isActiveDmPinned ? '取消置顶单聊' : '置顶单聊'}
+              title={isActiveDmPinned ? '取消置顶' : '置顶单聊'}
+              onClick={() => onToggleChannelPin(activeChannelId)}
+              className={`inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md border transition-colors ${
+                isActiveDmPinned
+                  ? 'border-primary/40 bg-primary/10 text-primary hover:bg-primary/15'
+                  : 'border-border/65 bg-card/80 text-muted-foreground hover:border-border hover:bg-accent hover:text-foreground'
+              }`}
+            >
+              {isActiveDmPinned ? <PixelPinOffIcon className="h-3.5 w-3.5" /> : <PixelPinIcon className="h-3.5 w-3.5" />}
+            </button>
+          )}
+
+          {!isGroupChannel && agentParticipants.length === 1 && agentParticipants[0].taskId && (
+            <button
+              type="button"
+              data-testid="chat-header-open-terminal"
+              title={`打开 ${channelDisplay.title} 终端 CLI`}
+              aria-label={`打开 ${channelDisplay.title} 终端 CLI`}
+              onClick={() =>
+                onOpenMessageTerminal({
+                  taskId: agentParticipants[0].taskId!,
+                  nodeId: agentParticipants[0].nodeId || LOCAL_NODE_ID,
+                  sessionId: agentParticipants[0].sessionId ?? null,
+                  label: agentParticipants[0].sessionLabel || agentParticipants[0].label || channelDisplay.title,
+                })
+              }
+              className="inline-flex h-7 shrink-0 items-center gap-1 rounded-md border border-border/65 bg-card/80 px-2 text-[11px] font-medium text-muted-foreground transition-colors hover:border-border hover:bg-accent hover:text-foreground"
+            >
+              <PixelTerminalIcon className="h-3.5 w-3.5 shrink-0" />
+              <span>终端</span>
+            </button>
+          )}
+
+          {!isGroupChannel && agentParticipants.length >= 2 && (
+            <div className="flex shrink-0 items-center gap-1">
+              {agentParticipants
+                .filter((participant) => Boolean(participant.taskId))
+                .map((participant) => {
+                  const isOwnerParticipant = participant.kind === 'owner' || participant.taskId === COORDINATOR_TASK_ID;
+                  const shortLabel = isOwnerParticipant
+                    ? formatOwnerDisplayName(participant.sessionLabel)
+                    : participant.sessionLabel?.trim() || participant.taskTitle?.trim() || participant.label || participant.taskId!;
+                  return (
+                    <button
+                      key={participant.key}
+                      type="button"
+                      data-testid={`chat-header-open-terminal-${participant.taskId}-${participant.sessionId || 'task'}`}
+                      title={`打开 ${shortLabel} 终端 CLI`}
+                      aria-label={`打开 ${shortLabel} 终端 CLI`}
+                      onClick={() =>
+                        onOpenMessageTerminal({
+                          taskId: participant.taskId!,
+                          nodeId: participant.nodeId || LOCAL_NODE_ID,
+                          sessionId: participant.sessionId ?? null,
+                          label: shortLabel,
+                        })
+                      }
+                      className="inline-flex h-7 max-w-[132px] shrink-0 items-center gap-1 rounded-md border border-border/65 bg-card/80 px-2 text-[11px] font-medium text-muted-foreground transition-colors hover:border-border hover:bg-accent hover:text-foreground"
+                    >
+                      <PixelTerminalIcon className="h-3 w-3 shrink-0" />
+                      <span className="truncate">{shortLabel}</span>
+                    </button>
+                  );
+                })}
+            </div>
+          )}
+
+          {connectionStatus !== 'connected' && (
+            <div
+              data-testid="chat-connection-warning"
+              role="status"
+              className={`inline-flex shrink-0 items-center gap-1 rounded-sm px-2 py-0.5 text-[11px] font-medium ${
+                connectionStatus === 'disconnected'
+                  ? 'bg-destructive/15 text-destructive'
+                  : 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
+              }`}
+            >
+              {connectionStatus === 'disconnected' ? (
+                <WifiOff className="h-3 w-3 shrink-0" />
+              ) : (
+                <PixelBusyMatrix className="h-2.5 w-2.5 shrink-0" />
+              )}
+              <span>{connectionStatus === 'disconnected' ? '连接中断' : '连接中…'}</span>
+            </div>
+          )}
+        </div>
+      </div>
+    </header>
+  );
+}

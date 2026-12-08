@@ -1,0 +1,161 @@
+import { Archive, ArchiveRestore, Trash2 } from 'lucide-react';
+
+import type { BoardTaskStatus, TaskCloseMode } from '@/modules/tasks/utils/taskBoardApi';
+import { PixelBusyMatrix } from '@/shared/ui';
+
+export type TaskFooterActionsProps = {
+  taskId: string;
+  taskTitle: string;
+  isTopLevelProject: boolean;
+  safeStatus: BoardTaskStatus;
+  deleteConfirmOpen: boolean;
+  deletingTask: boolean;
+  closePanelOpen: boolean;
+  closingMode: TaskCloseMode | null;
+  onOpenDeleteConfirm: () => void;
+  onCancelDeleteConfirm: () => void;
+  onConfirmDelete: () => void;
+  onOpenClosePanel: () => void;
+  onCancelClosePanel: () => void;
+  onCloseProject: (mode: TaskCloseMode) => void;
+  onRestoreArchived: (taskId: string) => void;
+};
+
+/** Bottom lifecycle footer inside TaskDetailDrawer: 2-step delete confirmation, close/archive choices, and restore action. */
+export function TaskFooterActions({
+  taskId,
+  taskTitle,
+  isTopLevelProject,
+  safeStatus,
+  deleteConfirmOpen,
+  deletingTask,
+  closePanelOpen,
+  closingMode,
+  onOpenDeleteConfirm,
+  onCancelDeleteConfirm,
+  onConfirmDelete,
+  onOpenClosePanel,
+  onCancelClosePanel,
+  onCloseProject,
+  onRestoreArchived,
+}: TaskFooterActionsProps) {
+  return (
+    <div className="shrink-0 space-y-2 border-t border-border bg-background/50 px-4 py-3">
+      {deleteConfirmOpen ? (
+        <div
+          data-testid="drawer-delete-confirm"
+          className="space-y-2.5 rounded border border-destructive/45 bg-destructive/5 p-2.5"
+        >
+          <p className="text-[11px] leading-relaxed text-destructive">
+            {isTopLevelProject
+              ? `确认删除项目「${taskTitle}」？将同时移除项目目录与关联记录，此操作不可撤销。`
+              : `确认删除子任务「${taskTitle}」？此操作不可撤销。`}
+          </p>
+          <div className="flex items-center justify-end gap-2">
+            <button
+              type="button"
+              data-testid="drawer-delete-cancel"
+              disabled={deletingTask}
+              onClick={onCancelDeleteConfirm}
+              className="rounded border border-border bg-background px-2.5 py-1 text-[11px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:opacity-50"
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              data-testid="drawer-delete-confirm-btn"
+              disabled={deletingTask}
+              onClick={onConfirmDelete}
+              className="inline-flex items-center gap-1 rounded bg-destructive px-2.5 py-1 text-[11px] font-medium text-destructive-foreground transition-opacity hover:opacity-90 disabled:opacity-50"
+            >
+              {deletingTask ? (
+                <PixelBusyMatrix className="h-2.5 w-2.5 shrink-0" />
+              ) : (
+                <Trash2 className="h-3 w-3" />
+              )}
+              <span>{deletingTask ? '删除中…' : '确认删除'}</span>
+            </button>
+          </div>
+        </div>
+      ) : isTopLevelProject && closePanelOpen ? (
+        <div data-testid="drawer-close-confirm" className="space-y-2 rounded border border-border bg-card p-2.5">
+          <div className="flex items-center justify-between text-[11px] font-medium text-foreground">
+            <span>选择结项归档方式</span>
+            <button
+              type="button"
+              onClick={onCancelClosePanel}
+              className="text-muted-foreground hover:text-foreground"
+            >
+              取消
+            </button>
+          </div>
+          <div className="flex flex-col gap-1.5">
+            <button
+              type="button"
+              disabled={closingMode !== null}
+              data-testid="drawer-close-summarize"
+              onClick={() => onCloseProject('summarize_and_archive')}
+              className="friday-pixel-btn inline-flex items-center justify-center gap-1.5 bg-primary px-3 py-1.5 text-xs font-medium text-primary-foreground disabled:opacity-50"
+            >
+              {closingMode === 'summarize_and_archive' && (
+                <PixelBusyMatrix className="h-2.5 w-2.5 shrink-0" />
+              )}
+              通知成员沉淀总结并归档
+            </button>
+            <button
+              type="button"
+              disabled={closingMode !== null}
+              data-testid="drawer-close-archive-only"
+              onClick={() => onCloseProject('archive_only')}
+              className="inline-flex items-center justify-center gap-1.5 rounded border border-border bg-background px-3 py-1.5 text-xs font-medium text-muted-foreground transition-colors hover:border-foreground/40 hover:text-foreground disabled:opacity-50"
+            >
+              {closingMode === 'archive_only' ? (
+                <PixelBusyMatrix className="h-2.5 w-2.5 shrink-0" />
+              ) : (
+                <Archive className="h-3.5 w-3.5" />
+              )}
+              直接解绑归档
+            </button>
+          </div>
+        </div>
+      ) : (
+        <div className="flex items-center gap-2">
+          {isTopLevelProject && (
+            safeStatus === 'archived' ? (
+              <button
+                type="button"
+                onClick={() => onRestoreArchived(taskId)}
+                className="inline-flex flex-1 items-center justify-center gap-1.5 rounded border border-border bg-card px-3 py-1.5 text-xs font-medium text-foreground transition-colors hover:border-primary/50 hover:text-primary"
+              >
+                <ArchiveRestore className="h-3.5 w-3.5" />
+                恢复到已完成
+              </button>
+            ) : (
+              <button
+                type="button"
+                data-testid="drawer-close-project-btn"
+                onClick={onOpenClosePanel}
+                className="inline-flex flex-1 items-center justify-center gap-1.5 rounded border border-border bg-card px-3 py-1.5 text-xs font-medium text-muted-foreground transition-colors hover:border-amber-500/60 hover:text-foreground"
+              >
+                <Archive className="h-3.5 w-3.5" />
+                结项归档
+              </button>
+            )
+          )}
+
+          <button
+            type="button"
+            data-testid="drawer-delete-task-btn"
+            onClick={onOpenDeleteConfirm}
+            className={`inline-flex items-center justify-center gap-1.5 rounded border border-border bg-card px-3 py-1.5 text-xs font-medium text-muted-foreground transition-colors hover:border-destructive/60 hover:bg-destructive/10 hover:text-destructive ${
+              isTopLevelProject ? 'shrink-0' : 'w-full'
+            }`}
+          >
+            <Trash2 className="h-3.5 w-3.5" />
+            <span>{isTopLevelProject ? '删除项目' : '删除子任务'}</span>
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}

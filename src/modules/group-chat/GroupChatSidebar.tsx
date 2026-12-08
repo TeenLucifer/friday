@@ -1,20 +1,5 @@
-import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import type {
-  ChangeEvent as ReactChangeEvent,
-  ClipboardEvent as ReactClipboardEvent,
-  DragEvent as ReactDragEvent,
-  KeyboardEvent as ReactKeyboardEvent,
-  PointerEvent as ReactPointerEvent,
-} from 'react';
-import {
-  AlertCircle,
-  ArrowDown,
-  Eye,
-  FileText,
-  Folder,
-  PanelLeft,
-  WifiOff,
-} from 'lucide-react';
+import { Fragment, memo, useCallback, useMemo, useState } from 'react';
+import { ArrowDown } from 'lucide-react';
 
 import {
   lookupAuthoritativeAgentMeta,
@@ -26,7 +11,6 @@ import {
   resolveMessageArtifactTarget,
 } from '@/modules/group-chat/artifactRouting';
 import {
-  formatOwnerDisplayName,
   isArchivedProjectChannel,
   isProjectGroupChannel,
   resolveBusyChannelByMember,
@@ -35,72 +19,49 @@ import {
   resolveProjectChannelTarget,
 } from '@/modules/group-chat/channelDisplay';
 import {
-  CHAT_IMAGE_MAX_BYTES,
-  CHAT_IMAGE_MAX_COUNT,
-  extractImageFilesFromTransfer,
-} from '@/modules/group-chat/chatImageAssets';
-import {
-  EMPTY_CHANNEL_DRAFT,
   GROUP_MAIN_CHANNEL_ID,
   useGroupChat,
-  useGroupChatDrafts,
-  type PendingChatImage,
 } from '@/modules/group-chat/context/GroupChatContext';
 import {
-  GroupChannelAvatar,
-  ProjectAvatar,
   readAvatarPokemonId,
   readChannelAvatar,
 } from '@/modules/group-chat/GroupChatAvatar';
-import { PokemonAvatarPickerModal } from '@/modules/group-chat/PokemonAvatarPickerModal';
+import { GroupChatChannelSidebar } from '@/modules/group-chat/GroupChatChannelSidebar';
 import {
-  GroupChatComposerCornerBrackets,
-  GroupChatComposerNameplate,
+  GroupChatComposer,
+  type ComposerBusyActor,
 } from '@/modules/group-chat/GroupChatComposer';
 import {
-  ImageLightboxModal,
-  PixelAtIcon,
-  PixelBusyMatrix,
-  PixelChevronsLeftIcon,
-  PixelCloseIcon,
-  PixelDinoMark,
-  PixelImageIcon,
-  PixelPinIcon,
-  PixelPinOffIcon,
-  PixelSendIcon,
-  PixelTerminalIcon,
-} from '@/shared/ui';
-import { GroupChatChannelSidebar } from '@/modules/group-chat/GroupChatChannelSidebar';
+  GroupChatHeader,
+  type DmPersonalContextInfo,
+  type PrimaryDmTargetInfo,
+} from '@/modules/group-chat/GroupChatHeader';
 import { GroupChatMembersSidebar } from '@/modules/group-chat/GroupChatMembersSidebar';
-import {
-  buildMentionCandidates,
-  filterMentionCandidates,
-  findActiveMentionQuery,
-  formatMentionDisplayName,
-  GroupChatMentionMenu,
-  type ActiveMentionQuery,
-  type MentionCandidate,
-} from '@/modules/group-chat/GroupChatMentionMenu';
-import { groupSessionMembersByTask, type SessionMemberItem } from '@/modules/group-chat/taskMemberAggregation';
+import { formatMentionDisplayName } from '@/modules/group-chat/GroupChatMentionMenu';
 import { GroupChatMessageCard, type OpenMessageTerminalTarget } from '@/modules/group-chat/GroupChatMessageCard';
+import { useChatComposer } from '@/modules/group-chat/hooks/useChatComposer';
+import { useChatScrollAnchor } from '@/modules/group-chat/hooks/useChatScrollAnchor';
 import { usePinnedDmChannels } from '@/modules/group-chat/pinnedChannelsStore';
-import { FeishuChannelSyncButton } from '@/modules/im-bridge';
+import { PokemonAvatarPickerModal } from '@/modules/group-chat/PokemonAvatarPickerModal';
+import { groupSessionMembersByTask, type SessionMemberItem } from '@/modules/group-chat/taskMemberAggregation';
 import { useNodes } from '@/modules/nodes';
-import { SessionInlineRenameControl, TaskContextQuickActions, useTasks } from '@/modules/tasks';
+import { useTasks } from '@/modules/tasks';
 import { api, readApiErrorMessage } from '@/shared/api';
 import {
   COORDINATOR_TASK_ID,
   isRemoteNodeId,
   LOCAL_NODE_ID,
   normalizeNodeId,
+  normalizePathKey,
   toSupportedProvider,
 } from '@/shared/nodeRouting';
 import type { GroupMessage } from '@/shared/types';
+import {
+  ImageLightboxModal,
+  PixelBusyMatrix,
+  PixelDinoMark,
+} from '@/shared/ui';
 
-const BOTTOM_THRESHOLD_PX = 48;
-const AWAY_FROM_BOTTOM_THRESHOLD_PX = 240;
-const TOP_AUTOLOAD_THRESHOLD_PX = 80;
-const TOP_AUTOLOAD_COOLDOWN_MS = 150;
 const ALL_HISTORY_HINT_MIN_COUNT = 10;
 const CONSECUTIVE_GROUP_WINDOW_MS = 3 * 60 * 1_000;
 const TIME_DIVIDER_GAP_MS = 5 * 60 * 1_000;
@@ -128,13 +89,6 @@ function writeStoredMembersSidebarCollapsed(collapsed: boolean): void {
     // Ignore storage quota or private-browsing errors.
   }
 }
-
-type PendingScrollAnchor = {
-  channelId: string;
-  prevScrollHeight: number;
-  prevScrollTop: number;
-  prevFirstId: number | null;
-};
 
 export type GroupChatPanelProps = {
   /** Whether the hosting Dockview tab is currently visible/active (controls auto-scroll & read clearing). */
@@ -195,12 +149,6 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
     sendMessage,
     markRead,
   } = useGroupChat();
-  const {
-    draftsByChannel,
-    setChannelDraftText,
-    setChannelDraftImages,
-    clearChannelDraft,
-  } = useGroupChatDrafts();
   const { nodes: workbenchNodes } = useNodes();
   const {
     tasks,
@@ -243,102 +191,6 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
   const [mobileChannelsOpen, setMobileChannelsOpen] = useState(false);
   // Controls the universal avatar picker modal when clicking the project group header avatar.
   const [projectAvatarPickerOpen, setProjectAvatarPickerOpen] = useState(false);
-  // Active channel's isolated composer draft (text + pending images) hosted in GroupChatContext.
-  const activeDraftEntry = draftsByChannel[activeChannelId] ?? EMPTY_CHANNEL_DRAFT;
-  const draft = activeDraftEntry.text;
-  const pendingImages = activeDraftEntry.pendingImages;
-  // Channel-scoped transient states auto-reset synchronously when switching activeChannelId.
-  const [previewPendingImageState, setPreviewPendingImageState] = useState<{
-    channelId: string;
-    src: string;
-    filename: string;
-  } | null>(null);
-  const previewPendingImage = previewPendingImageState?.channelId === activeChannelId
-    ? previewPendingImageState
-    : null;
-  const [uploadErrorState, setUploadErrorState] = useState<{
-    channelId: string;
-    message: string;
-  } | null>(null);
-  const uploadError = uploadErrorState?.channelId === activeChannelId
-    ? uploadErrorState.message
-    : null;
-  // Highlights the floating composer card while dragging image files over it.
-  const [isDraggingImages, setIsDraggingImages] = useState(false);
-  // Active `@query` trigger detected at current textarea caret (scoped to current channel).
-  const [activeMentionState, setActiveMentionState] = useState<{
-    channelId: string;
-    mention: ActiveMentionQuery;
-  } | null>(null);
-  const activeMention = activeMentionState?.channelId === activeChannelId
-    ? activeMentionState.mention
-    : null;
-  // Keyboard-highlighted index inside the floating @mention menu.
-  const [mentionIndex, setMentionIndex] = useState(0);
-  // Shows the floating jump-to-bottom pill when the user scrolls up past one viewport.
-  const [isAwayFromBottom, setIsAwayFromBottom] = useState(false);
-  // Counts newly arrived messages in the active channel while the user is reading older history.
-  const [pendingNewCount, setPendingNewCount] = useState(0);
-
-  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
-  const messageListInnerRef = useRef<HTMLDivElement | null>(null);
-  const topSentinelRef = useRef<HTMLDivElement | null>(null);
-  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
-  const fileInputRef = useRef<HTMLInputElement | null>(null);
-  const activeChannelIdRef = useRef<string>(activeChannelId);
-  const draftsByChannelRef = useRef(draftsByChannel);
-  const isAtBottomRef = useRef(true);
-  const hasUserScrolledRef = useRef(false);
-  const isProgrammaticScrollRef = useRef(false);
-  const programmaticScrollFrameRef = useRef<number | null>(null);
-  const lastProgrammaticScrollTopRef = useRef<number | null>(null);
-  const lastAutoLoadAtRef = useRef(0);
-  const pendingAnchorRef = useRef<PendingScrollAnchor | null>(null);
-  const prevTailRef = useRef<{ channelId: string; latestId: number }>({
-    channelId: activeChannelId,
-    latestId: 0,
-  });
-  const isSmoothScrollingBottomRef = useRef(false);
-  const smoothScrollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const isComposingRef = useRef(false);
-  const lastMarkedByChannelRef = useRef<Record<string, number>>({});
-  const selectedMentionsByChannelRef = useRef<
-    Record<string, Array<{ displayToken: string; mentionTarget: string }>>
-  >({});
-
-  useEffect(() => {
-    activeChannelIdRef.current = activeChannelId;
-  }, [activeChannelId]);
-
-  useEffect(() => {
-    draftsByChannelRef.current = draftsByChannel;
-  }, [draftsByChannel]);
-
-  const setActiveMention = useCallback(
-    (mention: ActiveMentionQuery | null) => {
-      setActiveMentionState(mention ? { channelId: activeChannelIdRef.current, mention } : null);
-    },
-    [],
-  );
-
-  const setUploadError = useCallback((message: string | null, channelId?: string) => {
-    const targetId = channelId ?? activeChannelIdRef.current;
-    setUploadErrorState(message ? { channelId: targetId, message } : null);
-  }, []);
-
-  useEffect(
-    () => () => {
-      if (smoothScrollTimerRef.current) {
-        clearTimeout(smoothScrollTimerRef.current);
-        smoothScrollTimerRef.current = null;
-      }
-      if (programmaticScrollFrameRef.current !== null && typeof window !== 'undefined') {
-        window.cancelAnimationFrame(programmaticScrollFrameRef.current);
-        programmaticScrollFrameRef.current = null;
-      }
-    },
-    [],
-  );
 
   const { isPinned: isChannelPinned, togglePin: toggleChannelPin } = usePinnedDmChannels();
   const [membersSidebarCollapsed, setMembersSidebarCollapsed] = useState<boolean>(
@@ -355,6 +207,7 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
     setMembersSidebarCollapsed(true);
     writeStoredMembersSidebarCollapsed(true);
   }, []);
+
   const isProjectGroup = isProjectGroupChannel(activeChannel);
   const isArchivedProjectGroup = isArchivedProjectChannel(activeChannel);
   const isGroupChannel =
@@ -368,325 +221,39 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
     [members, unassignedTasks],
   );
 
-  const allMentionCandidates = useMemo(
-    () =>
-      buildMentionCandidates({
-        activeChannel,
-        members,
-        unassignedTasks,
-        agentAvatarIndex,
-      }),
-    [activeChannel, agentAvatarIndex, members, unassignedTasks],
-  );
+  const scroll = useChatScrollAnchor({
+    activeChannelId,
+    effectiveActive,
+    messages,
+    hasMore,
+    isLoading,
+    isLoadingOlder,
+    activeChannelUnread: activeChannel.unreadCount ?? 0,
+    loadOlderMessages,
+    markRead,
+  });
 
-  const visibleMentionCandidates = useMemo(
-    () => (activeMention ? filterMentionCandidates(allMentionCandidates, activeMention.query) : []),
-    [activeMention, allMentionCandidates],
-  );
-
-  const mentionMenuOpen = Boolean(activeMention && visibleMentionCandidates.length > 0);
-  const safeMentionIndex = mentionMenuOpen
-    ? Math.min(mentionIndex, visibleMentionCandidates.length - 1)
-    : 0;
-
-  const latestMessageId = messages[messages.length - 1]?.id ?? 0;
-  const activeChannelUnread = activeChannel.unreadCount ?? 0;
-
-  const markProgrammaticScroll = useCallback((el: HTMLDivElement) => {
-    isProgrammaticScrollRef.current = true;
-    lastProgrammaticScrollTopRef.current = el.scrollTop;
-    if (programmaticScrollFrameRef.current !== null && typeof window !== 'undefined') {
-      window.cancelAnimationFrame(programmaticScrollFrameRef.current);
-    }
-    if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
-      programmaticScrollFrameRef.current = window.requestAnimationFrame(() => {
-        programmaticScrollFrameRef.current = null;
-        isProgrammaticScrollRef.current = false;
-      });
-    } else {
-      isProgrammaticScrollRef.current = false;
-    }
-  }, []);
-
-  const scrollToBottom = useCallback((behavior: 'auto' | 'smooth' = 'auto') => {
-    const el = scrollContainerRef.current;
-    if (!el) return;
-    if (smoothScrollTimerRef.current) {
-      clearTimeout(smoothScrollTimerRef.current);
-      smoothScrollTimerRef.current = null;
-    }
-    if (behavior === 'smooth' && typeof el.scrollTo === 'function') {
-      isSmoothScrollingBottomRef.current = true;
-      smoothScrollTimerRef.current = setTimeout(() => {
-        isSmoothScrollingBottomRef.current = false;
-        smoothScrollTimerRef.current = null;
-      }, 450);
-      el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
-      markProgrammaticScroll(el);
-    } else {
-      isSmoothScrollingBottomRef.current = false;
-      el.scrollTop = el.scrollHeight;
-      markProgrammaticScroll(el);
-    }
-    isAtBottomRef.current = true;
-    setIsAwayFromBottom(false);
-    setPendingNewCount(0);
-  }, [markProgrammaticScroll]);
-
-  const maybeMarkLatestRead = useCallback(() => {
-    if (!effectiveActive || latestMessageId <= 0) return;
-    const prevMarked = lastMarkedByChannelRef.current[activeChannelId] ?? 0;
-    if (activeChannelUnread <= 0 && prevMarked >= latestMessageId) return;
-    lastMarkedByChannelRef.current[activeChannelId] = latestMessageId;
-    void markRead(latestMessageId, activeChannelId);
-  }, [activeChannelId, activeChannelUnread, effectiveActive, latestMessageId, markRead]);
-
-  const triggerLoadOlder = useCallback(() => {
-    if (!hasMore || isLoadingOlder || isLoading || messages.length === 0) return;
-    const now = Date.now();
-    if (now - lastAutoLoadAtRef.current < TOP_AUTOLOAD_COOLDOWN_MS) return;
-    const el = scrollContainerRef.current;
-    if (!el) return;
-    lastAutoLoadAtRef.current = now;
-    pendingAnchorRef.current = {
-      channelId: activeChannelId,
-      prevScrollHeight: el.scrollHeight,
-      prevScrollTop: el.scrollTop,
-      prevFirstId: messages[0]?.id ?? null,
-    };
-    void loadOlderMessages(activeChannelId);
-  }, [activeChannelId, hasMore, isLoading, isLoadingOlder, loadOlderMessages, messages]);
-
-  // Preserve exact reading viewport position right after older messages prepend into the DOM.
-  useLayoutEffect(() => {
-    const anchor = pendingAnchorRef.current;
-    const el = scrollContainerRef.current;
-    if (!anchor || !el) return;
-    if (anchor.channelId !== activeChannelId) {
-      pendingAnchorRef.current = null;
-      return;
-    }
-    const currentFirstId = messages[0]?.id ?? null;
-    if (currentFirstId !== null && anchor.prevFirstId !== null && currentFirstId < anchor.prevFirstId) {
-      const heightDelta = el.scrollHeight - anchor.prevScrollHeight;
-      el.scrollTop = anchor.prevScrollTop + Math.max(0, heightDelta);
-      markProgrammaticScroll(el);
-      pendingAnchorRef.current = null;
-      const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-      isAtBottomRef.current = distanceFromBottom <= BOTTOM_THRESHOLD_PX;
-      setIsAwayFromBottom(distanceFromBottom > AWAY_FROM_BOTTOM_THRESHOLD_PX);
-      return;
-    }
-    if (!isLoadingOlder) {
-      pendingAnchorRef.current = null;
-    }
-  }, [activeChannelId, isLoadingOlder, markProgrammaticScroll, messages]);
-
-  // Keep viewport tightly anchored to the bottom before paint on channel switch, tab activation, and async page load finish.
-  useLayoutEffect(() => {
-    if (!effectiveActive) return;
-    if (pendingAnchorRef.current) return;
-    if (!isAtBottomRef.current || hasUserScrolledRef.current) return;
-    scrollToBottom('auto');
-  }, [activeChannelId, effectiveActive, isLoading, messages.length, scrollToBottom]);
-
-  // Keep viewport glued to the bottom when async images or collapsible Markdown blocks grow inner height while still anchored.
-  useEffect(() => {
-    if (!effectiveActive || typeof ResizeObserver !== 'function') return undefined;
-    const inner = messageListInnerRef.current;
-    if (!inner) return undefined;
-    const observer = new ResizeObserver(() => {
-      if (pendingAnchorRef.current) return;
-      if (!isAtBottomRef.current || hasUserScrolledRef.current) return;
-      scrollToBottom('auto');
-    });
-    observer.observe(inner);
-    return () => observer.disconnect();
-  }, [activeChannelId, effectiveActive, scrollToBottom]);
-
-  // Auto-load older messages when the top sentinel enters view after the user has actively scrolled.
-  useEffect(() => {
-    if (typeof IntersectionObserver !== 'function') return undefined;
-    const root = scrollContainerRef.current;
-    const sentinel = topSentinelRef.current;
-    if (!root || !sentinel || !hasMore || isLoadingOlder || isLoading || messages.length === 0) {
-      return undefined;
-    }
-    const observer = new IntersectionObserver(
-      (entries) => {
-        if (!hasUserScrolledRef.current || isProgrammaticScrollRef.current) return;
-        if (entries.some((entry) => entry.isIntersecting)) {
-          triggerLoadOlder();
-        }
-      },
-      {
-        root,
-        rootMargin: `${TOP_AUTOLOAD_THRESHOLD_PX}px 0px 0px 0px`,
-        threshold: 0,
-      },
-    );
-    observer.observe(sentinel);
-    return () => observer.disconnect();
-  }, [hasMore, isLoading, isLoadingOlder, messages.length, triggerLoadOlder]);
-
-  // Reset scroll anchor to latest message when switching channels or activating the chat tab.
-  useLayoutEffect(() => {
-    if (!effectiveActive) return;
-    pendingAnchorRef.current = null;
-    hasUserScrolledRef.current = false;
-    isAtBottomRef.current = true;
-    prevTailRef.current = { channelId: activeChannelId, latestId: latestMessageId };
-    scrollToBottom('auto');
-    if (latestMessageId > 0) {
-      maybeMarkLatestRead();
-    }
-    // Intentionally scoped to channel switch / tab activation so incoming messages never hijack history scroll.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeChannelId, effectiveActive]);
-
-  // Handle newly arriving messages: follow bottom when anchored, or increment floating badge when reading history.
-  useEffect(() => {
-    const prev = prevTailRef.current;
-    if (prev.channelId !== activeChannelId) {
-      prevTailRef.current = { channelId: activeChannelId, latestId: latestMessageId };
-      if (effectiveActive && isAtBottomRef.current) {
-        scrollToBottom('auto');
-        maybeMarkLatestRead();
-      }
-      return;
-    }
-
-    if (latestMessageId > prev.latestId) {
-      const previousLatestId = prev.latestId;
-      prevTailRef.current = { channelId: activeChannelId, latestId: latestMessageId };
-      if (isAtBottomRef.current || previousLatestId === 0) {
-        if (effectiveActive) {
-          scrollToBottom('auto');
-          maybeMarkLatestRead();
-        }
-      } else {
-        const addedCount = Math.max(1, messages.filter((msg) => msg.id > previousLatestId).length);
-        setPendingNewCount((count) => count + addedCount);
-      }
-      return;
-    }
-
-    if (effectiveActive && isAtBottomRef.current && latestMessageId > 0 && activeChannelUnread > 0) {
-      maybeMarkLatestRead();
-    }
-  }, [activeChannelId, activeChannelUnread, effectiveActive, latestMessageId, maybeMarkLatestRead, messages, scrollToBottom]);
-
-  // Auto-grow composer textarea height comfortably from 88px up to 220px.
-  useEffect(() => {
-    const el = textareaRef.current;
-    if (!el) return;
-    el.style.height = 'auto';
-    el.style.height = `${Math.min(220, Math.max(88, el.scrollHeight))}px`;
-  }, [draft]);
+  const composer = useChatComposer({
+    activeChannelId,
+    activeChannel,
+    members,
+    unassignedTasks,
+    agentAvatarIndex,
+    isSending,
+    sendMessage,
+    onSentInActiveChannel: scroll.snapToBottomAfterSend,
+  });
 
   const handleSelectChannel = useCallback(
     (channelId: string) => {
-      setActiveMentionState(null);
-      setUploadErrorState(null);
-      setIsAwayFromBottom(false);
-      setPendingNewCount(0);
+      composer.resetComposerTransientState();
+      scroll.resetScrollOnChannelSwitch();
       setMobileChannelsOpen(false);
       setProjectAvatarPickerOpen(false);
-      pendingAnchorRef.current = null;
-      hasUserScrolledRef.current = false;
       selectChannel(channelId);
     },
-    [selectChannel],
+    [composer, scroll, selectChannel],
   );
-
-  const handleJumpToBottom = useCallback(() => {
-    hasUserScrolledRef.current = false;
-    scrollToBottom('smooth');
-    maybeMarkLatestRead();
-  }, [maybeMarkLatestRead, scrollToBottom]);
-
-  const markUserScrollIntent = useCallback(() => {
-    isProgrammaticScrollRef.current = false;
-    hasUserScrolledRef.current = true;
-  }, []);
-
-  const handleMessageListPointerDown = useCallback(
-    (event: ReactPointerEvent<HTMLDivElement>) => {
-      const target = event.target as HTMLElement | null;
-      if (
-        target
-        && typeof target.closest === 'function'
-        && target.closest('button, a, img, input, textarea, [role="button"]')
-      ) {
-        return;
-      }
-      markUserScrollIntent();
-    },
-    [markUserScrollIntent],
-  );
-
-  const handleMessageListKeyDown = useCallback((event: ReactKeyboardEvent<HTMLDivElement>) => {
-    if (
-      event.key === 'PageUp'
-      || event.key === 'PageDown'
-      || event.key === 'Home'
-      || event.key === 'End'
-      || event.key === 'ArrowUp'
-      || event.key === 'ArrowDown'
-      || event.key === ' '
-    ) {
-      markUserScrollIntent();
-    }
-  }, [markUserScrollIntent]);
-
-  const handleScroll = useCallback(() => {
-    const el = scrollContainerRef.current;
-    if (!el) return;
-    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-    const nearBottom = distanceFromBottom <= BOTTOM_THRESHOLD_PX;
-    const matchesProgrammaticTop =
-      lastProgrammaticScrollTopRef.current !== null
-      && Math.abs(el.scrollTop - lastProgrammaticScrollTopRef.current) <= 2;
-
-    if (isSmoothScrollingBottomRef.current) {
-      if (nearBottom) {
-        isSmoothScrollingBottomRef.current = false;
-        if (smoothScrollTimerRef.current) {
-          clearTimeout(smoothScrollTimerRef.current);
-          smoothScrollTimerRef.current = null;
-        }
-        hasUserScrolledRef.current = false;
-        isAtBottomRef.current = true;
-        setIsAwayFromBottom(false);
-        setPendingNewCount(0);
-        maybeMarkLatestRead();
-      }
-      return;
-    }
-
-    // Ignore scroll events triggered by our own programmatic scrollToBottom / prepend-anchoring
-    // or layout growth while scrollTop has not moved away from our programmatic anchor.
-    if (!hasUserScrolledRef.current && matchesProgrammaticTop) {
-      if (isAtBottomRef.current && !nearBottom) {
-        scrollToBottom('auto');
-      }
-      return;
-    }
-
-    // User moved scrollTop away from our programmatic anchor (e.g. scrollbar drag or gesture).
-    hasUserScrolledRef.current = true;
-    isProgrammaticScrollRef.current = false;
-    isAtBottomRef.current = nearBottom;
-    setIsAwayFromBottom(distanceFromBottom > AWAY_FROM_BOTTOM_THRESHOLD_PX);
-    if (nearBottom) {
-      hasUserScrolledRef.current = false;
-      setPendingNewCount(0);
-      maybeMarkLatestRead();
-    }
-    if (hasUserScrolledRef.current && el.scrollTop <= TOP_AUTOLOAD_THRESHOLD_PX) {
-      triggerLoadOlder();
-    }
-  }, [maybeMarkLatestRead, scrollToBottom, triggerLoadOlder]);
 
   const handleOpenArtifact = useCallback(
     (artifactPath: string, nodeId?: string) => {
@@ -838,344 +405,6 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
     return map;
   }, [members]);
 
-  const syncMentionAtCaret = useCallback(
-    (value: string, caret: number | null | undefined) => {
-      if (isComposingRef.current) return;
-      const pos = typeof caret === 'number' ? caret : value.length;
-      const found = findActiveMentionQuery(value, pos);
-      setActiveMention(found);
-      setMentionIndex(0);
-    },
-    [setActiveMention],
-  );
-
-  const handleSelectMentionCandidate = useCallback(
-    (candidate: MentionCandidate) => {
-      const targetChannelId = activeChannelId;
-      const displayToken = `@${candidate.insertToken}`;
-      const replacement = `${displayToken} `;
-      const existingMentions = selectedMentionsByChannelRef.current[targetChannelId] ?? [];
-      if (!existingMentions.some((item) => item.mentionTarget === candidate.mentionTarget)) {
-        selectedMentionsByChannelRef.current[targetChannelId] = [
-          ...existingMentions,
-          { displayToken, mentionTarget: candidate.mentionTarget },
-        ];
-      }
-      setChannelDraftText(targetChannelId, (prev) => {
-        if (!activeMention) {
-          const needsSpace = prev.length > 0 && !/\s$/.test(prev);
-          return `${prev}${needsSpace ? ' ' : ''}${replacement}`;
-        }
-        const before = prev.slice(0, activeMention.start);
-        const after = prev.slice(activeMention.end);
-        return `${before}${replacement}${after}`;
-      });
-      const nextCaret = activeMention ? activeMention.start + replacement.length : undefined;
-      setActiveMention(null);
-      setMentionIndex(0);
-      window.requestAnimationFrame(() => {
-        const el = textareaRef.current;
-        if (!el) return;
-        el.focus();
-        if (typeof nextCaret === 'number') {
-          el.setSelectionRange(nextCaret, nextCaret);
-        }
-      });
-    },
-    [activeChannelId, activeMention, setActiveMention, setChannelDraftText],
-  );
-
-  const triggerAtMentionPicker = useCallback(() => {
-    const targetChannelId = activeChannelId;
-    const el = textareaRef.current;
-    const start = el?.selectionStart ?? draft.length;
-    const end = el?.selectionEnd ?? draft.length;
-    const before = draft.slice(0, start);
-    const after = draft.slice(end);
-    const prefixSpace = before.length > 0 && !/[\s(（[【,，。:：;；]$/.test(before) ? ' ' : '';
-    const nextValue = `${before}${prefixSpace}@${after}`;
-    const nextCaret = before.length + prefixSpace.length + 1;
-    setChannelDraftText(targetChannelId, nextValue);
-    setActiveMention({ start: nextCaret - 1, end: nextCaret, query: '' });
-    setMentionIndex(0);
-    window.requestAnimationFrame(() => {
-      el?.focus();
-      el?.setSelectionRange(nextCaret, nextCaret);
-    });
-  }, [activeChannelId, draft, setActiveMention, setChannelDraftText]);
-
-  const uploadPendingImages = useCallback(async (files: File[]) => {
-    if (files.length === 0) return;
-    const targetChannelId = activeChannelIdRef.current;
-    setUploadError(null, targetChannelId);
-
-    const existingCount = draftsByChannelRef.current[targetChannelId]?.pendingImages.length ?? 0;
-    const remainingSlots = CHAT_IMAGE_MAX_COUNT - existingCount;
-    if (remainingSlots <= 0) {
-      setUploadError(`单条消息最多附带 ${CHAT_IMAGE_MAX_COUNT} 张图片`, targetChannelId);
-      return;
-    }
-
-    const accepted = files.slice(0, remainingSlots);
-    if (files.length > remainingSlots) {
-      setUploadError(`单条消息最多附带 ${CHAT_IMAGE_MAX_COUNT} 张图片，已截取前 ${remainingSlots} 张`, targetChannelId);
-    }
-
-    const oversized = accepted.find((file) => file.size > CHAT_IMAGE_MAX_BYTES);
-    if (oversized) {
-      setUploadError(`图片 ${oversized.name || '文件'} 超过 5MB 限制`, targetChannelId);
-      return;
-    }
-
-    const staged: PendingChatImage[] = accepted.map((file, idx) => ({
-      id: `img-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 7)}`,
-      name: file.name || `screenshot-${idx + 1}.png`,
-      previewUrl: typeof URL.createObjectURL === 'function' ? URL.createObjectURL(file) : '',
-      status: 'uploading',
-    }));
-
-    setChannelDraftImages(targetChannelId, (prev) => [...prev, ...staged]);
-
-    try {
-      const formData = new FormData();
-      accepted.forEach((file) => formData.append('images', file));
-      const response = await api.assets.uploadImages(formData);
-      let payload: unknown = null;
-      try {
-        payload = await response.json();
-      } catch {
-        payload = null;
-      }
-      if (!response.ok) {
-        throw new Error(readApiErrorMessage(payload) || '图片上传失败，请重试');
-      }
-      const uploaded = payload && typeof payload === 'object' && 'images' in payload
-        ? (payload as { images?: Array<{ path?: string }> }).images
-        : null;
-      if (
-        !Array.isArray(uploaded)
-        || uploaded.length !== accepted.length
-        || uploaded.some((item) => !item || typeof item.path !== 'string' || !item.path.trim())
-      ) {
-        throw new Error('图片上传返回路径不完整，请重试');
-      }
-
-      const pathById = new Map<string, string>();
-      staged.forEach((item, index) => {
-        pathById.set(item.id, uploaded[index].path!.trim());
-      });
-
-      setChannelDraftImages(targetChannelId, (prev) =>
-        prev.map((item) => {
-          const resolvedPath = pathById.get(item.id);
-          if (!resolvedPath) return item;
-          return {
-            ...item,
-            status: 'ready',
-            uploadedPath: resolvedPath,
-          };
-        }),
-      );
-    } catch (err) {
-      const message = err instanceof Error ? err.message : '图片上传失败，请重试';
-      if (activeChannelIdRef.current === targetChannelId) {
-        setUploadError(message, targetChannelId);
-      }
-      const failedIds = new Set(staged.map((item) => item.id));
-      setChannelDraftImages(targetChannelId, (prev) =>
-        prev.map((item) =>
-          failedIds.has(item.id)
-            ? { ...item, status: 'error', errorMessage: message }
-            : item,
-        ),
-      );
-    }
-  }, [setChannelDraftImages, setUploadError]);
-
-  const handleRemovePendingImage = useCallback((id: string) => {
-    const targetChannelId = activeChannelIdRef.current;
-    const existingTarget = (draftsByChannelRef.current[targetChannelId]?.pendingImages ?? []).find(
-      (item) => item.id === id,
-    );
-    if (existingTarget?.previewUrl) {
-      const removedSrc = existingTarget.previewUrl;
-      setPreviewPendingImageState((current) => (current?.src === removedSrc ? null : current));
-      if (typeof URL.revokeObjectURL === 'function') {
-        URL.revokeObjectURL(removedSrc);
-      }
-    }
-    setChannelDraftImages(targetChannelId, (prev) => prev.filter((item) => item.id !== id));
-    setUploadError(null, targetChannelId);
-  }, [setChannelDraftImages, setUploadError]);
-
-  const handleComposerPaste = useCallback(
-    (event: ReactClipboardEvent<HTMLTextAreaElement>) => {
-      const files = extractImageFilesFromTransfer(event.clipboardData);
-      if (files.length === 0) return;
-      event.preventDefault();
-      void uploadPendingImages(files);
-    },
-    [uploadPendingImages],
-  );
-
-  const handleComposerDragOver = useCallback((event: ReactDragEvent<HTMLDivElement>) => {
-    const hasFiles = Array.from(event.dataTransfer?.types || []).includes('Files');
-    if (!hasFiles) return;
-    event.preventDefault();
-    event.dataTransfer.dropEffect = 'copy';
-    setIsDraggingImages(true);
-  }, []);
-
-  const handleComposerDragLeave = useCallback((event: ReactDragEvent<HTMLDivElement>) => {
-    if (event.currentTarget.contains(event.relatedTarget as Node | null)) return;
-    setIsDraggingImages(false);
-  }, []);
-
-  const handleComposerDrop = useCallback(
-    (event: ReactDragEvent<HTMLDivElement>) => {
-      setIsDraggingImages(false);
-      const files = extractImageFilesFromTransfer(event.dataTransfer);
-      if (files.length === 0) return;
-      event.preventDefault();
-      void uploadPendingImages(files);
-    },
-    [uploadPendingImages],
-  );
-
-  const handleFileInputChange = useCallback(
-    (event: ReactChangeEvent<HTMLInputElement>) => {
-      const files = Array.from(event.target.files || []);
-      event.target.value = '';
-      if (files.length === 0) return;
-      void uploadPendingImages(files);
-    },
-    [uploadPendingImages],
-  );
-
-  const readyPendingImages = useMemo(
-    () => pendingImages.filter((item) => item.status === 'ready' && Boolean(item.uploadedPath)),
-    [pendingImages],
-  );
-  const hasUploadingImages = useMemo(
-    () => pendingImages.some((item) => item.status === 'uploading'),
-    [pendingImages],
-  );
-  const canSendMessage = !isSending
-    && !hasUploadingImages
-    && (draft.trim().length > 0 || readyPendingImages.length > 0);
-
-  const handleSend = useCallback(async () => {
-    const targetChannelId = activeChannelId;
-    const rawDraft = draft;
-    const trimmed = rawDraft.trim();
-    const stagedSnapshot = draftsByChannelRef.current[targetChannelId]?.pendingImages ?? pendingImages;
-    const currentReady = stagedSnapshot.filter(
-      (item) => item.status === 'ready' && Boolean(item.uploadedPath),
-    );
-    const uploadingNow = stagedSnapshot.some((item) => item.status === 'uploading');
-    if (isSending || uploadingNow || (!trimmed && currentReady.length === 0)) return;
-
-    const mentionsSnapshot = selectedMentionsByChannelRef.current[targetChannelId] ?? [];
-    const artifactPaths = currentReady.map((item) => item.uploadedPath!);
-    const resolvedMentions = Array.from(
-      new Set(
-        mentionsSnapshot
-          .filter((entry) => trimmed.includes(entry.displayToken))
-          .map((entry) => entry.mentionTarget),
-      ),
-    );
-    clearChannelDraft(targetChannelId, { revokeObjectUrls: false });
-    setUploadErrorState((prev) => (prev?.channelId === targetChannelId ? null : prev));
-    setActiveMentionState((prev) => (prev?.channelId === targetChannelId ? null : prev));
-    selectedMentionsByChannelRef.current[targetChannelId] = [];
-
-    const sent = await sendMessage(
-      trimmed || '[图片]',
-      resolvedMentions.length > 0 ? resolvedMentions : undefined,
-      targetChannelId,
-      artifactPaths.length > 0 ? artifactPaths : undefined,
-    );
-    if (!sent) {
-      setChannelDraftText(targetChannelId, (prev) => (prev ? prev : rawDraft));
-      setChannelDraftImages(targetChannelId, (prev) => (prev.length > 0 ? prev : stagedSnapshot));
-      selectedMentionsByChannelRef.current[targetChannelId] = mentionsSnapshot;
-      return;
-    }
-    if (typeof URL.revokeObjectURL === 'function') {
-      for (const item of stagedSnapshot) {
-        if (item.previewUrl) URL.revokeObjectURL(item.previewUrl);
-      }
-    }
-    if (activeChannelIdRef.current === targetChannelId) {
-      isAtBottomRef.current = true;
-      scrollToBottom();
-    }
-  }, [
-    activeChannelId,
-    clearChannelDraft,
-    draft,
-    isSending,
-    pendingImages,
-    scrollToBottom,
-    sendMessage,
-    setChannelDraftImages,
-    setChannelDraftText,
-  ]);
-
-  const handleComposerKeyDown = useCallback(
-    (event: ReactKeyboardEvent<HTMLTextAreaElement>) => {
-      // Protect Chinese / Japanese / Korean IME composition from premature selection or submission.
-      if (
-        isComposingRef.current
-        || event.nativeEvent.isComposing
-        || event.keyCode === 229
-      ) {
-        return;
-      }
-
-      if (mentionMenuOpen) {
-        if (event.key === 'ArrowDown') {
-          event.preventDefault();
-          setMentionIndex((prev) => (prev + 1) % visibleMentionCandidates.length);
-          return;
-        }
-        if (event.key === 'ArrowUp') {
-          event.preventDefault();
-          setMentionIndex(
-            (prev) => (prev - 1 + visibleMentionCandidates.length) % visibleMentionCandidates.length,
-          );
-          return;
-        }
-        if (event.key === 'Enter' || event.key === 'Tab') {
-          event.preventDefault();
-          const chosen = visibleMentionCandidates[safeMentionIndex];
-          if (chosen) {
-            handleSelectMentionCandidate(chosen);
-          }
-          return;
-        }
-        if (event.key === 'Escape') {
-          event.preventDefault();
-          setActiveMention(null);
-          return;
-        }
-      }
-
-      if (event.key === 'Enter' && !event.shiftKey) {
-        event.preventDefault();
-        void handleSend();
-      }
-    },
-    [
-      handleSelectMentionCandidate,
-      handleSend,
-      mentionMenuOpen,
-      safeMentionIndex,
-      setActiveMention,
-      visibleMentionCandidates,
-    ],
-  );
-
   const channelDisplay = useMemo(() => resolveChannelDisplay(activeChannel), [activeChannel]);
   const agentParticipants = useMemo(
     () => activeChannel.participants.filter((p) => p.kind !== 'user'),
@@ -1187,7 +416,7 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
     [activeChannel, isProjectGroup],
   );
 
-  const primaryDmTarget = useMemo(() => {
+  const primaryDmTarget = useMemo<PrimaryDmTargetInfo | null>(() => {
     if (isGroupChannel) return null;
     const primary = channelDisplay.focusAgent;
     const taskId = primary?.taskId?.trim();
@@ -1240,7 +469,7 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
     };
   }, [agentAvatarIndex, channelDisplay, getNodeTasksAndRepos, isGroupChannel, localFridayTask, members]);
 
-  const dmPersonalContext = useMemo(() => {
+  const dmPersonalContext = useMemo<DmPersonalContextInfo | null>(() => {
     if (isGroupChannel) return null;
     const candidate =
       channelDisplay.focusAgent
@@ -1278,8 +507,8 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
   const isDmPersonalDirActive = useMemo(() => {
     if (!dmPersonalContext || !activeRepoDrawer) return false;
     if (normalizeNodeId(activeRepoDrawer.nodeId) !== dmPersonalContext.nodeId) return false;
-    const normActive = activeRepoDrawer.path.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
-    const normPersonal = dmPersonalContext.workspaceDir.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+    const normActive = normalizePathKey(activeRepoDrawer.path);
+    const normPersonal = normalizePathKey(dmPersonalContext.workspaceDir);
     return Boolean(normPersonal && normActive === normPersonal);
   }, [activeRepoDrawer, dmPersonalContext]);
 
@@ -1289,9 +518,9 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
       ? `${onlineMemberCount} 位在线 · 全员协作总群`
       : isTransparentAgentDm
         ? '透明围观中 · 可直接发消息插话'
-      : agentParticipants[0]?.nodeName
-        ? `单聊 · ${agentParticipants[0].nodeName}`
-        : '1 对 1 单聊';
+        : agentParticipants[0]?.nodeName
+          ? `单聊 · ${agentParticipants[0].nodeName}`
+          : '1 对 1 单聊';
 
   const memberAvatarIdByKey = useMemo(() => {
     const map = new Map<string, number>();
@@ -1378,16 +607,6 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
   );
 
   const busyStatus = useMemo(() => {
-    type BusyActor = {
-      key: string;
-      taskId: string;
-      nodeId: string;
-      sessionId: string | null;
-      avatarPokemonId?: number | null;
-      isOwner: boolean;
-      displayName: string;
-    };
-
     const busyMembers = members.filter(
       (member) =>
         member.alive
@@ -1396,7 +615,7 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
     );
     if (busyMembers.length === 0) return null;
 
-    const toActor = (member: (typeof busyMembers)[number]): BusyActor => {
+    const toActor = (member: (typeof busyMembers)[number]): ComposerBusyActor => {
       const nodeId = normalizeNodeId(member.nodeId);
       const isOwner = member.role === 'owner' || member.taskId === COORDINATOR_TASK_ID;
       const authMeta = lookupAuthoritativeAgentMeta(
@@ -1428,7 +647,7 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
 
     if (isMainGroup) {
       const seen = new Set<string>();
-      const items: BusyActor[] = [];
+      const items: ComposerBusyActor[] = [];
       for (const member of busyMembers) {
         const actor = toActor(member);
         if (seen.has(actor.key)) continue;
@@ -1446,7 +665,7 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
 
     if (isProjectGroup) {
       const seen = new Set<string>();
-      const items: BusyActor[] = [];
+      const items: ComposerBusyActor[] = [];
       for (const participant of agentParticipants) {
         if (!participant.taskId) continue;
         const pNode = normalizeNodeId(participant.nodeId);
@@ -1477,7 +696,7 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
     }
 
     // DM channel: surface live busy status directly for any matching busy participant (single source of truth).
-    const matchedItems: BusyActor[] = [];
+    const matchedItems: ComposerBusyActor[] = [];
     const seen = new Set<string>();
     for (const participant of agentParticipants) {
       if (!participant.taskId) continue;
@@ -1505,6 +724,15 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
     return { items: matchedItems, label };
   }, [agentAvatarIndex, agentParticipants, isMainGroup, isProjectGroup, isTransparentAgentDm, members]);
 
+  const handleRefreshMembersAndChannels = useCallback(() => {
+    void refreshMembers();
+    void refreshChannels();
+  }, [refreshChannels, refreshMembers]);
+
+  const handleOpenImSettings = useCallback(() => {
+    workspaceActions.openSettings?.('im');
+  }, [workspaceActions]);
+
   return (
     <section
       data-testid="group-chat-panel"
@@ -1530,7 +758,7 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
               agentAvatarIndex={agentAvatarIndex}
               onlineMemberCount={onlineMemberCount}
               messagesByChannel={messagesByChannel}
-              draftsByChannel={draftsByChannel}
+              draftsByChannel={composer.draftsByChannel}
               onSelectChannel={handleSelectChannel}
               onStartDm={async (target) => {
                 setMobileChannelsOpen(false);
@@ -1542,312 +770,51 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
       )}
 
       <div className="flex min-w-0 flex-1 flex-col bg-background">
-        <header className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-border/60 bg-background/95 px-4">
-          <div className="flex min-w-0 shrink items-center gap-2.5">
-            <button
-              type="button"
-              data-testid="mobile-chat-channels-toggle"
-              aria-label="切换会话"
-              aria-expanded={mobileChannelsOpen}
-              title="切换会话"
-              onClick={() => setMobileChannelsOpen((prev) => !prev)}
-              className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-lg transition-colors md:hidden ${
-                mobileChannelsOpen
-                  ? 'bg-primary/10 text-primary hover:bg-primary/15'
-                  : 'text-muted-foreground hover:bg-accent hover:text-foreground'
-              }`}
-            >
-              <PanelLeft className="h-4 w-4" />
-            </button>
-
-            {isProjectGroup ? (
-              <button
-                type="button"
-                data-testid="project-group-avatar-trigger"
-                title="点击更换项目群头像"
-                aria-label="更换项目群头像"
-                onClick={() => setProjectAvatarPickerOpen(true)}
-                className="inline-flex shrink-0 cursor-pointer items-center justify-center rounded-md p-0.5 transition-transform hover:scale-105 hover:bg-accent/70 focus:outline-none focus-visible:ring-2 focus-visible:ring-primary/50"
-              >
-                <ProjectAvatar
-                  avatar={readChannelAvatar(activeChannel as typeof activeChannel & { avatar?: string | null })}
-                  seed={resolveProjectChannelBadgeSeed(activeChannel)}
-                  label={channelDisplay.title}
-                  size="sm"
-                  dimmed={isArchivedProjectGroup}
-                />
-              </button>
-            ) : (
-              <GroupChannelAvatar
-                channel={activeChannel}
-                members={members}
-                agentAvatarIndex={agentAvatarIndex}
-                busyChannelByMember={busyChannelByMember}
-                size="sm"
-              />
-            )}
-
-            <div className="min-w-0">
-              <div className="flex items-center gap-1.5">
-                {primaryDmTarget?.sessionId && primaryDmTarget.sessionLabel ? (
-                  <h2
-                    data-testid="chat-active-channel-title"
-                    className="flex min-w-0 items-center text-[13px] font-semibold text-foreground"
-                  >
-                    {primaryDmTarget.isOwner
-                      && primaryDmTarget.sessionLabel.trim() !== primaryDmTarget.taskTitle.trim()
-                      && !/^星期五(?:\s*[·-]|$)/.test(primaryDmTarget.sessionLabel.trim()) && (
-                      <span className="max-w-[140px] shrink-0 truncate">
-                        {primaryDmTarget.taskTitle}
-                        {' · '}
-                      </span>
-                    )}
-                    <SessionInlineRenameControl
-                      taskId={primaryDmTarget.taskId}
-                      nodeId={primaryDmTarget.nodeId}
-                      sessionId={primaryDmTarget.sessionId}
-                      provider={primaryDmTarget.provider}
-                      currentLabel={
-                        primaryDmTarget.isOwner && /^星期五\s*[·-]/.test(primaryDmTarget.sessionLabel.trim())
-                          ? formatOwnerDisplayName(primaryDmTarget.sessionLabel)
-                          : primaryDmTarget.sessionLabel
-                      }
-                      hasExplicitLabel={primaryDmTarget.hasExplicitLabel}
-                      fallbackTitle={primaryDmTarget.sessionId.slice(0, 12)}
-                      testIdPrefix="chat-header-session-rename"
-                      triggerClassName="px-0.5 py-0 text-[13px] font-semibold text-foreground hover:bg-accent/70"
-                      inputClassName="h-5 w-36 max-w-[180px] text-xs font-normal"
-                      onRenamed={() => {
-                        void refreshMembers();
-                        void refreshChannels();
-                      }}
-                    />
-                  </h2>
-                ) : (
-                  <h2
-                    data-testid="chat-active-channel-title"
-                    className="truncate text-[13px] font-semibold text-foreground"
-                  >
-                    {channelDisplay.title}
-                  </h2>
-                )}
-                {isArchivedProjectGroup && (
-                  <span
-                    data-testid="chat-header-archived-badge"
-                    className="shrink-0 rounded-[2px] border border-border/80 bg-muted/85 px-1.5 py-0.5 text-[10px] font-medium leading-none text-muted-foreground"
-                  >
-                    已结项
-                  </span>
-                )}
-                {channelDisplay.badge && (
-                  <span className="shrink-0 rounded bg-muted px-1 py-0.5 text-[9px] font-medium text-muted-foreground">
-                    {channelDisplay.badge}
-                  </span>
-                )}
-              </div>
-              <p className="flex items-center gap-1 truncate text-[11px] text-muted-foreground">
-                {isTransparentAgentDm && <Eye className="h-3 w-3 shrink-0 text-primary/75" />}
-                <span className="truncate">{headerSubtitle}</span>
-              </p>
-            </div>
-          </div>
-
-          <div className="flex min-w-0 shrink items-center gap-2">
-            {isProjectGroup && projectGroupTarget && (
-              <TaskContextQuickActions
-                taskId={projectGroupTarget.taskId}
-                nodeId={projectGroupTarget.nodeId}
-                popoverAlign="right"
-                mode="project"
-                className="hidden min-w-0 justify-end sm:flex"
-              />
-            )}
-
-            {!isGroupChannel && dmPersonalContext && (
-              <div
-                data-testid="agent-context-quick-actions"
-                className="hidden min-w-0 shrink-0 items-center gap-1 sm:flex"
-              >
-                <button
-                  type="button"
-                  onClick={() =>
-                    toggleRepoDrawer(
-                      dmPersonalContext.isRemote
-                        ? {
-                            name: dmPersonalContext.label,
-                            path: dmPersonalContext.workspaceDir,
-                            nodeId: dmPersonalContext.nodeId,
-                          }
-                        : {
-                            name: dmPersonalContext.label,
-                            path: dmPersonalContext.workspaceDir,
-                          },
-                    )
-                  }
-                  title={`打开个人目录：${dmPersonalContext.workspaceDir}`}
-                  className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 font-mono text-[10px] transition-colors ${
-                    isDmPersonalDirActive
-                      ? 'border-primary bg-primary/15 text-primary'
-                      : 'border-border/80 bg-card text-muted-foreground hover:border-primary/50 hover:text-foreground'
-                  }`}
-                >
-                  <Folder className="h-2.5 w-2.5 shrink-0" />
-                  个人目录
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    const agentsPath = `${dmPersonalContext.cleanWorkspaceDir}/AGENTS.md`;
-                    workspaceActions.openTaskFile(agentsPath, dmPersonalContext.nodeId || LOCAL_NODE_ID);
-                  }}
-                  title={`${dmPersonalContext.cleanWorkspaceDir}/AGENTS.md`}
-                  className="inline-flex items-center gap-1 rounded border border-border/80 bg-card px-1.5 py-0.5 text-[10px] text-muted-foreground transition-colors hover:border-primary/50 hover:text-foreground"
-                >
-                  <FileText className="h-2.5 w-2.5 shrink-0" />
-                  AGENTS.md
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    const memoryPath = `${dmPersonalContext.cleanWorkspaceDir}/memory.md`;
-                    workspaceActions.openTaskFile(memoryPath, dmPersonalContext.nodeId || LOCAL_NODE_ID);
-                  }}
-                  title={`${dmPersonalContext.cleanWorkspaceDir}/memory.md`}
-                  className="inline-flex items-center gap-1 rounded border border-border/80 bg-card px-1.5 py-0.5 text-[10px] text-muted-foreground transition-colors hover:border-primary/50 hover:text-foreground"
-                >
-                  <FileText className="h-2.5 w-2.5 shrink-0" />
-                  memory
-                </button>
-              </div>
-            )}
-
-            <div className="flex shrink-0 items-center gap-1.5">
-              <FeishuChannelSyncButton
-                channel={activeChannel}
-                onOpenImSettings={() => workspaceActions.openSettings?.('im')}
-              />
-
-              {isGroupChannel && !membersSidebarOpen && (
-                <button
-                  type="button"
-                  data-testid="group-chat-toggle-members-sidebar"
-                  aria-label="展开群成员"
-                  title="展开群成员"
-                  onClick={handleToggleMembersSidebar}
-                  className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
-                >
-                  <PixelChevronsLeftIcon className="h-3.5 w-3.5" />
-                </button>
-              )}
-
-              {!isGroupChannel && (
-                <button
-                  type="button"
-                  data-testid="chat-header-pin-button"
-                  aria-pressed={isActiveDmPinned}
-                  aria-label={isActiveDmPinned ? '取消置顶单聊' : '置顶单聊'}
-                  title={isActiveDmPinned ? '取消置顶' : '置顶单聊'}
-                  onClick={() => toggleChannelPin(activeChannelId)}
-                  className={`inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md border transition-colors ${
-                    isActiveDmPinned
-                      ? 'border-primary/40 bg-primary/10 text-primary hover:bg-primary/15'
-                      : 'border-border/65 bg-card/80 text-muted-foreground hover:border-border hover:bg-accent hover:text-foreground'
-                  }`}
-                >
-                  {isActiveDmPinned ? <PixelPinOffIcon className="h-3.5 w-3.5" /> : <PixelPinIcon className="h-3.5 w-3.5" />}
-                </button>
-              )}
-
-              {!isGroupChannel && agentParticipants.length === 1 && agentParticipants[0].taskId && (
-              <button
-                type="button"
-                data-testid="chat-header-open-terminal"
-                title={`打开 ${channelDisplay.title} 终端 CLI`}
-                aria-label={`打开 ${channelDisplay.title} 终端 CLI`}
-                onClick={() =>
-                  handleOpenMessageTerminal({
-                    taskId: agentParticipants[0].taskId!,
-                    nodeId: agentParticipants[0].nodeId || LOCAL_NODE_ID,
-                    sessionId: agentParticipants[0].sessionId ?? null,
-                    label: agentParticipants[0].sessionLabel || agentParticipants[0].label || channelDisplay.title,
-                  })
-                }
-                className="inline-flex h-7 shrink-0 items-center gap-1 rounded-md border border-border/65 bg-card/80 px-2 text-[11px] font-medium text-muted-foreground transition-colors hover:border-border hover:bg-accent hover:text-foreground"
-              >
-                <PixelTerminalIcon className="h-3.5 w-3.5 shrink-0" />
-                <span>终端</span>
-              </button>
-            )}
-
-            {!isGroupChannel && agentParticipants.length >= 2 && (
-              <div className="flex shrink-0 items-center gap-1">
-                {agentParticipants
-                  .filter((participant) => Boolean(participant.taskId))
-                  .map((participant) => {
-                    const isOwnerParticipant = participant.kind === 'owner' || participant.taskId === COORDINATOR_TASK_ID;
-                    const shortLabel = isOwnerParticipant
-                      ? formatOwnerDisplayName(participant.sessionLabel)
-                      : participant.sessionLabel?.trim() || participant.taskTitle?.trim() || participant.label || participant.taskId!;
-                    return (
-                      <button
-                        key={participant.key}
-                        type="button"
-                        data-testid={`chat-header-open-terminal-${participant.taskId}-${participant.sessionId || 'task'}`}
-                        title={`打开 ${shortLabel} 终端 CLI`}
-                        aria-label={`打开 ${shortLabel} 终端 CLI`}
-                        onClick={() =>
-                          handleOpenMessageTerminal({
-                            taskId: participant.taskId!,
-                            nodeId: participant.nodeId || LOCAL_NODE_ID,
-                            sessionId: participant.sessionId ?? null,
-                            label: shortLabel,
-                          })
-                        }
-                        className="inline-flex h-7 max-w-[132px] shrink-0 items-center gap-1 rounded-md border border-border/65 bg-card/80 px-2 text-[11px] font-medium text-muted-foreground transition-colors hover:border-border hover:bg-accent hover:text-foreground"
-                      >
-                        <PixelTerminalIcon className="h-3 w-3 shrink-0" />
-                        <span className="truncate">{shortLabel}</span>
-                      </button>
-                    );
-                  })}
-              </div>
-            )}
-
-            {connectionStatus !== 'connected' && (
-              <div
-                data-testid="chat-connection-warning"
-                role="status"
-                className={`inline-flex shrink-0 items-center gap-1 rounded-sm px-2 py-0.5 text-[11px] font-medium ${
-                  connectionStatus === 'disconnected'
-                    ? 'bg-destructive/15 text-destructive'
-                    : 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
-                }`}
-              >
-                {connectionStatus === 'disconnected' ? (
-                  <WifiOff className="h-3 w-3 shrink-0" />
-                ) : (
-                  <PixelBusyMatrix className="h-2.5 w-2.5 shrink-0" />
-                )}
-                <span>{connectionStatus === 'disconnected' ? '连接中断' : '连接中…'}</span>
-              </div>
-            )}
-            </div>
-          </div>
-        </header>
+        <GroupChatHeader
+          activeChannel={activeChannel}
+          activeChannelId={activeChannelId}
+          channelDisplay={channelDisplay}
+          headerSubtitle={headerSubtitle}
+          members={members}
+          agentAvatarIndex={agentAvatarIndex}
+          busyChannelByMember={busyChannelByMember}
+          agentParticipants={agentParticipants}
+          isProjectGroup={isProjectGroup}
+          isArchivedProjectGroup={isArchivedProjectGroup}
+          isGroupChannel={isGroupChannel}
+          isTransparentAgentDm={isTransparentAgentDm}
+          isActiveDmPinned={isActiveDmPinned}
+          membersSidebarOpen={membersSidebarOpen}
+          mobileChannelsOpen={mobileChannelsOpen}
+          connectionStatus={connectionStatus}
+          projectGroupTarget={projectGroupTarget}
+          primaryDmTarget={primaryDmTarget}
+          dmPersonalContext={dmPersonalContext}
+          isDmPersonalDirActive={isDmPersonalDirActive}
+          onToggleMobileChannels={() => setMobileChannelsOpen((prev) => !prev)}
+          onOpenProjectAvatarPicker={() => setProjectAvatarPickerOpen(true)}
+          onRefreshMembersAndChannels={handleRefreshMembersAndChannels}
+          onToggleRepoDrawer={toggleRepoDrawer}
+          onOpenTaskFile={workspaceActions.openTaskFile}
+          onOpenImSettings={handleOpenImSettings}
+          onToggleMembersSidebar={handleToggleMembersSidebar}
+          onToggleChannelPin={toggleChannelPin}
+          onOpenMessageTerminal={handleOpenMessageTerminal}
+        />
 
         <div className="relative flex min-h-0 flex-1 flex-col">
           <div
-            ref={scrollContainerRef}
-            onScroll={handleScroll}
-            onWheel={markUserScrollIntent}
-            onTouchMove={markUserScrollIntent}
-            onPointerDown={handleMessageListPointerDown}
-            onKeyDown={handleMessageListKeyDown}
+            ref={scroll.scrollContainerRef}
+            onScroll={scroll.handleScroll}
+            onWheel={scroll.markUserScrollIntent}
+            onTouchMove={scroll.markUserScrollIntent}
+            onPointerDown={scroll.handleMessageListPointerDown}
+            onKeyDown={scroll.handleMessageListKeyDown}
             data-testid="group-chat-message-list"
             className="friday-pixel-grid min-h-0 flex-1 overflow-y-auto px-5 py-4 sm:px-6"
           >
-            <div ref={messageListInnerRef} className="flex w-full flex-col gap-3">
-              <div ref={topSentinelRef} aria-hidden="true" className="h-px w-full shrink-0" />
+            <div ref={scroll.messageListInnerRef} className="flex w-full flex-col gap-3">
+              <div ref={scroll.topSentinelRef} aria-hidden="true" className="h-px w-full shrink-0" />
 
               {isLoadingOlder ? (
                 <div
@@ -2006,227 +973,61 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
             </div>
           </div>
 
-          {(isAwayFromBottom || pendingNewCount > 0) && (
+          {(scroll.isAwayFromBottom || scroll.pendingNewCount > 0) && (
             <button
               type="button"
               data-testid="group-chat-scroll-to-bottom"
-              onClick={handleJumpToBottom}
+              onClick={scroll.handleJumpToBottom}
               className={`absolute bottom-4 right-5 z-20 inline-flex items-center gap-1.5 rounded-md border px-3 py-1.5 text-xs font-medium shadow-md backdrop-blur-md transition-all hover:-translate-y-0.5 sm:right-6 ${
-                pendingNewCount > 0
+                scroll.pendingNewCount > 0
                   ? 'border-primary/40 bg-primary text-primary-foreground shadow-primary/20 hover:opacity-95'
                   : 'border-border/75 bg-card/95 text-foreground hover:border-primary/40 hover:text-primary'
               }`}
             >
               <ArrowDown className="h-3.5 w-3.5 shrink-0" />
-              <span>{pendingNewCount > 0 ? `${pendingNewCount} 条新消息` : '回到底部'}</span>
+              <span>{scroll.pendingNewCount > 0 ? `${scroll.pendingNewCount} 条新消息` : '回到底部'}</span>
             </button>
           )}
         </div>
 
-        {(error || uploadError) && (
-          <div className="border-t border-destructive/30 bg-destructive/10 px-5 py-1.5 text-xs text-destructive sm:px-6">
-            {uploadError || error}
-          </div>
-        )}
-
-        <footer className="shrink-0 bg-background px-5 pb-4 pt-7 sm:px-6">
-          <div className="relative">
-            {mentionMenuOpen && (
-              <GroupChatMentionMenu
-                candidates={visibleMentionCandidates}
-                highlightedIndex={safeMentionIndex}
-                onHighlight={setMentionIndex}
-                onSelect={handleSelectMentionCandidate}
-              />
-            )}
-
-            <div
-              data-testid="group-chat-composer-card"
-              onDragOver={handleComposerDragOver}
-              onDragLeave={handleComposerDragLeave}
-              onDrop={handleComposerDrop}
-              className={`group/composer relative rounded-[4px] border bg-card transition-all focus-within:border-primary/70 focus-within:shadow-[2px_2px_0_0_hsl(var(--primary)/0.25)] ${
-                isDraggingImages
-                  ? 'border-primary ring-2 ring-primary/25'
-                  : 'border-border/75'
-              }`}
-            >
-              <GroupChatComposerNameplate
-                channel={activeChannel}
-                members={members}
-                agentAvatarIndex={agentAvatarIndex}
-                busyChannelByMember={busyChannelByMember}
-                busyStatus={busyStatus}
-              />
-              <GroupChatComposerCornerBrackets />
-              <input
-                ref={fileInputRef}
-                type="file"
-                accept="image/png,image/jpeg,image/gif,image/webp"
-                multiple
-                aria-label="选择聊天图片"
-                data-testid="group-chat-image-input"
-                onChange={handleFileInputChange}
-                className="hidden"
-              />
-
-              {pendingImages.length > 0 && (
-                <div
-                  data-testid="group-chat-pending-images"
-                  className="flex flex-wrap gap-2 px-3.5 pt-4"
-                >
-                  {pendingImages.map((image) => (
-                    <div
-                      key={image.id}
-                      data-testid="group-chat-pending-image-item"
-                      data-upload-status={image.status}
-                      className="group relative h-16 w-16 overflow-hidden rounded-lg border border-border/70 bg-muted/40 shadow-sm"
-                    >
-                      {image.previewUrl ? (
-                        <button
-                          type="button"
-                          aria-label={`预览待发送图片 ${image.name}`}
-                          title="点击查看大图"
-                          onClick={() =>
-                            setPreviewPendingImageState({
-                              channelId: activeChannelId,
-                              src: image.previewUrl,
-                              filename: image.name,
-                            })
-                          }
-                          className="block h-full w-full cursor-zoom-in"
-                        >
-                          <img
-                            src={image.previewUrl}
-                            alt={image.name}
-                            className={`h-full w-full object-cover ${
-                              image.status === 'uploading' ? 'opacity-60' : ''
-                            }`}
-                          />
-                        </button>
-                      ) : (
-                        <div className="flex h-full w-full items-center justify-center text-[10px] text-muted-foreground">
-                          图片
-                        </div>
-                      )}
-
-                      {image.status === 'uploading' && (
-                        <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-background/45">
-                          <PixelBusyMatrix className="h-3.5 w-3.5" />
-                        </div>
-                      )}
-
-                      {image.status === 'error' && (
-                        <div
-                          title={image.errorMessage || '上传失败'}
-                          className="pointer-events-none absolute inset-0 flex items-center justify-center bg-destructive/30 text-destructive-foreground"
-                        >
-                          <AlertCircle className="h-4 w-4" />
-                        </div>
-                      )}
-
-                      <button
-                        type="button"
-                        aria-label={`移除图片 ${image.name}`}
-                        title="移除图片"
-                        onClick={(event) => {
-                          event.stopPropagation();
-                          handleRemovePendingImage(image.id);
-                        }}
-                        className="absolute right-1 top-1 flex h-4 w-4 items-center justify-center rounded-sm bg-black/65 text-white transition-colors hover:bg-black/85"
-                      >
-                        <PixelCloseIcon className="h-2.5 w-2.5" />
-                      </button>
-                    </div>
-                  ))}
-                </div>
-              )}
-
-              <textarea
-                ref={textareaRef}
-                aria-label="发送工作群消息"
-                rows={3}
-                value={draft}
-                onChange={(event) => {
-                  const nextValue = event.target.value;
-                  setChannelDraftText(activeChannelId, nextValue);
-                  syncMentionAtCaret(nextValue, event.target.selectionStart);
-                }}
-                onPaste={handleComposerPaste}
-                onClick={(event) => {
-                  syncMentionAtCaret(event.currentTarget.value, event.currentTarget.selectionStart);
-                }}
-                onKeyUp={(event) => {
-                  if (event.key === 'ArrowLeft' || event.key === 'ArrowRight' || event.key === 'Home' || event.key === 'End') {
-                    syncMentionAtCaret(event.currentTarget.value, event.currentTarget.selectionStart);
-                  }
-                }}
-                onCompositionStart={() => {
-                  isComposingRef.current = true;
-                }}
-                onCompositionEnd={(event) => {
-                  isComposingRef.current = false;
-                  syncMentionAtCaret(event.currentTarget.value, event.currentTarget.selectionStart);
-                }}
-                onKeyDown={handleComposerKeyDown}
-                placeholder={
-                  isDraggingImages
-                    ? '松开即可上传图片…'
-                    : isProjectGroup
-                      ? `在 ${channelDisplay.title} 中发消息，输入 @ 提及项目成员，可粘贴截图，Enter 发送…`
-                      : isMainGroup
-                        ? '发消息到工作群，输入 @ 提及星期五或在线成员，可粘贴或拖放图片，Enter 发送…'
-                        : isTransparentAgentDm
-                          ? `在 ${channelDisplay.title} 中插话发消息，可粘贴截图，Enter 发送…`
-                          : `给 ${channelDisplay.title} 发消息，可粘贴截图，Enter 发送…`
-                }
-                className="max-h-[220px] min-h-[88px] w-full resize-none bg-transparent px-4 pb-2 pt-4 text-sm leading-relaxed text-foreground placeholder:text-muted-foreground/75 focus:outline-none"
-              />
-
-              <div className="flex items-center justify-between gap-2 px-3 pb-2.5 pt-1">
-                <div className="flex items-center gap-1">
-                  <button
-                    type="button"
-                    aria-label="上传图片"
-                    title="上传图片（也支持 Cmd+V 粘贴截图或拖放）"
-                    onClick={() => fileInputRef.current?.click()}
-                    className="inline-flex h-7 items-center gap-1 rounded-lg px-2 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
-                  >
-                    <PixelImageIcon className="h-3.5 w-3.5" />
-                    <span>图片</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    aria-label="插入 @"
-                    title="输入 @ 提及成员"
-                    onClick={triggerAtMentionPicker}
-                    className="inline-flex h-7 items-center gap-1 rounded-lg px-2 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
-                  >
-                    <PixelAtIcon className="h-3.5 w-3.5" />
-                    <span>提及</span>
-                  </button>
-                </div>
-
-                <div className="flex items-center gap-2.5">
-                  <span className="hidden text-[11px] text-muted-foreground/75 sm:inline">
-                    Enter 发送 · Shift+Enter 换行
-                  </span>
-                  <button
-                    type="button"
-                    disabled={!canSendMessage}
-                    onClick={() => void handleSend()}
-                    aria-label="发送消息"
-                    className="friday-pixel-btn inline-flex h-8 items-center justify-center gap-1.5 bg-primary px-3 text-xs font-medium text-primary-foreground transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-35"
-                  >
-                    {isSending ? <PixelBusyMatrix className="h-3 w-3 shrink-0" /> : <PixelSendIcon className="h-3.5 w-3.5" />}
-                    <span>发送</span>
-                  </button>
-                </div>
-              </div>
-            </div>
-          </div>
-        </footer>
+        <GroupChatComposer
+          activeChannel={activeChannel}
+          channelDisplay={channelDisplay}
+          members={members}
+          agentAvatarIndex={agentAvatarIndex}
+          busyChannelByMember={busyChannelByMember}
+          busyStatus={busyStatus}
+          isProjectGroup={isProjectGroup}
+          isMainGroup={isMainGroup}
+          isTransparentAgentDm={isTransparentAgentDm}
+          errorBannerMessage={composer.uploadError || error}
+          draft={composer.draft}
+          pendingImages={composer.pendingImages}
+          isDraggingImages={composer.isDraggingImages}
+          isSending={isSending}
+          canSendMessage={composer.canSendMessage}
+          mentionMenuOpen={composer.mentionMenuOpen}
+          visibleMentionCandidates={composer.visibleMentionCandidates}
+          safeMentionIndex={composer.safeMentionIndex}
+          textareaRef={composer.textareaRef}
+          fileInputRef={composer.fileInputRef}
+          onHighlightMention={composer.setMentionIndex}
+          onSelectMention={composer.handleSelectMentionCandidate}
+          onDraftChange={composer.handleDraftChange}
+          onSyncMentionAtCaret={composer.syncMentionAtCaret}
+          onCompositionStart={composer.handleCompositionStart}
+          onCompositionEnd={composer.handleCompositionEnd}
+          onComposerKeyDown={composer.handleComposerKeyDown}
+          onComposerPaste={composer.handleComposerPaste}
+          onComposerDragOver={composer.handleComposerDragOver}
+          onComposerDragLeave={composer.handleComposerDragLeave}
+          onComposerDrop={composer.handleComposerDrop}
+          onFileInputChange={composer.handleFileInputChange}
+          onPreviewPendingImage={composer.openPreviewPendingImage}
+          onRemovePendingImage={composer.handleRemovePendingImage}
+          onTriggerAtMention={composer.triggerAtMentionPicker}
+          onSend={() => void composer.handleSend()}
+        />
       </div>
 
       {membersSidebarOpen && (
@@ -2244,11 +1045,11 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
         />
       )}
 
-      {previewPendingImage && (
+      {composer.previewPendingImage && (
         <ImageLightboxModal
-          src={previewPendingImage.src}
-          filename={previewPendingImage.filename}
-          onClose={() => setPreviewPendingImageState(null)}
+          src={composer.previewPendingImage.src}
+          filename={composer.previewPendingImage.filename}
+          onClose={composer.closePreviewPendingImage}
         />
       )}
 

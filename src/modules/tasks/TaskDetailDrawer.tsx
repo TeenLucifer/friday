@@ -1,26 +1,17 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import {
-  Archive,
-  ArchiveRestore,
-  ChevronLeft,
-  Crown,
-  FileText,
-  FolderGit2,
-  MessageCircle,
-  Pencil,
-  Trash2,
-  UserMinus,
-  UserPlus,
-} from 'lucide-react';
+import { ChevronLeft, Pencil } from 'lucide-react';
 
 import {
   PokemonAvatar,
   PokemonAvatarPickerModal,
   ProjectAvatar,
   useGroupChatOptional,
-  type ParticipantLiveStatus,
 } from '@/modules/group-chat';
 import { useNodes } from '@/modules/nodes';
+import { TaskArtifactsSection } from '@/modules/tasks/components/TaskArtifactsSection';
+import { TaskFooterActions } from '@/modules/tasks/components/TaskFooterActions';
+import { TaskMembersSection } from '@/modules/tasks/components/TaskMembersSection';
+import { TaskSubtasksSection } from '@/modules/tasks/components/TaskSubtasksSection';
 import {
   useTasks,
   type RepoGitSummary,
@@ -35,12 +26,10 @@ import {
   fetchAllAgents,
   fetchTaskMembers,
   formatAgentNodeGroup,
-  getRepoDisplayLabel,
   makeMemberCompositeKey,
   normalizeBoardTaskStatus,
   parseMemberCompositeKey,
   resolvePokemonSpecById,
-  resolveRepoPath,
   unbindTaskMember,
   type BoardTaskStatus,
   type CloseTaskResult,
@@ -52,25 +41,21 @@ import {
 import { authenticatedFetch, readApiJson } from '@/shared/api';
 import {
   COORDINATOR_TASK_ID,
-  isRemoteNodeId,
   LOCAL_NODE_ID,
   normalizeNodeId,
   withNodeApiPrefix,
 } from '@/shared/nodeRouting';
-import {
-  FridaySelect,
-  PixelBusyMatrix,
-  PixelCloseIcon,
-  PixelFolderIcon,
-  PixelPlusIcon,
-  PixelTerminalIcon,
-  type FridaySelectOption,
-} from '@/shared/ui';
 import type {
   LLMProvider,
   WorkbenchRepoInfo,
   WorkbenchTaskPriority,
 } from '@/shared/types';
+import {
+  FridaySelect,
+  PixelBusyMatrix,
+  PixelCloseIcon,
+  type FridaySelectOption,
+} from '@/shared/ui';
 
 type TaskDetailDrawerProps = {
   task: ExtendedWorkbenchTask;
@@ -120,28 +105,6 @@ const PRIORITY_OPTIONS: ReadonlyArray<{ value: WorkbenchTaskPriority; label: str
 function readTaskAvatar(task: ExtendedWorkbenchTask): string | null {
   const raw = (task as { avatar?: string | null }).avatar;
   return typeof raw === 'string' && raw.trim() ? raw.trim() : null;
-}
-
-function joinTaskDocPath(taskDir: string, fileName: string): string {
-  const normalized = taskDir.replace(/[\\/]+$/, '');
-  return normalized ? `${normalized}/${fileName}` : fileName;
-}
-
-function getArtifactName(artifact: { path: string; label?: string }): string {
-  const label = artifact.label?.trim();
-  if (label) return label;
-  return artifact.path.replace(/\\/g, '/').split('/').pop() || artifact.path;
-}
-
-function resolveMemberLiveStatus(
-  member: TaskProjectMemberRecord,
-  busySessionIds: ReadonlySet<string>,
-): ParticipantLiveStatus | null {
-  const sessionId = member.agent?.sessionId;
-  if (sessionId && busySessionIds.has(sessionId)) return 'busy';
-  if (member.agent?.busy) return 'busy';
-  if (member.agent?.alive) return 'idle';
-  return 'offline';
 }
 
 /** Right-side 460px ticket/project detail drawer styled with FRIDAY pixel dark aesthetics. */
@@ -369,10 +332,9 @@ export default function TaskDetailDrawer({
     [],
   );
 
-  const taskAssigneeSelectOptions = useMemo<FridaySelectOption[]>(
-    () => [
-      { value: '', label: '未指派' },
-      ...assigneeOptions.map((opt) => ({
+  const baseAssigneeSelectOptions = useMemo<FridaySelectOption[]>(
+    () =>
+      assigneeOptions.map((opt) => ({
         value: opt.id,
         label: opt.name,
         icon: (
@@ -393,64 +355,17 @@ export default function TaskDetailDrawer({
         ),
         badge: opt.role || undefined,
       })),
-    ],
     [assigneeOptions, platformByNodeId],
   );
 
-  const subtaskAssigneeSelectOptions = useMemo<FridaySelectOption[]>(
-    () => [
-      { value: '', label: '未指派' },
-      ...assigneeOptions.map((opt) => ({
-        value: opt.id,
-        label: opt.name,
-        icon: (
-          <PokemonAvatar
-            taskId={opt.id}
-            nodeId={opt.nodeId}
-            sessionId={opt.sessionId}
-            label={opt.name}
-            spec={resolvePokemonSpecById(opt.avatarPokemonId)}
-            size="xs"
-            boxClassName="h-4 w-4"
-          />
-        ),
-        group: formatAgentNodeGroup(
-          opt.nodeId,
-          opt.nodeName,
-          platformByNodeId.get(normalizeNodeId(opt.nodeId)),
-        ),
-        badge: opt.role || undefined,
-      })),
-    ],
-    [assigneeOptions, platformByNodeId],
+  const taskAssigneeSelectOptions = useMemo<FridaySelectOption[]>(
+    () => [{ value: '', label: '未指派' }, ...baseAssigneeSelectOptions],
+    [baseAssigneeSelectOptions],
   );
 
   const newSubtaskAssigneeOptions = useMemo<FridaySelectOption[]>(
-    () => [
-      { value: '', label: '负责人' },
-      ...assigneeOptions.map((opt) => ({
-        value: opt.id,
-        label: opt.name,
-        icon: (
-          <PokemonAvatar
-            taskId={opt.id}
-            nodeId={opt.nodeId}
-            sessionId={opt.sessionId}
-            label={opt.name}
-            spec={resolvePokemonSpecById(opt.avatarPokemonId)}
-            size="xs"
-            boxClassName="h-4 w-4"
-          />
-        ),
-        group: formatAgentNodeGroup(
-          opt.nodeId,
-          opt.nodeName,
-          platformByNodeId.get(normalizeNodeId(opt.nodeId)),
-        ),
-        badge: opt.role || undefined,
-      })),
-    ],
-    [assigneeOptions, platformByNodeId],
+    () => [{ value: '', label: '负责人' }, ...baseAssigneeSelectOptions],
+    [baseAssigneeSelectOptions],
   );
 
   const unboundAgentOptions = useMemo<FridaySelectOption[]>(
@@ -916,166 +831,25 @@ export default function TaskDetailDrawer({
 
         {/* Scrollable body */}
         <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-4 py-3.5 text-xs">
-          {/* Project Members Section (bidirectional binding) */}
           {isTopLevelProject && (
-            <section data-testid="drawer-members-section" className="space-y-2">
-              <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-1.5">
-                  <h4 className="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
-                    项目成员
-                  </h4>
-                  <span className="font-pixel rounded-sm bg-muted px-1.5 py-0.5 text-[9px] tabular-nums text-muted-foreground">
-                    {activeMembers.length}
-                  </span>
-                  {loadingMembers && <PixelBusyMatrix className="h-2.5 w-2.5" />}
-                </div>
-                <button
-                  type="button"
-                  data-testid="drawer-add-member-toggle"
-                  onClick={handleOpenAddMember}
-                  className="inline-flex items-center gap-1 rounded border border-border bg-background px-2 py-0.5 text-[11px] font-medium text-foreground transition-colors hover:border-primary/60 hover:text-primary"
-                >
-                  <UserPlus className="h-3 w-3" />
-                  <span>添加成员</span>
-                </button>
-              </div>
-
-              {addMemberOpen && (
-                <div
-                  data-testid="drawer-add-member-form"
-                  className="rounded border border-primary/40 bg-background/80 p-2"
-                >
-                  {unboundAgents.length === 0 ? (
-                    <span className="text-[11px] text-muted-foreground">所有活跃成员均已加入该项目</span>
-                  ) : (
-                    <FridaySelect
-                      ariaLabel="选择要添加的成员"
-                      data-testid="drawer-add-member-agent-select"
-                      size="sm"
-                      value=""
-                      placeholder="选择要添加的成员..."
-                      defaultOpen
-                      disabled={memberActionBusy}
-                      options={unboundAgentOptions}
-                      onChange={(agentId) => void handleBindMember(agentId)}
-                      className="w-full bg-card"
-                    />
-                  )}
-                </div>
-              )}
-
-              {activeMembers.length === 0 ? (
-                <div className="rounded border border-dashed border-border/70 px-3 py-3 text-center text-[11px] text-muted-foreground/80">
-                  暂无项目成员
-                </div>
-              ) : (
-                <div className="space-y-1.5">
-                  {activeMembers.map((member) => {
-                    const memberKey = makeMemberCompositeKey(member.agentNodeId, member.agentId);
-                    const agent = member.agent ?? agentByCompositeKey.get(memberKey) ?? agentById.get(member.agentId);
-                    const memberName = agent?.name ?? member.agentId;
-                    const roleLabel = agent?.role?.trim() || '成员';
-                    const isPm = member.memberRole.toLowerCase() === 'pm';
-                    const liveStatus = resolveMemberLiveStatus(member, busySessionIds);
-                    const hasSession = Boolean(agent?.sessionId);
-                    return (
-                      <div
-                        key={`${member.agentNodeId}:${member.agentId}`}
-                        data-testid={`drawer-member-row-${member.agentId}`}
-                        className="flex items-center justify-between gap-2 rounded border border-border/70 bg-background/60 px-2.5 py-1.5"
-                      >
-                        <div className="flex min-w-0 items-center gap-2">
-                          <PokemonAvatar
-                            taskId={member.agentId}
-                            nodeId={member.agentNodeId}
-                            sessionId={agent?.sessionId}
-                            label={memberName}
-                            spec={resolvePokemonSpecById(agent?.avatarPokemonId)}
-                            size="sm"
-                            boxClassName="h-5 w-5"
-                            status={liveStatus}
-                          />
-                          <div className="min-w-0">
-                            <div className="flex items-center gap-1.5">
-                              <span className="truncate text-xs font-medium text-foreground">{memberName}</span>
-                              {isPm && (
-                                <span
-                                  data-testid={`drawer-member-pm-badge-${member.agentId}`}
-                                  className="rounded bg-amber-500/20 px-1 py-0.5 text-[9px] font-semibold uppercase leading-none text-amber-600 dark:text-amber-300"
-                                >
-                                  PM
-                                </span>
-                              )}
-                              <span
-                                data-testid={`drawer-member-role-badge-${member.agentId}`}
-                                className="rounded bg-muted px-1 py-0.5 text-[9px] font-semibold leading-none text-muted-foreground"
-                              >
-                                {roleLabel}
-                              </span>
-                            </div>
-                            {agent?.provider && (
-                              <span className="font-mono text-[10px] uppercase text-muted-foreground/75">
-                                {agent.provider}
-                              </span>
-                            )}
-                          </div>
-                        </div>
-
-                        <div className="flex shrink-0 items-center gap-1">
-                          <button
-                            type="button"
-                            data-testid={`drawer-toggle-pm-${member.agentId}`}
-                            aria-pressed={isPm}
-                            disabled={memberActionBusy}
-                            title={isPm ? '当前项目 PM（点击取消）' : '设为项目 PM'}
-                            aria-label={isPm ? `取消「${memberName}」的 PM 身份` : `将「${memberName}」设为项目 PM`}
-                            onClick={() => void handleToggleMemberPm(member)}
-                            className={`rounded p-1 transition-colors disabled:cursor-not-allowed disabled:opacity-40 ${
-                              isPm
-                                ? 'bg-amber-500/15 text-amber-500 hover:bg-amber-500/25'
-                                : 'text-muted-foreground hover:bg-amber-500/15 hover:text-amber-500'
-                            }`}
-                          >
-                            <Crown className="h-3.5 w-3.5" />
-                          </button>
-                          <button
-                            type="button"
-                            disabled={!hasSession}
-                            title={hasSession ? `打开 ${memberName} 终端` : '请先在左侧团队面板启动该人员终端'}
-                            aria-label={`打开「${memberName}」终端`}
-                            onClick={() => handleOpenMemberTerminal(member)}
-                            className="rounded p-1 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:cursor-not-allowed disabled:opacity-35 disabled:hover:bg-transparent disabled:hover:text-muted-foreground"
-                          >
-                            <PixelTerminalIcon className="h-3.5 w-3.5" />
-                          </button>
-                          {groupChat && (
-                            <button
-                              type="button"
-                              title={`单聊 ${memberName}`}
-                              aria-label={`单聊「${memberName}」`}
-                              onClick={() => void handleStartMemberDm(member)}
-                              className="rounded p-1 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
-                            >
-                              <MessageCircle className="h-3.5 w-3.5" />
-                            </button>
-                          )}
-                          <button
-                            type="button"
-                            disabled={memberActionBusy}
-                            title={`解绑 ${memberName}`}
-                            aria-label={`解绑「${memberName}」`}
-                            onClick={() => void handleUnbindMember(member)}
-                            className="rounded p-1 text-muted-foreground transition-colors hover:bg-destructive/15 hover:text-destructive disabled:opacity-50"
-                          >
-                            <UserMinus className="h-3.5 w-3.5" />
-                          </button>
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
-            </section>
+            <TaskMembersSection
+              activeMembers={activeMembers}
+              loadingMembers={loadingMembers}
+              addMemberOpen={addMemberOpen}
+              memberActionBusy={memberActionBusy}
+              unboundAgentsCount={unboundAgents.length}
+              unboundAgentOptions={unboundAgentOptions}
+              agentByCompositeKey={agentByCompositeKey}
+              agentById={agentById}
+              busySessionIds={busySessionIds}
+              canStartDm={Boolean(groupChat)}
+              onToggleAddMember={handleOpenAddMember}
+              onBindMember={(key) => void handleBindMember(key)}
+              onToggleMemberPm={(member) => void handleToggleMemberPm(member)}
+              onOpenMemberTerminal={handleOpenMemberTerminal}
+              onStartMemberDm={(member) => void handleStartMemberDm(member)}
+              onUnbindMember={(member) => void handleUnbindMember(member)}
+            />
           )}
 
           <div aria-hidden="true" className="friday-pixel-divider" />
@@ -1143,412 +917,78 @@ export default function TaskDetailDrawer({
             )}
           </section>
 
-          {/* Subtasks Section (for top-level projects) */}
           {isTopLevelProject && (
             <>
               <div aria-hidden="true" className="friday-pixel-divider" />
-              <section data-testid="drawer-subtasks-section" className="space-y-2">
-                <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-1.5">
-                    <h4 className="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
-                      子任务
-                    </h4>
-                    <span className="font-pixel rounded-sm bg-muted px-1.5 py-0.5 text-[9px] tabular-nums text-muted-foreground">
-                      {doneSubtasks}/{subtasks.length}
-                    </span>
-                  </div>
-                </div>
-
-                {subtasks.length > 0 && (
-                  <div className="space-y-1.5">
-                    {subtasks.map((child) => {
-                      const childStatus = normalizeBoardTaskStatus(child.status);
-                      const childAssignee = child.assigneeAgentId ? agentById.get(child.assigneeAgentId) : undefined;
-                      const childTerminalTarget = childAssignee?.sessionId
-                        ? {
-                            session: {
-                              provider: (childAssignee.provider || 'agy') as LLMProvider,
-                              id: childAssignee.sessionId,
-                              label: childAssignee.name,
-                            },
-                            nodeId: childAssignee.nodeId || activeNodeId,
-                          }
-                        : child.sessions[0]
-                          ? {
-                              session: child.sessions[0],
-                              nodeId: activeNodeId,
-                            }
-                          : null;
-                      return (
-                        <div
-                          key={child.id}
-                          data-testid={`drawer-subtask-row-${child.id}`}
-                          className="flex flex-col gap-1.5 rounded border border-border/70 bg-background/60 p-2"
-                        >
-                          <div className="flex items-center justify-between gap-2">
-                            <button
-                              type="button"
-                              onClick={() => onSelectTask(child.id)}
-                              className={`min-w-0 flex-1 truncate text-left text-xs font-medium hover:text-primary ${
-                                childStatus === 'done' ? 'text-muted-foreground line-through' : 'text-foreground'
-                              }`}
-                            >
-                              {child.title}
-                            </button>
-                            {childTerminalTarget && (
-                              <button
-                                type="button"
-                                aria-label={`打开子任务「${child.title}」终端`}
-                                title="打开终端"
-                                onClick={() => {
-                                  workspaceActions.openTaskSession(
-                                    childTerminalTarget.session,
-                                    child.repos[0] ?? task.repos[0],
-                                    child.id,
-                                    childTerminalTarget.nodeId,
-                                  );
-                                }}
-                                className="rounded p-1 text-muted-foreground hover:bg-accent hover:text-foreground"
-                              >
-                                <PixelTerminalIcon className="h-3 w-3" />
-                              </button>
-                            )}
-                          </div>
-
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            <FridaySelect
-                              ariaLabel={`子任务「${child.title}」状态`}
-                              data-testid={`drawer-subtask-status-${child.id}`}
-                              size="xs"
-                              value={childStatus}
-                              options={subtaskStatusOptions}
-                              onChange={(nextValue) =>
-                                void onUpdateTaskStatus(child.id, nextValue as BoardTaskStatus)
-                              }
-                              className="bg-card"
-                            />
-
-                            <FridaySelect
-                              ariaLabel={`指派「${child.title}」负责人`}
-                              data-testid={`drawer-subtask-assignee-${child.id}`}
-                              size="xs"
-                              value={child.assigneeAgentId ?? ''}
-                              options={subtaskAssigneeSelectOptions}
-                              onChange={(nextValue) =>
-                                void onUpdateTask(child.id, {
-                                  assigneeAgentId: nextValue || null,
-                                })
-                              }
-                              className="min-w-0 flex-1 bg-card"
-                            />
-                          </div>
-                        </div>
-                      );
-                    })}
-                  </div>
-                )}
-
-                {/* Inline + 添加子任务 */}
-                <form
-                  data-testid="drawer-add-subtask-form"
-                  onSubmit={(event) => void handleCreateSubtask(event)}
-                  className="flex flex-wrap items-center gap-1.5 rounded border border-dashed border-border bg-background/40 p-2"
-                >
-                  <input
-                    type="text"
-                    aria-label="新子任务标题"
-                    value={newSubtaskTitle}
-                    onChange={(event) => setNewSubtaskTitle(event.target.value)}
-                    placeholder="+ 添加子任务…"
-                    className="h-7 min-w-0 flex-1 rounded border border-input bg-card px-2 text-xs text-foreground placeholder:text-muted-foreground/60 focus:border-primary focus:outline-none"
-                  />
-                  <FridaySelect
-                    ariaLabel="新子任务负责人"
-                    data-testid="drawer-new-subtask-assignee-select"
-                    size="sm"
-                    value={newSubtaskAssignee}
-                    options={newSubtaskAssigneeOptions}
-                    onChange={(nextValue) => setNewSubtaskAssignee(nextValue)}
-                    className="max-w-[130px] bg-card"
-                  />
-                  <button
-                    type="submit"
-                    disabled={addingSubtask || !newSubtaskTitle.trim()}
-                    className="inline-flex h-7 items-center gap-1 rounded border border-border bg-card px-2 text-[11px] font-medium text-foreground hover:border-primary/60 hover:text-primary disabled:opacity-50"
-                  >
-                    <PixelPlusIcon className="h-3 w-3" />
-                    添加
-                  </button>
-                </form>
-              </section>
+              <TaskSubtasksSection
+                parentRepos={task.repos}
+                subtasks={subtasks}
+                doneSubtasks={doneSubtasks}
+                activeNodeId={activeNodeId}
+                agentById={agentById}
+                subtaskStatusOptions={subtaskStatusOptions}
+                subtaskAssigneeSelectOptions={taskAssigneeSelectOptions}
+                newSubtaskAssigneeOptions={newSubtaskAssigneeOptions}
+                newSubtaskTitle={newSubtaskTitle}
+                newSubtaskAssignee={newSubtaskAssignee}
+                addingSubtask={addingSubtask}
+                workspaceActions={workspaceActions}
+                onSelectTask={onSelectTask}
+                onUpdateTaskStatus={onUpdateTaskStatus}
+                onUpdateSubtaskAssignee={(childId, assigneeAgentId) =>
+                  onUpdateTask(childId, { assigneeAgentId })
+                }
+                onNewSubtaskTitleChange={setNewSubtaskTitle}
+                onNewSubtaskAssigneeChange={setNewSubtaskAssignee}
+                onCreateSubtask={(event) => void handleCreateSubtask(event)}
+              />
             </>
           )}
 
           <div aria-hidden="true" className="friday-pixel-divider" />
 
-          {/* Linked Code Directories & Project Docs */}
-          <section data-testid="drawer-docs-repos-section" className="space-y-2.5">
-            <div className="flex items-center justify-between gap-2">
-              <h4 className="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
-                代码目录与项目文档
-              </h4>
-              {availableRepos.length > 0 && (
-                <button
-                  type="button"
-                  data-testid="drawer-edit-repos-toggle"
-                  onClick={() => setEditingRepos((prev) => !prev)}
-                  className="text-[11px] text-muted-foreground hover:text-primary"
-                >
-                  {editingRepos ? '完成' : '管理仓库'}
-                </button>
-              )}
-            </div>
-
-            {editingRepos && availableRepos.length > 0 && (
-              <div
-                data-testid="drawer-edit-repos-panel"
-                className="flex flex-wrap gap-1.5 rounded border border-primary/35 bg-background/70 p-2"
-              >
-                {availableRepos.map((repo) => {
-                  const selected = task.repos.includes(repo.name);
-                  return (
-                    <button
-                      key={repo.name}
-                      type="button"
-                      disabled={savingRepos}
-                      aria-pressed={selected}
-                      data-testid={`drawer-repo-option-${repo.name}`}
-                      onClick={() => void handleToggleLinkedRepo(repo.name)}
-                      className={`inline-flex items-center gap-1 rounded border px-2 py-0.5 font-mono text-[11px] transition-colors disabled:opacity-50 ${
-                        selected
-                          ? 'border-primary bg-primary/15 font-medium text-primary'
-                          : 'border-border/70 bg-card text-muted-foreground hover:border-primary/50 hover:text-foreground'
-                      }`}
-                    >
-                      <FolderGit2 className="h-3 w-3 shrink-0" />
-                      <span>{repo.name}</span>
-                    </button>
-                  );
-                })}
-              </div>
-            )}
-
-            {task.repos.length > 0 && (
-              <div className="flex flex-wrap gap-1.5">
-                {task.repos.map((repo) => {
-                  const repoPath = resolveRepoPath(repo, availableRepos, workbenchRoot);
-                  const isActive = Boolean(
-                    activeRepoDrawer
-                    && repoPath
-                    && activeRepoDrawer.path.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
-                      === repoPath.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase(),
-                  );
-                  const git = repoGitSummaries[repo.toLowerCase()];
-                  return (
-                    <button
-                      key={repo}
-                      type="button"
-                      title={repoPath || repo}
-                      onClick={() => onToggleRepoByName(repo)}
-                      className={`inline-flex items-center gap-1 rounded border px-2 py-0.5 font-mono text-[11px] transition-colors ${
-                        isActive
-                          ? 'border-primary bg-primary/15 text-primary'
-                          : 'border-border/70 bg-background/70 text-muted-foreground hover:border-primary/50 hover:text-foreground'
-                      }`}
-                    >
-                      <FolderGit2 className="h-3 w-3 shrink-0" />
-                      <span>{getRepoDisplayLabel(repo)}</span>
-                      {git && git.total > 0 && (
-                        <span className="rounded bg-amber-500/15 px-1 text-[10px] font-semibold tabular-nums text-amber-600 dark:text-amber-400">
-                          {git.total}
-                        </span>
-                      )}
-                    </button>
-                  );
-                })}
-              </div>
-            )}
-
-            <div className="flex flex-wrap gap-1.5">
-              <button
-                type="button"
-                onClick={() => workspaceActions.openTaskFile(joinTaskDocPath(task.taskDir, 'AGENTS.md'), taskNodeId)}
-                className="inline-flex items-center gap-1 rounded border border-border/70 bg-background/70 px-2 py-1 font-mono text-[11px] text-foreground/85 transition-colors hover:border-primary/50 hover:text-primary"
-              >
-                <FileText className="h-3 w-3 text-primary/80" />
-                AGENTS.md
-              </button>
-              <button
-                type="button"
-                onClick={() => workspaceActions.openTaskFile(task.readmePath || joinTaskDocPath(task.taskDir, 'README.md'), taskNodeId)}
-                className="inline-flex items-center gap-1 rounded border border-border/70 bg-background/70 px-2 py-1 font-mono text-[11px] text-foreground/85 transition-colors hover:border-primary/50 hover:text-primary"
-              >
-                <FileText className="h-3 w-3 text-primary/80" />
-                README.md
-              </button>
-              <button
-                type="button"
-                onClick={() => workspaceActions.openTaskFile(joinTaskDocPath(task.taskDir, 'SUMMARY.md'), taskNodeId)}
-                className="inline-flex items-center gap-1 rounded border border-border/70 bg-background/70 px-2 py-1 font-mono text-[11px] text-foreground/85 transition-colors hover:border-primary/50 hover:text-primary"
-              >
-                <FileText className="h-3 w-3 text-primary/80" />
-                SUMMARY.md
-              </button>
-              <button
-                type="button"
-                title={task.taskDir}
-                onClick={() => onToggleRepoDrawer({ name: `tasks/${task.id}`, path: task.taskDir })}
-                className="inline-flex items-center gap-1 rounded border border-border/70 bg-background/70 px-2 py-1 font-mono text-[11px] text-foreground/85 transition-colors hover:border-primary/50 hover:text-primary"
-              >
-                <PixelFolderIcon className="h-3 w-3" />
-                {isTopLevelProject ? '项目目录' : '任务目录'}
-              </button>
-            </div>
-
-            {task.artifacts && task.artifacts.length > 0 && (
-              <div className="flex flex-wrap gap-1.5 pt-1">
-                {task.artifacts.map((artifact) => (
-                  <button
-                    key={artifact.id}
-                    type="button"
-                    title={artifact.path}
-                    onClick={() => workspaceActions.openTaskFile(artifact.path, taskNodeId)}
-                    className="inline-flex max-w-full items-center gap-1 rounded border border-border/60 bg-muted/40 px-2 py-0.5 font-mono text-[11px] text-muted-foreground hover:border-primary/50 hover:text-primary"
-                  >
-                    <FileText className="h-3 w-3 shrink-0" />
-                    <span className="max-w-[200px] truncate">{getArtifactName(artifact)}</span>
-                  </button>
-                ))}
-              </div>
-            )}
-          </section>
+          <TaskArtifactsSection
+            task={task}
+            taskNodeId={taskNodeId}
+            isTopLevelProject={isTopLevelProject}
+            availableRepos={availableRepos}
+            workbenchRoot={workbenchRoot}
+            activeRepoDrawer={activeRepoDrawer}
+            repoGitSummaries={repoGitSummaries}
+            editingRepos={editingRepos}
+            savingRepos={savingRepos}
+            workspaceActions={workspaceActions}
+            onToggleEditRepos={() => setEditingRepos((prev) => !prev)}
+            onToggleLinkedRepo={(repoName) => void handleToggleLinkedRepo(repoName)}
+            onToggleRepoByName={onToggleRepoByName}
+            onToggleRepoDrawer={onToggleRepoDrawer}
+          />
         </div>
 
-        {/* Bottom Footer: Close/Archive & Delete actions (with 2-step confirmation) */}
         {!isFriday && (
-          <div className="shrink-0 space-y-2 border-t border-border bg-background/50 px-4 py-3">
-            {deleteConfirmOpen ? (
-              <div
-                data-testid="drawer-delete-confirm"
-                className="space-y-2.5 rounded border border-destructive/45 bg-destructive/5 p-2.5"
-              >
-                <p className="text-[11px] leading-relaxed text-destructive">
-                  {isTopLevelProject
-                    ? `确认删除项目「${task.title}」？将同时移除项目目录与关联记录，此操作不可撤销。`
-                    : `确认删除子任务「${task.title}」？此操作不可撤销。`}
-                </p>
-                <div className="flex items-center justify-end gap-2">
-                  <button
-                    type="button"
-                    data-testid="drawer-delete-cancel"
-                    disabled={deletingTask}
-                    onClick={() => setDeleteConfirmOpen(false)}
-                    className="rounded border border-border bg-background px-2.5 py-1 text-[11px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:opacity-50"
-                  >
-                    取消
-                  </button>
-                  <button
-                    type="button"
-                    data-testid="drawer-delete-confirm-btn"
-                    disabled={deletingTask}
-                    onClick={() => void handleDeleteCurrentTask()}
-                    className="inline-flex items-center gap-1 rounded bg-destructive px-2.5 py-1 text-[11px] font-medium text-destructive-foreground transition-opacity hover:opacity-90 disabled:opacity-50"
-                  >
-                    {deletingTask ? (
-                      <PixelBusyMatrix className="h-2.5 w-2.5 shrink-0" />
-                    ) : (
-                      <Trash2 className="h-3 w-3" />
-                    )}
-                    <span>{deletingTask ? '删除中…' : '确认删除'}</span>
-                  </button>
-                </div>
-              </div>
-            ) : isTopLevelProject && closePanelOpen ? (
-              <div data-testid="drawer-close-confirm" className="space-y-2 rounded border border-border bg-card p-2.5">
-                <div className="flex items-center justify-between text-[11px] font-medium text-foreground">
-                  <span>选择结项归档方式</span>
-                  <button
-                    type="button"
-                    onClick={() => setClosePanelOpen(false)}
-                    className="text-muted-foreground hover:text-foreground"
-                  >
-                    取消
-                  </button>
-                </div>
-                <div className="flex flex-col gap-1.5">
-                  <button
-                    type="button"
-                    disabled={closingMode !== null}
-                    data-testid="drawer-close-summarize"
-                    onClick={() => void handleCloseProject('summarize_and_archive')}
-                    className="friday-pixel-btn inline-flex items-center justify-center gap-1.5 bg-primary px-3 py-1.5 text-xs font-medium text-primary-foreground disabled:opacity-50"
-                  >
-                    {closingMode === 'summarize_and_archive' && (
-                      <PixelBusyMatrix className="h-2.5 w-2.5 shrink-0" />
-                    )}
-                    通知成员沉淀总结并归档
-                  </button>
-                  <button
-                    type="button"
-                    disabled={closingMode !== null}
-                    data-testid="drawer-close-archive-only"
-                    onClick={() => void handleCloseProject('archive_only')}
-                    className="inline-flex items-center justify-center gap-1.5 rounded border border-border bg-background px-3 py-1.5 text-xs font-medium text-muted-foreground transition-colors hover:border-foreground/40 hover:text-foreground disabled:opacity-50"
-                  >
-                    {closingMode === 'archive_only' ? (
-                      <PixelBusyMatrix className="h-2.5 w-2.5 shrink-0" />
-                    ) : (
-                      <Archive className="h-3.5 w-3.5" />
-                    )}
-                    直接解绑归档
-                  </button>
-                </div>
-              </div>
-            ) : (
-              <div className="flex items-center gap-2">
-                {isTopLevelProject && (
-                  safeStatus === 'archived' ? (
-                    <button
-                      type="button"
-                      onClick={() => void onUpdateTaskStatus(task.id, 'done')}
-                      className="inline-flex flex-1 items-center justify-center gap-1.5 rounded border border-border bg-card px-3 py-1.5 text-xs font-medium text-foreground transition-colors hover:border-primary/50 hover:text-primary"
-                    >
-                      <ArchiveRestore className="h-3.5 w-3.5" />
-                      恢复到已完成
-                    </button>
-                  ) : (
-                    <button
-                      type="button"
-                      data-testid="drawer-close-project-btn"
-                      onClick={() => {
-                        setDeleteConfirmOpen(false);
-                        setClosePanelOpen(true);
-                      }}
-                      className="inline-flex flex-1 items-center justify-center gap-1.5 rounded border border-border bg-card px-3 py-1.5 text-xs font-medium text-muted-foreground transition-colors hover:border-amber-500/60 hover:text-foreground"
-                    >
-                      <Archive className="h-3.5 w-3.5" />
-                      结项归档
-                    </button>
-                  )
-                )}
-
-                <button
-                  type="button"
-                  data-testid="drawer-delete-task-btn"
-                  onClick={() => {
-                    setClosePanelOpen(false);
-                    setDeleteConfirmOpen(true);
-                  }}
-                  className={`inline-flex items-center justify-center gap-1.5 rounded border border-border bg-card px-3 py-1.5 text-xs font-medium text-muted-foreground transition-colors hover:border-destructive/60 hover:bg-destructive/10 hover:text-destructive ${
-                    isTopLevelProject ? 'shrink-0' : 'w-full'
-                  }`}
-                >
-                  <Trash2 className="h-3.5 w-3.5" />
-                  <span>{isTopLevelProject ? '删除项目' : '删除子任务'}</span>
-                </button>
-              </div>
-            )}
-          </div>
+          <TaskFooterActions
+            taskId={task.id}
+            taskTitle={task.title}
+            isTopLevelProject={isTopLevelProject}
+            safeStatus={safeStatus}
+            deleteConfirmOpen={deleteConfirmOpen}
+            deletingTask={deletingTask}
+            closePanelOpen={closePanelOpen}
+            closingMode={closingMode}
+            onOpenDeleteConfirm={() => {
+              setClosePanelOpen(false);
+              setDeleteConfirmOpen(true);
+            }}
+            onCancelDeleteConfirm={() => setDeleteConfirmOpen(false)}
+            onConfirmDelete={() => void handleDeleteCurrentTask()}
+            onOpenClosePanel={() => {
+              setDeleteConfirmOpen(false);
+              setClosePanelOpen(true);
+            }}
+            onCancelClosePanel={() => setClosePanelOpen(false)}
+            onCloseProject={(mode) => void handleCloseProject(mode)}
+            onRestoreArchived={(id) => void onUpdateTaskStatus(id, 'done')}
+          />
         )}
       </aside>
 
