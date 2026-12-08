@@ -107,13 +107,22 @@ export const EMPTY_CHANNEL_DRAFT: ChannelComposerDraft = {
   pendingImages: [],
 };
 
+export type GroupChatDraftsContextValue = {
+  draftsByChannel: Record<string, ChannelComposerDraft>;
+  setChannelDraftText: (channelId: string, updater: string | ((prev: string) => string)) => void;
+  setChannelDraftImages: (
+    channelId: string,
+    updater: PendingChatImage[] | ((prev: PendingChatImage[]) => PendingChatImage[]),
+  ) => void;
+  clearChannelDraft: (channelId: string, options?: { revokeObjectUrls?: boolean }) => void;
+};
+
 export type GroupChatContextValue = {
   isOpen: boolean;
   channels: GroupChannelSummary[];
   activeChannelId: string;
   activeChannel: GroupChannelSummary;
   messagesByChannel: Record<string, GroupMessage[]>;
-  draftsByChannel: Record<string, ChannelComposerDraft>;
   messages: GroupMessage[];
   hasMore: boolean;
   isLoading: boolean;
@@ -132,12 +141,6 @@ export type GroupChatContextValue = {
   /** Node-scoped authoritative Pokémon avatar lookup built from `/api/agents?scope=all` (covers remote nodes). */
   agentAvatarIndex: AgentAvatarIndex;
   selectChannel: (channelId: string) => void;
-  setChannelDraftText: (channelId: string, updater: string | ((prev: string) => string)) => void;
-  setChannelDraftImages: (
-    channelId: string,
-    updater: PendingChatImage[] | ((prev: PendingChatImage[]) => PendingChatImage[]),
-  ) => void;
-  clearChannelDraft: (channelId: string, options?: { revokeObjectUrls?: boolean }) => void;
   startDmChannel: (target: StartDmTarget) => Promise<GroupChannelSummary | null>;
   openGroupChat: (channelId?: string) => void;
   openSidebar: (channelId?: string) => void;
@@ -146,7 +149,7 @@ export type GroupChatContextValue = {
   setPanelActive: (active: boolean) => void;
   registerOpenGroupChatPanel: (handler: () => void) => () => void;
   refreshChannels: () => Promise<void>;
-  refreshMembers: () => Promise<void>;
+  refreshMembers: (options?: { silent?: boolean }) => Promise<void>;
   refreshAgentAvatars: () => Promise<void>;
   refreshMessages: (channelId?: string) => Promise<void>;
   loadOlderMessages: (channelId?: string) => Promise<void>;
@@ -161,6 +164,131 @@ export type GroupChatContextValue = {
 };
 
 const GroupChatContext = createContext<GroupChatContextValue | null>(null);
+const GroupChatDraftsContext = createContext<GroupChatDraftsContextValue | null>(null);
+
+function areShallowJsonEqual<T>(prev: T, next: T): boolean {
+  if (prev === next) return true;
+  try {
+    return JSON.stringify(prev) === JSON.stringify(next);
+  } catch {
+    return false;
+  }
+}
+
+/** Isolates high-frequency per-channel composer draft edits so typing never re-renders unrelated GroupChatContext consumers. */
+function GroupChatDraftsProvider({ children }: { children: ReactNode }) {
+  const [draftsByChannel, setDraftsByChannel] = useState<Record<string, ChannelComposerDraft>>({});
+  const draftsByChannelRef = useRef<Record<string, ChannelComposerDraft>>({});
+  useEffect(() => {
+    draftsByChannelRef.current = draftsByChannel;
+  }, [draftsByChannel]);
+
+  const setChannelDraftText = useCallback(
+    (channelId: string, updater: string | ((prev: string) => string)) => {
+      const normalizedId = channelId.trim() || GROUP_MAIN_CHANNEL_ID;
+      setDraftsByChannel((prev) => {
+        const current = prev[normalizedId] ?? EMPTY_CHANNEL_DRAFT;
+        const nextText = typeof updater === 'function' ? updater(current.text) : updater;
+        if (nextText === current.text) return prev;
+        if (nextText === '' && current.pendingImages.length === 0) {
+          if (!(normalizedId in prev)) return prev;
+          const rest = { ...prev };
+          delete rest[normalizedId];
+          return rest;
+        }
+        return {
+          ...prev,
+          [normalizedId]: {
+            ...current,
+            text: nextText,
+          },
+        };
+      });
+    },
+    [],
+  );
+
+  const setChannelDraftImages = useCallback(
+    (
+      channelId: string,
+      updater: PendingChatImage[] | ((prev: PendingChatImage[]) => PendingChatImage[]),
+    ) => {
+      const normalizedId = channelId.trim() || GROUP_MAIN_CHANNEL_ID;
+      setDraftsByChannel((prev) => {
+        const current = prev[normalizedId] ?? EMPTY_CHANNEL_DRAFT;
+        const nextImages = typeof updater === 'function' ? updater(current.pendingImages) : updater;
+        if (nextImages === current.pendingImages) return prev;
+        if (current.text === '' && nextImages.length === 0) {
+          if (!(normalizedId in prev)) return prev;
+          const rest = { ...prev };
+          delete rest[normalizedId];
+          return rest;
+        }
+        return {
+          ...prev,
+          [normalizedId]: {
+            ...current,
+            pendingImages: nextImages,
+          },
+        };
+      });
+    },
+    [],
+  );
+
+  const clearChannelDraft = useCallback(
+    (channelId: string, options?: { revokeObjectUrls?: boolean }) => {
+      const normalizedId = channelId.trim() || GROUP_MAIN_CHANNEL_ID;
+      const shouldRevoke = options?.revokeObjectUrls ?? false;
+      setDraftsByChannel((prev) => {
+        const existing = prev[normalizedId];
+        if (!existing) return prev;
+        if (shouldRevoke && typeof URL.revokeObjectURL === 'function') {
+          for (const item of existing.pendingImages) {
+            if (item.previewUrl) {
+              URL.revokeObjectURL(item.previewUrl);
+            }
+          }
+        }
+        const rest = { ...prev };
+        delete rest[normalizedId];
+        return rest;
+      });
+    },
+    [],
+  );
+
+  // Release all remaining blob: object URLs when the workspace provider unmounts.
+  useEffect(
+    () => () => {
+      if (typeof URL.revokeObjectURL !== 'function') return;
+      for (const draft of Object.values(draftsByChannelRef.current)) {
+        for (const item of draft.pendingImages) {
+          if (item.previewUrl) {
+            URL.revokeObjectURL(item.previewUrl);
+          }
+        }
+      }
+    },
+    [],
+  );
+
+  const value = useMemo<GroupChatDraftsContextValue>(
+    () => ({
+      draftsByChannel,
+      setChannelDraftText,
+      setChannelDraftImages,
+      clearChannelDraft,
+    }),
+    [clearChannelDraft, draftsByChannel, setChannelDraftImages, setChannelDraftText],
+  );
+
+  return (
+    <GroupChatDraftsContext.Provider value={value}>
+      {children}
+    </GroupChatDraftsContext.Provider>
+  );
+}
 
 function createDefaultGroupChannel(): GroupChannelSummary {
   const now = new Date().toISOString();
@@ -295,100 +423,6 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
   );
   // Per-channel cached message timelines keyed by channelId.
   const [messagesByChannel, setMessagesByChannel] = useState<Record<string, GroupMessage[]>>({});
-  // Per-channel isolated composer drafts (text + pending images) preserved across channel and tab switches.
-  const [draftsByChannel, setDraftsByChannel] = useState<Record<string, ChannelComposerDraft>>({});
-  const draftsByChannelRef = useRef<Record<string, ChannelComposerDraft>>({});
-  draftsByChannelRef.current = draftsByChannel;
-
-  const setChannelDraftText = useCallback(
-    (channelId: string, updater: string | ((prev: string) => string)) => {
-      const normalizedId = channelId.trim() || GROUP_MAIN_CHANNEL_ID;
-      setDraftsByChannel((prev) => {
-        const current = prev[normalizedId] ?? EMPTY_CHANNEL_DRAFT;
-        const nextText = typeof updater === 'function' ? updater(current.text) : updater;
-        if (nextText === current.text) return prev;
-        if (nextText === '' && current.pendingImages.length === 0) {
-          if (!(normalizedId in prev)) return prev;
-          const rest = { ...prev };
-          delete rest[normalizedId];
-          return rest;
-        }
-        return {
-          ...prev,
-          [normalizedId]: {
-            ...current,
-            text: nextText,
-          },
-        };
-      });
-    },
-    [],
-  );
-
-  const setChannelDraftImages = useCallback(
-    (
-      channelId: string,
-      updater: PendingChatImage[] | ((prev: PendingChatImage[]) => PendingChatImage[]),
-    ) => {
-      const normalizedId = channelId.trim() || GROUP_MAIN_CHANNEL_ID;
-      setDraftsByChannel((prev) => {
-        const current = prev[normalizedId] ?? EMPTY_CHANNEL_DRAFT;
-        const nextImages = typeof updater === 'function' ? updater(current.pendingImages) : updater;
-        if (nextImages === current.pendingImages) return prev;
-        if (current.text === '' && nextImages.length === 0) {
-          if (!(normalizedId in prev)) return prev;
-          const rest = { ...prev };
-          delete rest[normalizedId];
-          return rest;
-        }
-        return {
-          ...prev,
-          [normalizedId]: {
-            ...current,
-            pendingImages: nextImages,
-          },
-        };
-      });
-    },
-    [],
-  );
-
-  const clearChannelDraft = useCallback(
-    (channelId: string, options?: { revokeObjectUrls?: boolean }) => {
-      const normalizedId = channelId.trim() || GROUP_MAIN_CHANNEL_ID;
-      const shouldRevoke = options?.revokeObjectUrls ?? false;
-      setDraftsByChannel((prev) => {
-        const existing = prev[normalizedId];
-        if (!existing) return prev;
-        if (shouldRevoke && typeof URL.revokeObjectURL === 'function') {
-          for (const item of existing.pendingImages) {
-            if (item.previewUrl) {
-              URL.revokeObjectURL(item.previewUrl);
-            }
-          }
-        }
-        const rest = { ...prev };
-        delete rest[normalizedId];
-        return rest;
-      });
-    },
-    [],
-  );
-
-  // Release all remaining blob: object URLs when the workspace provider unmounts.
-  useEffect(
-    () => () => {
-      if (typeof URL.revokeObjectURL !== 'function') return;
-      for (const draft of Object.values(draftsByChannelRef.current)) {
-        for (const item of draft.pendingImages) {
-          if (item.previewUrl) {
-            URL.revokeObjectURL(item.previewUrl);
-          }
-        }
-      }
-    },
-    [],
-  );
   // Per-channel pagination flag indicating whether older history exists.
   const [hasMoreByChannel, setHasMoreByChannel] = useState<Record<string, boolean>>({});
   // Indicates active-channel message history fetch is in flight.
@@ -427,8 +461,10 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
   const channelsRef = useRef<GroupChannelSummary[]>(channels);
   const activeChannelIdRef = useRef<string>(activeChannelId);
   const hasMoreByChannelRef = useRef<Record<string, boolean>>(hasMoreByChannel);
-  const isLoadingOlderRef = useRef<boolean>(false);
+  const messagesRequestSeqByChannelRef = useRef(new Map<string, number>());
+  const loadingOlderChannelsRef = useRef(new Set<string>());
   const loadedChannelsRef = useRef<Set<string>>(new Set());
+  const skipInitialOpenRefreshRef = useRef<boolean>(initialShouldOpen);
   const isOpenRef = useRef<boolean>(isOpen);
   const windowFocusedRef = useRef<boolean>(readInitialWindowFocus());
   const lastReportedVisibilityRef = useRef<'visible' | 'hidden' | null>(null);
@@ -538,20 +574,28 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
     }
   }, [hasAuthenticatedUser, isAuthLoading]);
 
-  const refreshMembers = useCallback(async () => {
+  const refreshMembers = useCallback(async (options?: { silent?: boolean }) => {
     if (!IS_PLATFORM && (isAuthLoading || !hasAuthenticatedUser)) return;
     if (typeof api.groupChat.listMembers !== 'function') return;
-    setIsLoadingMembers(true);
+    const silent = Boolean(options?.silent);
+    if (!silent) {
+      setIsLoadingMembers(true);
+    }
     try {
       const response = await api.groupChat.listMembers({ scope: 'all', includeDone: false });
       const data = await readApiJson<GroupMembersPayload>(response);
-      setMembers(Array.isArray(data.members) ? data.members : []);
-      setUnassignedTasks(Array.isArray(data.unassignedTasks) ? data.unassignedTasks : []);
-      setMemberNodes(Array.isArray(data.nodes) ? data.nodes : []);
+      const nextMembers = Array.isArray(data.members) ? data.members : [];
+      const nextUnassigned = Array.isArray(data.unassignedTasks) ? data.unassignedTasks : [];
+      const nextNodes = Array.isArray(data.nodes) ? data.nodes : [];
+      setMembers((prev) => (areShallowJsonEqual(prev, nextMembers) ? prev : nextMembers));
+      setUnassignedTasks((prev) => (areShallowJsonEqual(prev, nextUnassigned) ? prev : nextUnassigned));
+      setMemberNodes((prev) => (areShallowJsonEqual(prev, nextNodes) ? prev : nextNodes));
     } catch {
       // Non-fatal: keep last known members list.
     } finally {
-      setIsLoadingMembers(false);
+      if (!silent) {
+        setIsLoadingMembers(false);
+      }
     }
   }, [hasAuthenticatedUser, isAuthLoading]);
 
@@ -559,11 +603,18 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
     async (targetChannelId?: string) => {
       if (!IS_PLATFORM && (isAuthLoading || !hasAuthenticatedUser)) return;
       const channelId = targetChannelId?.trim() || activeChannelIdRef.current || GROUP_MAIN_CHANNEL_ID;
-      setIsLoading(true);
-      setError(null);
+      const requestSeq = (messagesRequestSeqByChannelRef.current.get(channelId) ?? 0) + 1;
+      messagesRequestSeqByChannelRef.current.set(channelId, requestSeq);
+      if (activeChannelIdRef.current === channelId) {
+        setIsLoading(true);
+        setError(null);
+      }
       try {
         const response = await api.groupChat.listMessages({ channelId, limit: PAGE_SIZE });
         const data = await readApiJson<GroupMessagesPayload>(response);
+        if (unmountedRef.current || messagesRequestSeqByChannelRef.current.get(channelId) !== requestSeq) {
+          return;
+        }
         const resolvedChannelId = data.channelId?.trim() || channelId;
         loadedChannelsRef.current.add(resolvedChannelId);
         setMessagesByChannel((prev) => ({
@@ -588,9 +639,13 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
           );
         }
       } catch (err) {
-        setError(err instanceof Error ? err.message : '加载聊天消息失败');
+        if (!unmountedRef.current && activeChannelIdRef.current === channelId && messagesRequestSeqByChannelRef.current.get(channelId) === requestSeq) {
+          setError(err instanceof Error ? err.message : '加载聊天消息失败');
+        }
       } finally {
-        setIsLoading(false);
+        if (!unmountedRef.current && messagesRequestSeqByChannelRef.current.get(channelId) === requestSeq) {
+          setIsLoading(false);
+        }
       }
     },
     [hasAuthenticatedUser, isAuthLoading],
@@ -599,6 +654,11 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
   const trimOversizedChannelCache = useCallback((channelId: string) => {
     const cached = messagesByChannelRef.current[channelId];
     if (!cached || cached.length <= MAX_CACHED_MESSAGES_ON_SWITCH) return;
+    // Invalidate any in-flight older-page request for this channel so it cannot re-bloat the trimmed cache.
+    messagesRequestSeqByChannelRef.current.set(
+      channelId,
+      (messagesRequestSeqByChannelRef.current.get(channelId) ?? 0) + 1,
+    );
     const trimmed = cached.slice(-PAGE_SIZE);
     messagesByChannelRef.current = {
       ...messagesByChannelRef.current,
@@ -696,7 +756,6 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
         if (!data.channel) return null;
         unhideChannel(data.channel.id);
         setChannels((prev) => upsertChannel(prev, data.channel));
-        selectChannel(data.channel.id);
         openGroupChat(data.channel.id);
         return data.channel;
       } catch (err) {
@@ -704,7 +763,7 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
         return null;
       }
     },
-    [openGroupChat, selectChannel],
+    [openGroupChat],
   );
 
   const closeSidebar = useCallback(() => {
@@ -731,13 +790,18 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
   const loadOlderMessages = useCallback(
     async (targetChannelId?: string) => {
       const channelId = targetChannelId?.trim() || activeChannelIdRef.current || GROUP_MAIN_CHANNEL_ID;
-      if (isLoadingOlderRef.current || !(hasMoreByChannelRef.current[channelId] ?? false)) return;
+      if (loadingOlderChannelsRef.current.has(channelId) || !(hasMoreByChannelRef.current[channelId] ?? false)) {
+        return;
+      }
       const list = messagesByChannelRef.current[channelId] ?? EMPTY_MESSAGES;
       const oldest = list[0];
       if (!oldest) return;
-      isLoadingOlderRef.current = true;
+      const requestSeq = messagesRequestSeqByChannelRef.current.get(channelId) ?? 0;
+      loadingOlderChannelsRef.current.add(channelId);
       setIsLoadingOlder(true);
-      setError(null);
+      if (activeChannelIdRef.current === channelId) {
+        setError(null);
+      }
       try {
         const response = await api.groupChat.listMessages({
           channelId,
@@ -745,6 +809,9 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
           limit: PAGE_SIZE,
         });
         const data = await readApiJson<GroupMessagesPayload>(response);
+        if (unmountedRef.current || (messagesRequestSeqByChannelRef.current.get(channelId) ?? 0) !== requestSeq) {
+          return;
+        }
         const resolvedChannelId = data.channelId?.trim() || channelId;
         setMessagesByChannel((prev) => ({
           ...prev,
@@ -759,10 +826,14 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
           [resolvedChannelId]: Boolean(data.hasMore),
         }));
       } catch (err) {
-        setError(err instanceof Error ? err.message : '加载历史消息失败');
+        if (!unmountedRef.current && activeChannelIdRef.current === channelId) {
+          setError(err instanceof Error ? err.message : '加载历史消息失败');
+        }
       } finally {
-        isLoadingOlderRef.current = false;
-        setIsLoadingOlder(false);
+        loadingOlderChannelsRef.current.delete(channelId);
+        if (!unmountedRef.current) {
+          setIsLoadingOlder(loadingOlderChannelsRef.current.size > 0);
+        }
       }
     },
     [],
@@ -901,17 +972,25 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
     };
   }, [hasAuthenticatedUser, isAuthLoading, refreshAgentAvatars, refreshChannels, refreshMembers]);
 
-  // Refresh live members & channels whenever the chat tab becomes visible, plus 4s visible fallback poll.
+  // Refresh live members & channels whenever the chat tab becomes visible, plus 4s visible silent fallback poll.
   useEffect(() => {
-    if (!isOpen) return undefined;
+    if (!isOpen) {
+      skipInitialOpenRefreshRef.current = false;
+      return undefined;
+    }
     if (!IS_PLATFORM && (isAuthLoading || !hasAuthenticatedUser)) return undefined;
-    void refreshChannels();
-    void refreshMembers();
-    void refreshAgentAvatars();
+    if (skipInitialOpenRefreshRef.current) {
+      // Initial ?openGroup=1 / ?channelId= boot already triggered the bootstrap fetches above.
+      skipInitialOpenRefreshRef.current = false;
+    } else {
+      void refreshChannels();
+      void refreshMembers({ silent: true });
+      void refreshAgentAvatars();
+    }
 
     const intervalId = setInterval(() => {
       if (document.visibilityState === 'visible') {
-        void refreshMembers();
+        void refreshMembers({ silent: true });
       }
     }, OPEN_CHAT_MEMBER_POLL_INTERVAL_MS);
 
@@ -957,7 +1036,7 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
 
     const timer = setTimeout(() => {
       if (!unmountedRef.current) {
-        void refreshMembers();
+        void refreshMembers({ silent: true });
       }
     }, BUSY_CHANGE_MEMBER_REFRESH_DEBOUNCE_MS);
     return () => {
@@ -968,6 +1047,7 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
   // Dedicated /ws/group real-time stream & browser visibility/focus synchronization.
   useEffect(() => {
     unmountedRef.current = false;
+    let hasConnectedOnce = false;
     const activeToastTimers = toastTimersRef.current;
     if (!IS_PLATFORM && (isAuthLoading || !hasAuthenticatedUser)) {
       return undefined;
@@ -982,9 +1062,15 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
       wsRef.current = socket;
 
       socket.onopen = () => {
+        const isReconnect = hasConnectedOnce;
+        hasConnectedOnce = true;
         setConnectionStatus('connected');
         lastReportedVisibilityRef.current = null;
         reportVisibility(socket, true);
+        if (isReconnect) {
+          void refreshChannels();
+          void refreshMessages(activeChannelIdRef.current);
+        }
       };
 
       socket.onmessage = (event) => {
@@ -1005,7 +1091,7 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
             wsMessageMemberRefreshTimerRef.current = setTimeout(() => {
               wsMessageMemberRefreshTimerRef.current = null;
               if (!unmountedRef.current) {
-                void refreshMembers();
+                void refreshMembers({ silent: true });
               }
             }, WS_MESSAGE_MEMBER_REFRESH_DELAY_MS);
             return;
@@ -1086,7 +1172,7 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
             wsMessageMemberRefreshTimerRef.current = setTimeout(() => {
               wsMessageMemberRefreshTimerRef.current = null;
               if (!unmountedRef.current) {
-                void refreshMembers();
+                void refreshMembers({ silent: true });
                 if (shouldRefreshProjectChannels) {
                   void refreshChannels();
                 }
@@ -1117,7 +1203,7 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
             wsMessageMemberRefreshTimerRef.current = setTimeout(() => {
               wsMessageMemberRefreshTimerRef.current = null;
               if (!unmountedRef.current) {
-                void refreshMembers();
+                void refreshMembers({ silent: true });
               }
             }, WS_MESSAGE_MEMBER_REFRESH_DELAY_MS);
             return;
@@ -1239,7 +1325,7 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
       activeToastTimers.clear();
       setConnectionStatus('connecting');
     };
-  }, [hasAuthenticatedUser, isAuthLoading, pushNotification, refreshChannels, refreshMembers, reportVisibility, token]);
+  }, [hasAuthenticatedUser, isAuthLoading, pushNotification, refreshChannels, refreshMembers, refreshMessages, reportVisibility, token]);
 
   const liveMembers = useMemo<GroupMemberRecord[]>(() => {
     const avatarHydrated = hydrateMembersWithAgentAvatarIndex(members, agentAvatarIndex);
@@ -1285,7 +1371,6 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
       activeChannelId,
       activeChannel,
       messagesByChannel,
-      draftsByChannel,
       messages,
       hasMore,
       isLoading,
@@ -1303,9 +1388,6 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
       memberNodes,
       agentAvatarIndex,
       selectChannel,
-      setChannelDraftText,
-      setChannelDraftImages,
-      clearChannelDraft,
       startDmChannel,
       openGroupChat,
       openSidebar: openGroupChat,
@@ -1326,11 +1408,9 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
       activeChannel,
       activeChannelId,
       agentAvatarIndex,
-      clearChannelDraft,
       closeSidebar,
       connectionStatus,
       dismissNotification,
-      draftsByChannel,
       error,
       hasMore,
       isLoading,
@@ -1355,8 +1435,6 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
       resolvedChannels,
       selectChannel,
       sendMessage,
-      setChannelDraftImages,
-      setChannelDraftText,
       setPanelActive,
       startDmChannel,
       toggleSidebar,
@@ -1365,7 +1443,11 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
     ],
   );
 
-  return <GroupChatContext.Provider value={value}>{children}</GroupChatContext.Provider>;
+  return (
+    <GroupChatContext.Provider value={value}>
+      <GroupChatDraftsProvider>{children}</GroupChatDraftsProvider>
+    </GroupChatContext.Provider>
+  );
 }
 
 /** Used by GroupChatPanel, GroupChatToastContainer and tests that always mount inside GroupChatProvider. */
@@ -1380,4 +1462,18 @@ export function useGroupChat(): GroupChatContextValue {
 /** Used by WorkspaceDockPanels / WorkspaceMain so isolated unit tests without GroupChatProvider still render cleanly. */
 export function useGroupChatOptional(): GroupChatContextValue | null {
   return useContext(GroupChatContext);
+}
+
+/** Subscribes exclusively to per-channel composer drafts (isolated from GroupChatContext to prevent workspace-wide re-renders while typing). */
+export function useGroupChatDrafts(): GroupChatDraftsContextValue {
+  const context = useContext(GroupChatDraftsContext);
+  if (!context) {
+    throw new Error('useGroupChatDrafts must be used within a GroupChatProvider');
+  }
+  return context;
+}
+
+/** Optional draft subscription for embedded components rendered in isolated tests without GroupChatProvider. */
+export function useGroupChatDraftsOptional(): GroupChatDraftsContextValue | null {
+  return useContext(GroupChatDraftsContext);
 }

@@ -205,10 +205,10 @@ export function AgentsProvider({ children }: { children: ReactNode }) {
         setRawAgents(list);
       }
       return list;
-    } catch {
-      // Non-fatal fallback: keep empty/previous state cleanly without crashing the workspace.
+    } catch (err) {
+      // Non-fatal fallback: keep empty/previous state cleanly while surfacing the error message.
       if (mountedRef.current) {
-        setError(null);
+        setError(err instanceof Error && err.message ? err.message : '加载团队成员失败');
       }
       return [];
     } finally {
@@ -477,20 +477,30 @@ export function AgentsProvider({ children }: { children: ReactNode }) {
         );
       }
       if (typeof window !== 'undefined') {
+        // Dispatching `friday:agents-changed` notifies both GroupChatContext and this provider's listener once.
         window.dispatchEvent(
           new CustomEvent('friday:agents-changed', {
             detail: { agentId, nodeId: targetNode },
           }),
         );
+      } else {
+        void refreshAgents();
       }
-      void refreshAgents();
       return result;
     },
     [refreshAgents],
   );
 
   const rawAgentsRef = useRef<AgentRecord[]>(rawAgents);
-  rawAgentsRef.current = rawAgents;
+  const membersByProjectKeyRef = useRef<Record<string, ProjectMemberRecord[]>>(membersByProjectKey);
+
+  useEffect(() => {
+    rawAgentsRef.current = rawAgents;
+  }, [rawAgents]);
+
+  useEffect(() => {
+    membersByProjectKeyRef.current = membersByProjectKey;
+  }, [membersByProjectKey]);
 
   const renameRoleGroup = useCallback(
     async (oldRole: string, newRole: string): Promise<void> => {
@@ -548,10 +558,10 @@ export function AgentsProvider({ children }: { children: ReactNode }) {
         }
         return list;
       } catch {
-        return membersByProjectKey[key] ?? EMPTY_MEMBERS;
+        return membersByProjectKeyRef.current[key] ?? EMPTY_MEMBERS;
       }
     },
-    [membersByProjectKey],
+    [],
   );
 
   const addProjectMember = useCallback(
@@ -579,7 +589,7 @@ export function AgentsProvider({ children }: { children: ReactNode }) {
       if (Array.isArray(payload.members)) {
         nextList = payload.members.map((item) => normalizeRemoteProjectMemberRecord(item, targetNode));
       } else {
-        const existing = membersByProjectKey[key] ?? EMPTY_MEMBERS;
+        const existing = membersByProjectKeyRef.current[key] ?? EMPTY_MEMBERS;
         const added: ProjectMemberRecord = payload.member
           ? normalizeRemoteProjectMemberRecord(payload.member, targetNode)
           : {
@@ -606,7 +616,7 @@ export function AgentsProvider({ children }: { children: ReactNode }) {
       void refreshAgents();
       return nextList;
     },
-    [membersByProjectKey, refreshAgents],
+    [refreshAgents],
   );
 
   const removeProjectMember = useCallback(
@@ -625,14 +635,14 @@ export function AgentsProvider({ children }: { children: ReactNode }) {
       const payload = await readApiJson<ProjectMemberSingleResponse>(response);
       const nextList = Array.isArray(payload.members)
         ? payload.members.map((item) => normalizeRemoteProjectMemberRecord(item, targetNode))
-        : (membersByProjectKey[key] ?? EMPTY_MEMBERS).filter((item) => item.agentId !== agentId);
+        : (membersByProjectKeyRef.current[key] ?? EMPTY_MEMBERS).filter((item) => item.agentId !== agentId);
       if (mountedRef.current) {
         setExplicitMembersByKey((prev) => ({ ...prev, [key]: nextList }));
       }
       void refreshAgents();
       return nextList;
     },
-    [membersByProjectKey, refreshAgents],
+    [refreshAgents],
   );
 
   const closeTask = useCallback(

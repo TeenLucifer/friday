@@ -100,6 +100,18 @@ const SAMPLE_TASKS: WorkbenchTask[] = [
 
 vi.mock('@/modules/group-chat', async () => {
   const actual = await vi.importActual<Record<string, unknown>>('@/modules/group-chat');
+  const buildIndex = actual.buildAgentAvatarIndex as (
+    records: Array<{ id: string; nodeId: string; sessionId: string; name: string; avatarPokemonId: number }>,
+  ) => unknown;
+  const mockAvatarIndex = buildIndex([
+    {
+      id: 'eng-1',
+      nodeId: 'local',
+      sessionId: 's1',
+      name: '工程 1 号',
+      avatarPokemonId: 150,
+    },
+  ]);
   return {
     ...actual,
     useGroupChatOptional: () => ({
@@ -108,7 +120,6 @@ vi.mock('@/modules/group-chat', async () => {
       activeChannelId: 'group',
       activeChannel: SAMPLE_CHANNELS[0],
       messagesByChannel: {},
-      draftsByChannel: {},
       messages: [],
       hasMore: false,
       isLoading: false,
@@ -124,10 +135,8 @@ vi.mock('@/modules/group-chat', async () => {
       members: SAMPLE_MEMBERS,
       unassignedTasks: [],
       memberNodes: [],
+      agentAvatarIndex: mockAvatarIndex,
       selectChannel: vi.fn(),
-      setChannelDraftText: vi.fn(),
-      setChannelDraftImages: vi.fn(),
-      clearChannelDraft: vi.fn(),
       startDmChannel: mockStartDmChannel,
       openGroupChat: mockOpenGroupChat,
       openSidebar: mockOpenGroupChat,
@@ -137,11 +146,18 @@ vi.mock('@/modules/group-chat', async () => {
       registerOpenGroupChatPanel: vi.fn(() => () => undefined),
       refreshChannels: mockRefreshChannels,
       refreshMembers: mockRefreshMembers,
+      refreshAgentAvatars: vi.fn(),
       refreshMessages: vi.fn(),
       loadOlderMessages: vi.fn(),
       sendMessage: vi.fn(),
       markRead: vi.fn(),
       dismissNotification: vi.fn(),
+    }),
+    useGroupChatDraftsOptional: () => ({
+      draftsByChannel: {},
+      setChannelDraftText: vi.fn(),
+      setChannelDraftImages: vi.fn(),
+      clearChannelDraft: vi.fn(),
     }),
   };
 });
@@ -296,8 +312,13 @@ test('Desktop SidebarContent renders minimalist drawer header without horizontal
   fireEvent.keyDown(document, { key: 'Escape' });
   assert.equal(Boolean(screen.queryByTestId('chat-new-dm-popover')), false);
 
+  // Desktop SidebarContent must forward groupChat.agentAvatarIndex to GroupChatChannelSidebar so authoritative Pokémon avatars render.
+  const dmItem = screen.getByTestId('chat-channel-item-dm:session:local:task-management:s1__task:local:_friday');
+  const dmAvatarImg = dmItem.querySelector('img[src="/avatars/pokemon/150.png"]');
+  assert.ok(dmAvatarImg, 'desktop GroupChatChannelSidebar should receive agentAvatarIndex from SidebarContent');
+
   // Clicking a DM channel focuses that channel in GroupChat.
-  fireEvent.click(screen.getByTestId('chat-channel-item-dm:session:local:task-management:s1__task:local:_friday'));
+  fireEvent.click(dmItem);
   assert.equal(mockOpenGroupChat.mock.calls.length, 1);
   assert.equal(
     mockOpenGroupChat.mock.calls[0]?.[0],

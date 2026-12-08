@@ -17,14 +17,19 @@ import type { Project } from '@/shared/types';
 
 const projectsResponse = vi.fn();
 
-vi.mock('@/shared/api', () => ({
-  api: {
-    projects: () => projectsResponse(),
-    projectTaskmaster: () => Promise.resolve({ ok: false }),
-    sessionDetails: () => Promise.resolve({ ok: false }),
-    projectSessions: () => Promise.resolve({ ok: false }),
-  },
-}));
+vi.mock('@/shared/api', async (importOriginal) => {
+  const actual = (await importOriginal()) as Record<string, unknown>;
+  const actualApi = actual.api as Record<string, unknown>;
+  return {
+    ...actual,
+    api: {
+      ...actualApi,
+      projects: () => projectsResponse(),
+      sessionDetails: () => Promise.resolve({ ok: false }),
+      projectSessions: () => Promise.resolve({ ok: false }),
+    },
+  };
+});
 
 const buildProject = (overrides: Partial<Project> = {}): Project => ({
   projectId: 'project-1',

@@ -4,6 +4,7 @@ import type {
   ClipboardEvent as ReactClipboardEvent,
   DragEvent as ReactDragEvent,
   KeyboardEvent as ReactKeyboardEvent,
+  PointerEvent as ReactPointerEvent,
 } from 'react';
 import {
   AlertCircle,
@@ -42,6 +43,7 @@ import {
   EMPTY_CHANNEL_DRAFT,
   GROUP_MAIN_CHANNEL_ID,
   useGroupChat,
+  useGroupChatDrafts,
   type PendingChatImage,
 } from '@/modules/group-chat/context/GroupChatContext';
 import {
@@ -174,7 +176,6 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
     activeChannelId,
     activeChannel,
     messagesByChannel,
-    draftsByChannel,
     messages,
     hasMore,
     isLoading,
@@ -188,9 +189,6 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
     memberNodes,
     agentAvatarIndex,
     selectChannel,
-    setChannelDraftText,
-    setChannelDraftImages,
-    clearChannelDraft,
     startDmChannel,
     refreshChannels,
     refreshMembers,
@@ -198,6 +196,12 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
     sendMessage,
     markRead,
   } = useGroupChat();
+  const {
+    draftsByChannel,
+    setChannelDraftText,
+    setChannelDraftImages,
+    clearChannelDraft,
+  } = useGroupChatDrafts();
   const { nodes: workbenchNodes } = useNodes();
   const {
     tasks,
@@ -606,6 +610,21 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
     isProgrammaticScrollRef.current = false;
     hasUserScrolledRef.current = true;
   }, []);
+
+  const handleMessageListPointerDown = useCallback(
+    (event: ReactPointerEvent<HTMLDivElement>) => {
+      const target = event.target as HTMLElement | null;
+      if (
+        target
+        && typeof target.closest === 'function'
+        && target.closest('button, a, img, input, textarea, [role="button"]')
+      ) {
+        return;
+      }
+      markUserScrollIntent();
+    },
+    [markUserScrollIntent],
+  );
 
   const handleMessageListKeyDown = useCallback((event: ReactKeyboardEvent<HTMLDivElement>) => {
     if (
@@ -1159,7 +1178,10 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
   );
 
   const channelDisplay = useMemo(() => resolveChannelDisplay(activeChannel), [activeChannel]);
-  const agentParticipants = activeChannel.participants.filter((p) => p.kind !== 'user');
+  const agentParticipants = useMemo(
+    () => activeChannel.participants.filter((p) => p.kind !== 'user'),
+    [activeChannel.participants],
+  );
   const isTransparentAgentDm = !isGroupChannel && agentParticipants.length >= 2;
   const projectGroupTarget = useMemo(
     () => (isProjectGroup ? resolveProjectChannelTarget(activeChannel) : null),
@@ -1324,6 +1346,19 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
 
     return { bySession, byTask, soleDmPeerName, userDisplayName };
   }, [activeChannel.participants, agentParticipants, isGroupChannel]);
+
+  const handleResolveArtifact = useCallback(
+    (artifactPath: string, messageNodeId?: string | null, taskId?: string | null) =>
+      resolveMessageArtifactTarget({
+        artifactPath,
+        messageNodeId: messageNodeId ?? undefined,
+        taskId: taskId ?? undefined,
+        nodes: routingNodes,
+        localWorkbenchRoot,
+        getNodeTasksAndRepos,
+      }),
+    [getNodeTasksAndRepos, localWorkbenchRoot, routingNodes],
+  );
 
   const handleUpdateProjectGroupAvatar = useCallback(
     async (avatar: string) => {
@@ -1813,7 +1848,7 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
             onScroll={handleScroll}
             onWheel={markUserScrollIntent}
             onTouchMove={markUserScrollIntent}
-            onPointerDown={markUserScrollIntent}
+            onPointerDown={handleMessageListPointerDown}
             onKeyDown={handleMessageListKeyDown}
             data-testid="group-chat-message-list"
             className="friday-pixel-grid min-h-0 flex-1 overflow-y-auto px-5 py-4 sm:px-6"
@@ -1966,16 +2001,7 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
                             );
                           })()
                         }
-                        resolveArtifact={(artifactPath) =>
-                          resolveMessageArtifactTarget({
-                            artifactPath,
-                            messageNodeId: message.nodeId,
-                            taskId: message.taskId,
-                            nodes: routingNodes,
-                            localWorkbenchRoot,
-                            getNodeTasksAndRepos,
-                          })
-                        }
+                        resolveArtifact={handleResolveArtifact}
                         onOpenArtifact={handleOpenArtifact}
                         onFocusTask={handleFocusTask}
                         onOpenTerminal={handleOpenMessageTerminal}

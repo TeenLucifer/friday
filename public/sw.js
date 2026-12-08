@@ -17,10 +17,27 @@ self.addEventListener('install', event => {
 
 // Fetch event — network-first for everything except hashed assets
 self.addEventListener('fetch', event => {
-  const url = event.request.url;
+  // Never intercept non-GET requests (POST/PUT/PATCH/DELETE mutations)
+  if (event.request.method !== 'GET') {
+    return;
+  }
 
-  // Never intercept API requests or WebSocket upgrades
-  if (url.includes('/api/') || url.includes('/ws') || url.includes('/shell') || url.includes('/file-tree')) {
+  let pathname = '';
+  try {
+    pathname = new URL(event.request.url).pathname;
+  } catch {
+    return;
+  }
+
+  // Never intercept API, MCP, WebSocket upgrades, shell, or file-tree endpoints
+  if (
+    pathname.startsWith('/api/')
+    || pathname === '/mcp'
+    || pathname.startsWith('/mcp/')
+    || pathname.startsWith('/ws')
+    || pathname.startsWith('/shell')
+    || pathname.startsWith('/file-tree')
+  ) {
     return;
   }
 
@@ -29,6 +46,7 @@ self.addEventListener('fetch', event => {
     event.respondWith(
       fetch(event.request).catch(() => caches.match('/manifest.json').then(() =>
         new Response('<h1>Offline</h1><p>Please check your connection.</p>', {
+          status: 503,
           headers: { 'Content-Type': 'text/html' }
         })
       ))
@@ -37,23 +55,31 @@ self.addEventListener('fetch', event => {
   }
 
   // Hashed assets (JS/CSS in /assets/) — cache-first since filenames change per build
-  if (url.includes('/assets/')) {
+  if (pathname.startsWith('/assets/')) {
     event.respondWith(
       caches.match(event.request).then(cached => {
         if (cached) return cached;
-        return fetch(event.request).then(response => {
-          const clone = response.clone();
-          caches.open(CACHE_NAME).then(cache => cache.put(event.request, clone));
-          return response;
-        });
+        return fetch(event.request)
+          .then(response => {
+            if (response && response.ok) {
+              const clone = response.clone();
+              caches.open(CACHE_NAME).then(cache => cache.put(event.request, clone));
+            }
+            return response;
+          })
+          .catch(() => new Response('Offline', { status: 503, statusText: 'Service Unavailable' }));
       })
     );
     return;
   }
 
-  // Everything else — network-first
+  // Everything else — network-first with safe offline fallback Response
   event.respondWith(
-    fetch(event.request).catch(() => caches.match(event.request))
+    fetch(event.request).catch(() =>
+      caches.match(event.request).then(
+        cached => cached || new Response('Offline', { status: 503, statusText: 'Service Unavailable' })
+      )
+    )
   );
 });
 

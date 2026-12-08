@@ -642,12 +642,8 @@ function WorkspaceMain({
   }, []);
 
   const groupChat = useGroupChatOptional();
-  const groupChatRef = useRef(groupChat);
+  const registerOpenGroupChatPanel = groupChat?.registerOpenGroupChatPanel;
   const pendingOpenGroupChatRef = useRef(false);
-
-  useEffect(() => {
-    groupChatRef.current = groupChat;
-  }, [groupChat]);
 
   const openGroupChat = useCallback(() => {
     const api = dockApiRef.current;
@@ -659,7 +655,6 @@ function WorkspaceMain({
     const existing = api.getPanel(GROUP_CHAT_PANEL_ID);
     if (existing) {
       existing.api.setActive();
-      groupChatRef.current?.setPanelActive(true);
       notifyActiveDockPanel({ component: 'groupChat', panelId: GROUP_CHAT_PANEL_ID, sessionId: null, nodeId: null });
       return;
     }
@@ -671,14 +666,13 @@ function WorkspaceMain({
       title: '聊天',
       position: referenceGroup ? { referenceGroup: referenceGroup.id, index: 0 } : undefined,
     });
-    groupChatRef.current?.setPanelActive(true);
     notifyActiveDockPanel({ component: 'groupChat', panelId: GROUP_CHAT_PANEL_ID, sessionId: null, nodeId: null });
   }, []);
 
   useEffect(() => {
-    if (!groupChat) return undefined;
-    return groupChat.registerOpenGroupChatPanel(openGroupChat);
-  }, [groupChat, openGroupChat]);
+    if (!registerOpenGroupChatPanel) return undefined;
+    return registerOpenGroupChatPanel(openGroupChat);
+  }, [openGroupChat, registerOpenGroupChatPanel]);
 
   const resolveFridayProject = useCallback((): Project | null => {
     const workbenchProject = resolveWorkbenchProject(LOCAL_NODE_ID);
@@ -1337,7 +1331,9 @@ function WorkspaceMain({
               (item) => normalizePathKey(item.fullPath || item.path || '') === normalizePathKey(explicitCwd),
             )
           : undefined;
-        const baseProject = matchedLocal ?? resolveWorkbenchProject(normalizedNode) ?? selectedProjectRef.current;
+        const baseProject = matchedLocal
+          ?? resolveWorkbenchProject(normalizedNode)
+          ?? (!isRemoteNodeId(normalizedNode) ? selectedProjectRef.current : null);
         const leafName = explicitCwd.replace(/\\/g, '/').replace(/\/+$/, '').split('/').filter(Boolean).pop()
           || options.agentId
           || options.taskId;
@@ -1535,30 +1531,53 @@ function WorkspaceMain({
     [isMobile, openGroupChat, openKanban, openNewTerminal, openPokedexBoard, openQuotaBoard, openTeamBoard],
   );
 
+  const dockDisposablesRef = useRef<Array<{ dispose?: () => void }>>([]);
+  const describeDockPanelRef = useRef(describeDockPanel);
+  const syncSelectedTaskForPanelRef = useRef(syncSelectedTaskForPanel);
+  const openNewTerminalRef = useRef(openNewTerminal);
+  const openGroupChatRef = useRef(openGroupChat);
+  const newSessionTriggerRef = useRef(newSessionTrigger);
+
+  useEffect(() => {
+    describeDockPanelRef.current = describeDockPanel;
+  }, [describeDockPanel]);
+
+  useEffect(() => {
+    syncSelectedTaskForPanelRef.current = syncSelectedTaskForPanel;
+  }, [syncSelectedTaskForPanel]);
+
+  useEffect(() => {
+    openNewTerminalRef.current = openNewTerminal;
+  }, [openNewTerminal]);
+
+  useEffect(() => {
+    openGroupChatRef.current = openGroupChat;
+  }, [openGroupChat]);
+
+  useEffect(() => {
+    newSessionTriggerRef.current = newSessionTrigger;
+  }, [newSessionTrigger]);
+
+  useEffect(
+    () => () => {
+      for (const disposable of dockDisposablesRef.current) {
+        disposable?.dispose?.();
+      }
+      dockDisposablesRef.current = [];
+      dockApiRef.current = null;
+    },
+    [],
+  );
+
   const handleDockReady = useCallback(
     (event: DockviewReadyEvent) => {
+      for (const disposable of dockDisposablesRef.current) {
+        disposable?.dispose?.();
+      }
+      dockDisposablesRef.current = [];
       dockApiRef.current = event.api;
-      const syncGroupChatPanelState = () => {
-        const panel = event.api.getPanel(GROUP_CHAT_PANEL_ID);
-        const hasMaximized = typeof event.api.hasMaximizedGroup === 'function'
-          ? event.api.hasMaximizedGroup()
-          : false;
-        const visible = Boolean(
-          panel
-          && panel.api.isVisible
-          && (!hasMaximized || panel.group?.api?.isMaximized?.()),
-        );
-        groupChatRef.current?.setPanelActive(visible);
-      };
 
-      event.api.onDidMaximizedGroupChange?.(() => {
-        syncGroupChatPanelState();
-      });
-
-      event.api.onDidRemovePanel((panel) => {
-        if (panel.id === GROUP_CHAT_PANEL_ID) {
-          groupChatRef.current?.setPanelActive(false);
-        }
+      const dRemove = event.api.onDidRemovePanel((panel) => {
         const killPanel = panelKillHandlersRef.current.get(panel.id);
         panelKillHandlersRef.current.delete(panel.id);
         const removedBound = boundSessionsRef.current.get(panel.id);
@@ -1581,15 +1600,15 @@ function WorkspaceMain({
           notifyActiveDockPanel({ component: 'home', panelId: null, sessionId: null, nodeId: null });
         }
       });
-      event.api.onDidActivePanelChange((activeEvent) => {
-        syncGroupChatPanelState();
+
+      const dActive = event.api.onDidActivePanelChange((activeEvent) => {
         const panel = activeEvent.panel;
         if (!panel) {
           notifyActiveDockPanel({ component: 'home', panelId: null, sessionId: null, nodeId: null });
           return;
         }
-        notifyActiveDockPanel(describeDockPanel(panel));
-        syncSelectedTaskForPanel(panel);
+        notifyActiveDockPanel(describeDockPanelRef.current(panel));
+        syncSelectedTaskForPanelRef.current(panel);
         if (panel.api.component !== 'terminal') return;
         const params = panel.params as Partial<TerminalDockParams> | undefined;
         if (!params || params.kind !== 'terminal' || !params.project) return;
@@ -1621,29 +1640,31 @@ function WorkspaceMain({
         onDockSessionFocusRef.current?.(resolvedProject, resolvedSession);
       });
 
+      if (dRemove) dockDisposablesRef.current.push(dRemove);
+      if (dActive) dockDisposablesRef.current.push(dActive);
+
       const project = selectedProjectRef.current;
+      const currentSession = selectedSessionRef.current;
+      const currentNewSessionTrigger = newSessionTriggerRef.current;
       let openedInitialPanel = false;
-      if (project && selectedSession && (!selectedSession.__projectId || selectedSession.__projectId === project.projectId)) {
-        lastOpenedSessionKeyRef.current = `${sessionSelectTriggerRef.current}:${selectedSession.id}`;
-        openSessionPanel(project, selectedSession);
+      if (project && currentSession && (!currentSession.__projectId || currentSession.__projectId === project.projectId)) {
+        lastOpenedSessionKeyRef.current = `${sessionSelectTriggerRef.current}:${currentSession.id}`;
+        openSessionPanelRef.current(project, currentSession);
         openedInitialPanel = true;
-      } else if (project && newSessionTrigger > 0) {
-        lastNewSessionTriggerRef.current = newSessionTrigger;
-        openNewTerminal({ direction: 'within' });
+      } else if (project && currentNewSessionTrigger > 0) {
+        lastNewSessionTriggerRef.current = currentNewSessionTrigger;
+        openNewTerminalRef.current({ direction: 'within' });
         openedInitialPanel = true;
       }
 
       if (pendingOpenGroupChatRef.current) {
         pendingOpenGroupChatRef.current = false;
-        openGroupChat();
-      } else {
-        if (!openedInitialPanel) {
-          notifyActiveDockPanel('home');
-        }
-        syncGroupChatPanelState();
+        openGroupChatRef.current();
+      } else if (!openedInitialPanel) {
+        notifyActiveDockPanel('home');
       }
     },
-    [describeDockPanel, newSessionTrigger, openGroupChat, openNewTerminal, openSessionPanel, selectedSession, syncSelectedTaskForPanel],
+    [],
   );
 
   if (isLoading) {

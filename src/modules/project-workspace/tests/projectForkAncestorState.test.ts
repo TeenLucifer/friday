@@ -7,10 +7,20 @@ import { useProjectsState } from '@/modules/project-workspace/hooks/useProjectsS
 import type { Project, ProjectSession } from '@/shared/types';
 
 const mocks = vi.hoisted(() => ({ projects: vi.fn(), projectSessions: vi.fn(), rename: vi.fn() }));
-vi.mock('@/shared/api', () => ({ api: {
-  projects: mocks.projects, projectSessions: mocks.projectSessions, renameSession: mocks.rename,
-  projectTaskmaster: () => Promise.resolve({ ok: false }), sessionDetails: () => Promise.resolve({ ok: false }),
-} }));
+vi.mock('@/shared/api', async (importOriginal) => {
+  const actual = (await importOriginal()) as Record<string, unknown>;
+  const actualApi = actual.api as Record<string, unknown>;
+  return {
+    ...actual,
+    api: {
+      ...actualApi,
+      projects: mocks.projects,
+      projectSessions: mocks.projectSessions,
+      renameSession: mocks.rename,
+      sessionDetails: () => Promise.resolve({ ok: false }),
+    },
+  };
+});
 
 const root: ProjectSession = { id: 'root', summary: 'Original', provider: 'claude', forkedFromSessionId: null };
 const middle: ProjectSession = { id: 'middle', summary: 'Middle', provider: 'claude', forkedFromSessionId: 'root' };

@@ -47,6 +47,7 @@ import {
   resolveProjectChannelBadgeSeed,
   resolveProjectChannelTarget,
   useGroupChat,
+  useGroupChatDrafts,
 } from '@/modules/group-chat';
 import {
   PixelAtIcon,
@@ -618,7 +619,6 @@ function MockDockviewGroupChatHost({
   const {
     channels,
     activeChannelId,
-    draftsByChannel,
     members,
     unassignedTasks,
     openGroupChat,
@@ -626,6 +626,7 @@ function MockDockviewGroupChatHost({
     registerOpenGroupChatPanel,
     setPanelActive,
   } = useGroupChat();
+  const { draftsByChannel } = useGroupChatDrafts();
   const [tabOpen, setTabOpen] = useState(initialTabOpen);
 
   useEffect(() => {

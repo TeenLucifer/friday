@@ -17,14 +17,19 @@ import type { Project, ProjectSession } from '@/shared/types';
 
 const projectsResponse = vi.fn();
 
-vi.mock('@/shared/api', () => ({
-  api: {
-    projects: () => projectsResponse(),
-    projectTaskmaster: () => Promise.resolve({ ok: false }),
-    sessionDetails: () => Promise.resolve({ ok: false }),
-    projectSessions: () => Promise.resolve({ ok: false }),
-  },
-}));
+vi.mock('@/shared/api', async (importOriginal) => {
+  const actual = (await importOriginal()) as Record<string, unknown>;
+  const actualApi = actual.api as Record<string, unknown>;
+  return {
+    ...actual,
+    api: {
+      ...actualApi,
+      projects: () => projectsResponse(),
+      sessionDetails: () => Promise.resolve({ ok: false }),
+      projectSessions: () => Promise.resolve({ ok: false }),
+    },
+  };
+});
 
 const PROVIDER_SESSION_ID = 'native-1';
 const APP_SESSION_ID = 'app-1';

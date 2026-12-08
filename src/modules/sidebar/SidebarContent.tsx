@@ -404,9 +404,9 @@ export default function SidebarContent({
             activeChannelId={isChatPanelActive ? groupChat.activeChannelId : null}
             members={groupChat.members}
             unassignedTasks={groupChat.unassignedTasks}
+            agentAvatarIndex={groupChat.agentAvatarIndex}
             onlineMemberCount={onlineSessionCount}
             messagesByChannel={groupChat.messagesByChannel}
-            draftsByChannel={groupChat.draftsByChannel}
             onSelectChannel={(channelId) => groupChat.openGroupChat(channelId)}
             onStartDm={groupChat.startDmChannel}
           />

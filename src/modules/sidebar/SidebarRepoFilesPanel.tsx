@@ -88,6 +88,21 @@ export default function SidebarRepoFilesPanel({
   const isRemoteTarget = isRemoteNodeId(targetNodeId);
   const remoteSnapshot = isRemoteTarget ? getNodeSnapshot?.(targetNodeId) : undefined;
   const drag = useRef<{ x: number; width: number } | null>(null);
+  useEffect(() => {
+    if (embedded && drag.current) {
+      drag.current = null;
+      document.body.style.userSelect = '';
+    }
+  }, [embedded]);
+  useEffect(
+    () => () => {
+      if (drag.current) {
+        drag.current = null;
+        document.body.style.userSelect = '';
+      }
+    },
+    [],
+  );
   // Switches between full repository file tree and Git changed-files list.
   const [activeTab, setActiveTab] = useState<RepoDrawerTab>('files');
   // Stores live Git status keyed by target path so switching repos never flashes stale decorations.

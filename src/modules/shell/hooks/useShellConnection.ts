@@ -117,6 +117,16 @@ export function useShellConnection({
 
   const isTerminalHidden = useCallback(() => !isActiveRef.current, []);
 
+  const enqueueHiddenOutput = useCallback((chunk: string) => {
+    if (!chunk) return;
+    pendingHiddenOutputRef.current.push(chunk);
+    pendingHiddenBytesRef.current += chunk.length;
+    while (pendingHiddenOutputRef.current.length > 1 && pendingHiddenBytesRef.current > MAX_HIDDEN_OUTPUT_BYTES) {
+      const dropped = pendingHiddenOutputRef.current.shift();
+      if (dropped) pendingHiddenBytesRef.current -= dropped.length;
+    }
+  }, []);
+
   // Defensive client-side DEC Mode 2026 coalescer so split WS frames never render half-cleared TUI redraws.
   const syncCoalescerRef = useRef<Dec2026SyncCoalescer | null>(null);
 
@@ -127,8 +137,7 @@ export function useShellConnection({
           const terminal = terminalRef.current;
           if (!terminal) return;
           if (isTerminalHidden()) {
-            pendingHiddenOutputRef.current.push(frameData);
-            pendingHiddenBytesRef.current += frameData.length;
+            enqueueHiddenOutput(frameData);
             return;
           }
           terminal.write(frameData);
@@ -137,7 +146,7 @@ export function useShellConnection({
       });
     }
     return syncCoalescerRef.current;
-  }, [isTerminalHidden, onOutputRef, terminalRef]);
+  }, [enqueueHiddenOutput, isTerminalHidden, onOutputRef, terminalRef]);
 
   useEffect(() => () => {
     syncCoalescerRef.current?.reset();
@@ -149,16 +158,6 @@ export function useShellConnection({
     pendingHiddenOutputRef.current = [];
     pendingHiddenBytesRef.current = 0;
     pendingReplayRef.current = null;
-  }, []);
-
-  const enqueueHiddenOutput = useCallback((chunk: string) => {
-    if (!chunk) return;
-    pendingHiddenOutputRef.current.push(chunk);
-    pendingHiddenBytesRef.current += chunk.length;
-    while (pendingHiddenOutputRef.current.length > 1 && pendingHiddenBytesRef.current > MAX_HIDDEN_OUTPUT_BYTES) {
-      const dropped = pendingHiddenOutputRef.current.shift();
-      if (dropped) pendingHiddenBytesRef.current -= dropped.length;
-    }
   }, []);
 
   const drainHiddenOutput = useCallback((): string => {

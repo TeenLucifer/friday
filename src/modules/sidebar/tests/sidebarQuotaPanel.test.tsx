@@ -694,3 +694,48 @@ test('resolveActiveRailItem enforces strict single active item across pokedex, q
     null,
   );
 });
+
+test('useQuotaSnapshot shares a single ref-counted poll timer and rejects stale auto-poll responses after manual refresh', async () => {
+  const { fetchQuotaSnapshot } = await import('@/modules/sidebar/hooks/useQuotaSnapshot');
+  const resolvers: {
+    staleAuto?: (res: Response) => void;
+    manual?: (res: Response) => void;
+  } = {};
+
+  mockQuotaGet
+    .mockImplementationOnce(() => new Promise<Response>((resolve) => { resolvers.staleAuto = resolve; }))
+    .mockImplementationOnce(() => new Promise<Response>((resolve) => { resolvers.manual = resolve; }));
+
+  const autoPromise = fetchQuotaSnapshot({ silent: true });
+  const manualPromise = fetchQuotaSnapshot({ refresh: true, silent: false });
+
+  // Manual refresh resolves first with 92%.
+  resolvers.manual?.(
+    new Response(
+      JSON.stringify({
+        ok: true,
+        queriedAt: '2026-12-08T12:00:00.000Z',
+        lowestRemainingPercent: 92,
+        items: [],
+      }),
+      { status: 200, headers: { 'content-type': 'application/json' } },
+    ),
+  );
+  const manualResult = await manualPromise;
+  assert.equal(manualResult?.lowestRemainingPercent, 92);
+
+  // Stale earlier auto-poll resolves late with 12% -> storeEpoch guard must discard it!
+  resolvers.staleAuto?.(
+    new Response(
+      JSON.stringify({
+        ok: true,
+        queriedAt: '2026-12-08T11:55:00.000Z',
+        lowestRemainingPercent: 12,
+        items: [],
+      }),
+      { status: 200, headers: { 'content-type': 'application/json' } },
+    ),
+  );
+  const staleResult = await autoPromise;
+  assert.equal(staleResult, null);
+});

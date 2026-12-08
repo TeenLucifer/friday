@@ -76,7 +76,6 @@ vi.mock('@/modules/group-chat/context/GroupChatContext', async (importOriginal) 
       activeChannelId: currentActiveChannel.id,
       activeChannel: currentActiveChannel,
       messagesByChannel: {},
-      draftsByChannel: {},
       messages: [],
       hasMore: false,
       isLoading: false,
@@ -90,9 +89,6 @@ vi.mock('@/modules/group-chat/context/GroupChatContext', async (importOriginal) 
       memberNodes: [{ nodeId: 'local', nodeName: 'MacBook', reachable: true }],
       agentAvatarIndex: EMPTY_AGENT_AVATAR_INDEX,
       selectChannel: vi.fn(),
-      setChannelDraftText: vi.fn(),
-      setChannelDraftImages: vi.fn(),
-      clearChannelDraft: vi.fn(),
       startDmChannel: vi.fn(async () => null),
       refreshChannels: vi.fn(async () => undefined),
       refreshMembers: vi.fn(async () => undefined),
@@ -100,6 +96,18 @@ vi.mock('@/modules/group-chat/context/GroupChatContext', async (importOriginal) 
       loadOlderMessages: vi.fn(async () => undefined),
       sendMessage: vi.fn(async () => true),
       markRead: vi.fn(async () => undefined),
+    }),
+    useGroupChatDrafts: () => ({
+      draftsByChannel: {},
+      setChannelDraftText: vi.fn(),
+      setChannelDraftImages: vi.fn(),
+      clearChannelDraft: vi.fn(),
+    }),
+    useGroupChatDraftsOptional: () => ({
+      draftsByChannel: {},
+      setChannelDraftText: vi.fn(),
+      setChannelDraftImages: vi.fn(),
+      clearChannelDraft: vi.fn(),
     }),
   };
 });

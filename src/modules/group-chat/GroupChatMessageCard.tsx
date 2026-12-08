@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { memo, useEffect, useRef, useState } from 'react';
 import type { ComponentProps, ReactNode } from 'react';
 import {
   AlertTriangle,
@@ -65,7 +65,11 @@ type GroupChatMessageCardProps = {
   /** Optional full-network authoritative agent index (falls back to GroupChatContext when mounted inside provider). */
   agentAvatarIndex?: AgentAvatarIndex | null;
   /** Optional resolver mapping a raw legacy artifact string to its authoritative node and workbench path. */
-  resolveArtifact?: (artifactPath: string) => ResolvedArtifactTarget;
+  resolveArtifact?: (
+    artifactPath: string,
+    messageNodeId?: string | null,
+    taskId?: string | null,
+  ) => ResolvedArtifactTarget;
   onOpenArtifact: (artifactPath: string, nodeId?: string) => void;
   onFocusTask?: (taskId: string, nodeId?: string) => void;
   onStartDirectMessage?: (target: StartDmTarget) => void;
@@ -296,7 +300,7 @@ function BubbleAssetImage({
 }
 
 /** Rendered by GroupChatPanel as decluttered Feishu/Linear-style chat bubbles with Pokémon & Poké Ball avatars. */
-export function GroupChatMessageCard({
+export const GroupChatMessageCard = memo(function GroupChatMessageCard({
   message,
   grouped = false,
   ownerSessionLabel = null,
@@ -395,7 +399,7 @@ export function GroupChatMessageCard({
     // Legacy compatibility fallback for historical messages without `message.attachments`.
     for (const artifact of message.artifacts) {
       const resolved = resolveArtifact
-        ? resolveArtifact(artifact)
+        ? resolveArtifact(artifact, message.nodeId, message.taskId)
         : { path: artifact, nodeId: resolveArtifactNodeId(artifact, message.nodeId, nodes) };
       if (isImageArtifactPath(resolved.path)) {
         const displayName = extractCloudCliAssetImageFilename(resolved.path) ?? getArtifactBasename(resolved.path);
@@ -896,4 +900,4 @@ export function GroupChatMessageCard({
       </div>
     </article>
   );
-}
+});

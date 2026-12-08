@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { NavigateFunction } from 'react-router-dom';
 
-import { api } from '@/shared/api';
+import { api, readApiJson } from '@/shared/api';
 import type { ServerEvent,
   AppTab,
   LLMProvider,
@@ -430,7 +430,6 @@ export function useProjectsState({
   const [loadingProgress, setLoadingProgress] = useState<LoadingProgress | null>(null);
   const [showSettings, setShowSettings] = useState(false);
   const [settingsInitialTab, setSettingsInitialTab] = useState('agents');
-  const [externalMessageUpdate, setExternalMessageUpdate] = useState(0);
   // Monotonic counter incremented on every explicit sidebar session click so re-selecting an already active session focuses its dock tab.
   const [sessionSelectTrigger, setSessionSelectTrigger] = useState(0);
   /**
@@ -546,7 +545,7 @@ export function useProjectsState({
         setIsLoadingProjects(true);
       }
       const response = await api.projects();
-      const projectData = (await response.json()) as Project[];
+      const projectData = await readApiJson<Project[]>(response);
 
       if (projectsRequestIdRef.current !== requestId) {
         return;
@@ -673,48 +672,6 @@ export function useProjectsState({
     ));
   }, []);
 
-  // Hydrates TaskMaster details for the given `projectId`. The project
-  // identifier comes directly from the DB-driven /api/projects response.
-  const hydrateProjectTaskMaster = useCallback(async (projectId: string) => {
-    if (!projectId) {
-      return;
-    }
-
-    try {
-      const response = await api.projectTaskmaster(projectId);
-      if (!response.ok) {
-        return;
-      }
-
-      const data = (await response.json()) as { taskmaster?: Project['taskmaster'] };
-      const taskMasterInfo = data.taskmaster;
-      if (!taskMasterInfo) {
-        return;
-      }
-
-      setProjects((previousProjects) =>
-        previousProjects.map((project) =>
-          project.projectId === projectId
-            ? { ...project, taskmaster: taskMasterInfo }
-            : project,
-        ),
-      );
-
-      setSelectedProject((previousProject) => {
-        if (!previousProject || previousProject.projectId !== projectId) {
-          return previousProject;
-        }
-
-        return {
-          ...previousProject,
-          taskmaster: taskMasterInfo,
-        };
-      });
-    } catch (error) {
-      console.error(`Error fetching TaskMaster info for project ${projectId}:`, error);
-    }
-  }, []);
-
   const openSettings = useCallback((tab = 'tools') => {
     setSettingsInitialTab(tab);
     setShowSettings(true);
@@ -728,14 +685,6 @@ export function useProjectsState({
     mountFetchStartedRef.current = true;
     void fetchProjects();
   }, [fetchProjects]);
-
-  useEffect(() => {
-    if (!selectedProject?.projectId) {
-      return;
-    }
-
-    void hydrateProjectTaskMaster(selectedProject.projectId);
-  }, [hydrateProjectTaskMaster, selectedProject?.projectId]);
 
   // Auto-select the project when there is only one, so the user lands on the new session page
   useEffect(() => {
@@ -808,17 +757,13 @@ export function useProjectsState({
         return;
       }
 
-      // The transcript of the currently viewed session changed on disk while
-      // no run is active here (e.g. edited from another client or the CLI):
-      // signal the chat view to reload its messages.
       const currentSelectedSession = selectedSessionRef.current;
-      if (
+      const isViewingIdleSelectedSession = Boolean(
         currentSelectedSession
         && upsert.sessionId === currentSelectedSession.id
-        && !isSessionProcessing(upsert.sessionId)
-      ) {
-        setExternalMessageUpdate((prev) => prev + 1);
-      } else {
+        && !isSessionProcessing(upsert.sessionId),
+      );
+      if (!isViewingIdleSelectedSession) {
         markSessionAttention(upsert.sessionId);
       }
 
@@ -1158,7 +1103,7 @@ export function useProjectsState({
   const handleSidebarRefresh = useCallback(async () => {
     try {
       const response = await api.projects();
-      const freshProjects = (await response.json()) as Project[];
+      const freshProjects = await readApiJson<Project[]>(response);
       const projectsWithTaskMaster = mergeTaskMasterCache(freshProjects, projects);
       const mergedProjects = mergeExpandedSessionPages(projects, projectsWithTaskMaster);
 
@@ -1370,7 +1315,6 @@ export function useProjectsState({
     loadingProgress,
     showSettings,
     settingsInitialTab,
-    externalMessageUpdate,
     newSessionTrigger,
     sessionSelectTrigger,
     setActiveTab,

@@ -16,15 +16,20 @@ import type { Project, ProjectSession } from '@/shared/types';
 const projectsResponse = vi.fn();
 const renameSessionResponse = vi.fn();
 
-vi.mock('@/shared/api', () => ({
-  api: {
-    projects: () => projectsResponse(),
-    renameSession: (...args: unknown[]) => renameSessionResponse(...args),
-    projectTaskmaster: () => Promise.resolve({ ok: false }),
-    sessionDetails: () => Promise.resolve({ ok: false }),
-    projectSessions: () => Promise.resolve({ ok: false }),
-  },
-}));
+vi.mock('@/shared/api', async (importOriginal) => {
+  const actual = (await importOriginal()) as Record<string, unknown>;
+  const actualApi = actual.api as Record<string, unknown>;
+  return {
+    ...actual,
+    api: {
+      ...actualApi,
+      projects: () => projectsResponse(),
+      renameSession: (...args: unknown[]) => renameSessionResponse(...args),
+      sessionDetails: () => Promise.resolve({ ok: false }),
+      projectSessions: () => Promise.resolve({ ok: false }),
+    },
+  };
+});
 
 const session: ProjectSession = { id: 'session-1', summary: 'Original title', __provider: 'claude' };
 const otherSession: ProjectSession = { id: 'session-2', summary: 'Untouched', __provider: 'claude' };

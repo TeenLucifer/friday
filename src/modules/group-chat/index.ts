@@ -31,11 +31,14 @@ export {
 export {
   GroupChatProvider,
   useGroupChat,
+  useGroupChatDrafts,
+  useGroupChatDraftsOptional,
   useGroupChatOptional,
 } from '@/modules/group-chat/context/GroupChatContext';
 export type {
   ChannelComposerDraft,
   GroupChatContextValue,
+  GroupChatDraftsContextValue,
   PendingChatImage,
   StartDmTarget,
 } from '@/modules/group-chat/context/GroupChatContext';

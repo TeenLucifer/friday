@@ -224,10 +224,29 @@ export function SessionProtectionProvider({ children }: { children: ReactNode })
 
   useEffect(() => {
     const interval = window.setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) {
+        return;
+      }
       void refreshRunningSessions();
     }, 5000);
 
-    return () => window.clearInterval(interval);
+    const handleVisibilityChange = () => {
+      if (!document.hidden) {
+        void refreshRunningSessions();
+      }
+    };
+
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', handleVisibilityChange);
+    }
+
+    return () => {
+      pollSequenceRef.current += 1;
+      window.clearInterval(interval);
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', handleVisibilityChange);
+      }
+    };
   }, [refreshRunningSessions]);
 
   const actions = useMemo<SessionProtectionActions>(

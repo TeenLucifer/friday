@@ -28,6 +28,7 @@ import {
 } from '@/shared/ui';
 import {
   GROUP_MAIN_CHANNEL_ID,
+  useGroupChatDraftsOptional,
   type ChannelComposerDraft,
   type StartDmTarget,
 } from '@/modules/group-chat/context/GroupChatContext';
@@ -268,6 +269,8 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
   onPickerOpenChange,
   hideInlineNewDmButton = false,
 }: GroupChatChannelSidebarProps) {
+  const draftsContext = useGroupChatDraftsOptional();
+  const effectiveDraftsByChannel = draftsByChannel ?? draftsContext?.draftsByChannel;
   // Filters the channel list by title or participant names when using the internal search bar.
   const [internalSearchQuery, setInternalSearchQuery] = useState('');
   const effectiveSearchQuery = externalSearchQuery !== undefined ? externalSearchQuery : internalSearchQuery;
@@ -637,7 +640,7 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
         : isProjectGroup
           ? (projectAgentCount > 0 ? `${projectAgentCount} 位项目成员` : '项目专属群聊')
           : '暂无消息';
-    const channelDraft = !isActive ? draftsByChannel?.[channel.id] : undefined;
+    const channelDraft = !isActive ? effectiveDraftsByChannel?.[channel.id] : undefined;
     const trimmedDraftText = channelDraft?.text.trim() ?? '';
     const hasDraftImages = (channelDraft?.pendingImages.length ?? 0) > 0;
     const hasVisibleDraft = !isActive && (trimmedDraftText.length > 0 || hasDraftImages);

@@ -242,6 +242,8 @@ export function TasksProvider({ children }: { children: ReactNode }) {
   const snapshotsRef = useRef(snapshotsByNode);
   const activeNodeIdRef = useRef(activeNodeId);
   const includeArchivedByNodeRef = useRef(includeArchivedByNode);
+  const fetchSeqByNodeRef = useRef(new Map<string, number>());
+  const hasBootstrappedLocalRef = useRef(false);
 
   useEffect(() => {
     snapshotsRef.current = snapshotsByNode;
@@ -312,6 +314,8 @@ export function TasksProvider({ children }: { children: ReactNode }) {
 
   const fetchTasksForNode = useCallback(async (targetNodeId: string, options?: { includeArchived?: boolean }) => {
     const normalizedNode = normalizeNodeId(targetNodeId);
+    const requestSeq = (fetchSeqByNodeRef.current.get(normalizedNode) ?? 0) + 1;
+    fetchSeqByNodeRef.current.set(normalizedNode, requestSeq);
     const shouldIncludeArchived = options?.includeArchived ?? Boolean(includeArchivedByNodeRef.current[normalizedNode]);
     setSnapshotsByNode((previous) => ({
       ...previous,
@@ -326,22 +330,33 @@ export function TasksProvider({ children }: { children: ReactNode }) {
         ? await api.tasks.list(normalizedNode, { includeArchived: true })
         : await api.tasks.list(normalizedNode);
       const payload = await readApiJson<WorkbenchTasksPayload>(response);
+      if (fetchSeqByNodeRef.current.get(normalizedNode) !== requestSeq) {
+        return;
+      }
       // Global single coordinator rule: ignore remote _friday so only local _friday is pinned.
       const normalizedTasks = payload.tasks
         .map(normalizeWorkbenchTask)
         .filter((task) => normalizedNode === LOCAL_NODE_ID || task.id !== '_friday');
 
+      const nextNodeSnapshot: NodeTaskSnapshot = {
+        tasks: normalizedTasks,
+        availableRepos: payload.availableRepos,
+        workbenchRoot: payload.workbenchRoot,
+        workbenchProjectId: payload.workbenchProjectId,
+        repoGitSummaries: snapshotsRef.current[normalizedNode]?.repoGitSummaries ?? {},
+        isLoading: false,
+        error: null,
+        isOffline: false,
+      };
+      snapshotsRef.current = {
+        ...snapshotsRef.current,
+        [normalizedNode]: nextNodeSnapshot,
+      };
       setSnapshotsByNode((previous) => ({
         ...previous,
         [normalizedNode]: {
-          tasks: normalizedTasks,
-          availableRepos: payload.availableRepos,
-          workbenchRoot: payload.workbenchRoot,
-          workbenchProjectId: payload.workbenchProjectId,
-          repoGitSummaries: previous[normalizedNode]?.repoGitSummaries ?? {},
-          isLoading: false,
-          error: null,
-          isOffline: false,
+          ...nextNodeSnapshot,
+          repoGitSummaries: previous[normalizedNode]?.repoGitSummaries ?? nextNodeSnapshot.repoGitSummaries,
         },
       }));
 
@@ -353,6 +368,9 @@ export function TasksProvider({ children }: { children: ReactNode }) {
         });
       }
     } catch (err) {
+      if (fetchSeqByNodeRef.current.get(normalizedNode) !== requestSeq) {
+        return;
+      }
       const offline = isRemoteNodeId(normalizedNode) && isOfflineApiError(err);
       const message = err instanceof Error ? err.message : 'Failed to load tasks';
       setSnapshotsByNode((previous) => ({
@@ -387,14 +405,17 @@ export function TasksProvider({ children }: { children: ReactNode }) {
     }
   }, [fetchTasksForNode]);
 
-  // Always load local tasks on mount so the global pinned _friday coordinator is always available.
-  useEffect(() => {
-    void fetchTasksForNode(LOCAL_NODE_ID);
-  }, [fetchTasksForNode]);
-
-  // Load tasks whenever the user switches the active machine in the sidebar.
+  // Load local tasks once on mount (for pinned _friday) and active node tasks without double-fetching local.
   useEffect(() => {
     setFocusedNodeId(activeNodeId);
+    if (!hasBootstrappedLocalRef.current) {
+      hasBootstrappedLocalRef.current = true;
+      void fetchTasksForNode(LOCAL_NODE_ID);
+      if (activeNodeId !== LOCAL_NODE_ID) {
+        void fetchTasksForNode(activeNodeId);
+      }
+      return;
+    }
     void fetchTasksForNode(activeNodeId);
   }, [activeNodeId, fetchTasksForNode]);
 
@@ -418,24 +439,54 @@ export function TasksProvider({ children }: { children: ReactNode }) {
         if (ids.size === 0) return;
         const isPlaceholderLabel = (label?: string) => !label || label === 'Untitled AGY Session' || label === 'New Session';
         if (isPlaceholderLabel(summary)) return;
+        const currentLocalSnap = snapshotsRef.current[LOCAL_NODE_ID];
+        if (!currentLocalSnap) return;
         const persistTargets: Array<{ taskId: string; binding: WorkbenchTaskSessionBinding }> = [];
+        for (const task of currentLocalSnap.tasks) {
+          for (const s of task.sessions) {
+            if (ids.has(s.id) && isPlaceholderLabel(s.label) && s.label !== summary) {
+              persistTargets.push({ taskId: task.id, binding: { ...s, label: summary } });
+            }
+          }
+        }
+        if (persistTargets.length === 0) return;
+        const updateLocalTasks = (tasksList: WorkbenchTask[]) =>
+          tasksList.map((task) => {
+            if (!task.sessions.some((s) => ids.has(s.id) && isPlaceholderLabel(s.label) && s.label !== summary)) {
+              return task;
+            }
+            return {
+              ...task,
+              sessions: task.sessions.map((s) =>
+                ids.has(s.id) && isPlaceholderLabel(s.label) && s.label !== summary
+                  ? { ...s, label: summary }
+                  : s,
+              ),
+            };
+          });
+        snapshotsRef.current = {
+          ...snapshotsRef.current,
+          [LOCAL_NODE_ID]: {
+            ...currentLocalSnap,
+            tasks: updateLocalTasks(currentLocalSnap.tasks),
+          },
+        };
         setSnapshotsByNode((previous) => {
           const localSnap = previous[LOCAL_NODE_ID];
           if (!localSnap) return previous;
           let changed = false;
           const nextTasks = localSnap.tasks.map((task) => {
-            if (!task.sessions.some((s) => ids.has(s.id) && isPlaceholderLabel(s.label) && s.label !== summary)) return task;
+            if (!task.sessions.some((s) => ids.has(s.id) && isPlaceholderLabel(s.label) && s.label !== summary)) {
+              return task;
+            }
             changed = true;
             return {
               ...task,
-              sessions: task.sessions.map((s) => {
-                if (ids.has(s.id) && isPlaceholderLabel(s.label) && s.label !== summary) {
-                  const updated = { ...s, label: summary };
-                  persistTargets.push({ taskId: task.id, binding: updated });
-                  return updated;
-                }
-                return s;
-              }),
+              sessions: task.sessions.map((s) =>
+                ids.has(s.id) && isPlaceholderLabel(s.label) && s.label !== summary
+                  ? { ...s, label: summary }
+                  : s,
+              ),
             };
           });
           if (!changed) return previous;

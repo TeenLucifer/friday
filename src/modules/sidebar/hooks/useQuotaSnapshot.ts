@@ -23,8 +23,42 @@ const INITIAL_STATE: QuotaStoreState = {
 
 let storeState: QuotaStoreState = INITIAL_STATE;
 const listeners = new Set<() => void>();
-let inFlightRequest: { promise: Promise<QuotaResponse | null>; isRefresh: boolean } | null = null;
+let inFlightRequest: { promise: Promise<QuotaResponse | null>; isRefresh: boolean; epoch: number } | null = null;
 let storeEpoch = 0;
+const pollSubscribers = new Map<symbol, number>();
+let sharedPollTimerId: number | null = null;
+let sharedPollIntervalMs: number | null = null;
+
+function syncSharedPollTimer() {
+  if (typeof window === 'undefined') return;
+  let nextInterval: number | null = null;
+  for (const ms of pollSubscribers.values()) {
+    if (ms > 0 && (nextInterval === null || ms < nextInterval)) {
+      nextInterval = ms;
+    }
+  }
+  if (nextInterval === null) {
+    if (sharedPollTimerId !== null) {
+      window.clearInterval(sharedPollTimerId);
+      sharedPollTimerId = null;
+    }
+    sharedPollIntervalMs = null;
+    return;
+  }
+  if (sharedPollTimerId !== null && sharedPollIntervalMs === nextInterval) {
+    return;
+  }
+  if (sharedPollTimerId !== null) {
+    window.clearInterval(sharedPollTimerId);
+  }
+  sharedPollIntervalMs = nextInterval;
+  sharedPollTimerId = window.setInterval(() => {
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+      return;
+    }
+    void fetchQuotaSnapshot({ silent: true });
+  }, nextInterval);
+}
 
 function emitChange() {
   for (const listener of listeners) {
@@ -68,6 +102,7 @@ export async function fetchQuotaSnapshot(options?: {
     return inFlightRequest.promise;
   }
 
+  storeEpoch += 1;
   const requestEpoch = storeEpoch;
 
   if (!silent) {
@@ -82,6 +117,9 @@ export async function fetchQuotaSnapshot(options?: {
   const run = async (): Promise<QuotaResponse | null> => {
     try {
       if (typeof api.quota?.get !== 'function') {
+        if (requestEpoch === storeEpoch && !silent) {
+          setStoreState((prev) => ({ ...prev, isLoading: false, isRefreshing: false }));
+        }
         return null;
       }
       const response = await api.quota.get({
@@ -120,14 +158,22 @@ export async function fetchQuotaSnapshot(options?: {
       }
       return null;
     } finally {
-      if (inFlightRequest?.promise === promise) {
+      if (inFlightRequest?.epoch === requestEpoch) {
         inFlightRequest = null;
       }
     }
   };
 
-  const promise = run();
-  inFlightRequest = { promise, isRefresh: refresh };
+  let settled = false;
+  const promise = run().finally(() => {
+    settled = true;
+    if (inFlightRequest?.epoch === requestEpoch) {
+      inFlightRequest = null;
+    }
+  });
+  if (!settled) {
+    inFlightRequest = { promise, isRefresh: refresh, epoch: requestEpoch };
+  }
   return promise;
 }
 
@@ -135,6 +181,12 @@ export async function fetchQuotaSnapshot(options?: {
 export function resetQuotaStoreForTests() {
   storeEpoch += 1;
   inFlightRequest = null;
+  pollSubscribers.clear();
+  if (typeof window !== 'undefined' && sharedPollTimerId !== null) {
+    window.clearInterval(sharedPollTimerId);
+  }
+  sharedPollTimerId = null;
+  sharedPollIntervalMs = null;
   storeState = INITIAL_STATE;
   emitChange();
 }
@@ -167,13 +219,13 @@ export function useQuotaSnapshot({
     if (!pollIntervalMs || pollIntervalMs <= 0 || typeof window === 'undefined') {
       return undefined;
     }
-    const timerId = window.setInterval(() => {
-      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
-        return;
-      }
-      void fetchQuotaSnapshot({ silent: true });
-    }, pollIntervalMs);
-    return () => window.clearInterval(timerId);
+    const token = Symbol('quota-poll');
+    pollSubscribers.set(token, pollIntervalMs);
+    syncSharedPollTimer();
+    return () => {
+      pollSubscribers.delete(token);
+      syncSharedPollTimer();
+    };
   }, [pollIntervalMs]);
 
   const refresh = useCallback(() => {
