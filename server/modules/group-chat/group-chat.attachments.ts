@@ -7,7 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 import { LOCAL_NODE_ID, type StoredRemoteNode } from '@/modules/nodes/index.js';
-import { resolveFridayDataDir } from '@/shared/data-dir.js';
+import { listFridayAssetDirectories, resolveFridayDataDir } from '@/shared/data-dir.js';
 import type {
   GroupArtifactInput,
   GroupMessageAttachment,
@@ -17,7 +17,14 @@ import type {
 
 export const MAX_GROUP_IMAGE_ATTACHMENT_BYTES = 15 * 1024 * 1024;
 const REMOTE_IMAGE_FETCH_TIMEOUT_MS = 15_000;
-const SUPPORTED_IMAGE_EXTENSIONS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif']);
+export const GROUP_IMAGE_MIME_BY_EXT: Readonly<Record<string, string>> = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
+};
+const SUPPORTED_IMAGE_EXTENSIONS = new Set(Object.keys(GROUP_IMAGE_MIME_BY_EXT));
 
 export type GroupAttachmentSyncBlob = {
   filename: string;
@@ -150,11 +157,20 @@ async function resolveAllowedImageRoots(workbenchRoot: string, homeDir: string, 
   realAssetsDir: string;
 }> {
   const resolvedAssets = path.resolve(assetsDir);
-  const lexicalRoots = [
+  const candidateRoots = [
     path.resolve(workbenchRoot),
     resolvedAssets,
+    ...listFridayAssetDirectories({ homeDir }),
     path.resolve(homeDir, '.gemini', 'antigravity-cli', 'brain'),
   ];
+  const lexicalRoots: string[] = [];
+  const seenRoots = new Set<string>();
+  for (const root of candidateRoots) {
+    const key = normalizeComparePath(root);
+    if (seenRoots.has(key)) continue;
+    seenRoots.add(key);
+    lexicalRoots.push(path.resolve(root));
+  }
   const realRoots: string[] = [];
   for (const root of lexicalRoots) {
     try {
@@ -430,13 +446,13 @@ export async function resolveGroupMessageAttachments(
 }
 
 /**
- * Reads local image attachment bytes from `~/.friday/assets/` (or `~/.cloudcli/assets/`)
+ * Asynchronously reads local image attachment bytes from `~/.friday/assets/` (or `~/.cloudcli/assets/`)
  * for bidirectional `/ws/group-sync` replication (both upstream Node -> Hub and downstream Hub -> Node).
  */
-export function readAttachmentBlobsForSync(
+export async function readAttachmentBlobsForSync(
   attachments: GroupMessageAttachment[] | undefined,
   assetsDir: string = getDefaultGroupAssetsDir(),
-): GroupAttachmentSyncBlob[] {
+): Promise<GroupAttachmentSyncBlob[]> {
   if (!Array.isArray(attachments) || attachments.length === 0) return [];
   const resolvedAssetsDir = path.resolve(assetsDir);
   const blobs: GroupAttachmentSyncBlob[] = [];
@@ -451,9 +467,9 @@ export function readAttachmentBlobsForSync(
     const candidate = path.resolve(resolvedAssetsDir, filename);
     if (!isPathInsideRoot(candidate, resolvedAssetsDir)) continue;
     try {
-      const stat = fsSync.statSync(candidate);
+      const stat = await fs.stat(candidate);
       if (!stat.isFile() || stat.size <= 0 || stat.size > MAX_GROUP_IMAGE_ATTACHMENT_BYTES) continue;
-      const bytes = fsSync.readFileSync(candidate);
+      const bytes = await fs.readFile(candidate);
       blobs.push({
         filename,
         name: att.name || filename,

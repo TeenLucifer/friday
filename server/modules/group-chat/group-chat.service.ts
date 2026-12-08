@@ -454,7 +454,11 @@ export function parseParticipantKey(
   return { kind, nodeId, taskId, sessionId: null };
 }
 
-/** Builds a symmetric canonical DM channel ID (`dm:<sortedKeyA>__<sortedKeyB>`). */
+function compareCodePoints(x: string, y: string): number {
+  return x < y ? -1 : x > y ? 1 : 0;
+}
+
+/** Builds a symmetric canonical DM channel ID (`dm:<sortedKeyA>__<sortedKeyB>`) using locale-independent code-point ordering. */
 export function buildDmChannelId(keyA: string, keyB: string): string {
   const a = keyA.trim();
   const b = keyB.trim();
@@ -470,8 +474,16 @@ export function buildDmChannelId(keyA: string, keyB: string): string {
       statusCode: 400,
     });
   }
-  const [first, second] = [a, b].sort((x, y) => x.localeCompare(y));
+  const [first, second] = [a, b].sort(compareCodePoints);
   return `dm:${first}__${second}`;
+}
+
+/** Builds the reverse-ordered DM channel ID for backward-compatible lookup of legacy locale-sorted DM channels. */
+function buildAlternateDmChannelId(keyA: string, keyB: string): string {
+  const a = keyA.trim();
+  const b = keyB.trim();
+  const [first, second] = [a, b].sort(compareCodePoints);
+  return `dm:${second}__${first}`;
 }
 
 /** Parses participant keys embedded inside a canonical DM channel ID (`dm:<keyA>__<keyB>`). */
@@ -657,17 +669,85 @@ function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
+const MENTION_WORD_BOUNDARY_AFTER = /[A-Za-z0-9_\-\u4e00-\u9fff]/;
+const MENTION_PRECEDING_WORD_CHAR = /[A-Za-z0-9._-]/;
+
+/**
+ * Matches `@<member name>` occurrences outside Markdown code blocks using longest-member-name-first
+ * precedence so multi-word or numbered member names (e.g. `@工程 1 号`, `@Alice Smith`, `@星期五 · high`)
+ * always win over shorter prefixes (`@工程`, `@Alice`, `@星期五`) without locale-specific regex hacks.
+ *
+ * Returns the lowercase set of matched candidate names.
+ */
+export function matchLongestFullNameMentions(
+  rawContent: string | null | undefined,
+  candidateNames: ReadonlyArray<string | null | undefined>,
+): Set<string> {
+  const matched = new Set<string>();
+  if (!rawContent) return matched;
+  const sanitized = stripMarkdownCodeForMentions(rawContent);
+  if (!sanitized || !sanitized.includes('@')) return matched;
+
+  const normalizedCandidates: Array<{ lower: string; length: number }> = [];
+  const seen = new Set<string>();
+  for (const rawName of candidateNames) {
+    const clean = rawName?.trim();
+    if (!clean) continue;
+    const lower = clean.toLowerCase();
+    if (seen.has(lower)) continue;
+    seen.add(lower);
+    normalizedCandidates.push({ lower, length: lower.length });
+  }
+  if (normalizedCandidates.length === 0) return matched;
+  normalizedCandidates.sort((a, b) => b.length - a.length);
+
+  const sanitizedLower = sanitized.toLowerCase();
+  let cursor = 0;
+  while (cursor < sanitizedLower.length) {
+    const atIndex = sanitizedLower.indexOf('@', cursor);
+    if (atIndex === -1) break;
+    if (atIndex > 0 && MENTION_PRECEDING_WORD_CHAR.test(sanitizedLower[atIndex - 1])) {
+      cursor = atIndex + 1;
+      continue;
+    }
+
+    const start = atIndex + 1;
+    let matchedLen = 0;
+    for (const candidate of normalizedCandidates) {
+      if (!sanitizedLower.startsWith(candidate.lower, start)) continue;
+      const end = start + candidate.length;
+      if (end < sanitizedLower.length && MENTION_WORD_BOUNDARY_AFTER.test(sanitizedLower[end])) {
+        continue;
+      }
+      matched.add(candidate.lower);
+      matchedLen = candidate.length;
+      break;
+    }
+    cursor = start + (matchedLen > 0 ? matchedLen : 0);
+  }
+
+  return matched;
+}
+
 /**
  * Checks whether `rawContent` explicitly `@mentions` `candidateName` outside Markdown code blocks
- * and inline backticks, with both ASCII & CJK word-boundary guards so prefixes like `@工程`
- * never falsely match `@工程 1 号`, `@工程1号`, or `@工程组`.
+ * and inline backticks, with both ASCII & CJK word-boundary guards.
+ *
+ * When `knownMemberNames` is supplied, resolves overlapping names via longest-member-name-first
+ * matching (preferred). When omitted (single-name check without a roster), guards against
+ * trailing numbered-member suffixes so `@工程` does not falsely match `@工程 1 号`.
  */
 export function contentMentionsFullName(
   rawContent: string | null | undefined,
   candidateName?: string | null,
+  knownMemberNames?: ReadonlyArray<string | null | undefined>,
 ): boolean {
   const cleanName = candidateName?.trim();
   if (!cleanName || !rawContent) return false;
+  if (knownMemberNames && knownMemberNames.length > 0) {
+    const matched = matchLongestFullNameMentions(rawContent, [cleanName, ...knownMemberNames]);
+    return matched.has(cleanName.toLowerCase());
+  }
   const sanitized = stripMarkdownCodeForMentions(rawContent);
   if (!sanitized || !sanitized.includes('@')) return false;
   const escaped = escapeRegExp(cleanName);
@@ -738,12 +818,19 @@ export function messageMentionsUser(
   return false;
 }
 
-function isOwnerMentionToken(raw: string): boolean {
+const OWNER_SESSION_TIER_SUFFIXES = new Set(['high', 'medium', 'fast']);
+
+export function isOwnerMentionToken(raw: string): boolean {
   const normalized = normalizeMentionToken(raw);
   if (!normalized) return false;
   if (OWNER_MENTION_TOKENS.has(normalized)) return true;
-  if (normalized.startsWith('星期五-')) {
-    return normalized.length > normalized.indexOf('-') + 1;
+  if (normalized.startsWith('星期五-') || normalized.startsWith('星期五·') || normalized.startsWith('星期五 · ')) {
+    const suffix = normalized.replace(/^星期五\s*[·-]\s*/, '').trim();
+    return suffix.length > 0;
+  }
+  if (normalized.startsWith('friday-') || normalized.startsWith('_friday-')) {
+    const suffix = normalized.replace(/^_?friday-/, '').trim();
+    return OWNER_SESSION_TIER_SUFFIXES.has(suffix);
   }
   if (normalized.startsWith('agent:')) {
     const parsed = parseParticipantKey(normalized);
@@ -974,7 +1061,9 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
   const repository = dependencies.repository ?? groupChatDb;
   const agentsRepository = dependencies.agentsRepository ?? workbenchAgentsDb;
   const tasksService = dependencies.tasksService;
-  const workbenchRoot = path.resolve(dependencies.workbenchRoot ?? (process.env.WORKSPACES_ROOT || process.cwd()));
+  const workbenchRoot = path.resolve(
+    dependencies.workbenchRoot ?? (process.env.WORKBENCH_ROOT || process.env.WORKSPACES_ROOT || process.cwd()),
+  );
   const homeDir = path.resolve(dependencies.homeDir ?? os.homedir());
   const assetsDir = path.resolve(dependencies.assetsDir ?? getDefaultGroupAssetsDir(homeDir));
   const getRemoteNodeById = dependencies.getRemoteNodeById;
@@ -1831,6 +1920,18 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
     return results;
   };
 
+  const resolveExistingOrCanonicalDmChannelId = (keyA: string, keyB: string): string => {
+    const canonical = buildDmChannelId(keyA, keyB);
+    if (repository.getChannelById(canonical)) {
+      return canonical;
+    }
+    const alternate = buildAlternateDmChannelId(keyA, keyB);
+    if (alternate !== canonical && repository.getChannelById(alternate)) {
+      return alternate;
+    }
+    return canonical;
+  };
+
   const ensureDmChannel = async (
     input: EnsureDmChannelInput,
   ): Promise<{ channel: GroupChannelSummary; created: boolean }> => {
@@ -1842,7 +1943,7 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
       label: resolveUserDisplayName(),
     };
 
-    const channelId = buildDmChannelId(initiator.key, targetParticipant.key);
+    const channelId = resolveExistingOrCanonicalDmChannelId(initiator.key, targetParticipant.key);
     const participants = [initiator, targetParticipant];
     const upserted = repository.upsertChannel({
       id: channelId,
@@ -2409,7 +2510,10 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
     });
 
     if (rewrittenParticipants.length === 2 && rewrittenParticipants[0].key !== rewrittenParticipants[1].key) {
-      const canonicalId = buildDmChannelId(rewrittenParticipants[0].key, rewrittenParticipants[1].key);
+      const canonicalId = resolveExistingOrCanonicalDmChannelId(
+        rewrittenParticipants[0].key,
+        rewrittenParticipants[1].key,
+      );
       return {
         ...rawChannel,
         id: canonicalId,
@@ -3098,7 +3202,7 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
         });
       }
 
-      resolvedChannelId = buildDmChannelId(senderParticipant.key, targetParticipant.key);
+      resolvedChannelId = resolveExistingOrCanonicalDmChannelId(senderParticipant.key, targetParticipant.key);
       const participants = [senderParticipant, targetParticipant];
       const upserted = repository.upsertChannel({
         id: resolvedChannelId,
@@ -3201,16 +3305,26 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
 
   const resolveReadableChannelId = (rawChannelId: string): string => {
     const trimmed = rawChannelId.trim() || MAIN_GROUP_CHANNEL_ID;
-    if (trimmed === MAIN_GROUP_CHANNEL_ID || !isProjectGroupChannelId(trimmed)) {
+    if (trimmed === MAIN_GROUP_CHANNEL_ID) {
       return trimmed;
     }
     if (repository.getChannelById(trimmed)) {
       return trimmed;
     }
-    const legacyRef = parseProjectChannelId(trimmed);
-    if (legacyRef) {
-      const matched = repository.findProjectChannel(legacyRef.nodeId, legacyRef.taskId);
-      if (matched) return matched.id;
+    if (isProjectGroupChannelId(trimmed)) {
+      const legacyRef = parseProjectChannelId(trimmed);
+      if (legacyRef) {
+        const matched = repository.findProjectChannel(legacyRef.nodeId, legacyRef.taskId);
+        if (matched) return matched.id;
+      }
+      return trimmed;
+    }
+    const dmPair = parseDmChannelId(trimmed);
+    if (dmPair) {
+      const swapped = `dm:${dmPair[1]}__${dmPair[0]}`;
+      if (swapped !== trimmed && repository.getChannelById(swapped)) {
+        return swapped;
+      }
     }
     return trimmed;
   };

@@ -10,6 +10,10 @@ import type { Request, RequestHandler, Response } from 'express';
 
 import { authenticateGroupChatRequest } from '@/modules/auth/index.js';
 import {
+  GROUP_IMAGE_MIME_BY_EXT,
+  MAX_GROUP_IMAGE_ATTACHMENT_BYTES,
+} from '@/modules/group-chat/group-chat.attachments.js';
+import {
   MAIN_GROUP_CHANNEL_ID,
   USER_READER_ID,
   type GroupChatService,
@@ -22,14 +26,8 @@ import { AppError } from '@/shared/utils.js';
 const VALID_SENDER_TYPES = new Set<GroupMessageSenderType>(['owner', 'member', 'user', 'system']);
 const SSE_HEARTBEAT_INTERVAL_MS = 25_000;
 const REMOTE_ARTIFACT_TIMEOUT_MS = 15_000;
-const MAX_ARTIFACT_IMAGE_BYTES = 15 * 1024 * 1024;
-const ARTIFACT_IMAGE_MIME_BY_EXT: Record<string, string> = {
-  '.png': 'image/png',
-  '.jpg': 'image/jpeg',
-  '.jpeg': 'image/jpeg',
-  '.webp': 'image/webp',
-  '.gif': 'image/gif',
-};
+const MAX_ARTIFACT_IMAGE_BYTES = MAX_GROUP_IMAGE_ATTACHMENT_BYTES;
+const ARTIFACT_IMAGE_MIME_BY_EXT = GROUP_IMAGE_MIME_BY_EXT;
 
 export type GroupChatRouterOptions = {
   workbenchRoot?: string;
@@ -270,7 +268,9 @@ export function createGroupChatRouter(
   options: GroupChatRouterOptions = {},
 ): express.Router {
   const router = express.Router();
-  const workbenchRoot = path.resolve(options.workbenchRoot ?? (process.env.WORKSPACES_ROOT || process.cwd()));
+  const workbenchRoot = path.resolve(
+    options.workbenchRoot ?? (process.env.WORKBENCH_ROOT || process.env.WORKSPACES_ROOT || process.cwd()),
+  );
   const homeDir = path.resolve(options.homeDir ?? os.homedir());
 
   router.use(authenticateGroupChatRequest);
@@ -371,6 +371,12 @@ export function createGroupChatRouter(
     response.setHeader('X-Content-Type-Options', 'nosniff');
 
     await new Promise<void>((resolve) => {
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        resolve();
+      };
       const stream = fsSync.createReadStream(realPath);
       stream.on('error', () => {
         if (!response.headersSent) {
@@ -381,10 +387,15 @@ export function createGroupChatRouter(
         } else {
           response.end();
         }
-        resolve();
+        done();
       });
-      response.on('finish', resolve);
-      response.on('close', resolve);
+      response.on('finish', done);
+      response.on('close', () => {
+        if (!stream.destroyed) {
+          stream.destroy();
+        }
+        done();
+      });
       stream.pipe(response);
     });
   }));

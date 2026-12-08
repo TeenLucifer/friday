@@ -39,7 +39,7 @@ import { assetsRoutes } from './modules/assets/index.js';
 import { fileTreeRoutes } from './modules/file-tree/index.js';
 import { createAgentsModule } from './modules/agents/index.js';
 import { createTasksModule } from './modules/tasks/index.js';
-import { createGroupChatModule } from './modules/group-chat/index.js';
+import { buildProjectChannelId, createGroupChatModule } from './modules/group-chat/index.js';
 import { createImBridgeModule } from './modules/im-bridge/index.js';
 import { createQuotaModule } from './modules/quota/index.js';
 import { closeConnection, initializeDatabase, sessionsDb } from './modules/database/index.js';
@@ -114,7 +114,7 @@ tasksModule.setOnProjectMemberNewlyBound((payload) =>
 );
 agentsModule.setTasksService(tasksModule.service);
 agentsModule.setOnProjectMemberBound(async ({ projectId, agentId, agentName }) => {
-    await tasksModule.service.syncProjectGroupChat(projectId, {
+    const syncedChannel = await tasksModule.service.syncProjectGroupChat(projectId, {
         onlyIfExists: false,
         announceOnCreate: true,
         systemNotice: `已将 ${agentName} 加入项目群`,
@@ -123,12 +123,22 @@ agentsModule.setOnProjectMemberBound(async ({ projectId, agentId, agentName }) =
         const project = await tasksModule.service.readTask(projectId);
         if (project && !project.parentId && project.id !== '_friday' && project.status !== 'archived') {
             const member = project.members?.find((item) => item.agentId === agentId);
+            const selfRemoteNodeId = groupChatModule.service.getAssignedNodeIdOnHub()?.trim() || '';
+            const effectiveProjectNodeId =
+                project.nodeId && project.nodeId !== 'local'
+                    ? project.nodeId
+                    : (selfRemoteNodeId || 'local');
+            const resolvedChannelId =
+                syncedChannel?.channel?.id
+                ?? groupChatModule.service.repository.findProjectChannel(effectiveProjectNodeId, projectId)?.id
+                ?? groupChatModule.service.repository.findProjectChannel(project.nodeId || 'local', projectId)?.id
+                ?? buildProjectChannelId(effectiveProjectNodeId, projectId);
             await groupChatModule.coordinator.wakeAgentForProjectOnboarding({
                 projectId,
                 projectTitle: project.title,
                 projectDir: project.taskDir,
                 repos: project.repos,
-                projectChannelId: `project:${project.nodeId || 'local'}:${projectId}`,
+                projectChannelId: resolvedChannelId,
                 agentId,
                 agentNodeId: member?.agentNodeId || 'local',
                 memberRole: member?.memberRole || 'member',

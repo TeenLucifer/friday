@@ -311,12 +311,23 @@ export function resolveChannelCursorKey(readerId: string, channelId?: string | n
   return `${normalizedReader}@${normalizedChannel}`;
 }
 
-function buildMessagePreview(message: GroupMessageRecord | null): string | null {
-  if (!message) return null;
-  const raw = (message.content || message.conclusion || message.background || '').replace(/\s+/g, ' ').trim();
+function buildMessagePreviewFromFields(
+  content?: string | null,
+  conclusion?: string | null,
+  background?: string | null,
+): string | null {
+  const raw = (content || conclusion || background || '').replace(/\s+/g, ' ').trim();
   if (!raw) return null;
   return raw.length > 100 ? `${raw.slice(0, 97)}...` : raw;
 }
+
+function buildMessagePreview(message: GroupMessageRecord | null): string | null {
+  if (!message) return null;
+  return buildMessagePreviewFromFields(message.content, message.conclusion, message.background);
+}
+
+const channelColumnsCache = new WeakMap<Database, Set<string>>();
+const existingTablesCache = new WeakMap<Database, Set<string>>();
 
 /**
  * Creates a group-chat SQLite repository bound to a database accessor.
@@ -324,8 +335,16 @@ function buildMessagePreview(message: GroupMessageRecord | null): string | null 
  */
 export function createGroupChatRepository(resolveDb: () => Database = getConnection) {
   const getChannelColumnNames = (db: Database): Set<string> => {
+    const cached = channelColumnsCache.get(db);
+    if (cached) return cached;
     const cols = db.prepare('PRAGMA table_info(group_channels)').all() as Array<{ name: string }>;
-    return new Set(cols.map((col) => col.name));
+    const set = new Set(cols.map((col) => col.name));
+    // Cache once the fully migrated column set is present so hot paths never re-run PRAGMA table_info,
+    // while pre-migration legacy DBs still observe newly added columns if migrated later on the same handle.
+    if (set.has('avatar') && set.has('project_node_id') && set.has('project_id') && set.has('project_status')) {
+      channelColumnsCache.set(db, set);
+    }
+    return set;
   };
 
   const hasChannelAvatarColumn = (db: Database): boolean =>
@@ -336,12 +355,25 @@ export function createGroupChatRepository(resolveDb: () => Database = getConnect
     return cols.has('project_node_id') && cols.has('project_id');
   };
 
-  const hasTable = (db: Database, tableName: string): boolean =>
-    Boolean(
+  const hasTable = (db: Database, tableName: string): boolean => {
+    let known = existingTablesCache.get(db);
+    if (known?.has(tableName)) {
+      return true;
+    }
+    const exists = Boolean(
       db
         .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?")
         .get(tableName),
     );
+    if (exists) {
+      if (!known) {
+        known = new Set<string>();
+        existingTablesCache.set(db, known);
+      }
+      known.add(tableName);
+    }
+    return exists;
+  };
 
   const loadLocalProjectStatusMap = (db: Database): Map<string, WorkbenchTaskStatus> => {
     const map = new Map<string, WorkbenchTaskStatus>();
@@ -1025,18 +1057,36 @@ export function createGroupChatRepository(resolveDb: () => Database = getConnect
   ): number => {
     ensureDefaultGroupChannel();
     const db = resolveDb();
-    const rows = db
-      .prepare('SELECT id FROM group_channels')
-      .all() as Array<{ id: string }>;
+    const normalizedReader = readerId.trim();
+    const excluded = options.excludeSenderTypes ?? [];
 
-    let total = 0;
-    for (const row of rows) {
-      total += countUnread(readerId, {
-        channelId: row.id,
-        excludeSenderTypes: options.excludeSenderTypes,
-      });
+    if (excluded.length === 0) {
+      const row = db
+        .prepare(`
+          SELECT COUNT(*) AS count
+          FROM group_messages m
+          INNER JOIN group_channels c ON c.id = m.channel_id
+          LEFT JOIN group_cursors gc
+            ON gc.reader_id = CASE WHEN c.id = ? THEN ? ELSE ? || '@' || c.id END
+          WHERE m.id > COALESCE(gc.last_message_id, 0)
+        `)
+        .get(MAIN_GROUP_CHANNEL_ID, normalizedReader, normalizedReader) as { count: number } | undefined;
+      return Number(row?.count ?? 0);
     }
-    return total;
+
+    const placeholders = excluded.map(() => '?').join(', ');
+    const row = db
+      .prepare(`
+        SELECT COUNT(*) AS count
+        FROM group_messages m
+        INNER JOIN group_channels c ON c.id = m.channel_id
+        LEFT JOIN group_cursors gc
+          ON gc.reader_id = CASE WHEN c.id = ? THEN ? ELSE ? || '@' || c.id END
+        WHERE m.id > COALESCE(gc.last_message_id, 0)
+          AND m.sender_type NOT IN (${placeholders})
+      `)
+      .get(MAIN_GROUP_CHANNEL_ID, normalizedReader, normalizedReader, ...excluded) as { count: number } | undefined;
+    return Number(row?.count ?? 0);
   };
 
   const listUnreadForReader = (
@@ -1110,14 +1160,71 @@ export function createGroupChatRepository(resolveDb: () => Database = getConnect
   const listChannelsWithSummaries = (userReaderId = 'user:local'): GroupChannelSummary[] => {
     ensureDefaultGroupChannel();
     const db = resolveDb();
+    const normalizedReader = userReaderId.trim();
     const localStatuses = loadLocalProjectStatusMap(db);
-    const rows = db
-      .prepare('SELECT * FROM group_channels')
-      .all() as GroupChannelRow[];
 
-    const summaries: GroupChannelSummary[] = rows.map((row) =>
-      buildChannelSummary(mapChannelRowWithLiveStatus(db, row, localStatuses), userReaderId),
-    );
+    type ChannelSummaryJoinedRow = GroupChannelRow & {
+      latest_msg_id: number | null;
+      latest_msg_content: string | null;
+      latest_msg_conclusion: string | null;
+      latest_msg_background: string | null;
+      latest_msg_created_at: string | null;
+      latest_msg_sender_name: string | null;
+      unread_count: number;
+    };
+
+    const rows = db
+      .prepare(`
+        WITH latest_ids AS (
+          SELECT channel_id, MAX(id) AS max_id
+          FROM group_messages
+          GROUP BY channel_id
+        ),
+        unread_counts AS (
+          SELECT
+            m.channel_id,
+            COUNT(*) AS unread_count
+          FROM group_messages m
+          INNER JOIN group_channels c ON c.id = m.channel_id
+          LEFT JOIN group_cursors gc
+            ON gc.reader_id = CASE WHEN c.id = ? THEN ? ELSE ? || '@' || c.id END
+          WHERE m.id > COALESCE(gc.last_message_id, 0)
+            AND m.sender_type <> 'user'
+          GROUP BY m.channel_id
+        )
+        SELECT
+          c.*,
+          lm.id AS latest_msg_id,
+          lm.content AS latest_msg_content,
+          lm.conclusion AS latest_msg_conclusion,
+          lm.background AS latest_msg_background,
+          lm.created_at AS latest_msg_created_at,
+          lm.sender_name AS latest_msg_sender_name,
+          COALESCE(u.unread_count, 0) AS unread_count
+        FROM group_channels c
+        LEFT JOIN latest_ids li ON li.channel_id = c.id
+        LEFT JOIN group_messages lm ON lm.id = li.max_id
+        LEFT JOIN unread_counts u ON u.channel_id = c.id
+      `)
+      .all(MAIN_GROUP_CHANNEL_ID, normalizedReader, normalizedReader) as ChannelSummaryJoinedRow[];
+
+    const summaries: GroupChannelSummary[] = rows.map((row) => {
+      const channel = mapChannelRowWithLiveStatus(db, row, localStatuses);
+      return {
+        ...channel,
+        lastMessageId: row.latest_msg_id ?? null,
+        lastMessagePreview: row.latest_msg_id !== null
+          ? buildMessagePreviewFromFields(
+              row.latest_msg_content,
+              row.latest_msg_conclusion,
+              row.latest_msg_background,
+            )
+          : null,
+        lastMessageAt: row.latest_msg_created_at ?? null,
+        lastSenderName: row.latest_msg_sender_name ?? null,
+        unreadCount: Number(row.unread_count ?? 0),
+      };
+    });
 
     return summaries.sort((a, b) => {
       if (a.id === MAIN_GROUP_CHANNEL_ID) return -1;
@@ -1125,49 +1232,8 @@ export function createGroupChatRepository(resolveDb: () => Database = getConnect
       const aTime = Date.parse(a.lastMessageAt ?? a.updatedAt) || 0;
       const bTime = Date.parse(b.lastMessageAt ?? b.updatedAt) || 0;
       if (aTime !== bTime) return bTime - aTime;
-      return a.id.localeCompare(b.id);
+      return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
     });
-  };
-
-  const hasReportSince = (options: {
-    taskId?: string | null;
-    sessionId?: string | null;
-    sinceIso: string;
-  }): boolean => {
-    const db = resolveDb();
-    const sessionId = options.sessionId?.trim() || null;
-    const taskId = options.taskId?.trim() || null;
-
-    if (sessionId) {
-      const row = db
-        .prepare(`
-          SELECT 1 AS found
-          FROM group_messages
-          WHERE kind = 'report'
-            AND session_id = ?
-            AND created_at >= ?
-          LIMIT 1
-        `)
-        .get(sessionId, options.sinceIso) as { found: number } | undefined;
-      if (row) return true;
-    }
-
-    if (taskId) {
-      const row = db
-        .prepare(`
-          SELECT 1 AS found
-          FROM group_messages
-          WHERE kind = 'report'
-            AND task_id = ?
-            AND (session_id IS NULL OR session_id = '' OR session_id = ?)
-            AND created_at >= ?
-          LIMIT 1
-        `)
-        .get(taskId, sessionId ?? '', options.sinceIso) as { found: number } | undefined;
-      if (row) return true;
-    }
-
-    return false;
   };
 
   const listMemberActivityStats = (options?: { nodeId?: string }): GroupMemberActivityStat[] => {
@@ -1244,7 +1310,6 @@ export function createGroupChatRepository(resolveDb: () => Database = getConnect
     countUnread,
     countTotalUnread,
     listUnreadForReader,
-    hasReportSince,
     listMemberActivityStats,
   };
 }

@@ -599,13 +599,77 @@ export function createGroupChatSyncManager(dependencies: GroupChatSyncManagerDep
       }
     });
 
+  const MAX_SYNC_BUFFERED_BYTES = 1024 * 1024;
+  const BACKPRESSURE_POLL_MS = 10;
+  const BACKPRESSURE_MAX_WAIT_MS = 2_000;
+
+  const waitForSocketDrain = async (ws: WebSocket | null): Promise<boolean> => {
+    if (!ws || ws.readyState !== WS_OPEN_STATE) return false;
+    const deadline = Date.now() + BACKPRESSURE_MAX_WAIT_MS;
+    while (
+      ws.readyState === WS_OPEN_STATE
+      && typeof ws.bufferedAmount === 'number'
+      && ws.bufferedAmount > MAX_SYNC_BUFFERED_BYTES
+      && Date.now() < deadline
+    ) {
+      await new Promise((resolve) => setTimeout(resolve, BACKPRESSURE_POLL_MS));
+    }
+    return ws.readyState === WS_OPEN_STATE;
+  };
+
+  const cleanupInboundHubPeer = (
+    ws: WebSocket,
+    reason: string,
+    closeSocket = false,
+  ): void => {
+    settlePendingRequestsForSocket(ws, 'disconnected', reason);
+    inboundHubPeers.delete(ws);
+    if (closeSocket) {
+      try {
+        ws.close(1001, reason);
+      } catch {
+        ws.terminate();
+      }
+    }
+  };
+
+  const cleanupOutboundPeerSocket = (
+    entry: OutboundNodeConnection,
+    socket: WebSocket | null,
+    reason: string,
+    options: { closeSocket?: boolean; scheduleReconnectAfter?: boolean } = {},
+  ): void => {
+    settlePendingRequestsForSocket(socket, 'disconnected', reason);
+    if (entry.ws === socket) {
+      entry.ws = null;
+    }
+    entry.handshakeComplete = false;
+    entry.capabilities.clear();
+    if (options.closeSocket && socket && (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING)) {
+      try {
+        socket.close(1000, reason);
+      } catch {
+        socket.terminate();
+      }
+    }
+    if (options.scheduleReconnectAfter && !entry.stopped && started) {
+      scheduleReconnect(entry);
+    } else {
+      entry.state = 'disconnected';
+    }
+  };
+
   const resolveChannelForSync = (channelId: string): GroupChannelRecord | undefined => {
     if (!channelId || channelId === MAIN_GROUP_CHANNEL_ID) return undefined;
     const found = groupChatService.repository.getChannelById(channelId);
     return found && (found.kind === 'dm' || isProjectGroupChannelId(found.id)) ? found : undefined;
   };
 
-  const replayLocalBacklogToHub = (ws: WebSocket, sinceId: number, lastSeenUid?: string | null): number => {
+  const replayLocalBacklogToHub = async (
+    ws: WebSocket,
+    sinceId: number,
+    lastSeenUid?: string | null,
+  ): Promise<number> => {
     let cursorId = Math.max(0, Math.floor(sinceId));
     if (lastSeenUid?.trim()) {
       const matched = groupChatService.repository.getMessageByUid(lastSeenUid.trim());
@@ -625,8 +689,10 @@ export function createGroupChatSyncManager(dependencies: GroupChatSyncManagerDep
       if (batch.messages.length === 0) break;
 
       for (const message of batch.messages) {
+        if (!(await waitForSocketDrain(ws))) return replayedCount;
         const channel = resolveChannelForSync(message.channelId);
-        const attachmentBlobs = readAttachmentBlobsForSync(message.attachments, groupChatService.getAssetsDir());
+        const attachmentBlobs = await readAttachmentBlobsForSync(message.attachments, groupChatService.getAssetsDir());
+        if (ws.readyState !== WS_OPEN_STATE) return replayedCount;
         const sent = sendJson(ws, {
           type: 'message',
           remoteId: message.id,
@@ -703,39 +769,29 @@ export function createGroupChatSyncManager(dependencies: GroupChatSyncManagerDep
         }
         peer.capabilities = parseCapabilities(frame.capabilities);
 
-        void syncActiveProjectChannelsToHub(ws)
-          .then((syncedChannelCount) => {
-            if (ws.readyState !== WS_OPEN_STATE || !inboundHubPeers.has(ws)) return;
-            const replayedCount = replayLocalBacklogToHub(ws, sinceId, lastSeenUid);
-            peer.greeted = true;
-            sendJson(ws, {
-              type: 'hello_ack',
-              nodeName: groupChatService.getNodeName(),
-              latestId: groupChatService.repository.getLatestMessageId(),
-              replayedCount,
-              syncedChannelCount,
-              capabilities: [
-                GROUP_SYNC_CAPABILITY_MEMBERS_RPC,
-                GROUP_SYNC_CAPABILITY_CHANNEL_SYNC,
-              ],
-            });
-          })
-          .catch(() => {
-            if (ws.readyState !== WS_OPEN_STATE || !inboundHubPeers.has(ws)) return;
-            const replayedCount = replayLocalBacklogToHub(ws, sinceId, lastSeenUid);
-            peer.greeted = true;
-            sendJson(ws, {
-              type: 'hello_ack',
-              nodeName: groupChatService.getNodeName(),
-              latestId: groupChatService.repository.getLatestMessageId(),
-              replayedCount,
-              syncedChannelCount: 0,
-              capabilities: [
-                GROUP_SYNC_CAPABILITY_MEMBERS_RPC,
-                GROUP_SYNC_CAPABILITY_CHANNEL_SYNC,
-              ],
-            });
+        void (async () => {
+          let syncedChannelCount = 0;
+          try {
+            syncedChannelCount = await syncActiveProjectChannelsToHub(ws);
+          } catch {
+            syncedChannelCount = 0;
+          }
+          if (ws.readyState !== WS_OPEN_STATE || !inboundHubPeers.has(ws)) return;
+          const replayedCount = await replayLocalBacklogToHub(ws, sinceId, lastSeenUid);
+          if (ws.readyState !== WS_OPEN_STATE || !inboundHubPeers.has(ws)) return;
+          peer.greeted = true;
+          sendJson(ws, {
+            type: 'hello_ack',
+            nodeName: groupChatService.getNodeName(),
+            latestId: groupChatService.repository.getLatestMessageId(),
+            replayedCount,
+            syncedChannelCount,
+            capabilities: [
+              GROUP_SYNC_CAPABILITY_MEMBERS_RPC,
+              GROUP_SYNC_CAPABILITY_CHANNEL_SYNC,
+            ],
           });
+        })();
         return;
       }
 
@@ -774,8 +830,7 @@ export function createGroupChatSyncManager(dependencies: GroupChatSyncManagerDep
     };
 
     const cleanup = () => {
-      settlePendingRequestsForSocket(ws, 'disconnected', 'Hub sync connection closed');
-      inboundHubPeers.delete(ws);
+      cleanupInboundHubPeer(ws, 'Hub sync connection closed');
       ws.off('message', handleMessage);
       ws.off('close', cleanup);
       ws.off('error', cleanup);
@@ -792,19 +847,7 @@ export function createGroupChatSyncManager(dependencies: GroupChatSyncManagerDep
       clearTimeout(entry.reconnectTimer);
       entry.reconnectTimer = null;
     }
-    const socket = entry.ws;
-    settlePendingRequestsForSocket(socket, 'disconnected', 'Node sync stopped');
-    entry.ws = null;
-    entry.state = 'disconnected';
-    entry.handshakeComplete = false;
-    entry.capabilities.clear();
-    if (socket && (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING)) {
-      try {
-        socket.close(1000, 'Node sync stopped');
-      } catch {
-        socket.terminate();
-      }
-    }
+    cleanupOutboundPeerSocket(entry, entry.ws, 'Node sync stopped', { closeSocket: true });
   };
 
   const scheduleReconnect = (entry: OutboundNodeConnection): void => {
@@ -961,15 +1004,12 @@ export function createGroupChatSyncManager(dependencies: GroupChatSyncManagerDep
 
     ws.on('close', () => {
       if (entry.ws !== ws) return;
-      settlePendingRequestsForSocket(ws, 'disconnected', entry.lastError || 'Node sync connection closed');
-      entry.ws = null;
-      entry.handshakeComplete = false;
-      entry.capabilities.clear();
-      if (!entry.stopped && started) {
-        scheduleReconnect(entry);
-      } else {
-        entry.state = 'disconnected';
-      }
+      cleanupOutboundPeerSocket(
+        entry,
+        ws,
+        entry.lastError || 'Node sync connection closed',
+        { scheduleReconnectAfter: true },
+      );
     });
   };
 
@@ -1047,6 +1087,8 @@ export function createGroupChatSyncManager(dependencies: GroupChatSyncManagerDep
     });
   };
 
+  let messageBroadcastQueue: Promise<void> = Promise.resolve();
+
   const ensureMessageSubscription = (): void => {
     if (unsubscribeMessages) return;
     unsubscribeMessages = groupChatService.onMessageCreated((message, meta) => {
@@ -1054,70 +1096,89 @@ export function createGroupChatSyncManager(dependencies: GroupChatSyncManagerDep
         ? meta.channel
         : resolveChannelForSync(message.channelId);
 
-      // 1. Node -> Hub real-time upstream: ONLY local-origin messages are ever sent upstream.
-      if (meta.origin === 'local') {
-        const attachmentBlobs = inboundHubPeers.size > 0
-          ? readAttachmentBlobsForSync(message.attachments, groupChatService.getAssetsDir())
-          : [];
-        for (const [ws, peer] of [...inboundHubPeers.entries()]) {
-          if (!peer.greeted) continue;
-          if (
-            !sendJson(ws, {
-              type: 'message',
-              remoteId: message.id,
-              message,
-              ...(syncChannel ? { channel: syncChannel } : {}),
-              ...(attachmentBlobs.length > 0 ? { attachmentBlobs } : {}),
-            })
-          ) {
-            inboundHubPeers.delete(ws);
+      messageBroadcastQueue = messageBroadcastQueue
+        .then(async () => {
+          const needsUpstream = meta.origin === 'local' && inboundHubPeers.size > 0;
+          const isProjectGroupMsg = isProjectGroupChannelId(syncChannel?.id ?? message.channelId);
+          const projectRef = isProjectGroupMsg
+            ? resolveProjectChannelRef(syncChannel ?? { id: message.channelId })
+            : null;
+          const downstreamTargets: Array<{
+            nodeId: string;
+            entry: OutboundNodeConnection;
+            isTargetNode: boolean;
+            targetSessionId?: string;
+          }> = [];
+          if (meta.origin === 'local' || meta.origin === 'upstream') {
+            for (const [nodeId, entry] of outboundNodes.entries()) {
+              if (meta.origin === 'upstream' && meta.sourceNodeId === nodeId) {
+                continue;
+              }
+              if (entry.state !== 'connected') continue;
+              const matchedRemoteParticipants = syncChannel
+                ? syncChannel.participants.filter((participant) => participant.nodeId === nodeId)
+                : [];
+              const isProjectOwnedByNode = projectRef?.projectNodeId === nodeId;
+              const isTargetNode = matchedRemoteParticipants.length > 0 || isProjectOwnedByNode;
+              if (isProjectGroupMsg && !isTargetNode) {
+                continue;
+              }
+              const targetSessionIds = matchedRemoteParticipants
+                .map((participant) => participant.sessionId?.trim())
+                .filter((sid): sid is string => Boolean(sid));
+              const targetSessionId = targetSessionIds.length === 1 ? targetSessionIds[0] : undefined;
+              downstreamTargets.push({ nodeId, entry, isTargetNode, targetSessionId });
+            }
           }
-        }
-      }
 
-      // 2. Hub -> remote Nodes downstream: forward local and other-node upstream messages,
-      // strictly excluding the originating node and never echoing downstream messages.
-      if (meta.origin === 'local' || meta.origin === 'upstream') {
-        const isProjectGroupMsg = isProjectGroupChannelId(syncChannel?.id ?? message.channelId);
-        const projectRef = isProjectGroupMsg
-          ? resolveProjectChannelRef(syncChannel ?? { id: message.channelId })
-          : null;
-        let downstreamAttachmentBlobs: GroupAttachmentSyncBlob[] | null = null;
-        for (const [nodeId, entry] of outboundNodes.entries()) {
-          if (meta.origin === 'upstream' && meta.sourceNodeId === nodeId) {
-            continue;
+          if (!needsUpstream && downstreamTargets.length === 0) {
+            return;
           }
-          if (entry.state === 'connected') {
-            const matchedRemoteParticipants = syncChannel
-              ? syncChannel.participants.filter((participant) => participant.nodeId === nodeId)
-              : [];
-            const isProjectOwnedByNode = projectRef?.projectNodeId === nodeId;
-            const isTargetNode = matchedRemoteParticipants.length > 0 || isProjectOwnedByNode;
-            // Scope project group downstream delivery strictly to nodes owning or participating in the project.
-            if (isProjectGroupMsg && !isTargetNode) {
+
+          const attachmentBlobs = await readAttachmentBlobsForSync(
+            message.attachments,
+            groupChatService.getAssetsDir(),
+          );
+
+          // 1. Node -> Hub real-time upstream: ONLY local-origin messages are ever sent upstream.
+          if (needsUpstream) {
+            for (const [ws, peer] of [...inboundHubPeers.entries()]) {
+              if (!peer.greeted) continue;
+              if (!(await waitForSocketDrain(ws))) {
+                cleanupInboundHubPeer(ws, 'Hub sync socket closed during send');
+                continue;
+              }
+              if (
+                !sendJson(ws, {
+                  type: 'message',
+                  remoteId: message.id,
+                  message,
+                  ...(syncChannel ? { channel: syncChannel } : {}),
+                  ...(attachmentBlobs.length > 0 ? { attachmentBlobs } : {}),
+                })
+              ) {
+                cleanupInboundHubPeer(ws, 'Failed to send upstream sync frame');
+              }
+            }
+          }
+
+          // 2. Hub -> remote Nodes downstream: forward local and other-node upstream messages,
+          // strictly excluding the originating node and never echoing downstream messages.
+          for (const { nodeId, entry, isTargetNode, targetSessionId } of downstreamTargets) {
+            if (entry.state !== 'connected' || !(await waitForSocketDrain(entry.ws))) {
               continue;
             }
-            if (downstreamAttachmentBlobs === null) {
-              downstreamAttachmentBlobs = readAttachmentBlobsForSync(
-                message.attachments,
-                groupChatService.getAssetsDir(),
-              );
-            }
-            const targetSessionIds = matchedRemoteParticipants
-              .map((participant) => participant.sessionId?.trim())
-              .filter((sid): sid is string => Boolean(sid));
-            const targetSessionId = targetSessionIds.length === 1 ? targetSessionIds[0] : undefined;
             sendJson(entry.ws, {
               type: 'downstream_message',
               message,
               ...(syncChannel ? { channel: syncChannel } : {}),
-              ...(downstreamAttachmentBlobs.length > 0 ? { attachmentBlobs: downstreamAttachmentBlobs } : {}),
+              ...(attachmentBlobs.length > 0 ? { attachmentBlobs } : {}),
               ...(isTargetNode ? { targetNodeId: nodeId } : {}),
               ...(targetSessionId ? { targetSessionId } : {}),
             });
           }
-        }
-      }
+        })
+        .catch(() => undefined);
     });
   };
 
@@ -1150,12 +1211,7 @@ export function createGroupChatSyncManager(dependencies: GroupChatSyncManagerDep
     outboundNodes.clear();
 
     for (const [ws] of [...inboundHubPeers.entries()]) {
-      settlePendingRequestsForSocket(ws, 'disconnected', 'Server shutting down');
-      try {
-        ws.close(1001, 'Server shutting down');
-      } catch {
-        ws.terminate();
-      }
+      cleanupInboundHubPeer(ws, 'Server shutting down', true);
     }
     inboundHubPeers.clear();
   };

@@ -464,7 +464,7 @@ test('/api/tasks/:taskId/dispatch external HTTP endpoints are decommissioned and
     const baseUrl = `http://127.0.0.1:${address.port}`;
     const localToken = getOrCreateLocalDispatchToken(tokenFile);
     assert.equal(isLoopbackAddress('127.0.0.1'), true);
-    assert.equal(isLoopbackAddress('10.10.24.218'), false);
+    assert.equal(isLoopbackAddress('192.0.2.10'), false);
 
     // Wrong local dispatch token is still rejected before hitting the 410 handler.
     const unauthorized = await fetch(`${baseUrl}/api/tasks/demo-task/dispatch`, {

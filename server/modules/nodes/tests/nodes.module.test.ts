@@ -131,13 +131,13 @@ test('nodes service manages nodes.json CRUD, validates URLs, and never exposes r
     assert.throws(() => validateNodeUrl('file:///etc/passwd'), /http:\/\/ and https:\/\//i);
     assert.throws(() => validateNodeUrl('ftp://10.0.0.1:21'), /http:\/\/ and https:\/\//i);
     assert.throws(() => validateNodeUrl('http://user:pass@10.0.0.1:3001'), /credentials/i);
-    assert.equal(validateNodeUrl('https://10.10.24.218:3443/'), 'https://10.10.24.218:3443');
+    assert.equal(validateNodeUrl('https://192.0.2.10:3443/'), 'https://192.0.2.10:3443');
 
     const service = createNodesService({
       nodesFilePath: nodesFile,
       serverPort: 3001,
       getLocalNodeToken: () => 'local-secret-token-1234567890abcdef1234567890abcdef1234567890ab',
-      getLocalMachineName: () => '王锦涛的MacBook Air',
+      getLocalMachineName: () => 'Dev-MacBook-Air',
       getLocalPlatform: () => 'darwin',
       probeNode: async (target) => ({
         ok: target.url.includes('online'),
@@ -161,10 +161,10 @@ test('nodes service manages nodes.json CRUD, validates URLs, and never exposes r
 
     // Offline unnamed node without cached remoteHostname falls back to host:port
     const unnamed = await service.createNode({
-      url: 'http://10.10.24.218:3001',
+      url: 'http://192.0.2.10:3001',
       token: 'second-secret-token',
     });
-    assert.equal(unnamed.displayName, '10.10.24.218:3001');
+    assert.equal(unnamed.displayName, '192.0.2.10:3001');
     assert.equal(unnamed.insecureTls, false);
 
     // Updating name without token preserves stored secret token; clearing name reverts to cached remoteHostname
@@ -175,8 +175,8 @@ test('nodes service manages nodes.json CRUD, validates URLs, and never exposes r
     assert.equal(list.length, 3);
     assert.equal(list[0]?.id, 'local');
     assert.equal(list[0]?.isLocal, true);
-    assert.equal(list[0]?.displayName, '王锦涛的MacBook Air');
-    assert.equal(list[0]?.machineName, '王锦涛的MacBook Air');
+    assert.equal(list[0]?.displayName, 'Dev-MacBook-Air');
+    assert.equal(list[0]?.machineName, 'Dev-MacBook-Air');
     assert.equal(list[0]?.platform, 'darwin');
     assert.equal(list[1]?.displayName, 'Windows 主力机');
     assert.equal(list[1]?.platform, 'win32');
@@ -189,7 +189,7 @@ test('nodes service manages nodes.json CRUD, validates URLs, and never exposes r
     const renamedLocal = service.updateNode('local', { name: '主力本' });
     assert.equal(renamedLocal.displayName, '主力本');
     const restoredLocal = service.updateNode('local', { name: '' });
-    assert.equal(restoredLocal.displayName, '王锦涛的MacBook Air');
+    assert.equal(restoredLocal.displayName, 'Dev-MacBook-Air');
 
     // Clearing manual remote alias reverts displayName to cached remoteHostname
     const revertedRemote = service.updateNode(created.id, { name: '' });
@@ -197,7 +197,7 @@ test('nodes service manages nodes.json CRUD, validates URLs, and never exposes r
 
     const selfInfo = service.getSelfPairingInfo();
     assert.equal(selfInfo.port, 3001);
-    assert.equal(selfInfo.machineName, '王锦涛的MacBook Air');
+    assert.equal(selfInfo.machineName, 'Dev-MacBook-Air');
     assert.equal(selfInfo.platform, 'darwin');
     assert.equal(selfInfo.nodeToken, 'local-secret-token-1234567890abcdef1234567890abcdef1234567890ab');
 
@@ -213,10 +213,10 @@ test('getLocalMachineName and remote machine name discovery handle macOS/Windows
   assert.equal(
     getLocalMachineName({
       platform: 'darwin',
-      readMacComputerName: () => '王锦涛的MacBook Air',
+      readMacComputerName: () => 'Dev-MacBook-Air',
       hostname: () => 'WangMac.local',
     }),
-    '王锦涛的MacBook Air',
+    'Dev-MacBook-Air',
   );
   assert.equal(
     getLocalMachineName({
@@ -233,9 +233,9 @@ test('getLocalMachineName and remote machine name discovery handle macOS/Windows
     }),
     'DESKTOP-TAC2FP7',
   );
-  assert.equal(deriveNodeDisplayName('手动别名', 'https://10.10.24.218:3443', 'DESKTOP-TAC2FP7'), '手动别名');
-  assert.equal(deriveNodeDisplayName(undefined, 'https://10.10.24.218:3443', 'DESKTOP-TAC2FP7'), 'DESKTOP-TAC2FP7');
-  assert.equal(deriveNodeDisplayName(undefined, 'https://10.10.24.218:3443', undefined), '10.10.24.218:3443');
+  assert.equal(deriveNodeDisplayName('手动别名', 'https://192.0.2.10:3443', 'DESKTOP-TAC2FP7'), '手动别名');
+  assert.equal(deriveNodeDisplayName(undefined, 'https://192.0.2.10:3443', 'DESKTOP-TAC2FP7'), 'DESKTOP-TAC2FP7');
+  assert.equal(deriveNodeDisplayName(undefined, 'https://192.0.2.10:3443', undefined), '192.0.2.10:3443');
 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cloudcli-nodes-hostname-'));
   const nodesFile = path.join(tmpDir, 'nodes.json');
@@ -472,12 +472,12 @@ test('WebSocket /ws/nodes/:nodeId/shell transparently relays frames with X-Node-
 test('nodes proxy & service block SSRF target overrides, cloud metadata URLs, cross-origin token reuse, and default insecureTls to false while preserving legacy stored flags', async () => {
   // 1. buildProxyTargetUrl allows only /api(/...) and /health on the exact node origin
   assert.equal(
-    buildProxyTargetUrl('https://10.10.24.218:3443', '/api/tasks?limit=5').href,
-    'https://10.10.24.218:3443/api/tasks?limit=5',
+    buildProxyTargetUrl('https://192.0.2.10:3443', '/api/tasks?limit=5').href,
+    'https://192.0.2.10:3443/api/tasks?limit=5',
   );
   assert.equal(
-    buildProxyTargetUrl('https://10.10.24.218:3443', '/health').href,
-    'https://10.10.24.218:3443/health',
+    buildProxyTargetUrl('https://192.0.2.10:3443', '/health').href,
+    'https://192.0.2.10:3443/health',
   );
   for (const maliciousPath of [
     '//attacker.example/api/tasks',
@@ -487,7 +487,7 @@ test('nodes proxy & service block SSRF target overrides, cloud metadata URLs, cr
     '/mcp/group',
     '/etc/passwd',
   ]) {
-    assert.throws(() => buildProxyTargetUrl('https://10.10.24.218:3443', maliciousPath));
+    assert.throws(() => buildProxyTargetUrl('https://192.0.2.10:3443', maliciousPath));
   }
 
   // 2. validateNodeUrl blocks cloud metadata endpoints
@@ -581,6 +581,106 @@ test('nodes proxy & service block SSRF target overrides, cloud metadata URLs, cr
   } finally {
     await closeServer(hubServer);
     await closeServer(remoteServer);
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('nodes service prevents lost-update on concurrent listNodes/createNode/updateNode, writes atomically with 0600, preserves online status, and notifies on local rename', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cloudcli-nodes-concurrent-'));
+  const nodesFile = path.join(tmpDir, 'nodes.json');
+
+  let releaseSlowProbe!: () => void;
+  const slowProbeReady = new Promise<void>((resolve) => {
+    releaseSlowProbe = resolve;
+  });
+  let slowProbeStarted!: () => void;
+  const waitSlowProbeStarted = new Promise<void>((resolve) => {
+    slowProbeStarted = resolve;
+  });
+  let probeCallCount = 0;
+
+  const service = createNodesService({
+    nodesFilePath: nodesFile,
+    serverPort: 3001,
+    getLocalMachineName: () => 'Dev-MacBook-Air',
+    probeNode: async (target) => {
+      probeCallCount += 1;
+      if (target.url.includes('node-a.internal') && probeCallCount === 2) {
+        // Second probe happens inside listNodes(): suspend so concurrent mutations land in between!
+        slowProbeStarted();
+        await slowProbeReady;
+        return {
+          ok: true,
+          statusCode: 200,
+          latencyMs: 12,
+          machineName: 'NODE-A-DISCOVERED',
+          platform: 'linux',
+        };
+      }
+      return {
+        ok: true,
+        statusCode: 200,
+        latencyMs: 4,
+        machineName: target.url.includes('node-b.internal') ? 'NODE-B-HOST' : undefined,
+        platform: target.url.includes('node-b.internal') ? 'win32' : undefined,
+      };
+    },
+  });
+
+  try {
+    let changeNotifications = 0;
+    const unsubscribe = service.onNodesChanged(() => {
+      changeNotifications += 1;
+    });
+
+    const nodeA = await service.createNode({
+      url: 'https://node-a.internal:3443',
+      token: 'token-a-123456',
+    });
+    assert.equal(nodeA.status, 'online');
+
+    // Renaming an online remote node preserves its live online status instead of hardcoding offline.
+    const renamedA = service.updateNode(nodeA.id, { name: 'Node A Alias' });
+    assert.equal(renamedA.status, 'online');
+
+    // Start listNodes() -> suspends mid-probe for Node A.
+    const listPromise = service.listNodes();
+    await waitSlowProbeStarted;
+
+    // While listNodes() is awaiting Node A's probe, concurrently create Node B and rename local node!
+    const nodeB = await service.createNode({
+      name: 'Node B',
+      url: 'https://node-b.internal:3443',
+      token: 'token-b-789012',
+    });
+    const notificationsBeforeLocalRename = changeNotifications;
+    const updatedLocal = service.updateNode('local', { name: 'Custom Local Alias' });
+    assert.equal(updatedLocal.displayName, 'Custom Local Alias');
+    assert.equal(changeNotifications, notificationsBeforeLocalRename + 1, 'updating local node name must emitNodesChanged');
+
+    // Resume Node A's slow probe -> listNodes() patches Node A's remoteHostname without losing Node B or Custom Local Alias!
+    releaseSlowProbe();
+    const listResult = await listPromise;
+    assert.equal(listResult[0]?.displayName, 'Custom Local Alias');
+
+    const storedAfter = service.listStoredRemoteNodes();
+    assert.equal(storedAfter.length, 2, 'Concurrent createNode(Node B) must not be lost by listNodes() metadata write-back');
+    const storedA = storedAfter.find((n) => n.id === nodeA.id);
+    const storedB = storedAfter.find((n) => n.id === nodeB.id);
+    assert.equal(storedA?.remoteHostname, 'NODE-A-DISCOVERED');
+    assert.equal(storedA?.platform, 'linux');
+    assert.equal(storedB?.name, 'Node B');
+
+    // Verify atomic write left no temp files and preserved 0o600 permissions on POSIX.
+    const filesInDir = fs.readdirSync(tmpDir);
+    assert.deepEqual(filesInDir, ['nodes.json']);
+    if (process.platform !== 'win32') {
+      const mode = fs.statSync(nodesFile).mode & 0o777;
+      assert.equal(mode, 0o600);
+    }
+
+    unsubscribe();
+  } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

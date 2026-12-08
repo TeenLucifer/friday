@@ -24,6 +24,7 @@ import {
   listAllManagedPtySnapshots,
   type ManagedPtyStatusSnapshot,
 } from '@/modules/websocket/index.js';
+import { calcAgentProgression } from '@/shared/index.js';
 import type {
   AgentRecord,
   GroupChannelSummary,
@@ -1898,6 +1899,11 @@ export function createTasksService(options: TasksServiceOptions) {
     return rows.map((row) => {
       const pty = row.sessionId ? ptyBySession.get(row.sessionId.toLowerCase()) : undefined;
       const ptyState: GroupMemberPtyState = pty?.state ?? 'unknown';
+      const progression = calcAgentProgression(
+        row.expTokens ?? 0,
+        row.avatarPokemonId,
+        Boolean(row.everstone),
+      );
       return {
         ...row,
         nodeName: localName,
@@ -1907,6 +1913,15 @@ export function createTasksService(options: TasksServiceOptions) {
         alive: pty?.alive ?? false,
         busy: pty?.busy ?? false,
         ptyState,
+        expTokens: progression.expTokens,
+        exp: progression.exp,
+        level: progression.level,
+        currentLevelExp: progression.currentLevelExp,
+        nextLevelExp: progression.nextLevelExp,
+        levelProgressPct: progression.progressPct,
+        isMaxLevel: progression.isMaxLevel,
+        everstone: progression.everstone,
+        availableEvolutions: progression.availableEvolutions,
       };
     });
   }

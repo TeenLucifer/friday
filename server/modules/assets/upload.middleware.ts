@@ -10,7 +10,23 @@ type UploadOptions = {
 };
 
 const REQUEST_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
-const INVALID_IMAGE_TYPE = 'Invalid file type. Only JPEG, PNG, GIF, WebP, and SVG are allowed.';
+export const UPLOAD_INVALID_IMAGE_TYPE_CODE = 'UPLOAD_INVALID_TYPE';
+export const UPLOAD_INVALID_IMAGE_TYPE_MESSAGE =
+  'Invalid file type. Only JPEG, PNG, GIF, WebP, and SVG are allowed.';
+
+export class AssetUploadError extends Error {
+  readonly code: string;
+
+  constructor(code: string, message: string) {
+    super(message);
+    this.name = 'AssetUploadError';
+    this.code = code;
+  }
+}
+
+export function createInvalidImageTypeError(): AssetUploadError {
+  return new AssetUploadError(UPLOAD_INVALID_IMAGE_TYPE_CODE, UPLOAD_INVALID_IMAGE_TYPE_MESSAGE);
+}
 
 /** Used by the assets routes to correlate uploads and report safe, actionable failures. */
 export function createAssetUploadMiddleware(
@@ -60,10 +76,16 @@ export function createAssetUploadMiddleware(
         status = 400;
         code = 'UPLOAD_INCOMPLETE';
         message = 'The upload was interrupted. Please try again.';
-      } else if (options.kind === 'images' && error instanceof Error && error.message === INVALID_IMAGE_TYPE) {
+      } else if (
+        options.kind === 'images'
+        && error
+        && typeof error === 'object'
+        && 'code' in error
+        && error.code === UPLOAD_INVALID_IMAGE_TYPE_CODE
+      ) {
         status = 400;
-        code = 'UPLOAD_INVALID_TYPE';
-        message = INVALID_IMAGE_TYPE;
+        code = UPLOAD_INVALID_IMAGE_TYPE_CODE;
+        message = UPLOAD_INVALID_IMAGE_TYPE_MESSAGE;
       } else if (error && typeof error === 'object' && 'code' in error
         && typeof error.code === 'string'
         && ['ENOSPC', 'EDQUOT', 'EACCES', 'EROFS', 'EPERM'].includes(error.code)) {

@@ -168,8 +168,8 @@ async function startNodeSyncServer(options: {
 describe('group-chat multi-node /ws/group-sync', () => {
   it('builds ws/wss sync URLs and passes insecureTls rejectUnauthorized flag to WebSocket client', () => {
     assert.equal(
-      buildRemoteGroupSyncWsUrl('https://10.10.24.218:3443'),
-      'wss://10.10.24.218:3443/ws/group-sync',
+      buildRemoteGroupSyncWsUrl('https://192.0.2.10:3443'),
+      'wss://192.0.2.10:3443/ws/group-sync',
     );
     assert.equal(
       buildRemoteGroupSyncWsUrl('http://127.0.0.1:3001/subpath/'),
@@ -185,7 +185,7 @@ describe('group-chat multi-node /ws/group-sync', () => {
         {
           id: 'node-win',
           name: 'Win工作机',
-          url: 'https://10.10.24.218:3443',
+          url: 'https://192.0.2.10:3443',
           token: 'secret-token',
           insecureTls: true,
           createdAt: '2026-12-01T00:00:00.000Z',
@@ -221,7 +221,7 @@ describe('group-chat multi-node /ws/group-sync', () => {
 
       syncManager.start();
       assert.equal(capturedOptions.length, 1);
-      assert.equal(capturedOptions[0].url, 'wss://10.10.24.218:3443/ws/group-sync');
+      assert.equal(capturedOptions[0].url, 'wss://192.0.2.10:3443/ws/group-sync');
       assert.equal(capturedOptions[0].rejectUnauthorized, false);
       assert.equal(capturedOptions[0].token, 'secret-token');
 

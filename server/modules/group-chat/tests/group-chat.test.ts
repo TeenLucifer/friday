@@ -28,8 +28,10 @@ import {
   extractInlineMentions,
   formatWakeupMessageTime,
   isCoordinatorAgentId,
+  isOwnerMentionToken,
   isSameParticipantNode,
   MAIN_GROUP_CHANNEL_ID,
+  matchLongestFullNameMentions,
   MAX_WAKEUP_BATCH_BODY_CHARS,
   MAX_WAKEUP_MESSAGE_BODY_CHARS,
   messageMentionsOwner,
@@ -2606,7 +2608,7 @@ describe('cross-node remote agent avatar hydration (channels / messages / member
         {
           id: 'node-win',
           name: 'Win工作机',
-          url: 'https://10.10.24.218:3443',
+          url: 'https://192.0.2.10:3443',
           token: 'win-tok',
           insecureTls: true,
           remoteHostname: 'WIN-GPU',
@@ -2771,7 +2773,7 @@ describe('cross-node remote agent avatar hydration (channels / messages / member
     const remoteNode = {
       id: 'node-win',
       name: 'Win工作机',
-      url: 'https://10.10.24.218:3443',
+      url: 'https://192.0.2.10:3443',
       token: 'secret-token',
       insecureTls: true,
       createdAt: '2026-12-06T00:00:00.000Z',
@@ -4185,7 +4187,7 @@ describe('stripMarkdownCodeForMentions & anti-false-wakeup in code blocks / inli
       const remoteWinNode = {
         id: 'node-win-qa',
         name: 'DESKTOP-WIN',
-        url: 'https://10.10.24.218:3443',
+        url: 'https://192.0.2.10:3443',
         token: 'tok',
         insecureTls: true,
         createdAt: '2026-12-06T00:00:00.000Z',
@@ -5328,7 +5330,7 @@ describe('group-chat coordinator: delivery confirmation & two-stage rate-limited
     //    must truncate cleanly without splitting UTF-16 surrogate pair, append read_group_messages hint,
     //    and preserve attachments after the hint.
     const longContent = `${'A'.repeat(2999)}🚀${'尾部超长内容'.repeat(120)}_TAIL_MARKER`;
-    const attachmentPath = '/Users/wangjintao/.cloudcli/assets/spec-screenshot.png';
+    const attachmentPath = '/Users/dev/.cloudcli/assets/spec-screenshot.png';
     const longPrompt = buildDmWakeupPrompt({
       channelId: 'dm:task:local:task-dev__owner:local',
       targetTaskId: 'task-dev',
@@ -5989,6 +5991,230 @@ describe('project group targeted wakeup & read_group_messages beforeId backward 
       assert.equal(protectionState.unregistered, true, 'coordinator.stop() must unregister hot-PTY protection predicate');
     } finally {
       coordinator.stop();
+      db.close();
+    }
+  });
+
+  it('uses locale-independent code-point DM ordering with legacy reverse compatibility, matches owner/longest member mentions, handles hub equivalence, and enforces pollInFlight + failure backoff', async () => {
+    // 1. buildDmChannelId uses deterministic code-point sorting ('Z' < 'a', independent of localeCompare).
+    assert.equal(
+      buildDmChannelId('agent:local:alpha', 'agent:local:Zeta'),
+      'dm:agent:local:Zeta__agent:local:alpha',
+    );
+    assert.equal(
+      buildDmChannelId('agent:local:Zeta', 'agent:local:alpha'),
+      'dm:agent:local:Zeta__agent:local:alpha',
+    );
+
+    // 2. Owner mention token recognition (@星期五 · high / @friday-high / @_friday-high) + longest-name-first matching.
+    assert.equal(isOwnerMentionToken('@星期五 · high'), true);
+    assert.equal(isOwnerMentionToken('@friday-high'), true);
+    assert.equal(isOwnerMentionToken('@_friday-high'), true);
+    assert.equal(isOwnerMentionToken('@工程 1 号'), false);
+    assert.equal(
+      messageMentionsOwner({ mentions: ['星期五 · high'], content: '请审阅', conclusion: null }),
+      true,
+    );
+    assert.equal(
+      messageMentionsOwner({ mentions: [], content: '@friday-high 请看下', conclusion: null }),
+      true,
+    );
+
+    const longestMatched = matchLongestFullNameMentions(
+      '@工程 1 号 和 @Alice Smith 同步一下，忽略 `@工程`',
+      ['工程', '工程 1 号', 'Alice', 'Alice Smith'],
+    );
+    assert.equal(longestMatched.has('工程 1 号'), true);
+    assert.equal(longestMatched.has('工程'), false);
+    assert.equal(longestMatched.has('alice smith'), true);
+    assert.equal(longestMatched.has('alice'), false);
+
+    // 3. Legacy reversed DM channel compatibility: existing reverse-ordered DM is reused without splitting threads.
+    const { db, repository } = createMemoryRepository();
+    const service = createGroupChatService({
+      repository,
+      getNodeName: () => 'Dev-MacBook',
+      listTaskPtySnapshots: () => [],
+      listAllPtySnapshots: () => [],
+    });
+
+    try {
+      const legacyReversedId = 'dm:user:local__task:local:ZetaTask';
+      repository.upsertChannel({
+        id: legacyReversedId,
+        kind: 'dm',
+        title: 'ZetaTask',
+        participants: [
+          { key: 'user:local', kind: 'user', nodeId: 'local', label: '我' },
+          { key: 'task:local:ZetaTask', kind: 'task', nodeId: 'local', taskId: 'ZetaTask', label: 'ZetaTask' },
+        ],
+      });
+      await service.sendMessage({
+        channelId: legacyReversedId,
+        senderType: 'user',
+        content: '升级前历史消息',
+      });
+
+      const ensured = await service.ensureDmChannel({ toTaskId: 'ZetaTask' });
+      assert.equal(ensured.channel.id, legacyReversedId, 'Must reuse pre-existing reverse-ordered DM channel');
+      assert.equal(ensured.created, false);
+
+      // Reading via canonical code-point order also resolves the legacy reversed DM channel.
+      const canonicalId = buildDmChannelId('user:local', 'task:local:ZetaTask');
+      assert.notEqual(canonicalId, legacyReversedId);
+      const readBack = service.readMessages({ channelId: canonicalId });
+      assert.equal(readBack.messages.length, 1);
+      assert.equal(readBack.messages[0].content, '升级前历史消息');
+
+      // 4. Coordinator 'hub' equivalence on session:/task:/memberId mentions in main group.
+      const hubTargets = await resolveMainGroupUserMentionTargets({
+        message: {
+          id: 999,
+          msgUid: 'msg-hub-equiv',
+          channelId: MAIN_GROUP_CHANNEL_ID,
+          senderType: 'user',
+          senderName: 'Alice',
+          nodeId: 'local',
+          nodeName: 'Dev-MacBook',
+          taskId: null,
+          taskTitle: null,
+          sessionId: null,
+          provider: null,
+          kind: 'chat',
+          background: null,
+          conclusion: null,
+          content: '请处理',
+          artifacts: [],
+          attachments: [],
+          mentions: ['session:hub:task-a:sess-a', 'task:hub:task-b', 'hub:task-c:sess-c'],
+          needsUserAttention: false,
+          createdAt: new Date().toISOString(),
+        },
+        origin: 'local',
+        assignedNodeIdOnHub: null,
+        listLocalMembers: async () => ({
+          nodeId: 'local',
+          nodeName: 'Dev-MacBook',
+          members: [],
+          unassignedTasks: [],
+        }),
+      });
+      assert.ok(hubTargets.some((t) => t.taskId === 'task-a' && t.sessionId === 'sess-a'));
+      assert.ok(hubTargets.some((t) => t.taskId === 'task-b'));
+      assert.ok(hubTargets.some((t) => t.taskId === 'task-c' && t.sessionId === 'sess-c'));
+
+      // 5. pollInFlight mutex prevents overlapping pollManagedPtysOnce runs, and flushTaskWakeup backs off after error.
+      let fakeNow = 10_000;
+      let dispatchAttempts = 0;
+      let releaseFirstPoll!: () => void;
+      const firstPollGate = new Promise<void>((resolve) => {
+        releaseFirstPoll = resolve;
+      });
+      let readTaskCalls = 0;
+
+      const backoffTask = makeTask('task-backoff', 'Backoff Task', [
+        { provider: 'codex', id: 'sess-backoff-1', label: 'backoff' },
+      ]);
+      const dmBackoff = await service.ensureDmChannel({
+        toTaskId: 'task-backoff',
+        toSessionId: 'sess-backoff-1',
+      });
+      await service.sendMessage({
+        channelId: dmBackoff.channel.id,
+        senderType: 'user',
+        content: '触发一次唤醒测试退避',
+      });
+
+      // Prime pending wakeup while busy, then clear busy so poll1 enters readTask and pauses.
+      let ptyBusy = true;
+      let gatePollReadTask = false;
+      let listAllPollCalls = 0;
+      const busyCoordinator = createGroupChatCoordinator({
+          workbenchRoot: os.tmpdir(),
+          groupChatService: service,
+          tasksService: {
+            readTask: async (taskId) => {
+              readTaskCalls += 1;
+              if (gatePollReadTask) {
+                gatePollReadTask = false;
+                await firstPollGate;
+              }
+              return taskId === 'task-backoff' ? backoffTask : null;
+            },
+            bindSession: async () => backoffTask,
+          },
+          dispatchPty: () => {
+            dispatchAttempts += 1;
+            throw new Error('simulated transient pty error');
+          },
+          listTaskPtySnapshots: () => [
+            makeSnapshot({
+              ptyKey: 'pty-backoff',
+              taskId: 'task-backoff',
+              provider: 'codex',
+              sessionId: 'sess-backoff-1',
+              busy: ptyBusy,
+              state: ptyBusy ? 'running' : 'idle',
+            }),
+          ],
+          listAllPtySnapshots: () => {
+            listAllPollCalls += 1;
+            return [
+              makeSnapshot({
+                ptyKey: 'pty-backoff',
+                taskId: 'task-backoff',
+                provider: 'codex',
+                sessionId: 'sess-backoff-1',
+                busy: ptyBusy,
+                state: ptyBusy ? 'running' : 'idle',
+              }),
+            ];
+          },
+          subscribePtyLifecycle: () => () => undefined,
+          registerHotPtyProtection: () => () => undefined,
+          pollIntervalMs: 0,
+          wakeupDebounceMs: 0,
+          deliveryConfirmDelayMs: 0,
+          now: () => fakeNow,
+        });
+        try {
+          // Prime pending wakeup while PTY is busy.
+          const queued = await busyCoordinator.flushTaskWakeup('task-backoff', dmBackoff.channel.id, 'sess-backoff-1');
+          assert.equal(queued.status, 'queued_busy');
+
+          // Now PTY becomes idle -> poll1 enters readTask and suspends on firstPollGate.
+          ptyBusy = false;
+          gatePollReadTask = true;
+          const readCallsBeforePoll = readTaskCalls;
+          const poll1 = busyCoordinator.pollManagedPtysOnce();
+          await new Promise((resolve) => setTimeout(resolve, 10));
+          assert.equal(listAllPollCalls, 1);
+          assert.equal(readTaskCalls, readCallsBeforePoll + 1);
+
+          // Concurrent poll2 MUST be skipped immediately by pollInFlight mutex (neither listAllPtySnapshots nor readTask runs).
+          await busyCoordinator.pollManagedPtysOnce();
+          assert.equal(listAllPollCalls, 1);
+          assert.equal(readTaskCalls, readCallsBeforePoll + 1);
+
+          releaseFirstPoll();
+          await poll1;
+
+          const attemptsAfterFirstFail = dispatchAttempts;
+          assert.equal(attemptsAfterFirstFail, 1);
+
+          // Immediate retry within backoff window (1000ms) must be suppressed!
+          const duringBackoff = await busyCoordinator.flushTaskWakeup('task-backoff', dmBackoff.channel.id, 'sess-backoff-1');
+          assert.equal(duringBackoff.status, 'queued_busy');
+          assert.equal(dispatchAttempts, attemptsAfterFirstFail);
+
+          // After advancing past backoff window, retry executes again.
+          fakeNow += 5_000;
+          await busyCoordinator.flushTaskWakeup('task-backoff', dmBackoff.channel.id, 'sess-backoff-1');
+          assert.equal(dispatchAttempts, attemptsAfterFirstFail + 1);
+        } finally {
+          busyCoordinator.stop();
+        }
+    } finally {
       db.close();
     }
   });

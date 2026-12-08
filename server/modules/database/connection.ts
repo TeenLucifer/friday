@@ -11,6 +11,7 @@
  */
 
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
 import { fileURLToPath } from 'url';
 
@@ -51,11 +52,38 @@ function resolveLegacyDatabasePath(): string {
 // Directory & migration helpers
 // ---------------------------------------------------------------------------
 
+function isSharedSystemDirectory(dirPath: string): boolean {
+  const resolved = path.resolve(dirPath);
+  const root = path.parse(resolved).root;
+  if (resolved === root) return true;
+  const home = path.resolve(os.homedir());
+  const tmp = path.resolve(os.tmpdir());
+  if (resolved === home || resolved === tmp || resolved === '/tmp' || resolved === '/private/tmp') {
+    return true;
+  }
+  return false;
+}
+
+function applyPosixModeBestEffort(targetPath: string, mode: number): void {
+  if (process.platform === 'win32') return;
+  try {
+    if (fs.existsSync(targetPath)) {
+      fs.chmodSync(targetPath, mode);
+    }
+  } catch {
+    // Best-effort hardening: never fail startup on filesystems without POSIX chmod support.
+  }
+}
+
 function ensureDatabaseDirectory(dbPath: string): void {
+  if (dbPath === ':memory:') return;
   const dir = path.dirname(dbPath);
   if (!fs.existsSync(dir)) {
-    fs.mkdirSync(dir, { recursive: true });
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
     console.log('Created database directory:', dir);
+  }
+  if (!isSharedSystemDirectory(dir)) {
+    applyPosixModeBestEffort(dir, 0o700);
   }
 }
 
@@ -116,9 +144,21 @@ export function getConnection(): Database.Database {
 
   instance = new Database(dbPath);
 
+  // Enforce WAL concurrency, busy timeout, and foreign key integrity on every connection
+  // (including reconnects after closeConnection()).
+  instance.pragma('journal_mode = WAL');
+  instance.pragma('busy_timeout = 5000');
+  instance.pragma('foreign_keys = ON');
+
   // app_config must exist immediately — the auth middleware reads
   // the JWT secret at module-load time, before initializeDatabase() runs.
   instance.exec(APP_CONFIG_TABLE_SCHEMA_SQL);
+
+  if (dbPath !== ':memory:') {
+    applyPosixModeBestEffort(dbPath, 0o600);
+    applyPosixModeBestEffort(`${dbPath}-wal`, 0o600);
+    applyPosixModeBestEffort(`${dbPath}-shm`, 0o600);
+  }
 
   return instance;
 }

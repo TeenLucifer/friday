@@ -462,21 +462,21 @@ test('ensureFridayBootstrap never overwrites existing AGENTS.md or memory.md and
 test('normalizeRepos preserves POSIX leading slash, Windows drive paths, ~/ paths, and relative repo names while rejecting traversal', async () => {
   assert.deepEqual(
     normalizeRepos([
-      '/Users/wangjintao/workbench/claudecodeui',
-      '///Users/wangjintao/Projects/foo///',
-      '/Users/wangjintao/Projects/foo/',
+      '/Users/dev/workbench/claudecodeui',
+      '///Users/dev/Projects/foo///',
+      '/Users/dev/Projects/foo/',
       'D:\\Projects\\win-repo\\',
       '~/Projects/home-repo/',
       'claudecodeui/',
       '/',
       '///',
       '../escape',
-      '/Users/wangjintao/../secret',
+      '/Users/dev/../secret',
       '   ',
     ]),
     [
-      '/Users/wangjintao/workbench/claudecodeui',
-      '/Users/wangjintao/Projects/foo',
+      '/Users/dev/workbench/claudecodeui',
+      '/Users/dev/Projects/foo',
       'D:/Projects/win-repo',
       '~/Projects/home-repo',
       'claudecodeui',

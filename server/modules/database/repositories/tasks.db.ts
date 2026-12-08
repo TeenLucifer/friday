@@ -143,32 +143,105 @@ function hydrateTaskRow(
   };
 }
 
+const tasksAvatarColumnCache = new WeakMap<Database, boolean>();
+const SQLITE_IN_CHUNK_SIZE = 500;
+
 /**
  * Creates a SQLite repository for `workbench_tasks`, `workbench_task_repos`,
  * `workbench_task_sessions`, `workbench_task_checklist`, and `workbench_task_artifacts`.
  */
 export function createWorkbenchTasksRepository(resolveDb: () => Database = getConnection) {
   const hasAvatarColumn = (db: Database): boolean => {
+    const cached = tasksAvatarColumnCache.get(db);
+    if (cached === true) return true;
     const cols = db.prepare('PRAGMA table_info(workbench_tasks)').all() as Array<{ name: string }>;
-    return cols.some((col) => col.name === 'avatar');
+    const exists = cols.some((col) => col.name === 'avatar');
+    if (exists) {
+      tasksAvatarColumnCache.set(db, true);
+    }
+    return exists;
   };
 
-  const loadChildrenForNode = (db: Database, nodeId: string, taskId?: string) => {
-    const repoRows = (taskId
-      ? db.prepare('SELECT task_id, repo_name FROM workbench_task_repos WHERE node_id = ? AND task_id = ? ORDER BY rowid ASC').all(nodeId, taskId)
-      : db.prepare('SELECT task_id, repo_name FROM workbench_task_repos WHERE node_id = ? ORDER BY rowid ASC').all(nodeId)) as RepoRow[];
+  const queryChildTableForTasks = <T>(
+    db: Database,
+    sqlPrefix: string,
+    orderByClause: string,
+    nodeId: string,
+    taskIds: readonly string[],
+  ): T[] => {
+    if (taskIds.length === 0) return [];
+    if (taskIds.length === 1) {
+      return db
+        .prepare(`${sqlPrefix} WHERE node_id = ? AND task_id = ? ${orderByClause}`)
+        .all(nodeId, taskIds[0]) as T[];
+    }
+    const results: T[] = [];
+    for (let offset = 0; offset < taskIds.length; offset += SQLITE_IN_CHUNK_SIZE) {
+      const chunk = taskIds.slice(offset, offset + SQLITE_IN_CHUNK_SIZE);
+      const placeholders = chunk.map(() => '?').join(', ');
+      const rows = db
+        .prepare(`${sqlPrefix} WHERE node_id = ? AND task_id IN (${placeholders}) ${orderByClause}`)
+        .all(nodeId, ...chunk) as T[];
+      results.push(...rows);
+    }
+    return results;
+  };
 
-    const sessionRows = (taskId
-      ? db.prepare('SELECT task_id, provider, session_id, label, created_at, updated_at FROM workbench_task_sessions WHERE node_id = ? AND task_id = ? ORDER BY created_at ASC, rowid ASC').all(nodeId, taskId)
-      : db.prepare('SELECT task_id, provider, session_id, label, created_at, updated_at FROM workbench_task_sessions WHERE node_id = ? ORDER BY created_at ASC, rowid ASC').all(nodeId)) as SessionRow[];
+  const loadChildrenForNode = (db: Database, nodeId: string, taskFilter?: string | readonly string[]) => {
+    const taskIds = typeof taskFilter === 'string'
+      ? [taskFilter]
+      : Array.isArray(taskFilter)
+        ? taskFilter
+        : null;
 
-    const checklistRows = (taskId
-      ? db.prepare('SELECT id, task_id, text, done, sort_order, created_at, updated_at FROM workbench_task_checklist WHERE node_id = ? AND task_id = ? ORDER BY sort_order ASC, id ASC').all(nodeId, taskId)
-      : db.prepare('SELECT id, task_id, text, done, sort_order, created_at, updated_at FROM workbench_task_checklist WHERE node_id = ? ORDER BY sort_order ASC, id ASC').all(nodeId)) as ChecklistRow[];
+    if (taskIds !== null && taskIds.length === 0) {
+      return {
+        reposByTask: new Map<string, string[]>(),
+        sessionsByTask: new Map<string, WorkbenchTaskSessionBindingRecord[]>(),
+        checklistByTask: new Map<string, WorkbenchTaskChecklistItem[]>(),
+        artifactsByTask: new Map<string, WorkbenchTaskArtifact[]>(),
+      };
+    }
 
-    const artifactRows = (taskId
-      ? db.prepare('SELECT id, task_id, path, label, created_at FROM workbench_task_artifacts WHERE node_id = ? AND task_id = ? ORDER BY id ASC').all(nodeId, taskId)
-      : db.prepare('SELECT id, task_id, path, label, created_at FROM workbench_task_artifacts WHERE node_id = ? ORDER BY id ASC').all(nodeId)) as ArtifactRow[];
+    const repoRows = taskIds
+      ? queryChildTableForTasks<RepoRow>(
+          db,
+          'SELECT task_id, repo_name FROM workbench_task_repos',
+          'ORDER BY rowid ASC',
+          nodeId,
+          taskIds,
+        )
+      : (db.prepare('SELECT task_id, repo_name FROM workbench_task_repos WHERE node_id = ? ORDER BY rowid ASC').all(nodeId) as RepoRow[]);
+
+    const sessionRows = taskIds
+      ? queryChildTableForTasks<SessionRow>(
+          db,
+          'SELECT task_id, provider, session_id, label, created_at, updated_at FROM workbench_task_sessions',
+          'ORDER BY created_at ASC, rowid ASC',
+          nodeId,
+          taskIds,
+        )
+      : (db.prepare('SELECT task_id, provider, session_id, label, created_at, updated_at FROM workbench_task_sessions WHERE node_id = ? ORDER BY created_at ASC, rowid ASC').all(nodeId) as SessionRow[]);
+
+    const checklistRows = taskIds
+      ? queryChildTableForTasks<ChecklistRow>(
+          db,
+          'SELECT id, task_id, text, done, sort_order, created_at, updated_at FROM workbench_task_checklist',
+          'ORDER BY sort_order ASC, id ASC',
+          nodeId,
+          taskIds,
+        )
+      : (db.prepare('SELECT id, task_id, text, done, sort_order, created_at, updated_at FROM workbench_task_checklist WHERE node_id = ? ORDER BY sort_order ASC, id ASC').all(nodeId) as ChecklistRow[]);
+
+    const artifactRows = taskIds
+      ? queryChildTableForTasks<ArtifactRow>(
+          db,
+          'SELECT id, task_id, path, label, created_at FROM workbench_task_artifacts',
+          'ORDER BY id ASC',
+          nodeId,
+          taskIds,
+        )
+      : (db.prepare('SELECT id, task_id, path, label, created_at FROM workbench_task_artifacts WHERE node_id = ? ORDER BY id ASC').all(nodeId) as ArtifactRow[]);
 
     const reposByTask = new Map<string, string[]>();
     for (const r of repoRows) {
@@ -281,7 +354,11 @@ export function createWorkbenchTasksRepository(resolveDb: () => Database = getCo
       .all(...params) as TaskRow[];
     if (rows.length === 0) return [];
 
-    const { reposByTask, sessionsByTask, checklistByTask, artifactsByTask } = loadChildrenForNode(db, nId);
+    const { reposByTask, sessionsByTask, checklistByTask, artifactsByTask } = loadChildrenForNode(
+      db,
+      nId,
+      rows.map((row) => row.id),
+    );
     return rows.map((row) =>
       hydrateTaskRow(
         row,

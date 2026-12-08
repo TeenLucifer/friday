@@ -12,80 +12,6 @@ CREATE TABLE IF NOT EXISTS users (
 );
 `;
 
-export const API_KEYS_TABLE_SCHEMA_SQL = `
-CREATE TABLE IF NOT EXISTS api_keys (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    user_id INTEGER NOT NULL,
-    key_name TEXT NOT NULL,
-    api_key TEXT UNIQUE NOT NULL,
-    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-    last_used DATETIME,
-    is_active BOOLEAN DEFAULT 1,
-    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
-);
-`;
-
-export const USER_CREDENTIALS_TABLE_SCHEMA_SQL = `
-CREATE TABLE IF NOT EXISTS user_credentials (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    user_id INTEGER NOT NULL,
-    credential_name TEXT NOT NULL,
-    credential_type TEXT NOT NULL, -- 'github_token', 'gitlab_token', 'bitbucket_token', etc.
-    credential_value TEXT NOT NULL,
-    description TEXT,
-    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-    is_active BOOLEAN DEFAULT 1,
-    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
-);
-`;
-
-export const USER_NOTIFICATION_PREFERENCES_TABLE_SCHEMA_SQL = `
-CREATE TABLE IF NOT EXISTS user_notification_preferences (
-    user_id INTEGER PRIMARY KEY,
-    preferences_json TEXT NOT NULL,
-    updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
-);
-`;
-
-export const VAPID_KEYS_TABLE_SCHEMA_SQL = `
-CREATE TABLE IF NOT EXISTS vapid_keys (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    public_key TEXT NOT NULL,
-    private_key TEXT NOT NULL,
-    created_at DATETIME DEFAULT CURRENT_TIMESTAMP
-);
-`;
-
-export const PUSH_SUBSCRIPTIONS_TABLE_SCHEMA_SQL = `
-CREATE TABLE IF NOT EXISTS push_subscriptions (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    user_id INTEGER NOT NULL,
-    endpoint TEXT NOT NULL UNIQUE,
-    keys_p256dh TEXT NOT NULL,
-    keys_auth TEXT NOT NULL,
-    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
-);
-`;
-
-export const NOTIFICATION_CHANNEL_ENDPOINTS_TABLE_SCHEMA_SQL = `
-CREATE TABLE IF NOT EXISTS notification_channel_endpoints (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    user_id INTEGER NOT NULL,
-    channel TEXT NOT NULL,
-    endpoint_id TEXT NOT NULL,
-    label TEXT,
-    metadata_json TEXT,
-    enabled BOOLEAN DEFAULT 1,
-    last_seen_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-    updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-    UNIQUE(user_id, channel, endpoint_id),
-    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
-);
-`;
-
 export const PROJECTS_TABLE_SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS projects (
     project_id TEXT PRIMARY KEY NOT NULL,
@@ -93,30 +19,6 @@ CREATE TABLE IF NOT EXISTS projects (
     custom_project_name TEXT DEFAULT NULL,
     isStarred BOOLEAN DEFAULT 0,
     isArchived BOOLEAN DEFAULT 0
-);
-`;
-
-export const SCHEDULED_MESSAGES_TABLE_SCHEMA_SQL = `
-CREATE TABLE IF NOT EXISTS scheduled_messages (
-    id TEXT PRIMARY KEY,
-    user_id INTEGER NOT NULL,
-    session_id TEXT NOT NULL,
-    content TEXT NOT NULL,
-    -- Composer preferences (model, effort, permission mode, attachments) as
-    -- they were when the message was scheduled, so it runs the way the user
-    -- set it up rather than however the session is configured hours later.
-    options TEXT NOT NULL DEFAULT '{}',
-    -- UTC. The client sends an absolute instant so the schedule does not move
-    -- when the user changes time zone between scheduling and firing.
-    scheduled_for DATETIME NOT NULL,
-    -- pending | sent | failed | cancelled
-    status TEXT NOT NULL DEFAULT 'pending',
-    -- Why a failed one failed, shown next to it in the composer.
-    failure_reason TEXT,
-    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-    updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
-    FOREIGN KEY (session_id) REFERENCES sessions(session_id) ON DELETE CASCADE
 );
 `;
 
@@ -168,34 +70,6 @@ CREATE TABLE IF NOT EXISTS app_config (
 `;
 
 /**
- * Persistent custom-model library used by the Providers module.
- *
- * Only user-created models are stored here. Predefined models remain source-
- * controlled in each provider's `-models.provider.ts` adapter so they can be
- * updated without migrating application data. `model_id` is unique only within
- * a provider because different CLIs can accept the same identifier.
- *
- * `effort_values` (JSON array of level ids) and `effort_default` hold the
- * reasoning-effort levels the user declared for the model; both stay NULL when
- * none were declared. They sit after the timestamps so fresh installs match the
- * column order that `runMigrations` produces on upgraded databases.
- */
-export const PROVIDER_MODELS_TABLE_SCHEMA_SQL = `
-CREATE TABLE IF NOT EXISTS provider_models (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    provider TEXT NOT NULL CHECK (provider IN ('claude', 'cursor', 'codex', 'opencode', 'agy')),
-    model_id TEXT NOT NULL,
-    model_name TEXT NOT NULL,
-    sort_order INTEGER NOT NULL DEFAULT 0,
-    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-    updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-    effort_values TEXT DEFAULT NULL,
-    effort_default TEXT DEFAULT NULL,
-    UNIQUE(provider, model_id)
-);
-`;
-
-/**
  * Per-user application preferences that used to live in browser localStorage.
  *
  * One row per (user, key); `preference_value` is always a JSON document so a
@@ -210,25 +84,6 @@ CREATE TABLE IF NOT EXISTS user_preferences (
     preference_value TEXT NOT NULL,
     updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
     PRIMARY KEY (user_id, preference_key),
-    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
-);
-`;
-
-/**
- * Unsent composer text and queued messages, per user and per chat scope.
- *
- * `draft_scope` is a session id, or `project:<projectId>` for a chat that has
- * not been sent yet and therefore has no session. Storing this server-side is
- * what lets a message typed on a laptop be finished on a phone.
- */
-export const SESSION_DRAFTS_TABLE_SCHEMA_SQL = `
-CREATE TABLE IF NOT EXISTS session_drafts (
-    user_id INTEGER NOT NULL,
-    draft_scope TEXT NOT NULL,
-    draft_text TEXT NOT NULL DEFAULT '',
-    queued_message TEXT,
-    updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-    PRIMARY KEY (user_id, draft_scope),
     FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
 );
 `;
@@ -513,28 +368,6 @@ ${USER_TABLE_SCHEMA_SQL}
 CREATE INDEX IF NOT EXISTS idx_users_username ON users(username);
 CREATE INDEX IF NOT EXISTS idx_users_active ON users(is_active);
 
-${API_KEYS_TABLE_SCHEMA_SQL}
-CREATE INDEX IF NOT EXISTS idx_api_keys_key ON api_keys(api_key);
-CREATE INDEX IF NOT EXISTS idx_api_keys_user_id ON api_keys(user_id);
-CREATE INDEX IF NOT EXISTS idx_api_keys_active ON api_keys(is_active);
-
-${USER_CREDENTIALS_TABLE_SCHEMA_SQL}
-CREATE INDEX IF NOT EXISTS idx_user_credentials_user_id ON user_credentials(user_id);
-CREATE INDEX IF NOT EXISTS idx_user_credentials_type ON user_credentials(credential_type);
-CREATE INDEX IF NOT EXISTS idx_user_credentials_active ON user_credentials(is_active);
-
-${USER_NOTIFICATION_PREFERENCES_TABLE_SCHEMA_SQL}
-CREATE INDEX IF NOT EXISTS idx_user_notification_preferences_user_id ON user_notification_preferences(user_id);
-
-${VAPID_KEYS_TABLE_SCHEMA_SQL}
-
-${PUSH_SUBSCRIPTIONS_TABLE_SCHEMA_SQL}
-CREATE INDEX IF NOT EXISTS idx_push_subscriptions_user_id ON push_subscriptions(user_id);
-
-${NOTIFICATION_CHANNEL_ENDPOINTS_TABLE_SCHEMA_SQL}
-CREATE INDEX IF NOT EXISTS idx_notification_channel_endpoints_user_channel ON notification_channel_endpoints(user_id, channel);
-CREATE INDEX IF NOT EXISTS idx_notification_channel_endpoints_enabled ON notification_channel_endpoints(enabled);
-
 ${PROJECTS_TABLE_SCHEMA_SQL}
 -- NOTE: These indexes are created in migrations after legacy table-shape repairs.
 -- Creating them here can fail on upgraded installs where projects lacks those columns.
@@ -548,13 +381,7 @@ ${LAST_SCANNED_AT_SQL}
 
 ${APP_CONFIG_TABLE_SCHEMA_SQL}
 
-${PROVIDER_MODELS_TABLE_SCHEMA_SQL}
-CREATE INDEX IF NOT EXISTS idx_provider_models_provider_order
-ON provider_models(provider, sort_order, id);
-
 ${USER_PREFERENCES_TABLE_SCHEMA_SQL}
-
-${SESSION_DRAFTS_TABLE_SCHEMA_SQL}
 
 ${SUPERSEDED_PROVIDER_SESSIONS_TABLE_SCHEMA_SQL}
 

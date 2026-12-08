@@ -107,11 +107,7 @@ export function createTasksModule(
     getEnsureProjectGroupChannel: () => ensureProjectGroupChannelHandler,
   });
   const mcpRouter = createTasksMcpRouter(service);
-  const dispatchRouter = createTasksDispatchRouter({
-    workbenchRoot,
-    tasksService: service,
-    resolveProviderSessionId: options?.resolveProviderSessionId,
-  });
+  const dispatchRouter = createTasksDispatchRouter();
 
   return {
     service,

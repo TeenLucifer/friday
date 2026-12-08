@@ -1,7 +1,10 @@
 import express from 'express';
 import multer from 'multer';
 
-import { createAssetUploadMiddleware } from '@/modules/assets/upload.middleware.js';
+import {
+  createAssetUploadMiddleware,
+  createInvalidImageTypeError,
+} from '@/modules/assets/upload.middleware.js';
 import {
   buildStoredAttachmentRecords,
   buildStoredImageRecords,
@@ -35,7 +38,7 @@ const upload = multer({
     if (isAllowedImageMimeType(file.mimetype)) {
       cb(null, true);
     } else {
-      cb(new Error('Invalid file type. Only JPEG, PNG, GIF, WebP, and SVG are allowed.'));
+      cb(createInvalidImageTypeError());
     }
   },
   limits: IMAGE_UPLOAD_LIMITS,
@@ -100,6 +103,11 @@ router.get('/images/:filename', async (req, res) => {
   if (asset.contentType === 'image/svg+xml') {
     res.setHeader('Content-Disposition', 'attachment');
   }
+  res.on('close', () => {
+    if (!asset.stream.destroyed) {
+      asset.stream.destroy();
+    }
+  });
   asset.stream.pipe(res);
   asset.stream.on('error', (error) => {
     console.error('Error streaming image asset:', error);
@@ -125,6 +133,11 @@ router.get('/files/:filename', async (req, res) => {
   res.setHeader('Content-Type', asset.contentType);
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Content-Disposition', `attachment; filename="${req.params.filename.replace(/["\r\n]/g, '_')}"`);
+  res.on('close', () => {
+    if (!asset.stream.destroyed) {
+      asset.stream.destroy();
+    }
+  });
   asset.stream.pipe(res);
   asset.stream.on('error', (error) => {
     console.error('Error streaming attachment asset:', error);

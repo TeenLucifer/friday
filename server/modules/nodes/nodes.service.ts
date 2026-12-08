@@ -265,13 +265,31 @@ function requestJsonGet(
         const chunks: Buffer[] = [];
         let totalBytes = 0;
         const maxBytes = 64 * 1024;
+        let overflowed = false;
+        res.on('error', (error) => {
+          finish({
+            statusCode: 0,
+            body: null,
+            error: error.message || '读取远程节点响应失败',
+          });
+        });
         res.on('data', (chunk: Buffer) => {
-          if (totalBytes < maxBytes) {
-            chunks.push(chunk);
-            totalBytes += chunk.length;
+          if (overflowed) return;
+          totalBytes += chunk.length;
+          if (totalBytes > maxBytes) {
+            overflowed = true;
+            res.destroy();
+            finish({
+              statusCode: res.statusCode ?? 0,
+              body: null,
+              error: `远程节点响应体积超过上限 (${maxBytes} bytes)`,
+            });
+            return;
           }
+          chunks.push(chunk);
         });
         res.on('end', () => {
+          if (overflowed) return;
           const statusCode = res.statusCode ?? 0;
           let parsed: Record<string, unknown> | null = null;
           try {
@@ -431,11 +449,45 @@ export function createNodesService(options: NodesServiceOptions = {}) {
   const probeTimeoutMs = options.probeTimeoutMs ?? 2500;
   const probeNode = options.probeNode ?? defaultProbeNode;
 
+  const lastKnownStatus = new Map<string, 'online' | 'offline'>();
+  let cachedStore: {
+    exists: boolean;
+    mtimeMs: number;
+    size: number;
+    ino: number;
+    payload: NodesFilePayload;
+  } | null = null;
+
+  function cloneStorePayload(payload: NodesFilePayload): NodesFilePayload {
+    return {
+      ...(payload.localName ? { localName: payload.localName } : {}),
+      nodes: payload.nodes.map((node) => ({ ...node })),
+    };
+  }
+
   function readStore(): NodesFilePayload {
     try {
-      if (!fs.existsSync(nodesFilePath)) {
-        return { nodes: [] };
+      let stat: fs.Stats;
+      try {
+        stat = fs.statSync(nodesFilePath);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+          cachedStore = { exists: false, mtimeMs: 0, size: 0, ino: 0, payload: { nodes: [] } };
+          return { nodes: [] };
+        }
+        throw err;
       }
+
+      if (
+        cachedStore
+        && cachedStore.exists
+        && cachedStore.mtimeMs === stat.mtimeMs
+        && cachedStore.size === stat.size
+        && cachedStore.ino === stat.ino
+      ) {
+        return cloneStorePayload(cachedStore.payload);
+      }
+
       const raw = fs.readFileSync(nodesFilePath, 'utf8');
       const parsed = JSON.parse(raw) as Partial<NodesFilePayload>;
       const localName = typeof parsed.localName === 'string' && parsed.localName.trim()
@@ -460,25 +512,69 @@ export function createNodesService(options: NodesServiceOptions = {}) {
             updatedAt: typeof node.updatedAt === 'string' ? node.updatedAt : new Date().toISOString(),
           }))
         : [];
-      return {
+      const payload: NodesFilePayload = {
         ...(localName ? { localName } : {}),
         nodes,
       };
+      cachedStore = {
+        exists: true,
+        mtimeMs: stat.mtimeMs,
+        size: stat.size,
+        ino: stat.ino,
+        payload,
+      };
+      return cloneStorePayload(payload);
     } catch {
+      cachedStore = null;
       return { nodes: [] };
     }
   }
 
   function writeStore(store: NodesFilePayload): void {
-    fs.mkdirSync(path.dirname(nodesFilePath), { recursive: true });
+    const dir = path.dirname(nodesFilePath);
+    fs.mkdirSync(dir, { recursive: true });
     const payload: NodesFilePayload = {
       ...(store.localName?.trim() ? { localName: store.localName.trim() } : {}),
-      nodes: store.nodes,
+      nodes: store.nodes.map((node) => ({ ...node })),
     };
-    fs.writeFileSync(nodesFilePath, `${JSON.stringify(payload, null, 2)}\n`, {
-      encoding: 'utf8',
-      mode: 0o600,
-    });
+    const serialized = `${JSON.stringify(payload, null, 2)}\n`;
+    const tmpPath = `${nodesFilePath}.tmp-${process.pid}-${crypto.randomBytes(6).toString('hex')}`;
+    try {
+      fs.writeFileSync(tmpPath, serialized, {
+        encoding: 'utf8',
+        mode: 0o600,
+      });
+      if (process.platform !== 'win32') {
+        try {
+          fs.chmodSync(tmpPath, 0o600);
+        } catch {
+          // Best-effort permission tightening.
+        }
+      }
+      fs.renameSync(tmpPath, nodesFilePath);
+      try {
+        const stat = fs.statSync(nodesFilePath);
+        cachedStore = {
+          exists: true,
+          mtimeMs: stat.mtimeMs,
+          size: stat.size,
+          ino: stat.ino,
+          payload: cloneStorePayload(payload),
+        };
+      } catch {
+        cachedStore = null;
+      }
+    } catch (error) {
+      cachedStore = null;
+      try {
+        if (fs.existsSync(tmpPath)) {
+          fs.unlinkSync(tmpPath);
+        }
+      } catch {
+        // Ignore temp cleanup failure.
+      }
+      throw error;
+    }
   }
 
   const changeListeners = new Set<(nodes: StoredRemoteNode[]) => void>();
@@ -542,44 +638,77 @@ export function createNodesService(options: NodesServiceOptions = {}) {
 
   async function listNodes(): Promise<PublicNodeInfo[]> {
     const store = readStore();
-    const localNode = buildLocalNodeInfo(store.localName);
 
-    let remoteMetaChanged = false;
+    const metadataPatches = new Map<string, { url: string; remoteHostname?: string; platform?: string }>();
     const probedPairs = await Promise.all(
       store.nodes.map(async (node) => {
         const probe = await probeNode(
           { url: node.url, token: node.token, insecureTls: node.insecureTls },
           probeTimeoutMs,
         );
+        const status: 'online' | 'offline' = probe.ok ? 'online' : 'offline';
+        lastKnownStatus.set(node.id, status);
         const discoveredHostname = probe.ok && probe.machineName?.trim() ? probe.machineName.trim() : undefined;
         const discoveredPlatform = probe.ok && probe.platform?.trim() ? probe.platform.trim() : undefined;
         let effectiveNode = node;
+        const patch: { url: string; remoteHostname?: string; platform?: string } = { url: node.url };
+        let changed = false;
         if (discoveredHostname && discoveredHostname !== node.remoteHostname) {
-          remoteMetaChanged = true;
+          changed = true;
+          patch.remoteHostname = discoveredHostname;
           effectiveNode = { ...effectiveNode, remoteHostname: discoveredHostname };
         }
         if (discoveredPlatform && discoveredPlatform !== node.platform) {
-          remoteMetaChanged = true;
+          changed = true;
+          patch.platform = discoveredPlatform;
           effectiveNode = { ...effectiveNode, platform: discoveredPlatform };
+        }
+        if (changed) {
+          metadataPatches.set(node.id, patch);
         }
         return {
           stored: effectiveNode,
-          publicInfo: sanitizeRemoteNode(effectiveNode, probe.ok ? 'online' : 'offline'),
+          publicInfo: sanitizeRemoteNode(effectiveNode, status),
         };
       }),
     );
 
-    if (remoteMetaChanged) {
+    if (metadataPatches.size > 0) {
       try {
-        writeStore({
-          ...store,
-          nodes: probedPairs.map((item) => item.stored),
+        // Re-read the latest store before patching so concurrent createNode/updateNode/deleteNode
+        // calls that landed while probes were in flight are never overwritten (lost-update fix).
+        const latestStore = readStore();
+        let latestChanged = false;
+        const mergedNodes = latestStore.nodes.map((current) => {
+          const patch = metadataPatches.get(current.id);
+          if (!patch || current.url !== patch.url) {
+            return current;
+          }
+          const nextHostname = patch.remoteHostname ?? current.remoteHostname;
+          const nextPlatform = patch.platform ?? current.platform;
+          if (nextHostname === current.remoteHostname && nextPlatform === current.platform) {
+            return current;
+          }
+          latestChanged = true;
+          return {
+            ...current,
+            ...(nextHostname ? { remoteHostname: nextHostname } : {}),
+            ...(nextPlatform ? { platform: nextPlatform } : {}),
+          };
         });
+        if (latestChanged) {
+          writeStore({
+            ...latestStore,
+            nodes: mergedNodes,
+          });
+        }
       } catch {
         // Non-fatal: still return freshly probed remote metadata in memory.
       }
     }
 
+    const latestLocalName = readStore().localName;
+    const localNode = buildLocalNodeInfo(latestLocalName);
     return [localNode, ...probedPairs.map((item) => item.publicInfo)];
   }
 
@@ -614,8 +743,10 @@ export function createNodesService(options: NodesServiceOptions = {}) {
 
     const nextNodes = [...store.nodes, created];
     writeStore({ ...store, nodes: nextNodes });
+    const status: 'online' | 'offline' = probe.ok ? 'online' : 'offline';
+    lastKnownStatus.set(created.id, status);
     emitNodesChanged(nextNodes);
-    return sanitizeRemoteNode(created, probe.ok ? 'online' : 'offline');
+    return sanitizeRemoteNode(created, status);
   }
 
   function updateNode(nodeId: string, patch: UpdateRemoteNodeInput): PublicNodeInfo {
@@ -628,6 +759,7 @@ export function createNodesService(options: NodesServiceOptions = {}) {
         ...(nextLocalName ? { localName: nextLocalName } : {}),
         nodes: store.nodes,
       });
+      emitNodesChanged(store.nodes);
       return buildLocalNodeInfo(nextLocalName);
     }
 
@@ -648,6 +780,7 @@ export function createNodesService(options: NodesServiceOptions = {}) {
       ? Boolean(patch.insecureTls)
       : existing.insecureTls;
     const urlChanged = nextUrl !== existing.url;
+    const connectionChanged = urlChanged || nextToken !== existing.token || nextInsecureTls !== existing.insecureTls;
 
     const updated: StoredRemoteNode = {
       ...existing,
@@ -667,8 +800,14 @@ export function createNodesService(options: NodesServiceOptions = {}) {
 
     const nextNodes = store.nodes.map((item, idx) => (idx === index ? updated : item));
     writeStore({ ...store, nodes: nextNodes });
+    if (connectionChanged) {
+      lastKnownStatus.delete(updated.id);
+    }
+    const status: 'online' | 'offline' = connectionChanged
+      ? 'offline'
+      : (lastKnownStatus.get(updated.id) ?? 'offline');
     emitNodesChanged(nextNodes);
-    return sanitizeRemoteNode(updated, 'offline');
+    return sanitizeRemoteNode(updated, status);
   }
 
   function deleteNode(nodeId: string): { deleted: true; id: string } {
@@ -679,6 +818,7 @@ export function createNodesService(options: NodesServiceOptions = {}) {
     }
     const nextNodes = store.nodes.filter((item) => item.id !== nodeId);
     writeStore({ ...store, nodes: nextNodes });
+    lastKnownStatus.delete(nodeId);
     emitNodesChanged(nextNodes);
     return { deleted: true, id: nodeId };
   }
@@ -707,6 +847,10 @@ export function createNodesService(options: NodesServiceOptions = {}) {
       ? Boolean(input.insecureTls)
       : (sameOriginAsExisting ? existing!.insecureTls : false);
     const result = await probeNode({ url, token, insecureTls }, probeTimeoutMs);
+
+    if (existing && sameOriginAsExisting) {
+      lastKnownStatus.set(existing.id, result.ok ? 'online' : 'offline');
+    }
 
     if (existing && sameOriginAsExisting && result.ok) {
       const nextHostname = result.machineName?.trim();

@@ -17,6 +17,7 @@ import {
   isCoordinatorAgentId,
   isProjectGroupChannelId,
   MAIN_GROUP_CHANNEL_ID,
+  matchLongestFullNameMentions,
   messageMentionsOwner,
   OWNER_DISPLAY_NAME,
   OWNER_PARTICIPANT_KEY,
@@ -66,6 +67,9 @@ const DEFAULT_DELIVERY_INJECTION_POLL_MS = 250;
 const DEFAULT_DELIVERY_INJECTION_MAX_WAIT_MS = 25_000;
 const DEFAULT_MAX_AGENT_DM_HOPS = 6;
 const DEFAULT_AGENT_DM_HOP_WINDOW_MS = 10 * 60 * 1_000;
+const MAX_DM_HOP_STATES = 500;
+const WAKEUP_FAILURE_BACKOFF_INITIAL_MS = 1_000;
+const WAKEUP_FAILURE_BACKOFF_MAX_MS = 60_000;
 const DEFAULT_ONBOARDING_DEDUPE_WINDOW_MS = 10_000;
 const OWNER_MENTION_ALIASES = new Set(['星期五', '_friday', 'friday']);
 const NON_MEMBER_MAIN_GROUP_MENTIONS = new Set([
@@ -326,13 +330,14 @@ export function isSameParticipantNode(
 function participantMatchesFullNameInContent(
   participant: GroupChannelParticipant,
   rawContent?: string | null,
+  knownMemberNames?: ReadonlyArray<string | null | undefined>,
 ): string | null {
   const sanitizedContent = stripMarkdownCodeForMentions(rawContent);
   if (!sanitizedContent || !sanitizedContent.includes('@')) return null;
   const names = [participant.label, participant.sessionLabel];
   for (const name of names) {
     const clean = name?.trim();
-    if (clean && contentMentionsFullName(sanitizedContent, clean)) {
+    if (clean && contentMentionsFullName(sanitizedContent, clean, knownMemberNames)) {
       return clean;
     }
   }
@@ -344,8 +349,9 @@ function participantMatchesMention(
   mentionTokens: Set<string>,
   rawContent?: string | null,
   assignedNodeIdOnHub?: string | null,
+  knownMemberNames?: ReadonlyArray<string | null | undefined>,
 ): boolean {
-  if (participantMatchesFullNameInContent(participant, rawContent)) {
+  if (participantMatchesFullNameInContent(participant, rawContent, knownMemberNames)) {
     return true;
   }
   if (mentionTokens.size === 0) return false;
@@ -639,9 +645,17 @@ export function resolveProjectGroupWakeTargets(options: {
   };
 
   const sanitizedContent = stripMarkdownCodeForMentions(message.content);
+  const allKnownParticipantNames = channel.participants.flatMap((participant) => [
+    participant.label,
+    participant.sessionLabel,
+  ]);
   const consumedInlinePrefixes = new Set<string>();
   for (const participant of allAgentParticipants) {
-    const matchedFullName = participantMatchesFullNameInContent(participant, sanitizedContent);
+    const matchedFullName = participantMatchesFullNameInContent(
+      participant,
+      sanitizedContent,
+      allKnownParticipantNames,
+    );
     if (matchedFullName && /\s/.test(matchedFullName)) {
       const firstWord = matchedFullName.split(/\s+/)[0]?.trim().toLowerCase();
       if (firstWord) consumedInlinePrefixes.add(firstWord);
@@ -666,7 +680,13 @@ export function resolveProjectGroupWakeTargets(options: {
     selectedParticipants = allAgentParticipants.filter(
       (participant) =>
         !isSenderParticipant(participant)
-        && participantMatchesMention(participant, mentionTokens, sanitizedContent, assignedNodeIdOnHub),
+        && participantMatchesMention(
+          participant,
+          mentionTokens,
+          sanitizedContent,
+          assignedNodeIdOnHub,
+          allKnownParticipantNames,
+        ),
     );
   }
 
@@ -877,15 +897,38 @@ export async function resolveMainGroupUserMentionTargets(options: {
   //    outside Markdown code blocks, respecting CJK & ASCII word boundaries).
   if (sanitizedContent.includes('@')) {
     const snapshot = await ensureLocalSnapshot();
+    const localAgents = ensureLocalAgents();
+    const allMainGroupNames: string[] = [];
+    for (const member of snapshot.members) {
+      if (member.taskId === OWNER_TASK_ID) {
+        if (origin === 'local' && member.sessionId && member.sessionLabel?.trim()) {
+          allMainGroupNames.push(member.sessionLabel.trim());
+          allMainGroupNames.push(formatOwnerSessionDisplayName(member.sessionLabel));
+        }
+        continue;
+      }
+      if (member.sessionLabel?.trim()) allMainGroupNames.push(member.sessionLabel.trim());
+      if (member.taskTitle?.trim()) allMainGroupNames.push(member.taskTitle.trim());
+    }
+    for (const unassigned of snapshot.unassignedTasks) {
+      if (unassigned.taskId !== OWNER_TASK_ID && unassigned.taskTitle?.trim()) {
+        allMainGroupNames.push(unassigned.taskTitle.trim());
+      }
+    }
+    for (const agent of localAgents) {
+      if (agent.name?.trim()) allMainGroupNames.push(agent.name.trim());
+    }
+    const matchedNames = matchLongestFullNameMentions(sanitizedContent, allMainGroupNames);
+
     for (const member of snapshot.members) {
       if (member.taskId === OWNER_TASK_ID) {
         if (origin !== 'local' || !member.sessionId) continue;
         const ownerCandidates = [
-          member.sessionLabel?.trim() || '',
           member.sessionLabel ? formatOwnerSessionDisplayName(member.sessionLabel) : '',
+          member.sessionLabel?.trim() || '',
         ].filter(Boolean);
         for (const candidate of ownerCandidates) {
-          if (contentMentionsFullName(sanitizedContent, candidate)) {
+          if (matchedNames.has(candidate.toLowerCase())) {
             addTarget({ taskId: OWNER_TASK_ID, sessionId: member.sessionId });
             recordConsumedPrefix(candidate);
             break;
@@ -894,13 +937,13 @@ export async function resolveMainGroupUserMentionTargets(options: {
         continue;
       }
       const label = member.sessionLabel?.trim() || '';
-      if (label && contentMentionsFullName(sanitizedContent, label)) {
+      if (label && matchedNames.has(label.toLowerCase())) {
         addTarget({ taskId: member.taskId, ...(member.sessionId ? { sessionId: member.sessionId } : {}) });
         recordConsumedPrefix(label);
         continue;
       }
       const title = member.taskTitle?.trim() || '';
-      if (title && contentMentionsFullName(sanitizedContent, title)) {
+      if (title && matchedNames.has(title.toLowerCase())) {
         addTarget({ taskId: member.taskId, ...(member.sessionId ? { sessionId: member.sessionId } : {}) });
         recordConsumedPrefix(title);
       }
@@ -908,14 +951,14 @@ export async function resolveMainGroupUserMentionTargets(options: {
     for (const unassigned of snapshot.unassignedTasks) {
       if (unassigned.taskId === OWNER_TASK_ID) continue;
       const title = unassigned.taskTitle?.trim() || '';
-      if (title && contentMentionsFullName(sanitizedContent, title)) {
+      if (title && matchedNames.has(title.toLowerCase())) {
         addTarget({ taskId: unassigned.taskId });
         recordConsumedPrefix(title);
       }
     }
-    for (const agent of ensureLocalAgents()) {
+    for (const agent of localAgents) {
       const agentName = agent.name?.trim() || '';
-      if (!agentName || !contentMentionsFullName(sanitizedContent, agentName)) continue;
+      if (!agentName || !matchedNames.has(agentName.toLowerCase())) continue;
       const target = await resolveTargetForLocalAgent(agent);
       if (target) {
         addTarget(target);
@@ -934,13 +977,11 @@ export async function resolveMainGroupUserMentionTargets(options: {
 
     // 1. Structured agent key (`agent:<nodeId>:<agentId>` or `<nodeId>:agent:<agentId>`):
     //    must be parsed BEFORE `parseGroupMemberIdTarget` so it is never split into `nodeId = 'agent'`.
+    const effectiveAssignedNodeId = origin === 'downstream' ? assignedNodeIdOnHub : null;
     if (token.includes(':')) {
       const parsedAgent = parseAgentMentionToken(token);
       if (parsedAgent) {
-        const matchesOwnedNode =
-          parsedAgent.nodeId === ownedNodeLower
-          || (origin === 'local' && ownedNodeLower === LOCAL_NODE_ID && parsedAgent.nodeId === 'hub');
-        if (matchesOwnedNode) {
+        if (isSameParticipantNode(parsedAgent.nodeId, ownedNodeLower, effectiveAssignedNodeId)) {
           const matchedAgent = ensureLocalAgents().find(
             (a) => a.id.trim().toLowerCase() === parsedAgent.agentId,
           );
@@ -972,7 +1013,7 @@ export async function resolveMainGroupUserMentionTargets(options: {
     // 2. Canonical participant key (`session:<nodeId>:<taskId>:<sessionId>` or `task:<nodeId>:<taskId>`).
     if (lowerToken.startsWith('session:') || lowerToken.startsWith('task:')) {
       const parsed = parseParticipantKey(token);
-      if (parsed && parsed.taskId && parsed.nodeId.toLowerCase() === ownedNodeLower) {
+      if (parsed && parsed.taskId && isSameParticipantNode(parsed.nodeId, ownedNodeLower, effectiveAssignedNodeId)) {
         addTarget({
           taskId: parsed.taskId,
           ...(parsed.sessionId ? { sessionId: parsed.sessionId } : {}),
@@ -984,7 +1025,7 @@ export async function resolveMainGroupUserMentionTargets(options: {
     // 3. Explicit `memberId` (`<nodeId>:<taskId>:<sessionId|pty:...|unassigned>`).
     if (token.includes(':')) {
       const parsed = parseGroupMemberIdTarget(token);
-      if (parsed && parsed.nodeId.toLowerCase() === ownedNodeLower) {
+      if (parsed && isSameParticipantNode(parsed.nodeId, ownedNodeLower, effectiveAssignedNodeId)) {
         addTarget({
           taskId: parsed.taskId,
           ...(parsed.sessionId ? { sessionId: parsed.sessionId } : {}),
@@ -1563,6 +1604,7 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
   const buildProjectTriggerKey = (wakeKey: string, channelId: string): string =>
     `${wakeKey}${WAKE_TARGET_SEP}${channelId}`;
   const flushInFlightKeys = new Set<string>();
+  const wakeupFailureBackoff = new Map<string, { attempts: number; retryAfterMs: number }>();
   const wakeupDebounceTimers = new Map<string, ReturnType<typeof setTimeout>>();
   const dmHopStates = new Map<string, DmHopWindowState>();
   const recentOnboardingDispatches = new Map<string, number>();
@@ -1571,10 +1613,24 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
   const pendingDeliveryConfirmations = new Map<string, PendingDeliveryConfirmation>();
   let deliveryConfirmationSeq = 0;
   let isStopped = false;
+  let pollInFlight = false;
   let pollTimer: ReturnType<typeof setInterval> | null = null;
   let unsubscribeLifecycle: (() => void) | null = null;
   let unsubscribeMessageCreated: (() => void) | null = null;
   let unregisterHotPtyProtection: (() => void) | null = null;
+
+  const pruneDmHopStates = (currentTime: number): void => {
+    for (const [key, state] of dmHopStates.entries()) {
+      if (currentTime - state.windowStartAt > agentDmHopWindowMs) {
+        dmHopStates.delete(key);
+      }
+    }
+    while (dmHopStates.size >= MAX_DM_HOP_STATES) {
+      const oldestKey = dmHopStates.keys().next().value;
+      if (oldestKey === undefined) break;
+      dmHopStates.delete(oldestKey);
+    }
+  };
 
   const clearDeliveryConfirmationTimer = (conf: PendingDeliveryConfirmation): void => {
     if (conf.timer) {
@@ -2033,6 +2089,17 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
         markChannelPending(wakeKey, preferredChannelId);
       }
       return { status: 'queued_busy', pendingCount: 1 };
+    }
+
+    const activeBackoff = wakeupFailureBackoff.get(wakeKey);
+    if (activeBackoff && now() < activeBackoff.retryAfterMs) {
+      if (preferredChannelId) {
+        markChannelPending(wakeKey, preferredChannelId);
+      }
+      return {
+        status: 'queued_busy',
+        pendingCount: pendingWakeups.get(wakeKey)?.size ?? 0,
+      };
     }
 
     flushInFlightKeys.add(wakeKey);
@@ -2508,6 +2575,7 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
           persistNewlyBoundSession(boundId, result.provider);
         },
       });
+      wakeupFailureBackoff.delete(wakeKey);
       return {
         status: 'dispatched',
         deliveredCount: unread.length,
@@ -2518,8 +2586,18 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
         channelId: selectedChannelId,
       };
     } catch (error) {
+      const prevAttempts = wakeupFailureBackoff.get(wakeKey)?.attempts ?? 0;
+      const nextAttempts = prevAttempts + 1;
+      const backoffMs = Math.min(
+        WAKEUP_FAILURE_BACKOFF_MAX_MS,
+        WAKEUP_FAILURE_BACKOFF_INITIAL_MS * Math.pow(2, Math.min(nextAttempts - 1, 6)),
+      );
+      wakeupFailureBackoff.set(wakeKey, {
+        attempts: nextAttempts,
+        retryAfterMs: now() + backoffMs,
+      });
       console.warn(
-        `[WARN] GroupChat wakeup failed for target ${wakeKey}:`,
+        `[WARN] GroupChat wakeup failed for target ${wakeKey} (backoff ${backoffMs}ms):`,
         error instanceof Error ? error.message : String(error),
       );
       return { status: 'skipped_no_target', pendingCount: 0 };
@@ -2571,6 +2649,7 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
     const currentTime = now();
     let state = dmHopStates.get(channel.id);
     if (!state || currentTime - state.windowStartAt > agentDmHopWindowMs) {
+      pruneDmHopStates(currentTime);
       state = { hops: 0, windowStartAt: currentTime, paused: false };
       dmHopStates.set(channel.id, state);
     }
@@ -2899,76 +2978,82 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
   };
 
   const pollManagedPtysOnce = async (): Promise<void> => {
-    const snapshots = listAllPtySnapshots();
-    const activeKeys = new Set<string>();
-    const newlyIdleWakeKeys = new Set<string>();
+    if (pollInFlight) return;
+    pollInFlight = true;
+    try {
+      const snapshots = listAllPtySnapshots();
+      const activeKeys = new Set<string>();
+      const newlyIdleWakeKeys = new Set<string>();
 
-    for (const snapshot of snapshots) {
-      if (!snapshot.ptyKey) continue;
-      activeKeys.add(snapshot.ptyKey);
-      const prev = trackedPtys.get(snapshot.ptyKey);
-      const dispatchedAtMs = snapshot.lastDispatchedAt ? Date.parse(snapshot.lastDispatchedAt) : null;
-      const validDispatchedAt = dispatchedAtMs !== null && Number.isFinite(dispatchedAtMs)
-        ? dispatchedAtMs
-        : null;
+      for (const snapshot of snapshots) {
+        if (!snapshot.ptyKey) continue;
+        activeKeys.add(snapshot.ptyKey);
+        const prev = trackedPtys.get(snapshot.ptyKey);
+        const dispatchedAtMs = snapshot.lastDispatchedAt ? Date.parse(snapshot.lastDispatchedAt) : null;
+        const validDispatchedAt = dispatchedAtMs !== null && Number.isFinite(dispatchedAtMs)
+          ? dispatchedAtMs
+          : null;
 
-      const wasRunning = prev ? (prev.busy || prev.state === 'running') : false;
-      const isRunning = snapshot.busy || snapshot.state === 'running';
+        const wasRunning = prev ? (prev.busy || prev.state === 'running') : false;
+        const isRunning = snapshot.busy || snapshot.state === 'running';
 
-      if (isRunning) {
+        if (isRunning) {
+          trackedPtys.set(snapshot.ptyKey, {
+            state: snapshot.state,
+            busy: true,
+            turnStartedAt: prev?.turnStartedAt ?? validDispatchedAt ?? now(),
+            lastDispatchedAt: validDispatchedAt,
+            taskId: snapshot.taskId,
+            provider: snapshot.provider,
+            sessionId: snapshot.sessionId,
+          });
+          continue;
+        }
+
         trackedPtys.set(snapshot.ptyKey, {
           state: snapshot.state,
-          busy: true,
-          turnStartedAt: prev?.turnStartedAt ?? validDispatchedAt ?? now(),
+          busy: false,
+          turnStartedAt: null,
           lastDispatchedAt: validDispatchedAt,
           taskId: snapshot.taskId,
           provider: snapshot.provider,
           sessionId: snapshot.sessionId,
         });
-        continue;
-      }
 
-      trackedPtys.set(snapshot.ptyKey, {
-        state: snapshot.state,
-        busy: false,
-        turnStartedAt: null,
-        lastDispatchedAt: validDispatchedAt,
-        taskId: snapshot.taskId,
-        provider: snapshot.provider,
-        sessionId: snapshot.sessionId,
-      });
-
-      if (wasRunning && snapshot.state === 'idle' && snapshot.taskId) {
-        if (snapshot.sessionId) {
-          const sessionKey = buildWakeTargetKey(snapshot.taskId, snapshot.sessionId);
-          if (pendingWakeups.has(sessionKey)) newlyIdleWakeKeys.add(sessionKey);
-        }
-        if (pendingWakeups.has(snapshot.taskId)) {
-          newlyIdleWakeKeys.add(snapshot.taskId);
+        if (wasRunning && snapshot.state === 'idle' && snapshot.taskId) {
+          if (snapshot.sessionId) {
+            const sessionKey = buildWakeTargetKey(snapshot.taskId, snapshot.sessionId);
+            if (pendingWakeups.has(sessionKey)) newlyIdleWakeKeys.add(sessionKey);
+          }
+          if (pendingWakeups.has(snapshot.taskId)) {
+            newlyIdleWakeKeys.add(snapshot.taskId);
+          }
         }
       }
-    }
 
-    for (const trackedKey of [...trackedPtys.keys()]) {
-      if (!activeKeys.has(trackedKey)) {
-        trackedPtys.delete(trackedKey);
+      for (const trackedKey of [...trackedPtys.keys()]) {
+        if (!activeKeys.has(trackedKey)) {
+          trackedPtys.delete(trackedKey);
+        }
       }
-    }
 
-    for (const wakeKey of newlyIdleWakeKeys) {
-      const target = parseWakeTargetKey(wakeKey);
-      await flushTaskWakeup(target.taskId, undefined, target.sessionId, target.agentId);
-    }
-
-    for (const wakeKey of [...pendingWakeups.keys()]) {
-      if (!newlyIdleWakeKeys.has(wakeKey)) {
+      for (const wakeKey of newlyIdleWakeKeys) {
         const target = parseWakeTargetKey(wakeKey);
         await flushTaskWakeup(target.taskId, undefined, target.sessionId, target.agentId);
       }
-    }
 
-    if (pendingOnboardings.size > 0) {
-      await flushPendingOnboardingsForSession(null);
+      for (const wakeKey of [...pendingWakeups.keys()]) {
+        if (!newlyIdleWakeKeys.has(wakeKey)) {
+          const target = parseWakeTargetKey(wakeKey);
+          await flushTaskWakeup(target.taskId, undefined, target.sessionId, target.agentId);
+        }
+      }
+
+      if (pendingOnboardings.size > 0) {
+        await flushPendingOnboardingsForSession(null);
+      }
+    } finally {
+      pollInFlight = false;
     }
   };
 
@@ -3088,6 +3173,7 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
             const currentTime = now();
             let state = dmHopStates.get(channel.id);
             if (!state || currentTime - state.windowStartAt > agentDmHopWindowMs) {
+              pruneDmHopStates(currentTime);
               state = { hops: 0, windowStartAt: currentTime, paused: false };
               dmHopStates.set(channel.id, state);
             }
@@ -3175,6 +3261,7 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
       clearTimeout(timer);
     }
     wakeupDebounceTimers.clear();
+    wakeupFailureBackoff.clear();
     for (const conf of [...pendingDeliveryConfirmations.values()]) {
       completeDeliveryConfirmation(conf);
     }

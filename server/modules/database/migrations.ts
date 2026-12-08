@@ -1,3 +1,5 @@
+import fs from 'node:fs';
+
 import type { Database } from 'better-sqlite3';
 
 import {
@@ -14,18 +16,11 @@ import {
   GROUP_MESSAGES_TABLE_SCHEMA_SQL,
   IM_BRIDGE_TABLES_SCHEMA_SQL,
   LAST_SCANNED_AT_SQL,
-  NOTIFICATION_CHANNEL_ENDPOINTS_TABLE_SCHEMA_SQL,
   PROJECTS_TABLE_SCHEMA_SQL,
-  PROVIDER_MODELS_TABLE_SCHEMA_SQL,
-  PUSH_SUBSCRIPTIONS_TABLE_SCHEMA_SQL,
-  SESSION_DRAFTS_TABLE_SCHEMA_SQL,
   SUPERSEDED_PROVIDER_SESSIONS_TABLE_SCHEMA_SQL,
-  SCHEDULED_MESSAGES_TABLE_SCHEMA_SQL,
   SESSIONS_TABLE_SCHEMA_SQL,
   SESSION_PINS_TABLE_SCHEMA_SQL,
   USER_PREFERENCES_TABLE_SCHEMA_SQL,
-  USER_NOTIFICATION_PREFERENCES_TABLE_SCHEMA_SQL,
-  VAPID_KEYS_TABLE_SCHEMA_SQL,
   WORKBENCH_AGENTS_TABLES_SCHEMA_SQL,
   WORKBENCH_TASKS_TABLES_SCHEMA_SQL,
 } from '@/modules/database/schema.js';
@@ -66,7 +61,55 @@ const tableExists = (db: Database, tableName: string): boolean =>
 const getTableInfo = (db: Database, tableName: string): TableInfoRow[] =>
   db.prepare(`PRAGMA table_info(${tableName})`).all() as TableInfoRow[];
 
-const migrateLegacySessionNames = (db: Database): void => {
+const tableHasRows = (db: Database, tableName: string): boolean => {
+  if (!tableExists(db, tableName)) return false;
+  const row = db.prepare(`SELECT 1 AS found FROM ${tableName} LIMIT 1`).get() as { found: number } | undefined;
+  return Boolean(row);
+};
+
+type MigrationBackupGuard = {
+  ensureBackupBeforeDestructiveMigration: (tableName: string) => void;
+};
+
+const createMigrationBackupGuard = (db: Database): MigrationBackupGuard => {
+  let backedUp = false;
+  return {
+    ensureBackupBeforeDestructiveMigration(tableName: string): void {
+      if (backedUp) return;
+      const dbPath = db.name;
+      if (!dbPath || dbPath === ':memory:' || !fs.existsSync(dbPath)) {
+        return;
+      }
+      if (!tableHasRows(db, tableName)) {
+        return;
+      }
+      try {
+        try {
+          db.pragma('wal_checkpoint(TRUNCATE)');
+        } catch {
+          // Non-WAL databases or locked checkpoints can still copy the main file.
+        }
+        const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+        const backupPath = `${dbPath}.pre-migration-${stamp}.bak`;
+        fs.copyFileSync(dbPath, backupPath);
+        if (process.platform !== 'win32') {
+          try {
+            fs.chmodSync(backupPath, 0o600);
+          } catch {
+            // Best-effort permission tightening.
+          }
+        }
+        backedUp = true;
+        console.log(`Created pre-migration database backup: ${backupPath}`);
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        console.error(`Failed to create pre-migration database backup before modifying ${tableName}: ${message}`);
+      }
+    },
+  };
+};
+
+const migrateLegacySessionNames = (db: Database, backupGuard: MigrationBackupGuard): void => {
   const hasLegacySessionNamesTable = tableExists(db, 'session_names');
   const hasSessionsTable = tableExists(db, 'sessions');
 
@@ -74,30 +117,35 @@ const migrateLegacySessionNames = (db: Database): void => {
     return;
   }
 
-  if (hasSessionsTable) {
-    console.log('Running migration: Merging session_names into sessions');
-    db.exec(`
-      INSERT INTO sessions (session_id, provider, custom_name, created_at, updated_at)
-      SELECT
-        session_id,
-        COALESCE(provider, 'claude'),
-        custom_name,
-        COALESCE(created_at, CURRENT_TIMESTAMP),
-        COALESCE(updated_at, CURRENT_TIMESTAMP)
-      FROM session_names
-      WHERE true
-      ON CONFLICT(session_id) DO UPDATE SET
-        provider = excluded.provider,
-        custom_name = COALESCE(excluded.custom_name, sessions.custom_name),
-        created_at = COALESCE(sessions.created_at, excluded.created_at),
-        updated_at = COALESCE(excluded.updated_at, sessions.updated_at)
-    `);
-    db.exec('DROP TABLE session_names');
-    return;
-  }
+  backupGuard.ensureBackupBeforeDestructiveMigration('session_names');
 
-  console.log('Running migration: Renaming session_names table to sessions');
-  db.exec('ALTER TABLE session_names RENAME TO sessions');
+  const runTx = db.transaction(() => {
+    if (hasSessionsTable) {
+      console.log('Running migration: Merging session_names into sessions');
+      db.exec(`
+        INSERT INTO sessions (session_id, provider, custom_name, created_at, updated_at)
+        SELECT
+          session_id,
+          COALESCE(provider, 'claude'),
+          custom_name,
+          COALESCE(created_at, CURRENT_TIMESTAMP),
+          COALESCE(updated_at, CURRENT_TIMESTAMP)
+        FROM session_names
+        WHERE true
+        ON CONFLICT(session_id) DO UPDATE SET
+          provider = excluded.provider,
+          custom_name = COALESCE(excluded.custom_name, sessions.custom_name),
+          created_at = COALESCE(sessions.created_at, excluded.created_at),
+          updated_at = COALESCE(excluded.updated_at, sessions.updated_at)
+      `);
+      db.exec('DROP TABLE session_names');
+      return;
+    }
+
+    console.log('Running migration: Renaming session_names table to sessions');
+    db.exec('ALTER TABLE session_names RENAME TO sessions');
+  });
+  runTx();
 };
 
 const migrateLegacyWorkspaceTableIntoProjects = (db: Database): void => {
@@ -128,7 +176,7 @@ const migrateLegacyWorkspaceTableIntoProjects = (db: Database): void => {
   `);
 };
 
-const rebuildProjectsTableWithPrimaryKeySchema = (db: Database): void => {
+const rebuildProjectsTableWithPrimaryKeySchema = (db: Database, backupGuard: MigrationBackupGuard): void => {
   const hasProjectsTable = tableExists(db, 'projects');
   if (!hasProjectsTable) {
     db.exec(PROJECTS_TABLE_SCHEMA_SQL);
@@ -153,6 +201,7 @@ const rebuildProjectsTableWithPrimaryKeySchema = (db: Database): void => {
     return;
   }
 
+  backupGuard.ensureBackupBeforeDestructiveMigration('projects');
   console.log('Running migration: Rebuilding projects table to enforce project_id primary key');
 
   const projectPathExpression = columnNames.includes('project_path')
@@ -255,7 +304,7 @@ const rebuildProjectsTableWithPrimaryKeySchema = (db: Database): void => {
   }
 };
 
-const rebuildSessionsTableWithProjectSchema = (db: Database): void => {
+const rebuildSessionsTableWithProjectSchema = (db: Database, backupGuard: MigrationBackupGuard): void => {
   const hasSessions = tableExists(db, 'sessions');
   if (!hasSessions) {
     db.exec(SESSIONS_TABLE_SCHEMA_SQL);
@@ -286,6 +335,7 @@ const rebuildSessionsTableWithProjectSchema = (db: Database): void => {
     return;
   }
 
+  backupGuard.ensureBackupBeforeDestructiveMigration('sessions');
   console.log('Running migration: Rebuilding sessions table to project-based schema');
 
   const projectPathExpression = columnNames.includes('project_path')
@@ -482,19 +532,6 @@ const addSessionEffortColumn = (db: Database): void => {
   addColumnToTableIfNotExists(db, 'sessions', columnNames, 'effort', 'TEXT');
 };
 
-/**
- * Adds the reasoning-effort metadata columns to the custom-model library.
- *
- * Existing rows stay NULL on purpose: no effort levels were ever declared for
- * them, and a guessed list could offer levels the model rejects. Those models
- * keep hiding the composer's Reasoning section until the user declares levels.
- */
-const addProviderModelEffortColumns = (db: Database): void => {
-  const columnNames = getTableInfo(db, 'provider_models').map((column) => column.name);
-  addColumnToTableIfNotExists(db, 'provider_models', columnNames, 'effort_values', 'TEXT DEFAULT NULL');
-  addColumnToTableIfNotExists(db, 'provider_models', columnNames, 'effort_default', 'TEXT DEFAULT NULL');
-};
-
 const ensureProjectsForSessionPaths = (db: Database): void => {
   if (!tableExists(db, 'sessions')) {
     return;
@@ -596,7 +633,7 @@ const addWorkbenchAgentsEvolutionColumns = (db: Database): void => {
  * `(project_node_id, project_id, agent_id)` to the 4-column composite primary key
  * `(project_node_id, project_id, agent_node_id, agent_id)` inside a transaction without losing rows.
  */
-const upgradeWorkbenchProjectMembersPrimaryKey = (db: Database): void => {
+const upgradeWorkbenchProjectMembersPrimaryKey = (db: Database, backupGuard: MigrationBackupGuard): void => {
   if (!tableExists(db, 'workbench_project_members')) {
     return;
   }
@@ -619,6 +656,7 @@ const upgradeWorkbenchProjectMembersPrimaryKey = (db: Database): void => {
     return;
   }
 
+  backupGuard.ensureBackupBeforeDestructiveMigration('workbench_project_members');
   console.log(
     'Running migration: Rebuilding workbench_project_members table to 4-column primary key (project_node_id, project_id, agent_node_id, agent_id)',
   );
@@ -694,7 +732,7 @@ const upgradeWorkbenchProjectMembersPrimaryKey = (db: Database): void => {
  * `workbench_task_repos`, `workbench_task_sessions`, `workbench_task_checklist`,
  * and `workbench_task_artifacts` are never cascaded/dropped.
  */
-const upgradeWorkbenchTasksSchema = (db: Database): void => {
+const upgradeWorkbenchTasksSchema = (db: Database, backupGuard: MigrationBackupGuard): void => {
   if (!tableExists(db, 'workbench_tasks')) {
     db.exec(WORKBENCH_TASKS_TABLES_SCHEMA_SQL);
     return;
@@ -726,6 +764,7 @@ const upgradeWorkbenchTasksSchema = (db: Database): void => {
     return;
   }
 
+  backupGuard.ensureBackupBeforeDestructiveMigration('workbench_tasks');
   console.log('Running migration: Rebuilding workbench_tasks table for 5-state status CHECK constraint and assignee_agent_id');
   const assigneeExpr = hasAssigneeAgentId ? 'assignee_agent_id' : 'NULL';
   const sortOrderExpr = columnNames.includes('sort_order') ? 'COALESCE(sort_order, 0)' : '0';
@@ -857,6 +896,7 @@ const seedDefaultAgentTemplatesIfNeeded = (db: Database): void => {
 
 export const runMigrations = (db: Database) => {
   try {
+    const backupGuard = createMigrationBackupGuard(db);
     const usersTableInfo = db.prepare('PRAGMA table_info(users)').all() as { name: string }[];
     const userColumnNames = usersTableInfo.map((column) => column.name);
 
@@ -871,31 +911,17 @@ export const runMigrations = (db: Database) => {
     );
 
     db.exec(APP_CONFIG_TABLE_SCHEMA_SQL);
-    db.exec(USER_NOTIFICATION_PREFERENCES_TABLE_SCHEMA_SQL);
-    db.exec(VAPID_KEYS_TABLE_SCHEMA_SQL);
-    db.exec(PUSH_SUBSCRIPTIONS_TABLE_SCHEMA_SQL);
-    db.exec('CREATE INDEX IF NOT EXISTS idx_push_subscriptions_user_id ON push_subscriptions(user_id)');
-    db.exec(NOTIFICATION_CHANNEL_ENDPOINTS_TABLE_SCHEMA_SQL);
-    db.exec('CREATE INDEX IF NOT EXISTS idx_notification_channel_endpoints_user_channel ON notification_channel_endpoints(user_id, channel)');
-    db.exec('CREATE INDEX IF NOT EXISTS idx_notification_channel_endpoints_enabled ON notification_channel_endpoints(enabled)');
-    db.exec(PROVIDER_MODELS_TABLE_SCHEMA_SQL);
-    db.exec(`
-      CREATE INDEX IF NOT EXISTS idx_provider_models_provider_order
-      ON provider_models(provider, sort_order, id)
-    `);
-    addProviderModelEffortColumns(db);
     db.exec(USER_PREFERENCES_TABLE_SCHEMA_SQL);
-    db.exec(SESSION_DRAFTS_TABLE_SCHEMA_SQL);
     db.exec(SUPERSEDED_PROVIDER_SESSIONS_TABLE_SCHEMA_SQL);
     addSupersededTranscriptPathColumn(db);
     addSupersededReasonColumn(db);
 
     db.exec(PROJECTS_TABLE_SCHEMA_SQL);
-    rebuildProjectsTableWithPrimaryKeySchema(db);
+    rebuildProjectsTableWithPrimaryKeySchema(db, backupGuard);
 
     migrateLegacyWorkspaceTableIntoProjects(db);
-    rebuildSessionsTableWithProjectSchema(db);
-    migrateLegacySessionNames(db);
+    rebuildSessionsTableWithProjectSchema(db, backupGuard);
+    migrateLegacySessionNames(db, backupGuard);
     addProviderSessionIdMapping(db);
     addSessionModelColumn(db);
     addSessionEffortColumn(db);
@@ -903,7 +929,6 @@ export const runMigrations = (db: Database) => {
     // Create after legacy session-table repairs so the foreign key names the canonical app id.
     db.exec(SESSION_PINS_TABLE_SCHEMA_SQL);
     ensureProjectsForSessionPaths(db);
-    db.exec(SCHEDULED_MESSAGES_TABLE_SCHEMA_SQL);
     db.exec(GROUP_CHANNELS_TABLE_SCHEMA_SQL);
     addGroupChannelsAvatarColumn(db);
     addGroupChannelsProjectRefColumns(db);
@@ -913,10 +938,10 @@ export const runMigrations = (db: Database) => {
     addGroupMessagesAttachmentsJsonColumn(db);
     db.exec(GROUP_CURSORS_TABLE_SCHEMA_SQL);
     db.exec(WORKBENCH_TASKS_TABLES_SCHEMA_SQL);
-    upgradeWorkbenchTasksSchema(db);
+    upgradeWorkbenchTasksSchema(db, backupGuard);
     db.exec(WORKBENCH_AGENTS_TABLES_SCHEMA_SQL);
     addWorkbenchAgentsEvolutionColumns(db);
-    upgradeWorkbenchProjectMembersPrimaryKey(db);
+    upgradeWorkbenchProjectMembersPrimaryKey(db, backupGuard);
     seedDefaultAgentTemplatesIfNeeded(db);
     db.exec(IM_BRIDGE_TABLES_SCHEMA_SQL);
 
@@ -924,22 +949,25 @@ export const runMigrations = (db: Database) => {
     db.exec('CREATE INDEX IF NOT EXISTS idx_sessions_provider_session_id ON sessions(provider_session_id)');
     db.exec('CREATE INDEX IF NOT EXISTS idx_sessions_project_path ON sessions(project_path)');
     db.exec('CREATE INDEX IF NOT EXISTS idx_sessions_forked_from ON sessions(forked_from_session_id)');
-    // The due-message poll runs on a timer; without this it table-scans.
-    db.exec('CREATE INDEX IF NOT EXISTS idx_scheduled_messages_due ON scheduled_messages(status, scheduled_for)');
-    db.exec('CREATE INDEX IF NOT EXISTS idx_scheduled_messages_session ON scheduled_messages(session_id)');
     db.exec('CREATE INDEX IF NOT EXISTS idx_sessions_is_archived ON sessions(isArchived)');
     db.exec('CREATE INDEX IF NOT EXISTS idx_projects_is_starred ON projects(isStarred)');
     db.exec('CREATE INDEX IF NOT EXISTS idx_projects_is_archived ON projects(isArchived)');
 
-    db.exec('DROP INDEX IF EXISTS idx_session_names_lookup');
-    db.exec('DROP INDEX IF EXISTS idx_sessions_workspace_path');
-    db.exec('DROP INDEX IF EXISTS idx_workspace_original_paths_is_starred');
-    db.exec('DROP INDEX IF EXISTS idx_workspace_original_paths_workspace_id');
-
     if (tableExists(db, 'workspace_original_paths')) {
-      console.log('Running migration: Dropping legacy workspace_original_paths table');
-      db.exec('DROP TABLE workspace_original_paths');
+      backupGuard.ensureBackupBeforeDestructiveMigration('workspace_original_paths');
     }
+    const dropLegacyObjects = db.transaction(() => {
+      db.exec('DROP INDEX IF EXISTS idx_session_names_lookup');
+      db.exec('DROP INDEX IF EXISTS idx_sessions_workspace_path');
+      db.exec('DROP INDEX IF EXISTS idx_workspace_original_paths_is_starred');
+      db.exec('DROP INDEX IF EXISTS idx_workspace_original_paths_workspace_id');
+
+      if (tableExists(db, 'workspace_original_paths')) {
+        console.log('Running migration: Dropping legacy workspace_original_paths table');
+        db.exec('DROP TABLE workspace_original_paths');
+      }
+    });
+    dropLegacyObjects();
 
     db.exec(LAST_SCANNED_AT_SQL);
     console.log('Database migrations completed successfully');
