@@ -16,7 +16,6 @@ use crate::config::{
 };
 
 const MAX_LOG_BYTES: u64 = 10 * 1024 * 1024;
-const MAX_TASKS_TO_PROBE: usize = 64;
 
 #[cfg(unix)]
 static ACTIVE_CHILD_PGID: AtomicI32 = AtomicI32::new(0);
@@ -598,14 +597,18 @@ pub fn check_health(port: u16, timeout: Duration) -> bool {
 }
 
 #[derive(Debug, Deserialize)]
-struct DispatchStatusResponse {
+struct GroupMembersResponse {
     #[serde(default)]
-    sessions: Vec<DispatchSessionItem>,
+    members: Vec<GroupMemberItem>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct DispatchSessionItem {
+struct GroupMemberItem {
+    #[serde(default)]
+    member_id: Option<String>,
+    #[serde(default)]
+    task_id: Option<String>,
     #[serde(default)]
     session_id: Option<String>,
     #[serde(default)]
@@ -615,88 +618,90 @@ struct DispatchSessionItem {
     #[serde(default)]
     busy: bool,
     #[serde(default)]
-    attached_clients: usize,
-    #[serde(default)]
     state: Option<String>,
 }
 
-/// Probes active and busy managed PTY sessions using the existing `/api/tasks/:taskId/dispatch`
-/// endpoint authenticated with `~/.cloudcli/local-dispatch-token`.
+fn summarize_active_members(members: &[GroupMemberItem]) -> (usize, bool) {
+    let mut active_keys: HashSet<String> = HashSet::new();
+    let mut any_busy = false;
+
+    for item in members {
+        let is_running_state = item
+            .state
+            .as_deref()
+            .map(|s| s.eq_ignore_ascii_case("running"))
+            .unwrap_or(false);
+        let is_active = item.alive || item.busy || is_running_state;
+        if is_active {
+            let key = item
+                .pty_key
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    item.session_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                })
+                .or_else(|| {
+                    item.member_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                })
+                .map(str::to_string)
+                .unwrap_or_else(|| {
+                    format!(
+                        "{}-anon-{}",
+                        item.task_id.as_deref().unwrap_or("member"),
+                        active_keys.len()
+                    )
+                });
+            active_keys.insert(key);
+        }
+        if item.busy || is_running_state {
+            any_busy = true;
+        }
+    }
+
+    (active_keys.len(), any_busy)
+}
+
+fn probe_active_sessions_at(port: u16, token: &str) -> (usize, bool) {
+    if token.trim().is_empty() {
+        return (0, false);
+    }
+
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_millis(400))
+        .timeout_read(Duration::from_millis(800))
+        .timeout(Duration::from_millis(1000))
+        .build();
+
+    let url = format!("http://127.0.0.1:{port}/api/group/members?scope=local");
+    let Ok(resp) = agent.get(&url).set("X-Dispatch-Token", token).call() else {
+        return (0, false);
+    };
+    if resp.status() != 200 {
+        return (0, false);
+    }
+    let Ok(payload) = resp.into_json::<GroupMembersResponse>() else {
+        return (0, false);
+    };
+
+    summarize_active_members(&payload.members)
+}
+
+/// Probes active and busy managed PTY sessions using a single request to
+/// `GET /api/group/members?scope=local` authenticated with `X-Dispatch-Token`.
 /// Safely degrades to `(0, false)` on any error without affecting server health reporting.
 pub fn probe_active_sessions(cfg: &DesktopConfig) -> (usize, bool) {
     let token = match fs::read_to_string(dispatch_token_path()) {
         Ok(raw) => raw.trim().to_string(),
         Err(_) => return (0, false),
     };
-    if token.is_empty() {
-        return (0, false);
-    }
-
-    let Some(workspace) = cfg.workspace_dir.as_deref() else {
-        return (0, false);
-    };
-    let tasks_dir = Path::new(workspace).join("tasks");
-    let Ok(entries) = fs::read_dir(&tasks_dir) else {
-        return (0, false);
-    };
-
-    let mut task_ids = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() && path.join("task.yaml").is_file() {
-            if let Some(name) = entry.file_name().to_str() {
-                if !name.starts_with('.') {
-                    task_ids.push(name.to_string());
-                }
-            }
-        }
-        if task_ids.len() >= MAX_TASKS_TO_PROBE {
-            break;
-        }
-    }
-
-    if task_ids.is_empty() {
-        return (0, false);
-    }
-
-    let agent = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_millis(400))
-        .timeout_read(Duration::from_millis(600))
-        .timeout(Duration::from_millis(800))
-        .build();
-
-    let mut active_keys: HashSet<String> = HashSet::new();
-    let mut any_busy = false;
-
-    for task_id in task_ids {
-        let url = format!("http://127.0.0.1:{}/api/tasks/{task_id}/dispatch", cfg.port);
-        let Ok(resp) = agent.get(&url).set("X-Dispatch-Token", &token).call() else {
-            continue;
-        };
-        let Ok(payload) = resp.into_json::<DispatchStatusResponse>() else {
-            continue;
-        };
-        for item in payload.sessions {
-            let is_running_state = item
-                .state
-                .as_deref()
-                .map(|s| s.eq_ignore_ascii_case("running"))
-                .unwrap_or(false);
-            let is_active = item.alive || item.attached_clients > 0 || item.busy || is_running_state;
-            if is_active {
-                let key = item
-                    .pty_key
-                    .or(item.session_id)
-                    .unwrap_or_else(|| format!("{task_id}-anon-{}", active_keys.len()));
-                active_keys.insert(key);
-            }
-            if item.busy || is_running_state {
-                any_busy = true;
-            }
-        }
-    }
-
-    (active_keys.len(), any_busy)
+    probe_active_sessions_at(cfg.port, &token)
 }
 
 fn rotate_log_if_needed(path: &Path) {
@@ -753,4 +758,131 @@ fn build_augmented_path(node_dir: Option<&Path>) -> String {
     std::env::join_paths(paths)
         .map(|os| os.to_string_lossy().to_string())
         .unwrap_or_else(|_| std::env::var("PATH").unwrap_or_default())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Write as IoWrite};
+    use std::net::TcpListener;
+
+    #[test]
+    fn summarize_active_members_counts_alive_busy_and_running_states() {
+        let members = vec![
+            GroupMemberItem {
+                member_id: Some("local:task-a:sess-1".to_string()),
+                task_id: Some("task-a".to_string()),
+                session_id: Some("sess-1".to_string()),
+                pty_key: Some("pty-1".to_string()),
+                alive: true,
+                busy: false,
+                state: Some("idle".to_string()),
+            },
+            // Duplicate pty_key should deduplicate active count while still propagating busy state.
+            GroupMemberItem {
+                member_id: Some("local:task-a:sess-1-dup".to_string()),
+                task_id: Some("task-a".to_string()),
+                session_id: Some("sess-1".to_string()),
+                pty_key: Some("pty-1".to_string()),
+                alive: true,
+                busy: true,
+                state: Some("idle".to_string()),
+            },
+            GroupMemberItem {
+                member_id: Some("local:task-b:sess-2".to_string()),
+                task_id: Some("task-b".to_string()),
+                session_id: Some("sess-2".to_string()),
+                pty_key: None,
+                alive: false,
+                busy: false,
+                state: Some("Running".to_string()),
+            },
+            GroupMemberItem {
+                member_id: Some("local:task-c:sess-3".to_string()),
+                task_id: Some("task-c".to_string()),
+                session_id: Some("sess-3".to_string()),
+                pty_key: Some("pty-3".to_string()),
+                alive: false,
+                busy: false,
+                state: Some("exited".to_string()),
+            },
+        ];
+
+        assert_eq!(summarize_active_members(&members), (2, true));
+
+        let idle_only = vec![GroupMemberItem {
+            member_id: Some("local:task-a:sess-1".to_string()),
+            task_id: Some("task-a".to_string()),
+            session_id: Some("sess-1".to_string()),
+            pty_key: Some("pty-1".to_string()),
+            alive: true,
+            busy: false,
+            state: Some("idle".to_string()),
+        }];
+        assert_eq!(summarize_active_members(&idle_only), (1, false));
+    }
+
+    #[test]
+    fn probe_active_sessions_at_queries_group_members_with_dispatch_token() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback test listener");
+        let port = listener.local_addr().expect("local addr").port();
+
+        let server_thread = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept request");
+            let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
+            let mut request_line = String::new();
+            reader.read_line(&mut request_line).expect("read request line");
+
+            let mut dispatch_header = None;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).expect("read header line");
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    break;
+                }
+                if let Some((k, v)) = trimmed.split_once(':') {
+                    if k.eq_ignore_ascii_case("x-dispatch-token") {
+                        dispatch_header = Some(v.trim().to_string());
+                    }
+                }
+            }
+
+            let body = r#"{"members":[{"memberId":"local:_friday:s1","taskId":"_friday","sessionId":"s1","ptyKey":"pty-s1","alive":true,"busy":true,"state":"running"},{"memberId":"local:t2:s2","taskId":"t2","sessionId":"s2","alive":true,"busy":false,"state":"idle"},{"memberId":"local:t3:s3","taskId":"t3","sessionId":"s3","alive":false,"busy":false,"state":"exited"}]}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(response.as_bytes()).expect("write response");
+            (request_line, dispatch_header)
+        });
+
+        let result = probe_active_sessions_at(port, "test-dispatch-secret");
+        let (request_line, dispatch_header) = server_thread.join().expect("join server thread");
+
+        assert!(
+            request_line.starts_with("GET /api/group/members?scope=local HTTP/"),
+            "unexpected request line: {request_line}"
+        );
+        assert_eq!(dispatch_header.as_deref(), Some("test-dispatch-secret"));
+        assert_eq!(result, (2, true));
+    }
+
+    #[test]
+    fn probe_active_sessions_at_returns_zero_on_unauthorized_or_empty_token() {
+        assert_eq!(probe_active_sessions_at(3001, "   "), (0, false));
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback test listener");
+        let port = listener.local_addr().expect("local addr").port();
+
+        let server_thread = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept request");
+            let response = "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            let _ = stream.write_all(response.as_bytes());
+        });
+
+        assert_eq!(probe_active_sessions_at(port, "bad-token"), (0, false));
+        let _ = server_thread.join();
+    }
 }

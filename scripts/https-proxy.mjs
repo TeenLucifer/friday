@@ -4,6 +4,10 @@ import { readFileSync } from 'node:fs';
 
 const config = JSON.parse(readFileSync(process.argv[2], 'utf8'));
 const target = new URL(config.target);
+const listenHost =
+  (typeof config.host === 'string' && config.host.trim()) ||
+  (typeof process.env.HTTPS_PROXY_HOST === 'string' && process.env.HTTPS_PROXY_HOST.trim()) ||
+  '127.0.0.1';
 const agent = new http.Agent({ keepAlive: true });
 const upstreamOptions = (request) => ({ hostname: target.hostname, port: target.port, path: request.url, method: request.method, headers: request.headers, agent });
 const server = https.createServer({ key: readFileSync(config.key), cert: readFileSync(config.cert) }, (request, response) => {
@@ -15,7 +19,7 @@ const server = https.createServer({ key: readFileSync(config.key), cert: readFil
     });
     result.pipe(response);
   });
-  upstream.on('error', () => { if (!response.headersSent) response.writeHead(502); response.end('CloudCLI backend unavailable'); });
+  upstream.on('error', () => { if (!response.headersSent) response.writeHead(502); response.end('FRIDAY backend unavailable'); });
   request.on('aborted', () => upstream.destroy());
   request.pipe(upstream);
 });
@@ -37,4 +41,4 @@ server.on('upgrade', (request, socket, head) => {
   socket.on('error', () => upstream.destroy());
   upstream.end();
 });
-server.listen(config.port, '0.0.0.0', () => process.stdout.write(`CloudCLI HTTPS listening on ${config.port}\n`));
+server.listen(config.port, listenHost, () => process.stdout.write(`FRIDAY HTTPS listening on ${listenHost}:${config.port}\n`));

@@ -46,6 +46,8 @@
       "src/modules/**/*.ts",
       "src/modules/**/*.tsx",
       "src/shared/*.ts",
+      "src/shared/folder-browser/**/*.ts",
+      "src/shared/folder-browser/**/*.tsx",
       "src/shared/hooks/**/*.ts",
       "src/shared/hooks/**/*.tsx",
       "src/shared/context/**/*.ts",
@@ -66,13 +68,7 @@
       },
       {
         "type": "backend-shared-utils",
-        "pattern": [
-          "server/shared/utils.{js,ts}",
-          "server/shared/frontmatter.ts",
-          "server/shared/claude-cli-path.ts",
-          "server/shared/image-attachments.ts",
-          "server/shared/message-unification.ts"
-        ],
+        "pattern": "server/shared/*.{js,ts}",
         "mode": "file"
       },
       {
@@ -88,25 +84,17 @@
       },
       {
         "type": "frontend-shared-file",
-        "pattern": [
-          "src/shared/utils.ts",
-          "src/shared/constants.ts",
-          "src/shared/api.ts",
-          "src/shared/uiPreferences.ts",
-          "src/shared/selectedProvider.ts",
-          "src/shared/authToken.ts",
-          "src/shared/voiceConfig.ts",
-          "src/shared/codeEditorSettings.ts",
-          "src/shared/userSettings.ts",
-          "src/shared/chatDrafts.ts",
-          "src/shared/syntaxHighlighter.ts",
-          "src/shared/nodeRouting.ts"
-        ],
+        "pattern": "src/shared/*.{ts,tsx}",
         "mode": "file"
       },
       {
         "type": "frontend-shared-folder",
-        "pattern": ["src/shared/hooks", "src/shared/context", "src/shared/ui"],
+        "pattern": [
+          "src/shared/folder-browser",
+          "src/shared/hooks",
+          "src/shared/context",
+          "src/shared/ui"
+        ],
         "mode": "folder"
       },
       {
@@ -195,6 +183,8 @@
         "src/modules/**/*.ts",
         "src/modules/**/*.tsx",
         "src/shared/*.ts",
+        "src/shared/folder-browser/**/*.ts",
+        "src/shared/folder-browser/**/*.tsx",
         "src/shared/hooks/**/*.ts",
         "src/shared/hooks/**/*.tsx",
         "src/shared/context/**/*.ts",

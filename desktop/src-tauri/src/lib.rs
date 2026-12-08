@@ -161,7 +161,7 @@ pub fn run() {
                     tick = tick.wrapping_add(1);
                     let anim_phase = tick % 2 == 0;
 
-                    // Full HTTP health + dispatch probe every ~2.8s (4 ticks), lightweight animation refresh every tick when busy.
+                    // Full HTTP health + active-session probe every ~2.8s (4 ticks), lightweight animation refresh every tick when busy.
                     let should_probe = tick % 4 == 0;
                     if should_probe {
                         sync_snapshot_and_tray(&monitor_handle, anim_phase);

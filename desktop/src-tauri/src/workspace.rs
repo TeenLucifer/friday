@@ -4,6 +4,8 @@ use std::path::Path;
 
 use chrono::Utc;
 
+use crate::config::{config_dir, desktop_config_path};
+
 /// Result of idempotent workspace initialization.
 #[derive(Debug, Default)]
 pub struct InitSummary {
@@ -71,40 +73,20 @@ fn write_if_missing(path: &Path, content: &str) -> Result<bool, String> {
 }
 
 fn build_friday_agents_template(display_root: &str, port: u16) -> String {
-    let cwd_json = display_root.replace('\\', "/");
-    let dispatch_url = format!("http://127.0.0.1:{port}/api/tasks/<taskId>/dispatch");
+    let data_dir = config_dir().display().to_string();
 
     #[cfg(windows)]
-    let (friday_dir, tasks_glob, root_agents, token_hint, dispatch_example) = (
+    let (friday_dir, tasks_glob, root_agents) = (
         format!(r"{display_root}\tasks\_friday"),
         format!(r"{display_root}\tasks\*"),
         format!(r"{display_root}\AGENTS.md"),
-        "`$env:USERPROFILE\\.cloudcli\\local-dispatch-token`",
-        format!(
-            "```powershell\n\
-             $token = (Get-Content \"$env:USERPROFILE\\.cloudcli\\local-dispatch-token\" -Raw).Trim()\n\
-             $body = @{{ provider = 'agy'; cwd = '{cwd_json}'; prompt = '你的指令' }} | ConvertTo-Json -Compress\n\
-             Invoke-RestMethod -Method Post -Uri \"{dispatch_url}\" `\n\
-               -Headers @{{ 'X-Dispatch-Token' = $token }} -ContentType 'application/json; charset=utf-8' -Body $body\n\
-             ```"
-        ),
     );
 
     #[cfg(not(windows))]
-    let (friday_dir, tasks_glob, root_agents, token_hint, dispatch_example) = (
+    let (friday_dir, tasks_glob, root_agents) = (
         format!("{display_root}/tasks/_friday"),
         format!("{display_root}/tasks/*"),
         format!("{display_root}/AGENTS.md"),
-        "`~/.cloudcli/local-dispatch-token`",
-        format!(
-            "```bash\n\
-             TOKEN=\"$(cat ~/.cloudcli/local-dispatch-token)\"\n\
-             curl -sS -X POST \"{dispatch_url}\" \\\n\
-               -H \"Content-Type: application/json\" \\\n\
-               -H \"X-Dispatch-Token: ${{TOKEN}}\" \\\n\
-               -d '{{\"provider\":\"agy\",\"cwd\":\"{cwd_json}\",\"prompt\":\"你的指令\"}}'\n\
-             ```"
-        ),
     );
 
     format!(
@@ -113,13 +95,14 @@ fn build_friday_agents_template(display_root: &str, port: u16) -> String {
          ## 启动习惯\n\n\
          - 新会话启动时先读同目录的 `memory.md`，了解用户偏好与近期重点，同时遵循上级 `{root_agents}` 的工作区规范。\n\
          - 用户的新偏好、长期上下文与跨任务重点，随时更新沉淀回 `memory.md`（严禁写入明文 API Key / Token）。\n\n\
-         ## 统筹与派活方式\n\n\
+         ## MCP 协作与派活方式\n\n\
+         - 本地工作台地址：`http://friday.localhost:{port}`，数据与配置目录：`{data_dir}`。\n\
          - 你拥有全局视角：可直接查看 `{tasks_glob}`（`task.yaml` / `README.md`）与各业务仓库状态。\n\
-         - 需要专项编码或独立推进某个任务时，统一通过本机托管 PTY 派活接口（`{dispatch_url}` + {token_hint} 请求头 `X-Dispatch-Token`）拉起或复用交互式 PTY。\n\n\
-         ### 派活调用示例\n\n\
-         {dispatch_example}\n\n\
+         - **群聊协作与唤醒成员**（`friday-group` MCP）：通过 `send_group_message` 在主群/项目群或私聊频道派活并 `@` 目标成员，使用 `read_group_messages` 与 `list_group_members` 跟踪上下文和在线状态。\n\
+         - **任务与看板管理**（`friday-tasks` MCP）：使用 `list_tasks` / `get_task` / `create_task` / `update_task` / `attach_task_artifact` 拆分子任务、同步状态与登记交付产物。\n\
+         - **成员与角色编制**（`friday-agents` MCP）：使用 `list_agents` / `get_agent` / `create_agent` / `update_agent` / `bind_project_member` 管理团队成员与项目绑定。\n\n\
          ## 确认红线\n\n\
-         - **可直接执行**：只读巡检本地任务/仓库，创建或更新任务目录、`README.md`、`task.yaml` 以及本目录 `memory.md`。\n\
+         - **可直接执行**：只读巡检本地任务/仓库，通过 MCP 查询或维护任务看板、`README.md`、`task.yaml` 以及本目录 `memory.md`。\n\
          - **必须先征求用户确认**：修改业务仓库代码前的方案确认、外发消息或修改外部平台状态、Git 提交/推送或删除文件/任务。\n"
     )
 }
@@ -136,6 +119,7 @@ fn build_friday_memory_template(display_root: &str) -> String {
 }
 
 fn build_root_agents_template(display_root: &str, port: u16) -> String {
+    let config_file = desktop_config_path().display().to_string();
     format!(
         "# Workbench：Agent 统一工作区\n\n\
          本目录（`{display_root}`）是 FRIDAY 桌面端托管的 Agent 统一工作区。按任务组织工作，仓库可平铺在根目录，任务统一放在 `tasks/` 下。\n\n\
@@ -154,10 +138,53 @@ fn build_root_agents_template(display_root: &str, port: u16) -> String {
          ```\n\n\
          ## 本地工作台服务\n\n\
          - 访问地址：`http://friday.localhost:{port}`\n\
-         - 配置文件：`~/.cloudcli/desktop.json`\n\n\
+         - 配置文件：`{config_file}`\n\n\
          ## 工作约定\n\n\
          - 区分「讨论方案」与「动手执行」，未明确授权不提前修改业务代码或删除文件。\n\
          - 未经明确要求不执行 `git commit` 或 `git push`。\n\
          - 每个任务目录下的 `task.yaml` 记录元数据，不覆盖手写的 `README.md`。\n"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn initialize_workspace_writes_mcp_templates_and_never_overwrites_existing_files() {
+        let unique = format!(
+            "friday-ws-test-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        );
+        let ws_dir = std::env::temp_dir().join(unique);
+        fs::create_dir_all(&ws_dir).expect("create temp workspace");
+
+        let summary = initialize_workspace(&ws_dir, 3001).expect("initialize workspace");
+        assert_eq!(summary.created_files.len(), 4);
+
+        let friday_agents =
+            fs::read_to_string(ws_dir.join("tasks/_friday/AGENTS.md")).expect("read friday AGENTS.md");
+        assert!(friday_agents.contains("friday-group"));
+        assert!(friday_agents.contains("friday-tasks"));
+        assert!(friday_agents.contains("friday-agents"));
+        assert!(!friday_agents.contains("/api/tasks/<taskId>/dispatch"));
+        assert!(!friday_agents.contains("local-dispatch-token"));
+
+        let root_agents = fs::read_to_string(ws_dir.join("AGENTS.md")).expect("read root AGENTS.md");
+        let expected_cfg = desktop_config_path().display().to_string();
+        assert!(root_agents.contains(&expected_cfg));
+        assert!(root_agents.contains("http://friday.localhost:3001"));
+
+        // Second run must be completely idempotent and never clobber user edits.
+        fs::write(ws_dir.join("AGENTS.md"), "# custom").expect("write custom AGENTS.md");
+        let second = initialize_workspace(&ws_dir, 3001).expect("second initialize");
+        assert!(second.created_files.is_empty());
+        assert_eq!(
+            fs::read_to_string(ws_dir.join("AGENTS.md")).expect("read preserved AGENTS.md"),
+            "# custom"
+        );
+
+        let _ = fs::remove_dir_all(&ws_dir);
+    }
 }

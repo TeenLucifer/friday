@@ -1,0 +1,17 @@
+{
+  "extends": "./tsconfig.json",
+  "exclude": [
+    "../dist",
+    "../dist-server",
+    "../dist-server.next",
+    "../dist-server.old",
+    "../node_modules",
+    "../src",
+    "./**/tests/**",
+    "./**/*.test.ts",
+    "./**/*.test.js",
+    "../shared/**/tests/**",
+    "../shared/**/*.test.ts",
+    "../shared/**/*.test.js"
+  ]
+}

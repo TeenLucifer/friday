@@ -140,13 +140,25 @@ pub fn dispatch_token_path() -> PathBuf {
     config_dir().join("local-dispatch-token")
 }
 
+#[cfg(any(windows, test))]
+fn resolve_windows_default_workspace_dir(home: &Path, existing_d_workbench: &Path) -> PathBuf {
+    if existing_d_workbench.is_dir() {
+        return existing_d_workbench.to_path_buf();
+    }
+    home.join("workbench")
+}
+
 pub fn suggested_default_workspace_dir() -> PathBuf {
     #[cfg(windows)]
     {
-        let d_workbench = PathBuf::from(r"D:\workbench");
-        if d_workbench.exists() || Path::new(r"D:\").exists() {
-            return d_workbench;
-        }
+        let home = std::env::var("USERPROFILE")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(dirs::home_dir)
+            .unwrap_or_else(|| PathBuf::from("."));
+        return resolve_windows_default_workspace_dir(&home, Path::new(r"D:\workbench"));
     }
     #[cfg(unix)]
     if let Ok(home) = std::env::var("HOME") {
@@ -160,7 +172,7 @@ pub fn suggested_default_workspace_dir() -> PathBuf {
         .join("workbench")
 }
 
-/// Loads `~/.cloudcli/desktop.json` (falling back to `~/.cloudcli/config.json` for compatibility).
+/// Loads `<config_dir>/desktop.json` (falling back to `<config_dir>/config.json` for compatibility).
 /// Also applies optional `FRIDAY_PORT` / `FRIDAY_WORKSPACE_DIR` env overrides without clobbering disk unless saved.
 pub fn load_config() -> DesktopConfig {
     let mut cfg = read_json_file(&desktop_config_path())
@@ -205,7 +217,7 @@ fn read_json_file(path: &Path) -> Option<DesktopConfig> {
     serde_json::from_str::<DesktopConfig>(&raw).ok()
 }
 
-/// Persists config to `~/.cloudcli/desktop.json` (and mirrors `workspaceDir`/`port` into `config.json` only if absent).
+/// Persists config to `<config_dir>/desktop.json`.
 pub fn save_config(cfg: &DesktopConfig) -> Result<(), String> {
     let dir = config_dir();
     fs::create_dir_all(&dir).map_err(|e| format!("Failed to create config dir: {e}"))?;
@@ -268,11 +280,11 @@ mod tests {
     #[test]
     fn workbench_url_preserves_custom_host_and_port() {
         let cfg = DesktopConfig {
-            host: "10.10.24.218".to_string(),
+            host: "192.0.2.10".to_string(),
             port: 3019,
             ..DesktopConfig::default()
         };
-        assert_eq!(workbench_url(&cfg), "http://10.10.24.218:3019");
+        assert_eq!(workbench_url(&cfg), "http://192.0.2.10:3019");
 
         let cfg_domain = DesktopConfig {
             host: "  dev.friday.local  ".to_string(),
@@ -382,5 +394,35 @@ mod tests {
         assert_eq!(infer_dev_source_dir(&ws), Some(ws.join("friday")));
 
         let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn resolve_windows_default_workspace_dir_only_reuses_existing_d_workbench() {
+        let unique = format!(
+            "friday-winws-test-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        );
+        let root = std::env::temp_dir().join(unique);
+        let fake_home = root.join("home");
+        let fake_d_drive = root.join("D");
+        let fake_d_workbench = fake_d_drive.join("workbench");
+        fs::create_dir_all(&fake_home).expect("create fake home");
+        fs::create_dir_all(&fake_d_drive).expect("create fake D drive");
+
+        // Even when D:\ exists, default to home/workbench unless D:\workbench itself exists.
+        assert_eq!(
+            resolve_windows_default_workspace_dir(&fake_home, &fake_d_workbench),
+            fake_home.join("workbench")
+        );
+
+        // Once D:\workbench exists as a directory, reuse it.
+        fs::create_dir_all(&fake_d_workbench).expect("create fake D:\\workbench");
+        assert_eq!(
+            resolve_windows_default_workspace_dir(&fake_home, &fake_d_workbench),
+            fake_d_workbench
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

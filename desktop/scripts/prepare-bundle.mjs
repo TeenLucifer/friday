@@ -16,6 +16,7 @@
  * Cross-platform: works on macOS (arm64/x64) and Windows (x64/arm64).
  */
 
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
@@ -44,9 +45,6 @@ const EXCLUDED_OPTIONAL_PREFIXES = INCLUDE_EMBEDDED_AGENT_BINARIES
       '@openai/codex-darwin-',
       '@openai/codex-linux-',
       '@openai/codex-win32-',
-      '@anthropic-ai/claude-agent-sdk-darwin-',
-      '@anthropic-ai/claude-agent-sdk-linux-',
-      '@anthropic-ai/claude-agent-sdk-win32-',
     ];
 
 function pathExists(p) {
@@ -84,6 +82,72 @@ async function downloadFile(urls, destPath) {
   throw new Error(`Failed to download standalone Node.js ${NODE_VERSION}: ${lastErr?.message}`);
 }
 
+async function downloadText(urls, label) {
+  let lastErr = null;
+  for (const url of urls) {
+    log(`Downloading ${label} from ${url} ...`);
+    try {
+      const res = await fetch(url, { redirect: 'follow' });
+      if (!res.ok) {
+        throw new Error(`HTTP ${res.status} ${res.statusText}`);
+      }
+      return await res.text();
+    } catch (err) {
+      lastErr = err;
+      log(`Download failed (${err.message}), trying next mirror...`);
+    }
+  }
+  throw new Error(`Failed to download ${label} for Node.js ${NODE_VERSION}: ${lastErr?.message}`);
+}
+
+function parseExpectedSha256(shasumsText, archiveName) {
+  for (const rawLine of shasumsText.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const match = line.match(/^([0-9a-fA-F]{64})\s+\*?(.+)$/);
+    if (match && match[2].trim() === archiveName) {
+      return match[1].toLowerCase();
+    }
+  }
+  return null;
+}
+
+async function computeFileSha256(filePath) {
+  const data = await fsp.readFile(filePath);
+  return crypto.createHash('sha256').update(data).digest('hex');
+}
+
+async function verifyNodeArchiveChecksum(archivePath, archiveName) {
+  const shasumsPath = path.join(cacheDir, `SHASUMS256-${NODE_VERSION}.txt`);
+  let shasumsText;
+  if (pathExists(shasumsPath)) {
+    shasumsText = await fsp.readFile(shasumsPath, 'utf8');
+  } else {
+    const shasumUrls = [
+      `https://nodejs.org/dist/${NODE_VERSION}/SHASUMS256.txt`,
+      `https://npmmirror.com/mirrors/node/${NODE_VERSION}/SHASUMS256.txt`,
+    ];
+    shasumsText = await downloadText(shasumUrls, 'SHASUMS256.txt');
+    await fsp.mkdir(cacheDir, { recursive: true });
+    await fsp.writeFile(shasumsPath, shasumsText, 'utf8');
+  }
+
+  const expected = parseExpectedSha256(shasumsText, archiveName);
+  if (!expected) {
+    throw new Error(`Entry "${archiveName}" not found in SHASUMS256.txt for Node.js ${NODE_VERSION}`);
+  }
+
+  const actual = await computeFileSha256(archivePath);
+  if (actual !== expected) {
+    await fsp.rm(archivePath, { force: true });
+    throw new Error(
+      `SHA-256 checksum mismatch for ${archiveName}: expected ${expected}, got ${actual}`,
+    );
+  }
+
+  log(`Verified SHA-256 checksum for ${archiveName} (${actual.slice(0, 12)}...)`);
+}
+
 async function prepareNodeBinary() {
   await fsp.mkdir(binOutDir, { recursive: true });
   const targetBin = path.join(binOutDir, PLATFORM === 'win32' ? 'node.exe' : 'node');
@@ -111,6 +175,8 @@ async function prepareNodeBinary() {
         ];
         await downloadFile(urls, cachedArchive);
       }
+
+      await verifyNodeArchiveChecksum(cachedArchive, archiveName);
 
       const extractTmp = path.join(cacheDir, `.extract-${Date.now()}`);
       await fsp.mkdir(extractTmp, { recursive: true });
@@ -362,7 +428,7 @@ async function copyAppAssets() {
     const src = path.join(repoRoot, required);
     if (!pathExists(src)) {
       throw new Error(
-        `Missing required build directory: ${src}. Run 'npm run build' in claudecodeui first.`,
+        `Missing required build directory: ${src}. Run 'npm run build' in the FRIDAY repository root first.`,
       );
     }
     await fsp.cp(src, path.join(appOutDir, required), {

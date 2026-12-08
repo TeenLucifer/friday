@@ -23,7 +23,7 @@ const tauriConf = JSON.parse(
 
 const BUNDLE_ID = tauriConf.identifier || 'com.friday.workbench';
 const PRODUCT_NAME = tauriConf.productName || 'FRIDAY';
-const VERSION = tauriConf.version || '0.1.0';
+const VERSION = tauriConf.version || '2.0.0';
 const DEFAULT_APP_PATH = path.join(
   desktopDir,
   'src-tauri',

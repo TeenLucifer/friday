@@ -1106,13 +1106,13 @@ mod tests {
         );
 
         let custom_cfg = DesktopConfig {
-            host: "10.10.24.218".to_string(),
+            host: "192.0.2.10".to_string(),
             port: 3019,
             ..DesktopConfig::default()
         };
         assert_eq!(
             build_notification_url(&custom_cfg, &full),
-            "http://10.10.24.218:3019/?openGroup=1&channelId=project%3Alocal%3Atask-management&messageId=99&taskId=task%20management%2Fv1&sessionId=abc-123&nodeId=win-node"
+            "http://192.0.2.10:3019/?openGroup=1&channelId=project%3Alocal%3Atask-management&messageId=99&taskId=task%20management%2Fv1&sessionId=abc-123&nodeId=win-node"
         );
     }
 

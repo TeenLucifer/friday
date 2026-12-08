@@ -3,23 +3,21 @@
  * Reproducible icon generator for Friday Desktop (星期五).
  *
  * Generates:
- * 1. Crisp 1x (24x24) and 2x (48x48) pixel Poké Ball tray icons for BOTH dark & light system bars
- *    across 4 states:
+ * 1. Crisp 2x (48x48) pixel Poké Ball tray icons for BOTH dark & light system bars
+ *    across 4 states (loaded by `src-tauri/src/tray.rs`):
  *      - running       (upright pixel red-white Poké Ball + green status dot)
  *      - busy_1        (left-tilted wobbling Poké Ball + glowing yellow center button & yellow dot)
  *      - busy_2        (right-tilted wobbling Poké Ball + glowing yellow center button & yellow dot)
  *      - stopped       (muted monochrome gray stationary Poké Ball, no status dot)
  *    Rendered with a zero-antialiasing pure-Node PNG encoder directly from 16x16 pixel matrices
- *    so every pixel edge stays razor-sharp on 1x and Retina/HiDPI displays.
+ *    so every pixel edge stays razor-sharp on Retina/HiDPI displays.
  *
- * 2. App icons from Version A (dark geek) and Version B (light classic) with centered crisp
- *    pixel red-white Poké Ball emblem:
+ * 2. App icons from Version A (dark geek) with centered crisp pixel red-white Poké Ball emblem
+ *    (referenced by `src-tauri/tauri.conf.json`):
  *      - Source SVG + 1024x1024 master PNGs in desktop/assets/
- *      - PNG set: 32x32, 128x128, 128x128@2x, icon.png (512), app-icon-dark.png, app-icon-light.png
- *      - macOS .icns: icon.icns (dark fallback) & icon-light.icns (light)
- *      - macOS Assets.xcassets/AppIcon.appiconset (light=Version B, dark=Version A)
- *        + compiled Assets.car automatically when full Xcode `actool` is available
- *      - Windows .ico: icon.ico (dark fallback) & icon-light.ico (light)
+ *      - PNG set: 32x32, 128x128, 128x128@2x
+ *      - macOS .icns: icon.icns
+ *      - Windows .ico: icon.ico
  */
 
 import fs from 'node:fs';
@@ -443,12 +441,10 @@ async function generateTrayIcons() {
   ];
 
   for (const v of variants) {
-    const png1x = renderTrayIconPng({ ...v, scale: 1 });
     const png2x = renderTrayIconPng({ ...v, scale: 2 });
-    await fsp.writeFile(path.join(trayOutDir, `${v.name}.png`), png1x);
     await fsp.writeFile(path.join(trayOutDir, `${v.name}@2x.png`), png2x);
   }
-  console.log(`[icons] Generated ${variants.length * 2} Poké Ball tray PNG icons (1x 24x24 & 2x 48x48) in src-tauri/icons/tray/`);
+  console.log(`[icons] Generated ${variants.length} Poké Ball tray PNG icons (2x 48x48) in src-tauri/icons/tray/`);
 }
 
 // ---------------------------------------------------------------------------
@@ -624,87 +620,6 @@ async function buildIco(srcPng, outIcoPath) {
   await fsp.writeFile(outIcoPath, ico);
 }
 
-async function buildMacAdaptiveAssetCatalog(darkSrcPng, lightSrcPng) {
-  const xcassetsDir = path.join(iconsOutDir, 'Assets.xcassets');
-  const appIconSetDir = path.join(xcassetsDir, 'AppIcon.appiconset');
-  await fsp.rm(xcassetsDir, { recursive: true, force: true });
-  await fsp.mkdir(appIconSetDir, { recursive: true });
-
-  await fsp.writeFile(
-    path.join(xcassetsDir, 'Contents.json'),
-    `${JSON.stringify({ info: { author: 'xcode', version: 1 } }, null, 2)}\n`,
-  );
-
-  const slots = [
-    { size: '16x16', scale: '1x', px: 16 },
-    { size: '16x16', scale: '2x', px: 32 },
-    { size: '32x32', scale: '1x', px: 32 },
-    { size: '32x32', scale: '2x', px: 64 },
-    { size: '128x128', scale: '1x', px: 128 },
-    { size: '128x128', scale: '2x', px: 256 },
-    { size: '256x256', scale: '1x', px: 256 },
-    { size: '256x256', scale: '2x', px: 512 },
-    { size: '512x512', scale: '1x', px: 512 },
-    { size: '512x512', scale: '2x', px: 1024 },
-  ];
-
-  const images = [];
-  for (const slot of slots) {
-    const lightFile = `icon-light-${slot.size}@${slot.scale}.png`;
-    const darkFile = `icon-dark-${slot.size}@${slot.scale}.png`;
-    await resizePng(lightSrcPng, path.join(appIconSetDir, lightFile), slot.px);
-    await resizePng(darkSrcPng, path.join(appIconSetDir, darkFile), slot.px);
-
-    images.push({
-      filename: lightFile,
-      idiom: 'mac',
-      scale: slot.scale,
-      size: slot.size,
-    });
-    images.push({
-      appearances: [{ appearance: 'luminosity', value: 'dark' }],
-      filename: darkFile,
-      idiom: 'mac',
-      scale: slot.scale,
-      size: slot.size,
-    });
-  }
-
-  await fsp.writeFile(
-    path.join(appIconSetDir, 'Contents.json'),
-    `${JSON.stringify({ images, info: { author: 'xcode', version: 1 } }, null, 2)}\n`,
-  );
-
-  // Compile Assets.car when full Xcode actool is available (CLT-only systems skip cleanly).
-  if (process.platform === 'darwin') {
-    try {
-      execFileSync('actool', ['--version'], { stdio: 'ignore' });
-      const plistOut = path.join(iconsOutDir, '.actool-partial-info.plist');
-      execFileSync(
-        'actool',
-        [
-          xcassetsDir,
-          '--compile',
-          iconsOutDir,
-          '--platform',
-          'macosx',
-          '--minimum-deployment-target',
-          '12.0',
-          '--app-icon',
-          'AppIcon',
-          '--output-partial-info-plist',
-          plistOut,
-        ],
-        { stdio: 'inherit' },
-      );
-      await fsp.rm(plistOut, { force: true });
-      console.log('[icons] Compiled macOS adaptive Assets.car via actool');
-    } catch {
-      console.log('[icons] actool (full Xcode) not available; generated Assets.xcassets source + runtime dark/light icon fallback');
-    }
-  }
-}
-
 async function generateAppIcons() {
   await fsp.mkdir(assetsDir, { recursive: true });
   await fsp.mkdir(iconsOutDir, { recursive: true });
@@ -726,23 +641,15 @@ async function generateAppIcons() {
     throw new Error(`Failed to generate master Poké Ball icon PNGs in ${assetsDir}`);
   }
 
-  // Static fallback = Version A (Dark Geek)
+  // Only emit icons referenced by src-tauri/tauri.conf.json
   await resizePng(darkSrc, path.join(iconsOutDir, '32x32.png'), 32);
   await resizePng(darkSrc, path.join(iconsOutDir, '128x128.png'), 128);
   await resizePng(darkSrc, path.join(iconsOutDir, '128x128@2x.png'), 256);
-  await resizePng(darkSrc, path.join(iconsOutDir, 'icon.png'), 512);
-  await resizePng(darkSrc, path.join(iconsOutDir, 'app-icon-dark.png'), 512);
-  await resizePng(lightSrc, path.join(iconsOutDir, 'app-icon-light.png'), 512);
 
   await buildIcns(darkSrc, path.join(iconsOutDir, 'icon.icns'));
-  await buildIcns(lightSrc, path.join(iconsOutDir, 'icon-light.icns'));
-
   await buildIco(darkSrc, path.join(iconsOutDir, 'icon.ico'));
-  await buildIco(lightSrc, path.join(iconsOutDir, 'icon-light.ico'));
 
-  await buildMacAdaptiveAssetCatalog(darkSrc, lightSrc);
-
-  console.log('[icons] Generated Version A (dark) & Version B (light) Poké Ball app icons in src-tauri/icons/');
+  console.log('[icons] Generated Poké Ball app icons in src-tauri/icons/');
 }
 
 async function main() {

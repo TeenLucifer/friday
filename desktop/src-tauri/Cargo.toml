@@ -1,7 +1,7 @@
 [package]
 name = "friday-desktop"
-version = "0.1.0"
-description = "FRIDAY 跨平台托盘桌面端 — CloudCLI Workbench"
+version = "2.0.0"
+description = "FRIDAY 跨平台托盘桌面端 — FRIDAY Workbench"
 authors = ["FRIDAY Workbench"]
 edition = "2021"
 

@@ -26,7 +26,7 @@ export default defineConfig(({ mode }) => {
   
   const proxyHost = getConnectableHost(configuredHost)
   // TODO: Remove support for legacy PORT variables in all locations in a future major release, leaving only SERVER_PORT.
-  const serverPort = env.SERVER_PORT || env.PORT || 3001
+  const serverPort = env.SERVER_PORT || process.env.SERVER_PORT || env.PORT || process.env.PORT || 3001
 
   return {
     plugins: [react(), {
@@ -52,6 +52,8 @@ export default defineConfig(({ mode }) => {
       port: parseInt(env.VITE_PORT) || 5173,
       proxy: {
         '/api': `http://${proxyHost}:${serverPort}`,
+        '/mcp': `http://${proxyHost}:${serverPort}`,
+        '/health': `http://${proxyHost}:${serverPort}`,
         '/ws': {
           target: `ws://${proxyHost}:${serverPort}`,
           ws: true
