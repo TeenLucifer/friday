@@ -1,6 +1,4 @@
 import crypto from 'node:crypto';
-import http from 'node:http';
-import https from 'node:https';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -15,18 +13,71 @@ import {
   type WorkbenchAgentsRepository,
 } from '@/modules/database/index.js';
 import {
+  buildAgentParticipantKey,
+  buildAlternateDmChannelId,
+  buildDmChannelId,
+  buildGroupMemberId,
+  buildGroupMentionHandle,
+  buildProjectChannelId,
+  buildSessionParticipantKey,
+  buildTaskParticipantKey,
+  createGlobalProjectChannelId,
+  DEFAULT_USER_DISPLAY_NAME,
+  formatDmChannelTitle,
+  formatOwnerSessionDisplayName,
+  isCoordinatorAgentId,
+  isProjectGroupChannelId,
+  isSameParticipantNode,
+  MAIN_GROUP_CHANNEL_ID,
+  OWNER_DISPLAY_NAME,
+  OWNER_PARTICIPANT_KEY,
+  OWNER_READER_ID,
+  OWNER_TASK_ID,
+  parseDmChannelId,
+  parseGroupMemberIdTarget,
+  parseParticipantKey,
+  parseProjectChannelId,
+  resolveProjectChannelRef,
+  USER_PARTICIPANT_KEY,
+  USER_READER_ID,
+} from '@/modules/group-chat/channel-addressing.js';
+import {
   getDefaultGroupAssetsDir,
   ingestSyncedAttachmentsToLocalAssets,
   resolveGroupMessageAttachments,
   type GroupAttachmentSyncBlob,
 } from '@/modules/group-chat/group-chat.attachments.js';
+import {
+  createGroupMembersService,
+  type ListGroupMembersOptions,
+  type LocalGroupMembersSnapshot,
+  type RemoteMembersQuerier,
+  type RemoteNodeMembersQueryOutcome,
+} from '@/modules/group-chat/group-members.service.js';
+import {
+  buildNotificationCopy,
+  contentMentionsFullName,
+  evaluateUserNotificationReason,
+  extractInlineMentions,
+  isOwnerMentionToken,
+  matchLongestFullNameMentions,
+  mergeMentions,
+  messageMentionsOwner,
+  messageMentionsUser,
+  stripMarkdownCodeForMentions,
+} from '@/modules/group-chat/mention-parser.js';
+import {
+  createRemoteAvatarCache,
+  normalizeValidPokemonId,
+  type RemoteAgentAvatarRecord,
+  type RemoteNodeAgentsFetcher,
+} from '@/modules/group-chat/remote-avatar-cache.js';
 import { getLocalMachineName, LOCAL_NODE_ID, type StoredRemoteNode } from '@/modules/nodes/index.js';
-import { normalizeProjectAvatar, type TasksService, type WorkbenchTaskRecord } from '@/modules/tasks/index.js';
+import { normalizeProjectAvatar, type TasksService } from '@/modules/tasks/index.js';
 import {
   listAllManagedPtySnapshots,
   listManagedPtySnapshotsForTask,
   WS_OPEN_STATE,
-  type ManagedPtyStatusSnapshot,
 } from '@/modules/websocket/index.js';
 import type {
   GroupArtifactInput,
@@ -35,70 +86,60 @@ import type {
   GroupChannelRecord,
   GroupChannelSummary,
   GroupCursorRecord,
-  GroupMemberNodeFailureReason,
-  GroupMemberNodeStatus,
-  GroupMemberRecord,
-  GroupMemberRole,
-  GroupMembersResult,
   GroupMessageAttachment,
   GroupMessageRecord,
   GroupMessageSenderType,
   GroupNotificationEvent,
-  GroupUnassignedTaskRecord,
   WorkbenchTaskStatus,
 } from '@/shared/types.js';
 import { AppError } from '@/shared/utils.js';
 
-/** Canonical channel ID for the main workbench group chat. */
-export const MAIN_GROUP_CHANNEL_ID = 'group';
+export {
+  buildAgentParticipantKey,
+  buildDmChannelId,
+  buildGroupMemberId,
+  buildGroupMentionHandle,
+  buildProjectChannelId,
+  buildSessionParticipantKey,
+  buildTaskParticipantKey,
+  contentMentionsFullName,
+  createGlobalProjectChannelId,
+  DEFAULT_USER_DISPLAY_NAME,
+  evaluateUserNotificationReason,
+  extractInlineMentions,
+  formatOwnerSessionDisplayName,
+  isCoordinatorAgentId,
+  isOwnerMentionToken,
+  isProjectGroupChannelId,
+  isSameParticipantNode,
+  MAIN_GROUP_CHANNEL_ID,
+  matchLongestFullNameMentions,
+  messageMentionsOwner,
+  messageMentionsUser,
+  OWNER_DISPLAY_NAME,
+  OWNER_PARTICIPANT_KEY,
+  OWNER_READER_ID,
+  OWNER_TASK_ID,
+  parseDmChannelId,
+  parseGroupMemberIdTarget,
+  parseParticipantKey,
+  parseProjectChannelId,
+  resolveProjectChannelRef,
+  stripMarkdownCodeForMentions,
+  USER_PARTICIPANT_KEY,
+  USER_READER_ID,
+};
 
-/** Default read-cursor key for the pinned coordinator (`_friday`). */
-export const OWNER_READER_ID = 'owner:_friday';
-
-/** Default read-cursor key for the local browser operator. */
-export const USER_READER_ID = 'user:local';
-
-/** Canonical participant key for the human operator. */
-export const USER_PARTICIPANT_KEY = 'user:local';
-
-/** Canonical participant key for the pinned coordinator (`_friday`). */
-export const OWNER_PARTICIPANT_KEY = 'task:local:_friday';
-
-/** Task ID of the pinned coordinator acting as group owner. */
-export const OWNER_TASK_ID = '_friday';
+export type {
+  ListGroupMembersOptions,
+  LocalGroupMembersSnapshot,
+  RemoteAgentAvatarRecord,
+  RemoteMembersQuerier,
+  RemoteNodeAgentsFetcher,
+  RemoteNodeMembersQueryOutcome,
+};
 
 const ACTIVE_PROJECT_TASK_STATUSES = new Set(['todo', 'in_progress', 'in_review']);
-const COORDINATOR_ROLE_NAME = '总控';
-
-/**
- * Precisely identifies whether an agent is the global coordinator.
- * - Remote nodes (`nodeId` neither `local` nor `hub`) never host the coordinator.
- * - Single source of truth: when `role` is provided, returns `true` iff `role.trim() === '总控'`.
- * - Legacy fallback when `role` is absent: matches ONLY exact built-in ID `'_friday'`
- *   (never guesses by `friday-*` prefix or display-name substring).
- */
-export function isCoordinatorAgentId(
-  agentId: string | null | undefined,
-  options?: { role?: string | null; nodeId?: string | null },
-): boolean {
-  const rawNode = options?.nodeId?.trim();
-  if (rawNode && rawNode !== LOCAL_NODE_ID && rawNode !== 'hub') {
-    return false;
-  }
-  const cleanRole = options?.role?.trim();
-  if (cleanRole) {
-    return cleanRole === COORDINATOR_ROLE_NAME;
-  }
-  const cleanId = agentId?.trim() || '';
-  if (!cleanId) return false;
-  return cleanId === OWNER_TASK_ID;
-}
-
-/** Default display name for the pinned coordinator. */
-export const OWNER_DISPLAY_NAME = '星期五';
-
-/** Default display name for the human operator when no custom `userDisplayName` preference is set. */
-export const DEFAULT_USER_DISPLAY_NAME = '我';
 
 function readUserDisplayNameFromPreferences(): string {
   try {
@@ -114,10 +155,6 @@ function readUserDisplayNameFromPreferences(): string {
   }
   return DEFAULT_USER_DISPLAY_NAME;
 }
-
-const USER_MENTION_TOKENS = new Set(['user', '用户', '老板', 'boss', 'owner-user', 'human']);
-const OWNER_MENTION_TOKENS = new Set(['星期五', '_friday', 'friday', 'all', '全体', '所有人']);
-const INLINE_MENTION_REGEX = /(?:^|[\s(（[【,，。:：;；])@([A-Za-z0-9_\-\u4e00-\u9fa5]+(?::[A-Za-z0-9_\-.]+)*)/g;
 
 export type ClientVisibilityState = 'visible' | 'hidden';
 
@@ -220,46 +257,6 @@ export type SyncProjectGroupChannelInput = EnsureProjectGroupChannelInput & {
   onlyIfExists?: boolean;
 };
 
-export type ListGroupMembersOptions = {
-  scope?: 'local' | 'all';
-  includeDone?: boolean;
-  timeoutMs?: number;
-};
-
-export type LocalGroupMembersSnapshot = {
-  nodeId: string;
-  nodeName: string;
-  members: GroupMemberRecord[];
-  unassignedTasks: GroupUnassignedTaskRecord[];
-};
-
-export type RemoteNodeMembersQueryOutcome = {
-  nodeId: string;
-  nodeName: string;
-  reachable: boolean;
-  reason?: GroupMemberNodeFailureReason;
-  error?: string;
-  members: GroupMemberRecord[];
-  unassignedTasks: GroupUnassignedTaskRecord[];
-};
-
-export type RemoteMembersQuerier = (options: {
-  includeDone: boolean;
-  timeoutMs?: number;
-}) => Promise<RemoteNodeMembersQueryOutcome[]>;
-
-export type RemoteAgentAvatarRecord = {
-  id: string;
-  name?: string | null;
-  sessionId?: string | null;
-  avatarPokemonId?: number | null;
-};
-
-export type RemoteNodeAgentsFetcher = (
-  node: StoredRemoteNode,
-  options?: { timeoutMs?: number },
-) => Promise<RemoteAgentAvatarRecord[] | null>;
-
 export type PostSystemFallbackInput = {
   channelId?: string;
   taskId?: string | null;
@@ -311,752 +308,10 @@ export type GroupChatServiceDependencies = {
   queryRemoteMembers?: RemoteMembersQuerier;
 };
 
-/** Generates a globally unique, immutable project group channel ID (`project:<uuid>`). */
-export function createGlobalProjectChannelId(): string {
-  return `project:${crypto.randomUUID()}`;
-}
-
-/** Builds a legacy three-segment project group channel ID (`project:<nodeId>:<taskId>`). */
-export function buildProjectChannelId(nodeId: string, taskId: string): string {
-  const normalizedNode = nodeId.trim() || LOCAL_NODE_ID;
-  const normalizedTask = taskId.trim();
-  if (!normalizedTask) {
-    throw new AppError('Project taskId is required to build a project group channel', {
-      code: 'INVALID_PROJECT_CHANNEL',
-      statusCode: 400,
-    });
-  }
-  return `project:${normalizedNode}:${normalizedTask}`;
-}
-
-/** Returns true when a channel ID belongs to a project-scoped group chat (`project:<uuid>` or legacy `project:<nodeId>:<taskId>`). */
-export function isProjectGroupChannelId(channelId: string | null | undefined): boolean {
-  return typeof channelId === 'string' && channelId.trim().startsWith('project:');
-}
-
-/** Parses a legacy three-segment project group channel ID (`project:<nodeId>:<taskId>`). Returns `null` for global `project:<uuid>` IDs. */
-export function parseProjectChannelId(
-  channelId: string | null | undefined,
-): { nodeId: string; taskId: string } | null {
-  if (typeof channelId !== 'string') return null;
-  const trimmed = channelId.trim();
-  if (!trimmed.startsWith('project:')) return null;
-  const rest = trimmed.slice('project:'.length);
-  const sepIndex = rest.indexOf(':');
-  if (sepIndex <= 0 || sepIndex >= rest.length - 1) return null;
-  const nodeId = rest.slice(0, sepIndex).trim();
-  const taskId = rest.slice(sepIndex + 1).trim();
-  if (!nodeId || !taskId) return null;
-  return { nodeId, taskId };
-}
-
-/**
- * Resolves a project group channel's owning `(projectNodeId, projectId)` metadata.
- * Prefers explicit `channel.projectNodeId` / `channel.projectId` (for immutable `project:<uuid>` channels)
- * and falls back to parsing legacy three-segment `project:<nodeId>:<taskId>` IDs.
- */
-export function resolveProjectChannelRef(
-  channel: Pick<GroupChannelRecord, 'id' | 'projectNodeId' | 'projectId'> | null | undefined,
-): { projectNodeId: string; projectId: string } | null {
-  if (!channel) return null;
-  const explicitProjectId = channel.projectId?.trim() || '';
-  const explicitNodeId = channel.projectNodeId?.trim() || '';
-  if (explicitProjectId) {
-    return {
-      projectNodeId: explicitNodeId || LOCAL_NODE_ID,
-      projectId: explicitProjectId,
-    };
-  }
-  const legacy = parseProjectChannelId(channel.id);
-  if (legacy) {
-    return {
-      projectNodeId: legacy.nodeId,
-      projectId: legacy.taskId,
-    };
-  }
-  return null;
-}
-
-/** Builds the canonical participant key for a task (`task:<nodeId>:<taskId>`). */
-export function buildTaskParticipantKey(nodeId: string, taskId: string): string {
-  const normalizedNode = nodeId.trim() || LOCAL_NODE_ID;
-  const normalizedTask = taskId.trim();
-  return `task:${normalizedNode}:${normalizedTask}`;
-}
-
-/** Builds the canonical participant key for a sessionless agent (`agent:<nodeId>:<agentId>`). */
-export function buildAgentParticipantKey(nodeId: string, agentId: string): string {
-  const normalizedNode = nodeId.trim() || LOCAL_NODE_ID;
-  const normalizedAgent = agentId.trim();
-  return `agent:${normalizedNode}:${normalizedAgent}`;
-}
-
-/** Builds the canonical participant key for a specific session (`session:<nodeId>:<taskId>:<sessionId>`). */
-export function buildSessionParticipantKey(nodeId: string, taskId: string, sessionId: string): string {
-  const normalizedNode = nodeId.trim() || LOCAL_NODE_ID;
-  const normalizedTask = taskId.trim();
-  const normalizedSession = sessionId.trim();
-  return `session:${normalizedNode}:${normalizedTask}:${normalizedSession}`;
-}
-
-/** Parses a canonical participant key (`user:local`, `task:<nodeId>:<taskId>`, `agent:<nodeId>:<agentId>`, or `session:<nodeId>:<taskId>:<sessionId>`). */
-export function parseParticipantKey(
-  rawKey: string,
-  options?: { resolveAgentRole?: (nodeId: string, agentId: string) => string | null | undefined },
-): {
-  kind: GroupChannelParticipantKind;
-  nodeId: string;
-  taskId: string | null;
-  sessionId: string | null;
-  agentId?: string | null;
-} | null {
-  const key = rawKey.trim();
-  if (key === USER_PARTICIPANT_KEY) {
-    return { kind: 'user', nodeId: LOCAL_NODE_ID, taskId: null, sessionId: null };
-  }
-  if (key.startsWith('session:')) {
-    const rest = key.slice('session:'.length);
-    const firstColon = rest.indexOf(':');
-    if (firstColon <= 0) return null;
-    const secondColon = rest.indexOf(':', firstColon + 1);
-    if (secondColon <= firstColon + 1 || secondColon === rest.length - 1) return null;
-    const nodeId = rest.slice(0, firstColon).trim();
-    const taskId = rest.slice(firstColon + 1, secondColon).trim();
-    const sessionId = rest.slice(secondColon + 1).trim();
-    if (!nodeId || !taskId || !sessionId) return null;
-    return { kind: 'session', nodeId, taskId, sessionId };
-  }
-  if (key.startsWith('agent:')) {
-    const rest = key.slice('agent:'.length);
-    const splitIdx = rest.indexOf(':');
-    if (splitIdx <= 0 || splitIdx === rest.length - 1) return null;
-    const nodeId = rest.slice(0, splitIdx).trim();
-    const agentId = rest.slice(splitIdx + 1).trim();
-    if (!nodeId || !agentId) return null;
-    const resolvedRole = options?.resolveAgentRole?.(nodeId, agentId);
-    const kind: GroupChannelParticipantKind =
-      isCoordinatorAgentId(agentId, { role: resolvedRole, nodeId })
-        ? 'owner'
-        : 'task';
-    return { kind, nodeId, taskId: agentId, sessionId: null, agentId };
-  }
-  if (!key.startsWith('task:')) return null;
-  const rest = key.slice('task:'.length);
-  const splitIdx = rest.indexOf(':');
-  if (splitIdx <= 0 || splitIdx === rest.length - 1) return null;
-  const nodeId = rest.slice(0, splitIdx).trim();
-  const taskId = rest.slice(splitIdx + 1).trim();
-  if (!nodeId || !taskId) return null;
-  const kind: GroupChannelParticipantKind =
-    taskId === OWNER_TASK_ID && (nodeId === LOCAL_NODE_ID || nodeId === 'hub')
-      ? 'owner'
-      : 'task';
-  return { kind, nodeId, taskId, sessionId: null };
-}
-
-function compareCodePoints(x: string, y: string): number {
-  return x < y ? -1 : x > y ? 1 : 0;
-}
-
-/** Builds a symmetric canonical DM channel ID (`dm:<sortedKeyA>__<sortedKeyB>`) using locale-independent code-point ordering. */
-export function buildDmChannelId(keyA: string, keyB: string): string {
-  const a = keyA.trim();
-  const b = keyB.trim();
-  if (!a || !b) {
-    throw new AppError('Both DM participant keys are required', {
-      code: 'INVALID_DM_PARTICIPANTS',
-      statusCode: 400,
-    });
-  }
-  if (a === b) {
-    throw new AppError('Cannot start a DM channel with yourself', {
-      code: 'SELF_DM_NOT_ALLOWED',
-      statusCode: 400,
-    });
-  }
-  const [first, second] = [a, b].sort(compareCodePoints);
-  return `dm:${first}__${second}`;
-}
-
-/** Builds the reverse-ordered DM channel ID for backward-compatible lookup of legacy locale-sorted DM channels. */
-function buildAlternateDmChannelId(keyA: string, keyB: string): string {
-  const a = keyA.trim();
-  const b = keyB.trim();
-  const [first, second] = [a, b].sort(compareCodePoints);
-  return `dm:${second}__${first}`;
-}
-
-/** Parses participant keys embedded inside a canonical DM channel ID (`dm:<keyA>__<keyB>`). */
-export function parseDmChannelId(channelId: string): [string, string] | null {
-  if (!channelId.startsWith('dm:')) return null;
-  const body = channelId.slice(3);
-  const sepIdx = body.indexOf('__');
-  if (sepIdx <= 0 || sepIdx + 2 >= body.length) return null;
-  const first = body.slice(0, sepIdx).trim();
-  const second = body.slice(sepIdx + 2).trim();
-  if (!first || !second || first === second) return null;
-  return [first, second];
-}
-
-/** Extracts `{ nodeId, taskId, sessionId? }` from a `list_group_members` `memberId` (`<nodeId>:<taskId>:<sessionId>`). */
-export function parseGroupMemberIdTarget(
-  memberId: string,
-): { nodeId: string; taskId: string; sessionId?: string } | null {
-  const trimmed = memberId.trim();
-  if (!trimmed) return null;
-  const firstColon = trimmed.indexOf(':');
-  if (firstColon <= 0) return null;
-  const secondColon = trimmed.indexOf(':', firstColon + 1);
-  const nodeId = trimmed.slice(0, firstColon).trim();
-  const taskId = (secondColon > firstColon ? trimmed.slice(firstColon + 1, secondColon) : trimmed.slice(firstColon + 1)).trim();
-  if (!nodeId || !taskId) return null;
-  const tail = secondColon > firstColon ? trimmed.slice(secondColon + 1).trim() : '';
-  const sessionId = tail && tail !== 'unassigned' && !tail.startsWith('pty:') ? tail : undefined;
-  return { nodeId, taskId, ...(sessionId ? { sessionId } : {}) };
-}
-
-/** Builds the canonical member ID for a session (`<nodeId>:<taskId>:<sessionId>`) or live unbound PTY. */
-export function buildGroupMemberId(options: {
-  nodeId: string;
-  taskId: string;
-  sessionId?: string | null;
-  ptyKey?: string | null;
-}): string {
-  const nodeId = options.nodeId.trim() || LOCAL_NODE_ID;
-  const taskId = options.taskId.trim();
-  const sessionId = options.sessionId?.trim();
-  if (sessionId) {
-    return `${nodeId}:${taskId}:${sessionId}`;
-  }
-  const ptyKey = options.ptyKey?.trim();
-  if (ptyKey) {
-    return `${nodeId}:${taskId}:pty:${ptyKey}`;
-  }
-  return `${nodeId}:${taskId}:unassigned`;
-}
-
-/** Builds the canonical @mention handle for a task/owner without colons so inline mention parsing stays clean. */
-export function buildGroupMentionHandle(taskId: string): string {
-  const normalized = taskId.trim();
-  if (normalized === OWNER_TASK_ID) {
-    return `@${OWNER_DISPLAY_NAME}`;
-  }
-  return `@${normalized}`;
-}
-
-/**
- * Strips Markdown fenced code blocks (``` / ~~~) and inline code spans (`...`, ``...``)
- * so example `@name` text inside code formatting never triggers real mention extraction or wakeups.
- */
-export function stripMarkdownCodeForMentions(text: string | null | undefined): string {
-  if (!text) return '';
-  if (!text.includes('`') && !text.includes('~')) return text;
-
-  const out: string[] = [];
-  const len = text.length;
-  let i = 0;
-
-  while (i < len) {
-    // 1. Fenced code block starting on a line (` ``` ` or `~~~`, >= 3 repeated fence chars).
-    const atLineStart = i === 0 || text[i - 1] === '\n';
-    if (atLineStart) {
-      let linePrefixEnd = i;
-      while (
-        linePrefixEnd < len
-        && (text[linePrefixEnd] === ' ' || text[linePrefixEnd] === '\t' || text[linePrefixEnd] === '>')
-      ) {
-        linePrefixEnd += 1;
-      }
-      const ch = text[linePrefixEnd];
-      if (ch === '`' || ch === '~') {
-        let fenceEnd = linePrefixEnd;
-        while (fenceEnd < len && text[fenceEnd] === ch) {
-          fenceEnd += 1;
-        }
-        const fenceLen = fenceEnd - linePrefixEnd;
-        let lineEnd = text.indexOf('\n', fenceEnd);
-        if (lineEnd === -1) lineEnd = len;
-        const infoString = text.slice(fenceEnd, lineEnd);
-        const isFencedBlock = fenceLen >= 3 && (ch === '~' || !infoString.includes('`'));
-        if (isFencedBlock) {
-          let cursor = lineEnd < len ? lineEnd + 1 : len;
-          while (cursor < len) {
-            let nextLineEnd = text.indexOf('\n', cursor);
-            if (nextLineEnd === -1) nextLineEnd = len;
-            let p = cursor;
-            while (p < nextLineEnd && (text[p] === ' ' || text[p] === '\t' || text[p] === '>')) {
-              p += 1;
-            }
-            let closeEnd = p;
-            while (closeEnd < nextLineEnd && text[closeEnd] === ch) {
-              closeEnd += 1;
-            }
-            const trailing = text.slice(closeEnd, nextLineEnd).trim();
-            cursor = nextLineEnd < len ? nextLineEnd + 1 : len;
-            if (closeEnd - p >= fenceLen && trailing === '') {
-              break;
-            }
-          }
-          out.push('\n');
-          i = cursor;
-          continue;
-        }
-      }
-    }
-
-    // 2. Inline code span (`...`, ``...``, ```...```, etc.) matching exact closing backtick run length.
-    if (text[i] === '`') {
-      let tickEnd = i;
-      while (tickEnd < len && text[tickEnd] === '`') {
-        tickEnd += 1;
-      }
-      const tickCount = tickEnd - i;
-      let search = tickEnd;
-      let closedAt = -1;
-      while (search < len) {
-        const nextTick = text.indexOf('`', search);
-        if (nextTick === -1) break;
-        let runEnd = nextTick;
-        while (runEnd < len && text[runEnd] === '`') {
-          runEnd += 1;
-        }
-        if (runEnd - nextTick === tickCount) {
-          closedAt = runEnd;
-          break;
-        }
-        search = runEnd;
-      }
-      if (closedAt !== -1) {
-        out.push(' ');
-        i = closedAt;
-        continue;
-      }
-      out.push(text.slice(i, tickEnd));
-      i = tickEnd;
-      continue;
-    }
-
-    out.push(text[i]);
-    i += 1;
-  }
-
-  return out.join('');
-}
-
-/** Extracts normalized `@target` mention tokens from freeform text, ignoring Markdown code blocks and inline code. */
-export function extractInlineMentions(text: string | null | undefined): string[] {
-  const sanitized = stripMarkdownCodeForMentions(text);
-  if (!sanitized) return [];
-  const results: string[] = [];
-  const seen = new Set<string>();
-  INLINE_MENTION_REGEX.lastIndex = 0;
-  let match: RegExpExecArray | null = INLINE_MENTION_REGEX.exec(sanitized);
-  while (match) {
-    const token = match[1]?.trim();
-    if (token) {
-      const key = token.toLowerCase();
-      if (!seen.has(key)) {
-        seen.add(key);
-        results.push(token);
-      }
-    }
-    match = INLINE_MENTION_REGEX.exec(sanitized);
-  }
-  return results;
-}
-
-function escapeRegExp(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-}
-
-const MENTION_WORD_BOUNDARY_AFTER = /[A-Za-z0-9_\-\u4e00-\u9fff]/;
-const MENTION_PRECEDING_WORD_CHAR = /[A-Za-z0-9._-]/;
-
-/**
- * Matches `@<member name>` occurrences outside Markdown code blocks using longest-member-name-first
- * precedence so multi-word or numbered member names (e.g. `@工程 1 号`, `@Alice Smith`, `@星期五 · high`)
- * always win over shorter prefixes (`@工程`, `@Alice`, `@星期五`) without locale-specific regex hacks.
- *
- * Returns the lowercase set of matched candidate names.
- */
-export function matchLongestFullNameMentions(
-  rawContent: string | null | undefined,
-  candidateNames: ReadonlyArray<string | null | undefined>,
-): Set<string> {
-  const matched = new Set<string>();
-  if (!rawContent) return matched;
-  const sanitized = stripMarkdownCodeForMentions(rawContent);
-  if (!sanitized || !sanitized.includes('@')) return matched;
-
-  const normalizedCandidates: Array<{ lower: string; length: number }> = [];
-  const seen = new Set<string>();
-  for (const rawName of candidateNames) {
-    const clean = rawName?.trim();
-    if (!clean) continue;
-    const lower = clean.toLowerCase();
-    if (seen.has(lower)) continue;
-    seen.add(lower);
-    normalizedCandidates.push({ lower, length: lower.length });
-  }
-  if (normalizedCandidates.length === 0) return matched;
-  normalizedCandidates.sort((a, b) => b.length - a.length);
-
-  const sanitizedLower = sanitized.toLowerCase();
-  let cursor = 0;
-  while (cursor < sanitizedLower.length) {
-    const atIndex = sanitizedLower.indexOf('@', cursor);
-    if (atIndex === -1) break;
-    if (atIndex > 0 && MENTION_PRECEDING_WORD_CHAR.test(sanitizedLower[atIndex - 1])) {
-      cursor = atIndex + 1;
-      continue;
-    }
-
-    const start = atIndex + 1;
-    let matchedLen = 0;
-    for (const candidate of normalizedCandidates) {
-      if (!sanitizedLower.startsWith(candidate.lower, start)) continue;
-      const end = start + candidate.length;
-      if (end < sanitizedLower.length && MENTION_WORD_BOUNDARY_AFTER.test(sanitizedLower[end])) {
-        continue;
-      }
-      matched.add(candidate.lower);
-      matchedLen = candidate.length;
-      break;
-    }
-    cursor = start + (matchedLen > 0 ? matchedLen : 0);
-  }
-
-  return matched;
-}
-
-/**
- * Checks whether `rawContent` explicitly `@mentions` `candidateName` outside Markdown code blocks
- * and inline backticks, with both ASCII & CJK word-boundary guards.
- *
- * When `knownMemberNames` is supplied, resolves overlapping names via longest-member-name-first
- * matching (preferred). When omitted (single-name check without a roster), guards against
- * trailing numbered-member suffixes so `@工程` does not falsely match `@工程 1 号`.
- */
-export function contentMentionsFullName(
-  rawContent: string | null | undefined,
-  candidateName?: string | null,
-  knownMemberNames?: ReadonlyArray<string | null | undefined>,
-): boolean {
-  const cleanName = candidateName?.trim();
-  if (!cleanName || !rawContent) return false;
-  if (knownMemberNames && knownMemberNames.length > 0) {
-    const matched = matchLongestFullNameMentions(rawContent, [cleanName, ...knownMemberNames]);
-    return matched.has(cleanName.toLowerCase());
-  }
-  const sanitized = stripMarkdownCodeForMentions(rawContent);
-  if (!sanitized || !sanitized.includes('@')) return false;
-  const escaped = escapeRegExp(cleanName);
-  const trailingGuard = '(?![A-Za-z0-9_\\-\\u4e00-\\u9fff])(?!\\s+\\d+\\s*号)';
-  const pattern = new RegExp(`(?:^|(?<![A-Za-z0-9._-]))@${escaped}${trailingGuard}`, 'i');
-  return pattern.test(sanitized);
-}
-
-function normalizeMentionToken(raw: string): string {
-  return raw.trim().replace(/^@+/, '').toLowerCase();
-}
-
-function mergeMentions(explicit: string[] | undefined, ...texts: Array<string | null | undefined>): string[] {
-  const merged: string[] = [];
-  const seen = new Set<string>();
-  const append = (value: string) => {
-    const cleaned = value.trim().replace(/^@+/, '');
-    if (!cleaned) return;
-    const key = cleaned.toLowerCase();
-    if (seen.has(key)) return;
-    seen.add(key);
-    merged.push(cleaned);
-  };
-
-  if (Array.isArray(explicit)) {
-    for (const item of explicit) {
-      if (typeof item === 'string') append(item);
-    }
-  }
-  for (const text of texts) {
-    for (const found of extractInlineMentions(text)) {
-      append(found);
-    }
-  }
-  return merged;
-}
-
-/** Returns true when a message explicitly mentions the human operator (`@user`, `@用户`, or custom display name). */
-export function messageMentionsUser(
-  message: Pick<GroupMessageRecord, 'mentions' | 'content' | 'conclusion'>,
-  extraUserAliases?: ReadonlyArray<string | null | undefined>,
-): boolean {
-  const extraTokens = new Set<string>();
-  if (extraUserAliases) {
-    for (const alias of extraUserAliases) {
-      const normalized = normalizeMentionToken(alias ?? '');
-      if (normalized) extraTokens.add(normalized);
-    }
-  }
-  const matchesUserToken = (raw: string): boolean => {
-    const normalized = normalizeMentionToken(raw);
-    if (!normalized) return false;
-    return USER_MENTION_TOKENS.has(normalized) || extraTokens.has(normalized);
-  };
-  for (const mention of message.mentions) {
-    if (matchesUserToken(mention)) {
-      return true;
-    }
-  }
-  for (const inline of [
-    ...extractInlineMentions(message.content),
-    ...extractInlineMentions(message.conclusion),
-  ]) {
-    if (matchesUserToken(inline)) {
-      return true;
-    }
-  }
-  return false;
-}
-
-const OWNER_SESSION_TIER_SUFFIXES = new Set(['high', 'medium', 'fast']);
-
-export function isOwnerMentionToken(raw: string): boolean {
-  const normalized = normalizeMentionToken(raw);
-  if (!normalized) return false;
-  if (OWNER_MENTION_TOKENS.has(normalized)) return true;
-  if (normalized.startsWith('星期五-') || normalized.startsWith('星期五·') || normalized.startsWith('星期五 · ')) {
-    const suffix = normalized.replace(/^星期五\s*[·-]\s*/, '').trim();
-    return suffix.length > 0;
-  }
-  if (normalized.startsWith('friday-') || normalized.startsWith('_friday-')) {
-    const suffix = normalized.replace(/^_?friday-/, '').trim();
-    return OWNER_SESSION_TIER_SUFFIXES.has(suffix);
-  }
-  if (normalized.startsWith('agent:')) {
-    const parsed = parseParticipantKey(normalized);
-    return Boolean(
-      parsed
-      && parsed.agentId
-      && (parsed.nodeId === LOCAL_NODE_ID || parsed.nodeId === 'hub')
-      && (parsed.agentId === OWNER_TASK_ID || parsed.taskId === OWNER_TASK_ID),
-    );
-  }
-  if (normalized.startsWith('session:') || normalized.startsWith('task:')) {
-    const parsed = parseParticipantKey(normalized);
-    return Boolean(
-      parsed
-      && parsed.taskId === OWNER_TASK_ID
-      && (parsed.nodeId === LOCAL_NODE_ID || parsed.nodeId === 'hub'),
-    );
-  }
-  if (normalized.includes(':')) {
-    const parsed = parseGroupMemberIdTarget(normalized);
-    if (parsed && parsed.taskId === OWNER_TASK_ID && (parsed.nodeId === LOCAL_NODE_ID || parsed.nodeId === 'hub')) {
-      return true;
-    }
-  }
-  return false;
-}
-
-/** Returns true when a user message explicitly mentions the group owner (`@星期五`, `@_friday`, `@星期五-high`, or `local:_friday:<sid>`). */
-export function messageMentionsOwner(message: Pick<GroupMessageRecord, 'mentions' | 'content' | 'conclusion'>): boolean {
-  for (const mention of message.mentions) {
-    if (isOwnerMentionToken(mention)) {
-      return true;
-    }
-  }
-  for (const inline of [
-    ...extractInlineMentions(message.content),
-    ...extractInlineMentions(message.conclusion),
-  ]) {
-    if (isOwnerMentionToken(inline)) {
-      return true;
-    }
-  }
-  return false;
-}
-
-/**
- * Evaluates strict anti-disturbance notification routing for a newly persisted message.
- *
- * Agent-to-agent DMs and ordinary main-group messages stay silent by default.
- * User notifications fire ONLY when:
- * 1. The owner (`_friday`) mentions `@user` / `@用户` or sets `needsUserAttention: true`;
- * 2. A member explicitly sets `needsUserAttention: true` or mentions `@user` / `@用户`; or
- * 3. A system crash fallback flags `needsUserAttention: true`.
- */
-export function evaluateUserNotificationReason(
-  message: GroupMessageRecord,
-  options?: { userDisplayName?: string | null },
-): GroupNotificationEvent['reason'] | null {
-  if (message.senderType === 'user') {
-    return null;
-  }
-
-  const mentionsHuman = messageMentionsUser(
-    message,
-    options?.userDisplayName ? [options.userDisplayName] : undefined,
-  );
-
-  if (message.senderType === 'owner') {
-    if (mentionsHuman) return 'owner_mention';
-    if (message.needsUserAttention) return 'needs_attention';
-    return null;
-  }
-
-  if (message.senderType === 'system') {
-    if (message.needsUserAttention) return 'member_error';
-    return null;
-  }
-
-  if (message.needsUserAttention || mentionsHuman) {
-    return 'needs_attention';
-  }
-  return null;
-}
-
-/** Formats the display name of a specific `_friday` session (e.g. `星期五 · high`), falling back to `星期五`. */
-export function formatOwnerSessionDisplayName(sessionLabel?: string | null): string {
-  const clean = sessionLabel?.trim() || '';
-  if (!clean || clean === OWNER_DISPLAY_NAME) {
-    return OWNER_DISPLAY_NAME;
-  }
-  if (clean.startsWith(`${OWNER_DISPLAY_NAME} · `)) {
-    return clean;
-  }
-  if (clean.startsWith(`${OWNER_DISPLAY_NAME}-`)) {
-    const suffix = clean.slice(OWNER_DISPLAY_NAME.length + 1).trim();
-    return suffix ? `${OWNER_DISPLAY_NAME} · ${suffix}` : OWNER_DISPLAY_NAME;
-  }
-  return `${OWNER_DISPLAY_NAME} · ${clean}`;
-}
-
-function buildNotificationCopy(message: GroupMessageRecord): { title: string; body: string } {
-  const scopeLabel = message.taskTitle || message.taskId || message.senderName;
-  const ownerLabel = message.senderName?.trim() || OWNER_DISPLAY_NAME;
-  const isProjectGroup = isProjectGroupChannelId(message.channelId);
-  const isDm = message.channelId !== MAIN_GROUP_CHANNEL_ID && !isProjectGroup;
-  const title = message.senderType === 'owner'
-    ? (isDm ? `${ownerLabel} · 私聊提醒` : isProjectGroup ? `${ownerLabel} · 项目群提醒` : `${ownerLabel} · 工作群提醒`)
-    : message.senderType === 'system'
-      ? `异常提醒 · ${scopeLabel}`
-      : (isDm ? `私聊提醒 · ${scopeLabel}` : isProjectGroup ? `项目群提醒 · ${scopeLabel}` : `需要关注 · ${scopeLabel}`);
-
-  const rawBody = message.content.trim()
-    || message.conclusion?.trim()
-    || message.background?.trim()
-    || '工作群有需要您关注的新进展';
-  const compact = rawBody.replace(/\s+/g, ' ');
-  const body = compact.length > 160 ? `${compact.slice(0, 157)}...` : compact;
-  return { title, body };
-}
-
-function formatDmChannelTitle(participants: GroupChannelParticipant[]): string {
-  const ordered = [...participants].sort((a, b) => {
-    const rank = (participant: GroupChannelParticipant) => {
-      if (participant.kind === 'user') return 0;
-      if (participant.kind === 'owner' || participant.taskId === OWNER_TASK_ID) return 1;
-      return 2;
-    };
-    if (rank(a) !== rank(b)) return rank(a) - rank(b);
-    return a.key.localeCompare(b.key);
-  });
-  return ordered.map((p) => p.label).join(' ↔ ');
-}
-
 /**
  * Creates the core multi-channel chat domain service used by MCP tools, REST routes,
  * `/ws/group`, `/ws/group-sync`, and the coordinator.
  */
-const DEFAULT_REMOTE_AVATAR_CACHE_TTL_MS = 15_000;
-const DEFAULT_REMOTE_AGENTS_FETCH_TIMEOUT_MS = 2_000;
-
-function normalizeValidPokemonId(value: unknown): number | null {
-  return typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= 1025
-    ? value
-    : null;
-}
-
-function fetchRemoteNodeAgentsOverHttp(
-  node: StoredRemoteNode,
-  options?: { timeoutMs?: number },
-): Promise<RemoteAgentAvatarRecord[] | null> {
-  const timeoutMs = Math.max(200, options?.timeoutMs ?? DEFAULT_REMOTE_AGENTS_FETCH_TIMEOUT_MS);
-  return new Promise((resolve) => {
-    let targetUrl: URL;
-    try {
-      const parsedBase = new URL(node.url);
-      const basePath = parsedBase.pathname.replace(/\/+$/, '');
-      targetUrl = new URL(`${parsedBase.origin}${basePath}/api/agents?scope=local&includeArchived=true`);
-    } catch {
-      resolve(null);
-      return;
-    }
-
-    const isHttps = targetUrl.protocol === 'https:';
-    const transport = isHttps ? https : http;
-    const req = transport.request(
-      targetUrl,
-      {
-        method: 'GET',
-        headers: {
-          'X-Node-Token': node.token,
-          Accept: 'application/json',
-        },
-        timeout: timeoutMs,
-        ...(isHttps ? { rejectUnauthorized: !node.insecureTls } : {}),
-      },
-      (res) => {
-        const chunks: Buffer[] = [];
-        res.on('data', (chunk: Buffer) => chunks.push(chunk));
-        res.on('end', () => {
-          if ((res.statusCode ?? 500) !== 200) {
-            resolve(null);
-            return;
-          }
-          try {
-            const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8')) as {
-              agents?: Array<{
-                id?: unknown;
-                name?: unknown;
-                sessionId?: unknown;
-                avatarPokemonId?: unknown;
-              }>;
-            };
-            const rawList = Array.isArray(parsed.agents) ? parsed.agents : [];
-            const records: RemoteAgentAvatarRecord[] = [];
-            for (const item of rawList) {
-              const id = typeof item?.id === 'string' ? item.id.trim() : '';
-              if (!id) continue;
-              records.push({
-                id,
-                name: typeof item.name === 'string' && item.name.trim()
-                  ? item.name.trim()
-                  : null,
-                sessionId: typeof item.sessionId === 'string' && item.sessionId.trim()
-                  ? item.sessionId.trim()
-                  : null,
-                avatarPokemonId: normalizeValidPokemonId(item.avatarPokemonId),
-              });
-            }
-            resolve(records);
-          } catch {
-            resolve(null);
-          }
-        });
-        res.on('error', () => resolve(null));
-      },
-    );
-
-    req.on('timeout', () => {
-      req.destroy();
-      resolve(null);
-    });
-    req.on('error', () => resolve(null));
-    req.end();
-  });
-}
-
 export function createGroupChatService(dependencies: GroupChatServiceDependencies = {}) {
   const repository = dependencies.repository ?? groupChatDb;
   const agentsRepository = dependencies.agentsRepository ?? workbenchAgentsDb;
@@ -1067,9 +322,6 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
   const homeDir = path.resolve(dependencies.homeDir ?? os.homedir());
   const assetsDir = path.resolve(dependencies.assetsDir ?? getDefaultGroupAssetsDir(homeDir));
   const getRemoteNodeById = dependencies.getRemoteNodeById;
-  const listRemoteNodes = dependencies.listRemoteNodes;
-  const fetchRemoteNodeAgents = dependencies.fetchRemoteNodeAgents ?? fetchRemoteNodeAgentsOverHttp;
-  const remoteAvatarCacheTtlMs = dependencies.remoteAvatarCacheTtlMs ?? DEFAULT_REMOTE_AVATAR_CACHE_TTL_MS;
   const getNodeId = dependencies.getNodeId ?? (() => LOCAL_NODE_ID);
   const getNodeName = dependencies.getNodeName ?? getLocalMachineName;
   const resolveUserDisplayName = (): string => {
@@ -1082,13 +334,41 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
   const resolveRemoteNodeName = dependencies.resolveRemoteNodeName;
   const listTaskPtySnapshots = dependencies.listTaskPtySnapshots ?? listManagedPtySnapshotsForTask;
   const listAllPtySnapshots = dependencies.listAllPtySnapshots ?? listAllManagedPtySnapshots;
-  let remoteMembersQuerier: RemoteMembersQuerier | null = dependencies.queryRemoteMembers ?? null;
   // When running as a paired remote Node, Hub shares this Node's assigned ID in `hello`
   // so cross-node DM channels use the exact same canonical participant keys as Hub.
   let assignedNodeIdOnHub: string | null = null;
-  // Per-remote-node cached `workbench_agents` avatar records populated via remote `/api/agents` & `listMembers`.
-  const remoteAgentAvatarCache = new Map<string, { fetchedAt: number; records: RemoteAgentAvatarRecord[] }>();
-  let inFlightRemoteAvatarRefresh: Promise<void> | null = null;
+
+  const avatarCache = createRemoteAvatarCache({
+    agentsRepository,
+    getNodeId,
+    resolveUserDisplayName,
+    listRemoteNodes: dependencies.listRemoteNodes,
+    fetchRemoteNodeAgents: dependencies.fetchRemoteNodeAgents,
+    remoteAvatarCacheTtlMs: dependencies.remoteAvatarCacheTtlMs,
+  });
+  const {
+    normalizeAvatarLookupNodeId,
+    upsertRemoteAgentAvatarCacheRecord,
+    recordChannelParticipantAvatarsIntoCache,
+    refreshRemoteAgentAvatars,
+    buildAgentAvatarLookup,
+    resolveAgentMeta,
+    resolveAgentAvatarPokemonId,
+    hydrateChannelParticipantAvatars,
+    hydrateMessageAvatar,
+  } = avatarCache;
+
+  const membersService = createGroupMembersService({
+    repository,
+    tasksService,
+    avatarCache,
+    getNodeId,
+    getNodeName,
+    listTaskPtySnapshots,
+    listAllPtySnapshots,
+    initialRemoteMembersQuerier: dependencies.queryRemoteMembers ?? null,
+  });
+  const { setRemoteMembersQuerier, listLocalMembers, listMembers } = membersService;
 
   const getAssetsDir = (): string => assetsDir;
 
@@ -1326,356 +606,6 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
     }
 
     return notification;
-  };
-
-  type AgentMetaEntry = {
-    id: string;
-    name: string | null;
-    role: string | null;
-    sessionId: string | null;
-    avatarPokemonId: number | null;
-  };
-
-  type AgentAvatarLookup = {
-    byNodeAgentId: Map<string, AgentMetaEntry>;
-    byNodeSessionId: Map<string, AgentMetaEntry>;
-    byNodeTaskId: Map<string, AgentMetaEntry>;
-  };
-
-  const normalizeAvatarLookupNodeId = (rawNodeId?: string | null): string => {
-    const trimmed = rawNodeId?.trim() || '';
-    const localNodeId = getNodeId();
-    if (!trimmed || trimmed === LOCAL_NODE_ID || trimmed === 'hub' || trimmed === localNodeId) {
-      return LOCAL_NODE_ID;
-    }
-    return trimmed;
-  };
-
-  const upsertRemoteAgentAvatarCacheRecord = (
-    nodeId: string,
-    record: RemoteAgentAvatarRecord,
-  ): void => {
-    const canonicalNodeId = normalizeAvatarLookupNodeId(nodeId);
-    if (canonicalNodeId === LOCAL_NODE_ID) return;
-    const cleanId = record.id.trim();
-    if (!cleanId) return;
-    const cleanName = record.name?.trim() || null;
-    const cleanSessionId = record.sessionId?.trim() || null;
-    const existing = remoteAgentAvatarCache.get(canonicalNodeId);
-    const records = existing ? [...existing.records] : [];
-    const idx = records.findIndex(
-      (item) =>
-        item.id === cleanId
-        || (cleanSessionId && item.sessionId?.trim().toLowerCase() === cleanSessionId.toLowerCase()),
-    );
-    const nextRecord: RemoteAgentAvatarRecord = {
-      id: cleanId,
-      name: cleanName ?? (idx >= 0 ? records[idx]?.name ?? null : null),
-      sessionId: cleanSessionId ?? (idx >= 0 ? records[idx]?.sessionId ?? null : null),
-      avatarPokemonId: record.avatarPokemonId ?? null,
-    };
-    if (idx >= 0) {
-      records[idx] = nextRecord;
-    } else {
-      records.push(nextRecord);
-    }
-    remoteAgentAvatarCache.set(canonicalNodeId, {
-      fetchedAt: existing?.fetchedAt ?? Date.now(),
-      records,
-    });
-  };
-
-  const recordRemoteMembersIntoAvatarCache = (
-    nodeId: string,
-    remoteMembers: readonly GroupMemberRecord[],
-  ): void => {
-    const canonicalNodeId = normalizeAvatarLookupNodeId(nodeId);
-    if (canonicalNodeId === LOCAL_NODE_ID) return;
-    for (const member of remoteMembers) {
-      const avatarId = normalizeValidPokemonId(
-        (member as GroupMemberRecord & { avatarPokemonId?: number | null }).avatarPokemonId,
-      );
-      if (avatarId === null) continue;
-      const taskId = member.taskId?.trim();
-      if (!taskId) continue;
-      upsertRemoteAgentAvatarCacheRecord(canonicalNodeId, {
-        id: taskId,
-        sessionId: member.sessionId?.trim() || null,
-        avatarPokemonId: avatarId,
-      });
-    }
-  };
-
-  const refreshRemoteAgentAvatars = async (
-    options?: { force?: boolean; timeoutMs?: number },
-  ): Promise<void> => {
-    if (!listRemoteNodes) return;
-    const remoteNodes = listRemoteNodes().filter((node) => node.id && node.id !== LOCAL_NODE_ID);
-    if (remoteNodes.length === 0) return;
-
-    const now = Date.now();
-    const force = Boolean(options?.force);
-    const nodesToRefresh = remoteNodes.filter((node) => {
-      if (force) return true;
-      const cached = remoteAgentAvatarCache.get(node.id);
-      return !cached || now - cached.fetchedAt >= remoteAvatarCacheTtlMs;
-    });
-    if (nodesToRefresh.length === 0) return;
-
-    if (inFlightRemoteAvatarRefresh && !force) {
-      await inFlightRemoteAvatarRefresh;
-      return;
-    }
-
-    const run = (async () => {
-      await Promise.allSettled(
-        nodesToRefresh.map(async (node) => {
-          const fetched = await fetchRemoteNodeAgents(node, { timeoutMs: options?.timeoutMs });
-          const fetchedAt = Date.now();
-          if (fetched !== null) {
-            remoteAgentAvatarCache.set(node.id, { fetchedAt, records: fetched });
-          } else {
-            // Preserve previously known avatars on transient offline failure while avoiding tight retry loops.
-            const previous = remoteAgentAvatarCache.get(node.id);
-            remoteAgentAvatarCache.set(node.id, {
-              fetchedAt,
-              records: previous?.records ?? [],
-            });
-          }
-        }),
-      );
-    })();
-
-    inFlightRemoteAvatarRefresh = run;
-    try {
-      await run;
-    } finally {
-      if (inFlightRemoteAvatarRefresh === run) {
-        inFlightRemoteAvatarRefresh = null;
-      }
-    }
-  };
-
-  const indexAgentRecordsIntoLookup = (
-    nodeId: string,
-    records: ReadonlyArray<{
-      id: string;
-      name?: string | null;
-      role?: string | null;
-      sessionId?: string | null;
-      avatarPokemonId?: number | null;
-    }>,
-    lookup: AgentAvatarLookup,
-  ): void => {
-    const canonicalNodeId = normalizeAvatarLookupNodeId(nodeId);
-    for (const agent of records) {
-      const cleanId = agent.id?.trim();
-      if (!cleanId) continue;
-      const cleanSessionRaw = agent.sessionId?.trim() || null;
-      const cleanRole = agent.role?.trim() || null;
-      const entry: AgentMetaEntry = {
-        id: cleanId,
-        name: agent.name?.trim() || null,
-        role: cleanRole,
-        sessionId: cleanSessionRaw,
-        avatarPokemonId: normalizeValidPokemonId(agent.avatarPokemonId),
-      };
-      lookup.byNodeAgentId.set(`${canonicalNodeId}:${cleanId}`, entry);
-      const cleanSessionLower = cleanSessionRaw?.toLowerCase();
-      if (cleanSessionLower) {
-        lookup.byNodeSessionId.set(`${canonicalNodeId}:${cleanSessionLower}`, entry);
-      }
-      const taskKey = `${canonicalNodeId}:${cleanId}`;
-      if (!lookup.byNodeTaskId.has(taskKey)) {
-        lookup.byNodeTaskId.set(taskKey, entry);
-      }
-      if (
-        canonicalNodeId === LOCAL_NODE_ID
-        && isCoordinatorAgentId(cleanId, { role: cleanRole, nodeId: canonicalNodeId })
-        && !lookup.byNodeTaskId.has(`${LOCAL_NODE_ID}:${OWNER_TASK_ID}`)
-      ) {
-        lookup.byNodeTaskId.set(`${LOCAL_NODE_ID}:${OWNER_TASK_ID}`, entry);
-      }
-    }
-  };
-
-  const buildAgentAvatarLookup = (): AgentAvatarLookup => {
-    const lookup: AgentAvatarLookup = {
-      byNodeAgentId: new Map<string, AgentMetaEntry>(),
-      byNodeSessionId: new Map<string, AgentMetaEntry>(),
-      byNodeTaskId: new Map<string, AgentMetaEntry>(),
-    };
-    try {
-      const agents = agentsRepository.listAgents({ includeArchived: true });
-      indexAgentRecordsIntoLookup(LOCAL_NODE_ID, agents, lookup);
-    } catch {
-      // Isolated group-chat unit tests may not initialize `workbench_agents`.
-    }
-    for (const [remoteNodeId, entry] of remoteAgentAvatarCache.entries()) {
-      indexAgentRecordsIntoLookup(remoteNodeId, entry.records, lookup);
-    }
-    return lookup;
-  };
-
-  const resolveAgentMeta = (
-    target: {
-      nodeId?: string | null;
-      agentId?: string | null;
-      sessionId?: string | null;
-      taskId?: string | null;
-    },
-    lookup: AgentAvatarLookup,
-  ): AgentMetaEntry | undefined => {
-    const canonicalNodeId = normalizeAvatarLookupNodeId(target.nodeId);
-    const agentId = target.agentId?.trim();
-    if (agentId) {
-      const entry = lookup.byNodeAgentId.get(`${canonicalNodeId}:${agentId}`);
-      if (entry) return entry;
-    }
-    const sessionId = target.sessionId?.trim().toLowerCase();
-    if (sessionId) {
-      const entry = lookup.byNodeSessionId.get(`${canonicalNodeId}:${sessionId}`);
-      if (entry) return entry;
-    }
-    if (!agentId) {
-      const taskId = target.taskId?.trim();
-      if (taskId) {
-        const entry = lookup.byNodeTaskId.get(`${canonicalNodeId}:${taskId}`);
-        if (entry) return entry;
-      }
-    }
-    return undefined;
-  };
-
-  const resolveAgentAvatarPokemonId = (
-    target: {
-      nodeId?: string | null;
-      agentId?: string | null;
-      sessionId?: string | null;
-      taskId?: string | null;
-    },
-    lookup: AgentAvatarLookup,
-  ): number | null | undefined => {
-    const entry = resolveAgentMeta(target, lookup);
-    return entry ? entry.avatarPokemonId : undefined;
-  };
-
-  const hydrateChannelParticipantAvatars = (
-    channel: GroupChannelSummary,
-    lookup: AgentAvatarLookup,
-  ): GroupChannelSummary => {
-    let changed = false;
-    const userDisplayName = resolveUserDisplayName();
-    const participants = channel.participants.map((participant) => {
-      if (participant.kind === 'user') {
-        if (participant.label === userDisplayName) return participant;
-        changed = true;
-        return {
-          ...participant,
-          label: userDisplayName,
-        };
-      }
-      const meta = resolveAgentMeta(
-        {
-          nodeId: participant.nodeId,
-          agentId: participant.agentId,
-          sessionId: participant.sessionId,
-          taskId: participant.taskId,
-        },
-        lookup,
-      );
-      if (!meta) return participant;
-
-      const isOwner = participant.kind === 'owner' || participant.taskId === OWNER_TASK_ID;
-      const nextAvatar = meta.avatarPokemonId;
-      const nextSessionId = !participant.sessionId?.trim() && meta.sessionId
-        ? meta.sessionId
-        : participant.sessionId;
-      const rawAgentId = participant.agentId?.trim() || '';
-      const rawTaskId = participant.taskId?.trim() || '';
-      const currentLabel = participant.label?.trim() || '';
-      const shouldUpdateLabel = !isOwner && Boolean(meta.name) && (
-        channel.kind === 'group'
-        || !currentLabel
-        || (rawAgentId && currentLabel === rawAgentId)
-        || (rawTaskId && currentLabel === rawTaskId)
-      );
-      const nextLabel = shouldUpdateLabel && meta.name ? meta.name : participant.label;
-      const nextSessionLabel = !isOwner && meta.name && (
-        !participant.sessionLabel?.trim()
-        || (rawAgentId && participant.sessionLabel.trim() === rawAgentId)
-      )
-        ? meta.name
-        : participant.sessionLabel;
-
-      if (
-        nextAvatar === participant.avatarPokemonId
-        && nextSessionId === participant.sessionId
-        && nextLabel === participant.label
-        && nextSessionLabel === participant.sessionLabel
-      ) {
-        return participant;
-      }
-      changed = true;
-      return {
-        ...participant,
-        avatarPokemonId: nextAvatar,
-        ...(nextSessionId !== undefined ? { sessionId: nextSessionId } : {}),
-        ...(nextLabel !== undefined ? { label: nextLabel } : {}),
-        ...(nextSessionLabel !== undefined ? { sessionLabel: nextSessionLabel } : {}),
-      };
-    });
-    const nextLastSenderName =
-      channel.lastSenderName === DEFAULT_USER_DISPLAY_NAME && userDisplayName !== DEFAULT_USER_DISPLAY_NAME
-        ? userDisplayName
-        : channel.lastSenderName;
-    if (nextLastSenderName !== channel.lastSenderName) {
-      changed = true;
-    }
-    return changed ? { ...channel, participants, lastSenderName: nextLastSenderName } : channel;
-  };
-
-  const hydrateMessageAvatar = (
-    message: GroupMessageRecord,
-    lookup: AgentAvatarLookup,
-  ): GroupMessageRecord => {
-    if (message.senderType === 'user') {
-      const userDisplayName = resolveUserDisplayName();
-      if (userDisplayName && message.senderName !== userDisplayName) {
-        return {
-          ...message,
-          senderName: userDisplayName,
-        };
-      }
-      return message;
-    }
-    if (message.senderType !== 'member' && message.senderType !== 'owner') {
-      return message;
-    }
-    const meta = resolveAgentMeta(
-      {
-        nodeId: message.nodeId,
-        sessionId: message.sessionId,
-        taskId: message.senderType === 'owner' ? OWNER_TASK_ID : message.taskId,
-      },
-      lookup,
-    );
-    if (!meta) {
-      return message;
-    }
-    const validId = normalizeValidPokemonId(meta.avatarPokemonId);
-    const nextSenderName =
-      message.senderType === 'member' && meta.name?.trim()
-        ? meta.name.trim()
-        : message.senderName;
-    if (validId === null && nextSenderName === message.senderName) {
-      return message;
-    }
-    return {
-      ...message,
-      ...(nextSenderName !== message.senderName ? { senderName: nextSenderName } : {}),
-      ...(validId !== null ? { avatarPokemonId: validId } : {}),
-    } as GroupMessageRecord;
   };
 
   const resolveLocalTaskAndSessionInfo = async (
@@ -2712,27 +1642,6 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
     };
   };
 
-  const recordChannelParticipantAvatarsIntoCache = (
-    sourceNodeId: string,
-    participants: readonly GroupChannelParticipant[],
-  ): void => {
-    if (!sourceNodeId || sourceNodeId === LOCAL_NODE_ID) return;
-    for (const p of participants) {
-      if (p.kind === 'user') continue;
-      if (p.nodeId !== sourceNodeId) continue;
-      const cleanId = p.agentId?.trim() || p.taskId?.trim() || '';
-      if (!cleanId) continue;
-      const avatarId = normalizeValidPokemonId(p.avatarPokemonId);
-      if (avatarId === null && !p.label?.trim() && !p.sessionId?.trim()) continue;
-      upsertRemoteAgentAvatarCacheRecord(sourceNodeId, {
-        id: cleanId,
-        name: p.label?.trim() || null,
-        sessionId: p.sessionId?.trim() || null,
-        avatarPokemonId: avatarId,
-      });
-    }
-  };
-
   const ingestRemoteChannel = (
     input: IngestRemoteGroupChannelInput,
   ): { channel: GroupChannelSummary; created: boolean } | null => {
@@ -3509,324 +2418,6 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
     channelUpsertedListeners.add(listener);
     return () => {
       channelUpsertedListeners.delete(listener);
-    };
-  };
-
-  const setRemoteMembersQuerier = (querier: RemoteMembersQuerier | null): void => {
-    remoteMembersQuerier = querier;
-  };
-
-  const sortMembers = (items: GroupMemberRecord[]): GroupMemberRecord[] =>
-    [...items].sort((a, b) => {
-      if (a.role !== b.role) return a.role === 'owner' ? -1 : 1;
-      if (a.alive !== b.alive) return a.alive ? -1 : 1;
-      if (a.busy !== b.busy) return a.busy ? -1 : 1;
-      const aTime = a.lastMessageAt ? Date.parse(a.lastMessageAt) : 0;
-      const bTime = b.lastMessageAt ? Date.parse(b.lastMessageAt) : 0;
-      if (aTime !== bTime) return bTime - aTime;
-      return a.memberId.localeCompare(b.memberId);
-    });
-
-  const listLocalMembers = async (options?: { includeDone?: boolean }): Promise<LocalGroupMembersSnapshot> => {
-    const includeDone = Boolean(options?.includeDone);
-    const nodeId = getNodeId();
-    const nodeName = getNodeName();
-
-    const tasks: WorkbenchTaskRecord[] = tasksService?.listTasksPayload
-      ? (await tasksService.listTasksPayload()).tasks
-      : [];
-    const avatarLookup = buildAgentAvatarLookup();
-    const activityStats = repository.listMemberActivityStats({ nodeId });
-    const activityByKey = new Map<string, { lastMessageAt: string; messageCount: number }>();
-    for (const stat of activityStats) {
-      activityByKey.set(`${stat.taskId}::${stat.sessionId ?? ''}`, {
-        lastMessageAt: stat.lastMessageAt,
-        messageCount: stat.messageCount,
-      });
-    }
-
-    const allPtySnapshots = listAllPtySnapshots();
-    const extraPtysByTask = new Map<string, ManagedPtyStatusSnapshot[]>();
-    for (const snapshot of allPtySnapshots) {
-      if (!snapshot.taskId || snapshot.provider === 'plain-shell') continue;
-      const list = extraPtysByTask.get(snapshot.taskId) ?? [];
-      list.push(snapshot);
-      extraPtysByTask.set(snapshot.taskId, list);
-    }
-
-    const members: GroupMemberRecord[] = [];
-    const unassignedTasks: GroupUnassignedTaskRecord[] = [];
-    const seenTaskIds = new Set<string>();
-
-    for (const task of tasks) {
-      seenTaskIds.add(task.id);
-      const role: GroupMemberRole = task.id === OWNER_TASK_ID ? 'owner' : 'member';
-      const mentionHandle = buildGroupMentionHandle(task.id);
-      const taskSnapshots = listTaskPtySnapshots(task.id, task.sessions).filter(
-        (snapshot) => snapshot.provider !== 'plain-shell',
-      );
-      const snapshotBySessionId = new Map<string, ManagedPtyStatusSnapshot>();
-      const unboundLiveSnapshots: ManagedPtyStatusSnapshot[] = [];
-
-      for (const snapshot of [...taskSnapshots, ...(extraPtysByTask.get(task.id) ?? [])]) {
-        const sid = snapshot.sessionId?.trim();
-        if (sid) {
-          const existing = snapshotBySessionId.get(sid);
-          if (!existing || (!existing.alive && snapshot.alive)) {
-            snapshotBySessionId.set(sid, snapshot);
-          }
-        } else if (snapshot.alive && snapshot.ptyKey) {
-          if (!unboundLiveSnapshots.some((item) => item.ptyKey === snapshot.ptyKey)) {
-            unboundLiveSnapshots.push(snapshot);
-          }
-        }
-      }
-
-      const hasAlivePty = [...snapshotBySessionId.values(), ...unboundLiveSnapshots].some((s) => s.alive);
-      if (task.status === 'archived' && !hasAlivePty) {
-        continue;
-      }
-      if (task.status === 'done' && !includeDone && !hasAlivePty) {
-        continue;
-      }
-
-      const taskMembers: GroupMemberRecord[] = [];
-      const seenSessionIds = new Set<string>();
-
-      for (const session of task.sessions) {
-        const sid = session.id.trim();
-        if (!sid || seenSessionIds.has(sid)) continue;
-        seenSessionIds.add(sid);
-        const snapshot = snapshotBySessionId.get(sid);
-        const activity = activityByKey.get(`${task.id}::${sid}`);
-        const avatarPokemonId = resolveAgentAvatarPokemonId({ sessionId: sid, taskId: task.id }, avatarLookup);
-        taskMembers.push({
-          memberId: buildGroupMemberId({ nodeId, taskId: task.id, sessionId: sid }),
-          nodeId,
-          nodeName,
-          taskId: task.id,
-          taskTitle: task.title,
-          taskStatus: task.status,
-          repos: task.repos,
-          sessionId: sid,
-          ...(snapshot?.ptyKey ? { ptyKey: snapshot.ptyKey } : {}),
-          provider: snapshot?.provider || session.provider,
-          sessionLabel: session.label?.trim() || null,
-          ...(avatarPokemonId !== undefined ? { avatarPokemonId } : {}),
-          role,
-          mentionHandle,
-          alive: snapshot?.alive ?? false,
-          busy: snapshot?.busy ?? false,
-          state: snapshot?.state ?? 'unknown',
-          ...(snapshot ? { userTypingActive: snapshot.userTypingActive } : {}),
-          lastMessageAt: activity?.lastMessageAt ?? null,
-          messageCount: activity?.messageCount ?? 0,
-        });
-      }
-
-      for (const [sid, snapshot] of snapshotBySessionId.entries()) {
-        if (seenSessionIds.has(sid) || !snapshot.alive) continue;
-        seenSessionIds.add(sid);
-        const activity = activityByKey.get(`${task.id}::${sid}`);
-        const avatarPokemonId = resolveAgentAvatarPokemonId({ sessionId: sid, taskId: task.id }, avatarLookup);
-        taskMembers.push({
-          memberId: buildGroupMemberId({ nodeId, taskId: task.id, sessionId: sid }),
-          nodeId,
-          nodeName,
-          taskId: task.id,
-          taskTitle: task.title,
-          taskStatus: task.status,
-          repos: task.repos,
-          sessionId: sid,
-          ...(snapshot.ptyKey ? { ptyKey: snapshot.ptyKey } : {}),
-          provider: snapshot.provider,
-          sessionLabel: null,
-          ...(avatarPokemonId !== undefined ? { avatarPokemonId } : {}),
-          role,
-          mentionHandle,
-          alive: snapshot.alive,
-          busy: snapshot.busy,
-          state: snapshot.state,
-          userTypingActive: snapshot.userTypingActive,
-          lastMessageAt: activity?.lastMessageAt ?? null,
-          messageCount: activity?.messageCount ?? 0,
-        });
-      }
-
-      for (const snapshot of unboundLiveSnapshots) {
-        const activity = activityByKey.get(`${task.id}::`);
-        const avatarPokemonId = resolveAgentAvatarPokemonId({ taskId: task.id }, avatarLookup);
-        taskMembers.push({
-          memberId: buildGroupMemberId({ nodeId, taskId: task.id, ptyKey: snapshot.ptyKey }),
-          nodeId,
-          nodeName,
-          taskId: task.id,
-          taskTitle: task.title,
-          taskStatus: task.status,
-          repos: task.repos,
-          sessionId: null,
-          ptyKey: snapshot.ptyKey,
-          provider: snapshot.provider,
-          sessionLabel: null,
-          ...(avatarPokemonId !== undefined ? { avatarPokemonId } : {}),
-          role,
-          mentionHandle,
-          alive: snapshot.alive,
-          busy: snapshot.busy,
-          state: snapshot.state,
-          userTypingActive: snapshot.userTypingActive,
-          lastMessageAt: activity?.lastMessageAt ?? null,
-          messageCount: activity?.messageCount ?? 0,
-        });
-      }
-
-      if (taskMembers.length === 0) {
-        unassignedTasks.push({
-          nodeId,
-          nodeName,
-          taskId: task.id,
-          taskTitle: task.title,
-          taskStatus: task.status,
-          repos: task.repos,
-          role,
-          mentionHandle,
-        });
-      } else {
-        members.push(...taskMembers);
-      }
-    }
-
-    for (const [taskId, snapshots] of extraPtysByTask.entries()) {
-      if (seenTaskIds.has(taskId)) continue;
-      for (const snapshot of snapshots) {
-        if (!snapshot.alive) continue;
-        const sid = snapshot.sessionId?.trim() || null;
-        const activity = activityByKey.get(`${taskId}::${sid ?? ''}`);
-        const avatarPokemonId = resolveAgentAvatarPokemonId({ sessionId: sid, taskId }, avatarLookup);
-        const role: GroupMemberRole = taskId === OWNER_TASK_ID ? 'owner' : 'member';
-        members.push({
-          memberId: buildGroupMemberId({ nodeId, taskId, sessionId: sid, ptyKey: snapshot.ptyKey }),
-          nodeId,
-          nodeName,
-          taskId,
-          taskTitle: taskId === OWNER_TASK_ID ? OWNER_DISPLAY_NAME : taskId,
-          taskStatus: 'in_progress',
-          repos: [],
-          sessionId: sid,
-          ...(snapshot.ptyKey ? { ptyKey: snapshot.ptyKey } : {}),
-          provider: snapshot.provider,
-          sessionLabel: null,
-          ...(avatarPokemonId !== undefined ? { avatarPokemonId } : {}),
-          role,
-          mentionHandle: buildGroupMentionHandle(taskId),
-          alive: snapshot.alive,
-          busy: snapshot.busy,
-          state: snapshot.state,
-          userTypingActive: snapshot.userTypingActive,
-          lastMessageAt: activity?.lastMessageAt ?? null,
-          messageCount: activity?.messageCount ?? 0,
-        });
-      }
-    }
-
-    return {
-      nodeId,
-      nodeName,
-      members: sortMembers(members),
-      unassignedTasks,
-    };
-  };
-
-  const listMembers = async (options: ListGroupMembersOptions = {}): Promise<GroupMembersResult> => {
-    const scope = options.scope === 'local' ? 'local' : 'all';
-    const includeDone = Boolean(options.includeDone);
-    const local = await listLocalMembers({ includeDone });
-
-    const nodes: GroupMemberNodeStatus[] = [
-      {
-        nodeId: local.nodeId,
-        nodeName: local.nodeName,
-        reachable: true,
-        isLocal: true,
-      },
-    ];
-    const allMembers: GroupMemberRecord[] = [...local.members];
-    const allUnassigned: GroupUnassignedTaskRecord[] = [...local.unassignedTasks];
-
-    if (scope === 'all' && remoteMembersQuerier) {
-      const [remoteOutcomes] = await Promise.all([
-        remoteMembersQuerier({
-          includeDone,
-          timeoutMs: options.timeoutMs,
-        }),
-        refreshRemoteAgentAvatars({ timeoutMs: options.timeoutMs }),
-      ]);
-
-      for (const outcome of remoteOutcomes) {
-        if (outcome.reachable && outcome.members.length > 0) {
-          recordRemoteMembersIntoAvatarCache(outcome.nodeId, outcome.members);
-        }
-      }
-      const remoteAvatarLookup = buildAgentAvatarLookup();
-
-      for (const outcome of remoteOutcomes) {
-        nodes.push({
-          nodeId: outcome.nodeId,
-          nodeName: outcome.nodeName,
-          reachable: outcome.reachable,
-          isLocal: false,
-          ...(outcome.reason ? { reason: outcome.reason } : {}),
-          ...(outcome.error ? { error: outcome.error } : {}),
-        });
-
-        if (!outcome.reachable) continue;
-
-        for (const member of outcome.members) {
-          const normalizedNodeId = outcome.nodeId;
-          const normalizedNodeName = outcome.nodeName || member.nodeName;
-          const resolvedRemoteAvatar = resolveAgentAvatarPokemonId(
-            {
-              nodeId: normalizedNodeId,
-              sessionId: member.sessionId,
-              taskId: member.taskId,
-            },
-            remoteAvatarLookup,
-          );
-          const existingAvatar = normalizeValidPokemonId(
-            (member as GroupMemberRecord & { avatarPokemonId?: number | null }).avatarPokemonId,
-          );
-          const effectiveAvatar = normalizeValidPokemonId(resolvedRemoteAvatar) ?? existingAvatar;
-          allMembers.push({
-            ...member,
-            nodeId: normalizedNodeId,
-            nodeName: normalizedNodeName,
-            ...(effectiveAvatar !== null ? { avatarPokemonId: effectiveAvatar } : {}),
-            memberId: buildGroupMemberId({
-              nodeId: normalizedNodeId,
-              taskId: member.taskId,
-              sessionId: member.sessionId,
-              ptyKey: member.ptyKey,
-            }),
-          });
-        }
-
-        for (const task of outcome.unassignedTasks) {
-          allUnassigned.push({
-            ...task,
-            nodeId: outcome.nodeId,
-            nodeName: outcome.nodeName || task.nodeName,
-          });
-        }
-      }
-    } else if (scope === 'all') {
-      await refreshRemoteAgentAvatars({ timeoutMs: options.timeoutMs });
-    }
-
-    return {
-      members: sortMembers(allMembers),
-      unassignedTasks: allUnassigned,
-      nodes,
-      queriedAt: new Date().toISOString(),
     };
   };
 

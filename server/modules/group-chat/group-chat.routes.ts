@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 import express from 'express';
-import type { Request, RequestHandler, Response } from 'express';
+import type { NextFunction, Request, Response } from 'express';
 
 import { authenticateGroupChatRequest } from '@/modules/auth/index.js';
 import {
@@ -21,7 +21,7 @@ import {
 import { LOCAL_NODE_ID, type StoredRemoteNode } from '@/modules/nodes/index.js';
 import { listFridayAssetDirectories } from '@/shared/index.js';
 import type { GroupArtifactInput, GroupMessageSenderType } from '@/shared/types.js';
-import { AppError } from '@/shared/utils.js';
+import { AppError, asyncHandler } from '@/shared/utils.js';
 
 const VALID_SENDER_TYPES = new Set<GroupMessageSenderType>(['owner', 'member', 'user', 'system']);
 const SSE_HEARTBEAT_INTERVAL_MS = 25_000;
@@ -87,26 +87,6 @@ function readOptionalString(raw: unknown): string | undefined {
   if (typeof raw !== 'string') return undefined;
   const trimmed = raw.trim();
   return trimmed || undefined;
-}
-
-function wrapRoute(handler: (request: Request, response: Response) => Promise<void>): RequestHandler {
-  return async (request, response, next) => {
-    try {
-      await handler(request, response);
-    } catch (error) {
-      if (error instanceof AppError) {
-        response.status(error.statusCode).json({
-          success: false,
-          error: {
-            code: error.code,
-            message: error.message,
-          },
-        });
-        return;
-      }
-      next(error);
-    }
-  };
 }
 
 function normalizeComparePath(rawPath: string): string {
@@ -276,7 +256,7 @@ export function createGroupChatRouter(
   router.use(authenticateGroupChatRequest);
   router.use(express.json({ limit: '2mb' }));
 
-  router.get('/artifact-image', wrapRoute(async (request, response) => {
+  router.get('/artifact-image', asyncHandler(async (request, response) => {
     const rawPath = readOptionalString(request.query.path);
     if (!rawPath) {
       throw new AppError('Query parameter "path" is required', {
@@ -400,13 +380,13 @@ export function createGroupChatRouter(
     });
   }));
 
-  router.get('/channels', wrapRoute(async (_request, response) => {
+  router.get('/channels', asyncHandler(async (_request, response) => {
     await service.refreshRemoteAgentAvatars();
     const payload = service.listChannels();
     response.json(payload);
   }));
 
-  router.patch('/channels/:channelId/avatar', wrapRoute(async (request, response) => {
+  router.patch('/channels/:channelId/avatar', asyncHandler(async (request, response) => {
     const body = readBody(request);
     if (!('avatar' in body)) {
       throw new AppError('Request body must include "avatar" (string or null)', {
@@ -421,7 +401,7 @@ export function createGroupChatRouter(
     response.json(result);
   }));
 
-  router.post('/channels/dm', wrapRoute(async (request, response) => {
+  router.post('/channels/dm', asyncHandler(async (request, response) => {
     const body = readBody(request);
     const toNodeId = readOptionalString(body.toNodeId);
     const toMemberId = readOptionalString(body.toMemberId);
@@ -444,7 +424,7 @@ export function createGroupChatRouter(
     response.status(result.created ? 201 : 200).json(result);
   }));
 
-  router.get('/members', wrapRoute(async (request, response) => {
+  router.get('/members', asyncHandler(async (request, response) => {
     const rawScope = typeof request.query.scope === 'string' ? request.query.scope.trim().toLowerCase() : 'all';
     const scope = rawScope === 'local' ? 'local' : 'all';
     const rawIncludeDone = typeof request.query.includeDone === 'string'
@@ -461,7 +441,7 @@ export function createGroupChatRouter(
     response.json(payload);
   }));
 
-  router.get('/messages', wrapRoute(async (request, response) => {
+  router.get('/messages', asyncHandler(async (request, response) => {
     const channelId = readOptionalString(request.query.channelId) ?? MAIN_GROUP_CHANNEL_ID;
     const sinceId = readOptionalInt(request.query.sinceId);
     const beforeId = readOptionalInt(request.query.beforeId);
@@ -473,7 +453,7 @@ export function createGroupChatRouter(
     response.json(payload);
   }));
 
-  router.post('/messages', wrapRoute(async (request, response) => {
+  router.post('/messages', asyncHandler(async (request, response) => {
     const body = readBody(request);
     const content = readOptionalString(body.content) ?? '';
     if (!content) {
@@ -514,7 +494,7 @@ export function createGroupChatRouter(
     response.status(result.deduplicated ? 200 : 201).json(result);
   }));
 
-  router.post('/read', wrapRoute(async (request, response) => {
+  router.post('/read', asyncHandler(async (request, response) => {
     const body = readBody(request);
     const channelId = readOptionalString(body.channelId) ?? MAIN_GROUP_CHANNEL_ID;
     const readerId = readOptionalString(body.readerId) ?? USER_READER_ID;
@@ -526,7 +506,7 @@ export function createGroupChatRouter(
     response.json(result);
   }));
 
-  router.post('/focus-client', wrapRoute(async (request, response) => {
+  router.post('/focus-client', asyncHandler(async (request, response) => {
     const body = readBody(request);
     const channelId = readOptionalString(body.channelId);
     const messageId = body.messageId === undefined || body.messageId === null
@@ -576,6 +556,20 @@ export function createGroupChatRouter(
 
     request.on('close', cleanup);
     request.on('error', cleanup);
+  });
+
+  router.use((error: unknown, _request: Request, response: Response, next: NextFunction) => {
+    if (error instanceof AppError) {
+      response.status(error.statusCode).json({
+        success: false,
+        error: {
+          code: error.code,
+          message: error.message,
+        },
+      });
+      return;
+    }
+    next(error);
   });
 
   return router;

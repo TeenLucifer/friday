@@ -1,0 +1,368 @@
+import {
+  buildGroupMemberId,
+  buildGroupMentionHandle,
+  OWNER_DISPLAY_NAME,
+} from '@/modules/group-chat/channel-addressing.js';
+import type { GroupMessageRecord } from '@/shared/types.js';
+
+export const MAX_WAKEUP_MESSAGE_BODY_CHARS = 3_000;
+export const MAX_WAKEUP_BATCH_BODY_CHARS = 8_000;
+const MIN_WAKEUP_OLDER_MESSAGE_BODY_CHARS = 200;
+
+export type ProjectOnboardingWakeupInput = {
+  projectId: string;
+  projectTitle: string;
+  projectDir?: string | null;
+  repos?: string[];
+  projectChannelId: string;
+  agentId: string;
+  agentNodeId?: string;
+  memberRole?: string;
+};
+
+export type ProjectOnboardingWakeupResult =
+  | {
+    status: 'skipped';
+    reason: 'owner_self' | 'subtask_or_archived' | 'deduplicated' | 'invalid_input';
+  }
+  | { status: 'queued_busy'; agentId: string; projectId: string }
+  | {
+    status: 'dispatched';
+    dispatchStatus: 'reused' | 'created';
+    agentId: string;
+    projectId: string;
+    sessionId?: string;
+  }
+  | { status: 'remote_notified'; agentId: string; agentNodeId: string; projectId: string };
+
+export function summarizeRecentOutput(raw: string): string {
+  const lines = raw
+    .split('\n')
+    .map((line) => line.trim())
+    .filter(Boolean);
+  if (lines.length === 0) return '';
+  const tail = lines.slice(-3).join(' / ');
+  return tail.length > 220 ? `${tail.slice(0, 217)}...` : tail;
+}
+
+function extractNormalizedMessageBody(msg: GroupMessageRecord): string {
+  if (msg.kind === 'report') {
+    const parts = [
+      msg.background ? `背景：${msg.background}` : null,
+      msg.conclusion ? `结论：${msg.conclusion}` : null,
+      !msg.background && !msg.conclusion ? msg.content : null,
+    ].filter(Boolean);
+    return parts.join(' | ').replace(/\s+/g, ' ').trim();
+  }
+  return (msg.content || msg.conclusion || '').replace(/\s+/g, ' ').trim();
+}
+
+function sliceSafeUtf16(text: string, maxChars: number): string {
+  if (maxChars <= 0) return '';
+  if (text.length <= maxChars) return text;
+  let end = maxChars;
+  const lastCode = text.charCodeAt(end - 1);
+  if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
+    end -= 1;
+  }
+  return text.slice(0, end);
+}
+
+function formatMessageSummaryBody(
+  msg: GroupMessageRecord,
+  maxBodyChars = MAX_WAKEUP_MESSAGE_BODY_CHARS,
+): string {
+  const raw = extractNormalizedMessageBody(msg);
+  let body = raw;
+  if (raw.length > maxBodyChars) {
+    const clipped = sliceSafeUtf16(raw, maxBodyChars).trimEnd();
+    body = `${clipped}…（原文共 ${raw.length} 字，完整内容请调用 read_group_messages 查看）`;
+  }
+  return msg.artifacts.length > 0 ? `${body} | 附件：${msg.artifacts.join(', ')}` : body;
+}
+
+function formatBatchMessageSummaryBodies(
+  messages: GroupMessageRecord[],
+  options?: {
+    maxMessageChars?: number;
+    maxBatchChars?: number;
+  },
+): string[] {
+  if (messages.length === 0) return [];
+  const maxMessageChars = Math.max(1, options?.maxMessageChars ?? MAX_WAKEUP_MESSAGE_BODY_CHARS);
+  const maxBatchChars = Math.max(maxMessageChars, options?.maxBatchChars ?? MAX_WAKEUP_BATCH_BODY_CHARS);
+
+  const desired = messages.map((msg) => Math.min(extractNormalizedMessageBody(msg).length, maxMessageChars));
+  const totalDesired = desired.reduce((acc, len) => acc + len, 0);
+
+  if (totalDesired <= maxBatchChars) {
+    return messages.map((msg) => formatMessageSummaryBody(msg, maxMessageChars));
+  }
+
+  // Over batch budget: guarantee the newest message can retain up to `maxMessageChars`,
+  // reserve a readable floor for earlier messages, then distribute remaining budget newest-first.
+  const count = messages.length;
+  const newestDesired = desired[count - 1];
+  const olderFloor = count <= 1
+    ? maxMessageChars
+    : Math.max(
+        1,
+        Math.min(
+          MIN_WAKEUP_OLDER_MESSAGE_BODY_CHARS,
+          Math.floor((maxBatchChars - newestDesired) / (count - 1)),
+        ),
+      );
+
+  const allocated = desired.map((len, idx) =>
+    idx === count - 1 ? newestDesired : Math.min(len, olderFloor),
+  );
+  let remaining = Math.max(0, maxBatchChars - allocated.reduce((acc, len) => acc + len, 0));
+
+  for (let i = count - 2; i >= 0 && remaining > 0; i -= 1) {
+    const extraNeed = desired[i] - allocated[i];
+    if (extraNeed <= 0) continue;
+    const grant = Math.min(extraNeed, remaining);
+    allocated[i] += grant;
+    remaining -= grant;
+  }
+
+  return messages.map((msg, idx) => formatMessageSummaryBody(msg, allocated[idx]));
+}
+
+const SQLITE_UTC_TIMESTAMP_REGEX = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d+)?$/;
+
+function pad2(value: number): string {
+  return String(value).padStart(2, '0');
+}
+
+/**
+ * Formats a message timestamp into a compact local-time prefix for terminal wakeup prompts:
+ * - Same local calendar day as `nowMs`: `[HH:mm]` (e.g. `[20:18]`)
+ * - Different local calendar day: `[MM-DD HH:mm]` (e.g. `[12-06 18:30]`)
+ * - Missing or unparseable timestamp: `''` (smoothly omitted).
+ */
+export function formatWakeupMessageTime(
+  createdAt: string | null | undefined,
+  nowMs = Date.now(),
+): string {
+  if (typeof createdAt !== 'string') return '';
+  const trimmed = createdAt.trim();
+  if (!trimmed) return '';
+  const normalized = SQLITE_UTC_TIMESTAMP_REGEX.test(trimmed)
+    ? `${trimmed.replace(' ', 'T')}Z`
+    : trimmed;
+  const parsedMs = Date.parse(normalized);
+  if (!Number.isFinite(parsedMs)) return '';
+
+  const msgDate = new Date(parsedMs);
+  const nowDate = new Date(Number.isFinite(nowMs) ? nowMs : Date.now());
+  const hh = pad2(msgDate.getHours());
+  const mm = pad2(msgDate.getMinutes());
+  const isSameLocalDay =
+    msgDate.getFullYear() === nowDate.getFullYear()
+    && msgDate.getMonth() === nowDate.getMonth()
+    && msgDate.getDate() === nowDate.getDate();
+
+  if (isSameLocalDay) {
+    return `[${hh}:${mm}]`;
+  }
+  const month = pad2(msgDate.getMonth() + 1);
+  const day = pad2(msgDate.getDate());
+  return `[${month}-${day} ${hh}:${mm}]`;
+}
+
+function resolveUserSenderLabel(msg: GroupMessageRecord): string {
+  return msg.senderName?.trim() || '用户';
+}
+
+const MCP_REPLY_VISIBILITY_NOTICE =
+  '重要：你在终端直接打印的文字在聊天窗口中不可见！凡是需要回复用户/对方，必须调用 `friday-group` MCP 的 `send_group_message` 发回本频道（如 Claude Code 延迟加载了 MCP 工具，请先用 `ToolSearch` 搜索加载 `send_group_message` 再调用）。';
+
+const USER_MUST_REPLY_NOTICE =
+  '用户亲自发来的消息（哪怕只是 `hello` 或简短问候）务必调用 `send_group_message` 简短回复，切勿沉默';
+
+/** Formats a compact batch wakeup prompt for `_friday` summarizing unread main-group messages. */
+export function buildOwnerWakeupPrompt(
+  messages: GroupMessageRecord[],
+  options?: { targetSessionId?: string; nowMs?: number },
+): string {
+  const sessionHint = options?.targetSessionId ? `、sessionId="${options.targetSessionId}"` : '';
+  const nowMs = options?.nowMs ?? Date.now();
+  const header = `[总工作群新消息 · 共 ${messages.length} 条] 请审阅以下消息并决定下一步统筹动作（可调用 list_group_members 查看全群在线成员；回复总工作群请调用 send_group_message 且务必带 taskId="_friday"${sessionHint}；如需私下跟进某个任务或具体会话请直接用 send_group_message 指定 toTaskId / toSessionId / toNodeId / toMemberId 发起单聊；仅在需要用户拍板、审批或存在阻塞异常时再 @用户 或设置 needsUserAttention=true；${MCP_REPLY_VISIBILITY_NOTICE}）：`;
+  const bodies = formatBatchMessageSummaryBodies(messages);
+  const lines = messages.map((msg, idx) => {
+    const body = bodies[idx];
+    const attentionFlag = msg.needsUserAttention ? ' [需关注]' : '';
+    const timeTag = formatWakeupMessageTime(msg.createdAt, nowMs);
+    const timePrefix = timeTag ? `${timeTag} ` : '';
+    if (msg.senderType === 'user' && msg.kind !== 'system_fallback') {
+      return `- ${timePrefix}[${resolveUserSenderLabel(msg)}]${attentionFlag} ${body}`;
+    }
+    const origin = [msg.nodeName || msg.nodeId, msg.taskTitle || msg.taskId || msg.senderName]
+      .filter(Boolean)
+      .join(' · ');
+    const kindLabel = msg.kind === 'system_fallback' ? '系统告警' : '群聊';
+    const memberId = msg.taskId && msg.sessionId
+      ? buildGroupMemberId({ nodeId: msg.nodeId, taskId: msg.taskId, sessionId: msg.sessionId })
+      : null;
+    const mentionHandle = msg.taskId ? buildGroupMentionHandle(msg.taskId) : null;
+    const identityTags = [
+      memberId ? `member=${memberId}` : null,
+      mentionHandle ? `handle=${mentionHandle}` : null,
+    ].filter(Boolean);
+    const identitySuffix = identityTags.length > 0 ? ` (${identityTags.join(', ')})` : '';
+    return `- ${timePrefix}[${kindLabel}][${origin}]${identitySuffix}${attentionFlag} ${body}`;
+  });
+  return `${header}\n${lines.join('\n')}`;
+}
+
+/** Formats a wakeup prompt for a task or specific session receiving unread messages inside a transparent 1-on-1 DM channel. */
+export function buildDmWakeupPrompt(options: {
+  channelId: string;
+  targetTaskId: string;
+  targetSessionId?: string;
+  messages: GroupMessageRecord[];
+  nowMs?: number;
+}): string {
+  const { channelId, targetTaskId, targetSessionId, messages } = options;
+  const nowMs = options.nowMs ?? Date.now();
+  const sessionHint = targetSessionId ? `、sessionId="${targetSessionId}"` : '';
+  const hasUserMessage = messages.some((msg) => msg.senderType === 'user');
+  const replyPolicy = hasUserMessage
+    ? USER_MUST_REPLY_NOTICE
+    : '如果只是确认收到且无实质补充或新任务，无需再发客套回复以免造成无效循环对话';
+  const header = `[单聊新消息 · 频道 ${channelId} · 共 ${messages.length} 条] 请审阅以下单聊消息并按需处理（如需回复对方请调用 friday-group MCP 的 send_group_message，传入 channelId="${channelId}"、taskId="${targetTaskId}"${sessionHint} 和自然聊天 content；${MCP_REPLY_VISIBILITY_NOTICE}${replyPolicy}）：`;
+  const bodies = formatBatchMessageSummaryBodies(messages);
+  const lines = messages.map((msg, idx) => {
+    const origin = msg.senderType === 'user'
+      ? resolveUserSenderLabel(msg)
+      : msg.senderType === 'owner'
+        ? (msg.senderName?.trim() || OWNER_DISPLAY_NAME)
+        : [msg.nodeName || msg.nodeId, msg.taskTitle || msg.taskId || msg.senderName]
+          .filter(Boolean)
+          .join(' · ');
+    const body = bodies[idx];
+    const attentionFlag = msg.needsUserAttention ? ' [需关注]' : '';
+    const timeTag = formatWakeupMessageTime(msg.createdAt, nowMs);
+    const timePrefix = timeTag ? `${timeTag} ` : '';
+    return `- ${timePrefix}[${origin}]${attentionFlag} ${body}`;
+  });
+  return `${header}\n${lines.join('\n')}`;
+}
+
+/** Formats a wakeup prompt for a project member receiving targeted triggering message(s) in a project-scoped group chat (`project:<uuid>`). */
+export function buildProjectGroupWakeupPrompt(options: {
+  channelId: string;
+  channelTitle: string;
+  targetTaskId: string;
+  targetSessionId?: string;
+  projectDir?: string | null;
+  repos?: string[];
+  messages: GroupMessageRecord[];
+  /** Unread non-system messages between the member's previous read cursor and the earliest triggering message that were intentionally skipped to avoid context bloat. */
+  skippedBackgroundCount?: number;
+  /** True when earlier channel history exists before the earliest triggering message (enables on-demand `beforeId` hint even when `skippedBackgroundCount === 0`). */
+  hasEarlierHistory?: boolean;
+  nowMs?: number;
+}): string {
+  const {
+    channelId,
+    channelTitle,
+    targetTaskId,
+    targetSessionId,
+    projectDir,
+    repos,
+    messages,
+    skippedBackgroundCount = 0,
+    hasEarlierHistory = false,
+  } = options;
+  const nowMs = options.nowMs ?? Date.now();
+  const sessionHint = targetSessionId ? `、sessionId="${targetSessionId}"` : '';
+  const hasUserMessage = messages.some((msg) => msg.senderType === 'user');
+  const replyPolicy = hasUserMessage
+    ? USER_MUST_REPLY_NOTICE
+    : '如果只是确认收到且无实质补充，无需回复以免造成无效循环对话';
+  const header = `[项目群新消息 · ${channelTitle} (${channelId}) · 共 ${messages.length} 条] 请审阅以下项目群消息并按需处理（如需在项目群回复请调用 friday-group MCP 的 send_group_message，传入 channelId="${channelId}"、taskId="${targetTaskId}"${sessionHint} 和自然聊天 content；${MCP_REPLY_VISIBILITY_NOTICE}${replyPolicy}）：`;
+  const cleanProjectDir = projectDir?.trim() || '';
+  const cleanRepos = (repos ?? []).map((item) => item.trim()).filter(Boolean);
+  const contextParts = [
+    cleanProjectDir ? `项目目录：\`${cleanProjectDir}\`` : null,
+    cleanRepos.length > 0 ? `关联仓库：${cleanRepos.map((repo) => `\`${repo}\``).join('、')}` : null,
+  ].filter(Boolean);
+  const contextLine = contextParts.length > 0 ? `\n${contextParts.join(' · ')}` : '';
+  const earliestTriggerId = messages[0]?.id;
+  const safeSkipped = Number.isFinite(skippedBackgroundCount) ? Math.max(0, Math.floor(skippedBackgroundCount)) : 0;
+  let historyHintLine = '';
+  if (earliestTriggerId && earliestTriggerId > 0) {
+    if (safeSkipped > 0) {
+      historyHintLine = `\n上下文提示：本群此前另有 ${safeSkipped} 条背景消息未一并注入，如缺上下文请调用 \`friday-group\` MCP 的 \`read_group_messages\`，传入 \`channelId="${channelId}"\`、\`beforeId=${earliestTriggerId}\`、\`limit=15\` 按需往前翻看。`;
+    } else if (hasEarlierHistory) {
+      historyHintLine = `\n上下文提示：如需回顾更早历史讨论，可调用 \`friday-group\` MCP 的 \`read_group_messages\`，传入 \`channelId="${channelId}"\`、\`beforeId=${earliestTriggerId}\`、\`limit=15\` 按需往前翻看。`;
+    }
+  }
+  const bodies = formatBatchMessageSummaryBodies(messages);
+  const lines = messages.map((msg, idx) => {
+    const origin = msg.senderType === 'user'
+      ? resolveUserSenderLabel(msg)
+      : msg.senderType === 'owner'
+        ? (msg.senderName?.trim() || OWNER_DISPLAY_NAME)
+        : [msg.nodeName || msg.nodeId, msg.senderName || msg.taskTitle || msg.taskId]
+          .filter(Boolean)
+          .join(' · ');
+    const body = bodies[idx];
+    const attentionFlag = msg.needsUserAttention ? ' [需关注]' : '';
+    const timeTag = formatWakeupMessageTime(msg.createdAt, nowMs);
+    const timePrefix = timeTag ? `${timeTag} ` : '';
+    return `- ${timePrefix}[${origin}]${attentionFlag} ${body}`;
+  });
+  return `${header}${contextLine}${historyHintLine}\n${lines.join('\n')}`;
+}
+
+/** Formats a wakeup prompt when the human operator (`user`) explicitly `@`mentions a member in the Main Group. */
+export function buildMainGroupUserMentionPrompt(options: {
+  targetTaskId: string;
+  targetSessionId?: string;
+  messages: GroupMessageRecord[];
+  nowMs?: number;
+}): string {
+  const { targetTaskId, targetSessionId, messages } = options;
+  const nowMs = options.nowMs ?? Date.now();
+  const sessionHint = targetSessionId ? `、sessionId="${targetSessionId}"` : '';
+  const header = `[总工作群 · 用户 @了你 · 共 ${messages.length} 条] 用户在总工作群点名了你，请审阅并按需处理（如需在总工作群回复请调用 friday-group MCP 的 send_group_message，传入 channelId="group"、taskId="${targetTaskId}"${sessionHint} 和自然聊天 content；${MCP_REPLY_VISIBILITY_NOTICE}若需私下跟进也可直接发单聊）：`;
+  const bodies = formatBatchMessageSummaryBodies(messages);
+  const lines = messages.map((msg, idx) => {
+    const senderLabel = msg.senderType === 'user'
+      ? resolveUserSenderLabel(msg)
+      : (msg.senderName?.trim() || '用户');
+    const body = bodies[idx];
+    const attentionFlag = msg.needsUserAttention ? ' [需关注]' : '';
+    const timeTag = formatWakeupMessageTime(msg.createdAt, nowMs);
+    const timePrefix = timeTag ? `${timeTag} ` : '';
+    return `- ${timePrefix}[${senderLabel}]${attentionFlag} ${body}`;
+  });
+  return `${header}\n${lines.join('\n')}`;
+}
+
+/** Builds the concise onboarding prompt delivered when an agent is newly bound to a project. */
+export function buildProjectOnboardingPrompt(input: ProjectOnboardingWakeupInput): string {
+  const roleLabel = input.memberRole?.trim().toLowerCase() === 'pm' ? '项目 PM' : '项目成员';
+  const cleanTitle = input.projectTitle.trim() || input.projectId;
+  const cleanDir = input.projectDir?.trim() || '';
+  const cleanRepos = (input.repos ?? []).map((item) => item.trim()).filter(Boolean);
+  const lines = [
+    `[项目入组通知 · ${cleanTitle}] 你已被绑定加入项目「${cleanTitle}」（项目 ID：${input.projectId}，角色：${roleLabel}，项目专属群：${input.projectChannelId}）。`,
+  ];
+  if (cleanDir) {
+    lines.push(`- 项目文档目录：\`${cleanDir}\`（请重点阅读其中的 \`README.md\`、\`SUMMARY.md\`、\`AGENTS.md\` 等文档）。`);
+  }
+  if (cleanRepos.length > 0) {
+    lines.push(`- 关联代码仓库：${cleanRepos.map((repo) => `\`${repo}\``).join('、')}。`);
+  }
+  lines.push(
+    '请按以下 3 步完成入组准备：',
+    '1. 立即通读项目文档，了解项目背景、目标、约束与当前进展；',
+    '2. 将关键上下文摘要沉淀写入你自己的 `memory.md`；',
+    `3. 读完后在项目群调用 \`friday-group\` MCP 的 \`send_group_message\`（传入 \`channelId="${input.projectChannelId}"\`、\`taskId="${input.projectId}"\`）发 1-2 句简短报到，确认已入组读完文档、随时待命（禁止发长文，禁止 \`@用户\`，不要设置 \`needsUserAttention\`）。`,
+  );
+  return lines.join('\n');
+}

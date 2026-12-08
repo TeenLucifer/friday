@@ -1,5 +1,5 @@
 import express from 'express';
-import type { Request, RequestHandler, Response } from 'express';
+import type { NextFunction, Request, Response } from 'express';
 
 import type {
   AgentsService,
@@ -9,26 +9,12 @@ import type {
   UpdateAgentInput,
 } from '@/modules/agents/agents.service.js';
 import type { AgentStatus } from '@/shared/types.js';
-import { AppError } from '@/shared/utils.js';
+import { AppError, asyncHandler } from '@/shared/utils.js';
 
 function readBody(request: Request): Record<string, unknown> {
   return typeof request.body === 'object' && request.body !== null
     ? (request.body as Record<string, unknown>)
     : {};
-}
-
-function wrapRoute(handler: (request: Request, response: Response) => Promise<void>): RequestHandler {
-  return async (request, response, next) => {
-    try {
-      await handler(request, response);
-    } catch (error) {
-      if (error instanceof AppError) {
-        response.status(error.statusCode).json({ error: error.message, code: error.code });
-        return;
-      }
-      next(error);
-    }
-  };
 }
 
 function readInitialProjects(raw: unknown): InitialProjectAssignment[] | undefined {
@@ -54,11 +40,11 @@ function readInitialProjects(raw: unknown): InitialProjectAssignment[] | undefin
 export function createAgentsRouter(service: AgentsService): express.Router {
   const router = express.Router();
 
-  router.get('/templates', wrapRoute(async (_request, response) => {
+  router.get('/templates', asyncHandler(async (_request, response) => {
     response.json(service.listTemplates());
   }));
 
-  router.put('/templates/global', wrapRoute(async (request, response) => {
+  router.put('/templates/global', asyncHandler(async (request, response) => {
     const body = readBody(request);
     if (typeof body.content !== 'string') {
       throw new AppError('Template content must be a string', {
@@ -69,7 +55,7 @@ export function createAgentsRouter(service: AgentsService): express.Router {
     response.json(service.updateGlobalTemplate(body.content));
   }));
 
-  router.post('/templates/roles', wrapRoute(async (request, response) => {
+  router.post('/templates/roles', asyncHandler(async (request, response) => {
     const body = readBody(request);
     const result = service.createRoleTemplate({
       roleName: typeof body.roleName === 'string' ? body.roleName : '',
@@ -81,7 +67,7 @@ export function createAgentsRouter(service: AgentsService): express.Router {
     response.status(201).json(result);
   }));
 
-  router.put('/templates/roles/:roleName', wrapRoute(async (request, response) => {
+  router.put('/templates/roles/:roleName', asyncHandler(async (request, response) => {
     const body = readBody(request);
     const result = service.updateRoleTemplate(String(request.params.roleName), {
       newRoleName: typeof body.newRoleName === 'string' ? body.newRoleName : undefined,
@@ -94,11 +80,11 @@ export function createAgentsRouter(service: AgentsService): express.Router {
     response.json(result);
   }));
 
-  router.delete('/templates/roles/:roleName', wrapRoute(async (request, response) => {
+  router.delete('/templates/roles/:roleName', asyncHandler(async (request, response) => {
     response.json(service.deleteRoleTemplate(String(request.params.roleName)));
   }));
 
-  router.get('/', wrapRoute(async (request, response) => {
+  router.get('/', asyncHandler(async (request, response) => {
     const queryOptions: ListAgentsQueryOptions = {};
     const scopeRaw = typeof request.query.scope === 'string' ? request.query.scope.trim().toLowerCase() : '';
     if (scopeRaw === 'all' || scopeRaw === 'local') {
@@ -117,7 +103,7 @@ export function createAgentsRouter(service: AgentsService): express.Router {
     response.json(await service.listAgents(queryOptions));
   }));
 
-  router.post('/', wrapRoute(async (request, response) => {
+  router.post('/', asyncHandler(async (request, response) => {
     const body = readBody(request);
     const input: CreateAgentInput = {
       id: typeof body.id === 'string' ? body.id : undefined,
@@ -138,7 +124,7 @@ export function createAgentsRouter(service: AgentsService): express.Router {
     response.status(201).json({ agent });
   }));
 
-  router.get('/:agentId', wrapRoute(async (request, response) => {
+  router.get('/:agentId', asyncHandler(async (request, response) => {
     const agentId = String(request.params.agentId);
     const agent = await service.getAgent(agentId);
     if (!agent) {
@@ -147,7 +133,7 @@ export function createAgentsRouter(service: AgentsService): express.Router {
     response.json({ agent });
   }));
 
-  router.patch('/:agentId', wrapRoute(async (request, response) => {
+  router.patch('/:agentId', asyncHandler(async (request, response) => {
     const body = readBody(request);
     const patch: UpdateAgentInput = {
       name: typeof body.name === 'string' ? body.name : undefined,
@@ -165,7 +151,7 @@ export function createAgentsRouter(service: AgentsService): express.Router {
     response.json({ agent });
   }));
 
-  router.post('/:agentId/evolve', wrapRoute(async (request, response) => {
+  router.post('/:agentId/evolve', asyncHandler(async (request, response) => {
     const body = readBody(request);
     let targetPokemonId: number | undefined;
     if (body.targetPokemonId !== undefined && body.targetPokemonId !== null) {
@@ -181,12 +167,12 @@ export function createAgentsRouter(service: AgentsService): express.Router {
     response.json(result);
   }));
 
-  router.get('/:agentId/files', wrapRoute(async (request, response) => {
+  router.get('/:agentId/files', asyncHandler(async (request, response) => {
     const payload = await service.listAgentFiles(String(request.params.agentId));
     response.json(payload);
   }));
 
-  router.get('/:agentId/files/:filename', wrapRoute(async (request, response) => {
+  router.get('/:agentId/files/:filename', asyncHandler(async (request, response) => {
     const payload = await service.readAgentFile(
       String(request.params.agentId),
       String(request.params.filename),
@@ -194,7 +180,7 @@ export function createAgentsRouter(service: AgentsService): express.Router {
     response.json(payload);
   }));
 
-  router.put('/:agentId/files/:filename', wrapRoute(async (request, response) => {
+  router.put('/:agentId/files/:filename', asyncHandler(async (request, response) => {
     const body = readBody(request);
     if (typeof body.content !== 'string') {
       throw new AppError('File content must be a string', {
@@ -209,6 +195,14 @@ export function createAgentsRouter(service: AgentsService): express.Router {
     );
     response.json(payload);
   }));
+
+  router.use((error: unknown, _request: Request, response: Response, next: NextFunction) => {
+    if (error instanceof AppError) {
+      response.status(error.statusCode).json({ error: error.message, code: error.code });
+      return;
+    }
+    next(error);
+  });
 
   return router;
 }

@@ -1,9 +1,9 @@
 import express from 'express';
-import type { Request, RequestHandler, Response } from 'express';
+import type { NextFunction, Request, Response } from 'express';
 
 import type { FeishuBridgeMode, ImChannelKind, ImSyncMode } from '@/modules/database/index.js';
 import type { ImBridgeService } from '@/modules/im-bridge/im-bridge.service.js';
-import { AppError } from '@/shared/utils.js';
+import { AppError, asyncHandler } from '@/shared/utils.js';
 
 function readBody(req: Request): Record<string, unknown> {
   return typeof req.body === 'object' && req.body !== null
@@ -37,29 +37,6 @@ function parsePositiveIntId(raw: string): number {
   return num;
 }
 
-function wrapRoute(handler: (req: Request, res: Response) => Promise<void>): RequestHandler {
-  return async (req, res) => {
-    try {
-      await handler(req, res);
-    } catch (error) {
-      if (error instanceof AppError) {
-        res.status(error.statusCode).json({
-          ok: false,
-          code: error.code,
-          error: error.message,
-        });
-        return;
-      }
-      const message = error instanceof Error ? error.message : String(error);
-      res.status(500).json({
-        ok: false,
-        code: 'IM_BRIDGE_ERROR',
-        error: message,
-      });
-    }
-  };
-}
-
 /**
  * Creates the Express router mounted at `/api/im/feishu` exposing the 9 Feishu bridge REST endpoints.
  * Consumed by `server/modules/im-bridge/index.ts`.
@@ -67,7 +44,7 @@ function wrapRoute(handler: (req: Request, res: Response) => Promise<void>): Req
 export function createImBridgeRouter(service: ImBridgeService): express.Router {
   const router = express.Router();
 
-  router.get('/status', wrapRoute(async (_req, res) => {
+  router.get('/status', asyncHandler(async (_req, res) => {
     const payload = await service.getStatus();
     res.json({
       ok: true,
@@ -77,7 +54,7 @@ export function createImBridgeRouter(service: ImBridgeService): express.Router {
     });
   }));
 
-  router.put('/config', wrapRoute(async (req, res) => {
+  router.put('/config', asyncHandler(async (req, res) => {
     const body = readBody(req);
     const mode = parseMode(body.mode);
     if (body.mode !== undefined && !mode) {
@@ -112,7 +89,7 @@ export function createImBridgeRouter(service: ImBridgeService): express.Router {
     });
   }));
 
-  router.post('/test', wrapRoute(async (req, res) => {
+  router.post('/test', asyncHandler(async (req, res) => {
     const body = readBody(req);
     const hasOverride =
       body.mode !== undefined || body.appId !== undefined || body.appSecret !== undefined;
@@ -145,7 +122,7 @@ export function createImBridgeRouter(service: ImBridgeService): express.Router {
     });
   }));
 
-  router.get('/chats', wrapRoute(async (_req, res) => {
+  router.get('/chats', asyncHandler(async (_req, res) => {
     const chats = await service.listChats();
     res.json({
       ok: true,
@@ -153,7 +130,7 @@ export function createImBridgeRouter(service: ImBridgeService): express.Router {
     });
   }));
 
-  router.post('/bindings', wrapRoute(async (req, res) => {
+  router.post('/bindings', asyncHandler(async (req, res) => {
     const body = readBody(req);
     const syncMode = parseSyncMode(body.syncMode);
     if (body.syncMode !== undefined && !syncMode) {
@@ -180,7 +157,7 @@ export function createImBridgeRouter(service: ImBridgeService): express.Router {
     });
   }));
 
-  router.patch('/bindings/:id', wrapRoute(async (req, res) => {
+  router.patch('/bindings/:id', asyncHandler(async (req, res) => {
     const id = parsePositiveIntId(String(req.params.id));
     const body = readBody(req);
     const syncMode = parseSyncMode(body.syncMode);
@@ -204,13 +181,13 @@ export function createImBridgeRouter(service: ImBridgeService): express.Router {
     });
   }));
 
-  router.delete('/bindings/:id', wrapRoute(async (req, res) => {
+  router.delete('/bindings/:id', asyncHandler(async (req, res) => {
     const id = parsePositiveIntId(String(req.params.id));
     service.deleteBinding(id);
     res.json({ ok: true });
   }));
 
-  router.post('/sync-channel', wrapRoute(async (req, res) => {
+  router.post('/sync-channel', asyncHandler(async (req, res) => {
     const body = readBody(req);
     const syncMode = parseSyncMode(body.syncMode);
     if (body.syncMode !== undefined && !syncMode) {
@@ -233,7 +210,7 @@ export function createImBridgeRouter(service: ImBridgeService): express.Router {
     });
   }));
 
-  router.post('/sync-all-projects', wrapRoute(async (req, res) => {
+  router.post('/sync-all-projects', asyncHandler(async (req, res) => {
     const body = readBody(req);
     const syncMode = parseSyncMode(body.syncMode);
     if (body.syncMode !== undefined && !syncMode) {
@@ -250,6 +227,23 @@ export function createImBridgeRouter(service: ImBridgeService): express.Router {
       errors: result.errors,
     });
   }));
+
+  router.use((error: unknown, _req: Request, res: Response, _next: NextFunction) => {
+    if (error instanceof AppError) {
+      res.status(error.statusCode).json({
+        ok: false,
+        code: error.code,
+        error: error.message,
+      });
+      return;
+    }
+    const message = error instanceof Error ? error.message : String(error);
+    res.status(500).json({
+      ok: false,
+      code: 'IM_BRIDGE_ERROR',
+      error: message,
+    });
+  });
 
   return router;
 }

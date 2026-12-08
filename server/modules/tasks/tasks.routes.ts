@@ -1,5 +1,5 @@
 import express from 'express';
-import type { Request, RequestHandler, Response } from 'express';
+import type { NextFunction, Request, Response } from 'express';
 
 import type {
   CreateTaskInput,
@@ -12,7 +12,7 @@ import type {
   UpdateTaskInput,
 } from '@/modules/tasks/tasks.service.js';
 import type { GroupChannelSummary, LLMProvider, TaskCloseMode } from '@/shared/types.js';
-import { AppError } from '@/shared/utils.js';
+import { AppError, asyncHandler } from '@/shared/utils.js';
 
 export type ProjectGroupChannelMemberPayload = {
   agentId: string;
@@ -79,20 +79,6 @@ function parsePositiveIntParam(raw: unknown, code: string, label: string): numbe
   return parsed;
 }
 
-function wrapRoute(handler: (request: Request, response: Response) => Promise<void>): RequestHandler {
-  return async (request, response, next) => {
-    try {
-      await handler(request, response);
-    } catch (error) {
-      if (error instanceof AppError) {
-        response.status(error.statusCode).json({ error: error.message, code: error.code });
-        return;
-      }
-      next(error);
-    }
-  };
-}
-
 /** Builds the Express router mounted at /api/tasks by the server composition root. */
 export function createTasksRouter(
   service: TasksService,
@@ -100,7 +86,7 @@ export function createTasksRouter(
 ): express.Router {
   const router = express.Router();
 
-  router.get('/', wrapRoute(async (request, response) => {
+  router.get('/', asyncHandler(async (request, response) => {
     const queryOptions: ListTasksQueryOptions = {};
     const includeArchivedRaw = request.query.includeArchived;
     if (includeArchivedRaw === '1' || includeArchivedRaw === 'true') {
@@ -124,11 +110,11 @@ export function createTasksRouter(
     response.json(await service.listTasksPayload(queryOptions));
   }));
 
-  router.get('/repos', wrapRoute(async (_request, response) => {
+  router.get('/repos', asyncHandler(async (_request, response) => {
     response.json({ repos: await service.listAvailableRepos() });
   }));
 
-  router.get('/:taskId', wrapRoute(async (request, response) => {
+  router.get('/:taskId', asyncHandler(async (request, response) => {
     const taskId = String(request.params.taskId);
     const task = await service.readTask(taskId);
     if (!task) {
@@ -137,7 +123,7 @@ export function createTasksRouter(
     response.json({ task });
   }));
 
-  router.post('/', wrapRoute(async (request, response) => {
+  router.post('/', asyncHandler(async (request, response) => {
     const body = readBody(request);
     const input: CreateTaskInput = {
       id: typeof body.id === 'string' ? body.id : undefined,
@@ -163,7 +149,7 @@ export function createTasksRouter(
     response.status(201).json({ task });
   }));
 
-  router.patch('/:taskId', wrapRoute(async (request, response) => {
+  router.patch('/:taskId', asyncHandler(async (request, response) => {
     const body = readBody(request);
     const patch: UpdateTaskInput = {
       title: typeof body.title === 'string' ? body.title : undefined,
@@ -186,7 +172,7 @@ export function createTasksRouter(
     response.json({ task });
   }));
 
-  router.post('/:taskId/sessions', wrapRoute(async (request, response) => {
+  router.post('/:taskId/sessions', asyncHandler(async (request, response) => {
     const body = readBody(request);
     const binding: TaskSessionBinding = {
       provider: body.provider as LLMProvider,
@@ -197,7 +183,7 @@ export function createTasksRouter(
     response.json({ task });
   }));
 
-  router.patch('/:taskId/sessions/:sessionId', wrapRoute(async (request, response) => {
+  router.patch('/:taskId/sessions/:sessionId', asyncHandler(async (request, response) => {
     const body = readBody(request);
     if (typeof body.label !== 'string') {
       throw new AppError('Session label must be a string', {
@@ -224,13 +210,13 @@ export function createTasksRouter(
     response.json(result);
   }));
 
-  router.delete('/:taskId/sessions/:sessionId', wrapRoute(async (request, response) => {
+  router.delete('/:taskId/sessions/:sessionId', asyncHandler(async (request, response) => {
     const provider = typeof request.query.provider === 'string' ? request.query.provider : undefined;
     const task = await service.unbindSession(String(request.params.taskId), String(request.params.sessionId), provider);
     response.json({ task });
   }));
 
-  router.post('/:taskId/checklist', wrapRoute(async (request, response) => {
+  router.post('/:taskId/checklist', asyncHandler(async (request, response) => {
     const body = readBody(request);
     const result = await service.addChecklistItem(String(request.params.taskId), {
       text: typeof body.text === 'string' ? body.text : '',
@@ -240,7 +226,7 @@ export function createTasksRouter(
     response.status(201).json(result);
   }));
 
-  router.patch('/:taskId/checklist/:itemId', wrapRoute(async (request, response) => {
+  router.patch('/:taskId/checklist/:itemId', asyncHandler(async (request, response) => {
     const body = readBody(request);
     const itemId = parsePositiveIntParam(request.params.itemId, 'INVALID_CHECKLIST_ITEM', 'checklist item ID');
     const result = await service.updateChecklistItem(String(request.params.taskId), itemId, {
@@ -251,13 +237,13 @@ export function createTasksRouter(
     response.json(result);
   }));
 
-  router.delete('/:taskId/checklist/:itemId', wrapRoute(async (request, response) => {
+  router.delete('/:taskId/checklist/:itemId', asyncHandler(async (request, response) => {
     const itemId = parsePositiveIntParam(request.params.itemId, 'INVALID_CHECKLIST_ITEM', 'checklist item ID');
     const result = await service.deleteChecklistItem(String(request.params.taskId), itemId);
     response.json(result);
   }));
 
-  router.post('/:taskId/artifacts', wrapRoute(async (request, response) => {
+  router.post('/:taskId/artifacts', asyncHandler(async (request, response) => {
     const body = readBody(request);
     const result = await service.addArtifact(String(request.params.taskId), {
       path: typeof body.path === 'string' ? body.path : '',
@@ -266,19 +252,19 @@ export function createTasksRouter(
     response.status(201).json(result);
   }));
 
-  router.delete('/:taskId/artifacts/:artifactId', wrapRoute(async (request, response) => {
+  router.delete('/:taskId/artifacts/:artifactId', asyncHandler(async (request, response) => {
     const artifactId = parsePositiveIntParam(request.params.artifactId, 'INVALID_ARTIFACT', 'artifact ID');
     const result = await service.deleteArtifact(String(request.params.taskId), artifactId);
     response.json(result);
   }));
 
-  router.get('/:taskId/members', wrapRoute(async (request, response) => {
+  router.get('/:taskId/members', asyncHandler(async (request, response) => {
     const includeUnbound = request.query.includeUnbound === '1' || request.query.includeUnbound === 'true';
     const members = await service.listTaskMembers(String(request.params.taskId), { includeUnbound });
     response.json({ members });
   }));
 
-  router.post('/:taskId/members', wrapRoute(async (request, response) => {
+  router.post('/:taskId/members', asyncHandler(async (request, response) => {
     const body = readBody(request);
     const result = await service.bindTaskMember(String(request.params.taskId), {
       agentId: typeof body.agentId === 'string' ? body.agentId : '',
@@ -288,7 +274,7 @@ export function createTasksRouter(
     response.status(201).json(result);
   }));
 
-  router.delete('/:taskId/members/:agentId', wrapRoute(async (request, response) => {
+  router.delete('/:taskId/members/:agentId', asyncHandler(async (request, response) => {
     const result = await service.unbindTaskMember(
       String(request.params.taskId),
       String(request.params.agentId),
@@ -296,7 +282,7 @@ export function createTasksRouter(
     response.json(result);
   }));
 
-  router.post('/:taskId/close', wrapRoute(async (request, response) => {
+  router.post('/:taskId/close', asyncHandler(async (request, response) => {
     const body = readBody(request);
     const rawMode = typeof body.mode === 'string' ? body.mode.trim() : 'archive_only';
     if (rawMode !== 'summarize_and_archive' && rawMode !== 'archive_only') {
@@ -311,7 +297,7 @@ export function createTasksRouter(
     response.json(result);
   }));
 
-  router.post('/:taskId/group-chat', wrapRoute(async (request, response) => {
+  router.post('/:taskId/group-chat', asyncHandler(async (request, response) => {
     const ensureChannel = options.getEnsureProjectGroupChannel?.();
     if (!ensureChannel) {
       throw new AppError('Project group chat service is not configured', {
@@ -371,10 +357,18 @@ export function createTasksRouter(
     });
   }));
 
-  router.delete('/:taskId', wrapRoute(async (request, response) => {
+  router.delete('/:taskId', asyncHandler(async (request, response) => {
     const result = await service.deleteTask(String(request.params.taskId));
     response.json(result);
   }));
+
+  router.use((error: unknown, _request: Request, response: Response, next: NextFunction) => {
+    if (error instanceof AppError) {
+      response.status(error.statusCode).json({ error: error.message, code: error.code });
+      return;
+    }
+    next(error);
+  });
 
   return router;
 }

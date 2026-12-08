@@ -106,58 +106,69 @@ const imBridgeModule = createImBridgeModule({
 const quotaModule = createQuotaModule({
     nodesService: nodesModule.service,
 });
-tasksModule.setEnsureProjectGroupChannel((input) => groupChatModule.service.ensureProjectGroupChannel(input));
-tasksModule.setSyncProjectGroupChannel((input) => groupChatModule.service.syncProjectGroupChannel(input));
-tasksModule.setSelfRemoteNodeIdResolver(() => groupChatModule.service.getAssignedNodeIdOnHub());
-tasksModule.setOnProjectMemberNewlyBound((payload) =>
-    groupChatModule.coordinator.wakeAgentForProjectOnboarding(payload).then(() => undefined),
-);
-agentsModule.setTasksService(tasksModule.service);
-agentsModule.setOnProjectMemberBound(async ({ projectId, agentId, agentName }) => {
-    const syncedChannel = await tasksModule.service.syncProjectGroupChat(projectId, {
-        onlyIfExists: false,
-        announceOnCreate: true,
-        systemNotice: `已将 ${agentName} 加入项目群`,
-    });
-    try {
-        const project = await tasksModule.service.readTask(projectId);
-        if (project && !project.parentId && project.id !== '_friday' && project.status !== 'archived') {
-            const member = project.members?.find((item) => item.agentId === agentId);
-            const selfRemoteNodeId = groupChatModule.service.getAssignedNodeIdOnHub()?.trim() || '';
-            const effectiveProjectNodeId =
-                project.nodeId && project.nodeId !== 'local'
-                    ? project.nodeId
-                    : (selfRemoteNodeId || 'local');
-            const resolvedChannelId =
-                syncedChannel?.channel?.id
-                ?? groupChatModule.service.repository.findProjectChannel(effectiveProjectNodeId, projectId)?.id
-                ?? groupChatModule.service.repository.findProjectChannel(project.nodeId || 'local', projectId)?.id
-                ?? buildProjectChannelId(effectiveProjectNodeId, projectId);
-            await groupChatModule.coordinator.wakeAgentForProjectOnboarding({
-                projectId,
-                projectTitle: project.title,
-                projectDir: project.taskDir,
-                repos: project.repos,
-                projectChannelId: resolvedChannelId,
-                agentId,
-                agentNodeId: member?.agentNodeId || 'local',
-                memberRole: member?.memberRole || 'member',
-            });
+function wireCrossModuleHooks(modules: {
+    tasksModule: ReturnType<typeof createTasksModule>;
+    agentsModule: ReturnType<typeof createAgentsModule>;
+    groupChatModule: ReturnType<typeof createGroupChatModule>;
+}): void {
+    const { tasksModule, agentsModule, groupChatModule } = modules;
+
+    tasksModule.setEnsureProjectGroupChannel((input) => groupChatModule.service.ensureProjectGroupChannel(input));
+    tasksModule.setSyncProjectGroupChannel((input) => groupChatModule.service.syncProjectGroupChannel(input));
+    tasksModule.setSelfRemoteNodeIdResolver(() => groupChatModule.service.getAssignedNodeIdOnHub());
+    tasksModule.setOnProjectMemberNewlyBound((payload) =>
+        groupChatModule.coordinator.wakeAgentForProjectOnboarding(payload).then(() => undefined),
+    );
+
+    agentsModule.setTasksService(tasksModule.service);
+    agentsModule.setOnProjectMemberBound(async ({ projectId, agentId, agentName }) => {
+        const syncedChannel = await tasksModule.service.syncProjectGroupChat(projectId, {
+            onlyIfExists: false,
+            announceOnCreate: true,
+            systemNotice: `已将 ${agentName} 加入项目群`,
+        });
+        try {
+            const project = await tasksModule.service.readTask(projectId);
+            if (project && !project.parentId && project.id !== '_friday' && project.status !== 'archived') {
+                const member = project.members?.find((item) => item.agentId === agentId);
+                const selfRemoteNodeId = groupChatModule.service.getAssignedNodeIdOnHub()?.trim() || '';
+                const effectiveProjectNodeId =
+                    project.nodeId && project.nodeId !== 'local'
+                        ? project.nodeId
+                        : (selfRemoteNodeId || 'local');
+                const resolvedChannelId =
+                    syncedChannel?.channel?.id
+                    ?? groupChatModule.service.repository.findProjectChannel(effectiveProjectNodeId, projectId)?.id
+                    ?? groupChatModule.service.repository.findProjectChannel(project.nodeId || 'local', projectId)?.id
+                    ?? buildProjectChannelId(effectiveProjectNodeId, projectId);
+                await groupChatModule.coordinator.wakeAgentForProjectOnboarding({
+                    projectId,
+                    projectTitle: project.title,
+                    projectDir: project.taskDir,
+                    repos: project.repos,
+                    projectChannelId: resolvedChannelId,
+                    agentId,
+                    agentNodeId: member?.agentNodeId || 'local',
+                    memberRole: member?.memberRole || 'member',
+                });
+            }
+        } catch (error) {
+            console.warn('[WARN] Agent creation project onboarding wakeup failed:', error);
         }
-    } catch (error) {
-        console.warn('[WARN] Agent creation project onboarding wakeup failed:', error);
-    }
-});
-agentsModule.setOnAgentUpdated((updated) => {
-    groupChatModule.service.syncAgentAvatarInChannels({
-        agentId: updated.id,
-        agentNodeId: updated.nodeId,
-        sessionId: updated.sessionId,
-        avatarPokemonId: updated.avatarPokemonId,
-        name: updated.name,
-        role: updated.role,
     });
-});
+    agentsModule.setOnAgentUpdated((updated) => {
+        groupChatModule.service.syncAgentAvatarInChannels({
+            agentId: updated.id,
+            agentNodeId: updated.nodeId,
+            sessionId: updated.sessionId,
+            avatarPokemonId: updated.avatarPokemonId,
+            name: updated.name,
+            role: updated.role,
+        });
+    });
+}
+
+wireCrossModuleHooks({ tasksModule, agentsModule, groupChatModule });
 console.log('SERVER_PORT from env:', process.env.SERVER_PORT);
 
 const app = express();
@@ -268,7 +279,7 @@ app.use('/api/user', authenticateToken, parseAuthenticatedBody, userRoutes);
 // Unified provider routes (protected)
 app.use('/api/providers', authenticateToken, parseAuthenticatedBody, providerRoutes);
 
-// Serve public files (like api-docs.html)
+// Serve static public assets
 app.use(express.static(path.join(APP_ROOT, 'public')));
 
 // Static files served after API routes
