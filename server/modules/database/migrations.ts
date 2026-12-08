@@ -553,6 +553,12 @@ const addGroupChannelsProjectRefColumns = (db: Database): void => {
   }
 };
 
+const addGroupChannelsProjectStatusColumn = (db: Database): void => {
+  if (!tableExists(db, 'group_channels')) return;
+  const columnNames = getTableInfo(db, 'group_channels').map((column) => column.name);
+  addColumnToTableIfNotExists(db, 'group_channels', columnNames, 'project_status', 'TEXT');
+};
+
 const addGroupMessagesChannelIdColumn = (db: Database): void => {
   const columnNames = getTableInfo(db, 'group_messages').map((column) => column.name);
   addColumnToTableIfNotExists(db, 'group_messages', columnNames, 'channel_id', "TEXT NOT NULL DEFAULT 'group'");
@@ -901,6 +907,7 @@ export const runMigrations = (db: Database) => {
     db.exec(GROUP_CHANNELS_TABLE_SCHEMA_SQL);
     addGroupChannelsAvatarColumn(db);
     addGroupChannelsProjectRefColumns(db);
+    addGroupChannelsProjectStatusColumn(db);
     db.exec(GROUP_MESSAGES_TABLE_SCHEMA_SQL);
     addGroupMessagesChannelIdColumn(db);
     addGroupMessagesAttachmentsJsonColumn(db);

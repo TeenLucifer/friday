@@ -51,6 +51,9 @@ export type GroupChannelRecord = {
   kind: GroupChannelKind;
   title: string;
   avatar?: string | null;
+  projectNodeId?: string | null;
+  projectId?: string | null;
+  projectStatus?: WorkbenchTaskStatus | null;
   participants: GroupChannelParticipant[];
   createdAt: string;
   updatedAt: string;

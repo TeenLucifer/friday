@@ -1272,3 +1272,36 @@ test('TaskDetailDrawer isolates cross-node members sharing the same agentId by c
     toSessionId: undefined,
   });
 });
+
+test('Kanban archived drawer cards display 已结项 badge and dimmed project avatar', async () => {
+  const archivedTask: ExtendedWorkbenchTask & { avatar?: string | null } = {
+    id: 'archived-proj',
+    title: '美西独享代理部署',
+    status: 'archived',
+    priority: 'medium',
+    avatar: 'badge:cascade',
+    repos: [],
+    sessions: [],
+    members: [],
+    createdAt: '2026-12-01T00:00:00.000Z',
+    updatedAt: '2026-12-07T00:00:00.000Z',
+    checklist: { done: 0, total: 0 },
+    taskDir: '/Users/wangjintao/workbench/tasks/archived-proj',
+    readmePath: '/Users/wangjintao/workbench/tasks/archived-proj/README.md',
+    files: [],
+  };
+
+  mockTasksContext = {
+    ...mockTasksContext,
+    tasks: [archivedTask as unknown as WorkbenchTask],
+    includeArchived: true,
+  };
+
+  render(<KanbanBoard />);
+  fireEvent.click(screen.getByTestId('kanban-archived-toggle'));
+
+  const card = await screen.findByTestId('kanban-archived-card-archived-proj');
+  const badge = within(card).getByTestId('kanban-archived-badge-archived-proj');
+  assert.equal(badge.textContent, '已结项');
+  assert.ok(card.querySelector('[data-avatar-archived="true"]'));
+});

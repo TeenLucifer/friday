@@ -1,5 +1,5 @@
 import { memo, useEffect, useMemo, useRef, useState } from 'react';
-import { MessageSquarePlus } from 'lucide-react';
+import { ChevronDown, ChevronRight, MessageSquarePlus } from 'lucide-react';
 
 import {
   lookupAuthoritativeAgentMeta,
@@ -10,6 +10,7 @@ import {
 import {
   formatOwnerDisplayName,
   getMemberBusyKey,
+  isArchivedProjectChannel,
   isProjectGroupChannel,
   resolveBusyChannelByMember,
   resolveChannelDisplay,
@@ -285,6 +286,10 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
   const [pickerQuery, setPickerQuery] = useState('');
   // Tracks which target key is currently opening a DM channel.
   const [startingKey, setStartingKey] = useState<string | null>(null);
+  // Tracks manual expansion of the bottom "已归档" project group section (collapsed by default).
+  const [archivedSectionExpanded, setArchivedSectionExpanded] = useState(false);
+  // Tracks activeChannelId so selecting/opening an archived project group auto-expands "已归档".
+  const [trackedActiveChannelId, setTrackedActiveChannelId] = useState<string | null>(null);
 
   const pickerContainerRef = useRef<HTMLDivElement | null>(null);
 
@@ -488,32 +493,67 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
   }, [agentAvatarIndex, busyChannelByMember, channels, members]);
 
   const mainGroupChannel = filteredChannels.find((ch) => ch.id === GROUP_MAIN_CHANNEL_ID) ?? null;
-  const projectGroupChannels = useMemo(() => {
-    const rawGroups = filteredChannels.filter(
-      (ch) =>
-        ch.id !== GROUP_MAIN_CHANNEL_ID
-        && isProjectGroupChannel(ch)
-        && (Boolean(normalizedSearch) || !isChannelHidden(ch, hiddenMap)),
-    );
-    const pinned: GroupChannelSummary[] = [];
-    const unpinned: GroupChannelSummary[] = [];
-    for (const ch of rawGroups) {
-      if (pinnedSet.has(ch.id)) pinned.push(ch);
-      else unpinned.push(ch);
-    }
+  const sortChannelBucket = useMemo(() => {
     const pinnedIndexById = new Map(pinnedIds.map((id, idx) => [id, idx]));
     const getActivityTs = (ch: GroupChannelSummary) => {
       const ts = Date.parse(ch.lastMessageAt || ch.updatedAt || ch.createdAt || '');
       return Number.isFinite(ts) ? ts : 0;
     };
-    pinned.sort((a, b) => {
-      const diff = getActivityTs(b) - getActivityTs(a);
-      if (diff !== 0) return diff;
-      return (pinnedIndexById.get(a.id) ?? 0) - (pinnedIndexById.get(b.id) ?? 0);
-    });
-    unpinned.sort((a, b) => getActivityTs(b) - getActivityTs(a));
-    return [...pinned, ...unpinned];
-  }, [filteredChannels, hiddenMap, normalizedSearch, pinnedIds, pinnedSet]);
+    return (rawList: GroupChannelSummary[]) => {
+      const pinned: GroupChannelSummary[] = [];
+      const unpinned: GroupChannelSummary[] = [];
+      for (const ch of rawList) {
+        if (pinnedSet.has(ch.id)) pinned.push(ch);
+        else unpinned.push(ch);
+      }
+      pinned.sort((a, b) => {
+        const diff = getActivityTs(b) - getActivityTs(a);
+        if (diff !== 0) return diff;
+        return (pinnedIndexById.get(a.id) ?? 0) - (pinnedIndexById.get(b.id) ?? 0);
+      });
+      unpinned.sort((a, b) => getActivityTs(b) - getActivityTs(a));
+      return [...pinned, ...unpinned];
+    };
+  }, [pinnedIds, pinnedSet]);
+
+  const projectGroupChannels = useMemo(() => {
+    const rawGroups = filteredChannels.filter(
+      (ch) =>
+        ch.id !== GROUP_MAIN_CHANNEL_ID
+        && isProjectGroupChannel(ch)
+        && !isArchivedProjectChannel(ch)
+        && (Boolean(normalizedSearch) || !isChannelHidden(ch, hiddenMap)),
+    );
+    return sortChannelBucket(rawGroups);
+  }, [filteredChannels, hiddenMap, normalizedSearch, sortChannelBucket]);
+
+  const archivedProjectGroupChannels = useMemo(() => {
+    const rawArchived = filteredChannels.filter(
+      (ch) =>
+        ch.id !== GROUP_MAIN_CHANNEL_ID
+        && isArchivedProjectChannel(ch)
+        && (Boolean(normalizedSearch) || !isChannelHidden(ch, hiddenMap)),
+    );
+    return sortChannelBucket(rawArchived);
+  }, [filteredChannels, hiddenMap, normalizedSearch, sortChannelBucket]);
+
+  const selectedChannel = activeChannelId
+    ? channels.find((ch) => ch.id === activeChannelId)
+    : undefined;
+  const activeArchivedChannelId =
+    selectedChannel && isArchivedProjectChannel(selectedChannel) ? selectedChannel.id : null;
+
+  if (trackedActiveChannelId !== activeArchivedChannelId) {
+    setTrackedActiveChannelId(activeArchivedChannelId);
+    if (activeArchivedChannelId) {
+      setArchivedSectionExpanded(true);
+    }
+  }
+
+  const isArchivedSectionOpen =
+    archivedSectionExpanded
+    || (Boolean(normalizedSearch) && archivedProjectGroupChannels.length > 0);
+
   const dmChannels = useMemo(() => {
     const rawDms = filteredChannels.filter(
       (ch) =>
@@ -521,25 +561,8 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
         && !isProjectGroupChannel(ch)
         && (Boolean(normalizedSearch) || !isChannelHidden(ch, hiddenMap)),
     );
-    const pinned: GroupChannelSummary[] = [];
-    const unpinned: GroupChannelSummary[] = [];
-    for (const ch of rawDms) {
-      if (pinnedSet.has(ch.id)) pinned.push(ch);
-      else unpinned.push(ch);
-    }
-    const pinnedIndexById = new Map(pinnedIds.map((id, idx) => [id, idx]));
-    const getActivityTs = (ch: GroupChannelSummary) => {
-      const ts = Date.parse(ch.lastMessageAt || ch.updatedAt || ch.createdAt || '');
-      return Number.isFinite(ts) ? ts : 0;
-    };
-    pinned.sort((a, b) => {
-      const diff = getActivityTs(b) - getActivityTs(a);
-      if (diff !== 0) return diff;
-      return (pinnedIndexById.get(a.id) ?? 0) - (pinnedIndexById.get(b.id) ?? 0);
-    });
-    unpinned.sort((a, b) => getActivityTs(b) - getActivityTs(a));
-    return [...pinned, ...unpinned];
-  }, [filteredChannels, hiddenMap, normalizedSearch, pinnedIds, pinnedSet]);
+    return sortChannelBucket(rawDms);
+  }, [filteredChannels, hiddenMap, normalizedSearch, sortChannelBucket]);
 
   const dmCandidates = useMemo(
     () => groupSessionMembersByTask(members, unassignedTasks, agentAvatarIndex).dmCandidates,
@@ -591,6 +614,7 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
     const isActive = Boolean(activeChannelId) && channel.id === activeChannelId;
     const isMainGroup = channel.id === GROUP_MAIN_CHANNEL_ID;
     const isProjectGroup = isProjectGroupChannel(channel);
+    const isArchivedProject = isArchivedProjectChannel(channel);
     const isGroupRow = channel.kind === 'group' || isProjectGroup;
     const isPinned = !isMainGroup && pinnedSet.has(channel.id);
     const busyMemberNames = isGroupRow ? (busyMembersByGroupChannel.get(channel.id) ?? []) : [];
@@ -630,6 +654,7 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
           data-testid={`chat-channel-item-${channel.id}`}
           data-active={isActive ? 'true' : 'false'}
           data-pinned={isPinned ? 'true' : 'false'}
+          data-archived={isArchivedProject ? 'true' : 'false'}
           onClick={() => {
             if (hiddenMap[channel.id]) {
               unhideChannel(channel.id);
@@ -639,9 +664,11 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
           className={`group flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left transition-colors ${
             isActive
               ? 'bg-primary/15 text-foreground'
-              : isPinned
-                ? 'bg-card/50 text-foreground/90 hover:bg-accent/65'
-                : 'text-foreground/85 hover:bg-accent/65'
+              : isArchivedProject
+                ? 'text-muted-foreground hover:bg-accent/55 hover:text-foreground/90'
+                : isPinned
+                  ? 'bg-card/50 text-foreground/90 hover:bg-accent/65'
+                  : 'text-foreground/85 hover:bg-accent/65'
           }`}
         >
           <GroupChannelAvatar
@@ -653,12 +680,21 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
               busyMemberNames.length > 0 ? `${busyMemberNames.join('、')} 正在处理中…` : undefined
             }
             size="md"
+            dimmed={isArchivedProject}
           />
 
           <div className="min-w-0 flex-1">
             <div className="flex items-center justify-between gap-1.5">
               <span className="flex min-w-0 items-center gap-1 truncate text-[13px] font-medium">
                 <span className="truncate" title={display.title}>{display.title}</span>
+                {isArchivedProject && (
+                  <span
+                    data-testid={`chat-channel-archived-badge-${channel.id}`}
+                    className="shrink-0 rounded-[2px] border border-border/80 bg-muted/85 px-1 py-0.5 text-[9px] font-medium leading-none text-muted-foreground"
+                  >
+                    已结项
+                  </span>
+                )}
                 {display.badge && (
                   <span className="shrink-0 rounded bg-muted/90 px-1 py-0.5 text-[9px] font-normal text-muted-foreground">
                     {display.badge}
@@ -993,6 +1029,33 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
           <div className="space-y-0.5">
             {dmChannels.map((channel) => renderChannelItem(channel))}
           </div>
+        )}
+
+        {archivedProjectGroupChannels.length > 0 && (
+          <section
+            data-testid="chat-archived-groups-section"
+            className="mt-2 border-t border-border/50 pt-2"
+          >
+            <button
+              type="button"
+              data-testid="chat-archived-groups-toggle"
+              aria-expanded={isArchivedSectionOpen}
+              onClick={() => setArchivedSectionExpanded((prev) => !prev)}
+              className="flex w-full items-center gap-1.5 rounded-md px-2 py-1 text-left text-[11px] font-medium text-muted-foreground transition-colors hover:bg-accent/50 hover:text-foreground"
+            >
+              {isArchivedSectionOpen ? (
+                <ChevronDown className="h-3 w-3 shrink-0" />
+              ) : (
+                <ChevronRight className="h-3 w-3 shrink-0" />
+              )}
+              <span className="truncate">已归档 ({archivedProjectGroupChannels.length})</span>
+            </button>
+            {isArchivedSectionOpen && (
+              <div className="mt-1 space-y-0.5">
+                {archivedProjectGroupChannels.map((channel) => renderChannelItem(channel))}
+              </div>
+            )}
+          </section>
         )}
       </div>
     </aside>

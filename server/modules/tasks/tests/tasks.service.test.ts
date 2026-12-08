@@ -1571,3 +1571,109 @@ test('normalizes self remote agentNodeId (assignedNodeIdOnHub & cold-start hasAg
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('propagates authoritative projectStatus to project group channels across closeTask, updateTask, and legacy live DB lookup', async () => {
+  const root = createTempWorkbench();
+  const { db, repository: tasksRepository, agentsRepository } = createMemoryTasksRepo();
+  db.exec(GROUP_CHANNELS_TABLE_SCHEMA_SQL);
+  db.exec(GROUP_MESSAGES_TABLE_SCHEMA_SQL);
+  db.exec(GROUP_CURSORS_TABLE_SCHEMA_SQL);
+
+  const groupRepository = createGroupChatRepository(() => db);
+  const wsFrames: Array<Record<string, unknown>> = [];
+
+  let groupServiceRef: ReturnType<typeof createGroupChatService> | null = null;
+  const tasksService = createTasksService({
+    workbenchRoot: root,
+    repository: tasksRepository,
+    agentsRepository,
+    broadcast: () => undefined,
+    ensureWorkbenchProject: () => 'proj-root',
+    resolveRepoProjectId: () => null,
+    listAllPtySnapshots: () => [],
+    getEnsureProjectGroupChannel: () => (input) => groupServiceRef!.ensureProjectGroupChannel(input),
+    getSyncProjectGroupChannel: () => (input) => groupServiceRef!.syncProjectGroupChannel(input),
+  });
+  const groupService = createGroupChatService({
+    repository: groupRepository,
+    agentsRepository,
+    tasksService,
+    getNodeName: () => 'Mac-Test',
+    listTaskPtySnapshots: () => [],
+    listAllPtySnapshots: () => [],
+  });
+  groupServiceRef = groupService;
+  groupService.attachWebSocketClient({
+    readyState: 1,
+    send: (payload: string) => {
+      wsFrames.push(JSON.parse(payload) as Record<string, unknown>);
+    },
+  });
+
+  try {
+    agentsRepository.createAgent({
+      id: 'eng-archive',
+      name: '工程归档测试',
+      role: '工程全栈',
+      provider: 'claude',
+      sessionId: 'sess-eng-archive',
+      avatarPokemonId: 25,
+      workspaceDir: path.join(root, 'agents', 'eng-archive'),
+      launchCwd: path.join(root, 'agents', 'eng-archive'),
+    });
+
+    await tasksService.createTask({
+      id: 'proxy-deploy',
+      title: '美西独享代理部署',
+      status: 'in_progress',
+      members: [{ agentId: 'eng-archive', memberRole: 'pm' }],
+    });
+
+    const initialChannel = groupService
+      .listChannels()
+      .channels.find((ch) => ch.projectId === 'proxy-deploy');
+    assert.ok(initialChannel);
+    assert.equal(initialChannel.projectStatus, 'in_progress');
+
+    // Archiving via closeTask updates stored project_status and broadcasts group_chat.channel.
+    wsFrames.length = 0;
+    await tasksService.closeTask('proxy-deploy', { mode: 'archive_only' });
+
+    const archivedChannel = groupService
+      .listChannels()
+      .channels.find((ch) => ch.id === initialChannel.id);
+    assert.equal(archivedChannel?.projectStatus, 'archived');
+    const archivedWsFrame = wsFrames.find(
+      (frame) =>
+        frame.type === 'group_chat.channel'
+        && (frame.channel as { id?: string; projectStatus?: string })?.id === initialChannel.id
+        && (frame.channel as { projectStatus?: string })?.projectStatus === 'archived',
+    );
+    assert.ok(archivedWsFrame);
+
+    // Even if a legacy row has NULL project_status in group_channels, local DB read hydrates from workbench_tasks.
+    db.prepare('UPDATE group_channels SET project_status = NULL WHERE id = ?').run(initialChannel.id);
+    const hydratedLegacy = groupService
+      .listChannels()
+      .channels.find((ch) => ch.id === initialChannel.id);
+    assert.equal(hydratedLegacy?.projectStatus, 'archived');
+
+    // Reactivating via updateTask syncs projectStatus back to in_progress and broadcasts over /ws/group.
+    wsFrames.length = 0;
+    await tasksService.updateTask('proxy-deploy', { status: 'in_progress' });
+    const reactivatedChannel = groupService
+      .listChannels()
+      .channels.find((ch) => ch.id === initialChannel.id);
+    assert.equal(reactivatedChannel?.projectStatus, 'in_progress');
+    const reactivatedWsFrame = wsFrames.find(
+      (frame) =>
+        frame.type === 'group_chat.channel'
+        && (frame.channel as { id?: string; projectStatus?: string })?.id === initialChannel.id
+        && (frame.channel as { projectStatus?: string })?.projectStatus === 'in_progress',
+    );
+    assert.ok(reactivatedWsFrame);
+  } finally {
+    db.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

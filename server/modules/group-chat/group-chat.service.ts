@@ -45,6 +45,7 @@ import type {
   GroupMessageSenderType,
   GroupNotificationEvent,
   GroupUnassignedTaskRecord,
+  WorkbenchTaskStatus,
 } from '@/shared/types.js';
 import { AppError } from '@/shared/utils.js';
 
@@ -138,6 +139,8 @@ export type IngestRemoteGroupChannelInput = {
   direction: 'upstream' | 'downstream';
   sourceNodeId: string;
   sourceNodeName?: string;
+  /** When true, updates an existing channel only (used to sync inactive/archived status without creating unseen old channels). */
+  onlyIfExists?: boolean;
 };
 
 export type IngestRemoteGroupMessageInput = {
@@ -204,6 +207,7 @@ export type EnsureProjectGroupChannelInput = {
   projectNodeId?: string;
   projectTitle: string;
   avatar?: string | null;
+  projectStatus?: WorkbenchTaskStatus | null;
   members: EnsureProjectGroupChannelMember[];
   /** Optional quiet system notice written into the channel without waking agents or notifying the user. */
   systemNotice?: string | null;
@@ -1023,33 +1027,69 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
     }
   };
 
+  const resolveLocalProjectChannelState = async (
+    channel: GroupChannelRecord,
+  ): Promise<{ channel: GroupChannelRecord; isActive: boolean }> => {
+    const ref = resolveProjectChannelRef(channel);
+    if (!ref || ref.projectNodeId !== LOCAL_NODE_ID) {
+      return { channel, isActive: false };
+    }
+    if (!tasksService) {
+      const status = channel.projectStatus ?? null;
+      return {
+        channel,
+        isActive: status !== 'done' && status !== 'archived',
+      };
+    }
+    try {
+      const task = await tasksService.readTask(ref.projectId);
+      if (!task) return { channel, isActive: false };
+      return {
+        channel: { ...channel, projectStatus: task.status },
+        isActive: ACTIVE_PROJECT_TASK_STATUSES.has(task.status),
+      };
+    } catch {
+      return { channel, isActive: false };
+    }
+  };
+
   const isActiveLocalProjectChannel = async (channelId: string): Promise<boolean> => {
     if (!isProjectGroupChannelId(channelId)) return false;
     const channel = repository.getChannelById(channelId);
     const ref = resolveProjectChannelRef(channel ?? { id: channelId });
     if (!ref || ref.projectNodeId !== LOCAL_NODE_ID) return false;
-    if (!tasksService) return true;
-    try {
-      const task = await tasksService.readTask(ref.projectId);
-      if (!task) return false;
-      return ACTIVE_PROJECT_TASK_STATUSES.has(task.status);
-    } catch {
-      return false;
-    }
+    const state = await resolveLocalProjectChannelState(
+      channel ?? {
+        id: channelId,
+        kind: 'group',
+        title: channelId,
+        projectNodeId: ref.projectNodeId,
+        projectId: ref.projectId,
+        participants: [],
+        createdAt: '',
+        updatedAt: '',
+      },
+    );
+    return state.isActive;
   };
 
-  const listActiveLocalProjectChannels = async (): Promise<GroupChannelRecord[]> => {
+  const listLocalProjectChannelsForSync = async (): Promise<
+    Array<{ channel: GroupChannelRecord; isActive: boolean }>
+  > => {
     const allChannels = repository.listChannels();
-    const results: GroupChannelRecord[] = [];
+    const results: Array<{ channel: GroupChannelRecord; isActive: boolean }> = [];
     for (const channel of allChannels) {
       if (!isProjectGroupChannelId(channel.id)) continue;
       const ref = resolveProjectChannelRef(channel);
       if (!ref || ref.projectNodeId !== LOCAL_NODE_ID) continue;
-      if (await isActiveLocalProjectChannel(channel.id)) {
-        results.push(channel);
-      }
+      results.push(await resolveLocalProjectChannelState(channel));
     }
     return results;
+  };
+
+  const listActiveLocalProjectChannels = async (): Promise<GroupChannelRecord[]> => {
+    const allLocal = await listLocalProjectChannelsForSync();
+    return allLocal.filter((entry) => entry.isActive).map((entry) => entry.channel);
   };
 
   const setAssignedNodeIdOnHub = (nodeId: string | null): void => {
@@ -1942,6 +1982,7 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
       ...(normalizedAvatar !== undefined ? { avatar: normalizedAvatar } : {}),
       projectNodeId,
       projectId,
+      ...(input.projectStatus !== undefined ? { projectStatus: input.projectStatus } : {}),
       participants,
     });
     let summary = hydrateChannelParticipantAvatars(
@@ -1958,7 +1999,10 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
       prevKeys.size !== nextKeys.size
       || [...nextKeys].some((key) => !prevKeys.has(key));
     const avatarChanged = (previous?.avatar ?? null) !== (upserted.channel.avatar ?? null);
-    if (upserted.created || participantsChanged || previous?.title !== upserted.channel.title || avatarChanged) {
+    const statusChanged =
+      upserted.projectStatusChanged
+      || (previous?.projectStatus ?? null) !== (upserted.channel.projectStatus ?? null);
+    if (upserted.created || participantsChanged || previous?.title !== upserted.channel.title || avatarChanged || statusChanged) {
       broadcastWsFrame({
         type: 'group_chat.channel',
         channel: summary,
@@ -2612,6 +2656,9 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
     }
 
     const previous = repository.getChannelById(normalizedChannel.id);
+    if (input.onlyIfExists && !previous) {
+      return null;
+    }
     const normalizedRefForHubGuard = isUpstream && isProject
       ? resolveProjectChannelRef(normalizedChannel)
       : null;
@@ -2633,6 +2680,7 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
       ...(normalizedChannel.avatar !== undefined ? { avatar: normalizedChannel.avatar } : {}),
       ...(normalizedChannel.projectNodeId !== undefined ? { projectNodeId: normalizedChannel.projectNodeId } : {}),
       ...(normalizedChannel.projectId !== undefined ? { projectId: normalizedChannel.projectId } : {}),
+      ...(normalizedChannel.projectStatus !== undefined ? { projectStatus: normalizedChannel.projectStatus } : {}),
       participants: normalizedChannel.participants,
       createdAt: normalizedChannel.createdAt,
       updatedAt: normalizedChannel.updatedAt,
@@ -2644,6 +2692,7 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
       upserted.created
       || previous?.title !== upserted.channel.title
       || (previous?.avatar ?? null) !== (upserted.channel.avatar ?? null)
+      || (previous?.projectStatus ?? null) !== (upserted.channel.projectStatus ?? null)
       || prevKeySig !== nextKeySig;
 
     const avatarLookup = buildAgentAvatarLookup();
@@ -2707,6 +2756,7 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
             ...(normalizedChannel.avatar !== undefined ? { avatar: normalizedChannel.avatar } : {}),
             ...(normalizedChannel.projectNodeId !== undefined ? { projectNodeId: normalizedChannel.projectNodeId } : {}),
             ...(normalizedChannel.projectId !== undefined ? { projectId: normalizedChannel.projectId } : {}),
+            ...(normalizedChannel.projectStatus !== undefined ? { projectStatus: normalizedChannel.projectStatus } : {}),
             participants: normalizedChannel.participants,
             createdAt: normalizedChannel.createdAt,
             updatedAt: normalizedChannel.updatedAt,
@@ -2736,6 +2786,7 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
               ...(normalizedChannel.avatar !== undefined ? { avatar: normalizedChannel.avatar } : {}),
               ...(normalizedChannel.projectNodeId !== undefined ? { projectNodeId: normalizedChannel.projectNodeId } : {}),
               ...(normalizedChannel.projectId !== undefined ? { projectId: normalizedChannel.projectId } : {}),
+              ...(normalizedChannel.projectStatus !== undefined ? { projectStatus: normalizedChannel.projectStatus } : {}),
               participants: normalizedChannel.participants,
               createdAt: normalizedChannel.createdAt,
               updatedAt: normalizedChannel.updatedAt,
@@ -2750,6 +2801,7 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
             ...(normalizedChannel.avatar !== undefined ? { avatar: normalizedChannel.avatar } : {}),
             ...(normalizedChannel.projectNodeId !== undefined ? { projectNodeId: normalizedChannel.projectNodeId } : {}),
             ...(normalizedChannel.projectId !== undefined ? { projectId: normalizedChannel.projectId } : {}),
+            ...(normalizedChannel.projectStatus !== undefined ? { projectStatus: normalizedChannel.projectStatus } : {}),
             participants: normalizedChannel.participants,
             createdAt: normalizedChannel.createdAt,
             updatedAt: normalizedChannel.updatedAt,
@@ -3668,6 +3720,8 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
     getAssignedNodeIdOnHub,
     listChannels,
     listActiveLocalProjectChannels,
+    listLocalProjectChannelsForSync,
+    resolveLocalProjectChannelState,
     isActiveLocalProjectChannel,
     ensureDmChannel,
     ensureProjectGroupChannel,

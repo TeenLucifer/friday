@@ -661,13 +661,21 @@ export default function SidebarTaskList({
           >
             <span
               className={`min-w-0 flex-1 truncate text-xs ${
-                safeStatus === 'done' && !isSelected
+                safeStatus !== 'in_progress' && !isSelected
                   ? 'font-medium text-muted-foreground'
                   : 'font-medium text-foreground'
               }`}
             >
               {task.title}
             </span>
+            {safeStatus === 'archived' && (
+              <span
+                data-testid={`sidebar-task-archived-badge-${task.id}`}
+                className="shrink-0 rounded-[2px] border border-border/80 bg-muted/85 px-1 py-0.5 text-[9px] font-medium leading-none text-muted-foreground"
+              >
+                已结项
+              </span>
+            )}
             {allSubtasks.length > 0 && (
               <span
                 title={`子任务 ${doneSubtaskCount}/${allSubtasks.length}`}

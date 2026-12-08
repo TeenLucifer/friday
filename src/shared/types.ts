@@ -2191,6 +2191,7 @@ export type GroupChannelRecord = {
   title: string;
   projectNodeId?: string | null;
   projectId?: string | null;
+  projectStatus?: 'todo' | 'in_progress' | 'in_review' | 'done' | 'archived' | null;
   participants: GroupChannelParticipant[];
   createdAt: string;
   updatedAt: string;

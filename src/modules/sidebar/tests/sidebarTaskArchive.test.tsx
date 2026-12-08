@@ -322,3 +322,19 @@ test('shows task-level busy pixel indicator on project rows and preserves pinned
   assert.equal(Boolean(container.querySelector('[data-sidebar-session-row]')), false);
   mockGroupMembers = null;
 });
+
+test('renders minimalist 已结项 badge for archived tasks in sidebar archive list without marking done tasks', () => {
+  mockTasksContext = createContext([
+    makeTask({ id: 'active-1', title: '进行中项目', status: 'in_progress' }),
+    makeTask({ id: 'done-1', title: '已完成项目', status: 'done' }),
+    makeTask({ id: 'archived-1', title: '已结项项目', status: 'archived' }),
+  ], 'active-1');
+
+  render(<SidebarTaskList projects={[]} selectedSession={null} searchFilter="" />);
+
+  fireEvent.click(screen.getByRole('button', { name: /已归档/ }));
+  const badge = screen.getByTestId('sidebar-task-archived-badge-archived-1');
+  assert.equal(badge.textContent, '已结项');
+  assert.equal(screen.queryByTestId('sidebar-task-archived-badge-done-1'), null);
+  assert.equal(screen.queryByTestId('sidebar-task-archived-badge-active-1'), null);
+});

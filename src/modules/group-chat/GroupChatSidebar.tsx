@@ -26,6 +26,7 @@ import {
 } from '@/modules/group-chat/artifactRouting';
 import {
   formatOwnerDisplayName,
+  isArchivedProjectChannel,
   isProjectGroupChannel,
   resolveBusyChannelByMember,
   resolveChannelDisplay,
@@ -352,6 +353,7 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
     writeStoredMembersSidebarCollapsed(true);
   }, []);
   const isProjectGroup = isProjectGroupChannel(activeChannel);
+  const isArchivedProjectGroup = isArchivedProjectChannel(activeChannel);
   const isGroupChannel =
     isProjectGroup || activeChannelId === GROUP_MAIN_CHANNEL_ID || activeChannel.kind === 'group';
   const isMainGroup = isGroupChannel && !isProjectGroup;
@@ -1544,6 +1546,7 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
                   seed={resolveProjectChannelBadgeSeed(activeChannel)}
                   label={channelDisplay.title}
                   size="sm"
+                  dimmed={isArchivedProjectGroup}
                 />
               </button>
             ) : (
@@ -1599,6 +1602,14 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
                   >
                     {channelDisplay.title}
                   </h2>
+                )}
+                {isArchivedProjectGroup && (
+                  <span
+                    data-testid="chat-header-archived-badge"
+                    className="shrink-0 rounded-[2px] border border-border/80 bg-muted/85 px-1.5 py-0.5 text-[10px] font-medium leading-none text-muted-foreground"
+                  >
+                    已结项
+                  </span>
                 )}
                 {channelDisplay.badge && (
                   <span className="shrink-0 rounded bg-muted px-1 py-0.5 text-[9px] font-medium text-muted-foreground">

@@ -434,6 +434,13 @@ export function isProjectGroupChannel(
   );
 }
 
+/** Returns true when a project group channel belongs to an archived/closed project (`projectStatus === 'archived'`). */
+export function isArchivedProjectChannel(
+  channel: Pick<GroupChannelSummary, 'id' | 'projectStatus'> & { kind?: string },
+): boolean {
+  return isProjectGroupChannel(channel) && channel.projectStatus === 'archived';
+}
+
 export type ProjectChannelTarget = {
   nodeId: string;
   taskId: string;

@@ -8494,3 +8494,117 @@ test('chat messages display compact pixel Lv.xx badge beneath agent Pokémon ava
   const systemCard = screen.getByTestId('group-message-1600');
   assert.equal(Boolean(within(systemCard).queryByTestId('message-sender-level')), false);
 });
+
+test('moves archived project groups into default-collapsed 已归档 section with 已结项 badge, dimmed avatar, search/selection auto-expand, and header badge', async () => {
+  const activeProjectId = 'project:aaaa1111-2222-4333-8444-555566667777';
+  const archivedProjectId = 'project:bbbb1111-2222-4333-8444-555566668888';
+
+  mockListChannels.mockResolvedValue(
+    makeJsonResponse({
+      channels: [
+        {
+          id: 'group',
+          kind: 'group',
+          title: '总工作群',
+          participants: [],
+          createdAt: '2026-12-07T00:00:00.000Z',
+          updatedAt: '2026-12-07T00:00:00.000Z',
+          lastMessageId: 1,
+          lastMessagePreview: '工作群消息',
+          lastMessageAt: '2026-12-07T00:01:00.000Z',
+          lastSenderName: '星期五 · high',
+          unreadCount: 0,
+        },
+        {
+          id: activeProjectId,
+          kind: 'group',
+          title: 'Agent 任务管理系统 · 项目群',
+          projectNodeId: 'local',
+          projectId: 'task-management',
+          projectStatus: 'in_progress',
+          participants: [{ key: 'user:local', kind: 'user', nodeId: 'local', label: '黄皮耗子' }],
+          createdAt: '2026-12-07T00:00:00.000Z',
+          updatedAt: '2026-12-07T00:02:00.000Z',
+          lastMessageId: 2,
+          lastMessagePreview: '活跃项目消息',
+          lastMessageAt: '2026-12-07T00:02:00.000Z',
+          lastSenderName: '工程 3 号',
+          unreadCount: 0,
+        },
+        {
+          id: archivedProjectId,
+          kind: 'group',
+          title: '美西独享代理部署 · 项目群',
+          projectNodeId: 'local',
+          projectId: 'vmiss-proxy',
+          projectStatus: 'archived',
+          participants: [{ key: 'user:local', kind: 'user', nodeId: 'local', label: '黄皮耗子' }],
+          createdAt: '2026-12-07T00:00:00.000Z',
+          updatedAt: '2026-12-07T00:03:00.000Z',
+          lastMessageId: 3,
+          lastMessagePreview: '已归档，剩余验收已收口',
+          lastMessageAt: '2026-12-07T00:03:00.000Z',
+          lastSenderName: '星期五 · medium',
+          unreadCount: 0,
+        },
+      ],
+      totalUnreadCount: 0,
+    }),
+  );
+  mockListMessages.mockResolvedValue(
+    makeJsonResponse({
+      channelId: archivedProjectId,
+      messages: [],
+      hasMore: false,
+      latestId: 0,
+      unreadCount: 0,
+      totalUnreadCount: 0,
+    }),
+  );
+
+  renderWorkspaceGroupChat({ initialTabOpen: true, withChannelSidebar: true });
+
+  // 1. Active project group stays in `项目群 (1)` without archived badge.
+  const activeSection = await screen.findByTestId('chat-project-groups-section');
+  assert.ok(activeSection.textContent?.includes('项目群 (1)'));
+  assert.ok(within(activeSection).getByTestId(`chat-channel-item-${activeProjectId}`));
+  assert.equal(within(activeSection).queryByTestId(`chat-channel-item-${archivedProjectId}`), null);
+  assert.equal(screen.queryByTestId(`chat-channel-archived-badge-${activeProjectId}`), null);
+
+  // 2. Archived project group is tucked inside bottom `已归档 (1)`, collapsed by default.
+  const archivedToggle = screen.getByTestId('chat-archived-groups-toggle');
+  assert.equal(archivedToggle.getAttribute('aria-expanded'), 'false');
+  assert.ok(archivedToggle.textContent?.includes('已归档 (1)'));
+  assert.equal(screen.queryByTestId(`chat-channel-item-${archivedProjectId}`), null);
+
+  // 3. Searching a keyword matching the archived channel auto-expands `已归档 (1)` with `已结项` badge & dimmed avatar.
+  const searchInput = screen.getByLabelText('搜索会话');
+  fireEvent.change(searchInput, { target: { value: '美西独享代理' } });
+  assert.equal(archivedToggle.getAttribute('aria-expanded'), 'true');
+  const archivedRowFromSearch = screen.getByTestId(`chat-channel-item-${archivedProjectId}`);
+  assert.equal(archivedRowFromSearch.getAttribute('data-archived'), 'true');
+  assert.equal(within(archivedRowFromSearch).getByTestId(`chat-channel-archived-badge-${archivedProjectId}`).textContent, '已结项');
+  assert.ok(archivedRowFromSearch.querySelector('[data-avatar-archived="true"]'));
+
+  // Clearing search restores collapsed state since it was not manually expanded or selected yet.
+  fireEvent.change(searchInput, { target: { value: '' } });
+  assert.equal(archivedToggle.getAttribute('aria-expanded'), 'false');
+  assert.equal(screen.queryByTestId(`chat-channel-item-${archivedProjectId}`), null);
+
+  // 4. Clicking `已归档 (1)` expands it; selecting the archived group renders `已结项` badge & dimmed avatar in chat header.
+  fireEvent.click(archivedToggle);
+  assert.equal(archivedToggle.getAttribute('aria-expanded'), 'true');
+  const archivedRow = screen.getByTestId(`chat-channel-item-${archivedProjectId}`);
+  fireEvent.click(archivedRow);
+
+  const headerBadge = await screen.findByTestId('chat-header-archived-badge');
+  assert.equal(headerBadge.textContent, '已结项');
+  const headerAvatarTrigger = screen.getByTestId('project-group-avatar-trigger');
+  assert.ok(headerAvatarTrigger.querySelector('[data-avatar-archived="true"]'));
+
+  // Switching back to main group hides the header archived badge.
+  fireEvent.click(screen.getByTestId('chat-channel-item-group'));
+  await waitFor(() => {
+    assert.equal(screen.queryByTestId('chat-header-archived-badge'), null);
+  });
+});

@@ -798,6 +798,8 @@ export type ProjectAvatarProps = {
   boxClassName?: string;
   className?: string;
   label?: string;
+  /** Lightly desaturates the emblem for archived/closed projects. */
+  dimmed?: boolean;
 };
 
 /** Universal project & group avatar supporting 8 Kanto pixel Gym Badges, Main Group League Emblem, legacy Poké Balls, and all 1,025 Pokémon sprites. */
@@ -808,7 +810,9 @@ export function ProjectAvatar({
   boxClassName,
   className = '',
   label,
+  dimmed = false,
 }: ProjectAvatarProps) {
+  const dimmedClass = dimmed ? 'opacity-65 grayscale' : '';
   const parsed = parseProjectAvatar(avatar, seed);
   if (parsed.kind === 'pokemon') {
     const spec = getPokemonAvatarById(parsed.pokemonId);
@@ -820,7 +824,7 @@ export function ProjectAvatar({
           size={size}
           boxClassName={boxClassName}
           projectAvatarValue={parsed.value}
-          className={className}
+          className={`${dimmedClass} ${className}`.trim()}
         />
       );
     }
@@ -835,8 +839,9 @@ export function ProjectAvatar({
         data-avatar-kind={parsed.badgeKey === 'league' ? 'group' : 'project-badge'}
         data-group-emblem={emblemName}
         data-project-avatar={parsed.value}
+        data-avatar-archived={dimmed ? 'true' : 'false'}
         title={label ? `${label} · ${parsed.label}` : parsed.label}
-        className={`inline-flex shrink-0 items-center justify-center ${boxClassName ?? dims.box} ${className}`}
+        className={`inline-flex shrink-0 items-center justify-center transition-[filter,opacity] ${boxClassName ?? dims.box} ${dimmedClass} ${className}`}
       >
         {parsed.badgeKey === 'league' ? (
           renderPixelBadgeSvg('league')
@@ -856,8 +861,9 @@ export function ProjectAvatar({
       data-avatar-kind={ballKey === 'great' ? 'group' : 'project-ball'}
       data-group-emblem={emblemName}
       data-project-avatar={parsed.value}
+      data-avatar-archived={dimmed ? 'true' : 'false'}
       title={label ? `${label} · ${parsed.label}` : parsed.label}
-      className={`inline-flex shrink-0 items-center justify-center ${boxClassName ?? dims.box} ${className}`}
+      className={`inline-flex shrink-0 items-center justify-center transition-[filter,opacity] ${boxClassName ?? dims.box} ${dimmedClass} ${className}`}
     >
       {renderPixelBallSvg(ballKey)}
     </span>
@@ -872,6 +878,7 @@ export function GroupChannelAvatar({
   busyChannelByMember,
   groupBusyTooltip,
   size = 'md',
+  dimmed = false,
 }: {
   channel: GroupChannelSummary;
   members?: readonly GroupMemberRecord[];
@@ -880,6 +887,8 @@ export function GroupChannelAvatar({
   /** When set on a group/project-group channel, overlays the DM-style 2x2 PixelBusyMatrix badge at bottom-right. */
   groupBusyTooltip?: string | null;
   size?: AvatarSize;
+  /** Lightly desaturates project group emblems for archived/closed projects. */
+  dimmed?: boolean;
 }) {
   const display = resolveChannelDisplay(channel);
   const dims = SIZE_CLASSES[size];
@@ -894,6 +903,7 @@ export function GroupChannelAvatar({
         seed={resolveProjectChannelBadgeSeed(channel)}
         label={display.title}
         size={size}
+        dimmed={dimmed}
       />
     );
     const trimmedBusyTooltip = groupBusyTooltip?.trim() || '';

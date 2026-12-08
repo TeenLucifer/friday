@@ -1002,12 +1002,18 @@ export default function KanbanBoard() {
                           <div className="flex min-w-0 flex-1 items-center gap-2">
                             {archivedAvatar && (
                               <span className="shrink-0">
-                                <ProjectAvatar avatar={archivedAvatar} seed={task.id} size="xs" label={task.title} />
+                                <ProjectAvatar avatar={archivedAvatar} seed={task.id} size="xs" label={task.title} dimmed />
                               </span>
                             )}
-                            <h3 className="truncate text-xs font-semibold text-foreground/90" title={task.title}>
+                            <h3 className="truncate text-xs font-semibold text-foreground/85" title={task.title}>
                               {task.title}
                             </h3>
+                            <span
+                              data-testid={`kanban-archived-badge-${task.id}`}
+                              className="shrink-0 rounded-[2px] border border-border/80 bg-muted/85 px-1 py-0.5 text-[9px] font-medium leading-none text-muted-foreground"
+                            >
+                              已结项
+                            </span>
                           </div>
                           <div
                             className="flex shrink-0 items-center gap-1"

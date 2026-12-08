@@ -17,11 +17,19 @@ import type {
   GroupMessageRecord,
   GroupMessageSenderType,
   UpsertGroupChannelDbInput,
+  WorkbenchTaskStatus,
 } from '@/shared/types.js';
 
 const MAIN_GROUP_CHANNEL_ID = 'group';
 const MAIN_GROUP_DEFAULT_TITLE = '总工作群';
 const VALID_PARTICIPANT_KINDS = new Set<GroupChannelParticipantKind>(['user', 'owner', 'task', 'session']);
+const VALID_PROJECT_STATUSES = new Set<WorkbenchTaskStatus>(['todo', 'in_progress', 'in_review', 'done', 'archived']);
+
+function normalizeProjectStatus(raw?: string | null): WorkbenchTaskStatus | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim() as WorkbenchTaskStatus;
+  return VALID_PROJECT_STATUSES.has(trimmed) ? trimmed : null;
+}
 
 type GroupChannelRow = {
   id: string;
@@ -30,6 +38,7 @@ type GroupChannelRow = {
   avatar?: string | null;
   project_node_id?: string | null;
   project_id?: string | null;
+  project_status?: string | null;
   participants_json: string;
   created_at: string;
   updated_at: string;
@@ -179,9 +188,20 @@ function escapeSqlLikePattern(raw: string): string {
   return raw.replace(/[\\%_]/g, (ch) => `\\${ch}`);
 }
 
-function mapChannelRow(row: GroupChannelRow): GroupChannelRecord {
+function mapChannelRow(
+  row: GroupChannelRow,
+  localProjectStatusMap?: ReadonlyMap<string, WorkbenchTaskStatus>,
+): GroupChannelRecord {
   const projectNodeId = row.project_node_id?.trim() || null;
   const projectId = row.project_id?.trim() || null;
+  const legacyRef = !projectId ? parseLegacyProjectChannelId(row.id) : null;
+  const resolvedNodeId = projectNodeId ?? legacyRef?.projectNodeId ?? null;
+  const resolvedProjectId = projectId ?? legacyRef?.projectId ?? null;
+  const liveLocalStatus =
+    resolvedProjectId && (!resolvedNodeId || resolvedNodeId === 'local')
+      ? (localProjectStatusMap?.get(resolvedProjectId) ?? null)
+      : null;
+  const projectStatus = liveLocalStatus ?? normalizeProjectStatus(row.project_status);
   return {
     id: row.id,
     kind: row.kind,
@@ -189,6 +209,7 @@ function mapChannelRow(row: GroupChannelRow): GroupChannelRecord {
     avatar: row.avatar ?? null,
     projectNodeId,
     projectId,
+    projectStatus,
     participants: parseParticipantsJson(row.participants_json),
     createdAt: row.created_at,
     updatedAt: row.updated_at,
@@ -322,6 +343,46 @@ export function createGroupChatRepository(resolveDb: () => Database = getConnect
         .get(tableName),
     );
 
+  const loadLocalProjectStatusMap = (db: Database): Map<string, WorkbenchTaskStatus> => {
+    const map = new Map<string, WorkbenchTaskStatus>();
+    if (!hasTable(db, 'workbench_tasks')) return map;
+    const rows = db
+      .prepare("SELECT id, status FROM workbench_tasks WHERE node_id = 'local'")
+      .all() as Array<{ id: string; status: string }>;
+    for (const row of rows) {
+      const status = normalizeProjectStatus(row.status);
+      if (status) {
+        map.set(row.id, status);
+      }
+    }
+    return map;
+  };
+
+  const mapChannelRowWithLiveStatus = (
+    db: Database,
+    row: GroupChannelRow,
+    localProjectStatusMap?: ReadonlyMap<string, WorkbenchTaskStatus>,
+  ): GroupChannelRecord => {
+    if (localProjectStatusMap) {
+      return mapChannelRow(row, localProjectStatusMap);
+    }
+    const projectNodeId = row.project_node_id?.trim() || null;
+    const projectId = row.project_id?.trim() || null;
+    const legacyRef = !projectId ? parseLegacyProjectChannelId(row.id) : null;
+    const resolvedNodeId = projectNodeId ?? legacyRef?.projectNodeId ?? null;
+    const resolvedProjectId = projectId ?? legacyRef?.projectId ?? null;
+    if (resolvedProjectId && (!resolvedNodeId || resolvedNodeId === 'local') && hasTable(db, 'workbench_tasks')) {
+      const taskRow = db
+        .prepare("SELECT status FROM workbench_tasks WHERE node_id = 'local' AND id = ? LIMIT 1")
+        .get(resolvedProjectId) as { status?: string } | undefined;
+      const liveStatus = normalizeProjectStatus(taskRow?.status);
+      if (liveStatus) {
+        return mapChannelRow(row, new Map([[resolvedProjectId, liveStatus]]));
+      }
+    }
+    return mapChannelRow(row);
+  };
+
   const ensureDefaultGroupChannel = (): void => {
     resolveDb()
       .prepare(`
@@ -336,10 +397,11 @@ export function createGroupChatRepository(resolveDb: () => Database = getConnect
     if (normalizedId === MAIN_GROUP_CHANNEL_ID) {
       ensureDefaultGroupChannel();
     }
-    const row = resolveDb()
+    const db = resolveDb();
+    const row = db
       .prepare('SELECT * FROM group_channels WHERE id = ?')
       .get(normalizedId) as GroupChannelRow | undefined;
-    return row ? mapChannelRow(row) : null;
+    return row ? mapChannelRowWithLiveStatus(db, row) : null;
   };
 
   const findProjectChannel = (
@@ -358,7 +420,7 @@ export function createGroupChatRepository(resolveDb: () => Database = getConnect
         )
         .get(cleanNodeId, cleanProjectId) as GroupChannelRow | undefined;
       if (byRef) {
-        return mapChannelRow(byRef);
+        return mapChannelRowWithLiveStatus(db, byRef);
       }
     }
 
@@ -366,15 +428,19 @@ export function createGroupChatRepository(resolveDb: () => Database = getConnect
     const byLegacyId = db
       .prepare('SELECT * FROM group_channels WHERE id = ? LIMIT 1')
       .get(legacyId) as GroupChannelRow | undefined;
-    return byLegacyId ? mapChannelRow(byLegacyId) : null;
+    return byLegacyId ? mapChannelRowWithLiveStatus(db, byLegacyId) : null;
   };
 
   const upsertChannel = (
     input: UpsertGroupChannelDbInput,
-  ): { channel: GroupChannelRecord; created: boolean } => {
+  ): { channel: GroupChannelRecord; created: boolean; projectStatusChanged: boolean } => {
     const db = resolveDb();
     const id = normalizeChannelId(input.id);
-    const existing = getChannelById(id);
+    const rawExistingRow = db
+      .prepare('SELECT * FROM group_channels WHERE id = ?')
+      .get(id) as GroupChannelRow | undefined;
+    const existing = rawExistingRow ? mapChannelRowWithLiveStatus(db, rawExistingRow) : null;
+    const prevStoredProjectStatus = normalizeProjectStatus(rawExistingRow?.project_status);
     const participants = normalizeParticipants(input.participants);
     const now = input.updatedAt?.trim() || new Date().toISOString();
     const createdAt = input.createdAt?.trim() || now;
@@ -383,6 +449,7 @@ export function createGroupChatRepository(resolveDb: () => Database = getConnect
     const cols = getChannelColumnNames(db);
     const withAvatar = cols.has('avatar');
     const withProjectRef = cols.has('project_node_id') && cols.has('project_id');
+    const withProjectStatus = cols.has('project_status');
     const legacyParsed = parseLegacyProjectChannelId(id);
 
     if (!existing) {
@@ -392,56 +459,36 @@ export function createGroupChatRepository(resolveDb: () => Database = getConnect
       const insertProjectId = input.projectId !== undefined
         ? (input.projectId?.trim() || null)
         : (legacyParsed?.projectId ?? null);
+      const insertProjectStatus = input.projectStatus !== undefined
+        ? normalizeProjectStatus(input.projectStatus)
+        : null;
 
-      if (withAvatar && withProjectRef) {
-        db.prepare(`
-          INSERT INTO group_channels (
-            id, kind, title, avatar, project_node_id, project_id, participants_json, created_at, updated_at
-          )
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-        `).run(
-          id,
-          input.kind,
-          title,
-          input.avatar ?? null,
-          insertProjectNodeId,
-          insertProjectId,
-          JSON.stringify(participants),
-          createdAt,
-          now,
-        );
-      } else if (withAvatar) {
-        db.prepare(`
-          INSERT INTO group_channels (id, kind, title, avatar, participants_json, created_at, updated_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?)
-        `).run(id, input.kind, title, input.avatar ?? null, JSON.stringify(participants), createdAt, now);
-      } else if (withProjectRef) {
-        db.prepare(`
-          INSERT INTO group_channels (
-            id, kind, title, project_node_id, project_id, participants_json, created_at, updated_at
-          )
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-        `).run(
-          id,
-          input.kind,
-          title,
-          insertProjectNodeId,
-          insertProjectId,
-          JSON.stringify(participants),
-          createdAt,
-          now,
-        );
-      } else {
-        db.prepare(`
-          INSERT INTO group_channels (id, kind, title, participants_json, created_at, updated_at)
-          VALUES (?, ?, ?, ?, ?, ?)
-        `).run(id, input.kind, title, JSON.stringify(participants), createdAt, now);
+      const insertColumns = ['id', 'kind', 'title'];
+      const insertValues: unknown[] = [id, input.kind, title];
+      if (withAvatar) {
+        insertColumns.push('avatar');
+        insertValues.push(input.avatar ?? null);
       }
+      if (withProjectRef) {
+        insertColumns.push('project_node_id', 'project_id');
+        insertValues.push(insertProjectNodeId, insertProjectId);
+      }
+      if (withProjectStatus) {
+        insertColumns.push('project_status');
+        insertValues.push(insertProjectStatus);
+      }
+      insertColumns.push('participants_json', 'created_at', 'updated_at');
+      insertValues.push(JSON.stringify(participants), createdAt, now);
+
+      const placeholders = insertColumns.map(() => '?').join(', ');
+      db.prepare(`INSERT INTO group_channels (${insertColumns.join(', ')}) VALUES (${placeholders})`).run(
+        ...insertValues,
+      );
       const created = getChannelById(id);
       if (!created) {
         throw new Error(`Failed to load created group channel "${id}"`);
       }
-      return { channel: created, created: true };
+      return { channel: created, created: true, projectStatusChanged: insertProjectStatus !== null };
     }
 
     const mergedParticipants = participants.length > 0 ? participants : existing.participants;
@@ -453,64 +500,38 @@ export function createGroupChatRepository(resolveDb: () => Database = getConnect
     const nextProjectId = input.projectId !== undefined
       ? (input.projectId?.trim() || null)
       : (existing.projectId ?? legacyParsed?.projectId ?? null);
+    const nextProjectStatus = input.projectStatus !== undefined
+      ? normalizeProjectStatus(input.projectStatus)
+      : (existing.projectStatus ?? null);
 
-    if (withAvatar && withProjectRef) {
-      db.prepare(`
-        UPDATE group_channels
-        SET title = ?,
-            avatar = ?,
-            project_node_id = ?,
-            project_id = ?,
-            participants_json = ?,
-            updated_at = CASE WHEN updated_at < ? THEN ? ELSE updated_at END
-        WHERE id = ?
-      `).run(
-        nextTitle,
-        nextAvatar,
-        nextProjectNodeId,
-        nextProjectId,
-        JSON.stringify(mergedParticipants),
-        now,
-        now,
-        id,
-      );
-    } else if (withAvatar) {
-      db.prepare(`
-        UPDATE group_channels
-        SET title = ?, avatar = ?, participants_json = ?, updated_at = CASE WHEN updated_at < ? THEN ? ELSE updated_at END
-        WHERE id = ?
-      `).run(nextTitle, nextAvatar, JSON.stringify(mergedParticipants), now, now, id);
-    } else if (withProjectRef) {
-      db.prepare(`
-        UPDATE group_channels
-        SET title = ?,
-            project_node_id = ?,
-            project_id = ?,
-            participants_json = ?,
-            updated_at = CASE WHEN updated_at < ? THEN ? ELSE updated_at END
-        WHERE id = ?
-      `).run(
-        nextTitle,
-        nextProjectNodeId,
-        nextProjectId,
-        JSON.stringify(mergedParticipants),
-        now,
-        now,
-        id,
-      );
-    } else {
-      db.prepare(`
-        UPDATE group_channels
-        SET title = ?, participants_json = ?, updated_at = CASE WHEN updated_at < ? THEN ? ELSE updated_at END
-        WHERE id = ?
-      `).run(nextTitle, JSON.stringify(mergedParticipants), now, now, id);
+    const setClauses = ['title = ?'];
+    const updateValues: unknown[] = [nextTitle];
+    if (withAvatar) {
+      setClauses.push('avatar = ?');
+      updateValues.push(nextAvatar);
     }
+    if (withProjectRef) {
+      setClauses.push('project_node_id = ?', 'project_id = ?');
+      updateValues.push(nextProjectNodeId, nextProjectId);
+    }
+    if (withProjectStatus) {
+      setClauses.push('project_status = ?');
+      updateValues.push(nextProjectStatus);
+    }
+    setClauses.push('participants_json = ?', 'updated_at = CASE WHEN updated_at < ? THEN ? ELSE updated_at END');
+    updateValues.push(JSON.stringify(mergedParticipants), now, now, id);
+
+    db.prepare(`UPDATE group_channels SET ${setClauses.join(', ')} WHERE id = ?`).run(...updateValues);
 
     const updated = getChannelById(id);
     if (!updated) {
       throw new Error(`Failed to reload group channel "${id}"`);
     }
-    return { channel: updated, created: false };
+    return {
+      channel: updated,
+      created: false,
+      projectStatusChanged: prevStoredProjectStatus !== nextProjectStatus,
+    };
   };
 
   /**
@@ -575,7 +596,27 @@ export function createGroupChatRepository(resolveDb: () => Database = getConnect
         const mergedProjectNodeId = targetRow.project_node_id?.trim() || nextProjectNodeId;
         const mergedProjectId = targetRow.project_id?.trim() || nextProjectId;
         const mergedAvatar = targetRow.avatar ?? oldRow.avatar ?? null;
-        if (withProjectRef && withAvatar) {
+        const mergedProjectStatus = targetRow.project_status ?? oldRow.project_status ?? null;
+        const withProjectStatus = getChannelColumnNames(db).has('project_status');
+        if (withProjectRef && withAvatar && withProjectStatus) {
+          db.prepare(`
+            UPDATE group_channels
+            SET project_node_id = ?,
+                project_id = ?,
+                avatar = ?,
+                project_status = ?,
+                updated_at = CASE WHEN updated_at < ? THEN ? ELSE updated_at END
+            WHERE id = ?
+          `).run(
+            mergedProjectNodeId,
+            mergedProjectId,
+            mergedAvatar,
+            mergedProjectStatus,
+            oldRow.updated_at,
+            oldRow.updated_at,
+            newId,
+          );
+        } else if (withProjectRef && withAvatar) {
           db.prepare(`
             UPDATE group_channels
             SET project_node_id = ?,
@@ -671,10 +712,12 @@ export function createGroupChatRepository(resolveDb: () => Database = getConnect
 
   const listChannels = (): GroupChannelRecord[] => {
     ensureDefaultGroupChannel();
-    const rows = resolveDb()
+    const db = resolveDb();
+    const localStatuses = loadLocalProjectStatusMap(db);
+    const rows = db
       .prepare('SELECT * FROM group_channels')
       .all() as GroupChannelRow[];
-    return rows.map(mapChannelRow);
+    return rows.map((row) => mapChannelRowWithLiveStatus(db, row, localStatuses));
   };
 
   const touchChannel = (channelId: string, timestamp: string): void => {
@@ -1000,13 +1043,10 @@ export function createGroupChatRepository(resolveDb: () => Database = getConnect
     return rows.map(mapMessageRow);
   };
 
-  const getChannelSummary = (
-    channelId: string,
-    userReaderId = 'user:local',
-  ): GroupChannelSummary | null => {
-    const channel = getChannelById(channelId);
-    if (!channel) return null;
-
+  const buildChannelSummary = (
+    channel: GroupChannelRecord,
+    userReaderId: string,
+  ): GroupChannelSummary => {
     const latestRow = resolveDb()
       .prepare('SELECT * FROM group_messages WHERE channel_id = ? ORDER BY id DESC LIMIT 1')
       .get(channel.id) as GroupMessageRow | undefined;
@@ -1026,17 +1066,26 @@ export function createGroupChatRepository(resolveDb: () => Database = getConnect
     };
   };
 
+  const getChannelSummary = (
+    channelId: string,
+    userReaderId = 'user:local',
+  ): GroupChannelSummary | null => {
+    const channel = getChannelById(channelId);
+    if (!channel) return null;
+    return buildChannelSummary(channel, userReaderId);
+  };
+
   const listChannelsWithSummaries = (userReaderId = 'user:local'): GroupChannelSummary[] => {
     ensureDefaultGroupChannel();
-    const rows = resolveDb()
+    const db = resolveDb();
+    const localStatuses = loadLocalProjectStatusMap(db);
+    const rows = db
       .prepare('SELECT * FROM group_channels')
       .all() as GroupChannelRow[];
 
-    const summaries: GroupChannelSummary[] = [];
-    for (const row of rows) {
-      const summary = getChannelSummary(row.id, userReaderId);
-      if (summary) summaries.push(summary);
-    }
+    const summaries: GroupChannelSummary[] = rows.map((row) =>
+      buildChannelSummary(mapChannelRowWithLiveStatus(db, row, localStatuses), userReaderId),
+    );
 
     return summaries.sort((a, b) => {
       if (a.id === MAIN_GROUP_CHANNEL_ID) return -1;

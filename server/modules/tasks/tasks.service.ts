@@ -86,6 +86,7 @@ export type EnsureProjectGroupChannelFn = (input: {
   projectNodeId?: string;
   projectTitle: string;
   avatar?: string | null;
+  projectStatus?: TaskStatus | null;
   members: ProjectGroupChannelMemberInput[];
   systemNotice?: string | null;
   announceOnCreate?: boolean;
@@ -96,6 +97,7 @@ export type SyncProjectGroupChannelFn = (input: {
   projectNodeId?: string;
   projectTitle: string;
   avatar?: string | null;
+  projectStatus?: TaskStatus | null;
   members: ProjectGroupChannelMemberInput[];
   onlyIfExists?: boolean;
   systemNotice?: string | null;
@@ -891,6 +893,7 @@ export function createTasksService(options: TasksServiceOptions) {
           projectNodeId: task.nodeId,
           projectTitle: task.title,
           avatar: task.avatar ?? null,
+          projectStatus: task.status,
           members,
           onlyIfExists: syncOptions?.onlyIfExists,
           systemNotice: syncOptions?.systemNotice,
@@ -905,6 +908,7 @@ export function createTasksService(options: TasksServiceOptions) {
         projectNodeId: task.nodeId,
         projectTitle: task.title,
         avatar: task.avatar ?? null,
+        projectStatus: task.status,
         members,
         systemNotice: syncOptions?.systemNotice,
         announceOnCreate: syncOptions?.announceOnCreate,
@@ -943,6 +947,7 @@ export function createTasksService(options: TasksServiceOptions) {
               projectNodeId: project.nodeId,
               projectTitle: project.title,
               avatar: project.avatar ?? null,
+              projectStatus: project.status,
               members,
               onlyIfExists: false,
               announceOnCreate: false,
@@ -953,6 +958,7 @@ export function createTasksService(options: TasksServiceOptions) {
               projectNodeId: project.nodeId,
               projectTitle: project.title,
               avatar: project.avatar ?? null,
+              projectStatus: project.status,
               members,
               announceOnCreate: false,
               systemNotice: null,
@@ -1465,7 +1471,8 @@ export function createTasksService(options: TasksServiceOptions) {
     broadcast({ type: 'tasks_updated', taskId: existing.id });
     const titleChanged = patch.title !== undefined && nextTitle !== existing.title;
     const avatarChanged = patch.avatar !== undefined && nextAvatar !== (existing.avatar ?? null);
-    if ((titleChanged || avatarChanged) && !updated.parentId && updated.id !== PINNED_FRIDAY_TASK_ID) {
+    const statusChanged = patch.status !== undefined && updated.status !== existing.status;
+    if ((titleChanged || avatarChanged || statusChanged) && !updated.parentId && updated.id !== PINNED_FRIDAY_TASK_ID) {
       await syncProjectGroupChat(existing.id, { onlyIfExists: true });
     }
     return updated;

@@ -34,6 +34,7 @@ import type {
   GroupMessageRecord,
   GroupMessageSenderType,
   GroupUnassignedTaskRecord,
+  WorkbenchTaskStatus,
 } from '@/shared/types.js';
 
 const DEFAULT_INITIAL_BACKOFF_MS = 2_000;
@@ -55,6 +56,7 @@ const VALID_CHANNEL_KINDS = new Set<GroupChannelKind>(['group', 'dm']);
 const VALID_PARTICIPANT_KINDS = new Set<GroupChannelParticipantKind>(['user', 'owner', 'task', 'session']);
 const VALID_PTY_STATES = new Set<GroupMemberPtyState>(['running', 'idle', 'exited', 'external_locked', 'unknown']);
 const VALID_MEMBER_ROLES = new Set<GroupMemberRole>(['owner', 'member']);
+const VALID_PROJECT_STATUSES = new Set<WorkbenchTaskStatus>(['todo', 'in_progress', 'in_review', 'done', 'archived']);
 
 export type GroupSyncStatusSnapshot = {
   nodeId: string;
@@ -286,6 +288,12 @@ function parseSyncChannelPayload(raw: unknown): GroupChannelRecord | null {
     : record.projectId === null
       ? null
       : undefined;
+  const projectStatus =
+    typeof record.projectStatus === 'string' && VALID_PROJECT_STATUSES.has(record.projectStatus.trim() as WorkbenchTaskStatus)
+      ? (record.projectStatus.trim() as WorkbenchTaskStatus)
+      : record.projectStatus === null
+        ? null
+        : undefined;
   return {
     id,
     kind: kind as GroupChannelKind,
@@ -293,6 +301,7 @@ function parseSyncChannelPayload(raw: unknown): GroupChannelRecord | null {
     ...(avatar !== undefined ? { avatar } : {}),
     ...(projectNodeId !== undefined ? { projectNodeId } : {}),
     ...(projectId !== undefined ? { projectId } : {}),
+    ...(projectStatus !== undefined ? { projectStatus } : {}),
     participants,
     createdAt: typeof record.createdAt === 'string' && record.createdAt.trim() ? record.createdAt.trim() : nowIso,
     updatedAt: typeof record.updatedAt === 'string' && record.updatedAt.trim() ? record.updatedAt.trim() : nowIso,
@@ -638,21 +647,24 @@ export function createGroupChatSyncManager(dependencies: GroupChatSyncManagerDep
 
   const syncActiveProjectChannelsToHub = async (ws: WebSocket): Promise<number> => {
     if (ws.readyState !== WS_OPEN_STATE) return 0;
-    let activeChannels: GroupChannelRecord[] = [];
+    let localChannels: Array<{ channel: GroupChannelRecord; isActive: boolean }> = [];
     try {
-      activeChannels = await groupChatService.listActiveLocalProjectChannels();
+      localChannels = await groupChatService.listLocalProjectChannelsForSync();
     } catch {
       return 0;
     }
     let syncedCount = 0;
-    for (const channel of activeChannels) {
+    for (const { channel, isActive } of localChannels) {
       if (ws.readyState !== WS_OPEN_STATE) break;
       const sent = sendJson(ws, {
         type: 'channel_upsert',
         channel,
+        ...(isActive ? {} : { onlyIfExists: true }),
       });
       if (!sent) break;
-      syncedCount += 1;
+      if (isActive) {
+        syncedCount += 1;
+      }
     }
     return syncedCount;
   };
@@ -917,6 +929,7 @@ export function createGroupChatSyncManager(dependencies: GroupChatSyncManagerDep
           direction: 'upstream',
           sourceNodeId: entry.node.id,
           sourceNodeName: displayName,
+          onlyIfExists: frame.onlyIfExists === true,
         });
         return;
       }
@@ -1015,12 +1028,17 @@ export function createGroupChatSyncManager(dependencies: GroupChatSyncManagerDep
       if (inboundHubPeers.size === 0) return;
 
       void groupChatService
-        .isActiveLocalProjectChannel(channel.id)
-        .then((isActive) => {
-          if (!isActive) return;
+        .resolveLocalProjectChannelState(channel)
+        .then(({ channel: resolvedChannel, isActive }) => {
           for (const [ws, peer] of [...inboundHubPeers.entries()]) {
             if (!peer.greeted) continue;
-            if (!sendJson(ws, { type: 'channel_upsert', channel })) {
+            if (
+              !sendJson(ws, {
+                type: 'channel_upsert',
+                channel: resolvedChannel,
+                ...(isActive ? {} : { onlyIfExists: true }),
+              })
+            ) {
               inboundHubPeers.delete(ws);
             }
           }

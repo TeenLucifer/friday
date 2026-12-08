@@ -31,6 +31,7 @@ CREATE TABLE IF NOT EXISTS group_channels (
     avatar TEXT,
     project_node_id TEXT,
     project_id TEXT,
+    project_status TEXT,
     participants_json TEXT NOT NULL DEFAULT '[]',
     created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
@@ -2387,6 +2388,148 @@ describe('group-chat multi-node /ws/group-sync', () => {
       assert.deepEqual(unnormalizedMacPmTargets, []);
     } finally {
       nodeStore.db.close();
+    }
+  });
+
+  it('syncs remote projectStatus transitions (including archived) over /ws/group-sync and retains archived status in Hub offline snapshot', async () => {
+    const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'friday-sync-project-status-'));
+    const nodeStore = createMemoryRepo();
+    const hubStore = createMemoryRepo();
+    const nodeTasks = new Map<string, Record<string, unknown>>([
+      [
+        'win-proxy',
+        {
+          id: 'win-proxy',
+          title: 'Win 代理项目',
+          status: 'in_progress',
+          taskDir: path.join(tempRoot, 'win', 'tasks', 'win-proxy'),
+          repos: [],
+          sessions: [],
+        },
+      ],
+      [
+        'win-never-synced-old',
+        {
+          id: 'win-never-synced-old',
+          title: '未同步旧归档',
+          status: 'archived',
+          taskDir: path.join(tempRoot, 'win', 'tasks', 'win-never-synced-old'),
+          repos: [],
+          sessions: [],
+        },
+      ],
+    ]);
+
+    const nodeService = createGroupChatService({
+      repository: nodeStore.repository,
+      tasksService: {
+        readTask: async (taskId: string) => nodeTasks.get(taskId) ?? null,
+      } as never,
+      workbenchRoot: path.join(tempRoot, 'win'),
+      getNodeName: () => 'Win工作机',
+    });
+    const hubService = createGroupChatService({
+      repository: hubStore.repository,
+      workbenchRoot: path.join(tempRoot, 'mac'),
+      getNodeName: () => 'Mac-Hub',
+    });
+    const hubWsFrames: Array<Record<string, unknown>> = [];
+    hubService.attachWebSocketClient({
+      readyState: 1,
+      send: (payload: string) => {
+        hubWsFrames.push(JSON.parse(payload) as Record<string, unknown>);
+      },
+    });
+
+    const createdWinProxy = nodeService.ensureProjectGroupChannel({
+      projectId: 'win-proxy',
+      projectTitle: 'Win 代理项目',
+      projectStatus: 'in_progress',
+      members: [{ agentId: 'win-eng', taskId: 'win-proxy', name: 'Win 工程', memberRole: 'pm' }],
+    });
+    const createdOldArchived = nodeService.ensureProjectGroupChannel({
+      projectId: 'win-never-synced-old',
+      projectTitle: '未同步旧归档',
+      projectStatus: 'archived',
+      members: [{ agentId: 'win-eng', taskId: 'win-never-synced-old', name: 'Win 工程', memberRole: 'pm' }],
+    });
+
+    const nodeSync = createGroupChatSyncManager({ groupChatService: nodeService });
+    const nodeServer = await startNodeSyncServer({
+      expectedToken: 'sync-status-token',
+      onSyncSocket: (ws) => nodeSync.handleSyncConnection(ws),
+    });
+
+    const remoteNode: StoredRemoteNode = {
+      id: 'node-win',
+      name: 'Win工作机',
+      url: nodeServer.baseUrl,
+      token: 'sync-status-token',
+      insecureTls: false,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    };
+    const hubSync = createGroupChatSyncManager({
+      groupChatService: hubService,
+      nodesService: {
+        listStoredRemoteNodes: () => [remoteNode],
+        onNodesChanged: () => () => undefined,
+      },
+      initialBackoffMs: 40,
+      maxBackoffMs: 120,
+    });
+
+    try {
+      nodeSync.start();
+      hubSync.start();
+
+      // 1. Handshake syncs active project with projectStatus = 'in_progress' and skips unseen archived project.
+      await waitForCondition(
+        () => hubService.repository.getChannelById(createdWinProxy.channel.id)?.projectStatus === 'in_progress',
+      );
+      assert.equal(hubService.repository.getChannelById(createdOldArchived.channel.id), null);
+
+      // 2. Archiving on remote Node syncs projectStatus = 'archived' to Hub and broadcasts to UI.
+      hubWsFrames.length = 0;
+      nodeTasks.set('win-proxy', {
+        ...nodeTasks.get('win-proxy')!,
+        status: 'archived',
+      });
+      nodeService.syncProjectGroupChannel({
+        projectId: 'win-proxy',
+        projectTitle: 'Win 代理项目',
+        projectStatus: 'archived',
+        members: [],
+        onlyIfExists: true,
+      });
+
+      await waitForCondition(
+        () => hubService.repository.getChannelById(createdWinProxy.channel.id)?.projectStatus === 'archived',
+      );
+      const archivedBroadcast = hubWsFrames.find(
+        (frame) =>
+          frame.type === 'group_chat.channel'
+          && (frame.channel as { id?: string; projectStatus?: string })?.id === createdWinProxy.channel.id
+          && (frame.channel as { projectStatus?: string })?.projectStatus === 'archived',
+      );
+      assert.ok(archivedBroadcast);
+
+      // 3. After remote node disconnects (offline), Hub still deterministically serves archived projectStatus from SQLite snapshot.
+      hubSync.stop();
+      nodeSync.stop();
+      await nodeServer.close();
+
+      const offlineSummary = hubService
+        .listChannels()
+        .channels.find((ch) => ch.id === createdWinProxy.channel.id);
+      assert.equal(offlineSummary?.projectStatus, 'archived');
+    } finally {
+      hubSync.stop();
+      nodeSync.stop();
+      await nodeServer.close().catch(() => undefined);
+      nodeStore.db.close();
+      hubStore.db.close();
+      fs.rmSync(tempRoot, { recursive: true, force: true });
     }
   });
 });

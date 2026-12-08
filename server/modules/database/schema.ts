@@ -285,6 +285,7 @@ CREATE TABLE IF NOT EXISTS group_channels (
     avatar TEXT,
     project_node_id TEXT,
     project_id TEXT,
+    project_status TEXT,
     participants_json TEXT NOT NULL DEFAULT '[]',
     created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
