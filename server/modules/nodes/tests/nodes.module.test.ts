@@ -15,6 +15,7 @@ import {
   verifyNodeToken,
 } from '@/modules/auth/index.js';
 import {
+  buildProxyTargetUrl,
   createNodeHttpProxyRouter,
   createNodesRouter,
   createNodesService,
@@ -164,7 +165,7 @@ test('nodes service manages nodes.json CRUD, validates URLs, and never exposes r
       token: 'second-secret-token',
     });
     assert.equal(unnamed.displayName, '10.10.24.218:3001');
-    assert.equal(unnamed.insecureTls, true);
+    assert.equal(unnamed.insecureTls, false);
 
     // Updating name without token preserves stored secret token; clearing name reverts to cached remoteHostname
     service.updateNode(created.id, { name: 'Windows 主力机' });
@@ -462,6 +463,122 @@ test('WebSocket /ws/nodes/:nodeId/shell transparently relays frames with X-Node-
   } finally {
     hubWss.close();
     remoteWss.close();
+    await closeServer(hubServer);
+    await closeServer(remoteServer);
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('nodes proxy & service block SSRF target overrides, cloud metadata URLs, cross-origin token reuse, and default insecureTls to false while preserving legacy stored flags', async () => {
+  // 1. buildProxyTargetUrl allows only /api(/...) and /health on the exact node origin
+  assert.equal(
+    buildProxyTargetUrl('https://10.10.24.218:3443', '/api/tasks?limit=5').href,
+    'https://10.10.24.218:3443/api/tasks?limit=5',
+  );
+  assert.equal(
+    buildProxyTargetUrl('https://10.10.24.218:3443', '/health').href,
+    'https://10.10.24.218:3443/health',
+  );
+  for (const maliciousPath of [
+    '//attacker.example/api/tasks',
+    '/\\attacker.example/api/tasks',
+    '/%5cattacker.example/api/tasks',
+    '/api/tasks\r\nX-Injected: 1',
+    '/mcp/group',
+    '/etc/passwd',
+  ]) {
+    assert.throws(() => buildProxyTargetUrl('https://10.10.24.218:3443', maliciousPath));
+  }
+
+  // 2. validateNodeUrl blocks cloud metadata endpoints
+  for (const metadataUrl of [
+    'http://169.254.169.254/latest/meta-data',
+    'http://metadata.google.internal/',
+    'http://[::ffff:169.254.169.254]:80',
+  ]) {
+    assert.throws(() => validateNodeUrl(metadataUrl), /metadata/i);
+  }
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cloudcli-nodes-sec-'));
+  const nodesFile = path.join(tmpDir, 'nodes.json');
+  const remoteToken = 'remote-secret-token-dddddddddddddddddddddddddddddddddddddddddddd';
+  let upstreamHits = 0;
+
+  const remoteApp = express();
+  remoteApp.get('/api/auth/user', (req, res) => {
+    upstreamHits += 1;
+    res.json({ ok: true, token: req.headers['x-node-token'] ?? null });
+  });
+  const remoteServer = http.createServer(remoteApp);
+  const remotePort = await listenServer(remoteServer);
+
+  const probedCalls: Array<{ url: string; token: string; insecureTls: boolean }> = [];
+  const service = createNodesService({
+    nodesFilePath: nodesFile,
+    serverPort: 3001,
+    probeNode: async (target) => {
+      probedCalls.push({ url: target.url, token: target.token, insecureTls: target.insecureTls });
+      return { ok: true, statusCode: 200, latencyMs: 3 };
+    },
+  });
+
+  const storedNode = await service.createNode({
+    name: 'OriginNode',
+    url: `http://127.0.0.1:${remotePort}`,
+    token: remoteToken,
+    insecureTls: true,
+  });
+
+  const hubApp = express();
+  hubApp.use('/api/nodes/:nodeId/proxy', createNodeHttpProxyRouter(service, { timeoutMs: 1500 }));
+  const hubServer = http.createServer(hubApp);
+  const hubPort = await listenServer(hubServer);
+
+  try {
+    // 3. HTTP proxy rejects SSRF & non-API paths with 400 INVALID_PROXY_URL without touching upstream
+    for (const badPath of ['//attacker.example/api/tasks', '/mcp/group']) {
+      const res = await fetch(`http://127.0.0.1:${hubPort}/api/nodes/${storedNode.id}/proxy${badPath}`);
+      assert.equal(res.status, 400);
+      const body = (await res.json()) as { success: boolean; error: { code: string } };
+      assert.equal(body.success, false);
+      assert.equal(body.error.code, 'INVALID_PROXY_URL');
+    }
+    assert.equal(upstreamHits, 0);
+
+    // 4. testConnection reuses existing.token ONLY when the target URL has the exact same origin
+    probedCalls.length = 0;
+    await service.testConnection({
+      nodeId: storedNode.id,
+      url: `http://127.0.0.1:${remotePort}/`,
+    });
+    assert.equal(probedCalls.length, 1);
+    assert.equal(probedCalls[0]?.token, remoteToken);
+    assert.equal(probedCalls[0]?.insecureTls, true);
+
+    probedCalls.length = 0;
+    await assert.rejects(
+      () => service.testConnection({
+        nodeId: storedNode.id,
+        url: 'http://10.10.24.99:3001',
+      }),
+      /token is required/i,
+    );
+    assert.equal(probedCalls.length, 0, 'must not probe or leak existing node token to a different origin');
+
+    // Different origin with an explicit token uses ONLY the explicit token and does not inherit insecureTls: true
+    await service.testConnection({
+      nodeId: storedNode.id,
+      url: 'http://10.10.24.99:3001',
+      token: 'explicit-new-origin-token',
+    });
+    assert.equal(probedCalls.length, 1);
+    assert.equal(probedCalls[0]?.token, 'explicit-new-origin-token');
+    assert.equal(probedCalls[0]?.insecureTls, false);
+
+    // 5. Persisted insecureTls: true survives reload from nodes.json, while new nodes default to false
+    const reloaded = createNodesService({ nodesFilePath: nodesFile, serverPort: 3001 });
+    assert.equal(reloaded.getStoredNodeById(storedNode.id)?.insecureTls, true);
+  } finally {
     await closeServer(hubServer);
     await closeServer(remoteServer);
     fs.rmSync(tmpDir, { recursive: true, force: true });

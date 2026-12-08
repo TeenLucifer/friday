@@ -2,16 +2,14 @@ import http from 'node:http';
 import https from 'node:https';
 
 import express from 'express';
-import type { NextFunction, Request, Response } from 'express';
+import type { Request, Response } from 'express';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { z } from 'zod';
 
 import type { AgentsService } from '@/modules/agents/agents.service.js';
-import {
-  authenticateTokenOrLocalDispatch,
-  isLoopbackAddress,
-} from '@/modules/auth/index.js';
+import { authenticateMcpRequest } from '@/modules/auth/index.js';
+import { isCoordinatorAgentId } from '@/modules/group-chat/index.js';
 import type { NodesService, StoredRemoteNode } from '@/modules/nodes/index.js';
 import type { TasksService } from '@/modules/tasks/index.js';
 import type { WorkbenchAgentDbRecord } from '@/shared/types.js';
@@ -62,20 +60,6 @@ export type AgentsMcpDependencies = {
   getTasksService?: () => AgentsMcpTasksService | null | undefined;
   nodesService?: AgentsMcpNodesService;
 };
-
-function authenticateAgentsMcpRequest(req: Request, res: Response, next: NextFunction): void {
-  const remoteAddress = req.socket?.remoteAddress ?? req.ip;
-  if (
-    isLoopbackAddress(remoteAddress)
-    && !req.headers['x-dispatch-token']
-    && !req.headers['authorization']
-    && !req.headers['x-node-token']
-  ) {
-    next();
-    return;
-  }
-  void authenticateTokenOrLocalDispatch(req, res, next);
-}
 
 function mcpError(code: string, error: string, extra?: Record<string, unknown>) {
   return {
@@ -137,7 +121,7 @@ function validateExistingRoleName(
 
 /**
  * Verifies that `callerSessionId` belongs to an active (non-archived) local coordinator
- * (canonical coordinator ID `_friday` / `friday-*`, or legacy role `'总控'`)
+ * (`role === '总控'`, or legacy fallback exact ID `'_friday'` when role is absent, via `isCoordinatorAgentId`)
  * in `workbench_agents` (case-insensitive match on `session_id`). Throws `FORBIDDEN_COORDINATOR_ONLY` otherwise.
  */
 export function assertCoordinatorCaller(
@@ -158,11 +142,10 @@ export function assertCoordinatorCaller(
     if (agent.status !== 'active') return false;
     const isLocalNode = (agent.nodeId?.trim() || 'local') === 'local';
     if (!isLocalNode) return false;
-    const cleanId = agent.id.trim();
-    const isCoordinator =
-      agent.role.trim() === COORDINATOR_ROLE_NAME
-      || cleanId === '_friday'
-      || cleanId.startsWith('friday-');
+    const isCoordinator = isCoordinatorAgentId(agent.id, {
+      role: agent.role,
+      nodeId: agent.nodeId,
+    });
     return (
       isCoordinator
       && typeof agent.sessionId === 'string'
@@ -862,7 +845,7 @@ export function createAgentsMcpServer(deps: AgentsMcpDependencies): McpServer {
 export function createAgentsMcpRouter(deps: AgentsMcpDependencies): express.Router {
   const router = express.Router();
 
-  router.use(authenticateAgentsMcpRequest);
+  router.use(authenticateMcpRequest);
   router.use(express.json({ limit: '2mb' }));
 
   router.post('/', async (req: Request, res: Response) => {

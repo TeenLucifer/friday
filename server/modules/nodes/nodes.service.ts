@@ -174,6 +174,19 @@ export function validateNodeUrl(rawUrl: unknown): string {
   if (parsed.username || parsed.password) {
     throw new AppError('Node URL must not include embedded credentials', { code: 'INVALID_NODE_URL', statusCode: 400 });
   }
+  const normalizedHost = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (
+    normalizedHost === '169.254.169.254'
+    || normalizedHost === '::ffff:169.254.169.254'
+    || normalizedHost === '::ffff:a9fe:a9fe'
+    || normalizedHost === 'fd00:ec2::254'
+    || normalizedHost === 'metadata.google.internal'
+  ) {
+    throw new AppError('Cloud metadata endpoint is not allowed as a node URL', {
+      code: 'INVALID_NODE_URL',
+      statusCode: 400,
+    });
+  }
   const cleanPathname = parsed.pathname.replace(/\/+$/, '');
   return `${parsed.origin}${cleanPathname}`;
 }
@@ -442,7 +455,7 @@ export function createNodesService(options: NodesServiceOptions = {}) {
               : {}),
             url: node.url.trim().replace(/\/+$/, ''),
             token: node.token.trim(),
-            insecureTls: node.insecureTls !== false,
+            insecureTls: typeof node.insecureTls === 'boolean' ? node.insecureTls : true,
             createdAt: typeof node.createdAt === 'string' ? node.createdAt : new Date().toISOString(),
             updatedAt: typeof node.updatedAt === 'string' ? node.updatedAt : new Date().toISOString(),
           }))
@@ -577,7 +590,7 @@ export function createNodesService(options: NodesServiceOptions = {}) {
       throw new AppError('Node pairing token is required', { code: 'INVALID_NODE_TOKEN', statusCode: 400 });
     }
     const name = typeof input.name === 'string' && input.name.trim() ? input.name.trim() : undefined;
-    const insecureTls = input.insecureTls !== false;
+    const insecureTls = input.insecureTls === true;
     const now = new Date().toISOString();
 
     const probe = await probeNode({ url, token, insecureTls }, probeTimeoutMs).catch(
@@ -673,9 +686,17 @@ export function createNodesService(options: NodesServiceOptions = {}) {
   async function testConnection(input: NodeTestInput): Promise<NodeProbeResult> {
     const url = validateNodeUrl(input.url);
     const existing = input.nodeId ? getStoredNodeById(input.nodeId) : null;
+    let sameOriginAsExisting = false;
+    if (existing) {
+      try {
+        sameOriginAsExisting = new URL(url).origin === new URL(existing.url).origin;
+      } catch {
+        sameOriginAsExisting = false;
+      }
+    }
     const token = typeof input.token === 'string' && input.token.trim()
       ? input.token.trim()
-      : (existing?.token ?? '');
+      : (sameOriginAsExisting ? existing!.token : '');
     if (!token) {
       throw new AppError('Node pairing token is required to test connection', {
         code: 'INVALID_NODE_TOKEN',
@@ -684,10 +705,10 @@ export function createNodesService(options: NodesServiceOptions = {}) {
     }
     const insecureTls = input.insecureTls !== undefined
       ? Boolean(input.insecureTls)
-      : (existing?.insecureTls ?? true);
+      : (sameOriginAsExisting ? existing!.insecureTls : false);
     const result = await probeNode({ url, token, insecureTls }, probeTimeoutMs);
 
-    if (existing && result.ok) {
+    if (existing && sameOriginAsExisting && result.ok) {
       const nextHostname = result.machineName?.trim();
       const nextPlatform = result.platform?.trim();
       const hostnameChanged = Boolean(nextHostname && nextHostname !== existing.remoteHostname);

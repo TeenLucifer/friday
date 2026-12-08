@@ -1,11 +1,14 @@
 // authRoutes: used by the server entrypoint to mount public authentication endpoints.
 export { authRoutes } from './auth.module.js';
+export { createAuthRouter } from './auth.routes.js';
+export { createAuthService } from './auth.service.js';
 
 // authenticateToken: used by the server entrypoint to protect authenticated API modules.
 export {
   authenticateNodeWebSocket,
   authenticateToken,
   authenticateTokenOrLocalDispatch,
+  generateToken,
   getOrCreateLocalDispatchToken,
   getOrCreateNodeToken,
   isLoopbackAddress,
@@ -15,3 +18,18 @@ export {
 export { authenticateWebSocket } from './auth.middleware.js';
 // validateApiKey: used by the server entrypoint for optional API-wide key validation.
 export { validateApiKey } from './auth.middleware.js';
+// Origin, Host, CORS, MCP and SSE trust-boundary helpers shared across server modules.
+export {
+  authenticateGroupChatRequest,
+  authenticateMcpRequest,
+  createLocalEndpointAuthMiddleware,
+  createStrictCorsOptionsDelegate,
+  hasUntrustedForwardedFor,
+  isAllowedLocalAutoAuthRequest,
+  isAllowedOrigin,
+  isLoopbackHostHeader,
+  isLoopbackHostname,
+  isPrivateOrLanHostname,
+  normalizeHostHeader,
+  parseAllowedOriginsEnv,
+} from './origin-policy.js';

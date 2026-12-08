@@ -37,6 +37,7 @@ export {
   registerHotPtyProtectionCheck,
   resolveIdlePtyTtlMs,
   resolveMaxHotPtys,
+  shutdownManagedPtys,
   startHotPtyPoolSweeper,
   stopHotPtyPoolSweeper,
   subscribeManagedPtyLifecycle,

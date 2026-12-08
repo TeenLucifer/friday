@@ -237,10 +237,31 @@ function messageMentionsDisplayName(
   return false;
 }
 
-function formatCompactNodeLabel(nodeId?: string | null, nodeName?: string | null): string | null {
+export function formatCompactNodeLabel(
+  nodeId?: string | null,
+  nodeName?: string | null,
+  platform?: string | null,
+): string | null {
+  const effectivePlatform = (
+    platform?.trim()
+    || (nodeId?.trim() === LOCAL_NODE_ID ? process.platform : '')
+  ).toLowerCase();
+  if (effectivePlatform) {
+    if (effectivePlatform === 'win32' || effectivePlatform === 'windows' || effectivePlatform === 'win') {
+      return 'Win';
+    }
+    if (effectivePlatform === 'darwin' || effectivePlatform === 'macos' || effectivePlatform === 'mac') {
+      return 'Mac';
+    }
+    if (effectivePlatform === 'linux') {
+      return 'Linux';
+    }
+  }
+
   const combined = `${nodeId ?? ''} ${nodeName ?? ''}`.toLowerCase();
   if (/win|desktop-|windows/.test(combined)) return 'Win';
-  if (/mac|darwin|macbook|local/.test(combined)) return 'Mac';
+  if (/mac|darwin|macbook/.test(combined)) return 'Mac';
+  if (/linux|ubuntu|debian|centos|arch/.test(combined)) return 'Linux';
   return nodeName?.trim() || null;
 }
 
@@ -329,6 +350,21 @@ export function createImBridgeService(deps: ImBridgeServiceDependencies) {
   let activeTransport: FeishuTransport | null = null;
   let unsubscribeOutbound: (() => void) | null = null;
   let started = false;
+  let lifecycleChain: Promise<void> = Promise.resolve();
+
+  const runLifecycleSerialized = async (fn: () => Promise<void>): Promise<void> => {
+    const prev = lifecycleChain;
+    let release!: () => void;
+    lifecycleChain = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    await prev.catch(() => undefined);
+    try {
+      await fn();
+    } finally {
+      release();
+    }
+  };
 
   const inFlightInboundUids = new Set<string>();
   const inFlightExternalIds = new Set<string>();
@@ -640,7 +676,8 @@ export function createImBridgeService(deps: ImBridgeServiceDependencies) {
     }
 
     const settings = repository.getSettings('feishu');
-    if (!settings.enabled || !activeTransport) {
+    const transport = activeTransport;
+    if (!settings.enabled || !transport) {
       return;
     }
 
@@ -681,6 +718,9 @@ export function createImBridgeService(deps: ImBridgeServiceDependencies) {
     }
 
     const senderMeta = await resolveSenderMetadata(message);
+    if (activeTransport !== transport) {
+      return;
+    }
     const cards = buildOutboundFeishuCards({
       message,
       senderDisplayName: senderMeta.displayName,
@@ -691,9 +731,12 @@ export function createImBridgeService(deps: ImBridgeServiceDependencies) {
     const imageFiles = collectOutboundImageFiles(message);
 
     for (const target of eligibleTargets) {
+      if (activeTransport !== transport) {
+        return;
+      }
       try {
         for (const card of cards) {
-          const sent = await activeTransport.sendCard(target.chatId, card);
+          const sent = await transport.sendCard(target.chatId, card);
           repository.recordMessageMap({
             platform: 'feishu',
             fridayMsgUid: message.msgUid,
@@ -708,7 +751,7 @@ export function createImBridgeService(deps: ImBridgeServiceDependencies) {
               continue;
             }
             const buffer = await fs.readFile(imagePath);
-            const sentImg = await activeTransport.sendImage(target.chatId, buffer, path.basename(imagePath));
+            const sentImg = await transport.sendImage(target.chatId, buffer, path.basename(imagePath));
             repository.recordMessageMap({
               platform: 'feishu',
               fridayMsgUid: message.msgUid,
@@ -1143,12 +1186,6 @@ export function createImBridgeService(deps: ImBridgeServiceDependencies) {
           || MAIN_GROUP_CHANNEL_ID;
         const fridayMsgUid = crypto.randomUUID();
         inFlightInboundUids.add(fridayMsgUid);
-        repository.recordMessageMap({
-          platform: 'feishu',
-          fridayMsgUid,
-          externalMsgId: event.messageId,
-          direction: 'in',
-        });
         try {
           await groupChatService.sendMessage({
             msgUid: fridayMsgUid,
@@ -1157,6 +1194,12 @@ export function createImBridgeService(deps: ImBridgeServiceDependencies) {
             senderName: resolveUserDisplayName(settings),
             content,
             ...(downloadedPaths.length > 0 ? { artifacts: downloadedPaths } : {}),
+          });
+          repository.recordMessageMap({
+            platform: 'feishu',
+            fridayMsgUid,
+            externalMsgId: event.messageId,
+            direction: 'in',
           });
         } finally {
           inFlightInboundUids.delete(fridayMsgUid);
@@ -1175,12 +1218,6 @@ export function createImBridgeService(deps: ImBridgeServiceDependencies) {
 
       const fridayMsgUid = crypto.randomUUID();
       inFlightInboundUids.add(fridayMsgUid);
-      repository.recordMessageMap({
-        platform: 'feishu',
-        fridayMsgUid,
-        externalMsgId: event.messageId,
-        direction: 'in',
-      });
       try {
         await groupChatService.sendMessage({
           msgUid: fridayMsgUid,
@@ -1190,6 +1227,12 @@ export function createImBridgeService(deps: ImBridgeServiceDependencies) {
           content,
           ...(downloadedPaths.length > 0 ? { artifacts: downloadedPaths } : {}),
         });
+        repository.recordMessageMap({
+          platform: 'feishu',
+          fridayMsgUid,
+          externalMsgId: event.messageId,
+          direction: 'in',
+        });
       } finally {
         inFlightInboundUids.delete(fridayMsgUid);
       }
@@ -1198,7 +1241,7 @@ export function createImBridgeService(deps: ImBridgeServiceDependencies) {
     }
   };
 
-  const stop = async (): Promise<void> => {
+  const stopUnlocked = async (): Promise<void> => {
     started = false;
     if (unsubscribeOutbound) {
       unsubscribeOutbound();
@@ -1217,12 +1260,14 @@ export function createImBridgeService(deps: ImBridgeServiceDependencies) {
     runtime.state = mapConnectionState(nextStatus);
   };
 
-  const start = async (): Promise<void> => {
+  const stop = (): Promise<void> => runLifecycleSerialized(stopUnlocked);
+
+  const startUnlocked = async (): Promise<void> => {
     const settings = repository.getSettings('feishu');
     runtime.mode = settings.mode;
 
     if (!settings.enabled) {
-      await stop();
+      await stopUnlocked();
       runtime.status = 'disabled';
       runtime.state = 'disconnected';
       runtime.lastError = null;
@@ -1233,8 +1278,7 @@ export function createImBridgeService(deps: ImBridgeServiceDependencies) {
       return;
     }
 
-    await stop();
-    started = true;
+    await stopUnlocked();
     runtime.status = 'connecting';
     runtime.state = 'connecting';
     runtime.lastError = null;
@@ -1290,11 +1334,21 @@ export function createImBridgeService(deps: ImBridgeServiceDependencies) {
         (event) => handleInboundEvent(event),
         (statusUpdate) => applyTransportStatus(statusUpdate),
       );
+      started = true;
       if (runtime.status === 'connecting') {
         applyTransportStatus({ status: 'connected', error: null });
       }
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error);
+      started = false;
+      if (unsubscribeOutbound) {
+        unsubscribeOutbound();
+        unsubscribeOutbound = null;
+      }
+      if (activeTransport === transport) {
+        activeTransport = null;
+      }
+      await transport.stop().catch(() => undefined);
       runtime.status = 'error';
       runtime.state = 'error';
       runtime.connected = false;
@@ -1302,6 +1356,8 @@ export function createImBridgeService(deps: ImBridgeServiceDependencies) {
       console.error('[ImBridge] Failed to start Feishu transport:', msg);
     }
   };
+
+  const start = (): Promise<void> => runLifecycleSerialized(startUnlocked);
 
   const getStatus = async (): Promise<FeishuBridgeStatusResponse> => {
     const settings = repository.getSettings('feishu');

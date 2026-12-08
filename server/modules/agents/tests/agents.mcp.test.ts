@@ -14,6 +14,7 @@ import {
   createAgentsRouter,
   createAgentsService,
 } from '@/modules/agents/index.js';
+import { getOrCreateLocalDispatchToken } from '@/modules/auth/index.js';
 import {
   createGroupChatRepository,
   createWorkbenchAgentsRepository,
@@ -94,12 +95,14 @@ describe('friday-agents Streamable HTTP MCP (/mcp/agents)', () => {
     app.use('/mcp/agents', createAgentsMcpRouter({ agentsService, tasksService }));
     const { baseUrl, close } = await startMcpServer(app);
 
+    const dispatchToken = getOrCreateLocalDispatchToken();
     const mcpCall = async (body: Record<string, unknown>) => {
       const res = await fetch(`${baseUrl}/mcp/agents`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           Accept: 'application/json, text/event-stream',
+          'X-Dispatch-Token': dispatchToken,
         },
         body: JSON.stringify(body),
       });
@@ -516,12 +519,14 @@ describe('friday-agents Streamable HTTP MCP (/mcp/agents)', () => {
     }));
     const localServer = await startMcpServer(app);
 
+    const dispatchToken = getOrCreateLocalDispatchToken();
     const mcpCall = async (body: Record<string, unknown>) => {
       const res = await fetch(`${localServer.baseUrl}/mcp/agents`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           Accept: 'application/json, text/event-stream',
+          'X-Dispatch-Token': dispatchToken,
         },
         body: JSON.stringify(body),
       });
@@ -645,21 +650,54 @@ describe('friday-agents Streamable HTTP MCP (/mcp/agents)', () => {
       const names = (toolsResp.result.tools as Array<{ name: string }>).map((t) => t.name);
       assert.equal(names.some((n) => n.toLowerCase().includes('delete')), false);
 
-      // 6. Renaming the coordinator role template must NOT lock out active local `friday-high`;
-      //    ordinary members, archived coordinators, and remote `friday-*` records remain rejected with 403.
-      localAgentsRepo.updateAgent('friday-high', { role: '首席统筹' });
+      // 6. Strict `isCoordinatorAgentId` privilege boundary:
+      //    - Ordinary local agents whose ID merely starts with `friday-` (e.g. `friday-group-chat-a06f1a` with role `工程全栈`)
+      //      MUST be rejected with 403 FORBIDDEN_COORDINATOR_ONLY;
+      //    - Removing `总控` role from `friday-high` also revokes coordinator privilege;
+      //    - Remote `friday-*` / remote `总控` records remain rejected with 403;
+      //    - Active local legacy `_friday` without role (or active local `role === '总控'`) remains authorized.
+      localAgentsRepo.createAgent({
+        id: 'friday-group-chat-a06f1a',
+        nodeId: 'local',
+        name: '工程 3 号',
+        role: '工程全栈',
+        provider: 'agy',
+        sessionId: 'sess-friday-worker-prefix',
+        status: 'active',
+      });
       localAgentsRepo.createAgent({
         id: 'friday-remote',
         nodeId: 'win-node',
         name: '远端同名',
-        role: '工程全栈',
+        role: '总控',
         provider: 'agy',
         sessionId: 'sess-friday-remote-xyz',
         status: 'active',
       });
-      assert.equal(
-        assertCoordinatorCaller(localAgentsService, 'sess-friday-high-abc').id,
-        'friday-high',
+      assert.throws(
+        () => assertCoordinatorCaller(localAgentsService, 'sess-friday-worker-prefix'),
+        (err: unknown) => err instanceof AppError && err.statusCode === 403 && err.code === 'FORBIDDEN_COORDINATOR_ONLY',
+      );
+      const workerPrefixCallResp = await mcpCall({
+        jsonrpc: '2.0',
+        id: 6,
+        method: 'tools/call',
+        params: {
+          name: 'update_agent_role',
+          arguments: {
+            callerSessionId: 'sess-friday-worker-prefix',
+            roleName: '硬件驱动专家',
+            content: '## 非法篡改',
+          },
+        },
+      });
+      assert.equal(workerPrefixCallResp.result.isError, true);
+      assert.equal(JSON.parse(workerPrefixCallResp.result.content[0].text).code, 'FORBIDDEN_COORDINATOR_ONLY');
+
+      localAgentsRepo.updateAgent('friday-high', { role: '工程全栈' });
+      assert.throws(
+        () => assertCoordinatorCaller(localAgentsService, 'sess-friday-high-abc'),
+        (err: unknown) => err instanceof AppError && err.statusCode === 403 && err.code === 'FORBIDDEN_COORDINATOR_ONLY',
       );
       assert.throws(
         () => assertCoordinatorCaller(localAgentsService, 'sess-eng-1'),
@@ -669,21 +707,28 @@ describe('friday-agents Streamable HTTP MCP (/mcp/agents)', () => {
         () => assertCoordinatorCaller(localAgentsService, 'sess-friday-remote-xyz'),
         (err: unknown) => err instanceof AppError && err.statusCode === 403 && err.code === 'FORBIDDEN_COORDINATOR_ONLY',
       );
-      const renamedRoleCallResp = await mcpCall({
+
+      // Restoring `总控` role restores authorization immediately.
+      localAgentsRepo.updateAgent('friday-high', { role: '总控' });
+      assert.equal(
+        assertCoordinatorCaller(localAgentsService, 'sess-friday-high-abc').id,
+        'friday-high',
+      );
+      const restoredCoordinatorCallResp = await mcpCall({
         jsonrpc: '2.0',
-        id: 6,
+        id: 7,
         method: 'tools/call',
         params: {
           name: 'update_agent_role',
           arguments: {
             callerSessionId: 'sess-friday-high-abc',
             roleName: '硬件驱动专家',
-            content: '## 硬件驱动职责（V3）\n总控改名角色后仍可更新模板。\n',
+            content: '## 硬件驱动职责（V3）\n仅活跃本地总控可更新模板。\n',
           },
         },
       });
-      assert.notEqual(renamedRoleCallResp.result.isError, true);
-      assert.equal(JSON.parse(renamedRoleCallResp.result.content[0].text).ok, true);
+      assert.notEqual(restoredCoordinatorCallResp.result.isError, true);
+      assert.equal(JSON.parse(restoredCoordinatorCallResp.result.content[0].text).ok, true);
     } finally {
       await localServer.close();
       await remoteServer.close();

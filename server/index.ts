@@ -15,7 +15,7 @@ import {
     closeSessionsWatcher,
     initializeSessionsWatcher,
 } from '@/modules/providers/index.js';
-import { createWebSocketServer } from '@/modules/websocket/index.js';
+import { createWebSocketServer, shutdownManagedPtys } from '@/modules/websocket/index.js';
 
 import { getConnectableHost } from '../shared/networkHosts.js';
 
@@ -26,6 +26,7 @@ import {
     authenticateTokenOrLocalDispatch,
     authenticateWebSocket,
     authRoutes,
+    createStrictCorsOptionsDelegate,
     getOrCreateLocalDispatchToken,
     getOrCreateNodeToken,
     validateApiKey,
@@ -41,7 +42,7 @@ import { createTasksModule } from './modules/tasks/index.js';
 import { createGroupChatModule } from './modules/group-chat/index.js';
 import { createImBridgeModule } from './modules/im-bridge/index.js';
 import { createQuotaModule } from './modules/quota/index.js';
-import { initializeDatabase, sessionsDb } from './modules/database/index.js';
+import { closeConnection, initializeDatabase, sessionsDb } from './modules/database/index.js';
 
 const __dirname = getModuleDirectory(import.meta.url);
 // The server source runs from /server, while the compiled output runs from /dist-server/server.
@@ -154,7 +155,7 @@ const server = http.createServer(app);
 const gitRoutes = createGitModule();
 
 // Single WebSocket server that handles broadcast updates, shell, file-tree, and group-chat paths.
-createWebSocketServer(server, {
+const wss = createWebSocketServer(server, {
     verifyClient: {
         isPlatform: IS_PLATFORM,
         authenticateWebSocket,
@@ -169,7 +170,7 @@ createWebSocketServer(server, {
     groupChatSync: groupChatModule.handleSyncConnection,
 });
 
-app.use(cors({ exposedHeaders: ['X-Refreshed-Token', 'X-Auth-Error'] }));
+app.use(cors(createStrictCorsOptionsDelegate()));
 
 function createBodyParsers(limit: string) {
     return [
@@ -348,8 +349,8 @@ app.use((err: unknown, req: Request, res: Response, next: NextFunction) => {
   });
 });
 
-const SERVER_PORT = Number.parseInt(process.env.SERVER_PORT || '3001', 10);
-const HOST = process.env.HOST || '0.0.0.0';
+const SERVER_PORT = INITIAL_SERVER_PORT;
+const HOST = process.env.HOST || '127.0.0.1';
 const DISPLAY_HOST = getConnectableHost(HOST);
 const VITE_PORT = process.env.VITE_PORT || 5173;
 const LOCAL_SERVER_MARKER_PATH = path.join(resolveFridayDataDir(), 'local-server.json');
@@ -483,25 +484,71 @@ async function startServer() {
             });
         });
 
-        await closeSessionsWatcher();
-        // Clean up runtime resources on shutdown
+        // Clean up runtime resources on shutdown (idempotent & re-entry safe)
+        let shutdownPromise: Promise<void> | null = null;
         const shutdownRuntimeServices = async () => {
-            try {
-                await imBridgeModule.stop();
-            } catch (err) {
-                console.error('[ImBridge] Error stopping IM bridge during shutdown:', getErrorMessage(err));
+            if (shutdownPromise) {
+                return shutdownPromise;
             }
-            try {
-                groupChatModule.stop();
-            } catch (err) {
-                console.error('[GroupChat] Error stopping coordinator during shutdown:', getErrorMessage(err));
-            }
-            try {
-                await removeLocalServerMarker();
-            } catch (err) {
-                console.error('[Local Server] Error removing server marker during shutdown:', getErrorMessage(err));
-            }
-            process.exit(0);
+            shutdownPromise = (async () => {
+                try {
+                    await imBridgeModule.stop();
+                } catch (err) {
+                    console.error('[ImBridge] Error stopping IM bridge during shutdown:', getErrorMessage(err));
+                }
+                try {
+                    groupChatModule.stop();
+                } catch (err) {
+                    console.error('[GroupChat] Error stopping coordinator during shutdown:', getErrorMessage(err));
+                }
+                try {
+                    await closeSessionsWatcher();
+                } catch (err) {
+                    console.error('[SessionsWatcher] Error closing sessions watcher during shutdown:', getErrorMessage(err));
+                }
+                try {
+                    shutdownManagedPtys();
+                } catch (err) {
+                    console.error('[ShellPTY] Error shutting down managed PTYs during shutdown:', getErrorMessage(err));
+                }
+                try {
+                    await new Promise<void>((resolve) => {
+                        const timer = setTimeout(resolve, 2_000);
+                        timer.unref?.();
+                        wss.close(() => {
+                            clearTimeout(timer);
+                            resolve();
+                        });
+                    });
+                } catch (err) {
+                    console.error('[WebSocket] Error closing WebSocket server during shutdown:', getErrorMessage(err));
+                }
+                try {
+                    await new Promise<void>((resolve) => {
+                        const timer = setTimeout(resolve, 3_000);
+                        timer.unref?.();
+                        server.closeAllConnections?.();
+                        server.close(() => {
+                            clearTimeout(timer);
+                            resolve();
+                        });
+                    });
+                } catch (err) {
+                    console.error('[HTTP] Error closing HTTP server during shutdown:', getErrorMessage(err));
+                }
+                try {
+                    closeConnection();
+                } catch (err) {
+                    console.error('[Database] Error closing SQLite connection during shutdown:', getErrorMessage(err));
+                }
+                try {
+                    await removeLocalServerMarker();
+                } catch (err) {
+                    console.error('[Local Server] Error removing server marker during shutdown:', getErrorMessage(err));
+                }
+                process.exit(0);
+            })();
+            return shutdownPromise;
         };
         process.on('SIGTERM', () => void shutdownRuntimeServices());
         process.on('SIGINT', () => void shutdownRuntimeServices());

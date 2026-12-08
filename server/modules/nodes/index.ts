@@ -8,6 +8,7 @@ import { createNodesRouter } from '@/modules/nodes/nodes.routes.js';
 import { createNodesService } from '@/modules/nodes/nodes.service.js';
 
 export {
+  buildProxyTargetUrl,
   createNodeHttpProxyRouter,
   handleNodeShellProxyConnection,
 } from '@/modules/nodes/nodes.proxy.js';

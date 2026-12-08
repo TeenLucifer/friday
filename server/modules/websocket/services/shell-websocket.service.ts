@@ -2620,6 +2620,35 @@ export function stopHotPtyPoolSweeper(): void {
   }
 }
 
+/**
+ * Gracefully terminates all active managed PTY sessions and stops the hot-PTY pool sweeper
+ * during server shutdown so child CLI processes are not orphaned.
+ */
+export function shutdownManagedPtys(): number {
+  stopHotPtyPoolSweeper();
+  let closedCount = 0;
+  for (const [key, session] of [...ptySessionsMap.entries()]) {
+    cleanupSessionResources(session);
+    ptySessionsMap.delete(key);
+    const attachedWs = session.ws;
+    session.ws = null;
+    if (attachedWs && attachedWs.readyState === WebSocket.OPEN) {
+      try {
+        attachedWs.close(1001, 'Server shutting down');
+      } catch {
+        // Ignore close errors during process shutdown.
+      }
+    }
+    try {
+      killPtyProcessTree(session.pty);
+    } catch {
+      // Best-effort process tree cleanup during shutdown.
+    }
+    closedCount += 1;
+  }
+  return closedCount;
+}
+
 function ensureHotPtySweeperStarted(): void {
   if (!hotPtySweeperTimer && ptySessionsMap.size > 0) {
     startHotPtyPoolSweeper();
@@ -3241,13 +3270,15 @@ export function handleShellConnection(
                   announcedAuthUrls.clear();
                 }
                 announcedAuthUrls.add(normalizedUrl);
-                session.ws?.send(
-                  JSON.stringify({
-                    type: 'auth_url',
-                    url: normalizedUrl,
-                    autoOpen,
-                  })
-                );
+                if (session.ws && session.ws.readyState === WebSocket.OPEN) {
+                  session.ws.send(
+                    JSON.stringify({
+                      type: 'auth_url',
+                      url: normalizedUrl,
+                      autoOpen,
+                    })
+                  );
+                }
               }
             };
 

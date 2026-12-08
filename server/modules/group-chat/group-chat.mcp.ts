@@ -1,13 +1,10 @@
 import express from 'express';
-import type { NextFunction, Request, Response } from 'express';
+import type { Request, Response } from 'express';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { z } from 'zod';
 
-import {
-  authenticateTokenOrLocalDispatch,
-  isLoopbackAddress,
-} from '@/modules/auth/index.js';
+import { authenticateMcpRequest } from '@/modules/auth/index.js';
 import {
   MAIN_GROUP_CHANNEL_ID,
   type GroupChatService,
@@ -27,15 +24,6 @@ const MCP_SERVER_INSTRUCTIONS = [
   '- Coordinator (_friday / 星期五) MUST always pass taskId: "_friday" when calling send_group_message so replies are marked as owner and never self-wake.',
   '- Use read_group_messages with `channelId` ("project:<uuid>", "group", or "dm:...") to read recent, incremental (`sinceId`), or backward-paginated older history (`beforeId`, returning messages with `id < beforeId` in chronological order plus `hasMoreBefore`).',
 ].join('\n');
-
-function authenticateMcpRequest(req: Request, res: Response, next: NextFunction): void {
-  const remoteAddress = req.socket?.remoteAddress ?? req.ip;
-  if (isLoopbackAddress(remoteAddress) && !req.headers['x-dispatch-token'] && !req.headers['authorization'] && !req.headers['x-node-token']) {
-    next();
-    return;
-  }
-  void authenticateTokenOrLocalDispatch(req, res, next);
-}
 
 const ARTIFACT_INPUT_SCHEMA = z.union([
   z.string().min(1),

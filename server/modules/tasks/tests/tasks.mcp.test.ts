@@ -8,6 +8,7 @@ import { describe, it } from 'node:test';
 import Database from 'better-sqlite3';
 import express from 'express';
 
+import { getOrCreateLocalDispatchToken } from '@/modules/auth/index.js';
 import {
   createWorkbenchAgentsRepository,
   createWorkbenchTasksRepository,
@@ -62,12 +63,14 @@ describe('friday-tasks Streamable HTTP MCP (/mcp/tasks)', () => {
     app.use('/mcp/tasks', createTasksMcpRouter(service));
     const { baseUrl, close } = await startMcpServer(app);
 
+    const dispatchToken = getOrCreateLocalDispatchToken();
     const mcpCall = async (body: Record<string, unknown>) => {
       const res = await fetch(`${baseUrl}/mcp/tasks`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           Accept: 'application/json, text/event-stream',
+          'X-Dispatch-Token': dispatchToken,
         },
         body: JSON.stringify(body),
       });

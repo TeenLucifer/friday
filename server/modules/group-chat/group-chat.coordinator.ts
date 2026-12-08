@@ -38,10 +38,12 @@ import {
   listAllManagedPtySnapshots,
   listManagedPtySnapshotsForTask,
   nudgeManagedPtyEnter,
+  registerHotPtyProtectionCheck,
   subscribeManagedPtyLifecycle,
   type DispatchManagedPtyInput,
   type DispatchManagedPtyResult,
   type DispatchProvider,
+  type HotPtyProtectionCheck,
   type ManagedPtyLifecycleEvent,
   type ManagedPtyStatusSnapshot,
   type NudgeManagedPtyEnterResult,
@@ -134,6 +136,7 @@ export type GroupChatCoordinatorDependencies = {
   listTaskPtySnapshots?: typeof listManagedPtySnapshotsForTask;
   listAllPtySnapshots?: typeof listAllManagedPtySnapshots;
   subscribePtyLifecycle?: typeof subscribeManagedPtyLifecycle;
+  registerHotPtyProtection?: typeof registerHotPtyProtectionCheck;
   pollIntervalMs?: number;
   wakeupDebounceMs?: number;
   /** Delay after injection completes before Stage 1 Enter nudge (0 disables delivery confirmation). */
@@ -1504,6 +1507,7 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
     listTaskPtySnapshots = listManagedPtySnapshotsForTask,
     listAllPtySnapshots = listAllManagedPtySnapshots,
     subscribePtyLifecycle = subscribeManagedPtyLifecycle,
+    registerHotPtyProtection = registerHotPtyProtectionCheck,
     pollIntervalMs = DEFAULT_POLL_INTERVAL_MS,
     wakeupDebounceMs = DEFAULT_WAKEUP_DEBOUNCE_MS,
     deliveryConfirmDelayMs = DEFAULT_DELIVERY_CONFIRM_DELAY_MS,
@@ -1570,6 +1574,7 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
   let pollTimer: ReturnType<typeof setInterval> | null = null;
   let unsubscribeLifecycle: (() => void) | null = null;
   let unsubscribeMessageCreated: (() => void) | null = null;
+  let unregisterHotPtyProtection: (() => void) | null = null;
 
   const clearDeliveryConfirmationTimer = (conf: PendingDeliveryConfirmation): void => {
     if (conf.timer) {
@@ -2967,6 +2972,35 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
     }
   };
 
+  const isTaskWakeupPending = (taskId: string, sessionId?: string): boolean => {
+    if (sessionId) {
+      return (pendingWakeups.get(buildWakeTargetKey(taskId, sessionId))?.size ?? 0) > 0;
+    }
+    if ((pendingWakeups.get(taskId)?.size ?? 0) > 0) return true;
+    const prefix = `${taskId}${WAKE_TARGET_SEP}`;
+    for (const [key, channels] of pendingWakeups.entries()) {
+      if (key.startsWith(prefix) && channels.size > 0) return true;
+    }
+    return false;
+  };
+
+  const isPtyProtectedByPendingWakeup: HotPtyProtectionCheck = (session) => {
+    const taskId = session.taskId?.trim();
+    const sessionId = session.sessionId?.trim();
+    if (taskId) {
+      if (sessionId && isTaskWakeupPending(taskId, sessionId)) return true;
+      if ((pendingWakeups.get(taskId)?.size ?? 0) > 0) return true;
+      if (!sessionId && isTaskWakeupPending(taskId)) return true;
+    }
+    if (sessionId) {
+      const suffix = `${WAKE_TARGET_SEP}${sessionId}`;
+      for (const [key, channels] of pendingWakeups.entries()) {
+        if (channels.size > 0 && key.endsWith(suffix)) return true;
+      }
+    }
+    return false;
+  };
+
   const start = (): void => {
     isStopped = false;
     if (!unsubscribeMessageCreated) {
@@ -3124,6 +3158,9 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
         void handleLifecycleEvent(event);
       });
     }
+    if (!unregisterHotPtyProtection) {
+      unregisterHotPtyProtection = registerHotPtyProtection(isPtyProtectedByPendingWakeup);
+    }
     if (!pollTimer && pollIntervalMs > 0) {
       pollTimer = setInterval(() => {
         void pollManagedPtysOnce();
@@ -3146,22 +3183,12 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
       clearInterval(pollTimer);
       pollTimer = null;
     }
+    unregisterHotPtyProtection?.();
+    unregisterHotPtyProtection = null;
     unsubscribeLifecycle?.();
     unsubscribeLifecycle = null;
     unsubscribeMessageCreated?.();
     unsubscribeMessageCreated = null;
-  };
-
-  const isTaskWakeupPending = (taskId: string, sessionId?: string): boolean => {
-    if (sessionId) {
-      return (pendingWakeups.get(buildWakeTargetKey(taskId, sessionId))?.size ?? 0) > 0;
-    }
-    if ((pendingWakeups.get(taskId)?.size ?? 0) > 0) return true;
-    const prefix = `${taskId}${WAKE_TARGET_SEP}`;
-    for (const [key, channels] of pendingWakeups.entries()) {
-      if (key.startsWith(prefix) && channels.size > 0) return true;
-    }
-    return false;
   };
 
   return {

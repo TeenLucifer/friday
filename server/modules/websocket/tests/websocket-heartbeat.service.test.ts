@@ -1,10 +1,15 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
+import http from 'node:http';
 import test from 'node:test';
 
 import { WebSocket } from 'ws';
 
-import { attachWebSocketHeartbeat } from '@/modules/websocket/services/websocket-server.service.js';
+import { shutdownManagedPtys } from '@/modules/websocket/index.js';
+import {
+  attachWebSocketHeartbeat,
+  createWebSocketServer,
+} from '@/modules/websocket/services/websocket-server.service.js';
 
 function createFakeSocket() {
   const socket = new EventEmitter() as EventEmitter & {
@@ -75,4 +80,46 @@ test('heartbeat keeps responsive sockets open and stops after close', () => {
 
   socket.emit('close');
   assert.equal(scheduler.cleared(), true);
+});
+
+test('createWebSocketServer closes /ws/nodes/:nodeId/shell cleanly with 1008 on malformed percent-encoding instead of throwing', async () => {
+  const server = http.createServer();
+  let proxyInvoked = false;
+  const wss = createWebSocketServer(server, {
+    verifyClient: {
+      isPlatform: true,
+      authenticateWebSocket: () => ({ id: 1, username: 'local-user' }),
+    },
+    shell: {} as never,
+    nodeShellProxy: () => {
+      proxyInvoked = true;
+    },
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const addr = server.address();
+  assert.ok(addr && typeof addr === 'object');
+
+  try {
+    const closeInfo = await new Promise<{ code: number; reason: string }>((resolve, reject) => {
+      const ws = new WebSocket(`ws://127.0.0.1:${addr.port}/ws/nodes/%E0%A4%A/shell`);
+      const timer = setTimeout(() => reject(new Error('Timed out waiting for close')), 5000);
+      ws.once('close', (code, reason) => {
+        clearTimeout(timer);
+        resolve({ code, reason: reason.toString('utf8') });
+      });
+      ws.once('error', (err) => {
+        clearTimeout(timer);
+        reject(err);
+      });
+    });
+
+    assert.equal(proxyInvoked, false);
+    assert.equal(closeInfo.code, 1008);
+    assert.equal(closeInfo.reason, 'Invalid nodeId');
+    assert.equal(shutdownManagedPtys() >= 0, true);
+  } finally {
+    await new Promise<void>((resolve) => wss.close(() => resolve()));
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
 });

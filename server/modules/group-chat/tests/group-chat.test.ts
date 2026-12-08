@@ -404,12 +404,14 @@ describe('group-chat MCP Streamable HTTP /mcp/group & REST multi-channel routes'
 
     const { baseUrl, close } = await startEphemeralServer(app);
     try {
+      const dispatchToken = getOrCreateLocalDispatchToken();
       const mcpCall = async (body: Record<string, unknown>) => {
         const res = await fetch(`${baseUrl}/mcp/group`, {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
             Accept: 'application/json, text/event-stream',
+            'X-Dispatch-Token': dispatchToken,
           },
           body: JSON.stringify(body),
         });
@@ -2547,6 +2549,7 @@ describe('GET /api/group/artifact-image (safe local image serving + remote node 
         headers: {
           'Content-Type': 'application/json',
           Accept: 'application/json, text/event-stream',
+          'X-Dispatch-Token': getOrCreateLocalDispatchToken(),
         },
         body: JSON.stringify({
           jsonrpc: '2.0',
@@ -5758,12 +5761,14 @@ describe('project group targeted wakeup & read_group_messages beforeId backward 
     assert.ok(address && typeof address === 'object');
     const baseUrl = `http://127.0.0.1:${address.port}`;
 
+    const dispatchToken = getOrCreateLocalDispatchToken();
     const mcpCall = async (payload: Record<string, unknown>) => {
       const response = await fetch(`${baseUrl}/mcp/group`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           Accept: 'application/json, text/event-stream',
+          'X-Dispatch-Token': dispatchToken,
         },
         body: JSON.stringify(payload),
       });
@@ -5867,6 +5872,123 @@ describe('project group targeted wakeup & read_group_messages beforeId backward 
       assert.equal(restData.hasMoreBefore, true);
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
+      db.close();
+    }
+  });
+
+  it('wires registerHotPtyProtectionCheck on coordinator.start() to protect PTYs with pending wakeups and unregisters on stop()', async () => {
+    const { db, repository } = createMemoryRepository();
+    const service = createGroupChatService({
+      repository,
+      getNodeName: () => 'MacBook',
+      listTaskPtySnapshots: () => [],
+      listAllPtySnapshots: () => [],
+    });
+
+    type ProtectionPredicate = (entry: {
+      ptyKey: string;
+      taskId: string | null;
+      provider: string;
+      sessionId: string | null;
+    }) => boolean;
+    const protectionState: { predicate: ProtectionPredicate | null; unregistered: boolean } = {
+      predicate: null,
+      unregistered: false,
+    };
+    let busy = true;
+    const hotTask = makeTask('task-hot-protect', '热 PTY 保护测试', [
+      { provider: 'codex', id: 'sess-hot-1', label: 'hot-1' },
+    ]);
+
+    const coordinator = createGroupChatCoordinator({
+      workbenchRoot: os.tmpdir(),
+      groupChatService: service,
+      tasksService: {
+        readTask: async (taskId) => (taskId === 'task-hot-protect' ? hotTask : null),
+        bindSession: async () => hotTask,
+      },
+      dispatchPty: () => ({ status: 'reused', ptyKey: 'pty-hot-1' }) as never,
+      getPtySnapshot: () => makeSnapshot({
+        ptyKey: 'pty-hot-1',
+        taskId: 'task-hot-protect',
+        provider: 'codex',
+        sessionId: 'sess-hot-1',
+        busy,
+        state: busy ? 'running' : 'idle',
+      }),
+      listTaskPtySnapshots: (taskId) => (
+        taskId === 'task-hot-protect'
+          ? [makeSnapshot({
+              ptyKey: 'pty-hot-1',
+              taskId: 'task-hot-protect',
+              provider: 'codex',
+              sessionId: 'sess-hot-1',
+              busy,
+              state: busy ? 'running' : 'idle',
+            })]
+          : []
+      ),
+      listAllPtySnapshots: () => [],
+      subscribePtyLifecycle: () => () => undefined,
+      registerHotPtyProtection: (predicate) => {
+        protectionState.predicate = predicate;
+        return () => {
+          protectionState.unregistered = true;
+          protectionState.predicate = null;
+        };
+      },
+      pollIntervalMs: 0,
+      wakeupDebounceMs: 0,
+      deliveryConfirmDelayMs: 0,
+    });
+
+    try {
+      coordinator.start();
+      assert.ok(protectionState.predicate, 'coordinator.start() must register hot-PTY protection predicate');
+      const predicate = protectionState.predicate;
+
+      const targetPty = {
+        ptyKey: 'pty-hot-1',
+        taskId: 'task-hot-protect',
+        provider: 'codex',
+        sessionId: 'sess-hot-1',
+      };
+      const unrelatedPty = {
+        ptyKey: 'pty-other',
+        taskId: 'task-other',
+        provider: 'codex',
+        sessionId: 'sess-other',
+      };
+
+      assert.equal(predicate(targetPty), false);
+
+      // Seed a DM channel and send a user message while target PTY is busy -> queues pending wakeup.
+      const dm = await service.ensureDmChannel({
+        toTaskId: 'task-hot-protect',
+        toSessionId: 'sess-hot-1',
+      });
+      await service.sendMessage({
+        channelId: dm.channel.id,
+        senderType: 'user',
+        senderName: '黄皮耗子',
+        content: '先排队，忙完立刻处理',
+      });
+      await new Promise((resolve) => setTimeout(resolve, 25));
+
+      assert.equal(coordinator.isTaskWakeupPending('task-hot-protect', 'sess-hot-1'), true);
+      assert.equal(predicate(targetPty), true, 'PTY with pending queued wakeup must be protected from hot-pool eviction');
+      assert.equal(predicate(unrelatedPty), false);
+
+      // Once busy clears and wakeup flushes, PTY is no longer protected.
+      busy = false;
+      await coordinator.flushTaskWakeup('task-hot-protect', dm.channel.id, 'sess-hot-1');
+      assert.equal(coordinator.isTaskWakeupPending('task-hot-protect', 'sess-hot-1'), false);
+      assert.equal(predicate(targetPty), false);
+
+      coordinator.stop();
+      assert.equal(protectionState.unregistered, true, 'coordinator.stop() must unregister hot-PTY protection predicate');
+    } finally {
+      coordinator.stop();
       db.close();
     }
   });

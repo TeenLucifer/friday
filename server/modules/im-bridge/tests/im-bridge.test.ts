@@ -35,6 +35,7 @@ import {
   createImBridgeRouter,
   createImBridgeService,
   FeishuLarkCliTransport,
+  formatCompactNodeLabel,
   normalizeLarkCliInboundEvent,
   normalizeSdkInboundEvent,
   sanitizeInboundFeishuText,
@@ -1376,6 +1377,140 @@ describe('FRIDAY <-> Feishu IM bridge (backend full pipeline)', () => {
       assert.equal(syncedDm.binding.externalChatName, 'Win 算法');
     } finally {
       await h.close();
+    }
+  });
+
+  it('rolls back failed start(), serializes concurrent start(), writes im_message_map only after sendMessage succeeds, and formats local node labels by actual platform', async () => {
+    // 1. formatCompactNodeLabel uses actual platform rather than hardcoding local to Mac
+    assert.equal(formatCompactNodeLabel('local', 'DESKTOP-WIN', 'win32'), 'Win');
+    assert.equal(formatCompactNodeLabel('local', 'ubuntu-box', 'linux'), 'Linux');
+    assert.equal(formatCompactNodeLabel('local', 'MacBook', 'darwin'), 'Mac');
+    assert.equal(formatCompactNodeLabel('node-win-1', 'DESKTOP-WIN', 'win32'), 'Win');
+
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'friday-im-bridge-lifecycle-'));
+    const assetsDir = path.join(root, 'assets');
+    fs.mkdirSync(assetsDir, { recursive: true });
+    const db = new Database(':memory:');
+    db.exec('PRAGMA foreign_keys = ON;');
+    db.exec(WORKBENCH_TASKS_TABLES_SCHEMA_SQL);
+    db.exec(WORKBENCH_AGENTS_TABLES_SCHEMA_SQL);
+    db.exec(GROUP_CHANNELS_TABLE_SCHEMA_SQL);
+    db.exec(GROUP_MESSAGES_TABLE_SCHEMA_SQL);
+    db.exec(GROUP_CURSORS_TABLE_SCHEMA_SQL);
+    db.exec(IM_BRIDGE_TABLES_SCHEMA_SQL);
+
+    const tasksRepo = createWorkbenchTasksRepository(() => db);
+    const agentsRepo = createWorkbenchAgentsRepository(() => db);
+    const groupRepo = createGroupChatRepository(() => db);
+    const imRepo = createImBridgeRepository(() => db);
+
+    const tasksService = createTasksService({
+      workbenchRoot: root,
+      repository: tasksRepo,
+      agentsRepository: agentsRepo,
+      nodeName: 'Test-Node',
+      broadcast: () => undefined,
+      ensureWorkbenchProject: () => 'proj-wb',
+      resolveRepoProjectId: () => null,
+      listAllPtySnapshots: () => [],
+    });
+    const groupService = createGroupChatService({
+      repository: groupRepo,
+      tasksService,
+      workbenchRoot: root,
+      assetsDir,
+    });
+
+    let startAttempt = 0;
+    const createdTransports: MockFeishuTransport[] = [];
+    const service = createImBridgeService({
+      groupChatService: groupService,
+      repository: imRepo,
+      assetsDir,
+      appRoot: root,
+      transportFactory: (opts) => {
+        const attempt = ++startAttempt;
+        const transport = new MockFeishuTransport(opts.mode);
+        const origStart = transport.start.bind(transport);
+        transport.start = async (onEvent, onStatus) => {
+          if (attempt === 1) {
+            throw new Error('simulated transport boot failure');
+          }
+          await new Promise((resolve) => setTimeout(resolve, 15));
+          await origStart(onEvent, onStatus);
+        };
+        createdTransports.push(transport);
+        return transport;
+      },
+      probeLarkCli: async () => ({
+        installed: true,
+        botReady: true,
+        appId: 'cli_mock_app',
+        ownerOpenId: 'ou_owner_boss',
+        ownerName: '王锦涛',
+      }),
+    });
+
+    try {
+      imRepo.updateSettings({
+        enabled: true,
+        mode: 'lark-cli',
+        ownerOpenId: 'ou_owner_boss',
+        ownerName: '王锦涛',
+      });
+
+      // 2. First start fails -> rolls back cleanly (transport stopped, started=false)
+      await service.start();
+      assert.equal(createdTransports.length, 1);
+      assert.equal(createdTransports[0].stoppedCount, 1);
+      const statusAfterFail = await service.getStatus();
+      assert.equal(statusAfterFail.runtime.connected, false);
+      assert.match(statusAfterFail.runtime.lastError ?? '', /simulated transport boot failure/);
+
+      // 3. Concurrent retry start() serializes -> only ONE new transport created and connected
+      await Promise.all([service.start(), service.start()]);
+      assert.equal(createdTransports.length, 2);
+      assert.equal(createdTransports[1].started, true);
+      const statusAfterRetry = await service.getStatus();
+      assert.equal(statusAfterRetry.runtime.connected, true);
+
+      // 4. Failed groupChatService.sendMessage does NOT record im_message_map, so redelivery succeeds
+      const transport = createdTransports[1];
+      const origSendMessage = groupService.sendMessage.bind(groupService);
+      let failOnce = true;
+      (groupService as { sendMessage: typeof origSendMessage }).sendMessage = async (input) => {
+        if (failOnce) {
+          failOnce = false;
+          throw new Error('transient db write failure');
+        }
+        return origSendMessage(input);
+      };
+
+      const inboundEvent: FeishuInboundEvent = {
+        messageId: 'om_retryable_1',
+        chatId: 'oc_p2p_retry',
+        chatType: 'p2p',
+        senderOpenId: 'ou_owner_boss',
+        senderType: 'user',
+        messageType: 'text',
+        text: '测试失败后可重试投递',
+        rawContent: '{"text":"测试失败后可重试投递"}',
+        imageKeys: [],
+        mentions: [],
+      };
+
+      await assert.rejects(() => transport.emitInbound(inboundEvent), /transient db write failure/);
+      assert.equal(imRepo.hasExternalMessage('om_retryable_1'), false);
+      assert.equal(groupRepo.listMessages({ channelId: MAIN_GROUP_CHANNEL_ID }).messages.length, 0);
+
+      // Redeliver exact same messageId -> now succeeds and records mapping
+      await transport.emitInbound(inboundEvent);
+      assert.equal(imRepo.hasExternalMessage('om_retryable_1'), true);
+      assert.equal(groupRepo.listMessages({ channelId: MAIN_GROUP_CHANNEL_ID }).messages.length, 1);
+    } finally {
+      await service.stop();
+      db.close();
+      fs.rmSync(root, { recursive: true, force: true });
     }
   });
 });

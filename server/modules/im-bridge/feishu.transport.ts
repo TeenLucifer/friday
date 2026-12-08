@@ -418,9 +418,20 @@ export class FeishuLarkCliTransport implements FeishuTransport {
       this.child = child;
       // Keep child.stdin intentionally open (no EOF) so `lark-cli event consume` stays alive.
 
+      const MAX_STDOUT_CARRY_CHARS = 2 * 1024 * 1024;
       let stdoutCarry = '';
+      let droppingOversizedLine = false;
       child.stdout?.on('data', (chunk: Buffer) => {
-        stdoutCarry += chunk.toString('utf8');
+        const text = chunk.toString('utf8');
+        if (droppingOversizedLine) {
+          const newlineIdx = text.indexOf('\n');
+          if (newlineIdx < 0) return;
+          droppingOversizedLine = false;
+          stdoutCarry = text.slice(newlineIdx + 1);
+        } else {
+          stdoutCarry += text;
+        }
+
         let newlineIdx = stdoutCarry.indexOf('\n');
         while (newlineIdx >= 0) {
           const line = stdoutCarry.slice(0, newlineIdx).trim();
@@ -434,6 +445,14 @@ export class FeishuLarkCliTransport implements FeishuTransport {
             }
           }
           newlineIdx = stdoutCarry.indexOf('\n');
+        }
+
+        if (stdoutCarry.length > MAX_STDOUT_CARRY_CHARS) {
+          console.warn(
+            `[ImBridge] lark-cli stdout line exceeded ${MAX_STDOUT_CARRY_CHARS} chars without newline; dropping oversized buffer.`,
+          );
+          stdoutCarry = '';
+          droppingOversizedLine = true;
         }
       });
 
@@ -457,11 +476,15 @@ export class FeishuLarkCliTransport implements FeishuTransport {
       }, 4_000);
       readyFallbackTimer.unref?.();
 
+      let handledTermination = false;
+
       child.on('error', (error: Error) => {
         clearTimeout(readyFallbackTimer);
         if (this.child === child) this.child = null;
         this.onStatusHandler?.({ status: 'error', error: error.message });
         finishInitial();
+        if (handledTermination) return;
+        handledTermination = true;
         this.scheduleReconnect(error.message);
       });
 
@@ -469,7 +492,8 @@ export class FeishuLarkCliTransport implements FeishuTransport {
         clearTimeout(readyFallbackTimer);
         if (this.child === child) this.child = null;
         finishInitial();
-        if (this.stopped) return;
+        if (this.stopped || handledTermination) return;
+        handledTermination = true;
         const reason = stderrTail.trim() || `lark-cli event stream exited (code=${code ?? 'null'}, signal=${signal ?? 'null'})`;
         this.scheduleReconnect(reason);
       });

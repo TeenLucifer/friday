@@ -6,12 +6,9 @@ import os from 'node:os';
 import path from 'node:path';
 
 import express from 'express';
-import type { NextFunction, Request, RequestHandler, Response } from 'express';
+import type { Request, RequestHandler, Response } from 'express';
 
-import {
-  authenticateTokenOrLocalDispatch,
-  isLoopbackAddress,
-} from '@/modules/auth/index.js';
+import { authenticateGroupChatRequest } from '@/modules/auth/index.js';
 import {
   MAIN_GROUP_CHANNEL_ID,
   USER_READER_ID,
@@ -112,22 +109,6 @@ function wrapRoute(handler: (request: Request, response: Response) => Promise<vo
       next(error);
     }
   };
-}
-
-function authenticateStreamOrRest(req: Request, res: Response, next: NextFunction): void {
-  const remoteAddress = req.socket?.remoteAddress ?? req.ip;
-  if (
-    req.path === '/notifications/stream'
-    && isLoopbackAddress(remoteAddress)
-    && !req.headers['authorization']
-    && !req.query.token
-    && !req.headers['x-dispatch-token']
-    && !req.headers['x-node-token']
-  ) {
-    next();
-    return;
-  }
-  void authenticateTokenOrLocalDispatch(req, res, next);
 }
 
 function normalizeComparePath(rawPath: string): string {
@@ -292,7 +273,7 @@ export function createGroupChatRouter(
   const workbenchRoot = path.resolve(options.workbenchRoot ?? (process.env.WORKSPACES_ROOT || process.cwd()));
   const homeDir = path.resolve(options.homeDir ?? os.homedir());
 
-  router.use(authenticateStreamOrRest);
+  router.use(authenticateGroupChatRequest);
   router.use(express.json({ limit: '2mb' }));
 
   router.get('/artifact-image', wrapRoute(async (request, response) => {

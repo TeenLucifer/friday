@@ -125,6 +125,30 @@ function isLoopbackAddress(address) {
     || normalized === '::ffff:127.0.0.1';
 }
 
+const SSE_QUERY_TOKEN_PATHS = new Set([
+  '/api/group/notifications/stream',
+  '/notifications/stream',
+  '/api/providers/search/sessions',
+  '/search/sessions',
+]);
+
+function isSseQueryTokenRoute(req) {
+  if (typeof req?.method !== 'string' || req.method.toUpperCase() !== 'GET') {
+    return false;
+  }
+  const cleanPath = typeof req.path === 'string' ? req.path.replace(/\/+$/, '') : '';
+  const cleanBase = typeof req.baseUrl === 'string' ? req.baseUrl.replace(/\/+$/, '') : '';
+  const fullPath = `${cleanBase}${cleanPath}`;
+  return SSE_QUERY_TOKEN_PATHS.has(fullPath) || SSE_QUERY_TOKEN_PATHS.has(cleanPath);
+}
+
+function hasForwardedForHeader(req) {
+  const header = req?.headers?.['x-forwarded-for'];
+  if (typeof header === 'string') return header.trim().length > 0;
+  if (Array.isArray(header)) return header.some((entry) => typeof entry === 'string' && entry.trim().length > 0);
+  return false;
+}
+
 // Use env var if set, otherwise auto-generate a unique secret per installation
 const JWT_SECRET = process.env.JWT_SECRET || appConfigDb.getOrCreateJwtSecret();
 
@@ -177,9 +201,9 @@ const authenticateToken = async (req, res, next) => {
   const authHeader = req.headers['authorization'];
   let token = authHeader && authHeader.split(' ')[1]; // Bearer TOKEN
 
-  // Also check query param for SSE endpoints (EventSource can't set headers)
-  if (!token && req.query.token) {
-    token = req.query.token;
+  // Only allow ?token= query authentication on GET SSE/EventSource endpoints (EventSource cannot set custom headers).
+  if (!token && isSseQueryTokenRoute(req) && typeof req.query?.token === 'string' && req.query.token.trim()) {
+    token = req.query.token.trim();
   }
 
   if (!token) {
@@ -293,7 +317,13 @@ const authenticateTokenOrLocalDispatch = async (req, res, next) => {
   const headerToken = typeof req.headers['x-dispatch-token'] === 'string'
     ? req.headers['x-dispatch-token'].trim()
     : '';
-  if (headerToken && isLoopbackAddress(req.socket?.remoteAddress ?? req.ip)) {
+  if (headerToken) {
+    if (!isLoopbackAddress(req.socket?.remoteAddress ?? req.ip) || hasForwardedForHeader(req)) {
+      return res.status(401).json({
+        error: 'Local dispatch token is restricted to direct loopback requests',
+        code: 'DISPATCH_TOKEN_FORBIDDEN',
+      });
+    }
     const expectedToken = getOrCreateLocalDispatchToken();
     if (secretsMatch(headerToken, expectedToken)) {
       let localUser = null;

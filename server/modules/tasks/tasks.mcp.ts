@@ -1,13 +1,10 @@
 import express from 'express';
-import type { NextFunction, Request, Response } from 'express';
+import type { Request, Response } from 'express';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { z } from 'zod';
 
-import {
-  authenticateTokenOrLocalDispatch,
-  isLoopbackAddress,
-} from '@/modules/auth/index.js';
+import { authenticateMcpRequest } from '@/modules/auth/index.js';
 import {
   PINNED_FRIDAY_TASK_ID,
   type TasksService,
@@ -27,20 +24,6 @@ const TASKS_MCP_INSTRUCTIONS = [
   '- Use `list_agents`, `bind_project_member`, and `unbind_project_member` (or the dedicated `friday-agents` MCP for full Agent lifecycle & role discovery) to manage project members.',
   '- Task deletion is intentionally NOT exposed via MCP and is restricted to manual human action in the web UI.',
 ].join('\n');
-
-function authenticateTasksMcpRequest(req: Request, res: Response, next: NextFunction): void {
-  const remoteAddress = req.socket?.remoteAddress ?? req.ip;
-  if (
-    isLoopbackAddress(remoteAddress)
-    && !req.headers['x-dispatch-token']
-    && !req.headers['authorization']
-    && !req.headers['x-node-token']
-  ) {
-    next();
-    return;
-  }
-  void authenticateTokenOrLocalDispatch(req, res, next);
-}
 
 /**
  * Creates a stateless `McpServer` wired with the 8 workbench task & agent tools:
@@ -458,7 +441,7 @@ export function createTasksMcpServer(service: TasksService): McpServer {
 export function createTasksMcpRouter(service: TasksService): express.Router {
   const router = express.Router();
 
-  router.use(authenticateTasksMcpRequest);
+  router.use(authenticateMcpRequest);
   router.use(express.json({ limit: '2mb' }));
 
   router.post('/', async (req: Request, res: Response) => {

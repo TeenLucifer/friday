@@ -38,11 +38,41 @@ const STRIPPED_RESPONSE_HEADERS = new Set([
 const DEFAULT_HTTP_PROXY_TIMEOUT_MS = 30_000;
 const MAX_PENDING_WS_FRAMES = 64;
 
-function buildProxyTargetUrl(nodeBaseUrl: string, reqUrl: string): URL {
+export function buildProxyTargetUrl(nodeBaseUrl: string, reqUrl: string): URL {
+  if (typeof reqUrl !== 'string') {
+    throw new Error('Proxy path is invalid');
+  }
+  const rawReqUrl = reqUrl || '/';
+  if (rawReqUrl.startsWith('//') || rawReqUrl.includes('\\') || /%5c/i.test(rawReqUrl) || /[\r\n]/.test(rawReqUrl)) {
+    throw new Error('Proxy path contains forbidden protocol-relative or backslash sequence');
+  }
+
   const base = new URL(nodeBaseUrl);
   const cleanBasePath = base.pathname.replace(/\/+$/, '');
-  const suffix = reqUrl.startsWith('/') ? reqUrl : `/${reqUrl}`;
-  return new URL(`${cleanBasePath}${suffix}`, base.origin);
+  const suffix = rawReqUrl.startsWith('/') ? rawReqUrl : `/${rawReqUrl}`;
+  if (suffix.startsWith('//')) {
+    throw new Error('Proxy path must not be protocol-relative');
+  }
+
+  const targetUrl = new URL(`${cleanBasePath}${suffix}`, base.origin);
+  if (targetUrl.origin !== base.origin) {
+    throw new Error('Proxy target origin mismatch');
+  }
+
+  if (cleanBasePath && targetUrl.pathname !== cleanBasePath && !targetUrl.pathname.startsWith(`${cleanBasePath}/`)) {
+    throw new Error('Proxy target escapes remote node base path');
+  }
+
+  const relativePath = cleanBasePath ? targetUrl.pathname.slice(cleanBasePath.length) : targetUrl.pathname;
+  const isAllowedPath =
+    relativePath === '/health'
+    || relativePath === '/api'
+    || relativePath.startsWith('/api/');
+  if (!isAllowedPath) {
+    throw new Error('Proxy path is restricted to /api/ and /health');
+  }
+
+  return targetUrl;
 }
 
 function buildUpstreamShellWsUrl(nodeBaseUrl: string, incomingSearch: string): string {
@@ -116,27 +146,7 @@ export function createNodeHttpProxyRouter(
     const isHttps = targetUrl.protocol === 'https:';
     const transport = isHttps ? https : http;
     let settled = false;
-
-    const upstreamReq = transport.request(
-      targetUrl,
-      {
-        method: req.method,
-        headers: forwardHeaders,
-        timeout: timeoutMs,
-        ...(isHttps ? { rejectUnauthorized: !node.insecureTls } : {}),
-      },
-      (upstreamRes) => {
-        settled = true;
-        const responseHeaders: http.OutgoingHttpHeaders = {};
-        for (const [key, value] of Object.entries(upstreamRes.headers)) {
-          if (value === undefined) continue;
-          if (STRIPPED_RESPONSE_HEADERS.has(key.toLowerCase())) continue;
-          responseHeaders[key] = value;
-        }
-        res.writeHead(upstreamRes.statusCode ?? 502, responseHeaders);
-        upstreamRes.pipe(res);
-      },
-    );
+    let activeUpstreamRes: http.IncomingMessage | null = null;
 
     const failBadGateway = (code: string, message: string) => {
       if (settled || res.headersSent) return;
@@ -150,6 +160,44 @@ export function createNodeHttpProxyRouter(
       });
     };
 
+    const upstreamReq = transport.request(
+      targetUrl,
+      {
+        method: req.method,
+        headers: forwardHeaders,
+        timeout: timeoutMs,
+        ...(isHttps ? { rejectUnauthorized: !node.insecureTls } : {}),
+      },
+      (upstreamRes) => {
+        activeUpstreamRes = upstreamRes;
+        settled = true;
+        const responseHeaders: http.OutgoingHttpHeaders = {};
+        for (const [key, value] of Object.entries(upstreamRes.headers)) {
+          if (value === undefined) continue;
+          if (STRIPPED_RESPONSE_HEADERS.has(key.toLowerCase())) continue;
+          responseHeaders[key] = value;
+        }
+        upstreamRes.on('error', (error) => {
+          if (!res.headersSent) {
+            settled = false;
+            failBadGateway(
+              'NODE_STREAM_ERROR',
+              `远程节点「${node.name || node.id}」响应流中断: ${error.message || '流读取失败'}`,
+            );
+          } else if (!res.destroyed) {
+            res.destroy(error);
+          }
+        });
+        upstreamRes.on('aborted', () => {
+          if (!res.writableEnded && !res.destroyed) {
+            res.destroy();
+          }
+        });
+        res.writeHead(upstreamRes.statusCode ?? 502, responseHeaders);
+        upstreamRes.pipe(res);
+      },
+    );
+
     upstreamReq.on('timeout', () => {
       upstreamReq.destroy(new Error(`Upstream node request timed out (${timeoutMs}ms)`));
       failBadGateway('NODE_TIMEOUT', `远程节点「${node.name || node.id}」请求超时`);
@@ -162,9 +210,20 @@ export function createNodeHttpProxyRouter(
       );
     });
 
+    req.on('error', () => {
+      upstreamReq.destroy();
+      activeUpstreamRes?.destroy();
+    });
+
+    req.on('aborted', () => {
+      upstreamReq.destroy();
+      activeUpstreamRes?.destroy();
+    });
+
     res.on('close', () => {
       if (!res.writableEnded) {
         upstreamReq.destroy();
+        activeUpstreamRes?.destroy();
       }
     });
 

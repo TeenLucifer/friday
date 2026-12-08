@@ -1,5 +1,6 @@
 import type { VerifyClientCallbackSync } from 'ws';
 
+import { isAllowedOrigin } from '@/modules/auth/index.js';
 import type { AuthenticatedWebSocketRequest } from '@/shared/types.js';
 
 type WebSocketAuthDependencies = {
@@ -16,6 +17,7 @@ type WebSocketAuthDependencies = {
     username?: string;
     [key: string]: unknown;
   } | null;
+  allowedOriginsEnv?: string | null;
 };
 
 /**
@@ -26,6 +28,15 @@ export function verifyWebSocketClient(
   dependencies: WebSocketAuthDependencies
 ): boolean {
   const request = info.req as AuthenticatedWebSocketRequest;
+  const origin =
+    (typeof info.origin === 'string' && info.origin.trim())
+    || (typeof request.headers?.origin === 'string' ? request.headers.origin.trim() : '');
+  const requestHost = typeof request.headers?.host === 'string' ? request.headers.host : undefined;
+  if (origin && !isAllowedOrigin(origin, { requestHost, allowedOriginsEnv: dependencies.allowedOriginsEnv })) {
+    console.log('[WARN] WebSocket connection rejected due to disallowed Origin:', origin);
+    return false;
+  }
+
   const upgradeUrl = new URL(request.url ?? '/', 'http://localhost');
   const loggedUrl = new URL(upgradeUrl);
   if (loggedUrl.searchParams.has('token')) {

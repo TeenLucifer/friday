@@ -124,7 +124,13 @@ export function createWebSocketServer(
 
     const nodeShellMatch = NODE_SHELL_PROXY_PATH_REGEX.exec(pathname);
     if (nodeShellMatch && dependencies.nodeShellProxy) {
-      const nodeId = decodeURIComponent(nodeShellMatch[1]);
+      let nodeId: string;
+      try {
+        nodeId = decodeURIComponent(nodeShellMatch[1]);
+      } catch {
+        ws.close(1008, 'Invalid nodeId');
+        return;
+      }
       dependencies.nodeShellProxy(ws, nodeId, parsedUrl.search);
       return;
     }

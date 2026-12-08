@@ -30,6 +30,7 @@ import {
 import { createImBridgeRouter } from '@/modules/im-bridge/im-bridge.routes.js';
 import {
   createImBridgeService,
+  formatCompactNodeLabel,
   type CreateBindingServiceInput,
   type FeishuBridgeConnectionState,
   type FeishuBridgeConnectionStatus,
@@ -53,6 +54,7 @@ export {
   createImBridgeService,
   FeishuLarkCliTransport,
   FeishuSdkTransport,
+  formatCompactNodeLabel,
   MAX_FEISHU_CARD_MARKDOWN_CHARS,
   normalizeLarkCliInboundEvent,
   normalizeSdkInboundEvent,
