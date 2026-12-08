@@ -1,4 +1,16 @@
 export {
+  CHANNEL_PREFIXES,
+  COORDINATOR_DEFAULT_NAME,
+  COORDINATOR_ROLE_NAME,
+  COORDINATOR_TASK_ID,
+  DEFAULT_SERVER_PORT,
+  MAIN_GROUP_CHANNEL_ID,
+  PTY_BUFFER_LIMIT_BYTES,
+  RESERVED_POKEMON_IDS,
+  type ChannelPrefixKey,
+  type ReservedPokemonRole,
+} from '@shared/protocol.js';
+export {
   buildAugmentedCliEnv,
   getPathEnvKey,
   resolveAgyDataDir,
@@ -17,7 +29,32 @@ export {
   resolveFridayDatabasePath,
   type ResolveFridayDataDirOptions,
 } from './data-dir.js';
+export {
+  expandHomePath,
+  generateProjectDisplayName,
+  isPathInsideRoot,
+  writeFileAtomically,
+  type WriteFileAtomicallyOptions,
+} from './fs-utils.js';
+export {
+  DEFAULT_HTTP_MAX_BYTES,
+  DEFAULT_HTTP_TIMEOUT_MS,
+  HttpClientError,
+  requestBytes,
+  requestJson,
+  type HttpBytesResponse,
+  type HttpClientErrorCode,
+  type HttpJsonResponse,
+  type HttpRequestOptions,
+} from './http-client.js';
 export { getGlobalImageAssetsDir, toPosixPath } from './image-attachments.js';
+export {
+  createJsonRpcErrorResponse,
+  createMcpAuthMiddleware,
+  createStatelessMcpHttpRouter,
+  type JsonRpcErrorResponse,
+  type StatelessMcpHttpRouterOptions,
+} from './mcp-http.js';
 export type {
   AnyRecord,
   BackgroundTaskSummary,

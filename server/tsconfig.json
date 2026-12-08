@@ -10,7 +10,8 @@
     // include the "server/" prefix to match that layout.
     "baseUrl": "..",
     "paths": {
-      "@/*": ["server/*"]
+      "@/*": ["server/*"],
+      "@shared/*": ["shared/*"]
     },
     // The backend is still mostly JavaScript today, so allowJs lets us add a real
     // TypeScript build without forcing a large rename before the tooling is usable.

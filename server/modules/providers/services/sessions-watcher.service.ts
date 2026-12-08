@@ -4,13 +4,13 @@ import { promises as fsPromises } from 'node:fs';
 import chokidar, { type FSWatcher } from 'chokidar';
 
 import { sessionSynchronizerService } from '@/modules/providers/services/session-synchronizer.service.js';
-import { broadcastSessionUpsertedBatch } from '@/modules/websocket/index.js';
 import {
   resolveAgyDataDir,
   resolveClaudeConfigDir,
   resolveCodexHomeDir,
 } from '@/shared/cli-paths.js';
 import type { LLMProvider } from '@/shared/types.js';
+import { broadcastRegisteredSessionUpsertedBatch } from '@/shared/websocket-bridge.js';
 
 type WatcherEventType = 'add' | 'change';
 
@@ -186,7 +186,7 @@ async function flushPendingWatcherUpdate(): Promise<void> {
     // Per-session deltas instead of full project snapshots: an upsert of one
     // session can never clobber unrelated client state, so the frontend needs
     // no "suppress updates while a run is active" protection logic.
-    await broadcastSessionUpsertedBatch(queuedUpdate.updatedSessionIds);
+    await broadcastRegisteredSessionUpsertedBatch(queuedUpdate.updatedSessionIds);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     console.error('Session watcher refresh failed while broadcasting session_upserted', { error: message });

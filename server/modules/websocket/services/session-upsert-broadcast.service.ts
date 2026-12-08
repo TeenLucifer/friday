@@ -1,10 +1,11 @@
 import path from 'node:path';
 
 import { projectsDb, sessionsDb } from '@/modules/database/index.js';
-import { generateDisplayName } from '@/modules/projects/index.js';
 import { broadcastToConnectedClients } from '@/modules/websocket/services/websocket-state.service.js';
-import { bindIndexedCodexShellSession } from '@/modules/websocket/services/shell-websocket.service.js';
+import { bindIndexedCodexShellSession } from '@/modules/websocket/services/pty-pool.service.js';
+import { generateProjectDisplayName as generateDisplayName } from '@/shared/fs-utils.js';
 import type { SessionUpsertedEvent } from '@/shared/types.js';
+import { registerSessionUpsertBatchBroadcaster } from '@/shared/websocket-bridge.js';
 
 /**
  * The single producer of the `session_upserted` delta.
@@ -95,6 +96,8 @@ export async function broadcastSessionUpsertedBatch(
 
   broadcastToConnectedClients(payloads);
 }
+
+registerSessionUpsertBatchBroadcaster(broadcastSessionUpsertedBatch);
 
 /** @internal Exported for the broadcast tests, which assert the payload shape directly. */
 export { buildSessionUpsertedEvent };

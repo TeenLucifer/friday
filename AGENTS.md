@@ -14,7 +14,7 @@ For every task that creates, modifies, refactors, or reviews frontend code under
 
 ## 目录概览
 
-- `src/modules/`：前端核心业务模块（`group-chat`、`agents`、`tasks`、`sidebar`、`shell`、`workspace`、`i18n` 等）
+- `src/modules/`：前端核心业务模块（`group-chat`、`agents`、`tasks`、`sidebar`、`shell`、`project-workspace`、`i18n` 等）
 - `server/modules/`：后端业务与 MCP 模块（`agents`、`tasks`、`group-chat`、`nodes`、`websocket`、`database`、`providers` 等）
 - `shared/`：前后端共享契约与工具函数
 - `desktop/`：Tauri 桌面应用壳（`src-tauri/`）

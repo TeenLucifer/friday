@@ -5,9 +5,12 @@ import path from 'node:path';
 import { projectsDb, sessionPinsDb, sessionsDb } from '@/modules/database/index.js';
 import { listBusyAgySessions } from '@/modules/providers/list/agy/agy-session-synchronizer.provider.js';
 import { providerRegistry } from '@/modules/providers/provider.registry.js';
-import { listBusyClaudeShellSessions, listBusyCodexShellSessions } from '@/modules/websocket/index.js';
 import type { LLMProvider } from '@/shared/index.js';
 import { AppError } from '@/shared/index.js';
+import {
+  listRegisteredBusyClaudeShellSessions,
+  listRegisteredBusyCodexShellSessions,
+} from '@/shared/websocket-bridge.js';
 
 type RunningSessionEntry = {
   sessionId: string;
@@ -120,7 +123,7 @@ export const sessionsService = {
     const entries: RunningSessionEntry[] = [];
     const seen = new Set<string>();
 
-    for (const live of listBusyClaudeShellSessions()) {
+    for (const live of listRegisteredBusyClaudeShellSessions()) {
       const session = sessionsDb.getSessionByProviderSessionId(live.sessionId)
         ?? sessionsDb.getSessionById(live.sessionId);
       const id = session?.session_id ?? live.sessionId;
@@ -137,7 +140,7 @@ export const sessionsService = {
       }
     }
 
-    for (const live of listBusyCodexShellSessions()) {
+    for (const live of listRegisteredBusyCodexShellSessions()) {
       if (!seen.has(live.sessionId)) {
         seen.add(live.sessionId);
         entries.push({

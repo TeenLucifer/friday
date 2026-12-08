@@ -1,0 +1,644 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+import { readAgyConversationSummary } from '@/modules/providers/index.js';
+import {
+  BRACKETED_PASTE_END,
+  BRACKETED_PASTE_START,
+  DISPATCH_READY_BRACKETED_PASTE,
+  PINNED_COORDINATOR_TASK_ID,
+  bindIndexedCodexShellSession,
+  bindProviderSession,
+  cleanupIdleUnboundDispatchPtys,
+  evictHotPtys,
+  findManagedPtyBySessionId,
+  findReusableUnboundDispatchPty,
+  isManagedPtyBusy,
+  isUserTypingActive,
+  ptySessionsMap,
+  resolveMaxHotPtys,
+  spawnManagedPtyEntry,
+  type PtySessionEntry,
+} from '@/modules/websocket/services/pty-pool.service.js';
+import {
+  SAFE_SESSION_ID_PATTERN,
+  type ShellWebSocketDependencies,
+} from '@/modules/websocket/services/shell-command-builder.js';
+import { stripAnsiSequences } from '@/shared/utils.js';
+
+export { BRACKETED_PASTE_END, BRACKETED_PASTE_START };
+
+const DEFAULT_DISPATCH_SUBMIT_DELAY_MS = 80;
+const DEFAULT_WINDOWS_DISPATCH_SUBMIT_DELAY_MS = 200;
+const DEFAULT_WINDOWS_PASTE_CHUNK_CHARS = 256;
+const DEFAULT_WINDOWS_PASTE_CHUNK_DELAY_MS = 12;
+const DEFAULT_DISPATCH_READY_SETTLE_MS = 250;
+const DEFAULT_AGY_READY_SETTLE_MS = 350;
+const DEFAULT_DISPATCH_IDLE_SETTLE_MS = 1200;
+const DEFAULT_DISPATCH_MAX_WAIT_MS = 6000;
+const DEFAULT_AGY_MAX_WAIT_MS = 20_000;
+
+const AGY_INPUT_READY_REGEX = /\?\s*for shortcuts/i;
+const AGY_LOADING_STATUS_REGEX =
+  /(?:Signing in\.\.\.|Accessing workspace:|Loading conversation|Authenticating\.\.\.)/i;
+const AGY_TRUST_PROMPT_REGEX = /Do you trust the contents of this (?:project|folder|workspace)/i;
+
+export type DispatchProvider = 'agy' | 'codex' | 'claude';
+
+export type DispatchManagedPtyTiming = {
+  submitDelayMs?: number;
+  readySettleMs?: number;
+  idleSettleMs?: number;
+  maxWaitMs?: number;
+  busyGraceMs?: number;
+  platform?: NodeJS.Platform;
+  pasteChunkChars?: number;
+  pasteChunkDelayMs?: number;
+};
+
+export type DispatchManagedPtyInput = {
+  taskId: string;
+  provider: DispatchProvider;
+  prompt: string;
+  sessionId?: string;
+  cwd: string;
+  addDirs?: string[];
+  bypassPermissions?: boolean;
+  cols?: number;
+  rows?: number;
+  onSessionBound?: (sessionId: string) => void;
+  timing?: DispatchManagedPtyTiming;
+};
+
+export type DispatchManagedPtyResult = {
+  status: 'reused' | 'created' | 'busy';
+  ptyKey: string | null;
+  sessionId: string | null;
+  provider: DispatchProvider;
+  cwd: string;
+  externalLocked?: boolean;
+  dispatchedAt?: number;
+  pendingInjection?: boolean;
+};
+
+export type NudgeManagedPtyEnterResult = {
+  nudged: boolean;
+  reason?: 'not_found' | 'pending_injection' | 'external_locked' | 'user_typing' | 'write_failed';
+};
+
+/**
+ * Wraps a prompt in xterm bracketed paste delimiters and normalizes LF/CRLF to CR
+ * (matching xterm.js paste behavior so Windows ConPTY + Kitty keyboard mode never turns LF into CSI 13;5u).
+ */
+export function formatBracketedPaste(prompt: string): string {
+  const safe = prompt.replace(/\x1b\[201~/g, '').replace(/\r?\n/g, '\r');
+  return `${BRACKETED_PASTE_START}${safe}${BRACKETED_PASTE_END}`;
+}
+
+function splitBracketedPasteChunks(prompt: string, chunkChars: number): string[] {
+  const formatted = formatBracketedPaste(prompt);
+  if (chunkChars <= 0) {
+    return [formatted];
+  }
+  const safe = formatted.slice(BRACKETED_PASTE_START.length, formatted.length - BRACKETED_PASTE_END.length);
+  if (safe.length <= chunkChars) {
+    return [formatted];
+  }
+  const chunks: string[] = [];
+  let offset = 0;
+  while (offset < safe.length) {
+    let end = Math.min(safe.length, offset + chunkChars);
+    if (end < safe.length) {
+      const lastCode = safe.charCodeAt(end - 1);
+      if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
+        end += 1;
+      }
+    }
+    chunks.push(safe.slice(offset, end));
+    offset = end;
+  }
+  if (chunks.length === 1) {
+    return [formatted];
+  }
+  chunks[0] = `${BRACKETED_PASTE_START}${chunks[0]}`;
+  chunks[chunks.length - 1] = `${chunks[chunks.length - 1]}${BRACKETED_PASTE_END}`;
+  return chunks;
+}
+
+function resolvePasteInjectionTiming(timing?: DispatchManagedPtyTiming): {
+  platform: NodeJS.Platform;
+  submitDelayMs: number;
+  pasteChunkChars: number;
+  pasteChunkDelayMs: number;
+} {
+  const platform = timing?.platform ?? process.platform;
+  const isWin32 = platform === 'win32';
+  const submitDelayMs =
+    timing?.submitDelayMs
+    ?? (isWin32 ? DEFAULT_WINDOWS_DISPATCH_SUBMIT_DELAY_MS : DEFAULT_DISPATCH_SUBMIT_DELAY_MS);
+  const pasteChunkChars =
+    timing?.pasteChunkChars !== undefined
+      ? Math.max(0, Math.floor(timing.pasteChunkChars))
+      : isWin32
+        ? DEFAULT_WINDOWS_PASTE_CHUNK_CHARS
+        : 0;
+  const pasteChunkDelayMs =
+    timing?.pasteChunkDelayMs !== undefined
+      ? Math.max(0, Math.floor(timing.pasteChunkDelayMs))
+      : isWin32
+        ? DEFAULT_WINDOWS_PASTE_CHUNK_DELAY_MS
+        : 0;
+  return { platform, submitDelayMs, pasteChunkChars, pasteChunkDelayMs };
+}
+
+function injectBracketedPastePrompt(
+  session: PtySessionEntry,
+  prompt: string,
+  timing?: DispatchManagedPtyTiming | number,
+): () => void {
+  const resolvedTiming =
+    typeof timing === 'number'
+      ? resolvePasteInjectionTiming({ submitDelayMs: timing })
+      : resolvePasteInjectionTiming(timing);
+  const { submitDelayMs, pasteChunkChars, pasteChunkDelayMs } = resolvedTiming;
+  const chunks = splitBracketedPasteChunks(prompt, pasteChunkChars);
+
+  let cancelled = false;
+  let chunkTimer: ReturnType<typeof setTimeout> | null = null;
+  let submitTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const finishInjection = () => {
+    if (session.cancelPendingInjection === cancel) {
+      session.cancelPendingInjection = undefined;
+    }
+    session.pendingInjection = false;
+  };
+
+  const cancel = () => {
+    cancelled = true;
+    if (chunkTimer) {
+      clearTimeout(chunkTimer);
+      chunkTimer = null;
+    }
+    if (submitTimer) {
+      clearTimeout(submitTimer);
+      submitTimer = null;
+    }
+    finishInjection();
+  };
+
+  session.pendingInjection = true;
+  session.cancelPendingInjection = cancel;
+
+  const sendEnter = () => {
+    submitTimer = null;
+    if (cancelled || session.externalLockDetected) {
+      finishInjection();
+      return;
+    }
+    session.pty.write('\r');
+    const completedAt = Date.now();
+    session.lastDispatchedAt = completedAt;
+    session.lastInjectionCompletedAt = completedAt;
+    if (session.pendingClaudeSessionId) {
+      const committedId = session.pendingClaudeSessionId;
+      session.pendingClaudeSessionId = null;
+      bindProviderSession(session, committedId);
+    }
+    finishInjection();
+  };
+
+  const scheduleEnter = () => {
+    if (cancelled || session.externalLockDetected) {
+      finishInjection();
+      return;
+    }
+    if (submitDelayMs <= 0) {
+      sendEnter();
+    } else {
+      submitTimer = setTimeout(sendEnter, submitDelayMs);
+      submitTimer.unref?.();
+    }
+  };
+
+  const writeChunkAt = (index: number) => {
+    chunkTimer = null;
+    if (cancelled || session.externalLockDetected) {
+      finishInjection();
+      return;
+    }
+    session.pty.write(chunks[index]);
+    if (index + 1 < chunks.length) {
+      if (pasteChunkDelayMs <= 0) {
+        writeChunkAt(index + 1);
+      } else {
+        chunkTimer = setTimeout(() => writeChunkAt(index + 1), pasteChunkDelayMs);
+        chunkTimer.unref?.();
+      }
+      return;
+    }
+    scheduleEnter();
+  };
+
+  writeChunkAt(0);
+  return cancel;
+}
+
+function schedulePromptInjectionWhenReady(
+  session: PtySessionEntry,
+  prompt: string,
+  timing?: DispatchManagedPtyTiming,
+): void {
+  const isAgy = session.provider === 'agy';
+  const readySettleMs =
+    timing?.readySettleMs ?? (isAgy ? DEFAULT_AGY_READY_SETTLE_MS : DEFAULT_DISPATCH_READY_SETTLE_MS);
+  const idleSettleMs = timing?.idleSettleMs ?? DEFAULT_DISPATCH_IDLE_SETTLE_MS;
+  const maxWaitMs = timing?.maxWaitMs ?? (isAgy ? DEFAULT_AGY_MAX_WAIT_MS : DEFAULT_DISPATCH_MAX_WAIT_MS);
+
+  let done = false;
+  let settleTimer: ReturnType<typeof setTimeout> | null = null;
+  let trustConfirmTimer: ReturnType<typeof setTimeout> | null = null;
+  let maxTimer: ReturnType<typeof setTimeout> | null = null;
+  let cancelSubmit: (() => void) | null = null;
+  let agyRecentPlain = '';
+  let agyReadyDetected = false;
+  let trustPromptConfirmed = false;
+
+  const cleanupTimersAndHook = () => {
+    if (settleTimer) {
+      clearTimeout(settleTimer);
+      settleTimer = null;
+    }
+    if (trustConfirmTimer) {
+      clearTimeout(trustConfirmTimer);
+      trustConfirmTimer = null;
+    }
+    if (maxTimer) {
+      clearTimeout(maxTimer);
+      maxTimer = null;
+    }
+    session.onDataHooks.delete(onChunk);
+  };
+
+  const triggerInjection = () => {
+    if (done) return;
+    done = true;
+    cleanupTimersAndHook();
+    if (session.cancelPendingInjection === cancel) {
+      session.cancelPendingInjection = undefined;
+    }
+    if (session.externalLockDetected) {
+      session.pendingInjection = false;
+      return;
+    }
+    cancelSubmit = injectBracketedPastePrompt(session, prompt, timing);
+  };
+
+  const scheduleReadyInjection = () => {
+    if (settleTimer) clearTimeout(settleTimer);
+    if (readySettleMs <= 0) {
+      triggerInjection();
+    } else {
+      settleTimer = setTimeout(triggerInjection, readySettleMs);
+      settleTimer.unref?.();
+    }
+  };
+
+  const onChunk = (chunk: string) => {
+    if (done) return;
+    if (session.externalLockDetected) {
+      cancel();
+      return;
+    }
+
+    if (isAgy) {
+      const plainChunk = stripAnsiSequences(chunk);
+      if (chunk.includes('\x1b[2J') || chunk.includes('\x1b[H\x1b[J')) {
+        agyRecentPlain = plainChunk.slice(-2048);
+      } else {
+        agyRecentPlain = `${agyRecentPlain}${plainChunk}`.slice(-2048);
+      }
+
+      if (!trustPromptConfirmed && AGY_TRUST_PROMPT_REGEX.test(agyRecentPlain)) {
+        trustPromptConfirmed = true;
+        agyRecentPlain = '';
+        agyReadyDetected = false;
+        if (settleTimer) {
+          clearTimeout(settleTimer);
+          settleTimer = null;
+        }
+        const confirmDelay = Math.min(200, Math.max(0, readySettleMs));
+        const sendTrustEnter = () => {
+          trustConfirmTimer = null;
+          if (!done && !session.externalLockDetected) {
+            session.pty.write('\r');
+          }
+        };
+        if (confirmDelay <= 0) {
+          sendTrustEnter();
+        } else {
+          trustConfirmTimer = setTimeout(sendTrustEnter, confirmDelay);
+          trustConfirmTimer.unref?.();
+        }
+        return;
+      }
+
+      if (AGY_LOADING_STATUS_REGEX.test(plainChunk)) {
+        agyReadyDetected = false;
+        if (settleTimer) {
+          clearTimeout(settleTimer);
+          settleTimer = null;
+        }
+        return;
+      }
+
+      if (AGY_INPUT_READY_REGEX.test(agyRecentPlain) && !AGY_TRUST_PROMPT_REGEX.test(agyRecentPlain)) {
+        agyReadyDetected = true;
+        scheduleReadyInjection();
+        return;
+      }
+
+      if (agyReadyDetected && chunk.length > 0) {
+        scheduleReadyInjection();
+      }
+      return;
+    }
+
+    if (chunk.includes(DISPATCH_READY_BRACKETED_PASTE)) {
+      scheduleReadyInjection();
+      return;
+    }
+    if (chunk.length > 0) {
+      if (settleTimer) clearTimeout(settleTimer);
+      settleTimer = setTimeout(triggerInjection, idleSettleMs);
+      settleTimer.unref?.();
+    }
+  };
+
+  const cancel = () => {
+    if (done) {
+      cancelSubmit?.();
+      cancelSubmit = null;
+      return;
+    }
+    done = true;
+    cleanupTimersAndHook();
+    session.pendingInjection = false;
+    session.cancelPendingInjection = undefined;
+  };
+
+  session.pendingInjection = true;
+  session.cancelPendingInjection = cancel;
+  session.onDataHooks.add(onChunk);
+
+  if (maxWaitMs <= 0) {
+    triggerInjection();
+  } else {
+    maxTimer = setTimeout(triggerInjection, maxWaitMs);
+    maxTimer.unref?.();
+  }
+}
+
+/**
+ * Dispatches a prompt into a FRIDAY-managed interactive PTY:
+ * - Reuses an existing live PTY for `(provider, sessionId)` when idle, injecting via bracketed paste.
+ * - Reuses an existing unbound (`sessionId: null`) headless dispatch PTY for the same `(taskId, provider, cwd)`
+ *   instead of stacking duplicate empty PTYs.
+ * - Returns `{ status: 'busy' }` when the PTY (or an external AGY session) is mid-turn.
+ * - Spawns a new headless (`ws === null`) managed PTY in `ptySessionsMap` when none exists so the
+ *   browser sidebar can seamlessly reattach to the exact same process later.
+ */
+export function dispatchManagedPtySession(
+  input: DispatchManagedPtyInput,
+  dependencies: ShellWebSocketDependencies = { resolveProviderSessionId: (id) => id },
+): DispatchManagedPtyResult {
+  cleanupIdleUnboundDispatchPtys();
+
+  const prompt = input.prompt;
+  if (typeof prompt !== 'string' || !prompt.trim()) {
+    throw new Error('Dispatch prompt is required');
+  }
+
+  const resolvedCwd = path.resolve(input.cwd);
+  try {
+    const stats = fs.statSync(resolvedCwd);
+    if (!stats.isDirectory()) {
+      throw new Error('Not a directory');
+    }
+  } catch {
+    throw new Error(`Invalid dispatch working directory: ${input.cwd}`);
+  }
+
+  const requestedSessionId = input.sessionId?.trim() || null;
+  if (requestedSessionId && !SAFE_SESSION_ID_PATTERN.test(requestedSessionId)) {
+    throw new Error('Invalid session ID');
+  }
+
+  const readAgySummary = dependencies.readAgyConversationSummary ?? readAgyConversationSummary;
+  const readClaudeBusy = dependencies.readClaudeSessionBusy;
+  const promptBytes = Buffer.byteLength(prompt, 'utf8');
+  const dispatchPlatform = input.timing?.platform ?? process.platform;
+  const logDispatchOutcome = (result: DispatchManagedPtyResult): DispatchManagedPtyResult => {
+    const summary = `taskId=${input.taskId} provider=${result.provider} sessionId=${result.sessionId ?? '-'} ptyKey=${result.ptyKey ?? '-'} status=${result.status}${result.externalLocked ? ' externalLocked=true' : ''} promptBytes=${promptBytes} platform=${dispatchPlatform}`;
+    if (result.status === 'busy' || result.externalLocked) {
+      console.warn(`[WARN] PTY dispatch ${summary}`);
+    } else {
+      console.log(`[INFO] PTY dispatch ${summary}`);
+    }
+    return result;
+  };
+
+  let resolvedResumeId: string | null = null;
+  if (requestedSessionId) {
+    let resolved: string | null | undefined;
+    try {
+      resolved = dependencies.resolveProviderSessionId(requestedSessionId, input.provider);
+    } catch {
+      resolved = undefined;
+    }
+    const candidate = resolved ?? requestedSessionId;
+    resolvedResumeId = SAFE_SESSION_ID_PATTERN.test(candidate) ? candidate : requestedSessionId;
+  }
+
+  const lookupIds = [resolvedResumeId, requestedSessionId].filter((value): value is string => Boolean(value));
+  if (lookupIds.length > 0) {
+    if (input.provider === 'codex' && resolvedResumeId) {
+      bindIndexedCodexShellSession(resolvedResumeId);
+    }
+    const existing = findManagedPtyBySessionId(input.provider, lookupIds);
+    if (existing && !existing[1].externalLockDetected) {
+      const [existingKey, existingSession] = existing;
+      if (
+        isManagedPtyBusy(existingSession, {
+          readAgySummary,
+          readClaudeSessionBusy: readClaudeBusy,
+          busyGraceMs: input.timing?.busyGraceMs,
+        })
+      ) {
+        return logDispatchOutcome({
+          status: 'busy',
+          ptyKey: existingKey,
+          sessionId: existingSession.providerSessionId ?? existingSession.sessionId ?? resolvedResumeId,
+          provider: input.provider,
+          cwd: existingSession.projectPath,
+        });
+      }
+
+      if (input.onSessionBound && !existingSession.onSessionBound) {
+        existingSession.onSessionBound = input.onSessionBound;
+      }
+      if (!existingSession.taskId) {
+        existingSession.taskId = input.taskId;
+      }
+      const dispatchedAt = Date.now();
+      existingSession.lastDispatchedAt = dispatchedAt;
+      injectBracketedPastePrompt(existingSession, prompt, input.timing);
+      return logDispatchOutcome({
+        status: 'reused',
+        ptyKey: existingKey,
+        sessionId: existingSession.providerSessionId ?? existingSession.sessionId ?? resolvedResumeId,
+        provider: input.provider,
+        cwd: existingSession.projectPath,
+        dispatchedAt: existingSession.lastDispatchedAt ?? dispatchedAt,
+        pendingInjection: existingSession.pendingInjection,
+      });
+    }
+
+    if (input.provider === 'agy' && resolvedResumeId) {
+      const agySummary = readAgySummary(resolvedResumeId);
+      if (agySummary?.status === 'running') {
+        return logDispatchOutcome({
+          status: 'busy',
+          ptyKey: null,
+          sessionId: resolvedResumeId,
+          provider: 'agy',
+          cwd: resolvedCwd,
+          externalLocked: true,
+        });
+      }
+    }
+  } else {
+    const unbound = findReusableUnboundDispatchPty(input.taskId, input.provider, resolvedCwd);
+    if (unbound) {
+      const [unboundKey, unboundSession] = unbound;
+      if (
+        isManagedPtyBusy(unboundSession, {
+          readAgySummary,
+          readClaudeSessionBusy: readClaudeBusy,
+          busyGraceMs: input.timing?.busyGraceMs,
+        })
+      ) {
+        return logDispatchOutcome({
+          status: 'busy',
+          ptyKey: unboundKey,
+          sessionId: null,
+          provider: input.provider,
+          cwd: unboundSession.projectPath,
+        });
+      }
+
+      if (input.onSessionBound) {
+        unboundSession.onSessionBound = input.onSessionBound;
+      }
+      const dispatchedAt = Date.now();
+      unboundSession.lastDispatchedAt = dispatchedAt;
+      injectBracketedPastePrompt(unboundSession, prompt, input.timing);
+      return logDispatchOutcome({
+        status: 'reused',
+        ptyKey: unboundKey,
+        sessionId: null,
+        provider: input.provider,
+        cwd: unboundSession.projectPath,
+        dispatchedAt: unboundSession.lastDispatchedAt ?? dispatchedAt,
+        pendingInjection: unboundSession.pendingInjection,
+      });
+    }
+  }
+
+  const normalizedKeyPath = os.platform() === 'win32' ? resolvedCwd.toLowerCase() : resolvedCwd;
+  const ptyKey = `${normalizedKeyPath}_${input.provider}_${resolvedResumeId ?? `dispatch-${crypto.randomUUID()}`}`;
+
+  const configuredMax = resolveMaxHotPtys();
+  const isNewSessionProtected = input.taskId === PINNED_COORDINATOR_TASK_ID;
+  evictHotPtys({
+    maxHotPtys: isNewSessionProtected ? configuredMax : Math.max(0, configuredMax - 1),
+    readAgySummary,
+    readClaudeSessionBusy: readClaudeBusy,
+    busyGraceMs: input.timing?.busyGraceMs,
+  });
+
+  const { sessionEntry } = spawnManagedPtyEntry({
+    ptyKey,
+    message: {
+      type: 'init',
+      projectPath: resolvedCwd,
+      sessionId: resolvedResumeId ?? undefined,
+      hasSession: Boolean(resolvedResumeId),
+      provider: input.provider,
+      trackNewSession: !resolvedResumeId,
+      addDirs: input.addDirs,
+      bypassPermissions: input.bypassPermissions ?? true,
+      cols: input.cols ?? 120,
+      rows: input.rows ?? 36,
+    },
+    resolvedProjectPath: resolvedCwd,
+    displayProjectPath: resolvedCwd,
+    provider: input.provider,
+    sessionId: resolvedResumeId,
+    resumeSessionId: resolvedResumeId ?? '',
+    colorScheme: null,
+    isLoginCommand: false,
+    ws: null,
+    taskId: input.taskId,
+    onSessionBound: input.onSessionBound,
+    dependencies: {
+      ...dependencies,
+      resolveProviderSessionId: (sid, prov) => {
+        const resolved = dependencies.resolveProviderSessionId(sid, prov);
+        return resolved ?? sid;
+      },
+    },
+  });
+
+  const dispatchedAt = Date.now();
+  sessionEntry.lastDispatchedAt = dispatchedAt;
+  schedulePromptInjectionWhenReady(sessionEntry, prompt, input.timing);
+
+  return logDispatchOutcome({
+    status: 'created',
+    ptyKey,
+    sessionId: sessionEntry.providerSessionId ?? sessionEntry.pendingClaudeSessionId ?? resolvedResumeId,
+    provider: input.provider,
+    cwd: resolvedCwd,
+    dispatchedAt: sessionEntry.lastDispatchedAt ?? dispatchedAt,
+    pendingInjection: sessionEntry.pendingInjection,
+  });
+}
+
+/**
+ * Safely writes a single carriage return (`\r`) to an active managed PTY when it is neither
+ * mid-injection, externally locked, nor receiving human keyboard input.
+ */
+export function nudgeManagedPtyEnter(ptyKey: string): NudgeManagedPtyEnterResult {
+  const session = ptySessionsMap.get(ptyKey);
+  if (!session) {
+    return { nudged: false, reason: 'not_found' };
+  }
+  if (session.externalLockDetected) {
+    return { nudged: false, reason: 'external_locked' };
+  }
+  if (session.pendingInjection) {
+    return { nudged: false, reason: 'pending_injection' };
+  }
+  if (isUserTypingActive(session)) {
+    return { nudged: false, reason: 'user_typing' };
+  }
+  try {
+    session.pty.write('\r');
+    return { nudged: true };
+  } catch {
+    return { nudged: false, reason: 'write_failed' };
+  }
+}

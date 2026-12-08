@@ -108,11 +108,17 @@ describe('Pokémon agent progression, offline 1..1025 evolution catalog, and wor
     assert.equal(isBaseFormPokemon(242), false);
     assert.equal(isBaseFormPokemon(134), false);
 
-    // 4. Server and client static files stay byte-for-byte identical
+    // 4. Root shared/pokemonEvolution.ts is the single source of truth; server & client re-export it
     const repoRoot = process.cwd();
-    const serverSrc = fs.readFileSync(path.join(repoRoot, 'server/shared/pokemonEvolution.ts'), 'utf8');
-    const clientSrc = fs.readFileSync(path.join(repoRoot, 'src/shared/pokemonEvolution.ts'), 'utf8');
-    assert.equal(serverSrc, clientSrc);
+    const sharedPath = path.join(repoRoot, 'shared/pokemonEvolution.ts');
+    assert.equal(fs.existsSync(sharedPath), true);
+    const sharedSrc = fs.readFileSync(sharedPath, 'utf8');
+    assert.match(sharedSrc, /export const POKEMON_EVOLUTIONS/);
+
+    const serverSrc = fs.readFileSync(path.join(repoRoot, 'server/shared/pokemonEvolution.ts'), 'utf8').trim();
+    const clientSrc = fs.readFileSync(path.join(repoRoot, 'src/shared/pokemonEvolution.ts'), 'utf8').trim();
+    assert.match(serverSrc, /^export \* from ['"]@shared\/pokemonEvolution(?:\.js)?['"];?$/);
+    assert.match(clientSrc, /^export \* from ['"]@shared\/pokemonEvolution(?:\.js)?['"];?$/);
   });
 
   it('calcAgentProgression handles unlocking evolutions, Eevee staged unlocks, everstone locking, and Lv.100 cap', () => {

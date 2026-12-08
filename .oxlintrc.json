@@ -41,6 +41,8 @@
       "node": { "extensions": [".mjs", ".cjs", ".js", ".json", ".node", ".ts", ".tsx"] }
     },
     "boundaries/include": [
+      "shared/**/*.js",
+      "shared/**/*.ts",
       "server/**/*.js",
       "server/**/*.ts",
       "src/modules/**/*.ts",
@@ -56,6 +58,11 @@
       "src/shared/ui/**/*.tsx"
     ],
     "boundaries/elements": [
+      {
+        "type": "cross-end-shared",
+        "pattern": "shared/**/*.{js,ts}",
+        "mode": "file"
+      },
       {
         "type": "backend-shared-barrel",
         "pattern": "server/shared/index.ts",
@@ -301,6 +308,27 @@
               {
                 "to": { "type": "backend-module" },
                 "allow": { "to": { "internalPath": ["index", "index.{js,mjs,cjs,ts,tsx}"] } }
+              }
+            ]
+          }
+        ],
+        "boundaries/no-unknown": "error"
+      }
+    },
+    {
+      "files": ["shared/**/*.ts", "shared/**/*.js"],
+      "rules": {
+        "import/no-duplicates": "warn",
+        "importx/no-unresolved": "error",
+        "import/no-absolute-path": "error",
+        "boundaries/dependencies": [
+          "error",
+          {
+            "default": "disallow",
+            "rules": [
+              {
+                "from": { "type": "cross-end-shared" },
+                "allow": { "to": { "type": "cross-end-shared" } }
               }
             ]
           }
