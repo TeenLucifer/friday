@@ -1291,7 +1291,7 @@ export function buildDmWakeupPrompt(options: {
   return `${header}\n${lines.join('\n')}`;
 }
 
-/** Formats a wakeup prompt for a project member receiving unread messages in a project-scoped group chat (`project:<nodeId>:<taskId>`). */
+/** Formats a wakeup prompt for a project member receiving targeted triggering message(s) in a project-scoped group chat (`project:<uuid>`). */
 export function buildProjectGroupWakeupPrompt(options: {
   channelId: string;
   channelTitle: string;
@@ -1300,9 +1300,23 @@ export function buildProjectGroupWakeupPrompt(options: {
   projectDir?: string | null;
   repos?: string[];
   messages: GroupMessageRecord[];
+  /** Unread non-system messages between the member's previous read cursor and the earliest triggering message that were intentionally skipped to avoid context bloat. */
+  skippedBackgroundCount?: number;
+  /** True when earlier channel history exists before the earliest triggering message (enables on-demand `beforeId` hint even when `skippedBackgroundCount === 0`). */
+  hasEarlierHistory?: boolean;
   nowMs?: number;
 }): string {
-  const { channelId, channelTitle, targetTaskId, targetSessionId, projectDir, repos, messages } = options;
+  const {
+    channelId,
+    channelTitle,
+    targetTaskId,
+    targetSessionId,
+    projectDir,
+    repos,
+    messages,
+    skippedBackgroundCount = 0,
+    hasEarlierHistory = false,
+  } = options;
   const nowMs = options.nowMs ?? Date.now();
   const sessionHint = targetSessionId ? `、sessionId="${targetSessionId}"` : '';
   const hasUserMessage = messages.some((msg) => msg.senderType === 'user');
@@ -1317,6 +1331,16 @@ export function buildProjectGroupWakeupPrompt(options: {
     cleanRepos.length > 0 ? `关联仓库：${cleanRepos.map((repo) => `\`${repo}\``).join('、')}` : null,
   ].filter(Boolean);
   const contextLine = contextParts.length > 0 ? `\n${contextParts.join(' · ')}` : '';
+  const earliestTriggerId = messages[0]?.id;
+  const safeSkipped = Number.isFinite(skippedBackgroundCount) ? Math.max(0, Math.floor(skippedBackgroundCount)) : 0;
+  let historyHintLine = '';
+  if (earliestTriggerId && earliestTriggerId > 0) {
+    if (safeSkipped > 0) {
+      historyHintLine = `\n上下文提示：本群此前另有 ${safeSkipped} 条背景消息未一并注入，如缺上下文请调用 \`friday-group\` MCP 的 \`read_group_messages\`，传入 \`channelId="${channelId}"\`、\`beforeId=${earliestTriggerId}\`、\`limit=15\` 按需往前翻看。`;
+    } else if (hasEarlierHistory) {
+      historyHintLine = `\n上下文提示：如需回顾更早历史讨论，可调用 \`friday-group\` MCP 的 \`read_group_messages\`，传入 \`channelId="${channelId}"\`、\`beforeId=${earliestTriggerId}\`、\`limit=15\` 按需往前翻看。`;
+    }
+  }
   const bodies = formatBatchMessageSummaryBodies(messages);
   const lines = messages.map((msg, idx) => {
     const origin = msg.senderType === 'user'
@@ -1332,7 +1356,7 @@ export function buildProjectGroupWakeupPrompt(options: {
     const timePrefix = timeTag ? `${timeTag} ` : '';
     return `- ${timePrefix}[${origin}]${attentionFlag} ${body}`;
   });
-  return `${header}${contextLine}\n${lines.join('\n')}`;
+  return `${header}${contextLine}${historyHintLine}\n${lines.join('\n')}`;
 }
 
 /** Formats a wakeup prompt when the human operator (`user`) explicitly `@`mentions a member in the Main Group. */
@@ -1529,6 +1553,11 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
   // For non-owner members explicitly `@`mentioned by the boss in `'group'`, tracks exact message IDs
   // so workers receive ONLY the boss's `@` pings (not historical main-group chatter).
   const pendingMainGroupMentionIds = new Map<string, Set<number>>();
+  // For project-scoped group chats (`project:*`), tracks exact triggering message IDs per `(wakeKey, channelId)`
+  // so members receive ONLY the messages that actually triggered their wakeup rather than dumping unrelated history.
+  const pendingProjectGroupTriggerIds = new Map<string, Set<number>>();
+  const buildProjectTriggerKey = (wakeKey: string, channelId: string): string =>
+    `${wakeKey}${WAKE_TARGET_SEP}${channelId}`;
   const flushInFlightKeys = new Set<string>();
   const wakeupDebounceTimers = new Map<string, ReturnType<typeof setTimeout>>();
   const dmHopStates = new Map<string, DmHopWindowState>();
@@ -2044,10 +2073,14 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
 
       let selectedChannelId: string | null = null;
       let unread: GroupMessageRecord[] = [];
+      let selectedProjectSkippedBackgroundCount = 0;
+      let selectedProjectHasEarlierHistory = false;
       for (const ch of candidateChannels) {
         const isMainGroupNonOwner = ch === MAIN_GROUP_CHANNEL_ID && taskId !== OWNER_TASK_ID;
         const isMainGroupPinnedOwner = ch === MAIN_GROUP_CHANNEL_ID && taskId === OWNER_TASK_ID && Boolean(cleanPinnedSession);
         let list: GroupMessageRecord[];
+        let projectSkippedCount = 0;
+        let projectHasEarlierHistory = false;
         if (isMainGroupNonOwner) {
           const mentionIds = pendingMainGroupMentionIds.get(wakeKey);
           if (!mentionIds || mentionIds.size === 0) {
@@ -2093,9 +2126,12 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
           }
           list = [...mergedById.values()].sort((a, b) => a.id - b.id);
         } else {
-          if (isProjectGroupChannelId(ch)) {
+          const isProjectCh = isProjectGroupChannelId(ch);
+          const projectTriggerKey = isProjectCh ? buildProjectTriggerKey(wakeKey, ch) : '';
+          if (isProjectCh) {
             const latestProjectChannel = groupChatService.repository.getChannelById(ch);
             if (!latestProjectChannel || !isTargetStillInProjectChannel(latestProjectChannel, taskId, cleanPinnedSession, cleanAgentId)) {
+              pendingProjectGroupTriggerIds.delete(projectTriggerKey);
               clearChannelPending(wakeKey, ch);
               continue;
             }
@@ -2120,6 +2156,7 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
                   return member.agentId === taskId || (!cleanPinnedSession && !memberSession);
                 });
                 if (!stillActiveMember) {
+                  pendingProjectGroupTriggerIds.delete(projectTriggerKey);
                   clearChannelPending(wakeKey, ch);
                   continue;
                 }
@@ -2128,25 +2165,70 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
               }
             }
           }
-          const rawList = filterOutSelfMessages(
-            groupChatService.repository.listUnreadForReader(readerId, {
-              channelId: ch,
-              excludeSenderTypes: isProjectGroupChannelId(ch)
-                ? (
-                  !cleanPinnedSession && !cleanAgentId && taskId === OWNER_TASK_ID
-                    ? ['owner', 'system']
-                    : ['system']
-                )
-                : (!cleanPinnedSession && !cleanAgentId && taskId === OWNER_TASK_ID ? ['owner'] : []),
-              excludeSenderTaskId: cleanPinnedSession || cleanAgentId ? null : taskId,
-              limit: 50,
-            }),
-          );
-          list = rawList;
+
+          const recordedTriggerIds = isProjectCh ? pendingProjectGroupTriggerIds.get(projectTriggerKey) : undefined;
+          if (isProjectCh && recordedTriggerIds && recordedTriggerIds.size > 0) {
+            const loadedTriggers: GroupMessageRecord[] = [];
+            for (const msgId of [...recordedTriggerIds].sort((a, b) => a - b)) {
+              const found = groupChatService.repository.getMessageById(msgId);
+              if (found && found.channelId === ch && found.senderType !== 'system') {
+                loadedTriggers.push(found);
+              } else {
+                recordedTriggerIds.delete(msgId);
+              }
+            }
+            if (recordedTriggerIds.size === 0) {
+              pendingProjectGroupTriggerIds.delete(projectTriggerKey);
+            }
+            list = filterOutSelfMessages(loadedTriggers);
+            if (list.length > 0) {
+              const earliestTriggerId = list[0].id;
+              const readerCursor = groupChatService.repository.getCursor(readerId, ch);
+              projectSkippedCount = groupChatService.repository.countChannelMessages({
+                channelId: ch,
+                afterId: readerCursor.lastMessageId,
+                beforeId: earliestTriggerId,
+                excludeSenderTypes: ['system'],
+              });
+              projectHasEarlierHistory =
+                projectSkippedCount > 0
+                || groupChatService.repository.countChannelMessages({
+                  channelId: ch,
+                  beforeId: earliestTriggerId,
+                  excludeSenderTypes: ['system'],
+                }) > 0;
+            }
+          } else {
+            const rawList = filterOutSelfMessages(
+              groupChatService.repository.listUnreadForReader(readerId, {
+                channelId: ch,
+                excludeSenderTypes: isProjectCh
+                  ? (
+                    !cleanPinnedSession && !cleanAgentId && taskId === OWNER_TASK_ID
+                      ? ['owner', 'system']
+                      : ['system']
+                  )
+                  : (!cleanPinnedSession && !cleanAgentId && taskId === OWNER_TASK_ID ? ['owner'] : []),
+                excludeSenderTaskId: cleanPinnedSession || cleanAgentId ? null : taskId,
+                limit: 50,
+              }),
+            );
+            list = rawList;
+            if (isProjectCh && list.length > 0) {
+              projectHasEarlierHistory =
+                groupChatService.repository.countChannelMessages({
+                  channelId: ch,
+                  beforeId: list[0].id,
+                  excludeSenderTypes: ['system'],
+                }) > 0;
+            }
+          }
         }
         if (list.length > 0) {
           selectedChannelId = ch;
           unread = list;
+          selectedProjectSkippedBackgroundCount = projectSkippedCount;
+          selectedProjectHasEarlierHistory = projectHasEarlierHistory;
           break;
         }
         clearChannelPending(wakeKey, ch);
@@ -2262,6 +2344,8 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
                 projectDir: projectContextTask?.taskDir ?? null,
                 repos: projectContextTask?.repos ?? [],
                 messages: unread,
+                skippedBackgroundCount: selectedProjectSkippedBackgroundCount,
+                hasEarlierHistory: selectedProjectHasEarlierHistory,
                 nowMs: promptNowMs,
               })
             : buildDmWakeupPrompt({
@@ -2347,8 +2431,27 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
       }
 
       const cursorReaderId = isMainGroupPinnedOwner ? OWNER_READER_ID : readerId;
-      groupChatService.repository.setCursor(cursorReaderId, maxMessageId, selectedChannelId);
-      if (isMainGroupMemberMention || isMainGroupPinnedOwner) {
+      if (isProjectGroupChannel) {
+        const triggerKey = buildProjectTriggerKey(wakeKey, selectedChannelId);
+        const triggerIds = pendingProjectGroupTriggerIds.get(triggerKey);
+        if (triggerIds) {
+          for (const delivered of unread) {
+            triggerIds.delete(delivered.id);
+          }
+          if (triggerIds.size === 0) {
+            pendingProjectGroupTriggerIds.delete(triggerKey);
+            groupChatService.repository.setCursor(cursorReaderId, baselineMessageId, selectedChannelId);
+            clearChannelPending(wakeKey, selectedChannelId);
+          } else {
+            groupChatService.repository.setCursor(cursorReaderId, maxMessageId, selectedChannelId);
+            markChannelPending(wakeKey, selectedChannelId);
+          }
+        } else {
+          groupChatService.repository.setCursor(cursorReaderId, baselineMessageId, selectedChannelId);
+          clearChannelPending(wakeKey, selectedChannelId);
+        }
+      } else if (isMainGroupMemberMention || isMainGroupPinnedOwner) {
+        groupChatService.repository.setCursor(cursorReaderId, maxMessageId, selectedChannelId);
         const mentionIds = pendingMainGroupMentionIds.get(wakeKey);
         if (mentionIds) {
           for (const delivered of unread) {
@@ -2364,6 +2467,7 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
           clearChannelPending(wakeKey, selectedChannelId);
         }
       } else {
+        groupChatService.repository.setCursor(cursorReaderId, maxMessageId, selectedChannelId);
         const remainingUnread = filterOutSelfMessages(
           groupChatService.repository.listUnreadForReader(readerId, {
             channelId: selectedChannelId,
@@ -2973,6 +3077,14 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
           }
 
           for (const target of targets) {
+            const wakeKey = buildWakeTargetKey(target.taskId, target.sessionId, target.agentId);
+            const triggerKey = buildProjectTriggerKey(wakeKey, channel.id);
+            let idSet = pendingProjectGroupTriggerIds.get(triggerKey);
+            if (!idSet) {
+              idSet = new Set<number>();
+              pendingProjectGroupTriggerIds.set(triggerKey, idSet);
+            }
+            idSet.add(message.id);
             scheduleTargetWakeup(target, channel.id);
           }
           return;

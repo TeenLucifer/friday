@@ -25,7 +25,7 @@ const MCP_SERVER_INSTRUCTIONS = [
   '- Use list_group_members to discover live sessions (memberId, nodeId, taskId, alive/busy/state) and unassigned active tasks across local and remote nodes.',
   '- Use send_group_message with natural Markdown `content` (pure chat; optional `artifacts` for file paths). Only set needsUserAttention=true or mention @用户 when boss approval/decision or a blocker intervention is required.',
   '- Coordinator (_friday / 星期五) MUST always pass taskId: "_friday" when calling send_group_message so replies are marked as owner and never self-wake.',
-  '- Use read_group_messages with `channelId` ("project:<nodeId>:<taskId>", "group", or "dm:...") to read recent or incremental history in any channel.',
+  '- Use read_group_messages with `channelId` ("project:<uuid>", "group", or "dm:...") to read recent, incremental (`sinceId`), or backward-paginated older history (`beforeId`, returning messages with `id < beforeId` in chronological order plus `hasMoreBefore`).',
 ].join('\n');
 
 function authenticateMcpRequest(req: Request, res: Response, next: NextFunction): void {
@@ -173,13 +173,24 @@ export function createGroupChatMcpServer(service: GroupChatService): McpServer {
     {
       title: 'Read Project-Group, Main-Group, or DM Messages',
       description:
-        'Read recent or incremental chat messages from a Project Group ("project:<nodeId>:<taskId>"), the Main Group (default channelId="group"), or a specific DM channel ("dm:...") along with cursor metadata.',
+        'Read recent, incremental (`sinceId`), or backward-paginated older (`beforeId`) chat messages from a Project Group ("project:<uuid>"), the Main Group (default channelId="group"), or a specific DM channel ("dm:...") along with `hasMoreBefore` and cursor metadata.',
       inputSchema: {
         channelId: z
           .string()
           .optional()
-          .describe(`Target channel ID ("project:<nodeId>:<taskId>" for a Project Group, "${MAIN_GROUP_CHANNEL_ID}" default for Main Group, or any "dm:..." channel ID).`),
-        sinceId: z.number().int().min(0).optional().describe('Return messages with id strictly greater than sinceId.'),
+          .describe(`Target channel ID ("project:<uuid>" for a Project Group, "${MAIN_GROUP_CHANNEL_ID}" default for Main Group, or any "dm:..." channel ID).`),
+        sinceId: z
+          .number()
+          .int()
+          .min(0)
+          .optional()
+          .describe('Return messages with id strictly greater than sinceId (forward incremental read).'),
+        beforeId: z
+          .number()
+          .int()
+          .min(1)
+          .optional()
+          .describe('Return up to `limit` messages strictly older than beforeId (`id < beforeId`, ordered chronologically `id ASC`) for on-demand backward pagination through earlier channel history. Omit sinceId when paging backward; pass the earliest returned `messages[0].id` as the next beforeId while `hasMoreBefore` is true.'),
         limit: z.number().int().min(1).max(200).optional().describe('Maximum number of messages to return (default 50).'),
         readerId: z.string().optional().describe('Reader cursor ID such as owner:_friday or user:local.'),
       },
@@ -188,6 +199,7 @@ export function createGroupChatMcpServer(service: GroupChatService): McpServer {
       const result = service.readMessages({
         channelId: args.channelId,
         sinceId: args.sinceId,
+        beforeId: args.beforeId,
         limit: args.limit,
         readerId: args.readerId,
       });

@@ -5486,3 +5486,388 @@ describe('group-chat coordinator: delivery confirmation & two-stage rate-limited
     assert.ok(mainMentionPrompt.includes('- [用户] 消息内容-2199'));
   });
 });
+
+describe('project group targeted wakeup & read_group_messages beforeId backward pagination', () => {
+  const waitMs = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+  it('delivers ONLY triggering @mention / default-PM messages in project groups with skipped count + beforeId hint, while keeping 1v1 DM full-unread', async () => {
+    const { db, repository } = createMemoryRepository();
+    const tasksMap = new Map<string, WorkbenchTaskRecord>([
+      [
+        'proj-targeted',
+        makeTask('proj-targeted', '精准唤醒测试项目', [
+          { provider: 'agy', id: 'sess-pm', label: '项目 PM' },
+          { provider: 'codex', id: 'sess-dev-a', label: '算法 4 号' },
+          { provider: 'codex', id: 'sess-dev-b', label: '算法 5 号' },
+        ]),
+      ],
+    ]);
+
+    const service = createGroupChatService({
+      repository,
+      tasksService: {
+        readTask: async (taskId) => tasksMap.get(taskId) ?? null,
+      },
+      getNodeName: () => 'MacBook',
+      listTaskPtySnapshots: () => [],
+      listAllPtySnapshots: () => [],
+    });
+
+    const { channel: projChannel } = service.ensureProjectGroupChannel({
+      projectId: 'proj-targeted',
+      projectTitle: '精准唤醒测试项目',
+      members: [
+        { agentId: 'pm-agent', taskId: 'proj-targeted', sessionId: 'sess-pm', name: '项目 PM', memberRole: 'pm' },
+        { agentId: 'dev-a', taskId: 'proj-targeted', sessionId: 'sess-dev-a', name: '算法 4 号', memberRole: 'member' },
+        { agentId: 'dev-b', taskId: 'proj-targeted', sessionId: 'sess-dev-b', name: '算法 5 号', memberRole: 'member' },
+      ],
+    });
+
+    let busySessions = new Set<string>();
+    const dispatches: Array<{ taskId: string; sessionId?: string; prompt: string }> = [];
+    const coordinator = createGroupChatCoordinator({
+      workbenchRoot: '/tmp/workbench',
+      groupChatService: service,
+      tasksService: {
+        readTask: async (taskId) => tasksMap.get(taskId) ?? null,
+        bindSession: async (taskId) => tasksMap.get(taskId)!,
+      },
+      listTaskPtySnapshots: (taskId, sessions) =>
+        sessions.map((s) =>
+          makeSnapshot({
+            ptyKey: `task:${taskId}:${s.provider}:${s.id}`,
+            taskId,
+            provider: s.provider,
+            sessionId: s.id,
+            alive: true,
+            busy: busySessions.has(s.id),
+            state: busySessions.has(s.id) ? 'running' : 'idle',
+          }),
+        ),
+      listAllPtySnapshots: () => [],
+      subscribePtyLifecycle: () => () => undefined,
+      dispatchPty: (input) => {
+        if (input.sessionId && busySessions.has(input.sessionId)) {
+          return {
+            status: 'busy',
+            ptyKey: `task:${input.taskId}:${input.provider}:${input.sessionId}`,
+            sessionId: input.sessionId,
+            provider: input.provider,
+            cwd: input.cwd,
+          };
+        }
+        dispatches.push({
+          taskId: input.taskId,
+          sessionId: input.sessionId,
+          prompt: input.prompt,
+        });
+        return {
+          status: 'reused',
+          ptyKey: `task:${input.taskId}:${input.provider}:${input.sessionId ?? 'default'}`,
+          sessionId: input.sessionId ?? null,
+          provider: input.provider,
+          cwd: input.cwd,
+        };
+      },
+      pollIntervalMs: 0,
+      wakeupDebounceMs: 0,
+      deliveryConfirmDelayMs: 0,
+    });
+
+    try {
+      coordinator.start();
+
+      // 1. Seed 4 unrelated background messages between dev-a and PM (dev-b is NEVER mentioned).
+      for (let i = 1; i <= 4; i += 1) {
+        await service.sendMessage({
+          channelId: projChannel.id,
+          senderType: 'member',
+          senderName: '算法 4 号',
+          taskId: 'proj-targeted',
+          sessionId: 'sess-dev-a',
+          mentions: ['项目 PM'],
+          content: `@项目 PM 背景讨论第 ${i} 条（无关算法 5 号）`,
+        });
+      }
+      await waitMs(25);
+      // Only PM was woken for those 4 messages; dev-b was NOT woken.
+      assert.equal(dispatches.filter((d) => d.sessionId === 'sess-dev-b').length, 0);
+
+      // 2. Now @算法 5 号 once -> MUST deliver ONLY this 1 triggering message, NEVER dump the 4 prior background messages!
+      const pingDevB = await service.sendMessage({
+        channelId: projChannel.id,
+        senderType: 'member',
+        senderName: '项目 PM',
+        taskId: 'proj-targeted',
+        sessionId: 'sess-pm',
+        mentions: ['算法 5 号'],
+        content: '@算法 5 号 请单独摸底 SpheRoPE 方案。',
+      });
+      await waitMs(25);
+
+      const devBDispatches = dispatches.filter((d) => d.sessionId === 'sess-dev-b');
+      assert.equal(devBDispatches.length, 1);
+      const firstDevBPrompt = devBDispatches[0].prompt;
+      assert.ok(firstDevBPrompt.includes('共 1 条'));
+      assert.ok(firstDevBPrompt.includes('请单独摸底 SpheRoPE 方案'));
+      assert.equal(firstDevBPrompt.includes('背景讨论第 1 条'), false);
+      assert.equal(firstDevBPrompt.includes('背景讨论第 4 条'), false);
+      assert.ok(
+        firstDevBPrompt.includes('本群此前另有 4 条背景消息未一并注入'),
+        `expected skipped count hint, got: ${firstDevBPrompt}`,
+      );
+      assert.ok(firstDevBPrompt.includes(`channelId="${projChannel.id}"`));
+      assert.ok(firstDevBPrompt.includes(`beforeId=${pingDevB.message.id}`));
+      assert.ok(firstDevBPrompt.includes('limit=15'));
+
+      // Cursor for dev-b advanced to latest message ID after wakeup.
+      const devBReaderId = `session:local:proj-targeted:sess-dev-b`;
+      assert.equal(repository.getCursor(devBReaderId, projChannel.id).lastMessageId, pingDevB.message.id);
+
+      // 3. While dev-b is BUSY: send 1 unrelated chatter message + 2 targeted @算法 5 号 messages.
+      //    When dev-b becomes idle, it MUST receive ONLY the 2 targeted messages (skipping the unrelated chatter).
+      busySessions = new Set(['sess-dev-b']);
+      await service.sendMessage({
+        channelId: projChannel.id,
+        senderType: 'member',
+        senderName: '项目 PM',
+        taskId: 'proj-targeted',
+        sessionId: 'sess-pm',
+        mentions: ['算法 4 号'],
+        content: '@算法 4 号 中间插播一条跟 5 号无关的话',
+      });
+      const pingDevB2 = await service.sendMessage({
+        channelId: projChannel.id,
+        senderType: 'user',
+        senderName: '黄皮耗子',
+        mentions: ['算法 5 号'],
+        content: '@算法 5 号 补充要求 A：测一下显存占用',
+      });
+      await service.sendMessage({
+        channelId: projChannel.id,
+        senderType: 'user',
+        senderName: '黄皮耗子',
+        mentions: ['算法 5 号'],
+        content: '@算法 5 号 补充要求 B：顺手记一下推理耗时',
+      });
+      await waitMs(25);
+      assert.equal(dispatches.filter((d) => d.sessionId === 'sess-dev-b').length, 1);
+
+      busySessions = new Set();
+      await coordinator.flushTaskWakeup('proj-targeted', undefined, 'sess-dev-b');
+      const devBDispatchesAfter = dispatches.filter((d) => d.sessionId === 'sess-dev-b');
+      assert.equal(devBDispatchesAfter.length, 2);
+      const secondDevBPrompt = devBDispatchesAfter[1].prompt;
+      assert.ok(secondDevBPrompt.includes('共 2 条'));
+      assert.ok(secondDevBPrompt.includes('补充要求 A'));
+      assert.ok(secondDevBPrompt.includes('补充要求 B'));
+      assert.equal(secondDevBPrompt.includes('跟 5 号无关的话'), false);
+      assert.ok(secondDevBPrompt.includes('本群此前另有 1 条背景消息未一并注入'));
+      assert.ok(secondDevBPrompt.includes(`beforeId=${pingDevB2.message.id}`));
+
+      // 4. Default unmentioned PM wakeup: dev-a and dev-b exchange 3 targeted messages (PM not woken),
+      //    then user sends 1 unmentioned message -> PM receives ONLY that 1 message + skipped count = 3.
+      const pmBeforeCount = dispatches.filter((d) => d.sessionId === 'sess-pm').length;
+      for (let i = 1; i <= 3; i += 1) {
+        await service.sendMessage({
+          channelId: projChannel.id,
+          senderType: 'member',
+          senderName: '算法 4 号',
+          taskId: 'proj-targeted',
+          sessionId: 'sess-dev-a',
+          mentions: ['算法 5 号'],
+          content: `@算法 5 号 两位算法私下对齐细节 #${i}`,
+        });
+      }
+      await waitMs(25);
+      assert.equal(dispatches.filter((d) => d.sessionId === 'sess-pm').length, pmBeforeCount);
+
+      const unmentionedToPm = await service.sendMessage({
+        channelId: projChannel.id,
+        senderType: 'user',
+        senderName: '黄皮耗子',
+        content: '整体进展怎么样，汇总一下结论',
+      });
+      await waitMs(25);
+      const pmDispatches = dispatches.filter((d) => d.sessionId === 'sess-pm');
+      assert.equal(pmDispatches.length, pmBeforeCount + 1);
+      const pmPrompt = pmDispatches[pmDispatches.length - 1].prompt;
+      assert.ok(pmPrompt.includes('共 1 条'));
+      assert.ok(pmPrompt.includes('整体进展怎么样，汇总一下结论'));
+      assert.equal(pmPrompt.includes('两位算法私下对齐细节'), false);
+      assert.ok(pmPrompt.includes(`beforeId=${unmentionedToPm.message.id}`));
+      assert.ok(pmPrompt.includes('未一并注入'));
+
+      // 5. 1v1 DM preserves full-unread delivery without skipping messages.
+      const dmCreated = await service.ensureDmChannel({
+        toTaskId: 'proj-targeted',
+        toSessionId: 'sess-dev-a',
+      });
+      busySessions = new Set(['sess-dev-a']);
+      await service.sendMessage({
+        channelId: dmCreated.channel.id,
+        senderType: 'user',
+        senderName: '黄皮耗子',
+        content: '单聊消息一',
+      });
+      await service.sendMessage({
+        channelId: dmCreated.channel.id,
+        senderType: 'user',
+        senderName: '黄皮耗子',
+        content: '单聊消息二',
+      });
+      await service.sendMessage({
+        channelId: dmCreated.channel.id,
+        senderType: 'user',
+        senderName: '黄皮耗子',
+        content: '单聊消息三',
+      });
+      await waitMs(25);
+      const dmDispatchesBefore = dispatches.filter((d) => d.sessionId === 'sess-dev-a' && d.prompt.includes('[单聊新消息')).length;
+      busySessions = new Set();
+      await coordinator.flushTaskWakeup('proj-targeted', undefined, 'sess-dev-a');
+      const dmDispatchesAfter = dispatches.filter((d) => d.sessionId === 'sess-dev-a' && d.prompt.includes('[单聊新消息'));
+      assert.equal(dmDispatchesAfter.length, dmDispatchesBefore + 1);
+      const dmPrompt = dmDispatchesAfter[dmDispatchesAfter.length - 1].prompt;
+      assert.ok(dmPrompt.includes('共 3 条'));
+      assert.ok(dmPrompt.includes('单聊消息一'));
+      assert.ok(dmPrompt.includes('单聊消息二'));
+      assert.ok(dmPrompt.includes('单聊消息三'));
+      assert.equal(dmPrompt.includes('未一并注入'), false);
+    } finally {
+      coordinator.stop();
+      db.close();
+    }
+  });
+
+  it('supports beforeId backward pagination and hasMoreBefore across MCP read_group_messages and REST GET /api/group/messages', async () => {
+    const { db, repository } = createMemoryRepository();
+    const service = createGroupChatService({
+      repository,
+      getNodeName: () => 'MacBook',
+      listTaskPtySnapshots: () => [],
+      listAllPtySnapshots: () => [],
+    });
+
+    const app = express();
+    app.use('/api/group', createGroupChatRouter(service));
+    app.use('/mcp/group', createGroupChatMcpRouter(service));
+    const server = http.createServer(app);
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const address = server.address();
+    assert.ok(address && typeof address === 'object');
+    const baseUrl = `http://127.0.0.1:${address.port}`;
+
+    const mcpCall = async (payload: Record<string, unknown>) => {
+      const response = await fetch(`${baseUrl}/mcp/group`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json, text/event-stream',
+        },
+        body: JSON.stringify(payload),
+      });
+      assert.equal(response.status, 200);
+      return response.json() as Promise<any>;
+    };
+
+    try {
+      // 1. Verify MCP tool schema exposes `beforeId`.
+      const listResp = await mcpCall({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'tools/list',
+        params: {},
+      });
+      const tools = listResp.result.tools as Array<{ name: string; inputSchema?: { properties?: Record<string, unknown> } }>;
+      const readTool = tools.find((t) => t.name === 'read_group_messages');
+      assert.ok(readTool?.inputSchema?.properties?.beforeId, 'read_group_messages MCP schema must expose beforeId');
+
+      // 2. Seed 5 messages into a dedicated project group channel.
+      const { channel: proj } = service.ensureProjectGroupChannel({
+        projectId: 'proj-paging',
+        projectTitle: '翻页测试项目',
+        members: [],
+      });
+      const insertedIds: number[] = [];
+      for (let i = 1; i <= 5; i += 1) {
+        const res = await service.sendMessage({
+          channelId: proj.id,
+          senderType: 'user',
+          senderName: '黄皮耗子',
+          content: `历史消息-${i}`,
+        });
+        insertedIds.push(res.message.id);
+      }
+
+      // 3. Page 1 backward from message #5 with limit=2 -> returns [msg3, msg4] in id ASC order, hasMoreBefore=true.
+      const page1Resp = await mcpCall({
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'tools/call',
+        params: {
+          name: 'read_group_messages',
+          arguments: {
+            channelId: proj.id,
+            beforeId: insertedIds[4],
+            limit: 2,
+          },
+        },
+      });
+      const page1 = JSON.parse(page1Resp.result.content[0].text);
+      assert.deepEqual(
+        page1.messages.map((m: { id: number }) => m.id),
+        [insertedIds[2], insertedIds[3]],
+      );
+      assert.equal(page1.hasMore, true);
+      assert.equal(page1.hasMoreBefore, true);
+
+      // 4. Page 2 backward from earliest returned message (#3) with limit=2 -> returns [msg1, msg2], hasMoreBefore=false.
+      const page2Resp = await mcpCall({
+        jsonrpc: '2.0',
+        id: 3,
+        method: 'tools/call',
+        params: {
+          name: 'read_group_messages',
+          arguments: {
+            channelId: proj.id,
+            beforeId: page1.messages[0].id,
+            limit: 2,
+          },
+        },
+      });
+      const page2 = JSON.parse(page2Resp.result.content[0].text);
+      assert.deepEqual(
+        page2.messages.map((m: { id: number }) => m.id),
+        [insertedIds[0], insertedIds[1]],
+      );
+      assert.equal(page2.hasMore, false);
+      assert.equal(page2.hasMoreBefore, false);
+
+      // 5. Verify REST GET /api/group/messages?beforeId=... returns the exact same backward page & hasMoreBefore.
+      const restResp = await fetch(
+        `${baseUrl}/api/group/messages?channelId=${encodeURIComponent(proj.id)}&beforeId=${insertedIds[4]}&limit=2`,
+        {
+          headers: {
+            'X-Dispatch-Token': getOrCreateLocalDispatchToken(),
+          },
+        },
+      );
+      assert.equal(restResp.status, 200);
+      const restData = (await restResp.json()) as {
+        messages: Array<{ id: number }>;
+        hasMore: boolean;
+        hasMoreBefore: boolean;
+      };
+      assert.deepEqual(
+        restData.messages.map((m) => m.id),
+        [insertedIds[2], insertedIds[3]],
+      );
+      assert.equal(restData.hasMore, true);
+      assert.equal(restData.hasMoreBefore, true);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      db.close();
+    }
+  });
+});

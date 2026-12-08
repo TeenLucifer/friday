@@ -284,6 +284,7 @@ export type ReadGroupMessagesResult = {
   channelId: string;
   messages: GroupMessageRecord[];
   hasMore: boolean;
+  hasMoreBefore: boolean;
   latestId: number;
   cursor: GroupCursorRecord;
   unreadCount: number;
@@ -3226,6 +3227,10 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
     });
     const avatarLookup = buildAgentAvatarLookup();
     const messages = rawMessages.map((msg) => hydrateMessageAvatar(msg, avatarLookup));
+    const hasMoreBefore =
+      typeof input.sinceId === 'number' && Number.isFinite(input.sinceId)
+        ? (messages.length > 0 && repository.countChannelMessages({ channelId, beforeId: messages[0].id }) > 0)
+        : hasMore;
     const latestId = repository.getLatestMessageId(channelId);
     const excludeSenderTypes: GroupMessageSenderType[] = readerId === USER_READER_ID
       ? ['user']
@@ -3241,6 +3246,7 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
       channelId,
       messages,
       hasMore,
+      hasMoreBefore,
       latestId,
       cursor,
       unreadCount,

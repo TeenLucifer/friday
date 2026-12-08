@@ -913,6 +913,38 @@ export function createGroupChatRepository(resolveDb: () => Database = getConnect
     return Number(row?.latest_id ?? 0);
   };
 
+  const countChannelMessages = (options: {
+    channelId: string;
+    afterId?: number;
+    beforeId?: number;
+    excludeSenderTypes?: GroupMessageSenderType[];
+  }): number => {
+    const db = resolveDb();
+    const channelId = normalizeChannelId(options.channelId);
+    const clauses: string[] = ['channel_id = ?'];
+    const params: unknown[] = [channelId];
+
+    if (typeof options.afterId === 'number' && Number.isFinite(options.afterId)) {
+      clauses.push('id > ?');
+      params.push(Math.max(0, Math.floor(options.afterId)));
+    }
+    if (typeof options.beforeId === 'number' && Number.isFinite(options.beforeId)) {
+      clauses.push('id < ?');
+      params.push(Math.max(0, Math.floor(options.beforeId)));
+    }
+    const excluded = options.excludeSenderTypes ?? [];
+    if (excluded.length > 0) {
+      const placeholders = excluded.map(() => '?').join(', ');
+      clauses.push(`sender_type NOT IN (${placeholders})`);
+      params.push(...excluded);
+    }
+
+    const row = db
+      .prepare(`SELECT COUNT(*) AS count FROM group_messages WHERE ${clauses.join(' AND ')}`)
+      .get(...params) as { count: number } | undefined;
+    return Number(row?.count ?? 0);
+  };
+
   const getCursor = (readerId: string, channelId?: string | null): GroupCursorRecord => {
     const normalizedReader = readerId.trim();
     const normalizedChannel = channelId ? normalizeChannelId(channelId) : undefined;
@@ -1206,6 +1238,7 @@ export function createGroupChatRepository(resolveDb: () => Database = getConnect
     listMessages,
     listLocalMessagesSince,
     getLatestMessageId,
+    countChannelMessages,
     getCursor,
     setCursor,
     countUnread,
