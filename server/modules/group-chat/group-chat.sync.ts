@@ -355,6 +355,11 @@ function parseRemoteMemberRecord(raw: unknown): GroupMemberRecord | null {
     ...(typeof record.ptyKey === 'string' && record.ptyKey.trim() ? { ptyKey: record.ptyKey.trim() } : {}),
     provider,
     sessionLabel: typeof record.sessionLabel === 'string' && record.sessionLabel.trim() ? record.sessionLabel.trim() : null,
+    ...(typeof record.agentId === 'string' && record.agentId.trim() ? { agentId: record.agentId.trim() } : {}),
+    ...(typeof record.mentionId === 'string' && record.mentionId.trim() ? { mentionId: record.mentionId.trim() } : {}),
+    ...(typeof record.avatarPokemonId === 'number' && Number.isInteger(record.avatarPokemonId)
+      ? { avatarPokemonId: record.avatarPokemonId }
+      : {}),
     role,
     mentionHandle: typeof record.mentionHandle === 'string' && record.mentionHandle.trim()
       ? record.mentionHandle.trim()

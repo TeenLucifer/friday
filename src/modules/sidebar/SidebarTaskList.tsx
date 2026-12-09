@@ -376,9 +376,8 @@ export default function SidebarTaskList({
   }, [boundSessionKeys, busySessionIds, projects, searchFilter]);
 
   const pinnedFridayTask = useMemo(() => {
-    const candidate = localFridayTask !== undefined
-      ? localFridayTask
-      : (isRemoteActiveNode ? null : (tasks.find((task) => task.id === COORDINATOR_TASK_ID) ?? null));
+    const fromActiveTasks = tasks.find((task) => task.id === COORDINATOR_TASK_ID) ?? null;
+    const candidate = fromActiveTasks ?? (!isRemoteActiveNode ? (localFridayTask ?? null) : null);
     if (!candidate) return null;
     if (!hasSearchQuery) return candidate;
     const matches = matchesAnyFuzzyField(
@@ -394,7 +393,7 @@ export default function SidebarTaskList({
   }, [hasSearchQuery, isRemoteActiveNode, localFridayTask, normalizedQuery, tasks]);
 
   const selectTaskOnNode = (taskId: string, nodeId?: string) => {
-    const targetNode = taskId === COORDINATOR_TASK_ID ? LOCAL_NODE_ID : (nodeId ?? activeNodeId);
+    const targetNode = normalizeNodeId(nodeId ?? activeNodeId);
     if (setFocusedTask) {
       setFocusedTask(taskId, targetNode);
     } else {
@@ -447,7 +446,8 @@ export default function SidebarTaskList({
   };
 
   const renderFridayCompactRow = (task: WorkbenchTask) => {
-    const hasActiveFridaySession = task.sessions.some((s) => isTerminalSessionActive(s.id, LOCAL_NODE_ID));
+    const fridayNodeId = normalizeNodeId(activeNodeId);
+    const hasActiveFridaySession = task.sessions.some((s) => isTerminalSessionActive(s.id, fridayNodeId));
     const isFridaySelected = hasActiveFridaySession;
     const fallbackRepo = task.repos[0];
     const fridayAvatarStatus: ParticipantLiveStatus | null = task.sessions.some((s) => busySessionIds.has(s.id))
@@ -455,9 +455,9 @@ export default function SidebarTaskList({
       : groupChat?.members
         ? resolveParticipantStatus(
           {
-            key: 'task:local:_friday',
+            key: `task:${fridayNodeId}:_friday`,
             kind: 'owner',
-            nodeId: LOCAL_NODE_ID,
+            nodeId: fridayNodeId,
             taskId: COORDINATOR_TASK_ID,
             label: task.title,
           },
@@ -484,7 +484,7 @@ export default function SidebarTaskList({
           type="button"
           title={`${task.title}（统筹助手 · 置顶）`}
           onClick={() => {
-            selectTaskOnNode(COORDINATOR_TASK_ID, LOCAL_NODE_ID);
+            selectTaskOnNode(COORDINATOR_TASK_ID, fridayNodeId);
             const firstSession = task.sessions[0];
             if (firstSession) {
               const fallbackTitle = sessionTitleById.get(firstSession.id) || firstSession.id.slice(0, 12);
@@ -492,7 +492,7 @@ export default function SidebarTaskList({
               const sessionPayload = displayLabel !== firstSession.id.slice(0, 12)
                 ? { ...firstSession, label: displayLabel }
                 : firstSession;
-              workspaceActions.openTaskSession(sessionPayload, fallbackRepo, COORDINATOR_TASK_ID, LOCAL_NODE_ID);
+              workspaceActions.openTaskSession(sessionPayload, fallbackRepo, COORDINATOR_TASK_ID, fridayNodeId);
             }
           }}
           className="flex shrink-0 items-center gap-1.5 text-left"
@@ -500,7 +500,7 @@ export default function SidebarTaskList({
           <span aria-hidden="true" className="shrink-0">
             <PokemonAvatar
               taskId="_friday"
-              nodeId={LOCAL_NODE_ID}
+              nodeId={fridayNodeId}
               label={task.title}
               size="xs"
               boxClassName="h-[18px] w-[18px]"
@@ -515,7 +515,7 @@ export default function SidebarTaskList({
         <div className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
           {task.sessions.map((session) => {
             const isBusy = busySessionIds.has(session.id);
-            const isSessionActive = isTerminalSessionActive(session.id, LOCAL_NODE_ID);
+            const isSessionActive = isTerminalSessionActive(session.id, fridayNodeId);
             const fallbackTitle = sessionTitleById.get(session.id) || session.id.slice(0, 12);
             const baseTitle = session.label || sessionTitleById.get(session.id) || session.id;
             const displayLabel = session.label || fallbackTitle;
@@ -529,11 +529,11 @@ export default function SidebarTaskList({
                 title={`${baseTitle} · ${session.provider.toUpperCase()}`}
                 onClick={(event) => {
                   event.stopPropagation();
-                  selectTaskOnNode(COORDINATOR_TASK_ID, LOCAL_NODE_ID);
+                  selectTaskOnNode(COORDINATOR_TASK_ID, fridayNodeId);
                   const sessionPayload = displayLabel !== session.id.slice(0, 12)
                     ? { ...session, label: displayLabel }
                     : session;
-                  workspaceActions.openTaskSession(sessionPayload, fallbackRepo, COORDINATOR_TASK_ID, LOCAL_NODE_ID);
+                  workspaceActions.openTaskSession(sessionPayload, fallbackRepo, COORDINATOR_TASK_ID, fridayNodeId);
                 }}
                 className={`inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[10px] leading-tight transition-colors ${
                   isSessionActive
@@ -572,7 +572,7 @@ export default function SidebarTaskList({
                 void groupChat
                   .startDmChannel({
                     toTaskId: COORDINATOR_TASK_ID,
-                    toNodeId: LOCAL_NODE_ID,
+                    toNodeId: fridayNodeId,
                   })
                   .then((channel) => {
                     if (channel) groupChat.openGroupChat(channel.id);

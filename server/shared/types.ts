@@ -1320,6 +1320,8 @@ export type GroupMemberRecord = {
   ptyKey?: string | null;
   provider: string;
   sessionLabel: string | null;
+  agentId?: string | null;
+  mentionId?: string | null;
   avatarPokemonId?: number | null;
   role: GroupMemberRole;
   mentionHandle: string;

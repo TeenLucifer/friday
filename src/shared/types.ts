@@ -562,6 +562,8 @@ export type GroupMemberPtyState = 'running' | 'idle' | 'exited' | 'external_lock
 /** Live session-level participant returned by `GET /api/group/members`. */
 export type GroupMemberRecord = {
   memberId: string;
+  agentId?: string | null;
+  mentionId?: string | null;
   nodeId: string;
   nodeName: string;
   taskId: string;

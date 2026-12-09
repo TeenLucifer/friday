@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 import { getOrCreateLocalDispatchToken } from '@/modules/auth/index.js';
+import { isCommandInPath } from '@/shared/cli-paths.js';
 
 /** Default MCP server identifier for FRIDAY group chat across local coding-agent CLIs. */
 export const GROUP_MCP_SERVER_NAME = 'friday-group';
@@ -30,6 +31,12 @@ export type RegisterLocalMcpOptions = {
   dispatchToken?: string;
   homeDir?: string;
   env?: NodeJS.ProcessEnv;
+  /** Optional explicit config path overrides (e.g. for custom installs or isolated tests). */
+  agyConfigPath?: string;
+  codexConfigPath?: string;
+  claudeConfigPath?: string;
+  /** Optional platform override for PATH lookup (defaults to `process.platform`). */
+  platform?: NodeJS.Platform;
 };
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -277,18 +284,27 @@ export function upsertCodexMcpServerToml(
 
 function registerAgyMcp(options: {
   homeDir: string;
+  env: NodeJS.ProcessEnv;
+  platform: NodeJS.Platform;
+  explicitConfigPath?: string;
   serverName: string;
   url: string;
   dispatchToken: string;
 }): McpClientRegistrationOutcome {
+  const explicitPath = options.explicitConfigPath?.trim();
   const geminiConfigDir = path.join(options.homeDir, '.gemini', 'config');
   const agyCliDir = path.join(options.homeDir, '.gemini', 'antigravity-cli');
   const agyAppDir = path.join(options.homeDir, '.gemini', 'antigravity');
-  const configPath = path.join(geminiConfigDir, 'mcp_config.json');
+  const configPath = explicitPath || path.join(geminiConfigDir, 'mcp_config.json');
 
-  const detected = fs.existsSync(geminiConfigDir) || fs.existsSync(agyCliDir) || fs.existsSync(agyAppDir);
+  const detected =
+    Boolean(explicitPath)
+    || fs.existsSync(geminiConfigDir)
+    || fs.existsSync(agyCliDir)
+    || fs.existsSync(agyAppDir)
+    || isCommandInPath(['agy', 'antigravity-cli'], options.env, options.platform);
   if (!detected) {
-    return { client: 'agy', configPath, status: 'skipped', reason: 'AGY config directory not found' };
+    return { client: 'agy', configPath, status: 'skipped', reason: 'AGY CLI and config directory not found' };
   }
 
   const result = upsertJsonMcpConfigFile({
@@ -307,15 +323,22 @@ function registerAgyMcp(options: {
 function registerCodexMcp(options: {
   homeDir: string;
   env: NodeJS.ProcessEnv;
+  platform: NodeJS.Platform;
+  explicitConfigPath?: string;
   serverName: string;
   url: string;
   dispatchToken: string;
 }): McpClientRegistrationOutcome {
+  const explicitPath = options.explicitConfigPath?.trim();
   const codexHome = options.env.CODEX_HOME?.trim() || path.join(options.homeDir, '.codex');
-  const configPath = path.join(codexHome, 'config.toml');
+  const configPath = explicitPath || path.join(codexHome, 'config.toml');
 
-  if (!fs.existsSync(codexHome)) {
-    return { client: 'codex', configPath, status: 'skipped', reason: 'Codex config directory not found' };
+  const detected =
+    Boolean(explicitPath)
+    || fs.existsSync(codexHome)
+    || isCommandInPath(['codex'], options.env, options.platform);
+  if (!detected) {
+    return { client: 'codex', configPath, status: 'skipped', reason: 'Codex CLI and config directory not found' };
   }
 
   const existing = fs.existsSync(configPath) ? fs.readFileSync(configPath, 'utf8') : '';
@@ -334,15 +357,24 @@ function registerCodexMcp(options: {
 
 function registerClaudeMcp(options: {
   homeDir: string;
+  env: NodeJS.ProcessEnv;
+  platform: NodeJS.Platform;
+  explicitConfigPath?: string;
   serverName: string;
   url: string;
   dispatchToken: string;
 }): McpClientRegistrationOutcome {
-  const configPath = path.join(options.homeDir, '.claude.json');
+  const explicitPath = options.explicitConfigPath?.trim();
+  const configPath = explicitPath || path.join(options.homeDir, '.claude.json');
   const claudeDir = path.join(options.homeDir, '.claude');
 
-  if (!fs.existsSync(configPath) && !fs.existsSync(claudeDir)) {
-    return { client: 'claude', configPath, status: 'skipped', reason: 'Claude config not found' };
+  const detected =
+    Boolean(explicitPath)
+    || fs.existsSync(configPath)
+    || fs.existsSync(claudeDir)
+    || isCommandInPath(['claude'], options.env, options.platform);
+  if (!detected) {
+    return { client: 'claude', configPath, status: 'skipped', reason: 'Claude CLI and config not found' };
   }
 
   const result = upsertJsonMcpConfigFile({
@@ -375,21 +407,49 @@ export function registerGroupChatMcpForLocalClients(
   const normalizedPath = endpointPath.startsWith('/') ? endpointPath : `/${endpointPath}`;
   const homeDir = options.homeDir ?? os.homedir();
   const env = options.env ?? process.env;
+  const platform = options.platform ?? process.platform;
   const url = `http://127.0.0.1:${port}${normalizedPath}`;
   const dispatchToken = options.dispatchToken ?? getOrCreateLocalDispatchToken();
 
   const tasks: Array<{ client: McpClientTarget; run: () => McpClientRegistrationOutcome }> = [
     {
       client: 'agy',
-      run: () => registerAgyMcp({ homeDir, serverName, url, dispatchToken }),
+      run: () =>
+        registerAgyMcp({
+          homeDir,
+          env,
+          platform,
+          explicitConfigPath: options.agyConfigPath,
+          serverName,
+          url,
+          dispatchToken,
+        }),
     },
     {
       client: 'codex',
-      run: () => registerCodexMcp({ homeDir, env, serverName, url, dispatchToken }),
+      run: () =>
+        registerCodexMcp({
+          homeDir,
+          env,
+          platform,
+          explicitConfigPath: options.codexConfigPath,
+          serverName,
+          url,
+          dispatchToken,
+        }),
     },
     {
       client: 'claude',
-      run: () => registerClaudeMcp({ homeDir, serverName, url, dispatchToken }),
+      run: () =>
+        registerClaudeMcp({
+          homeDir,
+          env,
+          platform,
+          explicitConfigPath: options.claudeConfigPath,
+          serverName,
+          url,
+          dispatchToken,
+        }),
     },
   ];
 

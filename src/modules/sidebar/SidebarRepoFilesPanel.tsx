@@ -150,12 +150,13 @@ export default function SidebarRepoFilesPanel({
 
   // Pass explicit path when targetProject uses an ancestor projectId (e.g. D:/workbench) or a remote node.
   const statusRequestPath = useMemo(() => {
-    if (isRemoteTarget) return target.path;
+    const normalizedPath = target.path.startsWith('\\\\') ? target.path : target.path.replace(/\\/g, '/');
+    if (isRemoteTarget) return normalizedPath;
     const matchedExact = projects.some(
       (project) => project.projectId === targetProject.projectId
         && normalizePathKey(project.fullPath || project.path || '') === normalizePathKey(target.path),
     );
-    return matchedExact ? undefined : target.path;
+    return matchedExact ? undefined : normalizedPath;
   }, [isRemoteTarget, projects, target.path, targetProject.projectId]);
 
   useEffect(() => {

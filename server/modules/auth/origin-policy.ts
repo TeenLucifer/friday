@@ -70,15 +70,40 @@ export function isPrivateOrLanHostname(hostname: string): boolean {
   const normalized = stripIpv6Brackets(hostname.trim().toLowerCase());
   if (!normalized) return false;
   if (PRIVATE_IPV4_REGEX.test(normalized)) {
-    return true;
+    return normalized.split('.').every((part) => Number(part) <= 255);
   }
   if (normalized.endsWith('.local') && normalized.length > '.local'.length) {
     return true;
   }
-  if (normalized.startsWith('fc') || normalized.startsWith('fd') || normalized.startsWith('fe80:')) {
+  if (/^(?:f[cd][0-9a-f]{2}:|fe[89ab][0-9a-f]:)/i.test(normalized)) {
     return true;
   }
   return false;
+}
+
+/** Returns true for direct peer IP addresses in private/LAN ranges (RFC1918, CGNAT/Tailscale, IPv6 ULA/link-local). */
+export function isPrivateOrLanAddress(address: unknown): boolean {
+  if (typeof address !== 'string') return false;
+  let normalized = stripIpv6Brackets(address.trim().toLowerCase());
+  if (!normalized) return false;
+  const zoneIdx = normalized.indexOf('%');
+  if (zoneIdx !== -1) {
+    normalized = normalized.slice(0, zoneIdx);
+  }
+  if (normalized.startsWith('::ffff:')) {
+    normalized = normalized.slice('::ffff:'.length);
+  }
+  if (isLoopbackAddress(normalized)) {
+    return false;
+  }
+  if (PRIVATE_IPV4_REGEX.test(normalized)) {
+    return normalized.split('.').every((part) => Number(part) <= 255);
+  }
+  return /^(?:f[cd][0-9a-f]{2}:|fe[89ab][0-9a-f]:)/i.test(normalized);
+}
+
+function parseBooleanEnvFlag(raw: string | undefined): boolean {
+  return typeof raw === 'string' && raw.trim().toLowerCase() === 'true';
 }
 
 /** Normalizes an HTTP `Host` header into `{ host, hostname }`, returning null if malformed. */
@@ -200,15 +225,22 @@ export function createStrictCorsOptionsDelegate(
 
 /**
  * Validates whether `/api/auth/status` may automatically issue a local JWT:
- * requires loopback peer address, no `X-Forwarded-For`, allowed `Origin` (if present),
- * and `Sec-Fetch-Site !== 'cross-site'`.
+ * requires loopback peer address (or private/LAN peer address when `allowLanAutoAuth` /
+ * `FRIDAY_LAN_AUTO_AUTH=true` is explicitly enabled), no `X-Forwarded-For`, allowed `Origin`
+ * (if present), allowed `Host` (if present), and `Sec-Fetch-Site !== 'cross-site'`.
  */
 export function isAllowedLocalAutoAuthRequest(
   req: Pick<IncomingMessage, 'headers' | 'socket'> & { ip?: string },
-  options: { allowedOriginsEnv?: string | null } = {},
+  options: {
+    allowedOriginsEnv?: string | null;
+    allowLanAutoAuth?: boolean;
+  } = {},
 ): { ok: true } | { ok: false; code: string; message: string } {
   const remoteAddress = req.socket?.remoteAddress ?? req.ip;
-  if (!isLoopbackAddress(remoteAddress)) {
+  const allowLanAutoAuth = options.allowLanAutoAuth ?? parseBooleanEnvFlag(process.env.FRIDAY_LAN_AUTO_AUTH);
+  const isLoopbackPeer = isLoopbackAddress(remoteAddress);
+  const isLanPeer = allowLanAutoAuth && isPrivateOrLanAddress(remoteAddress);
+  if (!isLoopbackPeer && !isLanPeer) {
     return {
       ok: false,
       code: 'AUTH_LOOPBACK_REQUIRED',
@@ -258,6 +290,56 @@ export function isAllowedLocalAutoAuthRequest(
         ok: false,
         code: 'AUTH_HOST_FORBIDDEN',
         message: 'Host header is not permitted for automatic local authentication.',
+      };
+    }
+  }
+
+  return { ok: true };
+}
+
+/**
+ * Validates whether `POST /api/auth/token-login` may exchange the host's `node-token` for a JWT:
+ * allows non-loopback LAN/remote peers while still enforcing `Sec-Fetch-Site !== 'cross-site'`,
+ * FRIDAY's strict `Origin` whitelist, and `Host` validation against DNS rebinding.
+ */
+export function isAllowedTokenLoginRequest(
+  req: Pick<IncomingMessage, 'headers'>,
+  options: { allowedOriginsEnv?: string | null } = {},
+): { ok: true } | { ok: false; code: string; message: string } {
+  const secFetchSite = readHeaderValue(req.headers['sec-fetch-site']).toLowerCase();
+  if (secFetchSite === 'cross-site') {
+    return {
+      ok: false,
+      code: 'AUTH_CROSS_SITE_FORBIDDEN',
+      message: 'Cross-site requests are not permitted for token login.',
+    };
+  }
+
+  const origin = readHeaderValue(req.headers.origin);
+  const requestHost = readHeaderValue(req.headers.host);
+  if (origin && !isAllowedOrigin(origin, { requestHost, allowedOriginsEnv: options.allowedOriginsEnv })) {
+    return {
+      ok: false,
+      code: 'AUTH_ORIGIN_FORBIDDEN',
+      message: 'Origin is not allowed for token login.',
+    };
+  }
+
+  if (requestHost) {
+    const normalizedHost = normalizeHostHeader(requestHost);
+    const allowedHosts = getAllowedOriginHosts(parseAllowedOriginsEnv(options.allowedOriginsEnv));
+    if (
+      !normalizedHost
+      || (
+        !isLoopbackHostname(normalizedHost.hostname)
+        && !isPrivateOrLanHostname(normalizedHost.hostname)
+        && !allowedHosts.has(normalizedHost.host)
+      )
+    ) {
+      return {
+        ok: false,
+        code: 'AUTH_HOST_FORBIDDEN',
+        message: 'Host header is not permitted for token login.',
       };
     }
   }

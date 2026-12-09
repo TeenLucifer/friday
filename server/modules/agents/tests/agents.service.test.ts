@@ -14,6 +14,7 @@ import {
   inferLegacyAgentRole,
   resolveDeterministicPokemonId,
 } from '@/modules/agents/index.js';
+import { slugifyAgentId } from '@/modules/agents/agents.service.js';
 import {
   createWorkbenchAgentsRepository,
   createWorkbenchTasksRepository,
@@ -789,6 +790,7 @@ describe('FRIDAY 2.0 agents module (legacy backfill, workspace files, CRUD & rem
       nodeName: 'MacBook-Pro',
       broadcast: (payload) => broadcasts.push(payload),
       listAllPtySnapshots: () => [],
+      ensureClaudeProjectTrusted: () => true,
       collectSessionTokens: async ({ provider, sessionId }) => {
         const key = `${provider}:${sessionId}`;
         return tokenLedger.has(key) ? tokenLedger.get(key)! : null;
@@ -984,6 +986,323 @@ describe('FRIDAY 2.0 agents module (legacy backfill, workspace files, CRUD & rem
       assert.equal(eeveeJson.fromPokemonId, 133);
       assert.equal(eeveeJson.toPokemonId, 197);
       assert.equal(eeveeJson.agent.avatarPokemonId, 197);
+    } finally {
+      await server.close();
+      db.close();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('prevents Chinese+digit slug degradation in slugifyAgentId and pre-trusts Claude workspace on createAgent/updateAgent', async () => {
+    // 1. Chinese + digit names must NOT degrade to pure digits like "2" or "123".
+    const xiaoxin2 = slugifyAgentId('小新2号');
+    const eng2 = slugifyAgentId('工程 2 号');
+    const test123 = slugifyAgentId('测试123');
+    const shortMixed = slugifyAgentId('小新A');
+    const pureChinese = slugifyAgentId('小新');
+
+    assert.match(xiaoxin2, /^agent-[0-9a-f]{6}$/);
+    assert.match(eng2, /^agent-[0-9a-f]{6}$/);
+    assert.match(test123, /^agent-[0-9a-f]{6}$/);
+    assert.match(shortMixed, /^agent-[0-9a-f]{6}$/);
+    assert.match(pureChinese, /^agent-[0-9a-f]{6}$/);
+    assert.notEqual(xiaoxin2, eng2, 'distinct Chinese+digit names must produce distinct fallback slugs');
+    assert.equal(slugifyAgentId('小新2号'), xiaoxin2, 'fallback slug should be deterministic for the same name');
+
+    // Normal ASCII slugs remain preserved.
+    assert.equal(slugifyAgentId('fe-specialist'), 'fe-specialist');
+    assert.equal(slugifyAgentId('QA'), 'qa');
+    assert.equal(slugifyAgentId('Friday High'), 'friday-high');
+
+    // 2. Creating a claude agent calls ensureClaudeProjectTrusted(launchCwd); agy does not.
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'friday-agents-claude-trust-'));
+    const customCwd = path.join(root, 'custom-claude-cwd');
+    fs.mkdirSync(customCwd, { recursive: true });
+    const { db, agentsRepository, tasksRepository } = createMemoryRepos();
+    const trustedDirs: string[] = [];
+
+    try {
+      const service = createAgentsService({
+        workbenchRoot: root,
+        agentsRepository,
+        tasksRepository,
+        broadcast: () => undefined,
+        listAllPtySnapshots: () => [],
+        ensureClaudeProjectTrusted: (cwd) => {
+          trustedDirs.push(cwd);
+          return true;
+        },
+      });
+
+      const agyAgent = await service.createAgent({
+        name: '小新2号',
+        provider: 'agy',
+      });
+      assert.match(agyAgent.id, /^agent-[0-9a-f]{6}$/);
+      assert.equal(trustedDirs.length, 0);
+
+      const claudeAgent = await service.createAgent({
+        name: '工程 2 号',
+        provider: 'claude',
+        launchCwd: customCwd,
+      });
+      assert.match(claudeAgent.id, /^agent-[0-9a-f]{6}$/);
+      assert.notEqual(claudeAgent.id, agyAgent.id);
+      assert.ok(trustedDirs.includes(path.resolve(customCwd)));
+      assert.ok(trustedDirs.includes(path.resolve(claudeAgent.workspaceDir)));
+
+      // Switching an existing agent to claude also pre-trusts its launchCwd.
+      trustedDirs.length = 0;
+      await service.updateAgent(agyAgent.id, { provider: 'claude' });
+      assert.deepEqual(trustedDirs, [path.resolve(agyAgent.launchCwd)]);
+    } finally {
+      db.close();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('auto-bootstraps default local coordinator (_friday) on fresh zero-session nodes, falls back on archived conflict, and never duplicates active coordinators', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'friday-agents-ensure-coord-'));
+    const { db, agentsRepository, tasksRepository } = createMemoryRepos();
+    try {
+      const service = createAgentsService({
+        workbenchRoot: root,
+        agentsRepository,
+        tasksRepository,
+        nodeName: 'Win-Fresh-Node',
+        broadcast: () => undefined,
+        listAllPtySnapshots: () => [],
+      });
+
+      // 1. Fresh zero-session node: backfillLegacySessions auto-bootstraps active `_friday` coordinator.
+      const firstBackfill = await service.backfillLegacySessions();
+      assert.deepEqual(firstBackfill.createdAgentIds, ['_friday']);
+
+      const coord = await service.readAgent('_friday');
+      assert.ok(coord);
+      assert.equal(coord.id, '_friday');
+      assert.equal(coord.name, '星期五');
+      assert.equal(coord.role, '总控');
+      assert.equal(coord.provider, 'agy');
+      assert.equal(coord.avatarPokemonId, null);
+      assert.equal(coord.sessionId, null);
+      assert.equal(coord.status, 'active');
+      assert.equal(coord.launchCwd, path.join(root, 'tasks', '_friday'));
+      assert.ok(fs.existsSync(path.join(coord.workspaceDir, 'AGENTS.md')));
+      assert.ok(fs.existsSync(path.join(coord.workspaceDir, 'memory.md')));
+
+      // 2. Repeated calls are strictly idempotent (zero duplicates).
+      const secondBackfill = await service.backfillLegacySessions();
+      assert.deepEqual(secondBackfill.createdAgentIds, []);
+      const ensuredAgain = await service.ensureLocalCoordinatorAgent();
+      assert.equal(ensuredAgain.created, false);
+      assert.equal(ensuredAgain.agent.id, '_friday');
+      assert.equal(agentsRepository.listAgents({ includeArchived: true }).length, 1);
+
+      // 3. Conflict fallback: archiving `_friday` causes ensureLocalCoordinatorAgent() to create `friday` with avatarPokemonId=null.
+      await service.updateAgent('_friday', { status: 'archived' });
+      const fallbackCoord = await service.ensureLocalCoordinatorAgent();
+      assert.equal(fallbackCoord.created, true);
+      assert.equal(fallbackCoord.agent.id, 'friday');
+      assert.equal(fallbackCoord.agent.role, '总控');
+      assert.equal(fallbackCoord.agent.avatarPokemonId, null);
+      assert.equal(fallbackCoord.agent.sessionId, null);
+
+      // 4. Existing active coordinator (e.g. Mac `friday-high` with #493) stays intact with ZERO duplicates.
+      const macRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'friday-agents-mac-coord-'));
+      const macRepos = createMemoryRepos();
+      try {
+        const macService = createAgentsService({
+          workbenchRoot: macRoot,
+          agentsRepository: macRepos.agentsRepository,
+          tasksRepository: macRepos.tasksRepository,
+          nodeName: 'Mac-Hub',
+          broadcast: () => undefined,
+          listAllPtySnapshots: () => [],
+        });
+        await macService.createAgent({
+          id: 'friday-high',
+          name: '星期五 · high',
+          role: '总控',
+          provider: 'agy',
+          avatarPokemonId: 493,
+          sessionId: 'mac-high-sess',
+        });
+
+        const macBackfill = await macService.backfillLegacySessions();
+        assert.deepEqual(macBackfill.createdAgentIds, []);
+        const macCoord = await macService.ensureLocalCoordinatorAgent();
+        assert.equal(macCoord.created, false);
+        assert.equal(macCoord.agent.id, 'friday-high');
+        assert.equal(macCoord.agent.avatarPokemonId, 493);
+        assert.equal(macRepos.agentsRepository.listAgents({ includeArchived: true }).length, 1);
+      } finally {
+        macRepos.db.close();
+        fs.rmSync(macRoot, { recursive: true, force: true });
+      }
+    } finally {
+      db.close();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('supports coordinator first-pick avatar + lifelong lock, POST /:agentId/reset-session, and DELETE /:agentId for archived agents only', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'friday-agents-v210-lifecycle-'));
+    const { db, agentsRepository, tasksRepository } = createMemoryRepos();
+    const broadcasts: Array<Record<string, unknown>> = [];
+    const stoppedPtys: Array<{ provider: string; sessionId: string }> = [];
+
+    tasksRepository.createTask({
+      id: '_friday',
+      title: '星期五',
+      taskDir: path.join(root, 'tasks', '_friday'),
+      sessions: [{ provider: 'agy', id: 'coord-sess-1', label: 'main' }],
+    });
+    tasksRepository.createTask({
+      id: 'proj-v210',
+      title: 'v2.1.0 收口项目',
+      taskDir: path.join(root, 'tasks', 'proj-v210'),
+      sessions: [{ provider: 'agy', id: 'coord-sess-1', label: 'pm' }],
+    });
+    tasksRepository.createTask({
+      id: 'sub-task-1',
+      title: '分配给员工的子任务',
+      parentId: 'proj-v210',
+      assigneeAgentId: 'win-coord-custom',
+      taskDir: path.join(root, 'tasks', 'proj-v210'),
+    });
+
+    const service = createAgentsService({
+      workbenchRoot: root,
+      agentsRepository,
+      tasksRepository,
+      nodeName: 'Mac-Test',
+      broadcast: (payload) => broadcasts.push(payload),
+      listAllPtySnapshots: () => [],
+      stopManagedPtyForSession: (input) => {
+        stoppedPtys.push(input);
+        return true;
+      },
+    });
+
+    const app = express();
+    app.use(express.json());
+    app.use('/api/agents', createAgentsRouter(service));
+    const server = await startHttpServer(app);
+
+    try {
+      // 1. Auto-bootstrapped coordinator starts with avatarPokemonId=null; createAgent(role='总控') also defaults to null unless explicit.
+      const ensured = await service.ensureLocalCoordinatorAgent();
+      assert.equal(ensured.agent.avatarPokemonId, null);
+
+      const customCoordRes = await fetch(`${server.baseUrl}/api/agents`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: 'win-coord-custom',
+          name: 'Win 总控',
+          role: '总控',
+          provider: 'agy',
+          sessionId: 'coord-sess-1',
+          initialProjects: [{ projectId: 'proj-v210', memberRole: 'pm' }],
+        }),
+      });
+      assert.equal(customCoordRes.status, 201);
+      const customCoordJson = (await customCoordRes.json()) as { agent: AgentRecord };
+      assert.equal(customCoordJson.agent.avatarPokemonId, null);
+
+      const explicitLegendaryRes = await fetch(`${server.baseUrl}/api/agents`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: 'dialga-coord',
+          name: '帝牙卢卡总控',
+          role: '总控',
+          provider: 'agy',
+          avatarPokemonId: 483,
+        }),
+      });
+      assert.equal(explicitLegendaryRes.status, 201);
+      const explicitLegendaryJson = (await explicitLegendaryRes.json()) as { agent: AgentRecord };
+      assert.equal(explicitLegendaryJson.agent.avatarPokemonId, 483);
+
+      // 2. First-pick PATCH when avatarPokemonId === null accepts any valid 1..1025 (including legendary #484);
+      //    subsequent PATCH attempting to change it is blocked by 400 AVATAR_LOCKED!
+      const firstPickRes = await fetch(`${server.baseUrl}/api/agents/win-coord-custom`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ avatarPokemonId: 484 }),
+      });
+      assert.equal(firstPickRes.status, 200);
+      const firstPickJson = (await firstPickRes.json()) as { agent: AgentRecord };
+      assert.equal(firstPickJson.agent.avatarPokemonId, 484);
+
+      const secondPickRes = await fetch(`${server.baseUrl}/api/agents/win-coord-custom`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ avatarPokemonId: 487 }),
+      });
+      assert.equal(secondPickRes.status, 400);
+      const secondPickJson = (await secondPickRes.json()) as { code?: string };
+      assert.equal(secondPickJson.code, 'AVATAR_LOCKED');
+
+      // 3. Seed EXP tokens & verify POST /:agentId/reset-session stops PTY, clears sessionId, unbinds task sessions,
+      //    broadcasts agents_updated + tasks_updated, and preserves EXP/avatar/projects/workspace files.
+      agentsRepository.recordSessionTokens('win-coord-custom', 'coord-sess-1', 42_000, 'local');
+      broadcasts.length = 0;
+
+      const resetRes = await fetch(`${server.baseUrl}/api/agents/win-coord-custom/reset-session`, {
+        method: 'POST',
+      });
+      assert.equal(resetRes.status, 200);
+      const resetJson = (await resetRes.json()) as { ok: boolean; agent: AgentRecord };
+      assert.equal(resetJson.ok, true);
+      assert.equal(resetJson.agent.sessionId, null);
+      assert.equal(resetJson.agent.expTokens, 42_000);
+      assert.equal(resetJson.agent.avatarPokemonId, 484);
+      assert.equal(resetJson.agent.projects?.length, 1);
+      assert.deepEqual(stoppedPtys, [{ provider: 'agy', sessionId: 'coord-sess-1' }]);
+      assert.equal(tasksRepository.getTask('_friday')?.sessions.length, 0);
+      assert.equal(tasksRepository.getTask('proj-v210')?.sessions.length, 0);
+      assert.ok(broadcasts.some((b) => b.type === 'agents_updated' && b.agentId === 'win-coord-custom'));
+      assert.ok(broadcasts.some((b) => b.type === 'tasks_updated'));
+      assert.ok(fs.existsSync(path.join(resetJson.agent.workspaceDir, 'AGENTS.md')));
+      assert.ok(fs.existsSync(path.join(resetJson.agent.workspaceDir, 'memory.md')));
+
+      // 4. DELETE /:agentId refuses active agent with 400 AGENT_MUST_BE_ARCHIVED_BEFORE_DELETE.
+      const deleteActiveRes = await fetch(`${server.baseUrl}/api/agents/win-coord-custom`, {
+        method: 'DELETE',
+      });
+      assert.equal(deleteActiveRes.status, 400);
+      const deleteActiveJson = (await deleteActiveRes.json()) as { code?: string };
+      assert.equal(deleteActiveJson.code, 'AGENT_MUST_BE_ARCHIVED_BEFORE_DELETE');
+      assert.ok(agentsRepository.getAgent('win-coord-custom'));
+
+      // 5. After archiving, DELETE /:agentId succeeds (200), cleans DB references, broadcasts agents_updated,
+      //    and preserves workspace files on disk!
+      const archiveRes = await fetch(`${server.baseUrl}/api/agents/win-coord-custom`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ status: 'archived' }),
+      });
+      assert.equal(archiveRes.status, 200);
+
+      broadcasts.length = 0;
+      const deleteArchivedRes = await fetch(`${server.baseUrl}/api/agents/win-coord-custom`, {
+        method: 'DELETE',
+      });
+      assert.equal(deleteArchivedRes.status, 200);
+      const deleteArchivedJson = (await deleteArchivedRes.json()) as { ok: boolean; agentId: string };
+      assert.deepEqual(deleteArchivedJson, { ok: true, agentId: 'win-coord-custom' });
+      assert.equal(agentsRepository.getAgent('win-coord-custom'), null);
+      assert.equal(
+        agentsRepository.listProjectMembers({ projectId: 'proj-v210', includeUnbound: true }).length,
+        0,
+      );
+      assert.equal(tasksRepository.getTask('sub-task-1')?.assigneeAgentId, null);
+      assert.ok(broadcasts.some((b) => b.type === 'agents_updated' && b.agentId === 'win-coord-custom'));
+      assert.ok(fs.existsSync(path.join(resetJson.agent.workspaceDir, 'AGENTS.md')));
+      assert.ok(fs.existsSync(path.join(resetJson.agent.workspaceDir, 'memory.md')));
     } finally {
       await server.close();
       db.close();

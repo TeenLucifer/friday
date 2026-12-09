@@ -115,6 +115,53 @@ export const USER_RESERVED_POKEMON_ID = 25;
 export const FRIDAY_POKEMON_ID = 493;
 export const USER_AVATAR_SRC = '/avatars/user-pikachu.jpg';
 
+/**
+ * Curated Pokédex Easter-egg titles (legendaries, mythicals, and beloved community memes)
+ * rendered as subtle gold/amber badges beside avatars whose resolved Pokémon ID matches.
+ */
+export const POKEMON_EASTER_EGG_TITLES: Readonly<Record<number, string>> = {
+  // 神兽 / 幻兽
+  493: '创世神',
+  483: '时间神',
+  484: '空间神',
+  487: '冥王龙',
+  384: '天空之龙',
+  383: '不会飞',
+  382: '胖头鱼',
+  150: '初代战神',
+  151: '万灵之祖',
+  249: '海神',
+  250: '虹色之翼',
+  491: '噩梦神',
+  888: '剑之王',
+  385: '许愿星',
+  // 人气 / 玩梗
+  25: '皮神',
+  6: '老喷',
+  54: '头痛大师',
+  79: '反射弧三秒',
+  94: '笑面影王',
+  129: '水溅跃大师',
+  132: '万能替身',
+  143: '躺平之王',
+  202: '反拳之神',
+  399: '秘传工具人',
+  445: '地龙',
+  448: '波导勇者',
+  658: '蛙神',
+  727: '宇宙第一虎',
+  778: '画皮小可爱',
+  987: '环境之神',
+};
+
+/** Returns the curated Easter-egg title for a Pokédex ID (#1-#1025), or null when none is configured. */
+export function getPokemonEasterEggTitle(pokemonId?: number | null): string | null {
+  if (typeof pokemonId !== 'number' || !Number.isInteger(pokemonId)) {
+    return null;
+  }
+  return POKEMON_EASTER_EGG_TITLES[pokemonId] ?? null;
+}
+
 const RESERVED_POKEMON_IDS = new Set<number>([USER_RESERVED_POKEMON_ID, FRIDAY_POKEMON_ID]);
 
 export const FRIDAY_POKEMON: PokemonAvatarSpec = {
@@ -182,8 +229,8 @@ export function hashAvatarKey(input: string): number {
 
 /**
  * Resolves the canonical Pokémon avatar for an agent session or task.
- * - `_friday` ALWAYS maps to Arceus (`#493`) regardless of `sessionId` so all Friday sessions
- *   (`high` / `medium` / `fast`) share the unified Arceus emblem across every surface.
+ * - Whenever a valid `explicitPokemonId` (#1-#1025) is provided, it ALWAYS takes priority (including for `_friday` coordinators).
+ * - Otherwise `_friday` defaults to Arceus (`#493`) as its fallback emblem.
  * - For all other tasks, when `sessionId` is present, hashes `(nodeId, sessionId)` so 1 session = 1
  *   dedicated Pokémon from the 1,023-Pokémon pool (excluding boss Pikachu `#25` and Arceus `#493`).
  * - Otherwise falls back to `(nodeId, taskId)` for task-level or unassigned records.

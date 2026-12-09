@@ -35,11 +35,12 @@ export const DEFAULT_GLOBAL_AGENT_TEMPLATE_CONTENT = [
   '   - 领到多步或独立研发需求时，由执行 Agent 自主调用 `create_task`（传入 `parentId` 与 `assigneeAgentId`）拆解子任务、用 `update_task` 登记进度与勾选题单；**几分钟的小微调不刷屏建碎片卡片**；',
   '   - 自测验证完成后将状态推进到 **`in_review`（待验收）**（5 态流转：`todo` → `in_progress` → `in_review` → `done`），关键产出用 `attach_task_artifact` 挂载；',
   '   - **项目结项沉淀**：项目结项时将改动清单、关键决策与排查入口沉淀进项目目录文档（如 `SUMMARY.md`），并将跨项目可复用经验沉淀进个人 `memory.md`。',
-  '3. **透明沟通规范（`friday-group` MCP · 项目群优先）**：',
-  '   - **项目群优先**：凡属于具体项目的派活、进度同步、验收汇报与跨人协作，一律优先发到对应项目专属群（`channelId="project:<nodeId>:<taskId>"`），并在正文 `@成员名` 或在 `mentions` 传目标成员精准唤醒对应同事（不 `@` 具体人时默认唤醒项目 PM），务必携带你的 `sessionId`；',
-  '   - **工作总群**：`channelId="group"` 用于跨项目全局同步、重要结论汇报或需要老板拍板（仅自动唤醒总控 `_friday`）；',
+  '3. **透明沟通规范（`friday-group` MCP · 项目群优先 · 结构化 @）**：',
+  '   - **结构化唤醒铁律**：正文里手打 `@名字` 仅作展示，**不会触发唤醒或通知**！如需唤醒同事或提醒用户，必须在 `send_group_message` 的 `mentions` 参数传入结构化 ID（`agent:<nodeId>:<agentId>`、`session:<nodeId>:<taskId>:<sessionId>`、`<nodeId>:<taskId>:<sessionId>`、`task:<nodeId>:<taskId>`，从 `list_group_members` 的 `mentionId` 或频道成员列表获取；裸显示名会被服务端 `400` 拒绝）；',
+  '   - **项目群优先**：凡属于具体项目的派活、进度同步、验收汇报与跨人协作，一律优先发到对应项目专属群（`channelId="project:<uuid>"`），在 `mentions` 传目标同事结构化 ID（或 `"all"` 通知全员）精准唤醒（不传 `mentions` 时默认唤醒项目 PM），务必携带你的 `sessionId`；',
+  '   - **工作总群**：`channelId="group"` 用于跨项目全局同步与重要结论汇报；多机总控对等，总群不传 `mentions` 时不会自动唤醒任何一台机器的星期五，需唤醒指定节点总控请显式传入对方结构化 ID；',
   '   - **透明单聊**：`dm:...` / `toTaskId` 仅用于不属于具体项目的零散私事或无项目群场景；',
-  '   - 仅在需要老板拍板、审批或存在阻塞异常时才 `@用户` 或设置 `needsUserAttention=true`。',
+  '   - 仅在需要用户拍板、审批或存在阻塞异常时，才在 `mentions` 传入 `"user:local"` 或设置 `needsUserAttention=true`。',
 ].join('\n');
 
 /** Default 3 core role templates seeded once on fresh/upgraded installations. */
@@ -530,6 +531,35 @@ export function createWorkbenchAgentsRepository(resolveDb: () => Database = getC
     );
 
     return getAgent(id);
+  };
+
+  /**
+   * Permanently deletes an agent row and its DB references (`workbench_project_members`,
+   * `workbench_tasks.assignee_agent_id = NULL`) inside a single transaction without touching disk files.
+   */
+  const deleteAgent = (agentId: string, nodeId?: string): boolean => {
+    const db = resolveDb();
+    const nId = normalizeNodeId(nodeId);
+    const cleanId = agentId.trim();
+    if (!cleanId) return false;
+
+    const runTx = db.transaction(() => {
+      if (hasTable(db, 'workbench_project_members')) {
+        db.prepare(
+          'DELETE FROM workbench_project_members WHERE agent_id = ? AND agent_node_id = ?',
+        ).run(cleanId, nId);
+      }
+      if (hasTable(db, 'workbench_tasks')) {
+        db.prepare(
+          'UPDATE workbench_tasks SET assignee_agent_id = NULL WHERE node_id = ? AND assignee_agent_id = ?',
+        ).run(nId, cleanId);
+      }
+      const info = db
+        .prepare('DELETE FROM workbench_agents WHERE id = ? AND node_id = ?')
+        .run(cleanId, nId);
+      return info.changes > 0;
+    });
+    return runTx();
   };
 
   /**
@@ -1095,6 +1125,7 @@ export function createWorkbenchAgentsRepository(resolveDb: () => Database = getC
     listAgents,
     createAgent,
     updateAgent,
+    deleteAgent,
     recordSessionTokens,
     hasProjectMembershipRecord,
     bindProjectMember,

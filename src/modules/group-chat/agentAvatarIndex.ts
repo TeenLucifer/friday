@@ -143,6 +143,25 @@ export function buildAgentAvatarIndex(agents: readonly AgentAvatarSourceRecord[]
   return { byAgentId, bySessionId, metaByAgentId, metaBySessionId };
 }
 
+function findActiveCoordinatorMetaForNode(
+  normNode: string,
+  metaByAgentId?: ReadonlyMap<string, AuthoritativeAgentMeta>,
+): AuthoritativeAgentMeta | null {
+  if (!metaByAgentId || metaByAgentId.size === 0) return null;
+  let fallback: AuthoritativeAgentMeta | null = null;
+  for (const meta of metaByAgentId.values()) {
+    if (meta.nodeId !== normNode) continue;
+    if (meta.status === 'archived') continue;
+    const isCoordinator = meta.role === '总控'
+      || meta.id === COORDINATOR_TASK_ID
+      || meta.primaryProjectId === COORDINATOR_TASK_ID;
+    if (!isCoordinator) continue;
+    if (meta.alive) return meta;
+    if (!fallback) fallback = meta;
+  }
+  return fallback;
+}
+
 /** Looks up full-network authoritative agent metadata (`name`, `sessionId`, `role`, `avatarPokemonId`) for a local or remote agent/session/task. */
 export function lookupAuthoritativeAgentMeta(
   target: {
@@ -177,6 +196,9 @@ export function lookupAuthoritativeAgentMeta(
     if (taskId) {
       const matched = metaByAgentId.get(`${normNode}:${taskId}`);
       if (matched) return matched;
+      if (taskId === COORDINATOR_TASK_ID) {
+        return findActiveCoordinatorMetaForNode(normNode, metaByAgentId);
+      }
     }
   }
   return null;
@@ -211,6 +233,12 @@ export function lookupAuthoritativeAvatarPokemonId(
     if (taskId) {
       const matched = index.byAgentId.get(`${normNode}:${taskId}`);
       if (matched !== undefined) return matched;
+      if (taskId === COORDINATOR_TASK_ID) {
+        const coordinatorMeta = findActiveCoordinatorMetaForNode(normNode, index.metaByAgentId);
+        if (coordinatorMeta?.avatarPokemonId !== null && coordinatorMeta?.avatarPokemonId !== undefined) {
+          return coordinatorMeta.avatarPokemonId;
+        }
+      }
     }
   }
   return null;

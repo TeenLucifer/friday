@@ -147,6 +147,13 @@ export function createApi(fetchFn: FetchImpl = authenticatedFetch) {
   return {
   auth: {
     status: () => fetch('/api/auth/status', { cache: 'no-store' }),
+    tokenLogin: (token: string) =>
+      fetch('/api/auth/token-login', {
+        method: 'POST',
+        cache: 'no-store',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ token }),
+      }),
     refresh: () => post('/api/auth/refresh'),
     user: () => get('/api/auth/user'),
   },
@@ -411,6 +418,10 @@ export function createApi(fetchFn: FetchImpl = authenticatedFetch) {
       payload?: { targetPokemonId?: number },
       nodeId?: string,
     ) => post(withNodeApiPrefix(`/api/agents/${encodeURIComponent(agentId)}/evolve`, nodeId), payload ?? {}),
+    resetSession: (agentId: string, nodeId?: string) =>
+      post(withNodeApiPrefix(`/api/agents/${encodeURIComponent(agentId)}/reset-session`, nodeId), {}),
+    delete: (agentId: string, nodeId?: string) =>
+      del(withNodeApiPrefix(`/api/agents/${encodeURIComponent(agentId)}`, nodeId)),
     remove: (agentId: string, nodeId?: string) =>
       del(withNodeApiPrefix(`/api/agents/${encodeURIComponent(agentId)}`, nodeId)),
     listTemplates: (nodeId?: string) =>

@@ -1,0 +1,630 @@
+import assert from 'node:assert/strict';
+
+import { useEffect } from 'react';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { afterEach, beforeEach, test, vi } from 'vitest';
+
+import {
+  buildAgentAvatarIndex,
+  buildMentionCandidates,
+  GroupChatChannelSidebar,
+  GroupChatMessageCard,
+  GroupChatPanel,
+  GroupChatProvider,
+  useGroupChat,
+  useGroupChatDrafts,
+} from '@/modules/group-chat';
+import { GroupChatHeader } from '@/modules/group-chat/GroupChatHeader';
+import { resolveChannelDisplay } from '@/modules/group-chat/channelDisplay';
+import { groupSessionMembersByTask } from '@/modules/group-chat/taskMemberAggregation';
+import type {
+  GroupChannelSummary,
+  GroupMemberNodeStatus,
+  GroupMemberRecord,
+  GroupMessage,
+} from '@/shared/types';
+
+const mockListChannels = vi.fn();
+const mockEnsureDmChannel = vi.fn();
+const mockListMembers = vi.fn();
+const mockListMessages = vi.fn();
+const mockSendMessage = vi.fn();
+const mockMarkRead = vi.fn();
+const mockAuthenticatedFetch = vi.fn();
+
+vi.mock('@/modules/auth', () => ({
+  useAuth: () => ({
+    isLoading: false,
+    token: 'test-token',
+    user: { id: 1, username: 'tester' },
+  }),
+}));
+
+vi.mock('@/modules/tasks/context/TasksContext', () => ({
+  useTasks: () => ({
+    tasks: [],
+    localFridayTask: null,
+    activeNodeId: 'local',
+    focusedNodeId: 'local',
+    availableRepos: [],
+    workbenchRoot: '/workbench',
+    selectedTaskId: '_friday',
+    setSelectedTaskId: vi.fn(),
+    setFocusedTask: vi.fn(),
+    activeRepoDrawer: null,
+    toggleRepoDrawer: vi.fn(),
+    toggleRepoByName: vi.fn(),
+    repoGitSummaries: {},
+    updateTask: vi.fn(),
+    renameSession: vi.fn(),
+    workspaceActions: {
+      openKanban: vi.fn(),
+      openTaskFile: vi.fn(),
+      openTaskSession: vi.fn(),
+      launchTaskTerminal: vi.fn(),
+      syncSessionTabTitle: vi.fn(),
+    },
+  }),
+}));
+
+vi.mock('@/shared/api', () => ({
+  api: {
+    agents: {
+      list: () => mockAuthenticatedFetch('/api/agents?scope=all', {}),
+    },
+    assets: {
+      uploadImages: vi.fn(),
+      image: vi.fn(),
+    },
+    groupChat: {
+      listChannels: (...args: unknown[]) => mockListChannels(...args),
+      ensureDmChannel: (...args: unknown[]) => mockEnsureDmChannel(...args),
+      listMembers: (...args: unknown[]) => mockListMembers(...args),
+      listMessages: (...args: unknown[]) => mockListMessages(...args),
+      sendMessage: (...args: unknown[]) => mockSendMessage(...args),
+      markRead: (...args: unknown[]) => mockMarkRead(...args),
+      updateChannelAvatar: vi.fn(),
+      artifactImage: vi.fn(),
+    },
+  },
+  authenticatedFetch: (...args: unknown[]) => mockAuthenticatedFetch(...args),
+  getFreshAgentsSnapshot: () => null,
+  subscribeAgentsSnapshot: () => () => undefined,
+  readApiErrorMessage: (payload: unknown) =>
+    payload && typeof payload === 'object' && 'error' in payload ? String((payload as { error?: unknown }).error ?? '') : null,
+  readApiJson: async (response: Response) => response.json(),
+}));
+
+vi.mock('@/shared/authToken', () => ({
+  expireAuthSession: vi.fn(),
+  isAuthTokenExpired: () => false,
+}));
+
+function makeJsonResponse(data: unknown, status = 200): Response {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: { 'Content-Type': 'application/json' },
+  });
+}
+
+const PEER_NODES: GroupMemberNodeStatus[] = [
+  { nodeId: 'local', nodeName: 'Dev MacBook', platform: 'darwin', reachable: true, isLocal: true },
+  { nodeId: 'node-win', nodeName: 'DESKTOP-WIN', platform: 'win32', reachable: true, isLocal: false },
+  { nodeId: 'node-linux', nodeName: 'gpu-linux-01', platform: 'linux', reachable: true, isLocal: false },
+];
+
+const PEER_MEMBERS: GroupMemberRecord[] = [
+  {
+    memberId: 'local:_friday:mac-friday-sess',
+    agentId: 'friday-mac',
+    mentionId: 'agent:local:friday-mac',
+    nodeId: 'local',
+    nodeName: 'Dev MacBook',
+    taskId: '_friday',
+    taskTitle: '星期五',
+    taskStatus: 'in_progress',
+    repos: [],
+    sessionId: 'mac-friday-sess',
+    provider: 'agy',
+    sessionLabel: 'high',
+    role: 'owner',
+    mentionHandle: '@星期五 · high',
+    alive: true,
+    busy: false,
+    state: 'idle',
+    lastMessageAt: null,
+    messageCount: 3,
+  },
+  {
+    memberId: 'node-win:_friday:win-friday-sess',
+    agentId: 'friday-win',
+    mentionId: 'agent:node-win:friday-win',
+    nodeId: 'node-win',
+    nodeName: 'DESKTOP-WIN',
+    taskId: '_friday',
+    taskTitle: '星期五',
+    taskStatus: 'in_progress',
+    repos: [],
+    sessionId: 'win-friday-sess',
+    provider: 'codex',
+    sessionLabel: null,
+    role: 'owner',
+    mentionHandle: '@星期五',
+    alive: true,
+    busy: true,
+    state: 'running',
+    lastMessageAt: null,
+    messageCount: 2,
+  },
+  {
+    memberId: 'node-linux:proj-ml:linux-dev-sess',
+    agentId: 'linux-eng',
+    mentionId: 'agent:node-linux:linux-eng',
+    nodeId: 'node-linux',
+    nodeName: 'gpu-linux-01',
+    taskId: 'proj-ml',
+    taskTitle: 'ML 训练',
+    taskStatus: 'in_progress',
+    repos: [],
+    sessionId: 'linux-dev-sess',
+    provider: 'claude',
+    sessionLabel: 'Linux 工程',
+    role: 'member',
+    mentionHandle: '@Linux 工程',
+    alive: true,
+    busy: false,
+    state: 'idle',
+    lastMessageAt: null,
+    messageCount: 1,
+  },
+];
+
+const TEST_CHANNELS: GroupChannelSummary[] = [
+  {
+    id: 'group',
+    kind: 'group',
+    title: '工作群',
+    participants: [],
+    createdAt: '2026-12-09T00:00:00.000Z',
+    updatedAt: '2026-12-09T00:00:00.000Z',
+    lastMessageId: 0,
+    lastMessagePreview: null,
+    lastMessageAt: null,
+    lastSenderName: null,
+    unreadCount: 0,
+  },
+  {
+    id: 'project:proj-ml-uuid',
+    kind: 'group',
+    title: 'ML 训练 · 项目群',
+    projectId: 'proj-ml',
+    projectNodeId: 'node-linux',
+    participants: [
+      { key: 'user:local', kind: 'user', nodeId: 'local', label: '老板' },
+      {
+        key: 'agent:node-win:friday-win',
+        kind: 'owner',
+        nodeId: 'node-win',
+        nodeName: 'DESKTOP-WIN',
+        taskId: '_friday',
+        taskTitle: '星期五',
+        sessionId: 'win-friday-sess',
+        label: '星期五',
+        agentId: 'friday-win',
+      } as GroupChannelSummary['participants'][number],
+      {
+        key: 'agent:node-linux:linux-eng',
+        kind: 'task',
+        nodeId: 'node-linux',
+        nodeName: 'gpu-linux-01',
+        taskId: 'proj-ml',
+        taskTitle: 'ML 训练',
+        sessionId: 'linux-dev-sess',
+        label: 'Linux 工程',
+        agentId: 'linux-eng',
+      } as GroupChannelSummary['participants'][number],
+    ],
+    createdAt: '2026-12-09T00:00:00.000Z',
+    updatedAt: '2026-12-09T00:00:00.000Z',
+    lastMessageId: 0,
+    lastMessagePreview: null,
+    lastMessageAt: null,
+    lastSenderName: null,
+    unreadCount: 0,
+  },
+  {
+    id: 'dm:agent:node-win:friday-win__user:local',
+    kind: 'dm',
+    title: '星期五',
+    participants: [
+      { key: 'user:local', kind: 'user', nodeId: 'local', label: '老板' },
+      {
+        key: 'agent:node-win:friday-win',
+        kind: 'owner',
+        nodeId: 'node-win',
+        nodeName: 'DESKTOP-WIN',
+        taskId: '_friday',
+        taskTitle: '星期五',
+        sessionId: 'win-friday-sess',
+        label: '星期五',
+        agentId: 'friday-win',
+      } as GroupChannelSummary['participants'][number],
+    ],
+    createdAt: '2026-12-09T00:00:00.000Z',
+    updatedAt: '2026-12-09T00:00:00.000Z',
+    lastMessageId: 0,
+    lastMessagePreview: null,
+    lastMessageAt: null,
+    lastSenderName: null,
+    unreadCount: 0,
+  },
+];
+
+beforeEach(() => {
+  mockListChannels.mockReset();
+  mockEnsureDmChannel.mockReset();
+  mockListMembers.mockReset();
+  mockListMessages.mockReset();
+  mockSendMessage.mockReset();
+  mockMarkRead.mockReset();
+  mockAuthenticatedFetch.mockReset();
+
+  mockListChannels.mockResolvedValue(
+    makeJsonResponse({ channels: TEST_CHANNELS, totalUnreadCount: 0 }),
+  );
+  mockListMembers.mockResolvedValue(
+    makeJsonResponse({
+      members: PEER_MEMBERS,
+      unassignedTasks: [],
+      nodes: PEER_NODES,
+      queriedAt: '2026-12-09T00:00:00.000Z',
+    }),
+  );
+  mockListMessages.mockImplementation(async (params?: { channelId?: string }) =>
+    makeJsonResponse({
+      channelId: params?.channelId || 'group',
+      messages: [],
+      hasMore: false,
+      latestId: 0,
+      cursor: { readerId: 'user:local', channelId: params?.channelId || 'group', lastMessageId: 0, updatedAt: '' },
+      unreadCount: 0,
+      totalUnreadCount: 0,
+    }),
+  );
+  mockMarkRead.mockResolvedValue(
+    makeJsonResponse({ channelId: 'group', readerId: 'user:local', lastMessageId: 0, unreadCount: 0, totalUnreadCount: 0 }),
+  );
+  mockAuthenticatedFetch.mockResolvedValue(makeJsonResponse({ agents: [] }));
+  mockSendMessage.mockImplementation(async (body: { channelId?: string; content: string; mentions?: string[] }) =>
+    makeJsonResponse({
+      channelId: body.channelId || 'group',
+      message: {
+        id: 101,
+        msgUid: 'uid-101',
+        channelId: body.channelId || 'group',
+        senderType: 'user',
+        senderName: '老板',
+        nodeId: 'local',
+        nodeName: 'Dev MacBook',
+        taskId: null,
+        taskTitle: null,
+        sessionId: null,
+        provider: null,
+        kind: 'chat',
+        background: null,
+        conclusion: null,
+        content: body.content,
+        artifacts: [],
+        mentions: body.mentions ?? [],
+        needsUserAttention: false,
+        createdAt: '2026-12-09T00:01:00.000Z',
+      },
+      deduplicated: false,
+      unreadCount: 0,
+      channelUnreadCount: 0,
+      totalUnreadCount: 0,
+    }),
+  );
+
+  class FakeWebSocket {
+    static OPEN = 1;
+    readyState = 1;
+    send() {}
+    close() {
+      this.readyState = 3;
+    }
+  }
+  vi.stubGlobal('WebSocket', FakeWebSocket);
+});
+
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+});
+
+function TestGroupChatHost({ initialChannelId }: { initialChannelId?: string }) {
+  const {
+    channels,
+    activeChannelId,
+    members,
+    unassignedTasks,
+    memberNodes,
+    selectChannel,
+    startDmChannel,
+    setPanelActive,
+  } = useGroupChat();
+  const { draftsByChannel } = useGroupChatDrafts();
+
+  useEffect(() => {
+    setPanelActive(true);
+    if (initialChannelId) {
+      selectChannel(initialChannelId);
+    }
+  }, [initialChannelId, selectChannel, setPanelActive]);
+
+  return (
+    <div className="flex">
+      <GroupChatChannelSidebar
+        channels={channels}
+        activeChannelId={activeChannelId}
+        members={members}
+        unassignedTasks={unassignedTasks}
+        nodes={memberNodes}
+        draftsByChannel={draftsByChannel}
+        onlineMemberCount={members.filter((m) => m.alive).length}
+        onSelectChannel={selectChannel}
+        onStartDm={startDmChannel}
+      />
+      <GroupChatPanel isActive />
+    </div>
+  );
+}
+
+test('composer binds structured mention pills, supports removal, preserves drafts across channels, rolls back on failure, and sends empty mentions for hand-typed @name', async () => {
+  render(
+    <GroupChatProvider>
+      <TestGroupChatHost />
+    </GroupChatProvider>,
+  );
+
+  const textarea = (await screen.findByLabelText('发送工作群消息')) as HTMLTextAreaElement;
+  await screen.findByTestId('chat-member-task-group-node-win-_friday');
+
+  // 1. Empty mentions renders zero pill container.
+  assert.equal(screen.queryByTestId('composer-mention-pills'), null);
+
+  // 2. Typing "@" in main group shows Mac Friday (MAC), Win Friday (WIN), and Linux member (LINUX), and NEVER offers `all`.
+  fireEvent.change(textarea, { target: { value: '@', selectionStart: 1 } });
+  const menu = await screen.findByTestId('group-chat-mention-menu');
+  assert.equal(within(menu).queryByTestId('mention-option-all'), null);
+  const winFridayOpt = within(menu).getByTestId('mention-option-_friday-win-friday-sess');
+  assert.equal(winFridayOpt.getAttribute('data-mention-target'), 'agent:node-win:friday-win');
+  assert.ok(winFridayOpt.textContent?.includes('WIN'));
+  const macFridayOpt = within(menu).getByTestId('mention-option-_friday-mac-friday-sess');
+  assert.equal(macFridayOpt.getAttribute('data-mention-target'), 'agent:local:friday-mac');
+  assert.ok(macFridayOpt.textContent?.includes('MAC'));
+
+  // 3. Selecting Win Friday clears `@` trigger from textarea and adds removable pill with WIN badge.
+  fireEvent.mouseDown(winFridayOpt);
+  assert.equal(textarea.value, '');
+  const pillBar = await screen.findByTestId('composer-mention-pills');
+  const winPill = within(pillBar).getByTestId('composer-mention-pill-agent:node-win:friday-win');
+  assert.ok(winPill.textContent?.includes('@星期五'));
+  assert.ok(winPill.textContent?.includes('WIN'));
+
+  // 4. Switching to project group preserves main-group mention pill draft and shows [草稿] on main group row.
+  fireEvent.click(screen.getByTestId('chat-channel-item-project:proj-ml-uuid'));
+  await waitFor(() => {
+    assert.equal(screen.queryByTestId('composer-mention-pills'), null);
+  });
+  const groupDraftBadge = screen.getByTestId('chat-channel-draft-badge-group');
+  assert.equal(groupDraftBadge.textContent, '[草稿]');
+  assert.ok(screen.getByTestId('chat-channel-draft-preview-group').textContent?.includes('@星期五'));
+
+  // Switch back -> pill is restored!
+  fireEvent.click(screen.getByTestId('chat-channel-item-group'));
+  await screen.findByTestId('composer-mention-pill-agent:node-win:friday-win');
+
+  // 5. Removing the pill unbinds it and removes the pill bar cleanly.
+  fireEvent.click(screen.getByTestId('composer-mention-pill-remove-agent:node-win:friday-win'));
+  await waitFor(() => {
+    assert.equal(screen.queryByTestId('composer-mention-pills'), null);
+  });
+
+  // 6. Pure hand-typed "@星期五 请帮我看下" sends `mentions: []` (zero raw text @ parsing).
+  fireEvent.change(textarea, { target: { value: '@星期五 请帮我看下', selectionStart: 10 } });
+  fireEvent.keyDown(textarea, { key: 'Enter', shiftKey: false });
+  await waitFor(() => {
+    assert.equal(mockSendMessage.mock.calls.length, 1);
+  });
+  assert.equal(mockSendMessage.mock.calls[0][0].content, '@星期五 请帮我看下');
+  assert.deepEqual(mockSendMessage.mock.calls[0][0].mentions, []);
+
+  // 7. Send failure rolls back BOTH text AND structured mention pills.
+  mockSendMessage.mockResolvedValueOnce(makeJsonResponse({ error: 'network down' }, 500));
+  fireEvent.change(textarea, { target: { value: '@', selectionStart: 1 } });
+  const menuAgain = await screen.findByTestId('group-chat-mention-menu');
+  fireEvent.mouseDown(within(menuAgain).getByTestId('mention-option-_friday-win-friday-sess'));
+  fireEvent.change(textarea, { target: { value: '请检查 GPU 状态', selectionStart: 10 } });
+  fireEvent.keyDown(textarea, { key: 'Enter', shiftKey: false });
+
+  await waitFor(() => {
+    assert.equal(mockSendMessage.mock.calls.length, 2);
+  });
+  assert.deepEqual(mockSendMessage.mock.calls[1][0].mentions, ['agent:node-win:friday-win']);
+  await waitFor(() => {
+    assert.equal(textarea.value, '请检查 GPU 状态');
+    assert.ok(screen.getByTestId('composer-mention-pill-agent:node-win:friday-win'));
+  });
+});
+
+test('project group @ menu offers @所有人 (all), keeps remote Win Friday scoped to node-win, and shows LINUX/WIN badges', () => {
+  const projectChannel = TEST_CHANNELS[1];
+  const candidates = buildMentionCandidates({
+    activeChannel: projectChannel,
+    members: PEER_MEMBERS,
+    unassignedTasks: [],
+    nodes: PEER_NODES,
+  });
+
+  assert.equal(candidates[0]?.mentionTarget, 'all');
+  assert.equal(candidates[0]?.displayName, '所有人');
+
+  const winFriday = candidates.find((c) => c.taskId === '_friday');
+  assert.ok(winFriday);
+  assert.equal(winFriday.nodeId, 'node-win');
+  assert.equal(winFriday.mentionTarget, 'agent:node-win:friday-win');
+  assert.equal(winFriday.nodeTag, 'WIN');
+
+  const linuxEng = candidates.find((c) => c.taskId === 'proj-ml');
+  assert.ok(linuxEng);
+  assert.equal(linuxEng.nodeId, 'node-linux');
+  assert.equal(linuxEng.mentionTarget, 'agent:node-linux:linux-eng');
+  assert.equal(linuxEng.nodeTag, 'LINUX');
+});
+
+test('multi-machine sessionless remote Friday appears in DM picker, DM list, and DM header with MAC/WIN/LINUX badges', async () => {
+  const index = buildAgentAvatarIndex([
+    { id: 'friday-mac', nodeId: 'local', nodeName: 'Dev MacBook', name: '星期五', role: '总控', sessionId: null, avatarPokemonId: 493 },
+    { id: 'friday-win', nodeId: 'node-win', nodeName: 'DESKTOP-WIN', name: '星期五', role: '总控', sessionId: null, avatarPokemonId: 493 },
+    { id: 'friday-linux', nodeId: 'node-linux', nodeName: 'gpu-linux-01', name: '星期五', role: '总控', sessionId: null, avatarPokemonId: 493 },
+  ]);
+
+  const roster = groupSessionMembersByTask([], [], index);
+  const owners = roster.dmCandidates.filter((c) => c.isOwner);
+  assert.deepEqual(
+    owners.map((c) => c.nodeId).sort(),
+    ['local', 'node-linux', 'node-win'],
+  );
+
+  // DM list shows WIN badge on remote Win Friday DM row.
+  const winDmChannel = TEST_CHANNELS[2];
+  render(
+    <>
+      <GroupChatChannelSidebar
+        channels={[TEST_CHANNELS[0], winDmChannel]}
+        activeChannelId="group"
+        members={PEER_MEMBERS}
+        unassignedTasks={[]}
+        nodes={PEER_NODES}
+        agentAvatarIndex={index}
+        onlineMemberCount={3}
+        onSelectChannel={() => undefined}
+        onStartDm={async () => null}
+      />
+      <GroupChatHeader
+        activeChannel={winDmChannel}
+        activeChannelId={winDmChannel.id}
+        channelDisplay={resolveChannelDisplay(winDmChannel)}
+        headerSubtitle="单聊"
+        members={PEER_MEMBERS}
+        nodes={PEER_NODES}
+        agentAvatarIndex={index}
+        busyChannelByMember={new Map()}
+        agentParticipants={winDmChannel.participants.filter((p) => p.kind !== 'user')}
+        isProjectGroup={false}
+        isArchivedProjectGroup={false}
+        isGroupChannel={false}
+        isTransparentAgentDm={false}
+        isActiveDmPinned={false}
+        membersSidebarOpen={false}
+        mobileChannelsOpen={false}
+        connectionStatus="connected"
+        projectGroupTarget={null}
+        primaryDmTarget={null}
+        dmPersonalContext={null}
+        isDmPersonalDirActive={false}
+        onToggleMobileChannels={() => undefined}
+        onOpenProjectAvatarPicker={() => undefined}
+        onRefreshMembersAndChannels={() => undefined}
+        onToggleRepoDrawer={() => undefined}
+        onOpenTaskFile={() => undefined}
+        onOpenImSettings={() => undefined}
+        onToggleMembersSidebar={() => undefined}
+        onToggleChannelPin={() => undefined}
+        onOpenMessageTerminal={() => undefined}
+      />
+    </>,
+  );
+
+  assert.equal(
+    screen.getByTestId(`chat-channel-node-badge-${winDmChannel.id}`).textContent,
+    'WIN',
+  );
+  assert.equal(screen.getByTestId('chat-header-node-badge').textContent, 'WIN');
+
+  // Open New DM picker -> all 3 nodes' Friday appear with MAC / WIN / LINUX badges.
+  fireEvent.click(screen.getByTestId('chat-new-dm-button'));
+  const dmPopover = screen.getByTestId('chat-new-dm-popover');
+  assert.ok(within(dmPopover).getAllByText('MAC').length >= 1);
+  assert.ok(within(dmPopover).getAllByText('WIN').length >= 1);
+  assert.ok(within(dmPopover).getAllByText('LINUX').length >= 2);
+  assert.equal(
+    within(dmPopover).getByTestId('chat-dm-candidate-node-badge-agent:node-linux:friday-linux').textContent,
+    'LINUX',
+  );
+});
+
+test('GroupChatMessageCard renders structured mention badges above body without touching text and skips legacy bare names', () => {
+  const structuredMessage: GroupMessage = {
+    id: 8801,
+    msgUid: 'uid-8801',
+    channelId: 'project:proj-ml-uuid',
+    senderType: 'user',
+    senderName: '老板',
+    nodeId: 'local',
+    nodeName: 'Dev MacBook',
+    taskId: null,
+    taskTitle: null,
+    sessionId: null,
+    provider: null,
+    kind: 'chat',
+    background: null,
+    conclusion: null,
+    content: '请各位确认 @原文不做正则替换',
+    artifacts: [],
+    mentions: ['agent:node-win:friday-win', 'all', 'user:local', '历史裸名'],
+    needsUserAttention: false,
+    createdAt: '2026-12-09T00:10:00.000Z',
+  };
+
+  const legacyBareMessage: GroupMessage = {
+    ...structuredMessage,
+    id: 8802,
+    msgUid: 'uid-8802',
+    senderType: 'member',
+    senderName: 'Linux 工程',
+    nodeId: 'node-linux',
+    taskId: 'proj-ml',
+    content: '@星期五 历史消息正文原样展示',
+    mentions: ['星期五', 'task-management'],
+  };
+
+  render(
+    <>
+      <GroupChatMessageCard
+        message={structuredMessage}
+        mentionContext={{ members: PEER_MEMBERS, nodes: PEER_NODES }}
+        onOpenArtifact={() => undefined}
+      />
+      <GroupChatMessageCard
+        message={legacyBareMessage}
+        mentionContext={{ members: PEER_MEMBERS, nodes: PEER_NODES }}
+        onOpenArtifact={() => undefined}
+      />
+    </>,
+  );
+
+  // Structured message renders badges for valid IDs only (skips '历史裸名') and keeps raw body untouched.
+  const strip = screen.getByTestId('group-message-mentions-8801');
+  assert.ok(within(strip).getByTestId('group-message-mention-badge-agent:node-win:friday-win').textContent?.includes('@星期五'));
+  assert.ok(within(strip).getByTestId('group-message-mention-badge-agent:node-win:friday-win').textContent?.includes('WIN'));
+  assert.equal(within(strip).getByTestId('group-message-mention-badge-all').textContent, '@所有人');
+  assert.equal(within(strip).getByTestId('group-message-mention-badge-user:local').textContent, '@你');
+  assert.equal(within(strip).queryByText(/历史裸名/), null);
+  assert.ok(screen.getByText('请各位确认 @原文不做正则替换'));
+
+  // Legacy bare-name message renders NO mention strip at all (zero visual duplication).
+  assert.equal(screen.queryByTestId('group-message-mentions-8802'), null);
+  assert.ok(screen.getByText('@星期五 历史消息正文原样展示'));
+});

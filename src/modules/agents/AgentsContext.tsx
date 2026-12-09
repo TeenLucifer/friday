@@ -58,6 +58,8 @@ export type AgentsContextValue = {
   refreshAgents: () => Promise<AgentRecord[]>;
   createAgent: (input: CreateAgentInput, nodeId?: string) => Promise<AgentRecord>;
   updateAgent: (agentId: string, patch: UpdateAgentInput, nodeId?: string) => Promise<AgentRecord>;
+  resetAgentSession: (agentId: string, nodeId?: string) => Promise<AgentRecord>;
+  deleteAgent: (agentId: string, nodeId?: string) => Promise<void>;
   toggleEverstone: (agentId: string, everstone: boolean, nodeId?: string) => Promise<AgentRecord>;
   evolveAgent: (
     agentId: string,
@@ -394,17 +396,78 @@ export function AgentsProvider({ children }: { children: ReactNode }) {
         targetNode,
       );
       if (mountedRef.current && updated?.id) {
-        setRawAgents((prev) =>
-          prev.map((item) =>
+        setRawAgents((prev) => {
+          const next = prev.map((item) =>
             item.id === updated.id && normalizeNodeId(item.nodeId) === normalizeNodeId(updated.nodeId)
               ? { ...item, ...updated, nodeId: targetNode, nodeName: updated.nodeName || item.nodeName }
               : item,
-          ),
-        );
+          );
+          publishAgentsSnapshot(next);
+          return next;
+        });
       }
       return updated;
     },
     [],
+  );
+
+  const resetAgentSession = useCallback(
+    async (agentId: string, nodeId?: string): Promise<AgentRecord> => {
+      const targetNode = normalizeNodeId(nodeId ?? LOCAL_NODE_ID);
+      const response = await api.agents.resetSession(
+        agentId,
+        targetNode === LOCAL_NODE_ID ? undefined : targetNode,
+      );
+      const payload = await readApiJson<AgentSingleResponse & Partial<AgentRecord>>(response);
+      const updated = normalizeRemoteAgentRecord(
+        (payload.agent ?? payload) as AgentRecord,
+        targetNode,
+      );
+      if (mountedRef.current && updated?.id) {
+        setRawAgents((prev) => {
+          const next = prev.map((item) =>
+            item.id === updated.id && normalizeNodeId(item.nodeId) === normalizeNodeId(updated.nodeId)
+              ? {
+                  ...item,
+                  ...updated,
+                  sessionId: updated.sessionId ?? null,
+                  alive: false,
+                  busy: false,
+                  nodeId: targetNode,
+                  nodeName: updated.nodeName || item.nodeName,
+                }
+              : item,
+          );
+          publishAgentsSnapshot(next);
+          return next;
+        });
+      }
+      await refreshAgents();
+      return updated;
+    },
+    [refreshAgents],
+  );
+
+  const deleteAgent = useCallback(
+    async (agentId: string, nodeId?: string): Promise<void> => {
+      const targetNode = normalizeNodeId(nodeId ?? LOCAL_NODE_ID);
+      const response = await api.agents.delete(
+        agentId,
+        targetNode === LOCAL_NODE_ID ? undefined : targetNode,
+      );
+      await readApiJson<{ ok?: boolean; agentId?: string }>(response);
+      if (mountedRef.current) {
+        setRawAgents((prev) => {
+          const next = prev.filter(
+            (item) => !(item.id === agentId && normalizeNodeId(item.nodeId) === targetNode),
+          );
+          publishAgentsSnapshot(next);
+          return next;
+        });
+      }
+      await refreshAgents();
+    },
+    [refreshAgents],
   );
 
   const toggleEverstone = useCallback(
@@ -687,6 +750,8 @@ export function AgentsProvider({ children }: { children: ReactNode }) {
       refreshAgents,
       createAgent,
       updateAgent,
+      resetAgentSession,
+      deleteAgent,
       toggleEverstone,
       evolveAgent,
       renameRoleGroup,
@@ -700,6 +765,7 @@ export function AgentsProvider({ children }: { children: ReactNode }) {
       agents,
       closeTask,
       createAgent,
+      deleteAgent,
       error,
       evolveAgent,
       getProjectMembers,
@@ -712,6 +778,7 @@ export function AgentsProvider({ children }: { children: ReactNode }) {
       refreshTemplates,
       removeProjectMember,
       renameRoleGroup,
+      resetAgentSession,
       roleTemplates,
       toggleEverstone,
       updateAgent,

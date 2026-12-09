@@ -37,6 +37,18 @@ import {
 import { PokeBallAvatar, PokemonAvatar, readAvatarPokemonId } from '@/modules/group-chat/GroupChatAvatar';
 import '@/modules/group-chat/groupChatMarkdown.css';
 import { preprocessMathMarkdown } from '@/modules/group-chat/mathMarkdown';
+import {
+  getPokemonAvatarById,
+  getPokemonAvatarForTask,
+  getPokemonEasterEggTitle,
+  USER_RESERVED_POKEMON_ID,
+} from '@/modules/group-chat/pokemonAvatars';
+import {
+  resolveNodeMachineBadge,
+  resolveStructuredMentionBadges,
+  type ResolvedStructuredMentionBadge,
+  type ResolveStructuredMentionContext,
+} from '@/modules/group-chat/structuredMentions';
 import { useNodes } from '@/modules/nodes';
 import { formatPlatformDisplayName, LOCAL_NODE_ID, normalizeNodeId } from '@/shared/nodeRouting';
 import { ImageLightboxModal } from '@/shared/ui';
@@ -64,6 +76,10 @@ type GroupChatMessageCardProps = {
   senderLevel?: number | null;
   /** Optional full-network authoritative agent index (falls back to GroupChatContext when mounted inside provider). */
   agentAvatarIndex?: AgentAvatarIndex | null;
+  /** Optional pre-resolved structured mention badges rendered above the bubble body. */
+  resolvedMentions?: readonly ResolvedStructuredMentionBadge[];
+  /** Optional lookup context for resolving structured `message.mentions` IDs when `resolvedMentions` is omitted. */
+  mentionContext?: ResolveStructuredMentionContext;
   /** Optional resolver mapping a raw legacy artifact string to its authoritative node and workbench path. */
   resolveArtifact?: (
     artifactPath: string,
@@ -308,6 +324,8 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
   senderAvatarPokemonId = null,
   senderLevel = null,
   agentAvatarIndex,
+  resolvedMentions,
+  mentionContext,
   resolveArtifact,
   onOpenArtifact,
   onFocusTask,
@@ -349,6 +367,20 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
     senderAvatarPokemonId
     ?? authoritativeAgentMeta?.avatarPokemonId
     ?? readAvatarPokemonId(message as GroupMessage & { avatarPokemonId?: number | null });
+  const resolvedSenderPokemonId = isUser
+    ? USER_RESERVED_POKEMON_ID
+    : isSystem
+      ? null
+      : (
+          getPokemonAvatarById(resolvedAvatarPokemonId)?.id
+          ?? getPokemonAvatarForTask(
+            isOwner ? '_friday' : message.taskId,
+            targetNodeId,
+            senderDisplayName || message.taskTitle,
+            message.sessionId,
+          ).id
+        );
+  const senderEasterEggTitle = getPokemonEasterEggTitle(resolvedSenderPokemonId);
   const resolvedSenderLevel = (() => {
     if (isUser || isSystem) return null;
     const candidate = senderLevel ?? authoritativeAgentMeta?.level ?? null;
@@ -358,6 +390,50 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
   })();
   const isMaxSenderLevel =
     resolvedSenderLevel === 100 || Boolean(authoritativeAgentMeta?.isMaxLevel);
+
+  const effectiveMentionContext: ResolveStructuredMentionContext = mentionContext ?? {
+    members: groupChatContext?.members,
+    participants: groupChatContext?.activeChannel?.participants,
+    agentAvatarIndex: effectiveAgentAvatarIndex,
+    nodes: groupChatContext?.memberNodes,
+  };
+  const mentionBadges = resolvedMentions
+    ?? resolveStructuredMentionBadges(message.mentions, effectiveMentionContext);
+  const ownerMachineBadge = isOwner && normalizeNodeId(targetNodeId) !== LOCAL_NODE_ID
+    ? resolveNodeMachineBadge(targetNodeId, message.nodeName, effectiveMentionContext.nodes)
+    : null;
+
+  const renderStructuredMentionStrip = () => {
+    if (mentionBadges.length === 0) return null;
+    return (
+      <div
+        data-testid={`group-message-mentions-${message.id}`}
+        className="mb-1.5 flex flex-wrap items-center gap-1"
+      >
+        {mentionBadges.map((badge) => (
+          <span
+            key={badge.id}
+            data-testid={`group-message-mention-badge-${badge.id}`}
+            data-mention-id={badge.id}
+            className={`inline-flex items-center gap-1 rounded-full px-1.5 py-0.5 text-[11px] font-medium leading-none ${
+              badge.isAll
+                ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                : badge.isUser || isUser
+                  ? 'bg-primary/20 text-primary'
+                  : 'bg-primary/10 text-primary'
+            }`}
+          >
+            <span>@{badge.displayName}</span>
+            {badge.nodeTag && (
+              <span className="font-pixel text-[8px] opacity-80">
+                · {badge.nodeTag}
+              </span>
+            )}
+          </span>
+        ))}
+      </div>
+    );
+  };
 
   // Active lightbox image preview opened when clicking an in-bubble image thumbnail.
   const [lightboxImage, setLightboxImage] = useState<{
@@ -638,6 +714,14 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
                   {timeLabel}
                 </time>
               )}
+              {senderEasterEggTitle && (
+                <span
+                  data-testid={`pokemon-easter-egg-badge-${message.id}`}
+                  className="shrink-0 rounded-sm border border-amber-500/30 bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-semibold leading-none text-amber-700 dark:border-amber-400/30 dark:bg-amber-400/15 dark:text-amber-300"
+                >
+                  {senderEasterEggTitle}
+                </span>
+              )}
               <span className="text-xs font-medium text-foreground/85">
                 {rawSenderName && rawSenderName !== '我'
                   ? rawSenderName
@@ -647,6 +731,7 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
           )}
 
           <div className="w-fit max-w-full rounded-lg rounded-tr-sm border border-primary/25 bg-primary/15 px-3.5 py-2 text-[13px] shadow-sm transition-colors">
+            {renderStructuredMentionStrip()}
             {!isPureImageMessage && (
               <CollapsibleContent
                 key={`content:${message.id}`}
@@ -796,9 +881,21 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
               </span>
             )}
 
-            {isOwner && (
-              <span className="rounded-sm bg-primary/15 px-1.5 py-0.5 text-[10px] font-semibold leading-none text-primary">
-                群主
+            {senderEasterEggTitle && (
+              <span
+                data-testid={`pokemon-easter-egg-badge-${message.id}`}
+                className="shrink-0 rounded-sm border border-amber-500/30 bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-semibold leading-none text-amber-700 dark:border-amber-400/30 dark:bg-amber-400/15 dark:text-amber-300"
+              >
+                {senderEasterEggTitle}
+              </span>
+            )}
+
+            {ownerMachineBadge && (
+              <span
+                data-testid={`group-message-owner-node-badge-${message.id}`}
+                className="font-pixel rounded-sm bg-muted px-1 py-0.5 text-[8px] font-medium leading-none text-muted-foreground"
+              >
+                {ownerMachineBadge}
               </span>
             )}
 
@@ -837,6 +934,7 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
             isReport ? 'min-w-[min(320px,100%)]' : ''
           }`}
         >
+          {renderStructuredMentionStrip()}
           {isReport ? (
             <div data-testid="group-report-card" className="space-y-2">
               {message.background && (

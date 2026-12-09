@@ -4,10 +4,16 @@ import { test } from 'vitest';
 
 import { normalizeAvatarNodeId } from '@/modules/group-chat/agentAvatarIndex';
 import { isWindowsRoutingNode, mergeRoutingNodes } from '@/modules/group-chat/artifactRouting';
-import { doesTextMentionMember, getMemberBusyKey } from '@/modules/group-chat/channelDisplay';
+import { getMemberBusyKey, resolveBusyChannelByMember } from '@/modules/group-chat/channelDisplay';
 import { formatCompactNodeTag } from '@/modules/group-chat/GroupChatMembersSidebar';
 import { buildMentionCandidates, findActiveMentionQuery } from '@/modules/group-chat/GroupChatMentionMenu';
-import type { GroupChannelSummary } from '@/shared/types';
+import {
+  doesStructuredMentionMatchMember,
+  isStructuredMentionId,
+  parseStructuredMentionId,
+  resolveStructuredMentionBadges,
+} from '@/modules/group-chat/structuredMentions';
+import type { GroupChannelSummary, GroupMemberRecord, GroupMessage } from '@/shared/types';
 
 test('findActiveMentionQuery supports multi-word spaced names while rejecting leading/double spaces and punctuation', () => {
   assert.deepEqual(findActiveMentionQuery('@', 1), { start: 0, end: 1, query: '' });
@@ -81,16 +87,118 @@ test('DM buildMentionCandidates emits agent:<nodeId>:<agentId> for sessionless a
   assert.equal(newAgentCandidate.sessionId, null);
 });
 
-test('doesTextMentionMember enforces CJK/word/number boundaries so @工程 does not match @工程 1 号 or @工程全栈', () => {
-  assert.equal(doesTextMentionMember('@工程 1 号 帮我看下', ['工程']), false);
-  assert.equal(doesTextMentionMember('@工程1号 帮我看下', ['工程']), false);
-  assert.equal(doesTextMentionMember('@工程全栈 帮我看下', ['工程']), false);
-  assert.equal(doesTextMentionMember('@工程-1 帮我看下', ['工程']), false);
-  assert.equal(doesTextMentionMember('foo@工程 帮我看下', ['工程']), false);
+test('structured mention parsing accepts canonical IDs and rejects legacy bare names', () => {
+  assert.equal(isStructuredMentionId('agent:local:friday-high'), true);
+  assert.equal(isStructuredMentionId('agent:node-win:_friday'), true);
+  assert.equal(isStructuredMentionId('session:node-win:proj-a:sess-1'), true);
+  assert.equal(isStructuredMentionId('node-win:proj-a:sess-1'), true);
+  assert.equal(isStructuredMentionId('task:hub:_friday'), true);
+  assert.equal(isStructuredMentionId('local:task-management'), true);
+  assert.equal(isStructuredMentionId('user:local'), true);
+  assert.equal(isStructuredMentionId('all'), true);
 
-  assert.equal(doesTextMentionMember('@工程 帮我看下', ['工程']), true);
-  assert.equal(doesTextMentionMember('@工程，帮我看下', ['工程']), true);
-  assert.equal(doesTextMentionMember('请 @工程 1 号 帮我看下', ['工程 1 号']), true);
+  assert.equal(isStructuredMentionId('星期五'), false);
+  assert.equal(isStructuredMentionId('工程 1 号'), false);
+  assert.equal(isStructuredMentionId('用户'), false);
+  assert.equal(isStructuredMentionId('task-management'), false);
+  assert.equal(isStructuredMentionId('@agent:local:friday'), false);
+  assert.equal(parseStructuredMentionId('foo:bar'), null);
+});
+
+test('channelDisplay busy attribution matches strictly via structured message.mentions and ignores raw @name text', () => {
+  const now = Date.parse('2026-12-09T12:00:00.000Z');
+  const mainGroup: GroupChannelSummary = {
+    id: 'group',
+    kind: 'group',
+    title: '工作群',
+    participants: [],
+    createdAt: '2026-12-09T11:00:00.000Z',
+    updatedAt: '2026-12-09T11:58:00.000Z',
+    lastMessageId: 10,
+    lastMessagePreview: '@工程 1 号 帮我看下',
+    lastMessageAt: '2026-12-09T11:58:00.000Z',
+    lastSenderName: '老板',
+    unreadCount: 0,
+  };
+  const engMember: GroupMemberRecord = {
+    memberId: 'local:proj-a:sess-eng1',
+    agentId: 'eng-1',
+    mentionId: 'agent:local:eng-1',
+    nodeId: 'local',
+    nodeName: 'MacBook',
+    taskId: 'proj-a',
+    taskTitle: '项目 A',
+    taskStatus: 'in_progress',
+    repos: [],
+    sessionId: 'sess-eng1',
+    provider: 'claude',
+    sessionLabel: '工程 1 号',
+    role: 'member',
+    mentionHandle: '@工程 1 号',
+    alive: true,
+    busy: true,
+    state: 'running',
+    lastMessageAt: null,
+    messageCount: 0,
+  };
+
+  // Raw hand-typed `@工程 1 号` with empty mentions must NOT attribute main group busy state.
+  const rawOnlyMsg: GroupMessage = {
+    id: 10,
+    msgUid: 'u-10',
+    channelId: 'group',
+    senderType: 'user',
+    senderName: '老板',
+    nodeId: 'local',
+    nodeName: 'MacBook',
+    taskId: null,
+    taskTitle: null,
+    sessionId: null,
+    provider: null,
+    kind: 'chat',
+    background: null,
+    conclusion: null,
+    content: '@工程 1 号 帮我看下',
+    artifacts: [],
+    mentions: [],
+    needsUserAttention: false,
+    createdAt: '2026-12-09T11:58:00.000Z',
+  };
+  const mapRaw = resolveBusyChannelByMember([mainGroup], [engMember], { group: [rawOnlyMsg] }, now);
+  assert.equal(mapRaw.has(getMemberBusyKey(engMember)), false);
+
+  // Structured mention (`agent:local:eng-1`) accurately attributes main group busy state.
+  const structuredMsg: GroupMessage = {
+    ...rawOnlyMsg,
+    id: 11,
+    mentions: ['agent:local:eng-1'],
+  };
+  const mapStructured = resolveBusyChannelByMember([mainGroup], [engMember], { group: [structuredMsg] }, now);
+  assert.equal(mapStructured.get(getMemberBusyKey(engMember)), 'group');
+  assert.equal(doesStructuredMentionMatchMember('agent:local:eng-1', engMember), true);
+  assert.equal(doesStructuredMentionMatchMember('session:local:proj-a:sess-eng1', engMember), true);
+  assert.equal(doesStructuredMentionMatchMember('agent:node-win:eng-1', engMember), false);
+  assert.equal(doesStructuredMentionMatchMember('星期五', engMember), false);
+
+  // Bubble badge resolver skips legacy bare names while resolving structured IDs with machine tags.
+  const badges = resolveStructuredMentionBadges(
+    ['星期五', 'task-management', 'agent:local:eng-1', 'user:local', 'all'],
+    {
+      members: [engMember],
+      nodes: [
+        { nodeId: 'local', nodeName: 'MacBook', platform: 'darwin', reachable: true, isLocal: true },
+        { nodeId: 'node-win', nodeName: 'DESKTOP-WIN', platform: 'win32', reachable: true, isLocal: false },
+      ],
+    },
+  );
+  assert.deepEqual(
+    badges.map((b) => ({ id: b.id, displayName: b.displayName, nodeTag: b.nodeTag })),
+    [
+      { id: 'agent:local:eng-1', displayName: '工程 1 号', nodeTag: 'MAC' },
+      { id: 'user:local', displayName: '你', nodeTag: null },
+      { id: 'all', displayName: '所有人', nodeTag: null },
+    ],
+  );
 });
 
 test('artifactRouting and formatCompactNodeTag prefer real platform over hostname heuristics', () => {

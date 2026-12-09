@@ -8,6 +8,8 @@ import type { AgentFullProfileRecord, AgentTemplateRecord } from '@/modules/agen
 
 const mockAuthenticatedFetch = vi.fn();
 const mockRefreshAgents = vi.fn();
+const mockUpdateAgent = vi.fn();
+const mockResetAgentSession = vi.fn();
 let mockAgentsList: AgentRecord[] = [];
 let mockBusySessionIds = new Set<string>();
 let mockNodesList: Array<{
@@ -53,8 +55,38 @@ vi.mock('@/modules/agents/AgentsContext', () => ({
   useAgentsOptional: () => ({
     agents: mockAgentsList,
     refreshAgents: mockRefreshAgents,
+    updateAgent: mockUpdateAgent,
+    resetAgentSession: mockResetAgentSession,
   }),
 }));
+
+vi.mock('@/modules/group-chat', async (importOriginal) => {
+  const actual = (await importOriginal()) as Record<string, unknown>;
+  return {
+    ...actual,
+    PokemonAvatarPickerModal: (props: {
+      open: boolean;
+      onSelectPokemon?: (id: number) => void | Promise<void>;
+      onClose: () => void;
+    }) => {
+      if (!props.open) return null;
+      return (
+        <div data-testid="drawer-mock-pokemon-picker">
+          <button
+            type="button"
+            data-testid="drawer-mock-pick-mewtwo"
+            onClick={() => void props.onSelectPokemon?.(150)}
+          >
+            选择超梦
+          </button>
+          <button type="button" onClick={props.onClose}>
+            关闭
+          </button>
+        </div>
+      );
+    },
+  };
+});
 
 const { default: AgentDetailDrawer } = await import('@/modules/agents/AgentDetailDrawer');
 const { default: AgentTemplatesModal } = await import('@/modules/agents/AgentTemplatesModal');
@@ -142,6 +174,8 @@ beforeEach(() => {
   mockBusySessionIds = new Set(['sess-fe-1']);
   mockRefreshAgents.mockReset();
   mockRefreshAgents.mockResolvedValue([]);
+  mockUpdateAgent.mockReset();
+  mockResetAgentSession.mockReset();
   mockNodesList = [
     { id: 'local', name: 'MacBook', displayName: 'MacBook', status: 'online', isLocal: true, platform: 'darwin' },
   ];
@@ -952,4 +986,95 @@ test('AgentDetailDrawer preserves remote nodeId, nodeName, and project routing e
     ['hub-task-mgmt', 'local'],
     ['win-old-proj', 'node-win'],
   ]);
+});
+
+test('AgentDetailDrawer supports two-step reset session confirmation and first-time Pokemon selection when avatarPokemonId is null', async () => {
+  const remoteFriday = makeAgent({
+    id: '_friday',
+    nodeId: 'node-win',
+    nodeName: 'Win工作机',
+    name: '星期五 · Win',
+    role: '总控',
+    sessionId: 'sess-win-friday',
+    avatarPokemonId: null,
+  });
+
+  mockNodesList = [
+    { id: 'local', name: 'MacBook', displayName: 'MacBook', status: 'online', isLocal: true, platform: 'darwin' },
+    { id: 'node-win', name: 'Win工作机', displayName: 'Win工作机', status: 'online', isLocal: false, platform: 'win32' },
+  ];
+  mockAuthenticatedFetch.mockImplementation(async (url: string) => {
+    if (url === '/api/nodes/node-win/proxy/api/agents/_friday') {
+      return jsonResponse({
+        agent: {
+          ...remoteFriday,
+          archivedProjects: [],
+          assignedTasks: [],
+          docs: [],
+          evolution: {
+            level: 1,
+            xp: 0,
+            currentFormPokemonId: null,
+            pendingEvolution: null,
+            canEvolve: false,
+            availableTargets: [],
+            chain: [],
+          },
+        },
+      });
+    }
+    return jsonResponse({});
+  });
+  mockUpdateAgent.mockImplementation(async (_id: string, patch: { avatarPokemonId?: number }) => ({
+    ...remoteFriday,
+    avatarPokemonId: patch.avatarPokemonId ?? 150,
+  }));
+  mockResetAgentSession.mockImplementation(async () => ({
+    ...remoteFriday,
+    avatarPokemonId: 150,
+    sessionId: null,
+    alive: false,
+    busy: false,
+  }));
+
+  render(
+    <AgentDetailDrawer
+      open
+      agent={remoteFriday}
+      onClose={vi.fn()}
+      onOpenTerminal={vi.fn()}
+      onOpenDm={vi.fn()}
+      onOpenWorkspace={vi.fn()}
+      onEditAgent={vi.fn()}
+      onOpenFile={vi.fn()}
+      onSelectProject={vi.fn()}
+    />,
+  );
+
+  // 1. First-time Pokemon pick when avatarPokemonId is null (supports legendary #150).
+  const pickBtn = await screen.findByTestId('agent-drawer-pick-pokemon-btn');
+  fireEvent.click(pickBtn);
+  fireEvent.click(await screen.findByTestId('drawer-mock-pick-mewtwo'));
+
+  await waitFor(() => {
+    assert.deepEqual(mockUpdateAgent.mock.calls, [['_friday', { avatarPokemonId: 150 }, 'node-win']]);
+  });
+  await waitFor(() => {
+    assert.equal(screen.queryByTestId('agent-drawer-pick-pokemon-btn'), null);
+  });
+
+  // 2. Two-step reset session confirmation.
+  const resetBtn = screen.getByTestId('agent-drawer-action-reset-session');
+  fireEvent.click(resetBtn);
+  const confirmBox = await screen.findByTestId('agent-drawer-reset-confirm');
+  assert.ok(confirmBox.textContent?.includes('将清空当前对话会话绑定并结束旧终端'));
+  assert.equal(mockResetAgentSession.mock.calls.length, 0);
+
+  fireEvent.click(screen.getByTestId('agent-drawer-reset-confirm-btn'));
+  await waitFor(() => {
+    assert.deepEqual(mockResetAgentSession.mock.calls, [['_friday', 'node-win']]);
+  });
+  await waitFor(() => {
+    assert.equal(screen.queryByTestId('agent-drawer-action-reset-session'), null);
+  });
 });

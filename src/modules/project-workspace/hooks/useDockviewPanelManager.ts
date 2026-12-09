@@ -26,7 +26,6 @@ import { useTasks } from '@/modules/tasks';
 import { api as cloudcliApi } from '@/shared/api';
 import type { ActiveDockPanelState } from '@/shared/hooks/useActiveDockPanel';
 import {
-  COORDINATOR_TASK_ID,
   isRemoteNodeId,
   KANBAN_PANEL_ID,
   LOCAL_NODE_ID,
@@ -249,6 +248,13 @@ export function useDockviewPanelManager({
     [getNodeSnapshot],
   );
 
+  const canReadLocalProjectsCache = useCallback(
+    (nodeId?: string): boolean =>
+      !isRemoteNodeId(normalizeNodeId(nodeId))
+      && normalizeNodeId(activeNodeIdRef.current) === LOCAL_NODE_ID,
+    [],
+  );
+
   const resolveWorkbenchProject = useCallback(
     (nodeId?: string): Project | null => {
       const normalizedNode = normalizeNodeId(nodeId);
@@ -269,7 +275,8 @@ export function useDockviewPanelManager({
         return remoteWorkbenchProjectsRef.current.get(normalizedNode) ?? null;
       }
 
-      const allProjects = projectsRef.current;
+      const canReadLocalCache = canReadLocalProjectsCache(normalizedNode);
+      const allProjects = canReadLocalCache ? projectsRef.current : [];
       if (wbProjectId) {
         const matchedById = allProjects.find((item) => item.projectId === wbProjectId);
         if (matchedById) return matchedById;
@@ -287,34 +294,38 @@ export function useDockviewPanelManager({
           displayName: 'workbench',
         };
       }
-      return selectedProjectRef.current;
+      return canReadLocalCache ? selectedProjectRef.current : null;
     },
-    [readNodeContext],
+    [canReadLocalProjectsCache, readNodeContext],
   );
 
   const resolveProjectForRepo = useCallback(
     (repoName?: string, nodeId?: string): Project | null => {
       const normalizedNode = normalizeNodeId(nodeId);
+      const canReadLocalCache = canReadLocalProjectsCache(normalizedNode);
       const nodeCtx = readNodeContext(normalizedNode);
       const trimmed = repoName?.trim();
       if (!trimmed) {
-        return resolveWorkbenchProject(normalizedNode) ?? (isRemoteNodeId(normalizedNode) ? null : selectedProjectRef.current);
+        return resolveWorkbenchProject(normalizedNode) ?? (canReadLocalCache ? selectedProjectRef.current : null);
       }
 
       const repoInfo = nodeCtx.availableRepos.find(
         (repo) => repo.name.toLowerCase() === trimmed.toLowerCase(),
       );
       const root = nodeCtx.workbenchRoot;
-      const expectedPath = repoInfo?.path ?? (root ? `${root.replace(/[\\/]+$/, '')}/${trimmed}` : '');
+      const isAbsoluteTrimmed = trimmed.startsWith('/') || /^[a-zA-Z]:[\\/]/.test(trimmed);
+      const expectedPath = repoInfo?.path ?? (isAbsoluteTrimmed ? trimmed : (root ? `${root.replace(/[\\/]+$/, '')}/${trimmed}` : ''));
       const expectedKey = expectedPath ? normalizePathKey(expectedPath) : '';
 
-      if (!isRemoteNodeId(normalizedNode)) {
+      if (canReadLocalCache) {
         const allProjects = projectsRef.current;
-        const matched = allProjects.find((item) => {
-          const itemPath = normalizePathKey(item.fullPath || item.path || '');
-          if (expectedKey && itemPath === expectedKey) return true;
-          return item.displayName.toLowerCase() === trimmed.toLowerCase();
-        });
+        const matched = expectedKey
+          ? allProjects.find(
+              (item) => normalizePathKey(item.fullPath || item.path || '') === expectedKey,
+            )
+          : allProjects.find(
+              (item) => item.displayName.toLowerCase() === trimmed.toLowerCase(),
+            );
         if (matched) return matched;
       }
 
@@ -327,29 +338,35 @@ export function useDockviewPanelManager({
         };
       }
 
-      return resolveWorkbenchProject(normalizedNode) ?? (isRemoteNodeId(normalizedNode) ? null : selectedProjectRef.current);
+      return resolveWorkbenchProject(normalizedNode) ?? (canReadLocalCache ? selectedProjectRef.current : null);
     },
-    [readNodeContext, resolveWorkbenchProject],
+    [canReadLocalProjectsCache, readNodeContext, resolveWorkbenchProject],
   );
 
-  const resolveFridayProject = useCallback((): Project | null => {
-    const workbenchProject = resolveWorkbenchProject(LOCAL_NODE_ID);
-    if (!workbenchProject) return null;
-    const localCtx = readNodeContext(LOCAL_NODE_ID);
-    const baseRoot = (localCtx.workbenchRoot || workbenchProject.fullPath || workbenchProject.path || '').replace(/[\\/]+$/, '');
-    if (!baseRoot) return workbenchProject;
-    const fridayPath = `${baseRoot}/tasks/_friday`;
-    const matched = projectsRef.current.find(
-      (item) => normalizePathKey(item.fullPath || item.path || '') === normalizePathKey(fridayPath),
-    );
-    if (matched) return matched;
-    return {
-      ...workbenchProject,
-      path: fridayPath,
-      fullPath: fridayPath,
-      displayName: '星期五',
-    };
-  }, [readNodeContext, resolveWorkbenchProject]);
+  const resolveFridayProject = useCallback(
+    (nodeId?: string): Project | null => {
+      const normalizedNode = normalizeNodeId(nodeId ?? activeNodeIdRef.current);
+      const workbenchProject = resolveWorkbenchProject(normalizedNode);
+      if (!workbenchProject) return null;
+      const nodeCtx = readNodeContext(normalizedNode);
+      const baseRoot = (nodeCtx.workbenchRoot || workbenchProject.fullPath || workbenchProject.path || '').replace(/[\\/]+$/, '');
+      if (!baseRoot) return workbenchProject;
+      const fridayPath = `${baseRoot}/tasks/_friday`;
+      const matched = canReadLocalProjectsCache(normalizedNode)
+        ? projectsRef.current.find(
+            (item) => normalizePathKey(item.fullPath || item.path || '') === normalizePathKey(fridayPath),
+          )
+        : undefined;
+      if (matched) return matched;
+      return {
+        ...workbenchProject,
+        path: fridayPath,
+        fullPath: fridayPath,
+        displayName: '星期五',
+      };
+    },
+    [canReadLocalProjectsCache, readNodeContext, resolveWorkbenchProject],
+  );
 
   const resolveTaskDirProject = useCallback(
     (taskId: string, nodeId: string): Project | null => {
@@ -360,7 +377,7 @@ export function useDockviewPanelManager({
       if (!taskDir) return null;
       const workbenchProject = resolveWorkbenchProject(normalizedNode);
       if (!workbenchProject) return null;
-      if (!isRemoteNodeId(normalizedNode)) {
+      if (canReadLocalProjectsCache(normalizedNode)) {
         const matched = projectsRef.current.find(
           (item) => normalizePathKey(item.fullPath || item.path || '') === normalizePathKey(taskDir),
         );
@@ -373,7 +390,7 @@ export function useDockviewPanelManager({
         displayName: task?.title?.trim() || taskId,
       };
     },
-    [readNodeContext, resolveWorkbenchProject],
+    [canReadLocalProjectsCache, readNodeContext, resolveWorkbenchProject],
   );
 
   const resolveProjectForAbsolutePath = useCallback(
@@ -384,12 +401,15 @@ export function useDockviewPanelManager({
         return resolveWorkbenchProject(normalizedNode);
       }
 
-      const bestMatch = findBestMatchingLocalProject(absolutePath, projectsRef.current);
+      const canReadLocalCache = canReadLocalProjectsCache(LOCAL_NODE_ID);
+      const bestMatch = canReadLocalCache
+        ? findBestMatchingLocalProject(absolutePath, projectsRef.current)
+        : null;
       if (bestMatch) return bestMatch;
       if (fallbackProject?.projectId) return fallbackProject;
-      return resolveWorkbenchProject(LOCAL_NODE_ID) ?? selectedProjectRef.current;
+      return resolveWorkbenchProject(LOCAL_NODE_ID) ?? (canReadLocalCache ? selectedProjectRef.current : null);
     },
-    [resolveWorkbenchProject],
+    [canReadLocalProjectsCache, resolveWorkbenchProject],
   );
 
   const ensureRemoteWorkbenchProject = useCallback(
@@ -449,14 +469,14 @@ export function useDockviewPanelManager({
         const panelNodeId = normalizeNodeId(explicitMeta?.nodeId ?? params?.nodeId);
         const explicitTaskId = explicitMeta?.taskId ?? params?.taskId;
         if (explicitTaskId) {
-          return { taskId: explicitTaskId, nodeId: explicitTaskId === COORDINATOR_TASK_ID ? LOCAL_NODE_ID : panelNodeId };
+          return { taskId: explicitTaskId, nodeId: panelNodeId };
         }
         const bound = boundSessionsRef.current.get(panel.id);
         const activeSessionId = params?.session?.id ?? bound?.sessionId;
         if (!activeSessionId) return null;
         const nodeTasks = readNodeContext(panelNodeId).tasks;
         const matchedTask = nodeTasks.find((task) => task.sessions.some((s) => s.id === activeSessionId));
-        return matchedTask ? { taskId: matchedTask.id, nodeId: matchedTask.id === COORDINATOR_TASK_ID ? LOCAL_NODE_ID : panelNodeId } : null;
+        return matchedTask ? { taskId: matchedTask.id, nodeId: panelNodeId } : null;
       }
       if (component === 'file') {
         const params = panel.params as Partial<FileDockParams> | undefined;
@@ -470,7 +490,7 @@ export function useDockviewPanelManager({
           const taskDirKey = normalizePathKey(task.taskDir);
           return fileKey === readmeKey || fileKey === taskDirKey || fileKey.startsWith(`${taskDirKey}/`);
         });
-        return matchedTask ? { taskId: matchedTask.id, nodeId: matchedTask.id === COORDINATOR_TASK_ID ? LOCAL_NODE_ID : panelNodeId } : null;
+        return matchedTask ? { taskId: matchedTask.id, nodeId: panelNodeId } : null;
       }
       return null;
     },
@@ -606,15 +626,13 @@ export function useDockviewPanelManager({
 
   const groupChat = useGroupChatOptional();
   const registerOpenGroupChatPanel = groupChat?.registerOpenGroupChatPanel;
-  const pendingOpenGroupChatRef = useRef(false);
+  const pendingSingletonPanelRef = useRef<SingletonDockPanelKey | null>(null);
 
   const openSingletonPanel = useCallback((key: SingletonDockPanelKey) => {
     const spec = SINGLETON_DOCK_PANELS[key];
     const api = dockApiRef.current;
     if (!api) {
-      if (key === 'groupChat') {
-        pendingOpenGroupChatRef.current = true;
-      }
+      pendingSingletonPanelRef.current = key;
       return;
     }
 
@@ -664,7 +682,7 @@ export function useDockviewPanelManager({
       const normalizedNode = normalizeNodeId(nodeId);
       const owner = fileProject
         ?? resolveWorkbenchProject(normalizedNode)
-        ?? (isRemoteNodeId(normalizedNode) ? null : selectedProjectRef.current);
+        ?? (canReadLocalProjectsCache(normalizedNode) ? selectedProjectRef.current : null);
       if (!api || !owner) return false;
 
       const normalizedPath = filePath.replace(/\\/g, '/');
@@ -726,7 +744,7 @@ export function useDockviewPanelManager({
       });
       return true;
     },
-    [formatNodeTabTitle, handlePanelFocus, resolveWorkbenchProject, syncSelectedTaskForPanel],
+    [canReadLocalProjectsCache, formatNodeTabTitle, handlePanelFocus, resolveWorkbenchProject, syncSelectedTaskForPanel],
   );
 
   const handleOpenTerminalFile = useCallback(
@@ -869,7 +887,7 @@ export function useDockviewPanelManager({
 
   const describeDockPanelRef = useRef(describeDockPanel);
   const syncSelectedTaskForPanelRef = useRef(syncSelectedTaskForPanel);
-  const openGroupChatRef = useRef(openGroupChat);
+  const openSingletonPanelRef = useRef(openSingletonPanel);
 
   useEffect(() => {
     describeDockPanelRef.current = describeDockPanel;
@@ -880,8 +898,8 @@ export function useDockviewPanelManager({
   }, [syncSelectedTaskForPanel]);
 
   useEffect(() => {
-    openGroupChatRef.current = openGroupChat;
-  }, [openGroupChat]);
+    openSingletonPanelRef.current = openSingletonPanel;
+  }, [openSingletonPanel]);
 
   const attachDockReady = useCallback(
     (
@@ -945,15 +963,17 @@ export function useDockviewPanelManager({
           ...(boundProvider ? { provider: boundProvider, __provider: boundProvider } : {}),
           __projectId: params.project.projectId,
         };
-        for (const candidateProject of projectsRef.current) {
-          const matched = (candidateProject.sessions ?? []).find((item) => item.id === activeSessionId);
-          if (matched) {
-            const matchedProvider = resolveSessionProvider(matched, resolveSessionProvider(resolvedSession, boundProvider));
-            resolvedProject = candidateProject;
-            resolvedSession = matchedProvider
-              ? { ...matched, provider: matchedProvider, __provider: matchedProvider }
-              : matched;
-            break;
+        if (canReadLocalProjectsCache(params.nodeId)) {
+          for (const candidateProject of projectsRef.current) {
+            const matched = (candidateProject.sessions ?? []).find((item) => item.id === activeSessionId);
+            if (matched) {
+              const matchedProvider = resolveSessionProvider(matched, resolveSessionProvider(resolvedSession, boundProvider));
+              resolvedProject = candidateProject;
+              resolvedSession = matchedProvider
+                ? { ...matched, provider: matchedProvider, __provider: matchedProvider }
+                : matched;
+              break;
+            }
           }
         }
         lastOpenedSessionKeyRef.current = `${sessionSelectTriggerRef.current}:${activeSessionId}`;
@@ -977,14 +997,15 @@ export function useDockviewPanelManager({
         openedInitialPanel = true;
       }
 
-      if (pendingOpenGroupChatRef.current) {
-        pendingOpenGroupChatRef.current = false;
-        openGroupChatRef.current();
+      if (pendingSingletonPanelRef.current) {
+        const pendingKey = pendingSingletonPanelRef.current;
+        pendingSingletonPanelRef.current = null;
+        openSingletonPanelRef.current(pendingKey);
       } else if (!openedInitialPanel) {
         notifyActiveDockPanel('home');
       }
     },
-    [],
+    [canReadLocalProjectsCache],
   );
 
   return {
@@ -1005,6 +1026,7 @@ export function useDockviewPanelManager({
     panelTaskMetaRef,
     formatNodeTabTitle,
     readNodeContext,
+    canReadLocalProjectsCache,
     resolveWorkbenchProject,
     resolveProjectForRepo,
     resolveFridayProject,

@@ -181,6 +181,13 @@ export function isAbsoluteOrHomePath(raw: string): boolean {
   return /^(\/|[A-Za-z]:[\\/]|~[\\/]|~$)/.test(raw.trim());
 }
 
+export function normalizeRepoPathForRequest(rawPath: string): string {
+  const trimmed = rawPath.trim();
+  if (!trimmed) return '';
+  if (trimmed.startsWith('\\\\')) return trimmed;
+  return trimmed.replace(/\\/g, '/');
+}
+
 export function resolveRepoPath(
   repo: string,
   availableRepos: WorkbenchRepoInfo[],
@@ -188,10 +195,12 @@ export function resolveRepoPath(
 ): string {
   const trimmed = repo.trim();
   if (!trimmed) return '';
-  if (isAbsoluteOrHomePath(trimmed)) return trimmed;
+  if (isAbsoluteOrHomePath(trimmed)) return normalizeRepoPathForRequest(trimmed);
   const matched = availableRepos.find((item) => item.name.toLowerCase() === trimmed.toLowerCase());
-  if (matched?.path) return matched.path;
-  return workbenchRoot ? `${workbenchRoot.replace(/[\\/]+$/, '')}/${trimmed}` : '';
+  if (matched?.path) return normalizeRepoPathForRequest(matched.path);
+  return workbenchRoot
+    ? `${normalizeRepoPathForRequest(workbenchRoot).replace(/\/+$/, '')}/${trimmed}`
+    : '';
 }
 
 export function getRepoDisplayLabel(repo: string): string {

@@ -17,6 +17,11 @@ import {
   resolveProjectChannelTarget,
 } from '@/modules/group-chat/channelDisplay';
 import { GroupChannelAvatar, PokemonAvatar, readAvatarPokemonId } from '@/modules/group-chat/GroupChatAvatar';
+import {
+  getPokemonAvatarById,
+  getPokemonAvatarForTask,
+  getPokemonEasterEggTitle,
+} from '@/modules/group-chat/pokemonAvatars';
 import { matchesAnyFuzzyField } from '@/shared/fuzzySearch';
 import { COORDINATOR_TASK_ID, LOCAL_NODE_ID } from '@/shared/nodeRouting';
 import {
@@ -29,11 +34,13 @@ import {
 import {
   GROUP_MAIN_CHANNEL_ID,
   useGroupChatDraftsOptional,
+  useGroupChatOptional,
   type ChannelComposerDraft,
   type StartDmTarget,
 } from '@/modules/group-chat/context/GroupChatContext';
 import { isChannelHidden, useHiddenChannels } from '@/modules/group-chat/hiddenChannelsStore';
 import { usePinnedDmChannels } from '@/modules/group-chat/pinnedChannelsStore';
+import { resolveNodeMachineBadge } from '@/modules/group-chat/structuredMentions';
 import {
   getTaskStatusLabel,
   groupSessionMembersByTask,
@@ -41,6 +48,7 @@ import {
 } from '@/modules/group-chat/taskMemberAggregation';
 import type {
   GroupChannelSummary,
+  GroupMemberNodeStatus,
   GroupMemberRecord,
   GroupMessage,
   GroupUnassignedTaskRecord,
@@ -51,6 +59,7 @@ type GroupChatChannelSidebarProps = {
   activeChannelId: string | null;
   members: GroupMemberRecord[];
   unassignedTasks: GroupUnassignedTaskRecord[];
+  nodes?: readonly GroupMemberNodeStatus[];
   agentAvatarIndex?: AgentAvatarIndex | null;
   onlineMemberCount: number;
   /** Optional loaded per-channel messages for accurate last-sender busy attribution across DM channels. */
@@ -174,7 +183,7 @@ function resolveLastSenderDisplayName(
       return lastMsg.senderName?.trim() || rawSender;
     }
     if (lastMsg && (lastMsg.senderType === 'member' || lastMsg.senderType === 'owner')) {
-      const msgNode = normalizeAvatarNodeId(lastMsg.senderType === 'owner' ? LOCAL_NODE_ID : lastMsg.nodeId);
+      const msgNode = normalizeAvatarNodeId(lastMsg.nodeId);
       const meta = lookupAuthoritativeAgentMeta(
         {
           nodeId: msgNode,
@@ -256,6 +265,7 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
   activeChannelId,
   members,
   unassignedTasks,
+  nodes,
   agentAvatarIndex,
   onlineMemberCount,
   messagesByChannel,
@@ -270,7 +280,27 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
   hideInlineNewDmButton = false,
 }: GroupChatChannelSidebarProps) {
   const draftsContext = useGroupChatDraftsOptional();
+  const groupChatContext = useGroupChatOptional();
   const effectiveDraftsByChannel = draftsByChannel ?? draftsContext?.draftsByChannel;
+  const effectiveNodes = useMemo(
+    () => nodes ?? groupChatContext?.memberNodes ?? [],
+    [groupChatContext?.memberNodes, nodes],
+  );
+  const hasMultipleNodes = useMemo(() => {
+    if (effectiveNodes.length > 1) return true;
+    const distinctNodes = new Set<string>();
+    for (const member of members) {
+      distinctNodes.add(normalizeAvatarNodeId(member.nodeId));
+    }
+    for (const channel of channels) {
+      for (const participant of channel.participants) {
+        if (participant.kind !== 'user') {
+          distinctNodes.add(normalizeAvatarNodeId(participant.nodeId));
+        }
+      }
+    }
+    return distinctNodes.size > 1;
+  }, [channels, effectiveNodes.length, members]);
   // Filters the channel list by title or participant names when using the internal search bar.
   const [internalSearchQuery, setInternalSearchQuery] = useState('');
   const effectiveSearchQuery = externalSearchQuery !== undefined ? externalSearchQuery : internalSearchQuery;
@@ -398,7 +428,7 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
       channel: GroupChannelSummary,
     ): string => {
       const isOwner = member.role === 'owner' || member.taskId === COORDINATOR_TASK_ID;
-      const memberNode = normalizeAvatarNodeId(isOwner ? LOCAL_NODE_ID : member.nodeId);
+      const memberNode = normalizeAvatarNodeId(member.nodeId);
       const authMeta = lookupAuthoritativeAgentMeta(
         {
           nodeId: memberNode,
@@ -583,11 +613,12 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
           item.taskId,
           item.agentId,
           item.nodeName,
+          resolveNodeMachineBadge(item.nodeId, item.nodeName, effectiveNodes),
         ],
         q,
       ),
     );
-  }, [dmCandidates, pickerQuery]);
+  }, [dmCandidates, effectiveNodes, pickerQuery]);
 
   const handlePickDmCandidate = async (candidate: SessionMemberItem) => {
     if (startingKey) return;
@@ -643,8 +674,28 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
     const channelDraft = !isActive ? effectiveDraftsByChannel?.[channel.id] : undefined;
     const trimmedDraftText = channelDraft?.text.trim() ?? '';
     const hasDraftImages = (channelDraft?.pendingImages.length ?? 0) > 0;
-    const hasVisibleDraft = !isActive && (trimmedDraftText.length > 0 || hasDraftImages);
-    const draftSummary = trimmedDraftText || (hasDraftImages ? '[图片]' : '');
+    const hasDraftMentions = (channelDraft?.mentions.length ?? 0) > 0;
+    const hasVisibleDraft = !isActive && (trimmedDraftText.length > 0 || hasDraftImages || hasDraftMentions);
+    const draftMentionPrefix = hasDraftMentions
+      ? channelDraft!.mentions.map((mention) => `@${mention.displayName}`).join(' ')
+      : '';
+    const draftSummary = [
+      draftMentionPrefix,
+      trimmedDraftText || (hasDraftImages ? '[图片]' : ''),
+    ]
+      .filter(Boolean)
+      .join(' ');
+    const dmPeer = !isGroupRow ? (display.focusAgent ?? display.primaryAgent) : null;
+    const dmPeerNodeId = dmPeer ? normalizeAvatarNodeId(dmPeer.nodeId) : null;
+    const dmPeerIsOwner = Boolean(dmPeer && (dmPeer.kind === 'owner' || dmPeer.taskId === COORDINATOR_TASK_ID));
+    const dmPeerNodeBadge = dmPeer && dmPeerNodeId
+      ? resolveNodeMachineBadge(dmPeerNodeId, dmPeer.nodeName, effectiveNodes)
+      : null;
+    const showDmPeerNodeBadge = Boolean(
+      dmPeerNodeBadge
+      && dmPeerNodeId
+      && (dmPeerNodeId !== LOCAL_NODE_ID || (dmPeerIsOwner && hasMultipleNodes)),
+    );
 
     return (
       <div
@@ -690,6 +741,14 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
             <div className="flex items-center justify-between gap-1.5">
               <span className="flex min-w-0 items-center gap-1 truncate text-[13px] font-medium">
                 <span className="truncate" title={display.title}>{display.title}</span>
+                {showDmPeerNodeBadge && (
+                  <span
+                    data-testid={`chat-channel-node-badge-${channel.id}`}
+                    className="font-pixel shrink-0 rounded bg-muted/90 px-1 py-0.5 text-[8px] font-medium leading-none text-muted-foreground"
+                  >
+                    {dmPeerNodeBadge}
+                  </span>
+                )}
                 {isArchivedProject && (
                   <span
                     data-testid={`chat-channel-archived-badge-${channel.id}`}
@@ -846,16 +905,49 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
               ? null
               : (candidate.agentRole?.trim() || (labelText !== candidate.taskTitle ? candidate.taskTitle : null));
             const subtitle = [roleOrProject, candidate.nodeName, statusLabel].filter(Boolean).join(' · ');
+            const candidateNodeBadge = resolveNodeMachineBadge(
+              candidate.nodeId,
+              candidate.nodeName,
+              effectiveNodes,
+            );
+            const showCandidateNodeBadge = Boolean(
+              candidateNodeBadge
+              && (candidate.nodeId !== LOCAL_NODE_ID || hasMultipleNodes),
+            );
             const testIdSuffix =
               candidate.sessionId
               || (candidate.agentId && candidate.agentId !== candidate.taskId ? candidate.agentId : 'task');
+            const candidateAvatarId = (() => {
+              const authoritative = lookupAuthoritativeAvatarPokemonId(
+                {
+                  nodeId: candidate.nodeId,
+                  agentId: candidate.agentId,
+                  taskId: candidate.taskId,
+                  sessionId: candidate.sessionId,
+                },
+                agentAvatarIndex,
+              );
+              if (authoritative !== null) return authoritative;
+              const candNode = normalizeAvatarNodeId(candidate.nodeId);
+              const matched = members.find(
+                (m) =>
+                  normalizeAvatarNodeId(m.nodeId) === candNode
+                  && m.taskId === candidate.taskId
+                  && (!candidate.sessionId || m.sessionId === candidate.sessionId),
+              );
+              return readAvatarPokemonId(matched as (GroupMemberRecord & { avatarPokemonId?: number | null }) | undefined);
+            })();
+            const candidateResolvedPokemon =
+              getPokemonAvatarById(candidateAvatarId)
+              ?? getPokemonAvatarForTask(candidate.taskId, candidate.nodeId, labelText, candidate.sessionId);
+            const candidateEasterEggTitle = getPokemonEasterEggTitle(candidateResolvedPokemon.id);
             return (
               <button
                 key={candidate.key}
                 type="button"
                 data-testid={`chat-dm-candidate-${candidate.nodeId}-${candidate.taskId}-${testIdSuffix}`}
                 data-candidate-status={candidate.status}
-                title={[labelText, roleOrProject, candidate.nodeName, statusLabel].filter(Boolean).join(' · ')}
+                title={[labelText, candidateEasterEggTitle, roleOrProject, candidate.nodeName, statusLabel].filter(Boolean).join(' · ')}
                 disabled={startingKey === candidate.key}
                 onClick={() => void handlePickDmCandidate(candidate)}
                 className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left transition-colors hover:bg-accent/75 disabled:opacity-50"
@@ -864,28 +956,7 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
                   taskId={candidate.taskId}
                   nodeId={candidate.nodeId}
                   sessionId={candidate.sessionId}
-                  avatarPokemonId={
-                    (() => {
-                      const authoritative = lookupAuthoritativeAvatarPokemonId(
-                        {
-                          nodeId: candidate.nodeId,
-                          agentId: candidate.agentId,
-                          taskId: candidate.taskId,
-                          sessionId: candidate.sessionId,
-                        },
-                        agentAvatarIndex,
-                      );
-                      if (authoritative !== null) return authoritative;
-                      const candNode = normalizeAvatarNodeId(candidate.nodeId);
-                      const matched = members.find(
-                        (m) =>
-                          normalizeAvatarNodeId(m.nodeId) === candNode
-                          && m.taskId === candidate.taskId
-                          && (!candidate.sessionId || m.sessionId === candidate.sessionId),
-                      );
-                      return readAvatarPokemonId(matched as (GroupMemberRecord & { avatarPokemonId?: number | null }) | undefined);
-                    })()
-                  }
+                  avatarPokemonId={candidateAvatarId}
                   label={labelText}
                   size="sm"
                   status={candidate.status}
@@ -895,9 +966,20 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
                     <span className="truncate text-xs font-medium text-foreground">
                       {labelText}
                     </span>
-                    {candidate.isOwner && (
-                      <span className="shrink-0 rounded-full bg-primary/15 px-1.5 py-0.5 text-[9px] font-semibold leading-none text-primary">
-                        群主
+                    {candidateEasterEggTitle && (
+                      <span
+                        data-testid={`chat-dm-candidate-easter-egg-${candidate.key}`}
+                        className="shrink-0 rounded-sm border border-amber-500/30 bg-amber-500/15 px-1.5 py-0.5 text-[9px] font-semibold leading-none text-amber-700 dark:border-amber-400/30 dark:bg-amber-400/15 dark:text-amber-300"
+                      >
+                        {candidateEasterEggTitle}
+                      </span>
+                    )}
+                    {showCandidateNodeBadge && (
+                      <span
+                        data-testid={`chat-dm-candidate-node-badge-${candidate.key}`}
+                        className="font-pixel shrink-0 rounded bg-muted px-1 py-0.5 text-[8px] font-medium leading-none text-muted-foreground"
+                      >
+                        {candidateNodeBadge}
                       </span>
                     )}
                   </div>

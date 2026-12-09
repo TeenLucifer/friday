@@ -1161,7 +1161,7 @@ describe('FRIDAY <-> Feishu IM bridge (backend full pipeline)', () => {
       assert.equal(activeTransport.sentCards.length, 1);
       assert.equal(activeTransport.sentCards[0].card.header?.title.content, '小明 [电脑端]');
 
-      // In `important` mode, mentioning `@小明` forwards to Feishu.
+      // In `important` mode, plain body `@小明` does NOT forward; only structured `mentions: ['user:local']` forwards.
       const quietUuidChannelId = 'project:660e8400-e29b-41d4-a716-446655440100';
       groupRepo.upsertChannel({
         id: quietUuidChannelId,
@@ -1182,7 +1182,17 @@ describe('FRIDAY <-> Feishu IM bridge (backend full pipeline)', () => {
         channelId: quietUuidChannelId,
         senderType: 'member',
         senderName: '工程 1 号',
+        content: '@小明 这个方案麻烦确认下（未传 structured mentions）',
+      });
+      await flushMicrotasks();
+      assert.equal(activeTransport.sentCards.length, cardsBeforeMention);
+
+      await groupService.sendMessage({
+        channelId: quietUuidChannelId,
+        senderType: 'member',
+        senderName: '工程 1 号',
         content: '@小明 这个方案麻烦确认下',
+        mentions: ['user:local'],
       });
       await flushMicrotasks();
       assert.equal(activeTransport.sentCards.length, cardsBeforeMention + 1);
@@ -1255,7 +1265,7 @@ describe('FRIDAY <-> Feishu IM bridge (backend full pipeline)', () => {
     }
   });
 
-  it('guards messageMentionsDisplayName against code blocks / CJK substrings and scopes agent lookup strictly by nodeId for remote Feishu cards and DMs', async () => {
+  it('enforces pure structured user:local forwarding in important mode and scopes agent lookup strictly by nodeId for remote Feishu cards and DMs', async () => {
     const h = await createTestHarness({ getUserDisplayName: () => '小明' });
     try {
       // Create a local Mac agent whose id (`shared-dev`) collides with a remote Win agent's id.
@@ -1297,7 +1307,7 @@ describe('FRIDAY <-> Feishu IM bridge (backend full pipeline)', () => {
       await h.service.updateConfig({ enabled: true, mode: 'lark-cli', defaultSyncMode: 'important' });
       const transport = h.getMockTransport();
 
-      // 1. Bind a quiet (`important`) project group to test display-name code-block & CJK boundary guards + remote role badge.
+      // 1. Bind a quiet (`important`) project group to verify pure structured `user:local` forwarding + remote role badge.
       const proj = h.groupService.ensureProjectGroupChannel({
         projectId: 'feishu-cross-node',
         projectTitle: '跨机飞书测试',
@@ -1318,9 +1328,10 @@ describe('FRIDAY <-> Feishu IM bridge (backend full pipeline)', () => {
         syncMode: 'important',
       });
 
-      // 1a. Backticked `@小明`, fenced code block, and CJK substring `@小明大王` / `@小明 1 号` MUST NOT forward in `important` mode.
+      // 1a. Plain body `@小明` / backticked `@小明` / fenced code block / CJK substrings MUST NOT forward without `mentions: ['user:local']`.
       const cardsStart = transport.sentCards.length;
       for (const content of [
+        '@小明 纯文本点名不再触发转发',
         '文档示例：`@小明` 不会触发提醒',
         '```md\n@小明 代码块里不触发\n```',
         '@小明大王 只是重名前缀',
@@ -1338,9 +1349,9 @@ describe('FRIDAY <-> Feishu IM bridge (backend full pipeline)', () => {
         });
       }
       await flushMicrotasks();
-      assert.equal(transport.sentCards.length, cardsStart, 'Code-blocked or substring mentions must not forward');
+      assert.equal(transport.sentCards.length, cardsStart, 'Plain body @displayName must not forward in important mode');
 
-      // 1b. Real `@小明 请确认` from remote Win agent forwards with Win's role (`算法`, NOT local Mac's `工程` / `Mac 工程`!).
+      // 1b. Structured `mentions: ['user:local']` from remote Win agent forwards with Win's role (`算法`, NOT local Mac's `工程` / `Mac 工程`!).
       await h.groupService.sendMessage({
         channelId: proj.channel.id,
         senderType: 'member',
@@ -1350,6 +1361,7 @@ describe('FRIDAY <-> Feishu IM bridge (backend full pipeline)', () => {
         sessionId: 'sess-win-shared',
         senderName: 'Win 算法',
         content: '@小明 请确认模型评测结论',
+        mentions: ['user:local'],
       });
       await flushMicrotasks();
       assert.equal(transport.sentCards.length, cardsStart + 1);
@@ -1511,6 +1523,99 @@ describe('FRIDAY <-> Feishu IM bridge (backend full pipeline)', () => {
       await service.stop();
       db.close();
       fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('injects local coordinator structured mentionId for Feishu P2P and bound Main Group @bot messages', async () => {
+    const h = await createTestHarness();
+    try {
+      await h.agentsService.createAgent({
+        id: 'friday-high',
+        name: '星期五 · high',
+        role: '总控',
+        provider: 'agy',
+        avatarPokemonId: 493,
+      });
+
+      await h.service.updateConfig({ enabled: true, mode: 'lark-cli', defaultSyncMode: 'all' });
+      const transport = h.getMockTransport();
+
+      // Bind a Feishu group directly to Main Group (`group`).
+      await h.service.createBinding({
+        fridayChannelId: MAIN_GROUP_CHANNEL_ID,
+        externalChatId: 'oc_main_group_feishu',
+        externalChatName: '飞书总群',
+        syncMode: 'all',
+      });
+
+      // 1. Feishu P2P -> Main Group automatically injects `agent:local:friday-high`.
+      await transport.emitInbound({
+        messageId: 'om_p2p_inject_1',
+        chatId: 'oc_p2p_chat_1',
+        chatType: 'p2p',
+        senderOpenId: 'ou_owner_boss',
+        senderType: 'user',
+        messageType: 'text',
+        text: '查一下当前任务进度',
+        rawContent: '{"text":"查一下当前任务进度"}',
+        imageKeys: [],
+        mentions: [],
+      });
+      await flushMicrotasks();
+
+      // 2. Feishu bound Main Group WITHOUT `@bot` -> `mentions: []` (stays silent, no collision).
+      await transport.emitInbound({
+        messageId: 'om_group_no_bot_1',
+        chatId: 'oc_main_group_feishu',
+        chatType: 'group',
+        senderOpenId: 'ou_owner_boss',
+        senderType: 'user',
+        messageType: 'text',
+        text: '飞书总群里闲聊一句，没有艾特机器人',
+        rawContent: '{"text":"飞书总群里闲聊一句，没有艾特机器人"}',
+        imageKeys: [],
+        mentions: [],
+      });
+      await flushMicrotasks();
+
+      // 2b. Feishu bound Main Group mentioning another human (NOT the bot) -> `mentions: []`.
+      await transport.emitInbound({
+        messageId: 'om_group_other_human_1',
+        chatId: 'oc_main_group_feishu',
+        chatType: 'group',
+        senderOpenId: 'ou_owner_boss',
+        senderType: 'user',
+        messageType: 'text',
+        text: '@_user_2 同事你看下这个链接',
+        rawContent: '{"text":"@_user_2 同事你看下这个链接"}',
+        imageKeys: [],
+        mentions: [{ key: '@_user_2', name: '同事张三', openId: 'ou_other_human' }],
+      });
+      await flushMicrotasks();
+
+      // 3. Feishu bound Main Group WITH `@bot` (`ou_bot_friday`) -> injects `agent:local:friday-high`.
+      await transport.emitInbound({
+        messageId: 'om_group_at_bot_1',
+        chatId: 'oc_main_group_feishu',
+        chatType: 'group',
+        senderOpenId: 'ou_owner_boss',
+        senderType: 'user',
+        messageType: 'text',
+        text: '@_user_1 麻烦安排一下回归测试',
+        rawContent: '{"text":"@_user_1 麻烦安排一下回归测试"}',
+        imageKeys: [],
+        mentions: [{ key: '@_user_1', name: 'FRIDAY 飞书助手', openId: 'ou_bot_friday' }],
+      });
+      await flushMicrotasks();
+
+      const mainMsgs = h.groupRepo.listMessages({ channelId: MAIN_GROUP_CHANNEL_ID }).messages;
+      assert.equal(mainMsgs.length, 4);
+      assert.deepEqual(mainMsgs[0].mentions, ['agent:local:friday-high']);
+      assert.deepEqual(mainMsgs[1].mentions, []);
+      assert.deepEqual(mainMsgs[2].mentions, []);
+      assert.deepEqual(mainMsgs[3].mentions, ['agent:local:friday-high']);
+    } finally {
+      await h.close();
     }
   });
 });

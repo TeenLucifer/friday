@@ -1,16 +1,19 @@
 import assert from 'node:assert/strict';
 
 import { StrictMode, useEffect } from 'react';
-import { act, cleanup, render, waitFor } from '@testing-library/react';
+import { act, cleanup, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, test, vi } from 'vitest';
 
+import { resolveRepoPath } from '@/modules/tasks/utils/taskBoardApi';
 import type { WorkbenchTask } from '@/shared/types';
 
 const wsListeners = new Set<(message: unknown) => void>();
 
 const taskMocks = vi.hoisted(() => ({
   list: vi.fn(),
+  update: vi.fn(),
   bindSession: vi.fn(),
+  renameSession: vi.fn(),
   gitStatus: vi.fn(),
 }));
 
@@ -37,6 +40,7 @@ vi.mock('@/shared/api', async (importOriginal) => {
   const actual = (await importOriginal()) as Record<string, unknown>;
   const actualApi = actual.api as Record<string, unknown>;
   const actualTasks = actualApi.tasks as Record<string, unknown>;
+  const actualGit = actualApi.git as Record<string, unknown>;
   return {
     ...actual,
     api: {
@@ -44,7 +48,13 @@ vi.mock('@/shared/api', async (importOriginal) => {
       tasks: {
         ...actualTasks,
         list: (...args: unknown[]) => taskMocks.list(...args),
+        update: (...args: unknown[]) => taskMocks.update(...args),
         bindSession: (...args: unknown[]) => taskMocks.bindSession(...args),
+        renameSession: (...args: unknown[]) => taskMocks.renameSession(...args),
+      },
+      git: {
+        ...actualGit,
+        status: (...args: unknown[]) => taskMocks.gitStatus(...args),
       },
       gitStatus: (...args: unknown[]) => taskMocks.gitStatus(...args),
     },
@@ -83,9 +93,17 @@ const ARCHIVED_TASK: WorkbenchTask = {
 beforeEach(() => {
   wsListeners.clear();
   taskMocks.list.mockReset();
+  taskMocks.update.mockReset();
   taskMocks.bindSession.mockReset();
+  taskMocks.renameSession.mockReset();
   taskMocks.gitStatus.mockReset();
+  taskMocks.update.mockImplementation(async (taskId: string, patch: Record<string, unknown>) =>
+    jsonResponse({ task: { ...ACTIVE_TASK, id: taskId, ...patch } }),
+  );
   taskMocks.bindSession.mockResolvedValue(jsonResponse({ ok: true }));
+  taskMocks.renameSession.mockImplementation(async (taskId: string) =>
+    jsonResponse({ task: { ...ACTIVE_TASK, id: taskId } }),
+  );
   taskMocks.gitStatus.mockResolvedValue(jsonResponse({ branch: 'main', files: [] }));
 });
 
@@ -94,6 +112,8 @@ afterEach(() => {
 });
 
 const { TasksProvider, useTasks } = await import('@/modules/tasks/context/TasksContext');
+const { TaskContextQuickActions } = await import('@/modules/tasks/TaskContextQuickTools');
+const { default: TaskFormModal } = await import('@/modules/tasks/TaskFormModal');
 
 function TasksProbe({ onValue }: { onValue: (val: ReturnType<typeof useTasks>) => void }) {
   const val = useTasks();
@@ -222,4 +242,395 @@ test('TasksProvider persists session title binding exactly once even under React
     assert.equal(box.ctx?.tasks[0]?.sessions[0]?.label, '严格模式标题同步');
   });
   assert.equal(taskMocks.bindSession.mock.calls.length, 1);
+});
+
+test('resolveRepoPath normalizes Windows backslash repo paths to forward slashes for cross-node Git requests', () => {
+  assert.equal(
+    resolveRepoPath(
+      'maas-workflow',
+      [{ name: 'maas-workflow', path: 'D:\\workbench\\maas-workflow', projectId: null }],
+      'D:\\workbench',
+    ),
+    'D:/workbench/maas-workflow',
+  );
+  assert.equal(
+    resolveRepoPath('sub-repo', [], 'D:\\workbench\\'),
+    'D:/workbench/sub-repo',
+  );
+  assert.equal(
+    resolveRepoPath('D:\\projects\\tool', [], 'D:\\workbench'),
+    'D:/projects/tool',
+  );
+  assert.equal(
+    resolveRepoPath('/Users/dev/workbench/friday', [], '/Users/dev/workbench'),
+    '/Users/dev/workbench/friday',
+  );
+});
+
+test('TasksProvider hydrates remote Win snapshot on cross-node focus, sends normalized repo path to git status, and renders Git change badge in TaskContextQuickActions', async () => {
+  const winTask: WorkbenchTask = {
+    ...ACTIVE_TASK,
+    id: 'ai-image-gen',
+    title: 'ai出图项目',
+    repos: ['maas-workflow'],
+    sessions: [],
+    taskDir: 'D:\\workbench\\tasks\\ai-image-gen',
+    readmePath: 'D:\\workbench\\tasks\\ai-image-gen\\README.md',
+  };
+
+  taskMocks.list.mockImplementation(async (nodeId?: string) => {
+    if (nodeId === 'node-win') {
+      return jsonResponse({
+        tasks: [winTask],
+        availableRepos: [{ name: 'maas-workflow', path: 'D:\\workbench\\maas-workflow' }],
+        workbenchRoot: 'D:\\workbench',
+        workbenchProjectId: 'wb-win',
+      });
+    }
+    return jsonResponse({
+      tasks: [ACTIVE_TASK],
+      availableRepos: [],
+      workbenchRoot: '/workbench',
+      workbenchProjectId: 'wb-local',
+    });
+  });
+
+  taskMocks.gitStatus.mockImplementation(async (projectId: string, _opts: unknown, repoPath?: string, nodeId?: string) => {
+    if (projectId === 'wb-win' && repoPath === 'D:/workbench/maas-workflow' && nodeId === 'node-win') {
+      return jsonResponse({
+        branch: 'main',
+        added: ['src/new.ts'],
+        modified: ['src/app.ts'],
+        untracked: ['src/extra.ts'],
+        deleted: [],
+      });
+    }
+    return jsonResponse({ branch: 'main', added: [], modified: [], untracked: [], deleted: [] });
+  });
+
+  const box: { ctx: ReturnType<typeof useTasks> | null } = { ctx: null };
+
+  render(
+    <TasksProvider>
+      <TasksProbe
+        onValue={(val) => {
+          box.ctx = val;
+        }}
+      />
+      <TaskContextQuickActions taskId="ai-image-gen" nodeId="node-win" mode="project" />
+    </TasksProvider>,
+  );
+
+  // Wait for initial local bootstrap while activeNodeId remains 'local'
+  await waitFor(() => {
+    assert.equal(box.ctx?.tasks.length, 1);
+  });
+
+  // Focusing the Win project task (as GroupChatSidebar does on opening a Win project group) hydrates node-win and fetches Git status
+  act(() => {
+    box.ctx!.setFocusedTask('ai-image-gen', 'node-win');
+  });
+
+  await waitFor(() => {
+    const summary = box.ctx?.getNodeSnapshot('node-win').repoGitSummaries['maas-workflow'];
+    assert.deepEqual(summary, {
+      branch: 'main',
+      added: 2,
+      modified: 1,
+      deleted: 0,
+      total: 3,
+    });
+  });
+
+  // Verify git.status received normalized forward-slash Windows path and target remote nodeId
+  const winGitCall = taskMocks.gitStatus.mock.calls.find(
+    (call) => call[0] === 'wb-win' && call[3] === 'node-win',
+  );
+  assert.ok(winGitCall, 'expected api.git.status to be called for node-win');
+  assert.equal(winGitCall[2], 'D:/workbench/maas-workflow');
+
+  // Verify TaskContextQuickActions renders the Win repo button with live Git count badge "3"
+  const quickActions = await screen.findByTestId('task-context-quick-actions');
+  assert.ok(quickActions.textContent?.includes('maas-workflow'));
+  assert.ok(quickActions.textContent?.includes('3'));
+});
+
+test('TasksProvider preserves remote node _friday task and routes _friday mutations to the target remote node', async () => {
+  const localFriday: WorkbenchTask = {
+    ...ACTIVE_TASK,
+    id: '_friday',
+    title: 'Mac 星期五',
+    sessions: [{ provider: 'agy', id: 'mac-f-1', label: 'Mac high' }],
+  };
+  const winFriday: WorkbenchTask = {
+    ...ACTIVE_TASK,
+    id: '_friday',
+    title: 'Win 星期五',
+    sessions: [{ provider: 'agy', id: 'win-f-1', label: 'Win high' }],
+    taskDir: 'D:\\workbench\\tasks\\_friday',
+    readmePath: 'D:\\workbench\\tasks\\_friday\\README.md',
+  };
+
+  taskMocks.list.mockImplementation(async (nodeId?: string) => {
+    if (nodeId === 'node-win') {
+      return jsonResponse({
+        tasks: [winFriday],
+        availableRepos: [],
+        workbenchRoot: 'D:\\workbench',
+        workbenchProjectId: 'wb-win',
+      });
+    }
+    return jsonResponse({
+      tasks: [localFriday],
+      availableRepos: [],
+      workbenchRoot: '/workbench',
+      workbenchProjectId: 'wb-local',
+    });
+  });
+  taskMocks.bindSession.mockResolvedValue(jsonResponse({ task: winFriday }));
+  taskMocks.renameSession.mockResolvedValue(jsonResponse({ task: winFriday }));
+
+  const box: { ctx: ReturnType<typeof useTasks> | null } = { ctx: null };
+  render(
+    <TasksProvider>
+      <TasksProbe
+        onValue={(val) => {
+          box.ctx = val;
+        }}
+      />
+    </TasksProvider>,
+  );
+
+  await waitFor(() => {
+    assert.equal(box.ctx?.localFridayTask?.title, 'Mac 星期五');
+  });
+
+  // Focusing remote _friday keeps focusedNodeId='node-win' and hydrates remote _friday without filtering it out
+  act(() => {
+    box.ctx!.setFocusedTask('_friday', 'node-win');
+  });
+  assert.equal(box.ctx?.focusedNodeId, 'node-win');
+
+  await waitFor(() => {
+    const remoteFriday = box.ctx?.getNodeSnapshot('node-win').tasks.find((t) => t.id === '_friday');
+    assert.equal(remoteFriday?.title, 'Win 星期五');
+  });
+
+  // Mutations on remote _friday must target 'node-win', never forced to 'local'
+  await act(async () => {
+    await box.ctx!.updateTask('_friday', { title: 'Win 星期五 2' }, 'node-win');
+    await box.ctx!.bindSession('_friday', { provider: 'agy', id: 'win-f-2', label: '新会话' }, 'node-win');
+    await box.ctx!.renameSession('_friday', 'win-f-1', 'Win 主会话', 'agy', 'node-win');
+  });
+
+  assert.equal(taskMocks.update.mock.calls.at(-1)?.[2], 'node-win');
+  assert.equal(taskMocks.bindSession.mock.calls.at(-1)?.[2], 'node-win');
+  assert.equal(taskMocks.renameSession.mock.calls.at(-1)?.[3], 'node-win');
+});
+
+test('TaskFormModal defaults PM to the active project node coordinator before falling back to local coordinator', () => {
+  const macFriday = {
+    id: 'friday-mac',
+    nodeId: 'local',
+    nodeName: 'MacBook',
+    name: '星期五 · Mac',
+    role: '总控',
+    provider: 'agy',
+    sessionId: 'mac-sess',
+    avatarPokemonId: 493,
+    workspaceDir: '/workbench/tasks/_friday',
+    launchCwd: '/workbench/tasks/_friday',
+    status: 'active' as const,
+    createdAt: '2026-12-01T00:00:00.000Z',
+    updatedAt: '2026-12-01T00:00:00.000Z',
+  };
+  const winFriday = {
+    ...macFriday,
+    id: '_friday',
+    nodeId: 'node-win',
+    nodeName: 'DESKTOP-WIN',
+    name: '星期五 · Win',
+    sessionId: null,
+    workspaceDir: 'D:/workbench/tasks/_friday',
+    launchCwd: 'D:/workbench/tasks/_friday',
+  };
+
+  // 1. Creating a project on node-win selects node-win's coordinator by default
+  const { unmount } = render(
+    <TaskFormModal
+      nodeId="node-win"
+      availableRepos={[]}
+      availableAgents={[macFriday, winFriday]}
+      onClose={vi.fn()}
+      onSubmit={vi.fn(async () => undefined)}
+    />,
+  );
+  const winPmTrigger = screen.getByTestId('task-form-pm-select');
+  assert.ok(winPmTrigger.textContent?.includes('星期五 · Win'));
+  unmount();
+
+  // 2. When node-linux has no coordinator yet, falls back to local coordinator
+  render(
+    <TaskFormModal
+      nodeId="node-linux"
+      availableRepos={[]}
+      availableAgents={[macFriday, winFriday]}
+      onClose={vi.fn()}
+      onSubmit={vi.fn(async () => undefined)}
+    />,
+  );
+  const fallbackPmTrigger = screen.getByTestId('task-form-pm-select');
+  assert.ok(fallbackPmTrigger.textContent?.includes('星期五 · Mac'));
+});
+
+test('TasksProvider refreshes cached remote node snapshot once when focusing a newly created remote project absent from cache', async () => {
+  const oldWinTask: WorkbenchTask = {
+    ...ACTIVE_TASK,
+    id: 'old-win-project',
+    title: '旧 Win 项目',
+    repos: ['old-repo'],
+    sessions: [],
+    taskDir: 'D:\\workbench\\tasks\\old-win-project',
+    readmePath: 'D:\\workbench\\tasks\\old-win-project\\README.md',
+  };
+  const newWinTask: WorkbenchTask = {
+    ...ACTIVE_TASK,
+    id: 'new-remote-project',
+    title: '跨机新建项目',
+    repos: ['fresh-repo'],
+    sessions: [],
+    taskDir: 'D:\\workbench\\tasks\\new-remote-project',
+    readmePath: 'D:\\workbench\\tasks\\new-remote-project\\README.md',
+  };
+
+  let winFetchCount = 0;
+  taskMocks.list.mockImplementation(async (nodeId?: string) => {
+    if (nodeId === 'node-win') {
+      winFetchCount += 1;
+      return jsonResponse({
+        tasks: winFetchCount === 1 ? [oldWinTask] : [oldWinTask, newWinTask],
+        availableRepos: [
+          { name: 'old-repo', path: 'D:\\workbench\\old-repo', projectId: null },
+          { name: 'fresh-repo', path: 'D:\\workbench\\fresh-repo', projectId: null },
+        ],
+        workbenchRoot: 'D:\\workbench',
+        workbenchProjectId: 'wb-win',
+      });
+    }
+    return jsonResponse({
+      tasks: [ACTIVE_TASK],
+      availableRepos: [],
+      workbenchRoot: '/workbench',
+      workbenchProjectId: 'wb-local',
+    });
+  });
+
+  const box: { ctx: ReturnType<typeof useTasks> | null } = { ctx: null };
+  render(
+    <TasksProvider>
+      <TasksProbe
+        onValue={(val) => {
+          box.ctx = val;
+        }}
+      />
+      <TaskContextQuickActions taskId="new-remote-project" nodeId="node-win" mode="project" />
+    </TasksProvider>,
+  );
+
+  await waitFor(() => {
+    assert.equal(box.ctx?.tasks.length, 1);
+  });
+
+  // 1. Prime node-win cache with only oldWinTask
+  act(() => {
+    box.ctx!.setFocusedTask('old-win-project', 'node-win');
+  });
+  await waitFor(() => {
+    assert.equal(box.ctx?.getNodeSnapshot('node-win').tasks.length, 1);
+  });
+  assert.equal(winFetchCount, 1);
+
+  // 2. Switching focus to a newly created remote project triggers a single refresh and resolves its repo/docs
+  act(() => {
+    box.ctx!.setFocusedTask('new-remote-project', 'node-win');
+  });
+  await waitFor(() => {
+    const fetched = box.ctx?.getNodeSnapshot('node-win').tasks.find((t) => t.id === 'new-remote-project');
+    assert.equal(fetched?.title, '跨机新建项目');
+  });
+  assert.equal(winFetchCount, 2);
+
+  const quickActions = await screen.findByTestId('task-context-quick-actions');
+  assert.ok(quickActions.textContent?.includes('fresh-repo'));
+});
+
+test('TasksProvider does not loop repeatedly when a focused remote taskId still does not exist after refresh', async () => {
+  const oldWinTask: WorkbenchTask = {
+    ...ACTIVE_TASK,
+    id: 'old-win-project',
+    title: '旧 Win 项目',
+    repos: [],
+    sessions: [],
+    taskDir: 'D:\\workbench\\tasks\\old-win-project',
+    readmePath: 'D:\\workbench\\tasks\\old-win-project\\README.md',
+  };
+
+  let winFetchCount = 0;
+  taskMocks.list.mockImplementation(async (nodeId?: string) => {
+    if (nodeId === 'node-win') {
+      winFetchCount += 1;
+      return jsonResponse({
+        tasks: [oldWinTask],
+        availableRepos: [],
+        workbenchRoot: 'D:\\workbench',
+        workbenchProjectId: 'wb-win',
+      });
+    }
+    return jsonResponse({
+      tasks: [ACTIVE_TASK],
+      availableRepos: [],
+      workbenchRoot: '/workbench',
+      workbenchProjectId: 'wb-local',
+    });
+  });
+
+  const box: { ctx: ReturnType<typeof useTasks> | null } = { ctx: null };
+  render(
+    <TasksProvider>
+      <TasksProbe
+        onValue={(val) => {
+          box.ctx = val;
+        }}
+      />
+    </TasksProvider>,
+  );
+
+  await waitFor(() => {
+    assert.equal(box.ctx?.tasks.length, 1);
+  });
+
+  // Prime cache with oldWinTask
+  act(() => {
+    box.ctx!.setFocusedTask('old-win-project', 'node-win');
+  });
+  await waitFor(() => {
+    assert.equal(winFetchCount, 1);
+  });
+
+  // Focus a non-existent taskId -> refreshes exactly once, never loops even if re-focused within cooldown
+  act(() => {
+    box.ctx!.setFocusedTask('missing-ghost-project', 'node-win');
+  });
+  await waitFor(() => {
+    assert.equal(winFetchCount, 2);
+  });
+
+  act(() => {
+    box.ctx!.setFocusedTask('old-win-project', 'node-win');
+  });
+  act(() => {
+    box.ctx!.setFocusedTask('missing-ghost-project', 'node-win');
+  });
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.equal(winFetchCount, 2);
 });

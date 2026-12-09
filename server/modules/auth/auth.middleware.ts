@@ -31,8 +31,8 @@ type AuthenticatedWebSocketIdentity = {
 
 const LOCAL_DISPATCH_TOKEN_FILENAME = 'local-dispatch-token';
 const NODE_TOKEN_FILENAME = 'node-token';
-let cachedLocalDispatchToken: string | null = null;
-let cachedNodeToken: string | null = null;
+let cachedLocalDispatchToken: { path: string; value: string } | null = null;
+let cachedNodeToken: { path: string; value: string } | null = null;
 
 function getDefaultLocalDispatchTokenPath(): string {
   return process.env.FRIDAY_DISPATCH_TOKEN_PATH
@@ -49,13 +49,13 @@ function getDefaultNodeTokenPath(): string {
 function readOrCreatePersistentSecret(
   tokenPath: string,
   defaultPath: string,
-  getCached: () => string | null,
-  setCached: (value: string) => void,
+  getCached: () => { path: string; value: string } | null,
+  setCached: (entry: { path: string; value: string }) => void,
   label: string,
 ): string {
   const existingCached = tokenPath === defaultPath ? getCached() : null;
-  if (existingCached) {
-    return existingCached;
+  if (existingCached && existingCached.path === tokenPath) {
+    return existingCached.value;
   }
 
   try {
@@ -63,7 +63,7 @@ function readOrCreatePersistentSecret(
       const existing = fs.readFileSync(tokenPath, 'utf8').trim();
       if (existing.length >= 32) {
         if (tokenPath === defaultPath) {
-          setCached(existing);
+          setCached({ path: tokenPath, value: existing });
         }
         return existing;
       }
@@ -83,7 +83,7 @@ function readOrCreatePersistentSecret(
     );
   }
   if (tokenPath === defaultPath) {
-    setCached(generated);
+    setCached({ path: tokenPath, value: generated });
   }
   return generated;
 }
@@ -98,7 +98,7 @@ function getOrCreateLocalDispatchToken(tokenPath = getDefaultLocalDispatchTokenP
     tokenPath,
     getDefaultLocalDispatchTokenPath(),
     () => cachedLocalDispatchToken,
-    (value) => { cachedLocalDispatchToken = value; },
+    (entry) => { cachedLocalDispatchToken = entry; },
     LOCAL_DISPATCH_TOKEN_FILENAME,
   );
 }
@@ -112,7 +112,7 @@ function getOrCreateNodeToken(tokenPath = getDefaultNodeTokenPath()): string {
     tokenPath,
     getDefaultNodeTokenPath(),
     () => cachedNodeToken,
-    (value) => { cachedNodeToken = value; },
+    (entry) => { cachedNodeToken = entry; },
     NODE_TOKEN_FILENAME,
   );
 }

@@ -17,11 +17,13 @@ import {
   type UpdateImChannelBindingPatch,
 } from '@/modules/database/index.js';
 import {
-  contentMentionsFullName,
-  extractInlineMentions,
+  buildAgentParticipantKey,
+  buildTaskParticipantKey,
+  isCoordinatorAgentId,
   isProjectGroupChannelId,
   MAIN_GROUP_CHANNEL_ID,
   messageMentionsUser,
+  OWNER_TASK_ID,
   USER_PARTICIPANT_KEY,
   type GroupChatService,
 } from '@/modules/group-chat/index.js';
@@ -209,32 +211,6 @@ function parseLegacyProjectChannelId(
   const projectId = rest.slice(sepIdx + 1).trim();
   if (!nodeId || !projectId) return null;
   return { nodeId, projectId };
-}
-
-function messageMentionsDisplayName(
-  message: Pick<GroupMessageRecord, 'mentions' | 'content' | 'conclusion'>,
-  displayName: string | null | undefined,
-): boolean {
-  const normalized = displayName?.trim().toLowerCase();
-  if (!normalized) return false;
-  if (contentMentionsFullName(message.content, displayName)) return true;
-  if (contentMentionsFullName(message.conclusion, displayName)) return true;
-  if (
-    Array.isArray(message.mentions)
-    && message.mentions.some((m) => m.trim().replace(/^@+/, '').toLowerCase() === normalized)
-  ) {
-    // Do not let an auto-extracted inline prefix (e.g. `@工程 1 号` -> `'工程'`) bypass the CJK word-boundary check.
-    const extractedFromBody = new Set(
-      [
-        ...extractInlineMentions(message.content),
-        ...extractInlineMentions(message.conclusion),
-      ].map((t) => t.trim().toLowerCase()),
-    );
-    if (!extractedFromBody.has(normalized)) {
-      return true;
-    }
-  }
-  return false;
 }
 
 export function formatCompactNodeLabel(
@@ -620,10 +596,6 @@ export function createImBridgeService(deps: ImBridgeServiceDependencies) {
     if (message.kind === 'system_fallback' || message.senderType === 'system') return true;
     if (message.senderType === 'owner') return true;
     if (messageMentionsUser(message)) return true;
-    const preferredDisplayName = readPreferredUserDisplayName();
-    if (preferredDisplayName && messageMentionsDisplayName(message, preferredDisplayName)) {
-      return true;
-    }
     if (
       message.senderType !== 'user'
       && previousUserMessageAt !== undefined
@@ -632,6 +604,36 @@ export function createImBridgeService(deps: ImBridgeServiceDependencies) {
       return true;
     }
     return false;
+  };
+
+  const resolveLocalCoordinatorMentionId = (): string => {
+    if (agentsService) {
+      try {
+        const localAgents = agentsService.repository.listAgents({ includeArchived: false });
+        const coords = localAgents.filter((a) =>
+          isCoordinatorAgentId(a.id, { role: a.role, nodeId: LOCAL_NODE_ID }),
+        );
+        const preferred = coords.find((a) => a.id === OWNER_TASK_ID || a.id.endsWith('-high')) ?? coords[0];
+        if (preferred?.id) {
+          return buildAgentParticipantKey(LOCAL_NODE_ID, preferred.id);
+        }
+      } catch {
+        // Fall back to canonical task key when `workbench_agents` is unavailable.
+      }
+    }
+    return buildTaskParticipantKey(LOCAL_NODE_ID, OWNER_TASK_ID);
+  };
+
+  const eventMentionsFeishuBot = (event: FeishuInboundEvent): boolean => {
+    if (!Array.isArray(event.mentions) || event.mentions.length === 0) return false;
+    const botOpenId = runtime.botOpenId?.trim() || '';
+    const botNameLower = runtime.botName?.trim().toLowerCase() || '';
+    return event.mentions.some(
+      (mention) =>
+        (Boolean(botOpenId) && mention.openId === botOpenId)
+        || (Boolean(botNameLower) && mention.name.trim().toLowerCase() === botNameLower)
+        || !mention.name.trim(),
+    );
   };
 
   const collectOutboundImageFiles = (message: GroupMessageRecord): string[] => {
@@ -1184,6 +1186,9 @@ export function createImBridgeService(deps: ImBridgeServiceDependencies) {
         const targetChannelId =
           resolveCanonicalChannelId(settings.p2pTargetChannelId || MAIN_GROUP_CHANNEL_ID)
           || MAIN_GROUP_CHANNEL_ID;
+        const p2pMentions = targetChannelId === MAIN_GROUP_CHANNEL_ID
+          ? [resolveLocalCoordinatorMentionId()]
+          : undefined;
         const fridayMsgUid = crypto.randomUUID();
         inFlightInboundUids.add(fridayMsgUid);
         try {
@@ -1193,6 +1198,7 @@ export function createImBridgeService(deps: ImBridgeServiceDependencies) {
             senderType: 'user',
             senderName: resolveUserDisplayName(settings),
             content,
+            ...(p2pMentions ? { mentions: p2pMentions } : {}),
             ...(downloadedPaths.length > 0 ? { artifacts: downloadedPaths } : {}),
           });
           repository.recordMessageMap({
@@ -1216,6 +1222,10 @@ export function createImBridgeService(deps: ImBridgeServiceDependencies) {
       const content = cleanedText || (downloadedPaths.length > 0 ? '[飞书图片]' : '');
       if (!content) return;
 
+      const groupMentions =
+        binding.fridayChannelId === MAIN_GROUP_CHANNEL_ID && eventMentionsFeishuBot(event)
+          ? [resolveLocalCoordinatorMentionId()]
+          : undefined;
       const fridayMsgUid = crypto.randomUUID();
       inFlightInboundUids.add(fridayMsgUid);
       try {
@@ -1225,6 +1235,7 @@ export function createImBridgeService(deps: ImBridgeServiceDependencies) {
           senderType: 'user',
           senderName: resolveUserDisplayName(settings),
           content,
+          ...(groupMentions ? { mentions: groupMentions } : {}),
           ...(downloadedPaths.length > 0 ? { artifacts: downloadedPaths } : {}),
         });
         repository.recordMessageMap({

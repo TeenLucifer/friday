@@ -5,6 +5,10 @@ import path from 'node:path';
 
 import { readAgyConversationSummary } from '@/modules/providers/index.js';
 import {
+  ensureClaudeProjectTrusted,
+  hasClaudeSessionTranscript,
+} from '@/modules/websocket/services/claude-project-trust.js';
+import {
   BRACKETED_PASTE_END,
   BRACKETED_PASTE_START,
   DISPATCH_READY_BRACKETED_PASTE,
@@ -31,19 +35,36 @@ import { stripAnsiSequences } from '@/shared/utils.js';
 export { BRACKETED_PASTE_END, BRACKETED_PASTE_START };
 
 const DEFAULT_DISPATCH_SUBMIT_DELAY_MS = 80;
+const DEFAULT_CLAUDE_DISPATCH_SUBMIT_DELAY_MS = 150;
+const DEFAULT_CLAUDE_MULTILINE_SUBMIT_DELAY_MS = 250;
+const MAX_CLAUDE_DISPATCH_SUBMIT_DELAY_MS = 600;
+const DEFAULT_POSIX_MULTILINE_SUBMIT_DELAY_MS = 180;
+const MAX_POSIX_DISPATCH_SUBMIT_DELAY_MS = 400;
 const DEFAULT_WINDOWS_DISPATCH_SUBMIT_DELAY_MS = 200;
 const DEFAULT_WINDOWS_PASTE_CHUNK_CHARS = 256;
 const DEFAULT_WINDOWS_PASTE_CHUNK_DELAY_MS = 12;
+const DEFAULT_POSIX_LONG_PASTE_CHUNK_CHARS = 256;
+const DEFAULT_POSIX_LONG_PASTE_CHUNK_DELAY_MS = 15;
+const POSIX_LONG_PROMPT_THRESHOLD_CHARS = 256;
+const CLAUDE_MULTILINE_CHUNK_THRESHOLD_CHARS = 128;
 const DEFAULT_DISPATCH_READY_SETTLE_MS = 250;
+const DEFAULT_CLAUDE_READY_SETTLE_MS = 450;
 const DEFAULT_AGY_READY_SETTLE_MS = 350;
 const DEFAULT_DISPATCH_IDLE_SETTLE_MS = 1200;
 const DEFAULT_DISPATCH_MAX_WAIT_MS = 6000;
+const DEFAULT_CLAUDE_MAX_WAIT_MS = 12_000;
 const DEFAULT_AGY_MAX_WAIT_MS = 20_000;
 
 const AGY_INPUT_READY_REGEX = /\?\s*for shortcuts/i;
 const AGY_LOADING_STATUS_REGEX =
   /(?:Signing in\.\.\.|Accessing workspace:|Loading conversation|Authenticating\.\.\.)/i;
 const AGY_TRUST_PROMPT_REGEX = /Do you trust the contents of this (?:project|folder|workspace)/i;
+const CLAUDE_TRUST_PROMPT_REGEX =
+  /(?:Do you trust the files in this folder|Is this a project you created or one you trust|Yes,\s*I trust this folder)/i;
+const CLAUDE_AUTO_MODE_MODAL_REGEX =
+  /(?:Make auto mode your default permission mode\?|No,\s*keep bypass permissions)/i;
+const CLAUDE_INPUT_READY_REGEX =
+  /(?:bypass permissions on|\?\s*for shortcuts|shift\+tab to cycle|Try\s+"[^"]+")/i;
 
 export type DispatchProvider = 'agy' | 'codex' | 'claude';
 
@@ -127,7 +148,10 @@ function splitBracketedPasteChunks(prompt: string, chunkChars: number): string[]
   return chunks;
 }
 
-function resolvePasteInjectionTiming(timing?: DispatchManagedPtyTiming): {
+export function resolvePasteInjectionTiming(
+  timing?: DispatchManagedPtyTiming,
+  context?: { provider?: string; prompt?: string },
+): {
   platform: NodeJS.Platform;
   submitDelayMs: number;
   pasteChunkChars: number;
@@ -135,21 +159,74 @@ function resolvePasteInjectionTiming(timing?: DispatchManagedPtyTiming): {
 } {
   const platform = timing?.platform ?? process.platform;
   const isWin32 = platform === 'win32';
-  const submitDelayMs =
-    timing?.submitDelayMs
-    ?? (isWin32 ? DEFAULT_WINDOWS_DISPATCH_SUBMIT_DELAY_MS : DEFAULT_DISPATCH_SUBMIT_DELAY_MS);
+  const isClaude = context?.provider === 'claude';
+  const prompt = context?.prompt ?? '';
+  const promptLength = prompt.length;
+  const newlineCount = (prompt.match(/\r?\n/g) ?? []).length;
+  const isMultiline = newlineCount > 0;
+  const isLongPrompt = promptLength >= POSIX_LONG_PROMPT_THRESHOLD_CHARS;
+
+  let defaultSubmitDelayMs: number;
+  if (isWin32) {
+    if (isClaude && (isLongPrompt || isMultiline)) {
+      defaultSubmitDelayMs = Math.min(
+        MAX_CLAUDE_DISPATCH_SUBMIT_DELAY_MS,
+        Math.max(
+          DEFAULT_CLAUDE_MULTILINE_SUBMIT_DELAY_MS,
+          DEFAULT_CLAUDE_MULTILINE_SUBMIT_DELAY_MS + Math.floor(promptLength / 10) + newlineCount * 15,
+        ),
+      );
+    } else if (isLongPrompt || isMultiline) {
+      defaultSubmitDelayMs = Math.min(
+        MAX_POSIX_DISPATCH_SUBMIT_DELAY_MS,
+        DEFAULT_WINDOWS_DISPATCH_SUBMIT_DELAY_MS + Math.floor(promptLength / 15) + newlineCount * 10,
+      );
+    } else {
+      defaultSubmitDelayMs = DEFAULT_WINDOWS_DISPATCH_SUBMIT_DELAY_MS;
+    }
+  } else if (isClaude) {
+    if (isMultiline || isLongPrompt) {
+      defaultSubmitDelayMs = Math.min(
+        MAX_CLAUDE_DISPATCH_SUBMIT_DELAY_MS,
+        Math.max(
+          DEFAULT_CLAUDE_MULTILINE_SUBMIT_DELAY_MS,
+          DEFAULT_CLAUDE_MULTILINE_SUBMIT_DELAY_MS + Math.floor(promptLength / 8) + newlineCount * 20,
+        ),
+      );
+    } else {
+      defaultSubmitDelayMs = DEFAULT_CLAUDE_DISPATCH_SUBMIT_DELAY_MS;
+    }
+  } else if (isMultiline || isLongPrompt) {
+    defaultSubmitDelayMs = Math.min(
+      MAX_POSIX_DISPATCH_SUBMIT_DELAY_MS,
+      Math.max(
+        DEFAULT_POSIX_MULTILINE_SUBMIT_DELAY_MS,
+        150 + Math.floor(promptLength / 12) + newlineCount * 15,
+      ),
+    );
+  } else {
+    defaultSubmitDelayMs = DEFAULT_DISPATCH_SUBMIT_DELAY_MS;
+  }
+
+  const submitDelayMs = timing?.submitDelayMs ?? defaultSubmitDelayMs;
+  const shouldChunkPosix =
+    !isWin32 && (isLongPrompt || (isClaude && isMultiline && promptLength >= CLAUDE_MULTILINE_CHUNK_THRESHOLD_CHARS));
   const pasteChunkChars =
     timing?.pasteChunkChars !== undefined
       ? Math.max(0, Math.floor(timing.pasteChunkChars))
       : isWin32
         ? DEFAULT_WINDOWS_PASTE_CHUNK_CHARS
-        : 0;
+        : shouldChunkPosix
+          ? DEFAULT_POSIX_LONG_PASTE_CHUNK_CHARS
+          : 0;
   const pasteChunkDelayMs =
     timing?.pasteChunkDelayMs !== undefined
       ? Math.max(0, Math.floor(timing.pasteChunkDelayMs))
       : isWin32
         ? DEFAULT_WINDOWS_PASTE_CHUNK_DELAY_MS
-        : 0;
+        : pasteChunkChars > 0
+          ? DEFAULT_POSIX_LONG_PASTE_CHUNK_DELAY_MS
+          : 0;
   return { platform, submitDelayMs, pasteChunkChars, pasteChunkDelayMs };
 }
 
@@ -160,8 +237,8 @@ function injectBracketedPastePrompt(
 ): () => void {
   const resolvedTiming =
     typeof timing === 'number'
-      ? resolvePasteInjectionTiming({ submitDelayMs: timing })
-      : resolvePasteInjectionTiming(timing);
+      ? resolvePasteInjectionTiming({ submitDelayMs: timing }, { provider: session.provider, prompt })
+      : resolvePasteInjectionTiming(timing, { provider: session.provider, prompt });
   const { submitDelayMs, pasteChunkChars, pasteChunkDelayMs } = resolvedTiming;
   const chunks = splitBracketedPasteChunks(prompt, pasteChunkChars);
 
@@ -206,6 +283,9 @@ function injectBracketedPastePrompt(
       const committedId = session.pendingClaudeSessionId;
       session.pendingClaudeSessionId = null;
       bindProviderSession(session, committedId);
+    }
+    if (session.provider === 'claude') {
+      session.checkClaudeSessionDrift?.();
     }
     finishInjection();
   };
@@ -252,19 +332,36 @@ function schedulePromptInjectionWhenReady(
   timing?: DispatchManagedPtyTiming,
 ): void {
   const isAgy = session.provider === 'agy';
+  const isClaude = session.provider === 'claude';
   const readySettleMs =
-    timing?.readySettleMs ?? (isAgy ? DEFAULT_AGY_READY_SETTLE_MS : DEFAULT_DISPATCH_READY_SETTLE_MS);
+    timing?.readySettleMs
+    ?? (isAgy
+      ? DEFAULT_AGY_READY_SETTLE_MS
+      : isClaude
+        ? DEFAULT_CLAUDE_READY_SETTLE_MS
+        : DEFAULT_DISPATCH_READY_SETTLE_MS);
   const idleSettleMs = timing?.idleSettleMs ?? DEFAULT_DISPATCH_IDLE_SETTLE_MS;
-  const maxWaitMs = timing?.maxWaitMs ?? (isAgy ? DEFAULT_AGY_MAX_WAIT_MS : DEFAULT_DISPATCH_MAX_WAIT_MS);
+  const maxWaitMs =
+    timing?.maxWaitMs
+    ?? (isAgy
+      ? DEFAULT_AGY_MAX_WAIT_MS
+      : isClaude
+        ? DEFAULT_CLAUDE_MAX_WAIT_MS
+        : DEFAULT_DISPATCH_MAX_WAIT_MS);
 
   let done = false;
   let settleTimer: ReturnType<typeof setTimeout> | null = null;
   let trustConfirmTimer: ReturnType<typeof setTimeout> | null = null;
+  let modalStepTimer: ReturnType<typeof setTimeout> | null = null;
   let maxTimer: ReturnType<typeof setTimeout> | null = null;
   let cancelSubmit: (() => void) | null = null;
   let agyRecentPlain = '';
   let agyReadyDetected = false;
   let trustPromptConfirmed = false;
+  let claudeRecentPlain = '';
+  let claudeAutoModeDismissed = false;
+  let claudeModalDismissing = false;
+  let claudeWaitingForPostModalPrompt = false;
 
   const cleanupTimersAndHook = () => {
     if (settleTimer) {
@@ -274,6 +371,10 @@ function schedulePromptInjectionWhenReady(
     if (trustConfirmTimer) {
       clearTimeout(trustConfirmTimer);
       trustConfirmTimer = null;
+    }
+    if (modalStepTimer) {
+      clearTimeout(modalStepTimer);
+      modalStepTimer = null;
     }
     if (maxTimer) {
       clearTimeout(maxTimer);
@@ -362,6 +463,121 @@ function schedulePromptInjectionWhenReady(
 
       if (agyReadyDetected && chunk.length > 0) {
         scheduleReadyInjection();
+      }
+      return;
+    }
+
+    if (isClaude) {
+      const plainChunk = stripAnsiSequences(chunk);
+      if (chunk.includes('\x1b[2J') || chunk.includes('\x1b[H\x1b[J')) {
+        claudeRecentPlain = plainChunk.slice(-2048);
+      } else {
+        claudeRecentPlain = `${claudeRecentPlain}${plainChunk}`.slice(-2048);
+      }
+
+      if (!trustPromptConfirmed && CLAUDE_TRUST_PROMPT_REGEX.test(claudeRecentPlain)) {
+        trustPromptConfirmed = true;
+        claudeModalDismissing = true;
+        claudeWaitingForPostModalPrompt = true;
+        claudeRecentPlain = '';
+        if (settleTimer) {
+          clearTimeout(settleTimer);
+          settleTimer = null;
+        }
+        const confirmDelay = Math.min(200, Math.max(0, readySettleMs));
+        const sendTrustEnter = () => {
+          trustConfirmTimer = null;
+          if (!done && !session.externalLockDetected) {
+            session.pty.write('\r');
+          }
+          claudeModalDismissing = false;
+        };
+        if (confirmDelay <= 0) {
+          sendTrustEnter();
+        } else {
+          trustConfirmTimer = setTimeout(sendTrustEnter, confirmDelay);
+          trustConfirmTimer.unref?.();
+        }
+        return;
+      }
+
+      if (!claudeAutoModeDismissed && CLAUDE_AUTO_MODE_MODAL_REGEX.test(claudeRecentPlain)) {
+        claudeAutoModeDismissed = true;
+        claudeModalDismissing = true;
+        claudeWaitingForPostModalPrompt = true;
+        claudeRecentPlain = '';
+        if (settleTimer) {
+          clearTimeout(settleTimer);
+          settleTimer = null;
+        }
+        const stepDelay = Math.min(120, Math.max(0, readySettleMs));
+        const sendSelectKeepBypass = () => {
+          modalStepTimer = null;
+          if (done || session.externalLockDetected) {
+            claudeModalDismissing = false;
+            return;
+          }
+          session.pty.write('\x1b[B');
+          const sendEnter = () => {
+            modalStepTimer = null;
+            if (!done && !session.externalLockDetected) {
+              session.pty.write('\r');
+            }
+            claudeModalDismissing = false;
+          };
+          if (stepDelay <= 0) {
+            sendEnter();
+          } else {
+            modalStepTimer = setTimeout(sendEnter, stepDelay);
+            modalStepTimer.unref?.();
+          }
+        };
+        if (stepDelay <= 0) {
+          sendSelectKeepBypass();
+        } else {
+          modalStepTimer = setTimeout(sendSelectKeepBypass, stepDelay);
+          modalStepTimer.unref?.();
+        }
+        return;
+      }
+
+      if (claudeModalDismissing) {
+        if (settleTimer) {
+          clearTimeout(settleTimer);
+          settleTimer = null;
+        }
+        return;
+      }
+
+      if (claudeWaitingForPostModalPrompt) {
+        if (CLAUDE_AUTO_MODE_MODAL_REGEX.test(plainChunk) || CLAUDE_TRUST_PROMPT_REGEX.test(plainChunk)) {
+          if (settleTimer) {
+            clearTimeout(settleTimer);
+            settleTimer = null;
+          }
+          return;
+        }
+        if (chunk.includes(DISPATCH_READY_BRACKETED_PASTE) || CLAUDE_INPUT_READY_REGEX.test(claudeRecentPlain)) {
+          claudeWaitingForPostModalPrompt = false;
+          scheduleReadyInjection();
+          return;
+        }
+        if (plainChunk.trim().length > 0) {
+          if (settleTimer) clearTimeout(settleTimer);
+          settleTimer = setTimeout(triggerInjection, idleSettleMs);
+          settleTimer.unref?.();
+        }
+        return;
+      }
+
+      if (chunk.includes(DISPATCH_READY_BRACKETED_PASTE) || CLAUDE_INPUT_READY_REGEX.test(claudeRecentPlain)) {
+        scheduleReadyInjection();
+        return;
+      }
+      if (chunk.length > 0) {
+        if (settleTimer) clearTimeout(settleTimer);
+        settleTimer = setTimeout(triggerInjection, idleSettleMs);
+        settleTimer.unref?.();
       }
       return;
     }
@@ -554,6 +770,35 @@ export function dispatchManagedPtySession(
         dispatchedAt: unboundSession.lastDispatchedAt ?? dispatchedAt,
         pendingInjection: unboundSession.pendingInjection,
       });
+    }
+  }
+
+  if (input.provider === 'claude') {
+    const preTrustClaudeWorkspace =
+      dependencies.ensureClaudeProjectTrusted
+      ?? ((dir: string) =>
+        ensureClaudeProjectTrusted(dir, {
+          claudeConfigDir: dependencies.claudeConfigDir,
+        }));
+    try {
+      preTrustClaudeWorkspace(resolvedCwd);
+    } catch {
+      // Best-effort pre-trust must never abort dispatch.
+    }
+
+    if (resolvedResumeId) {
+      const checkTranscript =
+        dependencies.hasClaudeSessionTranscript
+        ?? ((dir: string, sid: string) =>
+          hasClaudeSessionTranscript(dir, sid, {
+            claudeConfigDir: dependencies.claudeConfigDir,
+          }));
+      if (!checkTranscript(resolvedCwd, resolvedResumeId)) {
+        console.warn(
+          `[WARN] PTY dispatch missing Claude transcript for sessionId=${resolvedResumeId} in cwd=${resolvedCwd}; falling back to fresh --session-id`,
+        );
+        resolvedResumeId = null;
+      }
     }
   }
 

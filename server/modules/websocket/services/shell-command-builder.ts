@@ -64,6 +64,23 @@ export type ShellWebSocketDependencies = {
   readClaudeSessionBusy?: ReadClaudeSessionBusyFn;
   /** Resolves shell executable and login arguments for plain interactive terminals (overrideable in tests). */
   resolvePlainShellLaunch?: () => PlainShellLaunch;
+  /** Pre-trusts a Claude workspace directory in `~/.claude.json` (overrideable in tests). */
+  ensureClaudeProjectTrusted?: (cwd: string) => boolean;
+  /** Verifies that `~/.claude/projects/<encoded-cwd>/<sessionId>.jsonl` exists before `--resume` (overrideable in tests). */
+  hasClaudeSessionTranscript?: (cwd: string, sessionId: string) => boolean;
+  /** Override `~/.claude` config directory for Claude transcript & drift tracking (overrideable in tests). */
+  claudeConfigDir?: string;
+  /** Override polling interval (ms) for Claude session ID drift detection (overrideable in tests). */
+  claudeDriftPollIntervalMs?: number;
+  /**
+   * Resolves persisted local agent directories (`launchCwd`, `workspaceDir`) for
+   * a `(provider, sessionIds)` pair when cold-starting with a stale/moved `projectPath`
+   * (overrideable in tests).
+   */
+  resolveAgentFallbackDirectories?: (
+    provider: string,
+    sessionIds: string[],
+  ) => Array<string | null | undefined>;
 };
 
 export type ShellLaunch = {

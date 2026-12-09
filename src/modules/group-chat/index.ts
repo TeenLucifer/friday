@@ -40,6 +40,7 @@ export type {
   GroupChatContextValue,
   GroupChatDraftsContextValue,
   PendingChatImage,
+  SelectedComposerMention,
   StartDmTarget,
 } from '@/modules/group-chat/context/GroupChatContext';
 export {
@@ -126,6 +127,20 @@ export {
 export { GroupChatMessageCard } from '@/modules/group-chat/GroupChatMessageCard';
 export { GroupChatPanel, GroupChatSidebar } from '@/modules/group-chat/GroupChatSidebar';
 export type { GroupChatPanelProps } from '@/modules/group-chat/GroupChatSidebar';
+export {
+  ALL_MENTION_ID,
+  doesStructuredMentionMatchMember,
+  isStructuredMentionId,
+  parseStructuredMentionId,
+  resolveNodeMachineBadge,
+  resolvePreferredStructuredMentionId,
+  resolveStructuredMentionBadge,
+  resolveStructuredMentionBadges,
+  USER_LOCAL_MENTION_ID,
+  type ParsedStructuredMention,
+  type ResolvedStructuredMentionBadge,
+  type ResolveStructuredMentionContext,
+} from '@/modules/group-chat/structuredMentions';
 export { GroupChatToastContainer } from '@/modules/group-chat/GroupChatToastContainer';
 export { GroupChatToggleButton } from '@/modules/group-chat/GroupChatToggleButton';
 export {
@@ -133,8 +148,10 @@ export {
   FRIDAY_POKEMON,
   getPokemonAvatarById,
   getPokemonAvatarForTask,
+  getPokemonEasterEggTitle,
   hashAvatarKey,
   POKEDEX_TOTAL_COUNT,
+  POKEMON_EASTER_EGG_TITLES,
   USER_AVATAR_SRC,
 } from '@/modules/group-chat/pokemonAvatars';
 export type { PokemonAvatarSpec } from '@/modules/group-chat/pokemonAvatars';

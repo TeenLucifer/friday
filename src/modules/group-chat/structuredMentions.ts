@@ -1,0 +1,411 @@
+import {
+  lookupAuthoritativeAgentMeta,
+  type AgentAvatarIndex,
+  type AuthoritativeAgentMeta,
+} from '@/modules/group-chat/agentAvatarIndex';
+import {
+  COORDINATOR_TASK_ID,
+  formatPlatformBadge,
+  LOCAL_NODE_ID,
+  normalizeNodeId,
+} from '@/shared/nodeRouting';
+import type {
+  GroupChannelParticipant,
+  GroupMemberNodeStatus,
+  GroupMemberRecord,
+} from '@/shared/types';
+
+export const ALL_MENTION_ID = 'all';
+export const USER_LOCAL_MENTION_ID = 'user:local';
+
+export type ParsedStructuredMention =
+  | { kind: 'all'; raw: 'all' }
+  | { kind: 'user'; raw: 'user:local'; nodeId: 'local' }
+  | { kind: 'agent'; raw: string; nodeId: string; agentId: string }
+  | { kind: 'session'; raw: string; nodeId: string; taskId: string; sessionId: string }
+  | { kind: 'task'; raw: string; nodeId: string; taskId: string };
+
+export type ResolveStructuredMentionContext = {
+  members?: readonly GroupMemberRecord[];
+  participants?: readonly GroupChannelParticipant[];
+  agentAvatarIndex?: AgentAvatarIndex | null;
+  nodes?: readonly GroupMemberNodeStatus[];
+};
+
+export type ResolvedStructuredMentionBadge = {
+  id: string;
+  displayName: string;
+  nodeTag: string | null;
+  isAll: boolean;
+  isUser: boolean;
+  isOwner: boolean;
+};
+
+const STRUCTURED_NODE_TOKEN_REGEX = /^(?:local|hub|node-[a-z0-9][a-z0-9._-]*)$/i;
+const MAC_NODE_HINT_REGEX = /mac|darwin|macbook|imac/i;
+const WIN_NODE_HINT_REGEX = /(?:^|[^a-z])win(?:dows)?|\b(?:desktop|laptop)-[a-z0-9-]+/i;
+const LINUX_NODE_HINT_REGEX = /linux|ubuntu|debian|centos|fedora|arch|wsl/i;
+const OWNER_MENTION_PREFIX_CHECK = /^星期五\s*[·-]/;
+const OWNER_MENTION_PREFIX_STRIP = /^(?:星期五\s*[·-]\s*)+/;
+
+function formatCoordinatorMentionLabel(rawLabel?: string | null): string {
+  const clean = rawLabel?.trim() ?? '';
+  if (!clean || clean === '星期五') return '星期五';
+  if (OWNER_MENTION_PREFIX_CHECK.test(clean)) {
+    const suffix = clean.replace(OWNER_MENTION_PREFIX_STRIP, '').trim();
+    if (!suffix || suffix === '星期五') return '星期五';
+    return `星期五 · ${suffix}`;
+  }
+  return `星期五 · ${clean}`;
+}
+
+function normalizeStructuredNodeToken(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!STRUCTURED_NODE_TOKEN_REGEX.test(trimmed)) return null;
+  const lower = trimmed.toLowerCase();
+  if (lower === 'local' || lower === 'hub') return lower;
+  return trimmed;
+}
+
+/**
+ * Parses a structured mention target ID matching the unified backend contract:
+ * - `all`
+ * - `user:local`
+ * - `agent:<nodeId>:<agentId>`
+ * - `session:<nodeId>:<taskId>:<sessionId>` or `<nodeId>:<taskId>:<sessionId>`
+ * - `task:<nodeId>:<taskId>` or `<nodeId>:<taskId>`
+ *
+ * Legacy bare display names (e.g. `"星期五"`, `"用户"`, `"task-management"`) return `null`.
+ */
+export function parseStructuredMentionId(raw: string): ParsedStructuredMention | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.startsWith('@') || /\s/.test(trimmed)) return null;
+
+  const lower = trimmed.toLowerCase();
+  if (lower === ALL_MENTION_ID) {
+    return { kind: 'all', raw: ALL_MENTION_ID };
+  }
+  if (lower === USER_LOCAL_MENTION_ID) {
+    return { kind: 'user', raw: USER_LOCAL_MENTION_ID, nodeId: LOCAL_NODE_ID };
+  }
+
+  const parts = trimmed.split(':');
+  if (parts.length < 2) return null;
+
+  const head = parts[0].toLowerCase();
+  if (head === 'agent') {
+    if (parts.length !== 3) return null;
+    const nodeId = normalizeStructuredNodeToken(parts[1]);
+    const agentId = parts[2].trim();
+    if (!nodeId || !agentId) return null;
+    return { kind: 'agent', raw: trimmed, nodeId, agentId };
+  }
+
+  if (head === 'session') {
+    if (parts.length < 4) return null;
+    const nodeId = normalizeStructuredNodeToken(parts[1]);
+    const taskId = parts[2].trim();
+    const sessionId = parts.slice(3).join(':').trim();
+    if (!nodeId || !taskId || !sessionId) return null;
+    return { kind: 'session', raw: trimmed, nodeId, taskId, sessionId };
+  }
+
+  if (head === 'task') {
+    if (parts.length !== 3) return null;
+    const nodeId = normalizeStructuredNodeToken(parts[1]);
+    const taskId = parts[2].trim();
+    if (!nodeId || !taskId) return null;
+    return { kind: 'task', raw: trimmed, nodeId, taskId };
+  }
+
+  const directNodeId = normalizeStructuredNodeToken(parts[0]);
+  if (!directNodeId) return null;
+
+  if (parts.length === 2) {
+    const taskId = parts[1].trim();
+    if (!taskId) return null;
+    return { kind: 'task', raw: trimmed, nodeId: directNodeId, taskId };
+  }
+
+  const taskId = parts[1].trim();
+  const sessionId = parts.slice(2).join(':').trim();
+  if (!taskId || !sessionId) return null;
+  return { kind: 'session', raw: trimmed, nodeId: directNodeId, taskId, sessionId };
+}
+
+/** Returns true strictly for canonical structured mention IDs (never bare names). */
+export function isStructuredMentionId(raw: string): boolean {
+  return parseStructuredMentionId(raw) !== null;
+}
+
+/** Matches a structured mention target ID against a live `GroupMemberRecord` (zero regex text guessing). */
+export function doesStructuredMentionMatchMember(
+  rawMention: string,
+  member: GroupMemberRecord,
+): boolean {
+  const parsed = parseStructuredMentionId(rawMention);
+  if (!parsed) return false;
+  if (parsed.kind === 'all') return true;
+  if (parsed.kind === 'user') return false;
+
+  const memberNodeId = normalizeNodeId(member.nodeId);
+  if (parsed.nodeId !== memberNodeId) return false;
+
+  const memberTaskId = member.taskId?.trim() || '';
+  const memberSessionId = member.sessionId?.trim() || '';
+  const memberAgentId = member.agentId?.trim() || '';
+  const memberMentionId = member.mentionId?.trim() || '';
+
+  if (memberMentionId && memberMentionId === parsed.raw) {
+    return true;
+  }
+
+  if (parsed.kind === 'agent') {
+    if (memberAgentId && memberAgentId === parsed.agentId) {
+      return true;
+    }
+    const isOwner = member.role === 'owner' || memberTaskId === COORDINATOR_TASK_ID;
+    return isOwner && parsed.agentId === COORDINATOR_TASK_ID;
+  }
+
+  if (parsed.kind === 'session') {
+    if (memberTaskId !== parsed.taskId) return false;
+    return Boolean(memberSessionId && memberSessionId === parsed.sessionId);
+  }
+
+  return memberTaskId === parsed.taskId;
+}
+
+/** Resolves a compact uppercase platform/machine badge (`MAC` / `WIN` / `LINUX` / truncated node label). */
+export function resolveNodeMachineBadge(
+  nodeId?: string | null,
+  nodeName?: string | null,
+  nodes: readonly GroupMemberNodeStatus[] = [],
+): string | null {
+  const normalizedId = normalizeNodeId(nodeId);
+  const matchedNode = nodes.find((node) => normalizeNodeId(node.nodeId) === normalizedId);
+  if (matchedNode?.platform) {
+    return formatPlatformBadge(matchedNode.platform, normalizedId !== LOCAL_NODE_ID);
+  }
+
+  const rawName = nodeName?.trim() || '';
+  const matchedNodeName = matchedNode?.nodeName?.trim() || '';
+  const effectiveName = !rawName || rawName === '本机' || rawName === normalizedId
+    ? (matchedNodeName || rawName)
+    : rawName;
+
+  const probe = `${effectiveName} ${matchedNodeName} ${normalizedId}`;
+  if (MAC_NODE_HINT_REGEX.test(probe)) return 'MAC';
+  if (WIN_NODE_HINT_REGEX.test(probe)) return 'WIN';
+  if (LINUX_NODE_HINT_REGEX.test(probe)) return 'LINUX';
+
+  if (normalizedId === LOCAL_NODE_ID && typeof navigator !== 'undefined') {
+    const ua = `${navigator.platform || ''} ${navigator.userAgent || ''}`;
+    if (/mac|iphone|ipad|ipod/i.test(ua)) return 'MAC';
+    if (/(?:^|[^a-z])win/i.test(ua)) return 'WIN';
+    if (/linux/i.test(ua)) return 'LINUX';
+    return null;
+  }
+
+  if (effectiveName && effectiveName !== '本机' && effectiveName !== LOCAL_NODE_ID) {
+    return effectiveName.length > 8 ? `${effectiveName.slice(0, 8)}…` : effectiveName;
+  }
+
+  return normalizedId === LOCAL_NODE_ID ? null : normalizedId.slice(0, 8).toUpperCase();
+}
+
+/**
+ * Resolves the canonical structured mention ID for a live member or coordinator,
+ * preferring backend `mentionId`, then `agent:<nodeId>:<agentId>`, then `memberId` / `session` / `task`.
+ */
+export function resolvePreferredStructuredMentionId(options: {
+  nodeId: string;
+  taskId: string;
+  agentId?: string | null;
+  mentionId?: string | null;
+  memberId?: string | null;
+  sessionId?: string | null;
+  authMeta?: AuthoritativeAgentMeta | null;
+}): string {
+  const nodeId = normalizeNodeId(options.nodeId);
+  const explicitMentionId = options.mentionId?.trim();
+  if (explicitMentionId && isStructuredMentionId(explicitMentionId)) {
+    return explicitMentionId;
+  }
+  const agentId = options.agentId?.trim() || options.authMeta?.id?.trim() || '';
+  if (agentId) {
+    return `agent:${nodeId}:${agentId}`;
+  }
+  const memberId = options.memberId?.trim();
+  if (memberId && isStructuredMentionId(memberId)) {
+    return memberId;
+  }
+  const sessionId = options.sessionId?.trim();
+  if (sessionId) {
+    return `${nodeId}:${options.taskId}:${sessionId}`;
+  }
+  return `task:${nodeId}:${options.taskId}`;
+}
+
+type ParticipantWithAgentMeta = GroupChannelParticipant & {
+  agentId?: string | null;
+};
+
+/**
+ * Resolves a single structured mention ID into a bubble badge payload (`@星期五 · WIN`, `@所有人`, `@你`).
+ * Returns `null` for legacy bare names so historical messages render cleanly without duplication.
+ */
+export function resolveStructuredMentionBadge(
+  rawMention: string,
+  context: ResolveStructuredMentionContext = {},
+): ResolvedStructuredMentionBadge | null {
+  const parsed = parseStructuredMentionId(rawMention);
+  if (!parsed) return null;
+
+  if (parsed.kind === 'all') {
+    return {
+      id: ALL_MENTION_ID,
+      displayName: '所有人',
+      nodeTag: null,
+      isAll: true,
+      isUser: false,
+      isOwner: false,
+    };
+  }
+
+  if (parsed.kind === 'user') {
+    return {
+      id: USER_LOCAL_MENTION_ID,
+      displayName: '你',
+      nodeTag: null,
+      isAll: false,
+      isUser: true,
+      isOwner: false,
+    };
+  }
+
+  const members = context.members ?? [];
+  const participants = context.participants ?? [];
+  const nodes = context.nodes ?? [];
+  const agentAvatarIndex = context.agentAvatarIndex;
+
+  let matchedMember: GroupMemberRecord | undefined;
+  let matchedParticipant: ParticipantWithAgentMeta | undefined;
+  let authMeta: AuthoritativeAgentMeta | null = null;
+
+  if (parsed.kind === 'agent') {
+    authMeta = lookupAuthoritativeAgentMeta(
+      { nodeId: parsed.nodeId, agentId: parsed.agentId },
+      agentAvatarIndex,
+    );
+    matchedParticipant = participants.find((p) => {
+      if (p.kind === 'user') return false;
+      const pm = p as ParticipantWithAgentMeta;
+      return normalizeNodeId(p.nodeId) === parsed.nodeId
+        && (pm.agentId?.trim() === parsed.agentId
+          || (parsed.agentId === COORDINATOR_TASK_ID && (p.kind === 'owner' || p.taskId === COORDINATOR_TASK_ID)));
+    }) as ParticipantWithAgentMeta | undefined;
+    matchedMember = members.find((m) =>
+      normalizeNodeId(m.nodeId) === parsed.nodeId
+      && (m.agentId?.trim() === parsed.agentId
+        || m.mentionId?.trim() === parsed.raw
+        || (authMeta?.sessionId && m.sessionId?.trim() === authMeta.sessionId)
+        || (parsed.agentId === COORDINATOR_TASK_ID && (m.role === 'owner' || m.taskId === COORDINATOR_TASK_ID))),
+    );
+  } else if (parsed.kind === 'session') {
+    authMeta = lookupAuthoritativeAgentMeta(
+      { nodeId: parsed.nodeId, taskId: parsed.taskId, sessionId: parsed.sessionId },
+      agentAvatarIndex,
+    );
+    matchedMember = members.find(
+      (m) =>
+        normalizeNodeId(m.nodeId) === parsed.nodeId
+        && m.taskId === parsed.taskId
+        && (m.sessionId?.trim() || '') === parsed.sessionId,
+    );
+    matchedParticipant = participants.find(
+      (p) =>
+        p.kind !== 'user'
+        && normalizeNodeId(p.nodeId) === parsed.nodeId
+        && p.taskId === parsed.taskId
+        && (p.sessionId?.trim() || '') === parsed.sessionId,
+    ) as ParticipantWithAgentMeta | undefined;
+  } else {
+    authMeta = lookupAuthoritativeAgentMeta(
+      { nodeId: parsed.nodeId, taskId: parsed.taskId },
+      agentAvatarIndex,
+    );
+    matchedMember = members.find(
+      (m) => normalizeNodeId(m.nodeId) === parsed.nodeId && m.taskId === parsed.taskId,
+    );
+    matchedParticipant = participants.find(
+      (p) =>
+        p.kind !== 'user'
+        && normalizeNodeId(p.nodeId) === parsed.nodeId
+        && p.taskId === parsed.taskId,
+    ) as ParticipantWithAgentMeta | undefined;
+  }
+
+  const isOwner = Boolean(
+    (parsed.kind === 'agent' && parsed.agentId === COORDINATOR_TASK_ID)
+    || ((parsed.kind === 'session' || parsed.kind === 'task') && parsed.taskId === COORDINATOR_TASK_ID)
+    || matchedMember?.role === 'owner'
+    || matchedParticipant?.kind === 'owner'
+    || authMeta?.role === '总控',
+  );
+
+  const displayName = isOwner
+    ? formatCoordinatorMentionLabel(
+        matchedMember?.sessionLabel
+        || matchedParticipant?.sessionLabel
+        || authMeta?.name
+        || null,
+      )
+    : (
+        authMeta?.name?.trim()
+        || matchedParticipant?.label?.trim()
+        || matchedMember?.sessionLabel?.trim()
+        || matchedMember?.taskTitle?.trim()
+        || matchedParticipant?.taskTitle?.trim()
+        || (parsed.kind === 'agent' ? parsed.agentId : parsed.taskId)
+      );
+
+  const rawNodeTag = resolveNodeMachineBadge(
+    parsed.nodeId,
+    matchedMember?.nodeName || matchedParticipant?.nodeName || authMeta?.nodeName || null,
+    nodes,
+  );
+  const hasMultipleNodes = nodes.length > 1
+    || new Set(members.map((m) => normalizeNodeId(m.nodeId))).size > 1;
+  const shouldShowNodeTag = Boolean(
+    rawNodeTag
+    && (parsed.nodeId !== LOCAL_NODE_ID || hasMultipleNodes || isOwner),
+  );
+
+  return {
+    id: parsed.raw,
+    displayName,
+    nodeTag: shouldShowNodeTag ? rawNodeTag : null,
+    isAll: false,
+    isUser: false,
+    isOwner,
+  };
+}
+
+/** Resolves and deduplicates valid structured mention badges for a message's `mentions` array. */
+export function resolveStructuredMentionBadges(
+  mentions: readonly string[] | null | undefined,
+  context: ResolveStructuredMentionContext = {},
+): ResolvedStructuredMentionBadge[] {
+  if (!Array.isArray(mentions) || mentions.length === 0) return [];
+  const badges: ResolvedStructuredMentionBadge[] = [];
+  const seen = new Set<string>();
+  for (const raw of mentions) {
+    const resolved = resolveStructuredMentionBadge(raw, context);
+    if (!resolved || seen.has(resolved.id)) continue;
+    seen.add(resolved.id);
+    badges.push(resolved);
+  }
+  return badges;
+}

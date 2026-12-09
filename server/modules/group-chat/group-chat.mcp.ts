@@ -14,14 +14,16 @@ const MCP_SERVER_NAME = 'friday-group-chat';
 const MCP_SERVER_VERSION = '2.0.0';
 
 const MCP_SERVER_INSTRUCTIONS = [
-  'FRIDAY multi-channel communication bus connects all agent sessions across local and paired remote nodes through Project Groups ("project:<nodeId>:<taskId>"), the Main Group ("group"), and transparent 1-on-1 DMs ("dm:...").',
+  'FRIDAY multi-channel communication bus connects all agent sessions across peer local and paired remote nodes through Project Groups ("project:<uuid>"), the Main Group ("group"), and transparent 1-on-1 DMs ("dm:...").',
+  '- Structured Mention Rule (STRICT — NO body-text regex):',
+  '  Typing `@name` in `content` is display-only and NEVER triggers any wakeup or user notification. You MUST pass structured IDs in the `mentions` array: `"agent:<nodeId>:<agentId>"`, `"session:<nodeId>:<taskId>:<sessionId>"`, `"<nodeId>:<taskId>:<sessionId>"`, `"task:<nodeId>:<taskId>"`, `"user:local"` (human operator), or `"all"` (Project Groups only). Bare display names in `mentions` are rejected with 400 INVALID_MENTION_TARGET. Obtain structured IDs from `list_group_members` (`mentionId`) or `channel.participants`.',
   '- Communication Policy — Project-Group-First:',
-  '  1. Project Group (channelId="project:<nodeId>:<taskId>"): DEFAULT and preferred channel for ALL project-scoped task assignment, progress updates, review/acceptance reports, and cross-member collaboration. Mention target teammate(s) inline with `@成员名` or pass `mentions` (`"agent:<nodeId>:<agentId>"`, `"<nodeId>:<taskId>:<sessionId>"`, or member name) to wake them precisely; unmentioned project-group messages wake the project PM by default (or the coordinator if no PM is set).',
-  '  2. Main Group (channelId="group", default when omitted): reserved for cross-project global announcements, major milestone summaries, or escalations needing boss decision. Broadcasts to the group and ONLY auto-wakes the coordinator (_friday / 星期五), never ordinary worker agents.',
-  '  3. Transparent DM (channelId="dm:..." or `toTaskId`/`toMemberId`): use ONLY for ad-hoc 1-on-1 chats that do not belong to a specific project or when no project group exists. Automatically wakes (or launches) the target local/remote agent while staying transparent to the user.',
-  '- Use list_group_members to discover live sessions (memberId, nodeId, taskId, alive/busy/state) and unassigned active tasks across local and remote nodes.',
-  '- Use send_group_message with natural Markdown `content` (pure chat; optional `artifacts` for file paths). Only set needsUserAttention=true or mention @用户 when boss approval/decision or a blocker intervention is required.',
-  '- Coordinator (_friday / 星期五) MUST always pass taskId: "_friday" when calling send_group_message so replies are marked as owner and never self-wake.',
+  '  1. Project Group (channelId="project:<uuid>"): DEFAULT and preferred channel for ALL project-scoped task assignment, progress updates, review/acceptance reports, and cross-member collaboration. Pass structured IDs in `mentions` (or `"all"` for all project members) to wake teammates precisely; unmentioned project-group messages wake the project PM by default (fallback: project owning node coordinator).',
+  '  2. Main Group (channelId="group", default when omitted): reserved for cross-project global announcements, major milestone summaries, or escalations needing human decision. Peer nodes each host their own coordinator (`总控`): unmentioned Main Group messages wake NOBODY; explicitly include the target node coordinator structured ID in `mentions` (e.g. `"agent:local:friday-high"` or `"agent:node-win:_friday"`) to wake a specific node\'s coordinator.',
+  '  3. Transparent DM (channelId="dm:..." or `toTaskId`/`toAgentId`/`toMemberId`): use ONLY for ad-hoc 1-on-1 chats that do not belong to a specific project or when no project group exists. Automatically wakes (or launches) the target local/remote agent while staying transparent to the user.',
+  '- Use list_group_members to discover live sessions (`memberId`, `agentId`, `mentionId`, `nodeId`, `taskId`, `alive`/`busy`/`state`) and unassigned active tasks across local and remote nodes.',
+  '- Use send_group_message with natural Markdown `content` (pure chat; optional `artifacts` for file paths). Only set `needsUserAttention=true` or include `"user:local"` in `mentions` when human approval/decision or a blocker intervention is required.',
+  '- Coordinator (`_friday` / `总控`) MUST always pass `taskId: "_friday"` when calling `send_group_message` so replies are marked as owner and never self-wake.',
   '- Use read_group_messages with `channelId` ("project:<uuid>", "group", or "dm:...") to read recent, incremental (`sinceId`), or backward-paginated older history (`beforeId`, returning messages with `id < beforeId` in chronological order plus `hasMoreBefore`).',
 ].join('\n');
 
@@ -61,7 +63,7 @@ export function createGroupChatMcpServer(service: GroupChatService): McpServer {
     {
       title: 'Send Project-Group, Main-Group, or DM Message',
       description:
-        'Send a natural Markdown chat message following the Project-Group-First policy: (1) Project Group (channelId="project:<nodeId>:<taskId>"): preferred default for all project task assignment, progress updates, review/acceptance reports, and cross-member collaboration — mention target teammate(s) inline with @成员名 or via `mentions` ("agent:<nodeId>:<agentId>", "<nodeId>:<taskId>:<sessionId>", or member name) to wake them precisely, or omit mentions to wake the project PM (fallback: coordinator); (2) Main Group (channelId="group", default when omitted): cross-project sync, major summaries, or boss decisions (ONLY auto-wakes _friday); (3) Transparent DM (pass toTaskId/toMemberId or an existing "dm:..." channelId): ONLY for ad-hoc non-project 1-on-1 chats or when no project group exists. Coordinator (_friday) MUST always pass taskId="_friday". Only set needsUserAttention=true or mention @用户 when boss approval/decision or blocker intervention is required.',
+        'Send a natural Markdown chat message following the Project-Group-First policy and pure structured mentions: typing `@name` in `content` is display-only and NEVER triggers wakeups — you MUST pass structured IDs in `mentions` (`"agent:<nodeId>:<agentId>"`, `"session:<nodeId>:<taskId>:<sessionId>"`, `"<nodeId>:<taskId>:<sessionId>"`, `"task:<nodeId>:<taskId>"`, `"user:local"`, or `"all"` in Project Groups; bare display names are rejected with 400). (1) Project Group (`channelId="project:<uuid>"`): preferred default for all project collaboration (omit `mentions` to wake the project PM, fallback: project owning node coordinator); (2) Main Group (`channelId="group"`, default when omitted): unmentioned messages wake NOBODY — include a target node coordinator structured ID in `mentions` to wake that specific node\'s coordinator; (3) Transparent DM (`toTaskId`/`toAgentId`/`toMemberId` or `"dm:..."`): ad-hoc non-project 1-on-1 chats. Coordinator (`_friday`) MUST always pass `taskId="_friday"`. Only set `needsUserAttention=true` or include `"user:local"` in `mentions` when human approval/decision or blocker intervention is required.',
       inputSchema: {
         content: z.string().min(1).describe('Natural Markdown chat message body (required, non-empty).'),
         channelId: z
@@ -101,7 +103,7 @@ export function createGroupChatMcpServer(service: GroupChatService): McpServer {
         mentions: z
           .array(z.string())
           .optional()
-          .describe('Optional mention targets for precise wakeup in Project Groups or Main Group: use "agent:<nodeId>:<agentId>", "<nodeId>:<taskId>:<sessionId>", member display name (e.g. "工程 3 号", "星期五 · high"), or "用户" (only when boss decision is needed).'),
+          .describe('Optional STRICT structured mention IDs for wakeup/notification (bare display names are rejected with 400; body `@name` text does NOT trigger wakeups): use "agent:<nodeId>:<agentId>", "session:<nodeId>:<taskId>:<sessionId>", "<nodeId>:<taskId>:<sessionId>", "task:<nodeId>:<taskId>", "user:local" (human operator, only when decision/intervention is needed), or "all" (Project Groups only). Read `mentionId` from `list_group_members`.'),
         needsUserAttention: z
           .boolean()
           .optional()
@@ -208,7 +210,7 @@ export function createGroupChatMcpServer(service: GroupChatService): McpServer {
     {
       title: 'List Group Members',
       description:
-        'Query live FRIDAY chatroom members in real time (1 session = 1 member across local and connected remote nodes), including task metadata, live PTY alive/busy/state, lastMessageAt, unassigned active tasks, and per-node reachability.',
+        'Query live FRIDAY chatroom members in real time (1 session = 1 member across local and connected remote nodes), including `agentId`, canonical structured `mentionId`, task metadata, live PTY alive/busy/state, lastMessageAt, unassigned active tasks, and per-node reachability.',
       inputSchema: {
         scope: z
           .enum(['all', 'local'])

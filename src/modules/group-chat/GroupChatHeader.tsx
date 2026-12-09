@@ -12,12 +12,14 @@ import {
   readChannelAvatar,
 } from '@/modules/group-chat/GroupChatAvatar';
 import type { OpenMessageTerminalTarget } from '@/modules/group-chat/GroupChatMessageCard';
+import { resolveNodeMachineBadge } from '@/modules/group-chat/structuredMentions';
 import { FeishuChannelSyncButton } from '@/modules/im-bridge';
 import { SessionInlineRenameControl, TaskContextQuickActions } from '@/modules/tasks';
-import { COORDINATOR_TASK_ID, LOCAL_NODE_ID } from '@/shared/nodeRouting';
+import { COORDINATOR_TASK_ID, LOCAL_NODE_ID, normalizeNodeId } from '@/shared/nodeRouting';
 import type {
   GroupChannelParticipant,
   GroupChannelSummary,
+  GroupMemberNodeStatus,
   GroupMemberRecord,
   LLMProvider,
 } from '@/shared/types';
@@ -55,6 +57,7 @@ export type GroupChatHeaderProps = {
   channelDisplay: ChannelDisplayInfo;
   headerSubtitle: string;
   members: readonly GroupMemberRecord[];
+  nodes?: readonly GroupMemberNodeStatus[];
   agentAvatarIndex: AgentAvatarIndex;
   busyChannelByMember: ReadonlyMap<string, string>;
   agentParticipants: readonly GroupChannelParticipant[];
@@ -88,6 +91,7 @@ export function GroupChatHeader({
   channelDisplay,
   headerSubtitle,
   members,
+  nodes = [],
   agentAvatarIndex,
   busyChannelByMember,
   agentParticipants,
@@ -113,6 +117,20 @@ export function GroupChatHeader({
   onToggleChannelPin,
   onOpenMessageTerminal,
 }: GroupChatHeaderProps) {
+  const dmPeer = !isGroupChannel ? (channelDisplay.focusAgent ?? channelDisplay.primaryAgent) : null;
+  const dmPeerNodeId = dmPeer ? normalizeNodeId(dmPeer.nodeId) : null;
+  const dmPeerIsOwner = Boolean(dmPeer && (dmPeer.kind === 'owner' || dmPeer.taskId === COORDINATOR_TASK_ID));
+  const hasMultipleNodes = nodes.length > 1
+    || new Set(members.map((member) => normalizeNodeId(member.nodeId))).size > 1;
+  const dmHeaderNodeBadge = dmPeer && dmPeerNodeId
+    ? resolveNodeMachineBadge(dmPeerNodeId, dmPeer.nodeName, nodes)
+    : null;
+  const showDmHeaderNodeBadge = Boolean(
+    dmHeaderNodeBadge
+    && dmPeerNodeId
+    && (dmPeerNodeId !== LOCAL_NODE_ID || (dmPeerIsOwner && hasMultipleNodes)),
+  );
+
   return (
     <header className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-border/60 bg-background/95 px-4">
       <div className="flex min-w-0 shrink items-center gap-2.5">
@@ -199,6 +217,14 @@ export function GroupChatHeader({
               >
                 {channelDisplay.title}
               </h2>
+            )}
+            {showDmHeaderNodeBadge && (
+              <span
+                data-testid="chat-header-node-badge"
+                className="font-pixel shrink-0 rounded-sm bg-muted px-1.5 py-0.5 text-[8px] font-medium leading-none text-muted-foreground"
+              >
+                {dmHeaderNodeBadge}
+              </span>
             )}
             {isArchivedProjectGroup && (
               <span

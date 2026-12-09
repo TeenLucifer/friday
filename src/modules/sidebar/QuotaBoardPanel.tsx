@@ -300,7 +300,7 @@ export default function QuotaBoardPanel() {
 
   const updatedLabel = formatRelativeUpdatedAt(data?.queriedAt, nowMs);
   const lowestPercent = data?.lowestRemainingPercent ?? null;
-  const isLowQuota = typeof lowestPercent === 'number' && Number.isFinite(lowestPercent) && lowestPercent <= 20;
+  const isLowQuota = typeof lowestPercent === 'number' && Number.isFinite(lowestPercent) && lowestPercent < 20;
 
   return (
     <div

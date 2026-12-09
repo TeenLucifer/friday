@@ -241,4 +241,113 @@ describe('group-chat MCP auto-registrar', () => {
       assert.ok(second.every((o) => o.status === 'unchanged'));
     });
   });
+
+  it('registers only Claude without creating ~/.codex or ~/.gemini when only Claude is installed', () => {
+    withTempHome((homeDir) => {
+      const fakeBinDir = path.join(homeDir, 'bin');
+      fs.mkdirSync(fakeBinDir, { recursive: true });
+      const claudeBin = path.join(fakeBinDir, 'claude');
+      fs.writeFileSync(claudeBin, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+
+      const first = registerWorkbenchMcpsForLocalClients({
+        homeDir,
+        env: { PATH: fakeBinDir },
+        platform: 'linux',
+        serverPort: 3001,
+        dispatchToken: 'linux-claude-only',
+      });
+
+      const byClient = (client: 'agy' | 'codex' | 'claude') =>
+        first.filter((o) => o.client === client).map((o) => o.status);
+
+      assert.deepEqual(byClient('agy'), ['skipped', 'skipped', 'skipped']);
+      assert.deepEqual(byClient('codex'), ['skipped', 'skipped', 'skipped']);
+      assert.deepEqual(byClient('claude'), ['updated', 'updated', 'updated']);
+
+      // Must NOT create ~/.codex or ~/.gemini directories on a Claude-only machine.
+      assert.equal(fs.existsSync(path.join(homeDir, '.codex')), false);
+      assert.equal(fs.existsSync(path.join(homeDir, '.gemini')), false);
+
+      const claudeJson = JSON.parse(fs.readFileSync(path.join(homeDir, '.claude.json'), 'utf8'));
+      assert.equal(claudeJson.mcpServers[GROUP_MCP_SERVER_NAME].url, 'http://127.0.0.1:3001/mcp/group');
+      assert.equal(claudeJson.mcpServers[TASKS_MCP_SERVER_NAME].url, 'http://127.0.0.1:3001/mcp/tasks');
+      assert.equal(claudeJson.mcpServers[AGENTS_MCP_SERVER_NAME].url, 'http://127.0.0.1:3001/mcp/agents');
+
+      // Second run remains idempotent and still does not create ~/.codex or ~/.gemini.
+      const second = registerWorkbenchMcpsForLocalClients({
+        homeDir,
+        env: { PATH: fakeBinDir },
+        platform: 'linux',
+        serverPort: 3001,
+        dispatchToken: 'linux-claude-only',
+      });
+      assert.deepEqual(second.filter((o) => o.client === 'claude').map((o) => o.status), [
+        'unchanged',
+        'unchanged',
+        'unchanged',
+      ]);
+      assert.equal(fs.existsSync(path.join(homeDir, '.codex')), false);
+      assert.equal(fs.existsSync(path.join(homeDir, '.gemini')), false);
+    });
+  });
+
+  it('detects all three CLIs via PATH and supports explicit custom config path overrides', () => {
+    withTempHome((homeDir) => {
+      const fakeBinDir = path.join(homeDir, 'bin');
+      fs.mkdirSync(fakeBinDir, { recursive: true });
+      for (const bin of ['agy', 'codex', 'claude']) {
+        fs.writeFileSync(path.join(fakeBinDir, bin), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+      }
+
+      const first = registerWorkbenchMcpsForLocalClients({
+        homeDir,
+        env: { PATH: fakeBinDir },
+        platform: 'linux',
+        serverPort: 3001,
+        dispatchToken: 'all-path-token',
+      });
+      assert.equal(first.length, 9);
+      assert.ok(first.every((o) => o.status === 'updated'));
+
+      const second = registerWorkbenchMcpsForLocalClients({
+        homeDir,
+        env: { PATH: fakeBinDir },
+        platform: 'linux',
+        serverPort: 3001,
+        dispatchToken: 'all-path-token',
+      });
+      assert.equal(second.length, 9);
+      assert.ok(second.every((o) => o.status === 'unchanged'));
+    });
+
+    withTempHome((homeDir) => {
+      const customCodexPath = path.join(homeDir, 'custom', 'codex.toml');
+      const outcomes = registerWorkbenchMcpsForLocalClients({
+        homeDir,
+        env: {},
+        platform: 'linux',
+        codexConfigPath: customCodexPath,
+        serverPort: 3001,
+        dispatchToken: 'override-token',
+      });
+      assert.deepEqual(outcomes.filter((o) => o.client === 'agy').map((o) => o.status), [
+        'skipped',
+        'skipped',
+        'skipped',
+      ]);
+      assert.deepEqual(outcomes.filter((o) => o.client === 'codex').map((o) => o.status), [
+        'updated',
+        'updated',
+        'updated',
+      ]);
+      assert.deepEqual(outcomes.filter((o) => o.client === 'claude').map((o) => o.status), [
+        'skipped',
+        'skipped',
+        'skipped',
+      ]);
+      assert.equal(fs.existsSync(customCodexPath), true);
+      assert.equal(fs.existsSync(path.join(homeDir, '.gemini')), false);
+      assert.equal(fs.existsSync(path.join(homeDir, '.claude.json')), false);
+    });
+  });
 });

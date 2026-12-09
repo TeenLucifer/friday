@@ -167,6 +167,16 @@ export function createAgentsRouter(service: AgentsService): express.Router {
     response.json(result);
   }));
 
+  router.post('/:agentId/reset-session', asyncHandler(async (request, response) => {
+    const result = await service.resetAgentSession(String(request.params.agentId));
+    response.json(result);
+  }));
+
+  router.delete('/:agentId', asyncHandler(async (request, response) => {
+    const result = await service.deleteAgent(String(request.params.agentId));
+    response.json(result);
+  }));
+
   router.get('/:agentId/files', asyncHandler(async (request, response) => {
     const payload = await service.listAgentFiles(String(request.params.agentId));
     response.json(payload);

@@ -16,6 +16,7 @@ import {
   EMPTY_CHANNEL_DRAFT,
   useGroupChatDrafts,
   type PendingChatImage,
+  type SelectedComposerMention,
 } from '@/modules/group-chat/context/GroupChatContext';
 import {
   buildMentionCandidates,
@@ -27,6 +28,7 @@ import {
 import { api, readApiErrorMessage } from '@/shared/api';
 import type {
   GroupChannelSummary,
+  GroupMemberNodeStatus,
   GroupMemberRecord,
   GroupUnassignedTaskRecord,
 } from '@/shared/types';
@@ -42,6 +44,7 @@ export type UseChatComposerOptions = {
   activeChannel: GroupChannelSummary;
   members: GroupMemberRecord[];
   unassignedTasks: GroupUnassignedTaskRecord[];
+  nodes?: readonly GroupMemberNodeStatus[];
   agentAvatarIndex: AgentAvatarIndex;
   isSending: boolean;
   sendMessage: (
@@ -54,7 +57,7 @@ export type UseChatComposerOptions = {
 };
 
 /**
- * Encapsulates composer drafts, `@mention` trigger/navigation/insertion,
+ * Encapsulates composer drafts, structured `@mention` pills/navigation,
  * clipboard/drag-drop/file-picker image uploads, and message submission.
  */
 export function useChatComposer({
@@ -62,6 +65,7 @@ export function useChatComposer({
   activeChannel,
   members,
   unassignedTasks,
+  nodes,
   agentAvatarIndex,
   isSending,
   sendMessage,
@@ -71,12 +75,14 @@ export function useChatComposer({
     draftsByChannel,
     setChannelDraftText,
     setChannelDraftImages,
+    setChannelDraftMentions,
     clearChannelDraft,
   } = useGroupChatDrafts();
 
   const activeDraftEntry = draftsByChannel[activeChannelId] ?? EMPTY_CHANNEL_DRAFT;
   const draft = activeDraftEntry.text;
   const pendingImages = activeDraftEntry.pendingImages;
+  const selectedMentions = activeDraftEntry.mentions;
 
   const [previewPendingImageState, setPreviewPendingImageState] = useState<PendingImagePreview | null>(null);
   const previewPendingImage = previewPendingImageState?.channelId === activeChannelId
@@ -107,9 +113,6 @@ export function useChatComposer({
   const activeChannelIdRef = useRef<string>(activeChannelId);
   const draftsByChannelRef = useRef(draftsByChannel);
   const isComposingRef = useRef(false);
-  const selectedMentionsByChannelRef = useRef<
-    Record<string, Array<{ displayToken: string; mentionTarget: string }>>
-  >({});
 
   useEffect(() => {
     activeChannelIdRef.current = activeChannelId;
@@ -138,8 +141,9 @@ export function useChatComposer({
         members,
         unassignedTasks,
         agentAvatarIndex,
+        nodes,
       }),
-    [activeChannel, agentAvatarIndex, members, unassignedTasks],
+    [activeChannel, agentAvatarIndex, members, nodes, unassignedTasks],
   );
 
   const visibleMentionCandidates = useMemo(
@@ -199,25 +203,34 @@ export function useChatComposer({
   const handleSelectMentionCandidate = useCallback(
     (candidate: MentionCandidate) => {
       const targetChannelId = activeChannelId;
-      const displayToken = `@${candidate.insertToken}`;
-      const replacement = `${displayToken} `;
-      const existingMentions = selectedMentionsByChannelRef.current[targetChannelId] ?? [];
-      if (!existingMentions.some((item) => item.mentionTarget === candidate.mentionTarget)) {
-        selectedMentionsByChannelRef.current[targetChannelId] = [
-          ...existingMentions,
-          { displayToken, mentionTarget: candidate.mentionTarget },
-        ];
-      }
-      setChannelDraftText(targetChannelId, (prev) => {
-        if (!activeMention) {
-          const needsSpace = prev.length > 0 && !/\s$/.test(prev);
-          return `${prev}${needsSpace ? ' ' : ''}${replacement}`;
+      const pill: SelectedComposerMention = {
+        id: candidate.mentionTarget,
+        displayName: candidate.displayName,
+        nodeTag: candidate.nodeTag,
+        avatarPokemonId: candidate.avatarPokemonId ?? null,
+        nodeId: candidate.nodeId,
+        taskId: candidate.taskId,
+        sessionId: candidate.sessionId,
+        isOwner: candidate.isOwner,
+        isAll: candidate.isAll,
+      };
+      setChannelDraftMentions(targetChannelId, (prev) => {
+        if (prev.some((item) => item.id === pill.id)) {
+          return prev;
         }
-        const before = prev.slice(0, activeMention.start);
-        const after = prev.slice(activeMention.end);
-        return `${before}${replacement}${after}`;
+        return [...prev, pill];
       });
-      const nextCaret = activeMention ? activeMention.start + replacement.length : undefined;
+      if (activeMention) {
+        setChannelDraftText(targetChannelId, (prev) => {
+          const before = prev.slice(0, activeMention.start);
+          const after = prev.slice(activeMention.end);
+          if (before.endsWith(' ') && after.startsWith(' ')) {
+            return `${before}${after.slice(1)}`;
+          }
+          return `${before}${after}`;
+        });
+      }
+      const nextCaret = activeMention ? activeMention.start : undefined;
       setActiveMention(null);
       setMentionIndex(0);
       window.requestAnimationFrame(() => {
@@ -229,7 +242,17 @@ export function useChatComposer({
         }
       });
     },
-    [activeChannelId, activeMention, setActiveMention, setChannelDraftText],
+    [activeChannelId, activeMention, setActiveMention, setChannelDraftMentions, setChannelDraftText],
+  );
+
+  const handleRemoveMention = useCallback(
+    (mentionId: string) => {
+      const targetChannelId = activeChannelIdRef.current;
+      setChannelDraftMentions(targetChannelId, (prev) =>
+        prev.filter((item) => item.id !== mentionId),
+      );
+    },
+    [setChannelDraftMentions],
   );
 
   const triggerAtMentionPicker = useCallback(() => {
@@ -428,30 +451,23 @@ export function useChatComposer({
     const uploadingNow = stagedSnapshot.some((item) => item.status === 'uploading');
     if (isSending || uploadingNow || (!trimmed && currentReady.length === 0)) return;
 
-    const mentionsSnapshot = selectedMentionsByChannelRef.current[targetChannelId] ?? [];
+    const mentionsSnapshot = draftsByChannelRef.current[targetChannelId]?.mentions ?? selectedMentions;
     const artifactPaths = currentReady.map((item) => item.uploadedPath!);
-    const resolvedMentions = Array.from(
-      new Set(
-        mentionsSnapshot
-          .filter((entry) => trimmed.includes(entry.displayToken))
-          .map((entry) => entry.mentionTarget),
-      ),
-    );
+    const resolvedMentions = Array.from(new Set(mentionsSnapshot.map((entry) => entry.id)));
     clearChannelDraft(targetChannelId, { revokeObjectUrls: false });
     setUploadErrorState((prev) => (prev?.channelId === targetChannelId ? null : prev));
     setActiveMentionState((prev) => (prev?.channelId === targetChannelId ? null : prev));
-    selectedMentionsByChannelRef.current[targetChannelId] = [];
 
     const sent = await sendMessage(
       trimmed || '[图片]',
-      resolvedMentions.length > 0 ? resolvedMentions : undefined,
+      resolvedMentions,
       targetChannelId,
       artifactPaths.length > 0 ? artifactPaths : undefined,
     );
     if (!sent) {
       setChannelDraftText(targetChannelId, (prev) => (prev ? prev : rawDraft));
       setChannelDraftImages(targetChannelId, (prev) => (prev.length > 0 ? prev : stagedSnapshot));
-      selectedMentionsByChannelRef.current[targetChannelId] = mentionsSnapshot;
+      setChannelDraftMentions(targetChannelId, (prev) => (prev.length > 0 ? prev : mentionsSnapshot));
       return;
     }
     if (typeof URL.revokeObjectURL === 'function') {
@@ -469,8 +485,10 @@ export function useChatComposer({
     isSending,
     onSentInActiveChannel,
     pendingImages,
+    selectedMentions,
     sendMessage,
     setChannelDraftImages,
+    setChannelDraftMentions,
     setChannelDraftText,
   ]);
 
@@ -547,6 +565,7 @@ export function useChatComposer({
     draftsByChannel,
     draft,
     pendingImages,
+    selectedMentions,
     previewPendingImage,
     uploadError,
     isDraggingImages,
@@ -563,6 +582,7 @@ export function useChatComposer({
     handleCompositionStart,
     handleCompositionEnd,
     handleSelectMentionCandidate,
+    handleRemoveMention,
     triggerAtMentionPicker,
     handleRemovePendingImage,
     handleComposerPaste,

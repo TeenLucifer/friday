@@ -9,9 +9,11 @@ import {
   FolderKanban,
   MessageCircle,
   Pencil,
+  RotateCcw,
   Zap,
 } from 'lucide-react';
 
+import { useAgentsOptional } from '@/modules/agents/AgentsContext';
 import PokemonEvolutionModal from '@/modules/agents/PokemonEvolutionModal';
 import {
   formatCompactTokens,
@@ -33,6 +35,7 @@ import {
 import {
   getPokemonChineseName,
   PokemonAvatar,
+  PokemonAvatarPickerModal,
   type ParticipantLiveStatus,
 } from '@/modules/group-chat';
 import { useNodes } from '@/modules/nodes';
@@ -180,12 +183,17 @@ function AgentDetailDrawerContent({
   onSelectProject,
   onEditAgent,
 }: AgentDetailDrawerContentProps) {
+  const agentsCtx = useAgentsOptional();
   const busySessionIds = useBusySessionIdSetOptional();
   const { nodes } = useNodes();
 
   const [fetchedProfile, setFetchedProfile] = useState<AgentFullProfileRecord | null>(null);
   const [loadingProfile, setLoadingProfile] = useState(true);
   const [archivedOpen, setArchivedOpen] = useState(true);
+  const [confirmResetOpen, setConfirmResetOpen] = useState(false);
+  const [resettingSession, setResettingSession] = useState(false);
+  const [pokemonPickerOpen, setPokemonPickerOpen] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
 
   const [evolutionModal, setEvolutionModal] = useState<{
     evolutions: readonly PokemonEvolutionEdge[];
@@ -194,16 +202,16 @@ function AgentDetailDrawerContent({
 
   const nodeId = normalizeNodeId(agent.nodeId);
 
-  // Close on Escape key (yield to nested evolution modal when open).
+  // Close on Escape key (yield to nested evolution or Pokémon picker modal when open).
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape' && !evolutionModal) {
+      if (event.key === 'Escape' && !evolutionModal && !pokemonPickerOpen) {
         onClose();
       }
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [evolutionModal, onClose]);
+  }, [evolutionModal, onClose, pokemonPickerOpen]);
 
   // Silently refresh full profile (`projects`, `archivedProjects`) whenever drawer opens.
   useEffect(() => {
@@ -281,6 +289,7 @@ function AgentDetailDrawerContent({
     return merged;
   }, [displayAgent.archivedProjects, displayAgent.projects]);
 
+  const canPickInitialPokemon = displayAgent.avatarPokemonId == null;
   const pokemonSpec = resolveAgentPokemonSpec(displayAgent);
   const currentPokemonId = displayAgent.avatarPokemonId ?? pokemonSpec.id;
   const partnerName = getPokemonChineseName(currentPokemonId) || pokemonSpec.name;
@@ -288,6 +297,44 @@ function AgentDetailDrawerContent({
   const liveStatusMeta = getLiveStatusMeta(liveStatus);
   const matchedNodePlatform = nodes.find((n) => normalizeNodeId(n.id) === nodeId)?.platform;
   const platformTag = getPlatformTag(displayAgent, matchedNodePlatform);
+
+  const handleConfirmResetSession = async () => {
+    if (!agentsCtx) return;
+    setResettingSession(true);
+    setActionError(null);
+    try {
+      const updated = await agentsCtx.resetAgentSession(displayAgent.id, nodeId);
+      setFetchedProfile((prev) => ({
+        ...(prev ?? asFullAgentProfile(displayAgent)),
+        ...updated,
+        sessionId: updated.sessionId ?? null,
+        alive: false,
+        busy: false,
+      }));
+      setConfirmResetOpen(false);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : '重置会话失败，请重试');
+    } finally {
+      setResettingSession(false);
+    }
+  };
+
+  const handleSelectInitialPokemon = async (pokemonId: number) => {
+    if (!agentsCtx) return;
+    setActionError(null);
+    try {
+      const updated = await agentsCtx.updateAgent(displayAgent.id, { avatarPokemonId: pokemonId }, nodeId);
+      setFetchedProfile((prev) => ({
+        ...(prev ?? asFullAgentProfile(displayAgent)),
+        ...updated,
+        avatarPokemonId: updated.avatarPokemonId ?? pokemonId,
+      }));
+      setPokemonPickerOpen(false);
+      void agentsCtx.refreshAgents();
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : '设置伙伴宝可梦失败，请重试');
+    }
+  };
 
   return (
     <div
@@ -309,22 +356,44 @@ function AgentDetailDrawerContent({
         <div className="shrink-0 border-b border-border bg-background/40 px-4 py-3.5">
           <div className="flex items-start justify-between gap-2">
             <div className="flex min-w-0 items-center gap-3">
-              <div
-                data-testid="agent-detail-avatar"
-                title={partnerName}
-                className="relative shrink-0 rounded-md"
-              >
-                <PokemonAvatar
-                  taskId={displayAgent.id}
-                  nodeId={nodeId}
-                  sessionId={displayAgent.sessionId}
-                  label={displayAgent.name}
-                  spec={pokemonSpec}
-                  size="md"
-                  boxClassName="h-10 w-10"
-                  status={liveStatus}
-                />
-              </div>
+              {canPickInitialPokemon ? (
+                <button
+                  type="button"
+                  data-testid="agent-detail-avatar"
+                  aria-label="选择伙伴宝可梦"
+                  title="点击选择伙伴宝可梦"
+                  onClick={() => setPokemonPickerOpen(true)}
+                  className="relative shrink-0 cursor-pointer rounded-md ring-1 ring-primary/45 transition-all hover:ring-2 hover:ring-primary"
+                >
+                  <PokemonAvatar
+                    taskId={displayAgent.id}
+                    nodeId={nodeId}
+                    sessionId={displayAgent.sessionId}
+                    label={displayAgent.name}
+                    spec={pokemonSpec}
+                    size="md"
+                    boxClassName="h-10 w-10"
+                    status={liveStatus}
+                  />
+                </button>
+              ) : (
+                <div
+                  data-testid="agent-detail-avatar"
+                  title={partnerName}
+                  className="relative shrink-0 rounded-md"
+                >
+                  <PokemonAvatar
+                    taskId={displayAgent.id}
+                    nodeId={nodeId}
+                    sessionId={displayAgent.sessionId}
+                    label={displayAgent.name}
+                    spec={pokemonSpec}
+                    size="md"
+                    boxClassName="h-10 w-10"
+                    status={liveStatus}
+                  />
+                </div>
+              )}
               <div className="min-w-0 space-y-1">
                 <div className="flex flex-wrap items-center gap-1.5">
                   <h2 className="truncate text-base font-semibold text-foreground">
@@ -413,7 +482,59 @@ function AgentDetailDrawerContent({
                 <span>编辑</span>
               </button>
             )}
+            {displayAgent.sessionId && displayAgent.status !== 'archived' && agentsCtx && (
+              <button
+                type="button"
+                data-testid="agent-drawer-action-reset-session"
+                onClick={() => {
+                  setActionError(null);
+                  setConfirmResetOpen((prev) => !prev);
+                }}
+                className="inline-flex h-7 items-center gap-1.5 rounded border border-amber-500/45 bg-amber-500/10 px-2.5 text-[11px] font-medium text-amber-700 transition-colors hover:bg-amber-500/20 dark:text-amber-300"
+              >
+                <RotateCcw className="h-3 w-3" />
+                <span>重置会话</span>
+              </button>
+            )}
           </div>
+
+          {confirmResetOpen && (
+            <div
+              data-testid="agent-drawer-reset-confirm"
+              className="mt-2.5 space-y-2 rounded-md border border-amber-500/40 bg-amber-500/10 p-2.5 text-[11px]"
+            >
+              <p className="leading-relaxed text-amber-800 dark:text-amber-200">
+                将清空当前对话会话绑定并结束旧终端，下次对话开启全新会话，但会完整保留员工档案、记忆与等级。
+              </p>
+              <div className="flex items-center justify-end gap-1.5">
+                <button
+                  type="button"
+                  data-testid="agent-drawer-reset-cancel"
+                  disabled={resettingSession}
+                  onClick={() => setConfirmResetOpen(false)}
+                  className="h-6 rounded border border-border/75 bg-background px-2 text-[11px] text-muted-foreground hover:bg-accent hover:text-foreground"
+                >
+                  取消
+                </button>
+                <button
+                  type="button"
+                  data-testid="agent-drawer-reset-confirm-btn"
+                  disabled={resettingSession}
+                  onClick={() => void handleConfirmResetSession()}
+                  className="inline-flex h-6 items-center gap-1 rounded bg-amber-600 px-2 text-[11px] font-medium text-white hover:bg-amber-500 disabled:opacity-50"
+                >
+                  {resettingSession && <PixelBusyMatrix className="h-2.5 w-2.5 shrink-0" />}
+                  <span>确认重置</span>
+                </button>
+              </div>
+            </div>
+          )}
+
+          {actionError && (
+            <p data-testid="agent-drawer-action-error" className="mt-2 text-[11px] text-destructive">
+              {actionError}
+            </p>
+          )}
         </div>
 
         {/* Scrollable Body */}
@@ -424,12 +545,24 @@ function AgentDetailDrawerContent({
             className="space-y-2.5 rounded-md border border-border/80 bg-background/55 p-3"
           >
             <div className="flex items-center justify-between gap-2">
-              <span
-                data-testid="agent-drawer-partner-name"
-                className="truncate text-xs font-semibold text-foreground"
-              >
-                {partnerName}
-              </span>
+              <div className="flex min-w-0 items-center gap-2">
+                <span
+                  data-testid="agent-drawer-partner-name"
+                  className="truncate text-xs font-semibold text-foreground"
+                >
+                  {canPickInitialPokemon ? '未选定伙伴宝可梦' : partnerName}
+                </span>
+                {canPickInitialPokemon && agentsCtx && (
+                  <button
+                    type="button"
+                    data-testid="agent-drawer-pick-pokemon-btn"
+                    onClick={() => setPokemonPickerOpen(true)}
+                    className="inline-flex h-6 shrink-0 items-center rounded border border-primary/50 bg-primary/10 px-2 text-[10px] font-medium text-primary transition-colors hover:bg-primary/20"
+                  >
+                    选择伙伴宝可梦
+                  </button>
+                )}
+              </div>
               <span
                 data-testid="agent-drawer-level"
                 data-max-level={progression.isMaxLevel ? 'true' : 'false'}
@@ -659,6 +792,20 @@ function AgentDetailDrawerContent({
           </section>
         </div>
       </aside>
+
+      {pokemonPickerOpen && (
+        <PokemonAvatarPickerModal
+          open
+          title="选择伙伴宝可梦"
+          mode="pokemon-only"
+          hideRandom
+          currentPokemonId={displayAgent.avatarPokemonId}
+          onSelectPokemon={(pokemonId) => {
+            void handleSelectInitialPokemon(pokemonId);
+          }}
+          onClose={() => setPokemonPickerOpen(false)}
+        />
+      )}
 
       {evolutionModal && (
         <PokemonEvolutionModal

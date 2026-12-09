@@ -1,10 +1,11 @@
+import fs, { promises as fsPromises } from 'node:fs';
 import path from 'node:path';
-import { promises as fsPromises } from 'node:fs';
 
 import chokidar, { type FSWatcher } from 'chokidar';
 
 import { sessionSynchronizerService } from '@/modules/providers/services/session-synchronizer.service.js';
 import {
+  isCommandInPath,
   resolveAgyDataDir,
   resolveClaudeConfigDir,
   resolveCodexHomeDir,
@@ -14,21 +15,68 @@ import { broadcastRegisteredSessionUpsertedBatch } from '@/shared/websocket-brid
 
 type WatcherEventType = 'add' | 'change';
 
-function getProviderWatchPaths(): Array<{ provider: LLMProvider; rootPath: string }> {
+export type InitializeSessionsWatcherOptions = {
+  /** Override home directory for provider path resolution (defaults to `os.homedir()`). */
+  homeDir?: string;
+  /** Override environment variables for provider path & PATH lookup (defaults to `process.env`). */
+  env?: NodeJS.ProcessEnv;
+  /** Override platform for PATH lookup (defaults to `process.platform`). */
+  platform?: NodeJS.Platform;
+  /** Skip initial DB synchronization when testing watcher directory startup in isolation. */
+  skipInitialSync?: boolean;
+};
+
+type ProviderWatchTarget = {
+  provider: LLMProvider;
+  rootPath: string;
+  configRootDir: string;
+  cliCommands: readonly string[];
+};
+
+function getProviderWatchTargets(options: {
+  homeDir?: string;
+  env?: NodeJS.ProcessEnv;
+} = {}): ProviderWatchTarget[] {
+  const pathOptions = {
+    ...(options.homeDir !== undefined ? { homeDir: options.homeDir } : {}),
+    ...(options.env !== undefined ? { env: options.env } : {}),
+  };
+  const claudeConfigDir = resolveClaudeConfigDir(pathOptions);
+  const codexHomeDir = resolveCodexHomeDir(pathOptions);
+  const agyDataDir = resolveAgyDataDir(pathOptions);
+
   return [
     {
       provider: 'claude',
-      rootPath: path.join(resolveClaudeConfigDir(), 'projects'),
+      rootPath: path.join(claudeConfigDir, 'projects'),
+      configRootDir: claudeConfigDir,
+      cliCommands: ['claude'],
     },
     {
       provider: 'codex',
-      rootPath: path.join(resolveCodexHomeDir(), 'sessions'),
+      rootPath: path.join(codexHomeDir, 'sessions'),
+      configRootDir: codexHomeDir,
+      cliCommands: ['codex'],
     },
     {
       provider: 'agy',
-      rootPath: resolveAgyDataDir(),
+      rootPath: agyDataDir,
+      configRootDir: agyDataDir,
+      cliCommands: ['agy', 'antigravity-cli'],
     },
   ];
+}
+
+function shouldWatchProvider(
+  target: ProviderWatchTarget,
+  env: NodeJS.ProcessEnv,
+  platform: NodeJS.Platform,
+): boolean {
+  return (
+    fs.existsSync(target.rootPath)
+    || fs.existsSync(target.configRootDir)
+    || isCommandInPath(target.cliCommands, env, platform)
+  );
 }
 
 /**
@@ -86,6 +134,12 @@ const PROJECTS_UPDATE_DEBOUNCE_MS = 500;
 const PROJECTS_UPDATE_MAX_WAIT_MS = 2_000;
 
 const watchers: FSWatcher[] = [];
+const activeWatchedProviders: LLMProvider[] = [];
+
+/** Returns the provider names currently watched by active chokidar instances (useful for diagnostics and tests). */
+export function getActiveSessionWatcherProviders(): LLMProvider[] {
+  return [...activeWatchedProviders];
+}
 
 type PendingWatcherUpdate = {
   providers: Set<LLMProvider>;
@@ -236,17 +290,32 @@ async function onUpdate(
 /**
  * Starts provider filesystem watchers and performs initial DB synchronization.
  */
-export async function initializeSessionsWatcher(): Promise<void> {
+export async function initializeSessionsWatcher(
+  options: InitializeSessionsWatcherOptions = {},
+): Promise<void> {
   console.log('Setting up session watchers');
 
-  const initialSync = await sessionSynchronizerService.synchronizeSessions();
-  console.log('Initial session synchronization complete', {
-    processedByProvider: initialSync.processedByProvider,
-    prunedOrphans: initialSync.prunedOrphans,
-    failures: initialSync.failures,
-  });
+  if (!options.skipInitialSync) {
+    const initialSync = await sessionSynchronizerService.synchronizeSessions();
+    console.log('Initial session synchronization complete', {
+      processedByProvider: initialSync.processedByProvider,
+      prunedOrphans: initialSync.prunedOrphans,
+      failures: initialSync.failures,
+    });
+  }
 
-  for (const { provider, rootPath } of getProviderWatchPaths()) {
+  const env = options.env ?? process.env;
+  const platform = options.platform ?? process.platform;
+
+  for (const target of getProviderWatchTargets({ homeDir: options.homeDir, env })) {
+    const { provider, rootPath } = target;
+    if (!shouldWatchProvider(target, env, platform)) {
+      console.log(`Skipping session watcher for provider "${provider}" (CLI and config directory not found)`, {
+        rootPath,
+      });
+      continue;
+    }
+
     try {
       await fsPromises.mkdir(rootPath, { recursive: true });
 
@@ -278,6 +347,7 @@ export async function initializeSessionsWatcher(): Promise<void> {
         });
 
       watchers.push(watcher);
+      activeWatchedProviders.push(provider);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       console.error(`Failed to initialize session watcher for provider "${provider}"`, {
@@ -305,6 +375,7 @@ export async function closeSessionsWatcher(): Promise<void> {
     })
   );
   watchers.length = 0;
+  activeWatchedProviders.length = 0;
   pendingWatcherUpdate = null;
   pendingWatcherUpdateStartedAt = null;
   watcherRefreshInFlight = false;

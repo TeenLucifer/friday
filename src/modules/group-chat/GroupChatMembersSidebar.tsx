@@ -8,6 +8,11 @@ import {
 } from '@/modules/group-chat/agentAvatarIndex';
 import { formatOwnerDisplayName, isProjectGroupChannel } from '@/modules/group-chat/channelDisplay';
 import { PokemonAvatar, readAvatarPokemonId } from '@/modules/group-chat/GroupChatAvatar';
+import {
+  getPokemonAvatarById,
+  getPokemonAvatarForTask,
+  getPokemonEasterEggTitle,
+} from '@/modules/group-chat/pokemonAvatars';
 import { PixelChatIcon, PixelChevronsRightIcon } from '@/shared/ui';
 import type { StartDmTarget } from '@/modules/group-chat/context/GroupChatContext';
 import {
@@ -329,9 +334,15 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
     const isOffline = session.status === 'offline';
     const statusLabel = getTaskStatusLabel(session.status);
     const providerTag = session.provider ? session.provider.toUpperCase() : null;
+    const sessionAvatarId = resolveSessionAvatarId(session);
+    const resolvedPokemon =
+      getPokemonAvatarById(sessionAvatarId)
+      ?? getPokemonAvatarForTask(session.taskId, session.nodeId, session.displayName, session.sessionId);
+    const easterEggTitle = getPokemonEasterEggTitle(resolvedPokemon.id);
     const rowTitle = [
       session.displayName,
       session.taskTitle !== session.displayName ? session.taskTitle : null,
+      easterEggTitle,
       statusLabel,
       providerTag,
       session.nodeName,
@@ -360,7 +371,7 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
               taskId={session.taskId}
               nodeId={session.nodeId}
               sessionId={session.sessionId}
-              avatarPokemonId={resolveSessionAvatarId(session)}
+              avatarPokemonId={sessionAvatarId}
               label={session.displayName}
               size="xs"
               status={session.status}
@@ -377,9 +388,12 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
             >
               {session.displayName}
             </span>
-            {session.isOwner && (
-              <span className="shrink-0 text-[9px] font-medium text-primary">
-                群主
+            {easterEggTitle && (
+              <span
+                data-testid={`member-easter-egg-badge-${session.nodeId}-${session.taskId}-${session.sessionId || 'task'}`}
+                className="shrink-0 rounded-sm border border-amber-500/30 bg-amber-500/15 px-1 py-0.5 text-[9px] font-semibold leading-none text-amber-700 dark:border-amber-400/30 dark:bg-amber-400/15 dark:text-amber-300"
+              >
+                {easterEggTitle}
               </span>
             )}
           </div>
@@ -445,9 +459,15 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
     const statusLabel = getTaskStatusLabel(session.status);
     const nodeTag = formatCompactNodeTag(session.nodeId, session.nodeName, nodes);
     const providerTag = session.provider ? session.provider.toUpperCase() : null;
+    const sessionAvatarId = resolveSessionAvatarId(session);
+    const resolvedPokemon =
+      getPokemonAvatarById(sessionAvatarId)
+      ?? getPokemonAvatarForTask(session.taskId, session.nodeId, session.displayName, session.sessionId);
+    const easterEggTitle = getPokemonEasterEggTitle(resolvedPokemon.id);
     const rowTitle = [
       session.displayName,
       isPm ? 'PM' : null,
+      easterEggTitle,
       statusLabel,
       providerTag,
       session.nodeName,
@@ -476,7 +496,7 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
               taskId={session.taskId}
               nodeId={session.nodeId}
               sessionId={session.sessionId}
-              avatarPokemonId={resolveSessionAvatarId(session)}
+              avatarPokemonId={sessionAvatarId}
               label={session.displayName}
               size="xs"
               status={session.status}
@@ -501,9 +521,12 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
                 PM
               </span>
             )}
-            {session.isOwner && (
-              <span className="shrink-0 text-[9px] font-medium text-primary">
-                群主
+            {easterEggTitle && (
+              <span
+                data-testid={`member-easter-egg-badge-${session.nodeId}-${session.taskId}-${session.sessionId || session.agentId || 'task'}`}
+                className="shrink-0 rounded-sm border border-amber-500/30 bg-amber-500/15 px-1 py-0.5 text-[9px] font-semibold leading-none text-amber-700 dark:border-amber-400/30 dark:bg-amber-400/15 dark:text-amber-300"
+              >
+                {easterEggTitle}
               </span>
             )}
             {nodeTag && (

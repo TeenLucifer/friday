@@ -102,14 +102,28 @@ export type PendingChatImage = {
   errorMessage?: string;
 };
 
+export type SelectedComposerMention = {
+  id: string;
+  displayName: string;
+  nodeTag: string | null;
+  avatarPokemonId?: number | null;
+  nodeId: string;
+  taskId: string;
+  sessionId?: string | null;
+  isOwner?: boolean;
+  isAll?: boolean;
+};
+
 export type ChannelComposerDraft = {
   text: string;
   pendingImages: PendingChatImage[];
+  mentions: SelectedComposerMention[];
 };
 
 export const EMPTY_CHANNEL_DRAFT: ChannelComposerDraft = {
   text: '',
   pendingImages: [],
+  mentions: [],
 };
 
 export type GroupChatDraftsContextValue = {
@@ -118,6 +132,10 @@ export type GroupChatDraftsContextValue = {
   setChannelDraftImages: (
     channelId: string,
     updater: PendingChatImage[] | ((prev: PendingChatImage[]) => PendingChatImage[]),
+  ) => void;
+  setChannelDraftMentions: (
+    channelId: string,
+    updater: SelectedComposerMention[] | ((prev: SelectedComposerMention[]) => SelectedComposerMention[]),
   ) => void;
   clearChannelDraft: (channelId: string, options?: { revokeObjectUrls?: boolean }) => void;
 };
@@ -192,7 +210,7 @@ function GroupChatDraftsProvider({ children }: { children: ReactNode }) {
         const current = prev[normalizedId] ?? EMPTY_CHANNEL_DRAFT;
         const nextText = typeof updater === 'function' ? updater(current.text) : updater;
         if (nextText === current.text) return prev;
-        if (nextText === '' && current.pendingImages.length === 0) {
+        if (nextText === '' && current.pendingImages.length === 0 && current.mentions.length === 0) {
           if (!(normalizedId in prev)) return prev;
           const rest = { ...prev };
           delete rest[normalizedId];
@@ -220,7 +238,7 @@ function GroupChatDraftsProvider({ children }: { children: ReactNode }) {
         const current = prev[normalizedId] ?? EMPTY_CHANNEL_DRAFT;
         const nextImages = typeof updater === 'function' ? updater(current.pendingImages) : updater;
         if (nextImages === current.pendingImages) return prev;
-        if (current.text === '' && nextImages.length === 0) {
+        if (current.text === '' && nextImages.length === 0 && current.mentions.length === 0) {
           if (!(normalizedId in prev)) return prev;
           const rest = { ...prev };
           delete rest[normalizedId];
@@ -231,6 +249,34 @@ function GroupChatDraftsProvider({ children }: { children: ReactNode }) {
           [normalizedId]: {
             ...current,
             pendingImages: nextImages,
+          },
+        };
+      });
+    },
+    [],
+  );
+
+  const setChannelDraftMentions = useCallback(
+    (
+      channelId: string,
+      updater: SelectedComposerMention[] | ((prev: SelectedComposerMention[]) => SelectedComposerMention[]),
+    ) => {
+      const normalizedId = channelId.trim() || GROUP_MAIN_CHANNEL_ID;
+      setDraftsByChannel((prev) => {
+        const current = prev[normalizedId] ?? EMPTY_CHANNEL_DRAFT;
+        const nextMentions = typeof updater === 'function' ? updater(current.mentions) : updater;
+        if (nextMentions === current.mentions) return prev;
+        if (current.text === '' && current.pendingImages.length === 0 && nextMentions.length === 0) {
+          if (!(normalizedId in prev)) return prev;
+          const rest = { ...prev };
+          delete rest[normalizedId];
+          return rest;
+        }
+        return {
+          ...prev,
+          [normalizedId]: {
+            ...current,
+            mentions: nextMentions,
           },
         };
       });
@@ -280,9 +326,10 @@ function GroupChatDraftsProvider({ children }: { children: ReactNode }) {
       draftsByChannel,
       setChannelDraftText,
       setChannelDraftImages,
+      setChannelDraftMentions,
       clearChannelDraft,
     }),
-    [clearChannelDraft, draftsByChannel, setChannelDraftImages, setChannelDraftText],
+    [clearChannelDraft, draftsByChannel, setChannelDraftImages, setChannelDraftMentions, setChannelDraftText],
   );
 
   return (
@@ -855,7 +902,7 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
           channelId,
           content: finalContent,
           senderType: 'user',
-          ...(mentions && mentions.length > 0 ? { mentions } : {}),
+          mentions: Array.isArray(mentions) ? mentions : [],
           ...(validArtifacts.length > 0 ? { artifacts: validArtifacts } : {}),
         });
         const data = await readApiJson<GroupPostMessagePayload>(response);

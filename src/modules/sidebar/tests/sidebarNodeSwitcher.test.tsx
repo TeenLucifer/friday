@@ -162,7 +162,7 @@ afterEach(() => {
   cleanup();
 });
 
-test('renders machine switcher, keeps only local Friday pinned on remote view, and routes local Friday vs remote tasks to their own nodeId', () => {
+test('renders machine switcher, pins active remote node peer Friday on remote view, and routes peer Friday & remote tasks to their own nodeId', () => {
   const localFriday = makeTask({
     id: '_friday',
     title: '星期五',
@@ -172,11 +172,11 @@ test('renders machine switcher, keeps only local Friday pinned on remote view, a
       { provider: 'agy', id: 'local-friday-med', label: '星期五-medium' },
     ],
   });
-  const remoteFridayShouldBeIgnored = makeTask({
+  const remoteFriday = makeTask({
     id: '_friday',
-    title: '远程星期五',
+    title: 'Win 星期五',
     status: 'in_progress',
-    sessions: [{ provider: 'agy', id: 'remote-friday-sess', label: '远程星期五会话' }],
+    sessions: [{ provider: 'agy', id: 'remote-friday-sess', label: '星期五-high' }],
   });
   const remoteTask = makeTask({
     id: 'win-task-1',
@@ -191,7 +191,7 @@ test('renders machine switcher, keeps only local Friday pinned on remote view, a
       { id: 'node-win', displayName: 'DESKTOP-TAC2FP7', remoteHostname: 'DESKTOP-TAC2FP7', url: 'https://192.0.2.10:3443', status: 'online', isLocal: false, hasToken: true },
     ],
     activeNodeId: 'node-win',
-    tasks: [remoteFridayShouldBeIgnored, remoteTask],
+    tasks: [remoteFriday, remoteTask],
     localFridayTask: localFriday,
   });
 
@@ -221,19 +221,19 @@ test('renders machine switcher, keeps only local Friday pinned on remote view, a
   fireEvent.click(screen.getByRole('menuitem', { name: /管理远程机器/ }));
   assert.ok(screen.getByTestId('node-manager-modal'));
 
-  // Only local Friday is pinned in its 1-line compact row with session pills; remote _friday is completely ignored.
+  // Peer Friday from the active remote node is pinned in its 1-line compact row (instead of Mac's localFridayTask).
   assert.ok(screen.getByTestId('sidebar-friday-row'));
-  const fridayHighPill = screen.getByTestId('friday-session-pill-local-friday-high');
-  const fridayMedPill = screen.getByTestId('friday-session-pill-local-friday-med');
-  assert.equal(fridayHighPill.textContent, 'high');
-  assert.equal(fridayMedPill.textContent, 'med');
-  assert.equal(screen.queryByText('远程星期五'), null);
-  assert.equal(screen.queryByText('远程星期五会话'), null);
+  assert.ok(screen.getByText('Win 星期五'));
+  const remoteFridayPill = screen.getByTestId('friday-session-pill-remote-friday-sess');
+  assert.equal(remoteFridayPill.textContent, 'high');
+  assert.equal(screen.queryByTestId('friday-session-pill-local-friday-high'), null);
   assert.ok(screen.getByText('Windows 压测任务'));
 
-  // Clicking local Friday pill routes to 'local'; remote project rows omit nested sessions and clicking the project focuses it on 'node-win'.
-  fireEvent.click(fridayHighPill);
-  assert.equal(mockTasksContext.workspaceActions.openTaskSession.mock.calls.at(-1)?.[3], 'local');
+  // Clicking remote Friday pill routes to 'node-win'; remote project rows omit nested sessions and clicking the project focuses it on 'node-win'.
+  fireEvent.click(remoteFridayPill);
+  assert.deepEqual(mockTasksContext.setFocusedTask.mock.calls.at(-1), ['_friday', 'node-win']);
+  assert.equal(mockTasksContext.workspaceActions.openTaskSession.mock.calls.at(-1)?.[2], '_friday');
+  assert.equal(mockTasksContext.workspaceActions.openTaskSession.mock.calls.at(-1)?.[3], 'node-win');
 
   assert.equal(screen.queryByRole('button', { name: '远程压测会话' }), null);
   fireEvent.click(screen.getByText('Windows 压测任务'));
@@ -261,8 +261,8 @@ test('shows friendly offline state when selected remote machine is unreachable a
 
   render(<SidebarTaskList projects={[]} selectedSession={null} searchFilter="" />);
 
-  // Local Friday stays usable at the top even while remote machine is offline.
-  assert.ok(screen.getByText('星期五'));
+  // Offline remote node shows clean offline card without falsely rendering Mac's local Friday under the offline node.
+  assert.equal(screen.queryByTestId('sidebar-friday-row'), null);
   assert.ok(screen.getByTestId('remote-node-offline'));
   assert.ok(screen.getByText('远程机器离线'));
 

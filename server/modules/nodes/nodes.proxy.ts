@@ -43,14 +43,21 @@ export function buildProxyTargetUrl(nodeBaseUrl: string, reqUrl: string): URL {
     throw new Error('Proxy path is invalid');
   }
   const rawReqUrl = reqUrl || '/';
-  if (rawReqUrl.startsWith('//') || rawReqUrl.includes('\\') || /%5c/i.test(rawReqUrl) || /[\r\n]/.test(rawReqUrl)) {
+  if (/[\r\n]/.test(rawReqUrl)) {
+    throw new Error('Proxy path contains forbidden protocol-relative or backslash sequence');
+  }
+  const pathEndIndex = rawReqUrl.search(/[?#]/);
+  const rawPathPart = pathEndIndex === -1 ? rawReqUrl : rawReqUrl.slice(0, pathEndIndex);
+  if (rawPathPart.startsWith('//') || rawPathPart.includes('\\') || /%5c/i.test(rawPathPart)) {
     throw new Error('Proxy path contains forbidden protocol-relative or backslash sequence');
   }
 
   const base = new URL(nodeBaseUrl);
   const cleanBasePath = base.pathname.replace(/\/+$/, '');
   const suffix = rawReqUrl.startsWith('/') ? rawReqUrl : `/${rawReqUrl}`;
-  if (suffix.startsWith('//')) {
+  const suffixPathEndIndex = suffix.search(/[?#]/);
+  const suffixPathPart = suffixPathEndIndex === -1 ? suffix : suffix.slice(0, suffixPathEndIndex);
+  if (suffixPathPart.startsWith('//')) {
     throw new Error('Proxy path must not be protocol-relative');
   }
 

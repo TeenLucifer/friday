@@ -438,7 +438,7 @@ export function TerminalDockPanel({ api, params }: IDockviewPanelProps<TerminalD
       {resolvedTaskId && (
         <WorkspaceTaskContextBar
           taskId={resolvedTaskId}
-          nodeId={resolvedTaskId === '_friday' ? LOCAL_NODE_ID : panelNodeId}
+          nodeId={panelNodeId}
           sessionId={activeSessionId}
           sessionProvider={activeSessionProvider}
           onStopProcess={!params.isPlainShell ? handleStopBackgroundProcess : undefined}

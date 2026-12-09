@@ -63,13 +63,11 @@ export function useResolvedTaskContext(
 
   const hasExplicitTaskId = taskId !== undefined;
   const targetTaskId = hasExplicitTaskId ? (taskId?.trim() || null) : selectedTaskId;
-  const effectiveNodeId = targetTaskId === '_friday'
-    ? LOCAL_NODE_ID
-    : normalizeNodeId(
-      nodeId !== undefined && nodeId !== null
-        ? nodeId
-        : (hasExplicitTaskId ? activeNodeId : (focusedNodeId ?? activeNodeId)),
-    );
+  const effectiveNodeId = normalizeNodeId(
+    nodeId !== undefined && nodeId !== null
+      ? nodeId
+      : (hasExplicitTaskId ? activeNodeId : (focusedNodeId ?? activeNodeId)),
+  );
   const focusedSnapshot = getNodeSnapshot?.(effectiveNodeId);
   const hasSnapshotData = Boolean(
     focusedSnapshot && (focusedSnapshot.tasks.length > 0 || focusedSnapshot.workbenchRoot),
@@ -90,14 +88,14 @@ export function useResolvedTaskContext(
     if (hasExplicitTaskId && !targetTaskId) {
       return null;
     }
-    if (targetTaskId === '_friday' && localFridayTask) {
+    if (targetTaskId === '_friday' && effectiveNodeId === LOCAL_NODE_ID && localFridayTask) {
       return localFridayTask;
     }
     if (hasExplicitTaskId) {
       return tasks.find((task) => task.id === targetTaskId) ?? null;
     }
     return tasks.find((task) => task.id === targetTaskId) ?? tasks[0] ?? null;
-  }, [hasExplicitTaskId, localFridayTask, targetTaskId, tasks]);
+  }, [effectiveNodeId, hasExplicitTaskId, localFridayTask, targetTaskId, tasks]);
 
   const parentTask = useMemo(() => {
     if (!selectedTask?.parentId || selectedTask.id === '_friday') return null;
@@ -131,7 +129,7 @@ export function useResolvedTaskContext(
   }, [availableRepos, parentTask, selectedTask, workbenchRoot]);
 
   const isFriday = selectedTask?.id === '_friday';
-  const taskNodeId = isFriday ? LOCAL_NODE_ID : effectiveNodeId;
+  const taskNodeId = effectiveNodeId;
   const isRemoteTask = isRemoteNodeId(taskNodeId);
 
   return {
@@ -184,7 +182,7 @@ export function SessionInlineRenameControl({
 }: SessionInlineRenameControlProps) {
   const { renameSession, workspaceActions } = useTasks();
   const isFriday = taskId === '_friday';
-  const resolvedNodeId = isFriday ? LOCAL_NODE_ID : normalizeNodeId(nodeId);
+  const resolvedNodeId = normalizeNodeId(nodeId);
   const isRemote = isRemoteNodeId(resolvedNodeId);
   const resolvedProvider: LLMProvider = provider ?? 'agy';
   const safeFallback = fallbackTitle?.trim() || sessionId.slice(0, 12);
@@ -233,11 +231,9 @@ export function SessionInlineRenameControl({
     if (typeof renameSession !== 'function') return;
 
     try {
-      const updatedTask = isRemote
+      const updatedTask = isRemote || isFriday
         ? await renameSession(taskId, sessionId, trimmed, resolvedProvider, resolvedNodeId)
-        : isFriday
-          ? await renameSession(taskId, sessionId, trimmed, resolvedProvider, LOCAL_NODE_ID)
-          : await renameSession(taskId, sessionId, trimmed, resolvedProvider);
+        : await renameSession(taskId, sessionId, trimmed, resolvedProvider);
       const updatedBinding = updatedTask?.sessions?.find(
         (item) => item.id === sessionId && item.provider === resolvedProvider,
       ) ?? updatedTask?.sessions?.find((item) => item.id === sessionId);

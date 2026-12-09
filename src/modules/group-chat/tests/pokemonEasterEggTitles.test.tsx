@@ -1,0 +1,438 @@
+import assert from 'node:assert/strict';
+
+import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
+import { afterEach, test, vi } from 'vitest';
+
+import {
+  buildAgentAvatarIndex,
+  buildMentionCandidates,
+  getPokemonAvatarForTask,
+  getPokemonEasterEggTitle,
+  GroupChatChannelSidebar,
+  GroupChatMembersSidebar,
+  GroupChatMentionMenu,
+  GroupChatMessageCard,
+  POKEMON_EASTER_EGG_TITLES,
+  PokemonAvatarPickerModal,
+} from '@/modules/group-chat';
+import type { GroupChannelSummary, GroupMemberRecord, GroupMessage } from '@/shared/types';
+
+vi.mock('@/modules/nodes', () => ({
+  useNodes: () => ({ nodes: [] }),
+}));
+
+afterEach(() => {
+  cleanup();
+});
+
+test('POKEMON_EASTER_EGG_TITLES and getPokemonEasterEggTitle cover all 30 legendaries/memes and return null for ordinary Pokémon', () => {
+  assert.equal(Object.keys(POKEMON_EASTER_EGG_TITLES).length, 30);
+
+  // Legendaries / Mythicals
+  assert.equal(getPokemonEasterEggTitle(493), '创世神');
+  assert.equal(getPokemonEasterEggTitle(483), '时间神');
+  assert.equal(getPokemonEasterEggTitle(484), '空间神');
+  assert.equal(getPokemonEasterEggTitle(487), '冥王龙');
+  assert.equal(getPokemonEasterEggTitle(384), '天空之龙');
+  assert.equal(getPokemonEasterEggTitle(383), '不会飞');
+  assert.equal(getPokemonEasterEggTitle(382), '胖头鱼');
+  assert.equal(getPokemonEasterEggTitle(150), '初代战神');
+  assert.equal(getPokemonEasterEggTitle(151), '万灵之祖');
+  assert.equal(getPokemonEasterEggTitle(249), '海神');
+  assert.equal(getPokemonEasterEggTitle(250), '虹色之翼');
+  assert.equal(getPokemonEasterEggTitle(491), '噩梦神');
+  assert.equal(getPokemonEasterEggTitle(888), '剑之王');
+  assert.equal(getPokemonEasterEggTitle(385), '许愿星');
+
+  // Popular / Memes
+  assert.equal(getPokemonEasterEggTitle(25), '皮神');
+  assert.equal(getPokemonEasterEggTitle(6), '老喷');
+  assert.equal(getPokemonEasterEggTitle(54), '头痛大师');
+  assert.equal(getPokemonEasterEggTitle(79), '反射弧三秒');
+  assert.equal(getPokemonEasterEggTitle(94), '笑面影王');
+  assert.equal(getPokemonEasterEggTitle(129), '水溅跃大师');
+  assert.equal(getPokemonEasterEggTitle(132), '万能替身');
+  assert.equal(getPokemonEasterEggTitle(143), '躺平之王');
+  assert.equal(getPokemonEasterEggTitle(202), '反拳之神');
+  assert.equal(getPokemonEasterEggTitle(399), '秘传工具人');
+  assert.equal(getPokemonEasterEggTitle(445), '地龙');
+  assert.equal(getPokemonEasterEggTitle(448), '波导勇者');
+  assert.equal(getPokemonEasterEggTitle(658), '蛙神');
+  assert.equal(getPokemonEasterEggTitle(727), '宇宙第一虎');
+  assert.equal(getPokemonEasterEggTitle(778), '画皮小可爱');
+  assert.equal(getPokemonEasterEggTitle(987), '环境之神');
+
+  // Ordinary Pokémon & invalid inputs return null
+  assert.equal(getPokemonEasterEggTitle(1), null);
+  assert.equal(getPokemonEasterEggTitle(7), null);
+  assert.equal(getPokemonEasterEggTitle(null), null);
+  assert.equal(getPokemonEasterEggTitle(undefined), null);
+  assert.equal(getPokemonEasterEggTitle(0), null);
+});
+
+test('custom non-493 _friday avatar (#483 Dialga) renders #483 + 时间神 without forcing #493 or 群主 across message card, members sidebar, mention menu, and DM picker', () => {
+  // 1. Direct helper respects explicitPokemonId for `_friday`.
+  const dialga = getPokemonAvatarForTask('_friday', 'node-win', '星期五', 'win-sess', 483);
+  assert.equal(dialga.id, 483);
+  assert.equal(dialga.name, '帝牙卢卡');
+
+  const agentIndex = buildAgentAvatarIndex([
+    {
+      id: 'friday-mac',
+      nodeId: 'local',
+      nodeName: 'Dev MacBook',
+      name: '星期五 · high',
+      role: '总控',
+      sessionId: 'mac-sess',
+      avatarPokemonId: 493,
+      alive: true,
+    },
+    {
+      id: 'friday-win',
+      nodeId: 'node-win',
+      nodeName: 'DESKTOP-WIN',
+      name: '星期五',
+      role: '总控',
+      sessionId: 'win-sess',
+      avatarPokemonId: 483,
+      alive: true,
+    },
+    {
+      id: 'friday-linux',
+      nodeId: 'node-linux',
+      nodeName: 'gpu-linux',
+      name: '星期五',
+      role: '总控',
+      sessionId: 'linux-sess',
+      avatarPokemonId: 1,
+      alive: true,
+    },
+    {
+      id: 'eng-snorlax',
+      nodeId: 'local',
+      nodeName: 'Dev MacBook',
+      name: '卡比工程',
+      role: '全栈工程',
+      sessionId: 'snorlax-sess',
+      avatarPokemonId: 143,
+      alive: true,
+    },
+    {
+      id: 'eng-squirtle',
+      nodeId: 'local',
+      nodeName: 'Dev MacBook',
+      name: '普通工程',
+      role: '前端工程',
+      sessionId: 'squirtle-sess',
+      avatarPokemonId: 7,
+      alive: true,
+    },
+  ]);
+
+  const members: GroupMemberRecord[] = [
+    {
+      memberId: 'local:_friday:mac-sess',
+      agentId: 'friday-mac',
+      nodeId: 'local',
+      nodeName: 'Dev MacBook',
+      taskId: '_friday',
+      taskTitle: '星期五',
+      taskStatus: 'in_progress',
+      repos: [],
+      sessionId: 'mac-sess',
+      provider: 'agy',
+      sessionLabel: 'high',
+      role: 'owner',
+      mentionHandle: '@星期五 · high',
+      alive: true,
+      busy: false,
+      state: 'idle',
+      lastMessageAt: null,
+      messageCount: 1,
+    },
+    {
+      memberId: 'node-win:_friday:win-sess',
+      agentId: 'friday-win',
+      nodeId: 'node-win',
+      nodeName: 'DESKTOP-WIN',
+      taskId: '_friday',
+      taskTitle: '星期五',
+      taskStatus: 'in_progress',
+      repos: [],
+      sessionId: 'win-sess',
+      provider: 'codex',
+      sessionLabel: null,
+      role: 'owner',
+      mentionHandle: '@星期五',
+      alive: true,
+      busy: false,
+      state: 'idle',
+      lastMessageAt: null,
+      messageCount: 1,
+    },
+    {
+      memberId: 'node-linux:_friday:linux-sess',
+      agentId: 'friday-linux',
+      nodeId: 'node-linux',
+      nodeName: 'gpu-linux',
+      taskId: '_friday',
+      taskTitle: '星期五',
+      taskStatus: 'in_progress',
+      repos: [],
+      sessionId: 'linux-sess',
+      provider: 'claude',
+      sessionLabel: null,
+      role: 'owner',
+      mentionHandle: '@星期五',
+      alive: true,
+      busy: false,
+      state: 'idle',
+      lastMessageAt: null,
+      messageCount: 1,
+    },
+    {
+      memberId: 'local:proj-a:snorlax-sess',
+      agentId: 'eng-snorlax',
+      nodeId: 'local',
+      nodeName: 'Dev MacBook',
+      taskId: 'proj-a',
+      taskTitle: '项目 A',
+      taskStatus: 'in_progress',
+      repos: [],
+      sessionId: 'snorlax-sess',
+      provider: 'claude',
+      sessionLabel: '卡比工程',
+      role: 'member',
+      mentionHandle: '@卡比工程',
+      alive: true,
+      busy: false,
+      state: 'idle',
+      lastMessageAt: null,
+      messageCount: 1,
+    },
+    {
+      memberId: 'local:proj-a:squirtle-sess',
+      agentId: 'eng-squirtle',
+      nodeId: 'local',
+      nodeName: 'Dev MacBook',
+      taskId: 'proj-a',
+      taskTitle: '项目 A',
+      taskStatus: 'in_progress',
+      repos: [],
+      sessionId: 'squirtle-sess',
+      provider: 'claude',
+      sessionLabel: '普通工程',
+      role: 'member',
+      mentionHandle: '@普通工程',
+      alive: true,
+      busy: false,
+      state: 'idle',
+      lastMessageAt: null,
+      messageCount: 1,
+    },
+  ];
+
+  const mainChannel: GroupChannelSummary = {
+    id: 'group',
+    kind: 'group',
+    title: '工作群',
+    participants: [],
+    createdAt: '2026-12-09T00:00:00.000Z',
+    updatedAt: '2026-12-09T00:00:00.000Z',
+    lastMessageId: 0,
+    lastMessagePreview: null,
+    lastMessageAt: null,
+    lastSenderName: null,
+    unreadCount: 0,
+  };
+
+  const baseMessage = {
+    channelId: 'group',
+    provider: null,
+    kind: 'chat' as const,
+    background: null,
+    conclusion: null,
+    artifacts: [],
+    mentions: [],
+    needsUserAttention: false,
+    createdAt: '2026-12-09T00:05:00.000Z',
+  };
+
+  const winFridayMsg: GroupMessage = {
+    ...baseMessage,
+    id: 901,
+    msgUid: 'u-901',
+    senderType: 'owner',
+    senderName: '星期五',
+    nodeId: 'node-win',
+    nodeName: 'DESKTOP-WIN',
+    taskId: '_friday',
+    taskTitle: '星期五',
+    sessionId: 'win-sess',
+    content: 'Win 总管就绪',
+  };
+  const linuxFridayMsg: GroupMessage = {
+    ...baseMessage,
+    id: 902,
+    msgUid: 'u-902',
+    senderType: 'owner',
+    senderName: '星期五',
+    nodeId: 'node-linux',
+    nodeName: 'gpu-linux',
+    taskId: '_friday',
+    taskTitle: '星期五',
+    sessionId: 'linux-sess',
+    content: 'Linux 总管就绪',
+  };
+  const snorlaxMsg: GroupMessage = {
+    ...baseMessage,
+    id: 903,
+    msgUid: 'u-903',
+    senderType: 'member',
+    senderName: '卡比工程',
+    nodeId: 'local',
+    nodeName: 'Dev MacBook',
+    taskId: 'proj-a',
+    taskTitle: '项目 A',
+    sessionId: 'snorlax-sess',
+    content: '先睡一会再写',
+  };
+  const squirtleMsg: GroupMessage = {
+    ...baseMessage,
+    id: 904,
+    msgUid: 'u-904',
+    senderType: 'member',
+    senderName: '普通工程',
+    nodeId: 'local',
+    nodeName: 'Dev MacBook',
+    taskId: 'proj-a',
+    taskTitle: '项目 A',
+    sessionId: 'squirtle-sess',
+    content: '正常干活中',
+  };
+  const bossMsg: GroupMessage = {
+    ...baseMessage,
+    id: 905,
+    msgUid: 'u-905',
+    senderType: 'user',
+    senderName: '老板',
+    nodeId: 'local',
+    nodeName: 'Dev MacBook',
+    taskId: null,
+    taskTitle: null,
+    sessionId: null,
+    content: '辛苦大家',
+  };
+
+  const mentionCandidates = buildMentionCandidates({
+    activeChannel: mainChannel,
+    members,
+    unassignedTasks: [],
+    agentAvatarIndex: agentIndex,
+  });
+
+  render(
+    <>
+      <GroupChatMessageCard message={winFridayMsg} agentAvatarIndex={agentIndex} onOpenArtifact={() => undefined} />
+      <GroupChatMessageCard message={linuxFridayMsg} agentAvatarIndex={agentIndex} onOpenArtifact={() => undefined} />
+      <GroupChatMessageCard message={snorlaxMsg} agentAvatarIndex={agentIndex} onOpenArtifact={() => undefined} />
+      <GroupChatMessageCard message={squirtleMsg} agentAvatarIndex={agentIndex} onOpenArtifact={() => undefined} />
+      <GroupChatMessageCard message={bossMsg} agentAvatarIndex={agentIndex} onOpenArtifact={() => undefined} />
+      <GroupChatMembersSidebar
+        activeChannel={mainChannel}
+        members={members}
+        unassignedTasks={[]}
+        nodes={[]}
+        agentAvatarIndex={agentIndex}
+        isLoading={false}
+        onStartDm={async () => null}
+        onFocusTask={() => undefined}
+      />
+      <GroupChatMentionMenu
+        candidates={mentionCandidates}
+        highlightedIndex={0}
+        onHighlight={() => undefined}
+        onSelect={() => undefined}
+      />
+      <GroupChatChannelSidebar
+        channels={[mainChannel]}
+        activeChannelId="group"
+        members={members}
+        unassignedTasks={[]}
+        agentAvatarIndex={agentIndex}
+        onlineMemberCount={5}
+        onSelectChannel={() => undefined}
+        onStartDm={async () => null}
+      />
+    </>,
+  );
+
+  // Zero legacy "群主" labels anywhere!
+  assert.equal(screen.queryByText('群主'), null);
+
+  // Message cards: Win Friday (#483 -> 时间神), Linux Friday (#1 -> none), Snorlax (#143 -> 躺平之王), Squirtle (#7 -> none), Boss (#25 -> 皮神).
+  const winCard = screen.getByTestId('group-message-901');
+  assert.equal(winCard.querySelector('[data-avatar-kind="pokemon"]')?.getAttribute('data-pokemon-id'), '483');
+  assert.equal(screen.getByTestId('pokemon-easter-egg-badge-901').textContent, '时间神');
+
+  const linuxCard = screen.getByTestId('group-message-902');
+  assert.equal(linuxCard.querySelector('[data-avatar-kind="pokemon"]')?.getAttribute('data-pokemon-id'), '1');
+  assert.equal(screen.queryByTestId('pokemon-easter-egg-badge-902'), null);
+
+  assert.equal(screen.getByTestId('pokemon-easter-egg-badge-903').textContent, '躺平之王');
+  assert.equal(screen.queryByTestId('pokemon-easter-egg-badge-904'), null);
+  assert.equal(screen.getByTestId('pokemon-easter-egg-badge-905').textContent, '皮神');
+
+  // Members sidebar: #483 -> 时间神, #1 -> no badge, #143 -> 躺平之王, #7 -> no badge.
+  const winMemberRow = screen.getByTestId('chat-member-row-node-win-_friday-win-sess');
+  assert.equal(winMemberRow.querySelector('[data-avatar-kind="pokemon"]')?.getAttribute('data-pokemon-id'), '483');
+  assert.equal(screen.getByTestId('member-easter-egg-badge-node-win-_friday-win-sess').textContent, '时间神');
+  assert.equal(screen.queryByTestId('member-easter-egg-badge-node-linux-_friday-linux-sess'), null);
+  assert.equal(screen.getByTestId('member-easter-egg-badge-local-proj-a-snorlax-sess').textContent, '躺平之王');
+  assert.equal(screen.queryByTestId('member-easter-egg-badge-local-proj-a-squirtle-sess'), null);
+
+  // Mention menu: #483 -> 时间神, #493 -> 创世神, #1 -> no badge, #143 -> 躺平之王, #7 -> no badge.
+  const mentionMenu = screen.getByTestId('group-chat-mention-menu');
+  assert.equal(within(mentionMenu).getByTestId('mention-option-easter-egg-node-win:_friday:win-sess').textContent, '时间神');
+  assert.equal(within(mentionMenu).getByTestId('mention-option-easter-egg-local:_friday:mac-sess').textContent, '创世神');
+  assert.equal(within(mentionMenu).queryByTestId('mention-option-easter-egg-node-linux:_friday:linux-sess'), null);
+  assert.equal(within(mentionMenu).getByTestId('mention-option-easter-egg-local:proj-a:snorlax-sess').textContent, '躺平之王');
+  assert.equal(within(mentionMenu).queryByTestId('mention-option-easter-egg-local:proj-a:squirtle-sess'), null);
+
+  // New DM picker: #483 -> 时间神, #493 -> 创世神, #143 -> 躺平之王, #1 & #7 -> no badge, zero 群主.
+  fireEvent.click(screen.getByTestId('chat-new-dm-button'));
+  const dmPopover = screen.getByTestId('chat-new-dm-popover');
+  assert.equal(within(dmPopover).queryByText('群主'), null);
+  assert.equal(within(dmPopover).getByTestId('chat-dm-candidate-easter-egg-node-win:_friday:win-sess').textContent, '时间神');
+  assert.equal(within(dmPopover).getByTestId('chat-dm-candidate-easter-egg-local:_friday:mac-sess').textContent, '创世神');
+  assert.equal(within(dmPopover).getByTestId('chat-dm-candidate-easter-egg-local:proj-a:snorlax-sess').textContent, '躺平之王');
+  assert.equal(within(dmPopover).queryByTestId('chat-dm-candidate-easter-egg-node-linux:_friday:linux-sess'), null);
+  assert.equal(within(dmPopover).queryByTestId('chat-dm-candidate-easter-egg-local:proj-a:squirtle-sess'), null);
+});
+
+test('PokemonAvatarPickerModal exposes #493 Arceus and all legendaries for search (including by Easter-egg title) and selection', () => {
+  const onSelectPokemon = vi.fn();
+  const onClose = vi.fn();
+  render(
+    <PokemonAvatarPickerModal
+      open
+      mode="pokemon-only"
+      onSelectPokemon={onSelectPokemon}
+      onClose={onClose}
+    />,
+  );
+
+  const searchInput = screen.getByTestId('pokemon-picker-search');
+
+  // Search Arceus (#493) by Chinese name / Easter-egg title and select it.
+  fireEvent.change(searchInput, { target: { value: '阿尔宙斯' } });
+  const arceusItem = screen.getByTestId('pokemon-picker-item-493');
+  assert.equal(within(arceusItem).getByTestId('pokemon-picker-easter-egg-493').textContent, '创世神');
+  fireEvent.click(arceusItem);
+  assert.equal(onSelectPokemon.mock.calls[0]?.[0], 493);
+
+  // Search Dialga (#483) by Easter-egg title "时间神".
+  fireEvent.change(searchInput, { target: { value: '时间神' } });
+  const dialgaItem = screen.getByTestId('pokemon-picker-item-483');
+  assert.equal(within(dialgaItem).getByTestId('pokemon-picker-easter-egg-483').textContent, '时间神');
+});

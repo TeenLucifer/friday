@@ -5,7 +5,7 @@ import type {
   KeyboardEvent as ReactKeyboardEvent,
   RefObject,
 } from 'react';
-import { AlertCircle } from 'lucide-react';
+import { AlertCircle, Users, X } from 'lucide-react';
 
 import {
   lookupAuthoritativeAvatarPokemonId,
@@ -17,7 +17,10 @@ import {
   resolveProjectChannelBadgeSeed,
   type ChannelDisplayInfo,
 } from '@/modules/group-chat/channelDisplay';
-import type { PendingChatImage } from '@/modules/group-chat/context/GroupChatContext';
+import type {
+  PendingChatImage,
+  SelectedComposerMention,
+} from '@/modules/group-chat/context/GroupChatContext';
 import {
   LEAGUE_BADGE_OPTION,
   parseProjectAvatar,
@@ -341,6 +344,7 @@ export type GroupChatComposerProps = {
   errorBannerMessage: string | null;
   draft: string;
   pendingImages: readonly PendingChatImage[];
+  selectedMentions: readonly SelectedComposerMention[];
   isDraggingImages: boolean;
   isSending: boolean;
   canSendMessage: boolean;
@@ -351,6 +355,7 @@ export type GroupChatComposerProps = {
   fileInputRef: RefObject<HTMLInputElement>;
   onHighlightMention: (index: number) => void;
   onSelectMention: (candidate: MentionCandidate) => void;
+  onRemoveMention: (mentionId: string) => void;
   onDraftChange: (value: string, selectionStart: number | null) => void;
   onSyncMentionAtCaret: (value: string, selectionStart: number | null) => void;
   onCompositionStart: () => void;
@@ -381,6 +386,7 @@ export function GroupChatComposer({
   errorBannerMessage,
   draft,
   pendingImages,
+  selectedMentions,
   isDraggingImages,
   isSending,
   canSendMessage,
@@ -391,6 +397,7 @@ export function GroupChatComposer({
   fileInputRef,
   onHighlightMention,
   onSelectMention,
+  onRemoveMention,
   onDraftChange,
   onSyncMentionAtCaret,
   onCompositionStart,
@@ -455,10 +462,61 @@ export function GroupChatComposer({
               className="hidden"
             />
 
+            {selectedMentions.length > 0 && (
+              <div
+                data-testid="composer-mention-pills"
+                aria-label="已选择的提及成员"
+                className="flex flex-wrap items-center gap-1.5 border-b border-border/50 px-3.5 pb-2 pt-4"
+              >
+                {selectedMentions.map((mention) => (
+                  <span
+                    key={mention.id}
+                    data-testid={`composer-mention-pill-${mention.id}`}
+                    data-mention-id={mention.id}
+                    className={`inline-flex max-w-full items-center gap-1 rounded-full border px-1.5 py-0.5 text-[11px] font-medium leading-none ${
+                      mention.isAll
+                        ? 'border-amber-500/35 bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                        : 'border-primary/30 bg-primary/10 text-primary'
+                    }`}
+                  >
+                    {mention.isAll ? (
+                      <Users aria-hidden="true" className="h-3 w-3 shrink-0" />
+                    ) : (
+                      <PokemonAvatar
+                        taskId={mention.taskId}
+                        nodeId={mention.nodeId}
+                        sessionId={mention.sessionId}
+                        avatarPokemonId={mention.avatarPokemonId}
+                        label={mention.displayName}
+                        size="xs"
+                        boxClassName="h-4 w-4"
+                      />
+                    )}
+                    <span className="truncate">@{mention.displayName}</span>
+                    {mention.nodeTag && (
+                      <span className="font-pixel shrink-0 rounded bg-background/70 px-1 py-0.5 text-[8px] leading-none text-muted-foreground">
+                        {mention.nodeTag}
+                      </span>
+                    )}
+                    <button
+                      type="button"
+                      aria-label={`移除提及 ${mention.displayName}`}
+                      title={`移除 @${mention.displayName}`}
+                      data-testid={`composer-mention-pill-remove-${mention.id}`}
+                      onClick={() => onRemoveMention(mention.id)}
+                      className="ml-0.5 flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded-full text-current opacity-70 transition-opacity hover:bg-background/60 hover:opacity-100"
+                    >
+                      <X className="h-2.5 w-2.5" />
+                    </button>
+                  </span>
+                ))}
+              </div>
+            )}
+
             {pendingImages.length > 0 && (
               <div
                 data-testid="group-chat-pending-images"
-                className="flex flex-wrap gap-2 px-3.5 pt-4"
+                className={`flex flex-wrap gap-2 px-3.5 ${selectedMentions.length > 0 ? 'pt-2.5' : 'pt-4'}`}
               >
                 {pendingImages.map((image) => (
                   <div

@@ -5,6 +5,7 @@ import path from 'node:path';
 import type { IPty } from 'node-pty';
 import { WebSocket } from 'ws';
 
+import { workbenchAgentsDb } from '@/modules/database/index.js';
 import { readAgyConversationSummary } from '@/modules/providers/index.js';
 import { DEC_SYNC_QUERY } from '@/modules/websocket/services/dec2026-sync.service.js';
 import {
@@ -19,6 +20,7 @@ import {
   ptySessionsMap,
   sendExternalLockFrame,
   spawnManagedPtyEntry,
+  type PtySessionEntry,
 } from '@/modules/websocket/services/pty-pool.service.js';
 import {
   MAX_ANNOUNCED_AUTH_URLS,
@@ -37,6 +39,18 @@ import {
   type ShellWebSocketDependencies,
 } from '@/modules/websocket/services/shell-command-builder.js';
 import { stripAnsiSequences } from '@/shared/utils.js';
+
+export {
+  encodeClaudeProjectDirName,
+  ensureClaudeProjectTrusted,
+  findDriftedClaudeSessionId,
+  hasClaudeSessionTranscript,
+  resolveClaudeGlobalConfigPath,
+  resolveClaudeProjectDirs,
+  type ClaudeConfigPathOptions,
+  type EnsureClaudeProjectTrustedOptions,
+  type FindDriftedClaudeSessionOptions,
+} from '@/modules/websocket/services/claude-project-trust.js';
 
 export {
   createClaudeSessionBusyReader,
@@ -91,12 +105,49 @@ export {
   dispatchManagedPtySession,
   formatBracketedPaste,
   nudgeManagedPtyEnter,
+  resolvePasteInjectionTiming,
   type DispatchManagedPtyInput,
   type DispatchManagedPtyResult,
   type DispatchManagedPtyTiming,
   type DispatchProvider,
   type NudgeManagedPtyEnterResult,
 } from '@/modules/websocket/services/pty-dispatch.service.js';
+
+function isExistingDirectory(candidatePath: string): boolean {
+  try {
+    return fs.statSync(candidatePath).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+function defaultResolveAgentFallbackDirectories(
+  provider: string,
+  sessionIds: string[],
+): Array<string | null | undefined> {
+  const normalizedProvider = provider.trim();
+  if (!normalizedProvider) return [];
+
+  const candidates: string[] = [];
+  const seen = new Set<string>();
+  for (const rawSessionId of sessionIds) {
+    const cleanSessionId = rawSessionId.trim();
+    if (!cleanSessionId) continue;
+    try {
+      const agent = workbenchAgentsDb.getAgentBySession(normalizedProvider, cleanSessionId, 'local');
+      if (!agent) continue;
+      for (const candidateDir of [agent.launchCwd, agent.workspaceDir]) {
+        const trimmedDir = candidateDir?.trim();
+        if (!trimmedDir || seen.has(trimmedDir)) continue;
+        seen.add(trimmedDir);
+        candidates.push(trimmedDir);
+      }
+    } catch {
+      // Best-effort read-only lookup: isolated unit tests without an initialized DB fall through safely.
+    }
+  }
+  return candidates;
+}
 
 /**
  * Connects the standalone Shell UI WebSocket to a retained managed PTY while
@@ -129,6 +180,10 @@ export function handleShellConnection(
           ws.send(JSON.stringify({ type: 'error', message: 'Invalid terminal ID' }));
           return;
         }
+        if (sessionId && !SAFE_SESSION_ID_PATTERN.test(sessionId)) {
+          ws.send(JSON.stringify({ type: 'error', message: 'Invalid session ID' }));
+          return;
+        }
         const hasSession = readBoolean(data.hasSession);
         const provider = readString(data.provider, 'claude');
         const initialCommand = readString(data.initialCommand);
@@ -143,22 +198,6 @@ export function handleShellConnection(
         urlDetectionBuffer = '';
         announcedAuthUrls.clear();
 
-        const resolvedProjectPath = path.resolve(projectPath);
-        try {
-          const stats = fs.statSync(resolvedProjectPath);
-          if (!stats.isDirectory()) {
-            throw new Error('Not a directory');
-          }
-        } catch {
-          ws.send(JSON.stringify({ type: 'error', message: 'Invalid project path' }));
-          return;
-        }
-
-        if (sessionId && !SAFE_SESSION_ID_PATTERN.test(sessionId)) {
-          ws.send(JSON.stringify({ type: 'error', message: 'Invalid session ID' }));
-          return;
-        }
-
         const isLoginCommand =
           !!initialCommand
           && (initialCommand.includes('setup-token')
@@ -169,26 +208,109 @@ export function handleShellConnection(
           isPlainShell && initialCommand
             ? `_cmd_${Buffer.from(initialCommand).toString('base64')}`
             : '';
-        const normalizedKeyPath = os.platform() === 'win32' ? resolvedProjectPath.toLowerCase() : resolvedProjectPath;
-        ptySessionKey = `${normalizedKeyPath}_${provider}_${sessionId ?? terminalId ?? 'default'}${commandSuffix}`;
+
+        const attachExistingSession = (targetKey: string, targetSession: PtySessionEntry): void => {
+          ptySessionKey = targetKey;
+          shellProcess = targetSession.pty;
+          clearPendingOutput(targetSession);
+          if (targetSession.ws && targetSession.ws !== ws && targetSession.ws.readyState === WebSocket.OPEN) {
+            targetSession.ws.send(JSON.stringify({ type: 'superseded' }));
+          }
+          targetSession.ws = ws;
+          ws.send(
+            JSON.stringify({
+              type: 'replay',
+              data: targetSession.buffer.join('').replaceAll(DEC_SYNC_QUERY, ''),
+              cols: targetSession.pty.cols,
+              rows: targetSession.pty.rows,
+            }),
+          );
+          sendClaudeColorScheme(ws, targetSession.claudeColorScheme);
+          if (targetSession.providerSessionId) {
+            ws.send(JSON.stringify({ type: 'session', sessionId: targetSession.providerSessionId, provider }));
+          }
+        };
 
         const lookupIds = [resumeSessionId, sessionId].filter((value): value is string => Boolean(value));
+        let retainedMatch: [string, PtySessionEntry] | null = null;
         if (!isPlainShell && hasSession && lookupIds.length > 0) {
           if (provider === 'codex' && resumeSessionId) bindIndexedCodexShellSession(resumeSessionId);
-          const retained = findManagedPtyBySessionId(provider, lookupIds);
-          if (retained) ptySessionKey = retained[0];
+          retainedMatch = findManagedPtyBySessionId(provider, lookupIds);
         }
 
+        // Priority 1: Reattach an already-running managed PTY in memory before validating
+        // the frontend's projectPath so moved/deleted legacy directories never block attaching
+        // to a live session (e.g., background-dispatched in the agent's current launchCwd).
+        if (retainedMatch && !isLoginCommand && !forceRestart) {
+          const [retainedKey, retainedSession] = retainedMatch;
+          if (retainedSession.externalLockDetected) {
+            cleanupSessionResources(retainedSession);
+            killPtyProcessTree(retainedSession.pty);
+            ptySessionsMap.delete(retainedKey);
+            retainedMatch = null;
+          } else if (
+            !(
+              resumeSessionId
+              && retainedSession.providerSessionId
+              && retainedSession.providerSessionId !== resumeSessionId
+            )
+          ) {
+            attachExistingSession(retainedKey, retainedSession);
+            return;
+          }
+        }
+
+        // Priority 2: Cold launch (or restart/mismatch) requires a valid existing directory.
+        // If the requested projectPath no longer exists for an agent session, safely fall back
+        // to the persisted agent's valid launchCwd / workspaceDir.
+        let resolvedProjectPath = path.resolve(projectPath);
+        let displayProjectPath = projectPath;
+        if (!isExistingDirectory(resolvedProjectPath)) {
+          let fallbackDir: string | null = null;
+          if (!isPlainShell && lookupIds.length > 0) {
+            const resolveFallbackDirs =
+              dependencies.resolveAgentFallbackDirectories ?? defaultResolveAgentFallbackDirectories;
+            const candidates = resolveFallbackDirs(provider, lookupIds);
+            for (const candidate of candidates) {
+              const trimmedCandidate = typeof candidate === 'string' ? candidate.trim() : '';
+              if (!trimmedCandidate || !path.isAbsolute(trimmedCandidate)) continue;
+              const resolvedCandidate = path.resolve(trimmedCandidate);
+              if (isExistingDirectory(resolvedCandidate)) {
+                fallbackDir = resolvedCandidate;
+                break;
+              }
+            }
+          }
+
+          if (fallbackDir) {
+            console.log(
+              `[INFO] Shell websocket fallback cwd provider=${provider} sessionId=${lookupIds[0]} stalePath=${resolvedProjectPath} fallbackPath=${fallbackDir}`,
+            );
+            resolvedProjectPath = fallbackDir;
+            displayProjectPath = fallbackDir;
+          } else {
+            ws.send(JSON.stringify({ type: 'error', message: 'Invalid project path' }));
+            return;
+          }
+        }
+
+        const normalizedKeyPath = os.platform() === 'win32' ? resolvedProjectPath.toLowerCase() : resolvedProjectPath;
+        const computedSessionKey = `${normalizedKeyPath}_${provider}_${sessionId ?? terminalId ?? 'default'}${commandSuffix}`;
+        ptySessionKey = retainedMatch ? retainedMatch[0] : computedSessionKey;
+
         if (isLoginCommand || forceRestart) {
-          const oldSession = ptySessionsMap.get(ptySessionKey);
-          if (oldSession) {
+          const keysToKill = new Set<string>([ptySessionKey, computedSessionKey]);
+          for (const keyToKill of keysToKill) {
+            const oldSession = ptySessionsMap.get(keyToKill);
+            if (!oldSession) continue;
             if (oldSession.ws && oldSession.ws !== ws && oldSession.ws.readyState === WebSocket.OPEN) {
               oldSession.ws.send(JSON.stringify({ type: 'superseded' }));
             }
             cleanupSessionResources(oldSession);
             killPtyProcessTree(oldSession.pty);
-            ptySessionsMap.delete(ptySessionKey);
+            ptySessionsMap.delete(keyToKill);
           }
+          ptySessionKey = computedSessionKey;
         }
 
         let existingSession =
@@ -209,24 +331,7 @@ export function handleShellConnection(
           existingSession = null;
         }
         if (existingSession) {
-          shellProcess = existingSession.pty;
-          clearPendingOutput(existingSession);
-          if (existingSession.ws && existingSession.ws !== ws && existingSession.ws.readyState === WebSocket.OPEN) {
-            existingSession.ws.send(JSON.stringify({ type: 'superseded' }));
-          }
-          existingSession.ws = ws;
-          ws.send(
-            JSON.stringify({
-              type: 'replay',
-              data: existingSession.buffer.join('').replaceAll(DEC_SYNC_QUERY, ''),
-              cols: existingSession.pty.cols,
-              rows: existingSession.pty.rows,
-            }),
-          );
-          sendClaudeColorScheme(ws, existingSession.claudeColorScheme);
-          if (existingSession.providerSessionId) {
-            ws.send(JSON.stringify({ type: 'session', sessionId: existingSession.providerSessionId, provider }));
-          }
+          attachExistingSession(ptySessionKey, existingSession);
           return;
         }
 
@@ -250,7 +355,7 @@ export function handleShellConnection(
           ptyKey: currentKey,
           message: data,
           resolvedProjectPath,
-          displayProjectPath: projectPath,
+          displayProjectPath,
           provider,
           sessionId,
           resumeSessionId,

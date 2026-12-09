@@ -219,9 +219,6 @@ export function resolveAgentPokemonSpec(agent: {
   sessionId?: string | null;
   avatarPokemonId?: number | null;
 }): PokemonAvatarSpec {
-  if (agent.id === '_friday') {
-    return FRIDAY_POKEMON;
-  }
   if (typeof agent.avatarPokemonId === 'number' && Number.isInteger(agent.avatarPokemonId) && agent.avatarPokemonId > 0) {
     const matched = AGENT_POOL_BY_ID.get(agent.avatarPokemonId);
     if (matched) return matched;
@@ -234,6 +231,9 @@ export function resolveAgentPokemonSpec(agent: {
       ringClass: 'ring-sky-400/40',
       fallbackTextClass: 'text-sky-700 dark:text-sky-300',
     };
+  }
+  if (agent.id === '_friday') {
+    return FRIDAY_POKEMON;
   }
   return getPokemonAvatarForTask(agent.id, agent.nodeId, agent.name, agent.sessionId);
 }

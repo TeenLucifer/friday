@@ -6,6 +6,7 @@ import {
   FolderKanban,
   MessageCircle,
   Terminal,
+  Trash2,
 } from 'lucide-react';
 
 import AgentCreateModal from '@/modules/agents/AgentCreateModal';
@@ -34,6 +35,8 @@ import { formatPlatformBadge, isRemoteNodeId, LOCAL_NODE_ID, normalizeNodeId } f
 import {
   FridaySelect,
   LLMProviderLogo,
+  PixelBusyMatrix,
+  PixelCloseIcon,
   PixelDinoMark,
   PixelPlusIcon,
   PixelPokeBallIcon,
@@ -120,6 +123,9 @@ function TeamBoard() {
   const [templatesModalCreatingRole, setTemplatesModalCreatingRole] = useState(false);
 
   const [restoringAgentKey, setRestoringAgentKey] = useState<string | null>(null);
+  const [deletingTarget, setDeletingTarget] = useState<AgentRecord | null>(null);
+  const [deletingAgent, setDeletingAgent] = useState(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
 
   const allAgents = useMemo(() => agentsCtx?.agents ?? [], [agentsCtx?.agents]);
   const roleTemplates = useMemo(() => agentsCtx?.roleTemplates ?? [], [agentsCtx?.roleTemplates]);
@@ -364,7 +370,9 @@ function TeamBoard() {
     const targetCwd = agent.launchCwd || agent.workspaceDir;
     const inferredRepo = inferRepoNameFromCwd(targetCwd, availableRepoNames);
     const provider = toAgentProvider(agent.provider);
-    const taskId = agent.id === '_friday' ? '_friday' : (activeProject?.projectId ?? agent.id);
+    const taskId = agent.id === '_friday' || agent.role === '总控'
+      ? '_friday'
+      : (activeProject?.projectId ?? agent.id);
 
     if (agent.sessionId) {
       workspaceActions.openTaskSession(
@@ -398,7 +406,7 @@ function TeamBoard() {
       (agent.projects ?? []).find((proj) => proj.projectStatus !== 'archived')
       ?? agent.projects?.[0];
     const toTaskId =
-      !isRemoteNodeId(normalizedNode) && (agent.id === '_friday' || agent.role === '总控')
+      agent.id === '_friday' || agent.role === '总控'
         ? '_friday'
         : (activeProject?.projectId ?? agent.id);
     void groupChat.startDmChannel({
@@ -442,6 +450,24 @@ function TeamBoard() {
       await agentsCtx.refreshAgents();
     } finally {
       setRestoringAgentKey(null);
+    }
+  };
+
+  const handleConfirmDeleteArchivedAgent = async () => {
+    if (!agentsCtx || !deletingTarget) return;
+    setDeletingAgent(true);
+    setDeleteError(null);
+    const target = deletingTarget;
+    try {
+      await agentsCtx.deleteAgent(target.id, target.nodeId);
+      if (detailAgentKey === getAgentKey(target)) {
+        setDetailAgentKey(null);
+      }
+      setDeletingTarget(null);
+    } catch (err) {
+      setDeleteError(err instanceof Error ? err.message : '删除员工失败，请重试');
+    } finally {
+      setDeletingAgent(false);
     }
   };
 
@@ -542,17 +568,32 @@ function TeamBoard() {
               }`}
             >
               {isArchivedCard ? (
-                <button
-                  type="button"
-                  data-testid={`team-card-restore-${agent.id}`}
-                  aria-label="恢复在职"
-                  title="恢复在职"
-                  disabled={restoringAgentKey === cardKey}
-                  onClick={() => void handleRestoreArchivedAgent(agent)}
-                  className="inline-flex h-6 w-6 items-center justify-center rounded text-emerald-600 transition-colors hover:bg-emerald-500/15 disabled:opacity-50 dark:text-emerald-300"
-                >
-                  <ArchiveRestore className="h-3.5 w-3.5" />
-                </button>
+                <>
+                  <button
+                    type="button"
+                    data-testid={`team-card-restore-${agent.id}`}
+                    aria-label="恢复在职"
+                    title="恢复在职"
+                    disabled={restoringAgentKey === cardKey}
+                    onClick={() => void handleRestoreArchivedAgent(agent)}
+                    className="inline-flex h-6 w-6 items-center justify-center rounded text-emerald-600 transition-colors hover:bg-emerald-500/15 disabled:opacity-50 dark:text-emerald-300"
+                  >
+                    <ArchiveRestore className="h-3.5 w-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    data-testid={`team-card-delete-${agent.id}`}
+                    aria-label="删除员工"
+                    title="永久删除已归档员工"
+                    onClick={() => {
+                      setDeleteError(null);
+                      setDeletingTarget(agent);
+                    }}
+                    className="inline-flex h-6 w-6 items-center justify-center rounded text-destructive/80 transition-colors hover:bg-destructive/15 hover:text-destructive"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
+                </>
               ) : (
                 <>
                   <button
@@ -921,8 +962,82 @@ function TeamBoard() {
           open={Boolean(editingAgent)}
           agent={editingAgent}
           existingRoles={allExistingRoles}
+          onDeleted={(deleted) => {
+            if (detailAgentKey === getAgentKey(deleted)) {
+              setDetailAgentKey(null);
+            }
+          }}
           onClose={() => setEditingAgent(null)}
         />
+      )}
+
+      {/* Permanent Delete Archived Agent Confirmation Modal */}
+      {deletingTarget && (
+        <div
+          data-testid="team-delete-agent-modal"
+          role="dialog"
+          aria-modal="true"
+          aria-label={`删除已归档员工「${deletingTarget.name}」`}
+          className="fixed inset-0 z-[9600] flex items-center justify-center bg-black/55 p-4 backdrop-blur-[1px]"
+          onClick={() => {
+            if (!deletingAgent) setDeletingTarget(null);
+          }}
+        >
+          <div
+            className="w-full max-w-sm overflow-hidden rounded-lg border border-border/80 bg-card shadow-xl"
+            onClick={(event) => event.stopPropagation()}
+          >
+            <div className="flex items-center justify-between border-b border-border/70 px-4 py-3">
+              <div className="flex items-center gap-2 text-destructive">
+                <Trash2 className="h-4 w-4" />
+                <h2 className="text-sm font-semibold">删除已归档员工</h2>
+              </div>
+              <button
+                type="button"
+                aria-label="关闭删除确认弹窗"
+                disabled={deletingAgent}
+                onClick={() => setDeletingTarget(null)}
+                className="rounded-md p-1 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:opacity-50"
+              >
+                <PixelCloseIcon className="h-3.5 w-3.5" />
+              </button>
+            </div>
+            <div className="space-y-3 p-4 text-xs">
+              <p className="font-medium text-foreground">
+                确认永久删除已归档员工「{deletingTarget.name}」？
+              </p>
+              <p className="leading-relaxed text-muted-foreground">
+                永久移除该已归档员工记录，本地文档目录保留不删。
+              </p>
+              {deleteError && (
+                <p data-testid="team-delete-agent-error" className="text-destructive">
+                  {deleteError}
+                </p>
+              )}
+              <div className="flex items-center justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  data-testid="team-delete-agent-cancel"
+                  disabled={deletingAgent}
+                  onClick={() => setDeletingTarget(null)}
+                  className="h-8 rounded-md border border-border/75 px-3 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:opacity-50"
+                >
+                  取消
+                </button>
+                <button
+                  type="button"
+                  data-testid="team-delete-agent-confirm"
+                  disabled={deletingAgent}
+                  onClick={() => void handleConfirmDeleteArchivedAgent()}
+                  className="inline-flex h-8 items-center gap-1.5 rounded-md bg-destructive px-3.5 text-xs font-medium text-destructive-foreground transition-opacity hover:opacity-90 disabled:opacity-50"
+                >
+                  {deletingAgent && <PixelBusyMatrix className="h-2.5 w-2.5 shrink-0" />}
+                  <span>确认删除</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
       )}
 
       {/* GBA Pixel Evolution Cutscene Modal */}

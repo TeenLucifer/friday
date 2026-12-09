@@ -25,6 +25,7 @@ vi.mock('@/shared/api', async (importOriginal) => {
 });
 
 beforeEach(() => {
+  localStorage.clear();
   nodesListMock.mockReset();
 });
 
@@ -73,4 +74,75 @@ test('NodesProvider preserves nodes and getNodeLabel references when refreshNode
 
   assert.notEqual(result.current.nodes, firstNodesRef);
   assert.equal(result.current.nodes[1]?.status, 'offline');
+});
+
+test('NodesProvider falls back to local on initial boot when persisted activeNodeId is an offline remote node', async () => {
+  localStorage.setItem('cloudcli.active-node-id', 'node-linux-offline');
+  const payloadNodes: WorkbenchNodeInfo[] = [
+    { id: 'local', name: '本机', displayName: 'MacBook', status: 'online', isLocal: true },
+    { id: 'node-linux-offline', name: '小新 Linux', displayName: '小新 Linux', url: 'http://192.0.2.20:3001', status: 'offline', isLocal: false },
+  ];
+  nodesListMock.mockImplementation(async () => new Response(JSON.stringify({
+    nodes: payloadNodes,
+  }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
+
+  const wrapper = ({ children }: { children: React.ReactNode }) =>
+    React.createElement(NodesProvider, null, children);
+  const { result } = renderHook(() => useNodes(), { wrapper });
+
+  await waitFor(() => {
+    assert.equal(result.current.isLoading, false);
+    assert.equal(result.current.activeNodeId, 'local');
+  });
+
+  assert.equal(result.current.activeNode.id, 'local');
+  assert.equal(localStorage.getItem('cloudcli.active-node-id'), 'local');
+});
+
+test('NodesProvider preserves persisted online remote node on initial boot and keeps user-selected offline node during session until deleted', async () => {
+  localStorage.setItem('cloudcli.active-node-id', 'node-win-online');
+  const initialNodes: WorkbenchNodeInfo[] = [
+    { id: 'local', name: '本机', displayName: 'MacBook', status: 'online', isLocal: true },
+    { id: 'node-win-online', name: 'Win工作机', displayName: 'Win工作机', url: 'https://192.0.2.10:3443', status: 'online', isLocal: false },
+    { id: 'node-linux-offline', name: '小新 Linux', displayName: '小新 Linux', url: 'http://192.0.2.20:3001', status: 'offline', isLocal: false },
+  ];
+  nodesListMock.mockImplementation(async () => new Response(JSON.stringify({
+    nodes: initialNodes,
+  }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
+
+  const wrapper = ({ children }: { children: React.ReactNode }) =>
+    React.createElement(NodesProvider, null, children);
+  const { result } = renderHook(() => useNodes(), { wrapper });
+
+  await waitFor(() => {
+    assert.equal(result.current.isLoading, false);
+  });
+
+  // Online persisted remote node stays active on initial boot
+  assert.equal(result.current.activeNodeId, 'node-win-online');
+
+  // User explicitly clicks an offline remote node during the session
+  act(() => {
+    result.current.setActiveNodeId('node-linux-offline');
+  });
+  assert.equal(result.current.activeNodeId, 'node-linux-offline');
+  assert.equal(localStorage.getItem('cloudcli.active-node-id'), 'node-linux-offline');
+
+  // Subsequent periodic refresh does NOT hijack back to local while the offline node still exists
+  await act(async () => {
+    await result.current.refreshNodes();
+  });
+  assert.equal(result.current.activeNodeId, 'node-linux-offline');
+  assert.equal(localStorage.getItem('cloudcli.active-node-id'), 'node-linux-offline');
+
+  // If that remote node is removed from inventory, activeNodeId falls back to local and syncs storage
+  nodesListMock.mockImplementationOnce(async () => new Response(JSON.stringify({
+    nodes: [initialNodes[0]],
+  }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
+
+  await act(async () => {
+    await result.current.refreshNodes();
+  });
+  assert.equal(result.current.activeNodeId, 'local');
+  assert.equal(localStorage.getItem('cloudcli.active-node-id'), 'local');
 });

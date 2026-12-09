@@ -21,11 +21,11 @@ function normalizeLabel(value: string | null | undefined): string {
   return (value ?? '').trim().replace(/\s+/g, ' ').toLowerCase();
 }
 
-/** Maps remaining percentage onto color thresholds: >50% healthy, 20-50% warning, <20% critical. */
+/** Maps remaining percentage onto color thresholds: >=20% healthy, 10-19% warning, <10% critical. */
 export function getQuotaBarTone(remainingPercent: number): QuotaBarTone {
   if (!Number.isFinite(remainingPercent)) return 'healthy';
-  if (remainingPercent > 50) return 'healthy';
-  if (remainingPercent >= 20) return 'warning';
+  if (remainingPercent >= 20) return 'healthy';
+  if (remainingPercent >= 10) return 'warning';
   return 'critical';
 }
 

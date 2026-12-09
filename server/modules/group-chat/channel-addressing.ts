@@ -35,8 +35,8 @@ export const DEFAULT_USER_DISPLAY_NAME = '我';
 const COORDINATOR_ROLE_NAME = '总控';
 
 /**
- * Precisely identifies whether an agent is the global coordinator.
- * - Remote nodes (`nodeId` neither `local` nor `hub`) never host the coordinator.
+ * Precisely identifies whether an agent is a node's coordinator (`总控`) across peer nodes.
+ * - Peer-equal across all nodes (`local`, `hub`, `node-*`): every node can host its own coordinator.
  * - Single source of truth: when `role` is provided, returns `true` iff `role.trim() === '总控'`.
  * - Legacy fallback when `role` is absent: matches ONLY exact built-in ID `'_friday'`
  *   (never guesses by `friday-*` prefix or display-name substring).
@@ -45,10 +45,6 @@ export function isCoordinatorAgentId(
   agentId: string | null | undefined,
   options?: { role?: string | null; nodeId?: string | null },
 ): boolean {
-  const rawNode = options?.nodeId?.trim();
-  if (rawNode && rawNode !== LOCAL_NODE_ID && rawNode !== 'hub') {
-    return false;
-  }
   const cleanRole = options?.role?.trim();
   if (cleanRole) {
     return cleanRole === COORDINATOR_ROLE_NAME;
@@ -208,7 +204,13 @@ export function parseParticipantKey(
       isCoordinatorAgentId(agentId, { role: resolvedRole, nodeId })
         ? 'owner'
         : 'task';
-    return { kind, nodeId, taskId: agentId, sessionId: null, agentId };
+    return {
+      kind,
+      nodeId,
+      taskId: kind === 'owner' ? OWNER_TASK_ID : agentId,
+      sessionId: null,
+      agentId,
+    };
   }
   if (!key.startsWith('task:')) return null;
   const rest = key.slice('task:'.length);
@@ -217,10 +219,7 @@ export function parseParticipantKey(
   const nodeId = rest.slice(0, splitIdx).trim();
   const taskId = rest.slice(splitIdx + 1).trim();
   if (!nodeId || !taskId) return null;
-  const kind: GroupChannelParticipantKind =
-    taskId === OWNER_TASK_ID && (nodeId === LOCAL_NODE_ID || nodeId === 'hub')
-      ? 'owner'
-      : 'task';
+  const kind: GroupChannelParticipantKind = taskId === OWNER_TASK_ID ? 'owner' : 'task';
   return { kind, nodeId, taskId, sessionId: null };
 }
 

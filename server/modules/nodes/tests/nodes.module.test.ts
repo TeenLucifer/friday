@@ -479,16 +479,39 @@ test('nodes proxy & service block SSRF target overrides, cloud metadata URLs, cr
     buildProxyTargetUrl('https://192.0.2.10:3443', '/health').href,
     'https://192.0.2.10:3443/health',
   );
+  // Windows paths in query string (percent-encoded %5C or raw \) are allowed while path-part stays strict
+  const winEncodedTarget = buildProxyTargetUrl(
+    'https://192.0.2.10:3443',
+    '/api/git/status?project=wb-win&path=D%3A%5Cworkbench%5Cmaas-workflow',
+  );
+  assert.equal(winEncodedTarget.pathname, '/api/git/status');
+  assert.equal(winEncodedTarget.searchParams.get('project'), 'wb-win');
+  assert.equal(winEncodedTarget.searchParams.get('path'), 'D:\\workbench\\maas-workflow');
+
+  const winRawTarget = buildProxyTargetUrl(
+    'https://192.0.2.10:3443',
+    '/api/git/status?project=wb-win&path=D:\\workbench\\maas-workflow',
+  );
+  assert.equal(winRawTarget.pathname, '/api/git/status');
+  assert.equal(winRawTarget.searchParams.get('path'), 'D:\\workbench\\maas-workflow');
+
   for (const maliciousPath of [
     '//attacker.example/api/tasks',
+    '//evil.com/api/git/status?path=D%3A%5Cworkbench%5Crepo',
     '/\\attacker.example/api/tasks',
+    '/api/\\evil?path=D%3A%5Cworkbench%5Crepo',
     '/%5cattacker.example/api/tasks',
+    '/api/%5cevil?path=D%3A%5Cworkbench%5Crepo',
+    '/api/tasks/../../etc/passwd',
     '/api/tasks\r\nX-Injected: 1',
+    '/api/git/status?path=D%3A%5Cworkbench\r\nX-Injected: 1',
     '/mcp/group',
     '/etc/passwd',
   ]) {
     assert.throws(() => buildProxyTargetUrl('https://192.0.2.10:3443', maliciousPath));
   }
+  // Base-path escape via `..` must also be rejected
+  assert.throws(() => buildProxyTargetUrl('https://192.0.2.10:3443/sub', '/api/../../api/tasks'));
 
   // 2. validateNodeUrl blocks cloud metadata endpoints
   for (const metadataUrl of [
@@ -508,6 +531,15 @@ test('nodes proxy & service block SSRF target overrides, cloud metadata URLs, cr
   remoteApp.get('/api/auth/user', (req, res) => {
     upstreamHits += 1;
     res.json({ ok: true, token: req.headers['x-node-token'] ?? null });
+  });
+  remoteApp.get('/api/git/status', (req, res) => {
+    upstreamHits += 1;
+    res.json({
+      branch: 'main',
+      modified: ['src/app.ts'],
+      receivedProject: req.query.project ?? null,
+      receivedPath: req.query.path ?? null,
+    });
   });
   const remoteServer = http.createServer(remoteApp);
   const remotePort = await listenServer(remoteServer);
@@ -536,7 +568,7 @@ test('nodes proxy & service block SSRF target overrides, cloud metadata URLs, cr
 
   try {
     // 3. HTTP proxy rejects SSRF & non-API paths with 400 INVALID_PROXY_URL without touching upstream
-    for (const badPath of ['//attacker.example/api/tasks', '/mcp/group']) {
+    for (const badPath of ['//attacker.example/api/tasks', '/%5cevil/api/tasks', '/mcp/group']) {
       const res = await fetch(`http://127.0.0.1:${hubPort}/api/nodes/${storedNode.id}/proxy${badPath}`);
       assert.equal(res.status, 400);
       const body = (await res.json()) as { success: boolean; error: { code: string } };
@@ -544,6 +576,23 @@ test('nodes proxy & service block SSRF target overrides, cloud metadata URLs, cr
       assert.equal(body.error.code, 'INVALID_PROXY_URL');
     }
     assert.equal(upstreamHits, 0);
+
+    // 3b. HTTP proxy forwards /api/git/status with Windows backslash path in query string intact
+    const winGitRes = await fetch(
+      `http://127.0.0.1:${hubPort}/api/nodes/${storedNode.id}/proxy/api/git/status?project=wb-win&path=D%3A%5Cworkbench%5Cmaas-workflow`,
+    );
+    assert.equal(winGitRes.status, 200);
+    const winGitBody = (await winGitRes.json()) as {
+      branch: string;
+      modified: string[];
+      receivedProject: string;
+      receivedPath: string;
+    };
+    assert.equal(winGitBody.branch, 'main');
+    assert.deepEqual(winGitBody.modified, ['src/app.ts']);
+    assert.equal(winGitBody.receivedProject, 'wb-win');
+    assert.equal(winGitBody.receivedPath, 'D:\\workbench\\maas-workflow');
+    assert.equal(upstreamHits, 1);
 
     // 4. testConnection reuses existing.token ONLY when the target URL has the exact same origin
     probedCalls.length = 0;

@@ -1,4 +1,4 @@
-import { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 
 import { api, readApiJson } from '@/shared/api';
@@ -48,6 +48,14 @@ function readStoredActiveNodeId(): string {
   }
 }
 
+function writeStoredActiveNodeId(nodeId: string): void {
+  try {
+    localStorage.setItem(ACTIVE_NODE_STORAGE_KEY, nodeId);
+  } catch {
+    // Selection still works in memory when storage is unavailable.
+  }
+}
+
 function areNodeListsEqual(left: WorkbenchNodeInfo[], right: WorkbenchNodeInfo[]): boolean {
   if (left.length !== right.length) return false;
   for (let i = 0; i < left.length; i += 1) {
@@ -80,15 +88,20 @@ export function NodesProvider({ children }: { children: ReactNode }) {
   const [nodes, setNodes] = useState<WorkbenchNodeInfo[]>([FALLBACK_LOCAL_NODE]);
   const [activeNodeId, setActiveNodeIdState] = useState<string>(readStoredActiveNodeId);
   const [isLoading, setIsLoading] = useState(true);
+  const activeNodeIdRef = useRef(activeNodeId);
+  const hasCompletedInitialLoadRef = useRef(false);
+  const hasUserSwitchedNodeRef = useRef(false);
+
+  useEffect(() => {
+    activeNodeIdRef.current = activeNodeId;
+  }, [activeNodeId]);
 
   const setActiveNodeId = useCallback((nodeId: string) => {
     const normalized = normalizeNodeId(nodeId);
+    hasUserSwitchedNodeRef.current = true;
+    activeNodeIdRef.current = normalized;
     setActiveNodeIdState(normalized);
-    try {
-      localStorage.setItem(ACTIVE_NODE_STORAGE_KEY, normalized);
-    } catch {
-      // Selection still works in memory when storage is unavailable.
-    }
+    writeStoredActiveNodeId(normalized);
   }, []);
 
   const refreshNodes = useCallback(async (): Promise<WorkbenchNodeInfo[]> => {
@@ -97,10 +110,27 @@ export function NodesProvider({ children }: { children: ReactNode }) {
       const nextNodes = Array.isArray(data.nodes) && data.nodes.length > 0
         ? data.nodes
         : [FALLBACK_LOCAL_NODE];
+      const isInitialLoad = !hasCompletedInitialLoadRef.current;
+      hasCompletedInitialLoadRef.current = true;
       setNodes((previous) => (areNodeListsEqual(previous, nextNodes) ? previous : nextNodes));
-      setActiveNodeIdState((current) => (
-        nextNodes.some((node) => node.id === current) ? current : LOCAL_NODE_ID
-      ));
+
+      const current = activeNodeIdRef.current;
+      const matched = nextNodes.find((node) => node.id === current);
+      const shouldFallbackToLocal =
+        !matched
+        || (
+          isInitialLoad
+          && !hasUserSwitchedNodeRef.current
+          && current !== LOCAL_NODE_ID
+          && !matched.isLocal
+          && matched.status !== 'online'
+        );
+
+      if (shouldFallbackToLocal && current !== LOCAL_NODE_ID) {
+        activeNodeIdRef.current = LOCAL_NODE_ID;
+        setActiveNodeIdState(LOCAL_NODE_ID);
+        writeStoredActiveNodeId(LOCAL_NODE_ID);
+      }
       return nextNodes;
     } catch {
       return [FALLBACK_LOCAL_NODE];
@@ -142,7 +172,11 @@ export function NodesProvider({ children }: { children: ReactNode }) {
 
   const deleteNode = useCallback<NodesContextValue['deleteNode']>(async (nodeId) => {
     await readApiJson(await api.nodes.remove(nodeId));
-    setActiveNodeIdState((current) => (current === nodeId ? LOCAL_NODE_ID : current));
+    if (activeNodeIdRef.current === nodeId) {
+      activeNodeIdRef.current = LOCAL_NODE_ID;
+      setActiveNodeIdState(LOCAL_NODE_ID);
+      writeStoredActiveNodeId(LOCAL_NODE_ID);
+    }
     await refreshNodes();
   }, [refreshNodes]);
 

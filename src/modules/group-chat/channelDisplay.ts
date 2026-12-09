@@ -1,4 +1,5 @@
-import { normalizeNodeId } from '@/shared/nodeRouting';
+import { doesStructuredMentionMatchMember } from '@/modules/group-chat/structuredMentions';
+import { LOCAL_NODE_ID, normalizeNodeId } from '@/shared/nodeRouting';
 import type {
   GroupChannelParticipant,
   GroupChannelSummary,
@@ -140,39 +141,6 @@ function getChannelActivityTimestampMs(
   return latest;
 }
 
-function collectMemberMentionTokens(member: GroupMemberRecord): string[] {
-  const tokens = new Set<string>();
-  const push = (raw?: string | null) => {
-    const trimmed = raw?.trim();
-    if (!trimmed) return;
-    tokens.add(trimmed.toLowerCase());
-    if (trimmed.startsWith('@') && trimmed.length > 1) {
-      tokens.add(trimmed.slice(1).trim().toLowerCase());
-    }
-  };
-  push(member.memberId);
-  push(getMemberBusyKey(member));
-  push(member.taskId);
-  push(member.taskTitle);
-  push(member.sessionLabel);
-  push(member.mentionHandle);
-  if (member.taskTitle?.trim() && member.sessionLabel?.trim()) {
-    push(`${member.taskTitle.trim()}-${member.sessionLabel.trim()}`);
-    push(`${member.taskTitle.trim()} · ${member.sessionLabel.trim()}`);
-  }
-  if (member.role === 'owner' || member.taskId === '_friday') {
-    push('星期五');
-    if (member.sessionLabel?.trim()) {
-      const formatted = formatOwnerDisplayName(member.sessionLabel);
-      push(formatted);
-      if (formatted.startsWith('星期五 · ')) {
-        push(`星期五-${formatted.slice('星期五 · '.length)}`);
-      }
-    }
-  }
-  return Array.from(tokens);
-}
-
 function isMessageFromMember(msg: GroupMessage, member: GroupMemberRecord): boolean {
   if (msg.senderType === 'user' || msg.senderType === 'system') return false;
   const mNodeId = normalizeParticipantNodeId(member.nodeId);
@@ -188,31 +156,6 @@ function isMessageFromMember(msg: GroupMessage, member: GroupMemberRecord): bool
   return true;
 }
 
-function escapeMentionRegex(raw: string): string {
-  return raw.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-}
-
-/**
- * Checks whether `text` contains an `@token` mention with proper word/CJK/numbering
- * boundaries so shorter prefixes (e.g. `@工程`) never falsely match longer names
- * (`@工程 1 号`, `@工程1号`, `@工程全栈`, `@工程-1`, or `email@工程`).
- */
-export function doesTextMentionMember(text: string, mentionTokens: readonly string[]): boolean {
-  const lower = text.toLowerCase();
-  if (!lower.includes('@')) return false;
-  for (const token of mentionTokens) {
-    const clean = token.trim().toLowerCase();
-    if (!clean) continue;
-    const pattern = new RegExp(
-      `(?:^|[\\s(（[【,，。:：;；!?！？"'\`])${escapeMentionRegex(`@${clean}`)}(?![a-z0-9_\\u4e00-\\u9fff-])(?!(?:\\s+\\d+\\s*号)(?=$|[\\s,，。:：;；!?！？)）\\]】"'\`]))`,
-    );
-    if (pattern.test(lower)) {
-      return true;
-    }
-  }
-  return false;
-}
-
 function doesMainGroupInvolveMemberRecently(
   channel: GroupChannelSummary,
   member: GroupMemberRecord,
@@ -220,11 +163,8 @@ function doesMainGroupInvolveMemberRecently(
   nowMs: number,
 ): boolean {
   const isOwner = member.role === 'owner' || member.taskId === '_friday';
-  if (isOwner) return true;
+  if (isOwner && normalizeParticipantNodeId(member.nodeId) === LOCAL_NODE_ID) return true;
   if (isLastMessageFromMember(channel, member, messagesByChannel)) return true;
-
-  const mentionTokens = collectMemberMentionTokens(member);
-  const tokenSet = new Set(mentionTokens);
 
   const loadedMessages = messagesByChannel?.[channel.id];
   if (loadedMessages && loadedMessages.length > 0) {
@@ -237,21 +177,11 @@ function doesMainGroupInvolveMemberRecently(
       if (isMessageFromMember(msg, member)) return true;
       if (
         Array.isArray(msg.mentions)
-        && msg.mentions.some((m) => {
-          const norm = m.trim().replace(/^@/, '').toLowerCase();
-          return Boolean(norm && tokenSet.has(norm));
-        })
+        && msg.mentions.some((mention) => doesStructuredMentionMatchMember(mention, member))
       ) {
         return true;
       }
-      if (doesTextMentionMember(msg.content || '', mentionTokens)) {
-        return true;
-      }
     }
-  }
-
-  if (channel.lastMessagePreview && doesTextMentionMember(channel.lastMessagePreview, mentionTokens)) {
-    return true;
   }
 
   return false;
@@ -338,17 +268,12 @@ export function resolveParticipantStatus(
 
   const targetNodeId = normalizeParticipantNodeId(participant.nodeId);
   const targetSessionId = participant.sessionId?.trim() || '';
-  const isGlobalCoordinator = targetTaskId === '_friday';
 
   let hasAlive = false;
   for (const member of members) {
     if (member.taskId?.trim() !== targetTaskId) continue;
     const memberNodeId = normalizeParticipantNodeId(member.nodeId);
-    const isSameNode = memberNodeId === targetNodeId
-      || (isGlobalCoordinator
-        && (memberNodeId === 'local' || memberNodeId === 'hub')
-        && (targetNodeId === 'local' || targetNodeId === 'hub'));
-    if (!isSameNode) continue;
+    if (memberNodeId !== targetNodeId) continue;
     if (targetSessionId && (member.sessionId?.trim() || '') !== targetSessionId) continue;
 
     const isAlive = Boolean(member.alive);

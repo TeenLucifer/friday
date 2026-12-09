@@ -1,3 +1,4 @@
+import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
@@ -25,6 +26,8 @@ import {
 } from '@/modules/providers/index.js';
 import {
   broadcastToConnectedClients,
+  ensureClaudeProjectTrusted,
+  findManagedPtyBySessionId,
   listAllManagedPtySnapshots,
   type ManagedPtyStatusSnapshot,
 } from '@/modules/websocket/index.js';
@@ -52,7 +55,7 @@ const FRIDAY_POKEMON_ID = 493;
 const BOSS_PIKACHU_POKEMON_ID = 25;
 const POKEDEX_MIN_ID = 1;
 const POKEDEX_MAX_ID = 1025;
-const AGENT_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}$/;
+const AGENT_ID_PATTERN = /^[a-zA-Z0-9_][a-zA-Z0-9._-]{0,79}$/;
 const VALID_PROVIDERS = new Set<LLMProvider>(['claude', 'codex', 'cursor', 'opencode', 'agy']);
 const VALID_AGENT_STATUSES = new Set<AgentStatus>(['active', 'archived']);
 const REMOTE_AGENTS_FETCH_TIMEOUT_MS = 2_000;
@@ -129,6 +132,16 @@ export type EvolveAgentResult = {
   toPokemonId: number;
 };
 
+export type ResetAgentSessionResult = {
+  ok: true;
+  agent: AgentRecord;
+};
+
+export type DeleteAgentResult = {
+  ok: true;
+  agentId: string;
+};
+
 export type ListAgentsQueryOptions = {
   scope?: 'local' | 'all';
   includeArchived?: boolean;
@@ -175,8 +188,10 @@ export type AgentsServiceOptions = {
   nodeName?: string;
   broadcast?: (payload: Record<string, unknown>) => void;
   listAllPtySnapshots?: typeof listAllManagedPtySnapshots;
+  stopManagedPtyForSession?: (input: { provider: string; sessionId: string }) => boolean | Promise<boolean>;
   collectSessionTokens?: (input: CollectSessionNonCachedTokensInput) => Promise<number | null>;
   resolveSessionProjectPath?: (sessionId: string) => string | null;
+  ensureClaudeProjectTrusted?: (cwd: string) => boolean | void;
   getOnProjectMemberBound?: () =>
     | ((input: { projectId: string; agentId: string; agentName: string }) => void | Promise<void>)
     | null
@@ -308,16 +323,22 @@ export function inferLegacyAgentRole(options: {
   return '工程全栈';
 }
 
-function slugifyAgentId(raw: string, fallbackPrefix = 'agent'): string {
-  const ascii = raw
+export function slugifyAgentId(raw: string, fallbackPrefix = 'agent'): string {
+  const trimmed = raw.trim();
+  const ascii = trimmed
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, '-')
     .replace(/^-+|-+$/g, '')
     .slice(0, 48);
-  if (ascii && AGENT_ID_PATTERN.test(ascii)) {
+  const hasAsciiLetter = /[a-z]/.test(ascii);
+  const hasNonAscii = /[^\x00-\x7f]/.test(trimmed);
+  const isTooShort = ascii.length < 2 || (hasNonAscii && ascii.length < 3);
+  if (ascii && hasAsciiLetter && !isTooShort && AGENT_ID_PATTERN.test(ascii)) {
     return ascii;
   }
-  const suffix = crypto.randomBytes(3).toString('hex');
+  const suffix = trimmed
+    ? crypto.createHash('sha256').update(trimmed).digest('hex').slice(0, 6)
+    : crypto.randomBytes(3).toString('hex');
   return `${fallbackPrefix}-${suffix}`;
 }
 
@@ -460,11 +481,12 @@ export function buildAgentAgentsMdTemplate(options: {
     '   - **多步或独立需求自主建卡**：领到多步/独立研发需求时，由执行 Agent 自主调用 `create_task`（传入 `parentId` 与 `assigneeAgentId`）拆解子任务，并按进展用 `update_task` 登记进度与勾选题单；**几分钟的小微调不刷屏建碎片卡片**；',
     '   - **验收流转（5 态看板）**：任务自测验证完成后，将子任务状态推进到 **`in_review`（待验收）**（状态流：`todo` → `in_progress` → `in_review` → `done`），产出关键文件/报告时调用 `attach_task_artifact` 挂载；',
     '   - **项目结项沉淀（`SUMMARY.md`）**：项目结项时，将改动清单、关键决策与排查入口沉淀进对应项目目录文档（如 `SUMMARY.md`），并将跨项目可复用经验写入个人 `memory.md`。',
-    '2. **透明沟通规范（`friday-group` MCP · 项目群优先）**：',
-    '   - **项目群优先**：凡属于具体项目的派活、进度同步、验收汇报与跨人协作，一律优先发到对应项目专属群（`channelId="project:<nodeId>:<taskId>"`），并在正文 `@成员名` 或在 `mentions` 传目标成员精准唤醒对应同事（不 `@` 具体人时默认唤醒项目 PM），务必携带你的 `sessionId`；',
-    '   - **工作总群**：`channelId="group"` 用于跨项目全局同步、重要结论汇报或需要老板拍板（仅自动唤醒总控 `_friday`）；',
+    '2. **透明沟通规范（`friday-group` MCP · 项目群优先 · 结构化 @）**：',
+    '   - **结构化唤醒铁律**：正文里手打 `@名字` 仅作展示，**绝不触发唤醒或通知**！凡需要唤醒同事或提醒用户，必须在 `send_group_message` 的 `mentions` 参数中传入结构化 ID（`agent:<nodeId>:<agentId>`、`session:<nodeId>:<taskId>:<sessionId>`、`<nodeId>:<taskId>:<sessionId>`、`task:<nodeId>:<taskId>`，从 `list_group_members` 的 `mentionId` 或频道成员列表获取；裸显示名会被服务端 `400` 拒绝）；',
+    '   - **项目群优先**：凡属于具体项目的派活、进度同步、验收汇报与跨人协作，一律优先发到对应项目专属群（`channelId="project:<uuid>"`），在 `mentions` 传目标同事结构化 ID（或 `"all"` 通知项目全员）精准唤醒（不传 `mentions` 时默认唤醒项目 PM），务必携带你的 `sessionId`；',
+    '   - **工作总群**：`channelId="group"` 用于跨项目全局同步与重要结论汇报；多机总控对等，**总群不传 `mentions` 时不会自动唤醒任何一台机器的星期五**，需唤醒某机总控请显式传入对应 `agent:<nodeId>:<coordinatorId>`；',
     '   - **透明单聊**：`dm:...` / `toTaskId` 仅用于不属于具体项目的零散私事或无项目群场景；',
-    '   - 仅在需要老板拍板、审批或存在阻塞异常时才 `@用户` 或设置 `needsUserAttention=true`。',
+    '   - 仅在需要用户拍板、审批或存在阻塞异常时，才在 `mentions` 传入 `"user:local"` 或设置 `needsUserAttention=true`。',
     '',
   ].join('\n');
 }
@@ -606,7 +628,43 @@ export function createAgentsService(options: AgentsServiceOptions) {
   const nodeName = options.nodeName?.trim() || getLocalMachineName();
   const broadcast = options.broadcast ?? ((payload) => broadcastToConnectedClients(JSON.stringify(payload)));
   const listAllPtySnapshots = options.listAllPtySnapshots ?? listAllManagedPtySnapshots;
+  const stopManagedPtyForSession =
+    options.stopManagedPtyForSession
+    ?? (({ provider, sessionId }: { provider: string; sessionId: string }): boolean => {
+      const entry = findManagedPtyBySessionId(provider, [sessionId]);
+      if (!entry) return false;
+      const [, session] = entry;
+      if (session.cancelPendingInjection) {
+        const cancel = session.cancelPendingInjection;
+        session.cancelPendingInjection = undefined;
+        session.pendingInjection = false;
+        try {
+          cancel();
+        } catch {
+          // Ignore cancellation errors.
+        }
+      }
+      if (process.platform === 'win32' && typeof session.pty.pid === 'number' && session.pty.pid > 0) {
+        try {
+          const killer = spawn('taskkill', ['/PID', String(session.pty.pid), '/T', '/F'], {
+            windowsHide: true,
+            stdio: 'ignore',
+          });
+          killer.on('error', () => undefined);
+          killer.unref();
+        } catch {
+          // Fall through to direct PTY kill below.
+        }
+      }
+      try {
+        session.pty.kill();
+      } catch {
+        // Process may have already exited.
+      }
+      return true;
+    });
   const collectSessionTokens = options.collectSessionTokens ?? collectSessionNonCachedTokens;
+  const preTrustClaudeDir = options.ensureClaudeProjectTrusted ?? ensureClaudeProjectTrusted;
   const resolveSessionProjectPath = options.resolveSessionProjectPath ?? ((sessionId: string) => {
     try {
       const row = sessionsDb.getSessionById(sessionId)
@@ -802,6 +860,60 @@ export function createAgentsService(options: AgentsServiceOptions) {
   };
 
   /**
+   * Idempotently ensures THIS machine has at least one active local coordinator (`role: '总控'`)
+   * in `workbench_agents` so fresh Windows/Linux/Mac nodes participate as peer-equal nodes out of the box
+   * without duplicating an existing coordinator (e.g. `friday-high`).
+   */
+  const ensureLocalCoordinatorAgent = async (): Promise<{
+    agent: WorkbenchAgentDbRecord;
+    created: boolean;
+    createdWorkspaceFiles: string[];
+  }> => {
+    agentsRepository.ensureDefaultTemplatesSeeded();
+    const existingActive = agentsRepository.listAgents({ nodeId, includeArchived: false });
+    const existingCoord = existingActive.find((a) => a.role.trim() === '总控');
+    if (existingCoord) {
+      return { agent: existingCoord, created: false, createdWorkspaceFiles: [] };
+    }
+
+    await fs.mkdir(agentsRoot, { recursive: true });
+    let coordinatorId = PINNED_FRIDAY_TASK_ID;
+    if (agentsRepository.hasAgent(coordinatorId)) {
+      coordinatorId = agentsRepository.hasAgent('friday')
+        ? pickUniqueAgentId('friday', crypto.randomBytes(3).toString('hex'))
+        : 'friday';
+    }
+
+    const workspaceDir = path.join(agentsRoot, coordinatorId);
+    const launchCwd = path.join(workbenchRoot, 'tasks', PINNED_FRIDAY_TASK_ID);
+    await fs.mkdir(launchCwd, { recursive: true });
+    const createdWorkspaceFiles = await ensureAgentWorkspaceFiles({
+      id: coordinatorId,
+      name: '星期五',
+      role: '总控',
+      workspaceDir,
+    });
+    const agent = agentsRepository.createAgent({
+      id: coordinatorId,
+      nodeId,
+      name: '星期五',
+      role: '总控',
+      provider: 'agy',
+      sessionId: null,
+      avatarPokemonId: null,
+      workspaceDir,
+      launchCwd,
+      status: 'active',
+    });
+    try {
+      preTrustClaudeDir(launchCwd);
+    } catch {
+      // Non-fatal: never block coordinator bootstrap on Claude trust cache errors.
+    }
+    return { agent, created: true, createdWorkspaceFiles };
+  };
+
+  /**
    * Idempotently backfills existing `workbench_task_sessions` rows into `workbench_agents`
    * and `workbench_project_members`, preserving each legacy session's `launch_cwd` and Pokémon
    * identity while creating `workbench/agents/<id>/AGENTS.md` and `memory.md` without overwriting.
@@ -915,6 +1027,17 @@ export function createAgentsService(options: AgentsServiceOptions) {
           boundMemberships += 1;
         }
       }
+    }
+
+    // Ensure every node (including fresh zero-session Windows/Linux/Mac nodes) has a default active local
+    // coordinator (`role: '总控'`) AFTER backfilling legacy `_friday` sessions and BEFORE assigning default PMs.
+    const ensuredCoordinator = await ensureLocalCoordinatorAgent();
+    if (ensuredCoordinator.created) {
+      createdAgentIds.push(ensuredCoordinator.agent.id);
+      createdWorkspaceFiles.push(...ensuredCoordinator.createdWorkspaceFiles);
+    }
+    if (!primaryFridayAgentId) {
+      primaryFridayAgentId = ensuredCoordinator.agent.id;
     }
 
     // Ensure non-`_friday` active top-level projects without a PM get the primary `_friday` agent attached as `pm`
@@ -1103,7 +1226,9 @@ export function createAgentsService(options: AgentsServiceOptions) {
     const explicitPokemon = normalizePokemonId(input.avatarPokemonId);
     const avatarPokemonId = explicitPokemon !== undefined
       ? explicitPokemon
-      : resolveDeterministicBaseFormPokemonId({ nodeId, sessionId, agentId: id });
+      : (role === '总控'
+          ? null
+          : resolveDeterministicBaseFormPokemonId({ nodeId, sessionId, agentId: id }));
     const workspaceDir = path.join(agentsRoot, id);
     const launchCwd = input.launchCwd?.trim() ? path.resolve(input.launchCwd.trim()) : workspaceDir;
 
@@ -1116,6 +1241,17 @@ export function createAgentsService(options: AgentsServiceOptions) {
       customAgentsMd: input.customAgentsMd,
       extraInstructions: input.extraInstructions,
     });
+
+    if (provider === 'claude') {
+      try {
+        preTrustClaudeDir(launchCwd);
+        if (workspaceDir !== launchCwd) {
+          preTrustClaudeDir(workspaceDir);
+        }
+      } catch {
+        // Best-effort pre-trust must never block agent creation.
+      }
+    }
 
     agentsRepository.createAgent({
       id,
@@ -1201,6 +1337,10 @@ export function createAgentsService(options: AgentsServiceOptions) {
       });
     }
     const nextStatus = patch.status !== undefined ? normalizeAgentStatus(patch.status, existing.status) : existing.status;
+    const nextLaunchCwd =
+      patch.launchCwd !== undefined
+        ? path.resolve(patch.launchCwd.trim() || existing.workspaceDir)
+        : existing.launchCwd;
 
     agentsRepository.updateAgent(safeId, {
       name: nextName,
@@ -1209,10 +1349,21 @@ export function createAgentsService(options: AgentsServiceOptions) {
       sessionId: nextSessionId,
       avatarPokemonId: nextPokemon !== undefined ? nextPokemon : existing.avatarPokemonId,
       ...(patch.everstone !== undefined ? { everstone: Boolean(patch.everstone) } : {}),
-      launchCwd: patch.launchCwd !== undefined ? path.resolve(patch.launchCwd.trim() || existing.workspaceDir) : existing.launchCwd,
+      launchCwd: nextLaunchCwd,
       status: nextStatus,
       updatedAt: new Date().toISOString(),
     });
+
+    if (
+      nextProvider === 'claude'
+      && (nextProvider !== existing.provider || nextLaunchCwd !== existing.launchCwd)
+    ) {
+      try {
+        preTrustClaudeDir(nextLaunchCwd);
+      } catch {
+        // Best-effort pre-trust must never block agent updates.
+      }
+    }
 
     const updated = readAgent(safeId)!;
     broadcast({ type: 'agents_updated', agentId: safeId });
@@ -1306,6 +1457,88 @@ export function createAgentsService(options: AgentsServiceOptions) {
       fromPokemonId,
       toPokemonId,
     };
+  };
+
+  /**
+   * Resets an agent's active session binding so its next launch starts a fresh CLI session,
+   * stopping any live managed PTY and unbinding the old session from associated tasks while
+   * preserving EXP, level, Pokémon partner, project memberships, and workspace files.
+   */
+  const resetAgentSession = async (agentId: string): Promise<ResetAgentSessionResult> => {
+    const safeId = assertValidAgentId(agentId);
+    const existing = agentsRepository.getAgent(safeId);
+    if (!existing) {
+      throw new AppError(`Agent "${agentId}" not found`, { code: 'AGENT_NOT_FOUND', statusCode: 404 });
+    }
+
+    const previousSessionId = existing.sessionId?.trim() || null;
+    if (previousSessionId) {
+      try {
+        await stopManagedPtyForSession({
+          provider: existing.provider,
+          sessionId: previousSessionId,
+        });
+      } catch {
+        // Best-effort PTY stop must not block clearing the stale session binding.
+      }
+
+      const prevLower = previousSessionId.toLowerCase();
+      try {
+        const allTasks = tasksRepository.listTasks({ nodeId: existing.nodeId, includeArchived: true });
+        for (const task of allTasks) {
+          const filtered = task.sessions.filter(
+            (s) => !(s.id.trim().toLowerCase() === prevLower && s.provider === existing.provider),
+          );
+          if (filtered.length !== task.sessions.length) {
+            tasksRepository.updateTask(task.id, { sessions: filtered }, existing.nodeId);
+          }
+        }
+      } catch {
+        // Best-effort task session cleanup; continue clearing agent session_id.
+      }
+    }
+
+    agentsRepository.updateAgent(safeId, {
+      sessionId: null,
+      updatedAt: new Date().toISOString(),
+    });
+
+    const updated = readAgent(safeId)!;
+    broadcast({ type: 'agents_updated', agentId: safeId });
+    broadcast({ type: 'tasks_updated' });
+    if (previousSessionId) {
+      const onUpdated = options.getOnAgentUpdated?.();
+      if (onUpdated) {
+        await onUpdated(updated, existing);
+      }
+    }
+    return { ok: true, agent: updated };
+  };
+
+  /**
+   * Permanently deletes an archived agent's DB records (project memberships, task assignee links,
+   * and agent row) without touching disk files under `agents/`. Refuses active agents.
+   */
+  const deleteAgent = async (agentId: string): Promise<DeleteAgentResult> => {
+    const safeId = assertValidAgentId(agentId);
+    const existing = agentsRepository.getAgent(safeId);
+    if (!existing) {
+      throw new AppError(`Agent "${agentId}" not found`, { code: 'AGENT_NOT_FOUND', statusCode: 404 });
+    }
+    if (existing.status !== 'archived') {
+      throw new AppError('请先归档该员工后再执行删除操作', {
+        code: 'AGENT_MUST_BE_ARCHIVED_BEFORE_DELETE',
+        statusCode: 400,
+      });
+    }
+
+    const deleted = agentsRepository.deleteAgent(safeId, existing.nodeId);
+    if (!deleted) {
+      throw new AppError(`Agent "${agentId}" not found`, { code: 'AGENT_NOT_FOUND', statusCode: 404 });
+    }
+    broadcast({ type: 'agents_updated', agentId: safeId });
+    broadcast({ type: 'tasks_updated' });
+    return { ok: true, agentId: safeId };
   };
 
   const resolveAgentWorkspaceDir = (agentId: string): { agent: WorkbenchAgentDbRecord; workspaceDir: string } => {
@@ -1513,12 +1746,15 @@ export function createAgentsService(options: AgentsServiceOptions) {
   return {
     agentsRoot,
     repository: agentsRepository,
+    ensureLocalCoordinatorAgent,
     backfillLegacySessions,
     listAgents,
     readAgent,
     getAgent,
     createAgent,
     updateAgent,
+    deleteAgent,
+    resetAgentSession,
     evolveAgent,
     listAgentFiles,
     readAgentFile,

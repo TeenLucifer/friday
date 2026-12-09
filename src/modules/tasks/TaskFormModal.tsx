@@ -17,7 +17,7 @@ import {
   type BoardTaskStatus,
   type TaskAgentRecord,
 } from '@/modules/tasks/utils/taskBoardApi';
-import { COORDINATOR_TASK_ID, normalizeNodeId } from '@/shared/nodeRouting';
+import { COORDINATOR_TASK_ID, LOCAL_NODE_ID, normalizeNodeId } from '@/shared/nodeRouting';
 import { FridaySelect, PixelCloseIcon, type FridaySelectOption } from '@/shared/ui';
 import type {
   WorkbenchRepoInfo,
@@ -84,7 +84,8 @@ export default function TaskFormModal({
   const [reposManuallyEdited, setReposManuallyEdited] = useState(false);
   const [goal, setGoal] = useState('');
 
-  const { nodes } = useNodes();
+  const { nodes, activeNodeId } = useNodes();
+  const targetProjectNodeId = normalizeNodeId(nodeId ?? activeNodeId);
   const platformByNodeId = useMemo(() => {
     const map = new Map<string, string | undefined>();
     for (const node of nodes) {
@@ -134,9 +135,16 @@ export default function TaskFormModal({
   }, [activeAgents]);
 
   const defaultFridayPmKey = useMemo(() => {
-    const found = activeAgents.find((agent) => isFridayAgent(agent));
+    const found =
+      activeAgents.find(
+        (agent) => isFridayAgent(agent) && normalizeNodeId(agent.nodeId) === targetProjectNodeId,
+      )
+      ?? activeAgents.find(
+        (agent) => isFridayAgent(agent) && normalizeNodeId(agent.nodeId) === LOCAL_NODE_ID,
+      )
+      ?? activeAgents.find((agent) => isFridayAgent(agent));
     return found ? makeMemberCompositeKey(found.nodeId, found.id) : '';
-  }, [activeAgents]);
+  }, [activeAgents, targetProjectNodeId]);
   const pmAgentKey = pmOverride ?? defaultFridayPmKey;
 
   const memberCandidates = useMemo(

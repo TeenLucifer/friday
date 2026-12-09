@@ -197,10 +197,11 @@ afterEach(() => {
 
 test('Quota formatting helpers handle thresholds, reset countdown/clock, deduplication, endpoint host, and sorting', () => {
   assert.equal(getQuotaBarTone(80), 'healthy');
-  assert.equal(getQuotaBarTone(51), 'healthy');
-  assert.equal(getQuotaBarTone(50), 'warning');
-  assert.equal(getQuotaBarTone(20), 'warning');
-  assert.equal(getQuotaBarTone(19.9), 'critical');
+  assert.equal(getQuotaBarTone(50), 'healthy');
+  assert.equal(getQuotaBarTone(20), 'healthy');
+  assert.equal(getQuotaBarTone(19.9), 'warning');
+  assert.equal(getQuotaBarTone(10), 'warning');
+  assert.equal(getQuotaBarTone(9.9), 'critical');
   assert.equal(getQuotaBarTone(0), 'critical');
 
   const now = new Date(2026, 11, 7, 12, 0, 0).getTime();
@@ -360,7 +361,7 @@ test('QuotaBoardPanel renders wide-screen responsive grid, full AGY group info, 
   assert.ok(within(agySection).getByText('Claude and GPT models'));
   assert.ok(within(agySection).getByText('Models within this group: Claude Opus, GPT-5'));
   assert.equal(screen.getByTestId('quota-window-bar-agy-gemini-5h').getAttribute('data-tone'), 'healthy');
-  assert.equal(screen.getByTestId('quota-window-bar-agy-claude-5h').getAttribute('data-tone'), 'critical');
+  assert.equal(screen.getByTestId('quota-window-bar-agy-claude-5h').getAttribute('data-tone'), 'warning');
   assert.ok(within(agySection).getByText('剩 15%'));
   assert.ok((screen.getByTestId('quota-window-reset-agy-claude-5h').textContent ?? '').includes('即将重置'));
 
@@ -368,7 +369,7 @@ test('QuotaBoardPanel renders wide-screen responsive grid, full AGY group info, 
   const codexSection = screen.getByTestId('quota-provider-section-codex-local');
   assert.equal(within(codexSection).queryByText('Codex Pro'), null);
   assert.equal(within(codexSection).getAllByText('Credits').length, 1);
-  assert.equal(screen.getByTestId('quota-window-bar-codex-5h').getAttribute('data-tone'), 'warning');
+  assert.equal(screen.getByTestId('quota-window-bar-codex-5h').getAttribute('data-tone'), 'healthy');
   assert.equal(screen.getByTestId('quota-window-bar-codex-week').getAttribute('data-tone'), 'healthy');
   assert.ok(screen.getByTestId('quota-stale-badge-codex-local'));
   assert.ok(within(codexSection).getByText('37,186.56'));
@@ -511,7 +512,7 @@ test('QuotaBoardPanel renders unconfigured, auth_expired, error states and suppo
   assert.deepEqual(mockQuotaGet.mock.calls[1]?.[0], { scope: 'all', refresh: true });
 });
 
-test('SidebarActivityRail opens QuotaBoard via onOpenQuotaBoard, highlights when activeDockPanel=quota-board, and shows low-quota dot only when <= 20', () => {
+test('SidebarActivityRail opens QuotaBoard via onOpenQuotaBoard, highlights when activeDockPanel=quota-board, and shows low-quota dot only when < 20', () => {
   const onSelectMode = vi.fn();
   const onOpenQuotaBoard = vi.fn();
   const onOpenPokedexBoard = vi.fn();
@@ -543,7 +544,7 @@ test('SidebarActivityRail opens QuotaBoard via onOpenQuotaBoard, highlights when
       activeMode="tasks"
       sidebarVisible={false}
       activeDockPanel="groupChat"
-      lowestQuotaPercent={21}
+      lowestQuotaPercent={20}
       onSelectMode={onSelectMode}
       onOpenQuotaBoard={onOpenQuotaBoard}
       onOpenPokedexBoard={onOpenPokedexBoard}
@@ -559,7 +560,7 @@ test('SidebarActivityRail opens QuotaBoard via onOpenQuotaBoard, highlights when
       activeMode="tasks"
       sidebarVisible={false}
       activeDockPanel="quota-board"
-      lowestQuotaPercent={20}
+      lowestQuotaPercent={19}
       onSelectMode={onSelectMode}
       onOpenQuotaBoard={onOpenQuotaBoard}
       onOpenPokedexBoard={onOpenPokedexBoard}
@@ -569,7 +570,7 @@ test('SidebarActivityRail opens QuotaBoard via onOpenQuotaBoard, highlights when
   );
   const warnDot = screen.getByTestId('rail-quota-alert-dot');
   assert.equal(warnDot.getAttribute('data-severity'), 'warning');
-  assert.equal(screen.getByTestId('rail-mode-quota').getAttribute('title'), '额度（最低剩余 20%）');
+  assert.equal(screen.getByTestId('rail-mode-quota').getAttribute('title'), '额度（最低剩余 19%）');
   assert.ok(screen.getByTestId('rail-active-bar-quota'));
 
   rerender(

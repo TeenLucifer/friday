@@ -97,8 +97,6 @@ export function aggregateTaskRoster(
     const taskId = member.taskId?.trim();
     if (!taskId) continue;
     const nodeId = normalizeNodeId(member.nodeId);
-    // Global single coordinator rule: ignore remote `_friday` ghosts so only local Friday appears.
-    if (taskId === COORDINATOR_TASK_ID && nodeId !== LOCAL_NODE_ID) continue;
     const key = `${nodeId}:${taskId}`;
     const isAlive = Boolean(member.alive);
     const isBusy = isAlive && Boolean(member.busy);
@@ -142,7 +140,6 @@ export function aggregateTaskRoster(
     const taskId = task.taskId?.trim();
     if (!taskId) continue;
     const nodeId = normalizeNodeId(task.nodeId);
-    if (taskId === COORDINATOR_TASK_ID && nodeId !== LOCAL_NODE_ID) continue;
     const key = `${nodeId}:${taskId}`;
     if (byTask.has(key)) continue;
 
@@ -216,8 +213,6 @@ export function groupSessionMembersByTask(
     const taskId = member.taskId?.trim();
     if (!taskId) continue;
     const nodeId = normalizeNodeId(member.nodeId);
-    // Global single coordinator rule: filter out remote node `_friday` ghosts.
-    if (taskId === COORDINATOR_TASK_ID && nodeId !== LOCAL_NODE_ID) continue;
     const groupKey = `${nodeId}:${taskId}`;
     const isOwner = member.role === 'owner' || taskId === COORDINATOR_TASK_ID;
     const taskTitle = isOwner ? '星期五' : (member.taskTitle?.trim() || taskId);
@@ -296,7 +291,6 @@ export function groupSessionMembersByTask(
     const taskId = task.taskId?.trim();
     if (!taskId) continue;
     const nodeId = normalizeNodeId(task.nodeId);
-    if (taskId === COORDINATOR_TASK_ID && nodeId !== LOCAL_NODE_ID) continue;
     const groupKey = `${nodeId}:${taskId}`;
     if (groupMap.has(groupKey)) continue;
     const isOwner = task.role === 'owner' || taskId === COORDINATOR_TASK_ID;
@@ -382,7 +376,7 @@ export function groupSessionMembersByTask(
   const seenCandidateAgentKeys = new Set<string>();
   const seenCandidateSessionKeys = new Set<string>();
   const realAgentCoveredTaskKeys = new Set<string>();
-  let hasLocalOwnerCandidate = false;
+  const ownerNodesWithCandidate = new Set<string>();
 
   const pushCandidate = (item: SessionMemberItem) => {
     const normNode = normalizeAvatarNodeId(item.nodeId);
@@ -394,8 +388,8 @@ export function groupSessionMembersByTask(
     seenCandidateKeys.add(item.key);
     if (agentKey) seenCandidateAgentKeys.add(agentKey);
     if (sessionKey) seenCandidateSessionKeys.add(sessionKey);
-    if (item.isOwner && normNode === LOCAL_NODE_ID) {
-      hasLocalOwnerCandidate = true;
+    if (item.isOwner) {
+      ownerNodesWithCandidate.add(normNode);
     }
     rawDmCandidates.push(item);
   };
@@ -421,8 +415,6 @@ export function groupSessionMembersByTask(
       const isOwner = cleanRole
         ? cleanRole === '总控'
         : (cleanId === COORDINATOR_TASK_ID || meta.primaryProjectId === COORDINATOR_TASK_ID);
-      // Global single coordinator rule: filter out remote `_friday` ghosts.
-      if (isOwner && normNode !== LOCAL_NODE_ID) continue;
 
       const cleanSessionId = meta.sessionId?.trim() || null;
       const agentKey = `${normNode}:${cleanId}`;
@@ -436,7 +428,7 @@ export function groupSessionMembersByTask(
 
       if (seenCandidateAgentKeys.has(agentKey)) continue;
       if (sessionKey && seenCandidateSessionKeys.has(sessionKey)) continue;
-      if (isOwner && !cleanSessionId && hasLocalOwnerCandidate) continue;
+      if (isOwner && !cleanSessionId && ownerNodesWithCandidate.has(normNode)) continue;
 
       const displayName = meta.name?.trim() || cleanId;
       const taskTitle = isOwner ? '星期五' : (meta.primaryProjectTitle?.trim() || displayName);

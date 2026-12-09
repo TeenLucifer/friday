@@ -9,7 +9,6 @@ import { GroupChatToggleButton } from '@/modules/group-chat';
 import { useDockviewPanelManager } from '@/modules/project-workspace/hooks/useDockviewPanelManager';
 import { useWorkspaceTerminalLaunch } from '@/modules/project-workspace/hooks/useWorkspaceTerminalLaunch';
 import MobileMenuButton from '@/modules/project-workspace/MobileMenuButton';
-import WorkspaceStateView from '@/modules/project-workspace/WorkspaceStateView';
 import {
   DockActionsProvider,
   DockHeaderActions,
@@ -74,7 +73,6 @@ function WorkspaceMain({
   selectedSession,
   isMobile,
   onMenuClick,
-  isLoading,
   onShowSettings,
   newSessionTrigger,
   sessionSelectTrigger = 0,
@@ -101,7 +99,6 @@ function WorkspaceMain({
   });
 
   const {
-    workbenchProjectId,
     openKanban,
     openTeamBoard,
     openQuotaBoard,
@@ -113,14 +110,6 @@ function WorkspaceMain({
     () => ({ isMobile, openKanban, openTeamBoard, openQuotaBoard, openPokedexBoard, openGroupChat, openNewTerminal }),
     [isMobile, openGroupChat, openKanban, openNewTerminal, openPokedexBoard, openQuotaBoard, openTeamBoard],
   );
-
-  if (isLoading) {
-    return <WorkspaceStateView mode="loading" isMobile={isMobile} onMenuClick={onMenuClick} />;
-  }
-
-  if (!selectedProject && !workbenchProjectId) {
-    return <WorkspaceStateView mode="empty" isMobile={isMobile} onMenuClick={onMenuClick} />;
-  }
 
   return (
     <div className="relative flex h-full w-full flex-col overflow-hidden bg-background">

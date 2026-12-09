@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -89,6 +90,64 @@ export function resolveAgyDataDir(options: ResolveCliPathOptions = {}): string {
 /** Returns the active PATH environment variable key (preserving Windows `Path` casing when present). */
 export function getPathEnvKey(env: NodeJS.ProcessEnv): string {
   return Object.keys(env).find((key) => key.toLowerCase() === 'path') || 'PATH';
+}
+
+function isExecutableFile(filePath: string, platform: NodeJS.Platform): boolean {
+  try {
+    const stat = fs.statSync(filePath);
+    if (!stat.isFile()) return false;
+    if (platform === 'win32') return true;
+    fs.accessSync(filePath, fs.constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Returns true when any command in `commands` resolves to an executable file
+ * in `env.PATH` (or `env.Path` + `PATHEXT` on Windows).
+ */
+export function isCommandInPath(
+  commands: readonly string[],
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  const rawPath = platform === 'win32'
+    ? (env.Path ?? env.PATH ?? '')
+    : (env.PATH ?? '');
+  if (!rawPath) return false;
+
+  const delimiter = platform === 'win32' ? ';' : ':';
+  const pathDirs = rawPath
+    .split(delimiter)
+    .map((dir) => dir.trim().replace(/^"(.*)"$/, '$1'))
+    .filter(Boolean);
+  if (pathDirs.length === 0) return false;
+
+  const winExts = platform === 'win32'
+    ? (env.PATHEXT || '.COM;.EXE;.BAT;.CMD')
+        .split(';')
+        .map((ext) => ext.trim())
+        .filter(Boolean)
+    : [''];
+
+  for (const dir of pathDirs) {
+    for (const command of commands) {
+      if (platform === 'win32') {
+        const hasExt = path.extname(command).length > 0;
+        const candidates = hasExt ? [command] : [command, ...winExts.map((ext) => `${command}${ext}`)];
+        for (const candidate of candidates) {
+          if (isExecutableFile(path.join(dir, candidate), platform)) {
+            return true;
+          }
+        }
+      } else if (isExecutableFile(path.join(dir, command), platform)) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 /**

@@ -1,228 +1,34 @@
 import {
+  buildAgentParticipantKey,
+  buildSessionParticipantKey,
+  buildTaskParticipantKey,
   isProjectGroupChannelId,
   MAIN_GROUP_CHANNEL_ID,
   OWNER_DISPLAY_NAME,
   OWNER_TASK_ID,
-  parseGroupMemberIdTarget,
-  parseParticipantKey,
+  USER_PARTICIPANT_KEY,
 } from '@/modules/group-chat/channel-addressing.js';
 import { LOCAL_NODE_ID } from '@/modules/nodes/index.js';
 import type { GroupMessageRecord, GroupNotificationEvent } from '@/shared/types.js';
 
-const USER_MENTION_TOKENS = new Set(['user', '用户', '老板', 'boss', 'owner-user', 'human']);
-const OWNER_MENTION_TOKENS = new Set(['星期五', '_friday', 'friday', 'all', '全体', '所有人']);
-const OWNER_SESSION_TIER_SUFFIXES = new Set(['high', 'medium', 'fast']);
-const INLINE_MENTION_REGEX = /(?:^|[\s(（[【,，。:：;；])@([A-Za-z0-9_\-\u4e00-\u9fa5]+(?::[A-Za-z0-9_\-.]+)*)/g;
-const MENTION_WORD_BOUNDARY_AFTER = /[A-Za-z0-9_\-\u4e00-\u9fff]/;
-const MENTION_PRECEDING_WORD_CHAR = /[A-Za-z0-9._-]/;
+const VALID_STRUCTURED_NODE_ID_REGEX = /^(?:local|hub|node-[A-Za-z0-9._-]+)$/i;
 
-/**
- * Strips Markdown fenced code blocks (``` / ~~~) and inline code spans (`...`, ``...``)
- * so example `@name` text inside code formatting never triggers real mention extraction or wakeups.
- */
-export function stripMarkdownCodeForMentions(text: string | null | undefined): string {
-  if (!text) return '';
-  if (!text.includes('`') && !text.includes('~')) return text;
+export type ParsedStructuredMention =
+  | { kind: 'all'; canonical: 'all' }
+  | { kind: 'user'; nodeId: 'local'; canonical: 'user:local' }
+  | { kind: 'agent'; nodeId: string; agentId: string; canonical: string }
+  | { kind: 'session'; nodeId: string; taskId: string; sessionId: string; canonical: string }
+  | { kind: 'task'; nodeId: string; taskId: string; canonical: string };
 
-  const out: string[] = [];
-  const len = text.length;
-  let i = 0;
-
-  while (i < len) {
-    // 1. Fenced code block starting on a line (` ``` ` or `~~~`, >= 3 repeated fence chars).
-    const atLineStart = i === 0 || text[i - 1] === '\n';
-    if (atLineStart) {
-      let linePrefixEnd = i;
-      while (
-        linePrefixEnd < len
-        && (text[linePrefixEnd] === ' ' || text[linePrefixEnd] === '\t' || text[linePrefixEnd] === '>')
-      ) {
-        linePrefixEnd += 1;
-      }
-      const ch = text[linePrefixEnd];
-      if (ch === '`' || ch === '~') {
-        let fenceEnd = linePrefixEnd;
-        while (fenceEnd < len && text[fenceEnd] === ch) {
-          fenceEnd += 1;
-        }
-        const fenceLen = fenceEnd - linePrefixEnd;
-        let lineEnd = text.indexOf('\n', fenceEnd);
-        if (lineEnd === -1) lineEnd = len;
-        const infoString = text.slice(fenceEnd, lineEnd);
-        const isFencedBlock = fenceLen >= 3 && (ch === '~' || !infoString.includes('`'));
-        if (isFencedBlock) {
-          let cursor = lineEnd < len ? lineEnd + 1 : len;
-          while (cursor < len) {
-            let nextLineEnd = text.indexOf('\n', cursor);
-            if (nextLineEnd === -1) nextLineEnd = len;
-            let p = cursor;
-            while (p < nextLineEnd && (text[p] === ' ' || text[p] === '\t' || text[p] === '>')) {
-              p += 1;
-            }
-            let closeEnd = p;
-            while (closeEnd < nextLineEnd && text[closeEnd] === ch) {
-              closeEnd += 1;
-            }
-            const trailing = text.slice(closeEnd, nextLineEnd).trim();
-            cursor = nextLineEnd < len ? nextLineEnd + 1 : len;
-            if (closeEnd - p >= fenceLen && trailing === '') {
-              break;
-            }
-          }
-          out.push('\n');
-          i = cursor;
-          continue;
-        }
-      }
-    }
-
-    // 2. Inline code span (`...`, ``...``, ```...```, etc.) matching exact closing backtick run length.
-    if (text[i] === '`') {
-      let tickEnd = i;
-      while (tickEnd < len && text[tickEnd] === '`') {
-        tickEnd += 1;
-      }
-      const tickCount = tickEnd - i;
-      let search = tickEnd;
-      let closedAt = -1;
-      while (search < len) {
-        const nextTick = text.indexOf('`', search);
-        if (nextTick === -1) break;
-        let runEnd = nextTick;
-        while (runEnd < len && text[runEnd] === '`') {
-          runEnd += 1;
-        }
-        if (runEnd - nextTick === tickCount) {
-          closedAt = runEnd;
-          break;
-        }
-        search = runEnd;
-      }
-      if (closedAt !== -1) {
-        out.push(' ');
-        i = closedAt;
-        continue;
-      }
-      out.push(text.slice(i, tickEnd));
-      i = tickEnd;
-      continue;
-    }
-
-    out.push(text[i]);
-    i += 1;
+function normalizeStructuredNodeId(rawNodeId: string): string | null {
+  const trimmed = rawNodeId.trim();
+  if (!trimmed || !VALID_STRUCTURED_NODE_ID_REGEX.test(trimmed)) {
+    return null;
   }
-
-  return out.join('');
-}
-
-/** Extracts normalized `@target` mention tokens from freeform text, ignoring Markdown code blocks and inline code. */
-export function extractInlineMentions(text: string | null | undefined): string[] {
-  const sanitized = stripMarkdownCodeForMentions(text);
-  if (!sanitized) return [];
-  const results: string[] = [];
-  const seen = new Set<string>();
-  INLINE_MENTION_REGEX.lastIndex = 0;
-  let match: RegExpExecArray | null = INLINE_MENTION_REGEX.exec(sanitized);
-  while (match) {
-    const token = match[1]?.trim();
-    if (token) {
-      const key = token.toLowerCase();
-      if (!seen.has(key)) {
-        seen.add(key);
-        results.push(token);
-      }
-    }
-    match = INLINE_MENTION_REGEX.exec(sanitized);
-  }
-  return results;
-}
-
-function escapeRegExp(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-}
-
-/**
- * Matches `@<member name>` occurrences outside Markdown code blocks using longest-member-name-first
- * precedence so multi-word or numbered member names (e.g. `@工程 1 号`, `@Alice Smith`, `@星期五 · high`)
- * always win over shorter prefixes (`@工程`, `@Alice`, `@星期五`) without locale-specific regex hacks.
- *
- * Returns the lowercase set of matched candidate names.
- */
-export function matchLongestFullNameMentions(
-  rawContent: string | null | undefined,
-  candidateNames: ReadonlyArray<string | null | undefined>,
-): Set<string> {
-  const matched = new Set<string>();
-  if (!rawContent) return matched;
-  const sanitized = stripMarkdownCodeForMentions(rawContent);
-  if (!sanitized || !sanitized.includes('@')) return matched;
-
-  const normalizedCandidates: Array<{ lower: string; length: number }> = [];
-  const seen = new Set<string>();
-  for (const rawName of candidateNames) {
-    const clean = rawName?.trim();
-    if (!clean) continue;
-    const lower = clean.toLowerCase();
-    if (seen.has(lower)) continue;
-    seen.add(lower);
-    normalizedCandidates.push({ lower, length: lower.length });
-  }
-  if (normalizedCandidates.length === 0) return matched;
-  normalizedCandidates.sort((a, b) => b.length - a.length);
-
-  const sanitizedLower = sanitized.toLowerCase();
-  let cursor = 0;
-  while (cursor < sanitizedLower.length) {
-    const atIndex = sanitizedLower.indexOf('@', cursor);
-    if (atIndex === -1) break;
-    if (atIndex > 0 && MENTION_PRECEDING_WORD_CHAR.test(sanitizedLower[atIndex - 1])) {
-      cursor = atIndex + 1;
-      continue;
-    }
-
-    const start = atIndex + 1;
-    let matchedLen = 0;
-    for (const candidate of normalizedCandidates) {
-      if (!sanitizedLower.startsWith(candidate.lower, start)) continue;
-      const end = start + candidate.length;
-      if (end < sanitizedLower.length && MENTION_WORD_BOUNDARY_AFTER.test(sanitizedLower[end])) {
-        continue;
-      }
-      matched.add(candidate.lower);
-      matchedLen = candidate.length;
-      break;
-    }
-    cursor = start + (matchedLen > 0 ? matchedLen : 0);
-  }
-
-  return matched;
-}
-
-/**
- * Checks whether `rawContent` explicitly `@mentions` `candidateName` outside Markdown code blocks
- * and inline backticks, with both ASCII & CJK word-boundary guards.
- *
- * When `knownMemberNames` is supplied, resolves overlapping names via longest-member-name-first
- * matching (preferred). When omitted (single-name check without a roster), guards against
- * trailing numbered-member suffixes so `@工程` does not falsely match `@工程 1 号`.
- */
-export function contentMentionsFullName(
-  rawContent: string | null | undefined,
-  candidateName?: string | null,
-  knownMemberNames?: ReadonlyArray<string | null | undefined>,
-): boolean {
-  const cleanName = candidateName?.trim();
-  if (!cleanName || !rawContent) return false;
-  if (knownMemberNames && knownMemberNames.length > 0) {
-    const matched = matchLongestFullNameMentions(rawContent, [cleanName, ...knownMemberNames]);
-    return matched.has(cleanName.toLowerCase());
-  }
-  const sanitized = stripMarkdownCodeForMentions(rawContent);
-  if (!sanitized || !sanitized.includes('@')) return false;
-  const escaped = escapeRegExp(cleanName);
-  const trailingGuard = '(?![A-Za-z0-9_\\-\\u4e00-\\u9fff])(?!\\s+\\d+\\s*号)';
-  const pattern = new RegExp(`(?:^|(?<![A-Za-z0-9._-]))@${escaped}${trailingGuard}`, 'i');
-  return pattern.test(sanitized);
+  const lower = trimmed.toLowerCase();
+  if (lower === LOCAL_NODE_ID) return LOCAL_NODE_ID;
+  if (lower === 'hub') return 'hub';
+  return trimmed;
 }
 
 /** Strips leading `@` symbols and normalizes a mention token to lowercase. */
@@ -230,116 +36,235 @@ export function normalizeMentionToken(raw: string): string {
   return raw.trim().replace(/^@+/, '').toLowerCase();
 }
 
-/** Merges explicit `mentions` with inline `@target` tokens extracted from one or more message texts. */
-export function mergeMentions(explicit: string[] | undefined, ...texts: Array<string | null | undefined>): string[] {
-  const merged: string[] = [];
+/**
+ * Strictly parses a single structured mention token.
+ * Accepted canonical formats ONLY:
+ * - `all` (project-group broadcast)
+ * - `user:local` (human operator)
+ * - `agent:<nodeId>:<agentId>`
+ * - `session:<nodeId>:<taskId>:<sessionId>`
+ * - `<nodeId>:<taskId>:<sessionId>` (`memberId` from `list_group_members`, plus `:unassigned` / `:pty:...` -> task)
+ * - `task:<nodeId>:<taskId>` or `<nodeId>:<taskId>`
+ *
+ * Bare display names (e.g. `"星期五"`, `"工程 1 号"`, `"用户"`, `"user"`, `"friday-high"`) are strictly rejected (`null`).
+ */
+export function parseStructuredMention(raw: string): ParsedStructuredMention | null {
+  if (typeof raw !== 'string') return null;
+  const cleaned = raw.trim().replace(/^@+/, '').trim();
+  if (!cleaned || /\s/.test(cleaned)) return null;
+
+  const lower = cleaned.toLowerCase();
+  if (lower === 'all') {
+    return { kind: 'all', canonical: 'all' };
+  }
+  if (lower === USER_PARTICIPANT_KEY) {
+    return { kind: 'user', nodeId: LOCAL_NODE_ID, canonical: USER_PARTICIPANT_KEY };
+  }
+
+  if (lower.startsWith('agent:')) {
+    const rest = cleaned.slice('agent:'.length);
+    const splitIdx = rest.indexOf(':');
+    if (splitIdx <= 0 || splitIdx === rest.length - 1) return null;
+    const nodeId = normalizeStructuredNodeId(rest.slice(0, splitIdx));
+    const agentId = rest.slice(splitIdx + 1).trim();
+    if (!nodeId || !agentId || agentId.includes(':')) return null;
+    return {
+      kind: 'agent',
+      nodeId,
+      agentId,
+      canonical: buildAgentParticipantKey(nodeId, agentId),
+    };
+  }
+
+  if (lower.startsWith('session:')) {
+    const rest = cleaned.slice('session:'.length);
+    const firstColon = rest.indexOf(':');
+    if (firstColon <= 0) return null;
+    const secondColon = rest.indexOf(':', firstColon + 1);
+    if (secondColon <= firstColon + 1 || secondColon === rest.length - 1) return null;
+    const nodeId = normalizeStructuredNodeId(rest.slice(0, firstColon));
+    const taskId = rest.slice(firstColon + 1, secondColon).trim();
+    const sessionId = rest.slice(secondColon + 1).trim();
+    if (!nodeId || !taskId || !sessionId) return null;
+    return {
+      kind: 'session',
+      nodeId,
+      taskId,
+      sessionId,
+      canonical: buildSessionParticipantKey(nodeId, taskId, sessionId),
+    };
+  }
+
+  if (lower.startsWith('task:')) {
+    const rest = cleaned.slice('task:'.length);
+    const splitIdx = rest.indexOf(':');
+    if (splitIdx <= 0 || splitIdx === rest.length - 1) return null;
+    const nodeId = normalizeStructuredNodeId(rest.slice(0, splitIdx));
+    const taskId = rest.slice(splitIdx + 1).trim();
+    if (!nodeId || !taskId || taskId.includes(':')) return null;
+    return {
+      kind: 'task',
+      nodeId,
+      taskId,
+      canonical: buildTaskParticipantKey(nodeId, taskId),
+    };
+  }
+
+  const firstColon = cleaned.indexOf(':');
+  if (firstColon <= 0 || firstColon === cleaned.length - 1) return null;
+  const nodeId = normalizeStructuredNodeId(cleaned.slice(0, firstColon));
+  if (!nodeId) return null;
+
+  const rest = cleaned.slice(firstColon + 1);
+  const secondColon = rest.indexOf(':');
+  if (secondColon === -1) {
+    const taskId = rest.trim();
+    if (!taskId) return null;
+    return {
+      kind: 'task',
+      nodeId,
+      taskId,
+      canonical: buildTaskParticipantKey(nodeId, taskId),
+    };
+  }
+
+  const taskId = rest.slice(0, secondColon).trim();
+  const tail = rest.slice(secondColon + 1).trim();
+  if (!taskId || !tail) return null;
+  if (tail === 'unassigned' || tail.startsWith('pty:')) {
+    return {
+      kind: 'task',
+      nodeId,
+      taskId,
+      canonical: buildTaskParticipantKey(nodeId, taskId),
+    };
+  }
+  return {
+    kind: 'session',
+    nodeId,
+    taskId,
+    sessionId: tail,
+    canonical: buildSessionParticipantKey(nodeId, taskId, tail),
+  };
+}
+
+/** Returns true iff `raw` is a valid structured mention ID (`agent:...`, `session:...`, `task:...`, `<nodeId>:<taskId>:<sessionId>`, `user:local`, or `all`). */
+export function isValidStructuredMention(raw: string): boolean {
+  return parseStructuredMention(raw) !== null;
+}
+
+/**
+ * Validates and deduplicates an explicit `mentions` array into canonical structured IDs,
+ * returning any non-empty invalid entries separately so `sendMessage` can reject bare names with `400 INVALID_MENTION_TARGET`.
+ */
+export function validateAndNormalizeMentions(
+  rawMentions?: ReadonlyArray<string> | null,
+): { valid: string[]; invalid: string[] } {
+  const valid: string[] = [];
+  const invalid: string[] = [];
+  if (!Array.isArray(rawMentions)) {
+    return { valid, invalid };
+  }
   const seen = new Set<string>();
-  const append = (value: string) => {
-    const cleaned = value.trim().replace(/^@+/, '');
-    if (!cleaned) return;
-    const key = cleaned.toLowerCase();
-    if (seen.has(key)) return;
-    seen.add(key);
-    merged.push(cleaned);
-  };
-
-  if (Array.isArray(explicit)) {
-    for (const item of explicit) {
-      if (typeof item === 'string') append(item);
+  for (const item of rawMentions) {
+    if (typeof item !== 'string') continue;
+    const trimmed = item.trim();
+    if (!trimmed) continue;
+    const parsed = parseStructuredMention(trimmed);
+    if (!parsed) {
+      invalid.push(trimmed);
+      continue;
+    }
+    const dedupeKey = parsed.canonical.toLowerCase();
+    if (!seen.has(dedupeKey)) {
+      seen.add(dedupeKey);
+      valid.push(parsed.canonical);
     }
   }
-  for (const text of texts) {
-    for (const found of extractInlineMentions(text)) {
-      append(found);
-    }
-  }
-  return merged;
+  return { valid, invalid };
 }
 
-/** Returns true when a message explicitly mentions the human operator (`@user`, `@用户`, or custom display name). */
-export function messageMentionsUser(
-  message: Pick<GroupMessageRecord, 'mentions' | 'content' | 'conclusion'>,
-  extraUserAliases?: ReadonlyArray<string | null | undefined>,
+/** Returns true when a structured mention token is the project-group broadcast token (`all`). */
+export function isAllMentionToken(raw: string): boolean {
+  return parseStructuredMention(raw)?.kind === 'all';
+}
+
+/**
+ * Evaluates strict Main Group node-ownership for a structured mention's `nodeId`, preventing
+ * cross-node `'local'` namespace collisions when messages replicate upstream/downstream:
+ * - `downstream` (Hub -> Node): ONLY `assignedNodeIdOnHub` belongs to this Node (Hub's `'local'` / `'hub'` NEVER wake this Node).
+ * - `upstream` (Node -> Hub): ONLY `'hub'` belongs to Hub (Node's `'local'` NEVER wakes Hub).
+ * - `local`: on a paired Node (`assignedNodeIdOnHub` set), owns `'local'` or `assignedNodeIdOnHub` (NOT `'hub'`);
+ *   on Hub/standalone (`assignedNodeIdOnHub` unset), owns `'local'` or `'hub'`.
+ */
+export function isMainGroupNodeOwnedLocally(
+  mentionNodeId: string,
+  origin: 'local' | 'upstream' | 'downstream',
+  assignedNodeIdOnHub?: string | null,
 ): boolean {
-  const extraTokens = new Set<string>();
-  if (extraUserAliases) {
-    for (const alias of extraUserAliases) {
-      const normalized = normalizeMentionToken(alias ?? '');
-      if (normalized) extraTokens.add(normalized);
-    }
+  const target = mentionNodeId.trim().toLowerCase();
+  if (!target) return false;
+  const assigned = assignedNodeIdOnHub?.trim().toLowerCase() || '';
+  if (origin === 'downstream') {
+    return Boolean(assigned && target === assigned);
   }
-  const matchesUserToken = (raw: string): boolean => {
-    const normalized = normalizeMentionToken(raw);
-    if (!normalized) return false;
-    return USER_MENTION_TOKENS.has(normalized) || extraTokens.has(normalized);
-  };
+  if (origin === 'upstream') {
+    return target === 'hub';
+  }
+  if (assigned) {
+    return target === LOCAL_NODE_ID || target === assigned;
+  }
+  return target === LOCAL_NODE_ID || target === 'hub';
+}
+
+/** Returns true ONLY when `message.mentions` contains the structured human-operator token (`user:local`). */
+export function messageMentionsUser(
+  message: Pick<GroupMessageRecord, 'mentions'>,
+): boolean {
+  if (!Array.isArray(message.mentions)) return false;
   for (const mention of message.mentions) {
-    if (matchesUserToken(mention)) {
-      return true;
-    }
-  }
-  for (const inline of [
-    ...extractInlineMentions(message.content),
-    ...extractInlineMentions(message.conclusion),
-  ]) {
-    if (matchesUserToken(inline)) {
+    if (parseStructuredMention(mention)?.kind === 'user') {
       return true;
     }
   }
   return false;
 }
 
-/** Returns true when a mention token targets the global coordinator (`_friday` / `星期五`). */
-export function isOwnerMentionToken(raw: string): boolean {
-  const normalized = normalizeMentionToken(raw);
-  if (!normalized) return false;
-  if (OWNER_MENTION_TOKENS.has(normalized)) return true;
-  if (normalized.startsWith('星期五-') || normalized.startsWith('星期五·') || normalized.startsWith('星期五 · ')) {
-    const suffix = normalized.replace(/^星期五\s*[·-]\s*/, '').trim();
-    return suffix.length > 0;
-  }
-  if (normalized.startsWith('friday-') || normalized.startsWith('_friday-')) {
-    const suffix = normalized.replace(/^_?friday-/, '').trim();
-    return OWNER_SESSION_TIER_SUFFIXES.has(suffix);
-  }
-  if (normalized.startsWith('agent:')) {
-    const parsed = parseParticipantKey(normalized);
-    return Boolean(
-      parsed
-      && parsed.agentId
-      && (parsed.nodeId === LOCAL_NODE_ID || parsed.nodeId === 'hub')
-      && (parsed.agentId === OWNER_TASK_ID || parsed.taskId === OWNER_TASK_ID),
-    );
-  }
-  if (normalized.startsWith('session:') || normalized.startsWith('task:')) {
-    const parsed = parseParticipantKey(normalized);
-    return Boolean(
-      parsed
-      && parsed.taskId === OWNER_TASK_ID
-      && (parsed.nodeId === LOCAL_NODE_ID || parsed.nodeId === 'hub'),
-    );
-  }
-  if (normalized.includes(':')) {
-    const parsed = parseGroupMemberIdTarget(normalized);
-    if (parsed && parsed.taskId === OWNER_TASK_ID && (parsed.nodeId === LOCAL_NODE_ID || parsed.nodeId === 'hub')) {
-      return true;
+/**
+ * Returns true ONLY when `message.mentions` contains a structured mention targeting THIS machine's coordinator
+ * (`agent:<ownedNode>:<coordId>`, `session:<ownedNode>:_friday:<sid>`, or `task:<ownedNode>:_friday`),
+ * strictly honoring Main Group cross-node ownership (`isMainGroupNodeOwnedLocally`).
+ */
+export function messageMentionsLocalOwner(
+  message: Pick<GroupMessageRecord, 'mentions'>,
+  options?: {
+    origin?: 'local' | 'upstream' | 'downstream';
+    assignedNodeIdOnHub?: string | null;
+    localCoordinatorAgentIds?: ReadonlySet<string> | ReadonlyArray<string>;
+  },
+): boolean {
+  if (!Array.isArray(message.mentions) || message.mentions.length === 0) return false;
+  const origin = options?.origin ?? 'local';
+  const assignedNodeIdOnHub = options?.assignedNodeIdOnHub ?? null;
+  const coordIdsLower = new Set<string>([OWNER_TASK_ID]);
+  if (options?.localCoordinatorAgentIds) {
+    for (const id of options.localCoordinatorAgentIds) {
+      const clean = id?.trim().toLowerCase();
+      if (clean) coordIdsLower.add(clean);
     }
   }
-  return false;
-}
 
-/** Returns true when a user message explicitly mentions the group owner (`@星期五`, `@_friday`, `@星期五-high`, or `local:_friday:<sid>`). */
-export function messageMentionsOwner(message: Pick<GroupMessageRecord, 'mentions' | 'content' | 'conclusion'>): boolean {
   for (const mention of message.mentions) {
-    if (isOwnerMentionToken(mention)) {
+    const parsed = parseStructuredMention(mention);
+    if (!parsed || parsed.kind === 'all' || parsed.kind === 'user') continue;
+    if (!isMainGroupNodeOwnedLocally(parsed.nodeId, origin, assignedNodeIdOnHub)) continue;
+    if (parsed.kind === 'task' && parsed.taskId === OWNER_TASK_ID) {
       return true;
     }
-  }
-  for (const inline of [
-    ...extractInlineMentions(message.content),
-    ...extractInlineMentions(message.conclusion),
-  ]) {
-    if (isOwnerMentionToken(inline)) {
+    if (parsed.kind === 'session' && parsed.taskId === OWNER_TASK_ID) {
+      return true;
+    }
+    if (parsed.kind === 'agent' && coordIdsLower.has(parsed.agentId.toLowerCase())) {
       return true;
     }
   }
@@ -351,22 +276,19 @@ export function messageMentionsOwner(message: Pick<GroupMessageRecord, 'mentions
  *
  * Agent-to-agent DMs and ordinary main-group messages stay silent by default.
  * User notifications fire ONLY when:
- * 1. The owner (`_friday`) mentions `@user` / `@用户` or sets `needsUserAttention: true`;
- * 2. A member explicitly sets `needsUserAttention: true` or mentions `@user` / `@用户`; or
+ * 1. The owner (`_friday`) includes `user:local` in `mentions` or sets `needsUserAttention: true`;
+ * 2. A member explicitly sets `needsUserAttention: true` or includes `user:local` in `mentions`; or
  * 3. A system crash fallback flags `needsUserAttention: true`.
  */
 export function evaluateUserNotificationReason(
   message: GroupMessageRecord,
-  options?: { userDisplayName?: string | null },
+  _options?: { userDisplayName?: string | null },
 ): GroupNotificationEvent['reason'] | null {
   if (message.senderType === 'user') {
     return null;
   }
 
-  const mentionsHuman = messageMentionsUser(
-    message,
-    options?.userDisplayName ? [options.userDisplayName] : undefined,
-  );
+  const mentionsHuman = messageMentionsUser(message);
 
   if (message.senderType === 'owner') {
     if (mentionsHuman) return 'owner_mention';

@@ -1,9 +1,12 @@
 import {
+  buildAgentParticipantKey,
   buildGroupMemberId,
   buildGroupMentionHandle,
   OWNER_DISPLAY_NAME,
+  USER_PARTICIPANT_KEY,
 } from '@/modules/group-chat/channel-addressing.js';
-import type { GroupMessageRecord } from '@/shared/types.js';
+import { LOCAL_NODE_ID } from '@/modules/nodes/index.js';
+import type { GroupChannelParticipant, GroupMessageRecord } from '@/shared/types.js';
 
 export const MAX_WAKEUP_MESSAGE_BODY_CHARS = 3_000;
 export const MAX_WAKEUP_BATCH_BODY_CHARS = 8_000;
@@ -181,6 +184,9 @@ const MCP_REPLY_VISIBILITY_NOTICE =
 const USER_MUST_REPLY_NOTICE =
   '用户亲自发来的消息（哪怕只是 `hello` 或简短问候）务必调用 `send_group_message` 简短回复，切勿沉默';
 
+const STRUCTURED_MENTION_POLICY_NOTICE =
+  '唤醒规则：正文手打 `@名字` 仅作展示、不会触发唤醒！如需点名唤醒成员或通知用户，必须在 `send_group_message` 的 `mentions` 参数传入结构化 ID（`agent:<nodeId>:<agentId>` / `session:<nodeId>:<taskId>:<sessionId>` / `user:local`；项目群全员用 `all`），可从 `list_group_members` 的 `mentionId` 获取。';
+
 /** Formats a compact batch wakeup prompt for `_friday` summarizing unread main-group messages. */
 export function buildOwnerWakeupPrompt(
   messages: GroupMessageRecord[],
@@ -188,7 +194,7 @@ export function buildOwnerWakeupPrompt(
 ): string {
   const sessionHint = options?.targetSessionId ? `、sessionId="${options.targetSessionId}"` : '';
   const nowMs = options?.nowMs ?? Date.now();
-  const header = `[总工作群新消息 · 共 ${messages.length} 条] 请审阅以下消息并决定下一步统筹动作（可调用 list_group_members 查看全群在线成员；回复总工作群请调用 send_group_message 且务必带 taskId="_friday"${sessionHint}；如需私下跟进某个任务或具体会话请直接用 send_group_message 指定 toTaskId / toSessionId / toNodeId / toMemberId 发起单聊；仅在需要用户拍板、审批或存在阻塞异常时再 @用户 或设置 needsUserAttention=true；${MCP_REPLY_VISIBILITY_NOTICE}）：`;
+  const header = `[总工作群新消息 · 共 ${messages.length} 条] 请审阅以下消息并决定下一步统筹动作（可调用 list_group_members 查看全群在线成员与 mentionId；回复总工作群请调用 send_group_message 且务必带 taskId="_friday"${sessionHint}；如需私下跟进某个任务或具体会话请直接用 send_group_message 指定 toTaskId / toSessionId / toNodeId / toMemberId 发起单聊；仅在需要用户拍板、审批或存在阻塞异常时再在 mentions 传入 "user:local" 或设置 needsUserAttention=true；${STRUCTURED_MENTION_POLICY_NOTICE}${MCP_REPLY_VISIBILITY_NOTICE}）：`;
   const bodies = formatBatchMessageSummaryBodies(messages);
   const lines = messages.map((msg, idx) => {
     const body = bodies[idx];
@@ -258,6 +264,7 @@ export function buildProjectGroupWakeupPrompt(options: {
   targetSessionId?: string;
   projectDir?: string | null;
   repos?: string[];
+  participants?: ReadonlyArray<GroupChannelParticipant>;
   messages: GroupMessageRecord[];
   /** Unread non-system messages between the member's previous read cursor and the earliest triggering message that were intentionally skipped to avoid context bloat. */
   skippedBackgroundCount?: number;
@@ -272,6 +279,7 @@ export function buildProjectGroupWakeupPrompt(options: {
     targetSessionId,
     projectDir,
     repos,
+    participants,
     messages,
     skippedBackgroundCount = 0,
     hasEarlierHistory = false,
@@ -282,7 +290,7 @@ export function buildProjectGroupWakeupPrompt(options: {
   const replyPolicy = hasUserMessage
     ? USER_MUST_REPLY_NOTICE
     : '如果只是确认收到且无实质补充，无需回复以免造成无效循环对话';
-  const header = `[项目群新消息 · ${channelTitle} (${channelId}) · 共 ${messages.length} 条] 请审阅以下项目群消息并按需处理（如需在项目群回复请调用 friday-group MCP 的 send_group_message，传入 channelId="${channelId}"、taskId="${targetTaskId}"${sessionHint} 和自然聊天 content；${MCP_REPLY_VISIBILITY_NOTICE}${replyPolicy}）：`;
+  const header = `[项目群新消息 · ${channelTitle} (${channelId}) · 共 ${messages.length} 条] 请审阅以下项目群消息并按需处理（如需在项目群回复请调用 friday-group MCP 的 send_group_message，传入 channelId="${channelId}"、taskId="${targetTaskId}"${sessionHint} 和自然聊天 content；${STRUCTURED_MENTION_POLICY_NOTICE}${MCP_REPLY_VISIBILITY_NOTICE}${replyPolicy}）：`;
   const cleanProjectDir = projectDir?.trim() || '';
   const cleanRepos = (repos ?? []).map((item) => item.trim()).filter(Boolean);
   const contextParts = [
@@ -290,6 +298,23 @@ export function buildProjectGroupWakeupPrompt(options: {
     cleanRepos.length > 0 ? `关联仓库：${cleanRepos.map((repo) => `\`${repo}\``).join('、')}` : null,
   ].filter(Boolean);
   const contextLine = contextParts.length > 0 ? `\n${contextParts.join(' · ')}` : '';
+  const memberHintEntries: string[] = [];
+  if (Array.isArray(participants) && participants.length > 0) {
+    for (const participant of participants) {
+      if (participant.kind === 'user') {
+        memberHintEntries.push(`${participant.label || '用户'}=\`${USER_PARTICIPANT_KEY}\``);
+        continue;
+      }
+      const structuredId = participant.agentId?.trim()
+        ? buildAgentParticipantKey(participant.nodeId || LOCAL_NODE_ID, participant.agentId.trim())
+        : participant.key;
+      const displayLabel = participant.label?.trim() || participant.taskId || structuredId;
+      memberHintEntries.push(`${displayLabel}=\`${structuredId}\``);
+    }
+  }
+  const participantsLine = memberHintEntries.length > 0
+    ? `\n本群成员结构化 ID（写入 \`mentions\` 数组才唤醒，全员用 \`all\`）：${memberHintEntries.join('、')}`
+    : '';
   const earliestTriggerId = messages[0]?.id;
   const safeSkipped = Number.isFinite(skippedBackgroundCount) ? Math.max(0, Math.floor(skippedBackgroundCount)) : 0;
   let historyHintLine = '';
@@ -315,7 +340,7 @@ export function buildProjectGroupWakeupPrompt(options: {
     const timePrefix = timeTag ? `${timeTag} ` : '';
     return `- ${timePrefix}[${origin}]${attentionFlag} ${body}`;
   });
-  return `${header}${contextLine}${historyHintLine}\n${lines.join('\n')}`;
+  return `${header}${contextLine}${participantsLine}${historyHintLine}\n${lines.join('\n')}`;
 }
 
 /** Formats a wakeup prompt when the human operator (`user`) explicitly `@`mentions a member in the Main Group. */
@@ -328,7 +353,7 @@ export function buildMainGroupUserMentionPrompt(options: {
   const { targetTaskId, targetSessionId, messages } = options;
   const nowMs = options.nowMs ?? Date.now();
   const sessionHint = targetSessionId ? `、sessionId="${targetSessionId}"` : '';
-  const header = `[总工作群 · 用户 @了你 · 共 ${messages.length} 条] 用户在总工作群点名了你，请审阅并按需处理（如需在总工作群回复请调用 friday-group MCP 的 send_group_message，传入 channelId="group"、taskId="${targetTaskId}"${sessionHint} 和自然聊天 content；${MCP_REPLY_VISIBILITY_NOTICE}若需私下跟进也可直接发单聊）：`;
+  const header = `[总工作群 · 用户 @了你 · 共 ${messages.length} 条] 用户在总工作群点名了你，请审阅并按需处理（如需在总工作群回复请调用 friday-group MCP 的 send_group_message，传入 channelId="group"、taskId="${targetTaskId}"${sessionHint} 和自然聊天 content；${STRUCTURED_MENTION_POLICY_NOTICE}${MCP_REPLY_VISIBILITY_NOTICE}若需私下跟进也可直接发单聊）：`;
   const bodies = formatBatchMessageSummaryBodies(messages);
   const lines = messages.map((msg, idx) => {
     const senderLabel = msg.senderType === 'user'
@@ -362,7 +387,7 @@ export function buildProjectOnboardingPrompt(input: ProjectOnboardingWakeupInput
     '请按以下 3 步完成入组准备：',
     '1. 立即通读项目文档，了解项目背景、目标、约束与当前进展；',
     '2. 将关键上下文摘要沉淀写入你自己的 `memory.md`；',
-    `3. 读完后在项目群调用 \`friday-group\` MCP 的 \`send_group_message\`（传入 \`channelId="${input.projectChannelId}"\`、\`taskId="${input.projectId}"\`）发 1-2 句简短报到，确认已入组读完文档、随时待命（禁止发长文，禁止 \`@用户\`，不要设置 \`needsUserAttention\`）。`,
+    `3. 读完后在项目群调用 \`friday-group\` MCP 的 \`send_group_message\`（传入 \`channelId="${input.projectChannelId}"\`、\`taskId="${input.projectId}"\`）发 1-2 句简短报到，确认已入组读完文档、随时待命（禁止发长文，不要在 \`mentions\` 传入 \`user:local\`，不要设置 \`needsUserAttention\`）。`,
   );
   return lines.join('\n');
 }

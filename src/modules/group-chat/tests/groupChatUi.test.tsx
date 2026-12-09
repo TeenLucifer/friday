@@ -723,11 +723,12 @@ test('opens group-chat Dockview tab via toggle button, clears unread when active
     assert.ok(mockMarkRead.mock.calls.length >= 1);
   });
 
-  // Verify structured report card, owner badge, clean source label, and system notice.
+  // Verify structured report card, Pokémon Easter-egg badge (#493 -> 创世神, no legacy 群主), clean source label, and system notice.
   assert.ok(screen.getByTestId('group-report-card'));
   assert.ok(screen.getByText('完成 Phase 1 后端模块开发'));
   assert.ok(screen.getByText('批量唤醒'));
-  assert.ok(screen.getAllByText('群主').length >= 1);
+  assert.ok(screen.getAllByText('创世神').length >= 1);
+  assert.equal(screen.queryByText('群主'), null);
   assert.ok(screen.getByText('系统提示'));
 
   // Clicking artifact button invokes workspaceActions.openTaskFile directly.
@@ -1355,7 +1356,8 @@ test('smart @ mention menu exposes Friday + all members (including offline dorma
   assert.equal(groupOptions[0].getAttribute('data-testid'), 'mention-option-_friday-friday-1');
   assert.equal(groupOptions[0].getAttribute('data-mention-target'), 'local:_friday:friday-1');
   assert.ok(groupOptions[0].textContent?.includes('星期五-总控'));
-  assert.ok(groupOptions[0].textContent?.includes('群主'));
+  assert.ok(groupOptions[0].textContent?.includes('创世神'));
+  assert.equal(groupOptions[0].textContent?.includes('群主'), false);
   assert.equal(groupOptions[0].getAttribute('aria-selected'), 'true');
   assert.equal(groupOptions[1].getAttribute('data-testid'), 'mention-option-win-train-sess-win');
   assert.equal(groupOptions[1].getAttribute('data-mention-target'), 'node-win:win-train:sess-win');
@@ -1367,21 +1369,24 @@ test('smart @ mention menu exposes Friday + all members (including offline dorma
   assert.ok(dormantAvatar?.className.includes('grayscale'));
   assert.ok(dormantAvatar?.className.includes('opacity-60'));
 
-  // ArrowDown highlights the 2nd option (Windows训练-训练主进程), Enter inserts "@Windows训练-训练主进程 " WITHOUT submitting yet.
+  // ArrowDown highlights the 2nd option (Windows训练-训练主进程), Enter binds a structured mention pill and strips `@` WITHOUT submitting yet.
   fireEvent.keyDown(textarea, { key: 'ArrowDown' });
   assert.equal(groupOptions[1].getAttribute('aria-selected'), 'true');
   fireEvent.keyDown(textarea, { key: 'Enter' });
   assert.equal(mockSendMessage.mock.calls.length, 0);
-  assert.equal(textarea.value, '请看 @Windows训练-训练主进程 ');
+  assert.equal(textarea.value, '请看 ');
   assert.equal(screen.queryByTestId('group-chat-mention-menu'), null);
+  const boundPill = screen.getByTestId('composer-mention-pill-node-win:win-train:sess-win');
+  assert.ok(boundPill.textContent?.includes('@Windows训练-训练主进程'));
+  assert.ok(boundPill.textContent?.includes('WIN'));
 
-  // Submitting sends human-readable content AND structured memberId in `mentions` for exact session wakeup!
-  fireEvent.change(textarea, { target: { value: '请看 @Windows训练-训练主进程 帮忙核对一下', selectionStart: 22 } });
+  // Submitting sends clean text content AND structured memberId in `mentions` for exact session wakeup!
+  fireEvent.change(textarea, { target: { value: '请看 帮忙核对一下', selectionStart: 9 } });
   fireEvent.keyDown(textarea, { key: 'Enter', shiftKey: false });
   await waitFor(() => {
     assert.equal(mockSendMessage.mock.calls.length, 1);
   });
-  assert.equal(mockSendMessage.mock.calls[0][0].content, '请看 @Windows训练-训练主进程 帮忙核对一下');
+  assert.equal(mockSendMessage.mock.calls[0][0].content, '请看 帮忙核对一下');
   assert.deepEqual(mockSendMessage.mock.calls[0][0].mentions, ['node-win:win-train:sess-win']);
 
   // 2. Fuzzy filter "@训练" matches both taskTitle and sessionLabel; IME Enter does not pick/submit; Esc closes menu.
@@ -1834,10 +1839,10 @@ test('groups session-level members under task headers, gives each session a dedi
   assert.ok(oldAvatar?.className.includes('grayscale'));
   assert.ok(oldAvatar?.className.includes('opacity-60'));
 
-  // 3. Dormant tasks render directly in the flat list (after active groups); remote _friday ghost is filtered out.
+  // 3. Dormant tasks render directly in the flat list (after active groups); peer remote _friday is preserved.
   assert.ok(screen.getByTestId('chat-member-task-group-local-pet-collar-promo'));
   assert.ok(screen.getByTestId('chat-member-task-group-local-beta-dormant'));
-  assert.equal(screen.queryByTestId('chat-member-task-group-node-win-_friday'), null);
+  assert.ok(screen.getByTestId('chat-member-task-group-node-win-_friday'));
 
   // 4. "+ 发起单聊" popover lists active sessions + dormant tasks and sends session-level DM payload.
   fireEvent.click(screen.getByTestId('chat-new-dm-button'));
@@ -2543,11 +2548,11 @@ test('pins concrete Friday sessions (busy -> idle -> offline) without generic du
     ],
   );
   assert.ok(options[0].textContent?.includes('星期五-high'));
-  assert.ok(options[0].textContent?.includes('群主'));
+  assert.ok(options[0].textContent?.includes('创世神'));
   assert.ok(options[1].textContent?.includes('星期五-medium'));
-  assert.ok(options[1].textContent?.includes('群主'));
+  assert.ok(options[1].textContent?.includes('创世神'));
   assert.ok(options[2].textContent?.includes('星期五-fast'));
-  assert.ok(options[2].textContent?.includes('群主'));
+  assert.ok(options[2].textContent?.includes('创世神'));
 
   firstView.unmount();
 
@@ -2582,7 +2587,7 @@ test('pins concrete Friday sessions (busy -> idle -> offline) without generic du
   const fallbackOptions = within(fallbackMenu).getAllByRole('option');
   assert.equal(fallbackOptions.length, 2);
   assert.equal(fallbackOptions[0].getAttribute('data-testid'), 'mention-option-_friday');
-  assert.equal(fallbackOptions[0].getAttribute('data-mention-target'), '星期五');
+  assert.equal(fallbackOptions[0].getAttribute('data-mention-target'), 'task:local:_friday');
 });
 
 test('renders crisp frameless Master Ball SVG emblem for the main group channel avatar in both sidebar and chat header', async () => {
@@ -3216,7 +3221,7 @@ test('DM list avatars overlay live idle/busy/offline status badges with bottom-r
   const members: GroupMemberRecord[] = [
     {
       memberId: 'local:_friday:sess-friday-high',
-      nodeId: 'hub',
+      nodeId: 'local',
       nodeName: 'MacBook',
       taskId: '_friday',
       taskTitle: '星期五',
@@ -4621,12 +4626,13 @@ test('project group scopes right member sidebar & @ mention candidates to channe
   assert.ok(within(membersAside).getByTestId('chat-member-row-local-friday-group-chat-sess-2'));
   assert.equal(within(membersAside).queryByTestId('chat-member-row-node-win-win-train-sess-win-9'), null);
 
-  // 2. Typing "@" inside project group only suggests the 2 project group participants (not unrelated Win member).
+  // 2. Typing "@" inside project group suggests @所有人 + the 2 project group participants (not unrelated Win member).
   const composer = screen.getByLabelText('发送工作群消息') as HTMLTextAreaElement;
   fireEvent.change(composer, { target: { value: '@', selectionStart: 1 } });
   const mentionMenu = await screen.findByTestId('group-chat-mention-menu');
   const mentionOptions = within(mentionMenu).getAllByRole('option');
-  assert.equal(mentionOptions.length, 2);
+  assert.equal(mentionOptions.length, 3);
+  assert.equal(mentionOptions[0]?.getAttribute('data-mention-target'), 'all');
   assert.equal(mentionMenu.textContent?.includes('压测专员'), false);
   assert.equal(mentionMenu.textContent?.includes('无关压测任务'), false);
 
@@ -5644,7 +5650,7 @@ test('project group sidebar preserves sessionless PM with gold PM badge, sorts P
     return makeJsonResponse({ ok: true });
   });
 
-  // Verify buildMentionCandidates also keeps all 3 members without swallowing sessionless PM.
+  // Verify buildMentionCandidates keeps @所有人 + all 3 members without swallowing sessionless PM.
   const index = buildAgentAvatarIndex(authoritativeAgents);
   const mentionCandidates = buildMentionCandidates({
     activeChannel: projectChannel,
@@ -5652,7 +5658,9 @@ test('project group sidebar preserves sessionless PM with gold PM badge, sorts P
     unassignedTasks: [],
     agentAvatarIndex: index,
   });
-  assert.equal(mentionCandidates.length, 3);
+  assert.equal(mentionCandidates.length, 4);
+  assert.equal(mentionCandidates[0]?.mentionTarget, 'all');
+  assert.equal(mentionCandidates[0]?.isAll, true);
   const pmMention = mentionCandidates.find((c) => c.displayName === 'ADAS PM');
   const winMention = mentionCandidates.find((c) => c.sessionId === 'sess-win-yolo');
   assert.ok(pmMention);
@@ -6908,7 +6916,9 @@ test('DM picker uses role === 总控 instead of friday- prefix so Win 工程 4 �
   assert.ok(localEng3, 'local friday-* non-coordinator must appear with isOwner === false');
   assert.equal(localEng3.isOwner, false);
 
-  assert.equal(remoteGhost, undefined, 'remote role === 总控 ghost must still be filtered out');
+  assert.ok(remoteGhost, 'remote peer role === 总控 agent must now appear in DM picker candidates');
+  assert.equal(remoteGhost.isOwner, true);
+  assert.equal(remoteGhost.nodeId, 'node-win');
 
   render(
     <GroupChatChannelSidebar
@@ -6941,9 +6951,11 @@ test('DM picker uses role === 总控 instead of friday- prefix so Win 工程 4 �
   const dmMenu = screen.getByTestId('chat-new-dm-popover');
   assert.ok(within(dmMenu).getByText('Win 工程 4 号'));
   assert.ok(within(dmMenu).getByText(/大管家/));
-  assert.ok(within(dmMenu).getByText('群主'));
+  assert.equal(within(dmMenu).getAllByText('创世神').length, 2);
+  assert.equal(within(dmMenu).queryByText('群主'), null);
   assert.ok(within(dmMenu).getByText('friday 工程 3 号'));
-  assert.equal(within(dmMenu).queryByText('远端总控幽灵'), null);
+  assert.ok(within(dmMenu).getByText(/远端总控幽灵/));
+  assert.ok(within(dmMenu).getAllByText('WIN').length >= 1);
 });
 
 test('Mac client switched to WIN view explicitly passes local nodeId when opening Mac message attachments and header docs', async () => {

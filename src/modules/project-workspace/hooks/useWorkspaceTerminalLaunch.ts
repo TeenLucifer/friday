@@ -13,7 +13,6 @@ import {
 import {
   COORDINATOR_TASK_ID,
   isRemoteNodeId,
-  LOCAL_NODE_ID,
   normalizeNodeId,
   normalizePathKey,
 } from '@/shared/nodeRouting';
@@ -70,6 +69,7 @@ export function useWorkspaceTerminalLaunch({
     panelTaskMetaRef,
     formatNodeTabTitle,
     readNodeContext,
+    canReadLocalProjectsCache,
     resolveWorkbenchProject,
     resolveProjectForRepo,
     resolveFridayProject,
@@ -104,12 +104,10 @@ export function useWorkspaceTerminalLaunch({
       label?: string;
     }) => {
       const api = dockApiRef.current;
-      const normalizedNode = options?.taskId === COORDINATOR_TASK_ID
-        ? LOCAL_NODE_ID
-        : normalizeNodeId(options?.nodeId ?? activeNodeIdRef.current);
+      const normalizedNode = normalizeNodeId(options?.nodeId ?? activeNodeIdRef.current);
       const project = options?.project
         ?? resolveWorkbenchProject(normalizedNode)
-        ?? (isRemoteNodeId(normalizedNode) ? null : selectedProjectRef.current);
+        ?? (canReadLocalProjectsCache(normalizedNode) ? selectedProjectRef.current : null);
       if (!api || !project) return;
 
       terminalSeqRef.current += 1;
@@ -176,6 +174,7 @@ export function useWorkspaceTerminalLaunch({
     },
     [
       activeNodeIdRef,
+      canReadLocalProjectsCache,
       dockApiRef,
       formatNodeTabTitle,
       handleOpenTerminalFile,
@@ -200,7 +199,7 @@ export function useWorkspaceTerminalLaunch({
       const normalizedSession: ProjectSession = resolvedProvider
         ? { ...session, provider: resolvedProvider, __provider: resolvedProvider }
         : session;
-      const normalizedNode = taskId === COORDINATOR_TASK_ID ? LOCAL_NODE_ID : normalizeNodeId(nodeId);
+      const normalizedNode = normalizeNodeId(nodeId);
       const baseTitle = getSessionTitle(normalizedSession) || `${resolvedProvider ?? 'CLI'} · ${project.displayName}`;
       const resolvedTitle = formatNodeTabTitle(baseTitle, normalizedNode);
 
@@ -323,27 +322,44 @@ export function useWorkspaceTerminalLaunch({
   const openTaskSession = useCallback(
     (binding: WorkbenchTaskSessionBinding, preferredRepo?: string, taskId?: string, nodeId?: string) => {
       const isFridayTask = taskId === COORDINATOR_TASK_ID;
-      const normalizedNode = isFridayTask ? LOCAL_NODE_ID : normalizeNodeId(nodeId ?? activeNodeIdRef.current);
-      const fridayProject = isFridayTask ? resolveFridayProject() : null;
+      const normalizedNode = normalizeNodeId(nodeId ?? activeNodeIdRef.current);
+      const fridayProject = isFridayTask ? resolveFridayProject(normalizedNode) : null;
+      const trimmedPreferredRepo = preferredRepo?.trim();
+      const preferredRepoProject =
+        !fridayProject && trimmedPreferredRepo
+          ? resolveProjectForRepo(trimmedPreferredRepo, normalizedNode)
+          : null;
+      const isVerifiedPreferredRepo = Boolean(
+        trimmedPreferredRepo
+        && (
+          isAbsoluteFilePath(trimmedPreferredRepo.replace(/\\/g, '/'))
+          || readNodeContext(normalizedNode).availableRepos.some(
+            (repo) => repo.name.toLowerCase() === trimmedPreferredRepo.toLowerCase(),
+          )
+        ),
+      );
+      const canUseLocalProjectsRef = canReadLocalProjectsCache(normalizedNode);
 
-      if (!isRemoteNodeId(normalizedNode)) {
+      if (canUseLocalProjectsRef) {
         for (const project of projectsRef.current) {
           const matched = (project.sessions ?? []).find((session) => {
             const sessionProvider = resolveSessionProvider(session);
             return session.id === binding.id && (!sessionProvider || sessionProvider === binding.provider);
           });
           if (matched) {
-            const targetProject = fridayProject ?? project;
+            const targetProject =
+              fridayProject ?? (isVerifiedPreferredRepo ? preferredRepoProject : null) ?? project;
             const resolvedProvider = resolveSessionProvider(matched, binding.provider) ?? binding.provider;
             const customLabel = binding.label?.trim();
             const normalizedMatched: ProjectSession = {
               ...matched,
+              ...(targetProject.projectId ? { __projectId: targetProject.projectId } : {}),
               ...(customLabel ? { summary: customLabel, name: customLabel } : {}),
               provider: resolvedProvider,
               __provider: resolvedProvider,
             };
             lastOpenedSessionKeyRef.current = `${sessionSelectTriggerRef.current}:${normalizedMatched.id}`;
-            openSessionPanel(targetProject, normalizedMatched, LOCAL_NODE_ID, taskId);
+            openSessionPanel(targetProject, normalizedMatched, normalizedNode, taskId);
             onDockSessionFocusRef.current?.(targetProject, normalizedMatched);
             return;
           }
@@ -367,7 +383,7 @@ export function useWorkspaceTerminalLaunch({
         }
       };
 
-      const owner = fridayProject ?? resolveProjectForRepo(preferredRepo, normalizedNode);
+      const owner = fridayProject ?? preferredRepoProject ?? resolveProjectForRepo(preferredRepo, normalizedNode);
       if (owner) {
         openWithOwner(owner);
         return;
@@ -391,6 +407,19 @@ export function useWorkspaceTerminalLaunch({
             });
             return;
           }
+          if (isFridayTask) {
+            const baseRoot = (remoteOwner.fullPath || remoteOwner.path || '').replace(/[\\/]+$/, '');
+            const fridayPath = baseRoot
+              ? `${baseRoot}/tasks/_friday`
+              : (remoteOwner.fullPath || remoteOwner.path || 'tasks/_friday');
+            openWithOwner({
+              ...remoteOwner,
+              path: fridayPath,
+              fullPath: fridayPath,
+              displayName: '星期五',
+            });
+            return;
+          }
           openWithOwner(remoteOwner);
           return;
         }
@@ -407,11 +436,13 @@ export function useWorkspaceTerminalLaunch({
     },
     [
       activeNodeIdRef,
+      canReadLocalProjectsCache,
       ensureRemoteWorkbenchProject,
       lastOpenedSessionKeyRef,
       onDockSessionFocusRef,
       openSessionPanel,
       projectsRef,
+      readNodeContext,
       resolveFridayProject,
       resolveProjectForRepo,
       sessionSelectTriggerRef,
@@ -429,21 +460,20 @@ export function useWorkspaceTerminalLaunch({
       cwd?: string;
       label?: string;
     }) => {
-      const normalizedNode = options.taskId === COORDINATOR_TASK_ID
-        ? LOCAL_NODE_ID
-        : normalizeNodeId(options.nodeId ?? activeNodeIdRef.current);
+      const normalizedNode = normalizeNodeId(options.nodeId ?? activeNodeIdRef.current);
       const explicitCwd = options.cwd?.trim();
       let targetProject: Project | null = null;
 
       if (explicitCwd) {
-        const matchedLocal = !isRemoteNodeId(normalizedNode)
+        const canUseLocalProjectsRef = canReadLocalProjectsCache(normalizedNode);
+        const matchedLocal = canUseLocalProjectsRef
           ? projectsRef.current.find(
               (item) => normalizePathKey(item.fullPath || item.path || '') === normalizePathKey(explicitCwd),
             )
           : undefined;
         const baseProject = matchedLocal
           ?? resolveWorkbenchProject(normalizedNode)
-          ?? (!isRemoteNodeId(normalizedNode) ? selectedProjectRef.current : null);
+          ?? (canUseLocalProjectsRef ? selectedProjectRef.current : null);
         const leafName = explicitCwd.replace(/\\/g, '/').replace(/\/+$/, '').split('/').filter(Boolean).pop()
           || options.agentId
           || options.taskId;
@@ -460,11 +490,36 @@ export function useWorkspaceTerminalLaunch({
         targetProject = options.repoName
           ? resolveProjectForRepo(options.repoName, normalizedNode)
           : options.taskId === COORDINATOR_TASK_ID
-            ? resolveFridayProject()
+            ? resolveFridayProject(normalizedNode)
             : (resolveTaskDirProject(options.taskId, normalizedNode) ?? resolveProjectForRepo(undefined, normalizedNode));
       }
 
-      if (!targetProject) return;
+      if (!targetProject) {
+        if (options.taskId === COORDINATOR_TASK_ID && isRemoteNodeId(normalizedNode)) {
+          void ensureRemoteWorkbenchProject(normalizedNode).then((remoteOwner) => {
+            if (!remoteOwner) return;
+            const baseRoot = (remoteOwner.fullPath || remoteOwner.path || '').replace(/[\\/]+$/, '');
+            const fridayPath = baseRoot
+              ? `${baseRoot}/tasks/_friday`
+              : (remoteOwner.fullPath || remoteOwner.path || 'tasks/_friday');
+            openNewTerminal({
+              project: {
+                ...remoteOwner,
+                path: fridayPath,
+                fullPath: fridayPath,
+                displayName: '星期五',
+              },
+              initialProvider: options.provider,
+              isPlainShell: options.isPlainShell,
+              taskId: options.taskId,
+              nodeId: normalizedNode,
+              ...(options.agentId ? { agentId: options.agentId } : {}),
+              ...(options.label ? { label: options.label } : {}),
+            });
+          });
+        }
+        return;
+      }
       openNewTerminal({
         project: targetProject,
         initialProvider: options.provider,
@@ -478,6 +533,8 @@ export function useWorkspaceTerminalLaunch({
     },
     [
       activeNodeIdRef,
+      canReadLocalProjectsCache,
+      ensureRemoteWorkbenchProject,
       openNewTerminal,
       projectsRef,
       resolveFridayProject,

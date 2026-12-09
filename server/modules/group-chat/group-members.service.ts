@@ -1,7 +1,13 @@
-import type { GroupChatRepository } from '@/modules/database/index.js';
 import {
+  workbenchAgentsDb,
+  type GroupChatRepository,
+  type WorkbenchAgentsRepository,
+} from '@/modules/database/index.js';
+import {
+  buildAgentParticipantKey,
   buildGroupMemberId,
   buildGroupMentionHandle,
+  buildTaskParticipantKey,
   OWNER_DISPLAY_NAME,
   OWNER_TASK_ID,
 } from '@/modules/group-chat/channel-addressing.js';
@@ -55,6 +61,7 @@ export type RemoteMembersQuerier = (options: {
 export type GroupMembersServiceDependencies = {
   repository: GroupChatRepository;
   tasksService?: Pick<TasksService, 'readTask'> & Partial<Pick<TasksService, 'listTasksPayload' | 'updateTask'>>;
+  agentsRepository?: Pick<WorkbenchAgentsRepository, 'listAgents'>;
   avatarCache: RemoteAvatarCache;
   getNodeId: () => string;
   getNodeName: () => string;
@@ -77,10 +84,28 @@ export function createGroupMembersService(dependencies: GroupMembersServiceDepen
     listTaskPtySnapshots,
     listAllPtySnapshots,
   } = dependencies;
+  const agentsRepository = dependencies.agentsRepository ?? workbenchAgentsDb;
   let remoteMembersQuerier: RemoteMembersQuerier | null = dependencies.initialRemoteMembersQuerier ?? null;
 
   const setRemoteMembersQuerier = (querier: RemoteMembersQuerier | null): void => {
     remoteMembersQuerier = querier;
+  };
+
+  const resolveMemberMentionId = (input: {
+    nodeId: string;
+    agentId?: string | null;
+    memberId: string;
+    taskId: string;
+    sessionId?: string | null;
+  }): string => {
+    const cleanAgentId = input.agentId?.trim();
+    if (cleanAgentId) {
+      return buildAgentParticipantKey(input.nodeId, cleanAgentId);
+    }
+    if (input.sessionId?.trim()) {
+      return input.memberId;
+    }
+    return buildTaskParticipantKey(input.nodeId, input.taskId);
   };
 
   const sortMembers = (items: GroupMemberRecord[]): GroupMemberRecord[] =>
@@ -103,6 +128,25 @@ export function createGroupMembersService(dependencies: GroupMembersServiceDepen
       ? (await tasksService.listTasksPayload()).tasks
       : [];
     const avatarLookup = avatarCache.buildAgentAvatarLookup();
+    const archivedSessionIds = new Set<string>();
+    try {
+      const localAgents = agentsRepository.listAgents({ includeArchived: true });
+      const activeSessionIds = new Set<string>();
+      for (const agent of localAgents) {
+        const sid = agent.sessionId?.trim().toLowerCase();
+        if (!sid) continue;
+        if (agent.status === 'archived') {
+          archivedSessionIds.add(sid);
+        } else {
+          activeSessionIds.add(sid);
+        }
+      }
+      for (const sid of activeSessionIds) {
+        archivedSessionIds.delete(sid);
+      }
+    } catch {
+      // Isolated tests without a workbench_agents table skip archived-agent filtering cleanly.
+    }
     const activityStats = repository.listMemberActivityStats({ nodeId });
     const activityByKey = new Map<string, { lastMessageAt: string; messageCount: number }>();
     for (const stat of activityStats) {
@@ -163,12 +207,18 @@ export function createGroupMembersService(dependencies: GroupMembersServiceDepen
       for (const session of task.sessions) {
         const sid = session.id.trim();
         if (!sid || seenSessionIds.has(sid)) continue;
-        seenSessionIds.add(sid);
         const snapshot = snapshotBySessionId.get(sid);
+        if (archivedSessionIds.has(sid.toLowerCase()) && !snapshot?.alive) {
+          continue;
+        }
+        seenSessionIds.add(sid);
         const activity = activityByKey.get(`${task.id}::${sid}`);
-        const avatarPokemonId = avatarCache.resolveAgentAvatarPokemonId({ sessionId: sid, taskId: task.id }, avatarLookup);
+        const agentMeta = avatarCache.resolveAgentMeta({ sessionId: sid, taskId: task.id }, avatarLookup);
+        const agentId = agentMeta?.id ?? null;
+        const avatarPokemonId = agentMeta ? agentMeta.avatarPokemonId : undefined;
+        const memberId = buildGroupMemberId({ nodeId, taskId: task.id, sessionId: sid });
         taskMembers.push({
-          memberId: buildGroupMemberId({ nodeId, taskId: task.id, sessionId: sid }),
+          memberId,
           nodeId,
           nodeName,
           taskId: task.id,
@@ -179,6 +229,8 @@ export function createGroupMembersService(dependencies: GroupMembersServiceDepen
           ...(snapshot?.ptyKey ? { ptyKey: snapshot.ptyKey } : {}),
           provider: snapshot?.provider || session.provider,
           sessionLabel: session.label?.trim() || null,
+          ...(agentId ? { agentId } : {}),
+          mentionId: resolveMemberMentionId({ nodeId, agentId, memberId, taskId: task.id, sessionId: sid }),
           ...(avatarPokemonId !== undefined ? { avatarPokemonId } : {}),
           role,
           mentionHandle,
@@ -193,11 +245,15 @@ export function createGroupMembersService(dependencies: GroupMembersServiceDepen
 
       for (const [sid, snapshot] of snapshotBySessionId.entries()) {
         if (seenSessionIds.has(sid) || !snapshot.alive) continue;
+        if (archivedSessionIds.has(sid.toLowerCase()) && !snapshot.alive) continue;
         seenSessionIds.add(sid);
         const activity = activityByKey.get(`${task.id}::${sid}`);
-        const avatarPokemonId = avatarCache.resolveAgentAvatarPokemonId({ sessionId: sid, taskId: task.id }, avatarLookup);
+        const agentMeta = avatarCache.resolveAgentMeta({ sessionId: sid, taskId: task.id }, avatarLookup);
+        const agentId = agentMeta?.id ?? null;
+        const avatarPokemonId = agentMeta ? agentMeta.avatarPokemonId : undefined;
+        const memberId = buildGroupMemberId({ nodeId, taskId: task.id, sessionId: sid });
         taskMembers.push({
-          memberId: buildGroupMemberId({ nodeId, taskId: task.id, sessionId: sid }),
+          memberId,
           nodeId,
           nodeName,
           taskId: task.id,
@@ -208,6 +264,8 @@ export function createGroupMembersService(dependencies: GroupMembersServiceDepen
           ...(snapshot.ptyKey ? { ptyKey: snapshot.ptyKey } : {}),
           provider: snapshot.provider,
           sessionLabel: null,
+          ...(agentId ? { agentId } : {}),
+          mentionId: resolveMemberMentionId({ nodeId, agentId, memberId, taskId: task.id, sessionId: sid }),
           ...(avatarPokemonId !== undefined ? { avatarPokemonId } : {}),
           role,
           mentionHandle,
@@ -222,9 +280,12 @@ export function createGroupMembersService(dependencies: GroupMembersServiceDepen
 
       for (const snapshot of unboundLiveSnapshots) {
         const activity = activityByKey.get(`${task.id}::`);
-        const avatarPokemonId = avatarCache.resolveAgentAvatarPokemonId({ taskId: task.id }, avatarLookup);
+        const agentMeta = avatarCache.resolveAgentMeta({ taskId: task.id }, avatarLookup);
+        const agentId = agentMeta?.id ?? null;
+        const avatarPokemonId = agentMeta ? agentMeta.avatarPokemonId : undefined;
+        const memberId = buildGroupMemberId({ nodeId, taskId: task.id, ptyKey: snapshot.ptyKey });
         taskMembers.push({
-          memberId: buildGroupMemberId({ nodeId, taskId: task.id, ptyKey: snapshot.ptyKey }),
+          memberId,
           nodeId,
           nodeName,
           taskId: task.id,
@@ -235,6 +296,8 @@ export function createGroupMembersService(dependencies: GroupMembersServiceDepen
           ptyKey: snapshot.ptyKey,
           provider: snapshot.provider,
           sessionLabel: null,
+          ...(agentId ? { agentId } : {}),
+          mentionId: resolveMemberMentionId({ nodeId, agentId, memberId, taskId: task.id, sessionId: null }),
           ...(avatarPokemonId !== undefined ? { avatarPokemonId } : {}),
           role,
           mentionHandle,
@@ -248,16 +311,18 @@ export function createGroupMembersService(dependencies: GroupMembersServiceDepen
       }
 
       if (taskMembers.length === 0) {
-        unassignedTasks.push({
-          nodeId,
-          nodeName,
-          taskId: task.id,
-          taskTitle: task.title,
-          taskStatus: task.status,
-          repos: task.repos,
-          role,
-          mentionHandle,
-        });
+        if (!task.parentId) {
+          unassignedTasks.push({
+            nodeId,
+            nodeName,
+            taskId: task.id,
+            taskTitle: task.title,
+            taskStatus: task.status,
+            repos: task.repos,
+            role,
+            mentionHandle,
+          });
+        }
       } else {
         members.push(...taskMembers);
       }
@@ -269,10 +334,13 @@ export function createGroupMembersService(dependencies: GroupMembersServiceDepen
         if (!snapshot.alive) continue;
         const sid = snapshot.sessionId?.trim() || null;
         const activity = activityByKey.get(`${taskId}::${sid ?? ''}`);
-        const avatarPokemonId = avatarCache.resolveAgentAvatarPokemonId({ sessionId: sid, taskId }, avatarLookup);
+        const agentMeta = avatarCache.resolveAgentMeta({ sessionId: sid, taskId }, avatarLookup);
+        const agentId = agentMeta?.id ?? null;
+        const avatarPokemonId = agentMeta ? agentMeta.avatarPokemonId : undefined;
         const role: GroupMemberRole = taskId === OWNER_TASK_ID ? 'owner' : 'member';
+        const memberId = buildGroupMemberId({ nodeId, taskId, sessionId: sid, ptyKey: snapshot.ptyKey });
         members.push({
-          memberId: buildGroupMemberId({ nodeId, taskId, sessionId: sid, ptyKey: snapshot.ptyKey }),
+          memberId,
           nodeId,
           nodeName,
           taskId,
@@ -283,6 +351,8 @@ export function createGroupMembersService(dependencies: GroupMembersServiceDepen
           ...(snapshot.ptyKey ? { ptyKey: snapshot.ptyKey } : {}),
           provider: snapshot.provider,
           sessionLabel: null,
+          ...(agentId ? { agentId } : {}),
+          mentionId: resolveMemberMentionId({ nodeId, agentId, memberId, taskId, sessionId: sid }),
           ...(avatarPokemonId !== undefined ? { avatarPokemonId } : {}),
           role,
           mentionHandle: buildGroupMentionHandle(taskId),
@@ -351,29 +421,40 @@ export function createGroupMembersService(dependencies: GroupMembersServiceDepen
         for (const member of outcome.members) {
           const normalizedNodeId = outcome.nodeId;
           const normalizedNodeName = outcome.nodeName || member.nodeName;
-          const resolvedRemoteAvatar = avatarCache.resolveAgentAvatarPokemonId(
+          const remoteMeta = avatarCache.resolveAgentMeta(
             {
               nodeId: normalizedNodeId,
+              agentId: member.agentId,
               sessionId: member.sessionId,
               taskId: member.taskId,
             },
             remoteAvatarLookup,
           );
+          const effectiveAgentId = member.agentId?.trim() || remoteMeta?.id || null;
           const existingAvatar = normalizeValidPokemonId(
             (member as GroupMemberRecord & { avatarPokemonId?: number | null }).avatarPokemonId,
           );
-          const effectiveAvatar = normalizeValidPokemonId(resolvedRemoteAvatar) ?? existingAvatar;
+          const effectiveAvatar = normalizeValidPokemonId(remoteMeta?.avatarPokemonId) ?? existingAvatar;
+          const memberId = buildGroupMemberId({
+            nodeId: normalizedNodeId,
+            taskId: member.taskId,
+            sessionId: member.sessionId,
+            ptyKey: member.ptyKey,
+          });
           allMembers.push({
             ...member,
             nodeId: normalizedNodeId,
             nodeName: normalizedNodeName,
-            ...(effectiveAvatar !== null ? { avatarPokemonId: effectiveAvatar } : {}),
-            memberId: buildGroupMemberId({
+            ...(effectiveAgentId ? { agentId: effectiveAgentId } : {}),
+            mentionId: resolveMemberMentionId({
               nodeId: normalizedNodeId,
+              agentId: effectiveAgentId,
+              memberId,
               taskId: member.taskId,
               sessionId: member.sessionId,
-              ptyKey: member.ptyKey,
             }),
+            ...(effectiveAvatar !== null ? { avatarPokemonId: effectiveAvatar } : {}),
+            memberId,
           });
         }
 

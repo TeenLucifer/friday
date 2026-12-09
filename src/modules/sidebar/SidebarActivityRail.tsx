@@ -172,7 +172,7 @@ function SidebarActivityRail({
   const isPokedexActive = activeRailItem === 'pokedex';
   const isQuotaLow = typeof lowestQuotaPercent === 'number'
     && Number.isFinite(lowestQuotaPercent)
-    && lowestQuotaPercent <= 20;
+    && lowestQuotaPercent < 20;
   const isQuotaCritical = isQuotaLow && lowestQuotaPercent < 10;
   const quotaTitle = isQuotaLow
     ? `额度（最低剩余 ${Math.max(0, Math.round(lowestQuotaPercent))}%）`

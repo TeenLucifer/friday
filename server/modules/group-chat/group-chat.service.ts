@@ -56,15 +56,15 @@ import {
 } from '@/modules/group-chat/group-members.service.js';
 import {
   buildNotificationCopy,
-  contentMentionsFullName,
   evaluateUserNotificationReason,
-  extractInlineMentions,
-  isOwnerMentionToken,
-  matchLongestFullNameMentions,
-  mergeMentions,
-  messageMentionsOwner,
+  isAllMentionToken,
+  isMainGroupNodeOwnedLocally,
+  isValidStructuredMention,
+  messageMentionsLocalOwner,
   messageMentionsUser,
-  stripMarkdownCodeForMentions,
+  parseStructuredMention,
+  validateAndNormalizeMentions,
+  type ParsedStructuredMention,
 } from '@/modules/group-chat/mention-parser.js';
 import {
   createRemoteAvatarCache,
@@ -102,19 +102,18 @@ export {
   buildProjectChannelId,
   buildSessionParticipantKey,
   buildTaskParticipantKey,
-  contentMentionsFullName,
   createGlobalProjectChannelId,
   DEFAULT_USER_DISPLAY_NAME,
   evaluateUserNotificationReason,
-  extractInlineMentions,
   formatOwnerSessionDisplayName,
+  isAllMentionToken,
   isCoordinatorAgentId,
-  isOwnerMentionToken,
+  isMainGroupNodeOwnedLocally,
   isProjectGroupChannelId,
   isSameParticipantNode,
+  isValidStructuredMention,
   MAIN_GROUP_CHANNEL_ID,
-  matchLongestFullNameMentions,
-  messageMentionsOwner,
+  messageMentionsLocalOwner,
   messageMentionsUser,
   OWNER_DISPLAY_NAME,
   OWNER_PARTICIPANT_KEY,
@@ -124,15 +123,17 @@ export {
   parseGroupMemberIdTarget,
   parseParticipantKey,
   parseProjectChannelId,
+  parseStructuredMention,
   resolveProjectChannelRef,
-  stripMarkdownCodeForMentions,
   USER_PARTICIPANT_KEY,
   USER_READER_ID,
+  validateAndNormalizeMentions,
 };
 
 export type {
   ListGroupMembersOptions,
   LocalGroupMembersSnapshot,
+  ParsedStructuredMention,
   RemoteAgentAvatarRecord,
   RemoteMembersQuerier,
   RemoteNodeAgentsFetcher,
@@ -361,6 +362,7 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
   const membersService = createGroupMembersService({
     repository,
     tasksService,
+    agentsRepository,
     avatarCache,
     getNodeId,
     getNodeName,
@@ -692,8 +694,11 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
       avatarLookup,
     );
     const isOwner =
-      (targetTaskId === OWNER_TASK_ID && (canonicalNodeId === LOCAL_NODE_ID || canonicalNodeId === 'hub'))
+      targetTaskId === OWNER_TASK_ID
       || isCoordinatorAgentId(targetAgentId, { role: agentMeta?.role, nodeId: canonicalNodeId });
+    if (isOwner && !target.toTaskId?.trim()) {
+      targetTaskId = OWNER_TASK_ID;
+    }
     if (targetAgentId && !targetSessionId && agentMeta?.sessionId) {
       targetSessionId = agentMeta.sessionId;
     }
@@ -808,8 +813,7 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
         );
 
         if (parsed.kind === 'session' && parsed.sessionId) {
-          const isOwnerSession = parsed.taskId === OWNER_TASK_ID
-            && (parsed.nodeId === LOCAL_NODE_ID || parsed.nodeId === 'hub');
+          const isOwnerSession = parsed.taskId === OWNER_TASK_ID;
           const taskTitle = isOwnerSession ? OWNER_DISPLAY_NAME : (localMeta.taskTitle || agentMeta?.name || parsed.taskId);
           const sessionLabel = (!isOwnerSession && agentMeta?.name)
             ? agentMeta.name
@@ -949,14 +953,12 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
         { nodeId: memberNodeId, agentId, sessionId: member.sessionId, taskId: member.taskId },
         avatarLookup,
       );
-      const isLocalOrHubMember = memberNodeId === LOCAL_NODE_ID || memberNodeId === 'hub';
-      const isFridayAgent = isLocalOrHubMember && (
+      const isFridayAgent =
         member.taskId?.trim() === OWNER_TASK_ID
-        || isCoordinatorAgentId(agentId, { role: member.role ?? agentMeta?.role, nodeId: memberNodeId })
-      );
+        || isCoordinatorAgentId(agentId, { role: member.role ?? agentMeta?.role, nodeId: memberNodeId });
       const resolvedTaskId = member.taskId?.trim() || (isFridayAgent ? OWNER_TASK_ID : projectId);
       const sessionId = member.sessionId?.trim() || agentMeta?.sessionId?.trim() || null;
-      const isOwner = resolvedTaskId === OWNER_TASK_ID && (memberNodeId === LOCAL_NODE_ID || memberNodeId === 'hub');
+      const isOwner = resolvedTaskId === OWNER_TASK_ID || isFridayAgent;
       const nodeName = memberNodeId === LOCAL_NODE_ID
         ? getNodeName()
         : (resolveRemoteNodeName?.(memberNodeId) || memberNodeId);
@@ -992,7 +994,7 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
         });
       } else {
         participants.push({
-          key: isOwner ? OWNER_PARTICIPANT_KEY : buildAgentParticipantKey(memberNodeId, agentId),
+          key: buildAgentParticipantKey(memberNodeId, agentId),
           kind: isOwner ? 'owner' : 'task',
           nodeId: memberNodeId,
           ...(nodeName ? { nodeName } : {}),
@@ -1460,18 +1462,19 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
     nextNodeName?: string,
   ): GroupChannelParticipant => {
     if (p.kind === 'user') return p;
-    const isHubOwner = nextNodeId === LOCAL_NODE_ID && p.taskId === OWNER_TASK_ID;
+    const isOwnerNode =
+      p.kind === 'owner'
+      || p.taskId === OWNER_TASK_ID
+      || isCoordinatorAgentId(p.agentId, { nodeId: nextNodeId });
     const nextKind: GroupChannelParticipantKind =
       p.kind === 'session' && p.sessionId
         ? 'session'
-        : isHubOwner
+        : isOwnerNode
           ? 'owner'
           : 'task';
     let nextKey = p.key;
     if (nextKind === 'session' && p.taskId && p.sessionId) {
       nextKey = buildSessionParticipantKey(nextNodeId, p.taskId, p.sessionId);
-    } else if (nextKind === 'owner') {
-      nextKey = OWNER_PARTICIPANT_KEY;
     } else if (p.agentId?.trim()) {
       nextKey = buildAgentParticipantKey(nextNodeId, p.agentId.trim());
     } else if (p.taskId) {
@@ -2032,15 +2035,13 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
         toAgentId: input.toAgentId,
       });
 
-      // Resolve sender participant key for symmetric DM creation.
+      // Resolve sender participant key symmetrically for cross-node DMs (peer Fridays & ordinary agents).
       const targetWasHub = input.toNodeId?.trim() === 'hub'
         || (input.toMemberId ? parseGroupMemberIdTarget(input.toMemberId)?.nodeId === 'hub' : false);
       const senderNodeIdForKey =
-        senderType === 'owner'
-          ? LOCAL_NODE_ID
-          : (assignedNodeIdOnHub && (targetParticipant.nodeId !== LOCAL_NODE_ID || targetWasHub)
-              ? assignedNodeIdOnHub
-              : localNodeId);
+        assignedNodeIdOnHub && (targetParticipant.nodeId !== LOCAL_NODE_ID || targetWasHub)
+          ? assignedNodeIdOnHub
+          : localNodeId;
 
       let senderParticipant: GroupChannelParticipant;
       if (senderType === 'user') {
@@ -2054,9 +2055,9 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
         if (senderSessionId) {
           const sessionLabel = ownerSessionLabel || undefined;
           senderParticipant = {
-            key: buildSessionParticipantKey(LOCAL_NODE_ID, OWNER_TASK_ID, senderSessionId),
+            key: buildSessionParticipantKey(senderNodeIdForKey, OWNER_TASK_ID, senderSessionId),
             kind: 'session',
-            nodeId: LOCAL_NODE_ID,
+            nodeId: senderNodeIdForKey,
             nodeName: localNodeName,
             taskId: OWNER_TASK_ID,
             taskTitle: OWNER_DISPLAY_NAME,
@@ -2066,9 +2067,9 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
           };
         } else {
           senderParticipant = {
-            key: OWNER_PARTICIPANT_KEY,
+            key: buildTaskParticipantKey(senderNodeIdForKey, OWNER_TASK_ID),
             kind: 'owner',
-            nodeId: LOCAL_NODE_ID,
+            nodeId: senderNodeIdForKey,
             nodeName: localNodeName,
             taskId: OWNER_TASK_ID,
             taskTitle: OWNER_DISPLAY_NAME,
@@ -2125,7 +2126,35 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
       resolvedChannel = repository.getChannelById(MAIN_GROUP_CHANNEL_ID) ?? undefined;
     }
 
-    const mentions = mergeMentions(input.mentions, content);
+    const { valid: mentions, invalid: invalidMentions } = validateAndNormalizeMentions(input.mentions);
+    if (invalidMentions.length > 0) {
+      const candidateHints: string[] = [];
+      if (resolvedChannel && Array.isArray(resolvedChannel.participants)) {
+        for (const p of resolvedChannel.participants) {
+          if (p.kind === 'user') {
+            candidateHints.push(`${p.label || '用户'} -> ${USER_PARTICIPANT_KEY}`);
+            continue;
+          }
+          const structuredId = p.agentId?.trim()
+            ? buildAgentParticipantKey(p.nodeId || LOCAL_NODE_ID, p.agentId.trim())
+            : p.key;
+          candidateHints.push(`${p.label || p.taskId || structuredId} -> ${structuredId}`);
+        }
+      }
+      const candidatesSuffix = candidateHints.length > 0
+        ? ` 当前频道可用成员：${candidateHints.join('、')}。`
+        : '';
+      throw new AppError(
+        `Invalid mention target(s): ${invalidMentions.map((m) => `"${m}"`).join(', ')}. `
+        + 'mentions 仅支持结构化 ID（agent:<nodeId>:<agentId>、session:<nodeId>:<taskId>:<sessionId>、<nodeId>:<taskId>:<sessionId>、task:<nodeId>:<taskId>、user:local 或项目群全员 all），不支持裸显示名。'
+        + '可从 list_group_members 的 mentionId 或 channel.participants 获取。'
+        + candidatesSuffix,
+        {
+          code: 'INVALID_MENTION_TARGET',
+          statusCode: 400,
+        },
+      );
+    }
     const rawAttachmentInputs: GroupArtifactInput[] = [
       ...(Array.isArray(input.artifacts) ? input.artifacts : []),
       ...(Array.isArray(input.attachments) ? input.attachments : []),
@@ -2188,7 +2217,7 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
       throw new Error('System fallback content is required');
     }
     const channelId = input.channelId?.trim() || MAIN_GROUP_CHANNEL_ID;
-    const mentions = mergeMentions(input.mentions, content, input.conclusion);
+    const { valid: mentions } = validateAndNormalizeMentions(input.mentions);
 
     const inserted = repository.insertMessage({
       channelId,

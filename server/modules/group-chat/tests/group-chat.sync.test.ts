@@ -334,7 +334,8 @@ describe('group-chat multi-node /ws/group-sync', () => {
 
       await waitForCondition(() => hubSync.getSyncStatuses()[0]?.state === 'connected');
 
-      // 1. Remote Windows agent posts a message locally -> streams upstream to Mac Hub -> wakes Mac _friday.
+      // 1a. Unmentioned remote Windows report streams upstream to Mac Hub & advances sync cursor,
+      //     but under peer-equal Main Group rules it does NOT wake Hub `_friday`.
       const winReport = await nodeService.sendMessage({
         taskId: 'win-gpu-task',
         taskTitle: 'Windows GPU 压测',
@@ -345,17 +346,35 @@ describe('group-chat multi-node /ws/group-sync', () => {
       });
 
       await waitForCondition(() => hubService.readMessages({ limit: 10 }).messages.length === 1);
-      await waitForCondition(() => hubDispatches.length === 1);
+      await new Promise((resolve) => setTimeout(resolve, 80));
+      assert.equal(hubDispatches.length, 0);
 
-      const hubMessages = hubService.readMessages({ limit: 10 }).messages;
-      assert.equal(hubMessages[0].msgUid, winReport.message.msgUid);
-      assert.equal(hubMessages[0].nodeId, 'node-win-1');
-      assert.equal(hubMessages[0].nodeName, 'DESKTOP-TAC2FP7');
+      const hubMessagesAfterSilent = hubService.readMessages({ limit: 10 }).messages;
+      assert.equal(hubMessagesAfterSilent[0].msgUid, winReport.message.msgUid);
+      assert.equal(hubMessagesAfterSilent[0].nodeId, 'node-win-1');
+      assert.equal(hubMessagesAfterSilent[0].nodeName, 'DESKTOP-TAC2FP7');
       assert.equal(
         hubStore.repository.getCursor(buildNodeSyncCursorId('node-win-1')).lastMessageId,
         winReport.message.id,
       );
-      assert.ok(hubDispatches[0].prompt.includes('P99 延迟下降 18%'));
+
+      // 1b. Remote Windows report with explicit structured mention (`task:hub:_friday`) wakes Hub `_friday`.
+      const winMentionReport = await nodeService.sendMessage({
+        taskId: 'win-gpu-task',
+        taskTitle: 'Windows GPU 压测',
+        sessionId: 'win-sess-1',
+        provider: 'codex',
+        content: '压测数据已整理，请 Mac 总控验收',
+        mentions: ['task:hub:_friday'],
+      });
+
+      await waitForCondition(() => hubService.readMessages({ limit: 10 }).messages.length === 2);
+      await waitForCondition(() => hubDispatches.length === 1);
+      assert.equal(
+        hubStore.repository.getCursor(buildNodeSyncCursorId('node-win-1')).lastMessageId,
+        winMentionReport.message.id,
+      );
+      assert.ok(hubDispatches[0].prompt.includes('压测数据已整理'));
 
       // 2. Hub posts owner reply -> synced downstream to Windows Node; Node does NOT echo it back or wake local owner.
       const nodeDispatchesBeforeDownstream = nodeDispatches.length;
@@ -365,16 +384,16 @@ describe('group-chat multi-node /ws/group-sync', () => {
         content: '收到 Windows 压测结论，已同步至总群。',
       });
 
-      await waitForCondition(() => nodeService.readMessages({ limit: 10 }).messages.length === 2);
+      await waitForCondition(() => nodeService.readMessages({ limit: 10 }).messages.length === 3);
       // Allow any erroneous echo loop time to appear if a bug existed.
       await new Promise((resolve) => setTimeout(resolve, 100));
 
       const nodeMessages = nodeService.readMessages({ limit: 10 }).messages;
-      assert.equal(nodeMessages.length, 2);
-      assert.equal(nodeMessages[1].msgUid, hubReply.message.msgUid);
-      assert.equal(nodeMessages[1].nodeId, 'hub');
-      assert.equal(nodeMessages[1].nodeName, 'MacBook-Hub');
-      assert.equal(hubService.readMessages({ limit: 10 }).messages.length, 2);
+      assert.equal(nodeMessages.length, 3);
+      assert.equal(nodeMessages[2].msgUid, hubReply.message.msgUid);
+      assert.equal(nodeMessages[2].nodeId, 'hub');
+      assert.equal(nodeMessages[2].nodeName, 'MacBook-Hub');
+      assert.equal(hubService.readMessages({ limit: 10 }).messages.length, 3);
       assert.equal(nodeDispatches.length, nodeDispatchesBeforeDownstream);
     } finally {
       hubSync.stop();
@@ -1704,7 +1723,7 @@ describe('group-chat multi-node /ws/group-sync', () => {
       assert.equal(hubService.repository.getChannelById(macAppCore.channel.id)?.projectNodeId, 'local');
       assert.equal(hubService.repository.getChannelById(winAppCore.channel.id)?.projectNodeId, 'node-win');
 
-      // 1. Hub sends a message mentioning borrowed Win member (`@Win 算法 1 号`) in `hubAdasId`.
+      // 1. Hub sends a message mentioning borrowed Win member (`agent:node-win:win-algo-1`) in `hubAdasId`.
       await hubService.sendMessage({
         channelId: hubAdasId,
         senderType: 'member',
@@ -1712,7 +1731,7 @@ describe('group-chat multi-node /ws/group-sync', () => {
         sessionId: 'sess-adas-pm',
         senderName: 'ADAS PM',
         content: '@Win 算法 1 号 请帮忙跑一下 ADAS 离线回放评测',
-        mentions: ['Win 算法 1 号'],
+        mentions: ['agent:node-win:win-algo-1'],
       });
 
       // 2. Node MUST store it under the EXACT SAME immutable `hubAdasId` (ZERO channelId rewrite!),
@@ -2012,7 +2031,7 @@ describe('group-chat multi-node /ws/group-sync', () => {
         channelId: proj.channel.id,
         senderType: 'user',
         content: '@Win 视觉工程 看下这两张截图和代码文件',
-        mentions: ['Win 视觉工程'],
+        mentions: ['agent:node-win-vision:win-vision'],
         artifacts: [
           'tasks/vision/ui-bug.png',
           macPastedPath,
@@ -2302,7 +2321,7 @@ describe('group-chat multi-node /ws/group-sync', () => {
 
       // 3a. Insurance #1 (`assignedNodeIdOnHub` matches dirty participant even when `targetNodeId === 'local'`).
       const wokenByAssignedNodeId = resolveProjectGroupWakeTargets({
-        message: makeBossMsg('@Win 验收 2 号 看下这张改图', ['Win 验收 2 号']),
+        message: makeBossMsg('@Win 验收 2 号 看下这张改图', ['agent:node-63b0110dc139:win-qa-2']),
         channel: dirtyProjectChannel,
         origin: 'downstream',
         assignedNodeIdOnHub: 'node-63b0110dc139',
@@ -2328,7 +2347,7 @@ describe('group-chat multi-node /ws/group-sync', () => {
       // 3c. Anti-false-wakeup: mentioning Hub member (`nodeId: 'hub'`) NEVER wakes on remote Node,
       //     even if `hasLocalAgent` hypothetically returned true.
       const hubMentionTargets = resolveProjectGroupWakeTargets({
-        message: makeBossMsg('@Mac PM 请审核方案', ['Mac PM']),
+        message: makeBossMsg('@Mac PM 请审核方案', ['agent:hub:mac-pm']),
         channel: dirtyProjectChannel,
         origin: 'downstream',
         assignedNodeIdOnHub: 'node-63b0110dc139',
@@ -2339,7 +2358,7 @@ describe('group-chat multi-node /ws/group-sync', () => {
 
       // 3d. Anti-false-wakeup: mentioning foreign third-node member (`nodeId: 'node-other'`) NEVER wakes on this Node.
       const foreignMentionTargets = resolveProjectGroupWakeTargets({
-        message: makeBossMsg('@Other Dev 跑个测试', ['Other Dev']),
+        message: makeBossMsg('@Other Dev 跑个测试', ['agent:node-other:other-dev']),
         channel: dirtyProjectChannel,
         origin: 'downstream',
         assignedNodeIdOnHub: 'node-63b0110dc139',
@@ -2378,7 +2397,7 @@ describe('group-chat multi-node /ws/group-sync', () => {
         ],
       };
       const unnormalizedMacPmTargets = resolveProjectGroupWakeTargets({
-        message: makeBossMsg('@Mac PM 请确认', ['Mac PM']),
+        message: makeBossMsg('@Mac PM 请确认', ['agent:local:mac-pm']),
         channel: unnormalizedHubChannel,
         origin: 'downstream',
         assignedNodeIdOnHub: 'node-63b0110dc139',
@@ -2530,6 +2549,233 @@ describe('group-chat multi-node /ws/group-sync', () => {
       nodeStore.db.close();
       hubStore.db.close();
       fs.rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('supports peer-equal multi-machine Fridays: Main Group anti-collision wakeup, sessionless Win Friday boot, and Friday-to-Friday DM', async () => {
+    const nodeStore = createMemoryRepo();
+    const hubStore = createMemoryRepo();
+
+    const macFridayAgent = {
+      id: 'friday-high',
+      nodeId: 'local',
+      name: '星期五 · high',
+      role: '总控',
+      provider: 'agy',
+      sessionId: 'friday-mac-1',
+      avatarPokemonId: 493,
+      workspaceDir: os.tmpdir(),
+      launchCwd: os.tmpdir(),
+      status: 'active' as const,
+      createdAt: '2026-12-09T00:00:00.000Z',
+      updatedAt: '2026-12-09T00:00:00.000Z',
+    };
+
+    const winFridayAgent = {
+      id: '_friday',
+      nodeId: 'local',
+      name: '星期五',
+      role: '总控',
+      provider: 'agy',
+      sessionId: null as string | null, // Sessionless fresh Windows Friday!
+      avatarPokemonId: 493,
+      workspaceDir: os.tmpdir(),
+      launchCwd: os.tmpdir(),
+      status: 'active' as const,
+      createdAt: '2026-12-09T00:00:00.000Z',
+      updatedAt: '2026-12-09T00:00:00.000Z',
+    };
+
+    const hubAgentsRepo = {
+      listAgents: () => [macFridayAgent],
+      getAgent: (id: string) => (id === macFridayAgent.id ? macFridayAgent : null),
+      updateAgent: () => macFridayAgent,
+    };
+    const nodeAgentsRepo = {
+      listAgents: () => [winFridayAgent],
+      getAgent: (id: string) => (id === winFridayAgent.id ? winFridayAgent : null),
+      updateAgent: (_id: string, patch: { sessionId?: string | null }) => {
+        if (patch.sessionId !== undefined) winFridayAgent.sessionId = patch.sessionId;
+        return winFridayAgent;
+      },
+    };
+
+    const hubService = createGroupChatService({
+      repository: hubStore.repository,
+      getNodeName: () => 'Mac-Hub',
+      agentsRepository: hubAgentsRepo,
+    });
+
+    const nodeService = createGroupChatService({
+      repository: nodeStore.repository,
+      getNodeName: () => 'Win-Node',
+      agentsRepository: nodeAgentsRepo,
+    });
+
+    const hubDispatches: DispatchManagedPtyInput[] = [];
+    const nodeDispatches: DispatchManagedPtyInput[] = [];
+    const macFridayTask = makeTask('_friday', '星期五', [{ provider: 'agy', id: 'friday-mac-1', label: 'high' }]);
+
+    const hubCoordinator = createGroupChatCoordinator({
+      workbenchRoot: os.tmpdir(),
+      groupChatService: hubService,
+      tasksService: {
+        readTask: async (id) => (id === '_friday' ? macFridayTask : null),
+        bindSession: async () => macFridayTask,
+      },
+      agentsRepository: hubAgentsRepo,
+      listTaskPtySnapshots: () => [makeIdleFridaySnapshot()],
+      listAllPtySnapshots: () => [makeIdleFridaySnapshot()],
+      dispatchPty: (input) => {
+        hubDispatches.push(input);
+        return {
+          status: 'reused',
+          ptyKey: 'mac-friday-pty',
+          sessionId: input.sessionId ?? 'friday-mac-1',
+          provider: input.provider,
+          cwd: input.cwd,
+        };
+      },
+      subscribePtyLifecycle: () => () => undefined,
+      pollIntervalMs: 0,
+      wakeupDebounceMs: 0,
+    });
+
+    const nodeCoordinator = createGroupChatCoordinator({
+      workbenchRoot: os.tmpdir(),
+      groupChatService: nodeService,
+      tasksService: {
+        readTask: async () => null,
+        bindSession: async () => makeTask('_friday', '星期五'),
+      },
+      agentsRepository: nodeAgentsRepo,
+      listTaskPtySnapshots: () => [],
+      listAllPtySnapshots: () => [],
+      dispatchPty: (input) => {
+        nodeDispatches.push(input);
+        return {
+          status: 'created',
+          ptyKey: 'win-friday-pty',
+          sessionId: input.sessionId ?? 'win-friday-booted-1',
+          provider: input.provider,
+          cwd: input.cwd,
+        };
+      },
+      subscribePtyLifecycle: () => () => undefined,
+      pollIntervalMs: 0,
+      wakeupDebounceMs: 0,
+    });
+
+    const nodeSync = createGroupChatSyncManager({ groupChatService: nodeService });
+    const nodeServer = await startNodeSyncServer({
+      expectedToken: 'peer-friday-token',
+      onSyncSocket: (ws) => nodeSync.handleSyncConnection(ws),
+    });
+
+    const remoteNode: StoredRemoteNode = {
+      id: 'node-win-peer',
+      name: 'Win工作机',
+      remoteHostname: 'DESKTOP-WIN-PEER',
+      url: nodeServer.baseUrl,
+      token: 'peer-friday-token',
+      insecureTls: true,
+      createdAt: '2026-12-09T00:00:00.000Z',
+      updatedAt: '2026-12-09T00:00:00.000Z',
+    };
+
+    const hubSync = createGroupChatSyncManager({
+      groupChatService: hubService,
+      nodesService: {
+        listStoredRemoteNodes: () => [remoteNode],
+        onNodesChanged: () => () => undefined,
+      },
+      initialBackoffMs: 40,
+      maxBackoffMs: 120,
+    });
+
+    try {
+      hubCoordinator.start();
+      nodeCoordinator.start();
+      nodeSync.start();
+      hubSync.start();
+
+      await waitForCondition(
+        () =>
+          hubSync.getSyncStatuses()[0]?.state === 'connected'
+          && nodeService.getAssignedNodeIdOnHub() === 'node-win-peer',
+      );
+
+      // 1. Main Group unmentioned user message -> NEITHER Mac Friday NOR Win Friday wakes!
+      await hubService.sendMessage({
+        senderType: 'user',
+        content: '大家看一眼总群公告，不点名谁都不要抢答',
+      });
+      await waitForCondition(() => nodeService.readMessages({ limit: 10 }).messages.length === 1);
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      assert.equal(hubDispatches.length, 0);
+      assert.equal(nodeDispatches.length, 0);
+
+      // 2. Main Group explicit mention of Mac Friday (`agent:local:friday-high`) -> ONLY Mac Friday wakes!
+      await hubService.sendMessage({
+        senderType: 'user',
+        content: '@星期五 · high 请整理一下 Mac 端发布清单',
+        mentions: ['agent:local:friday-high'],
+      });
+      await waitForCondition(() => hubDispatches.length === 1);
+      await waitForCondition(() => nodeService.readMessages({ limit: 10 }).messages.length === 2);
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      assert.equal(hubDispatches.length, 1);
+      assert.equal(nodeDispatches.length, 0);
+
+      // 3. Main Group explicit mention of Win Friday (`agent:node-win-peer:_friday`, sessionless!) -> ONLY Win Friday wakes!
+      await hubService.sendMessage({
+        senderType: 'user',
+        content: '@Win 星期五 检查一下 Windows 显卡显存占用',
+        mentions: ['agent:node-win-peer:_friday'],
+      });
+      await waitForCondition(() => nodeDispatches.length === 1);
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      assert.equal(nodeDispatches.length, 1);
+      assert.equal(nodeDispatches[0].taskId, '_friday');
+      assert.equal(hubDispatches.length, 1);
+
+      // 4. Local `system_fallback` on Windows Node -> wakes ONLY Win Friday, NOT Mac Friday!
+      await nodeService.postSystemFallback({
+        taskId: 'win-gpu-job',
+        taskTitle: 'Windows GPU 作业',
+        sessionId: 'win-crash-sess',
+        provider: 'codex',
+        content: 'Windows GPU 作业异常退出 (exit_code=1)',
+      });
+      await waitForCondition(() => nodeDispatches.length === 2);
+      await waitForCondition(() => hubService.readMessages({ limit: 10 }).messages.length === 4);
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      assert.equal(nodeDispatches.length, 2);
+      assert.equal(hubDispatches.length, 1);
+
+      // 5. Peer Friday-to-Friday DM (`local:_friday` <-> `node-win-peer:_friday`) succeeds with ZERO `SELF_DM_NOT_ALLOWED`
+      //    and wakes Win Friday cleanly!
+      const peerDm = await hubService.sendMessage({
+        senderType: 'owner',
+        taskId: '_friday',
+        sessionId: 'friday-mac-1',
+        toTaskId: '_friday',
+        toNodeId: 'node-win-peer',
+        toAgentId: '_friday',
+        content: 'Win 总控你好，同步一下今晚的双机联调窗口',
+      });
+      assert.equal(peerDm.channel.kind, 'dm');
+      await waitForCondition(() => nodeDispatches.length === 3);
+      assert.equal(nodeDispatches[2].taskId, '_friday');
+      assert.ok(nodeDispatches[2].prompt.includes('今晚的双机联调窗口'));
+    } finally {
+      hubSync.stop();
+      hubCoordinator.stop();
+      nodeCoordinator.stop();
+      nodeSync.stop();
+      await nodeServer.close().catch(() => undefined);
+      nodeStore.db.close();
+      hubStore.db.close();
     }
   });
 });

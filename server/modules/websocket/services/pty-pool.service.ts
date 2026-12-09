@@ -14,6 +14,9 @@ import {
   type AgyConversationStatusSummary,
 } from '@/modules/providers/index.js';
 import {
+  startClaudeSessionDriftTracker,
+} from '@/modules/websocket/services/claude-project-trust.js';
+import {
   createDec2026SyncCoalescer,
   type Dec2026SyncCoalescer,
   type Dec2026SyncEmitMeta,
@@ -110,6 +113,7 @@ export type PtySessionEntry = {
   lastOutputSentAt: number;
   syncCoalescer: Dec2026SyncCoalescer;
   cleanupTracker?: () => void;
+  checkClaudeSessionDrift?: () => void;
 };
 
 export type HotPtyEvictionReason = 'idle_ttl' | 'lru_cap';
@@ -424,6 +428,7 @@ export function cleanupSessionResources(session: PtySessionEntry | undefined): v
     }
   }
   session.onDataHooks.clear();
+  session.checkClaudeSessionDrift = undefined;
   if (!session.cleanupTracker) return;
   const cleanup = session.cleanupTracker;
   session.cleanupTracker = undefined;
@@ -634,6 +639,7 @@ export function isManagedPtyBusy(
   const now = options?.now ?? Date.now();
 
   if (session.provider === 'claude') {
+    session.checkClaudeSessionDrift?.();
     const nativeId = session.providerSessionId ?? session.sessionId ?? session.pendingClaudeSessionId;
     const pid =
       typeof session.pty.pid === 'number' && Number.isInteger(session.pty.pid) && session.pty.pid > 0
@@ -833,10 +839,61 @@ export function spawnManagedPtyEntry(options: SpawnManagedPtyOptions): {
       },
     }),
   };
+  const cleanupTrackers: Array<() => void> = [];
   if (agyLogFile) {
-    sessionEntry.cleanupTracker = startAgyLogSessionTracker(agyLogFile, (conversationId) => {
-      bindProviderSession(sessionEntry, conversationId);
+    cleanupTrackers.push(
+      startAgyLogSessionTracker(agyLogFile, (conversationId) => {
+        bindProviderSession(sessionEntry, conversationId);
+      }),
+    );
+  }
+  if (provider === 'claude' && pendingClaudeSessionId) {
+    const collectOtherClaudeSessionIds = (): Set<string> => {
+      const excluded = new Set<string>();
+      for (const [otherKey, other] of ptySessionsMap.entries()) {
+        if (otherKey === ptyKey || other.provider !== 'claude') continue;
+        for (const candidate of [other.providerSessionId, other.sessionId, other.pendingClaudeSessionId]) {
+          const clean = candidate?.trim().toLowerCase();
+          if (clean) excluded.add(clean);
+        }
+      }
+      return excluded;
+    };
+    const driftTracker = startClaudeSessionDriftTracker({
+      cwd: resolvedProjectPath,
+      claudeConfigDir: dependencies.claudeConfigDir,
+      pollIntervalMs: dependencies.claudeDriftPollIntervalMs,
+      getCurrentSessionId: () =>
+        sessionEntry.providerSessionId ?? sessionEntry.sessionId ?? sessionEntry.pendingClaudeSessionId,
+      getWindowStartMs: () => sessionEntry.lastDispatchedAt ?? sessionEntry.createdAt,
+      getExcludedSessionIds: collectOtherClaudeSessionIds,
+      isSessionOwnedElsewhere: (candidateId) => {
+        const owner = findManagedPtyBySessionId('claude', [candidateId]);
+        return Boolean(owner && owner[0] !== ptyKey);
+      },
+      onSessionDrifted: (realSessionId) => {
+        const previousId =
+          sessionEntry.providerSessionId ?? sessionEntry.sessionId ?? sessionEntry.pendingClaudeSessionId ?? '-';
+        sessionEntry.pendingClaudeSessionId = null;
+        console.log(
+          `[INFO] PTY rebound drifted Claude session ptyKey=${ptyKey} from=${previousId} to=${realSessionId}`,
+        );
+        bindProviderSession(sessionEntry, realSessionId);
+      },
     });
+    sessionEntry.checkClaudeSessionDrift = driftTracker.checkNow;
+    cleanupTrackers.push(driftTracker.stop);
+  }
+  if (cleanupTrackers.length > 0) {
+    sessionEntry.cleanupTracker = () => {
+      for (const stopTracker of cleanupTrackers) {
+        try {
+          stopTracker();
+        } catch {
+          // Best-effort tracker cleanup.
+        }
+      }
+    };
   }
   ptySessionsMap.set(ptyKey, sessionEntry);
   ensureHotPtySweeperStarted();

@@ -3,26 +3,21 @@ import {
   buildAgentParticipantKey,
   buildSessionParticipantKey,
   buildTaskParticipantKey,
-  formatOwnerSessionDisplayName,
   isCoordinatorAgentId,
   isProjectGroupChannelId,
   isSameParticipantNode,
   MAIN_GROUP_CHANNEL_ID,
-  OWNER_PARTICIPANT_KEY,
   OWNER_READER_ID,
   OWNER_TASK_ID,
-  parseGroupMemberIdTarget,
-  parseParticipantKey,
+  resolveProjectChannelRef,
   USER_PARTICIPANT_KEY,
 } from '@/modules/group-chat/channel-addressing.js';
 import type { GroupChatService } from '@/modules/group-chat/group-chat.service.js';
 import {
-  contentMentionsFullName,
-  extractInlineMentions,
-  matchLongestFullNameMentions,
-  messageMentionsOwner,
-  normalizeMentionToken,
-  stripMarkdownCodeForMentions,
+  isMainGroupNodeOwnedLocally,
+  messageMentionsLocalOwner,
+  parseStructuredMention,
+  type ParsedStructuredMention,
 } from '@/modules/group-chat/mention-parser.js';
 import { LOCAL_NODE_ID } from '@/modules/nodes/index.js';
 import type {
@@ -35,22 +30,6 @@ export { isSameParticipantNode };
 
 export const WAKE_TARGET_SEP = '::';
 const WAKE_AGENT_PREFIX = 'agent:';
-
-const OWNER_MENTION_ALIASES = new Set(['星期五', '_friday', 'friday']);
-const NON_MEMBER_MAIN_GROUP_MENTIONS = new Set([
-  '星期五',
-  '_friday',
-  'friday',
-  'user',
-  '用户',
-  '老板',
-  'boss',
-  'owner-user',
-  'human',
-  'all',
-  '全体',
-  '所有人',
-]);
 
 export type DmWakeTarget = {
   taskId: string;
@@ -108,152 +87,35 @@ export function getReaderIdForTarget(taskId: string, pinnedSessionId?: string, a
     : buildTaskParticipantKey(LOCAL_NODE_ID, taskId);
 }
 
-/** Returns true when an incoming main-group message should wake the pinned coordinator (`_friday`). */
-export function shouldWakeGroupOwner(message: GroupMessageRecord): boolean {
-  if (message.channelId && message.channelId !== MAIN_GROUP_CHANNEL_ID) return false;
-  if (message.senderType === 'owner') return false;
-  if (message.senderType === 'member' || message.senderType === 'system') return true;
-  if (message.senderType === 'user') {
-    return messageMentionsOwner(message);
-  }
-  return false;
-}
-
-function matchesOwnerSessionLabel(sessionLabel: string, lowerToken: string): boolean {
-  const labelLower = sessionLabel.trim().toLowerCase();
-  if (!labelLower) return false;
-  if (labelLower === lowerToken) return true;
-  if (
-    lowerToken === `星期五-${labelLower}`
-    || lowerToken === `friday-${labelLower}`
-    || lowerToken === `_friday-${labelLower}`
-  ) {
-    return true;
-  }
-  const strippedLabel = labelLower.replace(/^(?:星期五|_friday|friday)-/, '');
-  if (strippedLabel && strippedLabel !== labelLower) {
-    if (
-      lowerToken === `星期五-${strippedLabel}`
-      || lowerToken === `friday-${strippedLabel}`
-      || lowerToken === `_friday-${strippedLabel}`
-    ) {
-      return true;
-    }
-  }
-  return false;
-}
-
-function parseAgentMentionToken(token: string): { nodeId: string; agentId: string } | null {
-  const clean = token.trim().toLowerCase();
-  if (!clean.includes(':')) return null;
-  const parts = clean.split(':').map((p) => p.trim());
-  if (parts.length !== 3 || !parts[0] || !parts[1] || !parts[2]) return null;
-  if (parts[0] === 'agent') {
-    return { nodeId: parts[1], agentId: parts[2] };
-  }
-  if (parts[1] === 'agent') {
-    return { nodeId: parts[0], agentId: parts[2] };
-  }
-  return null;
-}
-
-function participantMatchesFullNameInContent(
-  participant: GroupChannelParticipant,
-  rawContent?: string | null,
-  knownMemberNames?: ReadonlyArray<string | null | undefined>,
-): string | null {
-  const sanitizedContent = stripMarkdownCodeForMentions(rawContent);
-  if (!sanitizedContent || !sanitizedContent.includes('@')) return null;
-  const names = [participant.label, participant.sessionLabel];
-  for (const name of names) {
-    const clean = name?.trim();
-    if (clean && contentMentionsFullName(sanitizedContent, clean, knownMemberNames)) {
-      return clean;
-    }
-  }
-  return null;
-}
-
-function participantMatchesMention(
-  participant: GroupChannelParticipant,
-  mentionTokens: Set<string>,
-  rawContent?: string | null,
-  assignedNodeIdOnHub?: string | null,
-  knownMemberNames?: ReadonlyArray<string | null | undefined>,
+/**
+ * Returns true when an incoming main-group message should wake THIS machine's coordinator (`_friday`).
+ * - Pure peer-node anti-collision rule: unmentioned main-group messages NEVER auto-wake any Friday.
+ * - `system_fallback` crash/loop alerts wake ONLY the local node's coordinator (`origin === 'local'`).
+ * - Any other message wakes THIS node's coordinator ONLY when `message.mentions` explicitly contains
+ *   a structured mention targeting this node's coordinator (`messageMentionsLocalOwner`).
+ */
+export function shouldWakeGroupOwner(
+  message: GroupMessageRecord,
+  options?: {
+    origin?: 'local' | 'upstream' | 'downstream';
+    assignedNodeIdOnHub?: string | null;
+    localCoordinatorAgentIds?: ReadonlySet<string> | ReadonlyArray<string>;
+  },
 ): boolean {
-  if (participantMatchesFullNameInContent(participant, rawContent, knownMemberNames)) {
-    return true;
+  if (message.channelId && message.channelId !== MAIN_GROUP_CHANNEL_ID) return false;
+  const origin = options?.origin ?? 'local';
+  if (message.kind === 'system_fallback') {
+    return origin === 'local';
   }
-  if (mentionTokens.size === 0) return false;
-  if (participant.agentId && mentionTokens.has(participant.agentId.trim().toLowerCase())) {
-    return true;
+  if (origin === 'local' && message.senderType === 'owner') {
+    return false;
   }
-  if (participant.sessionId && mentionTokens.has(participant.sessionId.toLowerCase())) {
-    return true;
-  }
-  if (participant.sessionLabel && mentionTokens.has(participant.sessionLabel.trim().toLowerCase())) {
-    return true;
-  }
-  if (participant.taskId && mentionTokens.has(participant.taskId.toLowerCase())) {
-    return true;
-  }
-  if (participant.label && mentionTokens.has(participant.label.trim().toLowerCase())) {
-    return true;
-  }
-  for (const token of mentionTokens) {
-    if (token.includes(':')) {
-      const parsedAgent = parseAgentMentionToken(token);
-      if (parsedAgent) {
-        if (
-          isSameParticipantNode(participant.nodeId, parsedAgent.nodeId, assignedNodeIdOnHub)
-          && participant.agentId?.trim().toLowerCase() === parsedAgent.agentId
-        ) {
-          return true;
-        }
-        continue;
-      }
-      if (token.startsWith('session:') || token.startsWith('task:')) {
-        const parsedKey = parseParticipantKey(token);
-        if (
-          parsedKey
-          && parsedKey.taskId
-          && participant.taskId
-          && isSameParticipantNode(participant.nodeId, parsedKey.nodeId, assignedNodeIdOnHub)
-          && parsedKey.taskId.toLowerCase() === participant.taskId.toLowerCase()
-          && (!parsedKey.sessionId || parsedKey.sessionId.toLowerCase() === participant.sessionId?.toLowerCase())
-        ) {
-          return true;
-        }
-        continue;
-      }
-      const parsed = parseGroupMemberIdTarget(token);
-      if (
-        parsed
-        && participant.taskId
-        && isSameParticipantNode(participant.nodeId, parsed.nodeId, assignedNodeIdOnHub)
-        && parsed.taskId.toLowerCase() === participant.taskId.toLowerCase()
-        && (!parsed.sessionId || parsed.sessionId.toLowerCase() === participant.sessionId?.toLowerCase())
-      ) {
-        return true;
-      }
-    }
-    if (participant.taskId === OWNER_TASK_ID && participant.sessionLabel && matchesOwnerSessionLabel(participant.sessionLabel, token)) {
-      return true;
-    }
-  }
-  if (participant.kind === 'owner' || participant.taskId === OWNER_TASK_ID) {
-    for (const alias of OWNER_MENTION_ALIASES) {
-      if (mentionTokens.has(alias)) return true;
-    }
-  }
-  return false;
+  return messageMentionsLocalOwner(message, options);
 }
 
+/** Returns true when a channel participant represents a node's coordinator (`总控` / `_friday`). */
 export function isOwnerParticipant(participant: GroupChannelParticipant): boolean {
-  return (
-    participant.kind === 'owner'
-    || (participant.taskId === OWNER_TASK_ID && (participant.nodeId === LOCAL_NODE_ID || participant.nodeId === 'hub'))
-  );
+  return participant.kind === 'owner' || participant.taskId === OWNER_TASK_ID;
 }
 
 export function isAgentToAgentDm(channel: GroupChannelRecord): boolean {
@@ -263,10 +125,117 @@ export function isAgentToAgentDm(channel: GroupChannelRecord): boolean {
   return channel.participants.every((participant) => participant.kind === 'task' || participant.kind === 'session');
 }
 
+type MentionPerspectiveContext = {
+  origin: 'local' | 'upstream' | 'downstream';
+  assignedNodeIdOnHub: string | null;
+  channelIsNodeLocalPerspective: boolean;
+  messageNodeId?: string | null;
+};
+
 /**
- * Resolves the local wake target(s) (`{ taskId, sessionId? }`) for a newly persisted DM message.
- * Strictly forbids self-wakeup (allowing parallel sessions under the same task to DM each other),
- * pins exact `sessionId` for session-level participants, and respects cross-node ownership.
+ * Normalizes a structured mention's `nodeId` into the channel's participant namespace so
+ * `'local'` on Hub never falsely collides with `'local'` on a paired Node (and vice versa).
+ */
+function resolveMentionNodeInChannelPerspective(
+  mentionNodeId: string,
+  ctx: MentionPerspectiveContext,
+): string {
+  const target = mentionNodeId.trim().toLowerCase();
+  const assigned = ctx.assignedNodeIdOnHub?.trim() || '';
+  const assignedLower = assigned.toLowerCase();
+
+  if (ctx.origin === 'downstream') {
+    // Downstream messages arrive from Hub where `'local'` / `'hub'` denote Hub and `assigned` denotes THIS node.
+    if (ctx.channelIsNodeLocalPerspective) {
+      if (target === LOCAL_NODE_ID || target === 'hub') return 'hub';
+      if (assignedLower && target === assignedLower) return LOCAL_NODE_ID;
+      return mentionNodeId.trim();
+    }
+    if (target === 'hub') return LOCAL_NODE_ID;
+    return mentionNodeId.trim();
+  }
+
+  if (ctx.origin === 'upstream') {
+    // Upstream messages arrive on Hub from a remote node (`messageNodeId`), where `'hub'` denotes Hub (`'local'`)
+    // and `'local'` denotes the sending remote node (`messageNodeId`).
+    if (target === 'hub') return LOCAL_NODE_ID;
+    if (target === LOCAL_NODE_ID) {
+      const senderRemote = ctx.messageNodeId?.trim();
+      return senderRemote && senderRemote !== LOCAL_NODE_ID ? senderRemote : LOCAL_NODE_ID;
+    }
+    return mentionNodeId.trim();
+  }
+
+  // `origin === 'local'`:
+  if (assigned) {
+    if (ctx.channelIsNodeLocalPerspective) {
+      if (target === LOCAL_NODE_ID || target === assignedLower) return LOCAL_NODE_ID;
+      if (target === 'hub') return 'hub';
+      return mentionNodeId.trim();
+    }
+    // Channel in Hub perspective (e.g. cross-node DM where self uses `assigned` and Hub uses `'local'`).
+    if (target === LOCAL_NODE_ID || target === assignedLower) return assigned;
+    if (target === 'hub') return LOCAL_NODE_ID;
+    return mentionNodeId.trim();
+  }
+
+  if (target === 'hub') return LOCAL_NODE_ID;
+  return mentionNodeId.trim();
+}
+
+function participantMatchesStructuredMention(
+  participant: GroupChannelParticipant,
+  parsed: Exclude<ParsedStructuredMention, { kind: 'all' } | { kind: 'user' }>,
+  ctx: MentionPerspectiveContext,
+): boolean {
+  const effectiveMentionNode = resolveMentionNodeInChannelPerspective(parsed.nodeId, ctx).toLowerCase();
+  const participantNode = (participant.nodeId?.trim() || LOCAL_NODE_ID).toLowerCase();
+  const assignedLower = ctx.assignedNodeIdOnHub?.trim().toLowerCase() || '';
+  const nodeMatches = effectiveMentionNode === participantNode
+    || (ctx.channelIsNodeLocalPerspective
+      && effectiveMentionNode === LOCAL_NODE_ID
+      && Boolean(assignedLower)
+      && participantNode === assignedLower);
+  if (!nodeMatches) {
+    return false;
+  }
+
+  if (parsed.kind === 'agent') {
+    if (participant.agentId?.trim().toLowerCase() === parsed.agentId.toLowerCase()) {
+      return true;
+    }
+    // Coordinator fallback when participant has no `agentId` stored (e.g. legacy `task:<node>:_friday`).
+    if (
+      parsed.agentId === OWNER_TASK_ID
+      && !participant.agentId
+      && isOwnerParticipant(participant)
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  if (parsed.kind === 'session') {
+    if (!participant.taskId || participant.taskId.toLowerCase() !== parsed.taskId.toLowerCase()) {
+      return false;
+    }
+    if (participant.sessionId) {
+      return participant.sessionId.toLowerCase() === parsed.sessionId.toLowerCase();
+    }
+    return false;
+  }
+
+  // `parsed.kind === 'task'`:
+  return Boolean(
+    participant.taskId && participant.taskId.toLowerCase() === parsed.taskId.toLowerCase(),
+  );
+}
+
+/**
+ * Resolves the local wake target(s) (`{ taskId, sessionId?, agentId? }`) for a newly persisted DM message.
+ * Strictly forbids self-wakeup (allowing parallel sessions under the same task and peer Fridays across nodes
+ * to DM each other), pins exact `sessionId` for session-level participants, and uses pure structured mentions
+ * when a human user interjects in a two-agent DM.
  */
 export function resolveDmWakeTargets(options: {
   message: GroupMessageRecord;
@@ -294,18 +263,39 @@ export function resolveDmWakeTargets(options: {
       : LOCAL_NODE_ID;
   }
 
+  const channelIsNodeLocalPerspective = Boolean(
+    assignedNodeIdOnHub
+    && (localNodeIdInChannel === LOCAL_NODE_ID
+      || channel.participants.some((p) => p.kind !== 'user' && p.nodeId === 'hub')),
+  );
+
   const senderKeys = new Set<string>();
   if (message.senderType === 'user') {
     senderKeys.add(USER_PARTICIPANT_KEY);
   } else if (message.senderType === 'owner') {
-    senderKeys.add(OWNER_PARTICIPANT_KEY);
+    const senderNodeInChannel = origin === 'local'
+      ? localNodeIdInChannel
+      : (origin === 'downstream'
+          ? (channelIsNodeLocalPerspective ? 'hub' : LOCAL_NODE_ID)
+          : (message.nodeId?.trim() || LOCAL_NODE_ID));
     if (message.sessionId) {
-      senderKeys.add(buildSessionParticipantKey(LOCAL_NODE_ID, OWNER_TASK_ID, message.sessionId));
+      senderKeys.add(buildSessionParticipantKey(senderNodeInChannel, OWNER_TASK_ID, message.sessionId));
+    } else {
+      senderKeys.add(buildTaskParticipantKey(senderNodeInChannel, OWNER_TASK_ID));
+    }
+    for (const p of channel.participants) {
+      if (!isOwnerParticipant(p) || p.nodeId !== senderNodeInChannel) continue;
+      if (message.sessionId && p.sessionId && p.sessionId.toLowerCase() !== message.sessionId.toLowerCase()) {
+        continue;
+      }
+      senderKeys.add(p.key);
     }
   } else if (message.taskId) {
     const senderNodeInChannel = origin === 'local'
       ? localNodeIdInChannel
-      : (message.nodeId || LOCAL_NODE_ID);
+      : (origin === 'downstream'
+          ? (channelIsNodeLocalPerspective ? 'hub' : LOCAL_NODE_ID)
+          : (message.nodeId?.trim() || LOCAL_NODE_ID));
     if (message.sessionId) {
       senderKeys.add(buildSessionParticipantKey(senderNodeInChannel, message.taskId, message.sessionId));
     } else {
@@ -319,35 +309,29 @@ export function resolveDmWakeTargets(options: {
       participant.kind !== 'user' && typeof participant.taskId === 'string' && participant.taskId.trim().length > 0,
   );
 
-  // When a user interjects in a two-agent DM and explicitly @mentions one participant,
-  // wake only the mentioned participant(s); otherwise wake all local agent participants.
+  // When a user interjects in a two-agent DM and passes explicit structured mentions targeting
+  // one participant, wake only the mentioned participant(s); otherwise wake all local agent participants.
   let allowedKeys: Set<string> | null = null;
   if (message.senderType === 'user' && allAgentParticipants.length >= 2) {
-    const sanitizedContent = stripMarkdownCodeForMentions(message.content);
-    const consumedInlinePrefixes = new Set<string>();
-    for (const participant of allAgentParticipants) {
-      const matchedFullName = participantMatchesFullNameInContent(participant, sanitizedContent);
-      if (matchedFullName && /\s/.test(matchedFullName)) {
-        const firstWord = matchedFullName.split(/\s+/)[0]?.trim().toLowerCase();
-        if (firstWord) consumedInlinePrefixes.add(firstWord);
+    const structuredTargets = message.mentions
+      .map(parseStructuredMention)
+      .filter(
+        (m): m is Exclude<ParsedStructuredMention, { kind: 'all' } | { kind: 'user' }> =>
+          m !== null && m.kind !== 'all' && m.kind !== 'user',
+      );
+    if (structuredTargets.length > 0) {
+      const mentionCtx: MentionPerspectiveContext = {
+        origin,
+        assignedNodeIdOnHub,
+        channelIsNodeLocalPerspective,
+        messageNodeId: message.nodeId,
+      };
+      const explicitlyMentioned = allAgentParticipants.filter((p) =>
+        structuredTargets.some((parsed) => participantMatchesStructuredMention(p, parsed, mentionCtx)),
+      );
+      if (explicitlyMentioned.length > 0) {
+        allowedKeys = new Set(explicitlyMentioned.map((p) => p.key));
       }
-    }
-    const mentionTokens = new Set<string>();
-    for (const token of message.mentions) {
-      const normalized = normalizeMentionToken(token);
-      if (normalized) mentionTokens.add(normalized);
-    }
-    for (const token of extractInlineMentions(sanitizedContent)) {
-      const normalized = normalizeMentionToken(token);
-      if (normalized && !consumedInlinePrefixes.has(normalized)) {
-        mentionTokens.add(normalized);
-      }
-    }
-    const explicitlyMentioned = allAgentParticipants.filter((p) =>
-      participantMatchesMention(p, mentionTokens, sanitizedContent, assignedNodeIdOnHub),
-    );
-    if (explicitlyMentioned.length > 0) {
-      allowedKeys = new Set(explicitlyMentioned.map((p) => p.key));
     }
   }
 
@@ -417,10 +401,13 @@ export function isTargetStillInProjectChannel(
 }
 
 /**
- * Resolves local wake target(s) for a project-scoped group chat (`project:<nodeId>:<taskId>`):
- * - When explicit `@`mentions match one or more project members, wakes ONLY those matched members;
- * - When the boss (`user`) or a worker (`member`) posts without `@`mentioning anyone specific,
- *   defaults to waking the project's `pm` (falling back to any `_friday`/owner participant in the channel);
+ * Resolves local wake target(s) for a project-scoped group chat (`project:<uuid>`):
+ * - Pure structured mentions ONLY (`message.mentions`); body `@name` text NEVER triggers wakeups.
+ * - `mentions` containing `'all'` wakes all non-sender local participants.
+ * - Explicit structured mentions (`agent:...`, `session:...`, `task:...`, `<nodeId>:<taskId>:<sessionId>`)
+ *   wake ONLY those matched local participants.
+ * - Completely unmentioned non-PM/non-owner messages default to waking the project's `pm`
+ *   (falling back to the project owning node's coordinator, then any coordinator participant in the channel).
  * - Strictly forbids self-wakeup and keeps unmentioned PM/owner replies silent to prevent loops.
  */
 export function resolveProjectGroupWakeTargets(options: {
@@ -438,6 +425,12 @@ export function resolveProjectGroupWakeTargets(options: {
 
   const normalizedTargetNodeId = targetNodeId?.trim() || '';
   const normalizedAssignedNodeId = assignedNodeIdOnHub?.trim() || '';
+  const channelIsNodeLocalPerspective =
+    normalizedTargetNodeId === LOCAL_NODE_ID
+    || channel.projectNodeId === LOCAL_NODE_ID
+    || channel.projectNodeId === 'hub'
+    || channel.participants.some((p) => p.kind !== 'user' && p.nodeId === 'hub');
+
   const allowedNodeIds = new Set<string>();
   if (origin === 'downstream') {
     if (normalizedTargetNodeId) {
@@ -446,13 +439,6 @@ export function resolveProjectGroupWakeTargets(options: {
     if (normalizedAssignedNodeId) {
       allowedNodeIds.add(normalizedAssignedNodeId);
     }
-    // When the channel is already in Node-local perspective (`targetNodeId === 'local'`,
-    // local/hub projectNodeId, or Hub members already rewritten to `'hub'`), `'local'` belongs to this node.
-    const channelIsNodeLocalPerspective =
-      normalizedTargetNodeId === LOCAL_NODE_ID
-      || channel.projectNodeId === LOCAL_NODE_ID
-      || channel.projectNodeId === 'hub'
-      || channel.participants.some((p) => p.kind !== 'user' && p.nodeId === 'hub');
     if (channelIsNodeLocalPerspective) {
       allowedNodeIds.add(LOCAL_NODE_ID);
     }
@@ -470,6 +456,12 @@ export function resolveProjectGroupWakeTargets(options: {
   );
   if (allAgentParticipants.length === 0) return [];
 
+  const senderNodeInChannel = origin === 'local'
+    ? (channelIsNodeLocalPerspective ? LOCAL_NODE_ID : (normalizedAssignedNodeId || LOCAL_NODE_ID))
+    : (origin === 'downstream'
+        ? (channelIsNodeLocalPerspective ? 'hub' : LOCAL_NODE_ID)
+        : (message.nodeId?.trim() || LOCAL_NODE_ID));
+
   const isSenderParticipant = (participant: GroupChannelParticipant & { taskId: string }): boolean => {
     if (message.senderType === 'user') return false;
     if (message.sessionId && participant.sessionId) {
@@ -479,65 +471,55 @@ export function resolveProjectGroupWakeTargets(options: {
     if (message.sessionId && !participant.sessionId && participant.agentId) {
       return false;
     }
+    const sameSenderNode = (participant.nodeId?.trim() || LOCAL_NODE_ID).toLowerCase() === senderNodeInChannel.toLowerCase();
+    if (!sameSenderNode) {
+      return false;
+    }
     if (message.taskId && participant.taskId === message.taskId && !participant.sessionId) {
       return !message.sessionId;
     }
-    if (message.senderType === 'owner' && participant.taskId === OWNER_TASK_ID && !message.sessionId) {
+    if (message.senderType === 'owner' && isOwnerParticipant(participant) && !message.sessionId) {
       return true;
     }
     return false;
   };
 
-  const sanitizedContent = stripMarkdownCodeForMentions(message.content);
-  const allKnownParticipantNames = channel.participants.flatMap((participant) => [
-    participant.label,
-    participant.sessionLabel,
-  ]);
-  const consumedInlinePrefixes = new Set<string>();
-  for (const participant of allAgentParticipants) {
-    const matchedFullName = participantMatchesFullNameInContent(
-      participant,
-      sanitizedContent,
-      allKnownParticipantNames,
-    );
-    if (matchedFullName && /\s/.test(matchedFullName)) {
-      const firstWord = matchedFullName.split(/\s+/)[0]?.trim().toLowerCase();
-      if (firstWord) consumedInlinePrefixes.add(firstWord);
-    }
-  }
+  const parsedMentions = Array.isArray(message.mentions)
+    ? message.mentions
+      .map(parseStructuredMention)
+      .filter((m): m is ParsedStructuredMention => m !== null)
+    : [];
 
-  const mentionTokens = new Set<string>();
-  for (const token of message.mentions) {
-    const normalized = normalizeMentionToken(token);
-    if (normalized) mentionTokens.add(normalized);
-  }
-  for (const token of extractInlineMentions(sanitizedContent)) {
-    const normalized = normalizeMentionToken(token);
-    if (normalized && !consumedInlinePrefixes.has(normalized)) {
-      mentionTokens.add(normalized);
-    }
-  }
+  const hasAllMention = parsedMentions.some((m) => m.kind === 'all');
+  const targetMentions = parsedMentions.filter(
+    (m): m is Exclude<ParsedStructuredMention, { kind: 'all' } | { kind: 'user' }> =>
+      m.kind !== 'all' && m.kind !== 'user',
+  );
+  const hasUserOnlyMention = !hasAllMention && targetMentions.length === 0 && parsedMentions.some((m) => m.kind === 'user');
+  const hasAnyStructuredMention = hasAllMention || targetMentions.length > 0 || hasUserOnlyMention;
 
-  const hasAnyMentionSignal = mentionTokens.size > 0 || consumedInlinePrefixes.size > 0;
+  const mentionCtx: MentionPerspectiveContext = {
+    origin,
+    assignedNodeIdOnHub,
+    channelIsNodeLocalPerspective,
+    messageNodeId: message.nodeId,
+  };
+
   let selectedParticipants: Array<GroupChannelParticipant & { taskId: string }> = [];
-  if (hasAnyMentionSignal) {
+  if (hasAllMention) {
+    selectedParticipants = allAgentParticipants.filter((participant) => !isSenderParticipant(participant));
+  } else if (targetMentions.length > 0) {
     selectedParticipants = allAgentParticipants.filter(
       (participant) =>
         !isSenderParticipant(participant)
-        && participantMatchesMention(
-          participant,
-          mentionTokens,
-          sanitizedContent,
-          assignedNodeIdOnHub,
-          allKnownParticipantNames,
-        ),
+        && targetMentions.some((parsed) => participantMatchesStructuredMention(participant, parsed, mentionCtx)),
     );
   }
 
   if (selectedParticipants.length === 0) {
-    // If the message explicitly mentioned someone (e.g. a remote member not on this node or unknown),
-    // still fall back to PM ONLY when no mention tokens were present at all (avoid waking PM when boss @'d a remote dev).
-    if (hasAnyMentionSignal) {
+    // If the message explicitly carried structured mentions (e.g. a remote teammate or `user:local`),
+    // never fall back to waking PM.
+    if (hasAnyStructuredMention) {
       return [];
     }
     const senderIsPm = allAgentParticipants.some(
@@ -552,22 +534,25 @@ export function resolveProjectGroupWakeTargets(options: {
     if (pmParticipants.length > 0) {
       selectedParticipants = pmParticipants;
     } else {
-      const ownerFallback = allAgentParticipants.filter(
+      const ownerParticipants = allAgentParticipants.filter(
         (participant) => !isSenderParticipant(participant) && isOwnerParticipant(participant),
       );
-      selectedParticipants = ownerFallback;
+      const projectRef = resolveProjectChannelRef(channel);
+      const owningNodeOwners = projectRef
+        ? ownerParticipants.filter((p) =>
+            (p.nodeId?.trim() || LOCAL_NODE_ID).toLowerCase() === projectRef.projectNodeId.trim().toLowerCase(),
+          )
+        : [];
+      selectedParticipants = owningNodeOwners.length > 0 ? owningNodeOwners : ownerParticipants;
     }
   }
 
   const isParticipantOwnedLocally = (participant: GroupChannelParticipant & { taskId: string }): boolean => {
     const pNodeId = participant.nodeId?.trim() || '';
     const agentId = participant.agentId?.trim() || '';
-    // Insurance #1: explicit nodeId match (supporting `LOCAL_NODE_ID` <-> `assignedNodeIdOnHub` equivalence).
     if (pNodeId && allowedNodeIds.has(pNodeId)) {
       return true;
     }
-    // Insurance #2: local `workbench_agents` table confirmation (heals legacy/cold-start dirty remote nodeIds
-    // while strictly refusing to hijack explicit `'hub'` members or remote agents absent from this node).
     if (agentId && hasLocalAgent && pNodeId !== 'hub' && hasLocalAgent(agentId)) {
       return true;
     }
@@ -583,9 +568,7 @@ export function resolveProjectGroupWakeTargets(options: {
     const latestAgentSession = !participantSession && agentId
       ? resolveAgentSessionId?.(agentId)?.trim() || undefined
       : undefined;
-    const sessionId =
-      (participant.kind === 'session' ? participantSession : participantSession)
-      || latestAgentSession;
+    const sessionId = participantSession || latestAgentSession;
     const dedupeKey = buildWakeTargetKey(participant.taskId, sessionId, agentId);
     if (!seen.has(dedupeKey)) {
       seen.add(dedupeKey);
@@ -602,14 +585,13 @@ export function resolveProjectGroupWakeTargets(options: {
 
 /**
  * Resolves local wake targets when the human operator (`senderType === 'user'`) explicitly
- * `@`mentions one or more members inside the Main Group (`channelId === 'group'`).
+ * passes structured mention IDs in `message.mentions` inside the Main Group (`channelId === 'group'`).
  *
- * Strictly returns `[]` for non-user senders (`member` / `owner` / `system`) so ordinary
- * agents posting in the Main Group can NEVER auto-wake other ordinary members.
- *
- * Matches `memberId` (`<nodeId>:<taskId>:<sessionId>`), canonical keys
- * (`session:<nodeId>:<taskId>:<sessionId>` / `task:<nodeId>:<taskId>`), `sessionId`,
- * `taskId`, `@handle`, `sessionLabel`, and `taskTitle`.
+ * - Pure structured mentions ONLY (`agent:...`, `session:...`, `task:...`, `<nodeId>:<taskId>:<sessionId>`).
+ * - `all` and `user:local` and legacy bare names are ignored (unmentioned messages wake NOBODY).
+ * - Enforces strict cross-node Main Group ownership (`isMainGroupNodeOwnedLocally`) so Hub's `local`
+ *   NEVER wakes a paired Node and a paired Node's `local` NEVER wakes Hub.
+ * - Peer-equal coordinators: both sessioned and sessionless local coordinators (`总控`) are resolved cleanly.
  */
 export async function resolveMainGroupUserMentionTargets(options: {
   message: GroupMessageRecord;
@@ -621,40 +603,16 @@ export async function resolveMainGroupUserMentionTargets(options: {
   const { message, origin, assignedNodeIdOnHub, listLocalMembers, listLocalAgents } = options;
   if ((message.channelId || MAIN_GROUP_CHANNEL_ID) !== MAIN_GROUP_CHANNEL_ID) return [];
   if (message.senderType !== 'user') return [];
-  // Upstream messages from remote nodes never represent Hub user pings, and on Hub local user pings have origin='local'.
-  if (origin === 'upstream') return [];
 
-  const sanitizedContent = stripMarkdownCodeForMentions(message.content);
-  const explicitTokens: string[] = [];
-  const inlineTokens: string[] = [];
-  const seenExplicit = new Set<string>();
-  const seenInline = new Set<string>();
-  for (const raw of message.mentions) {
-    const cleaned = raw.trim().replace(/^@+/, '');
-    if (!cleaned) continue;
-    const lower = cleaned.toLowerCase();
-    if (NON_MEMBER_MAIN_GROUP_MENTIONS.has(lower) || seenExplicit.has(lower)) continue;
-    seenExplicit.add(lower);
-    explicitTokens.push(cleaned);
-  }
-  for (const raw of extractInlineMentions(sanitizedContent)) {
-    const cleaned = raw.trim().replace(/^@+/, '');
-    if (!cleaned) continue;
-    const lower = cleaned.toLowerCase();
-    if (NON_MEMBER_MAIN_GROUP_MENTIONS.has(lower) || seenExplicit.has(lower) || seenInline.has(lower)) continue;
-    seenInline.add(lower);
-    inlineTokens.push(cleaned);
-  }
-  if (explicitTokens.length === 0 && inlineTokens.length === 0 && !sanitizedContent.includes('@')) return [];
-
-  // Determine which nodeId namespace belongs to THIS machine for explicit node-qualified mentions.
-  // - On Hub/standalone (`origin === 'local'`): owns `'local'`.
-  // - On a paired remote Node receiving Hub's downstream user ping (`origin === 'downstream'`): owns `assignedNodeIdOnHub`.
-  const ownedNodeId = origin === 'downstream'
-    ? (assignedNodeIdOnHub?.trim() || '')
-    : LOCAL_NODE_ID;
-  if (!ownedNodeId) return [];
-  const ownedNodeLower = ownedNodeId.toLowerCase();
+  const parsedMentions = Array.isArray(message.mentions)
+    ? message.mentions
+      .map(parseStructuredMention)
+      .filter(
+        (m): m is Exclude<ParsedStructuredMention, { kind: 'all' } | { kind: 'user' }> =>
+          m !== null && m.kind !== 'all' && m.kind !== 'user',
+      )
+    : [];
+  if (parsedMentions.length === 0) return [];
 
   let localSnapshot: Awaited<ReturnType<GroupChatService['listLocalMembers']>> | null = null;
   const ensureLocalSnapshot = async () => {
@@ -684,9 +642,6 @@ export async function resolveMainGroupUserMentionTargets(options: {
 
   const addTarget = (target: DmWakeTarget) => {
     if (!target.taskId) return;
-    // Generic task-level `_friday` is handled by `shouldWakeGroupOwner`; here we only emit
-    // explicit session-level `_friday` targets (e.g. `local:_friday:<sid>` or `@星期五-high`).
-    if (target.taskId === OWNER_TASK_ID && !target.sessionId) return;
     if (target.sessionId) {
       const key = buildWakeTargetKey(target.taskId, target.sessionId).toLowerCase();
       if (!seenSessionKeys.has(key)) {
@@ -710,12 +665,15 @@ export async function resolveMainGroupUserMentionTargets(options: {
 
   const resolveTargetForLocalAgent = async (
     agent: WakeupRoutingAgentRecord,
-  ): Promise<DmWakeTarget | null> => {
+  ): Promise<DmWakeTarget> => {
     const isCoord = isCoordinatorAgentId(agent.id, { role: agent.role, nodeId: LOCAL_NODE_ID });
     const sessionId = agent.sessionId?.trim() || undefined;
     if (isCoord) {
-      if (origin !== 'local' || !sessionId) return null;
-      return { taskId: OWNER_TASK_ID, sessionId };
+      return {
+        taskId: OWNER_TASK_ID,
+        ...(sessionId ? { sessionId } : {}),
+        agentId: agent.id,
+      };
     }
     if (sessionId) {
       const snapshot = await ensureLocalSnapshot();
@@ -723,222 +681,80 @@ export async function resolveMainGroupUserMentionTargets(options: {
         (m) => m.sessionId?.trim().toLowerCase() === sessionId.toLowerCase(),
       );
       if (matchedMember) {
-        return { taskId: matchedMember.taskId, sessionId: matchedMember.sessionId ?? sessionId, agentId: agent.id };
+        return {
+          taskId: matchedMember.taskId,
+          sessionId: matchedMember.sessionId ?? sessionId,
+          agentId: agent.id,
+        };
       }
     }
     return { taskId: agent.id, ...(sessionId ? { sessionId } : {}), agentId: agent.id };
   };
 
-  const consumedInlinePrefixes = new Set<string>();
-  const recordConsumedPrefix = (matchedName: string) => {
-    if (/\s/.test(matchedName)) {
-      const firstWord = matchedName.split(/\s+/)[0]?.trim().toLowerCase();
-      if (firstWord) consumedInlinePrefixes.add(firstWord);
+  for (const parsed of parsedMentions) {
+    if (!isMainGroupNodeOwnedLocally(parsed.nodeId, origin, assignedNodeIdOnHub)) {
+      continue;
     }
-  };
 
-  // 0. Full-name body matching (handles spaced display names like `@Win 验收 2 号` / `@工程 1 号` / `@星期五 · high`
-  //    outside Markdown code blocks, respecting CJK & ASCII word boundaries).
-  if (sanitizedContent.includes('@')) {
-    const snapshot = await ensureLocalSnapshot();
-    const localAgents = ensureLocalAgents();
-    const allMainGroupNames: string[] = [];
-    for (const member of snapshot.members) {
-      if (member.taskId === OWNER_TASK_ID) {
-        if (origin === 'local' && member.sessionId && member.sessionLabel?.trim()) {
-          allMainGroupNames.push(member.sessionLabel.trim());
-          allMainGroupNames.push(formatOwnerSessionDisplayName(member.sessionLabel));
-        }
+    if (parsed.kind === 'agent') {
+      const matchedAgent = ensureLocalAgents().find(
+        (a) => a.id.trim().toLowerCase() === parsed.agentId.toLowerCase(),
+      );
+      if (matchedAgent) {
+        addTarget(await resolveTargetForLocalAgent(matchedAgent));
         continue;
       }
-      if (member.sessionLabel?.trim()) allMainGroupNames.push(member.sessionLabel.trim());
-      if (member.taskTitle?.trim()) allMainGroupNames.push(member.taskTitle.trim());
-    }
-    for (const unassigned of snapshot.unassignedTasks) {
-      if (unassigned.taskId !== OWNER_TASK_ID && unassigned.taskTitle?.trim()) {
-        allMainGroupNames.push(unassigned.taskTitle.trim());
-      }
-    }
-    for (const agent of localAgents) {
-      if (agent.name?.trim()) allMainGroupNames.push(agent.name.trim());
-    }
-    const matchedNames = matchLongestFullNameMentions(sanitizedContent, allMainGroupNames);
-
-    for (const member of snapshot.members) {
-      if (member.taskId === OWNER_TASK_ID) {
-        if (origin !== 'local' || !member.sessionId) continue;
-        const ownerCandidates = [
-          member.sessionLabel ? formatOwnerSessionDisplayName(member.sessionLabel) : '',
-          member.sessionLabel?.trim() || '',
-        ].filter(Boolean);
-        for (const candidate of ownerCandidates) {
-          if (matchedNames.has(candidate.toLowerCase())) {
-            addTarget({ taskId: OWNER_TASK_ID, sessionId: member.sessionId });
-            recordConsumedPrefix(candidate);
-            break;
-          }
-        }
+      if (parsed.agentId === OWNER_TASK_ID) {
+        addTarget({ taskId: OWNER_TASK_ID, agentId: OWNER_TASK_ID });
         continue;
       }
-      const label = member.sessionLabel?.trim() || '';
-      if (label && matchedNames.has(label.toLowerCase())) {
-        addTarget({ taskId: member.taskId, ...(member.sessionId ? { sessionId: member.sessionId } : {}) });
-        recordConsumedPrefix(label);
-        continue;
-      }
-      const title = member.taskTitle?.trim() || '';
-      if (title && matchedNames.has(title.toLowerCase())) {
-        addTarget({ taskId: member.taskId, ...(member.sessionId ? { sessionId: member.sessionId } : {}) });
-        recordConsumedPrefix(title);
-      }
-    }
-    for (const unassigned of snapshot.unassignedTasks) {
-      if (unassigned.taskId === OWNER_TASK_ID) continue;
-      const title = unassigned.taskTitle?.trim() || '';
-      if (title && matchedNames.has(title.toLowerCase())) {
-        addTarget({ taskId: unassigned.taskId });
-        recordConsumedPrefix(title);
-      }
-    }
-    for (const agent of localAgents) {
-      const agentName = agent.name?.trim() || '';
-      if (!agentName || !matchedNames.has(agentName.toLowerCase())) continue;
-      const target = await resolveTargetForLocalAgent(agent);
-      if (target) {
-        addTarget(target);
-        recordConsumedPrefix(agentName);
-      }
-    }
-  }
-
-  const rawTokens = [
-    ...explicitTokens,
-    ...inlineTokens.filter((token) => !consumedInlinePrefixes.has(token.toLowerCase())),
-  ];
-
-  for (const token of rawTokens) {
-    const lowerToken = token.toLowerCase();
-
-    // 1. Structured agent key (`agent:<nodeId>:<agentId>` or `<nodeId>:agent:<agentId>`):
-    //    must be parsed BEFORE `parseGroupMemberIdTarget` so it is never split into `nodeId = 'agent'`.
-    const effectiveAssignedNodeId = origin === 'downstream' ? assignedNodeIdOnHub : null;
-    if (token.includes(':')) {
-      const parsedAgent = parseAgentMentionToken(token);
-      if (parsedAgent) {
-        if (isSameParticipantNode(parsedAgent.nodeId, ownedNodeLower, effectiveAssignedNodeId)) {
-          const matchedAgent = ensureLocalAgents().find(
-            (a) => a.id.trim().toLowerCase() === parsedAgent.agentId,
-          );
-          if (matchedAgent) {
-            const target = await resolveTargetForLocalAgent(matchedAgent);
-            if (target) addTarget(target);
-          } else {
-            const snapshot = await ensureLocalSnapshot();
-            const matchedMember = snapshot.members.find(
-              (m) =>
-                m.taskId.toLowerCase() === parsedAgent.agentId
-                || m.sessionLabel?.trim().toLowerCase() === parsedAgent.agentId,
-            );
-            if (matchedMember) {
-              addTarget({
-                taskId: matchedMember.taskId,
-                ...(matchedMember.sessionId ? { sessionId: matchedMember.sessionId } : {}),
-                agentId: parsedAgent.agentId,
-              });
-            } else if (parsedAgent.agentId !== OWNER_TASK_ID) {
-              addTarget({ taskId: parsedAgent.agentId, agentId: parsedAgent.agentId });
-            }
-          }
-        }
-        continue;
-      }
-    }
-
-    // 2. Canonical participant key (`session:<nodeId>:<taskId>:<sessionId>` or `task:<nodeId>:<taskId>`).
-    if (lowerToken.startsWith('session:') || lowerToken.startsWith('task:')) {
-      const parsed = parseParticipantKey(token);
-      if (parsed && parsed.taskId && isSameParticipantNode(parsed.nodeId, ownedNodeLower, effectiveAssignedNodeId)) {
+      const snapshot = await ensureLocalSnapshot();
+      const matchedMember = snapshot.members.find(
+        (m) =>
+          m.agentId?.trim().toLowerCase() === parsed.agentId.toLowerCase()
+          || m.taskId.toLowerCase() === parsed.agentId.toLowerCase(),
+      );
+      if (matchedMember) {
         addTarget({
-          taskId: parsed.taskId,
-          ...(parsed.sessionId ? { sessionId: parsed.sessionId } : {}),
+          taskId: matchedMember.taskId,
+          ...(matchedMember.sessionId ? { sessionId: matchedMember.sessionId } : {}),
+          agentId: parsed.agentId,
         });
+      } else {
+        addTarget({ taskId: parsed.agentId, agentId: parsed.agentId });
       }
       continue;
     }
 
-    // 3. Explicit `memberId` (`<nodeId>:<taskId>:<sessionId|pty:...|unassigned>`).
-    if (token.includes(':')) {
-      const parsed = parseGroupMemberIdTarget(token);
-      if (parsed && isSameParticipantNode(parsed.nodeId, ownedNodeLower, effectiveAssignedNodeId)) {
-        addTarget({
-          taskId: parsed.taskId,
-          ...(parsed.sessionId ? { sessionId: parsed.sessionId } : {}),
-        });
-      }
+    if (parsed.kind === 'session') {
+      const matchedAgent = ensureLocalAgents().find(
+        (a) => a.sessionId?.trim().toLowerCase() === parsed.sessionId.toLowerCase(),
+      );
+      addTarget({
+        taskId: parsed.taskId,
+        sessionId: parsed.sessionId,
+        ...(matchedAgent ? { agentId: matchedAgent.id } : {}),
+      });
       continue;
     }
 
-    // 4. Unqualified token (`sessionId`, `sessionLabel`, `agentId`, `agent.name`, `taskId`, `@handle`, `taskTitle`):
-    //    match against this machine's active local members, agents, and unassigned tasks.
-    const snapshot = await ensureLocalSnapshot();
-
-    let matchedBySessionOrAgent = false;
-    for (const member of snapshot.members) {
-      if (member.taskId === OWNER_TASK_ID) {
-        // Unqualified `_friday` session aliases (`@星期五-high`, `@high`, `<sid>`) only bind on the local Hub.
-        if (origin !== 'local' || !member.sessionId) continue;
-        if (
-          member.sessionId.toLowerCase() === lowerToken
-          || (member.sessionLabel && matchesOwnerSessionLabel(member.sessionLabel, lowerToken))
-        ) {
-          addTarget({ taskId: OWNER_TASK_ID, sessionId: member.sessionId });
-          matchedBySessionOrAgent = true;
-        }
-        continue;
+    // `parsed.kind === 'task'`:
+    if (parsed.taskId === OWNER_TASK_ID) {
+      const coords = ensureLocalAgents().filter((a) =>
+        isCoordinatorAgentId(a.id, { role: a.role, nodeId: LOCAL_NODE_ID }),
+      );
+      const preferredCoord = coords.find((a) => a.id === OWNER_TASK_ID || a.id.endsWith('-high')) ?? coords[0];
+      if (preferredCoord) {
+        addTarget(await resolveTargetForLocalAgent(preferredCoord));
+      } else {
+        addTarget({ taskId: OWNER_TASK_ID });
       }
-      if (member.sessionId && member.sessionId.toLowerCase() === lowerToken) {
-        addTarget({ taskId: member.taskId, sessionId: member.sessionId });
-        matchedBySessionOrAgent = true;
-      } else if (member.sessionLabel && member.sessionLabel.trim().toLowerCase() === lowerToken) {
-        addTarget({ taskId: member.taskId, ...(member.sessionId ? { sessionId: member.sessionId } : {}) });
-        matchedBySessionOrAgent = true;
-      }
-    }
-    for (const agent of ensureLocalAgents()) {
-      if (
-        agent.id.trim().toLowerCase() === lowerToken
-        || agent.name.trim().toLowerCase() === lowerToken
-      ) {
-        const target = await resolveTargetForLocalAgent(agent);
-        if (target) {
-          addTarget(target);
-          matchedBySessionOrAgent = true;
-        }
-      }
-    }
-    if (matchedBySessionOrAgent) continue;
-
-    for (const member of snapshot.members) {
-      if (member.taskId === OWNER_TASK_ID) continue;
-      if (
-        member.taskId.toLowerCase() === lowerToken
-        || member.taskTitle.trim().toLowerCase() === lowerToken
-      ) {
-        addTarget({ taskId: member.taskId });
-      }
-    }
-    for (const unassigned of snapshot.unassignedTasks) {
-      if (unassigned.taskId === OWNER_TASK_ID) continue;
-      if (
-        unassigned.taskId.toLowerCase() === lowerToken
-        || unassigned.taskTitle.trim().toLowerCase() === lowerToken
-      ) {
-        addTarget({ taskId: unassigned.taskId });
-      }
+    } else {
+      addTarget({ taskId: parsed.taskId });
     }
   }
 
-  // If a task already has explicit session-level or agent-level targets matched, don't also emit a redundant task-level target.
+  // If a task already has explicit session-level or agent-level targets matched, don't emit a redundant task-level target.
   const tasksWithPinnedTarget = new Set([
     ...sessionTargets.map((t) => t.taskId.toLowerCase()),
     ...agentTargets.map((t) => t.taskId.toLowerCase()),
@@ -948,4 +764,111 @@ export async function resolveMainGroupUserMentionTargets(options: {
     ...agentTargets,
     ...taskTargets.filter((t) => !tasksWithPinnedTarget.has(t.taskId.toLowerCase())),
   ];
+}
+
+/**
+ * Resolves local coordinator wake target(s) for non-user Main Group messages (`member`, `owner`, `system`)
+ * ONLY when `message.mentions` explicitly targets THIS machine's coordinator via structured ID.
+ * Never wakes ordinary worker agents and strictly guards against self-wakeup.
+ */
+export function resolveMainGroupOwnerMentionTargets(options: {
+  message: GroupMessageRecord;
+  origin: 'local' | 'upstream' | 'downstream';
+  assignedNodeIdOnHub: string | null;
+  listLocalAgents?: () => WakeupRoutingAgentRecord[];
+}): DmWakeTarget[] {
+  const { message, origin, assignedNodeIdOnHub, listLocalAgents } = options;
+  if ((message.channelId || MAIN_GROUP_CHANNEL_ID) !== MAIN_GROUP_CHANNEL_ID) return [];
+  if (message.senderType === 'user') return [];
+
+  const parsedMentions = Array.isArray(message.mentions)
+    ? message.mentions
+      .map(parseStructuredMention)
+      .filter(
+        (m): m is Exclude<ParsedStructuredMention, { kind: 'all' } | { kind: 'user' }> =>
+          m !== null && m.kind !== 'all' && m.kind !== 'user',
+      )
+    : [];
+  if (parsedMentions.length === 0) return [];
+
+  let localAgents: WakeupRoutingAgentRecord[] = [];
+  try {
+    localAgents = listLocalAgents ? listLocalAgents() : [];
+  } catch {
+    localAgents = [];
+  }
+  const localCoords = localAgents.filter((a) =>
+    isCoordinatorAgentId(a.id, { role: a.role, nodeId: LOCAL_NODE_ID }),
+  );
+  const senderSessionLower = origin === 'local' && message.senderType === 'owner'
+    ? message.sessionId?.trim().toLowerCase() || ''
+    : '';
+  const isSelfSessionlessLocalOwner =
+    origin === 'local' && message.senderType === 'owner' && !senderSessionLower;
+
+  const targets: DmWakeTarget[] = [];
+  const seen = new Set<string>();
+  const pushTarget = (target: DmWakeTarget) => {
+    if (isSelfSessionlessLocalOwner) return;
+    if (
+      senderSessionLower
+      && target.sessionId
+      && target.sessionId.toLowerCase() === senderSessionLower
+    ) {
+      return;
+    }
+    const key = buildWakeTargetKey(target.taskId, target.sessionId, target.agentId).toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      targets.push(target);
+    }
+  };
+
+  for (const parsed of parsedMentions) {
+    if (!isMainGroupNodeOwnedLocally(parsed.nodeId, origin, assignedNodeIdOnHub)) {
+      continue;
+    }
+    if (parsed.kind === 'agent') {
+      const matchedCoord = localCoords.find(
+        (a) => a.id.trim().toLowerCase() === parsed.agentId.toLowerCase(),
+      );
+      if (matchedCoord) {
+        const sid = matchedCoord.sessionId?.trim() || undefined;
+        pushTarget({
+          taskId: OWNER_TASK_ID,
+          ...(sid ? { sessionId: sid } : {}),
+          agentId: matchedCoord.id,
+        });
+      } else if (parsed.agentId === OWNER_TASK_ID) {
+        pushTarget({ taskId: OWNER_TASK_ID, agentId: OWNER_TASK_ID });
+      }
+      continue;
+    }
+    if (parsed.kind === 'session' && parsed.taskId === OWNER_TASK_ID) {
+      const matchedCoord = localCoords.find(
+        (a) => a.sessionId?.trim().toLowerCase() === parsed.sessionId.toLowerCase(),
+      );
+      pushTarget({
+        taskId: OWNER_TASK_ID,
+        sessionId: parsed.sessionId,
+        ...(matchedCoord ? { agentId: matchedCoord.id } : {}),
+      });
+      continue;
+    }
+    if (parsed.kind === 'task' && parsed.taskId === OWNER_TASK_ID) {
+      const preferredCoord = localCoords.find((a) => a.id === OWNER_TASK_ID || a.id.endsWith('-high')) ?? localCoords[0];
+      if (preferredCoord) {
+        const sid = preferredCoord.sessionId?.trim() || undefined;
+        pushTarget({
+          taskId: OWNER_TASK_ID,
+          ...(sid ? { sessionId: sid } : {}),
+          agentId: preferredCoord.id,
+        });
+      } else {
+        pushTarget({ taskId: OWNER_TASK_ID });
+      }
+    }
+  }
+
+  return targets;
 }

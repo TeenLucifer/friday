@@ -8,7 +8,11 @@ import {
   ProjectAvatar,
   type GymBadgeRegionKey,
 } from '@/modules/group-chat/GroupChatAvatar';
-import { POKEDEX_MAX_ID, POKEDEX_MIN_ID } from '@/modules/group-chat/pokemonAvatars';
+import {
+  getPokemonEasterEggTitle,
+  POKEDEX_MAX_ID,
+  POKEDEX_MIN_ID,
+} from '@/modules/group-chat/pokemonAvatars';
 import { POKEMON_CHINESE_NAMES } from '@/modules/group-chat/pokemonChineseNames';
 import { POKEMON_ENGLISH_NAMES } from '@/modules/group-chat/pokemonEnglishNames';
 import { matchesAnyFuzzyField, scoreAnyFuzzyField } from '@/shared/fuzzySearch';
@@ -37,6 +41,7 @@ type PokedexEntry = {
   paddedId: string;
   zhName: string;
   enName: string;
+  easterEggTitle: string | null;
   src: string;
   searchLower: string;
 };
@@ -51,14 +56,16 @@ const ALL_POKEDEX_ENTRIES: readonly PokedexEntry[] = Array.from(
     const dexLabel = `#${paddedId}`;
     const zhName = POKEMON_CHINESE_NAMES[index] ?? dexLabel;
     const enName = POKEMON_ENGLISH_NAMES[index] ?? dexLabel;
+    const easterEggTitle = getPokemonEasterEggTitle(id);
     return {
       id,
       dexLabel,
       paddedId,
       zhName,
       enName,
+      easterEggTitle,
       src: `/avatars/pokemon/${id}.png`,
-      searchLower: `${zhName} ${enName} ${dexLabel} ${paddedId} ${id}`.toLowerCase(),
+      searchLower: `${zhName} ${enName} ${easterEggTitle ?? ''} ${dexLabel} ${paddedId} ${id}`.toLowerCase(),
     };
   },
 );
@@ -145,7 +152,7 @@ export function PokemonAvatarPickerModal({
         continue;
       }
       const score = scoreAnyFuzzyField(
-        [entry.zhName, entry.enName, entry.dexLabel, entry.paddedId, String(entry.id)],
+        [entry.zhName, entry.enName, entry.easterEggTitle, entry.dexLabel, entry.paddedId, String(entry.id)],
         trimmedQuery,
       );
       if (score > 0) {
@@ -413,7 +420,11 @@ export function PokemonAvatarPickerModal({
                         data-testid={`pokemon-picker-item-${entry.id}`}
                         aria-pressed={isSelected}
                         disabled={Boolean(savingKey)}
-                        title={`${entry.zhName} (${entry.enName}) ${entry.dexLabel}`}
+                        title={
+                          entry.easterEggTitle
+                            ? `${entry.zhName} · ${entry.easterEggTitle} (${entry.enName}) ${entry.dexLabel}`
+                            : `${entry.zhName} (${entry.enName}) ${entry.dexLabel}`
+                        }
                         onClick={() => void commitPokemon(entry.id)}
                         className={`relative flex flex-col items-center gap-1 rounded-lg border px-1.5 py-2 text-center transition-all ${
                           isSelected
@@ -449,6 +460,14 @@ export function PokemonAvatarPickerModal({
                         <span className="font-pixel text-[9px] leading-none text-muted-foreground/75">
                           {entry.dexLabel}
                         </span>
+                        {entry.easterEggTitle && (
+                          <span
+                            data-testid={`pokemon-picker-easter-egg-${entry.id}`}
+                            className="max-w-full truncate rounded-sm border border-amber-500/30 bg-amber-500/15 px-1 py-0.5 text-[9px] font-semibold leading-none text-amber-700 dark:border-amber-400/30 dark:bg-amber-400/15 dark:text-amber-300"
+                          >
+                            {entry.easterEggTitle}
+                          </span>
+                        )}
                       </button>
                     );
                   })}

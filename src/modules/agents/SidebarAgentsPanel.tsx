@@ -258,7 +258,9 @@ function SidebarAgentsPanel({
     const targetCwd = agent.launchCwd || agent.workspaceDir;
     const inferredRepo = inferRepoNameFromCwd(targetCwd, availableRepoNames);
     const provider = toAgentProvider(agent.provider);
-    const taskId = agent.id === '_friday' ? '_friday' : (activeProject?.projectId ?? agent.id);
+    const taskId = agent.id === '_friday' || agent.role === '总控'
+      ? '_friday'
+      : (activeProject?.projectId ?? agent.id);
 
     if (agent.sessionId) {
       workspaceActions.openTaskSession(
@@ -290,7 +292,7 @@ function SidebarAgentsPanel({
     const normalizedNode = normalizeNodeId(agent.nodeId);
     const activeProject = (agent.projects ?? []).find((proj) => proj.projectStatus !== 'archived')
       ?? agent.projects?.[0];
-    const toTaskId = !isRemoteNodeId(normalizedNode) && (agent.id === '_friday' || agent.role === '总控')
+    const toTaskId = agent.id === '_friday' || agent.role === '总控'
       ? '_friday'
       : (activeProject?.projectId ?? agent.id);
     void groupChat.startDmChannel({

@@ -10,6 +10,8 @@ import { FridaySelect } from '@/shared/ui';
 const mockAgentsList = vi.fn();
 const mockAgentsCreate = vi.fn();
 const mockAgentsUpdate = vi.fn();
+const mockAgentsResetSession = vi.fn();
+const mockAgentsDelete = vi.fn();
 const mockAuthenticatedFetch = vi.fn();
 const mockTaskListMembers = vi.fn();
 const mockTaskAddMember = vi.fn();
@@ -67,6 +69,8 @@ vi.mock('@/shared/api', async (importOriginal) => {
         get: vi.fn(),
         create: (...args: unknown[]) => mockAgentsCreate(...args),
         update: (...args: unknown[]) => mockAgentsUpdate(...args),
+        resetSession: (...args: unknown[]) => mockAgentsResetSession(...args),
+        delete: (...args: unknown[]) => mockAgentsDelete(...args),
         remove: vi.fn(),
       },
       tasks: {
@@ -238,6 +242,7 @@ vi.mock('@/modules/group-chat', async (importOriginal) => {
 const {
   AgentsProvider,
   AgentCreateModal,
+  AgentEditModal,
   ProjectMembersPopover,
   SidebarAgentsPanel,
   TeamBoard,
@@ -371,6 +376,8 @@ beforeEach(() => {
   mockAgentsList.mockReset();
   mockAgentsCreate.mockReset();
   mockAgentsUpdate.mockReset();
+  mockAgentsResetSession.mockReset();
+  mockAgentsDelete.mockReset();
   mockAuthenticatedFetch.mockReset();
   mockAuthenticatedFetch.mockImplementation(async () => makeJsonResponse(SAMPLE_TEMPLATES_RESPONSE));
   mockTaskListMembers.mockReset();
@@ -1383,17 +1390,26 @@ test('AgentsProvider translates outbound agentNodeId and normalizes remote membe
   );
 });
 
-test('resolveAgentPokemonSpec only locks FRIDAY_POKEMON by canonical id === _friday, not magic avatarPokemonId 493', async () => {
+test('resolveAgentPokemonSpec honors explicit avatarPokemonId and falls back to FRIDAY_POKEMON for unset _friday', async () => {
   const { resolveAgentPokemonSpec } = await import('@/modules/agents/types');
   const { FRIDAY_POKEMON } = await import('@/modules/group-chat');
 
-  const fridaySpec = resolveAgentPokemonSpec({
+  const fridayFallback = resolveAgentPokemonSpec({
     id: '_friday',
     nodeId: 'local',
     name: '星期五',
+    avatarPokemonId: null,
+  });
+  assert.equal(fridayFallback, FRIDAY_POKEMON);
+
+  const fridayCustom = resolveAgentPokemonSpec({
+    id: '_friday',
+    nodeId: 'node-win',
+    name: '星期五 · Win',
     avatarPokemonId: 7,
   });
-  assert.equal(fridaySpec, FRIDAY_POKEMON);
+  assert.notEqual(fridayCustom, FRIDAY_POKEMON);
+  assert.equal(fridayCustom.id, 7);
 
   const regularWith493 = resolveAgentPokemonSpec({
     id: 'regular-eng',
@@ -1403,4 +1419,282 @@ test('resolveAgentPokemonSpec only locks FRIDAY_POKEMON by canonical id === _fri
   });
   assert.notEqual(regularWith493, FRIDAY_POKEMON);
   assert.equal(regularWith493.id, 493);
+});
+
+test('SidebarAgentsPanel and TeamBoard route remote coordinator agents (role=总控) to taskId=_friday with remote nodeId for both terminal and DM', async () => {
+  const remoteCoordinator: AgentRecord = {
+    id: 'friday-win',
+    nodeId: 'node-win',
+    nodeName: 'Win工作机',
+    name: '星期五 · Win',
+    role: '总控',
+    provider: 'agy',
+    sessionId: null,
+    avatarPokemonId: 493,
+    workspaceDir: 'D:/workbench/tasks/_friday',
+    launchCwd: 'D:/workbench/tasks/_friday',
+    status: 'active',
+    createdAt: '2026-12-01T00:00:00.000Z',
+    updatedAt: '2026-12-05T00:00:00.000Z',
+    alive: false,
+    busy: false,
+    projects: [],
+  };
+
+  mockAgentsList.mockImplementation(async () => makeJsonResponse({ agents: [SAMPLE_AGENTS[0], remoteCoordinator] }));
+  mockStartDmChannel.mockClear();
+  mockLaunchTaskTerminal.mockClear();
+
+  // 1. SidebarAgentsPanel: remote coordinator terminal + DM
+  const sidebarRender = render(
+    <AgentsProvider>
+      <SidebarAgentsPanel />
+    </AgentsProvider>,
+  );
+
+  const sidebarDmBtn = await screen.findByRole('button', { name: '与「星期五 · Win」单聊' });
+  fireEvent.click(sidebarDmBtn);
+  assert.deepEqual(mockStartDmChannel.mock.calls.at(-1)?.[0], {
+    toTaskId: '_friday',
+    toNodeId: 'node-win',
+    toAgentId: 'friday-win',
+  });
+
+  const sidebarTerminalBtn = screen.getByTitle(/打开「星期五 · Win」的终端/);
+  fireEvent.click(sidebarTerminalBtn);
+  assert.equal(mockLaunchTaskTerminal.mock.calls.at(-1)?.[0]?.taskId, '_friday');
+  assert.equal(mockLaunchTaskTerminal.mock.calls.at(-1)?.[0]?.nodeId, 'node-win');
+  assert.equal(mockLaunchTaskTerminal.mock.calls.at(-1)?.[0]?.agentId, 'friday-win');
+  sidebarRender.unmount();
+
+  // 2. TeamBoard: remote coordinator terminal + DM
+  mockStartDmChannel.mockClear();
+  mockLaunchTaskTerminal.mockClear();
+  render(
+    <AgentsProvider>
+      <TeamBoard />
+    </AgentsProvider>,
+  );
+
+  fireEvent.click(await screen.findByTestId('team-filter-dept-node-win'));
+  const boardCard = await screen.findByTestId('team-agent-card-friday-win');
+  fireEvent.click(within(boardCard).getByRole('button', { name: '发起单聊' }));
+  assert.deepEqual(mockStartDmChannel.mock.calls.at(-1)?.[0], {
+    toTaskId: '_friday',
+    toNodeId: 'node-win',
+    toAgentId: 'friday-win',
+  });
+
+  fireEvent.click(within(boardCard).getByRole('button', { name: '启动终端' }));
+  assert.equal(mockLaunchTaskTerminal.mock.calls.at(-1)?.[0]?.taskId, '_friday');
+  assert.equal(mockLaunchTaskTerminal.mock.calls.at(-1)?.[0]?.nodeId, 'node-win');
+  assert.equal(mockLaunchTaskTerminal.mock.calls.at(-1)?.[0]?.agentId, 'friday-win');
+});
+
+test('AgentEditModal reset session requires two-step confirmation, calls resetSession API, and hides button when no sessionId', async () => {
+  const activeWithSession: AgentRecord = {
+    ...SAMPLE_AGENTS[1]!,
+    id: 'agent-fe',
+    nodeId: 'node-win',
+    sessionId: 'sess-fe-live',
+  };
+  const resetResult: AgentRecord = {
+    ...activeWithSession,
+    sessionId: null,
+    alive: false,
+    busy: false,
+  };
+  let currentAgents: AgentRecord[] = [activeWithSession];
+  mockAgentsList.mockImplementation(async () => makeJsonResponse({ agents: currentAgents }));
+  mockAgentsResetSession.mockImplementation(async () => {
+    currentAgents = [resetResult];
+    return makeJsonResponse({ ok: true, agent: resetResult });
+  });
+
+  const { rerender } = render(
+    <AgentsProvider>
+      <AgentEditModal open agent={activeWithSession} onClose={vi.fn()} />
+    </AgentsProvider>,
+  );
+
+  // Active agent with sessionId shows reset button, does not show archived delete section.
+  const resetBtn = await screen.findByTestId('agent-edit-reset-session-btn');
+  assert.equal(screen.queryByTestId('agent-edit-delete-section'), null);
+
+  // Step 1: clicking opens inline confirmation with warning copy without calling API yet.
+  fireEvent.click(resetBtn);
+  const confirmBox = await screen.findByTestId('agent-edit-reset-confirm');
+  assert.ok(confirmBox.textContent?.includes('将清空当前对话会话绑定并结束旧终端'));
+  assert.equal(mockAgentsResetSession.mock.calls.length, 0);
+
+  // Cancelling hides confirmation and does not call API.
+  fireEvent.click(screen.getByTestId('agent-edit-reset-cancel-btn'));
+  assert.equal(screen.queryByTestId('agent-edit-reset-confirm'), null);
+  assert.equal(mockAgentsResetSession.mock.calls.length, 0);
+
+  // Step 2: confirm calls POST /api/agents/:id/reset-session with nodeId and refreshes list.
+  fireEvent.click(screen.getByTestId('agent-edit-reset-session-btn'));
+  fireEvent.click(await screen.findByTestId('agent-edit-reset-confirm-btn'));
+
+  await waitFor(() => {
+    assert.deepEqual(mockAgentsResetSession.mock.calls, [['agent-fe', 'node-win']]);
+  });
+  await waitFor(() => {
+    assert.equal(screen.queryByTestId('agent-edit-reset-session-btn'), null);
+  });
+
+  // Agent without sessionId never shows the reset button.
+  rerender(
+    <AgentsProvider>
+      <AgentEditModal open agent={resetResult} onClose={vi.fn()} />
+    </AgentsProvider>,
+  );
+  assert.equal(screen.queryByTestId('agent-edit-reset-session-btn'), null);
+});
+
+test('Archived agent permanent delete requires two-step confirmation in both AgentEditModal and TeamBoard', async () => {
+  const archivedAgent: AgentRecord = {
+    ...SAMPLE_AGENTS[2]!,
+    id: 'agent-retired',
+    nodeId: 'node-win',
+    name: '退休训练师',
+    status: 'archived',
+    sessionId: null,
+  };
+  let currentAgents: AgentRecord[] = [SAMPLE_AGENTS[0]!, archivedAgent];
+  mockAgentsList.mockImplementation(async () => makeJsonResponse({ agents: currentAgents }));
+  mockAgentsDelete.mockImplementation(async () => {
+    currentAgents = [SAMPLE_AGENTS[0]!];
+    return makeJsonResponse({ ok: true, agentId: 'agent-retired' });
+  });
+
+  // 1. AgentEditModal: archived agent shows delete button -> 2-step confirmation -> DELETE API + onDeleted + onClose.
+  const onClose = vi.fn();
+  const onDeleted = vi.fn();
+  const editRender = render(
+    <AgentsProvider>
+      <AgentEditModal open agent={archivedAgent} onClose={onClose} onDeleted={onDeleted} />
+    </AgentsProvider>,
+  );
+
+  const editDeleteBtn = await screen.findByTestId('agent-edit-delete-btn');
+  fireEvent.click(editDeleteBtn);
+  const editConfirmBox = await screen.findByTestId('agent-edit-delete-confirm');
+  assert.ok(editConfirmBox.textContent?.includes('永久移除该已归档员工记录，本地文档目录保留不删'));
+  assert.equal(mockAgentsDelete.mock.calls.length, 0);
+
+  fireEvent.click(screen.getByTestId('agent-edit-delete-confirm-btn'));
+  await waitFor(() => {
+    assert.deepEqual(mockAgentsDelete.mock.calls, [['agent-retired', 'node-win']]);
+  });
+  assert.equal(onDeleted.mock.calls.length, 1);
+  assert.equal(onClose.mock.calls.length, 1);
+  editRender.unmount();
+
+  // 2. TeamBoard: archived card delete button -> confirmation dialog -> DELETE API.
+  currentAgents = [SAMPLE_AGENTS[0]!, archivedAgent];
+  mockAgentsDelete.mockClear();
+
+  render(
+    <AgentsProvider>
+      <TeamBoard />
+    </AgentsProvider>,
+  );
+
+  // Expand archived agents section.
+  fireEvent.click(await screen.findByTestId('team-board-archived-toggle'));
+  const cardDeleteBtn = await screen.findByTestId('team-card-delete-agent-retired');
+  fireEvent.click(cardDeleteBtn);
+
+  const modal = await screen.findByTestId('team-delete-agent-modal');
+  assert.ok(modal.textContent?.includes('永久移除该已归档员工记录，本地文档目录保留不删'));
+  assert.equal(mockAgentsDelete.mock.calls.length, 0);
+
+  fireEvent.click(screen.getByTestId('team-delete-agent-confirm'));
+  await waitFor(() => {
+    assert.deepEqual(mockAgentsDelete.mock.calls, [['agent-retired', 'node-win']]);
+  });
+  await waitFor(() => {
+    assert.equal(screen.queryByTestId('team-delete-agent-modal'), null);
+  });
+});
+
+test('Unpicked coordinator (avatarPokemonId=null) can pick first Pokemon in AgentEditModal and AgentCreateModal allows free Pokemon choice for 总控', async () => {
+  const unpickedCoordinator: AgentRecord = {
+    ...SAMPLE_AGENTS[0]!,
+    id: '_friday',
+    nodeId: 'node-win',
+    nodeName: 'Win工作机',
+    name: '星期五 · Win',
+    role: '总控',
+    avatarPokemonId: null,
+    sessionId: null,
+  };
+  let currentAgents: AgentRecord[] = [unpickedCoordinator];
+  mockAgentsList.mockImplementation(async () => makeJsonResponse({ agents: currentAgents }));
+  mockAgentsUpdate.mockImplementation(async (_id: string, patch: { avatarPokemonId?: number }) => {
+    const updated: AgentRecord = { ...unpickedCoordinator, avatarPokemonId: patch.avatarPokemonId ?? 7 };
+    currentAgents = [updated];
+    return makeJsonResponse({ agent: updated });
+  });
+
+  // 1. AgentEditModal allows first-time selection when avatarPokemonId is null, then locks after pick.
+  const editRender = render(
+    <AgentsProvider>
+      <AgentEditModal open agent={unpickedCoordinator} onClose={vi.fn()} />
+    </AgentsProvider>,
+  );
+
+  const pickBtn = await screen.findByTestId('agent-edit-pick-pokemon-btn');
+  fireEvent.click(pickBtn);
+  assert.ok(await screen.findByTestId('mock-pokemon-avatar-picker'));
+  fireEvent.click(screen.getByTestId('mock-picker-select-squirtle'));
+
+  await waitFor(() => {
+    assert.deepEqual(mockAgentsUpdate.mock.calls, [['_friday', { avatarPokemonId: 7 }, 'node-win']]);
+  });
+  await waitFor(() => {
+    assert.equal(screen.queryByTestId('agent-edit-pick-pokemon-btn'), null);
+  });
+  editRender.unmount();
+
+  // 2. AgentCreateModal lets a new 总控 freely choose a non-493 Pokemon.
+  mockAgentsCreate.mockImplementation(async (payload: Record<string, unknown>) =>
+    makeJsonResponse({
+      agent: {
+        ...unpickedCoordinator,
+        id: 'friday-linux',
+        name: String(payload.name ?? '星期五 · Linux'),
+        role: String(payload.role ?? '总控'),
+        avatarPokemonId: Number(payload.avatarPokemonId ?? 7),
+      },
+    }),
+  );
+
+  render(
+    <AgentsProvider>
+      <AgentCreateModal open onClose={vi.fn()} />
+    </AgentsProvider>,
+  );
+
+  await screen.findByTestId('agent-create-modal');
+  // Select 总控 role.
+  const roleSelectTrigger = screen.getByTestId('agent-create-role-select');
+  fireEvent.click(roleSelectTrigger);
+  fireEvent.click(await screen.findByRole('option', { name: '总控' }));
+
+  // Open avatar picker and choose Squirtle (#7) instead of locked #493.
+  fireEvent.click(screen.getByTestId('agent-create-pick-starter'));
+  fireEvent.click(await screen.findByTestId('mock-picker-select-squirtle'));
+
+  // Fill name and submit.
+  fireEvent.change(screen.getByTestId('agent-create-name-input'), { target: { value: '星期五 · Linux' } });
+  fireEvent.click(screen.getByTestId('agent-create-submit'));
+
+  await waitFor(() => {
+    assert.equal(mockAgentsCreate.mock.calls.length, 1);
+  });
+  const createPayload = mockAgentsCreate.mock.calls[0]?.[0] as Record<string, unknown>;
+  assert.equal(createPayload.role, '总控');
+  assert.equal(createPayload.avatarPokemonId, 7);
 });

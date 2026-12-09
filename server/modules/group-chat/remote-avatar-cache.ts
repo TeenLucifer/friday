@@ -21,6 +21,7 @@ const DEFAULT_REMOTE_AGENTS_FETCH_TIMEOUT_MS = 2_000;
 export type RemoteAgentAvatarRecord = {
   id: string;
   name?: string | null;
+  role?: string | null;
   sessionId?: string | null;
   avatarPokemonId?: number | null;
 };
@@ -103,6 +104,7 @@ export function fetchRemoteNodeAgentsOverHttp(
               agents?: Array<{
                 id?: unknown;
                 name?: unknown;
+                role?: unknown;
                 sessionId?: unknown;
                 avatarPokemonId?: unknown;
               }>;
@@ -116,6 +118,9 @@ export function fetchRemoteNodeAgentsOverHttp(
                 id,
                 name: typeof item.name === 'string' && item.name.trim()
                   ? item.name.trim()
+                  : null,
+                role: typeof item.role === 'string' && item.role.trim()
+                  ? item.role.trim()
                   : null,
                 sessionId: typeof item.sessionId === 'string' && item.sessionId.trim()
                   ? item.sessionId.trim()
@@ -176,6 +181,7 @@ export function createRemoteAvatarCache(dependencies: RemoteAvatarCacheDependenc
     const cleanId = record.id.trim();
     if (!cleanId) return;
     const cleanName = record.name?.trim() || null;
+    const cleanRole = record.role?.trim() || null;
     const cleanSessionId = record.sessionId?.trim() || null;
     const existing = remoteAgentAvatarCache.get(canonicalNodeId);
     const records = existing ? [...existing.records] : [];
@@ -187,8 +193,9 @@ export function createRemoteAvatarCache(dependencies: RemoteAvatarCacheDependenc
     const nextRecord: RemoteAgentAvatarRecord = {
       id: cleanId,
       name: cleanName ?? (idx >= 0 ? records[idx]?.name ?? null : null),
+      role: cleanRole ?? (idx >= 0 ? records[idx]?.role ?? null : null),
       sessionId: cleanSessionId ?? (idx >= 0 ? records[idx]?.sessionId ?? null : null),
-      avatarPokemonId: record.avatarPokemonId ?? null,
+      avatarPokemonId: record.avatarPokemonId ?? (idx >= 0 ? records[idx]?.avatarPokemonId ?? null : null),
     };
     if (idx >= 0) {
       records[idx] = nextRecord;
@@ -211,11 +218,12 @@ export function createRemoteAvatarCache(dependencies: RemoteAvatarCacheDependenc
       const avatarId = normalizeValidPokemonId(
         (member as GroupMemberRecord & { avatarPokemonId?: number | null }).avatarPokemonId,
       );
-      if (avatarId === null) continue;
-      const taskId = member.taskId?.trim();
-      if (!taskId) continue;
+      const id = member.agentId?.trim() || member.taskId?.trim();
+      if (!id) continue;
+      if (avatarId === null && member.role !== 'owner' && !member.agentId?.trim()) continue;
       upsertRemoteAgentAvatarCacheRecord(canonicalNodeId, {
-        id: taskId,
+        id,
+        role: member.role === 'owner' ? '总控' : undefined,
         sessionId: member.sessionId?.trim() || null,
         avatarPokemonId: avatarId,
       });
@@ -233,10 +241,11 @@ export function createRemoteAvatarCache(dependencies: RemoteAvatarCacheDependenc
       const cleanId = p.agentId?.trim() || p.taskId?.trim() || '';
       if (!cleanId) continue;
       const avatarId = normalizeValidPokemonId(p.avatarPokemonId);
-      if (avatarId === null && !p.label?.trim() && !p.sessionId?.trim()) continue;
+      if (avatarId === null && !p.label?.trim() && !p.sessionId?.trim() && p.kind !== 'owner') continue;
       upsertRemoteAgentAvatarCacheRecord(sourceNodeId, {
         id: cleanId,
         name: p.label?.trim() || null,
+        role: p.kind === 'owner' || p.taskId === OWNER_TASK_ID ? '总控' : undefined,
         sessionId: p.sessionId?.trim() || null,
         avatarPokemonId: avatarId,
       });
@@ -327,11 +336,10 @@ export function createRemoteAvatarCache(dependencies: RemoteAvatarCacheDependenc
         lookup.byNodeTaskId.set(taskKey, entry);
       }
       if (
-        canonicalNodeId === LOCAL_NODE_ID
-        && isCoordinatorAgentId(cleanId, { role: cleanRole, nodeId: canonicalNodeId })
-        && !lookup.byNodeTaskId.has(`${LOCAL_NODE_ID}:${OWNER_TASK_ID}`)
+        isCoordinatorAgentId(cleanId, { role: cleanRole, nodeId: canonicalNodeId })
+        && !lookup.byNodeTaskId.has(`${canonicalNodeId}:${OWNER_TASK_ID}`)
       ) {
-        lookup.byNodeTaskId.set(`${LOCAL_NODE_ID}:${OWNER_TASK_ID}`, entry);
+        lookup.byNodeTaskId.set(`${canonicalNodeId}:${OWNER_TASK_ID}`, entry);
       }
     }
   };
