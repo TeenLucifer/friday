@@ -26,11 +26,32 @@ vi.mock('@/shared/context/WebSocketContext', () => ({
   }),
 }));
 
+type MockNodeEntry = {
+  id: string;
+  displayName: string;
+  isLocal: boolean;
+  status: 'online' | 'offline';
+};
+
+const DEFAULT_MOCK_NODES: MockNodeEntry[] = [
+  { id: 'local', displayName: 'MacBook', isLocal: true, status: 'online' },
+];
+
+const mockNodesState: {
+  nodes: MockNodeEntry[];
+  activeNodeId: string;
+} = {
+  nodes: [...DEFAULT_MOCK_NODES],
+  activeNodeId: 'local',
+};
+
 vi.mock('@/modules/nodes', () => ({
   useNodes: () => ({
-    nodes: [{ id: 'local', displayName: 'MacBook', isLocal: true, status: 'online' }],
-    activeNodeId: 'local',
-    activeNode: { id: 'local', displayName: 'MacBook', isLocal: true, status: 'online' },
+    nodes: mockNodesState.nodes,
+    activeNodeId: mockNodesState.activeNodeId,
+    activeNode:
+      mockNodesState.nodes.find((node) => node.id === mockNodesState.activeNodeId)
+      ?? mockNodesState.nodes[0]!,
     setActiveNodeId: vi.fn(),
     refreshNodes: vi.fn(),
   }),
@@ -92,6 +113,8 @@ const ARCHIVED_TASK: WorkbenchTask = {
 
 beforeEach(() => {
   wsListeners.clear();
+  mockNodesState.nodes = [...DEFAULT_MOCK_NODES];
+  mockNodesState.activeNodeId = 'local';
   taskMocks.list.mockReset();
   taskMocks.update.mockReset();
   taskMocks.bindSession.mockReset();
@@ -633,4 +656,226 @@ test('TasksProvider does not loop repeatedly when a focused remote taskId still 
   });
   await new Promise((resolve) => setTimeout(resolve, 30));
   assert.equal(winFetchCount, 2);
+});
+
+test('TasksProvider auto-preloads online remote nodes once, skips offline nodes until online, and exposes reactive snapshotsByNode', async () => {
+  const winTask: WorkbenchTask = {
+    ...ACTIVE_TASK,
+    id: 'win-proj-1',
+    title: 'Win 项目',
+    repos: [],
+    sessions: [],
+  };
+  const linuxTask: WorkbenchTask = {
+    ...ACTIVE_TASK,
+    id: 'linux-proj-1',
+    title: 'Linux 项目',
+    repos: [],
+    sessions: [],
+  };
+
+  mockNodesState.nodes = [
+    { id: 'local', displayName: 'MacBook', isLocal: true, status: 'online' },
+    { id: 'node-win', displayName: 'Win工作机', isLocal: false, status: 'online' },
+    { id: 'node-linux', displayName: 'Linux小新', isLocal: false, status: 'offline' },
+  ];
+  mockNodesState.activeNodeId = 'local';
+
+  taskMocks.list.mockImplementation(async (nodeId?: string) => {
+    if (nodeId === 'node-win') {
+      return jsonResponse({
+        tasks: [winTask],
+        availableRepos: [],
+        workbenchRoot: 'D:\\workbench',
+        workbenchProjectId: 'wb-win',
+      });
+    }
+    if (nodeId === 'node-linux') {
+      return jsonResponse({
+        tasks: [linuxTask],
+        availableRepos: [],
+        workbenchRoot: '/home/dev/workbench',
+        workbenchProjectId: 'wb-linux',
+      });
+    }
+    return jsonResponse({
+      tasks: [ACTIVE_TASK],
+      availableRepos: [],
+      workbenchRoot: '/workbench',
+      workbenchProjectId: 'wb-local',
+    });
+  });
+
+  const box: { ctx: ReturnType<typeof useTasks> | null } = { ctx: null };
+  const { rerender } = render(
+    <TasksProvider>
+      <TasksProbe
+        onValue={(val) => {
+          box.ctx = val;
+        }}
+      />
+    </TasksProvider>,
+  );
+
+  await waitFor(() => {
+    assert.equal(box.ctx?.snapshotsByNode.local?.tasks[0]?.id, 'task-1');
+    assert.equal(box.ctx?.snapshotsByNode['node-win']?.tasks[0]?.id, 'win-proj-1');
+  });
+
+  // Only local + online node-win are fetched once; offline node-linux is NOT fetched.
+  const fetchedNodeIds = taskMocks.list.mock.calls.map((call) => call[0]);
+  assert.deepEqual(fetchedNodeIds.sort(), ['local', 'node-win']);
+  assert.equal(box.ctx?.snapshotsByNode['node-linux'], undefined);
+
+  // Re-rendering with a new nodes array reference does NOT re-fetch already cached nodes.
+  mockNodesState.nodes = mockNodesState.nodes.map((node) => ({ ...node }));
+  rerender(
+    <TasksProvider>
+      <TasksProbe
+        onValue={(val) => {
+          box.ctx = val;
+        }}
+      />
+    </TasksProvider>,
+  );
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(taskMocks.list.mock.calls.length, 2);
+
+  // When node-linux comes online, it is automatically preloaded once and appears in snapshotsByNode.
+  mockNodesState.nodes = [
+    { id: 'local', displayName: 'MacBook', isLocal: true, status: 'online' },
+    { id: 'node-win', displayName: 'Win工作机', isLocal: false, status: 'online' },
+    { id: 'node-linux', displayName: 'Linux小新', isLocal: false, status: 'online' },
+  ];
+  rerender(
+    <TasksProvider>
+      <TasksProbe
+        onValue={(val) => {
+          box.ctx = val;
+        }}
+      />
+    </TasksProvider>,
+  );
+
+  await waitFor(() => {
+    assert.equal(box.ctx?.snapshotsByNode['node-linux']?.tasks[0]?.id, 'linux-proj-1');
+  });
+  assert.equal(taskMocks.list.mock.calls.filter((call) => call[0] === 'node-linux').length, 1);
+  assert.equal(taskMocks.list.mock.calls.length, 3);
+});
+
+test('TasksProvider does not double-fetch activeNodeId when activeNodeId is an online remote node', async () => {
+  mockNodesState.nodes = [
+    { id: 'local', displayName: 'MacBook', isLocal: true, status: 'online' },
+    { id: 'node-win', displayName: 'Win工作机', isLocal: false, status: 'online' },
+    { id: 'node-linux', displayName: 'Linux小新', isLocal: false, status: 'online' },
+  ];
+  mockNodesState.activeNodeId = 'node-win';
+
+  taskMocks.list.mockImplementation(async (nodeId?: string) =>
+    jsonResponse({
+      tasks: [{ ...ACTIVE_TASK, id: `task-${nodeId ?? 'local'}` }],
+      availableRepos: [],
+      workbenchRoot: '/workbench',
+      workbenchProjectId: `wb-${nodeId ?? 'local'}`,
+    }),
+  );
+
+  const box: { ctx: ReturnType<typeof useTasks> | null } = { ctx: null };
+  render(
+    <TasksProvider>
+      <TasksProbe
+        onValue={(val) => {
+          box.ctx = val;
+        }}
+      />
+    </TasksProvider>,
+  );
+
+  await waitFor(() => {
+    assert.equal(box.ctx?.snapshotsByNode.local?.tasks[0]?.id, 'task-local');
+    assert.equal(box.ctx?.snapshotsByNode['node-win']?.tasks[0]?.id, 'task-node-win');
+    assert.equal(box.ctx?.snapshotsByNode['node-linux']?.tasks[0]?.id, 'task-node-linux');
+  });
+
+  const fetchedNodeIds = taskMocks.list.mock.calls.map((call) => call[0]);
+  assert.deepEqual(fetchedNodeIds.sort(), ['local', 'node-linux', 'node-win']);
+});
+
+test('TasksProvider loadAllArchivedTasks fetches archived tasks across all online nodes in parallel and persists includeArchivedByNode', async () => {
+  const winArchived: WorkbenchTask = {
+    ...ARCHIVED_TASK,
+    id: 'win-archived',
+    title: 'Win 已归档项目',
+  };
+
+  mockNodesState.nodes = [
+    { id: 'local', displayName: 'MacBook', isLocal: true, status: 'online' },
+    { id: 'node-win', displayName: 'Win工作机', isLocal: false, status: 'online' },
+    { id: 'node-off', displayName: '离线节点', isLocal: false, status: 'offline' },
+  ];
+  mockNodesState.activeNodeId = 'local';
+
+  taskMocks.list.mockImplementation(async (nodeId?: string, opts?: { includeArchived?: boolean }) => {
+    if (nodeId === 'node-win') {
+      return jsonResponse({
+        tasks: opts?.includeArchived ? [ACTIVE_TASK, winArchived] : [ACTIVE_TASK],
+        availableRepos: [],
+        workbenchRoot: 'D:\\workbench',
+        workbenchProjectId: 'wb-win',
+      });
+    }
+    return jsonResponse({
+      tasks: opts?.includeArchived ? [ACTIVE_TASK, ARCHIVED_TASK] : [ACTIVE_TASK],
+      availableRepos: [],
+      workbenchRoot: '/workbench',
+      workbenchProjectId: 'wb-local',
+    });
+  });
+
+  const box: { ctx: ReturnType<typeof useTasks> | null } = { ctx: null };
+  render(
+    <TasksProvider>
+      <TasksProbe
+        onValue={(val) => {
+          box.ctx = val;
+        }}
+      />
+    </TasksProvider>,
+  );
+
+  await waitFor(() => {
+    assert.equal(box.ctx?.snapshotsByNode.local?.tasks.length, 1);
+    assert.equal(box.ctx?.snapshotsByNode['node-win']?.tasks.length, 1);
+  });
+
+  taskMocks.list.mockClear();
+
+  await act(async () => {
+    await box.ctx!.loadAllArchivedTasks();
+  });
+
+  // Fetches archived tasks for online nodes only (local + node-win), skipping offline node-off.
+  const archivedCalls = taskMocks.list.mock.calls.map(([nodeId, opts]) => ({
+    nodeId,
+    includeArchived: Boolean((opts as { includeArchived?: boolean } | undefined)?.includeArchived),
+  }));
+  assert.deepEqual(
+    archivedCalls.sort((a, b) => String(a.nodeId).localeCompare(String(b.nodeId))),
+    [
+      { nodeId: 'local', includeArchived: true },
+      { nodeId: 'node-win', includeArchived: true },
+    ],
+  );
+  assert.equal(box.ctx?.isLoadingArchived, false);
+  assert.equal(box.ctx?.includeArchived, true);
+  assert.ok(box.ctx?.snapshotsByNode.local?.tasks.some((task) => task.id === 'task-archived'));
+  assert.ok(box.ctx?.snapshotsByNode['node-win']?.tasks.some((task) => task.id === 'win-archived'));
+
+  // Subsequent refreshTasks('node-win') preserves includeArchivedByNode['node-win'] = true.
+  taskMocks.list.mockClear();
+  await act(async () => {
+    await box.ctx!.refreshTasks('node-win');
+  });
+  assert.deepEqual(taskMocks.list.mock.calls[0], ['node-win', { includeArchived: true }]);
 });

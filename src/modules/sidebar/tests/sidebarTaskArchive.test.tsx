@@ -3,15 +3,21 @@ import assert from 'node:assert/strict';
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, beforeEach, test, vi } from 'vitest';
 
-import SidebarTaskList from '@/modules/sidebar/SidebarTaskList';
-import type { GroupMemberRecord, WorkbenchTask } from '@/shared/types';
+import SidebarTaskList, { SIDEBAR_PROJECT_NODE_EXPANDED_STORAGE_KEY } from '@/modules/sidebar/SidebarTaskList';
+import type { NodeTaskSnapshot } from '@/modules/tasks';
+import type { GroupMemberRecord, WorkbenchNodeInfo, WorkbenchTask } from '@/shared/types';
 
 type MockTasksContext = {
   tasks: WorkbenchTask[];
+  activeNodeId?: string;
+  focusedNodeId?: string;
+  snapshotsByNode?: Record<string, NodeTaskSnapshot>;
+  loadAllArchivedTasks?: ReturnType<typeof vi.fn>;
   availableRepos: Array<{ name: string; path: string; projectId: string | null }>;
   workbenchRoot: string;
   selectedTaskId: string | null;
   setSelectedTaskId: ReturnType<typeof vi.fn>;
+  setFocusedTask?: ReturnType<typeof vi.fn>;
   activeRepoDrawer: null;
   toggleRepoDrawer: ReturnType<typeof vi.fn>;
   toggleRepoByName: ReturnType<typeof vi.fn>;
@@ -32,18 +38,43 @@ type MockTasksContext = {
 let mockTasksContext: MockTasksContext;
 let mockBusySessionIds = new Set<string>();
 let mockGroupMembers: GroupMemberRecord[] | null = null;
+let mockNodesState: {
+  nodes: WorkbenchNodeInfo[];
+  activeNodeId: string;
+  activeNode: WorkbenchNodeInfo;
+  setActiveNodeId: ReturnType<typeof vi.fn>;
+  refreshNodes: ReturnType<typeof vi.fn>;
+} = {
+  nodes: [{ id: 'local', displayName: 'MacBook', platform: 'darwin', status: 'online', isLocal: true }],
+  activeNodeId: 'local',
+  activeNode: { id: 'local', displayName: 'MacBook', platform: 'darwin', status: 'online', isLocal: true },
+  setActiveNodeId: vi.fn(),
+  refreshNodes: vi.fn(),
+};
+
+vi.mock('@/modules/nodes', () => ({
+  useNodes: () => mockNodesState,
+}));
 
 vi.mock('@/modules/tasks', () => ({
   useTasks: () => mockTasksContext,
   TaskFormModal: () => null,
   TaskDetailDrawer: ({
     task,
+    activeNodeId,
     onClose,
   }: {
     task: WorkbenchTask;
+    activeNodeId?: string;
     onClose: () => void;
   }) => (
-    <aside data-testid="task-detail-drawer" data-task-id={task.id} role="dialog" aria-label={`任务详情：${task.title}`}>
+    <aside
+      data-testid="task-detail-drawer"
+      data-task-id={task.id}
+      data-node-id={activeNodeId ?? 'local'}
+      role="dialog"
+      aria-label={`任务详情：${task.title}`}
+    >
       <span>{task.title}</span>
       <button type="button" onClick={onClose}>关闭详情抽屉</button>
     </aside>
@@ -113,10 +144,18 @@ function createContext(tasks: WorkbenchTask[], selectedTaskId: string | null = t
 beforeEach(() => {
   mockTasksContext = createContext([]);
   mockBusySessionIds = new Set<string>();
+  mockNodesState = {
+    nodes: [{ id: 'local', displayName: 'MacBook', platform: 'darwin', status: 'online', isLocal: true }],
+    activeNodeId: 'local',
+    activeNode: { id: 'local', displayName: 'MacBook', platform: 'darwin', status: 'online', isLocal: true },
+    setActiveNodeId: vi.fn(),
+    refreshNodes: vi.fn(),
+  };
 });
 
 afterEach(() => {
   cleanup();
+  window.localStorage.removeItem(SIDEBAR_PROJECT_NODE_EXPANDED_STORAGE_KEY);
 });
 
 test('omits the archived section when no tasks are archived and keeps done tasks in active list with green checkmarks', () => {
@@ -407,4 +446,110 @@ test('clicking a sidebar project row selects it and opens TaskDetailDrawer with 
   // Closing the drawer dismisses it cleanly.
   fireEvent.click(screen.getByRole('button', { name: '关闭详情抽屉' }));
   assert.equal(screen.queryByTestId('task-detail-drawer'), null);
+});
+
+test('groups projects by machine node with persisted collapse state, opens remote TaskDetailDrawer with target nodeId, and aggregates cross-node archived projects', () => {
+  const macActive = makeTask({ id: 'mac-proj', title: 'Mac 主项目', status: 'in_progress' });
+  const macArchived = makeTask({ id: 'mac-arch', title: 'Mac 历史归档', status: 'archived' });
+  const winActive = makeTask({ id: 'win-proj', title: 'Win 桌面端构建', status: 'in_progress' });
+  const winArchived = makeTask({ id: 'win-arch', title: 'Win 归档构建', status: 'archived' });
+  const loadAllArchivedTasks = vi.fn().mockResolvedValue(undefined);
+  const setFocusedTask = vi.fn();
+
+  mockNodesState = {
+    nodes: [
+      { id: 'node-win', displayName: 'Win工作机', platform: 'win32', status: 'online', isLocal: false },
+      { id: 'local', displayName: 'MacBook Air', platform: 'darwin', status: 'online', isLocal: true },
+      { id: 'node-linux', displayName: '小新 Linux', platform: 'linux', status: 'online', isLocal: false },
+    ],
+    activeNodeId: 'local',
+    activeNode: { id: 'local', displayName: 'MacBook Air', platform: 'darwin', status: 'online', isLocal: true },
+    setActiveNodeId: vi.fn(),
+    refreshNodes: vi.fn(),
+  };
+
+  mockTasksContext = {
+    ...createContext([macActive, macArchived], 'mac-proj'),
+    activeNodeId: 'local',
+    focusedNodeId: 'local',
+    setFocusedTask,
+    loadAllArchivedTasks,
+    snapshotsByNode: {
+      local: {
+        tasks: [macActive, macArchived],
+        availableRepos: [],
+        workbenchRoot: '/Users/dev/workbench',
+        workbenchProjectId: 'mac-wb',
+        repoGitSummaries: {},
+        isLoading: false,
+        error: null,
+        isOffline: false,
+      },
+      'node-win': {
+        tasks: [winActive, winArchived],
+        availableRepos: [],
+        workbenchRoot: 'D:/workbench',
+        workbenchProjectId: 'win-wb',
+        repoGitSummaries: {},
+        isLoading: false,
+        error: null,
+        isOffline: false,
+      },
+      'node-linux': {
+        tasks: [],
+        availableRepos: [],
+        workbenchRoot: '/home/dev/workbench',
+        workbenchProjectId: 'linux-wb',
+        repoGitSummaries: {},
+        isLoading: false,
+        error: null,
+        isOffline: false,
+      },
+    },
+  };
+
+  const { unmount } = render(<SidebarTaskList projects={[]} selectedSession={null} searchFilter="" />);
+
+  // Machine groups render local first, then remote nodes sorted by zh-CN localeCompare.
+  const groupToggles = screen.getAllByTestId(/^projects-node-toggle-/);
+  assert.deepEqual(
+    groupToggles.map((el) => el.getAttribute('data-testid')),
+    ['projects-node-toggle-local', 'projects-node-toggle-node-linux', 'projects-node-toggle-node-win'],
+  );
+  assert.ok(screen.getByText('Mac 主项目'));
+  assert.ok(screen.getByText('Win 桌面端构建'));
+  assert.ok(screen.getByText('暂无项目'));
+  assert.equal(screen.queryByText('未归类'), null);
+
+  // Collapsing WIN group persists to localStorage and survives remount.
+  fireEvent.click(screen.getByTestId('projects-node-toggle-node-win'));
+  assert.equal(screen.queryByText('Win 桌面端构建'), null);
+  assert.deepEqual(
+    JSON.parse(window.localStorage.getItem(SIDEBAR_PROJECT_NODE_EXPANDED_STORAGE_KEY) ?? '{}'),
+    { 'node-win': false },
+  );
+
+  unmount();
+  render(<SidebarTaskList projects={[]} selectedSession={null} searchFilter="" />);
+  assert.equal(screen.getByTestId('projects-node-toggle-node-win').getAttribute('aria-expanded'), 'false');
+  assert.equal(screen.queryByText('Win 桌面端构建'), null);
+
+  // Expanding WIN group and clicking a remote project switches activeNodeId, focuses it, and opens remote TaskDetailDrawer.
+  fireEvent.click(screen.getByTestId('projects-node-toggle-node-win'));
+  fireEvent.click(screen.getByText('Win 桌面端构建'));
+  assert.equal(mockNodesState.setActiveNodeId.mock.calls.at(-1)?.[0], 'node-win');
+  assert.deepEqual(setFocusedTask.mock.calls.at(-1), ['win-proj', 'node-win']);
+  const drawer = screen.getByTestId('task-detail-drawer');
+  assert.equal(drawer.getAttribute('data-task-id'), 'win-proj');
+  assert.equal(drawer.getAttribute('data-node-id'), 'node-win');
+
+  // Bottom archived section aggregates across all nodes, calls loadAllArchivedTasks, and tags remote archived projects.
+  const archiveToggle = screen.getByTestId('projects-archived-toggle');
+  assert.ok(archiveToggle.textContent?.includes('已归档项目 (2)'));
+  fireEvent.click(archiveToggle);
+  assert.equal(loadAllArchivedTasks.mock.calls.length, 1);
+  assert.ok(screen.getByText('Mac 历史归档'));
+  assert.ok(screen.getByText('Win 归档构建'));
+  assert.equal(screen.getByTestId('sidebar-archived-node-badge-win-arch').textContent, 'WIN');
+  assert.equal(screen.queryByTestId('sidebar-archived-node-badge-mac-arch'), null);
 });

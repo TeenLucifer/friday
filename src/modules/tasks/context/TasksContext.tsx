@@ -96,6 +96,7 @@ type TasksContextValue = {
   selectedTaskId: string | null;
   setSelectedTaskId: (taskId: string | null) => void;
   setFocusedTask: (taskId: string | null, nodeId?: string) => void;
+  snapshotsByNode: Record<string, NodeTaskSnapshot>;
   getNodeSnapshot: (nodeId?: string | null) => NodeTaskSnapshot;
   activeRepoDrawer: TaskRepoDrawerTarget | null;
   openRepoDrawer: (target: TaskRepoDrawerTarget | null) => void;
@@ -109,6 +110,7 @@ type TasksContextValue = {
   error: string | null;
   refreshTasks: (nodeId?: string) => Promise<void>;
   loadArchivedTasks: (nodeId?: string) => Promise<void>;
+  loadAllArchivedTasks: () => Promise<void>;
   createTask: (
     input: {
       id?: string;
@@ -232,7 +234,7 @@ function isOfflineApiError(err: unknown): boolean {
 /** Provides live workbench tasks (local + Hub-proxied remote nodes), CRUD mutations and dockview workspace actions. */
 export function TasksProvider({ children }: { children: ReactNode }) {
   const { subscribe } = useWebSocket();
-  const { activeNodeId, activeNode } = useNodes();
+  const { nodes = [], activeNodeId, activeNode } = useNodes();
 
   const [snapshotsByNode, setSnapshotsByNode] = useState<Record<string, NodeTaskSnapshot>>({
     [LOCAL_NODE_ID]: EMPTY_SNAPSHOT,
@@ -244,12 +246,17 @@ export function TasksProvider({ children }: { children: ReactNode }) {
   const [isLoadingArchived, setIsLoadingArchived] = useState(false);
 
   const actionsRef = useRef<TaskWorkspaceActions>(DEFAULT_ACTIONS);
+  const nodesRef = useRef(nodes);
   const snapshotsRef = useRef(snapshotsByNode);
   const activeNodeIdRef = useRef(activeNodeId);
   const includeArchivedByNodeRef = useRef(includeArchivedByNode);
   const fetchSeqByNodeRef = useRef(new Map<string, number>());
   const missingTaskFetchAtRef = useRef(new Map<string, number>());
   const hasBootstrappedLocalRef = useRef(false);
+
+  useEffect(() => {
+    nodesRef.current = nodes;
+  }, [nodes]);
 
   useEffect(() => {
     snapshotsRef.current = snapshotsByNode;
@@ -319,6 +326,15 @@ export function TasksProvider({ children }: { children: ReactNode }) {
     const requestSeq = (fetchSeqByNodeRef.current.get(normalizedNode) ?? 0) + 1;
     fetchSeqByNodeRef.current.set(normalizedNode, requestSeq);
     const shouldIncludeArchived = options?.includeArchived ?? Boolean(includeArchivedByNodeRef.current[normalizedNode]);
+    const previousSnap = snapshotsRef.current[normalizedNode];
+    const loadingSnap: NodeTaskSnapshot = {
+      ...(previousSnap ?? EMPTY_SNAPSHOT),
+      isLoading: !(previousSnap?.tasks.length),
+    };
+    snapshotsRef.current = {
+      ...snapshotsRef.current,
+      [normalizedNode]: loadingSnap,
+    };
     setSnapshotsByNode((previous) => ({
       ...previous,
       [normalizedNode]: {
@@ -373,6 +389,15 @@ export function TasksProvider({ children }: { children: ReactNode }) {
       }
       const offline = isRemoteNodeId(normalizedNode) && isOfflineApiError(err);
       const message = err instanceof Error ? err.message : 'Failed to load tasks';
+      snapshotsRef.current = {
+        ...snapshotsRef.current,
+        [normalizedNode]: {
+          ...(snapshotsRef.current[normalizedNode] ?? EMPTY_SNAPSHOT),
+          isLoading: false,
+          error: message,
+          isOffline: offline,
+        },
+      };
       setSnapshotsByNode((previous) => ({
         ...previous,
         [normalizedNode]: {
@@ -405,6 +430,36 @@ export function TasksProvider({ children }: { children: ReactNode }) {
     }
   }, [fetchTasksForNode]);
 
+  const loadAllArchivedTasks = useCallback(async () => {
+    const targetNodeIds = new Set<string>([LOCAL_NODE_ID]);
+    for (const node of nodesRef.current) {
+      if (node.status === 'online') {
+        targetNodeIds.add(normalizeNodeId(node.id));
+      }
+    }
+    const onlineNodeIds = Array.from(targetNodeIds);
+    const nextIncludePatch: Record<string, boolean> = {};
+    for (const nid of onlineNodeIds) {
+      nextIncludePatch[nid] = true;
+    }
+    includeArchivedByNodeRef.current = {
+      ...includeArchivedByNodeRef.current,
+      ...nextIncludePatch,
+    };
+    setIncludeArchivedByNode((prev) => {
+      const needsUpdate = onlineNodeIds.some((nid) => !prev[nid]);
+      return needsUpdate ? { ...prev, ...nextIncludePatch } : prev;
+    });
+    setIsLoadingArchived(true);
+    try {
+      await Promise.all(
+        onlineNodeIds.map((nid) => fetchTasksForNode(nid, { includeArchived: true })),
+      );
+    } finally {
+      setIsLoadingArchived(false);
+    }
+  }, [fetchTasksForNode]);
+
   // Load local tasks once on mount (for pinned _friday) and active node tasks without double-fetching local.
   useEffect(() => {
     setFocusedNodeId(activeNodeId);
@@ -418,6 +473,19 @@ export function TasksProvider({ children }: { children: ReactNode }) {
     }
     void fetchTasksForNode(activeNodeId);
   }, [activeNodeId, fetchTasksForNode]);
+
+  // Automatically preload active task snapshots for all online remote nodes without an existing snapshot.
+  useEffect(() => {
+    const normalizedActive = normalizeNodeId(activeNodeId);
+    for (const node of nodes) {
+      const nid = normalizeNodeId(node.id);
+      if (nid === LOCAL_NODE_ID || nid === normalizedActive) continue;
+      if (node.status !== 'online') continue;
+      const existing = snapshotsRef.current[nid];
+      if (existing || fetchSeqByNodeRef.current.has(nid)) continue;
+      void fetchTasksForNode(nid);
+    }
+  }, [activeNodeId, fetchTasksForNode, nodes]);
 
   // Hydrate cross-node focused snapshots on demand (e.g. opening a Win project group while activeNodeId stays on Mac)
   // and refresh remote snapshots once when focusing a newly created remote taskId absent from the cached task list.
@@ -928,6 +996,7 @@ export function TasksProvider({ children }: { children: ReactNode }) {
     selectedTaskId,
     setSelectedTaskId,
     setFocusedTask,
+    snapshotsByNode,
     getNodeSnapshot,
     activeRepoDrawer,
     openRepoDrawer,
@@ -941,6 +1010,7 @@ export function TasksProvider({ children }: { children: ReactNode }) {
     error: activeSnapshot.error,
     refreshTasks,
     loadArchivedTasks,
+    loadAllArchivedTasks,
     createTask,
     updateTask,
     updateTaskStatus,
@@ -966,6 +1036,7 @@ export function TasksProvider({ children }: { children: ReactNode }) {
     selectedTaskId,
     setSelectedTaskId,
     setFocusedTask,
+    snapshotsByNode,
     getNodeSnapshot,
     activeRepoDrawer,
     openRepoDrawer,
@@ -979,6 +1050,7 @@ export function TasksProvider({ children }: { children: ReactNode }) {
     activeSnapshot.error,
     refreshTasks,
     loadArchivedTasks,
+    loadAllArchivedTasks,
     createTask,
     updateTask,
     updateTaskStatus,

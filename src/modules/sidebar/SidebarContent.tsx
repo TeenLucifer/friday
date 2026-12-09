@@ -9,27 +9,27 @@ import {
   useGroupChatOptional,
 } from '@/modules/group-chat';
 import { useNodes } from '@/modules/nodes';
-import { useTasks } from '@/modules/tasks';
+import { useTasks, type NodeTaskSnapshot } from '@/modules/tasks';
 import {
   ACTIVE_DOCK_PANEL_EVENT,
   getLastKnownActiveDockPanel,
   parseActiveDockPanelEvent,
   type ActiveDockPanelState,
 } from '@/shared/hooks/useActiveDockPanel';
-import { COORDINATOR_TASK_ID, formatPlatformBadge } from '@/shared/nodeRouting';
+import { COORDINATOR_TASK_ID, normalizeNodeId } from '@/shared/nodeRouting';
 import {
   PixelChatIcon,
   PixelPlusIcon,
   PixelTaskIcon,
 } from '@/shared/ui';
-import type { Project, ProjectSession, WorkbenchNodeInfo } from '@/shared/types';
+import type { Project, ProjectSession } from '@/shared/types';
 import {
   normalizeSidebarMode,
   resolveSidebarSyncForDockPanel,
   type SidebarMode,
 } from '@/modules/sidebar/SidebarActivityRail';
 import SidebarHeader from '@/modules/sidebar/SidebarHeader';
-import SidebarNodeSwitcherMenu, { formatUltraCompactNodeLabel } from '@/modules/sidebar/SidebarNodeSwitcherMenu';
+import SidebarNodeSwitcherMenu from '@/modules/sidebar/SidebarNodeSwitcherMenu';
 import SidebarRepoFilesPanel from '@/modules/sidebar/SidebarRepoFilesPanel';
 import SidebarTaskList from '@/modules/sidebar/SidebarTaskList';
 
@@ -66,17 +66,9 @@ function writePersistedWorkbenchSections(state: WorkbenchSectionsState): void {
   }
 }
 
-function formatDrawerNodePixelBadge(node: WorkbenchNodeInfo): string {
-  if (node.platform) {
-    return formatPlatformBadge(node.platform, !node.isLocal);
-  }
-  const compact = formatUltraCompactNodeLabel(node);
-  if (/^mac/i.test(compact)) return 'MAC';
-  if (/^win/i.test(compact)) return 'WIN';
-  if (/^linux/i.test(compact)) return 'LINUX';
-  if (node.isLocal) return 'LOCAL';
-  return compact ? compact.toUpperCase() : 'NODE';
-}
+type TasksContextWithSnapshots = ReturnType<typeof useTasks> & {
+  snapshotsByNode?: Record<string, NodeTaskSnapshot>;
+};
 
 type SidebarContentProps = {
   sessionPanelWidth?: number;
@@ -126,9 +118,17 @@ export default function SidebarContent({
   onHasActiveSearchQueryChange,
   t,
 }: SidebarContentProps) {
-  const { tasks, activeRepoDrawer, openRepoDrawer, workbenchProjectId, isActiveNodeOffline } = useTasks();
+  const {
+    tasks,
+    activeNodeId,
+    snapshotsByNode,
+    getNodeSnapshot,
+    activeRepoDrawer,
+    openRepoDrawer,
+    workbenchProjectId,
+  } = useTasks() as TasksContextWithSnapshots;
   const agentsCtx = useAgentsOptional();
-  const { activeNode } = useNodes();
+  const { nodes } = useNodes();
   const groupChat = useGroupChatOptional();
 
   // Top-level mode for the sidebar drawer: Workbench (tasks) vs Chat channels (controlled by desktop Activity Rail when provided).
@@ -238,16 +238,36 @@ export default function SidebarContent({
     [groupChat],
   );
 
-  const activeProjectCount = useMemo(
-    () =>
-      tasks.filter(
-        (task) =>
-          task.id !== COORDINATOR_TASK_ID
-          && !task.parentId
-          && task.status !== 'archived',
-      ).length,
-    [tasks],
-  );
+  const activeProjectCount = useMemo(() => {
+    const nodeIds = new Set<string>();
+    for (const node of nodes) {
+      nodeIds.add(normalizeNodeId(node.id));
+    }
+    if (snapshotsByNode) {
+      for (const key of Object.keys(snapshotsByNode)) {
+        nodeIds.add(normalizeNodeId(key));
+      }
+    }
+    const normalizedActive = normalizeNodeId(activeNodeId);
+    if (nodeIds.size === 0) {
+      nodeIds.add(normalizedActive);
+    }
+
+    let total = 0;
+    for (const nid of nodeIds) {
+      const fromMap = snapshotsByNode?.[nid];
+      const fromGetter = typeof getNodeSnapshot === 'function' ? getNodeSnapshot(nid) : undefined;
+      const nodeTasks = (fromMap && Array.isArray(fromMap.tasks) ? fromMap.tasks : undefined)
+        ?? (fromGetter && Array.isArray(fromGetter.tasks) ? fromGetter.tasks : undefined)
+        ?? (nid === normalizedActive ? tasks : []);
+      for (const task of nodeTasks) {
+        if (task.id !== COORDINATOR_TASK_ID && !task.parentId && task.status !== 'archived') {
+          total += 1;
+        }
+      }
+    }
+    return total;
+  }, [activeNodeId, getNodeSnapshot, nodes, snapshotsByNode, tasks]);
   const activeAgentCount = useMemo(
     () => (agentsCtx?.agents ?? []).filter((agent) => agent.status !== 'archived').length,
     [agentsCtx?.agents],
@@ -259,7 +279,6 @@ export default function SidebarContent({
     ? activeDockComponent === 'groupChat'
     : Boolean(groupChat?.isOpen);
   const totalUnread = groupChat?.totalUnreadCount ?? 0;
-  const drawerNodeBadge = formatDrawerNodePixelBadge(activeNode);
   const isDmPickerOpen = effectiveMode === 'chat' && dmPickerOpen;
 
   const handleSelectSidebarMode = (nextMode: SidebarMode) => {
@@ -414,7 +433,6 @@ export default function SidebarContent({
         headerRightSlot={headerRightSlot}
         modeSwitcher={modeSwitcher}
         drawerTitle={!isMobile ? drawerTitle : undefined}
-        drawerNodeBadge={!isMobile ? drawerNodeBadge : undefined}
         showSearchToggleButton
         disableGlobalSearchShortcut={Boolean(onSearchExpandedChange)}
         searchPlaceholder={searchPlaceholder}
@@ -487,9 +505,8 @@ export default function SidebarContent({
                 data-testid="workbench-new-project-button"
                 aria-label="新建项目"
                 title="新建项目"
-                disabled={isActiveNodeOffline}
                 onClick={handleRequestNewProject}
-                className="inline-flex h-5 shrink-0 items-center gap-0.5 rounded px-1 text-[11px] text-muted-foreground transition-colors hover:bg-accent/80 hover:text-foreground disabled:opacity-45"
+                className="inline-flex h-5 shrink-0 items-center gap-0.5 rounded px-1 text-[11px] text-muted-foreground transition-colors hover:bg-accent/80 hover:text-foreground"
               >
                 <PixelPlusIcon className="h-3 w-3" />
                 <span>新建</span>

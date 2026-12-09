@@ -16,9 +16,8 @@ import { QuotaBoardPanel } from '@/modules/sidebar';
 import { KanbanBoard, useTasks } from '@/modules/tasks';
 import type { TerminalFileLinkTarget } from '@/modules/shell';
 import WorkspaceErrorBoundary from '@/modules/project-workspace/WorkspaceErrorBoundary';
-import WorkspaceTaskContextBar from '@/modules/project-workspace/WorkspaceTaskContextBar';
 import WorkspaceTerminal from '@/modules/project-workspace/WorkspaceTerminal';
-import { formatPlatformBadge, isRemoteNodeId, KANBAN_PANEL_ID, LOCAL_NODE_ID, normalizeNodeId } from '@/shared/nodeRouting';
+import { formatPlatformBadge, isRemoteNodeId, KANBAN_PANEL_ID, normalizeNodeId } from '@/shared/nodeRouting';
 import type { CodeEditorFile, LLMProvider, Project, ProjectSession, WorkbenchNodeInfo } from '@/shared/types';
 import {
   FridayPokemonLogo,
@@ -433,7 +432,7 @@ function PlainShellNodePane({
 
 /** Dockview content renderer for interactive Agent CLI and plain shell terminals. */
 export function TerminalDockPanel({ api, params }: IDockviewPanelProps<TerminalDockParams>) {
-  const { tasks: activeTasks, localFridayTask, activeNodeId, getNodeSnapshot } = useTasks();
+  const { getNodeSnapshot } = useTasks();
   const { nodes } = useNodes();
   // Tracks whether this tab is the visible active panel in its dock group so focus stays scoped.
   const [isActive, setIsActive] = useState(() => api.isActive && api.isVisible);
@@ -448,14 +447,6 @@ export function TerminalDockPanel({ api, params }: IDockviewPanelProps<TerminalD
       d2.dispose();
     };
   }, [api]);
-
-  const [boundSession, setBoundSession] = useState<{ id: string; provider?: LLMProvider } | null>(() =>
-    params.session?.id
-      ? { id: params.session.id, provider: params.session.provider ?? params.initialProvider }
-      : null,
-  );
-  const activeSessionId = params.session?.id ?? boundSession?.id ?? null;
-  const activeSessionProvider = params.session?.provider ?? boundSession?.provider ?? params.initialProvider ?? null;
 
   const isPlainShell = params.isPlainShell === true;
   const panelNodeId = normalizeNodeId(params.nodeId);
@@ -493,50 +484,17 @@ export function TerminalDockPanel({ api, params }: IDockviewPanelProps<TerminalD
     return map;
   }, [getNodeSnapshot, isPlainShell, mountedShellNodes, nodes, panelNodeId, params.project]);
 
-  const resolvedTaskId = (() => {
-    const explicit = params.taskId?.trim();
-    if (explicit) return explicit;
-    if (isPlainShell || !activeSessionId) return null;
-    if (panelNodeId === LOCAL_NODE_ID && localFridayTask?.sessions.some((s) => s.id === activeSessionId)) {
-      return '_friday';
-    }
-    const snapshot = getNodeSnapshot?.(panelNodeId);
-    const nodeTasks = snapshot && (snapshot.tasks.length > 0 || snapshot.workbenchRoot)
-      ? snapshot.tasks
-      : (!getNodeSnapshot || panelNodeId === normalizeNodeId(activeNodeId) ? activeTasks : []);
-    return nodeTasks.find((task) => task.sessions.some((s) => s.id === activeSessionId))?.id ?? null;
-  })();
-
   const handleSessionIdentified = useCallback(
     (sessionId: string, provider: string) => {
-      const normalizedProvider =
-        provider === 'agy' || provider === 'codex' || provider === 'claude' || provider === 'cursor'
-          ? provider
-          : undefined;
-      setBoundSession((prev) =>
-        prev?.id === sessionId && prev.provider === normalizedProvider
-          ? prev
-          : { id: sessionId, provider: normalizedProvider },
-      );
       params.onSessionBound?.(api.id, sessionId, provider);
     },
     [api.id, params],
   );
 
-  const localKillRef = useRef<(() => void) | null>(null);
   const shellKillsByNodeRef = useRef<Map<string, () => void>>(new Map());
 
   const handleRegisterKill = useCallback(
-    (kill: () => void) => {
-      localKillRef.current = kill;
-      const disposeParent = params.onRegisterKill?.(api.id, kill);
-      return () => {
-        if (localKillRef.current === kill) {
-          localKillRef.current = null;
-        }
-        disposeParent?.();
-      };
-    },
+    (kill: () => void) => params.onRegisterKill?.(api.id, kill) ?? (() => undefined),
     [api.id, params],
   );
 
@@ -560,13 +518,6 @@ export function TerminalDockPanel({ api, params }: IDockviewPanelProps<TerminalD
     };
     return params.onRegisterKill?.(api.id, killAll);
   }, [api.id, isPlainShell, params]);
-
-  const handleStopBackgroundProcess = useCallback(() => {
-    const kill = localKillRef.current;
-    localKillRef.current = null;
-    kill?.();
-    api.close();
-  }, [api]);
 
   const handleOpenFile = useCallback(
     (target: TerminalFileLinkTarget) => {
@@ -603,15 +554,6 @@ export function TerminalDockPanel({ api, params }: IDockviewPanelProps<TerminalD
             testIdPrefix="shell-node-filter"
           />
         </div>
-      )}
-      {!isPlainShell && resolvedTaskId && (
-        <WorkspaceTaskContextBar
-          taskId={resolvedTaskId}
-          nodeId={panelNodeId}
-          sessionId={activeSessionId}
-          sessionProvider={activeSessionProvider}
-          onStopProcess={handleStopBackgroundProcess}
-        />
       )}
       <div className="min-h-0 flex-1 overflow-hidden">
         {isPlainShell ? (

@@ -486,7 +486,7 @@ afterEach(() => {
   harness.setActiveNodeIdSpy.mockClear();
 });
 
-test('shows FRIDAY pixel home watermark on fresh load, opens Kanban via home entry without global context bar, and renders per-task context bars inside split terminals', () => {
+test('shows FRIDAY pixel home watermark on fresh load, omits legacy WorkspaceTaskContextBar on agent terminals, and keeps shell-node-toolbar on plain shell terminals', () => {
   render(
     <PaletteOpsProvider>
       <WorkspaceMain
@@ -536,7 +536,7 @@ test('shows FRIDAY pixel home watermark on fresh load, opens Kanban via home ent
   expect(screen.getByTestId('mock-group-chat-panel')).toBeTruthy();
   expect(screen.queryByTestId('workspace-task-context-bar')).toBeNull();
 
-  // 3. Opening two different task terminals renders two independent context bars inside each terminal panel.
+  // 3. Opening two different agent terminals mounts cleanly with NO legacy WorkspaceTaskContextBar and NO shell-node-toolbar.
   act(() => {
     harness.registeredWorkspaceActions?.openTaskSession(
       { provider: 'agy', id: 'sess-alpha', label: '主对话' },
@@ -555,24 +555,15 @@ test('shows FRIDAY pixel home watermark on fresh load, opens Kanban via home ent
   const alphaPanel = screen.getByTestId('dock-panel-terminal-session:sess-alpha');
   const betaPanel = screen.getByTestId('dock-panel-terminal-session:sess-beta');
 
-  const alphaBar = within(alphaPanel).getByTestId('workspace-task-context-bar');
-  const betaBar = within(betaPanel).getByTestId('workspace-task-context-bar');
+  expect(within(alphaPanel).queryByTestId('workspace-task-context-bar')).toBeNull();
+  expect(within(alphaPanel).queryByTestId('shell-node-toolbar')).toBeNull();
+  expect(within(alphaPanel).getByTestId('mock-terminal')).toBeTruthy();
 
-  expect(alphaBar.getAttribute('data-task-id')).toBe('task-alpha');
-  expect(within(alphaBar).getByText('ADAS 开发')).toBeTruthy();
-  expect(within(alphaBar).getByRole('button', { name: /adas-repo/ }).textContent).toContain('3');
-  expect(within(alphaBar).getByRole('button', { name: 'AGENTS.md' })).toBeTruthy();
-  expect(within(alphaBar).getByRole('button', { name: 'README' })).toBeTruthy();
-  expect(within(alphaBar).queryByText('任务管理系统')).toBeNull();
+  expect(within(betaPanel).queryByTestId('workspace-task-context-bar')).toBeNull();
+  expect(within(betaPanel).queryByTestId('shell-node-toolbar')).toBeNull();
+  expect(within(betaPanel).getByTestId('mock-terminal')).toBeTruthy();
 
-  expect(betaBar.getAttribute('data-task-id')).toBe('task-beta');
-  expect(within(betaBar).getByText('任务管理系统')).toBeTruthy();
-  expect(within(betaBar).getByRole('button', { name: /claudecodeui/ }).textContent).toContain('5');
-  expect(within(betaBar).getByRole('button', { name: 'AGENTS.md' })).toBeTruthy();
-  expect(within(betaBar).getByRole('button', { name: 'README' })).toBeTruthy();
-  expect(within(betaBar).queryByText('ADAS 开发')).toBeNull();
-
-  // 4. Plain non-task terminal renders NO context bar.
+  // 4. Plain shell terminal renders NO context bar and DOES render shell-node-toolbar.
   act(() => {
     harness.dockApi?.addPanel({
       id: 'terminal:plain-shell',
@@ -592,6 +583,7 @@ test('shows FRIDAY pixel home watermark on fresh load, opens Kanban via home ent
 
   const plainPanel = screen.getByTestId('dock-panel-terminal-terminal:plain-shell');
   expect(within(plainPanel).queryByTestId('workspace-task-context-bar')).toBeNull();
+  expect(within(plainPanel).getByTestId('shell-node-toolbar')).toBeTruthy();
 });
 
 test('DockHeaderActions declutters single-pane views (no +, dynamic maximize only when split/maximized, 0 buttons on single-pane Chat & Kanban)', () => {
@@ -719,7 +711,7 @@ test('Ctrl+` shortcut opens a fresh terminal panel globally in WorkspaceMain', (
   expect(screen.getByTestId('mock-terminal')).toBeTruthy();
 });
 
-test('Agent session terminal tab detaches without killing PTY on close, plain shell tab kills PTY on close, and manual Stop button kills & closes once', () => {
+test('Agent session terminal tab detaches without killing PTY on close while plain shell tab kills PTY on close', () => {
   render(
     <PaletteOpsProvider>
       <WorkspaceMain
@@ -784,11 +776,14 @@ test('Agent session terminal tab detaches without killing PTY on close, plain sh
   });
   expect(plainKill).toHaveBeenCalledTimes(1);
 
-  // 4. Clicking manual "停止后台 CLI 进程并关闭" on Agent tab beta kills PTY exactly once and closes the tab!
+  // 4. Agent tab beta renders no legacy stop-process context bar and detaches cleanly without killing PTY on close.
   const betaNode = screen.getByTestId(`dock-panel-terminal-${betaPanel!.id}`);
-  const stopBtn = within(betaNode).getByTestId('context-bar-stop-process-button');
-  fireEvent.click(stopBtn);
-  expect(betaKill).toHaveBeenCalledTimes(1);
+  expect(within(betaNode).queryByTestId('workspace-task-context-bar')).toBeNull();
+  expect(within(betaNode).queryByTestId('context-bar-stop-process-button')).toBeNull();
+  act(() => {
+    harness.dockApi?.removePanel(betaPanel!.id);
+  });
+  expect(betaKill).toHaveBeenCalledTimes(0);
   expect(screen.queryByTestId(`dock-panel-terminal-${betaPanel!.id}`)).toBeNull();
 });
 

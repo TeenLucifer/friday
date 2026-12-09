@@ -258,7 +258,7 @@ test('Desktop SidebarContent renders minimalist drawer header without horizontal
     />,
   );
 
-  // 1. Minimalist desktop Workbench drawer header: title "工作台" + MAC pixel badge + compact inline search toggle,
+  // 1. Minimalist desktop Workbench drawer header: title "工作台" without single-node badge + compact inline search toggle,
   //    no redundant header "+ 新建" (each collapsible section owns its own "+ 新建").
   assert.equal(Boolean(screen.queryByTestId('sidebar-mode-switcher')), false);
   assert.equal(Boolean(screen.queryByTestId('sidebar-tasks-section-header')), false);
@@ -266,7 +266,7 @@ test('Desktop SidebarContent renders minimalist drawer header without horizontal
   assert.equal(Boolean(screen.queryByTestId('sidebar-new-terminal-button')), false);
   assert.equal(Boolean(screen.queryByTestId('sidebar-collapse-button')), false);
   assert.equal(screen.getByTestId('sidebar-drawer-title').textContent?.includes('工作台'), true);
-  assert.equal(screen.getByTestId('sidebar-drawer-node-badge').textContent, 'MAC');
+  assert.equal(screen.queryByTestId('sidebar-drawer-node-badge'), null);
   assert.ok(screen.getByTestId('sidebar-workbench-scroll'));
   assert.ok(screen.getByTestId('workbench-projects-section'));
   assert.ok(screen.getByTestId('workbench-team-section'));
@@ -314,9 +314,9 @@ test('Desktop SidebarContent renders minimalist drawer header without horizontal
   assert.equal(screen.getByTestId('workbench-team-toggle').getAttribute('aria-expanded'), 'true');
   assert.ok(screen.getByTestId('sidebar-agents-panel'));
 
-  // Inbox footer stays in Workbench projects section, without duplicate terminal/collapse buttons or legacy nested session rows.
-  const tasksFooter = screen.getByTestId('sidebar-tasks-footer');
-  assert.ok(within(tasksFooter).getByText('未归类'));
+  // Legacy Inbox ("未归类") footer is completely removed, along with duplicate terminal/collapse buttons or legacy nested session rows.
+  assert.equal(screen.queryByTestId('sidebar-tasks-footer'), null);
+  assert.equal(screen.queryByText('未归类'), null);
   assert.equal(Boolean(container.querySelector('button[title="tooltips.refresh"]')), false);
   assert.equal(Boolean(screen.queryByTestId('sidebar-session-dm-sess-sidebar-1')), false);
 

@@ -118,7 +118,6 @@ vi.mock('@/modules/tasks', async (importOriginal) => {
   };
 });
 vi.mock('@/modules/project-workspace/WorkspaceErrorBoundary', () => ({ default: ({ children }: { children: ReactNode }) => children }));
-vi.mock('@/modules/project-workspace/WorkspaceTaskContextBar', () => ({ default: () => null }));
 vi.mock('@/modules/code-editor', () => ({
   CodeEditor: ({ file }: { file: CodeEditorFile }) => <div data-testid="editor" data-project={file.projectId}>{file.path}</div>,
 }));

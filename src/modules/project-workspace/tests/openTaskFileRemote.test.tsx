@@ -158,10 +158,6 @@ vi.mock('@/modules/project-workspace/WorkspaceTerminal', () => ({
   default: () => <div data-testid="terminal" />,
 }));
 
-vi.mock('@/modules/project-workspace/WorkspaceTaskContextBar', () => ({
-  default: () => null,
-}));
-
 vi.mock('dockview-react', () => {
   type PanelItem = {
     id: string;

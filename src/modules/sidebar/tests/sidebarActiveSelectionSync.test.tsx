@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 
-import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { act, cleanup, render, screen } from '@testing-library/react';
 import { afterEach, beforeEach, test, vi } from 'vitest';
 
 import SidebarTaskList from '@/modules/sidebar/SidebarTaskList';
@@ -192,29 +192,7 @@ test('SidebarTaskList omits legacy Friday shortcut row and highlights project ca
   emitActiveDockPanel({ component: 'kanban', panelId: 'kanban', sessionId: null, nodeId: null });
   assert.equal(taskCard.getAttribute('data-selected'), 'true');
 
-  // Open Inbox popover and verify Inbox session row follows the exact same (nodeId, sessionId) terminal rule.
-  fireEvent.click(screen.getByTitle('查看未归类会话'));
-  const inboxRow = screen.getByTestId('inbox-session-row-sess-inbox-1');
-  assert.equal(inboxRow.getAttribute('data-active'), 'false');
-
-  emitActiveDockPanel({
-    component: 'terminal',
-    panelId: 'session:sess-inbox-1',
-    sessionId: 'sess-inbox-1',
-    nodeId: 'local',
-  });
-  assert.equal(inboxRow.getAttribute('data-active'), 'true');
-
-  // Remote node terminal with same ID must not highlight local inbox row.
-  emitActiveDockPanel({
-    component: 'terminal',
-    panelId: 'session:win-1:sess-inbox-1',
-    sessionId: 'sess-inbox-1',
-    nodeId: 'win-1',
-  });
-  assert.equal(inboxRow.getAttribute('data-active'), 'false');
-
-  // Closing terminal -> 'home' clears inbox row highlight immediately.
-  emitActiveDockPanel({ component: 'home', panelId: null, sessionId: null, nodeId: null });
-  assert.equal(inboxRow.getAttribute('data-active'), 'false');
+  // Legacy "未归类" inbox button/popover is completely removed.
+  assert.equal(screen.queryByTitle('查看未归类会话'), null);
+  assert.equal(screen.queryByText('未归类'), null);
 });
