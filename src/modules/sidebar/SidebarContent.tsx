@@ -33,6 +33,39 @@ import SidebarNodeSwitcherMenu, { formatUltraCompactNodeLabel } from '@/modules/
 import SidebarRepoFilesPanel from '@/modules/sidebar/SidebarRepoFilesPanel';
 import SidebarTaskList from '@/modules/sidebar/SidebarTaskList';
 
+const WORKBENCH_SECTIONS_STORAGE_KEY = 'friday:sidebar-workbench-sections';
+
+type WorkbenchSectionsState = {
+  projects: boolean;
+  team: boolean;
+};
+
+function readPersistedWorkbenchSections(): WorkbenchSectionsState {
+  if (typeof window === 'undefined') {
+    return { projects: true, team: true };
+  }
+  try {
+    const raw = window.localStorage.getItem(WORKBENCH_SECTIONS_STORAGE_KEY);
+    if (!raw) return { projects: true, team: true };
+    const parsed = JSON.parse(raw) as Partial<WorkbenchSectionsState> | null;
+    return {
+      projects: typeof parsed?.projects === 'boolean' ? parsed.projects : true,
+      team: typeof parsed?.team === 'boolean' ? parsed.team : true,
+    };
+  } catch {
+    return { projects: true, team: true };
+  }
+}
+
+function writePersistedWorkbenchSections(state: WorkbenchSectionsState): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(WORKBENCH_SECTIONS_STORAGE_KEY, JSON.stringify(state));
+  } catch {
+    // Ignore storage quota or restricted storage errors.
+  }
+}
+
 function formatDrawerNodePixelBadge(node: WorkbenchNodeInfo): string {
   if (node.platform) {
     return formatPlatformBadge(node.platform, !node.isLocal);
@@ -125,9 +158,32 @@ export default function SidebarContent({
   const [chatSearchQuery, setChatSearchQuery] = useState('');
   // Coordinates "+ 发起单聊" button in the minimalist desktop Chat header with GroupChatChannelSidebar's popover.
   const [dmPickerOpen, setDmPickerOpen] = useState(false);
-  // Collapsible sections inside the unified Workbench drawer (both expanded by default).
-  const [projectsSectionExpanded, setProjectsSectionExpanded] = useState(true);
-  const [teamSectionExpanded, setTeamSectionExpanded] = useState(true);
+  // Collapsible sections inside the unified Workbench drawer (both expanded by default, persisted in localStorage).
+  const [workbenchSections, setWorkbenchSections] = useState<WorkbenchSectionsState>(
+    () => readPersistedWorkbenchSections(),
+  );
+  const projectsSectionExpanded = workbenchSections.projects;
+  const teamSectionExpanded = workbenchSections.team;
+  const setProjectsSectionExpanded = (next: boolean | ((prev: boolean) => boolean)) => {
+    setWorkbenchSections((prev) => ({
+      ...prev,
+      projects: typeof next === 'function' ? next(prev.projects) : next,
+    }));
+  };
+  const setTeamSectionExpanded = (next: boolean | ((prev: boolean) => boolean)) => {
+    setWorkbenchSections((prev) => ({
+      ...prev,
+      team: typeof next === 'function' ? next(prev.team) : next,
+    }));
+  };
+  const didMountSectionsRef = useRef(false);
+  useEffect(() => {
+    if (!didMountSectionsRef.current) {
+      didMountSectionsRef.current = true;
+      return;
+    }
+    writePersistedWorkbenchSections(workbenchSections);
+  }, [workbenchSections]);
   // Triggers SidebarTaskList's create-task modal from the "项目" section "+ 新建" button.
   const [createTaskRequestNonce, setCreateTaskRequestNonce] = useState(0);
   // Triggers SidebarAgentsPanel's AgentCreateModal from the "团队" section "+ 新建" button.

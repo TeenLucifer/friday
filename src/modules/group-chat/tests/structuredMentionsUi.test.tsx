@@ -388,7 +388,7 @@ test('composer binds structured mention pills, supports removal, preserves draft
   );
 
   const textarea = (await screen.findByLabelText('发送工作群消息')) as HTMLTextAreaElement;
-  await screen.findByTestId('chat-member-task-group-node-win-_friday');
+  await screen.findByTestId('chat-members-node-group-node-win');
 
   // 1. Empty mentions renders zero pill container.
   assert.equal(screen.queryByTestId('composer-mention-pills'), null);

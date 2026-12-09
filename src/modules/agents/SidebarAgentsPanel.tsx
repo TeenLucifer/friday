@@ -53,6 +53,36 @@ function inferRepoNameFromCwd(cwd: string, availableRepoNames: Set<string>): str
   return undefined;
 }
 
+export const SIDEBAR_AGENT_NODE_EXPANDED_STORAGE_KEY = 'friday:sidebar-agent-node-expanded';
+
+function readPersistedNodeExpandedMap(): Record<string, boolean> {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return {};
+    const raw = window.localStorage.getItem(SIDEBAR_AGENT_NODE_EXPANDED_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const result: Record<string, boolean> = {};
+    for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
+      if (typeof value === 'boolean') {
+        result[key] = value;
+      }
+    }
+    return result;
+  } catch {
+    return {};
+  }
+}
+
+function writePersistedNodeExpandedMap(next: Record<string, boolean>): void {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return;
+    window.localStorage.setItem(SIDEBAR_AGENT_NODE_EXPANDED_STORAGE_KEY, JSON.stringify(next));
+  } catch {
+    // Ignore storage quota, private-mode, or test environment errors.
+  }
+}
+
 type DepartmentGroup = {
   nodeId: string;
   label: string;
@@ -80,7 +110,9 @@ function SidebarAgentsPanel({
     agent: AgentRecord;
     evolutions: PokemonEvolutionEdge[];
   } | null>(null);
-  const [collapsedDepts, setCollapsedDepts] = useState<Record<string, boolean>>({});
+  const [nodeExpandedMap, setNodeExpandedMap] = useState<Record<string, boolean>>(
+    readPersistedNodeExpandedMap,
+  );
   const [archivedExpanded, setArchivedExpanded] = useState(false);
   const [restoringAgentId, setRestoringAgentId] = useState<string | null>(null);
 
@@ -247,10 +279,15 @@ function SidebarAgentsPanel({
   );
 
   const toggleDeptCollapse = (nodeId: string) => {
-    setCollapsedDepts((prev) => ({
-      ...prev,
-      [nodeId]: !prev[nodeId],
-    }));
+    setNodeExpandedMap((prev) => {
+      const currentExpanded = prev[nodeId] !== false;
+      const next = {
+        ...prev,
+        [nodeId]: !currentExpanded,
+      };
+      writePersistedNodeExpandedMap(next);
+      return next;
+    });
   };
 
   const handleOpenAgentTerminal = (agent: AgentRecord) => {
@@ -380,7 +417,7 @@ function SidebarAgentsPanel({
         ) : (
           <div className="space-y-3">
             {departmentGroups.map((dept) => {
-              const isExpanded = normalizedQuery.length > 0 || !collapsedDepts[dept.nodeId];
+              const isExpanded = normalizedQuery.length > 0 || nodeExpandedMap[dept.nodeId] !== false;
               return (
                 <section
                   key={dept.nodeId}

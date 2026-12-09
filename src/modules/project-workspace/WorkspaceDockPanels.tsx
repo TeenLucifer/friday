@@ -92,9 +92,10 @@ export const DockActionsProvider = DockActionsContext.Provider;
 
 /** Dockview content renderer for the single-page unified Workbench panel (Projects wall + Team wall). */
 export function KanbanDockPanel({ api }: IDockviewPanelProps) {
-  const { nodes } = useNodes();
-  const [selectedNodeIds, setSelectedNodeIds] = useState<string[]>([]);
+  const { nodes, activeNodeId, setActiveNodeId } = useNodes();
   const [searchQuery, setSearchQuery] = useState('');
+  const normalizedActiveNodeId = normalizeNodeId(activeNodeId);
+  const activeNodeFilterIds = useMemo(() => [normalizedActiveNodeId], [normalizedActiveNodeId]);
 
   const orderedNodes = useMemo(() => {
     const list = Array.isArray(nodes) ? [...nodes] : [];
@@ -106,12 +107,6 @@ export function KanbanDockPanel({ api }: IDockviewPanelProps) {
     });
   }, [nodes]);
 
-  const handleToggleNodeFilter = (nodeId: string) => {
-    setSelectedNodeIds((prev) =>
-      prev.includes(nodeId) ? prev.filter((id) => id !== nodeId) : [...prev, nodeId],
-    );
-  };
-
   return (
     <div
       data-testid="workbench-dock-panel"
@@ -120,63 +115,55 @@ export function KanbanDockPanel({ api }: IDockviewPanelProps) {
         if (!api.isGroupActive) api.setActive();
       }}
     >
-      {/* Unified top filter bar: node filter pills (MAC / LINUX / WIN) + unified search box */}
+      {/* Unified top bar: single-select node Tab strip (MAC / LINUX / WIN) + unified search box */}
       <div
         data-testid="workbench-filter-bar"
-        className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border/70 bg-card/55 px-4 py-2"
+        className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border/70 bg-card/55 px-4"
       >
         <div
-          role="group"
-          aria-label="节点筛选"
+          role="tablist"
+          aria-label="节点切换"
           data-testid="workbench-node-filters"
-          className="flex flex-wrap items-center gap-1"
+          className="flex flex-wrap items-center gap-1 pt-1.5"
         >
-          {orderedNodes.length > 1 && (
-            <button
-              type="button"
-              data-testid="workbench-node-filter-all"
-              aria-pressed={selectedNodeIds.length === 0}
-              onClick={() => setSelectedNodeIds([])}
-              className={`inline-flex h-6 items-center rounded-md border px-2 text-[11px] font-medium transition-colors ${
-                selectedNodeIds.length === 0
-                  ? 'border-primary/50 bg-primary/15 text-foreground'
-                  : 'border-border/70 bg-background/70 text-muted-foreground hover:border-foreground/30 hover:text-foreground'
-              }`}
-            >
-              全部
-            </button>
-          )}
           {orderedNodes.map((node) => {
             const nid = normalizeNodeId(node.id);
             const isRemote = isRemoteNodeId(nid);
             const badge = formatPlatformBadge(node.platform, isRemote);
-            const isSelected = selectedNodeIds.includes(nid);
+            const isSelected = nid === normalizedActiveNodeId;
             const label = node.displayName?.trim() || (isRemote ? nid : '本机');
             return (
               <button
                 key={nid}
                 type="button"
+                role="tab"
                 data-testid={`workbench-node-filter-${nid}`}
-                aria-pressed={isSelected}
+                aria-selected={isSelected}
                 title={label}
-                onClick={() => handleToggleNodeFilter(nid)}
-                className={`inline-flex h-6 items-center gap-1.5 rounded-md border px-2 text-[11px] font-medium transition-colors ${
+                onClick={() => setActiveNodeId(nid)}
+                className={`relative inline-flex h-8 items-center gap-1.5 rounded-t-md px-2.5 text-xs font-medium transition-colors ${
                   isSelected
-                    ? 'border-primary/50 bg-primary/15 text-foreground'
-                    : 'border-border/70 bg-background/70 text-muted-foreground hover:border-foreground/30 hover:text-foreground'
+                    ? 'bg-background/85 text-foreground'
+                    : 'text-muted-foreground hover:bg-muted/50 hover:text-foreground'
                 }`}
               >
                 <PixelPokeBallIcon className="h-3 w-3 shrink-0" />
                 <span className="font-pixel text-[9px] uppercase leading-none">{badge}</span>
-                {orderedNodes.length > 1 && label && label !== badge && (
-                  <span className="max-w-[96px] truncate text-[11px] font-normal opacity-80">{label}</span>
+                {label && label !== badge && (
+                  <span className="whitespace-nowrap text-[11px] font-normal opacity-85">{label}</span>
+                )}
+                {isSelected && (
+                  <span
+                    aria-hidden="true"
+                    className="absolute inset-x-1.5 bottom-0 h-[2px] rounded-full bg-primary"
+                  />
                 )}
               </button>
             );
           })}
         </div>
 
-        <div className="relative w-56 max-w-full sm:w-64">
+        <div className="relative my-1.5 w-56 max-w-full sm:w-64">
           <PixelSearchIcon className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground/70" />
           <input
             type="text"
@@ -211,7 +198,7 @@ export function KanbanDockPanel({ api }: IDockviewPanelProps) {
             <KanbanBoard
               embedded
               externalSearchQuery={searchQuery}
-              externalSelectedNodeIds={selectedNodeIds}
+              externalSelectedNodeIds={activeNodeFilterIds}
             />
           </WorkspaceErrorBoundary>
         </section>
@@ -223,7 +210,7 @@ export function KanbanDockPanel({ api }: IDockviewPanelProps) {
             <TeamBoard
               embedded
               externalSearchQuery={searchQuery}
-              externalSelectedNodeIds={selectedNodeIds}
+              externalSelectedNodeIds={activeNodeFilterIds}
             />
           </WorkspaceErrorBoundary>
         </section>

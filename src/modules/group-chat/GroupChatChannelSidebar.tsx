@@ -83,6 +83,39 @@ type GroupChatChannelSidebarProps = {
   hideInlineNewDmButton?: boolean;
 };
 
+const CHAT_SIDEBAR_SECTIONS_STORAGE_KEY = 'friday:chat-sidebar-sections';
+
+type ChatSidebarSectionsState = {
+  projectGroups: boolean;
+  dms: boolean;
+};
+
+function readPersistedChatSidebarSections(): ChatSidebarSectionsState {
+  if (typeof window === 'undefined') {
+    return { projectGroups: true, dms: true };
+  }
+  try {
+    const raw = window.localStorage.getItem(CHAT_SIDEBAR_SECTIONS_STORAGE_KEY);
+    if (!raw) return { projectGroups: true, dms: true };
+    const parsed = JSON.parse(raw) as Partial<ChatSidebarSectionsState> | null;
+    return {
+      projectGroups: typeof parsed?.projectGroups === 'boolean' ? parsed.projectGroups : true,
+      dms: typeof parsed?.dms === 'boolean' ? parsed.dms : true,
+    };
+  } catch {
+    return { projectGroups: true, dms: true };
+  }
+}
+
+function writePersistedChatSidebarSections(state: ChatSidebarSectionsState): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(CHAT_SIDEBAR_SECTIONS_STORAGE_KEY, JSON.stringify(state));
+  } catch {
+    // Ignore storage quota or restricted storage errors.
+  }
+}
+
 function formatShortChannelTime(iso: string | null | undefined): string {
   if (!iso) return '';
   const ts = Date.parse(iso);
@@ -322,6 +355,18 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
   const [startingKey, setStartingKey] = useState<string | null>(null);
   // Tracks manual expansion of the bottom "已归档项目群" section (collapsed by default).
   const [archivedSectionExpanded, setArchivedSectionExpanded] = useState(false);
+  // Tracks collapsible state of "项目群" and "单聊" sections (both expanded by default, persisted in localStorage).
+  const [chatSections, setChatSections] = useState<ChatSidebarSectionsState>(
+    () => readPersistedChatSidebarSections(),
+  );
+  const didMountChatSectionsRef = useRef(false);
+  useEffect(() => {
+    if (!didMountChatSectionsRef.current) {
+      didMountChatSectionsRef.current = true;
+      return;
+    }
+    writePersistedChatSidebarSections(chatSections);
+  }, [chatSections]);
   // Tracks activeChannelId so selecting/opening an archived project group auto-expands "已归档项目群".
   const [trackedActiveChannelId, setTrackedActiveChannelId] = useState<string | null>(null);
 
@@ -601,6 +646,8 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
   const isArchivedSectionOpen =
     archivedSectionExpanded
     || (Boolean(normalizedSearch) && archivedProjectGroupChannels.length > 0);
+  const isProjectGroupsOpen = chatSections.projectGroups || Boolean(normalizedSearch);
+  const isDmsOpen = chatSections.dms || Boolean(normalizedSearch);
 
   const dmChannels = useMemo(() => {
     const rawDms = filteredChannels.filter((ch) => {
@@ -1107,59 +1154,122 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
           </div>
         )}
 
-        {activeProjectGroupChannels.length > 0 && (
-          <div data-testid="chat-project-groups-section" className="pb-1">
-            <div className="flex items-center justify-between px-2.5 pb-1 pt-1.5">
-              <span className="text-[11px] font-medium text-muted-foreground/80">
-                项目群 ({activeProjectGroupChannels.length})
-              </span>
+        {activeProjectGroupChannels.length > 0 && (() => {
+          const projectGroupsUnread = activeProjectGroupChannels.reduce(
+            (sum, ch) => sum + Math.max(0, ch.unreadCount || 0),
+            0,
+          );
+          return (
+            <div data-testid="chat-project-groups-section" className="pb-1">
+              <div className="flex items-center justify-between gap-1 px-1.5 pb-1 pt-1.5">
+                <button
+                  type="button"
+                  data-testid="chat-project-groups-toggle"
+                  aria-expanded={isProjectGroupsOpen}
+                  onClick={() =>
+                    setChatSections((prev) => ({ ...prev, projectGroups: !prev.projectGroups }))
+                  }
+                  className="flex min-w-0 flex-1 items-center gap-1 rounded px-1 py-0.5 text-left text-[11px] font-medium text-muted-foreground/80 transition-colors hover:bg-accent/50 hover:text-foreground"
+                >
+                  {isProjectGroupsOpen ? (
+                    <ChevronDown className="h-3 w-3 shrink-0" />
+                  ) : (
+                    <ChevronRight className="h-3 w-3 shrink-0" />
+                  )}
+                  <span className="truncate">项目群 ({activeProjectGroupChannels.length})</span>
+                </button>
+                {!isProjectGroupsOpen && projectGroupsUnread > 0 && (
+                  <span
+                    data-testid="chat-project-groups-unread"
+                    className="font-pixel inline-flex h-4 min-w-[16px] shrink-0 items-center justify-center rounded-sm bg-destructive/90 px-1 text-[8px] font-semibold tabular-nums leading-none text-destructive-foreground"
+                  >
+                    {projectGroupsUnread > 99 ? '99+' : projectGroupsUnread}
+                  </span>
+                )}
+              </div>
+              {isProjectGroupsOpen && (
+                <div className="space-y-0.5">
+                  {activeProjectGroupChannels.map((channel) => renderChannelItem(channel))}
+                </div>
+              )}
             </div>
-            <div className="space-y-0.5">
-              {activeProjectGroupChannels.map((channel) => renderChannelItem(channel))}
-            </div>
-          </div>
-        )}
+          );
+        })()}
 
-        <div
-          ref={hideSearchBar && !hideInlineNewDmButton ? pickerContainerRef : undefined}
-          className="relative flex items-center justify-between px-2.5 pb-1 pt-2"
-        >
-          <span className="text-[11px] font-medium text-muted-foreground/80">
-            单聊 ({dmChannels.length})
-          </span>
-
-          {hideSearchBar && !hideInlineNewDmButton && (
-            <>
-              <button
-                type="button"
-                data-testid="chat-new-dm-button"
-                aria-label="发起单聊"
-                aria-expanded={pickerOpen}
-                title="发起单聊"
-                onClick={() => setPickerOpen((prev) => !prev)}
-                className={`flex h-6 w-6 items-center justify-center rounded-md transition-colors ${
-                  pickerOpen
-                    ? 'bg-primary/15 text-primary'
-                    : 'text-muted-foreground hover:bg-accent/70 hover:text-foreground'
-                }`}
+        {(() => {
+          const dmUnread = dmChannels.reduce(
+            (sum, ch) => sum + Math.max(0, ch.unreadCount || 0),
+            0,
+          );
+          return (
+            <div data-testid="chat-dms-section">
+              <div
+                ref={hideSearchBar && !hideInlineNewDmButton ? pickerContainerRef : undefined}
+                className="relative flex items-center justify-between gap-1 px-1.5 pb-1 pt-2"
               >
-                <MessageSquarePlus className="h-3.5 w-3.5" />
-              </button>
-              {dmPickerPopover}
-            </>
-          )}
-        </div>
+                <button
+                  type="button"
+                  data-testid="chat-dms-toggle"
+                  aria-expanded={isDmsOpen}
+                  onClick={() => setChatSections((prev) => ({ ...prev, dms: !prev.dms }))}
+                  className="flex min-w-0 flex-1 items-center gap-1 rounded px-1 py-0.5 text-left text-[11px] font-medium text-muted-foreground/80 transition-colors hover:bg-accent/50 hover:text-foreground"
+                >
+                  {isDmsOpen ? (
+                    <ChevronDown className="h-3 w-3 shrink-0" />
+                  ) : (
+                    <ChevronRight className="h-3 w-3 shrink-0" />
+                  )}
+                  <span className="truncate">单聊 ({dmChannels.length})</span>
+                </button>
 
-        {dmChannels.length === 0 ? (
-          <div className="flex flex-col items-center gap-1.5 px-2.5 py-5 text-center text-[11px] leading-relaxed text-muted-foreground/75">
-            {normalizedSearch && <PixelDinoMark className="h-7 w-auto text-muted-foreground/30" />}
-            <span>{normalizedSearch ? '没有匹配的会话' : '点击发起单聊图标或右栏成员即可发起单聊'}</span>
-          </div>
-        ) : (
-          <div className="space-y-0.5">
-            {dmChannels.map((channel) => renderChannelItem(channel))}
-          </div>
-        )}
+                <div className="flex shrink-0 items-center gap-1">
+                  {!isDmsOpen && dmUnread > 0 && (
+                    <span
+                      data-testid="chat-dms-unread"
+                      className="font-pixel inline-flex h-4 min-w-[16px] shrink-0 items-center justify-center rounded-sm bg-destructive/90 px-1 text-[8px] font-semibold tabular-nums leading-none text-destructive-foreground"
+                    >
+                      {dmUnread > 99 ? '99+' : dmUnread}
+                    </span>
+                  )}
+
+                  {hideSearchBar && !hideInlineNewDmButton && (
+                    <>
+                      <button
+                        type="button"
+                        data-testid="chat-new-dm-button"
+                        aria-label="发起单聊"
+                        aria-expanded={pickerOpen}
+                        title="发起单聊"
+                        onClick={() => setPickerOpen((prev) => !prev)}
+                        className={`flex h-6 w-6 items-center justify-center rounded-md transition-colors ${
+                          pickerOpen
+                            ? 'bg-primary/15 text-primary'
+                            : 'text-muted-foreground hover:bg-accent/70 hover:text-foreground'
+                        }`}
+                      >
+                        <MessageSquarePlus className="h-3.5 w-3.5" />
+                      </button>
+                      {dmPickerPopover}
+                    </>
+                  )}
+                </div>
+              </div>
+
+              {isDmsOpen && (
+                dmChannels.length === 0 ? (
+                  <div className="flex flex-col items-center gap-1.5 px-2.5 py-5 text-center text-[11px] leading-relaxed text-muted-foreground/75">
+                    {normalizedSearch && <PixelDinoMark className="h-7 w-auto text-muted-foreground/30" />}
+                    <span>{normalizedSearch ? '没有匹配的会话' : '点击发起单聊图标或右栏成员即可发起单聊'}</span>
+                  </div>
+                ) : (
+                  <div className="space-y-0.5">
+                    {dmChannels.map((channel) => renderChannelItem(channel))}
+                  </div>
+                )
+              )}
+            </div>
+          );
+        })()}
 
         {archivedProjectGroupChannels.length > 0 && (
           <section

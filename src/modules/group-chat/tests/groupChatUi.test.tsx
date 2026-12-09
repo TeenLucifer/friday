@@ -618,6 +618,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  window.localStorage.removeItem('friday:chat-sidebar-sections');
   vi.unstubAllGlobals();
 });
 
@@ -1265,9 +1266,10 @@ test('fused left channel sidebar + Dockview GroupChatPanel switches channels, hi
   assert.ok(await screen.findByTestId('group-chat-channel-sidebar'));
   assert.equal(screen.getByTestId('group-chat-channel-sidebar').getAttribute('data-embedded'), 'true');
   assert.ok(screen.getByTestId('group-chat-members-sidebar'));
-  assert.ok(await screen.findByTestId('chat-member-task-group-local-_friday'));
-  assert.ok(screen.getByTestId('chat-member-task-group-node-win-win-train'));
-  assert.ok(screen.getByTestId('chat-member-task-group-local-idle-doc-task'));
+  assert.ok(await screen.findByTestId('chat-members-node-group-local'));
+  assert.ok(screen.getByTestId('chat-members-node-group-node-win'));
+  assert.ok(screen.getByTestId('chat-members-node-toggle-local'));
+  assert.ok(screen.getByTestId('chat-members-node-toggle-node-win'));
   assert.equal(screen.queryByTestId('members-dormant-toggle'), null);
   assert.equal(screen.queryByRole('button', { name: '刷新工作群消息' }), null);
   assert.equal(screen.queryByRole('button', { name: '刷新在线成员' }), null);
@@ -1346,7 +1348,7 @@ test('smart @ mention menu exposes Friday + all members (including offline dorma
   renderWorkspaceGroupChat({ initialTabOpen: true });
 
   const textarea = (await screen.findByLabelText('发送工作群消息')) as HTMLTextAreaElement;
-  await screen.findByTestId('chat-member-task-group-node-win-win-train');
+  await screen.findByTestId('chat-members-node-group-node-win');
 
   // 1. In main group, typing "@" pins concrete Friday sessions first (no duplicate generic Friday), then ALL other members.
   fireEvent.change(textarea, { target: { value: '请看 @', selectionStart: 4 } });
@@ -1723,15 +1725,16 @@ test('enlarged avatars, spacious composer textarea, and omitted duplicate mentio
   assert.equal(dmSprites[0]?.getAttribute('data-pokemon-id'), String(FRIDAY_POKEMON.id));
 
   const membersSidebar = screen.getByTestId('group-chat-members-sidebar');
-  assert.ok(membersSidebar.className.includes('w-[204px]'));
+  assert.equal(membersSidebar.style.width, '228px');
+  assert.ok(screen.getByTestId('group-chat-members-resize-handle'));
   const memberRow = await screen.findByTestId('chat-member-row-node-win-win-train-sess-win');
   const memberAvatar = memberRow.querySelector('[data-avatar-kind="pokemon"]');
   assert.ok(memberAvatar?.className.includes('h-5 w-5'));
   // Compact single-line row omits second-line provider/status text (keeps full info in hover title).
   assert.equal(memberRow.textContent?.includes('CODEX'), false);
   assert.ok(memberRow.getAttribute('title')?.includes('CODEX'));
-  assert.ok(screen.getByTestId('chat-member-task-group-node-win-win-train').textContent?.includes('Win'));
-  assert.equal(screen.getByTestId('chat-member-task-group-local-_friday').textContent?.includes('MacBook'), false);
+  assert.equal(screen.getByTestId('chat-members-node-platform-node-win').textContent, 'WIN');
+  assert.equal(screen.getByTestId('chat-members-node-platform-local').textContent, 'MAC');
 
   // 4. Composer textarea is taller/more spacious (min-h-[88px] max-h-[220px]), and @ mention popup avatar is 28px (h-7 w-7).
   const textarea = screen.getByLabelText('发送工作群消息') as HTMLTextAreaElement;
@@ -1821,11 +1824,10 @@ test('groups session-level members under task headers, gives each session a dedi
   assert.equal(screen.queryByTestId('chat-member-group-history-local-task-management'), null);
   assert.equal(screen.getByTestId('group-chat-members-sidebar').textContent?.includes('历史会话'), false);
 
-  const taskMgmtGroup = screen.getByTestId('chat-member-task-group-local-task-management');
-  assert.ok(within(taskMgmtGroup).getByText('Agent 任务管理系统'));
-  const liveARow = within(taskMgmtGroup).getByTestId('chat-member-row-local-task-management-live-a');
-  const liveBRow = within(taskMgmtGroup).getByTestId('chat-member-row-local-task-management-live-b');
-  const oldRow = within(taskMgmtGroup).getByTestId('chat-member-row-local-task-management-old');
+  const localNodeGroup = screen.getByTestId('chat-members-node-group-local');
+  const liveARow = within(localNodeGroup).getByTestId('chat-member-row-local-task-management-live-a');
+  const liveBRow = within(localNodeGroup).getByTestId('chat-member-row-local-task-management-live-b');
+  const oldRow = within(localNodeGroup).getByTestId('chat-member-row-local-task-management-old');
   assert.equal(liveARow.getAttribute('data-member-status'), 'busy');
   assert.equal(liveBRow.getAttribute('data-member-status'), 'idle');
   assert.equal(oldRow.getAttribute('data-member-status'), 'offline');
@@ -1839,10 +1841,11 @@ test('groups session-level members under task headers, gives each session a dedi
   assert.ok(oldAvatar?.className.includes('grayscale'));
   assert.ok(oldAvatar?.className.includes('opacity-60'));
 
-  // 3. Dormant tasks render directly in the flat list (after active groups); peer remote _friday is preserved.
-  assert.ok(screen.getByTestId('chat-member-task-group-local-pet-collar-promo'));
-  assert.ok(screen.getByTestId('chat-member-task-group-local-beta-dormant'));
-  assert.ok(screen.getByTestId('chat-member-task-group-node-win-_friday'));
+  // 3. Dormant session members render directly under their node group (unassigned non-owner project folders omitted); peer remote _friday is preserved under its node group.
+  assert.ok(within(localNodeGroup).getByTestId('chat-member-row-local-pet-collar-promo-p1'));
+  assert.equal(screen.queryByText('Beta 休眠任务'), null);
+  const winNodeGroup = screen.getByTestId('chat-members-node-group-node-win');
+  assert.ok(within(winNodeGroup).getByTestId('chat-member-row-node-win-_friday-ghost'));
 
   // 4. "+ 发起单聊" popover lists active sessions + dormant tasks and sends session-level DM payload.
   fireEvent.click(screen.getByTestId('chat-new-dm-button'));
@@ -2368,12 +2371,33 @@ test('supports click-to-DM on bubble avatar/name, member Terminal hover action, 
 
     mockListMembers.mockResolvedValue(
       makeJsonResponse({
-        members: SAMPLE_MEMBERS,
+        members: [
+          ...SAMPLE_MEMBERS,
+          {
+            memberId: 'local:idle-backlog',
+            nodeId: 'local',
+            nodeName: 'MacBook',
+            taskId: 'idle-backlog',
+            taskTitle: '待启动任务',
+            taskStatus: 'in_progress',
+            repos: [],
+            sessionId: null,
+            sessionLabel: '待启动成员',
+            provider: 'agy',
+            role: 'member',
+            mentionHandle: '@待启动成员',
+            alive: false,
+            busy: false,
+            state: 'exited',
+            lastMessageAt: null,
+            messageCount: 0,
+          },
+        ],
         unassignedTasks: [
           {
             nodeId: 'local',
             nodeName: 'MacBook',
-            taskId: 'idle-backlog',
+            taskId: 'idle-backlog-folder',
             taskTitle: '待启动任务',
             taskStatus: 'in_progress',
             repos: [],
@@ -2406,9 +2430,10 @@ test('supports click-to-DM on bubble avatar/name, member Terminal hover action, 
     const hoverDmBtn = screen.getByRole('button', { name: '与 训练主进程 单聊' });
     assert.equal(hoverDmBtn.getAttribute('title'), '发起单聊');
 
-    // Unassigned task without sessionId falls back to focusing the task.
-    const unassignedTerminalBtn = screen.getByRole('button', { name: '打开 待启动任务 终端' });
-    fireEvent.click(unassignedTerminalBtn);
+    // Unassigned non-owner project folders are omitted; a sessionless member row falls back to focusing the task.
+    assert.equal(screen.queryByRole('button', { name: '打开 待启动任务 终端' }), null);
+    const sessionlessMemberBtn = screen.getByRole('button', { name: '打开 待启动成员 终端' });
+    fireEvent.click(sessionlessMemberBtn);
     assert.deepEqual(mockSetFocusedTask.mock.calls.at(-1), ['idle-backlog', 'local']);
 
     // 2. @ mention menu uses valid Tailwind v3 highlight classes and scrolls highlighted option into view.
@@ -2528,7 +2553,7 @@ test('pins concrete Friday sessions (busy -> idle -> offline) without generic du
   );
 
   const firstView = renderWorkspaceGroupChat({ initialTabOpen: true });
-  await screen.findByTestId('chat-member-task-group-node-win-win-train');
+  await screen.findByTestId('chat-members-node-group-node-win');
 
   const textarea = screen.getByLabelText('发送工作群消息') as HTMLTextAreaElement;
   fireEvent.change(textarea, { target: { value: '@', selectionStart: 1 } });
@@ -2580,7 +2605,7 @@ test('pins concrete Friday sessions (busy -> idle -> offline) without generic du
   );
 
   renderWorkspaceGroupChat({ initialTabOpen: true });
-  await screen.findByTestId('chat-member-task-group-node-win-win-train');
+  await screen.findByTestId('chat-members-node-group-node-win');
   const fallbackTextarea = screen.getByLabelText('发送工作群消息') as HTMLTextAreaElement;
   fireEvent.change(fallbackTextarea, { target: { value: '@', selectionStart: 1 } });
   const fallbackMenu = await screen.findByTestId('group-chat-mention-menu');
@@ -9055,4 +9080,130 @@ test('filters archived agents (status === archived) from DM list, DM picker, mem
   assert.ok(within(msgCard).getByText('已归档前员工'));
   assert.ok(within(msgCard).getByText('这是归档前发出的历史消息'));
   assert.ok(msgCard.querySelector('[data-avatar-kind="pokemon"][data-pokemon-id="143"]'));
+});
+
+test('GroupChatChannelSidebar supports collapsing 项目群 and 单聊 with unread summary badges, search auto-expand, and localStorage persistence', () => {
+  const mainChannel: GroupChannelSummary = {
+    id: 'group:main',
+    kind: 'group',
+    title: '工作群',
+    participants: [],
+    createdAt: '2026-12-08T00:00:00.000Z',
+    updatedAt: '2026-12-08T00:00:00.000Z',
+    lastMessageId: 1,
+    lastMessagePreview: '欢迎',
+    lastMessageAt: '2026-12-08T00:00:00.000Z',
+    lastSenderName: '星期五',
+    unreadCount: 0,
+  };
+  const projectGroup: GroupChannelSummary = {
+    id: 'project:alpha-1',
+    kind: 'group',
+    title: '阿尔法项目群',
+    projectNodeId: 'local',
+    projectId: 'alpha-1',
+    projectStatus: 'in_progress',
+    participants: [],
+    createdAt: '2026-12-08T00:00:00.000Z',
+    updatedAt: '2026-12-08T00:01:00.000Z',
+    lastMessageId: 2,
+    lastMessagePreview: '进度更新',
+    lastMessageAt: '2026-12-08T00:01:00.000Z',
+    lastSenderName: '工程 1 号',
+    unreadCount: 4,
+  };
+  const dmChannel: GroupChannelSummary = {
+    id: 'dm:local:task-a:sess-a',
+    kind: 'dm',
+    title: '工程 1 号',
+    participants: [
+      {
+        key: 'local:task-a:sess-a',
+        kind: 'session',
+        nodeId: 'local',
+        nodeName: 'MacBook',
+        taskId: 'task-a',
+        taskTitle: '任务 A',
+        sessionId: 'sess-a',
+        sessionLabel: '工程 1 号',
+        label: '工程 1 号',
+      },
+    ],
+    createdAt: '2026-12-08T00:00:00.000Z',
+    updatedAt: '2026-12-08T00:02:00.000Z',
+    lastMessageId: 3,
+    lastMessagePreview: '收到',
+    lastMessageAt: '2026-12-08T00:02:00.000Z',
+    lastSenderName: '工程 1 号',
+    unreadCount: 3,
+  };
+
+  const { rerender, unmount } = render(
+    <GroupChatChannelSidebar
+      channels={[mainChannel, projectGroup, dmChannel]}
+      activeChannelId="group:main"
+      members={[]}
+      unassignedTasks={[]}
+      onlineMemberCount={1}
+      onSelectChannel={vi.fn()}
+      onStartDm={vi.fn(async () => null)}
+    />,
+  );
+
+  const projectGroupsToggle = screen.getByTestId('chat-project-groups-toggle');
+  const dmsToggle = screen.getByTestId('chat-dms-toggle');
+  assert.equal(projectGroupsToggle.getAttribute('aria-expanded'), 'true');
+  assert.equal(dmsToggle.getAttribute('aria-expanded'), 'true');
+  assert.ok(screen.getByTestId('chat-channel-item-project:alpha-1'));
+  assert.ok(screen.getByTestId('chat-channel-item-dm:local:task-a:sess-a'));
+  assert.equal(screen.queryByTestId('chat-project-groups-unread'), null);
+  assert.equal(screen.queryByTestId('chat-dms-unread'), null);
+
+  // Collapse both sections -> lists hidden, compact unread badges shown, persisted to localStorage.
+  fireEvent.click(projectGroupsToggle);
+  fireEvent.click(dmsToggle);
+  assert.equal(projectGroupsToggle.getAttribute('aria-expanded'), 'false');
+  assert.equal(dmsToggle.getAttribute('aria-expanded'), 'false');
+  assert.equal(screen.queryByTestId('chat-channel-item-project:alpha-1'), null);
+  assert.equal(screen.queryByTestId('chat-channel-item-dm:local:task-a:sess-a'), null);
+  assert.equal(screen.getByTestId('chat-project-groups-unread').textContent, '4');
+  assert.equal(screen.getByTestId('chat-dms-unread').textContent, '3');
+  assert.deepEqual(
+    JSON.parse(window.localStorage.getItem('friday:chat-sidebar-sections') ?? '{}'),
+    { projectGroups: false, dms: false },
+  );
+
+  // Active search query auto-expands collapsed sections to reveal matching results.
+  rerender(
+    <GroupChatChannelSidebar
+      channels={[mainChannel, projectGroup, dmChannel]}
+      activeChannelId="group:main"
+      members={[]}
+      unassignedTasks={[]}
+      onlineMemberCount={1}
+      externalSearchQuery="阿尔法"
+      onSelectChannel={vi.fn()}
+      onStartDm={vi.fn(async () => null)}
+    />,
+  );
+  assert.equal(screen.getByTestId('chat-project-groups-toggle').getAttribute('aria-expanded'), 'true');
+  assert.ok(screen.getByTestId('chat-channel-item-project:alpha-1'));
+
+  // Remounting without search restores persisted collapsed states from localStorage.
+  unmount();
+  render(
+    <GroupChatChannelSidebar
+      channels={[mainChannel, projectGroup, dmChannel]}
+      activeChannelId="group:main"
+      members={[]}
+      unassignedTasks={[]}
+      onlineMemberCount={1}
+      onSelectChannel={vi.fn()}
+      onStartDm={vi.fn(async () => null)}
+    />,
+  );
+  assert.equal(screen.getByTestId('chat-project-groups-toggle').getAttribute('aria-expanded'), 'false');
+  assert.equal(screen.getByTestId('chat-dms-toggle').getAttribute('aria-expanded'), 'false');
+  assert.equal(screen.getByTestId('chat-project-groups-unread').textContent, '4');
+  assert.equal(screen.getByTestId('chat-dms-unread').textContent, '3');
 });

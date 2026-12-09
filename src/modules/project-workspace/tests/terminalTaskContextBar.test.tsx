@@ -89,6 +89,14 @@ const harness = vi.hoisted(() => ({
     }>;
   },
   killSpiesByTerminalId: new Map<string, ReturnType<typeof vi.fn>>(),
+  activeNodeId: 'local',
+  activeNodeListeners: new Set<(nextId: string) => void>(),
+  setActiveNodeIdSpy: vi.fn((nextId: string) => {
+    harness.activeNodeId = nextId;
+    for (const listener of harness.activeNodeListeners) {
+      listener(nextId);
+    }
+  }),
 }));
 
 vi.mock('@/shared/api', async (importOriginal) => {
@@ -153,20 +161,34 @@ vi.mock('@/modules/agents', async (importOriginal) => {
 });
 
 vi.mock('@/modules/nodes', () => ({
-  useNodes: () => ({
-    nodes: harness.nodes,
-    activeNodeId: 'local',
-    activeNode: harness.nodes[0] ?? { id: 'local', name: 'MacBook', displayName: 'MacBook', status: 'online', isLocal: true },
-    setActiveNodeId: vi.fn(),
-    isLoading: false,
-    refreshNodes: vi.fn(),
-    getSelfPairingInfo: vi.fn(),
-    createNode: vi.fn(),
-    updateNode: vi.fn(),
-    deleteNode: vi.fn(),
-    testNode: vi.fn(),
-    getNodeLabel: () => 'MacBook',
-  }),
+  useNodes: () => {
+    const [activeNodeId, setLocalActiveNodeId] = useState(() => harness.activeNodeId);
+    useEffect(() => {
+      const listener = (nextId: string) => setLocalActiveNodeId(nextId);
+      harness.activeNodeListeners.add(listener);
+      return () => {
+        harness.activeNodeListeners.delete(listener);
+      };
+    }, []);
+    const activeNode =
+      harness.nodes.find((node) => node.id === activeNodeId)
+      ?? harness.nodes[0]
+      ?? { id: 'local', name: 'MacBook', displayName: 'MacBook', status: 'online', isLocal: true };
+    return {
+      nodes: harness.nodes,
+      activeNodeId,
+      activeNode,
+      setActiveNodeId: harness.setActiveNodeIdSpy,
+      isLoading: false,
+      refreshNodes: vi.fn(),
+      getSelfPairingInfo: vi.fn(),
+      createNode: vi.fn(),
+      updateNode: vi.fn(),
+      deleteNode: vi.fn(),
+      testNode: vi.fn(),
+      getNodeLabel: () => activeNode.displayName || activeNode.name || 'MacBook',
+    };
+  },
 }));
 
 vi.mock('@/modules/tasks/KanbanBoard', () => ({
@@ -430,6 +452,9 @@ afterEach(() => {
     { id: 'local', name: 'MacBook', displayName: 'MacBook', status: 'online', isLocal: true },
   ];
   harness.killSpiesByTerminalId.clear();
+  harness.activeNodeId = 'local';
+  harness.activeNodeListeners.clear();
+  harness.setActiveNodeIdSpy.mockClear();
 });
 
 test('shows FRIDAY pixel home watermark on fresh load, opens Kanban via home entry without global context bar, and renders per-task context bars inside split terminals', () => {
@@ -875,16 +900,38 @@ test('FRIDAY pixel home watermark renders dynamic online nodes and navigates to 
     expect(harness.dockApi?.panels[0]?.id).toBe('kanban');
     expect(harness.dockApi?.panels[0]?.title).toBe('工作台');
 
-    // Unified top filter bar forwards searchQuery and selectedNodeIds to BOTH KanbanBoard and TeamBoard simultaneously.
+    // Unified top bar: single-select node Tab strip (no "全部" multi-select button) + unified search forwards to BOTH boards.
+    expect(screen.queryByTestId('workbench-node-filter-all')).toBeNull();
+    const nodeTabList = screen.getByTestId('workbench-node-filters');
+    expect(nodeTabList.getAttribute('role')).toBe('tablist');
+    const localTab = screen.getByTestId('workbench-node-filter-local');
+    const winTab = screen.getByTestId('workbench-node-filter-win-1');
+    expect(localTab.getAttribute('role')).toBe('tab');
+    expect(winTab.getAttribute('role')).toBe('tab');
+    expect(localTab.getAttribute('aria-selected')).toBe('true');
+    expect(winTab.getAttribute('aria-selected')).toBe('false');
+    expect(screen.getByTestId('mock-kanban-board').getAttribute('data-nodes')).toBe('local');
+    expect(screen.getByTestId('mock-team-board').getAttribute('data-nodes')).toBe('local');
+
     fireEvent.change(screen.getByTestId('workbench-search-input'), { target: { value: '工程' } });
     expect(screen.getByTestId('mock-kanban-board').getAttribute('data-search')).toBe('工程');
     expect(screen.getByTestId('mock-team-board').getAttribute('data-search')).toBe('工程');
-    fireEvent.click(screen.getByTestId('workbench-node-filter-local'));
+
+    // Clicking WIN tab switches global activeNodeId via setActiveNodeId('win-1') and syncs BOTH boards to ['win-1'].
+    fireEvent.click(winTab);
+    expect(harness.setActiveNodeIdSpy).toHaveBeenCalledWith('win-1');
+    expect(winTab.getAttribute('aria-selected')).toBe('true');
+    expect(localTab.getAttribute('aria-selected')).toBe('false');
+    expect(screen.getByTestId('mock-kanban-board').getAttribute('data-nodes')).toBe('win-1');
+    expect(screen.getByTestId('mock-team-board').getAttribute('data-nodes')).toBe('win-1');
+
+    // Clicking MAC tab switches back to 'local'.
+    fireEvent.click(localTab);
+    expect(harness.setActiveNodeIdSpy).toHaveBeenCalledWith('local');
+    expect(localTab.getAttribute('aria-selected')).toBe('true');
+    expect(winTab.getAttribute('aria-selected')).toBe('false');
     expect(screen.getByTestId('mock-kanban-board').getAttribute('data-nodes')).toBe('local');
     expect(screen.getByTestId('mock-team-board').getAttribute('data-nodes')).toBe('local');
-    fireEvent.click(screen.getByTestId('workbench-node-filter-all'));
-    expect(screen.getByTestId('mock-kanban-board').getAttribute('data-nodes')).toBe('');
-    expect(screen.getByTestId('mock-team-board').getAttribute('data-nodes')).toBe('');
 
     // Re-calling openKanban() focuses the SAME single Workbench tab without duplicating.
     act(() => {

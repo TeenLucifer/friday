@@ -1,5 +1,6 @@
-import { memo, useMemo } from 'react';
-import { WifiOff } from 'lucide-react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { KeyboardEvent as ReactKeyboardEvent, PointerEvent as ReactPointerEvent } from 'react';
+import { ChevronDown, ChevronRight, WifiOff } from 'lucide-react';
 
 import {
   isArchivedAgentTarget,
@@ -8,21 +9,26 @@ import {
   type AgentAvatarIndex,
 } from '@/modules/group-chat/agentAvatarIndex';
 import { formatOwnerDisplayName, isProjectGroupChannel } from '@/modules/group-chat/channelDisplay';
+import type { StartDmTarget } from '@/modules/group-chat/context/GroupChatContext';
 import { PokemonAvatar, readAvatarPokemonId } from '@/modules/group-chat/GroupChatAvatar';
 import {
   getPokemonAvatarById,
   getPokemonAvatarForTask,
   getPokemonEasterEggTitle,
 } from '@/modules/group-chat/pokemonAvatars';
-import { PixelChatIcon, PixelChevronsRightIcon } from '@/shared/ui';
-import type { StartDmTarget } from '@/modules/group-chat/context/GroupChatContext';
 import {
   getTaskStatusLabel,
-  groupSessionMembersByTask,
+  taskStatusRank,
   type SessionMemberItem,
-  type TaskSessionGroup,
 } from '@/modules/group-chat/taskMemberAggregation';
-import { formatPlatformDisplayName, LOCAL_NODE_ID, normalizeNodeId } from '@/shared/nodeRouting';
+import {
+  COORDINATOR_TASK_ID,
+  formatPlatformBadge,
+  formatPlatformDisplayName,
+  isRemoteNodeId,
+  LOCAL_NODE_ID,
+  normalizeNodeId,
+} from '@/shared/nodeRouting';
 import type {
   GroupChannelParticipant,
   GroupChannelSummary,
@@ -30,6 +36,77 @@ import type {
   GroupMemberRecord,
   GroupUnassignedTaskRecord,
 } from '@/shared/types';
+import { PixelChatIcon, PixelChevronsRightIcon } from '@/shared/ui';
+
+export const CHAT_MEMBERS_SIDEBAR_WIDTH_STORAGE_KEY = 'friday:chat-members-sidebar-width';
+export const CHAT_MEMBERS_NODE_EXPANDED_STORAGE_KEY = 'friday:chat-members-node-expanded';
+export const DEFAULT_CHAT_MEMBERS_SIDEBAR_WIDTH = 228;
+export const MIN_CHAT_MEMBERS_SIDEBAR_WIDTH = 180;
+export const MAX_CHAT_MEMBERS_SIDEBAR_WIDTH = 420;
+const KEYBOARD_RESIZE_STEP = 12;
+
+function clampSidebarWidth(width: number): number {
+  if (!Number.isFinite(width)) return DEFAULT_CHAT_MEMBERS_SIDEBAR_WIDTH;
+  return Math.min(
+    MAX_CHAT_MEMBERS_SIDEBAR_WIDTH,
+    Math.max(MIN_CHAT_MEMBERS_SIDEBAR_WIDTH, Math.round(width)),
+  );
+}
+
+function readPersistedSidebarWidth(): number {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) {
+      return DEFAULT_CHAT_MEMBERS_SIDEBAR_WIDTH;
+    }
+    const raw = window.localStorage.getItem(CHAT_MEMBERS_SIDEBAR_WIDTH_STORAGE_KEY);
+    if (!raw) return DEFAULT_CHAT_MEMBERS_SIDEBAR_WIDTH;
+    const parsed = Number(raw);
+    if (!Number.isFinite(parsed)) return DEFAULT_CHAT_MEMBERS_SIDEBAR_WIDTH;
+    return clampSidebarWidth(parsed);
+  } catch {
+    return DEFAULT_CHAT_MEMBERS_SIDEBAR_WIDTH;
+  }
+}
+
+function writePersistedSidebarWidth(width: number): void {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return;
+    window.localStorage.setItem(
+      CHAT_MEMBERS_SIDEBAR_WIDTH_STORAGE_KEY,
+      String(clampSidebarWidth(width)),
+    );
+  } catch {
+    // Ignore storage quota, private-mode, or test environment errors.
+  }
+}
+
+function readPersistedNodeExpandedMap(): Record<string, boolean> {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return {};
+    const raw = window.localStorage.getItem(CHAT_MEMBERS_NODE_EXPANDED_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const next: Record<string, boolean> = {};
+    for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
+      if (typeof value === 'boolean') {
+        next[key] = value;
+      }
+    }
+    return next;
+  } catch {
+    return {};
+  }
+}
+
+function writePersistedNodeExpandedMap(next: Record<string, boolean>): void {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return;
+    window.localStorage.setItem(CHAT_MEMBERS_NODE_EXPANDED_STORAGE_KEY, JSON.stringify(next));
+  } catch {
+    // Ignore storage quota, private-mode, or test environment errors.
+  }
+}
 
 type GroupChatMembersSidebarProps = {
   activeChannel?: GroupChannelSummary | null;
@@ -52,6 +129,21 @@ type ParticipantWithAgentMeta = GroupChannelParticipant & {
   agentId?: string | null;
   memberRole?: string | null;
   avatarPokemonId?: number | null;
+};
+
+type MemberRecordWithMeta = GroupMemberRecord & {
+  agentId?: string | null;
+  agentRole?: string | null;
+  avatarPokemonId?: number | null;
+};
+
+type GlobalNodeMemberGroup = {
+  nodeId: string;
+  nodeName: string;
+  platformBadge: string;
+  isRemote: boolean;
+  members: SessionMemberItem[];
+  onlineCount: number;
 };
 
 function matchLiveMemberForParticipant(
@@ -145,7 +237,7 @@ function buildProjectParticipantItems(
 
     const isOwner =
       participant.kind === 'owner'
-      || taskId === '_friday'
+      || taskId === COORDINATOR_TASK_ID
       || matched?.role === 'owner';
     const isAlive = Boolean(matched?.alive);
     const isBusy = isAlive && Boolean(matched?.busy);
@@ -186,8 +278,6 @@ function buildProjectParticipantItems(
     });
   }
 
-  const statusRank = (status: SessionMemberItem['status']) =>
-    status === 'busy' ? 2 : status === 'idle' ? 1 : 0;
   const isPmItem = (item: SessionMemberItem) => item.memberRole?.toLowerCase() === 'pm';
 
   return items.sort((a, b) => {
@@ -195,7 +285,7 @@ function buildProjectParticipantItems(
     const bIsPm = isPmItem(b);
     if (aIsPm !== bIsPm) return aIsPm ? -1 : 1;
     if (a.isOwner !== b.isOwner) return a.isOwner ? -1 : 1;
-    const diff = statusRank(b.status) - statusRank(a.status);
+    const diff = taskStatusRank(b.status) - taskStatusRank(a.status);
     if (diff !== 0) return diff;
     return a.displayName.localeCompare(b.displayName, 'zh-CN');
   });
@@ -203,6 +293,7 @@ function buildProjectParticipantItems(
 
 const MAC_NODE_TAG_REGEX = /mac|darwin|macbook|imac/i;
 const WIN_NODE_TAG_REGEX = /(?:^|[^a-z])win(?:dows)?|\b(?:desktop|laptop)-[a-z0-9-]+/i;
+const LINUX_NODE_TAG_REGEX = /linux|ubuntu|debian|centos|arch|fedora|wsl|小新/i;
 
 /** Formats a symmetric compact machine tag (`Mac` / `Win` / `Linux` / truncated hostname) preferring real `platform`. */
 export function formatCompactNodeTag(
@@ -239,7 +330,260 @@ export function formatCompactNodeTag(
   return normalizedId === LOCAL_NODE_ID ? null : normalizedId.slice(0, 8);
 }
 
-/** Right column of the 3-column IM workspace showing flat, compact task-grouped session members (QQ/Discord style). */
+function resolveNodePlatformBadge(
+  nodeId: string,
+  nodeName: string,
+  nodes: readonly GroupMemberNodeStatus[],
+): string {
+  const normalizedId = normalizeParticipantNode(nodeId);
+  const isRemote = isRemoteNodeId(normalizedId);
+  const matchedNode = nodes.find((node) => normalizeParticipantNode(node.nodeId) === normalizedId);
+  if (matchedNode?.platform) {
+    return formatPlatformBadge(matchedNode.platform, isRemote);
+  }
+  const probe = `${nodeName} ${matchedNode?.nodeName ?? ''} ${normalizedId}`;
+  if (MAC_NODE_TAG_REGEX.test(probe)) return 'MAC';
+  if (WIN_NODE_TAG_REGEX.test(probe)) return 'WIN';
+  if (LINUX_NODE_TAG_REGEX.test(probe)) return 'LINUX';
+  return formatPlatformBadge(undefined, isRemote);
+}
+
+function memberPriorityScore(item: SessionMemberItem): number {
+  let score = taskStatusRank(item.status) * 100;
+  if (item.isOwner) score += 20;
+  if (item.sessionId) score += 10;
+  if (item.agentId) score += 5;
+  return score;
+}
+
+function pickHigherPriorityMember(
+  existing: SessionMemberItem,
+  candidate: SessionMemberItem,
+): SessionMemberItem {
+  const existingScore = memberPriorityScore(existing);
+  const candidateScore = memberPriorityScore(candidate);
+  if (candidateScore > existingScore) {
+    return {
+      ...candidate,
+      agentId: candidate.agentId || existing.agentId,
+      isOwner: candidate.isOwner || existing.isOwner,
+    };
+  }
+  return {
+    ...existing,
+    agentId: existing.agentId || candidate.agentId,
+    isOwner: existing.isOwner || candidate.isOwner,
+  };
+}
+
+/**
+ * Builds deduplicated node-grouped member roster for the main work group:
+ * - Groups strictly by `nodeId` (`local` first, then remote nodes sorted by display name).
+ * - Deduplicates by `agentId` and by normalized `displayName` within each node.
+ * - Sorts within each node: coordinators (`owner` / `_friday` / `总控`) first -> online/busy -> offline.
+ */
+function buildGlobalNodeGroups(
+  members: GroupMemberRecord[],
+  unassignedTasks: GroupUnassignedTaskRecord[],
+  nodes: readonly GroupMemberNodeStatus[],
+  agentAvatarIndex?: AgentAvatarIndex | null,
+): GlobalNodeMemberGroup[] {
+  const nodeNameMap = new Map<string, string>();
+  for (const node of nodes) {
+    const nid = normalizeParticipantNode(node.nodeId);
+    if (node.nodeName?.trim()) {
+      nodeNameMap.set(nid, node.nodeName.trim());
+    }
+  }
+
+  const rawByNode = new Map<string, SessionMemberItem[]>();
+  const pushItem = (nodeId: string, item: SessionMemberItem) => {
+    const bucket = rawByNode.get(nodeId);
+    if (bucket) bucket.push(item);
+    else rawByNode.set(nodeId, [item]);
+  };
+
+  for (const rawMember of members) {
+    const member = rawMember as MemberRecordWithMeta;
+    const taskId = member.taskId?.trim();
+    if (!taskId) continue;
+
+    const nodeId = normalizeParticipantNode(member.nodeId);
+    const agentId = member.agentId?.trim() || null;
+    if (
+      isArchivedAgentTarget(
+        {
+          nodeId,
+          agentId,
+          taskId,
+          sessionId: member.sessionId,
+          memberId: member.memberId,
+        },
+        agentAvatarIndex,
+      )
+    ) {
+      continue;
+    }
+
+    const authMeta = lookupAuthoritativeAgentMeta(
+      {
+        nodeId,
+        agentId,
+        taskId,
+        sessionId: member.sessionId,
+      },
+      agentAvatarIndex,
+    );
+    const resolvedAgentId = agentId || authMeta?.id?.trim() || null;
+    const isOwner =
+      member.role === 'owner'
+      || taskId === COORDINATOR_TASK_ID
+      || member.agentRole?.trim() === '总控';
+    const isAlive = Boolean(member.alive);
+    const isBusy = isAlive && Boolean(member.busy);
+    const status: SessionMemberItem['status'] = isBusy ? 'busy' : isAlive ? 'idle' : 'offline';
+    const sessionId = member.sessionId?.trim() || null;
+    const taskTitle = isOwner ? '星期五' : (member.taskTitle?.trim() || taskId);
+    const rawLabel =
+      authMeta?.name?.trim()
+      || member.sessionLabel?.trim()
+      || (isOwner ? null : taskTitle);
+    const displayName = isOwner
+      ? formatOwnerDisplayName(rawLabel)
+      : (rawLabel || taskTitle);
+    const memberNodeName = member.nodeName?.trim();
+    if (memberNodeName && !nodeNameMap.has(nodeId)) {
+      nodeNameMap.set(nodeId, memberNodeName);
+    }
+    const resolvedNodeName =
+      nodeNameMap.get(nodeId)
+      || memberNodeName
+      || (nodeId === LOCAL_NODE_ID ? '本机' : nodeId);
+    const itemKey = resolvedAgentId
+      ? `${nodeId}:agent:${resolvedAgentId}`
+      : sessionId
+        ? `${nodeId}:${taskId}:${sessionId}`
+        : `${nodeId}:${taskId}:${displayName}`;
+
+    pushItem(nodeId, {
+      key: itemKey,
+      memberId: member.memberId?.trim() || (sessionId ? `${nodeId}:${taskId}:${sessionId}` : `${nodeId}:${taskId}`),
+      agentId: resolvedAgentId,
+      agentRole: member.agentRole?.trim() || null,
+      nodeId,
+      nodeName: resolvedNodeName,
+      taskId,
+      taskTitle,
+      sessionId,
+      provider: member.provider ?? null,
+      repos: member.repos ?? [],
+      displayName,
+      isOwner,
+      isUnassignedTask: !sessionId,
+      status,
+      alive: isAlive,
+      busy: isBusy,
+    });
+  }
+
+  // Only fold in coordinator unassigned fallback when a node has no coordinator entry in `members` yet.
+  for (const task of unassignedTasks) {
+    const taskId = task.taskId?.trim();
+    if (!taskId) continue;
+    const isOwner = task.role === 'owner' || taskId === COORDINATOR_TASK_ID;
+    if (!isOwner) continue;
+
+    const nodeId = normalizeParticipantNode(task.nodeId);
+    const existingList = rawByNode.get(nodeId) ?? [];
+    if (existingList.some((item) => item.isOwner)) continue;
+
+    const taskNodeName = task.nodeName?.trim();
+    if (taskNodeName && !nodeNameMap.has(nodeId)) {
+      nodeNameMap.set(nodeId, taskNodeName);
+    }
+    const resolvedNodeName =
+      nodeNameMap.get(nodeId)
+      || taskNodeName
+      || (nodeId === LOCAL_NODE_ID ? '本机' : nodeId);
+
+    pushItem(nodeId, {
+      key: `${nodeId}:${taskId}:owner-fallback`,
+      memberId: `${nodeId}:${taskId}`,
+      agentId: null,
+      nodeId,
+      nodeName: resolvedNodeName,
+      taskId,
+      taskTitle: '星期五',
+      sessionId: null,
+      provider: null,
+      repos: [],
+      displayName: formatOwnerDisplayName(task.taskTitle),
+      isOwner: true,
+      isUnassignedTask: true,
+      status: 'offline',
+      alive: false,
+      busy: false,
+    });
+  }
+
+  const groups: GlobalNodeMemberGroup[] = [];
+
+  for (const [nodeId, rawItems] of rawByNode.entries()) {
+    // Pass 1: deduplicate by agentId within this node.
+    const byAgentId = new Map<string, SessionMemberItem>();
+    const withoutAgentId: SessionMemberItem[] = [];
+    for (const item of rawItems) {
+      if (item.agentId) {
+        const key = item.agentId.toLowerCase();
+        const existing = byAgentId.get(key);
+        byAgentId.set(key, existing ? pickHigherPriorityMember(existing, item) : item);
+      } else {
+        withoutAgentId.push(item);
+      }
+    }
+
+    // Pass 2: deduplicate by normalized displayName within this node.
+    const byDisplayName = new Map<string, SessionMemberItem>();
+    for (const item of [...byAgentId.values(), ...withoutAgentId]) {
+      const nameKey = item.displayName.trim().toLowerCase();
+      const existing = byDisplayName.get(nameKey);
+      byDisplayName.set(nameKey, existing ? pickHigherPriorityMember(existing, item) : item);
+    }
+
+    const deduped = Array.from(byDisplayName.values()).sort((a, b) => {
+      if (a.isOwner !== b.isOwner) return a.isOwner ? -1 : 1;
+      const rankDiff = taskStatusRank(b.status) - taskStatusRank(a.status);
+      if (rankDiff !== 0) return rankDiff;
+      return a.displayName.localeCompare(b.displayName, 'zh-CN');
+    });
+
+    if (deduped.length === 0) continue;
+
+    const nodeName =
+      nodeNameMap.get(nodeId)
+      || deduped[0]?.nodeName
+      || (nodeId === LOCAL_NODE_ID ? '本机' : nodeId);
+    const isRemote = isRemoteNodeId(nodeId);
+    const onlineCount = deduped.filter((item) => item.status !== 'offline').length;
+
+    groups.push({
+      nodeId,
+      nodeName,
+      platformBadge: resolveNodePlatformBadge(nodeId, nodeName, nodes),
+      isRemote,
+      members: deduped,
+      onlineCount,
+    });
+  }
+
+  return groups.sort((a, b) => {
+    if (a.nodeId === LOCAL_NODE_ID && b.nodeId !== LOCAL_NODE_ID) return -1;
+    if (a.nodeId !== LOCAL_NODE_ID && b.nodeId === LOCAL_NODE_ID) return 1;
+    return a.nodeName.localeCompare(b.nodeName, 'zh-CN');
+  });
+}
+
+/** Right column of the 3-column IM workspace with resizable left edge and node-grouped collapsible roster. */
 export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
   activeChannel = null,
   members,
@@ -253,9 +597,119 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
   onCollapse,
 }: GroupChatMembersSidebarProps) {
   const isProjectGroup = Boolean(activeChannel && isProjectGroupChannel(activeChannel));
-  const roster = useMemo(
-    () => (isProjectGroup ? null : groupSessionMembersByTask(members, unassignedTasks, agentAvatarIndex)),
-    [agentAvatarIndex, isProjectGroup, members, unassignedTasks],
+  const [sidebarWidth, setSidebarWidth] = useState<number>(readPersistedSidebarWidth);
+  const [isResizing, setIsResizing] = useState(false);
+  const [nodeExpandedMap, setNodeExpandedMap] = useState<Record<string, boolean>>(
+    readPersistedNodeExpandedMap,
+  );
+  const resizeCleanupRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    return () => {
+      resizeCleanupRef.current?.();
+      resizeCleanupRef.current = null;
+    };
+  }, []);
+
+  const handleResizePointerDown = useCallback(
+    (event: ReactPointerEvent<HTMLDivElement>) => {
+      if (event.button !== 0) return;
+      event.preventDefault();
+      resizeCleanupRef.current?.();
+
+      const startX = event.clientX;
+      const startWidth = sidebarWidth;
+      let latestWidth = startWidth;
+      const prevUserSelect = typeof document !== 'undefined' ? document.body.style.userSelect : '';
+      if (typeof document !== 'undefined') {
+        document.body.style.userSelect = 'none';
+      }
+      setIsResizing(true);
+
+      const handlePointerMove = (moveEvent: PointerEvent | MouseEvent) => {
+        if (!Number.isFinite(moveEvent.clientX)) return;
+        // Left-edge handle: dragging LEFT (smaller clientX) widens the right sidebar.
+        const delta = startX - moveEvent.clientX;
+        latestWidth = clampSidebarWidth(startWidth + delta);
+        setSidebarWidth(latestWidth);
+      };
+
+      const finishResize = () => {
+        window.removeEventListener('pointermove', handlePointerMove);
+        window.removeEventListener('mousemove', handlePointerMove);
+        window.removeEventListener('pointerup', finishResize);
+        window.removeEventListener('mouseup', finishResize);
+        window.removeEventListener('pointercancel', finishResize);
+        if (typeof document !== 'undefined') {
+          document.body.style.userSelect = prevUserSelect;
+        }
+        resizeCleanupRef.current = null;
+        setIsResizing(false);
+        writePersistedSidebarWidth(latestWidth);
+      };
+
+      resizeCleanupRef.current = () => {
+        window.removeEventListener('pointermove', handlePointerMove);
+        window.removeEventListener('mousemove', handlePointerMove);
+        window.removeEventListener('pointerup', finishResize);
+        window.removeEventListener('mouseup', finishResize);
+        window.removeEventListener('pointercancel', finishResize);
+        if (typeof document !== 'undefined') {
+          document.body.style.userSelect = prevUserSelect;
+        }
+      };
+
+      window.addEventListener('pointermove', handlePointerMove);
+      window.addEventListener('mousemove', handlePointerMove);
+      window.addEventListener('pointerup', finishResize);
+      window.addEventListener('mouseup', finishResize);
+      window.addEventListener('pointercancel', finishResize);
+    },
+    [sidebarWidth],
+  );
+
+  const handleResizeKeyDown = useCallback((event: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (event.key === 'ArrowLeft') {
+      event.preventDefault();
+      setSidebarWidth((prev) => {
+        const next = clampSidebarWidth(prev + KEYBOARD_RESIZE_STEP);
+        writePersistedSidebarWidth(next);
+        return next;
+      });
+    } else if (event.key === 'ArrowRight') {
+      event.preventDefault();
+      setSidebarWidth((prev) => {
+        const next = clampSidebarWidth(prev - KEYBOARD_RESIZE_STEP);
+        writePersistedSidebarWidth(next);
+        return next;
+      });
+    }
+  }, []);
+
+  const handleResizeDoubleClick = useCallback(() => {
+    setSidebarWidth(DEFAULT_CHAT_MEMBERS_SIDEBAR_WIDTH);
+    writePersistedSidebarWidth(DEFAULT_CHAT_MEMBERS_SIDEBAR_WIDTH);
+  }, []);
+
+  const toggleNodeExpanded = useCallback((nodeId: string) => {
+    setNodeExpandedMap((prev) => {
+      const currentExpanded = prev[nodeId] !== false;
+      const next = {
+        ...prev,
+        [nodeId]: !currentExpanded,
+      };
+      writePersistedNodeExpandedMap(next);
+      return next;
+    });
+  }, []);
+
+  const globalNodeGroups = useMemo(
+    () => (isProjectGroup ? [] : buildGlobalNodeGroups(members, unassignedTasks, nodes, agentAvatarIndex)),
+    [agentAvatarIndex, isProjectGroup, members, nodes, unassignedTasks],
+  );
+  const globalOnlineCount = useMemo(
+    () => globalNodeGroups.reduce((sum, group) => sum + group.onlineCount, 0),
+    [globalNodeGroups],
   );
   const projectMembers = useMemo(
     () => (isProjectGroup && activeChannel ? buildProjectParticipantItems(activeChannel, members, agentAvatarIndex) : []),
@@ -268,13 +722,16 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
   const avatarIdBySessionKey = useMemo(() => {
     const map = new Map<string, number>();
     for (const member of members) {
-      const avatarId = readAvatarPokemonId(member as GroupMemberRecord & { avatarPokemonId?: number | null });
+      const mMeta = member as MemberRecordWithMeta;
+      const avatarId = readAvatarPokemonId(mMeta);
       if (avatarId === null) continue;
       const nid = normalizeParticipantNode(member.nodeId);
+      const mAgentId = mMeta.agentId?.trim();
+      if (mAgentId) map.set(`${nid}:agent:${mAgentId}`, avatarId);
       const sid = member.sessionId?.trim();
       if (sid) map.set(`${nid}:${member.taskId}:${sid}`, avatarId);
       if (member.memberId?.trim()) map.set(member.memberId.trim(), avatarId);
-      if (!map.has(`${nid}:${member.taskId}`)) map.set(`${nid}:${member.taskId}`, avatarId);
+      if (!mAgentId && !map.has(`${nid}:${member.taskId}`)) map.set(`${nid}:${member.taskId}`, avatarId);
     }
     if (activeChannel) {
       for (const participant of activeChannel.participants) {
@@ -297,6 +754,7 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
     }
     return map;
   }, [activeChannel, members]);
+
   const resolveSessionAvatarId = (session: SessionMemberItem): number | null => {
     const nid = normalizeParticipantNode(session.nodeId);
     const authoritative = lookupAuthoritativeAvatarPokemonId(
@@ -356,7 +814,6 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
     const easterEggTitle = getPokemonEasterEggTitle(resolvedPokemon.id);
     const rowTitle = [
       session.displayName,
-      session.taskTitle !== session.displayName ? session.taskTitle : null,
       easterEggTitle,
       statusLabel,
       providerTag,
@@ -368,7 +825,7 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
     return (
       <div
         key={session.key}
-        data-testid={`chat-member-row-${session.nodeId}-${session.taskId}-${session.sessionId || 'task'}`}
+        data-testid={`chat-member-row-${session.nodeId}-${session.taskId}-${session.sessionId || session.agentId || 'task'}`}
         data-member-id={session.memberId ?? ''}
         data-member-status={session.status}
         title={rowTitle}
@@ -405,7 +862,7 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
             </span>
             {easterEggTitle && (
               <span
-                data-testid={`member-easter-egg-badge-${session.nodeId}-${session.taskId}-${session.sessionId || 'task'}`}
+                data-testid={`member-easter-egg-badge-${session.nodeId}-${session.taskId}-${session.sessionId || session.agentId || 'task'}`}
                 className="shrink-0 rounded-sm border border-amber-500/30 bg-amber-500/15 px-1 py-0.5 text-[9px] font-semibold leading-none text-amber-700 dark:border-amber-400/30 dark:bg-amber-400/15 dark:text-amber-300"
               >
                 {easterEggTitle}
@@ -432,38 +889,55 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
     );
   };
 
-  const renderTaskGroup = (group: TaskSessionGroup) => {
-    const nodeTag = formatCompactNodeTag(group.nodeId, group.nodeName, nodes);
-
+  const renderNodeGroup = (group: GlobalNodeMemberGroup) => {
+    const isExpanded = nodeExpandedMap[group.nodeId] !== false;
     return (
       <section
-        key={group.key}
-        data-testid={`chat-member-task-group-${group.nodeId}-${group.taskId}`}
+        key={group.nodeId}
+        data-testid={`chat-members-node-group-${group.nodeId}`}
         className="space-y-0.5"
       >
-        <div
-          className="flex items-center justify-between gap-1 px-2 py-1 text-[11px]"
-          title={`${group.taskTitle} · ${group.nodeName}`}
+        <button
+          type="button"
+          data-testid={`chat-members-node-toggle-${group.nodeId}`}
+          aria-expanded={isExpanded}
+          onClick={() => toggleNodeExpanded(group.nodeId)}
+          className="flex w-full items-center justify-between gap-1.5 rounded-md bg-muted/45 px-1.5 py-1 text-left transition-colors hover:bg-accent/60"
         >
-          <span
-            className={`truncate font-semibold ${
-              group.hasActiveSession ? 'text-muted-foreground/90' : 'text-muted-foreground/65'
-            }`}
-          >
-            {group.taskTitle}
-          </span>
-          {nodeTag && (
+          <div className="flex min-w-0 items-center gap-1.5">
+            {isExpanded ? (
+              <ChevronDown className="h-3 w-3 shrink-0 text-muted-foreground" />
+            ) : (
+              <ChevronRight className="h-3 w-3 shrink-0 text-muted-foreground" />
+            )}
             <span
-              className={`shrink-0 font-normal text-muted-foreground/65 ${
-                /^[A-Za-z0-9._-]+$/.test(nodeTag) ? 'font-pixel text-[9px]' : 'text-[10px]'
+              data-testid={`chat-members-node-platform-${group.nodeId}`}
+              className={`font-pixel shrink-0 rounded-[2px] border px-1 py-0.5 text-[8px] leading-none ${
+                group.isRemote
+                  ? 'border-amber-500/45 bg-amber-500/12 text-amber-600 dark:text-amber-300'
+                  : 'border-sky-500/40 bg-sky-500/10 text-sky-700 dark:text-sky-300'
               }`}
             >
-              {nodeTag}
+              {group.platformBadge}
             </span>
-          )}
-        </div>
+            <span className="truncate text-[11px] font-semibold text-foreground/90">
+              {group.nodeName}
+            </span>
+          </div>
+          <span
+            data-testid={`chat-members-node-count-${group.nodeId}`}
+            title={`在线 ${group.onlineCount} / 共 ${group.members.length} 人`}
+            className="font-pixel shrink-0 text-[9px] tabular-nums text-muted-foreground/80"
+          >
+            {group.onlineCount > 0 ? `${group.onlineCount}/${group.members.length}` : group.members.length}
+          </span>
+        </button>
 
-        {group.allSessions.map(renderSessionRow)}
+        {isExpanded && (
+          <div className="space-y-0.5 pl-0.5">
+            {group.members.map(renderSessionRow)}
+          </div>
+        )}
       </section>
     );
   };
@@ -579,8 +1053,34 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
       data-testid="group-chat-members-sidebar"
       data-members-scope={isProjectGroup ? 'project' : 'global'}
       aria-label={isProjectGroup ? '项目群成员面板' : '在线成员面板'}
-      className="flex h-full w-[204px] shrink-0 flex-col border-l border-border/60 bg-card/45"
+      style={{ width: sidebarWidth }}
+      className="relative flex h-full shrink-0 flex-col border-l border-border/60 bg-card/45"
     >
+      {/* Left-edge drag resize handle */}
+      <div
+        role="separator"
+        aria-orientation="vertical"
+        aria-label="调整成员边栏宽度"
+        aria-valuemin={MIN_CHAT_MEMBERS_SIDEBAR_WIDTH}
+        aria-valuemax={MAX_CHAT_MEMBERS_SIDEBAR_WIDTH}
+        aria-valuenow={sidebarWidth}
+        tabIndex={0}
+        data-testid="group-chat-members-resize-handle"
+        title="拖拽调整宽度（双击重置默认宽度）"
+        onPointerDown={handleResizePointerDown}
+        onKeyDown={handleResizeKeyDown}
+        onDoubleClick={handleResizeDoubleClick}
+        className="group/resize absolute bottom-0 -left-[3px] top-0 z-20 w-[6px] cursor-col-resize select-none focus:outline-none"
+      >
+        <div
+          className={`mx-auto h-full w-[2px] transition-colors ${
+            isResizing
+              ? 'bg-primary/80'
+              : 'bg-transparent group-hover/resize:bg-primary/50 group-focus-visible/resize:bg-primary/70'
+          }`}
+        />
+      </div>
+
       <header className="flex h-11 shrink-0 items-center justify-between gap-1.5 border-b border-border/60 px-2.5">
         {isProjectGroup ? (
           <div className="flex min-w-0 items-center gap-1.5">
@@ -607,7 +1107,7 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
               data-testid="chat-members-online-count"
               className="inline-flex items-center gap-1 rounded-sm bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground"
             >
-              <span className="font-pixel text-[9px] tabular-nums">{roster?.onlineSessionCount ?? 0}</span>
+              <span className="font-pixel text-[9px] tabular-nums">{globalOnlineCount}</span>
               {' '}
               <span>在线</span>
             </span>
@@ -627,7 +1127,7 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
         )}
       </header>
 
-      <div className="min-h-0 flex-1 space-y-1.5 overflow-y-auto px-1.5 pb-2.5 pt-1">
+      <div className="min-h-0 flex-1 space-y-2 overflow-y-auto px-1.5 pb-2.5 pt-1.5">
         {isProjectGroup ? (
           projectMembers.length > 0 ? (
             <div data-testid="project-members-list" className="space-y-0.5">
@@ -638,14 +1138,9 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
               {isLoading ? '正在加载项目群成员…' : '该项目群暂无成员'}
             </div>
           )
-        ) : roster && roster.allGroups.length > 0 ? (
-          <div data-testid="members-flat-list" className="space-y-1.5">
-            {roster.allGroups.map((group, index) => (
-              <div key={group.key} className="space-y-1.5">
-                {index > 0 && <div aria-hidden="true" className="friday-pixel-divider my-1" />}
-                {renderTaskGroup(group)}
-              </div>
-            ))}
+        ) : globalNodeGroups.length > 0 ? (
+          <div data-testid="members-flat-list" className="space-y-2">
+            {globalNodeGroups.map(renderNodeGroup)}
           </div>
         ) : (
           <div className="px-2 py-6 text-center text-[11px] text-muted-foreground">

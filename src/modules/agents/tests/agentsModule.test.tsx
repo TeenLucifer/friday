@@ -427,6 +427,11 @@ const SAMPLE_AGENTS: AgentRecord[] = [
 ];
 
 beforeEach(() => {
+  try {
+    window.localStorage?.removeItem?.('friday:sidebar-agent-node-expanded');
+  } catch {
+    // Ignore environments without localStorage.
+  }
   mockBusySessionIds = new Set();
   mockAgentsList.mockReset();
   mockAgentsCreate.mockReset();
@@ -2148,4 +2153,58 @@ test('TeamBoard supports embedded workbench mode (external search & node filters
   assert.equal(screen.getByTestId('team-embedded-count').textContent?.trim(), '1');
   assert.equal(screen.queryByTestId('team-agent-card-agent-gpu'), null);
   assert.equal(screen.queryByTestId('team-card-idle-badge-agent-fe'), null);
+});
+
+test('SidebarAgentsPanel persists node group expand/collapse state in localStorage and restores it on remount', async () => {
+  mockAgentsList.mockImplementation(async () => makeJsonResponse({ agents: SAMPLE_AGENTS }));
+
+  const firstRender = render(
+    <AgentsProvider>
+      <SidebarAgentsPanel />
+    </AgentsProvider>,
+  );
+
+  const winToggle = await screen.findByTestId('agents-dept-toggle-node-win');
+  assert.equal(winToggle.getAttribute('aria-expanded'), 'true');
+  assert.ok(screen.getByTestId('agent-row-agent-gpu'));
+
+  // Collapse node-win and verify persistence in localStorage.
+  fireEvent.click(winToggle);
+  assert.equal(winToggle.getAttribute('aria-expanded'), 'false');
+  assert.equal(screen.queryByTestId('agent-row-agent-gpu'), null);
+  assert.deepEqual(
+    JSON.parse(window.localStorage.getItem('friday:sidebar-agent-node-expanded') ?? '{}'),
+    { 'node-win': false },
+  );
+  firstRender.unmount();
+
+  // Remounting restores node-win as collapsed while keeping local expanded.
+  const secondRender = render(
+    <AgentsProvider>
+      <SidebarAgentsPanel />
+    </AgentsProvider>,
+  );
+  const restoredWinToggle = await screen.findByTestId('agents-dept-toggle-node-win');
+  assert.equal(restoredWinToggle.getAttribute('aria-expanded'), 'false');
+  assert.equal(screen.queryByTestId('agent-row-agent-gpu'), null);
+  assert.equal(screen.getByTestId('agents-dept-toggle-local').getAttribute('aria-expanded'), 'true');
+
+  // Re-expanding updates localStorage back to true and persists across remount.
+  fireEvent.click(restoredWinToggle);
+  assert.equal(restoredWinToggle.getAttribute('aria-expanded'), 'true');
+  assert.ok(screen.getByTestId('agent-row-agent-gpu'));
+  assert.deepEqual(
+    JSON.parse(window.localStorage.getItem('friday:sidebar-agent-node-expanded') ?? '{}'),
+    { 'node-win': true },
+  );
+  secondRender.unmount();
+
+  render(
+    <AgentsProvider>
+      <SidebarAgentsPanel />
+    </AgentsProvider>,
+  );
+  const finalWinToggle = await screen.findByTestId('agents-dept-toggle-node-win');
+  assert.equal(finalWinToggle.getAttribute('aria-expanded'), 'true');
+  assert.ok(screen.getByTestId('agent-row-agent-gpu'));
 });

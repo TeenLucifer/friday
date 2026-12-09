@@ -237,6 +237,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  window.localStorage.removeItem('friday:sidebar-workbench-sections');
 });
 
 test('Desktop SidebarContent renders minimalist drawer header without horizontal mode switcher or bottom rail buttons', () => {
@@ -549,4 +550,79 @@ test('SidebarActivityRail merges Team + Projects into unified 工作台 icon and
   assert.equal(expandBtn.getAttribute('aria-label'), '展开侧边栏');
   fireEvent.click(expandBtn);
   assert.equal(onToggleSidebar.mock.calls.length, 1);
+});
+
+test('SidebarContent persists Projects and Team collapsible section states across remounts and handles corrupt storage safely', () => {
+  const { unmount } = render(
+    <SidebarContent
+      isPWA={false}
+      isMobile={false}
+      isLoading={false}
+      projects={[]}
+      selectedSession={null}
+      searchFilter=""
+      onSearchFilterChange={vi.fn()}
+      onClearSearchFilter={vi.fn()}
+      onDeleteSession={vi.fn()}
+      onCollapseSidebar={vi.fn()}
+      t={fakeT}
+    />,
+  );
+
+  const projectsToggle = screen.getByTestId('workbench-projects-toggle');
+  const teamToggle = screen.getByTestId('workbench-team-toggle');
+  assert.equal(projectsToggle.getAttribute('aria-expanded'), 'true');
+  assert.equal(teamToggle.getAttribute('aria-expanded'), 'true');
+
+  // Collapse Projects section -> persisted to localStorage.
+  fireEvent.click(projectsToggle);
+  assert.equal(projectsToggle.getAttribute('aria-expanded'), 'false');
+  assert.equal(screen.queryByText('侧栏融合改造'), null);
+  assert.deepEqual(
+    JSON.parse(window.localStorage.getItem('friday:sidebar-workbench-sections') ?? '{}'),
+    { projects: false, team: true },
+  );
+
+  // Remounting restores collapsed Projects and expanded Team.
+  unmount();
+  const remounted = render(
+    <SidebarContent
+      isPWA={false}
+      isMobile={false}
+      isLoading={false}
+      projects={[]}
+      selectedSession={null}
+      searchFilter=""
+      onSearchFilterChange={vi.fn()}
+      onClearSearchFilter={vi.fn()}
+      onDeleteSession={vi.fn()}
+      onCollapseSidebar={vi.fn()}
+      t={fakeT}
+    />,
+  );
+  assert.equal(screen.getByTestId('workbench-projects-toggle').getAttribute('aria-expanded'), 'false');
+  assert.equal(screen.getByTestId('workbench-team-toggle').getAttribute('aria-expanded'), 'true');
+  assert.equal(screen.queryByText('侧栏融合改造'), null);
+  assert.ok(screen.getByTestId('sidebar-agents-panel'));
+
+  // Corrupt JSON falls back gracefully to both expanded.
+  remounted.unmount();
+  window.localStorage.setItem('friday:sidebar-workbench-sections', '{broken-json');
+  render(
+    <SidebarContent
+      isPWA={false}
+      isMobile={false}
+      isLoading={false}
+      projects={[]}
+      selectedSession={null}
+      searchFilter=""
+      onSearchFilterChange={vi.fn()}
+      onClearSearchFilter={vi.fn()}
+      onDeleteSession={vi.fn()}
+      onCollapseSidebar={vi.fn()}
+      t={fakeT}
+    />,
+  );
+  assert.equal(screen.getByTestId('workbench-projects-toggle').getAttribute('aria-expanded'), 'true');
+  assert.equal(screen.getByTestId('workbench-team-toggle').getAttribute('aria-expanded'), 'true');
 });
