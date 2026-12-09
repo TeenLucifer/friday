@@ -2,6 +2,7 @@ import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import { ChevronDown, ChevronRight, MessageSquarePlus } from 'lucide-react';
 
 import {
+  isArchivedAgentTarget,
   lookupAuthoritativeAgentMeta,
   lookupAuthoritativeAvatarPokemonId,
   normalizeAvatarNodeId,
@@ -319,9 +320,9 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
   const [pickerQuery, setPickerQuery] = useState('');
   // Tracks which target key is currently opening a DM channel.
   const [startingKey, setStartingKey] = useState<string | null>(null);
-  // Tracks manual expansion of the bottom "已归档" project group section (collapsed by default).
+  // Tracks manual expansion of the bottom "已归档项目群" section (collapsed by default).
   const [archivedSectionExpanded, setArchivedSectionExpanded] = useState(false);
-  // Tracks activeChannelId so selecting/opening an archived project group auto-expands "已归档".
+  // Tracks activeChannelId so selecting/opening an archived project group auto-expands "已归档项目群".
   const [trackedActiveChannelId, setTrackedActiveChannelId] = useState<string | null>(null);
 
   const pickerContainerRef = useRef<HTMLDivElement | null>(null);
@@ -494,6 +495,20 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
     const seenMemberKeys = new Set<string>();
     for (const member of members) {
       if (!member.alive || !member.busy) continue;
+      if (
+        isArchivedAgentTarget(
+          {
+            nodeId: member.nodeId,
+            agentId: member.agentId,
+            taskId: member.taskId,
+            sessionId: member.sessionId,
+            memberId: member.memberId,
+          },
+          agentAvatarIndex,
+        )
+      ) {
+        continue;
+      }
       const memberKey = getMemberBusyKey(member);
       if (seenMemberKeys.has(memberKey)) continue;
       seenMemberKeys.add(memberKey);
@@ -549,7 +564,7 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
     };
   }, [pinnedIds, pinnedSet]);
 
-  const projectGroupChannels = useMemo(() => {
+  const activeProjectGroupChannels = useMemo(() => {
     const rawGroups = filteredChannels.filter(
       (ch) =>
         ch.id !== GROUP_MAIN_CHANNEL_ID
@@ -565,10 +580,10 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
       (ch) =>
         ch.id !== GROUP_MAIN_CHANNEL_ID
         && isArchivedProjectChannel(ch)
-        && (Boolean(normalizedSearch) || !isChannelHidden(ch, hiddenMap)),
+        && (ch.id === activeChannelId || Boolean(normalizedSearch) || !isChannelHidden(ch, hiddenMap)),
     );
     return sortChannelBucket(rawArchived);
-  }, [filteredChannels, hiddenMap, normalizedSearch, sortChannelBucket]);
+  }, [activeChannelId, filteredChannels, hiddenMap, normalizedSearch, sortChannelBucket]);
 
   const selectedChannel = activeChannelId
     ? channels.find((ch) => ch.id === activeChannelId)
@@ -588,14 +603,31 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
     || (Boolean(normalizedSearch) && archivedProjectGroupChannels.length > 0);
 
   const dmChannels = useMemo(() => {
-    const rawDms = filteredChannels.filter(
-      (ch) =>
-        ch.id !== GROUP_MAIN_CHANNEL_ID
-        && !isProjectGroupChannel(ch)
-        && (Boolean(normalizedSearch) || !isChannelHidden(ch, hiddenMap)),
-    );
+    const rawDms = filteredChannels.filter((ch) => {
+      if (ch.id === GROUP_MAIN_CHANNEL_ID || isProjectGroupChannel(ch)) {
+        return false;
+      }
+      if (!normalizedSearch && isChannelHidden(ch, hiddenMap)) {
+        return false;
+      }
+      const hasArchivedPeer = ch.participants.some((participant) => {
+        if (participant.kind === 'user') return false;
+        const pWithMeta = participant as ParticipantWithAgentId;
+        return isArchivedAgentTarget(
+          {
+            nodeId: participant.nodeId,
+            agentId: pWithMeta.agentId,
+            taskId: participant.taskId,
+            sessionId: participant.sessionId,
+            key: participant.key,
+          },
+          agentAvatarIndex,
+        );
+      });
+      return !hasArchivedPeer;
+    });
     return sortChannelBucket(rawDms);
-  }, [filteredChannels, hiddenMap, normalizedSearch, sortChannelBucket]);
+  }, [agentAvatarIndex, filteredChannels, hiddenMap, normalizedSearch, sortChannelBucket]);
 
   const dmCandidates = useMemo(
     () => groupSessionMembersByTask(members, unassignedTasks, agentAvatarIndex).dmCandidates,
@@ -655,7 +687,20 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
     const display = resolveChannelDisplay(channel);
     const timeLabel = formatShortChannelTime(channel.lastMessageAt);
     const projectAgentCount = isProjectGroup
-      ? channel.participants.filter((p) => p.kind !== 'user').length
+      ? channel.participants.filter((p) => {
+          if (p.kind === 'user') return false;
+          const pWithMeta = p as ParticipantWithAgentId;
+          return !isArchivedAgentTarget(
+            {
+              nodeId: p.nodeId,
+              agentId: pWithMeta.agentId,
+              taskId: p.taskId,
+              sessionId: p.sessionId,
+              key: p.key,
+            },
+            agentAvatarIndex,
+          );
+        }).length
       : 0;
     const resolvedLastSender = resolveLastSenderDisplayName(
       channel,
@@ -1062,15 +1107,15 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
           </div>
         )}
 
-        {projectGroupChannels.length > 0 && (
+        {activeProjectGroupChannels.length > 0 && (
           <div data-testid="chat-project-groups-section" className="pb-1">
             <div className="flex items-center justify-between px-2.5 pb-1 pt-1.5">
               <span className="text-[11px] font-medium text-muted-foreground/80">
-                项目群 ({projectGroupChannels.length})
+                项目群 ({activeProjectGroupChannels.length})
               </span>
             </div>
             <div className="space-y-0.5">
-              {projectGroupChannels.map((channel) => renderChannelItem(channel))}
+              {activeProjectGroupChannels.map((channel) => renderChannelItem(channel))}
             </div>
           </div>
         )}
@@ -1133,7 +1178,7 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
               ) : (
                 <ChevronRight className="h-3 w-3 shrink-0" />
               )}
-              <span className="truncate">已归档 ({archivedProjectGroupChannels.length})</span>
+              <span className="truncate">已归档项目群 ({archivedProjectGroupChannels.length})</span>
             </button>
             {isArchivedSectionOpen && (
               <div className="mt-1 space-y-0.5">

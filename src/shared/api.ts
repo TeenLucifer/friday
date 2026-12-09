@@ -424,6 +424,8 @@ export function createApi(fetchFn: FetchImpl = authenticatedFetch) {
       del(withNodeApiPrefix(`/api/agents/${encodeURIComponent(agentId)}`, nodeId)),
     remove: (agentId: string, nodeId?: string) =>
       del(withNodeApiPrefix(`/api/agents/${encodeURIComponent(agentId)}`, nodeId)),
+    availableProviders: (nodeId?: string) =>
+      get(withNodeApiPrefix('/api/agents/available-providers', nodeId)),
     listTemplates: (nodeId?: string) =>
       get(withNodeApiPrefix('/api/agents/templates', nodeId)),
     updateGlobalTemplate: (content: string, nodeId?: string) =>

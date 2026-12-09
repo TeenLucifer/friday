@@ -1438,12 +1438,24 @@ export function createTasksService(options: TasksServiceOptions) {
     }
 
     const nextDescription = patch.description !== undefined ? patch.description.trim() : existing.description;
+    const nextStatus = patch.status !== undefined ? normalizeStatus(patch.status, existing.status) : existing.status;
+    const newlyArchived = existing.status !== 'archived' && nextStatus === 'archived';
+    const nowIso = new Date().toISOString();
+
+    if (newlyArchived) {
+      agentsRepository.unbindAllProjectMembers({
+        projectNodeId: nodeId,
+        projectId: existing.id,
+        unboundAt: nowIso,
+      });
+    }
+
     const updatedRow = repository.updateTask(
       existing.id,
       {
         title: nextTitle,
         parentId: nextParentId ?? null,
-        status: patch.status !== undefined ? normalizeStatus(patch.status, existing.status) : existing.status,
+        status: nextStatus,
         priority: patch.priority !== undefined ? normalizePriority(patch.priority, existing.priority) : existing.priority,
         sortOrder: patch.sortOrder !== undefined ? patch.sortOrder : existing.sortOrder,
         description: nextDescription,
@@ -1455,7 +1467,7 @@ export function createTasksService(options: TasksServiceOptions) {
         ...(nextTaskDir !== undefined ? { taskDir: nextTaskDir } : {}),
         repos: patch.repos !== undefined ? normalizeRepos(patch.repos) : undefined,
         sessions: patch.sessions !== undefined ? normalizeSessions(patch.sessions) : undefined,
-        updatedAt: new Date().toISOString(),
+        updatedAt: nowIso,
       },
       nodeId,
     );
@@ -1471,6 +1483,9 @@ export function createTasksService(options: TasksServiceOptions) {
 
     const updated = await hydrateTaskRecord(updatedRow!);
     broadcast({ type: 'tasks_updated', taskId: existing.id });
+    if (newlyArchived) {
+      broadcast({ type: 'agents_updated' });
+    }
     const titleChanged = patch.title !== undefined && nextTitle !== existing.title;
     const avatarChanged = patch.avatar !== undefined && nextAvatar !== (existing.avatar ?? null);
     const statusChanged = patch.status !== undefined && updated.status !== existing.status;

@@ -1,4 +1,8 @@
-import { normalizeAvatarNodeId, type AgentAvatarIndex } from '@/modules/group-chat/agentAvatarIndex';
+import {
+  isArchivedAgentTarget,
+  normalizeAvatarNodeId,
+  type AgentAvatarIndex,
+} from '@/modules/group-chat/agentAvatarIndex';
 import { COORDINATOR_TASK_ID, LOCAL_NODE_ID, normalizeNodeId } from '@/shared/nodeRouting';
 import type { GroupMemberRecord, GroupUnassignedTaskRecord } from '@/shared/types';
 
@@ -90,12 +94,28 @@ export function getTaskStatusLabel(status: TaskRosterStatus): string {
 export function aggregateTaskRoster(
   members: GroupMemberRecord[],
   unassignedTasks: GroupUnassignedTaskRecord[],
+  agentAvatarIndex?: AgentAvatarIndex | null,
 ): GroupedTaskRoster {
   const byTask = new Map<string, AggregatedTaskMember>();
 
   for (const member of members) {
     const taskId = member.taskId?.trim();
     if (!taskId) continue;
+    const memberWithMeta = member as GroupMemberRecord & { agentId?: string | null };
+    if (
+      isArchivedAgentTarget(
+        {
+          nodeId: member.nodeId,
+          agentId: memberWithMeta.agentId,
+          taskId,
+          sessionId: member.sessionId,
+          memberId: member.memberId,
+        },
+        agentAvatarIndex,
+      )
+    ) {
+      continue;
+    }
     const nodeId = normalizeNodeId(member.nodeId);
     const key = `${nodeId}:${taskId}`;
     const isAlive = Boolean(member.alive);
@@ -212,6 +232,24 @@ export function groupSessionMembersByTask(
   for (const member of members) {
     const taskId = member.taskId?.trim();
     if (!taskId) continue;
+    const memberWithMeta = member as GroupMemberRecord & {
+      agentId?: string | null;
+      agentRole?: string | null;
+    };
+    if (
+      isArchivedAgentTarget(
+        {
+          nodeId: member.nodeId,
+          agentId: memberWithMeta.agentId,
+          taskId,
+          sessionId: member.sessionId,
+          memberId: member.memberId,
+        },
+        agentAvatarIndex,
+      )
+    ) {
+      continue;
+    }
     const nodeId = normalizeNodeId(member.nodeId);
     const groupKey = `${nodeId}:${taskId}`;
     const isOwner = member.role === 'owner' || taskId === COORDINATOR_TASK_ID;
@@ -228,10 +266,6 @@ export function groupSessionMembersByTask(
     if (seenSessionKeys.has(sessionKey)) continue;
     seenSessionKeys.add(sessionKey);
 
-    const memberWithMeta = member as GroupMemberRecord & {
-      agentId?: string | null;
-      agentRole?: string | null;
-    };
     const displayName = member.sessionLabel?.trim() || taskTitle;
     const sessionItem: SessionMemberItem = {
       key: sessionKey,

@@ -36,6 +36,18 @@ let mockGroupMembers: GroupMemberRecord[] | null = null;
 vi.mock('@/modules/tasks', () => ({
   useTasks: () => mockTasksContext,
   TaskFormModal: () => null,
+  TaskDetailDrawer: ({
+    task,
+    onClose,
+  }: {
+    task: WorkbenchTask;
+    onClose: () => void;
+  }) => (
+    <aside data-testid="task-detail-drawer" data-task-id={task.id} role="dialog" aria-label={`任务详情：${task.title}`}>
+      <span>{task.title}</span>
+      <button type="button" onClick={onClose}>关闭详情抽屉</button>
+    </aside>
+  ),
 }));
 
 vi.mock('@/modules/group-chat', async (importOriginal) => {
@@ -107,56 +119,64 @@ afterEach(() => {
   cleanup();
 });
 
-test('omits the archived section when no tasks are done', () => {
+test('omits the archived section when no tasks are archived and keeps done tasks in active list with green checkmarks', () => {
   mockTasksContext = createContext([
     makeTask({ id: '_friday', title: '星期五', status: 'in_progress' }),
     makeTask({ id: 'active-1', title: '进行中任务', status: 'in_progress' }),
+    makeTask({ id: 'done-1', title: '已完成任务', status: 'done' }),
   ]);
 
   render(<SidebarTaskList projects={[]} selectedSession={null} searchFilter="" />);
 
-  assert.ok(screen.getByText('星期五'));
+  assert.equal(screen.queryByTestId('sidebar-friday-row'), null);
+  assert.equal(screen.queryByText('星期五'), null);
   assert.ok(screen.getByText('进行中任务'));
+  assert.ok(screen.getByText('已完成任务'));
+  assert.ok(screen.getByRole('button', { name: '将「已完成任务」恢复为进行中' }));
+  assert.equal(screen.queryByTestId('sidebar-task-archived-badge-done-1'), null);
   assert.equal(screen.queryByRole('button', { name: /已归档/ }), null);
 });
 
-test('groups done tasks under a default-collapsed archive section and navigates cleanly to Kanban on project click', () => {
+test('groups strictly archived tasks under a default-collapsed archive section while keeping done tasks active', () => {
   mockTasksContext = createContext([
     makeTask({ id: '_friday', title: '星期五', status: 'in_progress' }),
     makeTask({ id: 'active-1', title: '进行中任务', status: 'in_progress' }),
-    makeTask({ id: 'done-1', title: '已完成任务A', status: 'done' }),
-    makeTask({ id: 'done-2', title: '已完成任务B', status: 'done' }),
+    makeTask({ id: 'done-1', title: '已完成任务', status: 'done' }),
+    makeTask({ id: 'archived-1', title: '已归档任务A', status: 'archived' }),
+    makeTask({ id: 'archived-2', title: '已归档任务B', status: 'archived' }),
   ], 'active-1');
 
   render(<SidebarTaskList projects={[]} selectedSession={null} searchFilter="" />);
 
-  // Project rows stay clean: no nested session list under projects (sessions live in Team drawer).
+  // Project rows stay clean: active and done projects stay visible without nested session lists.
   assert.ok(screen.getByText('进行中任务'));
+  assert.ok(screen.getByText('已完成任务'));
+  assert.ok(screen.getByRole('button', { name: '将「已完成任务」恢复为进行中' }));
   assert.equal(Boolean(screen.queryByText('进行中任务 会话')), false);
 
-  // Archived section is present with count 2 and collapsed by default.
+  // Archived section contains strictly status === 'archived' (count 2) and is collapsed by default.
   const archiveToggle = screen.getByRole('button', { name: /已归档/ });
   assert.equal(archiveToggle.getAttribute('aria-expanded'), 'false');
   assert.ok(archiveToggle.textContent?.includes('2'));
-  assert.equal(Boolean(screen.queryByText('已完成任务A')), false);
+  assert.equal(Boolean(screen.queryByText('已归档任务A')), false);
 
-  // Expanding the archived section reveals compact done project rows without nested sessions.
+  // Expanding the archived section reveals compact archived project rows without nested sessions.
   fireEvent.click(archiveToggle);
   assert.equal(archiveToggle.getAttribute('aria-expanded'), 'true');
-  assert.ok(screen.getByText('已完成任务A'));
-  assert.ok(screen.getByText('已完成任务B'));
-  assert.equal(Boolean(screen.queryByText('已完成任务A 会话')), false);
+  assert.ok(screen.getByText('已归档任务A'));
+  assert.ok(screen.getByText('已归档任务B'));
+  assert.equal(Boolean(screen.queryByText('已归档任务A 会话')), false);
 
   // Clicking the task title focuses the task and jumps to the Kanban board to inspect it.
-  fireEvent.click(screen.getByRole('button', { name: '已完成任务A' }));
-  assert.equal(mockTasksContext.setSelectedTaskId.mock.calls.at(-1)?.[0], 'done-1');
+  fireEvent.click(screen.getByText('已归档任务A'));
+  assert.equal(mockTasksContext.setSelectedTaskId.mock.calls.at(-1)?.[0], 'archived-1');
   assert.equal(mockTasksContext.workspaceActions.openKanban.mock.calls.length, 1);
 });
 
-test('temporarily expands the archived section when search matches a done task and restores collapse when cleared', () => {
+test('temporarily expands the archived section when search matches an archived task and restores collapse when cleared', () => {
   mockTasksContext = createContext([
     makeTask({ id: 'active-1', title: '终端改造', status: 'in_progress' }),
-    makeTask({ id: 'done-1', title: '历史归档排查', status: 'done' }),
+    makeTask({ id: 'archived-1', title: '历史归档排查', status: 'archived' }),
   ], 'active-1');
 
   const { rerender } = render(
@@ -178,7 +198,7 @@ test('temporarily expands the archived section when search matches a done task a
   assert.equal(screen.queryByText('历史归档排查'), null);
 });
 
-test('marking the currently selected active task as done moves it into the collapsed archive without popping open', () => {
+test('marking the currently selected active task as done keeps it visible while archiving moves it into collapsed archive', () => {
   const active = makeTask({ id: 'task-x', title: '即将完成', status: 'in_progress' });
   mockTasksContext = createContext([active], 'task-x');
 
@@ -188,8 +208,15 @@ test('marking the currently selected active task as done moves it into the colla
   assert.ok(screen.getByText('即将完成'));
   assert.equal(screen.queryByRole('button', { name: /已归档/ }), null);
 
-  // Flip status to done while selectedTaskId remains 'task-x'.
+  // Flip status to done while selectedTaskId remains 'task-x': stays in active list with green checkmark.
   mockTasksContext = createContext([{ ...active, status: 'done' }], 'task-x');
+  rerender(<SidebarTaskList projects={[]} selectedSession={null} searchFilter="" />);
+  assert.ok(screen.getByText('即将完成'));
+  assert.ok(screen.getByRole('button', { name: '将「即将完成」恢复为进行中' }));
+  assert.equal(screen.queryByRole('button', { name: /已归档/ }), null);
+
+  // Flip status to archived while selectedTaskId remains 'task-x': tucks quietly into collapsed archive.
+  mockTasksContext = createContext([{ ...active, status: 'archived' }], 'task-x');
   rerender(<SidebarTaskList projects={[]} selectedSession={null} searchFilter="" />);
 
   const archiveToggle = screen.getByRole('button', { name: /已归档/ });
@@ -197,20 +224,27 @@ test('marking the currently selected active task as done moves it into the colla
   assert.equal(screen.queryByText('即将完成'), null);
 });
 
-test('actively switching selectedTaskId to an archived task reveals it in the archive section', () => {
+test('actively switching selectedTaskId to an archived task reveals it in the archive section without expanding for done tasks', () => {
   const tasks = [
     makeTask({ id: 'active-1', title: '进行中', status: 'in_progress' }),
-    makeTask({ id: 'done-1', title: '看板跳回的归档任务', status: 'done' }),
+    makeTask({ id: 'done-1', title: '已完成不折叠', status: 'done' }),
+    makeTask({ id: 'archived-1', title: '看板跳回的归档任务', status: 'archived' }),
   ];
   mockTasksContext = createContext(tasks, 'active-1');
 
   const { rerender } = render(
     <SidebarTaskList projects={[]} selectedSession={null} searchFilter="" />,
   );
+  assert.ok(screen.getByText('已完成不折叠'));
   assert.equal(screen.queryByText('看板跳回的归档任务'), null);
 
-  // Switch selection from active-1 to done-1 (e.g. clicked from Kanban board).
+  // Switching selection to a done task leaves the archive collapsed.
   mockTasksContext = createContext(tasks, 'done-1');
+  rerender(<SidebarTaskList projects={[]} selectedSession={null} searchFilter="" />);
+  assert.equal(screen.getByRole('button', { name: /已归档/ }).getAttribute('aria-expanded'), 'false');
+
+  // Switch selection to archived-1 (e.g. clicked from Kanban board) -> auto-expands archive.
+  mockTasksContext = createContext(tasks, 'archived-1');
   rerender(<SidebarTaskList projects={[]} selectedSession={null} searchFilter="" />);
 
   assert.equal(screen.getByRole('button', { name: /已归档/ }).getAttribute('aria-expanded'), 'true');
@@ -241,8 +275,14 @@ test('keeps clean 1-level project rows with subtask progress count and omits nes
   assert.equal(Boolean(screen.queryByRole('button', { name: 'claudecodeui' })), false);
   assert.equal(Boolean(screen.queryByRole('button', { name: 'README' })), false);
 
-  // Marking parent as done moves the parent (and its subtasks) into the bottom collapsed archive section.
+  // Marking parent as done keeps the parent visible in the active list without creating an archive section.
   mockTasksContext = createContext([{ ...parent, status: 'done' }, activeSub, emptySub, doneSub], 'parent-1');
+  rerender(<SidebarTaskList projects={[]} selectedSession={null} searchFilter="" />);
+  assert.ok(screen.getByText('全景图美化优化'));
+  assert.equal(screen.queryByRole('button', { name: /已归档/ }), null);
+
+  // Archiving parent moves the parent (and its subtasks) into the bottom collapsed archive section.
+  mockTasksContext = createContext([{ ...parent, status: 'archived' }, activeSub, emptySub, doneSub], 'parent-1');
   rerender(<SidebarTaskList projects={[]} selectedSession={null} searchFilter="" />);
   const archiveToggle = screen.getByRole('button', { name: /已归档/ });
   assert.equal(archiveToggle.getAttribute('aria-expanded'), 'false');
@@ -284,7 +324,7 @@ test('removes AGY/Codex/Claude session-launch buttons from projects and Friday r
   assert.equal(container.querySelectorAll('[data-empty-quick-launch]').length, 0);
 });
 
-test('shows task-level busy pixel indicator on project rows and preserves pinned Friday Arceus row', () => {
+test('shows task-level busy pixel indicator on project rows and omits legacy pinned Friday shortcut row', () => {
   const friday = makeTask({
     id: '_friday',
     title: '星期五',
@@ -312,10 +352,9 @@ test('shows task-level busy pixel indicator on project rows and preserves pinned
     <SidebarTaskList projects={[]} selectedSession={null} searchFilter="" />,
   );
 
-  // Pinned Friday row keeps its pixel Arceus avatar and busy session pill.
-  const fridayRow = screen.getByTestId('sidebar-friday-row');
-  assert.ok(fridayRow.querySelector('[data-avatar-kind="pokemon"][data-pokemon-id="493"]'));
-  assert.ok(container.querySelector('[data-running-indicator="session:friday-run"]'));
+  // Legacy pinned Friday shortcut row is removed from the project drawer.
+  assert.equal(screen.queryByTestId('sidebar-friday-row'), null);
+  assert.equal(container.querySelector('[data-running-indicator="session:friday-run"]'), null);
 
   // Project row displays compact 4-cell pixel busy indicator directly without rendering nested session rows.
   assert.ok(container.querySelector('[data-running-indicator="task:parent-1"]'));
@@ -323,7 +362,7 @@ test('shows task-level busy pixel indicator on project rows and preserves pinned
   mockGroupMembers = null;
 });
 
-test('renders minimalist 已结项 badge for archived tasks in sidebar archive list without marking done tasks', () => {
+test('renders minimalist 已结项 badge for archived tasks in sidebar archive list while keeping done tasks in active list', () => {
   mockTasksContext = createContext([
     makeTask({ id: 'active-1', title: '进行中项目', status: 'in_progress' }),
     makeTask({ id: 'done-1', title: '已完成项目', status: 'done' }),
@@ -332,9 +371,45 @@ test('renders minimalist 已结项 badge for archived tasks in sidebar archive l
 
   render(<SidebarTaskList projects={[]} selectedSession={null} searchFilter="" />);
 
-  fireEvent.click(screen.getByRole('button', { name: /已归档/ }));
+  // Done project is directly visible in active list without 已结项 badge; archive count is strictly 1.
+  assert.ok(screen.getByText('已完成项目'));
+  assert.equal(screen.queryByTestId('sidebar-task-archived-badge-done-1'), null);
+  const archiveToggle = screen.getByRole('button', { name: /已归档/ });
+  assert.ok(archiveToggle.textContent?.includes('1'));
+
+  fireEvent.click(archiveToggle);
   const badge = screen.getByTestId('sidebar-task-archived-badge-archived-1');
   assert.equal(badge.textContent, '已结项');
   assert.equal(screen.queryByTestId('sidebar-task-archived-badge-done-1'), null);
   assert.equal(screen.queryByTestId('sidebar-task-archived-badge-active-1'), null);
+});
+
+test('clicking a sidebar project row selects it and opens TaskDetailDrawer while hover action buttons do not trigger the drawer', () => {
+  mockTasksContext = createContext([
+    makeTask({ id: 'active-1', title: '统一抽屉项目', status: 'in_progress' }),
+    makeTask({ id: 'done-1', title: '已完成项目', status: 'done' }),
+  ], 'active-1');
+
+  render(<SidebarTaskList projects={[]} selectedSession={null} searchFilter="" />);
+
+  // Hover quick actions must NOT open TaskDetailDrawer (stopPropagation guard).
+  assert.equal(screen.queryByTestId('task-detail-drawer'), null);
+  fireEvent.click(screen.getByRole('button', { name: '为「统一抽屉项目」新建子任务' }));
+  assert.equal(screen.queryByTestId('task-detail-drawer'), null);
+  fireEvent.click(screen.getByRole('button', { name: '归档「已完成项目」' }));
+  assert.equal(screen.queryByTestId('task-detail-drawer'), null);
+  fireEvent.click(screen.getAllByRole('button', { name: '编辑' })[0]);
+  assert.equal(screen.queryByTestId('task-detail-drawer'), null);
+
+  // Clicking the project row itself selects the project and opens the right-side TaskDetailDrawer.
+  fireEvent.click(screen.getByText('统一抽屉项目'));
+  assert.equal(mockTasksContext.setSelectedTaskId.mock.calls.at(-1)?.[0], 'active-1');
+  assert.equal(mockTasksContext.workspaceActions.openKanban.mock.calls.length, 1);
+  const drawer = screen.getByTestId('task-detail-drawer');
+  assert.equal(drawer.getAttribute('data-task-id'), 'active-1');
+  assert.equal(screen.getByTestId('sidebar-task-card-active-1').getAttribute('data-selected'), 'true');
+
+  // Closing the drawer dismisses it cleanly.
+  fireEvent.click(screen.getByRole('button', { name: '关闭详情抽屉' }));
+  assert.equal(screen.queryByTestId('task-detail-drawer'), null);
 });

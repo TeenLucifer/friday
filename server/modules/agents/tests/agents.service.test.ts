@@ -367,6 +367,20 @@ describe('FRIDAY 2.0 agents module (legacy backfill, workspace files, CRUD & rem
       assert.ok(filesJson.agentsMd.includes('in_review'));
       assert.ok(filesJson.agentsMd.includes('SUMMARY.md'));
       assert.ok(filesJson.agentsMd.includes('不刷屏建碎片卡片'));
+      assert.ok(filesJson.agentsMd.includes('长期记忆沉淀规范'));
+      assert.ok(filesJson.agentsMd.includes('`user`（用户画像与偏好）'));
+      assert.ok(filesJson.agentsMd.includes('`feedback`（纠偏与确认规范）'));
+      assert.ok(filesJson.agentsMd.includes('`project`（高层项目决策与约束）'));
+      assert.ok(filesJson.agentsMd.includes('`reference`（外部系统与资料索引）'));
+      assert.ok(filesJson.agentsMd.includes('严格负面清单'));
+      assert.ok(filesJson.agentsMd.includes('明文 API Key / Token / 密码'));
+
+      assert.ok(filesJson.memoryMd.includes('## 用户画像与偏好（User）'));
+      assert.ok(filesJson.memoryMd.includes('## 纠偏与确认规范（Feedback）'));
+      assert.ok(filesJson.memoryMd.includes('## 高层项目决策与约束（Project）'));
+      assert.ok(filesJson.memoryMd.includes('## 外部系统与资料索引（Reference）'));
+      assert.ok(filesJson.memoryMd.includes('沉淀红线'));
+      assert.ok(filesJson.memoryMd.includes('明文 API Key / Token / 密码'));
 
       const putMemRes = await fetch(`${server.baseUrl}/api/agents/fe-specialist/files/memory.md`, {
         method: 'PUT',
@@ -1278,7 +1292,8 @@ describe('FRIDAY 2.0 agents module (legacy backfill, workspace files, CRUD & rem
       assert.equal(deleteActiveJson.code, 'AGENT_MUST_BE_ARCHIVED_BEFORE_DELETE');
       assert.ok(agentsRepository.getAgent('win-coord-custom'));
 
-      // 5. After archiving, DELETE /:agentId succeeds (200), cleans DB references, broadcasts agents_updated,
+      // 5. Archiving an active agent automatically unbinds it from active projects (preserving archived project history),
+      //    and subsequent DELETE /:agentId succeeds (200), cleans DB references, broadcasts agents_updated,
       //    and preserves workspace files on disk!
       const archiveRes = await fetch(`${server.baseUrl}/api/agents/win-coord-custom`, {
         method: 'PATCH',
@@ -1286,6 +1301,11 @@ describe('FRIDAY 2.0 agents module (legacy backfill, workspace files, CRUD & rem
         body: JSON.stringify({ status: 'archived' }),
       });
       assert.equal(archiveRes.status, 200);
+      assert.equal(
+        agentsRepository.listProjectMembers({ projectId: 'proj-v210', includeUnbound: false }).length,
+        0,
+        'archiving an agent must automatically unbind it from active projects',
+      );
 
       broadcasts.length = 0;
       const deleteArchivedRes = await fetch(`${server.baseUrl}/api/agents/win-coord-custom`, {
@@ -1305,6 +1325,211 @@ describe('FRIDAY 2.0 agents module (legacy backfill, workspace files, CRUD & rem
       assert.ok(fs.existsSync(path.join(resetJson.agent.workspaceDir, 'memory.md')));
     } finally {
       await server.close();
+      db.close();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('auto-detects local coordinator provider priority (agy -> claude -> codex -> agy) and pre-trusts launchCwd when only claude CLI is installed', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'friday-agents-cli-detect-'));
+    const fakeBinDir = path.join(root, 'fake-bin');
+    fs.mkdirSync(fakeBinDir, { recursive: true });
+    const fakeClaudeBin = path.join(fakeBinDir, process.platform === 'win32' ? 'claude.cmd' : 'claude');
+    fs.writeFileSync(fakeClaudeBin, process.platform === 'win32' ? '@echo off\r\n' : '#!/bin/sh\nexit 0\n', 'utf8');
+    if (process.platform !== 'win32') {
+      fs.chmodSync(fakeClaudeBin, 0o755);
+    }
+
+    const previousPath = process.env.PATH;
+    const previousWinPath = process.env.Path;
+    const { db, agentsRepository, tasksRepository } = createMemoryRepos();
+    const trustedDirs: string[] = [];
+
+    try {
+      // 1. Real PATH probe with ONLY `claude` installed -> provider === 'claude' and launchCwd pre-trusted.
+      process.env.PATH = fakeBinDir;
+      if (process.platform === 'win32') {
+        process.env.Path = fakeBinDir;
+      }
+
+      const claudeOnlyService = createAgentsService({
+        workbenchRoot: root,
+        agentsRepository,
+        tasksRepository,
+        nodeName: 'Linux-Claude-Only',
+        broadcast: () => undefined,
+        listAllPtySnapshots: () => [],
+        ensureClaudeProjectTrusted: (cwd) => {
+          trustedDirs.push(cwd);
+          return true;
+        },
+      });
+
+      const ensuredClaude = await claudeOnlyService.ensureLocalCoordinatorAgent();
+      assert.equal(ensuredClaude.created, true);
+      assert.equal(ensuredClaude.agent.id, '_friday');
+      assert.equal(ensuredClaude.agent.provider, 'claude');
+      assert.equal(ensuredClaude.agent.avatarPokemonId, null);
+      assert.ok(trustedDirs.includes(path.join(root, 'tasks', '_friday')));
+
+      // 1b. GET /api/agents/available-providers shares the exact same probe truth source (not swallowed by /:agentId).
+      const app = express();
+      app.use(express.json());
+      app.use('/api/agents', createAgentsRouter(claudeOnlyService));
+      const server = await startHttpServer(app);
+      try {
+        const res = await fetch(`${server.baseUrl}/api/agents/available-providers`);
+        assert.equal(res.status, 200);
+        const payload = (await res.json()) as {
+          nodeId: string;
+          defaultProvider: string;
+          providers: Array<{ id: string; label: string; installed: boolean; supported: boolean }>;
+        };
+        assert.equal(payload.nodeId, 'local');
+        assert.equal(payload.defaultProvider, 'claude');
+        assert.deepEqual(payload.providers, [
+          { id: 'agy', label: 'AGY', installed: false, supported: true },
+          { id: 'claude', label: 'Claude Code', installed: true, supported: true },
+          { id: 'codex', label: 'Codex', installed: false, supported: true },
+        ]);
+      } finally {
+        await server.close();
+      }
+
+      // 2. Priority checks via injectable `isCommandAvailable`: codex-only -> 'codex', none -> 'agy', agy+claude -> 'agy'.
+      const checkPriority = async (available: string[], expected: string) => {
+        const subRoot = path.join(root, `prio-${expected}-${available.join('-') || 'none'}`);
+        const repos = createMemoryRepos();
+        try {
+          const svc = createAgentsService({
+            workbenchRoot: subRoot,
+            agentsRepository: repos.agentsRepository,
+            tasksRepository: repos.tasksRepository,
+            broadcast: () => undefined,
+            listAllPtySnapshots: () => [],
+            isCommandAvailable: (cmds) => cmds.some((cmd) => available.includes(cmd)),
+          });
+          assert.equal(svc.listAvailableProviders().defaultProvider, expected);
+          const res = await svc.ensureLocalCoordinatorAgent();
+          assert.equal(res.agent.provider, expected);
+        } finally {
+          repos.db.close();
+        }
+      };
+
+      await checkPriority(['codex'], 'codex');
+      await checkPriority([], 'agy');
+      await checkPriority(['antigravity-cli', 'claude'], 'agy');
+    } finally {
+      if (previousPath === undefined) {
+        delete process.env.PATH;
+      } else {
+        process.env.PATH = previousPath;
+      }
+      if (previousWinPath === undefined) {
+        delete process.env.Path;
+      } else {
+        process.env.Path = previousWinPath;
+      }
+      db.close();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('never re-attaches PM to done/archived projects during backfillLegacySessions and self-heals historical archived project memberships into archivedProjects', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'friday-agents-backfill-symmetry-'));
+    const { db, agentsRepository, tasksRepository } = createMemoryRepos();
+    try {
+      tasksRepository.createTask({
+        id: '_friday',
+        title: '星期五',
+        taskDir: path.join(root, 'tasks', '_friday'),
+        sessions: [{ provider: 'agy', id: 'fri-high-sym', label: 'high' }],
+      });
+      tasksRepository.createTask({
+        id: 'proj-active-sym',
+        title: '进行中项目',
+        status: 'in_progress',
+        taskDir: path.join(root, 'tasks', 'proj-active-sym'),
+      });
+      tasksRepository.createTask({
+        id: 'proj-done-sym',
+        title: '已完成项目',
+        status: 'done',
+        taskDir: path.join(root, 'tasks', 'proj-done-sym'),
+      });
+      tasksRepository.createTask({
+        id: 'vps-proxy-setup',
+        title: '历史已归档未解绑项目',
+        status: 'archived',
+        taskDir: path.join(root, 'tasks', 'vps-proxy-setup'),
+      });
+
+      const service = createAgentsService({
+        workbenchRoot: root,
+        agentsRepository,
+        tasksRepository,
+        nodeName: 'Mac-Hub',
+        broadcast: () => undefined,
+        listAllPtySnapshots: () => [],
+      });
+
+      await service.createAgent({
+        id: 'friday-high',
+        name: '星期五 · high',
+        role: '总控',
+        provider: 'agy',
+        sessionId: 'fri-high-sym',
+        avatarPokemonId: 493,
+      });
+
+      // Simulate historical archived project still having `unbound_at IS NULL` in `workbench_project_members`.
+      agentsRepository.bindProjectMember({
+        projectNodeId: 'local',
+        projectId: 'vps-proxy-setup',
+        agentId: 'friday-high',
+        agentNodeId: 'local',
+        memberRole: 'pm',
+      });
+
+      // Even before backfill, `projects` excludes archived projects and `archivedProjects` includes them.
+      const beforeBackfill = await service.getAgent('friday-high');
+      assert.ok(beforeBackfill);
+      assert.equal(beforeBackfill.projects?.some((p) => p.projectId === 'vps-proxy-setup'), false);
+      assert.equal(beforeBackfill.archivedProjects?.some((p) => p.projectId === 'vps-proxy-setup'), true);
+
+      // Restart backfill:
+      // 1. Self-heals `vps-proxy-setup` by soft-unbinding active rows (`unbound_at` set).
+      // 2. Attaches PM to `proj-active-sym` (in_progress).
+      // 3. NEVER attaches PM to `proj-done-sym` (done) or `vps-proxy-setup` (archived)!
+      await service.backfillLegacySessions();
+
+      assert.equal(
+        agentsRepository.listProjectMembers({ projectId: 'vps-proxy-setup', includeUnbound: false }).length,
+        0,
+        'historical archived project members must be soft-unbound on backfill',
+      );
+      assert.equal(
+        agentsRepository.listProjectMembers({ projectId: 'proj-done-sym', includeUnbound: false }).length,
+        0,
+        'backfillLegacySessions must never attach PM to done projects',
+      );
+      assert.equal(
+        agentsRepository.listProjectMembers({ projectId: 'proj-active-sym', includeUnbound: false }).length,
+        1,
+      );
+
+      const afterBackfill = await service.getAgent('friday-high');
+      assert.ok(afterBackfill);
+      assert.deepEqual(
+        afterBackfill.projects?.map((p) => p.projectId),
+        ['proj-active-sym'],
+      );
+      assert.equal(
+        afterBackfill.archivedProjects?.some((p) => p.projectId === 'vps-proxy-setup' && Boolean(p.unboundAt)),
+        true,
+      );
+    } finally {
       db.close();
       fs.rmSync(root, { recursive: true, force: true });
     }

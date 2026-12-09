@@ -185,7 +185,7 @@ export function AgentsProvider({ children }: { children: ReactNode }) {
     setIsLoading(true);
     setError(null);
     try {
-      const response = await api.agents.list({ scope: 'all' });
+      const response = await api.agents.list({ scope: 'all', includeArchived: true });
       // Graceful tolerance while backend Phase 1 has not restarted yet (404/501/HTML fallback).
       if (response.status === 404 || response.status === 501) {
         if (mountedRef.current) {

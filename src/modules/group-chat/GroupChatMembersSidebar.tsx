@@ -2,6 +2,7 @@ import { memo, useMemo } from 'react';
 import { WifiOff } from 'lucide-react';
 
 import {
+  isArchivedAgentTarget,
   lookupAuthoritativeAgentMeta,
   lookupAuthoritativeAvatarPokemonId,
   type AgentAvatarIndex,
@@ -107,6 +108,20 @@ function buildProjectParticipantItems(
     const agentId = pMeta.agentId?.trim() || null;
     const memberRole = pMeta.memberRole?.trim() || null;
     const rawTaskId = participant.taskId?.trim() || participant.key;
+    if (
+      isArchivedAgentTarget(
+        {
+          nodeId,
+          agentId,
+          taskId: rawTaskId,
+          sessionId: participant.sessionId,
+          key: participant.key,
+        },
+        agentAvatarIndex,
+      )
+    ) {
+      continue;
+    }
     const authMeta = lookupAuthoritativeAgentMeta(
       {
         nodeId,
@@ -239,8 +254,8 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
 }: GroupChatMembersSidebarProps) {
   const isProjectGroup = Boolean(activeChannel && isProjectGroupChannel(activeChannel));
   const roster = useMemo(
-    () => (isProjectGroup ? null : groupSessionMembersByTask(members, unassignedTasks)),
-    [isProjectGroup, members, unassignedTasks],
+    () => (isProjectGroup ? null : groupSessionMembersByTask(members, unassignedTasks, agentAvatarIndex)),
+    [agentAvatarIndex, isProjectGroup, members, unassignedTasks],
   );
   const projectMembers = useMemo(
     () => (isProjectGroup && activeChannel ? buildProjectParticipantItems(activeChannel, members, agentAvatarIndex) : []),

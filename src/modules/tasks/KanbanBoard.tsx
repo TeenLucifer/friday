@@ -827,7 +827,10 @@ export default function KanbanBoard() {
 
           <button
             type="button"
-            onClick={() => setModalState({ defaultStatus: 'todo' })}
+            onClick={() => {
+              setDrawerTaskId(null);
+              setModalState({ defaultStatus: 'todo' });
+            }}
             className="friday-pixel-btn inline-flex h-7 items-center gap-1 bg-primary/90 px-2.5 text-xs font-medium text-primary-foreground transition-colors hover:bg-primary"
           >
             <PixelPlusIcon className="h-3.5 w-3.5" />
@@ -862,7 +865,10 @@ export default function KanbanBoard() {
                     key={column.status}
                     column={column}
                     count={columnCards.length}
-                    onCreateInColumn={(status) => setModalState({ defaultStatus: status })}
+                    onCreateInColumn={(status) => {
+                      setDrawerTaskId(null);
+                      setModalState({ defaultStatus: status });
+                    }}
                   >
                     {columnCards.map((card) => {
                       const cardSubtasks = childrenByParentId.get(card.id) ?? [];

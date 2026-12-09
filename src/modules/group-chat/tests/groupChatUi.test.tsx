@@ -8524,59 +8524,78 @@ test('chat messages display compact pixel Lv.xx badge beneath agent Pokémon ava
   assert.equal(Boolean(within(systemCard).queryByTestId('message-sender-level')), false);
 });
 
-test('moves archived project groups into default-collapsed 已归档 section with 已结项 badge, dimmed avatar, search/selection auto-expand, and header badge', async () => {
+test('moves archived project groups into default-collapsed 已归档项目群 section while keeping done project groups active, with auto-expand on search/selection and header badge', async () => {
   const activeProjectId = 'project:aaaa1111-2222-4333-8444-555566667777';
+  const doneProjectId = 'project:cccc1111-2222-4333-8444-555566669999';
   const archivedProjectId = 'project:bbbb1111-2222-4333-8444-555566668888';
+
+  const channels: GroupChannelSummary[] = [
+    {
+      id: 'group',
+      kind: 'group',
+      title: '总工作群',
+      participants: [],
+      createdAt: '2026-12-07T00:00:00.000Z',
+      updatedAt: '2026-12-07T00:00:00.000Z',
+      lastMessageId: 1,
+      lastMessagePreview: '工作群消息',
+      lastMessageAt: '2026-12-07T00:01:00.000Z',
+      lastSenderName: '星期五 · high',
+      unreadCount: 0,
+    },
+    {
+      id: activeProjectId,
+      kind: 'group',
+      title: 'Agent 任务管理系统 · 项目群',
+      projectNodeId: 'local',
+      projectId: 'task-management',
+      projectStatus: 'in_progress',
+      participants: [{ key: 'user:local', kind: 'user', nodeId: 'local', label: '黄皮耗子' }],
+      createdAt: '2026-12-07T00:00:00.000Z',
+      updatedAt: '2026-12-07T00:02:00.000Z',
+      lastMessageId: 2,
+      lastMessagePreview: '活跃项目消息',
+      lastMessageAt: '2026-12-07T00:02:00.000Z',
+      lastSenderName: '工程 3 号',
+      unreadCount: 0,
+    },
+    {
+      id: doneProjectId,
+      kind: 'group',
+      title: '看板已完成项目 · 项目群',
+      projectNodeId: 'local',
+      projectId: 'done-project',
+      projectStatus: 'done',
+      participants: [{ key: 'user:local', kind: 'user', nodeId: 'local', label: '黄皮耗子' }],
+      createdAt: '2026-12-07T00:00:00.000Z',
+      updatedAt: '2026-12-07T00:02:30.000Z',
+      lastMessageId: 4,
+      lastMessagePreview: '已完成但未归档',
+      lastMessageAt: '2026-12-07T00:02:30.000Z',
+      lastSenderName: '工程 2 号',
+      unreadCount: 0,
+    },
+    {
+      id: archivedProjectId,
+      kind: 'group',
+      title: '美西独享代理部署 · 项目群',
+      projectNodeId: 'local',
+      projectId: 'vmiss-proxy',
+      projectStatus: 'archived',
+      participants: [{ key: 'user:local', kind: 'user', nodeId: 'local', label: '黄皮耗子' }],
+      createdAt: '2026-12-07T00:00:00.000Z',
+      updatedAt: '2026-12-07T00:03:00.000Z',
+      lastMessageId: 3,
+      lastMessagePreview: '已归档，剩余验收已收口',
+      lastMessageAt: '2026-12-07T00:03:00.000Z',
+      lastSenderName: '星期五 · medium',
+      unreadCount: 0,
+    },
+  ];
 
   mockListChannels.mockResolvedValue(
     makeJsonResponse({
-      channels: [
-        {
-          id: 'group',
-          kind: 'group',
-          title: '总工作群',
-          participants: [],
-          createdAt: '2026-12-07T00:00:00.000Z',
-          updatedAt: '2026-12-07T00:00:00.000Z',
-          lastMessageId: 1,
-          lastMessagePreview: '工作群消息',
-          lastMessageAt: '2026-12-07T00:01:00.000Z',
-          lastSenderName: '星期五 · high',
-          unreadCount: 0,
-        },
-        {
-          id: activeProjectId,
-          kind: 'group',
-          title: 'Agent 任务管理系统 · 项目群',
-          projectNodeId: 'local',
-          projectId: 'task-management',
-          projectStatus: 'in_progress',
-          participants: [{ key: 'user:local', kind: 'user', nodeId: 'local', label: '黄皮耗子' }],
-          createdAt: '2026-12-07T00:00:00.000Z',
-          updatedAt: '2026-12-07T00:02:00.000Z',
-          lastMessageId: 2,
-          lastMessagePreview: '活跃项目消息',
-          lastMessageAt: '2026-12-07T00:02:00.000Z',
-          lastSenderName: '工程 3 号',
-          unreadCount: 0,
-        },
-        {
-          id: archivedProjectId,
-          kind: 'group',
-          title: '美西独享代理部署 · 项目群',
-          projectNodeId: 'local',
-          projectId: 'vmiss-proxy',
-          projectStatus: 'archived',
-          participants: [{ key: 'user:local', kind: 'user', nodeId: 'local', label: '黄皮耗子' }],
-          createdAt: '2026-12-07T00:00:00.000Z',
-          updatedAt: '2026-12-07T00:03:00.000Z',
-          lastMessageId: 3,
-          lastMessagePreview: '已归档，剩余验收已收口',
-          lastMessageAt: '2026-12-07T00:03:00.000Z',
-          lastSenderName: '星期五 · medium',
-          unreadCount: 0,
-        },
-      ],
+      channels,
       totalUnreadCount: 0,
     }),
   );
@@ -8593,20 +8612,22 @@ test('moves archived project groups into default-collapsed 已归档 section wit
 
   renderWorkspaceGroupChat({ initialTabOpen: true, withChannelSidebar: true });
 
-  // 1. Active project group stays in `项目群 (1)` without archived badge.
+  // 1. Both in_progress and done project groups stay in `项目群 (2)` without archived badge.
   const activeSection = await screen.findByTestId('chat-project-groups-section');
-  assert.ok(activeSection.textContent?.includes('项目群 (1)'));
+  assert.ok(activeSection.textContent?.includes('项目群 (2)'));
   assert.ok(within(activeSection).getByTestId(`chat-channel-item-${activeProjectId}`));
+  assert.ok(within(activeSection).getByTestId(`chat-channel-item-${doneProjectId}`));
   assert.equal(within(activeSection).queryByTestId(`chat-channel-item-${archivedProjectId}`), null);
   assert.equal(screen.queryByTestId(`chat-channel-archived-badge-${activeProjectId}`), null);
+  assert.equal(screen.queryByTestId(`chat-channel-archived-badge-${doneProjectId}`), null);
 
-  // 2. Archived project group is tucked inside bottom `已归档 (1)`, collapsed by default.
+  // 2. Archived project group is tucked inside bottom `已归档项目群 (1)`, collapsed by default.
   const archivedToggle = screen.getByTestId('chat-archived-groups-toggle');
   assert.equal(archivedToggle.getAttribute('aria-expanded'), 'false');
-  assert.ok(archivedToggle.textContent?.includes('已归档 (1)'));
+  assert.ok(archivedToggle.textContent?.includes('已归档项目群 (1)'));
   assert.equal(screen.queryByTestId(`chat-channel-item-${archivedProjectId}`), null);
 
-  // 3. Searching a keyword matching the archived channel auto-expands `已归档 (1)` with `已结项` badge & dimmed avatar.
+  // 3. Searching a keyword matching the archived channel auto-expands `已归档项目群 (1)` with `已结项` badge & dimmed avatar.
   const searchInput = screen.getByLabelText('搜索会话');
   fireEvent.change(searchInput, { target: { value: '美西独享代理' } });
   assert.equal(archivedToggle.getAttribute('aria-expanded'), 'true');
@@ -8620,7 +8641,7 @@ test('moves archived project groups into default-collapsed 已归档 section wit
   assert.equal(archivedToggle.getAttribute('aria-expanded'), 'false');
   assert.equal(screen.queryByTestId(`chat-channel-item-${archivedProjectId}`), null);
 
-  // 4. Clicking `已归档 (1)` expands it; selecting the archived group renders `已结项` badge & dimmed avatar in chat header.
+  // 4. Clicking `已归档项目群 (1)` expands it; selecting the archived group renders `已结项` badge & dimmed avatar in chat header.
   fireEvent.click(archivedToggle);
   assert.equal(archivedToggle.getAttribute('aria-expanded'), 'true');
   const archivedRow = screen.getByTestId(`chat-channel-item-${archivedProjectId}`);
@@ -8636,4 +8657,402 @@ test('moves archived project groups into default-collapsed 已归档 section wit
   await waitFor(() => {
     assert.equal(screen.queryByTestId('chat-header-archived-badge'), null);
   });
+
+  // 5. Auto-expand verification: when activeChannelId points to an archived project group while collapsed,
+  //    `已归档项目群` automatically expands so the selected channel stays highlighted and visible.
+  cleanup();
+  const { rerender } = render(
+    <GroupChatChannelSidebar
+      channels={channels}
+      activeChannelId="group"
+      members={[]}
+      unassignedTasks={[]}
+      onlineMemberCount={0}
+      onSelectChannel={vi.fn()}
+      onStartDm={vi.fn(async () => null)}
+    />,
+  );
+  assert.equal(screen.getByTestId('chat-archived-groups-toggle').getAttribute('aria-expanded'), 'false');
+  assert.equal(screen.queryByTestId(`chat-channel-item-${archivedProjectId}`), null);
+
+  rerender(
+    <GroupChatChannelSidebar
+      channels={channels}
+      activeChannelId={archivedProjectId}
+      members={[]}
+      unassignedTasks={[]}
+      onlineMemberCount={0}
+      onSelectChannel={vi.fn()}
+      onStartDm={vi.fn(async () => null)}
+    />,
+  );
+  assert.equal(screen.getByTestId('chat-archived-groups-toggle').getAttribute('aria-expanded'), 'true');
+  const highlightedArchivedRow = screen.getByTestId(`chat-channel-item-${archivedProjectId}`);
+  assert.equal(highlightedArchivedRow.getAttribute('data-active'), 'true');
+});
+
+test('filters archived agents (status === archived) from DM list, DM picker, members sidebar, and mention dropdown while keeping historical message bubbles intact', async () => {
+  const projectChannelId = 'project:dddd1111-2222-4333-8444-555566660000';
+  const activeDmId = 'dm:active-worker';
+  const archivedDmId = 'dm:archived-worker';
+  const dualArchivedDmId = 'dm:friday-archived-worker';
+
+  const agentIndex = buildAgentAvatarIndex([
+    {
+      id: 'friday-high',
+      nodeId: 'local',
+      name: '星期五 · high',
+      role: '总控',
+      status: 'active',
+      sessionId: 'sess-friday-high',
+      avatarPokemonId: 493,
+      alive: true,
+    },
+    {
+      id: 'eng-active',
+      nodeId: 'local',
+      name: '在职工程师',
+      role: '工程师',
+      status: 'active',
+      sessionId: 'sess-eng-active',
+      avatarPokemonId: 7,
+      alive: true,
+    },
+    {
+      id: 'eng-archived',
+      nodeId: 'local',
+      name: '已归档前员工',
+      role: '工程师',
+      status: 'archived',
+      sessionId: 'sess-eng-archived',
+      avatarPokemonId: 143,
+      alive: false,
+    },
+  ]);
+
+  const members: GroupMemberRecord[] = [
+    {
+      memberId: 'local:_friday:sess-friday-high',
+      agentId: 'friday-high',
+      nodeId: 'local',
+      nodeName: 'MacBook',
+      taskId: '_friday',
+      taskTitle: '星期五',
+      taskStatus: 'in_progress',
+      sessionId: 'sess-friday-high',
+      sessionLabel: '星期五 · high',
+      provider: 'agy',
+      role: 'owner',
+      mentionHandle: '@星期五 · high',
+      repos: [],
+      alive: true,
+      busy: false,
+      state: 'idle',
+      lastMessageAt: null,
+      messageCount: 0,
+    },
+    {
+      memberId: 'local:task-management:sess-eng-active',
+      agentId: 'eng-active',
+      nodeId: 'local',
+      nodeName: 'MacBook',
+      taskId: 'task-management',
+      taskTitle: 'Agent 任务管理系统',
+      taskStatus: 'in_progress',
+      sessionId: 'sess-eng-active',
+      sessionLabel: '在职工程师',
+      provider: 'agy',
+      role: 'member',
+      mentionHandle: '@在职工程师',
+      repos: ['friday'],
+      alive: true,
+      busy: false,
+      state: 'idle',
+      lastMessageAt: null,
+      messageCount: 0,
+    },
+    {
+      memberId: 'local:task-management:sess-eng-archived',
+      agentId: 'eng-archived',
+      nodeId: 'local',
+      nodeName: 'MacBook',
+      taskId: 'task-management',
+      taskTitle: 'Agent 任务管理系统',
+      taskStatus: 'in_progress',
+      sessionId: 'sess-eng-archived',
+      sessionLabel: '已归档前员工',
+      provider: 'codex',
+      role: 'member',
+      mentionHandle: '@已归档前员工',
+      repos: ['friday'],
+      alive: true,
+      busy: false,
+      state: 'idle',
+      lastMessageAt: null,
+      messageCount: 0,
+    },
+  ];
+
+  const projectChannel: GroupChannelSummary = {
+    id: projectChannelId,
+    kind: 'group',
+    title: 'Agent 任务管理系统 · 项目群',
+    projectNodeId: 'local',
+    projectId: 'task-management',
+    projectStatus: 'in_progress',
+    participants: [
+      { key: 'user:local', kind: 'user', nodeId: 'local', label: '黄皮耗子' },
+      {
+        key: 'session:local:_friday:sess-friday-high',
+        kind: 'owner',
+        nodeId: 'local',
+        taskId: '_friday',
+        sessionId: 'sess-friday-high',
+        sessionLabel: '星期五 · high',
+        label: '星期五 · high',
+      },
+      {
+        key: 'agent:local:eng-active',
+        kind: 'session',
+        nodeId: 'local',
+        taskId: 'task-management',
+        sessionId: 'sess-eng-active',
+        label: '在职工程师',
+      },
+      {
+        key: 'agent:local:eng-archived',
+        kind: 'session',
+        nodeId: 'local',
+        taskId: 'task-management',
+        sessionId: 'sess-eng-archived',
+        label: '已归档前员工',
+      },
+    ],
+    createdAt: '2026-12-08T00:00:00.000Z',
+    updatedAt: '2026-12-08T00:00:00.000Z',
+    lastMessageId: 10,
+    lastMessagePreview: null,
+    lastMessageAt: '2026-12-08T00:01:00.000Z',
+    lastSenderName: null,
+    unreadCount: 0,
+  };
+
+  const mainChannel: GroupChannelSummary = {
+    id: 'group',
+    kind: 'group',
+    title: '总工作群',
+    participants: [],
+    createdAt: '2026-12-08T00:00:00.000Z',
+    updatedAt: '2026-12-08T00:00:00.000Z',
+    lastMessageId: 1,
+    lastMessagePreview: null,
+    lastMessageAt: '2026-12-08T00:00:00.000Z',
+    lastSenderName: null,
+    unreadCount: 0,
+  };
+
+  const activeDm: GroupChannelSummary = {
+    id: activeDmId,
+    kind: 'dm',
+    title: '在职工程师',
+    participants: [
+      { key: 'user:local', kind: 'user', nodeId: 'local', label: '黄皮耗子' },
+      {
+        key: 'agent:local:eng-active',
+        kind: 'session',
+        nodeId: 'local',
+        taskId: 'task-management',
+        sessionId: 'sess-eng-active',
+        label: '在职工程师',
+      },
+    ],
+    createdAt: '2026-12-08T00:00:00.000Z',
+    updatedAt: '2026-12-08T00:02:00.000Z',
+    lastMessageId: 2,
+    lastMessagePreview: '在职沟通',
+    lastMessageAt: '2026-12-08T00:02:00.000Z',
+    lastSenderName: '在职工程师',
+    unreadCount: 0,
+  };
+
+  const archivedDm: GroupChannelSummary = {
+    id: archivedDmId,
+    kind: 'dm',
+    title: '已归档前员工',
+    participants: [
+      { key: 'user:local', kind: 'user', nodeId: 'local', label: '黄皮耗子' },
+      {
+        key: 'agent:local:eng-archived',
+        kind: 'session',
+        nodeId: 'local',
+        taskId: 'task-management',
+        sessionId: 'sess-eng-archived',
+        label: '已归档前员工',
+      },
+    ],
+    createdAt: '2026-12-08T00:00:00.000Z',
+    updatedAt: '2026-12-08T00:03:00.000Z',
+    lastMessageId: 3,
+    lastMessagePreview: '历史单聊',
+    lastMessageAt: '2026-12-08T00:03:00.000Z',
+    lastSenderName: '已归档前员工',
+    unreadCount: 0,
+  };
+
+  const dualArchivedDm: GroupChannelSummary = {
+    id: dualArchivedDmId,
+    kind: 'dm',
+    title: '星期五 ↔ 已归档前员工',
+    participants: [
+      {
+        key: 'session:local:_friday:sess-friday-high',
+        kind: 'owner',
+        nodeId: 'local',
+        taskId: '_friday',
+        sessionId: 'sess-friday-high',
+        sessionLabel: '星期五 · high',
+        label: '星期五 · high',
+      },
+      {
+        key: 'agent:local:eng-archived',
+        kind: 'session',
+        nodeId: 'local',
+        taskId: 'task-management',
+        sessionId: 'sess-eng-archived',
+        label: '已归档前员工',
+      },
+    ],
+    createdAt: '2026-12-08T00:00:00.000Z',
+    updatedAt: '2026-12-08T00:04:00.000Z',
+    lastMessageId: 4,
+    lastMessagePreview: '历史协作',
+    lastMessageAt: '2026-12-08T00:04:00.000Z',
+    lastSenderName: '已归档前员工',
+    unreadCount: 0,
+  };
+
+  // 1. taskMemberAggregation excludes archived members from roster groups, online count, and DM picker candidates.
+  const roster = groupSessionMembersByTask(members, [], agentIndex);
+  assert.equal(roster.onlineSessionCount, 2);
+  assert.equal(roster.dmCandidates.some((item) => item.sessionId === 'sess-eng-archived'), false);
+  assert.equal(roster.dmCandidates.some((item) => item.sessionId === 'sess-eng-active'), true);
+
+  // 2. Mention dropdown excludes archived employees in project group, main group, and DM.
+  const projectMentions = buildMentionCandidates({
+    activeChannel: projectChannel,
+    members,
+    unassignedTasks: [],
+    agentAvatarIndex: agentIndex,
+  });
+  assert.equal(projectMentions.some((c) => c.sessionId === 'sess-eng-archived' || c.agentId === 'eng-archived'), false);
+  assert.equal(projectMentions.some((c) => c.sessionId === 'sess-eng-active'), true);
+
+  const mainMentions = buildMentionCandidates({
+    activeChannel: mainChannel,
+    members,
+    unassignedTasks: [],
+    agentAvatarIndex: agentIndex,
+  });
+  assert.equal(mainMentions.some((c) => c.sessionId === 'sess-eng-archived' || c.agentId === 'eng-archived'), false);
+  assert.equal(mainMentions.some((c) => c.sessionId === 'sess-eng-active'), true);
+
+  const dmMentions = buildMentionCandidates({
+    activeChannel: archivedDm,
+    members,
+    unassignedTasks: [],
+    agentAvatarIndex: agentIndex,
+  });
+  assert.equal(dmMentions.some((c) => c.sessionId === 'sess-eng-archived' || c.agentId === 'eng-archived'), false);
+
+  // 3. GroupChatChannelSidebar hides DMs involving archived employees and excludes them from "+ 发起单聊" popover.
+  render(
+    <GroupChatChannelSidebar
+      channels={[mainChannel, projectChannel, activeDm, archivedDm, dualArchivedDm]}
+      activeChannelId={projectChannelId}
+      members={members}
+      unassignedTasks={[]}
+      agentAvatarIndex={agentIndex}
+      onlineMemberCount={2}
+      onSelectChannel={vi.fn()}
+      onStartDm={vi.fn(async () => null)}
+    />,
+  );
+  assert.ok(screen.getByTestId(`chat-channel-item-${activeDmId}`));
+  assert.equal(screen.queryByTestId(`chat-channel-item-${archivedDmId}`), null);
+  assert.equal(screen.queryByTestId(`chat-channel-item-${dualArchivedDmId}`), null);
+  assert.ok(screen.getByText('单聊 (1)'));
+  assert.ok(screen.getByTestId(`chat-channel-item-${projectChannelId}`).textContent?.includes('2 位项目成员'));
+
+  fireEvent.click(screen.getByTestId('chat-new-dm-button'));
+  const dmPopover = screen.getByTestId('chat-new-dm-popover');
+  assert.ok(within(dmPopover).getByText('在职工程师'));
+  assert.equal(within(dmPopover).queryByText('已归档前员工'), null);
+  cleanup();
+
+  // 4. GroupChatMembersSidebar excludes archived employees from both project group and main group member panels.
+  const { rerender } = render(
+    <GroupChatMembersSidebar
+      activeChannel={projectChannel}
+      members={members}
+      unassignedTasks={[]}
+      nodes={[]}
+      agentAvatarIndex={agentIndex}
+      isLoading={false}
+      onStartDm={vi.fn(async () => null)}
+      onFocusTask={vi.fn()}
+    />,
+  );
+  assert.ok(screen.getByTestId('project-group-members-heading').textContent?.includes('项目群成员 (2)'));
+  assert.ok(screen.getByText('在职工程师'));
+  assert.equal(screen.queryByText('已归档前员工'), null);
+
+  rerender(
+    <GroupChatMembersSidebar
+      activeChannel={mainChannel}
+      members={members}
+      unassignedTasks={[]}
+      nodes={[]}
+      agentAvatarIndex={agentIndex}
+      isLoading={false}
+      onStartDm={vi.fn(async () => null)}
+      onFocusTask={vi.fn()}
+    />,
+  );
+  assert.ok(screen.getByText('在职工程师'));
+  assert.equal(screen.queryByText('已归档前员工'), null);
+  cleanup();
+
+  // 5. Historical message bubbles from an archived employee still render their name, avatar (#143), and content intact.
+  const historicalMsg: GroupMessage = {
+    id: 9001,
+    msgUid: 'msg-9001-archived-emp',
+    channelId: projectChannelId,
+    senderType: 'member',
+    senderName: '旧名字',
+    nodeId: 'local',
+    nodeName: 'MacBook',
+    taskId: 'task-management',
+    taskTitle: 'Agent 任务管理系统',
+    sessionId: 'sess-eng-archived',
+    provider: 'codex',
+    kind: 'chat',
+    background: null,
+    conclusion: null,
+    content: '这是归档前发出的历史消息',
+    artifacts: [],
+    mentions: [],
+    needsUserAttention: false,
+    createdAt: '2026-12-08T00:05:00.000Z',
+  };
+  render(
+    <GroupChatMessageCard
+      message={historicalMsg}
+      agentAvatarIndex={agentIndex}
+      onOpenArtifact={vi.fn()}
+    />,
+  );
+  const msgCard = screen.getByTestId('group-message-9001');
+  assert.ok(within(msgCard).getByText('已归档前员工'));
+  assert.ok(within(msgCard).getByText('这是归档前发出的历史消息'));
+  assert.ok(msgCard.querySelector('[data-avatar-kind="pokemon"][data-pokemon-id="143"]'));
 });

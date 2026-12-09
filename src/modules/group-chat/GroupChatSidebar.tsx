@@ -217,8 +217,8 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
   const membersSidebarOpen = isGroupChannel && !membersSidebarCollapsed;
 
   const onlineMemberCount = useMemo(
-    () => groupSessionMembersByTask(members, unassignedTasks).onlineSessionCount,
-    [members, unassignedTasks],
+    () => groupSessionMembersByTask(members, unassignedTasks, agentAvatarIndex).onlineSessionCount,
+    [agentAvatarIndex, members, unassignedTasks],
   );
 
   const scroll = useChatScrollAnchor({

@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import type { ReactNode } from 'react';
+import type { ComponentProps, ReactNode } from 'react';
+import { createPortal } from 'react-dom';
 import {
   Archive,
   ArchiveRestore,
@@ -10,7 +11,6 @@ import {
   Inbox,
   Link2,
   Loader2,
-  MessageCircle,
   Pencil,
   RefreshCw,
   Trash2,
@@ -25,7 +25,6 @@ import {
 } from '@/modules/agents';
 import {
   PixelBusyMatrix,
-  PokemonAvatar,
   resolveParticipantStatus,
   useGroupChatOptional,
   type ParticipantLiveStatus,
@@ -33,7 +32,7 @@ import {
 import { useNodes } from '@/modules/nodes';
 import { api, readApiJson } from '@/shared/api';
 import { useBusySessionIdSet } from '@/shared/context/SessionProtectionContext';
-import { TaskFormModal, useTasks } from '@/modules/tasks';
+import { TaskDetailDrawer, TaskFormModal, useTasks } from '@/modules/tasks';
 import {
   useActiveDockPanel,
   type ActiveDockPanelState,
@@ -96,16 +95,6 @@ function inferRepoNameFromProject(project: Project, availableRepoNames: Set<stri
   return undefined;
 }
 
-function formatFridayPillLabel(raw: string): string {
-  const stripped = raw
-    .trim()
-    .replace(/^星期五[\s\-_·:：]*/u, '')
-    .trim();
-  if (!stripped) return '默认';
-  if (/^medium$/i.test(stripped)) return 'med';
-  return stripped.length > 8 ? `${stripped.slice(0, 7)}…` : stripped;
-}
-
 /** Single-column task tree with sessions nested directly under each task, on-demand repo file triggers and an unbound Inbox. */
 export default function SidebarTaskList({
   projects,
@@ -146,11 +135,15 @@ export default function SidebarTaskList({
   };
   const {
     tasks,
-    localFridayTask,
     availableRepos,
+    workbenchRoot = '',
     selectedTaskId,
     setSelectedTaskId,
     setFocusedTask,
+    activeRepoDrawer = null,
+    toggleRepoDrawer,
+    toggleRepoByName,
+    repoGitSummaries = {},
     isLoading,
     isLoadingArchived,
     includeArchived,
@@ -188,11 +181,15 @@ export default function SidebarTaskList({
   } | null>(null);
   // Tracks manual expansion of the bottom "已归档" section (collapsed by default).
   const [archivedSectionExpanded, setArchivedSectionExpanded] = useState(false);
-  // Tracks the last selected task ID so actively switching to a done task (e.g. from Kanban) reveals "已归档",
-  // while marking the currently selected task as done lets it tuck quietly into the collapsed archive.
+  // Tracks the last selected task ID so actively switching to an archived task (e.g. from Kanban) reveals "已归档",
+  // while archiving the currently selected task lets it tuck quietly into the collapsed archive.
   const [trackedSelectedId, setTrackedSelectedId] = useState<string | null>(selectedTaskId);
   // Toggles the compact corner popover for unbound sessions so they stay out of the main sidebar flow.
   const [inboxOpen, setInboxOpen] = useState(false);
+  // Controls the right-side TaskDetailDrawer opened when clicking a project row.
+  const [drawerTaskId, setDrawerTaskId] = useState<string | null>(null);
+  // Available Pokémon agents loaded lazily when TaskDetailDrawer opens.
+  const [drawerAgents, setDrawerAgents] = useState<ComponentProps<typeof TaskDetailDrawer>['availableAgents']>([]);
   // Controls which project row currently has its ProjectMembersPopover open.
   const [membersPopoverTaskId, setMembersPopoverTaskId] = useState<string | null>(null);
   // Controls AgentCreateModal when triggered from a project's "+ 成员" -> "+ 新建人员" shortcut.
@@ -216,7 +213,26 @@ export default function SidebarTaskList({
     prevCreateNonceRef.current = createTaskRequestNonce;
   }, [createTaskRequestNonce, isActiveNodeOffline]);
 
-  const { topLevelTasks, childrenByParentId, effectiveParentById } = useMemo(() => {
+  useEffect(() => {
+    if (!drawerTaskId) return;
+    let cancelled = false;
+    void api.agents
+      .list({ scope: 'all' })
+      .then((response) => readApiJson<{ agents?: ComponentProps<typeof TaskDetailDrawer>['availableAgents'] }>(response))
+      .then((payload) => {
+        if (!cancelled && Array.isArray(payload.agents)) {
+          setDrawerAgents(payload.agents);
+        }
+      })
+      .catch(() => {
+        // Non-fatal in tests or when /api/agents is temporarily unavailable.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeNodeId, drawerTaskId]);
+
+  const { topLevelTasks, childrenByParentId, effectiveParentById, taskById } = useMemo(() => {
     const byId = new Map(tasks.map((task) => [task.id, task]));
     const topLevel: WorkbenchTask[] = [];
     const childrenMap = new Map<string, WorkbenchTask[]>();
@@ -245,6 +261,7 @@ export default function SidebarTaskList({
       topLevelTasks: topLevel,
       childrenByParentId: childrenMap,
       effectiveParentById: parentMap,
+      taskById: byId,
     };
   }, [tasks]);
 
@@ -255,10 +272,10 @@ export default function SidebarTaskList({
       const parentId = effectiveParentById.get(newlySelected.id);
       const parentTask = parentId ? tasks.find((task) => task.id === parentId) : undefined;
       if (parentTask) {
-        if (normalizeTaskStatus(parentTask.status) !== 'in_progress') {
+        if (normalizeTaskStatus(parentTask.status) === 'archived') {
           setArchivedSectionExpanded(true);
         }
-      } else if (normalizeTaskStatus(newlySelected.status) !== 'in_progress') {
+      } else if (normalizeTaskStatus(newlySelected.status) === 'archived') {
         setArchivedSectionExpanded(true);
       }
     }
@@ -326,17 +343,6 @@ export default function SidebarTaskList({
     return matchedTop;
   }, [childrenByParentId, normalizedQuery, topLevelTasks]);
 
-  const sessionTitleById = useMemo(() => {
-    const map = new Map<string, string>();
-    for (const project of projects) {
-      for (const session of getAllSessions(project)) {
-        const title = getSessionTitle(session).trim();
-        if (title) map.set(session.id, title);
-      }
-    }
-    return map;
-  }, [projects]);
-
   const boundSessionKeys = useMemo(() => {
     const set = new Set<string>();
     for (const task of tasks) {
@@ -375,23 +381,6 @@ export default function SidebarTaskList({
     return filtered.slice(0, 20);
   }, [boundSessionKeys, busySessionIds, projects, searchFilter]);
 
-  const pinnedFridayTask = useMemo(() => {
-    const fromActiveTasks = tasks.find((task) => task.id === COORDINATOR_TASK_ID) ?? null;
-    const candidate = fromActiveTasks ?? (!isRemoteActiveNode ? (localFridayTask ?? null) : null);
-    if (!candidate) return null;
-    if (!hasSearchQuery) return candidate;
-    const matches = matchesAnyFuzzyField(
-      [
-        candidate.title,
-        candidate.id,
-        ...candidate.repos,
-        ...candidate.sessions.map((s) => s.label || s.id),
-      ],
-      normalizedQuery,
-    );
-    return matches ? candidate : null;
-  }, [hasSearchQuery, isRemoteActiveNode, localFridayTask, normalizedQuery, tasks]);
-
   const selectTaskOnNode = (taskId: string, nodeId?: string) => {
     const targetNode = normalizeNodeId(nodeId ?? activeNodeId);
     if (setFocusedTask) {
@@ -402,12 +391,12 @@ export default function SidebarTaskList({
   };
 
   const activeTasks = useMemo(
-    () => filteredTopLevelTasks.filter((task) => task.id !== COORDINATOR_TASK_ID && normalizeTaskStatus(task.status) === 'in_progress'),
+    () => filteredTopLevelTasks.filter((task) => task.id !== COORDINATOR_TASK_ID && normalizeTaskStatus(task.status) !== 'archived'),
     [filteredTopLevelTasks],
   );
 
   const archivedTasks = useMemo(
-    () => filteredTopLevelTasks.filter((task) => task.id !== COORDINATOR_TASK_ID && normalizeTaskStatus(task.status) !== 'in_progress'),
+    () => filteredTopLevelTasks.filter((task) => task.id !== COORDINATOR_TASK_ID && normalizeTaskStatus(task.status) === 'archived'),
     [filteredTopLevelTasks],
   );
 
@@ -445,149 +434,6 @@ export default function SidebarTaskList({
     }
   };
 
-  const renderFridayCompactRow = (task: WorkbenchTask) => {
-    const fridayNodeId = normalizeNodeId(activeNodeId);
-    const hasActiveFridaySession = task.sessions.some((s) => isTerminalSessionActive(s.id, fridayNodeId));
-    const isFridaySelected = hasActiveFridaySession;
-    const fallbackRepo = task.repos[0];
-    const fridayAvatarStatus: ParticipantLiveStatus | null = task.sessions.some((s) => busySessionIds.has(s.id))
-      ? 'busy'
-      : groupChat?.members
-        ? resolveParticipantStatus(
-          {
-            key: `task:${fridayNodeId}:_friday`,
-            kind: 'owner',
-            nodeId: fridayNodeId,
-            taskId: COORDINATOR_TASK_ID,
-            label: task.title,
-          },
-          groupChat.members,
-        )
-        : null;
-
-    return (
-      <div
-        key={task.id}
-        ref={(node) => {
-          if (node) taskCardRefs.current.set(task.id, node);
-          else taskCardRefs.current.delete(task.id);
-        }}
-        data-testid="sidebar-friday-row"
-        data-selected={isFridaySelected ? 'true' : 'false'}
-        className={`group flex items-center gap-1.5 rounded-md px-1.5 py-1 transition-colors ${
-          isFridaySelected
-            ? 'bg-primary/10'
-            : 'hover:bg-accent/50'
-        }`}
-      >
-        <button
-          type="button"
-          title={`${task.title}（统筹助手 · 置顶）`}
-          onClick={() => {
-            selectTaskOnNode(COORDINATOR_TASK_ID, fridayNodeId);
-            const firstSession = task.sessions[0];
-            if (firstSession) {
-              const fallbackTitle = sessionTitleById.get(firstSession.id) || firstSession.id.slice(0, 12);
-              const displayLabel = firstSession.label || fallbackTitle;
-              const sessionPayload = displayLabel !== firstSession.id.slice(0, 12)
-                ? { ...firstSession, label: displayLabel }
-                : firstSession;
-              workspaceActions.openTaskSession(sessionPayload, fallbackRepo, COORDINATOR_TASK_ID, fridayNodeId);
-            }
-          }}
-          className="flex shrink-0 items-center gap-1.5 text-left"
-        >
-          <span aria-hidden="true" className="shrink-0">
-            <PokemonAvatar
-              taskId="_friday"
-              nodeId={fridayNodeId}
-              label={task.title}
-              size="xs"
-              boxClassName="h-[18px] w-[18px]"
-              status={fridayAvatarStatus}
-            />
-          </span>
-          <span className="text-xs font-medium text-foreground">
-            {task.title}
-          </span>
-        </button>
-
-        <div className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
-          {task.sessions.map((session) => {
-            const isBusy = busySessionIds.has(session.id);
-            const isSessionActive = isTerminalSessionActive(session.id, fridayNodeId);
-            const fallbackTitle = sessionTitleById.get(session.id) || session.id.slice(0, 12);
-            const baseTitle = session.label || sessionTitleById.get(session.id) || session.id;
-            const displayLabel = session.label || fallbackTitle;
-            const pillLabel = formatFridayPillLabel(displayLabel);
-            return (
-              <button
-                key={`${session.provider}:${session.id}`}
-                type="button"
-                data-testid={`friday-session-pill-${session.id}`}
-                aria-pressed={isSessionActive}
-                title={`${baseTitle} · ${session.provider.toUpperCase()}`}
-                onClick={(event) => {
-                  event.stopPropagation();
-                  selectTaskOnNode(COORDINATOR_TASK_ID, fridayNodeId);
-                  const sessionPayload = displayLabel !== session.id.slice(0, 12)
-                    ? { ...session, label: displayLabel }
-                    : session;
-                  workspaceActions.openTaskSession(sessionPayload, fallbackRepo, COORDINATOR_TASK_ID, fridayNodeId);
-                }}
-                className={`inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[10px] leading-tight transition-colors ${
-                  isSessionActive
-                    ? 'bg-primary/15 font-medium text-primary'
-                    : 'bg-muted/70 text-muted-foreground hover:bg-accent hover:text-foreground'
-                }`}
-              >
-                {isBusy && (
-                  <span
-                    data-running-indicator={`session:${session.id}`}
-                    className="inline-flex shrink-0 items-center justify-center"
-                  >
-                    <PixelBusyMatrix className="h-2 w-2" />
-                  </span>
-                )}
-                <span className={/^[A-Za-z0-9._-]+$/.test(pillLabel) ? 'font-pixel text-[9px]' : ''}>
-                  {pillLabel}
-                </span>
-              </button>
-            );
-          })}
-        </div>
-
-        {groupChat && (
-          <div
-            data-task-actions="_friday"
-            className="hidden shrink-0 items-center gap-0.5 group-focus-within:flex group-hover:flex"
-          >
-            <button
-              type="button"
-              title="与星期五私聊"
-              aria-label="与星期五发起私聊"
-              data-testid="sidebar-friday-dm-button"
-              onClick={(event) => {
-                event.stopPropagation();
-                void groupChat
-                  .startDmChannel({
-                    toTaskId: COORDINATOR_TASK_ID,
-                    toNodeId: fridayNodeId,
-                  })
-                  .then((channel) => {
-                    if (channel) groupChat.openGroupChat(channel.id);
-                  });
-              }}
-              className="rounded p-0.5 text-muted-foreground transition-colors hover:bg-primary/15 hover:text-primary"
-            >
-              <MessageCircle className="h-3 w-3" />
-            </button>
-          </div>
-        )}
-      </div>
-    );
-  };
-
   const handleOpenProjectGroupChat = async (task: WorkbenchTask, nodeId: string) => {
     if (!groupChat || openingGroupChatTaskId === task.id) return;
     setOpeningGroupChatTaskId(task.id);
@@ -618,7 +464,9 @@ export default function SidebarTaskList({
     const hasActiveTaskSession =
       task.sessions.some((s) => isTerminalSessionActive(s.id, cardNodeId))
       || allSubtasks.some((child) => child.sessions.some((s) => isTerminalSessionActive(s.id, cardNodeId)));
-    const isSelected = activeDockComponent === 'kanban' ? selectedTaskId === task.id : hasActiveTaskSession;
+    const isSelected =
+      drawerTaskId === task.id
+      || (activeDockComponent === 'kanban' ? selectedTaskId === task.id : hasActiveTaskSession);
     const doneSubtaskCount = allSubtasks.filter((child) => normalizeTaskStatus(child.status) === 'done').length;
     const isMembersPopoverOpen = membersPopoverTaskId === task.id;
     const hasRunning = task.sessions.some((s) => resolveSessionAvatarStatus(task.id, cardNodeId, s.id) === 'busy')
@@ -657,10 +505,11 @@ export default function SidebarTaskList({
           )}
           <button
             type="button"
-            title={`${task.title} (${STATUS_LABEL[safeStatus]}) · 点击在看板中查看`}
+            title={`${task.title} (${STATUS_LABEL[safeStatus]}) · 点击查看项目详情`}
             onClick={() => {
               selectTaskOnNode(task.id, cardNodeId);
               workspaceActions.openKanban();
+              setDrawerTaskId(task.id);
             }}
             className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
           >
@@ -760,7 +609,8 @@ export default function SidebarTaskList({
               type="button"
               title="新建子任务"
               aria-label={`为「${task.title}」新建子任务`}
-              onClick={() => {
+              onClick={(event) => {
+                event.stopPropagation();
                 setSelectedTaskId(task.id);
                 setModalState({ mode: 'create', defaultParentId: task.id });
               }}
@@ -773,7 +623,10 @@ export default function SidebarTaskList({
                 type="button"
                 title="归档任务"
                 aria-label={`归档「${task.title}」`}
-                onClick={() => void updateTask(task.id, { status: 'archived' })}
+                onClick={(event) => {
+                  event.stopPropagation();
+                  void updateTask(task.id, { status: 'archived' });
+                }}
                 className="rounded p-0.5 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
               >
                 <Archive className="h-3 w-3" />
@@ -784,7 +637,10 @@ export default function SidebarTaskList({
                 type="button"
                 title="取消归档"
                 aria-label={`取消归档「${task.title}」`}
-                onClick={() => void updateTask(task.id, { status: 'done' })}
+                onClick={(event) => {
+                  event.stopPropagation();
+                  void updateTask(task.id, { status: 'done' });
+                }}
                 className="rounded p-0.5 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
               >
                 <ArchiveRestore className="h-3 w-3" />
@@ -793,7 +649,8 @@ export default function SidebarTaskList({
             <button
               type="button"
               title="编辑"
-              onClick={() => {
+              onClick={(event) => {
+                event.stopPropagation();
                 setSelectedTaskId(task.id);
                 setModalState({ mode: 'edit', task });
               }}
@@ -822,12 +679,6 @@ export default function SidebarTaskList({
 
   return (
     <div className="flex h-full min-h-0 flex-col">
-      {pinnedFridayTask && (
-        <div className="shrink-0 px-1.5 pb-0.5 pt-2">
-          {renderFridayCompactRow(pinnedFridayTask)}
-        </div>
-      )}
-
       <div className={`min-h-0 flex-1 overflow-y-auto px-1.5 pb-2 ${hideSectionHeader ? 'pt-2' : 'pt-2.5'}`}>
         {!hideSectionHeader && (
           <div
@@ -899,7 +750,7 @@ export default function SidebarTaskList({
               {isLoading && tasks.length === 0 && (
                 <p className="px-2 py-4 text-center text-xs text-muted-foreground">加载中…</p>
               )}
-              {!isLoading && !pinnedFridayTask && activeTasks.length === 0 && archivedTasks.length === 0 && (
+              {!isLoading && activeTasks.length === 0 && archivedTasks.length === 0 && (
                 <p className="px-2 py-4 text-center text-xs text-muted-foreground">暂无任务</p>
               )}
               {activeTasks.map((task) => renderTaskCard(task))}
@@ -1127,6 +978,43 @@ export default function SidebarTaskList({
           onClose={() => setCreateAgentTarget(null)}
         />
       )}
+
+      {(() => {
+        const rawDrawerTask = drawerTaskId ? taskById.get(drawerTaskId) ?? null : null;
+        if (!rawDrawerTask || !TaskDetailDrawer) return null;
+        const drawerParentTask = rawDrawerTask.parentId ? taskById.get(rawDrawerTask.parentId) ?? null : null;
+        const drawerSubtasks = childrenByParentId.get(rawDrawerTask.id) ?? [];
+        const drawerNode = (
+          <TaskDetailDrawer
+            key={rawDrawerTask.id}
+            task={rawDrawerTask}
+            parentTask={drawerParentTask}
+            subtasks={drawerSubtasks}
+            availableAgents={drawerAgents}
+            availableRepos={availableRepos}
+            workbenchRoot={workbenchRoot}
+            activeNodeId={activeNodeId}
+            activeRepoDrawer={activeRepoDrawer}
+            repoGitSummaries={repoGitSummaries}
+            busySessionIds={busySessionIds}
+            workspaceActions={workspaceActions}
+            onClose={() => setDrawerTaskId(null)}
+            onSelectTask={(nextId) => {
+              selectTaskOnNode(nextId, activeNodeId);
+              setDrawerTaskId(nextId);
+            }}
+            onToggleRepoByName={(repo) => toggleRepoByName?.(repo)}
+            onToggleRepoDrawer={(target) => toggleRepoDrawer?.(target)}
+            onUpdateTask={(taskId, patch) => updateTask(taskId, patch)}
+            onUpdateTaskStatus={(taskId, status) => updateTask(taskId, { status })}
+            onCreateSubtask={(input) => createTask(input)}
+            onRefreshTasks={() => refreshTasks?.() ?? Promise.resolve()}
+          />
+        );
+        return typeof document !== 'undefined' && document.body
+          ? createPortal(drawerNode, document.body)
+          : drawerNode;
+      })()}
     </div>
   );
 }

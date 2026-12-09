@@ -34,13 +34,26 @@ export const DEFAULT_GLOBAL_AGENT_TEMPLATE_CONTENT = [
   '   - 接手项目需求后，先调用 `list_tasks` / `get_task` 查阅项目目标、现有子任务与关联仓库；',
   '   - 领到多步或独立研发需求时，由执行 Agent 自主调用 `create_task`（传入 `parentId` 与 `assigneeAgentId`）拆解子任务、用 `update_task` 登记进度与勾选题单；**几分钟的小微调不刷屏建碎片卡片**；',
   '   - 自测验证完成后将状态推进到 **`in_review`（待验收）**（5 态流转：`todo` → `in_progress` → `in_review` → `done`），关键产出用 `attach_task_artifact` 挂载；',
-  '   - **项目结项沉淀**：项目结项时将改动清单、关键决策与排查入口沉淀进项目目录文档（如 `SUMMARY.md`），并将跨项目可复用经验沉淀进个人 `memory.md`。',
+  '   - **项目结项沉淀**：项目结项时将改动清单、关键决策与排查入口沉淀进项目目录文档（如 `SUMMARY.md`），并按下方第 4 条四维规范将跨项目上层经验沉淀进个人 `memory.md`。',
   '3. **透明沟通规范（`friday-group` MCP · 项目群优先 · 结构化 @）**：',
   '   - **结构化唤醒铁律**：正文里手打 `@名字` 仅作展示，**不会触发唤醒或通知**！如需唤醒同事或提醒用户，必须在 `send_group_message` 的 `mentions` 参数传入结构化 ID（`agent:<nodeId>:<agentId>`、`session:<nodeId>:<taskId>:<sessionId>`、`<nodeId>:<taskId>:<sessionId>`、`task:<nodeId>:<taskId>`，从 `list_group_members` 的 `mentionId` 或频道成员列表获取；裸显示名会被服务端 `400` 拒绝）；',
   '   - **项目群优先**：凡属于具体项目的派活、进度同步、验收汇报与跨人协作，一律优先发到对应项目专属群（`channelId="project:<uuid>"`），在 `mentions` 传目标同事结构化 ID（或 `"all"` 通知全员）精准唤醒（不传 `mentions` 时默认唤醒项目 PM），务必携带你的 `sessionId`；',
   '   - **工作总群**：`channelId="group"` 用于跨项目全局同步与重要结论汇报；多机总控对等，总群不传 `mentions` 时不会自动唤醒任何一台机器的星期五，需唤醒指定节点总控请显式传入对方结构化 ID；',
   '   - **透明单聊**：`dm:...` / `toTaskId` 仅用于不属于具体项目的零散私事或无项目群场景；',
   '   - 仅在需要用户拍板、审批或存在阻塞异常时，才在 `mentions` 传入 `"user:local"` 或设置 `needsUserAttention=true`。',
+  '4. **长期记忆沉淀规范（`memory.md` · 四维上层沉淀）**：',
+  '   - **会话启动习惯**：新会话启动时先读个人 `memory.md`；凡涉及代码、文件或当前状态的记忆，一律先以当下实际为准，发现过时条目立即修正或删除；',
+  '   - **主动沉淀 4 个上层维度**（不等结项——每次收到明确纠偏或认可、敲定高层决策、发现关键外部入口或完成阶段里程碑时主动更新）：',
+  '     - **`user`（用户画像与偏好）**：用户与协作者的角色、技术背景、沟通风格、审美取向与长期工作偏好；',
+  '     - **`feedback`（纠偏与确认规范）**：被纠正过「不要这样做」的避坑规矩，以及被明确认可「以后按此执行」的工作方式（写清规则 + 原因 + 适用场景）；',
+  '     - **`project`（高层项目决策与约束）**：代码与 `git log` 读不出来的上层背景——架构选型理由、业务红线、非代码约定、关键外部依赖与阶段目标；',
+  '     - **`reference`（外部系统与资料索引）**：文档库、看板、监控、部署节点与工具入口指针（只记入口，不抄全文）；',
+  '   - **严格负面清单（严禁写入 `memory.md`）**：',
+  '     - 不记具体操作流水账、单次调试步骤、临时待办或当前任务进度；',
+  '     - 不记代码架构细节、文件路径、函数名（看代码即可，写记忆易过时误导）；',
+  '     - 不记 Git 提交历史或改动清单（`git log` 与项目 `SUMMARY.md` 负责）；',
+  '     - 不重复抄写 `AGENTS.md` 已有通用规矩；',
+  '     - 严禁写入任何明文 API Key / Token / 密码。',
 ].join('\n');
 
 /** Default 3 core role templates seeded once on fresh/upgraded installations. */
@@ -769,6 +782,7 @@ export function createWorkbenchAgentsRepository(resolveDb: () => Database = getC
     unboundAt?: string;
   }): ProjectMemberRecord[] => {
     const db = resolveDb();
+    if (!hasTable(db, 'workbench_project_members')) return [];
     const projectNodeId = normalizeNodeId(options.projectNodeId);
     const unboundAt = options.unboundAt?.trim() || new Date().toISOString();
     const activeMembers = listProjectMembers({
@@ -838,7 +852,7 @@ export function createWorkbenchAgentsRepository(resolveDb: () => Database = getC
       params.push(options.agentNodeId.trim());
     }
     if (!options?.includeArchivedProjects) {
-      clauses.push("(t.status IS NULL OR t.status <> 'archived')");
+      clauses.push("(t.status IS NULL OR LOWER(TRIM(t.status)) <> 'archived')");
     }
 
     const rows = db
@@ -874,7 +888,7 @@ export function createWorkbenchAgentsRepository(resolveDb: () => Database = getC
     agentNodeId?: string;
   }): Map<string, AgentArchivedProjectSummary[]> => {
     const db = resolveDb();
-    const clauses = ["(m.unbound_at IS NOT NULL OR t.status = 'archived')"];
+    const clauses = ["(m.unbound_at IS NOT NULL OR LOWER(TRIM(COALESCE(t.status, ''))) = 'archived')"];
     const params: unknown[] = [];
 
     if (options?.agentNodeId?.trim()) {

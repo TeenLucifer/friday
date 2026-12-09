@@ -12,6 +12,7 @@ const mockAgentsCreate = vi.fn();
 const mockAgentsUpdate = vi.fn();
 const mockAgentsResetSession = vi.fn();
 const mockAgentsDelete = vi.fn();
+const mockAgentsAvailableProviders = vi.fn();
 const mockAuthenticatedFetch = vi.fn();
 const mockTaskListMembers = vi.fn();
 const mockTaskAddMember = vi.fn();
@@ -71,6 +72,7 @@ vi.mock('@/shared/api', async (importOriginal) => {
         update: (...args: unknown[]) => mockAgentsUpdate(...args),
         resetSession: (...args: unknown[]) => mockAgentsResetSession(...args),
         delete: (...args: unknown[]) => mockAgentsDelete(...args),
+        availableProviders: (...args: unknown[]) => mockAgentsAvailableProviders(...args),
         remove: vi.fn(),
       },
       tasks: {
@@ -92,6 +94,15 @@ vi.mock('@/modules/agents/AgentDetailDrawer', () => ({
     return (
       <div data-testid="mock-agent-detail-drawer" data-agent-id={agent?.id ?? ''}>
         {agent?.name ?? ''}
+        {agent && typeof props.onEditAgent === 'function' && (
+          <button
+            type="button"
+            data-testid="mock-drawer-edit-btn"
+            onClick={() => (props.onEditAgent as (target: AgentRecord) => void)(agent)}
+          >
+            编辑
+          </button>
+        )}
       </div>
     );
   },
@@ -378,6 +389,18 @@ beforeEach(() => {
   mockAgentsUpdate.mockReset();
   mockAgentsResetSession.mockReset();
   mockAgentsDelete.mockReset();
+  mockAgentsAvailableProviders.mockReset();
+  mockAgentsAvailableProviders.mockImplementation(async (nodeId?: string) =>
+    makeJsonResponse({
+      nodeId: nodeId || 'local',
+      defaultProvider: 'agy',
+      providers: [
+        { id: 'agy', label: 'AGY', installed: true, supported: true },
+        { id: 'codex', label: 'Codex', installed: true, supported: true },
+        { id: 'claude', label: 'Claude Code', installed: true, supported: true },
+      ],
+    }),
+  );
   mockAuthenticatedFetch.mockReset();
   mockAuthenticatedFetch.mockImplementation(async () => makeJsonResponse(SAMPLE_TEMPLATES_RESPONSE));
   mockTaskListMembers.mockReset();
@@ -470,13 +493,20 @@ test('SidebarAgentsPanel groups agents by machine department then fixed roles, o
       ?.includes('FRIDAY 2.0 升级 (PM)'),
   );
 
-  // Clicking an agent with a session opens their live session terminal; clicking one without launches terminal.
+  // Clicking an agent row opens AgentDetailDrawer (aligned with TeamBoard card click) without launching a terminal.
   fireEvent.click(screen.getByTestId('agent-row-open-agent-fe'));
+  assert.equal(mockOpenTaskSession.mock.calls.length, 0);
+  assert.equal(mockLaunchTaskTerminal.mock.calls.length, 0);
+  const detailDrawer = screen.getByTestId('mock-agent-detail-drawer');
+  assert.equal(detailDrawer.getAttribute('data-agent-id'), 'agent-fe');
+
+  // Hover quick action terminal button opens live session terminal or launches a new terminal.
+  fireEvent.click(screen.getByTestId('agent-action-terminal-agent-fe'));
   assert.equal(mockOpenTaskSession.mock.calls.length, 1);
   assert.equal(mockOpenTaskSession.mock.calls[0]?.[0]?.id, 'sess-fe');
   assert.equal(mockOpenTaskSession.mock.calls[0]?.[1], 'claudecodeui');
 
-  fireEvent.click(screen.getByTestId('agent-row-open-agent-gpu'));
+  fireEvent.click(screen.getByTestId('agent-action-terminal-agent-gpu'));
   assert.equal(mockLaunchTaskTerminal.mock.calls.length, 1);
   assert.deepEqual(mockLaunchTaskTerminal.mock.calls[0]?.[0], {
     taskId: 'agent-gpu',
@@ -781,6 +811,17 @@ test('TeamBoard renders minimalist single-row toolbar, department/role headers w
   const enrichedAgents: AgentRecord[] = [
     {
       ...SAMPLE_AGENTS[1]!,
+      projects: [
+        ...(SAMPLE_AGENTS[1]!.projects ?? []),
+        {
+          projectId: 'proj-stale-archived',
+          projectNodeId: 'local',
+          projectTitle: '已归档历史项目',
+          projectStatus: 'archived',
+          memberRole: 'member',
+          joinedAt: '2026-11-01T00:00:00.000Z',
+        },
+      ],
       archivedProjects: [
         {
           projectId: 'proj-old',
@@ -861,6 +902,10 @@ test('TeamBoard renders minimalist single-row toolbar, department/role headers w
   assert.equal(screen.queryByTestId('team-card-history-agent-fe'), null);
   assert.equal(screen.queryByTestId('team-card-subtasks-agent-gpu'), null);
   assert.equal(screen.queryByTestId('team-card-history-agent-gpu'), null);
+  // Active agent cards never show archived project badges.
+  assert.equal(screen.queryByTestId('team-card-project-agent-fe-proj-stale-archived'), null);
+  assert.equal(screen.queryByTestId('team-card-project-agent-fe-proj-old'), null);
+  assert.ok(screen.getByTestId('team-card-project-agent-fe-proj-alpha'));
 
   // Top-bar "模板" button opens AgentTemplatesModal on global tab; duplicate "+ 职能" button is omitted.
   assert.equal(screen.queryByTestId('team-board-create-role-btn'), null);
@@ -908,10 +953,23 @@ test('TeamBoard renders minimalist single-row toolbar, department/role headers w
   assert.ok(screen.getByTestId('team-agent-card-agent-fe'));
   assert.equal(screen.queryByTestId('team-agent-card-agent-gpu'), null);
 
-  // Reset status filter and toggle archived section on.
+  // AgentsProvider always fetches cross-node agents including archived ones.
+  assert.deepEqual(mockAgentsList.mock.calls[0]?.[0], { scope: 'all', includeArchived: true });
+
+  // Top-right toolbar omits redundant archived toggle button (moved to bottom collapsible bar).
+  assert.equal(screen.queryByTestId('team-board-archived-toggle'), null);
+
+  // Reset status filter and verify bottom archived bar is collapsed by default, then expands on click.
   fireEvent.click(screen.getByTestId('team-filter-status-select'));
   fireEvent.click(screen.getByTestId('team-filter-status-select-option-all'));
-  fireEvent.click(screen.getByTestId('team-board-archived-toggle'));
+  const bottomArchivedToggle = screen.getByTestId('team-archived-toggle');
+  assert.equal(bottomArchivedToggle.getAttribute('aria-expanded'), 'false');
+  assert.ok(bottomArchivedToggle.textContent?.includes('已归档'));
+  assert.ok(bottomArchivedToggle.textContent?.includes('1'));
+  assert.equal(screen.queryByTestId('team-archived-section'), null);
+
+  fireEvent.click(bottomArchivedToggle);
+  assert.equal(bottomArchivedToggle.getAttribute('aria-expanded'), 'true');
   assert.ok(screen.getByTestId('team-archived-section'));
   assert.ok(screen.getByTestId('team-agent-card-agent-retired'));
   assert.ok(screen.getByTestId('team-card-restore-agent-retired'));
@@ -1601,8 +1659,8 @@ test('Archived agent permanent delete requires two-step confirmation in both Age
     </AgentsProvider>,
   );
 
-  // Expand archived agents section.
-  fireEvent.click(await screen.findByTestId('team-board-archived-toggle'));
+  // Expand bottom collapsible archived agents section.
+  fireEvent.click(await screen.findByTestId('team-archived-toggle'));
   const cardDeleteBtn = await screen.findByTestId('team-card-delete-agent-retired');
   fireEvent.click(cardDeleteBtn);
 
@@ -1697,4 +1755,228 @@ test('Unpicked coordinator (avatarPokemonId=null) can pick first Pokemon in Agen
   const createPayload = mockAgentsCreate.mock.calls[0]?.[0] as Record<string, unknown>;
   assert.equal(createPayload.role, '总控');
   assert.equal(createPayload.avatarPokemonId, 7);
+});
+
+test('AgentCreateModal probes available providers per node, auto-switches to claude on claude-only node, ignores stale responses, and degrades gracefully on error', async () => {
+  mockAgentsList.mockImplementation(async () => makeJsonResponse({ agents: SAMPLE_AGENTS }));
+  mockAgentsCreate.mockImplementation(async (payload: Record<string, unknown>, nodeId?: string) =>
+    makeJsonResponse({
+      agent: {
+        ...SAMPLE_AGENTS[1]!,
+        id: 'linux-eng-1',
+        nodeId: nodeId || 'local',
+        name: String(payload.name ?? 'Linux 工程'),
+        provider: String(payload.provider ?? 'claude'),
+      },
+    }),
+  );
+
+  // Slow response for 'local' to verify race protection when user switches node quickly.
+  let resolveSlowLocal!: (res: Response) => void;
+  const slowLocalPromise = new Promise<Response>((resolve) => {
+    resolveSlowLocal = resolve;
+  });
+
+  mockAgentsAvailableProviders.mockImplementation(async (nodeId?: string) => {
+    if (nodeId === 'local') {
+      return slowLocalPromise;
+    }
+    if (nodeId === 'node-win') {
+      return makeJsonResponse({
+        nodeId: 'node-win',
+        defaultProvider: 'claude',
+        providers: [
+          { id: 'agy', label: 'AGY', installed: false, supported: false },
+          { id: 'codex', label: 'Codex', installed: false, supported: false },
+          { id: 'claude', label: 'Claude Code', installed: true, supported: true },
+        ],
+      });
+    }
+    return new Response('Not Found', { status: 404 });
+  });
+
+  const firstRender = render(
+    <AgentsProvider>
+      <AgentCreateModal open onClose={vi.fn()} />
+    </AgentsProvider>,
+  );
+
+  await screen.findByTestId('agent-create-modal');
+
+  // Switch node to remote claude-only node ('node-win') before 'local' resolves.
+  fireEvent.click(screen.getByTestId('agent-create-node-select'));
+  fireEvent.click(await screen.findByRole('option', { name: /Win工作机/ }));
+
+  // Auto-switches from default 'agy' to 'claude', disables agy/codex and labels them 未安装.
+  await waitFor(() => {
+    assert.equal(screen.getByTestId('agent-create-provider-claude').getAttribute('aria-pressed'), 'true');
+  });
+  const agyBtn = screen.getByTestId('agent-create-provider-agy') as HTMLButtonElement;
+  const codexBtn = screen.getByTestId('agent-create-provider-codex') as HTMLButtonElement;
+  const claudeBtn = screen.getByTestId('agent-create-provider-claude') as HTMLButtonElement;
+  assert.equal(agyBtn.disabled, true);
+  assert.equal(codexBtn.disabled, true);
+  assert.equal(claudeBtn.disabled, false);
+  assert.equal(screen.getByTestId('agent-create-provider-uninstalled-agy').textContent, '未安装');
+  assert.equal(screen.getByTestId('agent-create-provider-uninstalled-codex').textContent, '未安装');
+  assert.equal(screen.queryByTestId('agent-create-provider-uninstalled-claude'), null);
+
+  // Now resolve the stale slow 'local' response -> must NOT overwrite remote claude-only state.
+  await act(async () => {
+    resolveSlowLocal(
+      makeJsonResponse({
+        nodeId: 'local',
+        defaultProvider: 'agy',
+        providers: [
+          { id: 'agy', label: 'AGY', installed: true, supported: true },
+          { id: 'codex', label: 'Codex', installed: true, supported: true },
+          { id: 'claude', label: 'Claude Code', installed: true, supported: true },
+        ],
+      }),
+    );
+    await Promise.resolve();
+  });
+  assert.equal((screen.getByTestId('agent-create-provider-agy') as HTMLButtonElement).disabled, true);
+  assert.equal(screen.getByTestId('agent-create-provider-claude').getAttribute('aria-pressed'), 'true');
+
+  // Submitting sends provider='claude' to 'node-win'.
+  fireEvent.click(screen.getByTestId('agent-create-pick-starter'));
+  fireEvent.click(await screen.findByTestId('mock-picker-select-squirtle'));
+  fireEvent.change(screen.getByTestId('agent-create-name-input'), { target: { value: '小新前端' } });
+  fireEvent.click(screen.getByTestId('agent-create-submit'));
+
+  await waitFor(() => {
+    assert.equal(mockAgentsCreate.mock.calls.length, 1);
+  });
+  const submittedPayload = mockAgentsCreate.mock.calls[0]?.[0] as Record<string, unknown> | undefined;
+  assert.equal(submittedPayload?.provider, 'claude');
+  assert.equal(mockAgentsCreate.mock.calls[0]?.[1], 'node-win');
+  firstRender.unmount();
+
+  // Graceful degradation when endpoint errors / returns 404 on older or offline node: all buttons remain enabled.
+  mockAgentsAvailableProviders.mockRejectedValueOnce(new Error('node offline'));
+  render(
+    <AgentsProvider>
+      <AgentCreateModal open onClose={vi.fn()} />
+    </AgentsProvider>,
+  );
+  await screen.findByTestId('agent-create-modal');
+  await act(async () => {
+    await Promise.resolve();
+  });
+  assert.equal((screen.getByTestId('agent-create-provider-agy') as HTMLButtonElement).disabled, false);
+  assert.equal((screen.getByTestId('agent-create-provider-codex') as HTMLButtonElement).disabled, false);
+  assert.equal((screen.getByTestId('agent-create-provider-claude') as HTMLButtonElement).disabled, false);
+});
+
+test('AgentEditModal disables uninstalled providers, keeps currently saved uninstalled provider highlighted with 未安装, and submits switched installed provider', async () => {
+  const remoteAgentWithUninstalledProvider: AgentRecord = {
+    ...SAMPLE_AGENTS[1]!,
+    id: 'agent-xiaoxin-1',
+    nodeId: 'node-win',
+    nodeName: 'Win工作机',
+    name: '小新全栈',
+    provider: 'agy',
+    sessionId: null,
+  };
+  let currentAgents: AgentRecord[] = [remoteAgentWithUninstalledProvider];
+  mockAgentsList.mockImplementation(async () => makeJsonResponse({ agents: currentAgents }));
+  mockAgentsAvailableProviders.mockImplementation(async () =>
+    makeJsonResponse({
+      nodeId: 'node-win',
+      defaultProvider: 'claude',
+      providers: [
+        { id: 'agy', label: 'AGY', installed: false, supported: false },
+        { id: 'codex', label: 'Codex', installed: false, supported: false },
+        { id: 'claude', label: 'Claude Code', installed: true, supported: true },
+      ],
+    }),
+  );
+  mockAgentsUpdate.mockImplementation(async (_id: string, patch: Record<string, unknown>) => {
+    const updated = { ...remoteAgentWithUninstalledProvider, ...patch };
+    currentAgents = [updated];
+    return makeJsonResponse({ agent: updated });
+  });
+
+  const onClose = vi.fn();
+  render(
+    <AgentsProvider>
+      <AgentEditModal open agent={remoteAgentWithUninstalledProvider} onClose={onClose} />
+    </AgentsProvider>,
+  );
+
+  // Wait for provider probe on agent.nodeId ('node-win').
+  await screen.findByTestId('agent-edit-provider-uninstalled-agy');
+  assert.deepEqual(mockAgentsAvailableProviders.mock.calls, [['node-win']]);
+
+  // Saved provider 'agy' stays highlighted (aria-pressed=true) while marked 未安装 and disabled; 'codex' is disabled + 未安装.
+  const agyBtn = screen.getByTestId('agent-edit-provider-agy') as HTMLButtonElement;
+  const codexBtn = screen.getByTestId('agent-edit-provider-codex') as HTMLButtonElement;
+  const claudeBtn = screen.getByTestId('agent-edit-provider-claude') as HTMLButtonElement;
+  assert.equal(agyBtn.getAttribute('aria-pressed'), 'true');
+  assert.equal(agyBtn.disabled, true);
+  assert.equal(codexBtn.getAttribute('aria-pressed'), 'false');
+  assert.equal(codexBtn.disabled, true);
+  assert.equal(screen.getByTestId('agent-edit-provider-uninstalled-codex').textContent, '未安装');
+  assert.equal(claudeBtn.disabled, false);
+  assert.equal(screen.queryByTestId('agent-edit-provider-uninstalled-claude'), null);
+
+  // One-click switch to installed 'claude' and save.
+  fireEvent.click(claudeBtn);
+  assert.equal(claudeBtn.getAttribute('aria-pressed'), 'true');
+  assert.equal(agyBtn.getAttribute('aria-pressed'), 'false');
+
+  fireEvent.click(screen.getByTestId('agent-edit-submit'));
+  await waitFor(() => {
+    assert.equal(mockAgentsUpdate.mock.calls.length, 1);
+  });
+  assert.deepEqual(mockAgentsUpdate.mock.calls[0], [
+    'agent-xiaoxin-1',
+    {
+      name: '小新全栈',
+      role: '工程全栈',
+      status: 'active',
+      provider: 'claude',
+    },
+    'node-win',
+  ]);
+  assert.equal(onClose.mock.calls.length, 1);
+});
+
+test('Clicking edit inside AgentDetailDrawer closes the drawer immediately and opens AgentEditModal above drawer z-index via portal', async () => {
+  mockAgentsList.mockImplementation(async () => makeJsonResponse({ agents: SAMPLE_AGENTS }));
+
+  // 1. SidebarAgentsPanel: open drawer -> click edit -> drawer closes, edit modal renders on document.body with z-[9900].
+  const sidebarRender = render(
+    <AgentsProvider>
+      <SidebarAgentsPanel />
+    </AgentsProvider>,
+  );
+
+  fireEvent.click(await screen.findByTestId('agent-row-open-agent-fe'));
+  assert.ok(screen.getByTestId('mock-agent-detail-drawer'));
+
+  fireEvent.click(screen.getByTestId('mock-drawer-edit-btn'));
+  assert.equal(screen.queryByTestId('mock-agent-detail-drawer'), null);
+  const sidebarEditModal = await screen.findByTestId('agent-edit-modal');
+  assert.equal(sidebarEditModal.parentElement, document.body);
+  assert.ok(sidebarEditModal.className.includes('z-[9900]'));
+  sidebarRender.unmount();
+
+  // 2. TeamBoard: open drawer -> click edit -> drawer closes, edit modal opens above drawer.
+  render(
+    <AgentsProvider>
+      <TeamBoard />
+    </AgentsProvider>,
+  );
+
+  const card = await screen.findByTestId('team-agent-card-agent-fe');
+  fireEvent.click(card);
+  assert.ok(screen.getByTestId('mock-agent-detail-drawer'));
+
+  fireEvent.click(screen.getByTestId('mock-drawer-edit-btn'));
+  assert.equal(screen.queryByTestId('mock-agent-detail-drawer'), null);
+  const boardEditModal = await screen.findByTestId('agent-edit-modal');
+  assert.equal(boardEditModal.parentElement, document.body);
+  assert.ok(boardEditModal.className.includes('z-[9900]'));
 });

@@ -311,7 +311,46 @@ describe('friday-agents Streamable HTTP MCP (/mcp/agents)', () => {
       assert.equal(lockedAvatarResp.result.isError, true);
       assert.equal(JSON.parse(lockedAvatarResp.result.content[0].text).code, 'AVATAR_LOCKED');
 
-      // 7c. Updating name, valid role, everstone, and status succeeds while preserving original avatarPokemonId.
+      // 7c. unbind_project_member removes active agent from project and kicks them from project group chat.
+      const unbindResp = await mcpCall({
+        jsonrpc: '2.0',
+        id: 12,
+        method: 'tools/call',
+        params: {
+          name: 'unbind_project_member',
+          arguments: {
+            taskId: 'proj-alpha',
+            agentId: 'agent-alice',
+          },
+        },
+      });
+      const unbound = JSON.parse(unbindResp.result.content[0].text);
+      assert.equal(unbound.ok, true);
+      assert.equal(unbound.removed, true);
+
+      const channelAfterUnbind = groupRepo.getChannelById(projectChannelId);
+      assert.ok(channelAfterUnbind);
+      assert.equal(
+        channelAfterUnbind.participants.some((p) => p.sessionId === 'sess-alice-mcp'),
+        false,
+        'unbound agent should be removed from project group participants',
+      );
+
+      // 7d. Re-bind then archive agent-alice -> archiving updates profile AND auto-unbinds active projects.
+      await mcpCall({
+        jsonrpc: '2.0',
+        id: 13,
+        method: 'tools/call',
+        params: {
+          name: 'bind_project_member',
+          arguments: {
+            taskId: 'proj-alpha',
+            agentId: 'agent-alice',
+            memberRole: 'dev',
+          },
+        },
+      });
+
       const goodUpdateResp = await mcpCall({
         jsonrpc: '2.0',
         id: 9,
@@ -334,6 +373,11 @@ describe('friday-agents Streamable HTTP MCP (/mcp/agents)', () => {
       assert.equal(updated.agent.avatarPokemonId, 133);
       assert.equal(updated.agent.everstone, true);
       assert.equal(updated.agent.status, 'archived');
+      assert.equal(
+        updated.agent.projects.length,
+        0,
+        'archiving an agent must auto-unbind active project memberships',
+      );
 
       // 8. list_agents filters by status (`active` vs `archived`) & role.
       const listActiveResp = await mcpCall({
@@ -360,31 +404,6 @@ describe('friday-agents Streamable HTTP MCP (/mcp/agents)', () => {
       const listArchived = JSON.parse(listArchivedResp.result.content[0].text);
       assert.equal(listArchived.agents.length, 1);
       assert.equal(listArchived.agents[0].id, 'agent-alice');
-
-      // 9. unbind_project_member removes agent from project and kicks them from project group chat.
-      const unbindResp = await mcpCall({
-        jsonrpc: '2.0',
-        id: 12,
-        method: 'tools/call',
-        params: {
-          name: 'unbind_project_member',
-          arguments: {
-            taskId: 'proj-alpha',
-            agentId: 'agent-alice',
-          },
-        },
-      });
-      const unbound = JSON.parse(unbindResp.result.content[0].text);
-      assert.equal(unbound.ok, true);
-      assert.equal(unbound.removed, true);
-
-      const channelAfterUnbind = groupRepo.getChannelById(projectChannelId);
-      assert.ok(channelAfterUnbind);
-      assert.equal(
-        channelAfterUnbind.participants.some((p) => p.sessionId === 'sess-alice-mcp'),
-        false,
-        'unbound agent should be removed from project group participants',
-      );
     } finally {
       await close();
       db.close();

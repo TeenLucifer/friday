@@ -2,6 +2,7 @@ import { useEffect, useRef } from 'react';
 import { Users } from 'lucide-react';
 
 import {
+  isArchivedAgentTarget,
   lookupAuthoritativeAgentMeta,
   lookupAuthoritativeAvatarPokemonId,
   normalizeAvatarNodeId,
@@ -237,6 +238,20 @@ export function buildMentionCandidates(options: {
     const taskTitle = isOwner ? '星期五' : (member.taskTitle?.trim() || taskId);
     const displayName = formatMentionDisplayName(taskTitle, sessionLabel, taskId);
     const explicitAgentId = member.agentId?.trim() || null;
+    if (
+      isArchivedAgentTarget(
+        {
+          nodeId,
+          agentId: explicitAgentId,
+          taskId,
+          sessionId,
+          memberId: member.memberId,
+        },
+        agentAvatarIndex,
+      )
+    ) {
+      continue;
+    }
     const authMeta = lookupAuthoritativeAgentMeta(
       { nodeId, agentId: explicitAgentId, taskId, sessionId },
       agentAvatarIndex,
@@ -500,6 +515,20 @@ export function buildMentionCandidates(options: {
         avatarPokemonId?: number | null;
       };
       const participantAgentId = participantWithMeta.agentId?.trim() || null;
+      if (
+        isArchivedAgentTarget(
+          {
+            nodeId,
+            agentId: participantAgentId,
+            taskId: isOwner ? COORDINATOR_TASK_ID : taskId,
+            sessionId,
+            key: participant.key,
+          },
+          agentAvatarIndex,
+        )
+      ) {
+        continue;
+      }
 
       if (isOwner) {
         const candidate = matchOwnerCandidate(
@@ -632,6 +661,20 @@ export function buildMentionCandidates(options: {
         avatarPokemonId?: number | null;
       };
       const participantAgentId = participantWithMeta.agentId?.trim() || null;
+      if (
+        isArchivedAgentTarget(
+          {
+            nodeId,
+            agentId: participantAgentId,
+            taskId: isOwner ? COORDINATOR_TASK_ID : participant.taskId,
+            sessionId: participant.sessionId?.trim() || null,
+            key: participant.key,
+          },
+          agentAvatarIndex,
+        )
+      ) {
+        continue;
+      }
 
       if (isOwner) {
         const ownerCandidate = matchOwnerCandidate(

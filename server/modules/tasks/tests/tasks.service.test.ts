@@ -1672,6 +1672,27 @@ test('propagates authoritative projectStatus to project group channels across cl
         && (frame.channel as { projectStatus?: string })?.projectStatus === 'in_progress',
     );
     assert.ok(reactivatedWsFrame);
+
+    // Re-bind active member then archive directly via `updateTask({ status: 'archived' })`:
+    // MUST soft-unbind all active members (`unbound_at` set), move project into `archivedProjects`, and broadcast `agents_updated`!
+    await tasksService.bindTaskMember('proxy-deploy', { agentId: 'eng-archive', memberRole: 'pm' });
+    assert.equal(
+      agentsRepository.listProjectMembers({ projectId: 'proxy-deploy', includeUnbound: false }).length,
+      1,
+    );
+    await tasksService.updateTask('proxy-deploy', { status: 'archived' });
+    assert.equal(
+      agentsRepository.listProjectMembers({ projectId: 'proxy-deploy', includeUnbound: false }).length,
+      0,
+      'updateTask(status=archived) must soft-unbind all active project members',
+    );
+    const activeProjects = agentsRepository.listAgentProjectsMap({ agentNodeId: 'local' }).get('eng-archive') ?? [];
+    const archivedProjects = agentsRepository.listAgentArchivedProjectsMap({ agentNodeId: 'local' }).get('eng-archive') ?? [];
+    assert.equal(activeProjects.some((p) => p.projectId === 'proxy-deploy'), false);
+    assert.equal(
+      archivedProjects.some((p) => p.projectId === 'proxy-deploy' && Boolean(p.unboundAt)),
+      true,
+    );
   } finally {
     db.close();
     fs.rmSync(root, { recursive: true, force: true });

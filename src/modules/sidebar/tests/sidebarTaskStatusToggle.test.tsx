@@ -167,8 +167,8 @@ test('SidebarTaskList toggles parent status in one click without blue dot, colla
   assert.equal(mockTasksContext.setFocusedTask.mock.calls.length, 0);
   assert.equal(mockTasksContext.setSelectedTaskId.mock.calls.length, 0);
 
-  // Done parent inside archive section can be restored to in_progress without expanding its collapsed card.
-  fireEvent.click(screen.getByRole('button', { name: /已归档/ }));
+  // Done parent stays directly visible in active list and can be restored to in_progress in one click.
+  assert.equal(screen.queryByRole('button', { name: /已归档/ }), null);
   assert.equal(screen.queryByText('归档父任务 会话'), null);
   const doneToggle = screen.getByRole('button', { name: '将「归档父任务」恢复为进行中' });
   assert.equal(doneToggle.getAttribute('title'), '点击恢复为进行中');

@@ -7,9 +7,11 @@ import {
   FileText,
   MessageCircle,
   Pencil,
+  Terminal,
 } from 'lucide-react';
 
 import AgentCreateModal from '@/modules/agents/AgentCreateModal';
+import AgentDetailDrawer from '@/modules/agents/AgentDetailDrawer';
 import AgentEditModal from '@/modules/agents/AgentEditModal';
 import { useAgentsOptional } from '@/modules/agents/AgentsContext';
 import PokemonEvolutionModal from '@/modules/agents/PokemonEvolutionModal';
@@ -23,6 +25,7 @@ import {
   type AgentRecord,
   type PokemonEvolutionEdge,
 } from '@/modules/agents/types';
+import type { AgentDocumentFilename } from '@/modules/agents/utils/agentTemplatesApi';
 import { PokemonAvatar, useGroupChatOptional } from '@/modules/group-chat';
 import { useNodes } from '@/modules/nodes';
 import { useTasks } from '@/modules/tasks';
@@ -70,9 +73,10 @@ function SidebarAgentsPanel({
   const groupChat = useGroupChatOptional();
   const busySessionIds = useBusySessionIdSetOptional();
   const { nodes } = useNodes();
-  const { availableRepos, openRepoDrawer, workspaceActions } = useTasks();
+  const { availableRepos, openRepoDrawer, setFocusedTask, workspaceActions } = useTasks();
 
   const [createModalOpen, setCreateModalOpen] = useState(false);
+  const [detailAgentKey, setDetailAgentKey] = useState<string | null>(null);
   const [editingAgent, setEditingAgent] = useState<AgentRecord | null>(null);
   const [evolvingTarget, setEvolvingTarget] = useState<{
     agent: AgentRecord;
@@ -303,11 +307,24 @@ function SidebarAgentsPanel({
     });
   };
 
-  const handleOpenAgentFile = (agent: AgentRecord, filename: 'AGENTS.md' | 'memory.md') => {
+  const getAgentKey = (agent: AgentRecord): string => `${normalizeNodeId(agent.nodeId)}:${agent.id}`;
+
+  const selectedDetailAgent = useMemo(() => {
+    if (!detailAgentKey) return null;
+    return (agentsCtx?.agents ?? []).find((agent) => getAgentKey(agent) === detailAgentKey) ?? null;
+  }, [agentsCtx?.agents, detailAgentKey]);
+
+  const handleOpenAgentFile = (agent: AgentRecord, filename: AgentDocumentFilename) => {
     const baseDir = agent.workspaceDir || agent.launchCwd;
+    if (!baseDir) return;
     const filePath = joinAgentPath(baseDir, filename);
     const normalizedNode = normalizeNodeId(agent.nodeId);
     workspaceActions.openTaskFile(filePath, normalizedNode);
+  };
+
+  const handleSelectProject = (projectId: string, projectNodeId: string) => {
+    setFocusedTask(projectId, normalizeNodeId(projectNodeId));
+    workspaceActions.openKanban();
   };
 
   const handleOpenAgentWorkspace = (agent: AgentRecord) => {
@@ -442,8 +459,8 @@ function SidebarAgentsPanel({
                                   <button
                                     type="button"
                                     data-testid={`agent-row-open-${agent.id}`}
-                                    title={`打开「${agent.name}」的终端 (${agent.launchCwd || agent.workspaceDir})${activeProjectsSummary}`}
-                                    onClick={() => handleOpenAgentTerminal(agent)}
+                                    title={`查看「${agent.name}」详情 (${agent.launchCwd || agent.workspaceDir})${activeProjectsSummary}`}
+                                    onClick={() => setDetailAgentKey(getAgentKey(agent))}
                                     className="flex min-w-0 flex-1 items-center gap-2 text-left"
                                   >
                                     <PokemonAvatar
@@ -508,11 +525,24 @@ function SidebarAgentsPanel({
                                     </button>
                                   )}
 
-                                  {/* Hover quick actions: DM, AGENTS.md, memory.md, workspace folder, edit */}
+                                  {/* Hover quick actions: Terminal, DM, AGENTS.md, memory.md, workspace folder, edit */}
                                   <div
                                     data-testid={`agent-row-actions-${agent.id}`}
                                     className="absolute right-1.5 top-1/2 hidden -translate-y-1/2 items-center gap-0.5 rounded-md border border-border/60 bg-card/95 p-0.5 shadow-sm group-focus-within:flex group-hover:flex"
                                   >
+                                    <button
+                                      type="button"
+                                      data-testid={`agent-action-terminal-${agent.id}`}
+                                      aria-label={`打开「${agent.name}」的终端`}
+                                      title={`打开「${agent.name}」的终端`}
+                                      onClick={(event) => {
+                                        event.stopPropagation();
+                                        handleOpenAgentTerminal(agent);
+                                      }}
+                                      className="flex h-5 w-5 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-primary/15 hover:text-primary"
+                                    >
+                                      <Terminal className="h-3 w-3" />
+                                    </button>
                                     {groupChat && (
                                       <button
                                         type="button"
@@ -671,6 +701,21 @@ function SidebarAgentsPanel({
         )}
       </div>
 
+      <AgentDetailDrawer
+        agent={selectedDetailAgent}
+        open={Boolean(selectedDetailAgent)}
+        onClose={() => setDetailAgentKey(null)}
+        onOpenTerminal={handleOpenAgentTerminal}
+        onOpenDm={groupChat ? handleOpenAgentDm : undefined}
+        onOpenWorkspace={handleOpenAgentWorkspace}
+        onOpenFile={handleOpenAgentFile}
+        onSelectProject={handleSelectProject}
+        onEditAgent={(agent) => {
+          setDetailAgentKey(null);
+          setEditingAgent(agent);
+        }}
+      />
+
       {createModalOpen && (
         <AgentCreateModal
           open={createModalOpen}
@@ -684,6 +729,11 @@ function SidebarAgentsPanel({
           open
           agent={editingAgent}
           existingRoles={allExistingRoles}
+          onDeleted={(deleted) => {
+            if (detailAgentKey === getAgentKey(deleted)) {
+              setDetailAgentKey(null);
+            }
+          }}
           onClose={() => setEditingAgent(null)}
         />
       )}

@@ -1060,21 +1060,47 @@ export function createGroupChatRepository(resolveDb: () => Database = getConnect
     const normalizedReader = readerId.trim();
     const excluded = options.excludeSenderTypes ?? [];
 
-    if (excluded.length === 0) {
-      const row = db
-        .prepare(`
-          SELECT COUNT(*) AS count
-          FROM group_messages m
-          INNER JOIN group_channels c ON c.id = m.channel_id
-          LEFT JOIN group_cursors gc
-            ON gc.reader_id = CASE WHEN c.id = ? THEN ? ELSE ? || '@' || c.id END
-          WHERE m.id > COALESCE(gc.last_message_id, 0)
-        `)
-        .get(MAIN_GROUP_CHANNEL_ID, normalizedReader, normalizedReader) as { count: number } | undefined;
-      return Number(row?.count ?? 0);
+    const hasTasksTable = hasTable(db, 'workbench_tasks');
+    const hasProjectRefCols = hasChannelProjectRefColumns(db);
+    const hasProjectStatusCol = getChannelColumnNames(db).has('project_status');
+
+    const tasksJoinClause = hasTasksTable
+      ? hasProjectRefCols
+        ? `LEFT JOIN workbench_tasks wt
+             ON wt.node_id = 'local'
+            AND (
+              (
+                c.project_id IS NOT NULL
+                AND TRIM(c.project_id) <> ''
+                AND (c.project_node_id IS NULL OR TRIM(c.project_node_id) = '' OR c.project_node_id = 'local')
+                AND wt.id = c.project_id
+              )
+              OR c.id = 'project:local:' || wt.id
+            )`
+        : `LEFT JOIN workbench_tasks wt
+             ON wt.node_id = 'local'
+            AND c.id = 'project:local:' || wt.id`
+      : '';
+
+    const effectiveProjectStatusExpr = hasTasksTable && hasProjectStatusCol
+      ? "COALESCE(NULLIF(TRIM(wt.status), ''), NULLIF(TRIM(c.project_status), ''), '')"
+      : hasTasksTable
+        ? "COALESCE(NULLIF(TRIM(wt.status), ''), '')"
+        : hasProjectStatusCol
+          ? "COALESCE(NULLIF(TRIM(c.project_status), ''), '')"
+          : null;
+
+    const whereClauses: string[] = ['m.id > COALESCE(gc.last_message_id, 0)'];
+    const params: unknown[] = [MAIN_GROUP_CHANNEL_ID, normalizedReader, normalizedReader];
+    if (effectiveProjectStatusExpr) {
+      whereClauses.push(`LOWER(${effectiveProjectStatusExpr}) <> 'archived'`);
+    }
+    if (excluded.length > 0) {
+      const placeholders = excluded.map(() => '?').join(', ');
+      whereClauses.push(`m.sender_type NOT IN (${placeholders})`);
+      params.push(...excluded);
     }
 
-    const placeholders = excluded.map(() => '?').join(', ');
     const row = db
       .prepare(`
         SELECT COUNT(*) AS count
@@ -1082,10 +1108,10 @@ export function createGroupChatRepository(resolveDb: () => Database = getConnect
         INNER JOIN group_channels c ON c.id = m.channel_id
         LEFT JOIN group_cursors gc
           ON gc.reader_id = CASE WHEN c.id = ? THEN ? ELSE ? || '@' || c.id END
-        WHERE m.id > COALESCE(gc.last_message_id, 0)
-          AND m.sender_type NOT IN (${placeholders})
+        ${tasksJoinClause}
+        WHERE ${whereClauses.join(' AND ')}
       `)
-      .get(MAIN_GROUP_CHANNEL_ID, normalizedReader, normalizedReader, ...excluded) as { count: number } | undefined;
+      .get(...params) as { count: number } | undefined;
     return Number(row?.count ?? 0);
   };
 

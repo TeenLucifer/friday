@@ -2,6 +2,8 @@ import { memo, useMemo, useState } from 'react';
 import {
   Archive,
   ArchiveRestore,
+  ChevronDown,
+  ChevronRight,
   FileCode2,
   FolderKanban,
   MessageCircle,
@@ -105,7 +107,7 @@ function TeamBoard() {
   const [deptFilter, setDeptFilter] = useState<string>('all');
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
   const [searchQuery, setSearchQuery] = useState('');
-  const [showArchived, setShowArchived] = useState(false);
+  const [archivedExpanded, setArchivedExpanded] = useState(false);
 
   const [createModalOpen, setCreateModalOpen] = useState(false);
   const [createDefaultRole, setCreateDefaultRole] = useState<string | null>(null);
@@ -201,19 +203,6 @@ function TeamBoard() {
       return a.label.localeCompare(b.label, 'zh-CN');
     });
   }, [allAgents, nodes]);
-
-  const archivedCount = useMemo(() => {
-    let count = 0;
-    for (const agent of allAgents) {
-      if (deptFilter !== 'all' && normalizeNodeId(agent.nodeId) !== deptFilter) {
-        continue;
-      }
-      if (agent.status === 'archived') {
-        count += 1;
-      }
-    }
-    return count;
-  }, [allAgents, deptFilter]);
 
   const normalizedQuery = searchQuery.trim().toLowerCase();
   const hasAnyFilter = deptFilter !== 'all' || statusFilter !== 'all' || normalizedQuery.length > 0;
@@ -364,9 +353,9 @@ function TeamBoard() {
 
   const handleOpenAgentTerminal = (agent: AgentRecord) => {
     const normalizedNode = normalizeNodeId(agent.nodeId);
-    const activeProject =
-      (agent.projects ?? []).find((proj) => proj.projectStatus !== 'archived')
-      ?? agent.projects?.[0];
+    const activeProject = (agent.projects ?? []).find(
+      (proj) => proj.projectStatus !== 'archived',
+    );
     const targetCwd = agent.launchCwd || agent.workspaceDir;
     const inferredRepo = inferRepoNameFromCwd(targetCwd, availableRepoNames);
     const provider = toAgentProvider(agent.provider);
@@ -402,9 +391,9 @@ function TeamBoard() {
   const handleOpenAgentDm = (agent: AgentRecord) => {
     if (!groupChat) return;
     const normalizedNode = normalizeNodeId(agent.nodeId);
-    const activeProject =
-      (agent.projects ?? []).find((proj) => proj.projectStatus !== 'archived')
-      ?? agent.projects?.[0];
+    const activeProject = (agent.projects ?? []).find(
+      (proj) => proj.projectStatus !== 'archived',
+    );
     const toTaskId =
       agent.id === '_friday' || agent.role === '总控'
         ? '_friday'
@@ -478,8 +467,15 @@ function TeamBoard() {
     const canEvolve = !isArchivedCard && progression.availableEvolutions.length > 0;
     const provider = toAgentProvider(agent.provider);
     const providerLabel = PROVIDER_DISPLAY_LABELS[provider] ?? provider.toUpperCase();
+    const archivedProjectKeys = new Set(
+      (agent.archivedProjects ?? []).map(
+        (proj) => `${normalizeNodeId(proj.projectNodeId)}:${proj.projectId}`,
+      ),
+    );
     const activeProjects = (agent.projects ?? []).filter(
-      (proj) => proj.projectStatus !== 'archived',
+      (proj) =>
+        proj.projectStatus !== 'archived'
+        && !archivedProjectKeys.has(`${normalizeNodeId(proj.projectNodeId)}:${proj.projectId}`),
     );
     const visibleProjects = activeProjects.slice(0, MAX_VISIBLE_PROJECTS);
     const hiddenProjectCount = Math.max(0, activeProjects.length - visibleProjects.length);
@@ -762,26 +758,8 @@ function TeamBoard() {
           </div>
         </div>
 
-        {/* Right: Archived toggle + Templates + +Member */}
+        {/* Right: Templates + +Member */}
         <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            data-testid="team-board-archived-toggle"
-            aria-pressed={showArchived}
-            onClick={() => setShowArchived((prev) => !prev)}
-            className={`inline-flex h-7 items-center gap-1 rounded-md border px-2 text-xs font-medium transition-colors ${
-              showArchived
-                ? 'border-primary/60 bg-primary/10 text-primary'
-                : 'border-border bg-background text-muted-foreground hover:text-foreground'
-            }`}
-          >
-            <Archive className="h-3.5 w-3.5" />
-            <span>已归档</span>
-            {archivedCount > 0 && (
-              <span className="font-pixel text-[9px] tabular-nums">{archivedCount}</span>
-            )}
-          </button>
-
           <button
             type="button"
             data-testid="team-board-templates-button"
@@ -810,7 +788,7 @@ function TeamBoard() {
           <div className="flex h-40 items-center justify-center text-xs text-muted-foreground">
             正在加载团队成员…
           </div>
-        ) : departmentSections.length === 0 && (!showArchived || archivedAgents.length === 0) ? (
+        ) : departmentSections.length === 0 && archivedAgents.length === 0 ? (
           <div className="flex flex-col items-center justify-center gap-2.5 py-16 text-center">
             <PixelDinoMark className="h-8 w-auto text-muted-foreground/30" />
             <p className="text-xs text-muted-foreground">
@@ -885,27 +863,40 @@ function TeamBoard() {
               </section>
             ))}
 
-            {/* Optional Archived Agents Section */}
-            {showArchived && (
-              <section
-                data-testid="team-archived-section"
-                className="space-y-3 border-t border-border/60 pt-6"
-              >
-                <div className="flex items-center gap-2">
-                  <Archive className="h-3.5 w-3.5 text-muted-foreground" />
-                  <h2 className="text-xs font-medium text-muted-foreground">已归档</h2>
-                  <span className="text-[11px] tabular-nums text-muted-foreground/70">
+            {/* Bottom Collapsible Archived Agents Drawer (aligned with KanbanBoard) */}
+            {archivedAgents.length > 0 && (
+              <div className="mt-5">
+                <div aria-hidden="true" className="friday-pixel-divider mb-3" />
+                <button
+                  type="button"
+                  data-testid="team-archived-toggle"
+                  aria-expanded={archivedExpanded}
+                  onClick={() => setArchivedExpanded((prev) => !prev)}
+                  className="flex items-center gap-1.5 rounded-lg px-2 py-1.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent/60 hover:text-foreground"
+                >
+                  {archivedExpanded ? (
+                    <ChevronDown className="h-3.5 w-3.5 shrink-0" />
+                  ) : (
+                    <ChevronRight className="h-3.5 w-3.5 shrink-0" />
+                  )}
+                  <Archive className="h-3.5 w-3.5 shrink-0 opacity-80" />
+                  <span>已归档</span>
+                  <span className="font-pixel rounded-sm bg-muted px-1.5 py-0.5 text-[9px] tabular-nums text-muted-foreground">
                     {archivedAgents.length}
                   </span>
-                </div>
-                {archivedAgents.length > 0 ? (
-                  <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3">
-                    {archivedAgents.map((agent) => renderAgentCard(agent, true))}
-                  </div>
-                ) : (
-                  <p className="text-xs text-muted-foreground/70">暂无匹配的已归档人员</p>
+                </button>
+
+                {archivedExpanded && (
+                  <section
+                    data-testid="team-archived-section"
+                    className="mt-2.5"
+                  >
+                    <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3">
+                      {archivedAgents.map((agent) => renderAgentCard(agent, true))}
+                    </div>
+                  </section>
                 )}
-              </section>
+              </div>
             )}
           </div>
         )}
@@ -921,7 +912,10 @@ function TeamBoard() {
         onOpenWorkspace={handleOpenAgentWorkspace}
         onOpenFile={handleOpenAgentFile}
         onSelectProject={handleSelectProject}
-        onEditAgent={(agent) => setEditingAgent(agent)}
+        onEditAgent={(agent) => {
+          setDetailAgentKey(null);
+          setEditingAgent(agent);
+        }}
       />
 
       {/* Database Templates Manager Modal (Lane 3) */}

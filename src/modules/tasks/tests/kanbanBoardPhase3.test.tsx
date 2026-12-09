@@ -269,7 +269,7 @@ function makeBoardTask(
     artifacts: overrides.artifacts,
     taskDir: `/Users/dev/workbench/tasks/${overrides.id}`,
     readmePath: `/Users/dev/workbench/tasks/${overrides.id}/README.md`,
-    files: [],
+    files: overrides.files ?? [],
   };
   return full as unknown as WorkbenchTask;
 }
@@ -376,6 +376,47 @@ test('KanbanBoard renders 4 columns (todo/in_progress/in_review/done), supports 
   const projAlpha = makeBoardTask({
     id: 'proj-alpha',
     title: 'Alpha 项目',
+    files: [
+      {
+        name: 'DESIGN.md',
+        path: '/Users/dev/workbench/tasks/proj-alpha/DESIGN.md',
+        relativePath: 'DESIGN.md',
+      },
+      {
+        name: 'AGENTS.md',
+        path: '/Users/dev/workbench/tasks/proj-alpha/AGENTS.md',
+        relativePath: 'AGENTS.md',
+      },
+      {
+        name: 'README.md',
+        path: '/Users/dev/workbench/tasks/proj-alpha/README.md',
+        relativePath: 'README.md',
+      },
+      {
+        name: 'task.yaml',
+        path: '/Users/dev/workbench/tasks/proj-alpha/task.yaml',
+        relativePath: 'task.yaml',
+      },
+      {
+        name: 'poc.md',
+        path: '/Users/dev/workbench/tasks/proj-alpha/sandbox/poc.md',
+        relativePath: 'sandbox/poc.md',
+      },
+    ],
+    artifacts: [
+      {
+        id: 101,
+        path: '/Users/dev/workbench/tasks/proj-alpha/README.md',
+        label: 'README.md',
+        createdAt: '2026-12-05T00:00:00.000Z',
+      },
+      {
+        id: 102,
+        path: '/Users/dev/workbench/tasks/proj-alpha/sandbox/report.md',
+        label: 'report.md',
+        createdAt: '2026-12-05T00:00:00.000Z',
+      },
+    ],
     status: 'in_progress',
     members: [
       makeMember('proj-alpha', SAMPLE_AGENTS[0], 'pm'),
@@ -463,6 +504,47 @@ test('TaskDetailDrawer uses FridaySelect everywhere, normalizes 添加成员 cop
   const projAlpha = makeBoardTask({
     id: 'proj-alpha',
     title: 'Alpha 项目',
+    files: [
+      {
+        name: 'DESIGN.md',
+        path: '/Users/dev/workbench/tasks/proj-alpha/DESIGN.md',
+        relativePath: 'DESIGN.md',
+      },
+      {
+        name: 'AGENTS.md',
+        path: '/Users/dev/workbench/tasks/proj-alpha/AGENTS.md',
+        relativePath: 'AGENTS.md',
+      },
+      {
+        name: 'README.md',
+        path: '/Users/dev/workbench/tasks/proj-alpha/README.md',
+        relativePath: 'README.md',
+      },
+      {
+        name: 'task.yaml',
+        path: '/Users/dev/workbench/tasks/proj-alpha/task.yaml',
+        relativePath: 'task.yaml',
+      },
+      {
+        name: 'poc.md',
+        path: '/Users/dev/workbench/tasks/proj-alpha/sandbox/poc.md',
+        relativePath: 'sandbox/poc.md',
+      },
+    ],
+    artifacts: [
+      {
+        id: 101,
+        path: '/Users/dev/workbench/tasks/proj-alpha/README.md',
+        label: 'README.md',
+        createdAt: '2026-12-05T00:00:00.000Z',
+      },
+      {
+        id: 102,
+        path: '/Users/dev/workbench/tasks/proj-alpha/sandbox/report.md',
+        label: 'report.md',
+        createdAt: '2026-12-05T00:00:00.000Z',
+      },
+    ],
     status: 'in_progress',
     description: '初始项目说明',
     sessions: [
@@ -638,12 +720,27 @@ test('TaskDetailDrawer uses FridaySelect everywhere, normalizes 添加成员 cop
     assert.deepEqual(mockTasksContext.updateTask.mock.calls.at(-1), ['proj-alpha', { repos: [] }]);
   });
 
-  // Project docs quick buttons open AGENTS.md and SUMMARY.md.
-  fireEvent.click(within(drawer).getByRole('button', { name: 'AGENTS.md' }));
-  fireEvent.click(within(drawer).getByRole('button', { name: 'SUMMARY.md' }));
+  // Project docs dynamically render real root files (README.md first, then sorted; excludes task.yaml, sandbox/*, non-existent SUMMARY.md, and legacy AGENTS.md on normal projects).
+  const rootDocsBar = within(drawer).getByTestId('drawer-root-docs-bar');
+  assert.equal(within(rootDocsBar).queryByRole('button', { name: 'AGENTS.md' }), null);
+  assert.equal(within(rootDocsBar).queryByRole('button', { name: 'SUMMARY.md' }), null);
+  assert.equal(within(rootDocsBar).queryByRole('button', { name: 'task.yaml' }), null);
+  assert.equal(within(rootDocsBar).queryByRole('button', { name: 'poc.md' }), null);
+  const rootDocLabels = within(rootDocsBar)
+    .getAllByRole('button')
+    .map((btn) => btn.textContent?.trim());
+  assert.deepEqual(rootDocLabels, ['README.md', 'DESIGN.md', '项目目录']);
+
+  // Duplicate artifact matching root README.md is deduplicated; non-root artifact remains visible.
+  const artifactsBar = within(drawer).getByTestId('drawer-artifacts-bar');
+  assert.equal(within(artifactsBar).queryByRole('button', { name: 'README.md' }), null);
+  assert.ok(within(artifactsBar).getByRole('button', { name: 'report.md' }));
+
+  fireEvent.click(within(rootDocsBar).getByRole('button', { name: 'README.md' }));
+  fireEvent.click(within(rootDocsBar).getByRole('button', { name: 'DESIGN.md' }));
   assert.deepEqual(mockTasksContext.workspaceActions.openTaskFile.mock.calls, [
-    ['/Users/dev/workbench/tasks/proj-alpha/AGENTS.md', 'local'],
-    ['/Users/dev/workbench/tasks/proj-alpha/SUMMARY.md', 'local'],
+    ['/Users/dev/workbench/tasks/proj-alpha/README.md', 'local'],
+    ['/Users/dev/workbench/tasks/proj-alpha/DESIGN.md', 'local'],
   ]);
 
   // Bottom "删除项目" opens 2-step confirmation; cancel dismisses without deleting.

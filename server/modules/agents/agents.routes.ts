@@ -124,6 +124,10 @@ export function createAgentsRouter(service: AgentsService): express.Router {
     response.status(201).json({ agent });
   }));
 
+  router.get('/available-providers', asyncHandler(async (_request, response) => {
+    response.json(service.listAvailableProviders());
+  }));
+
   router.get('/:agentId', asyncHandler(async (request, response) => {
     const agentId = String(request.params.agentId);
     const agent = await service.getAgent(agentId);

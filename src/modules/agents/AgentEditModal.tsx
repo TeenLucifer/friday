@@ -1,5 +1,6 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
+import { createPortal } from 'react-dom';
 import { Archive, ArchiveRestore, RotateCcw, Trash2 } from 'lucide-react';
 
 import { useAgentsOptional } from '@/modules/agents/AgentsContext';
@@ -10,7 +11,31 @@ import {
   type AgentStatus,
 } from '@/modules/agents/types';
 import { PokemonAvatar, PokemonAvatarPickerModal } from '@/modules/group-chat';
-import { PixelBusyMatrix, PixelCloseIcon, PixelUsersIcon } from '@/shared/ui';
+import { api } from '@/shared/api';
+import { normalizeNodeId, toSupportedProvider } from '@/shared/nodeRouting';
+import type { LLMProvider } from '@/shared/types';
+import { LLMProviderLogo, PixelBusyMatrix, PixelCloseIcon, PixelUsersIcon } from '@/shared/ui';
+
+const PROVIDER_OPTIONS: Array<{ id: LLMProvider; label: string }> = [
+  { id: 'agy', label: 'AGY' },
+  { id: 'codex', label: 'Codex' },
+  { id: 'claude', label: 'Claude Code' },
+];
+
+type NodeCliProviderId = 'agy' | 'claude' | 'codex';
+
+type AvailableProviderEntry = {
+  id: NodeCliProviderId;
+  label: string;
+  installed: boolean;
+  supported: boolean;
+};
+
+type AvailableProvidersPayload = {
+  nodeId?: string;
+  defaultProvider?: NodeCliProviderId;
+  providers?: AvailableProviderEntry[];
+};
 
 export type AgentEditModalProps = {
   open: boolean;
@@ -32,8 +57,14 @@ export default function AgentEditModal({
   onDeleted,
 }: AgentEditModalProps) {
   const agentsCtx = useAgentsOptional();
+  const initialProvider = toSupportedProvider(agent.provider);
   const [name, setName] = useState(agent.name);
   const [role, setRole] = useState(agent.role);
+  const [provider, setProvider] = useState<LLMProvider>(initialProvider);
+  const [providerInstalledMap, setProviderInstalledMap] = useState<Partial<Record<LLMProvider, boolean>> | null>(
+    null,
+  );
+  const providerProbeSeqRef = useRef(0);
   const [status, setStatus] = useState<AgentStatus>(agent.status);
   const [lockedPokemonId, setLockedPokemonId] = useState<number | null>(agent.avatarPokemonId ?? null);
   const [pokemonPickerOpen, setPokemonPickerOpen] = useState(false);
@@ -70,6 +101,40 @@ export default function AgentEditModal({
     }
     return merged;
   }, [existingRoles]);
+
+  useEffect(() => {
+    if (!open) return;
+    const seq = ++providerProbeSeqRef.current;
+    let cancelled = false;
+    setProviderInstalledMap(null);
+
+    const targetNode = normalizeNodeId(agent.nodeId);
+    void (async () => {
+      try {
+        const response = await api.agents.availableProviders?.(targetNode);
+        if (cancelled || providerProbeSeqRef.current !== seq || !response?.ok) {
+          return;
+        }
+        const payload = (await response.json().catch(() => null)) as AvailableProvidersPayload | null;
+        if (cancelled || providerProbeSeqRef.current !== seq || !payload || !Array.isArray(payload.providers)) {
+          return;
+        }
+        const nextMap: Partial<Record<LLMProvider, boolean>> = {};
+        for (const entry of payload.providers) {
+          if (entry && typeof entry.id === 'string') {
+            nextMap[entry.id] = Boolean(entry.installed);
+          }
+        }
+        setProviderInstalledMap(nextMap);
+      } catch {
+        // Older or offline nodes may not support /api/agents/available-providers: degrade gracefully.
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [agent.nodeId, open]);
 
   if (!open) return null;
 
@@ -153,13 +218,22 @@ export default function AgentEditModal({
     setSubmitting(true);
     setErrorMessage(null);
     try {
+      const patch: {
+        name: string;
+        role: string;
+        status: AgentStatus;
+        provider?: LLMProvider;
+      } = {
+        name: trimmedName,
+        role: trimmedRole,
+        status,
+      };
+      if (provider !== initialProvider) {
+        patch.provider = provider;
+      }
       const updated = await agentsCtx.updateAgent(
         agent.id,
-        {
-          name: trimmedName,
-          role: trimmedRole,
-          status,
-        },
+        patch,
         agent.nodeId,
       );
       void agentsCtx.refreshAgents();
@@ -175,14 +249,14 @@ export default function AgentEditModal({
   const isArchived = status === 'archived';
   const busyAction = submitting || resettingSession || deletingAgent || savingPokemon;
 
-  return (
+  const modalContent = (
     <>
       <div
         data-testid="agent-edit-modal"
         role="dialog"
         aria-modal="true"
         aria-label={`编辑人员「${agent.name}」`}
-        className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4 backdrop-blur-[1px]"
+        className="fixed inset-0 z-[9900] flex items-center justify-center bg-black/55 p-4 backdrop-blur-[1px]"
         onClick={onClose}
       >
         <div
@@ -317,6 +391,51 @@ export default function AgentEditModal({
                       }`}
                     >
                       {choice}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="space-y-1.5">
+              <span className="block text-xs font-medium text-foreground">工具</span>
+              <div className="grid grid-cols-3 gap-1">
+                {PROVIDER_OPTIONS.map((opt) => {
+                  const selected = provider === opt.id;
+                  const uninstalled = providerInstalledMap?.[opt.id] === false;
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      data-testid={`agent-edit-provider-${opt.id}`}
+                      aria-pressed={selected}
+                      disabled={uninstalled || busyAction}
+                      title={uninstalled ? `${opt.label} 在当前节点未安装` : opt.label}
+                      onClick={() => {
+                        if (!uninstalled) setProvider(opt.id);
+                      }}
+                      className={`flex min-h-8 flex-col items-center justify-center gap-0.5 rounded-md border px-1 py-1 text-[11px] font-medium transition-colors ${
+                        uninstalled
+                          ? selected
+                            ? 'cursor-not-allowed border-primary/70 bg-primary/15 text-foreground opacity-85'
+                            : 'cursor-not-allowed border-border/50 bg-muted/40 text-muted-foreground/55 opacity-60'
+                          : selected
+                            ? 'border-primary/70 bg-primary/15 text-foreground'
+                            : 'border-border/70 bg-background text-muted-foreground hover:bg-accent/60 hover:text-foreground'
+                      }`}
+                    >
+                      <span className="flex max-w-full items-center justify-center gap-1">
+                        <LLMProviderLogo provider={opt.id} className="h-3 w-3 shrink-0" />
+                        <span className="truncate">{opt.id === 'claude' ? 'Claude' : opt.label}</span>
+                      </span>
+                      {uninstalled && (
+                        <span
+                          data-testid={`agent-edit-provider-uninstalled-${opt.id}`}
+                          className="text-[9px] leading-none text-muted-foreground/80"
+                        >
+                          未安装
+                        </span>
+                      )}
                     </button>
                   );
                 })}
@@ -504,18 +623,22 @@ export default function AgentEditModal({
       </div>
 
       {pokemonPickerOpen && (
-        <PokemonAvatarPickerModal
-          open
-          title="选择伙伴宝可梦"
-          mode="pokemon-only"
-          hideRandom
-          currentPokemonId={lockedPokemonId}
-          onSelectPokemon={(pokemonId) => {
-            void handleSelectInitialPokemon(pokemonId);
-          }}
-          onClose={() => setPokemonPickerOpen(false)}
-        />
+        <div className="relative z-[9950]">
+          <PokemonAvatarPickerModal
+            open
+            title="选择伙伴宝可梦"
+            mode="pokemon-only"
+            hideRandom
+            currentPokemonId={lockedPokemonId}
+            onSelectPokemon={(pokemonId) => {
+              void handleSelectInitialPokemon(pokemonId);
+            }}
+            onClose={() => setPokemonPickerOpen(false)}
+          />
+        </div>
       )}
     </>
   );
+
+  return typeof document !== 'undefined' ? createPortal(modalContent, document.body) : modalContent;
 }

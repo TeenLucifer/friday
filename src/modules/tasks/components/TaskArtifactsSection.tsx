@@ -1,3 +1,4 @@
+import { useMemo } from 'react';
 import { FileText, FolderGit2 } from 'lucide-react';
 
 import type {
@@ -10,13 +11,15 @@ import {
   resolveRepoPath,
   type ExtendedWorkbenchTask,
 } from '@/modules/tasks/utils/taskBoardApi';
-import { normalizePathKey } from '@/shared/nodeRouting';
+import { isCoordinatorTaskId, normalizePathKey } from '@/shared/nodeRouting';
 import type { WorkbenchRepoInfo } from '@/shared/types';
 import { PixelFolderIcon } from '@/shared/ui';
 
-function joinTaskDocPath(taskDir: string, fileName: string): string {
-  const normalized = taskDir.replace(/[\\/]+$/, '');
-  return normalized ? `${normalized}/${fileName}` : fileName;
+function getDocSortRank(fileName: string): number {
+  const lower = fileName.toLowerCase();
+  if (lower === 'readme.md') return 0;
+  if (lower === 'summary.md') return 1;
+  return 2;
 }
 
 function getArtifactName(artifact: { path: string; label?: string }): string {
@@ -59,6 +62,37 @@ export function TaskArtifactsSection({
   onToggleRepoByName,
   onToggleRepoDrawer,
 }: TaskArtifactsSectionProps) {
+  const rootDocFiles = useMemo(() => {
+    const isCoordinator = isCoordinatorTaskId(task.id);
+    const seenPaths = new Set<string>();
+    const filtered = (task.files ?? []).filter((file) => {
+      const normalizedRel = (file.relativePath || file.name || '')
+        .replace(/\\/g, '/')
+        .replace(/^\/+/, '');
+      if (!normalizedRel || normalizedRel.includes('/')) return false;
+      const lowerName = (file.name || normalizedRel).toLowerCase();
+      if (lowerName === 'task.yaml') return false;
+      if (!isCoordinator && lowerName === 'agents.md') return false;
+      const pathKey = normalizePathKey(file.path);
+      if (!pathKey || seenPaths.has(pathKey)) return false;
+      seenPaths.add(pathKey);
+      return true;
+    });
+
+    return filtered.sort((a, b) => {
+      const rankDiff = getDocSortRank(a.name) - getDocSortRank(b.name);
+      if (rankDiff !== 0) return rankDiff;
+      return a.name.localeCompare(b.name, 'zh-CN');
+    });
+  }, [task.files, task.id]);
+
+  const dedupedArtifacts = useMemo(() => {
+    const rootDocPathKeys = new Set(rootDocFiles.map((file) => normalizePathKey(file.path)));
+    return (task.artifacts ?? []).filter(
+      (artifact) => !rootDocPathKeys.has(normalizePathKey(artifact.path)),
+    );
+  }, [rootDocFiles, task.artifacts]);
+
   return (
     <section data-testid="drawer-docs-repos-section" className="space-y-2.5">
       <div className="flex items-center justify-between gap-2">
@@ -141,31 +175,20 @@ export function TaskArtifactsSection({
         </div>
       )}
 
-      <div className="flex flex-wrap gap-1.5">
-        <button
-          type="button"
-          onClick={() => workspaceActions.openTaskFile(joinTaskDocPath(task.taskDir, 'AGENTS.md'), taskNodeId)}
-          className="inline-flex items-center gap-1 rounded border border-border/70 bg-background/70 px-2 py-1 font-mono text-[11px] text-foreground/85 transition-colors hover:border-primary/50 hover:text-primary"
-        >
-          <FileText className="h-3 w-3 text-primary/80" />
-          AGENTS.md
-        </button>
-        <button
-          type="button"
-          onClick={() => workspaceActions.openTaskFile(task.readmePath || joinTaskDocPath(task.taskDir, 'README.md'), taskNodeId)}
-          className="inline-flex items-center gap-1 rounded border border-border/70 bg-background/70 px-2 py-1 font-mono text-[11px] text-foreground/85 transition-colors hover:border-primary/50 hover:text-primary"
-        >
-          <FileText className="h-3 w-3 text-primary/80" />
-          README.md
-        </button>
-        <button
-          type="button"
-          onClick={() => workspaceActions.openTaskFile(joinTaskDocPath(task.taskDir, 'SUMMARY.md'), taskNodeId)}
-          className="inline-flex items-center gap-1 rounded border border-border/70 bg-background/70 px-2 py-1 font-mono text-[11px] text-foreground/85 transition-colors hover:border-primary/50 hover:text-primary"
-        >
-          <FileText className="h-3 w-3 text-primary/80" />
-          SUMMARY.md
-        </button>
+      <div data-testid="drawer-root-docs-bar" className="flex flex-wrap gap-1.5">
+        {rootDocFiles.map((file) => (
+          <button
+            key={file.path}
+            type="button"
+            data-testid={`drawer-task-file-${file.name}`}
+            title={file.relativePath || file.name}
+            onClick={() => workspaceActions.openTaskFile(file.path, taskNodeId)}
+            className="inline-flex max-w-full items-center gap-1 rounded border border-border/70 bg-background/70 px-2 py-1 font-mono text-[11px] text-foreground/85 transition-colors hover:border-primary/50 hover:text-primary"
+          >
+            <FileText className="h-3 w-3 shrink-0 text-primary/80" />
+            <span className="max-w-[200px] truncate">{file.name}</span>
+          </button>
+        ))}
         <button
           type="button"
           title={task.taskDir}
@@ -177,9 +200,9 @@ export function TaskArtifactsSection({
         </button>
       </div>
 
-      {task.artifacts && task.artifacts.length > 0 && (
-        <div className="flex flex-wrap gap-1.5 pt-1">
-          {task.artifacts.map((artifact) => (
+      {dedupedArtifacts.length > 0 && (
+        <div data-testid="drawer-artifacts-bar" className="flex flex-wrap gap-1.5 pt-1">
+          {dedupedArtifacts.map((artifact) => (
             <button
               key={artifact.id}
               type="button"

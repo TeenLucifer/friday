@@ -6916,4 +6916,316 @@ describe('peer-equal multi-machine Fridays & strict structured mention contract'
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
   });
+
+  it('excludes archived project groups from global countTotalUnread while preserving per-channel countUnread', () => {
+    const db = new Database(':memory:');
+    db.exec(`
+      CREATE TABLE workbench_tasks (
+        node_id TEXT NOT NULL DEFAULT 'local',
+        id TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'in_progress',
+        PRIMARY KEY (node_id, id)
+      );
+      CREATE TABLE group_channels (
+        id TEXT PRIMARY KEY NOT NULL,
+        kind TEXT NOT NULL CHECK (kind IN ('group', 'dm')),
+        title TEXT NOT NULL,
+        avatar TEXT,
+        project_node_id TEXT,
+        project_id TEXT,
+        project_status TEXT,
+        participants_json TEXT NOT NULL DEFAULT '[]',
+        created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+      );
+      INSERT OR IGNORE INTO group_channels (id, kind, title, participants_json)
+      VALUES ('group', 'group', '总工作群', '[]');
+      CREATE TABLE group_messages (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        msg_uid TEXT NOT NULL UNIQUE,
+        channel_id TEXT NOT NULL DEFAULT 'group',
+        sender_type TEXT NOT NULL CHECK (sender_type IN ('owner', 'member', 'user', 'system')),
+        sender_name TEXT NOT NULL,
+        node_id TEXT NOT NULL DEFAULT 'local',
+        node_name TEXT NOT NULL DEFAULT '',
+        task_id TEXT,
+        task_title TEXT,
+        session_id TEXT,
+        provider TEXT,
+        kind TEXT NOT NULL CHECK (kind IN ('report', 'chat', 'system_fallback')),
+        background TEXT,
+        conclusion TEXT,
+        content TEXT NOT NULL DEFAULT '',
+        artifacts_json TEXT NOT NULL DEFAULT '[]',
+        attachments_json TEXT NOT NULL DEFAULT '[]',
+        mentions_json TEXT NOT NULL DEFAULT '[]',
+        needs_user_attention INTEGER NOT NULL DEFAULT 0,
+        created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+      );
+      CREATE TABLE group_cursors (
+        reader_id TEXT PRIMARY KEY NOT NULL,
+        last_message_id INTEGER NOT NULL DEFAULT 0,
+        updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+      );
+    `);
+
+    try {
+      const repo = createGroupChatRepository(() => db);
+
+      // 1. Local archived project (status='archived' in workbench_tasks, even if group_channels.project_status was stale 'in_progress').
+      db.prepare("INSERT INTO workbench_tasks (node_id, id, status) VALUES ('local', 'proj-retired', 'archived')").run();
+      db.prepare("INSERT INTO workbench_tasks (node_id, id, status) VALUES ('local', 'proj-active', 'in_progress')").run();
+
+      repo.upsertChannel({
+        id: 'project:00000000-0000-4000-8000-000000000101',
+        kind: 'group',
+        title: '退休乌托邦微信小程序 · 项目群',
+        projectNodeId: 'local',
+        projectId: 'proj-retired',
+        projectStatus: 'in_progress',
+        participants: [],
+      });
+      // 2. Remote archived project (persisted project_status='archived').
+      repo.upsertChannel({
+        id: 'project:00000000-0000-4000-8000-000000000102',
+        kind: 'group',
+        title: '远端已归档项目 · 项目群',
+        projectNodeId: 'node-win',
+        projectId: 'win-retired',
+        projectStatus: 'archived',
+        participants: [],
+      });
+      // 3. Active project group.
+      repo.upsertChannel({
+        id: 'project:00000000-0000-4000-8000-000000000103',
+        kind: 'group',
+        title: '活跃项目 · 项目群',
+        projectNodeId: 'local',
+        projectId: 'proj-active',
+        projectStatus: 'in_progress',
+        participants: [],
+      });
+
+      // Post 1 unread message in each archived channel + 1 in active project + 1 in main group.
+      repo.insertMessage({
+        msgUid: 'uid-retired-local-1',
+        channelId: 'project:00000000-0000-4000-8000-000000000101',
+        senderType: 'owner',
+        senderName: '星期五 · high',
+        kind: 'chat',
+        content: '结项回执（不应产生左上角幽灵红点）',
+      });
+      repo.insertMessage({
+        msgUid: 'uid-retired-remote-1',
+        channelId: 'project:00000000-0000-4000-8000-000000000102',
+        senderType: 'member',
+        senderName: 'Win 工程',
+        kind: 'chat',
+        content: '远端归档回执',
+      });
+      repo.insertMessage({
+        msgUid: 'uid-active-proj-1',
+        channelId: 'project:00000000-0000-4000-8000-000000000103',
+        senderType: 'member',
+        senderName: '工程 1 号',
+        kind: 'chat',
+        content: '活跃项目新进展',
+      });
+      repo.insertMessage({
+        msgUid: 'uid-main-1',
+        channelId: MAIN_GROUP_CHANNEL_ID,
+        senderType: 'member',
+        senderName: '工程 2 号',
+        kind: 'chat',
+        content: '总群新消息',
+      });
+
+      // Per-channel countUnread STILL reports 1 for archived channels so opening them reflects unread messages.
+      assert.equal(
+        repo.countUnread(USER_READER_ID, {
+          channelId: 'project:00000000-0000-4000-8000-000000000101',
+          excludeSenderTypes: ['user'],
+        }),
+        1,
+      );
+      assert.equal(
+        repo.countUnread(USER_READER_ID, {
+          channelId: 'project:00000000-0000-4000-8000-000000000102',
+          excludeSenderTypes: ['user'],
+        }),
+        1,
+      );
+
+      // Global countTotalUnread counts ONLY active project + main group (= 2), excluding both archived project groups!
+      assert.equal(repo.countTotalUnread(USER_READER_ID, { excludeSenderTypes: ['user'] }), 2);
+      assert.equal(repo.countTotalUnread(USER_READER_ID), 2);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('auto-removes archived agents from active project group participants (preserving historical messages) and scrubs stale archived members on listChannels/sync', async () => {
+    const { db, repository } = createMemoryRepository();
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'friday-archive-agent-prune-'));
+    try {
+      const agents = [
+        {
+          id: 'friday-high',
+          nodeId: 'local',
+          name: '星期五 · high',
+          role: '总控',
+          provider: 'agy',
+          sessionId: 'sess-fri-high',
+          avatarPokemonId: 493,
+          workspaceDir: tmpRoot,
+          launchCwd: tmpRoot,
+          status: 'active' as 'active' | 'archived',
+          createdAt: '2026-12-09T00:00:00.000Z',
+          updatedAt: '2026-12-09T00:00:00.000Z',
+        },
+        {
+          id: 'friday-medium',
+          nodeId: 'local',
+          name: '星期五 · medium',
+          role: '总控',
+          provider: 'agy',
+          sessionId: 'sess-fri-medium',
+          avatarPokemonId: 493,
+          workspaceDir: tmpRoot,
+          launchCwd: tmpRoot,
+          status: 'active' as 'active' | 'archived',
+          createdAt: '2026-12-09T00:00:00.000Z',
+          updatedAt: '2026-12-09T00:00:00.000Z',
+        },
+        {
+          id: 'eng-active',
+          nodeId: 'local',
+          name: '工程 1 号',
+          role: '工程全栈',
+          provider: 'codex',
+          sessionId: 'sess-eng-1',
+          avatarPokemonId: 7,
+          workspaceDir: tmpRoot,
+          launchCwd: tmpRoot,
+          status: 'active' as 'active' | 'archived',
+          createdAt: '2026-12-09T00:00:00.000Z',
+          updatedAt: '2026-12-09T00:00:00.000Z',
+        },
+      ];
+
+      const service = createGroupChatService({
+        repository,
+        workbenchRoot: tmpRoot,
+        getNodeName: () => 'Mac-Hub',
+        agentsRepository: {
+          listAgents: (opts) => (opts?.includeArchived ? agents : agents.filter((a) => a.status !== 'archived')),
+        },
+      });
+
+      const { channel: proj } = service.ensureProjectGroupChannel({
+        projectId: 'proj-prune',
+        projectTitle: '归档清理测试项目',
+        members: [
+          {
+            agentId: 'friday-high',
+            taskId: '_friday',
+            sessionId: 'sess-fri-high',
+            name: '星期五 · high',
+            role: '总控',
+            memberRole: 'pm',
+          },
+          {
+            agentId: 'friday-medium',
+            taskId: '_friday',
+            sessionId: 'sess-fri-medium',
+            name: '星期五 · medium',
+            role: '总控',
+            memberRole: 'member',
+          },
+          {
+            agentId: 'eng-active',
+            taskId: 'proj-prune',
+            sessionId: 'sess-eng-1',
+            name: '工程 1 号',
+            role: '工程全栈',
+            memberRole: 'dev',
+          },
+        ],
+      });
+      assert.ok(proj.participants.some((p) => p.agentId === 'friday-medium'));
+
+      // Historical message posted by `friday-medium` BEFORE archiving.
+      await service.sendMessage({
+        channelId: proj.id,
+        senderType: 'owner',
+        taskId: '_friday',
+        sessionId: 'sess-fri-medium',
+        senderName: '星期五 · medium',
+        content: '归档前的历史发言必须永久保留',
+      });
+
+      // 1. Archive `friday-medium` and trigger `syncAgentAvatarInChannels` (the exact hook wired by server/index.ts):
+      //    removes `friday-medium` from active project participants while preserving historical messages!
+      agents[1].status = 'archived';
+      service.syncAgentAvatarInChannels({
+        agentId: 'friday-medium',
+        agentNodeId: 'local',
+        sessionId: 'sess-fri-medium',
+        avatarPokemonId: 493,
+        name: '星期五 · medium',
+        role: '总控',
+      });
+
+      const afterSyncChannel = repository.getChannelById(proj.id)!;
+      assert.equal(afterSyncChannel.participants.some((p) => p.agentId === 'friday-medium'), false);
+      assert.equal(afterSyncChannel.participants.some((p) => p.agentId === 'friday-high'), true);
+      assert.equal(afterSyncChannel.participants.some((p) => p.agentId === 'eng-active'), true);
+
+      const historyMsgs = service.readMessages({ channelId: proj.id }).messages;
+      assert.equal(historyMsgs.length, 1);
+      assert.equal(historyMsgs[0].content, '归档前的历史发言必须永久保留');
+
+      // 2. Subsequent `ensureProjectGroupChannel` / `syncProjectGroupChannel` skips archived members (both local DB & remote status='archived').
+      const resynced = service.syncProjectGroupChannel({
+        projectId: 'proj-prune',
+        projectTitle: '归档清理测试项目',
+        onlyIfExists: true,
+        members: [
+          { agentId: 'friday-high', taskId: '_friday', sessionId: 'sess-fri-high', name: '星期五 · high', role: '总控', memberRole: 'pm' },
+          { agentId: 'friday-medium', taskId: '_friday', sessionId: 'sess-fri-medium', name: '星期五 · medium', role: '总控', memberRole: 'member' },
+          { agentId: 'win-archived', agentNodeId: 'node-win', name: 'Win 归档员', status: 'archived', memberRole: 'dev' },
+          { agentId: 'eng-active', taskId: 'proj-prune', sessionId: 'sess-eng-1', name: '工程 1 号', memberRole: 'dev' },
+        ],
+      });
+      assert.equal(resynced.channel?.participants.some((p) => p.agentId === 'friday-medium'), false);
+      assert.equal(resynced.channel?.participants.some((p) => p.agentId === 'win-archived'), false);
+      assert.equal(resynced.channel?.participants.some((p) => p.agentId === 'eng-active'), true);
+
+      // 3. Stale historical DB row still holding `friday-medium` gets scrubbed automatically on `listChannels()`.
+      repository.upsertChannel({
+        id: proj.id,
+        kind: 'group',
+        title: proj.title,
+        participants: [
+          ...afterSyncChannel.participants,
+          {
+            key: 'session:local:_friday:sess-fri-medium',
+            kind: 'session',
+            nodeId: 'local',
+            taskId: '_friday',
+            sessionId: 'sess-fri-medium',
+            agentId: 'friday-medium',
+            label: '星期五 · medium',
+          },
+        ],
+      });
+      const listed = service.listChannels();
+      const listedProj = listed.channels.find((c) => c.id === proj.id);
+      assert.equal(listedProj?.participants.some((p) => p.agentId === 'friday-medium'), false);
+      assert.equal(repository.getChannelById(proj.id)?.participants.some((p) => p.agentId === 'friday-medium'), false);
+    } finally {
+      db.close();
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
 });

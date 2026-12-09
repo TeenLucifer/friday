@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { Check } from 'lucide-react';
 
 import { PokemonAvatar } from '@/modules/group-chat';
@@ -287,7 +288,7 @@ export default function TaskFormModal({
 
   const modalTitle = isEditing ? '编辑任务' : parentId ? '新建子任务' : '新建项目';
 
-  return (
+  const modalContent = (
     <div
       data-escape-layer
       className="fixed inset-0 z-[9900] flex items-center justify-center bg-background/75 p-4 backdrop-blur-sm"
@@ -495,4 +496,6 @@ export default function TaskFormModal({
       </form>
     </div>
   );
+
+  return typeof document !== 'undefined' ? createPortal(modalContent, document.body) : modalContent;
 }

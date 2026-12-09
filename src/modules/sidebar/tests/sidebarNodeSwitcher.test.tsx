@@ -64,6 +64,7 @@ vi.mock('@/modules/nodes', () => ({
 vi.mock('@/modules/tasks', () => ({
   useTasks: () => mockTasksContext,
   TaskFormModal: () => null,
+  TaskDetailDrawer: () => null,
 }));
 
 vi.mock('@/shared/context/SessionProtectionContext', () => ({
@@ -162,7 +163,7 @@ afterEach(() => {
   cleanup();
 });
 
-test('renders machine switcher, pins active remote node peer Friday on remote view, and routes peer Friday & remote tasks to their own nodeId', () => {
+test('renders machine switcher, omits legacy Friday shortcut row from project list, and routes remote tasks to their own nodeId', () => {
   const localFriday = makeTask({
     id: '_friday',
     title: '星期五',
@@ -221,20 +222,14 @@ test('renders machine switcher, pins active remote node peer Friday on remote vi
   fireEvent.click(screen.getByRole('menuitem', { name: /管理远程机器/ }));
   assert.ok(screen.getByTestId('node-manager-modal'));
 
-  // Peer Friday from the active remote node is pinned in its 1-line compact row (instead of Mac's localFridayTask).
-  assert.ok(screen.getByTestId('sidebar-friday-row'));
-  assert.ok(screen.getByText('Win 星期五'));
-  const remoteFridayPill = screen.getByTestId('friday-session-pill-remote-friday-sess');
-  assert.equal(remoteFridayPill.textContent, 'high');
+  // Legacy Friday pinned shortcut row is removed from the project drawer (coordinators live in Team & Chat).
+  assert.equal(screen.queryByTestId('sidebar-friday-row'), null);
+  assert.equal(screen.queryByTestId('friday-session-pill-remote-friday-sess'), null);
   assert.equal(screen.queryByTestId('friday-session-pill-local-friday-high'), null);
+  assert.equal(screen.queryByText('Win 星期五'), null);
   assert.ok(screen.getByText('Windows 压测任务'));
 
-  // Clicking remote Friday pill routes to 'node-win'; remote project rows omit nested sessions and clicking the project focuses it on 'node-win'.
-  fireEvent.click(remoteFridayPill);
-  assert.deepEqual(mockTasksContext.setFocusedTask.mock.calls.at(-1), ['_friday', 'node-win']);
-  assert.equal(mockTasksContext.workspaceActions.openTaskSession.mock.calls.at(-1)?.[2], '_friday');
-  assert.equal(mockTasksContext.workspaceActions.openTaskSession.mock.calls.at(-1)?.[3], 'node-win');
-
+  // Remote project rows omit nested sessions and clicking the project focuses it on 'node-win'.
   assert.equal(screen.queryByRole('button', { name: '远程压测会话' }), null);
   fireEvent.click(screen.getByText('Windows 压测任务'));
   assert.deepEqual(mockTasksContext.setFocusedTask.mock.calls.at(-1), ['win-task-1', 'node-win']);

@@ -162,7 +162,7 @@ afterEach(() => {
   mockActiveNodeId = 'local';
 });
 
-test('FRIDAY 2.0 sidebar project rows omit nested session lists and launch buttons while keeping Friday pinned pills clickable', () => {
+test('FRIDAY 2.0 sidebar project rows omit nested session lists, launch buttons, and legacy Friday pinned row', () => {
   const friday = makeTask({
     id: '_friday',
     title: '星期五',
@@ -177,14 +177,11 @@ test('FRIDAY 2.0 sidebar project rows omit nested session lists and launch butto
 
   const { container } = render(<SidebarTaskList projects={[]} selectedSession={null} searchFilter="" />);
 
-  // Project row does not render legacy nested sessions or session rename triggers.
+  // Project row does not render legacy nested sessions, session rename triggers, or top Friday shortcut row.
   assert.ok(screen.getByText('项目行不挂会话'));
   assert.equal(Boolean(screen.queryByText('原始会话名')), false);
   assert.equal(Boolean(container.querySelector('[data-sidebar-session-row]')), false);
   assert.equal(Boolean(screen.queryByLabelText('编辑会话标题')), false);
-
-  // Pinned Friday pill still opens Friday's session cleanly.
-  fireEvent.click(screen.getByTestId('friday-session-pill-sess-friday-high'));
-  assert.equal(mockTasksContext.workspaceActions.openTaskSession.mock.calls.length, 1);
-  assert.equal(mockTasksContext.workspaceActions.openTaskSession.mock.calls[0]?.[0]?.id, 'sess-friday-high');
+  assert.equal(screen.queryByTestId('sidebar-friday-row'), null);
+  assert.equal(screen.queryByTestId('friday-session-pill-sess-friday-high'), null);
 });

@@ -204,6 +204,55 @@ export function lookupAuthoritativeAgentMeta(
   return null;
 }
 
+function extractAgentIdFromStructuredKey(raw?: string | null): string | null {
+  const trimmed = raw?.trim();
+  if (!trimmed || !trimmed.startsWith('agent:')) return null;
+  const rest = trimmed.slice('agent:'.length);
+  const sep = rest.indexOf(':');
+  if (sep <= 0 || sep >= rest.length - 1) return null;
+  return rest.slice(sep + 1).trim() || null;
+}
+
+/**
+ * Returns true when a member / channel participant / DM peer resolves in `agentAvatarIndex`
+ * to an archived employee (`status === 'archived'`).
+ * Returns false when `index` is absent or the target has no archived record.
+ */
+export function isArchivedAgentTarget(
+  target: {
+    nodeId?: string | null;
+    agentId?: string | null;
+    taskId?: string | null;
+    sessionId?: string | null;
+    key?: string | null;
+    memberId?: string | null;
+  },
+  index?: AgentAvatarIndex | null,
+): boolean {
+  if (!index) return false;
+  const explicitAgentId =
+    target.agentId?.trim()
+    || extractAgentIdFromStructuredKey(target.key)
+    || extractAgentIdFromStructuredKey(target.memberId)
+    || null;
+  const meta = lookupAuthoritativeAgentMeta(
+    {
+      nodeId: target.nodeId,
+      agentId: explicitAgentId,
+      taskId: target.taskId,
+      sessionId: target.sessionId,
+    },
+    index,
+  );
+  if (meta?.status !== 'archived') return false;
+  const targetSessionLower = target.sessionId?.trim().toLowerCase() || '';
+  const metaSessionLower = meta.sessionId?.trim().toLowerCase() || '';
+  if (!explicitAgentId && targetSessionLower && metaSessionLower && targetSessionLower !== metaSessionLower) {
+    return false;
+  }
+  return true;
+}
+
 /** Looks up the authoritative 1..1025 Pokémon avatar ID for a local or remote agent/session/task. */
 export function lookupAuthoritativeAvatarPokemonId(
   target: {

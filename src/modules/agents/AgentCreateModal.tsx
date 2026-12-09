@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import { ChevronDown, ChevronRight, FileText } from 'lucide-react';
 
@@ -11,6 +11,7 @@ import {
 } from '@/modules/group-chat';
 import { useNodes } from '@/modules/nodes';
 import { useTasks } from '@/modules/tasks';
+import { api } from '@/shared/api';
 import { LOCAL_NODE_ID, normalizeNodeId } from '@/shared/nodeRouting';
 import type { LLMProvider } from '@/shared/types';
 import {
@@ -43,6 +44,21 @@ const PROVIDER_OPTIONS: Array<{ id: LLMProvider; label: string }> = [
   { id: 'codex', label: 'Codex' },
   { id: 'claude', label: 'Claude Code' },
 ];
+
+type NodeCliProviderId = 'agy' | 'claude' | 'codex';
+
+type AvailableProviderEntry = {
+  id: NodeCliProviderId;
+  label: string;
+  installed: boolean;
+  supported: boolean;
+};
+
+type AvailableProvidersPayload = {
+  nodeId?: string;
+  defaultProvider?: NodeCliProviderId;
+  providers?: AvailableProviderEntry[];
+};
 
 type SelectedProjectEntry = {
   projectId: string;
@@ -137,6 +153,10 @@ export default function AgentCreateModal({
   const [role, setRole] = useState<string>(initialRole);
   const [provider, setProvider] = useState<LLMProvider>('agy');
   const [hostNodeId, setHostNodeId] = useState<string>(initialNodeId);
+  const [providerInstalledMap, setProviderInstalledMap] = useState<Partial<Record<LLMProvider, boolean>> | null>(
+    null,
+  );
+  const providerProbeSeqRef = useRef(0);
   const [selectedProjects, setSelectedProjects] = useState<Record<string, SelectedProjectEntry>>(() =>
     defaultProjectId
       ? {
@@ -191,6 +211,49 @@ export default function AgentCreateModal({
       }),
     [effectiveRole, extraInstructions, globalTemplate?.content, matchedRoleTemplate?.content, name],
   );
+
+  useEffect(() => {
+    if (!open) return;
+    const seq = ++providerProbeSeqRef.current;
+    let cancelled = false;
+    setProviderInstalledMap(null);
+
+    const targetNode = normalizeNodeId(hostNodeId);
+    void (async () => {
+      try {
+        const response = await api.agents.availableProviders?.(targetNode);
+        if (cancelled || providerProbeSeqRef.current !== seq || !response?.ok) {
+          return;
+        }
+        const payload = (await response.json().catch(() => null)) as AvailableProvidersPayload | null;
+        if (cancelled || providerProbeSeqRef.current !== seq || !payload || !Array.isArray(payload.providers)) {
+          return;
+        }
+        const nextMap: Partial<Record<LLMProvider, boolean>> = {};
+        for (const entry of payload.providers) {
+          if (entry && typeof entry.id === 'string') {
+            nextMap[entry.id] = Boolean(entry.installed);
+          }
+        }
+        setProviderInstalledMap(nextMap);
+
+        const preferredFallback =
+          payload.defaultProvider && nextMap[payload.defaultProvider] !== false
+            ? payload.defaultProvider
+            : payload.providers.find((entry) => entry.installed)?.id ?? payload.defaultProvider;
+
+        if (preferredFallback) {
+          setProvider((current) => (nextMap[current] === false ? preferredFallback : current));
+        }
+      } catch {
+        // Older or offline nodes may not support /api/agents/available-providers: degrade gracefully.
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [hostNodeId, open]);
 
   if (!open) return null;
 
@@ -412,21 +475,38 @@ export default function AgentCreateModal({
                 <div className="grid grid-cols-3 gap-1">
                   {PROVIDER_OPTIONS.map((opt) => {
                     const selected = provider === opt.id;
+                    const uninstalled = providerInstalledMap?.[opt.id] === false;
                     return (
                       <button
                         key={opt.id}
                         type="button"
                         data-testid={`agent-create-provider-${opt.id}`}
                         aria-pressed={selected}
-                        onClick={() => setProvider(opt.id)}
-                        className={`flex h-8 items-center justify-center gap-1 rounded-md border px-1.5 text-[11px] font-medium transition-colors ${
-                          selected
-                            ? 'border-primary/70 bg-primary/15 text-foreground'
-                            : 'border-border/70 bg-background text-muted-foreground hover:bg-accent/60 hover:text-foreground'
+                        disabled={uninstalled}
+                        title={uninstalled ? `${opt.label} 在当前节点未安装` : opt.label}
+                        onClick={() => {
+                          if (!uninstalled) setProvider(opt.id);
+                        }}
+                        className={`flex min-h-8 flex-col items-center justify-center gap-0.5 rounded-md border px-1 py-1 text-[11px] font-medium transition-colors ${
+                          uninstalled
+                            ? 'cursor-not-allowed border-border/50 bg-muted/40 text-muted-foreground/55 opacity-60'
+                            : selected
+                              ? 'border-primary/70 bg-primary/15 text-foreground'
+                              : 'border-border/70 bg-background text-muted-foreground hover:bg-accent/60 hover:text-foreground'
                         }`}
                       >
-                        <LLMProviderLogo provider={opt.id} className="h-3 w-3 shrink-0" />
-                        <span className="truncate">{opt.id === 'claude' ? 'Claude' : opt.label}</span>
+                        <span className="flex max-w-full items-center justify-center gap-1">
+                          <LLMProviderLogo provider={opt.id} className="h-3 w-3 shrink-0" />
+                          <span className="truncate">{opt.id === 'claude' ? 'Claude' : opt.label}</span>
+                        </span>
+                        {uninstalled && (
+                          <span
+                            data-testid={`agent-create-provider-uninstalled-${opt.id}`}
+                            className="text-[9px] leading-none text-muted-foreground/80"
+                          >
+                            未安装
+                          </span>
+                        )}
                       </button>
                     );
                   })}
