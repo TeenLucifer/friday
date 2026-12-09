@@ -80,8 +80,13 @@ function readTaskAvatar(task: ExtendedWorkbenchTask): string | null {
 }
 
 function readTaskNodeId(task: ExtendedWorkbenchTask, fallbackNodeId: string): string {
+  const normalizedFallback = normalizeNodeId(fallbackNodeId);
   const raw = (task as { nodeId?: string | null }).nodeId;
-  return normalizeNodeId(raw ?? fallbackNodeId);
+  const normalizedRaw = raw && raw.trim() ? normalizeNodeId(raw) : '';
+  if (!normalizedRaw || (isRemoteNodeId(normalizedFallback) && normalizedRaw === LOCAL_NODE_ID)) {
+    return normalizedFallback;
+  }
+  return normalizedRaw;
 }
 
 type ProjectCapsuleCardProps = {

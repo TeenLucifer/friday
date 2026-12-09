@@ -11,7 +11,7 @@ import type {
 import { PokedexPanel, TeamBoard } from '@/modules/agents';
 import { CodeEditor } from '@/modules/code-editor';
 import { GroupChatPanel, useGroupChatOptional } from '@/modules/group-chat';
-import { useNodes } from '@/modules/nodes';
+import { NodePillSwitcher, useNodes } from '@/modules/nodes';
 import { QuotaBoardPanel } from '@/modules/sidebar';
 import { KanbanBoard, useTasks } from '@/modules/tasks';
 import type { TerminalFileLinkTarget } from '@/modules/shell';
@@ -26,7 +26,6 @@ import {
   PixelCloseIcon,
   PixelKanbanIcon,
   PixelPokeBallBrandMark,
-  PixelPokeBallIcon,
   PixelPokedexIcon,
   PixelQuotaIcon,
   PixelSearchIcon,
@@ -92,20 +91,10 @@ export const DockActionsProvider = DockActionsContext.Provider;
 
 /** Dockview content renderer for the single-page unified Workbench panel (Projects wall + Team wall). */
 export function KanbanDockPanel({ api }: IDockviewPanelProps) {
-  const { nodes, activeNodeId, setActiveNodeId } = useNodes();
+  const { activeNodeId, setActiveNodeId } = useNodes();
   const [searchQuery, setSearchQuery] = useState('');
   const normalizedActiveNodeId = normalizeNodeId(activeNodeId);
   const activeNodeFilterIds = useMemo(() => [normalizedActiveNodeId], [normalizedActiveNodeId]);
-
-  const orderedNodes = useMemo(() => {
-    const list = Array.isArray(nodes) ? [...nodes] : [];
-    return list.sort((a, b) => {
-      const aLocal = a.isLocal || normalizeNodeId(a.id) === LOCAL_NODE_ID;
-      const bLocal = b.isLocal || normalizeNodeId(b.id) === LOCAL_NODE_ID;
-      if (aLocal !== bLocal) return aLocal ? -1 : 1;
-      return (a.displayName || a.id).localeCompare(b.displayName || b.id, 'zh-CN');
-    });
-  }, [nodes]);
 
   return (
     <div
@@ -115,55 +104,20 @@ export function KanbanDockPanel({ api }: IDockviewPanelProps) {
         if (!api.isGroupActive) api.setActive();
       }}
     >
-      {/* Unified top bar: single-select node Tab strip (MAC / LINUX / WIN) + unified search box */}
+      {/* Unified top filter bar: single-select Poké Ball node pill switcher + unified search box */}
       <div
         data-testid="workbench-filter-bar"
-        className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border/70 bg-card/55 px-4"
+        className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border/70 bg-card/55 px-4 py-2"
       >
-        <div
-          role="tablist"
-          aria-label="节点切换"
-          data-testid="workbench-node-filters"
-          className="flex flex-wrap items-center gap-1 pt-1.5"
-        >
-          {orderedNodes.map((node) => {
-            const nid = normalizeNodeId(node.id);
-            const isRemote = isRemoteNodeId(nid);
-            const badge = formatPlatformBadge(node.platform, isRemote);
-            const isSelected = nid === normalizedActiveNodeId;
-            const label = node.displayName?.trim() || (isRemote ? nid : '本机');
-            return (
-              <button
-                key={nid}
-                type="button"
-                role="tab"
-                data-testid={`workbench-node-filter-${nid}`}
-                aria-selected={isSelected}
-                title={label}
-                onClick={() => setActiveNodeId(nid)}
-                className={`relative inline-flex h-8 items-center gap-1.5 rounded-t-md px-2.5 text-xs font-medium transition-colors ${
-                  isSelected
-                    ? 'bg-background/85 text-foreground'
-                    : 'text-muted-foreground hover:bg-muted/50 hover:text-foreground'
-                }`}
-              >
-                <PixelPokeBallIcon className="h-3 w-3 shrink-0" />
-                <span className="font-pixel text-[9px] uppercase leading-none">{badge}</span>
-                {label && label !== badge && (
-                  <span className="whitespace-nowrap text-[11px] font-normal opacity-85">{label}</span>
-                )}
-                {isSelected && (
-                  <span
-                    aria-hidden="true"
-                    className="absolute inset-x-1.5 bottom-0 h-[2px] rounded-full bg-primary"
-                  />
-                )}
-              </button>
-            );
-          })}
-        </div>
+        <NodePillSwitcher
+          selectedNodeId={normalizedActiveNodeId}
+          onSelectNode={setActiveNodeId}
+          ariaLabel="节点切换"
+          containerTestId="workbench-node-tabs"
+          testIdPrefix="workbench-node-filter"
+        />
 
-        <div className="relative my-1.5 w-56 max-w-full sm:w-64">
+        <div className="relative w-56 max-w-full sm:w-64">
           <PixelSearchIcon className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground/70" />
           <input
             type="text"
@@ -425,9 +379,62 @@ export function GroupChatDockPanel({ api, containerApi }: IDockviewPanelProps) {
   );
 }
 
+/** Per-node keepalive pane for a multi-machine plain shell tab so switching machines never kills running commands. */
+function PlainShellNodePane({
+  nodeId,
+  project,
+  isActive,
+  visible,
+  newSessionTrigger,
+  initialTerminalId,
+  onRegisterNodeKill,
+  onOpenNodeFile,
+}: {
+  nodeId: string;
+  project: Project;
+  isActive: boolean;
+  visible: boolean;
+  newSessionTrigger: number;
+  initialTerminalId: string;
+  onRegisterNodeKill: (nodeId: string, kill: () => void) => () => void;
+  onOpenNodeFile: (target: TerminalFileLinkTarget, sourceProject: Project, sourceNodeId: string) => void;
+}) {
+  const handleRegisterKill = useCallback(
+    (kill: () => void) => onRegisterNodeKill(nodeId, kill),
+    [nodeId, onRegisterNodeKill],
+  );
+  const handleOpenFile = useCallback(
+    (target: TerminalFileLinkTarget) => onOpenNodeFile(target, project, nodeId),
+    [nodeId, onOpenNodeFile, project],
+  );
+
+  return (
+    <div
+      data-testid={`shell-node-pane-${nodeId}`}
+      data-shell-active={visible ? 'true' : 'false'}
+      className={visible ? 'h-full w-full' : 'hidden h-full w-full'}
+    >
+      <WorkspaceErrorBoundary showDetails>
+        <WorkspaceTerminal
+          project={project}
+          session={null}
+          isActive={isActive && visible}
+          newSessionTrigger={newSessionTrigger}
+          initialTerminalId={initialTerminalId}
+          nodeId={nodeId}
+          isPlainShell
+          onRegisterKill={handleRegisterKill}
+          onOpenFile={handleOpenFile}
+        />
+      </WorkspaceErrorBoundary>
+    </div>
+  );
+}
+
 /** Dockview content renderer for interactive Agent CLI and plain shell terminals. */
 export function TerminalDockPanel({ api, params }: IDockviewPanelProps<TerminalDockParams>) {
   const { tasks: activeTasks, localFridayTask, activeNodeId, getNodeSnapshot } = useTasks();
+  const { nodes } = useNodes();
   // Tracks whether this tab is the visible active panel in its dock group so focus stays scoped.
   const [isActive, setIsActive] = useState(() => api.isActive && api.isVisible);
 
@@ -450,11 +457,46 @@ export function TerminalDockPanel({ api, params }: IDockviewPanelProps<TerminalD
   const activeSessionId = params.session?.id ?? boundSession?.id ?? null;
   const activeSessionProvider = params.session?.provider ?? boundSession?.provider ?? params.initialProvider ?? null;
 
+  const isPlainShell = params.isPlainShell === true;
   const panelNodeId = normalizeNodeId(params.nodeId);
+  const [activeShellNodeId, setActiveShellNodeId] = useState<string>(panelNodeId);
+  const [mountedShellNodes, setMountedShellNodes] = useState<string[]>(() => [panelNodeId]);
+
+  const handleSwitchShellNode = useCallback((nextNodeId: string) => {
+    const normalized = normalizeNodeId(nextNodeId);
+    setActiveShellNodeId(normalized);
+    setMountedShellNodes((prev) => (prev.includes(normalized) ? prev : [...prev, normalized]));
+  }, []);
+
+  const shellProjectsByNode = useMemo(() => {
+    const map = new Map<string, Project>();
+    if (!isPlainShell) return map;
+    for (const nid of mountedShellNodes) {
+      if (nid === panelNodeId) {
+        map.set(nid, params.project);
+        continue;
+      }
+      const snapshot = getNodeSnapshot?.(nid);
+      const root = snapshot?.workbenchRoot?.trim() || '';
+      const nodeInfo = nodes.find((node) => normalizeNodeId(node.id) === nid);
+      const displayName =
+        nodeInfo?.displayName?.trim()
+        || nodeInfo?.name?.trim()
+        || (isRemoteNodeId(nid) ? nid : '本机');
+      map.set(nid, {
+        projectId: snapshot?.workbenchProjectId || `workbench-${nid}`,
+        displayName,
+        path: root,
+        fullPath: root,
+      });
+    }
+    return map;
+  }, [getNodeSnapshot, isPlainShell, mountedShellNodes, nodes, panelNodeId, params.project]);
+
   const resolvedTaskId = (() => {
     const explicit = params.taskId?.trim();
     if (explicit) return explicit;
-    if (params.isPlainShell || !activeSessionId) return null;
+    if (isPlainShell || !activeSessionId) return null;
     if (panelNodeId === LOCAL_NODE_ID && localFridayTask?.sessions.some((s) => s.id === activeSessionId)) {
       return '_friday';
     }
@@ -482,6 +524,7 @@ export function TerminalDockPanel({ api, params }: IDockviewPanelProps<TerminalD
   );
 
   const localKillRef = useRef<(() => void) | null>(null);
+  const shellKillsByNodeRef = useRef<Map<string, () => void>>(new Map());
 
   const handleRegisterKill = useCallback(
     (kill: () => void) => {
@@ -497,6 +540,27 @@ export function TerminalDockPanel({ api, params }: IDockviewPanelProps<TerminalD
     [api.id, params],
   );
 
+  const handleRegisterShellNodeKill = useCallback((nid: string, kill: () => void) => {
+    shellKillsByNodeRef.current.set(nid, kill);
+    return () => {
+      if (shellKillsByNodeRef.current.get(nid) === kill) {
+        shellKillsByNodeRef.current.delete(nid);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!isPlainShell) return undefined;
+    const killAll = () => {
+      const kills = Array.from(shellKillsByNodeRef.current.values());
+      shellKillsByNodeRef.current.clear();
+      for (const kill of kills) {
+        kill();
+      }
+    };
+    return params.onRegisterKill?.(api.id, killAll);
+  }, [api.id, isPlainShell, params]);
+
   const handleStopBackgroundProcess = useCallback(() => {
     const kill = localKillRef.current;
     localKillRef.current = null;
@@ -511,6 +575,13 @@ export function TerminalDockPanel({ api, params }: IDockviewPanelProps<TerminalD
     [params],
   );
 
+  const handleOpenShellNodeFile = useCallback(
+    (target: TerminalFileLinkTarget, sourceProject: Project, sourceNodeId: string) => {
+      params.onOpenFile?.(target, sourceProject, sourceNodeId);
+    },
+    [params],
+  );
+
   return (
     <div
       className="flex h-full w-full flex-col overflow-hidden bg-card"
@@ -519,31 +590,61 @@ export function TerminalDockPanel({ api, params }: IDockviewPanelProps<TerminalD
         params.onPanelFocus?.(api.id);
       }}
     >
-      {resolvedTaskId && (
+      {isPlainShell && (
+        <div
+          data-testid="shell-node-toolbar"
+          className="flex shrink-0 items-center justify-between gap-2 border-b border-border/60 bg-card/55 px-3 py-1.5"
+        >
+          <NodePillSwitcher
+            selectedNodeId={activeShellNodeId}
+            onSelectNode={handleSwitchShellNode}
+            ariaLabel="终端机器切换"
+            containerTestId="shell-node-switcher"
+            testIdPrefix="shell-node-filter"
+          />
+        </div>
+      )}
+      {!isPlainShell && resolvedTaskId && (
         <WorkspaceTaskContextBar
           taskId={resolvedTaskId}
           nodeId={panelNodeId}
           sessionId={activeSessionId}
           sessionProvider={activeSessionProvider}
-          onStopProcess={!params.isPlainShell ? handleStopBackgroundProcess : undefined}
+          onStopProcess={handleStopBackgroundProcess}
         />
       )}
       <div className="min-h-0 flex-1 overflow-hidden">
-        <WorkspaceErrorBoundary showDetails>
-          <WorkspaceTerminal
-            project={params.project}
-            session={params.session}
-            isActive={isActive}
-            newSessionTrigger={params.newSessionTrigger}
-            initialTerminalId={params.terminalId}
-            nodeId={params.nodeId}
-            initialProvider={params.initialProvider}
-            isPlainShell={params.isPlainShell}
-            onSessionIdentified={handleSessionIdentified}
-            onRegisterKill={handleRegisterKill}
-            onOpenFile={handleOpenFile}
-          />
-        </WorkspaceErrorBoundary>
+        {isPlainShell ? (
+          mountedShellNodes.map((nid) => (
+            <PlainShellNodePane
+              key={nid}
+              nodeId={nid}
+              project={shellProjectsByNode.get(nid) ?? params.project}
+              isActive={isActive}
+              visible={nid === activeShellNodeId}
+              newSessionTrigger={params.newSessionTrigger}
+              initialTerminalId={`${params.terminalId || api.id}:${nid}`}
+              onRegisterNodeKill={handleRegisterShellNodeKill}
+              onOpenNodeFile={handleOpenShellNodeFile}
+            />
+          ))
+        ) : (
+          <WorkspaceErrorBoundary showDetails>
+            <WorkspaceTerminal
+              project={params.project}
+              session={params.session}
+              isActive={isActive}
+              newSessionTrigger={params.newSessionTrigger}
+              initialTerminalId={params.terminalId}
+              nodeId={params.nodeId}
+              initialProvider={params.initialProvider}
+              isPlainShell={false}
+              onSessionIdentified={handleSessionIdentified}
+              onRegisterKill={handleRegisterKill}
+              onOpenFile={handleOpenFile}
+            />
+          </WorkspaceErrorBoundary>
+        )}
       </div>
     </div>
   );

@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { RefreshCw } from 'lucide-react';
 
+import { NodePillSwitcher, useNodes } from '@/modules/nodes';
 import { useQuotaSnapshot } from '@/modules/sidebar/hooks/useQuotaSnapshot';
 import {
   formatBalanceMeta,
@@ -13,7 +14,7 @@ import {
   sortQuotaItems,
   type QuotaBarTone,
 } from '@/modules/sidebar/utils/quotaFormat';
-import { formatPlatformBadge, isRemoteNodeId } from '@/shared/nodeRouting';
+import { formatPlatformBadge, isRemoteNodeId, normalizeNodeId } from '@/shared/nodeRouting';
 import { PixelQuotaIcon } from '@/shared/ui';
 import type {
   ProviderQuotaSnapshot,
@@ -268,6 +269,8 @@ function ProviderQuotaCard({
 
 /** Wide-screen Dockview panel displaying live Coding Agent quota snapshots (AGY / Codex / Claude). */
 export default function QuotaBoardPanel() {
+  const { nodes, activeNodeId, setActiveNodeId } = useNodes();
+  const normalizedActiveNodeId = normalizeNodeId(activeNodeId);
   const { data, isLoading, isRefreshing, error, refresh } = useQuotaSnapshot({
     autoFetch: true,
     silent: false,
@@ -285,22 +288,17 @@ export default function QuotaBoardPanel() {
     [items],
   );
 
-  const nodeBadges = useMemo(() => {
-    const seen = new Set<string>();
-    const badges: string[] = [];
-    for (const item of sortedItems) {
-      const badge = formatPlatformBadge(item.platform, isRemoteNodeId(item.nodeId));
-      if (!seen.has(badge)) {
-        seen.add(badge);
-        badges.push(badge);
-      }
-    }
-    return badges;
-  }, [sortedItems]);
+  const visibleItems = useMemo(
+    () => sortedItems.filter((item) => normalizeNodeId(item.nodeId) === normalizedActiveNodeId),
+    [normalizedActiveNodeId, sortedItems],
+  );
+
+  const activeNodeLabel = useMemo(() => {
+    const matched = nodes.find((node) => normalizeNodeId(node.id) === normalizedActiveNodeId);
+    return matched?.displayName?.trim() || (isRemoteNodeId(normalizedActiveNodeId) ? normalizedActiveNodeId : '本机');
+  }, [nodes, normalizedActiveNodeId]);
 
   const updatedLabel = formatRelativeUpdatedAt(data?.queriedAt, nowMs);
-  const lowestPercent = data?.lowestRemainingPercent ?? null;
-  const isLowQuota = typeof lowestPercent === 'number' && Number.isFinite(lowestPercent) && lowestPercent < 20;
 
   return (
     <div
@@ -315,31 +313,13 @@ export default function QuotaBoardPanel() {
             <h1 className="text-sm font-semibold tracking-tight text-foreground">额度</h1>
           </div>
 
-          {nodeBadges.length > 0 && (
-            <div className="flex items-center gap-1" data-testid="quota-board-node-badges">
-              {nodeBadges.map((badge) => (
-                <span
-                  key={badge}
-                  className="font-pixel rounded-[2px] border border-border/60 bg-muted/60 px-1.5 py-0.5 text-[9px] leading-none text-muted-foreground"
-                >
-                  {badge}
-                </span>
-              ))}
-            </div>
-          )}
-
-          {isLowQuota && (
-            <span
-              data-testid="quota-board-low-pill"
-              className={`rounded-[3px] px-1.5 py-0.5 text-[11px] font-medium tabular-nums leading-none ${
-                lowestPercent < 10
-                  ? 'bg-rose-500/15 text-rose-600 dark:text-rose-400'
-                  : 'bg-amber-500/15 text-amber-600 dark:text-amber-400'
-              }`}
-            >
-              最低剩余 {Math.max(0, Math.round(lowestPercent))}%
-            </span>
-          )}
+          <NodePillSwitcher
+            selectedNodeId={normalizedActiveNodeId}
+            onSelectNode={setActiveNodeId}
+            ariaLabel="按节点筛选额度"
+            testIdPrefix="quota-node-filter"
+            containerTestId="quota-board-node-switcher"
+          />
         </div>
 
         <div className="flex items-center gap-2.5">
@@ -404,19 +384,21 @@ export default function QuotaBoardPanel() {
                 重试
               </button>
             </div>
-          ) : sortedItems.length === 0 ? (
+          ) : visibleItems.length === 0 ? (
             <div
               data-testid="quota-empty-state"
               className="flex h-44 items-center justify-center text-xs text-muted-foreground"
             >
-              暂未检测到可用的 Coding Agent 额度信息
+              {sortedItems.length > 0
+                ? `当前节点（${activeNodeLabel}）暂无支持额度查询的 Coding Agent 通道`
+                : '暂未检测到可用的 Coding Agent 额度信息'}
             </div>
           ) : (
             <div
               data-testid="quota-board-grid"
               className="grid grid-cols-1 items-start gap-4 lg:grid-cols-2 xl:grid-cols-3"
             >
-              {sortedItems.map((item) => (
+              {visibleItems.map((item) => (
                 <ProviderQuotaCard
                   key={`${item.provider}:${item.nodeId}`}
                   item={item}

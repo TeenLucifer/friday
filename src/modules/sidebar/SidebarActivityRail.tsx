@@ -143,7 +143,6 @@ function SidebarActivityRail({
   activeMode,
   sidebarVisible,
   activeDockPanel = null,
-  lowestQuotaPercent = null,
   onSelectMode,
   onOpenQuotaBoard,
   onOpenPokedexBoard,
@@ -163,13 +162,6 @@ function SidebarActivityRail({
   const isTasksActive = activeRailItem === 'tasks';
   const isQuotaActive = activeRailItem === 'quota';
   const isPokedexActive = activeRailItem === 'pokedex';
-  const isQuotaLow = typeof lowestQuotaPercent === 'number'
-    && Number.isFinite(lowestQuotaPercent)
-    && lowestQuotaPercent < 20;
-  const isQuotaCritical = isQuotaLow && lowestQuotaPercent < 10;
-  const quotaTitle = isQuotaLow
-    ? `额度（最低剩余 ${Math.max(0, Math.round(lowestQuotaPercent))}%）`
-    : '额度';
 
   return (
     <nav
@@ -218,22 +210,12 @@ function SidebarActivityRail({
         <RailIconButton
           testId="rail-mode-quota"
           label="额度"
-          title={quotaTitle}
+          title="额度"
           active={isQuotaActive}
           activeBarTestId="rail-active-bar-quota"
           onClick={() => onOpenQuotaBoard?.()}
         >
           <PixelQuotaIcon className="h-4 w-4" />
-          {isQuotaLow && (
-            <span
-              aria-hidden="true"
-              data-testid="rail-quota-alert-dot"
-              data-severity={isQuotaCritical ? 'critical' : 'warning'}
-              className={`absolute right-1 top-1 h-1.5 w-1.5 rounded-full ring-1 ring-background ${
-                isQuotaCritical ? 'bg-rose-500' : 'bg-amber-500'
-              }`}
-            />
-          )}
         </RailIconButton>
 
         <RailIconButton

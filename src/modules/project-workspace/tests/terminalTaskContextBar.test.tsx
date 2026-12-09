@@ -160,7 +160,7 @@ vi.mock('@/modules/agents', async (importOriginal) => {
   };
 });
 
-vi.mock('@/modules/nodes', () => ({
+vi.mock('@/modules/nodes/NodesContext', () => ({
   useNodes: () => {
     const [activeNodeId, setLocalActiveNodeId] = useState(() => harness.activeNodeId);
     useEffect(() => {
@@ -227,22 +227,35 @@ vi.mock('@/modules/tasks/context/TasksContext', () => ({
     selectedTaskId: 'task-alpha',
     setSelectedTaskId: vi.fn(),
     setFocusedTask: vi.fn(),
-    getNodeSnapshot: () => ({
-      tasks: [TASK_ALPHA, TASK_BETA],
-      availableRepos: [
-        { name: 'adas-repo', path: '/Users/dev/workbench/adas-repo', projectId: 'p-adas' },
-        { name: 'claudecodeui', path: '/Users/dev/workbench/claudecodeui', projectId: 'p-ui' },
-      ],
-      workbenchRoot: '/Users/dev/workbench',
-      workbenchProjectId: 'mac-wb',
-      repoGitSummaries: {
-        'adas-repo': { branch: 'main', added: 2, modified: 1, deleted: 0, total: 3 },
-        claudecodeui: { branch: 'main', added: 0, modified: 5, deleted: 0, total: 5 },
-      },
-      isLoading: false,
-      error: null,
-      isOffline: false,
-    }),
+    getNodeSnapshot: (nodeId?: string) => (
+      nodeId === 'win-1'
+        ? {
+            tasks: [],
+            availableRepos: [],
+            workbenchRoot: 'D:/workbench',
+            workbenchProjectId: 'win-wb',
+            repoGitSummaries: {},
+            isLoading: false,
+            error: null,
+            isOffline: false,
+          }
+        : {
+            tasks: [TASK_ALPHA, TASK_BETA],
+            availableRepos: [
+              { name: 'adas-repo', path: '/Users/dev/workbench/adas-repo', projectId: 'p-adas' },
+              { name: 'claudecodeui', path: '/Users/dev/workbench/claudecodeui', projectId: 'p-ui' },
+            ],
+            workbenchRoot: '/Users/dev/workbench',
+            workbenchProjectId: 'mac-wb',
+            repoGitSummaries: {
+              'adas-repo': { branch: 'main', added: 2, modified: 1, deleted: 0, total: 3 },
+              claudecodeui: { branch: 'main', added: 0, modified: 5, deleted: 0, total: 5 },
+            },
+            isLoading: false,
+            error: null,
+            isOffline: false,
+          }
+    ),
     activeRepoDrawer: null,
     openRepoDrawer: vi.fn(),
     toggleRepoDrawer: vi.fn(),
@@ -288,24 +301,40 @@ vi.mock('@/modules/project-workspace/WorkspaceTerminal', () => {
   function MockWorkspaceTerminal({
     project,
     session,
+    isActive,
     initialTerminalId,
+    nodeId,
     isPlainShell,
     onRegisterKill,
   }: {
     project: Project;
     session?: { id: string } | null;
+    isActive?: boolean;
     initialTerminalId?: string;
+    nodeId?: string;
     isPlainShell?: boolean;
     onRegisterKill?: (kill: () => void) => () => void;
   }) {
     useEffect(() => {
       if (!onRegisterKill) return undefined;
-      const key = isPlainShell ? 'plain' : (session?.id || initialTerminalId || 'unknown');
+      const key = isPlainShell
+        ? (nodeId && nodeId !== 'local' ? `plain:${nodeId}` : 'plain')
+        : (session?.id || initialTerminalId || 'unknown');
       const spy = vi.fn();
       harness.killSpiesByTerminalId.set(key, spy);
       return onRegisterKill(spy);
-    }, [initialTerminalId, isPlainShell, onRegisterKill, session?.id]);
-    return <div data-testid="mock-terminal">{project.displayName}</div>;
+    }, [initialTerminalId, isPlainShell, nodeId, onRegisterKill, session?.id]);
+    return (
+      <div
+        data-testid="mock-terminal"
+        data-node-id={nodeId ?? 'local'}
+        data-terminal-id={initialTerminalId ?? ''}
+        data-project-path={project.fullPath || project.path}
+        data-active={isActive ? 'true' : 'false'}
+      >
+        {project.displayName}
+      </div>
+    );
   }
   return { default: MockWorkspaceTerminal };
 });
@@ -900,14 +929,15 @@ test('FRIDAY pixel home watermark renders dynamic online nodes and navigates to 
     expect(harness.dockApi?.panels[0]?.id).toBe('kanban');
     expect(harness.dockApi?.panels[0]?.title).toBe('工作台');
 
-    // Unified top bar: single-select node Tab strip (no "全部" multi-select button) + unified search forwards to BOTH boards.
+    // Unified top bar: single-select Poké Ball node pill switcher (no "全部" multi-select button) + unified search forwards to BOTH boards.
     expect(screen.queryByTestId('workbench-node-filter-all')).toBeNull();
-    const nodeTabList = screen.getByTestId('workbench-node-filters');
+    const nodeTabList = screen.getByTestId('workbench-node-tabs');
     expect(nodeTabList.getAttribute('role')).toBe('tablist');
     const localTab = screen.getByTestId('workbench-node-filter-local');
     const winTab = screen.getByTestId('workbench-node-filter-win-1');
     expect(localTab.getAttribute('role')).toBe('tab');
     expect(winTab.getAttribute('role')).toBe('tab');
+    expect(localTab.querySelector('[data-pixel-icon="pokeball"]')).toBeTruthy();
     expect(localTab.getAttribute('aria-selected')).toBe('true');
     expect(winTab.getAttribute('aria-selected')).toBe('false');
     expect(screen.getByTestId('mock-kanban-board').getAttribute('data-nodes')).toBe('local');
@@ -1182,4 +1212,105 @@ test('QuotaBoardDockTab and PokedexBoardDockTab match DockviewDefaultTab native 
     unmount();
     expect(dispose).toHaveBeenCalledTimes(1);
   }
+});
+
+test('Plain shell tab renders NodePillSwitcher toolbar, lazily keeps per-node PTYs alive across switches, omits toolbar on Agent terminals, and kills all mounted PTYs on close', () => {
+  harness.nodes = [
+    { id: 'local', name: 'MacBook Air', displayName: 'MacBook Air', platform: 'darwin', status: 'online', isLocal: true },
+    { id: 'win-1', name: 'Win工作机', displayName: 'Win工作机', platform: 'win32', status: 'online', isLocal: false },
+  ];
+
+  render(
+    <PaletteOpsProvider>
+      <WorkspaceMain
+        projects={[MAC_PROJECT]}
+        selectedProject={MAC_PROJECT}
+        selectedSession={null}
+        isMobile={false}
+        onMenuClick={vi.fn()}
+        isLoading={false}
+        onShowSettings={vi.fn()}
+        newSessionTrigger={0}
+        onProjectSelect={vi.fn()}
+        onProjectsRefresh={vi.fn()}
+        onRenameSession={vi.fn(async () => true)}
+      />
+    </PaletteOpsProvider>,
+  );
+
+  // Open an Agent session terminal AND a plain shell terminal.
+  act(() => {
+    harness.registeredWorkspaceActions?.openTaskSession(
+      { provider: 'agy', id: 'sess-alpha', label: '主对话' },
+      'adas-repo',
+      'task-alpha',
+      'local',
+    );
+    harness.registeredWorkspaceActions?.launchTaskTerminal({
+      taskId: 'task-alpha',
+      isPlainShell: true,
+      nodeId: 'local',
+    });
+  });
+
+  // Agent session terminal must NOT render shell-node-toolbar.
+  const agentPanelEl = screen.getByTestId('dock-panel-terminal-session:sess-alpha');
+  expect(within(agentPanelEl).queryByTestId('shell-node-toolbar')).toBeNull();
+
+  // Plain shell panel renders shell-node-toolbar with NodePillSwitcher and initially mounts only `local`.
+  const plainPanelRecord = harness.dockApi?.panels.find(
+    (p) => p.component === 'terminal' && p.params?.isPlainShell === true,
+  );
+  expect(plainPanelRecord).toBeTruthy();
+  const plainPanelEl = screen.getByTestId(`dock-panel-terminal-${plainPanelRecord!.id}`);
+  expect(within(plainPanelEl).getByTestId('shell-node-toolbar')).toBeTruthy();
+  expect(within(plainPanelEl).getByTestId('shell-node-switcher')).toBeTruthy();
+
+  const localPill = within(plainPanelEl).getByTestId('shell-node-filter-local');
+  const winPill = within(plainPanelEl).getByTestId('shell-node-filter-win-1');
+  expect(localPill.getAttribute('aria-selected')).toBe('true');
+  expect(winPill.getAttribute('aria-selected')).toBe('false');
+  expect(within(plainPanelEl).getByTestId('shell-node-pane-local').getAttribute('data-shell-active')).toBe('true');
+  expect(within(plainPanelEl).queryByTestId('shell-node-pane-win-1')).toBeNull();
+
+  // Switching to WIN lazily mounts win-1 while keeping local mounted (hidden, NOT unmounted) and moving focus to win-1.
+  fireEvent.click(winPill);
+  expect(winPill.getAttribute('aria-selected')).toBe('true');
+  expect(localPill.getAttribute('aria-selected')).toBe('false');
+
+  const localPane = within(plainPanelEl).getByTestId('shell-node-pane-local');
+  const winPane = within(plainPanelEl).getByTestId('shell-node-pane-win-1');
+  expect(localPane.className).toContain('hidden');
+  expect(winPane.className).not.toContain('hidden');
+
+  const localTerm = within(localPane).getByTestId('mock-terminal');
+  const winTerm = within(winPane).getByTestId('mock-terminal');
+  expect(localTerm.getAttribute('data-active')).toBe('false');
+  expect(winTerm.getAttribute('data-active')).toBe('true');
+  expect(winTerm.getAttribute('data-node-id')).toBe('win-1');
+  expect(winTerm.getAttribute('data-project-path')).toBe('D:/workbench');
+  expect(localTerm.getAttribute('data-terminal-id')).toMatch(/:local$/);
+  expect(winTerm.getAttribute('data-terminal-id')).toMatch(/:win-1$/);
+
+  const localKill = harness.killSpiesByTerminalId.get('plain');
+  const winKill = harness.killSpiesByTerminalId.get('plain:win-1');
+  expect(localKill).toBeTruthy();
+  expect(winKill).toBeTruthy();
+  expect(localKill).toHaveBeenCalledTimes(0);
+  expect(winKill).toHaveBeenCalledTimes(0);
+
+  // Switching back to MAC restores local visibility without killing WIN PTY.
+  fireEvent.click(localPill);
+  expect(localPane.className).not.toContain('hidden');
+  expect(winPane.className).toContain('hidden');
+  expect(localTerm.getAttribute('data-active')).toBe('true');
+  expect(winTerm.getAttribute('data-active')).toBe('false');
+  expect(winKill).toHaveBeenCalledTimes(0);
+
+  // Closing the plain shell tab kills ALL mounted node PTYs (both local and win-1).
+  act(() => {
+    harness.dockApi?.removePanel(plainPanelRecord!.id);
+  });
+  expect(localKill).toHaveBeenCalledTimes(1);
+  expect(winKill).toHaveBeenCalledTimes(1);
 });

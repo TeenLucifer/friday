@@ -1465,3 +1465,68 @@ test('Kanban archived drawer cards display 已结项 badge and dimmed project av
   assert.equal(badge.textContent, '已结项');
   assert.ok(card.querySelector('[data-avatar-archived="true"]'));
 });
+
+test('KanbanBoard keeps remote-node projects visible when proxied /api/tasks payloads return task.nodeId="local"', () => {
+  const winProjA = {
+    ...(makeBoardTask({
+      id: 'win-proj-alpha',
+      title: 'Win 训练流水线',
+      status: 'in_progress',
+    }) as unknown as Record<string, unknown>),
+    nodeId: 'local',
+  } as unknown as WorkbenchTask;
+
+  const winProjB = {
+    ...(makeBoardTask({
+      id: 'win-proj-beta',
+      title: 'Win 模型推理验证',
+      status: 'todo',
+    }) as unknown as Record<string, unknown>),
+    nodeId: 'local',
+  } as unknown as WorkbenchTask;
+
+  mockNodesList = [
+    { id: 'local', name: 'MacBook', displayName: 'MacBook', status: 'online', isLocal: true, platform: 'darwin' },
+    { id: 'win-1', name: 'Win工作机', displayName: 'Win工作机', status: 'online', isLocal: false, platform: 'win32' },
+  ];
+
+  // Case 1: activeNodeId is 'win-1' and tasks come from proxied /api/nodes/win-1/proxy/api/tasks with nodeId: 'local'.
+  mockTasksContext = {
+    ...createContext([winProjA, winProjB]),
+    activeNodeId: 'win-1',
+  };
+
+  const { rerender } = render(
+    <KanbanBoard embedded externalSelectedNodeIds={['win-1']} />,
+  );
+
+  assert.equal(screen.getByTestId('kanban-embedded-count').textContent, '2');
+  assert.ok(document.querySelector('[data-kanban-card="win-proj-alpha"]'));
+  assert.ok(document.querySelector('[data-kanban-card="win-proj-beta"]'));
+
+  // Case 2: activeNodeId stays 'local' while getNodeSnapshot('win-1') returns proxied tasks carrying nodeId: 'local'.
+  const localProj = {
+    ...(makeBoardTask({
+      id: 'mac-proj',
+      title: 'Mac 本地项目',
+      status: 'in_progress',
+    }) as unknown as Record<string, unknown>),
+    nodeId: 'local',
+  } as unknown as WorkbenchTask;
+
+  mockTasksContext = {
+    ...createContext([localProj]),
+    activeNodeId: 'local',
+    getNodeSnapshot: (nodeId: string) =>
+      nodeId === 'win-1'
+        ? { tasks: [winProjA, winProjB] }
+        : { tasks: [localProj] },
+  } as MockTasksContextValue;
+
+  rerender(<KanbanBoard embedded externalSelectedNodeIds={['win-1']} />);
+
+  assert.equal(screen.getByTestId('kanban-embedded-count').textContent, '2');
+  assert.ok(document.querySelector('[data-kanban-card="win-proj-alpha"]'));
+  assert.ok(document.querySelector('[data-kanban-card="win-proj-beta"]'));
+  assert.equal(document.querySelector('[data-kanban-card="mac-proj"]'), null);
+});

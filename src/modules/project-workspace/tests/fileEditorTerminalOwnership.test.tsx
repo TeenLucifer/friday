@@ -58,6 +58,7 @@ const lifecycle = vi.hoisted(() => ({
 
 vi.mock('@/shared/context/ThemeContext', () => ({ useTheme: () => ({ isDarkMode: true }) }));
 vi.mock('@/modules/nodes', () => ({
+  NodePillSwitcher: () => null,
   useNodes: () => ({
     nodes: [
       { id: 'local', name: '本机', displayName: '本机', status: 'online', isLocal: true },

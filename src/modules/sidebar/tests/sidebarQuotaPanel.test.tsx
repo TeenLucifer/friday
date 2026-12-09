@@ -19,6 +19,13 @@ import {
 import type { ProviderQuotaSnapshot, QuotaResponse } from '@/shared/types';
 
 const mockQuotaGet = vi.fn();
+const mockSetActiveNodeId = vi.fn();
+let mockActiveNodeId = 'local';
+let mockNodes = [
+  { id: 'local', displayName: 'MacBook', isLocal: true, status: 'online' as const, platform: 'darwin' },
+  { id: 'win-1', displayName: 'Win 工作机', isLocal: false, status: 'online' as const, platform: 'win32' },
+  { id: 'linux-1', displayName: 'Linux 小新', isLocal: false, status: 'online' as const, platform: 'linux' },
+];
 
 vi.mock('@/shared/api', async (importOriginal) => {
   const actual = (await importOriginal()) as Record<string, unknown>;
@@ -33,15 +40,22 @@ vi.mock('@/shared/api', async (importOriginal) => {
   };
 });
 
-vi.mock('@/modules/nodes', () => ({
+vi.mock('@/modules/nodes/NodesContext', () => ({
   useNodes: () => ({
-    nodes: [{ id: 'local', displayName: 'MacBook', isLocal: true, status: 'online', platform: 'darwin' }],
-    activeNodeId: 'local',
-    activeNode: { id: 'local', displayName: 'MacBook', isLocal: true, status: 'online', platform: 'darwin' },
-    setActiveNodeId: vi.fn(),
+    nodes: mockNodes,
+    activeNodeId: mockActiveNodeId,
+    activeNode: mockNodes.find((n) => n.id === mockActiveNodeId) ?? mockNodes[0],
+    setActiveNodeId: (nextId: string) => {
+      mockSetActiveNodeId(nextId);
+      mockActiveNodeId = nextId;
+    },
     refreshNodes: vi.fn(),
   }),
-  NodeManagerModal: () => null,
+  NodesProvider: ({ children }: { children: unknown }) => children,
+}));
+
+vi.mock('@/modules/nodes/NodeManagerModal', () => ({
+  default: () => null,
 }));
 
 vi.mock('@/modules/group-chat', async (importOriginal) => {
@@ -187,6 +201,13 @@ function buildSampleQuotaResponse(nowMs: number): QuotaResponse {
 
 beforeEach(() => {
   mockQuotaGet.mockReset();
+  mockSetActiveNodeId.mockReset();
+  mockActiveNodeId = 'local';
+  mockNodes = [
+    { id: 'local', displayName: 'MacBook', isLocal: true, status: 'online', platform: 'darwin' },
+    { id: 'win-1', displayName: 'Win 工作机', isLocal: false, status: 'online', platform: 'win32' },
+    { id: 'linux-1', displayName: 'Linux 小新', isLocal: false, status: 'online', platform: 'linux' },
+  ];
   resetQuotaStoreForTests();
 });
 
@@ -324,7 +345,7 @@ test('QuotaBoardPanel renders wide-screen responsive grid, full AGY group info, 
     .mockResolvedValueOnce(makeJsonResponse(initialPayload))
     .mockResolvedValueOnce(makeJsonResponse(refreshedPayload));
 
-  render(<QuotaBoardPanel />);
+  const { rerender } = render(<QuotaBoardPanel />);
 
   await waitFor(() => {
     assert.ok(screen.getByTestId('quota-provider-section-agy-local'));
@@ -333,17 +354,29 @@ test('QuotaBoardPanel renders wide-screen responsive grid, full AGY group info, 
   // Verify initial fetch used scope=all without refresh=1.
   assert.deepEqual(mockQuotaGet.mock.calls[0]?.[0], { scope: 'all', refresh: undefined });
 
-  // Verify toolbar metadata: node badges (MAC, WIN), low-quota pill, updated label.
+  // Verify toolbar uses shared single-select NodePillSwitcher (replaces old static node badges), with local first then remote sorted by displayName.
   const panel = screen.getByTestId('quota-board-panel');
   const grid = screen.getByTestId('quota-board-grid');
   assert.ok(grid.className.includes('lg:grid-cols-2'));
   assert.ok(grid.className.includes('xl:grid-cols-3'));
-  assert.ok(within(screen.getByTestId('quota-board-node-badges')).getByText('MAC'));
-  assert.ok(within(screen.getByTestId('quota-board-node-badges')).getByText('WIN'));
-  assert.equal(screen.getByTestId('quota-board-low-pill').textContent, '最低剩余 15%');
+  assert.equal(screen.queryByTestId('quota-board-node-badges'), null);
+  const switcher = screen.getByTestId('quota-board-node-switcher');
+  assert.equal(switcher.getAttribute('role'), 'tablist');
+  const nodeTabs = within(switcher).getAllByRole('tab');
+  assert.deepEqual(
+    nodeTabs.map((tab) => tab.getAttribute('data-testid')),
+    ['quota-node-filter-local', 'quota-node-filter-linux-1', 'quota-node-filter-win-1'],
+  );
+  assert.equal(screen.getByTestId('quota-node-filter-local').getAttribute('aria-selected'), 'true');
+  assert.equal(screen.getByTestId('quota-node-filter-win-1').getAttribute('aria-selected'), 'false');
+  assert.ok(screen.getByTestId('quota-node-filter-local').textContent?.includes('MAC'));
+  assert.ok(screen.getByTestId('quota-node-filter-local').textContent?.includes('MacBook'));
+  assert.ok(screen.getByTestId('quota-node-filter-linux-1').textContent?.includes('LINUX'));
+  assert.ok(screen.getByTestId('quota-node-filter-win-1').textContent?.includes('WIN'));
+  assert.equal(screen.queryByTestId('quota-board-low-pill'), null);
   assert.equal(screen.getByTestId('quota-updated-at').textContent, '更新于 刚刚');
 
-  // Verify canonical card order: AGY -> Codex -> Claude (MAC) -> Claude (WIN).
+  // Verify canonical card order filtered to active 'local' node: AGY -> Codex -> Claude (MAC), excluding WIN card.
   const sectionIds = Array.from(panel.querySelectorAll('section[data-provider]')).map((el) =>
     el.getAttribute('data-testid'),
   );
@@ -351,8 +384,8 @@ test('QuotaBoardPanel renders wide-screen responsive grid, full AGY group info, 
     'quota-provider-section-agy-local',
     'quota-provider-section-codex-local',
     'quota-provider-section-claude-local',
-    'quota-provider-section-claude-win-1',
   ]);
+  assert.equal(screen.queryByTestId('quota-provider-section-claude-win-1'), null);
 
   // Verify AGY full non-truncated group headings, descriptions, and color tones.
   const agySection = screen.getByTestId('quota-provider-section-agy-local');
@@ -386,6 +419,15 @@ test('QuotaBoardPanel renders wide-screen responsive grid, full AGY group info, 
   assert.ok(within(claudeMac).getByText('deepseek-flash'));
   assert.ok(within(claudeMac).getByText('¥51.89'));
 
+  // Switch to WIN node via NodePillSwitcher -> filters to WIN cards only (never renders low-quota pill).
+  fireEvent.click(screen.getByTestId('quota-node-filter-win-1'));
+  assert.deepEqual(mockSetActiveNodeId.mock.calls.at(-1), ['win-1']);
+  rerender(<QuotaBoardPanel />);
+
+  assert.equal(screen.getByTestId('quota-node-filter-win-1').getAttribute('aria-selected'), 'true');
+  assert.equal(screen.queryByTestId('quota-provider-section-agy-local'), null);
+  assert.equal(screen.queryByTestId('quota-board-low-pill'), null);
+
   // Verify Claude WIN unsupported muted state strips query params from endpoint and uses WIN badge.
   const claudeWin = screen.getByTestId('quota-provider-section-claude-win-1');
   assert.equal(screen.getByTestId('quota-platform-badge-claude-win-1').textContent, 'WIN');
@@ -393,6 +435,15 @@ test('QuotaBoardPanel renders wide-screen responsive grid, full AGY group info, 
   assert.ok(within(claudeWin).getByText('中转站未提供余额查询接口'));
   assert.ok(within(claudeWin).getByText('relay.example.com'));
   assert.equal(claudeWin.textContent?.includes('should-hide'), false);
+
+  // Switch to Linux node with zero quota items -> displays concise node-specific empty state.
+  fireEvent.click(screen.getByTestId('quota-node-filter-linux-1'));
+  rerender(<QuotaBoardPanel />);
+  assert.ok(screen.getByTestId('quota-empty-state').textContent?.includes('Linux 小新'));
+
+  // Switch back to local node and test manual refresh.
+  fireEvent.click(screen.getByTestId('quota-node-filter-local'));
+  rerender(<QuotaBoardPanel />);
 
   // Clicking manual refresh calls api.quota.get({ scope: 'all', refresh: true }) and updates view.
   await act(async () => {
@@ -512,7 +563,7 @@ test('QuotaBoardPanel renders unconfigured, auth_expired, error states and suppo
   assert.deepEqual(mockQuotaGet.mock.calls[1]?.[0], { scope: 'all', refresh: true });
 });
 
-test('SidebarActivityRail opens QuotaBoard via onOpenQuotaBoard, highlights when activeDockPanel=quota-board, and shows low-quota dot only when < 20', () => {
+test('SidebarActivityRail opens QuotaBoard via onOpenQuotaBoard, highlights when activeDockPanel=quota-board, and never renders low-quota alert dot or suffix', () => {
   const onSelectMode = vi.fn();
   const onOpenQuotaBoard = vi.fn();
   const onOpenPokedexBoard = vi.fn();
@@ -533,6 +584,7 @@ test('SidebarActivityRail opens QuotaBoard via onOpenQuotaBoard, highlights when
   );
 
   assert.equal(screen.queryByTestId('rail-quota-alert-dot'), null);
+  assert.equal(screen.getByTestId('rail-mode-quota').getAttribute('title'), '额度');
   assert.equal(screen.queryByTestId('rail-active-bar-quota'), null);
 
   fireEvent.click(screen.getByTestId('rail-mode-quota'));
@@ -553,6 +605,7 @@ test('SidebarActivityRail opens QuotaBoard via onOpenQuotaBoard, highlights when
     />,
   );
   assert.equal(screen.queryByTestId('rail-quota-alert-dot'), null);
+  assert.equal(screen.getByTestId('rail-mode-quota').getAttribute('title'), '额度');
   assert.equal(screen.queryByTestId('rail-active-bar-quota'), null);
 
   rerender(
@@ -568,9 +621,8 @@ test('SidebarActivityRail opens QuotaBoard via onOpenQuotaBoard, highlights when
       onToggleSidebar={noop}
     />,
   );
-  const warnDot = screen.getByTestId('rail-quota-alert-dot');
-  assert.equal(warnDot.getAttribute('data-severity'), 'warning');
-  assert.equal(screen.getByTestId('rail-mode-quota').getAttribute('title'), '额度（最低剩余 19%）');
+  assert.equal(screen.queryByTestId('rail-quota-alert-dot'), null);
+  assert.equal(screen.getByTestId('rail-mode-quota').getAttribute('title'), '额度');
   assert.ok(screen.getByTestId('rail-active-bar-quota'));
 
   rerender(
@@ -586,8 +638,8 @@ test('SidebarActivityRail opens QuotaBoard via onOpenQuotaBoard, highlights when
       onToggleSidebar={noop}
     />,
   );
-  const critDot = screen.getByTestId('rail-quota-alert-dot');
-  assert.equal(critDot.getAttribute('data-severity'), 'critical');
+  assert.equal(screen.queryByTestId('rail-quota-alert-dot'), null);
+  assert.equal(screen.getByTestId('rail-mode-quota').getAttribute('title'), '额度');
   assert.ok(screen.getByTestId('rail-active-bar-quota'));
   // Strict single-selection mutual exclusion: when quota-board is active, tasks/pokedex are NOT active even if drawer is expanded.
   assert.equal(screen.getByTestId('rail-mode-quota').getAttribute('aria-pressed'), 'true');
