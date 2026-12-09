@@ -70,3 +70,36 @@
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   font-size: 0.85em;
 }
+
+/* Tiptap inline-mention composer surface & placeholder styling */
+.friday-tiptap-editor p {
+  margin: 0;
+}
+
+.friday-tiptap-editor p + p {
+  margin-top: 0.125rem;
+}
+
+.friday-tiptap-editor p.is-editor-empty:first-child::before {
+  content: attr(data-placeholder);
+  float: left;
+  height: 0;
+  color: hsl(var(--muted-foreground) / 0.75);
+  pointer-events: none;
+}
+
+.friday-tiptap-mention-pill {
+  margin-inline: 1px;
+  vertical-align: baseline;
+}
+
+.friday-tiptap-mention-node-tag {
+  font-size: 8px;
+  line-height: 1;
+  opacity: 0.8;
+}
+
+.friday-bubble-mention-pill {
+  margin-inline: 1px;
+  vertical-align: baseline;
+}

@@ -1,4 +1,4 @@
-import { memo, useEffect, useRef, useState } from 'react';
+import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import type { ComponentProps, ReactNode } from 'react';
 import {
   AlertTriangle,
@@ -36,6 +36,10 @@ import {
 } from '@/modules/group-chat/context/GroupChatContext';
 import { PokeBallAvatar, PokemonAvatar, readAvatarPokemonId } from '@/modules/group-chat/GroupChatAvatar';
 import '@/modules/group-chat/groupChatMarkdown.css';
+import {
+  createRehypeInlineMentionsPlugin,
+  partitionInlineAndFallbackMentions,
+} from '@/modules/group-chat/inlineMentionMarkdown';
 import { preprocessMathMarkdown } from '@/modules/group-chat/mathMarkdown';
 import {
   getPokemonAvatarById,
@@ -343,10 +347,12 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
 
   const dmTaskId = isOwner ? '_friday' : message.taskId?.trim() || null;
   const targetNodeId = isOwner ? (message.nodeId?.trim() || LOCAL_NODE_ID) : message.nodeId;
+  const messageAgentId = (message as GroupMessage & { agentId?: string | null }).agentId?.trim() || null;
   const authoritativeAgentMeta = !isUser && !isSystem
     ? lookupAuthoritativeAgentMeta(
         {
           nodeId: targetNodeId,
+          agentId: messageAgentId,
           taskId: isOwner ? '_friday' : message.taskId,
           sessionId: message.sessionId,
         },
@@ -357,8 +363,13 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
   const cleanParticipantName = participantNameFallback?.trim() || null;
   const rawSenderName = message.senderName?.trim() || '';
   const cleanOwnerSession = ownerSessionLabel?.trim() || '';
+  const hydratedOwnerParticipantName =
+    isOwner && cleanParticipantName && cleanParticipantName !== '_friday' && cleanParticipantName !== '星期五'
+      ? cleanParticipantName
+      : null;
   const senderDisplayName = isOwner
     ? authoritativeName
+      || hydratedOwnerParticipantName
       || (rawSenderName && rawSenderName !== '星期五'
         ? (/^星期五\s*[·-]/.test(rawSenderName) ? formatOwnerDisplayName(rawSenderName) : rawSenderName)
         : formatOwnerDisplayName(cleanOwnerSession))
@@ -428,14 +439,37 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
     ? resolveNodeMachineBadge(targetNodeId, message.nodeName, effectiveMentionContext.nodes)
     : null;
 
+  const isPureImageMessageCheck = !isReport && (
+    (Array.isArray(message.attachments) && message.attachments.some((a) => a.kind === 'image'))
+    || message.artifacts.some((artifact) => isImageArtifactPath(artifact))
+  ) && message.content.trim() === '[图片]';
+  const markdownTargetForMentions = isPureImageMessageCheck
+    ? ''
+    : isReport
+      ? (message.conclusion ?? '')
+      : message.content;
+
+  const { fallbackBadges } = useMemo(
+    () => partitionInlineAndFallbackMentions(markdownTargetForMentions, mentionBadges),
+    [markdownTargetForMentions, mentionBadges],
+  );
+
+  const bodyRehypePlugins = useMemo(
+    () =>
+      mentionBadges.length > 0
+        ? [...(REHYPE_PLUGINS ?? []), createRehypeInlineMentionsPlugin(mentionBadges, isUser)]
+        : REHYPE_PLUGINS,
+    [isUser, mentionBadges],
+  );
+
   const renderStructuredMentionStrip = () => {
-    if (mentionBadges.length === 0) return null;
+    if (fallbackBadges.length === 0) return null;
     return (
       <div
         data-testid={`group-message-mentions-${message.id}`}
         className="mb-1.5 flex flex-wrap items-center gap-1"
       >
-        {mentionBadges.map((badge) => (
+        {fallbackBadges.map((badge) => (
           <span
             key={badge.id}
             data-testid={`group-message-mention-badge-${badge.id}`}
@@ -766,7 +800,7 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
                 testId="group-message-body"
               >
                 <div className={GROUP_MARKDOWN_PROSE_CLASS}>
-                  <ReactMarkdown remarkPlugins={REMARK_PLUGINS} rehypePlugins={REHYPE_PLUGINS as never}>
+                  <ReactMarkdown remarkPlugins={REMARK_PLUGINS} rehypePlugins={bodyRehypePlugins as never}>
                     {preprocessMathMarkdown(message.content)}
                   </ReactMarkdown>
                 </div>
@@ -994,7 +1028,7 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
                     testId="group-report-conclusion"
                   >
                     <div className={GROUP_MARKDOWN_PROSE_CLASS}>
-                      <ReactMarkdown remarkPlugins={REMARK_PLUGINS} rehypePlugins={REHYPE_PLUGINS}>
+                      <ReactMarkdown remarkPlugins={REMARK_PLUGINS} rehypePlugins={bodyRehypePlugins as never}>
                         {preprocessMathMarkdown(message.conclusion)}
                       </ReactMarkdown>
                     </div>
@@ -1011,7 +1045,7 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
               testId="group-message-body"
             >
               <div className={GROUP_MARKDOWN_PROSE_CLASS}>
-                <ReactMarkdown remarkPlugins={REMARK_PLUGINS} rehypePlugins={REHYPE_PLUGINS as never}>
+                <ReactMarkdown remarkPlugins={REMARK_PLUGINS} rehypePlugins={bodyRehypePlugins as never}>
                   {preprocessMathMarkdown(message.content)}
                 </ReactMarkdown>
               </div>

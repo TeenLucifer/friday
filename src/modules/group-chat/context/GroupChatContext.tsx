@@ -1,5 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
+import type { JSONContent } from '@tiptap/core';
 
 import {
   buildAgentAvatarIndex,
@@ -115,12 +116,15 @@ export type SelectedComposerMention = {
 };
 
 export type ChannelComposerDraft = {
+  /** Authoritative Tiptap rich inline-mention document JSON when edited via GroupChatTiptapEditor. */
+  doc?: JSONContent | null;
   text: string;
   pendingImages: PendingChatImage[];
   mentions: SelectedComposerMention[];
 };
 
 export const EMPTY_CHANNEL_DRAFT: ChannelComposerDraft = {
+  doc: null,
   text: '',
   pendingImages: [],
   mentions: [],
@@ -128,6 +132,14 @@ export const EMPTY_CHANNEL_DRAFT: ChannelComposerDraft = {
 
 export type GroupChatDraftsContextValue = {
   draftsByChannel: Record<string, ChannelComposerDraft>;
+  setChannelDraftDocument: (
+    channelId: string,
+    payload: {
+      doc: JSONContent | null;
+      text: string;
+      mentions: SelectedComposerMention[];
+    },
+  ) => void;
   setChannelDraftText: (channelId: string, updater: string | ((prev: string) => string)) => void;
   setChannelDraftImages: (
     channelId: string,
@@ -202,6 +214,40 @@ function GroupChatDraftsProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     draftsByChannelRef.current = draftsByChannel;
   }, [draftsByChannel]);
+
+  const setChannelDraftDocument = useCallback(
+    (
+      channelId: string,
+      payload: {
+        doc: JSONContent | null;
+        text: string;
+        mentions: SelectedComposerMention[];
+      },
+    ) => {
+      const normalizedId = channelId.trim() || GROUP_MAIN_CHANNEL_ID;
+      setDraftsByChannel((prev) => {
+        const current = prev[normalizedId] ?? EMPTY_CHANNEL_DRAFT;
+        const isEmptyText = payload.text === '';
+        const isEmptyMentions = payload.mentions.length === 0;
+        if (isEmptyText && isEmptyMentions && current.pendingImages.length === 0) {
+          if (!(normalizedId in prev)) return prev;
+          const rest = { ...prev };
+          delete rest[normalizedId];
+          return rest;
+        }
+        return {
+          ...prev,
+          [normalizedId]: {
+            ...current,
+            doc: isEmptyText && isEmptyMentions ? null : payload.doc,
+            text: payload.text,
+            mentions: payload.mentions,
+          },
+        };
+      });
+    },
+    [],
+  );
 
   const setChannelDraftText = useCallback(
     (channelId: string, updater: string | ((prev: string) => string)) => {
@@ -324,12 +370,20 @@ function GroupChatDraftsProvider({ children }: { children: ReactNode }) {
   const value = useMemo<GroupChatDraftsContextValue>(
     () => ({
       draftsByChannel,
+      setChannelDraftDocument,
       setChannelDraftText,
       setChannelDraftImages,
       setChannelDraftMentions,
       clearChannelDraft,
     }),
-    [clearChannelDraft, draftsByChannel, setChannelDraftImages, setChannelDraftMentions, setChannelDraftText],
+    [
+      clearChannelDraft,
+      draftsByChannel,
+      setChannelDraftDocument,
+      setChannelDraftImages,
+      setChannelDraftMentions,
+      setChannelDraftText,
+    ],
   );
 
   return (

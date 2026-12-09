@@ -1,5 +1,6 @@
 import {
   isArchivedAgentTarget,
+  lookupAuthoritativeAgentMeta,
   normalizeAvatarNodeId,
   type AgentAvatarIndex,
 } from '@/modules/group-chat/agentAvatarIndex';
@@ -253,7 +254,19 @@ export function groupSessionMembersByTask(
     const nodeId = normalizeNodeId(member.nodeId);
     const groupKey = `${nodeId}:${taskId}`;
     const isOwner = member.role === 'owner' || taskId === COORDINATOR_TASK_ID;
-    const taskTitle = isOwner ? '星期五' : (member.taskTitle?.trim() || taskId);
+    const authMeta = lookupAuthoritativeAgentMeta(
+      {
+        nodeId,
+        agentId: memberWithMeta.agentId,
+        taskId: isOwner ? COORDINATOR_TASK_ID : taskId,
+        sessionId: member.sessionId,
+      },
+      agentAvatarIndex,
+    );
+    const authoritativeName = authMeta?.name?.trim() || null;
+    const taskTitle = isOwner
+      ? (authoritativeName || '星期五')
+      : (member.taskTitle?.trim() || taskId);
     const nodeName = member.nodeName?.trim() || (nodeId === LOCAL_NODE_ID ? '本机' : nodeId);
     if (member.nodeName?.trim() && !nodeNameByNodeId.has(nodeId)) {
       nodeNameByNodeId.set(nodeId, member.nodeName.trim());
@@ -266,11 +279,11 @@ export function groupSessionMembersByTask(
     if (seenSessionKeys.has(sessionKey)) continue;
     seenSessionKeys.add(sessionKey);
 
-    const displayName = member.sessionLabel?.trim() || taskTitle;
+    const displayName = authoritativeName || member.sessionLabel?.trim() || taskTitle;
     const sessionItem: SessionMemberItem = {
       key: sessionKey,
       memberId: member.memberId?.trim() || undefined,
-      agentId: memberWithMeta.agentId?.trim() || null,
+      agentId: memberWithMeta.agentId?.trim() || authMeta?.id?.trim() || null,
       agentRole: memberWithMeta.agentRole?.trim() || null,
       taskId,
       taskTitle,
@@ -328,13 +341,21 @@ export function groupSessionMembersByTask(
     const groupKey = `${nodeId}:${taskId}`;
     if (groupMap.has(groupKey)) continue;
     const isOwner = task.role === 'owner' || taskId === COORDINATOR_TASK_ID;
-    const taskTitle = isOwner ? '星期五' : (task.taskTitle?.trim() || taskId);
+    const authMeta = lookupAuthoritativeAgentMeta(
+      { nodeId, taskId: isOwner ? COORDINATOR_TASK_ID : taskId },
+      agentAvatarIndex,
+    );
+    const authoritativeName = authMeta?.name?.trim() || null;
+    const taskTitle = isOwner
+      ? (authoritativeName || '星期五')
+      : (authoritativeName || task.taskTitle?.trim() || taskId);
     const nodeName = task.nodeName?.trim() || (nodeId === LOCAL_NODE_ID ? '本机' : nodeId);
     if (task.nodeName?.trim() && !nodeNameByNodeId.has(nodeId)) {
       nodeNameByNodeId.set(nodeId, task.nodeName.trim());
     }
     const placeholderItem: SessionMemberItem = {
       key: `unassigned:${groupKey}`,
+      agentId: authMeta?.id?.trim() || null,
       taskId,
       taskTitle,
       nodeId,
@@ -342,7 +363,7 @@ export function groupSessionMembersByTask(
       sessionId: null,
       provider: null,
       repos: Array.isArray(task.repos) ? task.repos : [],
-      displayName: taskTitle,
+      displayName: authoritativeName || taskTitle,
       isOwner,
       isUnassignedTask: true,
       status: 'offline',
@@ -417,14 +438,16 @@ export function groupSessionMembersByTask(
     const agentKey = item.agentId?.trim() ? `${normNode}:${item.agentId.trim()}` : '';
     const sessionKey = item.sessionId?.trim() ? `${normNode}:${item.sessionId.trim().toLowerCase()}` : '';
     if (seenCandidateKeys.has(item.key)) return;
-    if (agentKey && seenCandidateAgentKeys.has(agentKey)) return;
-    if (sessionKey && seenCandidateSessionKeys.has(sessionKey)) return;
-    seenCandidateKeys.add(item.key);
-    if (agentKey) seenCandidateAgentKeys.add(agentKey);
-    if (sessionKey) seenCandidateSessionKeys.add(sessionKey);
-    if (item.isOwner) {
-      ownerNodesWithCandidate.add(normNode);
+    if (!item.isUnassignedTask) {
+      if (agentKey && seenCandidateAgentKeys.has(agentKey)) return;
+      if (sessionKey && seenCandidateSessionKeys.has(sessionKey)) return;
+      if (agentKey) seenCandidateAgentKeys.add(agentKey);
+      if (sessionKey) seenCandidateSessionKeys.add(sessionKey);
+      if (item.isOwner) {
+        ownerNodesWithCandidate.add(normNode);
+      }
     }
+    seenCandidateKeys.add(item.key);
     rawDmCandidates.push(item);
   };
 
@@ -465,7 +488,7 @@ export function groupSessionMembersByTask(
       if (isOwner && !cleanSessionId && ownerNodesWithCandidate.has(normNode)) continue;
 
       const displayName = meta.name?.trim() || cleanId;
-      const taskTitle = isOwner ? '星期五' : (meta.primaryProjectTitle?.trim() || displayName);
+      const taskTitle = isOwner ? displayName : (meta.primaryProjectTitle?.trim() || displayName);
       const nodeName =
         meta.nodeName?.trim()
         || nodeNameByNodeId.get(normNode)

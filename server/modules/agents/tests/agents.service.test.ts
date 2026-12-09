@@ -1534,4 +1534,64 @@ describe('FRIDAY 2.0 agents module (legacy backfill, workspace files, CRUD & rem
       fs.rmSync(root, { recursive: true, force: true });
     }
   });
+
+  it('updateAgent syncs name & role into workspace AGENTS.md profile header while preserving custom body and non-template files', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'friday-agents-md-sync-'));
+    const { db, agentsRepository, tasksRepository } = createMemoryRepos();
+    try {
+      const service = createAgentsService({
+        workbenchRoot: root,
+        agentsRepository,
+        tasksRepository,
+        nodeName: 'Mac-Hub',
+        broadcast: () => undefined,
+        listAllPtySnapshots: () => [],
+      });
+
+      const created = await service.createAgent({
+        id: 'eng-rename',
+        name: '杰尼龟前端',
+        role: '工程全栈',
+        provider: 'agy',
+        avatarPokemonId: 7,
+      });
+
+      const agentsMdPath = path.join(created.workspaceDir, 'AGENTS.md');
+      const customNote = '\n## 自定义补充守则\n\n- 严禁覆盖这条手写规则\n';
+      const initialContent = fs.readFileSync(agentsMdPath, 'utf8');
+      assert.ok(initialContent.startsWith('# Agent 档案：杰尼龟前端（`eng-rename`）'));
+      assert.ok(initialContent.includes('- **职能分类**：`工程全栈`'));
+      fs.writeFileSync(agentsMdPath, `${initialContent}${customNote}`, 'utf8');
+
+      await service.updateAgent('eng-rename', {
+        name: '固拉多 · 主力',
+        role: '算法全栈',
+      });
+
+      const updatedContent = fs.readFileSync(agentsMdPath, 'utf8');
+      const lines = updatedContent.split('\n');
+      assert.equal(lines[0], '# Agent 档案：固拉多 · 主力（`eng-rename`）');
+      assert.ok(updatedContent.includes('- **职能分类**：`算法全栈`'));
+      assert.equal(updatedContent.includes('- **职能分类**：`工程全栈`'), false);
+      assert.ok(updatedContent.includes('严禁覆盖这条手写规则'));
+
+      // Custom hand-written AGENTS.md not starting with `# Agent 档案：` must remain completely untouched.
+      const customAgent = await service.createAgent({
+        id: 'custom-doc-agent',
+        name: '旧名字',
+        role: '工程全栈',
+        provider: 'agy',
+        avatarPokemonId: 25,
+      });
+      const customAgentsMdPath = path.join(customAgent.workspaceDir, 'AGENTS.md');
+      const handWritten = '# My Hand-Written Guide\n\n- **职能分类**：`不可动`\n';
+      fs.writeFileSync(customAgentsMdPath, handWritten, 'utf8');
+
+      await service.updateAgent('custom-doc-agent', { name: '新名字', role: '项目验收' });
+      assert.equal(fs.readFileSync(customAgentsMdPath, 'utf8'), handWritten);
+    } finally {
+      db.close();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
 });

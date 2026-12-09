@@ -1,6 +1,7 @@
 import { useState } from 'react';
 
 import {
+  isArchivedAgentTarget,
   lookupAuthoritativeAvatarPokemonId,
   type AgentAvatarIndex,
 } from '@/modules/group-chat/agentAvatarIndex';
@@ -36,7 +37,7 @@ import {
   type PokemonAvatarSpec,
 } from '@/modules/group-chat/pokemonAvatars';
 import { getPokemonChineseName } from '@/modules/group-chat/pokemonChineseNames';
-import { normalizeNodeId } from '@/shared/nodeRouting';
+import { COORDINATOR_TASK_ID, isRemoteNodeId, normalizeNodeId } from '@/shared/nodeRouting';
 import type { GroupChannelParticipant, GroupChannelSummary, GroupMemberRecord } from '@/shared/types';
 
 export type AvatarSize = 'xs' | 'sm' | 'md' | 'lg' | 'xl';
@@ -870,7 +871,239 @@ export function ProjectAvatar({
   );
 }
 
-/** Renders the avatar for a channel row or header: golden League Emblem for Main Work Group (`group`), customizable Kanto Gym Badge / Pokémon for Project Groups, single Pokémon (User ↔ Agent), or staggered dual-Pokémon for any 2-Agent DM, with custom `avatarPokemonId` priority and live presence badges. */
+type GroupMosaicTile = {
+  key: string;
+  src: string;
+  alt: string;
+  isPokemon: boolean;
+};
+
+function rankMemberActivity(member: GroupMemberRecord): number {
+  if (member.busy || member.state === 'running') return 0;
+  if (member.alive || member.state === 'idle') return 1;
+  if (member.state === 'external_locked') return 2;
+  return 3;
+}
+
+function collectGroupMosaicTiles(
+  channel: GroupChannelSummary,
+  members?: readonly GroupMemberRecord[],
+  agentAvatarIndex?: AgentAvatarIndex | null,
+): GroupMosaicTile[] {
+  const isMainGroup = channel.id === 'group';
+  const tiles: GroupMosaicTile[] = [];
+  const seenKeys = new Set<string>();
+
+  const pushUniqueTile = (tile: GroupMosaicTile) => {
+    if (tiles.length >= 4 || seenKeys.has(tile.key)) return;
+    seenKeys.add(tile.key);
+    tiles.push(tile);
+  };
+
+  if (isMainGroup) {
+    const rawMembers = Array.isArray(members) ? [...members] : [];
+    const activeMembers = rawMembers.filter((m) => {
+      const mWithMeta = m as GroupMemberRecord & { agentId?: string | null };
+      return !isArchivedAgentTarget(
+        {
+          nodeId: m.nodeId,
+          agentId: mWithMeta.agentId,
+          taskId: m.taskId,
+          sessionId: m.sessionId,
+          key: m.memberId,
+        },
+        agentAvatarIndex,
+      );
+    });
+    const candidateMembers = activeMembers.length > 0 ? activeMembers : rawMembers;
+    candidateMembers.sort((a, b) => {
+      const aOwner = a.role === 'owner' || a.taskId === COORDINATOR_TASK_ID ? 0 : 1;
+      const bOwner = b.role === 'owner' || b.taskId === COORDINATOR_TASK_ID ? 0 : 1;
+      if (aOwner !== bOwner) return aOwner - bOwner;
+      if (aOwner === 0 && bOwner === 0) {
+        const aRemote = isRemoteNodeId(a.nodeId) ? 1 : 0;
+        const bRemote = isRemoteNodeId(b.nodeId) ? 1 : 0;
+        if (aRemote !== bRemote) return aRemote - bRemote;
+      }
+      const aRank = rankMemberActivity(a);
+      const bRank = rankMemberActivity(b);
+      if (aRank !== bRank) return aRank - bRank;
+      const msgDiff = (b.messageCount ?? 0) - (a.messageCount ?? 0);
+      if (msgDiff !== 0) return msgDiff;
+      return (a.sessionLabel || a.taskTitle || a.memberId).localeCompare(
+        b.sessionLabel || b.taskTitle || b.memberId,
+        'zh-CN',
+      );
+    });
+
+    for (const member of candidateMembers) {
+      if (tiles.length >= 4) break;
+      const mWithMeta = member as GroupMemberRecord & {
+        agentId?: string | null;
+        avatarPokemonId?: number | null;
+      };
+      const normNode = normalizeNodeId(member.nodeId);
+      const dedupeKey = mWithMeta.agentId?.trim()
+        ? `agent:${normNode}:${mWithMeta.agentId.trim()}`
+        : `member:${normNode}:${member.taskId}:${member.sessionId || member.memberId}`;
+      const authoritativeId = lookupAuthoritativeAvatarPokemonId(
+        {
+          nodeId: member.nodeId,
+          agentId: mWithMeta.agentId,
+          taskId: member.taskId,
+          sessionId: member.sessionId,
+        },
+        agentAvatarIndex,
+      );
+      const pokemonId = authoritativeId ?? readAvatarPokemonId(mWithMeta);
+      const label = member.sessionLabel || member.taskTitle || member.memberId;
+      const spec =
+        getPokemonAvatarById(pokemonId)
+        ?? getPokemonAvatarForTask(member.taskId, member.nodeId, label, member.sessionId);
+      pushUniqueTile({
+        key: dedupeKey,
+        src: spec.src,
+        alt: label || spec.name,
+        isPokemon: true,
+      });
+    }
+
+    if (tiles.length > 0) {
+      return tiles;
+    }
+  }
+
+  // Project group (or main group fallback when `members` was omitted): build from channel.participants.
+  const allAiParticipants = channel.participants.filter((p) => p.kind !== 'user');
+  const activeAiParticipants = allAiParticipants.filter((p) => {
+    const pWithMeta = p as GroupChannelParticipant & { agentId?: string | null };
+    return !isArchivedAgentTarget(
+      {
+        nodeId: p.nodeId,
+        agentId: pWithMeta.agentId,
+        taskId: p.taskId,
+        sessionId: p.sessionId,
+        key: p.key,
+      },
+      agentAvatarIndex,
+    );
+  });
+  const aiParticipants = activeAiParticipants.length > 0 ? activeAiParticipants : allAiParticipants;
+  const sortedAi = [...aiParticipants].sort((a, b) => {
+    const aPm = (a as GroupChannelParticipant & { memberRole?: string | null }).memberRole === 'pm' ? 0 : 1;
+    const bPm = (b as GroupChannelParticipant & { memberRole?: string | null }).memberRole === 'pm' ? 0 : 1;
+    return aPm - bPm;
+  });
+
+  for (const participant of sortedAi) {
+    if (tiles.length >= 4) break;
+    const pWithMeta = participant as GroupChannelParticipant & { agentId?: string | null };
+    const normNode = normalizeNodeId(participant.nodeId);
+    const dedupeKey = pWithMeta.agentId?.trim()
+      ? `agent:${normNode}:${pWithMeta.agentId.trim()}`
+      : `participant:${normNode}:${participant.taskId || ''}:${participant.sessionId || participant.key}`;
+    const pokemonId = resolveParticipantAvatarPokemonId(participant, members, agentAvatarIndex);
+    const label = participant.sessionLabel || participant.label || participant.taskTitle || '';
+    const spec =
+      getPokemonAvatarById(pokemonId)
+      ?? getPokemonAvatarForTask(participant.taskId, participant.nodeId, label, participant.sessionId);
+    pushUniqueTile({
+      key: dedupeKey,
+      src: spec.src,
+      alt: label || spec.name,
+      isPokemon: true,
+    });
+  }
+
+  // Ensure a 1-AI project group with a user participant renders as a 2-tile mosaic (never confused with 1v1 DM).
+  if (!isMainGroup && tiles.length === 1) {
+    const userParticipant = channel.participants.find((p) => p.kind === 'user');
+    if (userParticipant) {
+      pushUniqueTile({
+        key: 'user:local',
+        src: USER_AVATAR_SRC,
+        alt: userParticipant.label || '老板',
+        isPokemon: false,
+      });
+    }
+  }
+
+  return tiles;
+}
+
+function GroupMosaicAvatar({
+  tiles,
+  label,
+  size = 'md',
+  dimmed = false,
+}: {
+  tiles: readonly GroupMosaicTile[];
+  label?: string;
+  size?: AvatarSize;
+  dimmed?: boolean;
+}) {
+  const dims = SIZE_CLASSES[size];
+  const dimmedClass = dimmed ? 'opacity-65 grayscale' : '';
+
+  const renderTile = (tile: GroupMosaicTile, tileBoxClass: string) => (
+    <span
+      key={tile.key}
+      data-mosaic-tile={tile.key}
+      className={`inline-flex items-center justify-center overflow-hidden ${tileBoxClass}`}
+    >
+      <img
+        src={tile.src}
+        alt={tile.alt}
+        loading="lazy"
+        decoding="async"
+        style={tile.isPokemon ? { imageRendering: 'pixelated' } : undefined}
+        className={
+          tile.isPokemon
+            ? 'h-full w-full select-none object-contain'
+            : 'h-full w-full select-none rounded-[2px] object-cover'
+        }
+      />
+    </span>
+  );
+
+  return (
+    <span
+      aria-hidden="true"
+      data-avatar-kind="group-mosaic"
+      data-mosaic-count={tiles.length}
+      data-avatar-archived={dimmed ? 'true' : 'false'}
+      title={label}
+      className={`inline-flex shrink-0 items-center justify-center overflow-hidden rounded-[6px] border border-border/70 bg-muted/65 p-[2px] transition-[filter,opacity] ${dims.box} ${dimmedClass}`}
+    >
+      {tiles.length === 1 ? (
+        <span className="flex h-full w-full items-center justify-center">
+          {renderTile(tiles[0], 'h-full w-full')}
+        </span>
+      ) : tiles.length === 2 ? (
+        <span className="grid h-full w-full grid-cols-2 place-items-center gap-px">
+          {renderTile(tiles[0], 'h-full w-full')}
+          {renderTile(tiles[1], 'h-full w-full')}
+        </span>
+      ) : tiles.length === 3 ? (
+        <span className="flex h-full w-full flex-col items-center justify-center gap-px">
+          <span className="flex h-[48%] w-full items-center justify-center">
+            {renderTile(tiles[0], 'h-full w-1/2')}
+          </span>
+          <span className="grid h-[48%] w-full grid-cols-2 place-items-center gap-px">
+            {renderTile(tiles[1], 'h-full w-full')}
+            {renderTile(tiles[2], 'h-full w-full')}
+          </span>
+        </span>
+      ) : (
+        <span className="grid h-full w-full grid-cols-2 grid-rows-2 place-items-center gap-px">
+          {tiles.slice(0, 4).map((tile) => renderTile(tile, 'h-full w-full'))}
+        </span>
+      )}
+    </span>
+  );
+}
+
+/** Renders the avatar for a channel row or header: IM-style member mosaic (1–4 tiles) for groups with ProjectAvatar fallback, single Pokémon (User ↔ Agent), or staggered dual-Pokémon for any 2-Agent DM, with custom `avatarPokemonId` priority and live presence badges. */
 export function GroupChannelAvatar({
   channel,
   members,
@@ -894,12 +1127,26 @@ export function GroupChannelAvatar({
   const dims = SIZE_CLASSES[size];
   if (display.avatarMode === 'group') {
     const isMainGroup = channel.id === 'group';
-    const resolvedAvatar = isMainGroup
-      ? LEAGUE_BADGE_OPTION.value
-      : readChannelAvatar(channel as GroupChannelSummary & { avatar?: string | null });
-    const projectEmblem = (
+    const customAvatar = readChannelAvatar(channel as GroupChannelSummary & { avatar?: string | null });
+    const mosaicTiles = customAvatar ? [] : collectGroupMosaicTiles(channel, members, agentAvatarIndex);
+    const groupEmblem = customAvatar ? (
       <ProjectAvatar
-        avatar={resolvedAvatar}
+        avatar={customAvatar}
+        seed={resolveProjectChannelBadgeSeed(channel)}
+        label={display.title}
+        size={size}
+        dimmed={dimmed}
+      />
+    ) : mosaicTiles.length > 0 ? (
+      <GroupMosaicAvatar
+        tiles={mosaicTiles}
+        label={display.title}
+        size={size}
+        dimmed={dimmed}
+      />
+    ) : (
+      <ProjectAvatar
+        avatar={isMainGroup ? LEAGUE_BADGE_OPTION.value : null}
         seed={resolveProjectChannelBadgeSeed(channel)}
         label={display.title}
         size={size}
@@ -908,7 +1155,7 @@ export function GroupChannelAvatar({
     );
     const trimmedBusyTooltip = groupBusyTooltip?.trim() || '';
     if (!trimmedBusyTooltip) {
-      return projectEmblem;
+      return groupEmblem;
     }
     return (
       <span
@@ -917,7 +1164,7 @@ export function GroupChannelAvatar({
         aria-label={trimmedBusyTooltip}
         className={`relative inline-flex shrink-0 items-center justify-center ${dims.box}`}
       >
-        {projectEmblem}
+        {groupEmblem}
         <span
           aria-hidden="true"
           data-avatar-status-badge="busy"

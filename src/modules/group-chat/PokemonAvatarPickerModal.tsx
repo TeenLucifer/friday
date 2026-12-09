@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { Check, Shuffle } from 'lucide-react';
+import { Check, LayoutGrid, Shuffle } from 'lucide-react';
 
 import {
   getGymBadgeRegionForValue,
@@ -100,9 +100,12 @@ export function PokemonAvatarPickerModal({
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [onClose, open, savingKey]);
 
+  const hasCustomProjectAvatar = mode === 'project' && Boolean(currentProjectAvatar?.trim());
+  const isDefaultCollageSelected = mode === 'project' && !hasCustomProjectAvatar;
+
   const parsedCurrentProject = useMemo(
-    () => (mode === 'project' ? parseProjectAvatar(currentProjectAvatar, projectSeed) : null),
-    [currentProjectAvatar, mode, projectSeed],
+    () => (hasCustomProjectAvatar ? parseProjectAvatar(currentProjectAvatar, projectSeed) : null),
+    [currentProjectAvatar, hasCustomProjectAvatar, projectSeed],
   );
 
   const activePokemonId =
@@ -167,6 +170,20 @@ export function PokemonAvatarPickerModal({
 
   const visibleEntries = filteredEntries.slice(0, visibleCount);
   const remainingCount = Math.max(0, filteredEntries.length - visibleEntries.length);
+
+  const commitDefaultCollage = async () => {
+    if (savingKey) return;
+    setSavingKey('__default_collage__');
+    setErrorMessage(null);
+    try {
+      await onSelectProjectAvatar?.('');
+      onClose();
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : '保存头像失败，请重试');
+    } finally {
+      setSavingKey(null);
+    }
+  };
 
   const commitBall = async (ballValue: string) => {
     if (savingKey) return;
@@ -234,7 +251,16 @@ export function PokemonAvatarPickerModal({
         <div className="flex shrink-0 items-center justify-between border-b border-border/70 px-4 py-3">
           <div className="flex items-center gap-2">
             {mode === 'project' ? (
-              <ProjectAvatar avatar={currentProjectAvatar} seed={projectSeed} size="sm" />
+              isDefaultCollageSelected ? (
+                <span
+                  aria-hidden="true"
+                  className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md border border-border/75 bg-muted/60 text-muted-foreground"
+                >
+                  <LayoutGrid className="h-3.5 w-3.5" />
+                </span>
+              ) : (
+                <ProjectAvatar avatar={currentProjectAvatar} seed={projectSeed} size="sm" />
+              )
             ) : activePokemonId ? (
               <img
                 src={`/avatars/pokemon/${activePokemonId}.png`}
@@ -262,6 +288,55 @@ export function PokemonAvatarPickerModal({
 
         {/* Body */}
         <div className="flex min-h-0 flex-1 flex-col overflow-hidden p-4">
+          {/* Default member collage option (project/group mode only) */}
+          {mode === 'project' && (
+            <div className="mb-3 shrink-0">
+              <button
+                type="button"
+                data-testid="pokemon-picker-default-collage"
+                aria-pressed={isDefaultCollageSelected}
+                disabled={Boolean(savingKey)}
+                onClick={() => void commitDefaultCollage()}
+                className={`relative flex w-full items-center justify-between gap-2.5 rounded-lg border px-3 py-2 text-left transition-all ${
+                  isDefaultCollageSelected
+                    ? 'border-primary bg-primary/10 text-foreground ring-1 ring-primary/40'
+                    : 'border-border/75 bg-background/80 text-foreground hover:border-primary/45 hover:bg-accent/60'
+                } disabled:opacity-50`}
+              >
+                <div className="flex min-w-0 items-center gap-2.5">
+                  <span
+                    aria-hidden="true"
+                    className={`inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md border ${
+                      isDefaultCollageSelected
+                        ? 'border-primary/40 bg-primary/15 text-primary'
+                        : 'border-border/70 bg-muted/60 text-muted-foreground'
+                    }`}
+                  >
+                    {savingKey === '__default_collage__' ? (
+                      <PixelBusyMatrix className="h-3.5 w-3.5" />
+                    ) : (
+                      <LayoutGrid className="h-3.5 w-3.5" />
+                    )}
+                  </span>
+                  <div className="min-w-0">
+                    <div className="text-xs font-medium leading-tight">默认 · 成员宫格</div>
+                    <div className="truncate text-[11px] text-muted-foreground">
+                      自动拼合群内成员宝可梦 2/3/4 宫格头像
+                    </div>
+                  </div>
+                </div>
+                {isDefaultCollageSelected && (
+                  <span
+                    aria-hidden="true"
+                    className="flex h-4 w-4 shrink-0 items-center justify-center rounded-full bg-primary text-primary-foreground"
+                  >
+                    <Check className="h-2.5 w-2.5" />
+                  </span>
+                )}
+              </button>
+            </div>
+          )}
+
           {/* All-Generations Gym Badges (Gen 1 Kanto ～ Gen 9 Paldea) with 9-region switcher (project mode only) */}
           {mode === 'project' && (
             <section data-testid="pokemon-picker-badges-section" className="mb-3 shrink-0 space-y-2">

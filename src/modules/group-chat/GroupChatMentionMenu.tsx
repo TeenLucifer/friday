@@ -132,6 +132,7 @@ function buildFallbackFridayCandidate(options: {
   agentId?: string | null;
   sessionId?: string | null;
   sessionLabel?: string | null;
+  authoritativeName?: string | null;
   status?: MentionCandidate['status'];
   avatarPokemonId?: number | null;
   isPrimaryOwner?: boolean;
@@ -143,7 +144,8 @@ function buildFallbackFridayCandidate(options: {
   const cleanAgentId = options.agentId?.trim() || null;
   const cleanSessionId = options.sessionId?.trim() || null;
   const cleanSessionLabel = options.sessionLabel?.trim() || null;
-  const displayName = formatMentionDisplayName('星期五', cleanSessionLabel, COORDINATOR_TASK_ID);
+  const cleanAuthName = options.authoritativeName?.trim() || null;
+  const displayName = cleanAuthName || formatMentionDisplayName('星期五', cleanSessionLabel, COORDINATOR_TASK_ID);
   const mentionTarget = resolvePreferredStructuredMentionId({
     nodeId,
     taskId: COORDINATOR_TASK_ID,
@@ -236,7 +238,6 @@ export function buildMentionCandidates(options: {
     const nodeName = resolveNodeDisplayName(nodeId, member.nodeName, nodes);
     const nodeTag = resolveNodeMachineBadge(nodeId, nodeName, nodes);
     const taskTitle = isOwner ? '星期五' : (member.taskTitle?.trim() || taskId);
-    const displayName = formatMentionDisplayName(taskTitle, sessionLabel, taskId);
     const explicitAgentId = member.agentId?.trim() || null;
     if (
       isArchivedAgentTarget(
@@ -257,6 +258,7 @@ export function buildMentionCandidates(options: {
       agentAvatarIndex,
     );
     const resolvedAgentId = explicitAgentId || authMeta?.id?.trim() || null;
+    const displayName = authMeta?.name?.trim() || formatMentionDisplayName(taskTitle, sessionLabel, taskId);
     const explicitAvatarId =
       lookupAuthoritativeAvatarPokemonId(
         { nodeId, agentId: resolvedAgentId, taskId, sessionId },
@@ -356,6 +358,7 @@ export function buildMentionCandidates(options: {
         agentId: cleanId,
         sessionId: cleanSessionId,
         sessionLabel: meta.name && meta.name !== '星期五' ? meta.name : null,
+        authoritativeName: meta.name?.trim() || null,
         status,
         avatarPokemonId: meta.avatarPokemonId,
         nodes,
@@ -377,9 +380,15 @@ export function buildMentionCandidates(options: {
 
     if (isOwner) {
       if (!fridayNodesCovered.has(nodeId)) {
+        const authMeta = lookupAuthoritativeAgentMeta(
+          { nodeId, taskId: COORDINATOR_TASK_ID },
+          agentAvatarIndex,
+        );
         const candidate = buildFallbackFridayCandidate({
           nodeId,
           nodeName,
+          agentId: authMeta?.id?.trim() || null,
+          authoritativeName: authMeta?.name?.trim() || null,
           status: 'offline',
           isPrimaryOwner: nodeId === LOCAL_NODE_ID,
           nodes,
@@ -425,8 +434,14 @@ export function buildMentionCandidates(options: {
     unassignedCandidates.push(candidate);
   }
 
+  const localOwnerAuthMeta = lookupAuthoritativeAgentMeta(
+    { nodeId: LOCAL_NODE_ID, taskId: COORDINATOR_TASK_ID },
+    agentAvatarIndex,
+  );
   const localPrimaryFriday = buildFallbackFridayCandidate({
     nodeId: LOCAL_NODE_ID,
+    agentId: localOwnerAuthMeta?.id?.trim() || null,
+    authoritativeName: localOwnerAuthMeta?.name?.trim() || null,
     status: fridayPrimaryStatusByNode.get(LOCAL_NODE_ID) ?? 'idle',
     avatarPokemonId: lookupAuthoritativeAvatarPokemonId(
       { nodeId: LOCAL_NODE_ID, taskId: COORDINATOR_TASK_ID },
@@ -443,6 +458,7 @@ export function buildMentionCandidates(options: {
     participantNodeName?: string | null,
     participantSessionLabel?: string | null,
     participantAvatarId?: number | null,
+    participantLabel?: string | null,
   ): MentionCandidate => {
     const authMeta = lookupAuthoritativeAgentMeta(
       { nodeId, agentId: participantAgentId, taskId: COORDINATOR_TASK_ID, sessionId },
@@ -450,6 +466,12 @@ export function buildMentionCandidates(options: {
     );
     const effectiveAgentId = participantAgentId || authMeta?.id?.trim() || null;
     const effectiveSessionId = sessionId || authMeta?.sessionId?.trim() || null;
+    const cleanParticipantLabel = participantLabel?.trim() || null;
+    const resolvedOwnerName =
+      authMeta?.name?.trim()
+      || (cleanParticipantLabel && cleanParticipantLabel !== COORDINATOR_TASK_ID && cleanParticipantLabel !== '星期五'
+        ? cleanParticipantLabel
+        : null);
 
     const matchedFriday =
       (effectiveAgentId
@@ -461,6 +483,14 @@ export function buildMentionCandidates(options: {
       ?? fridayCandidates.find((item) => item.nodeId === nodeId);
 
     if (matchedFriday) {
+      if (resolvedOwnerName && resolvedOwnerName !== matchedFriday.displayName) {
+        return {
+          ...matchedFriday,
+          displayName: resolvedOwnerName,
+          insertToken: resolvedOwnerName,
+          mentionHandle: `@${resolvedOwnerName}`,
+        };
+      }
       return matchedFriday;
     }
 
@@ -470,6 +500,7 @@ export function buildMentionCandidates(options: {
       agentId: effectiveAgentId,
       sessionId: effectiveSessionId,
       sessionLabel: participantSessionLabel || (authMeta?.name && authMeta.name !== '星期五' ? authMeta.name : null),
+      authoritativeName: resolvedOwnerName,
       status: fridayPrimaryStatusByNode.get(nodeId) ?? 'idle',
       avatarPokemonId: participantAvatarId ?? authMeta?.avatarPokemonId ?? null,
       isPrimaryOwner: nodeId === LOCAL_NODE_ID && !effectiveSessionId && !effectiveAgentId,
@@ -538,6 +569,7 @@ export function buildMentionCandidates(options: {
           participant.nodeName,
           participant.sessionLabel,
           readAvatarPokemonId(participantWithMeta),
+          participant.label,
         );
         if (!addedKeys.has(candidate.key)) {
           addedKeys.add(candidate.key);
@@ -684,6 +716,7 @@ export function buildMentionCandidates(options: {
           participant.nodeName,
           participant.sessionLabel,
           readAvatarPokemonId(participantWithMeta),
+          participant.label,
         );
         if (!addedKeys.has(ownerCandidate.key)) {
           addedKeys.add(ownerCandidate.key);

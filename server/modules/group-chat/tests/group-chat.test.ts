@@ -7228,4 +7228,269 @@ describe('peer-equal multi-machine Fridays & strict structured mention contract'
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
   });
+
+  it('updateProjectChannelAvatar supports main group channel ("group") custom avatar & reset to default (null / "") and broadcasts onChannelUpserted without touching tasksService', async () => {
+    const { db, repository } = createMemoryRepository();
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'friday-main-group-avatar-'));
+    try {
+      const upsertedEvents: Array<{ id: string; avatar: string | null }> = [];
+      let updateTaskCalls = 0;
+
+      const service = createGroupChatService({
+        repository,
+        workbenchRoot: tmpRoot,
+        getNodeName: () => 'Mac-Hub',
+        tasksService: {
+          readTask: async () => null,
+          updateTask: async () => {
+            updateTaskCalls += 1;
+            throw new Error('updateTask should not be called for main group channel');
+          },
+        } as unknown as NonNullable<Parameters<typeof createGroupChatService>[0]>['tasksService'],
+      });
+      service.onChannelUpserted((channel) => {
+        upsertedEvents.push({ id: channel.id, avatar: channel.avatar ?? null });
+      });
+
+      // 1. DM channel is still rejected with 400 INVALID_CHANNEL_TYPE.
+      await assert.rejects(
+        () => service.updateProjectChannelAvatar('dm:local:task-1', 'pokemon:25'),
+        (err: unknown) => (err as { code?: string; statusCode?: number }).code === 'INVALID_CHANNEL_TYPE'
+          && (err as { statusCode?: number }).statusCode === 400,
+      );
+
+      // 2. Main group channel ("group") accepts custom avatar, persists to DB, and emits onChannelUpserted.
+      const setRes = await service.updateProjectChannelAvatar('group', 'badge:league');
+      assert.equal(setRes.channel.id, 'group');
+      assert.equal(setRes.channel.avatar, 'badge:league');
+      assert.equal(repository.getChannelById('group')?.avatar, 'badge:league');
+      assert.equal(updateTaskCalls, 0);
+      assert.deepEqual(upsertedEvents.at(-1), { id: 'group', avatar: 'badge:league' });
+
+      // 3. Resetting via empty string ("") restores avatar to null (default member collage).
+      const resetEmptyRes = await service.updateProjectChannelAvatar('group', '');
+      assert.equal(resetEmptyRes.channel.avatar, null);
+      assert.equal(repository.getChannelById('group')?.avatar, null);
+      assert.deepEqual(upsertedEvents.at(-1), { id: 'group', avatar: null });
+
+      // 4. Setting again then resetting via null also restores avatar to null.
+      await service.updateProjectChannelAvatar('group', 'pokemon:25');
+      assert.equal(repository.getChannelById('group')?.avatar, 'pokemon:25');
+      const resetNullRes = await service.updateProjectChannelAvatar('group', null);
+      assert.equal(resetNullRes.channel.avatar, null);
+      assert.equal(repository.getChannelById('group')?.avatar, null);
+      assert.equal(updateTaskCalls, 0);
+    } finally {
+      db.close();
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('hydrates authoritative agent.name onto participants[].label, participants[].sessionLabel, and owner/member senderName for renamed local & remote coordinators (固拉多 / 骑拉帝纳) and ordinary agents', async () => {
+    const { db, repository } = createMemoryRepository();
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'friday-authoritative-name-sync-'));
+    try {
+      const localAgents = [
+        {
+          id: 'friday-high',
+          nodeId: 'local',
+          name: '阿尔宙斯 · 总控',
+          role: '总控',
+          provider: 'agy',
+          sessionId: 'sess-mac-friday',
+          avatarPokemonId: 493,
+          workspaceDir: tmpRoot,
+          launchCwd: tmpRoot,
+          status: 'active' as const,
+          createdAt: '2026-12-09T00:00:00.000Z',
+          updatedAt: '2026-12-09T00:00:00.000Z',
+        },
+        {
+          id: 'eng-1',
+          nodeId: 'local',
+          name: '杰尼龟前端',
+          role: '前端全栈',
+          provider: 'agy',
+          sessionId: 'sess-eng-1',
+          avatarPokemonId: 7,
+          workspaceDir: tmpRoot,
+          launchCwd: tmpRoot,
+          status: 'active' as const,
+          createdAt: '2026-12-09T00:00:00.000Z',
+          updatedAt: '2026-12-09T00:00:00.000Z',
+        },
+      ];
+
+      let remoteWinName = '固拉多';
+      let remoteLinuxName = '骑拉帝纳';
+
+      const service = createGroupChatService({
+        repository,
+        workbenchRoot: tmpRoot,
+        getNodeName: () => 'Mac-Hub',
+        agentsRepository: {
+          listAgents: () => localAgents,
+        },
+        listRemoteNodes: () => [
+          {
+            id: 'node-win',
+            name: 'DESKTOP-WIN',
+            url: 'https://192.0.2.10:3443',
+            token: 'tok-win',
+            insecureTls: true,
+            createdAt: '2026-12-09T00:00:00.000Z',
+            updatedAt: '2026-12-09T00:00:00.000Z',
+          },
+          {
+            id: 'node-linux',
+            name: 'XiaoXin-Linux',
+            url: 'http://192.0.2.11:3001',
+            token: 'tok-linux',
+            insecureTls: false,
+            createdAt: '2026-12-09T00:00:00.000Z',
+            updatedAt: '2026-12-09T00:00:00.000Z',
+          },
+        ],
+        fetchRemoteNodeAgents: async (node) => {
+          if (node.id === 'node-win') {
+            return [
+              {
+                id: '_friday',
+                name: remoteWinName,
+                role: '总控',
+                sessionId: 'sess-win-friday',
+                avatarPokemonId: 383,
+              },
+            ];
+          }
+          if (node.id === 'node-linux') {
+            return [
+              {
+                id: '_friday',
+                name: remoteLinuxName,
+                role: '总控',
+                sessionId: 'sess-linux-friday',
+                avatarPokemonId: 487,
+              },
+            ];
+          }
+          return [];
+        },
+      });
+
+      await service.refreshRemoteAgentAvatars({ force: true });
+
+      // Seed DM channels and a project channel with stale legacy labels ("星期五", "旧名字", "旧会话名").
+      repository.upsertChannel({
+        id: 'dm:node-win:_friday:sess-win-friday',
+        kind: 'dm',
+        title: '星期五',
+        participants: [
+          { key: 'user:local', kind: 'user', nodeId: 'local', label: '老板' },
+          {
+            key: 'session:node-win:_friday:sess-win-friday',
+            kind: 'session',
+            nodeId: 'node-win',
+            taskId: '_friday',
+            sessionId: 'sess-win-friday',
+            sessionLabel: '星期五 · 旧名',
+            label: '星期五',
+          },
+        ],
+      });
+      repository.upsertChannel({
+        id: 'dm:node-linux:_friday',
+        kind: 'dm',
+        title: '星期五',
+        participants: [
+          { key: 'user:local', kind: 'user', nodeId: 'local', label: '老板' },
+          {
+            key: 'task:node-linux:_friday',
+            kind: 'owner',
+            nodeId: 'node-linux',
+            taskId: '_friday',
+            label: '星期五',
+          },
+        ],
+      });
+      repository.upsertChannel({
+        id: 'dm:local:eng-1:sess-eng-1',
+        kind: 'dm',
+        title: '旧员工名',
+        participants: [
+          { key: 'user:local', kind: 'user', nodeId: 'local', label: '老板' },
+          {
+            key: 'session:local:task-management:sess-eng-1',
+            kind: 'session',
+            nodeId: 'local',
+            taskId: 'task-management',
+            agentId: 'eng-1',
+            sessionId: 'sess-eng-1',
+            sessionLabel: '旧员工会话',
+            label: '旧员工名',
+          },
+        ],
+      });
+
+      const listed1 = service.listChannels().channels;
+      const winDm = listed1.find((c) => c.id === 'dm:node-win:_friday:sess-win-friday')!;
+      const winParticipant = winDm.participants.find((p) => p.kind !== 'user')!;
+      assert.equal(winParticipant.label, '固拉多');
+      assert.equal(winParticipant.sessionLabel, '固拉多');
+      assert.equal(winParticipant.avatarPokemonId, 383);
+
+      const linuxDm = listed1.find((c) => c.id === 'dm:node-linux:_friday')!;
+      const linuxParticipant = linuxDm.participants.find((p) => p.kind !== 'user')!;
+      assert.equal(linuxParticipant.label, '骑拉帝纳');
+      assert.equal(linuxParticipant.sessionLabel, '骑拉帝纳');
+      assert.equal(linuxParticipant.avatarPokemonId, 487);
+
+      const engDm = listed1.find((c) => c.id === 'dm:local:eng-1:sess-eng-1')!;
+      const engParticipant = engDm.participants.find((p) => p.kind !== 'user')!;
+      assert.equal(engParticipant.label, '杰尼龟前端');
+      assert.equal(engParticipant.sessionLabel, '杰尼龟前端');
+
+      // Rename local employee & remote Win coordinator -> listChannels immediately reflects the new authoritative names.
+      localAgents[1].name = '水箭龟架构师';
+      remoteWinName = '原始固拉多';
+      remoteLinuxName = '起源骑拉帝纳';
+      await service.refreshRemoteAgentAvatars({ force: true });
+
+      const listed2 = service.listChannels().channels;
+      const engAfter = listed2.find((c) => c.id === 'dm:local:eng-1:sess-eng-1')!.participants.find((p) => p.kind !== 'user')!;
+      assert.equal(engAfter.label, '水箭龟架构师');
+      assert.equal(engAfter.sessionLabel, '水箭龟架构师');
+
+      const winAfter = listed2.find((c) => c.id === 'dm:node-win:_friday:sess-win-friday')!.participants.find((p) => p.kind !== 'user')!;
+      assert.equal(winAfter.label, '原始固拉多');
+      assert.equal(winAfter.sessionLabel, '原始固拉多');
+
+      // sendMessage without explicit senderName uses authoritative agent.name (never hardcoded "星期五").
+      const sentOwner = await service.sendMessage({
+        channelId: MAIN_GROUP_CHANNEL_ID,
+        senderType: 'owner',
+        taskId: '_friday',
+        sessionId: 'sess-mac-friday',
+        content: '总控播报测试',
+      });
+      assert.equal(sentOwner.message.senderName, '阿尔宙斯 · 总控');
+
+      const sentWinOwner = await service.sendMessage({
+        channelId: MAIN_GROUP_CHANNEL_ID,
+        senderType: 'owner',
+        nodeId: 'node-win',
+        taskId: '_friday',
+        sessionId: 'sess-win-friday',
+        content: 'Win 总控报到',
+      });
+      assert.equal(sentWinOwner.message.senderName, '原始固拉多');
+
+      const readBack = service.readMessages({ channelId: MAIN_GROUP_CHANNEL_ID }).messages;
+      assert.equal(readBack.find((m) => m.id === sentOwner.message.id)?.senderName, '阿尔宙斯 · 总控');
+      assert.equal(readBack.find((m) => m.id === sentWinOwner.message.id)?.senderName, '原始固拉多');
+    } finally {
+      db.close();
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
 });

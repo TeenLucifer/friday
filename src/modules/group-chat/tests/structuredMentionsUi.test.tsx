@@ -17,6 +17,13 @@ import {
 import { GroupChatHeader } from '@/modules/group-chat/GroupChatHeader';
 import { resolveChannelDisplay } from '@/modules/group-chat/channelDisplay';
 import { groupSessionMembersByTask } from '@/modules/group-chat/taskMemberAggregation';
+import {
+  appendComposerText,
+  getComposerText,
+  pressComposerBackspace,
+  pressComposerKey,
+  setComposerText,
+} from '@/modules/group-chat/tests/tiptapTestHelpers';
 import type {
   GroupChannelSummary,
   GroupMemberNodeStatus,
@@ -380,21 +387,21 @@ function TestGroupChatHost({ initialChannelId }: { initialChannelId?: string }) 
   );
 }
 
-test('composer binds structured mention pills, supports removal, preserves drafts across channels, rolls back on failure, and sends empty mentions for hand-typed @name', async () => {
+test('composer embeds inline structured mention pills, deletes atomically with Backspace, preserves drafts across channels, rolls back on failure, and sends empty mentions for hand-typed @name', async () => {
   render(
     <GroupChatProvider>
       <TestGroupChatHost />
     </GroupChatProvider>,
   );
 
-  const textarea = (await screen.findByLabelText('发送工作群消息')) as HTMLTextAreaElement;
+  const editor = await screen.findByLabelText('发送工作群消息');
   await screen.findByTestId('chat-members-node-group-node-win');
 
-  // 1. Empty mentions renders zero pill container.
+  // 1. Legacy separate top pill bar is completely gone.
   assert.equal(screen.queryByTestId('composer-mention-pills'), null);
 
   // 2. Typing "@" in main group shows Mac Friday (MAC), Win Friday (WIN), and Linux member (LINUX), and NEVER offers `all`.
-  fireEvent.change(textarea, { target: { value: '@', selectionStart: 1 } });
+  setComposerText(editor, '@');
   const menu = await screen.findByTestId('group-chat-mention-menu');
   assert.equal(within(menu).queryByTestId('mention-option-all'), null);
   const winFridayOpt = within(menu).getByTestId('mention-option-_friday-win-friday-sess');
@@ -404,57 +411,60 @@ test('composer binds structured mention pills, supports removal, preserves draft
   assert.equal(macFridayOpt.getAttribute('data-mention-target'), 'agent:local:friday-mac');
   assert.ok(macFridayOpt.textContent?.includes('MAC'));
 
-  // 3. Selecting Win Friday clears `@` trigger from textarea and adds removable pill with WIN badge.
+  // 3. Selecting Win Friday replaces `@` inline with an atomic pill carrying WIN badge.
   fireEvent.mouseDown(winFridayOpt);
-  assert.equal(textarea.value, '');
-  const pillBar = await screen.findByTestId('composer-mention-pills');
-  const winPill = within(pillBar).getByTestId('composer-mention-pill-agent:node-win:friday-win');
+  assert.equal(screen.queryByTestId('composer-mention-pills'), null);
+  const winPill = await within(editor).findByTestId('composer-mention-pill-agent:node-win:friday-win');
   assert.ok(winPill.textContent?.includes('@星期五'));
   assert.ok(winPill.textContent?.includes('WIN'));
+  assert.equal(getComposerText(editor), '@星期五 ');
 
-  // 4. Switching to project group preserves main-group mention pill draft and shows [草稿] on main group row.
+  // 4. Switching to project group preserves main-group inline mention draft and shows [草稿] on main group row.
   fireEvent.click(screen.getByTestId('chat-channel-item-project:proj-ml-uuid'));
   await waitFor(() => {
-    assert.equal(screen.queryByTestId('composer-mention-pills'), null);
+    assert.equal(within(editor).queryByTestId('composer-mention-pill-agent:node-win:friday-win'), null);
   });
   const groupDraftBadge = screen.getByTestId('chat-channel-draft-badge-group');
   assert.equal(groupDraftBadge.textContent, '[草稿]');
   assert.ok(screen.getByTestId('chat-channel-draft-preview-group').textContent?.includes('@星期五'));
 
-  // Switch back -> pill is restored!
+  // Switch back -> inline pill is restored!
   fireEvent.click(screen.getByTestId('chat-channel-item-group'));
-  await screen.findByTestId('composer-mention-pill-agent:node-win:friday-win');
+  await within(editor).findByTestId('composer-mention-pill-agent:node-win:friday-win');
 
-  // 5. Removing the pill unbinds it and removes the pill bar cleanly.
-  fireEvent.click(screen.getByTestId('composer-mention-pill-remove-agent:node-win:friday-win'));
+  // 5. Deleting trailing space then pressing Backspace once atomically removes the whole inline pill.
+  pressComposerBackspace(editor);
+  pressComposerBackspace(editor);
   await waitFor(() => {
-    assert.equal(screen.queryByTestId('composer-mention-pills'), null);
+    assert.equal(within(editor).queryByTestId('composer-mention-pill-agent:node-win:friday-win'), null);
   });
+  assert.equal(getComposerText(editor), '');
 
   // 6. Pure hand-typed "@星期五 请帮我看下" sends `mentions: []` (zero raw text @ parsing).
-  fireEvent.change(textarea, { target: { value: '@星期五 请帮我看下', selectionStart: 10 } });
-  fireEvent.keyDown(textarea, { key: 'Enter', shiftKey: false });
+  setComposerText(editor, '@星期五 请帮我看下');
+  pressComposerKey(editor, { key: 'Enter', shiftKey: false });
   await waitFor(() => {
     assert.equal(mockSendMessage.mock.calls.length, 1);
   });
   assert.equal(mockSendMessage.mock.calls[0][0].content, '@星期五 请帮我看下');
   assert.deepEqual(mockSendMessage.mock.calls[0][0].mentions, []);
 
-  // 7. Send failure rolls back BOTH text AND structured mention pills.
+  // 7. Send failure rolls back BOTH inline mention pill AND surrounding text.
   mockSendMessage.mockResolvedValueOnce(makeJsonResponse({ error: 'network down' }, 500));
-  fireEvent.change(textarea, { target: { value: '@', selectionStart: 1 } });
+  setComposerText(editor, '@');
   const menuAgain = await screen.findByTestId('group-chat-mention-menu');
   fireEvent.mouseDown(within(menuAgain).getByTestId('mention-option-_friday-win-friday-sess'));
-  fireEvent.change(textarea, { target: { value: '请检查 GPU 状态', selectionStart: 10 } });
-  fireEvent.keyDown(textarea, { key: 'Enter', shiftKey: false });
+  appendComposerText(editor, '请检查 GPU 状态');
+  pressComposerKey(editor, { key: 'Enter', shiftKey: false });
 
   await waitFor(() => {
     assert.equal(mockSendMessage.mock.calls.length, 2);
   });
+  assert.equal(mockSendMessage.mock.calls[1][0].content, '@星期五 请检查 GPU 状态');
   assert.deepEqual(mockSendMessage.mock.calls[1][0].mentions, ['agent:node-win:friday-win']);
   await waitFor(() => {
-    assert.equal(textarea.value, '请检查 GPU 状态');
-    assert.ok(screen.getByTestId('composer-mention-pill-agent:node-win:friday-win'));
+    assert.equal(getComposerText(editor), '@星期五 请检查 GPU 状态');
+    assert.ok(within(editor).getByTestId('composer-mention-pill-agent:node-win:friday-win'));
   });
 });
 
@@ -547,10 +557,15 @@ test('multi-machine sessionless remote Friday appears in DM picker, DM list, and
     </>,
   );
 
+  // Remote Win DM lives under the node-win machine group header (`WIN` badge on header, no duplicate per-row badge).
   assert.equal(
-    screen.getByTestId(`chat-channel-node-badge-${winDmChannel.id}`).textContent,
+    screen.getByTestId('chat-node-platform-badge-node-win').textContent,
     'WIN',
   );
+  assert.ok(
+    within(screen.getByTestId('chat-node-group-node-win')).getByTestId(`chat-channel-item-${winDmChannel.id}`),
+  );
+  assert.equal(screen.queryByTestId(`chat-channel-node-badge-${winDmChannel.id}`), null);
   assert.equal(screen.getByTestId('chat-header-node-badge').textContent, 'WIN');
 
   // Open New DM picker -> all 3 nodes' Friday appear with MAC / WIN / LINUX badges.

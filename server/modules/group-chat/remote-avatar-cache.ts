@@ -431,27 +431,13 @@ export function createRemoteAvatarCache(dependencies: RemoteAvatarCacheDependenc
       );
       if (!meta) return participant;
 
-      const isOwner = participant.kind === 'owner' || participant.taskId === OWNER_TASK_ID;
       const nextAvatar = meta.avatarPokemonId;
       const nextSessionId = !participant.sessionId?.trim() && meta.sessionId
         ? meta.sessionId
         : participant.sessionId;
-      const rawAgentId = participant.agentId?.trim() || '';
-      const rawTaskId = participant.taskId?.trim() || '';
-      const currentLabel = participant.label?.trim() || '';
-      const shouldUpdateLabel = !isOwner && Boolean(meta.name) && (
-        channel.kind === 'group'
-        || !currentLabel
-        || (rawAgentId && currentLabel === rawAgentId)
-        || (rawTaskId && currentLabel === rawTaskId)
-      );
-      const nextLabel = shouldUpdateLabel && meta.name ? meta.name : participant.label;
-      const nextSessionLabel = !isOwner && meta.name && (
-        !participant.sessionLabel?.trim()
-        || (rawAgentId && participant.sessionLabel.trim() === rawAgentId)
-      )
-        ? meta.name
-        : participant.sessionLabel;
+      const authoritativeName = meta.name?.trim() || '';
+      const nextLabel = authoritativeName || participant.label;
+      const nextSessionLabel = authoritativeName || participant.sessionLabel;
 
       if (
         nextAvatar === participant.avatarPokemonId
@@ -509,9 +495,10 @@ export function createRemoteAvatarCache(dependencies: RemoteAvatarCacheDependenc
       return message;
     }
     const validId = normalizeValidPokemonId(meta.avatarPokemonId);
+    const authoritativeName = meta.name?.trim() || '';
     const nextSenderName =
-      message.senderType === 'member' && meta.name?.trim()
-        ? meta.name.trim()
+      (message.senderType === 'member' || message.senderType === 'owner') && authoritativeName
+        ? authoritativeName
         : message.senderName;
     if (validId === null && nextSenderName === message.senderName) {
       return message;

@@ -1,11 +1,10 @@
 import type {
   ChangeEvent as ReactChangeEvent,
-  ClipboardEvent as ReactClipboardEvent,
   DragEvent as ReactDragEvent,
-  KeyboardEvent as ReactKeyboardEvent,
   RefObject,
 } from 'react';
-import { AlertCircle, Users, X } from 'lucide-react';
+import type { JSONContent } from '@tiptap/core';
+import { AlertCircle } from 'lucide-react';
 
 import {
   lookupAuthoritativeAvatarPokemonId,
@@ -18,8 +17,8 @@ import {
   type ChannelDisplayInfo,
 } from '@/modules/group-chat/channelDisplay';
 import type {
+  ChannelComposerDraft,
   PendingChatImage,
-  SelectedComposerMention,
 } from '@/modules/group-chat/context/GroupChatContext';
 import {
   LEAGUE_BADGE_OPTION,
@@ -34,6 +33,12 @@ import {
   GroupChatMentionMenu,
   type MentionCandidate,
 } from '@/modules/group-chat/GroupChatMentionMenu';
+import type { SerializedComposerDoc } from '@/modules/group-chat/tiptap/composerDocCodec';
+import {
+  GroupChatTiptapEditor,
+  type GroupChatComposerEditorHandle,
+} from '@/modules/group-chat/tiptap/GroupChatTiptapEditor';
+import type { MentionSuggestionControllerState } from '@/modules/group-chat/tiptap/mentionSuggestion';
 import { getPokemonAvatarForTask } from '@/modules/group-chat/pokemonAvatars';
 import type { GroupChannelSummary, GroupMemberRecord } from '@/shared/types';
 import {
@@ -86,7 +91,7 @@ export function GroupChatComposerNameplate({
   busyChannelByMember,
   busyStatus = null,
 }: GroupChatComposerNameplateProps) {
-  const display = resolveChannelDisplay(channel);
+  const display = resolveChannelDisplay(channel, agentAvatarIndex);
   const statusOptions = busyChannelByMember
     ? { channelId: channel.id, busyChannelByMember }
     : undefined;
@@ -342,26 +347,25 @@ export type GroupChatComposerProps = {
   isMainGroup: boolean;
   isTransparentAgentDm: boolean;
   errorBannerMessage: string | null;
-  draft: string;
+  activeDraft: ChannelComposerDraft;
   pendingImages: readonly PendingChatImage[];
-  selectedMentions: readonly SelectedComposerMention[];
   isDraggingImages: boolean;
   isSending: boolean;
   canSendMessage: boolean;
+  allMentionCandidates: MentionCandidate[];
   mentionMenuOpen: boolean;
   visibleMentionCandidates: MentionCandidate[];
   safeMentionIndex: number;
-  textareaRef: RefObject<HTMLTextAreaElement>;
+  editorSyncVersion: number;
+  editorRef: RefObject<GroupChatComposerEditorHandle>;
   fileInputRef: RefObject<HTMLInputElement>;
+  extractImageFiles: (transfer: DataTransfer | null | undefined) => File[];
+  onDocChange: (doc: JSONContent, serialized: SerializedComposerDoc) => void;
+  onSuggestionStateChange: (state: MentionSuggestionControllerState) => void;
   onHighlightMention: (index: number) => void;
   onSelectMention: (candidate: MentionCandidate) => void;
-  onRemoveMention: (mentionId: string) => void;
-  onDraftChange: (value: string, selectionStart: number | null) => void;
-  onSyncMentionAtCaret: (value: string, selectionStart: number | null) => void;
-  onCompositionStart: () => void;
-  onCompositionEnd: (value: string, selectionStart: number | null) => void;
-  onComposerKeyDown: (event: ReactKeyboardEvent<HTMLTextAreaElement>) => void;
-  onComposerPaste: (event: ReactClipboardEvent<HTMLTextAreaElement>) => void;
+  onPasteImages: (files: File[]) => void;
+  onDropImages: (files: File[]) => void;
   onComposerDragOver: (event: ReactDragEvent<HTMLDivElement>) => void;
   onComposerDragLeave: (event: ReactDragEvent<HTMLDivElement>) => void;
   onComposerDrop: (event: ReactDragEvent<HTMLDivElement>) => void;
@@ -372,7 +376,7 @@ export type GroupChatComposerProps = {
   onSend: () => void;
 };
 
-/** Bottom composer dock for GroupChatPanel: error strip, @mention popover, image drop/preview tray, textarea, and send controls. */
+/** Bottom composer dock for GroupChatPanel: error strip, @mention popover, image drop/preview tray, Tiptap inline-mention editor, and send controls. */
 export function GroupChatComposer({
   activeChannel,
   channelDisplay,
@@ -384,26 +388,25 @@ export function GroupChatComposer({
   isMainGroup,
   isTransparentAgentDm,
   errorBannerMessage,
-  draft,
+  activeDraft,
   pendingImages,
-  selectedMentions,
   isDraggingImages,
   isSending,
   canSendMessage,
+  allMentionCandidates,
   mentionMenuOpen,
   visibleMentionCandidates,
   safeMentionIndex,
-  textareaRef,
+  editorSyncVersion,
+  editorRef,
   fileInputRef,
+  extractImageFiles,
+  onDocChange,
+  onSuggestionStateChange,
   onHighlightMention,
   onSelectMention,
-  onRemoveMention,
-  onDraftChange,
-  onSyncMentionAtCaret,
-  onCompositionStart,
-  onCompositionEnd,
-  onComposerKeyDown,
-  onComposerPaste,
+  onPasteImages,
+  onDropImages,
   onComposerDragOver,
   onComposerDragLeave,
   onComposerDrop,
@@ -413,6 +416,16 @@ export function GroupChatComposer({
   onTriggerAtMention,
   onSend,
 }: GroupChatComposerProps) {
+  const editorPlaceholder = isDraggingImages
+    ? '松开即可上传图片…'
+    : isProjectGroup
+      ? `在 ${channelDisplay.title} 中发消息，输入 @ 提及项目成员，可粘贴截图，Enter 发送…`
+      : isMainGroup
+        ? '发消息到工作群，输入 @ 提及星期五或在线成员，可粘贴或拖放图片，Enter 发送…'
+        : isTransparentAgentDm
+          ? `在 ${channelDisplay.title} 中插话发消息，可粘贴截图，Enter 发送…`
+          : `给 ${channelDisplay.title} 发消息，可粘贴截图，Enter 发送…`;
+
   return (
     <>
       {errorBannerMessage && (
@@ -462,61 +475,10 @@ export function GroupChatComposer({
               className="hidden"
             />
 
-            {selectedMentions.length > 0 && (
-              <div
-                data-testid="composer-mention-pills"
-                aria-label="已选择的提及成员"
-                className="flex flex-wrap items-center gap-1.5 border-b border-border/50 px-3.5 pb-2 pt-4"
-              >
-                {selectedMentions.map((mention) => (
-                  <span
-                    key={mention.id}
-                    data-testid={`composer-mention-pill-${mention.id}`}
-                    data-mention-id={mention.id}
-                    className={`inline-flex max-w-full items-center gap-1 rounded-full border px-1.5 py-0.5 text-[11px] font-medium leading-none ${
-                      mention.isAll
-                        ? 'border-amber-500/35 bg-amber-500/15 text-amber-700 dark:text-amber-300'
-                        : 'border-primary/30 bg-primary/10 text-primary'
-                    }`}
-                  >
-                    {mention.isAll ? (
-                      <Users aria-hidden="true" className="h-3 w-3 shrink-0" />
-                    ) : (
-                      <PokemonAvatar
-                        taskId={mention.taskId}
-                        nodeId={mention.nodeId}
-                        sessionId={mention.sessionId}
-                        avatarPokemonId={mention.avatarPokemonId}
-                        label={mention.displayName}
-                        size="xs"
-                        boxClassName="h-4 w-4"
-                      />
-                    )}
-                    <span className="truncate">@{mention.displayName}</span>
-                    {mention.nodeTag && (
-                      <span className="font-pixel shrink-0 rounded bg-background/70 px-1 py-0.5 text-[8px] leading-none text-muted-foreground">
-                        {mention.nodeTag}
-                      </span>
-                    )}
-                    <button
-                      type="button"
-                      aria-label={`移除提及 ${mention.displayName}`}
-                      title={`移除 @${mention.displayName}`}
-                      data-testid={`composer-mention-pill-remove-${mention.id}`}
-                      onClick={() => onRemoveMention(mention.id)}
-                      className="ml-0.5 flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded-full text-current opacity-70 transition-opacity hover:bg-background/60 hover:opacity-100"
-                    >
-                      <X className="h-2.5 w-2.5" />
-                    </button>
-                  </span>
-                ))}
-              </div>
-            )}
-
             {pendingImages.length > 0 && (
               <div
                 data-testid="group-chat-pending-images"
-                className={`flex flex-wrap gap-2 px-3.5 ${selectedMentions.length > 0 ? 'pt-2.5' : 'pt-4'}`}
+                className="flex flex-wrap gap-2 px-3.5 pt-4"
               >
                 {pendingImages.map((image) => (
                   <div
@@ -579,45 +541,19 @@ export function GroupChatComposer({
               </div>
             )}
 
-            <textarea
-              ref={textareaRef}
-              aria-label="发送工作群消息"
-              rows={3}
-              value={draft}
-              onChange={(event) => {
-                onDraftChange(event.target.value, event.target.selectionStart);
-              }}
-              onPaste={onComposerPaste}
-              onClick={(event) => {
-                onSyncMentionAtCaret(event.currentTarget.value, event.currentTarget.selectionStart);
-              }}
-              onKeyUp={(event) => {
-                if (
-                  event.key === 'ArrowLeft'
-                  || event.key === 'ArrowRight'
-                  || event.key === 'Home'
-                  || event.key === 'End'
-                ) {
-                  onSyncMentionAtCaret(event.currentTarget.value, event.currentTarget.selectionStart);
-                }
-              }}
-              onCompositionStart={onCompositionStart}
-              onCompositionEnd={(event) => {
-                onCompositionEnd(event.currentTarget.value, event.currentTarget.selectionStart);
-              }}
-              onKeyDown={onComposerKeyDown}
-              placeholder={
-                isDraggingImages
-                  ? '松开即可上传图片…'
-                  : isProjectGroup
-                    ? `在 ${channelDisplay.title} 中发消息，输入 @ 提及项目成员，可粘贴截图，Enter 发送…`
-                    : isMainGroup
-                      ? '发消息到工作群，输入 @ 提及星期五或在线成员，可粘贴或拖放图片，Enter 发送…'
-                      : isTransparentAgentDm
-                        ? `在 ${channelDisplay.title} 中插话发消息，可粘贴截图，Enter 发送…`
-                        : `给 ${channelDisplay.title} 发消息，可粘贴截图，Enter 发送…`
-              }
-              className="max-h-[220px] min-h-[88px] w-full resize-none bg-transparent px-4 pb-2 pt-4 text-sm leading-relaxed text-foreground placeholder:text-muted-foreground/75 focus:outline-none"
+            <GroupChatTiptapEditor
+              ref={editorRef}
+              channelId={activeChannel.id}
+              draft={activeDraft}
+              syncVersion={editorSyncVersion}
+              placeholder={editorPlaceholder}
+              mentionCandidates={allMentionCandidates}
+              extractImageFiles={extractImageFiles}
+              onDocChange={onDocChange}
+              onSuggestionStateChange={onSuggestionStateChange}
+              onPasteImages={onPasteImages}
+              onDropImages={onDropImages}
+              onSend={onSend}
             />
 
             <div className="flex items-center justify-between gap-2 px-3 pb-2.5 pt-1">

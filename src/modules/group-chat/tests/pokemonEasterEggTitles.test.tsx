@@ -15,10 +15,15 @@ import {
   POKEMON_EASTER_EGG_TITLES,
   PokemonAvatarPickerModal,
 } from '@/modules/group-chat';
+import { GroupChatHeader } from '@/modules/group-chat/GroupChatHeader';
 import type { GroupChannelSummary, GroupMemberRecord, GroupMessage } from '@/shared/types';
 
 vi.mock('@/modules/nodes', () => ({
   useNodes: () => ({ nodes: [] }),
+}));
+
+vi.mock('@/modules/im-bridge', () => ({
+  FeishuChannelSyncButton: () => null,
 }));
 
 afterEach(() => {
@@ -435,4 +440,195 @@ test('PokemonAvatarPickerModal exposes #493 Arceus and all legendaries for searc
   fireEvent.change(searchInput, { target: { value: '时间神' } });
   const dialgaItem = screen.getByTestId('pokemon-picker-item-483');
   assert.equal(within(dialgaItem).getByTestId('pokemon-picker-easter-egg-483').textContent, '时间神');
+});
+
+test('PokemonAvatarPickerModal project mode renders 默认 · 成员宫格 button, highlights when empty, and emits "" on click', async () => {
+  const onSelectProjectAvatar = vi.fn();
+  const onClose = vi.fn();
+
+  // 1. Empty currentProjectAvatar highlights default member collage as selected.
+  const { rerender } = render(
+    <PokemonAvatarPickerModal
+      open
+      mode="project"
+      currentProjectAvatar={null}
+      projectSeed="group"
+      onSelectProjectAvatar={onSelectProjectAvatar}
+      onClose={onClose}
+    />,
+  );
+
+  const defaultBtn = screen.getByTestId('pokemon-picker-default-collage');
+  assert.ok(defaultBtn.textContent?.includes('默认 · 成员宫格'));
+  assert.equal(defaultBtn.getAttribute('aria-pressed'), 'true');
+  assert.equal(screen.getByTestId('pokemon-picker-badge-boulder').getAttribute('aria-pressed'), 'false');
+
+  // 2. Custom avatar clears default highlight; clicking the button resets via onSelectProjectAvatar('').
+  rerender(
+    <PokemonAvatarPickerModal
+      open
+      mode="project"
+      currentProjectAvatar="badge:boulder"
+      projectSeed="group"
+      onSelectProjectAvatar={onSelectProjectAvatar}
+      onClose={onClose}
+    />,
+  );
+
+  assert.equal(screen.getByTestId('pokemon-picker-default-collage').getAttribute('aria-pressed'), 'false');
+  assert.equal(screen.getByTestId('pokemon-picker-badge-boulder').getAttribute('aria-pressed'), 'true');
+
+  fireEvent.click(screen.getByTestId('pokemon-picker-default-collage'));
+  await Promise.resolve();
+  assert.deepEqual(onSelectProjectAvatar.mock.calls, [['']]);
+  assert.equal(onClose.mock.calls.length, 1);
+
+  // 3. pokemon-only mode does NOT render the default member collage button.
+  rerender(
+    <PokemonAvatarPickerModal
+      open
+      mode="pokemon-only"
+      onSelectPokemon={vi.fn()}
+      onClose={onClose}
+    />,
+  );
+  assert.equal(screen.queryByTestId('pokemon-picker-default-collage'), null);
+});
+
+test('GroupChatHeader allows clicking the header avatar on both main group ("group") and project groups, but not on DMs', () => {
+  const onOpenProjectAvatarPicker = vi.fn();
+  const baseProps = {
+    headerSubtitle: '3 人在线',
+    members: [],
+    nodes: [],
+    agentAvatarIndex: buildAgentAvatarIndex([]),
+    busyChannelByMember: new Map<string, string>(),
+    agentParticipants: [],
+    isArchivedProjectGroup: false,
+    isTransparentAgentDm: false,
+    isActiveDmPinned: false,
+    membersSidebarOpen: true,
+    mobileChannelsOpen: false,
+    connectionStatus: 'connected' as const,
+    projectGroupTarget: null,
+    primaryDmTarget: null,
+    dmPersonalContext: null,
+    isDmPersonalDirActive: false,
+    onToggleMobileChannels: vi.fn(),
+    onOpenProjectAvatarPicker,
+    onRefreshMembersAndChannels: vi.fn(),
+    onToggleRepoDrawer: vi.fn(),
+    onOpenTaskFile: vi.fn(),
+    onOpenImSettings: vi.fn(),
+    onToggleMembersSidebar: vi.fn(),
+    onToggleChannelPin: vi.fn(),
+    onOpenMessageTerminal: vi.fn(),
+  };
+
+  const mainGroupChannel: GroupChannelSummary = {
+    id: 'group',
+    kind: 'group',
+    title: '总工作群',
+    participants: [],
+    createdAt: '2026-12-09T00:00:00.000Z',
+    updatedAt: '2026-12-09T00:00:00.000Z',
+    lastMessageId: null,
+    lastMessagePreview: null,
+    lastMessageAt: null,
+    lastSenderName: null,
+    unreadCount: 0,
+  };
+
+  // 1. Main group channel ("group") renders clickable avatar trigger.
+  const { rerender } = render(
+    <GroupChatHeader
+      {...baseProps}
+      activeChannel={mainGroupChannel}
+      activeChannelId="group"
+      channelDisplay={{
+        title: '总工作群',
+        badge: null,
+        avatarMode: 'group',
+        primaryAgent: null,
+        secondaryAgent: null,
+        focusAgent: null,
+      }}
+      isProjectGroup={false}
+      isGroupChannel
+    />,
+  );
+
+  fireEvent.click(screen.getByTestId('project-group-avatar-trigger'));
+  assert.equal(onOpenProjectAvatarPicker.mock.calls.length, 1);
+
+  // 2. Project group channel also renders clickable avatar trigger.
+  const projectChannel: GroupChannelSummary = {
+    id: 'project:a1d4a500-7b2e-4c91-8a11-000000000003',
+    kind: 'group',
+    title: '项目群',
+    projectNodeId: 'local',
+    projectId: 'task-management',
+    participants: [],
+    createdAt: '2026-12-09T00:00:00.000Z',
+    updatedAt: '2026-12-09T00:00:00.000Z',
+    lastMessageId: null,
+    lastMessagePreview: null,
+    lastMessageAt: null,
+    lastSenderName: null,
+    unreadCount: 0,
+  };
+  rerender(
+    <GroupChatHeader
+      {...baseProps}
+      activeChannel={projectChannel}
+      activeChannelId={projectChannel.id}
+      channelDisplay={{
+        title: '项目群',
+        badge: null,
+        avatarMode: 'group',
+        primaryAgent: null,
+        secondaryAgent: null,
+        focusAgent: null,
+      }}
+      isProjectGroup
+      isGroupChannel
+    />,
+  );
+
+  fireEvent.click(screen.getByTestId('project-group-avatar-trigger'));
+  assert.equal(onOpenProjectAvatarPicker.mock.calls.length, 2);
+
+  // 3. DM channel does NOT render clickable group avatar trigger.
+  const dmChannel: GroupChannelSummary = {
+    id: 'dm:local:task-1',
+    kind: 'dm',
+    title: '单聊',
+    participants: [],
+    createdAt: '2026-12-09T00:00:00.000Z',
+    updatedAt: '2026-12-09T00:00:00.000Z',
+    lastMessageId: null,
+    lastMessagePreview: null,
+    lastMessageAt: null,
+    lastSenderName: null,
+    unreadCount: 0,
+  };
+  rerender(
+    <GroupChatHeader
+      {...baseProps}
+      activeChannel={dmChannel}
+      activeChannelId={dmChannel.id}
+      channelDisplay={{
+        title: '单聊',
+        badge: null,
+        avatarMode: 'single',
+        primaryAgent: null,
+        secondaryAgent: null,
+        focusAgent: null,
+      }}
+      isProjectGroup={false}
+      isGroupChannel={false}
+    />,
+  );
+
+  assert.equal(screen.queryByTestId('project-group-avatar-trigger'), null);
 });

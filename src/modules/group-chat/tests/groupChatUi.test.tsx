@@ -9,6 +9,12 @@ import { afterEach, beforeEach, test, vi } from 'vitest';
 import { hydrateMembersWithAgentAvatarIndex } from '@/modules/group-chat/agentAvatarIndex';
 import { groupSessionMembersByTask } from '@/modules/group-chat/taskMemberAggregation';
 import {
+  appendComposerText,
+  getComposerText,
+  pressComposerKey,
+  setComposerText,
+} from '@/modules/group-chat/tests/tiptapTestHelpers';
+import {
   AGENT_POKEMON_POOL,
   buildAgentAvatarIndex,
   buildMentionCandidates,
@@ -618,7 +624,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
-  window.localStorage.removeItem('friday:chat-sidebar-sections');
+  window.localStorage.removeItem('friday:chat-sidebar-node-expanded');
   vi.unstubAllGlobals();
 });
 
@@ -749,18 +755,19 @@ test('protects Chinese IME Enter composition, removes redundant @星期五 short
   assert.equal(screen.queryByRole('button', { name: '@星期五' }), null);
 
   // Typing + Enter during IME composition must NOT submit.
-  fireEvent.change(textarea, { target: { value: '@星期五 请检查' } });
+  setComposerText(textarea, '@星期五 请检查');
   fireEvent.compositionStart(textarea);
-  fireEvent.keyDown(textarea, { key: 'Enter', keyCode: 229 });
+  pressComposerKey(textarea, { key: 'Enter', keyCode: 229 });
   assert.equal(mockSendMessage.mock.calls.length, 0);
 
   // Shift+Enter after composition end must NOT submit either.
   fireEvent.compositionEnd(textarea);
-  fireEvent.keyDown(textarea, { key: 'Enter', shiftKey: true });
+  pressComposerKey(textarea, { key: 'Enter', shiftKey: true });
   assert.equal(mockSendMessage.mock.calls.length, 0);
 
-  // Plain Enter submits the message.
-  fireEvent.keyDown(textarea, { key: 'Enter', shiftKey: false });
+  // Wait past ProseMirror's 200ms WebKit/Safari post-compositionend Enter guard, then plain Enter submits.
+  await new Promise((resolve) => setTimeout(resolve, 220));
+  pressComposerKey(textarea, { key: 'Enter', shiftKey: false });
   await waitFor(() => {
     assert.equal(mockSendMessage.mock.calls.length, 1);
   });
@@ -1308,8 +1315,8 @@ test('fused left channel sidebar + Dockview GroupChatPanel switches channels, hi
 
   // 3. Jump in and send a message directly into that transparent DM channel.
   const textarea = screen.getByLabelText('发送工作群消息');
-  fireEvent.change(textarea, { target: { value: '我也来围观一下，继续跑全量' } });
-  fireEvent.keyDown(textarea, { key: 'Enter', shiftKey: false });
+  setComposerText(textarea, '我也来围观一下，继续跑全量');
+  pressComposerKey(textarea, { key: 'Enter', shiftKey: false });
   await waitFor(() => {
     assert.equal(mockSendMessage.mock.calls.length, 1);
   });
@@ -1347,11 +1354,11 @@ test('fused left channel sidebar + Dockview GroupChatPanel switches channels, hi
 test('smart @ mention menu exposes Friday + all members (including offline dormant with gray avatar) in Task-Session format and submits structured memberId', async () => {
   renderWorkspaceGroupChat({ initialTabOpen: true });
 
-  const textarea = (await screen.findByLabelText('发送工作群消息')) as HTMLTextAreaElement;
+  const textarea = await screen.findByLabelText('发送工作群消息');
   await screen.findByTestId('chat-members-node-group-node-win');
 
   // 1. In main group, typing "@" pins concrete Friday sessions first (no duplicate generic Friday), then ALL other members.
-  fireEvent.change(textarea, { target: { value: '请看 @', selectionStart: 4 } });
+  setComposerText(textarea, '请看 @');
   const groupMenu = await screen.findByTestId('group-chat-mention-menu');
   const groupOptions = within(groupMenu).getAllByRole('option');
   assert.equal(groupOptions.length, 3);
@@ -1371,38 +1378,38 @@ test('smart @ mention menu exposes Friday + all members (including offline dorma
   assert.ok(dormantAvatar?.className.includes('grayscale'));
   assert.ok(dormantAvatar?.className.includes('opacity-60'));
 
-  // ArrowDown highlights the 2nd option (Windows训练-训练主进程), Enter binds a structured mention pill and strips `@` WITHOUT submitting yet.
-  fireEvent.keyDown(textarea, { key: 'ArrowDown' });
+  // ArrowDown highlights the 2nd option (Windows训练-训练主进程), Enter inserts an inline mention pill WITHOUT submitting yet.
+  pressComposerKey(textarea, { key: 'ArrowDown' });
   assert.equal(groupOptions[1].getAttribute('aria-selected'), 'true');
-  fireEvent.keyDown(textarea, { key: 'Enter' });
+  pressComposerKey(textarea, { key: 'Enter' });
   assert.equal(mockSendMessage.mock.calls.length, 0);
-  assert.equal(textarea.value, '请看 ');
+  assert.equal(getComposerText(textarea), '请看 @Windows训练-训练主进程 ');
   assert.equal(screen.queryByTestId('group-chat-mention-menu'), null);
-  const boundPill = screen.getByTestId('composer-mention-pill-node-win:win-train:sess-win');
+  const boundPill = within(textarea).getByTestId('composer-mention-pill-node-win:win-train:sess-win');
   assert.ok(boundPill.textContent?.includes('@Windows训练-训练主进程'));
   assert.ok(boundPill.textContent?.includes('WIN'));
 
-  // Submitting sends clean text content AND structured memberId in `mentions` for exact session wakeup!
-  fireEvent.change(textarea, { target: { value: '请看 帮忙核对一下', selectionStart: 9 } });
-  fireEvent.keyDown(textarea, { key: 'Enter', shiftKey: false });
+  // Submitting sends readable inline `@displayName` content AND structured memberId in `mentions` for exact session wakeup!
+  appendComposerText(textarea, '帮忙核对一下');
+  pressComposerKey(textarea, { key: 'Enter', shiftKey: false });
   await waitFor(() => {
     assert.equal(mockSendMessage.mock.calls.length, 1);
   });
-  assert.equal(mockSendMessage.mock.calls[0][0].content, '请看 帮忙核对一下');
+  assert.equal(mockSendMessage.mock.calls[0][0].content, '请看 @Windows训练-训练主进程 帮忙核对一下');
   assert.deepEqual(mockSendMessage.mock.calls[0][0].mentions, ['node-win:win-train:sess-win']);
 
   // 2. Fuzzy filter "@训练" matches both taskTitle and sessionLabel; IME Enter does not pick/submit; Esc closes menu.
-  fireEvent.change(textarea, { target: { value: '@训练', selectionStart: 3 } });
+  setComposerText(textarea, '@训练');
   const filteredMenu = await screen.findByTestId('group-chat-mention-menu');
   assert.equal(within(filteredMenu).getAllByRole('option').length, 1);
   assert.ok(within(filteredMenu).getByTestId('mention-option-win-train-sess-win'));
 
   fireEvent.compositionStart(textarea);
-  fireEvent.keyDown(textarea, { key: 'Enter', keyCode: 229 });
+  pressComposerKey(textarea, { key: 'Enter', keyCode: 229 });
   assert.equal(mockSendMessage.mock.calls.length, 1);
   fireEvent.compositionEnd(textarea);
 
-  fireEvent.keyDown(textarea, { key: 'Escape' });
+  pressComposerKey(textarea, { key: 'Escape' });
   assert.equal(screen.queryByTestId('group-chat-mention-menu'), null);
 });
 
@@ -1736,12 +1743,12 @@ test('enlarged avatars, spacious composer textarea, and omitted duplicate mentio
   assert.equal(screen.getByTestId('chat-members-node-platform-node-win').textContent, 'WIN');
   assert.equal(screen.getByTestId('chat-members-node-platform-local').textContent, 'MAC');
 
-  // 4. Composer textarea is taller/more spacious (min-h-[88px] max-h-[220px]), and @ mention popup avatar is 28px (h-7 w-7).
-  const textarea = screen.getByLabelText('发送工作群消息') as HTMLTextAreaElement;
+  // 4. Composer surface is taller/more spacious (min-h-[88px] max-h-[220px]), and @ mention popup avatar is 24px (h-6 w-6).
+  const textarea = screen.getByLabelText('发送工作群消息');
   assert.ok(textarea.className.includes('min-h-[88px]'));
   assert.ok(textarea.className.includes('max-h-[220px]'));
 
-  fireEvent.change(textarea, { target: { value: '@', selectionStart: 1 } });
+  setComposerText(textarea, '@');
   const mentionMenu = await screen.findByTestId('group-chat-mention-menu');
   const mentionAvatar = mentionMenu.querySelector('[data-avatar-kind="pokemon"]');
   assert.ok(mentionAvatar?.className.includes('h-6 w-6'));
@@ -2437,13 +2444,13 @@ test('supports click-to-DM on bubble avatar/name, member Terminal hover action, 
     assert.deepEqual(mockSetFocusedTask.mock.calls.at(-1), ['idle-backlog', 'local']);
 
     // 2. @ mention menu uses valid Tailwind v3 highlight classes and scrolls highlighted option into view.
-    const textarea = screen.getByLabelText('发送工作群消息') as HTMLTextAreaElement;
-    fireEvent.change(textarea, { target: { value: '@', selectionStart: 1 } });
+    const textarea = screen.getByLabelText('发送工作群消息');
+    setComposerText(textarea, '@');
     const mentionMenu = await screen.findByTestId('group-chat-mention-menu');
     assert.ok(mentionMenu.className.includes('bg-popover/95'));
     assert.ok(!mentionMenu.className.includes('bg-popover/98'));
 
-    fireEvent.keyDown(textarea, { key: 'ArrowDown' });
+    pressComposerKey(textarea, { key: 'ArrowDown' });
     const selectedOption = within(mentionMenu).getByRole('option', { selected: true });
     assert.ok(selectedOption.className.includes('bg-primary/20'));
     assert.ok(selectedOption.className.includes('ring-primary/40'));
@@ -2555,8 +2562,8 @@ test('pins concrete Friday sessions (busy -> idle -> offline) without generic du
   const firstView = renderWorkspaceGroupChat({ initialTabOpen: true });
   await screen.findByTestId('chat-members-node-group-node-win');
 
-  const textarea = screen.getByLabelText('发送工作群消息') as HTMLTextAreaElement;
-  fireEvent.change(textarea, { target: { value: '@', selectionStart: 1 } });
+  const textarea = screen.getByLabelText('发送工作群消息');
+  setComposerText(textarea, '@');
   const menu = await screen.findByTestId('group-chat-mention-menu');
   const options = within(menu).getAllByRole('option');
 
@@ -2606,8 +2613,8 @@ test('pins concrete Friday sessions (busy -> idle -> offline) without generic du
 
   renderWorkspaceGroupChat({ initialTabOpen: true });
   await screen.findByTestId('chat-members-node-group-node-win');
-  const fallbackTextarea = screen.getByLabelText('发送工作群消息') as HTMLTextAreaElement;
-  fireEvent.change(fallbackTextarea, { target: { value: '@', selectionStart: 1 } });
+  const fallbackTextarea = screen.getByLabelText('发送工作群消息');
+  setComposerText(fallbackTextarea, '@');
   const fallbackMenu = await screen.findByTestId('group-chat-mention-menu');
   const fallbackOptions = within(fallbackMenu).getAllByRole('option');
   assert.equal(fallbackOptions.length, 2);
@@ -2630,22 +2637,20 @@ test('renders crisp frameless Master Ball SVG emblem for the main group channel 
   renderWorkspaceGroupChat({ initialTabOpen: true, withChannelSidebar: true });
 
   await screen.findByTestId('chat-channel-item-group');
-  const leagueBadges = document.querySelectorAll('[data-avatar-kind="group"][data-group-emblem="league-badge"]');
-  // Main Work Group renders the golden League Emblem in left channel sidebar (md: h-7 w-7), chat header (sm: h-6 w-6), and perched composer nameplate (h-6 w-6).
-  assert.equal(leagueBadges.length, 3);
-  assert.ok(leagueBadges[0].className.includes('h-7 w-7'));
-  assert.ok(leagueBadges[1].className.includes('h-6 w-6'));
-  assert.ok(leagueBadges[2].className.includes('h-6 w-6'));
-  assert.equal(leagueBadges[0].className.includes('ring-1'), false);
-  assert.equal(leagueBadges[0].className.includes('shadow-sm'), false);
-  const leagueBadgeSvg = leagueBadges[0].querySelector('svg');
+  // Main Work Group defaults to IM member mosaic in left channel sidebar (md: h-7 w-7) and chat header (sm: h-6 w-6),
+  // while composer nameplate keeps the League Emblem (`badge:league`).
+  const groupMosaics = document.querySelectorAll('[data-avatar-kind="group-mosaic"]');
+  assert.ok(groupMosaics.length >= 2);
+  assert.ok(groupMosaics[0].className.includes('h-7 w-7'));
+  assert.ok(groupMosaics[1].className.includes('h-6 w-6'));
+  const nameplate = screen.getByTestId('chat-composer-nameplate');
+  const nameplateBadge = nameplate.querySelector('[data-avatar-kind="group"][data-group-emblem="league-badge"]');
+  assert.ok(nameplateBadge);
+  assert.ok(nameplateBadge.className.includes('h-6 w-6'));
+  const leagueBadgeSvg = nameplateBadge.querySelector('svg');
   assert.equal(leagueBadgeSvg?.getAttribute('viewBox'), '0 0 16 16');
   assert.equal(leagueBadgeSvg?.getAttribute('shape-rendering'), 'crispEdges');
-  assert.equal(leagueBadges[0].getAttribute('data-project-avatar'), 'badge:league');
-  assert.equal(leagueBadges[1].getAttribute('data-project-avatar'), 'badge:league');
-  assert.equal(leagueBadges[2].getAttribute('data-project-avatar'), 'badge:league');
-
-  const nameplate = screen.getByTestId('chat-composer-nameplate');
+  assert.equal(nameplateBadge.getAttribute('data-project-avatar'), 'badge:league');
   assert.equal(nameplate.getAttribute('data-nameplate-mode'), 'group');
   assert.ok(nameplate.textContent?.includes('工作群'));
   assert.equal(nameplate.textContent?.includes('大师球'), false);
@@ -2680,7 +2685,7 @@ test('formats user-DM, Friday-DM, and true 2-Agent DM cleanly and displays live 
           taskTitle: '星期五',
           sessionId: 'f-high',
           sessionLabel: 'high',
-          label: 'high',
+          label: '星期五 · high',
         },
       ],
       createdAt: '2026-12-05T00:00:00.000Z',
@@ -2871,7 +2876,7 @@ test('keeps unified Arceus (#493) avatar across all _friday sessions while prese
           taskTitle: '星期五',
           sessionId: 'f-high',
           sessionLabel: 'high',
-          label: 'high',
+          label: '星期五 · high',
         },
       ],
       createdAt: '2026-12-05T01:39:00.000Z',
@@ -2984,7 +2989,7 @@ test('keeps unified Arceus (#493) avatar across all _friday sessions while prese
   const quickActions = screen.getByTestId('agent-context-quick-actions');
   fireEvent.click(within(quickActions).getByRole('button', { name: '个人目录' }));
   assert.deepEqual(mockToggleRepoDrawer.mock.calls.at(-1)?.[0], {
-    name: '星期五',
+    name: '星期五 · high',
     path: '/workbench/tasks/_friday',
   });
   fireEvent.click(within(quickActions).getByRole('button', { name: 'AGENTS.md' }));
@@ -4264,10 +4269,10 @@ test('isolates text & pending-image drafts per channelId, shows [草稿] badge o
     await screen.findByTestId('group-message-3');
     await screen.findByTestId(`chat-channel-item-${dmChannelId}`);
 
-    const textarea = screen.getByLabelText('发送工作群消息') as HTMLTextAreaElement;
+    const textarea = screen.getByLabelText('发送工作群消息');
     // 1. In Main Group (Channel A), type draft text + trigger @ mention popup + stage an image.
-    fireEvent.change(textarea, { target: { value: '草稿测试 @星', selectionStart: 7 } });
-    assert.equal(textarea.value, '草稿测试 @星');
+    setComposerText(textarea, '草稿测试 @星');
+    assert.equal(getComposerText(textarea), '草稿测试 @星');
     assert.ok(screen.getByTestId('group-chat-mention-menu'));
 
     const fileInput = screen.getByTestId('group-chat-image-input') as HTMLInputElement;
@@ -4285,8 +4290,8 @@ test('isolates text & pending-image drafts per channelId, shows [草稿] badge o
     fireEvent.click(screen.getByTestId(`chat-channel-item-${dmChannelId}`));
     await screen.findByTestId('group-message-20');
 
-    const dmTextarea = screen.getByLabelText('发送工作群消息') as HTMLTextAreaElement;
-    assert.equal(dmTextarea.value, '');
+    const dmTextarea = screen.getByLabelText('发送工作群消息');
+    assert.equal(getComposerText(dmTextarea), '');
     assert.equal(Boolean(screen.queryByTestId('group-chat-pending-images')), false);
     assert.equal(Boolean(screen.queryByTestId('group-chat-mention-menu')), false);
     assert.equal(screen.getByTestId('chat-channel-draft-badge-group').textContent, '[草稿]');
@@ -4301,8 +4306,8 @@ test('isolates text & pending-image drafts per channelId, shows [草稿] badge o
     });
 
     fireEvent.click(screen.getByTestId('chat-channel-item-group'));
-    const restoredTextarea = screen.getByLabelText('发送工作群消息') as HTMLTextAreaElement;
-    assert.equal(restoredTextarea.value, '草稿测试 @星');
+    const restoredTextarea = screen.getByLabelText('发送工作群消息');
+    assert.equal(getComposerText(restoredTextarea), '草稿测试 @星');
     assert.equal(screen.getAllByTestId('group-chat-pending-image-item').length, 1);
     assert.equal(Boolean(screen.queryByTestId('chat-channel-draft-badge-group')), false);
     assert.equal(screen.getByTestId(`chat-channel-draft-badge-${dmChannelId}`).textContent, '[草稿]');
@@ -4312,7 +4317,7 @@ test('isolates text & pending-image drafts per channelId, shows [草稿] badge o
     // 3. Sending in Channel A clears ONLY Channel A's draft and revokes A's blob URL, leaving Channel B's draft untouched.
     fireEvent.click(screen.getByLabelText('发送消息'));
     await waitFor(() => {
-      assert.equal((screen.getByLabelText('发送工作群消息') as HTMLTextAreaElement).value, '');
+      assert.equal(getComposerText(screen.getByLabelText('发送工作群消息')), '');
       assert.equal(Boolean(screen.queryByTestId('group-chat-pending-images')), false);
     });
     assert.deepEqual(revokedUrls, ['blob:draft-img-1']);
@@ -4339,16 +4344,16 @@ test('async send completion clears only the sent channel draft and never wipes a
   await screen.findByTestId(`chat-channel-item-${dmChannelId}`);
 
   // Type in Channel A and fire send (held pending).
-  const textarea = screen.getByLabelText('发送工作群消息') as HTMLTextAreaElement;
-  fireEvent.change(textarea, { target: { value: '发往工作群的消息' } });
+  const textarea = screen.getByLabelText('发送工作群消息');
+  setComposerText(textarea, '发往工作群的消息');
   fireEvent.click(screen.getByLabelText('发送消息'));
-  assert.equal(textarea.value, '');
+  assert.equal(getComposerText(textarea), '');
 
   // Switch to Channel B while A's send is still in flight, and type a draft in B.
   fireEvent.click(screen.getByTestId(`chat-channel-item-${dmChannelId}`));
   await screen.findByTestId('group-message-20');
-  const dmTextarea = screen.getByLabelText('发送工作群消息') as HTMLTextAreaElement;
-  fireEvent.change(dmTextarea, { target: { value: '正在给 Win 写的半句话' } });
+  const dmTextarea = screen.getByLabelText('发送工作群消息');
+  setComposerText(dmTextarea, '正在给 Win 写的半句话');
 
   // Resolve Channel A's send -> Channel B's draft MUST stay intact!
   await act(async () => {
@@ -4383,7 +4388,7 @@ test('async send completion clears only the sent channel draft and never wipes a
     );
   });
 
-  assert.equal((screen.getByLabelText('发送工作群消息') as HTMLTextAreaElement).value, '正在给 Win 写的半句话');
+  assert.equal(getComposerText(screen.getByLabelText('发送工作群消息')), '正在给 Win 写的半句话');
   assert.equal(Boolean(screen.queryByTestId('chat-channel-draft-badge-group')), false);
 });
 
@@ -4417,7 +4422,7 @@ test('preserves channel drafts across GroupChatPanel unmount/remount (e.g. Kanba
     );
     await screen.findByTestId('group-message-3');
 
-    fireEvent.change(screen.getByLabelText('发送工作群消息'), { target: { value: '切看板再切回来也不能丢' } });
+    setComposerText(screen.getByLabelText('发送工作群消息'), '切看板再切回来也不能丢');
     const pngFile = new File([new Uint8Array([137, 80, 78, 71])], 'keep-me.png', { type: 'image/png' });
     fireEvent.change(screen.getByTestId('group-chat-image-input'), { target: { files: [pngFile] } });
     await waitFor(() => {
@@ -4432,7 +4437,7 @@ test('preserves channel drafts across GroupChatPanel unmount/remount (e.g. Kanba
     // Remount GroupChatPanel: both draft text and pending image are seamlessly restored!
     fireEvent.click(screen.getByTestId('toggle-chat-panel-mount'));
     await screen.findByTestId('group-chat-panel');
-    assert.equal((screen.getByLabelText('发送工作群消息') as HTMLTextAreaElement).value, '切看板再切回来也不能丢');
+    assert.equal(getComposerText(screen.getByLabelText('发送工作群消息')), '切看板再切回来也不能丢');
     assert.equal(screen.getAllByTestId('group-chat-pending-image-item').length, 1);
 
     // Unmounting GroupChatProvider cleans up all remaining blob URLs cleanly.
@@ -4515,15 +4520,14 @@ test('renders project:<nodeId>:<taskId> channels in dedicated 项目群 section 
     />,
   );
 
-  // Project group appears inside its dedicated 项目群 section, separated from 单聊 (1).
-  const projectSection = screen.getByTestId('chat-project-groups-section');
-  assert.ok(within(projectSection).getByText('项目群 (1)'));
-  const projRow = within(projectSection).getByTestId('chat-channel-item-project:local:proj-alpha');
+  // Project group and DM are mixed inside their owning machine node group (`local`), with IM mosaic avatar on the project group.
+  const localGroup = screen.getByTestId('chat-node-group-local');
+  const projRow = within(localGroup).getByTestId('chat-channel-item-project:local:proj-alpha');
   assert.ok(projRow.textContent?.includes('FRIDAY 2.0 升级 · 项目群'));
   assert.ok(projRow.textContent?.includes('2 位项目成员'));
-  assert.ok(projRow.querySelector('[data-avatar-kind="project-badge"]'));
+  assert.ok(projRow.querySelector('[data-avatar-kind="group-mosaic"]'));
   assert.equal(projRow.querySelector('[data-avatar-kind="user-pikachu"]'), null);
-  assert.ok(screen.getByText('单聊 (1)'));
+  assert.ok(within(localGroup).getByTestId('chat-channel-item-dm:task:local:_friday__user:local'));
 });
 
 test('project group scopes right member sidebar & @ mention candidates to channel participants, renders compact system join/leave notices, and live-updates on WS channel frames', async () => {
@@ -4652,8 +4656,8 @@ test('project group scopes right member sidebar & @ mention candidates to channe
   assert.equal(within(membersAside).queryByTestId('chat-member-row-node-win-win-train-sess-win-9'), null);
 
   // 2. Typing "@" inside project group suggests @所有人 + the 2 project group participants (not unrelated Win member).
-  const composer = screen.getByLabelText('发送工作群消息') as HTMLTextAreaElement;
-  fireEvent.change(composer, { target: { value: '@', selectionStart: 1 } });
+  const composer = screen.getByLabelText('发送工作群消息');
+  setComposerText(composer, '@');
   const mentionMenu = await screen.findByTestId('group-chat-mention-menu');
   const mentionOptions = within(mentionMenu).getAllByRole('option');
   assert.equal(mentionOptions.length, 3);
@@ -6221,12 +6225,12 @@ test('closing DMs and project groups hides them with localStorage persistence, u
     />,
   );
 
-  // Main group has NO close button; non-main project group & DMs have close buttons.
+  // Main group has NO close button; non-main project group & DMs have close buttons inside the local node group.
   assert.equal(screen.queryByTestId('chat-channel-close-group'), null);
   assert.ok(screen.getByTestId(`chat-channel-close-${projChannelId}`));
   assert.ok(screen.getByTestId(`chat-channel-close-${dmAlphaId}`));
-  assert.ok(screen.getByText('项目群 (1)'));
-  assert.ok(screen.getByText('单聊 (2)'));
+  const localNodeGroup = screen.getByTestId('chat-node-group-local');
+  assert.equal(within(localNodeGroup).getAllByTestId(/^chat-channel-item-/).length, 3);
 
   // 1. Pin active DM `dm:alpha`, then close it -> hides from list, unpins, persists lastMessageId=10, switches back to 'group'.
   fireEvent.click(screen.getByTestId(`chat-channel-pin-${dmAlphaId}`));
@@ -6234,7 +6238,7 @@ test('closing DMs and project groups hides them with localStorage persistence, u
 
   fireEvent.click(screen.getByTestId(`chat-channel-close-${dmAlphaId}`));
   assert.equal(screen.queryByTestId(`chat-channel-item-${dmAlphaId}`), null);
-  assert.ok(screen.getByText('单聊 (1)'));
+  assert.equal(within(localNodeGroup).getAllByTestId(/^chat-channel-item-/).length, 2);
   assert.equal(window.localStorage.getItem(PINNED_CHANNELS_STORAGE_KEY), null);
   assert.equal(selectedCalls[selectedCalls.length - 1], 'group');
 
@@ -6256,7 +6260,7 @@ test('closing DMs and project groups hides them with localStorage persistence, u
   assert.equal(selectedCalls[selectedCalls.length - 1], projChannelId);
   fireEvent.change(searchInput, { target: { value: '' } });
   assert.ok(screen.getByTestId(`chat-channel-item-${projChannelId}`));
-  assert.ok(screen.getByText('项目群 (1)'));
+  assert.equal(within(localNodeGroup).getAllByTestId(/^chat-channel-item-/).length, 2);
 
   // 4. Hidden `dm:alpha` receives a newer message (lastMessageId: 11 > 10) -> automatically resurfaces & clears storage!
   rerender(
@@ -6272,7 +6276,7 @@ test('closing DMs and project groups hides them with localStorage persistence, u
   );
   await waitFor(() => {
     assert.ok(screen.getByTestId(`chat-channel-item-${dmAlphaId}`));
-    assert.ok(screen.getByText('单聊 (2)'));
+    assert.equal(within(localNodeGroup).getAllByTestId(/^chat-channel-item-/).length, 3);
     assert.equal(window.localStorage.getItem(HIDDEN_CHANNELS_STORAGE_KEY), null);
   });
 
@@ -6503,9 +6507,9 @@ test('DM picker lists ALL Mac & Windows personnel (multi-session dormant/active 
     },
   ];
 
-  // 1. Hydrating members replaces legacy English CLI session titles with authoritative team names while preserving `_friday` sessionLabel.
+  // 1. Hydrating members replaces legacy CLI session titles with authoritative team names (including `_friday` coordinators).
   const hydratedMembers = hydrateMembersWithAgentAvatarIndex(rawMembers, agentIndex);
-  assert.equal(hydratedMembers.find((m) => m.sessionId === 'sess-fri')?.sessionLabel, 'high');
+  assert.equal(hydratedMembers.find((m) => m.sessionId === 'sess-fri')?.sessionLabel, '星期五 · high');
   assert.equal(hydratedMembers.find((m) => m.sessionId === 'sess-adas-1')?.sessionLabel, 'mac 端 adas 算法');
   assert.equal(hydratedMembers.find((m) => m.sessionId === 'sess-adas-2')?.sessionLabel, 'ADAS PM');
   assert.equal(hydratedMembers.find((m) => m.sessionId === 'sess-eng-1')?.sessionLabel, '工程 1 号');
@@ -7910,17 +7914,14 @@ test('global immutable project:<uuid> channel resolves projectNodeId/projectId m
   renderWorkspaceGroupChat({ initialTabOpen: true, withChannelSidebar: true });
 
   const projectRow = await screen.findByTestId(`chat-channel-item-${uuidChannelId}`);
-  const rowBadgeEl = projectRow.querySelector('[data-project-avatar]');
-  assert.equal(rowBadgeEl?.getAttribute('data-project-avatar'), expectedLegacyBadge);
+  // Default uncustomized project group with members renders IM member mosaic in sidebar & header,
+  // while composer nameplate & badge seed keep the exact pre-UUID Gym Badge.
+  assert.ok(projectRow.querySelector('[data-avatar-kind="group-mosaic"]'));
 
   fireEvent.click(projectRow);
 
-  // Header avatar trigger and composer nameplate must keep the exact same Gym Badge as pre-UUID migration.
   const headerTrigger = await screen.findByTestId('project-group-avatar-trigger');
-  assert.equal(
-    headerTrigger.querySelector('[data-project-avatar]')?.getAttribute('data-project-avatar'),
-    expectedLegacyBadge,
-  );
+  assert.ok(headerTrigger.querySelector('[data-avatar-kind="group-mosaic"]'));
   const nameplate = await screen.findByTestId('chat-composer-nameplate');
   assert.equal(
     nameplate.querySelector('[data-project-avatar]')?.getAttribute('data-project-avatar'),
@@ -8637,19 +8638,18 @@ test('moves archived project groups into default-collapsed 已归档项目群 se
 
   renderWorkspaceGroupChat({ initialTabOpen: true, withChannelSidebar: true });
 
-  // 1. Both in_progress and done project groups stay in `项目群 (2)` without archived badge.
-  const activeSection = await screen.findByTestId('chat-project-groups-section');
-  assert.ok(activeSection.textContent?.includes('项目群 (2)'));
-  assert.ok(within(activeSection).getByTestId(`chat-channel-item-${activeProjectId}`));
-  assert.ok(within(activeSection).getByTestId(`chat-channel-item-${doneProjectId}`));
-  assert.equal(within(activeSection).queryByTestId(`chat-channel-item-${archivedProjectId}`), null);
+  // 1. Both in_progress and done project groups stay active in the local machine group without archived badge.
+  const activeNodeSection = await screen.findByTestId('chat-node-group-local');
+  assert.ok(within(activeNodeSection).getByTestId(`chat-channel-item-${activeProjectId}`));
+  assert.ok(within(activeNodeSection).getByTestId(`chat-channel-item-${doneProjectId}`));
+  assert.equal(within(activeNodeSection).queryByTestId(`chat-channel-item-${archivedProjectId}`), null);
   assert.equal(screen.queryByTestId(`chat-channel-archived-badge-${activeProjectId}`), null);
   assert.equal(screen.queryByTestId(`chat-channel-archived-badge-${doneProjectId}`), null);
 
-  // 2. Archived project group is tucked inside bottom `已归档项目群 (1)`, collapsed by default.
+  // 2. Archived project group is tucked inside bottom `已归档 (1)`, collapsed by default.
   const archivedToggle = screen.getByTestId('chat-archived-groups-toggle');
   assert.equal(archivedToggle.getAttribute('aria-expanded'), 'false');
-  assert.ok(archivedToggle.textContent?.includes('已归档项目群 (1)'));
+  assert.ok(archivedToggle.textContent?.includes('已归档 (1)'));
   assert.equal(screen.queryByTestId(`chat-channel-item-${archivedProjectId}`), null);
 
   // 3. Searching a keyword matching the archived channel auto-expands `已归档项目群 (1)` with `已结项` badge & dimmed avatar.
@@ -9005,7 +9005,8 @@ test('filters archived agents (status === archived) from DM list, DM picker, mem
   assert.ok(screen.getByTestId(`chat-channel-item-${activeDmId}`));
   assert.equal(screen.queryByTestId(`chat-channel-item-${archivedDmId}`), null);
   assert.equal(screen.queryByTestId(`chat-channel-item-${dualArchivedDmId}`), null);
-  assert.ok(screen.getByText('单聊 (1)'));
+  const localChatGroup = screen.getByTestId('chat-node-group-local');
+  assert.equal(within(localChatGroup).getAllByTestId(/^chat-channel-item-/).length, 2);
   assert.ok(screen.getByTestId(`chat-channel-item-${projectChannelId}`).textContent?.includes('2 位项目成员'));
 
   fireEvent.click(screen.getByTestId('chat-new-dm-button'));
@@ -9082,9 +9083,9 @@ test('filters archived agents (status === archived) from DM list, DM picker, mem
   assert.ok(msgCard.querySelector('[data-avatar-kind="pokemon"][data-pokemon-id="143"]'));
 });
 
-test('GroupChatChannelSidebar supports collapsing 项目群 and 单聊 with unread summary badges, search auto-expand, and localStorage persistence', () => {
+test('GroupChatChannelSidebar supports collapsing machine node groups with aggregated unread badge, search auto-expand, and localStorage persistence', () => {
   const mainChannel: GroupChannelSummary = {
-    id: 'group:main',
+    id: 'group',
     kind: 'group',
     title: '工作群',
     participants: [],
@@ -9141,7 +9142,7 @@ test('GroupChatChannelSidebar supports collapsing 项目群 and 单聊 with unre
   const { rerender, unmount } = render(
     <GroupChatChannelSidebar
       channels={[mainChannel, projectGroup, dmChannel]}
-      activeChannelId="group:main"
+      activeChannelId="group"
       members={[]}
       unassignedTasks={[]}
       onlineMemberCount={1}
@@ -9150,34 +9151,28 @@ test('GroupChatChannelSidebar supports collapsing 项目群 and 单聊 with unre
     />,
   );
 
-  const projectGroupsToggle = screen.getByTestId('chat-project-groups-toggle');
-  const dmsToggle = screen.getByTestId('chat-dms-toggle');
-  assert.equal(projectGroupsToggle.getAttribute('aria-expanded'), 'true');
-  assert.equal(dmsToggle.getAttribute('aria-expanded'), 'true');
+  const localToggle = screen.getByTestId('chat-node-toggle-local');
+  assert.equal(localToggle.getAttribute('aria-expanded'), 'true');
   assert.ok(screen.getByTestId('chat-channel-item-project:alpha-1'));
   assert.ok(screen.getByTestId('chat-channel-item-dm:local:task-a:sess-a'));
-  assert.equal(screen.queryByTestId('chat-project-groups-unread'), null);
-  assert.equal(screen.queryByTestId('chat-dms-unread'), null);
+  assert.equal(screen.queryByTestId('chat-node-unread-local'), null);
 
-  // Collapse both sections -> lists hidden, compact unread badges shown, persisted to localStorage.
-  fireEvent.click(projectGroupsToggle);
-  fireEvent.click(dmsToggle);
-  assert.equal(projectGroupsToggle.getAttribute('aria-expanded'), 'false');
-  assert.equal(dmsToggle.getAttribute('aria-expanded'), 'false');
+  // Collapse local machine group -> hides mixed channels, surfaces aggregated unread badge (4 + 3 = 7), persists to localStorage.
+  fireEvent.click(localToggle);
+  assert.equal(localToggle.getAttribute('aria-expanded'), 'false');
   assert.equal(screen.queryByTestId('chat-channel-item-project:alpha-1'), null);
   assert.equal(screen.queryByTestId('chat-channel-item-dm:local:task-a:sess-a'), null);
-  assert.equal(screen.getByTestId('chat-project-groups-unread').textContent, '4');
-  assert.equal(screen.getByTestId('chat-dms-unread').textContent, '3');
+  assert.equal(screen.getByTestId('chat-node-unread-local').textContent, '7');
   assert.deepEqual(
-    JSON.parse(window.localStorage.getItem('friday:chat-sidebar-sections') ?? '{}'),
-    { projectGroups: false, dms: false },
+    JSON.parse(window.localStorage.getItem('friday:chat-sidebar-node-expanded') ?? '{}'),
+    { local: false },
   );
 
-  // Active search query auto-expands collapsed sections to reveal matching results.
+  // Active search query auto-expands collapsed node group to reveal matching results.
   rerender(
     <GroupChatChannelSidebar
       channels={[mainChannel, projectGroup, dmChannel]}
-      activeChannelId="group:main"
+      activeChannelId="group"
       members={[]}
       unassignedTasks={[]}
       onlineMemberCount={1}
@@ -9186,15 +9181,15 @@ test('GroupChatChannelSidebar supports collapsing 项目群 and 单聊 with unre
       onStartDm={vi.fn(async () => null)}
     />,
   );
-  assert.equal(screen.getByTestId('chat-project-groups-toggle').getAttribute('aria-expanded'), 'true');
+  assert.equal(screen.getByTestId('chat-node-toggle-local').getAttribute('aria-expanded'), 'true');
   assert.ok(screen.getByTestId('chat-channel-item-project:alpha-1'));
 
-  // Remounting without search restores persisted collapsed states from localStorage.
+  // Remounting without search restores persisted collapsed state from localStorage.
   unmount();
   render(
     <GroupChatChannelSidebar
       channels={[mainChannel, projectGroup, dmChannel]}
-      activeChannelId="group:main"
+      activeChannelId="group"
       members={[]}
       unassignedTasks={[]}
       onlineMemberCount={1}
@@ -9202,8 +9197,6 @@ test('GroupChatChannelSidebar supports collapsing 项目群 and 单聊 with unre
       onStartDm={vi.fn(async () => null)}
     />,
   );
-  assert.equal(screen.getByTestId('chat-project-groups-toggle').getAttribute('aria-expanded'), 'false');
-  assert.equal(screen.getByTestId('chat-dms-toggle').getAttribute('aria-expanded'), 'false');
-  assert.equal(screen.getByTestId('chat-project-groups-unread').textContent, '4');
-  assert.equal(screen.getByTestId('chat-dms-unread').textContent, '3');
+  assert.equal(screen.getByTestId('chat-node-toggle-local').getAttribute('aria-expanded'), 'false');
+  assert.equal(screen.getByTestId('chat-node-unread-local').textContent, '7');
 });

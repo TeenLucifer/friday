@@ -1,3 +1,7 @@
+import {
+  lookupAuthoritativeAgentMeta,
+  type AgentAvatarIndex,
+} from '@/modules/group-chat/agentAvatarIndex';
 import { doesStructuredMentionMatchMember } from '@/modules/group-chat/structuredMentions';
 import { LOCAL_NODE_ID, normalizeNodeId } from '@/shared/nodeRouting';
 import type {
@@ -319,14 +323,42 @@ export type ChannelDisplayInfo = {
   focusAgent: GroupChannelParticipant | null;
 };
 
+type ParticipantWithAgentMeta = GroupChannelParticipant & {
+  agentId?: string | null;
+};
+
 function isOwnerParticipant(participant: GroupChannelParticipant): boolean {
   return participant.kind === 'owner' || participant.taskId === '_friday';
 }
 
-function formatParticipantDisplayName(participant: GroupChannelParticipant): string {
-  if (isOwnerParticipant(participant)) {
+function resolveParticipantDisplayName(
+  participant: GroupChannelParticipant,
+  agentAvatarIndex?: AgentAvatarIndex | null,
+): string {
+  const isOwner = isOwnerParticipant(participant);
+  const pWithMeta = participant as ParticipantWithAgentMeta;
+  const authMeta = lookupAuthoritativeAgentMeta(
+    {
+      nodeId: participant.nodeId,
+      agentId: pWithMeta.agentId,
+      taskId: isOwner ? '_friday' : participant.taskId,
+      sessionId: participant.sessionId,
+    },
+    agentAvatarIndex,
+  );
+  const authoritativeName = authMeta?.name?.trim();
+  if (authoritativeName) {
+    return authoritativeName;
+  }
+
+  if (isOwner) {
+    const cleanLabel = participant.label?.trim();
+    if (cleanLabel && cleanLabel !== '_friday' && cleanLabel !== '星期五') {
+      return cleanLabel;
+    }
     return formatOwnerDisplayName(participant.sessionLabel);
   }
+
   return (
     participant.label?.trim()
     || participant.sessionLabel?.trim()
@@ -336,17 +368,18 @@ function formatParticipantDisplayName(participant: GroupChannelParticipant): str
   );
 }
 
-function formatShortDualParticipantName(participant: GroupChannelParticipant): string {
-  if (isOwnerParticipant(participant)) {
-    return formatOwnerDisplayName(participant.sessionLabel);
-  }
-  return (
-    participant.label?.trim()
-    || participant.sessionLabel?.trim()
-    || participant.taskTitle?.trim()
-    || participant.taskId
-    || '成员'
-  );
+function formatParticipantDisplayName(
+  participant: GroupChannelParticipant,
+  agentAvatarIndex?: AgentAvatarIndex | null,
+): string {
+  return resolveParticipantDisplayName(participant, agentAvatarIndex);
+}
+
+function formatShortDualParticipantName(
+  participant: GroupChannelParticipant,
+  agentAvatarIndex?: AgentAvatarIndex | null,
+): string {
+  return resolveParticipantDisplayName(participant, agentAvatarIndex);
 }
 
 /** Returns true when a channel is a dedicated FRIDAY 2.0 project group chat (`kind === "project"` or `id = "project:<uuid>"` / legacy `"project:<nodeId>:<taskId>"`). */
@@ -420,7 +453,10 @@ export function resolveProjectChannelBadgeSeed(
  * - Friday ↔ Agent: strips `星期五 ↔ `, shows the Agent's name + staggered dual avatars (Arceus + Agent) + subtle `围观` badge.
  * - Agent A ↔ Agent B (two non-Friday agents): shows concise `A ↔ B` + staggered dual avatars + `围观` badge.
  */
-export function resolveChannelDisplay(channel: GroupChannelSummary): ChannelDisplayInfo {
+export function resolveChannelDisplay(
+  channel: GroupChannelSummary,
+  agentAvatarIndex?: AgentAvatarIndex | null,
+): ChannelDisplayInfo {
   if (isProjectGroupChannel(channel)) {
     const rawTitle = (channel.title || '').trim();
     const baseTitle = rawTitle.replace(/\s*[·\-]\s*项目群$/, '').trim() || rawTitle || '项目';
@@ -451,7 +487,7 @@ export function resolveChannelDisplay(channel: GroupChannelSummary): ChannelDisp
   if (agentParticipants.length === 1) {
     const soleAgent = agentParticipants[0];
     return {
-      title: formatParticipantDisplayName(soleAgent),
+      title: formatParticipantDisplayName(soleAgent, agentAvatarIndex),
       badge: null,
       avatarMode: 'single',
       primaryAgent: soleAgent,
@@ -469,7 +505,7 @@ export function resolveChannelDisplay(channel: GroupChannelSummary): ChannelDisp
     if (ownerAgents.length >= 1 && nonOwnerAgents.length === 1) {
       const targetAgent = nonOwnerAgents[0];
       return {
-        title: formatParticipantDisplayName(targetAgent),
+        title: formatParticipantDisplayName(targetAgent, agentAvatarIndex),
         badge: '围观',
         avatarMode: 'dual',
         primaryAgent: ownerAgents[0],
@@ -481,7 +517,7 @@ export function resolveChannelDisplay(channel: GroupChannelSummary): ChannelDisp
     // 2b. Two distinct non-Friday agents (e.g. ADAS ↔ V853): show dual stacked avatars + concise dual name.
     const [first, second] = agentParticipants;
     return {
-      title: `${formatShortDualParticipantName(first)} ↔ ${formatShortDualParticipantName(second)}`,
+      title: `${formatShortDualParticipantName(first, agentAvatarIndex)} ↔ ${formatShortDualParticipantName(second, agentAvatarIndex)}`,
       badge: '围观',
       avatarMode: 'dual',
       primaryAgent: first,

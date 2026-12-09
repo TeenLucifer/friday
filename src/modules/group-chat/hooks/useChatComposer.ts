@@ -1,10 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   ChangeEvent as ReactChangeEvent,
-  ClipboardEvent as ReactClipboardEvent,
   DragEvent as ReactDragEvent,
-  KeyboardEvent as ReactKeyboardEvent,
 } from 'react';
+import type { JSONContent } from '@tiptap/core';
 
 import type { AgentAvatarIndex } from '@/modules/group-chat/agentAvatarIndex';
 import {
@@ -16,15 +15,17 @@ import {
   EMPTY_CHANNEL_DRAFT,
   useGroupChatDrafts,
   type PendingChatImage,
-  type SelectedComposerMention,
 } from '@/modules/group-chat/context/GroupChatContext';
 import {
   buildMentionCandidates,
-  filterMentionCandidates,
-  findActiveMentionQuery,
-  type ActiveMentionQuery,
   type MentionCandidate,
 } from '@/modules/group-chat/GroupChatMentionMenu';
+import type { SerializedComposerDoc } from '@/modules/group-chat/tiptap/composerDocCodec';
+import type { GroupChatComposerEditorHandle } from '@/modules/group-chat/tiptap/GroupChatTiptapEditor';
+import {
+  EMPTY_MENTION_SUGGESTION_STATE,
+  type MentionSuggestionControllerState,
+} from '@/modules/group-chat/tiptap/mentionSuggestion';
 import { api, readApiErrorMessage } from '@/shared/api';
 import type {
   GroupChannelSummary,
@@ -57,8 +58,8 @@ export type UseChatComposerOptions = {
 };
 
 /**
- * Encapsulates composer drafts, structured `@mention` pills/navigation,
- * clipboard/drag-drop/file-picker image uploads, and message submission.
+ * Encapsulates Tiptap inline-mention composer drafts, `@mention` suggestion menu state,
+ * clipboard/drag-drop/file-picker image uploads, and message submission with failure rollback.
  */
 export function useChatComposer({
   activeChannelId,
@@ -73,9 +74,8 @@ export function useChatComposer({
 }: UseChatComposerOptions) {
   const {
     draftsByChannel,
-    setChannelDraftText,
+    setChannelDraftDocument,
     setChannelDraftImages,
-    setChannelDraftMentions,
     clearChannelDraft,
   } = useGroupChatDrafts();
 
@@ -98,21 +98,15 @@ export function useChatComposer({
     : null;
 
   const [isDraggingImages, setIsDraggingImages] = useState(false);
+  const [editorSyncVersion, setEditorSyncVersion] = useState(0);
+  const [suggestionState, setSuggestionState] = useState<MentionSuggestionControllerState>(
+    EMPTY_MENTION_SUGGESTION_STATE,
+  );
 
-  const [activeMentionState, setActiveMentionState] = useState<{
-    channelId: string;
-    mention: ActiveMentionQuery;
-  } | null>(null);
-  const activeMention = activeMentionState?.channelId === activeChannelId
-    ? activeMentionState.mention
-    : null;
-  const [mentionIndex, setMentionIndex] = useState(0);
-
-  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const editorRef = useRef<GroupChatComposerEditorHandle | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const activeChannelIdRef = useRef<string>(activeChannelId);
   const draftsByChannelRef = useRef(draftsByChannel);
-  const isComposingRef = useRef(false);
 
   useEffect(() => {
     activeChannelIdRef.current = activeChannelId;
@@ -121,13 +115,6 @@ export function useChatComposer({
   useEffect(() => {
     draftsByChannelRef.current = draftsByChannel;
   }, [draftsByChannel]);
-
-  const setActiveMention = useCallback(
-    (mention: ActiveMentionQuery | null) => {
-      setActiveMentionState(mention ? { channelId: activeChannelIdRef.current, mention } : null);
-    },
-    [],
-  );
 
   const setUploadError = useCallback((message: string | null, channelId?: string) => {
     const targetId = channelId ?? activeChannelIdRef.current;
@@ -146,133 +133,40 @@ export function useChatComposer({
     [activeChannel, agentAvatarIndex, members, nodes, unassignedTasks],
   );
 
-  const visibleMentionCandidates = useMemo(
-    () => (activeMention ? filterMentionCandidates(allMentionCandidates, activeMention.query) : []),
-    [activeMention, allMentionCandidates],
-  );
-
-  const mentionMenuOpen = Boolean(activeMention && visibleMentionCandidates.length > 0);
+  const visibleMentionCandidates = suggestionState.candidates;
+  const mentionMenuOpen = Boolean(suggestionState.open && visibleMentionCandidates.length > 0);
   const safeMentionIndex = mentionMenuOpen
-    ? Math.min(mentionIndex, visibleMentionCandidates.length - 1)
+    ? Math.min(suggestionState.highlightedIndex, visibleMentionCandidates.length - 1)
     : 0;
 
-  // Auto-grow composer textarea height comfortably from 88px up to 220px.
-  useEffect(() => {
-    const el = textareaRef.current;
-    if (!el) return;
-    el.style.height = 'auto';
-    el.style.height = `${Math.min(220, Math.max(88, el.scrollHeight))}px`;
-  }, [draft]);
-
   const resetComposerTransientState = useCallback(() => {
-    setActiveMentionState(null);
+    editorRef.current?.closeMentionMenu();
+    setSuggestionState(EMPTY_MENTION_SUGGESTION_STATE);
     setUploadErrorState(null);
   }, []);
 
-  const syncMentionAtCaret = useCallback(
-    (value: string, caret: number | null | undefined) => {
-      if (isComposingRef.current) return;
-      const pos = typeof caret === 'number' ? caret : value.length;
-      const found = findActiveMentionQuery(value, pos);
-      setActiveMention(found);
-      setMentionIndex(0);
+  const handleDocChange = useCallback(
+    (doc: JSONContent, serialized: SerializedComposerDoc) => {
+      setChannelDraftDocument(activeChannelIdRef.current, {
+        doc: serialized.hasContent ? doc : null,
+        text: serialized.content,
+        mentions: serialized.mentions,
+      });
     },
-    [setActiveMention],
+    [setChannelDraftDocument],
   );
 
-  const handleDraftChange = useCallback(
-    (nextValue: string, selectionStart: number | null) => {
-      setChannelDraftText(activeChannelId, nextValue);
-      syncMentionAtCaret(nextValue, selectionStart);
-    },
-    [activeChannelId, setChannelDraftText, syncMentionAtCaret],
-  );
-
-  const handleCompositionStart = useCallback(() => {
-    isComposingRef.current = true;
+  const handleSelectMentionCandidate = useCallback((candidate: MentionCandidate) => {
+    editorRef.current?.selectMentionCandidate(candidate);
   }, []);
 
-  const handleCompositionEnd = useCallback(
-    (value: string, selectionStart: number | null) => {
-      isComposingRef.current = false;
-      syncMentionAtCaret(value, selectionStart);
-    },
-    [syncMentionAtCaret],
-  );
-
-  const handleSelectMentionCandidate = useCallback(
-    (candidate: MentionCandidate) => {
-      const targetChannelId = activeChannelId;
-      const pill: SelectedComposerMention = {
-        id: candidate.mentionTarget,
-        displayName: candidate.displayName,
-        nodeTag: candidate.nodeTag,
-        avatarPokemonId: candidate.avatarPokemonId ?? null,
-        nodeId: candidate.nodeId,
-        taskId: candidate.taskId,
-        sessionId: candidate.sessionId,
-        isOwner: candidate.isOwner,
-        isAll: candidate.isAll,
-      };
-      setChannelDraftMentions(targetChannelId, (prev) => {
-        if (prev.some((item) => item.id === pill.id)) {
-          return prev;
-        }
-        return [...prev, pill];
-      });
-      if (activeMention) {
-        setChannelDraftText(targetChannelId, (prev) => {
-          const before = prev.slice(0, activeMention.start);
-          const after = prev.slice(activeMention.end);
-          if (before.endsWith(' ') && after.startsWith(' ')) {
-            return `${before}${after.slice(1)}`;
-          }
-          return `${before}${after}`;
-        });
-      }
-      const nextCaret = activeMention ? activeMention.start : undefined;
-      setActiveMention(null);
-      setMentionIndex(0);
-      window.requestAnimationFrame(() => {
-        const el = textareaRef.current;
-        if (!el) return;
-        el.focus();
-        if (typeof nextCaret === 'number') {
-          el.setSelectionRange(nextCaret, nextCaret);
-        }
-      });
-    },
-    [activeChannelId, activeMention, setActiveMention, setChannelDraftMentions, setChannelDraftText],
-  );
-
-  const handleRemoveMention = useCallback(
-    (mentionId: string) => {
-      const targetChannelId = activeChannelIdRef.current;
-      setChannelDraftMentions(targetChannelId, (prev) =>
-        prev.filter((item) => item.id !== mentionId),
-      );
-    },
-    [setChannelDraftMentions],
-  );
+  const handleHighlightMention = useCallback((index: number) => {
+    editorRef.current?.highlightMentionIndex(index);
+  }, []);
 
   const triggerAtMentionPicker = useCallback(() => {
-    const targetChannelId = activeChannelId;
-    const el = textareaRef.current;
-    const start = el?.selectionStart ?? draft.length;
-    const end = el?.selectionEnd ?? draft.length;
-    const before = draft.slice(0, start);
-    const after = draft.slice(end);
-    const prefixSpace = before.length > 0 && !/[\s(（[【,，。:：;；]$/.test(before) ? ' ' : '';
-    const nextValue = `${before}${prefixSpace}@${after}`;
-    const nextCaret = before.length + prefixSpace.length + 1;
-    setChannelDraftText(targetChannelId, nextValue);
-    setActiveMention({ start: nextCaret - 1, end: nextCaret, query: '' });
-    setMentionIndex(0);
-    window.requestAnimationFrame(() => {
-      el?.focus();
-      el?.setSelectionRange(nextCaret, nextCaret);
-    });
-  }, [activeChannelId, draft, setActiveMention, setChannelDraftText]);
+    editorRef.current?.insertAtTrigger();
+  }, []);
 
   const uploadPendingImages = useCallback(
     async (files: File[]) => {
@@ -384,11 +278,16 @@ export function useChatComposer({
     [setChannelDraftImages, setUploadError],
   );
 
-  const handleComposerPaste = useCallback(
-    (event: ReactClipboardEvent<HTMLTextAreaElement>) => {
-      const files = extractImageFilesFromTransfer(event.clipboardData);
-      if (files.length === 0) return;
-      event.preventDefault();
+  const handlePasteImages = useCallback(
+    (files: File[]) => {
+      void uploadPendingImages(files);
+    },
+    [uploadPendingImages],
+  );
+
+  const handleDropImages = useCallback(
+    (files: File[]) => {
+      setIsDraggingImages(false);
       void uploadPendingImages(files);
     },
     [uploadPendingImages],
@@ -410,6 +309,7 @@ export function useChatComposer({
   const handleComposerDrop = useCallback(
     (event: ReactDragEvent<HTMLDivElement>) => {
       setIsDraggingImages(false);
+      if (event.defaultPrevented) return;
       const files = extractImageFilesFromTransfer(event.dataTransfer);
       if (files.length === 0) return;
       event.preventDefault();
@@ -438,36 +338,59 @@ export function useChatComposer({
   );
   const canSendMessage = !isSending
     && !hasUploadingImages
-    && (draft.trim().length > 0 || readyPendingImages.length > 0);
+    && (draft.trim().length > 0 || selectedMentions.length > 0 || readyPendingImages.length > 0);
 
   const handleSend = useCallback(async () => {
-    const targetChannelId = activeChannelId;
-    const rawDraft = draft;
+    const targetChannelId = activeChannelIdRef.current;
+    const storedDraft = draftsByChannelRef.current[targetChannelId] ?? EMPTY_CHANNEL_DRAFT;
+    const liveSerialized = editorRef.current?.getSerialized();
+    const rawDraft = liveSerialized ? liveSerialized.content : storedDraft.text;
     const trimmed = rawDraft.trim();
-    const stagedSnapshot = draftsByChannelRef.current[targetChannelId]?.pendingImages ?? pendingImages;
+    const mentionsSnapshot = liveSerialized ? liveSerialized.mentions : storedDraft.mentions;
+    const docSnapshot = editorRef.current ? editorRef.current.getDoc() : (storedDraft.doc ?? null);
+    const stagedSnapshot = storedDraft.pendingImages;
     const currentReady = stagedSnapshot.filter(
       (item) => item.status === 'ready' && Boolean(item.uploadedPath),
     );
     const uploadingNow = stagedSnapshot.some((item) => item.status === 'uploading');
-    if (isSending || uploadingNow || (!trimmed && currentReady.length === 0)) return;
 
-    const mentionsSnapshot = draftsByChannelRef.current[targetChannelId]?.mentions ?? selectedMentions;
+    if (isSending || uploadingNow || (!trimmed && mentionsSnapshot.length === 0 && currentReady.length === 0)) {
+      return;
+    }
+
     const artifactPaths = currentReady.map((item) => item.uploadedPath!);
     const resolvedMentions = Array.from(new Set(mentionsSnapshot.map((entry) => entry.id)));
+
+    editorRef.current?.clear();
     clearChannelDraft(targetChannelId, { revokeObjectUrls: false });
     setUploadErrorState((prev) => (prev?.channelId === targetChannelId ? null : prev));
-    setActiveMentionState((prev) => (prev?.channelId === targetChannelId ? null : prev));
+    setSuggestionState(EMPTY_MENTION_SUGGESTION_STATE);
+
+    const outgoingContent =
+      trimmed
+      || (mentionsSnapshot.length > 0
+        ? mentionsSnapshot.map((entry) => `@${entry.displayName}`).join(' ')
+        : '[图片]');
 
     const sent = await sendMessage(
-      trimmed || '[图片]',
+      outgoingContent,
       resolvedMentions,
       targetChannelId,
       artifactPaths.length > 0 ? artifactPaths : undefined,
     );
     if (!sent) {
-      setChannelDraftText(targetChannelId, (prev) => (prev ? prev : rawDraft));
+      const currentStored = draftsByChannelRef.current[targetChannelId];
+      if (!currentStored || (!currentStored.text && currentStored.mentions.length === 0)) {
+        setChannelDraftDocument(targetChannelId, {
+          doc: docSnapshot,
+          text: rawDraft,
+          mentions: mentionsSnapshot,
+        });
+      }
       setChannelDraftImages(targetChannelId, (prev) => (prev.length > 0 ? prev : stagedSnapshot));
-      setChannelDraftMentions(targetChannelId, (prev) => (prev.length > 0 ? prev : mentionsSnapshot));
+      if (activeChannelIdRef.current === targetChannelId) {
+        setEditorSyncVersion((prev) => prev + 1);
+      }
       return;
     }
     if (typeof URL.revokeObjectURL === 'function') {
@@ -479,72 +402,13 @@ export function useChatComposer({
       onSentInActiveChannel();
     }
   }, [
-    activeChannelId,
     clearChannelDraft,
-    draft,
     isSending,
     onSentInActiveChannel,
-    pendingImages,
-    selectedMentions,
     sendMessage,
+    setChannelDraftDocument,
     setChannelDraftImages,
-    setChannelDraftMentions,
-    setChannelDraftText,
   ]);
-
-  const handleComposerKeyDown = useCallback(
-    (event: ReactKeyboardEvent<HTMLTextAreaElement>) => {
-      // Protect Chinese / Japanese / Korean IME composition from premature selection or submission.
-      if (
-        isComposingRef.current
-        || event.nativeEvent.isComposing
-        || event.keyCode === 229
-      ) {
-        return;
-      }
-
-      if (mentionMenuOpen) {
-        if (event.key === 'ArrowDown') {
-          event.preventDefault();
-          setMentionIndex((prev) => (prev + 1) % visibleMentionCandidates.length);
-          return;
-        }
-        if (event.key === 'ArrowUp') {
-          event.preventDefault();
-          setMentionIndex(
-            (prev) => (prev - 1 + visibleMentionCandidates.length) % visibleMentionCandidates.length,
-          );
-          return;
-        }
-        if (event.key === 'Enter' || event.key === 'Tab') {
-          event.preventDefault();
-          const chosen = visibleMentionCandidates[safeMentionIndex];
-          if (chosen) {
-            handleSelectMentionCandidate(chosen);
-          }
-          return;
-        }
-        if (event.key === 'Escape') {
-          event.preventDefault();
-          setActiveMention(null);
-          return;
-        }
-      }
-
-      if (event.key === 'Enter' && !event.shiftKey) {
-        event.preventDefault();
-        void handleSend();
-      }
-    },
-    [
-      handleSelectMentionCandidate,
-      handleSend,
-      mentionMenuOpen,
-      safeMentionIndex,
-      setActiveMention,
-      visibleMentionCandidates,
-    ],
-  );
 
   const openPreviewPendingImage = useCallback(
     (src: string, filename: string) => {
@@ -563,35 +427,36 @@ export function useChatComposer({
 
   return {
     draftsByChannel,
+    activeDraftEntry,
     draft,
     pendingImages,
     selectedMentions,
     previewPendingImage,
     uploadError,
     isDraggingImages,
+    allMentionCandidates,
     mentionMenuOpen,
     visibleMentionCandidates,
     safeMentionIndex,
     canSendMessage,
-    textareaRef,
+    editorSyncVersion,
+    editorRef,
     fileInputRef,
-    setMentionIndex,
+    extractImageFiles: extractImageFilesFromTransfer,
     resetComposerTransientState,
-    syncMentionAtCaret,
-    handleDraftChange,
-    handleCompositionStart,
-    handleCompositionEnd,
+    handleDocChange,
+    handleSuggestionStateChange: setSuggestionState,
+    handleHighlightMention,
     handleSelectMentionCandidate,
-    handleRemoveMention,
     triggerAtMentionPicker,
     handleRemovePendingImage,
-    handleComposerPaste,
+    handlePasteImages,
+    handleDropImages,
     handleComposerDragOver,
     handleComposerDragLeave,
     handleComposerDrop,
     handleFileInputChange,
     handleSend,
-    handleComposerKeyDown,
     openPreviewPendingImage,
     closePreviewPendingImage,
   };

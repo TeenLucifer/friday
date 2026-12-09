@@ -370,21 +370,31 @@ export function resolveStructuredMentionBadge(
     || authMeta?.role === '总控',
   );
 
-  const displayName = isOwner
-    ? formatCoordinatorMentionLabel(
-        matchedMember?.sessionLabel
-        || matchedParticipant?.sessionLabel
-        || authMeta?.name
-        || null,
-      )
-    : (
-        authMeta?.name?.trim()
-        || matchedParticipant?.label?.trim()
-        || matchedMember?.sessionLabel?.trim()
-        || matchedMember?.taskTitle?.trim()
-        || matchedParticipant?.taskTitle?.trim()
-        || (parsed.kind === 'agent' ? parsed.agentId : parsed.taskId)
-      );
+  const authoritativeName = authMeta?.name?.trim() || null;
+  const hydratedOwnerLabel =
+    isOwner
+    && matchedParticipant?.label?.trim()
+    && matchedParticipant.label.trim() !== COORDINATOR_TASK_ID
+    && matchedParticipant.label.trim() !== '星期五'
+      ? matchedParticipant.label.trim()
+      : null;
+
+  const displayName =
+    authoritativeName
+    || hydratedOwnerLabel
+    || (isOwner
+      ? formatCoordinatorMentionLabel(
+          matchedMember?.sessionLabel
+          || matchedParticipant?.sessionLabel
+          || null,
+        )
+      : (
+          matchedParticipant?.label?.trim()
+          || matchedMember?.sessionLabel?.trim()
+          || matchedMember?.taskTitle?.trim()
+          || matchedParticipant?.taskTitle?.trim()
+          || (parsed.kind === 'agent' ? parsed.agentId : parsed.taskId)
+        ));
 
   const rawNodeTag = resolveNodeMachineBadge(
     parsed.nodeId,

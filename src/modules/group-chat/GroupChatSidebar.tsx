@@ -409,7 +409,10 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
     return map;
   }, [members]);
 
-  const channelDisplay = useMemo(() => resolveChannelDisplay(activeChannel), [activeChannel]);
+  const channelDisplay = useMemo(
+    () => resolveChannelDisplay(activeChannel, agentAvatarIndex),
+    [activeChannel, agentAvatarIndex],
+  );
   const agentParticipants = useMemo(
     () => activeChannel.participants.filter((p) => p.kind !== 'user'),
     [activeChannel.participants],
@@ -455,16 +458,24 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
             && m.sessionId === sessionId,
         ) ?? null
       : null;
+    const authoritativeName = authMeta?.name?.trim() || null;
+    const hydratedOwnerLabel =
+      isOwner
+      && primary.label?.trim()
+      && primary.label.trim() !== COORDINATOR_TASK_ID
+      && primary.label.trim() !== '星期五'
+        ? primary.label.trim()
+        : null;
+    const resolvedOwnerName = authoritativeName || hydratedOwnerLabel;
     const taskTitle = isOwner
-      ? '星期五'
+      ? (resolvedOwnerName || '星期五')
       : (matchedTask?.title?.trim() || primary.taskTitle?.trim() || taskId);
     const sessionLabel = sessionId
-      ? (!isOwner && authMeta?.name?.trim()
-        ? authMeta.name.trim()
-        : matchedSession?.label?.trim()
-          || matchedMember?.sessionLabel?.trim()
-          || primary.sessionLabel?.trim()
-          || sessionId.slice(0, 12))
+      ? (resolvedOwnerName
+        || matchedSession?.label?.trim()
+        || matchedMember?.sessionLabel?.trim()
+        || primary.sessionLabel?.trim()
+        || sessionId.slice(0, 12))
       : null;
     const provider = matchedSession?.provider ?? (matchedMember?.provider ? toSupportedProvider(matchedMember.provider, 'claude') : null);
     return {
@@ -473,9 +484,10 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
       sessionId,
       provider,
       isOwner,
+      hasAuthoritativeName: Boolean(resolvedOwnerName),
       taskTitle,
       sessionLabel,
-      hasExplicitLabel: Boolean((!isOwner && authMeta?.name?.trim()) || matchedSession?.label?.trim() || primary.sessionLabel?.trim()),
+      hasExplicitLabel: Boolean(resolvedOwnerName || matchedSession?.label?.trim() || primary.sessionLabel?.trim()),
       hasResolvedTask: Boolean(matchedTask),
     };
   }, [agentAvatarIndex, channelDisplay, getNodeTasksAndRepos, isGroupChannel, localFridayTask, members]);
@@ -505,7 +517,11 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
     const nodeId = normalizeNodeId(authMeta?.nodeId || rawNodeId);
     const label =
       authMeta?.name?.trim()
-      || (isOwner ? '星期五' : candidate.label?.trim() || taskId || '个人目录');
+      || (isOwner
+        ? (candidate.label?.trim() && candidate.label.trim() !== COORDINATOR_TASK_ID
+          ? candidate.label.trim()
+          : '星期五')
+        : candidate.label?.trim() || taskId || '个人目录');
     return {
       nodeId,
       isRemote: isRemoteNodeId(nodeId),
@@ -554,15 +570,19 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
     const taskParticipantCount = new Map<string, number>();
 
     for (const participant of activeChannel.participants) {
-      if (participant.kind === 'user' || participant.kind === 'owner' || participant.taskId === COORDINATOR_TASK_ID) continue;
+      if (participant.kind === 'user') continue;
       const pNode = normalizeNodeId(participant.nodeId);
-      const name = participant.label?.trim() || participant.sessionLabel?.trim() || '';
+      const isOwnerP = participant.kind === 'owner' || participant.taskId === COORDINATOR_TASK_ID;
+      const rawLabel = participant.label?.trim() || '';
+      const name = isOwnerP
+        ? (rawLabel && rawLabel !== COORDINATOR_TASK_ID && rawLabel !== '星期五' ? rawLabel : '')
+        : (rawLabel || participant.sessionLabel?.trim() || '');
       if (!name) continue;
       const sid = participant.sessionId?.trim().toLowerCase();
       if (sid) {
         bySession.set(`${pNode}:${sid}`, name);
       }
-      const tid = participant.taskId?.trim();
+      const tid = isOwnerP ? COORDINATOR_TASK_ID : participant.taskId?.trim();
       if (tid) {
         const taskKey = `${pNode}:${tid}`;
         const nextCount = (taskParticipantCount.get(taskKey) ?? 0) + 1;
@@ -575,10 +595,16 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
       }
     }
 
-    const soleDmPeerName =
-      !isGroupChannel && agentParticipants.length === 1 && agentParticipants[0].kind !== 'owner' && agentParticipants[0].taskId !== COORDINATOR_TASK_ID
-        ? (agentParticipants[0].label?.trim() || agentParticipants[0].sessionLabel?.trim() || null)
-        : null;
+    const soleDmPeerName = (() => {
+      if (isGroupChannel || agentParticipants.length !== 1) return null;
+      const sole = agentParticipants[0];
+      const isOwnerP = sole.kind === 'owner' || sole.taskId === COORDINATOR_TASK_ID;
+      const rawLabel = sole.label?.trim() || '';
+      if (isOwnerP) {
+        return rawLabel && rawLabel !== COORDINATOR_TASK_ID && rawLabel !== '星期五' ? rawLabel : null;
+      }
+      return rawLabel || sole.sessionLabel?.trim() || null;
+    })();
 
     const userDisplayName =
       activeChannel.participants.find((p) => p.kind === 'user')?.label?.trim() || null;
@@ -601,15 +627,22 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
 
   const handleUpdateProjectGroupAvatar = useCallback(
     async (avatar: string) => {
-      const response = await api.groupChat.updateChannelAvatar(activeChannel.id, avatar);
+      if (!isProjectGroup && activeChannel.id !== GROUP_MAIN_CHANNEL_ID) {
+        return;
+      }
+      const normalizedAvatar = avatar.trim() ? avatar.trim() : null;
+      const response = await api.groupChat.updateChannelAvatar(
+        activeChannel.id,
+        normalizedAvatar as unknown as string,
+      );
       if (!response.ok) {
         const payload = await response.json().catch(() => null);
-        const message = readApiErrorMessage(payload) || '更新项目群头像失败';
+        const message = readApiErrorMessage(payload) || '更新群头像失败';
         throw new Error(message);
       }
       await refreshChannels();
     },
-    [activeChannel.id, refreshChannels],
+    [activeChannel.id, isProjectGroup, refreshChannels],
   );
 
   const busyChannelByMember = useMemo(
@@ -625,7 +658,12 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
       const nodeId = normalizeNodeId(member.nodeId);
       const isOwner = member.role === 'owner' || member.taskId === COORDINATOR_TASK_ID;
       const authMeta = lookupAuthoritativeAgentMeta(
-        { nodeId, taskId: member.taskId, sessionId: member.sessionId },
+        {
+          nodeId,
+          agentId: member.agentId,
+          taskId: isOwner ? COORDINATOR_TASK_ID : member.taskId,
+          sessionId: member.sessionId,
+        },
         agentAvatarIndex,
       );
       const taskTitle = isOwner ? '星期五' : (member.taskTitle?.trim() || member.taskId);
@@ -887,7 +925,7 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
                       ? '项目群暂无消息'
                       : isMainGroup
                         ? '工作群暂无消息'
-                        : `与 ${activeChannel.title} 暂无消息`}
+                        : `与 ${channelDisplay.title} 暂无消息`}
                   </p>
                   <p className="max-w-md text-xs text-muted-foreground">
                     {isProjectGroup
@@ -945,7 +983,7 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
                             if (message.senderType === 'user') {
                               return participantNameLookup.userDisplayName;
                             }
-                            if (message.senderType === 'system' || message.senderType === 'owner') {
+                            if (message.senderType === 'system') {
                               return null;
                             }
                             const msgNode = normalizeNodeId(message.nodeId);
@@ -954,7 +992,7 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
                               const bySession = participantNameLookup.bySession.get(`${msgNode}:${msgSid}`);
                               if (bySession) return bySession;
                             }
-                            const msgTask = message.taskId?.trim();
+                            const msgTask = message.senderType === 'owner' ? COORDINATOR_TASK_ID : message.taskId?.trim();
                             if (msgTask) {
                               const byTask = participantNameLookup.byTask.get(`${msgNode}:${msgTask}`);
                               if (byTask) return byTask;
@@ -1043,26 +1081,25 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
           isMainGroup={isMainGroup}
           isTransparentAgentDm={isTransparentAgentDm}
           errorBannerMessage={composer.uploadError || error}
-          draft={composer.draft}
+          activeDraft={composer.activeDraftEntry}
           pendingImages={composer.pendingImages}
-          selectedMentions={composer.selectedMentions}
           isDraggingImages={composer.isDraggingImages}
           isSending={isSending}
           canSendMessage={composer.canSendMessage}
+          allMentionCandidates={composer.allMentionCandidates}
           mentionMenuOpen={composer.mentionMenuOpen}
           visibleMentionCandidates={composer.visibleMentionCandidates}
           safeMentionIndex={composer.safeMentionIndex}
-          textareaRef={composer.textareaRef}
+          editorSyncVersion={composer.editorSyncVersion}
+          editorRef={composer.editorRef}
           fileInputRef={composer.fileInputRef}
-          onHighlightMention={composer.setMentionIndex}
+          extractImageFiles={composer.extractImageFiles}
+          onDocChange={composer.handleDocChange}
+          onSuggestionStateChange={composer.handleSuggestionStateChange}
+          onHighlightMention={composer.handleHighlightMention}
           onSelectMention={composer.handleSelectMentionCandidate}
-          onRemoveMention={composer.handleRemoveMention}
-          onDraftChange={composer.handleDraftChange}
-          onSyncMentionAtCaret={composer.syncMentionAtCaret}
-          onCompositionStart={composer.handleCompositionStart}
-          onCompositionEnd={composer.handleCompositionEnd}
-          onComposerKeyDown={composer.handleComposerKeyDown}
-          onComposerPaste={composer.handleComposerPaste}
+          onPasteImages={composer.handlePasteImages}
+          onDropImages={composer.handleDropImages}
           onComposerDragOver={composer.handleComposerDragOver}
           onComposerDragLeave={composer.handleComposerDragLeave}
           onComposerDrop={composer.handleComposerDrop}
@@ -1097,7 +1134,7 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
         />
       )}
 
-      {isProjectGroup && projectAvatarPickerOpen && (
+      {(isProjectGroup || activeChannel.id === GROUP_MAIN_CHANNEL_ID) && projectAvatarPickerOpen && (
         <PokemonAvatarPickerModal
           open
           mode="project"

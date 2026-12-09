@@ -1156,15 +1156,19 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
     channelId: string,
     rawAvatar: unknown,
   ): Promise<{ channel: GroupChannelSummary }> => {
-    if (!isProjectGroupChannelId(channelId)) {
-      throw new AppError('Custom avatar is only supported on project group channels (project:<uuid>)', {
+    const isMainGroup = channelId === MAIN_GROUP_CHANNEL_ID;
+    if (!isMainGroup && !isProjectGroupChannelId(channelId)) {
+      throw new AppError('Custom avatar is only supported on group channels (group or project:<uuid>)', {
         code: 'INVALID_CHANNEL_TYPE',
         statusCode: 400,
       });
     }
     const avatar = normalizeProjectAvatar(rawAvatar) ?? null;
+    if (isMainGroup) {
+      repository.ensureDefaultGroupChannel();
+    }
     let existing = repository.getChannelById(channelId);
-    if (!existing) {
+    if (!existing && !isMainGroup) {
       const legacyRef = parseProjectChannelId(channelId);
       if (legacyRef) {
         existing = repository.findProjectChannel(legacyRef.nodeId, legacyRef.taskId);
@@ -1177,11 +1181,11 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
       });
     }
     const resolvedChannelId = existing.id;
-    const projectRef = resolveProjectChannelRef(existing);
+    const projectRef = isMainGroup ? null : resolveProjectChannelRef(existing);
 
     repository.updateChannelAvatar(resolvedChannelId, avatar);
 
-    if (projectRef && projectRef.projectNodeId === getNodeId() && tasksService?.updateTask) {
+    if (!isMainGroup && projectRef && projectRef.projectNodeId === getNodeId() && tasksService?.updateTask) {
       try {
         const existingTask = await tasksService.readTask(projectRef.projectId);
         if (existingTask && (existingTask.avatar ?? null) !== avatar) {
@@ -2091,16 +2095,29 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
       const ownerMeta = await resolveLocalTaskAndSessionInfo(OWNER_TASK_ID, senderSessionId);
       ownerSessionLabel = ownerMeta.sessionLabel;
     }
+    const localNodeId = input.nodeId?.trim() || getNodeId();
+    const localNodeName = input.nodeName?.trim() || getNodeName();
+    let authoritativeSenderName: string | null = null;
+    if (senderType === 'owner' || senderType === 'member') {
+      const senderLookup = buildAgentAvatarLookup();
+      const senderMeta = resolveAgentMeta(
+        {
+          nodeId: localNodeId,
+          sessionId: senderSessionId || null,
+          taskId: senderType === 'owner' ? OWNER_TASK_ID : taskId,
+        },
+        senderLookup,
+      );
+      authoritativeSenderName = senderMeta?.name?.trim() || null;
+    }
     const defaultName = senderType === 'owner'
-      ? formatOwnerSessionDisplayName(ownerSessionLabel)
+      ? (authoritativeSenderName || formatOwnerSessionDisplayName(ownerSessionLabel))
       : senderType === 'user'
         ? resolveUserDisplayName()
         : senderType === 'system'
           ? '系统播报'
-          : (taskTitle || taskId || 'Agent');
+          : (authoritativeSenderName || taskTitle || taskId || 'Agent');
     const senderName = input.senderName?.trim() || defaultName;
-    const localNodeId = input.nodeId?.trim() || getNodeId();
-    const localNodeName = input.nodeName?.trim() || getNodeName();
 
     const hasExplicitTarget = Boolean(
       input.toTaskId?.trim() || input.toAgentId?.trim() || input.toMemberId?.trim(),
@@ -2175,7 +2192,7 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
         };
       } else if (senderType === 'owner') {
         if (senderSessionId) {
-          const sessionLabel = ownerSessionLabel || undefined;
+          const sessionLabel = authoritativeSenderName || ownerSessionLabel || undefined;
           senderParticipant = {
             key: buildSessionParticipantKey(senderNodeIdForKey, OWNER_TASK_ID, senderSessionId),
             kind: 'session',
@@ -2185,7 +2202,7 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
             taskTitle: OWNER_DISPLAY_NAME,
             sessionId: senderSessionId,
             ...(sessionLabel ? { sessionLabel } : {}),
-            label: formatOwnerSessionDisplayName(sessionLabel),
+            label: authoritativeSenderName || formatOwnerSessionDisplayName(ownerSessionLabel),
           };
         } else {
           senderParticipant = {
@@ -2195,7 +2212,7 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
             nodeName: localNodeName,
             taskId: OWNER_TASK_ID,
             taskTitle: OWNER_DISPLAY_NAME,
-            label: OWNER_DISPLAY_NAME,
+            label: authoritativeSenderName || OWNER_DISPLAY_NAME,
           };
         }
       } else if (taskId) {

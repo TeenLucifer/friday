@@ -571,6 +571,34 @@ export function assembleAgentAgentsMdFromTemplates(options: {
   return `${sections.join('\n\n')}\n`;
 }
 
+/**
+ * Syncs the generated profile header lines (`# Agent 档案：...` and `- **职能分类**：...`)
+ * in an Agent's `AGENTS.md` while keeping custom body content and custom non-template files intact.
+ */
+function syncAgentAgentsMdProfileHeader(
+  content: string,
+  options: { id: string; name: string; role: string },
+): string {
+  const bom = content.startsWith('\uFEFF') ? '\uFEFF' : '';
+  const body = bom ? content.slice(1) : content;
+  if (!body.startsWith('# Agent 档案：')) {
+    return content;
+  }
+  const eol = body.includes('\r\n') ? '\r\n' : '\n';
+  const lines = body.split(/\r?\n/);
+  lines[0] = `# Agent 档案：${options.name}（\`${options.id}\`）`;
+
+  const rolePrefix = '- **职能分类**：';
+  const scanLimit = Math.min(lines.length, 15);
+  for (let i = 1; i < scanLimit; i += 1) {
+    if (lines[i].startsWith(rolePrefix)) {
+      lines[i] = `${rolePrefix}\`${options.role}\``;
+      break;
+    }
+  }
+  return `${bom}${lines.join(eol)}`;
+}
+
 /** Generates an initial 4-dimension `memory.md` skeleton for an Agent's personal workspace. */
 export function buildAgentMemoryTemplate(options: {
   id: string;
@@ -1440,9 +1468,11 @@ export function createAgentsService(options: AgentsServiceOptions) {
         ? path.resolve(patch.launchCwd.trim() || existing.workspaceDir)
         : existing.launchCwd;
 
+    const nextRole = patch.role !== undefined ? (patch.role.trim() || '工程全栈') : existing.role;
+
     agentsRepository.updateAgent(safeId, {
       name: nextName,
-      role: patch.role !== undefined ? (patch.role.trim() || '工程全栈') : existing.role,
+      role: nextRole,
       provider: nextProvider,
       sessionId: nextSessionId,
       avatarPokemonId: nextPokemon !== undefined ? nextPokemon : existing.avatarPokemonId,
@@ -1451,6 +1481,23 @@ export function createAgentsService(options: AgentsServiceOptions) {
       status: nextStatus,
       updatedAt: new Date().toISOString(),
     });
+
+    if (nextName !== existing.name || nextRole !== existing.role) {
+      const agentsMdPath = path.join(existing.workspaceDir, 'AGENTS.md');
+      try {
+        const currentAgentsMd = await fs.readFile(agentsMdPath, 'utf8');
+        const nextAgentsMd = syncAgentAgentsMdProfileHeader(currentAgentsMd, {
+          id: safeId,
+          name: nextName,
+          role: nextRole,
+        });
+        if (nextAgentsMd !== currentAgentsMd) {
+          await fs.writeFile(agentsMdPath, nextAgentsMd, 'utf8');
+        }
+      } catch {
+        // Missing or unreadable workspace AGENTS.md must never block updateAgent.
+      }
+    }
 
     let unboundActiveProjects = 0;
     if (newlyArchived) {

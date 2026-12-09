@@ -3,14 +3,9 @@ import { Eye, FileText, Folder, PanelLeft, WifiOff } from 'lucide-react';
 import type { AgentAvatarIndex } from '@/modules/group-chat/agentAvatarIndex';
 import {
   formatOwnerDisplayName,
-  resolveProjectChannelBadgeSeed,
   type ChannelDisplayInfo,
 } from '@/modules/group-chat/channelDisplay';
-import {
-  GroupChannelAvatar,
-  ProjectAvatar,
-  readChannelAvatar,
-} from '@/modules/group-chat/GroupChatAvatar';
+import { GroupChannelAvatar } from '@/modules/group-chat/GroupChatAvatar';
 import type { OpenMessageTerminalTarget } from '@/modules/group-chat/GroupChatMessageCard';
 import { resolveNodeMachineBadge } from '@/modules/group-chat/structuredMentions';
 import { FeishuChannelSyncButton } from '@/modules/im-bridge';
@@ -37,6 +32,7 @@ export type PrimaryDmTargetInfo = {
   sessionId: string | null;
   provider: LLMProvider | null;
   isOwner: boolean;
+  hasAuthoritativeName?: boolean;
   taskTitle: string;
   sessionLabel: string | null;
   hasExplicitLabel: boolean;
@@ -150,19 +146,20 @@ export function GroupChatHeader({
           <PanelLeft className="h-4 w-4" />
         </button>
 
-        {isProjectGroup ? (
+        {isProjectGroup || activeChannel.id === 'group' ? (
           <button
             type="button"
             data-testid="project-group-avatar-trigger"
-            title="点击更换项目群头像"
-            aria-label="更换项目群头像"
+            title={isProjectGroup ? '点击更换项目群头像' : '点击更换群头像'}
+            aria-label={isProjectGroup ? '更换项目群头像' : '更换群头像'}
             onClick={onOpenProjectAvatarPicker}
             className="inline-flex shrink-0 cursor-pointer items-center justify-center rounded-md p-0.5 transition-transform hover:scale-105 hover:bg-accent/70 focus:outline-none focus-visible:ring-2 focus-visible:ring-primary/50"
           >
-            <ProjectAvatar
-              avatar={readChannelAvatar(activeChannel as typeof activeChannel & { avatar?: string | null })}
-              seed={resolveProjectChannelBadgeSeed(activeChannel)}
-              label={channelDisplay.title}
+            <GroupChannelAvatar
+              channel={activeChannel}
+              members={members}
+              agentAvatarIndex={agentAvatarIndex}
+              busyChannelByMember={busyChannelByMember}
               size="sm"
               dimmed={isArchivedProjectGroup}
             />
@@ -185,6 +182,7 @@ export function GroupChatHeader({
                 className="flex min-w-0 items-center text-[13px] font-semibold text-foreground"
               >
                 {primaryDmTarget.isOwner
+                  && !primaryDmTarget.hasAuthoritativeName
                   && primaryDmTarget.sessionLabel.trim() !== primaryDmTarget.taskTitle.trim()
                   && !/^星期五(?:\s*[·-]|$)/.test(primaryDmTarget.sessionLabel.trim()) && (
                   <span className="max-w-[140px] shrink-0 truncate">
@@ -198,7 +196,9 @@ export function GroupChatHeader({
                   sessionId={primaryDmTarget.sessionId}
                   provider={primaryDmTarget.provider}
                   currentLabel={
-                    primaryDmTarget.isOwner && /^星期五\s*[·-]/.test(primaryDmTarget.sessionLabel.trim())
+                    primaryDmTarget.isOwner
+                    && !primaryDmTarget.hasAuthoritativeName
+                    && /^星期五\s*[·-]/.test(primaryDmTarget.sessionLabel.trim())
                       ? formatOwnerDisplayName(primaryDmTarget.sessionLabel)
                       : primaryDmTarget.sessionLabel
                   }

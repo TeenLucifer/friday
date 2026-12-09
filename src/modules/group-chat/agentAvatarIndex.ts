@@ -319,19 +319,13 @@ export function hydrateChannelWithAgentAvatarIndex(
     const meta = lookupAuthoritativeAgentMeta(lookupTarget, index);
     const authoritativeAvatar = lookupAuthoritativeAvatarPokemonId(lookupTarget, index);
 
-    const isOwner = participant.kind === 'owner' || participant.taskId === COORDINATOR_TASK_ID;
     const nextAvatar = authoritativeAvatar !== null ? authoritativeAvatar : participantWithMeta.avatarPokemonId;
     const nextSessionId = !participant.sessionId?.trim() && meta?.sessionId
       ? meta.sessionId
       : participant.sessionId;
-    const nextLabel = !isOwner && meta?.name
-      ? meta.name
-      : participant.label;
-    const rawAgentId = participantWithMeta.agentId?.trim() || '';
-    const nextSessionLabel =
-      !isOwner && meta?.name && (!participant.sessionLabel?.trim() || (rawAgentId && participant.sessionLabel.trim() === rawAgentId))
-        ? meta.name
-        : participant.sessionLabel;
+    const authoritativeName = meta?.name?.trim() || '';
+    const nextLabel = authoritativeName || participant.label;
+    const nextSessionLabel = authoritativeName || participant.sessionLabel;
 
     if (
       nextAvatar === participantWithMeta.avatarPokemonId
@@ -377,13 +371,10 @@ export function hydrateMembersWithAgentAvatarIndex(
     };
     const meta = lookupAuthoritativeAgentMeta(lookupTarget, index);
     const authoritative = lookupAuthoritativeAvatarPokemonId(lookupTarget, index);
-    const isOwner = member.role === 'owner' || member.taskId === COORDINATOR_TASK_ID;
-
     const existingAvatar = memberWithMeta.avatarPokemonId;
     const nextAvatar = authoritative !== null ? authoritative : existingAvatar;
-    const nextSessionLabel = !isOwner && meta?.name
-      ? meta.name
-      : member.sessionLabel;
+    const authoritativeName = meta?.name?.trim() || '';
+    const nextSessionLabel = authoritativeName || member.sessionLabel;
     const nextAgentId = meta?.id || memberWithMeta.agentId;
     const nextAgentRole = meta?.role || memberWithMeta.agentRole;
 

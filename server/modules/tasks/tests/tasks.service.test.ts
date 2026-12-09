@@ -1102,14 +1102,30 @@ test('Custom avatars: PATCH /api/tasks/:id & PATCH /api/group/channels/:channelI
     assert.equal(groupRepository.getChannelById(projAvatarChannelId)?.avatar, 'pokemon:25');
     assert.ok(wsFrames.some((f) => f.type === 'group_chat.channel'));
 
-    // 3. `PATCH /api/group/channels/:channelId/avatar` rejects non-project channels (400) and invalid formats (400),
-    //    and bidirectionally syncs valid avatar to BOTH `group_channels.avatar` and `workbench_tasks.avatar`.
-    const badChannelRes = await fetch(`${baseUrl}/api/group/channels/group/avatar`, {
+    // 3. `PATCH /api/group/channels/:channelId/avatar` rejects DM channels (400) and invalid formats (400),
+    //    supports main group (`group`) custom/reset avatars, and bidirectionally syncs project group avatars.
+    const badChannelRes = await fetch(`${baseUrl}/api/group/channels/${encodeURIComponent('dm:local:proj-avatar')}/avatar`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ avatar: 'ball:ultra' }),
     });
     assert.equal(badChannelRes.status, 400);
+
+    const mainGroupCustomRes = await fetch(`${baseUrl}/api/group/channels/group/avatar`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ avatar: 'pokemon:25' }),
+    });
+    assert.equal(mainGroupCustomRes.status, 200);
+    assert.equal(groupRepository.getChannelById('group')?.avatar, 'pokemon:25');
+
+    const mainGroupResetRes = await fetch(`${baseUrl}/api/group/channels/group/avatar`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ avatar: '' }),
+    });
+    assert.equal(mainGroupResetRes.status, 200);
+    assert.equal(groupRepository.getChannelById('group')?.avatar, null);
 
     const badFormatRes = await fetch(`${baseUrl}/api/group/channels/${encodeURIComponent(projAvatarChannelId)}/avatar`, {
       method: 'PATCH',

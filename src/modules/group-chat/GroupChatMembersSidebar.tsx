@@ -242,13 +242,24 @@ function buildProjectParticipantItems(
     const isAlive = Boolean(matched?.alive);
     const isBusy = isAlive && Boolean(matched?.busy);
     const status: SessionMemberItem['status'] = isBusy ? 'busy' : isAlive ? 'idle' : 'offline';
+    const authoritativeName = authMeta?.name?.trim() || null;
+    const hydratedOwnerLabel =
+      isOwner
+      && participant.label?.trim()
+      && participant.label.trim() !== COORDINATOR_TASK_ID
+      && participant.label.trim() !== '星期五'
+        ? participant.label.trim()
+        : null;
     const taskTitle = isOwner
-      ? '星期五'
+      ? (authoritativeName || hydratedOwnerLabel || '星期五')
       : (participant.taskTitle?.trim() || matched?.taskTitle?.trim() || participant.label?.trim() || taskId);
     const sessionLabel = participant.sessionLabel?.trim() || matched?.sessionLabel?.trim() || null;
-    const displayName = isOwner
-      ? formatOwnerDisplayName(sessionLabel)
-      : (authMeta?.name?.trim() || participant.label?.trim() || sessionLabel || taskTitle);
+    const displayName =
+      authoritativeName
+      || hydratedOwnerLabel
+      || (isOwner
+        ? formatOwnerDisplayName(sessionLabel)
+        : (participant.label?.trim() || sessionLabel || taskTitle));
     const nodeName =
       matched?.nodeName?.trim()
       || participant.nodeName?.trim()
@@ -443,14 +454,15 @@ function buildGlobalNodeGroups(
     const isBusy = isAlive && Boolean(member.busy);
     const status: SessionMemberItem['status'] = isBusy ? 'busy' : isAlive ? 'idle' : 'offline';
     const sessionId = member.sessionId?.trim() || null;
-    const taskTitle = isOwner ? '星期五' : (member.taskTitle?.trim() || taskId);
-    const rawLabel =
-      authMeta?.name?.trim()
-      || member.sessionLabel?.trim()
-      || (isOwner ? null : taskTitle);
-    const displayName = isOwner
-      ? formatOwnerDisplayName(rawLabel)
-      : (rawLabel || taskTitle);
+    const authoritativeName = authMeta?.name?.trim() || null;
+    const taskTitle = isOwner
+      ? (authoritativeName || '星期五')
+      : (member.taskTitle?.trim() || taskId);
+    const displayName =
+      authoritativeName
+      || (isOwner
+        ? formatOwnerDisplayName(member.sessionLabel)
+        : (member.sessionLabel?.trim() || taskTitle));
     const memberNodeName = member.nodeName?.trim();
     if (memberNodeName && !nodeNameMap.has(nodeId)) {
       nodeNameMap.set(nodeId, memberNodeName);
@@ -506,18 +518,26 @@ function buildGlobalNodeGroups(
       || taskNodeName
       || (nodeId === LOCAL_NODE_ID ? '本机' : nodeId);
 
+    const ownerAuthMeta = lookupAuthoritativeAgentMeta(
+      { nodeId, taskId: COORDINATOR_TASK_ID },
+      agentAvatarIndex,
+    );
+    const ownerDisplayName =
+      ownerAuthMeta?.name?.trim()
+      || formatOwnerDisplayName(task.taskTitle);
+
     pushItem(nodeId, {
-      key: `${nodeId}:${taskId}:owner-fallback`,
+      key: ownerAuthMeta?.id?.trim() ? `${nodeId}:agent:${ownerAuthMeta.id.trim()}` : `${nodeId}:${taskId}:owner-fallback`,
       memberId: `${nodeId}:${taskId}`,
-      agentId: null,
+      agentId: ownerAuthMeta?.id?.trim() || null,
       nodeId,
       nodeName: resolvedNodeName,
       taskId,
-      taskTitle: '星期五',
+      taskTitle: ownerDisplayName,
       sessionId: null,
       provider: null,
       repos: [],
-      displayName: formatOwnerDisplayName(task.taskTitle),
+      displayName: ownerDisplayName,
       isOwner: true,
       isUnassignedTask: true,
       status: 'offline',
