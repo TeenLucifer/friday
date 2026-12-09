@@ -1258,7 +1258,7 @@ export function createTasksService(options: TasksServiceOptions) {
   }
 
   async function listTasksPayload(queryOptions: ListTasksQueryOptions = {}) {
-    const dbRows = repository.listTasks({
+    const rawDbRows = repository.listTasks({
       nodeId,
       includeArchived: queryOptions.includeArchived,
       status: queryOptions.status,
@@ -1266,6 +1266,25 @@ export function createTasksService(options: TasksServiceOptions) {
       assigneeAgentId: queryOptions.assigneeAgentId,
       query: queryOptions.query,
     });
+
+    // When listing active tasks (`includeArchived` falsy, no explicit `parentId`), hide subtasks
+    // belonging to archived parent projects instead of letting orphan-link validation strip their
+    // `parentId` and promote them into fake top-level projects.
+    let dbRows = rawDbRows;
+    if (!queryOptions.includeArchived && queryOptions.parentId === undefined) {
+      const archivedRows = repository.listTasks({
+        nodeId,
+        includeArchived: true,
+        status: 'archived',
+      });
+      const archivedParentIds = new Set(
+        archivedRows.filter((row) => !row.parentId).map((row) => row.id),
+      );
+      if (archivedParentIds.size > 0) {
+        dbRows = rawDbRows.filter((row) => !row.parentId || !archivedParentIds.has(row.parentId));
+      }
+    }
+
     const ptyBySession = buildLivePtyBySessionMap();
     let membersByProject: Map<string, ProjectMemberRecord[]> | undefined;
     try {

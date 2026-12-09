@@ -600,6 +600,17 @@ test('GroupChatMessageCard renders structured mention badges above body without 
     mentions: ['星期五', 'task-management'],
   };
 
+  const messageWithNamedUser: GroupMessage = {
+    ...structuredMessage,
+    id: 8803,
+    msgUid: 'uid-8803',
+    senderType: 'owner',
+    senderName: '星期五 · high',
+    taskId: '_friday',
+    content: '验收报告已就绪',
+    mentions: ['user:local'],
+  };
+
   render(
     <>
       <GroupChatMessageCard
@@ -610,6 +621,15 @@ test('GroupChatMessageCard renders structured mention badges above body without 
       <GroupChatMessageCard
         message={legacyBareMessage}
         mentionContext={{ members: PEER_MEMBERS, nodes: PEER_NODES }}
+        onOpenArtifact={() => undefined}
+      />
+      <GroupChatMessageCard
+        message={messageWithNamedUser}
+        mentionContext={{
+          members: PEER_MEMBERS,
+          nodes: PEER_NODES,
+          participants: [{ key: 'user:local', kind: 'user', nodeId: 'local', label: '黄皮耗子' }],
+        }}
         onOpenArtifact={() => undefined}
       />
     </>,
@@ -623,6 +643,10 @@ test('GroupChatMessageCard renders structured mention badges above body without 
   assert.equal(within(strip).getByTestId('group-message-mention-badge-user:local').textContent, '@你');
   assert.equal(within(strip).queryByText(/历史裸名/), null);
   assert.ok(screen.getByText('请各位确认 @原文不做正则替换'));
+
+  // When channel participants or userDisplayName provide the boss's nickname, `user:local` renders `@黄皮耗子`.
+  const namedUserStrip = screen.getByTestId('group-message-mentions-8803');
+  assert.equal(within(namedUserStrip).getByTestId('group-message-mention-badge-user:local').textContent, '@黄皮耗子');
 
   // Legacy bare-name message renders NO mention strip at all (zero visual duplication).
   assert.equal(screen.queryByTestId('group-message-mentions-8802'), null);

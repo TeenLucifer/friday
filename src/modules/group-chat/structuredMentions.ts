@@ -30,6 +30,7 @@ export type ResolveStructuredMentionContext = {
   participants?: readonly GroupChannelParticipant[];
   agentAvatarIndex?: AgentAvatarIndex | null;
   nodes?: readonly GroupMemberNodeStatus[];
+  userDisplayName?: string | null;
 };
 
 export type ResolvedStructuredMentionBadge = {
@@ -252,8 +253,22 @@ type ParticipantWithAgentMeta = GroupChannelParticipant & {
   agentId?: string | null;
 };
 
+const STATIC_USER_MENTION_PLACEHOLDERS = new Set(['我', '你']);
+
+function resolveUserMentionDisplayName(context: ResolveStructuredMentionContext): string {
+  const fromContext = context.userDisplayName?.trim();
+  if (fromContext && !STATIC_USER_MENTION_PLACEHOLDERS.has(fromContext)) {
+    return fromContext;
+  }
+  const fromParticipant = context.participants?.find((p) => p.kind === 'user')?.label?.trim();
+  if (fromParticipant && !STATIC_USER_MENTION_PLACEHOLDERS.has(fromParticipant)) {
+    return fromParticipant;
+  }
+  return '你';
+}
+
 /**
- * Resolves a single structured mention ID into a bubble badge payload (`@星期五 · WIN`, `@所有人`, `@你`).
+ * Resolves a single structured mention ID into a bubble badge payload (`@星期五 · WIN`, `@所有人`, `@黄皮耗子`).
  * Returns `null` for legacy bare names so historical messages render cleanly without duplication.
  */
 export function resolveStructuredMentionBadge(
@@ -277,7 +292,7 @@ export function resolveStructuredMentionBadge(
   if (parsed.kind === 'user') {
     return {
       id: USER_LOCAL_MENTION_ID,
-      displayName: '你',
+      displayName: resolveUserMentionDisplayName(context),
       nodeTag: null,
       isAll: false,
       isUser: true,

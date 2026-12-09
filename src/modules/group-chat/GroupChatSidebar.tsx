@@ -730,14 +730,36 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
     return { items: matchedItems, label };
   }, [agentAvatarIndex, agentParticipants, isMainGroup, isProjectGroup, isTransparentAgentDm, members]);
 
+  const resolvedUserDisplayName = useMemo(() => {
+    const isConcrete = (raw?: string | null): raw is string => {
+      const trimmed = raw?.trim();
+      return Boolean(trimmed && trimmed !== '我' && trimmed !== '你');
+    };
+    if (isConcrete(participantNameLookup.userDisplayName)) {
+      return participantNameLookup.userDisplayName.trim();
+    }
+    for (const ch of channels) {
+      const label = ch.participants.find((p) => p.kind === 'user')?.label;
+      if (isConcrete(label)) return label.trim();
+    }
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+      const msg = messages[i];
+      if (msg.senderType === 'user' && isConcrete(msg.senderName)) {
+        return msg.senderName.trim();
+      }
+    }
+    return participantNameLookup.userDisplayName;
+  }, [channels, messages, participantNameLookup.userDisplayName]);
+
   const messageMentionContext = useMemo(
     () => ({
       members,
       participants: activeChannel.participants,
       agentAvatarIndex,
       nodes: memberNodes,
+      userDisplayName: resolvedUserDisplayName,
     }),
-    [activeChannel.participants, agentAvatarIndex, memberNodes, members],
+    [activeChannel.participants, agentAvatarIndex, memberNodes, members, resolvedUserDisplayName],
   );
 
   const handleRefreshMembersAndChannels = useCallback(() => {

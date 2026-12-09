@@ -199,6 +199,25 @@ test('channelDisplay busy attribution matches strictly via structured message.me
       { id: 'all', displayName: '所有人', nodeTag: null },
     ],
   );
+
+  // `user:local` prefers concrete `userDisplayName` or user participant label, falling back to `你` on static placeholder `我`.
+  assert.equal(
+    resolveStructuredMentionBadges(['user:local'], { userDisplayName: '黄皮耗子' })[0]?.displayName,
+    '黄皮耗子',
+  );
+  assert.equal(
+    resolveStructuredMentionBadges(['user:local'], {
+      userDisplayName: '我',
+      participants: [{ key: 'user:local', kind: 'user', nodeId: 'local', label: '黄皮耗子' }],
+    })[0]?.displayName,
+    '黄皮耗子',
+  );
+  assert.equal(
+    resolveStructuredMentionBadges(['user:local'], {
+      participants: [{ key: 'user:local', kind: 'user', nodeId: 'local', label: '我' }],
+    })[0]?.displayName,
+    '你',
+  );
 });
 
 test('artifactRouting and formatCompactNodeTag prefer real platform over hostname heuristics', () => {

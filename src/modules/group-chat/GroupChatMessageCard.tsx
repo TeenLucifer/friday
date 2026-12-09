@@ -391,12 +391,37 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
   const isMaxSenderLevel =
     resolvedSenderLevel === 100 || Boolean(authoritativeAgentMeta?.isMaxLevel);
 
-  const effectiveMentionContext: ResolveStructuredMentionContext = mentionContext ?? {
-    members: groupChatContext?.members,
-    participants: groupChatContext?.activeChannel?.participants,
-    agentAvatarIndex: effectiveAgentAvatarIndex,
-    nodes: groupChatContext?.memberNodes,
-  };
+  const fallbackUserDisplayName = (() => {
+    const pick = (raw?: string | null): string | null => {
+      const trimmed = raw?.trim();
+      return trimmed && trimmed !== '我' && trimmed !== '你' ? trimmed : null;
+    };
+    const fromActive = pick(
+      groupChatContext?.activeChannel?.participants.find((p) => p.kind === 'user')?.label,
+    );
+    if (fromActive) return fromActive;
+    if (groupChatContext?.channels) {
+      for (const ch of groupChatContext.channels) {
+        const fromChannel = pick(ch.participants.find((p) => p.kind === 'user')?.label);
+        if (fromChannel) return fromChannel;
+      }
+    }
+    return null;
+  })();
+
+  const effectiveMentionContext: ResolveStructuredMentionContext = mentionContext
+    ? {
+        ...mentionContext,
+        participants: mentionContext.participants ?? groupChatContext?.activeChannel?.participants,
+        userDisplayName: mentionContext.userDisplayName ?? fallbackUserDisplayName,
+      }
+    : {
+        members: groupChatContext?.members,
+        participants: groupChatContext?.activeChannel?.participants,
+        agentAvatarIndex: effectiveAgentAvatarIndex,
+        nodes: groupChatContext?.memberNodes,
+        userDisplayName: fallbackUserDisplayName,
+      };
   const mentionBadges = resolvedMentions
     ?? resolveStructuredMentionBadges(message.mentions, effectiveMentionContext);
   const ownerMachineBadge = isOwner && normalizeNodeId(targetNodeId) !== LOCAL_NODE_ID

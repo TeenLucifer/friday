@@ -1693,6 +1693,30 @@ test('propagates authoritative projectStatus to project group channels across cl
       archivedProjects.some((p) => p.projectId === 'proxy-deploy' && Boolean(p.unboundAt)),
       true,
     );
+
+    // Subtask (status='done') under an archived parent project MUST NOT leak or get promoted to top-level
+    // when listing active tasks (`includeArchived: false`), while `includeArchived: true` returns both intact!
+    await tasksService.createTask({
+      id: 'proxy-deploy-sub-done',
+      title: '已完成的归档项目子任务',
+      parentId: 'proxy-deploy',
+      status: 'done',
+    });
+
+    const activePayload = await tasksService.listTasksPayload({ includeArchived: false });
+    assert.equal(activePayload.tasks.some((t) => t.id === 'proxy-deploy'), false);
+    assert.equal(
+      activePayload.tasks.some((t) => t.id === 'proxy-deploy-sub-done'),
+      false,
+      'subtask under archived parent must never leak into active list or get promoted to top-level',
+    );
+
+    const allPayload = await tasksService.listTasksPayload({ includeArchived: true });
+    const archivedParent = allPayload.tasks.find((t) => t.id === 'proxy-deploy');
+    const archivedChild = allPayload.tasks.find((t) => t.id === 'proxy-deploy-sub-done');
+    assert.equal(archivedParent?.status, 'archived');
+    assert.equal(archivedChild?.status, 'done');
+    assert.equal(archivedChild?.parentId, 'proxy-deploy');
   } finally {
     db.close();
     fs.rmSync(root, { recursive: true, force: true });
