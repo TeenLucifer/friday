@@ -94,6 +94,51 @@ vi.mock('@/modules/agents/AgentDetailDrawer', () => ({
     return (
       <div data-testid="mock-agent-detail-drawer" data-agent-id={agent?.id ?? ''}>
         {agent?.name ?? ''}
+        {agent && typeof props.onOpenTerminal === 'function' && (
+          <button
+            type="button"
+            data-testid="mock-drawer-terminal-btn"
+            onClick={() => (props.onOpenTerminal as (target: AgentRecord) => void)(agent)}
+          >
+            终端
+          </button>
+        )}
+        {agent && typeof props.onOpenDm === 'function' && (
+          <button
+            type="button"
+            data-testid="mock-drawer-dm-btn"
+            onClick={() => (props.onOpenDm as (target: AgentRecord) => void)(agent)}
+          >
+            单聊
+          </button>
+        )}
+        {agent && typeof props.onOpenFile === 'function' && (
+          <>
+            <button
+              type="button"
+              data-testid="mock-drawer-agents-md-btn"
+              onClick={() => (props.onOpenFile as (target: AgentRecord, filename: string) => void)(agent, 'AGENTS.md')}
+            >
+              AGENTS.md
+            </button>
+            <button
+              type="button"
+              data-testid="mock-drawer-memory-md-btn"
+              onClick={() => (props.onOpenFile as (target: AgentRecord, filename: string) => void)(agent, 'memory.md')}
+            >
+              memory.md
+            </button>
+          </>
+        )}
+        {agent && typeof props.onOpenWorkspace === 'function' && (
+          <button
+            type="button"
+            data-testid="mock-drawer-workspace-btn"
+            onClick={() => (props.onOpenWorkspace as (target: AgentRecord) => void)(agent)}
+          >
+            目录
+          </button>
+        )}
         {agent && typeof props.onEditAgent === 'function' && (
           <button
             type="button"
@@ -184,7 +229,6 @@ vi.mock('@/modules/tasks', () => ({
     unbindSession: vi.fn(),
     workspaceActions: {
       openKanban: mockOpenKanban,
-      openTeamBoard: vi.fn(),
       openNewTerminal: vi.fn(),
       openTaskFile: mockOpenTaskFile,
       openTaskSession: mockOpenTaskSession,
@@ -493,6 +537,12 @@ test('SidebarAgentsPanel groups agents by machine department then fixed roles, o
       ?.includes('FRIDAY 2.0 升级 (PM)'),
   );
 
+  // Row stays minimalist: zero inline hover action bars (all actions live inside AgentDetailDrawer).
+  assert.equal(screen.queryByTestId('agent-row-actions-agent-fe'), null);
+  assert.equal(screen.queryByTestId('agent-action-terminal-agent-fe'), null);
+  assert.equal(screen.queryByTestId('agent-action-dm-agent-fe'), null);
+  assert.equal(screen.queryByTestId('agent-action-edit-agent-fe'), null);
+
   // Clicking an agent row opens AgentDetailDrawer (aligned with TeamBoard card click) without launching a terminal.
   fireEvent.click(screen.getByTestId('agent-row-open-agent-fe'));
   assert.equal(mockOpenTaskSession.mock.calls.length, 0);
@@ -500,13 +550,26 @@ test('SidebarAgentsPanel groups agents by machine department then fixed roles, o
   const detailDrawer = screen.getByTestId('mock-agent-detail-drawer');
   assert.equal(detailDrawer.getAttribute('data-agent-id'), 'agent-fe');
 
-  // Hover quick action terminal button opens live session terminal or launches a new terminal.
-  fireEvent.click(screen.getByTestId('agent-action-terminal-agent-fe'));
+  // Drawer callbacks open terminal, DM, docs, and workspace folder.
+  fireEvent.click(screen.getByTestId('mock-drawer-terminal-btn'));
   assert.equal(mockOpenTaskSession.mock.calls.length, 1);
   assert.equal(mockOpenTaskSession.mock.calls[0]?.[0]?.id, 'sess-fe');
   assert.equal(mockOpenTaskSession.mock.calls[0]?.[1], 'claudecodeui');
 
-  fireEvent.click(screen.getByTestId('agent-action-terminal-agent-gpu'));
+  fireEvent.click(screen.getByTestId('mock-drawer-dm-btn'));
+  assert.equal(mockStartDmChannel.mock.calls.length, 1);
+  assert.equal(mockStartDmChannel.mock.calls[0]?.[0]?.toSessionId, 'sess-fe');
+
+  fireEvent.click(screen.getByTestId('mock-drawer-memory-md-btn'));
+  assert.equal(mockOpenTaskFile.mock.calls[0]?.[0], '/Users/dev/workbench/agents/agent-fe/memory.md');
+  assert.equal(mockOpenTaskFile.mock.calls[0]?.[1], 'local');
+
+  fireEvent.click(screen.getByTestId('mock-drawer-workspace-btn'));
+  assert.equal(mockOpenRepoDrawer.mock.calls[0]?.[0]?.path, '/Users/dev/workbench/agents/agent-fe');
+
+  // Clicking a sessionless remote agent row opens its drawer and routes terminal / docs to the remote node.
+  fireEvent.click(screen.getByTestId('agent-row-open-agent-gpu'));
+  fireEvent.click(screen.getByTestId('mock-drawer-terminal-btn'));
   assert.equal(mockLaunchTaskTerminal.mock.calls.length, 1);
   assert.deepEqual(mockLaunchTaskTerminal.mock.calls[0]?.[0], {
     taskId: 'agent-gpu',
@@ -517,21 +580,9 @@ test('SidebarAgentsPanel groups agents by machine department then fixed roles, o
     label: '训练专家',
   });
 
-  // Hover quick actions: DM, AGENTS.md, memory.md, workspace folder.
-  fireEvent.click(screen.getByTestId('agent-action-dm-agent-fe'));
-  assert.equal(mockStartDmChannel.mock.calls.length, 1);
-  assert.equal(mockStartDmChannel.mock.calls[0]?.[0]?.toSessionId, 'sess-fe');
-
-  fireEvent.click(screen.getByTestId('agent-action-agents-md-agent-gpu'));
-  assert.equal(mockOpenTaskFile.mock.calls[0]?.[0], 'D:\\workbench\\agents\\agent-gpu\\AGENTS.md');
-  assert.equal(mockOpenTaskFile.mock.calls[0]?.[1], 'node-win');
-
-  fireEvent.click(screen.getByTestId('agent-action-memory-md-agent-fe'));
-  assert.equal(mockOpenTaskFile.mock.calls[1]?.[0], '/Users/dev/workbench/agents/agent-fe/memory.md');
-  assert.equal(mockOpenTaskFile.mock.calls[1]?.[1], 'local');
-
-  fireEvent.click(screen.getByTestId('agent-action-workspace-agent-fe'));
-  assert.equal(mockOpenRepoDrawer.mock.calls[0]?.[0]?.path, '/Users/dev/workbench/agents/agent-fe');
+  fireEvent.click(screen.getByTestId('mock-drawer-agents-md-btn'));
+  assert.equal(mockOpenTaskFile.mock.calls[1]?.[0], 'D:\\workbench\\agents\\agent-gpu\\AGENTS.md');
+  assert.equal(mockOpenTaskFile.mock.calls[1]?.[1], 'node-win');
 });
 
 test('AgentCreateModal restricts roles to DB templates, defaults to 工程全栈, previews AGENTS.md, and submits extraInstructions', async () => {
@@ -761,8 +812,9 @@ test('SidebarAgentsPanel supports single-agent edit modal (name, role, archive) 
     assert.ok(screen.getByTestId('agent-row-agent-old'));
   });
 
-  // 2. Hover edit button opens AgentEditModal -> change name, type custom category, toggle archive -> saves cleanly.
-  fireEvent.click(screen.getByTestId('agent-action-edit-agent-fe'));
+  // 2. Clicking row opens AgentDetailDrawer -> clicking edit opens AgentEditModal -> change name, category, archive -> saves cleanly.
+  fireEvent.click(screen.getByTestId('agent-row-open-agent-fe'));
+  fireEvent.click(screen.getByTestId('mock-drawer-edit-btn'));
   const modal = screen.getByTestId('agent-edit-modal');
   fireEvent.change(within(modal).getByTestId('agent-edit-name-input'), { target: { value: '资深前端' } });
   fireEvent.change(within(modal).getByTestId('agent-edit-role-input'), { target: { value: '体验架构' } });
@@ -1002,7 +1054,8 @@ test('AgentEditModal keeps partner Pokémon read-only (lifetime binding) and nev
   );
 
   await screen.findByTestId('agent-row-agent-fe');
-  fireEvent.click(screen.getByTestId('agent-action-edit-agent-fe'));
+  fireEvent.click(screen.getByTestId('agent-row-open-agent-fe'));
+  fireEvent.click(screen.getByTestId('mock-drawer-edit-btn'));
 
   const modal = screen.getByTestId('agent-edit-modal');
   assert.equal(Boolean(within(modal).queryByTestId('agent-edit-change-avatar')), false);
@@ -1503,23 +1556,22 @@ test('SidebarAgentsPanel and TeamBoard route remote coordinator agents (role=总
   mockStartDmChannel.mockClear();
   mockLaunchTaskTerminal.mockClear();
 
-  // 1. SidebarAgentsPanel: remote coordinator terminal + DM
+  // 1. SidebarAgentsPanel: click row -> AgentDetailDrawer -> remote coordinator terminal + DM
   const sidebarRender = render(
     <AgentsProvider>
       <SidebarAgentsPanel />
     </AgentsProvider>,
   );
 
-  const sidebarDmBtn = await screen.findByRole('button', { name: '与「星期五 · Win」单聊' });
-  fireEvent.click(sidebarDmBtn);
+  fireEvent.click(await screen.findByTestId('agent-row-open-friday-win'));
+  fireEvent.click(screen.getByTestId('mock-drawer-dm-btn'));
   assert.deepEqual(mockStartDmChannel.mock.calls.at(-1)?.[0], {
     toTaskId: '_friday',
     toNodeId: 'node-win',
     toAgentId: 'friday-win',
   });
 
-  const sidebarTerminalBtn = screen.getByTitle(/打开「星期五 · Win」的终端/);
-  fireEvent.click(sidebarTerminalBtn);
+  fireEvent.click(screen.getByTestId('mock-drawer-terminal-btn'));
   assert.equal(mockLaunchTaskTerminal.mock.calls.at(-1)?.[0]?.taskId, '_friday');
   assert.equal(mockLaunchTaskTerminal.mock.calls.at(-1)?.[0]?.nodeId, 'node-win');
   assert.equal(mockLaunchTaskTerminal.mock.calls.at(-1)?.[0]?.agentId, 'friday-win');
@@ -1979,4 +2031,121 @@ test('Clicking edit inside AgentDetailDrawer closes the drawer immediately and o
   const boardEditModal = await screen.findByTestId('agent-edit-modal');
   assert.equal(boardEditModal.parentElement, document.body);
   assert.ok(boardEditModal.className.includes('z-[9900]'));
+});
+
+test('SidebarAgentsPanel supports embedded flow mode and shows 空闲 badge only for active non-coordinator agents with 0 active projects', async () => {
+  const idleCoordinator: AgentRecord = {
+    ...SAMPLE_AGENTS[0]!,
+    id: 'friday-win',
+    nodeId: 'node-win',
+    nodeName: 'Win工作机',
+    name: '星期五 · Win',
+    role: '总控',
+    projects: [],
+  };
+  const archivedProjOnlyEngineer: AgentRecord = {
+    ...SAMPLE_AGENTS[1]!,
+    id: 'agent-idle-only-archived',
+    name: '空闲全栈',
+    projects: [
+      {
+        projectId: 'proj-old',
+        projectNodeId: 'local',
+        projectTitle: '旧项目',
+        projectStatus: 'archived',
+        memberRole: 'member',
+        joinedAt: '2026-11-01T00:00:00.000Z',
+      },
+    ],
+  };
+
+  mockAgentsList.mockImplementation(async () =>
+    makeJsonResponse({
+      agents: [SAMPLE_AGENTS[0]!, SAMPLE_AGENTS[1]!, SAMPLE_AGENTS[2]!, idleCoordinator, archivedProjOnlyEngineer],
+    }),
+  );
+
+  render(
+    <AgentsProvider>
+      <SidebarAgentsPanel embedded />
+    </AgentsProvider>,
+  );
+
+  const panel = await screen.findByTestId('sidebar-agents-panel');
+  assert.equal(panel.getAttribute('data-embedded'), 'true');
+  assert.equal(panel.className.includes('h-full'), false);
+  const innerList = panel.firstElementChild as HTMLElement;
+  assert.equal(innerList.className.includes('overflow-y-auto'), false);
+
+  // Active non-coordinators with 0 active projects show '空闲' badge.
+  assert.equal(screen.getByTestId('sidebar-agent-idle-badge-agent-gpu').textContent?.trim(), '空闲');
+  assert.equal(screen.getByTestId('sidebar-agent-idle-badge-agent-idle-only-archived').textContent?.trim(), '空闲');
+
+  // Coordinator (even with 0 projects) and busy/bound engineer do NOT show '空闲' badge.
+  assert.equal(screen.queryByTestId('sidebar-agent-idle-badge-_friday'), null);
+  assert.equal(screen.queryByTestId('sidebar-agent-idle-badge-friday-win'), null);
+  assert.equal(screen.queryByTestId('sidebar-agent-idle-badge-agent-fe'), null);
+});
+
+test('TeamBoard supports embedded workbench mode (external search & node filters) and displays 空闲 badge on unassigned non-coordinator cards', async () => {
+  const idleCoordinator: AgentRecord = {
+    ...SAMPLE_AGENTS[0]!,
+    id: 'friday-win',
+    nodeId: 'node-win',
+    nodeName: 'Win工作机',
+    name: '星期五 · Win',
+    role: '总控',
+    projects: [],
+  };
+  const archivedAgent: AgentRecord = {
+    ...SAMPLE_AGENTS[2]!,
+    id: 'agent-retired',
+    name: '已归档训练师',
+    status: 'archived',
+    projects: [],
+  };
+
+  mockAgentsList.mockImplementation(async () =>
+    makeJsonResponse({
+      agents: [SAMPLE_AGENTS[0]!, SAMPLE_AGENTS[1]!, SAMPLE_AGENTS[2]!, idleCoordinator, archivedAgent],
+    }),
+  );
+
+  // 1. Embedded mode with externalSelectedNodeIds=['node-win'] and no search: drops top toolbar & independent scroll, filters to node-win, shows 空闲 on agent-gpu only.
+  const firstRender = render(
+    <AgentsProvider>
+      <TeamBoard embedded externalSelectedNodeIds={['node-win']} />
+    </AgentsProvider>,
+  );
+
+  const board = await screen.findByTestId('team-board');
+  assert.equal(board.getAttribute('data-embedded'), 'true');
+  assert.equal(board.className.includes('h-full'), false);
+  assert.equal(screen.queryByTestId('team-filter-dept-all'), null);
+  assert.equal(screen.queryByTestId('team-board-search-input'), null);
+  assert.ok(screen.getByTestId('team-embedded-header'));
+  assert.equal(screen.getByTestId('team-embedded-count').textContent?.trim(), '2');
+  assert.ok(screen.getByRole('button', { name: '提示词模板' }));
+  assert.ok(screen.getByRole('button', { name: '新建人员' }));
+
+  // Local agents are filtered out; node-win agents are shown.
+  assert.equal(screen.queryByTestId('team-agent-card-agent-fe'), null);
+  assert.ok(screen.getByTestId('team-agent-card-agent-gpu'));
+  assert.ok(screen.getByTestId('team-agent-card-friday-win'));
+
+  // '空闲' badge appears on active non-coordinator with 0 active projects, NOT on coordinator or archived.
+  assert.equal(screen.getByTestId('team-card-idle-badge-agent-gpu').textContent?.trim(), '空闲');
+  assert.equal(screen.queryByTestId('team-card-idle-badge-friday-win'), null);
+  firstRender.unmount();
+
+  // 2. Embedded mode with externalSearchQuery='前端' across all nodes filters to agent-fe (who has active project -> no 空闲 badge).
+  render(
+    <AgentsProvider>
+      <TeamBoard embedded externalSearchQuery="前端" />
+    </AgentsProvider>,
+  );
+  await screen.findByTestId('team-agent-card-agent-fe');
+  assert.equal(screen.getByTestId('team-embedded-count').textContent?.trim(), '1');
+  assert.equal(screen.queryByTestId('team-agent-card-agent-gpu'), null);
+  assert.equal(screen.queryByTestId('team-card-idle-badge-agent-fe'), null);
 });

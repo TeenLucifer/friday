@@ -28,9 +28,8 @@ afterEach(() => {
   cleanup();
 });
 
-test('TasksProvider forwards registered openTeamBoard and openNewTerminal through workspaceActions', () => {
+test('TasksProvider forwards registered openKanban and openNewTerminal through workspaceActions', () => {
   const registeredOpenKanban = vi.fn();
-  const registeredOpenTeamBoard = vi.fn();
   const registeredOpenNewTerminal = vi.fn();
   const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
     new Response(
@@ -44,7 +43,6 @@ test('TasksProvider forwards registered openTeamBoard and openNewTerminal throug
 
     useEffect(() => registerWorkspaceActions({
       openKanban: registeredOpenKanban,
-      openTeamBoard: registeredOpenTeamBoard,
       openNewTerminal: registeredOpenNewTerminal,
       openTaskFile: vi.fn(),
       openTaskSession: vi.fn(),
@@ -55,9 +53,6 @@ test('TasksProvider forwards registered openTeamBoard and openNewTerminal throug
       <div>
         <button type="button" data-testid="btn-kanban" onClick={() => workspaceActions.openKanban()}>
           kanban
-        </button>
-        <button type="button" data-testid="btn-team-board" onClick={() => workspaceActions.openTeamBoard?.()}>
-          team-board
         </button>
         <button type="button" data-testid="btn-new-terminal" onClick={() => workspaceActions.openNewTerminal?.()}>
           new-terminal
@@ -74,11 +69,9 @@ test('TasksProvider forwards registered openTeamBoard and openNewTerminal throug
     );
 
     fireEvent.click(screen.getByTestId('btn-kanban'));
-    fireEvent.click(screen.getByTestId('btn-team-board'));
     fireEvent.click(screen.getByTestId('btn-new-terminal'));
 
     expect(registeredOpenKanban).toHaveBeenCalledTimes(1);
-    expect(registeredOpenTeamBoard).toHaveBeenCalledTimes(1);
     expect(registeredOpenNewTerminal).toHaveBeenCalledTimes(1);
   } finally {
     fetchSpy.mockRestore();

@@ -26,7 +26,6 @@ const lifecycle = vi.hoisted(() => ({
   activeGroupId: undefined as string | undefined,
   registeredWorkspaceActions: null as null | {
     openKanban: () => void;
-    openTeamBoard?: () => void;
     openTaskFile: (filePath: string) => void;
     openTaskSession: (
       binding: { provider: 'agy' | 'codex' | 'claude' | 'cursor'; id: string; label?: string },
@@ -819,7 +818,7 @@ test('launching a first-time agent terminal uses explicit cwd + label and writes
   }
 });
 
-test('openTeamBoard opens a single team-board Dockview tab with custom tabComponent and focuses it on repeat calls', () => {
+test('openKanban opens a single unified Workbench Dockview tab and focuses it on repeat calls', () => {
   lifecycle.addPanelCalls.length = 0;
   lifecycle.panelSetActiveCalls.length = 0;
 
@@ -845,20 +844,19 @@ test('openTeamBoard opens a single team-board Dockview tab with custom tabCompon
   lifecycle.panelSetActiveCalls.length = 0;
 
   act(() => {
-    lifecycle.registeredWorkspaceActions?.openTeamBoard?.();
+    lifecycle.registeredWorkspaceActions?.openKanban?.();
   });
 
   expect(lifecycle.addPanelCalls).toHaveLength(1);
   expect(lifecycle.addPanelCalls[0]).toMatchObject({
-    id: 'team-board',
-    component: 'team-board',
-    tabComponent: 'team-board',
-    title: '团队看板',
+    id: 'kanban',
+    component: 'kanban',
+    title: '工作台',
   });
 
   act(() => {
-    lifecycle.registeredWorkspaceActions?.openTeamBoard?.();
+    lifecycle.registeredWorkspaceActions?.openKanban?.();
   });
   expect(lifecycle.addPanelCalls).toHaveLength(1);
-  expect(lifecycle.panelSetActiveCalls).toContain('team-board');
+  expect(lifecycle.panelSetActiveCalls).toContain('kanban');
 });

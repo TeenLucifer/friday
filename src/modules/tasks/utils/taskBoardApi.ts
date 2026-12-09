@@ -14,8 +14,11 @@ import type { WorkbenchRepoInfo, WorkbenchTask } from '@/shared/types';
 /** Full 5-state lifecycle status aligned with `shared/types.ts` (FRIDAY 2.0). */
 export type BoardTaskStatus = 'todo' | 'in_progress' | 'in_review' | 'done' | 'archived';
 
-/** The 4 active columns displayed on the drag-and-drop Kanban board. */
+/** The 4 active columns used for subtasks (including `done`). */
 export type ActiveBoardStatus = 'todo' | 'in_progress' | 'in_review' | 'done';
+
+/** The 3 active columns displayed on the top-level Project Kanban board. */
+export type ProjectBoardStatus = 'todo' | 'in_progress' | 'in_review';
 
 /** Member role inside a project (`workbench_project_members.member_role`). */
 export type TaskProjectMemberRole = 'pm' | 'member' | 'dev' | 'qa' | 'ops' | (string & {});
@@ -83,14 +86,15 @@ export type ExtendedWorkbenchTask = Omit<WorkbenchTask, 'status'> & {
   members?: TaskProjectMemberRecord[];
 };
 
-export type BoardColumnConfig = {
-  status: ActiveBoardStatus;
+export type BoardColumnConfig<TStatus extends ActiveBoardStatus = ActiveBoardStatus> = {
+  status: TStatus;
   title: string;
   dotClass: string;
   accentBorderClass: string;
 };
 
-export const BOARD_COLUMNS: readonly BoardColumnConfig[] = [
+/** 3 active columns for top-level projects (`待办 / 进行中 / 待验收`); archived/legacy-done projects live in the bottom drawer. */
+export const PROJECT_BOARD_COLUMNS: readonly BoardColumnConfig<ProjectBoardStatus>[] = [
   {
     status: 'todo',
     title: '待办',
@@ -109,6 +113,11 @@ export const BOARD_COLUMNS: readonly BoardColumnConfig[] = [
     dotClass: 'bg-amber-500',
     accentBorderClass: 'border-amber-500/60',
   },
+];
+
+/** Full 4 active columns reserved for subtasks (`待办 / 进行中 / 待验收 / 已完成`). */
+export const BOARD_COLUMNS: readonly BoardColumnConfig[] = [
+  ...PROJECT_BOARD_COLUMNS,
   {
     status: 'done',
     title: '已完成',

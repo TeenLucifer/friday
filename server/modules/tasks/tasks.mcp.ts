@@ -19,7 +19,7 @@ const TASKS_MCP_INSTRUCTIONS = [
   '- Use `list_tasks` to browse projects or subtasks by status (`todo` | `in_progress` | `in_review` | `done` | `archived`), parentId, assigneeAgentId, or search query.',
   '- Use `get_task` to read full task metadata including repos, bound sessions, active project members, assigneeAgentId, artifacts, direct subtasks (`subtasks`), and `taskDir`.',
   '- Use `create_task` to create a project or break multi-step work down into 1-level subtasks (`parentId` + `assigneeAgentId`) with 5-state `status` and optional initial `members`. Ordinary worker agents passing `callerTaskId` (non-`_friday`) MUST specify `parentId` to create subtasks only.',
-  '- Use `update_task` to update title, 5-state `status` (`todo` | `in_progress` | `in_review` | `done` | `archived`), priority, description, `assigneeAgentId`, or repos. Break multi-step tracking into 1-level subtasks via `create_task(parentId)` rather than legacy checklists.',
+  '- Use `update_task` to update title, 5-state `status` (`todo` | `in_progress` | `in_review` | `done` | `archived`), priority, description, `assigneeAgentId`, or repos. Top-level projects can close directly to `archived` (and restore from `archived` back to `in_progress`) without requiring `done`; subtasks follow `todo` -> `in_progress` -> `in_review` -> `done`. Break multi-step tracking into 1-level subtasks via `create_task(parentId)` rather than legacy checklists.',
   '- Use `attach_task_artifact` to register key produced file/chart/model paths on a task.',
   '- Use `list_agents`, `bind_project_member`, and `unbind_project_member` (or the dedicated `friday-agents` MCP for full Agent lifecycle & role discovery) to manage project members.',
   '- Task deletion is intentionally NOT exposed via MCP and is restricted to manual human action in the web UI.',
@@ -238,7 +238,7 @@ export function createTasksMcpServer(service: TasksService): McpServer {
     {
       title: 'Update Task Metadata',
       description:
-        'Update a task\'s title, 5-state status (`todo` | `in_progress` | `in_review` | `done` | `archived`), priority, description, `assigneeAgentId`, or associated repos. For multi-step breakdown, create 1-level subtasks via `create_task` with `parentId`.',
+        'Update a task\'s title, 5-state status (`todo` | `in_progress` | `in_review` | `done` | `archived`), priority, description, `assigneeAgentId`, or associated repos. Top-level projects may transition directly to `archived` (close = archive) and restore to `in_progress`; subtasks use `todo` -> `in_progress` -> `in_review` -> `done`. For multi-step breakdown, create 1-level subtasks via `create_task` with `parentId`.',
       inputSchema: {
         taskId: z.string().min(1).describe('Target workbench task ID.'),
         title: z.string().optional().describe('Updated task title.'),

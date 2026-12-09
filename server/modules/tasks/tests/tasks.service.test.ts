@@ -1717,6 +1717,21 @@ test('propagates authoritative projectStatus to project group channels across cl
     assert.equal(archivedParent?.status, 'archived');
     assert.equal(archivedChild?.status, 'done');
     assert.equal(archivedChild?.parentId, 'proxy-deploy');
+
+    // Restoring archived top-level project directly to `in_progress` brings both parent and subtask back cleanly,
+    // and legacy top-level projects with `status: 'done'` remain readable without errors.
+    await tasksService.updateTask('proxy-deploy', { status: 'in_progress' });
+    const restoredPayload = await tasksService.listTasksPayload({ includeArchived: false });
+    assert.equal(restoredPayload.tasks.find((t) => t.id === 'proxy-deploy')?.status, 'in_progress');
+    assert.equal(restoredPayload.tasks.find((t) => t.id === 'proxy-deploy-sub-done')?.parentId, 'proxy-deploy');
+
+    await tasksService.createTask({
+      id: 'legacy-done-top-project',
+      title: '历史已完成顶层项目',
+      status: 'done',
+    });
+    const withLegacyDone = await tasksService.listTasksPayload({ includeArchived: false });
+    assert.equal(withLegacyDone.tasks.find((t) => t.id === 'legacy-done-top-project')?.status, 'done');
   } finally {
     db.close();
     fs.rmSync(root, { recursive: true, force: true });

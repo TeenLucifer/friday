@@ -1,18 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  DndContext,
-  DragOverlay,
-  KeyboardSensor,
-  PointerSensor,
-  closestCorners,
-  useDraggable,
-  useDroppable,
-  useSensor,
-  useSensors,
-  type DragEndEvent,
-  type DragStartEvent,
-} from '@dnd-kit/core';
-import {
   Archive,
   ArchiveRestore,
   ChevronDown,
@@ -30,23 +17,20 @@ import { useNodes } from '@/modules/nodes';
 import { useTasks, type TaskWorkspaceActions } from '@/modules/tasks/context/TasksContext';
 import TaskDetailDrawer from '@/modules/tasks/TaskDetailDrawer';
 import TaskFormModal from '@/modules/tasks/TaskFormModal';
-import { matchesAnyFuzzyField } from '@/shared/fuzzySearch';
 import {
-  BOARD_COLUMNS,
   asExtendedTask,
   compareGroupedAgents,
   fetchAllAgents,
   formatAgentNodeGroup,
-  isActiveBoardStatus,
   normalizeBoardTaskStatus,
   resolvePokemonSpecById,
-  type ActiveBoardStatus,
-  type BoardColumnConfig,
   type BoardTaskStatus,
   type ExtendedWorkbenchTask,
+  type ProjectBoardStatus,
   type TaskAgentRecord,
 } from '@/modules/tasks/utils/taskBoardApi';
 import { useBusySessionIdSet } from '@/shared/context/SessionProtectionContext';
+import { matchesAnyFuzzyField } from '@/shared/fuzzySearch';
 import {
   COORDINATOR_TASK_ID,
   formatPlatformBadge,
@@ -54,6 +38,7 @@ import {
   LOCAL_NODE_ID,
   normalizeNodeId,
 } from '@/shared/nodeRouting';
+import type { LLMProvider, WorkbenchTask } from '@/shared/types';
 import {
   FridaySelect,
   PixelDinoMark,
@@ -62,126 +47,73 @@ import {
   PixelSearchIcon,
   type FridaySelectOption,
 } from '@/shared/ui';
-import type { LLMProvider, WorkbenchTask } from '@/shared/types';
 
 const MAX_CARD_MEMBER_AVATARS = 8;
+
+const PROJECT_STATUS_META: Record<
+  ProjectBoardStatus,
+  { title: string; dotClass: string; badgeClass: string; order: number }
+> = {
+  in_progress: {
+    title: '进行中',
+    dotClass: 'bg-primary',
+    badgeClass: 'border-primary/35 bg-primary/10 text-primary',
+    order: 0,
+  },
+  in_review: {
+    title: '待验收',
+    dotClass: 'bg-amber-500',
+    badgeClass: 'border-amber-500/35 bg-amber-500/10 text-amber-600 dark:text-amber-300',
+    order: 1,
+  },
+  todo: {
+    title: '待办',
+    dotClass: 'bg-slate-400 dark:bg-zinc-400',
+    badgeClass: 'border-border/80 bg-muted/70 text-muted-foreground',
+    order: 2,
+  },
+};
 
 function readTaskAvatar(task: ExtendedWorkbenchTask): string | null {
   const raw = (task as { avatar?: string | null }).avatar;
   return typeof raw === 'string' && raw.trim() ? raw.trim() : null;
 }
 
-type KanbanColumnDropZoneProps = {
-  column: BoardColumnConfig;
-  count: number;
-  onCreateInColumn: (status: ActiveBoardStatus) => void;
-  children: React.ReactNode;
-};
-
-function KanbanColumnDropZone({
-  column,
-  count,
-  onCreateInColumn,
-  children,
-}: KanbanColumnDropZoneProps) {
-  const { isOver, setNodeRef } = useDroppable({
-    id: column.status,
-    data: { columnStatus: column.status },
-  });
-
-  return (
-    <section
-      ref={setNodeRef}
-      data-kanban-column={column.status}
-      data-drop-over={isOver ? 'true' : 'false'}
-      className={`flex min-w-0 flex-col rounded-lg border p-2.5 transition-colors ${
-        isOver
-          ? `${column.accentBorderClass} bg-primary/5 ring-1 ring-primary/40`
-          : 'border-border/70 bg-muted/20'
-      }`}
-    >
-      <div className="mb-2.5 flex items-center justify-between gap-2 px-0.5">
-        <div className="flex items-center gap-2">
-          <span className={`h-2 w-2 rounded-[1px] ${column.dotClass}`} />
-          <h2 className="text-xs font-semibold text-foreground">{column.title}</h2>
-          <span
-            data-testid={`kanban-column-count-${column.status}`}
-            className="font-pixel rounded-sm bg-muted px-1.5 py-0.5 text-[9px] tabular-nums text-muted-foreground"
-          >
-            {count}
-          </span>
-        </div>
-        <button
-          type="button"
-          title={`在「${column.title}」新建项目`}
-          aria-label={`在「${column.title}」新建项目`}
-          onClick={() => onCreateInColumn(column.status)}
-          className="flex h-6 w-6 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
-        >
-          <PixelPlusIcon className="h-3.5 w-3.5" />
-        </button>
-      </div>
-
-      {count === 0 ? (
-        <div className="flex min-h-[120px] flex-col items-center justify-center gap-2 rounded-lg border border-dashed border-border/70 px-3 py-6 text-center text-xs text-muted-foreground/75">
-          <PixelDinoMark className="h-7 w-auto text-muted-foreground/30" />
-          <span>暂无{column.title}项目</span>
-        </div>
-      ) : (
-        <div className="space-y-2">{children}</div>
-      )}
-    </section>
-  );
+function readTaskNodeId(task: ExtendedWorkbenchTask, fallbackNodeId: string): string {
+  const raw = (task as { nodeId?: string | null }).nodeId;
+  return normalizeNodeId(raw ?? fallbackNodeId);
 }
 
-type DraggableKanbanCardProps = {
+type ProjectCapsuleCardProps = {
   task: ExtendedWorkbenchTask;
-  effectiveStatus: ActiveBoardStatus;
+  effectiveStatus: ProjectBoardStatus;
   subtasks: ExtendedWorkbenchTask[];
   agentById: Map<string, TaskAgentRecord>;
-  activeNodeId: string;
+  taskNodeId: string;
   busySessionIds: ReadonlySet<string>;
   isSelected: boolean;
-  isOverlay?: boolean;
   workspaceActions: TaskWorkspaceActions;
-  registerCardRef: (taskId: string, node: HTMLElement | null) => void;
   onCardClick: (taskId: string) => void;
   onSelectTaskOnly: (taskId: string) => void;
 };
 
-function DraggableKanbanCard({
+function ProjectCapsuleCard({
   task,
   effectiveStatus,
   subtasks,
   agentById,
-  activeNodeId,
+  taskNodeId,
   busySessionIds,
   isSelected,
-  isOverlay = false,
   workspaceActions,
-  registerCardRef,
   onCardClick,
   onSelectTaskOnly,
-}: DraggableKanbanCardProps) {
-  const { attributes, listeners, setNodeRef, isDragging } = useDraggable({
-    id: isOverlay ? `${task.id}__overlay` : task.id,
-    data: { taskId: task.id, columnStatus: effectiveStatus },
-    disabled: isOverlay,
-  });
-
-  const setCombinedRef = useCallback(
-    (node: HTMLElement | null) => {
-      if (isOverlay) return;
-      setNodeRef(node);
-      registerCardRef(task.id, node);
-    },
-    [isOverlay, registerCardRef, setNodeRef, task.id],
-  );
-
+}: ProjectCapsuleCardProps) {
   const doneSubtasks = subtasks.filter((child) => normalizeBoardTaskStatus(child.status) === 'done').length;
   const activeMembers = (task.members ?? []).filter((member) => !member.unboundAt);
   const assigneeAgent = task.assigneeAgentId ? agentById.get(task.assigneeAgentId) : undefined;
   const customAvatar = readTaskAvatar(task);
+  const statusMeta = PROJECT_STATUS_META[effectiveStatus] ?? PROJECT_STATUS_META.in_progress;
 
   const busyIds = new Set<string>();
   for (const session of task.sessions) {
@@ -207,23 +139,15 @@ function DraggableKanbanCard({
 
   return (
     <article
-      ref={isOverlay ? undefined : setCombinedRef}
-      {...(isOverlay ? {} : attributes)}
-      {...(isOverlay ? {} : listeners)}
-      data-kanban-card={isOverlay ? undefined : task.id}
-      data-kanban-drag-overlay={isOverlay ? task.id : undefined}
+      data-kanban-card={task.id}
+      data-project-status={effectiveStatus}
       data-selected={isSelected ? 'true' : 'false'}
-      data-dragging={!isOverlay && isDragging ? 'true' : 'false'}
-      onClick={isOverlay ? undefined : () => onCardClick(task.id)}
-      className={`group flex flex-col gap-2 rounded-lg border bg-card p-3 transition-all ${
-        isOverlay
-          ? 'pointer-events-none cursor-grabbing border-primary shadow-2xl ring-2 ring-primary/40'
-          : `friday-pixel-card-hover cursor-grab shadow-sm hover:border-primary/60 ${
-              isSelected ? 'border-primary ring-1 ring-primary/30' : 'border-border/80'
-            } ${isDragging ? 'pointer-events-none opacity-0' : ''}`
+      onClick={() => onCardClick(task.id)}
+      className={`friday-pixel-card-hover group flex cursor-pointer flex-col gap-2.5 rounded-lg border bg-card p-3 shadow-sm transition-all hover:border-primary/60 ${
+        isSelected ? 'border-primary ring-1 ring-primary/30' : 'border-border/80'
       }`}
     >
-      {/* 1. Header: optional custom ProjectAvatar + project title + live PixelBusyMatrix */}
+      {/* 1. Header: optional custom ProjectAvatar + project title + status dot/pill + live busy pulse */}
       <div className="flex items-start gap-2">
         {customAvatar && (
           <span data-testid={`kanban-project-avatar-${task.id}`} className="mt-0.5 shrink-0">
@@ -236,195 +160,217 @@ function DraggableKanbanCard({
         >
           {task.title}
         </h3>
-        {runningCount > 0 && (
-          <span
-            data-testid={`kanban-card-busy-${task.id}`}
-            title={`${runningCount} 位成员正在处理中`}
-            className="mt-1 inline-flex shrink-0 items-center"
-          >
-            <PixelBusyMatrix className="h-2.5 w-2.5" />
-          </span>
-        )}
-      </div>
-
-      {/* 2. Horizontal Pokémon member avatars row (PM gold ring, hover name tooltip, click opens terminal without bubbling) */}
-      {hasMembersRow && (
-        <div
-          data-testid={`kanban-members-${task.id}`}
-          className="flex min-w-0 flex-wrap items-center gap-1.5"
-        >
-          {activeMembers.slice(0, MAX_CARD_MEMBER_AVATARS).map((member) => {
-            const agent = member.agent ?? agentById.get(member.agentId);
-            const memberName = agent?.name ?? member.agentId;
-            const isPm = member.memberRole.toLowerCase() === 'pm';
-            const memberSessionId = agent?.sessionId ?? null;
-            const canOpenTerminal = Boolean(memberSessionId);
-            const memberStatus: ParticipantLiveStatus | null =
-              (memberSessionId && busySessionIds.has(memberSessionId)) || agent?.busy
-                ? 'busy'
-                : agent?.alive
-                  ? 'idle'
-                  : 'offline';
-            const memberTitle = `${memberName}${isPm ? ' (PM)' : ''}${canOpenTerminal ? ' · 点击打开终端' : ''}`;
-            const avatarBoxClass = `relative inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md bg-background/80 transition-all ${
-              isPm ? 'ring-1 ring-amber-500/70' : 'ring-1 ring-border/60'
-            }`;
-            const avatarEl = (
-              <PokemonAvatar
-                taskId={member.agentId}
-                nodeId={member.agentNodeId}
-                sessionId={memberSessionId}
-                label={memberName}
-                spec={resolvePokemonSpecById(agent?.avatarPokemonId)}
-                size="sm"
-                boxClassName="h-6 w-6"
-                status={memberStatus}
-              />
-            );
-
-            if (canOpenTerminal && memberSessionId) {
-              return (
-                <button
-                  key={`${member.agentNodeId}:${member.agentId}`}
-                  type="button"
-                  data-testid={`kanban-member-badge-${task.id}-${member.agentId}`}
-                  data-member-role={isPm ? 'pm' : 'member'}
-                  aria-label={`打开「${memberName}」终端`}
-                  title={memberTitle}
-                  onPointerDown={(event) => event.stopPropagation()}
-                  onClick={(event) => {
-                    event.stopPropagation();
-                    onSelectTaskOnly(task.id);
-                    workspaceActions.openTaskSession(
-                      {
-                        provider: (agent?.provider || 'agy') as LLMProvider,
-                        id: memberSessionId,
-                        label: memberName,
-                      },
-                      task.repos[0],
-                      task.id,
-                      member.agentNodeId || activeNodeId,
-                    );
-                  }}
-                  className={`${avatarBoxClass} cursor-pointer hover:scale-105 hover:ring-primary/70`}
-                >
-                  {avatarEl}
-                </button>
-              );
-            }
-
-            return (
-              <span
-                key={`${member.agentNodeId}:${member.agentId}`}
-                data-testid={`kanban-member-badge-${task.id}-${member.agentId}`}
-                data-member-role={isPm ? 'pm' : 'member'}
-                title={memberTitle}
-                onPointerDown={(event) => event.stopPropagation()}
-                onClick={(event) => event.stopPropagation()}
-                className={avatarBoxClass}
-              >
-                {avatarEl}
-              </span>
-            );
-          })}
-
-          {activeMembers.length > MAX_CARD_MEMBER_AVATARS && (
+        <div className="flex shrink-0 items-center gap-1.5">
+          {runningCount > 0 && (
             <span
-              data-testid={`kanban-member-overflow-${task.id}`}
-              title={`还有 ${activeMembers.length - MAX_CARD_MEMBER_AVATARS} 位项目成员`}
-              className="font-pixel inline-flex h-6 min-w-6 shrink-0 items-center justify-center rounded-md border border-border/70 bg-muted/70 px-1 text-[9px] tabular-nums text-muted-foreground"
+              data-testid={`kanban-card-busy-${task.id}`}
+              title={`${runningCount} 位成员正在处理中`}
+              className="inline-flex shrink-0 items-center"
             >
-              +{activeMembers.length - MAX_CARD_MEMBER_AVATARS}
+              <PixelBusyMatrix className="h-2.5 w-2.5" />
             </span>
           )}
-
-          {activeMembers.length === 0 && assigneeAgent && (() => {
-            const assigneeSessionId = assigneeAgent.sessionId ?? null;
-            const canOpenTerminal = Boolean(assigneeSessionId);
-            const assigneeStatus: ParticipantLiveStatus | null =
-              (assigneeSessionId && busySessionIds.has(assigneeSessionId)) || assigneeAgent.busy
-                ? 'busy'
-                : assigneeAgent.alive
-                  ? 'idle'
-                  : 'offline';
-            const assigneeTitle = `${assigneeAgent.name}${canOpenTerminal ? ' · 点击打开终端' : ''}`;
-            const avatarEl = (
-              <PokemonAvatar
-                taskId={assigneeAgent.id}
-                nodeId={assigneeAgent.nodeId}
-                sessionId={assigneeSessionId}
-                label={assigneeAgent.name}
-                spec={resolvePokemonSpecById(assigneeAgent.avatarPokemonId)}
-                size="sm"
-                boxClassName="h-6 w-6"
-                status={assigneeStatus}
-              />
-            );
-
-            if (canOpenTerminal && assigneeSessionId) {
-              return (
-                <button
-                  type="button"
-                  data-testid={`kanban-assignee-badge-${task.id}`}
-                  aria-label={`打开负责人「${assigneeAgent.name}」终端`}
-                  title={assigneeTitle}
-                  onPointerDown={(event) => event.stopPropagation()}
-                  onClick={(event) => {
-                    event.stopPropagation();
-                    onSelectTaskOnly(task.id);
-                    workspaceActions.openTaskSession(
-                      {
-                        provider: (assigneeAgent.provider || 'agy') as LLMProvider,
-                        id: assigneeSessionId,
-                        label: assigneeAgent.name,
-                      },
-                      task.repos[0],
-                      task.id,
-                      assigneeAgent.nodeId || activeNodeId,
-                    );
-                  }}
-                  className="relative inline-flex h-6 w-6 shrink-0 cursor-pointer items-center justify-center rounded-md bg-background/80 ring-1 ring-border/60 transition-all hover:scale-105 hover:ring-primary/70"
-                >
-                  {avatarEl}
-                </button>
-              );
-            }
-
-            return (
-              <span
-                data-testid={`kanban-assignee-badge-${task.id}`}
-                title={assigneeTitle}
-                onPointerDown={(event) => event.stopPropagation()}
-                onClick={(event) => event.stopPropagation()}
-                className="relative inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md bg-background/80 ring-1 ring-border/60"
-              >
-                {avatarEl}
-              </span>
-            );
-          })()}
-        </div>
-      )}
-
-      {/* 3. Minimalist subtask progress counter (rendered ONLY when subtasks exist) */}
-      {subtasks.length > 0 && (
-        <div className="flex items-center justify-end">
           <span
-            data-testid={`kanban-subtask-progress-${task.id}`}
-            className="font-pixel inline-flex shrink-0 items-center rounded-sm bg-muted px-1.5 py-0.5 text-[9px] tabular-nums text-muted-foreground"
+            data-testid={`kanban-card-status-${task.id}`}
+            className={`inline-flex shrink-0 items-center gap-1 rounded-full border px-1.5 py-0.5 text-[10px] font-medium leading-none ${statusMeta.badgeClass}`}
           >
-            {doneSubtasks}/{subtasks.length}
+            <span aria-hidden="true" className={`h-1.5 w-1.5 rounded-full ${statusMeta.dotClass}`} />
+            <span>{statusMeta.title}</span>
           </span>
+        </div>
+      </div>
+
+      {/* 2. Footer row: horizontal Pokémon member avatars + minimalist subtask progress counter */}
+      {(hasMembersRow || subtasks.length > 0) && (
+        <div className="flex items-center justify-between gap-2">
+          {hasMembersRow ? (
+            <div
+              data-testid={`kanban-members-${task.id}`}
+              className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5"
+            >
+              {activeMembers.slice(0, MAX_CARD_MEMBER_AVATARS).map((member) => {
+                const agent = member.agent ?? agentById.get(member.agentId);
+                const memberName = agent?.name ?? member.agentId;
+                const isPm = member.memberRole.toLowerCase() === 'pm';
+                const memberSessionId = agent?.sessionId ?? null;
+                const canOpenTerminal = Boolean(memberSessionId);
+                const memberStatus: ParticipantLiveStatus | null =
+                  (memberSessionId && busySessionIds.has(memberSessionId)) || agent?.busy
+                    ? 'busy'
+                    : agent?.alive
+                      ? 'idle'
+                      : 'offline';
+                const memberTitle = `${memberName}${isPm ? ' (PM)' : ''}${canOpenTerminal ? ' · 点击打开终端' : ''}`;
+                const avatarBoxClass = `relative inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md bg-background/80 transition-all ${
+                  isPm ? 'ring-1 ring-amber-500/70' : 'ring-1 ring-border/60'
+                }`;
+                const avatarEl = (
+                  <PokemonAvatar
+                    taskId={member.agentId}
+                    nodeId={member.agentNodeId}
+                    sessionId={memberSessionId}
+                    label={memberName}
+                    spec={resolvePokemonSpecById(agent?.avatarPokemonId)}
+                    size="sm"
+                    boxClassName="h-6 w-6"
+                    status={memberStatus}
+                  />
+                );
+
+                if (canOpenTerminal && memberSessionId) {
+                  return (
+                    <button
+                      key={`${member.agentNodeId}:${member.agentId}`}
+                      type="button"
+                      data-testid={`kanban-member-badge-${task.id}-${member.agentId}`}
+                      data-member-role={isPm ? 'pm' : 'member'}
+                      aria-label={`打开「${memberName}」终端`}
+                      title={memberTitle}
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        onSelectTaskOnly(task.id);
+                        workspaceActions.openTaskSession(
+                          {
+                            provider: (agent?.provider || 'agy') as LLMProvider,
+                            id: memberSessionId,
+                            label: memberName,
+                          },
+                          task.repos[0],
+                          task.id,
+                          member.agentNodeId || taskNodeId,
+                        );
+                      }}
+                      className={`${avatarBoxClass} cursor-pointer hover:scale-105 hover:ring-primary/70`}
+                    >
+                      {avatarEl}
+                    </button>
+                  );
+                }
+
+                return (
+                  <span
+                    key={`${member.agentNodeId}:${member.agentId}`}
+                    data-testid={`kanban-member-badge-${task.id}-${member.agentId}`}
+                    data-member-role={isPm ? 'pm' : 'member'}
+                    title={memberTitle}
+                    onClick={(event) => event.stopPropagation()}
+                    className={avatarBoxClass}
+                  >
+                    {avatarEl}
+                  </span>
+                );
+              })}
+
+              {activeMembers.length > MAX_CARD_MEMBER_AVATARS && (
+                <span
+                  data-testid={`kanban-member-overflow-${task.id}`}
+                  title={`还有 ${activeMembers.length - MAX_CARD_MEMBER_AVATARS} 位项目成员`}
+                  className="font-pixel inline-flex h-6 min-w-6 shrink-0 items-center justify-center rounded-md border border-border/70 bg-muted/70 px-1 text-[9px] tabular-nums text-muted-foreground"
+                >
+                  +{activeMembers.length - MAX_CARD_MEMBER_AVATARS}
+                </span>
+              )}
+
+              {activeMembers.length === 0 && assigneeAgent && (() => {
+                const assigneeSessionId = assigneeAgent.sessionId ?? null;
+                const canOpenTerminal = Boolean(assigneeSessionId);
+                const assigneeStatus: ParticipantLiveStatus | null =
+                  (assigneeSessionId && busySessionIds.has(assigneeSessionId)) || assigneeAgent.busy
+                    ? 'busy'
+                    : assigneeAgent.alive
+                      ? 'idle'
+                      : 'offline';
+                const assigneeTitle = `${assigneeAgent.name}${canOpenTerminal ? ' · 点击打开终端' : ''}`;
+                const avatarEl = (
+                  <PokemonAvatar
+                    taskId={assigneeAgent.id}
+                    nodeId={assigneeAgent.nodeId}
+                    sessionId={assigneeSessionId}
+                    label={assigneeAgent.name}
+                    spec={resolvePokemonSpecById(assigneeAgent.avatarPokemonId)}
+                    size="sm"
+                    boxClassName="h-6 w-6"
+                    status={assigneeStatus}
+                  />
+                );
+
+                if (canOpenTerminal && assigneeSessionId) {
+                  return (
+                    <button
+                      type="button"
+                      data-testid={`kanban-assignee-badge-${task.id}`}
+                      aria-label={`打开负责人「${assigneeAgent.name}」终端`}
+                      title={assigneeTitle}
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        onSelectTaskOnly(task.id);
+                        workspaceActions.openTaskSession(
+                          {
+                            provider: (assigneeAgent.provider || 'agy') as LLMProvider,
+                            id: assigneeSessionId,
+                            label: assigneeAgent.name,
+                          },
+                          task.repos[0],
+                          task.id,
+                          assigneeAgent.nodeId || taskNodeId,
+                        );
+                      }}
+                      className="relative inline-flex h-6 w-6 shrink-0 cursor-pointer items-center justify-center rounded-md bg-background/80 ring-1 ring-border/60 transition-all hover:scale-105 hover:ring-primary/70"
+                    >
+                      {avatarEl}
+                    </button>
+                  );
+                }
+
+                return (
+                  <span
+                    data-testid={`kanban-assignee-badge-${task.id}`}
+                    title={assigneeTitle}
+                    onClick={(event) => event.stopPropagation()}
+                    className="relative inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md bg-background/80 ring-1 ring-border/60"
+                  >
+                    {avatarEl}
+                  </span>
+                );
+              })()}
+            </div>
+          ) : (
+            <span />
+          )}
+
+          {subtasks.length > 0 && (
+            <span
+              data-testid={`kanban-subtask-progress-${task.id}`}
+              className="font-pixel inline-flex shrink-0 items-center rounded-sm bg-muted px-1.5 py-0.5 text-[9px] tabular-nums text-muted-foreground"
+            >
+              {doneSubtasks}/{subtasks.length}
+            </span>
+          )}
         </div>
       )}
     </article>
   );
 }
 
-/** 4-column drag-and-drop Project Kanban board (todo | in_progress | in_review | done) with minimalist project cards and right detail drawer. */
-export default function KanbanBoard() {
+export type KanbanBoardProps = {
+  /** When embedded inside the unified Workbench page, drops independent scroll container and top filter bar. */
+  embedded?: boolean;
+  /** External search query controlled by the unified Workbench topbar. */
+  externalSearchQuery?: string;
+  /** External node filter list controlled by the unified Workbench topbar (empty = current/all). */
+  externalSelectedNodeIds?: string[];
+};
+
+/** Compact flat project capsule grid with right-side TaskDetailDrawer and collapsible archived section. */
+export default function KanbanBoard({
+  embedded = false,
+  externalSearchQuery,
+  externalSelectedNodeIds,
+}: KanbanBoardProps = {}) {
   const {
     tasks,
     activeNodeId = LOCAL_NODE_ID,
+    getNodeSnapshot,
     availableRepos,
     workbenchRoot,
     selectedTaskId,
@@ -458,64 +404,83 @@ export default function KanbanBoard() {
   }, [nodes]);
   const selectedNodeId = normalizeNodeId(activeNodeId || nodesActiveId);
 
-  const sensors = useSensors(
-    useSensor(PointerSensor, { activationConstraint: { distance: 6 } }),
-    useSensor(KeyboardSensor),
-  );
+  const normalizedExternalNodeIds = useMemo(() => {
+    if (!externalSelectedNodeIds || externalSelectedNodeIds.length === 0) return null;
+    const unique: string[] = [];
+    const seen = new Set<string>();
+    for (const raw of externalSelectedNodeIds) {
+      const nid = normalizeNodeId(raw);
+      if (seen.has(nid)) continue;
+      seen.add(nid);
+      unique.push(nid);
+    }
+    return unique.length > 0 ? unique : null;
+  }, [externalSelectedNodeIds]);
 
-  // Clean single-row topbar filters: member ('all' | agentId) + search query.
+  // Clean single-row topbar filters (used in standalone mode): member ('all' | agentId) + search query.
   const [memberFilter, setMemberFilter] = useState<string>('all');
   const [queryText, setQueryText] = useState('');
 
-  // Available Pokémon agents fetched via `GET /api/agents?scope=all`.
+  // Right-side drawer, create modal, archived section, and optimistic status overrides.
+  const [drawerTaskId, setDrawerTaskId] = useState<string | null>(null);
+  const [modalState, setModalState] = useState<{ defaultStatus: BoardTaskStatus } | null>(null);
+  const [archivedExpanded, setArchivedExpanded] = useState(false);
+  const [optimisticStatuses, setOptimisticStatuses] = useState<Record<string, BoardTaskStatus>>({});
   const [availableAgents, setAvailableAgents] = useState<TaskAgentRecord[]>([]);
 
-  // Active right-side detail drawer target task ID.
-  const [drawerTaskId, setDrawerTaskId] = useState<string | null>(null);
-
-  // Optimistic status overrides while a drag-and-drop or status request is in flight.
-  const [optimisticStatuses, setOptimisticStatuses] = useState<Record<string, BoardTaskStatus>>({});
-  const [activeDragId, setActiveDragId] = useState<string | null>(null);
-  const [activeDragWidth, setActiveDragWidth] = useState<number | null>(null);
-
-  // Create project modal state.
-  const [modalState, setModalState] = useState<{
-    defaultStatus?: BoardTaskStatus;
-  } | null>(null);
-
-  const [archivedExpanded, setArchivedExpanded] = useState(false);
-
-  const cardRefs = useRef(new Map<string, HTMLElement>());
   const archivedSectionRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     let cancelled = false;
     void fetchAllAgents('all')
-      .then((agents) => {
-        if (!cancelled) setAvailableAgents(agents);
+      .then((list) => {
+        if (!cancelled) setAvailableAgents(list);
       })
       .catch(() => {
-        // Gracefully ignore in environments/tests where /api/agents isn't stubbed.
+        // Standalone tests without agents endpoint degrade cleanly.
       });
     return () => {
       cancelled = true;
     };
   }, [activeNodeId]);
 
-  useEffect(() => {
-    if (!selectedTaskId) return;
-    cardRefs.current.get(selectedTaskId)?.scrollIntoView?.({ block: 'nearest', behavior: 'smooth' });
-  }, [selectedTaskId, archivedExpanded]);
+  const effectiveQuery = externalSearchQuery !== undefined ? externalSearchQuery : queryText;
 
-  const registerCardRef = useCallback((taskId: string, node: HTMLElement | null) => {
-    if (node) cardRefs.current.set(taskId, node);
-    else cardRefs.current.delete(taskId);
-  }, []);
+  // Gather tasks across externalSelectedNodeIds when provided, falling back to activeNodeId's tasks.
+  const extendedTasks = useMemo(() => {
+    if (!normalizedExternalNodeIds) {
+      return tasks.map((task) => {
+        const ext = asExtendedTask(task);
+        return { ...ext, nodeId: readTaskNodeId(ext, selectedNodeId) };
+      });
+    }
 
-  const extendedTasks = useMemo(
-    () => tasks.map(asExtendedTask),
-    [tasks],
-  );
+    const selectedSet = new Set(normalizedExternalNodeIds);
+    if (typeof getNodeSnapshot === 'function') {
+      const collected: ExtendedWorkbenchTask[] = [];
+      const seenKeys = new Set<string>();
+      for (const nid of normalizedExternalNodeIds) {
+        const sourceTasks = nid === selectedNodeId ? tasks : (getNodeSnapshot(nid)?.tasks ?? []);
+        for (const task of sourceTasks) {
+          const ext = asExtendedTask(task);
+          const taskNode = readTaskNodeId(ext, nid);
+          if (!selectedSet.has(taskNode)) continue;
+          const dedupeKey = `${taskNode}:${ext.id}`;
+          if (seenKeys.has(dedupeKey)) continue;
+          seenKeys.add(dedupeKey);
+          collected.push({ ...ext, nodeId: taskNode });
+        }
+      }
+      return collected;
+    }
+
+    return tasks
+      .map((task) => {
+        const ext = asExtendedTask(task);
+        return { ...ext, nodeId: readTaskNodeId(ext, selectedNodeId) };
+      })
+      .filter((task) => selectedSet.has(readTaskNodeId(task, selectedNodeId)));
+  }, [getNodeSnapshot, normalizedExternalNodeIds, selectedNodeId, tasks]);
 
   const taskById = useMemo(
     () => new Map(extendedTasks.map((task) => [task.id, task])),
@@ -572,7 +537,11 @@ export default function KanbanBoard() {
   }, [extendedTasks]);
 
   const activeProjects = useMemo(
-    () => topLevelProjects.filter((task) => getEffectiveStatus(task) !== 'archived'),
+    () =>
+      topLevelProjects.filter((task) => {
+        const st = getEffectiveStatus(task);
+        return st !== 'archived' && st !== 'done';
+      }),
     [getEffectiveStatus, topLevelProjects],
   );
 
@@ -650,54 +619,54 @@ export default function KanbanBoard() {
     ];
   }, [availableAgents, extendedTasks, nodes]);
 
-  // Always show top-level active project cards across the 4 columns.
+  // Flat sorted active project capsules (in_progress -> in_review -> todo).
   const filteredCards = useMemo(() => {
-    const q = queryText.trim();
+    const q = effectiveQuery.trim();
     const matchesText = (task: ExtendedWorkbenchTask) =>
       matchesAnyFuzzyField(
         [task.title, task.id, task.description, ...task.repos],
         q,
       );
     const matchesMember = (task: ExtendedWorkbenchTask) => {
-      if (memberFilter === 'all') return true;
+      if (embedded || memberFilter === 'all') return true;
       if (task.assigneeAgentId === memberFilter) return true;
       if ((task.members ?? []).some((member) => !member.unboundAt && member.agentId === memberFilter)) return true;
       const children = childrenByParentId.get(task.id) ?? [];
       return children.some((child) => child.assigneeAgentId === memberFilter);
     };
 
-    return activeProjects.filter((card) => {
-      if (!matchesMember(card)) return false;
-      if (!q) return true;
-      const children = childrenByParentId.get(card.id) ?? [];
-      return matchesText(card) || children.some(matchesText);
-    });
-  }, [activeProjects, childrenByParentId, memberFilter, queryText]);
-
-  const cardsByColumn = useMemo(() => {
-    const grouped: Record<ActiveBoardStatus, ExtendedWorkbenchTask[]> = {
-      todo: [],
-      in_progress: [],
-      in_review: [],
-      done: [],
-    };
-    for (const card of filteredCards) {
-      const status = getEffectiveStatus(card);
-      if (isActiveBoardStatus(status)) {
-        grouped[status].push(card);
-      }
-    }
-    return grouped;
-  }, [filteredCards, getEffectiveStatus]);
+    return activeProjects
+      .filter((card) => {
+        if (!matchesMember(card)) return false;
+        if (!q) return true;
+        const children = childrenByParentId.get(card.id) ?? [];
+        return matchesText(card) || children.some(matchesText);
+      })
+      .sort((a, b) => {
+        const statusA = getEffectiveStatus(a);
+        const statusB = getEffectiveStatus(b);
+        const orderA =
+          statusA === 'in_progress' || statusA === 'in_review' || statusA === 'todo'
+            ? PROJECT_STATUS_META[statusA].order
+            : 3;
+        const orderB =
+          statusB === 'in_progress' || statusB === 'in_review' || statusB === 'todo'
+            ? PROJECT_STATUS_META[statusB].order
+            : 3;
+        if (orderA !== orderB) return orderA - orderB;
+        return (b.updatedAt || '').localeCompare(a.updatedAt || '');
+      });
+  }, [activeProjects, childrenByParentId, effectiveQuery, embedded, getEffectiveStatus, memberFilter]);
 
   const archivedBoardTasks = useMemo(() => {
-    const q = queryText.trim();
+    const q = effectiveQuery.trim();
     return topLevelProjects.filter((task) => {
-      if (getEffectiveStatus(task) !== 'archived') return false;
+      const st = getEffectiveStatus(task);
+      if (st !== 'archived' && st !== 'done') return false;
       if (!q) return true;
       return matchesAnyFuzzyField([task.title, task.id, ...task.repos], q);
     });
-  }, [getEffectiveStatus, queryText, topLevelProjects]);
+  }, [effectiveQuery, getEffectiveStatus, topLevelProjects]);
 
   const activeAgentCount = useMemo(
     () => tasks
@@ -719,112 +688,188 @@ export default function KanbanBoard() {
     }
   };
 
-  const handleDragStart = (event: DragStartEvent) => {
-    const id = String(event.active.id);
-    setActiveDragId(id);
-    const cardEl = cardRefs.current.get(id);
-    setActiveDragWidth(cardEl?.offsetWidth ?? null);
-  };
-
-  const handleDragEnd = (event: DragEndEvent) => {
-    setActiveDragId(null);
-    setActiveDragWidth(null);
-    const { active, over } = event;
-    if (!over) return;
-    const taskId = String(active.id);
-    const overColumn = (over.data.current as { columnStatus?: unknown } | undefined)?.columnStatus ?? over.id;
-    if (!isActiveBoardStatus(overColumn)) return;
-    const draggedTask = taskById.get(taskId);
-    if (!draggedTask) return;
-    const currentStatus = getEffectiveStatus(draggedTask);
-    if (currentStatus === overColumn) return;
-    void applyStatusChange(taskId, overColumn);
-  };
-
-  const activeDragTask = activeDragId ? taskById.get(activeDragId) ?? null : null;
   const drawerTask = drawerTaskId ? taskById.get(drawerTaskId) ?? null : null;
+  const drawerTaskNodeId = drawerTask ? readTaskNodeId(drawerTask, selectedNodeId) : selectedNodeId;
+  const drawerSnapshot = typeof getNodeSnapshot === 'function' ? getNodeSnapshot(drawerTaskNodeId) : null;
   const drawerParentTask = drawerTask?.parentId ? taskById.get(drawerTask.parentId) ?? null : null;
   const drawerSubtasks = drawerTask ? (childrenByParentId.get(drawerTask.id) ?? []) : [];
 
-  return (
-    <div className="flex h-full w-full flex-col overflow-hidden bg-background text-foreground">
-      {/* Clean Single-Row Topbar */}
-      <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border bg-card/60 px-4 py-2">
-        <div className="flex flex-wrap items-center gap-2">
-          {orderedNodes.length > 1 && (
-            <div
-              role="group"
-              aria-label="切换项目节点"
-              data-testid="kanban-node-switcher"
-              className="inline-flex h-7 items-center rounded-md border border-input bg-background p-0.5 text-xs"
-            >
-              {orderedNodes.map((node) => {
-                const nid = normalizeNodeId(node.id);
-                const isSelected = selectedNodeId === nid;
-                const isRemote = isRemoteNodeId(nid);
-                const isOffline = !node.isLocal && node.status === 'offline';
-                const label = node.displayName?.trim() || (isRemote ? nid : '本机');
-                return (
-                  <button
-                    key={node.id}
-                    type="button"
-                    data-testid={`kanban-node-tab-${node.id}`}
-                    aria-pressed={isSelected}
-                    title={isOffline ? `${label}（离线）` : label}
-                    onClick={() => setActiveNodeId(node.id)}
-                    className={`inline-flex h-full items-center gap-1 rounded px-2 font-medium transition-colors ${
-                      isSelected
-                        ? 'bg-primary/15 text-foreground'
-                        : 'text-muted-foreground hover:text-foreground'
-                    }`}
-                  >
-                    <PixelPokeBallIcon className="h-3.5 w-3.5 shrink-0" />
-                    <span className="font-pixel text-[8px] uppercase opacity-70">
-                      {formatPlatformBadge(node.platform, isRemote)}
-                    </span>
-                    <span className="max-w-[120px] truncate">{label}</span>
-                    {isOffline && (
-                      <span
-                        aria-hidden="true"
-                        className="h-1.5 w-1.5 shrink-0 rounded-full bg-muted-foreground/50"
-                      />
-                    )}
-                  </button>
-                );
-              })}
+  const createModalNodeId =
+    normalizedExternalNodeIds && normalizedExternalNodeIds.length === 1
+      ? normalizedExternalNodeIds[0]!
+      : activeNodeId;
+
+  const hasFilterActive = effectiveQuery.trim().length > 0 || (!embedded && memberFilter !== 'all');
+
+  const gridAndArchivedContent = (
+    <>
+      {isLoading && extendedTasks.length === 0 ? (
+        <div className="grid min-h-[120px] place-items-center text-xs text-muted-foreground">加载中…</div>
+      ) : filteredCards.length === 0 ? (
+        <div className="flex min-h-[112px] flex-col items-center justify-center gap-2 rounded-lg border border-dashed border-border/70 px-3 py-6 text-center text-xs text-muted-foreground/75">
+          <PixelDinoMark className="h-7 w-auto text-muted-foreground/30" />
+          <span>{hasFilterActive ? '没有符合筛选条件的项目' : '暂无活跃项目'}</span>
+        </div>
+      ) : (
+        <div
+          data-testid="kanban-project-grid"
+          className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3"
+        >
+          {filteredCards.map((card) => {
+            const cardSubtasks = childrenByParentId.get(card.id) ?? [];
+            const rawStatus = getEffectiveStatus(card);
+            const cardStatus: ProjectBoardStatus =
+              rawStatus === 'todo' || rawStatus === 'in_progress' || rawStatus === 'in_review'
+                ? rawStatus
+                : 'in_progress';
+            return (
+              <ProjectCapsuleCard
+                key={`${readTaskNodeId(card, selectedNodeId)}:${card.id}`}
+                task={card}
+                effectiveStatus={cardStatus}
+                subtasks={cardSubtasks}
+                agentById={agentById}
+                taskNodeId={readTaskNodeId(card, selectedNodeId)}
+                busySessionIds={busySessionIds}
+                isSelected={selectedTaskId === card.id || drawerTaskId === card.id}
+                workspaceActions={workspaceActions}
+                onCardClick={(taskId) => {
+                  setSelectedTaskId(taskId);
+                  setDrawerTaskId(taskId);
+                }}
+                onSelectTaskOnly={setSelectedTaskId}
+              />
+            );
+          })}
+        </div>
+      )}
+
+      {/* Collapsible Archived Drawer */}
+      {(archivedBoardTasks.length > 0 || typeof loadArchivedTasks === 'function') && (
+        <div ref={archivedSectionRef} className="mt-4">
+          <div aria-hidden="true" className="friday-pixel-divider mb-2.5" />
+          <button
+            type="button"
+            data-testid="kanban-archived-toggle"
+            aria-expanded={archivedExpanded}
+            onClick={handleToggleArchivedDrawer}
+            className="flex items-center gap-1.5 rounded-lg px-2 py-1.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent/60 hover:text-foreground"
+          >
+            {archivedExpanded ? (
+              <ChevronDown className="h-3.5 w-3.5 shrink-0" />
+            ) : (
+              <ChevronRight className="h-3.5 w-3.5 shrink-0" />
+            )}
+            <Archive className="h-3.5 w-3.5 shrink-0 opacity-80" />
+            <span>已归档</span>
+            {archivedBoardTasks.length > 0 && (
+              <span className="font-pixel rounded-sm bg-muted px-1.5 py-0.5 text-[9px] tabular-nums text-muted-foreground">
+                {archivedBoardTasks.length}
+              </span>
+            )}
+            {isLoadingArchived && <PixelBusyMatrix className="h-2.5 w-2.5" />}
+          </button>
+
+          {archivedExpanded && (
+            <div data-testid="kanban-archived-section" className="mt-2.5">
+              {isLoadingArchived && archivedBoardTasks.length === 0 ? (
+                <div className="rounded-lg border border-dashed border-border/70 px-3 py-5 text-center text-xs text-muted-foreground">
+                  正在加载已归档项目…
+                </div>
+              ) : archivedBoardTasks.length === 0 ? (
+                <div className="rounded-lg border border-dashed border-border/70 px-3 py-5 text-center text-xs text-muted-foreground/80">
+                  暂无已归档项目
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
+                  {archivedBoardTasks.map((task) => {
+                    const archivedAvatar = readTaskAvatar(task);
+                    return (
+                      <article
+                        key={`${readTaskNodeId(task, selectedNodeId)}:${task.id}`}
+                        data-testid={`kanban-archived-card-${task.id}`}
+                        onClick={() => {
+                          setSelectedTaskId(task.id);
+                          setDrawerTaskId(task.id);
+                        }}
+                        className="flex cursor-pointer items-center justify-between gap-2 rounded-lg border border-border/70 bg-card/75 p-3 opacity-85 transition-opacity hover:border-primary/40 hover:opacity-100"
+                      >
+                        <div className="flex min-w-0 flex-1 items-center gap-2">
+                          {archivedAvatar && (
+                            <span className="shrink-0">
+                              <ProjectAvatar avatar={archivedAvatar} seed={task.id} size="xs" label={task.title} dimmed />
+                            </span>
+                          )}
+                          <h3 className="truncate text-xs font-semibold text-foreground/85" title={task.title}>
+                            {task.title}
+                          </h3>
+                          <span
+                            data-testid={`kanban-archived-badge-${task.id}`}
+                            className="shrink-0 rounded-[2px] border border-border/80 bg-muted/85 px-1 py-0.5 text-[9px] font-medium leading-none text-muted-foreground"
+                          >
+                            已结项
+                          </span>
+                        </div>
+                        <div
+                          className="flex shrink-0 items-center gap-1"
+                          onClick={(event) => event.stopPropagation()}
+                        >
+                          <button
+                            type="button"
+                            title="取消归档"
+                            aria-label={`取消归档「${task.title}」`}
+                            onClick={() => void applyStatusChange(task.id, 'in_progress')}
+                            className="inline-flex h-6 items-center gap-1 rounded-md border border-border/70 bg-background px-2 text-[10px] font-medium text-foreground transition-colors hover:border-primary/50 hover:text-primary"
+                          >
+                            <ArchiveRestore className="h-3 w-3" />
+                            <span>恢复</span>
+                          </button>
+                          <button
+                            type="button"
+                            title="删除项目"
+                            aria-label={`删除已归档任务「${task.title}」`}
+                            onClick={() => void deleteTask(task.id)}
+                            className="rounded p-1 text-muted-foreground hover:bg-destructive/15 hover:text-destructive"
+                          >
+                            <Trash2 className="h-3 w-3" />
+                          </button>
+                        </div>
+                      </article>
+                    );
+                  })}
+                </div>
+              )}
             </div>
           )}
-
-          <FridaySelect
-            ariaLabel="按人员筛选"
-            data-testid="kanban-member-filter"
-            size="sm"
-            value={memberFilter}
-            options={memberSelectOptions}
-            onChange={setMemberFilter}
-            className="min-w-[100px]"
-          />
-
-          {activeAgentCount > 0 && (
-            <span className="inline-flex items-center gap-1.5 rounded-md bg-emerald-500/15 px-2 py-0.5 text-[11px] font-medium text-emerald-600 dark:text-emerald-400">
-              <PixelBusyMatrix className="h-2.5 w-2.5" />
-              <span className="font-pixel text-[10px] tabular-nums">{activeAgentCount}</span>
-            </span>
-          )}
         </div>
+      )}
+    </>
+  );
 
-        <div className="flex flex-wrap items-center gap-2">
-          <div className="relative">
-            <PixelSearchIcon className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
-            <input
-              type="text"
-              value={queryText}
-              onChange={(event) => setQueryText(event.target.value)}
-              placeholder="搜索项目或任务…"
-              className="h-7 w-36 rounded-md border border-input bg-background pl-8 pr-2 text-xs text-foreground placeholder:text-muted-foreground/60 focus:border-primary focus:outline-none sm:w-44"
-            />
+  return (
+    <div
+      data-testid="kanban-board"
+      data-embedded={embedded ? 'true' : 'false'}
+      className={
+        embedded
+          ? 'flex w-full flex-col text-foreground'
+          : 'flex h-full w-full flex-col overflow-hidden bg-background text-foreground'
+      }
+    >
+      {embedded ? (
+        <div
+          data-testid="kanban-embedded-header"
+          className="mb-3 flex items-center justify-between gap-2"
+        >
+          <div className="flex items-center gap-2">
+            <h2 className="text-sm font-semibold text-foreground">项目</h2>
+            <span
+              data-testid="kanban-embedded-count"
+              className="font-pixel rounded-sm bg-muted px-1.5 py-0.5 text-[9px] tabular-nums text-muted-foreground"
+            >
+              {filteredCards.length}
+            </span>
           </div>
-
           <button
             type="button"
             onClick={() => {
@@ -837,204 +882,123 @@ export default function KanbanBoard() {
             <span>新建项目</span>
           </button>
         </div>
-      </div>
+      ) : (
+        <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border bg-card/60 px-4 py-2">
+          <div className="flex flex-wrap items-center gap-2">
+            {orderedNodes.length > 1 && (
+              <div
+                role="group"
+                aria-label="切换项目节点"
+                data-testid="kanban-node-switcher"
+                className="inline-flex h-7 items-center rounded-md border border-input bg-background p-0.5 text-xs"
+              >
+                {orderedNodes.map((node) => {
+                  const nid = normalizeNodeId(node.id);
+                  const isSelected = selectedNodeId === nid;
+                  const isRemote = isRemoteNodeId(nid);
+                  const isOffline = !node.isLocal && node.status === 'offline';
+                  const label = node.displayName?.trim() || (isRemote ? nid : '本机');
+                  return (
+                    <button
+                      key={node.id}
+                      type="button"
+                      data-testid={`kanban-node-tab-${node.id}`}
+                      aria-pressed={isSelected}
+                      title={isOffline ? `${label}（离线）` : label}
+                      onClick={() => setActiveNodeId(node.id)}
+                      className={`inline-flex h-full items-center gap-1 rounded px-2 font-medium transition-colors ${
+                        isSelected
+                          ? 'bg-primary/15 text-foreground'
+                          : 'text-muted-foreground hover:text-foreground'
+                      }`}
+                    >
+                      <PixelPokeBallIcon className="h-3.5 w-3.5 shrink-0" />
+                      <span className="font-pixel text-[8px] uppercase opacity-70">
+                        {formatPlatformBadge(node.platform, isRemote)}
+                      </span>
+                      <span className="max-w-[120px] truncate">{label}</span>
+                      {isOffline && (
+                        <span
+                          aria-hidden="true"
+                          className="h-1.5 w-1.5 shrink-0 rounded-full bg-muted-foreground/50"
+                        />
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+
+            <FridaySelect
+              ariaLabel="按人员筛选"
+              data-testid="kanban-member-filter"
+              size="sm"
+              value={memberFilter}
+              options={memberSelectOptions}
+              onChange={setMemberFilter}
+              className="min-w-[100px]"
+            />
+
+            {activeAgentCount > 0 && (
+              <span className="inline-flex items-center gap-1.5 rounded-md bg-emerald-500/15 px-2 py-0.5 text-[11px] font-medium text-emerald-600 dark:text-emerald-400">
+                <PixelBusyMatrix className="h-2.5 w-2.5" />
+                <span className="font-pixel text-[10px] tabular-nums">{activeAgentCount}</span>
+              </span>
+            )}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="relative">
+              <PixelSearchIcon className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
+              <input
+                type="text"
+                value={queryText}
+                onChange={(event) => setQueryText(event.target.value)}
+                placeholder="搜索项目或任务…"
+                className="h-7 w-36 rounded-md border border-input bg-background pl-8 pr-2 text-xs text-foreground placeholder:text-muted-foreground/60 focus:border-primary focus:outline-none sm:w-44"
+              />
+            </div>
+
+            <button
+              type="button"
+              onClick={() => {
+                setDrawerTaskId(null);
+                setModalState({ defaultStatus: 'todo' });
+              }}
+              className="friday-pixel-btn inline-flex h-7 items-center gap-1 bg-primary/90 px-2.5 text-xs font-medium text-primary-foreground transition-colors hover:bg-primary"
+            >
+              <PixelPlusIcon className="h-3.5 w-3.5" />
+              <span>新建项目</span>
+            </button>
+          </div>
+        </div>
+      )}
 
       {error && (
-        <div role="alert" className="shrink-0 border-b border-border bg-destructive/10 px-4 py-1.5 text-xs text-destructive">
+        <div role="alert" className="mb-3 shrink-0 rounded border border-destructive/30 bg-destructive/10 px-4 py-1.5 text-xs text-destructive">
           {error}
         </div>
       )}
 
-      {/* Main 4-Column Drag-and-Drop Canvas */}
-      <div data-testid="kanban-canvas" className="friday-pixel-grid min-h-0 flex-1 overflow-y-auto p-3.5">
-        {isLoading && tasks.length === 0 ? (
-          <div className="grid h-full place-items-center text-xs text-muted-foreground">加载中…</div>
-        ) : (
-          <DndContext
-            sensors={sensors}
-            collisionDetection={closestCorners}
-            onDragStart={handleDragStart}
-            onDragEnd={handleDragEnd}
-            onDragCancel={() => setActiveDragId(null)}
-          >
-            <div className="mx-auto grid max-w-[1600px] grid-cols-1 gap-3.5 md:grid-cols-2 xl:grid-cols-4">
-              {BOARD_COLUMNS.map((column) => {
-                const columnCards = cardsByColumn[column.status];
-                return (
-                  <KanbanColumnDropZone
-                    key={column.status}
-                    column={column}
-                    count={columnCards.length}
-                    onCreateInColumn={(status) => {
-                      setDrawerTaskId(null);
-                      setModalState({ defaultStatus: status });
-                    }}
-                  >
-                    {columnCards.map((card) => {
-                      const cardSubtasks = childrenByParentId.get(card.id) ?? [];
-                      return (
-                        <DraggableKanbanCard
-                          key={card.id}
-                          task={card}
-                          effectiveStatus={column.status}
-                          subtasks={cardSubtasks}
-                          agentById={agentById}
-                          activeNodeId={activeNodeId}
-                          busySessionIds={busySessionIds}
-                          isSelected={selectedTaskId === card.id || drawerTaskId === card.id}
-                          workspaceActions={workspaceActions}
-                          registerCardRef={registerCardRef}
-                          onCardClick={(taskId) => {
-                            setSelectedTaskId(taskId);
-                            setDrawerTaskId(taskId);
-                          }}
-                          onSelectTaskOnly={setSelectedTaskId}
-                        />
-                      );
-                    })}
-                  </KanbanColumnDropZone>
-                );
-              })}
-            </div>
-
-            <DragOverlay dropAnimation={null}>
-              {activeDragTask ? (
-                <div style={activeDragWidth ? { width: `${activeDragWidth}px` } : { width: '320px' }}>
-                  <DraggableKanbanCard
-                    task={activeDragTask}
-                    effectiveStatus={(() => {
-                      const st = getEffectiveStatus(activeDragTask);
-                      return isActiveBoardStatus(st) ? st : 'in_progress';
-                    })()}
-                    subtasks={childrenByParentId.get(activeDragTask.id) ?? []}
-                    agentById={agentById}
-                    activeNodeId={activeNodeId}
-                    busySessionIds={busySessionIds}
-                    isSelected
-                    isOverlay
-                    workspaceActions={workspaceActions}
-                    registerCardRef={() => undefined}
-                    onCardClick={() => undefined}
-                    onSelectTaskOnly={() => undefined}
-                  />
-                </div>
-              ) : null}
-            </DragOverlay>
-          </DndContext>
-        )}
-
-        {/* Collapsible Archived Drawer */}
-        {(archivedBoardTasks.length > 0 || typeof loadArchivedTasks === 'function') && (
-          <div ref={archivedSectionRef} className="mx-auto mt-5 max-w-[1600px]">
-            <div aria-hidden="true" className="friday-pixel-divider mb-3" />
-            <button
-              type="button"
-              data-testid="kanban-archived-toggle"
-              aria-expanded={archivedExpanded}
-              onClick={handleToggleArchivedDrawer}
-              className="flex items-center gap-1.5 rounded-lg px-2 py-1.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent/60 hover:text-foreground"
-            >
-              {archivedExpanded ? (
-                <ChevronDown className="h-3.5 w-3.5 shrink-0" />
-              ) : (
-                <ChevronRight className="h-3.5 w-3.5 shrink-0" />
-              )}
-              <Archive className="h-3.5 w-3.5 shrink-0 opacity-80" />
-              <span>已归档</span>
-              {archivedBoardTasks.length > 0 && (
-                <span className="font-pixel rounded-sm bg-muted px-1.5 py-0.5 text-[9px] tabular-nums text-muted-foreground">
-                  {archivedBoardTasks.length}
-                </span>
-              )}
-              {isLoadingArchived && <PixelBusyMatrix className="h-2.5 w-2.5" />}
-            </button>
-
-            {archivedExpanded && (
-              <div data-testid="kanban-archived-section" className="mt-2.5">
-                {isLoadingArchived && archivedBoardTasks.length === 0 ? (
-                  <div className="rounded-lg border border-dashed border-border/70 px-3 py-5 text-center text-xs text-muted-foreground">
-                    正在加载已归档项目…
-                  </div>
-                ) : archivedBoardTasks.length === 0 ? (
-                  <div className="rounded-lg border border-dashed border-border/70 px-3 py-5 text-center text-xs text-muted-foreground/80">
-                    暂无已归档项目
-                  </div>
-                ) : (
-                  <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
-                    {archivedBoardTasks.map((task) => {
-                      const archivedAvatar = readTaskAvatar(task);
-                      return (
-                        <article
-                          key={task.id}
-                          data-testid={`kanban-archived-card-${task.id}`}
-                          onClick={() => {
-                            setSelectedTaskId(task.id);
-                            setDrawerTaskId(task.id);
-                          }}
-                          className="flex cursor-pointer items-center justify-between gap-2 rounded-lg border border-border/70 bg-card/75 p-3 opacity-85 transition-opacity hover:border-primary/40 hover:opacity-100"
-                        >
-                          <div className="flex min-w-0 flex-1 items-center gap-2">
-                            {archivedAvatar && (
-                              <span className="shrink-0">
-                                <ProjectAvatar avatar={archivedAvatar} seed={task.id} size="xs" label={task.title} dimmed />
-                              </span>
-                            )}
-                            <h3 className="truncate text-xs font-semibold text-foreground/85" title={task.title}>
-                              {task.title}
-                            </h3>
-                            <span
-                              data-testid={`kanban-archived-badge-${task.id}`}
-                              className="shrink-0 rounded-[2px] border border-border/80 bg-muted/85 px-1 py-0.5 text-[9px] font-medium leading-none text-muted-foreground"
-                            >
-                              已结项
-                            </span>
-                          </div>
-                          <div
-                            className="flex shrink-0 items-center gap-1"
-                            onClick={(event) => event.stopPropagation()}
-                          >
-                            <button
-                              type="button"
-                              title="取消归档"
-                              aria-label={`取消归档「${task.title}」`}
-                              onClick={() => void applyStatusChange(task.id, 'done')}
-                              className="inline-flex h-6 items-center gap-1 rounded-md border border-border/70 bg-background px-2 text-[10px] font-medium text-foreground transition-colors hover:border-primary/50 hover:text-primary"
-                            >
-                              <ArchiveRestore className="h-3 w-3" />
-                              <span>恢复</span>
-                            </button>
-                            <button
-                              type="button"
-                              title="删除项目"
-                              aria-label={`删除已归档任务「${task.title}」`}
-                              onClick={() => void deleteTask(task.id)}
-                              className="rounded p-1 text-muted-foreground hover:bg-destructive/15 hover:text-destructive"
-                            >
-                              <Trash2 className="h-3 w-3" />
-                            </button>
-                          </div>
-                        </article>
-                      );
-                    })}
-                  </div>
-                )}
-              </div>
-            )}
-          </div>
-        )}
-      </div>
+      {embedded ? (
+        <div data-testid="kanban-canvas">{gridAndArchivedContent}</div>
+      ) : (
+        <div data-testid="kanban-canvas" className="friday-pixel-grid min-h-0 flex-1 overflow-y-auto p-3.5">
+          <div className="mx-auto max-w-[1600px]">{gridAndArchivedContent}</div>
+        </div>
+      )}
 
       {/* Right-Side Ticket / Project Detail Drawer */}
       {drawerTask && (
         <TaskDetailDrawer
-          key={drawerTask.id}
+          key={`${drawerTaskNodeId}:${drawerTask.id}`}
           task={drawerTask}
           parentTask={drawerParentTask}
           subtasks={drawerSubtasks}
           availableAgents={availableAgents}
-          availableRepos={availableRepos}
-          workbenchRoot={workbenchRoot}
-          activeNodeId={activeNodeId}
+          availableRepos={drawerSnapshot?.availableRepos ?? availableRepos}
+          workbenchRoot={drawerSnapshot?.workbenchRoot ?? workbenchRoot}
+          activeNodeId={drawerTaskNodeId}
           activeRepoDrawer={activeRepoDrawer}
           repoGitSummaries={repoGitSummaries}
           busySessionIds={busySessionIds}
@@ -1063,7 +1027,7 @@ export default function KanbanBoard() {
           hasSubtasks={false}
           availableRepos={availableRepos}
           availableAgents={availableAgents}
-          nodeId={activeNodeId}
+          nodeId={createModalNodeId}
           onMembersBound={() => void refreshTasks()}
           onClose={() => setModalState(null)}
           onSubmit={async (values) => createTask(values)}

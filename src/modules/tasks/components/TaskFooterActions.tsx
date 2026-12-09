@@ -121,14 +121,15 @@ export function TaskFooterActions({
       ) : (
         <div className="flex items-center gap-2">
           {isTopLevelProject && (
-            safeStatus === 'archived' ? (
+            safeStatus === 'archived' || safeStatus === 'done' ? (
               <button
                 type="button"
+                data-testid="drawer-restore-project-btn"
                 onClick={() => onRestoreArchived(taskId)}
                 className="inline-flex flex-1 items-center justify-center gap-1.5 rounded border border-border bg-card px-3 py-1.5 text-xs font-medium text-foreground transition-colors hover:border-primary/50 hover:text-primary"
               >
                 <ArchiveRestore className="h-3.5 w-3.5" />
-                恢复到已完成
+                恢复到进行中
               </button>
             ) : (
               <button

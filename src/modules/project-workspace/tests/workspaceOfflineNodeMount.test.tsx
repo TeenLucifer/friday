@@ -12,7 +12,6 @@ const mockState = vi.hoisted(() => ({
   openGroupChatCallback: null as null | (() => void),
   registeredWorkspaceActions: null as null | {
     openKanban: () => void;
-    openTeamBoard?: () => void;
     openQuotaBoard?: () => void;
     openPokedexBoard?: () => void;
   },
@@ -96,7 +95,6 @@ vi.mock('@/modules/tasks', async (importOriginal) => {
       deleteTask: vi.fn(),
       workspaceActions: {
         openKanban: vi.fn(),
-        openTeamBoard: vi.fn(),
         openQuotaBoard: vi.fn(),
         openPokedexBoard: vi.fn(),
         openTaskFile: vi.fn(),
@@ -221,11 +219,10 @@ test('WorkspaceMain keeps DockviewReact mounted when selectedProject and workben
     expect(mockState.registeredWorkspaceActions).not.toBeNull();
   });
 
-  // Clicking global boards / chat opens panels immediately even with no selectedProject or workbenchProjectId
+  // Clicking global boards / chat opens panels immediately.
   act(() => {
     mockState.openGroupChatCallback?.();
     mockState.registeredWorkspaceActions?.openKanban();
-    mockState.registeredWorkspaceActions?.openTeamBoard?.();
     mockState.registeredWorkspaceActions?.openQuotaBoard?.();
     mockState.registeredWorkspaceActions?.openPokedexBoard?.();
   });
@@ -233,14 +230,13 @@ test('WorkspaceMain keeps DockviewReact mounted when selectedProject and workben
   expect(mockState.addPanelCalls.map((call) => [call.id, call.component])).toEqual([
     ['group-chat', 'groupChat'],
     ['kanban', 'kanban'],
-    ['team-board', 'team-board'],
     ['quota-board', 'quota-board'],
     ['pokedex-board', 'pokedex-board'],
   ]);
 
   // Watermark entry buttons focus existing panels without error
   fireEvent.click(screen.getByTestId('home-entry-chat'));
-  fireEvent.click(screen.getByTestId('home-entry-projects'));
+  fireEvent.click(screen.getByTestId('home-entry-workbench'));
   expect(mockState.setActiveCalls).toEqual(['group-chat', 'kanban']);
 
   // Transitioning isLoading true -> false must NOT remount DockviewReact

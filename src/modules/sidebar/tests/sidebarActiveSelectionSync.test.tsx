@@ -183,7 +183,7 @@ test('SidebarTaskList omits legacy Friday shortcut row and highlights project ca
   });
   assert.equal(taskCard.getAttribute('data-selected'), 'true');
 
-  for (const nonTerminalComponent of ['quota-board', 'pokedex-board', 'groupChat', 'team-board', 'file', 'home']) {
+  for (const nonTerminalComponent of ['quota-board', 'pokedex-board', 'groupChat', 'file', 'home']) {
     emitActiveDockPanel({ component: nonTerminalComponent, panelId: nonTerminalComponent, sessionId: null, nodeId: null });
     assert.equal(taskCard.getAttribute('data-selected'), 'false');
   }

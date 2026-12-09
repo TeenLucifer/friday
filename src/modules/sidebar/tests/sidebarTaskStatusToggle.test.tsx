@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, test, vi } from 'vitest';
 
 import type { WorkbenchNodeInfo, WorkbenchTask } from '@/shared/types';
@@ -52,6 +52,11 @@ const LOCAL_NODE: WorkbenchNodeInfo = {
 vi.mock('@/modules/tasks', () => ({
   useTasks: () => mockTasksContext,
   TaskFormModal: () => null,
+  TaskDetailDrawer: ({ task, onClose }: { task: WorkbenchTask; onClose: () => void }) => (
+    <aside data-testid="task-detail-drawer" data-task-id={task.id}>
+      <button type="button" onClick={onClose}>关闭</button>
+    </aside>
+  ),
 }));
 
 vi.mock('@/modules/nodes', () => ({
@@ -136,69 +141,34 @@ afterEach(() => {
   cleanup();
 });
 
-test('SidebarTaskList toggles parent status in one click without blue dot, collapsing, or showing toggle on _friday', async () => {
+test('SidebarTaskList keeps project rows ultra-clean without inline status toggle icons and opens TaskDetailDrawer on row click', () => {
   const friday = makeTask({ id: '_friday', title: '星期五', status: 'in_progress' });
   const parent = makeTask({ id: 'parent-1', title: '父任务一', status: 'in_progress' });
   const subActive = makeTask({ id: 'sub-1', title: '进行中子任务', status: 'in_progress', parentId: 'parent-1', sessions: [] });
   const subDone = makeTask({ id: 'sub-2', title: '已完成子任务', status: 'done', parentId: 'parent-1', sessions: [] });
-  const doneParent = makeTask({ id: 'done-1', title: '归档父任务', status: 'done' });
+  const doneParent = makeTask({ id: 'done-1', title: '已完成父任务', status: 'done' });
   mockTasksContext = createContext([friday, parent, subActive, subDone, doneParent]);
 
   const { container } = render(
     <SidebarTaskList projects={[]} selectedSession={null} searchFilter="" />,
   );
 
-  // _friday must NOT render a status toggle button, and active tasks must NOT render resting blue status dots.
-  assert.equal(container.querySelector('[data-task-status-toggle="_friday"]'), null);
+  // Zero inline status toggle buttons, zero hover action icon bars, zero resting blue dots, zero _friday shortcut row.
+  assert.equal(container.querySelector('[data-task-status-toggle]'), null);
+  assert.equal(container.querySelector('[data-task-actions]'), null);
   assert.equal(container.querySelector('.bg-blue-500'), null);
   // Subtask progress count stays visible on the parent row without rendering separate subtask rows.
   assert.ok(screen.getByText('1/2'));
   assert.equal(container.querySelector('[data-subtasks-of="parent-1"]'), null);
-
-  // Project rows omit legacy nested session lists; clicking hover status toggle marks done without focusing/selecting.
   assert.equal(screen.queryByText('父任务一 会话'), null);
-  const parentToggle = screen.getByRole('button', { name: '将「父任务一」标记为已完成' });
-  assert.equal(parentToggle.getAttribute('title'), '点击标记为已完成');
-  fireEvent.click(parentToggle);
 
-  await waitFor(() => {
-    assert.deepEqual(mockTasksContext.updateTask.mock.calls[0], ['parent-1', { status: 'done' }]);
-  });
-  assert.equal(mockTasksContext.setFocusedTask.mock.calls.length, 0);
-  assert.equal(mockTasksContext.setSelectedTaskId.mock.calls.length, 0);
-
-  // Done parent stays directly visible in active list and can be restored to in_progress in one click.
+  // Done parent stays visible in active list with passive green checkmark icon (not inside 已归档).
   assert.equal(screen.queryByRole('button', { name: /已归档/ }), null);
-  assert.equal(screen.queryByText('归档父任务 会话'), null);
-  const doneToggle = screen.getByRole('button', { name: '将「归档父任务」恢复为进行中' });
-  assert.equal(doneToggle.getAttribute('title'), '点击恢复为进行中');
-  fireEvent.click(doneToggle);
+  assert.ok(screen.getByTestId('sidebar-task-done-icon-done-1'));
 
-  await waitFor(() => {
-    assert.deepEqual(mockTasksContext.updateTask.mock.calls[1], ['done-1', { status: 'in_progress' }]);
-  });
-  assert.equal(screen.queryByText('归档父任务 会话'), null);
-});
-
-test('SidebarTaskList ignores rapid duplicate clicks while a task status update is in flight', async () => {
-  let resolveUpdate!: () => void;
-  const parent = makeTask({ id: 'parent-1', title: '防连点任务', status: 'in_progress' });
-  mockTasksContext = createContext(
-    [parent],
-    () => new Promise<WorkbenchTask>((resolve) => {
-      resolveUpdate = () => resolve({ ...parent, status: 'done' });
-    }),
-  );
-
-  render(<SidebarTaskList projects={[]} selectedSession={null} searchFilter="" />);
-
-  const toggle = screen.getByRole('button', { name: '将「防连点任务」标记为已完成' });
-  fireEvent.click(toggle);
-  fireEvent.click(toggle);
-  assert.equal(mockTasksContext.updateTask.mock.calls.length, 1);
-
-  resolveUpdate();
-  await waitFor(() => {
-    assert.equal((toggle as HTMLButtonElement).disabled, false);
-  });
+  // Clicking a project row opens TaskDetailDrawer for all lifecycle operations.
+  fireEvent.click(screen.getByText('父任务一'));
+  assert.equal(screen.getByTestId('task-detail-drawer').getAttribute('data-task-id'), 'parent-1');
+  fireEvent.click(screen.getByText('已完成父任务'));
+  assert.equal(screen.getByTestId('task-detail-drawer').getAttribute('data-task-id'), 'done-1');
 });

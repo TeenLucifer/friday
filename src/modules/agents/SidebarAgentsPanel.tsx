@@ -1,13 +1,8 @@
 import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArchiveRestore,
-  BookOpen,
   ChevronDown,
   ChevronRight,
-  FileText,
-  MessageCircle,
-  Pencil,
-  Terminal,
 } from 'lucide-react';
 
 import AgentCreateModal from '@/modules/agents/AgentCreateModal';
@@ -32,12 +27,14 @@ import { useTasks } from '@/modules/tasks';
 import { useBusySessionIdSetOptional } from '@/shared/context/SessionProtectionContext';
 import { matchesAnyFuzzyField } from '@/shared/fuzzySearch';
 import { formatPlatformBadge, isRemoteNodeId, LOCAL_NODE_ID, normalizeNodeId } from '@/shared/nodeRouting';
-import { PixelDinoMark, PixelFolderIcon, PixelPlusIcon } from '@/shared/ui';
+import { PixelDinoMark, PixelPlusIcon } from '@/shared/ui';
 
 export type SidebarAgentsPanelProps = {
   searchFilter?: string;
   /** Incrementing nonce triggered by the desktop drawer header "+ 新建人员" button. */
   createAgentRequestNonce?: number;
+  /** When embedded inside the unified Workbench sidebar, drop the h-full independent scroll wrapper so the parent scrolls naturally. */
+  embedded?: boolean;
 };
 
 const CANONICAL_ROLE_ORDER = ['总控', '工程全栈', '算法全栈', '项目验收'] as const;
@@ -68,6 +65,7 @@ type DepartmentGroup = {
 function SidebarAgentsPanel({
   searchFilter = '',
   createAgentRequestNonce = 0,
+  embedded = false,
 }: SidebarAgentsPanelProps) {
   const agentsCtx = useAgentsOptional();
   const groupChat = useGroupChatOptional();
@@ -353,8 +351,12 @@ function SidebarAgentsPanel({
   const isArchivedSectionOpen = archivedExpanded || (normalizedQuery.length > 0 && archivedAgents.length > 0);
 
   return (
-    <div data-testid="sidebar-agents-panel" className="flex h-full min-h-0 flex-col">
-      <div className="min-h-0 flex-1 overflow-y-auto px-2 pb-3 pt-2">
+    <div
+      data-testid="sidebar-agents-panel"
+      data-embedded={embedded ? 'true' : 'false'}
+      className={embedded ? 'flex flex-col' : 'flex h-full min-h-0 flex-col'}
+    >
+      <div className={embedded ? 'px-2 pb-3 pt-1' : 'min-h-0 flex-1 overflow-y-auto px-2 pb-3 pt-2'}>
         {isLoading && departmentGroups.length === 0 && archivedAgents.length === 0 ? (
           <p className="px-2 py-6 text-center text-xs text-muted-foreground">正在加载团队成员…</p>
         ) : departmentGroups.length === 0 && archivedAgents.length === 0 ? (
@@ -445,6 +447,11 @@ function SidebarAgentsPanel({
                               const activeProjects = (agent.projects ?? []).filter(
                                 (proj) => proj.projectStatus !== 'archived',
                               );
+                              const isCoordinator = agent.id === '_friday' || agent.role === '总控';
+                              const isIdleUnassigned =
+                                agent.status !== 'archived'
+                                && !isCoordinator
+                                && activeProjects.length === 0;
                               const activeProjectsSummary = activeProjects.length > 0
                                 ? ` · 项目：${activeProjects.map((proj) => `${proj.projectTitle}${proj.memberRole === 'pm' ? ' (PM)' : ''}`).join('、')}`
                                 : '';
@@ -507,6 +514,16 @@ function SidebarAgentsPanel({
                                     </div>
                                   </button>
 
+                                  {isIdleUnassigned && (
+                                    <span
+                                      data-testid={`sidebar-agent-idle-badge-${agent.id}`}
+                                      title="当前未绑定活跃项目"
+                                      className="shrink-0 rounded-[2px] border border-border/70 bg-muted/60 px-1 py-0.5 text-[9px] font-medium leading-none text-muted-foreground/85"
+                                    >
+                                      空闲
+                                    </span>
+                                  )}
+
                                   {canEvolve && (
                                     <button
                                       type="button"
@@ -524,93 +541,6 @@ function SidebarAgentsPanel({
                                       进化
                                     </button>
                                   )}
-
-                                  {/* Hover quick actions: Terminal, DM, AGENTS.md, memory.md, workspace folder, edit */}
-                                  <div
-                                    data-testid={`agent-row-actions-${agent.id}`}
-                                    className="absolute right-1.5 top-1/2 hidden -translate-y-1/2 items-center gap-0.5 rounded-md border border-border/60 bg-card/95 p-0.5 shadow-sm group-focus-within:flex group-hover:flex"
-                                  >
-                                    <button
-                                      type="button"
-                                      data-testid={`agent-action-terminal-${agent.id}`}
-                                      aria-label={`打开「${agent.name}」的终端`}
-                                      title={`打开「${agent.name}」的终端`}
-                                      onClick={(event) => {
-                                        event.stopPropagation();
-                                        handleOpenAgentTerminal(agent);
-                                      }}
-                                      className="flex h-5 w-5 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-primary/15 hover:text-primary"
-                                    >
-                                      <Terminal className="h-3 w-3" />
-                                    </button>
-                                    {groupChat && (
-                                      <button
-                                        type="button"
-                                        data-testid={`agent-action-dm-${agent.id}`}
-                                        aria-label={`与「${agent.name}」单聊`}
-                                        title="发起单聊"
-                                        onClick={(event) => {
-                                          event.stopPropagation();
-                                          handleOpenAgentDm(agent);
-                                        }}
-                                        className="flex h-5 w-5 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-primary/15 hover:text-primary"
-                                      >
-                                        <MessageCircle className="h-3 w-3" />
-                                      </button>
-                                    )}
-                                    <button
-                                      type="button"
-                                      data-testid={`agent-action-agents-md-${agent.id}`}
-                                      aria-label={`打开「${agent.name}」的 AGENTS.md`}
-                                      title="打开个人 AGENTS.md"
-                                      onClick={(event) => {
-                                        event.stopPropagation();
-                                        handleOpenAgentFile(agent, 'AGENTS.md');
-                                      }}
-                                      className="flex h-5 w-5 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
-                                    >
-                                      <FileText className="h-3 w-3" />
-                                    </button>
-                                    <button
-                                      type="button"
-                                      data-testid={`agent-action-memory-md-${agent.id}`}
-                                      aria-label={`打开「${agent.name}」的 memory.md`}
-                                      title="打开个人 memory.md"
-                                      onClick={(event) => {
-                                        event.stopPropagation();
-                                        handleOpenAgentFile(agent, 'memory.md');
-                                      }}
-                                      className="flex h-5 w-5 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
-                                    >
-                                      <BookOpen className="h-3 w-3" />
-                                    </button>
-                                    <button
-                                      type="button"
-                                      data-testid={`agent-action-workspace-${agent.id}`}
-                                      aria-label={`打开「${agent.name}」的工作空间文件夹`}
-                                      title="打开个人工作空间文件夹"
-                                      onClick={(event) => {
-                                        event.stopPropagation();
-                                        handleOpenAgentWorkspace(agent);
-                                      }}
-                                      className="flex h-5 w-5 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
-                                    >
-                                      <PixelFolderIcon className="h-3 w-3" />
-                                    </button>
-                                    <button
-                                      type="button"
-                                      data-testid={`agent-action-edit-${agent.id}`}
-                                      aria-label={`编辑「${agent.name}」`}
-                                      title="编辑人员"
-                                      onClick={(event) => {
-                                        event.stopPropagation();
-                                        setEditingAgent(agent);
-                                      }}
-                                      className="flex h-5 w-5 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
-                                    >
-                                      <Pencil className="h-3 w-3" />
-                                    </button>
-                                  </div>
                                 </div>
                               );
                             })}

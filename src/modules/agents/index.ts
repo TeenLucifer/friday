@@ -29,6 +29,7 @@ export type { ProjectMembersPopoverProps } from '@/modules/agents/ProjectMembers
 export { default as SidebarAgentsPanel } from '@/modules/agents/SidebarAgentsPanel';
 export type { SidebarAgentsPanelProps } from '@/modules/agents/SidebarAgentsPanel';
 export { default as TeamBoard } from '@/modules/agents/TeamBoard';
+export type { TeamBoardProps } from '@/modules/agents/TeamBoard';
 export {
   AGENT_ROLE_PRESETS,
   formatCompactTokens,

@@ -217,13 +217,21 @@ test('KanbanBoard renders ultra-minimal 3-element project cards without card sel
   const simpleProject = makeTask({
     id: 'proj-simple',
     title: '无子任务独立项目',
-    status: 'done',
+    status: 'in_progress',
     description: '同样不应展示正文',
     sessions: [],
   });
+  const legacyDoneProject = makeTask({ id: 'proj-legacy-done', title: '旧已完成项目', status: 'done' });
   const archivedProject = makeTask({ id: 'proj-arch', title: '历史归档项目', status: 'archived' });
 
-  mockTasksContext = createContext([projectWithMembers, subDone, subTodo, simpleProject, archivedProject]);
+  mockTasksContext = createContext([
+    projectWithMembers,
+    subDone,
+    subTodo,
+    simpleProject,
+    legacyDoneProject,
+    archivedProject,
+  ]);
   const { container } = render(<KanbanBoard />);
 
   // 1. Topbar omits projectFilter, uses FridaySelect for member filter (zero native <select> on board), and keeps "+ 新建项目" pixel button.
@@ -234,9 +242,11 @@ test('KanbanBoard renders ultra-minimal 3-element project cards without card sel
   const newProjBtn = screen.getByRole('button', { name: '新建项目' });
   assert.ok(newProjBtn.className.includes('friday-pixel-btn'));
 
-  // 2. Empty columns render PixelDinoMark silhouettes, canvas preserves pixel-grid texture.
+  // 2. Flat project capsule grid renders without swimlanes; canvas preserves pixel-grid texture.
   assert.ok(screen.getByTestId('kanban-canvas').className.includes('friday-pixel-grid'));
-  assert.ok(screen.getAllByTestId('pixel-dino-mark').length >= 1);
+  assert.equal(document.querySelectorAll('[data-kanban-column]').length, 0);
+  assert.ok(screen.getByTestId('kanban-project-grid'));
+  assert.equal(screen.getByTestId('kanban-card-status-proj-alpha').textContent?.trim(), '进行中');
 
   // 3. Project card keeps ONLY 3 elements:
   //    (a) custom ProjectAvatar + title + PixelBusyMatrix
@@ -301,9 +311,10 @@ test('KanbanBoard renders ultra-minimal 3-element project cards without card sel
   assert.equal(archivedToggle.getAttribute('aria-expanded'), 'true');
   assert.equal(mockTasksContext.loadArchivedTasks?.mock.calls.length, 1);
   assert.ok(screen.getByTestId('kanban-archived-card-proj-arch'));
+  assert.ok(screen.getByTestId('kanban-archived-card-proj-legacy-done'));
   fireEvent.click(screen.getByRole('button', { name: '取消归档「历史归档项目」' }));
   await waitFor(() => {
-    assert.deepEqual(mockTasksContext.updateTask.mock.calls[0], ['proj-arch', { status: 'done' }]);
+    assert.deepEqual(mockTasksContext.updateTask.mock.calls[0], ['proj-arch', { status: 'in_progress' }]);
   });
 });
 

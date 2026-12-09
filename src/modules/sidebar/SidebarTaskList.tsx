@@ -3,26 +3,17 @@ import type { ComponentProps, ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import {
   Archive,
-  ArchiveRestore,
-  Check,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
   Inbox,
   Link2,
   Loader2,
-  Pencil,
   RefreshCw,
   Trash2,
-  UserPlus,
   WifiOff,
 } from 'lucide-react';
 
-import {
-  AgentCreateModal,
-  ProjectMembersPopover,
-  useAgentsOptional,
-} from '@/modules/agents';
 import {
   PixelBusyMatrix,
   resolveParticipantStatus,
@@ -46,14 +37,12 @@ import {
 } from '@/shared/nodeRouting';
 import {
   LLMProviderLogo,
-  PixelChatIcon,
   PixelCloseIcon,
   PixelKanbanIcon,
   PixelPlusIcon,
 } from '@/shared/ui';
 import { getSessionTitle } from '@/shared/utils';
 import type {
-  GroupChannelSummary,
   Project,
   ProjectSession,
   SessionWithProvider,
@@ -72,6 +61,8 @@ type SidebarTaskListProps = {
   footerRightAction?: ReactNode;
   /** When true, omits the redundant inner "任务 + 看板 + 新建" bar because the desktop drawer header owns it. */
   hideSectionHeader?: boolean;
+  /** When true, flows naturally inside the unified Workbench scroll area without capturing full height or nested scrolling. */
+  embedded?: boolean;
   /** Incrementing nonce triggered by the desktop drawer header "+ 新建" button to open the create-task modal. */
   createTaskRequestNonce?: number;
 };
@@ -104,6 +95,7 @@ export default function SidebarTaskList({
   onDeleteSession,
   footerRightAction,
   hideSectionHeader = false,
+  embedded = false,
   createTaskRequestNonce = 0,
 }: SidebarTaskListProps) {
   const {
@@ -113,7 +105,6 @@ export default function SidebarTaskList({
     refreshNodes,
   } = useNodes();
   const groupChat = useGroupChatOptional();
-  const agentsCtx = useAgentsOptional();
   const resolveSessionAvatarStatus = (
     taskId: string,
     nodeId: string,
@@ -190,18 +181,6 @@ export default function SidebarTaskList({
   const [drawerTaskId, setDrawerTaskId] = useState<string | null>(null);
   // Available Pokémon agents loaded lazily when TaskDetailDrawer opens.
   const [drawerAgents, setDrawerAgents] = useState<ComponentProps<typeof TaskDetailDrawer>['availableAgents']>([]);
-  // Controls which project row currently has its ProjectMembersPopover open.
-  const [membersPopoverTaskId, setMembersPopoverTaskId] = useState<string | null>(null);
-  // Controls AgentCreateModal when triggered from a project's "+ 成员" -> "+ 新建人员" shortcut.
-  const [createAgentTarget, setCreateAgentTarget] = useState<{
-    projectId: string;
-    projectNodeId?: string;
-  } | null>(null);
-  // Tracks which project row is currently opening/creating its dedicated project group chat.
-  const [openingGroupChatTaskId, setOpeningGroupChatTaskId] = useState<string | null>(null);
-  // Tracks tasks currently toggling in_progress <-> done to prevent duplicate rapid clicks.
-  const [pendingStatusTaskIds, setPendingStatusTaskIds] = useState<Set<string>>(() => new Set());
-  const pendingStatusTaskIdsRef = useRef(new Set<string>());
   const inboxContainerRef = useRef<HTMLDivElement>(null);
   const taskCardRefs = useRef(new Map<string, HTMLDivElement>());
   const prevCreateNonceRef = useRef(createTaskRequestNonce);
@@ -407,56 +386,6 @@ export default function SidebarTaskList({
 
   const isArchivedSectionOpen = (hasSearchQuery && archivedTasks.length > 0) || archivedSectionExpanded;
 
-  const handleToggleTaskStatus = async (targetTask: WorkbenchTask) => {
-    if (targetTask.id === COORDINATOR_TASK_ID) return;
-    if (pendingStatusTaskIdsRef.current.has(targetTask.id)) return;
-    const nextStatus: WorkbenchTaskStatus = normalizeTaskStatus(targetTask.status) === 'done'
-      ? 'in_progress'
-      : 'done';
-    pendingStatusTaskIdsRef.current.add(targetTask.id);
-    setPendingStatusTaskIds((prev) => {
-      const next = new Set(prev);
-      next.add(targetTask.id);
-      return next;
-    });
-    try {
-      await updateTask(targetTask.id, { status: nextStatus });
-    } catch {
-      // TasksContext.updateTask rolls back optimistic state on failure.
-    } finally {
-      pendingStatusTaskIdsRef.current.delete(targetTask.id);
-      setPendingStatusTaskIds((prev) => {
-        if (!prev.has(targetTask.id)) return prev;
-        const next = new Set(prev);
-        next.delete(targetTask.id);
-        return next;
-      });
-    }
-  };
-
-  const handleOpenProjectGroupChat = async (task: WorkbenchTask, nodeId: string) => {
-    if (!groupChat || openingGroupChatTaskId === task.id) return;
-    setOpeningGroupChatTaskId(task.id);
-    try {
-      const response = await api.tasks.openProjectGroupChat(
-        task.id,
-        isRemoteNodeId(nodeId) ? nodeId : undefined,
-      );
-      const payload = await readApiJson<{ ok?: boolean; channel?: GroupChannelSummary }>(response);
-      const channelId = payload.channel?.id?.trim();
-      await groupChat.refreshChannels();
-      if (channelId) {
-        groupChat.openGroupChat(channelId);
-      } else {
-        groupChat.openGroupChat();
-      }
-    } catch {
-      // Non-fatal while backend restarts or node is temporarily unreachable.
-    } finally {
-      setOpeningGroupChatTaskId((current) => (current === task.id ? null : current));
-    }
-  };
-
   const renderTaskCard = (task: WorkbenchTask) => {
     const cardNodeId = activeNodeId;
     const safeStatus = normalizeTaskStatus(task.status);
@@ -468,7 +397,6 @@ export default function SidebarTaskList({
       drawerTaskId === task.id
       || (activeDockComponent === 'kanban' ? selectedTaskId === task.id : hasActiveTaskSession);
     const doneSubtaskCount = allSubtasks.filter((child) => normalizeTaskStatus(child.status) === 'done').length;
-    const isMembersPopoverOpen = membersPopoverTaskId === task.id;
     const hasRunning = task.sessions.some((s) => resolveSessionAvatarStatus(task.id, cardNodeId, s.id) === 'busy')
       || allSubtasks.some((child) => child.sessions.some((s) => resolveSessionAvatarStatus(child.id, cardNodeId, s.id) === 'busy'));
 
@@ -485,202 +413,75 @@ export default function SidebarTaskList({
           isSelected ? 'bg-primary/10' : ''
         }`}
       >
-        <div className="group flex items-center gap-1 rounded-md px-2 py-1 hover:bg-accent/50">
+        <button
+          type="button"
+          title={`${task.title} (${STATUS_LABEL[safeStatus]}) · 点击查看项目详情`}
+          onClick={() => {
+            selectTaskOnNode(task.id, cardNodeId);
+            workspaceActions.openKanban();
+            setDrawerTaskId(task.id);
+          }}
+          className="flex w-full items-center gap-1.5 rounded-md px-2 py-1 text-left transition-colors hover:bg-accent/50"
+        >
           {safeStatus === 'done' && (
-            <button
-              type="button"
-              data-task-status-toggle={task.id}
-              disabled={pendingStatusTaskIds.has(task.id)}
-              aria-pressed
-              aria-label={`将「${task.title}」恢复为进行中`}
-              title="点击恢复为进行中"
-              onClick={(event) => {
-                event.stopPropagation();
-                void handleToggleTaskStatus(task);
-              }}
-              className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded transition-colors hover:bg-accent disabled:opacity-50"
-            >
-              <CheckCircle2 className="h-3.5 w-3.5 text-emerald-500" />
-            </button>
+            <CheckCircle2
+              aria-hidden="true"
+              data-testid={`sidebar-task-done-icon-${task.id}`}
+              className="h-3.5 w-3.5 shrink-0 text-emerald-500"
+            />
           )}
-          <button
-            type="button"
-            title={`${task.title} (${STATUS_LABEL[safeStatus]}) · 点击查看项目详情`}
-            onClick={() => {
-              selectTaskOnNode(task.id, cardNodeId);
-              workspaceActions.openKanban();
-              setDrawerTaskId(task.id);
-            }}
-            className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
+          <span
+            className={`min-w-0 flex-1 truncate text-xs ${
+              safeStatus !== 'in_progress' && !isSelected
+                ? 'font-medium text-muted-foreground'
+                : 'font-medium text-foreground'
+            }`}
           >
+            {task.title}
+          </span>
+          {safeStatus === 'archived' && (
             <span
-              className={`min-w-0 flex-1 truncate text-xs ${
-                safeStatus !== 'in_progress' && !isSelected
-                  ? 'font-medium text-muted-foreground'
-                  : 'font-medium text-foreground'
-              }`}
+              data-testid={`sidebar-task-archived-badge-${task.id}`}
+              className="shrink-0 rounded-[2px] border border-border/80 bg-muted/85 px-1 py-0.5 text-[9px] font-medium leading-none text-muted-foreground"
             >
-              {task.title}
+              已结项
             </span>
-            {safeStatus === 'archived' && (
-              <span
-                data-testid={`sidebar-task-archived-badge-${task.id}`}
-                className="shrink-0 rounded-[2px] border border-border/80 bg-muted/85 px-1 py-0.5 text-[9px] font-medium leading-none text-muted-foreground"
-              >
-                已结项
-              </span>
-            )}
-            {allSubtasks.length > 0 && (
-              <span
-                title={`子任务 ${doneSubtaskCount}/${allSubtasks.length}`}
-                className="font-pixel shrink-0 text-[9px] tabular-nums text-muted-foreground/75"
-              >
-                {doneSubtaskCount}/{allSubtasks.length}
-              </span>
-            )}
-            {hasRunning && (
-              <span
-                data-running-indicator={`task:${task.id}`}
-                className="inline-flex shrink-0 items-center justify-center"
-              >
-                <PixelBusyMatrix className="h-2.5 w-2.5" />
-              </span>
-            )}
-          </button>
-
-          <div
-            data-task-actions={task.id}
-            className="hidden shrink-0 items-center gap-0.5 group-focus-within:flex group-hover:flex"
-          >
-            {groupChat && !task.parentId && (
-              <button
-                type="button"
-                data-testid={`project-group-chat-trigger-${task.id}`}
-                aria-label={`打开「${task.title}」项目群`}
-                title="项目专属群聊"
-                disabled={openingGroupChatTaskId === task.id || isActiveNodeOffline}
-                onClick={(event) => {
-                  event.stopPropagation();
-                  void handleOpenProjectGroupChat(task, cardNodeId);
-                }}
-                className="rounded p-0.5 text-muted-foreground transition-colors hover:bg-primary/15 hover:text-primary disabled:opacity-45"
-              >
-                <PixelChatIcon className="h-3 w-3" />
-              </button>
-            )}
-            {agentsCtx && (
-              <button
-                type="button"
-                data-testid={`project-members-trigger-${task.id}`}
-                aria-label={`管理「${task.title}」成员`}
-                aria-expanded={isMembersPopoverOpen}
-                title="管理项目成员 (+ 成员)"
-                onClick={(event) => {
-                  event.stopPropagation();
-                  setMembersPopoverTaskId((prev) => (prev === task.id ? null : task.id));
-                }}
-                className={`rounded p-0.5 transition-colors ${
-                  isMembersPopoverOpen
-                    ? 'bg-primary/15 text-primary'
-                    : 'text-muted-foreground hover:bg-accent hover:text-foreground'
-                }`}
-              >
-                <UserPlus className="h-3 w-3" />
-              </button>
-            )}
-            {safeStatus !== 'done' && (
-              <button
-                type="button"
-                data-task-status-toggle={task.id}
-                disabled={pendingStatusTaskIds.has(task.id)}
-                aria-pressed={false}
-                aria-label={`将「${task.title}」标记为已完成`}
-                title="点击标记为已完成"
-                onClick={(event) => {
-                  event.stopPropagation();
-                  void handleToggleTaskStatus(task);
-                }}
-                className="rounded p-0.5 text-muted-foreground transition-colors hover:bg-accent hover:text-emerald-500 disabled:opacity-50"
-              >
-                <Check className="h-3 w-3" />
-              </button>
-            )}
-            <button
-              type="button"
-              title="新建子任务"
-              aria-label={`为「${task.title}」新建子任务`}
-              onClick={(event) => {
-                event.stopPropagation();
-                setSelectedTaskId(task.id);
-                setModalState({ mode: 'create', defaultParentId: task.id });
-              }}
-              className="rounded p-0.5 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+          )}
+          {allSubtasks.length > 0 && (
+            <span
+              title={`子任务 ${doneSubtaskCount}/${allSubtasks.length}`}
+              className="font-pixel shrink-0 text-[9px] tabular-nums text-muted-foreground/75"
             >
-              <PixelPlusIcon className="h-3 w-3" />
-            </button>
-            {safeStatus === 'done' && (
-              <button
-                type="button"
-                title="归档任务"
-                aria-label={`归档「${task.title}」`}
-                onClick={(event) => {
-                  event.stopPropagation();
-                  void updateTask(task.id, { status: 'archived' });
-                }}
-                className="rounded p-0.5 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
-              >
-                <Archive className="h-3 w-3" />
-              </button>
-            )}
-            {safeStatus === 'archived' && (
-              <button
-                type="button"
-                title="取消归档"
-                aria-label={`取消归档「${task.title}」`}
-                onClick={(event) => {
-                  event.stopPropagation();
-                  void updateTask(task.id, { status: 'done' });
-                }}
-                className="rounded p-0.5 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
-              >
-                <ArchiveRestore className="h-3 w-3" />
-              </button>
-            )}
-            <button
-              type="button"
-              title="编辑"
-              onClick={(event) => {
-                event.stopPropagation();
-                setSelectedTaskId(task.id);
-                setModalState({ mode: 'edit', task });
-              }}
-              className="rounded p-0.5 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+              {doneSubtaskCount}/{allSubtasks.length}
+            </span>
+          )}
+          {hasRunning && (
+            <span
+              data-running-indicator={`task:${task.id}`}
+              className="inline-flex shrink-0 items-center justify-center"
             >
-              <Pencil className="h-3 w-3" />
-            </button>
-          </div>
-        </div>
-
-        {isMembersPopoverOpen && (
-          <ProjectMembersPopover
-            projectId={task.id}
-            projectTitle={task.title}
-            projectNodeId={cardNodeId}
-            open={isMembersPopoverOpen}
-            onClose={() => setMembersPopoverTaskId(null)}
-            onOpenCreateAgent={(projId, projNodeId) => {
-              setCreateAgentTarget({ projectId: projId, projectNodeId: projNodeId });
-            }}
-          />
-        )}
+              <PixelBusyMatrix className="h-2.5 w-2.5" />
+            </span>
+          )}
+        </button>
       </div>
     );
   };
 
   return (
-    <div className="flex h-full min-h-0 flex-col">
-      <div className={`min-h-0 flex-1 overflow-y-auto px-1.5 pb-2 ${hideSectionHeader ? 'pt-2' : 'pt-2.5'}`}>
-        {!hideSectionHeader && (
+    <div
+      data-testid="sidebar-task-list"
+      data-embedded={embedded ? 'true' : 'false'}
+      className={embedded ? 'flex flex-col' : 'flex h-full min-h-0 flex-col'}
+    >
+      <div
+        className={
+          embedded
+            ? 'px-1.5 pb-1 pt-0.5'
+            : `min-h-0 flex-1 overflow-y-auto px-1.5 pb-2 ${hideSectionHeader ? 'pt-2' : 'pt-2.5'}`
+        }
+      >
+        {!hideSectionHeader && !embedded && (
           <div
             data-testid="sidebar-tasks-section-header"
             className="mb-1 flex items-center justify-between gap-1 px-1.5"
@@ -802,7 +603,11 @@ export default function SidebarTaskList({
       <div
         ref={inboxContainerRef}
         data-testid="sidebar-tasks-footer"
-        className="relative flex shrink-0 items-center justify-between gap-2 border-t border-border/50 px-2 py-1.5"
+        className={
+          embedded
+            ? 'relative flex shrink-0 items-center justify-between gap-2 px-1.5 pb-1 pt-0.5'
+            : 'relative flex shrink-0 items-center justify-between gap-2 border-t border-border/50 px-2 py-1.5'
+        }
       >
         <button
           type="button"
@@ -830,7 +635,9 @@ export default function SidebarTaskList({
           <div
             role="dialog"
             aria-label="未归类会话"
-            className="absolute bottom-full left-2 right-2 z-40 mb-1.5 flex max-h-72 flex-col overflow-hidden rounded-lg border border-border bg-popover shadow-lg"
+            className={`absolute left-2 right-2 z-40 flex max-h-72 flex-col overflow-hidden rounded-lg border border-border bg-popover shadow-lg ${
+              embedded ? 'top-full mt-1.5' : 'bottom-full mb-1.5'
+            }`}
           >
             <div className="flex shrink-0 items-center justify-between border-b border-border/70 px-2.5 py-1.5">
               <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-foreground">
@@ -967,15 +774,6 @@ export default function SidebarTaskList({
               await createTask(values);
             }
           }}
-        />
-      )}
-
-      {createAgentTarget && (
-        <AgentCreateModal
-          open
-          defaultProjectId={createAgentTarget.projectId}
-          defaultProjectNodeId={createAgentTarget.projectNodeId}
-          onClose={() => setCreateAgentTarget(null)}
         />
       )}
 

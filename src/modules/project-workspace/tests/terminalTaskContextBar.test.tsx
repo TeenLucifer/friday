@@ -15,7 +15,6 @@ import {
   DockWatermark,
   PokedexBoardDockTab,
   QuotaBoardDockTab,
-  TeamBoardDockTab,
 } from '@/modules/project-workspace/WorkspaceDockPanels';
 import WorkspaceMain from '@/modules/project-workspace/WorkspaceMain';
 import type { Project, WorkbenchNodeInfo, WorkbenchTask } from '@/shared/types';
@@ -53,7 +52,6 @@ const TASK_BETA: WorkbenchTask = {
 const harness = vi.hoisted(() => ({
   registeredWorkspaceActions: null as null | {
     openKanban: () => void;
-    openTeamBoard?: () => void;
     openQuotaBoard?: () => void;
     openPokedexBoard?: () => void;
     openTaskFile: (filePath: string, nodeId?: string) => void;
@@ -133,7 +131,24 @@ vi.mock('@/modules/agents', async (importOriginal) => {
   return {
     ...actual,
     PokedexPanel: () => <div data-testid="mock-pokedex-panel">精灵图鉴</div>,
-    TeamBoard: () => <div data-testid="mock-team-board">团队看板</div>,
+    TeamBoard: ({
+      embedded,
+      externalSearchQuery,
+      externalSelectedNodeIds,
+    }: {
+      embedded?: boolean;
+      externalSearchQuery?: string;
+      externalSelectedNodeIds?: string[];
+    } = {}) => (
+      <div
+        data-testid="mock-team-board"
+        data-embedded={embedded ? 'true' : 'false'}
+        data-search={externalSearchQuery ?? ''}
+        data-nodes={(externalSelectedNodeIds ?? []).join(',')}
+      >
+        团队看板
+      </div>
+    ),
   };
 });
 
@@ -155,7 +170,24 @@ vi.mock('@/modules/nodes', () => ({
 }));
 
 vi.mock('@/modules/tasks/KanbanBoard', () => ({
-  default: () => <div data-testid="mock-kanban-board">任务看板</div>,
+  default: ({
+    embedded,
+    externalSearchQuery,
+    externalSelectedNodeIds,
+  }: {
+    embedded?: boolean;
+    externalSearchQuery?: string;
+    externalSelectedNodeIds?: string[];
+  } = {}) => (
+    <div
+      data-testid="mock-kanban-board"
+      data-embedded={embedded ? 'true' : 'false'}
+      data-search={externalSearchQuery ?? ''}
+      data-nodes={(externalSelectedNodeIds ?? []).join(',')}
+    >
+      任务看板
+    </div>
+  ),
 }));
 
 vi.mock('@/modules/tasks/context/TasksContext', () => ({
@@ -323,7 +355,10 @@ vi.mock('dockview-react', () => {
               setActive: vi.fn(),
               setTitle: vi.fn(),
               close: () => removePanelById(item.id),
-              updateParameters: vi.fn(),
+              updateParameters: vi.fn((nextParams: Record<string, unknown>) => {
+                panel.params = { ...(panel.params ?? {}), ...nextParams };
+                setPanels([...currentPanels]);
+              }),
               onDidActiveChange: () => ({ dispose: () => undefined }),
               onDidVisibilityChange: () => ({ dispose: () => undefined }),
             },
@@ -435,8 +470,8 @@ test('shows FRIDAY pixel home watermark on fresh load, opens Kanban via home ent
   expect(spriteImages.length).toBeGreaterThanOrEqual(32);
   expect(spriteImages[0]?.className).toMatch(/\bh-(20|24)\b/);
 
-  // 1b. Clicking the `项目` quick-entry opens Kanban with NO global WorkspaceTaskContextBar.
-  fireEvent.click(screen.getByTestId('home-entry-projects'));
+  // 1b. Clicking the `工作台` quick-entry opens unified Workbench with NO global WorkspaceTaskContextBar.
+  fireEvent.click(screen.getByTestId('home-entry-workbench'));
   expect(screen.getByTestId('mock-kanban-board')).toBeTruthy();
   expect(screen.queryByTestId('workspace-task-context-bar')).toBeNull();
 
@@ -814,9 +849,9 @@ test('FRIDAY pixel home watermark renders dynamic online nodes and navigates to 
     expect(screen.getByTestId('friday-home-shortcuts').textContent).toContain('⌘K');
     expect(activePanelEvents).toContain('home');
 
-    // Only the 3 aligned buttons exist: 聊天 / 团队 / 项目 (no extra 新建终端 button).
+    // Only the 2 unified buttons exist: 聊天 / 工作台 (matching the left Activity Rail 100%).
     const buttons = within(home).getAllByRole('button');
-    expect(buttons.map((b) => b.textContent?.trim())).toEqual(['聊天', '团队', '项目']);
+    expect(buttons.map((b) => b.textContent?.trim())).toEqual(['聊天', '工作台']);
 
     // 1. Click `聊天` -> opens Group Chat panel.
     fireEvent.click(screen.getByTestId('home-entry-chat'));
@@ -829,18 +864,35 @@ test('FRIDAY pixel home watermark renders dynamic online nodes and navigates to 
     expect(screen.getByTestId('friday-home-watermark')).toBeTruthy();
     expect(activePanelEvents[activePanelEvents.length - 1]).toBe('home');
 
-    // 2. Click `团队` -> opens Team Board panel.
-    fireEvent.click(screen.getByTestId('home-entry-team'));
-    expect(screen.getByTestId('mock-team-board')).toBeTruthy();
+    // 2. Click `工作台` -> opens single-page unified 工作台 panel showing BOTH Projects wall & Team wall.
+    fireEvent.click(screen.getByTestId('home-entry-workbench'));
+    expect(screen.queryByTestId('workbench-view-switcher')).toBeNull();
+    expect(screen.getByTestId('workbench-filter-bar')).toBeTruthy();
+    expect(screen.getByTestId('workbench-dock-panel')).toBeTruthy();
+    expect(screen.getByTestId('mock-kanban-board').getAttribute('data-embedded')).toBe('true');
+    expect(screen.getByTestId('mock-team-board').getAttribute('data-embedded')).toBe('true');
+    expect(harness.dockApi?.panels.length).toBe(1);
+    expect(harness.dockApi?.panels[0]?.id).toBe('kanban');
+    expect(harness.dockApi?.panels[0]?.title).toBe('工作台');
 
+    // Unified top filter bar forwards searchQuery and selectedNodeIds to BOTH KanbanBoard and TeamBoard simultaneously.
+    fireEvent.change(screen.getByTestId('workbench-search-input'), { target: { value: '工程' } });
+    expect(screen.getByTestId('mock-kanban-board').getAttribute('data-search')).toBe('工程');
+    expect(screen.getByTestId('mock-team-board').getAttribute('data-search')).toBe('工程');
+    fireEvent.click(screen.getByTestId('workbench-node-filter-local'));
+    expect(screen.getByTestId('mock-kanban-board').getAttribute('data-nodes')).toBe('local');
+    expect(screen.getByTestId('mock-team-board').getAttribute('data-nodes')).toBe('local');
+    fireEvent.click(screen.getByTestId('workbench-node-filter-all'));
+    expect(screen.getByTestId('mock-kanban-board').getAttribute('data-nodes')).toBe('');
+    expect(screen.getByTestId('mock-team-board').getAttribute('data-nodes')).toBe('');
+
+    // Re-calling openKanban() focuses the SAME single Workbench tab without duplicating.
     act(() => {
-      harness.dockApi?.panels[0]?.api?.close();
+      harness.registeredWorkspaceActions?.openKanban?.();
     });
-    expect(screen.getByTestId('friday-home-watermark')).toBeTruthy();
-
-    // 3. Click `项目` -> opens Kanban board panel.
-    fireEvent.click(screen.getByTestId('home-entry-projects'));
-    expect(screen.getByTestId('mock-kanban-board')).toBeTruthy();
+    expect(harness.dockApi?.panels.length).toBe(1);
+    expect(harness.dockApi?.panels[0]?.id).toBe('kanban');
+    expect(harness.dockApi?.panels[0]?.title).toBe('工作台');
   } finally {
     window.removeEventListener('workbench:active-dock-panel', handleActivePanel);
   }
@@ -851,14 +903,12 @@ test('DockWatermark falls back to FRIDAY ONLINE when node context has only gener
     { id: 'local', name: '本机', displayName: '本机', status: 'online', isLocal: true },
   ];
   const openGroupChat = vi.fn();
-  const openTeamBoard = vi.fn();
   const openKanban = vi.fn();
 
   render(
     <DockActionsProvider
       value={{
         openKanban,
-        openTeamBoard,
         openGroupChat,
         openNewTerminal: vi.fn(),
       }}
@@ -871,10 +921,8 @@ test('DockWatermark falls back to FRIDAY ONLINE when node context has only gener
 
   expect(screen.getByTestId('friday-home-status').textContent).toContain('FRIDAY ONLINE');
   fireEvent.click(screen.getByTestId('home-entry-chat'));
-  fireEvent.click(screen.getByTestId('home-entry-team'));
-  fireEvent.click(screen.getByTestId('home-entry-projects'));
+  fireEvent.click(screen.getByTestId('home-entry-workbench'));
   expect(openGroupChat).toHaveBeenCalledTimes(1);
-  expect(openTeamBoard).toHaveBeenCalledTimes(1);
   expect(openKanban).toHaveBeenCalledTimes(1);
 });
 
@@ -999,19 +1047,13 @@ test('WorkspaceMain enriches workbench:active-dock-panel events with panelId, se
   }
 });
 
-test('QuotaBoardDockTab, TeamBoardDockTab, and PokedexBoardDockTab match DockviewDefaultTab native SVG close button and middle-click close behavior', () => {
+test('QuotaBoardDockTab and PokedexBoardDockTab match DockviewDefaultTab native SVG close button and middle-click close behavior', () => {
   const cases = [
     {
       Component: QuotaBoardDockTab,
       fallbackTitle: '额度',
       updatedTitle: '额度 (双机)',
       closeLabel: '关闭额度',
-    },
-    {
-      Component: TeamBoardDockTab,
-      fallbackTitle: '团队看板',
-      updatedTitle: '团队看板 (6)',
-      closeLabel: '关闭团队看板',
     },
     {
       Component: PokedexBoardDockTab,

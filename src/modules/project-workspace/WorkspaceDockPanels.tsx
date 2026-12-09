@@ -1,4 +1,4 @@
-import { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import type { CSSProperties, MouseEvent as ReactMouseEvent, PointerEvent as ReactPointerEvent, ReactNode } from 'react';
 import { Columns2, Maximize2, Minimize2, Rows2 } from 'lucide-react';
 import type {
@@ -18,16 +18,18 @@ import type { TerminalFileLinkTarget } from '@/modules/shell';
 import WorkspaceErrorBoundary from '@/modules/project-workspace/WorkspaceErrorBoundary';
 import WorkspaceTaskContextBar from '@/modules/project-workspace/WorkspaceTaskContextBar';
 import WorkspaceTerminal from '@/modules/project-workspace/WorkspaceTerminal';
-import { formatPlatformBadge, KANBAN_PANEL_ID, LOCAL_NODE_ID, normalizeNodeId } from '@/shared/nodeRouting';
+import { formatPlatformBadge, isRemoteNodeId, KANBAN_PANEL_ID, LOCAL_NODE_ID, normalizeNodeId } from '@/shared/nodeRouting';
 import type { CodeEditorFile, LLMProvider, Project, ProjectSession, WorkbenchNodeInfo } from '@/shared/types';
 import {
   FridayPokemonLogo,
   PixelChatIcon,
+  PixelCloseIcon,
   PixelKanbanIcon,
   PixelPokeBallBrandMark,
+  PixelPokeBallIcon,
   PixelPokedexIcon,
   PixelQuotaIcon,
-  PixelUsersIcon,
+  PixelSearchIcon,
 } from '@/shared/ui';
 
 export type TerminalDockParams = {
@@ -56,14 +58,12 @@ export type FileDockParams = {
 };
 
 export const GROUP_CHAT_PANEL_ID = 'group-chat';
-export const TEAM_BOARD_PANEL_ID = 'team-board';
 export const QUOTA_BOARD_PANEL_ID = 'quota-board';
 export const POKEDEX_BOARD_PANEL_ID = 'pokedex-board';
 
 export type DockActions = {
   isMobile?: boolean;
   openKanban: () => void;
-  openTeamBoard?: () => void;
   openQuotaBoard?: () => void;
   openPokedexBoard?: () => void;
   openGroupChat: () => void;
@@ -81,7 +81,6 @@ export type DockActions = {
 const DockActionsContext = createContext<DockActions>({
   isMobile: false,
   openKanban: () => undefined,
-  openTeamBoard: () => undefined,
   openQuotaBoard: () => undefined,
   openPokedexBoard: () => undefined,
   openGroupChat: () => undefined,
@@ -91,18 +90,144 @@ const DockActionsContext = createContext<DockActions>({
 /** Provides dock-level pane creation actions to DockHeaderActions and DockWatermark without ref-passing during render. */
 export const DockActionsProvider = DockActionsContext.Provider;
 
-/** Dockview content renderer for the workbench task Kanban board. */
+/** Dockview content renderer for the single-page unified Workbench panel (Projects wall + Team wall). */
 export function KanbanDockPanel({ api }: IDockviewPanelProps) {
+  const { nodes } = useNodes();
+  const [selectedNodeIds, setSelectedNodeIds] = useState<string[]>([]);
+  const [searchQuery, setSearchQuery] = useState('');
+
+  const orderedNodes = useMemo(() => {
+    const list = Array.isArray(nodes) ? [...nodes] : [];
+    return list.sort((a, b) => {
+      const aLocal = a.isLocal || normalizeNodeId(a.id) === LOCAL_NODE_ID;
+      const bLocal = b.isLocal || normalizeNodeId(b.id) === LOCAL_NODE_ID;
+      if (aLocal !== bLocal) return aLocal ? -1 : 1;
+      return (a.displayName || a.id).localeCompare(b.displayName || b.id, 'zh-CN');
+    });
+  }, [nodes]);
+
+  const handleToggleNodeFilter = (nodeId: string) => {
+    setSelectedNodeIds((prev) =>
+      prev.includes(nodeId) ? prev.filter((id) => id !== nodeId) : [...prev, nodeId],
+    );
+  };
+
   return (
     <div
-      className="h-full w-full overflow-hidden bg-background"
+      data-testid="workbench-dock-panel"
+      className="flex h-full w-full flex-col overflow-hidden bg-background"
       onMouseDownCapture={() => {
         if (!api.isGroupActive) api.setActive();
       }}
     >
-      <WorkspaceErrorBoundary showDetails>
-        <KanbanBoard />
-      </WorkspaceErrorBoundary>
+      {/* Unified top filter bar: node filter pills (MAC / LINUX / WIN) + unified search box */}
+      <div
+        data-testid="workbench-filter-bar"
+        className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border/70 bg-card/55 px-4 py-2"
+      >
+        <div
+          role="group"
+          aria-label="节点筛选"
+          data-testid="workbench-node-filters"
+          className="flex flex-wrap items-center gap-1"
+        >
+          {orderedNodes.length > 1 && (
+            <button
+              type="button"
+              data-testid="workbench-node-filter-all"
+              aria-pressed={selectedNodeIds.length === 0}
+              onClick={() => setSelectedNodeIds([])}
+              className={`inline-flex h-6 items-center rounded-md border px-2 text-[11px] font-medium transition-colors ${
+                selectedNodeIds.length === 0
+                  ? 'border-primary/50 bg-primary/15 text-foreground'
+                  : 'border-border/70 bg-background/70 text-muted-foreground hover:border-foreground/30 hover:text-foreground'
+              }`}
+            >
+              全部
+            </button>
+          )}
+          {orderedNodes.map((node) => {
+            const nid = normalizeNodeId(node.id);
+            const isRemote = isRemoteNodeId(nid);
+            const badge = formatPlatformBadge(node.platform, isRemote);
+            const isSelected = selectedNodeIds.includes(nid);
+            const label = node.displayName?.trim() || (isRemote ? nid : '本机');
+            return (
+              <button
+                key={nid}
+                type="button"
+                data-testid={`workbench-node-filter-${nid}`}
+                aria-pressed={isSelected}
+                title={label}
+                onClick={() => handleToggleNodeFilter(nid)}
+                className={`inline-flex h-6 items-center gap-1.5 rounded-md border px-2 text-[11px] font-medium transition-colors ${
+                  isSelected
+                    ? 'border-primary/50 bg-primary/15 text-foreground'
+                    : 'border-border/70 bg-background/70 text-muted-foreground hover:border-foreground/30 hover:text-foreground'
+                }`}
+              >
+                <PixelPokeBallIcon className="h-3 w-3 shrink-0" />
+                <span className="font-pixel text-[9px] uppercase leading-none">{badge}</span>
+                {orderedNodes.length > 1 && label && label !== badge && (
+                  <span className="max-w-[96px] truncate text-[11px] font-normal opacity-80">{label}</span>
+                )}
+              </button>
+            );
+          })}
+        </div>
+
+        <div className="relative w-56 max-w-full sm:w-64">
+          <PixelSearchIcon className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground/70" />
+          <input
+            type="text"
+            aria-label="搜索项目或人员"
+            data-testid="workbench-search-input"
+            value={searchQuery}
+            onChange={(event) => setSearchQuery(event.target.value)}
+            placeholder="搜索项目或人员…"
+            className="h-7 w-full rounded-md border border-border/70 bg-background/85 pl-8 pr-7 text-xs text-foreground placeholder:text-muted-foreground/65 focus:border-primary/50 focus:outline-none"
+          />
+          {searchQuery && (
+            <button
+              type="button"
+              aria-label="清空搜索"
+              data-testid="workbench-search-clear"
+              onClick={() => setSearchQuery('')}
+              className="absolute right-2 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground"
+            >
+              <PixelCloseIcon className="h-3 w-3" />
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Single unified vertical scroll container: Projects wall (top) + pixel divider + Team wall (bottom) */}
+      <div
+        data-testid="workbench-dock-scroll"
+        className="min-h-0 flex-1 overflow-y-auto"
+      >
+        <section data-testid="workbench-projects-board-section">
+          <WorkspaceErrorBoundary showDetails>
+            <KanbanBoard
+              embedded
+              externalSearchQuery={searchQuery}
+              externalSelectedNodeIds={selectedNodeIds}
+            />
+          </WorkspaceErrorBoundary>
+        </section>
+
+        <div aria-hidden="true" className="friday-pixel-divider mx-4 my-2 shrink-0" />
+
+        <section data-testid="workbench-team-board-section">
+          <WorkspaceErrorBoundary showDetails>
+            <TeamBoard
+              embedded
+              externalSearchQuery={searchQuery}
+              externalSelectedNodeIds={selectedNodeIds}
+            />
+          </WorkspaceErrorBoundary>
+        </section>
+      </div>
     </div>
   );
 }
@@ -198,34 +323,6 @@ function IconDockTab({ api, fallbackTitle, closeAriaLabel, icon }: IconDockTabPr
       >
         <DockviewCloseIcon />
       </button>
-    </div>
-  );
-}
-
-/** Custom Dockview tab header for the Team Board panel showing the pixel team icon. */
-export function TeamBoardDockTab({ api }: IDockviewPanelHeaderProps) {
-  return (
-    <IconDockTab
-      api={api}
-      fallbackTitle="团队看板"
-      closeAriaLabel="关闭团队看板"
-      icon={<PixelUsersIcon className="h-3.5 w-3.5 shrink-0 opacity-85" />}
-    />
-  );
-}
-
-/** Dockview content renderer for the FRIDAY 2.0 wide-screen Team Board. */
-export function TeamBoardDockPanel({ api }: IDockviewPanelProps) {
-  return (
-    <div
-      className="h-full w-full overflow-hidden bg-background"
-      onMouseDownCapture={() => {
-        if (!api.isGroupActive) api.setActive();
-      }}
-    >
-      <WorkspaceErrorBoundary showDetails>
-        <TeamBoard />
-      </WorkspaceErrorBoundary>
     </div>
   );
 }
@@ -528,7 +625,6 @@ export function FileDockPanel({ api, params }: IDockviewPanelProps<FileDockParam
 const NON_SPLITTABLE_SINGLETON_IDS = new Set<string>([
   GROUP_CHAT_PANEL_ID,
   KANBAN_PANEL_ID,
-  TEAM_BOARD_PANEL_ID,
   QUOTA_BOARD_PANEL_ID,
   POKEDEX_BOARD_PANEL_ID,
 ]);
@@ -536,7 +632,6 @@ const NON_SPLITTABLE_SINGLETON_IDS = new Set<string>([
 const NON_SPLITTABLE_SINGLETON_COMPONENTS = new Set<string>([
   'groupChat',
   'kanban',
-  'team-board',
   'quota-board',
   'pokedex-board',
 ]);
@@ -727,7 +822,7 @@ const PIXELATED_IMG_STYLE: CSSProperties = {
 
 /** Default FRIDAY dark-silver pixel-art home canvas shown on fresh boot and when all dock tabs are closed. */
 export function DockWatermark(_props: IWatermarkPanelProps) {
-  const { openKanban, openTeamBoard, openGroupChat } = useContext(DockActionsContext);
+  const { openKanban, openGroupChat } = useContext(DockActionsContext);
   const { nodes } = useNodes();
   const statusLabel = formatHomeOnlineStatus(nodes);
 
@@ -835,21 +930,12 @@ export function DockWatermark(_props: IWatermarkPanelProps) {
           </button>
           <button
             type="button"
-            data-testid="home-entry-team"
-            className={HOME_ENTRY_BUTTON_CLASS}
-            onClick={() => openTeamBoard?.()}
-          >
-            <PixelUsersIcon className="h-3.5 w-3.5 shrink-0 opacity-85" />
-            <span>团队</span>
-          </button>
-          <button
-            type="button"
-            data-testid="home-entry-projects"
+            data-testid="home-entry-workbench"
             className={HOME_ENTRY_BUTTON_CLASS}
             onClick={openKanban}
           >
             <PixelKanbanIcon className="h-3.5 w-3.5 shrink-0 opacity-85" />
-            <span>项目</span>
+            <span>工作台</span>
           </button>
         </div>
 

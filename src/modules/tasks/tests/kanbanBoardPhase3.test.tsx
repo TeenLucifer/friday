@@ -366,7 +366,7 @@ afterEach(() => {
   cleanup();
 });
 
-test('KanbanBoard renders 4 columns (todo/in_progress/in_review/done), supports drag-and-drop status move, and filters by project and member', async () => {
+test('KanbanBoard renders flat project capsule grid (no swimlanes) with status pills, folds legacy done projects into archived drawer, and supports embedded workbench mode', async () => {
   const projTodo = makeBoardTask({
     id: 'proj-todo',
     title: '待规划需求',
@@ -437,15 +437,27 @@ test('KanbanBoard renders 4 columns (todo/in_progress/in_review/done), supports 
     parentId: 'proj-alpha',
     assigneeAgentId: 'agent-dev',
   });
-  mockTasksContext = createContext([projTodo, projAlpha, subReview, subDone]);
+  const legacyDoneProj = makeBoardTask({
+    id: 'proj-legacy-done',
+    title: '历史已完成项目',
+    status: 'done',
+  });
+  mockTasksContext = createContext([projTodo, projAlpha, legacyDoneProj, subReview, subDone]);
 
   render(<KanbanBoard />);
 
-  // 1. All 4 columns render simultaneously.
-  assert.ok(document.querySelector('[data-kanban-column="todo"]'));
-  assert.ok(document.querySelector('[data-kanban-column="in_progress"]'));
-  assert.ok(document.querySelector('[data-kanban-column="in_review"]'));
-  assert.ok(document.querySelector('[data-kanban-column="done"]'));
+  // 1. Flat project capsule grid renders without swimlane column boxes; legacy 'done' top-level project folds into bottom archived drawer.
+  assert.equal(document.querySelectorAll('[data-kanban-column]').length, 0);
+  const projectGrid = screen.getByTestId('kanban-project-grid');
+  assert.ok(projectGrid.className.includes('xl:grid-cols-3'));
+  assert.equal(screen.getByTestId('kanban-card-status-proj-alpha').textContent?.trim(), '进行中');
+  assert.equal(screen.getByTestId('kanban-card-status-proj-todo').textContent?.trim(), '待办');
+  assert.equal(document.querySelector('[data-kanban-card="proj-legacy-done"]'), null);
+  const archivedToggle = screen.getByTestId('kanban-archived-toggle');
+  assert.ok(archivedToggle.textContent?.includes('1'));
+  fireEvent.click(archivedToggle);
+  assert.ok(screen.getByTestId('kanban-archived-card-proj-legacy-done'));
+  fireEvent.click(archivedToggle);
 
   // 2. Project card displays compact horizontal avatar-only member row (PM highlighted with gold ring, no text name) + subtask progress counter (1/2).
   const membersRow = screen.getByTestId('kanban-members-proj-alpha');
@@ -481,23 +493,32 @@ test('KanbanBoard renders 4 columns (todo/in_progress/in_review/done), supports 
   assert.equal(screen.getByTestId('kanban-member-overflow-proj-todo').textContent, '+2');
   assert.equal(screen.queryByTestId('kanban-member-badge-proj-todo-agent-many-8'), null);
 
-  // 3. Cross-column drag end invokes updateTaskStatus with target column status.
-  assert.ok(capturedDndProps.onDragEnd);
-  capturedDndProps.onDragEnd({
-    active: { id: 'proj-todo' },
-    over: { id: 'in_review', data: { current: { columnStatus: 'in_review' } } },
-  });
-  await waitFor(() => {
-    assert.deepEqual(mockTasksContext.updateTaskStatus.mock.calls[0], ['proj-todo', 'in_review']);
-  });
-
-  // 4. Filtering by member via FridaySelect narrows project cards to projects with matching members or subtask assignees.
-  selectFridayOption('kanban-member-filter', 'agent-qa');
+  // 3. Filtering by member via FridaySelect narrows project cards to projects with matching members or subtask assignees.
+  fireEvent.click(screen.getByTestId('kanban-member-filter'));
+  fireEvent.click(await screen.findByTestId('kanban-member-filter-option-agent-qa'));
   assert.ok(document.querySelector('[data-kanban-card="proj-alpha"]'));
   assert.equal(document.querySelector('[data-kanban-card="proj-todo"]'), null);
 
   selectFridayOption('kanban-member-filter', 'all');
   assert.ok(document.querySelector('[data-kanban-card="proj-todo"]'));
+
+  // 4. Embedded mode drops topbar & independent scroll, renders compact "项目" header + count, and filters via externalSearchQuery / externalSelectedNodeIds.
+  cleanup();
+  render(
+    <KanbanBoard
+      embedded
+      externalSearchQuery="Alpha"
+      externalSelectedNodeIds={['local']}
+    />,
+  );
+  const embeddedBoard = screen.getByTestId('kanban-board');
+  assert.equal(embeddedBoard.getAttribute('data-embedded'), 'true');
+  assert.equal(embeddedBoard.className.includes('h-full'), false);
+  assert.equal(screen.queryByTestId('kanban-member-filter'), null);
+  assert.ok(screen.getByTestId('kanban-embedded-header'));
+  assert.equal(screen.getByTestId('kanban-embedded-count').textContent?.trim(), '1');
+  assert.ok(document.querySelector('[data-kanban-card="proj-alpha"]'));
+  assert.equal(document.querySelector('[data-kanban-card="proj-todo"]'), null);
 });
 
 test('TaskDetailDrawer uses FridaySelect everywhere, normalizes 添加成员 copy, manages members/subtasks/repos/docs, and supports close & 2-step delete', async () => {
@@ -609,8 +630,14 @@ test('TaskDetailDrawer uses FridaySelect everywhere, normalizes 添加成员 cop
   assert.equal(drawer.textContent?.includes('拉人进组'), false);
   assert.equal(screen.getByTestId('drawer-add-member-toggle').textContent, '添加成员');
 
-  // 4-state status dropdown + priority dropdown in drawer header use FridaySelect.
-  selectFridayOption('drawer-status-select', 'in_review');
+  // Top-level project status dropdown offers 3 active states + archived (no 'done'), while subtasks keep all 4 states including 'done'.
+  fireEvent.click(screen.getByTestId('drawer-status-select'));
+  assert.ok(screen.getByTestId('drawer-status-select-option-todo'));
+  assert.ok(screen.getByTestId('drawer-status-select-option-in_progress'));
+  assert.ok(screen.getByTestId('drawer-status-select-option-in_review'));
+  assert.ok(screen.getByTestId('drawer-status-select-option-archived'));
+  assert.equal(screen.queryByTestId('drawer-status-select-option-done'), null);
+  fireEvent.click(screen.getByTestId('drawer-status-select-option-in_review'));
   assert.deepEqual(mockTasksContext.updateTaskStatus.mock.calls[0], ['proj-alpha', 'in_review']);
 
   selectFridayOption('drawer-priority-select', 'high');
@@ -785,7 +812,7 @@ test('TaskDetailDrawer confirms project deletion via useTasks().deleteTask and c
   });
 });
 
-test('TaskFormModal pre-selects Friday as PM, supports 4 initial statuses and initial member selection, and binds members on creation', async () => {
+test('TaskFormModal pre-selects Friday as PM, simplifies top-level project statuses (no done) while keeping 4-state subtasks, and binds members on creation', async () => {
   const onClose = vi.fn();
   const onMembersBound = vi.fn();
   const onSubmit = vi.fn(async (values) =>
@@ -807,9 +834,17 @@ test('TaskFormModal pre-selects Friday as PM, supports 4 initial statuses and in
   const pmSelect = screen.getByTestId('task-form-pm-select');
   assert.equal(pmSelect.getAttribute('data-value'), 'local:_friday');
 
-  // Fill title, switch initial status to in_review via FridaySelect, select an initial member, and submit.
+  // Top-level project status select omits 'done' and includes 'archived'.
+  fireEvent.click(screen.getByTestId('task-form-status-select'));
+  assert.ok(screen.getByTestId('task-form-status-select-option-todo'));
+  assert.ok(screen.getByTestId('task-form-status-select-option-in_progress'));
+  assert.ok(screen.getByTestId('task-form-status-select-option-in_review'));
+  assert.ok(screen.getByTestId('task-form-status-select-option-archived'));
+  assert.equal(screen.queryByTestId('task-form-status-select-option-done'), null);
+  fireEvent.click(screen.getByTestId('task-form-status-select-option-in_review'));
+
+  // Fill title, select an initial member, and submit.
   fireEvent.change(screen.getByPlaceholderText('项目名称'), { target: { value: 'FRIDAY 2.0 看板升级' } });
-  selectFridayOption('task-form-status-select', 'in_review');
   fireEvent.click(screen.getByTestId('task-form-member-chip-agent-dev'));
   fireEvent.click(screen.getByRole('button', { name: '创建项目' }));
 
@@ -830,6 +865,22 @@ test('TaskFormModal pre-selects Friday as PM, supports 4 initial statuses and in
     assert.equal(onMembersBound.mock.calls.length, 1);
     assert.equal(onClose.mock.calls.length, 1);
   });
+
+  // Subtask form modal (with defaultParentId) preserves all 4 active statuses including 'done'.
+  cleanup();
+  render(
+    <TaskFormModal
+      defaultStatus="todo"
+      defaultParentId="new-friday-proj"
+      parentCandidates={[makeBoardTask({ id: 'new-friday-proj', title: 'FRIDAY 2.0 看板升级', status: 'in_progress' })]}
+      availableRepos={[]}
+      availableAgents={SAMPLE_AGENTS}
+      onClose={vi.fn()}
+      onSubmit={vi.fn(async () => undefined)}
+    />,
+  );
+  fireEvent.click(screen.getByTestId('task-form-status-select'));
+  assert.ok(screen.getByTestId('task-form-status-select-option-done'));
 });
 
 test('KanbanBoard shows xs ProjectAvatar only on top-level projects with avatar, and TaskDetailDrawer updates project avatar via PATCH /api/tasks/:id', async () => {

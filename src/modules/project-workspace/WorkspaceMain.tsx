@@ -20,8 +20,6 @@ import {
   PokedexBoardDockTab,
   QuotaBoardDockPanel,
   QuotaBoardDockTab,
-  TeamBoardDockPanel,
-  TeamBoardDockTab,
   TerminalDockPanel,
 } from '@/modules/project-workspace/WorkspaceDockPanels';
 import '@/modules/project-workspace/workspaceDock.css';
@@ -50,7 +48,6 @@ type WorkspaceMainProps = {
 
 const DOCK_COMPONENTS = {
   kanban: KanbanDockPanel,
-  'team-board': TeamBoardDockPanel,
   'quota-board': QuotaBoardDockPanel,
   'pokedex-board': PokedexBoardDockPanel,
   groupChat: GroupChatDockPanel,
@@ -59,7 +56,6 @@ const DOCK_COMPONENTS = {
 };
 
 const DOCK_TAB_COMPONENTS = {
-  'team-board': TeamBoardDockTab,
   'quota-board': QuotaBoardDockTab,
   'pokedex-board': PokedexBoardDockTab,
 };
@@ -100,15 +96,14 @@ function WorkspaceMain({
 
   const {
     openKanban,
-    openTeamBoard,
     openQuotaBoard,
     openPokedexBoard,
     openGroupChat,
   } = manager;
 
   const dockActions = useMemo(
-    () => ({ isMobile, openKanban, openTeamBoard, openQuotaBoard, openPokedexBoard, openGroupChat, openNewTerminal }),
-    [isMobile, openGroupChat, openKanban, openNewTerminal, openPokedexBoard, openQuotaBoard, openTeamBoard],
+    () => ({ isMobile, openKanban, openQuotaBoard, openPokedexBoard, openGroupChat, openNewTerminal }),
+    [isMobile, openGroupChat, openKanban, openNewTerminal, openPokedexBoard, openQuotaBoard],
   );
 
   return (

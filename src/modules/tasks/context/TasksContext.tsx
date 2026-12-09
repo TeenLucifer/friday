@@ -56,7 +56,6 @@ export type NodeTaskSnapshot = {
 
 export type TaskWorkspaceActions = {
   openKanban: () => void;
-  openTeamBoard?: () => void;
   openQuotaBoard?: () => void;
   openPokedexBoard?: () => void;
   openNewTerminal?: () => void;
@@ -178,7 +177,6 @@ type TasksContextValue = {
 
 const DEFAULT_ACTIONS: TaskWorkspaceActions = {
   openKanban: () => undefined,
-  openTeamBoard: () => undefined,
   openQuotaBoard: () => undefined,
   openPokedexBoard: () => undefined,
   openNewTerminal: () => undefined,
@@ -905,7 +903,6 @@ export function TasksProvider({ children }: { children: ReactNode }) {
 
   const workspaceActions = useMemo<TaskWorkspaceActions>(() => ({
     openKanban: () => actionsRef.current.openKanban(),
-    openTeamBoard: () => actionsRef.current.openTeamBoard?.(),
     openQuotaBoard: () => actionsRef.current.openQuotaBoard?.(),
     openPokedexBoard: () => actionsRef.current.openPokedexBoard?.(),
     openNewTerminal: () => actionsRef.current.openNewTerminal?.(),

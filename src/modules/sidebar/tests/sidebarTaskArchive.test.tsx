@@ -132,7 +132,7 @@ test('omits the archived section when no tasks are archived and keeps done tasks
   assert.equal(screen.queryByText('星期五'), null);
   assert.ok(screen.getByText('进行中任务'));
   assert.ok(screen.getByText('已完成任务'));
-  assert.ok(screen.getByRole('button', { name: '将「已完成任务」恢复为进行中' }));
+  assert.ok(screen.getByTestId('sidebar-task-done-icon-done-1'));
   assert.equal(screen.queryByTestId('sidebar-task-archived-badge-done-1'), null);
   assert.equal(screen.queryByRole('button', { name: /已归档/ }), null);
 });
@@ -151,7 +151,7 @@ test('groups strictly archived tasks under a default-collapsed archive section w
   // Project rows stay clean: active and done projects stay visible without nested session lists.
   assert.ok(screen.getByText('进行中任务'));
   assert.ok(screen.getByText('已完成任务'));
-  assert.ok(screen.getByRole('button', { name: '将「已完成任务」恢复为进行中' }));
+  assert.ok(screen.getByTestId('sidebar-task-done-icon-done-1'));
   assert.equal(Boolean(screen.queryByText('进行中任务 会话')), false);
 
   // Archived section contains strictly status === 'archived' (count 2) and is collapsed by default.
@@ -208,11 +208,11 @@ test('marking the currently selected active task as done keeps it visible while 
   assert.ok(screen.getByText('即将完成'));
   assert.equal(screen.queryByRole('button', { name: /已归档/ }), null);
 
-  // Flip status to done while selectedTaskId remains 'task-x': stays in active list with green checkmark.
+  // Flip status to done while selectedTaskId remains 'task-x': stays in active list with passive green checkmark.
   mockTasksContext = createContext([{ ...active, status: 'done' }], 'task-x');
   rerender(<SidebarTaskList projects={[]} selectedSession={null} searchFilter="" />);
   assert.ok(screen.getByText('即将完成'));
-  assert.ok(screen.getByRole('button', { name: '将「即将完成」恢复为进行中' }));
+  assert.ok(screen.getByTestId('sidebar-task-done-icon-task-x'));
   assert.equal(screen.queryByRole('button', { name: /已归档/ }), null);
 
   // Flip status to archived while selectedTaskId remains 'task-x': tucks quietly into collapsed archive.
@@ -294,7 +294,7 @@ test('keeps clean 1-level project rows with subtask progress count and omits nes
   assert.ok(screen.getByText('全景图美化优化'));
 });
 
-test('removes AGY/Codex/Claude session-launch buttons from projects and Friday row while preserving project hover actions', () => {
+test('keeps project rows ultra-clean with zero hover action icons or session-launch buttons', () => {
   const friday = makeTask({ id: '_friday', title: '星期五', status: 'in_progress', sessions: [] });
   const withSession = makeTask({ id: 'task-with-session', title: '已有会话任务', status: 'in_progress' });
   const emptyTask = makeTask({ id: 'task-empty', title: '新建空任务', status: 'in_progress', sessions: [] });
@@ -304,24 +304,21 @@ test('removes AGY/Codex/Claude session-launch buttons from projects and Friday r
     <SidebarTaskList projects={[]} selectedSession={null} searchFilter="" />,
   );
 
-  // Friday row has no "+" new-terminal launch button (session creation moved to Team drawer).
-  assert.equal(Boolean(screen.queryByRole('button', { name: '为「星期五」启动 AGY' })), false);
-
-  // Project hover actions stay hidden when idle and omit AGY/Codex/Claude launch buttons.
-  const parentActions = container.querySelector('[data-task-actions="task-with-session"]');
-  const emptyTaskActions = container.querySelector('[data-task-actions="task-empty"]');
-  assert.ok(parentActions);
-  assert.ok(emptyTaskActions);
-  assert.ok(parentActions.className.includes('hidden'));
-  assert.ok(parentActions.className.includes('group-hover:flex'));
-
-  // Without groupChat/agents providers in this isolated test, active project exposes [✓][+ 子任务][编辑] (3 buttons).
-  assert.equal(parentActions.querySelectorAll('button').length, 3);
-  assert.equal(emptyTaskActions.querySelectorAll('button').length, 3);
+  // Project rows have zero hover action icon bars, zero inline status/edit/subtask/member/chat buttons, and zero CLI launch buttons.
+  assert.equal(container.querySelector('[data-task-actions]'), null);
+  assert.equal(container.querySelector('[data-task-status-toggle]'), null);
+  assert.equal(screen.queryByTestId('project-group-chat-trigger-task-with-session'), null);
+  assert.equal(screen.queryByTestId('project-members-trigger-task-with-session'), null);
+  assert.equal(screen.queryByRole('button', { name: /新建子任务/ }), null);
+  assert.equal(screen.queryByRole('button', { name: '编辑' }), null);
   assert.equal(Boolean(screen.queryByRole('button', { name: /启动 AGY/ })), false);
   assert.equal(Boolean(screen.queryByRole('button', { name: /启动 Codex/ })), false);
   assert.equal(Boolean(screen.queryByRole('button', { name: /启动 Claude/ })), false);
   assert.equal(container.querySelectorAll('[data-empty-quick-launch]').length, 0);
+
+  // Each project row is a single clean clickable button opening TaskDetailDrawer.
+  const card = screen.getByTestId('sidebar-task-card-task-with-session');
+  assert.equal(card.querySelectorAll('button').length, 1);
 });
 
 test('shows task-level busy pixel indicator on project rows and omits legacy pinned Friday shortcut row', () => {
@@ -384,22 +381,20 @@ test('renders minimalist 已结项 badge for archived tasks in sidebar archive l
   assert.equal(screen.queryByTestId('sidebar-task-archived-badge-active-1'), null);
 });
 
-test('clicking a sidebar project row selects it and opens TaskDetailDrawer while hover action buttons do not trigger the drawer', () => {
+test('clicking a sidebar project row selects it and opens TaskDetailDrawer with zero inline hover buttons', () => {
   mockTasksContext = createContext([
     makeTask({ id: 'active-1', title: '统一抽屉项目', status: 'in_progress' }),
     makeTask({ id: 'done-1', title: '已完成项目', status: 'done' }),
   ], 'active-1');
 
-  render(<SidebarTaskList projects={[]} selectedSession={null} searchFilter="" />);
+  const { container } = render(<SidebarTaskList projects={[]} selectedSession={null} searchFilter="" />);
 
-  // Hover quick actions must NOT open TaskDetailDrawer (stopPropagation guard).
+  // Zero inline hover action buttons exist on project rows.
   assert.equal(screen.queryByTestId('task-detail-drawer'), null);
-  fireEvent.click(screen.getByRole('button', { name: '为「统一抽屉项目」新建子任务' }));
-  assert.equal(screen.queryByTestId('task-detail-drawer'), null);
-  fireEvent.click(screen.getByRole('button', { name: '归档「已完成项目」' }));
-  assert.equal(screen.queryByTestId('task-detail-drawer'), null);
-  fireEvent.click(screen.getAllByRole('button', { name: '编辑' })[0]);
-  assert.equal(screen.queryByTestId('task-detail-drawer'), null);
+  assert.equal(container.querySelector('[data-task-actions]'), null);
+  assert.equal(screen.queryByRole('button', { name: /新建子任务/ }), null);
+  assert.equal(screen.queryByRole('button', { name: /归档「已完成项目」/ }), null);
+  assert.equal(screen.queryByRole('button', { name: '编辑' }), null);
 
   // Clicking the project row itself selects the project and opens the right-side TaskDetailDrawer.
   fireEvent.click(screen.getByText('统一抽屉项目'));

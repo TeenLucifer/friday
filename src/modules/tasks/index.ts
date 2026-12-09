@@ -1,6 +1,7 @@
 export { TasksProvider, useTasks } from '@/modules/tasks/context/TasksContext';
 export type { NodeTaskSnapshot, RepoGitSummary, TaskRepoDrawerTarget, TaskWorkspaceActions } from '@/modules/tasks/context/TasksContext';
 export { default as KanbanBoard } from '@/modules/tasks/KanbanBoard';
+export type { KanbanBoardProps } from '@/modules/tasks/KanbanBoard';
 export { default as TaskDetailDrawer } from '@/modules/tasks/TaskDetailDrawer';
 export {
   SessionInlineRenameControl,

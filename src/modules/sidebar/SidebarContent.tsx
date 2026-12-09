@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { TFunction } from 'i18next';
+import { ChevronDown, ChevronRight } from 'lucide-react';
 
-import { SidebarAgentsPanel } from '@/modules/agents';
+import { SidebarAgentsPanel, useAgentsOptional } from '@/modules/agents';
 import {
   GroupChatChannelSidebar,
   groupSessionMembersByTask,
@@ -15,12 +16,11 @@ import {
   parseActiveDockPanelEvent,
   type ActiveDockPanelState,
 } from '@/shared/hooks/useActiveDockPanel';
-import { formatPlatformBadge } from '@/shared/nodeRouting';
+import { COORDINATOR_TASK_ID, formatPlatformBadge } from '@/shared/nodeRouting';
 import {
   PixelChatIcon,
   PixelPlusIcon,
   PixelTaskIcon,
-  PixelUsersIcon,
 } from '@/shared/ui';
 import type { Project, ProjectSession, WorkbenchNodeInfo } from '@/shared/types';
 import {
@@ -71,7 +71,7 @@ type SidebarContentProps = {
   t: TFunction;
 };
 
-/** Rendered by Sidebar as a unified single left column switching cleanly between Tasks and Chat channels. */
+/** Rendered by Sidebar as a unified single left column switching cleanly between Workbench (Projects + Team) and Chat channels. */
 export default function SidebarContent({
   sessionPanelWidth = 288,
   onSessionPanelWidthChange,
@@ -93,23 +93,25 @@ export default function SidebarContent({
   onHasActiveSearchQueryChange,
   t,
 }: SidebarContentProps) {
-  const { activeRepoDrawer, openRepoDrawer, workbenchProjectId, isActiveNodeOffline } = useTasks();
+  const { tasks, activeRepoDrawer, openRepoDrawer, workbenchProjectId, isActiveNodeOffline } = useTasks();
+  const agentsCtx = useAgentsOptional();
   const { activeNode } = useNodes();
   const groupChat = useGroupChatOptional();
 
-  // Top-level mode for the sidebar drawer: Tasks vs Agents vs Chat channels (controlled by desktop Activity Rail when provided).
+  // Top-level mode for the sidebar drawer: Workbench (tasks) vs Chat channels (controlled by desktop Activity Rail when provided).
   const [internalSidebarMode, setInternalSidebarMode] = useState<SidebarMode>('tasks');
   const sidebarMode = controlledSidebarMode !== undefined
     ? normalizeSidebarMode(controlledSidebarMode)
     : internalSidebarMode;
   const setSidebarMode = (nextMode: SidebarMode) => {
+    const normalized = normalizeSidebarMode(nextMode);
     if (onSidebarModeChange) {
-      onSidebarModeChange(nextMode);
+      onSidebarModeChange(normalized);
     } else {
-      setInternalSidebarMode(nextMode);
+      setInternalSidebarMode(normalized);
     }
   };
-  // On-demand search input expansion state shared cleanly by Tasks & Chat modes (zero height at rest).
+  // On-demand search input expansion state shared cleanly by Workbench & Chat modes (zero height at rest).
   const [internalSearchExpanded, setInternalSearchExpanded] = useState(false);
   const searchExpanded = controlledSearchExpanded ?? internalSearchExpanded;
   const setSearchExpanded = (nextExpanded: boolean) => {
@@ -121,13 +123,14 @@ export default function SidebarContent({
   };
   // Controlled chat channel filter driven by the unified drawer search input.
   const [chatSearchQuery, setChatSearchQuery] = useState('');
-  // Controlled team roster filter when in "agents" mode.
-  const [agentsSearchQuery, setAgentsSearchQuery] = useState('');
   // Coordinates "+ 发起单聊" button in the minimalist desktop Chat header with GroupChatChannelSidebar's popover.
   const [dmPickerOpen, setDmPickerOpen] = useState(false);
-  // Triggers SidebarTaskList's create-task modal from the minimalist desktop Projects header "+ 新建" button.
+  // Collapsible sections inside the unified Workbench drawer (both expanded by default).
+  const [projectsSectionExpanded, setProjectsSectionExpanded] = useState(true);
+  const [teamSectionExpanded, setTeamSectionExpanded] = useState(true);
+  // Triggers SidebarTaskList's create-task modal from the "项目" section "+ 新建" button.
   const [createTaskRequestNonce, setCreateTaskRequestNonce] = useState(0);
-  // Triggers SidebarAgentsPanel's AgentCreateModal from the desktop Team header "+ 新建人员" button.
+  // Triggers SidebarAgentsPanel's AgentCreateModal from the "团队" section "+ 新建" button.
   const [createAgentRequestNonce, setCreateAgentRequestNonce] = useState(0);
   const prevGroupChatOpenRef = useRef(Boolean(groupChat?.isOpen));
 
@@ -179,6 +182,21 @@ export default function SidebarContent({
     [groupChat],
   );
 
+  const activeProjectCount = useMemo(
+    () =>
+      tasks.filter(
+        (task) =>
+          task.id !== COORDINATOR_TASK_ID
+          && !task.parentId
+          && task.status !== 'archived',
+      ).length,
+    [tasks],
+  );
+  const activeAgentCount = useMemo(
+    () => (agentsCtx?.agents ?? []).filter((agent) => agent.status !== 'archived').length,
+    [agentsCtx?.agents],
+  );
+
   const effectiveMode: SidebarMode = !groupChat && sidebarMode === 'chat' ? 'tasks' : sidebarMode;
   const activeDockComponent = resolvedActiveDockPanel?.component ?? null;
   const isChatPanelActive = activeDockComponent !== null
@@ -189,12 +207,11 @@ export default function SidebarContent({
   const isDmPickerOpen = effectiveMode === 'chat' && dmPickerOpen;
 
   const handleSelectSidebarMode = (nextMode: SidebarMode) => {
-    setSidebarMode(nextMode);
-    if (nextMode === 'chat' && groupChat) {
+    const normalized = normalizeSidebarMode(nextMode);
+    setSidebarMode(normalized);
+    if (normalized === 'chat' && groupChat) {
       openRepoDrawer(null);
       groupChat.openGroupChat();
-    } else if (nextMode === 'agents') {
-      openRepoDrawer(null);
     }
   };
 
@@ -204,7 +221,7 @@ export default function SidebarContent({
       role="tablist"
       aria-label="侧边栏模式切换"
       data-testid="sidebar-mode-switcher"
-      className={`grid gap-1 rounded-md bg-muted/70 p-0.5 ${groupChat ? 'grid-cols-3' : 'grid-cols-2'}`}
+      className={`grid gap-1 rounded-md bg-muted/70 p-0.5 ${groupChat ? 'grid-cols-2' : 'grid-cols-1'}`}
     >
       {groupChat && (
         <button
@@ -235,22 +252,6 @@ export default function SidebarContent({
       <button
         type="button"
         role="tab"
-        aria-selected={effectiveMode === 'agents'}
-        data-testid="sidebar-mode-agents"
-        onClick={() => handleSelectSidebarMode('agents')}
-        className={`inline-flex h-7 items-center justify-center gap-1 rounded-[3px] text-xs font-medium transition-all ${
-          effectiveMode === 'agents'
-            ? 'border border-border/75 border-b-primary/70 bg-background text-foreground shadow-sm'
-            : 'border border-transparent text-muted-foreground hover:text-foreground'
-        }`}
-      >
-        <PixelUsersIcon className="h-3.5 w-3.5 shrink-0" />
-        <span>团队</span>
-      </button>
-
-      <button
-        type="button"
-        role="tab"
         aria-selected={effectiveMode === 'tasks'}
         data-testid="sidebar-mode-tasks"
         onClick={() => handleSelectSidebarMode('tasks')}
@@ -261,17 +262,38 @@ export default function SidebarContent({
         }`}
       >
         <PixelTaskIcon className="h-3.5 w-3.5 shrink-0" />
-        <span>项目</span>
+        <span>工作台</span>
       </button>
     </div>
   ) : null;
 
-  const activeSearchValue = effectiveMode === 'chat'
-    ? chatSearchQuery
-    : effectiveMode === 'agents'
-      ? agentsSearchQuery
-      : searchFilter;
+  const activeSearchValue = effectiveMode === 'chat' ? chatSearchQuery : searchFilter;
   const hasActiveSearchQuery = activeSearchValue.trim().length > 0;
+  const hasWorkbenchSearchQuery = effectiveMode === 'tasks' && searchFilter.trim().length > 0;
+  const isProjectsOpen = projectsSectionExpanded || hasWorkbenchSearchQuery;
+  const isTeamOpen = teamSectionExpanded || hasWorkbenchSearchQuery;
+
+  const handleRequestNewProject = () => {
+    if (!isProjectsOpen) {
+      setProjectsSectionExpanded(true);
+      window.requestAnimationFrame(() => {
+        setCreateTaskRequestNonce((prev) => prev + 1);
+      });
+    } else {
+      setCreateTaskRequestNonce((prev) => prev + 1);
+    }
+  };
+
+  const handleRequestNewAgent = () => {
+    if (!isTeamOpen) {
+      setTeamSectionExpanded(true);
+      window.requestAnimationFrame(() => {
+        setCreateAgentRequestNonce((prev) => prev + 1);
+      });
+    } else {
+      setCreateAgentRequestNonce((prev) => prev + 1);
+    }
+  };
 
   useEffect(() => {
     onHasActiveSearchQueryChange?.(hasActiveSearchQuery);
@@ -280,8 +302,6 @@ export default function SidebarContent({
   const handleActiveSearchChange = (value: string) => {
     if (effectiveMode === 'chat') {
       setChatSearchQuery(value);
-    } else if (effectiveMode === 'agents') {
-      setAgentsSearchQuery(value);
     } else {
       onSearchFilterChange(value);
     }
@@ -289,29 +309,15 @@ export default function SidebarContent({
   const handleActiveSearchClear = () => {
     if (effectiveMode === 'chat') {
       setChatSearchQuery('');
-    } else if (effectiveMode === 'agents') {
-      setAgentsSearchQuery('');
     } else {
       onClearSearchFilter();
     }
   };
 
-  // Minimalist desktop 40px drawer header right action; Mobile keeps the node switcher in its header.
+  // Minimalist desktop 40px drawer header right action; Workbench keeps "+ 新建" on each collapsible section header.
   const headerRightSlot = isMobile ? (
     effectiveMode === 'tasks' ? (
       <SidebarNodeSwitcherMenu />
-    ) : effectiveMode === 'agents' ? (
-      <button
-        type="button"
-        data-testid="sidebar-header-new-agent-button"
-        aria-label="新建人员"
-        title="新建人员"
-        onClick={() => setCreateAgentRequestNonce((prev) => prev + 1)}
-        className="inline-flex h-6 items-center gap-1 rounded-md px-1.5 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-accent/80 hover:text-foreground"
-      >
-        <PixelPlusIcon className="h-3 w-3" />
-        <span>新建人员</span>
-      </button>
     ) : null
   ) : effectiveMode === 'chat' ? (
     <button
@@ -330,44 +336,13 @@ export default function SidebarContent({
       <PixelPlusIcon className="h-3 w-3" />
       <span>发起单聊</span>
     </button>
-  ) : effectiveMode === 'agents' ? (
-    <button
-      type="button"
-      data-testid="sidebar-header-new-agent-button"
-      aria-label="新建人员"
-      title="新建人员"
-      onClick={() => setCreateAgentRequestNonce((prev) => prev + 1)}
-      className="inline-flex h-6 items-center gap-1 rounded-md px-1.5 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-accent/80 hover:text-foreground"
-    >
-      <PixelPlusIcon className="h-3 w-3" />
-      <span>新建人员</span>
-    </button>
-  ) : (
-    <button
-      type="button"
-      data-testid="sidebar-header-new-task-button"
-      aria-label="新建项目"
-      title="新建项目"
-      disabled={isActiveNodeOffline}
-      onClick={() => setCreateTaskRequestNonce((prev) => prev + 1)}
-      className="inline-flex h-6 items-center gap-1 rounded-md px-1.5 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-accent/80 hover:text-foreground disabled:opacity-45"
-    >
-      <PixelPlusIcon className="h-3 w-3" />
-      <span>新建</span>
-    </button>
-  );
+  ) : null;
 
-  const drawerTitle = effectiveMode === 'chat'
-    ? '聊天'
-    : effectiveMode === 'agents'
-      ? '团队'
-      : '项目';
+  const drawerTitle = effectiveMode === 'chat' ? '聊天' : '工作台';
 
   const searchPlaceholder = effectiveMode === 'chat'
     ? '搜索会话或成员…'
-    : effectiveMode === 'agents'
-      ? '搜索人员、职能或项目…'
-      : '搜索项目 / 会话…';
+    : '搜索项目或人员…';
 
   return (
     <div className="relative flex h-full flex-col bg-background/80 md:w-full md:select-none">
@@ -413,13 +388,6 @@ export default function SidebarContent({
             onStartDm={groupChat.startDmChannel}
           />
         </div>
-      ) : effectiveMode === 'agents' ? (
-        <div className="min-h-0 flex-1 overflow-hidden">
-          <SidebarAgentsPanel
-            searchFilter={agentsSearchQuery}
-            createAgentRequestNonce={createAgentRequestNonce}
-          />
-        </div>
       ) : isMobile && activeRepoDrawer ? (
         <div className="min-h-0 flex-1 overflow-hidden">
           <SidebarRepoFilesPanel
@@ -435,16 +403,97 @@ export default function SidebarContent({
           />
         </div>
       ) : (
-        <div className="min-h-0 flex-1 overflow-hidden">
-          <SidebarTaskList
-            projects={projects}
-            selectedSession={selectedSession}
-            activeDockPanel={resolvedActiveDockPanel}
-            searchFilter={searchFilter}
-            onDeleteSession={onDeleteSession}
-            hideSectionHeader={!isMobile}
-            createTaskRequestNonce={createTaskRequestNonce}
-          />
+        <div
+          data-testid="sidebar-workbench-scroll"
+          className="min-h-0 flex-1 overflow-y-auto pb-3 pt-1.5"
+        >
+          <section data-testid="workbench-projects-section">
+            <div className="flex items-center justify-between gap-1 px-2.5 pb-1 pt-0.5">
+              <button
+                type="button"
+                data-testid="workbench-projects-toggle"
+                aria-expanded={isProjectsOpen}
+                onClick={() => setProjectsSectionExpanded((prev) => !prev)}
+                className="flex min-w-0 flex-1 items-center gap-1 text-left text-[11px] font-medium text-muted-foreground/85 transition-colors hover:text-foreground"
+              >
+                {isProjectsOpen ? (
+                  <ChevronDown className="h-3 w-3 shrink-0" />
+                ) : (
+                  <ChevronRight className="h-3 w-3 shrink-0" />
+                )}
+                <span className="truncate">项目</span>
+                <span className="font-pixel text-[9px] tabular-nums text-muted-foreground/70">
+                  ({activeProjectCount})
+                </span>
+              </button>
+              <button
+                type="button"
+                data-testid="workbench-new-project-button"
+                aria-label="新建项目"
+                title="新建项目"
+                disabled={isActiveNodeOffline}
+                onClick={handleRequestNewProject}
+                className="inline-flex h-5 shrink-0 items-center gap-0.5 rounded px-1 text-[11px] text-muted-foreground transition-colors hover:bg-accent/80 hover:text-foreground disabled:opacity-45"
+              >
+                <PixelPlusIcon className="h-3 w-3" />
+                <span>新建</span>
+              </button>
+            </div>
+            {isProjectsOpen && (
+              <SidebarTaskList
+                embedded
+                projects={projects}
+                selectedSession={selectedSession}
+                activeDockPanel={resolvedActiveDockPanel}
+                searchFilter={searchFilter}
+                onDeleteSession={onDeleteSession}
+                hideSectionHeader
+                createTaskRequestNonce={createTaskRequestNonce}
+              />
+            )}
+          </section>
+
+          <div aria-hidden="true" className="friday-pixel-divider my-1.5 shrink-0" />
+
+          <section data-testid="workbench-team-section">
+            <div className="flex items-center justify-between gap-1 px-2.5 pb-1 pt-0.5">
+              <button
+                type="button"
+                data-testid="workbench-team-toggle"
+                aria-expanded={isTeamOpen}
+                onClick={() => setTeamSectionExpanded((prev) => !prev)}
+                className="flex min-w-0 flex-1 items-center gap-1 text-left text-[11px] font-medium text-muted-foreground/85 transition-colors hover:text-foreground"
+              >
+                {isTeamOpen ? (
+                  <ChevronDown className="h-3 w-3 shrink-0" />
+                ) : (
+                  <ChevronRight className="h-3 w-3 shrink-0" />
+                )}
+                <span className="truncate">团队</span>
+                <span className="font-pixel text-[9px] tabular-nums text-muted-foreground/70">
+                  ({activeAgentCount})
+                </span>
+              </button>
+              <button
+                type="button"
+                data-testid="workbench-new-agent-button"
+                aria-label="新建人员"
+                title="新建人员"
+                onClick={handleRequestNewAgent}
+                className="inline-flex h-5 shrink-0 items-center gap-0.5 rounded px-1 text-[11px] text-muted-foreground transition-colors hover:bg-accent/80 hover:text-foreground"
+              >
+                <PixelPlusIcon className="h-3 w-3" />
+                <span>新建</span>
+              </button>
+            </div>
+            {isTeamOpen && (
+              <SidebarAgentsPanel
+                embedded
+                searchFilter={searchFilter}
+                createAgentRequestNonce={createAgentRequestNonce}
+              />
+            )}
+          </section>
         </div>
       )}
 

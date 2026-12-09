@@ -10,6 +10,7 @@ import { useTranslation } from 'react-i18next';
 import { useGroupChatOptional } from '@/modules/group-chat';
 import { useProjectSidebarState } from '@/modules/project-workspace/context/ProjectsStateContext';
 import {
+  normalizeSidebarMode,
   resolveSidebarSyncForDockPanel,
   Sidebar,
   SidebarActivityRail,
@@ -278,18 +279,15 @@ function ProjectSidebarRegion({
   // unless the right Dockview pane is currently showing another panel — in which case re-focus it first.
   const handleRailSelectMode = useCallback((nextMode: SidebarMode) => {
     hasUserInteractedWithSidebarRef.current = true;
-    if (sidebarVisible && effectiveMode === nextMode) {
-      if (nextMode === 'agents' && activeDockPanel !== 'team-board') {
-        openRepoDrawer(null);
-        workspaceActions?.openTeamBoard?.();
-        return;
-      }
-      if (nextMode === 'chat' && activeDockPanel !== 'groupChat' && groupChat) {
+    const normalized = normalizeSidebarMode(nextMode);
+    const isWorkbenchDockActive = activeDockPanel === 'kanban';
+    if (sidebarVisible && effectiveMode === normalized) {
+      if (normalized === 'chat' && activeDockPanel !== 'groupChat' && groupChat) {
         openRepoDrawer(null);
         groupChat.openGroupChat();
         return;
       }
-      if (nextMode === 'tasks' && activeDockPanel !== null && activeDockPanel !== 'kanban') {
+      if (normalized === 'tasks' && activeDockPanel !== null && !isWorkbenchDockActive) {
         workspaceActions?.openKanban?.();
         return;
       }
@@ -299,14 +297,11 @@ function ProjectSidebarRegion({
     if (!sidebarVisible) {
       setPreference('sidebarVisible', true);
     }
-    setSidebarMode(nextMode);
-    if (nextMode === 'chat' && groupChat) {
+    setSidebarMode(normalized);
+    if (normalized === 'chat' && groupChat) {
       openRepoDrawer(null);
       groupChat.openGroupChat();
-    } else if (nextMode === 'agents') {
-      openRepoDrawer(null);
-      workspaceActions?.openTeamBoard?.();
-    } else if (nextMode === 'tasks' && activeDockPanel !== 'kanban') {
+    } else if (normalized === 'tasks' && !isWorkbenchDockActive) {
       workspaceActions?.openKanban?.();
     }
   }, [activeDockPanel, effectiveMode, groupChat, openRepoDrawer, setPreference, sidebarVisible, workspaceActions]);

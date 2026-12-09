@@ -10,16 +10,14 @@ import {
   PixelQuotaIcon,
   PixelTaskIcon,
   PixelTerminalIcon,
-  PixelUsersIcon,
 } from '@/shared/ui';
 
-export type SidebarMode = 'chat' | 'agents' | 'tasks';
-export type ActiveRailItem = 'pokedex' | 'quota' | 'chat' | 'agents' | 'tasks' | null;
+export type SidebarMode = 'chat' | 'tasks';
+export type ActiveRailItem = 'pokedex' | 'quota' | 'chat' | 'tasks' | null;
 
-/** Normalizes any persisted/legacy Activity Rail tab value (`kanban`, `projects`, etc.) onto the canonical 3-mode union. */
+/** Normalizes any persisted/legacy Activity Rail tab value (`agents`, `kanban`, `projects`, etc.) onto the canonical 2-mode union (`chat` | `tasks`). */
 export function normalizeSidebarMode(raw: unknown): SidebarMode {
   if (raw === 'chat') return 'chat';
-  if (raw === 'agents') return 'agents';
   return 'tasks';
 }
 
@@ -27,8 +25,8 @@ export function normalizeSidebarMode(raw: unknown): SidebarMode {
  * Resolves the single mutually-exclusive active icon on the left Activity Rail:
  * 1. Active `pokedex-board` Dockview tab exclusively highlights `pokedex`.
  * 2. Active `quota-board` Dockview tab exclusively highlights `quota`.
- * 3. Expanded drawer highlights its active drawer mode (`chat` / `agents` / `tasks`).
- * 4. Collapsed drawer mirrors the active primary workspace panel (`groupChat` / `team-board` / `kanban`);
+ * 3. Expanded drawer highlights its active drawer mode (`chat` / `tasks`).
+ * 4. Collapsed drawer mirrors the active primary workspace panel (`groupChat` / `kanban`);
  *    on `terminal` / `file` / `home` / `null` with drawer collapsed, zero icons are highlighted.
  */
 export function resolveActiveRailItem({
@@ -51,7 +49,6 @@ export function resolveActiveRailItem({
   }
 
   if (activeDockPanel === 'groupChat' && hasGroupChat) return 'chat';
-  if (activeDockPanel === 'team-board') return 'agents';
   if (activeDockPanel === 'kanban') return 'tasks';
   return null;
 }
@@ -66,9 +63,6 @@ export function resolveSidebarSyncForDockPanel(
 ): { mode: SidebarMode; closeRepoDrawer: boolean } | null {
   if (component === 'groupChat') {
     return hasGroupChat ? { mode: 'chat', closeRepoDrawer: true } : null;
-  }
-  if (component === 'team-board') {
-    return { mode: 'agents', closeRepoDrawer: true };
   }
   if (component === 'kanban') {
     return { mode: 'tasks', closeRepoDrawer: false };
@@ -166,7 +160,6 @@ function SidebarActivityRail({
     hasGroupChat: Boolean(groupChat),
   });
   const isChatActive = activeRailItem === 'chat';
-  const isAgentsActive = activeRailItem === 'agents';
   const isTasksActive = activeRailItem === 'tasks';
   const isQuotaActive = activeRailItem === 'quota';
   const isPokedexActive = activeRailItem === 'pokedex';
@@ -212,19 +205,9 @@ function SidebarActivityRail({
         )}
 
         <RailIconButton
-          testId="rail-mode-agents"
-          label="团队"
-          active={isAgentsActive}
-          activeBarTestId="rail-active-bar-agents"
-          onClick={() => onSelectMode('agents')}
-        >
-          <PixelUsersIcon className="h-4 w-4" />
-        </RailIconButton>
-
-        <RailIconButton
           testId="rail-mode-tasks"
-          label="项目"
-          title="项目与看板"
+          label="工作台"
+          title="工作台（项目与团队）"
           active={isTasksActive}
           activeBarTestId="rail-active-bar-tasks"
           onClick={() => onSelectMode('tasks')}

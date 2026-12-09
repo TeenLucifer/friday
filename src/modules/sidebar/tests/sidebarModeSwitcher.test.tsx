@@ -257,27 +257,37 @@ test('Desktop SidebarContent renders minimalist drawer header without horizontal
     />,
   );
 
-  // 1. Minimalist desktop Projects drawer header: title "项目" + MAC pixel badge + "+ 新建" + compact inline search toggle, no redundant horizontal switcher or section header.
+  // 1. Minimalist desktop Workbench drawer header: title "工作台" + MAC pixel badge + compact inline search toggle,
+  //    no redundant header "+ 新建" (each collapsible section owns its own "+ 新建").
   assert.equal(Boolean(screen.queryByTestId('sidebar-mode-switcher')), false);
   assert.equal(Boolean(screen.queryByTestId('sidebar-tasks-section-header')), false);
+  assert.equal(Boolean(screen.queryByTestId('sidebar-header-new-task-button')), false);
   assert.equal(Boolean(screen.queryByTestId('sidebar-new-terminal-button')), false);
   assert.equal(Boolean(screen.queryByTestId('sidebar-collapse-button')), false);
-  assert.equal(screen.getByTestId('sidebar-drawer-title').textContent?.includes('项目'), true);
+  assert.equal(screen.getByTestId('sidebar-drawer-title').textContent?.includes('工作台'), true);
   assert.equal(screen.getByTestId('sidebar-drawer-node-badge').textContent, 'MAC');
-  assert.ok(screen.getByTestId('sidebar-header-new-task-button'));
+  assert.ok(screen.getByTestId('sidebar-workbench-scroll'));
+  assert.ok(screen.getByTestId('workbench-projects-section'));
+  assert.ok(screen.getByTestId('workbench-team-section'));
+  assert.ok(screen.getByTestId('workbench-new-project-button'));
+  assert.ok(screen.getByTestId('workbench-new-agent-button'));
+  assert.ok(screen.getByTestId('sidebar-agents-panel'));
+  assert.equal(screen.getByTestId('workbench-projects-toggle').getAttribute('aria-expanded'), 'true');
+  assert.equal(screen.getByTestId('workbench-team-toggle').getAttribute('aria-expanded'), 'true');
   const collapseBtn = screen.getByTestId('sidebar-header-collapse-button');
   assert.equal(collapseBtn.getAttribute('aria-label'), '收起侧边栏');
   assert.equal(collapseBtn.getAttribute('title'), '收起列表');
   fireEvent.click(collapseBtn);
   assert.equal(onCollapseSidebar.mock.calls.length, 1);
 
-  // Compact inline search toggle lives in the desktop drawer header and toggles the inline search bar cleanly (plus "/" shortcut).
+  // Compact inline search toggle lives in the desktop drawer header and uses unified "搜索项目或人员…" placeholder.
   const inlineSearchToggle = screen.getByTestId('sidebar-inline-search-toggle');
   assert.equal(inlineSearchToggle.getAttribute('aria-expanded'), 'false');
   assert.equal(Boolean(screen.queryByTestId('sidebar-search-bar')), false);
   fireEvent.click(inlineSearchToggle);
   assert.equal(inlineSearchToggle.getAttribute('aria-expanded'), 'true');
-  assert.ok(screen.getByTestId('sidebar-search-bar'));
+  const searchInput = within(screen.getByTestId('sidebar-search-bar')).getByRole('textbox');
+  assert.equal(searchInput.getAttribute('placeholder'), '搜索项目或人员…');
   fireEvent.click(inlineSearchToggle);
   assert.equal(Boolean(screen.queryByTestId('sidebar-search-bar')), false);
   act(() => {
@@ -287,7 +297,23 @@ test('Desktop SidebarContent renders minimalist drawer header without horizontal
   fireEvent.click(inlineSearchToggle);
   assert.equal(Boolean(screen.queryByTestId('sidebar-search-bar')), false);
   assert.ok(screen.getByText('侧栏融合改造'));
-  // Inbox footer stays in Projects mode, without duplicate terminal/collapse buttons or legacy nested session rows.
+
+  // Collapsible Projects and Team sections toggle cleanly inside the unified Workbench drawer.
+  fireEvent.click(screen.getByTestId('workbench-projects-toggle'));
+  assert.equal(screen.getByTestId('workbench-projects-toggle').getAttribute('aria-expanded'), 'false');
+  assert.equal(screen.queryByText('侧栏融合改造'), null);
+  fireEvent.click(screen.getByTestId('workbench-projects-toggle'));
+  assert.equal(screen.getByTestId('workbench-projects-toggle').getAttribute('aria-expanded'), 'true');
+  assert.ok(screen.getByText('侧栏融合改造'));
+
+  fireEvent.click(screen.getByTestId('workbench-team-toggle'));
+  assert.equal(screen.getByTestId('workbench-team-toggle').getAttribute('aria-expanded'), 'false');
+  assert.equal(screen.queryByTestId('sidebar-agents-panel'), null);
+  fireEvent.click(screen.getByTestId('workbench-team-toggle'));
+  assert.equal(screen.getByTestId('workbench-team-toggle').getAttribute('aria-expanded'), 'true');
+  assert.ok(screen.getByTestId('sidebar-agents-panel'));
+
+  // Inbox footer stays in Workbench projects section, without duplicate terminal/collapse buttons or legacy nested session rows.
   const tasksFooter = screen.getByTestId('sidebar-tasks-footer');
   assert.ok(within(tasksFooter).getByText('未归类'));
   assert.equal(Boolean(container.querySelector('button[title="tooltips.refresh"]')), false);
@@ -354,15 +380,16 @@ test('Desktop SidebarContent renders minimalist drawer header without horizontal
   assert.equal(screen.getByTestId('sidebar-drawer-title').textContent?.includes('聊天'), true);
   assert.equal(screen.getByTestId('chat-channel-item-group').getAttribute('data-active'), 'false');
 
-  // Switching back to Kanban returns drawer to Projects mode.
+  // Switching back to Kanban returns drawer to unified Workbench mode.
   act(() => {
     window.dispatchEvent(new CustomEvent('workbench:active-dock-panel', { detail: { component: 'kanban' } }));
   });
-  assert.equal(screen.getByTestId('sidebar-drawer-title').textContent?.includes('项目'), true);
+  assert.equal(screen.getByTestId('sidebar-drawer-title').textContent?.includes('工作台'), true);
   assert.ok(screen.getByText('侧栏融合改造'));
+  assert.ok(screen.getByTestId('sidebar-agents-panel'));
 });
 
-test('Desktop SidebarContent renders Team (agents) mode with "团队" header and "+ 新建人员" button', () => {
+test('Desktop SidebarContent normalizes legacy "agents" mode onto unified "工作台" with both Projects and Team sections', () => {
   render(
     <SidebarContent
       isPWA={false}
@@ -375,19 +402,21 @@ test('Desktop SidebarContent renders Team (agents) mode with "团队" header and
       onClearSearchFilter={vi.fn()}
       onDeleteSession={vi.fn()}
       onCollapseSidebar={vi.fn()}
-      sidebarMode="agents"
+      sidebarMode={'agents' as unknown as 'tasks'}
       onSidebarModeChange={vi.fn()}
       t={fakeT}
     />,
   );
 
-  assert.equal(screen.getByTestId('sidebar-drawer-title').textContent?.includes('团队'), true);
-  assert.ok(screen.getByTestId('sidebar-header-new-agent-button'));
+  assert.equal(screen.getByTestId('sidebar-drawer-title').textContent?.includes('工作台'), true);
+  assert.ok(screen.getByTestId('workbench-new-project-button'));
+  assert.ok(screen.getByTestId('workbench-new-agent-button'));
   assert.ok(screen.getByTestId('sidebar-header-collapse-button'));
   assert.ok(screen.getByTestId('sidebar-agents-panel'));
+  assert.ok(screen.getByText('侧栏融合改造'));
 });
 
-test('Mobile SidebarContent retains top segmented [ 聊天 | 团队 | 项目 ] switcher, node switcher, and search toggle', () => {
+test('Mobile SidebarContent renders compact 2-tab [ 聊天 | 工作台 ] switcher, node switcher, and unified search toggle', () => {
   render(
     <SidebarContent
       isPWA={false}
@@ -407,17 +436,16 @@ test('Mobile SidebarContent retains top segmented [ 聊天 | 团队 | 项目 ] s
   const switcher = screen.getByTestId('sidebar-mode-switcher');
   const switcherTabs = within(switcher).getAllByRole('tab');
   assert.equal(switcherTabs[0]?.getAttribute('data-testid'), 'sidebar-mode-chat');
-  assert.equal(switcherTabs[1]?.getAttribute('data-testid'), 'sidebar-mode-agents');
-  assert.equal(switcherTabs[2]?.getAttribute('data-testid'), 'sidebar-mode-tasks');
-  assert.equal(switcherTabs.length, 3);
+  assert.equal(switcherTabs[1]?.getAttribute('data-testid'), 'sidebar-mode-tasks');
+  assert.equal(switcherTabs.length, 2);
+  assert.equal(screen.queryByTestId('sidebar-mode-agents'), null);
   assert.equal(screen.getByTestId('sidebar-chat-unread-badge').textContent, '5');
   assert.ok(screen.getByTestId('node-switcher-trigger'));
   assert.ok(screen.getByTestId('sidebar-inline-search-toggle'));
   assert.equal(Boolean(screen.queryByTestId('sidebar-header-collapse-button')), false);
-  assert.ok(screen.getByTestId('sidebar-tasks-section-header'));
-
-  // Switching to Team tab renders SidebarAgentsPanel.
-  fireEvent.click(screen.getByTestId('sidebar-mode-agents'));
+  // Unified Workbench renders both Projects and Team sections on mobile too.
+  assert.ok(screen.getByTestId('workbench-projects-section'));
+  assert.ok(screen.getByTestId('workbench-team-section'));
   assert.ok(screen.getByTestId('sidebar-agents-panel'));
 
   // Toggle search bar open and filter embedded Chat channels after switching to Chat tab.
@@ -435,7 +463,7 @@ test('Mobile SidebarContent retains top segmented [ 聊天 | 团队 | 项目 ] s
   assert.ok(screen.getByTestId('chat-channel-item-dm:session:local:task-management:s1__task:local:_friday'));
 });
 
-test('SidebarActivityRail trims upper navigation to 3 core icons (Chat -> Team -> Projects) without search button and normalizes legacy kanban mode', () => {
+test('SidebarActivityRail merges Team + Projects into unified 工作台 icon and normalizes legacy agents/kanban modes', () => {
   const onSelectMode = vi.fn();
   const onOpenQuotaBoard = vi.fn();
   const onNewTerminal = vi.fn();
@@ -443,7 +471,7 @@ test('SidebarActivityRail trims upper navigation to 3 core icons (Chat -> Team -
 
   assert.equal(normalizeSidebarMode('kanban'), 'tasks');
   assert.equal(normalizeSidebarMode('projects'), 'tasks');
-  assert.equal(normalizeSidebarMode('agents'), 'agents');
+  assert.equal(normalizeSidebarMode('agents'), 'tasks');
   assert.equal(normalizeSidebarMode('chat'), 'chat');
 
   const { rerender } = render(
@@ -460,8 +488,10 @@ test('SidebarActivityRail trims upper navigation to 3 core icons (Chat -> Team -
   const rail = screen.getByTestId('sidebar-activity-rail');
   assert.ok(screen.getByTestId('friday-online-dot'));
   assert.equal(screen.getByTestId('rail-chat-unread-badge').textContent, '5');
-  assert.ok(screen.getByTestId('rail-active-bar-agents'));
-  assert.equal(Boolean(screen.queryByTestId('rail-active-bar-tasks')), false);
+  assert.equal(screen.queryByTestId('rail-mode-agents'), null);
+  assert.ok(screen.getByTestId('rail-active-bar-tasks'));
+  assert.equal(screen.getByTestId('rail-mode-tasks').getAttribute('aria-label'), '工作台');
+  assert.equal(screen.getByTestId('rail-mode-tasks').getAttribute('title'), '工作台（项目与团队）');
   assert.equal(Boolean(screen.queryByTestId('rail-active-bar-chat')), false);
   assert.equal(Boolean(screen.queryByTestId('rail-open-kanban')), false);
   assert.equal(Boolean(screen.queryByTestId('rail-toggle-search')), false);
@@ -473,14 +503,13 @@ test('SidebarActivityRail trims upper navigation to 3 core icons (Chat -> Team -
   assert.equal(nodeSwitcherTrigger.textContent?.trim(), '');
   assert.equal(Boolean(screen.queryByTestId('rail-brand-button')), false);
 
-  // Verify unified order: Top Brand+NodeSwitcher -> Chat -> Team (agents) -> Projects (tasks) -> Quota -> lower New Terminal -> Pokédex.
+  // Verify unified order: Top Brand+NodeSwitcher -> Chat -> Workbench (tasks) -> Quota -> New Terminal -> Pokédex.
   const navButtons = within(rail)
     .getAllByRole('button')
     .map((btn) => btn.getAttribute('data-testid'));
   assert.deepEqual(navButtons, [
     'node-switcher-trigger',
     'rail-mode-chat',
-    'rail-mode-agents',
     'rail-mode-tasks',
     'rail-mode-quota',
     'rail-new-terminal',
@@ -494,12 +523,10 @@ test('SidebarActivityRail trims upper navigation to 3 core icons (Chat -> Team -
   assert.ok(switcherMenu.className.includes('left-[calc(100%+6px)]'));
   fireEvent.click(nodeSwitcherTrigger);
 
-  // Clicking Projects switches to tasks (ProjectSidebarRegion handles opening Kanban).
+  // Clicking Workbench switches to tasks (ProjectSidebarRegion handles opening Workbench panel).
   fireEvent.click(screen.getByTestId('rail-mode-tasks'));
   assert.equal(onSelectMode.mock.calls[0]?.[0], 'tasks');
 
-  fireEvent.click(screen.getByTestId('rail-mode-agents'));
-  assert.equal(onSelectMode.mock.calls[1]?.[0], 'agents');
   fireEvent.click(screen.getByTestId('rail-mode-quota'));
   assert.equal(onOpenQuotaBoard.mock.calls.length, 1);
   fireEvent.click(screen.getByTestId('rail-new-terminal'));
@@ -511,7 +538,7 @@ test('SidebarActivityRail trims upper navigation to 3 core icons (Chat -> Team -
   // Collapsed state shows the bottom-left `>>` expand button so the user can reopen the drawer in one click.
   rerender(
     <SidebarActivityRail
-      activeMode="agents"
+      activeMode="tasks"
       sidebarVisible={false}
       onSelectMode={onSelectMode}
       onNewTerminal={onNewTerminal}

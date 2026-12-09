@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 
-import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, beforeEach, test, vi } from 'vitest';
 
 import type { AgentRecord } from '@/modules/agents';
@@ -118,6 +118,11 @@ vi.mock('@/modules/tasks', () => ({
     registerWorkspaceActions: vi.fn(() => () => undefined),
   }),
   TaskFormModal: () => null,
+  TaskDetailDrawer: ({ task }: { task: { id: string; title: string } }) => (
+    <aside data-testid="task-detail-drawer" data-task-id={task.id}>
+      {task.title}
+    </aside>
+  ),
 }));
 
 vi.mock('@/modules/group-chat', async (importOriginal) => {
@@ -208,78 +213,25 @@ afterEach(() => {
   cleanup();
 });
 
-test('SidebarTaskList omits resident member avatar stacks and launch buttons while keeping "+ 成员" popover and AgentCreateModal', async () => {
+test('SidebarTaskList omits all inline hover action icons (chat/members/launch/edit) and delegates project management to TaskDetailDrawer', async () => {
   mockAgentsList.mockResolvedValue(makeJsonResponse({ agents: SAMPLE_AGENTS }));
 
-  render(
+  const { container } = render(
     <AgentsProvider>
       <SidebarTaskList projects={[]} selectedSession={null} searchFilter="" />
     </AgentsProvider>,
   );
 
-  await screen.findByTestId('project-members-trigger-proj-alpha');
-  // Resident member avatar stack & quick-launch CLI buttons are removed from clean project rows.
+  assert.ok(screen.getByText('FRIDAY 2.0 升级'));
+  // Zero resident member avatar stacks, zero hover action buttons (chat / members / check / edit / CLI launch).
   assert.equal(Boolean(screen.queryByTestId('project-member-avatars-proj-alpha')), false);
+  assert.equal(Boolean(screen.queryByTestId('project-members-trigger-proj-alpha')), false);
+  assert.equal(Boolean(screen.queryByTestId('project-group-chat-trigger-proj-alpha')), false);
+  assert.equal(container.querySelector('[data-task-actions]'), null);
   assert.equal(Boolean(screen.queryByRole('button', { name: /启动 AGY/ })), false);
 
-  // Open popover via "+ 成员" trigger and jump to "+ 新建人员" pre-bound to proj-alpha.
-  fireEvent.click(screen.getByTestId('project-members-trigger-proj-alpha'));
-  assert.ok(screen.getByTestId('project-members-popover-proj-alpha'));
-
-  fireEvent.click(screen.getByTestId('project-members-create-agent-proj-alpha'));
-  assert.equal(Boolean(screen.queryByTestId('project-members-popover-proj-alpha')), false);
-  const modal = screen.getByTestId('agent-create-modal');
-  assert.equal((within(modal).getByTestId('agent-create-project-proj-alpha') as HTMLInputElement).checked, true);
-});
-
-test('Project row and ProjectMembersPopover one-click project group chat buttons create/open project:<nodeId>:<taskId> channel', async () => {
-  mockAgentsList.mockResolvedValue(makeJsonResponse({ agents: SAMPLE_AGENTS }));
-  mockOpenProjectGroupChat.mockImplementation(async () =>
-    makeJsonResponse({
-      ok: true,
-      channel: {
-        id: 'project:local:proj-alpha',
-        kind: 'group',
-        title: 'FRIDAY 2.0 升级',
-        participants: [],
-        createdAt: '2026-12-05T09:30:00.000Z',
-        updatedAt: '2026-12-05T09:30:00.000Z',
-        lastMessageId: null,
-        lastMessagePreview: null,
-        lastMessageAt: null,
-        lastSenderName: null,
-        unreadCount: 0,
-      },
-    }),
-  );
-
-  render(
-    <AgentsProvider>
-      <SidebarTaskList projects={[]} selectedSession={null} searchFilter="" />
-    </AgentsProvider>,
-  );
-
-  // 1. Click project row quick "项目群" button.
-  const rowBtn = await screen.findByTestId('project-group-chat-trigger-proj-alpha');
-  await act(async () => {
-    fireEvent.click(rowBtn);
-  });
-  await waitFor(() => {
-    assert.equal(mockOpenProjectGroupChat.mock.calls.length, 1);
-    assert.equal(mockRefreshChannels.mock.calls.length, 1);
-    assert.equal(mockOpenGroupChat.mock.calls[0]?.[0], 'project:local:proj-alpha');
-  });
-
-  // 2. Click "项目群" inside ProjectMembersPopover.
-  fireEvent.click(screen.getByTestId('project-members-trigger-proj-alpha'));
-  const popoverBtn = screen.getByTestId('project-members-group-chat-proj-alpha');
-  await act(async () => {
-    fireEvent.click(popoverBtn);
-  });
-  await waitFor(() => {
-    assert.equal(mockOpenProjectGroupChat.mock.calls.length, 2);
-    assert.equal(mockRefreshChannels.mock.calls.length, 2);
-    assert.equal(mockOpenGroupChat.mock.calls[1]?.[0], 'project:local:proj-alpha');
-    assert.equal(Boolean(screen.queryByTestId('project-members-popover-proj-alpha')), false);
-  });
+  // Clicking the clean project row opens TaskDetailDrawer where members, group chat, and editing live.
+  fireEvent.click(screen.getByText('FRIDAY 2.0 升级'));
+  const drawer = screen.getByTestId('task-detail-drawer');
+  assert.equal(drawer.getAttribute('data-task-id'), 'proj-alpha');
 });

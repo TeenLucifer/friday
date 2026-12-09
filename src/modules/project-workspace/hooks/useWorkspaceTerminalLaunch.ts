@@ -81,7 +81,6 @@ export function useWorkspaceTerminalLaunch({
     handleSessionBound,
     handleOpenTerminalFile,
     openKanban,
-    openTeamBoard,
     openQuotaBoard,
     openPokedexBoard,
     openFilePanel,
@@ -552,7 +551,6 @@ export function useWorkspaceTerminalLaunch({
   useEffect(() => {
     return registerWorkspaceActions({
       openKanban,
-      openTeamBoard,
       openQuotaBoard,
       openPokedexBoard,
       openNewTerminal: openPlainShellTerminal,
@@ -571,7 +569,6 @@ export function useWorkspaceTerminalLaunch({
     openQuotaBoard,
     openTaskFile,
     openTaskSession,
-    openTeamBoard,
     registerWorkspaceActions,
     syncSessionTabTitle,
   ]);

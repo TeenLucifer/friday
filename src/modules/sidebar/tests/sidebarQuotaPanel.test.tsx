@@ -589,13 +589,12 @@ test('SidebarActivityRail opens QuotaBoard via onOpenQuotaBoard, highlights when
   const critDot = screen.getByTestId('rail-quota-alert-dot');
   assert.equal(critDot.getAttribute('data-severity'), 'critical');
   assert.ok(screen.getByTestId('rail-active-bar-quota'));
-  // Strict single-selection mutual exclusion: when quota-board is active, tasks/agents/pokedex are NOT active even if drawer is expanded.
+  // Strict single-selection mutual exclusion: when quota-board is active, tasks/pokedex are NOT active even if drawer is expanded.
   assert.equal(screen.getByTestId('rail-mode-quota').getAttribute('aria-pressed'), 'true');
   assert.equal(screen.getByTestId('rail-mode-tasks').getAttribute('aria-pressed'), 'false');
-  assert.equal(screen.getByTestId('rail-mode-agents').getAttribute('aria-pressed'), 'false');
+  assert.equal(screen.queryByTestId('rail-mode-agents'), null);
   assert.equal(screen.getByTestId('rail-open-pokedex').getAttribute('aria-pressed'), 'false');
   assert.equal(screen.queryByTestId('rail-active-bar-tasks'), null);
-  assert.equal(screen.queryByTestId('rail-active-bar-agents'), null);
   assert.equal(screen.queryByTestId('rail-active-bar-pokedex'), null);
 
   // Clicking Pokédex delegates to onOpenPokedexBoard; activating pokedex-board exclusively highlights rail-open-pokedex.
@@ -664,10 +663,6 @@ test('resolveActiveRailItem enforces strict single active item across pokedex, q
   assert.equal(
     resolveActiveRailItem({ activeDockPanel: 'groupChat', sidebarVisible: false, sidebarMode: 'tasks' }),
     'chat',
-  );
-  assert.equal(
-    resolveActiveRailItem({ activeDockPanel: 'team-board', sidebarVisible: false, sidebarMode: 'tasks' }),
-    'agents',
   );
   assert.equal(
     resolveActiveRailItem({ activeDockPanel: 'kanban', sidebarVisible: false, sidebarMode: 'chat' }),

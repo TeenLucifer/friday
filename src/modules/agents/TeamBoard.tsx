@@ -96,8 +96,21 @@ type DepartmentBoardSection = DepartmentMeta & {
   roleGroups: Array<[string, AgentRecord[]]>;
 };
 
+export type TeamBoardProps = {
+  /** When embedded inside the unified Workbench page, drops independent scroll container and top filter toolbar. */
+  embedded?: boolean;
+  /** External search query controlled by the unified Workbench topbar. */
+  externalSearchQuery?: string;
+  /** External node filter list controlled by the unified Workbench topbar (empty = all nodes). */
+  externalSelectedNodeIds?: string[];
+};
+
 /** Wide-screen FRIDAY 2.0 Team Board Dockview panel: single-row Linear-style toolbar, department & role sections, and minimalist agent cards. */
-function TeamBoard() {
+function TeamBoard({
+  embedded = false,
+  externalSearchQuery,
+  externalSelectedNodeIds,
+}: TeamBoardProps = {}) {
   const agentsCtx = useAgentsOptional();
   const groupChat = useGroupChatOptional();
   const busySessionIds = useBusySessionIdSetOptional();
@@ -204,14 +217,32 @@ function TeamBoard() {
     });
   }, [allAgents, nodes]);
 
-  const normalizedQuery = searchQuery.trim().toLowerCase();
-  const hasAnyFilter = deptFilter !== 'all' || statusFilter !== 'all' || normalizedQuery.length > 0;
+  const normalizedExternalNodeSet = useMemo(() => {
+    if (!externalSelectedNodeIds || externalSelectedNodeIds.length === 0) return null;
+    const set = new Set<string>();
+    for (const raw of externalSelectedNodeIds) {
+      set.add(normalizeNodeId(raw));
+    }
+    return set.size > 0 ? set : null;
+  }, [externalSelectedNodeIds]);
+
+  const effectiveSearchQuery = externalSearchQuery !== undefined ? externalSearchQuery : searchQuery;
+  const normalizedQuery = effectiveSearchQuery.trim().toLowerCase();
+  const hasAnyFilter =
+    normalizedExternalNodeSet !== null
+    || (!embedded && deptFilter !== 'all')
+    || (!embedded && statusFilter !== 'all')
+    || normalizedQuery.length > 0;
 
   const matchesFilters = (agent: AgentRecord): boolean => {
     const nid = normalizeNodeId(agent.nodeId);
-    if (deptFilter !== 'all' && nid !== deptFilter) return false;
+    if (normalizedExternalNodeSet !== null) {
+      if (!normalizedExternalNodeSet.has(nid)) return false;
+    } else if (!embedded && deptFilter !== 'all' && nid !== deptFilter) {
+      return false;
+    }
 
-    if (statusFilter !== 'all') {
+    if (!embedded && statusFilter !== 'all') {
       const st = resolveAgentLiveStatus(agent, busySessionIds);
       if (st !== statusFilter) return false;
     }
@@ -235,7 +266,7 @@ function TeamBoard() {
     for (const task of agent.assignedTasks ?? []) {
       fields.push(task.title);
     }
-    return matchesAnyFuzzyField(fields, searchQuery);
+    return matchesAnyFuzzyField(fields, effectiveSearchQuery);
   };
 
   const departmentSections = useMemo<DepartmentBoardSection[]>(() => {
@@ -270,9 +301,11 @@ function TeamBoard() {
     };
 
     const targetDepts =
-      deptFilter === 'all'
-        ? departments
-        : departments.filter((dept) => dept.nodeId === deptFilter);
+      normalizedExternalNodeSet !== null
+        ? departments.filter((dept) => normalizedExternalNodeSet.has(dept.nodeId))
+        : !embedded && deptFilter !== 'all'
+          ? departments.filter((dept) => dept.nodeId === deptFilter)
+          : departments;
 
     const sections: DepartmentBoardSection[] = [];
 
@@ -320,10 +353,17 @@ function TeamBoard() {
     busySessionIds,
     departments,
     deptFilter,
+    embedded,
+    normalizedExternalNodeSet,
     normalizedQuery,
     statusFilter,
     templateSortOrderByRole,
   ]);
+
+  const totalActiveAgentsCount = useMemo(
+    () => departmentSections.reduce((sum, section) => sum + section.totalActive, 0),
+    [departmentSections],
+  );
 
   const archivedAgents = useMemo(
     () =>
@@ -331,12 +371,16 @@ function TeamBoard() {
         .filter((agent) => agent.status === 'archived' && matchesFilters(agent))
         .sort((a, b) => a.name.localeCompare(b.name, 'zh-CN')),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [allAgents, busySessionIds, departments, deptFilter, normalizedQuery, statusFilter],
+    [allAgents, busySessionIds, departments, deptFilter, embedded, normalizedExternalNodeSet, normalizedQuery, statusFilter],
   );
 
   const openCreateModalForRole = (roleName: string | null, nodeId: string | null = null) => {
+    const singleExternalNode =
+      normalizedExternalNodeSet && normalizedExternalNodeSet.size === 1
+        ? Array.from(normalizedExternalNodeSet)[0] ?? null
+        : null;
     setCreateDefaultRole(roleName);
-    setCreateDefaultNodeId(nodeId ?? (deptFilter !== 'all' ? deptFilter : null));
+    setCreateDefaultNodeId(nodeId ?? singleExternalNode ?? (deptFilter !== 'all' ? deptFilter : null));
     setCreateModalOpen(true);
   };
 
@@ -477,6 +521,12 @@ function TeamBoard() {
         proj.projectStatus !== 'archived'
         && !archivedProjectKeys.has(`${normalizeNodeId(proj.projectNodeId)}:${proj.projectId}`),
     );
+    const isCoordinator = agent.id === '_friday' || agent.role === '总控';
+    const isIdleUnassigned =
+      !isArchivedCard
+      && agent.status !== 'archived'
+      && !isCoordinator
+      && activeProjects.length === 0;
     const visibleProjects = activeProjects.slice(0, MAX_VISIBLE_PROJECTS);
     const hiddenProjectCount = Math.max(0, activeProjects.length - visibleProjects.length);
     const cardKey = getAgentKey(agent);
@@ -531,6 +581,15 @@ function TeamBoard() {
               >
                 <LLMProviderLogo provider={provider} className="h-3 w-3 shrink-0" />
               </span>
+              {isIdleUnassigned && (
+                <span
+                  data-testid={`team-card-idle-badge-${agent.id}`}
+                  title="当前未绑定活跃项目"
+                  className="shrink-0 rounded-[2px] border border-border/70 bg-muted/60 px-1 py-0.5 text-[9px] font-medium leading-none text-muted-foreground/85"
+                >
+                  空闲
+                </span>
+              )}
             </div>
           </div>
 
@@ -692,98 +751,141 @@ function TeamBoard() {
   return (
     <div
       data-testid="team-board"
-      className="flex h-full min-h-0 flex-col overflow-hidden bg-background"
+      data-embedded={embedded ? 'true' : 'false'}
+      className={
+        embedded
+          ? 'flex w-full flex-col'
+          : 'flex h-full min-h-0 flex-col overflow-hidden bg-background'
+      }
     >
-      {/* Clean Linear-style Single-Row Top Toolbar */}
-      <header className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border bg-card/60 px-4 py-2">
-        {/* Left: Department segmented toggle + compact status select + search */}
-        <div className="flex flex-wrap items-center gap-2">
-          <div
-            role="group"
-            aria-label="按部门筛选"
-            className="inline-flex h-7 items-center rounded-md border border-input bg-background p-0.5 text-xs"
-          >
+      {embedded ? (
+        <div
+          data-testid="team-embedded-header"
+          className="mb-3 flex flex-wrap items-center justify-between gap-2"
+        >
+          <div className="flex items-center gap-2">
+            <h2 className="text-sm font-semibold text-foreground">团队</h2>
+            <span
+              data-testid="team-embedded-count"
+              className="font-pixel rounded-sm bg-muted px-1.5 py-0.5 text-[9px] tabular-nums text-muted-foreground"
+            >
+              {totalActiveAgentsCount}
+            </span>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
-              data-testid="team-filter-dept-all"
-              aria-pressed={deptFilter === 'all'}
-              onClick={() => setDeptFilter('all')}
-              className={`h-full rounded px-2 font-medium transition-colors ${
-                deptFilter === 'all'
-                  ? 'bg-primary/15 text-foreground'
-                  : 'text-muted-foreground hover:text-foreground'
-              }`}
+              data-testid="team-board-templates-button"
+              onClick={() => openTemplatesModal('global', null, false)}
+              className="inline-flex h-7 items-center gap-1 rounded-md border border-border bg-background px-2 text-xs font-medium text-muted-foreground transition-colors hover:border-primary/50 hover:text-foreground"
             >
-              全部
+              <FileCode2 className="h-3.5 w-3.5" />
+              <span>提示词模板</span>
             </button>
-            {departments.map((dept) => (
+
+            <button
+              type="button"
+              data-testid="team-board-create-button"
+              onClick={() => openCreateModalForRole(null)}
+              className="friday-pixel-btn inline-flex h-7 items-center gap-1 bg-primary/90 px-2.5 text-xs font-medium text-primary-foreground transition-colors hover:bg-primary"
+            >
+              <PixelPlusIcon className="h-3 w-3" />
+              <span>新建人员</span>
+            </button>
+          </div>
+        </div>
+      ) : (
+        /* Clean Linear-style Single-Row Top Toolbar */
+        <header className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border bg-card/60 px-4 py-2">
+          {/* Left: Department segmented toggle + compact status select + search */}
+          <div className="flex flex-wrap items-center gap-2">
+            <div
+              role="group"
+              aria-label="按部门筛选"
+              className="inline-flex h-7 items-center rounded-md border border-input bg-background p-0.5 text-xs"
+            >
               <button
-                key={dept.nodeId}
                 type="button"
-                data-testid={`team-filter-dept-${dept.nodeId}`}
-                aria-pressed={deptFilter === dept.nodeId}
-                onClick={() => setDeptFilter(dept.nodeId)}
-                className={`inline-flex h-full items-center gap-1 rounded px-2 font-medium transition-colors ${
-                  deptFilter === dept.nodeId
+                data-testid="team-filter-dept-all"
+                aria-pressed={deptFilter === 'all'}
+                onClick={() => setDeptFilter('all')}
+                className={`h-full rounded px-2 font-medium transition-colors ${
+                  deptFilter === 'all'
                     ? 'bg-primary/15 text-foreground'
                     : 'text-muted-foreground hover:text-foreground'
                 }`}
               >
-                <PixelPokeBallIcon className="h-3 w-3 shrink-0" />
-                <span className="max-w-[130px] truncate">{dept.label}</span>
+                全部
               </button>
-            ))}
-          </div>
+              {departments.map((dept) => (
+                <button
+                  key={dept.nodeId}
+                  type="button"
+                  data-testid={`team-filter-dept-${dept.nodeId}`}
+                  aria-pressed={deptFilter === dept.nodeId}
+                  onClick={() => setDeptFilter(dept.nodeId)}
+                  className={`inline-flex h-full items-center gap-1 rounded px-2 font-medium transition-colors ${
+                    deptFilter === dept.nodeId
+                      ? 'bg-primary/15 text-foreground'
+                      : 'text-muted-foreground hover:text-foreground'
+                  }`}
+                >
+                  <PixelPokeBallIcon className="h-3 w-3 shrink-0" />
+                  <span className="max-w-[130px] truncate">{dept.label}</span>
+                </button>
+              ))}
+            </div>
 
-          <FridaySelect
-            ariaLabel="按状态筛选"
-            data-testid="team-filter-status-select"
-            size="sm"
-            value={statusFilter}
-            options={STATUS_FILTER_OPTIONS}
-            onChange={(nextValue) => setStatusFilter(nextValue as StatusFilter)}
-            className="min-w-[92px]"
-          />
-
-          <div className="relative">
-            <PixelSearchIcon className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
-            <input
-              type="text"
-              data-testid="team-board-search-input"
-              value={searchQuery}
-              onChange={(event) => setSearchQuery(event.target.value)}
-              placeholder="搜索人员、职能、项目…"
-              className="h-7 w-40 rounded-md border border-input bg-background pl-8 pr-2 text-xs text-foreground placeholder:text-muted-foreground/60 focus:border-primary focus:outline-none sm:w-52"
+            <FridaySelect
+              ariaLabel="按状态筛选"
+              data-testid="team-filter-status-select"
+              size="sm"
+              value={statusFilter}
+              options={STATUS_FILTER_OPTIONS}
+              onChange={(nextValue) => setStatusFilter(nextValue as StatusFilter)}
+              className="min-w-[92px]"
             />
+
+            <div className="relative">
+              <PixelSearchIcon className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
+              <input
+                type="text"
+                data-testid="team-board-search-input"
+                value={searchQuery}
+                onChange={(event) => setSearchQuery(event.target.value)}
+                placeholder="搜索人员、职能、项目…"
+                className="h-7 w-40 rounded-md border border-input bg-background pl-8 pr-2 text-xs text-foreground placeholder:text-muted-foreground/60 focus:border-primary focus:outline-none sm:w-52"
+              />
+            </div>
           </div>
-        </div>
 
-        {/* Right: Templates + +Member */}
-        <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            data-testid="team-board-templates-button"
-            onClick={() => openTemplatesModal('global', null, false)}
-            className="inline-flex h-7 items-center gap-1 rounded-md border border-border bg-background px-2 text-xs font-medium text-muted-foreground transition-colors hover:border-primary/50 hover:text-foreground"
-          >
-            <FileCode2 className="h-3.5 w-3.5" />
-            <span>模板</span>
-          </button>
+          {/* Right: Templates + +Member */}
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              data-testid="team-board-templates-button"
+              onClick={() => openTemplatesModal('global', null, false)}
+              className="inline-flex h-7 items-center gap-1 rounded-md border border-border bg-background px-2 text-xs font-medium text-muted-foreground transition-colors hover:border-primary/50 hover:text-foreground"
+            >
+              <FileCode2 className="h-3.5 w-3.5" />
+              <span>模板</span>
+            </button>
 
-          <button
-            type="button"
-            data-testid="team-board-create-button"
-            onClick={() => openCreateModalForRole(null)}
-            className="friday-pixel-btn inline-flex h-7 items-center gap-1 bg-primary/90 px-2.5 text-xs font-medium text-primary-foreground transition-colors hover:bg-primary"
-          >
-            <PixelPlusIcon className="h-3 w-3" />
-            <span>人员</span>
-          </button>
-        </div>
-      </header>
+            <button
+              type="button"
+              data-testid="team-board-create-button"
+              onClick={() => openCreateModalForRole(null)}
+              className="friday-pixel-btn inline-flex h-7 items-center gap-1 bg-primary/90 px-2.5 text-xs font-medium text-primary-foreground transition-colors hover:bg-primary"
+            >
+              <PixelPlusIcon className="h-3 w-3" />
+              <span>人员</span>
+            </button>
+          </div>
+        </header>
+      )}
 
       {/* Main Department -> Role Card Wall */}
-      <div className="min-h-0 flex-1 overflow-y-auto px-5 py-4">
+      <div className={embedded ? '' : 'min-h-0 flex-1 overflow-y-auto px-5 py-4'}>
         {isLoading && departmentSections.length === 0 && archivedAgents.length === 0 ? (
           <div className="flex h-40 items-center justify-center text-xs text-muted-foreground">
             正在加载团队成员…

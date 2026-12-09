@@ -20,6 +20,7 @@ import {
 } from '@/modules/tasks/context/TasksContext';
 import {
   BOARD_COLUMNS,
+  PROJECT_BOARD_COLUMNS,
   bindTaskMember,
   closeWorkbenchTask,
   compareGroupedAgents,
@@ -312,6 +313,16 @@ export default function TaskDetailDrawer({
   );
 
   const statusSelectOptions = useMemo<FridaySelectOption[]>(() => {
+    if (isTopLevelProject) {
+      const projectOptions: FridaySelectOption[] = PROJECT_BOARD_COLUMNS.map((col) => ({
+        value: col.status,
+        label: col.title,
+      }));
+      if (!isFriday || safeStatus === 'archived' || safeStatus === 'done') {
+        projectOptions.push({ value: 'archived', label: '已归档' });
+      }
+      return projectOptions;
+    }
     const base: FridaySelectOption[] = BOARD_COLUMNS.map((col) => ({
       value: col.status,
       label: col.title,
@@ -320,7 +331,10 @@ export default function TaskDetailDrawer({
       base.push({ value: 'archived', label: '已归档' });
     }
     return base;
-  }, [safeStatus]);
+  }, [isFriday, isTopLevelProject, safeStatus]);
+
+  const effectiveDrawerStatus: BoardTaskStatus =
+    isTopLevelProject && safeStatus === 'done' ? 'archived' : safeStatus;
 
   const subtaskStatusOptions = useMemo<FridaySelectOption[]>(
     () => BOARD_COLUMNS.map((col) => ({ value: col.status, label: col.title })),
@@ -792,7 +806,7 @@ export default function TaskDetailDrawer({
               ariaLabel="切换详情状态"
               data-testid="drawer-status-select"
               size="sm"
-              value={safeStatus}
+              value={effectiveDrawerStatus}
               options={statusSelectOptions}
               onChange={(nextValue) => void onUpdateTaskStatus(task.id, nextValue as BoardTaskStatus)}
             />
@@ -987,7 +1001,7 @@ export default function TaskDetailDrawer({
             }}
             onCancelClosePanel={() => setClosePanelOpen(false)}
             onCloseProject={(mode) => void handleCloseProject(mode)}
-            onRestoreArchived={(id) => void onUpdateTaskStatus(id, 'done')}
+            onRestoreArchived={(id) => void onUpdateTaskStatus(id, 'in_progress')}
           />
         )}
       </aside>

@@ -7,7 +7,6 @@ import {
   GROUP_CHAT_PANEL_ID,
   POKEDEX_BOARD_PANEL_ID,
   QUOTA_BOARD_PANEL_ID,
-  TEAM_BOARD_PANEL_ID,
   type FileDockParams,
   type TerminalDockParams,
 } from '@/modules/project-workspace/WorkspaceDockPanels';
@@ -41,7 +40,7 @@ import type {
 } from '@/shared/types';
 import { resolveSessionProvider } from '@/shared/utils';
 
-export type SingletonDockPanelKey = 'kanban' | 'team-board' | 'quota-board' | 'pokedex-board' | 'groupChat';
+export type SingletonDockPanelKey = 'kanban' | 'quota-board' | 'pokedex-board' | 'groupChat';
 
 type SingletonDockPanelSpec = {
   id: string;
@@ -52,13 +51,7 @@ type SingletonDockPanelSpec = {
 };
 
 export const SINGLETON_DOCK_PANELS: Record<SingletonDockPanelKey, SingletonDockPanelSpec> = {
-  kanban: { id: KANBAN_PANEL_ID, component: 'kanban', title: '任务看板' },
-  'team-board': {
-    id: TEAM_BOARD_PANEL_ID,
-    component: 'team-board',
-    tabComponent: 'team-board',
-    title: '团队看板',
-  },
+  kanban: { id: KANBAN_PANEL_ID, component: 'kanban', title: '工作台' },
   'quota-board': {
     id: QUOTA_BOARD_PANEL_ID,
     component: 'quota-board',
@@ -660,7 +653,6 @@ export function useDockviewPanelManager({
   }, []);
 
   const openKanban = useCallback(() => openSingletonPanel('kanban'), [openSingletonPanel]);
-  const openTeamBoard = useCallback(() => openSingletonPanel('team-board'), [openSingletonPanel]);
   const openQuotaBoard = useCallback(() => openSingletonPanel('quota-board'), [openSingletonPanel]);
   const openPokedexBoard = useCallback(() => openSingletonPanel('pokedex-board'), [openSingletonPanel]);
   const openGroupChat = useCallback(() => openSingletonPanel('groupChat'), [openSingletonPanel]);
@@ -1038,7 +1030,6 @@ export function useDockviewPanelManager({
     handleSessionBound,
     handleOpenTerminalFile,
     openKanban,
-    openTeamBoard,
     openQuotaBoard,
     openPokedexBoard,
     openGroupChat,

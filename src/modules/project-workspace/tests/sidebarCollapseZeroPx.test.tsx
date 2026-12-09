@@ -7,7 +7,6 @@ import { resetUserPreferences, writeUserPreference } from '@/shared/userSettings
 
 const mockOpenGroupChat = vi.fn();
 const mockOpenKanban = vi.fn();
-const mockOpenTeamBoard = vi.fn();
 const mockOpenQuotaBoard = vi.fn();
 const mockOpenPokedexBoard = vi.fn();
 const mockOpenNewTerminal = vi.fn();
@@ -32,7 +31,6 @@ vi.mock('@/modules/tasks', () => ({
     openRepoDrawer: mockOpenRepoDrawer,
     workspaceActions: {
       openKanban: mockOpenKanban,
-      openTeamBoard: mockOpenTeamBoard,
       openQuotaBoard: mockOpenQuotaBoard,
       openPokedexBoard: mockOpenPokedexBoard,
       openNewTerminal: mockOpenNewTerminal,
@@ -96,7 +94,6 @@ vi.mock('@/modules/sidebar', async (importOriginal) => {
 beforeEach(() => {
   mockOpenGroupChat.mockReset();
   mockOpenKanban.mockReset();
-  mockOpenTeamBoard.mockReset();
   mockOpenQuotaBoard.mockReset();
   mockOpenNewTerminal.mockReset();
   mockOpenRepoDrawer.mockReset();
@@ -239,36 +236,17 @@ test('Activity Rail supports VS Code re-click-to-collapse, auto-expand on Search
   expect(screen.queryByTestId('rail-active-bar-tasks')).toBeNull();
   expect(screen.queryByTestId('rail-active-bar-quota')).toBeNull();
 
-  // Clicking Team (agents) icon while collapsed expands drawer, switches to agents mode, and opens TeamBoard.
-  fireEvent.click(screen.getByTestId('rail-mode-agents'));
-  expect(drawer.getAttribute('data-collapsed')).toBe('false');
-  expect(inner.getAttribute('data-mode')).toBe('agents');
-  expect(screen.getByTestId('rail-active-bar-agents')).toBeTruthy();
-  expect(mockOpenTeamBoard).toHaveBeenCalledTimes(1);
-
-  // If Dockview is showing another panel (e.g. 'groupChat'), clicking Team focuses TeamBoard instead of collapsing.
-  fireEvent.click(screen.getByTestId('rail-mode-agents'));
-  expect(drawer.getAttribute('data-collapsed')).toBe('false');
-  expect(mockOpenTeamBoard).toHaveBeenCalledTimes(2);
-
-  // Once Dockview switches to 'team-board', re-clicking Team icon collapses the drawer while keeping only Team active.
+  // Unified 'kanban' (Workbench) Dockview tab syncs drawer mode to 'tasks' and highlights rail-mode-tasks.
+  expect(screen.queryByTestId('rail-mode-agents')).toBeNull();
   act(() => {
-    window.dispatchEvent(new CustomEvent('workbench:active-dock-panel', { detail: { component: 'team-board' } }));
+    window.dispatchEvent(new CustomEvent('workbench:active-dock-panel', { detail: { component: 'kanban' } }));
   });
-  fireEvent.click(screen.getByTestId('rail-mode-agents'));
-  expect(drawer.getAttribute('data-collapsed')).toBe('true');
-  expect(screen.getByTestId('rail-active-bar-agents')).toBeTruthy();
+  expect(inner.getAttribute('data-mode')).toBe('tasks');
+  expect(screen.getByTestId('rail-active-bar-tasks')).toBeTruthy();
   expect(screen.queryByTestId('rail-active-bar-chat')).toBeNull();
-  expect(screen.queryByTestId('rail-active-bar-tasks')).toBeNull();
   expect(screen.queryByTestId('rail-active-bar-quota')).toBeNull();
 
-  // Switching middle Dockview tab to 'team-board' syncs drawer mode back to 'agents'.
-  act(() => {
-    window.dispatchEvent(new CustomEvent('workbench:active-dock-panel', { detail: { component: 'team-board' } }));
-  });
-  expect(inner.getAttribute('data-mode')).toBe('agents');
-
-  // Activity Rail omits the standalone Search button (pure 3 core nav icons: Chat / Team / Projects).
+  // Activity Rail omits the standalone Search button (pure core nav icons: Chat / Workbench / Quota / Terminal / Pokédex).
   expect(screen.queryByTestId('rail-toggle-search')).toBeNull();
   expect(screen.queryByTestId('rail-action-search')).toBeNull();
 
@@ -286,16 +264,21 @@ test('Activity Rail supports VS Code re-click-to-collapse, auto-expand on Search
   fireEvent.click(screen.getByTestId('sidebar-inline-search-toggle'));
   expect(inner.getAttribute('data-search-expanded')).toBe('true');
 
-  // Standalone Kanban icon is merged into Projects: clicking rail-mode-tasks opens Projects drawer AND calls openKanban().
+  // Standalone Kanban icon is merged into Workbench: when activeDockPanel is already 'kanban', re-clicking collapses drawer.
   expect(screen.queryByTestId('rail-open-kanban')).toBeNull();
   fireEvent.click(screen.getByTestId('rail-mode-tasks'));
-  expect(inner.getAttribute('data-mode')).toBe('tasks');
-  expect(mockOpenKanban).toHaveBeenCalledTimes(2);
+  expect(drawer.getAttribute('data-collapsed')).toBe('true');
 
-  // When on Projects drawer while right pane is on 'terminal', clicking Projects focuses Kanban instead of collapsing.
+  // When on terminal while collapsed, clicking Workbench expands drawer AND calls openKanban().
   act(() => {
     window.dispatchEvent(new CustomEvent('workbench:active-dock-panel', { detail: { component: 'terminal' } }));
   });
+  fireEvent.click(screen.getByTestId('rail-mode-tasks'));
+  expect(drawer.getAttribute('data-collapsed')).toBe('false');
+  expect(inner.getAttribute('data-mode')).toBe('tasks');
+  expect(mockOpenKanban).toHaveBeenCalledTimes(2);
+
+  // Re-clicking Workbench while right pane is still on 'terminal' focuses Workbench instead of collapsing.
   fireEvent.click(screen.getByTestId('rail-mode-tasks'));
   expect(drawer.getAttribute('data-collapsed')).toBe('false');
   expect(mockOpenKanban).toHaveBeenCalledTimes(3);
@@ -318,20 +301,18 @@ test('Activity Rail supports VS Code re-click-to-collapse, auto-expand on Search
   expect(screen.getByTestId('rail-active-bar-quota')).toBeTruthy();
   expect(screen.queryByTestId('rail-active-bar-tasks')).toBeNull();
   expect(screen.queryByTestId('rail-active-bar-chat')).toBeNull();
-  expect(screen.queryByTestId('rail-active-bar-agents')).toBeNull();
   expect(screen.getByTestId('rail-mode-tasks').getAttribute('aria-pressed')).toBe('false');
   expect(screen.getByTestId('rail-mode-chat').getAttribute('aria-pressed')).toBe('false');
-  expect(screen.getByTestId('rail-mode-agents').getAttribute('aria-pressed')).toBe('false');
   expect(drawer.getAttribute('data-collapsed')).toBe(drawerCollapsedBeforeQuota);
   expect(inner.getAttribute('data-mode')).toBe(drawerModeBeforeQuota);
 
-  // Clicking Projects while on quota-board (with drawer already in 'tasks' mode) focuses Kanban ONCE without collapsing drawer.
+  // Clicking Workbench while on quota-board (with drawer already in 'tasks' mode) focuses Workbench ONCE without collapsing drawer.
   const kanbanCallsBefore = mockOpenKanban.mock.calls.length;
   fireEvent.click(screen.getByTestId('rail-mode-tasks'));
   expect(drawer.getAttribute('data-collapsed')).toBe('false');
   expect(mockOpenKanban).toHaveBeenCalledTimes(kanbanCallsBefore + 1);
 
-  // Same guarantee for Chat & Team: when drawer is on 'chat' and right pane switches to 'quota-board',
+  // Same guarantee for Chat: when drawer is on 'chat' and right pane switches to 'quota-board',
   // clicking Chat re-focuses GroupChat without collapsing drawer.
   act(() => {
     window.dispatchEvent(new CustomEvent('workbench:active-dock-panel', { detail: { component: 'groupChat' } }));
@@ -347,23 +328,11 @@ test('Activity Rail supports VS Code re-click-to-collapse, auto-expand on Search
   expect(drawer.getAttribute('data-collapsed')).toBe('false');
   expect(mockOpenGroupChat).toHaveBeenCalledTimes(groupChatCallsBefore + 1);
 
-  // And for Team: drawer on 'agents', right pane on 'quota-board' -> clicking Team re-focuses TeamBoard without collapsing.
-  act(() => {
-    window.dispatchEvent(new CustomEvent('workbench:active-dock-panel', { detail: { component: 'team-board' } }));
-  });
-  expect(inner.getAttribute('data-mode')).toBe('agents');
-  act(() => {
-    window.dispatchEvent(new CustomEvent('workbench:active-dock-panel', { detail: { component: 'quota-board' } }));
-  });
-  expect(screen.getByTestId('rail-active-bar-quota')).toBeTruthy();
-  expect(screen.queryByTestId('rail-active-bar-agents')).toBeNull();
-  const teamBoardCallsBefore = mockOpenTeamBoard.mock.calls.length;
-  fireEvent.click(screen.getByTestId('rail-mode-agents'));
-  expect(drawer.getAttribute('data-collapsed')).toBe('false');
-  expect(mockOpenTeamBoard).toHaveBeenCalledTimes(teamBoardCallsBefore + 1);
-
   // Clicking Pokédex opens the standalone 'pokedex-board' tab without altering drawer state,
-  // highlights ONLY rail-open-pokedex when active, and clicking Team re-focuses TeamBoard without collapsing.
+  // highlights ONLY rail-open-pokedex when active, and clicking Workbench focuses Workbench without collapsing.
+  act(() => {
+    window.dispatchEvent(new CustomEvent('workbench:active-dock-panel', { detail: { component: 'kanban' } }));
+  });
   const drawerCollapsedBeforePokedex = drawer.getAttribute('data-collapsed');
   const drawerModeBeforePokedex = inner.getAttribute('data-mode');
   fireEvent.click(screen.getByTestId('rail-open-pokedex'));
@@ -377,15 +346,15 @@ test('Activity Rail supports VS Code re-click-to-collapse, auto-expand on Search
   expect(screen.getByTestId('rail-active-bar-pokedex')).toBeTruthy();
   expect(screen.getByTestId('rail-open-pokedex').getAttribute('aria-pressed')).toBe('true');
   expect(screen.queryByTestId('rail-active-bar-quota')).toBeNull();
-  expect(screen.queryByTestId('rail-active-bar-agents')).toBeNull();
   expect(screen.queryByTestId('rail-active-bar-chat')).toBeNull();
   expect(screen.queryByTestId('rail-active-bar-tasks')).toBeNull();
   expect(drawer.getAttribute('data-collapsed')).toBe(drawerCollapsedBeforePokedex);
   expect(inner.getAttribute('data-mode')).toBe(drawerModeBeforePokedex);
 
-  fireEvent.click(screen.getByTestId('rail-mode-agents'));
+  const kanbanBeforeFromPokedex = mockOpenKanban.mock.calls.length;
+  fireEvent.click(screen.getByTestId('rail-mode-tasks'));
   expect(drawer.getAttribute('data-collapsed')).toBe('false');
-  expect(mockOpenTeamBoard).toHaveBeenCalledTimes(teamBoardCallsBefore + 2);
+  expect(mockOpenKanban).toHaveBeenCalledTimes(kanbanBeforeFromPokedex + 1);
 });
 
 test('Opening a panel from Home shortcut buttons auto-expands the matching left drawer mode', () => {

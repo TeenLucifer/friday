@@ -6,6 +6,7 @@ import { PokemonAvatar } from '@/modules/group-chat';
 import { useNodes } from '@/modules/nodes';
 import {
   BOARD_COLUMNS,
+  PROJECT_BOARD_COLUMNS,
   bindTaskMember,
   compareGroupedAgents,
   fetchAllAgents,
@@ -71,9 +72,14 @@ export default function TaskFormModal({
   const [title, setTitle] = useState(initialTask?.title ?? '');
   const [slug, setSlug] = useState(initialTask?.id ?? '');
   const [parentId, setParentId] = useState<string>(initialTask?.parentId ?? defaultParentId ?? '');
-  const [status, setStatus] = useState<BoardTaskStatus>(
-    normalizeBoardTaskStatus(initialTask?.status ?? defaultStatus),
-  );
+  const [status, setStatus] = useState<BoardTaskStatus>(() => {
+    const normalized = normalizeBoardTaskStatus(initialTask?.status ?? defaultStatus);
+    const initialIsTopLevel = !(initialTask?.parentId ?? defaultParentId);
+    if (initialIsTopLevel && normalized === 'done') {
+      return initialTask ? 'archived' : 'in_progress';
+    }
+    return normalized;
+  });
   const [repos, setRepos] = useState<string[]>(() => {
     if (initialTask) return initialTask.repos;
     if (defaultParentId) {
@@ -103,7 +109,8 @@ export default function TaskFormModal({
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
 
-  const isCreatingProject = !isEditing && !parentId;
+  const isTopLevelProject = !parentId;
+  const isCreatingProject = !isEditing && isTopLevelProject;
 
   useEffect(() => {
     if (!isCreatingProject || (availableAgents && availableAgents.length > 0)) return;
@@ -154,6 +161,16 @@ export default function TaskFormModal({
   );
 
   const statusSelectOptions = useMemo<readonly FridaySelectOption[]>(() => {
+    if (isTopLevelProject) {
+      const projectOptions: FridaySelectOption[] = PROJECT_BOARD_COLUMNS.map((col) => ({
+        value: col.status,
+        label: col.title,
+      }));
+      if (!isFriday) {
+        projectOptions.push({ value: 'archived', label: '已归档' });
+      }
+      return projectOptions;
+    }
     const base: FridaySelectOption[] = BOARD_COLUMNS.map((col) => ({
       value: col.status,
       label: col.title,
@@ -162,7 +179,10 @@ export default function TaskFormModal({
       base.push({ value: 'archived', label: '已归档' });
     }
     return base;
-  }, [isEditing, isFriday]);
+  }, [isEditing, isFriday, isTopLevelProject]);
+
+  const effectiveStatus: BoardTaskStatus =
+    isTopLevelProject && status === 'done' ? 'in_progress' : status;
 
   const parentSelectOptions = useMemo<readonly FridaySelectOption[]>(
     () => [
@@ -244,7 +264,7 @@ export default function TaskFormModal({
         ...(isEditing ? {} : { id: slug.trim() || undefined, goal: goal.trim() || undefined }),
         ...(canSelectParent ? { parentId: parentId.trim() || null } : {}),
         title: title.trim(),
-        status,
+        status: effectiveStatus,
         repos,
       });
 
@@ -345,7 +365,7 @@ export default function TaskFormModal({
                 ariaLabel="状态"
                 data-testid="task-form-status-select"
                 size="md"
-                value={status}
+                value={effectiveStatus}
                 options={statusSelectOptions}
                 onChange={(nextValue) => setStatus(nextValue as BoardTaskStatus)}
                 className="w-full"
