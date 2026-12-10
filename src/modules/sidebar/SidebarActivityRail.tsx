@@ -120,7 +120,6 @@ export type SidebarActivityRailProps = {
   activeMode: SidebarMode | string;
   sidebarVisible: boolean;
   activeDockPanel?: string | null;
-  lowestQuotaPercent?: number | null;
   onSelectMode: (mode: SidebarMode) => void;
   onOpenQuotaBoard?: () => void;
   onOpenPokedexBoard?: () => void;

@@ -574,7 +574,6 @@ test('SidebarActivityRail opens QuotaBoard via onOpenQuotaBoard, highlights when
       activeMode="tasks"
       sidebarVisible={false}
       activeDockPanel={null}
-      lowestQuotaPercent={null}
       onSelectMode={onSelectMode}
       onOpenQuotaBoard={onOpenQuotaBoard}
       onOpenPokedexBoard={onOpenPokedexBoard}
@@ -596,7 +595,6 @@ test('SidebarActivityRail opens QuotaBoard via onOpenQuotaBoard, highlights when
       activeMode="tasks"
       sidebarVisible={false}
       activeDockPanel="groupChat"
-      lowestQuotaPercent={20}
       onSelectMode={onSelectMode}
       onOpenQuotaBoard={onOpenQuotaBoard}
       onOpenPokedexBoard={onOpenPokedexBoard}
@@ -613,7 +611,6 @@ test('SidebarActivityRail opens QuotaBoard via onOpenQuotaBoard, highlights when
       activeMode="tasks"
       sidebarVisible={false}
       activeDockPanel="quota-board"
-      lowestQuotaPercent={19}
       onSelectMode={onSelectMode}
       onOpenQuotaBoard={onOpenQuotaBoard}
       onOpenPokedexBoard={onOpenPokedexBoard}
@@ -630,7 +627,6 @@ test('SidebarActivityRail opens QuotaBoard via onOpenQuotaBoard, highlights when
       activeMode="tasks"
       sidebarVisible
       activeDockPanel="quota-board"
-      lowestQuotaPercent={8}
       onSelectMode={onSelectMode}
       onOpenQuotaBoard={onOpenQuotaBoard}
       onOpenPokedexBoard={onOpenPokedexBoard}
@@ -658,7 +654,6 @@ test('SidebarActivityRail opens QuotaBoard via onOpenQuotaBoard, highlights when
       activeMode="tasks"
       sidebarVisible
       activeDockPanel="pokedex-board"
-      lowestQuotaPercent={8}
       onSelectMode={onSelectMode}
       onOpenQuotaBoard={onOpenQuotaBoard}
       onOpenPokedexBoard={onOpenPokedexBoard}
@@ -678,7 +673,6 @@ test('SidebarActivityRail opens QuotaBoard via onOpenQuotaBoard, highlights when
       activeMode="tasks"
       sidebarVisible
       activeDockPanel="quota-board"
-      lowestQuotaPercent={8}
       onSelectMode={onSelectMode}
       onOpenQuotaBoard={onOpenQuotaBoard}
       onOpenPokedexBoard={onOpenPokedexBoard}

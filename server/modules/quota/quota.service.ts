@@ -27,7 +27,6 @@ import type {
 const DEFAULT_CACHE_TTL_MS = 3 * 60 * 1000;
 const DEFAULT_COLLECTOR_TIMEOUT_MS = 8_000;
 const DEFAULT_REMOTE_TIMEOUT_MS = 10_000;
-const RESET_TIME_MATCH_TOLERANCE_MS = 120_000;
 
 const PROVIDER_SORT_ORDER: Record<QuotaProviderId, number> = {
   agy: 0,
@@ -68,127 +67,45 @@ function snapshotQualityRank(item: ProviderQuotaSnapshot): number {
   return 0;
 }
 
-function preferBetterSnapshot(a: ProviderQuotaSnapshot, b: ProviderQuotaSnapshot): ProviderQuotaSnapshot {
-  const rankDiff = snapshotQualityRank(a) - snapshotQualityRank(b);
-  if (rankDiff !== 0) return rankDiff > 0 ? a : b;
-  const aLocal = a.nodeId === LOCAL_NODE_ID;
-  const bLocal = b.nodeId === LOCAL_NODE_ID;
-  if (aLocal !== bLocal) return aLocal ? a : b;
-  return a;
-}
-
 function parseIsoMs(iso: string | null | undefined): number | null {
   if (!iso) return null;
   const ms = Date.parse(iso);
   return Number.isFinite(ms) ? ms : null;
 }
 
-function agyResetWindowsMatch(a: ProviderQuotaSnapshot, b: ProviderQuotaSnapshot): boolean {
-  if (a.status !== 'ok' || b.status !== 'ok') return false;
-  if (a.groups.length === 0 || a.groups.length !== b.groups.length) return false;
-
-  const groupKeyA = a.groups.map((g) => g.name.toLowerCase()).join('|');
-  const groupKeyB = b.groups.map((g) => g.name.toLowerCase()).join('|');
-  if (groupKeyA !== groupKeyB) return false;
-
-  let comparedResetPairs = 0;
-  for (let gi = 0; gi < a.groups.length; gi += 1) {
-    const groupA = a.groups[gi]!;
-    const groupB = b.groups[gi]!;
-    if (groupA.windows.length !== groupB.windows.length) return false;
-
-    for (let wi = 0; wi < groupA.windows.length; wi += 1) {
-      const winA = groupA.windows[wi]!;
-      const winB = groupB.windows[wi]!;
-      const msA = parseIsoMs(winA.resetAt);
-      const msB = parseIsoMs(winB.resetAt);
-      if (msA !== null && msB !== null) {
-        comparedResetPairs += 1;
-        if (Math.abs(msA - msB) > RESET_TIME_MATCH_TOLERANCE_MS) {
-          return false;
-        }
-      }
-    }
+function preferBetterSnapshot(a: ProviderQuotaSnapshot, b: ProviderQuotaSnapshot): ProviderQuotaSnapshot {
+  const rankDiff = snapshotQualityRank(a) - snapshotQualityRank(b);
+  if (rankDiff !== 0) return rankDiff > 0 ? a : b;
+  const msA = parseIsoMs(a.fetchedAt);
+  const msB = parseIsoMs(b.fetchedAt);
+  if (msA !== null && msB !== null && msA !== msB) {
+    return msA > msB ? a : b;
   }
-
-  return comparedResetPairs > 0;
-}
-
-function codexResetWindowsMatch(a: ProviderQuotaSnapshot, b: ProviderQuotaSnapshot): boolean {
-  if (a.status !== 'ok' || b.status !== 'ok') return false;
-  if ((a.planLabel ?? '') !== (b.planLabel ?? '')) return false;
-  const resetA = parseIsoMs(a.groups[0]?.windows[0]?.resetAt);
-  const resetB = parseIsoMs(b.groups[0]?.windows[0]?.resetAt);
-  if (resetA === null || resetB === null) return false;
-  return Math.abs(resetA - resetB) <= RESET_TIME_MATCH_TOLERANCE_MS;
-}
-
-function isSameSharedAccount(a: ProviderQuotaSnapshot, b: ProviderQuotaSnapshot): boolean {
-  if (a.provider !== b.provider) return false;
-
-  if (a.provider === 'codex') {
-    if (a.accountFingerprint && b.accountFingerprint) {
-      return a.accountFingerprint === b.accountFingerprint;
-    }
-    return codexResetWindowsMatch(a, b);
-  }
-
-  if (a.provider === 'agy') {
-    if (a.accountFingerprint && b.accountFingerprint) {
-      return a.accountFingerprint === b.accountFingerprint;
-    }
-    return agyResetWindowsMatch(a, b);
-  }
-
-  // Claude: only deduplicate when BOTH fingerprint and endpoint match (keep DeepSeek vs OneAPI distinct).
-  if (a.provider === 'claude') {
-    if (!a.accountFingerprint || !b.accountFingerprint) return false;
-    return a.accountFingerprint === b.accountFingerprint
-      && (a.endpoint ?? '').toLowerCase() === (b.endpoint ?? '').toLowerCase();
-  }
-
-  return false;
+  if (msB !== null && msA === null) return b;
+  return a;
 }
 
 /**
- * Deduplicates shared accounts across local + remote nodes while preserving distinct provider channels
- * (e.g. Mac DeepSeek vs Win OneAPI) and dropping redundant `unconfigured` noise when another node is configured.
+ * Normalizes aggregated local + remote quota snapshots:
+ * - Preserves each machine's own AGY / Codex / Claude cards independently (never merges or drops cards across nodes);
+ * - Deduplicates only duplicate `(nodeId, provider)` entries within the same node, keeping the healthier/fresher snapshot;
+ * - Sorts deterministically by provider (AGY -> Codex -> Claude), local node first, then `nodeName`.
  */
-export function deduplicateQuotaItems(rawItems: readonly ProviderQuotaSnapshot[]): ProviderQuotaSnapshot[] {
-  const merged: ProviderQuotaSnapshot[] = [];
+export function normalizeAggregatedQuotaItems(rawItems: readonly ProviderQuotaSnapshot[]): ProviderQuotaSnapshot[] {
+  const byNodeAndProvider = new Map<string, ProviderQuotaSnapshot>();
 
   for (const item of rawItems) {
-    const existingIdx = merged.findIndex((existing) => isSameSharedAccount(existing, item));
-    if (existingIdx >= 0) {
-      merged[existingIdx] = preferBetterSnapshot(merged[existingIdx]!, item);
+    const key = `${item.nodeId}\0${item.provider}`;
+    const existing = byNodeAndProvider.get(key);
+    if (existing) {
+      byNodeAndProvider.set(key, preferBetterSnapshot(existing, item));
     } else {
-      merged.push(item);
+      byNodeAndProvider.set(key, item);
     }
   }
 
-  const configuredProviders = new Set<QuotaProviderId>();
-  for (const item of merged) {
-    if (item.status !== 'unconfigured') {
-      configuredProviders.add(item.provider);
-    }
-  }
-
-  const filtered: ProviderQuotaSnapshot[] = [];
-  const seenUnconfiguredProviders = new Set<QuotaProviderId>();
-  for (const item of merged) {
-    if (item.status === 'unconfigured') {
-      if (configuredProviders.has(item.provider)) {
-        continue;
-      }
-      if (seenUnconfiguredProviders.has(item.provider)) {
-        continue;
-      }
-      seenUnconfiguredProviders.add(item.provider);
-    }
-    filtered.push(item);
-  }
-
-  filtered.sort((a, b) => {
+  const normalized = [...byNodeAndProvider.values()];
+  normalized.sort((a, b) => {
     const providerDiff = (PROVIDER_SORT_ORDER[a.provider] ?? 99) - (PROVIDER_SORT_ORDER[b.provider] ?? 99);
     if (providerDiff !== 0) return providerDiff;
     const aLocal = a.nodeId === LOCAL_NODE_ID ? 0 : 1;
@@ -197,7 +114,7 @@ export function deduplicateQuotaItems(rawItems: readonly ProviderQuotaSnapshot[]
     return a.nodeName.localeCompare(b.nodeName, 'zh-CN');
   });
 
-  return filtered;
+  return normalized;
 }
 
 function computeAggregateLowestPercent(items: readonly ProviderQuotaSnapshot[]): number | null {
@@ -342,7 +259,7 @@ export function createQuotaService(options: QuotaServiceOptions = {}) {
 
     const combined = [...localItems, ...remoteSettled.flat()];
     const items = scope === 'all'
-      ? deduplicateQuotaItems(combined)
+      ? normalizeAggregatedQuotaItems(combined)
       : localItems;
 
     const response: QuotaResponse = {

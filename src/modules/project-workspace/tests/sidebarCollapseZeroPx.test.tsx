@@ -11,6 +11,9 @@ const mockOpenQuotaBoard = vi.fn();
 const mockOpenPokedexBoard = vi.fn();
 const mockOpenNewTerminal = vi.fn();
 const mockOpenRepoDrawer = vi.fn();
+const mockUseQuotaSnapshot = vi.fn(() => ({
+  lowestRemainingPercent: 5,
+}));
 
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({ t: (key: string) => key }),
@@ -65,6 +68,7 @@ vi.mock('@/modules/sidebar', async (importOriginal) => {
   const actual = (await importOriginal()) as Record<string, unknown>;
   return {
     ...actual,
+    useQuotaSnapshot: (...args: unknown[]) => mockUseQuotaSnapshot(...(args as [])),
     Sidebar: ({
       sidebarMode,
       searchExpanded,
@@ -97,6 +101,7 @@ beforeEach(() => {
   mockOpenQuotaBoard.mockReset();
   mockOpenNewTerminal.mockReset();
   mockOpenRepoDrawer.mockReset();
+  mockUseQuotaSnapshot.mockClear();
 });
 
 afterEach(() => {
@@ -135,6 +140,8 @@ test('Desktop keeps 44px Activity Rail permanently visible, defaults Home to col
   expect(screen.queryByTestId('rail-active-bar-chat')).toBeNull();
   expect(screen.queryByTestId('rail-active-bar-agents')).toBeNull();
   expect(screen.queryByTestId('rail-active-bar-tasks')).toBeNull();
+  expect(screen.queryByTestId('rail-quota-alert-dot')).toBeNull();
+  expect(mockUseQuotaSnapshot).not.toHaveBeenCalled();
   expect(screen.getByTestId('rail-toggle-sidebar').getAttribute('aria-label')).toBe('展开侧边栏');
 
   // Ctrl+B inside xterm (tmux prefix on macOS) MUST NOT toggle drawer or call preventDefault!

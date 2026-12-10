@@ -11,7 +11,7 @@ import {
   collectCodexQuota,
   createQuotaModule,
   createQuotaService,
-  deduplicateQuotaItems,
+  normalizeAggregatedQuotaItems,
   type ProviderQuotaSnapshot,
   type QuotaCollectorContext,
   type QuotaResponse,
@@ -333,7 +333,7 @@ describe('Coding Agent Quota collectors', () => {
   });
 });
 
-describe('Quota service caching, cross-node deduplication, and Express routes', () => {
+describe('Quota service caching, cross-node aggregation, and Express routes', () => {
   it('caches for 3 minutes, coalesces concurrent in-flight requests, and bypasses cache on refresh=1', async () => {
     let clockMs = Date.parse('2026-12-07T06:00:00.000Z');
     let collectCount = 0;
@@ -402,7 +402,7 @@ describe('Quota service caching, cross-node deduplication, and Express routes', 
     assert.equal(r5.cached, false);
   });
 
-  it('aggregates remote node via GET /api/quota?scope=all, deduplicates shared AGY/Codex, and keeps distinct Claude channels', async () => {
+  it('aggregates remote node via GET /api/quota?scope=all and preserves all AGY/Codex/Claude cards per node even with shared accounts', async () => {
     const remoteToken = 'win-node-secret-token-12345';
     let capturedRemoteToken = '';
 
@@ -609,14 +609,26 @@ describe('Quota service caching, cross-node deduplication, and Express routes', 
       assert.equal(body.cached, false);
       assert.equal(body.lowestRemainingPercent, 18);
 
-      // AGY deduplicated to 1 (local), Codex deduplicated to 1 (non-stale local), Claude keeps BOTH Mac DeepSeek & Win OneAPI.
+      // All 3 providers (AGY / Codex / Claude) are preserved independently for BOTH Mac (`local`) and Win (`node-win`),
+      // even though Mac and Win share the same AGY reset window and the same Codex `accountFingerprint`.
+      assert.equal(body.items.length, 6);
+      assert.deepEqual(
+        body.items.map((item) => `${item.provider}:${item.nodeId}`),
+        ['agy:local', 'agy:node-win', 'codex:local', 'codex:node-win', 'claude:local', 'claude:node-win'],
+      );
+
       const agyItems = body.items.filter((item) => item.provider === 'agy');
       const codexItems = body.items.filter((item) => item.provider === 'codex');
       const claudeItems = body.items.filter((item) => item.provider === 'claude');
-      assert.equal(agyItems.length, 1);
+      assert.equal(agyItems.length, 2);
       assert.equal(agyItems[0]?.nodeId, 'local');
-      assert.equal(codexItems.length, 1);
+      assert.equal(agyItems[1]?.nodeId, 'node-win');
+      assert.equal(agyItems[1]?.lowestRemainingPercent, 86);
+      assert.equal(codexItems.length, 2);
+      assert.equal(codexItems[0]?.nodeId, 'local');
       assert.equal(codexItems[0]?.stale, undefined);
+      assert.equal(codexItems[1]?.nodeId, 'node-win');
+      assert.equal(codexItems[1]?.stale, true);
       assert.equal(claudeItems.length, 2);
       assert.equal(claudeItems[0]?.endpoint, 'api.deepseek.com');
       assert.equal(claudeItems[1]?.endpoint, 'gateway.example.com');
@@ -631,7 +643,7 @@ describe('Quota service caching, cross-node deduplication, and Express routes', 
     }
   });
 
-  it('deduplicateQuotaItems drops redundant unconfigured provider entries when another node is configured', () => {
+  it('normalizeAggregatedQuotaItems keeps per-node status intact across nodes, deduplicates intra-node duplicates by health/freshness, and sorts deterministically', () => {
     const localUnconfigured: ProviderQuotaSnapshot = {
       provider: 'codex',
       displayName: 'Codex',
@@ -643,25 +655,97 @@ describe('Quota service caching, cross-node deduplication, and Express routes', 
       groups: [],
       balances: [],
       lowestRemainingPercent: null,
-      fetchedAt: FIXED_NOW.toISOString(),
+      fetchedAt: '2026-12-07T06:00:00.000Z',
     };
-    const remoteOk: ProviderQuotaSnapshot = {
+    const remoteWinStale: ProviderQuotaSnapshot = {
       provider: 'codex',
       displayName: 'Codex',
       nodeId: 'node-win',
-      nodeName: 'Win',
+      nodeName: 'Win-B',
       platform: 'win32',
       status: 'ok',
-      source: 'codex-wham-api',
+      stale: true,
+      source: 'codex-session-log',
       planLabel: 'Pro',
       groups: [],
       balances: [],
-      lowestRemainingPercent: null,
-      fetchedAt: FIXED_NOW.toISOString(),
+      lowestRemainingPercent: 90,
+      fetchedAt: '2026-12-07T06:05:00.000Z',
     };
-    const deduped = deduplicateQuotaItems([localUnconfigured, remoteOk]);
-    assert.equal(deduped.length, 1);
-    assert.equal(deduped[0]?.nodeId, 'node-win');
+    const remoteWinFresh: ProviderQuotaSnapshot = {
+      ...remoteWinStale,
+      stale: undefined,
+      source: 'codex-wham-api',
+      lowestRemainingPercent: 85,
+      fetchedAt: '2026-12-07T06:01:00.000Z',
+    };
+    const remoteLinuxOlder: ProviderQuotaSnapshot = {
+      provider: 'agy',
+      displayName: 'AGY',
+      nodeId: 'node-linux',
+      nodeName: 'Alpha-Linux',
+      platform: 'linux',
+      status: 'ok',
+      source: 'agy-cli',
+      groups: [],
+      balances: [],
+      lowestRemainingPercent: 70,
+      fetchedAt: '2026-12-07T05:55:00.000Z',
+    };
+    const remoteLinuxNewer: ProviderQuotaSnapshot = {
+      ...remoteLinuxOlder,
+      lowestRemainingPercent: 68,
+      fetchedAt: '2026-12-07T06:02:00.000Z',
+    };
+    const localClaude: ProviderQuotaSnapshot = {
+      provider: 'claude',
+      displayName: 'Claude',
+      nodeId: 'local',
+      nodeName: 'Mac',
+      platform: 'darwin',
+      status: 'ok',
+      source: 'deepseek-balance-api',
+      groups: [],
+      balances: [],
+      lowestRemainingPercent: null,
+      fetchedAt: '2026-12-07T06:00:00.000Z',
+    };
+    const remoteWinAgy: ProviderQuotaSnapshot = {
+      provider: 'agy',
+      displayName: 'AGY',
+      nodeId: 'node-win',
+      nodeName: 'Win-B',
+      platform: 'win32',
+      status: 'ok',
+      source: 'agy-cli',
+      groups: [],
+      balances: [],
+      lowestRemainingPercent: 75,
+      fetchedAt: '2026-12-07T06:00:00.000Z',
+    };
+
+    const normalized = normalizeAggregatedQuotaItems([
+      localClaude,
+      remoteWinStale,
+      remoteWinAgy,
+      localUnconfigured,
+      remoteLinuxOlder,
+      remoteWinFresh,
+      remoteLinuxNewer,
+    ]);
+
+    // 5 unique (nodeId, provider) pairs; local unconfigured Codex is preserved alongside Win ok Codex.
+    assert.deepEqual(
+      normalized.map((item) => `${item.provider}:${item.nodeId}`),
+      ['agy:node-linux', 'agy:node-win', 'codex:local', 'codex:node-win', 'claude:local'],
+    );
+    // Intra-node tie-break on quality: non-stale `ok` beats `stale` even with earlier fetchedAt.
+    const winCodex = normalized.find((item) => item.nodeId === 'node-win' && item.provider === 'codex');
+    assert.equal(winCodex?.stale, undefined);
+    assert.equal(winCodex?.lowestRemainingPercent, 85);
+    // Intra-node tie-break on freshness: newer fetchedAt wins when quality rank is identical.
+    const linuxAgy = normalized.find((item) => item.nodeId === 'node-linux' && item.provider === 'agy');
+    assert.equal(linuxAgy?.lowestRemainingPercent, 68);
   });
 
   it('supports env overrides for Codex/Anthropic URLs, beta header, CLI dirs, DeepSeek origin, and tightened AGY auth matching', async () => {

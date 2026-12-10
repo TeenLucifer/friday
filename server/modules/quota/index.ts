@@ -19,7 +19,7 @@ export {
 export { createQuotaRouter } from '@/modules/quota/quota.routes.js';
 export {
   createQuotaService,
-  deduplicateQuotaItems,
+  normalizeAggregatedQuotaItems,
   type QuotaService,
   type QuotaServiceOptions,
 } from '@/modules/quota/quota.service.js';

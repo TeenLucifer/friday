@@ -14,7 +14,6 @@ import {
   resolveSidebarSyncForDockPanel,
   Sidebar,
   SidebarActivityRail,
-  useQuotaSnapshot,
   type SidebarMode,
 } from '@/modules/sidebar';
 import { useTasks } from '@/modules/tasks';
@@ -59,10 +58,6 @@ function ProjectSidebarRegion({
   const { sidebarVisible } = useUiPreferences();
   const setPreference = useSetUiPreference();
   const isSidebarResizable = !isMobile && sidebarVisible;
-  const { lowestRemainingPercent: lowestQuotaPercent } = useQuotaSnapshot({
-    autoFetch: !isMobile,
-    silent: true,
-  });
 
   // Shared desktop Activity Rail + drawer state.
   const [sidebarMode, setSidebarMode] = useState<SidebarMode>('tasks');
@@ -335,7 +330,6 @@ function ProjectSidebarRegion({
           activeMode={effectiveMode}
           sidebarVisible={sidebarVisible}
           activeDockPanel={activeDockPanel}
-          lowestQuotaPercent={lowestQuotaPercent}
           onSelectMode={handleRailSelectMode}
           onOpenQuotaBoard={handleRailOpenQuotaBoard}
           onOpenPokedexBoard={handleRailOpenPokedexBoard}
