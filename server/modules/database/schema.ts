@@ -163,6 +163,7 @@ CREATE TABLE IF NOT EXISTS group_messages (
     node_name TEXT NOT NULL DEFAULT '',
     task_id TEXT,
     task_title TEXT,
+    agent_id TEXT,
     session_id TEXT,
     provider TEXT,
     kind TEXT NOT NULL CHECK (kind IN ('report', 'chat', 'system_fallback')),

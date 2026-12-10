@@ -18,6 +18,11 @@ import { fileURLToPath } from 'url';
 import Database from 'better-sqlite3';
 
 import { APP_CONFIG_TABLE_SCHEMA_SQL } from '@/modules/database/schema.js';
+import {
+  isRealUserDatabasePath,
+  isTestEnvironment,
+  resolveIsolatedTestDatabasePath,
+} from '@/shared/data-dir.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -35,8 +40,17 @@ const __dirname = path.dirname(__filename);
  *   2. Legacy path: server/database/auth.db
  */
 function resolveDatabasePath(): string {
-    // process.env.DATABASE_PATH is set by load-env-vars.js to either the .env value or a default(~/.cloudcli/auth.db) in the user's home directory. 
-    return process.env.DATABASE_PATH || resolveLegacyDatabasePath();
+  const explicit = process.env.DATABASE_PATH?.trim();
+  if (isTestEnvironment()) {
+    // Hard guardrail: tests MUST NEVER open the user's real ~/.cloudcli/auth.db, ~/.friday/auth.db,
+    // or the legacy server/database/auth.db file.
+    if (explicit && !isRealUserDatabasePath(explicit)) {
+      return explicit;
+    }
+    return resolveIsolatedTestDatabasePath();
+  }
+  // process.env.DATABASE_PATH is set by load-env.ts to either the .env value or the user-level default.
+  return explicit || resolveLegacyDatabasePath();
 }
 
 /**
@@ -93,6 +107,7 @@ function ensureDatabaseDirectory(dbPath: string): void {
  * copy it to the new location as a one-time migration.
  */
 function migrateLegacyDatabase(targetPath: string): void {
+  if (isTestEnvironment()) return;
   const legacyPath = resolveLegacyDatabasePath();
 
   if (targetPath === legacyPath) return;

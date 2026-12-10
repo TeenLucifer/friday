@@ -49,6 +49,7 @@ CREATE TABLE IF NOT EXISTS group_messages (
     node_name TEXT NOT NULL DEFAULT '',
     task_id TEXT,
     task_title TEXT,
+    agent_id TEXT,
     session_id TEXT,
     provider TEXT,
     kind TEXT NOT NULL CHECK (kind IN ('report', 'chat', 'system_fallback')),
@@ -68,6 +69,15 @@ CREATE TABLE IF NOT EXISTS group_cursors (
     updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 `;
+
+function createEmptyAgentsRepo() {
+  return {
+    listAgents: () => [],
+    getAgent: () => null,
+    getAgentBySession: () => null,
+    updateAgent: () => null,
+  };
+}
 
 function createMemoryRepo() {
   const db = new Database(':memory:');
@@ -179,7 +189,7 @@ describe('group-chat multi-node /ws/group-sync', () => {
 
     const { db, repository } = createMemoryRepo();
     try {
-      const hubService = createGroupChatService({ repository, getNodeName: () => 'Mac-Hub' });
+      const hubService = createGroupChatService({ agentsRepository: createEmptyAgentsRepo(), repository, getNodeName: () => 'Mac-Hub' });
       const capturedOptions: Array<{ url: string; rejectUnauthorized?: boolean; token?: unknown }> = [];
       const listeners = new Set<(nodes: StoredRemoteNode[]) => void>();
       let storedNodes: StoredRemoteNode[] = [
@@ -241,10 +251,12 @@ describe('group-chat multi-node /ws/group-sync', () => {
     const hubStore = createMemoryRepo();
 
     const nodeService = createGroupChatService({
+      agentsRepository: createEmptyAgentsRepo(),
       repository: nodeStore.repository,
       getNodeName: () => 'DESKTOP-TAC2FP7',
     });
     const hubService = createGroupChatService({
+      agentsRepository: createEmptyAgentsRepo(),
       repository: hubStore.repository,
       getNodeName: () => 'MacBook-Hub',
     });
@@ -260,6 +272,7 @@ describe('group-chat multi-node /ws/group-sync', () => {
     const fridayTask = makeTask('_friday', '星期五', [{ provider: 'agy', id: 'friday-mac-1', label: 'main' }]);
 
     const hubCoordinator = createGroupChatCoordinator({
+      agentsRepository: createEmptyAgentsRepo(),
       workbenchRoot: os.tmpdir(),
       groupChatService: hubService,
       tasksService: {
@@ -284,6 +297,7 @@ describe('group-chat multi-node /ws/group-sync', () => {
     });
 
     const nodeCoordinator = createGroupChatCoordinator({
+      agentsRepository: createEmptyAgentsRepo(),
       workbenchRoot: os.tmpdir(),
       groupChatService: nodeService,
       tasksService: {
@@ -412,10 +426,12 @@ describe('group-chat multi-node /ws/group-sync', () => {
     const hubStore = createMemoryRepo();
 
     const nodeService = createGroupChatService({
+      agentsRepository: createEmptyAgentsRepo(),
       repository: nodeStore.repository,
       getNodeName: () => 'DESKTOP-WIN',
     });
     const hubService = createGroupChatService({
+      agentsRepository: createEmptyAgentsRepo(),
       repository: hubStore.repository,
       getNodeName: () => 'Mac-Hub',
     });
@@ -542,6 +558,7 @@ describe('group-chat multi-node /ws/group-sync', () => {
     const hubFridayTask = makeTestTask('_friday', '星期五', [{ provider: 'agy', id: 'sess-hub-friday', label: '总控' }]);
 
     const nodeService = createGroupChatService({
+      agentsRepository: createEmptyAgentsRepo(),
       repository: nodeStore.repository,
       getNodeName: () => 'DESKTOP-WIN',
       tasksService: {
@@ -579,6 +596,7 @@ describe('group-chat multi-node /ws/group-sync', () => {
     });
 
     const hubService = createGroupChatService({
+      agentsRepository: createEmptyAgentsRepo(),
       repository: hubStore.repository,
       getNodeName: () => 'Mac-Hub',
       tasksService: {
@@ -678,6 +696,7 @@ describe('group-chat multi-node /ws/group-sync', () => {
   it('handles out-of-order concurrent requestIds without cross-talk and degrades fast on legacy, timeout, and disconnect without fake members', async () => {
     const hubStore = createMemoryRepo();
     const hubService = createGroupChatService({
+      agentsRepository: createEmptyAgentsRepo(),
       repository: hubStore.repository,
       getNodeName: () => 'Mac-Hub',
     });
@@ -890,6 +909,7 @@ describe('group-chat multi-node /ws/group-sync', () => {
     const hubFridayTask = makeTask('_friday', '星期五', [{ provider: 'agy', id: 'friday-mac-1' }]);
 
     const nodeService = createGroupChatService({
+      agentsRepository: createEmptyAgentsRepo(),
       repository: nodeStore.repository,
       getNodeName: () => 'DESKTOP-WIN',
       tasksService: {
@@ -897,6 +917,7 @@ describe('group-chat multi-node /ws/group-sync', () => {
       },
     });
     const hubService = createGroupChatService({
+      agentsRepository: createEmptyAgentsRepo(),
       repository: hubStore.repository,
       getNodeName: () => 'MacBook-Hub',
       resolveRemoteNodeName: (nodeId) => (nodeId === 'node-win-dm' ? 'Win工作机' : null),
@@ -909,6 +930,7 @@ describe('group-chat multi-node /ws/group-sync', () => {
     const hubDispatches: DispatchManagedPtyInput[] = [];
 
     const nodeCoordinator = createGroupChatCoordinator({
+      agentsRepository: createEmptyAgentsRepo(),
       workbenchRoot: os.tmpdir(),
       groupChatService: nodeService,
       tasksService: {
@@ -953,6 +975,7 @@ describe('group-chat multi-node /ws/group-sync', () => {
     });
 
     const hubCoordinator = createGroupChatCoordinator({
+      agentsRepository: createEmptyAgentsRepo(),
       workbenchRoot: os.tmpdir(),
       groupChatService: hubService,
       tasksService: {
@@ -1120,6 +1143,7 @@ describe('group-chat multi-node /ws/group-sync', () => {
     const nodeStore = createMemoryRepo();
     const hubStore = createMemoryRepo();
     const nodeService = createGroupChatService({
+      agentsRepository: createEmptyAgentsRepo(),
       repository: nodeStore.repository,
       workbenchRoot: nodeWorkbench,
       homeDir: nodeHome,
@@ -1127,6 +1151,7 @@ describe('group-chat multi-node /ws/group-sync', () => {
       getNodeName: () => 'Win工作机',
     });
     const hubService = createGroupChatService({
+      agentsRepository: createEmptyAgentsRepo(),
       repository: hubStore.repository,
       workbenchRoot: hubWorkbench,
       homeDir: hubHome,
@@ -1333,6 +1358,7 @@ describe('group-chat multi-node /ws/group-sync', () => {
       getNodeName: () => 'Win工作机',
     });
     const hubService = createGroupChatService({
+      agentsRepository: createEmptyAgentsRepo(),
       repository: hubStore.repository,
       workbenchRoot: path.join(tempRoot, 'mac'),
       getNodeName: () => 'Mac-Hub',
@@ -1602,6 +1628,7 @@ describe('group-chat multi-node /ws/group-sync', () => {
       getNodeName: () => 'Win工作机',
     });
     const hubService = createGroupChatService({
+      agentsRepository: createEmptyAgentsRepo(),
       repository: hubStore.repository,
       workbenchRoot: path.join(tempRoot, 'mac'),
       getNodeName: () => 'Mac-Hub',
@@ -1940,6 +1967,7 @@ describe('group-chat multi-node /ws/group-sync', () => {
       getNodeName: () => 'Win工作机',
     });
     const hubService = createGroupChatService({
+      agentsRepository: createEmptyAgentsRepo(),
       repository: hubStore.repository,
       workbenchRoot: hubWorkbench,
       homeDir: hubHome,
@@ -2441,6 +2469,7 @@ describe('group-chat multi-node /ws/group-sync', () => {
     ]);
 
     const nodeService = createGroupChatService({
+      agentsRepository: createEmptyAgentsRepo(),
       repository: nodeStore.repository,
       tasksService: {
         readTask: async (taskId: string) => nodeTasks.get(taskId) ?? null,
@@ -2449,6 +2478,7 @@ describe('group-chat multi-node /ws/group-sync', () => {
       getNodeName: () => 'Win工作机',
     });
     const hubService = createGroupChatService({
+      agentsRepository: createEmptyAgentsRepo(),
       repository: hubStore.repository,
       workbenchRoot: path.join(tempRoot, 'mac'),
       getNodeName: () => 'Mac-Hub',
@@ -3106,10 +3136,12 @@ describe('group-chat multi-node /ws/group-sync', () => {
     const macStore = createMemoryRepo();
     const winStore = createMemoryRepo();
     const macService = createGroupChatService({
+      agentsRepository: createEmptyAgentsRepo(),
       repository: macStore.repository,
       getNodeName: () => 'Mac-Peer',
     });
     const winService = createGroupChatService({
+      agentsRepository: createEmptyAgentsRepo(),
       repository: winStore.repository,
       getNodeName: () => 'Win-Peer',
     });
@@ -3157,6 +3189,7 @@ describe('group-chat multi-node /ws/group-sync', () => {
       // 2a. Win -> Mac upstream: Win mentions local `win-4`, remote `mac-1`, `session`, `task`, `user:local`, `all`.
       await winService.sendMessage({
         taskId: 'win-qa-1',
+        agentId: 'win-qa-agent-1',
         senderName: 'Win 验收 1 号',
         content: '@Win 算法 4 号 请复核，抄送 Mac 与全员',
         mentions: [
@@ -3175,6 +3208,7 @@ describe('group-chat multi-node /ws/group-sync', () => {
       const macUpstreamMsg = macService
         .readMessages({ limit: 10 })
         .messages.find((m) => m.content.includes('@Win 算法 4 号'))!;
+      assert.equal(macUpstreamMsg.agentId, 'win-qa-agent-1');
       assert.deepEqual(macUpstreamMsg.mentions, [
         'agent:node-win:win-4',
         'agent:local:mac-1',
@@ -3186,7 +3220,10 @@ describe('group-chat multi-node /ws/group-sync', () => {
 
       // 2b. Mac -> Win downstream: Mac mentions remote `win-4`, local `mac-1`, `session`, `task`, `user:local`, `all`.
       await macService.sendMessage({
-        senderType: 'user',
+        senderType: 'member',
+        taskId: 'mac-dev-1',
+        agentId: 'mac-dev-agent-1',
+        senderName: 'Mac 1 号',
         content: '@Win 算法 4 号 和 @Mac 1 号 同步进度',
         mentions: [
           'agent:node-win:win-4',
@@ -3204,6 +3241,7 @@ describe('group-chat multi-node /ws/group-sync', () => {
       const winDownstreamMsg = winService
         .readMessages({ limit: 10 })
         .messages.find((m) => m.content.includes('同步进度'))!;
+      assert.equal(winDownstreamMsg.agentId, 'mac-dev-agent-1');
       assert.deepEqual(winDownstreamMsg.mentions, [
         'agent:local:win-4',
         'agent:node-mac:mac-1',

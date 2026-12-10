@@ -188,6 +188,7 @@ async function createTestHarness(options?: {
   });
   groupService = createGroupChatService({
     repository: groupRepo,
+    agentsRepository: agentsRepo,
     tasksService,
     workbenchRoot: root,
     assetsDir,
@@ -771,6 +772,7 @@ describe('FRIDAY <-> Feishu IM bridge (backend full pipeline)', () => {
     });
     const groupService = createGroupChatService({
       repository: groupRepo,
+      agentsRepository: agentsRepo,
       tasksService,
       workbenchRoot: root,
     });
@@ -1066,6 +1068,7 @@ describe('FRIDAY <-> Feishu IM bridge (backend full pipeline)', () => {
     });
     const groupService = createGroupChatService({
       repository: groupRepo,
+      agentsRepository: agentsRepo,
       tasksService,
       workbenchRoot: tempDir,
       assetsDir,
@@ -1428,6 +1431,7 @@ describe('FRIDAY <-> Feishu IM bridge (backend full pipeline)', () => {
     });
     const groupService = createGroupChatService({
       repository: groupRepo,
+      agentsRepository: agentsRepo,
       tasksService,
       workbenchRoot: root,
       assetsDir,

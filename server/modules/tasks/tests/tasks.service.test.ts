@@ -627,7 +627,11 @@ test('POST /api/tasks/:taskId/group-chat creates and reuses global immutable pro
   db.exec(GROUP_CURSORS_TABLE_SCHEMA_SQL);
 
   const groupRepo = createGroupChatRepository(() => db);
-  const groupService = createGroupChatService({ repository: groupRepo, getNodeName: () => 'Mac-Hub' });
+  const groupService = createGroupChatService({
+    repository: groupRepo,
+    agentsRepository,
+    getNodeName: () => 'Mac-Hub',
+  });
   const tasksService = createTasksService({
     workbenchRoot: root,
     repository,
@@ -747,6 +751,7 @@ test('Project group chat auto-lifecycle: create with members, bind/unbind (REST 
   const groupRepository = createGroupChatRepository(() => db);
   const groupService = createGroupChatService({
     repository: groupRepository,
+    agentsRepository,
     getNodeName: () => 'Mac-Test',
   });
 

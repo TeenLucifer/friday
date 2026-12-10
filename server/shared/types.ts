@@ -1151,6 +1151,12 @@ export type GroupChannelSummary = GroupChannelRecord & {
   lastMessagePreview: string | null;
   lastMessageAt: string | null;
   lastSenderName: string | null;
+  /** Optional metadata of the latest message's sender, used to refresh `lastSenderName` with authoritative agent/user names. */
+  lastSenderType?: GroupMessageSenderType | null;
+  lastSenderNodeId?: string | null;
+  lastSenderAgentId?: string | null;
+  lastSenderSessionId?: string | null;
+  lastSenderTaskId?: string | null;
   unreadCount: number;
 };
 
@@ -1224,6 +1230,7 @@ export type GroupMessageRecord = {
   nodeName: string;
   taskId: string | null;
   taskTitle: string | null;
+  agentId?: string | null;
   sessionId: string | null;
   provider: string | null;
   kind: GroupMessageKind;
@@ -1259,6 +1266,7 @@ export type CreateGroupMessageDbInput = {
   nodeName?: string;
   taskId?: string | null;
   taskTitle?: string | null;
+  agentId?: string | null;
   sessionId?: string | null;
   provider?: string | null;
   kind: GroupMessageKind;
@@ -1286,6 +1294,7 @@ export type GroupNotificationEvent = {
   target: 'browser' | 'desktop';
   taskId: string | null;
   taskTitle: string | null;
+  agentId?: string | null;
   sessionId: string | null;
   provider: string | null;
   nodeId: string;

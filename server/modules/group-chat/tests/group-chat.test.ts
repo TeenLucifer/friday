@@ -74,6 +74,7 @@ CREATE TABLE IF NOT EXISTS group_messages (
     node_name TEXT NOT NULL DEFAULT '',
     task_id TEXT,
     task_title TEXT,
+    agent_id TEXT,
     session_id TEXT,
     provider TEXT,
     kind TEXT NOT NULL CHECK (kind IN ('report', 'chat', 'system_fallback')),
@@ -93,6 +94,15 @@ CREATE TABLE IF NOT EXISTS group_cursors (
     updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 `;
+
+function createEmptyAgentsRepo() {
+  return {
+    listAgents: () => [],
+    getAgent: () => null,
+    getAgentBySession: () => null,
+    updateAgent: () => null,
+  };
+}
 
 function createMemoryRepository() {
   const db = new Database(':memory:');
@@ -338,6 +348,7 @@ describe('group-chat MCP Streamable HTTP /mcp/group & REST multi-channel routes'
     const allTasks = [makeTask('_friday', '星期五'), activeTask, unassignedTask, doneQuietTask, doneAliveTask];
 
     const service = createGroupChatService({
+      agentsRepository: createEmptyAgentsRepo(),
       repository,
       getNodeId: () => 'local',
       getNodeName: () => 'Mac-Pro',
@@ -637,6 +648,7 @@ describe('group-chat anti-disturbance notification routing', () => {
     const { db, repository } = createMemoryRepository();
     try {
       const service = createGroupChatService({
+        agentsRepository: createEmptyAgentsRepo(),
         repository,
         getNodeName: () => 'MacBook',
       });
@@ -705,10 +717,11 @@ describe('group-chat coordinator: main-group owner-only wakeup, DM multi-target 
   it('stays silent on normal idle turns and clean exits, and only posts system_fallback on non-zero crash exits', async () => {
     const { db, repository } = createMemoryRepository();
     try {
-      const service = createGroupChatService({ repository, getNodeName: () => 'MacBook' });
+      const service = createGroupChatService({ agentsRepository: createEmptyAgentsRepo(), repository, getNodeName: () => 'MacBook' });
       let currentSnapshots: ManagedPtyStatusSnapshot[] = [];
 
       const coordinator = createGroupChatCoordinator({
+        agentsRepository: createEmptyAgentsRepo(),
         workbenchRoot: os.tmpdir(),
         groupChatService: service,
         tasksService: {
@@ -785,7 +798,7 @@ describe('group-chat coordinator: main-group owner-only wakeup, DM multi-target 
   it('main group strictly wakes ONLY _friday (never ordinary worker tasks) and respects typing/busy protection', async () => {
     const { db, repository } = createMemoryRepository();
     try {
-      const service = createGroupChatService({ repository, getNodeName: () => 'MacBook' });
+      const service = createGroupChatService({ agentsRepository: createEmptyAgentsRepo(), repository, getNodeName: () => 'MacBook' });
       const fridayTask = makeTask('_friday', '星期五', [{ provider: 'agy', id: 'friday-sess-1', label: 'main' }]);
       const workerTask = makeTask('task-worker', '后端子任务', [{ provider: 'codex', id: 'worker-sess-1', label: 'impl' }]);
       let fridayBusy = true;
@@ -793,6 +806,7 @@ describe('group-chat coordinator: main-group owner-only wakeup, DM multi-target 
       const dispatches: DispatchManagedPtyInput[] = [];
 
       const coordinator = createGroupChatCoordinator({
+        agentsRepository: createEmptyAgentsRepo(),
         workbenchRoot: os.tmpdir(),
         groupChatService: service,
         tasksService: {
@@ -906,7 +920,7 @@ describe('group-chat coordinator: main-group owner-only wakeup, DM multi-target 
     const { db, repository } = createMemoryRepository();
     const fakeWorkbenchRoot = path.resolve(os.tmpdir(), 'friday-dm-wb');
     try {
-      const service = createGroupChatService({ repository, getNodeName: () => 'MacBook' });
+      const service = createGroupChatService({ agentsRepository: createEmptyAgentsRepo(), repository, getNodeName: () => 'MacBook' });
       const fridayTask = makeTask('_friday', '星期五', [{ provider: 'agy', id: 'friday-sess-1' }]);
       const busyTask = makeTask('task-busy', '忙碌任务', [{ provider: 'codex', id: 'busy-sess-1' }]);
       const unassignedTask = makeTask('task-fresh', '全新未启动任务', []);
@@ -915,6 +929,7 @@ describe('group-chat coordinator: main-group owner-only wakeup, DM multi-target 
       const boundCalls: Array<{ taskId: string; provider: string; id: string }> = [];
 
       const coordinator = createGroupChatCoordinator({
+        agentsRepository: createEmptyAgentsRepo(),
         workbenchRoot: fakeWorkbenchRoot,
         groupChatService: service,
         tasksService: {
@@ -1052,13 +1067,14 @@ describe('group-chat coordinator: main-group owner-only wakeup, DM multi-target 
   it('circuit-breaks excessive consecutive ordinary-agent DM hops, alerts @星期五 in main group, and resets on user intervention', async () => {
     const { db, repository } = createMemoryRepository();
     try {
-      const service = createGroupChatService({ repository, getNodeName: () => 'MacBook' });
+      const service = createGroupChatService({ agentsRepository: createEmptyAgentsRepo(), repository, getNodeName: () => 'MacBook' });
       const taskA = makeTask('agent-a', 'Agent A', [{ provider: 'agy', id: 'sess-a' }]);
       const taskB = makeTask('agent-b', 'Agent B', [{ provider: 'agy', id: 'sess-b' }]);
       const fridayTask = makeTask('_friday', '星期五', [{ provider: 'agy', id: 'sess-friday' }]);
       const dispatches: DispatchManagedPtyInput[] = [];
 
       const coordinator = createGroupChatCoordinator({
+        agentsRepository: createEmptyAgentsRepo(),
         workbenchRoot: os.tmpdir(),
         groupChatService: service,
         tasksService: {
@@ -1138,7 +1154,7 @@ describe('group-chat coordinator: main-group owner-only wakeup, DM multi-target 
   it('never swallows queued DM or main-group messages when a busy member or owner posts a reply before turning idle', async () => {
     const { db, repository } = createMemoryRepository();
     try {
-      const service = createGroupChatService({ repository, getNodeName: () => 'MacBook' });
+      const service = createGroupChatService({ agentsRepository: createEmptyAgentsRepo(), repository, getNodeName: () => 'MacBook' });
       const fridayTask = makeTask('_friday', '星期五', [{ provider: 'agy', id: 'friday-sess-1' }]);
       const workerTask = makeTask('task-management', '任务管理', [{ provider: 'agy', id: 'tm-sess-1' }]);
       let workerBusy = false;
@@ -1146,6 +1162,7 @@ describe('group-chat coordinator: main-group owner-only wakeup, DM multi-target 
       const dispatches: DispatchManagedPtyInput[] = [];
 
       const coordinator = createGroupChatCoordinator({
+        agentsRepository: createEmptyAgentsRepo(),
         workbenchRoot: os.tmpdir(),
         groupChatService: service,
         tasksService: {
@@ -1317,6 +1334,7 @@ describe('group-chat coordinator: main-group owner-only wakeup, DM multi-target 
       ]);
       const fridayTask = makeTask('_friday', '星期五', [{ provider: 'agy', id: 'friday-sess-1', label: '总控' }]);
       const service = createGroupChatService({
+        agentsRepository: createEmptyAgentsRepo(),
         repository,
         getNodeName: () => 'MacBook',
         tasksService: {
@@ -1329,6 +1347,7 @@ describe('group-chat coordinator: main-group owner-only wakeup, DM multi-target 
       const dispatches: DispatchManagedPtyInput[] = [];
 
       const coordinator = createGroupChatCoordinator({
+        agentsRepository: createEmptyAgentsRepo(),
         workbenchRoot: os.tmpdir(),
         groupChatService: service,
         tasksService: {
@@ -1507,6 +1526,7 @@ describe('group-chat coordinator: main-group owner-only wakeup, DM multi-target 
       const allTasks = [fridayTask, adasTask];
 
       const service = createGroupChatService({
+        agentsRepository: createEmptyAgentsRepo(),
         repository,
         getNodeName: () => 'MacBook',
         tasksService: {
@@ -1536,6 +1556,7 @@ describe('group-chat coordinator: main-group owner-only wakeup, DM multi-target 
 
       const dispatches: DispatchManagedPtyInput[] = [];
       const coordinator = createGroupChatCoordinator({
+        agentsRepository: createEmptyAgentsRepo(),
         workbenchRoot: os.tmpdir(),
         groupChatService: service,
         tasksService: {
@@ -1706,6 +1727,7 @@ describe('group-chat coordinator: main-group owner-only wakeup, DM multi-target 
       };
 
       const service = createGroupChatService({
+        agentsRepository: createEmptyAgentsRepo(),
         repository,
         getNodeName: () => 'Mac-Hub',
         tasksService: {
@@ -1724,6 +1746,7 @@ describe('group-chat coordinator: main-group owner-only wakeup, DM multi-target 
 
       const dispatches: DispatchManagedPtyInput[] = [];
       const coordinator = createGroupChatCoordinator({
+        agentsRepository: createEmptyAgentsRepo(),
         workbenchRoot: os.tmpdir(),
         groupChatService: service,
         tasksService: {
@@ -1899,6 +1922,7 @@ describe('group-chat coordinator: main-group owner-only wakeup, DM multi-target 
       };
 
       const service = createGroupChatService({
+        agentsRepository: createEmptyAgentsRepo(),
         repository,
         getNodeName: () => 'Mac-Hub',
         tasksService: {
@@ -1917,6 +1941,7 @@ describe('group-chat coordinator: main-group owner-only wakeup, DM multi-target 
 
       const dispatches: DispatchManagedPtyInput[] = [];
       const coordinator = createGroupChatCoordinator({
+        agentsRepository: createEmptyAgentsRepo(),
         workbenchRoot: os.tmpdir(),
         groupChatService: service,
         tasksService: {
@@ -2115,6 +2140,7 @@ describe('group-chat coordinator: main-group owner-only wakeup, DM multi-target 
       };
 
       const service = createGroupChatService({
+        agentsRepository: createEmptyAgentsRepo(),
         repository,
         getNodeName: () => 'Mac-Hub',
         tasksService: {
@@ -2126,6 +2152,7 @@ describe('group-chat coordinator: main-group owner-only wakeup, DM multi-target 
 
       const dispatches: DispatchManagedPtyInput[] = [];
       const coordinator = createGroupChatCoordinator({
+        agentsRepository: createEmptyAgentsRepo(),
         workbenchRoot: os.tmpdir(),
         groupChatService: service,
         tasksService: {
@@ -2357,7 +2384,7 @@ describe('GET /api/group/artifact-image (safe local image serving + remote node 
     });
     const remoteServer = await startEphemeralServer(remoteApp);
 
-    const service = createGroupChatService({ repository, getNodeName: () => 'Mac-Hub' });
+    const service = createGroupChatService({ agentsRepository: createEmptyAgentsRepo(), repository, getNodeName: () => 'Mac-Hub' });
     const app = express();
     app.use(
       '/api/group',
@@ -2509,6 +2536,7 @@ describe('GET /api/group/artifact-image (safe local image serving + remote node 
     };
 
     const service = createGroupChatService({
+      agentsRepository: createEmptyAgentsRepo(),
       repository,
       workbenchRoot,
       homeDir,
@@ -4267,6 +4295,7 @@ describe('pure structured mentions & anti-false-wakeup in body text / code block
       };
 
       const service = createGroupChatService({
+        agentsRepository: createEmptyAgentsRepo(),
         repository,
         listRemoteNodes: () => [remoteWinNode],
         fetchRemoteNodeAgents: async () => [
@@ -4358,7 +4387,7 @@ describe('pure structured mentions & anti-false-wakeup in body text / code block
 
   it('POST /api/group/focus-client broadcasts focus_channel to active /ws/group clients, handles empty/stale sockets, and desktop SSE notifications carry channelId', async () => {
     const { db, repository } = createMemoryRepository();
-    const service = createGroupChatService({ repository });
+    const service = createGroupChatService({ agentsRepository: createEmptyAgentsRepo(), repository });
 
     const app = express();
     app.use('/api/group', createGroupChatRouter(service));
@@ -5022,7 +5051,7 @@ describe('group-chat coordinator: delivery confirmation & two-stage rate-limited
     onNudge?: (ptyKey: string) => import('@/modules/websocket/index.js').NudgeManagedPtyEnterResult;
   }) {
     const { db, repository } = createMemoryRepository();
-    const service = createGroupChatService({ repository, getNodeName: () => 'WinNode' });
+    const service = createGroupChatService({ agentsRepository: createEmptyAgentsRepo(), repository, getNodeName: () => 'WinNode' });
     const provider = options?.provider ?? 'agy';
     const sessionId = `sess-confirm-${provider}-1`;
     const ptyKey = `pty-${provider}-1`;
@@ -5060,6 +5089,7 @@ describe('group-chat coordinator: delivery confirmation & two-stage rate-limited
     const nudges: string[] = [];
 
     const coordinator = createGroupChatCoordinator({
+      agentsRepository: createEmptyAgentsRepo(),
       workbenchRoot: os.tmpdir(),
       groupChatService: service,
       tasksService: {
@@ -5640,6 +5670,7 @@ describe('project group targeted wakeup & read_group_messages beforeId backward 
     ]);
 
     const service = createGroupChatService({
+      agentsRepository: createEmptyAgentsRepo(),
       repository,
       tasksService: {
         readTask: async (taskId) => tasksMap.get(taskId) ?? null,
@@ -5662,6 +5693,7 @@ describe('project group targeted wakeup & read_group_messages beforeId backward 
     let busySessions = new Set<string>();
     const dispatches: Array<{ taskId: string; sessionId?: string; prompt: string }> = [];
     const coordinator = createGroupChatCoordinator({
+      agentsRepository: createEmptyAgentsRepo(),
       workbenchRoot: '/tmp/workbench',
       groupChatService: service,
       tasksService: {
@@ -5879,6 +5911,7 @@ describe('project group targeted wakeup & read_group_messages beforeId backward 
   it('supports beforeId backward pagination and hasMoreBefore across MCP read_group_messages and REST GET /api/group/messages', async () => {
     const { db, repository } = createMemoryRepository();
     const service = createGroupChatService({
+      agentsRepository: createEmptyAgentsRepo(),
       repository,
       getNodeName: () => 'MacBook',
       listTaskPtySnapshots: () => [],
@@ -6012,6 +6045,7 @@ describe('project group targeted wakeup & read_group_messages beforeId backward 
   it('wires registerHotPtyProtectionCheck on coordinator.start() to protect PTYs with pending wakeups and unregisters on stop()', async () => {
     const { db, repository } = createMemoryRepository();
     const service = createGroupChatService({
+      agentsRepository: createEmptyAgentsRepo(),
       repository,
       getNodeName: () => 'MacBook',
       listTaskPtySnapshots: () => [],
@@ -6034,6 +6068,7 @@ describe('project group targeted wakeup & read_group_messages beforeId backward 
     ]);
 
     const coordinator = createGroupChatCoordinator({
+      agentsRepository: createEmptyAgentsRepo(),
       workbenchRoot: os.tmpdir(),
       groupChatService: service,
       tasksService: {
@@ -6166,6 +6201,7 @@ describe('project group targeted wakeup & read_group_messages beforeId backward 
     // 3. Legacy reversed DM channel compatibility: existing reverse-ordered DM is reused without splitting threads.
     const { db, repository } = createMemoryRepository();
     const service = createGroupChatService({
+      agentsRepository: createEmptyAgentsRepo(),
       repository,
       getNodeName: () => 'Dev-MacBook',
       listTaskPtySnapshots: () => [],
@@ -6264,6 +6300,7 @@ describe('project group targeted wakeup & read_group_messages beforeId backward 
       let gatePollReadTask = false;
       let listAllPollCalls = 0;
       const busyCoordinator = createGroupChatCoordinator({
+          agentsRepository: createEmptyAgentsRepo(),
           workbenchRoot: os.tmpdir(),
           groupChatService: service,
           tasksService: {
@@ -6356,7 +6393,7 @@ describe('project group targeted wakeup & read_group_messages beforeId backward 
   it('auto-clears stale agent session_id on "No conversation found with session ID" exit and persists fresh fallback session IDs', async () => {
     const { db, repository } = createMemoryRepository();
     try {
-      const service = createGroupChatService({ repository, getNodeName: () => 'Linux-Host' });
+      const service = createGroupChatService({ agentsRepository: createEmptyAgentsRepo(), repository, getNodeName: () => 'Linux-Host' });
       const staleSessionId = 'cccccccc-1111-2222-3333-444444444444';
       const freshSessionId = 'dddddddd-1111-2222-3333-444444444444';
       const agentStore = new Map([
@@ -7237,6 +7274,7 @@ describe('peer-equal multi-machine Fridays & strict structured mention contract'
       let updateTaskCalls = 0;
 
       const service = createGroupChatService({
+        agentsRepository: createEmptyAgentsRepo(),
         repository,
         workbenchRoot: tmpRoot,
         getNodeName: () => 'Mac-Hub',
@@ -7488,6 +7526,111 @@ describe('peer-equal multi-machine Fridays & strict structured mention contract'
       const readBack = service.readMessages({ channelId: MAIN_GROUP_CHANNEL_ID }).messages;
       assert.equal(readBack.find((m) => m.id === sentOwner.message.id)?.senderName, '阿尔宙斯 · 总控');
       assert.equal(readBack.find((m) => m.id === sentWinOwner.message.id)?.senderName, '原始固拉多');
+    } finally {
+      db.close();
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('persists group_messages.agent_id and keeps old-session historical messages & channel lastSenderName synced after session switch and rename', async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'friday-agent-id-rename-'));
+    const { db, repository } = createMemoryRepository();
+    try {
+      const localAgents = [
+        {
+          id: 'eng-squirtle',
+          nodeId: 'local',
+          name: '杰尼龟',
+          role: '研发',
+          provider: 'agy' as const,
+          sessionId: 'sess-gen-1',
+          avatarPokemonId: 7,
+          workspaceDir: path.join(tmpRoot, 'agents', 'eng-squirtle'),
+          launchCwd: path.join(tmpRoot, 'agents', 'eng-squirtle'),
+          status: 'active' as const,
+          createdAt: '2026-12-09T00:00:00.000Z',
+          updatedAt: '2026-12-09T00:00:00.000Z',
+        },
+      ];
+      let currentUserName = '黄皮耗子';
+
+      const service = createGroupChatService({
+        repository,
+        agentsRepository: {
+          listAgents: () => localAgents,
+        },
+        getUserDisplayName: () => currentUserName,
+        getNodeName: () => 'MacBook-Air',
+      });
+
+      // 1. Employee sends a message under old session `sess-gen-1` in a project channel.
+      const proj = service.ensureProjectGroupChannel({
+        projectId: 'proj-evolution',
+        projectTitle: '精灵进化',
+        members: [
+          {
+            agentId: 'eng-squirtle',
+            taskId: 'proj-evolution',
+            sessionId: 'sess-gen-1',
+            name: '杰尼龟',
+            memberRole: 'member',
+            avatarPokemonId: 7,
+          },
+        ],
+      });
+      const oldMsg = await service.sendMessage({
+        channelId: proj.channel.id,
+        senderType: 'member',
+        taskId: 'proj-evolution',
+        sessionId: 'sess-gen-1',
+        content: '旧会话发送的研发汇报',
+      });
+      assert.equal(oldMsg.message.agentId, 'eng-squirtle');
+      assert.equal(oldMsg.message.senderName, '杰尼龟');
+
+      // 2. Employee resets/switches sessionId to `sess-gen-2`, then evolves & renames to `水箭龟` (#9)!
+      localAgents[0].sessionId = 'sess-gen-2';
+      localAgents[0].name = '水箭龟';
+      localAgents[0].avatarPokemonId = 9;
+
+      // 3. Old-session historical message STILL resolves to the latest authoritative name & avatar via persisted `agentId`.
+      const historyAfterRename = service.readMessages({ channelId: proj.channel.id }).messages;
+      assert.equal(historyAfterRename.length, 1);
+      assert.equal(historyAfterRename[0].agentId, 'eng-squirtle');
+      assert.equal(historyAfterRename[0].sessionId, 'sess-gen-1');
+      assert.equal(historyAfterRename[0].senderName, '水箭龟');
+      assert.equal(
+        (historyAfterRename[0] as typeof historyAfterRename[0] & { avatarPokemonId?: number }).avatarPokemonId,
+        9,
+      );
+
+      // 4. Channel summary `lastSenderName` ALSO refreshes to `水箭龟` (even though latest message came from old `sess-gen-1`).
+      const projSummary = service.listChannels().channels.find((c) => c.id === proj.channel.id)!;
+      assert.equal(projSummary.lastSenderName, '水箭龟');
+
+      // 5. Verify system messages keep their system sender name untouched, and user messages reflect latest userDisplayName.
+      const sysChannel = service.ensureProjectGroupChannel({
+        projectId: 'proj-sys',
+        projectTitle: '系统频道',
+        members: [],
+      });
+      await service.postSystemFallback({
+        channelId: sysChannel.channel.id,
+        taskId: 'proj-evolution',
+        sessionId: 'sess-gen-1',
+        content: '系统告警通知',
+      });
+      const sysSummary = service.listChannels().channels.find((c) => c.id === sysChannel.channel.id)!;
+      assert.equal(sysSummary.lastSenderName, '系统兜底播报');
+
+      await service.sendMessage({
+        channelId: MAIN_GROUP_CHANNEL_ID,
+        senderType: 'user',
+        content: '老板发言',
+      });
+      currentUserName = '皮卡丘老板';
+      const mainSummary = service.listChannels().channels.find((c) => c.id === MAIN_GROUP_CHANNEL_ID)!;
+      assert.equal(mainSummary.lastSenderName, '皮卡丘老板');
     } finally {
       db.close();
       fs.rmSync(tmpRoot, { recursive: true, force: true });

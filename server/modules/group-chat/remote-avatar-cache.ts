@@ -456,10 +456,32 @@ export function createRemoteAvatarCache(dependencies: RemoteAvatarCacheDependenc
         ...(nextSessionLabel !== undefined ? { sessionLabel: nextSessionLabel } : {}),
       };
     });
-    const nextLastSenderName =
-      channel.lastSenderName === DEFAULT_USER_DISPLAY_NAME && userDisplayName !== DEFAULT_USER_DISPLAY_NAME
-        ? userDisplayName
-        : channel.lastSenderName;
+    let nextLastSenderName = channel.lastSenderName;
+    if (channel.lastSenderType === 'user') {
+      if (userDisplayName) {
+        nextLastSenderName = userDisplayName;
+      }
+    } else if (channel.lastSenderType === 'member' || channel.lastSenderType === 'owner') {
+      const lastSenderMeta = resolveAgentMeta(
+        {
+          nodeId: channel.lastSenderNodeId,
+          agentId: channel.lastSenderAgentId,
+          sessionId: channel.lastSenderSessionId,
+          taskId: channel.lastSenderType === 'owner' ? OWNER_TASK_ID : channel.lastSenderTaskId,
+        },
+        lookup,
+      );
+      const authoritativeLastSenderName = lastSenderMeta?.name?.trim() || '';
+      if (authoritativeLastSenderName) {
+        nextLastSenderName = authoritativeLastSenderName;
+      }
+    } else if (
+      !channel.lastSenderType
+      && channel.lastSenderName === DEFAULT_USER_DISPLAY_NAME
+      && userDisplayName !== DEFAULT_USER_DISPLAY_NAME
+    ) {
+      nextLastSenderName = userDisplayName;
+    }
     if (nextLastSenderName !== channel.lastSenderName) {
       changed = true;
     }
@@ -486,6 +508,7 @@ export function createRemoteAvatarCache(dependencies: RemoteAvatarCacheDependenc
     const meta = resolveAgentMeta(
       {
         nodeId: message.nodeId,
+        agentId: message.agentId,
         sessionId: message.sessionId,
         taskId: message.senderType === 'owner' ? OWNER_TASK_ID : message.taskId,
       },

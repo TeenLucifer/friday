@@ -532,6 +532,7 @@ export type GroupMessage = {
   nodeName: string;
   taskId: string | null;
   taskTitle: string | null;
+  agentId?: string | null;
   sessionId: string | null;
   provider: string | null;
   kind: GroupMessageKind;
@@ -672,6 +673,7 @@ export type GroupNotification = {
   target: 'browser' | 'desktop';
   taskId: string | null;
   taskTitle: string | null;
+  agentId?: string | null;
   sessionId: string | null;
   provider: string | null;
   nodeId: string;

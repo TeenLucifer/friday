@@ -347,7 +347,7 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
 
   const dmTaskId = isOwner ? '_friday' : message.taskId?.trim() || null;
   const targetNodeId = isOwner ? (message.nodeId?.trim() || LOCAL_NODE_ID) : message.nodeId;
-  const messageAgentId = (message as GroupMessage & { agentId?: string | null }).agentId?.trim() || null;
+  const messageAgentId = message.agentId?.trim() || null;
   const authoritativeAgentMeta = !isUser && !isSystem
     ? lookupAuthoritativeAgentMeta(
         {

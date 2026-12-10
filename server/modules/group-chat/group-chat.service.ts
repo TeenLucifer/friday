@@ -219,6 +219,7 @@ export type SendGroupMessageInput = DmTargetInput & {
   nodeName?: string;
   taskId?: string;
   taskTitle?: string;
+  agentId?: string;
   sessionId?: string;
   provider?: string;
   content: string;
@@ -2048,6 +2049,25 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
       assetsDir,
     });
 
+    let resolvedRemoteAgentId: string | null = incoming.agentId?.trim() || null;
+    if (
+      !resolvedRemoteAgentId
+      && (incoming.senderType === 'owner' || incoming.senderType === 'member')
+      && incoming.sessionId?.trim()
+    ) {
+      const remoteLookup = buildAgentAvatarLookup();
+      const matchedRemote = resolveAgentMeta(
+        {
+          nodeId: resolvedNodeId,
+          sessionId: incoming.sessionId,
+        },
+        remoteLookup,
+      );
+      if (matchedRemote?.id) {
+        resolvedRemoteAgentId = matchedRemote.id;
+      }
+    }
+
     const inserted = repository.insertMessage({
       msgUid: incoming.msgUid,
       channelId,
@@ -2057,6 +2077,7 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
       nodeName: resolvedNodeName,
       taskId: incoming.taskId,
       taskTitle: incoming.taskTitle,
+      agentId: resolvedRemoteAgentId,
       sessionId: incoming.sessionId,
       provider: incoming.provider,
       kind: incoming.kind,
@@ -2103,17 +2124,37 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
     const localNodeId = input.nodeId?.trim() || getNodeId();
     const localNodeName = input.nodeName?.trim() || getNodeName();
     let authoritativeSenderName: string | null = null;
+    let resolvedSenderAgentId: string | null = input.agentId?.trim() || null;
     if (senderType === 'owner' || senderType === 'member') {
       const senderLookup = buildAgentAvatarLookup();
       const senderMeta = resolveAgentMeta(
         {
           nodeId: localNodeId,
+          agentId: resolvedSenderAgentId,
           sessionId: senderSessionId || null,
           taskId: senderType === 'owner' ? OWNER_TASK_ID : taskId,
         },
         senderLookup,
       );
       authoritativeSenderName = senderMeta?.name?.trim() || null;
+      if (!resolvedSenderAgentId) {
+        if (senderSessionId) {
+          // Only bind `agent_id` by exact `(nodeId, sessionId)` when a sessionId is present
+          // so unregistered parallel sessions under `_friday` or a shared taskId are never misattributed.
+          const exactSessionMeta = resolveAgentMeta(
+            {
+              nodeId: localNodeId,
+              sessionId: senderSessionId,
+            },
+            senderLookup,
+          );
+          if (exactSessionMeta?.id) {
+            resolvedSenderAgentId = exactSessionMeta.id;
+          }
+        } else if (senderMeta?.id) {
+          resolvedSenderAgentId = senderMeta.id;
+        }
+      }
     }
     const defaultName = senderType === 'owner'
       ? (authoritativeSenderName || formatOwnerSessionDisplayName(ownerSessionLabel))
@@ -2335,6 +2376,7 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
       nodeName: localNodeName,
       taskId,
       taskTitle,
+      agentId: resolvedSenderAgentId,
       sessionId: input.sessionId?.trim() || null,
       provider: input.provider?.trim() || null,
       kind: 'chat',

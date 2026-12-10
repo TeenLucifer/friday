@@ -72,6 +72,7 @@ describe('friday-agents Streamable HTTP MCP (/mcp/agents)', () => {
     });
     groupService = createGroupChatService({
       repository: groupRepo,
+      agentsRepository: agentsRepo,
       tasksService,
       workbenchRoot: root,
     });

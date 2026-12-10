@@ -54,6 +54,7 @@ type GroupMessageRow = {
   node_name: string;
   task_id: string | null;
   task_title: string | null;
+  agent_id?: string | null;
   session_id: string | null;
   provider: string | null;
   kind: GroupMessageKind;
@@ -273,6 +274,7 @@ function mapMessageRow(row: GroupMessageRow): GroupMessageRecord {
     nodeName: row.node_name,
     taskId: row.task_id,
     taskTitle: row.task_title,
+    agentId: row.agent_id?.trim() || null,
     sessionId: row.session_id,
     provider: row.provider,
     kind: row.kind,
@@ -327,6 +329,7 @@ function buildMessagePreview(message: GroupMessageRecord | null): string | null 
 }
 
 const channelColumnsCache = new WeakMap<Database, Set<string>>();
+const messageColumnsCache = new WeakMap<Database, Set<string>>();
 const existingTablesCache = new WeakMap<Database, Set<string>>();
 
 /**
@@ -353,6 +356,17 @@ export function createGroupChatRepository(resolveDb: () => Database = getConnect
   const hasChannelProjectRefColumns = (db: Database): boolean => {
     const cols = getChannelColumnNames(db);
     return cols.has('project_node_id') && cols.has('project_id');
+  };
+
+  const hasMessageAgentIdColumn = (db: Database): boolean => {
+    const cached = messageColumnsCache.get(db);
+    if (cached) return cached.has('agent_id');
+    const cols = db.prepare('PRAGMA table_info(group_messages)').all() as Array<{ name: string }>;
+    const set = new Set(cols.map((col) => col.name));
+    if (set.has('agent_id')) {
+      messageColumnsCache.set(db, set);
+    }
+    return set.has('agent_id');
   };
 
   const hasTable = (db: Database, tableName: string): boolean => {
@@ -797,52 +811,102 @@ export function createGroupChatRepository(resolveDb: () => Database = getConnect
     const attachments = normalizeAttachmentsInput(input.attachments);
     const mentions = normalizeStringArray(input.mentions);
     const createdAt = input.createdAt?.trim() || new Date().toISOString();
-    const stmt = db.prepare(`
-      INSERT INTO group_messages (
-        msg_uid,
-        channel_id,
-        sender_type,
-        sender_name,
-        node_id,
-        node_name,
-        task_id,
-        task_title,
-        session_id,
-        provider,
-        kind,
-        background,
-        conclusion,
-        content,
-        artifacts_json,
-        attachments_json,
-        mentions_json,
-        needs_user_attention,
-        created_at
-      )
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `);
-
-    const info = stmt.run(
-      msgUid,
-      channelId,
-      input.senderType,
-      input.senderName.trim() || 'Agent',
-      input.nodeId?.trim() || 'local',
-      input.nodeName?.trim() || '',
-      input.taskId?.trim() || null,
-      input.taskTitle?.trim() || null,
-      input.sessionId?.trim() || null,
-      input.provider?.trim() || null,
-      input.kind,
-      input.background?.trim() || null,
-      input.conclusion?.trim() || null,
-      input.content ?? '',
-      JSON.stringify(artifacts),
-      JSON.stringify(attachments),
-      JSON.stringify(mentions),
-      input.needsUserAttention ? 1 : 0,
-      createdAt,
-    );
+    const withAgentId = hasMessageAgentIdColumn(db);
+    const info = withAgentId
+      ? db
+          .prepare(`
+            INSERT INTO group_messages (
+              msg_uid,
+              channel_id,
+              sender_type,
+              sender_name,
+              node_id,
+              node_name,
+              task_id,
+              task_title,
+              agent_id,
+              session_id,
+              provider,
+              kind,
+              background,
+              conclusion,
+              content,
+              artifacts_json,
+              attachments_json,
+              mentions_json,
+              needs_user_attention,
+              created_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          `)
+          .run(
+            msgUid,
+            channelId,
+            input.senderType,
+            input.senderName.trim() || 'Agent',
+            input.nodeId?.trim() || 'local',
+            input.nodeName?.trim() || '',
+            input.taskId?.trim() || null,
+            input.taskTitle?.trim() || null,
+            input.agentId?.trim() || null,
+            input.sessionId?.trim() || null,
+            input.provider?.trim() || null,
+            input.kind,
+            input.background?.trim() || null,
+            input.conclusion?.trim() || null,
+            input.content ?? '',
+            JSON.stringify(artifacts),
+            JSON.stringify(attachments),
+            JSON.stringify(mentions),
+            input.needsUserAttention ? 1 : 0,
+            createdAt,
+          )
+      : db
+          .prepare(`
+            INSERT INTO group_messages (
+              msg_uid,
+              channel_id,
+              sender_type,
+              sender_name,
+              node_id,
+              node_name,
+              task_id,
+              task_title,
+              session_id,
+              provider,
+              kind,
+              background,
+              conclusion,
+              content,
+              artifacts_json,
+              attachments_json,
+              mentions_json,
+              needs_user_attention,
+              created_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          `)
+          .run(
+            msgUid,
+            channelId,
+            input.senderType,
+            input.senderName.trim() || 'Agent',
+            input.nodeId?.trim() || 'local',
+            input.nodeName?.trim() || '',
+            input.taskId?.trim() || null,
+            input.taskTitle?.trim() || null,
+            input.sessionId?.trim() || null,
+            input.provider?.trim() || null,
+            input.kind,
+            input.background?.trim() || null,
+            input.conclusion?.trim() || null,
+            input.content ?? '',
+            JSON.stringify(artifacts),
+            JSON.stringify(attachments),
+            JSON.stringify(mentions),
+            input.needsUserAttention ? 1 : 0,
+            createdAt,
+          );
 
     touchChannel(channelId, createdAt);
 
@@ -1170,6 +1234,15 @@ export function createGroupChatRepository(resolveDb: () => Database = getConnect
       lastMessagePreview: buildMessagePreview(latestMessage),
       lastMessageAt: latestMessage?.createdAt ?? null,
       lastSenderName: latestMessage?.senderName ?? null,
+      ...(latestMessage
+        ? {
+            lastSenderType: latestMessage.senderType,
+            lastSenderNodeId: latestMessage.nodeId,
+            lastSenderAgentId: latestMessage.agentId ?? null,
+            lastSenderSessionId: latestMessage.sessionId ?? null,
+            lastSenderTaskId: latestMessage.taskId ?? null,
+          }
+        : {}),
       unreadCount,
     };
   };
@@ -1189,6 +1262,7 @@ export function createGroupChatRepository(resolveDb: () => Database = getConnect
     const normalizedReader = userReaderId.trim();
     const localStatuses = loadLocalProjectStatusMap(db);
 
+    const withAgentId = hasMessageAgentIdColumn(db);
     type ChannelSummaryJoinedRow = GroupChannelRow & {
       latest_msg_id: number | null;
       latest_msg_content: string | null;
@@ -1196,6 +1270,11 @@ export function createGroupChatRepository(resolveDb: () => Database = getConnect
       latest_msg_background: string | null;
       latest_msg_created_at: string | null;
       latest_msg_sender_name: string | null;
+      latest_msg_sender_type: GroupMessageSenderType | null;
+      latest_msg_node_id: string | null;
+      latest_msg_agent_id: string | null;
+      latest_msg_session_id: string | null;
+      latest_msg_task_id: string | null;
       unread_count: number;
     };
 
@@ -1226,6 +1305,11 @@ export function createGroupChatRepository(resolveDb: () => Database = getConnect
           lm.background AS latest_msg_background,
           lm.created_at AS latest_msg_created_at,
           lm.sender_name AS latest_msg_sender_name,
+          lm.sender_type AS latest_msg_sender_type,
+          lm.node_id AS latest_msg_node_id,
+          ${withAgentId ? 'lm.agent_id' : 'NULL'} AS latest_msg_agent_id,
+          lm.session_id AS latest_msg_session_id,
+          lm.task_id AS latest_msg_task_id,
           COALESCE(u.unread_count, 0) AS unread_count
         FROM group_channels c
         LEFT JOIN latest_ids li ON li.channel_id = c.id
@@ -1248,6 +1332,15 @@ export function createGroupChatRepository(resolveDb: () => Database = getConnect
           : null,
         lastMessageAt: row.latest_msg_created_at ?? null,
         lastSenderName: row.latest_msg_sender_name ?? null,
+        ...(row.latest_msg_id !== null && row.latest_msg_sender_type
+          ? {
+              lastSenderType: row.latest_msg_sender_type,
+              lastSenderNodeId: row.latest_msg_node_id ?? 'local',
+              lastSenderAgentId: row.latest_msg_agent_id?.trim() || null,
+              lastSenderSessionId: row.latest_msg_session_id?.trim() || null,
+              lastSenderTaskId: row.latest_msg_task_id?.trim() || null,
+            }
+          : {}),
         unreadCount: Number(row.unread_count ?? 0),
       };
     });

@@ -11,6 +11,7 @@ import {
   createGroupChatRepository,
   createWorkbenchTasksRepository,
   getConnection,
+  getDatabasePath,
   GROUP_CHANNELS_TABLE_SCHEMA_SQL,
   GROUP_CURSORS_TABLE_SCHEMA_SQL,
   GROUP_MESSAGES_TABLE_SCHEMA_SQL,
@@ -241,6 +242,113 @@ describe('SQLite WAL, permissions, migration safety, and N+1 elimination', () =>
       assert.deepEqual(activeOnly[0].repos, ['repo-active']);
       assert.equal(activeOnly[0].checklistItems.length, 1);
       assert.equal(activeOnly[0].checklistItems[0].text, 'Step 1');
+    } finally {
+      db.close();
+    }
+  });
+
+  it('never resolves getDatabasePath() to ~/.cloudcli/auth.db or ~/.friday/auth.db in test environment when DATABASE_PATH is unset', () => {
+    const prevDbPath = process.env.DATABASE_PATH;
+    const realHome = os.homedir();
+    const prodCloudcliDb = path.resolve(path.join(realHome, '.cloudcli', 'auth.db'));
+    const prodFridayDb = path.resolve(path.join(realHome, '.friday', 'auth.db'));
+    const tmpRoot = path.resolve(os.tmpdir());
+
+    try {
+      delete process.env.DATABASE_PATH;
+      const resolvedWhenUnset = path.resolve(getDatabasePath());
+      assert.notEqual(resolvedWhenUnset, prodCloudcliDb);
+      assert.notEqual(resolvedWhenUnset, prodFridayDb);
+      assert.ok(
+        resolvedWhenUnset.startsWith(tmpRoot),
+        `Expected isolated temp DB under ${tmpRoot}, got ${resolvedWhenUnset}`,
+      );
+
+      process.env.DATABASE_PATH = prodCloudcliDb;
+      const resolvedWhenProdCloudcli = path.resolve(getDatabasePath());
+      assert.notEqual(resolvedWhenProdCloudcli, prodCloudcliDb);
+      assert.ok(resolvedWhenProdCloudcli.startsWith(tmpRoot));
+
+      process.env.DATABASE_PATH = prodFridayDb;
+      const resolvedWhenProdFriday = path.resolve(getDatabasePath());
+      assert.notEqual(resolvedWhenProdFriday, prodFridayDb);
+      assert.ok(resolvedWhenProdFriday.startsWith(tmpRoot));
+    } finally {
+      if (prevDbPath === undefined) delete process.env.DATABASE_PATH;
+      else process.env.DATABASE_PATH = prevDbPath;
+    }
+  });
+
+  it('idempotently adds group_messages.agent_id and backfills historical agent messages by (node_id, session_id)', () => {
+    const db = new Database(':memory:');
+    try {
+      // Simulate pre-2.4.2 legacy tables without `group_messages.agent_id`.
+      db.exec(`
+        CREATE TABLE users (id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT UNIQUE NOT NULL, password_hash TEXT NOT NULL);
+        CREATE TABLE group_messages (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          msg_uid TEXT NOT NULL UNIQUE,
+          channel_id TEXT NOT NULL DEFAULT 'group',
+          sender_type TEXT NOT NULL CHECK (sender_type IN ('owner', 'member', 'user', 'system')),
+          sender_name TEXT NOT NULL,
+          node_id TEXT NOT NULL DEFAULT 'local',
+          node_name TEXT NOT NULL DEFAULT '',
+          task_id TEXT,
+          task_title TEXT,
+          session_id TEXT,
+          provider TEXT,
+          kind TEXT NOT NULL CHECK (kind IN ('report', 'chat', 'system_fallback')),
+          background TEXT,
+          conclusion TEXT,
+          content TEXT NOT NULL DEFAULT '',
+          artifacts_json TEXT NOT NULL DEFAULT '[]',
+          attachments_json TEXT NOT NULL DEFAULT '[]',
+          mentions_json TEXT NOT NULL DEFAULT '[]',
+          needs_user_attention INTEGER NOT NULL DEFAULT 0,
+          created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE TABLE workbench_agents (
+          id TEXT PRIMARY KEY NOT NULL,
+          node_id TEXT NOT NULL DEFAULT 'local',
+          name TEXT NOT NULL,
+          role TEXT NOT NULL DEFAULT 'general',
+          provider TEXT NOT NULL DEFAULT 'agy',
+          session_id TEXT,
+          avatar_pokemon_id INTEGER,
+          workspace_dir TEXT NOT NULL DEFAULT '',
+          launch_cwd TEXT NOT NULL DEFAULT '',
+          status TEXT NOT NULL DEFAULT 'active',
+          created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+          updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+        INSERT INTO workbench_agents (id, node_id, name, role, provider, session_id, status)
+        VALUES
+          ('friday-high', 'local', '阿尔宙斯', '总控', 'agy', 'sess-coord-1', 'active'),
+          ('eng-1', 'local', '杰尼龟', '前端', 'agy', 'sess-eng-old', 'active');
+        INSERT INTO group_messages (msg_uid, channel_id, sender_type, sender_name, node_id, task_id, session_id, kind, content)
+        VALUES
+          ('m-owner', 'group', 'owner', '星期五 · high', 'local', '_friday', 'sess-coord-1', 'chat', '总控旧消息'),
+          ('m-eng', 'group', 'member', '工程 1 号', 'local', 'task-mgmt', 'SESS-ENG-OLD', 'chat', '员工旧消息'),
+          ('m-user', 'group', 'user', '我', 'local', NULL, NULL, 'chat', '用户消息'),
+          ('m-sys', 'group', 'system', '系统兜底播报', 'local', 'task-mgmt', 'sess-eng-old', 'system_fallback', '系统消息');
+      `);
+
+      runMigrations(db);
+      // Run twice to guarantee full idempotency.
+      runMigrations(db);
+
+      const cols = (db.prepare('PRAGMA table_info(group_messages)').all() as Array<{ name: string }>).map((c) => c.name);
+      assert.ok(cols.includes('agent_id'));
+
+      const rows = db
+        .prepare('SELECT msg_uid, agent_id FROM group_messages ORDER BY id ASC')
+        .all() as Array<{ msg_uid: string; agent_id: string | null }>;
+      assert.deepEqual(rows, [
+        { msg_uid: 'm-owner', agent_id: 'friday-high' },
+        { msg_uid: 'm-eng', agent_id: 'eng-1' },
+        { msg_uid: 'm-user', agent_id: null },
+        { msg_uid: 'm-sys', agent_id: null },
+      ]);
     } finally {
       db.close();
     }

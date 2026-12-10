@@ -1,6 +1,6 @@
 {
   "name": "friday-workbench",
-  "version": "2.4.1",
+  "version": "2.4.2",
   "productName": "FRIDAY",
   "description": "FRIDAY 2.0 — Multi-agent workbench for persistent AI teams, project kanban, cross-node group chat, and managed CLI terminals.",
   "type": "module",
@@ -34,7 +34,7 @@
     "postbuild:server": "node scripts/promote-dist-server.mjs",
     "preview": "vite preview",
     "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p server/tsconfig.json",
-    "test": "tsx --tsconfig server/tsconfig.json --test \"server/**/*.test.ts\" \"server/**/*.test.js\"",
+    "test": "node scripts/run-server-tests.mjs",
     "test:client": "vitest run",
     "test:all": "npm run test && npm run test:client",
     "lint": "oxlint src/ server/",

@@ -343,6 +343,7 @@ function parseSyncMessagePayload(raw: unknown): GroupMessageRecord | null {
     nodeName: typeof record.nodeName === 'string' ? record.nodeName.trim() : '',
     taskId: typeof record.taskId === 'string' && record.taskId.trim() ? record.taskId.trim() : null,
     taskTitle: typeof record.taskTitle === 'string' && record.taskTitle.trim() ? record.taskTitle.trim() : null,
+    agentId: typeof record.agentId === 'string' && record.agentId.trim() ? record.agentId.trim() : null,
     sessionId: typeof record.sessionId === 'string' && record.sessionId.trim() ? record.sessionId.trim() : null,
     provider: typeof record.provider === 'string' && record.provider.trim() ? record.provider.trim() : null,
     kind: kind as GroupMessageKind,

@@ -609,6 +609,42 @@ const addGroupMessagesAttachmentsJsonColumn = (db: Database): void => {
 };
 
 /**
+ * Idempotently adds `group_messages.agent_id` and backfills missing `agent_id` values
+ * for historical agent messages by matching `(node_id, session_id)` against `workbench_agents`.
+ */
+const addGroupMessagesAgentIdColumn = (db: Database): void => {
+  if (!tableExists(db, 'group_messages')) return;
+  const columnNames = getTableInfo(db, 'group_messages').map((column) => column.name);
+  addColumnToTableIfNotExists(db, 'group_messages', columnNames, 'agent_id', 'TEXT');
+  db.exec('CREATE INDEX IF NOT EXISTS idx_group_messages_agent_id ON group_messages(node_id, agent_id, id DESC)');
+
+  if (!tableExists(db, 'workbench_agents')) return;
+  db.exec(`
+    UPDATE group_messages
+    SET agent_id = (
+      SELECT wa.id
+      FROM workbench_agents wa
+      WHERE wa.node_id = group_messages.node_id
+        AND wa.session_id IS NOT NULL
+        AND LOWER(TRIM(wa.session_id)) = LOWER(TRIM(group_messages.session_id))
+      ORDER BY CASE WHEN wa.status = 'active' THEN 0 ELSE 1 END ASC, wa.updated_at DESC
+      LIMIT 1
+    )
+    WHERE (agent_id IS NULL OR TRIM(agent_id) = '')
+      AND sender_type IN ('owner', 'member')
+      AND session_id IS NOT NULL
+      AND TRIM(session_id) <> ''
+      AND EXISTS (
+        SELECT 1
+        FROM workbench_agents wa
+        WHERE wa.node_id = group_messages.node_id
+          AND wa.session_id IS NOT NULL
+          AND LOWER(TRIM(wa.session_id)) = LOWER(TRIM(group_messages.session_id))
+      )
+  `);
+};
+
+/**
  * Idempotently adds Pokémon progression & evolution columns to `workbench_agents`:
  * - `exp_tokens`: monotonically accumulated non-cached tokens across sessions
  * - `session_token_snapshots_json`: `{ [sessionId]: lastObservedNonCachedTokens }` watermark map
@@ -941,6 +977,7 @@ export const runMigrations = (db: Database) => {
     upgradeWorkbenchTasksSchema(db, backupGuard);
     db.exec(WORKBENCH_AGENTS_TABLES_SCHEMA_SQL);
     addWorkbenchAgentsEvolutionColumns(db);
+    addGroupMessagesAgentIdColumn(db);
     upgradeWorkbenchProjectMembersPrimaryKey(db, backupGuard);
     seedDefaultAgentTemplatesIfNeeded(db);
     db.exec(IM_BRIDGE_TABLES_SCHEMA_SQL);
