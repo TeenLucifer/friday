@@ -456,6 +456,7 @@ export function createApi(fetchFn: FetchImpl = authenticatedFetch) {
   nodes: {
     list: () => get('/api/nodes'),
     self: () => get('/api/nodes/self'),
+    discovered: () => get('/api/nodes/discovered'),
     create: (body: { name?: string; url: string; token: string; insecureTls?: boolean }) =>
       post('/api/nodes', body),
     update: (nodeId: string, body: { name?: string; url?: string; token?: string; insecureTls?: boolean }) =>

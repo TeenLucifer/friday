@@ -43,6 +43,11 @@ import { useChatComposer } from '@/modules/group-chat/hooks/useChatComposer';
 import { useChatScrollAnchor } from '@/modules/group-chat/hooks/useChatScrollAnchor';
 import { usePinnedDmChannels } from '@/modules/group-chat/pinnedChannelsStore';
 import { PokemonAvatarPickerModal } from '@/modules/group-chat/PokemonAvatarPickerModal';
+import {
+  buildOfflineRemoteNodeIdSet,
+  isRemoteNodeOffline,
+  mergeChatNodeStatuses,
+} from '@/modules/group-chat/structuredMentions';
 import { groupSessionMembersByTask, type SessionMemberItem } from '@/modules/group-chat/taskMemberAggregation';
 import { useNodes } from '@/modules/nodes';
 import { useTasks } from '@/modules/tasks';
@@ -165,6 +170,14 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
     () => mergeRoutingNodes(workbenchNodes, memberNodes),
     [memberNodes, workbenchNodes],
   );
+  const effectiveMemberNodes = useMemo(
+    () => mergeChatNodeStatuses(memberNodes, workbenchNodes),
+    [memberNodes, workbenchNodes],
+  );
+  const offlineRemoteNodeIds = useMemo(
+    () => buildOfflineRemoteNodeIdSet(effectiveMemberNodes, workbenchNodes),
+    [effectiveMemberNodes, workbenchNodes],
+  );
   const localWorkbenchRoot = getNodeSnapshot?.(LOCAL_NODE_ID)?.workbenchRoot;
 
   const getNodeTasksAndRepos = useCallback(
@@ -217,8 +230,13 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
   const membersSidebarOpen = isGroupChannel && !membersSidebarCollapsed;
 
   const onlineMemberCount = useMemo(
-    () => groupSessionMembersByTask(members, unassignedTasks, agentAvatarIndex).onlineSessionCount,
-    [agentAvatarIndex, members, unassignedTasks],
+    () =>
+      groupSessionMembersByTask(
+        members.filter((m) => !isRemoteNodeOffline(m.nodeId, offlineRemoteNodeIds)),
+        unassignedTasks.filter((t) => !isRemoteNodeOffline(t.nodeId, offlineRemoteNodeIds)),
+        agentAvatarIndex,
+      ).onlineSessionCount,
+    [agentAvatarIndex, members, offlineRemoteNodeIds, unassignedTasks],
   );
 
   const scroll = useChatScrollAnchor({
@@ -238,7 +256,7 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
     activeChannel,
     members,
     unassignedTasks,
-    nodes: memberNodes,
+    nodes: effectiveMemberNodes,
     agentAvatarIndex,
     isSending,
     sendMessage,
@@ -794,10 +812,10 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
       members,
       participants: activeChannel.participants,
       agentAvatarIndex,
-      nodes: memberNodes,
+      nodes: effectiveMemberNodes,
       userDisplayName: resolvedUserDisplayName,
     }),
-    [activeChannel.participants, agentAvatarIndex, memberNodes, members, resolvedUserDisplayName],
+    [activeChannel.participants, agentAvatarIndex, effectiveMemberNodes, members, resolvedUserDisplayName],
   );
 
   const handleRefreshMembersAndChannels = useCallback(() => {
@@ -831,7 +849,7 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
               activeChannelId={activeChannelId}
               members={members}
               unassignedTasks={unassignedTasks}
-              nodes={memberNodes}
+              nodes={effectiveMemberNodes}
               agentAvatarIndex={agentAvatarIndex}
               onlineMemberCount={onlineMemberCount}
               messagesByChannel={messagesByChannel}
@@ -853,7 +871,7 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
           channelDisplay={channelDisplay}
           headerSubtitle={headerSubtitle}
           members={members}
-          nodes={memberNodes}
+          nodes={effectiveMemberNodes}
           agentAvatarIndex={agentAvatarIndex}
           busyChannelByMember={busyChannelByMember}
           agentParticipants={agentParticipants}
@@ -1116,7 +1134,7 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
           activeChannel={activeChannel}
           members={members}
           unassignedTasks={unassignedTasks}
-          nodes={memberNodes}
+          nodes={effectiveMemberNodes}
           agentAvatarIndex={agentAvatarIndex}
           isLoading={isLoadingMembers}
           onStartDm={startDmChannel}

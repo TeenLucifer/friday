@@ -94,7 +94,7 @@ test('GroupChannelAvatar renders 2/3/4-tile IM member mosaic for project groups 
   assert.ok(cEmpty.querySelector('[data-avatar-kind="project-badge"]'));
   cleanup();
 
-  // 2. 1 AI member + user participant -> 2-tile mosaic (AI Pokémon + USER_AVATAR_SRC) so it never looks like a 1v1 DM.
+  // 2. 1 AI member + user participant -> 1-tile framed mosaic with ONLY the AI Pokémon (never injects user avatar).
   const oneAiWithUser = makeProjectChannel({
     id: 'project:solo-ai',
     title: '单人项目群',
@@ -116,13 +116,38 @@ test('GroupChannelAvatar renders 2/3/4-tile IM member mosaic for project groups 
       } as GroupChannelSummary['participants'][number],
     ],
   });
-  const { container: cTwo } = render(<GroupChannelAvatar channel={oneAiWithUser} />);
+  const { container: cOne } = render(<GroupChannelAvatar channel={oneAiWithUser} />);
+  const oneMosaic = cOne.querySelector('[data-avatar-kind="group-mosaic"]');
+  assert.ok(oneMosaic);
+  assert.equal(oneMosaic?.getAttribute('data-mosaic-count'), '1');
+  const oneImgs = Array.from(oneMosaic?.querySelectorAll('img') ?? []).map((img) => img.getAttribute('src'));
+  assert.deepEqual(oneImgs, ['/avatars/pokemon/25.png']);
+  assert.equal(oneImgs.includes(USER_AVATAR_SRC), false);
+  cleanup();
+
+  // 2b. 2 AI members + user participant -> 2-tile AI mosaic (still excludes user avatar).
+  const twoAiWithUser = makeProjectChannel({
+    id: 'project:duo-ai',
+    title: '双人项目群',
+    participants: [
+      ...oneAiWithUser.participants,
+      {
+        key: 'agent:local:eng-2',
+        kind: 'session',
+        nodeId: 'local',
+        taskId: 'duo-ai',
+        sessionId: 'sess-2',
+        label: '工程 2 号',
+        avatarPokemonId: 7,
+      } as GroupChannelSummary['participants'][number],
+    ],
+  });
+  const { container: cTwo } = render(<GroupChannelAvatar channel={twoAiWithUser} />);
   const twoMosaic = cTwo.querySelector('[data-avatar-kind="group-mosaic"]');
   assert.ok(twoMosaic);
   assert.equal(twoMosaic?.getAttribute('data-mosaic-count'), '2');
   const twoImgs = Array.from(twoMosaic?.querySelectorAll('img') ?? []).map((img) => img.getAttribute('src'));
-  assert.equal(twoImgs[0], '/avatars/pokemon/25.png');
-  assert.equal(twoImgs[1], USER_AVATAR_SRC);
+  assert.deepEqual(twoImgs, ['/avatars/pokemon/25.png', '/avatars/pokemon/7.png']);
   cleanup();
 
   // 3. 3 AI members -> PM placed first in 3-tile pyramid mosaic.

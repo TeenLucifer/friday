@@ -241,32 +241,28 @@ test('renders machine switcher, omits legacy Friday shortcut row from project li
   assert.equal(mockNodesContext.setActiveNodeId.mock.calls.at(-1)?.[0], 'local');
 });
 
-test('shows friendly offline state when selected remote machine is unreachable and allows retry or switching back to local', () => {
+test('hides offline remote machines from SidebarTaskList while keeping online local machine visible', () => {
   setupContexts({
     nodes: [
       { id: LOCAL_NODE_ID, displayName: '本机', status: 'online', isLocal: true },
-      { id: 'node-offline', displayName: '10.10.24.99:3443', url: 'https://10.10.24.99:3443', status: 'offline', isLocal: false, hasToken: true },
+      { id: 'node-offline', displayName: '小新 Linux', url: 'http://10.10.24.99:3001', status: 'offline', isLocal: false, hasToken: true },
     ],
-    activeNodeId: 'node-offline',
-    tasks: [],
+    activeNodeId: LOCAL_NODE_ID,
+    tasks: [makeTask({ id: 'mac-active', title: '本机活跃项目', status: 'in_progress' })],
     localFridayTask: makeTask({ id: '_friday', title: '星期五', status: 'in_progress' }),
-    isActiveNodeOffline: true,
-    error: '无法连接远程节点',
+    isActiveNodeOffline: false,
+    error: null,
   });
 
   render(<SidebarTaskList projects={[]} selectedSession={null} searchFilter="" />);
 
-  // Offline remote node shows clean offline card without falsely rendering Mac's local Friday under the offline node.
+  // Offline remote machine is hidden from the sidebar workbench tree (managed solely in NodeManagerModal).
   assert.equal(screen.queryByTestId('sidebar-friday-row'), null);
-  assert.ok(screen.getByTestId('remote-node-offline'));
-  assert.ok(screen.getByText('远程机器离线'));
-
-  fireEvent.click(screen.getByRole('button', { name: '刷新重试' }));
-  assert.equal(mockNodesContext.refreshNodes.mock.calls.length, 1);
-  assert.equal(mockTasksContext.refreshTasks.mock.calls.at(-1)?.[0], 'node-offline');
-
-  fireEvent.click(screen.getByRole('button', { name: '切回本机' }));
-  assert.equal(mockNodesContext.setActiveNodeId.mock.calls.at(-1)?.[0], 'local');
+  assert.equal(screen.queryByTestId('projects-node-group-node-offline'), null);
+  assert.equal(screen.queryByText('小新 Linux'), null);
+  assert.equal(screen.queryByTestId('remote-node-offline'), null);
+  assert.ok(screen.getByTestId('projects-node-group-local'));
+  assert.ok(screen.getByText('本机活跃项目'));
 });
 
 test('rail variant renders only the centered pixel Poké Ball + status dot without M/W letter glyph', () => {

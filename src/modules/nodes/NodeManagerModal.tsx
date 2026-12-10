@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Check,
   Copy,
@@ -6,18 +6,30 @@ import {
   Pencil,
   PlugZap,
   Plus,
+  Radio,
   RefreshCw,
   Server,
   Trash2,
 } from 'lucide-react';
 
 import { useNodes } from '@/modules/nodes/NodesContext';
+import { api, readApiJson } from '@/shared/api';
+import { formatPlatformBadge } from '@/shared/nodeRouting';
 import { PixelBusyMatrix, PixelCloseIcon } from '@/shared/ui';
 import type {
   WorkbenchNodeInfo,
   WorkbenchNodeProbeResult,
   WorkbenchNodeSelfPairingInfo,
 } from '@/shared/types';
+
+type DiscoveredLanPeer = {
+  peerId: string;
+  machineName?: string;
+  platform?: string;
+  url: string;
+  urls?: string[];
+  lastSeenAt?: string;
+};
 
 type NodeManagerModalProps = {
   isOpen: boolean;
@@ -56,9 +68,50 @@ export default function NodeManagerModal({ isOpen, onClose }: NodeManagerModalPr
   const [isSaving, setIsSaving] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
   const [isRefreshing, setIsRefreshing] = useState(false);
+  const [discoveredPeers, setDiscoveredPeers] = useState<DiscoveredLanPeer[]>([]);
+  const [isLoadingDiscovered, setIsLoadingDiscovered] = useState(false);
 
   const localNode = nodes.find((node) => node.isLocal) ?? null;
-  const remoteNodes = nodes.filter((node) => !node.isLocal);
+  const remoteNodes = useMemo(() => nodes.filter((node) => !node.isLocal), [nodes]);
+
+  const fetchDiscoveredPeersList = useCallback(async (): Promise<DiscoveredLanPeer[]> => {
+    if (typeof api.nodes?.discovered !== 'function') {
+      return [];
+    }
+    try {
+      const response = await api.nodes.discovered();
+      if (!response.ok) {
+        return [];
+      }
+      const data = await readApiJson<{ peers?: DiscoveredLanPeer[]; nodes?: DiscoveredLanPeer[] }>(response);
+      const list = Array.isArray(data.peers)
+        ? data.peers
+        : (Array.isArray(data.nodes) ? data.nodes : []);
+      return list.filter((item) => Boolean(item?.peerId && item?.url));
+    } catch {
+      return [];
+    }
+  }, []);
+
+  const loadDiscoveredPeers = useCallback(async () => {
+    setIsLoadingDiscovered(true);
+    try {
+      const list = await fetchDiscoveredPeersList();
+      setDiscoveredPeers(list);
+    } finally {
+      setIsLoadingDiscovered(false);
+    }
+  }, [fetchDiscoveredPeersList]);
+
+  const unpairedDiscoveredPeers = useMemo(() => {
+    const pairedIds = new Set(remoteNodes.map((node) => node.id));
+    const pairedUrls = new Set(remoteNodes.map((node) => (node.url || '').replace(/\/+$/, '').toLowerCase()));
+    return discoveredPeers.filter((peer) => {
+      if (pairedIds.has(peer.peerId)) return false;
+      const normUrl = (peer.url || '').replace(/\/+$/, '').toLowerCase();
+      return !pairedUrls.has(normUrl);
+    });
+  }, [discoveredPeers, remoteNodes]);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -68,10 +121,13 @@ export default function NodeManagerModal({ isOpen, onClose }: NodeManagerModalPr
         if (!disposed) setSelfInfo(info);
       })
       .catch(() => undefined);
+    void fetchDiscoveredPeersList().then((list) => {
+      if (!disposed) setDiscoveredPeers(list);
+    });
     return () => {
       disposed = true;
     };
-  }, [getSelfPairingInfo, isOpen]);
+  }, [fetchDiscoveredPeersList, getSelfPairingInfo, isOpen]);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -84,12 +140,12 @@ export default function NodeManagerModal({ isOpen, onClose }: NodeManagerModalPr
 
   if (!isOpen) return null;
 
-  const openCreateForm = () => {
+  const openCreateForm = (prefill?: { name?: string; url?: string }) => {
     setFormMode({ kind: 'create' });
-    setName('');
-    setUrl('');
+    setName(prefill?.name ?? '');
+    setUrl(prefill?.url ?? '');
     setToken('');
-    setInsecureTls(true);
+    setInsecureTls(prefill?.url ? prefill.url.trim().toLowerCase().startsWith('https://') : true);
     setTestResult(null);
     setFormError(null);
   };
@@ -132,7 +188,7 @@ export default function NodeManagerModal({ isOpen, onClose }: NodeManagerModalPr
   const handleRefresh = async () => {
     setIsRefreshing(true);
     try {
-      await refreshNodes();
+      await Promise.all([refreshNodes(), loadDiscoveredPeers()]);
     } finally {
       setIsRefreshing(false);
     }
@@ -189,6 +245,7 @@ export default function NodeManagerModal({ isOpen, onClose }: NodeManagerModalPr
           token: token.trim(),
           insecureTls,
         });
+        void loadDiscoveredPeers();
       } else if (formMode.kind === 'edit') {
         await updateNode(formMode.node.id, {
           name: name.trim(),
@@ -340,7 +397,7 @@ export default function NodeManagerModal({ isOpen, onClose }: NodeManagerModalPr
               {formMode.kind === 'idle' && (
                 <button
                   type="button"
-                  onClick={openCreateForm}
+                  onClick={() => openCreateForm()}
                   className="inline-flex items-center gap-1 rounded-md bg-primary px-2.5 py-1 text-[11px] font-medium text-primary-foreground hover:opacity-90"
                 >
                   <Plus className="h-3 w-3" />
@@ -398,6 +455,55 @@ export default function NodeManagerModal({ isOpen, onClose }: NodeManagerModalPr
                     </button>
                   </div>
                 ))}
+              </div>
+            )}
+          </div>
+
+          {/* LAN auto-discovered unpaired peers */}
+          <div data-testid="lan-discovered-nodes-section">
+            <div className="mb-2 flex items-center justify-between gap-2">
+              <span className="inline-flex items-center gap-1.5 font-medium text-foreground">
+                <Radio className="h-3.5 w-3.5 text-emerald-500" />
+                <span>局域网发现的节点 ({unpairedDiscoveredPeers.length})</span>
+              </span>
+              {isLoadingDiscovered && (
+                <span className="text-[10px] text-muted-foreground">扫描中…</span>
+              )}
+            </div>
+
+            {unpairedDiscoveredPeers.length === 0 ? (
+              <div className="rounded-lg border border-dashed border-border/70 px-3 py-2.5 text-center text-[11px] text-muted-foreground/80">
+                暂未发现同局域网内未配对的 FRIDAY 节点
+              </div>
+            ) : (
+              <div className="space-y-1.5">
+                {unpairedDiscoveredPeers.map((peer) => {
+                  const displayLabel = peer.machineName?.trim() || peer.peerId;
+                  const platformBadge = formatPlatformBadge(peer.platform, true);
+                  return (
+                    <div
+                      key={peer.peerId}
+                      data-testid={`discovered-peer-${peer.peerId}`}
+                      className="flex items-center gap-2 rounded-lg border border-emerald-500/30 bg-emerald-500/5 px-2.5 py-2"
+                    >
+                      <span className="font-pixel bg-amber-500/12 shrink-0 rounded-[2px] border border-amber-500/45 px-1 py-0.5 text-[8px] leading-none text-amber-600 dark:text-amber-300">
+                        {platformBadge}
+                      </span>
+                      <div className="min-w-0 flex-1">
+                        <div className="truncate font-medium text-foreground">{displayLabel}</div>
+                        <div className="truncate font-mono text-[10px] text-muted-foreground">{peer.url}</div>
+                      </div>
+                      <button
+                        type="button"
+                        data-testid={`discovered-peer-pair-${peer.peerId}`}
+                        onClick={() => openCreateForm({ name: displayLabel, url: peer.url })}
+                        className="shrink-0 rounded-md bg-primary px-2.5 py-1 text-[11px] font-medium text-primary-foreground hover:opacity-90"
+                      >
+                        一键配对
+                      </button>
+                    </div>
+                  );
+                })}
               </div>
             )}
           </div>

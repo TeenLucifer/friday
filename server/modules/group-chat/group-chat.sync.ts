@@ -74,7 +74,8 @@ export type GroupSyncSocketFactory = (
 
 export type GroupChatSyncManagerDependencies = {
   groupChatService: GroupChatService;
-  nodesService?: Pick<NodesService, 'listStoredRemoteNodes' | 'onNodesChanged'>;
+  nodesService?: Pick<NodesService, 'listStoredRemoteNodes' | 'onNodesChanged'> & Partial<Pick<NodesService, 'getSelfId'>>;
+  getSelfPeerId?: () => string;
   createWebSocket?: GroupSyncSocketFactory;
   initialBackoffMs?: number;
   maxBackoffMs?: number;
@@ -85,6 +86,7 @@ export type GroupChatSyncManagerDependencies = {
 type InboundHubPeer = {
   ws: WebSocket;
   greeted: boolean;
+  peerId?: string;
   hubNodeId?: string;
   hubNodeName?: string;
   capabilities: Set<string>;
@@ -96,6 +98,7 @@ type OutboundNodeConnection = {
   ws: WebSocket | null;
   state: GroupSyncStatusSnapshot['state'];
   handshakeComplete: boolean;
+  remotePeerId?: string;
   capabilities: Set<string>;
   attempt: number;
   reconnectTimer: ReturnType<typeof setTimeout> | null;
@@ -454,6 +457,88 @@ export function createGroupChatSyncManager(dependencies: GroupChatSyncManagerDep
   let unsubscribeNodes: (() => void) | null = null;
   let started = false;
 
+  const normalizePeerIdToken = (raw: unknown): string | undefined => {
+    if (typeof raw !== 'string') return undefined;
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed === LOCAL_NODE_ID || trimmed === 'hub') return undefined;
+    return trimmed;
+  };
+
+  const resolveSelfPeerId = (): string | undefined =>
+    normalizePeerIdToken(dependencies.getSelfPeerId?.() ?? nodesService?.getSelfId?.());
+
+  const getOutboundCanonicalPeerId = (entry: OutboundNodeConnection): string =>
+    normalizePeerIdToken(entry.remotePeerId)
+    ?? normalizePeerIdToken(entry.node.peerId)
+    ?? entry.node.id;
+
+  const getInboundCanonicalPeerId = (peer: InboundHubPeer): string =>
+    normalizePeerIdToken(peer.peerId)
+    ?? normalizePeerIdToken(peer.hubNodeId)
+    ?? 'hub';
+
+  const hasGreetedInboundForPeerId = (peerId: string): boolean => {
+    if (!peerId || peerId === LOCAL_NODE_ID || peerId === 'hub') return false;
+    for (const peer of inboundHubPeers.values()) {
+      if (peer.greeted && peer.ws.readyState === WS_OPEN_STATE && peer.peerId === peerId) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const hasReadyOutboundForPeerId = (peerId: string): boolean => {
+    if (!peerId || peerId === LOCAL_NODE_ID || peerId === 'hub') return false;
+    for (const entry of outboundNodes.values()) {
+      if (
+        entry.state === 'connected'
+        && entry.handshakeComplete
+        && entry.ws?.readyState === WS_OPEN_STATE
+        && getOutboundCanonicalPeerId(entry) === peerId
+      ) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  /**
+   * Full-mesh P2P tie-breaker: when both A->B and B->A sockets are handshaked for the same peerId pair,
+   * the higher-peerId side skips redundant outbound delivery (using its greeted inbound link instead),
+   * while the lower-peerId side skips redundant inbound delivery (using its ready outbound link instead).
+   * If only one direction is reachable (e.g. one-way firewall), neither side is superseded.
+   */
+  const isOutboundSupersededByInbound = (entry: OutboundNodeConnection): boolean => {
+    const selfPeerId = resolveSelfPeerId();
+    const remotePeerId = normalizePeerIdToken(getOutboundCanonicalPeerId(entry));
+    if (!selfPeerId || !remotePeerId || selfPeerId === remotePeerId) return false;
+    if (!hasGreetedInboundForPeerId(remotePeerId)) return false;
+    return selfPeerId > remotePeerId;
+  };
+
+  const isInboundSupersededByOutbound = (peer: InboundHubPeer): boolean => {
+    const selfPeerId = resolveSelfPeerId();
+    const remotePeerId = normalizePeerIdToken(peer.peerId);
+    if (!selfPeerId || !remotePeerId || selfPeerId === remotePeerId) return false;
+    if (!hasReadyOutboundForPeerId(remotePeerId)) return false;
+    return selfPeerId < remotePeerId;
+  };
+
+  const getActiveInboundPeersDeduplicated = (): InboundHubPeer[] => {
+    const latestByKey = new Map<string, InboundHubPeer>();
+    let anonymousIdx = 0;
+    for (const peer of inboundHubPeers.values()) {
+      if (!peer.greeted || peer.ws.readyState !== WS_OPEN_STATE) continue;
+      if (isInboundSupersededByOutbound(peer)) continue;
+      const dedupeKey = normalizePeerIdToken(peer.peerId) ?? `__anon_${anonymousIdx++}`;
+      const existing = latestByKey.get(dedupeKey);
+      if (!existing || peer.connectedAt >= existing.connectedAt) {
+        latestByKey.set(dedupeKey, peer);
+      }
+    }
+    return Array.from(latestByKey.values());
+  };
+
   const settlePendingRequestsForSocket = (
     ws: WebSocket | null,
     reason: GroupMemberNodeFailureReason,
@@ -649,6 +734,7 @@ export function createGroupChatSyncManager(dependencies: GroupChatSyncManagerDep
       entry.ws = null;
     }
     entry.handshakeComplete = false;
+    entry.remotePeerId = undefined;
     entry.capabilities.clear();
     if (options.closeSocket && socket && (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING)) {
       try {
@@ -763,6 +849,10 @@ export function createGroupChatSyncManager(dependencies: GroupChatSyncManagerDep
         const lastSeenUid = typeof frame.lastSeenUid === 'string' && frame.lastSeenUid.trim()
           ? frame.lastSeenUid.trim()
           : null;
+        const remotePeerId = normalizePeerIdToken(frame.peerId);
+        if (remotePeerId) {
+          peer.peerId = remotePeerId;
+        }
         if (typeof frame.hubNodeId === 'string' && frame.hubNodeId.trim()) {
           peer.hubNodeId = frame.hubNodeId.trim();
         }
@@ -773,6 +863,7 @@ export function createGroupChatSyncManager(dependencies: GroupChatSyncManagerDep
           groupChatService.setAssignedNodeIdOnHub(frame.assignedNodeId.trim());
         }
         peer.capabilities = parseCapabilities(frame.capabilities);
+        const selfPeerId = resolveSelfPeerId();
 
         void (async () => {
           let syncedChannelCount = 0;
@@ -787,6 +878,7 @@ export function createGroupChatSyncManager(dependencies: GroupChatSyncManagerDep
           peer.greeted = true;
           sendJson(ws, {
             type: 'hello_ack',
+            ...(selfPeerId ? { peerId: selfPeerId } : {}),
             nodeName: groupChatService.getNodeName(),
             latestId: groupChatService.repository.getLatestMessageId(),
             replayedCount,
@@ -797,6 +889,20 @@ export function createGroupChatSyncManager(dependencies: GroupChatSyncManagerDep
             ],
           });
         })();
+        return;
+      }
+
+      if (frame.type === 'channel_upsert') {
+        const channel = parseSyncChannelPayload(frame.channel);
+        if (!channel) return;
+        const sourceNodeId = getInboundCanonicalPeerId(peer);
+        groupChatService.ingestRemoteChannel({
+          channel,
+          direction: 'downstream',
+          sourceNodeId,
+          sourceNodeName: peer.hubNodeName || sourceNodeId,
+          onlyIfExists: frame.onlyIfExists === true,
+        });
         return;
       }
 
@@ -888,6 +994,7 @@ export function createGroupChatSyncManager(dependencies: GroupChatSyncManagerDep
 
     entry.state = 'connecting';
     entry.handshakeComplete = false;
+    entry.remotePeerId = undefined;
     entry.capabilities.clear();
     const ws = createWebSocket(wsUrl, {
       headers: {
@@ -909,8 +1016,10 @@ export function createGroupChatSyncManager(dependencies: GroupChatSyncManagerDep
       entry.handshakeComplete = false;
       entry.capabilities.clear();
       const cursor = groupChatService.repository.getCursor(buildNodeSyncCursorId(entry.node.id));
+      const selfPeerId = resolveSelfPeerId();
       sendJson(ws, {
         type: 'hello',
+        ...(selfPeerId ? { peerId: selfPeerId } : {}),
         hubNodeId: groupChatService.getNodeId(),
         hubNodeName: groupChatService.getNodeName(),
         assignedNodeId: entry.node.id,
@@ -986,6 +1095,7 @@ export function createGroupChatSyncManager(dependencies: GroupChatSyncManagerDep
         entry.attempt = 0;
         entry.lastError = null;
         entry.handshakeComplete = true;
+        entry.remotePeerId = normalizePeerIdToken(frame.peerId) ?? normalizePeerIdToken(entry.node.peerId);
         entry.capabilities = parseCapabilities(frame.capabilities);
         return;
       }
@@ -1065,27 +1175,47 @@ export function createGroupChatSyncManager(dependencies: GroupChatSyncManagerDep
   const ensureChannelSubscription = (): void => {
     if (unsubscribeChannels) return;
     unsubscribeChannels = groupChatService.onChannelUpserted((channel, meta) => {
-      // ONLY local-origin active project group channels are pushed upstream to connected Hubs.
+      // ONLY local-origin active project group channels are pushed to connected peers.
       if (meta.origin !== 'local') return;
       if (!isProjectGroupChannelId(channel.id)) return;
       const projectRef = resolveProjectChannelRef(channel);
       if (!projectRef || projectRef.projectNodeId !== LOCAL_NODE_ID) return;
-      if (inboundHubPeers.size === 0) return;
+      if (inboundHubPeers.size === 0 && outboundNodes.size === 0) return;
 
       void groupChatService
         .resolveLocalProjectChannelState(channel)
         .then(({ channel: resolvedChannel, isActive }) => {
-          for (const [ws, peer] of [...inboundHubPeers.entries()]) {
-            if (!peer.greeted) continue;
-            if (
-              !sendJson(ws, {
-                type: 'channel_upsert',
-                channel: resolvedChannel,
-                ...(isActive ? {} : { onlyIfExists: true }),
-              })
-            ) {
-              inboundHubPeers.delete(ws);
+          const sentPeerIds = new Set<string>();
+          const framePayload = {
+            type: 'channel_upsert',
+            channel: resolvedChannel,
+            ...(isActive ? {} : { onlyIfExists: true }),
+          };
+
+          for (const peer of getActiveInboundPeersDeduplicated()) {
+            const peerCanonicalId = normalizePeerIdToken(peer.peerId);
+            if (peerCanonicalId) {
+              sentPeerIds.add(peerCanonicalId);
             }
+            if (!sendJson(peer.ws, framePayload)) {
+              inboundHubPeers.delete(peer.ws);
+            }
+          }
+
+          for (const entry of outboundNodes.values()) {
+            if (
+              entry.state !== 'connected'
+              || !entry.handshakeComplete
+              || entry.ws?.readyState !== WS_OPEN_STATE
+              || !entry.capabilities.has(GROUP_SYNC_CAPABILITY_CHANNEL_SYNC)
+            ) {
+              continue;
+            }
+            if (isOutboundSupersededByInbound(entry)) continue;
+            const remotePeerId = normalizePeerIdToken(getOutboundCanonicalPeerId(entry));
+            if (remotePeerId && sentPeerIds.has(remotePeerId)) continue;
+            if (remotePeerId) sentPeerIds.add(remotePeerId);
+            sendJson(entry.ws, framePayload);
           }
         })
         .catch(() => undefined);
@@ -1103,7 +1233,10 @@ export function createGroupChatSyncManager(dependencies: GroupChatSyncManagerDep
 
       messageBroadcastQueue = messageBroadcastQueue
         .then(async () => {
-          const needsUpstream = meta.origin === 'local' && inboundHubPeers.size > 0;
+          const activeInboundPeers = meta.origin === 'local'
+            ? getActiveInboundPeersDeduplicated()
+            : [];
+          const needsUpstream = activeInboundPeers.length > 0;
           const isProjectGroupMsg = isProjectGroupChannelId(syncChannel?.id ?? message.channelId);
           const projectRef = isProjectGroupMsg
             ? resolveProjectChannelRef(syncChannel ?? { id: message.channelId })
@@ -1114,16 +1247,27 @@ export function createGroupChatSyncManager(dependencies: GroupChatSyncManagerDep
             isTargetNode: boolean;
             targetSessionId?: string;
           }> = [];
+          const seenOutboundPeerIds = new Set<string>();
           if (meta.origin === 'local' || meta.origin === 'upstream') {
             for (const [nodeId, entry] of outboundNodes.entries()) {
-              if (meta.origin === 'upstream' && meta.sourceNodeId === nodeId) {
+              const canonicalPeerId = getOutboundCanonicalPeerId(entry);
+              if (
+                meta.origin === 'upstream'
+                && (meta.sourceNodeId === nodeId || meta.sourceNodeId === canonicalPeerId)
+              ) {
                 continue;
               }
               if (entry.state !== 'connected') continue;
+              if (isOutboundSupersededByInbound(entry)) continue;
+              if (seenOutboundPeerIds.has(canonicalPeerId)) continue;
+              seenOutboundPeerIds.add(canonicalPeerId);
               const matchedRemoteParticipants = syncChannel
-                ? syncChannel.participants.filter((participant) => participant.nodeId === nodeId)
+                ? syncChannel.participants.filter(
+                    (participant) => participant.nodeId === nodeId || participant.nodeId === canonicalPeerId,
+                  )
                 : [];
-              const isProjectOwnedByNode = projectRef?.projectNodeId === nodeId;
+              const isProjectOwnedByNode =
+                projectRef?.projectNodeId === nodeId || projectRef?.projectNodeId === canonicalPeerId;
               const isTargetNode = matchedRemoteParticipants.length > 0 || isProjectOwnedByNode;
               if (isProjectGroupMsg && !isTargetNode) {
                 continue;
@@ -1145,10 +1289,11 @@ export function createGroupChatSyncManager(dependencies: GroupChatSyncManagerDep
             groupChatService.getAssetsDir(),
           );
 
-          // 1. Node -> Hub real-time upstream: ONLY local-origin messages are ever sent upstream.
+          // 1. Node -> Hub real-time upstream: ONLY local-origin messages are ever sent upstream (deduplicated per peerId).
           if (needsUpstream) {
-            for (const [ws, peer] of [...inboundHubPeers.entries()]) {
-              if (!peer.greeted) continue;
+            for (const peer of activeInboundPeers) {
+              const ws = peer.ws;
+              if (!peer.greeted || !inboundHubPeers.has(ws)) continue;
               if (!(await waitForSocketDrain(ws))) {
                 cleanupInboundHubPeer(ws, 'Hub sync socket closed during send');
                 continue;
@@ -1237,22 +1382,57 @@ export function createGroupChatSyncManager(dependencies: GroupChatSyncManagerDep
 
     const tasks: Array<Promise<RemoteNodeMembersQueryOutcome>> = [];
     const queriedNodeIds = new Set<string>();
+    const queriedPeerIds = new Set<string>();
+
+    // Index active greeted inbound peers by canonical peerId so we can deduplicate full-mesh links
+    // and fall back cleanly when one direction is blocked by a firewall.
+    const latestInboundByPeerId = new Map<string, InboundHubPeer>();
+    for (const peer of inboundHubPeers.values()) {
+      if (!peer.greeted || peer.ws.readyState !== WS_OPEN_STATE) continue;
+      const canonicalInboundId = getInboundCanonicalPeerId(peer);
+      const existing = latestInboundByPeerId.get(canonicalInboundId);
+      if (!existing || peer.connectedAt >= existing.connectedAt) {
+        latestInboundByPeerId.set(canonicalInboundId, peer);
+      }
+    }
+
+    const storedOutboundByPeerId = new Map<string, OutboundNodeConnection>();
+    for (const entry of outboundNodes.values()) {
+      const canonicalPeerId = getOutboundCanonicalPeerId(entry);
+      if (!storedOutboundByPeerId.has(canonicalPeerId)) {
+        storedOutboundByPeerId.set(canonicalPeerId, entry);
+      }
+    }
 
     // 1. Hub -> remote Nodes over outbound `/ws/group-sync` connections.
     for (const entry of outboundNodes.values()) {
-      queriedNodeIds.add(entry.node.id);
+      const canonicalPeerId = getOutboundCanonicalPeerId(entry);
+      if (queriedNodeIds.has(entry.node.id) || queriedPeerIds.has(canonicalPeerId)) {
+        continue;
+      }
+
       const displayName = deriveNodeDisplayName(
         entry.node.name,
         entry.node.url,
         entry.node.remoteHostname,
       );
+      const outboundReady =
+        entry.state === 'connected'
+        && Boolean(entry.ws)
+        && entry.ws!.readyState === WS_OPEN_STATE
+        && entry.handshakeComplete;
+      const matchingInbound = latestInboundByPeerId.get(canonicalPeerId);
 
-      if (
-        entry.state !== 'connected'
-        || !entry.ws
-        || entry.ws.readyState !== WS_OPEN_STATE
-        || !entry.handshakeComplete
-      ) {
+      // If superseded by active inbound (higher peerId in full mesh) or outbound is down while inbound is active,
+      // defer to the greeted inbound socket to avoid duplicate RPCs and false disconnected statuses.
+      if (matchingInbound && (isOutboundSupersededByInbound(entry) || !outboundReady)) {
+        continue;
+      }
+
+      queriedNodeIds.add(entry.node.id);
+      queriedPeerIds.add(canonicalPeerId);
+
+      if (!outboundReady || !entry.ws) {
         tasks.push(
           Promise.resolve({
             nodeId: entry.node.id,
@@ -1293,24 +1473,22 @@ export function createGroupChatSyncManager(dependencies: GroupChatSyncManagerDep
       );
     }
 
-    // 2. Node -> Hub over inbound `/ws/group-sync` connections (deduplicated per hubNodeId).
-    const latestInboundByHubId = new Map<string, InboundHubPeer>();
-    for (const peer of inboundHubPeers.values()) {
-      if (!peer.greeted || peer.ws.readyState !== WS_OPEN_STATE) continue;
-      const peerNodeId = peer.hubNodeId && peer.hubNodeId !== LOCAL_NODE_ID ? peer.hubNodeId : 'hub';
-      if (queriedNodeIds.has(peerNodeId)) continue;
-      const existing = latestInboundByHubId.get(peerNodeId);
-      if (!existing || peer.connectedAt >= existing.connectedAt) {
-        latestInboundByHubId.set(peerNodeId, peer);
-      }
-    }
+    // 2. Node -> Hub over inbound `/ws/group-sync` connections (deduplicated per canonical peerId).
+    for (const [peerCanonicalId, peer] of latestInboundByPeerId.entries()) {
+      if (queriedPeerIds.has(peerCanonicalId) || queriedNodeIds.has(peerCanonicalId)) continue;
+      const matchedStored = storedOutboundByPeerId.get(peerCanonicalId);
+      const resolvedNodeId = matchedStored?.node.id ?? peerCanonicalId;
+      if (queriedNodeIds.has(resolvedNodeId)) continue;
+      queriedNodeIds.add(resolvedNodeId);
+      queriedPeerIds.add(peerCanonicalId);
 
-    for (const [peerNodeId, peer] of latestInboundByHubId.entries()) {
-      const peerNodeName = peer.hubNodeName || peerNodeId;
+      const peerNodeName = matchedStored
+        ? deriveNodeDisplayName(matchedStored.node.name, matchedStored.node.url, matchedStored.node.remoteHostname)
+        : (peer.hubNodeName || peerCanonicalId);
       if (!peer.capabilities.has(GROUP_SYNC_CAPABILITY_MEMBERS_RPC)) {
         tasks.push(
           Promise.resolve({
-            nodeId: peerNodeId,
+            nodeId: resolvedNodeId,
             nodeName: peerNodeName,
             reachable: false,
             reason: 'unsupported_version',
@@ -1325,7 +1503,7 @@ export function createGroupChatSyncManager(dependencies: GroupChatSyncManagerDep
       tasks.push(
         requestMembersOverSocket({
           ws: peer.ws,
-          nodeId: peerNodeId,
+          nodeId: resolvedNodeId,
           nodeName: peerNodeName,
           includeDone,
           timeoutMs: effectiveTimeoutMs,

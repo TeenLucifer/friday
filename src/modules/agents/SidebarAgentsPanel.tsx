@@ -177,9 +177,23 @@ function SidebarAgentsPanel({
     return Array.from(roles);
   }, [agentsCtx?.agents, agentsCtx?.roleTemplates]);
 
+  const offlineRemoteNodeIds = useMemo(() => {
+    const set = new Set<string>();
+    for (const node of nodes) {
+      const nid = normalizeNodeId(node.id);
+      if (isRemoteNodeId(nid) && !node.isLocal && node.status !== 'online') {
+        set.add(nid);
+      }
+    }
+    return set;
+  }, [nodes]);
+
   const departmentGroups = useMemo<DepartmentGroup[]>(() => {
     const activeAgents = (agentsCtx?.agents ?? []).filter(
-      (agent) => agent.status !== 'archived' && matchesQuery(agent),
+      (agent) =>
+        agent.status !== 'archived'
+        && !offlineRemoteNodeIds.has(normalizeNodeId(agent.nodeId))
+        && matchesQuery(agent),
     );
 
     const byNode = new Map<string, AgentRecord[]>();
@@ -267,15 +281,20 @@ function SidebarAgentsPanel({
 
     return departments;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [agentsCtx?.agents, busySessionIds, nodesById, normalizedQuery, templateSortOrderByRole]);
+  }, [agentsCtx?.agents, busySessionIds, nodesById, normalizedQuery, offlineRemoteNodeIds, templateSortOrderByRole]);
 
   const archivedAgents = useMemo(
     () =>
       (agentsCtx?.agents ?? [])
-        .filter((agent) => agent.status === 'archived' && matchesQuery(agent))
+        .filter(
+          (agent) =>
+            agent.status === 'archived'
+            && !offlineRemoteNodeIds.has(normalizeNodeId(agent.nodeId))
+            && matchesQuery(agent),
+        )
         .sort((a, b) => a.name.localeCompare(b.name, 'zh-CN')),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [agentsCtx?.agents, nodesById, normalizedQuery],
+    [agentsCtx?.agents, nodesById, normalizedQuery, offlineRemoteNodeIds],
   );
 
   const toggleDeptCollapse = (nodeId: string) => {

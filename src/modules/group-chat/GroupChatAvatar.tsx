@@ -1015,19 +1015,6 @@ function collectGroupMosaicTiles(
     });
   }
 
-  // Ensure a 1-AI project group with a user participant renders as a 2-tile mosaic (never confused with 1v1 DM).
-  if (!isMainGroup && tiles.length === 1) {
-    const userParticipant = channel.participants.find((p) => p.kind === 'user');
-    if (userParticipant) {
-      pushUniqueTile({
-        key: 'user:local',
-        src: USER_AVATAR_SRC,
-        alt: userParticipant.label || '老板',
-        isPokemon: false,
-      });
-    }
-  }
-
   return tiles;
 }
 

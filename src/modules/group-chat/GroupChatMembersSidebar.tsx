@@ -1,6 +1,6 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { KeyboardEvent as ReactKeyboardEvent, PointerEvent as ReactPointerEvent } from 'react';
-import { ChevronDown, ChevronRight, WifiOff } from 'lucide-react';
+import { ChevronDown, ChevronRight } from 'lucide-react';
 
 import {
   isArchivedAgentTarget,
@@ -17,10 +17,15 @@ import {
   getPokemonEasterEggTitle,
 } from '@/modules/group-chat/pokemonAvatars';
 import {
+  buildOfflineRemoteNodeIdSet,
+  isRemoteNodeOffline,
+} from '@/modules/group-chat/structuredMentions';
+import {
   getTaskStatusLabel,
   taskStatusRank,
   type SessionMemberItem,
 } from '@/modules/group-chat/taskMemberAggregation';
+import { useNodes } from '@/modules/nodes';
 import {
   COORDINATOR_TASK_ID,
   formatPlatformBadge,
@@ -398,6 +403,7 @@ function buildGlobalNodeGroups(
   unassignedTasks: GroupUnassignedTaskRecord[],
   nodes: readonly GroupMemberNodeStatus[],
   agentAvatarIndex?: AgentAvatarIndex | null,
+  offlineRemoteNodeIds: ReadonlySet<string> = new Set<string>(),
 ): GlobalNodeMemberGroup[] {
   const nodeNameMap = new Map<string, string>();
   for (const node of nodes) {
@@ -420,6 +426,7 @@ function buildGlobalNodeGroups(
     if (!taskId) continue;
 
     const nodeId = normalizeParticipantNode(member.nodeId);
+    if (isRemoteNodeOffline(nodeId, offlineRemoteNodeIds)) continue;
     const agentId = member.agentId?.trim() || null;
     if (
       isArchivedAgentTarget(
@@ -506,6 +513,7 @@ function buildGlobalNodeGroups(
     if (!isOwner) continue;
 
     const nodeId = normalizeParticipantNode(task.nodeId);
+    if (isRemoteNodeOffline(nodeId, offlineRemoteNodeIds)) continue;
     const existingList = rawByNode.get(nodeId) ?? [];
     if (existingList.some((item) => item.isOwner)) continue;
 
@@ -723,9 +731,17 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
     });
   }, []);
 
+  const { nodes: workbenchNodes } = useNodes();
+  const offlineRemoteNodeIds = useMemo(
+    () => buildOfflineRemoteNodeIdSet(nodes, workbenchNodes),
+    [nodes, workbenchNodes],
+  );
   const globalNodeGroups = useMemo(
-    () => (isProjectGroup ? [] : buildGlobalNodeGroups(members, unassignedTasks, nodes, agentAvatarIndex)),
-    [agentAvatarIndex, isProjectGroup, members, nodes, unassignedTasks],
+    () =>
+      isProjectGroup
+        ? []
+        : buildGlobalNodeGroups(members, unassignedTasks, nodes, agentAvatarIndex, offlineRemoteNodeIds),
+    [agentAvatarIndex, isProjectGroup, members, nodes, offlineRemoteNodeIds, unassignedTasks],
   );
   const globalOnlineCount = useMemo(
     () => globalNodeGroups.reduce((sum, group) => sum + group.onlineCount, 0),
@@ -797,7 +813,6 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
     if (session.agentId) return null;
     return avatarIdBySessionKey.get(`${nid}:${session.taskId}`) ?? null;
   };
-  const offlineNodes = useMemo(() => nodes.filter((node) => !node.reachable), [nodes]);
 
   const handleStartSessionDm = (session: SessionMemberItem) => {
     const dmTarget: StartDmTarget = !session.sessionId && session.agentId
@@ -1168,17 +1183,6 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
           </div>
         )}
       </div>
-
-      {offlineNodes.length > 0 && (
-        <div className="border-t border-border/50 bg-muted/30 px-2.5 py-1.5 text-[10px] text-muted-foreground">
-          {offlineNodes.map((node) => (
-            <div key={node.nodeId} className="flex items-center gap-1.5 truncate">
-              <WifiOff className="h-3 w-3 shrink-0 text-amber-500" />
-              <span className="truncate">{node.nodeName} 暂未连通</span>
-            </div>
-          ))}
-        </div>
-      )}
     </aside>
   );
 });

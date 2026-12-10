@@ -31,6 +31,17 @@ const mockDetailDrawerProps = vi.fn();
 const mockTemplatesModalProps = vi.fn();
 
 let mockBusySessionIds = new Set<string>();
+const DEFAULT_MOCK_NODES = [
+  { id: 'local', displayName: 'MacBook', isLocal: true, status: 'online' as const, platform: 'darwin' },
+  { id: 'node-win', displayName: 'Win工作机', isLocal: false, status: 'online' as const, platform: 'win32' },
+];
+let mockNodesState: Array<{
+  id: string;
+  displayName: string;
+  isLocal: boolean;
+  status: 'online' | 'offline';
+  platform: string;
+}> = [...DEFAULT_MOCK_NODES];
 
 function makeJsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -170,12 +181,10 @@ vi.mock('@/modules/agents/AgentTemplatesModal', () => ({
 
 vi.mock('@/modules/nodes', () => ({
   useNodes: () => ({
-    nodes: [
-      { id: 'local', displayName: 'MacBook', isLocal: true, status: 'online', platform: 'darwin' },
-      { id: 'node-win', displayName: 'Win工作机', isLocal: false, status: 'online', platform: 'win32' },
-    ],
+    nodes: mockNodesState,
+    onlineNodes: mockNodesState.filter((node) => node.isLocal || node.status === 'online'),
     activeNodeId: 'local',
-    activeNode: { id: 'local', displayName: 'MacBook', isLocal: true, status: 'online', platform: 'darwin' },
+    activeNode: mockNodesState[0],
     setActiveNodeId: vi.fn(),
     refreshNodes: vi.fn(),
   }),
@@ -433,6 +442,7 @@ beforeEach(() => {
     // Ignore environments without localStorage.
   }
   mockBusySessionIds = new Set();
+  mockNodesState = [...DEFAULT_MOCK_NODES];
   mockAgentsList.mockReset();
   mockAgentsCreate.mockReset();
   mockAgentsUpdate.mockReset();
@@ -2207,4 +2217,45 @@ test('SidebarAgentsPanel persists node group expand/collapse state in localStora
   const finalWinToggle = await screen.findByTestId('agents-dept-toggle-node-win');
   assert.equal(finalWinToggle.getAttribute('aria-expanded'), 'true');
   assert.ok(screen.getByTestId('agent-row-agent-gpu'));
+});
+
+test('SidebarAgentsPanel hides agents belonging to offline remote nodes while keeping online nodes visible', async () => {
+  mockNodesState = [
+    ...DEFAULT_MOCK_NODES,
+    { id: 'node-linux-off', displayName: '小新离线机', isLocal: false, status: 'offline', platform: 'linux' },
+  ];
+  mockAgentsList.mockImplementation(async () =>
+    makeJsonResponse({
+      agents: [
+        ...SAMPLE_AGENTS,
+        {
+          ...SAMPLE_AGENTS[1],
+          id: 'agent-linux-offline',
+          name: '离线开发',
+          nodeId: 'node-linux-off',
+          sessionId: 'sess-linux-off',
+        },
+        {
+          ...SAMPLE_AGENTS[1],
+          id: 'agent-linux-archived',
+          name: '离线归档',
+          nodeId: 'node-linux-off',
+          status: 'archived',
+          sessionId: 'sess-linux-arch',
+        },
+      ],
+    }),
+  );
+
+  render(
+    <AgentsProvider>
+      <SidebarAgentsPanel />
+    </AgentsProvider>,
+  );
+
+  await screen.findByTestId('agent-row-agent-fe');
+  assert.ok(screen.getByTestId('agent-row-agent-gpu'));
+  assert.equal(screen.queryByTestId('agents-dept-toggle-node-linux-off'), null);
+  assert.equal(screen.queryByTestId('agent-row-agent-linux-offline'), null);
+  assert.equal(screen.queryByTestId('agent-row-agent-linux-archived'), null);
 });

@@ -20,12 +20,14 @@ import {
   buildMentionCandidates,
   type MentionCandidate,
 } from '@/modules/group-chat/GroupChatMentionMenu';
+import { mergeChatNodeStatuses } from '@/modules/group-chat/structuredMentions';
 import type { SerializedComposerDoc } from '@/modules/group-chat/tiptap/composerDocCodec';
 import type { GroupChatComposerEditorHandle } from '@/modules/group-chat/tiptap/GroupChatTiptapEditor';
 import {
   EMPTY_MENTION_SUGGESTION_STATE,
   type MentionSuggestionControllerState,
 } from '@/modules/group-chat/tiptap/mentionSuggestion';
+import { useNodes } from '@/modules/nodes';
 import { api, readApiErrorMessage } from '@/shared/api';
 import type {
   GroupChannelSummary,
@@ -121,6 +123,12 @@ export function useChatComposer({
     setUploadErrorState(message ? { channelId: targetId, message } : null);
   }, []);
 
+  const { nodes: workbenchNodes } = useNodes();
+  const effectiveNodes = useMemo(
+    () => mergeChatNodeStatuses(nodes, workbenchNodes),
+    [nodes, workbenchNodes],
+  );
+
   const allMentionCandidates = useMemo(
     () =>
       buildMentionCandidates({
@@ -128,9 +136,9 @@ export function useChatComposer({
         members,
         unassignedTasks,
         agentAvatarIndex,
-        nodes,
+        nodes: effectiveNodes,
       }),
-    [activeChannel, agentAvatarIndex, members, nodes, unassignedTasks],
+    [activeChannel, agentAvatarIndex, effectiveNodes, members, unassignedTasks],
   );
 
   const visibleMentionCandidates = suggestionState.candidates;

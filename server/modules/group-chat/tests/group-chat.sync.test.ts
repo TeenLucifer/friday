@@ -2778,4 +2778,283 @@ describe('group-chat multi-node /ws/group-sync', () => {
       hubStore.db.close();
     }
   });
+
+  it('deduplicates full-mesh bidirectional /ws/group-sync connections by canonical peerId while preserving one-way firewall fallback', async () => {
+    const storeA = createMemoryRepo();
+    const storeB = createMemoryRepo();
+    const peerIdA = 'node-aaa111222333';
+    const peerIdB = 'node-bbb444555666';
+    const tokenA = 'mesh-token-a';
+    const tokenB = 'mesh-token-b';
+
+    const serviceA = createGroupChatService({
+      repository: storeA.repository,
+      getNodeName: () => 'Peer-A-Mac',
+      agentsRepository: {
+        listAgents: () => [
+          {
+            id: '_friday',
+            nodeId: 'local',
+            name: '星期五 A',
+            role: '总控',
+            provider: 'agy',
+            sessionId: 'sess-a',
+            avatarPokemonId: 493,
+            workspaceDir: '/mac/_friday',
+            launchCwd: '/mac/_friday',
+            status: 'active',
+          },
+        ] as never,
+      },
+      tasksService: {
+        readTask: async () => null,
+        listTasksPayload: async () => ({
+          workbenchRoot: '/mac',
+          workbenchProjectId: null,
+          tasksRoot: '/mac/tasks',
+          tasks: [
+            {
+              id: '_friday',
+              title: '星期五 A',
+              status: 'in_progress',
+              repos: [],
+              sessions: [{ provider: 'agy', id: 'sess-a', label: '星期五 A' }],
+              createdAt: '2026-12-10T00:00:00.000Z',
+              updatedAt: '2026-12-10T00:00:00.000Z',
+              checklist: { done: 0, total: 0 },
+              taskDir: '/mac/_friday',
+              readmePath: '/mac/_friday/README.md',
+              files: [],
+            },
+          ],
+          availableRepos: [],
+        }),
+      } as never,
+    });
+
+    const serviceB = createGroupChatService({
+      repository: storeB.repository,
+      getNodeName: () => 'Peer-B-Win',
+      agentsRepository: {
+        listAgents: () => [
+          {
+            id: '_friday',
+            nodeId: 'local',
+            name: '固拉多 B',
+            role: '总控',
+            provider: 'codex',
+            sessionId: 'sess-b',
+            avatarPokemonId: 383,
+            workspaceDir: 'D:/win/_friday',
+            launchCwd: 'D:/win/_friday',
+            status: 'active',
+          },
+        ] as never,
+      },
+      tasksService: {
+        readTask: async () => null,
+        listTasksPayload: async () => ({
+          workbenchRoot: 'D:/win',
+          workbenchProjectId: null,
+          tasksRoot: 'D:/win/tasks',
+          tasks: [
+            {
+              id: '_friday',
+              title: '固拉多 B',
+              status: 'in_progress',
+              repos: [],
+              sessions: [{ provider: 'codex', id: 'sess-b', label: '固拉多 B' }],
+              createdAt: '2026-12-10T00:00:00.000Z',
+              updatedAt: '2026-12-10T00:00:00.000Z',
+              checklist: { done: 0, total: 0 },
+              taskDir: 'D:/win/_friday',
+              readmePath: 'D:/win/_friday/README.md',
+              files: [],
+            },
+          ],
+          availableRepos: [],
+        }),
+      } as never,
+    });
+
+    let inboundFramesOnA = 0;
+    let inboundFramesOnB = 0;
+
+    let syncA!: ReturnType<typeof createGroupChatSyncManager>;
+    let syncB!: ReturnType<typeof createGroupChatSyncManager>;
+
+    const serverA = await startNodeSyncServer({
+      expectedToken: tokenA,
+      onSyncSocket: (ws) => {
+        ws.on('message', (raw) => {
+          try {
+            const parsed = JSON.parse(String(raw)) as { type?: string };
+            if (parsed.type === 'message' || parsed.type === 'downstream_message') {
+              inboundFramesOnA += 1;
+            }
+          } catch {
+            // ignore
+          }
+        });
+        syncA.handleSyncConnection(ws);
+      },
+    });
+
+    const serverB = await startNodeSyncServer({
+      expectedToken: tokenB,
+      onSyncSocket: (ws) => {
+        ws.on('message', (raw) => {
+          try {
+            const parsed = JSON.parse(String(raw)) as { type?: string };
+            if (parsed.type === 'message' || parsed.type === 'downstream_message') {
+              inboundFramesOnB += 1;
+            }
+          } catch {
+            // ignore
+          }
+        });
+        syncB.handleSyncConnection(ws);
+      },
+    });
+
+    const nowIso = '2026-12-10T00:00:00.000Z';
+    const nodeBRecord: StoredRemoteNode = {
+      id: peerIdB,
+      peerId: peerIdB,
+      name: 'Peer-B-Win',
+      url: serverB.baseUrl,
+      token: tokenB,
+      insecureTls: false,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+    const nodeARecord: StoredRemoteNode = {
+      id: peerIdA,
+      peerId: peerIdA,
+      name: 'Peer-A-Mac',
+      url: serverA.baseUrl,
+      token: tokenA,
+      insecureTls: false,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+
+    let bNodes: StoredRemoteNode[] = [nodeARecord];
+    const bListeners = new Set<(nodes: StoredRemoteNode[]) => void>();
+
+    syncA = createGroupChatSyncManager({
+      groupChatService: serviceA,
+      nodesService: {
+        getSelfId: () => peerIdA,
+        listStoredRemoteNodes: () => [nodeBRecord],
+        onNodesChanged: () => () => undefined,
+      },
+      initialBackoffMs: 50,
+      maxBackoffMs: 200,
+    });
+
+    syncB = createGroupChatSyncManager({
+      groupChatService: serviceB,
+      nodesService: {
+        getSelfId: () => peerIdB,
+        listStoredRemoteNodes: () => bNodes,
+        onNodesChanged: (cb) => {
+          bListeners.add(cb);
+          return () => bListeners.delete(cb);
+        },
+      },
+      initialBackoffMs: 50,
+      maxBackoffMs: 200,
+    });
+
+    try {
+      // 1. Full bidirectional mesh: BOTH A->B and B->A connect and exchange peerIds.
+      syncA.start();
+      syncB.start();
+
+      await waitForCondition(
+        () =>
+          syncA.getSyncStatuses()[0]?.state === 'connected'
+          && syncB.getSyncStatuses()[0]?.state === 'connected',
+      );
+      // Give hello/hello_ack a short tick to complete on both directions.
+      await new Promise((resolve) => setTimeout(resolve, 120));
+
+      // Querying remote members from BOTH sides returns exactly 1 reachable peer (no duplicates!).
+      const membersSeenByA = await syncA.queryRemoteMembers({ timeoutMs: 1000 });
+      assert.equal(membersSeenByA.length, 1);
+      assert.equal(membersSeenByA[0]?.reachable, true);
+      assert.equal(membersSeenByA[0]?.members[0]?.sessionLabel, '固拉多 B');
+
+      const membersSeenByB = await syncB.queryRemoteMembers({ timeoutMs: 1000 });
+      assert.equal(membersSeenByB.length, 1);
+      assert.equal(membersSeenByB[0]?.reachable, true);
+      assert.equal(membersSeenByB[0]?.members[0]?.sessionLabel, '星期五 A');
+
+      // Reset frame counters after handshake, then send 1 message from A and 1 from B.
+      inboundFramesOnA = 0;
+      inboundFramesOnB = 0;
+
+      await serviceA.sendMessage({
+        senderType: 'user',
+        content: '来自 Peer A 的对等消息',
+      });
+      await waitForCondition(() =>
+        serviceB.readMessages({ limit: 10 }).messages.some((m) => m.content === '来自 Peer A 的对等消息'),
+      );
+
+      await serviceB.sendMessage({
+        senderType: 'user',
+        content: '来自 Peer B 的对等消息',
+      });
+      await waitForCondition(() =>
+        serviceA.readMessages({ limit: 10 }).messages.some((m) => m.content === '来自 Peer B 的对等消息'),
+      );
+
+      await new Promise((resolve) => setTimeout(resolve, 120));
+
+      // High-peerId side (B) skipped redundant outbound B->A (inboundFramesOnA === 0),
+      // and low-peerId side (A) skipped redundant inbound B->A (inboundFramesOnB === 1).
+      assert.equal(inboundFramesOnB, 1, 'Peer A should deliver to Peer B once over canonical A->B link');
+      assert.equal(inboundFramesOnA, 0, 'Peer B should use greeted inbound A->B link instead of redundant outbound B->A');
+
+      // 2. One-way firewall resilience: break B's outbound URL to A while A->B stays connected!
+      bNodes = [
+        {
+          id: peerIdA,
+          peerId: peerIdA,
+          name: 'Peer-A-Mac',
+          url: 'http://127.0.0.1:1',
+          token: tokenA,
+          insecureTls: false,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        },
+      ];
+      for (const listener of bListeners) listener(bNodes);
+      await new Promise((resolve) => setTimeout(resolve, 100));
+
+      // Even with outbound B->A broken, B still queries A cleanly over inbound A->B (1 reachable, 0 disconnected)!
+      const membersInFirewall = await syncB.queryRemoteMembers({ timeoutMs: 1000 });
+      assert.equal(membersInFirewall.length, 1);
+      assert.equal(membersInFirewall[0]?.reachable, true);
+      assert.equal(membersInFirewall[0]?.nodeId, peerIdA);
+
+      // B can still send messages to A over the surviving inbound A->B socket!
+      await serviceB.sendMessage({
+        senderType: 'user',
+        content: '单向防火墙下的 B 消息',
+      });
+      await waitForCondition(() =>
+        serviceA.readMessages({ limit: 10 }).messages.some((m) => m.content === '单向防火墙下的 B 消息'),
+      );
+    } finally {
+      syncA.stop();
+      syncB.stop();
+      await serverA.close().catch(() => undefined);
+      await serverB.close().catch(() => undefined);
+      storeA.db.close();
+      storeB.db.close();
+    }
+  });
 });

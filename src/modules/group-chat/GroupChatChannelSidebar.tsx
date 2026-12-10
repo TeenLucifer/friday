@@ -48,7 +48,11 @@ import {
 } from '@/modules/group-chat/context/GroupChatContext';
 import { isChannelHidden, useHiddenChannels } from '@/modules/group-chat/hiddenChannelsStore';
 import { usePinnedDmChannels } from '@/modules/group-chat/pinnedChannelsStore';
-import { resolveNodeMachineBadge } from '@/modules/group-chat/structuredMentions';
+import {
+  buildOfflineRemoteNodeIdSet,
+  isRemoteNodeOffline,
+  resolveNodeMachineBadge,
+} from '@/modules/group-chat/structuredMentions';
 import {
   getTaskStatusLabel,
   groupSessionMembersByTask,
@@ -441,21 +445,34 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
     () => nodes ?? groupChatContext?.memberNodes ?? [],
     [groupChatContext?.memberNodes, nodes],
   );
+  const offlineRemoteNodeIds = useMemo(
+    () => buildOfflineRemoteNodeIdSet(effectiveNodes, workbenchNodes),
+    [effectiveNodes, workbenchNodes],
+  );
   const hasMultipleNodes = useMemo(() => {
-    if (effectiveNodes.length > 1) return true;
+    const onlineEffectiveNodes = effectiveNodes.filter(
+      (n) => !isRemoteNodeOffline(n.nodeId, offlineRemoteNodeIds),
+    );
+    if (onlineEffectiveNodes.length > 1) return true;
     const distinctNodes = new Set<string>();
     for (const member of members) {
-      distinctNodes.add(normalizeAvatarNodeId(member.nodeId));
+      const nid = normalizeAvatarNodeId(member.nodeId);
+      if (!isRemoteNodeOffline(nid, offlineRemoteNodeIds)) {
+        distinctNodes.add(nid);
+      }
     }
     for (const channel of channels) {
       for (const participant of channel.participants) {
         if (participant.kind !== 'user') {
-          distinctNodes.add(normalizeAvatarNodeId(participant.nodeId));
+          const nid = normalizeAvatarNodeId(participant.nodeId);
+          if (!isRemoteNodeOffline(nid, offlineRemoteNodeIds)) {
+            distinctNodes.add(nid);
+          }
         }
       }
     }
     return distinctNodes.size > 1;
-  }, [channels, effectiveNodes.length, members]);
+  }, [channels, effectiveNodes, members, offlineRemoteNodeIds]);
   // Filters the channel list by title or participant names when using the internal search bar.
   const [internalSearchQuery, setInternalSearchQuery] = useState('');
   const effectiveSearchQuery = externalSearchQuery !== undefined ? externalSearchQuery : internalSearchQuery;
@@ -821,13 +838,21 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
 
     const nodeIdSet = new Set<string>();
     for (const n of workbenchNodes) {
-      nodeIdSet.add(normalizeNodeId(n.id));
+      const nid = normalizeNodeId(n.id);
+      if (!isRemoteNodeOffline(nid, offlineRemoteNodeIds)) {
+        nodeIdSet.add(nid);
+      }
     }
     for (const n of effectiveNodes) {
-      nodeIdSet.add(normalizeNodeId(n.nodeId));
+      const nid = normalizeNodeId(n.nodeId);
+      if (!isRemoteNodeOffline(nid, offlineRemoteNodeIds)) {
+        nodeIdSet.add(nid);
+      }
     }
     for (const nid of channelsByNode.keys()) {
-      nodeIdSet.add(nid);
+      if (!isRemoteNodeOffline(nid, offlineRemoteNodeIds)) {
+        nodeIdSet.add(nid);
+      }
     }
 
     const groups: ChatNodeChannelGroup[] = Array.from(nodeIdSet).map((nodeId) => {
@@ -877,13 +902,17 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
     filteredChannels,
     hiddenMap,
     normalizedSearch,
+    offlineRemoteNodeIds,
     sortChannelBucket,
     workbenchNodes,
   ]);
 
   const dmCandidates = useMemo(
-    () => groupSessionMembersByTask(members, unassignedTasks, agentAvatarIndex).dmCandidates,
-    [agentAvatarIndex, members, unassignedTasks],
+    () =>
+      groupSessionMembersByTask(members, unassignedTasks, agentAvatarIndex).dmCandidates.filter(
+        (candidate) => !isRemoteNodeOffline(candidate.nodeId, offlineRemoteNodeIds),
+      ),
+    [agentAvatarIndex, members, offlineRemoteNodeIds, unassignedTasks],
   );
   const filteredCandidates = useMemo(() => {
     const q = pickerQuery.trim();

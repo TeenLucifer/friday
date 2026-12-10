@@ -6,6 +6,7 @@ import {
 import {
   COORDINATOR_TASK_ID,
   formatPlatformBadge,
+  isRemoteNodeId,
   LOCAL_NODE_ID,
   normalizeNodeId,
 } from '@/shared/nodeRouting';
@@ -433,4 +434,107 @@ export function resolveStructuredMentionBadges(
     badges.push(resolved);
   }
   return badges;
+}
+
+export type OfflineNodeStatusSource = {
+  id?: string | null;
+  nodeId?: string | null;
+  name?: string | null;
+  displayName?: string | null;
+  nodeName?: string | null;
+  platform?: string | null;
+  isLocal?: boolean;
+  status?: 'online' | 'offline' | string;
+  reachable?: boolean;
+};
+
+/**
+ * Collects normalized IDs of remote nodes explicitly known to be offline/unreachable
+ * (`status === 'offline'` or `reachable === false`). Local node is never offline;
+ * remote nodes without any explicit status entry are left visible so standalone tests stay intact.
+ */
+export function buildOfflineRemoteNodeIdSet(
+  memberNodes?: readonly GroupMemberNodeStatus[] | null,
+  workbenchNodes?: readonly OfflineNodeStatusSource[] | null,
+): Set<string> {
+  const offline = new Set<string>();
+
+  if (Array.isArray(memberNodes)) {
+    for (const node of memberNodes) {
+      const nid = normalizeNodeId(node.nodeId);
+      if (!isRemoteNodeId(nid) || node.isLocal) continue;
+      if (node.reachable === false) {
+        offline.add(nid);
+      }
+    }
+  }
+
+  if (Array.isArray(workbenchNodes)) {
+    for (const node of workbenchNodes) {
+      const nid = normalizeNodeId(node.id ?? node.nodeId);
+      if (!isRemoteNodeId(nid) || node.isLocal) continue;
+      if (node.status === 'offline' || node.reachable === false) {
+        offline.add(nid);
+      }
+    }
+  }
+
+  return offline;
+}
+
+/** Returns true when `nodeId` is a remote node explicitly known to be offline/unreachable. */
+export function isRemoteNodeOffline(
+  nodeId: string | null | undefined,
+  offlineRemoteNodeIds: ReadonlySet<string>,
+): boolean {
+  if (offlineRemoteNodeIds.size === 0) return false;
+  const nid = normalizeNodeId(nodeId);
+  return isRemoteNodeId(nid) && offlineRemoteNodeIds.has(nid);
+}
+
+/**
+ * Merges `/api/group/members` `memberNodes` with live `useNodes()` `workbenchNodes` into a single
+ * reachability list so any remote node marked `offline` in either source propagates consistently
+ * across members sidebar, `@` mention candidates, and channel sidebar.
+ */
+export function mergeChatNodeStatuses(
+  memberNodes?: readonly GroupMemberNodeStatus[] | null,
+  workbenchNodes?: readonly OfflineNodeStatusSource[] | null,
+): GroupMemberNodeStatus[] {
+  const byId = new Map<string, GroupMemberNodeStatus>();
+
+  if (Array.isArray(memberNodes)) {
+    for (const node of memberNodes) {
+      const nid = normalizeNodeId(node.nodeId);
+      byId.set(nid, { ...node, nodeId: nid });
+    }
+  }
+
+  if (Array.isArray(workbenchNodes)) {
+    for (const node of workbenchNodes) {
+      const nid = normalizeNodeId(node.id ?? node.nodeId);
+      const isLocal = Boolean(node.isLocal) || nid === LOCAL_NODE_ID;
+      const wbOffline = !isLocal && (node.status === 'offline' || node.reachable === false);
+      const existing = byId.get(nid);
+      if (existing) {
+        byId.set(nid, {
+          ...existing,
+          nodeName: existing.nodeName?.trim() || node.displayName?.trim() || node.name?.trim() || nid,
+          platform: existing.platform ?? node.platform ?? undefined,
+          isLocal: existing.isLocal ?? isLocal,
+          reachable: isLocal ? true : (existing.reachable && !wbOffline),
+        });
+      } else {
+        byId.set(nid, {
+          nodeId: nid,
+          nodeName: node.displayName?.trim() || node.name?.trim() || (isLocal ? '本机' : nid),
+          platform: node.platform ?? undefined,
+          isLocal,
+          reachable: isLocal ? true : !wbOffline,
+        });
+      }
+    }
+  }
+
+  return Array.from(byId.values());
 }

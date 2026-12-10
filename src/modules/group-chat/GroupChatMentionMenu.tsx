@@ -17,6 +17,8 @@ import {
 } from '@/modules/group-chat/pokemonAvatars';
 import {
   ALL_MENTION_ID,
+  buildOfflineRemoteNodeIdSet,
+  isRemoteNodeOffline,
   resolveNodeMachineBadge,
   resolvePreferredStructuredMentionId,
 } from '@/modules/group-chat/structuredMentions';
@@ -820,10 +822,14 @@ export function buildMentionCandidates(options: {
     return dmCandidates;
   }
 
-  // Main group (`group`): pin per-node `_friday` coordinators first (never offer `@所有人` here).
-  const allFridayCandidates = fridayCandidates.length > 0
-    ? (fridayNodesCovered.has(LOCAL_NODE_ID) ? fridayCandidates : [localPrimaryFriday, ...fridayCandidates])
-    : [localPrimaryFriday];
+  // Main group (`group`): pin per-node `_friday` coordinators first (never offer `@所有人` here),
+  // and exclude offline/unreachable remote nodes so users never accidentally `@` an offline machine.
+  const offlineRemoteNodeIds = buildOfflineRemoteNodeIdSet(nodes);
+  const allFridayCandidates = (
+    fridayCandidates.length > 0
+      ? (fridayNodesCovered.has(LOCAL_NODE_ID) ? fridayCandidates : [localPrimaryFriday, ...fridayCandidates])
+      : [localPrimaryFriday]
+  ).filter((item) => !isRemoteNodeOffline(item.nodeId, offlineRemoteNodeIds));
 
   const pinnedFriday = allFridayCandidates
     .map((item, idx) => ({ item, idx }))
@@ -841,12 +847,14 @@ export function buildMentionCandidates(options: {
   const allOthers = [
     ...Array.from(sessionByKey.values()),
     ...unassignedCandidates,
-  ].sort((a, b) => {
-    if (statusRank(a.status) !== statusRank(b.status)) {
-      return statusRank(b.status) - statusRank(a.status);
-    }
-    return a.displayName.localeCompare(b.displayName);
-  });
+  ]
+    .filter((item) => !isRemoteNodeOffline(item.nodeId, offlineRemoteNodeIds))
+    .sort((a, b) => {
+      if (statusRank(a.status) !== statusRank(b.status)) {
+        return statusRank(b.status) - statusRank(a.status);
+      }
+      return a.displayName.localeCompare(b.displayName);
+    });
 
   return [...pinnedFriday, ...allOthers];
 }

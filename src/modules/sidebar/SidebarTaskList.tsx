@@ -6,8 +6,6 @@ import {
   ChevronDown,
   ChevronRight,
   Loader2,
-  RefreshCw,
-  WifiOff,
 } from 'lucide-react';
 
 import {
@@ -29,7 +27,6 @@ import {
   COORDINATOR_TASK_ID,
   formatPlatformBadge,
   isRemoteNodeId,
-  LOCAL_NODE_ID,
   normalizeNodeId,
 } from '@/shared/nodeRouting';
 import {
@@ -107,9 +104,7 @@ type ProjectNodeGroup = {
   label: string;
   isRemote: boolean;
   platform?: string;
-  isOffline: boolean;
   isLoading: boolean;
-  error: string | null;
   snapshot: NodeTaskSnapshot;
   tree: NodeTaskTree;
   activeTasks: WorkbenchTask[];
@@ -188,7 +183,6 @@ export default function SidebarTaskList({
     nodes,
     activeNodeId,
     setActiveNodeId,
-    refreshNodes,
   } = useNodes();
   const groupChat = useGroupChatOptional();
   const tasksContext = useTasks() as TasksContextWithMultiNode;
@@ -347,16 +341,30 @@ export default function SidebarTaskList({
       return EMPTY_NODE_SNAPSHOT;
     };
 
+    const isOfflineRemoteNode = (nid: string): boolean => {
+      if (!isRemoteNodeId(nid)) return false;
+      const info = nodesById.get(nid);
+      if (info && !info.isLocal && info.status !== 'online') return true;
+      const snap = resolveSnapshot(nid);
+      return Boolean(snap.isOffline);
+    };
+
     const nodeIdSet = new Set<string>();
     for (const node of nodes) {
-      nodeIdSet.add(normalizeNodeId(node.id));
+      const nid = normalizeNodeId(node.id);
+      if (!isOfflineRemoteNode(nid)) {
+        nodeIdSet.add(nid);
+      }
     }
     if (snapshotsByNode) {
       for (const key of Object.keys(snapshotsByNode)) {
-        nodeIdSet.add(normalizeNodeId(key));
+        const nid = normalizeNodeId(key);
+        if (!isOfflineRemoteNode(nid)) {
+          nodeIdSet.add(nid);
+        }
       }
     }
-    if (nodeIdSet.size === 0) {
+    if (nodeIdSet.size === 0 && !isOfflineRemoteNode(normalizedActiveNodeId)) {
       nodeIdSet.add(normalizedActiveNodeId);
     }
 
@@ -401,18 +409,13 @@ export default function SidebarTaskList({
       const archivedTopLevel = filteredTopLevel.filter(
         (task) => task.id !== COORDINATOR_TASK_ID && normalizeTaskStatus(task.status) === 'archived',
       );
-      const isOffline = Boolean(
-        isRemote && (snapshot.isOffline || (nodeInfo?.status === 'offline' && snapshot.tasks.length === 0)),
-      );
 
       return {
         nodeId,
         label,
         isRemote,
         platform: nodeInfo?.platform,
-        isOffline,
         isLoading: snapshot.isLoading,
-        error: snapshot.error,
         snapshot,
         tree,
         activeTasks: activeTopLevel,
@@ -723,40 +726,7 @@ export default function SidebarTaskList({
 
                   {isExpanded && (
                     <div className="space-y-0.5 pl-1">
-                      {group.isOffline ? (
-                        <div
-                          data-testid="remote-node-offline"
-                          className="mx-0.5 my-1 space-y-2 rounded-lg border border-border/80 bg-muted/35 p-2.5 text-center"
-                        >
-                          <WifiOff className="mx-auto h-4 w-4 text-muted-foreground" />
-                          <div className="space-y-0.5">
-                            <p className="text-xs font-medium text-foreground">远程机器离线</p>
-                            <p className="truncate text-[11px] text-muted-foreground">
-                              无法连接「{group.label}」{group.error ? `：${group.error}` : ''}
-                            </p>
-                          </div>
-                          <div className="flex items-center justify-center gap-1.5 pt-0.5">
-                            <button
-                              type="button"
-                              onClick={() => {
-                                void refreshNodes();
-                                void refreshTasks?.(group.nodeId);
-                              }}
-                              className="inline-flex items-center gap-1 rounded-md border border-border bg-card px-2 py-1 text-[11px] font-medium text-foreground transition-colors hover:bg-accent"
-                            >
-                              <RefreshCw className="h-3 w-3" />
-                              刷新重试
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => setActiveNodeId(LOCAL_NODE_ID)}
-                              className="rounded-md bg-primary px-2 py-1 text-[11px] font-medium text-primary-foreground hover:opacity-90"
-                            >
-                              切回本机
-                            </button>
-                          </div>
-                        </div>
-                      ) : group.isLoading && group.activeTasks.length === 0 ? (
+                      {group.isLoading && group.activeTasks.length === 0 ? (
                         <p className="px-2 py-2 text-[11px] text-muted-foreground/75">加载中…</p>
                       ) : group.activeTasks.length === 0 ? (
                         <p className="px-2 py-1.5 text-[11px] text-muted-foreground/70">暂无项目</p>

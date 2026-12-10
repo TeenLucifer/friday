@@ -16,12 +16,15 @@ import {
 } from '@/modules/auth/index.js';
 import {
   buildProxyTargetUrl,
+  collectLocalLanUrls,
+  createLanDiscoveryService,
   createNodeHttpProxyRouter,
   createNodesRouter,
   createNodesService,
   deriveNodeDisplayName,
   getLocalMachineName,
   handleNodeShellProxyConnection,
+  parseDiscoveryBeacon,
   validateNodeUrl,
 } from '@/modules/nodes/index.js';
 import { verifyWebSocketClient } from '@/modules/websocket/index.js';
@@ -730,6 +733,321 @@ test('nodes service prevents lost-update on concurrent listNodes/createNode/upda
 
     unsubscribe();
   } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('P2P peerId persistence, bidirectional peer-handshake on pairing & boot, idempotent upsert, and one-way firewall fallback', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'friday-p2p-handshake-'));
+  const fileA = path.join(tmpDir, 'nodes-a.json');
+  const fileB = path.join(tmpDir, 'nodes-b.json');
+  const tokenA = 'token-peer-a-1111111111111111111111111111111111111111111111111111';
+  const tokenB = 'token-peer-b-2222222222222222222222222222222222222222222222222222';
+
+  let portA = 0;
+  let portB = 0;
+
+  const serviceA = createNodesService({
+    nodesFilePath: fileA,
+    getLocalNodeToken: () => tokenA,
+    getLocalMachineName: () => 'Mac-Peer-A',
+    getLocalPlatform: () => 'darwin',
+    getLocalLanUrls: () => (portA ? [`http://127.0.0.1:${portA}`] : []),
+  });
+
+  const serviceB = createNodesService({
+    nodesFilePath: fileB,
+    getLocalNodeToken: () => tokenB,
+    getLocalMachineName: () => 'Win-Peer-B',
+    getLocalPlatform: () => 'win32',
+    getLocalLanUrls: () => (portB ? [`http://127.0.0.1:${portB}`] : []),
+  });
+
+  const makePeerApp = (service: ReturnType<typeof createNodesService>, expectedToken: string) => {
+    const app = express();
+    app.use(express.json());
+    app.use('/api/nodes', (req, res, next) => {
+      if (req.headers['x-node-token'] !== expectedToken) {
+        res.status(401).json({ success: false, error: 'Unauthorized' });
+        return;
+      }
+      next();
+    }, createNodesRouter(service));
+    app.use((err: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+      const status = (err as { statusCode?: number })?.statusCode ?? 500;
+      const code = (err as { code?: string })?.code ?? 'INTERNAL_ERROR';
+      res.status(status).json({ success: false, error: { code, message: err instanceof Error ? err.message : String(err) } });
+    });
+    return app;
+  };
+
+  const serverA = http.createServer(makePeerApp(serviceA, tokenA));
+  const serverB = http.createServer(makePeerApp(serviceB, tokenB));
+
+  try {
+    portA = await listenServer(serverA);
+    portB = await listenServer(serverB);
+
+    // 1. Stable selfId is generated, persisted to nodes.json, and exposed in getSelfPairingInfo() & listNodes().
+    const selfA1 = serviceA.getSelfId();
+    const selfB = serviceB.getSelfId();
+    assert.match(selfA1, /^node-[0-9a-f]{12}$/);
+    assert.match(selfB, /^node-[0-9a-f]{12}$/);
+    assert.notEqual(selfA1, selfB);
+
+    const selfInfoA = serviceA.getSelfPairingInfo();
+    assert.equal(selfInfoA.peerId, selfA1);
+    assert.deepEqual(selfInfoA.urls, [`http://127.0.0.1:${portA}`]);
+
+    const restartedServiceA = createNodesService({
+      nodesFilePath: fileA,
+      getLocalNodeToken: () => tokenA,
+      getLocalMachineName: () => 'Mac-Peer-A',
+      getLocalPlatform: () => 'darwin',
+      getLocalLanUrls: () => [`http://127.0.0.1:${portA}`],
+    });
+    assert.equal(restartedServiceA.getSelfId(), selfA1);
+
+    // 2. Pairing B from A uses B's authoritative peerId AND automatically registers A in B's nodes.json!
+    const createdOnA = await serviceA.createNode({
+      url: `http://127.0.0.1:${portB}`,
+      token: tokenB,
+    });
+    assert.equal(createdOnA.id, selfB);
+    assert.equal(createdOnA.status, 'online');
+    assert.equal(createdOnA.remoteHostname, 'Win-Peer-B');
+    assert.equal(createdOnA.platform, 'win32');
+
+    // Peer B now symmetrically stores Peer A with Peer A's peerId, URL, token, and platform!
+    const storedOnB = serviceB.listStoredRemoteNodes();
+    assert.equal(storedOnB.length, 1);
+    assert.equal(storedOnB[0]?.id, selfA1);
+    assert.equal(storedOnB[0]?.peerId, selfA1);
+    assert.equal(storedOnB[0]?.url, `http://127.0.0.1:${portA}`);
+    assert.equal(storedOnB[0]?.token, tokenA);
+    assert.equal(storedOnB[0]?.remoteHostname, 'Mac-Peer-A');
+    assert.equal(storedOnB[0]?.platform, 'darwin');
+
+    // 3. Re-pairing the same URL/peerId on A is idempotent (no duplicate entries).
+    const upsertedOnA = await serviceA.createNode({
+      name: '主力 Win',
+      url: `http://127.0.0.1:${portB}`,
+      token: tokenB,
+    });
+    assert.equal(upsertedOnA.id, selfB);
+    assert.equal(upsertedOnA.displayName, '主力 Win');
+    assert.equal(serviceA.listStoredRemoteNodes().length, 1);
+
+    // 4. Self-handshake is strictly rejected with 400.
+    const selfHandshakeRes = await fetch(`http://127.0.0.1:${portB}/api/nodes/peer-handshake`, {
+      method: 'POST',
+      headers: {
+        'X-Node-Token': tokenB,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        peerId: selfB,
+        urls: [`http://127.0.0.1:${portB}`],
+        token: tokenB,
+      }),
+    });
+    assert.equal(selfHandshakeRes.status, 400);
+
+    // 5. One-way firewall handshake (unreachable URLs) still records the first valid URL with offline status.
+    const firewallRes = await fetch(`http://127.0.0.1:${portB}/api/nodes/peer-handshake`, {
+      method: 'POST',
+      headers: {
+        'X-Node-Token': tokenB,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        peerId: 'node-firewalled01',
+        remoteHostname: 'Behind-NAT-Linux',
+        platform: 'linux',
+        urls: ['http://127.0.0.1:1'],
+        token: 'firewalled-secret-token',
+      }),
+    });
+    assert.equal(firewallRes.status, 200);
+    const firewallBody = (await firewallRes.json()) as { ok: boolean; node: { id: string; status: string }; self: { peerId: string } };
+    assert.equal(firewallBody.ok, true);
+    assert.equal(firewallBody.node.id, 'node-firewalled01');
+    assert.equal(firewallBody.node.status, 'offline');
+    assert.equal(firewallBody.self.peerId, selfB);
+
+    // 6. Boot sync automatically backfills a peer that had its side deleted (legacy one-way pairing upgrade).
+    serviceB.deleteNode(selfA1);
+    assert.equal(serviceB.getStoredNodeById(selfA1), null);
+    await serviceA.syncPairedPeersOnBoot();
+    assert.equal(serviceB.getStoredNodeById(selfA1)?.url, `http://127.0.0.1:${portA}`);
+  } finally {
+    await closeServer(serverA);
+    await closeServer(serverB);
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('LAN discovery never broadcasts secrets, exposes unpaired peers with TTL expiry, and chases DHCP IP changes for paired offline peers', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'friday-lan-discovery-'));
+  const nodesFile = path.join(tmpDir, 'nodes.json');
+  const remoteToken = 'remote-dhcp-secret-3333333333333333333333333333333333333333333333';
+  const remotePeerId = 'node-dhcp00112233';
+
+  // Verify collectLocalLanUrls orders private RFC1918 LAN IPs before CGNAT/public and excludes loopback/link-local.
+  const collectedUrls = collectLocalLanUrls({
+    protocol: 'http',
+    port: 3001,
+    publicUrl: '',
+    networkInterfaces: () => ({
+      lo0: [{ address: '127.0.0.1', netmask: '255.0.0.0', family: 'IPv4', mac: '00:00:00:00:00:00', internal: true, cidr: '127.0.0.1/8' }],
+      en0: [{ address: '192.168.1.42', netmask: '255.255.255.0', family: 'IPv4', mac: 'aa:bb:cc:dd:ee:ff', internal: false, cidr: '192.168.1.42/24' }],
+      utun0: [{ address: '100.88.1.5', netmask: '255.192.0.0', family: 'IPv4', mac: '00:00:00:00:00:00', internal: false, cidr: '100.88.1.5/10' }],
+      apipa: [{ address: '169.254.10.2', netmask: '255.255.0.0', family: 'IPv4', mac: '00:00:00:00:00:00', internal: false, cidr: '169.254.10.2/16' }],
+    }),
+  });
+  assert.deepEqual(collectedUrls, ['http://192.168.1.42:3001', 'http://100.88.1.5:3001']);
+
+  const remoteApp = express();
+  remoteApp.use(express.json());
+  remoteApp.get('/api/nodes/self', (req, res) => {
+    if (req.headers['x-node-token'] !== remoteToken) {
+      res.status(401).json({ error: 'unauthorized' });
+      return;
+    }
+    res.json({
+      success: true,
+      id: 'local',
+      peerId: remotePeerId,
+      machineName: 'XiaoXin-Linux',
+      hostname: 'xiaoxin',
+      platform: 'linux',
+      port: 3001,
+      urls: [],
+      nodeToken: remoteToken,
+    });
+  });
+  remoteApp.post('/api/nodes/peer-handshake', (_req, res) => {
+    res.json({ ok: true });
+  });
+  const remoteServer = http.createServer(remoteApp);
+
+  try {
+    const newRemotePort = await listenServer(remoteServer);
+    const newRemoteUrl = `http://127.0.0.1:${newRemotePort}`;
+
+    let nowMs = 1_000_000;
+    const service = createNodesService({
+      nodesFilePath: nodesFile,
+      selfId: 'node-macself112233',
+      getLocalNodeToken: () => 'super-secret-local-token-never-broadcast',
+      getLocalMachineName: () => 'Dev-MacBook',
+      getLocalPlatform: () => 'darwin',
+      getLocalLanUrls: () => ['http://192.168.1.42:3001'],
+    });
+    const discovery = createLanDiscoveryService({
+      nodesService: service,
+      peerTtlMs: 20_000,
+      now: () => nowMs,
+    });
+
+    // 1. Self beacon contains only non-sensitive metadata (NEVER token/nodeToken).
+    const selfBeacon = discovery.buildSelfBeacon();
+    assert.equal(selfBeacon.service, 'friday-peer');
+    assert.equal(selfBeacon.version, 1);
+    assert.equal(selfBeacon.peerId, 'node-macself112233');
+    assert.equal('token' in selfBeacon, false);
+    assert.equal('nodeToken' in selfBeacon, false);
+    assert.equal(JSON.stringify(selfBeacon).includes('super-secret-local-token'), false);
+
+    // Self beacons are ignored on receive.
+    assert.equal(await discovery.handleBeaconMessage(JSON.stringify(selfBeacon)), null);
+    assert.equal(parseDiscoveryBeacon('not-json'), null);
+
+    // 2. Unpaired LAN peer appears in GET /api/nodes/discovered and expires cleanly after TTL.
+    await discovery.handleBeaconMessage(
+      JSON.stringify({
+        service: 'friday-peer',
+        version: 1,
+        peerId: 'node-unpaired998877',
+        machineName: 'Office-Win-PC',
+        platform: 'win32',
+        urls: ['http://192.168.1.99:3001'],
+        port: 3001,
+        protocol: 'http',
+      }),
+    );
+
+    const localApp = express();
+    localApp.use('/api/nodes', createNodesRouter(service, { discovery }));
+    const localServer = http.createServer(localApp);
+    const localPort = await listenServer(localServer);
+    try {
+      const discRes = await fetch(`http://127.0.0.1:${localPort}/api/nodes/discovered`);
+      assert.equal(discRes.status, 200);
+      const discJson = (await discRes.json()) as {
+        success: boolean;
+        peers: Array<{ peerId: string; machineName: string; url: string }>;
+      };
+      assert.equal(discJson.success, true);
+      assert.equal(discJson.peers.length, 1);
+      assert.equal(discJson.peers[0]?.peerId, 'node-unpaired998877');
+      assert.equal(discJson.peers[0]?.machineName, 'Office-Win-PC');
+      assert.equal(discJson.peers[0]?.url, 'http://192.168.1.99:3001');
+
+      // Advance time beyond 20s TTL -> expired peer disappears.
+      nowMs += 25_000;
+      assert.equal(discovery.getDiscoveredUnpairedPeers().length, 0);
+    } finally {
+      await closeServer(localServer);
+    }
+
+    // 3. DHCP IP-chase: paired peer stored with dead old URL auto-updates when LAN beacon advertises its new live URL!
+    fs.writeFileSync(
+      nodesFile,
+      JSON.stringify({
+        selfId: 'node-macself112233',
+        nodes: [
+          {
+            id: remotePeerId,
+            peerId: remotePeerId,
+            remoteHostname: 'XiaoXin-Linux',
+            platform: 'linux',
+            url: 'http://127.0.0.1:1',
+            token: remoteToken,
+            insecureTls: false,
+            createdAt: new Date().toISOString(),
+            updatedAt: new Date().toISOString(),
+          },
+        ],
+      }),
+      'utf8',
+    );
+
+    // Mark as offline via listNodes probe.
+    const beforeList = await service.listNodes();
+    assert.equal(beforeList.find((n) => n.id === remotePeerId)?.status, 'offline');
+
+    // Receive UDP beacon advertising the peer's new DHCP URL -> auto-probes with stored token and updates nodes.json!
+    await discovery.handleBeaconMessage(
+      JSON.stringify({
+        service: 'friday-peer',
+        version: 1,
+        peerId: remotePeerId,
+        machineName: 'XiaoXin-Linux',
+        platform: 'linux',
+        urls: [newRemoteUrl],
+        port: newRemotePort,
+        protocol: 'http',
+      }),
+    );
+
+    const storedAfterChase = service.getStoredNodeById(remotePeerId);
+    assert.equal(storedAfterChase?.url, newRemoteUrl);
+    assert.equal(service.getLastKnownStatus(remotePeerId), 'online');
+    // Paired peers are NEVER duplicated into the unpaired discovered list.
+    assert.equal(discovery.getDiscoveredUnpairedPeers().some((p) => p.peerId === remotePeerId), false);
+  } finally {
+    await closeServer(remoteServer);
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

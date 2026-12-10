@@ -19,8 +19,16 @@ const FALLBACK_LOCAL_NODE: WorkbenchNodeInfo = {
   isLocal: true,
 };
 
+export function isNodeOnline(
+  node: Pick<WorkbenchNodeInfo, 'id' | 'isLocal' | 'status'> | null | undefined,
+): boolean {
+  if (!node) return false;
+  return Boolean(node.isLocal || normalizeNodeId(node.id) === LOCAL_NODE_ID || node.status === 'online');
+}
+
 type NodesContextValue = {
   nodes: WorkbenchNodeInfo[];
+  onlineNodes: WorkbenchNodeInfo[];
   activeNodeId: string;
   activeNode: WorkbenchNodeInfo;
   setActiveNodeId: (nodeId: string) => void;
@@ -89,8 +97,6 @@ export function NodesProvider({ children }: { children: ReactNode }) {
   const [activeNodeId, setActiveNodeIdState] = useState<string>(readStoredActiveNodeId);
   const [isLoading, setIsLoading] = useState(true);
   const activeNodeIdRef = useRef(activeNodeId);
-  const hasCompletedInitialLoadRef = useRef(false);
-  const hasUserSwitchedNodeRef = useRef(false);
 
   useEffect(() => {
     activeNodeIdRef.current = activeNodeId;
@@ -98,7 +104,6 @@ export function NodesProvider({ children }: { children: ReactNode }) {
 
   const setActiveNodeId = useCallback((nodeId: string) => {
     const normalized = normalizeNodeId(nodeId);
-    hasUserSwitchedNodeRef.current = true;
     activeNodeIdRef.current = normalized;
     setActiveNodeIdState(normalized);
     writeStoredActiveNodeId(normalized);
@@ -110,23 +115,15 @@ export function NodesProvider({ children }: { children: ReactNode }) {
       const nextNodes = Array.isArray(data.nodes) && data.nodes.length > 0
         ? data.nodes
         : [FALLBACK_LOCAL_NODE];
-      const isInitialLoad = !hasCompletedInitialLoadRef.current;
-      hasCompletedInitialLoadRef.current = true;
       setNodes((previous) => (areNodeListsEqual(previous, nextNodes) ? previous : nextNodes));
 
       const current = activeNodeIdRef.current;
       const matched = nextNodes.find((node) => node.id === current);
       const shouldFallbackToLocal =
-        !matched
-        || (
-          isInitialLoad
-          && !hasUserSwitchedNodeRef.current
-          && current !== LOCAL_NODE_ID
-          && !matched.isLocal
-          && matched.status !== 'online'
-        );
+        current !== LOCAL_NODE_ID
+        && (!matched || !isNodeOnline(matched));
 
-      if (shouldFallbackToLocal && current !== LOCAL_NODE_ID) {
+      if (shouldFallbackToLocal) {
         activeNodeIdRef.current = LOCAL_NODE_ID;
         setActiveNodeIdState(LOCAL_NODE_ID);
         writeStoredActiveNodeId(LOCAL_NODE_ID);
@@ -184,6 +181,11 @@ export function NodesProvider({ children }: { children: ReactNode }) {
     return readApiJson<WorkbenchNodeProbeResult>(await api.nodes.test(input));
   }, []);
 
+  const onlineNodes = useMemo(
+    () => nodes.filter((node) => isNodeOnline(node)),
+    [nodes],
+  );
+
   const activeNode = useMemo(
     () => nodes.find((node) => node.id === activeNodeId) ?? nodes[0] ?? FALLBACK_LOCAL_NODE,
     [activeNodeId, nodes],
@@ -208,6 +210,7 @@ export function NodesProvider({ children }: { children: ReactNode }) {
 
   const value = useMemo<NodesContextValue>(() => ({
     nodes,
+    onlineNodes,
     activeNodeId,
     activeNode,
     setActiveNodeId,
@@ -222,6 +225,7 @@ export function NodesProvider({ children }: { children: ReactNode }) {
     getNodePlatform,
   }), [
     nodes,
+    onlineNodes,
     activeNodeId,
     activeNode,
     setActiveNodeId,
@@ -241,6 +245,7 @@ export function NodesProvider({ children }: { children: ReactNode }) {
 
 const FALLBACK_NODES_CONTEXT: NodesContextValue = {
   nodes: [FALLBACK_LOCAL_NODE],
+  onlineNodes: [FALLBACK_LOCAL_NODE],
   activeNodeId: LOCAL_NODE_ID,
   activeNode: FALLBACK_LOCAL_NODE,
   setActiveNodeId: () => undefined,

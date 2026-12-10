@@ -19,7 +19,7 @@ export type NodePillSwitcherProps = {
   className?: string;
 };
 
-/** Shared single-select Pokémon ball pill switcher for selecting a machine node (local first, then remote nodes sorted by display name). */
+/** Shared single-select Pokémon ball pill switcher showing only currently online machine nodes (local first, then remote nodes sorted by display name). */
 export function NodePillSwitcher({
   selectedNodeId,
   onSelectNode,
@@ -28,16 +28,21 @@ export function NodePillSwitcher({
   containerTestId = 'node-pill-switcher',
   className = '',
 }: NodePillSwitcherProps): ReactElement | null {
-  const { nodes } = useNodes();
+  const { nodes, onlineNodes } = useNodes();
 
   const orderedNodes = useMemo(() => {
-    return [...nodes].sort((a, b) => {
+    const source = Array.isArray(onlineNodes)
+      ? onlineNodes
+      : nodes.filter(
+          (node) => node.isLocal || normalizeNodeId(node.id) === LOCAL_NODE_ID || node.status === 'online',
+        );
+    return [...source].sort((a, b) => {
       const aLocal = a.isLocal || normalizeNodeId(a.id) === LOCAL_NODE_ID;
       const bLocal = b.isLocal || normalizeNodeId(b.id) === LOCAL_NODE_ID;
       if (aLocal !== bLocal) return aLocal ? -1 : 1;
       return (a.displayName || a.id).localeCompare(b.displayName || b.id, 'zh-CN');
     });
-  }, [nodes]);
+  }, [nodes, onlineNodes]);
 
   if (orderedNodes.length === 0) return null;
 
@@ -54,7 +59,6 @@ export function NodePillSwitcher({
         const nid = normalizeNodeId(node.id);
         const isSelected = normalizedSelected === nid;
         const isRemote = isRemoteNodeId(nid);
-        const isOffline = !node.isLocal && node.status === 'offline';
         const platformBadge = formatPlatformBadge(node.platform, isRemote);
         const label = node.displayName?.trim() || (isRemote ? nid : '本机');
         const testId = testIdPrefix ? `${testIdPrefix}-${nid}` : `node-pill-${nid}`;
@@ -66,7 +70,7 @@ export function NodePillSwitcher({
             role="tab"
             aria-selected={isSelected}
             data-testid={testId}
-            title={isOffline ? `${label}（离线）` : label}
+            title={label}
             onClick={() => onSelectNode(nid)}
             className={`inline-flex h-6 items-center gap-1.5 rounded-md border px-2 text-[11px] font-medium transition-colors ${
               isSelected
@@ -79,12 +83,6 @@ export function NodePillSwitcher({
               {platformBadge}
             </span>
             <span className="whitespace-nowrap">{label}</span>
-            {isOffline && (
-              <span
-                aria-hidden="true"
-                className="h-1.5 w-1.5 shrink-0 rounded-full bg-muted-foreground/50"
-              />
-            )}
           </button>
         );
       })}

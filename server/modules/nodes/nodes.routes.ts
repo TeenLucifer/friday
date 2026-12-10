@@ -1,9 +1,14 @@
 import express from 'express';
 
+import type { LanDiscoveryService } from '@/modules/nodes/nodes.discovery.js';
 import type { NodesService } from '@/modules/nodes/nodes.service.js';
 
-/** Express management routes mounted at /api/nodes for listing, pairing, CRUD and connectivity testing. */
-export function createNodesRouter(service: NodesService): express.Router {
+export type NodesRouterOptions = {
+  discovery?: LanDiscoveryService;
+};
+
+/** Express management routes mounted at /api/nodes for listing, pairing, discovery, P2P handshake, CRUD and connectivity testing. */
+export function createNodesRouter(service: NodesService, options: NodesRouterOptions = {}): express.Router {
   const router = express.Router();
 
   router.get('/', async (_req, res, next) => {
@@ -19,6 +24,41 @@ export function createNodesRouter(service: NodesService): express.Router {
     try {
       const self = service.getSelfPairingInfo();
       res.json({ success: true, ...self });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  router.get('/discovered', (_req, res, next) => {
+    try {
+      const peers = options.discovery ? options.discovery.getDiscoveredUnpairedPeers() : [];
+      res.json({ success: true, peers });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  router.post('/peer-handshake', async (req, res, next) => {
+    try {
+      const body = (req.body ?? {}) as {
+        peerId?: string;
+        name?: string;
+        remoteHostname?: string;
+        platform?: string;
+        urls?: string[];
+        token?: string;
+        insecureTls?: boolean;
+      };
+      const result = await service.handlePeerHandshake({
+        peerId: body.peerId ?? '',
+        name: body.name,
+        remoteHostname: body.remoteHostname,
+        platform: body.platform,
+        urls: Array.isArray(body.urls) ? body.urls : [],
+        token: body.token ?? '',
+        insecureTls: body.insecureTls,
+      });
+      res.json({ success: true, ...result });
     } catch (error) {
       next(error);
     }

@@ -1,5 +1,6 @@
 import type { WebSocket } from 'ws';
 
+import { createLanDiscoveryService } from '@/modules/nodes/nodes.discovery.js';
 import {
   createNodeHttpProxyRouter,
   handleNodeShellProxyConnection,
@@ -8,16 +9,34 @@ import { createNodesRouter } from '@/modules/nodes/nodes.routes.js';
 import { createNodesService } from '@/modules/nodes/nodes.service.js';
 
 export {
+  computeLanBroadcastAddresses,
+  createLanDiscoveryService,
+  LAN_DISCOVERY_BEACON_INTERVAL_MS,
+  LAN_DISCOVERY_DEFAULT_PORT,
+  LAN_DISCOVERY_MULTICAST_ADDR,
+  LAN_DISCOVERY_PEER_TTL_MS,
+  parseDiscoveryBeacon,
+} from '@/modules/nodes/nodes.discovery.js';
+export type {
+  DiscoveredLanPeer,
+  LanDiscoveryBeacon,
+  LanDiscoveryOptions,
+  LanDiscoveryService,
+} from '@/modules/nodes/nodes.discovery.js';
+export {
   buildProxyTargetUrl,
   createNodeHttpProxyRouter,
   handleNodeShellProxyConnection,
 } from '@/modules/nodes/nodes.proxy.js';
-export { createNodesRouter } from '@/modules/nodes/nodes.routes.js';
+export { createNodesRouter, type NodesRouterOptions } from '@/modules/nodes/nodes.routes.js';
 export {
+  collectLocalLanUrls,
   createNodesService,
   defaultProbeNode,
+  defaultSendPeerHandshake,
   deriveNodeDisplayName,
   getLocalMachineName,
+  isValidPeerId,
   LOCAL_NODE_ID,
   sanitizeRemoteNode,
   validateNodeUrl,
@@ -28,21 +47,33 @@ export type {
   NodeProbeResult,
   NodesService,
   NodeTestInput,
+  PeerHandshakeInput,
+  PeerHandshakeResult,
+  PeerHandshakeSender,
   PublicNodeInfo,
   SelfPairingInfo,
   StoredRemoteNode,
   UpdateRemoteNodeInput,
 } from '@/modules/nodes/nodes.service.js';
 
-/** Composition root factory used by server/index.ts to mount /api/nodes, HTTP proxy and WS shell relay. */
+/** Composition root factory used by server/index.ts to mount /api/nodes, HTTP proxy, LAN discovery and WS shell relay. */
 export function createNodesModule(options: { serverPort?: number } = {}) {
   const service = createNodesService({ serverPort: options.serverPort });
-  const router = createNodesRouter(service);
+  const discovery = createLanDiscoveryService({ nodesService: service });
+  const router = createNodesRouter(service, { discovery });
   const proxyRouter = createNodeHttpProxyRouter(service);
   return {
     service,
+    discovery,
     router,
     proxyRouter,
+    start: () => {
+      discovery.start();
+      void service.syncPairedPeersOnBoot().catch(() => undefined);
+    },
+    stop: () => {
+      discovery.stop();
+    },
     handleShellProxy: (ws: WebSocket, nodeId: string, search: string) =>
       handleNodeShellProxyConnection(ws, nodeId, search, service),
   };

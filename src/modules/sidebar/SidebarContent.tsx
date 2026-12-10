@@ -16,7 +16,7 @@ import {
   parseActiveDockPanelEvent,
   type ActiveDockPanelState,
 } from '@/shared/hooks/useActiveDockPanel';
-import { COORDINATOR_TASK_ID, normalizeNodeId } from '@/shared/nodeRouting';
+import { COORDINATOR_TASK_ID, isRemoteNodeId, normalizeNodeId } from '@/shared/nodeRouting';
 import {
   PixelChatIcon,
   PixelPlusIcon,
@@ -238,18 +238,35 @@ export default function SidebarContent({
     [groupChat],
   );
 
+  const offlineRemoteNodeIds = useMemo(() => {
+    const set = new Set<string>();
+    for (const node of nodes) {
+      const nid = normalizeNodeId(node.id);
+      if (isRemoteNodeId(nid) && !node.isLocal && node.status !== 'online') {
+        set.add(nid);
+      }
+    }
+    return set;
+  }, [nodes]);
+
   const activeProjectCount = useMemo(() => {
     const nodeIds = new Set<string>();
     for (const node of nodes) {
-      nodeIds.add(normalizeNodeId(node.id));
+      const nid = normalizeNodeId(node.id);
+      if (!offlineRemoteNodeIds.has(nid)) {
+        nodeIds.add(nid);
+      }
     }
     if (snapshotsByNode) {
       for (const key of Object.keys(snapshotsByNode)) {
-        nodeIds.add(normalizeNodeId(key));
+        const nid = normalizeNodeId(key);
+        if (!offlineRemoteNodeIds.has(nid) && !snapshotsByNode[key]?.isOffline) {
+          nodeIds.add(nid);
+        }
       }
     }
     const normalizedActive = normalizeNodeId(activeNodeId);
-    if (nodeIds.size === 0) {
+    if (nodeIds.size === 0 && !offlineRemoteNodeIds.has(normalizedActive)) {
       nodeIds.add(normalizedActive);
     }
 
@@ -267,10 +284,15 @@ export default function SidebarContent({
       }
     }
     return total;
-  }, [activeNodeId, getNodeSnapshot, nodes, snapshotsByNode, tasks]);
+  }, [activeNodeId, getNodeSnapshot, nodes, offlineRemoteNodeIds, snapshotsByNode, tasks]);
   const activeAgentCount = useMemo(
-    () => (agentsCtx?.agents ?? []).filter((agent) => agent.status !== 'archived').length,
-    [agentsCtx?.agents],
+    () =>
+      (agentsCtx?.agents ?? []).filter(
+        (agent) =>
+          agent.status !== 'archived'
+          && !offlineRemoteNodeIds.has(normalizeNodeId(agent.nodeId)),
+      ).length,
+    [agentsCtx?.agents, offlineRemoteNodeIds],
   );
 
   const effectiveMode: SidebarMode = !groupChat && sidebarMode === 'chat' ? 'tasks' : sidebarMode;

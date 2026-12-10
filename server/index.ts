@@ -500,6 +500,7 @@ async function startServer() {
                 );
             }
             groupChatModule.start();
+            nodesModule.start();
             void imBridgeModule.startIfEnabled().catch((error) => {
                 console.warn('[WARN] Failed to start IM bridge on boot:', getErrorMessage(error));
             });
@@ -516,6 +517,11 @@ async function startServer() {
                     await imBridgeModule.stop();
                 } catch (err) {
                     console.error('[ImBridge] Error stopping IM bridge during shutdown:', getErrorMessage(err));
+                }
+                try {
+                    nodesModule.stop();
+                } catch (err) {
+                    console.error('[Nodes] Error stopping LAN discovery during shutdown:', getErrorMessage(err));
                 }
                 try {
                     groupChatModule.stop();
