@@ -311,8 +311,6 @@ export function createApi(fetchFn: FetchImpl = authenticatedFetch) {
       },
       nodeId?: string,
     ) => patch(withNodeApiPrefix(`/api/tasks/${encodeURIComponent(taskId)}`, nodeId), patchBody),
-    bindSession: (taskId: string, payload: { provider: string; id: string; label?: string }, nodeId?: string) =>
-      post(withNodeApiPrefix(`/api/tasks/${encodeURIComponent(taskId)}/sessions`, nodeId), payload),
     renameSession: (
       taskId: string,
       sessionId: string,
@@ -326,8 +324,6 @@ export function createApi(fetchFn: FetchImpl = authenticatedFetch) {
         ),
         payload,
       ),
-    unbindSession: (taskId: string, sessionId: string, provider?: string, nodeId?: string) =>
-      del(withNodeApiPrefix(`/api/tasks/${encodeURIComponent(taskId)}/sessions/${encodeURIComponent(sessionId)}${query({ provider })}`, nodeId)),
     addChecklistItem: (
       taskId: string,
       payload: { text: string; done?: boolean; sortOrder?: number },

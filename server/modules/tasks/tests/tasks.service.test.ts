@@ -102,9 +102,8 @@ test('tasks service persists tasks in SQLite without writing task.yaml or ordina
     assert.equal(fs.existsSync(path.join(created.taskDir, 'task.yaml')), false);
     assert.equal(fs.existsSync(path.join(created.taskDir, 'AGENTS.md')), false);
 
-    // Update status, bind session, toggle checklist item, attach artifact.
-    await service.updateTask('agent-kanban', { status: 'done', repos: ['claudecodeui', 'app-core'] });
-    const bound = await service.bindSession('agent-kanban', { provider: 'agy', id: 'conv-123', label: '设计讨论' });
+    // Update status, toggle checklist item, attach artifact (`sessions` is always empty; agents own sessions).
+    const updated = await service.updateTask('agent-kanban', { status: 'done', repos: ['claudecodeui', 'app-core'] });
     const firstItemId = created.checklistItems![0].id;
     const toggled = await service.updateChecklistItem('agent-kanban', firstItemId, { done: true });
     const attached = await service.addArtifact('agent-kanban', {
@@ -112,10 +111,9 @@ test('tasks service persists tasks in SQLite without writing task.yaml or ordina
       label: '压测报告',
     });
 
-    assert.equal(bound.status, 'done');
-    assert.deepEqual(bound.repos, ['claudecodeui', 'app-core']);
-    assert.equal(bound.sessions.length, 1);
-    assert.equal(bound.sessions[0].id, 'conv-123');
+    assert.equal(updated.status, 'done');
+    assert.deepEqual(updated.repos, ['claudecodeui', 'app-core']);
+    assert.deepEqual(updated.sessions, []);
     assert.equal(toggled.task.checklist.done, 1);
     assert.equal(toggled.task.checklist.total, 2);
     assert.equal(attached.task.artifacts?.length, 1);
@@ -125,10 +123,7 @@ test('tasks service persists tasks in SQLite without writing task.yaml or ordina
     assert.equal(payload.workbenchProjectId, 'proj-wb');
     assert.equal(payload.tasks.length, 1);
     assert.deepEqual(payload.availableRepos.map((repo) => repo.name), ['app-core', 'claudecodeui']);
-
-    const unbound = await service.unbindSession('agent-kanban', 'conv-123', 'agy');
-    assert.equal(unbound.sessions.length, 0);
-    assert.ok(broadcasts.length >= 5);
+    assert.ok(broadcasts.length >= 4);
   } finally {
     db.close();
     fs.rmSync(root, { recursive: true, force: true });
@@ -192,13 +187,13 @@ test('migrateLegacyTasksToDatabase idempotently imports task.yaml + README.md ch
     assert.equal(fs.readFileSync(path.join(parentDir, 'README.md'), 'utf8'), legacyReadme);
     assert.equal(fs.readFileSync(path.join(parentDir, 'sandbox', 'keep.txt'), 'utf8'), 'keep me\n');
 
-    // Verify imported SQLite state.
+    // Verify imported SQLite state (legacy `sessions` in task.yaml are ignored; workbench_task_sessions is retired).
     const parent = await service.readTask('legacy-parent');
     assert.ok(parent);
     assert.equal(parent.status, 'in_progress'); // backlog normalized
     assert.equal(parent.description, '平滑迁移所有历史任务与会话。');
     assert.deepEqual(parent.repos, ['claudecodeui']);
-    assert.deepEqual(parent.sessions, [{ provider: 'codex', id: 'sess-old-1', label: '旧会话' }]);
+    assert.deepEqual(parent.sessions, []);
     assert.deepEqual(parent.checklist, { done: 1, total: 2 });
     assert.equal(parent.checklistItems?.[0].text, '第一步');
     assert.equal(parent.checklistItems?.[0].done, true);
@@ -220,7 +215,7 @@ test('migrateLegacyTasksToDatabase idempotently imports task.yaml + README.md ch
   }
 });
 
-test('migrateLegacyTasksToDatabase backfills _friday sessions from legacy _friday/task.yaml even when ensureFridayBootstrap created an empty _friday shell first', async () => {
+test('migrateLegacyTasksToDatabase backfills _friday repos/description from legacy _friday/task.yaml without writing workbench_task_sessions', async () => {
   const root = createTempWorkbench();
   const { db, repository } = createMemoryTasksRepo();
   const service = createTasksService({
@@ -242,37 +237,37 @@ test('migrateLegacyTasksToDatabase backfills _friday sessions from legacy _frida
         'title: 星期五',
         'status: in_progress',
         'priority: high',
-        'repos: []',
+        'description: 本机总控调度中心',
+        'repos:',
+        '  - friday',
         'sessions:',
         '  - provider: agy',
         '    id: friday-high-1',
         '    label: high',
-        '  - provider: codex',
-        '    id: friday-fast-2',
-        '    label: fast',
         '',
       ].join('\n'),
       'utf8',
     );
 
-    // Bootstrap creates an empty `_friday` shell row in SQLite first (0 sessions).
+    // Bootstrap creates an empty `_friday` shell row in SQLite first.
     await service.ensureFridayBootstrap();
     const beforeMigration = await service.readTask('_friday');
     assert.ok(beforeMigration);
-    assert.equal(beforeMigration.sessions.length, 0);
+    assert.deepEqual(beforeMigration.sessions, []);
 
-    // Legacy migration sees `_friday` has 0 sessions and backfills them from `_friday/task.yaml`.
+    // Legacy migration backfills repos/description from `_friday/task.yaml` and never writes `workbench_task_sessions`.
     const first = await service.migrateLegacyTasksToDatabase();
     assert.ok(first.importedTaskIds.includes('_friday'));
 
     const afterMigration = await service.readTask('_friday');
     assert.ok(afterMigration);
-    assert.deepEqual(afterMigration.sessions, [
-      { provider: 'agy', id: 'friday-high-1', label: 'high' },
-      { provider: 'codex', id: 'friday-fast-2', label: 'fast' },
-    ]);
+    assert.deepEqual(afterMigration.repos, ['friday']);
+    assert.equal(afterMigration.description, '本机总控调度中心');
+    assert.deepEqual(afterMigration.sessions, []);
+    const legacyRowCount = (db.prepare('SELECT COUNT(*) AS cnt FROM workbench_task_sessions').get() as { cnt: number }).cnt;
+    assert.equal(legacyRowCount, 0);
 
-    // Subsequent migration runs are pure idempotent no-ops once `_friday` has sessions.
+    // Subsequent migration runs are pure idempotent no-ops.
     const second = await service.migrateLegacyTasksToDatabase();
     assert.deepEqual(second.importedTaskIds, []);
   } finally {
@@ -684,7 +679,6 @@ test('POST /api/tasks/:taskId/group-chat creates and reuses global immutable pro
     await tasksService.createTask({
       id: '_friday',
       title: '星期五',
-      sessions: [{ provider: 'agy', id: 'f-high-sid', label: 'high' }],
     });
     await tasksService.createTask({
       id: 'proj-room',
@@ -816,7 +810,6 @@ test('Project group chat auto-lifecycle: create with members, bind/unbind (REST 
     await tasksService.createTask({
       id: '_friday',
       title: '星期五',
-      sessions: [{ provider: 'agy', id: 'f-high-sid', label: 'high' }],
     });
 
     // 1. Creating a top-level project WITH initial members auto-creates a global immutable `project:<uuid>` + quiet system notice (no notification/unread).
@@ -1069,7 +1062,6 @@ test('Custom avatars: PATCH /api/tasks/:id & PATCH /api/group/channels/:channelI
       id: 'proj-avatar',
       title: '头像定制项目',
       avatar: 'ball:master',
-      sessions: [{ provider: 'claude', id: 'sess-fe-avatar', label: '小火龙前端' }],
       members: [{ agentId: 'fe-avatar', memberRole: 'dev' }],
     });
 

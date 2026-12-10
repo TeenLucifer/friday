@@ -6,7 +6,6 @@ import type {
   ListTasksQueryOptions,
   TaskMemberBindingInput,
   TaskPriority,
-  TaskSessionBinding,
   TasksService,
   TaskStatus,
   UpdateTaskInput,
@@ -141,7 +140,6 @@ export function createTasksRouter(
         ? null
         : (typeof body.assigneeAgentId === 'string' ? body.assigneeAgentId : undefined),
       repos: Array.isArray(body.repos) ? (body.repos as string[]) : undefined,
-      sessions: Array.isArray(body.sessions) ? (body.sessions as TaskSessionBinding[]) : undefined,
       members: readMemberBindings(body.members),
       goal: typeof body.goal === 'string' ? body.goal : undefined,
     };
@@ -166,20 +164,8 @@ export function createTasksRouter(
         ? null
         : (typeof body.assigneeAgentId === 'string' ? body.assigneeAgentId : undefined),
       repos: Array.isArray(body.repos) ? (body.repos as string[]) : undefined,
-      sessions: Array.isArray(body.sessions) ? (body.sessions as TaskSessionBinding[]) : undefined,
     };
     const task = await service.updateTask(String(request.params.taskId), patch);
-    response.json({ task });
-  }));
-
-  router.post('/:taskId/sessions', asyncHandler(async (request, response) => {
-    const body = readBody(request);
-    const binding: TaskSessionBinding = {
-      provider: body.provider as LLMProvider,
-      id: typeof body.id === 'string' ? body.id : '',
-      label: typeof body.label === 'string' ? body.label : undefined,
-    };
-    const task = await service.bindSession(String(request.params.taskId), binding);
     response.json({ task });
   }));
 
@@ -208,12 +194,6 @@ export function createTasksRouter(
       provider,
     );
     response.json(result);
-  }));
-
-  router.delete('/:taskId/sessions/:sessionId', asyncHandler(async (request, response) => {
-    const provider = typeof request.query.provider === 'string' ? request.query.provider : undefined;
-    const task = await service.unbindSession(String(request.params.taskId), String(request.params.sessionId), provider);
-    response.json({ task });
   }));
 
   router.post('/:taskId/checklist', asyncHandler(async (request, response) => {
@@ -312,24 +292,10 @@ export function createTasksRouter(
       throw new AppError(`Task "${taskId}" not found`, { code: 'TASK_NOT_FOUND', statusCode: 404 });
     }
 
-    const [members, allTasksPayload] = await Promise.all([
-      service.listTaskMembers(task.id, { includeUnbound: false }),
-      service.listTasksPayload({ includeArchived: true }),
-    ]);
-
-    const taskIdBySessionId = new Map<string, string>();
-    for (const candidateTask of allTasksPayload.tasks) {
-      for (const session of candidateTask.sessions) {
-        const cleanSid = session.id.trim().toLowerCase();
-        if (cleanSid && !taskIdBySessionId.has(cleanSid)) {
-          taskIdBySessionId.set(cleanSid, candidateTask.id);
-        }
-      }
-    }
-
+    const members = await service.listTaskMembers(task.id, { includeUnbound: false });
     const resolvedMembers: ProjectGroupChannelMemberPayload[] = members.map((member) => {
       const sessionId = member.agent?.sessionId?.trim() || null;
-      const matchedTaskId = sessionId ? taskIdBySessionId.get(sessionId.toLowerCase()) ?? null : null;
+      const matchedTaskId = member.agent?.role?.trim() === '总控' ? '_friday' : null;
       return {
         agentId: member.agentId,
         agentNodeId: member.agentNodeId,

@@ -123,8 +123,6 @@ vi.mock('@/modules/tasks', async (importOriginal) => {
       refreshTasks: (...args: unknown[]) => state.refreshTasksMock(...args),
       createTask: vi.fn(),
       updateTask: vi.fn(),
-      bindSession: vi.fn(),
-      unbindSession: vi.fn(),
       deleteTask: vi.fn(),
       workspaceActions: {
         openKanban: vi.fn(),

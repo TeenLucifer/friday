@@ -163,7 +163,6 @@ export type CreateTaskInput = {
   avatarPokemonId?: number | null;
   assigneeAgentId?: string | null;
   repos?: string[];
-  sessions?: TaskSessionBinding[];
   members?: TaskMemberBindingInput[];
   checklist?: Array<{ text: string; done?: boolean }>;
   goal?: string;
@@ -180,7 +179,6 @@ export type UpdateTaskInput = {
   avatarPokemonId?: number | null;
   assigneeAgentId?: string | null;
   repos?: string[];
-  sessions?: TaskSessionBinding[];
 };
 
 export type ListTasksQueryOptions = {
@@ -449,52 +447,6 @@ export function normalizeRepos(value: unknown): string[] {
     result.push(normalized);
   }
   return result;
-}
-
-function normalizeSessions(value: unknown): TaskSessionBinding[] {
-  if (!Array.isArray(value)) return [];
-  const seen = new Set<string>();
-  const result: TaskSessionBinding[] = [];
-  for (const item of value) {
-    if (!item || typeof item !== 'object') continue;
-    const record = item as Record<string, unknown>;
-    const provider = typeof record.provider === 'string' && VALID_PROVIDERS.has(record.provider as LLMProvider)
-      ? (record.provider as LLMProvider)
-      : null;
-    const id = typeof record.id === 'string' ? record.id.trim() : '';
-    if (!provider || !id) continue;
-    const key = `${provider}:${id}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    const label = typeof record.label === 'string' && record.label.trim() ? record.label.trim() : undefined;
-    result.push({ provider, id, ...(label ? { label } : {}) });
-  }
-  return result;
-}
-
-function isPlaceholderSessionLabel(label?: string): boolean {
-  if (!label) return true;
-  const trimmed = label.trim();
-  return !trimmed || trimmed === 'Untitled AGY Session' || trimmed === 'New Session';
-}
-
-function hydrateSessionLabels(sessions: TaskSessionBinding[]): { sessions: TaskSessionBinding[]; backfilled: boolean } {
-  let backfilled = false;
-  const hydrated = sessions.map((session) => {
-    if (!isPlaceholderSessionLabel(session.label)) return session;
-    try {
-      const row = sessionsDb.getSessionById(session.id) ?? sessionsDb.getSessionByProviderSessionId(session.id);
-      const liveTitle = row?.custom_name?.trim();
-      if (liveTitle && !isPlaceholderSessionLabel(liveTitle) && liveTitle !== session.label) {
-        backfilled = true;
-        return { ...session, label: liveTitle };
-      }
-    } catch {
-      // Unit tests may exercise tasks.service without an initialized sessions table.
-    }
-    return session;
-  });
-  return { sessions: hydrated, backfilled };
 }
 
 function slugifyTaskId(title: string): string {
@@ -884,35 +836,17 @@ export function createTasksService(options: TasksServiceOptions) {
     };
   }
 
-  function buildTaskIdBySessionIdMap(): Map<string, string> {
-    const map = new Map<string, string>();
-    const allTasks = repository.listTasks({ nodeId, includeArchived: true });
-    for (const candidateTask of allTasks) {
-      for (const session of candidateTask.sessions) {
-        const cleanSid = session.id.trim().toLowerCase();
-        if (cleanSid && !map.has(cleanSid)) {
-          map.set(cleanSid, candidateTask.id);
-        }
-      }
-    }
-    return map;
-  }
-
-  function resolveProjectGroupMembers(
-    projectId: string,
-    precomputedTaskIdBySessionId?: Map<string, string>,
-  ): ProjectGroupChannelMemberInput[] {
+  function resolveProjectGroupMembers(projectId: string): ProjectGroupChannelMemberInput[] {
     const activeMembers = agentsRepository.listProjectMembers({
       projectNodeId: nodeId,
       projectId,
       includeUnbound: false,
     });
     if (activeMembers.length === 0) return [];
-    const taskIdBySessionId = precomputedTaskIdBySessionId ?? buildTaskIdBySessionIdMap();
     return activeMembers.map((rawMember) => {
       const member = normalizeMemberRecord(rawMember);
       const sessionId = member.agent?.sessionId?.trim() || null;
-      const matchedTaskId = sessionId ? (taskIdBySessionId.get(sessionId.toLowerCase()) ?? null) : null;
+      const matchedTaskId = member.agent?.role?.trim() === '总控' ? PINNED_FRIDAY_TASK_ID : null;
       return {
         agentId: member.agentId,
         agentNodeId: member.agentNodeId,
@@ -998,12 +932,11 @@ export function createTasksService(options: TasksServiceOptions) {
     const topLevelProjects = activeTasks.filter(
       (task) => !task.parentId && task.id !== PINNED_FRIDAY_TASK_ID && task.status !== 'archived',
     );
-    const taskIdBySessionId = buildTaskIdBySessionIdMap();
     const createdChannels: string[] = [];
     const syncedChannels: string[] = [];
 
     for (const project of topLevelProjects) {
-      const members = resolveProjectGroupMembers(project.id, taskIdBySessionId);
+      const members = resolveProjectGroupMembers(project.id);
       if (members.length === 0) continue;
       try {
         const result = syncHandler
@@ -1186,7 +1119,6 @@ export function createTasksService(options: TasksServiceOptions) {
   async function hydrateTaskRecord(
     row: WorkbenchTaskDbRecord,
     readOptions?: {
-      skipHydration?: boolean;
       membersByProject?: Map<string, ProjectMemberRecord[]>;
       ptyBySession?: Map<string, ManagedPtyStatusSnapshot>;
     },
@@ -1194,10 +1126,6 @@ export function createTasksService(options: TasksServiceOptions) {
     const taskDir = resolveEffectiveTaskDir(row);
     const readmePath = path.join(taskDir, 'README.md');
     const files = await listTaskFiles(taskDir);
-
-    const { sessions: hydratedSessions } = readOptions?.skipHydration
-      ? { sessions: row.sessions }
-      : hydrateSessionLabels(row.sessions);
 
     const ptyBySession = readOptions?.ptyBySession ?? buildLivePtyBySessionMap();
     const members = safeListMembersForTask(row.id, ptyBySession, readOptions?.membersByProject);
@@ -1215,7 +1143,7 @@ export function createTasksService(options: TasksServiceOptions) {
       avatarPokemonId: row.avatarPokemonId,
       assigneeAgentId: row.assigneeAgentId ?? null,
       repos: row.repos,
-      sessions: hydratedSessions,
+      sessions: [],
       members,
       createdAt: row.createdAt,
       updatedAt: row.updatedAt,
@@ -1228,14 +1156,11 @@ export function createTasksService(options: TasksServiceOptions) {
     };
   }
 
-  async function readTask(
-    taskId: string,
-    readOptions?: { skipHydration?: boolean },
-  ): Promise<WorkbenchTaskRecord | null> {
+  async function readTask(taskId: string): Promise<WorkbenchTaskRecord | null> {
     const safeId = assertValidTaskId(taskId);
     const row = repository.getTask(safeId, nodeId);
     if (!row) return null;
-    return hydrateTaskRecord(row, readOptions);
+    return hydrateTaskRecord(row);
   }
 
   async function validateParentIdForWrite(
@@ -1411,7 +1336,6 @@ export function createTasksService(options: TasksServiceOptions) {
     const status = normalizeStatus(input.status, 'in_progress');
     const priority = normalizePriority(input.priority, 'medium');
     const repos = normalizeRepos(input.repos);
-    const sessions = normalizeSessions(input.sessions);
     const description = (input.description ?? input.goal ?? '').trim();
     const avatar = normalizeProjectAvatar(input.avatar) ?? null;
     // Subtasks reuse their parent project's directory instead of creating standalone empty folders under `tasks/`.
@@ -1431,7 +1355,6 @@ export function createTasksService(options: TasksServiceOptions) {
       assigneeAgentId: input.assigneeAgentId?.trim() || null,
       taskDir,
       repos,
-      sessions,
       checklistItems: input.checklist?.map((item, idx) => ({
         text: item.text,
         done: Boolean(item.done),
@@ -1544,7 +1467,6 @@ export function createTasksService(options: TasksServiceOptions) {
           : existing.assigneeAgentId,
         ...(nextTaskDir !== undefined ? { taskDir: nextTaskDir } : {}),
         repos: patch.repos !== undefined ? normalizeRepos(patch.repos) : undefined,
-        sessions: patch.sessions !== undefined ? normalizeSessions(patch.sessions) : undefined,
         updatedAt: nowIso,
       },
       nodeId,
@@ -1573,47 +1495,6 @@ export function createTasksService(options: TasksServiceOptions) {
     return updated;
   }
 
-  async function bindSession(taskId: string, binding: TaskSessionBinding): Promise<WorkbenchTaskRecord> {
-    const existing = await readTask(taskId);
-    if (!existing) {
-      throw new AppError(`Task "${taskId}" not found`, { code: 'TASK_NOT_FOUND', statusCode: 404 });
-    }
-
-    const normalized = normalizeSessions([binding]);
-    if (normalized.length === 0) {
-      throw new AppError('Valid provider and session id are required', { code: 'INVALID_SESSION_BINDING', statusCode: 400 });
-    }
-
-    const target = normalized[0];
-    const existingIndex = existing.sessions.findIndex((item) => item.provider === target.provider && item.id === target.id);
-    if (existingIndex >= 0) {
-      const current = existing.sessions[existingIndex];
-      const mergedLabel = !isPlaceholderSessionLabel(target.label)
-        ? target.label
-        : current.label ?? target.label;
-      if (current.label === mergedLabel) return existing;
-      const nextSessions = existing.sessions.map((item, idx) => (
-        idx === existingIndex ? { ...item, ...(mergedLabel ? { label: mergedLabel } : {}) } : item
-      ));
-      return updateTask(taskId, { sessions: nextSessions });
-    }
-    return updateTask(taskId, { sessions: [...existing.sessions, target] });
-  }
-
-  async function unbindSession(taskId: string, sessionId: string, provider?: string): Promise<WorkbenchTaskRecord> {
-    const existing = await readTask(taskId);
-    if (!existing) {
-      throw new AppError(`Task "${taskId}" not found`, { code: 'TASK_NOT_FOUND', statusCode: 404 });
-    }
-
-    const nextSessions = existing.sessions.filter((item) => {
-      if (item.id !== sessionId) return true;
-      if (provider && item.provider !== provider) return true;
-      return false;
-    });
-    return updateTask(taskId, { sessions: nextSessions });
-  }
-
   async function renameSession(
     taskId: string,
     sessionId: string,
@@ -1633,59 +1514,57 @@ export function createTasksService(options: TasksServiceOptions) {
       throw new AppError(`Task "${taskId}" not found`, { code: 'TASK_NOT_FOUND', statusCode: 404 });
     }
 
-    let targetIndex = provider
-      ? existing.sessions.findIndex((item) => item.id === cleanSessionId && item.provider === provider)
-      : -1;
-    if (targetIndex < 0) {
-      targetIndex = existing.sessions.findIndex((item) => item.id === cleanSessionId);
+    let matchedProvider: LLMProvider | null = null;
+    try {
+      const matchedAgent = provider
+        ? agentsRepository.getAgentBySession(provider, cleanSessionId, nodeId)
+        : agentsRepository
+            .listAgents({ nodeId, includeArchived: true })
+            .find((a) => a.sessionId?.trim().toLowerCase() === cleanSessionId.toLowerCase()) ?? null;
+      if (matchedAgent && VALID_PROVIDERS.has(matchedAgent.provider as LLMProvider)) {
+        matchedProvider = matchedAgent.provider as LLMProvider;
+      }
+    } catch {
+      // Isolated unit tests may not initialize workbench_agents.
     }
-    if (targetIndex < 0) {
+
+    let sessionRow: ReturnType<typeof sessionsDb.getSessionById> | null = null;
+    try {
+      sessionRow = sessionsDb.getSessionById(cleanSessionId) ?? sessionsDb.getSessionByProviderSessionId(cleanSessionId);
+      if (!matchedProvider && sessionRow && VALID_PROVIDERS.has(sessionRow.provider as LLMProvider)) {
+        if (!provider || sessionRow.provider === provider) {
+          matchedProvider = sessionRow.provider as LLMProvider;
+        }
+      }
+    } catch {
+      // Unit tests may exercise tasks.service without an initialized sessions table.
+    }
+
+    if (!matchedProvider) {
       throw new AppError(`Session "${cleanSessionId}" not found in task "${taskId}"`, {
         code: 'SESSION_NOT_FOUND',
         statusCode: 404,
       });
     }
 
-    const targetSession = existing.sessions[targetIndex];
     const trimmedLabel = label.trim();
-    const nextSessions = existing.sessions.map((item, idx) => {
-      if (idx !== targetIndex) return item;
-      if (trimmedLabel) {
-        return { provider: item.provider, id: item.id, label: trimmedLabel };
-      }
-      return { provider: item.provider, id: item.id };
-    });
-
-    repository.updateTask(
-      existing.id,
-      {
-        sessions: normalizeSessions(nextSessions),
-        updatedAt: new Date().toISOString(),
-      },
-      nodeId,
-    );
-    const updated = await readTask(existing.id, { skipHydration: !trimmedLabel });
-    broadcast({ type: 'tasks_updated', taskId: existing.id });
-
-    if (trimmedLabel) {
+    if (trimmedLabel && sessionRow) {
       try {
-        const row = sessionsDb.getSessionById(targetSession.id) ?? sessionsDb.getSessionByProviderSessionId(targetSession.id);
-        if (row) {
-          sessionsDb.updateSessionCustomName(row.session_id, trimmedLabel);
-        }
+        sessionsDb.updateSessionCustomName(sessionRow.session_id, trimmedLabel);
       } catch {
-        // Unit tests may exercise tasks.service without an initialized sessions table.
+        // Non-fatal in isolated tests.
       }
     }
 
     const nativeSync = await syncNativeTitle({
-      provider: targetSession.provider,
-      sessionId: targetSession.id,
+      provider: matchedProvider,
+      sessionId: cleanSessionId,
       title: trimmedLabel,
     });
 
+    broadcast({ type: 'tasks_updated', taskId: existing.id });
     return {
-      task: updated!,
+      task: existing,
       nativeSync,
     };
   }
@@ -2093,11 +1972,10 @@ export function createTasksService(options: TasksServiceOptions) {
       const taskId = entry.name;
       if (repository.hasTask(taskId, nodeId)) {
         // Guard: if `bootstrapFriday()` created an empty `_friday` shell before legacy migration ran,
-        // backfill `sessions` (plus empty `repos`/`description`) from legacy `_friday/task.yaml`
-        // when `_friday` currently has 0 persisted sessions so restart/migration never drops `_friday` sessions.
+        // backfill empty `repos`/`description` from legacy `_friday/task.yaml`.
         if (taskId === PINNED_FRIDAY_TASK_ID) {
           const existingFriday = repository.getTask(PINNED_FRIDAY_TASK_ID, nodeId);
-          if (existingFriday && existingFriday.sessions.length === 0) {
+          if (existingFriday && (existingFriday.repos.length === 0 || !existingFriday.description)) {
             const yamlPath = path.join(resolveTaskDir(taskId), 'task.yaml');
             const rawYaml = await fs.readFile(yamlPath, 'utf8').catch(() => '');
             if (rawYaml.trim()) {
@@ -2110,16 +1988,14 @@ export function createTasksService(options: TasksServiceOptions) {
               } catch {
                 parsed = {};
               }
-              const legacySessions = normalizeSessions(parsed.sessions);
               const legacyRepos = existingFriday.repos.length === 0 ? normalizeRepos(parsed.repos) : [];
               const legacyDescription = !existingFriday.description && typeof parsed.description === 'string' && parsed.description.trim()
                 ? parsed.description.trim()
                 : '';
-              if (legacySessions.length > 0 || legacyRepos.length > 0 || legacyDescription) {
+              if (legacyRepos.length > 0 || legacyDescription) {
                 repository.updateTask(
                   PINNED_FRIDAY_TASK_ID,
                   {
-                    ...(legacySessions.length > 0 ? { sessions: legacySessions } : {}),
                     ...(legacyRepos.length > 0 ? { repos: legacyRepos } : {}),
                     ...(legacyDescription ? { description: legacyDescription } : {}),
                     updatedAt: typeof parsed.updatedAt === 'string' && parsed.updatedAt
@@ -2179,7 +2055,6 @@ export function createTasksService(options: TasksServiceOptions) {
       const status = normalizeStatus(parsed.status, 'in_progress');
       const priority = normalizePriority(parsed.priority, taskId === PINNED_FRIDAY_TASK_ID ? 'high' : 'medium');
       const repos = normalizeRepos(parsed.repos);
-      const sessions = normalizeSessions(parsed.sessions);
       const description = typeof parsed.description === 'string' && parsed.description.trim()
         ? parsed.description.trim()
         : extractGoalFromReadme(rawReadme);
@@ -2196,7 +2071,6 @@ export function createTasksService(options: TasksServiceOptions) {
         description,
         taskDir,
         repos,
-        sessions,
         checklistItems: checklistItems.map((item, idx) => ({
           text: item.text,
           done: item.done,
@@ -2282,8 +2156,6 @@ export function createTasksService(options: TasksServiceOptions) {
     readTask,
     createTask,
     updateTask,
-    bindSession,
-    unbindSession,
     renameSession,
     addChecklistItem,
     updateChecklistItem,

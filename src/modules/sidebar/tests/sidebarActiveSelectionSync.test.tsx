@@ -114,7 +114,6 @@ vi.mock('@/modules/tasks', () => ({
     loadArchivedTasks: vi.fn(),
     createTask: vi.fn(),
     updateTask: vi.fn(),
-    bindSession: vi.fn(),
     workspaceActions: {
       openKanban: vi.fn(),
       openTaskSession: vi.fn(),

@@ -114,7 +114,7 @@ const NO_CONVERSATION_FOUND_REGEX =
 export type GroupChatCoordinatorDependencies = {
   workbenchRoot: string;
   groupChatService: GroupChatService;
-  tasksService: Pick<TasksService, 'readTask'> & Partial<Pick<TasksService, 'listTaskMembers' | 'bindSession'>>;
+  tasksService: Pick<TasksService, 'readTask'> & Partial<Pick<TasksService, 'listTaskMembers'>>;
   agentsRepository?: Pick<WorkbenchAgentsRepository, 'getAgent' | 'updateAgent'>
     & Partial<Pick<WorkbenchAgentsRepository, 'listAgents' | 'getAgentBySession'>>;
   broadcastAgentsUpdated?: (agentId: string) => void;
@@ -869,9 +869,25 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
         return { status: 'skipped_no_target', pendingCount: unread.length };
       }
 
-      const latestProjectChannelRecord = isProjectGroupChannel
-        ? groupChatService.repository.getChannelById(selectedChannelId)
-        : null;
+      let latestProjectChannelRecord: GroupChannelRecord | null = null;
+      if (isProjectGroupChannel) {
+        const initialProjectChannel =
+          groupChatService.getChannelWithLiveParticipants?.(selectedChannelId)
+          ?? groupChatService.repository.getChannelById(selectedChannelId);
+        if (
+          initialProjectChannel?.participants.some(
+            (participant) => participant.kind !== 'user' && participant.nodeId !== LOCAL_NODE_ID,
+          )
+        ) {
+          await groupChatService.refreshRemoteAgentAvatars?.({ timeoutMs: 800 }).catch(() => undefined);
+        }
+        const liveProjectChannel =
+          groupChatService.getChannelWithLiveParticipants?.(selectedChannelId)
+          ?? groupChatService.repository.getChannelById(selectedChannelId);
+        latestProjectChannelRecord = liveProjectChannel
+          ? (groupChatService.hydrateChannelRecord?.(liveProjectChannel) ?? liveProjectChannel)
+          : null;
+      }
       const projectChannelTitle = isProjectGroupChannel
         ? (latestProjectChannelRecord?.title || selectedChannelId)
         : '';
@@ -885,14 +901,17 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
           projectContextTask = task;
         }
       }
+      const hydratedUnread = typeof groupChatService.hydrateMessageRecord === 'function'
+        ? unread.map((msg) => groupChatService.hydrateMessageRecord(msg))
+        : unread;
       const promptNowMs = now();
       const prompt = !isDmChannel && !isProjectGroupChannel && taskId === OWNER_TASK_ID
-        ? buildOwnerWakeupPrompt(unread, { targetSessionId: cleanPinnedSession, nowMs: promptNowMs })
+        ? buildOwnerWakeupPrompt(hydratedUnread, { targetSessionId: cleanPinnedSession, nowMs: promptNowMs })
         : isMainGroupMemberMention
           ? buildMainGroupUserMentionPrompt({
               targetTaskId: taskId,
               targetSessionId: cleanPinnedSession,
-              messages: unread,
+              messages: hydratedUnread,
               nowMs: promptNowMs,
             })
           : isProjectGroupChannel
@@ -904,7 +923,7 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
                 projectDir: projectContextTask?.taskDir ?? null,
                 repos: projectContextTask?.repos ?? [],
                 participants: latestProjectChannelRecord?.participants ?? [],
-                messages: unread,
+                messages: hydratedUnread,
                 skippedBackgroundCount: selectedProjectSkippedBackgroundCount,
                 hasEarlierHistory: selectedProjectHasEarlierHistory,
                 nowMs: promptNowMs,
@@ -913,7 +932,7 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
                 channelId: selectedChannelId,
                 targetTaskId: taskId,
                 targetSessionId: cleanPinnedSession,
-                messages: unread,
+                messages: hydratedUnread,
                 nowMs: promptNowMs,
               });
       const cwd = cleanAgentId || !task
@@ -1214,7 +1233,7 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
       };
       pushMatching(listAllPtySnapshots());
       if (task) {
-        pushMatching(listTaskPtySnapshots(cleanProjectId, task.sessions));
+        pushMatching(listTaskPtySnapshots(cleanProjectId, task.sessions ?? []));
       }
     }
 
@@ -1235,7 +1254,7 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
         && isDispatchProvider(snapshot.provider),
     );
     const boundSession = !isUnboundAgentLaunch && task
-      ? task.sessions.find(
+      ? (task.sessions ?? []).find(
           (session) =>
             session.id.toLowerCase() === pinnedSessionId.toLowerCase()
             && isDispatchProvider(session.provider),
@@ -1386,7 +1405,10 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
 
     // Remote agent (e.g. Windows node): never launch a local PTY; notify via targeted project-group mention for `/ws/group-sync`.
     if (normalizedNodeId !== LOCAL_NODE_ID) {
-      const channel = groupChatService.repository.getChannelById(cleanChannelId);
+      await groupChatService.refreshRemoteAgentAvatars?.({ timeoutMs: 800 }).catch(() => undefined);
+      const channel =
+        groupChatService.getChannelWithLiveParticipants?.(cleanChannelId)
+        ?? groupChatService.repository.getChannelById(cleanChannelId);
       const remoteParticipant = channel?.participants.find(
         (p) => p.nodeId === normalizedNodeId && p.agentId?.trim() === cleanAgentId,
       );
@@ -1780,6 +1802,10 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
           targetNodeId: meta.targetNodeId,
           targetSessionId: meta.targetSessionId,
           mentionsNormalizedToLocal: meta.mentionsNormalizedToLocal,
+          resolveAgentSessionId: (agentId) => {
+            const found = safeGetAgent(agentId);
+            return found ? (found.sessionId ?? null) : undefined;
+          },
         });
         if (targets.length === 0) {
           if (message.senderType === 'user' || message.senderType === 'owner') {

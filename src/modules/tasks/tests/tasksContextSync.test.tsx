@@ -12,7 +12,6 @@ const wsListeners = new Set<(message: unknown) => void>();
 const taskMocks = vi.hoisted(() => ({
   list: vi.fn(),
   update: vi.fn(),
-  bindSession: vi.fn(),
   renameSession: vi.fn(),
   gitStatus: vi.fn(),
 }));
@@ -70,7 +69,6 @@ vi.mock('@/shared/api', async (importOriginal) => {
         ...actualTasks,
         list: (...args: unknown[]) => taskMocks.list(...args),
         update: (...args: unknown[]) => taskMocks.update(...args),
-        bindSession: (...args: unknown[]) => taskMocks.bindSession(...args),
         renameSession: (...args: unknown[]) => taskMocks.renameSession(...args),
       },
       git: {
@@ -117,13 +115,11 @@ beforeEach(() => {
   mockNodesState.activeNodeId = 'local';
   taskMocks.list.mockReset();
   taskMocks.update.mockReset();
-  taskMocks.bindSession.mockReset();
   taskMocks.renameSession.mockReset();
   taskMocks.gitStatus.mockReset();
   taskMocks.update.mockImplementation(async (taskId: string, patch: Record<string, unknown>) =>
     jsonResponse({ task: { ...ACTIVE_TASK, id: taskId, ...patch } }),
   );
-  taskMocks.bindSession.mockResolvedValue(jsonResponse({ ok: true }));
   taskMocks.renameSession.mockImplementation(async (taskId: string) =>
     jsonResponse({ task: { ...ACTIVE_TASK, id: taskId } }),
   );
@@ -199,7 +195,7 @@ test('TasksProvider performs a single initial local fetch, prevents stale respon
   assert.equal(box.ctx!.tasks.length, 2);
   assert.ok(box.ctx!.tasks.some((t) => t.id === 'task-archived'));
 
-  // 3. Receiving session_upserted with a real title persists bindSession cleanly outside setState updater.
+  // 3. Receiving session_upserted with a real title updates the local session summary in-memory cleanly.
   act(() => {
     for (const listener of wsListeners) {
       listener({
@@ -214,15 +210,9 @@ test('TasksProvider performs a single initial local fetch, prevents stale respon
   await waitFor(() => {
     assert.equal(box.ctx!.tasks.find((t) => t.id === 'task-1')?.sessions[0]?.label, '前端性能优化');
   });
-  assert.equal(taskMocks.bindSession.mock.calls.length, 1);
-  assert.deepEqual(taskMocks.bindSession.mock.calls[0], [
-    'task-1',
-    { provider: 'agy', id: 'sess-1', label: '前端性能优化' },
-    'local',
-  ]);
 });
 
-test('TasksProvider persists session title binding exactly once even under React StrictMode', async () => {
+test('TasksProvider updates local session summary cleanly under React StrictMode', async () => {
   taskMocks.list.mockImplementation(async () =>
     jsonResponse({
       tasks: [ACTIVE_TASK],
@@ -264,7 +254,6 @@ test('TasksProvider persists session title binding exactly once even under React
   await waitFor(() => {
     assert.equal(box.ctx?.tasks[0]?.sessions[0]?.label, '严格模式标题同步');
   });
-  assert.equal(taskMocks.bindSession.mock.calls.length, 1);
 });
 
 test('resolveRepoPath normalizes Windows backslash repo paths to forward slashes for cross-node Git requests', () => {
@@ -410,7 +399,6 @@ test('TasksProvider preserves remote node _friday task and routes _friday mutati
       workbenchProjectId: 'wb-local',
     });
   });
-  taskMocks.bindSession.mockResolvedValue(jsonResponse({ task: winFriday }));
   taskMocks.renameSession.mockResolvedValue(jsonResponse({ task: winFriday }));
 
   const box: { ctx: ReturnType<typeof useTasks> | null } = { ctx: null };
@@ -442,12 +430,10 @@ test('TasksProvider preserves remote node _friday task and routes _friday mutati
   // Mutations on remote _friday must target 'node-win', never forced to 'local'
   await act(async () => {
     await box.ctx!.updateTask('_friday', { title: 'Win 星期五 2' }, 'node-win');
-    await box.ctx!.bindSession('_friday', { provider: 'agy', id: 'win-f-2', label: '新会话' }, 'node-win');
     await box.ctx!.renameSession('_friday', 'win-f-1', 'Win 主会话', 'agy', 'node-win');
   });
 
   assert.equal(taskMocks.update.mock.calls.at(-1)?.[2], 'node-win');
-  assert.equal(taskMocks.bindSession.mock.calls.at(-1)?.[2], 'node-win');
   assert.equal(taskMocks.renameSession.mock.calls.at(-1)?.[3], 'node-win');
 });
 

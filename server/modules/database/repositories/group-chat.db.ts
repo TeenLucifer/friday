@@ -1406,6 +1406,93 @@ export function createGroupChatRepository(resolveDb: () => Database = getConnect
     }));
   };
 
+  type ChannelHistoricalSenderRecord = {
+    channelId: string;
+    senderType: GroupMessageSenderType;
+    senderName: string;
+    nodeId: string;
+    nodeName: string;
+    taskId: string | null;
+    taskTitle: string | null;
+    agentId: string | null;
+    sessionId: string | null;
+  };
+
+  const listHistoricalSendersByChannelIds = (
+    channelIds: ReadonlyArray<string>,
+  ): Map<string, ChannelHistoricalSenderRecord[]> => {
+    const result = new Map<string, ChannelHistoricalSenderRecord[]>();
+    const normalizedIds = [...new Set(channelIds.map((id) => id.trim()).filter(Boolean))];
+    if (normalizedIds.length === 0) return result;
+    const db = resolveDb();
+    const withAgentId = hasMessageAgentIdColumn(db);
+    const placeholders = normalizedIds.map(() => '?').join(', ');
+    type HistoricalSenderRow = {
+      channel_id: string;
+      sender_type: GroupMessageSenderType;
+      sender_name: string;
+      node_id: string;
+      node_name: string;
+      task_id: string | null;
+      task_title: string | null;
+      agent_id: string | null;
+      session_id: string | null;
+    };
+    const rows = db
+      .prepare(`
+        SELECT
+          m.channel_id,
+          m.sender_type,
+          m.sender_name,
+          m.node_id,
+          m.node_name,
+          m.task_id,
+          m.task_title,
+          ${withAgentId ? 'm.agent_id' : 'NULL AS agent_id'},
+          m.session_id
+        FROM group_messages m
+        INNER JOIN (
+          SELECT MAX(id) AS max_id
+          FROM group_messages
+          WHERE channel_id IN (${placeholders})
+            AND sender_type IN ('owner', 'member')
+          GROUP BY
+            channel_id,
+            node_id,
+            COALESCE(
+              NULLIF(TRIM(${withAgentId ? 'agent_id' : 'NULL'}), ''),
+              NULLIF(TRIM(session_id), ''),
+              NULLIF(TRIM(task_id), ''),
+              sender_name
+            )
+        ) latest ON latest.max_id = m.id
+        ORDER BY m.id DESC
+      `)
+      .all(...normalizedIds) as HistoricalSenderRow[];
+
+    for (const row of rows) {
+      const list = result.get(row.channel_id) ?? [];
+      list.push({
+        channelId: row.channel_id,
+        senderType: row.sender_type,
+        senderName: row.sender_name,
+        nodeId: row.node_id,
+        nodeName: row.node_name,
+        taskId: row.task_id?.trim() || null,
+        taskTitle: row.task_title?.trim() || null,
+        agentId: row.agent_id?.trim() || null,
+        sessionId: row.session_id?.trim() || null,
+      });
+      result.set(row.channel_id, list);
+    }
+    return result;
+  };
+
+  const listChannelHistoricalSenders = (channelId: string): ChannelHistoricalSenderRecord[] => {
+    const normalized = normalizeChannelId(channelId);
+    return listHistoricalSendersByChannelIds([normalized]).get(normalized) ?? [];
+  };
+
   return {
     ensureDefaultGroupChannel,
     getChannelById,
@@ -1430,6 +1517,8 @@ export function createGroupChatRepository(resolveDb: () => Database = getConnect
     countTotalUnread,
     listUnreadForReader,
     listMemberActivityStats,
+    listChannelHistoricalSenders,
+    listHistoricalSendersByChannelIds,
   };
 }
 

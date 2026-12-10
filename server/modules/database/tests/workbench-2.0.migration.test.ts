@@ -112,7 +112,12 @@ describe('FRIDAY 2.0 SQLite schema migration (workbench_tasks 5-state + workbenc
       assert.equal(restored.avatarPokemonId, 150);
       assert.equal(restored.assigneeAgentId, null);
       assert.deepEqual(restored.repos, ['claudecodeui']);
-      assert.deepEqual(restored.sessions, [{ provider: 'agy', id: 'sess-legacy-1', label: '主会话' }]);
+      // `tasks.db.ts` no longer reads/writes retired `workbench_task_sessions`, while legacy SQLite rows survive upgrade intact.
+      assert.deepEqual(restored.sessions, []);
+      const legacySessionsRows = db
+        .prepare("SELECT provider, session_id AS id, label FROM workbench_task_sessions WHERE task_id = 'legacy-proj'")
+        .all() as Array<{ provider: string; id: string; label: string | null }>;
+      assert.deepEqual(legacySessionsRows, [{ provider: 'agy', id: 'sess-legacy-1', label: '主会话' }]);
       assert.equal(restored.checklistItems.length, 1);
       assert.equal(restored.checklistItems[0].text, '老检查项');
       assert.equal(restored.artifacts.length, 1);

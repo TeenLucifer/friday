@@ -446,12 +446,7 @@ async function startServer() {
         }
 
         // Ensure a default local coordinator exists on fresh/zero-agent nodes without scanning legacy workbench_task_sessions.
-        const ensureStartupCoordinator =
-            (agentsModule as typeof agentsModule & {
-                ensureStartupCoordinator?: () => Promise<{ createdAgentIds: string[] }>;
-            }).ensureStartupCoordinator
-            ?? agentsModule.backfillLegacySessions;
-        const coordinatorBootstrap = await ensureStartupCoordinator();
+        const coordinatorBootstrap = await agentsModule.ensureStartupCoordinator();
         if (coordinatorBootstrap.createdAgentIds.length > 0) {
             console.log(
                 `${terminalTextStyles.info('[INFO]')} Bootstrapped default local coordinator: ${coordinatorBootstrap.createdAgentIds.join(', ')}`,

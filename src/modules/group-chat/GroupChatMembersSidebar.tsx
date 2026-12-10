@@ -8,7 +8,11 @@ import {
   lookupAuthoritativeAvatarPokemonId,
   type AgentAvatarIndex,
 } from '@/modules/group-chat/agentAvatarIndex';
-import { formatOwnerDisplayName, isProjectGroupChannel } from '@/modules/group-chat/channelDisplay';
+import {
+  formatOwnerDisplayName,
+  isArchivedProjectChannel,
+  isProjectGroupChannel,
+} from '@/modules/group-chat/channelDisplay';
 import type { StartDmTarget } from '@/modules/group-chat/context/GroupChatContext';
 import { PokemonAvatar, readAvatarPokemonId } from '@/modules/group-chat/GroupChatAvatar';
 import {
@@ -190,11 +194,25 @@ function matchLiveMemberForParticipant(
   return null;
 }
 
+function extractParticipantAgentId(participant: ParticipantWithAgentMeta): string | null {
+  const explicit = participant.agentId?.trim();
+  if (explicit) return explicit;
+  const key = participant.key?.trim() || '';
+  if (key.startsWith('agent:')) {
+    const parts = key.split(':');
+    if (parts.length === 3 && parts[2]?.trim()) {
+      return parts[2].trim();
+    }
+  }
+  return null;
+}
+
 function buildProjectParticipantItems(
   channel: GroupChannelSummary,
   members: GroupMemberRecord[],
   agentAvatarIndex?: AgentAvatarIndex | null,
 ): SessionMemberItem[] {
+  const isArchivedProject = isArchivedProjectChannel(channel);
   const items: SessionMemberItem[] = [];
   const seen = new Set<string>();
 
@@ -202,11 +220,12 @@ function buildProjectParticipantItems(
     if (participant.kind === 'user') continue;
     const pMeta = participant as ParticipantWithAgentMeta;
     const nodeId = normalizeParticipantNode(participant.nodeId);
-    const agentId = pMeta.agentId?.trim() || null;
+    const agentId = extractParticipantAgentId(pMeta);
     const memberRole = pMeta.memberRole?.trim() || null;
     const rawTaskId = participant.taskId?.trim() || participant.key;
     if (
-      isArchivedAgentTarget(
+      !isArchivedProject
+      && isArchivedAgentTarget(
         {
           nodeId,
           agentId,
@@ -625,6 +644,7 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
   onCollapse,
 }: GroupChatMembersSidebarProps) {
   const isProjectGroup = Boolean(activeChannel && isProjectGroupChannel(activeChannel));
+  const isArchivedProjectGroup = Boolean(activeChannel && isArchivedProjectChannel(activeChannel));
   const [sidebarWidth, setSidebarWidth] = useState<number>(readPersistedSidebarWidth);
   const [isResizing, setIsResizing] = useState(false);
   const [nodeExpandedMap, setNodeExpandedMap] = useState<Record<string, boolean>>(
@@ -999,6 +1019,59 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
       .filter(Boolean)
       .join(' · ');
 
+    const rowBody = (
+      <>
+        <span aria-hidden="true" className="shrink-0">
+          <PokemonAvatar
+            taskId={session.taskId}
+            nodeId={session.nodeId}
+            sessionId={session.sessionId}
+            avatarPokemonId={sessionAvatarId}
+            label={session.displayName}
+            size="xs"
+            status={isArchivedProjectGroup ? null : session.status}
+          />
+        </span>
+
+        <div className="flex min-w-0 flex-1 items-center gap-1">
+          <span
+            className={`truncate text-xs leading-tight ${
+              isArchivedProjectGroup || isOffline
+                ? 'font-normal text-muted-foreground'
+                : 'font-medium text-foreground'
+            }`}
+          >
+            {session.displayName}
+          </span>
+          {isPm && (
+            <span
+              data-testid={`project-member-pm-badge-${session.agentId || session.taskId}`}
+              className="shrink-0 rounded bg-amber-500/20 px-1 py-0.5 text-[9px] font-semibold uppercase leading-none text-amber-600 dark:text-amber-300"
+            >
+              PM
+            </span>
+          )}
+          {easterEggTitle && (
+            <span
+              data-testid={`member-easter-egg-badge-${session.nodeId}-${session.taskId}-${session.sessionId || session.agentId || 'task'}`}
+              className="shrink-0 rounded-sm border border-amber-500/30 bg-amber-500/15 px-1 py-0.5 text-[9px] font-semibold leading-none text-amber-700 dark:border-amber-400/30 dark:bg-amber-400/15 dark:text-amber-300"
+            >
+              {easterEggTitle}
+            </span>
+          )}
+          {nodeTag && (
+            <span
+              className={`shrink-0 text-muted-foreground/70 ${
+                /^[A-Za-z0-9._-]+$/.test(nodeTag) ? 'font-pixel text-[8px]' : 'text-[9px]'
+              }`}
+            >
+              {nodeTag}
+            </span>
+          )}
+        </div>
+      </>
+    );
+
     return (
       <div
         key={session.key}
@@ -1006,79 +1079,42 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
         data-member-id={session.memberId ?? ''}
         data-member-status={session.status}
         title={rowTitle}
-        className="group relative flex items-center gap-1 rounded-lg px-1.5 py-0.5 transition-colors hover:bg-accent/70"
+        className={`group relative flex items-center gap-1 rounded-lg px-1.5 py-0.5 transition-colors ${
+          isArchivedProjectGroup ? '' : 'hover:bg-accent/70'
+        }`}
       >
-        <button
-          type="button"
-          aria-label={`打开 ${session.displayName} 终端`}
-          title={`${rowTitle} · 点击打开终端`}
-          onClick={() => handleOpenSessionTerminal(session)}
-          className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 rounded-md px-0.5 py-0.5 text-left focus:outline-none focus-visible:ring-1 focus-visible:ring-primary/50"
-        >
-          <span aria-hidden="true" className="shrink-0">
-            <PokemonAvatar
-              taskId={session.taskId}
-              nodeId={session.nodeId}
-              sessionId={session.sessionId}
-              avatarPokemonId={sessionAvatarId}
-              label={session.displayName}
-              size="xs"
-              status={session.status}
-            />
-          </span>
-
-          <div className="flex min-w-0 flex-1 items-center gap-1">
-            <span
-              className={`truncate text-xs leading-tight ${
-                isOffline
-                  ? 'font-normal text-muted-foreground'
-                  : 'font-medium text-foreground'
-              }`}
-            >
-              {session.displayName}
-            </span>
-            {isPm && (
-              <span
-                data-testid={`project-member-pm-badge-${session.agentId || session.taskId}`}
-                className="shrink-0 rounded bg-amber-500/20 px-1 py-0.5 text-[9px] font-semibold uppercase leading-none text-amber-600 dark:text-amber-300"
-              >
-                PM
-              </span>
-            )}
-            {easterEggTitle && (
-              <span
-                data-testid={`member-easter-egg-badge-${session.nodeId}-${session.taskId}-${session.sessionId || session.agentId || 'task'}`}
-                className="shrink-0 rounded-sm border border-amber-500/30 bg-amber-500/15 px-1 py-0.5 text-[9px] font-semibold leading-none text-amber-700 dark:border-amber-400/30 dark:bg-amber-400/15 dark:text-amber-300"
-              >
-                {easterEggTitle}
-              </span>
-            )}
-            {nodeTag && (
-              <span
-                className={`shrink-0 text-muted-foreground/70 ${
-                  /^[A-Za-z0-9._-]+$/.test(nodeTag) ? 'font-pixel text-[8px]' : 'text-[9px]'
-                }`}
-              >
-                {nodeTag}
-              </span>
-            )}
+        {isArchivedProjectGroup ? (
+          <div className="flex min-w-0 flex-1 items-center gap-1.5 rounded-md px-0.5 py-0.5 text-left">
+            {rowBody}
           </div>
-        </button>
-
-        <div className="flex shrink-0 items-center opacity-0 transition-opacity focus-within:opacity-100 group-hover:opacity-100">
+        ) : (
           <button
             type="button"
-            aria-label={`与 ${session.displayName} 单聊`}
-            title="发起单聊"
-            onClick={(event) => {
-              event.stopPropagation();
-              handleStartSessionDm(session);
-            }}
-            className="flex h-5 w-5 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+            aria-label={`打开 ${session.displayName} 终端`}
+            title={`${rowTitle} · 点击打开终端`}
+            onClick={() => handleOpenSessionTerminal(session)}
+            className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 rounded-md px-0.5 py-0.5 text-left focus:outline-none focus-visible:ring-1 focus-visible:ring-primary/50"
           >
-            <PixelChatIcon className="h-3 w-3" />
+            {rowBody}
           </button>
-        </div>
+        )}
+
+        {!isArchivedProjectGroup && (
+          <div className="flex shrink-0 items-center opacity-0 transition-opacity focus-within:opacity-100 group-hover:opacity-100">
+            <button
+              type="button"
+              aria-label={`与 ${session.displayName} 单聊`}
+              title="发起单聊"
+              onClick={(event) => {
+                event.stopPropagation();
+                handleStartSessionDm(session);
+              }}
+              className="flex h-5 w-5 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+            >
+              <PixelChatIcon className="h-3 w-3" />
+            </button>
+          </div>
+        )}
       </div>
     );
   };
@@ -1087,7 +1123,8 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
     <aside
       data-testid="group-chat-members-sidebar"
       data-members-scope={isProjectGroup ? 'project' : 'global'}
-      aria-label={isProjectGroup ? '项目群成员面板' : '在线成员面板'}
+      data-members-readonly={isArchivedProjectGroup ? 'true' : 'false'}
+      aria-label={isArchivedProjectGroup ? '历史参与成员面板（只读）' : isProjectGroup ? '项目群成员面板' : '在线成员面板'}
       style={{ width: sidebarWidth }}
       className="relative flex h-full shrink-0 flex-col border-l border-border/60 bg-card/45"
     >
@@ -1123,9 +1160,16 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
               data-testid="project-group-members-heading"
               className="truncate text-xs font-semibold text-foreground"
             >
-              项目群成员 ({projectMembers.length})
+              {isArchivedProjectGroup ? `历史成员 (${projectMembers.length})` : `项目群成员 (${projectMembers.length})`}
             </span>
-            {projectOnlineCount > 0 && (
+            {isArchivedProjectGroup ? (
+              <span
+                data-testid="project-group-members-readonly-badge"
+                className="shrink-0 rounded-[2px] border border-border/80 bg-muted/85 px-1 py-0.5 text-[9px] font-medium leading-none text-muted-foreground"
+              >
+                只读
+              </span>
+            ) : projectOnlineCount > 0 ? (
               <span
                 data-testid="chat-members-online-count"
                 className="inline-flex shrink-0 items-center gap-0.5 rounded-sm bg-muted px-1 py-0.5 text-[10px] text-muted-foreground"
@@ -1133,7 +1177,7 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
                 <span className="font-pixel text-[9px] tabular-nums">{projectOnlineCount}</span>
                 <span>在线</span>
               </span>
-            )}
+            ) : null}
           </div>
         ) : (
           <div className="flex min-w-0 items-center gap-1.5">
@@ -1170,7 +1214,7 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
             </div>
           ) : (
             <div className="px-2 py-6 text-center text-[11px] text-muted-foreground">
-              {isLoading ? '正在加载项目群成员…' : '该项目群暂无成员'}
+              {isLoading ? '正在加载项目群成员…' : isArchivedProjectGroup ? '暂无历史参与记录' : '该项目群暂无成员'}
             </div>
           )
         ) : globalNodeGroups.length > 0 ? (

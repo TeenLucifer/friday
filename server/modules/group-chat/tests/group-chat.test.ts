@@ -348,7 +348,58 @@ describe('group-chat MCP Streamable HTTP /mcp/group & REST multi-channel routes'
     const allTasks = [makeTask('_friday', '星期五'), activeTask, unassignedTask, doneQuietTask, doneAliveTask];
 
     const service = createGroupChatService({
-      agentsRepository: createEmptyAgentsRepo(),
+      agentsRepository: {
+        listAgents: () => [
+          {
+            id: '_friday',
+            nodeId: 'local',
+            name: '星期五',
+            role: '总控',
+            provider: 'agy',
+            sessionId: null,
+            avatarPokemonId: 493,
+            workspaceDir: '/workbench/tasks/_friday',
+            launchCwd: '/workbench/tasks/_friday',
+            status: 'active',
+          },
+          {
+            id: 'task-mcp',
+            nodeId: 'local',
+            name: '主实现',
+            role: '工程全栈',
+            provider: 'agy',
+            sessionId: 'sess-mcp-1',
+            avatarPokemonId: 7,
+            workspaceDir: '/workbench/tasks/task-mcp',
+            launchCwd: '/workbench/tasks/task-mcp',
+            status: 'active',
+          },
+          {
+            id: 'task-done-alive',
+            nodeId: 'local',
+            name: '收尾会话',
+            role: '后端',
+            provider: 'agy',
+            sessionId: 'sess-done-live',
+            avatarPokemonId: 25,
+            workspaceDir: '/workbench/tasks/task-done-alive',
+            launchCwd: '/workbench/tasks/task-done-alive',
+            status: 'archived',
+          },
+          {
+            id: 'task-done-quiet',
+            nodeId: 'local',
+            name: '归档会话',
+            role: '后端',
+            provider: 'claude',
+            sessionId: 'sess-done-1',
+            avatarPokemonId: null,
+            workspaceDir: '/workbench/tasks/task-done-quiet',
+            launchCwd: '/workbench/tasks/task-done-quiet',
+            status: 'archived',
+          },
+        ] as never,
+      },
       repository,
       getNodeId: () => 'local',
       getNodeName: () => 'Mac-Pro',
@@ -409,7 +460,17 @@ describe('group-chat MCP Streamable HTTP /mcp/group & REST multi-channel routes'
         }
         return [];
       },
-      listAllPtySnapshots: () => [],
+      listAllPtySnapshots: () => [
+        makeSnapshot({
+          ptyKey: 'pty-mcp-unbound',
+          taskId: 'task-mcp',
+          provider: 'claude',
+          sessionId: null,
+          alive: true,
+          busy: false,
+          state: 'idle',
+        }),
+      ],
     });
 
     const app = express();
@@ -521,7 +582,7 @@ describe('group-chat MCP Streamable HTTP /mcp/group & REST multi-channel routes'
       const parsedDm1 = JSON.parse(dmFromOwner.result.content[0].text);
       assert.equal(parsedDm1.ok, true);
       assert.equal(parsedDm1.message.senderType, 'owner');
-      assert.equal(parsedDm1.channelId, buildDmChannelId('task:local:_friday', 'task:local:task-mcp'));
+      assert.equal(parsedDm1.channelId, buildDmChannelId('agent:local:_friday', 'agent:local:task-mcp'));
 
       const dmReply = await mcpCall({
         jsonrpc: '2.0',
@@ -574,7 +635,7 @@ describe('group-chat MCP Streamable HTTP /mcp/group & REST multi-channel routes'
       const createUserDmJson = (await createUserDmRes.json()) as any;
       assert.equal(createUserDmJson.created, true);
       assert.equal(createUserDmJson.channel.kind, 'dm');
-      assert.equal(createUserDmJson.channel.id, buildDmChannelId('user:local', 'task:local:task-mcp'));
+      assert.equal(createUserDmJson.channel.id, buildDmChannelId('user:local', 'agent:local:task-mcp'));
 
       // Re-ensuring the same DM channel returns 200 with created=false.
       const ensureAgainRes = await fetch(`${baseUrl}/api/group/channels/dm`, {
@@ -628,6 +689,7 @@ describe('group-chat MCP Streamable HTTP /mcp/group & REST multi-channel routes'
       const memberIds = parsedMembers.members.map((m: { memberId: string }) => m.memberId);
       assert.ok(memberIds.includes('local:task-mcp:sess-mcp-1'));
       assert.ok(memberIds.includes('local:task-mcp:pty:pty-mcp-unbound'));
+      assert.ok(memberIds.includes('local:task-done-alive:sess-done-live'));
       assert.equal(memberIds.includes('local:task-done-quiet:sess-done-1'), false);
 
       const restMembersRes = await fetch(`${baseUrl}/api/group/members?scope=local&includeDone=true`, {
@@ -635,7 +697,7 @@ describe('group-chat MCP Streamable HTTP /mcp/group & REST multi-channel routes'
       });
       assert.equal(restMembersRes.status, 200);
       const restMembers = (await restMembersRes.json()) as any;
-      assert.ok(restMembers.members.some((m: { memberId: string }) => m.memberId === 'local:task-done-quiet:sess-done-1'));
+      assert.ok(restMembers.unassignedTasks.some((t: { taskId: string }) => t.taskId === 'task-done-quiet'));
     } finally {
       await close();
       db.close();
@@ -726,7 +788,6 @@ describe('group-chat coordinator: main-group owner-only wakeup, DM multi-target 
         groupChatService: service,
         tasksService: {
           readTask: async () => null,
-          bindSession: async () => makeTask('_friday', '星期五'),
         },
         listAllPtySnapshots: () => currentSnapshots,
         subscribePtyLifecycle: () => () => undefined,
@@ -811,7 +872,6 @@ describe('group-chat coordinator: main-group owner-only wakeup, DM multi-target 
         groupChatService: service,
         tasksService: {
           readTask: async (taskId) => (taskId === '_friday' ? fridayTask : taskId === 'task-worker' ? workerTask : null),
-          bindSession: async () => fridayTask,
         },
         listTaskPtySnapshots: (taskId) => {
           if (taskId === '_friday') {
@@ -926,7 +986,6 @@ describe('group-chat coordinator: main-group owner-only wakeup, DM multi-target 
       const unassignedTask = makeTask('task-fresh', '全新未启动任务', []);
       let busyState = true;
       const dispatches: DispatchManagedPtyInput[] = [];
-      const boundCalls: Array<{ taskId: string; provider: string; id: string }> = [];
 
       const agentUpdates: Array<{ id: string; sessionId?: string | null; provider?: string }> = [];
       const mockTaskAgents = new Map<string, any>([
@@ -967,11 +1026,6 @@ describe('group-chat coordinator: main-group owner-only wakeup, DM multi-target 
         tasksService: {
           readTask: async (id) =>
             [fridayTask, busyTask, unassignedTask].find((t) => t.id === id) ?? null,
-          bindSession: async (taskId, session) => {
-            boundCalls.push({ taskId, provider: session.provider, id: session.id });
-            unassignedTask.sessions.push(session);
-            return unassignedTask;
-          },
         },
         listTaskPtySnapshots: (taskId) => {
           if (taskId === 'task-busy') {
@@ -1048,8 +1102,7 @@ describe('group-chat coordinator: main-group owner-only wakeup, DM multi-target 
       assert.equal(dispatches[0].cwd, unassignedTask.taskDir);
       assert.ok(dispatches[0].prompt.includes(dmFresh.channelId));
       assert.ok(dispatches[0].prompt.includes('无需再发客套回复'));
-      // SSOT (`workbench_agents`): newly bound session writes ONLY to `workbench_agents.session_id`, NEVER dual-writing `tasksService.bindSession`.
-      assert.equal(boundCalls.length, 0);
+      // SSOT (`workbench_agents`): newly bound session writes exclusively to `workbench_agents.session_id`.
       assert.ok(agentUpdates.some((u) => u.id === 'task-fresh' && u.sessionId === 'auto-launched-agy-sess' && u.provider === 'agy'));
 
       // 2. `_friday` DMs busy `task-busy` -> queued while running, drains once idle.
@@ -1113,7 +1166,6 @@ describe('group-chat coordinator: main-group owner-only wakeup, DM multi-target 
         groupChatService: service,
         tasksService: {
           readTask: async (id) => ([taskA, taskB, fridayTask].find((t) => t.id === id) ?? null),
-          bindSession: async () => taskA,
         },
         listTaskPtySnapshots: (taskId) => [
           makeSnapshot({
@@ -1201,7 +1253,6 @@ describe('group-chat coordinator: main-group owner-only wakeup, DM multi-target 
         groupChatService: service,
         tasksService: {
           readTask: async (id) => (id === '_friday' ? fridayTask : id === 'task-management' ? workerTask : null),
-          bindSession: async () => workerTask,
         },
         listTaskPtySnapshots: (taskId) => {
           if (taskId === 'task-management') {
@@ -1386,7 +1437,6 @@ describe('group-chat coordinator: main-group owner-only wakeup, DM multi-target 
         groupChatService: service,
         tasksService: {
           readTask: async (id) => (id === 'adas-development' ? adasTask : id === '_friday' ? fridayTask : null),
-          bindSession: async () => adasTask,
         },
         listTaskPtySnapshots: (taskId) => {
           if (taskId !== 'adas-development') return [];
@@ -1595,7 +1645,6 @@ describe('group-chat coordinator: main-group owner-only wakeup, DM multi-target 
         groupChatService: service,
         tasksService: {
           readTask: async (id) => allTasks.find((t) => t.id === id) ?? null,
-          bindSession: async () => adasTask,
         },
         listTaskPtySnapshots: (taskId) => {
           if (taskId === 'adas-development') {
@@ -1785,7 +1834,6 @@ describe('group-chat coordinator: main-group owner-only wakeup, DM multi-target 
         groupChatService: service,
         tasksService: {
           readTask: async (id) => allTasks.find((t) => t.id === id) ?? null,
-          bindSession: async () => fridayTask,
         },
         listTaskPtySnapshots: listSnapshots,
         listAllPtySnapshots: () => [],
@@ -1980,7 +2028,6 @@ describe('group-chat coordinator: main-group owner-only wakeup, DM multi-target 
         groupChatService: service,
         tasksService: {
           readTask: async (id) => allTasks.find((t) => t.id === id) ?? null,
-          bindSession: async () => fridayTask,
         },
         listTaskPtySnapshots: listSnapshots,
         listAllPtySnapshots: () => [],
@@ -2191,7 +2238,6 @@ describe('group-chat coordinator: main-group owner-only wakeup, DM multi-target 
         groupChatService: service,
         tasksService: {
           readTask: async (id) => allTasks.find((t) => t.id === id) ?? null,
-          bindSession: async () => fridayTask,
         },
         listTaskPtySnapshots: listSnapshots,
         listAllPtySnapshots: () => [],
@@ -3126,12 +3172,6 @@ describe('cross-node remote agent avatar hydration (channels / messages / member
             updatedAt: '2026-12-06T00:00:00.000Z',
           } as never;
         },
-        bindSession: async (_taskId, session) => {
-          if (!taskSessions.some((item) => item.id === session.id)) {
-            taskSessions.push({ id: session.id, provider: session.provider });
-          }
-          return null as never;
-        },
       },
       listTaskPtySnapshots: () => [
         // Sibling dev already has an idle live PTY under `adas-development` — PM launch MUST NOT touch it!
@@ -3377,7 +3417,6 @@ describe('cross-node remote agent avatar hydration (channels / messages / member
           }
           return null;
         },
-        bindSession: async () => null as never,
       },
       listTaskPtySnapshots: () => [],
       listAllPtySnapshots: () => [
@@ -3677,9 +3716,6 @@ describe('cross-node remote agent avatar hydration (channels / messages / member
       tasksService: {
         // Unbound agent has NO row in workbench_tasks!
         readTask: async () => null,
-        bindSession: async () => {
-          throw new Error('should not call tasksService.bindSession when no task row exists');
-        },
       },
       listTaskPtySnapshots: () => [],
       listAllPtySnapshots: () => [],
@@ -4065,7 +4101,6 @@ describe('cross-node remote agent avatar hydration (channels / messages / member
                   taskDir: path.join(tmpRoot, 'tasks', 'task-management'),
                 } as never)
               : null,
-          bindSession: async () => null as never,
         },
         listTaskPtySnapshots: () => [],
         listAllPtySnapshots: () => [],
@@ -5129,7 +5164,6 @@ describe('group-chat coordinator: delivery confirmation & two-stage rate-limited
       tasksService: {
         readTask: async (id) =>
           id === taskId ? makeTask(taskId, 'Win 验收 2 号', [{ provider, id: sessionId, label: 'qa' }]) : null,
-        bindSession: async () => makeTask(taskId, 'Win 验收 2 号'),
       },
       listTaskPtySnapshots: () => [liveSnapshot],
       listAllPtySnapshots: () => [liveSnapshot],
@@ -5732,7 +5766,6 @@ describe('project group targeted wakeup & read_group_messages beforeId backward 
       groupChatService: service,
       tasksService: {
         readTask: async (taskId) => tasksMap.get(taskId) ?? null,
-        bindSession: async (taskId) => tasksMap.get(taskId)!,
       },
       listTaskPtySnapshots: (taskId, sessions) =>
         sessions.map((s) =>
@@ -6107,7 +6140,6 @@ describe('project group targeted wakeup & read_group_messages beforeId backward 
       groupChatService: service,
       tasksService: {
         readTask: async (taskId) => (taskId === 'task-hot-protect' ? hotTask : null),
-        bindSession: async () => hotTask,
       },
       dispatchPty: () => ({ status: 'reused', ptyKey: 'pty-hot-1' }) as never,
       getPtySnapshot: () => makeSnapshot({
@@ -6346,7 +6378,6 @@ describe('project group targeted wakeup & read_group_messages beforeId backward 
               }
               return taskId === 'task-backoff' ? backoffTask : null;
             },
-            bindSession: async () => backoffTask,
           },
           dispatchPty: () => {
             dispatchAttempts += 1;
@@ -6477,7 +6508,6 @@ describe('project group targeted wakeup & read_group_messages beforeId backward 
         groupChatService: service,
         tasksService: {
           readTask: async (taskId) => (taskId === 'proj-claude-heal' ? projectTask : null),
-          bindSession: async () => projectTask,
         },
         agentsRepository: {
           getAgent: (id) => agentStore.get(id) ?? null,
@@ -6569,7 +6599,6 @@ describe('project group targeted wakeup & read_group_messages beforeId backward 
         groupChatService: service,
         tasksService: {
           readTask: async (taskId) => (taskId === 'proj-claude-heal' ? makeTask('proj-claude-heal', 'Linux 派活项目', [{ provider: 'claude', id: freshSessionId }]) : null),
-          bindSession: async () => projectTask,
         },
         agentsRepository: {
           getAgent: (id) => agentStore.get(id) ?? null,
@@ -7676,6 +7705,7 @@ describe('peer-equal multi-machine Fridays & strict structured mention contract'
     const db = new Database(':memory:');
     try {
       db.exec(GROUP_TABLES_SQL);
+      db.exec('ALTER TABLE group_channels ADD COLUMN project_status TEXT');
       db.exec(`
         CREATE TABLE workbench_agents (
           id TEXT PRIMARY KEY NOT NULL,
@@ -7842,6 +7872,318 @@ describe('peer-equal multi-machine Fridays & strict structured mention contract'
       assert.equal(syncState.channel.participants.some((p) => p.agentId === 'eng-ex'), false);
       assert.equal(syncState.channel.participants.find((p) => p.agentId === 'eng-real')?.label, '水箭龟 · 权威名');
       assert.equal(syncState.channel.participants.find((p) => p.agentId === 'eng-real')?.sessionId, 'sess-real-2');
+    } finally {
+      db.close();
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('unifies DMs by agentId across session rotations, synthesizes authoritative DM titles, hydrates remote wakeup prompt names, and shows historical members in archived project groups', async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'friday-v260-line-a-'));
+    const db = new Database(':memory:');
+    try {
+      db.exec(GROUP_TABLES_SQL);
+      db.exec('ALTER TABLE group_channels ADD COLUMN project_status TEXT');
+      db.exec(`
+        CREATE TABLE workbench_agents (
+          id TEXT PRIMARY KEY NOT NULL,
+          node_id TEXT NOT NULL DEFAULT 'local',
+          name TEXT NOT NULL,
+          role TEXT NOT NULL DEFAULT 'general',
+          provider TEXT NOT NULL DEFAULT 'agy',
+          session_id TEXT,
+          avatar_pokemon_id INTEGER,
+          exp_tokens INTEGER NOT NULL DEFAULT 0,
+          session_token_snapshots_json TEXT NOT NULL DEFAULT '{}',
+          everstone INTEGER NOT NULL DEFAULT 0,
+          workspace_dir TEXT NOT NULL DEFAULT '',
+          launch_cwd TEXT NOT NULL DEFAULT '',
+          status TEXT NOT NULL DEFAULT 'active',
+          created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+          updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE TABLE workbench_project_members (
+          project_node_id TEXT NOT NULL DEFAULT 'local',
+          project_id TEXT NOT NULL,
+          agent_id TEXT NOT NULL,
+          agent_node_id TEXT NOT NULL DEFAULT 'local',
+          member_role TEXT NOT NULL DEFAULT 'member',
+          joined_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+          unbound_at DATETIME,
+          PRIMARY KEY (project_node_id, project_id, agent_node_id, agent_id)
+        );
+      `);
+      const repository = createGroupChatRepository(() => db);
+      const agentsRepo = createWorkbenchAgentsRepository(() => db);
+
+      agentsRepo.createAgent({
+        id: 'friday-high',
+        nodeId: 'local',
+        name: '阿尔宙斯',
+        role: '总控',
+        provider: 'agy',
+        sessionId: 'sess-arceus-1',
+        avatarPokemonId: 493,
+        workspaceDir: path.join(tmpRoot, 'arceus'),
+        launchCwd: path.join(tmpRoot, 'arceus'),
+      });
+      agentsRepo.createAgent({
+        id: 'eng-one',
+        nodeId: 'local',
+        name: '杰尼龟',
+        role: '后端',
+        provider: 'agy',
+        sessionId: 'sess-eng-1',
+        avatarPokemonId: 7,
+        workspaceDir: path.join(tmpRoot, 'eng-one'),
+        launchCwd: path.join(tmpRoot, 'eng-one'),
+      });
+      agentsRepo.createAgent({
+        id: 'retired-pm',
+        nodeId: 'local',
+        name: '退休乌托邦PM',
+        role: 'PM',
+        provider: 'agy',
+        sessionId: 'sess-retired-pm',
+        avatarPokemonId: 150,
+        workspaceDir: path.join(tmpRoot, 'retired-pm'),
+        launchCwd: path.join(tmpRoot, 'retired-pm'),
+        status: 'archived',
+      });
+      fs.mkdirSync(path.join(tmpRoot, 'arceus'), { recursive: true });
+      fs.mkdirSync(path.join(tmpRoot, 'eng-one'), { recursive: true });
+
+      const service = createGroupChatService({
+        repository,
+        agentsRepository: agentsRepo,
+        getNodeId: () => 'local',
+        getNodeName: () => 'Mac-Hub',
+        getUserDisplayName: () => '黄皮耗子',
+        listRemoteNodes: () => [
+          {
+            id: 'node-win',
+            name: 'Win工作机',
+            url: 'http://127.0.0.1:9',
+            token: 'tok',
+            insecureTls: true,
+            createdAt: '2026-12-10T00:00:00.000Z',
+            updatedAt: '2026-12-10T00:00:00.000Z',
+          },
+        ],
+        fetchRemoteNodeAgents: async () => [
+          {
+            id: 'friday-desktop-056fdd',
+            name: 'Win 工程 4 号',
+            role: '工程全栈',
+            sessionId: 'sess-win-4',
+            avatarPokemonId: 991,
+          },
+          {
+            id: '_friday',
+            name: '固拉多',
+            role: '总控',
+            sessionId: 'sess-groudon',
+            avatarPokemonId: 383,
+          },
+        ],
+        tasksService: {
+          readTask: async (id) => makeTask(id, id === '_friday' ? '星期五' : id),
+        },
+      });
+
+      await service.refreshRemoteAgentAvatars({ force: true });
+
+      // 1. DM unification by agentId: toMemberId, toSessionId, toTaskId, and toAgentId all resolve to the SAME `dm:agent:*` channel!
+      const dmByMember = await service.ensureDmChannel({ toMemberId: 'local:_friday:sess-arceus-1' });
+      const dmByAgent = await service.ensureDmChannel({ toAgentId: 'friday-high' });
+      const dmByTask = await service.ensureDmChannel({ toTaskId: '_friday' });
+      assert.equal(dmByMember.channel.id, 'dm:agent:local:friday-high__user:local');
+      assert.equal(dmByAgent.channel.id, 'dm:agent:local:friday-high__user:local');
+      assert.equal(dmByTask.channel.id, 'dm:agent:local:friday-high__user:local');
+      assert.equal(dmByMember.channel.title, '黄皮耗子 ↔ 阿尔宙斯');
+
+      // Two-agent DM uses canonical lexicographical `dm:agent:<n1>:<a1>__agent:<n2>:<a2>`!
+      const twoAgentDm = await service.sendMessage({
+        senderType: 'owner',
+        taskId: '_friday',
+        sessionId: 'sess-arceus-1',
+        toMemberId: 'local:proj-x:sess-eng-1',
+        content: '内部单聊按员工 ID 归一',
+      });
+      assert.equal(twoAgentDm.channelId, 'dm:agent:local:eng-one__agent:local:friday-high');
+
+      // Remote DM title dynamically synthesized with authoritative remote agent name (`黄皮耗子 ↔ 固拉多`)
+      repository.upsertChannel({
+        id: 'dm:agent:node-win:_friday__user:local',
+        kind: 'dm',
+        title: '我 ↔ 星期五 · high',
+        participants: [
+          { key: 'user:local', kind: 'user', nodeId: 'local', label: '我' },
+          { key: 'agent:node-win:_friday', kind: 'owner', nodeId: 'node-win', taskId: '_friday', agentId: '_friday', label: '星期五 · high' },
+        ],
+      });
+      const remoteDmListed = service.listChannels().channels.find((c) => c.id === 'dm:agent:node-win:_friday__user:local')!;
+      assert.equal(remoteDmListed.title, '黄皮耗子 ↔ 固拉多');
+
+      // Rotate `friday-high` sessionId -> DM channel stays unified AND coordinator wakes the NEW session!
+      agentsRepo.updateAgent('friday-high', { sessionId: 'sess-arceus-2' });
+      const dmAfterRotate = await service.ensureDmChannel({ toMemberId: 'local:_friday:sess-arceus-2' });
+      assert.equal(dmAfterRotate.channel.id, 'dm:agent:local:friday-high__user:local');
+      assert.equal(dmAfterRotate.created, false);
+
+      const dispatches: DispatchManagedPtyInput[] = [];
+      const coordinator = createGroupChatCoordinator({
+        workbenchRoot: tmpRoot,
+        groupChatService: service,
+        agentsRepository: agentsRepo,
+        tasksService: {
+          readTask: async (id) => makeTask(id, id === '_friday' ? '星期五' : id),
+        },
+        listTaskPtySnapshots: () => [],
+        listAllPtySnapshots: () => [],
+        dispatchPty: (input) => {
+          dispatches.push(input);
+          return {
+            status: 'created',
+            ptyKey: `pty-${input.taskId}-${input.sessionId ?? 'new'}`,
+            sessionId: input.sessionId ?? 'booted-sess',
+            provider: input.provider,
+            cwd: input.cwd,
+          };
+        },
+        subscribePtyLifecycle: () => () => undefined,
+        pollIntervalMs: 0,
+        wakeupDebounceMs: 0,
+      });
+      coordinator.start();
+
+      try {
+        await service.sendMessage({
+          channelId: 'dm:agent:local:friday-high__user:local',
+          senderType: 'user',
+          content: '换会话后继续单聊',
+        });
+        await new Promise((resolve) => setTimeout(resolve, 25));
+        assert.equal(dispatches.length, 1);
+        assert.equal(dispatches[0].sessionId, 'sess-arceus-2');
+
+        // 2. Wakeup prompt member name hydration: raw remote ID `friday-desktop-056fdd` is hydrated to `Win 工程 4 号`!
+        const liveProjId = 'project:aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
+        repository.upsertChannel({
+          id: liveProjId,
+          kind: 'group',
+          title: '跨机项目 · 项目群',
+          projectNodeId: 'local',
+          projectId: 'proj-cross',
+          projectStatus: 'in_progress',
+          participants: [
+            { key: 'user:local', kind: 'user', nodeId: 'local', label: '我' },
+            {
+              key: 'session:local:proj-cross:sess-eng-1',
+              kind: 'session',
+              nodeId: 'local',
+              taskId: 'proj-cross',
+              agentId: 'eng-one',
+              sessionId: 'sess-eng-1',
+              label: 'eng-one',
+            },
+            {
+              key: 'agent:node-win:friday-desktop-056fdd',
+              kind: 'task',
+              nodeId: 'node-win',
+              taskId: 'proj-cross',
+              agentId: 'friday-desktop-056fdd',
+              label: 'friday-desktop-056fdd',
+            },
+          ],
+        });
+
+        await service.sendMessage({
+          channelId: liveProjId,
+          senderType: 'user',
+          content: '请杰尼龟配合远端同学一起联调',
+          mentions: ['agent:local:eng-one'],
+        });
+        await new Promise((resolve) => setTimeout(resolve, 25));
+        assert.equal(dispatches.length, 2);
+        assert.ok(dispatches[1].prompt.includes('Win 工程 4 号=`agent:node-win:friday-desktop-056fdd`'));
+        assert.equal(dispatches[1].prompt.includes('friday-desktop-056fdd=`agent:node-win:friday-desktop-056fdd`'), false);
+        assert.ok(dispatches[1].prompt.includes('杰尼龟=`agent:local:eng-one`'));
+      } finally {
+        coordinator.stop();
+      }
+
+      // 3. Archived project group shows read-only historical members (unbound project members + message speakers)
+      //    hydrated with latest authoritative names/avatars, and NEVER wakes agents!
+      agentsRepo.bindProjectMember({
+        projectNodeId: 'local',
+        projectId: 'proj-archived-utopia',
+        agentId: 'retired-pm',
+        agentNodeId: 'local',
+        memberRole: 'pm',
+      });
+      agentsRepo.unbindProjectMember({
+        projectNodeId: 'local',
+        projectId: 'proj-archived-utopia',
+        agentId: 'retired-pm',
+        agentNodeId: 'local',
+      });
+      const archivedProjChannelId = 'project:99999999-8888-4777-8666-555555555555';
+      repository.upsertChannel({
+        id: archivedProjChannelId,
+        kind: 'group',
+        title: '退休乌托邦 · 项目群',
+        projectNodeId: 'local',
+        projectId: 'proj-archived-utopia',
+        projectStatus: 'archived',
+        participants: [{ key: 'user:local', kind: 'user', nodeId: 'local', label: '我' }],
+      });
+      repository.insertMessage({
+        channelId: archivedProjChannelId,
+        senderType: 'member',
+        senderName: '旧名杰尼龟',
+        nodeId: 'local',
+        nodeName: 'Mac-Hub',
+        taskId: 'proj-archived-utopia',
+        agentId: 'eng-one',
+        sessionId: 'sess-eng-1',
+        kind: 'chat',
+        content: '历史发言记录',
+      });
+
+      const archivedListed = service.listChannels().channels.find((c) => c.id === archivedProjChannelId)!;
+      assert.ok(archivedListed);
+      assert.equal(archivedListed.participants.some((p) => p.agentId === 'retired-pm' && p.label === '退休乌托邦PM' && p.avatarPokemonId === 150), true);
+      assert.equal(archivedListed.participants.some((p) => p.agentId === 'eng-one' && p.label === '杰尼龟' && p.avatarPokemonId === 7), true);
+
+      // Archived project groups strictly never produce wake targets even with historical participants present
+      const archivedWakeTargets = resolveProjectGroupWakeTargets({
+        message: {
+          id: 999,
+          msgUid: 'archived-msg-1',
+          channelId: archivedProjChannelId,
+          senderType: 'user',
+          senderName: '黄皮耗子',
+          nodeId: 'local',
+          nodeName: 'Mac-Hub',
+          taskId: null,
+          taskTitle: null,
+          sessionId: null,
+          provider: null,
+          kind: 'chat',
+          background: null,
+          conclusion: null,
+          content: '回顾一下历史群',
+          artifacts: [],
+          mentions: ['agent:local:eng-one'],
+          needsUserAttention: false,
+          createdAt: '2026-12-10T00:00:00.000Z',
+        },
+        channel: archivedListed,
+        origin: 'local',
+        assignedNodeIdOnHub: null,
+      });
+      assert.deepEqual(archivedWakeTargets, []);
     } finally {
       db.close();
       fs.rmSync(tmpRoot, { recursive: true, force: true });

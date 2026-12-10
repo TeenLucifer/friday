@@ -27,9 +27,9 @@ import {
   type EvolveAgentInput,
   type EvolveAgentResult,
   type InitialProjectAssignment,
-  type LegacySessionsBackfillResult,
   type ListAgentsPayload,
   type ListAgentsQueryOptions,
+  type StartupCoordinatorResult,
   type UpdateAgentInput,
   type UpdateRoleTemplateInput,
 } from '@/modules/agents/agents.service.js';
@@ -81,7 +81,6 @@ export type {
   EvolveAgentInput,
   EvolveAgentResult,
   InitialProjectAssignment,
-  LegacySessionsBackfillResult,
   ListAgentsPayload,
   ListAgentsQueryOptions,
   PokemonEvolutionStage,
@@ -89,6 +88,7 @@ export type {
   PokemonPersonaProfile,
   RemoteRoleTemplateSyncItem,
   RemoteRoleTemplateSyncResult,
+  StartupCoordinatorResult,
   UpdateAgentInput,
   UpdateRoleTemplateInput,
 };
@@ -140,7 +140,6 @@ export function createAgentsModule(options: {
       onAgentUpdatedHandler = handler;
     },
     ensureStartupCoordinator: () => service.ensureStartupCoordinator(),
-    backfillLegacySessions: () => service.backfillLegacySessions(),
     syncExistingAgentsPokemonPersonas: () => service.syncExistingAgentsPokemonPersonas(),
   };
 }

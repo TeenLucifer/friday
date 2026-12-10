@@ -930,6 +930,604 @@ const seedDefaultAgentTemplatesIfNeeded = (db: Database): void => {
   runTx();
 };
 
+const escapeSqlLikePattern = (raw: string): string =>
+  raw.replace(/[\\%_]/g, (ch) => `\\${ch}`);
+
+type LegacyDmParticipantJson = {
+  key?: unknown;
+  kind?: unknown;
+  nodeId?: unknown;
+  nodeName?: unknown;
+  taskId?: unknown;
+  taskTitle?: unknown;
+  sessionId?: unknown;
+  sessionLabel?: unknown;
+  agentId?: unknown;
+  memberRole?: unknown;
+  avatarPokemonId?: unknown;
+  label?: unknown;
+};
+
+type MigrationAgentRow = {
+  id: string;
+  node_id: string;
+  name: string;
+  role: string;
+  session_id: string | null;
+  avatar_pokemon_id: number | null;
+  status: string;
+  updated_at: string;
+};
+
+type LegacyDmKeyParsed =
+  | { kind: 'user'; key: 'user:local' }
+  | { kind: 'agent'; key: string; nodeId: string; agentId: string }
+  | { kind: 'session'; key: string; nodeId: string; taskId: string; sessionId: string }
+  | { kind: 'task'; key: string; nodeId: string; taskId: string };
+
+const parseLegacyDmParticipantKey = (rawKey: string): LegacyDmKeyParsed | null => {
+  const key = rawKey.trim();
+  if (key === 'user:local') {
+    return { kind: 'user', key: 'user:local' };
+  }
+  if (key.startsWith('agent:')) {
+    const rest = key.slice('agent:'.length);
+    const sep = rest.indexOf(':');
+    if (sep <= 0 || sep === rest.length - 1) return null;
+    const nodeId = rest.slice(0, sep).trim();
+    const agentId = rest.slice(sep + 1).trim();
+    if (!nodeId || !agentId) return null;
+    return { kind: 'agent', key: `agent:${nodeId}:${agentId}`, nodeId, agentId };
+  }
+  if (key.startsWith('session:')) {
+    const rest = key.slice('session:'.length);
+    const first = rest.indexOf(':');
+    if (first <= 0) return null;
+    const second = rest.indexOf(':', first + 1);
+    if (second <= first + 1 || second === rest.length - 1) return null;
+    const nodeId = rest.slice(0, first).trim();
+    const taskId = rest.slice(first + 1, second).trim();
+    const sessionId = rest.slice(second + 1).trim();
+    if (!nodeId || !taskId || !sessionId) return null;
+    return { kind: 'session', key, nodeId, taskId, sessionId };
+  }
+  if (key.startsWith('task:')) {
+    const rest = key.slice('task:'.length);
+    const sep = rest.indexOf(':');
+    if (sep <= 0 || sep === rest.length - 1) return null;
+    const nodeId = rest.slice(0, sep).trim();
+    const taskId = rest.slice(sep + 1).trim();
+    if (!nodeId || !taskId) return null;
+    return { kind: 'task', key, nodeId, taskId };
+  }
+  return null;
+};
+
+const buildCanonicalDmIdForMigration = (keyA: string, keyB: string): string => {
+  const [first, second] = [keyA, keyB].sort((x, y) => (x < y ? -1 : x > y ? 1 : 0));
+  return `dm:${first}__${second}`;
+};
+
+const formatDmTitleForMigration = (participants: Array<{ key: string; kind: string; taskId?: string; label: string }>): string => {
+  const ordered = [...participants].sort((a, b) => {
+    const rank = (p: { kind: string; taskId?: string }) => {
+      if (p.kind === 'user') return 0;
+      if (p.kind === 'owner' || p.taskId === '_friday') return 1;
+      return 2;
+    };
+    if (rank(a) !== rank(b)) return rank(a) - rank(b);
+    return a.key < b.key ? -1 : a.key > b.key ? 1 : 0;
+  });
+  return ordered.map((p) => p.label).join(' ↔ ');
+};
+
+/**
+ * Idempotently merges legacy session-/task-keyed DM channels (`dm:session:...`, `dm:task:...`)
+ * whose participants resolve to known `workbench_agents` (or carry `agentId`) into canonical
+ * agent-keyed DM channels (`dm:agent:<nodeId>:<agentId>__user:local` or `dm:agent:...__agent:...`),
+ * migrating `group_messages`, `group_cursors` (using `MAX(last_message_id)`), and IM bridge bindings.
+ * Consumed by `runMigrations` and database migration tests.
+ */
+export const migrateSessionDmsToAgentDms = (
+  db: Database,
+  backupGuard?: MigrationBackupGuard,
+): { migratedCount: number } => {
+  if (!tableExists(db, 'group_channels') || !tableExists(db, 'group_messages')) {
+    return { migratedCount: 0 };
+  }
+
+  const candidateRows = db
+    .prepare(`
+      SELECT id, kind, title, participants_json, created_at, updated_at
+      FROM group_channels
+      WHERE kind = 'dm'
+        AND (
+          id LIKE 'dm:session:%'
+          OR id LIKE '%__session:%'
+          OR id LIKE 'dm:task:%'
+          OR id LIKE '%__task:%'
+        )
+      ORDER BY created_at ASC, id ASC
+    `)
+    .all() as Array<{
+      id: string;
+      kind: string;
+      title: string;
+      participants_json: string;
+      created_at: string;
+      updated_at: string;
+    }>;
+
+  if (candidateRows.length === 0) {
+    return { migratedCount: 0 };
+  }
+
+  const hasAgentsTable = tableExists(db, 'workbench_agents');
+  const agents: MigrationAgentRow[] = hasAgentsTable
+    ? (db
+        .prepare(`
+          SELECT id, node_id, name, role, session_id, avatar_pokemon_id, status, updated_at
+          FROM workbench_agents
+          ORDER BY CASE WHEN status = 'active' THEN 0 ELSE 1 END ASC, updated_at DESC
+        `)
+        .all() as MigrationAgentRow[])
+    : [];
+
+  const agentByNodeAndId = new Map<string, MigrationAgentRow>();
+  const agentByNodeAndSession = new Map<string, MigrationAgentRow>();
+  const coordinatorsByNode = new Map<string, MigrationAgentRow[]>();
+
+  for (const agent of agents) {
+    const nodeKey = (agent.node_id?.trim() || 'local').toLowerCase();
+    const idKey = `${nodeKey}:${agent.id.trim().toLowerCase()}`;
+    if (!agentByNodeAndId.has(idKey)) {
+      agentByNodeAndId.set(idKey, agent);
+    }
+    const sid = agent.session_id?.trim().toLowerCase();
+    if (sid) {
+      const sessionKey = `${nodeKey}:${sid}`;
+      if (!agentByNodeAndSession.has(sessionKey)) {
+        agentByNodeAndSession.set(sessionKey, agent);
+      }
+    }
+    if (agent.role?.trim() === '总控' || agent.id.trim() === '_friday') {
+      const list = coordinatorsByNode.get(nodeKey) ?? [];
+      list.push(agent);
+      coordinatorsByNode.set(nodeKey, list);
+    }
+  }
+
+  const msgCols = getTableInfo(db, 'group_messages').map((c) => c.name);
+  const hasMsgAgentId = msgCols.includes('agent_id');
+  const findMsgAgentBySessionStmt = hasMsgAgentId
+    ? db.prepare(`
+        SELECT agent_id
+        FROM group_messages
+        WHERE channel_id = ?
+          AND LOWER(TRIM(node_id)) = ?
+          AND session_id IS NOT NULL
+          AND LOWER(TRIM(session_id)) = ?
+          AND agent_id IS NOT NULL
+          AND TRIM(agent_id) <> ''
+        ORDER BY id DESC
+        LIMIT 1
+      `)
+    : null;
+  const findMsgAgentByTaskStmt = hasMsgAgentId
+    ? db.prepare(`
+        SELECT agent_id
+        FROM group_messages
+        WHERE channel_id = ?
+          AND LOWER(TRIM(node_id)) = ?
+          AND task_id = ?
+          AND agent_id IS NOT NULL
+          AND TRIM(agent_id) <> ''
+        ORDER BY id DESC
+        LIMIT 1
+      `)
+    : null;
+
+  const resolveCoordinatorForNode = (
+    nodeId: string,
+    hintLabel?: string | null,
+  ): MigrationAgentRow | null => {
+    const coords = coordinatorsByNode.get(nodeId.toLowerCase()) ?? [];
+    if (coords.length === 0) return null;
+    const activeCoords = coords.filter((c) => c.status !== 'archived');
+    const pool = activeCoords.length > 0 ? activeCoords : coords;
+    const cleanHint = hintLabel?.trim().toLowerCase() || '';
+    if (cleanHint) {
+      const byExactName = pool.find((c) => c.name.trim().toLowerCase() === cleanHint);
+      if (byExactName) return byExactName;
+      const suffixMatch = cleanHint.match(/星期五\s*[·-]\s*(.+)$/);
+      if (suffixMatch?.[1]) {
+        const suffix = suffixMatch[1].trim();
+        const bySuffix = pool.find((c) => c.id.toLowerCase().endsWith(`-${suffix}`));
+        if (bySuffix) return bySuffix;
+      }
+    }
+    if (pool.length === 1) return pool[0];
+    return pool.find((c) => c.id === '_friday' || c.id.endsWith('-high')) ?? pool[0] ?? null;
+  };
+
+  type MigrationPlanItem = {
+    oldRow: (typeof candidateRows)[number];
+    targetId: string;
+    keyRemaps: Array<{ oldKey: string; newKey: string; agent: MigrationAgentRow | null; taskId: string | null }>;
+    nextParticipants: Array<Record<string, unknown> & { key: string; kind: string; nodeId: string; label: string; taskId?: string }>;
+  };
+
+  const plans: MigrationPlanItem[] = [];
+
+  for (const row of candidateRows) {
+    const body = row.id.slice('dm:'.length);
+    const sepIdx = body.indexOf('__');
+    if (sepIdx <= 0 || sepIdx + 2 >= body.length) continue;
+    const rawKeyA = body.slice(0, sepIdx).trim();
+    const rawKeyB = body.slice(sepIdx + 2).trim();
+    const parsedA = parseLegacyDmParticipantKey(rawKeyA);
+    const parsedB = parseLegacyDmParticipantKey(rawKeyB);
+    if (!parsedA || !parsedB) continue;
+
+    let rawParticipants: LegacyDmParticipantJson[] = [];
+    try {
+      const parsedJson = JSON.parse(row.participants_json);
+      if (Array.isArray(parsedJson)) {
+        rawParticipants = parsedJson as LegacyDmParticipantJson[];
+      }
+    } catch {
+      rawParticipants = [];
+    }
+
+    const findMatchingParticipant = (parsed: LegacyDmKeyParsed): LegacyDmParticipantJson | undefined => {
+      const exact = rawParticipants.find((p) => typeof p.key === 'string' && p.key.trim() === parsed.key);
+      if (exact) return exact;
+      if (parsed.kind === 'session') {
+        return rawParticipants.find(
+          (p) =>
+            typeof p.nodeId === 'string'
+            && p.nodeId.trim().toLowerCase() === parsed.nodeId.toLowerCase()
+            && typeof p.sessionId === 'string'
+            && p.sessionId.trim().toLowerCase() === parsed.sessionId.toLowerCase(),
+        );
+      }
+      if (parsed.kind === 'task') {
+        return rawParticipants.find(
+          (p) =>
+            typeof p.nodeId === 'string'
+            && p.nodeId.trim().toLowerCase() === parsed.nodeId.toLowerCase()
+            && typeof p.taskId === 'string'
+            && p.taskId.trim() === parsed.taskId,
+        );
+      }
+      return undefined;
+    };
+
+    const resolveEndpoint = (
+      parsed: LegacyDmKeyParsed,
+    ): {
+      nextKey: string;
+      changed: boolean;
+      resolvedAgentId: string | null;
+      agentRow: MigrationAgentRow | null;
+      existingParticipant?: LegacyDmParticipantJson;
+    } => {
+      const existingParticipant = findMatchingParticipant(parsed);
+      if (parsed.kind === 'user') {
+        return { nextKey: 'user:local', changed: false, resolvedAgentId: null, agentRow: null, existingParticipant };
+      }
+      if (parsed.kind === 'agent') {
+        const agentRow = agentByNodeAndId.get(`${parsed.nodeId.toLowerCase()}:${parsed.agentId.toLowerCase()}`) ?? null;
+        return {
+          nextKey: parsed.key,
+          changed: false,
+          resolvedAgentId: parsed.agentId,
+          agentRow,
+          existingParticipant,
+        };
+      }
+
+      const nodeLower = parsed.nodeId.toLowerCase();
+      let resolvedAgentId: string | null =
+        typeof existingParticipant?.agentId === 'string' && existingParticipant.agentId.trim()
+          ? existingParticipant.agentId.trim()
+          : null;
+      let agentRow: MigrationAgentRow | null = resolvedAgentId
+        ? (agentByNodeAndId.get(`${nodeLower}:${resolvedAgentId.toLowerCase()}`) ?? null)
+        : null;
+
+      if (!resolvedAgentId && parsed.kind === 'session') {
+        const bySession = agentByNodeAndSession.get(`${nodeLower}:${parsed.sessionId.toLowerCase()}`);
+        if (bySession) {
+          resolvedAgentId = bySession.id;
+          agentRow = bySession;
+        }
+      }
+
+      if (!resolvedAgentId && parsed.kind === 'session' && findMsgAgentBySessionStmt) {
+        const msgMatch = findMsgAgentBySessionStmt.get(
+          row.id,
+          nodeLower,
+          parsed.sessionId.toLowerCase(),
+        ) as { agent_id?: string } | undefined;
+        if (msgMatch?.agent_id?.trim()) {
+          resolvedAgentId = msgMatch.agent_id.trim();
+          agentRow = agentByNodeAndId.get(`${nodeLower}:${resolvedAgentId.toLowerCase()}`) ?? null;
+        }
+      }
+
+      if (!resolvedAgentId && parsed.kind === 'task') {
+        const byDirectId = agentByNodeAndId.get(`${nodeLower}:${parsed.taskId.toLowerCase()}`);
+        if (byDirectId) {
+          resolvedAgentId = byDirectId.id;
+          agentRow = byDirectId;
+        } else if (findMsgAgentByTaskStmt) {
+          const msgMatch = findMsgAgentByTaskStmt.get(row.id, nodeLower, parsed.taskId) as
+            | { agent_id?: string }
+            | undefined;
+          if (msgMatch?.agent_id?.trim()) {
+            resolvedAgentId = msgMatch.agent_id.trim();
+            agentRow = agentByNodeAndId.get(`${nodeLower}:${resolvedAgentId.toLowerCase()}`) ?? null;
+          }
+        }
+      }
+
+      if (!resolvedAgentId && parsed.taskId === '_friday') {
+        const hintLabel =
+          (typeof existingParticipant?.sessionLabel === 'string' ? existingParticipant.sessionLabel : null)
+          ?? (typeof existingParticipant?.label === 'string' ? existingParticipant.label : null);
+        const coord = resolveCoordinatorForNode(parsed.nodeId, hintLabel);
+        if (coord) {
+          resolvedAgentId = coord.id;
+          agentRow = coord;
+        }
+      }
+
+      if (!resolvedAgentId) {
+        return {
+          nextKey: parsed.key,
+          changed: false,
+          resolvedAgentId: null,
+          agentRow: null,
+          existingParticipant,
+        };
+      }
+
+      return {
+        nextKey: `agent:${parsed.nodeId}:${resolvedAgentId}`,
+        changed: true,
+        resolvedAgentId,
+        agentRow,
+        existingParticipant,
+      };
+    };
+
+    const resolvedA = resolveEndpoint(parsedA);
+    const resolvedB = resolveEndpoint(parsedB);
+    if (!resolvedA.changed && !resolvedB.changed) continue;
+    if (resolvedA.nextKey === resolvedB.nextKey) continue;
+
+    const targetId = buildCanonicalDmIdForMigration(resolvedA.nextKey, resolvedB.nextKey);
+    if (targetId === row.id) continue;
+
+    const buildNextParticipant = (
+      parsed: LegacyDmKeyParsed,
+      resolved: ReturnType<typeof resolveEndpoint>,
+    ): Record<string, unknown> & { key: string; kind: string; nodeId: string; label: string; taskId?: string } => {
+      const prev = resolved.existingParticipant;
+      if (parsed.kind === 'user') {
+        return {
+          key: 'user:local',
+          kind: 'user',
+          nodeId: 'local',
+          label: typeof prev?.label === 'string' && prev.label.trim() ? prev.label.trim() : '我',
+        };
+      }
+      const agent = resolved.agentRow;
+      const agentId = resolved.resolvedAgentId;
+      const isCoord =
+        agent?.role?.trim() === '总控'
+        || agentId === '_friday'
+        || (parsed.kind !== 'agent' && parsed.taskId === '_friday')
+        || prev?.kind === 'owner';
+      const taskId = isCoord
+        ? '_friday'
+        : (parsed.kind === 'agent'
+            ? (typeof prev?.taskId === 'string' && prev.taskId.trim() ? prev.taskId.trim() : parsed.agentId)
+            : parsed.taskId);
+      const sessionId =
+        agent?.session_id?.trim()
+        || (parsed.kind === 'session' ? parsed.sessionId : null)
+        || (typeof prev?.sessionId === 'string' && prev.sessionId.trim() ? prev.sessionId.trim() : null);
+      const label =
+        agent?.name?.trim()
+        || (typeof prev?.label === 'string' && prev.label.trim() ? prev.label.trim() : null)
+        || agentId
+        || taskId;
+      const avatarPokemonId =
+        typeof agent?.avatar_pokemon_id === 'number' && Number.isInteger(agent.avatar_pokemon_id) && agent.avatar_pokemon_id > 0
+          ? agent.avatar_pokemon_id
+          : (typeof prev?.avatarPokemonId === 'number' && Number.isInteger(prev.avatarPokemonId) && prev.avatarPokemonId > 0
+              ? prev.avatarPokemonId
+              : undefined);
+      const nodeName = typeof prev?.nodeName === 'string' && prev.nodeName.trim() ? prev.nodeName.trim() : undefined;
+      const taskTitle = typeof prev?.taskTitle === 'string' && prev.taskTitle.trim() ? prev.taskTitle.trim() : undefined;
+      return {
+        key: resolved.nextKey,
+        kind: isCoord ? 'owner' : (resolved.nextKey.startsWith('session:') ? 'session' : 'task'),
+        nodeId: parsed.nodeId,
+        ...(nodeName ? { nodeName } : {}),
+        taskId,
+        ...(taskTitle ? { taskTitle } : {}),
+        ...(agentId ? { agentId } : {}),
+        ...(sessionId ? { sessionId } : {}),
+        ...(avatarPokemonId !== undefined ? { avatarPokemonId } : {}),
+        label,
+      };
+    };
+
+    const nextParticipants = [
+      buildNextParticipant(parsedA, resolvedA),
+      buildNextParticipant(parsedB, resolvedB),
+    ].sort((a, b) => a.key.localeCompare(b.key));
+
+    const keyRemaps: MigrationPlanItem['keyRemaps'] = [];
+    if (resolvedA.changed) {
+      keyRemaps.push({
+        oldKey: parsedA.key,
+        newKey: resolvedA.nextKey,
+        agent: resolvedA.agentRow,
+        taskId: parsedA.kind === 'session' || parsedA.kind === 'task' ? parsedA.taskId : null,
+      });
+    }
+    if (resolvedB.changed) {
+      keyRemaps.push({
+        oldKey: parsedB.key,
+        newKey: resolvedB.nextKey,
+        agent: resolvedB.agentRow,
+        taskId: parsedB.kind === 'session' || parsedB.kind === 'task' ? parsedB.taskId : null,
+      });
+    }
+
+    plans.push({
+      oldRow: row,
+      targetId,
+      keyRemaps,
+      nextParticipants,
+    });
+  }
+
+  if (plans.length === 0) {
+    return { migratedCount: 0 };
+  }
+
+  backupGuard?.ensureBackupBeforeDestructiveMigration('group_channels');
+  console.log(`Running migration: Consolidating ${plans.length} legacy session/task DM channel(s) into canonical dm:agent:* channels`);
+
+  const hasGroupCursors = tableExists(db, 'group_cursors');
+  const hasImBindings = tableExists(db, 'im_channel_bindings');
+  const hasImSettings = tableExists(db, 'im_bridge_settings');
+  const nowIso = new Date().toISOString();
+
+  const runTx = db.transaction(() => {
+    const upsertCursorStmt = hasGroupCursors
+      ? db.prepare(`
+          INSERT INTO group_cursors (reader_id, last_message_id, updated_at)
+          VALUES (?, ?, ?)
+          ON CONFLICT(reader_id) DO UPDATE SET
+            last_message_id = MAX(group_cursors.last_message_id, excluded.last_message_id),
+            updated_at = CASE
+              WHEN group_cursors.updated_at < excluded.updated_at THEN excluded.updated_at
+              ELSE group_cursors.updated_at
+            END
+        `)
+      : null;
+    const deleteCursorStmt = hasGroupCursors
+      ? db.prepare('DELETE FROM group_cursors WHERE reader_id = ?')
+      : null;
+
+    for (const plan of plans) {
+      const oldId = plan.oldRow.id;
+      const targetId = plan.targetId;
+      const oldStillExists = db
+        .prepare('SELECT id, created_at, updated_at FROM group_channels WHERE id = ?')
+        .get(oldId) as { id: string; created_at: string; updated_at: string } | undefined;
+      if (!oldStillExists) continue;
+
+      const targetRow = db
+        .prepare('SELECT id, created_at, updated_at FROM group_channels WHERE id = ?')
+        .get(targetId) as { id: string; created_at: string; updated_at: string } | undefined;
+      const nextTitle = formatDmTitleForMigration(plan.nextParticipants);
+      const nextParticipantsJson = JSON.stringify(plan.nextParticipants);
+
+      if (!targetRow) {
+        db.prepare(`
+          UPDATE group_channels
+          SET id = ?, title = ?, participants_json = ?
+          WHERE id = ?
+        `).run(targetId, nextTitle, nextParticipantsJson, oldId);
+      } else {
+        db.prepare(`
+          UPDATE group_channels
+          SET title = ?,
+              participants_json = ?,
+              created_at = CASE WHEN created_at > ? THEN ? ELSE created_at END,
+              updated_at = CASE WHEN updated_at < ? THEN ? ELSE updated_at END
+          WHERE id = ?
+        `).run(
+          nextTitle,
+          nextParticipantsJson,
+          oldStillExists.created_at,
+          oldStillExists.created_at,
+          oldStillExists.updated_at,
+          oldStillExists.updated_at,
+          targetId,
+        );
+        db.prepare('DELETE FROM group_channels WHERE id = ?').run(oldId);
+      }
+
+      db.prepare('UPDATE group_messages SET channel_id = ? WHERE channel_id = ?').run(targetId, oldId);
+
+      if (hasGroupCursors && upsertCursorStmt && deleteCursorStmt) {
+        const cursorSuffix = `@${oldId}`;
+        const matchingCursors = db
+          .prepare("SELECT reader_id, last_message_id, updated_at FROM group_cursors WHERE reader_id LIKE ? ESCAPE '\\'")
+          .all(`%@${escapeSqlLikePattern(oldId)}`) as Array<{
+            reader_id: string;
+            last_message_id: number;
+            updated_at: string;
+          }>;
+        for (const cursorRow of matchingCursors) {
+          if (!cursorRow.reader_id.endsWith(cursorSuffix)) continue;
+          const readerPrefix = cursorRow.reader_id.slice(0, -cursorSuffix.length);
+          const nextCursorKey = `${readerPrefix}@${targetId}`;
+          const cursorUpdatedAt = cursorRow.updated_at || nowIso;
+          upsertCursorStmt.run(nextCursorKey, cursorRow.last_message_id, cursorUpdatedAt);
+
+          // Mirror agent-level & current-session cursor so migrated agents never re-wake on already-read history.
+          const matchedRemap = plan.keyRemaps.find((r) => r.oldKey === readerPrefix);
+          if (matchedRemap) {
+            upsertCursorStmt.run(`${matchedRemap.newKey}@${targetId}`, cursorRow.last_message_id, cursorUpdatedAt);
+            const latestSid = matchedRemap.agent?.session_id?.trim();
+            if (latestSid && matchedRemap.taskId) {
+              const latestSessionKey = `session:local:${matchedRemap.taskId}:${latestSid}`;
+              upsertCursorStmt.run(`${latestSessionKey}@${targetId}`, cursorRow.last_message_id, cursorUpdatedAt);
+            }
+          }
+          deleteCursorStmt.run(cursorRow.reader_id);
+        }
+      }
+
+      if (hasImBindings) {
+        const oldBindings = db
+          .prepare('SELECT id, platform FROM im_channel_bindings WHERE friday_channel_id = ?')
+          .all(oldId) as Array<{ id: number; platform: string }>;
+        for (const binding of oldBindings) {
+          const conflictingTarget = db
+            .prepare('SELECT id FROM im_channel_bindings WHERE platform = ? AND friday_channel_id = ? LIMIT 1')
+            .get(binding.platform, targetId) as { id: number } | undefined;
+          if (conflictingTarget) {
+            db.prepare('DELETE FROM im_channel_bindings WHERE id = ?').run(binding.id);
+          } else {
+            db.prepare(
+              'UPDATE im_channel_bindings SET friday_channel_id = ?, updated_at = ? WHERE id = ?',
+            ).run(targetId, nowIso, binding.id);
+          }
+        }
+      }
+
+      if (hasImSettings) {
+        db.prepare(
+          'UPDATE im_bridge_settings SET p2p_target_channel_id = ?, updated_at = ? WHERE p2p_target_channel_id = ?',
+        ).run(targetId, nowIso, oldId);
+      }
+    }
+  });
+
+  runTx();
+  return { migratedCount: plans.length };
+};
+
 export const runMigrations = (db: Database) => {
   try {
     const backupGuard = createMigrationBackupGuard(db);
@@ -981,6 +1579,7 @@ export const runMigrations = (db: Database) => {
     upgradeWorkbenchProjectMembersPrimaryKey(db, backupGuard);
     seedDefaultAgentTemplatesIfNeeded(db);
     db.exec(IM_BRIDGE_TABLES_SCHEMA_SQL);
+    migrateSessionDmsToAgentDms(db, backupGuard);
 
     db.exec('CREATE INDEX IF NOT EXISTS idx_session_ids_lookup ON sessions(session_id)');
     db.exec('CREATE INDEX IF NOT EXISTS idx_sessions_provider_session_id ON sessions(provider_session_id)');

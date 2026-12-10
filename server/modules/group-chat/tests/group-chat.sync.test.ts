@@ -12,6 +12,8 @@ import { createGroupChatRepository } from '@/modules/database/index.js';
 import {
   rewriteAttachmentsNodePerspective,
   rewriteContentInlineMentionsForPerspective,
+  rewriteDmChannelIdNodePerspective,
+  rewriteDmChannelNodePerspective,
   rewriteMentionNodePerspective,
   rewriteProjectChannelNodePerspective,
 } from '@/modules/group-chat/group-chat.sync.js';
@@ -282,7 +284,6 @@ describe('group-chat multi-node /ws/group-sync', () => {
       groupChatService: hubService,
       tasksService: {
         readTask: async (id) => (id === '_friday' ? fridayTask : null),
-        bindSession: async () => fridayTask,
       },
       listTaskPtySnapshots: () => [makeIdleFridaySnapshot()],
       listAllPtySnapshots: () => [makeIdleFridaySnapshot()],
@@ -307,7 +308,6 @@ describe('group-chat multi-node /ws/group-sync', () => {
       groupChatService: nodeService,
       tasksService: {
         readTask: async (id) => (id === '_friday' ? fridayTask : null),
-        bindSession: async () => fridayTask,
       },
       listTaskPtySnapshots: () => [makeIdleFridaySnapshot()],
       listAllPtySnapshots: () => [makeIdleFridaySnapshot()],
@@ -431,12 +431,42 @@ describe('group-chat multi-node /ws/group-sync', () => {
     const hubStore = createMemoryRepo();
 
     const nodeService = createGroupChatService({
-      agentsRepository: createEmptyAgentsRepo(),
+      agentsRepository: {
+        listAgents: () => [
+          {
+            id: 'win-deploy',
+            nodeId: 'local',
+            name: '部署会话',
+            role: '后端',
+            provider: 'codex',
+            sessionId: 'sess-win-1',
+            avatarPokemonId: null,
+            workspaceDir: 'D:/workbench/tasks/win-deploy',
+            launchCwd: 'D:/workbench/tasks/win-deploy',
+            status: 'active',
+          },
+        ] as never,
+      },
       repository: nodeStore.repository,
       getNodeName: () => 'DESKTOP-WIN',
     });
     const hubService = createGroupChatService({
-      agentsRepository: createEmptyAgentsRepo(),
+      agentsRepository: {
+        listAgents: () => [
+          {
+            id: '_friday',
+            nodeId: 'local',
+            name: '星期五',
+            role: '总控',
+            provider: 'agy',
+            sessionId: 'sess-hub-friday',
+            avatarPokemonId: 493,
+            workspaceDir: '/workbench/tasks/_friday',
+            launchCwd: '/workbench/tasks/_friday',
+            status: 'active',
+          },
+        ] as never,
+      },
       repository: hubStore.repository,
       getNodeName: () => 'Mac-Hub',
     });
@@ -563,7 +593,22 @@ describe('group-chat multi-node /ws/group-sync', () => {
     const hubFridayTask = makeTestTask('_friday', '星期五', [{ provider: 'agy', id: 'sess-hub-friday', label: '总控' }]);
 
     const nodeService = createGroupChatService({
-      agentsRepository: createEmptyAgentsRepo(),
+      agentsRepository: {
+        listAgents: () => [
+          {
+            id: 'win-deploy',
+            nodeId: 'local',
+            name: '部署会话',
+            role: '后端',
+            provider: 'codex',
+            sessionId: 'sess-win-1',
+            avatarPokemonId: null,
+            workspaceDir: 'D:/workbench/tasks/win-deploy',
+            launchCwd: 'D:/workbench/tasks/win-deploy',
+            status: 'active',
+          },
+        ] as never,
+      },
       repository: nodeStore.repository,
       getNodeName: () => 'DESKTOP-WIN',
       tasksService: {
@@ -601,7 +646,22 @@ describe('group-chat multi-node /ws/group-sync', () => {
     });
 
     const hubService = createGroupChatService({
-      agentsRepository: createEmptyAgentsRepo(),
+      agentsRepository: {
+        listAgents: () => [
+          {
+            id: '_friday',
+            nodeId: 'local',
+            name: '星期五',
+            role: '总控',
+            provider: 'agy',
+            sessionId: 'sess-hub-friday',
+            avatarPokemonId: 493,
+            workspaceDir: '/workbench/tasks/_friday',
+            launchCwd: '/workbench/tasks/_friday',
+            status: 'active',
+          },
+        ] as never,
+      },
       repository: hubStore.repository,
       getNodeName: () => 'Mac-Hub',
       tasksService: {
@@ -914,7 +974,22 @@ describe('group-chat multi-node /ws/group-sync', () => {
     const hubFridayTask = makeTask('_friday', '星期五', [{ provider: 'agy', id: 'friday-mac-1' }]);
 
     const nodeService = createGroupChatService({
-      agentsRepository: createEmptyAgentsRepo(),
+      agentsRepository: {
+        listAgents: () => [
+          {
+            id: 'win-deploy',
+            nodeId: 'local',
+            name: '部署会话',
+            role: '后端',
+            provider: 'codex',
+            sessionId: 'sess-win-1',
+            avatarPokemonId: null,
+            workspaceDir: 'D:/workbench/tasks/win-deploy',
+            launchCwd: 'D:/workbench/tasks/win-deploy',
+            status: 'active',
+          },
+        ] as never,
+      },
       repository: nodeStore.repository,
       getNodeName: () => 'DESKTOP-WIN',
       tasksService: {
@@ -940,7 +1015,6 @@ describe('group-chat multi-node /ws/group-sync', () => {
       groupChatService: nodeService,
       tasksService: {
         readTask: async (id) => (id === 'win-gpu-task' ? winGpuTask : null),
-        bindSession: async () => winGpuTask,
       },
       listTaskPtySnapshots: (taskId) =>
         taskId === 'win-gpu-task'
@@ -985,7 +1059,6 @@ describe('group-chat multi-node /ws/group-sync', () => {
       groupChatService: hubService,
       tasksService: {
         readTask: async (id) => (id === '_friday' ? hubFridayTask : null),
-        bindSession: async () => hubFridayTask,
       },
       listTaskPtySnapshots: (taskId) => (taskId === '_friday' ? [makeIdleFridaySnapshot()] : []),
       listAllPtySnapshots: () => [makeIdleFridaySnapshot()],
@@ -1341,7 +1414,6 @@ describe('group-chat multi-node /ws/group-sync', () => {
 
     const nodeTasksService = {
       readTask: async (taskId: string) => nodeTasks.get(taskId) ?? null,
-      bindSession: async () => null,
     } as never;
     const nodeAgentsRepo = {
       listAgents: () => [...nodeAgents.values()],
@@ -1689,7 +1761,6 @@ describe('group-chat multi-node /ws/group-sync', () => {
       groupChatService: nodeService,
       tasksService: {
         readTask: async () => null,
-        bindSession: async () => null as never,
       },
       agentsRepository: nodeAgentsRepo,
       broadcastAgentsUpdated: () => undefined,
@@ -1986,7 +2057,6 @@ describe('group-chat multi-node /ws/group-sync', () => {
       groupChatService: nodeService,
       tasksService: {
         readTask: async () => null,
-        bindSession: async () => null as never,
       },
       agentsRepository: nodeAgentsRepo,
       broadcastAgentsUpdated: () => undefined,
@@ -2657,7 +2727,6 @@ describe('group-chat multi-node /ws/group-sync', () => {
       groupChatService: hubService,
       tasksService: {
         readTask: async (id) => (id === '_friday' ? macFridayTask : null),
-        bindSession: async () => macFridayTask,
       },
       agentsRepository: hubAgentsRepo,
       listTaskPtySnapshots: () => [makeIdleFridaySnapshot()],
@@ -2682,7 +2751,6 @@ describe('group-chat multi-node /ws/group-sync', () => {
       groupChatService: nodeService,
       tasksService: {
         readTask: async () => null,
-        bindSession: async () => makeTask('_friday', '星期五'),
       },
       agentsRepository: nodeAgentsRepo,
       listTaskPtySnapshots: () => [],
@@ -3346,6 +3414,80 @@ describe('group-chat multi-node /ws/group-sync', () => {
       assert.equal(upstreamRewrittenCh.participants.find((p) => p.agentId === 'win-1')?.key, 'agent:node-win:win-1');
       assert.equal(upstreamRewrittenCh.participants.find((p) => p.agentId === 'mac-1')?.nodeId, 'local');
       assert.equal(upstreamRewrittenCh.participants.find((p) => p.agentId === 'mac-1')?.key, 'agent:local:mac-1');
+
+      // Pure unit check on `rewriteDmChannelIdNodePerspective` & `rewriteDmChannelNodePerspective` (Mac <-> Win dm:agent:*).
+      assert.equal(
+        rewriteDmChannelIdNodePerspective('dm:agent:local:mac-pm__agent:node-win:win-dev', {
+          localAsNodeId: 'node-mac',
+          nodeIdAsLocal: 'node-win',
+        }),
+        'dm:agent:local:win-dev__agent:node-mac:mac-pm',
+      );
+      assert.equal(
+        rewriteDmChannelIdNodePerspective('dm:agent:node-win:win-dev__user:local', {
+          localAsNodeId: 'node-mac',
+          nodeIdAsLocal: 'node-win',
+        }),
+        'dm:agent:local:win-dev__user:local',
+      );
+      // Hub-namespace guard: when `localAsNodeId` already appears in DM keys, `'local'` is NOT double-rewritten.
+      assert.equal(
+        rewriteDmChannelIdNodePerspective('dm:agent:local:friday-high__agent:node-win:win-dev', {
+          localAsNodeId: 'node-win',
+        }),
+        'dm:agent:local:friday-high__agent:node-win:win-dev',
+      );
+
+      const dmRewritten = rewriteDmChannelNodePerspective(
+        {
+          id: 'dm:agent:local:mac-pm__agent:node-win:win-dev',
+          kind: 'dm',
+          title: 'Mac PM ↔ Win Dev',
+          participants: [
+            { key: 'agent:local:mac-pm', kind: 'task', nodeId: 'local', agentId: 'mac-pm', taskId: 'mac-pm', label: 'Mac PM' },
+            { key: 'agent:node-win:win-dev', kind: 'task', nodeId: 'node-win', agentId: 'win-dev', taskId: 'win-dev', label: 'Win Dev' },
+          ],
+          createdAt: '2026-12-10T00:00:00.000Z',
+          updatedAt: '2026-12-10T00:00:00.000Z',
+        },
+        { localAsNodeId: 'node-mac', nodeIdAsLocal: 'node-win', localNodeName: 'Win-Peer', remoteNodeName: 'Mac-Peer' },
+      )!;
+      assert.equal(dmRewritten.id, 'dm:agent:local:win-dev__agent:node-mac:mac-pm');
+      assert.equal(dmRewritten.participants.find((p) => p.agentId === 'win-dev')?.nodeId, 'local');
+      assert.equal(dmRewritten.participants.find((p) => p.agentId === 'win-dev')?.key, 'agent:local:win-dev');
+      assert.equal(dmRewritten.participants.find((p) => p.agentId === 'mac-pm')?.nodeId, 'node-mac');
+      assert.equal(dmRewritten.participants.find((p) => p.agentId === 'mac-pm')?.key, 'agent:node-mac:mac-pm');
+
+      // Live P2P round-trip of `dm:agent:*` over `/ws/group-sync` between Mac (`node-mac`) and Win (`node-win`).
+      const macToWinDm = await macService.sendMessage({
+        senderType: 'user',
+        toNodeId: 'node-win',
+        toAgentId: 'win-dev',
+        content: '跨机 dm:agent 双向同步测试 Mac->Win',
+      });
+      assert.equal(macToWinDm.channelId, 'dm:agent:node-win:win-dev__user:local');
+
+      await waitForCondition(() =>
+        winService.readMessages({ channelId: 'dm:agent:local:win-dev__user:local', limit: 10 }).messages.length === 1,
+      );
+      const winDmChannel = winService.repository.getChannelById('dm:agent:local:win-dev__user:local')!;
+      assert.ok(winDmChannel);
+      assert.equal(winDmChannel.participants.find((p) => p.agentId === 'win-dev')?.nodeId, 'local');
+      assert.equal(winDmChannel.participants.find((p) => p.agentId === 'win-dev')?.key, 'agent:local:win-dev');
+
+      await winService.sendMessage({
+        channelId: 'dm:agent:local:win-dev__user:local',
+        senderType: 'member',
+        taskId: 'win-dev',
+        agentId: 'win-dev',
+        content: '跨机 dm:agent 双向同步测试 Win->Mac 回复',
+      });
+
+      await waitForCondition(() =>
+        macService.readMessages({ channelId: 'dm:agent:node-win:win-dev__user:local', limit: 10 }).messages.length === 2,
+      );
+      const macDmMsgs = macService.readMessages({ channelId: 'dm:agent:node-win:win-dev__user:local', limit: 10 }).messages;
+      assert.equal(macDmMsgs[1].content, '跨机 dm:agent 双向同步测试 Win->Mac 回复');
     } finally {
       macSync.stop();
       winSync.stop();

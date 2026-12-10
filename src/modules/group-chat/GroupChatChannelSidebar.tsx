@@ -137,7 +137,24 @@ function resolveChannelOwnerNodeId(channel: GroupChannelSummary): string {
     display.focusAgent
     ?? display.primaryAgent
     ?? channel.participants.find((participant) => participant.kind !== 'user');
-  return normalizeNodeId(peer?.nodeId);
+  if (peer?.nodeId) {
+    return normalizeNodeId(peer.nodeId);
+  }
+  const agentDmMatch = /^dm:agent:([^:]+):/.exec(channel.id);
+  if (agentDmMatch?.[1]) {
+    return normalizeNodeId(agentDmMatch[1]);
+  }
+  return normalizeNodeId(undefined);
+}
+
+function isEmptyUnreadDmChannel(channel: GroupChannelSummary): boolean {
+  if (channel.id === GROUP_MAIN_CHANNEL_ID || isProjectGroupChannel(channel)) {
+    return false;
+  }
+  const hasMessageAt = Boolean(channel.lastMessageAt?.trim());
+  const hasMessagePreview = Boolean(channel.lastMessagePreview?.trim());
+  const hasUnread = (channel.unreadCount ?? 0) > 0;
+  return !hasMessageAt && !hasMessagePreview && !hasUnread;
 }
 
 type ChatNodeChannelGroup = {
@@ -145,8 +162,10 @@ type ChatNodeChannelGroup = {
   label: string;
   isRemote: boolean;
   platformBadge: string;
-  channels: GroupChannelSummary[];
+  projectChannels: GroupChannelSummary[];
+  dmChannels: GroupChannelSummary[];
   archivedChannels: GroupChannelSummary[];
+  totalActiveCount: number;
   unreadCount: number;
 };
 
@@ -789,6 +808,16 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
   }
 
   const nodeChannelGroups = useMemo<ChatNodeChannelGroup[]>(() => {
+    const hasDraftForChannel = (channelId: string): boolean => {
+      const entry = effectiveDraftsByChannel?.[channelId];
+      if (!entry) return false;
+      return Boolean(
+        entry.text.trim()
+        || entry.pendingImages.length > 0
+        || entry.mentions.length > 0,
+      );
+    };
+
     const activeMixedChannels = filteredChannels.filter((ch) => {
       if (ch.id === GROUP_MAIN_CHANNEL_ID || isArchivedProjectChannel(ch)) {
         return false;
@@ -797,6 +826,13 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
         return false;
       }
       if (!isProjectGroupChannel(ch)) {
+        if (
+          isEmptyUnreadDmChannel(ch)
+          && ch.id !== activeChannelId
+          && !hasDraftForChannel(ch.id)
+        ) {
+          return false;
+        }
         const hasArchivedPeer = ch.participants.some((participant) => {
           if (participant.kind === 'user') return false;
           const pWithMeta = participant as ParticipantWithAgentId;
@@ -823,7 +859,8 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
         && (ch.id === activeChannelId || Boolean(normalizedSearch) || !isChannelHidden(ch, hiddenMap)),
     );
 
-    const channelsByNode = new Map<string, GroupChannelSummary[]>();
+    const projectChannelsByNode = new Map<string, GroupChannelSummary[]>();
+    const dmChannelsByNode = new Map<string, GroupChannelSummary[]>();
     const archivedByNode = new Map<string, GroupChannelSummary[]>();
     const nodeNameHintById = new Map<string, string>();
     const recordNodeNameHint = (ownerNodeId: string, ch: GroupChannelSummary) => {
@@ -838,9 +875,10 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
 
     for (const ch of activeMixedChannels) {
       const ownerNodeId = resolveChannelOwnerNodeId(ch);
-      const bucket = channelsByNode.get(ownerNodeId);
+      const targetMap = isProjectGroupChannel(ch) ? projectChannelsByNode : dmChannelsByNode;
+      const bucket = targetMap.get(ownerNodeId);
       if (bucket) bucket.push(ch);
-      else channelsByNode.set(ownerNodeId, [ch]);
+      else targetMap.set(ownerNodeId, [ch]);
       recordNodeNameHint(ownerNodeId, ch);
     }
 
@@ -869,7 +907,12 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
         nodeIdSet.add(nid);
       }
     }
-    for (const nid of channelsByNode.keys()) {
+    for (const nid of projectChannelsByNode.keys()) {
+      if (!isRemoteNodeOffline(nid, offlineRemoteNodeIds)) {
+        nodeIdSet.add(nid);
+      }
+    }
+    for (const nid of dmChannelsByNode.keys()) {
       if (!isRemoteNodeOffline(nid, offlineRemoteNodeIds)) {
         nodeIdSet.add(nid);
       }
@@ -897,18 +940,22 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
       const platformBadge = platform
         ? formatPlatformBadge(platform, isRemote)
         : (resolveNodeMachineBadge(nodeId, label, effectiveNodes) ?? formatPlatformBadge(undefined, isRemote));
-      const sortedChannels = sortChannelBucket(channelsByNode.get(nodeId) ?? []);
+      const sortedProjects = sortChannelBucket(projectChannelsByNode.get(nodeId) ?? []);
+      const sortedDms = sortChannelBucket(dmChannelsByNode.get(nodeId) ?? []);
       const sortedArchived = sortChannelBucket(archivedByNode.get(nodeId) ?? []);
       const unreadCount =
-        sortedChannels.reduce((sum, ch) => sum + Math.max(0, ch.unreadCount || 0), 0)
+        sortedProjects.reduce((sum, ch) => sum + Math.max(0, ch.unreadCount || 0), 0)
+        + sortedDms.reduce((sum, ch) => sum + Math.max(0, ch.unreadCount || 0), 0)
         + sortedArchived.reduce((sum, ch) => sum + Math.max(0, ch.unreadCount || 0), 0);
       return {
         nodeId,
         label,
         isRemote,
         platformBadge,
-        channels: sortedChannels,
+        projectChannels: sortedProjects,
+        dmChannels: sortedDms,
         archivedChannels: sortedArchived,
+        totalActiveCount: sortedProjects.length + sortedDms.length,
         unreadCount,
       };
     });
@@ -919,12 +966,15 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
     });
 
     if (normalizedSearch) {
-      return groups.filter((group) => group.channels.length > 0 || group.archivedChannels.length > 0);
+      return groups.filter(
+        (group) => group.totalActiveCount > 0 || group.archivedChannels.length > 0,
+      );
     }
     return groups;
   }, [
     activeChannelId,
     agentAvatarIndex,
+    effectiveDraftsByChannel,
     effectiveNodes,
     filteredChannels,
     hiddenMap,
@@ -1524,18 +1574,48 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
                         </span>
                       )}
                       <span className="font-pixel shrink-0 text-[9px] tabular-nums text-muted-foreground/75">
-                        {group.channels.length}
+                        {group.totalActiveCount}
                       </span>
                     </div>
                   </button>
 
                   {isExpanded && (
-                    group.channels.length === 0 && group.archivedChannels.length === 0 ? (
+                    group.totalActiveCount === 0 && group.archivedChannels.length === 0 ? (
                       <p className="px-2 py-1.5 text-[11px] text-muted-foreground/70">暂无会话</p>
                     ) : (
                       <div className="space-y-0.5">
-                        {group.channels.map((channel) =>
-                          renderChannelItem(channel, { hideNodeBadge: true }),
+                        {group.projectChannels.length > 0 && (
+                          <div
+                            data-testid={`chat-node-projects-section-${group.nodeId}`}
+                            className="space-y-0.5"
+                          >
+                            {group.projectChannels.map((channel) =>
+                              renderChannelItem(channel, { hideNodeBadge: true }),
+                            )}
+                          </div>
+                        )}
+                        {group.dmChannels.length > 0 && (
+                          <div
+                            data-testid={`chat-node-dms-section-${group.nodeId}`}
+                            className={
+                              group.projectChannels.length > 0
+                                ? 'mt-1.5 space-y-0.5 border-t border-border/40 pt-1.5'
+                                : 'space-y-0.5'
+                            }
+                          >
+                            <div
+                              data-testid={`chat-node-dms-heading-${group.nodeId}`}
+                              className="flex items-center justify-between px-1.5 pb-0.5 text-[10px] font-medium text-muted-foreground/75"
+                            >
+                              <span className="font-pixel-zh">私聊</span>
+                              <span className="font-pixel text-[8px] tabular-nums opacity-75">
+                                {group.dmChannels.length}
+                              </span>
+                            </div>
+                            {group.dmChannels.map((channel) =>
+                              renderChannelItem(channel, { hideNodeBadge: true }),
+                            )}
+                          </div>
                         )}
                         {group.archivedChannels.length > 0 && (
                           <div

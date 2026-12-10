@@ -217,358 +217,129 @@ export function createGroupMembersService(dependencies: GroupMembersServiceDepen
     const members: GroupMemberRecord[] = [];
     const unassignedTasks: GroupUnassignedTaskRecord[] = [];
 
-    // SSOT primary path: whenever `workbench_agents` has any registered agents (active or archived),
-    // assemble group members directly from `workbench_agents` + `workbench_project_members` + live PTY snapshots
-    // without consulting legacy `workbench_task_sessions`.
-    if (localAgents.length > 0) {
-      const coveredTaskIds = new Set<string>();
-      const coveredSessionIdsLower = new Set<string>();
-      const claimedPtyKeys = new Set<string>();
+    // SSOT primary path: assemble group members strictly from `workbench_agents`
+    // + `workbench_project_members` + live PTY snapshots (never reading legacy `workbench_task_sessions`).
+    const coveredTaskIds = new Set<string>();
+    const coveredSessionIdsLower = new Set<string>();
+    const claimedPtyKeys = new Set<string>();
 
-      for (const agent of localAgents) {
-        const isArchived = agent.status === 'archived';
-        const isCoord = isCoordinatorAgentId(agent.id, { role: agent.role, nodeId });
-        const boundProjects = agentProjectsMap.get(agent.id) ?? [];
-        const visibleProjects = boundProjects.filter(
-          (proj) => proj.projectStatus !== 'archived' && (includeDone || proj.projectStatus !== 'done'),
-        );
-        const primaryProject = visibleProjects[0] ?? (includeDone ? boundProjects.find((p) => p.projectStatus !== 'archived') : undefined);
-        const taskId = isCoord
-          ? OWNER_TASK_ID
-          : (primaryProject?.projectId || (taskById.has(agent.id) ? agent.id : agent.id));
-        const taskRecord = taskById.get(taskId);
-        const taskTitle = isCoord
-          ? OWNER_DISPLAY_NAME
-          : (primaryProject?.projectTitle || taskRecord?.title || agent.name || taskId);
-        const taskStatus = primaryProject?.projectStatus ?? taskRecord?.status ?? 'in_progress';
-        const repos = taskRecord?.repos ?? [];
+    for (const agent of localAgents) {
+      const isArchived = agent.status === 'archived';
+      const isCoord = isCoordinatorAgentId(agent.id, { role: agent.role, nodeId });
+      const boundProjects = agentProjectsMap.get(agent.id) ?? [];
+      const visibleProjects = boundProjects.filter(
+        (proj) => proj.projectStatus !== 'archived' && (includeDone || proj.projectStatus !== 'done'),
+      );
+      const primaryProject = visibleProjects[0] ?? (includeDone ? boundProjects.find((p) => p.projectStatus !== 'archived') : undefined);
+      const taskId = isCoord
+        ? OWNER_TASK_ID
+        : (primaryProject?.projectId || (taskById.has(agent.id) ? agent.id : agent.id));
+      const taskRecord = taskById.get(taskId);
+      const taskTitle = isCoord
+        ? OWNER_DISPLAY_NAME
+        : (primaryProject?.projectTitle || taskRecord?.title || agent.name || taskId);
+      const taskStatus = primaryProject?.projectStatus ?? taskRecord?.status ?? 'in_progress';
+      const repos = taskRecord?.repos ?? [];
 
-        const rawSessionId = agent.sessionId?.trim() || null;
-        let matchedSnapshot: ManagedPtyStatusSnapshot | undefined;
-        if (rawSessionId) {
-          matchedSnapshot = ptyBySessionLower.get(rawSessionId.toLowerCase());
-          if (!matchedSnapshot && taskRecord) {
-            const taskSnapshots = listTaskPtySnapshots(taskId, [{ provider: agent.provider as never, id: rawSessionId }]).filter(
-              (s) => s.provider !== 'plain-shell',
-            );
-            matchedSnapshot = taskSnapshots.find((s) => s.sessionId?.trim().toLowerCase() === rawSessionId.toLowerCase());
-          }
-        } else if (!isArchived) {
-          const candidateSnapshots = [
-            ...(extraPtysByTask.get(agent.id) ?? []),
-            ...(taskId !== agent.id ? (extraPtysByTask.get(taskId) ?? []) : []),
-          ];
-          matchedSnapshot = candidateSnapshots.find(
-            (s) => s.alive && !s.sessionId?.trim() && s.ptyKey && !claimedPtyKeys.has(s.ptyKey),
+      const rawSessionId = agent.sessionId?.trim() || null;
+      let matchedSnapshot: ManagedPtyStatusSnapshot | undefined;
+      if (rawSessionId) {
+        matchedSnapshot = ptyBySessionLower.get(rawSessionId.toLowerCase());
+        if (!matchedSnapshot && taskRecord) {
+          const taskSnapshots = listTaskPtySnapshots(taskId, [{ provider: agent.provider as never, id: rawSessionId }]).filter(
+            (s) => s.provider !== 'plain-shell',
           );
+          matchedSnapshot = taskSnapshots.find((s) => s.sessionId?.trim().toLowerCase() === rawSessionId.toLowerCase());
         }
+      } else if (!isArchived) {
+        const candidateSnapshots = [
+          ...(extraPtysByTask.get(agent.id) ?? []),
+          ...(taskId !== agent.id ? (extraPtysByTask.get(taskId) ?? []) : []),
+        ];
+        matchedSnapshot = candidateSnapshots.find(
+          (s) => s.alive && !s.sessionId?.trim() && s.ptyKey && !claimedPtyKeys.has(s.ptyKey),
+        );
+      }
 
-        // Archived agents are strictly excluded unless they still own a currently alive PTY.
-        if (isArchived && !matchedSnapshot?.alive) {
-          continue;
-        }
+      // Archived agents are strictly excluded unless they still own a currently alive PTY.
+      if (isArchived && !matchedSnapshot?.alive) {
+        continue;
+      }
 
-        if (matchedSnapshot?.ptyKey) {
-          claimedPtyKeys.add(matchedSnapshot.ptyKey);
-        }
-        const effectiveSessionId = rawSessionId || matchedSnapshot?.sessionId?.trim() || null;
-        if (effectiveSessionId) {
-          coveredSessionIdsLower.add(effectiveSessionId.toLowerCase());
-        }
-        coveredTaskIds.add(taskId);
-        coveredTaskIds.add(agent.id);
-        for (const proj of boundProjects) {
-          coveredTaskIds.add(proj.projectId);
-        }
+      if (matchedSnapshot?.ptyKey) {
+        claimedPtyKeys.add(matchedSnapshot.ptyKey);
+      }
+      const effectiveSessionId = rawSessionId || matchedSnapshot?.sessionId?.trim() || null;
+      if (effectiveSessionId) {
+        coveredSessionIdsLower.add(effectiveSessionId.toLowerCase());
+      }
+      coveredTaskIds.add(taskId);
+      coveredTaskIds.add(agent.id);
+      for (const proj of boundProjects) {
+        coveredTaskIds.add(proj.projectId);
+      }
 
-        const activity =
-          (effectiveSessionId ? activityByKey.get(`${taskId}::${effectiveSessionId}`) : undefined)
-          ?? (effectiveSessionId ? activityBySessionLower.get(effectiveSessionId.toLowerCase()) : undefined)
-          ?? activityByKey.get(`${taskId}::`);
-        const avatarPokemonId = normalizeValidPokemonId(agent.avatarPokemonId);
-        const memberId = effectiveSessionId || matchedSnapshot?.ptyKey
-          ? buildGroupMemberId({
-              nodeId,
-              taskId,
-              sessionId: effectiveSessionId,
-              ptyKey: matchedSnapshot?.ptyKey,
-            })
-          : buildAgentParticipantKey(nodeId, agent.id);
-        const role: GroupMemberRole = isCoord ? 'owner' : 'member';
-
-        members.push({
-          memberId,
-          nodeId,
-          nodeName,
-          taskId,
-          taskTitle,
-          taskStatus,
-          repos,
-          sessionId: effectiveSessionId,
-          ...(matchedSnapshot?.ptyKey ? { ptyKey: matchedSnapshot.ptyKey } : {}),
-          provider: matchedSnapshot?.provider || agent.provider,
-          sessionLabel: agent.name?.trim() || null,
-          agentId: agent.id,
-          mentionId: resolveMemberMentionId({
+      const activity =
+        (effectiveSessionId ? activityByKey.get(`${taskId}::${effectiveSessionId}`) : undefined)
+        ?? (effectiveSessionId ? activityBySessionLower.get(effectiveSessionId.toLowerCase()) : undefined)
+        ?? activityByKey.get(`${taskId}::`);
+      const avatarPokemonId = normalizeValidPokemonId(agent.avatarPokemonId);
+      const memberId = effectiveSessionId || matchedSnapshot?.ptyKey
+        ? buildGroupMemberId({
             nodeId,
-            agentId: agent.id,
-            memberId,
             taskId,
             sessionId: effectiveSessionId,
-          }),
-          ...(avatarPokemonId !== null ? { avatarPokemonId } : {}),
-          role,
-          mentionHandle: buildGroupMentionHandle(taskId),
-          alive: matchedSnapshot?.alive ?? false,
-          busy: matchedSnapshot?.busy ?? false,
-          state: matchedSnapshot?.state ?? 'unknown',
-          ...(matchedSnapshot ? { userTypingActive: matchedSnapshot.userTypingActive } : {}),
-          lastMessageAt: activity?.lastMessageAt ?? null,
-          messageCount: activity?.messageCount ?? 0,
-        });
-      }
+            ptyKey: matchedSnapshot?.ptyKey,
+          })
+        : buildAgentParticipantKey(nodeId, agent.id);
+      const role: GroupMemberRole = isCoord ? 'owner' : 'member';
 
-      // Surface any live unregistered PTY not owned by an active/archived agent so active terminals remain observable.
-      for (const [taskId, snapshots] of extraPtysByTask.entries()) {
-        for (const snapshot of snapshots) {
-          if (!snapshot.alive) continue;
-          if (snapshot.ptyKey && claimedPtyKeys.has(snapshot.ptyKey)) continue;
-          const sid = snapshot.sessionId?.trim() || null;
-          if (sid) {
-            const sidLower = sid.toLowerCase();
-            if (coveredSessionIdsLower.has(sidLower) || archivedSessionIds.has(sidLower)) continue;
-            coveredSessionIdsLower.add(sidLower);
-          }
-          if (snapshot.ptyKey) claimedPtyKeys.add(snapshot.ptyKey);
-          coveredTaskIds.add(taskId);
-          const taskRecord = taskById.get(taskId);
-          const activity = activityByKey.get(`${taskId}::${sid ?? ''}`);
-          const agentMeta = avatarCache.resolveAgentMeta({ sessionId: sid, taskId }, avatarLookup);
-          const agentId = agentMeta?.id ?? null;
-          const avatarPokemonId = agentMeta ? agentMeta.avatarPokemonId : undefined;
-          const role: GroupMemberRole = taskId === OWNER_TASK_ID ? 'owner' : 'member';
-          const memberId = buildGroupMemberId({ nodeId, taskId, sessionId: sid, ptyKey: snapshot.ptyKey });
-          members.push({
-            memberId,
-            nodeId,
-            nodeName,
-            taskId,
-            taskTitle: taskId === OWNER_TASK_ID ? OWNER_DISPLAY_NAME : (taskRecord?.title || taskId),
-            taskStatus: taskRecord?.status ?? 'in_progress',
-            repos: taskRecord?.repos ?? [],
-            sessionId: sid,
-            ...(snapshot.ptyKey ? { ptyKey: snapshot.ptyKey } : {}),
-            provider: snapshot.provider,
-            sessionLabel: agentMeta?.name?.trim() || null,
-            ...(agentId ? { agentId } : {}),
-            mentionId: resolveMemberMentionId({ nodeId, agentId, memberId, taskId, sessionId: sid }),
-            ...(avatarPokemonId !== undefined ? { avatarPokemonId } : {}),
-            role,
-            mentionHandle: buildGroupMentionHandle(taskId),
-            alive: snapshot.alive,
-            busy: snapshot.busy,
-            state: snapshot.state,
-            userTypingActive: snapshot.userTypingActive,
-            lastMessageAt: activity?.lastMessageAt ?? null,
-            messageCount: activity?.messageCount ?? 0,
-          });
-        }
-      }
-
-      // Top-level active projects without any bound member or live PTY appear in `unassignedTasks`.
-      for (const task of tasks) {
-        if (task.parentId) continue;
-        if (task.status === 'archived') continue;
-        if (task.status === 'done' && !includeDone) continue;
-        if (coveredTaskIds.has(task.id)) continue;
-        const role: GroupMemberRole = task.id === OWNER_TASK_ID ? 'owner' : 'member';
-        unassignedTasks.push({
-          nodeId,
-          nodeName,
-          taskId: task.id,
-          taskTitle: task.title,
-          taskStatus: task.status,
-          repos: task.repos,
-          role,
-          mentionHandle: buildGroupMentionHandle(task.id),
-        });
-      }
-
-      return {
+      members.push({
+        memberId,
         nodeId,
         nodeName,
-        members: sortMembers(members),
-        unassignedTasks,
-      };
+        taskId,
+        taskTitle,
+        taskStatus,
+        repos,
+        sessionId: effectiveSessionId,
+        ...(matchedSnapshot?.ptyKey ? { ptyKey: matchedSnapshot.ptyKey } : {}),
+        provider: matchedSnapshot?.provider || agent.provider,
+        sessionLabel: agent.name?.trim() || null,
+        agentId: agent.id,
+        mentionId: resolveMemberMentionId({
+          nodeId,
+          agentId: agent.id,
+          memberId,
+          taskId,
+          sessionId: effectiveSessionId,
+        }),
+        ...(avatarPokemonId !== null ? { avatarPokemonId } : {}),
+        role,
+        mentionHandle: buildGroupMentionHandle(taskId),
+        alive: matchedSnapshot?.alive ?? false,
+        busy: matchedSnapshot?.busy ?? false,
+        state: matchedSnapshot?.state ?? 'unknown',
+        ...(matchedSnapshot ? { userTypingActive: matchedSnapshot.userTypingActive } : {}),
+        lastMessageAt: activity?.lastMessageAt ?? null,
+        messageCount: activity?.messageCount ?? 0,
+      });
     }
 
-    // Minimal fallback for isolated task-only unit tests where `workbench_agents` is empty.
-    const seenTaskIds = new Set<string>();
-
-    for (const task of tasks) {
-      seenTaskIds.add(task.id);
-      const role: GroupMemberRole = task.id === OWNER_TASK_ID ? 'owner' : 'member';
-      const mentionHandle = buildGroupMentionHandle(task.id);
-      const taskSnapshots = listTaskPtySnapshots(task.id, task.sessions).filter(
-        (snapshot) => snapshot.provider !== 'plain-shell',
-      );
-      const snapshotBySessionId = new Map<string, ManagedPtyStatusSnapshot>();
-      const unboundLiveSnapshots: ManagedPtyStatusSnapshot[] = [];
-
-      for (const snapshot of [...taskSnapshots, ...(extraPtysByTask.get(task.id) ?? [])]) {
-        const sid = snapshot.sessionId?.trim();
-        if (sid) {
-          const existing = snapshotBySessionId.get(sid);
-          if (!existing || (!existing.alive && snapshot.alive)) {
-            snapshotBySessionId.set(sid, snapshot);
-          }
-        } else if (snapshot.alive && snapshot.ptyKey) {
-          if (!unboundLiveSnapshots.some((item) => item.ptyKey === snapshot.ptyKey)) {
-            unboundLiveSnapshots.push(snapshot);
-          }
-        }
-      }
-
-      const hasAlivePty = [...snapshotBySessionId.values(), ...unboundLiveSnapshots].some((s) => s.alive);
-      if (task.status === 'archived' && !hasAlivePty) {
-        continue;
-      }
-      if (task.status === 'done' && !includeDone && !hasAlivePty) {
-        continue;
-      }
-
-      const taskMembers: GroupMemberRecord[] = [];
-      const seenSessionIds = new Set<string>();
-
-      for (const session of task.sessions) {
-        const sid = session.id.trim();
-        if (!sid || seenSessionIds.has(sid)) continue;
-        const snapshot = snapshotBySessionId.get(sid);
-        if (archivedSessionIds.has(sid.toLowerCase()) && !snapshot?.alive) {
-          continue;
-        }
-        seenSessionIds.add(sid);
-        const activity = activityByKey.get(`${task.id}::${sid}`);
-        const agentMeta = avatarCache.resolveAgentMeta({ sessionId: sid, taskId: task.id }, avatarLookup);
-        const agentId = agentMeta?.id ?? null;
-        const avatarPokemonId = agentMeta ? agentMeta.avatarPokemonId : undefined;
-        const memberId = buildGroupMemberId({ nodeId, taskId: task.id, sessionId: sid });
-        taskMembers.push({
-          memberId,
-          nodeId,
-          nodeName,
-          taskId: task.id,
-          taskTitle: task.title,
-          taskStatus: task.status,
-          repos: task.repos,
-          sessionId: sid,
-          ...(snapshot?.ptyKey ? { ptyKey: snapshot.ptyKey } : {}),
-          provider: snapshot?.provider || session.provider,
-          sessionLabel: session.label?.trim() || null,
-          ...(agentId ? { agentId } : {}),
-          mentionId: resolveMemberMentionId({ nodeId, agentId, memberId, taskId: task.id, sessionId: sid }),
-          ...(avatarPokemonId !== undefined ? { avatarPokemonId } : {}),
-          role,
-          mentionHandle,
-          alive: snapshot?.alive ?? false,
-          busy: snapshot?.busy ?? false,
-          state: snapshot?.state ?? 'unknown',
-          ...(snapshot ? { userTypingActive: snapshot.userTypingActive } : {}),
-          lastMessageAt: activity?.lastMessageAt ?? null,
-          messageCount: activity?.messageCount ?? 0,
-        });
-      }
-
-      for (const [sid, snapshot] of snapshotBySessionId.entries()) {
-        if (seenSessionIds.has(sid) || !snapshot.alive) continue;
-        if (archivedSessionIds.has(sid.toLowerCase()) && !snapshot.alive) continue;
-        seenSessionIds.add(sid);
-        const activity = activityByKey.get(`${task.id}::${sid}`);
-        const agentMeta = avatarCache.resolveAgentMeta({ sessionId: sid, taskId: task.id }, avatarLookup);
-        const agentId = agentMeta?.id ?? null;
-        const avatarPokemonId = agentMeta ? agentMeta.avatarPokemonId : undefined;
-        const memberId = buildGroupMemberId({ nodeId, taskId: task.id, sessionId: sid });
-        taskMembers.push({
-          memberId,
-          nodeId,
-          nodeName,
-          taskId: task.id,
-          taskTitle: task.title,
-          taskStatus: task.status,
-          repos: task.repos,
-          sessionId: sid,
-          ...(snapshot.ptyKey ? { ptyKey: snapshot.ptyKey } : {}),
-          provider: snapshot.provider,
-          sessionLabel: null,
-          ...(agentId ? { agentId } : {}),
-          mentionId: resolveMemberMentionId({ nodeId, agentId, memberId, taskId: task.id, sessionId: sid }),
-          ...(avatarPokemonId !== undefined ? { avatarPokemonId } : {}),
-          role,
-          mentionHandle,
-          alive: snapshot.alive,
-          busy: snapshot.busy,
-          state: snapshot.state,
-          userTypingActive: snapshot.userTypingActive,
-          lastMessageAt: activity?.lastMessageAt ?? null,
-          messageCount: activity?.messageCount ?? 0,
-        });
-      }
-
-      for (const snapshot of unboundLiveSnapshots) {
-        const activity = activityByKey.get(`${task.id}::`);
-        const agentMeta = avatarCache.resolveAgentMeta({ taskId: task.id }, avatarLookup);
-        const agentId = agentMeta?.id ?? null;
-        const avatarPokemonId = agentMeta ? agentMeta.avatarPokemonId : undefined;
-        const memberId = buildGroupMemberId({ nodeId, taskId: task.id, ptyKey: snapshot.ptyKey });
-        taskMembers.push({
-          memberId,
-          nodeId,
-          nodeName,
-          taskId: task.id,
-          taskTitle: task.title,
-          taskStatus: task.status,
-          repos: task.repos,
-          sessionId: null,
-          ptyKey: snapshot.ptyKey,
-          provider: snapshot.provider,
-          sessionLabel: null,
-          ...(agentId ? { agentId } : {}),
-          mentionId: resolveMemberMentionId({ nodeId, agentId, memberId, taskId: task.id, sessionId: null }),
-          ...(avatarPokemonId !== undefined ? { avatarPokemonId } : {}),
-          role,
-          mentionHandle,
-          alive: snapshot.alive,
-          busy: snapshot.busy,
-          state: snapshot.state,
-          userTypingActive: snapshot.userTypingActive,
-          lastMessageAt: activity?.lastMessageAt ?? null,
-          messageCount: activity?.messageCount ?? 0,
-        });
-      }
-
-      if (taskMembers.length === 0) {
-        if (!task.parentId) {
-          unassignedTasks.push({
-            nodeId,
-            nodeName,
-            taskId: task.id,
-            taskTitle: task.title,
-            taskStatus: task.status,
-            repos: task.repos,
-            role,
-            mentionHandle,
-          });
-        }
-      } else {
-        members.push(...taskMembers);
-      }
-    }
-
+    // Surface any live unregistered PTY not owned by an active/archived agent so active terminals remain observable.
     for (const [taskId, snapshots] of extraPtysByTask.entries()) {
-      if (seenTaskIds.has(taskId)) continue;
       for (const snapshot of snapshots) {
         if (!snapshot.alive) continue;
+        if (snapshot.ptyKey && claimedPtyKeys.has(snapshot.ptyKey)) continue;
         const sid = snapshot.sessionId?.trim() || null;
+        if (sid) {
+          const sidLower = sid.toLowerCase();
+          if (coveredSessionIdsLower.has(sidLower) || archivedSessionIds.has(sidLower)) continue;
+          coveredSessionIdsLower.add(sidLower);
+        }
+        if (snapshot.ptyKey) claimedPtyKeys.add(snapshot.ptyKey);
+        coveredTaskIds.add(taskId);
+        const taskRecord = taskById.get(taskId);
         const activity = activityByKey.get(`${taskId}::${sid ?? ''}`);
         const agentMeta = avatarCache.resolveAgentMeta({ sessionId: sid, taskId }, avatarLookup);
         const agentId = agentMeta?.id ?? null;
@@ -580,13 +351,13 @@ export function createGroupMembersService(dependencies: GroupMembersServiceDepen
           nodeId,
           nodeName,
           taskId,
-          taskTitle: taskId === OWNER_TASK_ID ? OWNER_DISPLAY_NAME : taskId,
-          taskStatus: 'in_progress',
-          repos: [],
+          taskTitle: taskId === OWNER_TASK_ID ? OWNER_DISPLAY_NAME : (taskRecord?.title || taskId),
+          taskStatus: taskRecord?.status ?? 'in_progress',
+          repos: taskRecord?.repos ?? [],
           sessionId: sid,
           ...(snapshot.ptyKey ? { ptyKey: snapshot.ptyKey } : {}),
           provider: snapshot.provider,
-          sessionLabel: null,
+          sessionLabel: agentMeta?.name?.trim() || null,
           ...(agentId ? { agentId } : {}),
           mentionId: resolveMemberMentionId({ nodeId, agentId, memberId, taskId, sessionId: sid }),
           ...(avatarPokemonId !== undefined ? { avatarPokemonId } : {}),
@@ -600,6 +371,25 @@ export function createGroupMembersService(dependencies: GroupMembersServiceDepen
           messageCount: activity?.messageCount ?? 0,
         });
       }
+    }
+
+    // Top-level active projects without any bound member or live PTY appear in `unassignedTasks`.
+    for (const task of tasks) {
+      if (task.parentId) continue;
+      if (task.status === 'archived') continue;
+      if (task.status === 'done' && !includeDone) continue;
+      if (coveredTaskIds.has(task.id)) continue;
+      const role: GroupMemberRole = task.id === OWNER_TASK_ID ? 'owner' : 'member';
+      unassignedTasks.push({
+        nodeId,
+        nodeName,
+        taskId: task.id,
+        taskTitle: task.title,
+        taskStatus: task.status,
+        repos: task.repos,
+        role,
+        mentionHandle: buildGroupMentionHandle(task.id),
+      });
     }
 
     return {

@@ -12,7 +12,6 @@ import {
 } from '@/modules/agents/pokemon-persona.js';
 import {
   workbenchAgentsDb,
-  workbenchTasksDb,
   type WorkbenchAgentsRepository,
   type WorkbenchTasksRepository,
 } from '@/modules/database/index.js';
@@ -201,12 +200,10 @@ export type AgentWorkspaceFileItem = {
   updatedAt: string;
 };
 
-export type LegacySessionsBackfillResult = {
+export type StartupCoordinatorResult = {
   createdAgentIds: string[];
-  skippedSessionIds: string[];
-  boundMemberships: number;
   createdWorkspaceFiles: string[];
-  syncedPersonaAgentIds?: string[];
+  syncedPersonaAgentIds: string[];
 };
 
 export type AgentsServiceOptions = {
@@ -706,7 +703,6 @@ export function createAgentsService(options: AgentsServiceOptions) {
   const workbenchRoot = path.resolve(options.workbenchRoot);
   const agentsRoot = path.join(workbenchRoot, 'agents');
   const agentsRepository = options.agentsRepository ?? workbenchAgentsDb;
-  const tasksRepository = options.tasksRepository ?? workbenchTasksDb;
   const nodesService = options.nodesService;
   const nodeId = options.nodeId?.trim() || LOCAL_NODE_ID;
   const nodeName = options.nodeName?.trim() || getLocalMachineName();
@@ -1034,24 +1030,19 @@ export function createAgentsService(options: AgentsServiceOptions) {
   };
 
   /**
-   * Startup bootstrap (v2.5.0 SSOT): ensures this node has at least one active local coordinator
+   * Startup bootstrap (v2.6.0 SSOT): ensures this node has at least one active local coordinator
    * (`role: '总控'`) and idempotently backfills Pokémon persona sections in `AGENTS.md` for existing
-   * active agents with a bound partner. Never scans `workbench_task_sessions` or clones ghost agents.
+   * active agents with a bound partner.
    */
-  const ensureStartupCoordinator = async (): Promise<LegacySessionsBackfillResult> => {
+  const ensureStartupCoordinator = async (): Promise<StartupCoordinatorResult> => {
     const ensuredCoordinator = await ensureLocalCoordinatorAgent();
     const personaSync = await syncExistingAgentsPokemonPersonas();
     return {
       createdAgentIds: ensuredCoordinator.created ? [ensuredCoordinator.agent.id] : [],
-      skippedSessionIds: [],
-      boundMemberships: 0,
       createdWorkspaceFiles: ensuredCoordinator.createdWorkspaceFiles,
       syncedPersonaAgentIds: personaSync.syncedAgentIds,
     };
   };
-
-  /** Backward-compatible startup alias pointing to `ensureStartupCoordinator`. */
-  const backfillLegacySessions = ensureStartupCoordinator;
 
   const listAgents = async (queryOptions: ListAgentsQueryOptions = {}): Promise<ListAgentsPayload> => {
     const scope = queryOptions.scope === 'all' ? 'all' : 'local';
@@ -1518,21 +1509,6 @@ export function createAgentsService(options: AgentsServiceOptions) {
       } catch {
         // Best-effort PTY stop must not block clearing the stale session binding.
       }
-
-      const prevLower = previousSessionId.toLowerCase();
-      try {
-        const allTasks = tasksRepository.listTasks({ nodeId: existing.nodeId, includeArchived: true });
-        for (const task of allTasks) {
-          const filtered = task.sessions.filter(
-            (s) => !(s.id.trim().toLowerCase() === prevLower && s.provider === existing.provider),
-          );
-          if (filtered.length !== task.sessions.length) {
-            tasksRepository.updateTask(task.id, { sessions: filtered }, existing.nodeId);
-          }
-        }
-      } catch {
-        // Best-effort task session cleanup; continue clearing agent session_id.
-      }
     }
 
     agentsRepository.updateAgent(safeId, {
@@ -1787,7 +1763,6 @@ export function createAgentsService(options: AgentsServiceOptions) {
     listAvailableProviders,
     ensureLocalCoordinatorAgent,
     ensureStartupCoordinator,
-    backfillLegacySessions,
     syncExistingAgentsPokemonPersonas,
     listAgents,
     readAgent,

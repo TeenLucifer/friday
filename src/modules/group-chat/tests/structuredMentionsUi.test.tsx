@@ -507,13 +507,13 @@ test('multi-machine sessionless remote Friday appears in DM picker, DM list, and
     ['local', 'node-linux', 'node-win'],
   );
 
-  // DM list shows WIN badge on remote Win Friday DM row.
+  // DM list shows WIN badge on remote Win Friday DM row (active empty DM appears temporarily while selected).
   const winDmChannel = TEST_CHANNELS[2];
   render(
     <>
       <GroupChatChannelSidebar
         channels={[TEST_CHANNELS[0], winDmChannel]}
-        activeChannelId="group"
+        activeChannelId={winDmChannel.id}
         members={PEER_MEMBERS}
         unassignedTasks={[]}
         nodes={PEER_NODES}

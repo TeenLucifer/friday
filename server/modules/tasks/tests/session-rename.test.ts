@@ -8,7 +8,11 @@ import { test } from 'node:test';
 import Database from 'better-sqlite3';
 import express from 'express';
 
-import { createWorkbenchTasksRepository } from '@/modules/database/index.js';
+import {
+  createWorkbenchAgentsRepository,
+  createWorkbenchTasksRepository,
+  WORKBENCH_AGENTS_TABLES_SCHEMA_SQL,
+} from '@/modules/database/index.js';
 import {
   escapePbtxtString,
   syncNativeSessionTitle,
@@ -211,7 +215,7 @@ test('syncNativeSessionTitle degrades gracefully when underlying directories or 
   }
 });
 
-test('tasks service and PATCH /api/tasks/:taskId/sessions/:sessionId persist label, clear label, match provider, and validate errors', async () => {
+test('tasks service and PATCH /api/tasks/:taskId/sessions/:sessionId resolve agents SSOT, sync native CLI titles, retire POST/DELETE sessions routes, and validate errors', async () => {
   const root = createTempWorkbench();
   const agyDataDir = path.join(root, '.agy-test');
   fs.mkdirSync(path.join(agyDataDir, 'annotations'), { recursive: true });
@@ -228,15 +232,17 @@ test('tasks service and PATCH /api/tasks/:taskId/sessions/:sessionId persist lab
       PRIMARY KEY (node_id, id)
     );
     CREATE TABLE workbench_task_repos (node_id TEXT NOT NULL DEFAULT 'local', task_id TEXT NOT NULL, repo_name TEXT NOT NULL, PRIMARY KEY (node_id, task_id, repo_name));
-    CREATE TABLE workbench_task_sessions (node_id TEXT NOT NULL DEFAULT 'local', task_id TEXT NOT NULL, provider TEXT NOT NULL, session_id TEXT NOT NULL, label TEXT, created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY (node_id, task_id, provider, session_id));
     CREATE TABLE workbench_task_checklist (id INTEGER PRIMARY KEY AUTOINCREMENT, node_id TEXT NOT NULL DEFAULT 'local', task_id TEXT NOT NULL, text TEXT NOT NULL, done INTEGER NOT NULL DEFAULT 0, sort_order INTEGER NOT NULL DEFAULT 0, created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP);
     CREATE TABLE workbench_task_artifacts (id INTEGER PRIMARY KEY AUTOINCREMENT, node_id TEXT NOT NULL DEFAULT 'local', task_id TEXT NOT NULL, path TEXT NOT NULL, label TEXT NOT NULL DEFAULT '', created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP);
+    ${WORKBENCH_AGENTS_TABLES_SCHEMA_SQL}
   `);
   const repository = createWorkbenchTasksRepository(() => db);
+  const agentsRepository = createWorkbenchAgentsRepository(() => db);
 
   const service = createTasksService({
     workbenchRoot: root,
     repository,
+    agentsRepository,
     broadcast: () => undefined,
     ensureWorkbenchProject: () => 'proj-wb',
     resolveRepoProjectId: () => null,
@@ -249,16 +255,43 @@ test('tasks service and PATCH /api/tasks/:taskId/sessions/:sessionId persist lab
   const server = await startRouterServer(createTasksRouter(service));
 
   try {
+    agentsRepository.createAgent({
+      id: 'agy-rename-agent',
+      name: 'AGY 员工',
+      role: '工程全栈',
+      provider: 'agy',
+      sessionId: 'shared-id',
+      workspaceDir: path.join(root, 'agents', 'agy-rename-agent'),
+      launchCwd: path.join(root, 'agents', 'agy-rename-agent'),
+    });
+    agentsRepository.createAgent({
+      id: 'codex-rename-agent',
+      name: 'Codex 员工',
+      role: '工程全栈',
+      provider: 'codex',
+      sessionId: 'shared-id',
+      workspaceDir: path.join(root, 'agents', 'codex-rename-agent'),
+      launchCwd: path.join(root, 'agents', 'codex-rename-agent'),
+    });
+
     await service.createTask({
       id: 'rename-demo',
       title: '改名测试任务',
-      sessions: [
-        { provider: 'agy', id: 'shared-id', label: 'AGY 旧标题' },
-        { provider: 'codex', id: 'shared-id', label: 'Codex 旧标题' },
-      ],
     });
 
-    // 1. Rename AGY session by exact provider match -> persists task.yaml + syncs pbtxt.
+    // 0. Retired legacy routes POST/DELETE /:taskId/sessions return 404.
+    const postLegacyRes = await fetch(`${server.baseUrl}/api/tasks/rename-demo/sessions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ provider: 'agy', id: 'shared-id', label: 'old' }),
+    });
+    assert.equal(postLegacyRes.status, 404);
+    const deleteLegacyRes = await fetch(`${server.baseUrl}/api/tasks/rename-demo/sessions/shared-id?provider=agy`, {
+      method: 'DELETE',
+    });
+    assert.equal(deleteLegacyRes.status, 404);
+
+    // 1. Rename AGY session by exact provider match -> syncs pbtxt without touching workbench_task_sessions.
     const renameAgyRes = await fetch(`${server.baseUrl}/api/tasks/rename-demo/sessions/shared-id`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
@@ -266,18 +299,18 @@ test('tasks service and PATCH /api/tasks/:taskId/sessions/:sessionId persist lab
     });
     assert.equal(renameAgyRes.status, 200);
     const renameAgyJson = await renameAgyRes.json() as {
-      task: { sessions: Array<{ provider: string; id: string; label?: string }> };
+      task: { id: string; sessions: unknown[] };
       nativeSync: { attempted: boolean; synced: boolean; provider: string };
     };
-    assert.equal(renameAgyJson.task.sessions.find((s) => s.provider === 'agy')?.label, 'AGY 新标题');
-    assert.equal(renameAgyJson.task.sessions.find((s) => s.provider === 'codex')?.label, 'Codex 旧标题');
+    assert.equal(renameAgyJson.task.id, 'rename-demo');
+    assert.deepEqual(renameAgyJson.task.sessions, []);
     assert.deepEqual(renameAgyJson.nativeSync, { attempted: true, synced: true, provider: 'agy' });
     assert.equal(
       fs.readFileSync(path.join(agyDataDir, 'annotations', 'shared-id.pbtxt'), 'utf8'),
       'title: "AGY 新标题"\n',
     );
 
-    // 2. Rename Codex session when ~/.codex is missing -> still returns 200 and persists task.yaml with nativeSync.synced=false.
+    // 2. Rename Codex session when ~/.codex is missing -> still returns 200 with nativeSync.synced=false.
     const renameCodexRes = await fetch(`${server.baseUrl}/api/tasks/rename-demo/sessions/shared-id`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
@@ -285,16 +318,16 @@ test('tasks service and PATCH /api/tasks/:taskId/sessions/:sessionId persist lab
     });
     assert.equal(renameCodexRes.status, 200);
     const renameCodexJson = await renameCodexRes.json() as {
-      task: { sessions: Array<{ provider: string; id: string; label?: string }> };
+      task: { id: string };
       nativeSync: { attempted: boolean; synced: boolean; provider: string; error?: string };
     };
-    assert.equal(renameCodexJson.task.sessions.find((s) => s.provider === 'codex')?.label, 'Codex 新标题');
+    assert.equal(renameCodexJson.task.id, 'rename-demo');
     assert.equal(renameCodexJson.nativeSync.attempted, true);
     assert.equal(renameCodexJson.nativeSync.synced, false);
     assert.equal(renameCodexJson.nativeSync.provider, 'codex');
     assert.ok(renameCodexJson.nativeSync.error);
 
-    // 3. Clear AGY session label -> removes label from task.yaml and removes title line from pbtxt.
+    // 3. Clear AGY session label -> removes title line from pbtxt.
     const clearAgyRes = await fetch(`${server.baseUrl}/api/tasks/rename-demo/sessions/shared-id`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
@@ -302,13 +335,9 @@ test('tasks service and PATCH /api/tasks/:taskId/sessions/:sessionId persist lab
     });
     assert.equal(clearAgyRes.status, 200);
     const clearAgyJson = await clearAgyRes.json() as {
-      task: { sessions: Array<{ provider: string; id: string; label?: string }> };
       nativeSync: { attempted: boolean; synced: boolean; provider: string };
     };
-    assert.equal(clearAgyJson.task.sessions.find((s) => s.provider === 'agy')?.label, undefined);
     assert.equal(clearAgyJson.nativeSync.synced, true);
-    const rereadAfterClear = await service.readTask('rename-demo');
-    assert.equal(rereadAfterClear?.sessions.find((s) => s.provider === 'agy')?.label, undefined);
     assert.equal(fs.readFileSync(path.join(agyDataDir, 'annotations', 'shared-id.pbtxt'), 'utf8'), '');
 
     // 4. Route validation checks (400 / 404).

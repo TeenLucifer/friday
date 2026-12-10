@@ -269,9 +269,7 @@ vi.mock('@/modules/tasks/context/TasksContext', () => ({
     refreshTasks: vi.fn(),
     createTask: vi.fn(),
     updateTask: vi.fn(),
-    bindSession: vi.fn(),
     renameSession: vi.fn(),
-    unbindSession: vi.fn(),
     deleteTask: vi.fn(),
     workspaceActions: {
       openKanban: vi.fn(),

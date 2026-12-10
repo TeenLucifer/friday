@@ -2,12 +2,10 @@ import type { Database } from 'better-sqlite3';
 
 import { getConnection } from '@/modules/database/connection.js';
 import type {
-  LLMProvider,
   WorkbenchTaskArtifact,
   WorkbenchTaskChecklistItem,
   WorkbenchTaskDbRecord,
   WorkbenchTaskPriority,
-  WorkbenchTaskSessionBindingRecord,
   WorkbenchTaskStatus,
 } from '@/shared/types.js';
 
@@ -33,15 +31,6 @@ type TaskRow = {
 type RepoRow = {
   task_id: string;
   repo_name: string;
-};
-
-type SessionRow = {
-  task_id: string;
-  provider: string;
-  session_id: string;
-  label: string | null;
-  created_at: string;
-  updated_at: string;
 };
 
 type ChecklistRow = {
@@ -76,7 +65,6 @@ export type CreateWorkbenchTaskDbInput = {
   assigneeAgentId?: string | null;
   taskDir: string;
   repos?: string[];
-  sessions?: WorkbenchTaskSessionBindingRecord[];
   checklistItems?: Array<{ text: string; done?: boolean; sortOrder?: number }>;
   artifacts?: Array<{ path: string; label?: string }>;
   createdAt?: string;
@@ -95,7 +83,6 @@ export type UpdateWorkbenchTaskDbPatch = {
   assigneeAgentId?: string | null;
   taskDir?: string;
   repos?: string[];
-  sessions?: WorkbenchTaskSessionBindingRecord[];
   updatedAt?: string;
 };
 
@@ -115,7 +102,6 @@ function normalizeNodeId(nodeId?: string): string {
 function hydrateTaskRow(
   row: TaskRow,
   repos: string[],
-  sessions: WorkbenchTaskSessionBindingRecord[],
   checklistItems: WorkbenchTaskChecklistItem[],
   artifacts: WorkbenchTaskArtifact[],
 ): WorkbenchTaskDbRecord {
@@ -134,7 +120,7 @@ function hydrateTaskRow(
     assigneeAgentId: row.assignee_agent_id ?? null,
     taskDir: row.task_dir,
     repos,
-    sessions,
+    sessions: [],
     checklist: { done, total: checklistItems.length },
     checklistItems,
     artifacts,
@@ -148,7 +134,7 @@ const SQLITE_IN_CHUNK_SIZE = 500;
 
 /**
  * Creates a SQLite repository for `workbench_tasks`, `workbench_task_repos`,
- * `workbench_task_sessions`, `workbench_task_checklist`, and `workbench_task_artifacts`.
+ * `workbench_task_checklist`, and `workbench_task_artifacts`.
  */
 export function createWorkbenchTasksRepository(resolveDb: () => Database = getConnection) {
   const hasAvatarColumn = (db: Database): boolean => {
@@ -197,7 +183,6 @@ export function createWorkbenchTasksRepository(resolveDb: () => Database = getCo
     if (taskIds !== null && taskIds.length === 0) {
       return {
         reposByTask: new Map<string, string[]>(),
-        sessionsByTask: new Map<string, WorkbenchTaskSessionBindingRecord[]>(),
         checklistByTask: new Map<string, WorkbenchTaskChecklistItem[]>(),
         artifactsByTask: new Map<string, WorkbenchTaskArtifact[]>(),
       };
@@ -212,16 +197,6 @@ export function createWorkbenchTasksRepository(resolveDb: () => Database = getCo
           taskIds,
         )
       : (db.prepare('SELECT task_id, repo_name FROM workbench_task_repos WHERE node_id = ? ORDER BY rowid ASC').all(nodeId) as RepoRow[]);
-
-    const sessionRows = taskIds
-      ? queryChildTableForTasks<SessionRow>(
-          db,
-          'SELECT task_id, provider, session_id, label, created_at, updated_at FROM workbench_task_sessions',
-          'ORDER BY created_at ASC, rowid ASC',
-          nodeId,
-          taskIds,
-        )
-      : (db.prepare('SELECT task_id, provider, session_id, label, created_at, updated_at FROM workbench_task_sessions WHERE node_id = ? ORDER BY created_at ASC, rowid ASC').all(nodeId) as SessionRow[]);
 
     const checklistRows = taskIds
       ? queryChildTableForTasks<ChecklistRow>(
@@ -250,17 +225,6 @@ export function createWorkbenchTasksRepository(resolveDb: () => Database = getCo
       reposByTask.set(r.task_id, list);
     }
 
-    const sessionsByTask = new Map<string, WorkbenchTaskSessionBindingRecord[]>();
-    for (const s of sessionRows) {
-      const list = sessionsByTask.get(s.task_id) ?? [];
-      list.push({
-        provider: s.provider as LLMProvider,
-        id: s.session_id,
-        ...(s.label ? { label: s.label } : {}),
-      });
-      sessionsByTask.set(s.task_id, list);
-    }
-
     const checklistByTask = new Map<string, WorkbenchTaskChecklistItem[]>();
     for (const c of checklistRows) {
       const list = checklistByTask.get(c.task_id) ?? [];
@@ -287,7 +251,7 @@ export function createWorkbenchTasksRepository(resolveDb: () => Database = getCo
       artifactsByTask.set(a.task_id, list);
     }
 
-    return { reposByTask, sessionsByTask, checklistByTask, artifactsByTask };
+    return { reposByTask, checklistByTask, artifactsByTask };
   };
 
   const hasTask = (id: string, nodeId?: string): boolean => {
@@ -306,11 +270,10 @@ export function createWorkbenchTasksRepository(resolveDb: () => Database = getCo
       .get(nId, id) as TaskRow | undefined;
     if (!row) return null;
 
-    const { reposByTask, sessionsByTask, checklistByTask, artifactsByTask } = loadChildrenForNode(db, nId, id);
+    const { reposByTask, checklistByTask, artifactsByTask } = loadChildrenForNode(db, nId, id);
     return hydrateTaskRow(
       row,
       reposByTask.get(id) ?? [],
-      sessionsByTask.get(id) ?? [],
       checklistByTask.get(id) ?? [],
       artifactsByTask.get(id) ?? [],
     );
@@ -354,7 +317,7 @@ export function createWorkbenchTasksRepository(resolveDb: () => Database = getCo
       .all(...params) as TaskRow[];
     if (rows.length === 0) return [];
 
-    const { reposByTask, sessionsByTask, checklistByTask, artifactsByTask } = loadChildrenForNode(
+    const { reposByTask, checklistByTask, artifactsByTask } = loadChildrenForNode(
       db,
       nId,
       rows.map((row) => row.id),
@@ -363,7 +326,6 @@ export function createWorkbenchTasksRepository(resolveDb: () => Database = getCo
       hydrateTaskRow(
         row,
         reposByTask.get(row.id) ?? [],
-        sessionsByTask.get(row.id) ?? [],
         checklistByTask.get(row.id) ?? [],
         artifactsByTask.get(row.id) ?? [],
       ),
@@ -377,32 +339,6 @@ export function createWorkbenchTasksRepository(resolveDb: () => Database = getCo
     );
     for (const repo of repos) {
       insertRepo.run(nodeId, taskId, repo);
-    }
-  };
-
-  const replaceSessions = (
-    db: Database,
-    nodeId: string,
-    taskId: string,
-    sessions: WorkbenchTaskSessionBindingRecord[],
-    timestamp: string,
-  ): void => {
-    db.prepare('DELETE FROM workbench_task_sessions WHERE node_id = ? AND task_id = ?').run(nodeId, taskId);
-    const insertSession = db.prepare(`
-      INSERT OR REPLACE INTO workbench_task_sessions (
-        node_id, task_id, provider, session_id, label, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?)
-    `);
-    for (const session of sessions) {
-      insertSession.run(
-        nodeId,
-        taskId,
-        session.provider,
-        session.id,
-        session.label?.trim() || null,
-        timestamp,
-        timestamp,
-      );
     }
   };
 
@@ -461,9 +397,6 @@ export function createWorkbenchTasksRepository(resolveDb: () => Database = getCo
 
       if (input.repos && input.repos.length > 0) {
         replaceRepos(db, nId, input.id, input.repos);
-      }
-      if (input.sessions && input.sessions.length > 0) {
-        replaceSessions(db, nId, input.id, input.sessions, createdAt);
       }
       if (input.checklistItems && input.checklistItems.length > 0) {
         const insertItem = db.prepare(`
@@ -578,9 +511,6 @@ export function createWorkbenchTasksRepository(resolveDb: () => Database = getCo
 
       if (patch.repos !== undefined) {
         replaceRepos(db, nId, id, patch.repos);
-      }
-      if (patch.sessions !== undefined) {
-        replaceSessions(db, nId, id, patch.sessions, updatedAt);
       }
     });
 

@@ -331,16 +331,24 @@ function isOwnerParticipant(participant: GroupChannelParticipant): boolean {
   return participant.kind === 'owner' || participant.taskId === '_friday';
 }
 
+function extractAgentIdFromKey(key?: string | null): string | null {
+  const trimmed = key?.trim() || '';
+  if (!trimmed.startsWith('agent:')) return null;
+  const parts = trimmed.split(':');
+  return parts.length === 3 && parts[2]?.trim() ? parts[2].trim() : null;
+}
+
 function resolveParticipantDisplayName(
   participant: GroupChannelParticipant,
   agentAvatarIndex?: AgentAvatarIndex | null,
 ): string {
   const isOwner = isOwnerParticipant(participant);
   const pWithMeta = participant as ParticipantWithAgentMeta;
+  const resolvedAgentId = pWithMeta.agentId?.trim() || extractAgentIdFromKey(participant.key);
   const authMeta = lookupAuthoritativeAgentMeta(
     {
       nodeId: participant.nodeId,
-      agentId: pWithMeta.agentId,
+      agentId: resolvedAgentId,
       taskId: isOwner ? '_friday' : participant.taskId,
       sessionId: participant.sessionId,
     },
@@ -526,13 +534,20 @@ export function resolveChannelDisplay(
     };
   }
 
-  // Fallback when participants list is empty: strip redundant leading prefixes from raw title.
-  const stripped = channel.title
+  // Fallback when participants list is empty: strip redundant leading prefixes (`我 ↔`, `<user> ↔`, `星期五 ↔`) from raw title.
+  const userLabel = channel.participants.find((p) => p.kind === 'user')?.label?.trim() || '';
+  let stripped = channel.title
     .trim()
     .replace(/^我\s*↔\s*/, '')
     .replace(/^星期五\s*↔\s*/, '')
     .replace(/\s*↔\s*星期五$/, '')
     .trim();
+  if (userLabel && stripped.startsWith(`${userLabel}`)) {
+    const afterUser = stripped.slice(userLabel.length).replace(/^\s*↔\s*/, '').trim();
+    if (afterUser && afterUser !== stripped) {
+      stripped = afterUser;
+    }
+  }
 
   return {
     title: stripped || channel.title,

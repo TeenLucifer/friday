@@ -4,12 +4,14 @@ import https from 'node:https';
 import type { WorkbenchAgentsRepository } from '@/modules/database/index.js';
 import {
   DEFAULT_USER_DISPLAY_NAME,
+  formatDmChannelTitle,
   isCoordinatorAgentId,
   OWNER_TASK_ID,
 } from '@/modules/group-chat/channel-addressing.js';
 import { LOCAL_NODE_ID, type StoredRemoteNode } from '@/modules/nodes/index.js';
 import type {
   GroupChannelParticipant,
+  GroupChannelRecord,
   GroupChannelSummary,
   GroupMemberRecord,
   GroupMessageRecord,
@@ -220,9 +222,12 @@ export function createRemoteAvatarCache(dependencies: RemoteAvatarCacheDependenc
       );
       const id = member.agentId?.trim() || member.taskId?.trim();
       if (!id) continue;
-      if (avatarId === null && member.role !== 'owner' && !member.agentId?.trim()) continue;
+      const memberDisplayName = member.sessionLabel?.trim() || '';
+      const authoritativeName = memberDisplayName && memberDisplayName !== id ? memberDisplayName : null;
+      if (avatarId === null && !authoritativeName && member.role !== 'owner' && !member.agentId?.trim()) continue;
       upsertRemoteAgentAvatarCacheRecord(canonicalNodeId, {
         id,
+        name: authoritativeName,
         role: member.role === 'owner' ? '总控' : undefined,
         sessionId: member.sessionId?.trim() || null,
         avatarPokemonId: avatarId,
@@ -241,10 +246,13 @@ export function createRemoteAvatarCache(dependencies: RemoteAvatarCacheDependenc
       const cleanId = p.agentId?.trim() || p.taskId?.trim() || '';
       if (!cleanId) continue;
       const avatarId = normalizeValidPokemonId(p.avatarPokemonId);
-      if (avatarId === null && !p.label?.trim() && !p.sessionId?.trim() && p.kind !== 'owner') continue;
+      const rawLabel = p.label?.trim() || '';
+      // Avoid clobbering an already-cached human-readable name with a raw agentId fallback.
+      const meaningfulName = rawLabel && rawLabel !== cleanId ? rawLabel : null;
+      if (avatarId === null && !meaningfulName && !p.sessionId?.trim() && p.kind !== 'owner') continue;
       upsertRemoteAgentAvatarCacheRecord(sourceNodeId, {
         id: cleanId,
-        name: p.label?.trim() || null,
+        name: meaningfulName,
         role: p.kind === 'owner' || p.taskId === OWNER_TASK_ID ? '总控' : undefined,
         sessionId: p.sessionId?.trim() || null,
         avatarPokemonId: avatarId,
@@ -405,10 +413,10 @@ export function createRemoteAvatarCache(dependencies: RemoteAvatarCacheDependenc
     return entry ? entry.avatarPokemonId : undefined;
   };
 
-  const hydrateChannelParticipantAvatars = (
-    channel: GroupChannelSummary,
+  const hydrateChannelParticipantAvatars = <T extends GroupChannelRecord>(
+    channel: T,
     lookup: AgentAvatarLookup,
-  ): GroupChannelSummary => {
+  ): T => {
     let changed = false;
     const userDisplayName = resolveUserDisplayName();
     const participants = channel.participants.map((participant) => {
@@ -432,15 +440,20 @@ export function createRemoteAvatarCache(dependencies: RemoteAvatarCacheDependenc
       if (!meta) return participant;
 
       const nextAvatar = meta.avatarPokemonId;
-      const nextSessionId = !participant.sessionId?.trim() && meta.sessionId
-        ? meta.sessionId
-        : participant.sessionId;
+      const nextAgentId = !participant.agentId?.trim() && meta.id
+        ? meta.id
+        : participant.agentId;
+      const nextSessionId =
+        meta.sessionId && (!participant.sessionId?.trim() || participant.key.startsWith('agent:'))
+          ? meta.sessionId
+          : participant.sessionId;
       const authoritativeName = meta.name?.trim() || '';
       const nextLabel = authoritativeName || participant.label;
       const nextSessionLabel = authoritativeName || participant.sessionLabel;
 
       if (
         nextAvatar === participant.avatarPokemonId
+        && nextAgentId === participant.agentId
         && nextSessionId === participant.sessionId
         && nextLabel === participant.label
         && nextSessionLabel === participant.sessionLabel
@@ -451,41 +464,61 @@ export function createRemoteAvatarCache(dependencies: RemoteAvatarCacheDependenc
       return {
         ...participant,
         avatarPokemonId: nextAvatar,
+        ...(nextAgentId !== undefined ? { agentId: nextAgentId } : {}),
         ...(nextSessionId !== undefined ? { sessionId: nextSessionId } : {}),
         ...(nextLabel !== undefined ? { label: nextLabel } : {}),
         ...(nextSessionLabel !== undefined ? { sessionLabel: nextSessionLabel } : {}),
       };
     });
-    let nextLastSenderName = channel.lastSenderName;
-    if (channel.lastSenderType === 'user') {
-      if (userDisplayName) {
+
+    // Dynamically synthesize DM titles from authoritative participant labels so stale static titles
+    // like `我 ↔ 星期五 · high` never linger after user or agent renames.
+    let nextTitle = channel.title;
+    if (channel.kind === 'dm' && participants.length >= 2) {
+      const synthesizedTitle = formatDmChannelTitle(participants);
+      if (synthesizedTitle && synthesizedTitle !== channel.title) {
+        nextTitle = synthesizedTitle;
+        changed = true;
+      }
+    }
+
+    if ('lastSenderName' in channel) {
+      const summary = channel as T & GroupChannelSummary;
+      let nextLastSenderName = summary.lastSenderName;
+      if (summary.lastSenderType === 'user') {
+        if (userDisplayName) {
+          nextLastSenderName = userDisplayName;
+        }
+      } else if (summary.lastSenderType === 'member' || summary.lastSenderType === 'owner') {
+        const lastSenderMeta = resolveAgentMeta(
+          {
+            nodeId: summary.lastSenderNodeId,
+            agentId: summary.lastSenderAgentId,
+            sessionId: summary.lastSenderSessionId,
+            taskId: summary.lastSenderType === 'owner' ? OWNER_TASK_ID : summary.lastSenderTaskId,
+          },
+          lookup,
+        );
+        const authoritativeLastSenderName = lastSenderMeta?.name?.trim() || '';
+        if (authoritativeLastSenderName) {
+          nextLastSenderName = authoritativeLastSenderName;
+        }
+      } else if (
+        !summary.lastSenderType
+        && summary.lastSenderName === DEFAULT_USER_DISPLAY_NAME
+        && userDisplayName !== DEFAULT_USER_DISPLAY_NAME
+      ) {
         nextLastSenderName = userDisplayName;
       }
-    } else if (channel.lastSenderType === 'member' || channel.lastSenderType === 'owner') {
-      const lastSenderMeta = resolveAgentMeta(
-        {
-          nodeId: channel.lastSenderNodeId,
-          agentId: channel.lastSenderAgentId,
-          sessionId: channel.lastSenderSessionId,
-          taskId: channel.lastSenderType === 'owner' ? OWNER_TASK_ID : channel.lastSenderTaskId,
-        },
-        lookup,
-      );
-      const authoritativeLastSenderName = lastSenderMeta?.name?.trim() || '';
-      if (authoritativeLastSenderName) {
-        nextLastSenderName = authoritativeLastSenderName;
+      if (nextLastSenderName !== summary.lastSenderName) {
+        changed = true;
       }
-    } else if (
-      !channel.lastSenderType
-      && channel.lastSenderName === DEFAULT_USER_DISPLAY_NAME
-      && userDisplayName !== DEFAULT_USER_DISPLAY_NAME
-    ) {
-      nextLastSenderName = userDisplayName;
+      return changed
+        ? ({ ...channel, title: nextTitle, participants, lastSenderName: nextLastSenderName } as T)
+        : channel;
     }
-    if (nextLastSenderName !== channel.lastSenderName) {
-      changed = true;
-    }
-    return changed ? { ...channel, participants, lastSenderName: nextLastSenderName } : channel;
+
+    return changed ? ({ ...channel, title: nextTitle, participants } as T) : channel;
   };
 
   const hydrateMessageAvatar = (

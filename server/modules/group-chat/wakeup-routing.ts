@@ -263,6 +263,8 @@ export function resolveDmWakeTargets(options: {
   targetNodeId?: string;
   targetSessionId?: string;
   mentionsNormalizedToLocal?: boolean;
+  /** Optional authoritative agent -> live sessionId resolver (`null` = agent currently sessionless, `undefined` = unknown). */
+  resolveAgentSessionId?: (agentId: string) => string | null | undefined;
 }): DmWakeTarget[] {
   const {
     message,
@@ -272,6 +274,7 @@ export function resolveDmWakeTargets(options: {
     targetNodeId,
     targetSessionId,
     mentionsNormalizedToLocal,
+    resolveAgentSessionId,
   } = options;
   if (channel.kind !== 'dm') return [];
   if (message.senderType === 'system') return [];
@@ -299,6 +302,7 @@ export function resolveDmWakeTargets(options: {
   );
 
   const senderKeys = new Set<string>();
+  const senderAgentIdClean = message.agentId?.trim() || '';
   if (message.senderType === 'user') {
     senderKeys.add(USER_PARTICIPANT_KEY);
   } else if (message.senderType === 'owner') {
@@ -307,35 +311,57 @@ export function resolveDmWakeTargets(options: {
       : (origin === 'downstream'
           ? (channelIsNodeLocalPerspective ? 'hub' : LOCAL_NODE_ID)
           : (message.nodeId?.trim() || LOCAL_NODE_ID));
+    if (senderAgentIdClean) {
+      senderKeys.add(buildAgentParticipantKey(senderNodeInChannel, senderAgentIdClean));
+    }
     if (message.sessionId) {
       senderKeys.add(buildSessionParticipantKey(senderNodeInChannel, OWNER_TASK_ID, message.sessionId));
     } else {
       senderKeys.add(buildTaskParticipantKey(senderNodeInChannel, OWNER_TASK_ID));
     }
     for (const p of channel.participants) {
-      if (!isOwnerParticipant(p) || p.nodeId !== senderNodeInChannel) continue;
+      if (p.nodeId !== senderNodeInChannel) continue;
+      if (senderAgentIdClean && p.agentId?.trim().toLowerCase() === senderAgentIdClean.toLowerCase()) {
+        senderKeys.add(p.key);
+        continue;
+      }
+      if (!isOwnerParticipant(p)) continue;
       if (message.sessionId && p.sessionId && p.sessionId.toLowerCase() !== message.sessionId.toLowerCase()) {
         continue;
       }
       senderKeys.add(p.key);
     }
-  } else if (message.taskId) {
+  } else if (message.taskId || senderAgentIdClean) {
     const senderNodeInChannel = origin === 'local'
       ? localNodeIdInChannel
       : (origin === 'downstream'
           ? (channelIsNodeLocalPerspective ? 'hub' : LOCAL_NODE_ID)
           : (message.nodeId?.trim() || LOCAL_NODE_ID));
-    if (message.sessionId) {
-      senderKeys.add(buildSessionParticipantKey(senderNodeInChannel, message.taskId, message.sessionId));
-    } else {
-      senderKeys.add(buildTaskParticipantKey(senderNodeInChannel, message.taskId));
+    if (senderAgentIdClean) {
+      senderKeys.add(buildAgentParticipantKey(senderNodeInChannel, senderAgentIdClean));
     }
-    senderKeys.add(buildAgentParticipantKey(senderNodeInChannel, message.taskId));
+    if (message.taskId) {
+      if (message.sessionId) {
+        senderKeys.add(buildSessionParticipantKey(senderNodeInChannel, message.taskId, message.sessionId));
+      } else {
+        senderKeys.add(buildTaskParticipantKey(senderNodeInChannel, message.taskId));
+      }
+      senderKeys.add(buildAgentParticipantKey(senderNodeInChannel, message.taskId));
+    }
+    for (const p of channel.participants) {
+      if (p.kind === 'user' || p.nodeId !== senderNodeInChannel) continue;
+      if (senderAgentIdClean && p.agentId?.trim().toLowerCase() === senderAgentIdClean.toLowerCase()) {
+        senderKeys.add(p.key);
+      } else if (message.sessionId && p.sessionId && p.sessionId.toLowerCase() === message.sessionId.toLowerCase()) {
+        senderKeys.add(p.key);
+      }
+    }
   }
 
   const allAgentParticipants = channel.participants.filter(
-    (participant): participant is GroupChannelParticipant & { taskId: string } =>
-      participant.kind !== 'user' && typeof participant.taskId === 'string' && participant.taskId.trim().length > 0,
+    (participant): participant is GroupChannelParticipant =>
+      participant.kind !== 'user'
+      && Boolean(participant.taskId?.trim() || participant.agentId?.trim()),
   );
 
   // When a user interjects in a two-agent DM and passes explicit structured mentions targeting
@@ -374,10 +400,35 @@ export function resolveDmWakeTargets(options: {
     if (senderKeys.has(participant.key)) continue;
 
     const participantAgentId = participant.agentId?.trim() || undefined;
-    const participantSessionId = participant.sessionId?.trim()
-      || (participant.kind === 'session' ? pinnedDownstreamSession : undefined);
+    const effectiveTaskId =
+      participant.taskId?.trim()
+      || (participant.kind === 'owner' ? OWNER_TASK_ID : participantAgentId || '');
+    if (!effectiveTaskId) continue;
 
-    if (origin === 'local' && message.taskId && participant.taskId === message.taskId) {
+    let participantSessionId: string | undefined;
+    if (participant.key.startsWith('agent:') && participantAgentId && resolveAgentSessionId) {
+      const liveAgentSession = resolveAgentSessionId(participantAgentId);
+      if (liveAgentSession !== undefined) {
+        participantSessionId = liveAgentSession?.trim() || undefined;
+      } else {
+        participantSessionId = participant.sessionId?.trim() || undefined;
+      }
+    } else {
+      participantSessionId =
+        participant.sessionId?.trim()
+        || (participant.kind === 'session' ? pinnedDownstreamSession : undefined);
+    }
+
+    if (
+      origin === 'local'
+      && senderAgentIdClean
+      && participantAgentId
+      && senderAgentIdClean.toLowerCase() === participantAgentId.toLowerCase()
+    ) {
+      continue;
+    }
+
+    if (origin === 'local' && message.taskId && effectiveTaskId === message.taskId) {
       // For session-level or agent-scoped participants under the same task, ONLY exclude the exact
       // sender sessionId so sibling parallel sessions / distinct project members can DM cleanly.
       if (participantSessionId) {
@@ -389,11 +440,11 @@ export function resolveDmWakeTargets(options: {
 
     if (allowedKeys && !allowedKeys.has(participant.key)) continue;
 
-    const dedupeKey = buildWakeTargetKey(participant.taskId, participantSessionId, participantAgentId);
+    const dedupeKey = buildWakeTargetKey(effectiveTaskId, participantSessionId, participantAgentId);
     if (!seen.has(dedupeKey)) {
       seen.add(dedupeKey);
       targets.push({
-        taskId: participant.taskId,
+        taskId: effectiveTaskId,
         ...(participantSessionId ? { sessionId: participantSessionId } : {}),
         ...(participantAgentId ? { agentId: participantAgentId } : {}),
       });
@@ -461,6 +512,7 @@ export function resolveProjectGroupWakeTargets(options: {
     hasLocalAgent,
   } = options;
   if (!isProjectGroupChannelId(channel.id)) return [];
+  if (channel.projectStatus === 'archived') return [];
   if (message.senderType === 'system') return [];
 
   const normalizedTargetNodeId = targetNodeId?.trim() || '';

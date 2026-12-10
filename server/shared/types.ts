@@ -1535,7 +1535,7 @@ export type TaskCloseMode = 'summarize_and_archive' | 'archive_only';
 /** Priority level persisted in `workbench_tasks.priority`. */
 export type WorkbenchTaskPriority = 'low' | 'medium' | 'high';
 
-/** Session binding persisted in `workbench_task_sessions`. */
+/** @deprecated Legacy task-session binding shape kept empty (`[]`) for wire compatibility; agents own sessions in `workbench_agents`. */
 export type WorkbenchTaskSessionBindingRecord = {
   provider: LLMProvider;
   id: string;
@@ -1560,7 +1560,7 @@ export type WorkbenchTaskArtifact = {
   createdAt: string;
 };
 
-/** Normalized task row hydrated with repos, sessions, checklist items, and artifacts from SQLite. */
+/** Normalized task row hydrated with repos, checklist items, and artifacts from SQLite (`sessions` is always `[]`). */
 export type WorkbenchTaskDbRecord = {
   id: string;
   nodeId: string;

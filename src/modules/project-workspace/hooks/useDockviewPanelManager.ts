@@ -117,7 +117,6 @@ export function useDockviewPanelManager({
     getNodeSnapshot,
     refreshTasks,
     openRepoDrawer,
-    bindSession,
     registerWorkspaceActions,
   } = useTasks();
 
@@ -603,18 +602,9 @@ export function useDockviewPanelManager({
               console.error('[WorkspaceMain] Failed to bind terminal session to agent:', err);
             });
         }
-
-        if (taskMeta?.taskId && taskMeta.taskId !== taskMeta.agentId) {
-          void bindSession(taskMeta.taskId, {
-            provider: toSupportedProvider(provider, 'claude'),
-            id: sessionId,
-          }, targetNodeId).catch((err: unknown) => {
-            console.error('[WorkspaceMain] Failed to bind terminal session to task:', err);
-          });
-        }
       }
     },
-    [bindSession],
+    [],
   );
 
   const groupChat = useGroupChatOptional();

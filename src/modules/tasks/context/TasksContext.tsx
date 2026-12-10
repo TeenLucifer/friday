@@ -145,7 +145,6 @@ type TasksContextValue = {
     status: BoardTaskStatus,
     nodeId?: string,
   ) => Promise<WorkbenchTask>;
-  bindSession: (taskId: string, binding: WorkbenchTaskSessionBinding, nodeId?: string) => Promise<WorkbenchTask>;
   renameSession: (
     taskId: string,
     sessionId: string,
@@ -153,7 +152,6 @@ type TasksContextValue = {
     provider?: LLMProvider,
     nodeId?: string,
   ) => Promise<WorkbenchTask>;
-  unbindSession: (taskId: string, sessionId: string, provider?: string, nodeId?: string) => Promise<WorkbenchTask>;
   addChecklistItem: (
     taskId: string,
     payload: { text: string; done?: boolean; sortOrder?: number },
@@ -556,15 +554,10 @@ export function TasksProvider({ children }: { children: ReactNode }) {
         if (isPlaceholderLabel(summary)) return;
         const currentLocalSnap = snapshotsRef.current[LOCAL_NODE_ID];
         if (!currentLocalSnap) return;
-        const persistTargets: Array<{ taskId: string; binding: WorkbenchTaskSessionBinding }> = [];
-        for (const task of currentLocalSnap.tasks) {
-          for (const s of task.sessions) {
-            if (ids.has(s.id) && isPlaceholderLabel(s.label) && s.label !== summary) {
-              persistTargets.push({ taskId: task.id, binding: { ...s, label: summary } });
-            }
-          }
-        }
-        if (persistTargets.length === 0) return;
+        const hasUpdatableSession = currentLocalSnap.tasks.some((task) =>
+          task.sessions.some((s) => ids.has(s.id) && isPlaceholderLabel(s.label) && s.label !== summary),
+        );
+        if (!hasUpdatableSession) return;
         const updateLocalTasks = (tasksList: WorkbenchTask[]) =>
           tasksList.map((task) => {
             if (!task.sessions.some((s) => ids.has(s.id) && isPlaceholderLabel(s.label) && s.label !== summary)) {
@@ -610,9 +603,6 @@ export function TasksProvider({ children }: { children: ReactNode }) {
             [LOCAL_NODE_ID]: { ...localSnap, tasks: nextTasks },
           };
         });
-        for (const item of persistTargets) {
-          void api.tasks.bindSession(item.taskId, item.binding, LOCAL_NODE_ID).catch(() => undefined);
-        }
       }
     });
   }, [fetchTasksForNode, subscribe]);
@@ -793,13 +783,6 @@ export function TasksProvider({ children }: { children: ReactNode }) {
     [updateTask],
   );
 
-  const bindSession = useCallback<TasksContextValue['bindSession']>(async (taskId, binding, nodeId) => {
-    const targetNode = normalizeNodeId(nodeId ?? activeNodeIdRef.current);
-    const data = await readApiJson<{ task: WorkbenchTask }>(await api.tasks.bindSession(taskId, binding, targetNode));
-    upsertTaskState(data.task, targetNode);
-    return data.task;
-  }, [upsertTaskState]);
-
   const renameSession = useCallback<TasksContextValue['renameSession']>(
     async (taskId, sessionId, label, provider, nodeId) => {
       const targetNode = normalizeNodeId(nodeId ?? activeNodeIdRef.current);
@@ -844,15 +827,6 @@ export function TasksProvider({ children }: { children: ReactNode }) {
     },
     [fetchTasksForNode, upsertTaskState],
   );
-
-  const unbindSession = useCallback<TasksContextValue['unbindSession']>(async (taskId, sessionId, provider, nodeId) => {
-    const targetNode = normalizeNodeId(nodeId ?? activeNodeIdRef.current);
-    const data = await readApiJson<{ task: WorkbenchTask }>(
-      await api.tasks.unbindSession(taskId, sessionId, provider, targetNode),
-    );
-    upsertTaskState(data.task, targetNode);
-    return data.task;
-  }, [upsertTaskState]);
 
   const addChecklistItem = useCallback<TasksContextValue['addChecklistItem']>(async (taskId, payload, nodeId) => {
     const targetNode = normalizeNodeId(nodeId ?? activeNodeIdRef.current);
@@ -1014,9 +988,7 @@ export function TasksProvider({ children }: { children: ReactNode }) {
     createTask,
     updateTask,
     updateTaskStatus,
-    bindSession,
     renameSession,
-    unbindSession,
     addChecklistItem,
     updateChecklistItem,
     deleteChecklistItem,
@@ -1054,9 +1026,7 @@ export function TasksProvider({ children }: { children: ReactNode }) {
     createTask,
     updateTask,
     updateTaskStatus,
-    bindSession,
     renameSession,
-    unbindSession,
     addChecklistItem,
     updateChecklistItem,
     deleteChecklistItem,

@@ -543,20 +543,203 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
     return participants;
   };
 
+  type HistoricalSenderRecord = ReturnType<GroupChatRepository['listChannelHistoricalSenders']>[number];
+
+  /**
+   * Builds read-only historical participants for an archived project group whose active
+   * bindings have been cleared, merging unbound `workbench_project_members` rows with
+   * agents who actually posted messages in that channel.
+   */
+  const buildArchivedProjectHistoricalParticipants = (options: {
+    projectId: string;
+    projectTitle: string;
+    projectNodeId: string;
+    members: ReadonlyArray<ProjectMemberRecord>;
+    historicalSenders: ReadonlyArray<HistoricalSenderRecord>;
+    existingParticipants: ReadonlyArray<GroupChannelParticipant>;
+    avatarLookup: ReturnType<typeof buildAgentAvatarLookup>;
+  }): GroupChannelParticipant[] => {
+    const {
+      projectId,
+      projectTitle,
+      projectNodeId,
+      members,
+      historicalSenders,
+      existingParticipants,
+      avatarLookup,
+    } = options;
+    const cleanProjectTitle = projectTitle.replace(/\s*·\s*项目群$/, '').trim() || projectId;
+    const participants: GroupChannelParticipant[] = [
+      {
+        key: USER_PARTICIPANT_KEY,
+        kind: 'user',
+        nodeId: LOCAL_NODE_ID,
+        label: resolveUserDisplayName(),
+      },
+    ];
+    const selfRemoteNodeId = assignedNodeIdOnHub?.trim() || '';
+    const seenAgentKeys = new Set<string>();
+    const seenFallbackKeys = new Set<string>();
+
+    const normalizeNode = (rawNodeId: string | null | undefined, agentId?: string | null): string => {
+      let nodeId = rawNodeId?.trim() || projectNodeId || LOCAL_NODE_ID;
+      if (selfRemoteNodeId && nodeId === selfRemoteNodeId) {
+        nodeId = LOCAL_NODE_ID;
+      } else if (
+        agentId
+        && nodeId !== LOCAL_NODE_ID
+        && nodeId !== 'hub'
+        && avatarLookup.byNodeAgentId.has(`${LOCAL_NODE_ID}:${agentId}`)
+      ) {
+        nodeId = LOCAL_NODE_ID;
+      }
+      return nodeId;
+    };
+
+    // 1. Historical project members from `workbench_project_members` (including unbound & archived agents).
+    for (const member of members) {
+      const agentId = member.agentId?.trim();
+      if (!agentId) continue;
+      const memberNodeId = normalizeNode(member.agentNodeId, agentId);
+      const dedupeKey = `${memberNodeId.toLowerCase()}:${agentId.toLowerCase()}`;
+      if (seenAgentKeys.has(dedupeKey)) continue;
+      seenAgentKeys.add(dedupeKey);
+
+      const agentMeta = resolveAgentMeta(
+        {
+          nodeId: memberNodeId,
+          agentId,
+          sessionId: member.agent?.sessionId ?? null,
+        },
+        avatarLookup,
+      );
+      const effectiveRole = agentMeta?.role ?? member.agent?.role ?? null;
+      const isFridayAgent = isCoordinatorAgentId(agentId, { role: effectiveRole, nodeId: memberNodeId });
+      const resolvedTaskId = isFridayAgent ? OWNER_TASK_ID : projectId;
+      const sessionId = agentMeta?.sessionId?.trim() || member.agent?.sessionId?.trim() || null;
+      if (sessionId) {
+        seenFallbackKeys.add(`${memberNodeId.toLowerCase()}:session:${sessionId.toLowerCase()}`);
+      }
+      const nodeName = memberNodeId === LOCAL_NODE_ID
+        ? getNodeName()
+        : (resolveRemoteNodeName?.(memberNodeId) || memberNodeId);
+      const displayName =
+        agentMeta?.name?.trim()
+        || member.agent?.name?.trim()
+        || (isFridayAgent ? OWNER_DISPLAY_NAME : agentId);
+      const memberRole = member.memberRole?.trim() || 'member';
+      const resolvedAvatarPokemonId =
+        agentMeta?.avatarPokemonId !== undefined && agentMeta?.avatarPokemonId !== null
+          ? agentMeta.avatarPokemonId
+          : (member.agent?.avatarPokemonId !== undefined ? member.agent.avatarPokemonId : undefined);
+
+      participants.push({
+        key: buildAgentParticipantKey(memberNodeId, agentId),
+        kind: isFridayAgent ? 'owner' : 'task',
+        nodeId: memberNodeId,
+        ...(nodeName ? { nodeName } : {}),
+        taskId: resolvedTaskId,
+        taskTitle: isFridayAgent ? OWNER_DISPLAY_NAME : cleanProjectTitle,
+        agentId,
+        ...(sessionId ? { sessionId, sessionLabel: displayName } : {}),
+        memberRole,
+        ...(resolvedAvatarPokemonId !== undefined ? { avatarPokemonId: resolvedAvatarPokemonId } : {}),
+        label: displayName,
+      });
+    }
+
+    // 2. Historical speakers from `group_messages` who posted in this archived channel.
+    for (const speaker of historicalSenders) {
+      const initialNodeId = normalizeNode(speaker.nodeId, speaker.agentId);
+      const agentMeta = resolveAgentMeta(
+        {
+          nodeId: initialNodeId,
+          agentId: speaker.agentId,
+          sessionId: speaker.sessionId,
+          taskId: speaker.senderType === 'owner' ? OWNER_TASK_ID : speaker.taskId,
+        },
+        avatarLookup,
+      );
+      const resolvedAgentId = speaker.agentId?.trim() || agentMeta?.id || '';
+      const memberNodeId = normalizeNode(speaker.nodeId, resolvedAgentId || null);
+      if (resolvedAgentId) {
+        const agentDedupeKey = `${memberNodeId.toLowerCase()}:${resolvedAgentId.toLowerCase()}`;
+        if (seenAgentKeys.has(agentDedupeKey)) continue;
+        seenAgentKeys.add(agentDedupeKey);
+      }
+      const sessionId = speaker.sessionId?.trim() || agentMeta?.sessionId?.trim() || null;
+      if (sessionId) {
+        const sessDedupeKey = `${memberNodeId.toLowerCase()}:session:${sessionId.toLowerCase()}`;
+        if (seenFallbackKeys.has(sessDedupeKey)) continue;
+        seenFallbackKeys.add(sessDedupeKey);
+      } else if (!resolvedAgentId) {
+        const fallbackKey = `${memberNodeId.toLowerCase()}:task:${(speaker.taskId || speaker.senderName).toLowerCase()}`;
+        if (seenFallbackKeys.has(fallbackKey)) continue;
+        seenFallbackKeys.add(fallbackKey);
+      }
+
+      const isFridayAgent =
+        speaker.senderType === 'owner'
+        || speaker.taskId === OWNER_TASK_ID
+        || isCoordinatorAgentId(resolvedAgentId, { role: agentMeta?.role, nodeId: memberNodeId });
+      const resolvedTaskId = isFridayAgent ? OWNER_TASK_ID : (speaker.taskId || projectId);
+      const nodeName = memberNodeId === LOCAL_NODE_ID
+        ? getNodeName()
+        : (resolveRemoteNodeName?.(memberNodeId) || speaker.nodeName || memberNodeId);
+      const displayName =
+        agentMeta?.name?.trim()
+        || speaker.senderName?.trim()
+        || (isFridayAgent ? OWNER_DISPLAY_NAME : resolvedAgentId || resolvedTaskId);
+      const resolvedAvatarPokemonId =
+        agentMeta?.avatarPokemonId !== undefined && agentMeta?.avatarPokemonId !== null
+          ? agentMeta.avatarPokemonId
+          : undefined;
+      const key = resolvedAgentId
+        ? buildAgentParticipantKey(memberNodeId, resolvedAgentId)
+        : sessionId
+          ? buildSessionParticipantKey(memberNodeId, resolvedTaskId, sessionId)
+          : buildTaskParticipantKey(memberNodeId, resolvedTaskId);
+
+      participants.push({
+        key,
+        kind: isFridayAgent ? 'owner' : (sessionId && !resolvedAgentId ? 'session' : 'task'),
+        nodeId: memberNodeId,
+        ...(nodeName ? { nodeName } : {}),
+        taskId: resolvedTaskId,
+        taskTitle: isFridayAgent ? OWNER_DISPLAY_NAME : cleanProjectTitle,
+        ...(resolvedAgentId ? { agentId: resolvedAgentId } : {}),
+        ...(sessionId ? { sessionId, sessionLabel: displayName } : {}),
+        ...(resolvedAvatarPokemonId !== undefined ? { avatarPokemonId: resolvedAvatarPokemonId } : {}),
+        label: displayName,
+      });
+    }
+
+    // 3. Fallback: if no historical DB members or messages exist, retain any stored non-user snapshot entries.
+    if (participants.length === 1) {
+      for (const existing of existingParticipants) {
+        if (existing.kind === 'user') continue;
+        participants.push(existing);
+      }
+    }
+
+    return participants;
+  };
+
   const resolveLiveProjectChannel = <T extends GroupChannelRecord>(
     channel: T,
     options: {
       avatarLookup: ReturnType<typeof buildAgentAvatarLookup>;
       archivedIndex: ArchivedAgentIndex;
       projectMembersByProject?: Map<string, ProjectMemberRecord[]>;
+      historicalSendersByChannel?: Map<string, HistoricalSenderRecord[]>;
     },
   ): T => {
     if (!isProjectGroupChannelId(channel.id)) {
       return channel;
     }
     const ref = resolveProjectChannelRef(channel);
+    let projectMemberRows: ProjectMemberRecord[] | undefined;
     if (ref && ref.projectNodeId === LOCAL_NODE_ID) {
-      let projectMemberRows: ProjectMemberRecord[] | undefined;
       if (options.projectMembersByProject) {
         projectMemberRows = options.projectMembersByProject.get(ref.projectId);
       } else if (typeof agentsRepository.listProjectMembers === 'function') {
@@ -570,22 +753,67 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
           projectMemberRows = undefined;
         }
       }
-      // When the project has live membership rows in `workbench_project_members`, synthesize participants
-      // directly from the relational tables rather than stale `participants_json` snapshots.
-      if (projectMemberRows && projectMemberRows.length > 0) {
-        const liveParticipants = buildParticipantsFromLiveProjectMembers({
-          projectId: ref.projectId,
+    }
+
+    if (channel.projectStatus === 'archived') {
+      const liveBoundParticipants = projectMemberRows && projectMemberRows.length > 0
+        ? buildParticipantsFromLiveProjectMembers({
+            projectId: ref!.projectId,
+            projectTitle: channel.title,
+            projectNodeId: ref!.projectNodeId,
+            members: projectMemberRows,
+            avatarLookup: options.avatarLookup,
+            archivedIndex: options.archivedIndex,
+          })
+        : null;
+      const hasCurrentlyBoundAgents = liveBoundParticipants
+        ? liveBoundParticipants.some((p) => p.kind !== 'user')
+        : (!projectMemberRows && channel.participants.some((p) => p.kind !== 'user'));
+
+      if (!hasCurrentlyBoundAgents) {
+        const historicalSenders =
+          options.historicalSendersByChannel?.get(channel.id)
+          ?? (typeof repository.listChannelHistoricalSenders === 'function'
+            ? repository.listChannelHistoricalSenders(channel.id)
+            : []);
+        const historicalParticipants = buildArchivedProjectHistoricalParticipants({
+          projectId: ref?.projectId ?? channel.id,
           projectTitle: channel.title,
-          projectNodeId: ref.projectNodeId,
-          members: projectMemberRows,
+          projectNodeId: ref?.projectNodeId ?? LOCAL_NODE_ID,
+          members: projectMemberRows ?? [],
+          historicalSenders,
+          existingParticipants: channel.participants,
           avatarLookup: options.avatarLookup,
-          archivedIndex: options.archivedIndex,
         });
         return {
           ...channel,
-          participants: liveParticipants,
+          participants: historicalParticipants,
         };
       }
+      if (liveBoundParticipants) {
+        return {
+          ...channel,
+          participants: liveBoundParticipants,
+        };
+      }
+      return channel;
+    }
+
+    if (ref && ref.projectNodeId === LOCAL_NODE_ID && projectMemberRows && projectMemberRows.length > 0) {
+      // When the project has live membership rows in `workbench_project_members`, synthesize participants
+      // directly from the relational tables rather than stale `participants_json` snapshots.
+      const liveParticipants = buildParticipantsFromLiveProjectMembers({
+        projectId: ref.projectId,
+        projectTitle: channel.title,
+        projectNodeId: ref.projectNodeId,
+        members: projectMemberRows,
+        avatarLookup: options.avatarLookup,
+        archivedIndex: options.archivedIndex,
+      });
+      return {
+        ...channel,
+        participants: liveParticipants,
+      };
     }
 
     const filteredParticipants = channel.participants.filter(
@@ -599,13 +827,20 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
   const getChannelWithLiveParticipants = (channelId: string): GroupChannelRecord | null => {
     const raw = repository.getChannelById(channelId);
     if (!raw) return null;
-    if (!isProjectGroupChannelId(raw.id)) {
-      return raw;
-    }
     const avatarLookup = buildAgentAvatarLookup();
+    if (!isProjectGroupChannelId(raw.id)) {
+      return hydrateChannelParticipantAvatars(raw, avatarLookup);
+    }
     const archivedIndex = loadArchivedAgentIndex();
-    return resolveLiveProjectChannel(raw, { avatarLookup, archivedIndex });
+    const resolved = resolveLiveProjectChannel(raw, { avatarLookup, archivedIndex });
+    return hydrateChannelParticipantAvatars(resolved, avatarLookup);
   };
+
+  const hydrateChannelRecord = <T extends GroupChannelRecord>(channel: T): T =>
+    hydrateChannelParticipantAvatars(channel, buildAgentAvatarLookup());
+
+  const hydrateMessageRecord = (message: GroupMessageRecord): GroupMessageRecord =>
+    hydrateMessageAvatar(message, buildAgentAvatarLookup());
 
   const getAssetsDir = (): string => assetsDir;
 
@@ -858,7 +1093,7 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
       if (!task) return { taskTitle: null, sessionLabel: null };
       const cleanSessionId = sessionId?.trim();
       const matchedSession = cleanSessionId
-        ? task.sessions.find((item) => item.id.toLowerCase() === cleanSessionId.toLowerCase())
+        ? (task.sessions ?? []).find((item) => item.id.toLowerCase() === cleanSessionId.toLowerCase())
         : undefined;
       return {
         taskTitle: task.title || null,
@@ -960,22 +1195,43 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
       avatarLookup,
     );
 
-    // Session-level DM participant (`session:<nodeId>:<taskId>:<sessionId>`) when toSessionId or an agent's live session is known.
+    // Agent-keyed canonical DM participant (`agent:<nodeId>:<agentId>`): whenever an agentId can be resolved,
+    // unify the DM channel identity by employee ID so rotating/resetting sessions never splits DMs.
+    if (effectiveAgentId) {
+      const effectiveSessionId = targetSessionId || agentMeta?.sessionId?.trim() || '';
+      const taskTitle = isOwner ? OWNER_DISPLAY_NAME : (localMeta.taskTitle || agentMeta?.name || targetTaskId);
+      const label =
+        agentMeta?.name?.trim()
+        || (isOwner
+          ? formatOwnerSessionDisplayName(localMeta.sessionLabel || undefined)
+          : (localMeta.sessionLabel || localMeta.taskTitle || effectiveAgentId));
+      return {
+        key: buildAgentParticipantKey(canonicalNodeId, effectiveAgentId),
+        kind: isOwner ? 'owner' : 'task',
+        nodeId: canonicalNodeId,
+        ...(nodeName ? { nodeName } : {}),
+        taskId: targetTaskId,
+        agentId: effectiveAgentId,
+        taskTitle,
+        ...(effectiveSessionId ? { sessionId: effectiveSessionId, sessionLabel: label } : {}),
+        ...(resolvedAvatarPokemonId !== undefined ? { avatarPokemonId: resolvedAvatarPokemonId } : {}),
+        label,
+      };
+    }
+
+    // Legacy fallback for unregistered session-only DM targets (`session:<nodeId>:<taskId>:<sessionId>`).
     if (targetSessionId) {
       const taskTitle = isOwner ? OWNER_DISPLAY_NAME : (localMeta.taskTitle || agentMeta?.name || targetTaskId);
-      const sessionLabel = (!isOwner && agentMeta?.name)
-        ? agentMeta.name
-        : (localMeta.sessionLabel || undefined);
+      const sessionLabel = localMeta.sessionLabel || undefined;
       const label = isOwner
         ? formatOwnerSessionDisplayName(localMeta.sessionLabel || undefined)
-        : (agentMeta?.name || sessionLabel || taskTitle);
+        : (sessionLabel || taskTitle);
       return {
         key: buildSessionParticipantKey(canonicalNodeId, targetTaskId, targetSessionId),
         kind: 'session',
         nodeId: canonicalNodeId,
         ...(nodeName ? { nodeName } : {}),
         taskId: targetTaskId,
-        ...(effectiveAgentId ? { agentId: effectiveAgentId } : {}),
         taskTitle,
         sessionId: targetSessionId,
         ...(sessionLabel ? { sessionLabel } : {}),
@@ -984,32 +1240,13 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
       };
     }
 
-    // Sessionless / unbound agent DM participant (`agent:<nodeId>:<agentId>`).
-    if (targetAgentId) {
-      const label = isOwner
-        ? OWNER_DISPLAY_NAME
-        : (agentMeta?.name || localMeta.taskTitle || targetAgentId);
-      return {
-        key: buildAgentParticipantKey(canonicalNodeId, targetAgentId),
-        kind: isOwner ? 'owner' : 'task',
-        nodeId: canonicalNodeId,
-        ...(nodeName ? { nodeName } : {}),
-        taskId: targetTaskId,
-        agentId: targetAgentId,
-        ...(localMeta.taskTitle ? { taskTitle: localMeta.taskTitle } : {}),
-        ...(resolvedAvatarPokemonId !== undefined ? { avatarPokemonId: resolvedAvatarPokemonId } : {}),
-        label,
-      };
-    }
-
-    const label = isOwner ? OWNER_DISPLAY_NAME : (agentMeta?.name || localMeta.taskTitle || targetTaskId);
+    const label = isOwner ? OWNER_DISPLAY_NAME : (localMeta.taskTitle || targetTaskId);
     return {
       key: buildTaskParticipantKey(canonicalNodeId, targetTaskId),
       kind: isOwner ? 'owner' : 'task',
       nodeId: canonicalNodeId,
       ...(nodeName ? { nodeName } : {}),
       taskId: targetTaskId,
-      ...(effectiveAgentId ? { agentId: effectiveAgentId } : {}),
       ...(localMeta.taskTitle ? { taskTitle: localMeta.taskTitle } : {}),
       ...(resolvedAvatarPokemonId !== undefined ? { avatarPokemonId: resolvedAvatarPokemonId } : {}),
       label,
@@ -1074,9 +1311,12 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
               : (agentMeta?.name || sessionLabel || taskTitle),
           });
         } else {
-          const label = parsed.kind === 'owner'
-            ? OWNER_DISPLAY_NAME
-            : (agentMeta?.name || localMeta.taskTitle || parsed.agentId || parsed.taskId);
+          const label =
+            agentMeta?.name?.trim()
+            || (parsed.kind === 'owner'
+              ? OWNER_DISPLAY_NAME
+              : (localMeta.taskTitle || parsed.agentId || parsed.taskId));
+          const resolvedSessionId = agentMeta?.sessionId?.trim() || undefined;
           results.push({
             key,
             kind: parsed.kind,
@@ -1084,6 +1324,7 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
             ...(nodeName ? { nodeName } : {}),
             taskId: parsed.taskId,
             ...(parsed.agentId ? { agentId: parsed.agentId } : {}),
+            ...(resolvedSessionId ? { sessionId: resolvedSessionId, sessionLabel: label } : {}),
             ...(localMeta.taskTitle ? { taskTitle: localMeta.taskTitle } : {}),
             ...(agentMeta?.avatarPokemonId != null ? { avatarPokemonId: agentMeta.avatarPokemonId } : {}),
             label,
@@ -1092,6 +1333,33 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
       }
     }
     return results;
+  };
+
+  const resolveCanonicalAgentDmChannelId = (rawChannelId: string): string => {
+    const pair = parseDmChannelId(rawChannelId);
+    if (!pair) return rawChannelId;
+    const avatarLookup = buildAgentAvatarLookup();
+    let changed = false;
+    const mappedKeys = pair.map((key) => {
+      const parsed = parseParticipantKey(key);
+      if (!parsed || parsed.kind === 'user' || key.startsWith('agent:')) return key;
+      const meta = resolveAgentMeta(
+        {
+          nodeId: parsed.nodeId,
+          agentId: parsed.agentId ?? null,
+          sessionId: parsed.sessionId,
+          taskId: parsed.taskId,
+        },
+        avatarLookup,
+      );
+      if (!meta?.id) return key;
+      changed = true;
+      return buildAgentParticipantKey(parsed.nodeId, meta.id);
+    });
+    if (!changed || mappedKeys[0] === mappedKeys[1]) {
+      return rawChannelId;
+    }
+    return buildDmChannelId(mappedKeys[0], mappedKeys[1]);
   };
 
   const resolveExistingOrCanonicalDmChannelId = (keyA: string, keyB: string): string => {
@@ -1547,13 +1815,15 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
           || (targetNodeId === LOCAL_NODE_ID && participant.nodeId === 'local');
         if (!sameNode) return participant;
         const resolvedTaskId = participant.taskId?.trim() || input.taskId?.trim() || '';
-        // Preserve participant.key in DM channels so the canonical dm:... channel identity stays stable.
+        // Preserve participant.key (and kind for agent-keyed DMs) so canonical dm:agent:* identity stays stable.
+        const isAgentKeyedDm = isDm && participant.key.startsWith('agent:');
         const nextKey = isProject && resolvedTaskId
           ? buildSessionParticipantKey(participant.nodeId, resolvedTaskId, sessionId)
           : participant.key;
+        const nextKind = isAgentKeyedDm ? participant.kind : ('session' as const);
         const nextLabel = input.name?.trim() || participant.label;
         if (
-          participant.kind === 'session'
+          participant.kind === nextKind
           && participant.sessionId === sessionId
           && participant.key === nextKey
           && participant.label === nextLabel
@@ -1564,7 +1834,7 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
         return {
           ...participant,
           key: nextKey,
-          kind: 'session' as const,
+          kind: nextKind,
           sessionId,
           sessionLabel: nextLabel,
           label: nextLabel,
@@ -1611,13 +1881,21 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
         projectMembersByProject = undefined;
       }
     }
-    const channels = repository
-      .listChannelsWithSummaries(USER_READER_ID)
+    const rawSummaries = repository.listChannelsWithSummaries(USER_READER_ID);
+    const archivedProjectChannelIds = rawSummaries
+      .filter((ch) => isProjectGroupChannelId(ch.id) && ch.projectStatus === 'archived')
+      .map((ch) => ch.id);
+    const historicalSendersByChannel =
+      archivedProjectChannelIds.length > 0 && typeof repository.listHistoricalSendersByChannelIds === 'function'
+        ? repository.listHistoricalSendersByChannelIds(archivedProjectChannelIds)
+        : undefined;
+    const channels = rawSummaries
       .map((channel) => {
         const liveResolved = resolveLiveProjectChannel(channel, {
           avatarLookup: lookup,
           archivedIndex,
           projectMembersByProject,
+          historicalSendersByChannel,
         });
         if (
           isProjectGroupChannelId(liveResolved.id)
@@ -1797,7 +2075,9 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
           ? 'owner'
           : 'task';
     let nextKey = p.key;
-    if (nextKind === 'session' && p.taskId && p.sessionId) {
+    if (p.key.startsWith('agent:') && p.agentId?.trim()) {
+      nextKey = buildAgentParticipantKey(nextNodeId, p.agentId.trim());
+    } else if (nextKind === 'session' && p.taskId && p.sessionId) {
       nextKey = buildSessionParticipantKey(nextNodeId, p.taskId, p.sessionId);
     } else if (p.agentId?.trim()) {
       nextKey = buildAgentParticipantKey(nextNodeId, p.agentId.trim());
@@ -1984,7 +2264,7 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
       : (input.sourceNodeId.trim() || 'hub');
     const resolvedNodeName = input.sourceNodeName?.trim() || resolvedNodeId;
 
-    const normalizedChannel = input.perspectiveNormalizedToLocal && isProject
+    const normalizedChannel = input.perspectiveNormalizedToLocal
       ? incoming
       : isUpstream
         ? (isProject
@@ -2092,7 +2372,7 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
       : '';
 
     if (input.channel && (input.channel.kind === 'dm' || isProjectGroupChannelId(input.channel.id))) {
-      if (input.perspectiveNormalizedToLocal && isProjectGroupChannelId(input.channel.id)) {
+      if (input.perspectiveNormalizedToLocal) {
         const normalizedChannel = input.channel;
         for (const participant of normalizedChannel.participants) {
           if (participant.kind !== 'user' && participant.nodeId && participant.nodeId !== LOCAL_NODE_ID) {
@@ -2100,7 +2380,8 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
           }
         }
         channelId = normalizedChannel.id;
-        const normalizedRef = resolveProjectChannelRef(normalizedChannel);
+        const isProjectChannel = isProjectGroupChannelId(normalizedChannel.id);
+        const normalizedRef = isProjectChannel ? resolveProjectChannelRef(normalizedChannel) : null;
         const isLocalOwnedProject = normalizedRef?.projectNodeId === LOCAL_NODE_ID;
         if (
           !isUpstream
@@ -2440,20 +2721,30 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
       if (existing) {
         resolvedChannel = existing;
       } else if (resolvedChannelId.startsWith('dm:')) {
-        const derivedParticipants = await buildChannelParticipantsFromId(resolvedChannelId);
-        if (derivedParticipants.length !== 2) {
-          throw new AppError(`Invalid DM channelId "${resolvedChannelId}"`, {
-            code: 'INVALID_CHANNEL_ID',
-            statusCode: 400,
-          });
+        const canonicalDmId = resolveCanonicalAgentDmChannelId(resolvedChannelId);
+        if (canonicalDmId !== resolvedChannelId) {
+          resolvedChannelId = canonicalDmId;
+          const existingCanonical = repository.getChannelById(canonicalDmId);
+          if (existingCanonical) {
+            resolvedChannel = existingCanonical;
+          }
         }
-        const upserted = repository.upsertChannel({
-          id: resolvedChannelId,
-          kind: 'dm',
-          title: formatDmChannelTitle(derivedParticipants),
-          participants: derivedParticipants,
-        });
-        resolvedChannel = upserted.channel;
+        if (!resolvedChannel) {
+          const derivedParticipants = await buildChannelParticipantsFromId(resolvedChannelId);
+          if (derivedParticipants.length !== 2) {
+            throw new AppError(`Invalid DM channelId "${resolvedChannelId}"`, {
+              code: 'INVALID_CHANNEL_ID',
+              statusCode: 400,
+            });
+          }
+          const upserted = repository.upsertChannel({
+            id: resolvedChannelId,
+            kind: 'dm',
+            title: formatDmChannelTitle(derivedParticipants),
+            participants: derivedParticipants,
+          });
+          resolvedChannel = upserted.channel;
+        }
       } else {
         throw new AppError(`Channel "${resolvedChannelId}" not found`, {
           code: 'CHANNEL_NOT_FOUND',
@@ -2484,6 +2775,21 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
           kind: 'user',
           nodeId: LOCAL_NODE_ID,
           label: senderName,
+        };
+      } else if (resolvedSenderAgentId) {
+        const isSenderOwner = senderType === 'owner' || isOwnerTask;
+        const effectiveSenderTaskId = isSenderOwner ? OWNER_TASK_ID : (taskId || resolvedSenderAgentId);
+        const effectiveSenderLabel = authoritativeSenderName || senderName;
+        senderParticipant = {
+          key: buildAgentParticipantKey(senderNodeIdForKey, resolvedSenderAgentId),
+          kind: isSenderOwner ? 'owner' : 'task',
+          nodeId: senderNodeIdForKey,
+          nodeName: localNodeName,
+          taskId: effectiveSenderTaskId,
+          agentId: resolvedSenderAgentId,
+          taskTitle: isSenderOwner ? OWNER_DISPLAY_NAME : (taskTitle || effectiveSenderLabel),
+          ...(senderSessionId ? { sessionId: senderSessionId, sessionLabel: effectiveSenderLabel } : {}),
+          label: effectiveSenderLabel,
         };
       } else if (senderType === 'owner') {
         if (senderSessionId) {
@@ -2698,6 +3004,10 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
       if (swapped !== trimmed && repository.getChannelById(swapped)) {
         return swapped;
       }
+      const canonicalAgentDm = resolveCanonicalAgentDmChannelId(trimmed);
+      if (canonicalAgentDm !== trimmed && repository.getChannelById(canonicalAgentDm)) {
+        return canonicalAgentDm;
+      }
     }
     return trimmed;
   };
@@ -2896,6 +3206,8 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
     getAssignedNodeIdOnHub,
     listChannels,
     getChannelWithLiveParticipants,
+    hydrateChannelRecord,
+    hydrateMessageRecord,
     listActiveLocalProjectChannels,
     listLocalProjectChannelsForSync,
     resolveLocalProjectChannelState,

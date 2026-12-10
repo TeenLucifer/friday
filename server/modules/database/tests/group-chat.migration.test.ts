@@ -219,4 +219,145 @@ describe('group-chat SQLite migration from legacy schema', () => {
       db.close();
     }
   });
+
+  it('consolidates legacy dm:session:* and dm:task:* channels into canonical dm:agent:* channels idempotently', () => {
+    const db = new Database(':memory:');
+    try {
+      db.exec(INIT_SCHEMA_SQL);
+      runMigrations(db);
+
+      // Seed local agents in `workbench_agents`
+      db.prepare(`
+        INSERT INTO workbench_agents (
+          id, node_id, name, role, provider, session_id, avatar_pokemon_id, status
+        ) VALUES
+          ('friday-high', 'local', '阿尔宙斯', '总控', 'agy', 'sid-friday-new', 493, 'active'),
+          ('worker-1', 'local', '工程 1 号', '后端', 'agy', 'sid-worker-1', 7, 'active')
+      `).run();
+
+      // 1. Two historical session-keyed DMs for the SAME coordinator (`friday-high`) with user:local
+      const oldDm1 = 'dm:session:local:_friday:sid-friday-old__user:local';
+      const oldDm2 = 'dm:session:local:_friday:sid-friday-new__user:local';
+      db.prepare(`
+        INSERT INTO group_channels (id, kind, title, participants_json, created_at, updated_at)
+        VALUES
+          (?, 'dm', '我 ↔ 星期五 · high', ?, '2026-12-09T08:00:00.000Z', '2026-12-09T09:00:00.000Z'),
+          (?, 'dm', '我 ↔ 阿尔宙斯', ?, '2026-12-10T08:00:00.000Z', '2026-12-10T09:00:00.000Z')
+      `).run(
+        oldDm1,
+        JSON.stringify([
+          { key: 'user:local', kind: 'user', nodeId: 'local', label: '我' },
+          { key: 'session:local:_friday:sid-friday-old', kind: 'session', nodeId: 'local', taskId: '_friday', sessionId: 'sid-friday-old', label: '星期五 · high' },
+        ]),
+        oldDm2,
+        JSON.stringify([
+          { key: 'user:local', kind: 'user', nodeId: 'local', label: '我' },
+          { key: 'session:local:_friday:sid-friday-new', kind: 'session', nodeId: 'local', taskId: '_friday', sessionId: 'sid-friday-new', agentId: 'friday-high', label: '阿尔宙斯' },
+        ]),
+      );
+
+      // 2. Agent-to-agent legacy DM (`session:...__task:local:_friday`)
+      const oldAgentDm = 'dm:session:local:task-management:sid-worker-1__task:local:_friday';
+      db.prepare(`
+        INSERT INTO group_channels (id, kind, title, participants_json, created_at, updated_at)
+        VALUES (?, 'dm', '星期五 ↔ 工程 1 号', ?, '2026-12-09T10:00:00.000Z', '2026-12-09T11:00:00.000Z')
+      `).run(
+        oldAgentDm,
+        JSON.stringify([
+          { key: 'task:local:_friday', kind: 'owner', nodeId: 'local', taskId: '_friday', label: '星期五' },
+          { key: 'session:local:task-management:sid-worker-1', kind: 'session', nodeId: 'local', taskId: 'task-management', sessionId: 'sid-worker-1', label: '工程 1 号' },
+        ]),
+      );
+
+      // 3. Unresolvable session DM (no matching agent anywhere) must remain untouched
+      const orphanDm = 'dm:session:node-offline:mystery-task:mystery-sid__user:local';
+      db.prepare(`
+        INSERT INTO group_channels (id, kind, title, participants_json, created_at, updated_at)
+        VALUES (?, 'dm', '我 ↔ 神秘人', ?, '2026-12-09T12:00:00.000Z', '2026-12-09T12:00:00.000Z')
+      `).run(
+        orphanDm,
+        JSON.stringify([
+          { key: 'user:local', kind: 'user', nodeId: 'local', label: '我' },
+          { key: 'session:node-offline:mystery-task:mystery-sid', kind: 'session', nodeId: 'node-offline', taskId: 'mystery-task', sessionId: 'mystery-sid', label: '神秘人' },
+        ]),
+      );
+
+      // Seed messages across both legacy user-DM channels and the agent-to-agent DM
+      const insertMsg = db.prepare(`
+        INSERT INTO group_messages (msg_uid, channel_id, sender_type, sender_name, node_id, task_id, agent_id, session_id, kind, content)
+        VALUES (?, ?, ?, ?, 'local', ?, ?, ?, 'chat', ?)
+      `);
+      const m1 = Number(insertMsg.run('u-m1', oldDm1, 'owner', '星期五 · high', '_friday', 'friday-high', 'sid-friday-old', '早上旧会话消息').lastInsertRowid);
+      const m2 = Number(insertMsg.run('u-m2', oldDm2, 'owner', '阿尔宙斯', '_friday', 'friday-high', 'sid-friday-new', '下午新会话消息').lastInsertRowid);
+      const m3 = Number(insertMsg.run('u-m3', oldAgentDm, 'member', '工程 1 号', 'task-management', 'worker-1', 'sid-worker-1', '内部单聊消息').lastInsertRowid);
+
+      // Seed cursors on both old channels to verify MAX(last_message_id) merge
+      db.prepare('INSERT INTO group_cursors (reader_id, last_message_id, updated_at) VALUES (?, ?, ?)').run(
+        `user:local@${oldDm1}`,
+        m1,
+        '2026-12-09T09:00:00.000Z',
+      );
+      db.prepare('INSERT INTO group_cursors (reader_id, last_message_id, updated_at) VALUES (?, ?, ?)').run(
+        `user:local@${oldDm2}`,
+        m2,
+        '2026-12-10T09:00:00.000Z',
+      );
+
+      // Seed IM channel binding & P2P setting referencing oldDm1
+      const imRepo = createImBridgeRepository(() => db);
+      imRepo.createBinding({
+        fridayChannelId: oldDm1,
+        fridayChannelTitle: 'DM Legacy',
+        fridayChannelKind: 'dm',
+        externalChatId: 'oc_dm_legacy_1',
+        externalChatName: 'DM Legacy',
+      });
+      imRepo.updateSettings({ p2pTargetChannelId: oldDm1 });
+
+      // Run migration!
+      runMigrations(db);
+
+      const canonicalUserDm = 'dm:agent:local:friday-high__user:local';
+      const canonicalAgentDm = 'dm:agent:local:friday-high__agent:local:worker-1';
+      const repo = createGroupChatRepository(() => db);
+
+      assert.equal(repo.getChannelById(oldDm1), null);
+      assert.equal(repo.getChannelById(oldDm2), null);
+      assert.equal(repo.getChannelById(oldAgentDm), null);
+      assert.ok(repo.getChannelById(orphanDm));
+
+      const mergedUserDm = repo.getChannelById(canonicalUserDm);
+      assert.ok(mergedUserDm);
+      assert.equal(mergedUserDm.createdAt, '2026-12-09T08:00:00.000Z');
+      assert.equal(mergedUserDm.updatedAt, '2026-12-10T09:00:00.000Z');
+      assert.ok(
+        mergedUserDm.participants.some(
+          (p) => p.key === 'agent:local:friday-high' && p.agentId === 'friday-high' && p.sessionId === 'sid-friday-new',
+        ),
+      );
+
+      const mergedUserMsgs = repo.listMessages({ channelId: canonicalUserDm, limit: 10 }).messages;
+      assert.equal(mergedUserMsgs.length, 2);
+      assert.deepEqual(mergedUserMsgs.map((m) => m.id), [m1, m2]);
+      assert.equal(repo.getCursor('user:local', canonicalUserDm).lastMessageId, m2);
+
+      const migratedAgentDm = repo.getChannelById(canonicalAgentDm);
+      assert.ok(migratedAgentDm);
+      const agentDmMsgs = repo.listMessages({ channelId: canonicalAgentDm, limit: 10 }).messages;
+      assert.equal(agentDmMsgs.length, 1);
+      assert.equal(agentDmMsgs[0].id, m3);
+
+      // IM binding & P2P setting migrated cleanly
+      const binding = imRepo.getBindingByExternalChatId('oc_dm_legacy_1');
+      assert.equal(binding?.fridayChannelId, canonicalUserDm);
+      assert.equal(imRepo.getSettings('feishu').p2pTargetChannelId, canonicalUserDm);
+
+      // Second run is strictly idempotent
+      runMigrations(db);
+      assert.equal(repo.listMessages({ channelId: canonicalUserDm, limit: 10 }).messages.length, 2);
+      assert.equal(repo.getCursor('user:local', canonicalUserDm).lastMessageId, m2);
+    } finally {
+      db.close();
+    }
+  });
 });

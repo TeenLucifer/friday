@@ -43,8 +43,6 @@ type MockTasksContext = {
   refreshTasks: ReturnType<typeof vi.fn>;
   createTask: ReturnType<typeof vi.fn>;
   updateTask: ReturnType<typeof vi.fn>;
-  bindSession: ReturnType<typeof vi.fn>;
-  unbindSession: ReturnType<typeof vi.fn>;
   workspaceActions: {
     openKanban: ReturnType<typeof vi.fn>;
     openTaskFile: ReturnType<typeof vi.fn>;
@@ -139,8 +137,6 @@ function setupContexts(options: {
     refreshTasks: vi.fn(),
     createTask: vi.fn(),
     updateTask: vi.fn(),
-    bindSession: vi.fn(),
-    unbindSession: vi.fn(),
     workspaceActions: {
       openKanban: vi.fn(),
       openTaskFile: vi.fn(),

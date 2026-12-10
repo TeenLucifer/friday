@@ -53,7 +53,6 @@ const lifecycle = vi.hoisted(() => ({
   panelSetTitleCalls: [] as Array<{ id: string; title: string }>,
   panelSetActiveCalls: [] as string[],
   removePanelListeners: [] as Array<(panel: { id: string; params?: Record<string, unknown> }) => void>,
-  bindSession: vi.fn(),
 }));
 
 vi.mock('@/shared/context/ThemeContext', () => ({ useTheme: () => ({ isDarkMode: true }) }));
@@ -99,8 +98,6 @@ vi.mock('@/modules/tasks', async (importOriginal) => {
       refreshTasks: vi.fn(),
       createTask: vi.fn(),
       updateTask: vi.fn(),
-      bindSession: lifecycle.bindSession,
-      unbindSession: vi.fn(),
       deleteTask: vi.fn(),
       workspaceActions: {
         openKanban: vi.fn(),
@@ -744,7 +741,6 @@ test('opening a remote session does not snap back to local selectedSession on no
 
 test('launching a first-time agent terminal uses explicit cwd + label and writes back sessionId to api.agents.update on bind', async () => {
   lifecycle.addPanelCalls.length = 0;
-  lifecycle.bindSession.mockClear();
 
   const updateSpy = vi
     .spyOn(api.agents, 'update')
@@ -810,8 +806,6 @@ test('launching a first-time agent terminal uses explicit cwd + label and writes
       undefined,
     );
     expect(changedListener).toHaveBeenCalledTimes(1);
-    // When taskId === agentId (launched from Team panel without a real task), do not call bindSession on a fake taskId.
-    expect(lifecycle.bindSession).not.toHaveBeenCalled();
   } finally {
     window.removeEventListener('friday:agents-changed', changedListener);
     updateSpy.mockRestore();

@@ -95,29 +95,29 @@ describe('FRIDAY 2.0 agents module (legacy backfill, workspace files, CRUD & rem
     assert.ok(poke1 >= 1 && poke1 <= 1025);
   });
 
-  it('retires workbench_task_sessions cloning on startup: ensureStartupCoordinator/backfillLegacySessions only ensures local coordinator and idempotently backfills Pokémon personas', async () => {
+  it('retires workbench_task_sessions cloning on startup: ensureStartupCoordinator only ensures local coordinator and idempotently backfills Pokémon personas', async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'friday-agents-startup-'));
     const fridayDir = path.join(root, 'tasks', '_friday');
     fs.mkdirSync(fridayDir, { recursive: true });
 
     const { db, tasksRepository, agentsRepository } = createMemoryRepos();
     try {
-      // Seed legacy rows in workbench_task_sessions — startup MUST NOT scan or clone them into ghost agents!
+      // Seed legacy rows directly in workbench_task_sessions — startup MUST NOT scan or clone them into ghost agents!
       tasksRepository.createTask({
         id: '_friday',
         title: '星期五',
         taskDir: fridayDir,
-        sessions: [
-          { provider: 'agy', id: 'f-high-1', label: 'high' },
-          { provider: 'agy', id: 'f-med-2', label: 'medium' },
-        ],
       });
       tasksRepository.createTask({
         id: 'task-management',
         title: '任务管理系统',
         taskDir: path.join(root, 'tasks', 'task-management'),
-        sessions: [{ provider: 'agy', id: 'fe-sess-1', label: '前端主会话' }],
       });
+      db.prepare(
+        `INSERT INTO workbench_task_sessions (node_id, task_id, provider, session_id, label)
+         VALUES ('local', '_friday', 'agy', 'f-high-1', 'high'),
+                ('local', 'task-management', 'agy', 'fe-sess-1', '前端主会话')`,
+      ).run();
 
       const service = createAgentsService({
         workbenchRoot: root,
@@ -131,16 +131,13 @@ describe('FRIDAY 2.0 agents module (legacy backfill, workspace files, CRUD & rem
       // 1. Fresh node with legacy task sessions: ONLY bootstraps single local coordinator `_friday` (no ghost clones!).
       const first = await service.ensureStartupCoordinator();
       assert.deepEqual(first.createdAgentIds, ['_friday']);
-      assert.deepEqual(first.skippedSessionIds, []);
-      assert.equal(first.boundMemberships, 0);
       assert.equal(agentsRepository.listAgents({ includeArchived: true }).length, 1);
       assert.equal(agentsRepository.getAgentBySession('agy', 'fe-sess-1', 'local'), null);
       assert.equal(agentsRepository.listProjectMembers({ projectId: 'task-management' }).length, 0);
 
-      // 2. Second call via backward-compatible `backfillLegacySessions` alias is strictly idempotent.
-      const second = await service.backfillLegacySessions();
+      // 2. Second call to `ensureStartupCoordinator` is strictly idempotent.
+      const second = await service.ensureStartupCoordinator();
       assert.deepEqual(second.createdAgentIds, []);
-      assert.equal(second.boundMemberships, 0);
       assert.equal(agentsRepository.listAgents({ includeArchived: true }).length, 1);
 
       // 3. Existing active agent with hand-written AGENTS.md and bound Pokémon gets persona block backfilled
@@ -1069,8 +1066,8 @@ describe('FRIDAY 2.0 agents module (legacy backfill, workspace files, CRUD & rem
         listAllPtySnapshots: () => [],
       });
 
-      // 1. Fresh zero-session node: backfillLegacySessions auto-bootstraps active `_friday` coordinator.
-      const firstBackfill = await service.backfillLegacySessions();
+      // 1. Fresh zero-session node: ensureStartupCoordinator auto-bootstraps active `_friday` coordinator.
+      const firstBackfill = await service.ensureStartupCoordinator();
       assert.deepEqual(firstBackfill.createdAgentIds, ['_friday']);
 
       const coord = await service.readAgent('_friday');
@@ -1087,7 +1084,7 @@ describe('FRIDAY 2.0 agents module (legacy backfill, workspace files, CRUD & rem
       assert.ok(fs.existsSync(path.join(coord.workspaceDir, 'memory.md')));
 
       // 2. Repeated calls are strictly idempotent (zero duplicates).
-      const secondBackfill = await service.backfillLegacySessions();
+      const secondBackfill = await service.ensureStartupCoordinator();
       assert.deepEqual(secondBackfill.createdAgentIds, []);
       const ensuredAgain = await service.ensureLocalCoordinatorAgent();
       assert.equal(ensuredAgain.created, false);
@@ -1124,7 +1121,7 @@ describe('FRIDAY 2.0 agents module (legacy backfill, workspace files, CRUD & rem
           sessionId: 'mac-high-sess',
         });
 
-        const macBackfill = await macService.backfillLegacySessions();
+        const macBackfill = await macService.ensureStartupCoordinator();
         assert.deepEqual(macBackfill.createdAgentIds, []);
         const macCoord = await macService.ensureLocalCoordinatorAgent();
         assert.equal(macCoord.created, false);
@@ -1151,13 +1148,11 @@ describe('FRIDAY 2.0 agents module (legacy backfill, workspace files, CRUD & rem
       id: '_friday',
       title: '星期五',
       taskDir: path.join(root, 'tasks', '_friday'),
-      sessions: [{ provider: 'agy', id: 'coord-sess-1', label: 'main' }],
     });
     tasksRepository.createTask({
       id: 'proj-v210',
       title: 'v2.1.0 收口项目',
       taskDir: path.join(root, 'tasks', 'proj-v210'),
-      sessions: [{ provider: 'agy', id: 'coord-sess-1', label: 'pm' }],
     });
     tasksRepository.createTask({
       id: 'sub-task-1',
@@ -1425,7 +1420,6 @@ describe('FRIDAY 2.0 agents module (legacy backfill, workspace files, CRUD & rem
         id: '_friday',
         title: '星期五',
         taskDir: path.join(root, 'tasks', '_friday'),
-        sessions: [{ provider: 'agy', id: 'fri-high-sym', label: 'high' }],
       });
       tasksRepository.createTask({
         id: 'proj-active-sym',
@@ -1489,7 +1483,6 @@ describe('FRIDAY 2.0 agents module (legacy backfill, workspace files, CRUD & rem
       // Startup bootstrap does NOT attach unsolicited PMs to done/other projects or clone sessions.
       const startupResult = await service.ensureStartupCoordinator();
       assert.deepEqual(startupResult.createdAgentIds, []);
-      assert.equal(startupResult.boundMemberships, 0);
       assert.equal(
         agentsRepository.listProjectMembers({ projectId: 'proj-done-sym', includeUnbound: false }).length,
         0,

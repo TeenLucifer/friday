@@ -455,12 +455,16 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
     if (!primary || !taskId) return null;
     const isOwner = primary.kind === 'owner' || taskId === COORDINATOR_TASK_ID;
     const nodeId = normalizeNodeId(primary.nodeId);
-    const sessionId = primary.sessionId?.trim() || null;
-    const primaryAgentId = (primary as typeof primary & { agentId?: string | null }).agentId?.trim() || null;
+    const primaryKeyParts = primary.key?.trim().startsWith('agent:') ? primary.key.trim().split(':') : [];
+    const primaryAgentId =
+      (primary as typeof primary & { agentId?: string | null }).agentId?.trim()
+      || (primaryKeyParts.length === 3 ? primaryKeyParts[2]?.trim() || null : null);
+    const rawSessionId = primary.sessionId?.trim() || null;
     const authMeta = lookupAuthoritativeAgentMeta(
-      { nodeId, agentId: primaryAgentId, taskId, sessionId },
+      { nodeId, agentId: primaryAgentId, taskId, sessionId: rawSessionId },
       agentAvatarIndex,
     );
+    const sessionId = rawSessionId || authMeta?.sessionId?.trim() || null;
     const nodeTasks = isOwner && nodeId === LOCAL_NODE_ID && localFridayTask
       ? [localFridayTask]
       : getNodeTasksAndRepos(nodeId).tasks;
@@ -558,7 +562,9 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
   }, [activeRepoDrawer, dmPersonalContext]);
 
   const headerSubtitle = isProjectGroup
-    ? `${agentParticipants.length > 0 ? `${agentParticipants.length} 位项目成员 · ` : ''}项目专属群聊`
+    ? isArchivedProjectGroup
+      ? `${agentParticipants.length > 0 ? `${agentParticipants.length} 位历史成员 · ` : ''}已结项项目群`
+      : `${agentParticipants.length > 0 ? `${agentParticipants.length} 位项目成员 · ` : ''}项目专属群聊`
     : isMainGroup
       ? `${onlineMemberCount} 位在线 · 全员协作总群`
       : isTransparentAgentDm

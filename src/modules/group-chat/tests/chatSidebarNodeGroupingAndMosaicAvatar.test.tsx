@@ -474,27 +474,31 @@ test('GroupChatChannelSidebar pins 总工作群 at top, groups mixed project gro
   assert.equal(screen.getByTestId('chat-node-platform-badge-node-linux').textContent, 'LINUX');
   assert.equal(screen.getByTestId('chat-node-platform-badge-node-win').textContent, 'WIN');
 
-  // 3. Inside Mac group: mixed stream sorted by lastMessageAt desc (DM 11:00 -> Project Group 10:00 -> Messageless DM).
+  // 3. Inside Mac group: project groups sit on top, followed by lightweight `私聊` divider + active DMs;
+  //    messageless empty DM (`macDmEmpty`) is hidden while inactive!
   const macGroupEl = screen.getByTestId('chat-node-group-local');
+  assert.ok(within(macGroupEl).getByTestId('chat-node-projects-section-local'));
+  assert.ok(within(macGroupEl).getByTestId('chat-node-dms-section-local'));
+  assert.ok(within(macGroupEl).getByTestId('chat-node-dms-heading-local').textContent?.includes('私聊'));
   const macRowIds = within(macGroupEl)
     .getAllByTestId(/^chat-channel-item-/)
     .map((el) => el.getAttribute('data-testid'));
   assert.deepEqual(macRowIds, [
-    'chat-channel-item-dm:local:t1:s1',
     'chat-channel-item-project:mac-app',
-    'chat-channel-item-dm:local:t2:s2',
+    'chat-channel-item-dm:local:t1:s1',
   ]);
+  assert.equal(within(macGroupEl).queryByTestId('chat-channel-item-dm:local:t2:s2'), null);
   // Project group displays IM mosaic avatar while DM displays single Pokémon avatar.
   assert.ok(screen.getByTestId('chat-channel-item-project:mac-app').querySelector('[data-avatar-kind="group-mosaic"]'));
 
-  // 4. Inside Win group: mixed stream sorted by lastMessageAt desc (DM 10:30 -> Project Group 09:30), without redundant per-row WIN badges.
+  // 4. Inside Win group: project group on top, followed by `私聊` DM below, without redundant per-row WIN badges.
   const winGroupEl = screen.getByTestId('chat-node-group-node-win');
   const winRowIds = within(winGroupEl)
     .getAllByTestId(/^chat-channel-item-/)
     .map((el) => el.getAttribute('data-testid'));
   assert.deepEqual(winRowIds, [
-    'chat-channel-item-dm:node-win:t-win:sw1',
     'chat-channel-item-project:win-desktop',
+    'chat-channel-item-dm:node-win:t-win:sw1',
   ]);
   assert.equal(screen.queryByTestId('chat-channel-node-badge-dm:node-win:t-win:sw1'), null);
 

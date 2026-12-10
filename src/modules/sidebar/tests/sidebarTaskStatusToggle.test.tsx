@@ -25,9 +25,7 @@ type MockTasksContextValue = {
   refreshTasks: ReturnType<typeof vi.fn>;
   createTask: ReturnType<typeof vi.fn>;
   updateTask: ReturnType<typeof vi.fn>;
-  bindSession: ReturnType<typeof vi.fn>;
   renameSession: ReturnType<typeof vi.fn>;
-  unbindSession: ReturnType<typeof vi.fn>;
   deleteTask: ReturnType<typeof vi.fn>;
   workspaceActions: {
     openKanban: ReturnType<typeof vi.fn>;
@@ -122,9 +120,7 @@ function createContext(tasks: WorkbenchTask[], updateTaskImpl?: (...args: unknow
     refreshTasks: vi.fn(),
     createTask: vi.fn(),
     updateTask: vi.fn(updateTaskImpl ?? (async () => tasks[0])),
-    bindSession: vi.fn(),
     renameSession: vi.fn(),
-    unbindSession: vi.fn(),
     deleteTask: vi.fn(),
     workspaceActions: {
       openKanban: vi.fn(),
