@@ -1,8 +1,9 @@
-import React, { useMemo } from 'react';
+import React, { useCallback, useMemo, type MouseEvent as ReactMouseEvent } from 'react';
 import {
   DockviewReact,
   themeDracula,
   themeLight,
+  type IDockviewPanelHeaderProps,
 } from 'dockview-react';
 
 import { GroupChatToggleButton } from '@/modules/group-chat';
@@ -10,6 +11,7 @@ import { useDockviewPanelManager } from '@/modules/project-workspace/hooks/useDo
 import { useWorkspaceTerminalLaunch } from '@/modules/project-workspace/hooks/useWorkspaceTerminalLaunch';
 import MobileMenuButton from '@/modules/project-workspace/MobileMenuButton';
 import {
+  buildDockTabContextMenuItems,
   DockActionsProvider,
   DockHeaderActions,
   DockWatermark,
@@ -21,6 +23,7 @@ import {
   QuotaBoardDockPanel,
   QuotaBoardDockTab,
   TerminalDockPanel,
+  WorkspaceDefaultDockTab,
 } from '@/modules/project-workspace/WorkspaceDockPanels';
 import '@/modules/project-workspace/workspaceDock.css';
 import { useTheme } from '@/shared/context/ThemeContext';
@@ -29,6 +32,7 @@ import type {
   ProjectSession,
   SettingsMainTab,
 } from '@/shared/types';
+import { AppContextMenu, useContextMenu } from '@/shared/ui';
 
 type WorkspaceMainProps = {
   projects?: Project[];
@@ -101,9 +105,41 @@ function WorkspaceMain({
     openGroupChat,
   } = manager;
 
+  const tabContextMenu = useContextMenu<{
+    api: IDockviewPanelHeaderProps['api'];
+    containerApi: IDockviewPanelHeaderProps['containerApi'];
+  }>();
+  const openTabMenu = tabContextMenu.open;
+  const openTabContextMenu = useCallback(
+    (
+      event: ReactMouseEvent<HTMLElement>,
+      api: IDockviewPanelHeaderProps['api'],
+      containerApi: IDockviewPanelHeaderProps['containerApi'],
+    ) => {
+      openTabMenu(event, { api, containerApi });
+    },
+    [openTabMenu],
+  );
+
+  const tabContextMenuItems = useMemo(
+    () =>
+      tabContextMenu.state
+        ? buildDockTabContextMenuItems(tabContextMenu.state.data.api, tabContextMenu.state.data.containerApi)
+        : [],
+    [tabContextMenu.state],
+  );
+
   const dockActions = useMemo(
-    () => ({ isMobile, openKanban, openQuotaBoard, openPokedexBoard, openGroupChat, openNewTerminal }),
-    [isMobile, openGroupChat, openKanban, openNewTerminal, openPokedexBoard, openQuotaBoard],
+    () => ({
+      isMobile,
+      openKanban,
+      openQuotaBoard,
+      openPokedexBoard,
+      openGroupChat,
+      openTabContextMenu,
+      openNewTerminal,
+    }),
+    [isMobile, openGroupChat, openKanban, openNewTerminal, openPokedexBoard, openQuotaBoard, openTabContextMenu],
   );
 
   return (
@@ -140,11 +176,19 @@ function WorkspaceMain({
             theme={isDarkMode ? themeDracula : themeLight}
             components={DOCK_COMPONENTS}
             tabComponents={DOCK_TAB_COMPONENTS}
+            defaultTabComponent={WorkspaceDefaultDockTab}
             rightHeaderActionsComponent={DockHeaderActions}
             watermarkComponent={DockWatermark}
             onReady={handleDockReady}
           />
         </DockActionsProvider>
+        <AppContextMenu
+          anchor={tabContextMenu.state?.anchor ?? null}
+          items={tabContextMenuItems}
+          onClose={tabContextMenu.close}
+          ariaLabel="工作区标签菜单"
+          testId="workspace-tab-context-menu"
+        />
       </div>
     </div>
   );

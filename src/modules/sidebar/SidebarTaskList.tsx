@@ -17,7 +17,18 @@ import {
 import { useNodes } from '@/modules/nodes';
 import { api, readApiJson } from '@/shared/api';
 import { useBusySessionIdSet } from '@/shared/context/SessionProtectionContext';
-import { TaskDetailDrawer, TaskFormModal, useTasks, type NodeTaskSnapshot } from '@/modules/tasks';
+import {
+  buildProjectContextMenuItems,
+  openProjectGroupChatChannel,
+  ProjectActionConfirmModal,
+  resolveProjectReadmePath,
+  TaskDetailDrawer,
+  TaskFormModal,
+  useTasks,
+  type NodeTaskSnapshot,
+  type ProjectContextTarget,
+  type ProjectPendingConfirmAction,
+} from '@/modules/tasks';
 import {
   useActiveDockPanel,
   type ActiveDockPanelState,
@@ -30,8 +41,10 @@ import {
   normalizeNodeId,
 } from '@/shared/nodeRouting';
 import {
+  AppContextMenu,
   PixelKanbanIcon,
   PixelPlusIcon,
+  useContextMenu,
 } from '@/shared/ui';
 import type {
   Project,
@@ -197,6 +210,7 @@ export default function SidebarTaskList({
     getNodeSnapshot,
     snapshotsByNode,
     activeRepoDrawer = null,
+    openRepoDrawer,
     toggleRepoDrawer,
     toggleRepoByName,
     repoGitSummaries = {},
@@ -210,6 +224,7 @@ export default function SidebarTaskList({
     loadAllArchivedTasks,
     createTask,
     updateTask,
+    deleteTask,
     workspaceActions,
   } = tasksContext;
   const busySessionIds = useBusySessionIdSet();
@@ -250,12 +265,15 @@ export default function SidebarTaskList({
     );
   };
 
-  // Controls create/edit task modal opened from the sidebar (optionally prefilled with a parent task ID).
+  // Controls create/edit task modal opened from the sidebar (optionally prefilled with a parent task ID & target node).
   const [modalState, setModalState] = useState<{
     mode: 'create' | 'edit';
     task?: WorkbenchTask;
     defaultParentId?: string | null;
+    nodeId?: string;
   } | null>(null);
+  const [pendingConfirmAction, setPendingConfirmAction] = useState<ProjectPendingConfirmAction | null>(null);
+  const contextMenu = useContextMenu<ProjectContextTarget>();
   // Persisted per-node expand/collapse state matching SidebarAgentsPanel.
   const [nodeExpandedMap, setNodeExpandedMap] = useState<Record<string, boolean>>(
     readPersistedProjectNodeExpandedMap,
@@ -461,10 +479,91 @@ export default function SidebarTaskList({
   );
 
   const activeNodeGroup = nodeGroupById.get(normalizedActiveNodeId) ?? nodeGroups[0];
+  const modalNodeGroup =
+    (modalState?.nodeId ? nodeGroupById.get(normalizeNodeId(modalState.nodeId)) : undefined)
+    ?? activeNodeGroup;
   const parentCandidates = useMemo(
-    () => (activeNodeGroup?.tree.topLevelTasks ?? []).filter((task) => task.id !== COORDINATOR_TASK_ID),
-    [activeNodeGroup],
+    () => (modalNodeGroup?.tree.topLevelTasks ?? []).filter((task) => task.id !== COORDINATOR_TASK_ID),
+    [modalNodeGroup],
   );
+
+  const handleConfirmContextAction = async (action: ProjectPendingConfirmAction) => {
+    const targetNode = normalizeNodeId(action.nodeId);
+    if (action.kind === 'archive') {
+      await updateTask(action.task.id, { status: 'archived' }, targetNode);
+      if (drawerTarget?.taskId === action.task.id && drawerTarget?.nodeId === targetNode) {
+        setDrawerTarget(null);
+      }
+      return;
+    }
+    if (action.kind === 'restore') {
+      await updateTask(action.task.id, { status: 'in_progress' }, targetNode);
+      return;
+    }
+    if (typeof deleteTask === 'function') {
+      await deleteTask(action.task.id, targetNode);
+      if (drawerTarget?.taskId === action.task.id && drawerTarget?.nodeId === targetNode) {
+        setDrawerTarget(null);
+      }
+    }
+  };
+
+  const contextMenuItems = useMemo(() => {
+    if (!contextMenu.state) return [];
+    const target = contextMenu.state.data;
+    const targetNode = normalizeNodeId(target.nodeId);
+    const nodeInfo = nodesById.get(targetNode);
+    const group = nodeGroupById.get(targetNode);
+    const isNodeOffline =
+      isRemoteNodeId(targetNode)
+      && ((nodeInfo && !nodeInfo.isLocal && nodeInfo.status !== 'online') || Boolean(group?.snapshot.isOffline));
+
+    return buildProjectContextMenuItems(target, {
+      isNodeOffline,
+      canOpenGroupChat: Boolean(groupChat),
+      onOpenGroupChat: async (task, nodeId) => {
+        await openProjectGroupChatChannel(groupChat, task.id, nodeId);
+      },
+      onOpenDetail: (task, nodeId) => {
+        if (nodeId !== normalizedActiveNodeId) {
+          setActiveNodeId(nodeId);
+        }
+        selectTaskOnNode(task.id, nodeId);
+        workspaceActions.openKanban();
+        setDrawerTarget({ taskId: task.id, nodeId });
+      },
+      onOpenDirectory: (task, nodeId) => {
+        if (!task.taskDir) return;
+        const openDir = openRepoDrawer ?? toggleRepoDrawer;
+        openDir?.({
+          name: task.title,
+          path: task.taskDir,
+          ...(isRemoteNodeId(nodeId) ? { nodeId } : {}),
+        });
+      },
+      onOpenReadme: (task, nodeId) => {
+        const readmePath = resolveProjectReadmePath(task);
+        if (!readmePath) return;
+        workspaceActions.openTaskFile(readmePath, nodeId);
+      },
+      onEditProject: (task, nodeId) => {
+        setModalState({ mode: 'edit', task, nodeId });
+      },
+      onCreateSubtask: (task, nodeId) => {
+        setModalState({ mode: 'create', defaultParentId: task.id, nodeId });
+      },
+      onRequestArchive: (task, nodeId) => {
+        setPendingConfirmAction({ kind: 'archive', task, nodeId });
+      },
+      onRequestRestore: (task, nodeId) => {
+        setPendingConfirmAction({ kind: 'restore', task, nodeId });
+      },
+      onRequestDelete: (task, nodeId) => {
+        setPendingConfirmAction({ kind: 'delete', task, nodeId });
+      },
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [contextMenu.state, groupChat, nodeGroupById, nodesById, normalizedActiveNodeId, openRepoDrawer, toggleRepoDrawer, workspaceActions]);
 
   if (trackedSelectedId !== selectedTaskId) {
     setTrackedSelectedId(selectedTaskId);
@@ -568,6 +667,13 @@ export default function SidebarTaskList({
         data-testid={`sidebar-task-card-${task.id}`}
         data-node-id={cardNodeId}
         data-selected={isSelected ? 'true' : 'false'}
+        onContextMenu={(event) =>
+          contextMenu.open(event, {
+            task,
+            nodeId: cardNodeId,
+            isArchived: safeStatus === 'archived',
+          })
+        }
         className={`relative rounded-md transition-colors ${
           isSelected ? 'bg-primary/10' : ''
         }`}
@@ -800,22 +906,44 @@ export default function SidebarTaskList({
           hasSubtasks={Boolean(
             modalState.mode === 'edit'
             && modalState.task
-            && (activeNodeGroup?.tree.childrenByParentId.get(modalState.task.id)?.length ?? 0) > 0,
+            && (modalNodeGroup?.tree.childrenByParentId.get(modalState.task.id)?.length ?? 0) > 0,
           )}
-          availableRepos={activeNodeGroup?.snapshot.availableRepos ?? availableRepos}
+          availableRepos={modalNodeGroup?.snapshot.availableRepos ?? availableRepos}
+          nodeId={modalState.nodeId ?? normalizedActiveNodeId}
           onClose={() => setModalState(null)}
           onSubmit={async (values) => {
+            const targetNode = modalState.nodeId ? normalizeNodeId(modalState.nodeId) : undefined;
             if (modalState.mode === 'edit' && modalState.task) {
-              await updateTask(modalState.task.id, {
-                title: values.title,
-                parentId: values.parentId,
-                status: values.status,
-                repos: values.repos,
-              });
+              await updateTask(
+                modalState.task.id,
+                {
+                  title: values.title,
+                  parentId: values.parentId,
+                  status: values.status,
+                  repos: values.repos,
+                },
+                targetNode,
+              );
             } else {
-              await createTask(values);
+              await createTask(values, targetNode);
             }
           }}
+        />
+      )}
+
+      <AppContextMenu
+        anchor={contextMenu.state?.anchor ?? null}
+        items={contextMenuItems}
+        onClose={contextMenu.close}
+        ariaLabel="项目右键菜单"
+        testId="sidebar-project-context-menu"
+      />
+
+      {pendingConfirmAction && (
+        <ProjectActionConfirmModal
+          action={pendingConfirmAction}
+          onClose={() => setPendingConfirmAction(null)}
+          onConfirm={handleConfirmContextAction}
         />
       )}
 

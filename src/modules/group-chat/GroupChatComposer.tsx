@@ -4,7 +4,7 @@ import type {
   RefObject,
 } from 'react';
 import type { JSONContent } from '@tiptap/core';
-import { AlertCircle } from 'lucide-react';
+import { AlertCircle, CornerUpLeft } from 'lucide-react';
 
 import {
   lookupAuthoritativeAvatarPokemonId,
@@ -16,6 +16,7 @@ import {
   resolveProjectChannelBadgeSeed,
   type ChannelDisplayInfo,
 } from '@/modules/group-chat/channelDisplay';
+import type { ComposerReplyQuote } from '@/modules/group-chat/chatContextMenuHelpers';
 import type {
   ChannelComposerDraft,
   PendingChatImage,
@@ -348,6 +349,8 @@ export type GroupChatComposerProps = {
   isTransparentAgentDm: boolean;
   errorBannerMessage: string | null;
   activeDraft: ChannelComposerDraft;
+  replyQuote?: ComposerReplyQuote | null;
+  onClearReplyQuote?: () => void;
   pendingImages: readonly PendingChatImage[];
   isDraggingImages: boolean;
   isSending: boolean;
@@ -389,6 +392,8 @@ export function GroupChatComposer({
   isTransparentAgentDm,
   errorBannerMessage,
   activeDraft,
+  replyQuote = null,
+  onClearReplyQuote,
   pendingImages,
   isDraggingImages,
   isSending,
@@ -474,6 +479,43 @@ export function GroupChatComposer({
               onChange={onFileInputChange}
               className="hidden"
             />
+
+            {replyQuote && (
+              <div
+                data-testid="composer-reply-quote-bar"
+                className="mx-3 mt-3.5 flex items-center justify-between gap-2 rounded-[4px] border border-border/70 border-l-2 border-l-primary bg-muted/50 px-2.5 py-1.5 text-xs"
+              >
+                <div className="flex min-w-0 flex-1 items-center gap-1.5">
+                  <CornerUpLeft className="h-3.5 w-3.5 shrink-0 text-primary/80" />
+                  <span
+                    data-testid="composer-reply-quote-sender"
+                    className="shrink-0 font-semibold text-foreground"
+                  >
+                    {replyQuote.senderName}
+                  </span>
+                  <span className="shrink-0 text-muted-foreground/70">:</span>
+                  <span
+                    data-testid="composer-reply-quote-excerpt"
+                    className="min-w-0 flex-1 truncate text-muted-foreground"
+                    title={replyQuote.excerpt}
+                  >
+                    {replyQuote.excerpt}
+                  </span>
+                </div>
+                {onClearReplyQuote && (
+                  <button
+                    type="button"
+                    data-testid="composer-reply-quote-clear"
+                    aria-label="取消引用回复"
+                    title="取消引用"
+                    onClick={onClearReplyQuote}
+                    className="flex h-5 w-5 shrink-0 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+                  >
+                    <PixelCloseIcon className="h-3 w-3" />
+                  </button>
+                )}
+              </div>
+            )}
 
             {pendingImages.length > 0 && (
               <div

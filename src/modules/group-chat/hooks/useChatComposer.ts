@@ -7,6 +7,10 @@ import type { JSONContent } from '@tiptap/core';
 
 import type { AgentAvatarIndex } from '@/modules/group-chat/agentAvatarIndex';
 import {
+  formatQuotedReplyPrefix,
+  type ComposerReplyQuote,
+} from '@/modules/group-chat/chatContextMenuHelpers';
+import {
   CHAT_IMAGE_MAX_BYTES,
   CHAT_IMAGE_MAX_COUNT,
   extractImageFilesFromTransfer,
@@ -24,7 +28,7 @@ import {
   formatStructuredMentionToken,
   mergeChatNodeStatuses,
 } from '@/modules/group-chat/structuredMentions';
-import type { SerializedComposerDoc } from '@/modules/group-chat/tiptap/composerDocCodec';
+import type { FridayMentionAttrs, SerializedComposerDoc } from '@/modules/group-chat/tiptap/composerDocCodec';
 import type { GroupChatComposerEditorHandle } from '@/modules/group-chat/tiptap/GroupChatTiptapEditor';
 import {
   EMPTY_MENTION_SUGGESTION_STATE,
@@ -81,6 +85,7 @@ export function useChatComposer({
     draftsByChannel,
     setChannelDraftDocument,
     setChannelDraftImages,
+    setChannelDraftReplyQuote,
     clearChannelDraft,
   } = useGroupChatDrafts();
 
@@ -88,6 +93,7 @@ export function useChatComposer({
   const draft = activeDraftEntry.text;
   const pendingImages = activeDraftEntry.pendingImages;
   const selectedMentions = activeDraftEntry.mentions;
+  const replyQuote = activeDraftEntry.replyQuote ?? null;
 
   const [previewPendingImageState, setPreviewPendingImageState] = useState<PendingImagePreview | null>(null);
   const previewPendingImage = previewPendingImageState?.channelId === activeChannelId
@@ -178,6 +184,24 @@ export function useChatComposer({
   const triggerAtMentionPicker = useCallback(() => {
     editorRef.current?.insertAtTrigger();
   }, []);
+
+  const insertMentionIntoComposer = useCallback((attrs: FridayMentionAttrs) => {
+    editorRef.current?.insertMentionAttrs(attrs);
+  }, []);
+
+  const setReplyQuote = useCallback(
+    (quote: ComposerReplyQuote | null) => {
+      setChannelDraftReplyQuote(activeChannelIdRef.current, quote);
+      if (quote) {
+        editorRef.current?.focus();
+      }
+    },
+    [setChannelDraftReplyQuote],
+  );
+
+  const clearReplyQuote = useCallback(() => {
+    setChannelDraftReplyQuote(activeChannelIdRef.current, null);
+  }, [setChannelDraftReplyQuote]);
 
   const uploadPendingImages = useCallback(
     async (files: File[]) => {
@@ -360,6 +384,7 @@ export function useChatComposer({
     const mentionsSnapshot = liveSerialized ? liveSerialized.mentions : storedDraft.mentions;
     const docSnapshot = editorRef.current ? editorRef.current.getDoc() : (storedDraft.doc ?? null);
     const stagedSnapshot = storedDraft.pendingImages;
+    const quoteSnapshot = storedDraft.replyQuote ?? null;
     const currentReady = stagedSnapshot.filter(
       (item) => item.status === 'ready' && Boolean(item.uploadedPath),
     );
@@ -377,13 +402,16 @@ export function useChatComposer({
     setUploadErrorState((prev) => (prev?.channelId === targetChannelId ? null : prev));
     setSuggestionState(EMPTY_MENTION_SUGGESTION_STATE);
 
-    const outgoingContent =
+    const baseOutgoingContent =
       trimmed
       || (mentionsSnapshot.length > 0
         ? mentionsSnapshot
             .map((entry) => formatStructuredMentionToken(entry.id, entry.displayName))
             .join(' ')
         : '[图片]');
+    const outgoingContent = quoteSnapshot
+      ? `${formatQuotedReplyPrefix(quoteSnapshot)}${baseOutgoingContent}`
+      : baseOutgoingContent;
 
     const sent = await sendMessage(
       outgoingContent,
@@ -399,6 +427,9 @@ export function useChatComposer({
           text: rawDraft,
           mentions: mentionsSnapshot,
         });
+      }
+      if (quoteSnapshot && !currentStored?.replyQuote) {
+        setChannelDraftReplyQuote(targetChannelId, quoteSnapshot);
       }
       setChannelDraftImages(targetChannelId, (prev) => (prev.length > 0 ? prev : stagedSnapshot));
       if (activeChannelIdRef.current === targetChannelId) {
@@ -421,6 +452,7 @@ export function useChatComposer({
     sendMessage,
     setChannelDraftDocument,
     setChannelDraftImages,
+    setChannelDraftReplyQuote,
   ]);
 
   const openPreviewPendingImage = useCallback(
@@ -444,6 +476,7 @@ export function useChatComposer({
     draft,
     pendingImages,
     selectedMentions,
+    replyQuote,
     previewPendingImage,
     uploadError,
     isDraggingImages,
@@ -462,6 +495,9 @@ export function useChatComposer({
     handleHighlightMention,
     handleSelectMentionCandidate,
     triggerAtMentionPicker,
+    insertMentionIntoComposer,
+    setReplyQuote,
+    clearReplyQuote,
     handleRemovePendingImage,
     handlePasteImages,
     handleDropImages,

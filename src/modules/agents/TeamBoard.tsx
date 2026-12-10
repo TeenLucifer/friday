@@ -11,6 +11,11 @@ import {
   Trash2,
 } from 'lucide-react';
 
+import {
+  AgentActionConfirmModal,
+  buildAgentContextMenuItems,
+  type AgentPendingConfirmAction,
+} from '@/modules/agents/agentContextMenu';
 import AgentCreateModal from '@/modules/agents/AgentCreateModal';
 import AgentDetailDrawer from '@/modules/agents/AgentDetailDrawer';
 import AgentEditModal from '@/modules/agents/AgentEditModal';
@@ -35,6 +40,7 @@ import { useBusySessionIdSetOptional } from '@/shared/context/SessionProtectionC
 import { matchesAnyFuzzyField } from '@/shared/fuzzySearch';
 import { formatPlatformBadge, isRemoteNodeId, LOCAL_NODE_ID, normalizeNodeId } from '@/shared/nodeRouting';
 import {
+  AppContextMenu,
   FridaySelect,
   LLMProviderLogo,
   PixelBusyMatrix,
@@ -43,6 +49,7 @@ import {
   PixelPlusIcon,
   PixelPokeBallIcon,
   PixelSearchIcon,
+  useContextMenu,
   type FridaySelectOption,
 } from '@/shared/ui';
 
@@ -141,6 +148,19 @@ function TeamBoard({
   const [deletingTarget, setDeletingTarget] = useState<AgentRecord | null>(null);
   const [deletingAgent, setDeletingAgent] = useState(false);
   const [deleteError, setDeleteError] = useState<string | null>(null);
+  const [pendingConfirmAction, setPendingConfirmAction] = useState<AgentPendingConfirmAction | null>(null);
+  const contextMenu = useContextMenu<AgentRecord>();
+
+  const offlineRemoteNodeIds = useMemo(() => {
+    const set = new Set<string>();
+    for (const node of nodes) {
+      const nid = normalizeNodeId(node.id);
+      if (isRemoteNodeId(nid) && !node.isLocal && node.status !== 'online') {
+        set.add(nid);
+      }
+    }
+    return set;
+  }, [nodes]);
 
   const allAgents = useMemo(() => agentsCtx?.agents ?? [], [agentsCtx?.agents]);
   const roleTemplates = useMemo(() => agentsCtx?.roleTemplates ?? [], [agentsCtx?.roleTemplates]);
@@ -504,6 +524,50 @@ function TeamBoard({
     }
   };
 
+  const handleConfirmContextAction = async (action: AgentPendingConfirmAction) => {
+    if (!agentsCtx) return;
+    const { kind, agent } = action;
+    if (kind === 'reset-session') {
+      await agentsCtx.resetAgentSession(agent.id, agent.nodeId);
+      return;
+    }
+    if (kind === 'archive') {
+      await agentsCtx.updateAgent(agent.id, { status: 'archived' }, agent.nodeId);
+      return;
+    }
+    if (agent.status !== 'archived') {
+      await agentsCtx.updateAgent(agent.id, { status: 'archived' }, agent.nodeId);
+    }
+    await agentsCtx.deleteAgent(agent.id, agent.nodeId);
+    if (detailAgentKey === getAgentKey(agent)) {
+      setDetailAgentKey(null);
+    }
+  };
+
+  const contextMenuItems = useMemo(() => {
+    if (!contextMenu.state) return [];
+    const targetAgent = contextMenu.state.data;
+    const targetNodeId = normalizeNodeId(targetAgent.nodeId);
+    const isNodeOffline = offlineRemoteNodeIds.has(targetNodeId);
+    return buildAgentContextMenuItems(targetAgent, {
+      isNodeOffline,
+      canStartDm: Boolean(groupChat),
+      canResetSession: typeof agentsCtx?.resetAgentSession === 'function',
+      onOpenTerminal: handleOpenAgentTerminal,
+      onStartDm: groupChat ? handleOpenAgentDm : undefined,
+      onEditAgent: (agent) => {
+        setDetailAgentKey(null);
+        setEditingAgent(agent);
+      },
+      onOpenWorkspace: handleOpenAgentWorkspace,
+      onRequestResetSession: (agent) => setPendingConfirmAction({ kind: 'reset-session', agent }),
+      onRequestArchive: (agent) => setPendingConfirmAction({ kind: 'archive', agent }),
+      onRestoreAgent: handleRestoreArchivedAgent,
+      onRequestDelete: (agent) => setPendingConfirmAction({ kind: 'delete', agent }),
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [agentsCtx, contextMenu.state, groupChat, offlineRemoteNodeIds]);
+
   const renderAgentCard = (agent: AgentRecord, isArchivedCard = false) => {
     const pokemon = resolveAgentPokemonSpec(agent);
     const liveStatus = resolveAgentLiveStatus(agent, busySessionIds);
@@ -539,6 +603,7 @@ function TeamBoard({
         role="button"
         tabIndex={0}
         onClick={() => setDetailAgentKey(cardKey)}
+        onContextMenu={(event) => contextMenu.open(event, agent)}
         onKeyDown={(event) => {
           if (event.key === 'Enter' || event.key === ' ') {
             event.preventDefault();
@@ -1145,6 +1210,20 @@ function TeamBoard({
           onClose={() => setEvolvingTarget(null)}
         />
       )}
+
+      <AppContextMenu
+        anchor={contextMenu.state?.anchor ?? null}
+        items={contextMenuItems}
+        onClose={contextMenu.close}
+        ariaLabel="团队成员右键菜单"
+        testId="team-agent-context-menu"
+      />
+
+      <AgentActionConfirmModal
+        action={pendingConfirmAction}
+        onClose={() => setPendingConfirmAction(null)}
+        onConfirm={handleConfirmContextAction}
+      />
     </div>
   );
 }

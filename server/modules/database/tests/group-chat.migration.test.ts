@@ -360,4 +360,83 @@ describe('group-chat SQLite migration from legacy schema', () => {
       db.close();
     }
   });
+
+  it('refuses to merge a local:_friday legacy DM into the local coordinator when all channel messages originated from remote nodes', () => {
+    const db = new Database(':memory:');
+    try {
+      db.exec(INIT_SCHEMA_SQL);
+      runMigrations(db);
+
+      // Seed local coordinator (`win-friday`, role `总控`, node_id='local')
+      db.prepare(`
+        INSERT INTO workbench_agents (
+          id, node_id, name, role, provider, session_id, avatar_pokemon_id, status
+        ) VALUES
+          ('win-friday', 'local', '固拉多', '总控', 'agy', 'sid-win-coord', 383, 'active')
+      `).run();
+
+      // 1. Misattributed legacy DM claiming `session:local:_friday:...` whose messages ALL came from remote node `node-mac`
+      const remoteOnlyDm = 'dm:session:local:_friday:sid-mac-legacy__user:local';
+      db.prepare(`
+        INSERT INTO group_channels (id, kind, title, participants_json, created_at, updated_at)
+        VALUES (?, 'dm', '我 ↔ 阿尔宙斯', ?, '2026-12-08T08:00:00.000Z', '2026-12-09T09:00:00.000Z')
+      `).run(
+        remoteOnlyDm,
+        JSON.stringify([
+          { key: 'user:local', kind: 'user', nodeId: 'local', label: '我' },
+          {
+            key: 'session:local:_friday:sid-mac-legacy',
+            kind: 'session',
+            nodeId: 'local',
+            taskId: '_friday',
+            sessionId: 'sid-mac-legacy',
+            label: '星期五 · high',
+          },
+        ]),
+      );
+
+      db.prepare(`
+        INSERT INTO group_messages (msg_uid, channel_id, sender_type, sender_name, node_id, task_id, session_id, kind, content)
+        VALUES
+          ('remote-origin-1', ?, 'owner', '阿尔宙斯', 'node-mac-1', '_friday', 'sid-mac-legacy', 'chat', 'Mac 端历史回复 1'),
+          ('remote-origin-2', ?, 'user', '黄皮耗子', 'node-mac-1', NULL, NULL, 'chat', 'Mac 端历史提问 2')
+      `).run(remoteOnlyDm, remoteOnlyDm);
+
+      // 2. Genuine local legacy DM (`task:local:_friday`) with at least one `local` message MUST still migrate
+      const localOriginDm = 'dm:task:local:_friday__user:local';
+      db.prepare(`
+        INSERT INTO group_channels (id, kind, title, participants_json, created_at, updated_at)
+        VALUES (?, 'dm', '我 ↔ 固拉多', ?, '2026-12-09T10:00:00.000Z', '2026-12-09T10:05:00.000Z')
+      `).run(
+        localOriginDm,
+        JSON.stringify([
+          { key: 'user:local', kind: 'user', nodeId: 'local', label: '我' },
+          { key: 'task:local:_friday', kind: 'owner', nodeId: 'local', taskId: '_friday', label: '固拉多' },
+        ]),
+      );
+      db.prepare(`
+        INSERT INTO group_messages (msg_uid, channel_id, sender_type, sender_name, node_id, task_id, kind, content)
+        VALUES ('local-origin-1', ?, 'user', '黄皮耗子', ' local ', NULL, 'chat', '本机单聊消息')
+      `).run(localOriginDm);
+
+      // Run migration!
+      runMigrations(db);
+
+      const repo = createGroupChatRepository(() => db);
+      const canonicalWinDm = 'dm:agent:local:win-friday__user:local';
+
+      // Remote-only legacy DM must remain untouched and NOT be merged into `win-friday`
+      assert.ok(repo.getChannelById(remoteOnlyDm), 'remote-only _friday legacy DM must not merge into local coordinator');
+      const remoteOnlyMsgs = repo.listMessages({ channelId: remoteOnlyDm, limit: 10 }).messages;
+      assert.deepEqual(remoteOnlyMsgs.map((m) => m.msgUid), ['remote-origin-1', 'remote-origin-2']);
+
+      // Genuine local DM migrated cleanly without absorbing any remote-only messages
+      assert.equal(repo.getChannelById(localOriginDm), null);
+      assert.ok(repo.getChannelById(canonicalWinDm));
+      const canonicalMsgs = repo.listMessages({ channelId: canonicalWinDm, limit: 10 }).messages;
+      assert.deepEqual(canonicalMsgs.map((m) => m.msgUid), ['local-origin-1']);
+    } finally {
+      db.close();
+    }
+  });
 });

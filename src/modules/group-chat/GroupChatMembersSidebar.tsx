@@ -1,7 +1,19 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { KeyboardEvent as ReactKeyboardEvent, PointerEvent as ReactPointerEvent } from 'react';
-import { ChevronDown, ChevronRight } from 'lucide-react';
+import {
+  Archive,
+  AtSign,
+  ChevronDown,
+  ChevronRight,
+  FolderOpen,
+  MessageSquare,
+  RotateCcw,
+  Terminal,
+  UserMinus,
+  UserRound,
+} from 'lucide-react';
 
+import type { AgentRecord } from '@/modules/agents';
 import {
   isArchivedAgentTarget,
   lookupAuthoritativeAgentMeta,
@@ -12,8 +24,19 @@ import {
   formatOwnerDisplayName,
   isArchivedProjectChannel,
   isProjectGroupChannel,
+  resolveProjectChannelTarget,
 } from '@/modules/group-chat/channelDisplay';
-import type { StartDmTarget } from '@/modules/group-chat/context/GroupChatContext';
+import { ChatAgentEditModalHost } from '@/modules/group-chat/ChatContextActionModals';
+import {
+  findMatchingAgentRecord,
+  isCoordinatorMemberLike,
+  usePublishedAgentsSnapshot,
+  useTasksSafe,
+} from '@/modules/group-chat/chatContextMenuHelpers';
+import {
+  useGroupChatOptional,
+  type StartDmTarget,
+} from '@/modules/group-chat/context/GroupChatContext';
 import { PokemonAvatar, readAvatarPokemonId } from '@/modules/group-chat/GroupChatAvatar';
 import {
   getPokemonAvatarById,
@@ -30,6 +53,7 @@ import {
   type SessionMemberItem,
 } from '@/modules/group-chat/taskMemberAggregation';
 import { useNodes } from '@/modules/nodes';
+import { api, readApiJson } from '@/shared/api';
 import {
   COORDINATOR_TASK_ID,
   formatPlatformBadge,
@@ -45,7 +69,13 @@ import type {
   GroupMemberRecord,
   GroupUnassignedTaskRecord,
 } from '@/shared/types';
-import { PixelChatIcon, PixelChevronsRightIcon } from '@/shared/ui';
+import {
+  AppContextMenu,
+  PixelChatIcon,
+  PixelChevronsRightIcon,
+  useContextMenu,
+  type ContextMenuItem,
+} from '@/shared/ui';
 
 export const CHAT_MEMBERS_SIDEBAR_WIDTH_STORAGE_KEY = 'friday:chat-members-sidebar-width';
 export const CHAT_MEMBERS_NODE_EXPANDED_STORAGE_KEY = 'friday:chat-members-node-expanded';
@@ -126,6 +156,7 @@ type GroupChatMembersSidebarProps = {
   isLoading: boolean;
   onStartDm: (target: StartDmTarget) => Promise<GroupChannelSummary | null>;
   onOpenTerminal?: (session: SessionMemberItem) => void;
+  onMentionMember?: (session: SessionMemberItem) => void;
   onFocusTask: (taskId: string, nodeId?: string) => void;
   onCollapse?: () => void;
 };
@@ -640,11 +671,17 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
   isLoading,
   onStartDm,
   onOpenTerminal,
+  onMentionMember,
   onFocusTask,
   onCollapse,
 }: GroupChatMembersSidebarProps) {
   const isProjectGroup = Boolean(activeChannel && isProjectGroupChannel(activeChannel));
   const isArchivedProjectGroup = Boolean(activeChannel && isArchivedProjectChannel(activeChannel));
+  const groupChatContext = useGroupChatOptional();
+  const tasksCtx = useTasksSafe();
+  const publishedAgents = usePublishedAgentsSnapshot();
+  const memberContextMenu = useContextMenu<SessionMemberItem>();
+  const [editingAgent, setEditingAgent] = useState<AgentRecord | null>(null);
   const [sidebarWidth, setSidebarWidth] = useState<number>(readPersistedSidebarWidth);
   const [isResizing, setIsResizing] = useState(false);
   const [nodeExpandedMap, setNodeExpandedMap] = useState<Record<string, boolean>>(
@@ -834,29 +871,315 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
     return avatarIdBySessionKey.get(`${nid}:${session.taskId}`) ?? null;
   };
 
-  const handleStartSessionDm = (session: SessionMemberItem) => {
+  const handleStartSessionDm = useCallback((session: SessionMemberItem) => {
     const dmTarget: StartDmTarget = !session.sessionId && session.agentId
       ? {
+          toAgentId: session.agentId,
           toMemberId: `agent:${session.nodeId}:${session.agentId}`,
           toTaskId: session.taskId,
           toNodeId: session.nodeId,
         }
       : {
+          ...(session.agentId ? { toAgentId: session.agentId } : {}),
           ...(session.memberId ? { toMemberId: session.memberId } : {}),
           toTaskId: session.taskId,
           toNodeId: session.nodeId,
           ...(session.sessionId ? { toSessionId: session.sessionId } : {}),
         };
     void onStartDm(dmTarget);
-  };
+  }, [onStartDm]);
 
-  const handleOpenSessionTerminal = (session: SessionMemberItem) => {
+  const handleOpenSessionTerminal = useCallback((session: SessionMemberItem) => {
     if (onOpenTerminal) {
       onOpenTerminal(session);
     } else {
       onFocusTask(session.taskId, session.nodeId);
     }
-  };
+  }, [onFocusTask, onOpenTerminal]);
+
+  const resolveMemberAgentContext = useCallback(
+    (session: SessionMemberItem) => {
+      const nodeId = normalizeParticipantNode(session.nodeId);
+      const authMeta = lookupAuthoritativeAgentMeta(
+        {
+          nodeId,
+          agentId: session.agentId,
+          taskId: session.isOwner ? COORDINATOR_TASK_ID : session.taskId,
+          sessionId: session.sessionId,
+        },
+        agentAvatarIndex,
+      );
+      const matchedAgent = findMatchingAgentRecord(publishedAgents, {
+        nodeId,
+        agentId: session.agentId || authMeta?.id,
+        sessionId: session.sessionId || authMeta?.sessionId,
+        taskId: session.taskId,
+        isOwner: session.isOwner,
+      });
+      const resolvedAgentId = session.agentId?.trim() || matchedAgent?.id?.trim() || authMeta?.id?.trim() || null;
+      const workspaceDir =
+        matchedAgent?.workspaceDir?.trim()
+        || authMeta?.workspaceDir?.trim()
+        || (session.isOwner && nodeId === LOCAL_NODE_ID ? tasksCtx?.localFridayTask?.taskDir?.trim() : null)
+        || null;
+      const isCoordinator = isCoordinatorMemberLike({
+        isOwner: session.isOwner,
+        role: matchedAgent?.role ?? session.agentRole ?? authMeta?.role,
+        agentId: resolvedAgentId,
+        taskId: session.taskId,
+      });
+      return {
+        nodeId,
+        authMeta,
+        matchedAgent,
+        resolvedAgentId,
+        workspaceDir,
+        isCoordinator,
+      };
+    },
+    [agentAvatarIndex, publishedAgents, tasksCtx?.localFridayTask?.taskDir],
+  );
+
+  const handleEditMemberAgent = useCallback(
+    async (session: SessionMemberItem) => {
+      const resolved = resolveMemberAgentContext(session);
+      if (resolved.matchedAgent) {
+        setEditingAgent(resolved.matchedAgent);
+        return;
+      }
+      if (resolved.resolvedAgentId && api.agents?.get) {
+        try {
+          const response = await api.agents.get(resolved.resolvedAgentId, resolved.nodeId);
+          if (response.ok) {
+            const payload = await readApiJson<{ agent?: AgentRecord }>(response);
+            if (payload.agent) {
+              setEditingAgent(payload.agent);
+            }
+          }
+        } catch {
+          // Ignore non-fatal fetch failures for deleted/unreachable agents.
+        }
+      }
+    },
+    [resolveMemberAgentContext],
+  );
+
+  const handleOpenMemberWorkspaceDir = useCallback(
+    (session: SessionMemberItem) => {
+      const resolved = resolveMemberAgentContext(session);
+      if (!resolved.workspaceDir || !tasksCtx?.openRepoDrawer) return;
+      tasksCtx.openRepoDrawer({
+        name: session.displayName,
+        path: resolved.workspaceDir,
+        ...(isRemoteNodeId(resolved.nodeId) ? { nodeId: resolved.nodeId } : {}),
+      });
+    },
+    [resolveMemberAgentContext, tasksCtx],
+  );
+
+  const handleRemoveMemberFromProject = useCallback(
+    async (session: SessionMemberItem) => {
+      if (!activeChannel || !isProjectGroup || isArchivedProjectGroup) return;
+      const projectTarget = resolveProjectChannelTarget(activeChannel);
+      const resolved = resolveMemberAgentContext(session);
+      if (!projectTarget || !resolved.resolvedAgentId) return;
+      if (
+        typeof window !== 'undefined'
+        && typeof window.confirm === 'function'
+        && !window.confirm(`确认将「${session.displayName}」移出当前项目？`)
+      ) {
+        return;
+      }
+      const projectNodeId = normalizeNodeId(projectTarget.nodeId);
+      if (api.tasks?.removeMember) {
+        await api.tasks.removeMember(projectTarget.taskId, resolved.resolvedAgentId, projectNodeId);
+      }
+      await Promise.allSettled([
+        groupChatContext?.refreshChannels?.() ?? Promise.resolve(),
+        groupChatContext?.refreshMembers?.() ?? Promise.resolve(),
+        groupChatContext?.refreshAgentAvatars?.() ?? Promise.resolve(),
+      ]);
+    },
+    [activeChannel, groupChatContext, isArchivedProjectGroup, isProjectGroup, resolveMemberAgentContext],
+  );
+
+  const handleResetMemberSession = useCallback(
+    async (session: SessionMemberItem) => {
+      const resolved = resolveMemberAgentContext(session);
+      if (!resolved.resolvedAgentId) return;
+      if (
+        typeof window !== 'undefined'
+        && typeof window.confirm === 'function'
+        && !window.confirm(`确认重置「${session.displayName}」的会话？重置后下次唤醒将开启全新对话。`)
+      ) {
+        return;
+      }
+      if (api.agents?.resetSession) {
+        await api.agents.resetSession(resolved.resolvedAgentId, resolved.nodeId);
+      }
+      await Promise.allSettled([
+        groupChatContext?.refreshMembers?.() ?? Promise.resolve(),
+        groupChatContext?.refreshChannels?.() ?? Promise.resolve(),
+        groupChatContext?.refreshAgentAvatars?.() ?? Promise.resolve(),
+      ]);
+    },
+    [groupChatContext, resolveMemberAgentContext],
+  );
+
+  const handleArchiveOrDeleteMember = useCallback(
+    async (session: SessionMemberItem) => {
+      const resolved = resolveMemberAgentContext(session);
+      if (!resolved.resolvedAgentId || resolved.isCoordinator) return;
+      const isAlreadyArchived = resolved.matchedAgent?.status === 'archived';
+      const confirmMsg = isAlreadyArchived
+        ? `确认彻底删除员工「${session.displayName}」？此操作不可撤销。`
+        : `确认归档员工「${session.displayName}」？归档后该员工将从活跃列表与项目群中移出。`;
+      if (
+        typeof window !== 'undefined'
+        && typeof window.confirm === 'function'
+        && !window.confirm(confirmMsg)
+      ) {
+        return;
+      }
+      if (isAlreadyArchived) {
+        if (api.agents?.delete) {
+          await api.agents.delete(resolved.resolvedAgentId, resolved.nodeId);
+        }
+      } else if (api.agents?.update) {
+        await api.agents.update(resolved.resolvedAgentId, { status: 'archived' }, resolved.nodeId);
+      }
+      await Promise.allSettled([
+        groupChatContext?.refreshMembers?.() ?? Promise.resolve(),
+        groupChatContext?.refreshChannels?.() ?? Promise.resolve(),
+        groupChatContext?.refreshAgentAvatars?.() ?? Promise.resolve(),
+      ]);
+    },
+    [groupChatContext, resolveMemberAgentContext],
+  );
+
+  const memberContextMenuItems = useMemo<ContextMenuItem[]>(() => {
+    const session = memberContextMenu.state?.data;
+    if (!session) return [];
+
+    const resolved = resolveMemberAgentContext(session);
+    const isNodeOffline =
+      isRemoteNodeOffline(resolved.nodeId, offlineRemoteNodeIds)
+      || Boolean(tasksCtx?.snapshotsByNode?.[resolved.nodeId]?.isOffline)
+      || Boolean(tasksCtx?.getNodeSnapshot?.(resolved.nodeId)?.isOffline);
+    const canInspectAgent = Boolean(resolved.matchedAgent || resolved.resolvedAgentId);
+
+    // Strictly read-only context menu for historical members inside archived project groups.
+    if (isArchivedProjectGroup) {
+      return [
+        {
+          id: 'view-agent-detail',
+          label: isNodeOffline ? '查看员工详情（节点离线）' : '查看员工详情',
+          icon: <UserRound className="h-3.5 w-3.5" />,
+          disabled: isNodeOffline || !canInspectAgent,
+          onSelect: () => handleEditMemberAgent(session),
+        },
+        {
+          id: 'start-dm',
+          label: '发起私聊',
+          icon: <MessageSquare className="h-3.5 w-3.5" />,
+          onSelect: () => handleStartSessionDm(session),
+        },
+      ];
+    }
+
+    const items: ContextMenuItem[] = [
+      {
+        id: 'open-terminal',
+        label: isNodeOffline ? '打开终端（节点离线）' : '打开终端',
+        icon: <Terminal className="h-3.5 w-3.5" />,
+        disabled: isNodeOffline,
+        onSelect: () => handleOpenSessionTerminal(session),
+      },
+      {
+        id: 'start-dm',
+        label: '发起私聊',
+        icon: <MessageSquare className="h-3.5 w-3.5" />,
+        onSelect: () => handleStartSessionDm(session),
+      },
+    ];
+
+    if (onMentionMember) {
+      items.push({
+        id: 'mention-member',
+        label: '在群里 @Ta',
+        icon: <AtSign className="h-3.5 w-3.5" />,
+        onSelect: () => onMentionMember(session),
+      });
+    }
+
+    items.push(
+      { type: 'separator', id: 'sep-member-info' },
+      {
+        id: 'edit-agent',
+        label: isNodeOffline ? '查看 / 编辑员工信息（节点离线）' : '查看 / 编辑员工信息',
+        icon: <UserRound className="h-3.5 w-3.5" />,
+        disabled: isNodeOffline || !canInspectAgent,
+        onSelect: () => handleEditMemberAgent(session),
+      },
+      {
+        id: 'open-agent-workspace',
+        label: isNodeOffline ? '查看员工工作目录（节点离线）' : '查看员工工作目录',
+        icon: <FolderOpen className="h-3.5 w-3.5" />,
+        disabled: isNodeOffline || !resolved.workspaceDir,
+        onSelect: () => handleOpenMemberWorkspaceDir(session),
+      },
+    );
+
+    if (isProjectGroup && !isArchivedProjectGroup && resolved.resolvedAgentId) {
+      items.push({
+        id: 'remove-from-project',
+        label: isNodeOffline ? '移出当前项目（节点离线）' : '移出当前项目',
+        icon: <UserMinus className="h-3.5 w-3.5" />,
+        disabled: isNodeOffline,
+        onSelect: () => handleRemoveMemberFromProject(session),
+      });
+    }
+
+    items.push(
+      { type: 'separator', id: 'sep-member-danger' },
+      {
+        id: 'reset-session',
+        label: isNodeOffline ? '重置会话（节点离线）' : '重置会话（新开对话）',
+        icon: <RotateCcw className="h-3.5 w-3.5" />,
+        disabled: isNodeOffline || !resolved.resolvedAgentId,
+        onSelect: () => handleResetMemberSession(session),
+      },
+      {
+        id: 'archive-or-delete-agent',
+        label: resolved.isCoordinator
+          ? '归档 / 删除员工（总控不可删）'
+          : isNodeOffline
+            ? '归档 / 删除员工（节点离线）'
+            : '归档 / 删除员工',
+        icon: <Archive className="h-3.5 w-3.5" />,
+        danger: true,
+        disabled: resolved.isCoordinator || isNodeOffline || !resolved.resolvedAgentId,
+        onSelect: () => handleArchiveOrDeleteMember(session),
+      },
+    );
+
+    return items;
+  }, [
+    handleArchiveOrDeleteMember,
+    handleEditMemberAgent,
+    handleOpenMemberWorkspaceDir,
+    handleOpenSessionTerminal,
+    handleRemoveMemberFromProject,
+    handleResetMemberSession,
+    handleStartSessionDm,
+    isArchivedProjectGroup,
+    isProjectGroup,
+    memberContextMenu.state?.data,
+    offlineRemoteNodeIds,
+    onMentionMember,
+    resolveMemberAgentContext,
+    tasksCtx,
+  ]);
 
   const renderSessionRow = (session: SessionMemberItem) => {
     const isOffline = session.status === 'offline';
@@ -884,6 +1207,7 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
         data-member-id={session.memberId ?? ''}
         data-member-status={session.status}
         title={rowTitle}
+        onContextMenu={(event) => memberContextMenu.open(event, session)}
         className="group relative flex items-center gap-1 rounded-lg px-1.5 py-0.5 transition-colors hover:bg-accent/70"
       >
         <button
@@ -1079,6 +1403,7 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
         data-member-id={session.memberId ?? ''}
         data-member-status={session.status}
         title={rowTitle}
+        onContextMenu={(event) => memberContextMenu.open(event, session)}
         className={`group relative flex items-center gap-1 rounded-lg px-1.5 py-0.5 transition-colors ${
           isArchivedProjectGroup ? '' : 'hover:bg-accent/70'
         }`}
@@ -1227,6 +1552,23 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
           </div>
         )}
       </div>
+
+      <AppContextMenu
+        anchor={memberContextMenu.state?.anchor ?? null}
+        items={memberContextMenuItems}
+        onClose={memberContextMenu.close}
+        ariaLabel="成员操作菜单"
+        testId="chat-member-context-menu"
+      />
+
+      <ChatAgentEditModalHost
+        agent={editingAgent}
+        onClose={() => setEditingAgent(null)}
+        onMutated={() => {
+          void groupChatContext?.refreshMembers?.();
+          void groupChatContext?.refreshChannels?.();
+        }}
+      />
     </aside>
   );
 });

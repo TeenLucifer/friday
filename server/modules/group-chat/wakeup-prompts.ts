@@ -139,6 +139,21 @@ function pad2(value: number): string {
 }
 
 /**
+ * Parses a message `createdAt` string (ISO-8601 or bare SQLite UTC `YYYY-MM-DD HH:mm:ss`)
+ * into epoch milliseconds, returning `null` if missing or unparseable.
+ */
+export function parseWakeupMessageTimestampMs(createdAt: string | null | undefined): number | null {
+  if (typeof createdAt !== 'string') return null;
+  const trimmed = createdAt.trim();
+  if (!trimmed) return null;
+  const normalized = SQLITE_UTC_TIMESTAMP_REGEX.test(trimmed)
+    ? `${trimmed.replace(' ', 'T')}Z`
+    : trimmed;
+  const parsedMs = Date.parse(normalized);
+  return Number.isFinite(parsedMs) ? parsedMs : null;
+}
+
+/**
  * Formats a message timestamp into a compact local-time prefix for terminal wakeup prompts:
  * - Same local calendar day as `nowMs`: `[HH:mm]` (e.g. `[20:18]`)
  * - Different local calendar day: `[MM-DD HH:mm]` (e.g. `[12-06 18:30]`)
@@ -148,14 +163,8 @@ export function formatWakeupMessageTime(
   createdAt: string | null | undefined,
   nowMs = Date.now(),
 ): string {
-  if (typeof createdAt !== 'string') return '';
-  const trimmed = createdAt.trim();
-  if (!trimmed) return '';
-  const normalized = SQLITE_UTC_TIMESTAMP_REGEX.test(trimmed)
-    ? `${trimmed.replace(' ', 'T')}Z`
-    : trimmed;
-  const parsedMs = Date.parse(normalized);
-  if (!Number.isFinite(parsedMs)) return '';
+  const parsedMs = parseWakeupMessageTimestampMs(createdAt);
+  if (parsedMs === null) return '';
 
   const msgDate = new Date(parsedMs);
   const nowDate = new Date(Number.isFinite(nowMs) ? nowMs : Date.now());
@@ -228,9 +237,20 @@ export function buildDmWakeupPrompt(options: {
   targetTaskId: string;
   targetSessionId?: string;
   messages: GroupMessageRecord[];
+  /** Earlier DM messages omitted before the earliest injected message during cursorless initial wakeup. */
+  skippedEarlierCount?: number;
+  /** True when earlier DM history exists before the earliest injected message (enables on-demand `beforeId` hint). */
+  hasEarlierHistory?: boolean;
   nowMs?: number;
 }): string {
-  const { channelId, targetTaskId, targetSessionId, messages } = options;
+  const {
+    channelId,
+    targetTaskId,
+    targetSessionId,
+    messages,
+    skippedEarlierCount = 0,
+    hasEarlierHistory = false,
+  } = options;
   const nowMs = options.nowMs ?? Date.now();
   const sessionHint = targetSessionId ? `、sessionId="${targetSessionId}"` : '';
   const hasUserMessage = messages.some((msg) => msg.senderType === 'user');
@@ -238,6 +258,16 @@ export function buildDmWakeupPrompt(options: {
     ? USER_MUST_REPLY_NOTICE
     : '如果只是确认收到且无实质补充或新任务，无需再发客套回复以免造成无效循环对话';
   const header = `[单聊新消息 · 频道 ${channelId} · 共 ${messages.length} 条] 请审阅以下单聊消息并按需处理（如需回复对方请调用 friday-group MCP 的 send_group_message，传入 channelId="${channelId}"、taskId="${targetTaskId}"${sessionHint} 和自然聊天 content；${MCP_REPLY_VISIBILITY_NOTICE}${replyPolicy}）：`;
+  const earliestMessageId = messages[0]?.id;
+  const safeSkipped = Number.isFinite(skippedEarlierCount) ? Math.max(0, Math.floor(skippedEarlierCount)) : 0;
+  let historyHintLine = '';
+  if (earliestMessageId && earliestMessageId > 0) {
+    if (safeSkipped > 0) {
+      historyHintLine = `\n上下文提示：本单聊此前另有 ${safeSkipped} 条历史消息未一并注入，如缺上下文请调用 \`friday-group\` MCP 的 \`read_group_messages\`，传入 \`channelId="${channelId}"\`、\`beforeId=${earliestMessageId}\`、\`limit=15\` 按需往前翻看。`;
+    } else if (hasEarlierHistory) {
+      historyHintLine = `\n上下文提示：如需回顾更早历史对话，可调用 \`friday-group\` MCP 的 \`read_group_messages\`，传入 \`channelId="${channelId}"\`、\`beforeId=${earliestMessageId}\`、\`limit=15\` 按需往前翻看。`;
+    }
+  }
   const bodies = formatBatchMessageSummaryBodies(messages);
   const lines = messages.map((msg, idx) => {
     const origin = msg.senderType === 'user'
@@ -253,7 +283,7 @@ export function buildDmWakeupPrompt(options: {
     const timePrefix = timeTag ? `${timeTag} ` : '';
     return `- ${timePrefix}[${origin}]${attentionFlag} ${body}`;
   });
-  return `${header}\n${lines.join('\n')}`;
+  return `${header}${historyHintLine}\n${lines.join('\n')}`;
 }
 
 /** Formats a wakeup prompt for a project member receiving targeted triggering message(s) in a project-scoped group chat (`project:<uuid>`). */

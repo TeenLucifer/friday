@@ -5,6 +5,11 @@ import {
   ChevronRight,
 } from 'lucide-react';
 
+import {
+  AgentActionConfirmModal,
+  buildAgentContextMenuItems,
+  type AgentPendingConfirmAction,
+} from '@/modules/agents/agentContextMenu';
 import AgentCreateModal from '@/modules/agents/AgentCreateModal';
 import AgentDetailDrawer from '@/modules/agents/AgentDetailDrawer';
 import AgentEditModal from '@/modules/agents/AgentEditModal';
@@ -27,7 +32,7 @@ import { useTasks } from '@/modules/tasks';
 import { useBusySessionIdSetOptional } from '@/shared/context/SessionProtectionContext';
 import { matchesAnyFuzzyField } from '@/shared/fuzzySearch';
 import { formatPlatformBadge, isRemoteNodeId, LOCAL_NODE_ID, normalizeNodeId } from '@/shared/nodeRouting';
-import { PixelDinoMark, PixelPlusIcon } from '@/shared/ui';
+import { AppContextMenu, PixelDinoMark, PixelPlusIcon, useContextMenu } from '@/shared/ui';
 
 export type SidebarAgentsPanelProps = {
   searchFilter?: string;
@@ -115,6 +120,8 @@ function SidebarAgentsPanel({
   );
   const [archivedExpanded, setArchivedExpanded] = useState(false);
   const [restoringAgentId, setRestoringAgentId] = useState<string | null>(null);
+  const [pendingConfirmAction, setPendingConfirmAction] = useState<AgentPendingConfirmAction | null>(null);
+  const contextMenu = useContextMenu<AgentRecord>();
 
   const prevCreateNonceRef = useRef(createAgentRequestNonce);
 
@@ -403,6 +410,50 @@ function SidebarAgentsPanel({
     }
   };
 
+  const handleConfirmContextAction = async (action: AgentPendingConfirmAction) => {
+    if (!agentsCtx) return;
+    const { kind, agent } = action;
+    if (kind === 'reset-session') {
+      await agentsCtx.resetAgentSession(agent.id, agent.nodeId);
+      return;
+    }
+    if (kind === 'archive') {
+      await agentsCtx.updateAgent(agent.id, { status: 'archived' }, agent.nodeId);
+      return;
+    }
+    if (agent.status !== 'archived') {
+      await agentsCtx.updateAgent(agent.id, { status: 'archived' }, agent.nodeId);
+    }
+    await agentsCtx.deleteAgent(agent.id, agent.nodeId);
+    if (detailAgentKey === getAgentKey(agent)) {
+      setDetailAgentKey(null);
+    }
+  };
+
+  const contextMenuItems = useMemo(() => {
+    if (!contextMenu.state) return [];
+    const targetAgent = contextMenu.state.data;
+    const targetNodeId = normalizeNodeId(targetAgent.nodeId);
+    const isNodeOffline = offlineRemoteNodeIds.has(targetNodeId);
+    return buildAgentContextMenuItems(targetAgent, {
+      isNodeOffline,
+      canStartDm: Boolean(groupChat),
+      canResetSession: typeof agentsCtx?.resetAgentSession === 'function',
+      onOpenTerminal: handleOpenAgentTerminal,
+      onStartDm: groupChat ? handleOpenAgentDm : undefined,
+      onEditAgent: (agent) => {
+        setDetailAgentKey(null);
+        setEditingAgent(agent);
+      },
+      onOpenWorkspace: handleOpenAgentWorkspace,
+      onRequestResetSession: (agent) => setPendingConfirmAction({ kind: 'reset-session', agent }),
+      onRequestArchive: (agent) => setPendingConfirmAction({ kind: 'archive', agent }),
+      onRestoreAgent: handleRestoreArchivedAgent,
+      onRequestDelete: (agent) => setPendingConfirmAction({ kind: 'delete', agent }),
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [agentsCtx, contextMenu.state, groupChat, offlineRemoteNodeIds]);
+
   const isLoading = agentsCtx?.isLoading ?? false;
   const isArchivedSectionOpen = archivedExpanded || (normalizedQuery.length > 0 && archivedAgents.length > 0);
 
@@ -517,6 +568,7 @@ function SidebarAgentsPanel({
                                   key={`${normalizeNodeId(agent.nodeId)}:${agent.id}`}
                                   data-testid={`agent-row-${agent.id}`}
                                   data-agent-status={liveStatus}
+                                  onContextMenu={(event) => contextMenu.open(event, agent)}
                                   className="group relative flex items-center gap-1.5 rounded-lg px-2 py-1 transition-colors hover:bg-accent/60"
                                 >
                                   <button
@@ -635,6 +687,7 @@ function SidebarAgentsPanel({
                         <div
                           key={`${normalizeNodeId(agent.nodeId)}:${agent.id}`}
                           data-testid={`agent-archived-row-${agent.id}`}
+                          onContextMenu={(event) => contextMenu.open(event, agent)}
                           className="flex items-center justify-between gap-2 rounded-md px-2 py-1.5 text-muted-foreground transition-colors hover:bg-accent/50"
                         >
                           <div className="flex min-w-0 items-center gap-2">
@@ -732,6 +785,20 @@ function SidebarAgentsPanel({
           onClose={() => setEvolvingTarget(null)}
         />
       )}
+
+      <AppContextMenu
+        anchor={contextMenu.state?.anchor ?? null}
+        items={contextMenuItems}
+        onClose={contextMenu.close}
+        ariaLabel="团队成员右键菜单"
+        testId="sidebar-agent-context-menu"
+      />
+
+      <AgentActionConfirmModal
+        action={pendingConfirmAction}
+        onClose={() => setPendingConfirmAction(null)}
+        onConfirm={handleConfirmContextAction}
+      />
     </div>
   );
 }

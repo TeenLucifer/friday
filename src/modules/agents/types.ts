@@ -206,9 +206,16 @@ export const AGENT_ROLE_PRESETS = [
   '总控',
 ] as const;
 
-const AGENT_POOL_BY_ID = new Map<number, PokemonAvatarSpec>(
-  AGENT_POKEMON_POOL.map((spec) => [spec.id, spec]),
-);
+let cachedAgentPoolById: Map<number, PokemonAvatarSpec> | null = null;
+
+function getAgentPoolById(): Map<number, PokemonAvatarSpec> {
+  if (!cachedAgentPoolById) {
+    cachedAgentPoolById = new Map<number, PokemonAvatarSpec>(
+      (AGENT_POKEMON_POOL ?? []).map((spec) => [spec.id, spec]),
+    );
+  }
+  return cachedAgentPoolById;
+}
 
 /** Resolves a deterministic pixel Pokémon spec for an Agent (honoring explicit `avatarPokemonId` first). */
 export function resolveAgentPokemonSpec(agent: {
@@ -220,7 +227,7 @@ export function resolveAgentPokemonSpec(agent: {
   avatarPokemonId?: number | null;
 }): PokemonAvatarSpec {
   if (typeof agent.avatarPokemonId === 'number' && Number.isInteger(agent.avatarPokemonId) && agent.avatarPokemonId > 0) {
-    const matched = AGENT_POOL_BY_ID.get(agent.avatarPokemonId);
+    const matched = getAgentPoolById().get(agent.avatarPokemonId);
     if (matched) return matched;
     return {
       id: agent.avatarPokemonId,

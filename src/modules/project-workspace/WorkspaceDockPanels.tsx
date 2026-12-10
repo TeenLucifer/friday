@@ -1,11 +1,13 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import type { CSSProperties, MouseEvent as ReactMouseEvent, PointerEvent as ReactPointerEvent, ReactNode } from 'react';
 import { Columns2, Maximize2, Minimize2, Rows2 } from 'lucide-react';
-import type {
-  IDockviewHeaderActionsProps,
-  IDockviewPanelHeaderProps,
-  IDockviewPanelProps,
-  IWatermarkPanelProps,
+import {
+  DockviewDefaultTab,
+  type IDockviewHeaderActionsProps,
+  type IDockviewPanel,
+  type IDockviewPanelHeaderProps,
+  type IDockviewPanelProps,
+  type IWatermarkPanelProps,
 } from 'dockview-react';
 
 import { PokedexPanel, TeamBoard } from '@/modules/agents';
@@ -20,6 +22,7 @@ import WorkspaceTerminal from '@/modules/project-workspace/WorkspaceTerminal';
 import { formatPlatformBadge, isRemoteNodeId, KANBAN_PANEL_ID, normalizeNodeId } from '@/shared/nodeRouting';
 import type { CodeEditorFile, LLMProvider, Project, ProjectSession, WorkbenchNodeInfo } from '@/shared/types';
 import {
+  AppContextMenu,
   FridayPokemonLogo,
   PixelChatIcon,
   PixelCloseIcon,
@@ -28,6 +31,9 @@ import {
   PixelPokedexIcon,
   PixelQuotaIcon,
   PixelSearchIcon,
+  PixelTerminalIcon,
+  useContextMenu,
+  type ContextMenuItem,
 } from '@/shared/ui';
 
 export type TerminalDockParams = {
@@ -65,6 +71,11 @@ export type DockActions = {
   openQuotaBoard?: () => void;
   openPokedexBoard?: () => void;
   openGroupChat: () => void;
+  openTabContextMenu?: (
+    event: ReactMouseEvent<HTMLElement>,
+    api: IDockviewPanelHeaderProps['api'],
+    containerApi: IDockviewPanelHeaderProps['containerApi'],
+  ) => void;
   openNewTerminal: (options?: {
     groupId?: string;
     direction?: 'within' | 'right' | 'below';
@@ -188,15 +199,186 @@ function DockviewCloseIcon() {
   );
 }
 
+const CORE_PINNED_DOCK_PANEL_IDS = new Set<string>([
+  GROUP_CHAT_PANEL_ID,
+  KANBAN_PANEL_ID,
+]);
+
+const CORE_PINNED_DOCK_PANEL_COMPONENTS = new Set<string>([
+  'groupChat',
+  'kanban',
+]);
+
+type DockPanelLike = {
+  id?: string | null;
+  api?: { id?: string | null; component?: string | null; close?: () => void };
+  params?: Record<string, unknown>;
+};
+
+/** Returns true for core permanent workspace panels (`聊天`, `工作台`) that are protected from tab-menu closing. */
+export function isCorePinnedDockPanel(panel: DockPanelLike | null | undefined): boolean {
+  if (!panel) return false;
+  const id = panel.id ?? panel.api?.id ?? '';
+  if (id && CORE_PINNED_DOCK_PANEL_IDS.has(id)) return true;
+  const component = panel.api?.component ?? '';
+  if (component && CORE_PINNED_DOCK_PANEL_COMPONENTS.has(component)) return true;
+  return false;
+}
+
+/** Returns true for terminal dock panels (both Agent CLI and plain shell tabs). */
+export function isTerminalDockPanel(panel: DockPanelLike | null | undefined): boolean {
+  if (!panel) return false;
+  if (panel.api?.component === 'terminal') return true;
+  if (panel.params && (panel.params as { kind?: unknown }).kind === 'terminal') return true;
+  return false;
+}
+
+function resolveGroupPanelsForTab(
+  api: IDockviewPanelHeaderProps['api'],
+  containerApi: IDockviewPanelHeaderProps['containerApi'],
+): IDockviewPanel[] {
+  if (Array.isArray(api.group?.panels)) {
+    return [...api.group.panels];
+  }
+  if (Array.isArray(containerApi?.groups)) {
+    const matchedGroup = containerApi.groups.find(
+      (group) => Array.isArray(group.panels) && group.panels.some((panel) => panel.id === api.id),
+    );
+    if (matchedGroup && Array.isArray(matchedGroup.panels)) {
+      return [...matchedGroup.panels];
+    }
+  }
+  return Array.isArray(containerApi?.panels) ? [...containerApi.panels] : [];
+}
+
+/** Builds the right-click context menu items for any top workspace Dockview tab. */
+export function buildDockTabContextMenuItems(
+  api: IDockviewPanelHeaderProps['api'],
+  containerApi: IDockviewPanelHeaderProps['containerApi'],
+): ContextMenuItem[] {
+  const allPanels: IDockviewPanel[] = Array.isArray(containerApi?.panels) ? [...containerApi.panels] : [];
+  const groupPanels = resolveGroupPanelsForTab(api, containerApi);
+  const currentPanel =
+    allPanels.find((panel) => panel.id === api.id)
+    ?? groupPanels.find((panel) => panel.id === api.id)
+    ?? { id: api.id, api };
+
+  const canCloseCurrent = !isCorePinnedDockPanel(currentPanel);
+  const otherClosablePanels = groupPanels.filter(
+    (panel) => panel.id !== api.id && !isCorePinnedDockPanel(panel),
+  );
+  const currentIdx = groupPanels.findIndex((panel) => panel.id === api.id);
+  const rightClosablePanels = currentIdx >= 0
+    ? groupPanels.slice(currentIdx + 1).filter((panel) => !isCorePinnedDockPanel(panel))
+    : [];
+  const terminalPanels = allPanels.filter(
+    (panel) => isTerminalDockPanel(panel) && !isCorePinnedDockPanel(panel),
+  );
+
+  const closePanels = (panels: readonly IDockviewPanel[]) => {
+    for (const panel of [...panels]) {
+      panel.api?.close?.();
+    }
+  };
+
+  return [
+    {
+      id: 'close-current',
+      label: '关闭当前标签',
+      icon: <PixelCloseIcon className="h-3 w-3" />,
+      disabled: !canCloseCurrent,
+      onSelect: () => {
+        if (canCloseCurrent) {
+          api.close();
+        }
+      },
+    },
+    {
+      id: 'close-others',
+      label: '关闭其他标签',
+      disabled: otherClosablePanels.length === 0,
+      onSelect: () => closePanels(otherClosablePanels),
+    },
+    {
+      id: 'close-right',
+      label: '关闭右侧标签',
+      disabled: rightClosablePanels.length === 0,
+      onSelect: () => closePanels(rightClosablePanels),
+    },
+    {
+      type: 'separator',
+      id: 'sep-terminals',
+    },
+    {
+      id: 'close-all-terminals',
+      label: '关闭全部终端标签',
+      icon: <PixelTerminalIcon className="h-3.5 w-3.5" />,
+      danger: true,
+      disabled: terminalPanels.length === 0,
+      onSelect: () => closePanels(terminalPanels),
+    },
+  ];
+}
+
+function useDockTabContextMenu(
+  api: IDockviewPanelHeaderProps['api'],
+  containerApi: IDockviewPanelHeaderProps['containerApi'],
+) {
+  const { openTabContextMenu } = useContext(DockActionsContext);
+  const localMenuState = useContextMenu<void>();
+
+  const handleContextMenu = useCallback(
+    (event: ReactMouseEvent<HTMLDivElement>) => {
+      if (openTabContextMenu) {
+        openTabContextMenu(event, api, containerApi);
+        return;
+      }
+      localMenuState.open(event);
+    },
+    [api, containerApi, localMenuState, openTabContextMenu],
+  );
+
+  const localItems = useMemo(
+    () => (localMenuState.state ? buildDockTabContextMenuItems(api, containerApi) : []),
+    [api, containerApi, localMenuState.state],
+  );
+
+  const localMenu = !openTabContextMenu ? (
+    <AppContextMenu
+      anchor={localMenuState.state?.anchor ?? null}
+      items={localItems}
+      onClose={localMenuState.close}
+      ariaLabel="工作区标签菜单"
+      testId="workspace-tab-context-menu"
+    />
+  ) : null;
+
+  return { handleContextMenu, localMenu };
+}
+
+/** Default Dockview tab renderer preserving native title sync, close glyph & middle-click close while adding right-click actions. */
+export function WorkspaceDefaultDockTab(props: IDockviewPanelHeaderProps) {
+  const { api, containerApi } = props;
+  const { handleContextMenu, localMenu } = useDockTabContextMenu(api, containerApi);
+  return (
+    <>
+      <DockviewDefaultTab {...props} onContextMenu={handleContextMenu} />
+      {localMenu}
+    </>
+  );
+}
+
 type IconDockTabProps = {
   api: IDockviewPanelHeaderProps['api'];
+  containerApi: IDockviewPanelHeaderProps['containerApi'];
   fallbackTitle: string;
   closeAriaLabel: string;
   icon: ReactNode;
 };
 
-/** Shared custom Dockview tab header matching `DockviewDefaultTab` close icon, spacing, and middle-click close behavior. */
-function IconDockTab({ api, fallbackTitle, closeAriaLabel, icon }: IconDockTabProps) {
+/** Shared custom Dockview tab header matching `DockviewDefaultTab` close icon, spacing, middle-click close, and right-click menu. */
+function IconDockTab({ api, containerApi, fallbackTitle, closeAriaLabel, icon }: IconDockTabProps) {
+  const { handleContextMenu, localMenu } = useDockTabContextMenu(api, containerApi);
   const [titleState, setTitleState] = useState<{ api: IDockviewPanelHeaderProps['api']; title?: string }>(() => ({
     api,
     title: api.title,
@@ -244,34 +426,39 @@ function IconDockTab({ api, fallbackTitle, closeAriaLabel, icon }: IconDockTabPr
   }, []);
 
   return (
-    <div
-      className="dv-default-tab"
-      onPointerDown={handleTabPointerDown}
-      onPointerUp={handleTabPointerUp}
-      onPointerLeave={handleTabPointerLeave}
-    >
-      <span className="dv-default-tab-content flex min-w-0 items-center gap-1.5">
-        {icon}
-        <span className="truncate">{title}</span>
-      </span>
-      <button
-        type="button"
-        className="dv-default-tab-action"
-        aria-label={closeAriaLabel}
-        onPointerDown={handleClosePointerDown}
-        onClick={handleClose}
+    <>
+      <div
+        className="dv-default-tab"
+        onPointerDown={handleTabPointerDown}
+        onPointerUp={handleTabPointerUp}
+        onPointerLeave={handleTabPointerLeave}
+        onContextMenu={handleContextMenu}
       >
-        <DockviewCloseIcon />
-      </button>
-    </div>
+        <span className="dv-default-tab-content flex min-w-0 items-center gap-1.5">
+          {icon}
+          <span className="truncate">{title}</span>
+        </span>
+        <button
+          type="button"
+          className="dv-default-tab-action"
+          aria-label={closeAriaLabel}
+          onPointerDown={handleClosePointerDown}
+          onClick={handleClose}
+        >
+          <DockviewCloseIcon />
+        </button>
+      </div>
+      {localMenu}
+    </>
   );
 }
 
 /** Custom Dockview tab header for the Quota Board panel showing the pixel quota icon. */
-export function QuotaBoardDockTab({ api }: IDockviewPanelHeaderProps) {
+export function QuotaBoardDockTab({ api, containerApi }: IDockviewPanelHeaderProps) {
   return (
     <IconDockTab
       api={api}
+      containerApi={containerApi}
       fallbackTitle="额度"
       closeAriaLabel="关闭额度"
       icon={<PixelQuotaIcon className="h-3.5 w-3.5 shrink-0 opacity-85" />}
@@ -296,10 +483,11 @@ export function QuotaBoardDockPanel({ api }: IDockviewPanelProps) {
 }
 
 /** Custom Dockview tab header for the Pokédex panel showing the pixel Pokédex icon. */
-export function PokedexBoardDockTab({ api }: IDockviewPanelHeaderProps) {
+export function PokedexBoardDockTab({ api, containerApi }: IDockviewPanelHeaderProps) {
   return (
     <IconDockTab
       api={api}
+      containerApi={containerApi}
       fallbackTitle="精灵图鉴"
       closeAriaLabel="关闭精灵图鉴"
       icon={<PixelPokedexIcon className="h-3.5 w-3.5 shrink-0 opacity-85" />}

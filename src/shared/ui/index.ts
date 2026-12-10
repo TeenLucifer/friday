@@ -20,6 +20,17 @@
 export { ActionMenu } from '@/shared/ui/ActionMenu';
 export { Button, buttonVariants } from '@/shared/ui/Button';
 export { Command, CommandInput, CommandList, CommandEmpty, CommandGroup, CommandItem } from '@/shared/ui/Command';
+export {
+  AppContextMenu,
+  useContextMenu,
+  type AppContextMenuProps,
+  type ContextMenuActionItem,
+  type ContextMenuAnchor,
+  type ContextMenuItem,
+  type ContextMenuLabelItem,
+  type ContextMenuSeparatorItem,
+  type ContextMenuState,
+} from '@/shared/ui/ContextMenu';
 export { Dialog, DialogTrigger, DialogContent, DialogTitle } from '@/shared/ui/Dialog';
 export {
   FridayPokemonLogo,

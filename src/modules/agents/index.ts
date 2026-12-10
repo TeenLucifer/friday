@@ -1,3 +1,13 @@
+export {
+  AgentActionConfirmModal,
+  buildAgentContextMenuItems,
+  isCoordinatorAgent,
+} from '@/modules/agents/agentContextMenu';
+export type {
+  AgentActionConfirmModalProps,
+  AgentPendingConfirmAction,
+  BuildAgentContextMenuOptions,
+} from '@/modules/agents/agentContextMenu';
 export { AgentsProvider, useAgents, useAgentsOptional } from '@/modules/agents/AgentsContext';
 export type { AgentsContextValue } from '@/modules/agents/AgentsContext';
 export { default as AgentCreateModal } from '@/modules/agents/AgentCreateModal';

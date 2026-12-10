@@ -1,12 +1,21 @@
 import { memo, useEffect, useMemo, useRef, useState } from 'react';
-import type { ComponentProps, ReactNode } from 'react';
+import type { ComponentProps, MouseEvent as ReactMouseEvent, ReactNode } from 'react';
 import {
   AlertTriangle,
+  AtSign,
   ChevronDown,
   ChevronUp,
+  Copy,
+  CornerUpLeft,
+  Download,
+  ExternalLink,
   FileCode2,
   Image as ImageIcon,
   Info,
+  Link2,
+  MessageSquare,
+  Terminal,
+  ZoomIn,
 } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
 import rehypeKatex from 'rehype-katex';
@@ -24,6 +33,14 @@ import {
   type ResolvedArtifactTarget,
 } from '@/modules/group-chat/artifactRouting';
 import { formatOwnerDisplayName } from '@/modules/group-chat/channelDisplay';
+import {
+  buildQuoteExcerpt,
+  copyImageAttachmentToClipboard,
+  copyTextToClipboard,
+  downloadImageBlobUrl,
+  readCurrentWindowSelectionText,
+  type ComposerReplyQuote,
+} from '@/modules/group-chat/chatContextMenuHelpers';
 import {
   extractCloudCliAssetImageFilename,
   isImageArtifactPath,
@@ -52,13 +69,20 @@ import {
   formatStructuredMentionPreview,
   hasStructuredMentionPlaceholder,
   resolveNodeMachineBadge,
+  resolvePreferredStructuredMentionId,
   resolveStructuredMentionBadges,
   type ResolvedStructuredMentionBadge,
   type ResolveStructuredMentionContext,
 } from '@/modules/group-chat/structuredMentions';
+import type { FridayMentionAttrs } from '@/modules/group-chat/tiptap/composerDocCodec';
 import { useNodes } from '@/modules/nodes';
 import { formatPlatformDisplayName, LOCAL_NODE_ID, normalizeNodeId } from '@/shared/nodeRouting';
-import { ImageLightboxModal } from '@/shared/ui';
+import {
+  AppContextMenu,
+  ImageLightboxModal,
+  useContextMenu,
+  type ContextMenuItem,
+} from '@/shared/ui';
 import type { GroupMessage } from '@/shared/types';
 
 export type OpenMessageTerminalTarget = {
@@ -98,6 +122,10 @@ type GroupChatMessageCardProps = {
   onStartDirectMessage?: (target: StartDmTarget) => void;
   /** In DM channels, clicking an Agent's avatar or name jumps straight to that exact session's CLI terminal. */
   onOpenTerminal?: (target: OpenMessageTerminalTarget) => void;
+  /** Phase 1 lightweight quote-reply callback invoked from the message context menu. */
+  onQuoteMessage?: (quote: ComposerReplyQuote) => void;
+  /** Programmatically inserts a structured `@` mention pill for this sender into the composer. */
+  onMentionSender?: (attrs: FridayMentionAttrs) => void;
 };
 
 const REMARK_PLUGINS: ComponentProps<typeof ReactMarkdown>['remarkPlugins'] = [
@@ -107,6 +135,27 @@ const REMARK_PLUGINS: ComponentProps<typeof ReactMarkdown>['remarkPlugins'] = [
 const REHYPE_PLUGINS: ComponentProps<typeof ReactMarkdown>['rehypePlugins'] = [
   [rehypeKatex, { throwOnError: false, strict: false }],
 ];
+
+function isExternalMarkdownHref(href?: string): boolean {
+  const trimmed = href?.trim() ?? '';
+  if (!trimmed || trimmed.startsWith('#')) return false;
+  return /^(?:https?:\/\/|\/\/|mailto:|tel:)/i.test(trimmed) || !trimmed.startsWith('/');
+}
+
+const MARKDOWN_COMPONENTS: ComponentProps<typeof ReactMarkdown>['components'] = {
+  a: ({ href, children, ...rest }) => {
+    const external = isExternalMarkdownHref(href);
+    return (
+      <a
+        href={href}
+        {...rest}
+        {...(external ? { target: '_blank', rel: 'noopener noreferrer' } : {})}
+      >
+        {children}
+      </a>
+    );
+  },
+};
 const COLLAPSED_CONTENT_MAX_HEIGHT_PX = 420;
 const COLLAPSED_BACKGROUND_MAX_HEIGHT_PX = 220;
 const OVERFLOW_TOLERANCE_PX = 6;
@@ -233,11 +282,31 @@ type BubbleFileItem = {
   displayName: string;
 };
 
+type BubbleImageContextPayload = {
+  blobUrl: string | null;
+  openPath: string;
+  openNodeId?: string;
+  displayName: string;
+};
+
+type MessageContextMenuData =
+  | {
+      kind: 'bubble';
+      selectedText: string;
+      linkHref: string | null;
+    }
+  | {
+      kind: 'image';
+      selectedText: string;
+      image: BubbleImageContextPayload;
+    };
+
 type BubbleAssetImageProps = {
   item: BubbleImageItem;
   single: boolean;
   onPreview: (payload: { src: string; openPath: string; openNodeId?: string; filename: string }) => void;
   onFallbackOpen: (openPath: string, openNodeId?: string) => void;
+  onImageContextMenu?: (event: ReactMouseEvent<HTMLElement>, payload: BubbleImageContextPayload) => void;
 };
 
 function BubbleAssetImage({
@@ -245,6 +314,7 @@ function BubbleAssetImage({
   single,
   onPreview,
   onFallbackOpen,
+  onImageContextMenu,
 }: BubbleAssetImageProps) {
   const [blobUrl, setBlobUrl] = useState<string | null>(null);
   const [failed, setFailed] = useState(false);
@@ -274,6 +344,14 @@ function BubbleAssetImage({
         type="button"
         title={`在工作区打开 ${item.openPath}`}
         onClick={() => onFallbackOpen(item.openPath, item.openNodeId)}
+        onContextMenu={(event) =>
+          onImageContextMenu?.(event, {
+            blobUrl: null,
+            openPath: item.openPath,
+            openNodeId: item.openNodeId,
+            displayName: item.displayName,
+          })
+        }
         className="inline-flex max-w-full items-center gap-1.5 rounded-lg border border-border/70 bg-background/85 px-2.5 py-1 font-mono text-[11px] text-foreground/90 shadow-sm transition-all hover:border-primary/50 hover:bg-primary/10 hover:text-primary"
       >
         <ImageIcon className="h-3.5 w-3.5 shrink-0 text-primary/80" />
@@ -303,6 +381,14 @@ function BubbleAssetImage({
           openPath: item.openPath,
           openNodeId: item.openNodeId,
           filename: item.displayName,
+        })
+      }
+      onContextMenu={(event) =>
+        onImageContextMenu?.(event, {
+          blobUrl,
+          openPath: item.openPath,
+          openNodeId: item.openNodeId,
+          displayName: item.displayName,
         })
       }
       className="group relative block overflow-hidden rounded-lg border border-border/55 bg-background/70 shadow-sm transition-all hover:border-primary/50 hover:shadow-md"
@@ -338,6 +424,8 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
   onFocusTask,
   onStartDirectMessage,
   onOpenTerminal,
+  onQuoteMessage,
+  onMentionSender,
 }: GroupChatMessageCardProps) {
   const { nodes } = useNodes();
   const groupChatContext = useGroupChatOptional();
@@ -528,6 +616,7 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
     src: string;
     filename: string;
   } | null>(null);
+  const contextMenu = useContextMenu<MessageContextMenuData>();
 
   const assetImages: BubbleImageItem[] = [];
   const fileArtifacts: BubbleFileItem[] = [];
@@ -607,6 +696,284 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
       ].filter(Boolean);
   const sourceLabel = sourceParts.join(' · ');
 
+  const resolvedUserSenderName =
+    rawSenderName && rawSenderName !== '我'
+      ? rawSenderName
+      : cleanParticipantName || fallbackUserDisplayName || rawSenderName || '我';
+  const quoteSenderName = isUser ? resolvedUserSenderName : senderDisplayName;
+  const fullCopyMarkdown = isReport
+    ? [message.background?.trim(), message.conclusion?.trim()].filter(Boolean).join('\n\n') || message.content
+    : message.content;
+  const resolvedSenderAgentId = messageAgentId || authoritativeAgentMeta?.id?.trim() || null;
+  const normalizedTargetNodeId = normalizeNodeId(targetNodeId);
+  const senderMentionId = !isUser && !isSystem && (resolvedSenderAgentId || dmTaskId || message.sessionId)
+    ? resolvePreferredStructuredMentionId({
+        nodeId: normalizedTargetNodeId,
+        taskId: dmTaskId || resolvedSenderAgentId || '',
+        agentId: resolvedSenderAgentId,
+        sessionId: message.sessionId,
+        authMeta: authoritativeAgentMeta,
+      })
+    : null;
+  const senderNodeTag = resolveNodeMachineBadge(
+    normalizedTargetNodeId,
+    message.nodeName,
+    effectiveMentionContext.nodes,
+  );
+
+  const handleBubbleContextMenu = (event: ReactMouseEvent<HTMLElement>) => {
+    const targetEl = event.target instanceof Element ? event.target : null;
+    const anchorEl = targetEl?.closest?.('a[href]') as HTMLAnchorElement | null;
+    const rawHref = anchorEl?.getAttribute('href')?.trim() || '';
+    const linkHref = rawHref && !rawHref.startsWith('#') ? (rawHref || anchorEl?.href?.trim() || null) : null;
+    // Snapshot the active window selection immediately on contextmenu so menu focus/click never loses it.
+    contextMenu.open(event, {
+      kind: 'bubble',
+      selectedText: readCurrentWindowSelectionText(),
+      linkHref,
+    });
+  };
+
+  const handleImageContextMenu = (
+    event: ReactMouseEvent<HTMLElement>,
+    image: BubbleImageContextPayload,
+  ) => {
+    contextMenu.open(event, {
+      kind: 'image',
+      selectedText: readCurrentWindowSelectionText(),
+      image,
+    });
+  };
+
+  const handleTriggerQuoteReply = () => {
+    if (!onQuoteMessage || isSystem) return;
+    const excerpt = buildQuoteExcerpt(message.content, {
+      isReport,
+      conclusion: message.conclusion,
+      background: message.background,
+      hasImages: assetImages.length > 0,
+      mentionContext: effectiveMentionContext,
+    });
+    onQuoteMessage({
+      messageId: message.id,
+      senderName: quoteSenderName || '成员',
+      excerpt,
+    });
+  };
+
+  const contextMenuItems = useMemo<ContextMenuItem[]>(() => {
+    const data = contextMenu.state?.data;
+    if (!data) return [];
+
+    if (data.kind === 'image') {
+      const { image } = data;
+      const items: ContextMenuItem[] = [
+        {
+          id: 'preview-image',
+          label: '预览大图',
+          icon: <ZoomIn className="h-3.5 w-3.5" />,
+          disabled: !image.blobUrl,
+          onSelect: () => {
+            if (image.blobUrl) {
+              setLightboxImage({ src: image.blobUrl, filename: image.displayName });
+            }
+          },
+        },
+        {
+          id: 'copy-image',
+          label: '复制图片',
+          icon: <ImageIcon className="h-3.5 w-3.5" />,
+          onSelect: () => {
+            void copyImageAttachmentToClipboard({
+              blobUrl: image.blobUrl ?? '',
+              fallbackText: image.openPath || image.displayName,
+            });
+          },
+        },
+        {
+          id: 'download-image',
+          label: '下载原图',
+          icon: <Download className="h-3.5 w-3.5" />,
+          disabled: !image.blobUrl,
+          onSelect: () => {
+            if (image.blobUrl) {
+              downloadImageBlobUrl(image.blobUrl, image.displayName);
+            }
+          },
+        },
+        { type: 'separator', id: 'sep-image-message' },
+        {
+          id: 'copy-full',
+          label: '复制消息全文',
+          icon: <Copy className="h-3.5 w-3.5" />,
+          onSelect: () => {
+            void copyTextToClipboard(fullCopyMarkdown);
+          },
+        },
+      ];
+      if (onQuoteMessage && !isSystem) {
+        items.push({
+          id: 'quote-reply',
+          label: '引用回复',
+          icon: <CornerUpLeft className="h-3.5 w-3.5" />,
+          onSelect: handleTriggerQuoteReply,
+        });
+      }
+      return items;
+    }
+
+    const items: ContextMenuItem[] = [];
+    if (data.selectedText) {
+      items.push({
+        id: 'copy-selection',
+        label: '复制选中文本',
+        icon: <Copy className="h-3.5 w-3.5" />,
+        onSelect: () => {
+          void copyTextToClipboard(data.selectedText);
+        },
+      });
+    }
+    if (data.linkHref) {
+      const targetHref = data.linkHref;
+      items.push(
+        {
+          id: 'open-link-new-tab',
+          label: '新标签页打开链接',
+          icon: <ExternalLink className="h-3.5 w-3.5" />,
+          onSelect: () => {
+            if (typeof window !== 'undefined' && typeof window.open === 'function') {
+              window.open(targetHref, '_blank', 'noopener,noreferrer');
+            }
+          },
+        },
+        {
+          id: 'copy-link-url',
+          label: '复制链接地址',
+          icon: <Link2 className="h-3.5 w-3.5" />,
+          onSelect: () => {
+            void copyTextToClipboard(targetHref);
+          },
+        },
+        { type: 'separator', id: 'sep-link-actions' },
+      );
+    }
+    items.push({
+      id: 'copy-full',
+      label: '复制全文',
+      icon: <Copy className="h-3.5 w-3.5" />,
+      onSelect: () => {
+        void copyTextToClipboard(fullCopyMarkdown);
+      },
+    });
+    if (onQuoteMessage && !isSystem) {
+      items.push({
+        id: 'quote-reply',
+        label: '引用回复',
+        icon: <CornerUpLeft className="h-3.5 w-3.5" />,
+        onSelect: handleTriggerQuoteReply,
+      });
+    }
+
+    if (!isUser && !isSystem) {
+      const senderItems: ContextMenuItem[] = [];
+      if (onMentionSender && senderMentionId) {
+        senderItems.push({
+          id: 'mention-sender',
+          label: '@提及发送者',
+          icon: <AtSign className="h-3.5 w-3.5" />,
+          onSelect: () => {
+            onMentionSender({
+              id: senderMentionId,
+              label: senderDisplayName || dmTaskId || senderMentionId,
+              nodeTag: senderNodeTag,
+              nodeId: normalizedTargetNodeId,
+              taskId: dmTaskId || '',
+              sessionId: message.sessionId ?? null,
+              avatarPokemonId: resolvedSenderPokemonId,
+              isOwner,
+              isAll: false,
+            });
+          },
+        });
+      }
+      if (onStartDirectMessage && (dmTaskId || resolvedSenderAgentId)) {
+        senderItems.push({
+          id: 'dm-sender',
+          label: '私聊发送者',
+          icon: <MessageSquare className="h-3.5 w-3.5" />,
+          onSelect: () => {
+            onStartDirectMessage({
+              ...(resolvedSenderAgentId
+                ? {
+                    toAgentId: resolvedSenderAgentId,
+                    toMemberId: `agent:${normalizedTargetNodeId}:${resolvedSenderAgentId}`,
+                  }
+                : {}),
+              ...(dmTaskId ? { toTaskId: dmTaskId } : {}),
+              toNodeId: normalizedTargetNodeId,
+              ...(message.sessionId ? { toSessionId: message.sessionId } : {}),
+            });
+          },
+        });
+      }
+      if (onOpenTerminal && dmTaskId) {
+        senderItems.push({
+          id: 'open-terminal',
+          label: '打开该员工终端',
+          icon: <Terminal className="h-3.5 w-3.5" />,
+          onSelect: () => {
+            onOpenTerminal({
+              taskId: dmTaskId,
+              nodeId: targetNodeId,
+              sessionId: message.sessionId ?? null,
+              provider: message.provider ?? null,
+              label: senderDisplayName || message.taskTitle || dmTaskId,
+            });
+          },
+        });
+      }
+      if (senderItems.length > 0) {
+        items.push({ type: 'separator', id: 'sep-sender-actions' }, ...senderItems);
+      }
+    }
+
+    return items;
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    contextMenu.state,
+    dmTaskId,
+    fullCopyMarkdown,
+    isOwner,
+    isSystem,
+    isUser,
+    message.id,
+    message.provider,
+    message.sessionId,
+    message.taskTitle,
+    normalizedTargetNodeId,
+    onMentionSender,
+    onOpenTerminal,
+    onQuoteMessage,
+    onStartDirectMessage,
+    quoteSenderName,
+    resolvedSenderAgentId,
+    resolvedSenderPokemonId,
+    senderDisplayName,
+    senderMentionId,
+    senderNodeTag,
+    targetNodeId,
+  ]);
+
+  const contextMenuPortal = (
+    <AppContextMenu
+      anchor={contextMenu.state?.anchor ?? null}
+      items={contextMenuItems}
+      onClose={contextMenu.close}
+      ariaLabel="消息操作菜单"
+      testId={`group-message-context-menu-${message.id}`}
+    />
+  );
+
   const renderArtifacts = (withTopBorder: boolean) => {
     if (assetImages.length === 0 && fileArtifacts.length === 0) return null;
     const singleImage = assetImages.length === 1;
@@ -627,6 +994,7 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
                 single={singleImage}
                 onPreview={({ src, filename }) => setLightboxImage({ src, filename })}
                 onFallbackOpen={(path, targetNodeId) => onOpenArtifact(path, targetNodeId)}
+                onImageContextMenu={handleImageContextMenu}
               />
             ))}
           </div>
@@ -723,6 +1091,8 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
         className="flex w-full justify-center py-0.5"
       >
         <div
+          data-testid={`group-message-bubble-${message.id}`}
+          onContextMenu={handleBubbleContextMenu}
           className={`w-fit max-w-[80%] border text-xs transition-colors ${
             isAlert
               ? 'rounded-lg border-destructive/40 bg-destructive/10 px-4 py-2.5 shadow-sm'
@@ -773,7 +1143,11 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
             testId="group-message-body"
           >
             <div className={`${GROUP_MARKDOWN_PROSE_CLASS} text-center`}>
-              <ReactMarkdown remarkPlugins={REMARK_PLUGINS} rehypePlugins={REHYPE_PLUGINS}>
+              <ReactMarkdown
+                remarkPlugins={REMARK_PLUGINS}
+                rehypePlugins={REHYPE_PLUGINS}
+                components={MARKDOWN_COMPONENTS}
+              >
                 {preprocessMathMarkdown(message.content)}
               </ReactMarkdown>
             </div>
@@ -781,6 +1155,7 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
 
           {renderArtifacts(true)}
         </div>
+        {contextMenuPortal}
       </article>
     );
   }
@@ -820,7 +1195,11 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
             </header>
           )}
 
-          <div className="w-fit max-w-full rounded-lg rounded-tr-sm border border-primary/25 bg-primary/15 px-3.5 py-2 text-[13px] shadow-sm transition-colors">
+          <div
+            data-testid={`group-message-bubble-${message.id}`}
+            onContextMenu={handleBubbleContextMenu}
+            className="w-fit max-w-full rounded-lg rounded-tr-sm border border-primary/25 bg-primary/15 px-3.5 py-2 text-[13px] shadow-sm transition-colors"
+          >
             {renderStructuredMentionStrip()}
             {!isPureImageMessage && (
               <CollapsibleContent
@@ -831,7 +1210,11 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
                 testId="group-message-body"
               >
                 <div className={GROUP_MARKDOWN_PROSE_CLASS}>
-                  <ReactMarkdown remarkPlugins={REMARK_PLUGINS} rehypePlugins={bodyRehypePlugins as never}>
+                  <ReactMarkdown
+                    remarkPlugins={REMARK_PLUGINS}
+                    rehypePlugins={bodyRehypePlugins as never}
+                    components={MARKDOWN_COMPONENTS}
+                  >
                     {escapeStructuredMentionTokensForMarkdown(preprocessMathMarkdown(message.content))}
                   </ReactMarkdown>
                 </div>
@@ -847,6 +1230,7 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
         ) : (
           <PokeBallAvatar size="lg" className="mt-0.5" />
         )}
+        {contextMenuPortal}
       </article>
     );
   }
@@ -1020,6 +1404,8 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
         )}
 
         <div
+          data-testid={`group-message-bubble-${message.id}`}
+          onContextMenu={handleBubbleContextMenu}
           className={`w-fit max-w-full rounded-lg rounded-tl-sm border px-3.5 py-2 text-[13px] shadow-sm transition-colors ${bubbleSurfaceClass} ${
             isReport ? 'min-w-[min(320px,100%)]' : ''
           }`}
@@ -1059,7 +1445,11 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
                     testId="group-report-conclusion"
                   >
                     <div className={GROUP_MARKDOWN_PROSE_CLASS}>
-                      <ReactMarkdown remarkPlugins={REMARK_PLUGINS} rehypePlugins={bodyRehypePlugins as never}>
+                      <ReactMarkdown
+                        remarkPlugins={REMARK_PLUGINS}
+                        rehypePlugins={bodyRehypePlugins as never}
+                        components={MARKDOWN_COMPONENTS}
+                      >
                         {escapeStructuredMentionTokensForMarkdown(preprocessMathMarkdown(message.conclusion))}
                       </ReactMarkdown>
                     </div>
@@ -1076,7 +1466,11 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
               testId="group-message-body"
             >
               <div className={GROUP_MARKDOWN_PROSE_CLASS}>
-                <ReactMarkdown remarkPlugins={REMARK_PLUGINS} rehypePlugins={bodyRehypePlugins as never}>
+                <ReactMarkdown
+                  remarkPlugins={REMARK_PLUGINS}
+                  rehypePlugins={bodyRehypePlugins as never}
+                  components={MARKDOWN_COMPONENTS}
+                >
                   {preprocessMathMarkdown(message.content)}
                 </ReactMarkdown>
               </div>
@@ -1086,6 +1480,7 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
           {renderArtifacts(!isReport && !isPureImageMessage)}
         </div>
       </div>
+      {contextMenuPortal}
     </article>
   );
 });

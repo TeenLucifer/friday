@@ -8189,4 +8189,272 @@ describe('peer-equal multi-machine Fridays & strict structured mention contract'
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
   });
+
+  it('bounds cursorless initial DM wakeup to recent 10-minute / max-8 window with beforeId history hint while keeping incremental DM wakeups intact', async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'friday-dm-window-'));
+    const db = new Database(':memory:');
+    try {
+      db.exec(GROUP_TABLES_SQL);
+      db.exec('ALTER TABLE group_channels ADD COLUMN project_status TEXT');
+      db.exec(`
+        CREATE TABLE workbench_agents (
+          id TEXT PRIMARY KEY NOT NULL,
+          node_id TEXT NOT NULL DEFAULT 'local',
+          name TEXT NOT NULL,
+          role TEXT NOT NULL DEFAULT 'general',
+          provider TEXT NOT NULL DEFAULT 'agy',
+          session_id TEXT,
+          avatar_pokemon_id INTEGER,
+          exp_tokens INTEGER NOT NULL DEFAULT 0,
+          session_token_snapshots_json TEXT NOT NULL DEFAULT '{}',
+          everstone INTEGER NOT NULL DEFAULT 0,
+          workspace_dir TEXT NOT NULL DEFAULT '',
+          launch_cwd TEXT NOT NULL DEFAULT '',
+          status TEXT NOT NULL DEFAULT 'active',
+          created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+          updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+      `);
+      const repository = createGroupChatRepository(() => db);
+      const agentsRepo = createWorkbenchAgentsRepository(() => db);
+
+      agentsRepo.createAgent({
+        id: 'dm-guard-agent-a',
+        name: '窗口测试A',
+        role: '工程',
+        provider: 'agy',
+        sessionId: 'sess-dm-a',
+      });
+      agentsRepo.createAgent({
+        id: 'dm-guard-agent-b',
+        name: '窗口测试B',
+        role: '工程',
+        provider: 'agy',
+        sessionId: 'sess-dm-b',
+      });
+      agentsRepo.createAgent({
+        id: 'dm-guard-agent-c',
+        name: '窗口测试C',
+        role: '工程',
+        provider: 'agy',
+        sessionId: 'sess-dm-c',
+      });
+
+      const service = createGroupChatService({
+        repository,
+        agentsRepository: agentsRepo,
+        tasksService: {
+          readTask: async (id) => makeTask(id, id),
+        },
+      });
+
+      const dispatches: DispatchManagedPtyInput[] = [];
+      const baseMs = Date.parse('2026-12-10T10:00:00.000Z');
+      const coordinator = createGroupChatCoordinator({
+        workbenchRoot: tmpRoot,
+        groupChatService: service,
+        agentsRepository: agentsRepo,
+        tasksService: {
+          readTask: async (id) => makeTask(id, id),
+        },
+        listTaskPtySnapshots: () => [],
+        listAllPtySnapshots: () => [],
+        dispatchPty: (input) => {
+          dispatches.push(input);
+          return {
+            status: 'created',
+            ptyKey: `pty-${input.taskId}-${input.sessionId ?? 'new'}`,
+            sessionId: input.sessionId ?? 'booted-dm',
+            provider: input.provider,
+            cwd: input.cwd,
+          };
+        },
+        subscribePtyLifecycle: () => () => undefined,
+        pollIntervalMs: 0,
+        wakeupDebounceMs: 0,
+        now: () => baseMs,
+      });
+
+      // Case 1: Time-window truncation (12 stale messages > 10 min old + 2 recent messages within 10 min)
+      const chA = 'dm:agent:local:dm-guard-agent-a__user:local';
+      repository.upsertChannel({
+        id: chA,
+        kind: 'dm',
+        title: '我 ↔ 窗口测试A',
+        participants: [
+          { key: 'user:local', kind: 'user', nodeId: 'local', label: '我' },
+          {
+            key: 'agent:local:dm-guard-agent-a',
+            kind: 'task',
+            nodeId: 'local',
+            taskId: 'dm-guard-agent-a',
+            agentId: 'dm-guard-agent-a',
+            sessionId: 'sess-dm-a',
+            label: '窗口测试A',
+          },
+        ],
+      });
+      for (let i = 1; i <= 12; i += 1) {
+        repository.insertMessage({
+          channelId: chA,
+          senderType: 'user',
+          senderName: '黄皮耗子',
+          kind: 'chat',
+          content: `陈年旧消息-${i}`,
+          createdAt: new Date(baseMs - (60 - i) * 60_000).toISOString(),
+        });
+      }
+      const recentA1 = repository.insertMessage({
+        channelId: chA,
+        senderType: 'user',
+        senderName: '黄皮耗子',
+        kind: 'chat',
+        content: '刚刚触发-1',
+        createdAt: new Date(baseMs - 4 * 60_000).toISOString(),
+      }).message;
+      const recentA2 = repository.insertMessage({
+        channelId: chA,
+        senderType: 'user',
+        senderName: '黄皮耗子',
+        kind: 'chat',
+        content: '刚刚触发-2',
+        createdAt: new Date(baseMs).toISOString(),
+      }).message;
+
+      const resA = await coordinator.flushTaskWakeup('dm-guard-agent-a', chA, 'sess-dm-a', 'dm-guard-agent-a');
+      assert.equal(resA.status, 'dispatched');
+      assert.equal(resA.deliveredCount, 2);
+      assert.equal(resA.maxMessageId, recentA2.id);
+      assert.equal(dispatches.length, 1);
+      assert.ok(dispatches[0].prompt.includes('刚刚触发-1'));
+      assert.ok(dispatches[0].prompt.includes('刚刚触发-2'));
+      assert.equal(dispatches[0].prompt.includes('陈年旧消息-12'), false);
+      assert.ok(dispatches[0].prompt.includes('read_group_messages'));
+      assert.ok(dispatches[0].prompt.includes(`channelId="${chA}"`));
+      assert.ok(dispatches[0].prompt.includes(`beforeId=${recentA1.id}`));
+      assert.ok(dispatches[0].prompt.includes('limit=15'));
+      assert.equal(
+        repository.getCursor('session:local:dm-guard-agent-a:sess-dm-a', chA).lastMessageId,
+        recentA2.id,
+      );
+
+      // Incremental wakeup AFTER cursor is established (`lastMessageId > 0`) MUST NOT truncate
+      // even when > 8 unread messages span > 10 minutes!
+      for (let i = 1; i <= 10; i += 1) {
+        repository.insertMessage({
+          channelId: chA,
+          senderType: 'user',
+          senderName: '黄皮耗子',
+          kind: 'chat',
+          content: `增量单聊消息-${i}`,
+          createdAt: new Date(baseMs + i * 20 * 60_000).toISOString(),
+        });
+      }
+      const resAInc = await coordinator.flushTaskWakeup('dm-guard-agent-a', chA, 'sess-dm-a', 'dm-guard-agent-a');
+      assert.equal(resAInc.status, 'dispatched');
+      assert.equal(resAInc.deliveredCount, 10);
+      assert.equal(dispatches.length, 2);
+      assert.ok(dispatches[1].prompt.includes('增量单聊消息-1'));
+      assert.ok(dispatches[1].prompt.includes('增量单聊消息-10'));
+      assert.equal(dispatches[1].prompt.includes('beforeId='), false);
+
+      // Case 2: Count cap (12 messages all within 3 minutes -> cap to latest 8 + beforeId hint)
+      const chB = 'dm:agent:local:dm-guard-agent-b__user:local';
+      repository.upsertChannel({
+        id: chB,
+        kind: 'dm',
+        title: '我 ↔ 窗口测试B',
+        participants: [
+          { key: 'user:local', kind: 'user', nodeId: 'local', label: '我' },
+          {
+            key: 'agent:local:dm-guard-agent-b',
+            kind: 'task',
+            nodeId: 'local',
+            taskId: 'dm-guard-agent-b',
+            agentId: 'dm-guard-agent-b',
+            sessionId: 'sess-dm-b',
+            label: '窗口测试B',
+          },
+        ],
+      });
+      const bMsgs: GroupMessageRecord[] = [];
+      for (let i = 1; i <= 12; i += 1) {
+        bMsgs.push(
+          repository.insertMessage({
+            channelId: chB,
+            senderType: 'user',
+            senderName: '黄皮耗子',
+            kind: 'chat',
+            content: `高频连发-${i}`,
+            createdAt: new Date(baseMs - (12 - i) * 10_000).toISOString(),
+          }).message,
+        );
+      }
+      const resB = await coordinator.flushTaskWakeup('dm-guard-agent-b', chB, 'sess-dm-b', 'dm-guard-agent-b');
+      assert.equal(resB.status, 'dispatched');
+      assert.equal(resB.deliveredCount, 8);
+      assert.equal(resB.maxMessageId, bMsgs[11].id);
+      assert.equal(dispatches[2].prompt.includes('高频连发-4'), false);
+      assert.ok(dispatches[2].prompt.includes('高频连发-5'));
+      assert.ok(dispatches[2].prompt.includes('高频连发-12'));
+      assert.ok(dispatches[2].prompt.includes(`beforeId=${bMsgs[4].id}`));
+      assert.ok(dispatches[2].prompt.includes('limit=15'));
+
+      // Case 3: Minimum 1-message guarantee (all messages spaced 30 min apart -> keep latest 1 + beforeId hint)
+      const chC = 'dm:agent:local:dm-guard-agent-c__user:local';
+      repository.upsertChannel({
+        id: chC,
+        kind: 'dm',
+        title: '我 ↔ 窗口测试C',
+        participants: [
+          { key: 'user:local', kind: 'user', nodeId: 'local', label: '我' },
+          {
+            key: 'agent:local:dm-guard-agent-c',
+            kind: 'task',
+            nodeId: 'local',
+            taskId: 'dm-guard-agent-c',
+            agentId: 'dm-guard-agent-c',
+            sessionId: 'sess-dm-c',
+            label: '窗口测试C',
+          },
+        ],
+      });
+      const cMsgs: GroupMessageRecord[] = [];
+      for (let i = 1; i <= 5; i += 1) {
+        cMsgs.push(
+          repository.insertMessage({
+            channelId: chC,
+            senderType: 'user',
+            senderName: '黄皮耗子',
+            kind: 'chat',
+            content: `稀疏历史-${i}`,
+            createdAt: new Date(baseMs - (5 - i) * 30 * 60_000).toISOString(),
+          }).message,
+        );
+      }
+      const resC = await coordinator.flushTaskWakeup('dm-guard-agent-c', chC, 'sess-dm-c', 'dm-guard-agent-c');
+      assert.equal(resC.status, 'dispatched');
+      assert.equal(resC.deliveredCount, 1);
+      assert.equal(resC.maxMessageId, cMsgs[4].id);
+      assert.equal(dispatches[3].prompt.includes('稀疏历史-4'), false);
+      assert.ok(dispatches[3].prompt.includes('稀疏历史-5'));
+      assert.ok(dispatches[3].prompt.includes(`beforeId=${cMsgs[4].id}`));
+
+      // Direct unit check for `buildDmWakeupPrompt({ hasEarlierHistory: true })` without explicit count
+      const hintOnlyPrompt = buildDmWakeupPrompt({
+        channelId: chC,
+        targetTaskId: 'dm-guard-agent-c',
+        targetSessionId: 'sess-dm-c',
+        messages: [cMsgs[4]],
+        hasEarlierHistory: true,
+        nowMs: baseMs,
+      });
+      assert.ok(hintOnlyPrompt.includes('read_group_messages'));
+      assert.ok(hintOnlyPrompt.includes(`beforeId=${cMsgs[4].id}`));
+      assert.ok(hintOnlyPrompt.includes('limit=15'));
+    } finally {
+      db.close();
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
 });

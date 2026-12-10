@@ -22,6 +22,7 @@ import {
   FRIDAY_MENTION_NODE_NAME,
   plainTextToComposerDoc,
   serializeComposerDoc,
+  type FridayMentionAttrs,
   type SerializedComposerDoc,
 } from '@/modules/group-chat/tiptap/composerDocCodec';
 import { FridayMentionNode } from '@/modules/group-chat/tiptap/FridayMentionNode';
@@ -35,6 +36,7 @@ import {
 export type GroupChatComposerEditorHandle = {
   focus: () => void;
   insertAtTrigger: () => void;
+  insertMentionAttrs: (attrs: FridayMentionAttrs) => void;
   selectMentionCandidate: (candidate: MentionCandidate) => void;
   highlightMentionIndex: (index: number) => void;
   closeMentionMenu: () => void;
@@ -362,6 +364,22 @@ export const GroupChatTiptapEditor = forwardRef<
           && !/[\s(（[【,，。:：;；\0]/.test(textBefore);
         const prefix = needsLeadingSpace ? ' @' : '@';
         editor.chain().focus().insertContent(prefix).run();
+      },
+      insertMentionAttrs: (attrs: FridayMentionAttrs) => {
+        if (!editor || editor.isDestroyed) return;
+        suggestionBridgeRef.current.close();
+        const { from } = editor.state.selection;
+        const textBefore = editor.state.doc.textBetween(Math.max(0, from - 1), from, '\n', '\0');
+        const needsLeadingSpace = Boolean(textBefore) && !/[\s\0]/.test(textBefore);
+        const nodes: JSONContent[] = [];
+        if (needsLeadingSpace) {
+          nodes.push({ type: 'text', text: ' ' });
+        }
+        nodes.push(
+          { type: FRIDAY_MENTION_NODE_NAME, attrs },
+          { type: 'text', text: ' ' },
+        );
+        editor.chain().focus().insertContent(nodes).run();
       },
       selectMentionCandidate: (candidate) => {
         suggestionBridgeRef.current.selectCandidate(candidate);

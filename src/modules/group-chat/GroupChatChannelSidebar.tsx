@@ -1,6 +1,22 @@
-import { memo, useEffect, useMemo, useRef, useState } from 'react';
-import { ChevronDown, ChevronRight, MessageSquarePlus } from 'lucide-react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Archive,
+  ArchiveRestore,
+  CheckCheck,
+  ChevronDown,
+  ChevronRight,
+  EyeOff,
+  FolderOpen,
+  Info,
+  MessageSquarePlus,
+  Pin,
+  PinOff,
+  Sparkles,
+  Terminal,
+  UserRound,
+} from 'lucide-react';
 
+import type { AgentRecord } from '@/modules/agents';
 import {
   isArchivedAgentTarget,
   lookupAuthoritativeAgentMeta,
@@ -15,15 +31,34 @@ import {
   isProjectGroupChannel,
   resolveBusyChannelByMember,
   resolveChannelDisplay,
+  resolveProjectChannelBadgeSeed,
   resolveProjectChannelTarget,
 } from '@/modules/group-chat/channelDisplay';
-import { GroupChannelAvatar, PokemonAvatar, readAvatarPokemonId } from '@/modules/group-chat/GroupChatAvatar';
+import {
+  ChatAgentEditModalHost,
+  ChatProjectDetailDrawerHost,
+  type ChatProjectDetailTarget,
+} from '@/modules/group-chat/ChatContextActionModals';
+import {
+  findMatchingAgentRecord,
+  resolveProjectDirectoryPath,
+  usePublishedAgentsSnapshot,
+  useTasksSafe,
+} from '@/modules/group-chat/chatContextMenuHelpers';
+import {
+  GroupChannelAvatar,
+  PokemonAvatar,
+  readAvatarPokemonId,
+  readChannelAvatar,
+} from '@/modules/group-chat/GroupChatAvatar';
 import {
   getPokemonAvatarById,
   getPokemonAvatarForTask,
   getPokemonEasterEggTitle,
 } from '@/modules/group-chat/pokemonAvatars';
+import { PokemonAvatarPickerModal } from '@/modules/group-chat/PokemonAvatarPickerModal';
 import { useNodes } from '@/modules/nodes';
+import { api, readApiErrorMessage, readApiJson } from '@/shared/api';
 import { matchesAnyFuzzyField } from '@/shared/fuzzySearch';
 import {
   COORDINATOR_TASK_ID,
@@ -31,13 +66,17 @@ import {
   isRemoteNodeId,
   LOCAL_NODE_ID,
   normalizeNodeId,
+  toSupportedProvider,
 } from '@/shared/nodeRouting';
 import {
+  AppContextMenu,
   PixelCloseIcon,
   PixelDinoMark,
   PixelPinIcon,
   PixelPinOffIcon,
   PixelSearchIcon,
+  useContextMenu,
+  type ContextMenuItem,
 } from '@/shared/ui';
 import {
   GROUP_MAIN_CHANNEL_ID,
@@ -460,7 +499,13 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
 }: GroupChatChannelSidebarProps) {
   const draftsContext = useGroupChatDraftsOptional();
   const groupChatContext = useGroupChatOptional();
+  const tasksCtx = useTasksSafe();
+  const publishedAgents = usePublishedAgentsSnapshot();
   const { nodes: workbenchNodes } = useNodes();
+  const channelContextMenu = useContextMenu<GroupChannelSummary>();
+  const [avatarPickerChannel, setAvatarPickerChannel] = useState<GroupChannelSummary | null>(null);
+  const [projectDetailTarget, setProjectDetailTarget] = useState<ChatProjectDetailTarget | null>(null);
+  const [editingAgent, setEditingAgent] = useState<AgentRecord | null>(null);
   const effectiveDraftsByChannel = draftsByChannel ?? draftsContext?.draftsByChannel;
   const effectiveNodes = useMemo(
     () => nodes ?? groupChatContext?.memberNodes ?? [],
@@ -1034,6 +1079,441 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
     }
   };
 
+  const handleHideChannelRow = useCallback(
+    (channel: GroupChannelSummary) => {
+      hideChannel(channel.id, channel.lastMessageId ?? 0);
+      if (pinnedSet.has(channel.id)) {
+        unpin(channel.id);
+      }
+      if (activeChannelId && channel.id === activeChannelId) {
+        onSelectChannel(GROUP_MAIN_CHANNEL_ID);
+      }
+    },
+    [activeChannelId, hideChannel, onSelectChannel, pinnedSet, unpin],
+  );
+
+  const handleMarkChannelRead = useCallback(
+    async (channel: GroupChannelSummary) => {
+      const lastMessageId = channel.lastMessageId ?? undefined;
+      if (groupChatContext?.markRead) {
+        await groupChatContext.markRead(lastMessageId, channel.id);
+        return;
+      }
+      if (api.groupChat?.markRead) {
+        await api.groupChat.markRead({ channelId: channel.id, lastMessageId });
+      }
+    },
+    [groupChatContext],
+  );
+
+  const handleOpenProjectDetailFromChannel = useCallback(
+    (channel: GroupChannelSummary) => {
+      const target = resolveProjectChannelTarget(channel);
+      if (!target) return;
+      const nodeId = normalizeNodeId(target.nodeId);
+      tasksCtx?.setFocusedTask?.(target.taskId, nodeId);
+      setProjectDetailTarget({ taskId: target.taskId, nodeId });
+    },
+    [tasksCtx],
+  );
+
+  const handleOpenProjectDirectoryFromChannel = useCallback(
+    (channel: GroupChannelSummary) => {
+      const target = resolveProjectChannelTarget(channel);
+      if (!target) return;
+      const nodeId = normalizeNodeId(target.nodeId);
+      const snapshot = tasksCtx?.snapshotsByNode?.[nodeId] ?? tasksCtx?.getNodeSnapshot?.(nodeId);
+      const matchedTask = snapshot?.tasks.find((t) => t.id === target.taskId) ?? null;
+      const dirPath = resolveProjectDirectoryPath(target.taskId, matchedTask, snapshot);
+      tasksCtx?.setFocusedTask?.(target.taskId, nodeId);
+      if (dirPath && tasksCtx?.openRepoDrawer) {
+        const display = resolveChannelDisplay(channel, agentAvatarIndex);
+        tasksCtx.openRepoDrawer({
+          name: matchedTask?.title?.trim() || display.title,
+          path: dirPath,
+          ...(isRemoteNodeId(nodeId) ? { nodeId } : {}),
+        });
+      }
+    },
+    [agentAvatarIndex, tasksCtx],
+  );
+
+  const handleArchiveProjectFromChannel = useCallback(
+    async (channel: GroupChannelSummary) => {
+      const target = resolveProjectChannelTarget(channel);
+      if (!target) return;
+      const display = resolveChannelDisplay(channel, agentAvatarIndex);
+      if (
+        typeof window !== 'undefined'
+        && typeof window.confirm === 'function'
+        && !window.confirm(`确认归档项目「${display.title}」？归档后该项目群将移入已归档分区。`)
+      ) {
+        return;
+      }
+      const nodeId = normalizeNodeId(target.nodeId);
+      if (api.tasks?.close) {
+        await api.tasks.close(target.taskId, { mode: 'archive_only' }, nodeId);
+      } else if (tasksCtx?.updateTask) {
+        await tasksCtx.updateTask(target.taskId, { status: 'archived' }, nodeId);
+      }
+      await Promise.allSettled([
+        tasksCtx?.refreshTasks?.(nodeId) ?? Promise.resolve(),
+        groupChatContext?.refreshChannels?.() ?? Promise.resolve(),
+        groupChatContext?.refreshMembers?.() ?? Promise.resolve(),
+      ]);
+    },
+    [agentAvatarIndex, groupChatContext, tasksCtx],
+  );
+
+  const handleRestoreProjectFromChannel = useCallback(
+    async (channel: GroupChannelSummary) => {
+      const target = resolveProjectChannelTarget(channel);
+      if (!target) return;
+      const display = resolveChannelDisplay(channel, agentAvatarIndex);
+      if (
+        typeof window !== 'undefined'
+        && typeof window.confirm === 'function'
+        && !window.confirm(`确认恢复项目「${display.title}」？恢复后将回到活跃项目与项目群列表。`)
+      ) {
+        return;
+      }
+      const nodeId = normalizeNodeId(target.nodeId);
+      if (tasksCtx?.updateTask) {
+        await tasksCtx.updateTask(target.taskId, { status: 'in_progress' }, nodeId);
+      } else if (api.tasks?.update) {
+        await api.tasks.update(target.taskId, { status: 'in_progress' }, nodeId);
+      }
+      await Promise.allSettled([
+        tasksCtx?.refreshTasks?.(nodeId) ?? Promise.resolve(),
+        groupChatContext?.refreshChannels?.() ?? Promise.resolve(),
+      ]);
+    },
+    [agentAvatarIndex, groupChatContext, tasksCtx],
+  );
+
+  const resolveDmPeerDescriptor = useCallback(
+    (channel: GroupChannelSummary) => {
+      const display = resolveChannelDisplay(channel, agentAvatarIndex);
+      const peer =
+        display.focusAgent
+        ?? display.primaryAgent
+        ?? channel.participants.find((participant) => participant.kind !== 'user')
+        ?? null;
+      const peerMeta = peer as ParticipantWithAgentId | null;
+      const nodeId = resolveChannelOwnerNodeId(channel);
+      const dmAgentMatch = /^dm:agent:([^:]+):(.+)$/.exec(channel.id);
+      const keyParts = peer?.key?.startsWith('agent:') ? peer.key.split(':') : [];
+      const rawAgentId =
+        peerMeta?.agentId?.trim()
+        || (keyParts.length === 3 ? keyParts[2]?.trim() : null)
+        || dmAgentMatch?.[2]?.trim()
+        || null;
+      const isOwner = Boolean(peer?.kind === 'owner' || peer?.taskId === COORDINATOR_TASK_ID);
+      const rawTaskId = isOwner ? COORDINATOR_TASK_ID : (peer?.taskId?.trim() || null);
+      const rawSessionId = peer?.sessionId?.trim() || null;
+      const authMeta = lookupAuthoritativeAgentMeta(
+        {
+          nodeId,
+          agentId: rawAgentId,
+          taskId: rawTaskId,
+          sessionId: rawSessionId,
+        },
+        agentAvatarIndex,
+      );
+      const matchedAgent = findMatchingAgentRecord(publishedAgents, {
+        nodeId,
+        agentId: rawAgentId || authMeta?.id,
+        sessionId: rawSessionId || authMeta?.sessionId,
+        taskId: rawTaskId,
+        isOwner,
+      });
+      const resolvedAgentId = rawAgentId || matchedAgent?.id || authMeta?.id?.trim() || null;
+      const resolvedSessionId =
+        rawSessionId
+        || matchedAgent?.sessionId?.trim()
+        || authMeta?.sessionId?.trim()
+        || members.find(
+          (m) =>
+            normalizeAvatarNodeId(m.nodeId) === nodeId
+            && ((resolvedAgentId && m.agentId === resolvedAgentId) || (rawTaskId && m.taskId === rawTaskId)),
+        )?.sessionId?.trim()
+        || null;
+      const resolvedTaskId = rawTaskId || matchedAgent?.projects?.[0]?.projectId || authMeta?.primaryProjectId || resolvedAgentId;
+      const resolvedProvider = matchedAgent?.provider || authMeta?.provider || null;
+      const resolvedLabel =
+        matchedAgent?.name?.trim()
+        || authMeta?.name?.trim()
+        || display.title;
+      return {
+        nodeId,
+        agentId: resolvedAgentId,
+        sessionId: resolvedSessionId,
+        taskId: resolvedTaskId,
+        provider: resolvedProvider,
+        label: resolvedLabel,
+        matchedAgent,
+        launchCwd: matchedAgent?.launchCwd || matchedAgent?.workspaceDir || authMeta?.workspaceDir || undefined,
+      };
+    },
+    [agentAvatarIndex, members, publishedAgents],
+  );
+
+  const handleOpenDmTerminal = useCallback(
+    (channel: GroupChannelSummary) => {
+      const peer = resolveDmPeerDescriptor(channel);
+      const snapshot = tasksCtx?.snapshotsByNode?.[peer.nodeId] ?? tasksCtx?.getNodeSnapshot?.(peer.nodeId);
+      const matchedTask = peer.taskId ? snapshot?.tasks.find((t) => t.id === peer.taskId) : undefined;
+      const preferredRepo = matchedTask?.repos?.[0];
+      if (peer.sessionId && peer.taskId && tasksCtx?.workspaceActions?.openTaskSession) {
+        tasksCtx.workspaceActions.openTaskSession(
+          {
+            provider: toSupportedProvider(peer.provider, 'claude'),
+            id: peer.sessionId,
+            label: peer.label,
+          },
+          preferredRepo,
+          peer.taskId,
+          peer.nodeId,
+        );
+        return;
+      }
+      if (peer.taskId && tasksCtx?.workspaceActions?.launchTaskTerminal) {
+        tasksCtx.workspaceActions.launchTaskTerminal({
+          taskId: peer.taskId,
+          repoName: preferredRepo,
+          provider: toSupportedProvider(peer.provider, 'claude'),
+          nodeId: peer.nodeId,
+          agentId: peer.agentId ?? undefined,
+          cwd: peer.launchCwd,
+          label: peer.label,
+        });
+        return;
+      }
+      if (peer.taskId) {
+        tasksCtx?.setFocusedTask?.(peer.taskId, peer.nodeId);
+      }
+    },
+    [resolveDmPeerDescriptor, tasksCtx],
+  );
+
+  const handleViewDmAgentDetail = useCallback(
+    async (channel: GroupChannelSummary) => {
+      const peer = resolveDmPeerDescriptor(channel);
+      if (peer.matchedAgent) {
+        setEditingAgent(peer.matchedAgent);
+        return;
+      }
+      if (peer.agentId && api.agents?.get) {
+        try {
+          const response = await api.agents.get(peer.agentId, peer.nodeId);
+          if (response.ok) {
+            const payload = await readApiJson<{ agent?: AgentRecord }>(response);
+            if (payload.agent) {
+              setEditingAgent(payload.agent);
+            }
+          }
+        } catch {
+          // Ignore non-fatal fetch failures for deleted/unreachable agents.
+        }
+      }
+    },
+    [resolveDmPeerDescriptor],
+  );
+
+  const handleUpdatePickedChannelAvatar = useCallback(
+    async (avatar: string) => {
+      if (!avatarPickerChannel) return;
+      const normalizedAvatar = avatar.trim() ? avatar.trim() : null;
+      const response = await api.groupChat.updateChannelAvatar(
+        avatarPickerChannel.id,
+        normalizedAvatar as unknown as string,
+      );
+      if (!response.ok) {
+        const payload = await response.json().catch(() => null);
+        throw new Error(readApiErrorMessage(payload) || '更新群头像失败');
+      }
+      await groupChatContext?.refreshChannels?.();
+    },
+    [avatarPickerChannel, groupChatContext],
+  );
+
+  const channelContextMenuItems = useMemo<ContextMenuItem[]>(() => {
+    const channel = channelContextMenu.state?.data;
+    if (!channel) return [];
+
+    const isMainGroup = channel.id === GROUP_MAIN_CHANNEL_ID;
+    const isProjectGroup = isProjectGroupChannel(channel);
+    const isArchivedProject = isArchivedProjectChannel(channel);
+    const isPinned = !isMainGroup && pinnedSet.has(channel.id);
+    const hasUnread = (channel.unreadCount ?? 0) > 0;
+    const ownerNodeId = resolveChannelOwnerNodeId(channel);
+    const isNodeOffline =
+      !isMainGroup
+      && (
+        isRemoteNodeOffline(ownerNodeId, offlineRemoteNodeIds)
+        || Boolean(tasksCtx?.snapshotsByNode?.[ownerNodeId]?.isOffline)
+        || Boolean(tasksCtx?.getNodeSnapshot?.(ownerNodeId)?.isOffline)
+      );
+
+    // 1. Main work group (`group`)
+    if (isMainGroup) {
+      const items: ContextMenuItem[] = [];
+      if (hasUnread) {
+        items.push({
+          id: 'mark-read',
+          label: '标记为已读',
+          icon: <CheckCheck className="h-3.5 w-3.5" />,
+          onSelect: () => handleMarkChannelRead(channel),
+        });
+      }
+      items.push({
+        id: 'edit-badge',
+        label: '修改群徽章',
+        icon: <Sparkles className="h-3.5 w-3.5" />,
+        onSelect: () => setAvatarPickerChannel(channel),
+      });
+      return items;
+    }
+
+    // 2. Archived project group
+    if (isArchivedProject) {
+      return [
+        {
+          id: 'open-project-detail',
+          label: isNodeOffline ? '打开项目详情（节点离线）' : '打开项目详情',
+          icon: <Info className="h-3.5 w-3.5" />,
+          disabled: isNodeOffline,
+          onSelect: () => handleOpenProjectDetailFromChannel(channel),
+        },
+        {
+          id: 'restore-project',
+          label: isNodeOffline ? '恢复项目（节点离线）' : '恢复项目（取消归档）',
+          icon: <ArchiveRestore className="h-3.5 w-3.5" />,
+          disabled: isNodeOffline,
+          onSelect: () => handleRestoreProjectFromChannel(channel),
+        },
+      ];
+    }
+
+    // 3. Active project group
+    if (isProjectGroup) {
+      const items: ContextMenuItem[] = [
+        {
+          id: 'toggle-pin',
+          label: isPinned ? '取消置顶' : '置顶',
+          icon: isPinned ? <PinOff className="h-3.5 w-3.5" /> : <Pin className="h-3.5 w-3.5" />,
+          onSelect: () => {
+            togglePin(channel.id);
+          },
+        },
+      ];
+      if (hasUnread) {
+        items.push({
+          id: 'mark-read',
+          label: '标记为已读',
+          icon: <CheckCheck className="h-3.5 w-3.5" />,
+          onSelect: () => handleMarkChannelRead(channel),
+        });
+      }
+      items.push(
+        {
+          id: 'open-project-detail',
+          label: isNodeOffline ? '打开项目详情（节点离线）' : '打开项目详情',
+          icon: <Info className="h-3.5 w-3.5" />,
+          disabled: isNodeOffline,
+          onSelect: () => handleOpenProjectDetailFromChannel(channel),
+        },
+        {
+          id: 'open-project-dir',
+          label: isNodeOffline ? '打开项目目录（节点离线）' : '打开项目目录',
+          icon: <FolderOpen className="h-3.5 w-3.5" />,
+          disabled: isNodeOffline,
+          onSelect: () => handleOpenProjectDirectoryFromChannel(channel),
+        },
+        {
+          id: 'edit-badge',
+          label: '修改群徽章',
+          icon: <Sparkles className="h-3.5 w-3.5" />,
+          onSelect: () => setAvatarPickerChannel(channel),
+        },
+        { type: 'separator', id: 'sep-project-danger' },
+        {
+          id: 'hide-channel',
+          label: '从侧栏隐藏',
+          icon: <EyeOff className="h-3.5 w-3.5" />,
+          onSelect: () => handleHideChannelRow(channel),
+        },
+        {
+          id: 'archive-project',
+          label: isNodeOffline ? '归档项目（节点离线）' : '归档项目',
+          icon: <Archive className="h-3.5 w-3.5" />,
+          danger: true,
+          disabled: isNodeOffline,
+          onSelect: () => handleArchiveProjectFromChannel(channel),
+        },
+      );
+      return items;
+    }
+
+    // 4. Direct message (DM)
+    const items: ContextMenuItem[] = [
+      {
+        id: 'toggle-pin',
+        label: isPinned ? '取消置顶' : '置顶',
+        icon: isPinned ? <PinOff className="h-3.5 w-3.5" /> : <Pin className="h-3.5 w-3.5" />,
+        onSelect: () => {
+          togglePin(channel.id);
+        },
+      },
+    ];
+    if (hasUnread) {
+      items.push({
+        id: 'mark-read',
+        label: '标记为已读',
+        icon: <CheckCheck className="h-3.5 w-3.5" />,
+        onSelect: () => handleMarkChannelRead(channel),
+      });
+    }
+    items.push(
+      {
+        id: 'open-agent-terminal',
+        label: isNodeOffline ? '打开员工终端（节点离线）' : '打开员工终端',
+        icon: <Terminal className="h-3.5 w-3.5" />,
+        disabled: isNodeOffline,
+        onSelect: () => handleOpenDmTerminal(channel),
+      },
+      {
+        id: 'view-agent-detail',
+        label: isNodeOffline ? '查看员工详情（节点离线）' : '查看员工详情',
+        icon: <UserRound className="h-3.5 w-3.5" />,
+        disabled: isNodeOffline,
+        onSelect: () => handleViewDmAgentDetail(channel),
+      },
+      { type: 'separator', id: 'sep-dm-hide' },
+      {
+        id: 'hide-channel',
+        label: '隐藏会话',
+        icon: <EyeOff className="h-3.5 w-3.5" />,
+        onSelect: () => handleHideChannelRow(channel),
+      },
+    );
+    return items;
+  }, [
+    channelContextMenu.state?.data,
+    handleArchiveProjectFromChannel,
+    handleHideChannelRow,
+    handleMarkChannelRead,
+    handleOpenDmTerminal,
+    handleOpenProjectDetailFromChannel,
+    handleOpenProjectDirectoryFromChannel,
+    handleRestoreProjectFromChannel,
+    handleViewDmAgentDetail,
+    offlineRemoteNodeIds,
+    pinnedSet,
+    tasksCtx,
+    togglePin,
+  ]);
+
   const renderChannelItem = (
     channel: GroupChannelSummary,
     options?: { hideNodeBadge?: boolean },
@@ -1122,6 +1602,7 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
       <div
         key={channel.id}
         data-pinned={isPinned ? 'true' : 'false'}
+        onContextMenu={(event) => channelContextMenu.open(event, channel)}
         className="group/row relative"
       >
         <button
@@ -1261,13 +1742,7 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
               title="从列表关闭"
               onClick={(event) => {
                 event.stopPropagation();
-                hideChannel(channel.id, channel.lastMessageId ?? 0);
-                if (isPinned) {
-                  unpin(channel.id);
-                }
-                if (isActive) {
-                  onSelectChannel(GROUP_MAIN_CHANNEL_ID);
-                }
+                handleHideChannelRow(channel);
               }}
               className="flex h-5 w-5 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-destructive/15 hover:text-destructive"
             >
@@ -1656,6 +2131,47 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
           </div>
         )}
       </div>
+
+      <AppContextMenu
+        anchor={channelContextMenu.state?.anchor ?? null}
+        items={channelContextMenuItems}
+        onClose={channelContextMenu.close}
+        ariaLabel="频道操作菜单"
+        testId="chat-channel-context-menu"
+      />
+
+      {avatarPickerChannel && (
+        <PokemonAvatarPickerModal
+          open
+          mode="project"
+          title={`更换「${resolveChannelDisplay(avatarPickerChannel, agentAvatarIndex).title}」头像`}
+          currentProjectAvatar={readChannelAvatar(
+            avatarPickerChannel as GroupChannelSummary & { avatar?: string | null },
+          )}
+          projectSeed={resolveProjectChannelBadgeSeed(avatarPickerChannel)}
+          onSelectProjectAvatar={handleUpdatePickedChannelAvatar}
+          onClose={() => setAvatarPickerChannel(null)}
+        />
+      )}
+
+      <ChatProjectDetailDrawerHost
+        target={projectDetailTarget}
+        onClose={() => setProjectDetailTarget(null)}
+        onSelectTarget={setProjectDetailTarget}
+        onMutated={() => {
+          void groupChatContext?.refreshChannels?.();
+          void groupChatContext?.refreshMembers?.();
+        }}
+      />
+
+      <ChatAgentEditModalHost
+        agent={editingAgent}
+        onClose={() => setEditingAgent(null)}
+        onMutated={() => {
+          void groupChatContext?.refreshChannels?.();
+          void groupChatContext?.refreshMembers?.();
+        }}
+      />
     </aside>
   );
 });

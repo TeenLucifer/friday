@@ -35,6 +35,7 @@ import {
   formatWakeupMessageTime,
   MAX_WAKEUP_BATCH_BODY_CHARS,
   MAX_WAKEUP_MESSAGE_BODY_CHARS,
+  parseWakeupMessageTimestampMs,
   summarizeRecentOutput,
   type ProjectOnboardingWakeupInput,
   type ProjectOnboardingWakeupResult,
@@ -108,8 +109,27 @@ const MAX_DM_HOP_STATES = 500;
 const WAKEUP_FAILURE_BACKOFF_INITIAL_MS = 1_000;
 const WAKEUP_FAILURE_BACKOFF_MAX_MS = 60_000;
 const DEFAULT_ONBOARDING_DEDUPE_WINDOW_MS = 10_000;
+const INITIAL_DM_WAKEUP_WINDOW_MS = 10 * 60 * 1_000;
+const INITIAL_DM_WAKEUP_MAX_MESSAGES = 8;
 const NO_CONVERSATION_FOUND_REGEX =
   /No conversation found with session ID(?:\s*:\s*([a-zA-Z0-9_.\-:]+))?/i;
+
+function selectInitialDmWakeupWindow(messages: GroupMessageRecord[]): GroupMessageRecord[] {
+  if (messages.length <= 1) return messages;
+  const latest = messages[messages.length - 1];
+  const latestMs = parseWakeupMessageTimestampMs(latest.createdAt);
+  const withinWindow = latestMs === null
+    ? messages
+    : messages.filter((msg) => {
+        if (msg.id === latest.id) return true;
+        const msgMs = parseWakeupMessageTimestampMs(msg.createdAt);
+        return msgMs !== null && Math.abs(latestMs - msgMs) <= INITIAL_DM_WAKEUP_WINDOW_MS;
+      });
+  if (withinWindow.length <= INITIAL_DM_WAKEUP_MAX_MESSAGES) {
+    return withinWindow;
+  }
+  return withinWindow.slice(-INITIAL_DM_WAKEUP_MAX_MESSAGES);
+}
 
 export type GroupChatCoordinatorDependencies = {
   workbenchRoot: string;
@@ -620,6 +640,8 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
       let unread: GroupMessageRecord[] = [];
       let selectedProjectSkippedBackgroundCount = 0;
       let selectedProjectHasEarlierHistory = false;
+      let selectedDmSkippedEarlierCount = 0;
+      let selectedDmHasEarlierHistory = false;
       for (const ch of candidateChannels) {
         const isMainGroupNonOwner = ch === MAIN_GROUP_CHANNEL_ID && taskId !== OWNER_TASK_ID;
         const isMainGroupPinnedOwner =
@@ -627,6 +649,8 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
         let list: GroupMessageRecord[];
         let projectSkippedCount = 0;
         let projectHasEarlierHistory = false;
+        let dmSkippedEarlierCount = 0;
+        let dmHasEarlierHistory = false;
         if (isMainGroupNonOwner) {
           const mentionIds = pendingMainGroupMentionIds.get(wakeKey);
           if (!mentionIds || mentionIds.size === 0) {
@@ -684,6 +708,7 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
           list = [...mergedById.values()].sort((a, b) => a.id - b.id);
         } else {
           const isProjectCh = isProjectGroupChannelId(ch);
+          const isDmCh = ch !== MAIN_GROUP_CHANNEL_ID && !isProjectCh;
           const projectTriggerKey = isProjectCh ? buildProjectTriggerKey(wakeKey, ch) : '';
           if (isProjectCh) {
             const latestProjectChannel =
@@ -757,6 +782,23 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
                   excludeSenderTypes: ['system'],
                 }) > 0;
             }
+          } else if (isDmCh && groupChatService.repository.getCursor(readerId, ch).lastMessageId <= 0) {
+            // Cursorless initial DM wakeup: avoid dumping up to 50 stale historical messages.
+            // Pull the most recent slice and keep only the recent trigger window
+            // (within 10 minutes of the latest message, at most 8 messages, at least the latest 1).
+            const recentDmPage = groupChatService.repository.listMessages({
+              channelId: ch,
+              limit: 50,
+            });
+            const filteredRecent = filterOutSelfMessages(recentDmPage.messages);
+            list = selectInitialDmWakeupWindow(filteredRecent);
+            if (list.length > 0) {
+              dmSkippedEarlierCount = groupChatService.repository.countChannelMessages({
+                channelId: ch,
+                beforeId: list[0].id,
+              });
+              dmHasEarlierHistory = dmSkippedEarlierCount > 0;
+            }
           } else {
             const rawList = filterOutSelfMessages(
               groupChatService.repository.listUnreadForReader(readerId, {
@@ -788,6 +830,8 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
           unread = list;
           selectedProjectSkippedBackgroundCount = projectSkippedCount;
           selectedProjectHasEarlierHistory = projectHasEarlierHistory;
+          selectedDmSkippedEarlierCount = dmSkippedEarlierCount;
+          selectedDmHasEarlierHistory = dmHasEarlierHistory;
           break;
         }
         clearChannelPending(wakeKey, ch);
@@ -933,6 +977,8 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
                 targetTaskId: taskId,
                 targetSessionId: cleanPinnedSession,
                 messages: hydratedUnread,
+                skippedEarlierCount: selectedDmSkippedEarlierCount,
+                hasEarlierHistory: selectedDmHasEarlierHistory,
                 nowMs: promptNowMs,
               });
       const cwd = cleanAgentId || !task

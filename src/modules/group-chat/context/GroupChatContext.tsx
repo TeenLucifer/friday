@@ -10,6 +10,7 @@ import {
   type AgentAvatarIndex,
   type AgentAvatarSourceRecord,
 } from '@/modules/group-chat/agentAvatarIndex';
+import type { ComposerReplyQuote } from '@/modules/group-chat/chatContextMenuHelpers';
 import { unhideChannel } from '@/modules/group-chat/hiddenChannelsStore';
 import { isProjectGroupChannel } from '@/modules/group-chat/channelDisplay';
 import { useAuth } from '@/modules/auth';
@@ -121,6 +122,8 @@ export type ChannelComposerDraft = {
   text: string;
   pendingImages: PendingChatImage[];
   mentions: SelectedComposerMention[];
+  /** Optional Phase 1 lightweight reply quote attached to this channel draft. */
+  replyQuote?: ComposerReplyQuote | null;
 };
 
 export const EMPTY_CHANNEL_DRAFT: ChannelComposerDraft = {
@@ -128,6 +131,7 @@ export const EMPTY_CHANNEL_DRAFT: ChannelComposerDraft = {
   text: '',
   pendingImages: [],
   mentions: [],
+  replyQuote: null,
 };
 
 export type GroupChatDraftsContextValue = {
@@ -149,6 +153,7 @@ export type GroupChatDraftsContextValue = {
     channelId: string,
     updater: SelectedComposerMention[] | ((prev: SelectedComposerMention[]) => SelectedComposerMention[]),
   ) => void;
+  setChannelDraftReplyQuote: (channelId: string, quote: ComposerReplyQuote | null) => void;
   clearChannelDraft: (channelId: string, options?: { revokeObjectUrls?: boolean }) => void;
 };
 
@@ -229,7 +234,7 @@ function GroupChatDraftsProvider({ children }: { children: ReactNode }) {
         const current = prev[normalizedId] ?? EMPTY_CHANNEL_DRAFT;
         const isEmptyText = payload.text === '';
         const isEmptyMentions = payload.mentions.length === 0;
-        if (isEmptyText && isEmptyMentions && current.pendingImages.length === 0) {
+        if (isEmptyText && isEmptyMentions && current.pendingImages.length === 0 && !current.replyQuote) {
           if (!(normalizedId in prev)) return prev;
           const rest = { ...prev };
           delete rest[normalizedId];
@@ -256,7 +261,7 @@ function GroupChatDraftsProvider({ children }: { children: ReactNode }) {
         const current = prev[normalizedId] ?? EMPTY_CHANNEL_DRAFT;
         const nextText = typeof updater === 'function' ? updater(current.text) : updater;
         if (nextText === current.text) return prev;
-        if (nextText === '' && current.pendingImages.length === 0 && current.mentions.length === 0) {
+        if (nextText === '' && current.pendingImages.length === 0 && current.mentions.length === 0 && !current.replyQuote) {
           if (!(normalizedId in prev)) return prev;
           const rest = { ...prev };
           delete rest[normalizedId];
@@ -284,7 +289,7 @@ function GroupChatDraftsProvider({ children }: { children: ReactNode }) {
         const current = prev[normalizedId] ?? EMPTY_CHANNEL_DRAFT;
         const nextImages = typeof updater === 'function' ? updater(current.pendingImages) : updater;
         if (nextImages === current.pendingImages) return prev;
-        if (current.text === '' && nextImages.length === 0 && current.mentions.length === 0) {
+        if (current.text === '' && nextImages.length === 0 && current.mentions.length === 0 && !current.replyQuote) {
           if (!(normalizedId in prev)) return prev;
           const rest = { ...prev };
           delete rest[normalizedId];
@@ -312,7 +317,7 @@ function GroupChatDraftsProvider({ children }: { children: ReactNode }) {
         const current = prev[normalizedId] ?? EMPTY_CHANNEL_DRAFT;
         const nextMentions = typeof updater === 'function' ? updater(current.mentions) : updater;
         if (nextMentions === current.mentions) return prev;
-        if (current.text === '' && current.pendingImages.length === 0 && nextMentions.length === 0) {
+        if (current.text === '' && current.pendingImages.length === 0 && nextMentions.length === 0 && !current.replyQuote) {
           if (!(normalizedId in prev)) return prev;
           const rest = { ...prev };
           delete rest[normalizedId];
@@ -323,6 +328,39 @@ function GroupChatDraftsProvider({ children }: { children: ReactNode }) {
           [normalizedId]: {
             ...current,
             mentions: nextMentions,
+          },
+        };
+      });
+    },
+    [],
+  );
+
+  const setChannelDraftReplyQuote = useCallback(
+    (channelId: string, quote: ComposerReplyQuote | null) => {
+      const normalizedId = channelId.trim() || GROUP_MAIN_CHANNEL_ID;
+      setDraftsByChannel((prev) => {
+        const current = prev[normalizedId] ?? EMPTY_CHANNEL_DRAFT;
+        if (!quote) {
+          if (!current.replyQuote) return prev;
+          if (current.text === '' && current.pendingImages.length === 0 && current.mentions.length === 0) {
+            if (!(normalizedId in prev)) return prev;
+            const rest = { ...prev };
+            delete rest[normalizedId];
+            return rest;
+          }
+          return {
+            ...prev,
+            [normalizedId]: {
+              ...current,
+              replyQuote: null,
+            },
+          };
+        }
+        return {
+          ...prev,
+          [normalizedId]: {
+            ...current,
+            replyQuote: quote,
           },
         };
       });
@@ -374,6 +412,7 @@ function GroupChatDraftsProvider({ children }: { children: ReactNode }) {
       setChannelDraftText,
       setChannelDraftImages,
       setChannelDraftMentions,
+      setChannelDraftReplyQuote,
       clearChannelDraft,
     }),
     [
@@ -382,6 +421,7 @@ function GroupChatDraftsProvider({ children }: { children: ReactNode }) {
       setChannelDraftDocument,
       setChannelDraftImages,
       setChannelDraftMentions,
+      setChannelDraftReplyQuote,
       setChannelDraftText,
     ],
   );

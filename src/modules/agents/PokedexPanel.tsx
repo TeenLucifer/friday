@@ -14,7 +14,7 @@ import { POKEMON_EVOLUTIONS, type PokemonEvolutionEdge } from '@/shared/pokemonE
 import { PixelCloseIcon, PixelPokedexIcon, PixelSearchIcon } from '@/shared/ui';
 
 const POKEDEX_MIN_ID = 1;
-const POKEDEX_MAX_ID = POKEDEX_TOTAL_COUNT;
+const PAGE_SIZE = 80;
 
 type PokedexEntry = {
   id: number;
@@ -27,31 +27,41 @@ type PokedexEntry = {
 
 type PokedexFilterMode = 'all' | 'collected';
 
-const PAGE_SIZE = 80;
-const POKEDEX_TOTAL_LABEL = POKEDEX_TOTAL_COUNT.toLocaleString('en-US');
+let cachedPokedexEntries: readonly PokedexEntry[] | null = null;
+let cachedEntryById: ReadonlyMap<number, PokedexEntry> | null = null;
 
-const ALL_POKEDEX_ENTRIES: readonly PokedexEntry[] = Array.from(
-  { length: POKEDEX_MAX_ID - POKEDEX_MIN_ID + 1 },
-  (_, index) => {
-    const id = POKEDEX_MIN_ID + index;
-    const paddedId = String(id).padStart(4, '0');
-    const dexLabel = `#${paddedId}`;
-    const zhName = POKEMON_CHINESE_NAMES[index] ?? dexLabel;
-    const enName = POKEMON_ENGLISH_NAMES[index] ?? dexLabel;
-    return {
-      id,
-      dexLabel,
-      paddedId,
-      zhName,
-      enName,
-      src: `/avatars/pokemon/${id}.png`,
-    };
-  },
-);
+function getPokedexMaxId(): number {
+  return typeof POKEDEX_TOTAL_COUNT === 'number' && POKEDEX_TOTAL_COUNT > 0 ? POKEDEX_TOTAL_COUNT : 1025;
+}
 
-const ENTRY_BY_ID: ReadonlyMap<number, PokedexEntry> = new Map(
-  ALL_POKEDEX_ENTRIES.map((entry) => [entry.id, entry]),
-);
+function getAllPokedexEntries(): readonly PokedexEntry[] {
+  if (!cachedPokedexEntries) {
+    const maxId = getPokedexMaxId();
+    cachedPokedexEntries = Array.from({ length: maxId - POKEDEX_MIN_ID + 1 }, (_, index) => {
+      const id = POKEDEX_MIN_ID + index;
+      const paddedId = String(id).padStart(4, '0');
+      const dexLabel = `#${paddedId}`;
+      const zhName = POKEMON_CHINESE_NAMES?.[index] ?? dexLabel;
+      const enName = POKEMON_ENGLISH_NAMES?.[index] ?? dexLabel;
+      return {
+        id,
+        dexLabel,
+        paddedId,
+        zhName,
+        enName,
+        src: `/avatars/pokemon/${id}.png`,
+      };
+    });
+  }
+  return cachedPokedexEntries;
+}
+
+function getPokedexEntryById(): ReadonlyMap<number, PokedexEntry> {
+  if (!cachedEntryById) {
+    cachedEntryById = new Map(getAllPokedexEntries().map((entry) => [entry.id, entry]));
+  }
+  return cachedEntryById;
+}
 
 /** Reverse evolution map (`to -> from[]`) precomputed once from `POKEMON_EVOLUTIONS`. */
 const PRE_EVOLUTIONS_BY_ID: ReadonlyMap<number, readonly number[]> = (() => {
@@ -72,7 +82,7 @@ const PRE_EVOLUTIONS_BY_ID: ReadonlyMap<number, readonly number[]> = (() => {
 })();
 
 function getZhName(id: number): string {
-  return ENTRY_BY_ID.get(id)?.zhName ?? `#${String(id).padStart(4, '0')}`;
+  return getPokedexEntryById().get(id)?.zhName ?? `#${String(id).padStart(4, '0')}`;
 }
 
 /** Collects a Pokémon ID together with all of its pre-evolution ancestor IDs. */
@@ -167,7 +177,7 @@ export default function PokedexPanel() {
         typeof rawId !== 'number'
         || !Number.isInteger(rawId)
         || rawId < POKEDEX_MIN_ID
-        || rawId > POKEDEX_MAX_ID
+        || rawId > getPokedexMaxId()
       ) {
         continue;
       }
@@ -180,8 +190,8 @@ export default function PokedexPanel() {
   const filteredEntries = useMemo(() => {
     const baseList =
       filterMode === 'collected'
-        ? ALL_POKEDEX_ENTRIES.filter((entry) => collectedIds.has(entry.id))
-        : ALL_POKEDEX_ENTRIES;
+        ? getAllPokedexEntries().filter((entry) => collectedIds.has(entry.id))
+        : getAllPokedexEntries();
     const trimmed = query.trim();
     if (!trimmed) return baseList;
     const strippedHash = trimmed.startsWith('#') ? trimmed.slice(1) : trimmed;
@@ -207,7 +217,7 @@ export default function PokedexPanel() {
 
   const visibleEntries = filteredEntries.slice(0, visibleCount);
   const remainingCount = Math.max(0, filteredEntries.length - visibleEntries.length);
-  const selectedEntry = selectedId !== null ? (ENTRY_BY_ID.get(selectedId) ?? null) : null;
+  const selectedEntry = selectedId !== null ? (getPokedexEntryById().get(selectedId) ?? null) : null;
   const selectedCollected = selectedEntry ? collectedIds.has(selectedEntry.id) : false;
   const selectedChain = selectedEntry ? formatPokedexEvolutionChain(selectedEntry.id) : '';
   const selectedEvolutions = selectedEntry ? (POKEMON_EVOLUTIONS[selectedEntry.id] ?? []) : [];
@@ -246,7 +256,7 @@ export default function PokedexPanel() {
               data-testid="pokedex-collected-count"
               className="font-pixel rounded-[2px] border border-border/60 bg-muted/60 px-1.5 py-0.5 text-[9px] tabular-nums leading-none text-muted-foreground"
             >
-              已收录 {collectedIds.size} / {POKEDEX_TOTAL_LABEL}
+              已收录 {collectedIds.size} / {getPokedexMaxId().toLocaleString('en-US')}
             </span>
           </div>
 

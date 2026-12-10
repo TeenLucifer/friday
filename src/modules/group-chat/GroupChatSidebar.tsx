@@ -47,6 +47,8 @@ import {
   buildOfflineRemoteNodeIdSet,
   isRemoteNodeOffline,
   mergeChatNodeStatuses,
+  resolveNodeMachineBadge,
+  resolvePreferredStructuredMentionId,
 } from '@/modules/group-chat/structuredMentions';
 import { groupSessionMembersByTask, type SessionMemberItem } from '@/modules/group-chat/taskMemberAggregation';
 import { useNodes } from '@/modules/nodes';
@@ -833,6 +835,54 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
     workspaceActions.openSettings?.('im');
   }, [workspaceActions]);
 
+  const handleMentionMember = useCallback(
+    (session: SessionMemberItem) => {
+      const nodeId = normalizeNodeId(session.nodeId);
+      const authMeta = lookupAuthoritativeAgentMeta(
+        {
+          nodeId,
+          agentId: session.agentId,
+          taskId: session.taskId,
+          sessionId: session.sessionId,
+        },
+        agentAvatarIndex,
+      );
+      const mentionId = resolvePreferredStructuredMentionId({
+        nodeId,
+        taskId: session.taskId,
+        agentId: session.agentId,
+        memberId: session.memberId,
+        sessionId: session.sessionId,
+        authMeta,
+      });
+      const nodeTag = resolveNodeMachineBadge(nodeId, session.nodeName, effectiveMemberNodes);
+      const avatarPokemonId =
+        lookupAuthoritativeAvatarPokemonId(
+          {
+            nodeId,
+            agentId: session.agentId,
+            taskId: session.taskId,
+            sessionId: session.sessionId,
+          },
+          agentAvatarIndex,
+        )
+        ?? authMeta?.avatarPokemonId
+        ?? null;
+      composer.insertMentionIntoComposer({
+        id: mentionId,
+        label: authMeta?.name?.trim() || session.displayName || session.taskTitle || session.taskId,
+        nodeTag,
+        nodeId,
+        taskId: session.taskId,
+        sessionId: session.sessionId ?? authMeta?.sessionId ?? null,
+        avatarPokemonId,
+        isOwner: Boolean(session.isOwner),
+        isAll: false,
+      });
+    },
+    [agentAvatarIndex, composer, effectiveMemberNodes],
+  );
+
   return (
     <section
       data-testid="group-chat-panel"
@@ -1068,7 +1118,10 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
                         resolveArtifact={handleResolveArtifact}
                         onOpenArtifact={handleOpenArtifact}
                         onFocusTask={handleFocusTask}
+                        onStartDirectMessage={startDmChannel}
                         onOpenTerminal={handleOpenMessageTerminal}
+                        onQuoteMessage={composer.setReplyQuote}
+                        onMentionSender={composer.insertMentionIntoComposer}
                       />
                     </Fragment>
                   );
@@ -1106,6 +1159,8 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
           isTransparentAgentDm={isTransparentAgentDm}
           errorBannerMessage={composer.uploadError || error}
           activeDraft={composer.activeDraftEntry}
+          replyQuote={composer.replyQuote}
+          onClearReplyQuote={composer.clearReplyQuote}
           pendingImages={composer.pendingImages}
           isDraggingImages={composer.isDraggingImages}
           isSending={isSending}
@@ -1145,6 +1200,7 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
           isLoading={isLoadingMembers}
           onStartDm={startDmChannel}
           onOpenTerminal={handleOpenMemberTerminal}
+          onMentionMember={handleMentionMember}
           onFocusTask={handleFocusTask}
           onCollapse={handleCollapseMembersSidebar}
         />

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent } from 'react';
 import {
   Archive,
   ArchiveRestore,
@@ -11,10 +11,19 @@ import {
   PixelBusyMatrix,
   PokemonAvatar,
   ProjectAvatar,
+  useGroupChatOptional,
   type ParticipantLiveStatus,
 } from '@/modules/group-chat';
 import { useNodes } from '@/modules/nodes';
 import { useTasks, type TaskWorkspaceActions } from '@/modules/tasks/context/TasksContext';
+import {
+  buildProjectContextMenuItems,
+  openProjectGroupChatChannel,
+  ProjectActionConfirmModal,
+  resolveProjectReadmePath,
+  type ProjectContextTarget,
+  type ProjectPendingConfirmAction,
+} from '@/modules/tasks/projectContextMenu';
 import TaskDetailDrawer from '@/modules/tasks/TaskDetailDrawer';
 import TaskFormModal from '@/modules/tasks/TaskFormModal';
 import {
@@ -40,11 +49,13 @@ import {
 } from '@/shared/nodeRouting';
 import type { LLMProvider, WorkbenchTask } from '@/shared/types';
 import {
+  AppContextMenu,
   FridaySelect,
   PixelDinoMark,
   PixelPlusIcon,
   PixelPokeBallIcon,
   PixelSearchIcon,
+  useContextMenu,
   type FridaySelectOption,
 } from '@/shared/ui';
 
@@ -100,6 +111,7 @@ type ProjectCapsuleCardProps = {
   workspaceActions: TaskWorkspaceActions;
   onCardClick: (taskId: string) => void;
   onSelectTaskOnly: (taskId: string) => void;
+  onCardContextMenu?: (event: ReactMouseEvent<HTMLElement>) => void;
 };
 
 function ProjectCapsuleCard({
@@ -113,6 +125,7 @@ function ProjectCapsuleCard({
   workspaceActions,
   onCardClick,
   onSelectTaskOnly,
+  onCardContextMenu,
 }: ProjectCapsuleCardProps) {
   const doneSubtasks = subtasks.filter((child) => normalizeBoardTaskStatus(child.status) === 'done').length;
   const activeMembers = (task.members ?? []).filter((member) => !member.unboundAt);
@@ -148,6 +161,7 @@ function ProjectCapsuleCard({
       data-project-status={effectiveStatus}
       data-selected={isSelected ? 'true' : 'false'}
       onClick={() => onCardClick(task.id)}
+      onContextMenu={onCardContextMenu}
       className={`friday-pixel-card-hover group flex cursor-pointer flex-col gap-2.5 rounded-lg border bg-card p-3 shadow-sm transition-all hover:border-primary/60 ${
         isSelected ? 'border-primary ring-1 ring-primary/30' : 'border-border/80'
       }`}
@@ -381,6 +395,7 @@ export default function KanbanBoard({
     selectedTaskId,
     setSelectedTaskId,
     activeRepoDrawer,
+    openRepoDrawer,
     toggleRepoDrawer,
     toggleRepoByName,
     repoGitSummaries,
@@ -396,6 +411,7 @@ export default function KanbanBoard({
     deleteTask,
     workspaceActions,
   } = useTasks();
+  const groupChat = useGroupChatOptional();
   const { nodes, activeNodeId: nodesActiveId, setActiveNodeId } = useNodes();
   const busySessionIds = useBusySessionIdSet();
 
@@ -426,12 +442,20 @@ export default function KanbanBoard({
   const [memberFilter, setMemberFilter] = useState<string>('all');
   const [queryText, setQueryText] = useState('');
 
-  // Right-side drawer, create modal, archived section, and optimistic status overrides.
+  // Right-side drawer, create/edit modal, archived section, context menu, and optimistic status overrides.
   const [drawerTaskId, setDrawerTaskId] = useState<string | null>(null);
-  const [modalState, setModalState] = useState<{ defaultStatus: BoardTaskStatus } | null>(null);
+  const [modalState, setModalState] = useState<{
+    mode: 'create' | 'edit';
+    defaultStatus: BoardTaskStatus;
+    task?: ExtendedWorkbenchTask;
+    defaultParentId?: string | null;
+    nodeId?: string;
+  } | null>(null);
   const [archivedExpanded, setArchivedExpanded] = useState(false);
   const [optimisticStatuses, setOptimisticStatuses] = useState<Record<string, BoardTaskStatus>>({});
   const [availableAgents, setAvailableAgents] = useState<TaskAgentRecord[]>([]);
+  const [pendingConfirmAction, setPendingConfirmAction] = useState<ProjectPendingConfirmAction | null>(null);
+  const contextMenu = useContextMenu<ProjectContextTarget>();
 
   const archivedSectionRef = useRef<HTMLDivElement | null>(null);
 
@@ -499,13 +523,17 @@ export default function KanbanBoard({
   );
 
   const applyStatusChange = useCallback(
-    async (taskId: string, targetStatus: BoardTaskStatus) => {
+    async (taskId: string, targetStatus: BoardTaskStatus, targetNodeId?: string) => {
       setOptimisticStatuses((prev) => ({ ...prev, [taskId]: targetStatus }));
       try {
         if (typeof updateTaskStatus === 'function') {
-          await updateTaskStatus(taskId, targetStatus);
+          await (targetNodeId !== undefined
+            ? updateTaskStatus(taskId, targetStatus, targetNodeId)
+            : updateTaskStatus(taskId, targetStatus));
         } else {
-          await updateTask(taskId, { status: targetStatus });
+          await (targetNodeId !== undefined
+            ? updateTask(taskId, { status: targetStatus }, targetNodeId)
+            : updateTask(taskId, { status: targetStatus }));
         }
       } catch {
         // TasksContext rolls back on error; clear local override below.
@@ -700,9 +728,96 @@ export default function KanbanBoard({
   const drawerSubtasks = drawerTask ? (childrenByParentId.get(drawerTask.id) ?? []) : [];
 
   const createModalNodeId =
-    normalizedExternalNodeIds && normalizedExternalNodeIds.length === 1
+    modalState?.nodeId
+    ?? (normalizedExternalNodeIds && normalizedExternalNodeIds.length === 1
       ? normalizedExternalNodeIds[0]!
-      : activeNodeId;
+      : activeNodeId);
+
+  const modalSnapshot = typeof getNodeSnapshot === 'function' ? getNodeSnapshot(createModalNodeId) : null;
+
+  const handleConfirmContextAction = async (action: ProjectPendingConfirmAction) => {
+    const targetNode = normalizeNodeId(action.nodeId);
+    if (action.kind === 'archive') {
+      await applyStatusChange(action.task.id, 'archived', targetNode);
+      if (drawerTaskId === action.task.id) {
+        setDrawerTaskId(null);
+      }
+      return;
+    }
+    if (action.kind === 'restore') {
+      await applyStatusChange(action.task.id, 'in_progress', targetNode);
+      return;
+    }
+    await deleteTask(action.task.id, targetNode);
+    if (drawerTaskId === action.task.id) {
+      setDrawerTaskId(null);
+    }
+  };
+
+  const contextMenuItems = useMemo(() => {
+    if (!contextMenu.state) return [];
+    const target = contextMenu.state.data;
+    const targetNode = normalizeNodeId(target.nodeId);
+    const nodeInfo = nodes.find((n) => normalizeNodeId(n.id) === targetNode);
+    const snap = typeof getNodeSnapshot === 'function' ? getNodeSnapshot(targetNode) : null;
+    const isNodeOffline =
+      isRemoteNodeId(targetNode)
+      && ((nodeInfo && !nodeInfo.isLocal && nodeInfo.status !== 'online') || Boolean(snap?.isOffline));
+
+    return buildProjectContextMenuItems(target, {
+      isNodeOffline,
+      canOpenGroupChat: Boolean(groupChat),
+      onOpenGroupChat: async (task, nodeId) => {
+        await openProjectGroupChatChannel(groupChat, task.id, nodeId);
+      },
+      onOpenDetail: (task) => {
+        setSelectedTaskId(task.id);
+        setDrawerTaskId(task.id);
+      },
+      onOpenDirectory: (task, nodeId) => {
+        if (!task.taskDir) return;
+        const openDir = openRepoDrawer ?? toggleRepoDrawer;
+        openDir?.({
+          name: task.title,
+          path: task.taskDir,
+          ...(isRemoteNodeId(nodeId) ? { nodeId } : {}),
+        });
+      },
+      onOpenReadme: (task, nodeId) => {
+        const readmePath = resolveProjectReadmePath(task);
+        if (!readmePath) return;
+        workspaceActions.openTaskFile(readmePath, nodeId);
+      },
+      onEditProject: (task, nodeId) => {
+        setDrawerTaskId(null);
+        setModalState({
+          mode: 'edit',
+          defaultStatus: normalizeBoardTaskStatus(task.status),
+          task: asExtendedTask(task),
+          nodeId,
+        });
+      },
+      onCreateSubtask: (task, nodeId) => {
+        setDrawerTaskId(null);
+        setModalState({
+          mode: 'create',
+          defaultStatus: 'todo',
+          defaultParentId: task.id,
+          nodeId,
+        });
+      },
+      onRequestArchive: (task, nodeId) => {
+        setPendingConfirmAction({ kind: 'archive', task, nodeId });
+      },
+      onRequestRestore: (task, nodeId) => {
+        setPendingConfirmAction({ kind: 'restore', task, nodeId });
+      },
+      onRequestDelete: (task, nodeId) => {
+        setPendingConfirmAction({ kind: 'delete', task, nodeId });
+      },
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [contextMenu.state, getNodeSnapshot, groupChat, nodes, openRepoDrawer, toggleRepoDrawer, workspaceActions]);
 
   const hasFilterActive = effectiveQuery.trim().length > 0 || (!embedded && memberFilter !== 'all');
 
@@ -727,14 +842,15 @@ export default function KanbanBoard({
               rawStatus === 'todo' || rawStatus === 'in_progress' || rawStatus === 'in_review'
                 ? rawStatus
                 : 'in_progress';
+            const cardNodeId = readTaskNodeId(card, selectedNodeId);
             return (
               <ProjectCapsuleCard
-                key={`${readTaskNodeId(card, selectedNodeId)}:${card.id}`}
+                key={`${cardNodeId}:${card.id}`}
                 task={card}
                 effectiveStatus={cardStatus}
                 subtasks={cardSubtasks}
                 agentById={agentById}
-                taskNodeId={readTaskNodeId(card, selectedNodeId)}
+                taskNodeId={cardNodeId}
                 busySessionIds={busySessionIds}
                 isSelected={selectedTaskId === card.id || drawerTaskId === card.id}
                 workspaceActions={workspaceActions}
@@ -743,6 +859,13 @@ export default function KanbanBoard({
                   setDrawerTaskId(taskId);
                 }}
                 onSelectTaskOnly={setSelectedTaskId}
+                onCardContextMenu={(event) =>
+                  contextMenu.open(event, {
+                    task: card as unknown as WorkbenchTask,
+                    nodeId: cardNodeId,
+                    isArchived: false,
+                  })
+                }
               />
             );
           })}
@@ -789,14 +912,22 @@ export default function KanbanBoard({
                 <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
                   {archivedBoardTasks.map((task) => {
                     const archivedAvatar = readTaskAvatar(task);
+                    const archivedNodeId = readTaskNodeId(task, selectedNodeId);
                     return (
                       <article
-                        key={`${readTaskNodeId(task, selectedNodeId)}:${task.id}`}
+                        key={`${archivedNodeId}:${task.id}`}
                         data-testid={`kanban-archived-card-${task.id}`}
                         onClick={() => {
                           setSelectedTaskId(task.id);
                           setDrawerTaskId(task.id);
                         }}
+                        onContextMenu={(event) =>
+                          contextMenu.open(event, {
+                            task: task as unknown as WorkbenchTask,
+                            nodeId: archivedNodeId,
+                            isArchived: true,
+                          })
+                        }
                         className="flex cursor-pointer items-center justify-between gap-2 rounded-lg border border-border/70 bg-card/75 p-3 opacity-85 transition-opacity hover:border-primary/40 hover:opacity-100"
                       >
                         <div className="flex min-w-0 flex-1 items-center gap-2">
@@ -879,7 +1010,7 @@ export default function KanbanBoard({
             type="button"
             onClick={() => {
               setDrawerTaskId(null);
-              setModalState({ defaultStatus: 'todo' });
+              setModalState({ mode: 'create', defaultStatus: 'todo' });
             }}
             className="friday-pixel-btn inline-flex h-7 items-center gap-1 bg-primary/90 px-2.5 text-xs font-medium text-primary-foreground transition-colors hover:bg-primary"
           >
@@ -968,7 +1099,7 @@ export default function KanbanBoard({
               type="button"
               onClick={() => {
                 setDrawerTaskId(null);
-                setModalState({ defaultStatus: 'todo' });
+                setModalState({ mode: 'create', defaultStatus: 'todo' });
               }}
               className="friday-pixel-btn inline-flex h-7 items-center gap-1 bg-primary/90 px-2.5 text-xs font-medium text-primary-foreground transition-colors hover:bg-primary"
             >
@@ -1022,22 +1153,55 @@ export default function KanbanBoard({
         />
       )}
 
-      {/* Create Project Modal */}
+      {/* Create / Edit Project Modal */}
       {modalState && (
         <TaskFormModal
-          initialTask={null}
+          initialTask={modalState.mode === 'edit' ? (modalState.task as unknown as WorkbenchTask) : null}
           defaultStatus={modalState.defaultStatus}
-          defaultParentId={null}
+          defaultParentId={modalState.mode === 'create' ? modalState.defaultParentId ?? null : null}
           parentCandidates={topLevelProjects as unknown as WorkbenchTask[]}
-          hasSubtasks={false}
-          availableRepos={availableRepos}
+          hasSubtasks={Boolean(
+            modalState.mode === 'edit'
+            && modalState.task
+            && (childrenByParentId.get(modalState.task.id)?.length ?? 0) > 0,
+          )}
+          availableRepos={modalSnapshot?.availableRepos ?? availableRepos}
           availableAgents={availableAgents}
           nodeId={createModalNodeId}
-          onMembersBound={() => void refreshTasks()}
+          onMembersBound={() => void refreshTasks(createModalNodeId)}
           onClose={() => setModalState(null)}
-          onSubmit={async (values) => createTask(values)}
+          onSubmit={async (values) => {
+            const targetNode = modalState.nodeId ? normalizeNodeId(modalState.nodeId) : undefined;
+            if (modalState.mode === 'edit' && modalState.task) {
+              return updateTask(
+                modalState.task.id,
+                {
+                  title: values.title,
+                  parentId: values.parentId,
+                  status: values.status,
+                  repos: values.repos,
+                },
+                targetNode,
+              );
+            }
+            return createTask(values, targetNode);
+          }}
         />
       )}
+
+      <AppContextMenu
+        anchor={contextMenu.state?.anchor ?? null}
+        items={contextMenuItems}
+        onClose={contextMenu.close}
+        ariaLabel="项目右键菜单"
+        testId="kanban-project-context-menu"
+      />
+
+      <ProjectActionConfirmModal
+        action={pendingConfirmAction}
+        onClose={() => setPendingConfirmAction(null)}
+        onConfirm={handleConfirmContextAction}
+      />
     </div>
   );
 }

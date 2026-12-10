@@ -1127,6 +1127,14 @@ export const migrateSessionDmsToAgentDms = (
       `)
     : null;
 
+  const countChannelOriginMessagesStmt = db.prepare(`
+    SELECT
+      COUNT(*) AS total_count,
+      SUM(CASE WHEN LOWER(TRIM(node_id)) = 'local' THEN 1 ELSE 0 END) AS local_count
+    FROM group_messages
+    WHERE channel_id = ?
+  `);
+
   const resolveCoordinatorForNode = (
     nodeId: string,
     hintLabel?: string | null,
@@ -1273,13 +1281,28 @@ export const migrateSessionDmsToAgentDms = (
       }
 
       if (!resolvedAgentId && parsed.taskId === '_friday') {
-        const hintLabel =
-          (typeof existingParticipant?.sessionLabel === 'string' ? existingParticipant.sessionLabel : null)
-          ?? (typeof existingParticipant?.label === 'string' ? existingParticipant.label : null);
-        const coord = resolveCoordinatorForNode(parsed.nodeId, hintLabel);
-        if (coord) {
-          resolvedAgentId = coord.id;
-          agentRow = coord;
+        let allowCoordinatorFallback = true;
+        if (nodeLower === 'local') {
+          const originCounts = countChannelOriginMessagesStmt.get(row.id) as
+            | { total_count?: number; local_count?: number | null }
+            | undefined;
+          const totalCount = Number(originCounts?.total_count ?? 0);
+          const localCount = Number(originCounts?.local_count ?? 0);
+          // If the channel already has messages yet NONE originated from 'local',
+          // never fall back to binding/merging it into the local coordinator.
+          if (totalCount > 0 && localCount === 0) {
+            allowCoordinatorFallback = false;
+          }
+        }
+        if (allowCoordinatorFallback) {
+          const hintLabel =
+            (typeof existingParticipant?.sessionLabel === 'string' ? existingParticipant.sessionLabel : null)
+            ?? (typeof existingParticipant?.label === 'string' ? existingParticipant.label : null);
+          const coord = resolveCoordinatorForNode(parsed.nodeId, hintLabel);
+          if (coord) {
+            resolvedAgentId = coord.id;
+            agentRow = coord;
+          }
         }
       }
 
