@@ -1,13 +1,16 @@
 import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
-import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
 import http from 'node:http';
 import https from 'node:https';
 import path from 'node:path';
 
 import {
-  sessionsDb,
+  hasPokemonPersonaSection,
+  renderPokemonPersonaSection,
+  upsertPokemonPersonaInAgentsMd,
+} from '@/modules/agents/pokemon-persona.js';
+import {
   workbenchAgentsDb,
   workbenchTasksDb,
   type WorkbenchAgentsRepository,
@@ -203,6 +206,7 @@ export type LegacySessionsBackfillResult = {
   skippedSessionIds: string[];
   boundMemberships: number;
   createdWorkspaceFiles: string[];
+  syncedPersonaAgentIds?: string[];
 };
 
 export type AgentsServiceOptions = {
@@ -469,17 +473,6 @@ function mergeRemoteAgentArchivedProjects(
   return merged;
 }
 
-function formatFridaySessionName(sessionLabel?: string | null): string {
-  const clean = sessionLabel?.trim() || '';
-  if (!clean || clean === '星期五') return '星期五';
-  if (clean.startsWith('星期五 · ')) return clean;
-  if (clean.startsWith('星期五-')) {
-    const suffix = clean.slice('星期五-'.length).trim();
-    return suffix ? `星期五 · ${suffix}` : '星期五';
-  }
-  return `星期五 · ${clean}`;
-}
-
 /** Generates a role-tailored `AGENTS.md` for an Agent's personal workspace (`workbench/agents/<id>/AGENTS.md`). */
 export function buildAgentAgentsMdTemplate(options: {
   id: string;
@@ -487,8 +480,10 @@ export function buildAgentAgentsMdTemplate(options: {
   role: string;
   workbenchRoot: string;
   workspaceDir: string;
+  avatarPokemonId?: number | null;
 }): string {
   const roleHint = ROLE_RESPONSIBILITY_HINTS[options.role] ?? '按项目目标协作推进研发、实验与交付任务。';
+  const personaSection = renderPokemonPersonaSection(options.avatarPokemonId);
   return [
     `# Agent 档案：${options.name}（\`${options.id}\`）`,
     '',
@@ -497,6 +492,7 @@ export function buildAgentAgentsMdTemplate(options: {
     `- **个人工作空间**：\`${options.workspaceDir}\`（存放你的个人记忆 \`memory.md\` 与笔记）`,
     `- **全局 Workbench 根目录**：\`${options.workbenchRoot}\`（可按项目需要自由读写全局仓库与目录，不受限于个人文件夹）`,
     '',
+    ...(personaSection ? [personaSection, ''] : []),
     '## 职责定位',
     '',
     roleHint,
@@ -538,6 +534,7 @@ export function assembleAgentAgentsMdFromTemplates(options: {
   role: string;
   workbenchRoot: string;
   workspaceDir: string;
+  avatarPokemonId?: number | null;
   globalContent: string;
   roleContent?: string | null;
   extraInstructions?: string | null;
@@ -552,6 +549,11 @@ export function assembleAgentAgentsMdFromTemplates(options: {
       `- **全局 Workbench 根目录**：\`${options.workbenchRoot}\`（可按项目需要自由读写全局仓库与目录，不受限于个人文件夹）`,
     ].join('\n'),
   ];
+
+  const personaSection = renderPokemonPersonaSection(options.avatarPokemonId);
+  if (personaSection) {
+    sections.push(personaSection);
+  }
 
   const cleanGlobal = options.globalContent.trim();
   if (cleanGlobal) {
@@ -764,15 +766,6 @@ export function createAgentsService(options: AgentsServiceOptions) {
       providers,
     };
   };
-  const resolveSessionProjectPath = options.resolveSessionProjectPath ?? ((sessionId: string) => {
-    try {
-      const row = sessionsDb.getSessionById(sessionId)
-        ?? sessionsDb.getSessionByProviderSessionId(sessionId);
-      return row?.project_path?.trim() || null;
-    } catch {
-      return null;
-    }
-  });
 
   const buildLivePtyIndex = (): Map<string, ManagedPtyStatusSnapshot> => {
     const bySessionId = new Map<string, ManagedPtyStatusSnapshot>();
@@ -851,6 +844,7 @@ export function createAgentsService(options: AgentsServiceOptions) {
     name: string;
     role: string;
     workspaceDir: string;
+    avatarPokemonId?: number | null;
     agentsMdOverride?: string;
     customAgentsMd?: string;
     extraInstructions?: string;
@@ -871,6 +865,7 @@ export function createAgentsService(options: AgentsServiceOptions) {
         role: input.role,
         workbenchRoot,
         workspaceDir: input.workspaceDir,
+        avatarPokemonId: input.avatarPokemonId,
         globalContent: globalTemplate.content,
         roleContent: roleTemplate?.content ?? ROLE_RESPONSIBILITY_HINTS[input.role] ?? null,
         extraInstructions: input.extraInstructions,
@@ -882,6 +877,7 @@ export function createAgentsService(options: AgentsServiceOptions) {
         role: input.role,
         workbenchRoot,
         workspaceDir: input.workspaceDir,
+        avatarPokemonId: input.avatarPokemonId,
       });
     }
   };
@@ -891,6 +887,7 @@ export function createAgentsService(options: AgentsServiceOptions) {
     name: string;
     role: string;
     workspaceDir: string;
+    avatarPokemonId?: number | null;
     agentsMdOverride?: string;
     customAgentsMd?: string;
     extraInstructions?: string;
@@ -922,27 +919,44 @@ export function createAgentsService(options: AgentsServiceOptions) {
     return createdFiles;
   };
 
-  const resolveLegacyLaunchCwd = (taskId: string, taskDir: string, sessionId: string): string => {
-    const indexedPath = resolveSessionProjectPath(sessionId);
-    if (indexedPath) {
-      try {
-        if (fsSync.statSync(indexedPath).isDirectory()) {
-          return path.resolve(indexedPath);
-        }
-      } catch {
-        // Fall through to safe defaults.
+  const syncAgentPokemonPersonaFile = async (
+    workspaceDir: string,
+    avatarPokemonId: number | null | undefined,
+    syncOptions: { insertIfMissing?: boolean } = {},
+  ): Promise<boolean> => {
+    if (avatarPokemonId == null) return false;
+    const agentsMdPath = path.join(workspaceDir, 'AGENTS.md');
+    try {
+      const current = await fs.readFile(agentsMdPath, 'utf8');
+      const next = upsertPokemonPersonaInAgentsMd(current, avatarPokemonId, syncOptions);
+      if (next !== current) {
+        await fs.writeFile(agentsMdPath, next, 'utf8');
+        return true;
+      }
+    } catch {
+      // Missing or unreadable workspace AGENTS.md must never block agent lifecycle actions.
+    }
+    return false;
+  };
+
+  /**
+   * Idempotently backfills or refreshes the marker-delimited Pokémon persona section in `AGENTS.md`
+   * for all active local agents that already have a bound `avatarPokemonId`, strictly preserving
+   * every hand-written section and never touching `memory.md`.
+   */
+  const syncExistingAgentsPokemonPersonas = async (): Promise<{ syncedAgentIds: string[] }> => {
+    const activeAgents = agentsRepository.listAgents({ nodeId, includeArchived: false });
+    const syncedAgentIds: string[] = [];
+    for (const agent of activeAgents) {
+      if (agent.avatarPokemonId == null || !agent.workspaceDir) continue;
+      const changed = await syncAgentPokemonPersonaFile(agent.workspaceDir, agent.avatarPokemonId, {
+        insertIfMissing: true,
+      });
+      if (changed) {
+        syncedAgentIds.push(agent.id);
       }
     }
-    if (taskId === PINNED_FRIDAY_TASK_ID && taskDir) {
-      try {
-        if (fsSync.statSync(taskDir).isDirectory()) {
-          return path.resolve(taskDir);
-        }
-      } catch {
-        // Fall back to workbenchRoot.
-      }
-    }
-    return workbenchRoot;
+    return { syncedAgentIds };
   };
 
   const pickUniqueAgentId = (baseCandidate: string, sessionId: string): string => {
@@ -1020,190 +1034,24 @@ export function createAgentsService(options: AgentsServiceOptions) {
   };
 
   /**
-   * Idempotently backfills existing `workbench_task_sessions` rows into `workbench_agents`
-   * and `workbench_project_members`, preserving each legacy session's `launch_cwd` and Pokémon
-   * identity while creating `workbench/agents/<id>/AGENTS.md` and `memory.md` without overwriting.
+   * Startup bootstrap (v2.5.0 SSOT): ensures this node has at least one active local coordinator
+   * (`role: '总控'`) and idempotently backfills Pokémon persona sections in `AGENTS.md` for existing
+   * active agents with a bound partner. Never scans `workbench_task_sessions` or clones ghost agents.
    */
-  const backfillLegacySessions = async (): Promise<LegacySessionsBackfillResult> => {
-    agentsRepository.ensureDefaultTemplatesSeeded();
-    await fs.mkdir(agentsRoot, { recursive: true });
-    const allTasks = tasksRepository.listTasks({ nodeId, includeArchived: true });
-    const tasksById = new Map(allTasks.map((t) => [t.id, t]));
-
-    const createdAgentIds: string[] = [];
-    const skippedSessionIds: string[] = [];
-    const createdWorkspaceFiles: string[] = [];
-    let boundMemberships = 0;
-
-    // Track primary `_friday` agent (preferring `high` session) so top-level projects lacking a PM get `_friday` as PM.
-    let primaryFridayAgentId: string | null = null;
-    const fridayTask = tasksById.get(PINNED_FRIDAY_TASK_ID);
-    const orderedTasks = [
-      ...(fridayTask ? [fridayTask] : []),
-      ...allTasks.filter((t) => t.id !== PINNED_FRIDAY_TASK_ID),
-    ];
-
-    for (const task of orderedTasks) {
-      const rootProjectId = task.parentId && tasksById.has(task.parentId) ? task.parentId : task.id;
-      const inferredRole = inferLegacyAgentRole({
-        taskId: task.id,
-        taskTitle: task.title,
-      });
-
-      for (const session of task.sessions) {
-        const cleanSessionId = session.id.trim();
-        if (!cleanSessionId) continue;
-
-        let agent = agentsRepository.getAgentBySession(session.provider, cleanSessionId, nodeId);
-        if (!agent) {
-          const isFriday = task.id === PINNED_FRIDAY_TASK_ID;
-          const cleanLabel = session.label?.trim() || '';
-          const baseSlug = isFriday
-            ? (cleanLabel ? `friday-${cleanLabel}` : `friday-${cleanSessionId.slice(0, 6)}`)
-            : `${task.id}-${cleanSessionId.slice(0, 6)}`;
-          const agentId = pickUniqueAgentId(baseSlug, cleanSessionId);
-          const displayName = isFriday
-            ? formatFridaySessionName(cleanLabel)
-            : (cleanLabel || task.title || task.id);
-          const role = isFriday
-            ? '总控'
-            : inferLegacyAgentRole({
-                taskId: task.id,
-                taskTitle: task.title,
-                sessionLabel: cleanLabel,
-              }) || inferredRole;
-          const avatarPokemonId = resolveDeterministicPokemonId({
-            taskId: task.id,
-            nodeId,
-            sessionId: cleanSessionId,
-            agentId,
-          });
-          const workspaceDir = path.join(agentsRoot, agentId);
-          const launchCwd = resolveLegacyLaunchCwd(task.id, task.taskDir, cleanSessionId);
-
-          const workspaceCreated = await ensureAgentWorkspaceFiles({
-            id: agentId,
-            name: displayName,
-            role,
-            workspaceDir,
-          });
-          createdWorkspaceFiles.push(...workspaceCreated);
-
-          agent = agentsRepository.createAgent({
-            id: agentId,
-            nodeId,
-            name: displayName,
-            role,
-            provider: session.provider,
-            sessionId: cleanSessionId,
-            avatarPokemonId,
-            workspaceDir,
-            launchCwd,
-            status: 'active',
-          });
-          createdAgentIds.push(agent.id);
-        } else {
-          skippedSessionIds.push(cleanSessionId);
-        }
-
-        if (task.id === PINNED_FRIDAY_TASK_ID) {
-          const labelLower = (session.label ?? '').trim().toLowerCase();
-          if (!primaryFridayAgentId || labelLower === 'high' || labelLower.endsWith('-high')) {
-            primaryFridayAgentId = agent.id;
-          }
-          continue;
-        }
-
-        // Bind migrated agent back to its root project only if the project is active (not done/archived)
-        // and no historical membership row exists yet (respecting explicit user/MCP unbinds across restarts).
-        const rootProjectStatus = tasksById.get(rootProjectId)?.status;
-        if (
-          rootProjectStatus !== 'archived'
-          && rootProjectStatus !== 'done'
-          && !agentsRepository.hasProjectMembershipRecord({
-            projectNodeId: nodeId,
-            projectId: rootProjectId,
-            agentId: agent.id,
-          })
-        ) {
-          agentsRepository.bindProjectMember({
-            projectNodeId: nodeId,
-            projectId: rootProjectId,
-            agentId: agent.id,
-            agentNodeId: nodeId,
-            memberRole: 'member',
-          });
-          boundMemberships += 1;
-        }
-      }
-    }
-
-    // Ensure every node (including fresh zero-session Windows/Linux/Mac nodes) has a default active local
-    // coordinator (`role: '总控'`) AFTER backfilling legacy `_friday` sessions and BEFORE assigning default PMs.
+  const ensureStartupCoordinator = async (): Promise<LegacySessionsBackfillResult> => {
     const ensuredCoordinator = await ensureLocalCoordinatorAgent();
-    if (ensuredCoordinator.created) {
-      createdAgentIds.push(ensuredCoordinator.agent.id);
-      createdWorkspaceFiles.push(...ensuredCoordinator.createdWorkspaceFiles);
-    }
-    if (!primaryFridayAgentId) {
-      primaryFridayAgentId = ensuredCoordinator.agent.id;
-    }
-
-    // Self-heal historical archived projects that still have active (`unbound_at IS NULL`) member rows.
-    for (const task of allTasks) {
-      if (task.id === PINNED_FRIDAY_TASK_ID || task.status !== 'archived') continue;
-      agentsRepository.unbindAllProjectMembers({
-        projectNodeId: nodeId,
-        projectId: task.id,
-      });
-    }
-
-    // Ensure non-`_friday` active top-level projects (never `done` or `archived`) without a PM
-    // get the primary `_friday` agent attached as `pm` (only if no prior membership row exists).
-    if (primaryFridayAgentId) {
-      for (const task of allTasks) {
-        if (
-          task.id === PINNED_FRIDAY_TASK_ID
-          || task.parentId
-          || task.status === 'archived'
-          || task.status === 'done'
-        ) {
-          continue;
-        }
-        const currentMembers = agentsRepository.listProjectMembers({
-          projectNodeId: nodeId,
-          projectId: task.id,
-          includeUnbound: false,
-        });
-        const hasPm = currentMembers.some((member) => member.memberRole.toLowerCase() === 'pm');
-        if (hasPm) continue;
-        if (
-          agentsRepository.hasProjectMembershipRecord({
-            projectNodeId: nodeId,
-            projectId: task.id,
-            agentId: primaryFridayAgentId,
-          })
-        ) {
-          continue;
-        }
-        agentsRepository.bindProjectMember({
-          projectNodeId: nodeId,
-          projectId: task.id,
-          agentId: primaryFridayAgentId,
-          agentNodeId: nodeId,
-          memberRole: 'pm',
-        });
-        boundMemberships += 1;
-      }
-    }
-
+    const personaSync = await syncExistingAgentsPokemonPersonas();
     return {
-      createdAgentIds,
-      skippedSessionIds,
-      boundMemberships,
-      createdWorkspaceFiles,
+      createdAgentIds: ensuredCoordinator.created ? [ensuredCoordinator.agent.id] : [],
+      skippedSessionIds: [],
+      boundMemberships: 0,
+      createdWorkspaceFiles: ensuredCoordinator.createdWorkspaceFiles,
+      syncedPersonaAgentIds: personaSync.syncedAgentIds,
     };
   };
+
+  /** Backward-compatible startup alias pointing to `ensureStartupCoordinator`. */
+  const backfillLegacySessions = ensureStartupCoordinator;
 
   const listAgents = async (queryOptions: ListAgentsQueryOptions = {}): Promise<ListAgentsPayload> => {
     const scope = queryOptions.scope === 'all' ? 'all' : 'local';
@@ -1362,6 +1210,7 @@ export function createAgentsService(options: AgentsServiceOptions) {
       name,
       role,
       workspaceDir,
+      avatarPokemonId,
       agentsMdOverride: input.agentsMdOverride,
       customAgentsMd: input.customAgentsMd,
       extraInstructions: input.extraInstructions,
@@ -1470,27 +1319,46 @@ export function createAgentsService(options: AgentsServiceOptions) {
 
     const nextRole = patch.role !== undefined ? (patch.role.trim() || '工程全栈') : existing.role;
 
+    const effectivePokemonId = nextPokemon !== undefined ? nextPokemon : existing.avatarPokemonId;
+    const pokemonChanged = effectivePokemonId !== existing.avatarPokemonId;
+
     agentsRepository.updateAgent(safeId, {
       name: nextName,
       role: nextRole,
       provider: nextProvider,
       sessionId: nextSessionId,
-      avatarPokemonId: nextPokemon !== undefined ? nextPokemon : existing.avatarPokemonId,
+      avatarPokemonId: effectivePokemonId,
       ...(patch.everstone !== undefined ? { everstone: Boolean(patch.everstone) } : {}),
       launchCwd: nextLaunchCwd,
       status: nextStatus,
       updatedAt: new Date().toISOString(),
     });
 
-    if (nextName !== existing.name || nextRole !== existing.role) {
+    if (
+      nextName !== existing.name
+      || nextRole !== existing.role
+      || (pokemonChanged && effectivePokemonId != null)
+    ) {
       const agentsMdPath = path.join(existing.workspaceDir, 'AGENTS.md');
       try {
         const currentAgentsMd = await fs.readFile(agentsMdPath, 'utf8');
-        const nextAgentsMd = syncAgentAgentsMdProfileHeader(currentAgentsMd, {
-          id: safeId,
-          name: nextName,
-          role: nextRole,
-        });
+        let nextAgentsMd = currentAgentsMd;
+        if (nextName !== existing.name || nextRole !== existing.role) {
+          nextAgentsMd = syncAgentAgentsMdProfileHeader(nextAgentsMd, {
+            id: safeId,
+            name: nextName,
+            role: nextRole,
+          });
+        }
+        if (effectivePokemonId != null) {
+          const cleanBody = nextAgentsMd.startsWith('\uFEFF') ? nextAgentsMd.slice(1) : nextAgentsMd;
+          const isTemplateOrMarked = cleanBody.startsWith('# Agent 档案：') || hasPokemonPersonaSection(nextAgentsMd);
+          if (pokemonChanged || isTemplateOrMarked) {
+            nextAgentsMd = upsertPokemonPersonaInAgentsMd(nextAgentsMd, effectivePokemonId, {
+              insertIfMissing: pokemonChanged || cleanBody.startsWith('# Agent 档案：'),
+            });
+          }
+        }
         if (nextAgentsMd !== currentAgentsMd) {
           await fs.writeFile(agentsMdPath, nextAgentsMd, 'utf8');
         }
@@ -1607,6 +1475,10 @@ export function createAgentsService(options: AgentsServiceOptions) {
     agentsRepository.updateAgent(safeId, {
       avatarPokemonId: toPokemonId,
       updatedAt: new Date().toISOString(),
+    });
+
+    await syncAgentPokemonPersonaFile(existing.workspaceDir, toPokemonId, {
+      insertIfMissing: true,
     });
 
     const updated = readAgent(safeId)!;
@@ -1747,6 +1619,7 @@ export function createAgentsService(options: AgentsServiceOptions) {
       name: agent.name,
       role: agent.role,
       workspaceDir,
+      avatarPokemonId: agent.avatarPokemonId,
     });
 
     const entries = await fs.readdir(workspaceDir, { withFileTypes: true }).catch(() => []);
@@ -1913,7 +1786,9 @@ export function createAgentsService(options: AgentsServiceOptions) {
     repository: agentsRepository,
     listAvailableProviders,
     ensureLocalCoordinatorAgent,
+    ensureStartupCoordinator,
     backfillLegacySessions,
+    syncExistingAgentsPokemonPersonas,
     listAgents,
     readAgent,
     getAgent,

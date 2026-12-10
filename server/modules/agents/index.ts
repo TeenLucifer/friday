@@ -33,6 +33,17 @@ import {
   type UpdateAgentInput,
   type UpdateRoleTemplateInput,
 } from '@/modules/agents/agents.service.js';
+import {
+  buildPokemonPersonaProfile,
+  hasPokemonPersonaSection,
+  POKEMON_PERSONA_END_MARKER,
+  POKEMON_PERSONA_START_MARKER,
+  renderPokemonPersonaSection,
+  upsertPokemonPersonaInAgentsMd,
+  type PokemonEvolutionStage,
+  type PokemonLineageRef,
+  type PokemonPersonaProfile,
+} from '@/modules/agents/pokemon-persona.js';
 import type { NodesService } from '@/modules/nodes/index.js';
 import type { AgentRecord } from '@/shared/types.js';
 
@@ -42,13 +53,19 @@ export {
   assertCoordinatorCaller,
   buildAgentAgentsMdTemplate,
   buildAgentMemoryTemplate,
+  buildPokemonPersonaProfile,
   createAgentsMcpRouter,
   createAgentsMcpServer,
   createAgentsRouter,
   createAgentsService,
+  hasPokemonPersonaSection,
   inferLegacyAgentRole,
+  POKEMON_PERSONA_END_MARKER,
+  POKEMON_PERSONA_START_MARKER,
+  renderPokemonPersonaSection,
   resolveDeterministicBaseFormPokemonId,
   resolveDeterministicPokemonId,
+  upsertPokemonPersonaInAgentsMd,
 };
 
 export type {
@@ -67,6 +84,9 @@ export type {
   LegacySessionsBackfillResult,
   ListAgentsPayload,
   ListAgentsQueryOptions,
+  PokemonEvolutionStage,
+  PokemonLineageRef,
+  PokemonPersonaProfile,
   RemoteRoleTemplateSyncItem,
   RemoteRoleTemplateSyncResult,
   UpdateAgentInput,
@@ -119,6 +139,8 @@ export function createAgentsModule(options: {
     ) => {
       onAgentUpdatedHandler = handler;
     },
+    ensureStartupCoordinator: () => service.ensureStartupCoordinator(),
     backfillLegacySessions: () => service.backfillLegacySessions(),
+    syncExistingAgentsPokemonPersonas: () => service.syncExistingAgentsPokemonPersonas(),
   };
 }

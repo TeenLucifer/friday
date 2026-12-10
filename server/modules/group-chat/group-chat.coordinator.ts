@@ -114,7 +114,7 @@ const NO_CONVERSATION_FOUND_REGEX =
 export type GroupChatCoordinatorDependencies = {
   workbenchRoot: string;
   groupChatService: GroupChatService;
-  tasksService: Pick<TasksService, 'readTask' | 'bindSession'> & Partial<Pick<TasksService, 'listTaskMembers'>>;
+  tasksService: Pick<TasksService, 'readTask'> & Partial<Pick<TasksService, 'listTaskMembers' | 'bindSession'>>;
   agentsRepository?: Pick<WorkbenchAgentsRepository, 'getAgent' | 'updateAgent'>
     & Partial<Pick<WorkbenchAgentsRepository, 'listAgents' | 'getAgentBySession'>>;
   broadcastAgentsUpdated?: (agentId: string) => void;
@@ -686,7 +686,9 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
           const isProjectCh = isProjectGroupChannelId(ch);
           const projectTriggerKey = isProjectCh ? buildProjectTriggerKey(wakeKey, ch) : '';
           if (isProjectCh) {
-            const latestProjectChannel = groupChatService.repository.getChannelById(ch);
+            const latestProjectChannel =
+              groupChatService.getChannelWithLiveParticipants?.(ch)
+              ?? groupChatService.repository.getChannelById(ch);
             if (!latestProjectChannel || !isTargetStillInProjectChannel(latestProjectChannel, taskId, cleanPinnedSession, cleanAgentId)) {
               pendingProjectGroupTriggerIds.delete(projectTriggerKey);
               clearChannelPending(wakeKey, ch);
@@ -941,20 +943,29 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
         }
         if (!cleanBoundId || lastPersistedSessionId === cleanBoundId) return;
         lastPersistedSessionId = cleanBoundId;
-        if (task) {
-          void tasksService
-            .bindSession(taskId, {
-              provider: boundProvider,
-              id: cleanBoundId,
-            })
-            .catch((error: unknown) => {
-              console.warn(`[WARN] GroupChat failed to persist bound session for ${taskId}:`, error);
-            });
+
+        // SSOT (`workbench_agents`): persist newly bound sessions exclusively onto `workbench_agents.session_id`
+        // without dual-writing legacy `workbench_task_sessions`.
+        let targetAgentId = cleanAgentId;
+        if (!targetAgentId) {
+          const directAgent = safeGetAgent(taskId);
+          if (directAgent) {
+            targetAgentId = directAgent.id;
+          } else if (taskId === OWNER_TASK_ID) {
+            const localCoords = safeListLocalAgents().filter((a) =>
+              isCoordinatorAgentId(a.id, { role: a.role, nodeId: LOCAL_NODE_ID }),
+            );
+            const matchedCoord =
+              localCoords.find((a) => a.id === OWNER_TASK_ID || a.id.endsWith('-high'))
+              ?? localCoords[0];
+            targetAgentId = matchedCoord?.id;
+          }
         }
-        if (cleanAgentId) {
-          const updatedAgent = safeUpdateAgentSession(cleanAgentId, cleanBoundId, boundProvider);
+
+        if (targetAgentId) {
+          const updatedAgent = safeUpdateAgentSession(targetAgentId, cleanBoundId, boundProvider);
           groupChatService.bindAgentSessionInProjectChannels?.({
-            agentId: cleanAgentId,
+            agentId: targetAgentId,
             sessionId: cleanBoundId,
             taskId,
             name: updatedAgent?.name ?? agentRecord?.name ?? null,
@@ -1254,14 +1265,7 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
       const cleanBoundId = boundId.trim();
       if (!cleanBoundId || lastPersistedSessionId === cleanBoundId) return;
       lastPersistedSessionId = cleanBoundId;
-      void tasksService
-        .bindSession(cleanProjectId, {
-          provider: boundProvider,
-          id: cleanBoundId,
-        })
-        .catch((error: unknown) => {
-          console.warn(`[WARN] GroupChat onboarding failed to bind session for ${cleanProjectId}:`, error);
-        });
+      // SSOT (`workbench_agents`): persist onboarding session directly on `workbench_agents.session_id`.
       const updatedAgent = safeUpdateAgentSession(cleanAgentId, cleanBoundId, boundProvider);
       groupChatService.bindAgentSessionInProjectChannels?.({
         agentId: cleanAgentId,
@@ -1697,8 +1701,12 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
         // 2. Project-scoped group chat (`project:<nodeId>:<taskId>`):
         //    routes boss @mentions (or default PM when unmentioned) and member pings with anti-self & anti-loop guards.
         if (isProjectGroupChannelId(channelId)) {
-          // Always prefer the freshest channel participants from SQLite so kicked/unbound members never receive new messages.
-          const channel = groupChatService.repository.getChannelById(channelId) ?? meta.channel;
+          // Always prefer live participants synthesized from `workbench_project_members` + `workbench_agents`
+          // so kicked/unbound/renamed members never rely on stale static `participants_json` snapshots.
+          const channel =
+            groupChatService.getChannelWithLiveParticipants?.(channelId)
+            ?? groupChatService.repository.getChannelById(channelId)
+            ?? meta.channel;
           if (!channel) return;
 
           if (message.senderType === 'user' || message.senderType === 'owner') {

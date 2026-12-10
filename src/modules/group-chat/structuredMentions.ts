@@ -43,7 +43,11 @@ export type ResolvedStructuredMentionBadge = {
   isAll: boolean;
   isUser: boolean;
   isOwner: boolean;
+  /** Optional known historical/alias display labels for this mention target (e.g. `'星期五'`, `'all'`, participant label). */
+  matchAliases?: readonly string[];
 };
+
+export const STRUCTURED_MENTION_TOKEN_REGEX = /@\{([A-Za-z0-9:._-]+)(?:\|([^}\n]+))?\}/g;
 
 const STRUCTURED_NODE_TOKEN_REGEX = /^(?:local|hub|node-[a-z0-9][a-z0-9._-]*)$/i;
 const MAC_NODE_HINT_REGEX = /mac|darwin|macbook|imac/i;
@@ -141,6 +145,55 @@ export function parseStructuredMentionId(raw: string): ParsedStructuredMention |
 /** Returns true strictly for canonical structured mention IDs (never bare names). */
 export function isStructuredMentionId(raw: string): boolean {
   return parseStructuredMentionId(raw) !== null;
+}
+
+/** Formats a structured mention ID into its canonical inline body token (`@{agent:local:friday-high}`), falling back to `@label` if non-structured. */
+export function formatStructuredMentionToken(
+  mentionId: string,
+  fallbackLabel?: string | null,
+): string {
+  const trimmedId = mentionId.trim();
+  if (trimmedId && isStructuredMentionId(trimmedId)) {
+    return `@{${trimmedId}}`;
+  }
+  const cleanLabel = fallbackLabel?.trim() || trimmedId;
+  return cleanLabel ? `@${cleanLabel}` : '';
+}
+
+/** Returns true when `text` contains at least one valid `@{<structuredId>}` inline mention placeholder. */
+export function hasStructuredMentionPlaceholder(text: string | null | undefined): boolean {
+  if (!text || !text.includes('@{')) return false;
+  STRUCTURED_MENTION_TOKEN_REGEX.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = STRUCTURED_MENTION_TOKEN_REGEX.exec(text)) !== null) {
+    if (parseStructuredMentionId(match[1])) {
+      STRUCTURED_MENTION_TOKEN_REGEX.lastIndex = 0;
+      return true;
+    }
+  }
+  STRUCTURED_MENTION_TOKEN_REGEX.lastIndex = 0;
+  return false;
+}
+
+/**
+ * Replaces canonical `@{<structuredId>}` inline placeholders in plain-text previews
+ * (channel sidebar snippets, draft summaries, toast bodies) with live `@最新权威名`.
+ */
+export function formatStructuredMentionPreview(
+  text: string | null | undefined,
+  context: ResolveStructuredMentionContext = {},
+): string {
+  if (!text || !text.includes('@{')) return text ?? '';
+  STRUCTURED_MENTION_TOKEN_REGEX.lastIndex = 0;
+  return text.replace(
+    STRUCTURED_MENTION_TOKEN_REGEX,
+    (fullMatch, rawId: string, fallbackLabel?: string) => {
+      if (!parseStructuredMentionId(rawId)) return fullMatch;
+      const badge = resolveStructuredMentionBadge(rawId, context);
+      const label = badge?.displayName?.trim() || fallbackLabel?.trim() || rawId;
+      return `@${label}`;
+    },
+  );
 }
 
 /** Matches a structured mention target ID against a live `GroupMemberRecord` (zero regex text guessing). */
@@ -289,17 +342,28 @@ export function resolveStructuredMentionBadge(
       isAll: true,
       isUser: false,
       isOwner: false,
+      matchAliases: ['all', 'ALL'],
     };
   }
 
   if (parsed.kind === 'user') {
+    const userDisplayName = resolveUserMentionDisplayName(context);
+    const participantUserLabel = context.participants?.find((p) => p.kind === 'user')?.label?.trim() || '';
+    const userAliases = Array.from(
+      new Set(
+        [participantUserLabel, '我', '你', '老板', '用户']
+          .map((item) => item.trim())
+          .filter((item) => Boolean(item) && item !== userDisplayName),
+      ),
+    );
     return {
       id: USER_LOCAL_MENTION_ID,
-      displayName: resolveUserMentionDisplayName(context),
+      displayName: userDisplayName,
       nodeTag: null,
       isAll: false,
       isUser: true,
       isOwner: false,
+      ...(userAliases.length > 0 ? { matchAliases: userAliases } : {}),
     };
   }
 
@@ -442,6 +506,35 @@ export function resolveStructuredMentionBadge(
     && (effectiveNodeId !== LOCAL_NODE_ID || hasMultipleNodes || isOwner),
   );
 
+  const rawAliasCandidates = [
+    matchedParticipant?.label,
+    matchedParticipant?.sessionLabel,
+    matchedParticipant?.taskTitle && matchedParticipant?.sessionLabel
+      ? `${matchedParticipant.taskTitle}-${matchedParticipant.sessionLabel}`
+      : null,
+    matchedMember?.sessionLabel,
+    matchedMember?.taskTitle && matchedMember?.sessionLabel
+      ? `${matchedMember.taskTitle}-${matchedMember.sessionLabel}`
+      : null,
+    matchedMember?.mentionHandle?.replace(/^@/, ''),
+    parsed.kind === 'agent' ? parsed.agentId : null,
+    parsed.kind === 'task' || parsed.kind === 'session' ? parsed.taskId : null,
+    isOwner ? '星期五' : null,
+    isOwner && matchedMember?.sessionLabel
+      ? formatCoordinatorMentionLabel(matchedMember.sessionLabel)
+      : null,
+    isOwner && matchedParticipant?.sessionLabel
+      ? formatCoordinatorMentionLabel(matchedParticipant.sessionLabel)
+      : null,
+  ];
+  const matchAliases = Array.from(
+    new Set(
+      rawAliasCandidates
+        .map((item) => item?.trim() || '')
+        .filter((item) => Boolean(item) && item !== displayName && item !== COORDINATOR_TASK_ID),
+    ),
+  );
+
   return {
     id: parsed.raw,
     displayName,
@@ -449,6 +542,7 @@ export function resolveStructuredMentionBadge(
     isAll: false,
     isUser: false,
     isOwner,
+    ...(matchAliases.length > 0 ? { matchAliases } : {}),
   };
 }
 

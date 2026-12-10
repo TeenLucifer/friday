@@ -95,21 +95,14 @@ describe('FRIDAY 2.0 agents module (legacy backfill, workspace files, CRUD & rem
     assert.ok(poke1 >= 1 && poke1 <= 1025);
   });
 
-  it('idempotently backfills legacy sessions preserving launch_cwd, non-overwriting AGENTS.md/memory.md, binding root projects & PM, and respecting manual unbinds', async () => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'friday-agents-backfill-'));
-    const customSessionCwd = path.join(root, 'claudecodeui');
+  it('retires workbench_task_sessions cloning on startup: ensureStartupCoordinator/backfillLegacySessions only ensures local coordinator and idempotently backfills Pokémon personas', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'friday-agents-startup-'));
     const fridayDir = path.join(root, 'tasks', '_friday');
-    fs.mkdirSync(customSessionCwd, { recursive: true });
     fs.mkdirSync(fridayDir, { recursive: true });
-
-    // Pre-seed a custom AGENTS.md for friday-high to verify backfill NEVER overwrites existing files.
-    const existingFridayHighDir = path.join(root, 'agents', 'friday-high');
-    fs.mkdirSync(existingFridayHighDir, { recursive: true });
-    const customFridayAgentsMd = '# Custom Friday High AGENTS\nNEVER OVERWRITE!\n';
-    fs.writeFileSync(path.join(existingFridayHighDir, 'AGENTS.md'), customFridayAgentsMd, 'utf8');
 
     const { db, tasksRepository, agentsRepository } = createMemoryRepos();
     try {
+      // Seed legacy rows in workbench_task_sessions — startup MUST NOT scan or clone them into ghost agents!
       tasksRepository.createTask({
         id: '_friday',
         title: '星期五',
@@ -117,7 +110,6 @@ describe('FRIDAY 2.0 agents module (legacy backfill, workspace files, CRUD & rem
         sessions: [
           { provider: 'agy', id: 'f-high-1', label: 'high' },
           { provider: 'agy', id: 'f-med-2', label: 'medium' },
-          { provider: 'codex', id: 'f-fast-3', label: 'fast' },
         ],
       });
       tasksRepository.createTask({
@@ -125,19 +117,6 @@ describe('FRIDAY 2.0 agents module (legacy backfill, workspace files, CRUD & rem
         title: '任务管理系统',
         taskDir: path.join(root, 'tasks', 'task-management'),
         sessions: [{ provider: 'agy', id: 'fe-sess-1', label: '前端主会话' }],
-      });
-      tasksRepository.createTask({
-        id: 'sub-kanban-ui',
-        title: '看板子任务',
-        parentId: 'task-management',
-        taskDir: path.join(root, 'tasks', 'sub-kanban-ui'),
-        sessions: [{ provider: 'claude', id: 'fe-sub-2', label: '看板精调' }],
-      });
-      tasksRepository.createTask({
-        id: 'friday-group-chat',
-        title: '工作群后端',
-        taskDir: path.join(root, 'tasks', 'friday-group-chat'),
-        sessions: [{ provider: 'agy', id: 'be-sess-1', label: '后端架构' }],
       });
 
       const service = createAgentsService({
@@ -147,56 +126,58 @@ describe('FRIDAY 2.0 agents module (legacy backfill, workspace files, CRUD & rem
         nodeName: 'Mac-Hub',
         broadcast: () => undefined,
         listAllPtySnapshots: () => [],
-        resolveSessionProjectPath: (sid) => (sid === 'be-sess-1' ? customSessionCwd : null),
       });
 
-      const first = await service.backfillLegacySessions();
-      assert.equal(first.createdAgentIds.length, 6);
+      // 1. Fresh node with legacy task sessions: ONLY bootstraps single local coordinator `_friday` (no ghost clones!).
+      const first = await service.ensureStartupCoordinator();
+      assert.deepEqual(first.createdAgentIds, ['_friday']);
+      assert.deepEqual(first.skippedSessionIds, []);
+      assert.equal(first.boundMemberships, 0);
+      assert.equal(agentsRepository.listAgents({ includeArchived: true }).length, 1);
+      assert.equal(agentsRepository.getAgentBySession('agy', 'fe-sess-1', 'local'), null);
+      assert.equal(agentsRepository.listProjectMembers({ projectId: 'task-management' }).length, 0);
 
-      // 1. `_friday` sessions get role='总控', avatarPokemonId=493, launch_cwd=fridayDir, and existing AGENTS.md preserved!
-      const fridayHigh = agentsRepository.getAgentBySession('agy', 'f-high-1', 'local');
-      assert.ok(fridayHigh);
-      assert.equal(fridayHigh.id, 'friday-high');
-      assert.equal(fridayHigh.name, '星期五 · high');
-      assert.equal(fridayHigh.role, '总控');
-      assert.equal(fridayHigh.avatarPokemonId, 493);
-      assert.equal(fridayHigh.launchCwd, fridayDir);
-      assert.equal(fs.readFileSync(path.join(fridayHigh.workspaceDir, 'AGENTS.md'), 'utf8'), customFridayAgentsMd);
-      assert.ok(fs.existsSync(path.join(fridayHigh.workspaceDir, 'memory.md')));
-
-      // 2. Worker sessions preserve exact launch_cwd (indexed project_path when present, else workbenchRoot).
-      const backendAgent = agentsRepository.getAgentBySession('agy', 'be-sess-1', 'local');
-      assert.ok(backendAgent);
-      assert.equal(backendAgent.role, '工程全栈');
-      assert.equal(backendAgent.launchCwd, customSessionCwd);
-      assert.equal(backendAgent.workspaceDir, path.join(root, 'agents', backendAgent.id));
-      assert.ok(fs.existsSync(path.join(backendAgent.workspaceDir, 'AGENTS.md')));
-      assert.ok(fs.existsSync(path.join(backendAgent.workspaceDir, 'memory.md')));
-
-      const frontendAgent = agentsRepository.getAgentBySession('agy', 'fe-sess-1', 'local');
-      assert.ok(frontendAgent);
-      assert.equal(frontendAgent.role, '工程全栈');
-      assert.equal(frontendAgent.launchCwd, root);
-
-      // 3. Subtask session is associated back to its root top-level project (`task-management`),
-      //    and `friday-high` is auto-attached as `pm` on top-level non-_friday projects!
-      const tmMembers = agentsRepository.listProjectMembers({ projectId: 'task-management' });
-      assert.ok(tmMembers.some((m) => m.agentId === fridayHigh.id && m.memberRole === 'pm'));
-      assert.ok(tmMembers.some((m) => m.agentId === frontendAgent.id && m.memberRole === 'member'));
-      const subAgent = agentsRepository.getAgentBySession('claude', 'fe-sub-2', 'local');
-      assert.ok(subAgent);
-      assert.ok(tmMembers.some((m) => m.agentId === subAgent.id && m.memberRole === 'member'));
-
-      // 4. Manual unbind is preserved across subsequent backfill runs (idempotency!).
-      assert.equal(
-        agentsRepository.unbindProjectMember({ projectId: 'task-management', agentId: frontendAgent.id }),
-        true,
-      );
+      // 2. Second call via backward-compatible `backfillLegacySessions` alias is strictly idempotent.
       const second = await service.backfillLegacySessions();
       assert.deepEqual(second.createdAgentIds, []);
       assert.equal(second.boundMemberships, 0);
-      const tmMembersAfterSecond = agentsRepository.listProjectMembers({ projectId: 'task-management' });
-      assert.equal(tmMembersAfterSecond.some((m) => m.agentId === frontendAgent.id), false);
+      assert.equal(agentsRepository.listAgents({ includeArchived: true }).length, 1);
+
+      // 3. Existing active agent with hand-written AGENTS.md and bound Pokémon gets persona block backfilled
+      //    without overwriting any hand-written content or memory.md.
+      const existingDir = path.join(root, 'agents', 'friday-custom');
+      fs.mkdirSync(existingDir, { recursive: true });
+      const handWrittenAgentsMd = '# 阿尔宙斯（Mac 总控）\n\n你是本机总控。\n\n## 启动习惯\n\n- 严禁覆盖这条手写规则\n';
+      const handWrittenMemoryMd = '# 私人记忆\n\n- 严禁触碰 memory.md\n';
+      fs.writeFileSync(path.join(existingDir, 'AGENTS.md'), handWrittenAgentsMd, 'utf8');
+      fs.writeFileSync(path.join(existingDir, 'memory.md'), handWrittenMemoryMd, 'utf8');
+      agentsRepository.createAgent({
+        id: 'friday-custom',
+        nodeId: 'local',
+        name: '阿尔宙斯',
+        role: '总控',
+        provider: 'agy',
+        sessionId: 'sess-arceus',
+        avatarPokemonId: 493,
+        workspaceDir: existingDir,
+        launchCwd: fridayDir,
+        status: 'active',
+      });
+
+      const third = await service.ensureStartupCoordinator();
+      assert.deepEqual(third.createdAgentIds, []);
+      assert.deepEqual(third.syncedPersonaAgentIds, ['friday-custom']);
+
+      const syncedAgentsMd = fs.readFileSync(path.join(existingDir, 'AGENTS.md'), 'utf8');
+      assert.ok(syncedAgentsMd.includes('# 阿尔宙斯（Mac 总控）'));
+      assert.ok(syncedAgentsMd.includes('`#0493` 阿尔宙斯'));
+      assert.ok(syncedAgentsMd.includes('彩蛋称号「创世神」'));
+      assert.ok(syncedAgentsMd.includes('严禁覆盖这条手写规则'));
+      assert.equal(fs.readFileSync(path.join(existingDir, 'memory.md'), 'utf8'), handWrittenMemoryMd);
+
+      // 4. Subsequent sync is strictly idempotent (zero changes).
+      const fourth = await service.ensureStartupCoordinator();
+      assert.deepEqual(fourth.syncedPersonaAgentIds, []);
     } finally {
       db.close();
       fs.rmSync(root, { recursive: true, force: true });
@@ -1436,7 +1417,7 @@ describe('FRIDAY 2.0 agents module (legacy backfill, workspace files, CRUD & rem
     }
   });
 
-  it('never re-attaches PM to done/archived projects during backfillLegacySessions and self-heals historical archived project memberships into archivedProjects', async () => {
+  it('separates active vs archived project memberships on getAgent and never mutates project memberships during startup bootstrap', async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'friday-agents-backfill-symmetry-'));
     const { db, agentsRepository, tasksRepository } = createMemoryRepos();
     try {
@@ -1483,7 +1464,14 @@ describe('FRIDAY 2.0 agents module (legacy backfill, workspace files, CRUD & rem
         avatarPokemonId: 493,
       });
 
-      // Simulate historical archived project still having `unbound_at IS NULL` in `workbench_project_members`.
+      // Bind to both an active project and a historical archived project.
+      agentsRepository.bindProjectMember({
+        projectNodeId: 'local',
+        projectId: 'proj-active-sym',
+        agentId: 'friday-high',
+        agentNodeId: 'local',
+        memberRole: 'pm',
+      });
       agentsRepository.bindProjectMember({
         projectNodeId: 'local',
         projectId: 'vps-proxy-setup',
@@ -1492,42 +1480,20 @@ describe('FRIDAY 2.0 agents module (legacy backfill, workspace files, CRUD & rem
         memberRole: 'pm',
       });
 
-      // Even before backfill, `projects` excludes archived projects and `archivedProjects` includes them.
-      const beforeBackfill = await service.getAgent('friday-high');
-      assert.ok(beforeBackfill);
-      assert.equal(beforeBackfill.projects?.some((p) => p.projectId === 'vps-proxy-setup'), false);
-      assert.equal(beforeBackfill.archivedProjects?.some((p) => p.projectId === 'vps-proxy-setup'), true);
+      // `projects` excludes archived projects while `archivedProjects` includes them.
+      const beforeStartup = await service.getAgent('friday-high');
+      assert.ok(beforeStartup);
+      assert.deepEqual(beforeStartup.projects?.map((p) => p.projectId), ['proj-active-sym']);
+      assert.equal(beforeStartup.archivedProjects?.some((p) => p.projectId === 'vps-proxy-setup'), true);
 
-      // Restart backfill:
-      // 1. Self-heals `vps-proxy-setup` by soft-unbinding active rows (`unbound_at` set).
-      // 2. Attaches PM to `proj-active-sym` (in_progress).
-      // 3. NEVER attaches PM to `proj-done-sym` (done) or `vps-proxy-setup` (archived)!
-      await service.backfillLegacySessions();
-
-      assert.equal(
-        agentsRepository.listProjectMembers({ projectId: 'vps-proxy-setup', includeUnbound: false }).length,
-        0,
-        'historical archived project members must be soft-unbound on backfill',
-      );
+      // Startup bootstrap does NOT attach unsolicited PMs to done/other projects or clone sessions.
+      const startupResult = await service.ensureStartupCoordinator();
+      assert.deepEqual(startupResult.createdAgentIds, []);
+      assert.equal(startupResult.boundMemberships, 0);
       assert.equal(
         agentsRepository.listProjectMembers({ projectId: 'proj-done-sym', includeUnbound: false }).length,
         0,
-        'backfillLegacySessions must never attach PM to done projects',
-      );
-      assert.equal(
-        agentsRepository.listProjectMembers({ projectId: 'proj-active-sym', includeUnbound: false }).length,
-        1,
-      );
-
-      const afterBackfill = await service.getAgent('friday-high');
-      assert.ok(afterBackfill);
-      assert.deepEqual(
-        afterBackfill.projects?.map((p) => p.projectId),
-        ['proj-active-sym'],
-      );
-      assert.equal(
-        afterBackfill.archivedProjects?.some((p) => p.projectId === 'vps-proxy-setup' && Boolean(p.unboundAt)),
-        true,
+        'startup bootstrap must never attach PM to done projects',
       );
     } finally {
       db.close();
@@ -1589,6 +1555,82 @@ describe('FRIDAY 2.0 agents module (legacy backfill, workspace files, CRUD & rem
 
       await service.updateAgent('custom-doc-agent', { name: '新名字', role: '项目验收' });
       assert.equal(fs.readFileSync(customAgentsMdPath, 'utf8'), handWritten);
+    } finally {
+      db.close();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('writes Pokémon persona into AGENTS.md on createAgent, first-pick updateAgent, and evolveAgent without touching custom body or memory.md', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'friday-agents-pokemon-persona-'));
+    const { db, agentsRepository, tasksRepository } = createMemoryRepos();
+    try {
+      const service = createAgentsService({
+        workbenchRoot: root,
+        agentsRepository,
+        tasksRepository,
+        nodeName: 'Mac-Hub',
+        broadcast: () => undefined,
+        listAllPtySnapshots: () => [],
+        collectSessionTokens: async () => 50_000_000, // 5,000 EXP -> Lv.17 (eligible to evolve Squirtle -> Wartortle)
+      });
+
+      // 1. Fresh coordinator created without Pokémon (`avatarPokemonId: null`) has NO persona block yet.
+      const coord = await service.createAgent({
+        id: 'coord-fresh',
+        name: '星期五',
+        role: '总控',
+        provider: 'agy',
+      });
+      const coordAgentsMdPath = path.join(coord.workspaceDir, 'AGENTS.md');
+      const coordMemoryMdPath = path.join(coord.workspaceDir, 'memory.md');
+      const initialCoordMemory = fs.readFileSync(coordMemoryMdPath, 'utf8');
+      const initialCoordAgentsMd = fs.readFileSync(coordAgentsMdPath, 'utf8');
+      assert.equal(initialCoordAgentsMd.includes('## 宝可梦身份与性格特质'), false);
+
+      // Append user custom section before first avatar pick.
+      fs.writeFileSync(coordAgentsMdPath, `${initialCoordAgentsMd}\n## 老板专属守则\n\n- 严禁覆盖这条守则\n`, 'utf8');
+
+      // 2. First-pick Pokémon (`null -> 383` 固拉多) via updateAgent injects persona block and preserves custom section & memory.md.
+      await service.updateAgent('coord-fresh', { name: '固拉多', avatarPokemonId: 383 });
+      const pickedCoordAgentsMd = fs.readFileSync(coordAgentsMdPath, 'utf8');
+      assert.ok(pickedCoordAgentsMd.startsWith('# Agent 档案：固拉多（`coord-fresh`）'));
+      assert.ok(pickedCoordAgentsMd.includes('`#0383` 固拉多'));
+      assert.ok(pickedCoordAgentsMd.includes('彩蛋称号「不会飞」'));
+      assert.ok(pickedCoordAgentsMd.includes('属性：地面'));
+      assert.ok(pickedCoordAgentsMd.includes('严禁覆盖这条守则'));
+      assert.equal(fs.readFileSync(coordMemoryMdPath, 'utf8'), initialCoordMemory);
+
+      // 3. Regular worker created with #7 杰尼龟 gets persona block immediately on creation.
+      const squirtle = await service.createAgent({
+        id: 'eng-squirtle-persona',
+        name: '工程 1 号',
+        role: '工程全栈',
+        provider: 'agy',
+        sessionId: 'sess-squirtle-persona',
+        avatarPokemonId: 7,
+      });
+      const workerAgentsMdPath = path.join(squirtle.workspaceDir, 'AGENTS.md');
+      const workerMemoryMdPath = path.join(squirtle.workspaceDir, 'memory.md');
+      const initialWorkerMemory = fs.readFileSync(workerMemoryMdPath, 'utf8');
+      const initialWorkerAgentsMd = fs.readFileSync(workerAgentsMdPath, 'utf8');
+      assert.ok(initialWorkerAgentsMd.includes('`#0007` 杰尼龟'));
+      assert.ok(initialWorkerAgentsMd.includes('可进化为 卡咪龟 `#0008`'));
+
+      // Add hand-written footer note to verify evolution keeps it untouched.
+      fs.writeFileSync(workerAgentsMdPath, `${initialWorkerAgentsMd}\n## 个人习惯\n\n- 交付前先跑 typecheck\n`, 'utf8');
+
+      // 4. Evolve #7 杰尼龟 -> #8 卡咪龟 updates ONLY the persona block in AGENTS.md and never touches custom body or memory.md.
+      const evolved = await service.evolveAgent('eng-squirtle-persona');
+      assert.equal(evolved.fromPokemonId, 7);
+      assert.equal(evolved.toPokemonId, 8);
+      const evolvedAgentsMd = fs.readFileSync(workerAgentsMdPath, 'utf8');
+      assert.equal(evolvedAgentsMd.includes('`#0007` 杰尼龟 · 属性：水'), false);
+      assert.ok(evolvedAgentsMd.includes('`#0008` 卡咪龟'));
+      assert.ok(evolvedAgentsMd.includes('进化自 杰尼龟 `#0007`'));
+      assert.ok(evolvedAgentsMd.includes('可进化为 水箭龟 `#0009`'));
+      assert.ok(evolvedAgentsMd.includes('交付前先跑 typecheck'));
+      assert.equal(fs.readFileSync(workerMemoryMdPath, 'utf8'), initialWorkerMemory);
     } finally {
       db.close();
       fs.rmSync(root, { recursive: true, force: true });

@@ -417,7 +417,7 @@ test('composer embeds inline structured mention pills, deletes atomically with B
   const winPill = await within(editor).findByTestId('composer-mention-pill-agent:node-win:friday-win');
   assert.ok(winPill.textContent?.includes('@星期五'));
   assert.ok(winPill.textContent?.includes('WIN'));
-  assert.equal(getComposerText(editor), '@星期五 ');
+  assert.equal(getComposerText(editor), '@{agent:node-win:friday-win} ');
 
   // 4. Switching to project group preserves main-group inline mention draft and shows [草稿] on main group row.
   fireEvent.click(screen.getByTestId('chat-channel-item-project:proj-ml-uuid'));
@@ -460,10 +460,10 @@ test('composer embeds inline structured mention pills, deletes atomically with B
   await waitFor(() => {
     assert.equal(mockSendMessage.mock.calls.length, 2);
   });
-  assert.equal(mockSendMessage.mock.calls[1][0].content, '@星期五 请检查 GPU 状态');
+  assert.equal(mockSendMessage.mock.calls[1][0].content, '@{agent:node-win:friday-win} 请检查 GPU 状态');
   assert.deepEqual(mockSendMessage.mock.calls[1][0].mentions, ['agent:node-win:friday-win']);
   await waitFor(() => {
-    assert.equal(getComposerText(editor), '@星期五 请检查 GPU 状态');
+    assert.equal(getComposerText(editor), '@{agent:node-win:friday-win} 请检查 GPU 状态');
     assert.ok(within(editor).getByTestId('composer-mention-pill-agent:node-win:friday-win'));
   });
 });

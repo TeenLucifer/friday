@@ -445,12 +445,16 @@ async function startServer() {
             );
         }
 
-        // FRIDAY 2.0: Idempotently backfill existing workbench_task_sessions into workbench_agents
-        // & workbench_project_members while preserving every legacy session's launch_cwd.
-        const agentBackfill = await agentsModule.backfillLegacySessions();
-        if (agentBackfill.createdAgentIds.length > 0 || agentBackfill.boundMemberships > 0) {
+        // Ensure a default local coordinator exists on fresh/zero-agent nodes without scanning legacy workbench_task_sessions.
+        const ensureStartupCoordinator =
+            (agentsModule as typeof agentsModule & {
+                ensureStartupCoordinator?: () => Promise<{ createdAgentIds: string[] }>;
+            }).ensureStartupCoordinator
+            ?? agentsModule.backfillLegacySessions;
+        const coordinatorBootstrap = await ensureStartupCoordinator();
+        if (coordinatorBootstrap.createdAgentIds.length > 0) {
             console.log(
-                `${terminalTextStyles.info('[INFO]')} Backfilled ${agentBackfill.createdAgentIds.length} agent(s) and ${agentBackfill.boundMemberships} project membership(s)`,
+                `${terminalTextStyles.info('[INFO]')} Bootstrapped default local coordinator: ${coordinatorBootstrap.createdAgentIds.join(', ')}`,
             );
         }
 

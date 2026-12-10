@@ -1,13 +1,21 @@
 import { AlertTriangle, Bell, X } from 'lucide-react';
 
 import { useGroupChat } from '@/modules/group-chat/context/GroupChatContext';
+import { formatStructuredMentionPreview } from '@/modules/group-chat/structuredMentions';
 import { useTasks } from '@/modules/tasks';
 import { normalizeNodeId } from '@/shared/nodeRouting';
 import type { GroupNotification } from '@/shared/types';
 
 /** Rendered by ProjectWorkspaceShell to show non-intrusive foreground Toast alerts for user-targeted group-chat notifications. */
 export function GroupChatToastContainer() {
-  const { notifications, dismissNotification, openGroupChat } = useGroupChat();
+  const {
+    notifications,
+    dismissNotification,
+    openGroupChat,
+    members,
+    memberNodes,
+    agentAvatarIndex,
+  } = useGroupChat();
   const { setFocusedTask } = useTasks();
 
   if (notifications.length === 0) {
@@ -68,7 +76,11 @@ export function GroupChatToastContainer() {
               <div className="min-w-0 flex-1">
                 <div className="truncate font-semibold text-foreground">{notification.title}</div>
                 <p className="mt-0.5 line-clamp-2 text-[11px] leading-snug text-muted-foreground">
-                  {notification.body}
+                  {formatStructuredMentionPreview(notification.body, {
+                    members,
+                    nodes: memberNodes,
+                    agentAvatarIndex,
+                  })}
                 </p>
               </div>
             </button>

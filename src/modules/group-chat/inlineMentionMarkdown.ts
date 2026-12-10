@@ -1,4 +1,10 @@
-import type { ResolvedStructuredMentionBadge } from '@/modules/group-chat/structuredMentions';
+import {
+  parseStructuredMentionId,
+  resolveStructuredMentionBadge,
+  STRUCTURED_MENTION_TOKEN_REGEX,
+  type ResolvedStructuredMentionBadge,
+  type ResolveStructuredMentionContext,
+} from '@/modules/group-chat/structuredMentions';
 
 type HastTextNode = {
   type: 'text';
@@ -35,32 +41,82 @@ type TextSegment =
   | { kind: 'mention'; badge: ResolvedStructuredMentionBadge };
 
 type MentionMatcherState = {
+  badgeById: Map<string, ResolvedStructuredMentionBadge>;
   sortedLabels: string[];
   badgesByLabel: Map<string, ResolvedStructuredMentionBadge[]>;
+  ownerBadges: ResolvedStructuredMentionBadge[];
+  ownerCursor: number;
   cursorByLabel: Map<string, number>;
   matchedIds: Set<string>;
+  context?: ResolveStructuredMentionContext;
 };
 
-function createMatcherState(badges: readonly ResolvedStructuredMentionBadge[]): MentionMatcherState {
+export type InlineMentionMatchPlan = {
+  inlineMatchedIds: Set<string>;
+  fallbackBadges: ResolvedStructuredMentionBadge[];
+};
+
+const STRUCTURED_TOKEN_AT_START_REGEX = /^\{([A-Za-z0-9:._-]+)(?:\|([^}\n]+))?\}/;
+
+// Matches historical coordinator handles right after `@`, such as `@星期五 · high`,
+// `@星期五-high`, `@星期五 · MAC`, or `@星期五`, even after the coordinator was renamed
+// (e.g. to `阿尔宙斯`).
+const LEGACY_COORDINATOR_MENTION_AT_START_REGEX =
+  /^星期五(?:\s*[·•-]\s*[A-Za-z0-9_\u4e00-\u9fa5]+)?/;
+
+function normalizeMentionLookupKey(rawId: string): string {
+  const parsed = parseStructuredMentionId(rawId);
+  return parsed ? parsed.raw : rawId.trim();
+}
+
+function createMatcherState(
+  badges: readonly ResolvedStructuredMentionBadge[],
+  context?: ResolveStructuredMentionContext,
+): MentionMatcherState {
+  const badgeById = new Map<string, ResolvedStructuredMentionBadge>();
   const badgesByLabel = new Map<string, ResolvedStructuredMentionBadge[]>();
-  for (const badge of badges) {
-    const label = badge.displayName.trim();
-    if (!label) continue;
+  const ownerBadges: ResolvedStructuredMentionBadge[] = [];
+
+  const pushLabel = (rawLabel: string, badge: ResolvedStructuredMentionBadge) => {
+    const label = rawLabel.trim();
+    if (!label) return;
     const list = badgesByLabel.get(label);
     if (list) {
-      list.push(badge);
+      if (!list.some((existing) => existing.id === badge.id)) {
+        list.push(badge);
+      }
     } else {
       badgesByLabel.set(label, [badge]);
+    }
+  };
+
+  for (const badge of badges) {
+    badgeById.set(normalizeMentionLookupKey(badge.id), badge);
+    pushLabel(badge.displayName, badge);
+    if (badge.isOwner) {
+      ownerBadges.push(badge);
+    }
+  }
+
+  for (const badge of badges) {
+    if (Array.isArray(badge.matchAliases)) {
+      for (const alias of badge.matchAliases) {
+        pushLabel(alias, badge);
+      }
     }
   }
 
   // Sort longest label first so `@星期五 · high` matches ahead of `@星期五`.
   const sortedLabels = Array.from(badgesByLabel.keys()).sort((a, b) => b.length - a.length);
   return {
+    badgeById,
     sortedLabels,
     badgesByLabel,
+    ownerBadges,
+    ownerCursor: 0,
     cursorByLabel: new Map<string, number>(),
     matchedIds: new Set<string>(),
+    context,
   };
 }
 
@@ -79,11 +135,100 @@ function isValidTrailingBoundary(text: string, endIndex: number, label: string):
   return true;
 }
 
+function resolveTokenBadge(
+  rawId: string,
+  fallbackLabel: string | undefined,
+  state: MentionMatcherState,
+): ResolvedStructuredMentionBadge | null {
+  const parsed = parseStructuredMentionId(rawId);
+  if (!parsed) return null;
+
+  const existing = state.badgeById.get(parsed.raw);
+  if (existing) return existing;
+
+  const resolved = resolveStructuredMentionBadge(parsed.raw, state.context ?? {});
+  if (resolved) {
+    if (
+      fallbackLabel?.trim()
+      && resolved.displayName === (
+        parsed.kind === 'agent'
+          ? parsed.agentId
+          : parsed.kind === 'task' || parsed.kind === 'session'
+            ? parsed.taskId
+            : resolved.displayName
+      )
+    ) {
+      return { ...resolved, displayName: fallbackLabel.trim() };
+    }
+    return resolved;
+  }
+
+  if (fallbackLabel?.trim()) {
+    return {
+      id: parsed.raw,
+      displayName: fallbackLabel.trim(),
+      nodeTag: null,
+      isAll: parsed.kind === 'all',
+      isUser: parsed.kind === 'user',
+      isOwner: false,
+    };
+  }
+  return null;
+}
+
+function pickBadgeForLabel(
+  label: string,
+  state: MentionMatcherState,
+): ResolvedStructuredMentionBadge | null {
+  const queue = state.badgesByLabel.get(label);
+  if (!queue || queue.length === 0) return null;
+
+  const nextIdx = state.cursorByLabel.get(label) ?? 0;
+  if (nextIdx < queue.length) {
+    const candidateAtCursor = queue[nextIdx];
+    if (!state.matchedIds.has(candidateAtCursor.id)) {
+      state.cursorByLabel.set(label, nextIdx + 1);
+      return candidateAtCursor;
+    }
+  }
+
+  const unmatchedExact = queue.find(
+    (candidate) => candidate.displayName.trim() === label && !state.matchedIds.has(candidate.id),
+  );
+  if (unmatchedExact) {
+    return unmatchedExact;
+  }
+
+  const firstUnmatched = queue.find((candidate) => !state.matchedIds.has(candidate.id));
+  if (firstUnmatched) {
+    return firstUnmatched;
+  }
+
+  return queue[Math.min(nextIdx, queue.length - 1)];
+}
+
+function pickOwnerBadge(state: MentionMatcherState): ResolvedStructuredMentionBadge | null {
+  if (state.ownerBadges.length === 0) return null;
+  if (state.ownerCursor < state.ownerBadges.length) {
+    const candidate = state.ownerBadges[state.ownerCursor];
+    if (!state.matchedIds.has(candidate.id)) {
+      state.ownerCursor += 1;
+      return candidate;
+    }
+  }
+  const firstUnmatched = state.ownerBadges.find((candidate) => !state.matchedIds.has(candidate.id));
+  if (firstUnmatched) return firstUnmatched;
+  return state.ownerBadges[Math.min(state.ownerCursor, state.ownerBadges.length - 1)];
+}
+
 function splitTextWithInlineMentions(
   text: string,
   state: MentionMatcherState,
 ): TextSegment[] | null {
-  if (!text.includes('@') || state.sortedLabels.length === 0) return null;
+  if (!text.includes('@')) return null;
+  if (state.sortedLabels.length === 0 && state.ownerBadges.length === 0 && !text.includes('@{')) {
+    return null;
+  }
 
   const segments: TextSegment[] = [];
   let cursor = 0;
@@ -99,6 +244,57 @@ function splitTextWithInlineMentions(
       continue;
     }
 
+    // Pass 0: Structured inline mention placeholder `@{<structuredId>}` (highest priority).
+    if (text[atIndex + 1] === '{') {
+      const tokenMatch = STRUCTURED_TOKEN_AT_START_REGEX.exec(text.slice(atIndex + 1));
+      if (tokenMatch) {
+        const badge = resolveTokenBadge(tokenMatch[1], tokenMatch[2], state);
+        if (badge) {
+          state.matchedIds.add(badge.id);
+          if (atIndex > cursor) {
+            segments.push({ kind: 'text', value: text.slice(cursor, atIndex) });
+          }
+          segments.push({ kind: 'mention', badge });
+          matchedAny = true;
+
+          const endIndex = atIndex + 1 + tokenMatch[0].length;
+          cursor = endIndex;
+          searchFrom = endIndex;
+          continue;
+        }
+      }
+    }
+
+    // Pass 1a: Historical coordinator `@星期五 · <suffix>` / `@星期五-<suffix>` when an owner badge is present
+    // (evaluated before bare `@星期五` so `@星期五 · high` is consumed completely without leaving ` · high`).
+    if (state.ownerBadges.length > 0 && text.startsWith('星期五', atIndex + 1)) {
+      const ownerMatch = LEGACY_COORDINATOR_MENTION_AT_START_REGEX.exec(text.slice(atIndex + 1));
+      if (ownerMatch) {
+        const matchedText = ownerMatch[0];
+        const endIndex = atIndex + 1 + matchedText.length;
+        // Only take the coordinator regex path if it extends beyond plain `星期五` or if `星期五` has an owner badge.
+        if (
+          matchedText.length > '星期五'.length
+          && isValidTrailingBoundary(text, endIndex, matchedText)
+        ) {
+          const ownerBadge = pickOwnerBadge(state);
+          if (ownerBadge) {
+            state.matchedIds.add(ownerBadge.id);
+            if (atIndex > cursor) {
+              segments.push({ kind: 'text', value: text.slice(cursor, atIndex) });
+            }
+            segments.push({ kind: 'mention', badge: ownerBadge });
+            matchedAny = true;
+
+            cursor = endIndex;
+            searchFrom = endIndex;
+            continue;
+          }
+        }
+      }
+    }
+
+    // Pass 1b: Exact current displayName & known aliases (longest first).
     let matchedLabel: string | null = null;
     for (const label of state.sortedLabels) {
       const endIndex = atIndex + 1 + label.length;
@@ -116,17 +312,12 @@ function splitTextWithInlineMentions(
       continue;
     }
 
-    const queue = state.badgesByLabel.get(matchedLabel);
-    if (!queue || queue.length === 0) {
+    const badge = pickBadgeForLabel(matchedLabel, state);
+    if (!badge) {
       searchFrom = atIndex + 1;
       continue;
     }
 
-    const nextIdx = state.cursorByLabel.get(matchedLabel) ?? 0;
-    const badge = queue[Math.min(nextIdx, queue.length - 1)];
-    if (nextIdx < queue.length) {
-      state.cursorByLabel.set(matchedLabel, nextIdx + 1);
-    }
     state.matchedIds.add(badge.id);
 
     if (atIndex > cursor) {
@@ -164,6 +355,64 @@ function stripNonMentionMarkdownSpans(markdown: string): string {
 }
 
 /**
+ * Escapes underscores inside `@{<structuredId>}` outside code spans so Markdown emphasis
+ * (`_..._`) never splits structured mention placeholders such as `@{agent:local:_friday}`.
+ */
+export function escapeStructuredMentionTokensForMarkdown(markdown: string): string {
+  if (!markdown || !markdown.includes('@{')) return markdown;
+
+  // Split by fenced code blocks and inline code spans so code blocks remain verbatim.
+  const codePattern = /((?:^|\n)(?:`{3,}|~{3,})[^\n]*\n[\s\S]*?(?:\n(?:`{3,}|~{3,})[ \t]*(?=\n|$)|$)|`+[\s\S]*?`+)/g;
+  const parts = markdown.split(codePattern);
+  for (let i = 0; i < parts.length; i += 2) {
+    const chunk = parts[i];
+    if (!chunk || !chunk.includes('@{')) continue;
+    STRUCTURED_MENTION_TOKEN_REGEX.lastIndex = 0;
+    parts[i] = chunk.replace(STRUCTURED_MENTION_TOKEN_REGEX, (fullMatch, rawId: string) => {
+      if (!parseStructuredMentionId(rawId) || !fullMatch.includes('_')) {
+        return fullMatch;
+      }
+      return fullMatch.replace(/_/g, '\\_');
+    });
+  }
+  return parts.join('');
+}
+
+/**
+ * Computes which structured `mentionBadges` render in-place inside `content`
+ * (via `@{<structuredId>}` placeholders, exact current displayName, known aliases, or legacy
+ * `@星期五 · <suffix>` coordinator mentions) and which unmatched mentions stay in the top strip.
+ */
+export function buildInlineMentionPlan(
+  content: string,
+  badges: readonly ResolvedStructuredMentionBadge[],
+  context?: ResolveStructuredMentionContext,
+): InlineMentionMatchPlan {
+  const hasPlaceholder = content.includes('@{');
+  if (badges.length === 0 && !hasPlaceholder) {
+    return {
+      inlineMatchedIds: new Set<string>(),
+      fallbackBadges: [],
+    };
+  }
+  if (!content.includes('@')) {
+    return {
+      inlineMatchedIds: new Set<string>(),
+      fallbackBadges: [...badges],
+    };
+  }
+
+  const scannable = stripNonMentionMarkdownSpans(content);
+  const state = createMatcherState(badges, context);
+  splitTextWithInlineMentions(scannable, state);
+
+  return {
+    inlineMatchedIds: state.matchedIds,
+    fallbackBadges: badges.filter((badge) => !state.matchedIds.has(badge.id)),
+  };
+}
+
+/**
  * Pre-scans `content` against resolved structured `mentionBadges` to identify which
  * structured mentions will render in-place inside the message body and which unmatched
  * mentions should still be displayed in the fallback top strip (e.g. Agent MCP messages).
@@ -171,25 +420,12 @@ function stripNonMentionMarkdownSpans(markdown: string): string {
 export function partitionInlineAndFallbackMentions(
   content: string,
   badges: readonly ResolvedStructuredMentionBadge[],
+  context?: ResolveStructuredMentionContext,
 ): {
   inlineMatchedIds: Set<string>;
   fallbackBadges: ResolvedStructuredMentionBadge[];
 } {
-  if (badges.length === 0 || !content.includes('@')) {
-    return {
-      inlineMatchedIds: new Set<string>(),
-      fallbackBadges: [...badges],
-    };
-  }
-
-  const state = createMatcherState(badges);
-  const scannable = stripNonMentionMarkdownSpans(content);
-  splitTextWithInlineMentions(scannable, state);
-
-  return {
-    inlineMatchedIds: state.matchedIds,
-    fallbackBadges: badges.filter((badge) => !state.matchedIds.has(badge.id)),
-  };
+  return buildInlineMentionPlan(content, badges, context);
 }
 
 function hasClassName(node: HastElementNode, targetClass: string): boolean {
@@ -260,21 +496,19 @@ function buildInlineMentionHastNode(
 }
 
 /**
- * Rehype plugin that replaces exact `@displayName` occurrences matching structured
- * `message.mentions` with inline highlight pills in-place, while skipping code blocks,
- * inline code, links, and KaTeX math subtrees.
+ * Rehype plugin that replaces structured placeholders (`@{<id>}`), exact `@displayName` / alias
+ * occurrences, and legacy `@星期五 · <suffix>` coordinator handles with live inline highlight pills
+ * using the latest authoritative display names, while skipping code blocks, inline code, links,
+ * and KaTeX math subtrees.
  */
 export function createRehypeInlineMentionsPlugin(
   badges: readonly ResolvedStructuredMentionBadge[],
   isUserBubble: boolean,
+  context?: ResolveStructuredMentionContext,
 ) {
   return function rehypeInlineMentions() {
-    if (badges.length === 0) {
-      return () => undefined;
-    }
-
     return (tree: HastRootNode) => {
-      const state = createMatcherState(badges);
+      const state = createMatcherState(badges, context);
 
       const walk = (node: HastNode): void => {
         if (node.type === 'element') {

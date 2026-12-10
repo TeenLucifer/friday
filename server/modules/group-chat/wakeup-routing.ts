@@ -291,9 +291,11 @@ export function resolveDmWakeTargets(options: {
   }
 
   const channelIsNodeLocalPerspective = Boolean(
-    assignedNodeIdOnHub
-    && (localNodeIdInChannel === LOCAL_NODE_ID
-      || channel.participants.some((p) => p.kind !== 'user' && p.nodeId === 'hub')),
+    (assignedNodeIdOnHub
+      && (localNodeIdInChannel === LOCAL_NODE_ID
+        || channel.participants.some((p) => p.kind !== 'user' && p.nodeId === 'hub')))
+    || (mentionsNormalizedToLocal
+      && channel.participants.some((p) => p.kind !== 'user' && p.nodeId === LOCAL_NODE_ID)),
   );
 
   const senderKeys = new Set<string>();
@@ -467,7 +469,9 @@ export function resolveProjectGroupWakeTargets(options: {
     normalizedTargetNodeId === LOCAL_NODE_ID
     || channel.projectNodeId === LOCAL_NODE_ID
     || channel.projectNodeId === 'hub'
-    || channel.participants.some((p) => p.kind !== 'user' && p.nodeId === 'hub');
+    || channel.participants.some((p) => p.kind !== 'user' && p.nodeId === 'hub')
+    || (Boolean(mentionsNormalizedToLocal)
+      && channel.participants.some((p) => p.kind !== 'user' && p.nodeId === LOCAL_NODE_ID));
 
   const allowedNodeIds = new Set<string>();
   if (origin === 'downstream') {

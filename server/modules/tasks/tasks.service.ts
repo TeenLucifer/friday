@@ -307,27 +307,90 @@ const VALID_PROJECT_EMBLEM_AVATARS = new Set([
   'badge:paldea-fighting',
   // Main Group League Emblem
   'badge:league',
-  // Legacy Poké Ball emblems (retained for backward compatibility)
+  // Poké Ball emblems (22)
   'ball:master',
   'ball:poke',
   'ball:great',
   'ball:ultra',
   'ball:premier',
+  'ball:luxury',
+  'ball:quick',
+  'ball:dusk',
+  'ball:timer',
+  'ball:dive',
+  'ball:nest',
+  'ball:repeat',
+  'ball:heal',
+  'ball:love',
+  'ball:moon',
+  'ball:fast',
+  'ball:heavy',
+  'ball:level',
+  'ball:lure',
+  'ball:friend',
+  'ball:beast',
+  'ball:dream',
+  // Evolution Stones & Power Stones (14)
+  'stone:fire',
+  'stone:water',
+  'stone:thunder',
+  'stone:leaf',
+  'stone:moon',
+  'stone:sun',
+  'stone:shiny',
+  'stone:dusk',
+  'stone:dawn',
+  'stone:ice',
+  'stone:eviolite',
+  'stone:everstone',
+  'stone:keystone',
+  'stone:tera-orb',
+  // 18 Pokémon Type Emblems (18)
+  'type:normal',
+  'type:fire',
+  'type:water',
+  'type:grass',
+  'type:electric',
+  'type:ice',
+  'type:fighting',
+  'type:poison',
+  'type:ground',
+  'type:flying',
+  'type:psychic',
+  'type:bug',
+  'type:rock',
+  'type:ghost',
+  'type:dragon',
+  'type:dark',
+  'type:steel',
+  'type:fairy',
+  // Classic Adventure Items & Berries (12)
+  'item:rare-candy',
+  'item:exp-share',
+  'item:pokedex',
+  'item:poke-flute',
+  'item:oran-berry',
+  'item:sitrus-berry',
+  'item:potion',
+  'item:lucky-egg',
+  'item:leftovers',
+  'item:silph-scope',
+  'item:rainbow-wing',
+  'item:gs-ball',
 ]);
 
 /**
  * Validates and normalizes a project / project-group custom avatar string.
- * Accepted values: `null` (reset to deterministic default gym badge),
- * any Gen 1-9 regional badge (`badge:<key>`, 82 badges + `badge:league`),
- * legacy `'ball:master|poke|great|ultra|premier'`,
- * or `'pokemon:<1..1025>'`. Throws 400 `INVALID_AVATAR` on malformed input.
+ * Accepted values: `null` (reset to default), any Gen 1-9 regional badge (`badge:<key>` + `badge:league`),
+ * Poké Ball (`ball:*`, 22), Evolution/Power Stone (`stone:*`, 14), Type (`type:*`, 18),
+ * Classic Item/Berry (`item:*`, 12), or legacy `'pokemon:<1..1025>'`. Throws 400 `INVALID_AVATAR` on malformed input.
  */
 export function normalizeProjectAvatar(raw: unknown): string | null | undefined {
   if (raw === undefined) return undefined;
   if (raw === null) return null;
   if (typeof raw !== 'string') {
     throw new AppError(
-      'Invalid avatar format. Expected null, badge:*, ball:*, or pokemon:<1..1025>',
+      'Invalid avatar format. Expected null, badge:*, ball:*, stone:*, type:*, item:*, or pokemon:<1..1025>',
       { code: 'INVALID_AVATAR', statusCode: 400 },
     );
   }
@@ -344,7 +407,7 @@ export function normalizeProjectAvatar(raw: unknown): string | null | undefined 
     }
   }
   throw new AppError(
-    `Invalid avatar "${trimmed}". Expected null, badge:*, ball:*, or pokemon:<1..1025>`,
+    `Invalid avatar "${trimmed}". Expected null, badge:*, ball:*, stone:*, type:*, item:*, or pokemon:<1..1025>`,
     { code: 'INVALID_AVATAR', statusCode: 400 },
   );
 }
@@ -1132,13 +1195,9 @@ export function createTasksService(options: TasksServiceOptions) {
     const readmePath = path.join(taskDir, 'README.md');
     const files = await listTaskFiles(taskDir);
 
-    const { sessions: hydratedSessions, backfilled } = readOptions?.skipHydration
-      ? { sessions: row.sessions, backfilled: false }
+    const { sessions: hydratedSessions } = readOptions?.skipHydration
+      ? { sessions: row.sessions }
       : hydrateSessionLabels(row.sessions);
-
-    if (backfilled) {
-      repository.updateTask(row.id, { sessions: hydratedSessions, updatedAt: row.updatedAt }, nodeId);
-    }
 
     const ptyBySession = readOptions?.ptyBySession ?? buildLivePtyBySessionMap();
     const members = safeListMembersForTask(row.id, ptyBySession, readOptions?.membersByProject);

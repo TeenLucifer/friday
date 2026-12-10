@@ -353,7 +353,10 @@ test('composerDocCodec serializes inline mention pills cleanly, deduplicates str
   };
 
   const serialized = serializeComposerDoc(doc);
-  assert.equal(serialized.content, '请 @星期五 和 @手打名字 一起看，再提醒一次 @星期五\n第二行同步 @星期五');
+  assert.equal(
+    serialized.content,
+    '请 @{agent:local:friday-mac} 和 @手打名字 一起看，再提醒一次 @{agent:local:friday-mac}\n第二行同步 @{agent:node-win:friday-win}',
+  );
   assert.deepEqual(serialized.mentionIds, ['agent:local:friday-mac', 'agent:node-win:friday-win']);
   assert.equal(serialized.hasContent, true);
 
@@ -372,7 +375,7 @@ test('composerDocCodec serializes inline mention pills cleanly, deduplicates str
     },
   ]);
   const legacySerialized = serializeComposerDoc(legacyDoc);
-  assert.equal(legacySerialized.content, '@所有人 开工');
+  assert.equal(legacySerialized.content, '@{all} 开工');
   assert.deepEqual(legacySerialized.mentionIds, ['all']);
 });
 
@@ -417,7 +420,7 @@ test('Tiptap composer supports inline multi-mention interleaving, atomic single-
   });
   assert.equal(
     mockSendMessage.mock.calls[0][0].content,
-    '先请 @星期五 看 Mac，再请 @星期五 看 Win\n顺便手打 @未选中名字',
+    '先请 @{agent:local:friday-mac} 看 Mac，再请 @{agent:node-win:friday-win} 看 Win\n顺便手打 @未选中名字',
   );
   assert.deepEqual(mockSendMessage.mock.calls[0][0].mentions, [
     'agent:local:friday-mac',
@@ -434,7 +437,7 @@ test('Tiptap composer supports inline multi-mention interleaving, atomic single-
   await waitFor(() => {
     assert.equal(mockSendMessage.mock.calls.length, 2);
   });
-  assert.equal(mockSendMessage.mock.calls[1][0].content, '@工程 1 号');
+  assert.equal(mockSendMessage.mock.calls[1][0].content, '@{agent:local:eng-1}');
   assert.deepEqual(mockSendMessage.mock.calls[1][0].mentions, ['agent:local:eng-1']);
 
   // 3. Atomic single-Backspace deletes the entire mention pill cleanly without leaving a stray `@`.

@@ -541,10 +541,19 @@ test('GroupChatChannelSidebar pins 总工作群 at top, groups mixed project gro
   assert.equal(screen.getByTestId('chat-node-toggle-node-win').getAttribute('aria-expanded'), 'false');
   assert.equal(screen.getByTestId('chat-node-unread-node-win').textContent, '6');
 
-  const archivedToggle = screen.getByTestId('chat-archived-groups-toggle');
+  // Global bottom archived section is removed; `project:old-archived` (on `node-win`) stays hidden while `node-win` is collapsed,
+  // and `local` (with 0 archived projects) renders no archived subsection.
+  assert.equal(screen.queryByTestId('chat-archived-groups-section'), null);
+  assert.equal(screen.queryByTestId('chat-node-archived-section-local'), null);
+  assert.equal(screen.queryByTestId('chat-node-archived-section-node-win'), null);
+
+  // Expanding `node-win` reveals its nested `已归档 (1)` subgroup (collapsed by default), which expands on click.
+  fireEvent.click(screen.getByTestId('chat-node-toggle-node-win'));
+  const winGroupAfterExpand = screen.getByTestId('chat-node-group-node-win');
+  const archivedToggle = within(winGroupAfterExpand).getByTestId('chat-node-archived-toggle-node-win');
   assert.equal(archivedToggle.getAttribute('aria-expanded'), 'false');
   assert.ok(archivedToggle.textContent?.includes('已归档 (1)'));
   assert.equal(screen.queryByTestId('chat-channel-item-project:old-archived'), null);
   fireEvent.click(archivedToggle);
-  assert.ok(screen.getByTestId('chat-channel-item-project:old-archived'));
+  assert.ok(within(winGroupAfterExpand).getByTestId('chat-channel-item-project:old-archived'));
 });

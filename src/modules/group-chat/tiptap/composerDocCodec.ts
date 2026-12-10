@@ -2,6 +2,7 @@ import type { JSONContent } from '@tiptap/core';
 
 import type { SelectedComposerMention } from '@/modules/group-chat/context/GroupChatContext';
 import type { MentionCandidate } from '@/modules/group-chat/GroupChatMentionMenu';
+import { formatStructuredMentionToken } from '@/modules/group-chat/structuredMentions';
 import { LOCAL_NODE_ID } from '@/shared/nodeRouting';
 
 export const FRIDAY_MENTION_NODE_NAME = 'fridayMention' as const;
@@ -176,8 +177,11 @@ export function serializeComposerDoc(doc: JSONContent | null | undefined): Seria
           selected?.displayName
           || (typeof node.attrs?.label === 'string' ? node.attrs.label.trim() : '')
           || (typeof node.attrs?.id === 'string' ? node.attrs.id.trim() : '');
-        if (rawLabel) {
-          parts.push(`@${rawLabel}`);
+        const token = selected
+          ? formatStructuredMentionToken(selected.id, rawLabel)
+          : (rawLabel ? `@${rawLabel}` : '');
+        if (token) {
+          parts.push(token);
         }
         if (selected && !seenMentionIds.has(selected.id)) {
           seenMentionIds.add(selected.id);

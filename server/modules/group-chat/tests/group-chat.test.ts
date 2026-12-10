@@ -9,7 +9,7 @@ import Database from 'better-sqlite3';
 import express from 'express';
 
 import { getOrCreateLocalDispatchToken } from '@/modules/auth/index.js';
-import { createGroupChatRepository } from '@/modules/database/index.js';
+import { createGroupChatRepository, createWorkbenchAgentsRepository } from '@/modules/database/index.js';
 import {
   buildDmWakeupPrompt,
   buildMainGroupUserMentionPrompt,
@@ -928,8 +928,40 @@ describe('group-chat coordinator: main-group owner-only wakeup, DM multi-target 
       const dispatches: DispatchManagedPtyInput[] = [];
       const boundCalls: Array<{ taskId: string; provider: string; id: string }> = [];
 
+      const agentUpdates: Array<{ id: string; sessionId?: string | null; provider?: string }> = [];
+      const mockTaskAgents = new Map<string, any>([
+        [
+          'task-fresh',
+          {
+            id: 'task-fresh',
+            nodeId: 'local',
+            name: '新任务',
+            role: '工程全栈',
+            provider: 'agy',
+            sessionId: null,
+            avatarPokemonId: 7,
+            workspaceDir: unassignedTask.taskDir,
+            launchCwd: unassignedTask.taskDir,
+            status: 'active',
+            createdAt: '2026-12-09T00:00:00.000Z',
+            updatedAt: '2026-12-09T00:00:00.000Z',
+          },
+        ],
+      ]);
       const coordinator = createGroupChatCoordinator({
-        agentsRepository: createEmptyAgentsRepo(),
+        agentsRepository: {
+          listAgents: () => [...mockTaskAgents.values()],
+          getAgent: (id: string) => mockTaskAgents.get(id) ?? null,
+          getAgentBySession: () => null,
+          updateAgent: (id: string, patch: any) => {
+            agentUpdates.push({ id, sessionId: patch.sessionId, provider: patch.provider });
+            const prev = mockTaskAgents.get(id);
+            if (!prev) return null;
+            const next = { ...prev, ...patch };
+            mockTaskAgents.set(id, next);
+            return next;
+          },
+        },
         workbenchRoot: fakeWorkbenchRoot,
         groupChatService: service,
         tasksService: {
@@ -1016,7 +1048,9 @@ describe('group-chat coordinator: main-group owner-only wakeup, DM multi-target 
       assert.equal(dispatches[0].cwd, unassignedTask.taskDir);
       assert.ok(dispatches[0].prompt.includes(dmFresh.channelId));
       assert.ok(dispatches[0].prompt.includes('无需再发客套回复'));
-      assert.ok(boundCalls.some((b) => b.taskId === 'task-fresh' && b.id === 'auto-launched-agy-sess'));
+      // SSOT (`workbench_agents`): newly bound session writes ONLY to `workbench_agents.session_id`, NEVER dual-writing `tasksService.bindSession`.
+      assert.equal(boundCalls.length, 0);
+      assert.ok(agentUpdates.some((u) => u.id === 'task-fresh' && u.sessionId === 'auto-launched-agy-sess' && u.provider === 'agy'));
 
       // 2. `_friday` DMs busy `task-busy` -> queued while running, drains once idle.
       await service.sendMessage({
@@ -7631,6 +7665,183 @@ describe('peer-equal multi-machine Fridays & strict structured mention contract'
       currentUserName = '皮卡丘老板';
       const mainSummary = service.listChannels().channels.find((c) => c.id === MAIN_GROUP_CHANNEL_ID)!;
       assert.equal(mainSummary.lastSenderName, '皮卡丘老板');
+    } finally {
+      db.close();
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('uses workbench_agents as SSOT in listLocalMembers (ignoring stale workbench_task_sessions) and synthesizes project group participants live from workbench_project_members', async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'friday-ssot-live-participants-'));
+    const db = new Database(':memory:');
+    try {
+      db.exec(GROUP_TABLES_SQL);
+      db.exec(`
+        CREATE TABLE workbench_agents (
+          id TEXT PRIMARY KEY NOT NULL,
+          node_id TEXT NOT NULL DEFAULT 'local',
+          name TEXT NOT NULL,
+          role TEXT NOT NULL DEFAULT 'general',
+          provider TEXT NOT NULL DEFAULT 'agy',
+          session_id TEXT,
+          avatar_pokemon_id INTEGER,
+          exp_tokens INTEGER NOT NULL DEFAULT 0,
+          session_token_snapshots_json TEXT NOT NULL DEFAULT '{}',
+          everstone INTEGER NOT NULL DEFAULT 0,
+          workspace_dir TEXT NOT NULL DEFAULT '',
+          launch_cwd TEXT NOT NULL DEFAULT '',
+          status TEXT NOT NULL DEFAULT 'active',
+          created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+          updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE TABLE workbench_project_members (
+          project_node_id TEXT NOT NULL DEFAULT 'local',
+          project_id TEXT NOT NULL,
+          agent_id TEXT NOT NULL,
+          agent_node_id TEXT NOT NULL DEFAULT 'local',
+          member_role TEXT NOT NULL DEFAULT 'member',
+          joined_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+          unbound_at DATETIME,
+          PRIMARY KEY (project_node_id, project_id, agent_node_id, agent_id)
+        );
+        CREATE TABLE workbench_tasks (
+          node_id TEXT NOT NULL DEFAULT 'local',
+          id TEXT NOT NULL,
+          title TEXT NOT NULL,
+          parent_id TEXT,
+          status TEXT NOT NULL DEFAULT 'in_progress',
+          PRIMARY KEY (node_id, id)
+        );
+      `);
+      const repository = createGroupChatRepository(() => db);
+      const agentsRepo = createWorkbenchAgentsRepository(() => db);
+
+      db.prepare("INSERT INTO workbench_tasks (node_id, id, title, status) VALUES ('local', 'proj-ssot', 'SSOT 重构', 'in_progress')").run();
+      agentsRepo.createAgent({
+        id: 'eng-real',
+        name: '卡咪龟',
+        role: '工程全栈',
+        provider: 'agy',
+        sessionId: 'sess-real-1',
+        avatarPokemonId: 8,
+        workspaceDir: path.join(tmpRoot, 'eng-real'),
+        launchCwd: path.join(tmpRoot, 'eng-real'),
+      });
+      agentsRepo.createAgent({
+        id: 'eng-ex',
+        name: '已解绑成员',
+        role: '工程全栈',
+        provider: 'codex',
+        sessionId: 'sess-ex-1',
+        avatarPokemonId: 25,
+        workspaceDir: path.join(tmpRoot, 'eng-ex'),
+        launchCwd: path.join(tmpRoot, 'eng-ex'),
+      });
+      agentsRepo.bindProjectMember({
+        projectId: 'proj-ssot',
+        agentId: 'eng-real',
+        memberRole: 'pm',
+      });
+      agentsRepo.bindProjectMember({
+        projectId: 'proj-ssot',
+        agentId: 'eng-ex',
+        memberRole: 'member',
+      });
+      agentsRepo.unbindProjectMember({
+        projectId: 'proj-ssot',
+        agentId: 'eng-ex',
+      });
+
+      const projTaskWithStaleSessions = makeTask('proj-ssot', 'SSOT 重构', [
+        { provider: 'agy', id: 'sess-real-1', label: '旧任务会话名' },
+        { provider: 'codex', id: 'sess-phantom-stale', label: '僵尸历史会话' },
+      ]);
+
+      const service = createGroupChatService({
+        repository,
+        agentsRepository: agentsRepo,
+        getNodeName: () => 'Mac-SSOT',
+        tasksService: {
+          readTask: async (id) => (id === 'proj-ssot' ? projTaskWithStaleSessions : null),
+          listTasksPayload: async () => ({
+            workbenchRoot: tmpRoot,
+            workbenchProjectId: 'proj-wb',
+            tasksRoot: path.join(tmpRoot, 'tasks'),
+            tasks: [projTaskWithStaleSessions],
+            availableRepos: [],
+          }),
+        },
+        listTaskPtySnapshots: () => [],
+        listAllPtySnapshots: () => [],
+      });
+
+      // 1. `listLocalMembers` MUST source people strictly from `workbench_agents` and NEVER leak `sess-phantom-stale`.
+      const localSnap = await service.listLocalMembers({ includeDone: true });
+      assert.equal(localSnap.members.some((m) => m.sessionId === 'sess-phantom-stale'), false);
+      const realMember = localSnap.members.find((m) => m.agentId === 'eng-real')!;
+      assert.ok(realMember);
+      assert.equal(realMember.sessionLabel, '卡咪龟');
+      assert.equal(realMember.taskId, 'proj-ssot');
+      assert.equal(realMember.taskTitle, 'SSOT 重构');
+      assert.equal(realMember.avatarPokemonId, 8);
+
+      // 2. Seed a project channel whose `participants_json` has stale name/avatar/session AND still contains unbound `eng-ex`.
+      const staleChannelId = 'project:aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
+      repository.upsertChannel({
+        id: staleChannelId,
+        kind: 'group',
+        title: 'SSOT 重构 · 项目群',
+        projectNodeId: 'local',
+        projectId: 'proj-ssot',
+        projectStatus: 'in_progress',
+        participants: [
+          { key: 'user:local', kind: 'user', nodeId: 'local', label: '我' },
+          {
+            key: 'session:local:proj-ssot:sess-ancient',
+            kind: 'session',
+            nodeId: 'local',
+            taskId: 'proj-ssot',
+            agentId: 'eng-real',
+            sessionId: 'sess-ancient',
+            label: '杰尼龟旧静态名',
+            avatarPokemonId: 7,
+            memberRole: 'member',
+          },
+          {
+            key: 'session:local:proj-ssot:sess-ex-1',
+            kind: 'session',
+            nodeId: 'local',
+            taskId: 'proj-ssot',
+            agentId: 'eng-ex',
+            sessionId: 'sess-ex-1',
+            label: '已解绑成员',
+            avatarPokemonId: 25,
+            memberRole: 'member',
+          },
+        ],
+      });
+
+      // Rename + change sessionId + evolve `eng-real` directly in `workbench_agents` WITHOUT updating `participants_json`.
+      agentsRepo.updateAgent('eng-real', {
+        name: '水箭龟 · 权威名',
+        sessionId: 'sess-real-2',
+        avatarPokemonId: 9,
+      });
+
+      // `listChannels()`, `getChannelWithLiveParticipants()`, and `resolveLocalProjectChannelState()` ALL reflect live SSOT!
+      const listedProj = service.listChannels().channels.find((c) => c.id === staleChannelId)!;
+      assert.equal(listedProj.participants.some((p) => p.agentId === 'eng-ex'), false);
+      const liveReal = listedProj.participants.find((p) => p.agentId === 'eng-real')!;
+      assert.equal(liveReal.label, '水箭龟 · 权威名');
+      assert.equal(liveReal.sessionId, 'sess-real-2');
+      assert.equal(liveReal.avatarPokemonId, 9);
+      assert.equal(liveReal.memberRole, 'pm');
+
+      const syncState = await service.resolveLocalProjectChannelState(repository.getChannelById(staleChannelId)!);
+      assert.equal(syncState.isActive, true);
+      assert.equal(syncState.channel.participants.some((p) => p.agentId === 'eng-ex'), false);
+      assert.equal(syncState.channel.participants.find((p) => p.agentId === 'eng-real')?.label, '水箭龟 · 权威名');
+      assert.equal(syncState.channel.participants.find((p) => p.agentId === 'eng-real')?.sessionId, 'sess-real-2');
     } finally {
       db.close();
       fs.rmSync(tmpRoot, { recursive: true, force: true });

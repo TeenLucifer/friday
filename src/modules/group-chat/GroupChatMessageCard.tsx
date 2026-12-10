@@ -37,8 +37,9 @@ import {
 import { PokeBallAvatar, PokemonAvatar, readAvatarPokemonId } from '@/modules/group-chat/GroupChatAvatar';
 import '@/modules/group-chat/groupChatMarkdown.css';
 import {
+  buildInlineMentionPlan,
   createRehypeInlineMentionsPlugin,
-  partitionInlineAndFallbackMentions,
+  escapeStructuredMentionTokensForMarkdown,
 } from '@/modules/group-chat/inlineMentionMarkdown';
 import { preprocessMathMarkdown } from '@/modules/group-chat/mathMarkdown';
 import {
@@ -48,6 +49,8 @@ import {
   USER_RESERVED_POKEMON_ID,
 } from '@/modules/group-chat/pokemonAvatars';
 import {
+  formatStructuredMentionPreview,
+  hasStructuredMentionPlaceholder,
   resolveNodeMachineBadge,
   resolveStructuredMentionBadges,
   type ResolvedStructuredMentionBadge,
@@ -420,23 +423,41 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
     return null;
   })();
 
-  const effectiveMentionContext: ResolveStructuredMentionContext = mentionContext
-    ? {
-        ...mentionContext,
-        participants: mentionContext.participants ?? groupChatContext?.activeChannel?.participants,
-        userDisplayName: mentionContext.userDisplayName ?? fallbackUserDisplayName,
-        sourceNodeId: mentionContext.sourceNodeId ?? message.nodeId,
-      }
-    : {
-        members: groupChatContext?.members,
-        participants: groupChatContext?.activeChannel?.participants,
-        agentAvatarIndex: effectiveAgentAvatarIndex,
-        nodes: groupChatContext?.memberNodes,
-        userDisplayName: fallbackUserDisplayName,
-        sourceNodeId: message.nodeId,
-      };
-  const mentionBadges = resolvedMentions
-    ?? resolveStructuredMentionBadges(message.mentions, effectiveMentionContext);
+  const activeChannelParticipants = groupChatContext?.activeChannel?.participants;
+  const contextMembers = groupChatContext?.members;
+  const contextMemberNodes = groupChatContext?.memberNodes;
+
+  const effectiveMentionContext = useMemo<ResolveStructuredMentionContext>(
+    () =>
+      mentionContext
+        ? {
+            ...mentionContext,
+            participants: mentionContext.participants ?? activeChannelParticipants,
+            userDisplayName: mentionContext.userDisplayName ?? fallbackUserDisplayName,
+            sourceNodeId: mentionContext.sourceNodeId ?? message.nodeId,
+          }
+        : {
+            members: contextMembers,
+            participants: activeChannelParticipants,
+            agentAvatarIndex: effectiveAgentAvatarIndex,
+            nodes: contextMemberNodes,
+            userDisplayName: fallbackUserDisplayName,
+            sourceNodeId: message.nodeId,
+          },
+    [
+      activeChannelParticipants,
+      contextMemberNodes,
+      contextMembers,
+      effectiveAgentAvatarIndex,
+      fallbackUserDisplayName,
+      mentionContext,
+      message.nodeId,
+    ],
+  );
+  const mentionBadges = useMemo(
+    () => resolvedMentions ?? resolveStructuredMentionBadges(message.mentions, effectiveMentionContext),
+    [effectiveMentionContext, message.mentions, resolvedMentions],
+  );
   const ownerMachineBadge = isOwner && normalizeNodeId(targetNodeId) !== LOCAL_NODE_ID
     ? resolveNodeMachineBadge(targetNodeId, message.nodeName, effectiveMentionContext.nodes)
     : null;
@@ -451,17 +472,23 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
       ? (message.conclusion ?? '')
       : message.content;
 
-  const { fallbackBadges } = useMemo(
-    () => partitionInlineAndFallbackMentions(markdownTargetForMentions, mentionBadges),
-    [markdownTargetForMentions, mentionBadges],
+  const inlineMentionPlan = useMemo(
+    () => buildInlineMentionPlan(markdownTargetForMentions, mentionBadges, effectiveMentionContext),
+    [effectiveMentionContext, markdownTargetForMentions, mentionBadges],
   );
+  const { fallbackBadges } = inlineMentionPlan;
+  const shouldApplyInlineMentions =
+    mentionBadges.length > 0 || hasStructuredMentionPlaceholder(markdownTargetForMentions);
 
   const bodyRehypePlugins = useMemo(
     () =>
-      mentionBadges.length > 0
-        ? [...(REHYPE_PLUGINS ?? []), createRehypeInlineMentionsPlugin(mentionBadges, isUser)]
+      shouldApplyInlineMentions
+        ? [
+            ...(REHYPE_PLUGINS ?? []),
+            createRehypeInlineMentionsPlugin(mentionBadges, isUser, effectiveMentionContext),
+          ]
         : REHYPE_PLUGINS,
-    [isUser, mentionBadges],
+    [effectiveMentionContext, isUser, mentionBadges, shouldApplyInlineMentions],
   );
 
   const renderStructuredMentionStrip = () => {
@@ -670,7 +697,9 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
           className="flex w-full justify-center py-0.5"
         >
           <div className="inline-flex max-w-[85%] items-center gap-1.5 rounded-full bg-muted/55 px-3 py-0.5 text-[11px] leading-snug text-muted-foreground">
-            <span className="break-words text-center">{message.content}</span>
+            <span className="break-words text-center">
+              {formatStructuredMentionPreview(message.content, effectiveMentionContext)}
+            </span>
             {timeLabel && (
               <time
                 className="font-pixel shrink-0 text-[9px] text-muted-foreground/65"
@@ -803,7 +832,7 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
               >
                 <div className={GROUP_MARKDOWN_PROSE_CLASS}>
                   <ReactMarkdown remarkPlugins={REMARK_PLUGINS} rehypePlugins={bodyRehypePlugins as never}>
-                    {preprocessMathMarkdown(message.content)}
+                    {escapeStructuredMentionTokensForMarkdown(preprocessMathMarkdown(message.content))}
                   </ReactMarkdown>
                 </div>
               </CollapsibleContent>
@@ -1011,7 +1040,7 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
                     testId="group-report-background"
                   >
                     <p className="whitespace-pre-wrap break-words text-[13px] leading-relaxed text-foreground/90">
-                      {message.background}
+                      {formatStructuredMentionPreview(message.background, effectiveMentionContext)}
                     </p>
                   </CollapsibleContent>
                 </div>
@@ -1031,7 +1060,7 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
                   >
                     <div className={GROUP_MARKDOWN_PROSE_CLASS}>
                       <ReactMarkdown remarkPlugins={REMARK_PLUGINS} rehypePlugins={bodyRehypePlugins as never}>
-                        {preprocessMathMarkdown(message.conclusion)}
+                        {escapeStructuredMentionTokensForMarkdown(preprocessMathMarkdown(message.conclusion))}
                       </ReactMarkdown>
                     </div>
                   </CollapsibleContent>

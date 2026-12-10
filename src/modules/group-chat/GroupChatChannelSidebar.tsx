@@ -50,6 +50,7 @@ import { isChannelHidden, useHiddenChannels } from '@/modules/group-chat/hiddenC
 import { usePinnedDmChannels } from '@/modules/group-chat/pinnedChannelsStore';
 import {
   buildOfflineRemoteNodeIdSet,
+  formatStructuredMentionPreview,
   isRemoteNodeOffline,
   resolveNodeMachineBadge,
 } from '@/modules/group-chat/structuredMentions';
@@ -145,6 +146,7 @@ type ChatNodeChannelGroup = {
   isRemote: boolean;
   platformBadge: string;
   channels: GroupChannelSummary[];
+  archivedChannels: GroupChannelSummary[];
   unreadCount: number;
 };
 
@@ -491,8 +493,11 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
   const [pickerQuery, setPickerQuery] = useState('');
   // Tracks which target key is currently opening a DM channel.
   const [startingKey, setStartingKey] = useState<string | null>(null);
-  // Tracks manual expansion of the bottom "已归档" section (collapsed by default).
-  const [archivedSectionExpanded, setArchivedSectionExpanded] = useState(false);
+  // Tracks manual expansion of each node's nested "已归档" subsection (collapsed by default).
+  const [archivedExpandedByNode, setArchivedExpandedByNode] = useState<Record<string, boolean>>({});
+  const toggleNodeArchivedCollapse = (nodeId: string) => {
+    setArchivedExpandedByNode((prev) => ({ ...prev, [nodeId]: !prev[nodeId] }));
+  };
   // Persisted per-node expand/collapse state matching SidebarAgentsPanel & SidebarTaskList.
   const [nodeExpandedMap, setNodeExpandedMap] = useState<Record<string, boolean>>(
     readPersistedChatNodeExpandedMap,
@@ -504,7 +509,7 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
       return next;
     });
   };
-  // Tracks activeChannelId so selecting/opening an archived project group auto-expands "已归档".
+  // Tracks activeChannelId so selecting/opening an archived project group auto-expands its owning node & nested "已归档".
   const [trackedActiveChannelId, setTrackedActiveChannelId] = useState<string | null>(null);
 
   const pickerContainerRef = useRef<HTMLDivElement | null>(null);
@@ -761,32 +766,27 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
     };
   }, [pinnedIds, pinnedSet]);
 
-  const archivedProjectGroupChannels = useMemo(() => {
-    const rawArchived = filteredChannels.filter(
-      (ch) =>
-        ch.id !== GROUP_MAIN_CHANNEL_ID
-        && isArchivedProjectChannel(ch)
-        && (ch.id === activeChannelId || Boolean(normalizedSearch) || !isChannelHidden(ch, hiddenMap)),
-    );
-    return sortChannelBucket(rawArchived);
-  }, [activeChannelId, filteredChannels, hiddenMap, normalizedSearch, sortChannelBucket]);
-
   const selectedChannel = activeChannelId
     ? channels.find((ch) => ch.id === activeChannelId)
     : undefined;
-  const activeArchivedChannelId =
-    selectedChannel && isArchivedProjectChannel(selectedChannel) ? selectedChannel.id : null;
+  const activeArchivedChannel =
+    selectedChannel && isArchivedProjectChannel(selectedChannel) ? selectedChannel : null;
+  const activeArchivedChannelId = activeArchivedChannel?.id ?? null;
 
   if (trackedActiveChannelId !== activeArchivedChannelId) {
     setTrackedActiveChannelId(activeArchivedChannelId);
-    if (activeArchivedChannelId) {
-      setArchivedSectionExpanded(true);
+    if (activeArchivedChannel) {
+      const ownerNodeId = resolveChannelOwnerNodeId(activeArchivedChannel);
+      setArchivedExpandedByNode((prev) => (prev[ownerNodeId] ? prev : { ...prev, [ownerNodeId]: true }));
+      if (nodeExpandedMap[ownerNodeId] === false) {
+        setNodeExpandedMap((prev) => {
+          const next = { ...prev, [ownerNodeId]: true };
+          writePersistedChatNodeExpandedMap(next);
+          return next;
+        });
+      }
     }
   }
-
-  const isArchivedSectionOpen =
-    archivedSectionExpanded
-    || (Boolean(normalizedSearch) && archivedProjectGroupChannels.length > 0);
 
   const nodeChannelGroups = useMemo<ChatNodeChannelGroup[]>(() => {
     const activeMixedChannels = filteredChannels.filter((ch) => {
@@ -816,21 +816,41 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
       return true;
     });
 
+    const archivedProjectChannels = filteredChannels.filter(
+      (ch) =>
+        ch.id !== GROUP_MAIN_CHANNEL_ID
+        && isArchivedProjectChannel(ch)
+        && (ch.id === activeChannelId || Boolean(normalizedSearch) || !isChannelHidden(ch, hiddenMap)),
+    );
+
     const channelsByNode = new Map<string, GroupChannelSummary[]>();
+    const archivedByNode = new Map<string, GroupChannelSummary[]>();
     const nodeNameHintById = new Map<string, string>();
+    const recordNodeNameHint = (ownerNodeId: string, ch: GroupChannelSummary) => {
+      if (nodeNameHintById.has(ownerNodeId)) return;
+      const matchingParticipant = ch.participants.find(
+        (p) => p.kind !== 'user' && normalizeNodeId(p.nodeId) === ownerNodeId && p.nodeName?.trim(),
+      );
+      if (matchingParticipant?.nodeName?.trim()) {
+        nodeNameHintById.set(ownerNodeId, matchingParticipant.nodeName.trim());
+      }
+    };
+
     for (const ch of activeMixedChannels) {
       const ownerNodeId = resolveChannelOwnerNodeId(ch);
       const bucket = channelsByNode.get(ownerNodeId);
       if (bucket) bucket.push(ch);
       else channelsByNode.set(ownerNodeId, [ch]);
-      if (!nodeNameHintById.has(ownerNodeId)) {
-        const matchingParticipant = ch.participants.find(
-          (p) => p.kind !== 'user' && normalizeNodeId(p.nodeId) === ownerNodeId && p.nodeName?.trim(),
-        );
-        if (matchingParticipant?.nodeName?.trim()) {
-          nodeNameHintById.set(ownerNodeId, matchingParticipant.nodeName.trim());
-        }
-      }
+      recordNodeNameHint(ownerNodeId, ch);
+    }
+
+    for (const ch of archivedProjectChannels) {
+      const ownerNodeId = resolveChannelOwnerNodeId(ch);
+      if (isRemoteNodeOffline(ownerNodeId, offlineRemoteNodeIds)) continue;
+      const bucket = archivedByNode.get(ownerNodeId);
+      if (bucket) bucket.push(ch);
+      else archivedByNode.set(ownerNodeId, [ch]);
+      recordNodeNameHint(ownerNodeId, ch);
     }
 
     const wbNodeById = new Map(workbenchNodes.map((n) => [normalizeNodeId(n.id), n]));
@@ -854,6 +874,11 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
         nodeIdSet.add(nid);
       }
     }
+    for (const nid of archivedByNode.keys()) {
+      if (!isRemoteNodeOffline(nid, offlineRemoteNodeIds)) {
+        nodeIdSet.add(nid);
+      }
+    }
 
     const groups: ChatNodeChannelGroup[] = Array.from(nodeIdSet).map((nodeId) => {
       const isRemote = isRemoteNodeId(nodeId);
@@ -873,16 +898,17 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
         ? formatPlatformBadge(platform, isRemote)
         : (resolveNodeMachineBadge(nodeId, label, effectiveNodes) ?? formatPlatformBadge(undefined, isRemote));
       const sortedChannels = sortChannelBucket(channelsByNode.get(nodeId) ?? []);
-      const unreadCount = sortedChannels.reduce(
-        (sum, ch) => sum + Math.max(0, ch.unreadCount || 0),
-        0,
-      );
+      const sortedArchived = sortChannelBucket(archivedByNode.get(nodeId) ?? []);
+      const unreadCount =
+        sortedChannels.reduce((sum, ch) => sum + Math.max(0, ch.unreadCount || 0), 0)
+        + sortedArchived.reduce((sum, ch) => sum + Math.max(0, ch.unreadCount || 0), 0);
       return {
         nodeId,
         label,
         isRemote,
         platformBadge,
         channels: sortedChannels,
+        archivedChannels: sortedArchived,
         unreadCount,
       };
     });
@@ -893,10 +919,11 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
     });
 
     if (normalizedSearch) {
-      return groups.filter((group) => group.channels.length > 0);
+      return groups.filter((group) => group.channels.length > 0 || group.archivedChannels.length > 0);
     }
     return groups;
   }, [
+    activeChannelId,
     agentAvatarIndex,
     effectiveNodes,
     filteredChannels,
@@ -994,15 +1021,27 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
       knownUserDisplayNames,
       members,
     );
-    const subtitle = channel.lastMessagePreview
-      ? (resolvedLastSender ? `${resolvedLastSender}: ${channel.lastMessagePreview}` : channel.lastMessagePreview)
+    const previewMentionContext = {
+      members,
+      participants: channel.participants,
+      agentAvatarIndex,
+      nodes: effectiveNodes,
+      userDisplayName: Array.from(knownUserDisplayNames)[0] ?? null,
+    };
+    const formattedLastMessagePreview = channel.lastMessagePreview
+      ? formatStructuredMentionPreview(channel.lastMessagePreview, previewMentionContext)
+      : null;
+    const subtitle = formattedLastMessagePreview
+      ? (resolvedLastSender ? `${resolvedLastSender}: ${formattedLastMessagePreview}` : formattedLastMessagePreview)
       : isMainGroup
         ? (onlineMemberCount > 0 ? `${onlineMemberCount} 位在线` : '全员协作总群')
         : isProjectGroup
           ? (projectAgentCount > 0 ? `${projectAgentCount} 位项目成员` : '项目专属群聊')
           : '暂无消息';
     const channelDraft = !isActive ? effectiveDraftsByChannel?.[channel.id] : undefined;
-    const trimmedDraftText = channelDraft?.text.trim() ?? '';
+    const trimmedDraftText = channelDraft?.text.trim()
+      ? formatStructuredMentionPreview(channelDraft.text.trim(), previewMentionContext)
+      : '';
     const hasDraftImages = (channelDraft?.pendingImages.length ?? 0) > 0;
     const hasDraftMentions = (channelDraft?.mentions.length ?? 0) > 0;
     const hasVisibleDraft = !isActive && (trimmedDraftText.length > 0 || hasDraftImages || hasDraftMentions);
@@ -1430,7 +1469,7 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
           </div>
         )}
 
-        {normalizedSearch && !mainGroupChannel && nodeChannelGroups.length === 0 && archivedProjectGroupChannels.length === 0 ? (
+        {normalizedSearch && !mainGroupChannel && nodeChannelGroups.length === 0 ? (
           <div className="flex flex-col items-center gap-1.5 px-2.5 py-6 text-center text-[11px] leading-relaxed text-muted-foreground/75">
             <PixelDinoMark className="h-7 w-auto text-muted-foreground/30" />
             <span>没有匹配的会话</span>
@@ -1439,6 +1478,9 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
           <div className="space-y-2.5">
             {nodeChannelGroups.map((group) => {
               const isExpanded = Boolean(normalizedSearch) || nodeExpandedMap[group.nodeId] !== false;
+              const isNodeArchivedOpen =
+                Boolean(archivedExpandedByNode[group.nodeId])
+                || (Boolean(normalizedSearch) && group.archivedChannels.length > 0);
               return (
                 <section
                   key={group.nodeId}
@@ -1488,12 +1530,42 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
                   </button>
 
                   {isExpanded && (
-                    group.channels.length === 0 ? (
+                    group.channels.length === 0 && group.archivedChannels.length === 0 ? (
                       <p className="px-2 py-1.5 text-[11px] text-muted-foreground/70">暂无会话</p>
                     ) : (
                       <div className="space-y-0.5">
                         {group.channels.map((channel) =>
                           renderChannelItem(channel, { hideNodeBadge: true }),
+                        )}
+                        {group.archivedChannels.length > 0 && (
+                          <div
+                            data-testid={`chat-node-archived-section-${group.nodeId}`}
+                            className="mt-1 border-t border-border/40 pt-1"
+                          >
+                            <button
+                              type="button"
+                              data-testid={`chat-node-archived-toggle-${group.nodeId}`}
+                              aria-expanded={isNodeArchivedOpen}
+                              onClick={() => toggleNodeArchivedCollapse(group.nodeId)}
+                              className="flex w-full items-center gap-1.5 rounded-md px-1.5 py-1 text-left text-[11px] font-medium text-muted-foreground transition-colors hover:bg-accent/50 hover:text-foreground"
+                            >
+                              {isNodeArchivedOpen ? (
+                                <ChevronDown className="h-3 w-3 shrink-0" />
+                              ) : (
+                                <ChevronRight className="h-3 w-3 shrink-0" />
+                              )}
+                              <span className="truncate">
+                                已归档 ({group.archivedChannels.length})
+                              </span>
+                            </button>
+                            {isNodeArchivedOpen && (
+                              <div className="mt-0.5 space-y-0.5">
+                                {group.archivedChannels.map((channel) =>
+                                  renderChannelItem(channel, { hideNodeBadge: true }),
+                                )}
+                              </div>
+                            )}
+                          </div>
                         )}
                       </div>
                     )
@@ -1502,33 +1574,6 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
               );
             })}
           </div>
-        )}
-
-        {archivedProjectGroupChannels.length > 0 && (
-          <section
-            data-testid="chat-archived-groups-section"
-            className="mt-2 border-t border-border/50 pt-2"
-          >
-            <button
-              type="button"
-              data-testid="chat-archived-groups-toggle"
-              aria-expanded={isArchivedSectionOpen}
-              onClick={() => setArchivedSectionExpanded((prev) => !prev)}
-              className="flex w-full items-center gap-1.5 rounded-md px-1.5 py-1 text-left text-[11px] font-medium text-muted-foreground transition-colors hover:bg-accent/50 hover:text-foreground"
-            >
-              {isArchivedSectionOpen ? (
-                <ChevronDown className="h-3 w-3 shrink-0" />
-              ) : (
-                <ChevronRight className="h-3 w-3 shrink-0" />
-              )}
-              <span className="truncate">已归档 ({archivedProjectGroupChannels.length})</span>
-            </button>
-            {isArchivedSectionOpen && (
-              <div className="mt-1 space-y-0.5">
-                {archivedProjectGroupChannels.map((channel) => renderChannelItem(channel))}
-              </div>
-            )}
-          </section>
         )}
       </div>
     </aside>

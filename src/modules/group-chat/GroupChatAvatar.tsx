@@ -36,6 +36,34 @@ import {
   USER_AVATAR_SRC,
   type PokemonAvatarSpec,
 } from '@/modules/group-chat/pokemonAvatars';
+import {
+  PIXEL_BALL_BY_VALUE,
+  PIXEL_BALL_OPTIONS,
+  PIXEL_ITEM_BY_VALUE,
+  PIXEL_ITEM_OPTIONS,
+  PIXEL_STONE_BY_VALUE,
+  PIXEL_STONE_OPTIONS,
+  PIXEL_TYPE_BY_VALUE,
+  PIXEL_TYPE_OPTIONS,
+  renderPixelBallSvg,
+  renderPixelItemSvg,
+  renderPixelStoneSvg,
+  renderPixelTypeSvg,
+  TOTAL_NON_POKEMON_EMBLEM_COUNT,
+  type PixelBallId,
+  type PixelBallKey,
+  type PixelBallOption,
+  type PixelItemId,
+  type PixelItemKey,
+  type PixelItemOption,
+  type PixelStoneId,
+  type PixelStoneKey,
+  type PixelStoneOption,
+  type PixelTypeId,
+  type PixelTypeKey,
+  type PixelTypeOption,
+  type ProjectEmblemCategoryKey,
+} from '@/modules/group-chat/projectEmblems';
 import { getPokemonChineseName } from '@/modules/group-chat/pokemonChineseNames';
 import { COORDINATOR_TASK_ID, isRemoteNodeId, normalizeNodeId } from '@/shared/nodeRouting';
 import type { GroupChannelParticipant, GroupChannelSummary, GroupMemberRecord } from '@/shared/types';
@@ -48,36 +76,38 @@ export {
   GYM_BADGE_REGIONS,
   KANTO_GYM_BADGE_OPTIONS,
   LEAGUE_BADGE_OPTION,
+  PIXEL_BALL_OPTIONS,
+  PIXEL_ITEM_OPTIONS,
+  PIXEL_STONE_OPTIONS,
+  PIXEL_TYPE_OPTIONS,
+  TOTAL_NON_POKEMON_EMBLEM_COUNT,
   type GymBadgeKey,
   type GymBadgeOption,
   type GymBadgeRegionGroup,
   type GymBadgeRegionKey,
+  type PixelBallId,
+  type PixelBallKey,
+  type PixelBallOption,
+  type PixelItemId,
+  type PixelItemKey,
+  type PixelItemOption,
+  type PixelStoneId,
+  type PixelStoneKey,
+  type PixelStoneOption,
+  type PixelTypeId,
+  type PixelTypeKey,
+  type PixelTypeOption,
   type ProjectBadgeId,
   type ProjectBadgeKey,
+  type ProjectEmblemCategoryKey,
 };
-
-export type PixelBallId = 'ball:master' | 'ball:poke' | 'ball:great' | 'ball:ultra' | 'ball:premier';
-
-export type PixelBallKey = 'master' | 'poke' | 'great' | 'ultra' | 'premier';
-
-export type PixelBallOption = {
-  value: PixelBallId;
-  key: PixelBallKey;
-  label: string;
-};
-
-/** 5 legacy 16x16 crispEdges pixel Poké Ball emblems retained for backward compatibility. */
-export const PIXEL_BALL_OPTIONS: readonly PixelBallOption[] = [
-  { value: 'ball:master', key: 'master', label: '大师球' },
-  { value: 'ball:poke', key: 'poke', label: '精灵球' },
-  { value: 'ball:great', key: 'great', label: '超级球' },
-  { value: 'ball:ultra', key: 'ultra', label: '高级球' },
-  { value: 'ball:premier', key: 'premier', label: '纪念球' },
-] as const;
 
 export type ParsedProjectAvatar =
   | { kind: 'badge'; value: ProjectBadgeId; badgeKey: ProjectBadgeKey; label: string }
   | { kind: 'ball'; value: PixelBallId; ballKey: PixelBallKey; label: string }
+  | { kind: 'stone'; value: PixelStoneId; stoneKey: PixelStoneKey; label: string }
+  | { kind: 'type'; value: PixelTypeId; typeKey: PixelTypeKey; label: string }
+  | { kind: 'item'; value: PixelItemId; itemKey: PixelItemKey; label: string }
   | { kind: 'pokemon'; value: `pokemon:${number}`; pokemonId: number; label: string };
 
 function normalizeProjectBadgeSeed(seed?: string | null): string {
@@ -125,13 +155,40 @@ export function parseProjectAvatar(avatar?: string | null, seed?: string | null)
         label: matchedBadge.label,
       };
     }
-    const matchedBall = PIXEL_BALL_OPTIONS.find((opt) => opt.value === trimmed);
+    const matchedBall = PIXEL_BALL_BY_VALUE.get(trimmed);
     if (matchedBall) {
       return {
         kind: 'ball',
         value: matchedBall.value,
         ballKey: matchedBall.key,
         label: matchedBall.label,
+      };
+    }
+    const matchedStone = PIXEL_STONE_BY_VALUE.get(trimmed);
+    if (matchedStone) {
+      return {
+        kind: 'stone',
+        value: matchedStone.value,
+        stoneKey: matchedStone.key,
+        label: matchedStone.label,
+      };
+    }
+    const matchedType = PIXEL_TYPE_BY_VALUE.get(trimmed);
+    if (matchedType) {
+      return {
+        kind: 'type',
+        value: matchedType.value,
+        typeKey: matchedType.key,
+        label: matchedType.label,
+      };
+    }
+    const matchedItem = PIXEL_ITEM_BY_VALUE.get(trimmed);
+    if (matchedItem) {
+      return {
+        kind: 'item',
+        value: matchedItem.value,
+        itemKey: matchedItem.key,
+        label: matchedItem.label,
       };
     }
     const pokemonMatch = /^pokemon:(\d+)$/.exec(trimmed);
@@ -392,129 +449,6 @@ export function PokemonAvatar({
         </span>
       )}
     </span>
-  );
-}
-
-// Shared 16x16 integer-grid pixel Poké Ball geometry (0..15 x 0..15).
-const BALL_OUTLINE_PATH =
-  'M5 0h6v1H5zM3 1h2v1H3zM11 1h2v1h-2zM2 2h1v1H2zM13 2h1v1h-1z'
-  + 'M1 3h1v2H1zM14 3h1v2h-1zM0 5h1v6H0zM15 5h1v6h-1z'
-  + 'M1 11h1v2H1zM14 11h1v2h-1zM2 13h1v1H2zM13 13h1v1h-1z'
-  + 'M3 14h2v1H3zM11 14h2v1h-2zM5 15h6v1H5z';
-
-const BALL_UPPER_DOME_PATH =
-  'M5 1h6v1H5zM3 2h10v1H3zM2 3h12v2H2zM1 5h14v2H1z';
-
-const BALL_DOME_HIGHLIGHT_PATH = 'M6 1h3v1H6zM7 2h2v1H7z';
-
-const BALL_BELT_PATH =
-  'M1 7h14v2H1zM7 6h2v1H7zM7 9h2v1H7z';
-
-const BALL_LOWER_BASE_PATH =
-  'M1 9h14v2H1zM2 11h12v2H2zM3 13h10v1H3zM5 14h6v1H5z';
-
-const BALL_LOWER_SHADE_PATH =
-  'M13 11h1v1h-1zM12 12h2v1h-2zM9 13h4v1H9zM5 14h6v1H5z';
-
-// Master Ball accents: twin magenta side spots + symmetrical white pixel M.
-const MASTER_BALL_SPOTS_PATH =
-  'M3 2h2v1H3zM11 2h2v1h-2zM2 3h3v1H2zM11 3h3v1h-3zM2 4h2v1H2zM12 4h2v1h-2z';
-const MASTER_BALL_SPOTS_HIGHLIGHT_PATH = 'M3 2h1v1H3zM12 2h1v1h-1z';
-const MASTER_BALL_M_EMBLEM_PATH =
-  'M5 2h1v4H5zM10 2h1v4h-1zM6 3h1v1H6zM9 3h1v1H9zM7 4h2v1H7z';
-
-// Poké Ball accent: crisp specular shine on upper-left red dome.
-const POKE_BALL_GLINT_PATH = 'M4 2h2v1H4zM3 3h2v1H3zM3 4h1v1H3z';
-
-// Great Ball accents: twin iconic crimson shoulder stripes on blue dome.
-const GREAT_BALL_STRIPES_PATH =
-  'M3 2h2v1H3zM11 2h2v1h-2zM2 3h3v1H2zM11 3h3v1h-3zM2 4h2v2H2zM12 4h2v2h-2z';
-const GREAT_BALL_STRIPES_HIGHLIGHT_PATH = 'M3 2h1v1H3zM12 2h1v1h-1z';
-
-// Ultra Ball accents: iconic golden-yellow pixel H/U band across obsidian dome.
-const ULTRA_BALL_GOLD_BAND_PATH =
-  'M5 1h6v1H5zM4 2h2v5H4zM10 2h2v5h-2z';
-const ULTRA_BALL_GOLD_HIGHLIGHT_PATH = 'M6 1h4v1H6zM4 2h1v2H4z';
-
-// Premier Ball accent: subtle cool-white upper shading to keep the pure white dome crisp against light cards.
-const PREMIER_BALL_UPPER_SHADE_PATH = 'M13 5h2v2h-2zM12 3h2v2h-2z';
-
-function renderPixelBallSvg(ballKey: PixelBallKey) {
-  if (ballKey === 'master') {
-    return (
-      <svg viewBox="0 0 16 16" shapeRendering="crispEdges" className="h-full w-full select-none" role="presentation">
-        <path d={BALL_UPPER_DOME_PATH} fill="#7e22ce" />
-        <path d={BALL_DOME_HIGHLIGHT_PATH} fill="#a855f7" />
-        <path d={MASTER_BALL_SPOTS_PATH} fill="#e11d8a" />
-        <path d={MASTER_BALL_SPOTS_HIGHLIGHT_PATH} fill="#f472b6" />
-        <path data-testid="master-ball-m-emblem" d={MASTER_BALL_M_EMBLEM_PATH} fill="#ffffff" />
-        <path d={BALL_LOWER_BASE_PATH} fill="#f8fafc" />
-        <path d={BALL_LOWER_SHADE_PATH} fill="#cbd5e1" />
-        <path d={BALL_BELT_PATH} fill="#181826" />
-        <rect x="7" y="7" width="2" height="2" fill="#f8fafc" />
-        <path d={BALL_OUTLINE_PATH} fill="#1e1b2e" />
-      </svg>
-    );
-  }
-
-  if (ballKey === 'poke') {
-    return (
-      <svg viewBox="0 0 16 16" shapeRendering="crispEdges" className="h-full w-full select-none" role="presentation">
-        <path d={BALL_UPPER_DOME_PATH} fill="#dc2626" />
-        <path d={BALL_DOME_HIGHLIGHT_PATH} fill="#ef4444" />
-        <path d={POKE_BALL_GLINT_PATH} fill="#fca5a5" />
-        <path d={BALL_LOWER_BASE_PATH} fill="#f8fafc" />
-        <path d={BALL_LOWER_SHADE_PATH} fill="#cbd5e1" />
-        <path d={BALL_BELT_PATH} fill="#181826" />
-        <rect x="7" y="7" width="2" height="2" fill="#f8fafc" />
-        <path d={BALL_OUTLINE_PATH} fill="#1e1b2e" />
-      </svg>
-    );
-  }
-
-  if (ballKey === 'great') {
-    return (
-      <svg viewBox="0 0 16 16" shapeRendering="crispEdges" className="h-full w-full select-none" role="presentation">
-        <path d={BALL_UPPER_DOME_PATH} fill="#2563eb" />
-        <path d={BALL_DOME_HIGHLIGHT_PATH} fill="#60a5fa" />
-        <path data-testid="great-ball-stripes" d={GREAT_BALL_STRIPES_PATH} fill="#dc2626" />
-        <path d={GREAT_BALL_STRIPES_HIGHLIGHT_PATH} fill="#f87171" />
-        <path d={BALL_LOWER_BASE_PATH} fill="#f8fafc" />
-        <path d={BALL_LOWER_SHADE_PATH} fill="#cbd5e1" />
-        <path d={BALL_BELT_PATH} fill="#181826" />
-        <rect x="7" y="7" width="2" height="2" fill="#f8fafc" />
-        <path d={BALL_OUTLINE_PATH} fill="#1e1b2e" />
-      </svg>
-    );
-  }
-
-  if (ballKey === 'ultra') {
-    return (
-      <svg viewBox="0 0 16 16" shapeRendering="crispEdges" className="h-full w-full select-none" role="presentation">
-        <path d={BALL_UPPER_DOME_PATH} fill="#27273a" />
-        <path d={BALL_DOME_HIGHLIGHT_PATH} fill="#3f3f5c" />
-        <path data-testid="ultra-ball-gold-band" d={ULTRA_BALL_GOLD_BAND_PATH} fill="#eab308" />
-        <path d={ULTRA_BALL_GOLD_HIGHLIGHT_PATH} fill="#fde047" />
-        <path d={BALL_LOWER_BASE_PATH} fill="#f8fafc" />
-        <path d={BALL_LOWER_SHADE_PATH} fill="#cbd5e1" />
-        <path d={BALL_BELT_PATH} fill="#181826" />
-        <rect x="7" y="7" width="2" height="2" fill="#f8fafc" />
-        <path d={BALL_OUTLINE_PATH} fill="#1e1b2e" />
-      </svg>
-    );
-  }
-
-  // Premier Ball: pure white hemispheres + crisp red equatorial belt.
-  return (
-    <svg viewBox="0 0 16 16" shapeRendering="crispEdges" className="h-full w-full select-none" role="presentation">
-      <path d={BALL_UPPER_DOME_PATH} fill="#ffffff" />
-      <path d={PREMIER_BALL_UPPER_SHADE_PATH} fill="#e2e8f0" />
-      <path d={BALL_LOWER_BASE_PATH} fill="#f8fafc" />
-      <path d={BALL_LOWER_SHADE_PATH} fill="#cbd5e1" />
-      <path d={BALL_BELT_PATH} fill="#dc2626" />
-      <rect x="7" y="7" width="2" height="2" fill="#ffffff" />
-      <path d={BALL_OUTLINE_PATH} fill="#334155" />
-    </svg>
   );
 }
 
@@ -849,6 +783,54 @@ export function ProjectAvatar({
         ) : (
           <GymBadgeArtwork key={parsed.badgeKey} badgeKey={parsed.badgeKey} label={parsed.label} />
         )}
+      </span>
+    );
+  }
+
+  if (parsed.kind === 'stone') {
+    return (
+      <span
+        aria-hidden="true"
+        data-avatar-kind="project-stone"
+        data-group-emblem={`${parsed.stoneKey}-stone`}
+        data-project-avatar={parsed.value}
+        data-avatar-archived={dimmed ? 'true' : 'false'}
+        title={label ? `${label} · ${parsed.label}` : parsed.label}
+        className={`inline-flex shrink-0 items-center justify-center transition-[filter,opacity] ${boxClassName ?? dims.box} ${dimmedClass} ${className}`}
+      >
+        {renderPixelStoneSvg(parsed.stoneKey)}
+      </span>
+    );
+  }
+
+  if (parsed.kind === 'type') {
+    return (
+      <span
+        aria-hidden="true"
+        data-avatar-kind="project-type"
+        data-group-emblem={`${parsed.typeKey}-type`}
+        data-project-avatar={parsed.value}
+        data-avatar-archived={dimmed ? 'true' : 'false'}
+        title={label ? `${label} · ${parsed.label}` : parsed.label}
+        className={`inline-flex shrink-0 items-center justify-center transition-[filter,opacity] ${boxClassName ?? dims.box} ${dimmedClass} ${className}`}
+      >
+        {renderPixelTypeSvg(parsed.typeKey)}
+      </span>
+    );
+  }
+
+  if (parsed.kind === 'item') {
+    return (
+      <span
+        aria-hidden="true"
+        data-avatar-kind="project-item"
+        data-group-emblem={`${parsed.itemKey}-item`}
+        data-project-avatar={parsed.value}
+        data-avatar-archived={dimmed ? 'true' : 'false'}
+        title={label ? `${label} · ${parsed.label}` : parsed.label}
+        className={`inline-flex shrink-0 items-center justify-center transition-[filter,opacity] ${boxClassName ?? dims.box} ${dimmedClass} ${className}`}
+      >
+        {renderPixelItemSvg(parsed.itemKey)}
       </span>
     );
   }

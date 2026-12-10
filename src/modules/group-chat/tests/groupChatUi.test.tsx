@@ -1383,19 +1383,19 @@ test('smart @ mention menu exposes Friday + all members (including offline dorma
   assert.equal(groupOptions[1].getAttribute('aria-selected'), 'true');
   pressComposerKey(textarea, { key: 'Enter' });
   assert.equal(mockSendMessage.mock.calls.length, 0);
-  assert.equal(getComposerText(textarea), '请看 @Windows训练-训练主进程 ');
+  assert.equal(getComposerText(textarea), '请看 @{node-win:win-train:sess-win} ');
   assert.equal(screen.queryByTestId('group-chat-mention-menu'), null);
   const boundPill = within(textarea).getByTestId('composer-mention-pill-node-win:win-train:sess-win');
   assert.ok(boundPill.textContent?.includes('@Windows训练-训练主进程'));
   assert.ok(boundPill.textContent?.includes('WIN'));
 
-  // Submitting sends readable inline `@displayName` content AND structured memberId in `mentions` for exact session wakeup!
+  // Submitting sends structured inline `@{<id>}` content AND structured memberId in `mentions` for exact session wakeup!
   appendComposerText(textarea, '帮忙核对一下');
   pressComposerKey(textarea, { key: 'Enter', shiftKey: false });
   await waitFor(() => {
     assert.equal(mockSendMessage.mock.calls.length, 1);
   });
-  assert.equal(mockSendMessage.mock.calls[0][0].content, '请看 @Windows训练-训练主进程 帮忙核对一下');
+  assert.equal(mockSendMessage.mock.calls[0][0].content, '请看 @{node-win:win-train:sess-win} 帮忙核对一下');
   assert.deepEqual(mockSendMessage.mock.calls[0][0].mentions, ['node-win:win-train:sess-win']);
 
   // 2. Fuzzy filter "@训练" matches both taskTitle and sessionLabel; IME Enter does not pick/submit; Esc closes menu.
@@ -4926,7 +4926,7 @@ test('ProjectAvatar renders 82 all-generation Gym Badges (PNG + 16x16 SVG fallba
       ['badge:earth', '绿色徽章'],
     ],
   );
-  assert.equal(PIXEL_BALL_OPTIONS.length, 5);
+  assert.equal(PIXEL_BALL_OPTIONS.length, 22);
 
   // Main work group ('group') always resolves to golden League Emblem (`badge:league`).
   assert.deepEqual(parseProjectAvatar(null, 'group'), {
@@ -5054,7 +5054,7 @@ test('ProjectAvatar renders 82 all-generation Gym Badges (PNG + 16x16 SVG fallba
   assert.equal(pikachuImg?.getAttribute('src'), '/avatars/pokemon/25.png');
 });
 
-test('PokemonAvatarPickerModal supports project mode (8 Kanto Gym Badges + 1025 Pokédex search + random) and pokemon-only mode', async () => {
+test('PokemonAvatarPickerModal supports project mode (non-Pokémon pixel emblem tabs + cross-category search, no Pokémon tab) and pokemon-only mode', async () => {
   const onSelectProjectAvatar = vi.fn<(avatar: string) => Promise<void>>(async () => {});
   const onCloseProject = vi.fn();
 
@@ -5072,8 +5072,10 @@ test('PokemonAvatarPickerModal supports project mode (8 Kanto Gym Badges + 1025 
   const modal = screen.getByTestId('pokemon-avatar-picker-modal');
   const badgesSection = within(modal).getByTestId('pokemon-picker-badges-section');
   assert.ok(badgesSection.textContent?.includes('关都道馆徽章'));
-  assert.ok(badgesSection.textContent?.includes('按项目自动分配道馆徽章'));
   assert.equal(within(modal).getByTestId('pokemon-picker-badge-thunder').getAttribute('aria-pressed'), 'true');
+  // Project mode no longer exposes the 1,025 Pokédex grid or random Pokémon button.
+  assert.equal(within(modal).queryByTestId('pokemon-picker-grid'), null);
+  assert.equal(within(modal).queryByTestId('pokemon-picker-random'), null);
 
   // Clicking Volcano Badge commits 'badge:volcano' and closes modal.
   fireEvent.click(within(modal).getByTestId('pokemon-picker-badge-volcano'));
@@ -5083,36 +5085,29 @@ test('PokemonAvatarPickerModal supports project mode (8 Kanto Gym Badges + 1025 
     assert.equal(onCloseProject.mock.calls.length, 1);
   });
 
-  // Search by Chinese name ('喷火龙') and pick Pokémon #6.
-  const searchInput = within(modal).getByTestId('pokemon-picker-search');
-  fireEvent.change(searchInput, { target: { value: '喷火龙' } });
-  const charizardBtn = within(modal).getByTestId('pokemon-picker-item-6');
-  assert.ok(charizardBtn.textContent?.includes('喷火龙'));
-  assert.ok(charizardBtn.textContent?.includes('#0006'));
-  fireEvent.click(charizardBtn);
+  // Switch to Poké Balls tab and pick Master Ball (`ball:master`).
+  fireEvent.click(within(modal).getByTestId('project-picker-tab-balls'));
+  const masterBallBtn = within(modal).getByTestId('pokemon-picker-ball-master');
+  assert.ok(masterBallBtn.textContent?.includes('大师球'));
+  fireEvent.click(masterBallBtn);
   await waitFor(() => {
     assert.equal(onSelectProjectAvatar.mock.calls.length, 2);
-    assert.equal(onSelectProjectAvatar.mock.calls[1]?.[0], 'pokemon:6');
+    assert.equal(onSelectProjectAvatar.mock.calls[1]?.[0], 'ball:master');
   });
 
-  // Search by #ID ('#0149') finds Dragonite.
-  fireEvent.change(searchInput, { target: { value: '#0149' } });
-  assert.ok(within(modal).getByTestId('pokemon-picker-item-149'));
-
-  // Clear search & click 「随机一只」 -> commits a valid `pokemon:<1..1025>`.
-  fireEvent.change(searchInput, { target: { value: '' } });
-  fireEvent.click(within(modal).getByTestId('pokemon-picker-random'));
+  // Cross-category search finds Fire Stone (`stone:fire`) and commits it.
+  const searchInput = within(modal).getByTestId('pokemon-picker-search');
+  fireEvent.change(searchInput, { target: { value: '火之石' } });
+  const fireStoneBtn = within(modal).getByTestId('pokemon-picker-stone-fire');
+  fireEvent.click(fireStoneBtn);
   await waitFor(() => {
     assert.equal(onSelectProjectAvatar.mock.calls.length, 3);
-    const randomVal = String(onSelectProjectAvatar.mock.calls[2]?.[0] ?? '');
-    assert.match(randomVal, /^pokemon:([1-9]\d{0,3})$/);
-    const num = Number(randomVal.slice('pokemon:'.length));
-    assert.ok(num >= 1 && num <= 1025);
+    assert.equal(onSelectProjectAvatar.mock.calls[2]?.[0], 'stone:fire');
   });
 
   unmount();
 
-  // Mode 'pokemon-only' hides the 8 gym badges section and invokes onSelectPokemon(id).
+  // Mode 'pokemon-only' hides the project emblem sections and invokes onSelectPokemon(id).
   const onSelectPokemon = vi.fn<(pokemonId: number) => Promise<void>>(async () => {});
   const onClosePokemon = vi.fn();
   render(
@@ -5125,6 +5120,7 @@ test('PokemonAvatarPickerModal supports project mode (8 Kanto Gym Badges + 1025 
     />,
   );
   assert.equal(screen.queryByTestId('pokemon-picker-badges-section'), null);
+  assert.equal(screen.queryByTestId('project-picker-category-tabs'), null);
   assert.equal(screen.getByTestId('pokemon-picker-item-25').getAttribute('aria-pressed'), 'true');
   fireEvent.click(screen.getByTestId('pokemon-picker-item-1'));
   await waitFor(() => {
@@ -8646,16 +8642,17 @@ test('moves archived project groups into default-collapsed 已归档项目群 se
   assert.equal(screen.queryByTestId(`chat-channel-archived-badge-${activeProjectId}`), null);
   assert.equal(screen.queryByTestId(`chat-channel-archived-badge-${doneProjectId}`), null);
 
-  // 2. Archived project group is tucked inside bottom `已归档 (1)`, collapsed by default.
-  const archivedToggle = screen.getByTestId('chat-archived-groups-toggle');
+  // 2. Archived project group is tucked inside its owning node's nested `已归档 (1)`, collapsed by default (no global bottom block).
+  assert.equal(screen.queryByTestId('chat-archived-groups-section'), null);
+  const archivedToggle = within(activeNodeSection).getByTestId('chat-node-archived-toggle-local');
   assert.equal(archivedToggle.getAttribute('aria-expanded'), 'false');
   assert.ok(archivedToggle.textContent?.includes('已归档 (1)'));
   assert.equal(screen.queryByTestId(`chat-channel-item-${archivedProjectId}`), null);
 
-  // 3. Searching a keyword matching the archived channel auto-expands `已归档项目群 (1)` with `已结项` badge & dimmed avatar.
+  // 3. Searching a keyword matching the archived channel auto-expands its owning node's `已归档 (1)` with `已结项` badge & dimmed avatar.
   const searchInput = screen.getByLabelText('搜索会话');
   fireEvent.change(searchInput, { target: { value: '美西独享代理' } });
-  assert.equal(archivedToggle.getAttribute('aria-expanded'), 'true');
+  assert.equal(screen.getByTestId('chat-node-archived-toggle-local').getAttribute('aria-expanded'), 'true');
   const archivedRowFromSearch = screen.getByTestId(`chat-channel-item-${archivedProjectId}`);
   assert.equal(archivedRowFromSearch.getAttribute('data-archived'), 'true');
   assert.equal(within(archivedRowFromSearch).getByTestId(`chat-channel-archived-badge-${archivedProjectId}`).textContent, '已结项');
@@ -8663,12 +8660,12 @@ test('moves archived project groups into default-collapsed 已归档项目群 se
 
   // Clearing search restores collapsed state since it was not manually expanded or selected yet.
   fireEvent.change(searchInput, { target: { value: '' } });
-  assert.equal(archivedToggle.getAttribute('aria-expanded'), 'false');
+  assert.equal(screen.getByTestId('chat-node-archived-toggle-local').getAttribute('aria-expanded'), 'false');
   assert.equal(screen.queryByTestId(`chat-channel-item-${archivedProjectId}`), null);
 
-  // 4. Clicking `已归档项目群 (1)` expands it; selecting the archived group renders `已结项` badge & dimmed avatar in chat header.
-  fireEvent.click(archivedToggle);
-  assert.equal(archivedToggle.getAttribute('aria-expanded'), 'true');
+  // 4. Clicking `已归档 (1)` expands it; selecting the archived group renders `已结项` badge & dimmed avatar in chat header.
+  fireEvent.click(screen.getByTestId('chat-node-archived-toggle-local'));
+  assert.equal(screen.getByTestId('chat-node-archived-toggle-local').getAttribute('aria-expanded'), 'true');
   const archivedRow = screen.getByTestId(`chat-channel-item-${archivedProjectId}`);
   fireEvent.click(archivedRow);
 
@@ -8697,7 +8694,7 @@ test('moves archived project groups into default-collapsed 已归档项目群 se
       onStartDm={vi.fn(async () => null)}
     />,
   );
-  assert.equal(screen.getByTestId('chat-archived-groups-toggle').getAttribute('aria-expanded'), 'false');
+  assert.equal(screen.getByTestId('chat-node-archived-toggle-local').getAttribute('aria-expanded'), 'false');
   assert.equal(screen.queryByTestId(`chat-channel-item-${archivedProjectId}`), null);
 
   rerender(
@@ -8711,7 +8708,7 @@ test('moves archived project groups into default-collapsed 已归档项目群 se
       onStartDm={vi.fn(async () => null)}
     />,
   );
-  assert.equal(screen.getByTestId('chat-archived-groups-toggle').getAttribute('aria-expanded'), 'true');
+  assert.equal(screen.getByTestId('chat-node-archived-toggle-local').getAttribute('aria-expanded'), 'true');
   const highlightedArchivedRow = screen.getByTestId(`chat-channel-item-${archivedProjectId}`);
   assert.equal(highlightedArchivedRow.getAttribute('data-active'), 'true');
 });

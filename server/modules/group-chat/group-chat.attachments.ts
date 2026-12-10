@@ -490,6 +490,8 @@ export type IngestSyncedAttachmentsOptions = {
   attachmentBlobs: GroupAttachmentSyncBlob[] | undefined;
   sourceNodeId: string;
   assetsDir?: string;
+  /** True when `attachments[].nodeId` has already been rewritten into this receiver's local perspective. */
+  attachmentsNormalizedToLocal?: boolean;
 };
 
 export type IngestSyncedAttachmentsResult = {
@@ -636,7 +638,7 @@ function rewriteSyncedImageArtifacts(
 export function ingestSyncedAttachmentsToLocalAssets(
   options: IngestSyncedAttachmentsOptions,
 ): IngestSyncedAttachmentsResult {
-  const { attachments, attachmentBlobs, sourceNodeId } = options;
+  const { attachments, attachmentBlobs, sourceNodeId, attachmentsNormalizedToLocal = false } = options;
   const incomingArtifacts = Array.isArray(options.artifacts)
     ? options.artifacts.map((item) => item.trim()).filter(Boolean)
     : [];
@@ -657,9 +659,12 @@ export function ingestSyncedAttachmentsToLocalAssets(
 
   for (const att of attachments) {
     if (att.kind === 'file') {
+      const nextNodeId = attachmentsNormalizedToLocal
+        ? (att.nodeId?.trim() || sourceNodeId)
+        : (att.nodeId === LOCAL_NODE_ID ? sourceNodeId : att.nodeId);
       result.push({
         ...att,
-        nodeId: att.nodeId === LOCAL_NODE_ID ? sourceNodeId : att.nodeId,
+        nodeId: nextNodeId,
       });
       continue;
     }
@@ -676,7 +681,9 @@ export function ingestSyncedAttachmentsToLocalAssets(
       && !safeOriginal.includes('..')
       && SUPPORTED_IMAGE_EXTENSIONS.has(safeExt),
     );
-    const normalizedNodeId = att.nodeId && att.nodeId !== LOCAL_NODE_ID ? att.nodeId : sourceNodeId;
+    const normalizedNodeId = attachmentsNormalizedToLocal
+      ? (att.nodeId?.trim() || sourceNodeId)
+      : (att.nodeId && att.nodeId !== LOCAL_NODE_ID ? att.nodeId : sourceNodeId);
 
     const blob = blobByFilename.get(rawFilename) ?? blobByFilename.get(att.filename);
     if (blob) {

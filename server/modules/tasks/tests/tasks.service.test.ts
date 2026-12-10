@@ -26,6 +26,7 @@ import {
   buildTaskAgentsTemplate,
   createTasksService,
   ensureFridayBootstrap,
+  normalizeProjectAvatar,
   normalizeRepos,
 } from '@/modules/tasks/tasks.service.js';
 
@@ -1756,5 +1757,41 @@ test('propagates authoritative projectStatus to project group channels across cl
   } finally {
     db.close();
     fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('normalizeProjectAvatar accepts expanded Poké Ball, Evolution Stone, 18 Type, and Adventure Item pixel emblems while rejecting invalid keys', () => {
+  const allowedKeys = [
+    // Expanded Poké Balls (22)
+    'ball:master', 'ball:poke', 'ball:great', 'ball:ultra', 'ball:premier',
+    'ball:luxury', 'ball:quick', 'ball:dusk', 'ball:timer', 'ball:dive',
+    'ball:nest', 'ball:repeat', 'ball:heal', 'ball:love', 'ball:moon',
+    'ball:fast', 'ball:heavy', 'ball:level', 'ball:lure', 'ball:friend',
+    'ball:beast', 'ball:dream',
+    // Evolution Stones & Power Stones (14)
+    'stone:fire', 'stone:water', 'stone:thunder', 'stone:leaf', 'stone:moon',
+    'stone:sun', 'stone:shiny', 'stone:dusk', 'stone:dawn', 'stone:ice',
+    'stone:eviolite', 'stone:everstone', 'stone:keystone', 'stone:tera-orb',
+    // 18 Types (18)
+    'type:normal', 'type:fire', 'type:water', 'type:grass', 'type:electric',
+    'type:ice', 'type:fighting', 'type:poison', 'type:ground', 'type:flying',
+    'type:psychic', 'type:bug', 'type:rock', 'type:ghost', 'type:dragon',
+    'type:dark', 'type:steel', 'type:fairy',
+    // Classic Items & Berries (12)
+    'item:rare-candy', 'item:exp-share', 'item:pokedex', 'item:poke-flute',
+    'item:oran-berry', 'item:sitrus-berry', 'item:potion', 'item:lucky-egg',
+    'item:leftovers', 'item:silph-scope', 'item:rainbow-wing', 'item:gs-ball',
+    // Existing badges & legacy pokemon:<1..1025>
+    'badge:league', 'badge:boulder', 'pokemon:25',
+  ];
+
+  for (const key of allowedKeys) {
+    assert.equal(normalizeProjectAvatar(key), key);
+  }
+  assert.equal(normalizeProjectAvatar(null), null);
+  assert.equal(normalizeProjectAvatar(''), null);
+
+  for (const invalid of ['ball:invalid', 'stone:unknown', 'type:bird', 'item:fake', 'pokemon:0', 'pokemon:1026']) {
+    assert.throws(() => normalizeProjectAvatar(invalid), { name: 'AppError' });
   }
 });

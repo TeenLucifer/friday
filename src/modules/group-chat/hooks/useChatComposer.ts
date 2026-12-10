@@ -20,7 +20,10 @@ import {
   buildMentionCandidates,
   type MentionCandidate,
 } from '@/modules/group-chat/GroupChatMentionMenu';
-import { mergeChatNodeStatuses } from '@/modules/group-chat/structuredMentions';
+import {
+  formatStructuredMentionToken,
+  mergeChatNodeStatuses,
+} from '@/modules/group-chat/structuredMentions';
 import type { SerializedComposerDoc } from '@/modules/group-chat/tiptap/composerDocCodec';
 import type { GroupChatComposerEditorHandle } from '@/modules/group-chat/tiptap/GroupChatTiptapEditor';
 import {
@@ -377,7 +380,9 @@ export function useChatComposer({
     const outgoingContent =
       trimmed
       || (mentionsSnapshot.length > 0
-        ? mentionsSnapshot.map((entry) => `@${entry.displayName}`).join(' ')
+        ? mentionsSnapshot
+            .map((entry) => formatStructuredMentionToken(entry.id, entry.displayName))
+            .join(' ')
         : '[图片]');
 
     const sent = await sendMessage(

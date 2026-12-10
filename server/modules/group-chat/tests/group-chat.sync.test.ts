@@ -9,7 +9,12 @@ import Database from 'better-sqlite3';
 import { WebSocket, WebSocketServer } from 'ws';
 
 import { createGroupChatRepository } from '@/modules/database/index.js';
-import { rewriteMentionNodePerspective } from '@/modules/group-chat/group-chat.sync.js';
+import {
+  rewriteAttachmentsNodePerspective,
+  rewriteContentInlineMentionsForPerspective,
+  rewriteMentionNodePerspective,
+  rewriteProjectChannelNodePerspective,
+} from '@/modules/group-chat/group-chat.sync.js';
 import {
   buildNodeSyncCursorId,
   buildRemoteGroupSyncWsUrl,
@@ -3186,12 +3191,13 @@ describe('group-chat multi-node /ws/group-sync', () => {
           && winService.getAssignedNodeIdOnHub() === 'node-win',
       );
 
-      // 2a. Win -> Mac upstream: Win mentions local `win-4`, remote `mac-1`, `session`, `task`, `user:local`, `all`.
+      // 2a. Win -> Mac upstream: Win mentions local `win-4`, remote `mac-1`, `session`, `task`, `user:local`, `all` (both `mentions[]` and inline `@{...}` body tokens).
       await winService.sendMessage({
         taskId: 'win-qa-1',
         agentId: 'win-qa-agent-1',
         senderName: 'Win 验收 1 号',
-        content: '@Win 算法 4 号 请复核，抄送 Mac 与全员',
+        content:
+          '@{agent:local:win-4} 请复核，抄送 @{agent:node-mac:mac-1|Mac 旧名}、@{session:local:proj-win:sess-4}、@{task:local:proj-win}、@{user:local}、@{all}，保留普通文本 @{plain-brace} 与 {local}',
         mentions: [
           'agent:local:win-4',
           'agent:node-mac:mac-1',
@@ -3203,12 +3209,16 @@ describe('group-chat multi-node /ws/group-sync', () => {
       });
 
       await waitForCondition(() =>
-        macService.readMessages({ limit: 10 }).messages.some((m) => m.content.includes('@Win 算法 4 号')),
+        macService.readMessages({ limit: 10 }).messages.some((m) => m.content.includes('请复核')),
       );
       const macUpstreamMsg = macService
         .readMessages({ limit: 10 })
-        .messages.find((m) => m.content.includes('@Win 算法 4 号'))!;
+        .messages.find((m) => m.content.includes('请复核'))!;
       assert.equal(macUpstreamMsg.agentId, 'win-qa-agent-1');
+      assert.equal(
+        macUpstreamMsg.content,
+        '@{agent:node-win:win-4} 请复核，抄送 @{agent:local:mac-1|Mac 旧名}、@{session:node-win:proj-win:sess-4}、@{task:node-win:proj-win}、@{user:local}、@{all}，保留普通文本 @{plain-brace} 与 {local}',
+      );
       assert.deepEqual(macUpstreamMsg.mentions, [
         'agent:node-win:win-4',
         'agent:local:mac-1',
@@ -3218,13 +3228,13 @@ describe('group-chat multi-node /ws/group-sync', () => {
         'all',
       ]);
 
-      // 2b. Mac -> Win downstream: Mac mentions remote `win-4`, local `mac-1`, `session`, `task`, `user:local`, `all`.
+      // 2b. Mac -> Win downstream: Mac mentions remote `win-4`, local `mac-1`, `session`, `task`, `user:local`, `all` (both `mentions[]` and inline `@{...}` body tokens).
       await macService.sendMessage({
         senderType: 'member',
         taskId: 'mac-dev-1',
         agentId: 'mac-dev-agent-1',
         senderName: 'Mac 1 号',
-        content: '@Win 算法 4 号 和 @Mac 1 号 同步进度',
+        content: '@{agent:node-win:win-4} 和 @{agent:local:mac-1} 同步进度 @{user:local} @{all} @{not_structured}',
         mentions: [
           'agent:node-win:win-4',
           'agent:local:mac-1',
@@ -3242,6 +3252,19 @@ describe('group-chat multi-node /ws/group-sync', () => {
         .readMessages({ limit: 10 })
         .messages.find((m) => m.content.includes('同步进度'))!;
       assert.equal(winDownstreamMsg.agentId, 'mac-dev-agent-1');
+      assert.equal(winDownstreamMsg.nodeId, 'node-mac');
+      assert.equal(
+        winDownstreamMsg.content,
+        '@{agent:local:win-4} 和 @{agent:node-mac:mac-1} 同步进度 @{user:local} @{all} @{not_structured}',
+      );
+      // Pure helper check: plain text without `@{` and unrelated brace expressions stay untouched.
+      assert.equal(
+        rewriteContentInlineMentionsForPerspective('plain {local} @{foo} @{agent:local:a1}', {
+          localAsNodeId: 'node-win',
+          nodeIdAsLocal: 'node-mac',
+        }),
+        'plain {local} @{foo} @{agent:node-win:a1}',
+      );
       assert.deepEqual(winDownstreamMsg.mentions, [
         'agent:local:win-4',
         'agent:node-mac:mac-1',
@@ -3250,6 +3273,79 @@ describe('group-chat multi-node /ws/group-sync', () => {
         'user:local',
         'all',
       ]);
+
+      // 3. Full cross-node perspective audit: `attachments[].nodeId`, `channel.projectNodeId`, `channel.participants[].nodeId` + `key`.
+      const rewrittenAtts = rewriteAttachmentsNodePerspective(
+        [
+          { kind: 'file', nodeId: 'local', path: 'D:\\workbench\\a.ts', name: 'a.ts' },
+          { kind: 'file', nodeId: 'node-mac', path: '/Users/dev/b.ts', name: 'b.ts' },
+          { kind: 'image', filename: 'x.png', url: '/api/assets/images/x.png', name: 'x.png', nodeId: 'local' },
+        ],
+        { localAsNodeId: 'node-win', nodeIdAsLocal: 'node-mac' },
+      )!;
+      assert.equal(rewrittenAtts[0].nodeId, 'node-win');
+      assert.equal(rewrittenAtts[1].nodeId, 'local');
+      assert.equal(rewrittenAtts[2].nodeId, 'node-win');
+
+      const macProject = macService.ensureProjectGroupChannel({
+        projectId: 'p2p-proj-mac',
+        projectTitle: 'Mac 对等项目',
+        members: [
+          { agentId: 'mac-pm', agentNodeId: 'local', taskId: 'p2p-proj-mac', sessionId: 'sess-mac-pm', name: 'Mac PM', memberRole: 'pm' },
+          { agentId: 'win-dev', agentNodeId: 'node-win', taskId: 'p2p-proj-mac', sessionId: 'sess-win-dev', name: 'Win Dev', memberRole: 'member' },
+        ],
+      });
+      await macService.sendMessage({
+        channelId: macProject.channel.id,
+        senderType: 'member',
+        taskId: 'p2p-proj-mac',
+        agentId: 'mac-pm',
+        senderName: 'Mac PM',
+        content: '检查双机文件附件视角',
+        attachments: [
+          { nodeId: 'local', path: '/Users/dev/mac-file.ts', name: 'mac-file.ts' },
+          { nodeId: 'node-win', path: 'D:\\workbench\\win-file.ts', name: 'win-file.ts' },
+        ],
+      });
+
+      await waitForCondition(() =>
+        winService.readMessages({ channelId: macProject.channel.id, limit: 10 }).messages.length === 1,
+      );
+      const winReceivedChannel = winService.repository.getChannelById(macProject.channel.id)!;
+      assert.equal(winReceivedChannel.projectNodeId, 'node-mac');
+      assert.equal(winReceivedChannel.participants.find((p) => p.agentId === 'mac-pm')?.nodeId, 'node-mac');
+      assert.equal(winReceivedChannel.participants.find((p) => p.agentId === 'mac-pm')?.key, 'session:node-mac:p2p-proj-mac:sess-mac-pm');
+      assert.equal(winReceivedChannel.participants.find((p) => p.agentId === 'win-dev')?.nodeId, 'local');
+      assert.equal(winReceivedChannel.participants.find((p) => p.agentId === 'win-dev')?.key, 'session:local:p2p-proj-mac:sess-win-dev');
+
+      const winReceivedMsg = winService.readMessages({ channelId: macProject.channel.id, limit: 10 }).messages[0]!;
+      assert.equal(winReceivedMsg.nodeId, 'node-mac');
+      assert.equal(winReceivedMsg.attachments?.find((a) => a.name === 'mac-file.ts')?.nodeId, 'node-mac');
+      assert.equal(winReceivedMsg.attachments?.find((a) => a.name === 'win-file.ts')?.nodeId, 'local');
+
+      // Pure unit check on `rewriteProjectChannelNodePerspective` for Win -> Mac upstream project channel.
+      const upstreamRewrittenCh = rewriteProjectChannelNodePerspective(
+        {
+          id: 'project:11111111-2222-4333-8444-555555555555',
+          kind: 'group',
+          title: 'Win 项目 · 项目群',
+          projectNodeId: 'local',
+          projectId: 'win-proj',
+          participants: [
+            { key: 'user:local', kind: 'user', nodeId: 'local', label: '我' },
+            { key: 'agent:local:win-1', kind: 'task', nodeId: 'local', agentId: 'win-1', taskId: 'win-proj', label: 'Win 1' },
+            { key: 'agent:node-mac:mac-1', kind: 'task', nodeId: 'node-mac', agentId: 'mac-1', taskId: 'win-proj', label: 'Mac 1' },
+          ],
+          createdAt: '2026-12-10T00:00:00.000Z',
+          updatedAt: '2026-12-10T00:00:00.000Z',
+        },
+        { localAsNodeId: 'node-win', nodeIdAsLocal: 'node-mac', localNodeName: 'Mac-Peer' },
+      )!;
+      assert.equal(upstreamRewrittenCh.projectNodeId, 'node-win');
+      assert.equal(upstreamRewrittenCh.participants.find((p) => p.agentId === 'win-1')?.nodeId, 'node-win');
+      assert.equal(upstreamRewrittenCh.participants.find((p) => p.agentId === 'win-1')?.key, 'agent:node-win:win-1');
+      assert.equal(upstreamRewrittenCh.participants.find((p) => p.agentId === 'mac-1')?.nodeId, 'local');
+      assert.equal(upstreamRewrittenCh.participants.find((p) => p.agentId === 'mac-1')?.key, 'agent:local:mac-1');
     } finally {
       macSync.stop();
       winSync.stop();

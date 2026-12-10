@@ -138,27 +138,9 @@ export type RewriteMentionNodePerspectiveOptions = {
   aliasesAsLocal?: ReadonlyArray<string | null | undefined>;
 };
 
-/**
- * Rewrites the `<nodeId>` segment of structured mention tokens across machine perspectives:
- * - `agent:<nodeId>:<agentId>`
- * - `session:<nodeId>:<taskId>:<sessionId>`
- * - `task:<nodeId>:<taskId>`
- *
- * Preserves `user:local`, `all`, and any unrecognized tokens verbatim, and performs `'local'` <-> remote
- * node swaps in a single pass so two-way mappings never double-rewrite.
- */
-export function rewriteMentionNodePerspective(
-  mention: string,
+function buildPerspectiveNodeIdMapper(
   options: RewriteMentionNodePerspectiveOptions,
-): string {
-  if (typeof mention !== 'string') return mention;
-  const trimmed = mention.trim();
-  if (!trimmed) return mention;
-  const lower = trimmed.toLowerCase();
-  if (lower === 'all' || lower === 'user:local') {
-    return mention;
-  }
-
+): ((rawNodeId: string) => string) | null {
   const cleanLocalAs = options.localAsNodeId?.trim() || '';
   const effectiveLocalAs = cleanLocalAs && cleanLocalAs.toLowerCase() !== LOCAL_NODE_ID ? cleanLocalAs : '';
 
@@ -183,10 +165,10 @@ export function rewriteMentionNodePerspective(
   }
 
   if (!effectiveLocalAs && localAliasesLower.size === 0) {
-    return mention;
+    return null;
   }
 
-  const mapNodeId = (rawNodeId: string): string => {
+  return (rawNodeId: string): string => {
     const nodeLower = rawNodeId.trim().toLowerCase();
     if (!nodeLower) return rawNodeId;
     if (nodeLower === LOCAL_NODE_ID) {
@@ -197,6 +179,33 @@ export function rewriteMentionNodePerspective(
     }
     return rawNodeId;
   };
+}
+
+/**
+ * Rewrites the `<nodeId>` segment of structured mention tokens across machine perspectives:
+ * - `agent:<nodeId>:<agentId>`
+ * - `session:<nodeId>:<taskId>:<sessionId>`
+ * - `task:<nodeId>:<taskId>`
+ *
+ * Preserves `user:local`, `all`, and any unrecognized tokens verbatim, and performs `'local'` <-> remote
+ * node swaps in a single pass so two-way mappings never double-rewrite.
+ */
+export function rewriteMentionNodePerspective(
+  mention: string,
+  options: RewriteMentionNodePerspectiveOptions,
+): string {
+  if (typeof mention !== 'string') return mention;
+  const trimmed = mention.trim();
+  if (!trimmed) return mention;
+  const lower = trimmed.toLowerCase();
+  if (lower === 'all' || lower === 'user:local') {
+    return mention;
+  }
+
+  const mapNodeId = buildPerspectiveNodeIdMapper(options);
+  if (!mapNodeId) {
+    return mention;
+  }
 
   if (lower.startsWith('agent:')) {
     const rest = trimmed.slice('agent:'.length);
@@ -235,22 +244,173 @@ export function rewriteMentionNodePerspective(
   return mention;
 }
 
-function rewriteMessageMentionsForPerspective(
+/**
+ * Rewrites `attachments[].nodeId` across machine perspectives in a single pass
+ * (covers both `file` and `image` attachments).
+ */
+export function rewriteAttachmentsNodePerspective(
+  attachments: GroupMessageAttachment[] | undefined,
+  options: RewriteMentionNodePerspectiveOptions,
+): GroupMessageAttachment[] | undefined {
+  if (!Array.isArray(attachments) || attachments.length === 0) {
+    return attachments;
+  }
+  const mapNodeId = buildPerspectiveNodeIdMapper(options);
+  if (!mapNodeId) {
+    return attachments;
+  }
+  let changed = false;
+  const nextAttachments = attachments.map((att) => {
+    const rawNodeId = att.nodeId?.trim();
+    if (!rawNodeId) return att;
+    const nextNodeId = mapNodeId(rawNodeId);
+    if (nextNodeId === rawNodeId) return att;
+    changed = true;
+    return {
+      ...att,
+      nodeId: nextNodeId,
+    };
+  });
+  return changed ? nextAttachments : attachments;
+}
+
+/**
+ * Rewrites a project channel's `projectNodeId` and non-user `participants[].nodeId` / `key`
+ * across machine perspectives in a single pass. Non-project (`dm:` / `group`) channels are returned untouched.
+ */
+export function rewriteProjectChannelNodePerspective(
+  channel: GroupChannelRecord | undefined,
+  options: RewriteMentionNodePerspectiveOptions & { localNodeName?: string; remoteNodeName?: string },
+): GroupChannelRecord | undefined {
+  if (!channel || !isProjectGroupChannelId(channel.id)) {
+    return channel;
+  }
+  const mapNodeId = buildPerspectiveNodeIdMapper(options);
+  if (!mapNodeId) {
+    return channel;
+  }
+
+  let changed = false;
+  let nextProjectNodeId = channel.projectNodeId;
+  if (typeof channel.projectNodeId === 'string' && channel.projectNodeId.trim()) {
+    const mapped = mapNodeId(channel.projectNodeId);
+    if (mapped !== channel.projectNodeId) {
+      nextProjectNodeId = mapped;
+      changed = true;
+    }
+  }
+
+  const nextParticipants = channel.participants.map((participant) => {
+    if (participant.kind === 'user') return participant;
+    const nextNodeId = mapNodeId(participant.nodeId);
+    const nextKey = rewriteMentionNodePerspective(participant.key, options);
+    const nextNodeName =
+      nextNodeId === LOCAL_NODE_ID && options.localNodeName
+        ? options.localNodeName
+        : nextNodeId !== LOCAL_NODE_ID && participant.nodeId === LOCAL_NODE_ID && options.remoteNodeName
+          ? (participant.nodeName || options.remoteNodeName)
+          : participant.nodeName;
+    if (nextNodeId === participant.nodeId && nextKey === participant.key && nextNodeName === participant.nodeName) {
+      return participant;
+    }
+    changed = true;
+    return {
+      ...participant,
+      key: nextKey,
+      nodeId: nextNodeId,
+      ...(nextNodeName ? { nodeName: nextNodeName } : {}),
+    };
+  });
+
+  if (!changed) {
+    return channel;
+  }
+  return {
+    ...channel,
+    ...(nextProjectNodeId !== undefined ? { projectNodeId: nextProjectNodeId } : {}),
+    participants: nextParticipants,
+  };
+}
+
+const INLINE_STRUCTURED_MENTION_TOKEN_REGEX = /@\{([A-Za-z0-9:._-]+)(?:\|([^}\n]+))?\}/g;
+
+/**
+ * Rewrites inline `@{<structuredId>}` (and optional `@{<structuredId>|fallbackLabel}`) body placeholders
+ * across machine perspectives using `rewriteMentionNodePerspective`, leaving plain text, `@{user:local}`,
+ * `@{all}`, and non-structured brace tokens untouched.
+ */
+export function rewriteContentInlineMentionsForPerspective(
+  content: string,
+  options: RewriteMentionNodePerspectiveOptions,
+): string {
+  if (typeof content !== 'string' || !content.includes('@{')) {
+    return content;
+  }
+  return content.replace(
+    INLINE_STRUCTURED_MENTION_TOKEN_REGEX,
+    (fullMatch, rawId: string, fallbackLabel?: string) => {
+      const rewrittenId = rewriteMentionNodePerspective(rawId, options);
+      if (rewrittenId === rawId) {
+        return fullMatch;
+      }
+      return fallbackLabel !== undefined
+        ? `@{${rewrittenId}|${fallbackLabel}}`
+        : `@{${rewrittenId}}`;
+    },
+  );
+}
+
+function rewriteMessageForPerspective(
   message: GroupMessageRecord,
   options: RewriteMentionNodePerspectiveOptions,
 ): GroupMessageRecord {
-  if (!Array.isArray(message.mentions) || message.mentions.length === 0) {
+  const mapNodeId = buildPerspectiveNodeIdMapper(options);
+  if (!mapNodeId) {
     return message;
   }
+
   let changed = false;
-  const nextMentions = message.mentions.map((mention) => {
-    const rewritten = rewriteMentionNodePerspective(mention, options);
-    if (rewritten !== mention) {
+  const nextNodeId = mapNodeId(message.nodeId);
+  if (nextNodeId !== message.nodeId) {
+    changed = true;
+  }
+
+  const nextContent = rewriteContentInlineMentionsForPerspective(message.content, options);
+  if (nextContent !== message.content) {
+    changed = true;
+  }
+
+  let nextMentions = message.mentions;
+  if (Array.isArray(message.mentions) && message.mentions.length > 0) {
+    let mentionsChanged = false;
+    const mappedMentions = message.mentions.map((mention) => {
+      const rewritten = rewriteMentionNodePerspective(mention, options);
+      if (rewritten !== mention) {
+        mentionsChanged = true;
+      }
+      return rewritten;
+    });
+    if (mentionsChanged) {
+      nextMentions = mappedMentions;
       changed = true;
     }
-    return rewritten;
-  });
-  return changed ? { ...message, mentions: nextMentions } : message;
+  }
+
+  const nextAttachments = rewriteAttachmentsNodePerspective(message.attachments, options);
+  if (nextAttachments !== message.attachments) {
+    changed = true;
+  }
+
+  if (!changed) {
+    return message;
+  }
+  return {
+    ...message,
+    nodeId: nextNodeId,
+    content: nextContent,
+    mentions: nextMentions,
+    ...(nextAttachments !== undefined ? { attachments: nextAttachments } : {}),
+  };
 }
 
 function parseRawWsJson(raw: unknown): Record<string, unknown> | null {
@@ -878,7 +1038,9 @@ export function createGroupChatSyncManager(dependencies: GroupChatSyncManagerDep
 
   const resolveChannelForSync = (channelId: string): GroupChannelRecord | undefined => {
     if (!channelId || channelId === MAIN_GROUP_CHANNEL_ID) return undefined;
-    const found = groupChatService.repository.getChannelById(channelId);
+    const found =
+      groupChatService.getChannelWithLiveParticipants?.(channelId)
+      ?? groupChatService.repository.getChannelById(channelId);
     return found && (found.kind === 'dm' || isProjectGroupChannelId(found.id)) ? found : undefined;
   };
 
@@ -918,13 +1080,16 @@ export function createGroupChatSyncManager(dependencies: GroupChatSyncManagerDep
         const attachmentBlobs = await readAttachmentBlobsForSync(message.attachments, groupChatService.getAssetsDir());
         if (ws.readyState !== WS_OPEN_STATE) return replayedCount;
         const outboundMessage = selfIdForPeer
-          ? rewriteMessageMentionsForPerspective(message, { localAsNodeId: selfIdForPeer })
+          ? rewriteMessageForPerspective(message, { localAsNodeId: selfIdForPeer })
           : message;
+        const outboundChannel = selfIdForPeer
+          ? rewriteProjectChannelNodePerspective(channel, { localAsNodeId: selfIdForPeer })
+          : channel;
         const sent = sendJson(ws, {
           type: 'message',
           remoteId: message.id,
           message: outboundMessage,
-          ...(channel ? { channel } : {}),
+          ...(outboundChannel ? { channel: outboundChannel } : {}),
           ...(attachmentBlobs.length > 0 ? { attachmentBlobs } : {}),
         });
         if (!sent) return replayedCount;
@@ -938,7 +1103,8 @@ export function createGroupChatSyncManager(dependencies: GroupChatSyncManagerDep
     return replayedCount;
   };
 
-  const syncActiveProjectChannelsToHub = async (ws: WebSocket): Promise<number> => {
+  const syncActiveProjectChannelsToHub = async (peer: InboundHubPeer): Promise<number> => {
+    const ws = peer.ws;
     if (ws.readyState !== WS_OPEN_STATE) return 0;
     let localChannels: Array<{ channel: GroupChannelRecord; isActive: boolean }> = [];
     try {
@@ -946,12 +1112,16 @@ export function createGroupChatSyncManager(dependencies: GroupChatSyncManagerDep
     } catch {
       return 0;
     }
+    const selfIdForPeer = resolveOutboundLocalMentionNodeIdForPeer(peer);
     let syncedCount = 0;
     for (const { channel, isActive } of localChannels) {
       if (ws.readyState !== WS_OPEN_STATE) break;
+      const outboundChannel = selfIdForPeer
+        ? (rewriteProjectChannelNodePerspective(channel, { localAsNodeId: selfIdForPeer }) ?? channel)
+        : channel;
       const sent = sendJson(ws, {
         type: 'channel_upsert',
-        channel,
+        channel: outboundChannel,
         ...(isActive ? {} : { onlyIfExists: true }),
       });
       if (!sent) break;
@@ -1006,7 +1176,7 @@ export function createGroupChatSyncManager(dependencies: GroupChatSyncManagerDep
         void (async () => {
           let syncedChannelCount = 0;
           try {
-            syncedChannelCount = await syncActiveProjectChannelsToHub(ws);
+            syncedChannelCount = await syncActiveProjectChannelsToHub(peer);
           } catch {
             syncedChannelCount = 0;
           }
@@ -1034,12 +1204,23 @@ export function createGroupChatSyncManager(dependencies: GroupChatSyncManagerDep
         const channel = parseSyncChannelPayload(frame.channel);
         if (!channel) return;
         const sourceNodeId = getInboundCanonicalPeerId(peer);
+        const normalizedChannel = rewriteProjectChannelNodePerspective(channel, {
+          localAsNodeId: sourceNodeId,
+          nodeIdAsLocal: [
+            resolveSelfPeerId(),
+            peer.assignedNodeId,
+            groupChatService.getAssignedNodeIdOnHub(),
+          ],
+          localNodeName: groupChatService.getNodeName(),
+          remoteNodeName: peer.hubNodeName || sourceNodeId,
+        }) ?? channel;
         groupChatService.ingestRemoteChannel({
-          channel,
+          channel: normalizedChannel,
           direction: 'downstream',
           sourceNodeId,
           sourceNodeName: peer.hubNodeName || sourceNodeId,
           onlyIfExists: frame.onlyIfExists === true,
+          perspectiveNormalizedToLocal: isProjectGroupChannelId(normalizedChannel.id),
         });
         return;
       }
@@ -1056,7 +1237,7 @@ export function createGroupChatSyncManager(dependencies: GroupChatSyncManagerDep
           ? frame.targetSessionId.trim()
           : undefined;
         const inboundSourceNodeId = getInboundCanonicalPeerId(peer);
-        const normalizedMessage = rewriteMessageMentionsForPerspective(message, {
+        const perspectiveOpts: RewriteMentionNodePerspectiveOptions = {
           localAsNodeId: inboundSourceNodeId,
           nodeIdAsLocal: [
             resolveSelfPeerId(),
@@ -1064,16 +1245,25 @@ export function createGroupChatSyncManager(dependencies: GroupChatSyncManagerDep
             groupChatService.getAssignedNodeIdOnHub(),
             targetNodeId,
           ],
-        });
+        };
+        const normalizedMessage = rewriteMessageForPerspective(message, perspectiveOpts);
+        const normalizedChannel = channel
+          ? rewriteProjectChannelNodePerspective(channel, {
+              ...perspectiveOpts,
+              localNodeName: groupChatService.getNodeName(),
+              remoteNodeName: peer.hubNodeName || inboundSourceNodeId,
+            }) ?? channel
+          : null;
         groupChatService.ingestRemoteMessage({
           message: normalizedMessage,
-          channel,
+          channel: normalizedChannel,
           direction: 'downstream',
-          sourceNodeId: 'hub',
+          sourceNodeId: inboundSourceNodeId,
           sourceNodeName: peer.hubNodeName,
           targetNodeId,
           targetSessionId,
           mentionsNormalizedToLocal: true,
+          perspectiveNormalizedToLocal: true,
           ...(attachmentBlobs.length > 0 ? { attachmentBlobs } : {}),
         });
         return;
@@ -1201,19 +1391,28 @@ export function createGroupChatSyncManager(dependencies: GroupChatSyncManagerDep
 
         const channel = parseSyncChannelPayload(frame.channel);
         const attachmentBlobs = parseSyncAttachmentBlobs(frame.attachmentBlobs);
-        const normalizedMessage = rewriteMessageMentionsForPerspective(message, {
+        const upstreamPerspective: RewriteMentionNodePerspectiveOptions = {
           localAsNodeId: entry.node.id,
           nodeIdAsLocal: resolveSelfPeerId(),
           aliasesAsLocal: ['hub'],
-        });
+        };
+        const normalizedMessage = rewriteMessageForPerspective(message, upstreamPerspective);
+        const normalizedChannel = channel
+          ? rewriteProjectChannelNodePerspective(channel, {
+              ...upstreamPerspective,
+              localNodeName: groupChatService.getNodeName(),
+              remoteNodeName: displayName,
+            }) ?? channel
+          : null;
         groupChatService.ingestRemoteMessage({
           message: normalizedMessage,
-          channel,
+          channel: normalizedChannel,
           ...(attachmentBlobs.length > 0 ? { attachmentBlobs } : {}),
           direction: 'upstream',
           sourceNodeId: entry.node.id,
           sourceNodeName: message.nodeName || displayName,
           mentionsNormalizedToLocal: true,
+          perspectiveNormalizedToLocal: true,
         });
 
         if (remoteId > 0) {
@@ -1236,12 +1435,20 @@ export function createGroupChatSyncManager(dependencies: GroupChatSyncManagerDep
           entry.node.url,
           entry.node.remoteHostname,
         );
+        const normalizedChannel = rewriteProjectChannelNodePerspective(channel, {
+          localAsNodeId: entry.node.id,
+          nodeIdAsLocal: resolveSelfPeerId(),
+          aliasesAsLocal: ['hub'],
+          localNodeName: groupChatService.getNodeName(),
+          remoteNodeName: displayName,
+        }) ?? channel;
         groupChatService.ingestRemoteChannel({
-          channel,
+          channel: normalizedChannel,
           direction: 'upstream',
           sourceNodeId: entry.node.id,
           sourceNodeName: displayName,
           onlyIfExists: frame.onlyIfExists === true,
+          perspectiveNormalizedToLocal: isProjectGroupChannelId(normalizedChannel.id),
         });
         return;
       }
@@ -1341,22 +1548,30 @@ export function createGroupChatSyncManager(dependencies: GroupChatSyncManagerDep
         .resolveLocalProjectChannelState(channel)
         .then(({ channel: resolvedChannel, isActive }) => {
           const sentPeerIds = new Set<string>();
-          const framePayload = {
-            type: 'channel_upsert',
-            channel: resolvedChannel,
-            ...(isActive ? {} : { onlyIfExists: true }),
-          };
-
           for (const peer of getActiveInboundPeersDeduplicated()) {
             const peerCanonicalId = normalizePeerIdToken(peer.peerId);
             if (peerCanonicalId) {
               sentPeerIds.add(peerCanonicalId);
             }
-            if (!sendJson(peer.ws, framePayload)) {
+            const selfIdForPeer = resolveOutboundLocalMentionNodeIdForPeer(peer);
+            const outboundChannel = selfIdForPeer
+              ? (rewriteProjectChannelNodePerspective(resolvedChannel, { localAsNodeId: selfIdForPeer }) ?? resolvedChannel)
+              : resolvedChannel;
+            if (
+              !sendJson(peer.ws, {
+                type: 'channel_upsert',
+                channel: outboundChannel,
+                ...(isActive ? {} : { onlyIfExists: true }),
+              })
+            ) {
               inboundHubPeers.delete(peer.ws);
             }
           }
 
+          const selfPeerId = resolveSelfPeerId();
+          const outboundDownstreamChannel = selfPeerId
+            ? (rewriteProjectChannelNodePerspective(resolvedChannel, { localAsNodeId: selfPeerId }) ?? resolvedChannel)
+            : resolvedChannel;
           for (const entry of outboundNodes.values()) {
             if (
               entry.state !== 'connected'
@@ -1370,7 +1585,11 @@ export function createGroupChatSyncManager(dependencies: GroupChatSyncManagerDep
             const remotePeerId = normalizePeerIdToken(getOutboundCanonicalPeerId(entry));
             if (remotePeerId && sentPeerIds.has(remotePeerId)) continue;
             if (remotePeerId) sentPeerIds.add(remotePeerId);
-            sendJson(entry.ws, framePayload);
+            sendJson(entry.ws, {
+              type: 'channel_upsert',
+              channel: outboundDownstreamChannel,
+              ...(isActive ? {} : { onlyIfExists: true }),
+            });
           }
         })
         .catch(() => undefined);
@@ -1455,14 +1674,17 @@ export function createGroupChatSyncManager(dependencies: GroupChatSyncManagerDep
               }
               const selfIdForPeer = resolveOutboundLocalMentionNodeIdForPeer(peer);
               const outboundMessage = selfIdForPeer
-                ? rewriteMessageMentionsForPerspective(message, { localAsNodeId: selfIdForPeer })
+                ? rewriteMessageForPerspective(message, { localAsNodeId: selfIdForPeer })
                 : message;
+              const outboundChannel = selfIdForPeer
+                ? rewriteProjectChannelNodePerspective(syncChannel, { localAsNodeId: selfIdForPeer })
+                : syncChannel;
               if (
                 !sendJson(ws, {
                   type: 'message',
                   remoteId: message.id,
                   message: outboundMessage,
-                  ...(syncChannel ? { channel: syncChannel } : {}),
+                  ...(outboundChannel ? { channel: outboundChannel } : {}),
                   ...(attachmentBlobs.length > 0 ? { attachmentBlobs } : {}),
                 })
               ) {
@@ -1475,8 +1697,11 @@ export function createGroupChatSyncManager(dependencies: GroupChatSyncManagerDep
           // strictly excluding the originating node and never echoing downstream messages.
           const selfPeerId = resolveSelfPeerId();
           const downstreamMessage = selfPeerId
-            ? rewriteMessageMentionsForPerspective(message, { localAsNodeId: selfPeerId })
+            ? rewriteMessageForPerspective(message, { localAsNodeId: selfPeerId })
             : message;
+          const downstreamChannel = selfPeerId
+            ? rewriteProjectChannelNodePerspective(syncChannel, { localAsNodeId: selfPeerId })
+            : syncChannel;
           for (const { nodeId, entry, isTargetNode, targetSessionId } of downstreamTargets) {
             if (entry.state !== 'connected' || !(await waitForSocketDrain(entry.ws))) {
               continue;
@@ -1484,7 +1709,7 @@ export function createGroupChatSyncManager(dependencies: GroupChatSyncManagerDep
             sendJson(entry.ws, {
               type: 'downstream_message',
               message: downstreamMessage,
-              ...(syncChannel ? { channel: syncChannel } : {}),
+              ...(downstreamChannel ? { channel: downstreamChannel } : {}),
               ...(attachmentBlobs.length > 0 ? { attachmentBlobs } : {}),
               ...(isTargetNode ? { targetNodeId: nodeId } : {}),
               ...(targetSessionId ? { targetSessionId } : {}),
