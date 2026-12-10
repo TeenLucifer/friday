@@ -13,6 +13,7 @@ import {
   DockActionsProvider,
   DockHeaderActions,
   DockWatermark,
+  getQuickJumpShortcutLabel,
   PokedexBoardDockTab,
   QuotaBoardDockTab,
 } from '@/modules/project-workspace/WorkspaceDockPanels';
@@ -893,7 +894,10 @@ test('FRIDAY pixel home watermark renders dynamic online nodes and navigates to 
     expect(within(spriteBackdrop).getByTestId('friday-home-sprite-lane-4')).toBeTruthy();
     expect(screen.getByTestId('friday-home-status').textContent).toContain('MAC · WIN ONLINE');
     expect(screen.getByTestId('friday-home-shortcuts').textContent).toContain('新建终端');
-    expect(screen.getByTestId('friday-home-shortcuts').textContent).toContain('⌘K');
+    expect(screen.getByTestId('friday-home-shortcuts').textContent).toContain(getQuickJumpShortcutLabel());
+    expect(getQuickJumpShortcutLabel('MacIntel')).toBe('⌘K');
+    expect(getQuickJumpShortcutLabel('Win32')).toBe('Ctrl+K');
+    expect(getQuickJumpShortcutLabel('Linux x86_64')).toBe('Ctrl+K');
     expect(activePanelEvents).toContain('home');
 
     // Only the 2 unified buttons exist: 聊天 / 工作台 (matching the left Activity Rail 100%).
@@ -1306,4 +1310,73 @@ test('Plain shell tab renders NodePillSwitcher toolbar, lazily keeps per-node PT
   });
   expect(localKill).toHaveBeenCalledTimes(1);
   expect(winKill).toHaveBeenCalledTimes(1);
+});
+
+test('plain shell TerminalDockPanel automatically falls back to local when the active remote machine goes offline', () => {
+  harness.nodes = [
+    { id: 'local', name: 'MacBook Air', displayName: 'MacBook Air', status: 'online', isLocal: true, platform: 'darwin' },
+    { id: 'win-1', name: 'Win工作机', displayName: 'Win工作机', status: 'online', isLocal: false, platform: 'win32' },
+  ];
+
+  const { rerender } = render(
+    <PaletteOpsProvider>
+      <WorkspaceMain
+        projects={[MAC_PROJECT]}
+        selectedProject={MAC_PROJECT}
+        selectedSession={null}
+        isMobile={false}
+        onMenuClick={vi.fn()}
+        isLoading={false}
+        onShowSettings={vi.fn()}
+        newSessionTrigger={0}
+        onProjectSelect={vi.fn()}
+        onProjectsRefresh={vi.fn()}
+        onRenameSession={vi.fn(async () => true)}
+      />
+    </PaletteOpsProvider>,
+  );
+
+  act(() => {
+    harness.registeredWorkspaceActions?.launchTaskTerminal({
+      taskId: 'task-alpha',
+      isPlainShell: true,
+      nodeId: 'local',
+    });
+  });
+
+  const plainPanelRecord = harness.dockApi?.panels.find(
+    (p) => p.component === 'terminal' && p.params?.isPlainShell === true,
+  );
+  expect(plainPanelRecord).toBeTruthy();
+  const plainPanelEl = screen.getByTestId(`dock-panel-terminal-${plainPanelRecord!.id}`);
+
+  // Switch active plain shell node to win-1.
+  fireEvent.click(within(plainPanelEl).getByTestId('shell-node-filter-win-1'));
+  expect(within(plainPanelEl).getByTestId('shell-node-pane-win-1').getAttribute('data-shell-active')).toBe('true');
+
+  // Remote node win-1 goes offline -> TerminalDockPanel must automatically switch back to local!
+  harness.nodes = [
+    { id: 'local', name: 'MacBook Air', displayName: 'MacBook Air', status: 'online', isLocal: true, platform: 'darwin' },
+    { id: 'win-1', name: 'Win工作机', displayName: 'Win工作机', status: 'offline', isLocal: false, platform: 'win32' },
+  ];
+  rerender(
+    <PaletteOpsProvider>
+      <WorkspaceMain
+        projects={[MAC_PROJECT]}
+        selectedProject={MAC_PROJECT}
+        selectedSession={null}
+        isMobile={false}
+        onMenuClick={vi.fn()}
+        isLoading={false}
+        onShowSettings={vi.fn()}
+        newSessionTrigger={0}
+        onProjectSelect={vi.fn()}
+        onProjectsRefresh={vi.fn()}
+        onRenameSession={vi.fn(async () => true)}
+      />
+    </PaletteOpsProvider>,
+  );
+
+  expect(within(plainPanelEl).getByTestId('shell-node-pane-local').getAttribute('data-shell-active')).toBe('true');
+  expect(within(plainPanelEl).queryByTestId('shell-node-pane-win-1')).toBeNull();
 });

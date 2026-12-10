@@ -95,6 +95,8 @@ export function createTasksModule(
   let syncProjectGroupChannelHandler: SyncProjectGroupChannelFn | null = null;
   let onProjectMemberNewlyBoundHandler: OnProjectMemberNewlyBoundFn | null = null;
   let selfRemoteNodeIdResolver: (() => string | null | undefined) | null = null;
+  let selfPeerIdResolver: (() => string | null | undefined) | null = null;
+  let selfNodeAliasesResolver: (() => ReadonlySet<string> | ReadonlyArray<string> | null | undefined) | null = null;
   const service = createTasksService({
     workbenchRoot,
     serverPort: options?.serverPort,
@@ -102,6 +104,8 @@ export function createTasksModule(
     getSyncProjectGroupChannel: () => syncProjectGroupChannelHandler,
     getOnProjectMemberNewlyBound: () => onProjectMemberNewlyBoundHandler,
     getSelfRemoteNodeId: () => selfRemoteNodeIdResolver?.() ?? null,
+    getSelfPeerId: () => selfPeerIdResolver?.() ?? null,
+    getSelfNodeAliases: () => selfNodeAliasesResolver?.() ?? null,
   });
   const router = createTasksRouter(service, {
     getEnsureProjectGroupChannel: () => ensureProjectGroupChannelHandler,
@@ -125,6 +129,14 @@ export function createTasksModule(
     },
     setSelfRemoteNodeIdResolver: (resolver: (() => string | null | undefined) | null) => {
       selfRemoteNodeIdResolver = resolver;
+    },
+    setSelfPeerIdResolver: (resolver: (() => string | null | undefined) | null) => {
+      selfPeerIdResolver = resolver;
+    },
+    setSelfNodeAliasesResolver: (
+      resolver: (() => ReadonlySet<string> | ReadonlyArray<string> | null | undefined) | null,
+    ) => {
+      selfNodeAliasesResolver = resolver;
     },
     ensureFridayBootstrap: () => service.ensureFridayBootstrap(),
     migrateLegacyTasksToDatabase: () => service.migrateLegacyTasksToDatabase(),

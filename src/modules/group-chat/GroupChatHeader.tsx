@@ -47,6 +47,19 @@ export type DmPersonalContextInfo = {
   label: string;
 };
 
+function extractParticipantAgentId(participant: GroupChannelParticipant): string | null {
+  const explicit = (participant as GroupChannelParticipant & { agentId?: string | null }).agentId?.trim();
+  if (explicit) return explicit;
+  const key = participant.key?.trim() || '';
+  if (key.startsWith('agent:')) {
+    const parts = key.split(':');
+    if (parts.length === 3 && parts[2]?.trim()) {
+      return parts[2].trim();
+    }
+  }
+  return null;
+}
+
 export type GroupChatHeaderProps = {
   activeChannel: GroupChannelSummary;
   activeChannelId: string;
@@ -77,7 +90,7 @@ export type GroupChatHeaderProps = {
   onOpenImSettings: () => void;
   onToggleMembersSidebar: () => void;
   onToggleChannelPin: (channelId: string) => void;
-  onOpenMessageTerminal: (target: OpenMessageTerminalTarget) => void;
+  onOpenMessageTerminal: (target: OpenMessageTerminalTarget & { agentId?: string | null }) => void;
 };
 
 /** Top channel bar for GroupChatPanel: avatar/title, project/DM quick actions, pin/members/terminal controls, and socket warning. */
@@ -353,47 +366,57 @@ export function GroupChatHeader({
             </button>
           )}
 
-          {!isGroupChannel && agentParticipants.length === 1 && agentParticipants[0].taskId && (
-            <button
-              type="button"
-              data-testid="chat-header-open-terminal"
-              title={`打开 ${channelDisplay.title} 终端 CLI`}
-              aria-label={`打开 ${channelDisplay.title} 终端 CLI`}
-              onClick={() =>
-                onOpenMessageTerminal({
-                  taskId: agentParticipants[0].taskId!,
-                  nodeId: agentParticipants[0].nodeId || LOCAL_NODE_ID,
-                  sessionId: agentParticipants[0].sessionId ?? null,
-                  label: agentParticipants[0].sessionLabel || agentParticipants[0].label || channelDisplay.title,
-                })
-              }
-              className="inline-flex h-7 shrink-0 items-center gap-1 rounded-md border border-border/65 bg-card/80 px-2 text-[11px] font-medium text-muted-foreground transition-colors hover:border-border hover:bg-accent hover:text-foreground"
-            >
-              <PixelTerminalIcon className="h-3.5 w-3.5 shrink-0" />
-              <span>终端</span>
-            </button>
-          )}
+          {!isGroupChannel && agentParticipants.length === 1 && (() => {
+            const sole = agentParticipants[0];
+            const soleAgentId = extractParticipantAgentId(sole);
+            const soleTaskId = sole.taskId?.trim() || soleAgentId || '';
+            if (!soleTaskId) return null;
+            return (
+              <button
+                type="button"
+                data-testid="chat-header-open-terminal"
+                title={`打开 ${channelDisplay.title} 终端 CLI`}
+                aria-label={`打开 ${channelDisplay.title} 终端 CLI`}
+                onClick={() =>
+                  onOpenMessageTerminal({
+                    taskId: soleTaskId,
+                    nodeId: sole.nodeId || LOCAL_NODE_ID,
+                    agentId: soleAgentId,
+                    sessionId: sole.sessionId ?? null,
+                    label: sole.sessionLabel || sole.label || channelDisplay.title,
+                  })
+                }
+                className="inline-flex h-7 shrink-0 items-center gap-1 rounded-md border border-border/65 bg-card/80 px-2 text-[11px] font-medium text-muted-foreground transition-colors hover:border-border hover:bg-accent hover:text-foreground"
+              >
+                <PixelTerminalIcon className="h-3.5 w-3.5 shrink-0" />
+                <span>终端</span>
+              </button>
+            );
+          })()}
 
           {!isGroupChannel && agentParticipants.length >= 2 && (
             <div className="flex shrink-0 items-center gap-1">
               {agentParticipants
-                .filter((participant) => Boolean(participant.taskId))
+                .filter((participant) => Boolean(participant.taskId || extractParticipantAgentId(participant)))
                 .map((participant) => {
-                  const isOwnerParticipant = participant.kind === 'owner' || participant.taskId === COORDINATOR_TASK_ID;
+                  const participantAgentId = extractParticipantAgentId(participant);
+                  const participantTaskId = participant.taskId?.trim() || participantAgentId!;
+                  const isOwnerParticipant = participant.kind === 'owner' || participantTaskId === COORDINATOR_TASK_ID;
                   const shortLabel = isOwnerParticipant
                     ? formatOwnerDisplayName(participant.sessionLabel)
-                    : participant.sessionLabel?.trim() || participant.taskTitle?.trim() || participant.label || participant.taskId!;
+                    : participant.sessionLabel?.trim() || participant.taskTitle?.trim() || participant.label || participantTaskId;
                   return (
                     <button
                       key={participant.key}
                       type="button"
-                      data-testid={`chat-header-open-terminal-${participant.taskId}-${participant.sessionId || 'task'}`}
+                      data-testid={`chat-header-open-terminal-${participantTaskId}-${participant.sessionId || 'task'}`}
                       title={`打开 ${shortLabel} 终端 CLI`}
                       aria-label={`打开 ${shortLabel} 终端 CLI`}
                       onClick={() =>
                         onOpenMessageTerminal({
-                          taskId: participant.taskId!,
+                          taskId: participantTaskId,
                           nodeId: participant.nodeId || LOCAL_NODE_ID,
+                          agentId: participantAgentId,
                           sessionId: participant.sessionId ?? null,
                           label: shortLabel,
                         })

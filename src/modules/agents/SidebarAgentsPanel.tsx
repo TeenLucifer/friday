@@ -31,7 +31,13 @@ import { useNodes } from '@/modules/nodes';
 import { useTasks } from '@/modules/tasks';
 import { useBusySessionIdSetOptional } from '@/shared/context/SessionProtectionContext';
 import { matchesAnyFuzzyField } from '@/shared/fuzzySearch';
-import { formatPlatformBadge, isRemoteNodeId, LOCAL_NODE_ID, normalizeNodeId } from '@/shared/nodeRouting';
+import {
+  formatPlatformBadge,
+  formatPlatformDisplayName,
+  isRemoteNodeId,
+  LOCAL_NODE_ID,
+  normalizeNodeId,
+} from '@/shared/nodeRouting';
 import { AppContextMenu, PixelDinoMark, PixelPlusIcon, useContextMenu } from '@/shared/ui';
 
 export type SidebarAgentsPanelProps = {
@@ -105,8 +111,8 @@ function SidebarAgentsPanel({
   const agentsCtx = useAgentsOptional();
   const groupChat = useGroupChatOptional();
   const busySessionIds = useBusySessionIdSetOptional();
-  const { nodes } = useNodes();
-  const { availableRepos, openRepoDrawer, setFocusedTask, workspaceActions } = useTasks();
+  const { nodes, onlineNodes: ctxOnlineNodes, activeNodeId } = useNodes();
+  const { availableRepos, getNodeSnapshot, openRepoDrawer, setFocusedTask, workspaceActions } = useTasks();
 
   const [createModalOpen, setCreateModalOpen] = useState(false);
   const [detailAgentKey, setDetailAgentKey] = useState<string | null>(null);
@@ -132,10 +138,14 @@ function SidebarAgentsPanel({
     prevCreateNonceRef.current = createAgentRequestNonce;
   }, [createAgentRequestNonce]);
 
-  const availableRepoNames = useMemo(
-    () => new Set(availableRepos.map((repo) => repo.name)),
-    [availableRepos],
-  );
+  const onlineNodes = useMemo(() => {
+    if (Array.isArray(ctxOnlineNodes) && ctxOnlineNodes.length > 0) {
+      return ctxOnlineNodes;
+    }
+    return nodes.filter((node) =>
+      Boolean(node.isLocal || normalizeNodeId(node.id) === LOCAL_NODE_ID || node.status === 'online'),
+    );
+  }, [ctxOnlineNodes, nodes]);
 
   const nodesById = useMemo(
     () => new Map(nodes.map((node) => [normalizeNodeId(node.id), node])),
@@ -204,6 +214,16 @@ function SidebarAgentsPanel({
     );
 
     const byNode = new Map<string, AgentRecord[]>();
+    // Initialize every online node as a department when not filtering by search,
+    // so 0-member online nodes still render with `0` + `暂无成员` (aligned with Projects & Chat).
+    if (!normalizedQuery) {
+      for (const node of onlineNodes) {
+        const nid = normalizeNodeId(node.id);
+        if (!offlineRemoteNodeIds.has(nid) && !byNode.has(nid)) {
+          byNode.set(nid, []);
+        }
+      }
+    }
     for (const agent of activeAgents) {
       const nid = normalizeNodeId(agent.nodeId);
       const bucket = byNode.get(nid) ?? [];
@@ -244,10 +264,12 @@ function SidebarAgentsPanel({
     const departments: DepartmentGroup[] = Array.from(byNode.entries()).map(([nodeId, nodeAgents]) => {
       const isRemote = isRemoteNodeId(nodeId);
       const nodeInfo = nodesById.get(nodeId);
+      const localPlatformName = formatPlatformDisplayName(nodeInfo?.platform, false);
+      const localFallbackLabel = localPlatformName === 'Local' ? '本机部门' : `本机部门 · ${localPlatformName}`;
       const label =
         nodeInfo?.displayName?.trim()
         || nodeAgents.find((a) => a.nodeName?.trim())?.nodeName?.trim()
-        || (isRemote ? nodeId : '本机部门 · Mac');
+        || (isRemote ? nodeId : localFallbackLabel);
 
       const roleMap = new Map<string, AgentRecord[]>();
       for (const agent of nodeAgents) {
@@ -288,7 +310,7 @@ function SidebarAgentsPanel({
 
     return departments;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [agentsCtx?.agents, busySessionIds, nodesById, normalizedQuery, offlineRemoteNodeIds, templateSortOrderByRole]);
+  }, [agentsCtx?.agents, busySessionIds, nodesById, normalizedQuery, offlineRemoteNodeIds, onlineNodes, templateSortOrderByRole]);
 
   const archivedAgents = useMemo(
     () =>
@@ -321,7 +343,9 @@ function SidebarAgentsPanel({
     const activeProject = (agent.projects ?? []).find((proj) => proj.projectStatus !== 'archived')
       ?? agent.projects?.[0];
     const targetCwd = agent.launchCwd || agent.workspaceDir;
-    const inferredRepo = inferRepoNameFromCwd(targetCwd, availableRepoNames);
+    const nodeRepos = getNodeSnapshot?.(normalizedNode)?.availableRepos
+      ?? (normalizedNode === normalizeNodeId(activeNodeId) ? availableRepos : []);
+    const inferredRepo = inferRepoNameFromCwd(targetCwd, new Set(nodeRepos.map((repo) => repo.name)));
     const provider = toAgentProvider(agent.provider);
     const taskId = agent.id === '_friday' || agent.role === '总控'
       ? '_friday'
@@ -530,7 +554,15 @@ function SidebarAgentsPanel({
 
                   {isExpanded && (
                     <div className="space-y-2.5 pl-1">
-                      {dept.roleGroups.map(([roleName, roleAgents]) => (
+                      {dept.roleGroups.length === 0 ? (
+                        <p
+                          data-testid={`agents-dept-empty-${dept.nodeId}`}
+                          className="px-2 py-1.5 text-[11px] text-muted-foreground/70"
+                        >
+                          暂无成员
+                        </p>
+                      ) : (
+                        dept.roleGroups.map(([roleName, roleAgents]) => (
                         <div
                           key={`${dept.nodeId}:${roleName}`}
                           data-testid={`agents-role-group-${dept.nodeId}-${roleName}`}
@@ -654,7 +686,8 @@ function SidebarAgentsPanel({
                             })}
                           </div>
                         </div>
-                      ))}
+                        ))
+                      )}
                     </div>
                   )}
                 </section>

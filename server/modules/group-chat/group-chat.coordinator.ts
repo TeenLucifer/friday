@@ -2,6 +2,7 @@ import fsSync from 'node:fs';
 import path from 'node:path';
 
 import {
+  sessionsDb,
   workbenchAgentsDb,
   type WorkbenchAgentsRepository,
 } from '@/modules/database/index.js';
@@ -139,6 +140,7 @@ export type GroupChatCoordinatorDependencies = {
     & Partial<Pick<WorkbenchAgentsRepository, 'listAgents' | 'getAgentBySession'>>;
   broadcastAgentsUpdated?: (agentId: string) => void;
   resolveProviderSessionId?: (sessionId: string, provider: string) => string | null | undefined;
+  resolveSessionProvider?: (sessionId: string) => string | null | undefined;
   dispatchPty?: (input: DispatchManagedPtyInput) => DispatchManagedPtyResult;
   getPtySnapshot?: (options: {
     taskId?: string | null;
@@ -281,6 +283,7 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
       }
     },
     resolveProviderSessionId = (sessionId) => sessionId,
+    resolveSessionProvider,
     dispatchPty = (input) => dispatchManagedPtySession(input, { resolveProviderSessionId }),
     nudgePtyEnter = nudgeManagedPtyEnter,
     listTaskPtySnapshots = listManagedPtySnapshotsForTask,
@@ -334,6 +337,25 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
       return agentsRepository.listAgents?.({ includeArchived: false }) ?? [];
     } catch {
       return [];
+    }
+  };
+
+  const safeResolveSessionProvider = (sessionId?: string | null): DispatchProvider | null => {
+    const cleanId = sessionId?.trim();
+    if (!cleanId) return null;
+    try {
+      if (resolveSessionProvider) {
+        const resolved = resolveSessionProvider(cleanId)?.trim();
+        return isDispatchProvider(resolved) ? resolved : null;
+      }
+      const row =
+        sessionsDb.getSessionById(cleanId)
+        ?? sessionsDb.getSessionByProviderSessionId(cleanId);
+      const provider = row?.provider?.trim();
+      return isDispatchProvider(provider) ? provider : null;
+    } catch {
+      // Isolated group-chat unit tests may not initialize SQLite `sessions`.
+      return null;
     }
   };
 
@@ -569,11 +591,34 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
   ): Promise<OwnerWakeupResult> => {
     const rawPinnedSession = pinnedSessionId?.trim() || undefined;
     const cleanAgentId = agentId?.trim() || undefined;
-    const agentRecord = cleanAgentId ? safeGetAgent(cleanAgentId) : null;
     const effectiveRawPinnedSession =
       rawPinnedSession && !clearedInvalidSessionIds.has(rawPinnedSession.toLowerCase())
         ? rawPinnedSession
         : undefined;
+    const resolveAgentRecordForWakeup = (): CoordinatorAgentRecord | null => {
+      if (cleanAgentId) {
+        const direct = safeGetAgent(cleanAgentId);
+        if (direct) return direct;
+      }
+      const localAgents = safeListLocalAgents();
+      if (effectiveRawPinnedSession) {
+        const pinnedLower = effectiveRawPinnedSession.toLowerCase();
+        const bySession = localAgents.find(
+          (agent) => agent.sessionId?.trim().toLowerCase() === pinnedLower,
+        );
+        if (bySession) return bySession;
+      }
+      if (taskId === OWNER_TASK_ID) {
+        const localCoords = localAgents.filter((agent) =>
+          isCoordinatorAgentId(agent.id, { role: agent.role, nodeId: LOCAL_NODE_ID }),
+        );
+        return localCoords.find((a) => a.id === OWNER_TASK_ID || a.id.endsWith('-high'))
+          ?? localCoords[0]
+          ?? null;
+      }
+      return null;
+    };
+    const agentRecord = resolveAgentRecordForWakeup();
     const cleanPinnedSession = effectiveRawPinnedSession || agentRecord?.sessionId?.trim() || undefined;
     const wakeKey = buildWakeTargetKey(taskId, effectiveRawPinnedSession, cleanAgentId);
 
@@ -610,7 +655,7 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
           }
         }
       }
-      if (candidateChannels.length === 0 && taskId === OWNER_TASK_ID && !cleanPinnedSession && !cleanAgentId) {
+      if (candidateChannels.length === 0 && taskId === OWNER_TASK_ID && !effectiveRawPinnedSession && !cleanAgentId) {
         candidateChannels.push(MAIN_GROUP_CHANNEL_ID);
       }
 
@@ -852,18 +897,35 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
       // project member's live PTY or bound session under the same `taskId`!
       const isUnboundAgentLaunch = Boolean(cleanAgentId && !cleanPinnedSession);
       const taskSessions = task?.sessions ?? [];
-      const fallbackAgentSessions = !task && cleanPinnedSession && isDispatchProvider(agentRecord?.provider)
-        ? [{ id: cleanPinnedSession, provider: agentRecord.provider }]
-        : [];
-      const knownSessions = taskSessions.length > 0 ? taskSessions : fallbackAgentSessions;
-      const allTaskSnapshots = isUnboundAgentLaunch ? [] : listTaskPtySnapshots(taskId, knownSessions);
-      const relevantSnapshots = isUnboundAgentLaunch
-        ? []
-        : cleanPinnedSession
-          ? allTaskSnapshots.filter(
-              (snapshot) => snapshot.sessionId?.toLowerCase() === cleanPinnedSession.toLowerCase(),
-            )
-          : allTaskSnapshots;
+      const knownSessions = [...taskSessions];
+      if (
+        cleanPinnedSession
+        && isDispatchProvider(agentRecord?.provider)
+        && !knownSessions.some((session) => session.id.toLowerCase() === cleanPinnedSession.toLowerCase())
+      ) {
+        knownSessions.push({ id: cleanPinnedSession, provider: agentRecord.provider });
+      }
+      const relevantSnapshots: ManagedPtyStatusSnapshot[] = [];
+      if (!isUnboundAgentLaunch) {
+        const seenPtyKeys = new Set<string>();
+        const pushUniqueSnapshots = (snapshots: readonly ManagedPtyStatusSnapshot[]) => {
+          for (const snapshot of snapshots) {
+            if (cleanPinnedSession && snapshot.sessionId?.toLowerCase() !== cleanPinnedSession.toLowerCase()) {
+              continue;
+            }
+            const dedupeKey = snapshot.ptyKey || `${snapshot.taskId ?? ''}:${snapshot.provider}:${snapshot.sessionId ?? ''}`;
+            if (seenPtyKeys.has(dedupeKey)) continue;
+            seenPtyKeys.add(dedupeKey);
+            relevantSnapshots.push(snapshot);
+          }
+        };
+        pushUniqueSnapshots(listTaskPtySnapshots(taskId, knownSessions));
+        if (cleanPinnedSession && !relevantSnapshots.some((snapshot) => snapshot.alive)) {
+          // Fallback scan across ALL managed PTYs by exact sessionId so a browser-opened live terminal
+          // (which may lack a `taskId` tag) is 100% matched and reused instead of spawning a new process.
+          pushUniqueSnapshots(listAllPtySnapshots());
+        }
+      }
 
       // Defer wakeup whenever the targeted PTY (or task for task-level DM) is mid-turn or user is typing.
       const busyOrTypingSnapshot = relevantSnapshots.find(
@@ -898,11 +960,15 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
       const isMainGroupPinnedOwner =
         selectedChannelId === MAIN_GROUP_CHANNEL_ID && taskId === OWNER_TASK_ID && Boolean(cleanPinnedSession || cleanAgentId);
       const agentDefaultProvider = isDispatchProvider(agentRecord?.provider) ? agentRecord.provider : null;
+      const dbSessionProvider = !isUnboundAgentLaunch && cleanPinnedSession
+        ? safeResolveSessionProvider(cleanPinnedSession)
+        : null;
       const targetProvider: DispatchProvider | null = idleLiveSnapshot && isDispatchProvider(idleLiveSnapshot.provider)
         ? idleLiveSnapshot.provider
         : boundSession && isDispatchProvider(boundSession.provider)
           ? boundSession.provider
           : agentDefaultProvider
+            ?? dbSessionProvider
             ?? (isDmChannel || isProjectGroupChannel || isMainGroupMemberMention || isMainGroupPinnedOwner ? 'agy' : null);
       const targetSessionId = isUnboundAgentLaunch
         ? undefined
@@ -1307,12 +1373,15 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
         )
       : undefined;
     const agentDefaultProvider = isDispatchProvider(agentRecord?.provider) ? agentRecord.provider : null;
+    const dbSessionProvider = !isUnboundAgentLaunch && pinnedSessionId
+      ? safeResolveSessionProvider(pinnedSessionId)
+      : null;
     const targetProvider: DispatchProvider =
       idleLiveSnapshot && isDispatchProvider(idleLiveSnapshot.provider)
         ? idleLiveSnapshot.provider
         : boundSession && isDispatchProvider(boundSession.provider)
           ? boundSession.provider
-          : agentDefaultProvider ?? 'agy';
+          : agentDefaultProvider ?? dbSessionProvider ?? 'agy';
     const targetSessionId = isUnboundAgentLaunch ? undefined : pinnedSessionId;
     const dispatchTaskId = idleLiveSnapshot?.taskId?.trim() || cleanProjectId;
     const prompt = buildProjectOnboardingPrompt({
@@ -1786,10 +1855,10 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
             channel,
             origin: meta.origin,
             assignedNodeIdOnHub: groupChatService.getAssignedNodeIdOnHub(),
+            selfNodeAliases: groupChatService.getSelfNodeAliases?.(),
             targetNodeId: meta.targetNodeId,
             mentionsNormalizedToLocal: meta.mentionsNormalizedToLocal,
             resolveAgentSessionId: (agentId) => safeGetAgent(agentId)?.sessionId ?? null,
-            hasLocalAgent: (agentId) => Boolean(safeGetAgent(agentId)),
           });
           if (targets.length === 0) {
             return;

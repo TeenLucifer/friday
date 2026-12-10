@@ -27,6 +27,7 @@ import type {
 const DEFAULT_CACHE_TTL_MS = 3 * 60 * 1000;
 const DEFAULT_COLLECTOR_TIMEOUT_MS = 8_000;
 const DEFAULT_REMOTE_TIMEOUT_MS = 10_000;
+const DEFAULT_OFFLINE_REMOTE_TIMEOUT_MS = 2_000;
 
 const PROVIDER_SORT_ORDER: Record<QuotaProviderId, number> = {
   agy: 0,
@@ -35,10 +36,12 @@ const PROVIDER_SORT_ORDER: Record<QuotaProviderId, number> = {
 };
 
 export type QuotaServiceOptions = {
-  nodesService?: Pick<NodesService, 'listStoredRemoteNodes'>;
+  nodesService?: Pick<NodesService, 'listStoredRemoteNodes'>
+    & Partial<Pick<NodesService, 'onNodesChanged' | 'onNodeStatusChanged' | 'getLastKnownStatus'>>;
   cacheTtlMs?: number;
   collectorTimeoutMs?: number;
   remoteTimeoutMs?: number;
+  offlineRemoteTimeoutMs?: number;
   homeDir?: string;
   getLocalNodeName?: () => string;
   getLocalPlatform?: () => string;
@@ -167,6 +170,7 @@ export function createQuotaService(options: QuotaServiceOptions = {}) {
   const cacheTtlMs = options.cacheTtlMs ?? DEFAULT_CACHE_TTL_MS;
   const collectorTimeoutMs = options.collectorTimeoutMs ?? DEFAULT_COLLECTOR_TIMEOUT_MS;
   const remoteTimeoutMs = options.remoteTimeoutMs ?? DEFAULT_REMOTE_TIMEOUT_MS;
+  const offlineRemoteTimeoutMs = options.offlineRemoteTimeoutMs ?? DEFAULT_OFFLINE_REMOTE_TIMEOUT_MS;
   const resolveNow = options.now ?? (() => new Date());
   const resolveLocalNodeName = options.getLocalNodeName ?? (() => getLocalMachineName());
   const resolveLocalPlatform = options.getLocalPlatform ?? (() => process.platform);
@@ -174,6 +178,12 @@ export function createQuotaService(options: QuotaServiceOptions = {}) {
 
   const cache = new Map<QuotaScope, CacheEntry>();
   const inFlight = new Map<string, Promise<QuotaResponse>>();
+
+  const invalidateAllScopeCache = (): void => {
+    cache.delete('all');
+  };
+  const unsubscribeNodesChanged = options.nodesService?.onNodesChanged?.(invalidateAllScopeCache) ?? null;
+  const unsubscribeNodeStatusChanged = options.nodesService?.onNodeStatusChanged?.(invalidateAllScopeCache) ?? null;
 
   async function runLocalCollectors(): Promise<ProviderQuotaSnapshot[]> {
     const ctx: QuotaCollectorContext = {
@@ -219,8 +229,12 @@ export function createQuotaService(options: QuotaServiceOptions = {}) {
   ): Promise<ProviderQuotaSnapshot[]> {
     const baseUrl = node.url.replace(/\/+$/, '');
     const query = refresh ? '?scope=local&refresh=1' : '?scope=local';
+    const isKnownOffline = options.nodesService?.getLastKnownStatus?.(node.id) === 'offline';
+    const effectiveTimeoutMs = isKnownOffline
+      ? Math.min(remoteTimeoutMs, offlineRemoteTimeoutMs)
+      : remoteTimeoutMs;
     const res = await fetchJson(`${baseUrl}/api/quota${query}`, {
-      timeoutMs: remoteTimeoutMs,
+      timeoutMs: effectiveTimeoutMs,
       insecureTls: node.insecureTls,
       headers: {
         'X-Node-Token': node.token,
@@ -308,9 +322,15 @@ export function createQuotaService(options: QuotaServiceOptions = {}) {
     cache.clear();
   }
 
+  function dispose(): void {
+    unsubscribeNodesChanged?.();
+    unsubscribeNodeStatusChanged?.();
+  }
+
   return {
     getQuota,
     clearCache,
+    dispose,
   };
 }
 

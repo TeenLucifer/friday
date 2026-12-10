@@ -12,6 +12,7 @@ type UseShellImagesOptions = {
   wsRef: MutableRefObject<WebSocket | null>;
   enabled: boolean;
   provider?: LLMProvider;
+  nodeId?: string;
 };
 
 const IMAGE_MIME_TYPES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
@@ -43,7 +44,7 @@ function extractImageFiles(transfer: DataTransfer | null | undefined): File[] {
 }
 
 /** Used by Shell to upload browser clipboard/drop images and paste their remote paths into the native CLI. */
-export function useShellImages({ containerRef, terminalRef, wsRef, enabled, provider }: UseShellImagesOptions) {
+export function useShellImages({ containerRef, terminalRef, wsRef, enabled, provider, nodeId }: UseShellImagesOptions) {
   const { t } = useTranslation('chat');
   // Reports upload progress and actionable errors beside the live terminal.
   const [status, setStatus] = useState({ busy: false, message: '', error: false });
@@ -73,7 +74,7 @@ export function useShellImages({ containerRef, terminalRef, wsRef, enabled, prov
     try {
       const body = new FormData();
       files.forEach((file) => body.append('images', file));
-      const response = await api.assets.uploadImages(body);
+      const response = await api.assets.uploadImages(body, nodeId);
       let result: unknown = null;
       try {
         result = await response.json();
@@ -99,7 +100,7 @@ export function useShellImages({ containerRef, terminalRef, wsRef, enabled, prov
     } finally {
       uploadingRef.current = false;
     }
-  }, [enabled, provider, t, terminalRef, wsRef]);
+  }, [enabled, nodeId, provider, t, terminalRef, wsRef]);
 
   useEffect(() => {
     const container = containerRef.current;

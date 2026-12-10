@@ -8,6 +8,7 @@ import {
   Loader2,
 } from 'lucide-react';
 
+import { useAgentsOptional } from '@/modules/agents';
 import {
   PixelBusyMatrix,
   resolveParticipantStatus,
@@ -197,6 +198,7 @@ export default function SidebarTaskList({
     activeNodeId,
     setActiveNodeId,
   } = useNodes();
+  const agentsCtx = useAgentsOptional();
   const groupChat = useGroupChatOptional();
   const tasksContext = useTasks() as TasksContextWithMultiNode;
   const {
@@ -250,19 +252,71 @@ export default function SidebarTaskList({
     nodeId: string,
     sessionId: string,
   ): ParticipantLiveStatus | null => {
-    if (busySessionIds.has(sessionId)) return 'busy';
+    const normalizedNode = normalizeNodeId(nodeId);
+    if (!isRemoteNodeId(normalizedNode) && busySessionIds.has(sessionId)) return 'busy';
+    if (groupChat?.members) {
+      const chatStatus = resolveParticipantStatus(
+        {
+          key: `session:${normalizedNode}:${taskId}:${sessionId}`,
+          kind: 'session',
+          nodeId: normalizedNode,
+          taskId,
+          sessionId,
+          label: '',
+        },
+        groupChat.members,
+      );
+      if (chatStatus === 'busy') return 'busy';
+    }
+    const matchedAgent = (agentsCtx?.agents ?? []).find(
+      (agent) =>
+        normalizeNodeId(agent.nodeId) === normalizedNode
+        && agent.sessionId === sessionId,
+    );
+    if (matchedAgent?.alive && matchedAgent.busy) return 'busy';
     if (!groupChat?.members) return null;
     return resolveParticipantStatus(
       {
-        key: `session:${nodeId}:${taskId}:${sessionId}`,
+        key: `session:${normalizedNode}:${taskId}:${sessionId}`,
         kind: 'session',
-        nodeId,
+        nodeId: normalizedNode,
         taskId,
         sessionId,
         label: '',
       },
       groupChat.members,
     );
+  };
+
+  const isTaskBusyOnNode = (taskId: string, nodeId: string): boolean => {
+    const normalizedNode = normalizeNodeId(nodeId);
+    // 1. Check bound project members (covers both local and remote agents even when `task.sessions` is empty).
+    const projectMembers = agentsCtx?.getProjectMembers(taskId, normalizedNode) ?? [];
+    for (const member of projectMembers) {
+      const liveAgent = member.agent;
+      if (!liveAgent) continue;
+      const agentNode = normalizeNodeId(liveAgent.nodeId);
+      if (!isRemoteNodeId(agentNode) && liveAgent.sessionId && busySessionIds.has(liveAgent.sessionId)) {
+        return true;
+      }
+      if (liveAgent.alive && liveAgent.busy) {
+        return true;
+      }
+    }
+    // 2. Check live group-chat members reported by local & remote nodes for this task.
+    if (groupChat?.members) {
+      for (const member of groupChat.members) {
+        if (
+          normalizeNodeId(member.nodeId) === normalizedNode
+          && member.taskId === taskId
+          && member.alive
+          && member.busy
+        ) {
+          return true;
+        }
+      }
+    }
+    return false;
   };
 
   // Controls create/edit task modal opened from the sidebar (optionally prefilled with a parent task ID & target node).
@@ -645,8 +699,10 @@ export default function SidebarTaskList({
     const doneSubtaskCount = allSubtasks.filter((child) => normalizeTaskStatus(child.status) === 'done').length;
     const hasRunning =
       task.sessions.some((s) => resolveSessionAvatarStatus(task.id, cardNodeId, s.id) === 'busy')
+      || isTaskBusyOnNode(task.id, cardNodeId)
       || allSubtasks.some((child) =>
-        child.sessions.some((s) => resolveSessionAvatarStatus(child.id, cardNodeId, s.id) === 'busy'),
+        child.sessions.some((s) => resolveSessionAvatarStatus(child.id, cardNodeId, s.id) === 'busy')
+        || isTaskBusyOnNode(child.id, cardNodeId),
       );
     const cardRefKey = `${cardNodeId}:${task.id}`;
 

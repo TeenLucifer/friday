@@ -1051,3 +1051,130 @@ test('LAN discovery never broadcasts secrets, exposes unpaired peers with TTL ex
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('v2.9.0 nodes parity: markNodeStatus emits transitions, handlePeerHandshake preserves working URL on probe failure, listNodes emits onNodesChanged on metadata patch, and UDP chases IP even when stale online', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'friday-nodes-v290-'));
+  const nodesFile = path.join(tmpDir, 'nodes.json');
+  const peerToken = 'v290-peer-secret-token-123456789012345678901234567890';
+  const peerId = 'node-v290peer01';
+
+  const remoteApp = express();
+  remoteApp.use(express.json());
+  remoteApp.get('/api/nodes/self', (req, res) => {
+    if (req.headers['x-node-token'] !== peerToken) {
+      res.status(401).json({ error: 'unauthorized' });
+      return;
+    }
+    res.json({
+      success: true,
+      id: 'local',
+      peerId,
+      machineName: 'Win-Workstation-V290',
+      hostname: 'win-v290',
+      platform: 'win32',
+      port: 3001,
+      urls: [],
+      nodeToken: peerToken,
+    });
+  });
+  remoteApp.post('/api/nodes/peer-handshake', (_req, res) => {
+    res.json({ ok: true });
+  });
+  const remoteServer = http.createServer(remoteApp);
+  const newRemoteServer = http.createServer(remoteApp);
+
+  try {
+    const port1 = await listenServer(remoteServer);
+    const port2 = await listenServer(newRemoteServer);
+    const url1 = `http://127.0.0.1:${port1}`;
+    const url2 = `http://127.0.0.1:${port2}`;
+
+    // Pre-seed legacy stored node missing peerId/platform/remoteHostname.
+    fs.writeFileSync(
+      nodesFile,
+      JSON.stringify({
+        selfId: 'node-macselfv290',
+        nodes: [
+          {
+            id: 'node-legacy-win',
+            url: url1,
+            token: peerToken,
+            insecureTls: false,
+            createdAt: new Date().toISOString(),
+            updatedAt: new Date().toISOString(),
+          },
+        ],
+      }),
+      'utf8',
+    );
+
+    const statusEvents: Array<{ nodeId: string; status: 'online' | 'offline' }> = [];
+    let nodesChangedCount = 0;
+    let nowMs = 5_000_000;
+
+    const service = createNodesService({
+      nodesFilePath: nodesFile,
+      selfId: 'node-macselfv290',
+      getLocalNodeToken: () => 'local-tok-v290',
+      getLocalMachineName: () => 'Mac-V290',
+      getLocalPlatform: () => 'darwin',
+      getLocalLanUrls: () => ['http://192.168.1.50:3001'],
+    });
+    service.onNodeStatusChanged((ev) => statusEvents.push({ nodeId: ev.nodeId, status: ev.status }));
+    service.onNodesChanged(() => {
+      nodesChangedCount += 1;
+    });
+
+    // 1. listNodes backfills peerId/platform/remoteHostname and emits onNodesChanged + onNodeStatusChanged('online').
+    const listed = await service.listNodes();
+    assert.equal(listed.find((n) => n.id === 'node-legacy-win')?.status, 'online');
+    assert.equal(nodesChangedCount, 1);
+    assert.equal(service.getStoredNodeById('node-legacy-win')?.peerId, peerId);
+    assert.deepEqual(statusEvents.at(-1), { nodeId: 'node-legacy-win', status: 'online' });
+
+    // 2. markNodeStatus resolves by peerId and emits only on actual status transitions.
+    assert.equal(service.markNodeStatus(peerId, 'online'), false);
+    assert.equal(service.markNodeStatus(peerId, 'offline'), true);
+    assert.deepEqual(statusEvents.at(-1), { nodeId: 'node-legacy-win', status: 'offline' });
+    assert.equal(service.markNodeStatus('node-legacy-win', 'online'), true);
+    assert.deepEqual(statusEvents.at(-1), { nodeId: 'node-legacy-win', status: 'online' });
+
+    // 3. handlePeerHandshake with unreachable URLs must NOT overwrite existing working url1!
+    const failedHandshake = await service.handlePeerHandshake({
+      peerId,
+      urls: ['http://127.0.0.1:1'],
+      token: peerToken,
+      remoteHostname: 'Win-Workstation-V290',
+      platform: 'win32',
+    });
+    assert.equal(failedHandshake.ok, true);
+    assert.equal(service.getStoredNodeById('node-legacy-win')?.url, url1);
+
+    // 4. UDP IP chasing: even when currentStatus is stale `'online'`, a beacon whose URLs do NOT
+    //    include stored url1 still chases and switches to url2!
+    service.markNodeStatus('node-legacy-win', 'online');
+    assert.equal(service.getLastKnownStatus('node-legacy-win'), 'online');
+    const discovery = createLanDiscoveryService({
+      nodesService: service,
+      now: () => nowMs,
+    });
+    await discovery.handleBeaconMessage(
+      JSON.stringify({
+        service: 'friday-peer',
+        version: 1,
+        peerId,
+        machineName: 'Win-Workstation-V290',
+        platform: 'win32',
+        urls: [url2],
+        port: port2,
+        protocol: 'http',
+      }),
+    );
+    assert.equal(service.getStoredNodeById('node-legacy-win')?.url, url2);
+    nowMs += 1_000;
+  } finally {
+    await closeServer(remoteServer);
+    await closeServer(newRemoteServer);
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

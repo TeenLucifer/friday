@@ -1,19 +1,33 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Check, ChevronDown, Server } from 'lucide-react';
 
 import { NodeManagerModal, useNodes } from '@/modules/nodes';
+import { formatPlatformDisplayName, LOCAL_NODE_ID, normalizeNodeId } from '@/shared/nodeRouting';
 import type { WorkbenchNodeInfo } from '@/shared/types';
 import { PixelPokeBallBrandMark, PixelPokeBallIcon } from '@/shared/ui';
 
 export function formatUltraCompactNodeLabel(node: WorkbenchNodeInfo): string {
-  const raw = (node.displayName || '').trim();
-  if (node.isLocal) {
-    if (!raw || raw === '本机') return '本机';
-    if (/mac|mbp|mba/i.test(raw)) return 'Mac';
-    return raw.length > 6 ? '本机' : raw;
+  if (node.platform) {
+    const platformLabel = formatPlatformDisplayName(node.platform, !node.isLocal);
+    if (platformLabel === 'Mac' || platformLabel === 'Win' || platformLabel === 'Linux') {
+      return platformLabel;
+    }
   }
-  if (!raw) return node.id.slice(0, 6);
-  if (/^desktop-/i.test(raw) || /win/i.test(raw)) return 'Win';
+  const raw = (node.displayName || '').trim();
+  const combined = [
+    node.displayName,
+    node.name,
+    node.machineName,
+    node.remoteHostname,
+    node.hostname,
+  ]
+    .filter((value): value is string => typeof value === 'string' && value.trim().length > 0)
+    .join(' ');
+  if (/mac|mbp|mba|darwin/i.test(combined)) return 'Mac';
+  if (/^desktop-/i.test(raw) || /\bwin(?:32|dows)?\b|desktop-/i.test(combined) || /win/i.test(raw)) return 'Win';
+  if (/linux|ubuntu|debian/i.test(combined)) return 'Linux';
+  if (!raw) return node.isLocal ? '本机' : node.id.slice(0, 6);
+  if (node.isLocal && (raw === '本机' || raw.length > 6)) return '本机';
   return raw.length > 8 ? `${raw.slice(0, 7)}…` : raw;
 }
 
@@ -39,10 +53,20 @@ type SidebarNodeSwitcherMenuProps = {
 
 /** Compact machine switcher dropdown capsule mounted inside the 44px Activity Rail or mobile drawer header. */
 export default function SidebarNodeSwitcherMenu({ variant = 'default' }: SidebarNodeSwitcherMenuProps) {
-  const { nodes, activeNodeId, activeNode, setActiveNodeId } = useNodes();
+  const { nodes, onlineNodes, activeNodeId, activeNode, setActiveNodeId } = useNodes();
   const [menuOpen, setMenuOpen] = useState(false);
   const [nodeModalOpen, setNodeModalOpen] = useState(false);
   const containerRef = useRef<HTMLDivElement | null>(null);
+
+  const visibleNodes = useMemo(
+    () =>
+      Array.isArray(onlineNodes)
+        ? onlineNodes
+        : nodes.filter(
+            (node) => node.isLocal || normalizeNodeId(node.id) === LOCAL_NODE_ID || node.status === 'online',
+          ),
+    [nodes, onlineNodes],
+  );
 
   useEffect(() => {
     if (!menuOpen) return undefined;
@@ -165,7 +189,7 @@ export default function SidebarNodeSwitcherMenu({ variant = 'default' }: Sidebar
           }
         >
           <div className="space-y-0.5">
-            {nodes.map((node) => {
+            {visibleNodes.map((node) => {
               const isActive = node.id === activeNodeId;
               return (
                 <button

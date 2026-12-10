@@ -303,14 +303,20 @@ export function resolveDmWakeTargets(options: {
 
   const senderKeys = new Set<string>();
   const senderAgentIdClean = message.agentId?.trim() || '';
+  const resolveRemoteSenderNodeInChannel = (): string => {
+    if (origin === 'local') return localNodeIdInChannel;
+    if (origin === 'downstream') {
+      if (mentionsNormalizedToLocal && message.nodeId?.trim()) {
+        return message.nodeId.trim();
+      }
+      return channelIsNodeLocalPerspective ? 'hub' : LOCAL_NODE_ID;
+    }
+    return message.nodeId?.trim() || LOCAL_NODE_ID;
+  };
   if (message.senderType === 'user') {
     senderKeys.add(USER_PARTICIPANT_KEY);
   } else if (message.senderType === 'owner') {
-    const senderNodeInChannel = origin === 'local'
-      ? localNodeIdInChannel
-      : (origin === 'downstream'
-          ? (channelIsNodeLocalPerspective ? 'hub' : LOCAL_NODE_ID)
-          : (message.nodeId?.trim() || LOCAL_NODE_ID));
+    const senderNodeInChannel = resolveRemoteSenderNodeInChannel();
     if (senderAgentIdClean) {
       senderKeys.add(buildAgentParticipantKey(senderNodeInChannel, senderAgentIdClean));
     }
@@ -332,11 +338,7 @@ export function resolveDmWakeTargets(options: {
       senderKeys.add(p.key);
     }
   } else if (message.taskId || senderAgentIdClean) {
-    const senderNodeInChannel = origin === 'local'
-      ? localNodeIdInChannel
-      : (origin === 'downstream'
-          ? (channelIsNodeLocalPerspective ? 'hub' : LOCAL_NODE_ID)
-          : (message.nodeId?.trim() || LOCAL_NODE_ID));
+    const senderNodeInChannel = resolveRemoteSenderNodeInChannel();
     if (senderAgentIdClean) {
       senderKeys.add(buildAgentParticipantKey(senderNodeInChannel, senderAgentIdClean));
     }
@@ -496,6 +498,7 @@ export function resolveProjectGroupWakeTargets(options: {
   channel: GroupChannelRecord;
   origin: 'local' | 'upstream' | 'downstream';
   assignedNodeIdOnHub: string | null;
+  selfNodeAliases?: ReadonlySet<string> | ReadonlyArray<string> | null;
   targetNodeId?: string;
   mentionsNormalizedToLocal?: boolean;
   resolveAgentSessionId?: (agentId: string) => string | null | undefined;
@@ -506,6 +509,7 @@ export function resolveProjectGroupWakeTargets(options: {
     channel,
     origin,
     assignedNodeIdOnHub,
+    selfNodeAliases,
     targetNodeId,
     mentionsNormalizedToLocal,
     resolveAgentSessionId,
@@ -526,6 +530,13 @@ export function resolveProjectGroupWakeTargets(options: {
       && channel.participants.some((p) => p.kind !== 'user' && p.nodeId === LOCAL_NODE_ID));
 
   const allowedNodeIds = new Set<string>();
+  const addSelfAliases = () => {
+    if (!selfNodeAliases) return;
+    for (const alias of selfNodeAliases) {
+      const trimmed = alias.trim();
+      if (trimmed) allowedNodeIds.add(trimmed);
+    }
+  };
   if (origin === 'downstream') {
     if (normalizedTargetNodeId) {
       allowedNodeIds.add(normalizedTargetNodeId);
@@ -533,6 +544,7 @@ export function resolveProjectGroupWakeTargets(options: {
     if (normalizedAssignedNodeId) {
       allowedNodeIds.add(normalizedAssignedNodeId);
     }
+    addSelfAliases();
     if (channelIsNodeLocalPerspective) {
       allowedNodeIds.add(LOCAL_NODE_ID);
     }
@@ -541,6 +553,7 @@ export function resolveProjectGroupWakeTargets(options: {
     if (normalizedAssignedNodeId) {
       allowedNodeIds.add(normalizedAssignedNodeId);
     }
+    addSelfAliases();
   }
   if (allowedNodeIds.size === 0 && !hasLocalAgent) return [];
 
@@ -553,7 +566,9 @@ export function resolveProjectGroupWakeTargets(options: {
   const senderNodeInChannel = origin === 'local'
     ? (channelIsNodeLocalPerspective ? LOCAL_NODE_ID : (normalizedAssignedNodeId || LOCAL_NODE_ID))
     : (origin === 'downstream'
-        ? (channelIsNodeLocalPerspective ? 'hub' : LOCAL_NODE_ID)
+        ? (mentionsNormalizedToLocal && message.nodeId?.trim()
+            ? message.nodeId.trim()
+            : (channelIsNodeLocalPerspective ? 'hub' : LOCAL_NODE_ID))
         : (message.nodeId?.trim() || LOCAL_NODE_ID));
 
   const isSenderParticipant = (participant: GroupChannelParticipant & { taskId: string }): boolean => {

@@ -235,8 +235,10 @@ export function createLanDiscoveryService(options: LanDiscoveryOptions) {
 
     const currentStatus = nodesService.getLastKnownStatus(matched.id);
     const storedUrlInBeacon = beacon.urls.includes(matched.url);
-    // Only chase when the stored node is offline (or unknown and its stored URL is no longer advertised).
-    if (currentStatus === 'online' || (currentStatus === undefined && storedUrlInBeacon)) {
+    // Skip chasing only when the stored URL is STILL advertised and the peer is online/unknown.
+    // When `!storedUrlInBeacon` (peer switched IP/Wi-Fi), always chase under cooldown even if
+    // `currentStatus` is still stale `'online'`.
+    if (storedUrlInBeacon && (currentStatus === 'online' || currentStatus === undefined)) {
       return;
     }
 

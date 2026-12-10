@@ -121,8 +121,8 @@ function TeamBoard({
   const agentsCtx = useAgentsOptional();
   const groupChat = useGroupChatOptional();
   const busySessionIds = useBusySessionIdSetOptional();
-  const { nodes } = useNodes();
-  const { availableRepos, openRepoDrawer, setFocusedTask, workspaceActions } = useTasks();
+  const { nodes, onlineNodes: ctxOnlineNodes, activeNodeId } = useNodes();
+  const { availableRepos, getNodeSnapshot, openRepoDrawer, setFocusedTask, workspaceActions } = useTasks();
 
   const [deptFilter, setDeptFilter] = useState<string>('all');
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
@@ -162,13 +162,23 @@ function TeamBoard({
     return set;
   }, [nodes]);
 
-  const allAgents = useMemo(() => agentsCtx?.agents ?? [], [agentsCtx?.agents]);
-  const roleTemplates = useMemo(() => agentsCtx?.roleTemplates ?? [], [agentsCtx?.roleTemplates]);
+  const onlineNodes = useMemo(() => {
+    if (Array.isArray(ctxOnlineNodes) && ctxOnlineNodes.length > 0) {
+      return ctxOnlineNodes;
+    }
+    return nodes.filter((node) =>
+      Boolean(node.isLocal || normalizeNodeId(node.id) === LOCAL_NODE_ID || node.status === 'online'),
+    );
+  }, [ctxOnlineNodes, nodes]);
 
-  const availableRepoNames = useMemo(
-    () => new Set(availableRepos.map((repo) => repo.name)),
-    [availableRepos],
+  const allAgents = useMemo(
+    () =>
+      (agentsCtx?.agents ?? []).filter(
+        (agent) => !offlineRemoteNodeIds.has(normalizeNodeId(agent.nodeId)),
+      ),
+    [agentsCtx?.agents, offlineRemoteNodeIds],
   );
+  const roleTemplates = useMemo(() => agentsCtx?.roleTemplates ?? [], [agentsCtx?.roleTemplates]);
 
   const selectedDetailAgent = useMemo(() => {
     if (!detailAgentKey) return null;
@@ -199,11 +209,12 @@ function TeamBoard({
     return map;
   }, [roleTemplates]);
 
-  // Build ordered department list from registered nodes + any nodeIds seen on agents (local first).
+  // Build ordered department list from online nodes + any online nodeIds seen on agents (local first).
   const departments = useMemo<DepartmentMeta[]>(() => {
     const byId = new Map<string, DepartmentMeta>();
-    for (const node of nodes) {
+    for (const node of onlineNodes) {
       const nid = normalizeNodeId(node.id);
+      if (offlineRemoteNodeIds.has(nid)) continue;
       const remote = isRemoteNodeId(nid);
       byId.set(nid, {
         nodeId: nid,
@@ -213,7 +224,7 @@ function TeamBoard({
     }
     for (const agent of allAgents) {
       const nid = normalizeNodeId(agent.nodeId);
-      if (byId.has(nid)) continue;
+      if (offlineRemoteNodeIds.has(nid) || byId.has(nid)) continue;
       const remote = isRemoteNodeId(nid);
       byId.set(nid, {
         nodeId: nid,
@@ -235,7 +246,13 @@ function TeamBoard({
       if (a.isRemote && !b.isRemote) return 1;
       return a.label.localeCompare(b.label, 'zh-CN');
     });
-  }, [allAgents, nodes]);
+  }, [allAgents, offlineRemoteNodeIds, onlineNodes]);
+
+  // Reset department filter automatically when the selected remote node goes offline.
+  const effectiveDeptFilter =
+    deptFilter !== 'all' && departments.some((dept) => dept.nodeId === deptFilter)
+      ? deptFilter
+      : 'all';
 
   const normalizedExternalNodeSet = useMemo(() => {
     if (!externalSelectedNodeIds || externalSelectedNodeIds.length === 0) return null;
@@ -250,7 +267,7 @@ function TeamBoard({
   const normalizedQuery = effectiveSearchQuery.trim().toLowerCase();
   const hasAnyFilter =
     normalizedExternalNodeSet !== null
-    || (!embedded && deptFilter !== 'all')
+    || (!embedded && effectiveDeptFilter !== 'all')
     || (!embedded && statusFilter !== 'all')
     || normalizedQuery.length > 0;
 
@@ -258,7 +275,7 @@ function TeamBoard({
     const nid = normalizeNodeId(agent.nodeId);
     if (normalizedExternalNodeSet !== null) {
       if (!normalizedExternalNodeSet.has(nid)) return false;
-    } else if (!embedded && deptFilter !== 'all' && nid !== deptFilter) {
+    } else if (!embedded && effectiveDeptFilter !== 'all' && nid !== effectiveDeptFilter) {
       return false;
     }
 
@@ -323,10 +340,11 @@ function TeamBoard({
     const targetDepts =
       normalizedExternalNodeSet !== null
         ? departments.filter((dept) => normalizedExternalNodeSet.has(dept.nodeId))
-        : !embedded && deptFilter !== 'all'
-          ? departments.filter((dept) => dept.nodeId === deptFilter)
+        : !embedded && effectiveDeptFilter !== 'all'
+          ? departments.filter((dept) => dept.nodeId === effectiveDeptFilter)
           : departments;
 
+    const showEmptyDepartments = !normalizedQuery && (embedded || statusFilter === 'all');
     const sections: DepartmentBoardSection[] = [];
 
     for (const dept of targetDepts) {
@@ -337,7 +355,7 @@ function TeamBoard({
           && matchesFilters(agent),
       );
 
-      if (deptAgents.length === 0) continue;
+      if (deptAgents.length === 0 && !showEmptyDepartments) continue;
 
       const roleMap = new Map<string, AgentRecord[]>();
       for (const agent of deptAgents) {
@@ -372,7 +390,7 @@ function TeamBoard({
     allAgents,
     busySessionIds,
     departments,
-    deptFilter,
+    effectiveDeptFilter,
     embedded,
     normalizedExternalNodeSet,
     normalizedQuery,
@@ -391,7 +409,7 @@ function TeamBoard({
         .filter((agent) => agent.status === 'archived' && matchesFilters(agent))
         .sort((a, b) => a.name.localeCompare(b.name, 'zh-CN')),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [allAgents, busySessionIds, departments, deptFilter, embedded, normalizedExternalNodeSet, normalizedQuery, statusFilter],
+    [allAgents, busySessionIds, departments, effectiveDeptFilter, embedded, normalizedExternalNodeSet, normalizedQuery, statusFilter],
   );
 
   const openCreateModalForRole = (roleName: string | null, nodeId: string | null = null) => {
@@ -400,7 +418,7 @@ function TeamBoard({
         ? Array.from(normalizedExternalNodeSet)[0] ?? null
         : null;
     setCreateDefaultRole(roleName);
-    setCreateDefaultNodeId(nodeId ?? singleExternalNode ?? (deptFilter !== 'all' ? deptFilter : null));
+    setCreateDefaultNodeId(nodeId ?? singleExternalNode ?? (effectiveDeptFilter !== 'all' ? effectiveDeptFilter : null));
     setCreateModalOpen(true);
   };
 
@@ -421,7 +439,9 @@ function TeamBoard({
       (proj) => proj.projectStatus !== 'archived',
     );
     const targetCwd = agent.launchCwd || agent.workspaceDir;
-    const inferredRepo = inferRepoNameFromCwd(targetCwd, availableRepoNames);
+    const nodeRepos = getNodeSnapshot?.(normalizedNode)?.availableRepos
+      ?? (normalizedNode === normalizeNodeId(activeNodeId) ? availableRepos : []);
+    const inferredRepo = inferRepoNameFromCwd(targetCwd, new Set(nodeRepos.map((repo) => repo.name)));
     const provider = toAgentProvider(agent.provider);
     const taskId = agent.id === '_friday' || agent.role === '总控'
       ? '_friday'
@@ -872,10 +892,10 @@ function TeamBoard({
               <button
                 type="button"
                 data-testid="team-filter-dept-all"
-                aria-pressed={deptFilter === 'all'}
+                aria-pressed={effectiveDeptFilter === 'all'}
                 onClick={() => setDeptFilter('all')}
                 className={`h-full rounded px-2 font-medium transition-colors ${
-                  deptFilter === 'all'
+                  effectiveDeptFilter === 'all'
                     ? 'bg-primary/15 text-foreground'
                     : 'text-muted-foreground hover:text-foreground'
                 }`}
@@ -887,10 +907,10 @@ function TeamBoard({
                   key={dept.nodeId}
                   type="button"
                   data-testid={`team-filter-dept-${dept.nodeId}`}
-                  aria-pressed={deptFilter === dept.nodeId}
+                  aria-pressed={effectiveDeptFilter === dept.nodeId}
                   onClick={() => setDeptFilter(dept.nodeId)}
                   className={`inline-flex h-full items-center gap-1 rounded px-2 font-medium transition-colors ${
-                    deptFilter === dept.nodeId
+                    effectiveDeptFilter === dept.nodeId
                       ? 'bg-primary/15 text-foreground'
                       : 'text-muted-foreground hover:text-foreground'
                   }`}
@@ -1003,30 +1023,39 @@ function TeamBoard({
                   </span>
                 </div>
 
-                {/* Role groups inside this department (only roles with matching agents) */}
-                <div className="space-y-5">
-                  {dept.roleGroups.map(([roleName, roleAgents]) => (
-                    <div
-                      key={`${dept.nodeId}:${roleName}`}
-                      data-testid={`team-role-section-${roleName}`}
-                      data-dept-id={dept.nodeId}
-                      className="space-y-2.5"
-                    >
-                      <div className="flex items-center gap-2">
-                        <h3 className="truncate text-xs font-medium text-muted-foreground">
-                          {roleName}
-                        </h3>
-                        <span className="text-[11px] tabular-nums text-muted-foreground/70">
-                          {roleAgents.length}
-                        </span>
-                      </div>
+                {/* Role groups inside this department (or compact empty state for 0-member online nodes) */}
+                {dept.roleGroups.length === 0 ? (
+                  <p
+                    data-testid={`team-dept-empty-${dept.nodeId}`}
+                    className="rounded-md border border-dashed border-border/60 px-3 py-3 text-xs text-muted-foreground/75"
+                  >
+                    暂无成员
+                  </p>
+                ) : (
+                  <div className="space-y-5">
+                    {dept.roleGroups.map(([roleName, roleAgents]) => (
+                      <div
+                        key={`${dept.nodeId}:${roleName}`}
+                        data-testid={`team-role-section-${roleName}`}
+                        data-dept-id={dept.nodeId}
+                        className="space-y-2.5"
+                      >
+                        <div className="flex items-center gap-2">
+                          <h3 className="truncate text-xs font-medium text-muted-foreground">
+                            {roleName}
+                          </h3>
+                          <span className="text-[11px] tabular-nums text-muted-foreground/70">
+                            {roleAgents.length}
+                          </span>
+                        </div>
 
-                      <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3">
-                        {roleAgents.map((agent) => renderAgentCard(agent, false))}
+                        <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3">
+                          {roleAgents.map((agent) => renderAgentCard(agent, false))}
+                        </div>
                       </div>
-                    </div>
-                  ))}
-                </div>
+                    ))}
+                  </div>
+                )}
               </section>
             ))}
 

@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
+import type { Stats } from 'node:fs';
 import fs from 'node:fs/promises';
 import http from 'node:http';
 import https from 'node:https';
@@ -12,6 +13,7 @@ import {
 } from '@/modules/agents/pokemon-persona.js';
 import {
   workbenchAgentsDb,
+  workbenchTasksDb,
   type WorkbenchAgentsRepository,
   type WorkbenchTasksRepository,
 } from '@/modules/database/index.js';
@@ -34,7 +36,7 @@ import {
   subscribeManagedPtyLifecycle,
   type ManagedPtyStatusSnapshot,
 } from '@/modules/websocket/index.js';
-import { isCommandInPath } from '@/shared/cli-paths.js';
+import { isCommandInPath, resolveClaudeConfigDir } from '@/shared/cli-paths.js';
 import {
   BASE_FORM_POKEMON_IDS,
   calcAgentProgression,
@@ -52,6 +54,7 @@ import type {
   LLMProvider,
   ProjectMemberRole,
   WorkbenchAgentDbRecord,
+  WorkbenchTaskStatus,
 } from '@/shared/types.js';
 import { AppError } from '@/shared/utils.js';
 
@@ -235,9 +238,17 @@ export type AgentNodeQueryStatus = {
   error?: string;
 };
 
+export type BorrowedAgentProjectMembership = {
+  agentNodeId: string;
+  agentId: string;
+  projects: AgentProjectSummary[];
+  archivedProjects: AgentArchivedProjectSummary[];
+};
+
 export type ListAgentsPayload = {
   agents: AgentRecord[];
   nodes: AgentNodeQueryStatus[];
+  borrowedMemberships?: BorrowedAgentProjectMembership[];
   queriedAt: string;
 };
 
@@ -253,13 +264,15 @@ export type StartupCoordinatorResult = {
   createdAgentIds: string[];
   createdWorkspaceFiles: string[];
   syncedPersonaAgentIds: string[];
+  migratedCoordinatorAgentIds?: string[];
 };
 
 export type AgentsServiceOptions = {
   workbenchRoot: string;
   agentsRepository?: WorkbenchAgentsRepository;
   tasksRepository?: WorkbenchTasksRepository;
-  nodesService?: Pick<NodesService, 'listStoredRemoteNodes'>;
+  nodesService?: Pick<NodesService, 'listStoredRemoteNodes'> & Partial<Pick<NodesService, 'getSelfId'>>;
+  getSelfNodeAliases?: () => ReadonlySet<string> | ReadonlyArray<string> | null | undefined;
   nodeId?: string;
   nodeName?: string;
   broadcast?: (payload: Record<string, unknown>) => void;
@@ -268,6 +281,7 @@ export type AgentsServiceOptions = {
   collectSessionTokens?: (input: CollectSessionNonCachedTokensInput) => Promise<number | null>;
   resolveSessionProjectPath?: (sessionId: string) => string | null;
   ensureClaudeProjectTrusted?: (cwd: string) => boolean | void;
+  claudeConfigDir?: string;
   isCommandAvailable?: (commands: readonly string[]) => boolean;
   getOnProjectMemberBound?: () =>
     | ((input: { projectId: string; agentId: string; agentName: string }) => void | Promise<void>)
@@ -275,6 +289,10 @@ export type AgentsServiceOptions = {
     | undefined;
   getOnAgentUpdated?: () =>
     | ((agent: AgentRecord, previous: WorkbenchAgentDbRecord) => void | Promise<void>)
+    | null
+    | undefined;
+  getOnAgentDeleted?: () =>
+    | ((deleted: WorkbenchAgentDbRecord) => void | Promise<void>)
     | null
     | undefined;
 };
@@ -286,6 +304,110 @@ function hashFnv1a32(input: string): number {
     hash = Math.imul(hash, 0x01000193);
   }
   return hash >>> 0;
+}
+
+/** Encodes a working directory path to match Claude Code's `~/.claude/projects/<encoded-cwd>` naming. */
+function encodeClaudeProjectDirName(cwd: string): string {
+  return path.resolve(cwd).replace(/[^a-zA-Z0-9]/g, '-');
+}
+
+function normalizeComparableFsPath(rawPath: string): string {
+  const resolved = path.resolve(rawPath);
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+function isSameOrInsidePath(candidatePath: string, rootPath: string): boolean {
+  const candidate = normalizeComparableFsPath(candidatePath);
+  const root = normalizeComparableFsPath(rootPath);
+  return candidate === root || candidate.startsWith(`${root}${path.sep}`);
+}
+
+async function safeLstat(targetPath: string): Promise<Stats | null> {
+  try {
+    return await fs.lstat(targetPath);
+  } catch {
+    return null;
+  }
+}
+
+async function copyFileNoClobber(srcFile: string, destFile: string): Promise<boolean> {
+  if (await safeLstat(destFile)) {
+    return false;
+  }
+  await fs.mkdir(path.dirname(destFile), { recursive: true });
+  try {
+    await fs.copyFile(srcFile, destFile, fs.constants.COPYFILE_EXCL);
+    return true;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | undefined)?.code;
+    if (code === 'EEXIST') return false;
+    throw err;
+  }
+}
+
+async function copyDirectoryNoClobber(
+  srcDir: string,
+  destDir: string,
+  guardRoots: readonly string[],
+  visitedRealDirs: Set<string> = new Set(),
+): Promise<number> {
+  const srcStat = await safeLstat(srcDir);
+  if (!srcStat || !srcStat.isDirectory()) return 0;
+
+  let realSrc = path.resolve(srcDir);
+  try {
+    realSrc = await fs.realpath(srcDir);
+  } catch {
+    // Best-effort realpath for loop protection.
+  }
+  const realKey = normalizeComparableFsPath(realSrc);
+  if (visitedRealDirs.has(realKey)) return 0;
+  visitedRealDirs.add(realKey);
+
+  const entries = await fs.readdir(srcDir);
+  if (entries.length === 0) return 0;
+
+  const existingDest = await safeLstat(destDir);
+  if (existingDest && !existingDest.isDirectory()) {
+    return 0;
+  }
+  await fs.mkdir(destDir, { recursive: true });
+
+  let copiedCount = 0;
+  for (const name of entries) {
+    const srcEntry = path.join(srcDir, name);
+    const destEntry = path.join(destDir, name);
+    const entryStat = await safeLstat(srcEntry);
+    if (!entryStat) continue;
+
+    if (entryStat.isSymbolicLink()) {
+      try {
+        const rawTarget = await fs.readlink(srcEntry);
+        const resolvedTarget = path.resolve(path.dirname(srcEntry), rawTarget);
+        if (guardRoots.some((root) => isSameOrInsidePath(resolvedTarget, root))) {
+          continue;
+        }
+        if (!(await safeLstat(destEntry))) {
+          await fs.symlink(rawTarget, destEntry);
+          copiedCount += 1;
+        }
+      } catch {
+        // Non-fatal: skip unreadable or unsupported symlink.
+      }
+      continue;
+    }
+
+    if (entryStat.isDirectory()) {
+      copiedCount += await copyDirectoryNoClobber(srcEntry, destEntry, guardRoots, visitedRealDirs);
+      continue;
+    }
+
+    if (entryStat.isFile()) {
+      const copied = await copyFileNoClobber(srcEntry, destEntry);
+      if (copied) copiedCount += 1;
+    }
+  }
+  return copiedCount;
 }
 
 /**
@@ -683,7 +805,12 @@ function fetchRemoteNodeAgents(
   node: StoredRemoteNode,
   query: { includeArchived?: boolean; role?: string; query?: string },
   timeoutMs: number,
-): Promise<{ ok: boolean; agents: AgentRecord[]; error?: string }> {
+): Promise<{
+  ok: boolean;
+  agents: AgentRecord[];
+  borrowedMemberships?: BorrowedAgentProjectMembership[];
+  error?: string;
+}> {
   return new Promise((resolve) => {
     let targetUrl: URL;
     try {
@@ -723,9 +850,17 @@ function fetchRemoteNodeAgents(
           try {
             const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8')) as {
               agents?: AgentRecord[];
+              borrowedMemberships?: BorrowedAgentProjectMembership[];
             };
             const list = Array.isArray(parsed.agents) ? parsed.agents : [];
-            resolve({ ok: true, agents: list });
+            const borrowedMemberships = Array.isArray(parsed.borrowedMemberships)
+              ? parsed.borrowedMemberships
+              : undefined;
+            resolve({
+              ok: true,
+              agents: list,
+              ...(borrowedMemberships ? { borrowedMemberships } : {}),
+            });
           } catch {
             resolve({ ok: false, agents: [], error: 'Invalid JSON from remote node' });
           }
@@ -752,6 +887,7 @@ export function createAgentsService(options: AgentsServiceOptions) {
   const workbenchRoot = path.resolve(options.workbenchRoot);
   const agentsRoot = path.join(workbenchRoot, 'agents');
   const agentsRepository = options.agentsRepository ?? workbenchAgentsDb;
+  const tasksRepository = options.tasksRepository ?? workbenchTasksDb;
   const nodesService = options.nodesService;
   const nodeId = options.nodeId?.trim() || LOCAL_NODE_ID;
   const nodeName = options.nodeName?.trim() || getLocalMachineName();
@@ -1136,8 +1272,7 @@ export function createAgentsService(options: AgentsServiceOptions) {
     const detectedProvider = listAvailableProviders().defaultProvider;
 
     const workspaceDir = path.join(agentsRoot, coordinatorId);
-    const launchCwd = path.join(workbenchRoot, 'tasks', PINNED_FRIDAY_TASK_ID);
-    await fs.mkdir(launchCwd, { recursive: true });
+    const launchCwd = workspaceDir;
     const createdWorkspaceFiles = await ensureAgentWorkspaceFiles({
       id: coordinatorId,
       name: '星期五',
@@ -1158,10 +1293,7 @@ export function createAgentsService(options: AgentsServiceOptions) {
     });
     if (detectedProvider === 'claude') {
       try {
-        preTrustClaudeDir(launchCwd);
-        if (workspaceDir !== launchCwd) {
-          preTrustClaudeDir(workspaceDir);
-        }
+        preTrustClaudeDir(workspaceDir);
       } catch {
         // Non-fatal: never block coordinator bootstrap on Claude trust cache errors.
       }
@@ -1170,18 +1302,183 @@ export function createAgentsService(options: AgentsServiceOptions) {
   };
 
   /**
+   * Idempotently migrates legacy local coordinators whose `launchCwd` still points at
+   * `<workbenchRoot>/tasks/_friday` to their unified personal `workspaceDir` (`<workbenchRoot>/agents/<id>`):
+   * - No-clobber copies `.claude/` and non-symlink `CLAUDE.md` / `.mcp.json` into `workspaceDir`.
+   * - For Claude coordinators, no-clobber copies `~/.claude/projects/<encoded-old>` transcripts into
+   *   `~/.claude/projects/<encoded-workspaceDir>` and pre-trusts `workspaceDir`.
+   * - Updates `launch_cwd = workspaceDir` in SQLite so subsequent startups are strict zero-op.
+   */
+  const migrateLegacyCoordinatorLaunchCwds = async (): Promise<{ migratedAgentIds: string[] }> => {
+    const activeAgents = agentsRepository.listAgents({ nodeId, includeArchived: false });
+    const legacyFridayTaskDir = path.join(workbenchRoot, 'tasks', PINNED_FRIDAY_TASK_ID);
+    const legacyKey = normalizeComparableFsPath(legacyFridayTaskDir);
+    const claudeConfigDir = options.claudeConfigDir?.trim()
+      ? path.resolve(options.claudeConfigDir.trim())
+      : resolveClaudeConfigDir();
+    const claudeProjectsRoot = path.join(claudeConfigDir, 'projects');
+    const migratedAgentIds: string[] = [];
+
+    for (const agent of activeAgents) {
+      if (agent.role.trim() !== '总控') continue;
+      const oldLaunchCwd = agent.launchCwd?.trim();
+      const workspaceDir = agent.workspaceDir?.trim();
+      if (!oldLaunchCwd || !workspaceDir) continue;
+      if (normalizeComparableFsPath(oldLaunchCwd) !== legacyKey) continue;
+      if (normalizeComparableFsPath(oldLaunchCwd) === normalizeComparableFsPath(workspaceDir)) continue;
+
+      await fs.mkdir(workspaceDir, { recursive: true });
+      const guardRoots = [oldLaunchCwd, workspaceDir];
+
+      try {
+        await copyDirectoryNoClobber(
+          path.join(oldLaunchCwd, '.claude'),
+          path.join(workspaceDir, '.claude'),
+          guardRoots,
+        );
+      } catch {
+        // Non-fatal: continue migrating remaining config files and launch_cwd.
+      }
+
+      for (const configFile of ['CLAUDE.md', '.mcp.json'] as const) {
+        try {
+          const srcFile = path.join(oldLaunchCwd, configFile);
+          const stat = await safeLstat(srcFile);
+          if (stat && stat.isFile() && !stat.isSymbolicLink()) {
+            await copyFileNoClobber(srcFile, path.join(workspaceDir, configFile));
+          }
+        } catch {
+          // Non-fatal.
+        }
+      }
+
+      if (agent.provider === 'claude') {
+        const oldCandidates = new Set<string>([
+          path.join(claudeProjectsRoot, encodeClaudeProjectDirName(oldLaunchCwd)),
+        ]);
+        try {
+          const realOld = await fs.realpath(oldLaunchCwd);
+          if (realOld !== path.resolve(oldLaunchCwd)) {
+            oldCandidates.add(path.join(claudeProjectsRoot, encodeClaudeProjectDirName(realOld)));
+          }
+        } catch {
+          // Legacy tasks/_friday directory may no longer exist on disk.
+        }
+
+        const destClaudeProjectDir = path.join(
+          claudeProjectsRoot,
+          encodeClaudeProjectDirName(workspaceDir),
+        );
+
+        for (const srcClaudeProjectDir of oldCandidates) {
+          if (normalizeComparableFsPath(srcClaudeProjectDir) === normalizeComparableFsPath(destClaudeProjectDir)) {
+            continue;
+          }
+          try {
+            await copyDirectoryNoClobber(srcClaudeProjectDir, destClaudeProjectDir, [
+              srcClaudeProjectDir,
+              destClaudeProjectDir,
+            ]);
+          } catch {
+            // Non-fatal: never block startup migration on transcript copy errors.
+          }
+        }
+
+        try {
+          preTrustClaudeDir(workspaceDir);
+        } catch {
+          // Non-fatal: never block startup migration on Claude trust cache errors.
+        }
+      }
+
+      agentsRepository.updateAgent(agent.id, {
+        launchCwd: workspaceDir,
+        updatedAt: new Date().toISOString(),
+      });
+      migratedAgentIds.push(agent.id);
+    }
+
+    return { migratedAgentIds };
+  };
+
+  /**
    * Startup bootstrap (v2.6.0 SSOT): ensures this node has at least one active local coordinator
-   * (`role: '总控'`) and idempotently backfills Pokémon persona sections in `AGENTS.md` for existing
-   * active agents with a bound partner.
+   * (`role: '总控'`), idempotently migrates legacy `tasks/_friday` coordinator `launchCwd`s into
+   * their personal `workspaceDir`, and backfills Pokémon persona sections in `AGENTS.md`.
    */
   const ensureStartupCoordinator = async (): Promise<StartupCoordinatorResult> => {
     const ensuredCoordinator = await ensureLocalCoordinatorAgent();
+    const migration = await migrateLegacyCoordinatorLaunchCwds();
     const personaSync = await syncExistingAgentsPokemonPersonas();
     return {
       createdAgentIds: ensuredCoordinator.created ? [ensuredCoordinator.agent.id] : [],
       createdWorkspaceFiles: ensuredCoordinator.createdWorkspaceFiles,
       syncedPersonaAgentIds: personaSync.syncedAgentIds,
+      migratedCoordinatorAgentIds: migration.migratedAgentIds,
     };
+  };
+
+  const buildLocalBorrowedMemberships = (): BorrowedAgentProjectMembership[] => {
+    try {
+      const membersByProject = agentsRepository.listProjectMembersByNode({
+        projectNodeId: nodeId,
+        includeUnbound: true,
+      });
+      if (membersByProject.size === 0) return [];
+      const taskMetaById = new Map<string, { title: string; status: WorkbenchTaskStatus }>();
+      try {
+        for (const task of tasksRepository.listTasks({ nodeId })) {
+          taskMetaById.set(task.id, { title: task.title, status: task.status });
+        }
+      } catch {
+        // Isolated tests may not initialize `workbench_tasks`.
+      }
+      const grouped = new Map<string, BorrowedAgentProjectMembership>();
+      for (const [projectId, members] of membersByProject.entries()) {
+        const meta = taskMetaById.get(projectId);
+        const projectTitle = meta?.title || projectId;
+        const projectStatus: WorkbenchTaskStatus = meta?.status || 'in_progress';
+        const isArchivedTask = projectStatus.trim().toLowerCase() === 'archived';
+        for (const member of members) {
+          const agentNodeId = member.agentNodeId?.trim() || '';
+          if (!agentNodeId || agentNodeId === nodeId || agentNodeId === LOCAL_NODE_ID) continue;
+          const key = `${agentNodeId}\0${member.agentId}`;
+          let entry = grouped.get(key);
+          if (!entry) {
+            entry = {
+              agentNodeId,
+              agentId: member.agentId,
+              projects: [],
+              archivedProjects: [],
+            };
+            grouped.set(key, entry);
+          }
+          if (member.unboundAt || isArchivedTask) {
+            entry.archivedProjects.push({
+              projectId,
+              projectNodeId: nodeId,
+              projectTitle,
+              projectStatus: isArchivedTask ? 'archived' : projectStatus,
+              memberRole: member.memberRole,
+              joinedAt: member.joinedAt,
+              unboundAt: member.unboundAt ?? null,
+            });
+          } else {
+            entry.projects.push({
+              projectId,
+              projectNodeId: nodeId,
+              projectTitle,
+              projectStatus,
+              memberRole: member.memberRole,
+              joinedAt: member.joinedAt,
+            });
+          }
+        }
+      }
+      return Array.from(grouped.values());
+    } catch {
+      return [];
+    }
   };
 
   const listAgents = async (queryOptions: ListAgentsQueryOptions = {}): Promise<ListAgentsPayload> => {
@@ -1200,6 +1497,7 @@ export function createAgentsService(options: AgentsServiceOptions) {
     const localAgents = refreshedLocalRows.map((row) =>
       hydrateAgentRecord(row, { projectsMap, archivedProjectsMap, assignedTasksMap }, ptyBySession),
     );
+    const localBorrowedMemberships = buildLocalBorrowedMemberships();
 
     const nodes: AgentNodeQueryStatus[] = [
       {
@@ -1233,6 +1531,20 @@ export function createAgentsService(options: AgentsServiceOptions) {
         }),
       );
 
+      const selfIdentityTokens = new Set<string>(['hub']);
+      const selfPeerId = nodesService.getSelfId?.()?.trim() || '';
+      if (selfPeerId) selfIdentityTokens.add(selfPeerId);
+      const selfAliases = options.getSelfNodeAliases?.();
+      if (selfAliases) {
+        for (const alias of selfAliases) {
+          const trimmed = alias.trim();
+          if (trimmed) selfIdentityTokens.add(trimmed);
+        }
+      }
+
+      const remoteBorrowedForLocalActive = new Map<string, AgentProjectSummary[]>();
+      const remoteBorrowedForLocalArchived = new Map<string, AgentArchivedProjectSummary[]>();
+
       for (const { remoteNode, displayName, result } of settled) {
         nodes.push({
           nodeId: remoteNode.id,
@@ -1242,9 +1554,49 @@ export function createAgentsService(options: AgentsServiceOptions) {
           ...(result.error ? { error: result.error } : {}),
         });
         if (!result.ok) continue;
-        // Merge local workbench_project_members rows that borrowed agents from this remote node.
-        const borrowedActiveMap = agentsRepository.listAgentProjectsMap({ agentNodeId: remoteNode.id });
-        const borrowedArchivedMap = agentsRepository.listAgentArchivedProjectsMap({ agentNodeId: remoteNode.id });
+
+        // Collect remote projects that borrowed THIS machine's local agents (reverse direction).
+        for (const borrowed of result.borrowedMemberships ?? []) {
+          const borrowedNodeId = borrowed.agentNodeId?.trim() || '';
+          if (!borrowedNodeId || !selfIdentityTokens.has(borrowedNodeId)) continue;
+          if (Array.isArray(borrowed.projects) && borrowed.projects.length > 0) {
+            const list = remoteBorrowedForLocalActive.get(borrowed.agentId) ?? [];
+            for (const proj of borrowed.projects) {
+              list.push({ ...proj, projectNodeId: remoteNode.id });
+            }
+            remoteBorrowedForLocalActive.set(borrowed.agentId, list);
+          }
+          if (Array.isArray(borrowed.archivedProjects) && borrowed.archivedProjects.length > 0) {
+            const list = remoteBorrowedForLocalArchived.get(borrowed.agentId) ?? [];
+            for (const proj of borrowed.archivedProjects) {
+              list.push({ ...proj, projectNodeId: remoteNode.id });
+            }
+            remoteBorrowedForLocalArchived.set(borrowed.agentId, list);
+          }
+        }
+
+        // Merge local workbench_project_members rows that borrowed agents from this remote node
+        // (matching BOTH `remoteNode.id` and `remoteNode.peerId` so alias transitions never drop badges).
+        const candidateKeys = [
+          remoteNode.id,
+          ...(remoteNode.peerId?.trim() && remoteNode.peerId.trim() !== remoteNode.id
+            ? [remoteNode.peerId.trim()]
+            : []),
+        ];
+        const borrowedActiveMap = new Map<string, AgentProjectSummary[]>();
+        const borrowedArchivedMap = new Map<string, AgentArchivedProjectSummary[]>();
+        for (const key of candidateKeys) {
+          for (const [aid, list] of agentsRepository.listAgentProjectsMap({ agentNodeId: key }).entries()) {
+            const existing = borrowedActiveMap.get(aid) ?? [];
+            existing.push(...list);
+            borrowedActiveMap.set(aid, existing);
+          }
+          for (const [aid, list] of agentsRepository.listAgentArchivedProjectsMap({ agentNodeId: key }).entries()) {
+            const existing = borrowedArchivedMap.get(aid) ?? [];
+            existing.push(...list);
+            borrowedArchivedMap.set(aid, existing);
+          }
+        }
         for (const remoteAgent of result.agents) {
           allAgents.push({
             ...remoteAgent,
@@ -1266,11 +1618,38 @@ export function createAgentsService(options: AgentsServiceOptions) {
           });
         }
       }
+
+      // Apply reverse borrowed memberships onto local agents in-place.
+      if (remoteBorrowedForLocalActive.size > 0 || remoteBorrowedForLocalArchived.size > 0) {
+        for (let i = 0; i < localAgents.length; i += 1) {
+          const agent = allAgents[i]!;
+          const extraActive = remoteBorrowedForLocalActive.get(agent.id);
+          const extraArchived = remoteBorrowedForLocalArchived.get(agent.id);
+          if (!extraActive && !extraArchived) continue;
+          allAgents[i] = {
+            ...agent,
+            ...(extraActive
+              ? { projects: mergeRemoteAgentProjects(agent.projects, extraActive, nodeId, nodeId) }
+              : {}),
+            ...(extraArchived
+              ? {
+                  archivedProjects: mergeRemoteAgentArchivedProjects(
+                    agent.archivedProjects,
+                    extraArchived,
+                    nodeId,
+                    nodeId,
+                  ),
+                }
+              : {}),
+          };
+        }
+      }
     }
 
     return {
       agents: allAgents,
       nodes,
+      ...(localBorrowedMemberships.length > 0 ? { borrowedMemberships: localBorrowedMemberships } : {}),
       queriedAt: new Date().toISOString(),
     };
   };
@@ -1691,6 +2070,10 @@ export function createAgentsService(options: AgentsServiceOptions) {
     }
     broadcast({ type: 'agents_updated', agentId: safeId });
     broadcast({ type: 'tasks_updated' });
+    const onDeleted = options.getOnAgentDeleted?.();
+    if (onDeleted) {
+      await onDeleted(existing);
+    }
     return { ok: true, agentId: safeId };
   };
 

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, beforeEach, test, vi } from 'vitest';
 
-import SidebarNodeSwitcherMenu from '@/modules/sidebar/SidebarNodeSwitcherMenu';
+import SidebarNodeSwitcherMenu, { formatUltraCompactNodeLabel } from '@/modules/sidebar/SidebarNodeSwitcherMenu';
 import SidebarTaskList from '@/modules/sidebar/SidebarTaskList';
 import { LOCAL_NODE_ID } from '@/shared/nodeRouting';
 import type { WorkbenchNodeInfo, WorkbenchTask } from '@/shared/types';
@@ -284,4 +284,37 @@ test('rail variant renders only the centered pixel Poké Ball + status dot witho
   const menu = screen.getByTestId('node-switcher-menu');
   assert.equal(menu.querySelectorAll('[data-pixel-icon="pokeball"]').length, 2);
   assert.ok(menu.textContent?.includes('Win工作机'));
+});
+
+test('SidebarNodeSwitcherMenu hides offline remote nodes and formats platform labels symmetrically', () => {
+  assert.equal(
+    formatUltraCompactNodeLabel({ id: LOCAL_NODE_ID, displayName: '我的台式机', status: 'online', isLocal: true, platform: 'win32' }),
+    'Win',
+  );
+  assert.equal(
+    formatUltraCompactNodeLabel({ id: 'node-mac', displayName: '远端开发机', status: 'online', isLocal: false, platform: 'darwin' }),
+    'Mac',
+  );
+  assert.equal(
+    formatUltraCompactNodeLabel({ id: 'node-linux', displayName: '小新服务器', status: 'online', isLocal: false, platform: 'linux' }),
+    'Linux',
+  );
+
+  setupContexts({
+    nodes: [
+      { id: LOCAL_NODE_ID, displayName: 'MacBook Air', status: 'online', isLocal: true, platform: 'darwin' },
+      { id: 'node-win', displayName: 'Win工作机', status: 'online', isLocal: false, platform: 'win32' },
+      { id: 'node-offline', displayName: '小新 Linux', status: 'offline', isLocal: false, platform: 'linux' },
+    ],
+    activeNodeId: LOCAL_NODE_ID,
+    tasks: [],
+    localFridayTask: null,
+  });
+
+  render(<SidebarNodeSwitcherMenu />);
+  fireEvent.click(screen.getByTestId('node-switcher-trigger'));
+  const menu = screen.getByTestId('node-switcher-menu');
+  assert.ok(menu.textContent?.includes('MacBook Air'));
+  assert.ok(menu.textContent?.includes('Win工作机'));
+  assert.equal(menu.textContent?.includes('小新 Linux'), false);
 });

@@ -137,6 +137,7 @@ export function useShellRuntime({
     fitAddonRef,
     wsRef,
     selectedProject,
+    nodeId,
     minimal,
     isRestarting,
     isActive,

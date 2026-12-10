@@ -10,6 +10,7 @@ import type {
 } from '@/shared/types';
 
 const ACTIVE_NODE_STORAGE_KEY = 'cloudcli.active-node-id';
+const VISIBILITY_REFRESH_THROTTLE_MS = 5_000;
 
 const FALLBACK_LOCAL_NODE: WorkbenchNodeInfo = {
   id: LOCAL_NODE_ID,
@@ -97,6 +98,7 @@ export function NodesProvider({ children }: { children: ReactNode }) {
   const [activeNodeId, setActiveNodeIdState] = useState<string>(readStoredActiveNodeId);
   const [isLoading, setIsLoading] = useState(true);
   const activeNodeIdRef = useRef(activeNodeId);
+  const lastRefreshAtRef = useRef(0);
 
   useEffect(() => {
     activeNodeIdRef.current = activeNodeId;
@@ -110,6 +112,7 @@ export function NodesProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const refreshNodes = useCallback(async (): Promise<WorkbenchNodeInfo[]> => {
+    lastRefreshAtRef.current = Date.now();
     try {
       const data = await readApiJson<{ nodes: WorkbenchNodeInfo[] }>(await api.nodes.list());
       const nextNodes = Array.isArray(data.nodes) && data.nodes.length > 0
@@ -150,6 +153,30 @@ export function NodesProvider({ children }: { children: ReactNode }) {
     }, 30_000);
     return () => window.clearInterval(timer);
   }, [hasRemoteNodes, refreshNodes]);
+
+  // Immediately re-probe nodes when returning to the foreground (throttled >= 5s) or regaining connectivity.
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof document === 'undefined') return undefined;
+    const handleVisibilityChange = () => {
+      if (document.hidden) return;
+      if (Date.now() - lastRefreshAtRef.current < VISIBILITY_REFRESH_THROTTLE_MS) return;
+      void refreshNodes();
+    };
+    const handleOnline = () => {
+      void refreshNodes();
+    };
+    const handleNodesUpdated = () => {
+      void refreshNodes();
+    };
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('friday:nodes-updated', handleNodesUpdated);
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('friday:nodes-updated', handleNodesUpdated);
+    };
+  }, [refreshNodes]);
 
   const getSelfPairingInfo = useCallback(async () => {
     return readApiJson<WorkbenchNodeSelfPairingInfo>(await api.nodes.self());

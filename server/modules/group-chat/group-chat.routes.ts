@@ -275,7 +275,8 @@ export function createGroupChatRouter(
     }
 
     const requestedNodeId = readOptionalString(request.query.nodeId) ?? LOCAL_NODE_ID;
-    if (requestedNodeId !== LOCAL_NODE_ID) {
+    const isLocalRequest = requestedNodeId === LOCAL_NODE_ID || service.isSelfNodeId(requestedNodeId);
+    if (!isLocalRequest) {
       const remoteNode = options.getRemoteNodeById?.(requestedNodeId);
       if (!remoteNode) {
         throw new AppError(`Remote node "${requestedNodeId}" not found`, {

@@ -14,6 +14,7 @@ import type { ComposerReplyQuote } from '@/modules/group-chat/chatContextMenuHel
 import { unhideChannel } from '@/modules/group-chat/hiddenChannelsStore';
 import { isProjectGroupChannel } from '@/modules/group-chat/channelDisplay';
 import { useAuth } from '@/modules/auth';
+import { useNodes } from '@/modules/nodes';
 import {
   api,
   getFreshAgentsSnapshot,
@@ -22,6 +23,7 @@ import {
 } from '@/shared/api';
 import { expireAuthSession, isAuthTokenExpired } from '@/shared/authToken';
 import { useBusySessionIdSetOptional } from '@/shared/context/SessionProtectionContext';
+import { LOCAL_NODE_ID, normalizeNodeId } from '@/shared/nodeRouting';
 import type {
   GroupChannelSummary,
   GroupChannelsPayload,
@@ -108,6 +110,16 @@ type GroupWsIncomingFrame =
       type: 'focus_channel';
       channelId?: string | null;
       messageId?: number | null;
+    }
+  | {
+      type: 'nodes_updated';
+      nodeId?: string;
+      status?: string;
+    }
+  | {
+      type: 'agents_updated';
+      nodeId?: string;
+      agentId?: string;
     }
   | AgentProgressionUpdatedWsFrame;
 
@@ -574,6 +586,22 @@ function computeBrowserVisibility(isWindowFocused: boolean): 'visible' | 'hidden
 export function GroupChatProvider({ children }: { children: ReactNode }) {
   const { isLoading: isAuthLoading, token, user } = useAuth();
   const hasAuthenticatedUser = Boolean(user);
+  const nodesContext = useNodes();
+  const isNodesLoading = Boolean(nodesContext?.isLoading);
+  const onlineNodeIds = useMemo(() => {
+    const source = Array.isArray(nodesContext?.onlineNodes)
+      ? nodesContext.onlineNodes
+      : Array.isArray(nodesContext?.nodes)
+        ? nodesContext.nodes.filter((node) => Boolean(node.isLocal || normalizeNodeId(node.id) === LOCAL_NODE_ID || node.status === 'online'))
+        : [];
+    return Array.from(new Set(source.map((node) => normalizeNodeId(node.id)))).sort();
+  }, [nodesContext?.nodes, nodesContext?.onlineNodes]);
+  const onlineNodeKey = onlineNodeIds.join('|');
+  const prevOnlineNodeKeyRef = useRef<string | null>(null);
+  const didCheckInitialMissingRemoteRef = useRef(false);
+  const [hasCompletedInitialMembersLoad, setHasCompletedInitialMembersLoad] = useState(false);
+  const membersRef = useRef<GroupMemberRecord[]>([]);
+  const memberNodesRef = useRef<GroupMemberNodeStatus[]>([]);
 
   const initialDeepLink = useMemo(() => readDeepLinkParams(), []);
   const initialShouldOpen = initialDeepLink.openGroup || Boolean(initialDeepLink.channelId);
@@ -713,12 +741,14 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
     });
   }, []);
 
-  const refreshAgentAvatars = useCallback(async () => {
+  const refreshAgentAvatars = useCallback(async (options?: { force?: boolean }) => {
     if (!IS_PLATFORM && (isAuthLoading || !hasAuthenticatedUser)) return;
-    const freshSnapshot = typeof getFreshAgentsSnapshot === 'function' ? getFreshAgentsSnapshot() : null;
-    if (freshSnapshot) {
-      setAgentAvatarIndex(buildAgentAvatarIndex(freshSnapshot as unknown as AgentAvatarSourceRecord[]));
-      return;
+    if (!options?.force) {
+      const freshSnapshot = typeof getFreshAgentsSnapshot === 'function' ? getFreshAgentsSnapshot() : null;
+      if (freshSnapshot) {
+        setAgentAvatarIndex(buildAgentAvatarIndex(freshSnapshot as unknown as AgentAvatarSourceRecord[]));
+        return;
+      }
     }
     if (typeof api.agents?.list !== 'function') return;
     try {
@@ -768,17 +798,76 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
       const nextMembers = Array.isArray(data.members) ? data.members : [];
       const nextUnassigned = Array.isArray(data.unassignedTasks) ? data.unassignedTasks : [];
       const nextNodes = Array.isArray(data.nodes) ? data.nodes : [];
+      membersRef.current = nextMembers;
+      memberNodesRef.current = nextNodes;
       setMembers((prev) => (areShallowJsonEqual(prev, nextMembers) ? prev : nextMembers));
       setUnassignedTasks((prev) => (areShallowJsonEqual(prev, nextUnassigned) ? prev : nextUnassigned));
       setMemberNodes((prev) => (areShallowJsonEqual(prev, nextNodes) ? prev : nextNodes));
     } catch {
       // Non-fatal: keep last known members list.
     } finally {
+      setHasCompletedInitialMembersLoad(true);
       if (!silent) {
         setIsLoadingMembers(false);
       }
     }
   }, [hasAuthenticatedUser, isAuthLoading]);
+
+  // Automatically converge channels, live members, and agent avatars when remote nodes come online/offline
+  // or when initial member fetch raced ahead of remote node discovery.
+  useEffect(() => {
+    if (isNodesLoading) return;
+    if (!IS_PLATFORM && (isAuthLoading || !hasAuthenticatedUser)) return;
+
+    const hasMissingOnlineRemote = () =>
+      onlineNodeIds.some(
+        (nodeId) =>
+          nodeId !== LOCAL_NODE_ID
+          && !membersRef.current.some((member) => normalizeNodeId(member.nodeId) === nodeId)
+          && !memberNodesRef.current.some(
+            (node) => normalizeNodeId(node.nodeId) === nodeId && node.reachable !== false,
+          ),
+      );
+
+    if (prevOnlineNodeKeyRef.current === null) {
+      prevOnlineNodeKeyRef.current = onlineNodeKey;
+      if (hasCompletedInitialMembersLoad && !didCheckInitialMissingRemoteRef.current) {
+        didCheckInitialMissingRemoteRef.current = true;
+        if (hasMissingOnlineRemote()) {
+          void refreshChannels();
+          void refreshMembers({ silent: true });
+          void refreshAgentAvatars({ force: true });
+        }
+      }
+      return;
+    }
+    if (prevOnlineNodeKeyRef.current !== onlineNodeKey) {
+      prevOnlineNodeKeyRef.current = onlineNodeKey;
+      didCheckInitialMissingRemoteRef.current = true;
+      void refreshChannels();
+      void refreshMembers({ silent: true });
+      void refreshAgentAvatars({ force: true });
+      return;
+    }
+    if (hasCompletedInitialMembersLoad && !didCheckInitialMissingRemoteRef.current) {
+      didCheckInitialMissingRemoteRef.current = true;
+      if (hasMissingOnlineRemote()) {
+        void refreshChannels();
+        void refreshMembers({ silent: true });
+        void refreshAgentAvatars({ force: true });
+      }
+    }
+  }, [
+    hasAuthenticatedUser,
+    hasCompletedInitialMembersLoad,
+    isAuthLoading,
+    isNodesLoading,
+    onlineNodeIds,
+    onlineNodeKey,
+    refreshAgentAvatars,
+    refreshChannels,
+    refreshMembers,
+  ]);
 
   const refreshMessages = useCallback(
     async (targetChannelId?: string) => {
@@ -1271,6 +1360,22 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
           }
 
           const rawFrameType = (frame as { type?: string }).type;
+          if (frame.type === 'nodes_updated') {
+            if (typeof window !== 'undefined') {
+              window.dispatchEvent(new CustomEvent('friday:nodes-updated', { detail: frame }));
+            }
+            return;
+          }
+
+          if (frame.type === 'agents_updated') {
+            if (typeof window !== 'undefined') {
+              window.dispatchEvent(new CustomEvent('friday:agents-changed', { detail: frame }));
+            }
+            void refreshAgentAvatars({ force: true });
+            void refreshMembers({ silent: true });
+            return;
+          }
+
           if (frame.type === 'agent.progression_updated') {
             if (typeof window !== 'undefined') {
               window.dispatchEvent(

@@ -50,6 +50,8 @@ export type AgentAvatarLookup = {
 export type RemoteAvatarCacheDependencies = {
   agentsRepository: Pick<WorkbenchAgentsRepository, 'listAgents'>;
   getNodeId: () => string;
+  getSelfPeerId?: () => string | null | undefined;
+  getSelfNodeAliases?: () => ReadonlySet<string> | ReadonlyArray<string> | null | undefined;
   resolveUserDisplayName: () => string;
   listRemoteNodes?: () => StoredRemoteNode[];
   fetchRemoteNodeAgents?: RemoteNodeAgentsFetcher;
@@ -156,6 +158,8 @@ export function createRemoteAvatarCache(dependencies: RemoteAvatarCacheDependenc
   const {
     agentsRepository,
     getNodeId,
+    getSelfPeerId,
+    getSelfNodeAliases,
     resolveUserDisplayName,
     listRemoteNodes,
   } = dependencies;
@@ -165,49 +169,102 @@ export function createRemoteAvatarCache(dependencies: RemoteAvatarCacheDependenc
   const remoteAgentAvatarCache = new Map<string, { fetchedAt: number; records: RemoteAgentAvatarRecord[] }>();
   let inFlightRemoteAvatarRefresh: Promise<void> | null = null;
 
+  const isSelfAlias = (candidate: string): boolean => {
+    const selfPeerId = getSelfPeerId?.()?.trim() || '';
+    if (selfPeerId && candidate === selfPeerId) return true;
+    const aliases = getSelfNodeAliases?.();
+    if (!aliases) return false;
+    if (aliases instanceof Set) return aliases.has(candidate);
+    for (const alias of aliases) {
+      if (alias.trim() === candidate) return true;
+    }
+    return false;
+  };
+
   const normalizeAvatarLookupNodeId = (rawNodeId?: string | null): string => {
     const trimmed = rawNodeId?.trim() || '';
     const localNodeId = getNodeId();
-    if (!trimmed || trimmed === LOCAL_NODE_ID || trimmed === 'hub' || trimmed === localNodeId) {
+    if (
+      !trimmed
+      || trimmed === LOCAL_NODE_ID
+      || trimmed === 'hub'
+      || trimmed === localNodeId
+      || isSelfAlias(trimmed)
+    ) {
       return LOCAL_NODE_ID;
     }
     return trimmed;
+  };
+
+  /** Returns all cache keys (`node.id` and `node.peerId`) representing the same remote node. */
+  const resolveRemoteCacheKeys = (rawNodeId: string): string[] => {
+    const canonical = normalizeAvatarLookupNodeId(rawNodeId);
+    if (canonical === LOCAL_NODE_ID) return [];
+    const keys = new Set<string>([canonical]);
+    const nodes = listRemoteNodes?.() ?? [];
+    for (const node of nodes) {
+      const nodeId = node.id?.trim() || '';
+      const peerId = node.peerId?.trim() || '';
+      if (nodeId === canonical || (peerId && peerId === canonical)) {
+        if (nodeId && nodeId !== LOCAL_NODE_ID) keys.add(nodeId);
+        if (peerId && peerId !== LOCAL_NODE_ID) keys.add(peerId);
+      }
+    }
+    return Array.from(keys);
+  };
+
+  const invalidateNode = (nodeId: string): void => {
+    const keys = resolveRemoteCacheKeys(nodeId);
+    for (const key of keys) {
+      const existing = remoteAgentAvatarCache.get(key);
+      if (!existing) continue;
+      if (existing.records.length > 0) {
+        remoteAgentAvatarCache.set(key, {
+          fetchedAt: 0,
+          records: existing.records,
+        });
+      } else {
+        remoteAgentAvatarCache.delete(key);
+      }
+    }
   };
 
   const upsertRemoteAgentAvatarCacheRecord = (
     nodeId: string,
     record: RemoteAgentAvatarRecord,
   ): void => {
-    const canonicalNodeId = normalizeAvatarLookupNodeId(nodeId);
-    if (canonicalNodeId === LOCAL_NODE_ID) return;
+    const keys = resolveRemoteCacheKeys(nodeId);
+    if (keys.length === 0) return;
     const cleanId = record.id.trim();
     if (!cleanId) return;
     const cleanName = record.name?.trim() || null;
     const cleanRole = record.role?.trim() || null;
     const cleanSessionId = record.sessionId?.trim() || null;
-    const existing = remoteAgentAvatarCache.get(canonicalNodeId);
-    const records = existing ? [...existing.records] : [];
-    const idx = records.findIndex(
-      (item) =>
-        item.id === cleanId
-        || (cleanSessionId && item.sessionId?.trim().toLowerCase() === cleanSessionId.toLowerCase()),
-    );
-    const nextRecord: RemoteAgentAvatarRecord = {
-      id: cleanId,
-      name: cleanName ?? (idx >= 0 ? records[idx]?.name ?? null : null),
-      role: cleanRole ?? (idx >= 0 ? records[idx]?.role ?? null : null),
-      sessionId: cleanSessionId ?? (idx >= 0 ? records[idx]?.sessionId ?? null : null),
-      avatarPokemonId: record.avatarPokemonId ?? (idx >= 0 ? records[idx]?.avatarPokemonId ?? null : null),
-    };
-    if (idx >= 0) {
-      records[idx] = nextRecord;
-    } else {
-      records.push(nextRecord);
+    for (const key of keys) {
+      const existing = remoteAgentAvatarCache.get(key);
+      const records = existing ? [...existing.records] : [];
+      const idx = records.findIndex(
+        (item) =>
+          item.id === cleanId
+          || (cleanSessionId && item.sessionId?.trim().toLowerCase() === cleanSessionId.toLowerCase()),
+      );
+      const nextRecord: RemoteAgentAvatarRecord = {
+        id: cleanId,
+        name: cleanName ?? (idx >= 0 ? records[idx]?.name ?? null : null),
+        role: cleanRole ?? (idx >= 0 ? records[idx]?.role ?? null : null),
+        sessionId: cleanSessionId ?? (idx >= 0 ? records[idx]?.sessionId ?? null : null),
+        avatarPokemonId: record.avatarPokemonId ?? (idx >= 0 ? records[idx]?.avatarPokemonId ?? null : null),
+      };
+      if (idx >= 0) {
+        records[idx] = nextRecord;
+      } else {
+        records.push(nextRecord);
+      }
+      remoteAgentAvatarCache.set(key, {
+        fetchedAt: existing?.fetchedAt ?? Date.now(),
+        records,
+      });
     }
-    remoteAgentAvatarCache.set(canonicalNodeId, {
-      fetchedAt: existing?.fetchedAt ?? Date.now(),
-      records,
-    });
   };
 
   const recordRemoteMembersIntoAvatarCache = (
@@ -286,15 +343,26 @@ export function createRemoteAvatarCache(dependencies: RemoteAvatarCacheDependenc
         nodesToRefresh.map(async (node) => {
           const fetched = await fetchRemoteNodeAgents(node, { timeoutMs: options?.timeoutMs });
           const fetchedAt = Date.now();
+          const keys = resolveRemoteCacheKeys(node.id);
+          const targetKeys = keys.length > 0 ? keys : [node.id];
           if (fetched !== null) {
-            remoteAgentAvatarCache.set(node.id, { fetchedAt, records: fetched });
+            for (const key of targetKeys) {
+              remoteAgentAvatarCache.set(key, { fetchedAt, records: fetched });
+            }
           } else {
-            // Preserve previously known avatars on transient offline failure while avoiding tight retry loops.
-            const previous = remoteAgentAvatarCache.get(node.id);
-            remoteAgentAvatarCache.set(node.id, {
-              fetchedAt,
-              records: previous?.records ?? [],
-            });
+            // Preserve previously known non-empty avatars as stale (`fetchedAt: 0`) so transient
+            // offline blips never drop avatars, while NEVER locking empty offline failures for 15s.
+            for (const key of targetKeys) {
+              const previous = remoteAgentAvatarCache.get(key);
+              if (previous && previous.records.length > 0) {
+                remoteAgentAvatarCache.set(key, {
+                  fetchedAt: 0,
+                  records: previous.records,
+                });
+              } else {
+                remoteAgentAvatarCache.delete(key);
+              }
+            }
           }
         }),
       );
@@ -366,6 +434,11 @@ export function createRemoteAvatarCache(dependencies: RemoteAvatarCacheDependenc
     }
     for (const [remoteNodeId, entry] of remoteAgentAvatarCache.entries()) {
       indexAgentRecordsIntoLookup(remoteNodeId, entry.records, lookup);
+      for (const aliasKey of resolveRemoteCacheKeys(remoteNodeId)) {
+        if (aliasKey !== remoteNodeId) {
+          indexAgentRecordsIntoLookup(aliasKey, entry.records, lookup);
+        }
+      }
     }
     return lookup;
   };
@@ -568,6 +641,7 @@ export function createRemoteAvatarCache(dependencies: RemoteAvatarCacheDependenc
 
   return {
     normalizeAvatarLookupNodeId,
+    invalidateNode,
     upsertRemoteAgentAvatarCacheRecord,
     recordRemoteMembersIntoAvatarCache,
     recordChannelParticipantAvatarsIntoCache,

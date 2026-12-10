@@ -5,6 +5,7 @@ import express from 'express';
 import { WebSocket, type RawData } from 'ws';
 
 import type { NodesService } from '@/modules/nodes/nodes.service.js';
+import { attachWebSocketHeartbeat } from '@/modules/websocket/index.js';
 
 const STRIPPED_REQUEST_HEADERS = new Set([
   'host',
@@ -178,6 +179,7 @@ export function createNodeHttpProxyRouter(
       (upstreamRes) => {
         activeUpstreamRes = upstreamRes;
         settled = true;
+        service.markNodeStatus?.(node.id, 'online');
         const responseHeaders: http.OutgoingHttpHeaders = {};
         for (const [key, value] of Object.entries(upstreamRes.headers)) {
           if (value === undefined) continue;
@@ -206,11 +208,13 @@ export function createNodeHttpProxyRouter(
     );
 
     upstreamReq.on('timeout', () => {
+      service.markNodeStatus?.(node.id, 'offline');
       upstreamReq.destroy(new Error(`Upstream node request timed out (${timeoutMs}ms)`));
       failBadGateway('NODE_TIMEOUT', `远程节点「${node.name || node.id}」请求超时`);
     });
 
     upstreamReq.on('error', (error) => {
+      service.markNodeStatus?.(node.id, 'offline');
       failBadGateway(
         'NODE_UNREACHABLE',
         `无法连接到远程节点「${node.name || node.id}」: ${error.message || '连接失败'}`,
@@ -301,7 +305,12 @@ export function handleNodeShellProxyConnection(
     }
   };
 
+  let stopUpstreamHeartbeat: (() => void) | null = null;
   upstreamWs.on('open', () => {
+    service.markNodeStatus?.(node.id, 'online');
+    if (typeof upstreamWs.ping === 'function') {
+      stopUpstreamHeartbeat = attachWebSocketHeartbeat(upstreamWs, 15_000);
+    }
     while (pendingClientFrames.length > 0 && upstreamWs.readyState === WebSocket.OPEN) {
       const frame = pendingClientFrames.shift()!;
       upstreamWs.send(frame.data, { binary: frame.isBinary });
@@ -315,12 +324,17 @@ export function handleNodeShellProxyConnection(
   });
 
   upstreamWs.on('close', (code, reasonBuffer) => {
+    stopUpstreamHeartbeat?.();
+    stopUpstreamHeartbeat = null;
     if (closed) return;
     closed = true;
     safeClose(clientWs, code, reasonBuffer.toString('utf8'));
   });
 
   upstreamWs.on('error', (error) => {
+    service.markNodeStatus?.(node.id, 'offline');
+    stopUpstreamHeartbeat?.();
+    stopUpstreamHeartbeat = null;
     if (closed) return;
     closed = true;
     if (clientWs.readyState === WebSocket.OPEN) {

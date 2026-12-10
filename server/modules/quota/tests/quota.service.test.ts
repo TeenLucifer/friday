@@ -845,4 +845,81 @@ describe('Quota service caching, cross-node aggregation, and Express routes', ()
     });
     assert.equal(agyAuthorErr.status, 'error');
   });
+
+  it('invalidates scope=all cache immediately on node changes/status transitions and fast-fails known-offline nodes', async () => {
+    const nodeChangedListeners = new Set<() => void>();
+    const nodeStatusListeners = new Set<(ev: { nodeId: string; status: 'online' | 'offline' }) => void>();
+    let remoteStatus: 'online' | 'offline' = 'online';
+    const capturedTimeouts: number[] = [];
+    let localRuns = 0;
+
+    const service = createQuotaService({
+      cacheTtlMs: 3 * 60 * 1000,
+      remoteTimeoutMs: 10_000,
+      offlineRemoteTimeoutMs: 2_000,
+      nodesService: {
+        listStoredRemoteNodes: () => [
+          {
+            id: 'node-win-q',
+            name: 'Win Quota',
+            url: 'http://127.0.0.1:3999',
+            token: 'tok-q',
+            insecureTls: false,
+            createdAt: '2026-12-08T00:00:00.000Z',
+            updatedAt: '2026-12-08T00:00:00.000Z',
+          },
+        ],
+        onNodesChanged: (listener) => {
+          nodeChangedListeners.add(listener as () => void);
+          return () => nodeChangedListeners.delete(listener as () => void);
+        },
+        onNodeStatusChanged: (listener) => {
+          nodeStatusListeners.add(listener);
+          return () => nodeStatusListeners.delete(listener);
+        },
+        getLastKnownStatus: () => remoteStatus,
+      },
+      collectLocalSnapshots: async () => {
+        localRuns += 1;
+        return [];
+      },
+      fetchJson: async (_url, opts) => {
+        capturedTimeouts.push(opts?.timeoutMs ?? 0);
+        return { statusCode: 200, body: { items: [] } };
+      },
+    });
+
+    try {
+      // 1. Online node uses full 10s timeout and populates `all` cache.
+      const first = await service.getQuota({ scope: 'all' });
+      assert.equal(first.cached, false);
+      assert.equal(capturedTimeouts[0], 10_000);
+      assert.equal(localRuns, 1);
+
+      // Cached hit within TTL.
+      const second = await service.getQuota({ scope: 'all' });
+      assert.equal(second.cached, true);
+      assert.equal(localRuns, 1);
+
+      // 2. Node transitions to offline -> immediately invalidates `all` cache and uses 2s fast-fail timeout!
+      remoteStatus = 'offline';
+      for (const listener of nodeStatusListeners) {
+        listener({ nodeId: 'node-win-q', status: 'offline' });
+      }
+      const third = await service.getQuota({ scope: 'all' });
+      assert.equal(third.cached, false);
+      assert.equal(localRuns, 2);
+      assert.equal(capturedTimeouts[1], 2_000);
+
+      // 3. onNodesChanged also clears `all` cache immediately.
+      for (const listener of nodeChangedListeners) {
+        listener();
+      }
+      const fourth = await service.getQuota({ scope: 'all' });
+      assert.equal(fourth.cached, false);
+      assert.equal(localRuns, 3);
+    } finally {
+      service.dispose();
+    }
+  });
 });

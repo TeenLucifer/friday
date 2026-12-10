@@ -26,6 +26,7 @@ import {
   type AgentsService,
   type AgentsServiceOptions,
   type AgentWorkspaceFileItem,
+  type BorrowedAgentProjectMembership,
   type CreateAgentInput,
   type CreateRoleTemplateInput,
   type EvolveAgentInput,
@@ -50,7 +51,7 @@ import {
   type PokemonPersonaProfile,
 } from '@/modules/agents/pokemon-persona.js';
 import type { NodesService } from '@/modules/nodes/index.js';
-import type { AgentRecord } from '@/shared/types.js';
+import type { AgentRecord, WorkbenchAgentDbRecord } from '@/shared/types.js';
 
 export {
   AGENTS_MCP_SERVER_NAME,
@@ -85,6 +86,7 @@ export type {
   AgentsService,
   AgentsServiceOptions,
   AgentWorkspaceFileItem,
+  BorrowedAgentProjectMembership,
   CreateAgentInput,
   CreateRoleTemplateInput,
   EvolveAgentInput,
@@ -109,20 +111,26 @@ export type {
  */
 export function createAgentsModule(options: {
   workbenchRoot: string;
-  nodesService?: Pick<NodesService, 'listStoredRemoteNodes'>;
+  nodesService?: Pick<NodesService, 'listStoredRemoteNodes'> & Partial<Pick<NodesService, 'getSelfId'>>;
 }) {
   let onProjectMemberBoundHandler:
     | ((input: { projectId: string; agentId: string; agentName: string }) => void | Promise<void>)
     | null = null;
   let onAgentUpdatedHandler:
-    | ((agent: AgentRecord) => void | Promise<void>)
+    | ((agent: AgentRecord, previous: WorkbenchAgentDbRecord) => void | Promise<void>)
     | null = null;
+  let onAgentDeletedHandler:
+    | ((deleted: WorkbenchAgentDbRecord) => void | Promise<void>)
+    | null = null;
+  let selfNodeAliasesResolver: (() => ReadonlySet<string> | ReadonlyArray<string> | null | undefined) | null = null;
   let tasksServiceRef: AgentsMcpTasksService | null = null;
   const service = createAgentsService({
     workbenchRoot: options.workbenchRoot,
     nodesService: options.nodesService,
+    getSelfNodeAliases: () => selfNodeAliasesResolver?.() ?? null,
     getOnProjectMemberBound: () => onProjectMemberBoundHandler,
     getOnAgentUpdated: () => onAgentUpdatedHandler,
+    getOnAgentDeleted: () => onAgentDeletedHandler,
   });
   const router = createAgentsRouter(service);
   const mcpRouter = createAgentsMcpRouter({
@@ -139,15 +147,25 @@ export function createAgentsModule(options: {
     setTasksService: (tasksService: AgentsMcpTasksService | null) => {
       tasksServiceRef = tasksService;
     },
+    setSelfNodeAliasesResolver: (
+      resolver: (() => ReadonlySet<string> | ReadonlyArray<string> | null | undefined) | null,
+    ) => {
+      selfNodeAliasesResolver = resolver;
+    },
     setOnProjectMemberBound: (
       handler: ((input: { projectId: string; agentId: string; agentName: string }) => void | Promise<void>) | null,
     ) => {
       onProjectMemberBoundHandler = handler;
     },
     setOnAgentUpdated: (
-      handler: ((agent: AgentRecord) => void | Promise<void>) | null,
+      handler: ((agent: AgentRecord, previous: WorkbenchAgentDbRecord) => void | Promise<void>) | null,
     ) => {
       onAgentUpdatedHandler = handler;
+    },
+    setOnAgentDeleted: (
+      handler: ((deleted: WorkbenchAgentDbRecord) => void | Promise<void>) | null,
+    ) => {
+      onAgentDeletedHandler = handler;
     },
     ensureStartupCoordinator: () => service.ensureStartupCoordinator(),
     syncExistingAgentsPokemonPersonas: () => service.syncExistingAgentsPokemonPersonas(),

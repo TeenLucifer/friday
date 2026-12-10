@@ -14,7 +14,7 @@ import {
   sortQuotaItems,
   type QuotaBarTone,
 } from '@/modules/sidebar/utils/quotaFormat';
-import { formatPlatformBadge, isRemoteNodeId, normalizeNodeId } from '@/shared/nodeRouting';
+import { formatPlatformBadge, isRemoteNodeId, LOCAL_NODE_ID, normalizeNodeId } from '@/shared/nodeRouting';
 import { PixelQuotaIcon } from '@/shared/ui';
 import type {
   ProviderQuotaSnapshot,
@@ -269,8 +269,22 @@ function ProviderQuotaCard({
 
 /** Wide-screen Dockview panel displaying live Coding Agent quota snapshots (AGY / Codex / Claude). */
 export default function QuotaBoardPanel() {
-  const { nodes, activeNodeId, setActiveNodeId } = useNodes();
-  const normalizedActiveNodeId = normalizeNodeId(activeNodeId);
+  const { nodes, onlineNodes, activeNodeId, setActiveNodeId } = useNodes();
+  const effectiveOnlineNodes = useMemo(
+    () =>
+      Array.isArray(onlineNodes)
+        ? onlineNodes
+        : nodes.filter(
+            (node) => node.isLocal || normalizeNodeId(node.id) === LOCAL_NODE_ID || node.status === 'online',
+          ),
+    [nodes, onlineNodes],
+  );
+  const normalizedActiveNodeId = useMemo(() => {
+    const normalized = normalizeNodeId(activeNodeId);
+    if (!isRemoteNodeId(normalized)) return LOCAL_NODE_ID;
+    const isOnline = effectiveOnlineNodes.some((node) => normalizeNodeId(node.id) === normalized);
+    return isOnline ? normalized : LOCAL_NODE_ID;
+  }, [activeNodeId, effectiveOnlineNodes]);
   const { data, isLoading, isRefreshing, error, refresh } = useQuotaSnapshot({
     autoFetch: true,
     silent: false,

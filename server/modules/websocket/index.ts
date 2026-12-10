@@ -1,5 +1,5 @@
 export { WS_OPEN_STATE, connectedClients, broadcastToConnectedClients } from './services/websocket-state.service.js';
-export { createWebSocketServer } from './services/websocket-server.service.js';
+export { attachWebSocketHeartbeat, createWebSocketServer } from './services/websocket-server.service.js';
 export { verifyWebSocketClient } from './services/websocket-auth.service.js';
 export {
   createDec2026SyncCoalescer,

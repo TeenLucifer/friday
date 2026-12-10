@@ -1458,10 +1458,12 @@ test('Plan A: subtasks reuse parent project taskDir without creating standalone 
   }
 });
 
-test('normalizes self remote agentNodeId (assignedNodeIdOnHub & cold-start hasAgent) on write/read while preserving hub and foreign remote members', async () => {
+test('normalizes self remote agentNodeId (assignedNodeIdOnHub, selfPeerId & selfNodeAliases) on write/read without hijacking same-name remote agents', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'tasks-self-node-normalize-'));
   const { db, repository, agentsRepository } = createMemoryTasksRepo();
   let selfRemoteNodeId: string | null = 'node-63b0110dc139';
+  const selfPeerId = 'peer-self-win-001';
+  const selfAliases = new Set<string>(['node-alias-c']);
   const syncedGroupInputs: Array<{ projectId: string; members: Array<{ agentId: string; agentNodeId?: string }> }> = [];
   const newlyBoundPayloads: Array<{ agentId: string; agentNodeId: string }> = [];
 
@@ -1474,6 +1476,8 @@ test('normalizes self remote agentNodeId (assignedNodeIdOnHub & cold-start hasAg
     resolveRepoProjectId: () => null,
     listAllPtySnapshots: () => [],
     getSelfRemoteNodeId: () => selfRemoteNodeId,
+    getSelfPeerId: () => selfPeerId,
+    getSelfNodeAliases: () => selfAliases,
     getSyncProjectGroupChannel: () => (input) => {
       syncedGroupInputs.push({
         projectId: input.projectId,
@@ -1540,18 +1544,47 @@ test('normalizes self remote agentNodeId (assignedNodeIdOnHub & cold-start hasAg
     );
 
     // 3. Cold-start before `/ws/group-sync` handshake (`getSelfRemoteNodeId() === null`):
-    //    `bindTaskMember` with stale remote ID falls back to `agentsRepository.hasAgent(agentId)` and still normalizes to `'local'`.
+    //    `selfPeerId` and `selfNodeAliases` normalize to `'local'`, while an unknown foreign nodeId
+    //    carrying the SAME agentId (`win-qa-2` or `_friday`) is NEVER hijacked to `'local'`!
     selfRemoteNodeId = null;
-    await service.unbindTaskMember('app-core', 'win-qa-2');
-    const boundColdStart = await service.bindTaskMember('app-core', {
+    await service.unbindTaskMember('app-core', 'win-qa-2', 'local');
+    const boundBySelfPeerId = await service.bindTaskMember('app-core', {
       agentId: 'win-qa-2',
-      agentNodeId: 'node-63b0110dc139',
+      agentNodeId: selfPeerId,
       memberRole: 'pm',
     });
-    assert.equal(boundColdStart.member.agentNodeId, 'local');
+    assert.equal(boundBySelfPeerId.member.agentNodeId, 'local');
+
+    const boundSameNameRemote = await service.bindTaskMember('app-core', {
+      agentId: 'win-qa-2',
+      agentNodeId: 'node-foreign-mac',
+      memberRole: 'member',
+    });
+    assert.equal(boundSameNameRemote.member.agentNodeId, 'node-foreign-mac');
+    const bothRows = agentsRepository.listProjectMembers({ projectNodeId: 'local', projectId: 'app-core' })
+      .filter((m) => m.agentId === 'win-qa-2');
+    assert.equal(bothRows.length, 2);
+
+    // Unbinding with explicit `agentNodeId` removes ONLY the remote peer's agent, leaving local intact!
+    const unbindRemoteOnly = await service.unbindTaskMember('app-core', 'win-qa-2', 'node-foreign-mac');
+    assert.equal(unbindRemoteOnly.removed, true);
+    const remainingRows = agentsRepository.listProjectMembers({ projectNodeId: 'local', projectId: 'app-core' })
+      .filter((m) => m.agentId === 'win-qa-2');
+    assert.equal(remainingRows.length, 1);
+    assert.equal(remainingRows[0]?.agentNodeId, 'local');
+
+    // `unbindRemoteAgentFromAllProjects` cleans up borrowed memberships across projects when a remote agent archives.
+    await service.bindTaskMember('app-core', {
+      agentId: 'win-qa-2',
+      agentNodeId: 'node-foreign-mac',
+      memberRole: 'member',
+    });
+    const cleanup = await service.unbindRemoteAgentFromAllProjects(['node-foreign-mac'], 'win-qa-2', 'Remote QA');
+    assert.deepEqual(cleanup.affectedTaskIds, ['app-core']);
     assert.equal(
-      agentsRepository.listProjectMembers({ projectNodeId: 'local', projectId: 'app-core' }).find((m) => m.agentId === 'win-qa-2')?.agentNodeId,
-      'local',
+      agentsRepository.listProjectMembers({ projectNodeId: 'local', projectId: 'app-core' })
+        .some((m) => m.agentId === 'win-qa-2' && m.agentNodeId === 'node-foreign-mac'),
+      false,
     );
 
     // 4. Defensive read normalization for legacy dirty rows already stored in DB as `node-63b0110dc139`.

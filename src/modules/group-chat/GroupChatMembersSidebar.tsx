@@ -381,6 +381,7 @@ export function formatCompactNodeTag(
   const probe = `${effectiveName} ${matchedNodeName} ${normalizedId}`;
   if (MAC_NODE_TAG_REGEX.test(probe)) return 'Mac';
   if (WIN_NODE_TAG_REGEX.test(probe)) return 'Win';
+  if (LINUX_NODE_TAG_REGEX.test(probe)) return 'Linux';
 
   if (effectiveName && effectiveName !== '本机' && effectiveName !== LOCAL_NODE_ID) {
     return effectiveName.length > 8 ? `${effectiveName.slice(0, 8)}…` : effectiveName;
@@ -390,6 +391,7 @@ export function formatCompactNodeTag(
     const ua = `${navigator.platform || ''} ${navigator.userAgent || ''}`;
     if (/mac|iphone|ipad|ipod/i.test(ua)) return 'Mac';
     if (/(?:^|[^a-z])win/i.test(ua)) return 'Win';
+    if (/linux/i.test(ua)) return 'Linux';
     return null;
   }
 
@@ -1322,9 +1324,13 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
   };
 
   const renderProjectMemberRow = (session: SessionMemberItem) => {
-    const isOffline = session.status === 'offline';
+    const isNodeOffline =
+      isRemoteNodeOffline(session.nodeId, offlineRemoteNodeIds)
+      || Boolean(tasksCtx?.snapshotsByNode?.[session.nodeId]?.isOffline)
+      || Boolean(tasksCtx?.getNodeSnapshot?.(session.nodeId)?.isOffline);
+    const isOffline = session.status === 'offline' || isNodeOffline;
     const isPm = session.memberRole?.toLowerCase() === 'pm';
-    const statusLabel = getTaskStatusLabel(session.status);
+    const statusLabel = isNodeOffline ? '节点离线' : getTaskStatusLabel(session.status);
     const nodeTag = formatCompactNodeTag(session.nodeId, session.nodeName, nodes);
     const providerTag = session.provider ? session.provider.toUpperCase() : null;
     const sessionAvatarId = resolveSessionAvatarId(session);
@@ -1353,7 +1359,7 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
             avatarPokemonId={sessionAvatarId}
             label={session.displayName}
             size="xs"
-            status={isArchivedProjectGroup ? null : session.status}
+            status={isArchivedProjectGroup ? null : isNodeOffline ? 'offline' : session.status}
           />
         </span>
 
@@ -1392,6 +1398,14 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
               {nodeTag}
             </span>
           )}
+          {!isArchivedProjectGroup && isNodeOffline && (
+            <span
+              data-testid={`project-member-offline-badge-${session.nodeId}-${session.agentId || session.taskId}`}
+              className="shrink-0 rounded-[2px] border border-border/70 bg-muted/70 px-1 py-0.5 text-[9px] leading-none text-muted-foreground"
+            >
+              离线
+            </span>
+          )}
         </div>
       </>
     );
@@ -1401,11 +1415,12 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
         key={session.key}
         data-testid={`chat-member-row-${session.nodeId}-${session.taskId}-${session.sessionId || session.agentId || 'task'}`}
         data-member-id={session.memberId ?? ''}
-        data-member-status={session.status}
+        data-member-status={isNodeOffline ? 'offline' : session.status}
+        data-node-offline={isNodeOffline ? 'true' : 'false'}
         title={rowTitle}
         onContextMenu={(event) => memberContextMenu.open(event, session)}
         className={`group relative flex items-center gap-1 rounded-lg px-1.5 py-0.5 transition-colors ${
-          isArchivedProjectGroup ? '' : 'hover:bg-accent/70'
+          isArchivedProjectGroup || isNodeOffline ? '' : 'hover:bg-accent/70'
         }`}
       >
         {isArchivedProjectGroup ? (
@@ -1415,10 +1430,23 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
         ) : (
           <button
             type="button"
-            aria-label={`打开 ${session.displayName} 终端`}
-            title={`${rowTitle} · 点击打开终端`}
-            onClick={() => handleOpenSessionTerminal(session)}
-            className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 rounded-md px-0.5 py-0.5 text-left focus:outline-none focus-visible:ring-1 focus-visible:ring-primary/50"
+            disabled={isNodeOffline}
+            aria-label={
+              isNodeOffline
+                ? `${session.displayName}（节点离线，暂不可打开终端）`
+                : `打开 ${session.displayName} 终端`
+            }
+            title={
+              isNodeOffline
+                ? `${rowTitle} · 所属节点已离线，暂不可打开终端`
+                : `${rowTitle} · 点击打开终端`
+            }
+            onClick={() => {
+              if (!isNodeOffline) handleOpenSessionTerminal(session);
+            }}
+            className={`flex min-w-0 flex-1 items-center gap-1.5 rounded-md px-0.5 py-0.5 text-left focus:outline-none focus-visible:ring-1 focus-visible:ring-primary/50 ${
+              isNodeOffline ? 'cursor-not-allowed opacity-60' : 'cursor-pointer'
+            }`}
           >
             {rowBody}
           </button>

@@ -136,9 +136,7 @@ export default function TaskDetailDrawer({
   const safeStatus = normalizeBoardTaskStatus(task.status);
   const isTopLevelProject = !task.parentId;
   const isFriday = task.id === COORDINATOR_TASK_ID;
-  const taskNodeId = isFriday
-    ? LOCAL_NODE_ID
-    : normalizeNodeId((task as { nodeId?: string | null }).nodeId ?? activeNodeId);
+  const taskNodeId = normalizeNodeId((task as { nodeId?: string | null }).nodeId ?? activeNodeId);
 
   const [titleDraft, setTitleDraft] = useState(task.title);
   const [savingTitle, setSavingTitle] = useState(false);
@@ -678,7 +676,7 @@ export default function TaskDetailDrawer({
     setDeletingTask(true);
     setActionError('');
     try {
-      await deleteTask(task.id);
+      await deleteTask(task.id, taskNodeId);
       onClose();
     } catch (err) {
       setActionError(err instanceof Error ? err.message : '删除失败');
@@ -692,7 +690,7 @@ export default function TaskDetailDrawer({
     setClosingMode(mode);
     setActionError('');
     try {
-      const result = await closeWorkbenchTask(task.id, mode, activeNodeId);
+      const result = await closeWorkbenchTask(task.id, mode, taskNodeId);
       await onRefreshTasks();
       onTaskClosed?.(result);
       onClose();

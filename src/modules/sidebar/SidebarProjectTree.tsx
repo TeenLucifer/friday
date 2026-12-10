@@ -184,7 +184,7 @@ export default function SidebarProjectTree({ projects, sortOrder = 'name', direc
     [nodeId, watchPaths],
   );
   useFileSystemWatch(effectiveWatchPaths, invalidateDirectories);
-  const upload = useFileTreeUpload({ selectedProject,
+  const upload = useFileTreeUpload({ selectedProject, nodeId,
     onRefresh: () => { refresh.current(true); setFilesystemVersion((version) => version + 1); onFilesystemChange?.(); },
     showToast: (message, type) => { if (type === 'error') setError(message); },
   });
@@ -478,7 +478,7 @@ export default function SidebarProjectTree({ projects, sortOrder = 'name', direc
           </button>}
       </div>, container, node.key);
     })}
-    {fileMenu && <WorkspaceFileMenu key={fileMenu.key} target={fileMenu} onClose={closeFileMenu}
+    {fileMenu && <WorkspaceFileMenu key={fileMenu.key} target={fileMenu} nodeId={nodeId} onClose={closeFileMenu}
       clipboard={fileClipboard} onCopyFile={setFileClipboard}
       onRefresh={() => { refresh.current(true); setFilesystemVersion((version) => version + 1); onFilesystemChange?.(); }}
       onOpenFile={onOpenFile} onOpenSessions={onOpenSessions} onRenameProject={onRenameProject} onRemoveProject={onRemoveProject}

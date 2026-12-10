@@ -21,10 +21,16 @@ import type { ProviderQuotaSnapshot, QuotaResponse } from '@/shared/types';
 const mockQuotaGet = vi.fn();
 const mockSetActiveNodeId = vi.fn();
 let mockActiveNodeId = 'local';
-let mockNodes = [
-  { id: 'local', displayName: 'MacBook', isLocal: true, status: 'online' as const, platform: 'darwin' },
-  { id: 'win-1', displayName: 'Win 工作机', isLocal: false, status: 'online' as const, platform: 'win32' },
-  { id: 'linux-1', displayName: 'Linux 小新', isLocal: false, status: 'online' as const, platform: 'linux' },
+let mockNodes: Array<{
+  id: string;
+  displayName: string;
+  isLocal: boolean;
+  status: 'online' | 'offline';
+  platform: string;
+}> = [
+  { id: 'local', displayName: 'MacBook', isLocal: true, status: 'online', platform: 'darwin' },
+  { id: 'win-1', displayName: 'Win 工作机', isLocal: false, status: 'online', platform: 'win32' },
+  { id: 'linux-1', displayName: 'Linux 小新', isLocal: false, status: 'online', platform: 'linux' },
 ];
 
 vi.mock('@/shared/api', async (importOriginal) => {
@@ -780,4 +786,63 @@ test('useQuotaSnapshot shares a single ref-counted poll timer and rejects stale 
   );
   const staleResult = await autoPromise;
   assert.equal(staleResult, null);
+});
+
+test('useQuotaSnapshot immediately filters offline remote node items, recomputes lowestRemainingPercent, and triggers refresh on onlineNodeKey change', async () => {
+  const now = Date.now();
+  const initialQuota = buildSampleQuotaResponse(now);
+  initialQuota.items.push({
+    provider: 'codex',
+    displayName: 'Codex',
+    nodeId: 'win-1',
+    nodeName: 'Win 工作机',
+    platform: 'win32',
+    status: 'ok',
+    planLabel: 'Pro',
+    groups: [
+      {
+        name: 'Codex Pro',
+        windows: [{ id: 'win-codex-5h', label: '5h 额度', remainingPercent: 5, usedPercent: 95, resetAt: null }],
+      },
+    ],
+    balances: [],
+    lowestRemainingPercent: 5,
+    fetchedAt: new Date(now).toISOString(),
+  });
+  initialQuota.lowestRemainingPercent = 5;
+
+  mockQuotaGet.mockImplementation(async () => makeJsonResponse(initialQuota));
+
+  const { useQuotaSnapshot } = await import('@/modules/sidebar/hooks/useQuotaSnapshot');
+  function QuotaProbe() {
+    const { data, lowestRemainingPercent } = useQuotaSnapshot({ autoFetch: true, silent: true, pollIntervalMs: 0 });
+    return (
+      <div>
+        <span data-testid="probe-item-nodes">{(data?.items ?? []).map((i) => `${i.nodeId}:${i.provider}`).join(',')}</span>
+        <span data-testid="probe-lowest">{lowestRemainingPercent === null ? 'null' : String(lowestRemainingPercent)}</span>
+      </div>
+    );
+  }
+
+  const { rerender } = render(<QuotaProbe />);
+  await waitFor(() => {
+    assert.equal(screen.getByTestId('probe-lowest').textContent, '5');
+    assert.ok(screen.getByTestId('probe-item-nodes').textContent?.includes('win-1:codex'));
+  });
+  assert.equal(mockQuotaGet.mock.calls.length, 1);
+
+  // Transition win-1 offline -> offline items disappear immediately and lowestRemainingPercent recomputes to local 15%, while background refresh=true fires.
+  mockNodes = [
+    { id: 'local', displayName: 'MacBook', isLocal: true, status: 'online', platform: 'darwin' },
+    { id: 'win-1', displayName: 'Win 工作机', isLocal: false, status: 'offline', platform: 'win32' },
+    { id: 'linux-1', displayName: 'Linux 小新', isLocal: false, status: 'online', platform: 'linux' },
+  ];
+  rerender(<QuotaProbe />);
+
+  await waitFor(() => {
+    assert.equal(screen.getByTestId('probe-lowest').textContent, '15');
+    assert.equal(screen.getByTestId('probe-item-nodes').textContent?.includes('win-1:'), false);
+    assert.equal(mockQuotaGet.mock.calls.length, 2);
+  });
+  assert.deepEqual(mockQuotaGet.mock.calls[1][0], { scope: 'all', refresh: true });
 });

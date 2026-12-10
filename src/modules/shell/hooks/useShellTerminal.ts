@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { MutableRefObject, RefObject } from 'react';
 import { ClipboardAddon, type IClipboardProvider } from '@xterm/addon-clipboard';
 import { FitAddon } from '@xterm/addon-fit';
@@ -7,7 +7,9 @@ import { WebglAddon } from '@xterm/addon-webgl';
 import { Terminal } from '@xterm/xterm';
 import type { ITerminalOptions } from '@xterm/xterm';
 
+import { useNodes } from '@/modules/nodes';
 import { useTheme } from '@/shared/context/ThemeContext';
+import { isRemoteNodeId, normalizeNodeId } from '@/shared/nodeRouting';
 import type { MobileTerminalSelectionManager, Project } from '@/shared/types';
 import { copyTextToClipboard } from '@/shared/utils';
 import { TERMINAL_INIT_DELAY_MS } from '@/shared/constants';
@@ -24,10 +26,30 @@ const TERMINAL_PTY_RESIZE_DEBOUNCE_MS = 160;
 const POST_RESIZE_FOLLOW_MS = 450;
 const USER_SCROLL_INTERACTION_WINDOW_MS = 800;
 
-const IS_WINDOWS_HOST = typeof navigator !== 'undefined' && /Win/i.test(navigator.platform);
-
 function isWindowsProjectPath(projectPath: string): boolean {
   return /^[a-z]:[\\/]|^\\\\/i.test(projectPath);
+}
+
+export function shouldUseWindowsConpty(options: {
+  targetPlatform?: string | null;
+  projectPath: string;
+  isRemote: boolean;
+  browserIsWindows?: boolean;
+}): boolean {
+  const normalizedPlatform = typeof options.targetPlatform === 'string'
+    ? options.targetPlatform.trim().toLowerCase()
+    : '';
+  if (normalizedPlatform) {
+    return normalizedPlatform === 'win32' || normalizedPlatform === 'win' || normalizedPlatform === 'windows';
+  }
+  if (isWindowsProjectPath(options.projectPath)) {
+    return true;
+  }
+  if (options.isRemote) {
+    return false;
+  }
+  return options.browserIsWindows
+    ?? (typeof navigator !== 'undefined' && /Win/i.test(navigator.platform));
 }
 
 const TERMINAL_OPTIONS: ITerminalOptions = {
@@ -157,6 +179,7 @@ type UseShellTerminalOptions = {
   fitAddonRef: MutableRefObject<FitAddon | null>;
   wsRef: MutableRefObject<WebSocket | null>;
   selectedProject: Project | null | undefined;
+  nodeId?: string;
   minimal: boolean;
   isRestarting: boolean;
   isActive?: boolean;
@@ -194,6 +217,7 @@ export function useShellTerminal({
   fitAddonRef,
   wsRef,
   selectedProject,
+  nodeId,
   minimal,
   isRestarting,
   isActive = true,
@@ -201,6 +225,17 @@ export function useShellTerminal({
   closeSocket,
 }: UseShellTerminalOptions): UseShellTerminalResult {
   const { isDarkMode } = useTheme();
+  const { getNodePlatform, nodes } = useNodes();
+  const normalizedNodeId = normalizeNodeId(nodeId);
+  const targetNodePlatform = useMemo(() => {
+    const fromGetter = getNodePlatform?.(normalizedNodeId);
+    if (fromGetter) return fromGetter;
+    return nodes.find((node) => normalizeNodeId(node.id) === normalizedNodeId)?.platform;
+  }, [getNodePlatform, nodes, normalizedNodeId]);
+  const targetNodePlatformRef = useRef(targetNodePlatform);
+  useEffect(() => {
+    targetNodePlatformRef.current = targetNodePlatform;
+  }, [targetNodePlatform]);
   const [isInitialized, setIsInitialized] = useState(false);
   // Shows a compact scroll-to-bottom helper only when the viewport is scrolled above live output.
   const [isScrolledUp, setIsScrolledUp] = useState(false);
@@ -269,7 +304,11 @@ export function useShellTerminal({
       return;
     }
 
-    const useWindowsConpty = IS_WINDOWS_HOST || isWindowsProjectPath(selectedProjectKey);
+    const useWindowsConpty = shouldUseWindowsConpty({
+      targetPlatform: targetNodePlatformRef.current,
+      projectPath: selectedProjectKey,
+      isRemote: isRemoteNodeId(normalizedNodeId),
+    });
     const linkController = createTerminalLinkController({
       onOpenFile: (target) => {
         onOpenFileRef.current?.(target);
@@ -958,6 +997,7 @@ export function useShellTerminal({
     isRestarting,
     hasSelectedProject,
     minimal,
+    normalizedNodeId,
     selectedProjectKey,
     terminalContainerRef,
     terminalRef,

@@ -687,7 +687,7 @@ test('AgentCreateModal restricts roles to DB templates, defaults to 工程全栈
     role: '项目验收',
     provider: 'codex',
     avatarPokemonId: 7,
-    initialProjects: [{ projectId: 'proj-alpha', projectNodeId: 'local', memberRole: 'member' }],
+    initialProjects: [{ projectId: 'proj-alpha', projectNodeId: 'hub', memberRole: 'member' }],
     extraInstructions: '负责回归测试',
   });
   assert.equal(mockAgentsCreate.mock.calls[0]?.[1], 'node-win');

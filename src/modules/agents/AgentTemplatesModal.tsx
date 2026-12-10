@@ -71,6 +71,13 @@ function AgentTemplatesModalContent({
   const [syncingNodes, setSyncingNodes] = useState(false);
   const [syncFeedback, setSyncFeedback] = useState<{ kind: 'success' | 'error'; message: string } | null>(null);
 
+  const isTargetNodeOffline = useMemo(() => {
+    const nid = normalizeNodeId(targetNodeId);
+    if (!isRemoteNodeId(nid)) return false;
+    const matched = orderedNodes.find((node) => normalizeNodeId(node.id) === nid);
+    return Boolean(matched && !matched.isLocal && matched.status !== 'online');
+  }, [orderedNodes, targetNodeId]);
+
   const otherOnlineNodes = useMemo(
     () =>
       orderedNodes.filter(
@@ -105,6 +112,17 @@ function AgentTemplatesModalContent({
   const [deletingRole, setDeletingRole] = useState(false);
   const [roleFeedback, setRoleFeedback] = useState<{ kind: 'success' | 'error'; message: string } | null>(null);
   const newRoleNameInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Fall back to local node automatically if the remote node being edited goes offline.
+  if (isTargetNodeOffline && normalizeNodeId(targetNodeId) !== LOCAL_NODE_ID) {
+    setTargetNodeId(LOCAL_NODE_ID);
+    setLoading(true);
+    setLoadError(null);
+    setGlobalFeedback(null);
+    setRoleFeedback(null);
+    setSyncFeedback(null);
+    setConfirmDeleteRole(false);
+  }
 
   // Active headcount per role on the currently selected node (gracefully 0 outside provider).
   const activeCountByRole = useMemo(() => {

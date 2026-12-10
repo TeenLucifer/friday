@@ -6832,6 +6832,7 @@ test('separates people vs projects in chat headers: DM shows personal workspaceD
   assert.deepEqual(mockToggleRepoDrawer.mock.calls.at(-1)?.[0], {
     name: 'tasks/friday-group-chat',
     path: '/workbench/tasks/friday-group-chat',
+    nodeId: 'local',
   });
   fireEvent.click(within(projectActions).getByRole('button', { name: 'README' }));
   assert.deepEqual(mockOpenTaskFile.mock.calls.at(-1), ['/workbench/tasks/friday-group-chat/README.md', 'local']);
@@ -7310,7 +7311,7 @@ test('GroupChatMembersSidebar displays symmetric Mac and Win tags for both local
   assert.equal(formatCompactNodeTag('local', '本机', winHostNodes), 'Win');
   assert.equal(formatCompactNodeTag('node-mac-air', '测试用户的MacBook Air', winHostNodes), 'Mac');
   assert.equal(formatCompactNodeTag('node-darwin', 'darwin-arm64', []), 'Mac');
-  assert.equal(formatCompactNodeTag('node-linux', 'ubuntu-gpu-cluster', []), 'ubuntu-g…');
+  assert.equal(formatCompactNodeTag('node-linux', 'ubuntu-gpu-cluster', []), 'Linux');
 
   // 1. Rendered from Mac host: local Mac member shows `Mac`, remote Win member shows `Win`.
   const macProjectChannel: GroupChannelSummary = {
@@ -7930,6 +7931,7 @@ test('global immutable project:<uuid> channel resolves projectNodeId/projectId m
   assert.deepEqual(mockToggleRepoDrawer.mock.calls.at(-1)?.[0], {
     name: 'tasks/friday-group-chat',
     path: '/workbench/tasks/friday-group-chat',
+    nodeId: 'local',
   });
   fireEvent.click(within(projectActions).getByRole('button', { name: 'README' }));
   assert.deepEqual(mockOpenTaskFile.mock.calls.at(-1), [

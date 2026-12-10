@@ -10,8 +10,9 @@ import { useFileTreeOperations } from '@/modules/file-tree/hooks/useFileTreeOper
 import { useFileTreeUpload } from '@/modules/file-tree/hooks/useFileTreeUpload';
 
 /** Used by the sidebar's VS Code tree to reuse workspace file operations and their confirmations. */
-export function WorkspaceFileMenu({ target, onClose, onRefresh, onOpenFile, onOpenSessions, onRenameProject, onRemoveProject, onCollapseAll, clipboard, onCopyFile }: {
+export function WorkspaceFileMenu({ target, nodeId, onClose, onRefresh, onOpenFile, onOpenSessions, onRenameProject, onRemoveProject, onCollapseAll, clipboard, onCopyFile }: {
   target: WorkspaceFileMenuTarget;
+  nodeId?: string;
   onClose: () => void;
   onRefresh: () => void;
   onOpenFile?: (path: string) => void;
@@ -36,8 +37,8 @@ export function WorkspaceFileMenu({ target, onClose, onRefresh, onOpenFile, onOp
   const showToast = (message: string, type: 'success' | 'error') => {
     if (type === 'error') { failed.current = true; setError(message); }
   };
-  const operations = useFileTreeOperations({ selectedProject: target.project, onRefresh: refresh, showToast });
-  const upload = useFileTreeUpload({ selectedProject: target.project, onRefresh: refresh, showToast });
+  const operations = useFileTreeOperations({ selectedProject: target.project, nodeId, onRefresh: refresh, showToast });
+  const upload = useFileTreeUpload({ selectedProject: target.project, nodeId, onRefresh: refresh, showToast });
   const busy = operations.operationLoading || upload.operationLoading;
   const editing = operations.isCreating || Boolean(operations.renamingItem) || pasteName !== null;
   const deleting = operations.deleteConfirmation.isOpen;
@@ -52,7 +53,9 @@ export function WorkspaceFileMenu({ target, onClose, onRefresh, onOpenFile, onOp
     try {
       let item = target.item;
       if (item.type === 'directory' && target.project) {
-        const response = await api.getFiles(target.project.projectId);
+        const response = nodeId
+          ? await api.getFiles(target.project.projectId, {}, nodeId)
+          : await api.getFiles(target.project.projectId);
         if (!response.ok) throw new Error(t('explorer.downloadFailed'));
         const nodes = await response.json() as FileTreeNode[];
         const normalize = (path: string) => path.replace(/\\/g, '/').toLowerCase().replace(/\/$/, '');
@@ -93,11 +96,15 @@ export function WorkspaceFileMenu({ target, onClose, onRefresh, onOpenFile, onOp
     if (!clipboard || !target.project || !pasteName) return;
     if (pasteName === '.' || pasteName === '..' || /[\\/:*?"<>|]/.test(pasteName)) { setError(t('explorer.invalidName')); return; }
     try {
-      const listing = await api.browseFilesystem(parentPath, true);
+      const listing = nodeId
+        ? await api.browseFilesystem(parentPath, true, nodeId)
+        : await api.browseFilesystem(parentPath, true);
       const entries = await listing.json();
       if (!listing.ok) throw new Error(entries.error || t('explorer.copyFailed'));
       if (entries.suggestions.some((entry: { name: string }) => entry.name.toLowerCase() === pasteName.toLowerCase())) throw new Error(t('explorer.alreadyExists'));
-      const response = await api.readFileBlob(clipboard.projectId, clipboard.path);
+      const response = nodeId
+        ? await api.readFileBlob(clipboard.projectId, clipboard.path, {}, nodeId)
+        : await api.readFileBlob(clipboard.projectId, clipboard.path);
       if (!response.ok) throw new Error(t('explorer.copyFailed'));
       const blob = await response.blob();
       await upload.uploadFiles([new File([blob], pasteName, { type: blob.type })], parentPath);

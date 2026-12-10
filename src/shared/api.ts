@@ -198,16 +198,23 @@ export function createApi(fetchFn: FetchImpl = authenticatedFetch) {
   createFile: (
     projectId: string,
     { path, type, name }: { path: string; type: string; name: string },
-  ) => post(`/api/file-tree/projects/${projectId}/files/create`, { path, type, name }),
+    nodeId?: string,
+  ) => post(withNodeApiPrefix(`/api/file-tree/projects/${encodeURIComponent(projectId)}/files/create`, nodeId), { path, type, name }),
 
-  renameFile: (projectId: string, { oldPath, newName }: { oldPath: string; newName: string }) =>
-    put(`/api/file-tree/projects/${projectId}/files/rename`, { oldPath, newName }),
+  renameFile: (
+    projectId: string,
+    { oldPath, newName }: { oldPath: string; newName: string },
+    nodeId?: string,
+  ) => put(withNodeApiPrefix(`/api/file-tree/projects/${encodeURIComponent(projectId)}/files/rename`, nodeId), { oldPath, newName }),
 
-  deleteFile: (projectId: string, { path, type }: { path: string; type: string }) =>
-    del(`/api/file-tree/projects/${projectId}/files`, { path, type }),
+  deleteFile: (
+    projectId: string,
+    { path, type }: { path: string; type: string },
+    nodeId?: string,
+  ) => del(withNodeApiPrefix(`/api/file-tree/projects/${encodeURIComponent(projectId)}/files`, nodeId), { path, type }),
 
-  uploadFilesUrl: (projectId: string) =>
-    `/api/file-tree/projects/${encodeURIComponent(projectId)}/files/upload`,
+  uploadFilesUrl: (projectId: string, nodeId?: string) =>
+    withNodeApiPrefix(`/api/file-tree/projects/${encodeURIComponent(projectId)}/files/upload`, nodeId),
 
   browseFilesystem: (dirPath: string | null = null, includeFiles = false, nodeId?: string) =>
     get(withNodeApiPrefix(`/api/file-tree/browse-filesystem${query({ path: dirPath, includeFiles: includeFiles || undefined })}`, nodeId)),
@@ -250,8 +257,8 @@ export function createApi(fetchFn: FetchImpl = authenticatedFetch) {
 
   // Hub media store (terminal & group chat images)
   assets: {
-    uploadImages: (formData: FormData) =>
-      authenticatedFetch('/api/assets/images', { method: 'POST', body: formData }),
+    uploadImages: (formData: FormData, nodeId?: string) =>
+      fetchFn(withNodeApiPrefix('/api/assets/images', nodeId), { method: 'POST', body: formData }),
     image: (filename: string, options: ApiRequestOptions = {}) =>
       get(`/api/assets/images/${encodeURIComponent(filename)}`, options),
   },

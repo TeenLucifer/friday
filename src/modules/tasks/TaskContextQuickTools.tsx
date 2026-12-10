@@ -181,9 +181,7 @@ export function SessionInlineRenameControl({
   onRenamed,
 }: SessionInlineRenameControlProps) {
   const { renameSession, workspaceActions } = useTasks();
-  const isFriday = taskId === '_friday';
   const resolvedNodeId = normalizeNodeId(nodeId);
-  const isRemote = isRemoteNodeId(resolvedNodeId);
   const resolvedProvider: LLMProvider = provider ?? 'agy';
   const safeFallback = fallbackTitle?.trim() || sessionId.slice(0, 12);
   const editKey = `${resolvedNodeId}:${taskId}:${resolvedProvider}:${sessionId}`;
@@ -231,9 +229,7 @@ export function SessionInlineRenameControl({
     if (typeof renameSession !== 'function') return;
 
     try {
-      const updatedTask = isRemote || isFriday
-        ? await renameSession(taskId, sessionId, trimmed, resolvedProvider, resolvedNodeId)
-        : await renameSession(taskId, sessionId, trimmed, resolvedProvider);
+      const updatedTask = await renameSession(taskId, sessionId, trimmed, resolvedProvider, resolvedNodeId);
       const updatedBinding = updatedTask?.sessions?.find(
         (item) => item.id === sessionId && item.provider === resolvedProvider,
       ) ?? updatedTask?.sessions?.find((item) => item.id === sessionId);
@@ -347,7 +343,6 @@ export function TaskContextQuickActions({
     selectedTask,
     taskNodeId,
     isFriday,
-    isRemoteTask,
     availableRepos,
     workbenchRoot,
     repoGitSummaries,
@@ -378,11 +373,7 @@ export function TaskContextQuickActions({
   };
 
   const persistRepos = (nextRepos: string[]) => {
-    if (isRemoteTask) {
-      void updateTask(selectedTask.id, { repos: nextRepos }, taskNodeId);
-    } else {
-      void updateTask(selectedTask.id, { repos: nextRepos });
-    }
+    void updateTask(selectedTask.id, { repos: nextRepos }, taskNodeId);
   };
 
   const handleFolderSelected = (folderPath: string) => {
@@ -454,7 +445,7 @@ export function TaskContextQuickActions({
                 >
                   <button
                     type="button"
-                    onClick={() => (isRemoteTask ? toggleRepoByName(repo, taskNodeId) : toggleRepoByName(repo))}
+                    onClick={() => toggleRepoByName(repo, taskNodeId)}
                     title={gitTooltip}
                     className={`inline-flex h-[22px] shrink-0 items-center gap-1 rounded border px-1.5 font-mono text-[10px] leading-none transition-colors ${
                       isOwnRepo ? 'group-focus-within/repo:pr-5 group-hover/repo:pr-5' : ''
@@ -508,11 +499,11 @@ export function TaskContextQuickActions({
       <div className="flex shrink-0 items-center gap-1">
         <button
           type="button"
-          onClick={() => toggleRepoDrawer(
-            isRemoteTask
-              ? { name: `tasks/${selectedTask.id}`, path: selectedTask.taskDir, nodeId: taskNodeId }
-              : { name: `tasks/${selectedTask.id}`, path: selectedTask.taskDir },
-          )}
+          onClick={() => toggleRepoDrawer({
+            name: `tasks/${selectedTask.id}`,
+            path: selectedTask.taskDir,
+            nodeId: taskNodeId,
+          })}
           title={mode === 'project' ? `打开项目目录：${selectedTask.taskDir}` : `打开任务工作目录：${selectedTask.taskDir}`}
           className={`inline-flex h-[22px] items-center gap-1 rounded border px-1.5 font-mono text-[10px] leading-none transition-colors ${
             taskDirActive

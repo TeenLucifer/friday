@@ -99,6 +99,8 @@ import {
   USER_PARTICIPANT_KEY,
   USER_READER_ID,
   validateAndNormalizeMentions,
+  type AgentMetaOriginMeta,
+  type AgentMetaUpdatedEvent,
   type AgentProgressionOriginMeta,
   type AgentProgressionUpdatedEvent,
   type ClientVisibilityState,
@@ -201,6 +203,8 @@ export {
 };
 
 export type {
+  AgentMetaOriginMeta,
+  AgentMetaUpdatedEvent,
   AgentProgressionOriginMeta,
   AgentProgressionUpdatedEvent,
   ClientVisibilityState,
@@ -258,6 +262,7 @@ export function createGroupChatModule(options: {
   const service = createGroupChatService({
     tasksService: options.tasksService,
     workbenchRoot: options.workbenchRoot,
+    getSelfPeerId: () => options.nodesService?.getSelfId() ?? null,
     getRemoteNodeById: (nodeId) => options.nodesService?.getStoredNodeById(nodeId),
     listRemoteNodes: () => options.nodesService?.listStoredRemoteNodes() ?? [],
     resolveRemoteNodeName: (nodeId) => {

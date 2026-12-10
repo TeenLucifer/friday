@@ -2,9 +2,11 @@ import { createContext, useCallback, useContext, useEffect, useMemo, useRef, use
 import type { ReactNode } from 'react';
 
 import { useAuth } from '@/modules/auth';
+import { useNodes } from '@/modules/nodes';
 import { api, publishAgentsSnapshot, readApiJson } from '@/shared/api';
 import { useBusySessionIdSetOptional } from '@/shared/context/SessionProtectionContext';
 import {
+  isRemoteNodeId,
   LOCAL_NODE_ID,
   normalizeNodeId,
   toTargetNodePerspective,
@@ -184,8 +186,22 @@ export function AgentsProvider({ children }: { children: ReactNode }) {
   const { isLoading: isAuthLoading, user } = useAuth();
   const hasAuthenticatedUser = Boolean(user);
   const busySessionIds = useBusySessionIdSetOptional();
+  const nodesContext = useNodes();
+  const isNodesLoading = Boolean(nodesContext?.isLoading);
+  const onlineNodeIds = useMemo(() => {
+    const source = Array.isArray(nodesContext?.onlineNodes)
+      ? nodesContext.onlineNodes
+      : Array.isArray(nodesContext?.nodes)
+        ? nodesContext.nodes.filter((node) => Boolean(node.isLocal || normalizeNodeId(node.id) === LOCAL_NODE_ID || node.status === 'online'))
+        : [];
+    return Array.from(new Set(source.map((node) => normalizeNodeId(node.id)))).sort();
+  }, [nodesContext?.nodes, nodesContext?.onlineNodes]);
+  const onlineNodeKey = onlineNodeIds.join('|');
 
   const [rawAgents, setRawAgents] = useState<AgentRecord[]>([]);
+  const [hasCompletedInitialAgentsLoad, setHasCompletedInitialAgentsLoad] = useState(false);
+  const prevOnlineNodeKeyRef = useRef<string | null>(null);
+  const didCheckInitialMissingRemoteRef = useRef(false);
   const rawAgentsRef = useRef<AgentRecord[]>([]);
   useEffect(() => {
     rawAgentsRef.current = rawAgents;
@@ -241,6 +257,7 @@ export function AgentsProvider({ children }: { children: ReactNode }) {
     } finally {
       if (mountedRef.current) {
         setIsLoading(false);
+        setHasCompletedInitialAgentsLoad(true);
       }
     }
   }, []);
@@ -293,6 +310,55 @@ export function AgentsProvider({ children }: { children: ReactNode }) {
     void refreshAgents();
     void refreshTemplates();
   }, [hasAuthenticatedUser, isAuthLoading, refreshAgents, refreshTemplates]);
+
+  // Re-fetch agents automatically whenever remote nodes come online/offline or finish initial discovery with missing remote rosters.
+  useEffect(() => {
+    if (isNodesLoading) return;
+    if (!IS_PLATFORM && (isAuthLoading || !hasAuthenticatedUser)) return;
+
+    if (prevOnlineNodeKeyRef.current === null) {
+      prevOnlineNodeKeyRef.current = onlineNodeKey;
+      if (hasCompletedInitialAgentsLoad && !didCheckInitialMissingRemoteRef.current) {
+        didCheckInitialMissingRemoteRef.current = true;
+        const missingRemote = onlineNodeIds.some(
+          (nodeId) =>
+            nodeId !== LOCAL_NODE_ID
+            && !rawAgentsRef.current.some((agent) => normalizeNodeId(agent.nodeId) === nodeId),
+        );
+        if (missingRemote) {
+          void refreshAgents();
+        }
+      }
+      return;
+    }
+
+    if (prevOnlineNodeKeyRef.current !== onlineNodeKey) {
+      prevOnlineNodeKeyRef.current = onlineNodeKey;
+      didCheckInitialMissingRemoteRef.current = true;
+      void refreshAgents();
+      return;
+    }
+
+    if (hasCompletedInitialAgentsLoad && !didCheckInitialMissingRemoteRef.current) {
+      didCheckInitialMissingRemoteRef.current = true;
+      const missingRemote = onlineNodeIds.some(
+        (nodeId) =>
+          nodeId !== LOCAL_NODE_ID
+          && !rawAgentsRef.current.some((agent) => normalizeNodeId(agent.nodeId) === nodeId),
+      );
+      if (missingRemote) {
+        void refreshAgents();
+      }
+    }
+  }, [
+    hasAuthenticatedUser,
+    hasCompletedInitialAgentsLoad,
+    isAuthLoading,
+    isNodesLoading,
+    onlineNodeIds,
+    onlineNodeKey,
+    refreshAgents,
+  ]);
 
   // Auto-refresh team roster when WorkspaceMain binds a newly booted CLI sessionId onto an agent.
   useEffect(() => {
@@ -354,14 +420,32 @@ export function AgentsProvider({ children }: { children: ReactNode }) {
     };
   }, [hasAuthenticatedUser, isAuthLoading, refreshAgents, refreshTemplates]);
 
-  // Overlay live local busySessionIds onto agents in 0ms for instant avatar presence feedback.
-  const agents = useMemo<AgentRecord[]>(() => {
-    if (!busySessionIds || busySessionIds.size === 0 || rawAgents.length === 0) {
+  const offlineRemoteNodeIds = useMemo(() => {
+    const set = new Set<string>();
+    for (const node of nodesContext?.nodes ?? []) {
+      const nid = normalizeNodeId(node.id);
+      if (isRemoteNodeId(nid) && !node.isLocal && node.status !== 'online') {
+        set.add(nid);
+      }
+    }
+    return set;
+  }, [nodesContext?.nodes]);
+
+  const onlineAgents = useMemo<AgentRecord[]>(() => {
+    if (offlineRemoteNodeIds.size === 0 || rawAgents.length === 0) {
       return rawAgents;
     }
+    return rawAgents.filter((agent) => !offlineRemoteNodeIds.has(normalizeNodeId(agent.nodeId)));
+  }, [offlineRemoteNodeIds, rawAgents]);
+
+  // Overlay live local busySessionIds onto local agents in 0ms for instant avatar presence feedback.
+  const agents = useMemo<AgentRecord[]>(() => {
+    if (!busySessionIds || busySessionIds.size === 0 || onlineAgents.length === 0) {
+      return onlineAgents;
+    }
     let changed = false;
-    const next = rawAgents.map((agent) => {
-      if (agent.sessionId && busySessionIds.has(agent.sessionId)) {
+    const next = onlineAgents.map((agent) => {
+      if (!isRemoteNodeId(agent.nodeId) && agent.sessionId && busySessionIds.has(agent.sessionId)) {
         if (agent.alive && agent.busy && agent.ptyState === 'running') {
           return agent;
         }
@@ -370,8 +454,8 @@ export function AgentsProvider({ children }: { children: ReactNode }) {
       }
       return agent;
     });
-    return changed ? next : rawAgents;
-  }, [busySessionIds, rawAgents]);
+    return changed ? next : onlineAgents;
+  }, [busySessionIds, onlineAgents]);
 
   const membersByProjectKey = useMemo<Record<string, ProjectMemberRecord[]>>(() => {
     const derived = deriveMembersMapFromAgents(agents);
@@ -406,8 +490,15 @@ export function AgentsProvider({ children }: { children: ReactNode }) {
   const createAgent = useCallback(
     async (input: CreateAgentInput, nodeId?: string): Promise<AgentRecord> => {
       const targetNode = normalizeNodeId(nodeId ?? LOCAL_NODE_ID);
+      const outboundInitialProjects = input.initialProjects?.map((proj) => ({
+        ...proj,
+        projectNodeId: toTargetNodePerspective(proj.projectNodeId ?? LOCAL_NODE_ID, targetNode),
+      }));
+      const outboundInput = outboundInitialProjects
+        ? { ...input, initialProjects: outboundInitialProjects }
+        : input;
       const response = await api.agents.create(
-        input as Parameters<typeof api.agents.create>[0],
+        outboundInput as Parameters<typeof api.agents.create>[0],
         targetNode === LOCAL_NODE_ID ? undefined : targetNode,
       );
       const payload = await readApiJson<AgentSingleResponse & Partial<AgentRecord>>(response);

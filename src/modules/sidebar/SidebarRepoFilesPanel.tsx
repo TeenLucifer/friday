@@ -357,11 +357,7 @@ export default function SidebarRepoFilesPanel({
     async (entry: ChangedFileEntry) => {
       if (entry.kind === 'deleted' || !gitSummary) return;
       const absPath = joinRepoFilePath(gitSummary.rootPath, entry.relativePath);
-      if (isRemoteTarget) {
-        workspaceActions.openTaskFile(absPath, targetNodeId);
-        return;
-      }
-      const owner = resolveFileOwner(absPath);
+      const owner = isRemoteTarget ? targetProject : resolveFileOwner(absPath);
 
       if (entry.kind === 'modified') {
         try {
@@ -381,9 +377,14 @@ export default function SidebarRepoFilesPanel({
         }
       }
 
+      if (isRemoteTarget) {
+        workspaceActions.openTaskFile(absPath, targetNodeId);
+        return;
+      }
+
       palette.openFileInEditor(absPath, undefined, owner);
     },
-    [gitSummary, isRemoteTarget, palette, resolveFileOwner, statusRequestPath, targetNodeId, targetProject.projectId, workspaceActions],
+    [gitSummary, isRemoteTarget, palette, resolveFileOwner, statusRequestPath, targetNodeId, targetProject, workspaceActions],
   );
 
   return (

@@ -6,8 +6,10 @@ import path from 'node:path';
 import { describe, it } from 'node:test';
 
 import Database from 'better-sqlite3';
+import express from 'express';
 import { WebSocket, WebSocketServer } from 'ws';
 
+import { getOrCreateLocalDispatchToken } from '@/modules/auth/index.js';
 import { createGroupChatRepository } from '@/modules/database/index.js';
 import {
   rewriteAttachmentsNodePerspective,
@@ -21,10 +23,12 @@ import {
   buildNodeSyncCursorId,
   buildRemoteGroupSyncWsUrl,
   createGroupChatCoordinator,
+  createGroupChatRouter,
   createGroupChatService,
   createGroupChatSyncManager,
   ingestSyncedAttachmentsToHubAssets,
   ingestSyncedAttachmentsToLocalAssets,
+  resolveDmWakeTargets,
   resolveProjectGroupWakeTargets,
 } from '@/modules/group-chat/index.js';
 import type { StoredRemoteNode } from '@/modules/nodes/index.js';
@@ -2312,27 +2316,31 @@ describe('group-chat multi-node /ws/group-sync', () => {
         agentsRepository: {
           listAgents: () => localAgents as never,
         },
+        getSelfPeerId: () => 'peer-win-self',
         getNodeName: () => 'DESKTOP-TAC2FP7',
       });
 
-      // 1. Cold-start (assignedNodeIdOnHub === null): `syncProjectGroupChannel` normalizes local agent's
-      //    stale remote nodeId to `'local'` while keeping `'hub'` and truly remote `'node-other'` intact.
+      // 1. Cold-start (assignedNodeIdOnHub === null): `syncProjectGroupChannel` normalizes our own
+      //    `selfPeerId` to `'local'` while NEVER hijacking a foreign peer's same-name agent (`node-other:win-qa-2`)!
       const coldSynced = nodeService.syncProjectGroupChannel({
         projectId: 'app-core',
         projectTitle: 'app-core标记改图',
         members: [
-          { agentId: 'win-qa-2', agentNodeId: 'node-63b0110dc139', name: 'Win 验收 2 号', memberRole: 'pm' },
+          { agentId: 'win-qa-2', agentNodeId: 'peer-win-self', name: 'Win 验收 2 号', memberRole: 'pm' },
+          { agentId: 'win-qa-2', agentNodeId: 'node-foreign', name: 'Foreign Same-Name QA', memberRole: 'member' },
           { agentId: 'mac-pm', agentNodeId: 'hub', name: 'Mac PM', sessionId: 'sess-mac-pm', memberRole: 'member' },
           { agentId: 'other-dev', agentNodeId: 'node-other', name: 'Other Dev', sessionId: 'sess-other', memberRole: 'member' },
         ],
       });
       assert.ok(coldSynced.channel);
-      const coldWinQa = coldSynced.channel.participants.find((p) => p.agentId === 'win-qa-2');
+      const coldWinQa = coldSynced.channel.participants.find((p) => p.agentId === 'win-qa-2' && p.nodeId === 'local');
+      const foreignSameName = coldSynced.channel.participants.find((p) => p.agentId === 'win-qa-2' && p.nodeId === 'node-foreign');
       const coldMacPm = coldSynced.channel.participants.find((p) => p.agentId === 'mac-pm');
       const coldOtherDev = coldSynced.channel.participants.find((p) => p.agentId === 'other-dev');
       assert.equal(coldWinQa?.nodeId, 'local');
       assert.equal(coldWinQa?.sessionId, 'sess-win-qa-2');
       assert.equal(coldWinQa?.key, 'session:local:app-core:sess-win-qa-2');
+      assert.equal(foreignSameName?.nodeId, 'node-foreign');
       assert.equal(coldMacPm?.nodeId, 'hub');
       assert.equal(coldOtherDev?.nodeId, 'node-other');
 
@@ -3659,6 +3667,398 @@ describe('group-chat multi-node /ws/group-sync', () => {
       await winServer.close().catch(() => undefined);
       macStore.db.close();
       winStore.db.close();
+    }
+  });
+
+  it('v2.9.0 symmetric /ws/group-sync: bidirectional reconnect replay, downstream cursor & notifications, main-group avatar sync, agent.meta_updated sync, and peer-mesh DM/wakeup parity', async () => {
+    const macStore = createMemoryRepo();
+    const winStore = createMemoryRepo();
+    const macSelfPeerId = 'peer-mac-v290';
+    const winSelfPeerId = 'peer-win-v290';
+
+    const macRemoteNode: StoredRemoteNode = {
+      id: 'node-win-v290',
+      peerId: winSelfPeerId,
+      name: 'Win工作机',
+      url: 'http://127.0.0.1:1',
+      token: 'tok-v290',
+      insecureTls: false,
+      createdAt: '2026-12-08T00:00:00.000Z',
+      updatedAt: '2026-12-08T00:00:00.000Z',
+    };
+    const winRemoteNode: StoredRemoteNode = {
+      id: 'node-mac-v290',
+      peerId: macSelfPeerId,
+      name: 'MacBook',
+      url: 'http://127.0.0.1:1',
+      token: 'tok-v290',
+      insecureTls: false,
+      createdAt: '2026-12-08T00:00:00.000Z',
+      updatedAt: '2026-12-08T00:00:00.000Z',
+    };
+
+    const macStatusChanges: Array<{ nodeId: string; status: 'online' | 'offline' }> = [];
+    const winStatusChanges: Array<{ nodeId: string; status: 'online' | 'offline' }> = [];
+    const proxiedAvatarCalls: Array<{ nodeId: string; channelId: string; avatar: string | null }> = [];
+
+    const macService = createGroupChatService({
+      repository: macStore.repository,
+      getNodeName: () => 'MacBook',
+      getSelfPeerId: () => macSelfPeerId,
+      listRemoteNodes: () => [macRemoteNode],
+      getRemoteNodeById: (id) => (id === macRemoteNode.id || id === winSelfPeerId ? macRemoteNode : null),
+      proxyRemoteChannelAvatar: async (node, channelId, avatar) => {
+        proxiedAvatarCalls.push({ nodeId: node.id, channelId, avatar });
+      },
+    });
+    const winService = createGroupChatService({
+      repository: winStore.repository,
+      getNodeName: () => 'Win工作机',
+      getSelfPeerId: () => winSelfPeerId,
+      listRemoteNodes: () => [winRemoteNode],
+      getRemoteNodeById: (id) => (id === winRemoteNode.id || id === macSelfPeerId ? winRemoteNode : null),
+    });
+
+    const winNotifications: Array<{ messageId: number; content: string }> = [];
+    winService.subscribeDesktopNotifications((n) => {
+      winNotifications.push({ messageId: n.messageId, content: n.body });
+    });
+
+    const macBrowserFrames: Array<Record<string, unknown>> = [];
+    const winBrowserFrames: Array<Record<string, unknown>> = [];
+    macService.attachWebSocketClient({
+      readyState: WebSocket.OPEN,
+      send: (raw: string) => macBrowserFrames.push(JSON.parse(raw) as Record<string, unknown>),
+    });
+    const winWs = {
+      readyState: WebSocket.OPEN,
+      send: (raw: string) => winBrowserFrames.push(JSON.parse(raw) as Record<string, unknown>),
+    };
+    winService.attachWebSocketClient(winWs);
+    winService.setClientVisibility(winWs, 'hidden');
+
+    const winSync = createGroupChatSyncManager({
+      groupChatService: winService,
+      getSelfPeerId: () => winSelfPeerId,
+      nodesService: {
+        getSelfId: () => winSelfPeerId,
+        listStoredRemoteNodes: () => [winRemoteNode],
+        onNodesChanged: () => () => undefined,
+        markNodeStatus: (nodeId, status) => {
+          winStatusChanges.push({ nodeId, status });
+          return true;
+        },
+      },
+    });
+    const winServer = await startNodeSyncServer({
+      expectedToken: 'tok-v290',
+      onSyncSocket: (ws) => winSync.handleSyncConnection(ws),
+    });
+    macRemoteNode.url = winServer.baseUrl;
+
+    const macSync = createGroupChatSyncManager({
+      groupChatService: macService,
+      getSelfPeerId: () => macSelfPeerId,
+      initialBackoffMs: 50,
+      maxBackoffMs: 200,
+      nodesService: {
+        getSelfId: () => macSelfPeerId,
+        listStoredRemoteNodes: () => [macRemoteNode],
+        onNodesChanged: () => () => undefined,
+        markNodeStatus: (nodeId, status) => {
+          macStatusChanges.push({ nodeId, status });
+          return true;
+        },
+      },
+    });
+
+    try {
+      // 1. Pre-connection offline message on Mac (initiator) -> must be replayed to Win on `hello_ack` with `isReplay: true` (no notification storm!).
+      const missedOnMac = await macService.sendMessage({
+        channelId: 'group',
+        senderType: 'member',
+        agentId: 'mac-eng',
+        senderName: 'Mac 工程',
+        content: '离线期间 Mac 发的补传消息',
+        needsUserAttention: true,
+      });
+
+      winSync.start();
+      macSync.start();
+
+      await waitForCondition(() => macSync.getSyncStatuses()[0]?.state === 'connected');
+      await waitForCondition(() =>
+        winService.readMessages({ channelId: 'group', limit: 20 }).messages.some(
+          (m) => m.msgUid === missedOnMac.message.msgUid,
+        ),
+      );
+      // Replay MUST NOT trigger desktop notifications, and Win advances its downstream `sync:` cursor!
+      assert.equal(winNotifications.length, 0);
+      assert.ok(winService.repository.getCursor(buildNodeSyncCursorId('node-mac-v290')).lastMessageId >= missedOnMac.message.id);
+      assert.equal(macStatusChanges.at(-1)?.status, 'online');
+      assert.equal(winStatusChanges.at(-1)?.status, 'online');
+
+      // 2. Real-time downstream message from Mac -> Win MUST trigger Win desktop notification symmetrically!
+      const liveFromMac = await macService.sendMessage({
+        channelId: 'group',
+        senderType: 'member',
+        agentId: 'mac-eng',
+        senderName: 'Mac 工程',
+        content: '实时提醒 Win 用户',
+        needsUserAttention: true,
+      });
+      await waitForCondition(() => winNotifications.length === 1);
+      assert.ok(winNotifications[0]?.content.includes('实时提醒 Win 用户'));
+      assert.ok(winService.repository.getCursor(buildNodeSyncCursorId('node-mac-v290')).lastMessageId >= liveFromMac.message.id);
+
+      // 3. Mutual cross-node DMs converge onto ONE canonical local-perspective channel on each machine (zero DM split!).
+      const macDm = await macService.sendMessage({
+        senderType: 'member',
+        agentId: 'mac-eng',
+        senderName: 'Mac 工程',
+        toNodeId: 'node-win-v290',
+        toAgentId: 'win-eng',
+        content: 'Mac 发起私聊',
+      });
+      assert.equal(macDm.channelId, 'dm:agent:local:mac-eng__agent:node-win-v290:win-eng');
+      await waitForCondition(() =>
+        winService.readMessages({ channelId: 'dm:agent:local:win-eng__agent:node-mac-v290:mac-eng', limit: 10 }).messages.length === 1,
+      );
+      // Win initiates back via `toNodeId: macSelfPeerId` (not passing `channelId`): MUST hit the exact same DM channel!
+      const winDmReply = await winService.sendMessage({
+        senderType: 'member',
+        agentId: 'win-eng',
+        senderName: 'Win 工程',
+        toNodeId: macSelfPeerId,
+        toAgentId: 'mac-eng',
+        content: 'Win 反向点名私聊',
+      });
+      assert.equal(winDmReply.channelId, 'dm:agent:local:win-eng__agent:node-mac-v290:mac-eng');
+      await waitForCondition(() =>
+        macService.readMessages({ channelId: macDm.channelId, limit: 10 }).messages.length === 2,
+      );
+      assert.equal(
+        winService.listChannels().channels.filter((c) => c.kind === 'dm').length,
+        1,
+      );
+      assert.equal(
+        macService.listChannels().channels.filter((c) => c.kind === 'dm').length,
+        1,
+      );
+
+      // 4. Main-group (`group`) avatar update syncs across `/ws/group-sync`.
+      await macService.updateProjectChannelAvatar('group', 'ball:master');
+      await waitForCondition(() => winService.repository.getChannelById('group')?.avatar === 'ball:master');
+
+      // 5. Remote-owned project avatar update proxies back to owning node (`macRemoteNode`).
+      const remoteProj = macService.repository.upsertChannel({
+        id: 'project:11111111-1111-4111-8111-111111111111',
+        kind: 'group',
+        title: 'Win 视觉项目 · 项目群',
+        projectNodeId: 'node-win-v290',
+        projectId: 'win-vision',
+        participants: [{ key: 'user:local', kind: 'user', nodeId: 'local', label: '老板' }],
+      }).channel;
+      await macService.updateProjectChannelAvatar(remoteProj.id, 'stone:fire');
+      assert.deepEqual(proxiedAvatarCalls, [
+        { nodeId: 'node-win-v290', channelId: remoteProj.id, avatar: 'stone:fire' },
+      ]);
+
+      // 6. Remote agent metadata update (`agent.meta_updated`: evolve/rename/archive) syncs across peers
+      //    and pushes `agents_updated` over `/ws/group`.
+      winService.publishAgentMetaUpdated(
+        {
+          nodeId: 'local',
+          agentId: 'win-eng',
+          name: 'Win 喷火龙',
+          avatarPokemonId: 6,
+          status: 'active',
+        },
+        { origin: 'local' },
+      );
+      await waitForCondition(() =>
+        macBrowserFrames.some((f) => f.type === 'agents_updated' && f.agentId === 'win-eng'),
+      );
+      const dmAfterRename = macService.listChannels().channels.find((c) => c.id === macDm.channelId);
+      const winParticipant = dmAfterRename?.participants.find((p) => p.agentId === 'win-eng');
+      assert.equal(winParticipant?.avatarPokemonId, 6);
+      assert.equal(winParticipant?.label, 'Win 喷火龙');
+
+      // 7. 3-node self-aliases (`Set<string>`): adding peer C alias never clobbers peer B alias!
+      macService.setAssignedNodeIdOnHub('mac-on-win');
+      macService.setAssignedNodeIdOnHub('mac-on-linux');
+      assert.equal(macService.isSelfNodeId('mac-on-win'), true);
+      assert.equal(macService.isSelfNodeId('mac-on-linux'), true);
+      assert.equal(macService.isSelfNodeId(macSelfPeerId), true);
+      assert.equal(macService.isSelfNodeId('node-other-stranger'), false);
+
+      // 8. `broadcastNodesUpdated` pushes `{ type: 'nodes_updated', nodeId, status }` to `/ws/group` clients.
+      macService.broadcastNodesUpdated({ nodeId: 'node-win-v290', status: 'offline' });
+      assert.ok(
+        macBrowserFrames.some(
+          (f) => f.type === 'nodes_updated' && f.nodeId === 'node-win-v290' && f.status === 'offline',
+        ),
+      );
+
+      // 9. `wakeup-routing.ts` peer-mesh `downstream` with `mentionsNormalizedToLocal: true` resolves sender from `message.nodeId`.
+      const dmChannelForWake = {
+        id: 'dm:agent:local:win-eng__agent:node-mac-v290:mac-eng',
+        kind: 'dm' as const,
+        title: 'Win 工程 ↔ Mac 工程',
+        participants: [
+          {
+            key: 'agent:local:win-eng',
+            kind: 'task' as const,
+            nodeId: 'local',
+            taskId: 'win-eng',
+            agentId: 'win-eng',
+            label: 'Win 工程',
+          },
+          {
+            key: 'agent:node-mac-v290:mac-eng',
+            kind: 'task' as const,
+            nodeId: 'node-mac-v290',
+            taskId: 'mac-eng',
+            agentId: 'mac-eng',
+            label: 'Mac 工程',
+          },
+        ],
+        createdAt: '2026-12-08T00:00:00.000Z',
+        updatedAt: '2026-12-08T00:00:00.000Z',
+      };
+      const wakeTargets = resolveDmWakeTargets({
+        message: {
+          id: 99,
+          msgUid: 'msg-dm-mesh-1',
+          channelId: dmChannelForWake.id,
+          senderType: 'member',
+          senderName: 'Mac 工程',
+          nodeId: 'node-mac-v290',
+          nodeName: 'MacBook',
+          taskId: 'mac-eng',
+          taskTitle: 'Mac 工程',
+          agentId: 'mac-eng',
+          sessionId: null,
+          provider: 'agy',
+          kind: 'chat',
+          background: null,
+          conclusion: null,
+          content: 'ping from mac peer',
+          artifacts: [],
+          attachments: [],
+          mentions: ['agent:local:win-eng'],
+          needsUserAttention: false,
+          createdAt: '2026-12-08T00:00:00.000Z',
+        },
+        channel: dmChannelForWake,
+        origin: 'downstream',
+        assignedNodeIdOnHub: null,
+        targetNodeId: 'local',
+        mentionsNormalizedToLocal: true,
+      });
+      assert.equal(wakeTargets.length, 1);
+      assert.equal(wakeTargets[0]?.agentId, 'win-eng');
+    } finally {
+      macSync.stop();
+      winSync.stop();
+      await winServer.close().catch(() => undefined);
+      macStore.db.close();
+      winStore.db.close();
+    }
+  });
+
+  it('v2.9.0 remote-avatar-cache dual-key (id/peerId), no 15s offline null lock, invalidateNode, and GET /api/group/artifact-image?nodeId=<selfPeerId>', async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'friday-v290-avatar-art-'));
+    const store = createMemoryRepo();
+    const selfPeerId = 'peer-mac-art-self';
+    const remotePeerId = 'peer-win-art-remote';
+    const remoteNode: StoredRemoteNode = {
+      id: 'node-win-art',
+      peerId: remotePeerId,
+      name: 'Win Art',
+      url: 'http://127.0.0.1:1',
+      token: 'tok',
+      insecureTls: false,
+      createdAt: '2026-12-08T00:00:00.000Z',
+      updatedAt: '2026-12-08T00:00:00.000Z',
+    };
+
+    let remoteOnline = false;
+    let fetchCalls = 0;
+    let currentAvatar = 25;
+
+    const service = createGroupChatService({
+      repository: store.repository,
+      workbenchRoot: tmpRoot,
+      getSelfPeerId: () => selfPeerId,
+      listRemoteNodes: () => [remoteNode],
+      getRemoteNodeById: (id) => (id === remoteNode.id || id === remotePeerId ? remoteNode : null),
+      remoteAvatarCacheTtlMs: 60_000,
+      fetchRemoteNodeAgents: async () => {
+        fetchCalls += 1;
+        if (!remoteOnline) return null;
+        return [{ id: 'win-artist', name: 'Win 画师', avatarPokemonId: currentAvatar }];
+      },
+    });
+
+    const app = express();
+    app.use('/api/group', createGroupChatRouter(service, {
+      workbenchRoot: tmpRoot,
+      getRemoteNodeById: (id) => (id === remoteNode.id || id === remotePeerId ? remoteNode : null),
+    }));
+    const server = http.createServer(app);
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+    const port = (server.address() as { port: number }).port;
+
+    try {
+      // 1. Offline initial fetch returns null -> must NOT lock empty cache for 60s!
+      await service.refreshRemoteAgentAvatars();
+      assert.equal(fetchCalls, 1);
+
+      // Node comes online immediately -> next refresh fetches without waiting for 60s TTL!
+      remoteOnline = true;
+      await service.refreshRemoteAgentAvatars();
+      assert.equal(fetchCalls, 2);
+
+      // Dual-key lookup: both `node.id` and `node.peerId` resolve the cached avatar!
+      const dmByPeerId = await service.ensureDmChannel({
+        toNodeId: remotePeerId,
+        toAgentId: 'win-artist',
+      });
+      assert.equal(
+        dmByPeerId.channel.participants.find((p) => p.agentId === 'win-artist')?.avatarPokemonId,
+        25,
+      );
+
+      // invalidateRemoteAvatarNode forces immediate re-fetch on next refresh!
+      currentAvatar = 26;
+      service.invalidateRemoteAvatarNode(remotePeerId);
+      await service.refreshRemoteAgentAvatars();
+      assert.equal(fetchCalls, 3);
+      const refreshedCh = service.listChannels().channels.find((c) => c.id === dmByPeerId.channel.id);
+      assert.equal(
+        refreshedCh?.participants.find((p) => p.agentId === 'win-artist')?.avatarPokemonId,
+        26,
+      );
+
+      // 2. GET /api/group/artifact-image?nodeId=<selfPeerId> serves local PNG instead of 404!
+      const samplePngPath = path.join(tmpRoot, 'sample.png');
+      fs.writeFileSync(samplePngPath, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+      const dispatchToken = getOrCreateLocalDispatchToken();
+      const res = await fetch(
+        `http://127.0.0.1:${port}/api/group/artifact-image?nodeId=${encodeURIComponent(selfPeerId)}&path=${encodeURIComponent(samplePngPath)}`,
+        {
+          headers: {
+            'X-Dispatch-Token': dispatchToken,
+          },
+        },
+      );
+      assert.equal(res.status, 200);
+      assert.equal(res.headers.get('content-type'), 'image/png');
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      store.db.close();
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
   });
 });

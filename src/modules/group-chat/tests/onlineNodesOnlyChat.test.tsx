@@ -567,7 +567,7 @@ test('offline remote node (小新 Linux) is hidden across chat sidebar, DM picke
   assert.ok(onlineMenu.textContent?.includes('Linux 工程'));
 });
 
-test('buildMentionCandidates excludes offline remote nodes in main group while preserving explicit participants in project groups and defaulting visible when nodes omitted', () => {
+test('buildMentionCandidates excludes offline remote nodes in both main group and project groups while defaulting visible when nodes omitted', () => {
   const index = buildAgentAvatarIndex(AGENTS);
   const { memberNodes: offlineMemberNodes } = makeNodes(false);
 
@@ -582,7 +582,7 @@ test('buildMentionCandidates excludes offline remote nodes in main group while p
   assert.ok(mainCandidates.some((c) => c.nodeId === 'node-win'));
   assert.equal(mainCandidates.some((c) => c.nodeId === 'node-linux'), false);
 
-  // Project group keeps explicitly bound participants even when their node is currently offline.
+  // Project group also excludes offline remote participants so users never accidentally `@` an unreachable machine.
   const projectCandidates = buildMentionCandidates({
     activeChannel: CHANNELS[3],
     members: MEMBERS,
@@ -591,7 +591,7 @@ test('buildMentionCandidates excludes offline remote nodes in main group while p
     nodes: offlineMemberNodes,
   });
   assert.ok(projectCandidates.some((c) => c.mentionTarget === 'all'));
-  assert.ok(projectCandidates.some((c) => c.nodeId === 'node-linux' && c.displayName === 'Linux 工程'));
+  assert.equal(projectCandidates.some((c) => c.nodeId === 'node-linux'), false);
 
   // Standalone call with empty/omitted nodes keeps remote members visible (no false hiding in isolated tests).
   const standaloneCandidates = buildMentionCandidates({

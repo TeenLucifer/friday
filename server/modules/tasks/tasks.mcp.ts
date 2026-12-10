@@ -410,10 +410,14 @@ export function createTasksMcpServer(service: TasksService): McpServer {
       inputSchema: {
         taskId: z.string().min(1).describe('Target project/task ID.'),
         agentId: z.string().min(1).describe('Agent ID to unbind from the project.'),
+        agentNodeId: z
+          .string()
+          .optional()
+          .describe('Optional node ID owning the agent (e.g. "local" or remote node ID) to disambiguate same-ID agents across machines.'),
       },
     },
     async (args) => {
-      const result = await service.unbindTaskMember(args.taskId, args.agentId);
+      const result = await service.unbindTaskMember(args.taskId, args.agentId, args.agentNodeId);
 
       return {
         content: [
@@ -423,6 +427,7 @@ export function createTasksMcpServer(service: TasksService): McpServer {
               ok: true,
               removed: result.removed,
               agentId: result.agentId,
+              ...(result.agentNodeId ? { agentNodeId: result.agentNodeId } : {}),
               task: result.task,
             }),
           },

@@ -255,9 +255,18 @@ export function createTasksRouter(
   }));
 
   router.delete('/:taskId/members/:agentId', asyncHandler(async (request, response) => {
+    const body = readBody(request);
+    const queryAgentNodeId = typeof request.query.agentNodeId === 'string'
+      ? request.query.agentNodeId.trim()
+      : '';
+    const bodyAgentNodeId = typeof body.agentNodeId === 'string'
+      ? body.agentNodeId.trim()
+      : '';
+    const agentNodeId = queryAgentNodeId || bodyAgentNodeId || undefined;
     const result = await service.unbindTaskMember(
       String(request.params.taskId),
       String(request.params.agentId),
+      agentNodeId,
     );
     response.json(result);
   }));

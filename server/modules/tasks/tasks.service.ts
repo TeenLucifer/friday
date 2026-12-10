@@ -761,6 +761,8 @@ type TasksServiceOptions = {
   getSyncProjectGroupChannel?: () => SyncProjectGroupChannelFn | null | undefined;
   getOnProjectMemberNewlyBound?: () => OnProjectMemberNewlyBoundFn | null | undefined;
   getSelfRemoteNodeId?: () => string | null | undefined;
+  getSelfPeerId?: () => string | null | undefined;
+  getSelfNodeAliases?: () => ReadonlySet<string> | ReadonlyArray<string> | null | undefined;
 };
 
 /**
@@ -802,25 +804,41 @@ export function createTasksService(options: TasksServiceOptions) {
   /**
    * Normalizes an incoming or stored project member `agentNodeId` into this machine's local perspective:
    * - Empty / `'local'` -> `LOCAL_NODE_ID`;
-   * - Matches this node's `assignedNodeIdOnHub` (via `getSelfRemoteNodeId`) -> `LOCAL_NODE_ID`;
-   * - Non-`'local'` / non-`'hub'` remote ID whose `agentId` actually exists in this machine's
-   *   `workbench_agents` table (e.g. cold start before `/ws/group-sync` handshake or legacy dirty row)
-   *   -> `LOCAL_NODE_ID`.
+   * - Matches this node's own `selfPeerId`, `assignedNodeIdOnHub` (`getSelfRemoteNodeId`),
+   *   or any known self-alias recorded from paired peers (`getSelfNodeAliases`) -> `LOCAL_NODE_ID`.
+   *
+   * NEVER guesses ownership via `agentsRepository.hasAgent(agentId)`: multiple peers legitimately
+   * share canonical agent IDs (e.g. `_friday`), and guessing hijacks remote members as `'local'`.
    */
   function normalizeIncomingAgentNodeId(
     rawAgentNodeId: string | null | undefined,
-    agentId: string,
+    _agentId: string,
   ): string {
     const trimmed = rawAgentNodeId?.trim() || '';
     if (!trimmed || trimmed === LOCAL_NODE_ID) {
+      return LOCAL_NODE_ID;
+    }
+    const selfPeerId = options.getSelfPeerId?.()?.trim() || '';
+    if (selfPeerId && trimmed === selfPeerId) {
       return LOCAL_NODE_ID;
     }
     const selfRemoteNodeId = options.getSelfRemoteNodeId?.()?.trim() || '';
     if (selfRemoteNodeId && trimmed === selfRemoteNodeId) {
       return LOCAL_NODE_ID;
     }
-    if (trimmed !== 'hub' && agentId && agentsRepository.hasAgent(agentId)) {
-      return LOCAL_NODE_ID;
+    const aliases = options.getSelfNodeAliases?.();
+    if (aliases) {
+      if (aliases instanceof Set) {
+        if (aliases.has(trimmed)) {
+          return LOCAL_NODE_ID;
+        }
+      } else {
+        for (const alias of aliases) {
+          if (alias.trim() === trimmed) {
+            return LOCAL_NODE_ID;
+          }
+        }
+      }
     }
     return trimmed;
   }
@@ -1762,7 +1780,8 @@ export function createTasksService(options: TasksServiceOptions) {
   async function unbindTaskMember(
     taskId: string,
     agentId: string,
-  ): Promise<{ removed: boolean; agentId: string; task: WorkbenchTaskRecord }> {
+    agentNodeId?: string,
+  ): Promise<{ removed: boolean; agentId: string; agentNodeId?: string; task: WorkbenchTaskRecord }> {
     const safeId = assertValidTaskId(taskId);
     if (!repository.hasTask(safeId, nodeId)) {
       throw new AppError(`Task "${taskId}" not found`, { code: 'TASK_NOT_FOUND', statusCode: 404 });
@@ -1771,12 +1790,18 @@ export function createTasksService(options: TasksServiceOptions) {
     if (!cleanAgentId) {
       throw new AppError('agentId is required', { code: 'INVALID_AGENT_ID', statusCode: 400 });
     }
-    const existingAgent = agentsRepository.getAgent(cleanAgentId);
+    const normalizedAgentNodeId = agentNodeId?.trim()
+      ? normalizeIncomingAgentNodeId(agentNodeId, cleanAgentId)
+      : undefined;
+    const existingAgent = !normalizedAgentNodeId || normalizedAgentNodeId === LOCAL_NODE_ID
+      ? agentsRepository.getAgent(cleanAgentId)
+      : null;
     const displayName = existingAgent?.name?.trim() || cleanAgentId;
     const removed = agentsRepository.unbindProjectMember({
       projectNodeId: nodeId,
       projectId: safeId,
       agentId: cleanAgentId,
+      ...(normalizedAgentNodeId ? { agentNodeId: normalizedAgentNodeId } : {}),
     });
     const task = (await readTask(safeId))!;
     if (removed) {
@@ -1789,7 +1814,64 @@ export function createTasksService(options: TasksServiceOptions) {
         });
       }
     }
-    return { removed, agentId: cleanAgentId, task };
+    return {
+      removed,
+      agentId: cleanAgentId,
+      ...(normalizedAgentNodeId ? { agentNodeId: normalizedAgentNodeId } : {}),
+      task,
+    };
+  }
+
+  async function unbindRemoteAgentFromAllProjects(
+    agentNodeIds: string | string[],
+    agentId: string,
+    displayNameOverride?: string | null,
+  ): Promise<{ affectedTaskIds: string[] }> {
+    const cleanAgentId = agentId.trim();
+    if (!cleanAgentId) return { affectedTaskIds: [] };
+    const candidateNodeIds = new Set(
+      (Array.isArray(agentNodeIds) ? agentNodeIds : [agentNodeIds])
+        .map((id) => id.trim())
+        .filter((id) => id.length > 0 && id !== LOCAL_NODE_ID),
+    );
+    if (candidateNodeIds.size === 0) return { affectedTaskIds: [] };
+
+    const membersByProject = agentsRepository.listProjectMembersByNode({
+      projectNodeId: nodeId,
+      includeUnbound: false,
+    });
+    const affectedTaskIds: string[] = [];
+    const displayName = displayNameOverride?.trim() || cleanAgentId;
+
+    for (const [projectId, members] of membersByProject.entries()) {
+      let removedForProject = false;
+      for (const member of members) {
+        if (member.agentId !== cleanAgentId) continue;
+        if (!candidateNodeIds.has(member.agentNodeId)) continue;
+        const removed = agentsRepository.unbindProjectMember({
+          projectNodeId: nodeId,
+          projectId,
+          agentId: cleanAgentId,
+          agentNodeId: member.agentNodeId,
+        });
+        if (removed) removedForProject = true;
+      }
+      if (!removedForProject) continue;
+      affectedTaskIds.push(projectId);
+      broadcast({ type: 'tasks_updated', taskId: projectId });
+      const task = await readTask(projectId);
+      if (task && !task.parentId && task.id !== PINNED_FRIDAY_TASK_ID) {
+        await syncProjectGroupChat(projectId, {
+          onlyIfExists: true,
+          systemNotice: `远端成员 ${displayName} 已归档，已自动移出项目群`,
+        });
+      }
+    }
+
+    if (affectedTaskIds.length > 0) {
+      broadcast({ type: 'agents_updated', agentId: cleanAgentId });
+    }
+    return { affectedTaskIds };
   }
 
   async function closeTask(
@@ -2165,6 +2247,7 @@ export function createTasksService(options: TasksServiceOptions) {
     listTaskMembers,
     bindTaskMember,
     unbindTaskMember,
+    unbindRemoteAgentFromAllProjects,
     closeTask,
     syncProjectGroupChat,
     backfillActiveProjectGroupChats,

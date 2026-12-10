@@ -1081,7 +1081,8 @@ describe('FRIDAY 2.0 agents module (legacy backfill, workspace files, CRUD & rem
       assert.equal(coord.avatarPokemonId, null);
       assert.equal(coord.sessionId, null);
       assert.equal(coord.status, 'active');
-      assert.equal(coord.launchCwd, path.join(root, 'tasks', '_friday'));
+      assert.equal(coord.launchCwd, coord.workspaceDir);
+      assert.equal(fs.existsSync(path.join(root, 'tasks', '_friday')), false);
       assert.ok(fs.existsSync(path.join(coord.workspaceDir, 'AGENTS.md')));
       assert.ok(fs.existsSync(path.join(coord.workspaceDir, 'memory.md')));
 
@@ -1348,7 +1349,9 @@ describe('FRIDAY 2.0 agents module (legacy backfill, workspace files, CRUD & rem
       assert.equal(ensuredClaude.agent.id, '_friday');
       assert.equal(ensuredClaude.agent.provider, 'claude');
       assert.equal(ensuredClaude.agent.avatarPokemonId, null);
-      assert.ok(trustedDirs.includes(path.join(root, 'tasks', '_friday')));
+      assert.equal(ensuredClaude.agent.launchCwd, ensuredClaude.agent.workspaceDir);
+      assert.equal(fs.existsSync(path.join(root, 'tasks', '_friday')), false);
+      assert.ok(trustedDirs.includes(ensuredClaude.agent.workspaceDir));
 
       // 1b. GET /api/agents/available-providers shares the exact same probe truth source (not swallowed by /:agentId).
       const app = express();
@@ -1810,6 +1813,276 @@ describe('FRIDAY 2.0 agents module (legacy backfill, workspace files, CRUD & rem
         assert.equal(emitted[1]?.level, 18);
       } finally {
         watcher.stop();
+      }
+    } finally {
+      db.close();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('merges borrowed project memberships bidirectionally in listAgents(scope=all) across node.id and peerId', async () => {
+    const macRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'friday-agents-bidi-mac-'));
+    const winRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'friday-agents-bidi-win-'));
+    const macRepos = createMemoryRepos();
+    const winRepos = createMemoryRepos();
+
+    try {
+      // Mac owns project `proj-mac-1` and borrows Win's `win-dev` using Win's peerId (`peer-win-bidi`).
+      macRepos.tasksRepository.createTask({
+        id: 'proj-mac-1',
+        title: 'Mac 主项目',
+        taskDir: path.join(macRoot, 'tasks', 'proj-mac-1'),
+      });
+      // Win owns project `proj-win-1` and borrows Mac's `mac-pm` using Mac's peerId (`peer-mac-bidi`).
+      winRepos.tasksRepository.createTask({
+        id: 'proj-win-1',
+        title: 'Win 视觉项目',
+        taskDir: path.join(winRoot, 'tasks', 'proj-win-1'),
+      });
+
+      const winService = createAgentsService({
+        workbenchRoot: winRoot,
+        agentsRepository: winRepos.agentsRepository,
+        tasksRepository: winRepos.tasksRepository,
+        nodeName: 'Win-Node',
+        broadcast: () => undefined,
+        listAllPtySnapshots: () => [],
+      });
+      await winService.createAgent({
+        id: 'win-dev',
+        name: 'Win 研发',
+        role: '工程全栈',
+        provider: 'codex',
+      });
+      winRepos.agentsRepository.bindProjectMember({
+        projectNodeId: 'local',
+        projectId: 'proj-win-1',
+        agentId: 'mac-pm',
+        agentNodeId: 'peer-mac-bidi',
+        memberRole: 'pm',
+      });
+
+      const winApp = express();
+      winApp.use(express.json());
+      winApp.use('/api/agents', createAgentsRouter(winService));
+      const winServer = await startHttpServer(winApp);
+
+      try {
+        const macService = createAgentsService({
+          workbenchRoot: macRoot,
+          agentsRepository: macRepos.agentsRepository,
+          tasksRepository: macRepos.tasksRepository,
+          nodeName: 'Mac-Node',
+          broadcast: () => undefined,
+          listAllPtySnapshots: () => [],
+          nodesService: {
+            getSelfId: () => 'peer-mac-bidi',
+            listStoredRemoteNodes: () => [
+              {
+                id: 'node-win-local-id',
+                peerId: 'peer-win-bidi',
+                name: 'Win工作机',
+                url: winServer.baseUrl,
+                token: 'win-tok',
+                insecureTls: false,
+                createdAt: '2026-12-08T00:00:00.000Z',
+                updatedAt: '2026-12-08T00:00:00.000Z',
+              },
+            ],
+          },
+        });
+        await macService.createAgent({
+          id: 'mac-pm',
+          name: 'Mac PM',
+          role: '项目验收',
+          provider: 'agy',
+        });
+        macRepos.agentsRepository.bindProjectMember({
+          projectNodeId: 'local',
+          projectId: 'proj-mac-1',
+          agentId: 'win-dev',
+          agentNodeId: 'peer-win-bidi',
+          memberRole: 'member',
+        });
+
+        const payload = await macService.listAgents({ scope: 'all' });
+        const macPm = payload.agents.find((a) => a.nodeId === 'local' && a.id === 'mac-pm');
+        const winDev = payload.agents.find((a) => a.nodeId === 'node-win-local-id' && a.id === 'win-dev');
+
+        // Reverse direction: Win's borrowed membership on `proj-win-1` merges onto Mac's local `mac-pm`!
+        assert.ok(macPm);
+        assert.ok(
+          (macPm.projects ?? []).some((p) => p.projectId === 'proj-win-1' && p.projectNodeId === 'node-win-local-id'),
+          `expected mac-pm to include Win borrowed project, got ${JSON.stringify(macPm.projects)}`,
+        );
+
+        // Forward direction: Mac's borrowed membership keyed by Win's `peerId` merges onto `win-dev`!
+        assert.ok(winDev);
+        assert.ok(
+          (winDev.projects ?? []).some((p) => p.projectId === 'proj-mac-1' && p.projectNodeId === 'local'),
+          `expected win-dev to include Mac borrowed project via peerId match, got ${JSON.stringify(winDev.projects)}`,
+        );
+      } finally {
+        await winServer.close();
+      }
+    } finally {
+      macRepos.db.close();
+      winRepos.db.close();
+      fs.rmSync(macRoot, { recursive: true, force: true });
+      fs.rmSync(winRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('idempotently migrates legacy coordinator launchCwd from tasks/_friday to agents/<id> including .claude configs and Claude transcripts', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'friday-coord-migrate-'));
+    const claudeConfigDir = path.join(root, 'claude-home');
+    const legacyDir = path.join(root, 'tasks', '_friday');
+    const workspaceDir = path.join(root, 'agents', 'friday-legacy');
+    const symlinkLegacyWorkspace = path.join(root, 'agents', 'friday-symlink-case');
+    const { db, agentsRepository, tasksRepository } = createMemoryRepos();
+
+    const encodeClaudePath = (cwd: string) => path.resolve(cwd).replace(/[^a-zA-Z0-9]/g, '-');
+
+    try {
+      // Seed legacy `tasks/_friday` with `.claude/skills`, `.claude/settings.json`, non-symlink `CLAUDE.md`, and a circular symlink.
+      fs.mkdirSync(path.join(legacyDir, '.claude', 'skills', 'ops-check'), { recursive: true });
+      fs.writeFileSync(
+        path.join(legacyDir, '.claude', 'skills', 'ops-check', 'SKILL.md'),
+        '# Ops Check Skill\n',
+        'utf8',
+      );
+      fs.writeFileSync(
+        path.join(legacyDir, '.claude', 'settings.json'),
+        '{"legacy": true}\n',
+        'utf8',
+      );
+      fs.writeFileSync(path.join(legacyDir, 'CLAUDE.md'), '# Legacy Coordinator Instructions\n', 'utf8');
+
+      // Seed existing `workspaceDir` with a newer `.claude/settings.json` that MUST NOT be overwritten.
+      fs.mkdirSync(path.join(workspaceDir, '.claude'), { recursive: true });
+      fs.writeFileSync(path.join(workspaceDir, 'AGENTS.md'), '# Existing Coordinator\n', 'utf8');
+      fs.writeFileSync(path.join(workspaceDir, 'memory.md'), '# Existing Memory\n', 'utf8');
+      fs.writeFileSync(
+        path.join(workspaceDir, '.claude', 'settings.json'),
+        '{"newer": true}\n',
+        'utf8',
+      );
+
+      // Add a circular symlink inside legacy `.claude/` pointing back to `workspaceDir` (must be skipped safely).
+      if (process.platform !== 'win32') {
+        fs.symlinkSync(workspaceDir, path.join(legacyDir, '.claude', 'loop-back'));
+      }
+
+      // Seed Claude transcripts under `<claudeConfigDir>/projects/<encoded-legacyDir>/` + pre-existing target `.jsonl`.
+      const oldClaudeProjectDir = path.join(claudeConfigDir, 'projects', encodeClaudePath(legacyDir));
+      const newClaudeProjectDir = path.join(claudeConfigDir, 'projects', encodeClaudePath(workspaceDir));
+      fs.mkdirSync(path.join(oldClaudeProjectDir, 'sess-1111', 'subagents'), { recursive: true });
+      fs.writeFileSync(path.join(oldClaudeProjectDir, 'sess-1111.jsonl'), '{"msg":"old-main"}\n', 'utf8');
+      fs.writeFileSync(
+        path.join(oldClaudeProjectDir, 'sess-1111', 'subagents', 'agent-sub.jsonl'),
+        '{"msg":"old-sub"}\n',
+        'utf8',
+      );
+      fs.writeFileSync(path.join(oldClaudeProjectDir, 'sess-conflict.jsonl'), '{"msg":"old-stale"}\n', 'utf8');
+
+      fs.mkdirSync(newClaudeProjectDir, { recursive: true });
+      fs.writeFileSync(path.join(newClaudeProjectDir, 'sess-conflict.jsonl'), '{"msg":"new-keep"}\n', 'utf8');
+
+      agentsRepository.createAgent({
+        id: 'friday-legacy',
+        nodeId: 'local',
+        name: '小新总控',
+        role: '总控',
+        provider: 'claude',
+        sessionId: 'sess-1111',
+        avatarPokemonId: 487,
+        workspaceDir,
+        launchCwd: legacyDir,
+        status: 'active',
+      });
+
+      const trustedDirs: string[] = [];
+      const service = createAgentsService({
+        workbenchRoot: root,
+        agentsRepository,
+        tasksRepository,
+        claudeConfigDir,
+        broadcast: () => undefined,
+        listAllPtySnapshots: () => [],
+        ensureClaudeProjectTrusted: (cwd) => {
+          trustedDirs.push(cwd);
+          return true;
+        },
+      });
+
+      // 1. First startup migrates configs, Claude transcripts, trust cache, and DB launch_cwd.
+      const first = await service.ensureStartupCoordinator();
+      assert.deepEqual(first.createdAgentIds, []);
+      assert.deepEqual(first.migratedCoordinatorAgentIds, ['friday-legacy']);
+
+      const migratedAgent = agentsRepository.getAgent('friday-legacy');
+      assert.ok(migratedAgent);
+      assert.equal(migratedAgent.launchCwd, workspaceDir);
+      assert.deepEqual(trustedDirs, [workspaceDir]);
+
+      // `.claude/skills` and non-symlink `CLAUDE.md` copied; newer `settings.json` preserved; circular symlink skipped.
+      assert.equal(
+        fs.readFileSync(path.join(workspaceDir, '.claude', 'skills', 'ops-check', 'SKILL.md'), 'utf8'),
+        '# Ops Check Skill\n',
+      );
+      assert.equal(
+        fs.readFileSync(path.join(workspaceDir, '.claude', 'settings.json'), 'utf8'),
+        '{"newer": true}\n',
+      );
+      assert.equal(
+        fs.readFileSync(path.join(workspaceDir, 'CLAUDE.md'), 'utf8'),
+        '# Legacy Coordinator Instructions\n',
+      );
+      assert.equal(fs.existsSync(path.join(workspaceDir, '.claude', 'loop-back')), false);
+
+      // Claude transcripts migrated without overwriting newer target `.jsonl`.
+      assert.equal(
+        fs.readFileSync(path.join(newClaudeProjectDir, 'sess-1111.jsonl'), 'utf8'),
+        '{"msg":"old-main"}\n',
+      );
+      assert.equal(
+        fs.readFileSync(path.join(newClaudeProjectDir, 'sess-1111', 'subagents', 'agent-sub.jsonl'), 'utf8'),
+        '{"msg":"old-sub"}\n',
+      );
+      assert.equal(
+        fs.readFileSync(path.join(newClaudeProjectDir, 'sess-conflict.jsonl'), 'utf8'),
+        '{"msg":"new-keep"}\n',
+      );
+
+      // 2. Second startup is strict zero-op (idempotent): does not re-trust or re-copy deleted files.
+      trustedDirs.length = 0;
+      fs.unlinkSync(path.join(workspaceDir, 'CLAUDE.md'));
+      const second = await service.ensureStartupCoordinator();
+      assert.deepEqual(second.migratedCoordinatorAgentIds, []);
+      assert.deepEqual(trustedDirs, []);
+      assert.equal(fs.existsSync(path.join(workspaceDir, 'CLAUDE.md')), false);
+
+      // 3. Symlink `CLAUDE.md` in legacy `tasks/_friday` must NOT be copied during migration.
+      if (process.platform !== 'win32') {
+        fs.unlinkSync(path.join(legacyDir, 'CLAUDE.md'));
+        fs.symlinkSync(path.join(workspaceDir, 'AGENTS.md'), path.join(legacyDir, 'CLAUDE.md'));
+        fs.mkdirSync(symlinkLegacyWorkspace, { recursive: true });
+        agentsRepository.createAgent({
+          id: 'friday-symlink-case',
+          nodeId: 'local',
+          name: '软链总控',
+          role: '总控',
+          provider: 'agy',
+          sessionId: null,
+          avatarPokemonId: null,
+          workspaceDir: symlinkLegacyWorkspace,
+          launchCwd: legacyDir,
+          status: 'active',
+        });
+        const third = await service.ensureStartupCoordinator();
+        assert.deepEqual(third.migratedCoordinatorAgentIds, ['friday-symlink-case']);
+        assert.equal(agentsRepository.getAgent('friday-symlink-case')?.launchCwd, symlinkLegacyWorkspace);
+        assert.equal(fs.existsSync(path.join(symlinkLegacyWorkspace, 'CLAUDE.md')), false);
       }
     } finally {
       db.close();

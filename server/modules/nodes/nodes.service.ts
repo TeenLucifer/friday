@@ -104,6 +104,13 @@ export type NodeTestInput = {
   insecureTls?: boolean;
 };
 
+export type NodeStatusChangedEvent = {
+  nodeId: string;
+  peerId?: string;
+  status: 'online' | 'offline';
+  previousStatus?: 'online' | 'offline';
+};
+
 export type NodeProbeResult = {
   ok: boolean;
   statusCode?: number;
@@ -851,6 +858,10 @@ export function createNodesService(options: NodesServiceOptions = {}) {
   }
 
   const changeListeners = new Set<(nodes: StoredRemoteNode[]) => void>();
+  const statusListeners = new Set<(event: NodeStatusChangedEvent) => void>();
+  const peerHandshakeListeners = new Set<
+    (node: StoredRemoteNode, status: 'online' | 'offline') => void
+  >();
 
   function emitNodesChanged(nodes: StoredRemoteNode[]): void {
     const snapshot = nodes.map((node) => ({ ...node }));
@@ -866,6 +877,33 @@ export function createNodesService(options: NodesServiceOptions = {}) {
     }
   }
 
+  function emitNodeStatusChanged(event: NodeStatusChangedEvent): void {
+    for (const listener of [...statusListeners]) {
+      try {
+        listener(event);
+      } catch (error) {
+        console.warn(
+          '[WARN] Nodes status listener failed:',
+          error instanceof Error ? error.message : String(error),
+        );
+      }
+    }
+  }
+
+  function emitPeerHandshake(node: StoredRemoteNode, status: 'online' | 'offline'): void {
+    const snapshot = { ...node };
+    for (const listener of [...peerHandshakeListeners]) {
+      try {
+        listener(snapshot, status);
+      } catch (error) {
+        console.warn(
+          '[WARN] Nodes peer handshake listener failed:',
+          error instanceof Error ? error.message : String(error),
+        );
+      }
+    }
+  }
+
   function listStoredRemoteNodes(): StoredRemoteNode[] {
     return readStore().nodes.map((node) => ({ ...node }));
   }
@@ -875,6 +913,45 @@ export function createNodesService(options: NodesServiceOptions = {}) {
     return () => {
       changeListeners.delete(listener);
     };
+  }
+
+  function onNodeStatusChanged(listener: (event: NodeStatusChangedEvent) => void): () => void {
+    statusListeners.add(listener);
+    return () => {
+      statusListeners.delete(listener);
+    };
+  }
+
+  function onPeerHandshake(
+    listener: (node: StoredRemoteNode, status: 'online' | 'offline') => void,
+  ): () => void {
+    peerHandshakeListeners.add(listener);
+    return () => {
+      peerHandshakeListeners.delete(listener);
+    };
+  }
+
+  /**
+   * Updates the in-memory `lastKnownStatus` for a remote node (matching by either `node.id` or `node.peerId`)
+   * and immediately emits `onNodeStatusChanged` whenever the status transitions.
+   */
+  function markNodeStatus(nodeId: string, status: 'online' | 'offline'): boolean {
+    const trimmed = nodeId.trim();
+    if (!trimmed || trimmed === LOCAL_NODE_ID) return false;
+    const matched = readStore().nodes.find((item) => item.id === trimmed || item.peerId === trimmed) ?? null;
+    const resolvedId = matched?.id ?? trimmed;
+    const previousStatus = lastKnownStatus.get(resolvedId);
+    lastKnownStatus.set(resolvedId, status);
+    if (previousStatus === status) {
+      return false;
+    }
+    emitNodeStatusChanged({
+      nodeId: resolvedId,
+      ...(matched?.peerId ? { peerId: matched.peerId } : {}),
+      status,
+      ...(previousStatus ? { previousStatus } : {}),
+    });
+    return true;
   }
 
   function buildLocalNodeInfo(localName?: string): PublicNodeInfo {
@@ -978,7 +1055,7 @@ export function createNodesService(options: NodesServiceOptions = {}) {
           probeTimeoutMs,
         );
         const status: 'online' | 'offline' = probe.ok ? 'online' : 'offline';
-        lastKnownStatus.set(node.id, status);
+        markNodeStatus(node.id, status);
         const discoveredPeerId = probe.ok && isValidPeerId(probe.peerId) && probe.peerId !== getSelfId()
           ? probe.peerId.trim()
           : undefined;
@@ -1049,6 +1126,7 @@ export function createNodesService(options: NodesServiceOptions = {}) {
             ...latestStore,
             nodes: mergedNodes,
           });
+          emitNodesChanged(mergedNodes);
         }
       } catch {
         // Non-fatal: still return freshly probed remote metadata in memory.
@@ -1138,7 +1216,7 @@ export function createNodesService(options: NodesServiceOptions = {}) {
 
     writeStore({ ...store, nodes: nextNodes });
     const status: 'online' | 'offline' = probe.ok ? 'online' : 'offline';
-    lastKnownStatus.set(saved.id, status);
+    markNodeStatus(saved.id, status);
     emitNodesChanged(nextNodes);
 
     if (probe.ok) {
@@ -1238,6 +1316,9 @@ export function createNodesService(options: NodesServiceOptions = {}) {
       const nextName = existing.name || incomingName;
       const nextHostname = incomingHostname ?? existing.remoteHostname;
       const nextPlatform = incomingPlatform ?? existing.platform;
+      // Never overwrite an already-stored working URL with an unreachable candidate when probe fails.
+      const nextUrl = probeOk ? chosenUrl : existing.url;
+      const nextInsecureTls = probeOk ? insecureTls : existing.insecureTls;
       saved = {
         ...existing,
         id: existing.id === rawPeerId ? existing.id : (existing.peerId ? existing.id : rawPeerId),
@@ -1245,9 +1326,9 @@ export function createNodesService(options: NodesServiceOptions = {}) {
         ...(nextName ? { name: nextName } : {}),
         ...(nextHostname ? { remoteHostname: nextHostname } : {}),
         ...(nextPlatform ? { platform: nextPlatform } : {}),
-        url: chosenUrl,
+        url: nextUrl,
         token,
-        insecureTls,
+        insecureTls: nextInsecureTls,
         updatedAt: now,
       };
       changed =
@@ -1281,11 +1362,12 @@ export function createNodesService(options: NodesServiceOptions = {}) {
     }
 
     const status: 'online' | 'offline' = probeOk ? 'online' : 'offline';
-    lastKnownStatus.set(saved.id, status);
+    markNodeStatus(saved.id, status);
     if (changed) {
       writeStore({ ...store, nodes: nextNodes });
       emitNodesChanged(nextNodes);
     }
+    emitPeerHandshake(saved, status);
 
     return {
       ok: true,
@@ -1329,7 +1411,7 @@ export function createNodesService(options: NodesServiceOptions = {}) {
       updatedAt: changed ? new Date().toISOString() : existing.updatedAt,
     };
 
-    lastKnownStatus.set(updated.id, 'online');
+    markNodeStatus(updated.id, 'online');
     if (changed) {
       const nextNodes = store.nodes.map((item, idx) => (idx === index ? updated : item));
       writeStore({ ...store, nodes: nextNodes });
@@ -1349,7 +1431,7 @@ export function createNodesService(options: NodesServiceOptions = {}) {
           { url: node.url, token: node.token, insecureTls: node.insecureTls },
           probeTimeoutMs,
         );
-        lastKnownStatus.set(node.id, probe.ok ? 'online' : 'offline');
+        markNodeStatus(node.id, probe.ok ? 'online' : 'offline');
         if (!probe.ok) return;
 
         const discoveredPeerId = isValidPeerId(probe.peerId) && probe.peerId !== getSelfId()
@@ -1376,6 +1458,7 @@ export function createNodesService(options: NodesServiceOptions = {}) {
                 : item
             ));
             writeStore({ ...latestStore, nodes: merged });
+            emitNodesChanged(merged);
           } catch {
             // Best-effort metadata sync.
           }
@@ -1489,7 +1572,7 @@ export function createNodesService(options: NodesServiceOptions = {}) {
     const result = await probeNode({ url, token, insecureTls }, probeTimeoutMs);
 
     if (existing && sameOriginAsExisting) {
-      lastKnownStatus.set(existing.id, result.ok ? 'online' : 'offline');
+      markNodeStatus(existing.id, result.ok ? 'online' : 'offline');
     }
 
     if (existing && sameOriginAsExisting && result.ok) {
@@ -1504,19 +1587,21 @@ export function createNodesService(options: NodesServiceOptions = {}) {
       if (peerIdChanged || hostnameChanged || platformChanged) {
         try {
           const store = readStore();
+          const mergedNodes = store.nodes.map((item) => (
+            item.id === existing.id
+              ? {
+                  ...item,
+                  ...(peerIdChanged && nextPeerId ? { peerId: nextPeerId } : {}),
+                  ...(hostnameChanged && nextHostname ? { remoteHostname: nextHostname } : {}),
+                  ...(platformChanged && nextPlatform ? { platform: nextPlatform } : {}),
+                }
+              : item
+          ));
           writeStore({
             ...store,
-            nodes: store.nodes.map((item) => (
-              item.id === existing.id
-                ? {
-                    ...item,
-                    ...(peerIdChanged && nextPeerId ? { peerId: nextPeerId } : {}),
-                    ...(hostnameChanged && nextHostname ? { remoteHostname: nextHostname } : {}),
-                    ...(platformChanged && nextPlatform ? { platform: nextPlatform } : {}),
-                  }
-                : item
-            )),
+            nodes: mergedNodes,
           });
+          emitNodesChanged(mergedNodes);
         } catch {
           // Non-fatal: still return test probe result.
         }
@@ -1532,9 +1617,12 @@ export function createNodesService(options: NodesServiceOptions = {}) {
     getLocalServerProtocol: () => serverProtocol,
     getLocalServerPort: () => serverPort,
     getLastKnownStatus,
+    markNodeStatus,
     listNodes,
     listStoredRemoteNodes,
     onNodesChanged,
+    onNodeStatusChanged,
+    onPeerHandshake,
     getSelfPairingInfo,
     getStoredNodeById,
     createNode,

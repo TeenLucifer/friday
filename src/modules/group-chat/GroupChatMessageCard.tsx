@@ -683,8 +683,15 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
       return formatPlatformDisplayName(matchedSenderNode.platform, isRemoteSender);
     }
     const rawNodeName = message.nodeName?.trim() || '';
-    if (/win|desktop-/i.test(rawNodeName) || /win/i.test(targetNodeId || '')) {
+    const probe = `${rawNodeName} ${targetNodeId || ''}`;
+    if (/mac|darwin|macbook|imac/i.test(probe)) {
+      return 'Mac';
+    }
+    if (/(?:^|[^a-z])win(?:dows)?|\b(?:desktop|laptop)-[a-z0-9-]+/i.test(probe)) {
       return 'Win';
+    }
+    if (/linux|ubuntu|debian|centos|arch|fedora|wsl|小新/i.test(probe)) {
+      return 'Linux';
     }
     return rawNodeName || targetNodeId;
   })();

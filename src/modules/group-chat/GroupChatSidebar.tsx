@@ -19,6 +19,10 @@ import {
   resolveProjectChannelTarget,
 } from '@/modules/group-chat/channelDisplay';
 import {
+  findMatchingAgentRecord,
+  usePublishedAgentsSnapshot,
+} from '@/modules/group-chat/chatContextMenuHelpers';
+import {
   GROUP_MAIN_CHANNEL_ID,
   useGroupChat,
 } from '@/modules/group-chat/context/GroupChatContext';
@@ -116,6 +120,18 @@ function formatTimeDivider(iso: string): string {
   return `${date.getMonth() + 1}月${date.getDate()}日 ${time}`;
 }
 
+function inferRepoNameFromCwd(
+  cwd: string | undefined,
+  availableRepos: readonly { name: string }[],
+): string | undefined {
+  if (!cwd) return undefined;
+  const normalized = cwd.trim().replace(/\\/g, '/').replace(/\/+$/, '');
+  if (!normalized) return undefined;
+  const leaf = normalized.split('/').pop() || '';
+  if (!leaf) return undefined;
+  return availableRepos.some((repo) => repo.name === leaf) ? leaf : undefined;
+}
+
 function isSameSender(prev: GroupMessage, curr: GroupMessage): boolean {
   if (prev.senderType === 'system' || curr.senderType === 'system') return false;
   if (prev.kind === 'system_fallback' || curr.kind === 'system_fallback') return false;
@@ -157,6 +173,7 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
     markRead,
   } = useGroupChat();
   const { nodes: workbenchNodes } = useNodes();
+  const publishedAgents = usePublishedAgentsSnapshot();
   const {
     tasks,
     localFridayTask,
@@ -305,15 +322,43 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
         },
         agentAvatarIndex,
       );
+      const matchedAgent = findMatchingAgentRecord(publishedAgents, {
+        nodeId: targetNodeId,
+        agentId: session.agentId || authMeta?.id,
+        sessionId: session.sessionId || authMeta?.sessionId,
+        taskId: session.taskId,
+        isOwner: session.isOwner,
+      });
       const nodeSnapshot = getNodeTasksAndRepos(targetNodeId);
       const matchedTask = nodeSnapshot.tasks.find((t) => t.id === session.taskId);
-      const resolvedSessionId = session.sessionId?.trim() || authMeta?.sessionId?.trim() || null;
+      const resolvedSessionId =
+        session.sessionId?.trim()
+        || authMeta?.sessionId?.trim()
+        || matchedAgent?.sessionId?.trim()
+        || null;
       const matchedTaskSession = resolvedSessionId
         ? matchedTask?.sessions.find((s) => s.id === resolvedSessionId)
         : undefined;
-      const resolvedProvider = session.provider || authMeta?.provider || matchedTaskSession?.provider || null;
-      const resolvedRepo = session.repos[0] || matchedTask?.repos?.[0];
-      const resolvedLabel = session.displayName || authMeta?.name?.trim() || session.taskTitle;
+      const resolvedProvider =
+        session.provider
+        || matchedAgent?.provider
+        || authMeta?.provider
+        || matchedTaskSession?.provider
+        || null;
+      const resolvedCwd =
+        matchedAgent?.launchCwd?.trim()
+        || matchedAgent?.workspaceDir?.trim()
+        || authMeta?.workspaceDir?.trim()
+        || undefined;
+      const resolvedRepo =
+        session.repos[0]
+        || matchedTask?.repos?.[0]
+        || inferRepoNameFromCwd(resolvedCwd, nodeSnapshot.availableRepos);
+      const resolvedLabel =
+        session.displayName
+        || matchedAgent?.name?.trim()
+        || authMeta?.name?.trim()
+        || session.taskTitle;
 
       if (resolvedSessionId) {
         workspaceActions.openTaskSession(
@@ -328,17 +373,49 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
         );
         return;
       }
+
+      const resolvedAgentId =
+        session.agentId?.trim()
+        || matchedAgent?.id?.trim()
+        || authMeta?.id?.trim()
+        || null;
+      if (resolvedAgentId) {
+        const isCoordinator = Boolean(
+          session.isOwner
+          || resolvedAgentId === COORDINATOR_TASK_ID
+          || matchedAgent?.role?.trim() === '总控'
+          || authMeta?.role?.trim() === '总控',
+        );
+        const activeAgentProject =
+          matchedAgent?.projects?.find((proj) => proj.projectStatus !== 'archived')
+          ?? matchedAgent?.projects?.[0];
+        const launchTaskId = isCoordinator
+          ? COORDINATOR_TASK_ID
+          : (session.taskId || activeAgentProject?.projectId || authMeta?.primaryProjectId || resolvedAgentId);
+        workspaceActions.launchTaskTerminal({
+          taskId: launchTaskId,
+          ...(resolvedRepo ? { repoName: resolvedRepo } : {}),
+          provider: toSupportedProvider(resolvedProvider, 'agy'),
+          nodeId: targetNodeId,
+          agentId: resolvedAgentId,
+          ...(resolvedCwd ? { cwd: resolvedCwd } : {}),
+          label: resolvedLabel,
+        });
+        return;
+      }
+
       setFocusedTask(session.taskId, targetNodeId);
     },
-    [agentAvatarIndex, getNodeTasksAndRepos, setFocusedTask, workspaceActions],
+    [agentAvatarIndex, getNodeTasksAndRepos, publishedAgents, setFocusedTask, workspaceActions],
   );
 
   const handleOpenMessageTerminal = useCallback(
-    (target: OpenMessageTerminalTarget) => {
-      const targetTaskId = target.taskId?.trim();
+    (target: OpenMessageTerminalTarget & { agentId?: string | null }) => {
+      const targetTaskId = target.taskId?.trim() || target.agentId?.trim() || '';
       if (!targetTaskId) return;
       const targetNodeId = normalizeNodeId(target.nodeId);
       const requestedSessionId = target.sessionId?.trim() || null;
+      const requestedAgentId = target.agentId?.trim() || null;
 
       // Match live member metadata first so we pick the exact provider, repo, and label.
       const matchedMember = requestedSessionId
@@ -355,22 +432,30 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
                 && m.sessionId?.toLowerCase() === requestedSessionId.toLowerCase(),
             )
           )
-        : members.find(
-            (m) =>
-              normalizeNodeId(m.nodeId) === targetNodeId
-              && m.taskId === targetTaskId
-              && m.alive
-              && Boolean(m.sessionId),
-          ) ?? members.find(
-            (m) =>
-              normalizeNodeId(m.nodeId) === targetNodeId
-              && m.taskId === targetTaskId
-              && Boolean(m.sessionId),
-          );
+        : requestedAgentId
+          ? members.find(
+              (m) =>
+                normalizeNodeId(m.nodeId) === targetNodeId
+                && m.agentId?.trim() === requestedAgentId
+                && Boolean(m.sessionId),
+            )
+          : members.find(
+              (m) =>
+                normalizeNodeId(m.nodeId) === targetNodeId
+                && m.taskId === targetTaskId
+                && m.alive
+                && Boolean(m.sessionId),
+            ) ?? members.find(
+              (m) =>
+                normalizeNodeId(m.nodeId) === targetNodeId
+                && m.taskId === targetTaskId
+                && Boolean(m.sessionId),
+            );
 
       const authMeta = lookupAuthoritativeAgentMeta(
         {
           nodeId: targetNodeId,
+          agentId: requestedAgentId,
           taskId: targetTaskId,
           sessionId: requestedSessionId,
         },
@@ -378,17 +463,44 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
       );
       const nodeSnapshot = getNodeTasksAndRepos(targetNodeId);
       const matchedTask = nodeSnapshot.tasks.find((t) => t.id === targetTaskId);
+      const matchedAgent = findMatchingAgentRecord(publishedAgents, {
+        nodeId: targetNodeId,
+        agentId: requestedAgentId || authMeta?.id || (!matchedTask ? targetTaskId : null),
+        sessionId: requestedSessionId || matchedMember?.sessionId || authMeta?.sessionId,
+        taskId: targetTaskId,
+      });
       const matchedTaskSession = requestedSessionId
         ? matchedTask?.sessions.find((s) => s.id === requestedSessionId)
-        : matchedTask?.sessions[0];
+        : !requestedAgentId
+          ? matchedTask?.sessions[0]
+          : undefined;
 
       const resolvedSessionId =
-        requestedSessionId || matchedMember?.sessionId || authMeta?.sessionId || matchedTaskSession?.id || null;
+        requestedSessionId
+        || matchedMember?.sessionId
+        || authMeta?.sessionId
+        || matchedAgent?.sessionId
+        || matchedTaskSession?.id
+        || null;
       const resolvedProvider =
-        target.provider || matchedMember?.provider || authMeta?.provider || matchedTaskSession?.provider || null;
-      const resolvedRepo = matchedMember?.repos?.[0] || matchedTask?.repos?.[0];
+        target.provider
+        || matchedMember?.provider
+        || matchedAgent?.provider
+        || authMeta?.provider
+        || matchedTaskSession?.provider
+        || null;
+      const resolvedCwd =
+        matchedAgent?.launchCwd?.trim()
+        || matchedAgent?.workspaceDir?.trim()
+        || authMeta?.workspaceDir?.trim()
+        || undefined;
+      const resolvedRepo =
+        matchedMember?.repos?.[0]
+        || matchedTask?.repos?.[0]
+        || inferRepoNameFromCwd(resolvedCwd, nodeSnapshot.availableRepos);
       const resolvedLabel =
         target.label?.trim()
+        || matchedAgent?.name?.trim()
         || authMeta?.name?.trim()
         || matchedMember?.sessionLabel?.trim()
         || matchedTaskSession?.label?.trim()
@@ -408,9 +520,40 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
         );
         return;
       }
+
+      const resolvedAgentId =
+        requestedAgentId
+        || matchedAgent?.id?.trim()
+        || authMeta?.id?.trim()
+        || null;
+      if (resolvedAgentId) {
+        const isCoordinator = Boolean(
+          resolvedAgentId === COORDINATOR_TASK_ID
+          || targetTaskId === COORDINATOR_TASK_ID
+          || matchedAgent?.role?.trim() === '总控'
+          || authMeta?.role?.trim() === '总控',
+        );
+        const activeAgentProject =
+          matchedAgent?.projects?.find((proj) => proj.projectStatus !== 'archived')
+          ?? matchedAgent?.projects?.[0];
+        const launchTaskId = isCoordinator
+          ? COORDINATOR_TASK_ID
+          : (activeAgentProject?.projectId || authMeta?.primaryProjectId || targetTaskId || resolvedAgentId);
+        workspaceActions.launchTaskTerminal({
+          taskId: launchTaskId,
+          ...(resolvedRepo ? { repoName: resolvedRepo } : {}),
+          provider: toSupportedProvider(resolvedProvider, 'agy'),
+          nodeId: targetNodeId,
+          agentId: resolvedAgentId,
+          ...(resolvedCwd ? { cwd: resolvedCwd } : {}),
+          label: resolvedLabel,
+        });
+        return;
+      }
+
       setFocusedTask(targetTaskId, targetNodeId);
     },
-    [agentAvatarIndex, getNodeTasksAndRepos, members, setFocusedTask, workspaceActions],
+    [agentAvatarIndex, getNodeTasksAndRepos, members, publishedAgents, setFocusedTask, workspaceActions],
   );
 
   const ownerSessionLabelById = useMemo(() => {
@@ -1119,7 +1262,12 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
                         onOpenArtifact={handleOpenArtifact}
                         onFocusTask={handleFocusTask}
                         onStartDirectMessage={startDmChannel}
-                        onOpenTerminal={handleOpenMessageTerminal}
+                        onOpenTerminal={(target) =>
+                          handleOpenMessageTerminal({
+                            ...target,
+                            agentId: message.agentId ?? null,
+                          })
+                        }
                         onQuoteMessage={composer.setReplyQuote}
                         onMentionSender={composer.insertMentionIntoComposer}
                       />

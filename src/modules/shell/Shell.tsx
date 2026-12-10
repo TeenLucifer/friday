@@ -105,6 +105,7 @@ export default function Shell({
     wsRef,
     enabled: Boolean(selectedProject) && !isPlainShell && !minimal,
     provider: resolveSessionProvider(selectedSession, provider),
+    nodeId,
   });
 
   // Check xterm.js buffer for CLI prompt patterns (❯ N. label) on mobile only.

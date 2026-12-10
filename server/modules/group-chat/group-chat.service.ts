@@ -1,4 +1,6 @@
 import crypto from 'node:crypto';
+import http from 'node:http';
+import https from 'node:https';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -169,9 +171,27 @@ export type GroupMessageOriginMeta = {
   channel?: GroupChannelRecord;
   /** True when `message.mentions` has already been rewritten into this receiver's local node perspective. */
   mentionsNormalizedToLocal?: boolean;
+  /** True when this message is arriving as part of a reconnect backlog replay (suppresses notification storms). */
+  isReplay?: boolean;
 };
 
 export type GroupChannelOriginMeta = {
+  origin: 'local' | 'upstream' | 'downstream';
+  sourceNodeId?: string;
+};
+
+export type AgentMetaUpdatedEvent = {
+  type: 'agent.meta_updated';
+  nodeId: string;
+  agentId: string;
+  name?: string | null;
+  role?: string | null;
+  sessionId?: string | null;
+  avatarPokemonId?: number | null;
+  status?: 'active' | 'archived' | 'deleted';
+};
+
+export type AgentMetaOriginMeta = {
   origin: 'local' | 'upstream' | 'downstream';
   sourceNodeId?: string;
 };
@@ -224,6 +244,8 @@ export type IngestRemoteGroupMessageInput = {
   mentionsNormalizedToLocal?: boolean;
   /** True when `message.nodeId`, `attachments[].nodeId`, and project `channel` fields are already in receiver-local perspective. */
   perspectiveNormalizedToLocal?: boolean;
+  /** True when this message is part of reconnect backlog replay (suppresses duplicate notifications). */
+  isReplay?: boolean;
 };
 
 export type GroupWebSocketLike = {
@@ -336,8 +358,14 @@ export type GroupChatServiceDependencies = {
   getRemoteNodeById?: (nodeId: string) => StoredRemoteNode | null | undefined;
   listRemoteNodes?: () => StoredRemoteNode[];
   fetchRemoteNodeAgents?: RemoteNodeAgentsFetcher;
+  proxyRemoteChannelAvatar?: (
+    node: StoredRemoteNode,
+    channelId: string,
+    avatar: string | null,
+  ) => Promise<void>;
   remoteAvatarCacheTtlMs?: number;
   getNodeId?: () => string;
+  getSelfPeerId?: () => string | null | undefined;
   getNodeName?: () => string;
   getUserDisplayName?: () => string | null | undefined;
   resolveRemoteNodeName?: (nodeId: string) => string | null;
@@ -372,13 +400,62 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
   const resolveRemoteNodeName = dependencies.resolveRemoteNodeName;
   const listTaskPtySnapshots = dependencies.listTaskPtySnapshots ?? listManagedPtySnapshotsForTask;
   const listAllPtySnapshots = dependencies.listAllPtySnapshots ?? listAllManagedPtySnapshots;
-  // When running as a paired remote Node, Hub shares this Node's assigned ID in `hello`
-  // so cross-node DM channels use the exact same canonical participant keys as Hub.
+  // Multi-peer self-alias registry: in a 3+ node mesh, different peers may assign us different
+  // local node IDs (`assignedNodeId`). Storing all known aliases in a `Set` prevents peer C's
+  // handshake from clobbering peer B's alias while keeping `assignedNodeIdOnHub` backwards-compatible.
+  const selfNodeAliases = new Set<string>();
   let assignedNodeIdOnHub: string | null = null;
+
+  const isSelfNodeId = (rawNodeId?: string | null): boolean => {
+    const trimmed = rawNodeId?.trim() || '';
+    if (!trimmed || trimmed === LOCAL_NODE_ID || trimmed === getNodeId()) {
+      return true;
+    }
+    const selfPeerId = dependencies.getSelfPeerId?.()?.trim() || '';
+    if (selfPeerId && trimmed === selfPeerId) {
+      return true;
+    }
+    if (assignedNodeIdOnHub && trimmed === assignedNodeIdOnHub) {
+      return true;
+    }
+    return selfNodeAliases.has(trimmed);
+  };
+
+  const addSelfNodeAlias = (rawNodeId?: string | null): void => {
+    const trimmed = rawNodeId?.trim() || '';
+    if (!trimmed || trimmed === LOCAL_NODE_ID) return;
+    selfNodeAliases.add(trimmed);
+  };
+
+  const getSelfNodeAliases = (): ReadonlySet<string> => {
+    const combined = new Set<string>(selfNodeAliases);
+    if (assignedNodeIdOnHub) combined.add(assignedNodeIdOnHub);
+    const selfPeerId = dependencies.getSelfPeerId?.()?.trim() || '';
+    if (selfPeerId && selfPeerId !== LOCAL_NODE_ID) combined.add(selfPeerId);
+    return combined;
+  };
+
+  const findStoredRemoteNode = (rawNodeId: string): StoredRemoteNode | null => {
+    const trimmed = rawNodeId.trim();
+    if (!trimmed || isSelfNodeId(trimmed)) return null;
+    const direct = getRemoteNodeById?.(trimmed);
+    if (direct) return direct;
+    const list = dependencies.listRemoteNodes?.() ?? [];
+    return list.find((n) => n.id === trimmed || (n.peerId?.trim() && n.peerId.trim() === trimmed)) ?? null;
+  };
+
+  const resolveCanonicalRemoteNodeId = (rawNodeId: string): string => {
+    const trimmed = rawNodeId.trim();
+    if (!trimmed || isSelfNodeId(trimmed)) return LOCAL_NODE_ID;
+    const matched = findStoredRemoteNode(trimmed);
+    return matched?.id?.trim() || trimmed;
+  };
 
   const avatarCache = createRemoteAvatarCache({
     agentsRepository,
     getNodeId,
+    getSelfPeerId: dependencies.getSelfPeerId,
+    getSelfNodeAliases,
     resolveUserDisplayName,
     listRemoteNodes: dependencies.listRemoteNodes,
     fetchRemoteNodeAgents: dependencies.fetchRemoteNodeAgents,
@@ -386,6 +463,7 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
   });
   const {
     normalizeAvatarLookupNodeId,
+    invalidateNode: invalidateRemoteAvatarNode,
     upsertRemoteAgentAvatarCacheRecord,
     recordChannelParticipantAvatarsIntoCache,
     refreshRemoteAgentAvatars,
@@ -479,7 +557,6 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
         label: resolveUserDisplayName(),
       },
     ];
-    const selfRemoteNodeId = assignedNodeIdOnHub?.trim() || '';
     const seenAgentKeys = new Set<string>();
 
     for (const member of members) {
@@ -489,12 +566,7 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
       if (member.agent?.status === 'archived') continue;
 
       const rawMemberNodeId = member.agentNodeId?.trim() || projectNodeId || LOCAL_NODE_ID;
-      let memberNodeId = rawMemberNodeId || LOCAL_NODE_ID;
-      if (selfRemoteNodeId && memberNodeId === selfRemoteNodeId) {
-        memberNodeId = LOCAL_NODE_ID;
-      } else if (memberNodeId !== LOCAL_NODE_ID && memberNodeId !== 'hub' && avatarLookup.byNodeAgentId.has(`${LOCAL_NODE_ID}:${agentId}`)) {
-        memberNodeId = LOCAL_NODE_ID;
-      }
+      const memberNodeId = isSelfNodeId(rawMemberNodeId) ? LOCAL_NODE_ID : rawMemberNodeId;
 
       const dedupeKey = `${memberNodeId.toLowerCase()}:${agentId.toLowerCase()}`;
       if (seenAgentKeys.has(dedupeKey)) continue;
@@ -602,23 +674,12 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
         label: resolveUserDisplayName(),
       },
     ];
-    const selfRemoteNodeId = assignedNodeIdOnHub?.trim() || '';
     const seenAgentKeys = new Set<string>();
     const seenFallbackKeys = new Set<string>();
 
-    const normalizeNode = (rawNodeId: string | null | undefined, agentId?: string | null): string => {
-      let nodeId = rawNodeId?.trim() || projectNodeId || LOCAL_NODE_ID;
-      if (selfRemoteNodeId && nodeId === selfRemoteNodeId) {
-        nodeId = LOCAL_NODE_ID;
-      } else if (
-        agentId
-        && nodeId !== LOCAL_NODE_ID
-        && nodeId !== 'hub'
-        && avatarLookup.byNodeAgentId.has(`${LOCAL_NODE_ID}:${agentId}`)
-      ) {
-        nodeId = LOCAL_NODE_ID;
-      }
-      return nodeId;
+    const normalizeNode = (rawNodeId: string | null | undefined, _agentId?: string | null): string => {
+      const candidate = rawNodeId?.trim() || projectNodeId || LOCAL_NODE_ID;
+      return isSelfNodeId(candidate) ? LOCAL_NODE_ID : candidate;
     };
 
     // 1. Historical project members from `workbench_project_members` (including unbound & archived agents).
@@ -880,6 +941,9 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
   const agentProgressionListeners = new Set<
     (event: AgentProgressionUpdatedEvent, meta: AgentProgressionOriginMeta) => void
   >();
+  const agentMetaUpdatedListeners = new Set<
+    (event: AgentMetaUpdatedEvent, meta: AgentMetaOriginMeta) => void
+  >();
 
   const emitChannelUpserted = (
     channel: GroupChannelRecord,
@@ -966,7 +1030,11 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
   };
 
   const setAssignedNodeIdOnHub = (nodeId: string | null): void => {
-    assignedNodeIdOnHub = nodeId?.trim() || null;
+    const trimmed = nodeId?.trim() || null;
+    assignedNodeIdOnHub = trimmed;
+    if (trimmed && trimmed !== LOCAL_NODE_ID) {
+      selfNodeAliases.add(trimmed);
+    }
   };
 
   const getAssignedNodeIdOnHub = (): string | null => assignedNodeIdOnHub;
@@ -1177,12 +1245,13 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
       });
     }
 
-    const isSelfNode = !targetNodeId || targetNodeId === LOCAL_NODE_ID || targetNodeId === assignedNodeIdOnHub;
-    // When a remote Node initiates a DM toward Hub (`toNodeId: "hub"`), map Hub to canonical `local`
-    // if we know our Hub-assigned node ID, so the DM channel ID matches Hub verbatim.
-    const canonicalNodeId = targetNodeId === 'hub' && assignedNodeIdOnHub
+    const isSelfNode = !targetNodeId || isSelfNodeId(targetNodeId);
+    // Always store DMs in this machine's local perspective (`local` for self, canonical remote
+    // stored node ID for peer). `/ws/group-sync` rewrites perspective symmetrically on the wire
+    // so mutual DMs between two peers never split into duplicate channels.
+    const canonicalNodeId = isSelfNode
       ? LOCAL_NODE_ID
-      : (isSelfNode ? (assignedNodeIdOnHub && targetNodeId === assignedNodeIdOnHub ? assignedNodeIdOnHub : LOCAL_NODE_ID) : targetNodeId);
+      : resolveCanonicalRemoteNodeId(targetNodeId);
 
     const avatarLookup = buildAgentAvatarLookup();
     const archivedIndex = loadArchivedAgentIndex();
@@ -1468,14 +1537,9 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
       },
     ];
 
-    const selfRemoteNodeId = assignedNodeIdOnHub?.trim() || '';
-    const normalizeProjectMemberNodeId = (rawNodeId: string, agentId: string): string => {
+    const normalizeProjectMemberNodeId = (rawNodeId: string, _agentId: string): string => {
       const trimmed = rawNodeId.trim();
-      if (!trimmed || trimmed === LOCAL_NODE_ID) return LOCAL_NODE_ID;
-      if (selfRemoteNodeId && trimmed === selfRemoteNodeId) return LOCAL_NODE_ID;
-      if (trimmed !== 'hub' && avatarLookup.byNodeAgentId.has(`${LOCAL_NODE_ID}:${agentId}`)) {
-        return LOCAL_NODE_ID;
-      }
+      if (!trimmed || isSelfNodeId(trimmed)) return LOCAL_NODE_ID;
       return trimmed;
     };
 
@@ -1668,9 +1732,95 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
     const resolvedChannelId = existing.id;
     const projectRef = isMainGroup ? null : resolveProjectChannelRef(existing);
 
+    const isRemoteOwnedProject = Boolean(
+      !isMainGroup && projectRef && !isSelfNodeId(projectRef.projectNodeId),
+    );
+    const remoteOwnerNode = isRemoteOwnedProject && projectRef
+      ? findStoredRemoteNode(projectRef.projectNodeId)
+      : null;
+
+    if (remoteOwnerNode) {
+      const proxyFn = dependencies.proxyRemoteChannelAvatar ?? ((
+        node: StoredRemoteNode,
+        targetChannelId: string,
+        nextAvatar: string | null,
+      ): Promise<void> => new Promise((resolve, reject) => {
+        let targetUrl: URL;
+        try {
+          const parsedBase = new URL(node.url);
+          const basePath = parsedBase.pathname.replace(/\/+$/, '');
+          targetUrl = new URL(
+            `${parsedBase.origin}${basePath}/api/group/channels/${encodeURIComponent(targetChannelId)}/avatar`,
+          );
+        } catch {
+          reject(new AppError(`Invalid remote node URL "${node.url}"`, {
+            code: 'REMOTE_AVATAR_SYNC_FAILED',
+            statusCode: 502,
+          }));
+          return;
+        }
+        const payload = JSON.stringify({ avatar: nextAvatar });
+        const isHttps = targetUrl.protocol === 'https:';
+        const transport = isHttps ? https : http;
+        const req = transport.request(
+          targetUrl,
+          {
+            method: 'PATCH',
+            headers: {
+              'Content-Type': 'application/json',
+              'Content-Length': Buffer.byteLength(payload),
+              'X-Node-Token': node.token,
+              Accept: 'application/json',
+            },
+            timeout: 5_000,
+            ...(isHttps ? { rejectUnauthorized: !node.insecureTls } : {}),
+          },
+          (res) => {
+            const chunks: Buffer[] = [];
+            res.on('data', (chunk: Buffer) => chunks.push(chunk));
+            res.on('end', () => {
+              const status = res.statusCode ?? 500;
+              if (status >= 200 && status < 300) {
+                resolve();
+                return;
+              }
+              reject(new AppError(
+                `Remote project owner "${node.name || node.id}" rejected avatar update (HTTP ${status})`,
+                {
+                  code: 'REMOTE_AVATAR_SYNC_FAILED',
+                  statusCode: status >= 400 && status < 500 ? status : 502,
+                },
+              ));
+            });
+            res.on('error', (err) => reject(err));
+          },
+        );
+        req.on('timeout', () => {
+          req.destroy();
+          reject(new AppError(`Remote project owner "${node.name || node.id}" timed out updating avatar`, {
+            code: 'REMOTE_AVATAR_SYNC_TIMEOUT',
+            statusCode: 504,
+          }));
+        });
+        req.on('error', (err) => {
+          reject(new AppError(
+            `Failed to reach remote project owner "${node.name || node.id}": ${err.message}`,
+            {
+              code: 'REMOTE_AVATAR_SYNC_FAILED',
+              statusCode: 502,
+            },
+          ));
+        });
+        req.write(payload);
+        req.end();
+      }));
+
+      await proxyFn(remoteOwnerNode, resolvedChannelId, avatar);
+    }
+
     repository.updateChannelAvatar(resolvedChannelId, avatar);
 
-    if (!isMainGroup && projectRef && projectRef.projectNodeId === getNodeId() && tasksService?.updateTask) {
+    if (!isMainGroup && projectRef && isSelfNodeId(projectRef.projectNodeId) && tasksService?.updateTask) {
       try {
         const existingTask = await tasksService.readTask(projectRef.projectId);
         if (existingTask && (existingTask.avatar ?? null) !== avatar) {
@@ -1693,7 +1843,7 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
       totalUnreadCount: getUserUnreadCount(),
     });
     const latestUpdated = repository.getChannelById(resolvedChannelId);
-    if (latestUpdated) {
+    if (latestUpdated && !remoteOwnerNode) {
       emitChannelUpserted(latestUpdated, { origin: 'local' });
     }
     return { channel: summary };
@@ -1707,6 +1857,7 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
     name?: string;
     role?: string | null;
     status?: string;
+    emitChannelSync?: boolean;
   }): GroupChannelSummary[] => {
     const agentId = input.agentId.trim();
     if (!agentId) return [];
@@ -1775,17 +1926,28 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
           if (!matchesTargetParticipant(participant)) {
             return participant;
           }
-          const nextLabel = input.name?.trim() && channel.kind === 'group'
+          const nextLabel = input.name?.trim()
             ? input.name.trim()
             : participant.label;
-          if (participant.avatarPokemonId === input.avatarPokemonId && participant.label === nextLabel) {
+          const nextSessionLabel = input.name?.trim() && participant.sessionLabel !== undefined
+            ? input.name.trim()
+            : participant.sessionLabel;
+          const nextAvatar = input.avatarPokemonId !== undefined
+            ? input.avatarPokemonId
+            : participant.avatarPokemonId;
+          if (
+            participant.avatarPokemonId === nextAvatar
+            && participant.label === nextLabel
+            && participant.sessionLabel === nextSessionLabel
+          ) {
             return participant;
           }
           modified = true;
           return {
             ...participant,
-            avatarPokemonId: input.avatarPokemonId,
+            avatarPokemonId: nextAvatar,
             label: nextLabel,
+            ...(nextSessionLabel !== undefined ? { sessionLabel: nextSessionLabel } : {}),
           };
         });
       }
@@ -1807,7 +1969,7 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
           totalUnreadCount: getUserUnreadCount(),
         });
       }
-      if (isActiveProjectChannel) {
+      if (isActiveProjectChannel && input.emitChannelSync !== false) {
         emitChannelUpserted(upserted.channel, { origin: 'local' });
       }
     }
@@ -1979,12 +2141,10 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
       };
     }
 
-    // Only advance the human operator's read cursor when the user actively sends a message.
-    // Never unconditionally bump owner/member agent cursors here: while an agent is busy
-    // finishing turn N, peer/user messages may already be queued ahead of the agent's reply,
-    // and bumping its cursor to its own reply ID would silently swallow those undelivered messages.
-    // Agent cursors are advanced exclusively by the coordinator after actual delivery.
-    if (meta.origin !== 'downstream' && message.senderType === 'user') {
+    // Advance the human operator's read cursor symmetrically when the user actively sends a
+    // real-time message (whether from this machine or synced live from a paired peer), while
+    // skipping reconnect replays so historical unread state is preserved.
+    if (message.senderType === 'user' && !meta.isReplay) {
       repository.setCursor(USER_READER_ID, message.id, channelId);
     }
 
@@ -2011,7 +2171,9 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
       totalUnreadCount,
     });
 
-    const notification = meta.origin === 'downstream'
+    // Symmetric notifications: both upstream and downstream real-time remote messages notify
+    // identically; only reconnect replays (`isReplay: true`) and deduplicated echoes are muted.
+    const notification = meta.isReplay
       ? null
       : dispatchNotificationIfNeeded(hydratedMessage);
 
@@ -2281,6 +2443,38 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
     input: IngestRemoteGroupChannelInput,
   ): { channel: GroupChannelSummary; created: boolean } | null => {
     const incoming = input.channel;
+    if (incoming.id === MAIN_GROUP_CHANNEL_ID) {
+      repository.ensureDefaultGroupChannel();
+      const previous = repository.getChannelById(MAIN_GROUP_CHANNEL_ID);
+      const nextAvatar = incoming.avatar !== undefined ? (normalizeProjectAvatar(incoming.avatar) ?? null) : undefined;
+      if (nextAvatar === undefined || (previous?.avatar ?? null) === nextAvatar) {
+        const avatarLookup = buildAgentAvatarLookup();
+        const summary = hydrateChannelParticipantAvatars(
+          repository.getChannelSummary(MAIN_GROUP_CHANNEL_ID, USER_READER_ID)!,
+          avatarLookup,
+        );
+        return { channel: summary, created: false };
+      }
+      repository.updateChannelAvatar(MAIN_GROUP_CHANNEL_ID, nextAvatar);
+      const avatarLookup = buildAgentAvatarLookup();
+      const summary = hydrateChannelParticipantAvatars(
+        repository.getChannelSummary(MAIN_GROUP_CHANNEL_ID, USER_READER_ID)!,
+        avatarLookup,
+      );
+      broadcastWsFrame({
+        type: 'group_chat.channel',
+        channel: summary,
+        totalUnreadCount: getUserUnreadCount(),
+      });
+      const updated = repository.getChannelById(MAIN_GROUP_CHANNEL_ID);
+      if (updated) {
+        emitChannelUpserted(updated, {
+          origin: input.direction,
+          sourceNodeId: input.sourceNodeId,
+        });
+      }
+      return { channel: summary, created: false };
+    }
     const isProject = isProjectGroupChannelId(incoming.id);
     if (!isProject && incoming.kind !== 'dm') {
       return null;
@@ -2656,6 +2850,7 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
       ...(input.targetSessionId ? { targetSessionId: input.targetSessionId } : {}),
       ...(storedChannel ? { channel: storedChannel } : {}),
       ...(input.mentionsNormalizedToLocal ? { mentionsNormalizedToLocal: true } : {}),
+      ...(input.isReplay ? { isReplay: true } : {}),
     });
   };
 
@@ -2788,13 +2983,10 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
         toAgentId: input.toAgentId,
       });
 
-      // Resolve sender participant key symmetrically for cross-node DMs (peer Fridays & ordinary agents).
-      const targetWasHub = input.toNodeId?.trim() === 'hub'
-        || (input.toMemberId ? parseGroupMemberIdTarget(input.toMemberId)?.nodeId === 'hub' : false);
-      const senderNodeIdForKey =
-        assignedNodeIdOnHub && (targetParticipant.nodeId !== LOCAL_NODE_ID || targetWasHub)
-          ? assignedNodeIdOnHub
-          : localNodeId;
+      // Always store local sender as `local` in this machine's local DM channel so mutual DMs
+      // with a remote peer converge onto one canonical local-perspective channel ID; `/ws/group-sync`
+      // rewrites perspective symmetrically on the wire.
+      const senderNodeIdForKey = localNodeId;
 
       let senderParticipant: GroupChannelParticipant;
       if (senderType === 'user') {
@@ -3276,14 +3468,119 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
     };
   };
 
+  /** Broadcasts a lightweight `nodes_updated` push frame over `/ws/group` to all connected browsers. */
+  const broadcastNodesUpdated = (event?: { nodeId?: string; status?: 'online' | 'offline' }): void => {
+    broadcastWsFrame({
+      type: 'nodes_updated',
+      ...(event?.nodeId ? { nodeId: event.nodeId } : {}),
+      ...(event?.status ? { status: event.status } : {}),
+    });
+  };
+
+  /** Broadcasts a lightweight `agents_updated` push frame over `/ws/group` to all connected browsers. */
+  const broadcastAgentsUpdated = (event?: { agentId?: string; nodeId?: string }): void => {
+    broadcastWsFrame({
+      type: 'agents_updated',
+      ...(event?.agentId ? { agentId: event.agentId } : {}),
+      ...(event?.nodeId ? { nodeId: event.nodeId } : {}),
+    });
+  };
+
+  /**
+   * Publishes or ingests a cross-node agent metadata change (rename / evolve / archive / delete).
+   * - For remote origins, updates `remoteAgentAvatarCache`, refreshes channel participant avatars/labels,
+   *   and pushes `{ type: 'agents_updated' }` over `/ws/group`.
+   * - Notifies listeners so `/ws/group-sync` relays local changes to peers and `server/index.ts`
+   *   cleans up borrowed project memberships when a remote agent is archived/deleted.
+   */
+  const publishAgentMetaUpdated = (
+    input: Omit<AgentMetaUpdatedEvent, 'type'> & { type?: 'agent.meta_updated' },
+    meta: AgentMetaOriginMeta = { origin: 'local' },
+  ): AgentMetaUpdatedEvent => {
+    const rawNodeId = input.nodeId?.trim() || LOCAL_NODE_ID;
+    const canonicalNodeId = isSelfNodeId(rawNodeId)
+      ? LOCAL_NODE_ID
+      : resolveCanonicalRemoteNodeId(rawNodeId);
+    const cleanAgentId = input.agentId.trim();
+    const frame: AgentMetaUpdatedEvent = {
+      type: 'agent.meta_updated',
+      nodeId: canonicalNodeId,
+      agentId: cleanAgentId,
+      ...(input.name !== undefined ? { name: input.name } : {}),
+      ...(input.role !== undefined ? { role: input.role } : {}),
+      ...(input.sessionId !== undefined ? { sessionId: input.sessionId } : {}),
+      ...(input.avatarPokemonId !== undefined ? { avatarPokemonId: input.avatarPokemonId } : {}),
+      ...(input.status !== undefined ? { status: input.status } : {}),
+    };
+
+    if (cleanAgentId && canonicalNodeId !== LOCAL_NODE_ID) {
+      if (frame.status === 'archived' || frame.status === 'deleted') {
+        invalidateRemoteAvatarNode(canonicalNodeId);
+      } else {
+        upsertRemoteAgentAvatarCacheRecord(canonicalNodeId, {
+          id: cleanAgentId,
+          name: frame.name ?? null,
+          role: frame.role ?? null,
+          sessionId: frame.sessionId ?? null,
+          avatarPokemonId: frame.avatarPokemonId ?? null,
+        });
+      }
+      if (
+        frame.avatarPokemonId !== undefined
+        || frame.name !== undefined
+        || frame.status === 'archived'
+        || frame.status === 'deleted'
+      ) {
+        syncAgentAvatarInChannels({
+          agentId: cleanAgentId,
+          agentNodeId: canonicalNodeId,
+          sessionId: frame.sessionId ?? null,
+          avatarPokemonId: frame.avatarPokemonId ?? null,
+          ...(frame.name ? { name: frame.name } : {}),
+          ...(frame.role !== undefined ? { role: frame.role } : {}),
+          ...(frame.status === 'archived' || frame.status === 'deleted' ? { status: 'archived' } : {}),
+          emitChannelSync: false,
+        });
+      }
+      broadcastAgentsUpdated({ agentId: cleanAgentId, nodeId: canonicalNodeId });
+    }
+
+    for (const listener of [...agentMetaUpdatedListeners]) {
+      try {
+        listener(frame, meta);
+      } catch (error) {
+        console.warn(
+          '[WARN] GroupChat agentMetaUpdated listener failed:',
+          error instanceof Error ? error.message : String(error),
+        );
+      }
+    }
+    return frame;
+  };
+
+  const onAgentMetaUpdated = (
+    listener: (event: AgentMetaUpdatedEvent, meta: AgentMetaOriginMeta) => void,
+  ): (() => void) => {
+    agentMetaUpdatedListeners.add(listener);
+    return () => {
+      agentMetaUpdatedListeners.delete(listener);
+    };
+  };
+
   return {
     repository,
     getNodeId,
     getNodeName,
     getUserDisplayName: resolveUserDisplayName,
     getAssetsDir,
+    isSelfNodeId,
+    addSelfNodeAlias,
+    getSelfNodeAliases,
     setAssignedNodeIdOnHub,
     getAssignedNodeIdOnHub,
+    invalidateRemoteAvatarNode,
+    broadcastNodesUpdated,
+    broadcastAgentsUpdated,
     listChannels,
     getChannelWithLiveParticipants,
     hydrateChannelRecord,
@@ -3319,6 +3616,8 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
     onChannelUpserted,
     publishAgentProgressionUpdated,
     onAgentProgressionUpdated,
+    publishAgentMetaUpdated,
+    onAgentMetaUpdated,
   };
 }
 

@@ -247,8 +247,10 @@ export function TasksProvider({ children }: { children: ReactNode }) {
   const nodesRef = useRef(nodes);
   const snapshotsRef = useRef(snapshotsByNode);
   const activeNodeIdRef = useRef(activeNodeId);
+  const focusedNodeIdRef = useRef(focusedNodeId);
   const includeArchivedByNodeRef = useRef(includeArchivedByNode);
   const fetchSeqByNodeRef = useRef(new Map<string, number>());
+  const prevNodeStatusRef = useRef(new Map<string, string>());
   const missingTaskFetchAtRef = useRef(new Map<string, number>());
   const hasBootstrappedLocalRef = useRef(false);
 
@@ -263,6 +265,10 @@ export function TasksProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     activeNodeIdRef.current = activeNodeId;
   }, [activeNodeId]);
+
+  useEffect(() => {
+    focusedNodeIdRef.current = focusedNodeId;
+  }, [focusedNodeId]);
 
   useEffect(() => {
     includeArchivedByNodeRef.current = includeArchivedByNode;
@@ -319,15 +325,20 @@ export function TasksProvider({ children }: { children: ReactNode }) {
     setFocusedTask(taskId, activeNodeIdRef.current);
   }, [setFocusedTask]);
 
-  const fetchTasksForNode = useCallback(async (targetNodeId: string, options?: { includeArchived?: boolean }) => {
+  const fetchTasksForNode = useCallback(async (
+    targetNodeId: string,
+    options?: { includeArchived?: boolean; silent?: boolean },
+  ) => {
     const normalizedNode = normalizeNodeId(targetNodeId);
     const requestSeq = (fetchSeqByNodeRef.current.get(normalizedNode) ?? 0) + 1;
     fetchSeqByNodeRef.current.set(normalizedNode, requestSeq);
     const shouldIncludeArchived = options?.includeArchived ?? Boolean(includeArchivedByNodeRef.current[normalizedNode]);
+    const silent = Boolean(options?.silent);
     const previousSnap = snapshotsRef.current[normalizedNode];
+    const nextIsLoading = silent ? false : !(previousSnap?.tasks.length);
     const loadingSnap: NodeTaskSnapshot = {
       ...(previousSnap ?? EMPTY_SNAPSHOT),
-      isLoading: !(previousSnap?.tasks.length),
+      isLoading: nextIsLoading,
     };
     snapshotsRef.current = {
       ...snapshotsRef.current,
@@ -337,7 +348,7 @@ export function TasksProvider({ children }: { children: ReactNode }) {
       ...previous,
       [normalizedNode]: {
         ...(previous[normalizedNode] ?? EMPTY_SNAPSHOT),
-        isLoading: !(previous[normalizedNode]?.tasks.length),
+        isLoading: silent ? false : !(previous[normalizedNode]?.tasks.length),
       },
     }));
 
@@ -472,16 +483,85 @@ export function TasksProvider({ children }: { children: ReactNode }) {
     void fetchTasksForNode(activeNodeId);
   }, [activeNodeId, fetchTasksForNode]);
 
-  // Automatically preload active task snapshots for all online remote nodes without an existing snapshot.
+  // Track remote node online/offline transitions:
+  // - Hot online (offline -> online): unconditionally re-fetch tasks silently (never blocked by prior fetchSeq).
+  // - Cold online (first time seen online): preload snapshot if not yet loaded.
+  // - Hot offline (online -> offline): immediately mark snapshot offline (stopping 15s Git polling) and
+  //   fall back focusedNodeId to LOCAL_NODE_ID when focused on the disconnected machine.
   useEffect(() => {
     const normalizedActive = normalizeNodeId(activeNodeId);
+    const currentRemoteIds = new Set<string>();
+    const newlyOfflineIds: string[] = [];
+
     for (const node of nodes) {
       const nid = normalizeNodeId(node.id);
-      if (nid === LOCAL_NODE_ID || nid === normalizedActive) continue;
-      if (node.status !== 'online') continue;
-      const existing = snapshotsRef.current[nid];
-      if (existing || fetchSeqByNodeRef.current.has(nid)) continue;
-      void fetchTasksForNode(nid);
+      if (nid === LOCAL_NODE_ID || node.isLocal) continue;
+      currentRemoteIds.add(nid);
+
+      const prevStatus = prevNodeStatusRef.current.get(nid);
+      const nextStatus = node.status ?? 'offline';
+      prevNodeStatusRef.current.set(nid, nextStatus);
+
+      if (nextStatus === 'online') {
+        const transitionedToOnline = prevStatus !== undefined && prevStatus !== 'online';
+        const existing = snapshotsRef.current[nid];
+        if (transitionedToOnline) {
+          void fetchTasksForNode(nid, { silent: true });
+        } else if (nid !== normalizedActive && (!existing || existing.isOffline)) {
+          if (!existing && fetchSeqByNodeRef.current.has(nid)) {
+            continue;
+          }
+          void fetchTasksForNode(nid, { silent: Boolean(existing) });
+        }
+      } else {
+        const existing = snapshotsRef.current[nid];
+        if (existing && !existing.isOffline) {
+          newlyOfflineIds.push(nid);
+        } else if (prevStatus === 'online') {
+          newlyOfflineIds.push(nid);
+        }
+        if (normalizeNodeId(focusedNodeIdRef.current) === nid) {
+          focusedNodeIdRef.current = LOCAL_NODE_ID;
+          setFocusedNodeId(LOCAL_NODE_ID);
+        }
+      }
+    }
+
+    for (const trackedId of Array.from(prevNodeStatusRef.current.keys())) {
+      if (!currentRemoteIds.has(trackedId)) {
+        prevNodeStatusRef.current.delete(trackedId);
+        if (normalizeNodeId(focusedNodeIdRef.current) === trackedId) {
+          focusedNodeIdRef.current = LOCAL_NODE_ID;
+          setFocusedNodeId(LOCAL_NODE_ID);
+        }
+      }
+    }
+
+    if (newlyOfflineIds.length > 0) {
+      const nextSnapshotsRef = { ...snapshotsRef.current };
+      let mutated = false;
+      for (const nid of newlyOfflineIds) {
+        const snap = nextSnapshotsRef[nid];
+        if (snap && !snap.isOffline) {
+          nextSnapshotsRef[nid] = { ...snap, isOffline: true, isLoading: false };
+          mutated = true;
+        }
+      }
+      if (mutated) {
+        snapshotsRef.current = nextSnapshotsRef;
+        setSnapshotsByNode((previous) => {
+          let changed = false;
+          const next = { ...previous };
+          for (const nid of newlyOfflineIds) {
+            const snap = next[nid];
+            if (snap && !snap.isOffline) {
+              next[nid] = { ...snap, isOffline: true, isLoading: false };
+              changed = true;
+            }
+          }
+          return changed ? next : previous;
+        });
+      }
     }
   }, [activeNodeId, fetchTasksForNode, nodes]);
 

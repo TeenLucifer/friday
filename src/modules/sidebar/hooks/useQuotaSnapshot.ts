@@ -1,7 +1,9 @@
-import { useCallback, useEffect, useSyncExternalStore } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useSyncExternalStore } from 'react';
 
+import { useNodes } from '@/modules/nodes';
 import { api, readApiJson } from '@/shared/api';
-import type { QuotaResponse } from '@/shared/types';
+import { isRemoteNodeId, LOCAL_NODE_ID, normalizeNodeId } from '@/shared/nodeRouting';
+import type { ProviderQuotaSnapshot, QuotaResponse } from '@/shared/types';
 
 export const DEFAULT_QUOTA_POLL_INTERVAL_MS = 180_000;
 
@@ -88,6 +90,29 @@ function isQuotaResponsePayload(value: unknown): value is QuotaResponse {
   if (!value || typeof value !== 'object') return false;
   const candidate = value as Partial<QuotaResponse>;
   return Array.isArray(candidate.items);
+}
+
+function computeLowestRemainingPercent(items: ProviderQuotaSnapshot[]): number | null {
+  let lowest: number | null = null;
+  for (const item of items) {
+    if (item.status !== 'ok') continue;
+    if (typeof item.lowestRemainingPercent === 'number' && Number.isFinite(item.lowestRemainingPercent)) {
+      if (lowest === null || item.lowestRemainingPercent < lowest) {
+        lowest = item.lowestRemainingPercent;
+      }
+      continue;
+    }
+    for (const group of item.groups ?? []) {
+      for (const win of group.windows ?? []) {
+        if (typeof win.remainingPercent === 'number' && Number.isFinite(win.remainingPercent)) {
+          if (lowest === null || win.remainingPercent < lowest) {
+            lowest = win.remainingPercent;
+          }
+        }
+      }
+    }
+  }
+  return lowest;
 }
 
 /** Fetches `GET /api/quota?scope=all` and updates the shared quota store. */
@@ -207,6 +232,28 @@ export function useQuotaSnapshot({
   pollIntervalMs = DEFAULT_QUOTA_POLL_INTERVAL_MS,
 }: UseQuotaSnapshotOptions = {}) {
   const state = useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
+  const nodesCtx = useNodes();
+  const isNodesLoading = Boolean(nodesCtx?.isLoading);
+
+  const { onlineNodeIdSet, onlineNodeKey, hasNodeDirectory } = useMemo(() => {
+    const rawNodes = Array.isArray(nodesCtx?.nodes) ? nodesCtx.nodes : [];
+    const onlineList = Array.isArray(nodesCtx?.onlineNodes)
+      ? nodesCtx.onlineNodes
+      : rawNodes.filter(
+          (node) => node.isLocal || normalizeNodeId(node.id) === LOCAL_NODE_ID || node.status === 'online',
+        );
+    const idSet = new Set<string>([LOCAL_NODE_ID]);
+    for (const node of onlineList) {
+      if (node.isLocal || normalizeNodeId(node.id) === LOCAL_NODE_ID || node.status === 'online') {
+        idSet.add(normalizeNodeId(node.id));
+      }
+    }
+    return {
+      onlineNodeIdSet: idSet,
+      onlineNodeKey: Array.from(idSet).sort().join(','),
+      hasNodeDirectory: rawNodes.length > 0 || onlineList.length > 0,
+    };
+  }, [nodesCtx?.nodes, nodesCtx?.onlineNodes]);
 
   useEffect(() => {
     if (!autoFetch) return;
@@ -214,6 +261,18 @@ export function useQuotaSnapshot({
       void fetchQuotaSnapshot({ silent });
     }
   }, [autoFetch, silent]);
+
+  const prevOnlineNodeKeyRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (isNodesLoading) return;
+    if (prevOnlineNodeKeyRef.current === null) {
+      prevOnlineNodeKeyRef.current = onlineNodeKey;
+      return;
+    }
+    if (prevOnlineNodeKeyRef.current === onlineNodeKey) return;
+    prevOnlineNodeKeyRef.current = onlineNodeKey;
+    void fetchQuotaSnapshot({ refresh: true, silent: true });
+  }, [isNodesLoading, onlineNodeKey]);
 
   useEffect(() => {
     if (!pollIntervalMs || pollIntervalMs <= 0 || typeof window === 'undefined') {
@@ -232,9 +291,28 @@ export function useQuotaSnapshot({
     return fetchQuotaSnapshot({ refresh: true, silent: false });
   }, []);
 
+  const filteredData = useMemo<QuotaResponse | null>(() => {
+    if (!state.data) return null;
+    if (!hasNodeDirectory) return state.data;
+    const filteredItems = state.data.items.filter((item) => {
+      const nid = normalizeNodeId(item.nodeId);
+      if (!isRemoteNodeId(nid)) return true;
+      return onlineNodeIdSet.has(nid);
+    });
+    if (filteredItems.length === state.data.items.length) {
+      return state.data;
+    }
+    return {
+      ...state.data,
+      items: filteredItems,
+      lowestRemainingPercent: computeLowestRemainingPercent(filteredItems),
+    };
+  }, [hasNodeDirectory, onlineNodeIdSet, state.data]);
+
   return {
     ...state,
-    lowestRemainingPercent: state.data?.lowestRemainingPercent ?? null,
+    data: filteredData,
+    lowestRemainingPercent: filteredData?.lowestRemainingPercent ?? null,
     refresh,
   };
 }

@@ -1,0 +1,166 @@
+import assert from 'node:assert/strict';
+
+import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
+import { afterEach, test, vi } from 'vitest';
+
+import {
+  buildAgentAvatarIndex,
+  formatCompactNodeTag,
+  GroupChatMembersSidebar,
+  GroupChatMessageCard,
+} from '@/modules/group-chat';
+import type { GroupChannelSummary, GroupMemberNodeStatus, GroupMessage } from '@/shared/types';
+
+vi.mock('@/modules/nodes', () => ({
+  useNodes: () => ({
+    nodes: [
+      { id: 'local', displayName: 'MacBook', isLocal: true, status: 'online', platform: 'darwin' },
+      { id: 'node-linux', displayName: '小新 Linux', isLocal: false, status: 'offline' },
+    ],
+    onlineNodes: [
+      { id: 'local', displayName: 'MacBook', isLocal: true, status: 'online', platform: 'darwin' },
+    ],
+    activeNodeId: 'local',
+    setActiveNodeId: vi.fn(),
+  }),
+}));
+
+afterEach(() => {
+  cleanup();
+});
+
+test('GroupChatMembersSidebar disables terminal open on offline remote project members with clear hint and formats Linux node tags symmetrically', () => {
+  assert.equal(formatCompactNodeTag('node-linux', '小新 Linux', []), 'Linux');
+  assert.equal(formatCompactNodeTag('node-linux', 'ubuntu-gpu-01', []), 'Linux');
+  assert.equal(formatCompactNodeTag('node-win', 'DESKTOP-ABC123', []), 'Win');
+  assert.equal(formatCompactNodeTag('node-mac', 'MacBook Pro', []), 'Mac');
+
+  const onOpenTerminal = vi.fn();
+  const projectChannel: GroupChannelSummary = {
+    id: 'project:local:p2p-audit',
+    kind: 'group',
+    title: '分布式对等 · 项目群',
+    projectNodeId: 'local',
+    projectId: 'p2p-audit',
+    projectStatus: 'in_progress',
+    participants: [
+      {
+        key: 'agent:local:mac-dev',
+        kind: 'session',
+        nodeId: 'local',
+        nodeName: 'MacBook',
+        taskId: 'p2p-audit',
+        sessionId: 'sess-mac',
+        label: 'Mac 工程',
+      },
+      {
+        key: 'agent:node-linux:linux-dev',
+        kind: 'session',
+        nodeId: 'node-linux',
+        nodeName: '小新 Linux',
+        taskId: 'p2p-audit',
+        sessionId: 'sess-linux',
+        label: 'Linux 工程',
+      },
+    ],
+    createdAt: '2026-12-10T00:00:00.000Z',
+    updatedAt: '2026-12-10T00:00:00.000Z',
+    lastMessageId: null,
+    lastMessagePreview: null,
+    lastMessageAt: null,
+    lastSenderName: null,
+    unreadCount: 0,
+  };
+
+  const memberNodes: GroupMemberNodeStatus[] = [
+    { nodeId: 'local', nodeName: 'MacBook', reachable: true, isLocal: true, platform: 'darwin' },
+    { nodeId: 'node-linux', nodeName: '小新 Linux', reachable: false, isLocal: false, platform: 'linux' },
+  ];
+
+  render(
+    <GroupChatMembersSidebar
+      activeChannel={projectChannel}
+      members={[]}
+      unassignedTasks={[]}
+      nodes={memberNodes}
+      isLoading={false}
+      onStartDm={vi.fn(async () => null)}
+      onOpenTerminal={onOpenTerminal}
+      onFocusTask={vi.fn()}
+    />,
+  );
+
+  const linuxRow = screen.getByTestId('chat-member-row-node-linux-p2p-audit-sess-linux');
+  assert.equal(linuxRow.getAttribute('data-node-offline'), 'true');
+  assert.ok(within(linuxRow).getByTestId('project-member-offline-badge-node-linux-linux-dev'));
+  const linuxTerminalBtn = within(linuxRow).getByRole('button', {
+    name: /Linux 工程（节点离线，暂不可打开终端）/,
+  }) as HTMLButtonElement;
+  assert.equal(linuxTerminalBtn.disabled, true);
+  assert.ok((linuxTerminalBtn.getAttribute('title') ?? '').includes('所属节点已离线'));
+
+  fireEvent.click(linuxTerminalBtn);
+  assert.equal(onOpenTerminal.mock.calls.length, 0);
+
+  // Online local member remains clickable.
+  const macRow = screen.getByTestId('chat-member-row-local-p2p-audit-sess-mac');
+  assert.equal(macRow.getAttribute('data-node-offline'), 'false');
+  fireEvent.click(within(macRow).getByRole('button', { name: '打开 Mac 工程 终端' }));
+  assert.equal(onOpenTerminal.mock.calls.length, 1);
+});
+
+test('GroupChatMessageCard renders symmetric Mac / Win / Linux fallback platform labels when node platform metadata is absent', () => {
+  const index = buildAgentAvatarIndex([
+    { id: 'agent-linux', nodeId: 'node-linux', name: '骑拉帝纳', role: '总控', avatarPokemonId: 487 },
+    { id: 'agent-mac', nodeId: 'node-mac-remote', name: '阿尔宙斯', role: '总控', avatarPokemonId: 493 },
+    { id: 'agent-win', nodeId: 'node-win-remote', name: '固拉多', role: '总控', avatarPokemonId: 383 },
+  ]);
+
+  const makeMsg = (id: number, nodeId: string, nodeName: string, agentId: string, senderName: string): GroupMessage => ({
+    id,
+    msgUid: `msg-${id}`,
+    channelId: 'group',
+    senderType: 'member',
+    senderName,
+    nodeId,
+    nodeName,
+    taskId: '_friday',
+    taskTitle: '星期五',
+    agentId,
+    sessionId: null,
+    provider: 'claude',
+    kind: 'chat',
+    background: null,
+    conclusion: null,
+    content: `hello from ${senderName}`,
+    artifacts: [],
+    attachments: [],
+    mentions: [],
+    needsUserAttention: false,
+    createdAt: '2026-12-10T12:00:00.000Z',
+  });
+
+  render(
+    <div>
+      <GroupChatMessageCard
+        message={makeMsg(1, 'node-linux', '小新 Linux', 'agent-linux', '骑拉帝纳')}
+        agentAvatarIndex={index}
+        onOpenArtifact={vi.fn()}
+      />
+      <GroupChatMessageCard
+        message={makeMsg(2, 'node-mac-remote', 'MacBook Air', 'agent-mac', '阿尔宙斯')}
+        agentAvatarIndex={index}
+        onOpenArtifact={vi.fn()}
+      />
+      <GroupChatMessageCard
+        message={makeMsg(3, 'node-win-remote', 'DESKTOP-WIN99', 'agent-win', '固拉多')}
+        agentAvatarIndex={index}
+        onOpenArtifact={vi.fn()}
+      />
+    </div>,
+  );
+
+  assert.ok(screen.getByText(/·\s*Linux/));
+  assert.ok(screen.getByText(/·\s*Mac/));
+  assert.ok(screen.getByText(/·\s*Win/));
+});

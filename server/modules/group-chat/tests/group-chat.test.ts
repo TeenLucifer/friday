@@ -8457,4 +8457,211 @@ describe('peer-equal multi-machine Fridays & strict structured mention contract'
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
   });
+
+  it('reuses browser-opened untagged Claude PTY and resolves provider from workbench_agents / sessions SSOT when _friday task.sessions is empty (never falls back to agy)', async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'friday-claude-p0-wakeup-'));
+    const { db, repository } = createMemoryRepository();
+    const dispatches: Array<{ taskId: string; provider: string; sessionId?: string }> = [];
+    const seenKnownSessions: Array<Array<{ id: string; provider: string }>> = [];
+
+    const giratinaSessionId = 'sess-giratina-claude-001';
+    const giratinaAgent = {
+      id: '_friday',
+      nodeId: 'local',
+      name: '骑拉帝纳',
+      role: '总控',
+      provider: 'claude',
+      sessionId: giratinaSessionId,
+      avatarPokemonId: 487,
+      workspaceDir: path.join(tmpRoot, 'agents', '_friday'),
+      launchCwd: tmpRoot,
+      status: 'active',
+    };
+
+    let liveSnapshots: Array<{
+      ptyKey: string;
+      taskId?: string;
+      provider: string;
+      sessionId?: string;
+      alive: boolean;
+      busy: boolean;
+      state: 'idle' | 'running' | 'exited';
+      userTypingActive: boolean;
+      externalLockDetected: boolean;
+      recentOutput: string;
+    }> = [];
+
+    try {
+      const service = createGroupChatService({
+        repository,
+        workbenchRoot: tmpRoot,
+        agentsRepository: {
+          listAgents: () => [giratinaAgent] as never,
+        },
+      });
+
+      const dmChannel = repository.upsertChannel({
+        id: 'dm:agent:local:_friday__user:local',
+        kind: 'dm',
+        title: '我 ↔ 骑拉帝纳',
+        participants: [
+          { key: 'user:local', kind: 'user', nodeId: 'local', label: '我' },
+          {
+            key: 'agent:local:_friday',
+            kind: 'owner',
+            nodeId: 'local',
+            taskId: '_friday',
+            agentId: '_friday',
+            sessionId: giratinaSessionId,
+            label: '骑拉帝纳',
+          },
+        ],
+      }).channel;
+
+      const coordinator = createGroupChatCoordinator({
+        workbenchRoot: tmpRoot,
+        groupChatService: service,
+        tasksService: {
+          // Simulates v2.6.0+ post-cleanup `_friday` task existing on disk with empty `sessions: []`.
+          readTask: async (id) => (id === '_friday'
+            ? ({
+                id: '_friday',
+                title: '星期五',
+                status: 'in_progress',
+                priority: 'medium',
+                repos: [],
+                sessions: [],
+                createdAt: '2026-12-10T00:00:00.000Z',
+                updatedAt: '2026-12-10T00:00:00.000Z',
+                checklist: { done: 0, total: 0 },
+                taskDir: path.join(tmpRoot, 'tasks', '_friday'),
+                readmePath: path.join(tmpRoot, 'tasks', '_friday', 'AGENTS.md'),
+                files: [],
+              } as never)
+            : null),
+        },
+        agentsRepository: {
+          getAgent: (id) => (id === giratinaAgent.id ? (giratinaAgent as never) : null),
+          listAgents: () => [giratinaAgent as never],
+          updateAgent: () => giratinaAgent as never,
+        },
+        listTaskPtySnapshots: (_taskId, knownSessions) => {
+          seenKnownSessions.push(knownSessions.map((s) => ({ id: s.id, provider: s.provider })));
+          // Simulates a browser-opened Claude terminal that does NOT carry a `taskId` tag.
+          return [];
+        },
+        listAllPtySnapshots: () => liveSnapshots as never,
+        resolveSessionProvider: (sid) => (sid === 'sess-orphan-claude-db' ? 'claude' : null),
+        dispatchPty: (input) => {
+          dispatches.push({
+            taskId: input.taskId,
+            provider: input.provider,
+            sessionId: input.sessionId,
+          });
+          return {
+            status: 'reused',
+            ptyKey: `${input.provider}:${input.sessionId ?? 'new'}`,
+            provider: input.provider,
+            sessionId: input.sessionId ?? null,
+            cwd: input.cwd,
+          };
+        },
+        deliveryConfirmDelayMs: 0,
+      });
+
+      // Case 1: Live browser-opened Claude PTY (untagged with taskId) + cleanAgentId omitted ->
+      //         MUST match live Claude PTY, pass Claude into knownSessions, and dispatch as `'claude'` (NEVER `'agy'`).
+      liveSnapshots = [
+        {
+          ptyKey: `claude:${giratinaSessionId}`,
+          taskId: undefined,
+          provider: 'claude',
+          sessionId: giratinaSessionId,
+          alive: true,
+          busy: false,
+          state: 'idle',
+          userTypingActive: false,
+          externalLockDetected: false,
+          recentOutput: '',
+        },
+      ];
+      repository.insertMessage({
+        channelId: dmChannel.id,
+        senderType: 'user',
+        senderName: '黄皮耗子',
+        kind: 'chat',
+        content: '骑拉帝纳收到吗（活终端复用测试）',
+      });
+      const resLive = await coordinator.flushTaskWakeup('_friday', dmChannel.id, giratinaSessionId);
+      assert.equal(resLive.status, 'dispatched');
+      assert.equal(dispatches[0]?.provider, 'claude');
+      assert.equal(dispatches[0]?.sessionId, giratinaSessionId);
+      assert.ok(
+        seenKnownSessions[0]?.some((s) => s.id === giratinaSessionId && s.provider === 'claude'),
+        'knownSessions must include agentRecord session even when _friday task exists with sessions=[]',
+      );
+
+      // Case 2: Browser-opened untagged Claude PTY is busy -> must defer as `queued_busy` rather than spawning a second process.
+      liveSnapshots[0]!.busy = true;
+      liveSnapshots[0]!.state = 'running';
+      repository.insertMessage({
+        channelId: dmChannel.id,
+        senderType: 'user',
+        senderName: '黄皮耗子',
+        kind: 'chat',
+        content: '终端忙碌期间的新消息',
+      });
+      const resBusy = await coordinator.flushTaskWakeup('_friday', dmChannel.id, giratinaSessionId);
+      assert.equal(resBusy.status, 'queued_busy');
+      assert.equal(dispatches.length, 1);
+
+      // Case 3: No live PTY at all, and BOTH cleanAgentId & pinnedSessionId omitted (taskId === '_friday') ->
+      //         resolves local coordinator from workbench_agents SSOT and cold-resumes with provider='claude' (NEVER 'agy').
+      liveSnapshots = [];
+      repository.insertMessage({
+        channelId: dmChannel.id,
+        senderType: 'user',
+        senderName: '黄皮耗子',
+        kind: 'chat',
+        content: '冷唤醒总控测试',
+      });
+      const resCold = await coordinator.flushTaskWakeup('_friday', dmChannel.id);
+      assert.equal(resCold.status, 'dispatched');
+      assert.equal(dispatches[1]?.provider, 'claude');
+      assert.equal(dispatches[1]?.sessionId, giratinaSessionId);
+
+      // Case 4: No live PTY and no matching workbench_agents entry for an orphan session ->
+      //         resolves provider='claude' from SQLite sessions table fallback (NEVER 'agy').
+      const orphanDm = repository.upsertChannel({
+        id: 'dm:session:local:_friday:sess-orphan-claude-db__user:local',
+        kind: 'dm',
+        title: '我 ↔ 孤儿 Claude 会话',
+        participants: [
+          { key: 'user:local', kind: 'user', nodeId: 'local', label: '我' },
+          {
+            key: 'session:local:_friday:sess-orphan-claude-db',
+            kind: 'session',
+            nodeId: 'local',
+            taskId: '_friday',
+            sessionId: 'sess-orphan-claude-db',
+            label: '孤儿 Claude 会话',
+          },
+        ],
+      }).channel;
+      repository.insertMessage({
+        channelId: orphanDm.id,
+        senderType: 'user',
+        senderName: '黄皮耗子',
+        kind: 'chat',
+        content: 'SQLite sessions 表兜底 provider 测试',
+      });
+      const resDbFallback = await coordinator.flushTaskWakeup('_friday', orphanDm.id, 'sess-orphan-claude-db');
+      assert.equal(resDbFallback.status, 'dispatched');
+      assert.equal(dispatches[2]?.provider, 'claude');
+      assert.equal(dispatches[2]?.sessionId, 'sess-orphan-claude-db');
+    } finally {
+      db.close();
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
 });

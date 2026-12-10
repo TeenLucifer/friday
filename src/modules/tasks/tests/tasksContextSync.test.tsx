@@ -865,3 +865,93 @@ test('TasksProvider loadAllArchivedTasks fetches archived tasks across all onlin
   });
   assert.deepEqual(taskMocks.list.mock.calls[0], ['node-win', { includeArchived: true }]);
 });
+
+test('TasksProvider marks remote node offline + falls back focusedNodeId on disconnect, and unconditionally refetches on reconnect', async () => {
+  const { TasksProvider, useTasks } = await import('@/modules/tasks/context/TasksContext');
+  const winTaskV1: WorkbenchTask = { ...ACTIVE_TASK, id: 'win-1', title: 'Win 任务 v1', repos: ['repo-win'] };
+  const winTaskV2: WorkbenchTask = { ...ACTIVE_TASK, id: 'win-2', title: 'Win 新任务 v2', repos: ['repo-win'] };
+  let winPayload: WorkbenchTask[] = [winTaskV1];
+
+  mockNodesState.nodes = [
+    { id: 'local', displayName: 'MacBook', isLocal: true, status: 'online' },
+    { id: 'node-win', displayName: 'Win工作机', isLocal: false, status: 'online' },
+  ];
+  mockNodesState.activeNodeId = 'local';
+
+  taskMocks.list.mockImplementation(async (nodeId: string) => {
+    if (nodeId === 'node-win') {
+      return jsonResponse({ tasks: winPayload, availableRepos: [], workbenchRoot: 'D:/workbench' });
+    }
+    return jsonResponse({ tasks: [ACTIVE_TASK], availableRepos: [], workbenchRoot: '/workbench' });
+  });
+  taskMocks.gitStatus.mockImplementation(async () => jsonResponse({ branch: 'main', modified: [] }));
+
+  const box: { ctx: ReturnType<typeof useTasks> | null } = { ctx: null };
+  function Probe() {
+    const ctx = useTasks();
+    useEffect(() => {
+      box.ctx = ctx;
+    }, [ctx]);
+    return (
+      <div>
+        <span data-testid="focused-node">{ctx.focusedNodeId}</span>
+        <span data-testid="win-offline">{String(Boolean(ctx.snapshotsByNode['node-win']?.isOffline))}</span>
+        <span data-testid="win-task-ids">{(ctx.snapshotsByNode['node-win']?.tasks ?? []).map((t) => t.id).join(',')}</span>
+      </div>
+    );
+  }
+
+  const { rerender } = render(
+    <TasksProvider>
+      <Probe />
+    </TasksProvider>,
+  );
+
+  await waitFor(() => {
+    assert.equal(screen.getByTestId('win-task-ids').textContent, 'win-1');
+    assert.equal(screen.getByTestId('win-offline').textContent, 'false');
+  });
+
+  // Focus a task on node-win.
+  act(() => {
+    box.ctx!.setFocusedTask('win-1', 'node-win');
+  });
+  await waitFor(() => {
+    assert.equal(screen.getByTestId('focused-node').textContent, 'node-win');
+  });
+
+  // 1. node-win transitions online -> offline: immediately marks snapshot offline and resets focusedNodeId to local.
+  mockNodesState.nodes = [
+    { id: 'local', displayName: 'MacBook', isLocal: true, status: 'online' },
+    { id: 'node-win', displayName: 'Win工作机', isLocal: false, status: 'offline' },
+  ];
+  rerender(
+    <TasksProvider>
+      <Probe />
+    </TasksProvider>,
+  );
+
+  await waitFor(() => {
+    assert.equal(screen.getByTestId('win-offline').textContent, 'true');
+    assert.equal(screen.getByTestId('focused-node').textContent, 'local');
+  });
+
+  // 2. node-win transitions offline -> online: unconditionally refetches even though node-win was previously fetched!
+  taskMocks.list.mockClear();
+  winPayload = [winTaskV1, winTaskV2];
+  mockNodesState.nodes = [
+    { id: 'local', displayName: 'MacBook', isLocal: true, status: 'online' },
+    { id: 'node-win', displayName: 'Win工作机', isLocal: false, status: 'online' },
+  ];
+  rerender(
+    <TasksProvider>
+      <Probe />
+    </TasksProvider>,
+  );
+
+  await waitFor(() => {
+    assert.equal(screen.getByTestId('win-offline').textContent, 'false');
+    assert.equal(screen.getByTestId('win-task-ids').textContent, 'win-1,win-2');
+    assert.ok(taskMocks.list.mock.calls.some(([nid]) => nid === 'node-win'));
+  });
+});

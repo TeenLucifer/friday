@@ -211,6 +211,7 @@ export function buildMentionCandidates(options: {
   nodes?: readonly GroupMemberNodeStatus[];
 }): MentionCandidate[] {
   const { activeChannel, members, unassignedTasks, agentAvatarIndex, nodes = [] } = options;
+  const offlineRemoteNodeIds = buildOfflineRemoteNodeIdSet(nodes);
 
   const sessionByKey = new Map<string, MentionCandidate>();
   const bestByTaskKey = new Map<string, MentionCandidate>();
@@ -540,6 +541,7 @@ export function buildMentionCandidates(options: {
     for (const participant of activeChannel.participants) {
       if (participant.kind === 'user') continue;
       const nodeId = normalizeNodeId(participant.nodeId);
+      if (isRemoteNodeOffline(nodeId, offlineRemoteNodeIds)) continue;
       const taskId = participant.taskId?.trim() || '';
       const isOwner = participant.kind === 'owner' || taskId === COORDINATOR_TASK_ID;
       const sessionId = participant.sessionId?.trim() || null;
@@ -824,7 +826,6 @@ export function buildMentionCandidates(options: {
 
   // Main group (`group`): pin per-node `_friday` coordinators first (never offer `@所有人` here),
   // and exclude offline/unreachable remote nodes so users never accidentally `@` an offline machine.
-  const offlineRemoteNodeIds = buildOfflineRemoteNodeIdSet(nodes);
   const allFridayCandidates = (
     fridayCandidates.length > 0
       ? (fridayNodesCovered.has(LOCAL_NODE_ID) ? fridayCandidates : [localPrimaryFriday, ...fridayCandidates])

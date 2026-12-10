@@ -5,14 +5,23 @@ import { ChevronDown, ChevronRight, FileText } from 'lucide-react';
 import { useAgentsOptional } from '@/modules/agents/AgentsContext';
 import type { AgentRecord, ProjectMemberRole } from '@/modules/agents/types';
 import {
+  fetchAgentTemplates,
+  type AgentTemplateRecord,
+} from '@/modules/agents/utils/agentTemplatesApi';
+import {
   getPokemonAvatarById,
   PokemonAvatar,
   PokemonAvatarPickerModal,
 } from '@/modules/group-chat';
 import { useNodes } from '@/modules/nodes';
-import { useTasks } from '@/modules/tasks';
+import { useTasks, type NodeTaskSnapshot } from '@/modules/tasks';
 import { api } from '@/shared/api';
-import { LOCAL_NODE_ID, normalizeNodeId } from '@/shared/nodeRouting';
+import {
+  formatPlatformBadge,
+  isRemoteNodeId,
+  LOCAL_NODE_ID,
+  normalizeNodeId,
+} from '@/shared/nodeRouting';
 import type { LLMProvider } from '@/shared/types';
 import {
   FridaySelect,
@@ -109,10 +118,82 @@ export default function AgentCreateModal({
 }: AgentCreateModalProps) {
   const agentsCtx = useAgentsOptional();
   const { nodes, activeNodeId } = useNodes();
-  const { tasks } = useTasks();
+  const tasksCtx = useTasks() as ReturnType<typeof useTasks> & {
+    snapshotsByNode?: Record<string, NodeTaskSnapshot>;
+  };
+  const { tasks, snapshotsByNode, getNodeSnapshot } = tasksCtx;
 
-  const roleTemplates = useMemo(() => agentsCtx?.roleTemplates ?? [], [agentsCtx?.roleTemplates]);
-  const globalTemplate = agentsCtx?.globalTemplate ?? null;
+  const onlineNodes = useMemo(() => {
+    const filtered = nodes.filter((node) =>
+      Boolean(node.isLocal || normalizeNodeId(node.id) === LOCAL_NODE_ID || node.status === 'online'),
+    );
+    return filtered.length > 0 ? filtered : nodes;
+  }, [nodes]);
+
+  const initialNodeId = normalizeNodeId(
+    defaultNodeId ?? defaultProjectNodeId ?? activeNodeId ?? LOCAL_NODE_ID,
+  );
+
+  const [name, setName] = useState('');
+  const [avatarPokemonId, setAvatarPokemonId] = useState<number | null>(null);
+  const [starterPickerOpen, setStarterPickerOpen] = useState(false);
+  const [role, setRole] = useState<string>(() => {
+    const explicit = defaultRole?.trim();
+    if (explicit) return explicit;
+    return '工程全栈';
+  });
+  const [provider, setProvider] = useState<LLMProvider>('agy');
+  const [hostNodeId, setHostNodeId] = useState<string>(initialNodeId);
+  const [providerInstalledMap, setProviderInstalledMap] = useState<Partial<Record<LLMProvider, boolean>> | null>(
+    null,
+  );
+  const [remoteTemplatesState, setRemoteTemplatesState] = useState<{
+    nodeId: string;
+    globalTemplate: AgentTemplateRecord | null;
+    roleTemplates: AgentTemplateRecord[];
+  } | null>(null);
+  const providerProbeSeqRef = useRef(0);
+  const templatesProbeSeqRef = useRef(0);
+  const [selectedProjects, setSelectedProjects] = useState<Record<string, SelectedProjectEntry>>(() => {
+    if (!defaultProjectId) return {};
+    const projectNodeId = normalizeNodeId(defaultProjectNodeId ?? activeNodeId ?? LOCAL_NODE_ID);
+    const key = `${projectNodeId}:${defaultProjectId}`;
+    return {
+      [key]: {
+        projectId: defaultProjectId,
+        projectNodeId,
+        memberRole: 'member',
+      },
+    };
+  });
+  const [extraInstructions, setExtraInstructions] = useState('');
+  const [previewExpanded, setPreviewExpanded] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+
+  const effectiveHostNodeId = useMemo(() => {
+    const normalized = normalizeNodeId(hostNodeId);
+    if (onlineNodes.length === 0) return normalized;
+    if (onlineNodes.some((node) => normalizeNodeId(node.id) === normalized)) {
+      return normalized;
+    }
+    const localNode = onlineNodes.find((node) => node.isLocal || normalizeNodeId(node.id) === LOCAL_NODE_ID);
+    return normalizeNodeId(localNode?.id ?? onlineNodes[0]?.id ?? LOCAL_NODE_ID);
+  }, [hostNodeId, onlineNodes]);
+
+  const roleTemplates = useMemo(() => {
+    if (isRemoteNodeId(effectiveHostNodeId) && remoteTemplatesState?.nodeId === effectiveHostNodeId) {
+      return remoteTemplatesState.roleTemplates;
+    }
+    return agentsCtx?.roleTemplates ?? [];
+  }, [agentsCtx?.roleTemplates, effectiveHostNodeId, remoteTemplatesState]);
+
+  const globalTemplate = useMemo(() => {
+    if (isRemoteNodeId(effectiveHostNodeId) && remoteTemplatesState?.nodeId === effectiveHostNodeId) {
+      return remoteTemplatesState.globalTemplate;
+    }
+    return agentsCtx?.globalTemplate ?? null;
+  }, [agentsCtx?.globalTemplate, effectiveHostNodeId, remoteTemplatesState]);
 
   const availableRoleOptions = useMemo(() => {
     const ordered: string[] = [];
@@ -137,42 +218,6 @@ export default function AgentCreateModal({
     return ordered;
   }, [defaultRole, roleTemplates]);
 
-  const initialNodeId = normalizeNodeId(
-    defaultNodeId ?? defaultProjectNodeId ?? activeNodeId ?? LOCAL_NODE_ID,
-  );
-  const initialRole = (() => {
-    const explicit = defaultRole?.trim();
-    if (explicit && availableRoleOptions.includes(explicit)) return explicit;
-    if (availableRoleOptions.includes('工程全栈')) return '工程全栈';
-    return availableRoleOptions[0] || '工程全栈';
-  })();
-
-  const [name, setName] = useState('');
-  const [avatarPokemonId, setAvatarPokemonId] = useState<number | null>(null);
-  const [starterPickerOpen, setStarterPickerOpen] = useState(false);
-  const [role, setRole] = useState<string>(initialRole);
-  const [provider, setProvider] = useState<LLMProvider>('agy');
-  const [hostNodeId, setHostNodeId] = useState<string>(initialNodeId);
-  const [providerInstalledMap, setProviderInstalledMap] = useState<Partial<Record<LLMProvider, boolean>> | null>(
-    null,
-  );
-  const providerProbeSeqRef = useRef(0);
-  const [selectedProjects, setSelectedProjects] = useState<Record<string, SelectedProjectEntry>>(() =>
-    defaultProjectId
-      ? {
-          [defaultProjectId]: {
-            projectId: defaultProjectId,
-            projectNodeId: normalizeNodeId(defaultProjectNodeId ?? activeNodeId ?? LOCAL_NODE_ID),
-            memberRole: 'member',
-          },
-        }
-      : {},
-  );
-  const [extraInstructions, setExtraInstructions] = useState('');
-  const [previewExpanded, setPreviewExpanded] = useState(false);
-  const [submitting, setSubmitting] = useState(false);
-  const [errorMessage, setErrorMessage] = useState<string | null>(null);
-
   const effectiveRole = availableRoleOptions.includes(role) ? role : (availableRoleOptions[0] || '工程全栈');
 
   const roleSelectOptions = useMemo<readonly FridaySelectOption[]>(
@@ -182,11 +227,11 @@ export default function AgentCreateModal({
 
   const nodeSelectOptions = useMemo<readonly FridaySelectOption[]>(
     () =>
-      nodes.map((node) => ({
+      onlineNodes.map((node) => ({
         value: node.id,
-        label: `${node.displayName} ${node.isLocal ? '(本机)' : `(${node.status === 'online' ? '在线' : '离线'})`}`,
+        label: `${node.displayName} ${node.isLocal ? '(本机)' : '(在线)'}`,
       })),
-    [nodes],
+    [onlineNodes],
   );
 
   const matchedRoleTemplate = useMemo(() => {
@@ -218,7 +263,7 @@ export default function AgentCreateModal({
     let cancelled = false;
     setProviderInstalledMap(null);
 
-    const targetNode = normalizeNodeId(hostNodeId);
+    const targetNode = normalizeNodeId(effectiveHostNodeId);
     void (async () => {
       try {
         const response = await api.agents.availableProviders?.(targetNode);
@@ -253,39 +298,127 @@ export default function AgentCreateModal({
     return () => {
       cancelled = true;
     };
-  }, [hostNodeId, open]);
+  }, [effectiveHostNodeId, open]);
+
+  // Fetch templates for the selected remote host node so role options & AGENTS.md preview match that node.
+  useEffect(() => {
+    if (!open) return;
+    const targetNode = normalizeNodeId(effectiveHostNodeId);
+    if (!isRemoteNodeId(targetNode)) return;
+    const seq = ++templatesProbeSeqRef.current;
+    let cancelled = false;
+
+    void fetchAgentTemplates(targetNode)
+      .then((data) => {
+        if (cancelled || templatesProbeSeqRef.current !== seq) return;
+        const sortedRoles = [...data.roleTemplates].sort((a, b) => {
+          if (a.sortOrder !== b.sortOrder) return a.sortOrder - b.sortOrder;
+          return a.roleName.localeCompare(b.roleName, 'zh-CN');
+        });
+        setRemoteTemplatesState({
+          nodeId: targetNode,
+          globalTemplate: data.globalTemplate ?? null,
+          roleTemplates: sortedRoles,
+        });
+      })
+      .catch(() => {
+        // Degrade gracefully to local context templates if remote node templates are unreachable.
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [effectiveHostNodeId, open]);
+
+  const activeProjects = useMemo(() => {
+    const items: Array<{
+      key: string;
+      projectId: string;
+      projectNodeId: string;
+      title: string;
+      platformBadge: string | null;
+      isRemote: boolean;
+    }> = [];
+    const seen = new Set<string>();
+    const pushNodeTasks = (
+      nodeId: string,
+      nodeTasks: readonly { id: string; parentId?: string | null; status?: string; title: string }[],
+      platform?: string,
+    ) => {
+      const normNode = normalizeNodeId(nodeId);
+      const remote = isRemoteNodeId(normNode);
+      const badge = onlineNodes.length > 1 ? formatPlatformBadge(platform, remote) : null;
+      for (const task of nodeTasks) {
+        if (task.id === '_friday' || task.parentId || task.status === 'archived') continue;
+        const key = `${normNode}:${task.id}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        items.push({
+          key,
+          projectId: task.id,
+          projectNodeId: normNode,
+          title: task.title,
+          platformBadge: badge,
+          isRemote: remote,
+        });
+      }
+    };
+
+    const normActive = normalizeNodeId(activeNodeId);
+    const orderedOnlineNodes = [...onlineNodes].sort((a, b) => {
+      const aLocal = a.isLocal || normalizeNodeId(a.id) === LOCAL_NODE_ID;
+      const bLocal = b.isLocal || normalizeNodeId(b.id) === LOCAL_NODE_ID;
+      if (aLocal !== bLocal) return aLocal ? -1 : 1;
+      return (a.displayName || a.id).localeCompare(b.displayName || b.id, 'zh-CN');
+    });
+
+    for (const node of orderedOnlineNodes) {
+      const nid = normalizeNodeId(node.id);
+      const snap = snapshotsByNode?.[nid] ?? getNodeSnapshot?.(nid);
+      if (snap && Array.isArray(snap.tasks) && snap.tasks.length > 0) {
+        pushNodeTasks(nid, snap.tasks, node.platform);
+      } else if (nid === normActive && Array.isArray(tasks) && tasks.length > 0) {
+        pushNodeTasks(nid, tasks, node.platform);
+      }
+    }
+
+    if (items.length === 0 && Array.isArray(tasks) && tasks.length > 0) {
+      const activeInfo = onlineNodes.find((n) => normalizeNodeId(n.id) === normActive);
+      pushNodeTasks(normActive, tasks, activeInfo?.platform);
+    }
+
+    return items;
+  }, [activeNodeId, getNodeSnapshot, onlineNodes, snapshotsByNode, tasks]);
 
   if (!open) return null;
 
-  const activeProjects = tasks.filter(
-    (task) => task.id !== '_friday' && !task.parentId && task.status !== 'archived',
-  );
-
-  const toggleProjectBinding = (projectId: string) => {
+  const toggleProjectBinding = (projectId: string, projectNodeId: string) => {
+    const normalizedProjNode = normalizeNodeId(projectNodeId);
+    const key = `${normalizedProjNode}:${projectId}`;
     setSelectedProjects((prev) => {
-      if (prev[projectId]) {
+      if (prev[key]) {
         const next = { ...prev };
-        delete next[projectId];
+        delete next[key];
         return next;
       }
       return {
         ...prev,
-        [projectId]: {
+        [key]: {
           projectId,
-          projectNodeId: normalizeNodeId(activeNodeId),
+          projectNodeId: normalizedProjNode,
           memberRole: 'member',
         },
       };
     });
   };
 
-  const toggleProjectPmRole = (projectId: string) => {
+  const toggleProjectPmRole = (projectKey: string) => {
     setSelectedProjects((prev) => {
-      const current = prev[projectId];
+      const current = prev[projectKey];
       if (!current) return prev;
       return {
         ...prev,
-        [projectId]: {
+        [projectKey]: {
           ...current,
           memberRole: current.memberRole === 'pm' ? 'member' : 'pm',
         },
@@ -324,7 +457,7 @@ export default function AgentCreateModal({
           ...(initialProjects.length > 0 ? { initialProjects } : {}),
           ...(trimmedExtra ? { extraInstructions: trimmedExtra } : {}),
         },
-        hostNodeId,
+        effectiveHostNodeId,
       );
       onCreated?.(created);
       onClose();
@@ -522,7 +655,7 @@ export default function AgentCreateModal({
                   ariaLabel="选择节点"
                   data-testid="agent-create-node-select"
                   size="md"
-                  value={hostNodeId}
+                  value={effectiveHostNodeId}
                   options={nodeSelectOptions}
                   onChange={setHostNodeId}
                   className="w-full"
@@ -538,27 +671,39 @@ export default function AgentCreateModal({
                 </span>
                 <div className="max-h-28 space-y-1 overflow-y-auto rounded-md border border-border/60 bg-background/60 p-1.5">
                   {activeProjects.map((project) => {
-                    const binding = selectedProjects[project.id];
+                    const binding = selectedProjects[project.key];
                     const isChecked = Boolean(binding);
                     return (
                       <div
-                        key={project.id}
+                        key={project.key}
                         className="flex items-center justify-between gap-2 rounded px-1.5 py-1 hover:bg-accent/50"
                       >
                         <label className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 text-xs text-foreground">
                           <input
                             type="checkbox"
-                            data-testid={`agent-create-project-${project.id}`}
+                            data-testid={`agent-create-project-${project.projectId}`}
+                            data-project-node-id={project.projectNodeId}
                             checked={isChecked}
-                            onChange={() => toggleProjectBinding(project.id)}
+                            onChange={() => toggleProjectBinding(project.projectId, project.projectNodeId)}
                             className="h-3.5 w-3.5 rounded border-border accent-primary"
                           />
                           <span className="truncate">{project.title}</span>
+                          {project.platformBadge && (
+                            <span
+                              className={`font-pixel shrink-0 rounded-[2px] border px-1 py-0.5 text-[8px] leading-none ${
+                                project.isRemote
+                                  ? 'border-amber-500/40 bg-amber-500/10 text-amber-600 dark:text-amber-300'
+                                  : 'border-sky-500/35 bg-sky-500/10 text-sky-700 dark:text-sky-300'
+                              }`}
+                            >
+                              {project.platformBadge}
+                            </span>
+                          )}
                         </label>
                         {isChecked && (
                           <button
                             type="button"
-                            onClick={() => toggleProjectPmRole(project.id)}
+                            onClick={() => toggleProjectPmRole(project.key)}
                             className={`font-pixel shrink-0 rounded-[2px] border px-1.5 py-0.5 text-[9px] transition-colors ${
                               binding.memberRole === 'pm'
                                 ? 'border-amber-500/60 bg-amber-500/15 text-amber-600 dark:text-amber-400'

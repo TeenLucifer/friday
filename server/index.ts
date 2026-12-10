@@ -15,7 +15,7 @@ import {
     closeSessionsWatcher,
     initializeSessionsWatcher,
 } from '@/modules/providers/index.js';
-import { createWebSocketServer, shutdownManagedPtys } from '@/modules/websocket/index.js';
+import { broadcastToConnectedClients, createWebSocketServer, shutdownManagedPtys } from '@/modules/websocket/index.js';
 
 import { getConnectableHost } from '../shared/networkHosts.js';
 
@@ -107,20 +107,24 @@ const quotaModule = createQuotaModule({
     nodesService: nodesModule.service,
 });
 function wireCrossModuleHooks(modules: {
+    nodesModule: ReturnType<typeof createNodesModule>;
     tasksModule: ReturnType<typeof createTasksModule>;
     agentsModule: ReturnType<typeof createAgentsModule>;
     groupChatModule: ReturnType<typeof createGroupChatModule>;
 }): void {
-    const { tasksModule, agentsModule, groupChatModule } = modules;
+    const { nodesModule, tasksModule, agentsModule, groupChatModule } = modules;
 
     tasksModule.setEnsureProjectGroupChannel((input) => groupChatModule.service.ensureProjectGroupChannel(input));
     tasksModule.setSyncProjectGroupChannel((input) => groupChatModule.service.syncProjectGroupChannel(input));
     tasksModule.setSelfRemoteNodeIdResolver(() => groupChatModule.service.getAssignedNodeIdOnHub());
+    tasksModule.setSelfPeerIdResolver(() => nodesModule.service.getSelfId());
+    tasksModule.setSelfNodeAliasesResolver(() => groupChatModule.service.getSelfNodeAliases());
     tasksModule.setOnProjectMemberNewlyBound((payload) =>
         groupChatModule.coordinator.wakeAgentForProjectOnboarding(payload).then(() => undefined),
     );
 
     agentsModule.setTasksService(tasksModule.service);
+    agentsModule.setSelfNodeAliasesResolver(() => groupChatModule.service.getSelfNodeAliases());
     agentsModule.setOnProjectMemberBound(async ({ projectId, agentId, agentName }) => {
         const syncedChannel = await tasksModule.service.syncProjectGroupChat(projectId, {
             onlyIfExists: false,
@@ -164,11 +168,81 @@ function wireCrossModuleHooks(modules: {
             avatarPokemonId: updated.avatarPokemonId,
             name: updated.name,
             role: updated.role,
+            status: updated.status,
         });
+        groupChatModule.service.publishAgentMetaUpdated(
+            {
+                nodeId: updated.nodeId || 'local',
+                agentId: updated.id,
+                name: updated.name,
+                role: updated.role,
+                sessionId: updated.sessionId,
+                avatarPokemonId: updated.avatarPokemonId,
+                status: updated.status,
+            },
+            { origin: 'local' },
+        );
+    });
+    agentsModule.setOnAgentDeleted((deleted) => {
+        groupChatModule.service.publishAgentMetaUpdated(
+            {
+                nodeId: deleted.nodeId || 'local',
+                agentId: deleted.id,
+                name: deleted.name,
+                status: 'deleted',
+            },
+            { origin: 'local' },
+        );
+    });
+
+    // When a remote peer archives or deletes an agent, clean up any local borrowed project memberships.
+    groupChatModule.service.onAgentMetaUpdated((event, meta) => {
+        if (meta.origin === 'local') return;
+        if (event.status !== 'archived' && event.status !== 'deleted') return;
+        if (!event.nodeId || event.nodeId === 'local') return;
+        const storedNode = nodesModule.service.getStoredNodeById(event.nodeId);
+        const candidateNodeIds = [
+            event.nodeId,
+            ...(storedNode?.id && storedNode.id !== event.nodeId ? [storedNode.id] : []),
+            ...(storedNode?.peerId ? [storedNode.peerId] : []),
+        ];
+        void tasksModule.service
+            .unbindRemoteAgentFromAllProjects(candidateNodeIds, event.agentId, event.name)
+            .catch((error: unknown) => {
+                console.warn('[WARN] Failed to clean up borrowed memberships for archived remote agent:', error);
+            });
+    });
+
+    // Real-time node status & configuration push over `/ws/group` and `/ws` + instant avatar cache invalidation.
+    nodesModule.service.onNodeStatusChanged((event) => {
+        const payload = {
+            type: 'nodes_updated',
+            nodeId: event.nodeId,
+            status: event.status,
+        };
+        groupChatModule.service.broadcastNodesUpdated({
+            nodeId: event.nodeId,
+            status: event.status,
+        });
+        broadcastToConnectedClients(JSON.stringify(payload));
+        if (event.status === 'online') {
+            groupChatModule.service.invalidateRemoteAvatarNode(event.nodeId);
+            void groupChatModule.service.refreshRemoteAgentAvatars({ force: false }).catch(() => undefined);
+        }
+    });
+    nodesModule.service.onNodesChanged(() => {
+        groupChatModule.service.broadcastNodesUpdated();
+        broadcastToConnectedClients(JSON.stringify({ type: 'nodes_updated' }));
+    });
+    nodesModule.service.onPeerHandshake((node, status) => {
+        groupChatModule.syncManager.nudgeOutboundReconnect(node.id);
+        if (status === 'online') {
+            groupChatModule.service.invalidateRemoteAvatarNode(node.id);
+        }
     });
 }
 
-wireCrossModuleHooks({ tasksModule, agentsModule, groupChatModule });
+wireCrossModuleHooks({ nodesModule, tasksModule, agentsModule, groupChatModule });
 const agentExpWatcher = createAgentExpEventWatcher({
     syncAgentExpBySession: agentsModule.service.syncAgentExpBySession,
     syncAgentExpById: agentsModule.service.syncAgentExpById,
@@ -545,6 +619,11 @@ async function startServer() {
                     await closeSessionsWatcher();
                 } catch (err) {
                     console.error('[SessionsWatcher] Error closing sessions watcher during shutdown:', getErrorMessage(err));
+                }
+                try {
+                    quotaModule.service.dispose();
+                } catch {
+                    // Best-effort listener cleanup.
                 }
                 try {
                     shutdownManagedPtys();

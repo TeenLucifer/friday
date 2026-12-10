@@ -1,0 +1,269 @@
+import assert from 'node:assert/strict';
+
+import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
+import { afterEach, beforeEach, test, vi } from 'vitest';
+
+import { buildAgentAvatarIndex, GroupChatPanel } from '@/modules/group-chat';
+import { publishAgentsSnapshot } from '@/shared/api';
+import type { GroupChannelSummary } from '@/shared/types';
+
+const mockOpenTaskSession = vi.fn();
+const mockLaunchTaskTerminal = vi.fn();
+const mockSetFocusedTask = vi.fn();
+let mockActiveChannel: GroupChannelSummary;
+let mockAgentAvatarIndex = buildAgentAvatarIndex([]);
+
+vi.mock('@/modules/nodes', () => ({
+  useNodes: () => ({
+    nodes: [
+      { id: 'local', displayName: 'MacBook', isLocal: true, status: 'online', platform: 'darwin' },
+    ],
+    onlineNodes: [
+      { id: 'local', displayName: 'MacBook', isLocal: true, status: 'online', platform: 'darwin' },
+    ],
+    activeNodeId: 'local',
+    setActiveNodeId: vi.fn(),
+  }),
+}));
+
+vi.mock('@/modules/im-bridge', () => ({
+  FeishuChannelSyncButton: () => null,
+}));
+
+vi.mock('@/modules/tasks', () => ({
+  SessionInlineRenameControl: () => null,
+  TaskContextQuickActions: () => null,
+  useTasks: () => ({
+    tasks: [
+      {
+        id: 'task-management',
+        title: 'Agent 任务管理系统',
+        status: 'in_progress',
+        priority: 'medium',
+        repos: ['friday'],
+        sessions: [],
+        checklist: { done: 0, total: 0 },
+        artifacts: [],
+        createdAt: '2026-12-10T00:00:00.000Z',
+        updatedAt: '2026-12-10T00:00:00.000Z',
+        taskDir: '/workbench/tasks/task-management',
+        readmePath: '/workbench/tasks/task-management/README.md',
+        files: [],
+      },
+    ],
+    localFridayTask: null,
+    availableRepos: [{ name: 'friday', path: '/workbench/friday' }],
+    getNodeSnapshot: () => ({
+      tasks: [
+        {
+          id: 'task-management',
+          title: 'Agent 任务管理系统',
+          status: 'in_progress',
+          priority: 'medium',
+          repos: ['friday'],
+          sessions: [],
+          checklist: { done: 0, total: 0 },
+          artifacts: [],
+          createdAt: '2026-12-10T00:00:00.000Z',
+          updatedAt: '2026-12-10T00:00:00.000Z',
+          taskDir: '/workbench/tasks/task-management',
+          readmePath: '/workbench/tasks/task-management/README.md',
+          files: [],
+        },
+      ],
+      availableRepos: [{ name: 'friday', path: '/workbench/friday' }],
+      workbenchRoot: '/workbench',
+      workbenchProjectId: 'wb-local',
+      repoGitSummaries: {},
+      isLoading: false,
+      error: null,
+      isOffline: false,
+    }),
+    setFocusedTask: mockSetFocusedTask,
+    activeRepoDrawer: null,
+    toggleRepoDrawer: vi.fn(),
+    workspaceActions: {
+      openTaskSession: mockOpenTaskSession,
+      launchTaskTerminal: mockLaunchTaskTerminal,
+      openTaskFile: vi.fn(),
+      openKanban: vi.fn(),
+    },
+  }),
+}));
+
+vi.mock('@/modules/group-chat/context/GroupChatContext', async (importOriginal) => {
+  const actual = (await importOriginal()) as Record<string, unknown>;
+  return {
+    ...actual,
+    useGroupChat: () => ({
+      isOpen: true,
+      channels: [mockActiveChannel],
+      activeChannelId: mockActiveChannel.id,
+      activeChannel: mockActiveChannel,
+      messagesByChannel: { [mockActiveChannel.id]: [] },
+      messages: [],
+      hasMore: false,
+      isLoading: false,
+      isLoadingMembers: false,
+      isLoadingOlder: false,
+      isSending: false,
+      error: null,
+      connectionStatus: 'connected',
+      members: [],
+      unassignedTasks: [],
+      memberNodes: [{ nodeId: 'local', nodeName: 'MacBook', reachable: true, isLocal: true, platform: 'darwin' }],
+      agentAvatarIndex: mockAgentAvatarIndex,
+      selectChannel: vi.fn(),
+      startDmChannel: vi.fn(async () => null),
+      refreshChannels: vi.fn(async () => {}),
+      refreshMembers: vi.fn(async () => {}),
+      refreshAgentAvatars: vi.fn(async () => {}),
+      loadOlderMessages: vi.fn(async () => {}),
+      sendMessage: vi.fn(async () => null),
+      markRead: vi.fn(async () => {}),
+    }),
+    useGroupChatOptional: () => null,
+    useGroupChatDrafts: () => ({
+      draftsByChannel: {},
+      setChannelDraftDocument: vi.fn(),
+      setChannelDraftText: vi.fn(),
+      setChannelDraftImages: vi.fn(),
+      setChannelDraftMentions: vi.fn(),
+      setChannelDraftReplyQuote: vi.fn(),
+      clearChannelDraft: vi.fn(),
+    }),
+    useGroupChatDraftsOptional: () => null,
+  };
+});
+
+beforeEach(() => {
+  mockOpenTaskSession.mockReset();
+  mockLaunchTaskTerminal.mockReset();
+  mockSetFocusedTask.mockReset();
+
+  const palkiaAgent = {
+    id: 'agent-2037e8',
+    nodeId: 'local',
+    nodeName: 'MacBook',
+    name: '帕路奇亚',
+    role: '工程全栈',
+    provider: 'codex',
+    sessionId: null,
+    avatarPokemonId: 484,
+    workspaceDir: '/workbench/agents/agent-2037e8',
+    launchCwd: '/workbench/friday',
+    status: 'active',
+    alive: false,
+    busy: false,
+    createdAt: '2026-12-10T15:00:00.000Z',
+    updatedAt: '2026-12-10T15:00:00.000Z',
+    projects: [
+      {
+        projectId: 'task-management',
+        projectNodeId: 'local',
+        projectTitle: 'Agent 任务管理系统',
+        projectStatus: 'in_progress',
+        memberRole: 'member',
+        joinedAt: '2026-12-10T15:00:00.000Z',
+      },
+    ],
+  };
+
+  publishAgentsSnapshot([palkiaAgent]);
+  mockAgentAvatarIndex = buildAgentAvatarIndex([palkiaAgent]);
+});
+
+afterEach(() => {
+  cleanup();
+  publishAgentsSnapshot([]);
+});
+
+test('GroupChatPanel launches a new terminal via launchTaskTerminal (instead of setFocusedTask) when clicking a sessionless agent in project members sidebar or DM header', () => {
+  // 1. Project group right-side members sidebar: clicking sessionId=null agent ("帕路奇亚") launches a terminal.
+  mockActiveChannel = {
+    id: 'project:a1d4a500-7b2e-4c91-8a11-000000000003',
+    kind: 'group',
+    title: 'Agent 任务管理系统 · 项目群',
+    projectNodeId: 'local',
+    projectId: 'task-management',
+    projectStatus: 'in_progress',
+    participants: [
+      {
+        key: 'agent:local:agent-2037e8',
+        kind: 'session',
+        nodeId: 'local',
+        nodeName: 'MacBook',
+        taskId: 'task-management',
+        sessionId: null,
+        label: '帕路奇亚',
+      },
+    ],
+    createdAt: '2026-12-10T00:00:00.000Z',
+    updatedAt: '2026-12-10T00:00:00.000Z',
+    lastMessageId: null,
+    lastMessagePreview: null,
+    lastMessageAt: null,
+    lastSenderName: null,
+    unreadCount: 0,
+  };
+
+  const { unmount } = render(<GroupChatPanel isActive />);
+  mockSetFocusedTask.mockClear();
+
+  const memberRow = screen.getByTestId('chat-member-row-local-task-management-agent-2037e8');
+  fireEvent.click(within(memberRow).getByRole('button', { name: '打开 帕路奇亚 终端' }));
+
+  assert.equal(mockLaunchTaskTerminal.mock.calls.length, 1);
+  assert.deepEqual(mockLaunchTaskTerminal.mock.calls[0]?.[0], {
+    taskId: 'task-management',
+    repoName: 'friday',
+    provider: 'codex',
+    nodeId: 'local',
+    agentId: 'agent-2037e8',
+    cwd: '/workbench/friday',
+    label: '帕路奇亚',
+  });
+  assert.equal(mockOpenTaskSession.mock.calls.length, 0);
+  assert.equal(mockSetFocusedTask.mock.calls.length, 0);
+
+  // 2. DM top-bar open-terminal button for the same sessionless agent also launches a terminal cleanly.
+  mockActiveChannel = {
+    id: 'dm:local:agent:agent-2037e8',
+    kind: 'dm',
+    title: '帕路奇亚',
+    participants: [
+      {
+        key: 'agent:local:agent-2037e8',
+        kind: 'session',
+        nodeId: 'local',
+        nodeName: 'MacBook',
+        taskId: 'agent-2037e8',
+        sessionId: null,
+        label: '帕路奇亚',
+      },
+    ],
+    createdAt: '2026-12-10T00:00:00.000Z',
+    updatedAt: '2026-12-10T00:00:00.000Z',
+    lastMessageId: null,
+    lastMessagePreview: null,
+    lastMessageAt: null,
+    lastSenderName: null,
+    unreadCount: 0,
+  };
+
+  unmount();
+  render(<GroupChatPanel isActive />);
+  fireEvent.click(screen.getByTestId('chat-header-open-terminal'));
+
+  assert.equal(mockLaunchTaskTerminal.mock.calls.length, 2);
+  assert.deepEqual(mockLaunchTaskTerminal.mock.calls[1]?.[0], {
+    taskId: 'task-management',
+    repoName: 'friday',
+    provider: 'codex',
+    nodeId: 'local',
+    agentId: 'agent-2037e8',
+    cwd: '/workbench/friday',
+    label: '帕路奇亚',
+  });
+  assert.equal(mockSetFocusedTask.mock.calls.length, 0);
+});

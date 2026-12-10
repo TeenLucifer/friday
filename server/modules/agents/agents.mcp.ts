@@ -806,6 +806,10 @@ export function createAgentsMcpServer(deps: AgentsMcpDependencies): McpServer {
       inputSchema: {
         taskId: z.string().min(1).describe('Target project/task ID.'),
         agentId: z.string().min(1).describe('Agent ID to remove from the project.'),
+        agentNodeId: z
+          .string()
+          .optional()
+          .describe('Optional node ID owning the agent (e.g. "local" or remote node ID) to disambiguate same-ID agents across machines.'),
       },
     },
     async (args) => {
@@ -814,7 +818,7 @@ export function createAgentsMcpServer(deps: AgentsMcpDependencies): McpServer {
         return mcpError('TASKS_SERVICE_UNAVAILABLE', 'Tasks service is not wired for project member unbinding.');
       }
       try {
-        const result = await tasksService.unbindTaskMember(args.taskId, args.agentId);
+        const result = await tasksService.unbindTaskMember(args.taskId, args.agentId, args.agentNodeId);
 
         return {
           content: [
@@ -824,6 +828,7 @@ export function createAgentsMcpServer(deps: AgentsMcpDependencies): McpServer {
                 ok: true,
                 removed: result.removed,
                 agentId: result.agentId,
+                ...(result.agentNodeId ? { agentNodeId: result.agentNodeId } : {}),
                 task: result.task,
               }),
             },

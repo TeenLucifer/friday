@@ -89,6 +89,9 @@ export function attachWebSocketHeartbeat(
       ws.terminate();
     }
   }, intervalMs);
+  if (heartbeat && typeof (heartbeat as { unref?: () => void }).unref === 'function') {
+    (heartbeat as { unref: () => void }).unref();
+  }
 
   return stopHeartbeat;
 }

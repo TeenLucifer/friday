@@ -5,14 +5,20 @@ import { WorkspaceFileMenu } from '@/modules/file-tree/WorkspaceFileMenu';
 import type { WorkspaceFileMenuTarget } from '@/shared/types';
 import { api } from '@/shared/api';
 
-const mocks = vi.hoisted(() => ({ upload: vi.fn() }));
+const mocks = vi.hoisted(() => ({ upload: vi.fn(), uploadInitOptions: [] as Array<{ nodeId?: string }> }));
 vi.mock('react-i18next', () => ({ useTranslation: () => ({ t: (key: string, fallback?: string) => typeof fallback === 'string' ? fallback : key }) }));
 vi.mock('@/shared/api', () => ({ api: { createFile: vi.fn(), renameFile: vi.fn(), deleteFile: vi.fn(), browseFilesystem: vi.fn(), readFileBlob: vi.fn(), getFiles: vi.fn() } }));
-vi.mock('@/modules/file-tree/hooks/useFileTreeUpload', () => ({ useFileTreeUpload: () => ({ uploadFiles: mocks.upload, operationLoading: false }) }));
+vi.mock('@/modules/file-tree/hooks/useFileTreeUpload', () => ({
+  useFileTreeUpload: (options: { nodeId?: string }) => {
+    mocks.uploadInitOptions.push(options);
+    return { uploadFiles: mocks.upload, operationLoading: false };
+  },
+}));
 const target: WorkspaceFileMenuTarget = { item: { path: 'D:/repo/src/file.bin', name: 'file.bin', type: 'file' }, project: { projectId: 'project', fullPath: 'D:/repo', displayName: 'repo' }, isProjectRoot: false, x: 40, y: 50, key: 1 };
 const props = () => ({ target, onClose: vi.fn(), onRefresh: vi.fn(), onOpenFile: vi.fn(), onCollapseAll: vi.fn(), clipboard: null, onCopyFile: vi.fn() });
 beforeEach(() => {
   vi.clearAllMocks();
+  mocks.uploadInitOptions.length = 0;
   vi.mocked(api.createFile).mockResolvedValue({ ok: true } as Response);
   vi.mocked(api.renameFile).mockResolvedValue({ ok: true } as Response);
   vi.mocked(api.deleteFile).mockResolvedValue({ ok: true } as Response);
@@ -80,4 +86,64 @@ test('paste transfers raw binary bytes to the destination project and leaves the
   expect([...new Uint8Array(bytes)]).toEqual([0, 255, 128, 45]);
   expect(mocks.upload.mock.calls[0][1]).toBe('D:/repo/src');
   expect(api.deleteFile).not.toHaveBeenCalled();
+});
+
+test('WorkspaceFileMenu forwards remote nodeId to create, rename, delete, download, paste, and upload hooks', async () => {
+  vi.mocked(api.getFiles).mockResolvedValue({ ok: true, json: async () => [] } as Response);
+  vi.mocked(api.readFileBlob).mockResolvedValue({ ok: true, blob: async () => new Blob(['hi']) } as Response);
+
+  // 1. Create file on remote node forwards nodeId="node-win".
+  const first = render(<WorkspaceFileMenu {...props()} nodeId="node-win" />);
+  expect(mocks.uploadInitOptions.some((opt) => opt.nodeId === 'node-win')).toBe(true);
+  fireEvent.click(screen.getByRole('menuitem', { name: 'explorer.newFile' }));
+  fireEvent.change(screen.getByRole('textbox'), { target: { value: 'remote.ts' } });
+  fireEvent.click(screen.getByRole('button', { name: 'actions.save' }));
+  await waitFor(() =>
+    expect(api.createFile).toHaveBeenCalledWith(
+      'project',
+      { path: 'D:/repo/src', type: 'file', name: 'remote.ts' },
+      'node-win',
+    ),
+  );
+  first.unmount();
+
+  // 2. Rename file on remote node forwards nodeId="node-win".
+  const second = render(<WorkspaceFileMenu {...props()} nodeId="node-win" />);
+  fireEvent.click(screen.getByRole('menuitem', { name: 'explorer.rename' }));
+  fireEvent.change(screen.getByRole('textbox'), { target: { value: 'renamed.bin' } });
+  fireEvent.click(screen.getByRole('button', { name: 'actions.save' }));
+  await waitFor(() =>
+    expect(api.renameFile).toHaveBeenCalledWith(
+      'project',
+      { oldPath: target.item.path, newName: 'renamed.bin' },
+      'node-win',
+    ),
+  );
+  second.unmount();
+
+  // 3. Delete file on remote node forwards nodeId="node-win".
+  const third = render(<WorkspaceFileMenu {...props()} nodeId="node-win" />);
+  fireEvent.click(screen.getByRole('menuitem', { name: 'explorer.delete' }));
+  fireEvent.click(screen.getByRole('button', { name: 'explorer.delete' }));
+  await waitFor(() =>
+    expect(api.deleteFile).toHaveBeenCalledWith(
+      'project',
+      { path: target.item.path, type: 'file' },
+      'node-win',
+    ),
+  );
+  third.unmount();
+
+  // 4. Paste on remote node forwards nodeId="node-win" to browseFilesystem and readFileBlob.
+  render(
+    <WorkspaceFileMenu
+      {...props()}
+      nodeId="node-win"
+      clipboard={{ projectId: 'source', path: 'D:/source/file.bin', name: 'file.bin' }}
+    />,
+  );
+  fireEvent.click(screen.getByRole('menuitem', { name: 'explorer.pasteFile' }));
+  fireEvent.click(screen.getByRole('button', { name: 'actions.save' }));
+  await waitFor(() => expect(api.browseFilesystem).toHaveBeenCalledWith('D:/repo/src', true, 'node-win'));
+  await waitFor(() => expect(api.readFileBlob).toHaveBeenCalledWith('source', 'D:/source/file.bin', {}, 'node-win'));
 });

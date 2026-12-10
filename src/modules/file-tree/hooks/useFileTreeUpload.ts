@@ -9,6 +9,7 @@ import { MAX_FILE_UPLOAD_SIZE_BYTES, MAX_FILE_UPLOAD_SIZE_LABEL } from '@/shared
 
 type UseFileTreeUploadOptions = {
   selectedProject: Project | null;
+  nodeId?: string;
   onRefresh: () => void;
   showToast: (message: string, type: 'success' | 'error') => void;
 };
@@ -99,11 +100,12 @@ const uploadFormDataWithProgress = (
   projectId: string,
   formData: FormData,
   onProgress: (progress: number) => void,
+  nodeId?: string,
 ) =>
   new Promise<UploadResponse>((resolve, reject) => {
     const xhr = new XMLHttpRequest();
 
-    xhr.open('POST', api.uploadFilesUrl(projectId));
+    xhr.open('POST', nodeId ? api.uploadFilesUrl(projectId, nodeId) : api.uploadFilesUrl(projectId));
 
     const token = getStoredAuthToken();
     if (!IS_PLATFORM && token) {
@@ -238,6 +240,7 @@ const collectDroppedFiles = async (dataTransfer: DataTransfer) => {
 /** Used by the file-tree and sidebar modules for folder-aware uploads, including native file drops. */
 export const useFileTreeUpload = ({
   selectedProject,
+  nodeId,
   onRefresh,
   showToast,
 }: UseFileTreeUploadOptions) => {
@@ -334,6 +337,7 @@ export const useFileTreeUpload = ({
                 : current,
             );
           },
+          nodeId,
         );
 
         const uploadedCount =
@@ -365,6 +369,7 @@ export const useFileTreeUpload = ({
     },
     [
       clearProgressTimer,
+      nodeId,
       onRefresh,
       scheduleProgressClear,
       selectedProject,

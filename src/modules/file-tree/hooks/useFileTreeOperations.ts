@@ -22,6 +22,7 @@ export type DeleteConfirmation = {
 
 export type UseFileTreeOperationsOptions = {
   selectedProject: Project | null;
+  nodeId?: string;
   onRefresh: () => void;
   showToast: (message: string, type: 'success' | 'error') => void;
 };
@@ -63,6 +64,7 @@ export type UseFileTreeOperationsResult = {
 
 export function useFileTreeOperations({
   selectedProject,
+  nodeId,
   onRefresh,
   showToast,
 }: UseFileTreeOperationsOptions): UseFileTreeOperationsResult {
@@ -126,10 +128,13 @@ export function useFileTreeOperations({
 
     setOperationLoading(true);
     try {
-      const response = await api.renameFile(selectedProject.projectId, {
+      const renamePayload = {
         oldPath: renamingItem.path,
         newName: renameValue,
-      });
+      };
+      const response = nodeId
+        ? await api.renameFile(selectedProject.projectId, renamePayload, nodeId)
+        : await api.renameFile(selectedProject.projectId, renamePayload);
 
       if (!response.ok) {
         const data = await response.json();
@@ -144,7 +149,7 @@ export function useFileTreeOperations({
     } finally {
       setOperationLoading(false);
     }
-  }, [renamingItem, renameValue, selectedProject, validateFilename, showToast, t, onRefresh, handleCancelRename]);
+  }, [renamingItem, renameValue, selectedProject, nodeId, validateFilename, showToast, t, onRefresh, handleCancelRename]);
 
   // Delete operations
   const handleStartDelete = useCallback((item: FileTreeNode) => {
@@ -161,10 +166,13 @@ export function useFileTreeOperations({
 
     setOperationLoading(true);
     try {
-      const response = await api.deleteFile(selectedProject.projectId, {
+      const deletePayload = {
         path: item.path,
         type: item.type,
-      });
+      };
+      const response = nodeId
+        ? await api.deleteFile(selectedProject.projectId, deletePayload, nodeId)
+        : await api.deleteFile(selectedProject.projectId, deletePayload);
 
       if (!response.ok) {
         const data = await response.json();
@@ -184,7 +192,7 @@ export function useFileTreeOperations({
     } finally {
       setOperationLoading(false);
     }
-  }, [deleteConfirmation, selectedProject, showToast, t, onRefresh, handleCancelDelete]);
+  }, [deleteConfirmation, selectedProject, nodeId, showToast, t, onRefresh, handleCancelDelete]);
 
   // Create operations
   const handleStartCreate = useCallback((parentPath: string, type: 'file' | 'directory') => {
@@ -212,11 +220,14 @@ export function useFileTreeOperations({
 
     setOperationLoading(true);
     try {
-      const response = await api.createFile(selectedProject.projectId, {
+      const createPayload = {
         path: newItemParent,
         type: newItemType,
         name: newItemName,
-      });
+      };
+      const response = nodeId
+        ? await api.createFile(selectedProject.projectId, createPayload, nodeId)
+        : await api.createFile(selectedProject.projectId, createPayload);
 
       if (!response.ok) {
         const data = await response.json();
@@ -236,7 +247,7 @@ export function useFileTreeOperations({
     } finally {
       setOperationLoading(false);
     }
-  }, [selectedProject, newItemParent, newItemType, newItemName, validateFilename, showToast, t, onRefresh, handleCancelCreate]);
+  }, [selectedProject, nodeId, newItemParent, newItemType, newItemName, validateFilename, showToast, t, onRefresh, handleCancelCreate]);
 
   // Copy path to clipboard. The shared helper falls back to `execCommand('copy')` when the
   // Clipboard API is missing (plain-HTTP access) or rejects the write (some mobile browsers);
@@ -256,7 +267,9 @@ export function useFileTreeOperations({
     if (!selectedProject) return;
 
     // Use the binary streaming endpoint so downloads preserve raw bytes.
-    const response = await api.readFileBlob(selectedProject.projectId, item.path);
+    const response = nodeId
+      ? await api.readFileBlob(selectedProject.projectId, item.path, {}, nodeId)
+      : await api.readFileBlob(selectedProject.projectId, item.path);
 
     if (!response.ok) {
       throw new Error('Failed to download file');
@@ -264,7 +277,7 @@ export function useFileTreeOperations({
 
     const blob = await response.blob();
     downloadBlob(blob, item.name);
-  }, [selectedProject]);
+  }, [nodeId, selectedProject]);
 
   // Download folder as ZIP
   const downloadFolderAsZip = useCallback(async (folder: FileTreeNode) => {
@@ -277,7 +290,9 @@ export function useFileTreeOperations({
       const fullPath = currentPath ? `${currentPath}/${node.name}` : node.name;
 
       if (node.type === 'file') {
-        const response = await api.readFileBlob(selectedProject.projectId, node.path);
+        const response = nodeId
+          ? await api.readFileBlob(selectedProject.projectId, node.path, {}, nodeId)
+          : await api.readFileBlob(selectedProject.projectId, node.path);
         if (!response.ok) {
           throw new Error(`Failed to download "${node.name}" for ZIP export`);
         }
@@ -305,7 +320,7 @@ export function useFileTreeOperations({
     downloadBlob(zipBlob, `${folder.name}.zip`);
 
     showToast(t('fileTree.toast.folderDownloaded', 'Folder downloaded as ZIP'), 'success');
-  }, [selectedProject, showToast, t]);
+  }, [nodeId, selectedProject, showToast, t]);
 
   // Download file or folder. Declared after the two helpers it dispatches to so
   // it does not read them before initialization; both are memoized on

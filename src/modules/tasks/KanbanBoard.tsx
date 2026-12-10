@@ -100,17 +100,21 @@ function readTaskNodeId(task: ExtendedWorkbenchTask, fallbackNodeId: string): st
   return normalizedRaw;
 }
 
+function makeScopedTaskKey(nodeId: string, taskId: string): string {
+  return `${normalizeNodeId(nodeId)}:${taskId}`;
+}
+
 type ProjectCapsuleCardProps = {
   task: ExtendedWorkbenchTask;
   effectiveStatus: ProjectBoardStatus;
   subtasks: ExtendedWorkbenchTask[];
-  agentById: Map<string, TaskAgentRecord>;
+  lookupAgent: (agentId: string, nodeId?: string | null) => TaskAgentRecord | undefined;
   taskNodeId: string;
   busySessionIds: ReadonlySet<string>;
   isSelected: boolean;
   workspaceActions: TaskWorkspaceActions;
-  onCardClick: (taskId: string) => void;
-  onSelectTaskOnly: (taskId: string) => void;
+  onCardClick: (taskId: string, nodeId: string) => void;
+  onSelectTaskOnly: (taskId: string, nodeId: string) => void;
   onCardContextMenu?: (event: ReactMouseEvent<HTMLElement>) => void;
 };
 
@@ -118,7 +122,7 @@ function ProjectCapsuleCard({
   task,
   effectiveStatus,
   subtasks,
-  agentById,
+  lookupAgent,
   taskNodeId,
   busySessionIds,
   isSelected,
@@ -129,27 +133,36 @@ function ProjectCapsuleCard({
 }: ProjectCapsuleCardProps) {
   const doneSubtasks = subtasks.filter((child) => normalizeBoardTaskStatus(child.status) === 'done').length;
   const activeMembers = (task.members ?? []).filter((member) => !member.unboundAt);
-  const assigneeAgent = task.assigneeAgentId ? agentById.get(task.assigneeAgentId) : undefined;
+  const assigneeAgent = task.assigneeAgentId ? lookupAgent(task.assigneeAgentId, taskNodeId) : undefined;
   const customAvatar = readTaskAvatar(task);
   const statusMeta = PROJECT_STATUS_META[effectiveStatus] ?? PROJECT_STATUS_META.in_progress;
 
   const busyIds = new Set<string>();
+  const isLocalTask = !isRemoteNodeId(taskNodeId);
   for (const session of task.sessions) {
-    if (busySessionIds.has(session.id)) busyIds.add(session.id);
+    if (isLocalTask && busySessionIds.has(session.id)) busyIds.add(session.id);
   }
   for (const member of activeMembers) {
-    const memberAgent = member.agent ?? agentById.get(member.agentId);
-    if (memberAgent?.sessionId && busySessionIds.has(memberAgent.sessionId)) {
-      busyIds.add(memberAgent.sessionId);
+    const memberAgent = member.agent ?? lookupAgent(member.agentId, member.agentNodeId || taskNodeId);
+    const memberIsLocal = !isRemoteNodeId(member.agentNodeId || memberAgent?.nodeId || taskNodeId);
+    if ((memberIsLocal && memberAgent?.sessionId && busySessionIds.has(memberAgent.sessionId)) || memberAgent?.busy) {
+      busyIds.add(memberAgent?.sessionId || `${member.agentNodeId}:${member.agentId}`);
+    }
+  }
+  if (assigneeAgent) {
+    const assigneeIsLocal = !isRemoteNodeId(assigneeAgent.nodeId || taskNodeId);
+    if ((assigneeIsLocal && assigneeAgent.sessionId && busySessionIds.has(assigneeAgent.sessionId)) || assigneeAgent.busy) {
+      busyIds.add(assigneeAgent.sessionId || `${assigneeAgent.nodeId}:${assigneeAgent.id}`);
     }
   }
   for (const child of subtasks) {
     for (const session of child.sessions) {
-      if (busySessionIds.has(session.id)) busyIds.add(session.id);
+      if (isLocalTask && busySessionIds.has(session.id)) busyIds.add(session.id);
     }
-    const childAgent = child.assigneeAgentId ? agentById.get(child.assigneeAgentId) : undefined;
-    if (childAgent?.sessionId && busySessionIds.has(childAgent.sessionId)) {
-      busyIds.add(childAgent.sessionId);
+    const childAgent = child.assigneeAgentId ? lookupAgent(child.assigneeAgentId, taskNodeId) : undefined;
+    const childIsLocal = !isRemoteNodeId(childAgent?.nodeId || taskNodeId);
+    if ((childIsLocal && childAgent?.sessionId && busySessionIds.has(childAgent.sessionId)) || childAgent?.busy) {
+      busyIds.add(childAgent?.sessionId || `${childAgent?.nodeId ?? taskNodeId}:${child.assigneeAgentId}`);
     }
   }
   const runningCount = busyIds.size;
@@ -160,7 +173,7 @@ function ProjectCapsuleCard({
       data-kanban-card={task.id}
       data-project-status={effectiveStatus}
       data-selected={isSelected ? 'true' : 'false'}
-      onClick={() => onCardClick(task.id)}
+      onClick={() => onCardClick(task.id, taskNodeId)}
       onContextMenu={onCardContextMenu}
       className={`friday-pixel-card-hover group flex cursor-pointer flex-col gap-2.5 rounded-lg border bg-card p-3 shadow-sm transition-all hover:border-primary/60 ${
         isSelected ? 'border-primary ring-1 ring-primary/30' : 'border-border/80'
@@ -208,13 +221,14 @@ function ProjectCapsuleCard({
               className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5"
             >
               {activeMembers.slice(0, MAX_CARD_MEMBER_AVATARS).map((member) => {
-                const agent = member.agent ?? agentById.get(member.agentId);
+                const agent = member.agent ?? lookupAgent(member.agentId, member.agentNodeId || taskNodeId);
                 const memberName = agent?.name ?? member.agentId;
                 const isPm = member.memberRole.toLowerCase() === 'pm';
                 const memberSessionId = agent?.sessionId ?? null;
                 const canOpenTerminal = Boolean(memberSessionId);
+                const memberIsLocal = !isRemoteNodeId(member.agentNodeId || agent?.nodeId || taskNodeId);
                 const memberStatus: ParticipantLiveStatus | null =
-                  (memberSessionId && busySessionIds.has(memberSessionId)) || agent?.busy
+                  (memberIsLocal && memberSessionId && busySessionIds.has(memberSessionId)) || agent?.busy
                     ? 'busy'
                     : agent?.alive
                       ? 'idle'
@@ -247,7 +261,7 @@ function ProjectCapsuleCard({
                       title={memberTitle}
                       onClick={(event) => {
                         event.stopPropagation();
-                        onSelectTaskOnly(task.id);
+                        onSelectTaskOnly(task.id, taskNodeId);
                         workspaceActions.openTaskSession(
                           {
                             provider: (agent?.provider || 'agy') as LLMProvider,
@@ -293,8 +307,9 @@ function ProjectCapsuleCard({
               {activeMembers.length === 0 && assigneeAgent && (() => {
                 const assigneeSessionId = assigneeAgent.sessionId ?? null;
                 const canOpenTerminal = Boolean(assigneeSessionId);
+                const assigneeIsLocal = !isRemoteNodeId(assigneeAgent.nodeId || taskNodeId);
                 const assigneeStatus: ParticipantLiveStatus | null =
-                  (assigneeSessionId && busySessionIds.has(assigneeSessionId)) || assigneeAgent.busy
+                  (assigneeIsLocal && assigneeSessionId && busySessionIds.has(assigneeSessionId)) || assigneeAgent.busy
                     ? 'busy'
                     : assigneeAgent.alive
                       ? 'idle'
@@ -322,7 +337,7 @@ function ProjectCapsuleCard({
                       title={assigneeTitle}
                       onClick={(event) => {
                         event.stopPropagation();
-                        onSelectTaskOnly(task.id);
+                        onSelectTaskOnly(task.id, taskNodeId);
                         workspaceActions.openTaskSession(
                           {
                             provider: (assigneeAgent.provider || 'agy') as LLMProvider,
@@ -394,6 +409,7 @@ export default function KanbanBoard({
     workbenchRoot,
     selectedTaskId,
     setSelectedTaskId,
+    setFocusedTask,
     activeRepoDrawer,
     openRepoDrawer,
     toggleRepoDrawer,
@@ -412,17 +428,29 @@ export default function KanbanBoard({
     workspaceActions,
   } = useTasks();
   const groupChat = useGroupChatOptional();
-  const { nodes, activeNodeId: nodesActiveId, setActiveNodeId } = useNodes();
+  const { nodes, onlineNodes, activeNodeId: nodesActiveId, setActiveNodeId } = useNodes();
   const busySessionIds = useBusySessionIdSet();
 
-  const orderedNodes = useMemo(() => {
-    return [...nodes].sort((a, b) => {
+  const effectiveOnlineNodes = useMemo(() => {
+    const source = Array.isArray(onlineNodes)
+      ? onlineNodes
+      : nodes.filter((node) => Boolean(node.isLocal || normalizeNodeId(node.id) === LOCAL_NODE_ID || node.status === 'online'));
+    return [...source].sort((a, b) => {
       const aLocal = a.isLocal || normalizeNodeId(a.id) === LOCAL_NODE_ID;
       const bLocal = b.isLocal || normalizeNodeId(b.id) === LOCAL_NODE_ID;
       if (aLocal !== bLocal) return aLocal ? -1 : 1;
       return (a.displayName || a.id).localeCompare(b.displayName || b.id, 'zh-CN');
     });
-  }, [nodes]);
+  }, [nodes, onlineNodes]);
+
+  const onlineNodeIdSet = useMemo(
+    () => new Set(effectiveOnlineNodes.map((node) => normalizeNodeId(node.id))),
+    [effectiveOnlineNodes],
+  );
+  const onlineNodeKey = useMemo(
+    () => Array.from(onlineNodeIdSet).sort().join('|'),
+    [onlineNodeIdSet],
+  );
   const selectedNodeId = normalizeNodeId(activeNodeId || nodesActiveId);
 
   const normalizedExternalNodeIds = useMemo(() => {
@@ -443,7 +471,7 @@ export default function KanbanBoard({
   const [queryText, setQueryText] = useState('');
 
   // Right-side drawer, create/edit modal, archived section, context menu, and optimistic status overrides.
-  const [drawerTaskId, setDrawerTaskId] = useState<string | null>(null);
+  const [drawerTarget, setDrawerTarget] = useState<{ taskId: string; nodeId: string } | null>(null);
   const [modalState, setModalState] = useState<{
     mode: 'create' | 'edit';
     defaultStatus: BoardTaskStatus;
@@ -471,7 +499,7 @@ export default function KanbanBoard({
     return () => {
       cancelled = true;
     };
-  }, [activeNodeId]);
+  }, [activeNodeId, onlineNodeKey]);
 
   const effectiveQuery = externalSearchQuery !== undefined ? externalSearchQuery : queryText;
 
@@ -511,63 +539,74 @@ export default function KanbanBoard({
       .filter((task) => selectedSet.has(readTaskNodeId(task, selectedNodeId)));
   }, [getNodeSnapshot, normalizedExternalNodeIds, selectedNodeId, tasks]);
 
-  const taskById = useMemo(
-    () => new Map(extendedTasks.map((task) => [task.id, task])),
-    [extendedTasks],
+  const taskByKey = useMemo(
+    () =>
+      new Map(
+        extendedTasks.map((task) => [makeScopedTaskKey(readTaskNodeId(task, selectedNodeId), task.id), task]),
+      ),
+    [extendedTasks, selectedNodeId],
   );
 
   const getEffectiveStatus = useCallback(
-    (task: ExtendedWorkbenchTask): BoardTaskStatus =>
-      optimisticStatuses[task.id] ?? normalizeBoardTaskStatus(task.status),
-    [optimisticStatuses],
+    (task: ExtendedWorkbenchTask): BoardTaskStatus => {
+      const scopedKey = makeScopedTaskKey(readTaskNodeId(task, selectedNodeId), task.id);
+      return optimisticStatuses[scopedKey] ?? normalizeBoardTaskStatus(task.status);
+    },
+    [optimisticStatuses, selectedNodeId],
   );
 
   const applyStatusChange = useCallback(
     async (taskId: string, targetStatus: BoardTaskStatus, targetNodeId?: string) => {
-      setOptimisticStatuses((prev) => ({ ...prev, [taskId]: targetStatus }));
+      const resolvedNode = normalizeNodeId(targetNodeId ?? selectedNodeId);
+      const scopedKey = makeScopedTaskKey(resolvedNode, taskId);
+      setOptimisticStatuses((prev) => ({ ...prev, [scopedKey]: targetStatus }));
       try {
         if (typeof updateTaskStatus === 'function') {
           await (targetNodeId !== undefined
-            ? updateTaskStatus(taskId, targetStatus, targetNodeId)
+            ? updateTaskStatus(taskId, targetStatus, resolvedNode)
             : updateTaskStatus(taskId, targetStatus));
         } else {
           await (targetNodeId !== undefined
-            ? updateTask(taskId, { status: targetStatus }, targetNodeId)
+            ? updateTask(taskId, { status: targetStatus }, resolvedNode)
             : updateTask(taskId, { status: targetStatus }));
         }
       } catch {
         // TasksContext rolls back on error; clear local override below.
       } finally {
         setOptimisticStatuses((prev) => {
-          if (!(taskId in prev)) return prev;
+          if (!(scopedKey in prev)) return prev;
           const next = { ...prev };
-          delete next[taskId];
+          delete next[scopedKey];
           return next;
         });
       }
     },
-    [updateTask, updateTaskStatus],
+    [selectedNodeId, updateTask, updateTaskStatus],
   );
 
-  const { topLevelProjects, childrenByParentId } = useMemo(() => {
+  const { topLevelProjects, childrenByParentKey } = useMemo(() => {
     const nonFriday = extendedTasks.filter((task) => task.id !== COORDINATOR_TASK_ID);
-    const byId = new Map(nonFriday.map((task) => [task.id, task]));
+    const byKey = new Map(
+      nonFriday.map((task) => [makeScopedTaskKey(readTaskNodeId(task, selectedNodeId), task.id), task]),
+    );
     const topLevel: ExtendedWorkbenchTask[] = [];
     const childrenMap = new Map<string, ExtendedWorkbenchTask[]>();
 
     for (const task of nonFriday) {
-      const parent = task.parentId ? byId.get(task.parentId) : undefined;
-      if (parent && parent.id !== task.id && !parent.parentId) {
-        const list = childrenMap.get(parent.id);
+      const taskNode = readTaskNodeId(task, selectedNodeId);
+      const parentKey = task.parentId ? makeScopedTaskKey(taskNode, task.parentId) : null;
+      const parent = parentKey ? byKey.get(parentKey) : undefined;
+      if (parent && parent.id !== task.id && !parent.parentId && parentKey) {
+        const list = childrenMap.get(parentKey);
         if (list) list.push(task);
-        else childrenMap.set(parent.id, [task]);
+        else childrenMap.set(parentKey, [task]);
       } else {
         topLevel.push(task);
       }
     }
 
-    return { topLevelProjects: topLevel, childrenByParentId: childrenMap };
-  }, [extendedTasks]);
+    return { topLevelProjects: topLevel, childrenByParentKey: childrenMap };
+  }, [extendedTasks, selectedNodeId]);
 
   const activeProjects = useMemo(
     () =>
@@ -578,13 +617,28 @@ export default function KanbanBoard({
     [getEffectiveStatus, topLevelProjects],
   );
 
-  const agentById = useMemo(() => {
-    const map = new Map<string, TaskAgentRecord>();
+  const agentLookupMaps = useMemo(() => {
+    const byScopedKey = new Map<string, TaskAgentRecord>();
+    const byId = new Map<string, TaskAgentRecord>();
     for (const agent of availableAgents) {
-      map.set(agent.id, agent);
+      byScopedKey.set(makeScopedTaskKey(agent.nodeId, agent.id), agent);
+      if (!byId.has(agent.id)) {
+        byId.set(agent.id, agent);
+      }
     }
-    return map;
+    return { byScopedKey, byId };
   }, [availableAgents]);
+
+  const lookupAgent = useCallback(
+    (agentId: string, nodeId?: string | null): TaskAgentRecord | undefined => {
+      if (nodeId) {
+        const exact = agentLookupMaps.byScopedKey.get(makeScopedTaskKey(nodeId, agentId));
+        if (exact) return exact;
+      }
+      return agentLookupMaps.byId.get(agentId);
+    },
+    [agentLookupMaps],
+  );
 
   // Deduplicated member filter options grouped by machine node (MAC first, WIN second) and sorted by role.
   const memberSelectOptions = useMemo<readonly FridaySelectOption[]>(() => {
@@ -602,11 +656,16 @@ export default function KanbanBoard({
     >();
     for (const agent of availableAgents) {
       if (agent.status === 'archived') continue;
-      map.set(agent.id, {
+      const agentNode = normalizeNodeId(agent.nodeId);
+      if (isRemoteNodeId(agentNode) && onlineNodeIdSet.size > 0 && !onlineNodeIdSet.has(agentNode)) {
+        continue;
+      }
+      const key = makeScopedTaskKey(agentNode, agent.id);
+      map.set(key, {
         id: agent.id,
         name: agent.name,
         role: agent.role?.trim() || undefined,
-        nodeId: agent.nodeId,
+        nodeId: agentNode,
         nodeName: agent.nodeName,
         sessionId: agent.sessionId,
         avatarPokemonId: agent.avatarPokemonId,
@@ -614,12 +673,17 @@ export default function KanbanBoard({
     }
     for (const task of extendedTasks) {
       for (const member of task.members ?? []) {
-        if (member.unboundAt || map.has(member.agentId)) continue;
-        map.set(member.agentId, {
+        const memberNode = normalizeNodeId(member.agent?.nodeId ?? member.agentNodeId);
+        const key = makeScopedTaskKey(memberNode, member.agentId);
+        if (member.unboundAt || map.has(key)) continue;
+        if (isRemoteNodeId(memberNode) && onlineNodeIdSet.size > 0 && !onlineNodeIdSet.has(memberNode)) {
+          continue;
+        }
+        map.set(key, {
           id: member.agentId,
           name: member.agent?.name ?? member.agentId,
           role: member.agent?.role?.trim() || undefined,
-          nodeId: member.agent?.nodeId ?? member.agentNodeId,
+          nodeId: memberNode,
           sessionId: member.agent?.sessionId ?? null,
           avatarPokemonId: member.agent?.avatarPokemonId ?? null,
         });
@@ -650,7 +714,7 @@ export default function KanbanBoard({
         badge: entry.role,
       })),
     ];
-  }, [availableAgents, extendedTasks, nodes]);
+  }, [availableAgents, extendedTasks, nodes, onlineNodeIdSet]);
 
   // Flat sorted active project capsules (in_progress -> in_review -> todo).
   const filteredCards = useMemo(() => {
@@ -664,7 +728,7 @@ export default function KanbanBoard({
       if (embedded || memberFilter === 'all') return true;
       if (task.assigneeAgentId === memberFilter) return true;
       if ((task.members ?? []).some((member) => !member.unboundAt && member.agentId === memberFilter)) return true;
-      const children = childrenByParentId.get(task.id) ?? [];
+      const children = childrenByParentKey.get(makeScopedTaskKey(readTaskNodeId(task, selectedNodeId), task.id)) ?? [];
       return children.some((child) => child.assigneeAgentId === memberFilter);
     };
 
@@ -672,7 +736,7 @@ export default function KanbanBoard({
       .filter((card) => {
         if (!matchesMember(card)) return false;
         if (!q) return true;
-        const children = childrenByParentId.get(card.id) ?? [];
+        const children = childrenByParentKey.get(makeScopedTaskKey(readTaskNodeId(card, selectedNodeId), card.id)) ?? [];
         return matchesText(card) || children.some(matchesText);
       })
       .sort((a, b) => {
@@ -689,7 +753,7 @@ export default function KanbanBoard({
         if (orderA !== orderB) return orderA - orderB;
         return (b.updatedAt || '').localeCompare(a.updatedAt || '');
       });
-  }, [activeProjects, childrenByParentId, effectiveQuery, embedded, getEffectiveStatus, memberFilter]);
+  }, [activeProjects, childrenByParentKey, effectiveQuery, embedded, getEffectiveStatus, memberFilter, selectedNodeId]);
 
   const archivedBoardTasks = useMemo(() => {
     const q = effectiveQuery.trim();
@@ -701,18 +765,38 @@ export default function KanbanBoard({
     });
   }, [effectiveQuery, getEffectiveStatus, topLevelProjects]);
 
-  const activeAgentCount = useMemo(
-    () => tasks
-      .filter((task) => task.id !== COORDINATOR_TASK_ID)
-      .reduce((count, task) => count + task.sessions.filter((s) => busySessionIds.has(s.id)).length, 0),
-    [busySessionIds, tasks],
-  );
+  const activeAgentCount = useMemo(() => {
+    const busyKeys = new Set<string>();
+    for (const task of extendedTasks) {
+      if (task.id === COORDINATOR_TASK_ID) continue;
+      const taskNode = readTaskNodeId(task, selectedNodeId);
+      const isLocal = !isRemoteNodeId(taskNode);
+      for (const s of task.sessions) {
+        if (isLocal && busySessionIds.has(s.id)) busyKeys.add(s.id);
+      }
+      for (const member of task.members ?? []) {
+        if (member.unboundAt) continue;
+        const memberAgent = member.agent ?? lookupAgent(member.agentId, member.agentNodeId || taskNode);
+        const memberIsLocal = !isRemoteNodeId(member.agentNodeId || memberAgent?.nodeId || taskNode);
+        if ((memberIsLocal && memberAgent?.sessionId && busySessionIds.has(memberAgent.sessionId)) || memberAgent?.busy) {
+          busyKeys.add(memberAgent?.sessionId || `${member.agentNodeId}:${member.agentId}`);
+        }
+      }
+    }
+    return busyKeys.size;
+  }, [busySessionIds, extendedTasks, lookupAgent, selectedNodeId]);
 
   const handleToggleArchivedDrawer = () => {
     const nextOpen = !archivedExpanded;
     setArchivedExpanded(nextOpen);
-    if (nextOpen && !includeArchived && typeof loadArchivedTasks === 'function') {
-      void loadArchivedTasks();
+    if (nextOpen && typeof loadArchivedTasks === 'function') {
+      if (normalizedExternalNodeIds && normalizedExternalNodeIds.length > 0) {
+        for (const nid of normalizedExternalNodeIds) {
+          void loadArchivedTasks(nid);
+        }
+      } else if (!includeArchived) {
+        void loadArchivedTasks(selectedNodeId);
+      }
     }
     if (nextOpen) {
       window.setTimeout(() => {
@@ -721,26 +805,42 @@ export default function KanbanBoard({
     }
   };
 
-  const drawerTask = drawerTaskId ? taskById.get(drawerTaskId) ?? null : null;
-  const drawerTaskNodeId = drawerTask ? readTaskNodeId(drawerTask, selectedNodeId) : selectedNodeId;
+  const drawerTask = drawerTarget
+    ? taskByKey.get(makeScopedTaskKey(drawerTarget.nodeId, drawerTarget.taskId)) ?? null
+    : null;
+  const drawerTaskNodeId = drawerTask
+    ? readTaskNodeId(drawerTask, drawerTarget?.nodeId ?? selectedNodeId)
+    : (drawerTarget?.nodeId ?? selectedNodeId);
   const drawerSnapshot = typeof getNodeSnapshot === 'function' ? getNodeSnapshot(drawerTaskNodeId) : null;
-  const drawerParentTask = drawerTask?.parentId ? taskById.get(drawerTask.parentId) ?? null : null;
-  const drawerSubtasks = drawerTask ? (childrenByParentId.get(drawerTask.id) ?? []) : [];
+  const drawerParentTask = drawerTask?.parentId
+    ? taskByKey.get(makeScopedTaskKey(drawerTaskNodeId, drawerTask.parentId)) ?? null
+    : null;
+  const drawerSubtasks = drawerTask
+    ? (childrenByParentKey.get(makeScopedTaskKey(drawerTaskNodeId, drawerTask.id)) ?? [])
+    : [];
 
-  const createModalNodeId =
+  const createModalNodeId = normalizeNodeId(
     modalState?.nodeId
     ?? (normalizedExternalNodeIds && normalizedExternalNodeIds.length === 1
       ? normalizedExternalNodeIds[0]!
-      : activeNodeId);
+      : activeNodeId),
+  );
 
   const modalSnapshot = typeof getNodeSnapshot === 'function' ? getNodeSnapshot(createModalNodeId) : null;
+  const modalParentCandidates = useMemo(
+    () =>
+      topLevelProjects.filter(
+        (project) => readTaskNodeId(project, selectedNodeId) === createModalNodeId,
+      ),
+    [createModalNodeId, selectedNodeId, topLevelProjects],
+  );
 
   const handleConfirmContextAction = async (action: ProjectPendingConfirmAction) => {
     const targetNode = normalizeNodeId(action.nodeId);
     if (action.kind === 'archive') {
       await applyStatusChange(action.task.id, 'archived', targetNode);
-      if (drawerTaskId === action.task.id) {
-        setDrawerTaskId(null);
+      if (drawerTarget?.taskId === action.task.id && normalizeNodeId(drawerTarget.nodeId) === targetNode) {
+        setDrawerTarget(null);
       }
       return;
     }
@@ -749,8 +849,8 @@ export default function KanbanBoard({
       return;
     }
     await deleteTask(action.task.id, targetNode);
-    if (drawerTaskId === action.task.id) {
-      setDrawerTaskId(null);
+    if (drawerTarget?.taskId === action.task.id && normalizeNodeId(drawerTarget.nodeId) === targetNode) {
+      setDrawerTarget(null);
     }
   };
 
@@ -770,9 +870,14 @@ export default function KanbanBoard({
       onOpenGroupChat: async (task, nodeId) => {
         await openProjectGroupChatChannel(groupChat, task.id, nodeId);
       },
-      onOpenDetail: (task) => {
-        setSelectedTaskId(task.id);
-        setDrawerTaskId(task.id);
+      onOpenDetail: (task, nodeId) => {
+        const normalized = normalizeNodeId(nodeId);
+        if (typeof setFocusedTask === 'function') {
+          setFocusedTask(task.id, normalized);
+        } else {
+          setSelectedTaskId(task.id);
+        }
+        setDrawerTarget({ taskId: task.id, nodeId: normalized });
       },
       onOpenDirectory: (task, nodeId) => {
         if (!task.taskDir) return;
@@ -789,7 +894,7 @@ export default function KanbanBoard({
         workspaceActions.openTaskFile(readmePath, nodeId);
       },
       onEditProject: (task, nodeId) => {
-        setDrawerTaskId(null);
+        setDrawerTarget(null);
         setModalState({
           mode: 'edit',
           defaultStatus: normalizeBoardTaskStatus(task.status),
@@ -798,7 +903,7 @@ export default function KanbanBoard({
         });
       },
       onCreateSubtask: (task, nodeId) => {
-        setDrawerTaskId(null);
+        setDrawerTarget(null);
         setModalState({
           mode: 'create',
           defaultStatus: 'todo',
@@ -836,29 +941,41 @@ export default function KanbanBoard({
           className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3"
         >
           {filteredCards.map((card) => {
-            const cardSubtasks = childrenByParentId.get(card.id) ?? [];
+            const cardNodeId = readTaskNodeId(card, selectedNodeId);
+            const cardSubtasks = childrenByParentKey.get(makeScopedTaskKey(cardNodeId, card.id)) ?? [];
             const rawStatus = getEffectiveStatus(card);
             const cardStatus: ProjectBoardStatus =
               rawStatus === 'todo' || rawStatus === 'in_progress' || rawStatus === 'in_review'
                 ? rawStatus
                 : 'in_progress';
-            const cardNodeId = readTaskNodeId(card, selectedNodeId);
+            const isDrawerSelected =
+              drawerTarget?.taskId === card.id && normalizeNodeId(drawerTarget.nodeId) === cardNodeId;
             return (
               <ProjectCapsuleCard
                 key={`${cardNodeId}:${card.id}`}
                 task={card}
                 effectiveStatus={cardStatus}
                 subtasks={cardSubtasks}
-                agentById={agentById}
+                lookupAgent={lookupAgent}
                 taskNodeId={cardNodeId}
                 busySessionIds={busySessionIds}
-                isSelected={selectedTaskId === card.id || drawerTaskId === card.id}
+                isSelected={isDrawerSelected || (selectedTaskId === card.id && cardNodeId === selectedNodeId)}
                 workspaceActions={workspaceActions}
-                onCardClick={(taskId) => {
-                  setSelectedTaskId(taskId);
-                  setDrawerTaskId(taskId);
+                onCardClick={(taskId, nodeId) => {
+                  if (typeof setFocusedTask === 'function') {
+                    setFocusedTask(taskId, nodeId);
+                  } else {
+                    setSelectedTaskId(taskId);
+                  }
+                  setDrawerTarget({ taskId, nodeId });
                 }}
-                onSelectTaskOnly={setSelectedTaskId}
+                onSelectTaskOnly={(taskId, nodeId) => {
+                  if (typeof setFocusedTask === 'function') {
+                    setFocusedTask(taskId, nodeId);
+                  } else {
+                    setSelectedTaskId(taskId);
+                  }
+                }}
                 onCardContextMenu={(event) =>
                   contextMenu.open(event, {
                     task: card as unknown as WorkbenchTask,
@@ -918,8 +1035,12 @@ export default function KanbanBoard({
                         key={`${archivedNodeId}:${task.id}`}
                         data-testid={`kanban-archived-card-${task.id}`}
                         onClick={() => {
-                          setSelectedTaskId(task.id);
-                          setDrawerTaskId(task.id);
+                          if (typeof setFocusedTask === 'function') {
+                            setFocusedTask(task.id, archivedNodeId);
+                          } else {
+                            setSelectedTaskId(task.id);
+                          }
+                          setDrawerTarget({ taskId: task.id, nodeId: archivedNodeId });
                         }}
                         onContextMenu={(event) =>
                           contextMenu.open(event, {
@@ -954,7 +1075,7 @@ export default function KanbanBoard({
                             type="button"
                             title="取消归档"
                             aria-label={`取消归档「${task.title}」`}
-                            onClick={() => void applyStatusChange(task.id, 'in_progress')}
+                            onClick={() => void applyStatusChange(task.id, 'in_progress', archivedNodeId)}
                             className="inline-flex h-6 items-center gap-1 rounded-md border border-border/70 bg-background px-2 text-[10px] font-medium text-foreground transition-colors hover:border-primary/50 hover:text-primary"
                           >
                             <ArchiveRestore className="h-3 w-3" />
@@ -964,7 +1085,7 @@ export default function KanbanBoard({
                             type="button"
                             title="删除项目"
                             aria-label={`删除已归档任务「${task.title}」`}
-                            onClick={() => void deleteTask(task.id)}
+                            onClick={() => void deleteTask(task.id, archivedNodeId)}
                             className="rounded p-1 text-muted-foreground hover:bg-destructive/15 hover:text-destructive"
                           >
                             <Trash2 className="h-3 w-3" />
@@ -1009,8 +1130,8 @@ export default function KanbanBoard({
           <button
             type="button"
             onClick={() => {
-              setDrawerTaskId(null);
-              setModalState({ mode: 'create', defaultStatus: 'todo' });
+              setDrawerTarget(null);
+              setModalState({ mode: 'create', defaultStatus: 'todo', nodeId: createModalNodeId });
             }}
             className="friday-pixel-btn inline-flex h-7 items-center gap-1 bg-primary/90 px-2.5 text-xs font-medium text-primary-foreground transition-colors hover:bg-primary"
           >
@@ -1021,18 +1142,17 @@ export default function KanbanBoard({
       ) : (
         <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border bg-card/60 px-4 py-2">
           <div className="flex flex-wrap items-center gap-2">
-            {orderedNodes.length > 1 && (
+            {effectiveOnlineNodes.length > 1 && (
               <div
                 role="group"
                 aria-label="切换项目节点"
                 data-testid="kanban-node-switcher"
                 className="inline-flex h-7 items-center rounded-md border border-input bg-background p-0.5 text-xs"
               >
-                {orderedNodes.map((node) => {
+                {effectiveOnlineNodes.map((node) => {
                   const nid = normalizeNodeId(node.id);
                   const isSelected = selectedNodeId === nid;
                   const isRemote = isRemoteNodeId(nid);
-                  const isOffline = !node.isLocal && node.status === 'offline';
                   const label = node.displayName?.trim() || (isRemote ? nid : '本机');
                   return (
                     <button
@@ -1040,7 +1160,7 @@ export default function KanbanBoard({
                       type="button"
                       data-testid={`kanban-node-tab-${node.id}`}
                       aria-pressed={isSelected}
-                      title={isOffline ? `${label}（离线）` : label}
+                      title={label}
                       onClick={() => setActiveNodeId(node.id)}
                       className={`inline-flex h-full items-center gap-1 rounded px-2 font-medium transition-colors ${
                         isSelected
@@ -1053,12 +1173,6 @@ export default function KanbanBoard({
                         {formatPlatformBadge(node.platform, isRemote)}
                       </span>
                       <span className="max-w-[120px] truncate">{label}</span>
-                      {isOffline && (
-                        <span
-                          aria-hidden="true"
-                          className="h-1.5 w-1.5 shrink-0 rounded-full bg-muted-foreground/50"
-                        />
-                      )}
                     </button>
                   );
                 })}
@@ -1098,8 +1212,8 @@ export default function KanbanBoard({
             <button
               type="button"
               onClick={() => {
-                setDrawerTaskId(null);
-                setModalState({ mode: 'create', defaultStatus: 'todo' });
+                setDrawerTarget(null);
+                setModalState({ mode: 'create', defaultStatus: 'todo', nodeId: createModalNodeId });
               }}
               className="friday-pixel-btn inline-flex h-7 items-center gap-1 bg-primary/90 px-2.5 text-xs font-medium text-primary-foreground transition-colors hover:bg-primary"
             >
@@ -1136,20 +1250,24 @@ export default function KanbanBoard({
           workbenchRoot={drawerSnapshot?.workbenchRoot ?? workbenchRoot}
           activeNodeId={drawerTaskNodeId}
           activeRepoDrawer={activeRepoDrawer}
-          repoGitSummaries={repoGitSummaries}
+          repoGitSummaries={drawerSnapshot?.repoGitSummaries ?? repoGitSummaries}
           busySessionIds={busySessionIds}
           workspaceActions={workspaceActions}
-          onClose={() => setDrawerTaskId(null)}
+          onClose={() => setDrawerTarget(null)}
           onSelectTask={(nextId) => {
-            setSelectedTaskId(nextId);
-            setDrawerTaskId(nextId);
+            if (typeof setFocusedTask === 'function') {
+              setFocusedTask(nextId, drawerTaskNodeId);
+            } else {
+              setSelectedTaskId(nextId);
+            }
+            setDrawerTarget({ taskId: nextId, nodeId: drawerTaskNodeId });
           }}
-          onToggleRepoByName={(repo) => toggleRepoByName(repo)}
-          onToggleRepoDrawer={(target) => toggleRepoDrawer(target)}
-          onUpdateTask={(taskId, patch) => updateTask(taskId, patch)}
-          onUpdateTaskStatus={(taskId, status) => applyStatusChange(taskId, status)}
-          onCreateSubtask={(input) => createTask(input)}
-          onRefreshTasks={() => refreshTasks()}
+          onToggleRepoByName={(repo) => toggleRepoByName(repo, drawerTaskNodeId)}
+          onToggleRepoDrawer={(target) => toggleRepoDrawer({ ...target, nodeId: target.nodeId ?? drawerTaskNodeId })}
+          onUpdateTask={(taskId, patch) => updateTask(taskId, patch, drawerTaskNodeId)}
+          onUpdateTaskStatus={(taskId, status) => applyStatusChange(taskId, status, drawerTaskNodeId)}
+          onCreateSubtask={(input) => createTask(input, drawerTaskNodeId)}
+          onRefreshTasks={() => refreshTasks(drawerTaskNodeId)}
         />
       )}
 
@@ -1159,11 +1277,11 @@ export default function KanbanBoard({
           initialTask={modalState.mode === 'edit' ? (modalState.task as unknown as WorkbenchTask) : null}
           defaultStatus={modalState.defaultStatus}
           defaultParentId={modalState.mode === 'create' ? modalState.defaultParentId ?? null : null}
-          parentCandidates={topLevelProjects as unknown as WorkbenchTask[]}
+          parentCandidates={modalParentCandidates as unknown as WorkbenchTask[]}
           hasSubtasks={Boolean(
             modalState.mode === 'edit'
             && modalState.task
-            && (childrenByParentId.get(modalState.task.id)?.length ?? 0) > 0,
+            && (childrenByParentKey.get(makeScopedTaskKey(createModalNodeId, modalState.task.id))?.length ?? 0) > 0,
           )}
           availableRepos={modalSnapshot?.availableRepos ?? availableRepos}
           availableAgents={availableAgents}
@@ -1171,7 +1289,7 @@ export default function KanbanBoard({
           onMembersBound={() => void refreshTasks(createModalNodeId)}
           onClose={() => setModalState(null)}
           onSubmit={async (values) => {
-            const targetNode = modalState.nodeId ? normalizeNodeId(modalState.nodeId) : undefined;
+            const targetNode = normalizeNodeId(modalState.nodeId ?? createModalNodeId);
             if (modalState.mode === 'edit' && modalState.task) {
               return updateTask(
                 modalState.task.id,

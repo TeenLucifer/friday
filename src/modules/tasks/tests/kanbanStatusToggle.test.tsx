@@ -314,7 +314,7 @@ test('KanbanBoard renders ultra-minimal 3-element project cards without card sel
   assert.ok(screen.getByTestId('kanban-archived-card-proj-legacy-done'));
   fireEvent.click(screen.getByRole('button', { name: '取消归档「历史归档项目」' }));
   await waitFor(() => {
-    assert.deepEqual(mockTasksContext.updateTask.mock.calls[0], ['proj-arch', { status: 'in_progress' }]);
+    assert.deepEqual(mockTasksContext.updateTask.mock.calls[0], ['proj-arch', { status: 'in_progress' }, 'local']);
   });
 });
 

@@ -10,13 +10,13 @@ vi.mock('@/shared/api', () => ({ api: { assets: { uploadImages: upload } }, read
 const file = () => new File(['image'], 'screenshot.png', { type: 'image/png' });
 const response = (path = 'C:/Users/admin/.cloudcli/assets/screenshot.png') => ({ ok: true, json: async () => ({ images: [{ path }] }) });
 
-function setup(enabled = true, provider?: 'codex' | 'claude' | 'agy') {
+function setup(enabled = true, provider?: 'codex' | 'claude' | 'agy', nodeId?: string) {
   const container = document.createElement('div');
   document.body.appendChild(container);
   const paste = vi.fn();
   const terminalRef = { current: { paste, focus: vi.fn() } as unknown as Terminal | null };
   const wsRef = { current: { readyState: WebSocket.OPEN } as WebSocket | null };
-  const hook = renderHook(() => useShellImages({ containerRef: { current: container }, terminalRef, wsRef, enabled, provider }));
+  const hook = renderHook(() => useShellImages({ containerRef: { current: container }, terminalRef, wsRef, enabled, provider, nodeId }));
   return { ...hook, container, terminalRef, wsRef, paste };
 }
 
@@ -106,4 +106,12 @@ test('formats AGY pasted images as @path mentions and falls back to clipboardDat
   act(() => { container.dispatchEvent(event); });
   await waitFor(() => expect(paste).toHaveBeenCalledOnce());
   expect(paste.mock.calls).toEqual([['@C:/Users/admin/.cloudcli/assets/screenshot.png ']]);
+});
+
+test('forwards remote nodeId to api.assets.uploadImages so remote terminal screenshots upload to the target machine', async () => {
+  const { result, paste } = setup(true, 'claude', 'node-win-42');
+  await act(async () => { await result.current.uploadImages([file()]); });
+  expect(upload).toHaveBeenCalledOnce();
+  expect(upload.mock.calls[0][1]).toBe('node-win-42');
+  expect(paste).toHaveBeenCalledOnce();
 });

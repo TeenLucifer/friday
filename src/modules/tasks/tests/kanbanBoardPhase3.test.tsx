@@ -638,10 +638,10 @@ test('TaskDetailDrawer uses FridaySelect everywhere, normalizes 添加成员 cop
   assert.ok(screen.getByTestId('drawer-status-select-option-archived'));
   assert.equal(screen.queryByTestId('drawer-status-select-option-done'), null);
   fireEvent.click(screen.getByTestId('drawer-status-select-option-in_review'));
-  assert.deepEqual(mockTasksContext.updateTaskStatus.mock.calls[0], ['proj-alpha', 'in_review']);
+  assert.deepEqual(mockTasksContext.updateTaskStatus.mock.calls[0], ['proj-alpha', 'in_review', 'local']);
 
   selectFridayOption('drawer-priority-select', 'high');
-  assert.deepEqual(mockTasksContext.updateTask.mock.calls[0], ['proj-alpha', { priority: 'high' }]);
+  assert.deepEqual(mockTasksContext.updateTask.mock.calls[0], ['proj-alpha', { priority: 'high' }, 'local']);
 
   // Wait for members & agents load, verify PM + real role badges on bound members (PM shows both PM + agent.role; non-PM shows agent.role),
   // then test one-click "添加成员" (auto-opened FridaySelect, NO role dropdown, NO confirm button).
@@ -715,15 +715,15 @@ test('TaskDetailDrawer uses FridaySelect everywhere, normalizes 添加成员 cop
   fireEvent.change(screen.getByLabelText('编辑任务描述'), { target: { value: '更新后的验收标准' } });
   fireEvent.click(within(descSection).getByRole('button', { name: '保存描述' }));
   await waitFor(() => {
-    assert.deepEqual(mockTasksContext.updateTask.mock.calls.at(-1), ['proj-alpha', { description: '更新后的验收标准' }]);
+    assert.deepEqual(mockTasksContext.updateTask.mock.calls.at(-1), ['proj-alpha', { description: '更新后的验收标准' }, 'local']);
   });
 
   // Subtask status & assignee dropdowns use FridaySelect.
   selectFridayOption('drawer-subtask-status-sub-1', 'in_progress');
-  assert.deepEqual(mockTasksContext.updateTaskStatus.mock.calls.at(-1), ['sub-1', 'in_progress']);
+  assert.deepEqual(mockTasksContext.updateTaskStatus.mock.calls.at(-1), ['sub-1', 'in_progress', 'local']);
 
   selectFridayOption('drawer-subtask-assignee-sub-1', 'agent-qa');
-  assert.deepEqual(mockTasksContext.updateTask.mock.calls.at(-1), ['sub-1', { assigneeAgentId: 'agent-qa' }]);
+  assert.deepEqual(mockTasksContext.updateTask.mock.calls.at(-1), ['sub-1', { assigneeAgentId: 'agent-qa' }, 'local']);
 
   // Inline "+ 添加子任务" creates a new subtask under proj-alpha.
   fireEvent.change(screen.getByLabelText('新子任务标题'), { target: { value: '补齐抽屉文档入口' } });
@@ -737,6 +737,7 @@ test('TaskDetailDrawer uses FridaySelect everywhere, normalizes 添加成员 cop
         repos: ['claudecodeui'],
         assigneeAgentId: null,
       },
+      'local',
     ]);
   });
 
@@ -744,7 +745,7 @@ test('TaskDetailDrawer uses FridaySelect everywhere, normalizes 添加成员 cop
   fireEvent.click(screen.getByTestId('drawer-edit-repos-toggle'));
   fireEvent.click(screen.getByTestId('drawer-repo-option-claudecodeui'));
   await waitFor(() => {
-    assert.deepEqual(mockTasksContext.updateTask.mock.calls.at(-1), ['proj-alpha', { repos: [] }]);
+    assert.deepEqual(mockTasksContext.updateTask.mock.calls.at(-1), ['proj-alpha', { repos: [] }, 'local']);
   });
 
   // Project docs dynamically render real root files (README.md first, then sorted; excludes task.yaml, sandbox/*, non-existent SUMMARY.md, and legacy AGENTS.md on normal projects).
@@ -807,7 +808,7 @@ test('TaskDetailDrawer confirms project deletion via useTasks().deleteTask and c
   fireEvent.click(screen.getByTestId('drawer-delete-confirm-btn'));
 
   await waitFor(() => {
-    assert.deepEqual(mockTasksContext.deleteTask.mock.calls, [['proj-del']]);
+    assert.deepEqual(mockTasksContext.deleteTask.mock.calls, [['proj-del', 'local']]);
     assert.equal(Boolean(screen.queryByTestId('task-detail-drawer')), false);
   });
 });

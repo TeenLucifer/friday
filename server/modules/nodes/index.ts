@@ -46,6 +46,7 @@ export type {
   CreateRemoteNodeInput,
   NodeProbeResult,
   NodesService,
+  NodeStatusChangedEvent,
   NodeTestInput,
   PeerHandshakeInput,
   PeerHandshakeResult,

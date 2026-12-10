@@ -19,7 +19,7 @@ import { KanbanBoard, useTasks } from '@/modules/tasks';
 import type { TerminalFileLinkTarget } from '@/modules/shell';
 import WorkspaceErrorBoundary from '@/modules/project-workspace/WorkspaceErrorBoundary';
 import WorkspaceTerminal from '@/modules/project-workspace/WorkspaceTerminal';
-import { formatPlatformBadge, isRemoteNodeId, KANBAN_PANEL_ID, normalizeNodeId } from '@/shared/nodeRouting';
+import { formatPlatformBadge, isRemoteNodeId, KANBAN_PANEL_ID, LOCAL_NODE_ID, normalizeNodeId } from '@/shared/nodeRouting';
 import type { CodeEditorFile, LLMProvider, Project, ProjectSession, WorkbenchNodeInfo } from '@/shared/types';
 import {
   AppContextMenu,
@@ -621,7 +621,7 @@ function PlainShellNodePane({
 /** Dockview content renderer for interactive Agent CLI and plain shell terminals. */
 export function TerminalDockPanel({ api, params }: IDockviewPanelProps<TerminalDockParams>) {
   const { getNodeSnapshot } = useTasks();
-  const { nodes } = useNodes();
+  const { nodes, onlineNodes, isLoading: isNodesLoading } = useNodes();
   // Tracks whether this tab is the visible active panel in its dock group so focus stays scoped.
   const [isActive, setIsActive] = useState(() => api.isActive && api.isVisible);
 
@@ -640,6 +640,32 @@ export function TerminalDockPanel({ api, params }: IDockviewPanelProps<TerminalD
   const panelNodeId = normalizeNodeId(params.nodeId);
   const [activeShellNodeId, setActiveShellNodeId] = useState<string>(panelNodeId);
   const [mountedShellNodes, setMountedShellNodes] = useState<string[]>(() => [panelNodeId]);
+
+  const onlineNodeIdSet = useMemo(() => {
+    const source = Array.isArray(onlineNodes)
+      ? onlineNodes
+      : nodes.filter(
+          (node) => node.isLocal || normalizeNodeId(node.id) === LOCAL_NODE_ID || node.status === 'online',
+        );
+    const ids = new Set<string>([LOCAL_NODE_ID]);
+    for (const node of source) {
+      if (node.isLocal || normalizeNodeId(node.id) === LOCAL_NODE_ID || node.status === 'online') {
+        ids.add(normalizeNodeId(node.id));
+      }
+    }
+    return ids;
+  }, [nodes, onlineNodes]);
+
+  useEffect(() => {
+    if (!isPlainShell || isNodesLoading) return;
+    if (!isRemoteNodeId(activeShellNodeId)) return;
+    if (onlineNodeIdSet.has(activeShellNodeId)) return;
+    setActiveShellNodeId(LOCAL_NODE_ID);
+    setMountedShellNodes((prev) => {
+      const remaining = prev.filter((nid) => !isRemoteNodeId(nid) || onlineNodeIdSet.has(nid));
+      return remaining.includes(LOCAL_NODE_ID) ? remaining : [LOCAL_NODE_ID, ...remaining];
+    });
+  }, [activeShellNodeId, isNodesLoading, isPlainShell, onlineNodeIdSet]);
 
   const handleSwitchShellNode = useCallback((nextNodeId: string) => {
     const normalized = normalizeNodeId(nextNodeId);
@@ -1038,11 +1064,21 @@ const PIXELATED_IMG_STYLE: CSSProperties = {
   imageRendering: 'pixelated',
 };
 
+export function getQuickJumpShortcutLabel(platformHint?: string): string {
+  const source = platformHint !== undefined
+    ? platformHint
+    : typeof navigator !== 'undefined'
+      ? `${navigator.platform || ''} ${navigator.userAgent || ''}`
+      : '';
+  return /mac|iphone|ipad|ipod/i.test(source) ? '⌘K' : 'Ctrl+K';
+}
+
 /** Default FRIDAY dark-silver pixel-art home canvas shown on fresh boot and when all dock tabs are closed. */
 export function DockWatermark(_props: IWatermarkPanelProps) {
   const { openKanban, openGroupChat } = useContext(DockActionsContext);
   const { nodes } = useNodes();
   const statusLabel = formatHomeOnlineStatus(nodes);
+  const quickJumpShortcut = getQuickJumpShortcutLabel();
 
   return (
     <div
@@ -1166,7 +1202,7 @@ export function DockWatermark(_props: IWatermarkPanelProps) {
           </span>
           <span aria-hidden="true">·</span>
           <span>
-            <kbd className="font-mono text-[10px] text-muted-foreground/75">⌘K</kbd> 快速跳转
+            <kbd className="font-mono text-[10px] text-muted-foreground/75">{quickJumpShortcut}</kbd> 快速跳转
           </span>
         </div>
       </div>
