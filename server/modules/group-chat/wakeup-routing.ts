@@ -100,6 +100,7 @@ export function shouldWakeGroupOwner(
     origin?: 'local' | 'upstream' | 'downstream';
     assignedNodeIdOnHub?: string | null;
     localCoordinatorAgentIds?: ReadonlySet<string> | ReadonlyArray<string>;
+    mentionsNormalizedToLocal?: boolean;
   },
 ): boolean {
   if (message.channelId && message.channelId !== MAIN_GROUP_CHANNEL_ID) return false;
@@ -130,6 +131,7 @@ type MentionPerspectiveContext = {
   assignedNodeIdOnHub: string | null;
   channelIsNodeLocalPerspective: boolean;
   messageNodeId?: string | null;
+  mentionsNormalizedToLocal?: boolean;
 };
 
 /**
@@ -143,6 +145,22 @@ function resolveMentionNodeInChannelPerspective(
   const target = mentionNodeId.trim().toLowerCase();
   const assigned = ctx.assignedNodeIdOnHub?.trim() || '';
   const assignedLower = assigned.toLowerCase();
+
+  if (ctx.mentionsNormalizedToLocal) {
+    if (ctx.channelIsNodeLocalPerspective) {
+      if (target === LOCAL_NODE_ID || (assignedLower && target === assignedLower)) {
+        return LOCAL_NODE_ID;
+      }
+      return mentionNodeId.trim();
+    }
+    if (target === LOCAL_NODE_ID || (assignedLower && target === assignedLower)) {
+      return assigned || LOCAL_NODE_ID;
+    }
+    if (target === 'hub') {
+      return LOCAL_NODE_ID;
+    }
+    return mentionNodeId.trim();
+  }
 
   if (ctx.origin === 'downstream') {
     // Downstream messages arrive from Hub where `'local'` / `'hub'` denote Hub and `assigned` denotes THIS node.
@@ -244,8 +262,17 @@ export function resolveDmWakeTargets(options: {
   assignedNodeIdOnHub: string | null;
   targetNodeId?: string;
   targetSessionId?: string;
+  mentionsNormalizedToLocal?: boolean;
 }): DmWakeTarget[] {
-  const { message, channel, origin, assignedNodeIdOnHub, targetNodeId, targetSessionId } = options;
+  const {
+    message,
+    channel,
+    origin,
+    assignedNodeIdOnHub,
+    targetNodeId,
+    targetSessionId,
+    mentionsNormalizedToLocal,
+  } = options;
   if (channel.kind !== 'dm') return [];
   if (message.senderType === 'system') return [];
 
@@ -325,6 +352,7 @@ export function resolveDmWakeTargets(options: {
         assignedNodeIdOnHub,
         channelIsNodeLocalPerspective,
         messageNodeId: message.nodeId,
+        mentionsNormalizedToLocal,
       };
       const explicitlyMentioned = allAgentParticipants.filter((p) =>
         structuredTargets.some((parsed) => participantMatchesStructuredMention(p, parsed, mentionCtx)),
@@ -416,10 +444,20 @@ export function resolveProjectGroupWakeTargets(options: {
   origin: 'local' | 'upstream' | 'downstream';
   assignedNodeIdOnHub: string | null;
   targetNodeId?: string;
+  mentionsNormalizedToLocal?: boolean;
   resolveAgentSessionId?: (agentId: string) => string | null | undefined;
   hasLocalAgent?: (agentId: string) => boolean;
 }): DmWakeTarget[] {
-  const { message, channel, origin, assignedNodeIdOnHub, targetNodeId, resolveAgentSessionId, hasLocalAgent } = options;
+  const {
+    message,
+    channel,
+    origin,
+    assignedNodeIdOnHub,
+    targetNodeId,
+    mentionsNormalizedToLocal,
+    resolveAgentSessionId,
+    hasLocalAgent,
+  } = options;
   if (!isProjectGroupChannelId(channel.id)) return [];
   if (message.senderType === 'system') return [];
 
@@ -503,6 +541,7 @@ export function resolveProjectGroupWakeTargets(options: {
     assignedNodeIdOnHub,
     channelIsNodeLocalPerspective,
     messageNodeId: message.nodeId,
+    mentionsNormalizedToLocal,
   };
 
   let selectedParticipants: Array<GroupChannelParticipant & { taskId: string }> = [];
@@ -597,10 +636,18 @@ export async function resolveMainGroupUserMentionTargets(options: {
   message: GroupMessageRecord;
   origin: 'local' | 'upstream' | 'downstream';
   assignedNodeIdOnHub: string | null;
+  mentionsNormalizedToLocal?: boolean;
   listLocalMembers: GroupChatService['listLocalMembers'];
   listLocalAgents?: () => WakeupRoutingAgentRecord[];
 }): Promise<DmWakeTarget[]> {
-  const { message, origin, assignedNodeIdOnHub, listLocalMembers, listLocalAgents } = options;
+  const {
+    message,
+    origin,
+    assignedNodeIdOnHub,
+    mentionsNormalizedToLocal,
+    listLocalMembers,
+    listLocalAgents,
+  } = options;
   if ((message.channelId || MAIN_GROUP_CHANNEL_ID) !== MAIN_GROUP_CHANNEL_ID) return [];
   if (message.senderType !== 'user') return [];
 
@@ -692,7 +739,7 @@ export async function resolveMainGroupUserMentionTargets(options: {
   };
 
   for (const parsed of parsedMentions) {
-    if (!isMainGroupNodeOwnedLocally(parsed.nodeId, origin, assignedNodeIdOnHub)) {
+    if (!isMainGroupNodeOwnedLocally(parsed.nodeId, origin, assignedNodeIdOnHub, { mentionsNormalizedToLocal })) {
       continue;
     }
 
@@ -775,9 +822,10 @@ export function resolveMainGroupOwnerMentionTargets(options: {
   message: GroupMessageRecord;
   origin: 'local' | 'upstream' | 'downstream';
   assignedNodeIdOnHub: string | null;
+  mentionsNormalizedToLocal?: boolean;
   listLocalAgents?: () => WakeupRoutingAgentRecord[];
 }): DmWakeTarget[] {
-  const { message, origin, assignedNodeIdOnHub, listLocalAgents } = options;
+  const { message, origin, assignedNodeIdOnHub, mentionsNormalizedToLocal, listLocalAgents } = options;
   if ((message.channelId || MAIN_GROUP_CHANNEL_ID) !== MAIN_GROUP_CHANNEL_ID) return [];
   if (message.senderType === 'user') return [];
 
@@ -825,7 +873,7 @@ export function resolveMainGroupOwnerMentionTargets(options: {
   };
 
   for (const parsed of parsedMentions) {
-    if (!isMainGroupNodeOwnedLocally(parsed.nodeId, origin, assignedNodeIdOnHub)) {
+    if (!isMainGroupNodeOwnedLocally(parsed.nodeId, origin, assignedNodeIdOnHub, { mentionsNormalizedToLocal })) {
       continue;
     }
     if (parsed.kind === 'agent') {

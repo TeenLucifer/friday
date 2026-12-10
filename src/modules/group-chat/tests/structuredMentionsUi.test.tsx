@@ -667,3 +667,108 @@ test('GroupChatMessageCard renders structured mention badges above body without 
   assert.equal(screen.queryByTestId('group-message-mentions-8802'), null);
   assert.ok(screen.getByText('@星期五 历史消息正文原样展示'));
 });
+
+test('GroupChatMessageCard falls back unrewritten local mention in historical remote message to sourceNodeId without hijacking real local mentions', () => {
+  const agentAvatarIndex = buildAgentAvatarIndex([
+    {
+      id: 'friday-mac',
+      name: '星期五 · high',
+      role: '总控',
+      nodeId: 'local',
+      nodeName: 'Dev MacBook',
+      sessionId: 'mac-friday-sess',
+      avatarPokemonId: 493,
+    },
+    {
+      id: 'task-20261202022435-c61a1c',
+      name: 'Win 算法 4 号',
+      role: '算法工程师',
+      nodeId: 'node-win',
+      nodeName: 'DESKTOP-WIN',
+      avatarPokemonId: 383,
+    },
+  ]);
+
+  const historicalInlineMessage: GroupMessage = {
+    id: 8804,
+    msgUid: 'uid-8804',
+    channelId: 'global',
+    senderType: 'member',
+    senderName: 'Win 验收 1 号',
+    nodeId: 'node-win',
+    nodeName: 'DESKTOP-WIN',
+    taskId: 'proj-win',
+    taskTitle: 'Win 验收',
+    sessionId: 'win-qa-sess',
+    provider: 'codex',
+    kind: 'chat',
+    background: null,
+    conclusion: null,
+    content: '请 @Win 算法 4 号 复核，顺便抄送 @星期五 · high',
+    artifacts: [],
+    mentions: ['agent:local:task-20261202022435-c61a1c', 'agent:local:friday-mac'],
+    needsUserAttention: false,
+    createdAt: '2026-12-10T03:50:00.000Z',
+  };
+
+  const historicalStripMessage: GroupMessage = {
+    ...historicalInlineMessage,
+    id: 8805,
+    msgUid: 'uid-8805',
+    content: '验收已完成，请查收',
+    mentions: ['agent:local:task-20261202022435-c61a1c'],
+  };
+
+  render(
+    <>
+      <GroupChatMessageCard
+        message={historicalInlineMessage}
+        mentionContext={{
+          members: PEER_MEMBERS,
+          nodes: PEER_NODES,
+          agentAvatarIndex,
+        }}
+        onOpenArtifact={() => undefined}
+      />
+      <GroupChatMessageCard
+        message={historicalStripMessage}
+        mentionContext={{
+          members: PEER_MEMBERS,
+          nodes: PEER_NODES,
+          agentAvatarIndex,
+        }}
+        onOpenArtifact={() => undefined}
+      />
+    </>,
+  );
+
+  // Unrewritten remote mention (`agent:local:task-...` from `node-win`) resolves via `message.nodeId`
+  // to `@Win 算法 4 号 · WIN` and renders in-place inline inside the message body.
+  const remoteInlinePill = screen.getByTestId(
+    'group-message-inline-mention-agent:local:task-20261202022435-c61a1c',
+  );
+  assert.ok(remoteInlinePill.textContent?.includes('@Win 算法 4 号'));
+  assert.ok(remoteInlinePill.textContent?.includes('WIN'));
+  assert.equal(remoteInlinePill.textContent?.includes('MAC'), false);
+  assert.equal(remoteInlinePill.textContent?.includes('task-20261202022435-c61a1c'), false);
+
+  // Valid local mention on the same remote message is NOT hijacked by `sourceNodeId`.
+  const localInlinePill = screen.getByTestId(
+    'group-message-inline-mention-agent:local:friday-mac',
+  );
+  assert.ok(localInlinePill.textContent?.includes('@星期五 · high'));
+  assert.ok(localInlinePill.textContent?.includes('MAC'));
+  assert.equal(localInlinePill.textContent?.includes('WIN'), false);
+
+  // Both mentions matched inline, so no redundant fallback top mention strip is rendered.
+  assert.equal(screen.queryByTestId('group-message-mentions-8804'), null);
+
+  // When the historical remote body does not include `@Win 算法 4 号`, fallback badge strip also shows `@Win 算法 4 号 · WIN`.
+  const fallbackStrip = screen.getByTestId('group-message-mentions-8805');
+  const fallbackBadge = within(fallbackStrip).getByTestId(
+    'group-message-mention-badge-agent:local:task-20261202022435-c61a1c',
+  );
+  assert.ok(fallbackBadge.textContent?.includes('@Win 算法 4 号'));
+  assert.ok(fallbackBadge.textContent?.includes('WIN'));
+  assert.equal(fallbackBadge.textContent?.includes('MAC'), false);
+});

@@ -9,6 +9,7 @@ import Database from 'better-sqlite3';
 import { WebSocket, WebSocketServer } from 'ws';
 
 import { createGroupChatRepository } from '@/modules/database/index.js';
+import { rewriteMentionNodePerspective } from '@/modules/group-chat/group-chat.sync.js';
 import {
   buildNodeSyncCursorId,
   buildRemoteGroupSyncWsUrl,
@@ -3055,6 +3056,168 @@ describe('group-chat multi-node /ws/group-sync', () => {
       await serverB.close().catch(() => undefined);
       storeA.db.close();
       storeB.db.close();
+    }
+  });
+
+  it('rewrites structured mention node perspectives cleanly across Win <-> Mac upstream & downstream sync while preserving user:local and all', async () => {
+    // 1. Pure unit tests on `rewriteMentionNodePerspective` (single-pass swap, no double-rewrite).
+    assert.equal(
+      rewriteMentionNodePerspective('agent:local:win-4', { localAsNodeId: 'node-win', nodeIdAsLocal: 'node-mac' }),
+      'agent:node-win:win-4',
+    );
+    assert.equal(
+      rewriteMentionNodePerspective('agent:node-mac:mac-1', { localAsNodeId: 'node-win', nodeIdAsLocal: 'node-mac' }),
+      'agent:local:mac-1',
+    );
+    assert.equal(
+      rewriteMentionNodePerspective('agent:node-win:win-4', { localAsNodeId: 'node-mac', nodeIdAsLocal: 'node-win' }),
+      'agent:local:win-4',
+    );
+    assert.equal(
+      rewriteMentionNodePerspective('session:local:proj-a:sess-1', { localAsNodeId: 'node-win', nodeIdAsLocal: 'node-mac' }),
+      'session:node-win:proj-a:sess-1',
+    );
+    assert.equal(
+      rewriteMentionNodePerspective('session:node-win:proj-a:sess-1', { localAsNodeId: 'node-mac', nodeIdAsLocal: 'node-win' }),
+      'session:local:proj-a:sess-1',
+    );
+    assert.equal(
+      rewriteMentionNodePerspective('task:local:proj-a', { localAsNodeId: 'node-win', nodeIdAsLocal: 'node-mac' }),
+      'task:node-win:proj-a',
+    );
+    assert.equal(
+      rewriteMentionNodePerspective('task:node-win:proj-a', { localAsNodeId: 'node-mac', nodeIdAsLocal: 'node-win' }),
+      'task:local:proj-a',
+    );
+    assert.equal(
+      rewriteMentionNodePerspective('agent:node-linux:linux-1', { localAsNodeId: 'node-win', nodeIdAsLocal: 'node-mac' }),
+      'agent:node-linux:linux-1',
+    );
+    assert.equal(
+      rewriteMentionNodePerspective('user:local', { localAsNodeId: 'node-win', nodeIdAsLocal: 'node-mac' }),
+      'user:local',
+    );
+    assert.equal(
+      rewriteMentionNodePerspective('all', { localAsNodeId: 'node-win', nodeIdAsLocal: 'node-mac' }),
+      'all',
+    );
+
+    // 2. Real `/ws/group-sync` bidirectional integration test (Win -> Mac upstream & Mac -> Win downstream).
+    const macStore = createMemoryRepo();
+    const winStore = createMemoryRepo();
+    const macService = createGroupChatService({
+      repository: macStore.repository,
+      getNodeName: () => 'Mac-Peer',
+    });
+    const winService = createGroupChatService({
+      repository: winStore.repository,
+      getNodeName: () => 'Win-Peer',
+    });
+
+    const winSync = createGroupChatSyncManager({
+      groupChatService: winService,
+      getSelfPeerId: () => 'node-win',
+    });
+    const winServer = await startNodeSyncServer({
+      expectedToken: 'sync-mention-perspective-token',
+      onSyncSocket: (ws) => winSync.handleSyncConnection(ws),
+    });
+
+    const winRemoteNode: StoredRemoteNode = {
+      id: 'node-win',
+      peerId: 'node-win',
+      name: 'Win-Peer',
+      url: winServer.baseUrl,
+      token: 'sync-mention-perspective-token',
+      insecureTls: false,
+      createdAt: '2026-12-10T00:00:00.000Z',
+      updatedAt: '2026-12-10T00:00:00.000Z',
+    };
+
+    const macSync = createGroupChatSyncManager({
+      groupChatService: macService,
+      getSelfPeerId: () => 'node-mac',
+      nodesService: {
+        getSelfId: () => 'node-mac',
+        listStoredRemoteNodes: () => [winRemoteNode],
+        onNodesChanged: () => () => undefined,
+      },
+      initialBackoffMs: 50,
+      maxBackoffMs: 200,
+    });
+
+    try {
+      macSync.start();
+      await waitForCondition(
+        () =>
+          macSync.getSyncStatuses()[0]?.state === 'connected'
+          && winService.getAssignedNodeIdOnHub() === 'node-win',
+      );
+
+      // 2a. Win -> Mac upstream: Win mentions local `win-4`, remote `mac-1`, `session`, `task`, `user:local`, `all`.
+      await winService.sendMessage({
+        taskId: 'win-qa-1',
+        senderName: 'Win 验收 1 号',
+        content: '@Win 算法 4 号 请复核，抄送 Mac 与全员',
+        mentions: [
+          'agent:local:win-4',
+          'agent:node-mac:mac-1',
+          'session:local:proj-win:sess-4',
+          'task:local:proj-win',
+          'user:local',
+          'all',
+        ],
+      });
+
+      await waitForCondition(() =>
+        macService.readMessages({ limit: 10 }).messages.some((m) => m.content.includes('@Win 算法 4 号')),
+      );
+      const macUpstreamMsg = macService
+        .readMessages({ limit: 10 })
+        .messages.find((m) => m.content.includes('@Win 算法 4 号'))!;
+      assert.deepEqual(macUpstreamMsg.mentions, [
+        'agent:node-win:win-4',
+        'agent:local:mac-1',
+        'session:node-win:proj-win:sess-4',
+        'task:node-win:proj-win',
+        'user:local',
+        'all',
+      ]);
+
+      // 2b. Mac -> Win downstream: Mac mentions remote `win-4`, local `mac-1`, `session`, `task`, `user:local`, `all`.
+      await macService.sendMessage({
+        senderType: 'user',
+        content: '@Win 算法 4 号 和 @Mac 1 号 同步进度',
+        mentions: [
+          'agent:node-win:win-4',
+          'agent:local:mac-1',
+          'session:node-win:proj-win:sess-4',
+          'task:node-win:proj-win',
+          'user:local',
+          'all',
+        ],
+      });
+
+      await waitForCondition(() =>
+        winService.readMessages({ limit: 10 }).messages.some((m) => m.content.includes('同步进度')),
+      );
+      const winDownstreamMsg = winService
+        .readMessages({ limit: 10 })
+        .messages.find((m) => m.content.includes('同步进度'))!;
+      assert.deepEqual(winDownstreamMsg.mentions, [
+        'agent:local:win-4',
+        'agent:node-mac:mac-1',
+        'session:local:proj-win:sess-4',
+        'task:local:proj-win',
+        'user:local',
+        'all',
+      ]);
+    } finally {
+      macSync.stop();
+      winSync.stop();
+      await winServer.close().catch(() => undefined);
+      macStore.db.close();
+      winStore.db.close();
     }
   });
 });

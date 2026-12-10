@@ -32,6 +32,8 @@ export type ResolveStructuredMentionContext = {
   agentAvatarIndex?: AgentAvatarIndex | null;
   nodes?: readonly GroupMemberNodeStatus[];
   userDisplayName?: string | null;
+  /** Optional sender node ID of the message being rendered; enables fallback lookup for historical unsynced remote mentions whose `nodeId` stayed `'local'`. */
+  sourceNodeId?: string | null;
 };
 
 export type ResolvedStructuredMentionBadge = {
@@ -306,61 +308,92 @@ export function resolveStructuredMentionBadge(
   const nodes = context.nodes ?? [];
   const agentAvatarIndex = context.agentAvatarIndex;
 
-  let matchedMember: GroupMemberRecord | undefined;
-  let matchedParticipant: ParticipantWithAgentMeta | undefined;
-  let authMeta: AuthoritativeAgentMeta | null = null;
-
-  if (parsed.kind === 'agent') {
-    authMeta = lookupAuthoritativeAgentMeta(
-      { nodeId: parsed.nodeId, agentId: parsed.agentId },
+  const lookupForNode = (targetNodeId: string): {
+    authMeta: AuthoritativeAgentMeta | null;
+    matchedMember: GroupMemberRecord | undefined;
+    matchedParticipant: ParticipantWithAgentMeta | undefined;
+  } => {
+    if (parsed.kind === 'agent') {
+      const nextAuthMeta = lookupAuthoritativeAgentMeta(
+        { nodeId: targetNodeId, agentId: parsed.agentId },
+        agentAvatarIndex,
+      );
+      const nextParticipant = participants.find((p) => {
+        if (p.kind === 'user') return false;
+        const pm = p as ParticipantWithAgentMeta;
+        return normalizeNodeId(p.nodeId) === targetNodeId
+          && (pm.agentId?.trim() === parsed.agentId
+            || (parsed.agentId === COORDINATOR_TASK_ID && (p.kind === 'owner' || p.taskId === COORDINATOR_TASK_ID)));
+      }) as ParticipantWithAgentMeta | undefined;
+      const expectedMentionId = `agent:${targetNodeId}:${parsed.agentId}`;
+      const nextMember = members.find((m) =>
+        normalizeNodeId(m.nodeId) === targetNodeId
+        && (m.agentId?.trim() === parsed.agentId
+          || m.mentionId?.trim() === expectedMentionId
+          || (targetNodeId === parsed.nodeId && m.mentionId?.trim() === parsed.raw)
+          || (nextAuthMeta?.sessionId && m.sessionId?.trim() === nextAuthMeta.sessionId)
+          || (parsed.agentId === COORDINATOR_TASK_ID && (m.role === 'owner' || m.taskId === COORDINATOR_TASK_ID))),
+      );
+      return { authMeta: nextAuthMeta, matchedMember: nextMember, matchedParticipant: nextParticipant };
+    }
+    if (parsed.kind === 'session') {
+      const nextAuthMeta = lookupAuthoritativeAgentMeta(
+        { nodeId: targetNodeId, taskId: parsed.taskId, sessionId: parsed.sessionId },
+        agentAvatarIndex,
+      );
+      const nextMember = members.find(
+        (m) =>
+          normalizeNodeId(m.nodeId) === targetNodeId
+          && m.taskId === parsed.taskId
+          && (m.sessionId?.trim() || '') === parsed.sessionId,
+      );
+      const nextParticipant = participants.find(
+        (p) =>
+          p.kind !== 'user'
+          && normalizeNodeId(p.nodeId) === targetNodeId
+          && p.taskId === parsed.taskId
+          && (p.sessionId?.trim() || '') === parsed.sessionId,
+      ) as ParticipantWithAgentMeta | undefined;
+      return { authMeta: nextAuthMeta, matchedMember: nextMember, matchedParticipant: nextParticipant };
+    }
+    const nextAuthMeta = lookupAuthoritativeAgentMeta(
+      { nodeId: targetNodeId, taskId: parsed.taskId },
       agentAvatarIndex,
     );
-    matchedParticipant = participants.find((p) => {
-      if (p.kind === 'user') return false;
-      const pm = p as ParticipantWithAgentMeta;
-      return normalizeNodeId(p.nodeId) === parsed.nodeId
-        && (pm.agentId?.trim() === parsed.agentId
-          || (parsed.agentId === COORDINATOR_TASK_ID && (p.kind === 'owner' || p.taskId === COORDINATOR_TASK_ID)));
-    }) as ParticipantWithAgentMeta | undefined;
-    matchedMember = members.find((m) =>
-      normalizeNodeId(m.nodeId) === parsed.nodeId
-      && (m.agentId?.trim() === parsed.agentId
-        || m.mentionId?.trim() === parsed.raw
-        || (authMeta?.sessionId && m.sessionId?.trim() === authMeta.sessionId)
-        || (parsed.agentId === COORDINATOR_TASK_ID && (m.role === 'owner' || m.taskId === COORDINATOR_TASK_ID))),
+    const nextMember = members.find(
+      (m) => normalizeNodeId(m.nodeId) === targetNodeId && m.taskId === parsed.taskId,
     );
-  } else if (parsed.kind === 'session') {
-    authMeta = lookupAuthoritativeAgentMeta(
-      { nodeId: parsed.nodeId, taskId: parsed.taskId, sessionId: parsed.sessionId },
-      agentAvatarIndex,
-    );
-    matchedMember = members.find(
-      (m) =>
-        normalizeNodeId(m.nodeId) === parsed.nodeId
-        && m.taskId === parsed.taskId
-        && (m.sessionId?.trim() || '') === parsed.sessionId,
-    );
-    matchedParticipant = participants.find(
+    const nextParticipant = participants.find(
       (p) =>
         p.kind !== 'user'
-        && normalizeNodeId(p.nodeId) === parsed.nodeId
-        && p.taskId === parsed.taskId
-        && (p.sessionId?.trim() || '') === parsed.sessionId,
-    ) as ParticipantWithAgentMeta | undefined;
-  } else {
-    authMeta = lookupAuthoritativeAgentMeta(
-      { nodeId: parsed.nodeId, taskId: parsed.taskId },
-      agentAvatarIndex,
-    );
-    matchedMember = members.find(
-      (m) => normalizeNodeId(m.nodeId) === parsed.nodeId && m.taskId === parsed.taskId,
-    );
-    matchedParticipant = participants.find(
-      (p) =>
-        p.kind !== 'user'
-        && normalizeNodeId(p.nodeId) === parsed.nodeId
+        && normalizeNodeId(p.nodeId) === targetNodeId
         && p.taskId === parsed.taskId,
     ) as ParticipantWithAgentMeta | undefined;
+    return { authMeta: nextAuthMeta, matchedMember: nextMember, matchedParticipant: nextParticipant };
+  };
+
+  let effectiveNodeId = parsed.nodeId;
+  let { authMeta, matchedMember, matchedParticipant } = lookupForNode(parsed.nodeId);
+
+  // Historical fallback: if a synced remote message stored `local` from the sender's perspective
+  // and no matching local target exists, retry lookup on the message's `sourceNodeId`.
+  if (
+    parsed.nodeId === LOCAL_NODE_ID
+    && !authMeta
+    && !matchedMember
+    && !matchedParticipant
+    && context.sourceNodeId?.trim()
+  ) {
+    const fallbackNodeId = normalizeNodeId(context.sourceNodeId);
+    if (isRemoteNodeId(fallbackNodeId)) {
+      const remoteLookup = lookupForNode(fallbackNodeId);
+      if (remoteLookup.authMeta || remoteLookup.matchedMember || remoteLookup.matchedParticipant) {
+        effectiveNodeId = fallbackNodeId;
+        authMeta = remoteLookup.authMeta;
+        matchedMember = remoteLookup.matchedMember;
+        matchedParticipant = remoteLookup.matchedParticipant;
+      }
+    }
   }
 
   const isOwner = Boolean(
@@ -398,7 +431,7 @@ export function resolveStructuredMentionBadge(
         ));
 
   const rawNodeTag = resolveNodeMachineBadge(
-    parsed.nodeId,
+    effectiveNodeId,
     matchedMember?.nodeName || matchedParticipant?.nodeName || authMeta?.nodeName || null,
     nodes,
   );
@@ -406,7 +439,7 @@ export function resolveStructuredMentionBadge(
     || new Set(members.map((m) => normalizeNodeId(m.nodeId))).size > 1;
   const shouldShowNodeTag = Boolean(
     rawNodeTag
-    && (parsed.nodeId !== LOCAL_NODE_ID || hasMultipleNodes || isOwner),
+    && (effectiveNodeId !== LOCAL_NODE_ID || hasMultipleNodes || isOwner),
   );
 
   return {

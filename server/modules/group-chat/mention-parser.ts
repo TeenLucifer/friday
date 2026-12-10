@@ -201,10 +201,16 @@ export function isMainGroupNodeOwnedLocally(
   mentionNodeId: string,
   origin: 'local' | 'upstream' | 'downstream',
   assignedNodeIdOnHub?: string | null,
+  options?: { mentionsNormalizedToLocal?: boolean },
 ): boolean {
   const target = mentionNodeId.trim().toLowerCase();
   if (!target) return false;
   const assigned = assignedNodeIdOnHub?.trim().toLowerCase() || '';
+  if (options?.mentionsNormalizedToLocal) {
+    if (target === LOCAL_NODE_ID) return true;
+    if (assigned) return target === assigned;
+    return origin === 'upstream' && target === 'hub';
+  }
   if (origin === 'downstream') {
     return Boolean(assigned && target === assigned);
   }
@@ -241,11 +247,13 @@ export function messageMentionsLocalOwner(
     origin?: 'local' | 'upstream' | 'downstream';
     assignedNodeIdOnHub?: string | null;
     localCoordinatorAgentIds?: ReadonlySet<string> | ReadonlyArray<string>;
+    mentionsNormalizedToLocal?: boolean;
   },
 ): boolean {
   if (!Array.isArray(message.mentions) || message.mentions.length === 0) return false;
   const origin = options?.origin ?? 'local';
   const assignedNodeIdOnHub = options?.assignedNodeIdOnHub ?? null;
+  const mentionsNormalizedToLocal = options?.mentionsNormalizedToLocal;
   const coordIdsLower = new Set<string>([OWNER_TASK_ID]);
   if (options?.localCoordinatorAgentIds) {
     for (const id of options.localCoordinatorAgentIds) {
@@ -257,7 +265,7 @@ export function messageMentionsLocalOwner(
   for (const mention of message.mentions) {
     const parsed = parseStructuredMention(mention);
     if (!parsed || parsed.kind === 'all' || parsed.kind === 'user') continue;
-    if (!isMainGroupNodeOwnedLocally(parsed.nodeId, origin, assignedNodeIdOnHub)) continue;
+    if (!isMainGroupNodeOwnedLocally(parsed.nodeId, origin, assignedNodeIdOnHub, { mentionsNormalizedToLocal })) continue;
     if (parsed.kind === 'task' && parsed.taskId === OWNER_TASK_ID) {
       return true;
     }

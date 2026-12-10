@@ -165,6 +165,8 @@ export type GroupMessageOriginMeta = {
   targetNodeId?: string;
   targetSessionId?: string;
   channel?: GroupChannelRecord;
+  /** True when `message.mentions` has already been rewritten into this receiver's local node perspective. */
+  mentionsNormalizedToLocal?: boolean;
 };
 
 export type GroupChannelOriginMeta = {
@@ -190,6 +192,8 @@ export type IngestRemoteGroupMessageInput = {
   sourceNodeName?: string;
   targetNodeId?: string;
   targetSessionId?: string;
+  /** True when `message.mentions` has already been rewritten into this receiver's local node perspective. */
+  mentionsNormalizedToLocal?: boolean;
 };
 
 export type GroupWebSocketLike = {
@@ -2072,6 +2076,7 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
       ...(effectiveTargetNodeId ? { targetNodeId: effectiveTargetNodeId } : {}),
       ...(input.targetSessionId ? { targetSessionId: input.targetSessionId } : {}),
       ...(storedChannel ? { channel: storedChannel } : {}),
+      ...(input.mentionsNormalizedToLocal ? { mentionsNormalizedToLocal: true } : {}),
     });
   };
 

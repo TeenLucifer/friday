@@ -425,6 +425,7 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
         ...mentionContext,
         participants: mentionContext.participants ?? groupChatContext?.activeChannel?.participants,
         userDisplayName: mentionContext.userDisplayName ?? fallbackUserDisplayName,
+        sourceNodeId: mentionContext.sourceNodeId ?? message.nodeId,
       }
     : {
         members: groupChatContext?.members,
@@ -432,6 +433,7 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
         agentAvatarIndex: effectiveAgentAvatarIndex,
         nodes: groupChatContext?.memberNodes,
         userDisplayName: fallbackUserDisplayName,
+        sourceNodeId: message.nodeId,
       };
   const mentionBadges = resolvedMentions
     ?? resolveStructuredMentionBadges(message.mentions, effectiveMentionContext);

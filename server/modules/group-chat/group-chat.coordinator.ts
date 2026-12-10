@@ -1634,6 +1634,7 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
                 message,
                 origin: meta.origin,
                 assignedNodeIdOnHub: groupChatService.getAssignedNodeIdOnHub(),
+                mentionsNormalizedToLocal: meta.mentionsNormalizedToLocal,
                 listLocalAgents: safeListLocalAgents,
               });
               if (explicitOwners.length > 0) {
@@ -1667,6 +1668,7 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
               message,
               origin: meta.origin,
               assignedNodeIdOnHub: groupChatService.getAssignedNodeIdOnHub(),
+              mentionsNormalizedToLocal: meta.mentionsNormalizedToLocal,
               listLocalMembers: (opts) => groupChatService.listLocalMembers(opts),
               listLocalAgents: safeListLocalAgents,
             })
@@ -1683,6 +1685,7 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
             message,
             origin: meta.origin,
             assignedNodeIdOnHub: groupChatService.getAssignedNodeIdOnHub(),
+            mentionsNormalizedToLocal: meta.mentionsNormalizedToLocal,
             listLocalAgents: safeListLocalAgents,
           });
           if (ownerTargets.length > 0) {
@@ -1708,6 +1711,7 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
             origin: meta.origin,
             assignedNodeIdOnHub: groupChatService.getAssignedNodeIdOnHub(),
             targetNodeId: meta.targetNodeId,
+            mentionsNormalizedToLocal: meta.mentionsNormalizedToLocal,
             resolveAgentSessionId: (agentId) => safeGetAgent(agentId)?.sessionId ?? null,
             hasLocalAgent: (agentId) => Boolean(safeGetAgent(agentId)),
           });
@@ -1767,6 +1771,7 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
           assignedNodeIdOnHub: groupChatService.getAssignedNodeIdOnHub(),
           targetNodeId: meta.targetNodeId,
           targetSessionId: meta.targetSessionId,
+          mentionsNormalizedToLocal: meta.mentionsNormalizedToLocal,
         });
         if (targets.length === 0) {
           if (message.senderType === 'user' || message.senderType === 'owner') {

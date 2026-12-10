@@ -87,6 +87,7 @@ type InboundHubPeer = {
   ws: WebSocket;
   greeted: boolean;
   peerId?: string;
+  assignedNodeId?: string;
   hubNodeId?: string;
   hubNodeName?: string;
   capabilities: Set<string>;
@@ -126,6 +127,130 @@ export function buildRemoteGroupSyncWsUrl(baseUrl: string): string {
   const wsProtocol = parsed.protocol === 'https:' ? 'wss:' : 'ws:';
   const basePath = parsed.pathname.replace(/\/+$/, '');
   return `${wsProtocol}//${parsed.host}${basePath}/ws/group-sync`;
+}
+
+export type RewriteMentionNodePerspectiveOptions = {
+  /** Node ID that `'local'` in the source mention should be rewritten to (e.g. remote sender's nodeId). */
+  localAsNodeId?: string | null;
+  /** Node ID(s) representing the target/receiver machine that should be rewritten back to `'local'`. */
+  nodeIdAsLocal?: string | ReadonlyArray<string | null | undefined> | null;
+  /** Optional extra aliases (such as `'hub'` on upstream ingest) that should also be rewritten to `'local'`. */
+  aliasesAsLocal?: ReadonlyArray<string | null | undefined>;
+};
+
+/**
+ * Rewrites the `<nodeId>` segment of structured mention tokens across machine perspectives:
+ * - `agent:<nodeId>:<agentId>`
+ * - `session:<nodeId>:<taskId>:<sessionId>`
+ * - `task:<nodeId>:<taskId>`
+ *
+ * Preserves `user:local`, `all`, and any unrecognized tokens verbatim, and performs `'local'` <-> remote
+ * node swaps in a single pass so two-way mappings never double-rewrite.
+ */
+export function rewriteMentionNodePerspective(
+  mention: string,
+  options: RewriteMentionNodePerspectiveOptions,
+): string {
+  if (typeof mention !== 'string') return mention;
+  const trimmed = mention.trim();
+  if (!trimmed) return mention;
+  const lower = trimmed.toLowerCase();
+  if (lower === 'all' || lower === 'user:local') {
+    return mention;
+  }
+
+  const cleanLocalAs = options.localAsNodeId?.trim() || '';
+  const effectiveLocalAs = cleanLocalAs && cleanLocalAs.toLowerCase() !== LOCAL_NODE_ID ? cleanLocalAs : '';
+
+  const localAliasesLower = new Set<string>();
+  const addLocalAlias = (raw: string | null | undefined): void => {
+    if (typeof raw !== 'string') return;
+    const candidate = raw.trim().toLowerCase();
+    if (!candidate || candidate === LOCAL_NODE_ID) return;
+    localAliasesLower.add(candidate);
+  };
+  if (Array.isArray(options.nodeIdAsLocal)) {
+    for (const item of options.nodeIdAsLocal) {
+      addLocalAlias(item);
+    }
+  } else if (typeof options.nodeIdAsLocal === 'string') {
+    addLocalAlias(options.nodeIdAsLocal);
+  }
+  if (options.aliasesAsLocal) {
+    for (const alias of options.aliasesAsLocal) {
+      addLocalAlias(alias);
+    }
+  }
+
+  if (!effectiveLocalAs && localAliasesLower.size === 0) {
+    return mention;
+  }
+
+  const mapNodeId = (rawNodeId: string): string => {
+    const nodeLower = rawNodeId.trim().toLowerCase();
+    if (!nodeLower) return rawNodeId;
+    if (nodeLower === LOCAL_NODE_ID) {
+      return effectiveLocalAs || rawNodeId;
+    }
+    if (localAliasesLower.has(nodeLower)) {
+      return LOCAL_NODE_ID;
+    }
+    return rawNodeId;
+  };
+
+  if (lower.startsWith('agent:')) {
+    const rest = trimmed.slice('agent:'.length);
+    const splitIdx = rest.indexOf(':');
+    if (splitIdx <= 0 || splitIdx === rest.length - 1) return mention;
+    const rawNodeId = rest.slice(0, splitIdx);
+    const agentId = rest.slice(splitIdx + 1);
+    if (!agentId || agentId.includes(':')) return mention;
+    const nextNodeId = mapNodeId(rawNodeId);
+    return nextNodeId === rawNodeId ? mention : `agent:${nextNodeId}:${agentId}`;
+  }
+
+  if (lower.startsWith('session:')) {
+    const rest = trimmed.slice('session:'.length);
+    const firstColon = rest.indexOf(':');
+    if (firstColon <= 0) return mention;
+    const secondColon = rest.indexOf(':', firstColon + 1);
+    if (secondColon <= firstColon + 1 || secondColon === rest.length - 1) return mention;
+    const rawNodeId = rest.slice(0, firstColon);
+    const tail = rest.slice(firstColon + 1);
+    const nextNodeId = mapNodeId(rawNodeId);
+    return nextNodeId === rawNodeId ? mention : `session:${nextNodeId}:${tail}`;
+  }
+
+  if (lower.startsWith('task:')) {
+    const rest = trimmed.slice('task:'.length);
+    const splitIdx = rest.indexOf(':');
+    if (splitIdx <= 0 || splitIdx === rest.length - 1) return mention;
+    const rawNodeId = rest.slice(0, splitIdx);
+    const taskId = rest.slice(splitIdx + 1);
+    if (!taskId || taskId.includes(':')) return mention;
+    const nextNodeId = mapNodeId(rawNodeId);
+    return nextNodeId === rawNodeId ? mention : `task:${nextNodeId}:${taskId}`;
+  }
+
+  return mention;
+}
+
+function rewriteMessageMentionsForPerspective(
+  message: GroupMessageRecord,
+  options: RewriteMentionNodePerspectiveOptions,
+): GroupMessageRecord {
+  if (!Array.isArray(message.mentions) || message.mentions.length === 0) {
+    return message;
+  }
+  let changed = false;
+  const nextMentions = message.mentions.map((mention) => {
+    const rewritten = rewriteMentionNodePerspective(mention, options);
+    if (rewritten !== mention) {
+      changed = true;
+    }
+    return rewritten;
+  });
+  return changed ? { ...message, mentions: nextMentions } : message;
 }
 
 function parseRawWsJson(raw: unknown): Record<string, unknown> | null {
@@ -756,11 +881,17 @@ export function createGroupChatSyncManager(dependencies: GroupChatSyncManagerDep
     return found && (found.kind === 'dm' || isProjectGroupChannelId(found.id)) ? found : undefined;
   };
 
+  const resolveOutboundLocalMentionNodeIdForPeer = (peer?: InboundHubPeer): string | undefined =>
+    normalizePeerIdToken(peer?.assignedNodeId)
+    ?? resolveSelfPeerId()
+    ?? normalizePeerIdToken(groupChatService.getAssignedNodeIdOnHub());
+
   const replayLocalBacklogToHub = async (
-    ws: WebSocket,
+    peer: InboundHubPeer,
     sinceId: number,
     lastSeenUid?: string | null,
   ): Promise<number> => {
+    const ws = peer.ws;
     let cursorId = Math.max(0, Math.floor(sinceId));
     if (lastSeenUid?.trim()) {
       const matched = groupChatService.repository.getMessageByUid(lastSeenUid.trim());
@@ -770,6 +901,7 @@ export function createGroupChatSyncManager(dependencies: GroupChatSyncManagerDep
     }
 
     const localNodeId = groupChatService.getNodeId();
+    const selfIdForPeer = resolveOutboundLocalMentionNodeIdForPeer(peer);
     let replayedCount = 0;
 
     while (ws.readyState === WS_OPEN_STATE) {
@@ -784,10 +916,13 @@ export function createGroupChatSyncManager(dependencies: GroupChatSyncManagerDep
         const channel = resolveChannelForSync(message.channelId);
         const attachmentBlobs = await readAttachmentBlobsForSync(message.attachments, groupChatService.getAssetsDir());
         if (ws.readyState !== WS_OPEN_STATE) return replayedCount;
+        const outboundMessage = selfIdForPeer
+          ? rewriteMessageMentionsForPerspective(message, { localAsNodeId: selfIdForPeer })
+          : message;
         const sent = sendJson(ws, {
           type: 'message',
           remoteId: message.id,
-          message,
+          message: outboundMessage,
           ...(channel ? { channel } : {}),
           ...(attachmentBlobs.length > 0 ? { attachmentBlobs } : {}),
         });
@@ -860,7 +995,9 @@ export function createGroupChatSyncManager(dependencies: GroupChatSyncManagerDep
           peer.hubNodeName = frame.hubNodeName.trim();
         }
         if (typeof frame.assignedNodeId === 'string' && frame.assignedNodeId.trim()) {
-          groupChatService.setAssignedNodeIdOnHub(frame.assignedNodeId.trim());
+          const cleanAssignedId = frame.assignedNodeId.trim();
+          peer.assignedNodeId = cleanAssignedId;
+          groupChatService.setAssignedNodeIdOnHub(cleanAssignedId);
         }
         peer.capabilities = parseCapabilities(frame.capabilities);
         const selfPeerId = resolveSelfPeerId();
@@ -873,7 +1010,7 @@ export function createGroupChatSyncManager(dependencies: GroupChatSyncManagerDep
             syncedChannelCount = 0;
           }
           if (ws.readyState !== WS_OPEN_STATE || !inboundHubPeers.has(ws)) return;
-          const replayedCount = await replayLocalBacklogToHub(ws, sinceId, lastSeenUid);
+          const replayedCount = await replayLocalBacklogToHub(peer, sinceId, lastSeenUid);
           if (ws.readyState !== WS_OPEN_STATE || !inboundHubPeers.has(ws)) return;
           peer.greeted = true;
           sendJson(ws, {
@@ -917,14 +1054,25 @@ export function createGroupChatSyncManager(dependencies: GroupChatSyncManagerDep
         const targetSessionId = typeof frame.targetSessionId === 'string' && frame.targetSessionId.trim()
           ? frame.targetSessionId.trim()
           : undefined;
+        const inboundSourceNodeId = getInboundCanonicalPeerId(peer);
+        const normalizedMessage = rewriteMessageMentionsForPerspective(message, {
+          localAsNodeId: inboundSourceNodeId,
+          nodeIdAsLocal: [
+            resolveSelfPeerId(),
+            peer.assignedNodeId,
+            groupChatService.getAssignedNodeIdOnHub(),
+            targetNodeId,
+          ],
+        });
         groupChatService.ingestRemoteMessage({
-          message,
+          message: normalizedMessage,
           channel,
           direction: 'downstream',
           sourceNodeId: 'hub',
           sourceNodeName: peer.hubNodeName,
           targetNodeId,
           targetSessionId,
+          mentionsNormalizedToLocal: true,
           ...(attachmentBlobs.length > 0 ? { attachmentBlobs } : {}),
         });
         return;
@@ -1052,13 +1200,19 @@ export function createGroupChatSyncManager(dependencies: GroupChatSyncManagerDep
 
         const channel = parseSyncChannelPayload(frame.channel);
         const attachmentBlobs = parseSyncAttachmentBlobs(frame.attachmentBlobs);
+        const normalizedMessage = rewriteMessageMentionsForPerspective(message, {
+          localAsNodeId: entry.node.id,
+          nodeIdAsLocal: resolveSelfPeerId(),
+          aliasesAsLocal: ['hub'],
+        });
         groupChatService.ingestRemoteMessage({
-          message,
+          message: normalizedMessage,
           channel,
           ...(attachmentBlobs.length > 0 ? { attachmentBlobs } : {}),
           direction: 'upstream',
           sourceNodeId: entry.node.id,
           sourceNodeName: message.nodeName || displayName,
+          mentionsNormalizedToLocal: true,
         });
 
         if (remoteId > 0) {
@@ -1298,11 +1452,15 @@ export function createGroupChatSyncManager(dependencies: GroupChatSyncManagerDep
                 cleanupInboundHubPeer(ws, 'Hub sync socket closed during send');
                 continue;
               }
+              const selfIdForPeer = resolveOutboundLocalMentionNodeIdForPeer(peer);
+              const outboundMessage = selfIdForPeer
+                ? rewriteMessageMentionsForPerspective(message, { localAsNodeId: selfIdForPeer })
+                : message;
               if (
                 !sendJson(ws, {
                   type: 'message',
                   remoteId: message.id,
-                  message,
+                  message: outboundMessage,
                   ...(syncChannel ? { channel: syncChannel } : {}),
                   ...(attachmentBlobs.length > 0 ? { attachmentBlobs } : {}),
                 })
@@ -1314,13 +1472,17 @@ export function createGroupChatSyncManager(dependencies: GroupChatSyncManagerDep
 
           // 2. Hub -> remote Nodes downstream: forward local and other-node upstream messages,
           // strictly excluding the originating node and never echoing downstream messages.
+          const selfPeerId = resolveSelfPeerId();
+          const downstreamMessage = selfPeerId
+            ? rewriteMessageMentionsForPerspective(message, { localAsNodeId: selfPeerId })
+            : message;
           for (const { nodeId, entry, isTargetNode, targetSessionId } of downstreamTargets) {
             if (entry.state !== 'connected' || !(await waitForSocketDrain(entry.ws))) {
               continue;
             }
             sendJson(entry.ws, {
               type: 'downstream_message',
-              message,
+              message: downstreamMessage,
               ...(syncChannel ? { channel: syncChannel } : {}),
               ...(attachmentBlobs.length > 0 ? { attachmentBlobs } : {}),
               ...(isTargetNode ? { targetNodeId: nodeId } : {}),
