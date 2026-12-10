@@ -1,5 +1,6 @@
 import { useMemo, useState } from 'react';
 
+import { getPokemonDexMeta } from '@shared/pokemonDexData';
 import { useAgentsOptional } from '@/modules/agents/AgentsContext';
 import PokemonEvolutionModal from '@/modules/agents/PokemonEvolutionModal';
 import type { AgentRecord } from '@/modules/agents/types';
@@ -11,7 +12,7 @@ import {
 import { scoreAnyFuzzyField } from '@/shared/fuzzySearch';
 import { LOCAL_NODE_ID } from '@/shared/nodeRouting';
 import { POKEMON_EVOLUTIONS, type PokemonEvolutionEdge } from '@/shared/pokemonEvolution';
-import { PixelCloseIcon, PixelPokedexIcon, PixelSearchIcon } from '@/shared/ui';
+import { PixelCloseIcon, PixelPokedexIcon, PixelSearchIcon, PokemonTypeBadge } from '@/shared/ui';
 
 const POKEDEX_MIN_ID = 1;
 const PAGE_SIZE = 80;
@@ -203,8 +204,18 @@ export default function PokedexPanel() {
         scored.push({ entry, score: 1100 });
         continue;
       }
+      const dexMeta = getPokemonDexMeta(entry.id);
       const score = scoreAnyFuzzyField(
-        [entry.zhName, entry.enName, entry.dexLabel, entry.paddedId, String(entry.id)],
+        [
+          entry.zhName,
+          entry.enName,
+          entry.dexLabel,
+          entry.paddedId,
+          String(entry.id),
+          dexMeta?.genus,
+          ...(dexMeta?.types ?? []),
+          ...(dexMeta?.abilities ?? []),
+        ],
         trimmed,
       );
       if (score > 0) {
@@ -218,6 +229,7 @@ export default function PokedexPanel() {
   const visibleEntries = filteredEntries.slice(0, visibleCount);
   const remainingCount = Math.max(0, filteredEntries.length - visibleEntries.length);
   const selectedEntry = selectedId !== null ? (getPokedexEntryById().get(selectedId) ?? null) : null;
+  const selectedDexMeta = selectedEntry ? getPokemonDexMeta(selectedEntry.id) : null;
   const selectedCollected = selectedEntry ? collectedIds.has(selectedEntry.id) : false;
   const selectedChain = selectedEntry ? formatPokedexEvolutionChain(selectedEntry.id) : '';
   const selectedEvolutions = selectedEntry ? (POKEMON_EVOLUTIONS[selectedEntry.id] ?? []) : [];
@@ -312,7 +324,7 @@ export default function PokedexPanel() {
                   setQuery(event.target.value);
                   setVisibleCount(PAGE_SIZE);
                 }}
-                placeholder="搜索中文名或编号 #0007…"
+                placeholder="搜索名称、属性、分类、特性或编号 #0007…"
                 className="h-7 w-full rounded-md border border-border/75 bg-background pl-8 pr-2.5 text-xs text-foreground placeholder:text-muted-foreground/60 focus:border-primary/60 focus:outline-none"
               />
             </div>
@@ -417,7 +429,7 @@ export default function PokedexPanel() {
                     : 'opacity-25 brightness-0 dark:opacity-20 dark:invert'
                 }`}
               />
-              <div className="min-w-0 flex-1 space-y-0.5">
+              <div className="min-w-0 flex-1 space-y-1">
                 <div className="flex flex-wrap items-center gap-1.5">
                   <span className="font-pixel text-[10px] text-muted-foreground">
                     {selectedEntry.dexLabel}
@@ -434,7 +446,42 @@ export default function PokedexPanel() {
                   >
                     {selectedCollected ? '已收录' : '未收录'}
                   </span>
+                  {selectedDexMeta?.genus && (
+                    <span
+                      data-testid="pokedex-detail-genus"
+                      className="text-[11px] text-muted-foreground"
+                    >
+                      {selectedDexMeta.genus}
+                    </span>
+                  )}
+                  {selectedDexMeta && selectedDexMeta.types.length > 0 && (
+                    <span
+                      data-testid="pokedex-detail-types"
+                      className="inline-flex items-center gap-1"
+                    >
+                      {selectedDexMeta.types.map((type) => (
+                        <PokemonTypeBadge key={type} type={type} />
+                      ))}
+                    </span>
+                  )}
+                  {selectedDexMeta && selectedDexMeta.abilities.length > 0 && (
+                    <span
+                      data-testid="pokedex-detail-abilities"
+                      className="text-[11px] text-muted-foreground"
+                    >
+                      特性：{selectedDexMeta.abilities.join(' / ')}
+                    </span>
+                  )}
                 </div>
+                {selectedDexMeta?.flavorText && (
+                  <p
+                    data-testid="pokedex-detail-flavor"
+                    title={selectedDexMeta.flavorText}
+                    className="line-clamp-2 text-[11px] leading-snug text-foreground/85"
+                  >
+                    {selectedDexMeta.flavorText}
+                  </p>
+                )}
                 <div
                   data-testid="pokedex-detail-evolution"
                   className="truncate text-[11px] text-muted-foreground"

@@ -3496,4 +3496,169 @@ describe('group-chat multi-node /ws/group-sync', () => {
       winStore.db.close();
     }
   });
+
+  it('broadcasts agent.progression_updated over /ws/group and forwards bidirectionally over /ws/group-sync with nodeId rewritten to peer perspective', async () => {
+    const macStore = createMemoryRepo();
+    const winStore = createMemoryRepo();
+    const macService = createGroupChatService({
+      agentsRepository: createEmptyAgentsRepo(),
+      repository: macStore.repository,
+      getNodeName: () => 'Mac-Hub',
+    });
+    const winService = createGroupChatService({
+      agentsRepository: createEmptyAgentsRepo(),
+      repository: winStore.repository,
+      getNodeName: () => 'Win-Node',
+    });
+
+    const macBrowserFrames: Array<Record<string, unknown>> = [];
+    const winBrowserFrames: Array<Record<string, unknown>> = [];
+    macService.attachWebSocketClient({
+      readyState: 1,
+      send: (raw) => macBrowserFrames.push(JSON.parse(raw) as Record<string, unknown>),
+    });
+    winService.attachWebSocketClient({
+      readyState: 1,
+      send: (raw) => winBrowserFrames.push(JSON.parse(raw) as Record<string, unknown>),
+    });
+
+    const winSync = createGroupChatSyncManager({
+      groupChatService: winService,
+      getSelfPeerId: () => 'peer-win-exp',
+    });
+    const winServer = await startNodeSyncServer({
+      expectedToken: 'sync-exp-token',
+      onSyncSocket: (ws) => winSync.handleSyncConnection(ws),
+    });
+
+    const winRemoteNode: StoredRemoteNode = {
+      id: 'node-win-stored',
+      peerId: 'peer-win-exp',
+      name: 'Win-Node',
+      url: winServer.baseUrl,
+      token: 'sync-exp-token',
+      insecureTls: false,
+      createdAt: '2026-12-10T00:00:00.000Z',
+      updatedAt: '2026-12-10T00:00:00.000Z',
+    };
+
+    const macSync = createGroupChatSyncManager({
+      groupChatService: macService,
+      getSelfPeerId: () => 'peer-mac-exp',
+      nodesService: {
+        getSelfId: () => 'peer-mac-exp',
+        listStoredRemoteNodes: () => [winRemoteNode],
+        onNodesChanged: () => () => undefined,
+      },
+      initialBackoffMs: 50,
+      maxBackoffMs: 200,
+    });
+
+    try {
+      macSync.start();
+      await waitForCondition(
+        () =>
+          macSync.getSyncStatuses()[0]?.state === 'connected'
+          && winService.getAssignedNodeIdOnHub() === 'node-win-stored',
+      );
+
+      // 1. Win agent levels up to Lv.16 and unlocks evolution -> Win local browser gets nodeId='local',
+      //    Mac Hub browser gets nodeId='node-win-stored' (exact remote node ID on Mac) with zero echo back to Win!
+      winService.publishAgentProgressionUpdated({
+        nodeId: 'local',
+        agentId: 'win-squirtle',
+        sessionId: 'sess-win-squirtle',
+        avatarPokemonId: 7,
+        expTokens: 41_000_000,
+        exp: 4100,
+        level: 16,
+        currentLevelExp: 4,
+        nextLevelExp: 817,
+        levelProgressPct: 0.5,
+        isMaxLevel: false,
+        everstone: false,
+        availableEvolutions: [{ to: 8, minLevel: 16, trigger: 'level-up' }],
+        leveledUp: true,
+        evolutionUnlocked: true,
+      });
+
+      await waitForCondition(() =>
+        macBrowserFrames.some(
+          (frame) => frame.type === 'agent.progression_updated' && frame.agentId === 'win-squirtle',
+        ),
+      );
+
+      const winLocalProg = winBrowserFrames.filter(
+        (frame) => frame.type === 'agent.progression_updated' && frame.agentId === 'win-squirtle',
+      );
+      assert.equal(winLocalProg.length, 1);
+      assert.equal(winLocalProg[0]?.nodeId, 'local');
+      assert.equal(winLocalProg[0]?.level, 16);
+      assert.equal(winLocalProg[0]?.leveledUp, true);
+      assert.equal(winLocalProg[0]?.evolutionUnlocked, true);
+
+      const macRemoteProg = macBrowserFrames.find(
+        (frame) => frame.type === 'agent.progression_updated' && frame.agentId === 'win-squirtle',
+      )!;
+      assert.equal(macRemoteProg.nodeId, 'node-win-stored');
+      assert.equal(macRemoteProg.sessionId, 'sess-win-squirtle');
+      assert.equal(macRemoteProg.avatarPokemonId, 7);
+      assert.equal(macRemoteProg.level, 16);
+      assert.equal(macRemoteProg.leveledUp, true);
+      assert.equal(macRemoteProg.evolutionUnlocked, true);
+      assert.deepEqual(macRemoteProg.availableEvolutions, [{ to: 8, minLevel: 16, trigger: 'level-up' }]);
+
+      // 2. Mac agent levels up -> Mac local browser gets nodeId='local', Win browser gets nodeId='peer-mac-exp'.
+      macService.publishAgentProgressionUpdated({
+        nodeId: 'local',
+        agentId: 'mac-bulbasaur',
+        sessionId: 'sess-mac-bulba',
+        avatarPokemonId: 1,
+        expTokens: 42_000_000,
+        exp: 4200,
+        level: 16,
+        currentLevelExp: 104,
+        nextLevelExp: 817,
+        levelProgressPct: 12.7,
+        isMaxLevel: false,
+        everstone: false,
+        availableEvolutions: [{ to: 2, minLevel: 16, trigger: 'level-up' }],
+        leveledUp: true,
+        evolutionUnlocked: true,
+      });
+
+      await waitForCondition(() =>
+        winBrowserFrames.some(
+          (frame) => frame.type === 'agent.progression_updated' && frame.agentId === 'mac-bulbasaur',
+        ),
+      );
+
+      const macLocalProg = macBrowserFrames.find(
+        (frame) => frame.type === 'agent.progression_updated' && frame.agentId === 'mac-bulbasaur',
+      )!;
+      assert.equal(macLocalProg.nodeId, 'local');
+
+      const winRemoteProg = winBrowserFrames.find(
+        (frame) => frame.type === 'agent.progression_updated' && frame.agentId === 'mac-bulbasaur',
+      )!;
+      assert.equal(winRemoteProg.nodeId, 'peer-mac-exp');
+      assert.equal(winRemoteProg.level, 16);
+      assert.equal(winRemoteProg.evolutionUnlocked, true);
+
+      // Verify zero echo loop back to Win for its own `win-squirtle` event
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      assert.equal(
+        winBrowserFrames.filter(
+          (frame) => frame.type === 'agent.progression_updated' && frame.agentId === 'win-squirtle',
+        ).length,
+        1,
+      );
+    } finally {
+      macSync.stop();
+      winSync.stop();
+      await winServer.close().catch(() => undefined);
+      macStore.db.close();
+      winStore.db.close();
+    }
+  });
 });

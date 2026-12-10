@@ -37,7 +37,7 @@ import { userRoutes } from './modules/user/index.js';
 import providerRoutes from './modules/providers/provider.routes.js';
 import { assetsRoutes } from './modules/assets/index.js';
 import { fileTreeRoutes } from './modules/file-tree/index.js';
-import { createAgentsModule } from './modules/agents/index.js';
+import { createAgentExpEventWatcher, createAgentsModule } from './modules/agents/index.js';
 import { createTasksModule } from './modules/tasks/index.js';
 import { buildProjectChannelId, createGroupChatModule } from './modules/group-chat/index.js';
 import { createImBridgeModule } from './modules/im-bridge/index.js';
@@ -169,6 +169,14 @@ function wireCrossModuleHooks(modules: {
 }
 
 wireCrossModuleHooks({ tasksModule, agentsModule, groupChatModule });
+const agentExpWatcher = createAgentExpEventWatcher({
+    syncAgentExpBySession: agentsModule.service.syncAgentExpBySession,
+    syncAgentExpById: agentsModule.service.syncAgentExpById,
+    publishProgression: (event) => {
+        groupChatModule.service.publishAgentProgressionUpdated(event, { origin: 'local' });
+    },
+    onGroupMessageCreated: groupChatModule.service.onMessageCreated,
+});
 console.log('SERVER_PORT from env:', process.env.SERVER_PORT);
 
 const app = express();
@@ -499,6 +507,7 @@ async function startServer() {
                 );
             }
             groupChatModule.start();
+            agentExpWatcher.start();
             nodesModule.start();
             void imBridgeModule.startIfEnabled().catch((error) => {
                 console.warn('[WARN] Failed to start IM bridge on boot:', getErrorMessage(error));
@@ -521,6 +530,11 @@ async function startServer() {
                     nodesModule.stop();
                 } catch (err) {
                     console.error('[Nodes] Error stopping LAN discovery during shutdown:', getErrorMessage(err));
+                }
+                try {
+                    agentExpWatcher.stop();
+                } catch (err) {
+                    console.error('[Agents] Error stopping EXP event watcher during shutdown:', getErrorMessage(err));
                 }
                 try {
                     groupChatModule.stop();

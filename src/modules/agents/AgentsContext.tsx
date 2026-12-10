@@ -19,6 +19,7 @@ import {
   type CloseTaskResult,
   type CreateAgentInput,
   type EvolveAgentResult,
+  type PokemonEvolutionEdge,
   type ProjectMemberRecord,
   type TaskCloseMode,
   type UpdateAgentInput,
@@ -43,6 +44,25 @@ type ProjectMembersResponse = {
 type ProjectMemberSingleResponse = {
   member?: ProjectMemberRecord;
   members?: ProjectMemberRecord[];
+};
+
+type AgentProgressionUpdatedEventDetail = {
+  type?: 'agent.progression_updated';
+  nodeId?: string | null;
+  agentId?: string | null;
+  sessionId?: string | null;
+  avatarPokemonId?: number | null;
+  expTokens?: number;
+  exp?: number;
+  level?: number;
+  currentLevelExp?: number;
+  nextLevelExp?: number;
+  levelProgressPct?: number;
+  isMaxLevel?: boolean;
+  everstone?: boolean;
+  availableEvolutions?: PokemonEvolutionEdge[];
+  leveledUp?: boolean;
+  evolutionUnlocked?: boolean;
 };
 
 export type AgentsContextValue = {
@@ -166,6 +186,10 @@ export function AgentsProvider({ children }: { children: ReactNode }) {
   const busySessionIds = useBusySessionIdSetOptional();
 
   const [rawAgents, setRawAgents] = useState<AgentRecord[]>([]);
+  const rawAgentsRef = useRef<AgentRecord[]>([]);
+  useEffect(() => {
+    rawAgentsRef.current = rawAgents;
+  }, [rawAgents]);
   const [globalTemplate, setGlobalTemplate] = useState<AgentTemplateRecord | null>(null);
   const [roleTemplates, setRoleTemplates] = useState<AgentTemplateRecord[]>([]);
   const [isLoadingTemplates, setIsLoadingTemplates] = useState(false);
@@ -204,6 +228,7 @@ export function AgentsProvider({ children }: { children: ReactNode }) {
       const list = Array.isArray(payload.agents) ? payload.agents : [];
       publishAgentsSnapshot(list);
       if (mountedRef.current) {
+        rawAgentsRef.current = list;
         setRawAgents(list);
       }
       return list;
@@ -281,11 +306,51 @@ export function AgentsProvider({ children }: { children: ReactNode }) {
       void refreshTemplates();
       void refreshAgents();
     };
+    const handleProgressionUpdated = (event: Event) => {
+      const detail = (event as CustomEvent<AgentProgressionUpdatedEventDetail>).detail;
+      const targetAgentId = typeof detail?.agentId === 'string' ? detail.agentId.trim() : '';
+      if (!targetAgentId) return;
+      const targetNodeId = normalizeNodeId(detail.nodeId);
+
+      const idx = rawAgentsRef.current.findIndex(
+        (agent) => normalizeNodeId(agent.nodeId) === targetNodeId && agent.id === targetAgentId,
+      );
+      if (idx < 0) {
+        if (!IS_PLATFORM && (isAuthLoading || !hasAuthenticatedUser)) return;
+        void refreshAgents();
+        return;
+      }
+
+      const existing = rawAgentsRef.current[idx];
+      const patched: AgentRecord = {
+        ...existing,
+        ...(detail.sessionId !== undefined ? { sessionId: detail.sessionId } : {}),
+        ...(detail.avatarPokemonId !== undefined ? { avatarPokemonId: detail.avatarPokemonId } : {}),
+        ...(typeof detail.expTokens === 'number' ? { expTokens: detail.expTokens } : {}),
+        ...(typeof detail.exp === 'number' ? { exp: detail.exp } : {}),
+        ...(typeof detail.level === 'number' ? { level: detail.level } : {}),
+        ...(typeof detail.currentLevelExp === 'number' ? { currentLevelExp: detail.currentLevelExp } : {}),
+        ...(typeof detail.nextLevelExp === 'number' ? { nextLevelExp: detail.nextLevelExp } : {}),
+        ...(typeof detail.levelProgressPct === 'number' ? { levelProgressPct: detail.levelProgressPct } : {}),
+        ...(typeof detail.isMaxLevel === 'boolean' ? { isMaxLevel: detail.isMaxLevel } : {}),
+        ...(typeof detail.everstone === 'boolean' ? { everstone: detail.everstone } : {}),
+        ...(Array.isArray(detail.availableEvolutions)
+          ? { availableEvolutions: detail.availableEvolutions }
+          : {}),
+      };
+      const next = [...rawAgentsRef.current];
+      next[idx] = patched;
+      rawAgentsRef.current = next;
+      setRawAgents(next);
+      publishAgentsSnapshot(next);
+    };
     window.addEventListener('friday:agents-changed', handleAgentsChanged);
     window.addEventListener('friday:agent-templates-changed', handleTemplatesChanged);
+    window.addEventListener('friday:agent-progression-updated', handleProgressionUpdated);
     return () => {
       window.removeEventListener('friday:agents-changed', handleAgentsChanged);
       window.removeEventListener('friday:agent-templates-changed', handleTemplatesChanged);
+      window.removeEventListener('friday:agent-progression-updated', handleProgressionUpdated);
     };
   }, [hasAuthenticatedUser, isAuthLoading, refreshAgents, refreshTemplates]);
 
@@ -550,12 +615,7 @@ export function AgentsProvider({ children }: { children: ReactNode }) {
     [refreshAgents],
   );
 
-  const rawAgentsRef = useRef<AgentRecord[]>(rawAgents);
   const membersByProjectKeyRef = useRef<Record<string, ProjectMemberRecord[]>>(membersByProjectKey);
-
-  useEffect(() => {
-    rawAgentsRef.current = rawAgents;
-  }, [rawAgents]);
 
   useEffect(() => {
     membersByProjectKeyRef.current = membersByProjectKey;

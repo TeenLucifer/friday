@@ -9,10 +9,12 @@ import Database from 'better-sqlite3';
 import express from 'express';
 
 import {
+  createAgentExpEventWatcher,
   createAgentsRouter,
   createAgentsService,
   inferLegacyAgentRole,
   resolveDeterministicPokemonId,
+  type AgentProgressionUpdatedPayload,
 } from '@/modules/agents/index.js';
 import { slugifyAgentId } from '@/modules/agents/agents.service.js';
 import {
@@ -21,7 +23,7 @@ import {
   WORKBENCH_AGENTS_TABLES_SCHEMA_SQL,
   WORKBENCH_TASKS_TABLES_SCHEMA_SQL,
 } from '@/modules/database/index.js';
-import type { ManagedPtyStatusSnapshot } from '@/modules/websocket/index.js';
+import type { ManagedPtyLifecycleEvent, ManagedPtyStatusSnapshot } from '@/modules/websocket/index.js';
 import { BASE_FORM_POKEMON_IDS } from '@/shared/index.js';
 import type { AgentRecord, WorkbenchAgentDbRecord } from '@/shared/types.js';
 
@@ -1588,9 +1590,11 @@ describe('FRIDAY 2.0 agents module (legacy backfill, workspace files, CRUD & rem
       await service.updateAgent('coord-fresh', { name: '固拉多', avatarPokemonId: 383 });
       const pickedCoordAgentsMd = fs.readFileSync(coordAgentsMdPath, 'utf8');
       assert.ok(pickedCoordAgentsMd.startsWith('# Agent 档案：固拉多（`coord-fresh`）'));
-      assert.ok(pickedCoordAgentsMd.includes('`#0383` 固拉多'));
+      assert.ok(pickedCoordAgentsMd.includes('`#0383` 固拉多（大陆宝可梦）'));
       assert.ok(pickedCoordAgentsMd.includes('彩蛋称号「不会飞」'));
       assert.ok(pickedCoordAgentsMd.includes('属性：地面'));
+      assert.ok(pickedCoordAgentsMd.includes('特性：日照'));
+      assert.ok(pickedCoordAgentsMd.includes('- **官方图鉴**：'));
       assert.ok(pickedCoordAgentsMd.includes('严禁覆盖这条守则'));
       assert.equal(fs.readFileSync(coordMemoryMdPath, 'utf8'), initialCoordMemory);
 
@@ -1607,7 +1611,8 @@ describe('FRIDAY 2.0 agents module (legacy backfill, workspace files, CRUD & rem
       const workerMemoryMdPath = path.join(squirtle.workspaceDir, 'memory.md');
       const initialWorkerMemory = fs.readFileSync(workerMemoryMdPath, 'utf8');
       const initialWorkerAgentsMd = fs.readFileSync(workerAgentsMdPath, 'utf8');
-      assert.ok(initialWorkerAgentsMd.includes('`#0007` 杰尼龟'));
+      assert.ok(initialWorkerAgentsMd.includes('`#0007` 杰尼龟（小龟宝可梦）'));
+      assert.ok(initialWorkerAgentsMd.includes('特性：激流 / 雨盘'));
       assert.ok(initialWorkerAgentsMd.includes('可进化为 卡咪龟 `#0008`'));
 
       // Add hand-written footer note to verify evolution keeps it untouched.
@@ -1618,12 +1623,194 @@ describe('FRIDAY 2.0 agents module (legacy backfill, workspace files, CRUD & rem
       assert.equal(evolved.fromPokemonId, 7);
       assert.equal(evolved.toPokemonId, 8);
       const evolvedAgentsMd = fs.readFileSync(workerAgentsMdPath, 'utf8');
-      assert.equal(evolvedAgentsMd.includes('`#0007` 杰尼龟 · 属性：水'), false);
-      assert.ok(evolvedAgentsMd.includes('`#0008` 卡咪龟'));
+      assert.equal(evolvedAgentsMd.includes('`#0007` 杰尼龟（小龟宝可梦）'), false);
+      assert.ok(evolvedAgentsMd.includes('`#0008` 卡咪龟（龟宝可梦）'));
       assert.ok(evolvedAgentsMd.includes('进化自 杰尼龟 `#0007`'));
       assert.ok(evolvedAgentsMd.includes('可进化为 水箭龟 `#0009`'));
       assert.ok(evolvedAgentsMd.includes('交付前先跑 typecheck'));
       assert.equal(fs.readFileSync(workerMemoryMdPath, 'utf8'), initialWorkerMemory);
+    } finally {
+      db.close();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('settles EXP via syncAgentExpBySession / syncAgentExpById with level-up & evolution unlock detection and debounced event watcher', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'friday-agents-exp-sync-'));
+    const { db, agentsRepository, tasksRepository } = createMemoryRepos();
+    try {
+      let currentSessionTokens = 35_000_000; // 3,500 EXP -> Lv.15 (Squirtle evolves at Lv.16 = 4,096 EXP)
+      let tokenReads = 0;
+      let shouldThrowOnRead = false;
+
+      const service = createAgentsService({
+        workbenchRoot: root,
+        agentsRepository,
+        tasksRepository,
+        nodeName: 'Mac-Hub',
+        broadcast: () => undefined,
+        listAllPtySnapshots: () => [],
+        collectSessionTokens: async () => {
+          tokenReads += 1;
+          if (shouldThrowOnRead) {
+            throw new Error('simulated transcript read failure');
+          }
+          return currentSessionTokens;
+        },
+      });
+
+      const squirtle = await service.createAgent({
+        id: 'eng-exp-squirtle',
+        name: '杰尼龟',
+        role: '工程全栈',
+        provider: 'agy',
+        sessionId: 'sess-squirtle-exp',
+        avatarPokemonId: 7,
+      });
+
+      // Seed initial Lv.15 baseline (`35,000,000` non-cached tokens -> 3,500 EXP -> Lv.15, no evolutions yet)
+      const baseline = await service.syncAgentExpBySession('sess-squirtle-exp');
+      assert.ok(baseline);
+      assert.equal(baseline.agent.id, squirtle.id);
+      assert.equal(baseline.expChanged, true);
+      assert.equal(baseline.leveledUp, true);
+      assert.equal(baseline.evolutionUnlocked, false);
+      assert.equal(baseline.agent.level, 15);
+      assert.deepEqual(baseline.agent.availableEvolutions, []);
+
+      // Repeat with unchanged tokens -> no change, no level-up, no evolution unlock
+      const noOp = await service.syncAgentExpById(squirtle.id);
+      assert.ok(noOp);
+      assert.equal(noOp.expChanged, false);
+      assert.equal(noOp.leveledUp, false);
+      assert.equal(noOp.evolutionUnlocked, false);
+
+      // Cross Lv.16 threshold (`41,000,000` tokens -> 4,100 EXP -> Lv.16 -> unlocks Wartortle #8!)
+      currentSessionTokens = 41_000_000;
+      const unlocked = await service.syncAgentExpBySession('SESS-SQUIRTLE-EXP');
+      assert.ok(unlocked);
+      assert.equal(unlocked.expChanged, true);
+      assert.equal(unlocked.leveledUp, true);
+      assert.equal(unlocked.evolutionUnlocked, true);
+      assert.equal(unlocked.agent.level, 16);
+      assert.equal(unlocked.agent.availableEvolutions?.length, 1);
+      assert.equal(unlocked.agent.availableEvolutions?.[0]?.to, 8);
+
+      // Subsequent EXP gain within Lv.16: expChanged=true, leveledUp=false, evolutionUnlocked=false
+      currentSessionTokens = 42_000_000;
+      const midLevel = await service.syncAgentExpBySession('sess-squirtle-exp');
+      assert.ok(midLevel);
+      assert.equal(midLevel.expChanged, true);
+      assert.equal(midLevel.leveledUp, false);
+      assert.equal(midLevel.evolutionUnlocked, false);
+      assert.equal(midLevel.agent.level, 16);
+
+      // Unknown session & collector exceptions never throw
+      assert.equal(await service.syncAgentExpBySession('missing-session'), null);
+      assert.equal(await service.syncAgentExpById('missing-agent'), null);
+      shouldThrowOnRead = true;
+      const safeErr = await service.syncAgentExpBySession('sess-squirtle-exp');
+      assert.ok(safeErr);
+      assert.equal(safeErr.expChanged, false);
+      shouldThrowOnRead = false;
+
+      // Event watcher: PTY `turn_idle` + local group message triggers with per-session debounce
+      const listeners: {
+        pty: ((event: ManagedPtyLifecycleEvent) => void) | null;
+        msg:
+          | ((
+              msg: { nodeId: string; senderType: string; sessionId?: string | null; agentId?: string | null },
+              meta: { origin: 'local' | 'upstream' | 'downstream' },
+            ) => void)
+          | null;
+      } = { pty: null, msg: null };
+      const emitted: AgentProgressionUpdatedPayload[] = [];
+      let clockMs = 10_000;
+
+      const watcher = createAgentExpEventWatcher({
+        syncAgentExpBySession: service.syncAgentExpBySession,
+        syncAgentExpById: service.syncAgentExpById,
+        publishProgression: (payload) => emitted.push(payload),
+        subscribePtyLifecycle: (listener) => {
+          listeners.pty = listener;
+          return () => {
+            listeners.pty = null;
+          };
+        },
+        onGroupMessageCreated: (listener) => {
+          listeners.msg = listener;
+          return () => {
+            listeners.msg = null;
+          };
+        },
+        debounceMs: 60,
+        now: () => clockMs,
+      });
+
+      watcher.start();
+      try {
+        const readsBefore = tokenReads;
+        // Plain-shell exit & remote/user messages are ignored
+        listeners.pty?.({
+          type: 'exit',
+          ptyKey: 'plain-1',
+          taskId: null,
+          provider: 'plain-shell',
+          sessionId: 'sess-squirtle-exp',
+          cwd: root,
+          lastDispatchedAt: null,
+          recentOutput: '',
+        });
+        listeners.msg?.(
+          { nodeId: 'node-win', senderType: 'member', sessionId: 'sess-squirtle-exp', agentId: squirtle.id },
+          { origin: 'upstream' },
+        );
+        listeners.msg?.(
+          { nodeId: 'local', senderType: 'user', sessionId: 'sess-squirtle-exp', agentId: null },
+          { origin: 'local' },
+        );
+        await new Promise((resolve) => setTimeout(resolve, 15));
+        assert.equal(tokenReads, readsBefore);
+        assert.equal(emitted.length, 0);
+
+        // Local PTY `turn_idle` triggers immediate scan & emits `agent.progression_updated`
+        currentSessionTokens = 50_000_000; // Lv.17
+        listeners.pty?.({
+          type: 'turn_idle',
+          ptyKey: 'pty-agy-1',
+          taskId: 'task-management',
+          provider: 'agy',
+          sessionId: 'sess-squirtle-exp',
+          cwd: root,
+          lastDispatchedAt: clockMs,
+          recentOutput: '',
+        });
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        assert.equal(tokenReads, readsBefore + 1);
+        assert.equal(emitted.length, 1);
+        assert.equal(emitted[0]?.type, 'agent.progression_updated');
+        assert.equal(emitted[0]?.nodeId, 'local');
+        assert.equal(emitted[0]?.agentId, squirtle.id);
+        assert.equal(emitted[0]?.level, 17);
+        assert.equal(emitted[0]?.leveledUp, true);
+
+        // Rapid local chat message within 60ms cooldown does NOT immediately rescan;
+        // it coalesces into a single trailing scan after cooldown elapses.
+        clockMs += 10;
+        currentSessionTokens = 59_000_000; // Lv.18
+        listeners.msg?.(
+          { nodeId: 'local', senderType: 'member', sessionId: 'sess-squirtle-exp', agentId: squirtle.id },
+          { origin: 'local' },
+        );
+        assert.equal(tokenReads, readsBefore + 1, 'must debounce second scan within cooldown window');
+        clockMs += 70;
+        await new Promise((resolve) => setTimeout(resolve, 90));
+        assert.equal(tokenReads, readsBefore + 2);
+        assert.equal(emitted.length, 2);
+        assert.equal(emitted[1]?.level, 18);
+      } finally {
+        watcher.stop();
+      }
     } finally {
       db.close();
       fs.rmSync(root, { recursive: true, force: true });

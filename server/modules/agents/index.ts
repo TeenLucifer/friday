@@ -14,11 +14,15 @@ import {
   assembleAgentAgentsMdFromTemplates,
   buildAgentAgentsMdTemplate,
   buildAgentMemoryTemplate,
+  createAgentExpEventWatcher,
   createAgentsService,
   inferLegacyAgentRole,
   resolveDeterministicBaseFormPokemonId,
   resolveDeterministicPokemonId,
+  type AgentExpEventWatcher,
+  type AgentExpEventWatcherOptions,
   type AgentNodeQueryStatus,
+  type AgentProgressionUpdatedPayload,
   type AgentsService,
   type AgentsServiceOptions,
   type AgentWorkspaceFileItem,
@@ -30,6 +34,7 @@ import {
   type ListAgentsPayload,
   type ListAgentsQueryOptions,
   type StartupCoordinatorResult,
+  type SyncAgentExpResult,
   type UpdateAgentInput,
   type UpdateRoleTemplateInput,
 } from '@/modules/agents/agents.service.js';
@@ -54,6 +59,7 @@ export {
   buildAgentAgentsMdTemplate,
   buildAgentMemoryTemplate,
   buildPokemonPersonaProfile,
+  createAgentExpEventWatcher,
   createAgentsMcpRouter,
   createAgentsMcpServer,
   createAgentsRouter,
@@ -69,7 +75,10 @@ export {
 };
 
 export type {
+  AgentExpEventWatcher,
+  AgentExpEventWatcherOptions,
   AgentNodeQueryStatus,
+  AgentProgressionUpdatedPayload,
   AgentsMcpDependencies,
   AgentsMcpNodesService,
   AgentsMcpTasksService,
@@ -89,6 +98,7 @@ export type {
   RemoteRoleTemplateSyncItem,
   RemoteRoleTemplateSyncResult,
   StartupCoordinatorResult,
+  SyncAgentExpResult,
   UpdateAgentInput,
   UpdateRoleTemplateInput,
 };

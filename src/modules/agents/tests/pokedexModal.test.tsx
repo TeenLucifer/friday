@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, test, vi } from 'vitest';
 
+import { getPokemonDexMeta } from '@shared/pokemonDexData';
 import type { AgentRecord } from '@/modules/agents/types';
 
 const SAMPLE_TEAM_AGENTS: AgentRecord[] = [
@@ -228,4 +229,55 @@ test('SidebarActivityRail opens standalone pokedex-board tab via onOpenPokedexBo
   assert.ok(screen.getByTestId('rail-active-bar-pokedex'));
   assert.equal(screen.getByTestId('rail-mode-tasks').getAttribute('aria-pressed'), 'false');
   assert.equal(screen.queryByTestId('rail-active-bar-tasks'), null);
+});
+
+test('PokedexPanel displays official genus/types/abilities/flavorText in detail bar and supports searching by type, genus, and ability', () => {
+  const arceusMeta = getPokemonDexMeta(493);
+  const wartortleMeta = getPokemonDexMeta(8);
+  assert.ok(arceusMeta);
+  assert.ok(wartortleMeta);
+
+  render(<PokedexPanel />);
+
+  const panel = screen.getByTestId('pokedex-board-panel');
+  const searchInput = within(panel).getByTestId('pokedex-search');
+
+  // 1. Search by official ability ("多属性") locates #493 阿尔宙斯 and displays full dex details.
+  fireEvent.change(searchInput, { target: { value: '多属性' } });
+  const arceusCard = within(panel).getByTestId('pokedex-entry-493');
+  fireEvent.click(arceusCard);
+
+  const detail = within(panel).getByTestId('pokedex-detail-panel');
+  assert.equal(within(detail).getByTestId('pokedex-detail-genus').textContent, arceusMeta.genus);
+  assert.equal(within(detail).getByTestId('pokedex-detail-types').textContent, arceusMeta.types.join(''));
+  assert.equal(
+    within(detail).getByTestId('pokedex-detail-abilities').textContent,
+    `特性：${arceusMeta.abilities.join(' / ')}`,
+  );
+  const arceusFlavor = within(detail).getByTestId('pokedex-detail-flavor');
+  assert.equal(arceusFlavor.textContent, arceusMeta.flavorText);
+  assert.equal(arceusFlavor.getAttribute('title'), arceusMeta.flavorText);
+  assert.equal(within(detail).getByTestId('pokedex-detail-evolution').textContent, '无进化形态');
+
+  // 2. Search by official genus ("创造宝可梦") matches #493.
+  fireEvent.change(searchInput, { target: { value: '创造宝可梦' } });
+  assert.ok(within(panel).getByTestId('pokedex-entry-493'));
+
+  // 3. Search by official type ("火" and "龙") matches Fire / Dragon species.
+  fireEvent.change(searchInput, { target: { value: '火' } });
+  assert.ok(within(panel).getByTestId('pokedex-entry-4'));
+
+  fireEvent.change(searchInput, { target: { value: '龙' } });
+  assert.ok(within(panel).getByTestId('pokedex-entry-147'));
+
+  // 4. Clicking #8 卡咪龟 preserves evolution chain + preview button alongside official dex fields.
+  fireEvent.change(searchInput, { target: { value: '卡咪龟' } });
+  fireEvent.click(within(panel).getByTestId('pokedex-entry-8'));
+  assert.equal(within(detail).getByTestId('pokedex-detail-genus').textContent, wartortleMeta.genus);
+  assert.equal(within(detail).getByTestId('pokedex-detail-flavor').textContent, wartortleMeta.flavorText);
+  assert.equal(
+    within(detail).getByTestId('pokedex-detail-evolution').textContent,
+    '杰尼龟 → Lv.16 卡咪龟 → Lv.36 水箭龟',
+  );
+  assert.ok(within(detail).getByTestId('pokedex-preview-evolve-btn'));
 });

@@ -51,6 +51,29 @@ const EMPTY_MESSAGES: GroupMessage[] = [];
 
 type GroupSocketStatus = 'connecting' | 'connected' | 'disconnected';
 
+type AgentProgressionUpdatedWsFrame = {
+  type: 'agent.progression_updated';
+  nodeId: string;
+  agentId: string;
+  sessionId?: string | null;
+  avatarPokemonId?: number | null;
+  expTokens?: number;
+  exp?: number;
+  level?: number;
+  currentLevelExp?: number;
+  nextLevelExp?: number;
+  levelProgressPct?: number;
+  isMaxLevel?: boolean;
+  everstone?: boolean;
+  availableEvolutions?: Array<{
+    to: number;
+    minLevel: number;
+    trigger: string;
+  }>;
+  leveledUp?: boolean;
+  evolutionUnlocked?: boolean;
+};
+
 type GroupWsIncomingFrame =
   | { type: 'group_chat.connected'; latestId?: number; unreadCount?: number; totalUnreadCount?: number }
   | {
@@ -85,7 +108,8 @@ type GroupWsIncomingFrame =
       type: 'focus_channel';
       channelId?: string | null;
       messageId?: number | null;
-    };
+    }
+  | AgentProgressionUpdatedWsFrame;
 
 export type StartDmTarget = {
   toTaskId?: string;
@@ -1247,6 +1271,15 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
           }
 
           const rawFrameType = (frame as { type?: string }).type;
+          if (frame.type === 'agent.progression_updated') {
+            if (typeof window !== 'undefined') {
+              window.dispatchEvent(
+                new CustomEvent('friday:agent-progression-updated', { detail: frame }),
+              );
+            }
+            return;
+          }
+
           if (rawFrameType === 'group_chat.channel_updated' || rawFrameType === 'group_chat.channels') {
             const extraChannel = (frame as { channel?: GroupChannelSummary }).channel;
             if (extraChannel) {

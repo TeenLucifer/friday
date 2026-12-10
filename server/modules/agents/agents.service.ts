@@ -31,12 +31,14 @@ import {
   ensureClaudeProjectTrusted,
   findManagedPtyBySessionId,
   listAllManagedPtySnapshots,
+  subscribeManagedPtyLifecycle,
   type ManagedPtyStatusSnapshot,
 } from '@/modules/websocket/index.js';
 import { isCommandInPath } from '@/shared/cli-paths.js';
 import {
   BASE_FORM_POKEMON_IDS,
   calcAgentProgression,
+  type PokemonEvolutionEdge,
 } from '@/shared/index.js';
 import type {
   AgentArchivedProjectSummary,
@@ -133,6 +135,53 @@ export type EvolveAgentResult = {
   agent: AgentRecord;
   fromPokemonId: number;
   toPokemonId: number;
+};
+
+export type SyncAgentExpResult = {
+  agent: AgentRecord;
+  expChanged: boolean;
+  leveledUp: boolean;
+  evolutionUnlocked: boolean;
+};
+
+export type AgentProgressionUpdatedPayload = {
+  type: 'agent.progression_updated';
+  nodeId: string;
+  agentId: string;
+  sessionId: string | null;
+  avatarPokemonId: number | null;
+  expTokens: number;
+  exp: number;
+  level: number;
+  currentLevelExp: number;
+  nextLevelExp: number;
+  levelProgressPct: number;
+  isMaxLevel: boolean;
+  everstone: boolean;
+  availableEvolutions: PokemonEvolutionEdge[];
+  leveledUp: boolean;
+  evolutionUnlocked: boolean;
+};
+
+export type AgentExpEventWatcherOptions = {
+  syncAgentExpBySession: (sessionId: string) => Promise<SyncAgentExpResult | null>;
+  syncAgentExpById?: (agentId: string) => Promise<SyncAgentExpResult | null>;
+  publishProgression: (event: AgentProgressionUpdatedPayload) => void;
+  subscribePtyLifecycle?: typeof subscribeManagedPtyLifecycle;
+  onGroupMessageCreated?: (
+    listener: (
+      message: {
+        nodeId: string;
+        senderType: string;
+        sessionId?: string | null;
+        agentId?: string | null;
+      },
+      meta: { origin: 'local' | 'upstream' | 'downstream' },
+    ) => void,
+  ) => () => void;
+  /** Minimum interval (ms) between disk scans for the same session/agent key. Defaults to 2000ms. */
+  debounceMs?: number;
+  now?: () => number;
 };
 
 export type ResetAgentSessionResult = {
@@ -796,6 +845,97 @@ export function createAgentsService(options: AgentsServiceOptions) {
       // Non-fatal: never block agent listing/reading if a transcript log is temporarily unreadable.
     }
     return row;
+  };
+
+  const syncAgentExpFromRow = async (row: WorkbenchAgentDbRecord): Promise<SyncAgentExpResult | null> => {
+    try {
+      if (row.nodeId !== nodeId || row.status === 'archived') {
+        return null;
+      }
+      const beforeExpTokens = row.expTokens ?? 0;
+      const beforeProgression = calcAgentProgression(
+        beforeExpTokens,
+        row.avatarPokemonId,
+        Boolean(row.everstone),
+      );
+      const beforeEvoTargets = new Set(beforeProgression.availableEvolutions.map((edge) => edge.to));
+
+      const refreshed = await syncAgentSessionTokens(row);
+      const afterExpTokens = refreshed.expTokens ?? 0;
+      const afterProgression = calcAgentProgression(
+        afterExpTokens,
+        refreshed.avatarPokemonId,
+        Boolean(refreshed.everstone),
+      );
+
+      const expChanged = afterExpTokens > beforeExpTokens;
+      const leveledUp = afterProgression.level > beforeProgression.level;
+      const evolutionUnlocked = afterProgression.availableEvolutions.some(
+        (edge) => !beforeEvoTargets.has(edge.to),
+      );
+
+      const projectsMap = agentsRepository.listAgentProjectsMap({ agentNodeId: refreshed.nodeId });
+      const archivedProjectsMap = agentsRepository.listAgentArchivedProjectsMap({ agentNodeId: refreshed.nodeId });
+      const assignedTasksMap = agentsRepository.listAgentAssignedTasksMap({ nodeId: refreshed.nodeId });
+      const ptyBySession = buildLivePtyIndex();
+      const agent = hydrateAgentRecord(
+        refreshed,
+        { projectsMap, archivedProjectsMap, assignedTasksMap },
+        ptyBySession,
+      );
+
+      return {
+        agent,
+        expChanged,
+        leveledUp,
+        evolutionUnlocked,
+      };
+    } catch {
+      return null;
+    }
+  };
+
+  /**
+   * Settles latest CLI non-cached tokens for a local active agent by `agentId`,
+   * comparing before/after EXP, level, and unlocked evolutions without ever throwing.
+   */
+  const syncAgentExpById = async (agentId: string): Promise<SyncAgentExpResult | null> => {
+    try {
+      const cleanId = agentId?.trim();
+      if (!cleanId || !AGENT_ID_PATTERN.test(cleanId)) {
+        return null;
+      }
+      const row = agentsRepository.getAgent(cleanId);
+      if (!row || row.nodeId !== nodeId || row.status === 'archived') {
+        return null;
+      }
+      return await syncAgentExpFromRow(row);
+    } catch {
+      return null;
+    }
+  };
+
+  /**
+   * Settles latest CLI non-cached tokens for a local active agent matched by `sessionId`,
+   * comparing before/after EXP, level, and unlocked evolutions without ever throwing.
+   */
+  const syncAgentExpBySession = async (sessionId: string): Promise<SyncAgentExpResult | null> => {
+    try {
+      const cleanSession = sessionId?.trim().toLowerCase();
+      if (!cleanSession) {
+        return null;
+      }
+      const localActiveAgents = agentsRepository.listAgents({ nodeId, includeArchived: false });
+      const matched = localActiveAgents.find(
+        (item) => item.sessionId?.trim().toLowerCase() === cleanSession,
+      );
+      if (!matched) {
+        return null;
+      }
+      return await syncAgentExpFromRow(matched);
+    } catch {
+      return null;
+    }
   };
 
   const hydrateAgentRecord = (
@@ -1764,6 +1904,8 @@ export function createAgentsService(options: AgentsServiceOptions) {
     ensureLocalCoordinatorAgent,
     ensureStartupCoordinator,
     syncExistingAgentsPokemonPersonas,
+    syncAgentExpById,
+    syncAgentExpBySession,
     listAgents,
     readAgent,
     getAgent,
@@ -1784,3 +1926,181 @@ export function createAgentsService(options: AgentsServiceOptions) {
 }
 
 export type AgentsService = ReturnType<typeof createAgentsService>;
+
+const DEFAULT_AGENT_EXP_EVENT_DEBOUNCE_MS = 2_000;
+
+/**
+ * Watches local managed PTY lifecycle (`turn_idle` / `exit`) and local agent group/DM messages,
+ * settles EXP with per-session debouncing/throttling, and emits `agent.progression_updated`
+ * whenever EXP increases, a level-up occurs, or a new evolution unlocks.
+ */
+export function createAgentExpEventWatcher(options: AgentExpEventWatcherOptions) {
+  const {
+    syncAgentExpBySession,
+    syncAgentExpById,
+    publishProgression,
+    subscribePtyLifecycle = subscribeManagedPtyLifecycle,
+    onGroupMessageCreated,
+    debounceMs = DEFAULT_AGENT_EXP_EVENT_DEBOUNCE_MS,
+    now = () => Date.now(),
+  } = options;
+
+  let unsubscribePty: (() => void) | null = null;
+  let unsubscribeMessages: (() => void) | null = null;
+  let stopped = false;
+
+  const lastRunAtByKey = new Map<string, number>();
+  const inFlightKeys = new Set<string>();
+  const pendingTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  const queuedRunners = new Map<string, () => Promise<SyncAgentExpResult | null>>();
+
+  const emitIfProgressed = (result: SyncAgentExpResult | null): void => {
+    if (!result) return;
+    if (!result.expChanged && !result.leveledUp && !result.evolutionUnlocked) return;
+    try {
+      publishProgression({
+        type: 'agent.progression_updated',
+        nodeId: result.agent.nodeId || LOCAL_NODE_ID,
+        agentId: result.agent.id,
+        sessionId: result.agent.sessionId,
+        avatarPokemonId: result.agent.avatarPokemonId,
+        expTokens: result.agent.expTokens ?? 0,
+        exp: result.agent.exp ?? 0,
+        level: result.agent.level ?? 1,
+        currentLevelExp: result.agent.currentLevelExp ?? 0,
+        nextLevelExp: result.agent.nextLevelExp ?? 0,
+        levelProgressPct: result.agent.levelProgressPct ?? 0,
+        isMaxLevel: Boolean(result.agent.isMaxLevel),
+        everstone: Boolean(result.agent.everstone),
+        availableEvolutions: result.agent.availableEvolutions ?? [],
+        leveledUp: result.leveledUp,
+        evolutionUnlocked: result.evolutionUnlocked,
+      });
+    } catch {
+      // Never let WebSocket/publisher exceptions disrupt PTY or chat flows.
+    }
+  };
+
+  const executeKey = (key: string, runner: () => Promise<SyncAgentExpResult | null>): void => {
+    if (stopped) return;
+    inFlightKeys.add(key);
+    lastRunAtByKey.set(key, now());
+    void runner()
+      .then((result) => {
+        if (!stopped) {
+          emitIfProgressed(result);
+        }
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        inFlightKeys.delete(key);
+        if (stopped) return;
+        const queued = queuedRunners.get(key);
+        if (queued && !pendingTimers.has(key)) {
+          queuedRunners.delete(key);
+          scheduleKey(key, queued);
+        }
+      });
+  };
+
+  const scheduleKey = (key: string, runner: () => Promise<SyncAgentExpResult | null>): void => {
+    if (stopped) return;
+    if (inFlightKeys.has(key)) {
+      queuedRunners.set(key, runner);
+      return;
+    }
+
+    const lastRunAt = lastRunAtByKey.get(key);
+    const elapsed = lastRunAt === undefined ? Number.POSITIVE_INFINITY : Math.max(0, now() - lastRunAt);
+    const remainingMs = debounceMs > 0 ? Math.max(0, debounceMs - elapsed) : 0;
+
+    if (remainingMs <= 0) {
+      const existingTimer = pendingTimers.get(key);
+      if (existingTimer) {
+        clearTimeout(existingTimer);
+        pendingTimers.delete(key);
+      }
+      executeKey(key, runner);
+      return;
+    }
+
+    // Within cooldown window: coalesce into a single trailing scan after the remaining window.
+    queuedRunners.set(key, runner);
+    if (!pendingTimers.has(key)) {
+      const timer = setTimeout(() => {
+        pendingTimers.delete(key);
+        const latestRunner = queuedRunners.get(key);
+        queuedRunners.delete(key);
+        if (latestRunner && !stopped) {
+          executeKey(key, latestRunner);
+        }
+      }, remainingMs);
+      timer.unref?.();
+      pendingTimers.set(key, timer);
+    }
+  };
+
+  const triggerBySession = (sessionId: string): void => {
+    const clean = sessionId.trim();
+    if (!clean) return;
+    scheduleKey(`session:${clean.toLowerCase()}`, () => syncAgentExpBySession(clean));
+  };
+
+  const triggerByAgentId = (agentId: string): void => {
+    const clean = agentId.trim();
+    if (!clean || !syncAgentExpById) return;
+    scheduleKey(`agent:${clean.toLowerCase()}`, () => syncAgentExpById(clean));
+  };
+
+  const start = (): void => {
+    stopped = false;
+    if (!unsubscribePty) {
+      unsubscribePty = subscribePtyLifecycle((event) => {
+        if (event.type !== 'turn_idle' && event.type !== 'exit') return;
+        if (event.provider === 'plain-shell') return;
+        const cleanSession = event.sessionId?.trim();
+        if (!cleanSession) return;
+        triggerBySession(cleanSession);
+      });
+    }
+    if (!unsubscribeMessages && onGroupMessageCreated) {
+      unsubscribeMessages = onGroupMessageCreated((message, meta) => {
+        if (meta.origin !== 'local') return;
+        if (message.nodeId !== LOCAL_NODE_ID) return;
+        if (message.senderType !== 'owner' && message.senderType !== 'member') return;
+        const cleanSession = message.sessionId?.trim();
+        if (cleanSession) {
+          triggerBySession(cleanSession);
+          return;
+        }
+        const cleanAgentId = message.agentId?.trim();
+        if (cleanAgentId) {
+          triggerByAgentId(cleanAgentId);
+        }
+      });
+    }
+  };
+
+  const stop = (): void => {
+    stopped = true;
+    unsubscribePty?.();
+    unsubscribePty = null;
+    unsubscribeMessages?.();
+    unsubscribeMessages = null;
+    for (const timer of pendingTimers.values()) {
+      clearTimeout(timer);
+    }
+    pendingTimers.clear();
+    queuedRunners.clear();
+    inFlightKeys.clear();
+  };
+
+  return {
+    start,
+    stop,
+    triggerBySession,
+    triggerByAgentId,
+  };
+}
+
+export type AgentExpEventWatcher = ReturnType<typeof createAgentExpEventWatcher>;

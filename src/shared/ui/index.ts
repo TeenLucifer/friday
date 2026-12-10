@@ -81,3 +81,4 @@ export {
   PixelUsersIcon,
   type PixelIconProps,
 } from '@/shared/ui/PixelIcons';
+export { PokemonTypeBadge, type PokemonTypeBadgeProps } from '@/shared/ui/PokemonTypeBadge';

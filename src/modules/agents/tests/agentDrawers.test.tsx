@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, test, vi } from 'vitest';
 
+import { getPokemonDexMeta } from '@shared/pokemonDexData';
 import type { AgentRecord } from '@/modules/agents/types';
 import type { AgentFullProfileRecord, AgentTemplateRecord } from '@/modules/agents/utils/agentTemplatesApi';
 
@@ -1077,4 +1078,58 @@ test('AgentDetailDrawer supports two-step reset session confirmation and first-t
   await waitFor(() => {
     assert.equal(screen.queryByTestId('agent-drawer-action-reset-session'), null);
   });
+});
+
+test('AgentDetailDrawer displays official Pokédex genus, types, abilities, and flavorText inside progression card only when a partner is selected', async () => {
+  const charmanderMeta = getPokemonDexMeta(4);
+  assert.ok(charmanderMeta);
+
+  const boundAgent = makeAgent({ id: 'agent-dex-bound', avatarPokemonId: 4 });
+  const unboundAgent = makeAgent({ id: 'agent-dex-unbound', avatarPokemonId: null });
+
+  mockAuthenticatedFetch.mockImplementation(async (url: string) => {
+    if (url.includes('agent-dex-unbound')) {
+      return jsonResponse({ agent: { ...unboundAgent, archivedProjects: [], assignedTasks: [] } });
+    }
+    return jsonResponse({ agent: { ...boundAgent, archivedProjects: [], assignedTasks: [] } });
+  });
+
+  const { rerender } = render(
+    <AgentDetailDrawer
+      open
+      agent={boundAgent}
+      onClose={vi.fn()}
+      onOpenTerminal={vi.fn()}
+      onOpenWorkspace={vi.fn()}
+    />,
+  );
+
+  const progression = screen.getByTestId('agent-drawer-progression');
+  assert.equal(within(progression).getByTestId('agent-drawer-pokemon-genus').textContent, charmanderMeta.genus);
+  assert.equal(
+    within(progression).getByTestId('agent-drawer-pokemon-types').textContent,
+    charmanderMeta.types.join(''),
+  );
+  assert.equal(
+    within(progression).getByTestId('agent-drawer-pokemon-abilities').textContent,
+    `特性：${charmanderMeta.abilities.join(' / ')}`,
+  );
+  const flavorEl = within(progression).getByTestId('agent-drawer-pokemon-flavor');
+  assert.equal(flavorEl.textContent, charmanderMeta.flavorText);
+  assert.equal(flavorEl.getAttribute('title'), charmanderMeta.flavorText);
+
+  // Unbound partner (`avatarPokemonId: null`) hides dex types & flavor until chosen.
+  rerender(
+    <AgentDetailDrawer
+      open
+      agent={unboundAgent}
+      onClose={vi.fn()}
+      onOpenTerminal={vi.fn()}
+      onOpenWorkspace={vi.fn()}
+    />,
+  );
+
+  const unboundProgression = screen.getByTestId('agent-drawer-progression');
+  assert.equal(within(unboundProgression).queryByTestId('agent-drawer-pokemon-types'), null);
+  assert.equal(within(unboundProgression).queryByTestId('agent-drawer-pokemon-flavor'), null);
 });

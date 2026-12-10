@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 
 import { WebSocket, type ClientOptions } from 'ws';
 
+import type { PokemonEvolutionEdge, PokemonEvolutionTrigger } from '@shared/pokemonEvolution.js';
 import {
   readAttachmentBlobsForSync,
   type GroupAttachmentSyncBlob,
@@ -13,6 +14,7 @@ import {
   parseDmChannelId,
   parseParticipantKey,
   resolveProjectChannelRef,
+  type AgentProgressionUpdatedEvent,
   type GroupChatService,
   type RemoteNodeMembersQueryOutcome,
 } from '@/modules/group-chat/group-chat.service.js';
@@ -60,6 +62,13 @@ const VALID_PARTICIPANT_KINDS = new Set<GroupChannelParticipantKind>(['user', 'o
 const VALID_PTY_STATES = new Set<GroupMemberPtyState>(['running', 'idle', 'exited', 'external_locked', 'unknown']);
 const VALID_MEMBER_ROLES = new Set<GroupMemberRole>(['owner', 'member']);
 const VALID_PROJECT_STATUSES = new Set<WorkbenchTaskStatus>(['todo', 'in_progress', 'in_review', 'done', 'archived']);
+const VALID_EVOLUTION_TRIGGERS = new Set<PokemonEvolutionTrigger>([
+  'level-up',
+  'item',
+  'happiness',
+  'trade',
+  'other',
+]);
 
 export type GroupSyncStatusSnapshot = {
   nodeId: string;
@@ -839,6 +848,70 @@ function parseRemoteUnassignedTask(raw: unknown): GroupUnassignedTaskRecord | nu
   };
 }
 
+function parseSyncAgentProgressionPayload(raw: unknown): AgentProgressionUpdatedEvent | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const record = raw as Record<string, unknown>;
+  const agentId = typeof record.agentId === 'string' ? record.agentId.trim() : '';
+  if (!agentId) return null;
+
+  const rawEvolutions = Array.isArray(record.availableEvolutions) ? record.availableEvolutions : [];
+  const availableEvolutions: PokemonEvolutionEdge[] = [];
+  for (const item of rawEvolutions) {
+    if (!item || typeof item !== 'object') continue;
+    const edge = item as Record<string, unknown>;
+    if (typeof edge.to !== 'number' || !Number.isInteger(edge.to) || edge.to <= 0) continue;
+    const minLevel =
+      typeof edge.minLevel === 'number' && Number.isFinite(edge.minLevel)
+        ? Math.max(1, Math.floor(edge.minLevel))
+        : 1;
+    const trigger: PokemonEvolutionTrigger =
+      typeof edge.trigger === 'string' && VALID_EVOLUTION_TRIGGERS.has(edge.trigger as PokemonEvolutionTrigger)
+        ? (edge.trigger as PokemonEvolutionTrigger)
+        : 'other';
+    availableEvolutions.push({ to: edge.to, minLevel, trigger });
+  }
+
+  return {
+    type: 'agent.progression_updated',
+    nodeId: typeof record.nodeId === 'string' && record.nodeId.trim() ? record.nodeId.trim() : LOCAL_NODE_ID,
+    agentId,
+    sessionId: typeof record.sessionId === 'string' && record.sessionId.trim() ? record.sessionId.trim() : null,
+    avatarPokemonId:
+      typeof record.avatarPokemonId === 'number' && Number.isInteger(record.avatarPokemonId) && record.avatarPokemonId > 0
+        ? record.avatarPokemonId
+        : null,
+    expTokens:
+      typeof record.expTokens === 'number' && Number.isFinite(record.expTokens)
+        ? Math.max(0, Math.floor(record.expTokens))
+        : 0,
+    exp:
+      typeof record.exp === 'number' && Number.isFinite(record.exp)
+        ? Math.max(0, Math.floor(record.exp))
+        : 0,
+    level:
+      typeof record.level === 'number' && Number.isFinite(record.level)
+        ? Math.max(1, Math.floor(record.level))
+        : 1,
+    currentLevelExp:
+      typeof record.currentLevelExp === 'number' && Number.isFinite(record.currentLevelExp)
+        ? Math.max(0, Math.floor(record.currentLevelExp))
+        : 0,
+    nextLevelExp:
+      typeof record.nextLevelExp === 'number' && Number.isFinite(record.nextLevelExp)
+        ? Math.max(0, Math.floor(record.nextLevelExp))
+        : 0,
+    levelProgressPct:
+      typeof record.levelProgressPct === 'number' && Number.isFinite(record.levelProgressPct)
+        ? record.levelProgressPct
+        : 0,
+    isMaxLevel: Boolean(record.isMaxLevel),
+    everstone: Boolean(record.everstone),
+    availableEvolutions,
+    leveledUp: Boolean(record.leveledUp),
+    evolutionUnlocked: Boolean(record.evolutionUnlocked),
+  };
+}
+
 function sendJson(ws: WebSocket | null, payload: Record<string, unknown>): boolean {
   if (!ws || ws.readyState !== WS_OPEN_STATE) return false;
   try {
@@ -879,6 +952,7 @@ export function createGroupChatSyncManager(dependencies: GroupChatSyncManagerDep
   const pendingMemberRequests = new Map<string, PendingMemberRequest>();
   let unsubscribeMessages: (() => void) | null = null;
   let unsubscribeChannels: (() => void) | null = null;
+  let unsubscribeProgression: (() => void) | null = null;
   let unsubscribeNodes: (() => void) | null = null;
   let started = false;
 
@@ -1271,10 +1345,23 @@ export function createGroupChatSyncManager(dependencies: GroupChatSyncManagerDep
     return syncedCount;
   };
 
+  const resolveStoredNodeIdForInboundPeer = (peer: InboundHubPeer): string => {
+    const canonicalPeerId = normalizePeerIdToken(peer.peerId);
+    if (canonicalPeerId) {
+      for (const entry of outboundNodes.values()) {
+        if (getOutboundCanonicalPeerId(entry) === canonicalPeerId) {
+          return entry.node.id;
+        }
+      }
+    }
+    return getInboundCanonicalPeerId(peer);
+  };
+
   /** Handles an inbound `/ws/group-sync` connection from a paired Hub server (Node side). */
   const handleSyncConnection = (ws: WebSocket): void => {
     ensureMessageSubscription();
     ensureChannelSubscription();
+    ensureProgressionSubscription();
     const peer: InboundHubPeer = {
       ws,
       greeted: false,
@@ -1363,6 +1450,41 @@ export function createGroupChatSyncManager(dependencies: GroupChatSyncManagerDep
           onlyIfExists: frame.onlyIfExists === true,
           perspectiveNormalizedToLocal: isProjectGroupChannelId(normalizedChannel.id) || (isPeerMeshMode && normalizedChannel.kind === 'dm'),
         });
+        return;
+      }
+
+      if (frame.type === 'agent_progression_updated') {
+        const parsed = parseSyncAgentProgressionPayload(frame.event ?? frame);
+        if (!parsed) return;
+        const selfTokens = new Set(
+          [resolveSelfPeerId(), peer.assignedNodeId, groupChatService.getAssignedNodeIdOnHub()]
+            .map((item) => item?.trim().toLowerCase())
+            .filter((item): item is string => Boolean(item)),
+        );
+        const rawNodeLower = parsed.nodeId.trim().toLowerCase();
+        if (rawNodeLower && rawNodeLower !== LOCAL_NODE_ID && selfTokens.has(rawNodeLower)) {
+          return;
+        }
+        const sourceNodeId = resolveStoredNodeIdForInboundPeer(peer);
+        const peerSelfTokens = new Set(
+          [peer.peerId, peer.hubNodeId]
+            .map((item) => item?.trim().toLowerCase())
+            .filter((item): item is string => Boolean(item)),
+        );
+        const effectiveNodeId =
+          !rawNodeLower || rawNodeLower === LOCAL_NODE_ID || peerSelfTokens.has(rawNodeLower)
+            ? sourceNodeId
+            : parsed.nodeId;
+        groupChatService.publishAgentProgressionUpdated(
+          {
+            ...parsed,
+            nodeId: effectiveNodeId,
+          },
+          {
+            origin: 'downstream',
+            sourceNodeId,
+          },
+        );
         return;
       }
 
@@ -1616,6 +1738,36 @@ export function createGroupChatSyncManager(dependencies: GroupChatSyncManagerDep
 
       if (frame.type === 'members_response') {
         handleMembersResponseFrame(ws, frame);
+        return;
+      }
+
+      if (frame.type === 'agent_progression_updated') {
+        const parsed = parseSyncAgentProgressionPayload(frame.event ?? frame);
+        if (!parsed) return;
+        const selfPeerId = resolveSelfPeerId()?.toLowerCase();
+        const rawNodeLower = parsed.nodeId.trim().toLowerCase();
+        if (selfPeerId && rawNodeLower === selfPeerId) {
+          return;
+        }
+        const remoteAliases = new Set(
+          [entry.remotePeerId, entry.node.peerId, entry.node.id]
+            .map((item) => item?.trim().toLowerCase())
+            .filter((item): item is string => Boolean(item)),
+        );
+        const effectiveNodeId =
+          !rawNodeLower || rawNodeLower === LOCAL_NODE_ID || remoteAliases.has(rawNodeLower)
+            ? entry.node.id
+            : parsed.nodeId;
+        groupChatService.publishAgentProgressionUpdated(
+          {
+            ...parsed,
+            nodeId: effectiveNodeId,
+          },
+          {
+            origin: 'upstream',
+            sourceNodeId: entry.node.id,
+          },
+        );
       }
     });
 
@@ -1867,10 +2019,67 @@ export function createGroupChatSyncManager(dependencies: GroupChatSyncManagerDep
     });
   };
 
+  const ensureProgressionSubscription = (): void => {
+    if (unsubscribeProgression) return;
+    unsubscribeProgression = groupChatService.onAgentProgressionUpdated((event, meta) => {
+      if (meta.origin === 'downstream') return;
+      if (inboundHubPeers.size === 0 && outboundNodes.size === 0) return;
+
+      const sentPeerIds = new Set<string>();
+      if (meta.origin === 'local') {
+        for (const peer of getActiveInboundPeersDeduplicated()) {
+          const peerCanonicalId = normalizePeerIdToken(peer.peerId);
+          if (peerCanonicalId) {
+            sentPeerIds.add(peerCanonicalId);
+          }
+          if (
+            !sendJson(peer.ws, {
+              type: 'agent_progression_updated',
+              event: {
+                ...event,
+                nodeId: LOCAL_NODE_ID,
+              },
+            })
+          ) {
+            inboundHubPeers.delete(peer.ws);
+          }
+        }
+      }
+
+      for (const [nodeId, entry] of outboundNodes.entries()) {
+        const canonicalPeerId = getOutboundCanonicalPeerId(entry);
+        if (
+          meta.origin === 'upstream'
+          && (meta.sourceNodeId === nodeId || meta.sourceNodeId === canonicalPeerId)
+        ) {
+          continue;
+        }
+        if (
+          entry.state !== 'connected'
+          || !entry.handshakeComplete
+          || entry.ws?.readyState !== WS_OPEN_STATE
+        ) {
+          continue;
+        }
+        if (isOutboundSupersededByInbound(entry)) continue;
+        const normalizedRemotePeerId = normalizePeerIdToken(canonicalPeerId);
+        if (normalizedRemotePeerId && sentPeerIds.has(normalizedRemotePeerId)) continue;
+        if (normalizedRemotePeerId) sentPeerIds.add(normalizedRemotePeerId);
+        sendJson(entry.ws, {
+          type: 'agent_progression_updated',
+          event: meta.origin === 'local'
+            ? { ...event, nodeId: LOCAL_NODE_ID }
+            : event,
+        });
+      }
+    });
+  };
+
   const start = (): void => {
     started = true;
     ensureMessageSubscription();
     ensureChannelSubscription();
+    ensureProgressionSubscription();
     if (nodesService) {
       reconcileNodes(nodesService.listStoredRemoteNodes());
       if (!unsubscribeNodes) {
@@ -1889,6 +2098,8 @@ export function createGroupChatSyncManager(dependencies: GroupChatSyncManagerDep
     unsubscribeMessages = null;
     unsubscribeChannels?.();
     unsubscribeChannels = null;
+    unsubscribeProgression?.();
+    unsubscribeProgression = null;
 
     for (const entry of [...outboundNodes.values()]) {
       closeOutboundConnection(entry);

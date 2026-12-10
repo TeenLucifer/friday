@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { Check, Shuffle } from 'lucide-react';
 
+import { getPokemonDexMeta } from '@shared/pokemonDexData';
 import {
   getGymBadgeRegionForValue,
   GYM_BADGE_OPTIONS,
@@ -22,7 +23,7 @@ import {
 import { POKEMON_CHINESE_NAMES } from '@/modules/group-chat/pokemonChineseNames';
 import { POKEMON_ENGLISH_NAMES } from '@/modules/group-chat/pokemonEnglishNames';
 import { matchesAnyFuzzyField, scoreAnyFuzzyField } from '@/shared/fuzzySearch';
-import { PixelBusyMatrix, PixelCloseIcon, PixelSearchIcon } from '@/shared/ui';
+import { PixelBusyMatrix, PixelCloseIcon, PixelSearchIcon, PokemonTypeBadge } from '@/shared/ui';
 
 export type PokemonAvatarPickerModalProps = {
   open: boolean;
@@ -85,6 +86,10 @@ const ALL_POKEDEX_ENTRIES: readonly PokedexEntry[] = Array.from(
       src: `/avatars/pokemon/${id}.png`,
     };
   },
+);
+
+const POKEDEX_ENTRY_BY_ID: ReadonlyMap<number, PokedexEntry> = new Map(
+  ALL_POKEDEX_ENTRIES.map((entry) => [entry.id, entry]),
 );
 
 const PROJECT_ITEM_AND_RELIC_ENTRIES: readonly ProjectEmblemEntry[] = [
@@ -219,6 +224,7 @@ export function PokemonAvatarPickerModal({
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [selectedRegion, setSelectedRegion] = useState<GymBadgeRegionKey | null>(null);
   const [selectedProjectTab, setSelectedProjectTab] = useState<ProjectPickerTabKey | null>(null);
+  const [hoveredPokemonId, setHoveredPokemonId] = useState<number | null>(null);
 
   useEffect(() => {
     if (!open) return undefined;
@@ -287,8 +293,19 @@ export function PokemonAvatarPickerModal({
         scored.push({ entry, score: 1100 });
         continue;
       }
+      const dexMeta = getPokemonDexMeta(entry.id);
       const score = scoreAnyFuzzyField(
-        [entry.zhName, entry.enName, entry.easterEggTitle, entry.dexLabel, entry.paddedId, String(entry.id)],
+        [
+          entry.zhName,
+          entry.enName,
+          entry.easterEggTitle,
+          entry.dexLabel,
+          entry.paddedId,
+          String(entry.id),
+          dexMeta?.genus,
+          ...(dexMeta?.types ?? []),
+          ...(dexMeta?.abilities ?? []),
+        ],
         trimmedQuery,
       );
       if (score > 0) {
@@ -303,6 +320,13 @@ export function PokemonAvatarPickerModal({
 
   const visibleEntries = filteredEntries.slice(0, visibleCount);
   const remainingCount = Math.max(0, filteredEntries.length - visibleEntries.length);
+  const previewPokemonId =
+    mode === 'pokemon-only'
+      ? (hoveredPokemonId ?? activePokemonId ?? visibleEntries[0]?.id ?? null)
+      : null;
+  const previewEntry =
+    previewPokemonId !== null ? (POKEDEX_ENTRY_BY_ID.get(previewPokemonId) ?? null) : null;
+  const previewDexMeta = previewEntry ? getPokemonDexMeta(previewEntry.id) : null;
 
   const commitDefaultCollage = async () => {
     if (savingKey) return;
@@ -736,7 +760,7 @@ export function PokemonAvatarPickerModal({
                       setQuery(event.target.value);
                       setVisibleCount(PAGE_SIZE);
                     }}
-                    placeholder="搜索中文名（如 杰尼龟 / 皮卡丘）、英文名或编号 #0007…"
+                    placeholder="搜索中文名、属性（如 火 / 超能力）、分类、英文名或编号 #0007…"
                     className="h-8 w-full rounded-md border border-border/75 bg-background pl-8 pr-3 text-xs text-foreground placeholder:text-muted-foreground/60 focus:border-primary/60 focus:outline-none"
                   />
                 </div>
@@ -771,11 +795,25 @@ export function PokemonAvatarPickerModal({
                   <>
                     <div
                       data-testid="pokemon-picker-grid"
+                      onMouseLeave={() => setHoveredPokemonId(null)}
                       className="grid grid-cols-4 gap-2 sm:grid-cols-5 md:grid-cols-6"
                     >
                       {visibleEntries.map((entry) => {
                         const isSelected = activePokemonId === entry.id;
                         const isSavingThis = savingKey === `pokemon:${entry.id}`;
+                        const dexMeta = getPokemonDexMeta(entry.id);
+                        const baseTitle = entry.easterEggTitle
+                          ? `${entry.zhName} · ${entry.easterEggTitle} (${entry.enName}) ${entry.dexLabel}`
+                          : `${entry.zhName} (${entry.enName}) ${entry.dexLabel}`;
+                        const dexTitleLine = dexMeta
+                          ? [
+                              [dexMeta.genus, dexMeta.types.join('/')].filter(Boolean).join(' · '),
+                              dexMeta.flavorText,
+                            ]
+                              .filter(Boolean)
+                              .join(' — ')
+                          : '';
+                        const cardTitle = dexTitleLine ? `${baseTitle}\n${dexTitleLine}` : baseTitle;
                         return (
                           <button
                             key={entry.id}
@@ -783,11 +821,9 @@ export function PokemonAvatarPickerModal({
                             data-testid={`pokemon-picker-item-${entry.id}`}
                             aria-pressed={isSelected}
                             disabled={Boolean(savingKey)}
-                            title={
-                              entry.easterEggTitle
-                                ? `${entry.zhName} · ${entry.easterEggTitle} (${entry.enName}) ${entry.dexLabel}`
-                                : `${entry.zhName} (${entry.enName}) ${entry.dexLabel}`
-                            }
+                            title={cardTitle}
+                            onMouseEnter={() => setHoveredPokemonId(entry.id)}
+                            onFocus={() => setHoveredPokemonId(entry.id)}
                             onClick={() => void commitPokemon(entry.id)}
                             className={`relative flex flex-col items-center gap-1 rounded-lg border px-1.5 py-2 text-center transition-all ${
                               isSelected
@@ -851,6 +887,56 @@ export function PokemonAvatarPickerModal({
                   </>
                 )}
               </div>
+
+              {/* Compact Pokédex Preview Bar (follows hover/focus, defaults to selected partner) */}
+              {previewEntry && previewDexMeta && (
+                <div
+                  data-testid="pokemon-picker-dex-preview"
+                  className="mt-3 flex shrink-0 items-center gap-2.5 rounded-md border border-border/75 bg-muted/30 px-3 py-2"
+                >
+                  <img
+                    src={previewEntry.src}
+                    alt={previewEntry.zhName}
+                    style={{ imageRendering: 'pixelated' }}
+                    className="h-8 w-8 shrink-0 select-none object-contain [image-rendering:pixelated]"
+                  />
+                  <div className="min-w-0 flex-1 space-y-0.5">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="font-pixel text-[9px] text-muted-foreground">
+                        {previewEntry.dexLabel}
+                      </span>
+                      <span className="text-xs font-semibold text-foreground">
+                        {previewEntry.zhName}
+                      </span>
+                      {previewDexMeta.genus && (
+                        <span className="text-[11px] text-muted-foreground">
+                          {previewDexMeta.genus}
+                        </span>
+                      )}
+                      {previewDexMeta.types.length > 0 && (
+                        <span className="inline-flex items-center gap-1">
+                          {previewDexMeta.types.map((type) => (
+                            <PokemonTypeBadge key={type} type={type} />
+                          ))}
+                        </span>
+                      )}
+                      {previewDexMeta.abilities.length > 0 && (
+                        <span className="text-[11px] text-muted-foreground">
+                          特性：{previewDexMeta.abilities.join(' / ')}
+                        </span>
+                      )}
+                    </div>
+                    {previewDexMeta.flavorText && (
+                      <p
+                        title={previewDexMeta.flavorText}
+                        className="line-clamp-2 text-[11px] leading-snug text-muted-foreground"
+                      >
+                        {previewDexMeta.flavorText}
+                      </p>
+                    )}
+                  </div>
+                </div>
+              )}
             </>
           )}
         </div>

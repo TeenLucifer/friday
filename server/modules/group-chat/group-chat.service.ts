@@ -4,6 +4,7 @@ import path from 'node:path';
 
 import type { WebSocket } from 'ws';
 
+import type { PokemonEvolutionEdge } from '@shared/pokemonEvolution.js';
 import {
   groupChatDb,
   userDb,
@@ -171,6 +172,30 @@ export type GroupMessageOriginMeta = {
 };
 
 export type GroupChannelOriginMeta = {
+  origin: 'local' | 'upstream' | 'downstream';
+  sourceNodeId?: string;
+};
+
+export type AgentProgressionUpdatedEvent = {
+  type: 'agent.progression_updated';
+  nodeId: string;
+  agentId: string;
+  sessionId: string | null;
+  avatarPokemonId: number | null;
+  expTokens: number;
+  exp: number;
+  level: number;
+  currentLevelExp: number;
+  nextLevelExp: number;
+  levelProgressPct: number;
+  isMaxLevel: boolean;
+  everstone: boolean;
+  availableEvolutions: PokemonEvolutionEdge[];
+  leveledUp: boolean;
+  evolutionUnlocked: boolean;
+};
+
+export type AgentProgressionOriginMeta = {
   origin: 'local' | 'upstream' | 'downstream';
   sourceNodeId?: string;
 };
@@ -851,6 +876,9 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
   >();
   const channelUpsertedListeners = new Set<
     (channel: GroupChannelRecord, meta: GroupChannelOriginMeta) => void
+  >();
+  const agentProgressionListeners = new Set<
+    (event: AgentProgressionUpdatedEvent, meta: AgentProgressionOriginMeta) => void
   >();
 
   const emitChannelUpserted = (
@@ -3196,6 +3224,58 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
     };
   };
 
+  /**
+   * Broadcasts an `agent.progression_updated` frame to all connected `/ws/group` browser clients
+   * and notifies `/ws/group-sync` listeners for cross-node forwarding.
+   */
+  const publishAgentProgressionUpdated = (
+    input: Omit<AgentProgressionUpdatedEvent, 'type'> & { type?: 'agent.progression_updated' },
+    meta: AgentProgressionOriginMeta = { origin: 'local' },
+  ): AgentProgressionUpdatedEvent => {
+    const frame: AgentProgressionUpdatedEvent = {
+      type: 'agent.progression_updated',
+      nodeId: input.nodeId?.trim() || LOCAL_NODE_ID,
+      agentId: input.agentId.trim(),
+      sessionId: input.sessionId?.trim() || null,
+      avatarPokemonId:
+        typeof input.avatarPokemonId === 'number' && Number.isInteger(input.avatarPokemonId)
+          ? input.avatarPokemonId
+          : null,
+      expTokens: Math.max(0, Math.floor(Number.isFinite(input.expTokens) ? input.expTokens : 0)),
+      exp: Math.max(0, Math.floor(Number.isFinite(input.exp) ? input.exp : 0)),
+      level: Math.max(1, Math.floor(Number.isFinite(input.level) ? input.level : 1)),
+      currentLevelExp: Math.max(0, Math.floor(Number.isFinite(input.currentLevelExp) ? input.currentLevelExp : 0)),
+      nextLevelExp: Math.max(0, Math.floor(Number.isFinite(input.nextLevelExp) ? input.nextLevelExp : 0)),
+      levelProgressPct: Number.isFinite(input.levelProgressPct) ? input.levelProgressPct : 0,
+      isMaxLevel: Boolean(input.isMaxLevel),
+      everstone: Boolean(input.everstone),
+      availableEvolutions: Array.isArray(input.availableEvolutions) ? input.availableEvolutions : [],
+      leveledUp: Boolean(input.leveledUp),
+      evolutionUnlocked: Boolean(input.evolutionUnlocked),
+    };
+    broadcastWsFrame(frame);
+    for (const listener of [...agentProgressionListeners]) {
+      try {
+        listener(frame, meta);
+      } catch (error) {
+        console.warn(
+          '[WARN] GroupChat agentProgression listener failed:',
+          error instanceof Error ? error.message : String(error),
+        );
+      }
+    }
+    return frame;
+  };
+
+  const onAgentProgressionUpdated = (
+    listener: (event: AgentProgressionUpdatedEvent, meta: AgentProgressionOriginMeta) => void,
+  ): (() => void) => {
+    agentProgressionListeners.add(listener);
+    return () => {
+      agentProgressionListeners.delete(listener);
+    };
+  };
+
   return {
     repository,
     getNodeId,
@@ -3237,6 +3317,8 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
     subscribeDesktopNotifications,
     onMessageCreated,
     onChannelUpserted,
+    publishAgentProgressionUpdated,
+    onAgentProgressionUpdated,
   };
 }
 

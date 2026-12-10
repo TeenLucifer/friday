@@ -13,6 +13,7 @@ import {
   Zap,
 } from 'lucide-react';
 
+import { getPokemonDexMeta } from '@shared/pokemonDexData';
 import { useAgentsOptional } from '@/modules/agents/AgentsContext';
 import PokemonEvolutionModal from '@/modules/agents/PokemonEvolutionModal';
 import {
@@ -46,7 +47,13 @@ import {
   normalizeNodeId,
   type PlatformBadge,
 } from '@/shared/nodeRouting';
-import { PixelBusyMatrix, PixelCloseIcon, PixelFolderIcon, PixelTerminalIcon } from '@/shared/ui';
+import {
+  PixelBusyMatrix,
+  PixelCloseIcon,
+  PixelFolderIcon,
+  PixelTerminalIcon,
+  PokemonTypeBadge,
+} from '@/shared/ui';
 
 export type AgentDetailDrawerProps = {
   agent: AgentRecord | null;
@@ -293,6 +300,7 @@ function AgentDetailDrawerContent({
   const pokemonSpec = resolveAgentPokemonSpec(displayAgent);
   const currentPokemonId = displayAgent.avatarPokemonId ?? pokemonSpec.id;
   const partnerName = getPokemonChineseName(currentPokemonId) || pokemonSpec.name;
+  const partnerDexMeta = !canPickInitialPokemon ? getPokemonDexMeta(currentPokemonId) : null;
   const liveStatus = resolveAgentLiveStatus(displayAgent, busySessionIds);
   const liveStatusMeta = getLiveStatusMeta(liveStatus);
   const matchedNodePlatform = nodes.find((n) => normalizeNodeId(n.id) === nodeId)?.platform;
@@ -576,6 +584,41 @@ function AgentDetailDrawerContent({
                 {progression.isMaxLevel ? ' MAX' : ''}
               </span>
             </div>
+
+            {/* Official Pokédex Meta (only shown after a partner Pokémon is bound) */}
+            {partnerDexMeta && (
+              <div className="space-y-1">
+                <div className="flex flex-wrap items-center gap-1.5 text-[10px] text-muted-foreground">
+                  {partnerDexMeta.genus && (
+                    <span data-testid="agent-drawer-pokemon-genus">{partnerDexMeta.genus}</span>
+                  )}
+                  {partnerDexMeta.types.length > 0 && (
+                    <span
+                      data-testid="agent-drawer-pokemon-types"
+                      className="inline-flex items-center gap-1"
+                    >
+                      {partnerDexMeta.types.map((type) => (
+                        <PokemonTypeBadge key={type} type={type} />
+                      ))}
+                    </span>
+                  )}
+                  {partnerDexMeta.abilities.length > 0 && (
+                    <span data-testid="agent-drawer-pokemon-abilities">
+                      特性：{partnerDexMeta.abilities.join(' / ')}
+                    </span>
+                  )}
+                </div>
+                {partnerDexMeta.flavorText && (
+                  <p
+                    data-testid="agent-drawer-pokemon-flavor"
+                    title={partnerDexMeta.flavorText}
+                    className="line-clamp-2 text-[11px] leading-snug text-muted-foreground"
+                  >
+                    {partnerDexMeta.flavorText}
+                  </p>
+                )}
+              </div>
+            )}
 
             {/* EXP Progress Bar & Numeric Readout */}
             <div className="space-y-1">

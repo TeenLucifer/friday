@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, test, vi } from 'vitest';
 
+import { getPokemonDexMeta } from '@shared/pokemonDexData';
 import {
   buildAgentAvatarIndex,
   buildMentionCandidates,
@@ -631,4 +632,73 @@ test('GroupChatHeader allows clicking the header avatar on both main group ("gro
   );
 
   assert.equal(screen.queryByTestId('project-group-avatar-trigger'), null);
+});
+
+test('PokemonAvatarPickerModal pokemon-only mode searches by official type/genus, enriches card title, and updates dex preview bar on hover/focus without affecting project mode', () => {
+  const arceusMeta = getPokemonDexMeta(493);
+  const charmanderMeta = getPokemonDexMeta(4);
+  const mewtwoMeta = getPokemonDexMeta(150);
+  assert.ok(arceusMeta);
+  assert.ok(charmanderMeta);
+  assert.ok(mewtwoMeta);
+
+  const { rerender } = render(
+    <PokemonAvatarPickerModal
+      open
+      mode="pokemon-only"
+      currentPokemonId={493}
+      onSelectPokemon={vi.fn()}
+      onClose={vi.fn()}
+    />,
+  );
+
+  // 1. Default preview bar shows currently selected partner (#493 阿尔宙斯).
+  const preview = screen.getByTestId('pokemon-picker-dex-preview');
+  assert.ok(preview.textContent?.includes('阿尔宙斯'));
+  assert.ok(preview.textContent?.includes(arceusMeta.genus));
+  assert.ok(preview.textContent?.includes(arceusMeta.types[0]!));
+  assert.ok(preview.textContent?.includes(arceusMeta.abilities[0]!));
+  assert.ok(preview.textContent?.includes(arceusMeta.flavorText));
+
+  // 2. Card title includes genus, types, and flavorText; hover & focus update preview bar.
+  const charmanderCard = screen.getByTestId('pokemon-picker-item-4');
+  const cardTitle = charmanderCard.getAttribute('title') ?? '';
+  assert.ok(cardTitle.includes(charmanderMeta.genus));
+  assert.ok(cardTitle.includes(charmanderMeta.types[0]!));
+  assert.ok(cardTitle.includes(charmanderMeta.flavorText));
+
+  fireEvent.mouseEnter(charmanderCard);
+  assert.ok(preview.textContent?.includes('小火龙'));
+  assert.ok(preview.textContent?.includes(charmanderMeta.genus));
+  assert.ok(preview.textContent?.includes(charmanderMeta.flavorText));
+
+  // Mouse leaving grid restores default selected partner (#493).
+  fireEvent.mouseLeave(screen.getByTestId('pokemon-picker-grid'));
+  assert.ok(preview.textContent?.includes('阿尔宙斯'));
+
+  // 3. Search by official type ("超能力") matches #150 超梦 and keyboard focus updates preview.
+  const searchInput = screen.getByTestId('pokemon-picker-search');
+  fireEvent.change(searchInput, { target: { value: '超能力' } });
+  const mewtwoCard = screen.getByTestId('pokemon-picker-item-150');
+  fireEvent.focus(mewtwoCard);
+  assert.ok(preview.textContent?.includes('超梦'));
+  assert.ok(preview.textContent?.includes(mewtwoMeta.genus));
+  assert.ok(preview.textContent?.includes('超能力'));
+  assert.ok(preview.textContent?.includes(mewtwoMeta.flavorText));
+
+  // 4. Search by official genus ("创造宝可梦") matches #493 阿尔宙斯.
+  fireEvent.change(searchInput, { target: { value: '创造宝可梦' } });
+  assert.ok(screen.getByTestId('pokemon-picker-item-493'));
+
+  // 5. Project mode stays clean and never renders the Pokémon dex preview bar.
+  rerender(
+    <PokemonAvatarPickerModal
+      open
+      mode="project"
+      currentProjectAvatar="ball:master"
+      onSelectProjectAvatar={vi.fn()}
+      onClose={vi.fn()}
+    />,
+  );
+  assert.equal(screen.queryByTestId('pokemon-picker-dex-preview'), null);
 });

@@ -99,6 +99,8 @@ import {
   USER_PARTICIPANT_KEY,
   USER_READER_ID,
   validateAndNormalizeMentions,
+  type AgentProgressionOriginMeta,
+  type AgentProgressionUpdatedEvent,
   type ClientVisibilityState,
   type DmTargetInput,
   type EnsureDmChannelInput,
@@ -199,6 +201,8 @@ export {
 };
 
 export type {
+  AgentProgressionOriginMeta,
+  AgentProgressionUpdatedEvent,
   ClientVisibilityState,
   DmTargetInput,
   DmWakeTarget,
