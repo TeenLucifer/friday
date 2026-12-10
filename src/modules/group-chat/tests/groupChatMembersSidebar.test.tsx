@@ -354,6 +354,9 @@ test('Main group groups members strictly by node (local first, coordinator pinne
     />,
   );
 
+  // Header omits the redundant "N 在线" badge in the main work group.
+  assert.equal(screen.queryByTestId('chat-members-online-count'), null);
+
   // Zero fragmented per-project headings render in main work group.
   assert.equal(screen.queryByText('零碎历史项目 A'), null);
   assert.equal(screen.queryByText('零碎历史项目 B'), null);
@@ -444,8 +447,28 @@ test('Project group keeps flat member list intact while benefiting from left-edg
   );
 
   assert.ok(screen.getByTestId('project-members-list'));
+  assert.equal(screen.queryByTestId('chat-members-online-count'), null);
+  assert.equal(screen.queryByTestId('project-group-members-readonly-badge'), null);
   assert.equal(screen.queryAllByTestId(/^chat-members-node-group-/).length, 0);
   assert.ok(screen.getByTestId('group-chat-members-resize-handle'));
   assert.ok(screen.getByText('星期五 · high'));
   assert.ok(screen.getByText('工程 1 号'));
+});
+
+test('Archived project group keeps readonly badge in header without online-count badge', () => {
+  render(
+    <GroupChatMembersSidebar
+      activeChannel={{ ...makeProjectGroupChannel(), projectStatus: 'archived' }}
+      members={SAMPLE_MEMBERS}
+      unassignedTasks={[]}
+      nodes={SAMPLE_NODES}
+      isLoading={false}
+      onStartDm={vi.fn(async () => null)}
+      onFocusTask={vi.fn()}
+    />,
+  );
+
+  assert.equal(screen.getByTestId('project-group-members-heading').textContent, '历史成员 (2)');
+  assert.equal(screen.getByTestId('project-group-members-readonly-badge').textContent, '只读');
+  assert.equal(screen.queryByTestId('chat-members-online-count'), null);
 });

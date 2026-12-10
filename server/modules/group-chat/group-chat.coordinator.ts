@@ -112,6 +112,8 @@ const WAKEUP_FAILURE_BACKOFF_MAX_MS = 60_000;
 const DEFAULT_ONBOARDING_DEDUPE_WINDOW_MS = 10_000;
 const INITIAL_DM_WAKEUP_WINDOW_MS = 10 * 60 * 1_000;
 const INITIAL_DM_WAKEUP_MAX_MESSAGES = 8;
+const MAX_REPLAYED_MESSAGE_IDS = 5_000;
+const REPLAY_CURSOR_SKEW_GRACE_MS = 5_000;
 const NO_CONVERSATION_FOUND_REGEX =
   /No conversation found with session ID(?:\s*:\s*([a-zA-Z0-9_.\-:]+))?/i;
 
@@ -374,6 +376,45 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
   const ptyKeyToAgentId = new Map<string, string>();
   const clearedInvalidSessionIds = new Set<string>();
   const announcedCrashExits = new Set<string>();
+  const replayedMessageIds = new Set<number>();
+  const recordReplayedMessageId = (messageId: number): void => {
+    if (!Number.isInteger(messageId) || messageId <= 0) return;
+    replayedMessageIds.add(messageId);
+    if (replayedMessageIds.size > MAX_REPLAYED_MESSAGE_IDS) {
+      const oldest = replayedMessageIds.values().next().value;
+      if (oldest !== undefined) {
+        replayedMessageIds.delete(oldest);
+      }
+    }
+  };
+  /**
+   * Filters out historical replayed messages from unread slices so a subsequent real-time `@`
+   * wakeup never spills days-old synced history into the agent's prompt.
+   */
+  const filterOutHistoricalReplays = (
+    messages: GroupMessageRecord[],
+    cursor?: { lastMessageId: number; updatedAt?: string } | null,
+  ): GroupMessageRecord[] => {
+    const cursorBaselineMs = (() => {
+      if (!cursor || cursor.lastMessageId <= 0) return null;
+      const cursorMsg = groupChatService.repository.getMessageById(cursor.lastMessageId);
+      const cursorMsgMs = cursorMsg ? parseWakeupMessageTimestampMs(cursorMsg.createdAt) : null;
+      if (cursorMsgMs !== null) return cursorMsgMs;
+      return cursor.updatedAt ? parseWakeupMessageTimestampMs(cursor.updatedAt) : null;
+    })();
+    return messages.filter((msg) => {
+      if (replayedMessageIds.has(msg.id)) {
+        return false;
+      }
+      if (cursorBaselineMs !== null) {
+        const msgCreatedMs = parseWakeupMessageTimestampMs(msg.createdAt);
+        if (msgCreatedMs !== null && msgCreatedMs < cursorBaselineMs - REPLAY_CURSOR_SKEW_GRACE_MS) {
+          return false;
+        }
+      }
+      return true;
+    });
+  };
   // Keyed by `taskId` (task-level) or `taskId::sessionId` (session-level).
   const pendingWakeups = new Map<string, Set<string>>();
   // For non-owner members explicitly `@`mentioned by the boss in `'group'`, tracks exact message IDs
@@ -717,11 +758,15 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
           // Prefer exact triggering main-group mention IDs (user/member/peer-Friday/system_fallback)
           // merged with recent OWNER_READER_ID unread context so the targeted coordinator never misses a ping
           // and never gets woken on its own self-messages.
-          const unreadFromOwnerCursor = groupChatService.repository.listUnreadForReader(OWNER_READER_ID, {
-            channelId: MAIN_GROUP_CHANNEL_ID,
-            excludeSenderTypes: ['owner'],
-            limit: 50,
-          });
+          const ownerCursor = groupChatService.repository.getCursor(OWNER_READER_ID, MAIN_GROUP_CHANNEL_ID);
+          const unreadFromOwnerCursor = filterOutHistoricalReplays(
+            groupChatService.repository.listUnreadForReader(OWNER_READER_ID, {
+              channelId: MAIN_GROUP_CHANNEL_ID,
+              excludeSenderTypes: ['owner'],
+              limit: 50,
+            }),
+            ownerCursor,
+          );
           const mergedById = new Map<number, GroupMessageRecord>();
           const mentionIds = pendingMainGroupMentionIds.get(wakeKey);
           if (mentionIds && mentionIds.size > 0) {
@@ -829,13 +874,16 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
             }
           } else if (isDmCh && groupChatService.repository.getCursor(readerId, ch).lastMessageId <= 0) {
             // Cursorless initial DM wakeup: avoid dumping up to 50 stale historical messages.
-            // Pull the most recent slice and keep only the recent trigger window
+            // Pull the most recent slice, exclude replayed history, and keep only the recent trigger window
             // (within 10 minutes of the latest message, at most 8 messages, at least the latest 1).
             const recentDmPage = groupChatService.repository.listMessages({
               channelId: ch,
               limit: 50,
             });
-            const filteredRecent = filterOutSelfMessages(recentDmPage.messages);
+            const filteredRecent = filterOutHistoricalReplays(
+              filterOutSelfMessages(recentDmPage.messages),
+              null,
+            );
             list = selectInitialDmWakeupWindow(filteredRecent);
             if (list.length > 0) {
               dmSkippedEarlierCount = groupChatService.repository.countChannelMessages({
@@ -845,19 +893,23 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
               dmHasEarlierHistory = dmSkippedEarlierCount > 0;
             }
           } else {
-            const rawList = filterOutSelfMessages(
-              groupChatService.repository.listUnreadForReader(readerId, {
-                channelId: ch,
-                excludeSenderTypes: isProjectCh
-                  ? (
-                    !cleanPinnedSession && !cleanAgentId && taskId === OWNER_TASK_ID
-                      ? ['owner', 'system']
-                      : ['system']
-                  )
-                  : (!cleanPinnedSession && !cleanAgentId && taskId === OWNER_TASK_ID ? ['owner'] : []),
-                excludeSenderTaskId: cleanPinnedSession || cleanAgentId ? null : taskId,
-                limit: 50,
-              }),
+            const readerCursor = groupChatService.repository.getCursor(readerId, ch);
+            const rawList = filterOutHistoricalReplays(
+              filterOutSelfMessages(
+                groupChatService.repository.listUnreadForReader(readerId, {
+                  channelId: ch,
+                  excludeSenderTypes: isProjectCh
+                    ? (
+                      !cleanPinnedSession && !cleanAgentId && taskId === OWNER_TASK_ID
+                        ? ['owner', 'system']
+                        : ['system']
+                    )
+                    : (!cleanPinnedSession && !cleanAgentId && taskId === OWNER_TASK_ID ? ['owner'] : []),
+                  excludeSenderTaskId: cleanPinnedSession || cleanAgentId ? null : taskId,
+                  limit: 50,
+                }),
+              ),
+              readerCursor,
             );
             list = rawList;
             if (isProjectCh && list.length > 0) {
@@ -1177,14 +1229,17 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
           clearChannelPending(wakeKey, selectedChannelId);
         }
       } else {
-        groupChatService.repository.setCursor(cursorReaderId, maxMessageId, selectedChannelId);
-        const remainingUnread = filterOutSelfMessages(
-          groupChatService.repository.listUnreadForReader(readerId, {
-            channelId: selectedChannelId,
-            excludeSenderTypes: !cleanPinnedSession && !cleanAgentId && taskId === OWNER_TASK_ID ? ['owner'] : [],
-            excludeSenderTaskId: cleanPinnedSession || cleanAgentId ? null : taskId,
-            limit: 1,
-          }),
+        const updatedCursor = groupChatService.repository.setCursor(cursorReaderId, maxMessageId, selectedChannelId);
+        const remainingUnread = filterOutHistoricalReplays(
+          filterOutSelfMessages(
+            groupChatService.repository.listUnreadForReader(readerId, {
+              channelId: selectedChannelId,
+              excludeSenderTypes: !cleanPinnedSession && !cleanAgentId && taskId === OWNER_TASK_ID ? ['owner'] : [],
+              excludeSenderTaskId: cleanPinnedSession || cleanAgentId ? null : taskId,
+              limit: 1,
+            }),
+          ),
+          updatedCursor,
         );
         if (remainingUnread.length > 0) {
           markChannelPending(wakeKey, selectedChannelId);
@@ -1746,6 +1801,10 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
     if (!unsubscribeMessageCreated) {
       unsubscribeMessageCreated = groupChatService.onMessageCreated((message, meta) => {
         deliveryConfirmation.notifyMessageCreated(message);
+        if (meta.isReplay === true) {
+          recordReplayedMessageId(message.id);
+          return;
+        }
         const channelId = message.channelId || MAIN_GROUP_CHANNEL_ID;
 
         // 1. Main group (peer-equal anti-collision routing):

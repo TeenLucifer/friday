@@ -9,12 +9,14 @@ import Database from 'better-sqlite3';
 import express from 'express';
 
 import {
+  bootstrapNewAgentSession,
   createAgentExpEventWatcher,
   createAgentsRouter,
   createAgentsService,
   inferLegacyAgentRole,
   resolveDeterministicPokemonId,
   type AgentProgressionUpdatedPayload,
+  type OnAgentCreatedMeta,
 } from '@/modules/agents/index.js';
 import { slugifyAgentId } from '@/modules/agents/agents.service.js';
 import {
@@ -23,7 +25,11 @@ import {
   WORKBENCH_AGENTS_TABLES_SCHEMA_SQL,
   WORKBENCH_TASKS_TABLES_SCHEMA_SQL,
 } from '@/modules/database/index.js';
-import type { ManagedPtyLifecycleEvent, ManagedPtyStatusSnapshot } from '@/modules/websocket/index.js';
+import type {
+  DispatchManagedPtyInput,
+  ManagedPtyLifecycleEvent,
+  ManagedPtyStatusSnapshot,
+} from '@/modules/websocket/index.js';
 import { BASE_FORM_POKEMON_IDS } from '@/shared/index.js';
 import type { AgentRecord, WorkbenchAgentDbRecord } from '@/shared/types.js';
 
@@ -2084,6 +2090,384 @@ describe('FRIDAY 2.0 agents module (legacy backfill, workspace files, CRUD & rem
         assert.equal(agentsRepository.getAgent('friday-symlink-case')?.launchCwd, symlinkLegacyWorkspace);
         assert.equal(fs.existsSync(path.join(symlinkLegacyWorkspace, 'CLAUDE.md')), false);
       }
+    } finally {
+      db.close();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('migrates bound coordinator sessions.project_path from tasks/_friday to workspaceDir even when launch_cwd is already migrated, enforcing FK & idempotency', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'friday-coord-session-migrate-'));
+    const claudeConfigDir = path.join(root, 'claude-home');
+    const legacyDir = path.join(root, 'tasks', '_friday');
+    const claudeWorkspaceDir = path.join(root, 'agents', 'friday-claude-v290');
+    const agyWorkspaceDir = path.join(root, 'agents', 'friday-agy-v290');
+    const unrelatedDir = path.join(root, 'tasks', 'other-project');
+    const { db, agentsRepository, tasksRepository } = createMemoryRepos();
+
+    const encodeClaudePath = (cwd: string) => path.resolve(cwd).replace(/[^a-zA-Z0-9]/g, '-');
+
+    try {
+      // Create `projects` and `sessions` tables with the real production FOREIGN KEY constraint.
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS projects (
+          project_id TEXT PRIMARY KEY NOT NULL,
+          project_path TEXT NOT NULL UNIQUE,
+          custom_project_name TEXT DEFAULT NULL,
+          isStarred BOOLEAN DEFAULT 0,
+          isArchived BOOLEAN DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS sessions (
+          session_id TEXT NOT NULL PRIMARY KEY,
+          provider TEXT NOT NULL DEFAULT 'claude',
+          provider_session_id TEXT,
+          custom_name TEXT,
+          project_path TEXT,
+          jsonl_path TEXT,
+          isArchived BOOLEAN DEFAULT 0,
+          created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+          updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+          FOREIGN KEY (project_path) REFERENCES projects(project_path)
+          ON DELETE SET NULL
+          ON UPDATE CASCADE
+        );
+      `);
+
+      fs.mkdirSync(legacyDir, { recursive: true });
+      fs.mkdirSync(claudeWorkspaceDir, { recursive: true });
+      fs.mkdirSync(agyWorkspaceDir, { recursive: true });
+      fs.mkdirSync(unrelatedDir, { recursive: true });
+
+      // Seed projects: legacyDir + unrelatedDir exist; claudeWorkspaceDir does NOT exist yet; agyWorkspaceDir exists as archived.
+      db.prepare(
+        `INSERT INTO projects (project_id, project_path, custom_project_name, isArchived)
+         VALUES ('proj-legacy', ?, '_friday', 0),
+                ('proj-other', ?, 'other-project', 0),
+                ('proj-agy-arch', ?, 'friday-agy-v290', 1)`,
+      ).run(legacyDir, unrelatedDir, agyWorkspaceDir);
+
+      // Seed Claude transcript under legacy encoded dir and pre-existing newer file in destination dir.
+      const oldClaudeDir = path.join(claudeConfigDir, 'projects', encodeClaudePath(legacyDir));
+      const newClaudeDir = path.join(claudeConfigDir, 'projects', encodeClaudePath(claudeWorkspaceDir));
+      fs.mkdirSync(oldClaudeDir, { recursive: true });
+      const oldJsonlPath = path.join(oldClaudeDir, 'sess-claude-bound.jsonl');
+      fs.writeFileSync(oldJsonlPath, '{"msg":"claude-history"}\n', 'utf8');
+      fs.writeFileSync(path.join(oldClaudeDir, 'sess-keep-new.jsonl'), '{"msg":"old-stale"}\n', 'utf8');
+      fs.mkdirSync(newClaudeDir, { recursive: true });
+      fs.writeFileSync(path.join(newClaudeDir, 'sess-keep-new.jsonl'), '{"msg":"new-fresh"}\n', 'utf8');
+
+      // Seed sessions:
+      // 1) Claude bound session still pointing at legacyDir (even though agent.launch_cwd is ALREADY claudeWorkspaceDir!)
+      // 2) AGY bound session matched via provider_session_id still pointing at legacyDir
+      // 3) Unrelated session pointing at unrelatedDir (must remain untouched)
+      db.prepare(
+        `INSERT INTO sessions (session_id, provider, provider_session_id, custom_name, project_path, jsonl_path)
+         VALUES ('sess-claude-bound', 'claude', 'sess-claude-bound', '小新总控', ?, ?),
+                ('app-agy-uuid', 'agy', 'sess-agy-provider', '阿尔宙斯', ?, NULL),
+                ('sess-unrelated', 'claude', 'sess-unrelated', '其他会话', ?, NULL)`,
+      ).run(legacyDir, oldJsonlPath, legacyDir, unrelatedDir);
+
+      agentsRepository.createAgent({
+        id: 'friday-claude-v290',
+        nodeId: 'local',
+        name: '小新总控',
+        role: '总控',
+        provider: 'claude',
+        sessionId: 'sess-claude-bound',
+        avatarPokemonId: 487,
+        workspaceDir: claudeWorkspaceDir,
+        launchCwd: claudeWorkspaceDir,
+        status: 'active',
+      });
+      agentsRepository.createAgent({
+        id: 'friday-agy-v290',
+        nodeId: 'local',
+        name: '阿尔宙斯',
+        role: '总控',
+        provider: 'agy',
+        sessionId: 'sess-agy-provider',
+        avatarPokemonId: 493,
+        workspaceDir: agyWorkspaceDir,
+        launchCwd: agyWorkspaceDir,
+        status: 'active',
+      });
+      agentsRepository.createAgent({
+        id: 'friday-other-cwd',
+        nodeId: 'local',
+        name: '其他总控',
+        role: '总控',
+        provider: 'claude',
+        sessionId: 'sess-unrelated',
+        avatarPokemonId: 483,
+        workspaceDir: path.join(root, 'agents', 'friday-other-cwd'),
+        launchCwd: path.join(root, 'agents', 'friday-other-cwd'),
+        status: 'active',
+      });
+
+      const trustedDirs: string[] = [];
+      const service = createAgentsService({
+        workbenchRoot: root,
+        agentsRepository,
+        tasksRepository,
+        claudeConfigDir,
+        getSessionsDb: () => db,
+        broadcast: () => undefined,
+        listAllPtySnapshots: () => [],
+        ensureClaudeProjectTrusted: (cwd) => {
+          trustedDirs.push(cwd);
+          return true;
+        },
+      });
+
+      // 1. First startup migrates both bound sessions' project_path (creating/reactivating FK projects rows),
+      //    copies Claude history no-clobber, pre-trusts Claude workspaceDir, and leaves unrelated session untouched.
+      const first = await service.ensureStartupCoordinator();
+      assert.deepEqual(first.createdAgentIds, []);
+      assert.deepEqual(
+        [...(first.migratedCoordinatorAgentIds ?? [])].sort(),
+        ['friday-agy-v290', 'friday-claude-v290'],
+      );
+      assert.deepEqual(trustedDirs, [claudeWorkspaceDir]);
+
+      const claudeSessionRow = db
+        .prepare('SELECT project_path, jsonl_path FROM sessions WHERE session_id = ?')
+        .get('sess-claude-bound') as { project_path: string; jsonl_path: string | null };
+      assert.equal(claudeSessionRow.project_path, claudeWorkspaceDir);
+      assert.equal(claudeSessionRow.jsonl_path, path.join(newClaudeDir, 'sess-claude-bound.jsonl'));
+      assert.equal(
+        fs.readFileSync(path.join(newClaudeDir, 'sess-claude-bound.jsonl'), 'utf8'),
+        '{"msg":"claude-history"}\n',
+      );
+      assert.equal(
+        fs.readFileSync(path.join(newClaudeDir, 'sess-keep-new.jsonl'), 'utf8'),
+        '{"msg":"new-fresh"}\n',
+      );
+
+      const agySessionRow = db
+        .prepare('SELECT project_path FROM sessions WHERE session_id = ?')
+        .get('app-agy-uuid') as { project_path: string };
+      assert.equal(agySessionRow.project_path, agyWorkspaceDir);
+
+      // Archived project row for agyWorkspaceDir was reactivated to satisfy active FK cleanly.
+      const agyProjectRow = db
+        .prepare('SELECT isArchived FROM projects WHERE project_path = ?')
+        .get(agyWorkspaceDir) as { isArchived: number };
+      assert.equal(agyProjectRow.isArchived, 0);
+
+      // Unrelated session stays untouched.
+      const unrelatedSessionRow = db
+        .prepare('SELECT project_path FROM sessions WHERE session_id = ?')
+        .get('sess-unrelated') as { project_path: string };
+      assert.equal(unrelatedSessionRow.project_path, unrelatedDir);
+
+      // 2. Second startup is strictly idempotent (zero-op: no migration, no re-trust).
+      trustedDirs.length = 0;
+      const second = await service.ensureStartupCoordinator();
+      assert.deepEqual(second.migratedCoordinatorAgentIds, []);
+      assert.deepEqual(trustedDirs, []);
+    } finally {
+      db.close();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('asynchronously triggers onAgentCreated and bootstraps initial CLI session with persona prompt, session persistence, and missing-CLI fallback', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'friday-agent-bootstrap-'));
+    const { db, agentsRepository, tasksRepository } = createMemoryRepos();
+    const broadcasts: Array<Record<string, unknown>> = [];
+    const createdEvents: Array<{ agent: AgentRecord; meta: OnAgentCreatedMeta }> = [];
+    let hookImpl: ((agent: AgentRecord, meta: OnAgentCreatedMeta) => void | Promise<void>) | null = (agent, meta) => {
+      createdEvents.push({ agent, meta });
+    };
+
+    try {
+      tasksRepository.createTask({
+        id: 'proj-onboard',
+        title: '入职测试项目',
+        status: 'in_progress',
+        taskDir: path.join(root, 'tasks', 'proj-onboard'),
+      });
+
+      const service = createAgentsService({
+        workbenchRoot: root,
+        agentsRepository,
+        tasksRepository,
+        broadcast: (payload) => broadcasts.push(payload),
+        listAllPtySnapshots: () => [],
+        getOnAgentCreated: () => hookImpl,
+      });
+
+      // 1. Built-in startup coordinator bootstrap MUST NOT trigger `onAgentCreated`.
+      await service.ensureLocalCoordinatorAgent();
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      assert.equal(createdEvents.length, 0);
+
+      // 2. Agent created WITH existing sessionId or `skipSessionBootstrap: true` MUST NOT trigger `onAgentCreated`.
+      await service.createAgent({
+        id: 'agent-with-sess',
+        name: '已有会话员工',
+        provider: 'codex',
+        sessionId: 'existing-sess-1',
+      });
+      await service.createAgent({
+        id: 'agent-skip-flag',
+        name: '跳过引导员工',
+        provider: 'codex',
+        skipSessionBootstrap: true,
+      });
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      assert.equal(createdEvents.length, 0);
+
+      // 3. New sessionless agent triggers `onAgentCreated` asynchronously (non-blocking).
+      let hookStartedBeforeReturn = false;
+      hookImpl = (agent, meta) => {
+        hookStartedBeforeReturn = true;
+        createdEvents.push({ agent, meta });
+      };
+      const newAgent = await service.createAgent({
+        id: 'agent-new-codex',
+        name: '新入职工程师',
+        role: '工程全栈',
+        provider: 'codex',
+        initialProjects: ['proj-onboard'],
+      });
+      assert.equal(hookStartedBeforeReturn, false);
+      assert.equal(newAgent.sessionId, null);
+
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      assert.equal(createdEvents.length, 1);
+      assert.equal(createdEvents[0].agent.id, 'agent-new-codex');
+      assert.deepEqual(createdEvents[0].meta.boundProjectIds, ['proj-onboard']);
+
+      // 4. `bootstrapNewAgentSession` dispatches with bypassPermissions=true, workspace cwd, silent persona prompt,
+      //    and persists newly bound sessionId via onSessionBound + broadcasts `agents_updated`.
+      const dispatchedInputs: DispatchManagedPtyInput[] = [];
+      const persistedCallbacks: Array<{ sessionId: string; taskId: string }> = [];
+      broadcasts.length = 0;
+
+      const codexResult = bootstrapNewAgentSession({
+        agent: newAgent,
+        boundProjectIds: ['proj-onboard'],
+        agentsRepository,
+        broadcast: (payload) => broadcasts.push(payload),
+        isProviderInstalled: (p) => p === 'codex',
+        dispatchPty: (input) => {
+          dispatchedInputs.push(input);
+          // Simulate async native session binding (AGY/Codex)
+          input.onSessionBound?.('codex-thread-999');
+          input.onSessionBound?.('codex-thread-999'); // duplicate callback must be deduplicated
+          return {
+            status: 'created',
+            ptyKey: 'pty-codex-999',
+            sessionId: null,
+            provider: 'codex',
+            cwd: input.cwd,
+          };
+        },
+        onSessionPersisted: ({ sessionId, taskId }) => {
+          persistedCallbacks.push({ sessionId, taskId });
+        },
+      });
+      assert.equal(codexResult.status, 'dispatched');
+      assert.equal(dispatchedInputs.length, 1);
+      assert.equal(dispatchedInputs[0].taskId, 'proj-onboard');
+      assert.equal(dispatchedInputs[0].provider, 'codex');
+      assert.equal(dispatchedInputs[0].bypassPermissions, true);
+      assert.equal(dispatchedInputs[0].cwd, newAgent.launchCwd);
+      assert.ok(dispatchedInputs[0].prompt.includes('AGENTS.md'));
+      assert.ok(dispatchedInputs[0].prompt.includes('memory.md'));
+      assert.ok(dispatchedInputs[0].prompt.includes('严禁往任何群聊'));
+
+      assert.equal(agentsRepository.getAgent('agent-new-codex')?.sessionId, 'codex-thread-999');
+      assert.deepEqual(persistedCallbacks, [{ sessionId: 'codex-thread-999', taskId: 'proj-onboard' }]);
+      assert.ok(broadcasts.some((b) => b.type === 'agents_updated' && b.agentId === 'agent-new-codex'));
+
+      // 5. Synchronous `result.sessionId` (Claude) persists immediately even if onSessionBound wasn't called yet;
+      //    standalone agent without projects aligns `taskId = agent.id`.
+      const claudeAgent = await service.createAgent({
+        id: 'agent-new-claude',
+        name: '新 Claude 研发',
+        role: '算法全栈',
+        provider: 'claude',
+        skipSessionBootstrap: true,
+      });
+      const claudeResult = bootstrapNewAgentSession({
+        agent: claudeAgent,
+        boundProjectIds: [],
+        agentsRepository,
+        broadcast: (payload) => broadcasts.push(payload),
+        isProviderInstalled: () => true,
+        dispatchPty: (input) => {
+          assert.equal(input.taskId, 'agent-new-claude');
+          return {
+            status: 'created',
+            ptyKey: 'pty-claude-1',
+            sessionId: '11111111-2222-3333-4444-555555555555',
+            provider: 'claude',
+            cwd: input.cwd,
+          };
+        },
+      });
+      assert.equal(claudeResult.status, 'dispatched');
+      assert.equal(
+        agentsRepository.getAgent('agent-new-claude')?.sessionId,
+        '11111111-2222-3333-4444-555555555555',
+      );
+
+      // 6. Missing CLI / dispatch throw / unsupported provider degrade gracefully without throwing.
+      const fallbackAgent = await service.createAgent({
+        id: 'agent-no-cli',
+        name: '无 CLI 容器员工',
+        provider: 'agy',
+        skipSessionBootstrap: true,
+      });
+      const missingCliRes = bootstrapNewAgentSession({
+        agent: fallbackAgent,
+        agentsRepository,
+        broadcast: () => undefined,
+        isProviderInstalled: () => false,
+        dispatchPty: () => {
+          throw new Error('must not be called when CLI is absent');
+        },
+      });
+      assert.deepEqual(missingCliRes, { status: 'skipped', reason: 'cli_not_installed' });
+
+      const throwRes = bootstrapNewAgentSession({
+        agent: fallbackAgent,
+        agentsRepository,
+        broadcast: () => undefined,
+        isProviderInstalled: () => true,
+        dispatchPty: () => {
+          throw new Error('node-pty spawn failed');
+        },
+      });
+      assert.equal(throwRes.status, 'failed');
+      assert.equal(agentsRepository.getAgent('agent-no-cli')?.sessionId, null);
+
+      const cursorAgent = await service.createAgent({
+        id: 'agent-cursor',
+        name: 'Cursor 员工',
+        provider: 'cursor',
+        skipSessionBootstrap: true,
+      });
+      const unsupportedRes = bootstrapNewAgentSession({
+        agent: cursorAgent,
+        agentsRepository,
+        broadcast: () => undefined,
+      });
+      assert.deepEqual(unsupportedRes, { status: 'skipped', reason: 'unsupported_provider' });
+
+      // 7. Rejection inside async `onAgentCreated` hook never fails `createAgent` or crashes process.
+      hookImpl = async () => {
+        throw new Error('boom inside async hook');
+      };
+      const resilientAgent = await service.createAgent({
+        id: 'agent-resilient',
+        name: '兜底员工',
+        provider: 'agy',
+      });
+      assert.equal(resilientAgent.id, 'agent-resilient');
+      await new Promise((resolve) => setTimeout(resolve, 15));
     } finally {
       db.close();
       fs.rmSync(root, { recursive: true, force: true });

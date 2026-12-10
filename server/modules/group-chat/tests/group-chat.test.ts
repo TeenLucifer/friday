@@ -8664,4 +8664,377 @@ describe('peer-equal multi-machine Fridays & strict structured mention contract'
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
   });
+
+  it('suppresses wakeups for isReplay:true messages across Main Group / Project Group / DM and prevents replayed history from spilling into subsequent real-time wakeups', async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'friday-replay-guard-'));
+    const { db, repository } = createMemoryRepository();
+    const dispatches: Array<{ taskId: string; sessionId?: string; prompt: string }> = [];
+
+    const coordAgent = {
+      id: '_friday',
+      nodeId: 'local',
+      name: '骑拉帝纳',
+      role: '总控',
+      provider: 'claude',
+      sessionId: 'sess-coord-replay',
+      avatarPokemonId: 487,
+      workspaceDir: path.join(tmpRoot, 'agents', '_friday'),
+      launchCwd: tmpRoot,
+      status: 'active',
+    };
+    const workerAgent = {
+      id: 'win-qa-1',
+      nodeId: 'local',
+      name: 'Win 验收 1 号',
+      role: '项目验收',
+      provider: 'codex',
+      sessionId: 'sess-qa-replay',
+      avatarPokemonId: 196,
+      workspaceDir: path.join(tmpRoot, 'agents', 'win-qa-1'),
+      launchCwd: tmpRoot,
+      status: 'active',
+    };
+
+    try {
+      const service = createGroupChatService({
+        repository,
+        workbenchRoot: tmpRoot,
+        agentsRepository: {
+          listAgents: () => [coordAgent, workerAgent] as never,
+        },
+      });
+
+      const projChannel = repository.upsertChannel({
+        id: 'project:22222222-2222-4222-8222-222222222222',
+        kind: 'group',
+        title: '历史防唤醒测试项目 · 项目群',
+        projectNodeId: 'local',
+        projectId: 'proj-replay',
+        participants: [
+          { key: 'user:local', kind: 'user', nodeId: 'local', label: '黄皮耗子' },
+          {
+            key: 'session:local:proj-replay:sess-qa-replay',
+            kind: 'session',
+            nodeId: 'local',
+            taskId: 'proj-replay',
+            agentId: 'win-qa-1',
+            sessionId: 'sess-qa-replay',
+            memberRole: 'pm',
+            label: 'Win 验收 1 号',
+          },
+        ],
+      }).channel;
+
+      const dmChannel = repository.upsertChannel({
+        id: 'dm:agent:local:win-qa-1__user:local',
+        kind: 'dm',
+        title: '我 ↔ Win 验收 1 号',
+        participants: [
+          { key: 'user:local', kind: 'user', nodeId: 'local', label: '黄皮耗子' },
+          {
+            key: 'agent:local:win-qa-1',
+            kind: 'task',
+            nodeId: 'local',
+            taskId: 'win-qa-1',
+            agentId: 'win-qa-1',
+            sessionId: 'sess-qa-replay',
+            label: 'Win 验收 1 号',
+          },
+        ],
+      }).channel;
+
+      const coordinator = createGroupChatCoordinator({
+        workbenchRoot: tmpRoot,
+        groupChatService: service,
+        tasksService: {
+          readTask: async (id) => ({
+            id,
+            title: id,
+            status: 'in_progress',
+            priority: 'medium',
+            repos: [],
+            sessions: [],
+            createdAt: '2026-12-08T00:00:00.000Z',
+            updatedAt: '2026-12-08T00:00:00.000Z',
+            checklist: { done: 0, total: 0 },
+            taskDir: path.join(tmpRoot, 'tasks', id),
+            readmePath: path.join(tmpRoot, 'tasks', id, 'AGENTS.md'),
+            files: [],
+          } as never),
+        },
+        agentsRepository: {
+          getAgent: (id) => ([coordAgent, workerAgent].find((a) => a.id === id) as never) ?? null,
+          listAgents: () => [coordAgent, workerAgent] as never,
+          updateAgent: (id) => ([coordAgent, workerAgent].find((a) => a.id === id) as never) ?? null,
+        },
+        listTaskPtySnapshots: () => [],
+        listAllPtySnapshots: () => [],
+        dispatchPty: (input) => {
+          dispatches.push({
+            taskId: input.taskId,
+            sessionId: input.sessionId,
+            prompt: input.prompt,
+          });
+          return {
+            status: 'created',
+            ptyKey: `${input.provider}:${input.sessionId ?? 'new'}`,
+            provider: input.provider,
+            sessionId: input.sessionId ?? null,
+            cwd: input.cwd,
+          };
+        },
+        wakeupDebounceMs: 10,
+        pollIntervalMs: 0,
+        deliveryConfirmDelayMs: 0,
+      });
+
+      coordinator.start();
+      try {
+        const twoDaysAgoIso = new Date(Date.now() - 2 * 24 * 60 * 60 * 1000).toISOString();
+        const nowIso = new Date().toISOString();
+
+        // Seed existing cursor for DM (simulating an agent that had previously read up to message #1 before a restart).
+        const initialDmSeed = repository.insertMessage({
+          channelId: dmChannel.id,
+          senderType: 'user',
+          senderName: '黄皮耗子',
+          kind: 'chat',
+          content: '昨天已处理完的消息',
+          createdAt: nowIso,
+        }).message;
+        repository.setCursor('session:local:win-qa-1:sess-qa-replay', initialDmSeed.id, dmChannel.id);
+
+        // Also seed an already-persisted pre-cursor historical row (e.g. replayed before a later restart).
+        repository.insertMessage({
+          channelId: dmChannel.id,
+          senderType: 'user',
+          senderName: '黄皮耗子',
+          kind: 'chat',
+          content: '两天前重启前遗留的历史回放消息',
+          createdAt: twoDaysAgoIso,
+        });
+
+        // 1. Ingest `isReplay: true` messages across Main Group, Project Group, and DM -> MUST wake NOBODY!
+        service.ingestRemoteMessage({
+          direction: 'downstream',
+          sourceNodeId: 'node-mac',
+          sourceNodeName: 'MacBook',
+          isReplay: true,
+          mentionsNormalizedToLocal: true,
+          perspectiveNormalizedToLocal: true,
+          message: {
+            id: 9001,
+            msgUid: 'replay-main-1',
+            channelId: 'group',
+            senderType: 'user',
+            senderName: '黄皮耗子',
+            nodeId: 'node-mac',
+            nodeName: 'MacBook',
+            taskId: null,
+            taskTitle: null,
+            agentId: null,
+            sessionId: null,
+            provider: null,
+            kind: 'chat',
+            background: null,
+            conclusion: null,
+            content: '总群两天前历史回放 @骑拉帝纳',
+            artifacts: [],
+            attachments: [],
+            mentions: ['agent:local:_friday'],
+            needsUserAttention: false,
+            createdAt: twoDaysAgoIso,
+          },
+        });
+
+        service.ingestRemoteMessage({
+          direction: 'downstream',
+          sourceNodeId: 'node-mac',
+          sourceNodeName: 'MacBook',
+          isReplay: true,
+          mentionsNormalizedToLocal: true,
+          perspectiveNormalizedToLocal: true,
+          channel: projChannel,
+          message: {
+            id: 9002,
+            msgUid: 'replay-proj-1',
+            channelId: projChannel.id,
+            senderType: 'user',
+            senderName: '黄皮耗子',
+            nodeId: 'node-mac',
+            nodeName: 'MacBook',
+            taskId: null,
+            taskTitle: null,
+            agentId: null,
+            sessionId: null,
+            provider: null,
+            kind: 'chat',
+            background: null,
+            conclusion: null,
+            content: '项目群两天前历史回放 @Win 验收 1 号',
+            artifacts: [],
+            attachments: [],
+            mentions: ['agent:local:win-qa-1'],
+            needsUserAttention: false,
+            createdAt: twoDaysAgoIso,
+          },
+        });
+
+        service.ingestRemoteMessage({
+          direction: 'downstream',
+          sourceNodeId: 'node-mac',
+          sourceNodeName: 'MacBook',
+          isReplay: true,
+          mentionsNormalizedToLocal: true,
+          perspectiveNormalizedToLocal: true,
+          channel: dmChannel,
+          message: {
+            id: 9003,
+            msgUid: 'replay-dm-1',
+            channelId: dmChannel.id,
+            senderType: 'user',
+            senderName: '黄皮耗子',
+            nodeId: 'node-mac',
+            nodeName: 'MacBook',
+            taskId: null,
+            taskTitle: null,
+            agentId: null,
+            sessionId: null,
+            provider: null,
+            kind: 'chat',
+            background: null,
+            conclusion: null,
+            content: '单聊两天前历史回放',
+            artifacts: [],
+            attachments: [],
+            mentions: [],
+            needsUserAttention: false,
+            createdAt: twoDaysAgoIso,
+          },
+        });
+
+        await new Promise((resolve) => setTimeout(resolve, 80));
+        assert.equal(dispatches.length, 0, 'isReplay:true messages must never wake Main Group, Project Group, or DM');
+
+        // 2. Subsequent real-time (`isReplay: false`) messages wake normally and NEVER spill replayed history!
+        service.ingestRemoteMessage({
+          direction: 'downstream',
+          sourceNodeId: 'node-mac',
+          sourceNodeName: 'MacBook',
+          isReplay: false,
+          mentionsNormalizedToLocal: true,
+          perspectiveNormalizedToLocal: true,
+          message: {
+            id: 9010,
+            msgUid: 'live-main-1',
+            channelId: 'group',
+            senderType: 'user',
+            senderName: '黄皮耗子',
+            nodeId: 'node-mac',
+            nodeName: 'MacBook',
+            taskId: null,
+            taskTitle: null,
+            agentId: null,
+            sessionId: null,
+            provider: null,
+            kind: 'chat',
+            background: null,
+            conclusion: null,
+            content: '总群实时新消息 @骑拉帝纳',
+            artifacts: [],
+            attachments: [],
+            mentions: ['agent:local:_friday'],
+            needsUserAttention: false,
+            createdAt: new Date().toISOString(),
+          },
+        });
+
+        service.ingestRemoteMessage({
+          direction: 'downstream',
+          sourceNodeId: 'node-mac',
+          sourceNodeName: 'MacBook',
+          isReplay: false,
+          mentionsNormalizedToLocal: true,
+          perspectiveNormalizedToLocal: true,
+          channel: projChannel,
+          message: {
+            id: 9011,
+            msgUid: 'live-proj-1',
+            channelId: projChannel.id,
+            senderType: 'user',
+            senderName: '黄皮耗子',
+            nodeId: 'node-mac',
+            nodeName: 'MacBook',
+            taskId: null,
+            taskTitle: null,
+            agentId: null,
+            sessionId: null,
+            provider: null,
+            kind: 'chat',
+            background: null,
+            conclusion: null,
+            content: '项目群实时新消息 @Win 验收 1 号',
+            artifacts: [],
+            attachments: [],
+            mentions: ['agent:local:win-qa-1'],
+            needsUserAttention: false,
+            createdAt: new Date().toISOString(),
+          },
+        });
+
+        service.ingestRemoteMessage({
+          direction: 'downstream',
+          sourceNodeId: 'node-mac',
+          sourceNodeName: 'MacBook',
+          isReplay: false,
+          mentionsNormalizedToLocal: true,
+          perspectiveNormalizedToLocal: true,
+          channel: dmChannel,
+          message: {
+            id: 9012,
+            msgUid: 'live-dm-1',
+            channelId: dmChannel.id,
+            senderType: 'user',
+            senderName: '黄皮耗子',
+            nodeId: 'node-mac',
+            nodeName: 'MacBook',
+            taskId: null,
+            taskTitle: null,
+            agentId: null,
+            sessionId: null,
+            provider: null,
+            kind: 'chat',
+            background: null,
+            conclusion: null,
+            content: '单聊实时新消息',
+            artifacts: [],
+            attachments: [],
+            mentions: [],
+            needsUserAttention: false,
+            createdAt: new Date().toISOString(),
+          },
+        });
+
+        await new Promise((resolve) => setTimeout(resolve, 120));
+        assert.equal(dispatches.length, 3);
+
+        const mainDispatch = dispatches.find((d) => d.prompt.includes('总群实时新消息'));
+        const projDispatch = dispatches.find((d) => d.prompt.includes('项目群实时新消息'));
+        const dmDispatch = dispatches.find((d) => d.prompt.includes('单聊实时新消息'));
+        assert.ok(mainDispatch, 'Main Group live message must wake coordinator');
+        assert.ok(projDispatch, 'Project Group live message must wake worker');
+        assert.ok(dmDispatch, 'DM live message must wake worker');
+
+        assert.equal(mainDispatch.prompt.includes('总群两天前历史回放'), false);
+        assert.equal(projDispatch.prompt.includes('项目群两天前历史回放'), false);
+        assert.equal(dmDispatch.prompt.includes('单聊两天前历史回放'), false);
+        assert.equal(dmDispatch.prompt.includes('两天前重启前遗留的历史回放消息'), false);
+      } finally {
+        coordinator.stop();
+      }
+    } finally {
+      db.close();
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
 });

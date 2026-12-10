@@ -6,12 +6,15 @@ import http from 'node:http';
 import https from 'node:https';
 import path from 'node:path';
 
+import type { Database } from 'better-sqlite3';
+
 import {
   hasPokemonPersonaSection,
   renderPokemonPersonaSection,
   upsertPokemonPersonaInAgentsMd,
 } from '@/modules/agents/pokemon-persona.js';
 import {
+  getConnection,
   workbenchAgentsDb,
   workbenchTasksDb,
   type WorkbenchAgentsRepository,
@@ -30,16 +33,21 @@ import {
 } from '@/modules/providers/index.js';
 import {
   broadcastToConnectedClients,
+  dispatchManagedPtySession,
   ensureClaudeProjectTrusted,
   findManagedPtyBySessionId,
   listAllManagedPtySnapshots,
   subscribeManagedPtyLifecycle,
+  type DispatchManagedPtyInput,
+  type DispatchManagedPtyResult,
+  type DispatchProvider,
   type ManagedPtyStatusSnapshot,
 } from '@/modules/websocket/index.js';
 import { isCommandInPath, resolveClaudeConfigDir } from '@/shared/cli-paths.js';
 import {
   BASE_FORM_POKEMON_IDS,
   calcAgentProgression,
+  normalizeProjectPath,
   type PokemonEvolutionEdge,
 } from '@/shared/index.js';
 import type {
@@ -103,7 +111,38 @@ export type CreateAgentInput = {
   customAgentsMd?: string;
   extraInstructions?: string;
   launchCwd?: string;
+  /** Skip async initial-session onboarding bootstrap (useful in tests or special import flows). */
+  skipSessionBootstrap?: boolean;
 };
+
+export type OnAgentCreatedMeta = {
+  boundProjectIds: string[];
+};
+
+export type OnAgentCreatedHandler = (
+  agent: AgentRecord,
+  meta: OnAgentCreatedMeta,
+) => void | Promise<void>;
+
+export type BootstrapNewAgentSessionOptions = {
+  agent: Pick<AgentRecord, 'id' | 'name' | 'role' | 'provider' | 'workspaceDir' | 'launchCwd' | 'sessionId' | 'status'>;
+  boundProjectIds?: readonly string[];
+  agentsRepository: Pick<WorkbenchAgentsRepository, 'getAgent' | 'updateAgent'>;
+  broadcast: (payload: Record<string, unknown>) => void;
+  isProviderInstalled?: (provider: DispatchProvider) => boolean;
+  dispatchPty?: (input: DispatchManagedPtyInput) => DispatchManagedPtyResult;
+  onSessionPersisted?: (input: {
+    agent: WorkbenchAgentDbRecord;
+    sessionId: string;
+    provider: DispatchProvider;
+    taskId: string;
+  }) => void;
+};
+
+export type BootstrapNewAgentSessionResult =
+  | { status: 'dispatched'; dispatchStatus: DispatchManagedPtyResult['status']; taskId: string; sessionId: string | null }
+  | { status: 'skipped'; reason: 'unsupported_provider' | 'already_has_session' | 'inactive' | 'cli_not_installed' | 'invalid_cwd' }
+  | { status: 'failed'; error: string };
 
 export type CreateRoleTemplateInput = {
   roleName: string;
@@ -282,11 +321,14 @@ export type AgentsServiceOptions = {
   resolveSessionProjectPath?: (sessionId: string) => string | null;
   ensureClaudeProjectTrusted?: (cwd: string) => boolean | void;
   claudeConfigDir?: string;
+  /** Optional SQLite connection provider for migrating bound `sessions.project_path` rows (defaults to global DB in production). */
+  getSessionsDb?: () => Database | null;
   isCommandAvailable?: (commands: readonly string[]) => boolean;
   getOnProjectMemberBound?: () =>
     | ((input: { projectId: string; agentId: string; agentName: string }) => void | Promise<void>)
     | null
     | undefined;
+  getOnAgentCreated?: () => OnAgentCreatedHandler | null | undefined;
   getOnAgentUpdated?: () =>
     | ((agent: AgentRecord, previous: WorkbenchAgentDbRecord) => void | Promise<void>)
     | null
@@ -309,6 +351,91 @@ function hashFnv1a32(input: string): number {
 /** Encodes a working directory path to match Claude Code's `~/.claude/projects/<encoded-cwd>` naming. */
 function encodeClaudeProjectDirName(cwd: string): string {
   return path.resolve(cwd).replace(/[^a-zA-Z0-9]/g, '-');
+}
+
+type CoordinatorSessionRow = {
+  sessionId: string;
+  provider: string;
+  projectPath: string | null;
+  jsonlPath: string | null;
+};
+
+type CoordinatorSessionStore = {
+  findSessionsByBoundId: (sessionId: string) => CoordinatorSessionRow[];
+  updateSessionProjectPath: (input: {
+    sessionId: string;
+    projectPath: string;
+    jsonlPath?: string | null;
+  }) => void;
+};
+
+function createSqliteCoordinatorSessionStore(
+  getDb: () => Database | null,
+): CoordinatorSessionStore {
+  return {
+    findSessionsByBoundId(boundSessionId: string): CoordinatorSessionRow[] {
+      const cleanId = boundSessionId.trim();
+      if (!cleanId) return [];
+      try {
+        const db = getDb();
+        if (!db) return [];
+        const rows = db
+          .prepare(
+            `SELECT session_id, provider, project_path, jsonl_path
+             FROM sessions
+             WHERE session_id = ? OR provider_session_id = ?`,
+          )
+          .all(cleanId, cleanId) as Array<{
+          session_id: string;
+          provider: string;
+          project_path: string | null;
+          jsonl_path: string | null;
+        }>;
+        return rows.map((row) => ({
+          sessionId: row.session_id,
+          provider: row.provider,
+          projectPath: row.project_path ?? null,
+          jsonlPath: row.jsonl_path ?? null,
+        }));
+      } catch {
+        // Non-fatal: isolated DBs without `sessions` table skip session-row migration cleanly.
+        return [];
+      }
+    },
+
+    updateSessionProjectPath(input): void {
+      const normalizedProjectPath = normalizeProjectPath(input.projectPath);
+      if (!normalizedProjectPath) return;
+      const db = getDb();
+      if (!db) return;
+      const displayName = path.basename(normalizedProjectPath) || normalizedProjectPath;
+      const migrateTx = db.transaction(() => {
+        // Ensure parent row exists in `projects` before updating `sessions.project_path` FK.
+        db.prepare(
+          `INSERT INTO projects (project_id, project_path, custom_project_name, isArchived)
+           VALUES (?, ?, ?, 0)
+           ON CONFLICT(project_path) DO UPDATE SET
+             isArchived = 0
+           WHERE projects.isArchived = 1`,
+        ).run(crypto.randomUUID(), normalizedProjectPath, displayName);
+
+        if (input.jsonlPath !== undefined) {
+          db.prepare(
+            `UPDATE sessions
+             SET project_path = ?, jsonl_path = ?, updated_at = CURRENT_TIMESTAMP
+             WHERE session_id = ?`,
+          ).run(normalizedProjectPath, input.jsonlPath, input.sessionId);
+        } else {
+          db.prepare(
+            `UPDATE sessions
+             SET project_path = ?, updated_at = CURRENT_TIMESTAMP
+             WHERE session_id = ?`,
+          ).run(normalizedProjectPath, input.sessionId);
+        }
+      });
+      migrateTx();
+    },
+  };
 }
 
 function normalizeComparableFsPath(rawPath: string): string {
@@ -416,6 +543,125 @@ async function copyDirectoryNoClobber(
  * - Existing sessions hash `${nodeId}:session:${sessionId}` into the 1,023-Pokémon pool (1..1025 excluding #25 & #493).
  * - New agents without a session yet hash `${nodeId}:agent:${agentId}` into the same pool.
  */
+/** Builds the initial onboarding prompt for a newly created agent to read its own persona files quietly. */
+export function buildNewAgentOnboardingPrompt(agent: {
+  name: string;
+  role: string;
+  workspaceDir: string;
+}): string {
+  const agentsMdPath = path.join(agent.workspaceDir, 'AGENTS.md');
+  const memoryMdPath = path.join(agent.workspaceDir, 'memory.md');
+  return [
+    `欢迎入职！你是「${agent.name}」（角色：${agent.role}）。`,
+    `请先阅读你的个人工作目录（${agent.workspaceDir}）下的 \`${agentsMdPath}\` 与 \`${memoryMdPath}\`，熟悉自身人设、职责与工作规范。`,
+    '读完后仅在当前终端简短确认「已就绪」即可，严禁往任何群聊或单聊频道发送消息打扰他人。',
+  ].join('\n');
+}
+
+function isDispatchableAgentProvider(value: string | null | undefined): value is DispatchProvider {
+  return value === 'agy' || value === 'codex' || value === 'claude';
+}
+
+/**
+ * Best-effort background launcher that starts a newly created agent's first CLI session so it reads
+ * its own `AGENTS.md` / `memory.md` and binds its real `sessionId` onto `workbench_agents` right away.
+ * Never throws: degrades gracefully with a warning when the target CLI is unavailable or spawn fails.
+ */
+export function bootstrapNewAgentSession(
+  options: BootstrapNewAgentSessionOptions,
+): BootstrapNewAgentSessionResult {
+  const { agent, agentsRepository, broadcast, onSessionPersisted } = options;
+  if (!isDispatchableAgentProvider(agent.provider)) {
+    return { status: 'skipped', reason: 'unsupported_provider' };
+  }
+  const provider: DispatchProvider = agent.provider;
+
+  const latestRow = agentsRepository.getAgent(agent.id);
+  if (!latestRow || latestRow.status !== 'active') {
+    return { status: 'skipped', reason: 'inactive' };
+  }
+  if (latestRow.sessionId?.trim()) {
+    return { status: 'skipped', reason: 'already_has_session' };
+  }
+
+  if (options.isProviderInstalled && !options.isProviderInstalled(provider)) {
+    console.log(
+      `[INFO] Skipping initial session bootstrap for agent "${agent.id}": CLI "${provider}" is not installed`,
+    );
+    return { status: 'skipped', reason: 'cli_not_installed' };
+  }
+
+  const cwd = (latestRow.launchCwd?.trim() || latestRow.workspaceDir?.trim() || '').trim();
+  if (!cwd) {
+    return { status: 'skipped', reason: 'invalid_cwd' };
+  }
+
+  const firstBoundProjectId = options.boundProjectIds?.find((pid) => typeof pid === 'string' && pid.trim().length > 0)?.trim();
+  const dispatchTaskId = firstBoundProjectId || agent.id;
+  const prompt = buildNewAgentOnboardingPrompt({
+    name: latestRow.name,
+    role: latestRow.role,
+    workspaceDir: latestRow.workspaceDir || cwd,
+  });
+
+  let lastPersistedSessionId: string | null = null;
+  const persistBoundSession = (rawSessionId: string, boundProvider: DispatchProvider): void => {
+    const cleanSessionId = rawSessionId.trim();
+    if (!cleanSessionId || lastPersistedSessionId === cleanSessionId) return;
+    lastPersistedSessionId = cleanSessionId;
+    try {
+      const current = agentsRepository.getAgent(agent.id);
+      if (!current || current.status !== 'active') return;
+      if (current.sessionId?.trim() && current.sessionId.trim() !== cleanSessionId) return;
+      const updated = agentsRepository.updateAgent(agent.id, {
+        sessionId: cleanSessionId,
+        provider: boundProvider,
+        updatedAt: new Date().toISOString(),
+      });
+      if (!updated) return;
+      broadcast({ type: 'agents_updated', agentId: agent.id });
+      onSessionPersisted?.({
+        agent: updated,
+        sessionId: cleanSessionId,
+        provider: boundProvider,
+        taskId: dispatchTaskId,
+      });
+    } catch (error) {
+      console.warn(
+        `[WARN] Failed to persist bootstrapped session "${cleanSessionId}" for agent "${agent.id}":`,
+        error instanceof Error ? error.message : String(error),
+      );
+    }
+  };
+
+  const dispatchPty = options.dispatchPty ?? ((input) => dispatchManagedPtySession(input));
+  try {
+    const result = dispatchPty({
+      taskId: dispatchTaskId,
+      provider,
+      cwd,
+      prompt,
+      bypassPermissions: true,
+      onSessionBound: (boundId) => {
+        persistBoundSession(boundId, provider);
+      },
+    });
+    if (result.sessionId?.trim()) {
+      persistBoundSession(result.sessionId, result.provider);
+    }
+    return {
+      status: 'dispatched',
+      dispatchStatus: result.status,
+      taskId: dispatchTaskId,
+      sessionId: result.sessionId ?? null,
+    };
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    console.warn(`[WARN] Initial session bootstrap failed for agent "${agent.id}" (${provider}):`, message);
+    return { status: 'failed', error: message };
+  }
+}
+
 export function resolveDeterministicPokemonId(options: {
   taskId?: string | null;
   nodeId?: string | null;
@@ -1302,13 +1548,26 @@ export function createAgentsService(options: AgentsServiceOptions) {
   };
 
   /**
-   * Idempotently migrates legacy local coordinators whose `launchCwd` still points at
-   * `<workbenchRoot>/tasks/_friday` to their unified personal `workspaceDir` (`<workbenchRoot>/agents/<id>`):
-   * - No-clobber copies `.claude/` and non-symlink `CLAUDE.md` / `.mcp.json` into `workspaceDir`.
-   * - For Claude coordinators, no-clobber copies `~/.claude/projects/<encoded-old>` transcripts into
-   *   `~/.claude/projects/<encoded-workspaceDir>` and pre-trusts `workspaceDir`.
-   * - Updates `launch_cwd = workspaceDir` in SQLite so subsequent startups are strict zero-op.
+   * Idempotently migrates legacy local coordinators whose `launchCwd` or bound `sessions.project_path`
+   * still points at `<workbenchRoot>/tasks/_friday` to their unified personal `workspaceDir` (`<workbenchRoot>/agents/<id>`):
+   * - When `launchCwd` points at `tasks/_friday`, no-clobber copies `.claude/` and non-symlink `CLAUDE.md` / `.mcp.json`.
+   * - For Claude coordinators (or Claude bound sessions), no-clobber copies `~/.claude/projects/<encoded-old>` transcripts
+   *   into `~/.claude/projects/<encoded-workspaceDir>` and pre-trusts `workspaceDir`.
+   * - Ensures a `projects` FK row exists for `workspaceDir` and updates bound `sessions.project_path` (and migrated `jsonl_path`).
+   * - Updates `workbench_agents.launch_cwd = workspaceDir` in SQLite so subsequent startups are strict zero-op.
    */
+  const coordinatorSessionStore: CoordinatorSessionStore | null = options.getSessionsDb
+    ? createSqliteCoordinatorSessionStore(options.getSessionsDb)
+    : !options.agentsRepository
+      ? createSqliteCoordinatorSessionStore(() => {
+          try {
+            return getConnection();
+          } catch {
+            return null;
+          }
+        })
+      : null;
+
   const migrateLegacyCoordinatorLaunchCwds = async (): Promise<{ migratedAgentIds: string[] }> => {
     const activeAgents = agentsRepository.listAgents({ nodeId, includeArchived: false });
     const legacyFridayTaskDir = path.join(workbenchRoot, 'tasks', PINNED_FRIDAY_TASK_ID);
@@ -1321,56 +1580,89 @@ export function createAgentsService(options: AgentsServiceOptions) {
 
     for (const agent of activeAgents) {
       if (agent.role.trim() !== '总控') continue;
-      const oldLaunchCwd = agent.launchCwd?.trim();
-      const workspaceDir = agent.workspaceDir?.trim();
-      if (!oldLaunchCwd || !workspaceDir) continue;
-      if (normalizeComparableFsPath(oldLaunchCwd) !== legacyKey) continue;
-      if (normalizeComparableFsPath(oldLaunchCwd) === normalizeComparableFsPath(workspaceDir)) continue;
+      const oldLaunchCwd = agent.launchCwd?.trim() || '';
+      const workspaceDir = agent.workspaceDir?.trim() || '';
+      if (!workspaceDir) continue;
+      const workspaceKey = normalizeComparableFsPath(workspaceDir);
+      if (workspaceKey === legacyKey) continue;
 
+      const needsLaunchCwdMigration =
+        Boolean(oldLaunchCwd) && normalizeComparableFsPath(oldLaunchCwd) === legacyKey;
+
+      const boundSessionId = agent.sessionId?.trim() || '';
+      const legacyBoundSessions =
+        boundSessionId && coordinatorSessionStore
+          ? coordinatorSessionStore
+              .findSessionsByBoundId(boundSessionId)
+              .filter(
+                (row) =>
+                  Boolean(row.projectPath?.trim())
+                  && normalizeComparableFsPath(row.projectPath as string) === legacyKey,
+              )
+          : [];
+      const needsSessionProjectPathMigration = legacyBoundSessions.length > 0;
+
+      if (!needsLaunchCwdMigration && !needsSessionProjectPathMigration) continue;
+
+      const legacySourceDir = needsLaunchCwdMigration ? oldLaunchCwd : legacyFridayTaskDir;
       await fs.mkdir(workspaceDir, { recursive: true });
-      const guardRoots = [oldLaunchCwd, workspaceDir];
+      const guardRoots = [legacySourceDir, workspaceDir];
 
-      try {
-        await copyDirectoryNoClobber(
-          path.join(oldLaunchCwd, '.claude'),
-          path.join(workspaceDir, '.claude'),
-          guardRoots,
-        );
-      } catch {
-        // Non-fatal: continue migrating remaining config files and launch_cwd.
-      }
-
-      for (const configFile of ['CLAUDE.md', '.mcp.json'] as const) {
+      if (needsLaunchCwdMigration) {
         try {
-          const srcFile = path.join(oldLaunchCwd, configFile);
-          const stat = await safeLstat(srcFile);
-          if (stat && stat.isFile() && !stat.isSymbolicLink()) {
-            await copyFileNoClobber(srcFile, path.join(workspaceDir, configFile));
-          }
+          await copyDirectoryNoClobber(
+            path.join(legacySourceDir, '.claude'),
+            path.join(workspaceDir, '.claude'),
+            guardRoots,
+          );
         } catch {
-          // Non-fatal.
+          // Non-fatal: continue migrating remaining config files and launch_cwd.
+        }
+
+        for (const configFile of ['CLAUDE.md', '.mcp.json'] as const) {
+          try {
+            const srcFile = path.join(legacySourceDir, configFile);
+            const stat = await safeLstat(srcFile);
+            if (stat && stat.isFile() && !stat.isSymbolicLink()) {
+              await copyFileNoClobber(srcFile, path.join(workspaceDir, configFile));
+            }
+          } catch {
+            // Non-fatal.
+          }
         }
       }
 
-      if (agent.provider === 'claude') {
-        const oldCandidates = new Set<string>([
-          path.join(claudeProjectsRoot, encodeClaudeProjectDirName(oldLaunchCwd)),
-        ]);
+      const involvesClaude =
+        agent.provider === 'claude' || legacyBoundSessions.some((row) => row.provider === 'claude');
+      const oldClaudeCandidateDirs = new Set<string>();
+      const destClaudeProjectDir = path.join(
+        claudeProjectsRoot,
+        encodeClaudeProjectDirName(workspaceDir),
+      );
+
+      if (involvesClaude) {
+        oldClaudeCandidateDirs.add(
+          path.join(claudeProjectsRoot, encodeClaudeProjectDirName(legacySourceDir)),
+        );
+        for (const row of legacyBoundSessions) {
+          if (row.projectPath?.trim()) {
+            oldClaudeCandidateDirs.add(
+              path.join(claudeProjectsRoot, encodeClaudeProjectDirName(row.projectPath)),
+            );
+          }
+        }
         try {
-          const realOld = await fs.realpath(oldLaunchCwd);
-          if (realOld !== path.resolve(oldLaunchCwd)) {
-            oldCandidates.add(path.join(claudeProjectsRoot, encodeClaudeProjectDirName(realOld)));
+          const realOld = await fs.realpath(legacySourceDir);
+          if (realOld !== path.resolve(legacySourceDir)) {
+            oldClaudeCandidateDirs.add(
+              path.join(claudeProjectsRoot, encodeClaudeProjectDirName(realOld)),
+            );
           }
         } catch {
           // Legacy tasks/_friday directory may no longer exist on disk.
         }
 
-        const destClaudeProjectDir = path.join(
-          claudeProjectsRoot,
-          encodeClaudeProjectDirName(workspaceDir),
-        );
-
-        for (const srcClaudeProjectDir of oldCandidates) {
+        for (const srcClaudeProjectDir of oldClaudeCandidateDirs) {
           if (normalizeComparableFsPath(srcClaudeProjectDir) === normalizeComparableFsPath(destClaudeProjectDir)) {
             continue;
           }
@@ -1391,10 +1683,40 @@ export function createAgentsService(options: AgentsServiceOptions) {
         }
       }
 
-      agentsRepository.updateAgent(agent.id, {
-        launchCwd: workspaceDir,
-        updatedAt: new Date().toISOString(),
-      });
+      if (needsSessionProjectPathMigration && coordinatorSessionStore) {
+        for (const row of legacyBoundSessions) {
+          let nextJsonlPath: string | undefined;
+          if (row.provider === 'claude' && row.jsonlPath?.trim()) {
+            for (const oldDir of oldClaudeCandidateDirs) {
+              if (isSameOrInsidePath(row.jsonlPath, oldDir)) {
+                const rel = path.relative(oldDir, row.jsonlPath);
+                const candidate = path.join(destClaudeProjectDir, rel);
+                if (await safeLstat(candidate)) {
+                  nextJsonlPath = candidate;
+                }
+                break;
+              }
+            }
+          }
+          try {
+            coordinatorSessionStore.updateSessionProjectPath({
+              sessionId: row.sessionId,
+              projectPath: workspaceDir,
+              ...(nextJsonlPath ? { jsonlPath: nextJsonlPath } : {}),
+            });
+          } catch {
+            // Non-fatal: never abort startup migration if an individual session row update fails.
+          }
+        }
+      }
+
+      if (needsLaunchCwdMigration) {
+        agentsRepository.updateAgent(agent.id, {
+          launchCwd: workspaceDir,
+          updatedAt: new Date().toISOString(),
+        });
+      }
+
       migratedAgentIds.push(agent.id);
     }
 
@@ -1776,6 +2098,19 @@ export function createAgentsService(options: AgentsServiceOptions) {
         for (const projectId of boundProjectIds) {
           await onBound({ projectId, agentId: id, agentName: name });
         }
+      }
+    }
+    const onCreated = options.getOnAgentCreated?.();
+    if (onCreated && !sessionId && !input.skipSessionBootstrap) {
+      const latestCreated = readAgent(id) ?? created;
+      if (!latestCreated.sessionId) {
+        queueMicrotask(() => {
+          void Promise.resolve()
+            .then(() => onCreated(latestCreated, { boundProjectIds: [...boundProjectIds] }))
+            .catch((error: unknown) => {
+              console.warn(`[WARN] Async onAgentCreated hook failed for agent "${id}":`, error);
+            });
+        });
       }
     }
     return created;

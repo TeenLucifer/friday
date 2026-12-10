@@ -802,17 +802,9 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
         : buildGlobalNodeGroups(members, unassignedTasks, nodes, agentAvatarIndex, offlineRemoteNodeIds),
     [agentAvatarIndex, isProjectGroup, members, nodes, offlineRemoteNodeIds, unassignedTasks],
   );
-  const globalOnlineCount = useMemo(
-    () => globalNodeGroups.reduce((sum, group) => sum + group.onlineCount, 0),
-    [globalNodeGroups],
-  );
   const projectMembers = useMemo(
     () => (isProjectGroup && activeChannel ? buildProjectParticipantItems(activeChannel, members, agentAvatarIndex) : []),
     [activeChannel, agentAvatarIndex, isProjectGroup, members],
-  );
-  const projectOnlineCount = useMemo(
-    () => projectMembers.filter((item) => item.status !== 'offline').length,
-    [projectMembers],
   );
   const avatarIdBySessionKey = useMemo(() => {
     const map = new Map<string, number>();
@@ -1515,34 +1507,18 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
             >
               {isArchivedProjectGroup ? `历史成员 (${projectMembers.length})` : `项目群成员 (${projectMembers.length})`}
             </span>
-            {isArchivedProjectGroup ? (
+            {isArchivedProjectGroup && (
               <span
                 data-testid="project-group-members-readonly-badge"
                 className="shrink-0 rounded-[2px] border border-border/80 bg-muted/85 px-1 py-0.5 text-[9px] font-medium leading-none text-muted-foreground"
               >
                 只读
               </span>
-            ) : projectOnlineCount > 0 ? (
-              <span
-                data-testid="chat-members-online-count"
-                className="inline-flex shrink-0 items-center gap-0.5 rounded-sm bg-muted px-1 py-0.5 text-[10px] text-muted-foreground"
-              >
-                <span className="font-pixel text-[9px] tabular-nums">{projectOnlineCount}</span>
-                <span>在线</span>
-              </span>
-            ) : null}
+            )}
           </div>
         ) : (
           <div className="flex min-w-0 items-center gap-1.5">
             <span className="text-xs font-semibold text-foreground">成员</span>
-            <span
-              data-testid="chat-members-online-count"
-              className="inline-flex items-center gap-1 rounded-sm bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground"
-            >
-              <span className="font-pixel text-[9px] tabular-nums">{globalOnlineCount}</span>
-              {' '}
-              <span>在线</span>
-            </span>
           </div>
         )}
         {onCollapse && (

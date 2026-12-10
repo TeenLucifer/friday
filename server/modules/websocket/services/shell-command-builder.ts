@@ -540,10 +540,13 @@ export function buildShellCommand(
         ? "tui.terminal_title=['session-id']"
         : 'tui.terminal_title=["session-id"]';
     const identityFlag = ` -c ${quoteShellArgument(titleConfig)}`;
+    const bypassFlag = readBoolean(message.bypassPermissions)
+      ? ' --dangerously-bypass-approvals-and-sandbox'
+      : '';
     if (resumeSessionId) {
-      return otherProgram(`${codex} resume "${resumeSessionId}"${identityFlag}${addDirFlags}`);
+      return otherProgram(`${codex} resume "${resumeSessionId}"${identityFlag}${addDirFlags}${bypassFlag}`);
     }
-    return otherProgram(`${codex}${identityFlag}${addDirFlags}`);
+    return otherProgram(`${codex}${identityFlag}${addDirFlags}${bypassFlag}`);
   }
 
   if (provider === 'opencode') {

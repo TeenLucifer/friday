@@ -1822,16 +1822,15 @@ test('groups session-level members under task headers, gives each session a dedi
 
   renderWorkspaceGroupChat({ initialTabOpen: true, withChannelSidebar: true });
 
-  // 1. Online count reflects live session count (3: 总控 + 前端总装 + 看板优化).
-  const onlineBadge = await screen.findByTestId('chat-members-online-count');
-  assert.equal(onlineBadge.textContent, '3 在线');
+  // 1. Header omits the redundant "N 在线" badge; live/total counts remain visible on node group rows.
+  const localNodeGroup = await screen.findByTestId('chat-members-node-group-local');
+  assert.equal(screen.queryByTestId('chat-members-online-count'), null);
 
   // 2. Flat task-grouped list: no nested collapse drawers, active members first with color avatars, offline members directly below with grayscale opacity-55 avatars.
   assert.equal(screen.queryByTestId('members-dormant-toggle'), null);
   assert.equal(screen.queryByTestId('chat-member-group-history-local-task-management'), null);
   assert.equal(screen.getByTestId('group-chat-members-sidebar').textContent?.includes('历史会话'), false);
 
-  const localNodeGroup = screen.getByTestId('chat-members-node-group-local');
   const liveARow = within(localNodeGroup).getByTestId('chat-member-row-local-task-management-live-a');
   const liveBRow = within(localNodeGroup).getByTestId('chat-member-row-local-task-management-live-b');
   const oldRow = within(localNodeGroup).getByTestId('chat-member-row-local-task-management-old');

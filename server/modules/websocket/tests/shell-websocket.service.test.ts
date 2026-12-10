@@ -386,6 +386,57 @@ test('bypassPermissions carries through to resumed claude sessions', () => {
   }
 });
 
+test('bypassPermissions launches and resumes codex with --dangerously-bypass-approvals-and-sandbox on POSIX and Windows', (context) => {
+  const runPlatformCases = (platform: NodeJS.Platform, expectedIdentityFlag: string) => {
+    context.mock.method(os, 'platform', () => platform);
+    const spawnedCommands: string[] = [];
+    const spawnedPtys: ReturnType<typeof createFakePty>[] = [];
+    const dependencies = {
+      resolveProviderSessionId: (id: string) => id,
+      resolveCodexCommandLine: () => null,
+      spawnPty: (_shell: string, args: string | string[]) => {
+        spawnedCommands.push(Array.isArray(args) ? args[args.length - 1] : args);
+        const proc = createFakePty();
+        spawnedPtys.push(proc);
+        return proc as never;
+      },
+    };
+
+    try {
+      const sendInit = (payload: Record<string, unknown>) => {
+        const socket = createFakeSocket();
+        handleShellConnection(socket as never, dependencies);
+        socket.emit('message', JSON.stringify({
+          type: 'init',
+          projectPath: process.cwd(),
+          provider: 'codex',
+          ...payload,
+        }));
+      };
+
+      const suffix = `${platform}-${Date.now()}`;
+      const resumeOnId = `codex-resume-on-${suffix}`;
+      const resumeOffId = `codex-resume-off-${suffix}`;
+      sendInit({ terminalId: `codex-bypass-on-${suffix}`, hasSession: false, bypassPermissions: true });
+      sendInit({ terminalId: `codex-bypass-off-${suffix}`, hasSession: false, bypassPermissions: false });
+      sendInit({ sessionId: resumeOnId, hasSession: true, bypassPermissions: true });
+      sendInit({ sessionId: resumeOffId, hasSession: true, bypassPermissions: false });
+
+      assert.deepEqual(spawnedCommands, [
+        `codex${expectedIdentityFlag} --dangerously-bypass-approvals-and-sandbox`,
+        `codex${expectedIdentityFlag}`,
+        `codex resume "${resumeOnId}"${expectedIdentityFlag} --dangerously-bypass-approvals-and-sandbox`,
+        `codex resume "${resumeOffId}"${expectedIdentityFlag}`,
+      ]);
+    } finally {
+      spawnedPtys.forEach((proc) => proc.emitExit());
+    }
+  };
+
+  runPlatformCases('linux', ` -c 'tui.terminal_title=["session-id"]'`);
+  runPlatformCases('win32', ` -c 'tui.terminal_title=[''session-id'']'`);
+});
+
 test('a missing project directory is reported as an error frame and starts no pty', () => {
   const socket = createFakeSocket();
   let spawnCount = 0;
@@ -1711,6 +1762,38 @@ test('dispatchManagedPtySession defaults bypassPermissions to true for claude/ag
     );
     assert.equal(agyDefault.status, 'created');
     assert.match(spawned[2].args.join(' '), /agy --resume "agy-bypass-default-3".*--dangerously-skip-permissions/);
+
+    const codexDefault = dispatchManagedPtySession(
+      {
+        taskId: 'bypass-default-codex',
+        provider: 'codex',
+        sessionId: 'codex-bypass-default-4',
+        prompt: 'hello codex',
+        cwd: os.tmpdir(),
+        timing: { submitDelayMs: 0, readySettleMs: 0, idleSettleMs: 5000, maxWaitMs: 5000, busyGraceMs: 0 },
+      },
+      { ...baseDeps, resolveCodexCommandLine: () => null },
+    );
+    assert.equal(codexDefault.status, 'created');
+    assert.match(
+      spawned[3].args.join(' '),
+      /codex resume "codex-bypass-default-4".*--dangerously-bypass-approvals-and-sandbox/,
+    );
+
+    const codexExplicitFalse = dispatchManagedPtySession(
+      {
+        taskId: 'bypass-false-codex',
+        provider: 'codex',
+        sessionId: 'codex-bypass-false-5',
+        prompt: 'hello safe codex',
+        cwd: os.tmpdir(),
+        bypassPermissions: false,
+        timing: { submitDelayMs: 0, readySettleMs: 0, idleSettleMs: 5000, maxWaitMs: 5000, busyGraceMs: 0 },
+      },
+      { ...baseDeps, resolveCodexCommandLine: () => null },
+    );
+    assert.equal(codexExplicitFalse.status, 'created');
+    assert.equal(spawned[4].args.join(' ').includes('--dangerously-bypass-approvals-and-sandbox'), false);
   } finally {
     spawned.forEach(({ proc }) => proc.emitExit());
   }

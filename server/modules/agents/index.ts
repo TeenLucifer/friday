@@ -12,8 +12,10 @@ import {
 import { createAgentsRouter } from '@/modules/agents/agents.routes.js';
 import {
   assembleAgentAgentsMdFromTemplates,
+  bootstrapNewAgentSession,
   buildAgentAgentsMdTemplate,
   buildAgentMemoryTemplate,
+  buildNewAgentOnboardingPrompt,
   createAgentExpEventWatcher,
   createAgentsService,
   inferLegacyAgentRole,
@@ -26,6 +28,8 @@ import {
   type AgentsService,
   type AgentsServiceOptions,
   type AgentWorkspaceFileItem,
+  type BootstrapNewAgentSessionOptions,
+  type BootstrapNewAgentSessionResult,
   type BorrowedAgentProjectMembership,
   type CreateAgentInput,
   type CreateRoleTemplateInput,
@@ -34,6 +38,8 @@ import {
   type InitialProjectAssignment,
   type ListAgentsPayload,
   type ListAgentsQueryOptions,
+  type OnAgentCreatedHandler,
+  type OnAgentCreatedMeta,
   type StartupCoordinatorResult,
   type SyncAgentExpResult,
   type UpdateAgentInput,
@@ -57,8 +63,10 @@ export {
   AGENTS_MCP_SERVER_NAME,
   assembleAgentAgentsMdFromTemplates,
   assertCoordinatorCaller,
+  bootstrapNewAgentSession,
   buildAgentAgentsMdTemplate,
   buildAgentMemoryTemplate,
+  buildNewAgentOnboardingPrompt,
   buildPokemonPersonaProfile,
   createAgentExpEventWatcher,
   createAgentsMcpRouter,
@@ -86,6 +94,8 @@ export type {
   AgentsService,
   AgentsServiceOptions,
   AgentWorkspaceFileItem,
+  BootstrapNewAgentSessionOptions,
+  BootstrapNewAgentSessionResult,
   BorrowedAgentProjectMembership,
   CreateAgentInput,
   CreateRoleTemplateInput,
@@ -94,6 +104,8 @@ export type {
   InitialProjectAssignment,
   ListAgentsPayload,
   ListAgentsQueryOptions,
+  OnAgentCreatedHandler,
+  OnAgentCreatedMeta,
   PokemonEvolutionStage,
   PokemonLineageRef,
   PokemonPersonaProfile,
@@ -116,6 +128,7 @@ export function createAgentsModule(options: {
   let onProjectMemberBoundHandler:
     | ((input: { projectId: string; agentId: string; agentName: string }) => void | Promise<void>)
     | null = null;
+  let onAgentCreatedHandler: OnAgentCreatedHandler | null = null;
   let onAgentUpdatedHandler:
     | ((agent: AgentRecord, previous: WorkbenchAgentDbRecord) => void | Promise<void>)
     | null = null;
@@ -129,6 +142,7 @@ export function createAgentsModule(options: {
     nodesService: options.nodesService,
     getSelfNodeAliases: () => selfNodeAliasesResolver?.() ?? null,
     getOnProjectMemberBound: () => onProjectMemberBoundHandler,
+    getOnAgentCreated: () => onAgentCreatedHandler,
     getOnAgentUpdated: () => onAgentUpdatedHandler,
     getOnAgentDeleted: () => onAgentDeletedHandler,
   });
@@ -156,6 +170,9 @@ export function createAgentsModule(options: {
       handler: ((input: { projectId: string; agentId: string; agentName: string }) => void | Promise<void>) | null,
     ) => {
       onProjectMemberBoundHandler = handler;
+    },
+    setOnAgentCreated: (handler: OnAgentCreatedHandler | null) => {
+      onAgentCreatedHandler = handler;
     },
     setOnAgentUpdated: (
       handler: ((agent: AgentRecord, previous: WorkbenchAgentDbRecord) => void | Promise<void>) | null,

@@ -15,7 +15,12 @@ import {
     closeSessionsWatcher,
     initializeSessionsWatcher,
 } from '@/modules/providers/index.js';
-import { broadcastToConnectedClients, createWebSocketServer, shutdownManagedPtys } from '@/modules/websocket/index.js';
+import {
+    broadcastToConnectedClients,
+    createWebSocketServer,
+    dispatchManagedPtySession,
+    shutdownManagedPtys,
+} from '@/modules/websocket/index.js';
 
 import { getConnectableHost } from '../shared/networkHosts.js';
 
@@ -37,7 +42,7 @@ import { userRoutes } from './modules/user/index.js';
 import providerRoutes from './modules/providers/provider.routes.js';
 import { assetsRoutes } from './modules/assets/index.js';
 import { fileTreeRoutes } from './modules/file-tree/index.js';
-import { createAgentExpEventWatcher, createAgentsModule } from './modules/agents/index.js';
+import { bootstrapNewAgentSession, createAgentExpEventWatcher, createAgentsModule } from './modules/agents/index.js';
 import { createTasksModule } from './modules/tasks/index.js';
 import { buildProjectChannelId, createGroupChatModule } from './modules/group-chat/index.js';
 import { createImBridgeModule } from './modules/im-bridge/index.js';
@@ -123,6 +128,8 @@ function wireCrossModuleHooks(modules: {
         groupChatModule.coordinator.wakeAgentForProjectOnboarding(payload).then(() => undefined),
     );
 
+    const recentlyProjectOnboardedAgents = new Map<string, number>();
+
     agentsModule.setTasksService(tasksModule.service);
     agentsModule.setSelfNodeAliasesResolver(() => groupChatModule.service.getSelfNodeAliases());
     agentsModule.setOnProjectMemberBound(async ({ projectId, agentId, agentName }) => {
@@ -145,7 +152,7 @@ function wireCrossModuleHooks(modules: {
                     ?? groupChatModule.service.repository.findProjectChannel(effectiveProjectNodeId, projectId)?.id
                     ?? groupChatModule.service.repository.findProjectChannel(project.nodeId || 'local', projectId)?.id
                     ?? buildProjectChannelId(effectiveProjectNodeId, projectId);
-                await groupChatModule.coordinator.wakeAgentForProjectOnboarding({
+                const wakeResult = await groupChatModule.coordinator.wakeAgentForProjectOnboarding({
                     projectId,
                     projectTitle: project.title,
                     projectDir: project.taskDir,
@@ -155,10 +162,66 @@ function wireCrossModuleHooks(modules: {
                     agentNodeId: member?.agentNodeId || 'local',
                     memberRole: member?.memberRole || 'member',
                 });
+                if (wakeResult.status === 'dispatched' || wakeResult.status === 'queued_busy') {
+                    recentlyProjectOnboardedAgents.set(agentId, Date.now());
+                }
             }
         } catch (error) {
             console.warn('[WARN] Agent creation project onboarding wakeup failed:', error);
         }
+    });
+    agentsModule.setOnAgentCreated((createdAgent, { boundProjectIds }) => {
+        const recentOnboardedAt = recentlyProjectOnboardedAgents.get(createdAgent.id);
+        if (recentOnboardedAt !== undefined) {
+            recentlyProjectOnboardedAgents.delete(createdAgent.id);
+            if (Date.now() - recentOnboardedAt < 30_000) {
+                return;
+            }
+        }
+        bootstrapNewAgentSession({
+            agent: createdAgent,
+            boundProjectIds,
+            agentsRepository: agentsModule.repository,
+            broadcast: (payload) => broadcastToConnectedClients(JSON.stringify(payload)),
+            isProviderInstalled: (provider) =>
+                agentsModule.service
+                    .listAvailableProviders()
+                    .providers.some((item) => item.id === provider && item.installed),
+            dispatchPty: (input) =>
+                dispatchManagedPtySession(input, {
+                    resolveProviderSessionId: resolveShellProviderSessionId,
+                }),
+            onSessionPersisted: ({ agent: updated, sessionId, taskId }) => {
+                groupChatModule.service.bindAgentSessionInProjectChannels({
+                    agentId: updated.id,
+                    agentNodeId: updated.nodeId || 'local',
+                    sessionId,
+                    taskId,
+                    name: updated.name,
+                });
+                groupChatModule.service.syncAgentAvatarInChannels({
+                    agentId: updated.id,
+                    agentNodeId: updated.nodeId || 'local',
+                    sessionId,
+                    avatarPokemonId: updated.avatarPokemonId,
+                    name: updated.name,
+                    role: updated.role,
+                    status: updated.status,
+                });
+                groupChatModule.service.publishAgentMetaUpdated(
+                    {
+                        nodeId: updated.nodeId || 'local',
+                        agentId: updated.id,
+                        name: updated.name,
+                        role: updated.role,
+                        sessionId,
+                        avatarPokemonId: updated.avatarPokemonId,
+                        status: updated.status,
+                    },
+                    { origin: 'local' },
+                );
+            },
+        });
     });
     agentsModule.setOnAgentUpdated((updated) => {
         groupChatModule.service.syncAgentAvatarInChannels({
