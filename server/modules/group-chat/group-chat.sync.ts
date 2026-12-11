@@ -673,6 +673,9 @@ function parseSyncMessagePayload(raw: unknown): GroupMessageRecord | null {
     agentId: typeof record.agentId === 'string' && record.agentId.trim() ? record.agentId.trim() : null,
     sessionId: typeof record.sessionId === 'string' && record.sessionId.trim() ? record.sessionId.trim() : null,
     provider: typeof record.provider === 'string' && record.provider.trim() ? record.provider.trim() : null,
+    ...(typeof record.avatarPokemonId === 'number' && Number.isInteger(record.avatarPokemonId) && record.avatarPokemonId >= 1 && record.avatarPokemonId <= 1025
+      ? { avatarPokemonId: record.avatarPokemonId }
+      : {}),
     kind: kind as GroupMessageKind,
     background: typeof record.background === 'string' ? record.background : null,
     conclusion: typeof record.conclusion === 'string' ? record.conclusion : null,
@@ -956,6 +959,46 @@ function parseSyncAgentMetaPayload(raw: unknown): AgentMetaUpdatedEvent | null {
   };
 }
 
+function parseSyncTasksUpdatedPayload(raw: unknown): { nodeId: string; taskId?: string } | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const record = raw as Record<string, unknown>;
+  const nodeId = typeof record.nodeId === 'string' && record.nodeId.trim()
+    ? record.nodeId.trim()
+    : LOCAL_NODE_ID;
+  const taskId = typeof record.taskId === 'string' && record.taskId.trim()
+    ? record.taskId.trim()
+    : undefined;
+  return { nodeId, ...(taskId ? { taskId } : {}) };
+}
+
+function parseSyncReadCursorPayload(raw: unknown): {
+  channelId: string;
+  channel: GroupChannelRecord | null;
+  lastReadMsgUid: string | null;
+  lastReadCreatedAt: string | null;
+} | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const record = raw as Record<string, unknown>;
+  const channel = record.channel ? parseSyncChannelPayload(record.channel) : null;
+  const channelId = typeof record.channelId === 'string' && record.channelId.trim()
+    ? record.channelId.trim()
+    : channel?.id ?? '';
+  if (!channelId) return null;
+  const lastReadMsgUid = typeof record.lastReadMsgUid === 'string' && record.lastReadMsgUid.trim()
+    ? record.lastReadMsgUid.trim()
+    : null;
+  const lastReadCreatedAt = typeof record.lastReadCreatedAt === 'string' && record.lastReadCreatedAt.trim()
+    ? record.lastReadCreatedAt.trim()
+    : null;
+  if (!lastReadMsgUid && !lastReadCreatedAt) return null;
+  return {
+    channelId,
+    channel,
+    lastReadMsgUid,
+    lastReadCreatedAt,
+  };
+}
+
 function sendJson(ws: WebSocket | null, payload: Record<string, unknown>): boolean {
   if (!ws || ws.readyState !== WS_OPEN_STATE) return false;
   try {
@@ -998,6 +1041,8 @@ export function createGroupChatSyncManager(dependencies: GroupChatSyncManagerDep
   let unsubscribeChannels: (() => void) | null = null;
   let unsubscribeProgression: (() => void) | null = null;
   let unsubscribeAgentMeta: (() => void) | null = null;
+  let unsubscribeTasksUpdated: (() => void) | null = null;
+  let unsubscribeReadCursor: (() => void) | null = null;
   let unsubscribeNodes: (() => void) | null = null;
   let started = false;
 
@@ -1383,9 +1428,10 @@ export function createGroupChatSyncManager(dependencies: GroupChatSyncManagerDep
         const channel = resolveChannelForSync(message.channelId);
         const attachmentBlobs = await readAttachmentBlobsForSync(message.attachments, groupChatService.getAssetsDir());
         if (ws.readyState !== WS_OPEN_STATE) return replayedCount;
+        const hydratedMessage = groupChatService.hydrateMessageRecord(message);
         const outboundMessage = selfIdForPeer
-          ? rewriteMessageForPerspective(message, { localAsNodeId: selfIdForPeer })
-          : message;
+          ? rewriteMessageForPerspective(hydratedMessage, { localAsNodeId: selfIdForPeer })
+          : hydratedMessage;
         const outboundChannel = selfIdForPeer
           ? rewriteChannelNodePerspective(channel, { localAsNodeId: selfIdForPeer })
           : channel;
@@ -1729,6 +1775,52 @@ export function createGroupChatSyncManager(dependencies: GroupChatSyncManagerDep
             sourceNodeId,
           },
         );
+        return;
+      }
+
+      if (frame.type === 'tasks_updated') {
+        const parsed = parseSyncTasksUpdatedPayload(frame.event ?? frame);
+        if (!parsed) return;
+        const sourceNodeId = resolveStoredNodeIdForInboundPeer(peer);
+        groupChatService.publishTasksUpdated(
+          {
+            nodeId: sourceNodeId,
+            ...(parsed.taskId ? { taskId: parsed.taskId } : {}),
+          },
+          {
+            origin: 'downstream',
+            sourceNodeId,
+          },
+        );
+        return;
+      }
+
+      if (frame.type === 'read_cursor_updated') {
+        const parsed = parseSyncReadCursorPayload(frame.event ?? frame);
+        if (!parsed) return;
+        const sourceNodeId = resolveStoredNodeIdForInboundPeer(peer);
+        const normalizedChannel = parsed.channel
+          ? rewriteChannelNodePerspective(parsed.channel, {
+              localAsNodeId: sourceNodeId,
+              peerAliasesAsRemote: [peer.peerId, peer.hubNodeId],
+              nodeIdAsLocal: [
+                resolveSelfPeerId(),
+                peer.assignedNodeId,
+                groupChatService.getAssignedNodeIdOnHub(),
+                ...Array.from(groupChatService.getSelfNodeAliases?.() ?? []),
+              ],
+              localNodeName: groupChatService.getNodeName(),
+              remoteNodeName: peer.hubNodeName || sourceNodeId,
+              includeDm: true,
+            }) ?? parsed.channel
+          : null;
+        groupChatService.ingestRemoteReadCursor({
+          channelId: normalizedChannel?.id ?? parsed.channelId,
+          channel: normalizedChannel,
+          lastReadMsgUid: parsed.lastReadMsgUid,
+          lastReadCreatedAt: parsed.lastReadCreatedAt,
+          sourceNodeId,
+        });
         return;
       }
 
@@ -2104,6 +2196,49 @@ export function createGroupChatSyncManager(dependencies: GroupChatSyncManagerDep
             sourceNodeId: entry.node.id,
           },
         );
+        return;
+      }
+
+      if (frame.type === 'tasks_updated') {
+        const parsed = parseSyncTasksUpdatedPayload(frame.event ?? frame);
+        if (!parsed) return;
+        groupChatService.publishTasksUpdated(
+          {
+            nodeId: entry.node.id,
+            ...(parsed.taskId ? { taskId: parsed.taskId } : {}),
+          },
+          {
+            origin: 'upstream',
+            sourceNodeId: entry.node.id,
+          },
+        );
+        return;
+      }
+
+      if (frame.type === 'read_cursor_updated') {
+        const parsed = parseSyncReadCursorPayload(frame.event ?? frame);
+        if (!parsed) return;
+        const normalizedChannel = parsed.channel
+          ? rewriteChannelNodePerspective(parsed.channel, {
+              localAsNodeId: entry.node.id,
+              peerAliasesAsRemote: [entry.remotePeerId, entry.node.peerId, entry.node.id],
+              nodeIdAsLocal: [
+                resolveSelfPeerId(),
+                groupChatService.getAssignedNodeIdOnHub(),
+                ...Array.from(groupChatService.getSelfNodeAliases?.() ?? []),
+              ],
+              localNodeName: groupChatService.getNodeName(),
+              remoteNodeName: entry.node.name,
+              includeDm: true,
+            }) ?? parsed.channel
+          : null;
+        groupChatService.ingestRemoteReadCursor({
+          channelId: normalizedChannel?.id ?? parsed.channelId,
+          channel: normalizedChannel,
+          lastReadMsgUid: parsed.lastReadMsgUid,
+          lastReadCreatedAt: parsed.lastReadCreatedAt,
+          sourceNodeId: entry.node.id,
+        });
         return;
       }
 
@@ -2524,12 +2659,99 @@ export function createGroupChatSyncManager(dependencies: GroupChatSyncManagerDep
     });
   };
 
+  const ensureTasksUpdatedSubscription = (): void => {
+    if (unsubscribeTasksUpdated) return;
+    unsubscribeTasksUpdated = groupChatService.onTasksUpdated((event, meta) => {
+      if (meta.origin !== 'local') return;
+      if (inboundHubPeers.size === 0 && outboundNodes.size === 0) return;
+
+      const payload = {
+        type: 'tasks_updated',
+        event: {
+          type: 'tasks_updated',
+          nodeId: LOCAL_NODE_ID,
+          ...(event.taskId ? { taskId: event.taskId } : {}),
+        },
+      };
+      const sentPeerIds = new Set<string>();
+      for (const peer of getActiveInboundPeersDeduplicated()) {
+        const peerCanonicalId = normalizePeerIdToken(peer.peerId);
+        if (peerCanonicalId) {
+          sentPeerIds.add(peerCanonicalId);
+        }
+        if (!sendJson(peer.ws, payload)) {
+          inboundHubPeers.delete(peer.ws);
+        }
+      }
+
+      for (const entry of outboundNodes.values()) {
+        if (
+          entry.state !== 'connected'
+          || !entry.handshakeComplete
+          || entry.ws?.readyState !== WS_OPEN_STATE
+        ) {
+          continue;
+        }
+        if (isOutboundSupersededByInbound(entry)) continue;
+        const normalizedRemotePeerId = normalizePeerIdToken(getOutboundCanonicalPeerId(entry));
+        if (normalizedRemotePeerId && sentPeerIds.has(normalizedRemotePeerId)) continue;
+        if (normalizedRemotePeerId) sentPeerIds.add(normalizedRemotePeerId);
+        sendJson(entry.ws, payload);
+      }
+    });
+  };
+
+  const ensureReadCursorSubscription = (): void => {
+    if (unsubscribeReadCursor) return;
+    unsubscribeReadCursor = groupChatService.onReadCursorUpdated((event, meta) => {
+      if (meta.origin !== 'local') return;
+      if (inboundHubPeers.size === 0 && outboundNodes.size === 0) return;
+
+      const payload = {
+        type: 'read_cursor_updated',
+        event: {
+          channelId: event.channelId,
+          ...(event.channel ? { channel: event.channel } : {}),
+          lastReadMsgUid: event.lastReadMsgUid,
+          lastReadCreatedAt: event.lastReadCreatedAt,
+        },
+      };
+      const sentPeerIds = new Set<string>();
+      for (const peer of getActiveInboundPeersDeduplicated()) {
+        const peerCanonicalId = normalizePeerIdToken(peer.peerId);
+        if (peerCanonicalId) {
+          sentPeerIds.add(peerCanonicalId);
+        }
+        if (!sendJson(peer.ws, payload)) {
+          inboundHubPeers.delete(peer.ws);
+        }
+      }
+
+      for (const entry of outboundNodes.values()) {
+        if (
+          entry.state !== 'connected'
+          || !entry.handshakeComplete
+          || entry.ws?.readyState !== WS_OPEN_STATE
+        ) {
+          continue;
+        }
+        if (isOutboundSupersededByInbound(entry)) continue;
+        const normalizedRemotePeerId = normalizePeerIdToken(getOutboundCanonicalPeerId(entry));
+        if (normalizedRemotePeerId && sentPeerIds.has(normalizedRemotePeerId)) continue;
+        if (normalizedRemotePeerId) sentPeerIds.add(normalizedRemotePeerId);
+        sendJson(entry.ws, payload);
+      }
+    });
+  };
+
   const start = (): void => {
     started = true;
     ensureMessageSubscription();
     ensureChannelSubscription();
     ensureProgressionSubscription();
     ensureAgentMetaSubscription();
+    ensureTasksUpdatedSubscription();
+    ensureReadCursorSubscription();
     if (nodesService) {
       reconcileNodes(nodesService.listStoredRemoteNodes());
       if (!unsubscribeNodes) {
@@ -2552,6 +2774,10 @@ export function createGroupChatSyncManager(dependencies: GroupChatSyncManagerDep
     unsubscribeProgression = null;
     unsubscribeAgentMeta?.();
     unsubscribeAgentMeta = null;
+    unsubscribeTasksUpdated?.();
+    unsubscribeTasksUpdated = null;
+    unsubscribeReadCursor?.();
+    unsubscribeReadCursor = null;
 
     for (const entry of [...outboundNodes.values()]) {
       closeOutboundConnection(entry);
@@ -2737,8 +2963,10 @@ export function createGroupChatSyncManager(dependencies: GroupChatSyncManagerDep
       lastError: entry.lastError,
     }));
 
-  // Ensure inbound Node sync connections also stream live local messages even if start() wasn't called yet.
+  // Ensure inbound Node sync connections also stream live local messages, task updates, and read cursors even if start() wasn't called yet.
   ensureMessageSubscription();
+  ensureTasksUpdatedSubscription();
+  ensureReadCursorSubscription();
 
   return {
     start,

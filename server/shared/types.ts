@@ -1233,6 +1233,7 @@ export type GroupMessageRecord = {
   agentId?: string | null;
   sessionId: string | null;
   provider: string | null;
+  avatarPokemonId?: number | null;
   kind: GroupMessageKind;
   background: string | null;
   conclusion: string | null;
@@ -1269,6 +1270,7 @@ export type CreateGroupMessageDbInput = {
   agentId?: string | null;
   sessionId?: string | null;
   provider?: string | null;
+  avatarPokemonId?: number | null;
   kind: GroupMessageKind;
   background?: string | null;
   conclusion?: string | null;
@@ -1573,6 +1575,7 @@ export type WorkbenchTaskDbRecord = {
   avatar?: string | null;
   avatarPokemonId: number | null;
   assigneeAgentId: string | null;
+  assigneeNodeId?: string | null;
   taskDir: string;
   repos: string[];
   sessions: WorkbenchTaskSessionBindingRecord[];

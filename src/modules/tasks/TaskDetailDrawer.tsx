@@ -24,12 +24,14 @@ import {
   bindTaskMember,
   closeWorkbenchTask,
   compareGroupedAgents,
+  decodeAssigneeCompositeValue,
   fetchAllAgents,
   fetchTaskMembers,
   formatAgentNodeGroup,
   makeMemberCompositeKey,
   normalizeBoardTaskStatus,
   parseMemberCompositeKey,
+  resolveAssigneeCompositeValue,
   resolvePokemonSpecById,
   unbindTaskMember,
   type BoardTaskStatus,
@@ -42,6 +44,7 @@ import {
 import { authenticatedFetch, readApiJson } from '@/shared/api';
 import {
   COORDINATOR_TASK_ID,
+  isRemoteNodeId,
   LOCAL_NODE_ID,
   normalizeNodeId,
   withNodeApiPrefix,
@@ -82,6 +85,7 @@ type TaskDetailDrawerProps = {
       priority?: WorkbenchTaskPriority;
       description?: string;
       assigneeAgentId?: string | null;
+      assigneeNodeId?: string | null;
       repos?: string[];
     },
   ) => Promise<unknown>;
@@ -92,6 +96,7 @@ type TaskDetailDrawerProps = {
     status: BoardTaskStatus;
     repos: string[];
     assigneeAgentId?: string | null;
+    assigneeNodeId?: string | null;
   }) => Promise<unknown>;
   onRefreshTasks: () => Promise<void>;
   onTaskClosed?: (result: CloseTaskResult) => void;
@@ -136,7 +141,9 @@ export default function TaskDetailDrawer({
   const safeStatus = normalizeBoardTaskStatus(task.status);
   const isTopLevelProject = !task.parentId;
   const isFriday = task.id === COORDINATOR_TASK_ID;
-  const taskNodeId = normalizeNodeId((task as { nodeId?: string | null }).nodeId ?? activeNodeId);
+  // Always route drawer mutations by the owning node passed from the board/sidebar rather than raw `task.nodeId`
+  // (remote proxy responses may contain `nodeId: "local"` from the remote host's own perspective).
+  const taskNodeId = normalizeNodeId(activeNodeId);
 
   const [titleDraft, setTitleDraft] = useState(task.title);
   const [savingTitle, setSavingTitle] = useState(false);
@@ -185,7 +192,7 @@ export default function TaskDetailDrawer({
   useEffect(() => {
     if (!isTopLevelProject) return;
     let cancelled = false;
-    void fetchTaskMembers(task.id, activeNodeId)
+    void fetchTaskMembers(task.id, taskNodeId)
       .then((fetched) => {
         if (!cancelled) {
           setMembers(fetched.filter((m) => !m.unboundAt));
@@ -198,7 +205,7 @@ export default function TaskDetailDrawer({
     return () => {
       cancelled = true;
     };
-  }, [activeNodeId, isTopLevelProject, task.id]);
+  }, [isTopLevelProject, task.id, taskNodeId]);
 
   const ensureAgentsLoaded = useCallback(async () => {
     try {
@@ -219,6 +226,49 @@ export default function TaskDetailDrawer({
     }
     return map;
   }, [nodes]);
+
+  const nodeNameById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const node of nodes) {
+      const label = node.displayName?.trim() || node.name?.trim() || node.id;
+      if (label) map.set(normalizeNodeId(node.id), label);
+    }
+    return map;
+  }, [nodes]);
+
+  // Identify display names shared across multiple agents (e.g. peer `_friday` coordinators on different nodes)
+  // so every picker option clearly distinguishes which machine each agent belongs to.
+  const duplicateAgentNames = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const agent of allAgents) {
+      if (agent.status === 'archived') continue;
+      const key = agent.name.trim();
+      if (!key) continue;
+      counts.set(key, (counts.get(key) ?? 0) + 1);
+    }
+    const duplicates = new Set<string>();
+    for (const [name, count] of counts) {
+      if (count > 1) duplicates.add(name);
+    }
+    return duplicates;
+  }, [allAgents]);
+
+  const resolveAgentNodeLabel = useCallback(
+    (nodeId: string, nodeName?: string) => {
+      const normalized = normalizeNodeId(nodeId);
+      return nodeName?.trim() || nodeNameById.get(normalized) || (isRemoteNodeId(normalized) ? normalized : '本机');
+    },
+    [nodeNameById],
+  );
+
+  const formatAgentOptionLabel = useCallback(
+    (name: string, nodeId: string, nodeName?: string) => {
+      const trimmed = name.trim();
+      if (!duplicateAgentNames.has(trimmed)) return name;
+      return `${name} (${resolveAgentNodeLabel(nodeId, nodeName)})`;
+    },
+    [duplicateAgentNames, resolveAgentNodeLabel],
+  );
 
   const agentByCompositeKey = useMemo(() => {
     const map = new Map<string, TaskAgentRecord>();
@@ -346,28 +396,31 @@ export default function TaskDetailDrawer({
 
   const baseAssigneeSelectOptions = useMemo<FridaySelectOption[]>(
     () =>
-      assigneeOptions.map((opt) => ({
-        value: opt.id,
-        label: opt.name,
-        icon: (
-          <PokemonAvatar
-            taskId={opt.id}
-            nodeId={opt.nodeId}
-            sessionId={opt.sessionId}
-            label={opt.name}
-            spec={resolvePokemonSpecById(opt.avatarPokemonId)}
-            size="xs"
-            boxClassName="h-4 w-4"
-          />
-        ),
-        group: formatAgentNodeGroup(
-          opt.nodeId,
-          opt.nodeName,
-          platformByNodeId.get(normalizeNodeId(opt.nodeId)),
-        ),
-        badge: opt.role || undefined,
-      })),
-    [assigneeOptions, platformByNodeId],
+      assigneeOptions.map((opt) => {
+        const resolvedNodeName = opt.nodeName?.trim() || nodeNameById.get(normalizeNodeId(opt.nodeId));
+        return {
+          value: makeMemberCompositeKey(opt.nodeId, opt.id),
+          label: formatAgentOptionLabel(opt.name, opt.nodeId, resolvedNodeName),
+          icon: (
+            <PokemonAvatar
+              taskId={opt.id}
+              nodeId={opt.nodeId}
+              sessionId={opt.sessionId}
+              label={opt.name}
+              spec={resolvePokemonSpecById(opt.avatarPokemonId)}
+              size="xs"
+              boxClassName="h-4 w-4"
+            />
+          ),
+          group: formatAgentNodeGroup(
+            opt.nodeId,
+            resolvedNodeName,
+            platformByNodeId.get(normalizeNodeId(opt.nodeId)),
+          ),
+          badge: opt.role || undefined,
+        };
+      }),
+    [assigneeOptions, formatAgentOptionLabel, nodeNameById, platformByNodeId],
   );
 
   const taskAssigneeSelectOptions = useMemo<FridaySelectOption[]>(
@@ -382,28 +435,31 @@ export default function TaskDetailDrawer({
 
   const unboundAgentOptions = useMemo<FridaySelectOption[]>(
     () =>
-      unboundAgents.map((agent) => ({
-        value: makeMemberCompositeKey(agent.nodeId, agent.id),
-        label: agent.name,
-        icon: (
-          <PokemonAvatar
-            taskId={agent.id}
-            nodeId={agent.nodeId}
-            sessionId={agent.sessionId}
-            label={agent.name}
-            spec={resolvePokemonSpecById(agent.avatarPokemonId)}
-            size="xs"
-            boxClassName="h-4 w-4"
-          />
-        ),
-        group: formatAgentNodeGroup(
-          agent.nodeId,
-          agent.nodeName,
-          platformByNodeId.get(normalizeNodeId(agent.nodeId)),
-        ),
-        badge: agent.role?.trim() || '成员',
-      })),
-    [platformByNodeId, unboundAgents],
+      unboundAgents.map((agent) => {
+        const resolvedNodeName = agent.nodeName?.trim() || nodeNameById.get(normalizeNodeId(agent.nodeId));
+        return {
+          value: makeMemberCompositeKey(agent.nodeId, agent.id),
+          label: formatAgentOptionLabel(agent.name, agent.nodeId, resolvedNodeName),
+          icon: (
+            <PokemonAvatar
+              taskId={agent.id}
+              nodeId={agent.nodeId}
+              sessionId={agent.sessionId}
+              label={agent.name}
+              spec={resolvePokemonSpecById(agent.avatarPokemonId)}
+              size="xs"
+              boxClassName="h-4 w-4"
+            />
+          ),
+          group: formatAgentNodeGroup(
+            agent.nodeId,
+            resolvedNodeName,
+            platformByNodeId.get(normalizeNodeId(agent.nodeId)),
+          ),
+          badge: agent.role?.trim() || '成员',
+        };
+      }),
+    [formatAgentOptionLabel, nodeNameById, platformByNodeId, unboundAgents],
   );
 
   const handleCommitTitle = async () => {
@@ -466,7 +522,7 @@ export default function TaskDetailDrawer({
           agentNodeId: resolvedAgentNodeId,
           memberRole: 'member',
         },
-        activeNodeId,
+        taskNodeId,
       );
       const boundKey = makeMemberCompositeKey(result.member.agentNodeId, result.member.agentId);
       setMembers((prev) => {
@@ -499,7 +555,7 @@ export default function TaskDetailDrawer({
             agentNodeId: targetMember.agentNodeId,
             memberRole: 'member',
           },
-          activeNodeId,
+          taskNodeId,
         );
       } else {
         await bindTaskMember(
@@ -509,7 +565,7 @@ export default function TaskDetailDrawer({
             agentNodeId: targetMember.agentNodeId,
             memberRole: 'pm',
           },
-          activeNodeId,
+          taskNodeId,
         );
         const previousPms = activeMembers.filter(
           (item) =>
@@ -526,14 +582,14 @@ export default function TaskDetailDrawer({
                   agentNodeId: prevPm.agentNodeId,
                   memberRole: 'member',
                 },
-                activeNodeId,
+                taskNodeId,
               ),
             ),
           );
         }
       }
       try {
-        const latest = await fetchTaskMembers(task.id, activeNodeId);
+        const latest = await fetchTaskMembers(task.id, taskNodeId);
         setMembers(latest.filter((item) => !item.unboundAt));
       } catch {
         setMembers((prev) =>
@@ -562,10 +618,24 @@ export default function TaskDetailDrawer({
     setMemberActionBusy(true);
     setActionError('');
     try {
-      await unbindTaskMember(task.id, targetMember.agentId, activeNodeId);
-      setMembers((prev) =>
-        prev.filter((item) => makeMemberCompositeKey(item.agentNodeId, item.agentId) !== targetKey),
+      const result = await unbindTaskMember(
+        task.id,
+        targetMember.agentId,
+        taskNodeId,
+        targetMember.agentNodeId,
       );
+      if (Array.isArray(result.task?.members)) {
+        setMembers(result.task.members.filter((item) => !item.unboundAt));
+      } else {
+        try {
+          const latest = await fetchTaskMembers(task.id, taskNodeId);
+          setMembers(latest.filter((item) => !item.unboundAt));
+        } catch {
+          setMembers((prev) =>
+            prev.filter((item) => makeMemberCompositeKey(item.agentNodeId, item.agentId) !== targetKey),
+          );
+        }
+      }
       void onRefreshTasks();
     } catch (err) {
       setActionError(err instanceof Error ? err.message : '解绑成员失败');
@@ -615,12 +685,14 @@ export default function TaskDetailDrawer({
     setAddingSubtask(true);
     setActionError('');
     try {
+      const { assigneeAgentId, assigneeNodeId } = decodeAssigneeCompositeValue(newSubtaskAssignee);
       await onCreateSubtask({
         title: trimmed,
         parentId: task.id,
         status: 'todo',
         repos: task.repos,
-        assigneeAgentId: newSubtaskAssignee || null,
+        assigneeAgentId,
+        assigneeNodeId,
       });
       setNewSubtaskTitle('');
       setNewSubtaskAssignee('');
@@ -637,7 +709,7 @@ export default function TaskDetailDrawer({
     setActionError('');
     try {
       const response = await authenticatedFetch(
-        withNodeApiPrefix(`/api/tasks/${encodeURIComponent(task.id)}`, activeNodeId),
+        withNodeApiPrefix(`/api/tasks/${encodeURIComponent(task.id)}`, taskNodeId),
         {
           method: 'PATCH',
           body: JSON.stringify({ avatar }),
@@ -825,10 +897,10 @@ export default function TaskDetailDrawer({
                 ariaLabel="指派当前子任务负责人"
                 data-testid="drawer-task-assignee-select"
                 size="sm"
-                value={task.assigneeAgentId ?? ''}
+                value={resolveAssigneeCompositeValue(task.assigneeAgentId, task.assigneeNodeId, taskNodeId)}
                 options={taskAssigneeSelectOptions}
                 onChange={(nextValue) =>
-                  void onUpdateTask(task.id, { assigneeAgentId: nextValue || null })
+                  void onUpdateTask(task.id, decodeAssigneeCompositeValue(nextValue))
                 }
               />
             )}
@@ -853,6 +925,7 @@ export default function TaskDetailDrawer({
               unboundAgentOptions={unboundAgentOptions}
               agentByCompositeKey={agentByCompositeKey}
               agentById={agentById}
+              nodeNameById={nodeNameById}
               busySessionIds={busySessionIds}
               canStartDm={Boolean(groupChat)}
               onToggleAddMember={handleOpenAddMember}
@@ -936,7 +1009,8 @@ export default function TaskDetailDrawer({
                 parentRepos={task.repos}
                 subtasks={subtasks}
                 doneSubtasks={doneSubtasks}
-                activeNodeId={activeNodeId}
+                activeNodeId={taskNodeId}
+                agentByCompositeKey={agentByCompositeKey}
                 agentById={agentById}
                 subtaskStatusOptions={subtaskStatusOptions}
                 subtaskAssigneeSelectOptions={taskAssigneeSelectOptions}
@@ -947,9 +1021,7 @@ export default function TaskDetailDrawer({
                 workspaceActions={workspaceActions}
                 onSelectTask={onSelectTask}
                 onUpdateTaskStatus={onUpdateTaskStatus}
-                onUpdateSubtaskAssignee={(childId, assigneeAgentId) =>
-                  onUpdateTask(childId, { assigneeAgentId })
-                }
+                onUpdateSubtaskAssignee={(childId, assignee) => onUpdateTask(childId, assignee)}
                 onNewSubtaskTitleChange={setNewSubtaskTitle}
                 onNewSubtaskAssigneeChange={setNewSubtaskAssignee}
                 onCreateSubtask={(event) => void handleCreateSubtask(event)}

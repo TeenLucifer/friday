@@ -10,6 +10,7 @@ import {
   type TaskAgentRecord,
   type TaskProjectMemberRecord,
 } from '@/modules/tasks/utils/taskBoardApi';
+import { isRemoteNodeId, normalizeNodeId } from '@/shared/nodeRouting';
 import {
   FridaySelect,
   PixelBusyMatrix,
@@ -37,6 +38,7 @@ export type TaskMembersSectionProps = {
   unboundAgentOptions: FridaySelectOption[];
   agentByCompositeKey: ReadonlyMap<string, TaskAgentRecord>;
   agentById: ReadonlyMap<string, TaskAgentRecord>;
+  nodeNameById?: ReadonlyMap<string, string>;
   busySessionIds: ReadonlySet<string>;
   canStartDm: boolean;
   onToggleAddMember: () => void;
@@ -57,6 +59,7 @@ export function TaskMembersSection({
   unboundAgentOptions,
   agentByCompositeKey,
   agentById,
+  nodeNameById,
   busySessionIds,
   canStartDm,
   onToggleAddMember,
@@ -119,18 +122,40 @@ export function TaskMembersSection({
         </div>
       ) : (
         <div className="space-y-1.5">
-          {activeMembers.map((member) => {
+          {(() => {
+            const memberNameCounts = new Map<string, number>();
+            const memberIdCounts = new Map<string, number>();
+            for (const member of activeMembers) {
+              const memberKey = makeMemberCompositeKey(member.agentNodeId, member.agentId);
+              const agent = member.agent ?? agentByCompositeKey.get(memberKey) ?? agentById.get(member.agentId);
+              const memberName = agent?.name ?? member.agentId;
+              memberNameCounts.set(memberName, (memberNameCounts.get(memberName) ?? 0) + 1);
+              memberIdCounts.set(member.agentId, (memberIdCounts.get(member.agentId) ?? 0) + 1);
+            }
+
+            return activeMembers.map((member) => {
             const memberKey = makeMemberCompositeKey(member.agentNodeId, member.agentId);
-            const agent = member.agent ?? agentByCompositeKey.get(memberKey) ?? agentById.get(member.agentId);
+            const normalizedMemberNode = normalizeNodeId(member.agentNodeId);
+            const poolAgent = agentByCompositeKey.get(memberKey);
+            const agent = member.agent ?? poolAgent ?? agentById.get(member.agentId);
             const memberName = agent?.name ?? member.agentId;
             const roleLabel = agent?.role?.trim() || '成员';
             const isPm = member.memberRole.toLowerCase() === 'pm';
             const liveStatus = resolveMemberLiveStatus(member, busySessionIds);
             const hasSession = Boolean(agent?.sessionId);
+            const isDuplicate =
+              (memberNameCounts.get(memberName) ?? 0) > 1
+              || (memberIdCounts.get(member.agentId) ?? 0) > 1;
+            const showNodeBadge = isDuplicate || isRemoteNodeId(normalizedMemberNode);
+            const nodeLabel =
+              poolAgent?.nodeName?.trim()
+              || nodeNameById?.get(normalizedMemberNode)
+              || (isRemoteNodeId(normalizedMemberNode) ? normalizedMemberNode : '本机');
             return (
               <div
                 key={`${member.agentNodeId}:${member.agentId}`}
                 data-testid={`drawer-member-row-${member.agentId}`}
+                data-member-node-id={normalizedMemberNode}
                 className="flex items-center justify-between gap-2 rounded border border-border/70 bg-background/60 px-2.5 py-1.5"
               >
                 <div className="flex min-w-0 items-center gap-2">
@@ -147,6 +172,15 @@ export function TaskMembersSection({
                   <div className="min-w-0">
                     <div className="flex items-center gap-1.5">
                       <span className="truncate text-xs font-medium text-foreground">{memberName}</span>
+                      {showNodeBadge && (
+                        <span
+                          data-testid={`drawer-member-node-badge-${normalizedMemberNode}-${member.agentId}`}
+                          className="max-w-[110px] truncate rounded border border-border/70 bg-muted/70 px-1 py-0.5 text-[9px] font-medium leading-none text-muted-foreground"
+                          title={nodeLabel}
+                        >
+                          {nodeLabel}
+                        </span>
+                      )}
                       {isPm && (
                         <span
                           data-testid={`drawer-member-pm-badge-${member.agentId}`}
@@ -221,7 +255,8 @@ export function TaskMembersSection({
                 </div>
               </div>
             );
-          })}
+          });
+          })()}
         </div>
       )}
     </section>

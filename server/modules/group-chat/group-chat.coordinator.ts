@@ -1163,8 +1163,10 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
       };
 
       const dispatchRequestedAt = now();
+      const dispatchAgentId = cleanAgentId || agentRecord?.id;
       const result = dispatchPty({
         taskId,
+        ...(dispatchAgentId ? { agentId: dispatchAgentId } : {}),
         provider: targetProvider,
         sessionId: targetSessionId,
         cwd,
@@ -1466,6 +1468,7 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
 
     const result = dispatchPty({
       taskId: dispatchTaskId,
+      agentId: cleanAgentId,
       provider: targetProvider,
       sessionId: targetSessionId,
       cwd,

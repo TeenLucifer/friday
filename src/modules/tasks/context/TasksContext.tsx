@@ -5,17 +5,21 @@ import { useNodes } from '@/modules/nodes';
 import {
   getRepoDisplayLabel,
   normalizeBoardTaskStatus,
+  normalizeTaskProjectMemberRecord,
   resolveRepoPath,
   type BoardTaskStatus,
+  type TaskProjectMemberRecord,
 } from '@/modules/tasks/utils/taskBoardApi';
 import { ApiRequestError, api, fetchDeduplicatedGitStatus, readApiJson } from '@/shared/api';
 import { useWebSocket } from '@/shared/context/WebSocketContext';
 import {
   COORDINATOR_TASK_ID,
+  fromTargetNodePerspective,
   isRemoteNodeId,
   LOCAL_NODE_ID,
   normalizeNodeId,
   normalizePathKey,
+  toTargetNodePerspective,
 } from '@/shared/nodeRouting';
 import type {
   GitStatusResponse,
@@ -120,6 +124,7 @@ type TasksContextValue = {
       priority?: WorkbenchTaskPriority;
       description?: string;
       assigneeAgentId?: string | null;
+      assigneeNodeId?: string | null;
       repos?: string[];
       sessions?: WorkbenchTaskSessionBinding[];
       goal?: string;
@@ -135,6 +140,7 @@ type TasksContextValue = {
       priority?: WorkbenchTaskPriority;
       description?: string;
       assigneeAgentId?: string | null;
+      assigneeNodeId?: string | null;
       repos?: string[];
       sessions?: WorkbenchTaskSessionBinding[];
     },
@@ -207,9 +213,57 @@ function normalizeWorkbenchTaskStatus(status: unknown): WorkbenchTaskStatus {
   return normalizeBoardTaskStatus(status) as WorkbenchTaskStatus;
 }
 
-function normalizeWorkbenchTask(task: WorkbenchTask): WorkbenchTask {
+function normalizeWorkbenchTask(task: WorkbenchTask, sourceNodeId?: string): WorkbenchTask {
   const safeStatus = normalizeWorkbenchTaskStatus(task.status);
-  return task.status === safeStatus ? task : { ...task, status: safeStatus };
+  const normalizedSource = sourceNodeId ? normalizeNodeId(sourceNodeId) : null;
+  const rawTask = task as WorkbenchTask & {
+    nodeId?: string | null;
+    assigneeAgentId?: string | null;
+    assigneeNodeId?: string | null;
+    members?: TaskProjectMemberRecord[];
+  };
+
+  let changed = task.status !== safeStatus;
+  let nextNodeId = rawTask.nodeId;
+  if (normalizedSource && isRemoteNodeId(normalizedSource)) {
+    // Remote proxy payloads report `nodeId: "local"` from the remote host's own perspective; rewrite to viewer perspective.
+    if (nextNodeId !== normalizedSource) {
+      nextNodeId = normalizedSource;
+      changed = true;
+    }
+  } else if (normalizedSource && rawTask.nodeId !== undefined && normalizeNodeId(rawTask.nodeId) !== normalizedSource) {
+    nextNodeId = normalizedSource;
+    changed = true;
+  }
+
+  let nextMembers = rawTask.members;
+  if (normalizedSource && isRemoteNodeId(normalizedSource) && Array.isArray(rawTask.members)) {
+    nextMembers = rawTask.members.map((member) => normalizeTaskProjectMemberRecord(member, normalizedSource));
+    changed = true;
+  }
+
+  let nextAssigneeNodeId = rawTask.assigneeNodeId;
+  if (normalizedSource && isRemoteNodeId(normalizedSource)) {
+    if (typeof rawTask.assigneeNodeId === 'string' && rawTask.assigneeNodeId.trim()) {
+      const translated = fromTargetNodePerspective(rawTask.assigneeNodeId, normalizedSource);
+      if (translated !== rawTask.assigneeNodeId) {
+        nextAssigneeNodeId = translated;
+        changed = true;
+      }
+    } else if (rawTask.assigneeAgentId?.trim()) {
+      nextAssigneeNodeId = normalizedSource;
+      changed = true;
+    }
+  }
+
+  if (!changed) return task;
+  return {
+    ...task,
+    status: safeStatus,
+    ...(nextNodeId !== undefined ? { nodeId: nextNodeId } : {}),
+    ...(nextMembers !== undefined ? { members: nextMembers } : {}),
+    ...(nextAssigneeNodeId !== undefined ? { assigneeNodeId: nextAssigneeNodeId } : {}),
+  } as WorkbenchTask;
 }
 
 function readStoredTaskId(): string | null {
@@ -361,7 +415,7 @@ export function TasksProvider({ children }: { children: ReactNode }) {
         return;
       }
       // Peer coordinator architecture: keep every node's own _friday task intact.
-      const normalizedTasks = payload.tasks.map(normalizeWorkbenchTask);
+      const normalizedTasks = payload.tasks.map((item) => normalizeWorkbenchTask(item, normalizedNode));
 
       const nextNodeSnapshot: NodeTaskSnapshot = {
         tasks: normalizedTasks,
@@ -527,14 +581,23 @@ export function TasksProvider({ children }: { children: ReactNode }) {
       }
     }
 
+    const removedRemoteIds: string[] = [];
     for (const trackedId of Array.from(prevNodeStatusRef.current.keys())) {
       if (!currentRemoteIds.has(trackedId)) {
         prevNodeStatusRef.current.delete(trackedId);
+        removedRemoteIds.push(trackedId);
         if (normalizeNodeId(focusedNodeIdRef.current) === trackedId) {
           focusedNodeIdRef.current = LOCAL_NODE_ID;
           setFocusedNodeId(LOCAL_NODE_ID);
         }
       }
+    }
+
+    const closedDrawerNodeIds = new Set([...newlyOfflineIds, ...removedRemoteIds]);
+    if (closedDrawerNodeIds.size > 0) {
+      setActiveRepoDrawer((current) =>
+        current && closedDrawerNodeIds.has(normalizeNodeId(current.nodeId)) ? null : current,
+      );
     }
 
     if (newlyOfflineIds.length > 0) {
@@ -618,7 +681,10 @@ export function TasksProvider({ children }: { children: ReactNode }) {
       if (!message || typeof message !== 'object' || !('type' in message)) return;
       const event = message as Record<string, unknown>;
       if (event.type === 'tasks_updated') {
-        void fetchTasksForNode(LOCAL_NODE_ID);
+        const rawNodeId = typeof event.nodeId === 'string' && event.nodeId.trim()
+          ? normalizeNodeId(event.nodeId)
+          : LOCAL_NODE_ID;
+        void fetchTasksForNode(rawNodeId, { silent: isRemoteNodeId(rawNodeId) });
         return;
       }
       if (event.type === 'projects_updated' && event.kind === 'session_upserted') {
@@ -687,6 +753,36 @@ export function TasksProvider({ children }: { children: ReactNode }) {
     });
   }, [fetchTasksForNode, subscribe]);
 
+  // Cross-node task live updates relayed from `/ws/group` via `window` custom event `friday:tasks-updated`.
+  useEffect(() => {
+    const handleCrossNodeTasksUpdated = (event: Event) => {
+      const detail = (event as CustomEvent<{ nodeId?: string } | undefined>).detail;
+      const rawNodeId = typeof detail?.nodeId === 'string' ? detail.nodeId.trim() : '';
+      if (rawNodeId) {
+        const targetNode = normalizeNodeId(rawNodeId);
+        if (!isRemoteNodeId(targetNode)) {
+          void fetchTasksForNode(LOCAL_NODE_ID, { silent: true });
+          return;
+        }
+        const peer = nodesRef.current.find((n) => normalizeNodeId(n.id) === targetNode);
+        if (!peer || peer.status === 'online') {
+          void fetchTasksForNode(targetNode, { silent: true });
+        }
+        return;
+      }
+
+      void fetchTasksForNode(LOCAL_NODE_ID, { silent: true });
+      for (const node of nodesRef.current) {
+        const nid = normalizeNodeId(node.id);
+        if (isRemoteNodeId(nid) && node.status === 'online') {
+          void fetchTasksForNode(nid, { silent: true });
+        }
+      }
+    };
+    window.addEventListener('friday:tasks-updated', handleCrossNodeTasksUpdated);
+    return () => window.removeEventListener('friday:tasks-updated', handleCrossNodeTasksUpdated);
+  }, [fetchTasksForNode]);
+
   const activeSnapshot = snapshotsByNode[activeNodeId] ?? EMPTY_SNAPSHOT;
   const localSnapshot = snapshotsByNode[LOCAL_NODE_ID] ?? EMPTY_SNAPSHOT;
   const normalizedFocusedNodeId = normalizeNodeId(focusedNodeId);
@@ -707,13 +803,19 @@ export function TasksProvider({ children }: { children: ReactNode }) {
     return [...names].sort().join('\n');
   }, [focusedSnapshot.tasks]);
 
+  const isFocusedNodeOfflineByRegistry = useMemo(() => {
+    if (!isRemoteNodeId(normalizedFocusedNodeId)) return false;
+    const node = nodes.find((item) => normalizeNodeId(item.id) === normalizedFocusedNodeId);
+    return Boolean(node && !node.isLocal && node.status !== 'online');
+  }, [nodes, normalizedFocusedNodeId]);
+
   // Periodically polls lightweight Git status counts for repos referenced by the focused node's tasks.
   useEffect(() => {
     const targetNodeId = normalizedFocusedNodeId;
     const wbProjectId = focusedSnapshot.workbenchProjectId;
     const wbRoot = focusedSnapshot.workbenchRoot;
     const availRepos = focusedSnapshot.availableRepos;
-    if (!wbProjectId || !focusedLinkedRepoKey || focusedSnapshot.isOffline) return;
+    if (!wbProjectId || !focusedLinkedRepoKey || focusedSnapshot.isOffline || isFocusedNodeOfflineByRegistry) return;
     let disposed = false;
     let lastFocusFetchAt = 0;
     const FOCUS_COOLDOWN_MS = 3_000;
@@ -786,12 +888,13 @@ export function TasksProvider({ children }: { children: ReactNode }) {
     focusedSnapshot.isOffline,
     focusedSnapshot.workbenchProjectId,
     focusedSnapshot.workbenchRoot,
+    isFocusedNodeOfflineByRegistry,
     normalizedFocusedNodeId,
   ]);
 
   const upsertTaskState = useCallback((updated: WorkbenchTask, nodeId: string) => {
     const targetNode = normalizeNodeId(nodeId);
-    const normalized = normalizeWorkbenchTask(updated);
+    const normalized = normalizeWorkbenchTask(updated, targetNode);
     setSnapshotsByNode((previous) => {
       const snap = previous[targetNode] ?? EMPTY_SNAPSHOT;
       const exists = snap.tasks.some((item) => item.id === normalized.id);
@@ -807,11 +910,21 @@ export function TasksProvider({ children }: { children: ReactNode }) {
 
   const createTask = useCallback<TasksContextValue['createTask']>(async (input, nodeId) => {
     const targetNode = normalizeNodeId(nodeId ?? activeNodeIdRef.current);
-    const payload = input as Parameters<typeof api.tasks.create>[0];
+    const outboundAssigneeNodeId =
+      input.assigneeAgentId === null
+        ? null
+        : input.assigneeNodeId?.trim()
+          ? toTargetNodePerspective(input.assigneeNodeId, targetNode)
+          : input.assigneeNodeId;
+    const payload = {
+      ...input,
+      ...(outboundAssigneeNodeId !== undefined ? { assigneeNodeId: outboundAssigneeNodeId } : {}),
+    } as Parameters<typeof api.tasks.create>[0];
     const data = await readApiJson<{ task: WorkbenchTask }>(await api.tasks.create(payload, targetNode));
-    upsertTaskState(data.task, targetNode);
-    setFocusedTask(data.task.id, targetNode);
-    return data.task;
+    const normalized = normalizeWorkbenchTask(data.task, targetNode);
+    upsertTaskState(normalized, targetNode);
+    setFocusedTask(normalized.id, targetNode);
+    return normalized;
   }, [setFocusedTask, upsertTaskState]);
 
   const updateTask = useCallback<TasksContextValue['updateTask']>(async (taskId, patch, nodeId) => {
@@ -826,13 +939,15 @@ export function TasksProvider({ children }: { children: ReactNode }) {
           ...snap,
           tasks: snap.tasks.map((item) => {
             if (item.id !== taskId) return item;
-            const next: WorkbenchTask & { assigneeAgentId?: string | null } = {
+            const next: WorkbenchTask & { assigneeAgentId?: string | null; assigneeNodeId?: string | null } = {
               ...item,
               ...(patch.title !== undefined ? { title: patch.title } : {}),
               ...(patch.status !== undefined ? { status: patch.status as WorkbenchTaskStatus } : {}),
               ...(patch.priority !== undefined ? { priority: patch.priority } : {}),
               ...(patch.description !== undefined ? { description: patch.description } : {}),
               ...(patch.assigneeAgentId !== undefined ? { assigneeAgentId: patch.assigneeAgentId } : {}),
+              ...(patch.assigneeNodeId !== undefined ? { assigneeNodeId: patch.assigneeNodeId } : {}),
+              ...(patch.assigneeAgentId === null && patch.assigneeNodeId === undefined ? { assigneeNodeId: null } : {}),
               ...(patch.repos !== undefined ? { repos: patch.repos } : {}),
               ...(patch.sessions !== undefined ? { sessions: patch.sessions } : {}),
             };
@@ -848,10 +963,20 @@ export function TasksProvider({ children }: { children: ReactNode }) {
     });
 
     try {
-      const apiPatch = patch as Parameters<typeof api.tasks.update>[1];
+      const outboundAssigneeNodeId =
+        patch.assigneeAgentId === null
+          ? null
+          : patch.assigneeNodeId?.trim()
+            ? toTargetNodePerspective(patch.assigneeNodeId, targetNode)
+            : patch.assigneeNodeId;
+      const apiPatch = {
+        ...patch,
+        ...(outboundAssigneeNodeId !== undefined ? { assigneeNodeId: outboundAssigneeNodeId } : {}),
+      } as Parameters<typeof api.tasks.update>[1];
       const data = await readApiJson<{ task: WorkbenchTask }>(await api.tasks.update(taskId, apiPatch, targetNode));
-      upsertTaskState(data.task, targetNode);
-      return data.task;
+      const normalized = normalizeWorkbenchTask(data.task, targetNode);
+      upsertTaskState(normalized, targetNode);
+      return normalized;
     } catch (err) {
       void fetchTasksForNode(targetNode);
       throw err;

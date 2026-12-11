@@ -722,8 +722,12 @@ test('TaskDetailDrawer uses FridaySelect everywhere, normalizes 添加成员 cop
   selectFridayOption('drawer-subtask-status-sub-1', 'in_progress');
   assert.deepEqual(mockTasksContext.updateTaskStatus.mock.calls.at(-1), ['sub-1', 'in_progress', 'local']);
 
-  selectFridayOption('drawer-subtask-assignee-sub-1', 'agent-qa');
-  assert.deepEqual(mockTasksContext.updateTask.mock.calls.at(-1), ['sub-1', { assigneeAgentId: 'agent-qa' }, 'local']);
+  selectFridayOption('drawer-subtask-assignee-sub-1', 'local:agent-qa');
+  assert.deepEqual(mockTasksContext.updateTask.mock.calls.at(-1), [
+    'sub-1',
+    { assigneeAgentId: 'agent-qa', assigneeNodeId: 'local' },
+    'local',
+  ]);
 
   // Inline "+ 添加子任务" creates a new subtask under proj-alpha.
   fireEvent.change(screen.getByLabelText('新子任务标题'), { target: { value: '补齐抽屉文档入口' } });
@@ -736,6 +740,7 @@ test('TaskDetailDrawer uses FridaySelect everywhere, normalizes 添加成员 cop
         status: 'todo',
         repos: ['claudecodeui'],
         assigneeAgentId: null,
+        assigneeNodeId: null,
       },
       'local',
     ]);
@@ -1128,7 +1133,7 @@ test('KanbanBoard member filter and TaskDetailDrawer add-member / assignee Frida
     el.getAttribute('data-select-group'),
   );
   assert.deepEqual(assigneeGroups, ['MAC · 测试用户的MacBook Air', 'WIN · Win工作机']);
-  const qaAssigneeOption = within(assigneeMenu).getByTestId('drawer-new-subtask-assignee-select-option-agent-mac-qa');
+  const qaAssigneeOption = within(assigneeMenu).getByTestId('drawer-new-subtask-assignee-select-option-local:agent-mac-qa');
   assert.equal(qaAssigneeOption.querySelector('[data-option-badge]')?.textContent, '项目验收');
   assert.equal(
     qaAssigneeOption.querySelector('[data-option-icon="true"] [data-pokemon-id]')?.getAttribute('data-pokemon-id'),

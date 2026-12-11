@@ -684,7 +684,20 @@ export function useDockviewPanelManager({
         line,
       };
 
-      const existing = api.getPanel(id);
+      const targetPathKey = normalizePathKey(filePath);
+      const existing =
+        api.getPanel(id)
+        ?? api.panels.find((panel) => {
+          if (panel.api.component !== 'file') return false;
+          const panelParams = panel.params as Partial<FileDockParams> | undefined;
+          const panelFile = panelParams?.file;
+          if (!panelFile?.path) return false;
+          return (
+            normalizeNodeId(panelFile.nodeId ?? panelParams?.nodeId) === normalizedNode
+            && panelFile.projectId === projectId
+            && normalizePathKey(panelFile.path) === targetPathKey
+          );
+        });
       if (existing) {
         existing.api.updateParameters({
           kind: 'file',
@@ -695,7 +708,7 @@ export function useDockviewPanelManager({
           onPanelFocus: handlePanelFocus,
         } satisfies FileDockParams);
         existing.api.setActive();
-        notifyActiveDockPanel({ component: 'file', panelId: id, sessionId: null, nodeId: normalizedNode });
+        notifyActiveDockPanel({ component: 'file', panelId: existing.id, sessionId: null, nodeId: normalizedNode });
         syncSelectedTaskForPanel(existing);
         return true;
       }

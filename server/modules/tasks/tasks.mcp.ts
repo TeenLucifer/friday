@@ -64,6 +64,10 @@ export function createTasksMcpServer(service: TasksService): McpServer {
           .string()
           .optional()
           .describe('Filter tasks/subtasks assigned to a specific agent ID.'),
+        assigneeNodeId: z
+          .string()
+          .optional()
+          .describe('Filter tasks/subtasks assigned to an agent on a specific node ID (defaults to local).'),
         query: z
           .string()
           .optional()
@@ -79,6 +83,7 @@ export function createTasksMcpServer(service: TasksService): McpServer {
         status: args.status,
         parentId: args.parentId,
         assigneeAgentId: args.assigneeAgentId,
+        assigneeNodeId: args.assigneeNodeId,
         query: args.query,
         includeArchived: args.includeArchived,
       });
@@ -169,6 +174,10 @@ export function createTasksMcpServer(service: TasksService): McpServer {
           .string()
           .optional()
           .describe('Optional agent ID assigned to own this subtask/task.'),
+        assigneeNodeId: z
+          .string()
+          .optional()
+          .describe('Optional owning node ID of the assigned agent ("local" or remote nodeId; defaults to "local").'),
         repos: z.array(z.string()).optional().describe('Associated repo/folder names for UI display and quick open.'),
         members: z
           .array(
@@ -215,6 +224,7 @@ export function createTasksMcpServer(service: TasksService): McpServer {
         priority: args.priority,
         description: args.description,
         assigneeAgentId: args.assigneeAgentId,
+        assigneeNodeId: args.assigneeNodeId,
         repos: args.repos,
         members: args.members,
       });
@@ -250,6 +260,11 @@ export function createTasksMcpServer(service: TasksService): McpServer {
           .nullable()
           .optional()
           .describe('Updated assigned agent ID (pass null or empty string to clear assignment).'),
+        assigneeNodeId: z
+          .string()
+          .nullable()
+          .optional()
+          .describe('Updated owning node ID of the assigned agent ("local" or remote nodeId).'),
         repos: z.array(z.string()).optional().describe('Updated list of associated repos/folders.'),
       },
     },
@@ -260,6 +275,7 @@ export function createTasksMcpServer(service: TasksService): McpServer {
         || args.priority !== undefined
         || args.description !== undefined
         || args.assigneeAgentId !== undefined
+        || args.assigneeNodeId !== undefined
         || args.repos !== undefined;
 
       const task = hasCorePatch
@@ -269,6 +285,7 @@ export function createTasksMcpServer(service: TasksService): McpServer {
             priority: args.priority,
             description: args.description,
             assigneeAgentId: args.assigneeAgentId,
+            assigneeNodeId: args.assigneeNodeId,
             repos: args.repos,
           })
         : await service.readTask(args.taskId);

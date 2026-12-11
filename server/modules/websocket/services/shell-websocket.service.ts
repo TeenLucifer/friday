@@ -45,6 +45,7 @@ export {
   ensureClaudeProjectTrusted,
   findDriftedClaudeSessionId,
   hasClaudeSessionTranscript,
+  normalizeClaudeProjectKey,
   resolveClaudeGlobalConfigPath,
   resolveClaudeProjectDirs,
   type ClaudeConfigPathOptions,
@@ -63,6 +64,7 @@ export {
 
 export {
   resolvePlainShellLaunch,
+  resolveWindowsPowerShellPath,
   type PlainShellLaunch,
   type ResolvePlainShellOptions,
 } from '@/modules/websocket/services/shell-command-builder.js';
@@ -91,6 +93,7 @@ export {
   shutdownManagedPtys,
   startHotPtyPoolSweeper,
   stopHotPtyPoolSweeper,
+  stopManagedPtysForAgent,
   subscribeManagedPtyLifecycle,
   type EvictHotPtysOptions,
   type EvictHotPtysResult,

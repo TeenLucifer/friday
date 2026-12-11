@@ -103,6 +103,9 @@ export function createTasksRouter(
     if (typeof request.query.assigneeAgentId === 'string' && request.query.assigneeAgentId.trim()) {
       queryOptions.assigneeAgentId = request.query.assigneeAgentId.trim();
     }
+    if (typeof request.query.assigneeNodeId === 'string' && request.query.assigneeNodeId.trim()) {
+      queryOptions.assigneeNodeId = request.query.assigneeNodeId.trim();
+    }
     if (typeof request.query.query === 'string' && request.query.query.trim()) {
       queryOptions.query = request.query.query.trim();
     }
@@ -139,6 +142,9 @@ export function createTasksRouter(
       assigneeAgentId: body.assigneeAgentId === null
         ? null
         : (typeof body.assigneeAgentId === 'string' ? body.assigneeAgentId : undefined),
+      assigneeNodeId: body.assigneeNodeId === null
+        ? null
+        : (typeof body.assigneeNodeId === 'string' ? body.assigneeNodeId : undefined),
       repos: Array.isArray(body.repos) ? (body.repos as string[]) : undefined,
       members: readMemberBindings(body.members),
       goal: typeof body.goal === 'string' ? body.goal : undefined,
@@ -163,6 +169,9 @@ export function createTasksRouter(
       assigneeAgentId: body.assigneeAgentId === null
         ? null
         : (typeof body.assigneeAgentId === 'string' ? body.assigneeAgentId : undefined),
+      assigneeNodeId: body.assigneeNodeId === null
+        ? null
+        : (typeof body.assigneeNodeId === 'string' ? body.assigneeNodeId : undefined),
       repos: Array.isArray(body.repos) ? (body.repos as string[]) : undefined,
     };
     const task = await service.updateTask(String(request.params.taskId), patch);

@@ -4,7 +4,7 @@ import type {
   RefObject,
 } from 'react';
 import type { JSONContent } from '@tiptap/core';
-import { AlertCircle, CornerUpLeft } from 'lucide-react';
+import { AlertCircle, CornerUpLeft, Lock } from 'lucide-react';
 
 import {
   lookupAuthoritativeAvatarPokemonId,
@@ -347,6 +347,8 @@ export type GroupChatComposerProps = {
   isProjectGroup: boolean;
   isMainGroup: boolean;
   isTransparentAgentDm: boolean;
+  /** When true (archived project group), locks the composer in read-only mode with an explicit banner. */
+  isReadOnly?: boolean;
   errorBannerMessage: string | null;
   activeDraft: ChannelComposerDraft;
   replyQuote?: ComposerReplyQuote | null;
@@ -390,6 +392,7 @@ export function GroupChatComposer({
   isProjectGroup,
   isMainGroup,
   isTransparentAgentDm,
+  isReadOnly = false,
   errorBannerMessage,
   activeDraft,
   replyQuote = null,
@@ -421,27 +424,29 @@ export function GroupChatComposer({
   onTriggerAtMention,
   onSend,
 }: GroupChatComposerProps) {
-  const editorPlaceholder = isDraggingImages
-    ? '松开即可上传图片…'
-    : isProjectGroup
-      ? `在 ${channelDisplay.title} 中发消息，输入 @ 提及项目成员，可粘贴截图，Enter 发送…`
-      : isMainGroup
-        ? '发消息到工作群，输入 @ 提及星期五或在线成员，可粘贴或拖放图片，Enter 发送…'
-        : isTransparentAgentDm
-          ? `在 ${channelDisplay.title} 中插话发消息，可粘贴截图，Enter 发送…`
-          : `给 ${channelDisplay.title} 发消息，可粘贴截图，Enter 发送…`;
+  const editorPlaceholder = isReadOnly
+    ? '该项目已结项归档，仅支持查看历史记录…'
+    : isDraggingImages
+      ? '松开即可上传图片…'
+      : isProjectGroup
+        ? `在 ${channelDisplay.title} 中发消息，输入 @ 提及项目成员，可粘贴截图，Enter 发送…`
+        : isMainGroup
+          ? '发消息到工作群，输入 @ 提及星期五或在线成员，可粘贴或拖放图片，Enter 发送…'
+          : isTransparentAgentDm
+            ? `在 ${channelDisplay.title} 中插话发消息，可粘贴截图，Enter 发送…`
+            : `给 ${channelDisplay.title} 发消息，可粘贴截图，Enter 发送…`;
 
   return (
     <>
       {errorBannerMessage && (
-        <div className="border-t border-destructive/30 bg-destructive/10 px-5 py-1.5 text-xs text-destructive sm:px-6">
+        <div className="border-t border-destructive/30 bg-destructive/10 px-3 py-1.5 text-xs text-destructive sm:px-6">
           {errorBannerMessage}
         </div>
       )}
 
-      <footer className="shrink-0 bg-background px-5 pb-4 pt-7 sm:px-6">
-        <div className="relative">
-          {mentionMenuOpen && (
+      <footer className="shrink-0 bg-background px-3 pb-3 pt-7 sm:px-6 sm:pb-4">
+        <div className="relative min-w-0">
+          {!isReadOnly && mentionMenuOpen && (
             <GroupChatMentionMenu
               candidates={visibleMentionCandidates}
               highlightedIndex={safeMentionIndex}
@@ -452,13 +457,16 @@ export function GroupChatComposer({
 
           <div
             data-testid="group-chat-composer-card"
+            data-readonly={isReadOnly ? 'true' : 'false'}
             onDragOver={onComposerDragOver}
             onDragLeave={onComposerDragLeave}
             onDrop={onComposerDrop}
-            className={`group/composer relative rounded-[4px] border bg-card transition-all focus-within:border-primary/70 focus-within:shadow-[2px_2px_0_0_hsl(var(--primary)/0.25)] ${
-              isDraggingImages
-                ? 'border-primary ring-2 ring-primary/25'
-                : 'border-border/75'
+            className={`group/composer relative rounded-[4px] border bg-card transition-all ${
+              isReadOnly
+                ? 'border-border/65 bg-muted/30'
+                : isDraggingImages
+                  ? 'border-primary ring-2 ring-primary/25 focus-within:border-primary/70 focus-within:shadow-[2px_2px_0_0_hsl(var(--primary)/0.25)]'
+                  : 'border-border/75 focus-within:border-primary/70 focus-within:shadow-[2px_2px_0_0_hsl(var(--primary)/0.25)]'
             }`}
           >
             <GroupChatComposerNameplate
@@ -466,19 +474,31 @@ export function GroupChatComposer({
               members={members}
               agentAvatarIndex={agentAvatarIndex}
               busyChannelByMember={busyChannelByMember}
-              busyStatus={busyStatus}
+              busyStatus={isReadOnly ? null : busyStatus}
             />
-            <GroupChatComposerCornerBrackets />
+            {!isReadOnly && <GroupChatComposerCornerBrackets />}
             <input
               ref={fileInputRef}
               type="file"
               accept="image/png,image/jpeg,image/gif,image/webp"
               multiple
+              disabled={isReadOnly}
               aria-label="选择聊天图片"
               data-testid="group-chat-image-input"
               onChange={onFileInputChange}
               className="hidden"
             />
+
+            {isReadOnly && (
+              <div
+                data-testid="group-chat-archived-readonly-banner"
+                role="status"
+                className="mx-3 mt-4 flex items-center gap-1.5 rounded-[4px] border border-border/75 bg-muted/60 px-2.5 py-1.5 text-xs text-muted-foreground"
+              >
+                <Lock className="h-3.5 w-3.5 shrink-0 text-muted-foreground/85" />
+                <span>该项目已结项归档，仅支持查看历史记录，无法发送新消息。</span>
+              </div>
+            )}
 
             {replyQuote && (
               <div
@@ -589,6 +609,7 @@ export function GroupChatComposer({
               draft={activeDraft}
               syncVersion={editorSyncVersion}
               placeholder={editorPlaceholder}
+              disabled={isReadOnly}
               mentionCandidates={allMentionCandidates}
               extractImageFiles={extractImageFiles}
               onDocChange={onDocChange}
@@ -598,43 +619,49 @@ export function GroupChatComposer({
               onSend={onSend}
             />
 
-            <div className="flex items-center justify-between gap-2 px-3 pb-2.5 pt-1">
-              <div className="flex items-center gap-1">
+            <div className="flex min-w-0 items-center justify-between gap-1.5 px-2.5 pb-2.5 pt-1 sm:gap-2 sm:px-3">
+              <div className="flex min-w-0 items-center gap-0.5 sm:gap-1">
                 <button
                   type="button"
+                  disabled={isReadOnly}
                   aria-label="上传图片"
-                  title="上传图片（也支持 Cmd+V 粘贴截图或拖放）"
-                  onClick={() => fileInputRef.current?.click()}
-                  className="inline-flex h-7 items-center gap-1 rounded-lg px-2 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+                  title={isReadOnly ? '已归档项目群为只读' : '上传图片（也支持 Cmd+V 粘贴截图或拖放）'}
+                  onClick={() => {
+                    if (!isReadOnly) fileInputRef.current?.click();
+                  }}
+                  className="inline-flex h-7 shrink-0 items-center gap-1 whitespace-nowrap rounded-lg px-2 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:bg-transparent disabled:hover:text-muted-foreground"
                 >
-                  <PixelImageIcon className="h-3.5 w-3.5" />
+                  <PixelImageIcon className="h-3.5 w-3.5 shrink-0" />
                   <span>图片</span>
                 </button>
 
                 <button
                   type="button"
+                  disabled={isReadOnly}
                   aria-label="插入 @"
-                  title="输入 @ 提及成员"
+                  title={isReadOnly ? '已归档项目群为只读' : '输入 @ 提及成员'}
                   onClick={onTriggerAtMention}
-                  className="inline-flex h-7 items-center gap-1 rounded-lg px-2 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+                  className="inline-flex h-7 shrink-0 items-center gap-1 whitespace-nowrap rounded-lg px-2 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:bg-transparent disabled:hover:text-muted-foreground"
                 >
-                  <PixelAtIcon className="h-3.5 w-3.5" />
+                  <PixelAtIcon className="h-3.5 w-3.5 shrink-0" />
                   <span>提及</span>
                 </button>
               </div>
 
-              <div className="flex items-center gap-2.5">
-                <span className="hidden text-[11px] text-muted-foreground/75 sm:inline">
-                  Enter 发送 · Shift+Enter 换行
-                </span>
+              <div className="flex shrink-0 items-center gap-2 sm:gap-2.5">
+                {!isReadOnly && (
+                  <span className="hidden text-[11px] text-muted-foreground/75 sm:inline">
+                    Enter 发送 · Shift+Enter 换行
+                  </span>
+                )}
                 <button
                   type="button"
-                  disabled={!canSendMessage}
+                  disabled={isReadOnly || !canSendMessage}
                   onClick={onSend}
                   aria-label="发送消息"
-                  className="friday-pixel-btn inline-flex h-8 items-center justify-center gap-1.5 bg-primary px-3 text-xs font-medium text-primary-foreground transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-35"
+                  className="friday-pixel-btn inline-flex h-8 shrink-0 items-center justify-center gap-1.5 whitespace-nowrap bg-primary px-3 text-xs font-medium text-primary-foreground transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-35"
                 >
-                  {isSending ? <PixelBusyMatrix className="h-3 w-3 shrink-0" /> : <PixelSendIcon className="h-3.5 w-3.5" />}
+                  {isSending ? <PixelBusyMatrix className="h-3 w-3 shrink-0" /> : <PixelSendIcon className="h-3.5 w-3.5 shrink-0" />}
                   <span>发送</span>
                 </button>
               </div>

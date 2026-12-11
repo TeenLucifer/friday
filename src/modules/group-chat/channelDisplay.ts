@@ -558,3 +558,24 @@ export function resolveChannelDisplay(
     focusAgent: null,
   };
 }
+
+/** Resolves the canonical owning node ID for a project group or DM channel (used by sidebar grouping and visible unread aggregation). */
+export function resolveChannelOwnerNodeId(channel: GroupChannelSummary): string {
+  if (isProjectGroupChannel(channel)) {
+    const target = resolveProjectChannelTarget(channel);
+    return normalizeNodeId(target?.nodeId ?? channel.projectNodeId);
+  }
+  const display = resolveChannelDisplay(channel);
+  const peer =
+    display.focusAgent
+    ?? display.primaryAgent
+    ?? channel.participants.find((participant) => participant.kind !== 'user');
+  if (peer?.nodeId) {
+    return normalizeNodeId(peer.nodeId);
+  }
+  const agentDmMatch = /^dm:(?:agent|session|task):([^:]+):/.exec(channel.id);
+  if (agentDmMatch?.[1]) {
+    return normalizeNodeId(agentDmMatch[1]);
+  }
+  return normalizeNodeId(undefined);
+}

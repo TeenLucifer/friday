@@ -7,6 +7,10 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testi
 import { afterEach, beforeEach, test, vi } from 'vitest';
 
 import { hydrateMembersWithAgentAvatarIndex } from '@/modules/group-chat/agentAvatarIndex';
+import {
+  GROUP_CHAT_ACTIVE_CHANNEL_STORAGE_KEY,
+  GROUP_CHAT_DRAFTS_STORAGE_KEY,
+} from '@/modules/group-chat/context/GroupChatContext';
 import { groupSessionMembersByTask } from '@/modules/group-chat/taskMemberAggregation';
 import {
   appendComposerText,
@@ -398,6 +402,8 @@ function makeJsonResponse(data: unknown, status = 200): Response {
 beforeEach(() => {
   window.localStorage.removeItem(PINNED_CHANNELS_STORAGE_KEY);
   window.localStorage.removeItem(HIDDEN_CHANNELS_STORAGE_KEY);
+  window.localStorage.removeItem(GROUP_CHAT_DRAFTS_STORAGE_KEY);
+  window.localStorage.removeItem(GROUP_CHAT_ACTIVE_CHANNEL_STORAGE_KEY);
   createdSockets.length = 0;
   clearAssetImageUrlCache();
   mockOpenTaskFile.mockReset();
@@ -709,10 +715,10 @@ test('opens group-chat Dockview tab via toggle button, clears unread when active
   const onOpenPanel = vi.fn();
   renderWorkspaceGroupChat({ onOpenPanel });
 
-  // Tab closed initially, unread badge displays 2.
+  // Tab closed initially, unread badge displays visible channel total (group: 2 + online DM: 1 = 3).
   const toggleBtn = await screen.findByTestId('group-chat-toggle-button');
   await waitFor(() => {
-    assert.equal(screen.getByTestId('group-chat-unread-badge').textContent, '2');
+    assert.equal(screen.getByTestId('group-chat-unread-badge').textContent, '3');
   });
   assert.equal(screen.queryByTestId('group-chat-panel'), null);
 
@@ -848,9 +854,9 @@ test('GroupChatToggleButton icon variant renders a compact h-6 w-6 icon button w
   assert.equal(toggle.getAttribute('data-variant'), 'icon');
   assert.ok(toggle.className.includes('h-6'));
   assert.ok(toggle.className.includes('w-6'));
-  assert.equal(toggle.textContent, '2');
-  assert.equal(toggle.getAttribute('title'), '聊天（2 条未读）');
-  assert.equal(screen.getByTestId('group-chat-unread-badge').textContent, '2');
+  assert.equal(toggle.textContent, '3');
+  assert.equal(toggle.getAttribute('title'), '聊天（3 条未读）');
+  assert.equal(screen.getByTestId('group-chat-unread-badge').textContent, '3');
 
   fireEvent.click(toggle);
   assert.equal(onOpenPanel.mock.calls.length, 1);
@@ -2667,8 +2673,14 @@ test('renders crisp frameless Master Ball SVG emblem for the main group channel 
 
 test('formats user-DM, Friday-DM, and true 2-Agent DM cleanly and displays live typing/busy status bar above composer', async () => {
   const recentIso = new Date(Date.now() - 60_000).toISOString();
+  const groupRecentIso = new Date(Date.now() - 10_000).toISOString();
   const customChannels: GroupChannelSummary[] = [
-    SAMPLE_CHANNELS[0],
+    {
+      ...SAMPLE_CHANNELS[0],
+      updatedAt: groupRecentIso,
+      lastMessageAt: groupRecentIso,
+      lastSenderName: '我',
+    },
     {
       id: 'dm:user-friday-high',
       kind: 'dm',

@@ -38,6 +38,8 @@ const DEFAULT_DISPATCH_SUBMIT_DELAY_MS = 80;
 const DEFAULT_CLAUDE_DISPATCH_SUBMIT_DELAY_MS = 150;
 const DEFAULT_CLAUDE_MULTILINE_SUBMIT_DELAY_MS = 250;
 const MAX_CLAUDE_DISPATCH_SUBMIT_DELAY_MS = 600;
+const DEFAULT_WINDOWS_CLAUDE_SUBMIT_DELAY_MS = 350;
+const MAX_WINDOWS_CLAUDE_DISPATCH_SUBMIT_DELAY_MS = 850;
 const DEFAULT_POSIX_MULTILINE_SUBMIT_DELAY_MS = 180;
 const MAX_POSIX_DISPATCH_SUBMIT_DELAY_MS = 400;
 const DEFAULT_WINDOWS_DISPATCH_SUBMIT_DELAY_MS = 200;
@@ -49,6 +51,9 @@ const POSIX_LONG_PROMPT_THRESHOLD_CHARS = 256;
 const CLAUDE_MULTILINE_CHUNK_THRESHOLD_CHARS = 128;
 const DEFAULT_DISPATCH_READY_SETTLE_MS = 250;
 const DEFAULT_CLAUDE_READY_SETTLE_MS = 450;
+const DEFAULT_WINDOWS_CLAUDE_READY_SETTLE_MS = 850;
+const DEFAULT_WINDOWS_CLAUDE_PRE_TUI_IDLE_SETTLE_MS = 4500;
+const DEFAULT_WINDOWS_CLAUDE_POST_SUBMIT_NUDGE_MS = 2200;
 const DEFAULT_AGY_READY_SETTLE_MS = 350;
 const DEFAULT_DISPATCH_IDLE_SETTLE_MS = 1200;
 const DEFAULT_DISPATCH_MAX_WAIT_MS = 6000;
@@ -65,6 +70,8 @@ const CLAUDE_AUTO_MODE_MODAL_REGEX =
   /(?:Make auto mode your default permission mode\?|No,\s*keep bypass permissions)/i;
 const CLAUDE_INPUT_READY_REGEX =
   /(?:bypass permissions on|\?\s*for shortcuts|shift\+tab to cycle|Try\s+"[^"]+")/i;
+const CLAUDE_BUSY_OUTPUT_REGEX =
+  /(?:esc to interrupt|ctrl\+c to interrupt|thinking\.\.\.|compacting\.\.\.)/i;
 
 export type DispatchProvider = 'agy' | 'codex' | 'claude';
 
@@ -77,10 +84,16 @@ export type DispatchManagedPtyTiming = {
   platform?: NodeJS.Platform;
   pasteChunkChars?: number;
   pasteChunkDelayMs?: number;
+  /**
+   * Optional post-submit Enter confirmation delay for cold-start Claude PTYs.
+   * Defaults to 2200ms on Windows cold-starts and 0 (disabled) on POSIX unless set.
+   */
+  postSubmitNudgeDelayMs?: number;
 };
 
 export type DispatchManagedPtyInput = {
   taskId: string;
+  agentId?: string;
   provider: DispatchProvider;
   prompt: string;
   sessionId?: string;
@@ -170,12 +183,14 @@ export function resolvePasteInjectionTiming(
   if (isWin32) {
     if (isClaude && (isLongPrompt || isMultiline)) {
       defaultSubmitDelayMs = Math.min(
-        MAX_CLAUDE_DISPATCH_SUBMIT_DELAY_MS,
+        MAX_WINDOWS_CLAUDE_DISPATCH_SUBMIT_DELAY_MS,
         Math.max(
-          DEFAULT_CLAUDE_MULTILINE_SUBMIT_DELAY_MS,
-          DEFAULT_CLAUDE_MULTILINE_SUBMIT_DELAY_MS + Math.floor(promptLength / 10) + newlineCount * 15,
+          DEFAULT_WINDOWS_CLAUDE_SUBMIT_DELAY_MS,
+          DEFAULT_WINDOWS_CLAUDE_SUBMIT_DELAY_MS + Math.floor(promptLength / 8) + newlineCount * 20,
         ),
       );
+    } else if (isClaude) {
+      defaultSubmitDelayMs = DEFAULT_WINDOWS_CLAUDE_SUBMIT_DELAY_MS;
     } else if (isLongPrompt || isMultiline) {
       defaultSubmitDelayMs = Math.min(
         MAX_POSIX_DISPATCH_SUBMIT_DELAY_MS,
@@ -230,16 +245,94 @@ export function resolvePasteInjectionTiming(
   return { platform, submitDelayMs, pasteChunkChars, pasteChunkDelayMs };
 }
 
+function scheduleColdStartClaudePostSubmitNudge(
+  session: PtySessionEntry,
+  completedAt: number,
+  delayMs: number,
+): void {
+  if (delayMs <= 0 || session.provider !== 'claude') {
+    return;
+  }
+
+  session.cancelPostSubmitNudge?.();
+
+  let settled = false;
+  let observedBusySignal = session.busyStartedAt !== null;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let recentPlain = '';
+
+  const cleanup = () => {
+    if (settled) return;
+    settled = true;
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    session.onDataHooks.delete(onPostSubmitChunk);
+    if (session.cancelPostSubmitNudge === cleanup) {
+      session.cancelPostSubmitNudge = undefined;
+    }
+  };
+
+  const onPostSubmitChunk = (chunk: string) => {
+    if (settled) return;
+    recentPlain = `${recentPlain}${stripAnsiSequences(chunk)}`.slice(-1024);
+    if (CLAUDE_BUSY_OUTPUT_REGEX.test(recentPlain) || session.busyStartedAt !== null) {
+      observedBusySignal = true;
+      cleanup();
+    }
+  };
+
+  session.cancelPostSubmitNudge = cleanup;
+  session.onDataHooks.add(onPostSubmitChunk);
+
+  timer = setTimeout(() => {
+    timer = null;
+    const stillActive = ptySessionsMap.get(session.ptyKey) === session;
+    const shouldSkip =
+      settled
+      || !stillActive
+      || observedBusySignal
+      || session.hibernating
+      || session.externalLockDetected
+      || session.pendingInjection
+      || session.lastDispatchedAt !== completedAt
+      || isUserTypingActive(session)
+      || isManagedPtyBusy(session, { busyGraceMs: 0 });
+    cleanup();
+    if (shouldSkip) {
+      return;
+    }
+    try {
+      session.pty.write('\r');
+      console.log(
+        `[INFO] PTY dispatch cold-start post-submit Enter nudge ptyKey=${session.ptyKey} taskId=${session.taskId ?? '-'} delayMs=${delayMs}`,
+      );
+    } catch {
+      // Ignore write failures if the PTY exited concurrently.
+    }
+  }, delayMs);
+  timer.unref?.();
+}
+
 function injectBracketedPastePrompt(
   session: PtySessionEntry,
   prompt: string,
   timing?: DispatchManagedPtyTiming | number,
+  options?: { isColdStart?: boolean },
 ): () => void {
+  session.cancelPostSubmitNudge?.();
   const resolvedTiming =
     typeof timing === 'number'
       ? resolvePasteInjectionTiming({ submitDelayMs: timing }, { provider: session.provider, prompt })
       : resolvePasteInjectionTiming(timing, { provider: session.provider, prompt });
-  const { submitDelayMs, pasteChunkChars, pasteChunkDelayMs } = resolvedTiming;
+  const { platform, submitDelayMs, pasteChunkChars, pasteChunkDelayMs } = resolvedTiming;
+  const postSubmitNudgeDelayMs =
+    typeof timing === 'object' && timing?.postSubmitNudgeDelayMs !== undefined
+      ? Math.max(0, Math.floor(timing.postSubmitNudgeDelayMs))
+      : options?.isColdStart && session.provider === 'claude' && platform === 'win32'
+        ? DEFAULT_WINDOWS_CLAUDE_POST_SUBMIT_NUDGE_MS
+        : 0;
   const chunks = splitBracketedPasteChunks(prompt, pasteChunkChars);
 
   let cancelled = false;
@@ -288,6 +381,9 @@ function injectBracketedPastePrompt(
       session.checkClaudeSessionDrift?.();
     }
     finishInjection();
+    if (postSubmitNudgeDelayMs > 0) {
+      scheduleColdStartClaudePostSubmitNudge(session, completedAt, postSubmitNudgeDelayMs);
+    }
   };
 
   const scheduleEnter = () => {
@@ -333,14 +429,20 @@ function schedulePromptInjectionWhenReady(
 ): void {
   const isAgy = session.provider === 'agy';
   const isClaude = session.provider === 'claude';
+  const platform = timing?.platform ?? process.platform;
+  const isWin32Claude = isClaude && platform === 'win32';
   const readySettleMs =
     timing?.readySettleMs
     ?? (isAgy
       ? DEFAULT_AGY_READY_SETTLE_MS
-      : isClaude
-        ? DEFAULT_CLAUDE_READY_SETTLE_MS
-        : DEFAULT_DISPATCH_READY_SETTLE_MS);
+      : isWin32Claude
+        ? DEFAULT_WINDOWS_CLAUDE_READY_SETTLE_MS
+        : isClaude
+          ? DEFAULT_CLAUDE_READY_SETTLE_MS
+          : DEFAULT_DISPATCH_READY_SETTLE_MS);
   const idleSettleMs = timing?.idleSettleMs ?? DEFAULT_DISPATCH_IDLE_SETTLE_MS;
+  const preTuiClaudeIdleSettleMs =
+    timing?.idleSettleMs ?? (isWin32Claude ? DEFAULT_WINDOWS_CLAUDE_PRE_TUI_IDLE_SETTLE_MS : idleSettleMs);
   const maxWaitMs =
     timing?.maxWaitMs
     ?? (isAgy
@@ -359,6 +461,7 @@ function schedulePromptInjectionWhenReady(
   let agyReadyDetected = false;
   let trustPromptConfirmed = false;
   let claudeRecentPlain = '';
+  let claudeInputReadySeen = false;
   let claudeAutoModeDismissed = false;
   let claudeModalDismissing = false;
   let claudeWaitingForPostModalPrompt = false;
@@ -394,15 +497,16 @@ function schedulePromptInjectionWhenReady(
       session.pendingInjection = false;
       return;
     }
-    cancelSubmit = injectBracketedPastePrompt(session, prompt, timing);
+    cancelSubmit = injectBracketedPastePrompt(session, prompt, timing, { isColdStart: true });
   };
 
-  const scheduleReadyInjection = () => {
+  const scheduleReadyInjection = (overrideDelayMs?: number) => {
+    const delayMs = overrideDelayMs ?? readySettleMs;
     if (settleTimer) clearTimeout(settleTimer);
-    if (readySettleMs <= 0) {
+    if (delayMs <= 0) {
       triggerInjection();
     } else {
-      settleTimer = setTimeout(triggerInjection, readySettleMs);
+      settleTimer = setTimeout(triggerInjection, delayMs);
       settleTimer.unref?.();
     }
   };
@@ -570,13 +674,25 @@ function schedulePromptInjectionWhenReady(
         return;
       }
 
-      if (chunk.includes(DISPATCH_READY_BRACKETED_PASTE) || CLAUDE_INPUT_READY_REGEX.test(claudeRecentPlain)) {
+      if (CLAUDE_INPUT_READY_REGEX.test(claudeRecentPlain)) {
+        claudeInputReadySeen = true;
         scheduleReadyInjection();
+        return;
+      }
+      if (chunk.includes(DISPATCH_READY_BRACKETED_PASTE)) {
+        if (isWin32Claude && !claudeInputReadySeen && timing?.readySettleMs === undefined) {
+          scheduleReadyInjection(Math.max(readySettleMs, 1500));
+        } else {
+          scheduleReadyInjection();
+        }
         return;
       }
       if (chunk.length > 0) {
         if (settleTimer) clearTimeout(settleTimer);
-        settleTimer = setTimeout(triggerInjection, idleSettleMs);
+        settleTimer = setTimeout(
+          triggerInjection,
+          claudeInputReadySeen ? idleSettleMs : preTuiClaudeIdleSettleMs,
+        );
         settleTimer.unref?.();
       }
       return;
@@ -708,6 +824,9 @@ export function dispatchManagedPtySession(
       if (!existingSession.taskId) {
         existingSession.taskId = input.taskId;
       }
+      if (input.agentId?.trim() && !existingSession.agentId) {
+        existingSession.agentId = input.agentId.trim();
+      }
       const dispatchedAt = Date.now();
       existingSession.lastDispatchedAt = dispatchedAt;
       injectBracketedPastePrompt(existingSession, prompt, input.timing);
@@ -757,6 +876,9 @@ export function dispatchManagedPtySession(
 
       if (input.onSessionBound) {
         unboundSession.onSessionBound = input.onSessionBound;
+      }
+      if (input.agentId?.trim() && !unboundSession.agentId) {
+        unboundSession.agentId = input.agentId.trim();
       }
       const dispatchedAt = Date.now();
       unboundSession.lastDispatchedAt = dispatchedAt;
@@ -837,6 +959,7 @@ export function dispatchManagedPtySession(
     isLoginCommand: false,
     ws: null,
     taskId: input.taskId,
+    agentId: input.agentId?.trim() || null,
     onSessionBound: input.onSessionBound,
     dependencies: {
       ...dependencies,

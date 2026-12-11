@@ -806,19 +806,57 @@ export function TerminalDockPanel({ api, params }: IDockviewPanelProps<TerminalD
   );
 }
 
+type WorkbenchFileRenamedDetail = {
+  nodeId?: string;
+  oldPath?: string;
+  newPath?: string;
+  newName?: string;
+  type?: 'file' | 'directory';
+};
+
+function remapDockFilePath(
+  currentPath: string,
+  oldPath: string,
+  newPath: string,
+  type: 'file' | 'directory',
+): string | null {
+  if (!currentPath || !oldPath || !newPath) return null;
+  const normCurrent = currentPath.replace(/\\/g, '/').replace(/\/+$/, '');
+  const normOld = oldPath.replace(/\\/g, '/').replace(/\/+$/, '');
+  const normNew = newPath.replace(/\\/g, '/').replace(/\/+$/, '');
+  const caseInsensitive = /^[a-z]:|^\/\//i.test(normCurrent) || /^[a-z]:|^\/\//i.test(normOld);
+  const cmpCurrent = caseInsensitive ? normCurrent.toLowerCase() : normCurrent;
+  const cmpOld = caseInsensitive ? normOld.toLowerCase() : normOld;
+  const preserveSeparator = (mapped: string) =>
+    currentPath.includes('\\') && !currentPath.includes('/') ? mapped.replace(/\//g, '\\') : mapped;
+
+  if (cmpCurrent === cmpOld) return preserveSeparator(normNew);
+  if (type === 'directory' && cmpCurrent.startsWith(`${cmpOld}/`)) {
+    return preserveSeparator(`${normNew}${normCurrent.slice(normOld.length)}`);
+  }
+  return null;
+}
+
 /** Dockview content renderer for text, Markdown, image and media previews. */
 export function FileDockPanel({ api, params }: IDockviewPanelProps<FileDockParams>) {
   // Bumps when the owning repository switches Git branches so clean open previews reload from disk.
   const [reloadVersion, setReloadVersion] = useState(0);
+  const [activeFile, setActiveFile] = useState<CodeEditorFile>(params.file);
+  const activeFileRef = useRef<CodeEditorFile>(params.file);
   const baseTitleRef = useRef(params.baseTitle || params.file.name);
   const isDirtyRef = useRef(false);
 
   useEffect(() => {
-    baseTitleRef.current = params.baseTitle || params.file.name;
-  }, [params.baseTitle, params.file.name]);
+    activeFileRef.current = params.file;
+    setActiveFile(params.file);
+  }, [params.file]);
 
   useEffect(() => {
-    const normalizedFilePath = (params.file.path || '').replace(/\\/g, '/').toLowerCase();
+    baseTitleRef.current = params.baseTitle || activeFile.name;
+  }, [activeFile.name, params.baseTitle]);
+
+  useEffect(() => {
+    const normalizedFilePath = (activeFile.path || '').replace(/\\/g, '/').toLowerCase();
     const handleBranchChanged = (event: Event) => {
       if (isDirtyRef.current) return;
       const detail = (event as CustomEvent<{ rootPath?: string }>).detail;
@@ -830,7 +868,48 @@ export function FileDockPanel({ api, params }: IDockviewPanelProps<FileDockParam
     };
     window.addEventListener('workbench:git-branch-changed', handleBranchChanged);
     return () => window.removeEventListener('workbench:git-branch-changed', handleBranchChanged);
-  }, [params.file.path]);
+  }, [activeFile.path]);
+
+  useEffect(() => {
+    const handleFileRenamed = (event: Event) => {
+      const detail = (event as CustomEvent<WorkbenchFileRenamedDetail | undefined>).detail;
+      if (!detail?.oldPath || !detail?.newPath) return;
+      const currentFile = activeFileRef.current;
+      if (normalizeNodeId(detail.nodeId) !== normalizeNodeId(currentFile.nodeId ?? params.nodeId)) return;
+      const nextPath = remapDockFilePath(
+        currentFile.path,
+        detail.oldPath,
+        detail.newPath,
+        detail.type === 'directory' ? 'directory' : 'file',
+      );
+      if (!nextPath || nextPath === currentFile.path) return;
+
+      const oldFileName = currentFile.name || (currentFile.path.replace(/\\/g, '/').split('/').pop() ?? '');
+      const nextFileName = nextPath.replace(/\\/g, '/').split('/').pop() || currentFile.name;
+      const prevBaseTitle = baseTitleRef.current || oldFileName;
+      const nextBaseTitle =
+        oldFileName && prevBaseTitle.endsWith(oldFileName)
+          ? `${prevBaseTitle.slice(0, prevBaseTitle.length - oldFileName.length)}${nextFileName}`
+          : nextFileName;
+
+      const nextFile: CodeEditorFile = {
+        ...currentFile,
+        path: nextPath,
+        name: nextFileName,
+      };
+      activeFileRef.current = nextFile;
+      baseTitleRef.current = nextBaseTitle;
+      setActiveFile(nextFile);
+      api.setTitle(isDirtyRef.current ? `${nextBaseTitle} ●` : nextBaseTitle);
+      api.updateParameters?.({
+        ...params,
+        file: nextFile,
+        baseTitle: nextBaseTitle,
+      } satisfies FileDockParams);
+    };
+    window.addEventListener('workbench:file-renamed', handleFileRenamed);
+    return () => window.removeEventListener('workbench:file-renamed', handleFileRenamed);
+  }, [api, params]);
 
   const handleDirtyChange = useCallback(
     (dirty: boolean) => {
@@ -855,7 +934,7 @@ export function FileDockPanel({ api, params }: IDockviewPanelProps<FileDockParam
       <WorkspaceErrorBoundary showDetails>
         <CodeEditor
           key={reloadVersion}
-          file={params.file}
+          file={activeFile}
           projectPath={params.projectPath}
           isSidebar
           onDirtyChange={handleDirtyChange}

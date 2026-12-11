@@ -3,8 +3,26 @@ import { useTranslation } from 'react-i18next';
 import JSZip from 'jszip';
 
 import { api } from '@/shared/api';
+import { normalizeNodeId } from '@/shared/nodeRouting';
 import type { FileTreeNode,Project } from '@/shared/types';
 import { copyTextToClipboard, downloadBlob } from '@/shared/utils';
+
+export const WORKBENCH_FILE_RENAMED_EVENT = 'workbench:file-renamed';
+
+export type WorkbenchFileRenamedDetail = {
+  nodeId: string;
+  oldPath: string;
+  newPath: string;
+  newName: string;
+  type: 'file' | 'directory';
+};
+
+function deriveRenamedPath(oldPath: string, newName: string): string {
+  const separator = oldPath.includes('\\') && !oldPath.includes('/') ? '\\' : '/';
+  const lastSep = Math.max(oldPath.lastIndexOf('/'), oldPath.lastIndexOf('\\'));
+  if (lastSep < 0) return newName;
+  return `${oldPath.slice(0, lastSep)}${separator}${newName}`;
+}
 
 // Invalid filename characters
 const INVALID_FILENAME_CHARS = /[<>:"/\\|?*\x00-\x1f]/;
@@ -139,6 +157,26 @@ export function useFileTreeOperations({
       if (!response.ok) {
         const data = await response.json();
         throw new Error(data.error || 'Failed to rename');
+      }
+
+      const payload = (await response.json().catch(() => null)) as { newPath?: string } | null;
+      const newPath =
+        typeof payload?.newPath === 'string' && payload.newPath.trim()
+          ? payload.newPath.trim()
+          : deriveRenamedPath(renamingItem.path, renameValue);
+
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(
+          new CustomEvent<WorkbenchFileRenamedDetail>(WORKBENCH_FILE_RENAMED_EVENT, {
+            detail: {
+              nodeId: normalizeNodeId(nodeId),
+              oldPath: renamingItem.path,
+              newPath,
+              newName: renameValue,
+              type: renamingItem.type,
+            },
+          }),
+        );
       }
 
       showToast(t('fileTree.toast.renamed', 'Renamed successfully'), 'success');

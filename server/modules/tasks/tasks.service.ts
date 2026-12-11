@@ -138,6 +138,7 @@ export type WorkbenchTaskRecord = {
   avatar?: string | null;
   avatarPokemonId?: number | null;
   assigneeAgentId?: string | null;
+  assigneeNodeId?: string | null;
   repos: string[];
   sessions: TaskSessionBinding[];
   members?: ProjectMemberRecord[];
@@ -162,6 +163,7 @@ export type CreateTaskInput = {
   avatar?: string | null;
   avatarPokemonId?: number | null;
   assigneeAgentId?: string | null;
+  assigneeNodeId?: string | null;
   repos?: string[];
   members?: TaskMemberBindingInput[];
   checklist?: Array<{ text: string; done?: boolean }>;
@@ -178,6 +180,7 @@ export type UpdateTaskInput = {
   avatar?: string | null;
   avatarPokemonId?: number | null;
   assigneeAgentId?: string | null;
+  assigneeNodeId?: string | null;
   repos?: string[];
 };
 
@@ -186,6 +189,7 @@ export type ListTasksQueryOptions = {
   status?: TaskStatus;
   parentId?: string | null;
   assigneeAgentId?: string;
+  assigneeNodeId?: string;
   query?: string;
 };
 
@@ -760,6 +764,7 @@ type TasksServiceOptions = {
   getEnsureProjectGroupChannel?: () => EnsureProjectGroupChannelFn | null | undefined;
   getSyncProjectGroupChannel?: () => SyncProjectGroupChannelFn | null | undefined;
   getOnProjectMemberNewlyBound?: () => OnProjectMemberNewlyBoundFn | null | undefined;
+  getOnTasksMutated?: () => ((event: { taskId?: string }) => void) | null | undefined;
   getSelfRemoteNodeId?: () => string | null | undefined;
   getSelfPeerId?: () => string | null | undefined;
   getSelfNodeAliases?: () => ReadonlySet<string> | ReadonlyArray<string> | null | undefined;
@@ -779,7 +784,20 @@ export function createTasksService(options: TasksServiceOptions) {
   const agentsRepository = options.agentsRepository ?? workbenchAgentsDb;
   const nodeId = options.nodeId?.trim() || LOCAL_NODE_ID;
   const resolveNodeName = () => options.nodeName?.trim() || getLocalMachineName();
-  const broadcast = options.broadcast ?? ((payload) => broadcastToConnectedClients(JSON.stringify(payload)));
+  const rawBroadcast = options.broadcast ?? ((payload) => broadcastToConnectedClients(JSON.stringify(payload)));
+  const broadcast = (payload: Record<string, unknown>) => {
+    rawBroadcast(payload);
+    if (payload.type === 'tasks_updated') {
+      const taskId = typeof payload.taskId === 'string' && payload.taskId.trim()
+        ? payload.taskId.trim()
+        : undefined;
+      try {
+        options.getOnTasksMutated?.()?.({ ...(taskId ? { taskId } : {}) });
+      } catch {
+        // Non-fatal: hot-push hook errors must never abort task mutations.
+      }
+    }
+  };
   const listAllPtySnapshots = options.listAllPtySnapshots ?? listAllManagedPtySnapshots;
   const ensureWorkbenchProject = options.ensureWorkbenchProject ?? ((rootPath) => {
     try {
@@ -1148,6 +1166,11 @@ export function createTasksService(options: TasksServiceOptions) {
     const ptyBySession = readOptions?.ptyBySession ?? buildLivePtyBySessionMap();
     const members = safeListMembersForTask(row.id, ptyBySession, readOptions?.membersByProject);
 
+    const hydratedAssigneeAgentId = row.assigneeAgentId ?? null;
+    const hydratedAssigneeNodeId = hydratedAssigneeAgentId
+      ? normalizeIncomingAgentNodeId(row.assigneeNodeId ?? row.nodeId, hydratedAssigneeAgentId)
+      : null;
+
     return {
       id: row.id,
       nodeId: row.nodeId,
@@ -1159,7 +1182,8 @@ export function createTasksService(options: TasksServiceOptions) {
       description: row.description,
       avatar: row.avatar ?? null,
       avatarPokemonId: row.avatarPokemonId,
-      assigneeAgentId: row.assigneeAgentId ?? null,
+      assigneeAgentId: hydratedAssigneeAgentId,
+      assigneeNodeId: hydratedAssigneeNodeId,
       repos: row.repos,
       sessions: [],
       members,
@@ -1266,6 +1290,9 @@ export function createTasksService(options: TasksServiceOptions) {
       status: queryOptions.status,
       parentId: queryOptions.parentId,
       assigneeAgentId: queryOptions.assigneeAgentId,
+      assigneeNodeId: queryOptions.assigneeNodeId
+        ? normalizeIncomingAgentNodeId(queryOptions.assigneeNodeId, queryOptions.assigneeAgentId ?? '')
+        : undefined,
       query: queryOptions.query,
     });
 
@@ -1359,6 +1386,11 @@ export function createTasksService(options: TasksServiceOptions) {
     // Subtasks reuse their parent project's directory instead of creating standalone empty folders under `tasks/`.
     const taskDir = parentId ? resolveParentTaskDir(parentId) : resolveTaskDir(id);
 
+    const cleanAssigneeAgentId = input.assigneeAgentId?.trim() || null;
+    const cleanAssigneeNodeId = cleanAssigneeAgentId
+      ? normalizeIncomingAgentNodeId(input.assigneeNodeId, cleanAssigneeAgentId)
+      : null;
+
     const createdRow = repository.createTask({
       id,
       nodeId,
@@ -1370,7 +1402,8 @@ export function createTasksService(options: TasksServiceOptions) {
       description,
       avatar,
       avatarPokemonId: input.avatarPokemonId ?? null,
-      assigneeAgentId: input.assigneeAgentId?.trim() || null,
+      assigneeAgentId: cleanAssigneeAgentId,
+      assigneeNodeId: cleanAssigneeNodeId,
       taskDir,
       repos,
       checklistItems: input.checklist?.map((item, idx) => ({
@@ -1469,6 +1502,17 @@ export function createTasksService(options: TasksServiceOptions) {
       });
     }
 
+    const nextAssigneeAgentId = patch.assigneeAgentId !== undefined
+      ? (patch.assigneeAgentId?.trim() || null)
+      : existing.assigneeAgentId;
+    const nextAssigneeNodeId = !nextAssigneeAgentId
+      ? null
+      : patch.assigneeNodeId !== undefined
+        ? normalizeIncomingAgentNodeId(patch.assigneeNodeId, nextAssigneeAgentId)
+        : (patch.assigneeAgentId !== undefined && nextAssigneeAgentId !== existing.assigneeAgentId)
+          ? LOCAL_NODE_ID
+          : normalizeIncomingAgentNodeId(existing.assigneeNodeId ?? nodeId, nextAssigneeAgentId);
+
     const updatedRow = repository.updateTask(
       existing.id,
       {
@@ -1480,9 +1524,8 @@ export function createTasksService(options: TasksServiceOptions) {
         description: nextDescription,
         avatar: nextAvatar,
         avatarPokemonId: patch.avatarPokemonId !== undefined ? patch.avatarPokemonId : existing.avatarPokemonId,
-        assigneeAgentId: patch.assigneeAgentId !== undefined
-          ? (patch.assigneeAgentId?.trim() || null)
-          : existing.assigneeAgentId,
+        assigneeAgentId: nextAssigneeAgentId,
+        assigneeNodeId: nextAssigneeNodeId,
         ...(nextTaskDir !== undefined ? { taskDir: nextTaskDir } : {}),
         repos: patch.repos !== undefined ? normalizeRepos(patch.repos) : undefined,
         updatedAt: nowIso,

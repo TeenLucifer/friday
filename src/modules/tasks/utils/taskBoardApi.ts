@@ -83,6 +83,7 @@ export type CloseTaskResult = {
 export type ExtendedWorkbenchTask = Omit<WorkbenchTask, 'status'> & {
   status: BoardTaskStatus;
   assigneeAgentId?: string | null;
+  assigneeNodeId?: string | null;
   members?: TaskProjectMemberRecord[];
 };
 
@@ -290,7 +291,7 @@ export async function fetchAllAgents(scope: 'all' | 'local' = 'all'): Promise<Ta
   return Array.isArray(data.agents) ? data.agents : [];
 }
 
-function normalizeTaskProjectMemberRecord(
+export function normalizeTaskProjectMemberRecord(
   member: TaskProjectMemberRecord,
   sourceNodeId?: string | null,
 ): TaskProjectMemberRecord {
@@ -311,6 +312,40 @@ function normalizeTaskProjectMemberRecord(
           },
         }
       : {}),
+  };
+}
+
+/** Encodes a task's `(assigneeNodeId, assigneeAgentId)` into a composite FridaySelect value (`nodeId:agentId`). */
+export function resolveAssigneeCompositeValue(
+  assigneeAgentId: string | null | undefined,
+  assigneeNodeId: string | null | undefined,
+  fallbackNodeId?: string | null,
+): string {
+  const trimmedAgentId = assigneeAgentId?.trim();
+  if (!trimmedAgentId) return '';
+  if (trimmedAgentId.includes(':')) {
+    const parsed = parseMemberCompositeKey(trimmedAgentId);
+    return makeMemberCompositeKey(parsed.nodeId ?? fallbackNodeId, parsed.agentId);
+  }
+  return makeMemberCompositeKey(assigneeNodeId || fallbackNodeId, trimmedAgentId);
+}
+
+/** Decodes a composite FridaySelect assignee value (`nodeId:agentId`) into `{ assigneeAgentId, assigneeNodeId }`. */
+export function decodeAssigneeCompositeValue(
+  rawValue: string | null | undefined,
+): { assigneeAgentId: string | null; assigneeNodeId: string | null } {
+  const trimmed = rawValue?.trim() ?? '';
+  if (!trimmed) {
+    return { assigneeAgentId: null, assigneeNodeId: null };
+  }
+  const parsed = parseMemberCompositeKey(trimmed);
+  const agentId = parsed.agentId.trim();
+  if (!agentId) {
+    return { assigneeAgentId: null, assigneeNodeId: null };
+  }
+  return {
+    assigneeAgentId: agentId,
+    assigneeNodeId: parsed.nodeId ? normalizeNodeId(parsed.nodeId) : null,
   };
 }
 
@@ -373,10 +408,17 @@ export async function unbindTaskMember(
   taskId: string,
   agentId: string,
   nodeId?: string,
+  agentNodeId?: string,
 ): Promise<{ removed: boolean; agentId: string; task?: ExtendedWorkbenchTask }> {
+  const outboundAgentNodeId = agentNodeId?.trim()
+    ? toTargetNodePerspective(agentNodeId, nodeId)
+    : undefined;
+  const querySuffix = outboundAgentNodeId
+    ? `?agentNodeId=${encodeURIComponent(outboundAgentNodeId)}`
+    : '';
   const response = await authenticatedFetch(
     withNodeApiPrefix(
-      `/api/tasks/${encodeURIComponent(taskId)}/members/${encodeURIComponent(agentId)}`,
+      `/api/tasks/${encodeURIComponent(taskId)}/members/${encodeURIComponent(agentId)}${querySuffix}`,
       nodeId,
     ),
     { method: 'DELETE' },

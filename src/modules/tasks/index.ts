@@ -21,3 +21,4 @@ export {
   useResolvedTaskContext,
 } from '@/modules/tasks/TaskContextQuickTools';
 export { default as TaskFormModal } from '@/modules/tasks/TaskFormModal';
+export { normalizeBoardTaskStatus, type BoardTaskStatus } from '@/modules/tasks/utils/taskBoardApi';

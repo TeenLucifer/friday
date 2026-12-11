@@ -56,6 +56,10 @@ export type RemoteAvatarCacheDependencies = {
   listRemoteNodes?: () => StoredRemoteNode[];
   fetchRemoteNodeAgents?: RemoteNodeAgentsFetcher;
   remoteAvatarCacheTtlMs?: number;
+  /** Optional SQLite loader returning persisted offline remote avatar snapshots across restarts. */
+  loadPersistedRemoteAvatars?: () => Record<string, RemoteAgentAvatarRecord[]>;
+  /** Optional SQLite persister saving remote avatar snapshots so offline peers keep avatars after restart. */
+  savePersistedRemoteAvatars?: (snapshots: Record<string, RemoteAgentAvatarRecord[]>) => void;
 };
 
 /** Validates a Pokémon ID within the 1..1025 National Dex range. */
@@ -168,6 +172,53 @@ export function createRemoteAvatarCache(dependencies: RemoteAvatarCacheDependenc
 
   const remoteAgentAvatarCache = new Map<string, { fetchedAt: number; records: RemoteAgentAvatarRecord[] }>();
   let inFlightRemoteAvatarRefresh: Promise<void> | null = null;
+  let persistedSnapshotsHydrated = false;
+
+  const hydrateFromPersistedSnapshots = (): void => {
+    if (persistedSnapshotsHydrated) return;
+    persistedSnapshotsHydrated = true;
+    if (!dependencies.loadPersistedRemoteAvatars) return;
+    try {
+      const persisted = dependencies.loadPersistedRemoteAvatars();
+      if (!persisted || typeof persisted !== 'object') return;
+      for (const [rawNodeId, records] of Object.entries(persisted)) {
+        if (!Array.isArray(records) || records.length === 0) continue;
+        const keys = resolveRemoteCacheKeys(rawNodeId);
+        const targetKeys = keys.length > 0 ? keys : [normalizeAvatarLookupNodeId(rawNodeId)].filter((k) => k !== LOCAL_NODE_ID);
+        for (const key of targetKeys) {
+          const existing = remoteAgentAvatarCache.get(key);
+          if (existing && existing.records.length > 0) continue;
+          // Seed with `fetchedAt: 0` so online peers still refresh on next check while offline peers stay hydrated immediately.
+          remoteAgentAvatarCache.set(key, {
+            fetchedAt: 0,
+            records: records.map((item) => ({
+              id: item.id,
+              name: item.name ?? null,
+              role: item.role ?? null,
+              sessionId: item.sessionId ?? null,
+              avatarPokemonId: normalizeValidPokemonId(item.avatarPokemonId),
+            })),
+          });
+        }
+      }
+    } catch {
+      // Non-fatal: isolated tests or pre-migration DBs fall back cleanly to live fetch.
+    }
+  };
+
+  const persistRemoteAvatarSnapshots = (): void => {
+    if (!dependencies.savePersistedRemoteAvatars) return;
+    try {
+      const snapshot: Record<string, RemoteAgentAvatarRecord[]> = {};
+      for (const [nodeId, entry] of remoteAgentAvatarCache.entries()) {
+        if (!nodeId || nodeId === LOCAL_NODE_ID || entry.records.length === 0) continue;
+        snapshot[nodeId] = entry.records;
+      }
+      dependencies.savePersistedRemoteAvatars(snapshot);
+    } catch {
+      // Best-effort offline cache persistence.
+    }
+  };
 
   const isSelfAlias = (candidate: string): boolean => {
     const selfPeerId = getSelfPeerId?.()?.trim() || '';
@@ -233,6 +284,7 @@ export function createRemoteAvatarCache(dependencies: RemoteAvatarCacheDependenc
     nodeId: string,
     record: RemoteAgentAvatarRecord,
   ): void => {
+    hydrateFromPersistedSnapshots();
     const keys = resolveRemoteCacheKeys(nodeId);
     if (keys.length === 0) return;
     const cleanId = record.id.trim();
@@ -265,6 +317,7 @@ export function createRemoteAvatarCache(dependencies: RemoteAvatarCacheDependenc
         records,
       });
     }
+    persistRemoteAvatarSnapshots();
   };
 
   const recordRemoteMembersIntoAvatarCache = (
@@ -320,6 +373,7 @@ export function createRemoteAvatarCache(dependencies: RemoteAvatarCacheDependenc
   const refreshRemoteAgentAvatars = async (
     options?: { force?: boolean; timeoutMs?: number },
   ): Promise<void> => {
+    hydrateFromPersistedSnapshots();
     if (!listRemoteNodes) return;
     const remoteNodes = listRemoteNodes().filter((node) => node.id && node.id !== LOCAL_NODE_ID);
     if (remoteNodes.length === 0) return;
@@ -349,6 +403,7 @@ export function createRemoteAvatarCache(dependencies: RemoteAvatarCacheDependenc
             for (const key of targetKeys) {
               remoteAgentAvatarCache.set(key, { fetchedAt, records: fetched });
             }
+            persistRemoteAvatarSnapshots();
           } else {
             // Preserve previously known non-empty avatars as stale (`fetchedAt: 0`) so transient
             // offline blips never drop avatars, while NEVER locking empty offline failures for 15s.
@@ -421,6 +476,7 @@ export function createRemoteAvatarCache(dependencies: RemoteAvatarCacheDependenc
   };
 
   const buildAgentAvatarLookup = (): AgentAvatarLookup => {
+    hydrateFromPersistedSnapshots();
     const lookup: AgentAvatarLookup = {
       byNodeAgentId: new Map<string, AgentMetaEntry>(),
       byNodeSessionId: new Map<string, AgentMetaEntry>(),
@@ -512,7 +568,10 @@ export function createRemoteAvatarCache(dependencies: RemoteAvatarCacheDependenc
       );
       if (!meta) return participant;
 
-      const nextAvatar = meta.avatarPokemonId;
+      const nextAvatar =
+        meta.avatarPokemonId !== null
+          ? meta.avatarPokemonId
+          : (normalizeValidPokemonId(participant.avatarPokemonId) ?? null);
       const nextAgentId = !participant.agentId?.trim() && meta.id
         ? meta.id
         : participant.agentId;

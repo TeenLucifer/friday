@@ -7,12 +7,26 @@ import {
   EMPTY_AGENT_AVATAR_INDEX,
   hydrateChannelWithAgentAvatarIndex,
   hydrateMembersWithAgentAvatarIndex,
+  isArchivedAgentTarget,
   type AgentAvatarIndex,
   type AgentAvatarSourceRecord,
 } from '@/modules/group-chat/agentAvatarIndex';
 import type { ComposerReplyQuote } from '@/modules/group-chat/chatContextMenuHelpers';
-import { unhideChannel } from '@/modules/group-chat/hiddenChannelsStore';
-import { isProjectGroupChannel } from '@/modules/group-chat/channelDisplay';
+import {
+  isChannelHidden,
+  unhideChannel,
+  useHiddenChannels,
+} from '@/modules/group-chat/hiddenChannelsStore';
+import {
+  isArchivedProjectChannel,
+  isProjectGroupChannel,
+  resolveChannelOwnerNodeId,
+} from '@/modules/group-chat/channelDisplay';
+import {
+  buildOfflineRemoteNodeIdSet,
+  isRemoteNodeOffline,
+  mergeChatNodeStatuses,
+} from '@/modules/group-chat/structuredMentions';
 import { useAuth } from '@/modules/auth';
 import { useNodes } from '@/modules/nodes';
 import {
@@ -41,10 +55,13 @@ import type {
 import { IS_PLATFORM } from '@/shared/utils';
 
 export const GROUP_MAIN_CHANNEL_ID = 'group' as const;
+export const GROUP_CHAT_DRAFTS_STORAGE_KEY = 'friday.groupChat.drafts.v1';
+export const GROUP_CHAT_ACTIVE_CHANNEL_STORAGE_KEY = 'friday.groupChat.activeChannelId.v1';
 
 const MAX_ACTIVE_TOASTS = 4;
 const TOAST_AUTO_DISMISS_MS = 8_000;
 const PAGE_SIZE = 20;
+const MAX_RECONNECT_GAP_PAGES = 5;
 const MAX_CACHED_MESSAGES_ON_SWITCH = PAGE_SIZE;
 const BUSY_CHANGE_MEMBER_REFRESH_DEBOUNCE_MS = 300;
 const WS_MESSAGE_MEMBER_REFRESH_DELAY_MS = 400;
@@ -117,9 +134,23 @@ type GroupWsIncomingFrame =
       status?: string;
     }
   | {
-      type: 'agents_updated';
+      type: 'agents_updated' | 'agent_meta_updated';
       nodeId?: string;
       agentId?: string;
+    }
+  | {
+      type: 'tasks_updated';
+      nodeId?: string;
+      taskId?: string;
+    }
+  | {
+      type: 'read_cursor_updated';
+      channelId?: string;
+      readerId?: string;
+      lastMessageId?: number;
+      unreadCount?: number;
+      channelUnreadCount?: number;
+      totalUnreadCount?: number;
     }
   | AgentProgressionUpdatedWsFrame;
 
@@ -248,12 +279,154 @@ function areShallowJsonEqual<T>(prev: T, next: T): boolean {
   }
 }
 
+function readPersistedDraftsByChannel(): Record<string, ChannelComposerDraft> {
+  if (typeof window === 'undefined' || typeof window.localStorage?.getItem !== 'function') {
+    return {};
+  }
+  try {
+    const raw = window.localStorage.getItem(GROUP_CHAT_DRAFTS_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const restored: Record<string, ChannelComposerDraft> = {};
+    for (const [rawChannelId, rawEntry] of Object.entries(parsed as Record<string, unknown>)) {
+      const channelId = rawChannelId.trim();
+      if (!channelId || !rawEntry || typeof rawEntry !== 'object' || Array.isArray(rawEntry)) {
+        continue;
+      }
+      const entry = rawEntry as Partial<ChannelComposerDraft>;
+      const text = typeof entry.text === 'string' ? entry.text : '';
+      const doc = entry.doc && typeof entry.doc === 'object' && !Array.isArray(entry.doc)
+        ? entry.doc
+        : null;
+      const mentions = Array.isArray(entry.mentions)
+        ? entry.mentions.filter(
+            (m): m is SelectedComposerMention =>
+              Boolean(m && typeof m === 'object' && typeof m.id === 'string' && typeof m.displayName === 'string'),
+          )
+        : [];
+      const pendingImages = Array.isArray(entry.pendingImages)
+        ? entry.pendingImages
+            .filter(
+              (img): img is PendingChatImage =>
+                Boolean(
+                  img
+                  && typeof img === 'object'
+                  && img.status === 'ready'
+                  && typeof img.uploadedPath === 'string'
+                  && img.uploadedPath.trim(),
+                ),
+            )
+            .map((img) => ({
+              id: typeof img.id === 'string' ? img.id : `restored-${Math.random().toString(36).slice(2, 8)}`,
+              name: typeof img.name === 'string' ? img.name : 'image.png',
+              previewUrl: '',
+              status: 'ready' as const,
+              uploadedPath: img.uploadedPath!.trim(),
+            }))
+        : [];
+      const replyQuote =
+        entry.replyQuote
+        && typeof entry.replyQuote === 'object'
+        && typeof entry.replyQuote.messageId === 'number'
+        && typeof entry.replyQuote.senderName === 'string'
+        && typeof entry.replyQuote.excerpt === 'string'
+          ? entry.replyQuote
+          : null;
+      if (!text && mentions.length === 0 && pendingImages.length === 0 && !replyQuote) {
+        continue;
+      }
+      restored[channelId] = {
+        doc,
+        text,
+        pendingImages,
+        mentions,
+        replyQuote,
+      };
+    }
+    return restored;
+  } catch {
+    return {};
+  }
+}
+
+function writePersistedDraftsByChannel(drafts: Record<string, ChannelComposerDraft>): void {
+  if (typeof window === 'undefined' || typeof window.localStorage?.setItem !== 'function') {
+    return;
+  }
+  try {
+    const serializable: Record<string, ChannelComposerDraft> = {};
+    let count = 0;
+    for (const [channelId, draft] of Object.entries(drafts)) {
+      const readyImages = draft.pendingImages
+        .filter((img) => img.status === 'ready' && Boolean(img.uploadedPath?.trim()))
+        .map((img) => ({
+          id: img.id,
+          name: img.name,
+          previewUrl: '',
+          status: 'ready' as const,
+          uploadedPath: img.uploadedPath!.trim(),
+        }));
+      if (!draft.text && draft.mentions.length === 0 && readyImages.length === 0 && !draft.replyQuote) {
+        continue;
+      }
+      serializable[channelId] = {
+        doc: draft.doc ?? null,
+        text: draft.text,
+        pendingImages: readyImages,
+        mentions: draft.mentions,
+        replyQuote: draft.replyQuote ?? null,
+      };
+      count += 1;
+    }
+    if (count === 0) {
+      window.localStorage.removeItem?.(GROUP_CHAT_DRAFTS_STORAGE_KEY);
+    } else {
+      window.localStorage.setItem(GROUP_CHAT_DRAFTS_STORAGE_KEY, JSON.stringify(serializable));
+    }
+  } catch {
+    // Ignore storage quota or sandbox restrictions.
+  }
+}
+
+function readPersistedActiveChannelId(): string | null {
+  if (typeof window === 'undefined' || typeof window.localStorage?.getItem !== 'function') {
+    return null;
+  }
+  try {
+    const stored = window.localStorage.getItem(GROUP_CHAT_ACTIVE_CHANNEL_STORAGE_KEY)?.trim();
+    return stored || null;
+  } catch {
+    return null;
+  }
+}
+
+function writePersistedActiveChannelId(channelId: string): void {
+  if (typeof window === 'undefined' || typeof window.localStorage?.setItem !== 'function') {
+    return;
+  }
+  try {
+    const trimmed = channelId.trim();
+    if (!trimmed) {
+      window.localStorage.removeItem?.(GROUP_CHAT_ACTIVE_CHANNEL_STORAGE_KEY);
+    } else {
+      window.localStorage.setItem(GROUP_CHAT_ACTIVE_CHANNEL_STORAGE_KEY, trimmed);
+    }
+  } catch {
+    // Ignore storage quota or sandbox restrictions.
+  }
+}
+
 /** Isolates high-frequency per-channel composer draft edits so typing never re-renders unrelated GroupChatContext consumers. */
 function GroupChatDraftsProvider({ children }: { children: ReactNode }) {
-  const [draftsByChannel, setDraftsByChannel] = useState<Record<string, ChannelComposerDraft>>({});
-  const draftsByChannelRef = useRef<Record<string, ChannelComposerDraft>>({});
+  // Persists unsent per-channel drafts across page refreshes so typed text/mentions/quotes are never silently lost.
+  const [draftsByChannel, setDraftsByChannel] = useState<Record<string, ChannelComposerDraft>>(
+    readPersistedDraftsByChannel,
+  );
+  const draftsByChannelRef = useRef<Record<string, ChannelComposerDraft>>(draftsByChannel);
   useEffect(() => {
     draftsByChannelRef.current = draftsByChannel;
+    writePersistedDraftsByChannel(draftsByChannel);
   }, [draftsByChannel]);
 
   const setChannelDraftDocument = useCallback(
@@ -555,6 +728,25 @@ function buildGroupWebSocketUrl(token: string | null): string | null {
   return `${protocol}//${window.location.host}/ws/group?token=${encodeURIComponent(token)}`;
 }
 
+function compareMessagesDeterministically(a: GroupMessage, b: GroupMessage): number {
+  const aCreated = a.createdAt || '';
+  const bCreated = b.createdAt || '';
+  if (aCreated !== bCreated) {
+    const aTs = Date.parse(aCreated);
+    const bTs = Date.parse(bCreated);
+    if (Number.isFinite(aTs) && Number.isFinite(bTs) && aTs !== bTs) {
+      return aTs - bTs;
+    }
+    return aCreated < bCreated ? -1 : 1;
+  }
+  const aUid = a.msgUid?.trim() || '';
+  const bUid = b.msgUid?.trim() || '';
+  if (aUid && bUid && aUid !== bUid) {
+    return aUid < bUid ? -1 : 1;
+  }
+  return a.id - b.id;
+}
+
 function mergeMessagesOrdered(existing: GroupMessage[], incoming: GroupMessage[]): GroupMessage[] {
   const byId = new Map<number, GroupMessage>();
   for (const item of existing) {
@@ -563,7 +755,63 @@ function mergeMessagesOrdered(existing: GroupMessage[], incoming: GroupMessage[]
   for (const item of incoming) {
     byId.set(item.id, item);
   }
-  return Array.from(byId.values()).sort((a, b) => a.id - b.id);
+  return Array.from(byId.values()).sort(compareMessagesDeterministically);
+}
+
+function hasMessageOverlap(existing: readonly GroupMessage[], incoming: readonly GroupMessage[]): boolean {
+  if (existing.length === 0 || incoming.length === 0) return false;
+  const existingIds = new Set<number>();
+  const existingUids = new Set<string>();
+  for (const msg of existing) {
+    existingIds.add(msg.id);
+    const uid = msg.msgUid?.trim();
+    if (uid) existingUids.add(uid);
+  }
+  for (const msg of incoming) {
+    if (existingIds.has(msg.id)) return true;
+    const uid = msg.msgUid?.trim();
+    if (uid && existingUids.has(uid)) return true;
+  }
+  return false;
+}
+
+function computeVisibleTotalUnreadCount(params: {
+  channels: readonly GroupChannelSummary[];
+  offlineRemoteNodeIds: ReadonlySet<string>;
+  hiddenMap: ReturnType<typeof useHiddenChannels>['hiddenMap'];
+  agentAvatarIndex: AgentAvatarIndex;
+}): number {
+  const { channels, offlineRemoteNodeIds, hiddenMap, agentAvatarIndex } = params;
+  let sum = 0;
+  for (const ch of channels) {
+    const unread = Math.max(0, Number(ch.unreadCount ?? 0));
+    if (unread === 0) continue;
+    if (isArchivedProjectChannel(ch)) continue;
+    if (ch.id !== GROUP_MAIN_CHANNEL_ID) {
+      if (isChannelHidden(ch, hiddenMap)) continue;
+      const ownerNodeId = resolveChannelOwnerNodeId(ch);
+      if (isRemoteNodeOffline(ownerNodeId, offlineRemoteNodeIds)) continue;
+      if (!isProjectGroupChannel(ch)) {
+        const hasArchivedPeer = ch.participants.some((participant) => {
+          if (participant.kind === 'user') return false;
+          const pMeta = participant as typeof participant & { agentId?: string | null };
+          return isArchivedAgentTarget(
+            {
+              nodeId: participant.nodeId,
+              agentId: pMeta.agentId,
+              taskId: participant.taskId,
+              sessionId: participant.sessionId,
+              key: participant.key,
+            },
+            agentAvatarIndex,
+          );
+        });
+        if (hasArchivedPeer) continue;
+      }
+    }
+    sum += unread;
+  }
+  return sum;
 }
 
 function readInitialWindowFocus(): boolean {
@@ -604,17 +852,24 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
   const memberNodesRef = useRef<GroupMemberNodeStatus[]>([]);
 
   const initialDeepLink = useMemo(() => readDeepLinkParams(), []);
+  const initialPersistedChannelId = useMemo(
+    () => (initialDeepLink.channelId ? null : readPersistedActiveChannelId()),
+    [initialDeepLink.channelId],
+  );
   const initialShouldOpen = initialDeepLink.openGroup || Boolean(initialDeepLink.channelId);
+  const { hiddenMap } = useHiddenChannels();
 
   // Tracks whether the chat Dockview tab is currently open and visible.
   const [isOpen, setIsOpen] = useState<boolean>(initialShouldOpen);
   // Ordered channel list: pinned main group followed by transparent DMs sorted by recency.
   const [channels, setChannels] = useState<GroupChannelSummary[]>(() => [createDefaultGroupChannel()]);
+  // Tracks whether the authoritative channel list has loaded so global unread badge filters offline/hidden channels accurately.
+  const [hasLoadedChannels, setHasLoadedChannels] = useState<boolean>(false);
   // Authoritative local + remote agent avatar lookup fetched from `/api/agents?scope=all&includeArchived=true`.
   const [agentAvatarIndex, setAgentAvatarIndex] = useState<AgentAvatarIndex>(EMPTY_AGENT_AVATAR_INDEX);
-  // Currently selected channel ID in the 3-column chat workspace.
+  // Currently selected channel ID in the 3-column chat workspace (restored from localStorage on refresh unless overridden by deep link).
   const [activeChannelId, setActiveChannelId] = useState<string>(
-    () => initialDeepLink.channelId || GROUP_MAIN_CHANNEL_ID,
+    () => initialDeepLink.channelId || initialPersistedChannelId || GROUP_MAIN_CHANNEL_ID,
   );
   // Per-channel cached message timelines keyed by channelId.
   const [messagesByChannel, setMessagesByChannel] = useState<Record<string, GroupMessage[]>>({});
@@ -632,8 +887,8 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
   const [isSending, setIsSending] = useState<boolean>(false);
   // Surfaces transient network or send failures inside the chat panel.
   const [error, setError] = useState<string | null>(null);
-  // Aggregated unread count across all channels (mirrored as `unreadCount` for badge compatibility).
-  const [totalUnreadCount, setTotalUnreadCount] = useState<number>(0);
+  // Server-reported fallback total unread count used only before initial channels load completes.
+  const [serverTotalUnreadCount, setServerTotalUnreadCount] = useState<number>(0);
   // Live state of the dedicated /ws/group realtime WebSocket connection.
   const [connectionStatus, setConnectionStatus] = useState<GroupSocketStatus>('connecting');
   // Active foreground Toast alerts emitted when the server targets the visible browser.
@@ -655,6 +910,7 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
   const messagesByChannelRef = useRef<Record<string, GroupMessage[]>>(messagesByChannel);
   const channelsRef = useRef<GroupChannelSummary[]>(channels);
   const activeChannelIdRef = useRef<string>(activeChannelId);
+  const pendingRestoredChannelIdRef = useRef<string | null>(initialPersistedChannelId);
   const hasMoreByChannelRef = useRef<Record<string, boolean>>(hasMoreByChannel);
   const messagesRequestSeqByChannelRef = useRef(new Map<string, number>());
   const loadingOlderChannelsRef = useRef(new Set<string>());
@@ -773,10 +1029,26 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
       const response = await api.groupChat.listChannels();
       const data = await readApiJson<GroupChannelsPayload>(response);
       if (Array.isArray(data.channels)) {
-        setChannels(sortChannels(data.channels));
+        const sorted = sortChannels(data.channels);
+        setChannels(sorted);
+        setHasLoadedChannels(true);
+        const pendingRestored = pendingRestoredChannelIdRef.current;
+        if (pendingRestored) {
+          pendingRestoredChannelIdRef.current = null;
+          if (
+            pendingRestored !== GROUP_MAIN_CHANNEL_ID
+            && activeChannelIdRef.current === pendingRestored
+            && sorted.length > 0
+            && !sorted.some((ch) => ch.id === pendingRestored)
+          ) {
+            activeChannelIdRef.current = GROUP_MAIN_CHANNEL_ID;
+            setActiveChannelId(GROUP_MAIN_CHANNEL_ID);
+            writePersistedActiveChannelId(GROUP_MAIN_CHANNEL_ID);
+          }
+        }
       }
       if (typeof data.totalUnreadCount === 'number') {
-        setTotalUnreadCount(data.totalUnreadCount);
+        setServerTotalUnreadCount(data.totalUnreadCount);
       }
     } catch {
       // Keep existing channel list on transient errors.
@@ -887,22 +1159,77 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
         }
         const resolvedChannelId = data.channelId?.trim() || channelId;
         loadedChannelsRef.current.add(resolvedChannelId);
+
+        const existingMessages = messagesByChannelRef.current[resolvedChannelId] ?? EMPTY_MESSAGES;
+        const incomingMessages = Array.isArray(data.messages) ? data.messages : [];
+        let combinedNewWindow = mergeMessagesOrdered(EMPTY_MESSAGES, incomingMessages);
+        let windowHasMore = Boolean(data.hasMore);
+        let mergedWithExisting = false;
+
+        if (existingMessages.length === 0) {
+          mergedWithExisting = false;
+        } else if (!windowHasMore) {
+          // Server confirmed `incomingMessages` is the entire channel history — replace cleanly without stale gaps.
+          mergedWithExisting = false;
+        } else if (hasMessageOverlap(existingMessages, combinedNewWindow)) {
+          mergedWithExisting = true;
+        } else if (combinedNewWindow.length > 0) {
+          // Non-contiguous reconnect window detected (e.g., >20 messages arrived offline):
+          // backfill backward via `beforeId` until overlapping existing cache, bounded to MAX_RECONNECT_GAP_PAGES.
+          let cursorBeforeId = combinedNewWindow[0]?.id;
+          for (let page = 0; page < MAX_RECONNECT_GAP_PAGES && windowHasMore && cursorBeforeId; page += 1) {
+            const bridgeResp = await api.groupChat.listMessages({
+              channelId: resolvedChannelId,
+              beforeId: cursorBeforeId,
+              limit: PAGE_SIZE,
+            });
+            const bridgeData = await readApiJson<GroupMessagesPayload>(bridgeResp);
+            if (unmountedRef.current || messagesRequestSeqByChannelRef.current.get(channelId) !== requestSeq) {
+              return;
+            }
+            const bridgeMsgs = Array.isArray(bridgeData.messages) ? bridgeData.messages : [];
+            windowHasMore = Boolean(bridgeData.hasMore);
+            if (bridgeMsgs.length === 0) {
+              break;
+            }
+            combinedNewWindow = mergeMessagesOrdered(combinedNewWindow, bridgeMsgs);
+            if (hasMessageOverlap(existingMessages, bridgeMsgs)) {
+              mergedWithExisting = true;
+              break;
+            }
+            const nextCursor = combinedNewWindow[0]?.id;
+            if (!nextCursor || nextCursor === cursorBeforeId) {
+              break;
+            }
+            cursorBeforeId = nextCursor;
+          }
+        }
+
+        const nextHasMore = mergedWithExisting
+          ? (hasMoreByChannelRef.current[resolvedChannelId] ?? windowHasMore)
+          : windowHasMore;
+        const nextMessages = mergedWithExisting
+          ? mergeMessagesOrdered(existingMessages, combinedNewWindow)
+          : combinedNewWindow;
+
         setMessagesByChannel((prev) => ({
           ...prev,
-          [resolvedChannelId]: mergeMessagesOrdered(prev[resolvedChannelId] ?? EMPTY_MESSAGES, data.messages),
+          [resolvedChannelId]: mergedWithExisting
+            ? mergeMessagesOrdered(prev[resolvedChannelId] ?? EMPTY_MESSAGES, combinedNewWindow)
+            : nextMessages,
         }));
         hasMoreByChannelRef.current = {
           ...hasMoreByChannelRef.current,
-          [resolvedChannelId]: Boolean(data.hasMore),
+          [resolvedChannelId]: nextHasMore,
         };
         setHasMoreByChannel((prev) => ({
           ...prev,
-          [resolvedChannelId]: Boolean(data.hasMore),
+          [resolvedChannelId]: nextHasMore,
         }));
         const nextTotal = typeof data.totalUnreadCount === 'number'
           ? data.totalUnreadCount
           : Number(data.unreadCount ?? 0);
-        setTotalUnreadCount(nextTotal);
+        setServerTotalUnreadCount(nextTotal);
         if (typeof data.unreadCount === 'number') {
           setChannels((prev) =>
             prev.map((ch) => (ch.id === resolvedChannelId ? { ...ch, unreadCount: data.unreadCount } : ch)),
@@ -963,8 +1290,10 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
         trimOversizedChannelCache(prevChannelId);
       }
       trimOversizedChannelCache(normalized);
+      pendingRestoredChannelIdRef.current = null;
       activeChannelIdRef.current = normalized;
       setActiveChannelId(normalized);
+      writePersistedActiveChannelId(normalized);
       setError(null);
       if (!loadedChannelsRef.current.has(normalized)) {
         void refreshMessages(normalized);
@@ -1125,7 +1454,7 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
         const nextTotal = typeof data.totalUnreadCount === 'number'
           ? data.totalUnreadCount
           : Number(data.unreadCount ?? 0);
-        setTotalUnreadCount(nextTotal);
+        setServerTotalUnreadCount(nextTotal);
         return data.message;
       } catch (err) {
         setError(err instanceof Error ? err.message : '发送消息失败');
@@ -1154,7 +1483,7 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
       const nextTotal = typeof data.totalUnreadCount === 'number'
         ? data.totalUnreadCount
         : Number(data.unreadCount ?? 0);
-      setTotalUnreadCount(nextTotal);
+      setServerTotalUnreadCount(nextTotal);
     } catch {
       // Non-fatal: unread count will resync on next fetch or WS frame.
     }
@@ -1205,7 +1534,7 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
         const nextTotal = typeof data.totalUnreadCount === 'number'
           ? data.totalUnreadCount
           : Number(data.unreadCount ?? 0);
-        setTotalUnreadCount(nextTotal);
+        setServerTotalUnreadCount(nextTotal);
       })
       .catch((err) => {
         if (cancelled) return;
@@ -1258,10 +1587,12 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
       void refreshMembers();
     };
     window.addEventListener('friday:agents-changed', handleMembershipChanged);
+    window.addEventListener('friday:agents-updated', handleMembershipChanged);
     window.addEventListener('workbench:agents-changed', handleMembershipChanged);
     window.addEventListener('friday:project-members-changed', handleMembershipChanged);
     return () => {
       window.removeEventListener('friday:agents-changed', handleMembershipChanged);
+      window.removeEventListener('friday:agents-updated', handleMembershipChanged);
       window.removeEventListener('workbench:agents-changed', handleMembershipChanged);
       window.removeEventListener('friday:project-members-changed', handleMembershipChanged);
     };
@@ -1332,7 +1663,7 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
               ? frame.totalUnreadCount
               : frame.unreadCount;
             if (typeof nextTotal === 'number') {
-              setTotalUnreadCount(nextTotal);
+              setServerTotalUnreadCount(nextTotal);
             }
             if (wsMessageMemberRefreshTimerRef.current) {
               clearTimeout(wsMessageMemberRefreshTimerRef.current);
@@ -1354,7 +1685,7 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
             }
             void refreshAgentAvatars();
             if (typeof frame.totalUnreadCount === 'number') {
-              setTotalUnreadCount(frame.totalUnreadCount);
+              setServerTotalUnreadCount(frame.totalUnreadCount);
             }
             return;
           }
@@ -1367,12 +1698,48 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
             return;
           }
 
-          if (frame.type === 'agents_updated') {
+          if (frame.type === 'agents_updated' || frame.type === 'agent_meta_updated') {
             if (typeof window !== 'undefined') {
+              window.dispatchEvent(new CustomEvent('friday:agents-updated', { detail: frame }));
               window.dispatchEvent(new CustomEvent('friday:agents-changed', { detail: frame }));
             }
             void refreshAgentAvatars({ force: true });
             void refreshMembers({ silent: true });
+            void refreshChannels();
+            return;
+          }
+
+          if (frame.type === 'tasks_updated') {
+            if (typeof window !== 'undefined') {
+              window.dispatchEvent(
+                new CustomEvent('friday:tasks-updated', {
+                  detail: { ...frame, nodeId: frame.nodeId },
+                }),
+              );
+            }
+            void refreshChannels();
+            void refreshMembers({ silent: true });
+            return;
+          }
+
+          if (frame.type === 'read_cursor_updated') {
+            const targetChannelId = frame.channelId?.trim();
+            const nextChannelUnread = typeof frame.channelUnreadCount === 'number'
+              ? frame.channelUnreadCount
+              : frame.unreadCount;
+            if (targetChannelId && typeof nextChannelUnread === 'number') {
+              setChannels((prev) =>
+                prev.map((ch) => (ch.id === targetChannelId ? { ...ch, unreadCount: nextChannelUnread } : ch)),
+              );
+            } else {
+              void refreshChannels();
+            }
+            const nextTotal = typeof frame.totalUnreadCount === 'number'
+              ? frame.totalUnreadCount
+              : frame.unreadCount;
+            if (typeof nextTotal === 'number') {
+              setServerTotalUnreadCount(nextTotal);
+            }
             return;
           }
 
@@ -1438,7 +1805,7 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
               ? frame.totalUnreadCount
               : frame.unreadCount;
             if (typeof nextTotal === 'number') {
-              setTotalUnreadCount(nextTotal);
+              setServerTotalUnreadCount(nextTotal);
             }
             if (wsMessageMemberRefreshTimerRef.current) {
               clearTimeout(wsMessageMemberRefreshTimerRef.current);
@@ -1469,7 +1836,7 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
               ? frame.totalUnreadCount
               : frame.unreadCount;
             if (typeof nextTotal === 'number') {
-              setTotalUnreadCount(nextTotal);
+              setServerTotalUnreadCount(nextTotal);
             }
             if (wsMessageMemberRefreshTimerRef.current) {
               clearTimeout(wsMessageMemberRefreshTimerRef.current);
@@ -1630,6 +1997,36 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
     });
     return changed ? next : channels;
   }, [agentAvatarIndex, channels]);
+
+  const effectiveMemberNodesForUnread = useMemo(
+    () => mergeChatNodeStatuses(memberNodes, nodesContext?.nodes),
+    [memberNodes, nodesContext?.nodes],
+  );
+  const offlineRemoteNodeIdsForUnread = useMemo(
+    () => buildOfflineRemoteNodeIdSet(effectiveMemberNodesForUnread, nodesContext?.nodes),
+    [effectiveMemberNodesForUnread, nodesContext?.nodes],
+  );
+
+  // B19: Global unread count strictly sums only visible (local + online node + non-hidden + non-archived) channels
+  // once channel summaries are loaded, preventing ghost badges from offline remote nodes.
+  const totalUnreadCount = useMemo(() => {
+    if (!hasLoadedChannels) {
+      return serverTotalUnreadCount;
+    }
+    return computeVisibleTotalUnreadCount({
+      channels: resolvedChannels,
+      offlineRemoteNodeIds: offlineRemoteNodeIdsForUnread,
+      hiddenMap,
+      agentAvatarIndex,
+    });
+  }, [
+    agentAvatarIndex,
+    hasLoadedChannels,
+    hiddenMap,
+    offlineRemoteNodeIdsForUnread,
+    resolvedChannels,
+    serverTotalUnreadCount,
+  ]);
 
   const activeChannel = useMemo(
     () => resolvedChannels.find((item) => item.id === activeChannelId) ?? resolvedChannels[0] ?? createDefaultGroupChannel(),

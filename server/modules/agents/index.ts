@@ -30,6 +30,7 @@ import {
   type AgentWorkspaceFileItem,
   type BootstrapNewAgentSessionOptions,
   type BootstrapNewAgentSessionResult,
+  type BorrowedAgentAssignedTasks,
   type BorrowedAgentProjectMembership,
   type CreateAgentInput,
   type CreateRoleTemplateInput,
@@ -96,6 +97,7 @@ export type {
   AgentWorkspaceFileItem,
   BootstrapNewAgentSessionOptions,
   BootstrapNewAgentSessionResult,
+  BorrowedAgentAssignedTasks,
   BorrowedAgentProjectMembership,
   CreateAgentInput,
   CreateRoleTemplateInput,
@@ -129,12 +131,14 @@ export function createAgentsModule(options: {
     | ((input: { projectId: string; agentId: string; agentName: string }) => void | Promise<void>)
     | null = null;
   let onAgentCreatedHandler: OnAgentCreatedHandler | null = null;
+  let onAgentMetaCreatedHandler: ((agent: AgentRecord) => void | Promise<void>) | null = null;
   let onAgentUpdatedHandler:
     | ((agent: AgentRecord, previous: WorkbenchAgentDbRecord) => void | Promise<void>)
     | null = null;
   let onAgentDeletedHandler:
     | ((deleted: WorkbenchAgentDbRecord) => void | Promise<void>)
     | null = null;
+  let onTasksMutatedHandler: ((event: { taskId?: string }) => void) | null = null;
   let selfNodeAliasesResolver: (() => ReadonlySet<string> | ReadonlyArray<string> | null | undefined) | null = null;
   let tasksServiceRef: AgentsMcpTasksService | null = null;
   const service = createAgentsService({
@@ -143,8 +147,10 @@ export function createAgentsModule(options: {
     getSelfNodeAliases: () => selfNodeAliasesResolver?.() ?? null,
     getOnProjectMemberBound: () => onProjectMemberBoundHandler,
     getOnAgentCreated: () => onAgentCreatedHandler,
+    getOnAgentMetaCreated: () => onAgentMetaCreatedHandler,
     getOnAgentUpdated: () => onAgentUpdatedHandler,
     getOnAgentDeleted: () => onAgentDeletedHandler,
+    getOnTasksMutated: () => onTasksMutatedHandler,
   });
   const router = createAgentsRouter(service);
   const mcpRouter = createAgentsMcpRouter({
@@ -174,6 +180,9 @@ export function createAgentsModule(options: {
     setOnAgentCreated: (handler: OnAgentCreatedHandler | null) => {
       onAgentCreatedHandler = handler;
     },
+    setOnAgentMetaCreated: (handler: ((agent: AgentRecord) => void | Promise<void>) | null) => {
+      onAgentMetaCreatedHandler = handler;
+    },
     setOnAgentUpdated: (
       handler: ((agent: AgentRecord, previous: WorkbenchAgentDbRecord) => void | Promise<void>) | null,
     ) => {
@@ -183,6 +192,9 @@ export function createAgentsModule(options: {
       handler: ((deleted: WorkbenchAgentDbRecord) => void | Promise<void>) | null,
     ) => {
       onAgentDeletedHandler = handler;
+    },
+    setOnTasksMutated: (handler: ((event: { taskId?: string }) => void) | null) => {
+      onTasksMutatedHandler = handler;
     },
     ensureStartupCoordinator: () => service.ensureStartupCoordinator(),
     syncExistingAgentsPokemonPersonas: () => service.syncExistingAgentsPokemonPersonas(),

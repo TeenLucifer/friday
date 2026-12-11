@@ -31,6 +31,7 @@ import {
   isProjectGroupChannel,
   resolveBusyChannelByMember,
   resolveChannelDisplay,
+  resolveChannelOwnerNodeId,
   resolveProjectChannelBadgeSeed,
   resolveProjectChannelTarget,
 } from '@/modules/group-chat/channelDisplay';
@@ -51,6 +52,7 @@ import {
   readAvatarPokemonId,
   readChannelAvatar,
 } from '@/modules/group-chat/GroupChatAvatar';
+import '@/modules/group-chat/groupChatMarkdown.css';
 import {
   getPokemonAvatarById,
   getPokemonAvatarForTask,
@@ -164,26 +166,6 @@ function writePersistedChatNodeExpandedMap(state: Record<string, boolean>): void
   } catch {
     // Ignore storage quota or restricted storage errors.
   }
-}
-
-function resolveChannelOwnerNodeId(channel: GroupChannelSummary): string {
-  if (isProjectGroupChannel(channel)) {
-    const target = resolveProjectChannelTarget(channel);
-    return normalizeNodeId(target?.nodeId ?? channel.projectNodeId);
-  }
-  const display = resolveChannelDisplay(channel);
-  const peer =
-    display.focusAgent
-    ?? display.primaryAgent
-    ?? channel.participants.find((participant) => participant.kind !== 'user');
-  if (peer?.nodeId) {
-    return normalizeNodeId(peer.nodeId);
-  }
-  const agentDmMatch = /^dm:agent:([^:]+):/.exec(channel.id);
-  if (agentDmMatch?.[1]) {
-    return normalizeNodeId(agentDmMatch[1]);
-  }
-  return normalizeNodeId(undefined);
 }
 
 function isEmptyUnreadDmChannel(channel: GroupChannelSummary): boolean {
@@ -683,12 +665,13 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
     const resolveMemberBusyDisplayName = (
       member: GroupMemberRecord,
       channel: GroupChannelSummary,
-    ): string => {
+    ): string | null => {
       const isOwner = member.role === 'owner' || member.taskId === COORDINATOR_TASK_ID;
       const memberNode = normalizeAvatarNodeId(member.nodeId);
       const authMeta = lookupAuthoritativeAgentMeta(
         {
           nodeId: memberNode,
+          agentId: member.agentId,
           taskId: isOwner ? COORDINATOR_TASK_ID : member.taskId,
           sessionId: member.sessionId,
         },
@@ -703,18 +686,23 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
       const matchedParticipant = channel.participants.find((p) => {
         if (p.kind === 'user') return false;
         if (normalizeAvatarNodeId(p.nodeId) !== memberNode) return false;
+        const pMeta = p as typeof p & { agentId?: string | null };
+        if (member.agentId?.trim() && pMeta.agentId?.trim()) {
+          return pMeta.agentId.trim() === member.agentId.trim();
+        }
         if (member.sessionId?.trim() && p.sessionId?.trim()) {
           return p.sessionId.trim().toLowerCase() === member.sessionId.trim().toLowerCase();
         }
         return Boolean(member.taskId && p.taskId === member.taskId);
       });
-      return (
+      const resolved =
         matchedParticipant?.label?.trim()
         || member.sessionLabel?.trim()
-        || member.taskTitle?.trim()
-        || member.taskId
-        || '成员'
-      );
+        || (member.agentId?.trim() ? (member.taskTitle?.trim() || member.taskId) : '');
+      if (!resolved) {
+        return null;
+      }
+      return resolved;
     };
 
     const findFallbackProjectChannel = (member: GroupMemberRecord): GroupChannelSummary | null => {
@@ -783,6 +771,7 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
 
       if (!targetChannel) continue;
       const displayName = resolveMemberBusyDisplayName(member, targetChannel);
+      if (!displayName) continue;
       const existing = result.get(targetChannel.id);
       if (existing) {
         if (!existing.includes(displayName)) {
@@ -1786,7 +1775,7 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
         />
       </div>
 
-      <div className="max-h-80 space-y-0.5 overflow-y-auto p-1.5">
+      <div className="friday-chat-channel-scroll max-h-80 space-y-0.5 overflow-y-auto overflow-x-hidden p-1.5 [scrollbar-gutter:stable]">
         {filteredCandidates.length === 0 ? (
           <div className="px-2 py-4 text-center text-[11px] text-muted-foreground">
             暂无可发起单聊的成员
@@ -1962,7 +1951,10 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
         </div>
       )}
 
-      <div className={`min-h-0 flex-1 space-y-2 overflow-y-auto px-2 pb-3 ${hideSearchBar ? 'pt-2' : ''}`}>
+      <div
+        data-testid="chat-channel-list-scroll"
+        className={`friday-chat-channel-scroll min-h-0 flex-1 space-y-2 overflow-y-auto overflow-x-hidden pb-3 pl-2 pr-1.5 [scrollbar-gutter:stable] ${hideSearchBar ? 'pt-2' : ''}`}
+      >
         {mainGroupChannel && (
           <div className="pb-0.5">
             {renderChannelItem(mainGroupChannel)}

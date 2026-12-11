@@ -91,6 +91,21 @@ function validateFilename(name: string): void {
   if (/^\.+$/.test(name)) {
     throw createFileTreeError('Filename cannot be only dots', 400, 'INVALID_FILENAME');
   }
+
+  if (/[ .]$/.test(name)) {
+    throw createFileTreeError('Filename cannot end with a space or period', 400, 'INVALID_FILENAME');
+  }
+}
+
+function validateRelativeFileSegments(relativePath: string): void {
+  const normalized = relativePath.replace(/^\.[\\/]/, '');
+  const segments = normalized.split(/[\\/]+/).filter((segment) => segment.length > 0);
+  if (segments.length === 0) {
+    throw createFileTreeError('Filename cannot be empty', 400, 'INVALID_FILENAME');
+  }
+  for (const segment of segments) {
+    validateFilename(segment);
+  }
 }
 
 export function isPathInsideRoot(
@@ -497,6 +512,10 @@ export function createFileTreeService(dependencies: FileTreeServiceDependencies)
       }
 
       const targetPath = validation.resolvedPath || resolvedInput;
+      const folderName = path.basename(targetPath);
+      if (folderName) {
+        validateFilename(folderName);
+      }
       try {
         await fileSystem.access(path.dirname(targetPath));
       } catch {
@@ -750,6 +769,7 @@ export function createFileTreeService(dependencies: FileTreeServiceDependencies)
         for (let fileIndex = 0; fileIndex < input.files.length; fileIndex += 1) {
           const file = input.files[fileIndex];
           const fileName = input.relativePaths[fileIndex] || file.originalName;
+          validateRelativeFileSegments(fileName);
           const destinationPath = path.join(resolvedTargetDirectory, fileName);
 
           try {

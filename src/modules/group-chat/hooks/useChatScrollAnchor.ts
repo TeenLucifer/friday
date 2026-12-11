@@ -164,7 +164,7 @@ export function useChatScrollAnchor({
       return;
     }
     const currentFirstId = messages[0]?.id ?? null;
-    if (currentFirstId !== null && anchor.prevFirstId !== null && currentFirstId < anchor.prevFirstId) {
+    if (currentFirstId !== null && anchor.prevFirstId !== null && currentFirstId !== anchor.prevFirstId) {
       const heightDelta = el.scrollHeight - anchor.prevScrollHeight;
       el.scrollTop = anchor.prevScrollTop + Math.max(0, heightDelta);
       markProgrammaticScroll(el);
@@ -301,6 +301,9 @@ export function useChatScrollAnchor({
 
   const handleMessageListPointerDown = useCallback(
     (event: ReactPointerEvent<HTMLDivElement>) => {
+      if (event.button !== 0) {
+        return;
+      }
       const target = event.target as HTMLElement | null;
       if (
         target

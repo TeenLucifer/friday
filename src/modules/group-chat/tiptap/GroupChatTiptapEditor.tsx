@@ -68,6 +68,8 @@ type GroupChatTiptapEditorProps = {
   /** Bumped externally when draft is restored (channel switch, send failure rollback, or clear). */
   syncVersion: number;
   placeholder: string;
+  /** Disables editing, paste/drop, mention insertion, and Enter submission (e.g. archived read-only project group). */
+  disabled?: boolean;
   mentionCandidates: MentionCandidate[];
   extractImageFiles: (transfer: DataTransfer | null | undefined) => File[];
   onDocChange: (doc: JSONContent, serialized: SerializedComposerDoc) => void;
@@ -100,6 +102,7 @@ export const GroupChatTiptapEditor = forwardRef<
     draft,
     syncVersion,
     placeholder,
+    disabled = false,
     mentionCandidates,
     extractImageFiles,
     onDocChange,
@@ -112,6 +115,7 @@ export const GroupChatTiptapEditor = forwardRef<
 ) {
   const candidatesRef = useRef<MentionCandidate[]>(mentionCandidates);
   const placeholderRef = useRef<string>(placeholder);
+  const disabledRef = useRef<boolean>(disabled);
   const extractImageFilesRef = useRef(extractImageFiles);
   const onDocChangeRef = useRef(onDocChange);
   const onSuggestionStateChangeRef = useRef(onSuggestionStateChange);
@@ -189,12 +193,14 @@ export const GroupChatTiptapEditor = forwardRef<
   const editor = useEditor({
     extensions,
     content: initialDocRef.current,
+    editable: !disabled,
     immediatelyRender: true,
     editorProps: {
       attributes: {
         'aria-label': '发送工作群消息',
         role: 'textbox',
         'aria-multiline': 'true',
+        'aria-disabled': disabled ? 'true' : 'false',
         'data-testid': 'group-chat-tiptap-editor',
         class:
           'friday-tiptap-editor max-h-[220px] min-h-[88px] w-full overflow-y-auto bg-transparent px-4 pb-2 pt-4 text-sm leading-relaxed text-foreground focus:outline-none',
@@ -209,6 +215,9 @@ export const GroupChatTiptapEditor = forwardRef<
           return false;
         },
         keydown: (view, event) => {
+          if (disabledRef.current) {
+            return false;
+          }
           // Protect CJK IME composition from premature submission or candidate selection.
           if (isComposingRef.current || event.isComposing || event.keyCode === 229) {
             return false;
@@ -249,6 +258,10 @@ export const GroupChatTiptapEditor = forwardRef<
           return false;
         },
         paste: (view, event) => {
+          if (disabledRef.current) {
+            event.preventDefault();
+            return true;
+          }
           const clipboard = event.clipboardData;
           const files = extractImageFilesRef.current(clipboard);
           if (files.length > 0) {
@@ -295,6 +308,10 @@ export const GroupChatTiptapEditor = forwardRef<
         },
       },
       handleDrop: (_view, event) => {
+        if (disabledRef.current) {
+          event.preventDefault();
+          return true;
+        }
         const files = extractImageFilesRef.current(event.dataTransfer);
         if (files.length > 0) {
           event.preventDefault();
@@ -321,6 +338,18 @@ export const GroupChatTiptapEditor = forwardRef<
       tiptapEditorsByDom.delete(dom);
     };
   }, [editor]);
+
+  // Sync disabled/read-only state onto ProseMirror editable flag and aria-disabled attribute.
+  useEffect(() => {
+    disabledRef.current = disabled;
+    if (!editor || editor.isDestroyed) return;
+    if (disabled) {
+      suggestionBridgeRef.current.close();
+      onSuggestionStateChangeRef.current(EMPTY_MENTION_SUGGESTION_STATE);
+    }
+    editor.setEditable(!disabled, false);
+    editor.view?.dom?.setAttribute('aria-disabled', disabled ? 'true' : 'false');
+  }, [disabled, editor]);
 
   // Update dynamic placeholder without recreating the editor instance.
   useEffect(() => {
@@ -356,7 +385,7 @@ export const GroupChatTiptapEditor = forwardRef<
         editor.commands.focus('end');
       },
       insertAtTrigger: () => {
-        if (!editor || editor.isDestroyed) return;
+        if (disabledRef.current || !editor || editor.isDestroyed) return;
         const { from } = editor.state.selection;
         const textBefore = editor.state.doc.textBetween(Math.max(0, from - 1), from, '\n', '\0');
         const needsLeadingSpace =
@@ -366,7 +395,7 @@ export const GroupChatTiptapEditor = forwardRef<
         editor.chain().focus().insertContent(prefix).run();
       },
       insertMentionAttrs: (attrs: FridayMentionAttrs) => {
-        if (!editor || editor.isDestroyed) return;
+        if (disabledRef.current || !editor || editor.isDestroyed) return;
         suggestionBridgeRef.current.close();
         const { from } = editor.state.selection;
         const textBefore = editor.state.doc.textBetween(Math.max(0, from - 1), from, '\n', '\0');

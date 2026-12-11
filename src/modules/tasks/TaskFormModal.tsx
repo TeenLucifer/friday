@@ -19,7 +19,12 @@ import {
   type BoardTaskStatus,
   type TaskAgentRecord,
 } from '@/modules/tasks/utils/taskBoardApi';
-import { COORDINATOR_TASK_ID, LOCAL_NODE_ID, normalizeNodeId } from '@/shared/nodeRouting';
+import {
+  COORDINATOR_TASK_ID,
+  isRemoteNodeId,
+  LOCAL_NODE_ID,
+  normalizeNodeId,
+} from '@/shared/nodeRouting';
 import { FridaySelect, PixelCloseIcon, type FridaySelectOption } from '@/shared/ui';
 import type {
   WorkbenchRepoInfo,
@@ -97,6 +102,15 @@ export default function TaskFormModal({
     const map = new Map<string, string | undefined>();
     for (const node of nodes) {
       map.set(normalizeNodeId(node.id), node.platform);
+    }
+    return map;
+  }, [nodes]);
+
+  const nodeNameById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const node of nodes) {
+      const label = node.displayName?.trim() || node.name?.trim() || node.id;
+      if (label) map.set(normalizeNodeId(node.id), label);
     }
     return map;
   }, [nodes]);
@@ -197,31 +211,44 @@ export default function TaskFormModal({
 
   const pmSelectOptions = useMemo<readonly FridaySelectOption[]>(() => {
     const sorted = [...activeAgents].sort(compareGroupedAgents);
+    const nameCounts = new Map<string, number>();
+    for (const agent of sorted) {
+      const key = agent.name.trim();
+      if (key) nameCounts.set(key, (nameCounts.get(key) ?? 0) + 1);
+    }
     return [
       { value: '', label: '暂不指定 PM' },
-      ...sorted.map((agent) => ({
-        value: makeMemberCompositeKey(agent.nodeId, agent.id),
-        label: agent.name,
-        icon: (
-          <PokemonAvatar
-            taskId={agent.id}
-            nodeId={agent.nodeId}
-            sessionId={agent.sessionId}
-            label={agent.name}
-            spec={resolvePokemonSpecById(agent.avatarPokemonId)}
-            size="xs"
-            boxClassName="h-4 w-4"
-          />
-        ),
-        group: formatAgentNodeGroup(
-          agent.nodeId,
-          agent.nodeName,
-          platformByNodeId.get(normalizeNodeId(agent.nodeId)),
-        ),
-        badge: agent.role?.trim() || (isFridayAgent(agent) ? '总控' : undefined),
-      })),
+      ...sorted.map((agent) => {
+        const normalizedNode = normalizeNodeId(agent.nodeId);
+        const resolvedNodeName = agent.nodeName?.trim() || nodeNameById.get(normalizedNode);
+        const isDuplicateName = (nameCounts.get(agent.name.trim()) ?? 0) > 1;
+        const displayLabel = isDuplicateName
+          ? `${agent.name} (${resolvedNodeName || (isRemoteNodeId(normalizedNode) ? normalizedNode : '本机')})`
+          : agent.name;
+        return {
+          value: makeMemberCompositeKey(agent.nodeId, agent.id),
+          label: displayLabel,
+          icon: (
+            <PokemonAvatar
+              taskId={agent.id}
+              nodeId={agent.nodeId}
+              sessionId={agent.sessionId}
+              label={agent.name}
+              spec={resolvePokemonSpecById(agent.avatarPokemonId)}
+              size="xs"
+              boxClassName="h-4 w-4"
+            />
+          ),
+          group: formatAgentNodeGroup(
+            agent.nodeId,
+            resolvedNodeName,
+            platformByNodeId.get(normalizedNode),
+          ),
+          badge: agent.role?.trim() || (isFridayAgent(agent) ? '总控' : undefined),
+        };
+      }),
     ];
-  }, [activeAgents, platformByNodeId]);
+  }, [activeAgents, nodeNameById, platformByNodeId]);
 
   const selectedParent = parentId
     ? selectableParents.find((candidate) => candidate.id === parentId) ?? null

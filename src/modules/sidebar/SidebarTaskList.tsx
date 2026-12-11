@@ -26,6 +26,7 @@ import {
   TaskDetailDrawer,
   TaskFormModal,
   useTasks,
+  type BoardTaskStatus,
   type NodeTaskSnapshot,
   type ProjectContextTarget,
   type ProjectPendingConfirmAction,
@@ -52,7 +53,6 @@ import type {
   ProjectSession,
   WorkbenchNodeInfo,
   WorkbenchTask,
-  WorkbenchTaskStatus,
 } from '@/shared/types';
 
 export const SIDEBAR_PROJECT_NODE_EXPANDED_STORAGE_KEY = 'friday:sidebar-project-node-expanded';
@@ -136,13 +136,18 @@ const EMPTY_NODE_SNAPSHOT: NodeTaskSnapshot = {
   isOffline: false,
 };
 
-const STATUS_LABEL: Record<WorkbenchTaskStatus, string> = {
+const STATUS_LABEL: Record<BoardTaskStatus, string> = {
+  todo: '待办',
   in_progress: '进行中',
+  in_review: '待验收',
   done: '已完成',
   archived: '已归档',
 };
 
-function normalizeTaskStatus(status: unknown): WorkbenchTaskStatus {
+function normalizeTaskStatus(status: unknown): BoardTaskStatus {
+  if (status === 'todo') return 'todo';
+  if (status === 'in_progress') return 'in_progress';
+  if (status === 'in_review') return 'in_review';
   if (status === 'done') return 'done';
   if (status === 'archived') return 'archived';
   return 'in_progress';
@@ -756,7 +761,7 @@ export default function SidebarTaskList({
           )}
           <span
             className={`min-w-0 flex-1 truncate text-xs ${
-              safeStatus !== 'in_progress' && !isSelected
+              (safeStatus === 'done' || safeStatus === 'archived') && !isSelected
                 ? 'font-medium text-muted-foreground'
                 : 'font-medium text-foreground'
             }`}

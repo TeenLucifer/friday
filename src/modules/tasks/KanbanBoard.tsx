@@ -133,7 +133,9 @@ function ProjectCapsuleCard({
 }: ProjectCapsuleCardProps) {
   const doneSubtasks = subtasks.filter((child) => normalizeBoardTaskStatus(child.status) === 'done').length;
   const activeMembers = (task.members ?? []).filter((member) => !member.unboundAt);
-  const assigneeAgent = task.assigneeAgentId ? lookupAgent(task.assigneeAgentId, taskNodeId) : undefined;
+  const assigneeAgent = task.assigneeAgentId
+    ? lookupAgent(task.assigneeAgentId, task.assigneeNodeId || taskNodeId)
+    : undefined;
   const customAvatar = readTaskAvatar(task);
   const statusMeta = PROJECT_STATUS_META[effectiveStatus] ?? PROJECT_STATUS_META.in_progress;
 

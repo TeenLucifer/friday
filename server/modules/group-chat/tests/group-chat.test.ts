@@ -688,8 +688,10 @@ describe('group-chat MCP Streamable HTTP /mcp/group & REST multi-channel routes'
       const parsedMembers = JSON.parse(membersResp.result.content[0].text);
       const memberIds = parsedMembers.members.map((m: { memberId: string }) => m.memberId);
       assert.ok(memberIds.includes('local:task-mcp:sess-mcp-1'));
-      assert.ok(memberIds.includes('local:task-mcp:pty:pty-mcp-unbound'));
-      assert.ok(memberIds.includes('local:task-done-alive:sess-done-live'));
+      // B05/B08: unbound bare-taskId PTYs without agentId and archived agents with residual PTYs
+      // must NEVER surface as ghost members in `list_group_members`.
+      assert.equal(memberIds.includes('local:task-mcp:pty:pty-mcp-unbound'), false);
+      assert.equal(memberIds.includes('local:task-done-alive:sess-done-live'), false);
       assert.equal(memberIds.includes('local:task-done-quiet:sess-done-1'), false);
 
       const restMembersRes = await fetch(`${baseUrl}/api/group/members?scope=local&includeDone=true`, {
@@ -6999,7 +7001,11 @@ describe('peer-equal multi-machine Fridays & strict structured mention contract'
       const snapshot = await service.listLocalMembers({ includeDone: true });
       const memberSessionIds = snapshot.members.map((m) => m.sessionId);
       assert.ok(memberSessionIds.includes('sess-fri-high'), 'active agent must be listed');
-      assert.ok(memberSessionIds.includes('sess-fri-fast'), 'archived agent with live PTY must still be listed');
+      assert.equal(
+        memberSessionIds.includes('sess-fri-fast'),
+        false,
+        'B08: archived agent must be excluded even if a residual live PTY still exists',
+      );
       assert.equal(
         memberSessionIds.includes('sess-fri-medium'),
         false,

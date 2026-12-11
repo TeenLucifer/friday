@@ -437,12 +437,25 @@ export function createDeliveryConfirmationManager(dependencies: DeliveryConfirma
     };
 
     const runInjectionWaitPoll = (): void => {
-      const outcome = evaluateDeliveryConfirmation(conf);
-      if (outcome.status === 'confirmed' || outcome.status === 'aborted') {
+      if (conf.turnIdleObserved || hasTargetRepliedAfterDispatch(conf)) {
         completeDeliveryConfirmation(conf);
         return;
       }
-      if (outcome.status === 'pending_injection') {
+
+      const snapshot = resolveDeliverySnapshot(conf);
+      if (
+        !snapshot
+        || !snapshot.alive
+        || snapshot.state === 'exited'
+        || snapshot.externalLockDetected
+        || snapshot.state === 'external_locked'
+        || snapshot.userTypingActive
+      ) {
+        completeDeliveryConfirmation(conf);
+        return;
+      }
+
+      if (snapshot.pendingInjection === true) {
         if (now() - conf.injectionWaitStartedAt >= deliveryInjectionMaxWaitMs) {
           console.warn(
             `[WARN] GroupChat delivery confirmation timed out waiting for injection to complete taskId=${conf.taskId} provider=${conf.provider} sessionId=${conf.sessionId ?? '-'} ptyKey=${conf.ptyKey ?? '-'} channelId=${conf.channelId}`,
@@ -454,12 +467,27 @@ export function createDeliveryConfirmationManager(dependencies: DeliveryConfirma
         return;
       }
 
-      // Injection finished (`pendingInjection === false`): start Stage 1 confirmation window now.
-      const completedAtMs = outcome.snapshot.lastInjectionCompletedAt
-        ? Date.parse(outcome.snapshot.lastInjectionCompletedAt)
+      // Injection finished (`pendingInjection === false`): advance dispatch timestamp and
+      // re-anchor Claude's startup status baseline BEFORE evaluating activity so cold-start
+      // boot-time `idle` status files cannot falsely short-circuit Stage 1 confirmation.
+      const completedAtMs = snapshot.lastInjectionCompletedAt
+        ? Date.parse(snapshot.lastInjectionCompletedAt)
         : Number.NaN;
       if (Number.isFinite(completedAtMs) && completedAtMs > conf.dispatchedAt) {
         conf.dispatchedAt = completedAtMs;
+      }
+      if (
+        typeof snapshot.claudeStatusUpdatedAt === 'number'
+        && Number.isFinite(snapshot.claudeStatusUpdatedAt)
+        && snapshot.claudeStatusUpdatedAt <= conf.dispatchedAt
+      ) {
+        conf.baselineClaudeStatusUpdatedAt = snapshot.claudeStatusUpdatedAt;
+      }
+
+      const outcome = evaluateDeliveryConfirmation(conf);
+      if (outcome.status === 'confirmed' || outcome.status === 'aborted') {
+        completeDeliveryConfirmation(conf);
+        return;
       }
       conf.stage = 'awaiting_confirm';
       scheduleStep(deliveryConfirmDelayMs, runStage1ConfirmCheck);

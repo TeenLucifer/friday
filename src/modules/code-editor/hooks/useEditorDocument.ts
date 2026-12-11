@@ -3,12 +3,45 @@ import { useTranslation } from 'react-i18next';
 
 import { api, readApiJson } from '@/shared/api';
 import { useFileSystemWatch } from '@/shared/hooks/useFileSystemWatch';
-import { isRemoteNodeId } from '@/shared/nodeRouting';
+import { isRemoteNodeId, normalizeNodeId } from '@/shared/nodeRouting';
 import type { CodeEditorFile } from '@/shared/types';
+
+type WorkbenchFileRenamedDetail = {
+  nodeId?: string;
+  oldPath?: string;
+  newPath?: string;
+  newName?: string;
+  type?: 'file' | 'directory';
+};
 
 const NO_DIRECTORIES: string[] = [];
 const normalize = (path: string) => path.replace(/\\/g, '/').toLowerCase();
-const keyOf = (file: CodeEditorFile) => `${file.nodeId ?? 'local'}:${file.projectId}:${normalize(file.path)}`;
+const keyOf = (file: CodeEditorFile) => `${normalizeNodeId(file.nodeId)}:${file.projectId}:${normalize(file.path)}`;
+
+function remapPathForRename(
+  currentPath: string,
+  oldPath: string,
+  newPath: string,
+  type: 'file' | 'directory',
+): string | null {
+  if (!currentPath || !oldPath || !newPath) return null;
+  const normCurrent = currentPath.replace(/\\/g, '/').replace(/\/+$/, '');
+  const normOld = oldPath.replace(/\\/g, '/').replace(/\/+$/, '');
+  const normNew = newPath.replace(/\\/g, '/').replace(/\/+$/, '');
+  const caseInsensitive = /^[a-z]:|^\/\//i.test(normCurrent) || /^[a-z]:|^\/\//i.test(normOld);
+  const cmpCurrent = caseInsensitive ? normCurrent.toLowerCase() : normCurrent;
+  const cmpOld = caseInsensitive ? normOld.toLowerCase() : normOld;
+  const preserveSeparator = (mapped: string) =>
+    currentPath.includes('\\') && !currentPath.includes('/') ? mapped.replace(/\//g, '\\') : mapped;
+
+  if (cmpCurrent === cmpOld) {
+    return preserveSeparator(normNew);
+  }
+  if (type === 'directory' && cmpCurrent.startsWith(`${cmpOld}/`)) {
+    return preserveSeparator(`${normNew}${normCurrent.slice(normOld.length)}`);
+  }
+  return null;
+}
 const kindOf = (name: string) => /\.(png|jpe?g|gif|webp|svg|bmp|avif|ico)$/i.test(name) ? 'image' as const
   : /\.(mp4|webm|mov|ogv)$/i.test(name) ? 'video' as const
     : /\.(mp3|wav|ogg|m4a|flac)$/i.test(name) ? 'audio' as const
@@ -32,7 +65,9 @@ export function useEditorDocument(requestedFile: CodeEditorFile) {
   });
   const current = useRef(document);
   const generation = useRef(0);
-  const seenRequest = useRef('');
+  // Tracks the requestedFile keys already bound to the active document (both pre-rename and post-rename keys)
+  // so re-renders with either the old or updated prop never reload disk content over unsaved edits.
+  const seenRequestKeys = useRef<Set<string>>(new Set());
   useEffect(() => { current.current = document; }, [document]);
 
   const load = useCallback(async (file: CodeEditorFile, background = false) => {
@@ -85,19 +120,53 @@ export function useEditorDocument(requestedFile: CodeEditorFile) {
 
   useEffect(() => {
     const key = keyOf(requestedFile);
-    if (seenRequest.current === key) return;
-    seenRequest.current = key;
+    if (seenRequestKeys.current.has(key)) return;
+    seenRequestKeys.current = new Set([key]);
     void load(requestedFile);
   }, [requestedFile, load]);
 
   useEffect(() => () => {
     generation.current++;
-    seenRequest.current = '';
+    seenRequestKeys.current.clear();
   }, []);
 
   useEffect(() => () => {
     if (document.mediaUrl) URL.revokeObjectURL(document.mediaUrl);
   }, [document.mediaUrl]);
+
+  // Keep open editor file path/name synchronized when renamed from the file tree so Save never resurrects the old path.
+  useEffect(() => {
+    const handleFileRenamed = (event: Event) => {
+      const detail = (event as CustomEvent<WorkbenchFileRenamedDetail | undefined>).detail;
+      if (!detail?.oldPath || !detail?.newPath) return;
+      const active = current.current;
+      if (normalizeNodeId(detail.nodeId) !== normalizeNodeId(active.file.nodeId)) return;
+      const nextPath = remapPathForRename(
+        active.file.path,
+        detail.oldPath,
+        detail.newPath,
+        detail.type === 'directory' ? 'directory' : 'file',
+      );
+      if (!nextPath || nextPath === active.file.path) return;
+      const nextName = nextPath.replace(/\\/g, '/').split('/').pop() || active.file.name;
+      const nextFile: CodeEditorFile = {
+        ...active.file,
+        path: nextPath,
+        name: nextName,
+      };
+      seenRequestKeys.current.add(keyOf(active.file));
+      seenRequestKeys.current.add(keyOf(nextFile));
+      const nextDoc = { ...active, file: nextFile, kind: kindOf(nextName) };
+      current.current = nextDoc;
+      setDocument((previous) => ({
+        ...previous,
+        file: nextFile,
+        kind: kindOf(nextName),
+      }));
+    };
+    window.addEventListener('workbench:file-renamed', handleFileRenamed);
+    return () => window.removeEventListener('workbench:file-renamed', handleFileRenamed);
+  }, []);
 
   const changed = useCallback((paths: string[]) => {
     const active = current.current;

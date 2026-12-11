@@ -391,7 +391,7 @@ function BubbleAssetImage({
           displayName: item.displayName,
         })
       }
-      className="group relative block overflow-hidden rounded-lg border border-border/55 bg-background/70 shadow-sm transition-all hover:border-primary/50 hover:shadow-md"
+      className="group relative block shrink-0 overflow-hidden rounded-lg border border-border/55 bg-background/70 shadow-sm transition-all hover:border-primary/50 hover:shadow-md"
     >
       <img
         src={blobUrl}
@@ -400,8 +400,8 @@ function BubbleAssetImage({
         decoding="async"
         className={
           single
-            ? 'max-h-64 max-w-[320px] rounded-lg object-cover transition-transform duration-150 group-hover:scale-[1.01]'
-            : 'h-28 w-28 object-cover transition-transform duration-150 group-hover:scale-[1.03] sm:h-32 sm:w-32'
+            ? 'max-h-64 max-w-[min(320px,100%)] rounded-lg object-cover transition-transform duration-150 group-hover:scale-[1.01]'
+            : 'h-20 w-20 object-cover transition-transform duration-150 group-hover:scale-[1.03] sm:h-28 sm:w-28 md:h-32 md:w-32'
         }
       />
     </button>

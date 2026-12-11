@@ -166,6 +166,7 @@ CREATE TABLE IF NOT EXISTS group_messages (
     agent_id TEXT,
     session_id TEXT,
     provider TEXT,
+    avatar_pokemon_id INTEGER,
     kind TEXT NOT NULL CHECK (kind IN ('report', 'chat', 'system_fallback')),
     background TEXT,
     conclusion TEXT,
@@ -178,6 +179,7 @@ CREATE TABLE IF NOT EXISTS group_messages (
 );
 CREATE INDEX IF NOT EXISTS idx_group_messages_created ON group_messages(id DESC);
 CREATE INDEX IF NOT EXISTS idx_group_messages_task_session ON group_messages(task_id, session_id, id DESC);
+-- NOTE: idx_group_messages_channel_id and idx_group_messages_channel_timeline are created in migrations after upgrading legacy group_messages tables.
 `;
 
 /** Database initialization and migrations create per-reader monotonic read cursors for group chat. */
@@ -203,6 +205,7 @@ CREATE TABLE IF NOT EXISTS workbench_tasks (
     avatar TEXT,
     avatar_pokemon_id INTEGER,
     assignee_agent_id TEXT,
+    assignee_node_id TEXT,
     task_dir TEXT NOT NULL DEFAULT '',
     created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,

@@ -208,6 +208,22 @@ function AgentDetailDrawerContent({
   } | null>(null);
 
   const nodeId = normalizeNodeId(agent.nodeId);
+  const liveAgentFromContext = useMemo(() => {
+    if (!agentsCtx?.agents || agentsCtx.agents.length === 0) return null;
+    return (
+      agentsCtx.agents.find(
+        (candidate) => candidate.id === agent.id && normalizeNodeId(candidate.nodeId) === nodeId,
+      ) ?? null
+    );
+  }, [agent.id, agentsCtx?.agents, nodeId]);
+
+  // If the viewed agent was permanently deleted elsewhere (e.g. from another node), close the stale drawer immediately.
+  useEffect(() => {
+    if (!agentsCtx || agentsCtx.isLoading || agentsCtx.agents.length === 0) return;
+    if (!liveAgentFromContext) {
+      onClose();
+    }
+  }, [agentsCtx, liveAgentFromContext, onClose]);
 
   // Close on Escape key (yield to nested evolution or Pokémon picker modal when open).
   useEffect(() => {
@@ -220,30 +236,42 @@ function AgentDetailDrawerContent({
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [evolutionModal, onClose, pokemonPickerOpen]);
 
-  // Silently refresh full profile (`projects`, `archivedProjects`) whenever drawer opens.
+  // Silently refresh full profile (`projects`, `archivedProjects`) on drawer open and on live `friday:agents-updated` pushes.
   useEffect(() => {
     let cancelled = false;
-    void fetchAgentProfile(agent.id, nodeId)
-      .then((profile) => {
-        if (!cancelled && profile) {
-          setFetchedProfile(profile);
-        }
-      })
-      .catch(() => {
-        // Keep displaying the list-provided agent record gracefully.
-      })
-      .finally(() => {
-        if (!cancelled) setLoadingProfile(false);
-      });
+    const reloadProfile = () => {
+      void fetchAgentProfile(agent.id, nodeId)
+        .then((profile) => {
+          if (cancelled) return;
+          if (profile) {
+            setFetchedProfile(profile);
+          }
+        })
+        .catch(() => {
+          // Keep displaying the list-provided agent record gracefully.
+        })
+        .finally(() => {
+          if (!cancelled) setLoadingProfile(false);
+        });
+    };
+    reloadProfile();
+    const handleAgentsUpdated = () => {
+      reloadProfile();
+    };
+    window.addEventListener('friday:agents-updated', handleAgentsUpdated);
+    window.addEventListener('friday:agents-changed', handleAgentsUpdated);
     return () => {
       cancelled = true;
+      window.removeEventListener('friday:agents-updated', handleAgentsUpdated);
+      window.removeEventListener('friday:agents-changed', handleAgentsUpdated);
     };
   }, [agent.id, nodeId]);
 
-  // Merge passed-in agent fields with fetched full profile (preserving immediate rendering while refreshing).
-  // Defensively preserve the authoritative remote `nodeId` / `nodeName` and normalize proxied `'local'` project IDs.
+  // Merge passed-in/live AgentsContext fields with fetched full profile (preserving immediate rendering while refreshing).
+  // Authoritative live fields from AgentsContext take precedence over older fetchedProfile snapshots.
   const displayAgent = useMemo<AgentFullProfileRecord>(() => {
-    const base = asFullAgentProfile(agent);
+    const effectiveAgent = liveAgentFromContext ?? agent;
+    const base = asFullAgentProfile(effectiveAgent);
     if (!fetchedProfile) {
       return {
         ...base,
@@ -254,6 +282,26 @@ function AgentDetailDrawerContent({
     return {
       ...base,
       ...normalizedFetched,
+      ...(liveAgentFromContext
+        ? {
+            name: liveAgentFromContext.name,
+            role: liveAgentFromContext.role,
+            status: liveAgentFromContext.status,
+            avatarPokemonId: liveAgentFromContext.avatarPokemonId,
+            sessionId: liveAgentFromContext.sessionId,
+            alive: liveAgentFromContext.alive,
+            busy: liveAgentFromContext.busy,
+            expTokens: liveAgentFromContext.expTokens,
+            exp: liveAgentFromContext.exp,
+            level: liveAgentFromContext.level,
+            currentLevelExp: liveAgentFromContext.currentLevelExp,
+            nextLevelExp: liveAgentFromContext.nextLevelExp,
+            levelProgressPct: liveAgentFromContext.levelProgressPct,
+            isMaxLevel: liveAgentFromContext.isMaxLevel,
+            everstone: liveAgentFromContext.everstone,
+            availableEvolutions: liveAgentFromContext.availableEvolutions,
+          }
+        : {}),
       nodeId,
       nodeName: normalizedFetched.nodeName || base.nodeName,
       projects: mergeRemoteProjectLists(normalizedFetched.projects, base.projects, nodeId),
@@ -264,7 +312,7 @@ function AgentDetailDrawerContent({
       ),
       assignedTasks: normalizedFetched.assignedTasks ?? base.assignedTasks,
     };
-  }, [agent, fetchedProfile, nodeId]);
+  }, [agent, fetchedProfile, liveAgentFromContext, nodeId]);
 
   const progression = useMemo(() => resolveAgentProgression(displayAgent), [displayAgent]);
 

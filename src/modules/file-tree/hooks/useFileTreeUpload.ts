@@ -10,6 +10,8 @@ import { MAX_FILE_UPLOAD_SIZE_BYTES, MAX_FILE_UPLOAD_SIZE_LABEL } from '@/shared
 type UseFileTreeUploadOptions = {
   selectedProject: Project | null;
   nodeId?: string;
+  /** True backend root directory of `selectedProject.projectId` (differs from `fullPath` for sub-repos). */
+  uploadRootPath?: string;
   onRefresh: () => void;
   showToast: (message: string, type: 'success' | 'error') => void;
 };
@@ -241,6 +243,7 @@ const collectDroppedFiles = async (dataTransfer: DataTransfer) => {
 export const useFileTreeUpload = ({
   selectedProject,
   nodeId,
+  uploadRootPath,
   onRefresh,
   showToast,
 }: UseFileTreeUploadOptions) => {
@@ -322,10 +325,15 @@ export const useFileTreeUpload = ({
       let latestProgress = 0;
 
       try {
-        // The upload API uses an empty target for the project root; absolute root paths are not child paths.
-        const root = (targetProject.fullPath || targetProject.path || '').replace(/\\/g, '/').replace(/\/$/, '');
+        // The upload API uses an empty target ONLY for the owning projectId's true root directory;
+        // sub-repos sharing an ancestor/workbench projectId must preserve their absolute targetPath.
+        const rawRoot = uploadRootPath !== undefined
+          ? uploadRootPath
+          : (targetProject.fullPath || targetProject.path || '');
+        const root = rawRoot.replace(/\\/g, '/').replace(/\/$/, '');
         const destination = targetPath.replace(/\\/g, '/').replace(/\/$/, '');
-        const sameRoot = /^[a-z]:|^\/\//i.test(root) ? root.toLowerCase() === destination.toLowerCase() : root === destination;
+        const sameRoot = Boolean(root)
+          && (/^[a-z]:|^\/\//i.test(root) ? root.toLowerCase() === destination.toLowerCase() : root === destination);
         const response = await uploadFormDataWithProgress(
           targetProject.projectId,
           buildUploadFormData(files, sameRoot ? '' : targetPath),
@@ -375,6 +383,7 @@ export const useFileTreeUpload = ({
       selectedProject,
       setUploadError,
       showToast,
+      uploadRootPath,
     ],
   );
 

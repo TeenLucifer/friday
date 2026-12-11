@@ -23,6 +23,7 @@ type TaskRow = {
   avatar?: string | null;
   avatar_pokemon_id: number | null;
   assignee_agent_id?: string | null;
+  assignee_node_id?: string | null;
   task_dir: string;
   created_at: string;
   updated_at: string;
@@ -63,6 +64,7 @@ export type CreateWorkbenchTaskDbInput = {
   avatar?: string | null;
   avatarPokemonId?: number | null;
   assigneeAgentId?: string | null;
+  assigneeNodeId?: string | null;
   taskDir: string;
   repos?: string[];
   checklistItems?: Array<{ text: string; done?: boolean; sortOrder?: number }>;
@@ -81,6 +83,7 @@ export type UpdateWorkbenchTaskDbPatch = {
   avatar?: string | null;
   avatarPokemonId?: number | null;
   assigneeAgentId?: string | null;
+  assigneeNodeId?: string | null;
   taskDir?: string;
   repos?: string[];
   updatedAt?: string;
@@ -92,6 +95,7 @@ export type ListWorkbenchTasksDbOptions = {
   status?: WorkbenchTaskStatus;
   parentId?: string | null;
   assigneeAgentId?: string;
+  assigneeNodeId?: string;
   query?: string;
 };
 
@@ -118,6 +122,9 @@ function hydrateTaskRow(
     avatar: row.avatar ?? null,
     avatarPokemonId: row.avatar_pokemon_id ?? null,
     assigneeAgentId: row.assignee_agent_id ?? null,
+    assigneeNodeId: row.assignee_agent_id
+      ? (row.assignee_node_id?.trim() || row.node_id)
+      : null,
     taskDir: row.task_dir,
     repos,
     sessions: [],
@@ -129,7 +136,7 @@ function hydrateTaskRow(
   };
 }
 
-const tasksAvatarColumnCache = new WeakMap<Database, boolean>();
+const tasksColumnsCache = new WeakMap<Database, Set<string>>();
 const SQLITE_IN_CHUNK_SIZE = 500;
 
 /**
@@ -137,16 +144,19 @@ const SQLITE_IN_CHUNK_SIZE = 500;
  * `workbench_task_checklist`, and `workbench_task_artifacts`.
  */
 export function createWorkbenchTasksRepository(resolveDb: () => Database = getConnection) {
-  const hasAvatarColumn = (db: Database): boolean => {
-    const cached = tasksAvatarColumnCache.get(db);
-    if (cached === true) return true;
+  const getTaskColumns = (db: Database): Set<string> => {
+    const cached = tasksColumnsCache.get(db);
+    if (cached && cached.has('avatar') && cached.has('assignee_node_id')) return cached;
     const cols = db.prepare('PRAGMA table_info(workbench_tasks)').all() as Array<{ name: string }>;
-    const exists = cols.some((col) => col.name === 'avatar');
-    if (exists) {
-      tasksAvatarColumnCache.set(db, true);
+    const set = new Set(cols.map((col) => col.name));
+    if (set.has('avatar') && set.has('assignee_node_id')) {
+      tasksColumnsCache.set(db, set);
     }
-    return exists;
+    return set;
   };
+
+  const hasAvatarColumn = (db: Database): boolean => getTaskColumns(db).has('avatar');
+  const hasAssigneeNodeIdColumn = (db: Database): boolean => getTaskColumns(db).has('assignee_node_id');
 
   const queryChildTableForTasks = <T>(
     db: Database,
@@ -306,6 +316,16 @@ export function createWorkbenchTasksRepository(resolveDb: () => Database = getCo
       params.push(options.assigneeAgentId.trim());
     }
 
+    if (options.assigneeNodeId?.trim()) {
+      if (hasAssigneeNodeIdColumn(db)) {
+        clauses.push("COALESCE(NULLIF(TRIM(assignee_node_id), ''), node_id) = ?");
+        params.push(options.assigneeNodeId.trim());
+      } else {
+        clauses.push('node_id = ?');
+        params.push(options.assigneeNodeId.trim());
+      }
+    }
+
     if (options.query?.trim()) {
       const pattern = `%${options.query.trim().toLowerCase()}%`;
       clauses.push('(lower(id) LIKE ? OR lower(title) LIKE ? OR lower(description) LIKE ?)');
@@ -349,51 +369,50 @@ export function createWorkbenchTasksRepository(resolveDb: () => Database = getCo
     const createdAt = input.createdAt?.trim() || nowIso;
     const updatedAt = input.updatedAt?.trim() || createdAt;
 
+    const cleanAssigneeAgentId = input.assigneeAgentId?.trim() || null;
+    const cleanAssigneeNodeId = cleanAssigneeAgentId
+      ? (input.assigneeNodeId?.trim() || nId)
+      : null;
+
     const runTx = db.transaction(() => {
-      if (hasAvatarColumn(db)) {
-        db.prepare(`
-          INSERT INTO workbench_tasks (
-            node_id, id, title, parent_id, status, priority, sort_order,
-            description, avatar, avatar_pokemon_id, assignee_agent_id, task_dir, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        `).run(
-          nId,
-          input.id,
-          input.title,
-          input.parentId?.trim() || null,
-          input.status ?? 'in_progress',
-          input.priority ?? 'medium',
-          input.sortOrder ?? 0,
-          input.description ?? '',
-          input.avatar ?? null,
-          input.avatarPokemonId ?? null,
-          input.assigneeAgentId?.trim() || null,
-          input.taskDir,
-          createdAt,
-          updatedAt,
-        );
-      } else {
-        db.prepare(`
-          INSERT INTO workbench_tasks (
-            node_id, id, title, parent_id, status, priority, sort_order,
-            description, avatar_pokemon_id, assignee_agent_id, task_dir, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        `).run(
-          nId,
-          input.id,
-          input.title,
-          input.parentId?.trim() || null,
-          input.status ?? 'in_progress',
-          input.priority ?? 'medium',
-          input.sortOrder ?? 0,
-          input.description ?? '',
-          input.avatarPokemonId ?? null,
-          input.assigneeAgentId?.trim() || null,
-          input.taskDir,
-          createdAt,
-          updatedAt,
-        );
-      }
+      const withAvatar = hasAvatarColumn(db);
+      const withAssigneeNode = hasAssigneeNodeIdColumn(db);
+      const cols = [
+        'node_id',
+        'id',
+        'title',
+        'parent_id',
+        'status',
+        'priority',
+        'sort_order',
+        'description',
+        ...(withAvatar ? ['avatar'] : []),
+        'avatar_pokemon_id',
+        'assignee_agent_id',
+        ...(withAssigneeNode ? ['assignee_node_id'] : []),
+        'task_dir',
+        'created_at',
+        'updated_at',
+      ];
+      const vals: unknown[] = [
+        nId,
+        input.id,
+        input.title,
+        input.parentId?.trim() || null,
+        input.status ?? 'in_progress',
+        input.priority ?? 'medium',
+        input.sortOrder ?? 0,
+        input.description ?? '',
+        ...(withAvatar ? [input.avatar ?? null] : []),
+        input.avatarPokemonId ?? null,
+        cleanAssigneeAgentId,
+        ...(withAssigneeNode ? [cleanAssigneeNodeId] : []),
+        input.taskDir,
+        createdAt,
+        updatedAt,
+      ];
+      const placeholders = cols.map(() => '?').join(', ');
+      db.prepare(`INSERT INTO workbench_tasks (${cols.join(', ')}) VALUES (${placeholders})`).run(...vals);
 
       if (input.repos && input.repos.length > 0) {
         replaceRepos(db, nId, input.id, input.repos);
@@ -444,70 +463,51 @@ export function createWorkbenchTasksRepository(resolveDb: () => Database = getCo
     if (!existing) return null;
 
     const updatedAt = patch.updatedAt?.trim() || new Date().toISOString();
+    const nextAssigneeAgentId = patch.assigneeAgentId !== undefined
+      ? (patch.assigneeAgentId?.trim() || null)
+      : (existing.assignee_agent_id ?? null);
+    const nextAssigneeNodeId = !nextAssigneeAgentId
+      ? null
+      : patch.assigneeNodeId !== undefined
+        ? (patch.assigneeNodeId?.trim() || nId)
+        : (patch.assigneeAgentId !== undefined && nextAssigneeAgentId !== (existing.assignee_agent_id ?? null))
+          ? nId
+          : (existing.assignee_node_id?.trim() || nId);
+
     const runTx = db.transaction(() => {
-      if (hasAvatarColumn(db)) {
-        db.prepare(`
-          UPDATE workbench_tasks
-          SET title = ?,
-              parent_id = ?,
-              status = ?,
-              priority = ?,
-              sort_order = ?,
-              description = ?,
-              avatar = ?,
-              avatar_pokemon_id = ?,
-              assignee_agent_id = ?,
-              task_dir = ?,
-              updated_at = ?
-          WHERE node_id = ? AND id = ?
-        `).run(
-          patch.title !== undefined ? patch.title : existing.title,
-          patch.parentId !== undefined ? (patch.parentId?.trim() || null) : existing.parent_id,
-          patch.status !== undefined ? patch.status : existing.status,
-          patch.priority !== undefined ? patch.priority : existing.priority,
-          patch.sortOrder !== undefined ? patch.sortOrder : existing.sort_order,
-          patch.description !== undefined ? patch.description : existing.description,
-          patch.avatar !== undefined ? (patch.avatar ?? null) : (existing.avatar ?? null),
-          patch.avatarPokemonId !== undefined ? patch.avatarPokemonId : existing.avatar_pokemon_id,
-          patch.assigneeAgentId !== undefined
-            ? (patch.assigneeAgentId?.trim() || null)
-            : (existing.assignee_agent_id ?? null),
-          patch.taskDir !== undefined ? patch.taskDir : existing.task_dir,
-          updatedAt,
-          nId,
-          id,
-        );
-      } else {
-        db.prepare(`
-          UPDATE workbench_tasks
-          SET title = ?,
-              parent_id = ?,
-              status = ?,
-              priority = ?,
-              sort_order = ?,
-              description = ?,
-              avatar_pokemon_id = ?,
-              assignee_agent_id = ?,
-              task_dir = ?,
-              updated_at = ?
-          WHERE node_id = ? AND id = ?
-        `).run(
-          patch.title !== undefined ? patch.title : existing.title,
-          patch.parentId !== undefined ? (patch.parentId?.trim() || null) : existing.parent_id,
-          patch.status !== undefined ? patch.status : existing.status,
-          patch.priority !== undefined ? patch.priority : existing.priority,
-          patch.sortOrder !== undefined ? patch.sortOrder : existing.sort_order,
-          patch.description !== undefined ? patch.description : existing.description,
-          patch.avatarPokemonId !== undefined ? patch.avatarPokemonId : existing.avatar_pokemon_id,
-          patch.assigneeAgentId !== undefined
-            ? (patch.assigneeAgentId?.trim() || null)
-            : (existing.assignee_agent_id ?? null),
-          patch.taskDir !== undefined ? patch.taskDir : existing.task_dir,
-          updatedAt,
-          nId,
-          id,
-        );
-      }
+      const withAvatar = hasAvatarColumn(db);
+      const withAssigneeNode = hasAssigneeNodeIdColumn(db);
+      const setClauses = [
+        'title = ?',
+        'parent_id = ?',
+        'status = ?',
+        'priority = ?',
+        'sort_order = ?',
+        'description = ?',
+        ...(withAvatar ? ['avatar = ?'] : []),
+        'avatar_pokemon_id = ?',
+        'assignee_agent_id = ?',
+        ...(withAssigneeNode ? ['assignee_node_id = ?'] : []),
+        'task_dir = ?',
+        'updated_at = ?',
+      ];
+      const vals: unknown[] = [
+        patch.title !== undefined ? patch.title : existing.title,
+        patch.parentId !== undefined ? (patch.parentId?.trim() || null) : existing.parent_id,
+        patch.status !== undefined ? patch.status : existing.status,
+        patch.priority !== undefined ? patch.priority : existing.priority,
+        patch.sortOrder !== undefined ? patch.sortOrder : existing.sort_order,
+        patch.description !== undefined ? patch.description : existing.description,
+        ...(withAvatar ? [patch.avatar !== undefined ? (patch.avatar ?? null) : (existing.avatar ?? null)] : []),
+        patch.avatarPokemonId !== undefined ? patch.avatarPokemonId : existing.avatar_pokemon_id,
+        nextAssigneeAgentId,
+        ...(withAssigneeNode ? [nextAssigneeNodeId] : []),
+        patch.taskDir !== undefined ? patch.taskDir : existing.task_dir,
+        updatedAt,
+        nId,
+        id,
+      ];
+      db.prepare(`UPDATE workbench_tasks SET ${setClauses.join(', ')} WHERE node_id = ? AND id = ?`).run(...vals);
 
       if (patch.repos !== undefined) {
         replaceRepos(db, nId, id, patch.repos);

@@ -411,10 +411,12 @@ export function AgentsProvider({ children }: { children: ReactNode }) {
       publishAgentsSnapshot(next);
     };
     window.addEventListener('friday:agents-changed', handleAgentsChanged);
+    window.addEventListener('friday:agents-updated', handleAgentsChanged);
     window.addEventListener('friday:agent-templates-changed', handleTemplatesChanged);
     window.addEventListener('friday:agent-progression-updated', handleProgressionUpdated);
     return () => {
       window.removeEventListener('friday:agents-changed', handleAgentsChanged);
+      window.removeEventListener('friday:agents-updated', handleAgentsChanged);
       window.removeEventListener('friday:agent-templates-changed', handleTemplatesChanged);
       window.removeEventListener('friday:agent-progression-updated', handleProgressionUpdated);
     };

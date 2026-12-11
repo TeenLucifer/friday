@@ -245,4 +245,52 @@ describe('AppContextMenu & useContextMenu', () => {
       unmount();
     }
   });
+
+  test('ignores stale 0px-delta scroll events on ancestors beneath the right-click anchor while still closing on real scroll movement (B14)', () => {
+    const scrollContainer = document.createElement('div');
+    Object.defineProperty(scrollContainer, 'scrollTop', {
+      configurable: true,
+      writable: true,
+      value: 120,
+    });
+    Object.defineProperty(scrollContainer, 'scrollLeft', {
+      configurable: true,
+      writable: true,
+      value: 0,
+    });
+    document.body.appendChild(scrollContainer);
+
+    const originalElementsFromPoint = document.elementsFromPoint;
+    Object.defineProperty(document, 'elementsFromPoint', {
+      configurable: true,
+      value: vi.fn(() => [scrollContainer]),
+    });
+
+    try {
+      render(
+        <TestHarness
+          itemsFactory={() => [{ id: 'copy', label: '复制全文', onSelect: vi.fn() }]}
+        />,
+      );
+
+      // Right-click opens menu; snapshot records scrollContainer.scrollTop === 120.
+      fireEvent.contextMenu(screen.getByTestId('target-a'), { clientX: 80, clientY: 90 });
+      expect(screen.getByTestId('test-context-menu')).toBeTruthy();
+
+      // Queued browser scroll event fires 1 frame later with 0px movement -> MUST NOT dismiss menu.
+      fireEvent.scroll(scrollContainer);
+      expect(screen.getByTestId('test-context-menu')).toBeTruthy();
+
+      // Real user scroll changes scrollTop by 40px -> MUST dismiss menu.
+      (scrollContainer as unknown as { scrollTop: number }).scrollTop = 160;
+      fireEvent.scroll(scrollContainer);
+      expect(screen.queryByTestId('test-context-menu')).toBeNull();
+    } finally {
+      Object.defineProperty(document, 'elementsFromPoint', {
+        configurable: true,
+        value: originalElementsFromPoint,
+      });
+      scrollContainer.remove();
+    }
+  });
 });

@@ -2,6 +2,7 @@ import { Fragment, memo, useCallback, useEffect, useMemo, useState } from 'react
 import { ArrowDown } from 'lucide-react';
 
 import {
+  isArchivedAgentTarget,
   lookupAuthoritativeAgentMeta,
   lookupAuthoritativeAvatarPokemonId,
 } from '@/modules/group-chat/agentAvatarIndex';
@@ -11,6 +12,7 @@ import {
   resolveMessageArtifactTarget,
 } from '@/modules/group-chat/artifactRouting';
 import {
+  getMemberBusyKey,
   isArchivedProjectChannel,
   isProjectGroupChannel,
   resolveBusyChannelByMember,
@@ -76,6 +78,18 @@ import {
 const ALL_HISTORY_HINT_MIN_COUNT = 10;
 const CONSECUTIVE_GROUP_WINDOW_MS = 3 * 60 * 1_000;
 const TIME_DIVIDER_GAP_MS = 5 * 60 * 1_000;
+const NARROW_VIEWPORT_BREAKPOINT_PX = 768;
+
+function readIsNarrowViewport(): boolean {
+  if (typeof window === 'undefined') return false;
+  if (typeof window.innerWidth === 'number' && window.innerWidth > 0) {
+    return window.innerWidth < NARROW_VIEWPORT_BREAKPOINT_PX;
+  }
+  if (typeof window.matchMedia === 'function') {
+    return window.matchMedia(`(max-width: ${NARROW_VIEWPORT_BREAKPOINT_PX - 1}px)`).matches;
+  }
+  return false;
+}
 
 export const GROUP_CHAT_MEMBERS_COLLAPSED_STORAGE_KEY = 'friday.groupChat.membersSidebarCollapsed';
 
@@ -223,22 +237,60 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
   const [mobileChannelsOpen, setMobileChannelsOpen] = useState(false);
   // Controls the universal avatar picker modal when clicking the project group header avatar.
   const [projectAvatarPickerOpen, setProjectAvatarPickerOpen] = useState(false);
+  // Tracks whether the viewport is narrow (<768px) so the right members sidebar auto-collapses and opens as an overlay drawer.
+  const [isNarrowViewport, setIsNarrowViewport] = useState<boolean>(readIsNarrowViewport);
+  // Controls the overlay members drawer on narrow viewports without clobbering the desktop collapse preference.
+  const [narrowMembersOpen, setNarrowMembersOpen] = useState<boolean>(false);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return undefined;
+    const syncNarrow = () => {
+      const next = readIsNarrowViewport();
+      setIsNarrowViewport((prev) => {
+        if (prev !== next && next) {
+          setNarrowMembersOpen(false);
+        }
+        return next;
+      });
+    };
+    const mql = typeof window.matchMedia === 'function'
+      ? window.matchMedia(`(max-width: ${NARROW_VIEWPORT_BREAKPOINT_PX - 1}px)`)
+      : null;
+    if (mql && typeof mql.addEventListener === 'function') {
+      mql.addEventListener('change', syncNarrow);
+    }
+    window.addEventListener('resize', syncNarrow);
+    return () => {
+      if (mql && typeof mql.removeEventListener === 'function') {
+        mql.removeEventListener('change', syncNarrow);
+      }
+      window.removeEventListener('resize', syncNarrow);
+    };
+  }, []);
 
   const { isPinned: isChannelPinned, togglePin: toggleChannelPin } = usePinnedDmChannels();
   const [membersSidebarCollapsed, setMembersSidebarCollapsed] = useState<boolean>(
     readStoredMembersSidebarCollapsed,
   );
   const handleToggleMembersSidebar = useCallback(() => {
+    if (isNarrowViewport) {
+      setNarrowMembersOpen((prev) => !prev);
+      return;
+    }
     setMembersSidebarCollapsed((prev) => {
       const next = !prev;
       writeStoredMembersSidebarCollapsed(next);
       return next;
     });
-  }, []);
+  }, [isNarrowViewport]);
   const handleCollapseMembersSidebar = useCallback(() => {
+    if (isNarrowViewport) {
+      setNarrowMembersOpen(false);
+      return;
+    }
     setMembersSidebarCollapsed(true);
     writeStoredMembersSidebarCollapsed(true);
-  }, []);
+  }, [isNarrowViewport]);
 
   const isProjectGroup = isProjectGroupChannel(activeChannel);
   const isArchivedProjectGroup = isArchivedProjectChannel(activeChannel);
@@ -246,7 +298,7 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
     isProjectGroup || activeChannelId === GROUP_MAIN_CHANNEL_ID || activeChannel.kind === 'group';
   const isMainGroup = isGroupChannel && !isProjectGroup;
   const isActiveDmPinned = !isGroupChannel && isChannelPinned(activeChannelId);
-  const membersSidebarOpen = isGroupChannel && !membersSidebarCollapsed;
+  const membersSidebarOpen = isGroupChannel && (isNarrowViewport ? narrowMembersOpen : !membersSidebarCollapsed);
 
   const onlineMemberCount = useMemo(
     () =>
@@ -278,6 +330,7 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
     nodes: effectiveMemberNodes,
     agentAvatarIndex,
     isSending,
+    isReadOnly: isArchivedProjectGroup,
     sendMessage,
     onSentInActiveChannel: scroll.snapToBottomAfterSend,
   });
@@ -287,6 +340,7 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
       composer.resetComposerTransientState();
       scroll.resetScrollOnChannelSwitch();
       setMobileChannelsOpen(false);
+      setNarrowMembersOpen(false);
       setProjectAvatarPickerOpen(false);
       selectChannel(channelId);
     },
@@ -820,10 +874,59 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
   );
 
   const busyStatus = useMemo(() => {
-    const busyMembers = members.filter((member) => Boolean(member.alive && member.busy));
+    if (isArchivedProjectGroup) return null;
+    const busyMembers = members.filter(
+      (member) =>
+        Boolean(member.alive && member.busy)
+        && !isArchivedAgentTarget(
+          {
+            nodeId: member.nodeId,
+            agentId: member.agentId,
+            taskId: member.taskId,
+            sessionId: member.sessionId,
+            memberId: member.memberId,
+          },
+          agentAvatarIndex,
+        ),
+    );
     if (busyMembers.length === 0) return null;
 
-    const toActor = (member: (typeof busyMembers)[number]): ComposerBusyActor => {
+    const projectChannelIds = new Set<string>();
+    const projectChannels: typeof channels = [];
+    for (const ch of channels) {
+      if (isProjectGroupChannel(ch)) {
+        projectChannels.push(ch);
+        const target = resolveProjectChannelTarget(ch);
+        if (target?.taskId) projectChannelIds.add(target.taskId);
+        if (ch.projectId?.trim()) projectChannelIds.add(ch.projectId.trim());
+      }
+    }
+
+    const doesMemberBelongToAnyProjectChannel = (member: (typeof busyMembers)[number]): boolean => {
+      const mNode = normalizeNodeId(member.nodeId);
+      const mAgentId = member.agentId?.trim() || '';
+      const mSession = member.sessionId?.trim().toLowerCase() || '';
+      const mTaskId = member.taskId?.trim() || '';
+      if (mTaskId && projectChannelIds.has(mTaskId)) return true;
+      for (const ch of projectChannels) {
+        for (const p of ch.participants) {
+          if (p.kind === 'user') continue;
+          if (normalizeNodeId(p.nodeId) !== mNode) continue;
+          const pMeta = p as typeof p & { agentId?: string | null };
+          const pAgentId = pMeta.agentId?.trim() || '';
+          const pSession = p.sessionId?.trim().toLowerCase() || '';
+          if (mAgentId && pAgentId && mAgentId === pAgentId) return true;
+          if (mSession && pSession && mSession === pSession) return true;
+          if (!pAgentId && !pSession && mTaskId && p.taskId?.trim() === mTaskId) return true;
+        }
+      }
+      return false;
+    };
+
+    const toActor = (
+      member: (typeof busyMembers)[number],
+      matchedParticipant?: (typeof activeChannel.participants)[number] | null,
+    ): ComposerBusyActor | null => {
       const nodeId = normalizeNodeId(member.nodeId);
       const isOwner = member.role === 'owner' || member.taskId === COORDINATOR_TASK_ID;
       const authMeta = lookupAuthoritativeAgentMeta(
@@ -835,9 +938,19 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
         },
         agentAvatarIndex,
       );
+      const participantLabel = matchedParticipant?.label?.trim() || matchedParticipant?.sessionLabel?.trim() || '';
+      const rawSessionLabel = member.sessionLabel?.trim() || '';
+      const hasAgentIdentity = Boolean(
+        isOwner || authMeta?.name?.trim() || member.agentId?.trim() || participantLabel || rawSessionLabel,
+      );
+      // R01: Never surface a bare project ID (e.g. ghost task PTY without agent identity) as a person name.
+      if (!hasAgentIdentity && member.taskId && projectChannelIds.has(member.taskId.trim())) {
+        return null;
+      }
       const taskTitle = isOwner ? '星期五' : (member.taskTitle?.trim() || member.taskId);
       const displayName =
         authMeta?.name?.trim()
+        || participantLabel
         || formatMentionDisplayName(taskTitle, member.sessionLabel, member.taskId);
       return {
         key: member.memberId || `${nodeId}:${member.taskId}:${member.sessionId ?? ''}`,
@@ -847,7 +960,7 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
         avatarPokemonId:
           authMeta?.avatarPokemonId
           ?? lookupAuthoritativeAvatarPokemonId(
-            { nodeId, taskId: member.taskId, sessionId: member.sessionId },
+            { nodeId, agentId: member.agentId, taskId: member.taskId, sessionId: member.sessionId },
             agentAvatarIndex,
           )
           ?? readAvatarPokemonId(
@@ -862,8 +975,17 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
       const seen = new Set<string>();
       const items: ComposerBusyActor[] = [];
       for (const member of busyMembers) {
+        const attributedChannelId = busyChannelByMember.get(getMemberBusyKey(member));
+        // R01: Never leak members attributed to a project group or DM into the main work group status bar.
+        if (attributedChannelId && attributedChannelId !== activeChannel.id) {
+          continue;
+        }
+        const isOwner = member.role === 'owner' || member.taskId === COORDINATOR_TASK_ID;
+        if (!attributedChannelId && !isOwner && doesMemberBelongToAnyProjectChannel(member)) {
+          continue;
+        }
         const actor = toActor(member);
-        if (seen.has(actor.key)) continue;
+        if (!actor || seen.has(actor.key)) continue;
         seen.add(actor.key);
         items.push(actor);
       }
@@ -880,22 +1002,29 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
       const seen = new Set<string>();
       const items: ComposerBusyActor[] = [];
       for (const participant of agentParticipants) {
-        if (!participant.taskId) continue;
         const pNode = normalizeNodeId(participant.nodeId);
         const pMeta = participant as typeof participant & { agentId?: string | null };
         const pAgentId = pMeta.agentId?.trim() || null;
         const pSession = participant.sessionId?.trim() || null;
+        if (!participant.taskId && !pAgentId && !pSession) continue;
         const found = busyMembers.find((member) => {
           if (normalizeNodeId(member.nodeId) !== pNode) return false;
-          if (pSession) {
-            return (member.sessionId?.trim() || '').toLowerCase() === pSession.toLowerCase();
+          if (pSession && member.sessionId?.trim()) {
+            return member.sessionId.trim().toLowerCase() === pSession.toLowerCase();
           }
-          if (pAgentId) return false;
-          return member.taskId === participant.taskId;
+          if (pAgentId && member.agentId?.trim()) {
+            return member.agentId.trim() === pAgentId;
+          }
+          if (pSession || pAgentId) return false;
+          return Boolean(participant.taskId && member.taskId === participant.taskId);
         });
         if (!found) continue;
-        const actor = toActor(found);
-        if (seen.has(actor.key)) continue;
+        const attributedChannelId = busyChannelByMember.get(getMemberBusyKey(found));
+        if (attributedChannelId && attributedChannelId !== activeChannel.id) {
+          continue;
+        }
+        const actor = toActor(found, participant);
+        if (!actor || seen.has(actor.key)) continue;
         seen.add(actor.key);
         items.push(actor);
       }
@@ -908,15 +1037,21 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
       return { items, label };
     }
 
-    // DM channel: surface live busy status directly for any matching busy participant (single source of truth).
+    // DM channel: surface live busy status directly for any matching busy participant scoped to this channel.
     const matchedItems: ComposerBusyActor[] = [];
     const seen = new Set<string>();
     for (const participant of agentParticipants) {
-      if (!participant.taskId) continue;
       const pNode = normalizeNodeId(participant.nodeId);
+      const pMeta = participant as typeof participant & { agentId?: string | null };
+      const pAgentId = pMeta.agentId?.trim() || null;
       const pSession = participant.sessionId?.trim() || null;
+      if (!participant.taskId && !pAgentId && !pSession) continue;
       const found = busyMembers.find((member) => {
-        if (normalizeNodeId(member.nodeId) !== pNode || member.taskId !== participant.taskId) {
+        if (normalizeNodeId(member.nodeId) !== pNode) return false;
+        if (pAgentId && member.agentId?.trim()) {
+          return member.agentId.trim() === pAgentId;
+        }
+        if (!participant.taskId || member.taskId !== participant.taskId) {
           return false;
         }
         if (pSession && member.sessionId !== pSession) {
@@ -925,8 +1060,12 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
         return true;
       });
       if (!found) continue;
-      const actor = toActor(found);
-      if (seen.has(actor.key)) continue;
+      const attributedChannelId = busyChannelByMember.get(getMemberBusyKey(found));
+      if (attributedChannelId && attributedChannelId !== activeChannel.id) {
+        continue;
+      }
+      const actor = toActor(found, participant);
+      if (!actor || seen.has(actor.key)) continue;
       seen.add(actor.key);
       matchedItems.push(actor);
     }
@@ -935,7 +1074,18 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
       ? `${matchedItems.map((item) => item.displayName).join('、')} 正在处理中…`
       : '对方正在处理中…';
     return { items: matchedItems, label };
-  }, [agentAvatarIndex, agentParticipants, isMainGroup, isProjectGroup, isTransparentAgentDm, members]);
+  }, [
+    activeChannel.id,
+    agentAvatarIndex,
+    agentParticipants,
+    busyChannelByMember,
+    channels,
+    isArchivedProjectGroup,
+    isMainGroup,
+    isProjectGroup,
+    isTransparentAgentDm,
+    members,
+  ]);
 
   const resolvedUserDisplayName = useMemo(() => {
     const isConcrete = (raw?: string | null): raw is string => {
@@ -1106,7 +1256,7 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
             onPointerDown={scroll.handleMessageListPointerDown}
             onKeyDown={scroll.handleMessageListKeyDown}
             data-testid="group-chat-message-list"
-            className="friday-pixel-grid min-h-0 flex-1 overflow-y-auto px-5 py-4 sm:px-6"
+            className="friday-pixel-grid min-h-0 flex-1 overflow-y-auto px-3 py-3 sm:px-6 sm:py-4"
           >
             <div ref={scroll.messageListInnerRef} className="flex w-full flex-col gap-3">
               <div ref={scroll.topSentinelRef} aria-hidden="true" className="h-px w-full shrink-0" />
@@ -1268,8 +1418,8 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
                             agentId: message.agentId ?? null,
                           })
                         }
-                        onQuoteMessage={composer.setReplyQuote}
-                        onMentionSender={composer.insertMentionIntoComposer}
+                        onQuoteMessage={isArchivedProjectGroup ? undefined : composer.setReplyQuote}
+                        onMentionSender={isArchivedProjectGroup ? undefined : composer.insertMentionIntoComposer}
                       />
                     </Fragment>
                   );
@@ -1305,6 +1455,7 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
           isProjectGroup={isProjectGroup}
           isMainGroup={isMainGroup}
           isTransparentAgentDm={isTransparentAgentDm}
+          isReadOnly={isArchivedProjectGroup}
           errorBannerMessage={composer.uploadError || error}
           activeDraft={composer.activeDraftEntry}
           replyQuote={composer.replyQuote}
@@ -1339,19 +1490,48 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
       </div>
 
       {membersSidebarOpen && (
-        <GroupChatMembersSidebar
-          activeChannel={activeChannel}
-          members={members}
-          unassignedTasks={unassignedTasks}
-          nodes={effectiveMemberNodes}
-          agentAvatarIndex={agentAvatarIndex}
-          isLoading={isLoadingMembers}
-          onStartDm={startDmChannel}
-          onOpenTerminal={handleOpenMemberTerminal}
-          onMentionMember={handleMentionMember}
-          onFocusTask={handleFocusTask}
-          onCollapse={handleCollapseMembersSidebar}
-        />
+        isNarrowViewport ? (
+          <div
+            data-testid="mobile-chat-members-drawer"
+            className="fixed inset-0 z-40 flex justify-end md:hidden"
+          >
+            <div
+              aria-hidden="true"
+              data-testid="mobile-chat-members-backdrop"
+              onClick={handleCollapseMembersSidebar}
+              className="absolute inset-0 bg-black/45 backdrop-blur-[1px]"
+            />
+            <div className="relative z-10 flex h-full max-w-[82vw] bg-card shadow-2xl">
+              <GroupChatMembersSidebar
+                activeChannel={activeChannel}
+                members={members}
+                unassignedTasks={unassignedTasks}
+                nodes={effectiveMemberNodes}
+                agentAvatarIndex={agentAvatarIndex}
+                isLoading={isLoadingMembers}
+                onStartDm={startDmChannel}
+                onOpenTerminal={handleOpenMemberTerminal}
+                onMentionMember={isArchivedProjectGroup ? undefined : handleMentionMember}
+                onFocusTask={handleFocusTask}
+                onCollapse={handleCollapseMembersSidebar}
+              />
+            </div>
+          </div>
+        ) : (
+          <GroupChatMembersSidebar
+            activeChannel={activeChannel}
+            members={members}
+            unassignedTasks={unassignedTasks}
+            nodes={effectiveMemberNodes}
+            agentAvatarIndex={agentAvatarIndex}
+            isLoading={isLoadingMembers}
+            onStartDm={startDmChannel}
+            onOpenTerminal={handleOpenMemberTerminal}
+            onMentionMember={isArchivedProjectGroup ? undefined : handleMentionMember}
+            onFocusTask={handleFocusTask}
+            onCollapse={handleCollapseMembersSidebar}
+          />
+        )
       )}
 
       {composer.previewPendingImage && (

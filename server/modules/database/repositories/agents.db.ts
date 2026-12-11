@@ -563,9 +563,21 @@ export function createWorkbenchAgentsRepository(resolveDb: () => Database = getC
         ).run(cleanId, nId);
       }
       if (hasTable(db, 'workbench_tasks')) {
-        db.prepare(
-          'UPDATE workbench_tasks SET assignee_agent_id = NULL WHERE node_id = ? AND assignee_agent_id = ?',
-        ).run(nId, cleanId);
+        const taskCols = (db.prepare('PRAGMA table_info(workbench_tasks)').all() as Array<{ name: string }>).map(
+          (c) => c.name,
+        );
+        if (taskCols.includes('assignee_node_id')) {
+          db.prepare(
+            `UPDATE workbench_tasks
+             SET assignee_agent_id = NULL, assignee_node_id = NULL
+             WHERE assignee_agent_id = ?
+               AND COALESCE(NULLIF(TRIM(assignee_node_id), ''), node_id) = ?`,
+          ).run(cleanId, nId);
+        } else {
+          db.prepare(
+            'UPDATE workbench_tasks SET assignee_agent_id = NULL WHERE node_id = ? AND assignee_agent_id = ?',
+          ).run(nId, cleanId);
+        }
       }
       const info = db
         .prepare('DELETE FROM workbench_agents WHERE id = ? AND node_id = ?')
@@ -928,17 +940,27 @@ export function createWorkbenchAgentsRepository(resolveDb: () => Database = getC
 
   const listAgentAssignedTasksMap = (options?: {
     nodeId?: string;
+    assigneeNodeId?: string;
   }): Map<string, AgentAssignedTaskSummary[]> => {
     const db = resolveDb();
     if (!hasTable(db, 'workbench_tasks')) {
       return new Map();
     }
+    const taskCols = (db.prepare('PRAGMA table_info(workbench_tasks)').all() as Array<{ name: string }>).map(
+      (c) => c.name,
+    );
+    const hasAssigneeNodeCol = taskCols.includes('assignee_node_id');
     const clauses = ["t.assignee_agent_id IS NOT NULL AND trim(t.assignee_agent_id) <> ''"];
     const params: unknown[] = [];
 
     if (options?.nodeId?.trim()) {
       clauses.push('t.node_id = ?');
       params.push(options.nodeId.trim());
+    }
+    const targetAssigneeNodeId = options?.assigneeNodeId?.trim() || options?.nodeId?.trim();
+    if (targetAssigneeNodeId && hasAssigneeNodeCol) {
+      clauses.push("COALESCE(NULLIF(TRIM(t.assignee_node_id), ''), t.node_id) = ?");
+      params.push(targetAssigneeNodeId);
     }
 
     const rows = db
@@ -970,6 +992,71 @@ export function createWorkbenchAgentsRepository(resolveDb: () => Database = getC
       byAgent.set(row.assignee_agent_id, list);
     }
     return byAgent;
+  };
+
+  /**
+   * Lists tasks hosted on `options.nodeId` (default `'local'`) whose `assignee_node_id` points
+   * to a remote peer node (i.e. cross-node subtask assignments), grouped by `(agentNodeId, agentId)`.
+   */
+  const listBorrowedAssignedTasks = (options?: {
+    nodeId?: string;
+  }): Array<{
+    agentNodeId: string;
+    agentId: string;
+    tasks: AgentAssignedTaskSummary[];
+  }> => {
+    const db = resolveDb();
+    if (!hasTable(db, 'workbench_tasks')) {
+      return [];
+    }
+    const taskCols = (db.prepare('PRAGMA table_info(workbench_tasks)').all() as Array<{ name: string }>).map(
+      (c) => c.name,
+    );
+    if (!taskCols.includes('assignee_node_id')) {
+      return [];
+    }
+    const nId = normalizeNodeId(options?.nodeId);
+    type BorrowedTaskRow = AgentAssignedTaskRow & { assignee_node_id: string };
+    const rows = db
+      .prepare(`
+        SELECT
+          t.id, t.node_id, t.parent_id, p.title AS parent_title,
+          t.title, t.status, t.priority, t.updated_at,
+          t.assignee_agent_id, t.assignee_node_id
+        FROM workbench_tasks t
+        LEFT JOIN workbench_tasks p
+          ON p.node_id = t.node_id AND p.id = t.parent_id
+        WHERE t.node_id = ?
+          AND t.assignee_agent_id IS NOT NULL AND trim(t.assignee_agent_id) <> ''
+          AND t.assignee_node_id IS NOT NULL AND trim(t.assignee_node_id) <> ''
+          AND trim(t.assignee_node_id) <> t.node_id
+          AND trim(t.assignee_node_id) <> 'local'
+        ORDER BY t.updated_at DESC, t.id ASC
+      `)
+      .all(nId) as BorrowedTaskRow[];
+
+    const grouped = new Map<string, { agentNodeId: string; agentId: string; tasks: AgentAssignedTaskSummary[] }>();
+    for (const row of rows) {
+      const agentNodeId = row.assignee_node_id.trim();
+      const agentId = row.assignee_agent_id.trim();
+      const key = `${agentNodeId}\0${agentId}`;
+      let entry = grouped.get(key);
+      if (!entry) {
+        entry = { agentNodeId, agentId, tasks: [] };
+        grouped.set(key, entry);
+      }
+      entry.tasks.push({
+        id: row.id,
+        nodeId: row.node_id,
+        parentId: row.parent_id ?? null,
+        parentTitle: row.parent_title ?? null,
+        title: row.title,
+        status: row.status,
+        priority: row.priority,
+        updatedAt: row.updated_at,
+      });
+    }
+    return Array.from(grouped.values());
   };
 
   const getGlobalTemplate = (): AgentTemplateRecord => {
@@ -1150,6 +1237,7 @@ export function createWorkbenchAgentsRepository(resolveDb: () => Database = getC
     listAgentProjectsMap,
     listAgentArchivedProjectsMap,
     listAgentAssignedTasksMap,
+    listBorrowedAssignedTasks,
     ensureDefaultTemplatesSeeded,
     getTemplates,
     getGlobalTemplate,

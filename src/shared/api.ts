@@ -296,6 +296,8 @@ export function createApi(fetchFn: FetchImpl = authenticatedFetch) {
         priority?: string;
         sortOrder?: number;
         description?: string;
+        assigneeAgentId?: string | null;
+        assigneeNodeId?: string | null;
         avatarPokemonId?: number | null;
         repos?: string[];
         sessions?: Array<{ provider: string; id: string; label?: string }>;
@@ -312,6 +314,8 @@ export function createApi(fetchFn: FetchImpl = authenticatedFetch) {
         priority?: string;
         sortOrder?: number;
         description?: string;
+        assigneeAgentId?: string | null;
+        assigneeNodeId?: string | null;
         avatarPokemonId?: number | null;
         repos?: string[];
         sessions?: Array<{ provider: string; id: string; label?: string }>;
@@ -362,8 +366,15 @@ export function createApi(fetchFn: FetchImpl = authenticatedFetch) {
       payload: { agentId: string; agentNodeId?: string; memberRole?: string },
       nodeId?: string,
     ) => post(withNodeApiPrefix(`/api/tasks/${encodeURIComponent(taskId)}/members`, nodeId), payload),
-    removeMember: (taskId: string, agentId: string, nodeId?: string) =>
-      del(withNodeApiPrefix(`/api/tasks/${encodeURIComponent(taskId)}/members/${encodeURIComponent(agentId)}`, nodeId)),
+    removeMember: (taskId: string, agentId: string, nodeId?: string, agentNodeId?: string) =>
+      del(
+        withNodeApiPrefix(
+          `/api/tasks/${encodeURIComponent(taskId)}/members/${encodeURIComponent(agentId)}${query({
+            agentNodeId: agentNodeId?.trim() || undefined,
+          })}`,
+          nodeId,
+        ),
+      ),
     close: (
       taskId: string,
       payload: { mode: 'summarize_and_archive' | 'archive_only' },

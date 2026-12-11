@@ -57,6 +57,8 @@ export type UseChatComposerOptions = {
   nodes?: readonly GroupMemberNodeStatus[];
   agentAvatarIndex: AgentAvatarIndex;
   isSending: boolean;
+  /** When true (e.g. archived project group), blocks editing, uploads, quote/mention insertion, and sending. */
+  isReadOnly?: boolean;
   sendMessage: (
     content: string,
     mentions?: string[],
@@ -78,6 +80,7 @@ export function useChatComposer({
   nodes,
   agentAvatarIndex,
   isSending,
+  isReadOnly = false,
   sendMessage,
   onSentInActiveChannel,
 }: UseChatComposerOptions) {
@@ -182,21 +185,27 @@ export function useChatComposer({
   }, []);
 
   const triggerAtMentionPicker = useCallback(() => {
+    if (isReadOnly) return;
     editorRef.current?.insertAtTrigger();
-  }, []);
+  }, [isReadOnly]);
 
-  const insertMentionIntoComposer = useCallback((attrs: FridayMentionAttrs) => {
-    editorRef.current?.insertMentionAttrs(attrs);
-  }, []);
+  const insertMentionIntoComposer = useCallback(
+    (attrs: FridayMentionAttrs) => {
+      if (isReadOnly) return;
+      editorRef.current?.insertMentionAttrs(attrs);
+    },
+    [isReadOnly],
+  );
 
   const setReplyQuote = useCallback(
     (quote: ComposerReplyQuote | null) => {
+      if (isReadOnly && quote) return;
       setChannelDraftReplyQuote(activeChannelIdRef.current, quote);
       if (quote) {
         editorRef.current?.focus();
       }
     },
-    [setChannelDraftReplyQuote],
+    [isReadOnly, setChannelDraftReplyQuote],
   );
 
   const clearReplyQuote = useCallback(() => {
@@ -205,7 +214,7 @@ export function useChatComposer({
 
   const uploadPendingImages = useCallback(
     async (files: File[]) => {
-      if (files.length === 0) return;
+      if (isReadOnly || files.length === 0) return;
       const targetChannelId = activeChannelIdRef.current;
       setUploadError(null, targetChannelId);
 
@@ -291,7 +300,7 @@ export function useChatComposer({
         );
       }
     },
-    [setChannelDraftImages, setUploadError],
+    [isReadOnly, setChannelDraftImages, setUploadError],
   );
 
   const handleRemovePendingImage = useCallback(
@@ -310,7 +319,7 @@ export function useChatComposer({
       setChannelDraftImages(targetChannelId, (prev) => prev.filter((item) => item.id !== id));
       setUploadError(null, targetChannelId);
     },
-    [setChannelDraftImages, setUploadError],
+    [isReadOnly, setChannelDraftImages, setUploadError],
   );
 
   const handlePasteImages = useCallback(
@@ -328,13 +337,17 @@ export function useChatComposer({
     [uploadPendingImages],
   );
 
-  const handleComposerDragOver = useCallback((event: ReactDragEvent<HTMLDivElement>) => {
-    const hasFiles = Array.from(event.dataTransfer?.types || []).includes('Files');
-    if (!hasFiles) return;
-    event.preventDefault();
-    event.dataTransfer.dropEffect = 'copy';
-    setIsDraggingImages(true);
-  }, []);
+  const handleComposerDragOver = useCallback(
+    (event: ReactDragEvent<HTMLDivElement>) => {
+      if (isReadOnly) return;
+      const hasFiles = Array.from(event.dataTransfer?.types || []).includes('Files');
+      if (!hasFiles) return;
+      event.preventDefault();
+      event.dataTransfer.dropEffect = 'copy';
+      setIsDraggingImages(true);
+    },
+    [isReadOnly],
+  );
 
   const handleComposerDragLeave = useCallback((event: ReactDragEvent<HTMLDivElement>) => {
     if (event.currentTarget.contains(event.relatedTarget as Node | null)) return;
@@ -344,13 +357,13 @@ export function useChatComposer({
   const handleComposerDrop = useCallback(
     (event: ReactDragEvent<HTMLDivElement>) => {
       setIsDraggingImages(false);
-      if (event.defaultPrevented) return;
+      if (isReadOnly || event.defaultPrevented) return;
       const files = extractImageFilesFromTransfer(event.dataTransfer);
       if (files.length === 0) return;
       event.preventDefault();
       void uploadPendingImages(files);
     },
-    [uploadPendingImages],
+    [isReadOnly, uploadPendingImages],
   );
 
   const handleFileInputChange = useCallback(
@@ -371,11 +384,13 @@ export function useChatComposer({
     () => pendingImages.some((item) => item.status === 'uploading'),
     [pendingImages],
   );
-  const canSendMessage = !isSending
+  const canSendMessage = !isReadOnly
+    && !isSending
     && !hasUploadingImages
     && (draft.trim().length > 0 || selectedMentions.length > 0 || readyPendingImages.length > 0);
 
   const handleSend = useCallback(async () => {
+    if (isReadOnly) return;
     const targetChannelId = activeChannelIdRef.current;
     const storedDraft = draftsByChannelRef.current[targetChannelId] ?? EMPTY_CHANNEL_DRAFT;
     const liveSerialized = editorRef.current?.getSerialized();
@@ -447,6 +462,7 @@ export function useChatComposer({
     }
   }, [
     clearChannelDraft,
+    isReadOnly,
     isSending,
     onSentInActiveChannel,
     sendMessage,

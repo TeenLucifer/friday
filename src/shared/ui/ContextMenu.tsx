@@ -221,6 +221,28 @@ export function AppContextMenu({
   useEffect(() => {
     if (!anchor) return;
 
+    // Snapshot scroll positions of containers beneath the right-click anchor so asynchronous
+    // browser `scroll` events queued just before opening (e.g. from scrollIntoView or trackpad
+    // tail inertia with 0px movement after open) cannot immediately dismiss the newly opened menu.
+    const initialScrollOffsets = new Map<Element, { top: number; left: number }>();
+    if (typeof document !== 'undefined' && typeof document.elementsFromPoint === 'function') {
+      try {
+        const hitElements = document.elementsFromPoint(anchor.x, anchor.y);
+        for (const el of hitElements) {
+          let cursor: Element | null = el;
+          while (cursor && !initialScrollOffsets.has(cursor)) {
+            initialScrollOffsets.set(cursor, {
+              top: cursor.scrollTop,
+              left: cursor.scrollLeft,
+            });
+            cursor = cursor.parentElement;
+          }
+        }
+      } catch {
+        // Ignore environments where elementsFromPoint is unavailable or throws.
+      }
+    }
+
     const dismiss = () => onCloseRef.current();
     const dismissIfOutside = (event: Event) => {
       const target = event.target;
@@ -233,6 +255,16 @@ export function AppContextMenu({
       const target = event.target;
       if (target instanceof Node && menuRef.current?.contains(target)) {
         return;
+      }
+      if (target instanceof Element) {
+        const initial = initialScrollOffsets.get(target);
+        if (
+          initial
+          && Math.abs(target.scrollTop - initial.top) < 2
+          && Math.abs(target.scrollLeft - initial.left) < 2
+        ) {
+          return;
+        }
       }
       dismiss();
     };

@@ -127,6 +127,12 @@ function wireCrossModuleHooks(modules: {
     tasksModule.setOnProjectMemberNewlyBound((payload) =>
         groupChatModule.coordinator.wakeAgentForProjectOnboarding(payload).then(() => undefined),
     );
+    tasksModule.setOnTasksMutated(({ taskId }) => {
+        groupChatModule.service.publishTasksUpdated(
+            { nodeId: 'local', ...(taskId ? { taskId } : {}) },
+            { origin: 'local' },
+        );
+    });
 
     const recentlyProjectOnboardedAgents = new Map<string, number>();
 
@@ -169,6 +175,26 @@ function wireCrossModuleHooks(modules: {
         } catch (error) {
             console.warn('[WARN] Agent creation project onboarding wakeup failed:', error);
         }
+    });
+    agentsModule.setOnTasksMutated(({ taskId }) => {
+        groupChatModule.service.publishTasksUpdated(
+            { nodeId: 'local', ...(taskId ? { taskId } : {}) },
+            { origin: 'local' },
+        );
+    });
+    agentsModule.setOnAgentMetaCreated((created) => {
+        groupChatModule.service.publishAgentMetaUpdated(
+            {
+                nodeId: created.nodeId || 'local',
+                agentId: created.id,
+                name: created.name,
+                role: created.role,
+                sessionId: created.sessionId,
+                avatarPokemonId: created.avatarPokemonId,
+                status: created.status,
+            },
+            { origin: 'local' },
+        );
     });
     agentsModule.setOnAgentCreated((createdAgent, { boundProjectIds }) => {
         const recentOnboardedAt = recentlyProjectOnboardedAgents.get(createdAgent.id);

@@ -273,6 +273,59 @@ function isExecutableFile(filePath: string): boolean {
   }
 }
 
+function isExistingRegularFile(filePath: string): boolean {
+  try {
+    return fs.statSync(filePath).isFile();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Resolves `powershell.exe` to an absolute path on Windows by scanning every `PATH`
+ * directory (including the final entry when there is no trailing `;`, working around
+ * node-pty's PATH search bug) and falling back to `%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe`.
+ */
+export function resolveWindowsPowerShellPath(options: {
+  env?: NodeJS.ProcessEnv;
+  isExecutable?: (filePath: string) => boolean;
+} = {}): string {
+  const env = options.env ?? process.env;
+  const checkFile = options.isExecutable ?? isExistingRegularFile;
+  const pathKey = Object.keys(env).find((key) => key.toLowerCase() === 'path') ?? 'PATH';
+  const rawPath = env[pathKey] ?? '';
+  const pathDirs = rawPath
+    .split(';')
+    .map((entry) => entry.trim().replace(/^"(.*)"$/, '$1'))
+    .filter(Boolean);
+
+  const candidates: string[] = [];
+  const seen = new Set<string>();
+  const addCandidate = (candidate: string) => {
+    const key = candidate.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      candidates.push(candidate);
+    }
+  };
+
+  for (const dir of pathDirs) {
+    addCandidate(path.win32.join(dir, 'powershell.exe'));
+  }
+
+  const systemRoot =
+    (env.SystemRoot ?? env.SYSTEMROOT ?? env.windir ?? env.WINDIR ?? 'C:\\Windows').trim() || 'C:\\Windows';
+  addCandidate(path.win32.join(systemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'));
+
+  for (const candidate of candidates) {
+    if (checkFile(candidate)) {
+      return candidate;
+    }
+  }
+
+  return 'powershell.exe';
+}
+
 function resolvePosixLoginArgs(shellPath: string): string[] {
   const shellName = path.posix.basename(shellPath).toLowerCase();
   if (POSIX_DASH_L_LOGIN_SHELLS.has(shellName)) {
@@ -292,14 +345,17 @@ function resolvePosixLoginArgs(shellPath: string): string[] {
  */
 export function resolvePlainShellLaunch(options: ResolvePlainShellOptions = {}): PlainShellLaunch {
   const platform = options.platform ?? os.platform();
+  const env = options.env ?? process.env;
   if (platform === 'win32') {
     return {
-      shell: 'powershell.exe',
+      shell: resolveWindowsPowerShellPath({
+        env,
+        isExecutable: options.isExecutable,
+      }),
       args: ['-NoExit', '-Command', ''],
     };
   }
 
-  const env = options.env ?? process.env;
   const isExecutable = options.isExecutable ?? isExecutableFile;
   const getUserShell =
     options.getUserShell ??

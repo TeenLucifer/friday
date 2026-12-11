@@ -601,6 +601,7 @@ const addGroupMessagesChannelIdColumn = (db: Database): void => {
   addColumnToTableIfNotExists(db, 'group_messages', columnNames, 'channel_id', "TEXT NOT NULL DEFAULT 'group'");
   db.exec("UPDATE group_messages SET channel_id = 'group' WHERE channel_id IS NULL OR trim(channel_id) = ''");
   db.exec('CREATE INDEX IF NOT EXISTS idx_group_messages_channel_id ON group_messages(channel_id, id)');
+  db.exec('CREATE INDEX IF NOT EXISTS idx_group_messages_channel_timeline ON group_messages(channel_id, created_at, msg_uid, id)');
 };
 
 const addGroupMessagesAttachmentsJsonColumn = (db: Database): void => {
@@ -640,6 +641,55 @@ const addGroupMessagesAgentIdColumn = (db: Database): void => {
         WHERE wa.node_id = group_messages.node_id
           AND wa.session_id IS NOT NULL
           AND LOWER(TRIM(wa.session_id)) = LOWER(TRIM(group_messages.session_id))
+      )
+  `);
+};
+
+/**
+ * Idempotently adds `group_messages.avatar_pokemon_id` and backfills missing values for
+ * historical local agent messages from `workbench_agents` so offline/archived avatars survive restarts.
+ */
+const addGroupMessagesAvatarPokemonIdColumn = (db: Database): void => {
+  if (!tableExists(db, 'group_messages')) return;
+  const columnNames = getTableInfo(db, 'group_messages').map((column) => column.name);
+  addColumnToTableIfNotExists(db, 'group_messages', columnNames, 'avatar_pokemon_id', 'INTEGER');
+
+  if (!tableExists(db, 'workbench_agents')) return;
+  db.exec(`
+    UPDATE group_messages
+    SET avatar_pokemon_id = (
+      SELECT wa.avatar_pokemon_id
+      FROM workbench_agents wa
+      WHERE wa.node_id = group_messages.node_id
+        AND wa.avatar_pokemon_id IS NOT NULL
+        AND (
+          (group_messages.agent_id IS NOT NULL AND TRIM(group_messages.agent_id) <> '' AND wa.id = group_messages.agent_id)
+          OR (
+            group_messages.session_id IS NOT NULL
+            AND TRIM(group_messages.session_id) <> ''
+            AND wa.session_id IS NOT NULL
+            AND LOWER(TRIM(wa.session_id)) = LOWER(TRIM(group_messages.session_id))
+          )
+        )
+      ORDER BY CASE WHEN wa.status = 'active' THEN 0 ELSE 1 END ASC, wa.updated_at DESC
+      LIMIT 1
+    )
+    WHERE avatar_pokemon_id IS NULL
+      AND sender_type IN ('owner', 'member')
+      AND EXISTS (
+        SELECT 1
+        FROM workbench_agents wa
+        WHERE wa.node_id = group_messages.node_id
+          AND wa.avatar_pokemon_id IS NOT NULL
+          AND (
+            (group_messages.agent_id IS NOT NULL AND TRIM(group_messages.agent_id) <> '' AND wa.id = group_messages.agent_id)
+            OR (
+              group_messages.session_id IS NOT NULL
+              AND TRIM(group_messages.session_id) <> ''
+              AND wa.session_id IS NOT NULL
+              AND LOWER(TRIM(wa.session_id)) = LOWER(TRIM(group_messages.session_id))
+            )
+          )
       )
   `);
 };
@@ -781,28 +831,38 @@ const upgradeWorkbenchTasksSchema = (db: Database, backupGuard: MigrationBackupG
   const columnNames = getTableInfo(db, 'workbench_tasks').map((column) => column.name);
   const hasFiveStateStatusCheck = tableSql.includes("'todo'") && tableSql.includes("'in_review'");
   const hasAssigneeAgentId = columnNames.includes('assignee_agent_id');
+  const hasAssigneeNodeId = columnNames.includes('assignee_node_id');
   const hasAvatar = columnNames.includes('avatar');
 
   if (hasFiveStateStatusCheck && hasAssigneeAgentId) {
     if (!hasAvatar) {
       addColumnToTableIfNotExists(db, 'workbench_tasks', columnNames, 'avatar', 'TEXT');
     }
+    if (!hasAssigneeNodeId) {
+      addColumnToTableIfNotExists(db, 'workbench_tasks', columnNames, 'assignee_node_id', 'TEXT');
+    }
     db.exec('CREATE INDEX IF NOT EXISTS idx_workbench_tasks_assignee ON workbench_tasks(node_id, assignee_agent_id)');
+    db.exec('CREATE INDEX IF NOT EXISTS idx_workbench_tasks_assignee_node ON workbench_tasks(node_id, assignee_node_id, assignee_agent_id)');
     return;
   }
 
   if (hasFiveStateStatusCheck && !hasAssigneeAgentId) {
     addColumnToTableIfNotExists(db, 'workbench_tasks', columnNames, 'assignee_agent_id', 'TEXT');
+    if (!hasAssigneeNodeId) {
+      addColumnToTableIfNotExists(db, 'workbench_tasks', columnNames, 'assignee_node_id', 'TEXT');
+    }
     if (!hasAvatar) {
       addColumnToTableIfNotExists(db, 'workbench_tasks', columnNames, 'avatar', 'TEXT');
     }
     db.exec('CREATE INDEX IF NOT EXISTS idx_workbench_tasks_assignee ON workbench_tasks(node_id, assignee_agent_id)');
+    db.exec('CREATE INDEX IF NOT EXISTS idx_workbench_tasks_assignee_node ON workbench_tasks(node_id, assignee_node_id, assignee_agent_id)');
     return;
   }
 
   backupGuard.ensureBackupBeforeDestructiveMigration('workbench_tasks');
   console.log('Running migration: Rebuilding workbench_tasks table for 5-state status CHECK constraint and assignee_agent_id');
   const assigneeExpr = hasAssigneeAgentId ? 'assignee_agent_id' : 'NULL';
+  const assigneeNodeExpr = hasAssigneeNodeId ? 'assignee_node_id' : 'NULL';
   const sortOrderExpr = columnNames.includes('sort_order') ? 'COALESCE(sort_order, 0)' : '0';
   const descriptionExpr = columnNames.includes('description') ? "COALESCE(description, '')" : "''";
   const projectAvatarExpr = hasAvatar ? 'avatar' : 'NULL';
@@ -826,6 +886,7 @@ const upgradeWorkbenchTasksSchema = (db: Database, backupGuard: MigrationBackupG
         avatar TEXT,
         avatar_pokemon_id INTEGER,
         assignee_agent_id TEXT,
+        assignee_node_id TEXT,
         task_dir TEXT NOT NULL DEFAULT '',
         created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
         updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -835,7 +896,7 @@ const upgradeWorkbenchTasksSchema = (db: Database, backupGuard: MigrationBackupG
     db.exec(`
       INSERT INTO workbench_tasks__new (
         node_id, id, title, parent_id, status, priority, sort_order,
-        description, avatar, avatar_pokemon_id, assignee_agent_id, task_dir, created_at, updated_at
+        description, avatar, avatar_pokemon_id, assignee_agent_id, assignee_node_id, task_dir, created_at, updated_at
       )
       SELECT
         node_id,
@@ -855,6 +916,7 @@ const upgradeWorkbenchTasksSchema = (db: Database, backupGuard: MigrationBackupG
         ${projectAvatarExpr},
         ${avatarExpr},
         ${assigneeExpr},
+        ${assigneeNodeExpr},
         ${taskDirExpr},
         COALESCE(created_at, CURRENT_TIMESTAMP),
         COALESCE(updated_at, CURRENT_TIMESTAMP)
@@ -865,6 +927,7 @@ const upgradeWorkbenchTasksSchema = (db: Database, backupGuard: MigrationBackupG
     db.exec('CREATE INDEX IF NOT EXISTS idx_workbench_tasks_node_status ON workbench_tasks(node_id, status, priority, updated_at DESC)');
     db.exec('CREATE INDEX IF NOT EXISTS idx_workbench_tasks_parent ON workbench_tasks(node_id, parent_id)');
     db.exec('CREATE INDEX IF NOT EXISTS idx_workbench_tasks_assignee ON workbench_tasks(node_id, assignee_agent_id)');
+    db.exec('CREATE INDEX IF NOT EXISTS idx_workbench_tasks_assignee_node ON workbench_tasks(node_id, assignee_node_id, assignee_agent_id)');
     db.exec('COMMIT');
   } catch (migrationError) {
     db.exec('ROLLBACK');
@@ -1599,6 +1662,7 @@ export const runMigrations = (db: Database) => {
     db.exec(WORKBENCH_AGENTS_TABLES_SCHEMA_SQL);
     addWorkbenchAgentsEvolutionColumns(db);
     addGroupMessagesAgentIdColumn(db);
+    addGroupMessagesAvatarPokemonIdColumn(db);
     upgradeWorkbenchProjectMembersPrimaryKey(db, backupGuard);
     seedDefaultAgentTemplatesIfNeeded(db);
     db.exec(IM_BRIDGE_TABLES_SCHEMA_SQL);

@@ -94,6 +94,7 @@ export function createTasksModule(
   let ensureProjectGroupChannelHandler: EnsureProjectGroupChannelHandler | null = null;
   let syncProjectGroupChannelHandler: SyncProjectGroupChannelFn | null = null;
   let onProjectMemberNewlyBoundHandler: OnProjectMemberNewlyBoundFn | null = null;
+  let onTasksMutatedHandler: ((event: { taskId?: string }) => void) | null = null;
   let selfRemoteNodeIdResolver: (() => string | null | undefined) | null = null;
   let selfPeerIdResolver: (() => string | null | undefined) | null = null;
   let selfNodeAliasesResolver: (() => ReadonlySet<string> | ReadonlyArray<string> | null | undefined) | null = null;
@@ -103,6 +104,7 @@ export function createTasksModule(
     getEnsureProjectGroupChannel: () => ensureProjectGroupChannelHandler,
     getSyncProjectGroupChannel: () => syncProjectGroupChannelHandler,
     getOnProjectMemberNewlyBound: () => onProjectMemberNewlyBoundHandler,
+    getOnTasksMutated: () => onTasksMutatedHandler,
     getSelfRemoteNodeId: () => selfRemoteNodeIdResolver?.() ?? null,
     getSelfPeerId: () => selfPeerIdResolver?.() ?? null,
     getSelfNodeAliases: () => selfNodeAliasesResolver?.() ?? null,
@@ -126,6 +128,9 @@ export function createTasksModule(
     },
     setOnProjectMemberNewlyBound: (handler: OnProjectMemberNewlyBoundFn | null) => {
       onProjectMemberNewlyBoundHandler = handler;
+    },
+    setOnTasksMutated: (handler: ((event: { taskId?: string }) => void) | null) => {
+      onTasksMutatedHandler = handler;
     },
     setSelfRemoteNodeIdResolver: (resolver: (() => string | null | undefined) | null) => {
       selfRemoteNodeIdResolver = resolver;

@@ -137,6 +137,7 @@ export function createGroupMembersService(dependencies: GroupMembersServiceDepen
     const avatarLookup = avatarCache.buildAgentAvatarLookup();
     let localAgents: ReturnType<WorkbenchAgentsRepository['listAgents']> = [];
     const archivedSessionIds = new Set<string>();
+    const archivedAgentIds = new Set<string>();
     const activeAgents: ReturnType<WorkbenchAgentsRepository['listAgents']> = [];
     try {
       localAgents = agentsRepository.listAgents({ includeArchived: true });
@@ -144,6 +145,7 @@ export function createGroupMembersService(dependencies: GroupMembersServiceDepen
       for (const agent of localAgents) {
         const sid = agent.sessionId?.trim().toLowerCase();
         if (agent.status === 'archived') {
+          archivedAgentIds.add(agent.id);
           if (sid) archivedSessionIds.add(sid);
         } else {
           activeAgents.push(agent);
@@ -197,10 +199,22 @@ export function createGroupMembersService(dependencies: GroupMembersServiceDepen
     }
 
     const allPtySnapshots = listAllPtySnapshots();
+    const ptyByAgentId = new Map<string, ManagedPtyStatusSnapshot>();
+    const ptysByAgentId = new Map<string, ManagedPtyStatusSnapshot[]>();
     const ptyBySessionLower = new Map<string, ManagedPtyStatusSnapshot>();
     const extraPtysByTask = new Map<string, ManagedPtyStatusSnapshot[]>();
     for (const snapshot of allPtySnapshots) {
       if (snapshot.provider === 'plain-shell') continue;
+      const snapAgentId = snapshot.agentId?.trim() || null;
+      if (snapAgentId) {
+        const prev = ptyByAgentId.get(snapAgentId);
+        if (!prev || (!prev.alive && snapshot.alive)) {
+          ptyByAgentId.set(snapAgentId, snapshot);
+        }
+        const byAgent = ptysByAgentId.get(snapAgentId) ?? [];
+        byAgent.push(snapshot);
+        ptysByAgentId.set(snapAgentId, byAgent);
+      }
       const sidLower = snapshot.sessionId?.trim().toLowerCase();
       if (sidLower) {
         const prev = ptyBySessionLower.get(sidLower);
@@ -222,6 +236,7 @@ export function createGroupMembersService(dependencies: GroupMembersServiceDepen
     const coveredTaskIds = new Set<string>();
     const coveredSessionIdsLower = new Set<string>();
     const claimedPtyKeys = new Set<string>();
+    const emittedAgentIds = new Set<string>();
 
     for (const agent of localAgents) {
       const isArchived = agent.status === 'archived';
@@ -242,8 +257,8 @@ export function createGroupMembersService(dependencies: GroupMembersServiceDepen
       const repos = taskRecord?.repos ?? [];
 
       const rawSessionId = agent.sessionId?.trim() || null;
-      let matchedSnapshot: ManagedPtyStatusSnapshot | undefined;
-      if (rawSessionId) {
+      let matchedSnapshot: ManagedPtyStatusSnapshot | undefined = ptyByAgentId.get(agent.id);
+      if (!matchedSnapshot && rawSessionId) {
         matchedSnapshot = ptyBySessionLower.get(rawSessionId.toLowerCase());
         if (!matchedSnapshot && taskRecord) {
           const taskSnapshots = listTaskPtySnapshots(taskId, [{ provider: agent.provider as never, id: rawSessionId }]).filter(
@@ -251,24 +266,35 @@ export function createGroupMembersService(dependencies: GroupMembersServiceDepen
           );
           matchedSnapshot = taskSnapshots.find((s) => s.sessionId?.trim().toLowerCase() === rawSessionId.toLowerCase());
         }
-      } else if (!isArchived) {
+      } else if (!matchedSnapshot && !isArchived) {
         const candidateSnapshots = [
           ...(extraPtysByTask.get(agent.id) ?? []),
           ...(taskId !== agent.id ? (extraPtysByTask.get(taskId) ?? []) : []),
         ];
         matchedSnapshot = candidateSnapshots.find(
-          (s) => s.alive && !s.sessionId?.trim() && s.ptyKey && !claimedPtyKeys.has(s.ptyKey),
+          (s) => s.alive && !s.agentId?.trim() && !s.sessionId?.trim() && s.ptyKey && !claimedPtyKeys.has(s.ptyKey),
         );
       }
 
-      // Archived agents are strictly excluded unless they still own a currently alive PTY.
-      if (isArchived && !matchedSnapshot?.alive) {
-        continue;
-      }
-
+      // Claim every live PTY belonging to this agent (even if archived) so residual PTYs
+      // can never leak out as ghost members.
       if (matchedSnapshot?.ptyKey) {
         claimedPtyKeys.add(matchedSnapshot.ptyKey);
       }
+      for (const ownedSnap of ptysByAgentId.get(agent.id) ?? []) {
+        if (ownedSnap.ptyKey) claimedPtyKeys.add(ownedSnap.ptyKey);
+        const ownedSid = ownedSnap.sessionId?.trim().toLowerCase();
+        if (ownedSid) {
+          if (isArchived) archivedSessionIds.add(ownedSid);
+          else coveredSessionIdsLower.add(ownedSid);
+        }
+      }
+
+      // Archived agents are strictly excluded from group members even if a residual PTY is still shutting down.
+      if (isArchived) {
+        continue;
+      }
+      emittedAgentIds.add(agent.id);
       const effectiveSessionId = rawSessionId || matchedSnapshot?.sessionId?.trim() || null;
       if (effectiveSessionId) {
         coveredSessionIdsLower.add(effectiveSessionId.toLowerCase());
@@ -326,23 +352,44 @@ export function createGroupMembersService(dependencies: GroupMembersServiceDepen
       });
     }
 
-    // Surface any live unregistered PTY not owned by an active/archived agent so active terminals remain observable.
+    // Only surface residual live PTYs when they unambiguously resolve to a known non-archived agent
+    // (or in legacy/isolated environments with no `workbench_agents` records at all).
+    // Never fabricate a ghost member from a bare project/task ID without an `agentId`.
+    const hasAgentRegistry = localAgents.length > 0;
     for (const [taskId, snapshots] of extraPtysByTask.entries()) {
       for (const snapshot of snapshots) {
         if (!snapshot.alive) continue;
         if (snapshot.ptyKey && claimedPtyKeys.has(snapshot.ptyKey)) continue;
+        const explicitAgentId = snapshot.agentId?.trim() || null;
+        if (explicitAgentId) {
+          // Any PTY tagged with an `agentId` that wasn't already merged onto an active agent above
+          // belongs to an archived or deleted agent — never re-materialize it as a ghost member.
+          if (archivedAgentIds.has(explicitAgentId) || hasAgentRegistry) {
+            continue;
+          }
+        }
         const sid = snapshot.sessionId?.trim() || null;
         if (sid) {
           const sidLower = sid.toLowerCase();
           if (coveredSessionIdsLower.has(sidLower) || archivedSessionIds.has(sidLower)) continue;
-          coveredSessionIdsLower.add(sidLower);
+        }
+        const agentMeta = avatarCache.resolveAgentMeta({ sessionId: sid, taskId }, avatarLookup);
+        const resolvedAgentId = explicitAgentId || agentMeta?.id || null;
+        if (resolvedAgentId && (archivedAgentIds.has(resolvedAgentId) || emittedAgentIds.has(resolvedAgentId))) {
+          continue;
+        }
+        // When the local agent registry is populated, never invent a ghost member for an
+        // unbound/project-level PTY that does not map to a real agent.
+        if (hasAgentRegistry && !resolvedAgentId) {
+          continue;
+        }
+        if (sid) {
+          coveredSessionIdsLower.add(sid.toLowerCase());
         }
         if (snapshot.ptyKey) claimedPtyKeys.add(snapshot.ptyKey);
         coveredTaskIds.add(taskId);
         const taskRecord = taskById.get(taskId);
         const activity = activityByKey.get(`${taskId}::${sid ?? ''}`);
-        const agentMeta = avatarCache.resolveAgentMeta({ sessionId: sid, taskId }, avatarLookup);
-        const agentId = agentMeta?.id ?? null;
         const avatarPokemonId = agentMeta ? agentMeta.avatarPokemonId : undefined;
         const role: GroupMemberRole = taskId === OWNER_TASK_ID ? 'owner' : 'member';
         const memberId = buildGroupMemberId({ nodeId, taskId, sessionId: sid, ptyKey: snapshot.ptyKey });
@@ -358,8 +405,8 @@ export function createGroupMembersService(dependencies: GroupMembersServiceDepen
           ...(snapshot.ptyKey ? { ptyKey: snapshot.ptyKey } : {}),
           provider: snapshot.provider,
           sessionLabel: agentMeta?.name?.trim() || null,
-          ...(agentId ? { agentId } : {}),
-          mentionId: resolveMemberMentionId({ nodeId, agentId, memberId, taskId, sessionId: sid }),
+          ...(resolvedAgentId ? { agentId: resolvedAgentId } : {}),
+          mentionId: resolveMemberMentionId({ nodeId, agentId: resolvedAgentId, memberId, taskId, sessionId: sid }),
           ...(avatarPokemonId !== undefined ? { avatarPokemonId } : {}),
           role,
           mentionHandle: buildGroupMentionHandle(taskId),

@@ -57,6 +57,7 @@ type GroupMessageRow = {
   agent_id?: string | null;
   session_id: string | null;
   provider: string | null;
+  avatar_pokemon_id?: number | null;
   kind: GroupMessageKind;
   background: string | null;
   conclusion: string | null;
@@ -263,7 +264,14 @@ function normalizeAttachmentsInput(attachments: GroupMessageAttachment[] | undef
   return parseAttachmentsJson(JSON.stringify(attachments));
 }
 
+function normalizeStoredPokemonId(value: unknown): number | null {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= 1025
+    ? value
+    : null;
+}
+
 function mapMessageRow(row: GroupMessageRow): GroupMessageRecord {
+  const avatarPokemonId = normalizeStoredPokemonId(row.avatar_pokemon_id);
   return {
     id: row.id,
     msgUid: row.msg_uid,
@@ -277,6 +285,7 @@ function mapMessageRow(row: GroupMessageRow): GroupMessageRecord {
     agentId: row.agent_id?.trim() || null,
     sessionId: row.session_id,
     provider: row.provider,
+    ...(avatarPokemonId !== null ? { avatarPokemonId } : {}),
     kind: row.kind,
     background: row.background,
     conclusion: row.conclusion,
@@ -337,6 +346,14 @@ const existingTablesCache = new WeakMap<Database, Set<string>>();
  * Exported through the database barrel for `group-chat` service production use and isolated DB tests.
  */
 export function createGroupChatRepository(resolveDb: () => Database = getConnection) {
+  let lastGeneratedCreatedAtMs = 0;
+  const nextLocalCreatedAtIso = (): string => {
+    const nowMs = Date.now();
+    const monotonicMs = nowMs > lastGeneratedCreatedAtMs ? nowMs : lastGeneratedCreatedAtMs + 1;
+    lastGeneratedCreatedAtMs = monotonicMs;
+    return new Date(monotonicMs).toISOString();
+  };
+
   const getChannelColumnNames = (db: Database): Set<string> => {
     const cached = channelColumnsCache.get(db);
     if (cached) return cached;
@@ -358,16 +375,20 @@ export function createGroupChatRepository(resolveDb: () => Database = getConnect
     return cols.has('project_node_id') && cols.has('project_id');
   };
 
-  const hasMessageAgentIdColumn = (db: Database): boolean => {
+  const getMessageColumnNames = (db: Database): Set<string> => {
     const cached = messageColumnsCache.get(db);
-    if (cached) return cached.has('agent_id');
+    if (cached && cached.has('agent_id') && cached.has('avatar_pokemon_id')) return cached;
     const cols = db.prepare('PRAGMA table_info(group_messages)').all() as Array<{ name: string }>;
     const set = new Set(cols.map((col) => col.name));
-    if (set.has('agent_id')) {
+    if (set.has('agent_id') && set.has('avatar_pokemon_id')) {
       messageColumnsCache.set(db, set);
     }
-    return set.has('agent_id');
+    return set;
   };
+
+  const hasMessageAgentIdColumn = (db: Database): boolean => getMessageColumnNames(db).has('agent_id');
+  const hasMessageAvatarPokemonIdColumn = (db: Database): boolean =>
+    getMessageColumnNames(db).has('avatar_pokemon_id');
 
   const hasTable = (db: Database, tableName: string): boolean => {
     let known = existingTablesCache.get(db);
@@ -810,103 +831,60 @@ export function createGroupChatRepository(resolveDb: () => Database = getConnect
     const artifacts = normalizeStringArray(input.artifacts);
     const attachments = normalizeAttachmentsInput(input.attachments);
     const mentions = normalizeStringArray(input.mentions);
-    const createdAt = input.createdAt?.trim() || new Date().toISOString();
+    const createdAt = input.createdAt?.trim() || nextLocalCreatedAtIso();
     const withAgentId = hasMessageAgentIdColumn(db);
-    const info = withAgentId
-      ? db
-          .prepare(`
-            INSERT INTO group_messages (
-              msg_uid,
-              channel_id,
-              sender_type,
-              sender_name,
-              node_id,
-              node_name,
-              task_id,
-              task_title,
-              agent_id,
-              session_id,
-              provider,
-              kind,
-              background,
-              conclusion,
-              content,
-              artifacts_json,
-              attachments_json,
-              mentions_json,
-              needs_user_attention,
-              created_at
-            )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-          `)
-          .run(
-            msgUid,
-            channelId,
-            input.senderType,
-            input.senderName.trim() || 'Agent',
-            input.nodeId?.trim() || 'local',
-            input.nodeName?.trim() || '',
-            input.taskId?.trim() || null,
-            input.taskTitle?.trim() || null,
-            input.agentId?.trim() || null,
-            input.sessionId?.trim() || null,
-            input.provider?.trim() || null,
-            input.kind,
-            input.background?.trim() || null,
-            input.conclusion?.trim() || null,
-            input.content ?? '',
-            JSON.stringify(artifacts),
-            JSON.stringify(attachments),
-            JSON.stringify(mentions),
-            input.needsUserAttention ? 1 : 0,
-            createdAt,
-          )
-      : db
-          .prepare(`
-            INSERT INTO group_messages (
-              msg_uid,
-              channel_id,
-              sender_type,
-              sender_name,
-              node_id,
-              node_name,
-              task_id,
-              task_title,
-              session_id,
-              provider,
-              kind,
-              background,
-              conclusion,
-              content,
-              artifacts_json,
-              attachments_json,
-              mentions_json,
-              needs_user_attention,
-              created_at
-            )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-          `)
-          .run(
-            msgUid,
-            channelId,
-            input.senderType,
-            input.senderName.trim() || 'Agent',
-            input.nodeId?.trim() || 'local',
-            input.nodeName?.trim() || '',
-            input.taskId?.trim() || null,
-            input.taskTitle?.trim() || null,
-            input.sessionId?.trim() || null,
-            input.provider?.trim() || null,
-            input.kind,
-            input.background?.trim() || null,
-            input.conclusion?.trim() || null,
-            input.content ?? '',
-            JSON.stringify(artifacts),
-            JSON.stringify(attachments),
-            JSON.stringify(mentions),
-            input.needsUserAttention ? 1 : 0,
-            createdAt,
-          );
+    const withAvatarPokemonId = hasMessageAvatarPokemonIdColumn(db);
+    const avatarPokemonId = normalizeStoredPokemonId(input.avatarPokemonId);
+    const insertCols = [
+      'msg_uid',
+      'channel_id',
+      'sender_type',
+      'sender_name',
+      'node_id',
+      'node_name',
+      'task_id',
+      'task_title',
+      ...(withAgentId ? ['agent_id'] : []),
+      'session_id',
+      'provider',
+      ...(withAvatarPokemonId ? ['avatar_pokemon_id'] : []),
+      'kind',
+      'background',
+      'conclusion',
+      'content',
+      'artifacts_json',
+      'attachments_json',
+      'mentions_json',
+      'needs_user_attention',
+      'created_at',
+    ];
+    const insertVals: unknown[] = [
+      msgUid,
+      channelId,
+      input.senderType,
+      input.senderName.trim() || 'Agent',
+      input.nodeId?.trim() || 'local',
+      input.nodeName?.trim() || '',
+      input.taskId?.trim() || null,
+      input.taskTitle?.trim() || null,
+      ...(withAgentId ? [input.agentId?.trim() || null] : []),
+      input.sessionId?.trim() || null,
+      input.provider?.trim() || null,
+      ...(withAvatarPokemonId ? [avatarPokemonId] : []),
+      input.kind,
+      input.background?.trim() || null,
+      input.conclusion?.trim() || null,
+      input.content ?? '',
+      JSON.stringify(artifacts),
+      JSON.stringify(attachments),
+      JSON.stringify(mentions),
+      input.needsUserAttention ? 1 : 0,
+      createdAt,
+    ];
+    const placeholders = insertCols.map(() => '?').join(', ');
+    const info = db
+      .prepare(`INSERT INTO group_messages (${insertCols.join(', ')}) VALUES (${placeholders})`)
+      .run(...insertVals);
 
     touchChannel(channelId, createdAt);
 
@@ -936,10 +914,14 @@ export function createGroupChatRepository(resolveDb: () => Database = getConnect
       const since = Math.max(0, Math.floor(options.sinceId));
       const rows = scopedChannelId
         ? (db
-            .prepare('SELECT * FROM group_messages WHERE channel_id = ? AND id > ? ORDER BY id ASC LIMIT ?')
+            .prepare(
+              'SELECT * FROM group_messages WHERE channel_id = ? AND id > ? ORDER BY created_at ASC, msg_uid ASC, id ASC LIMIT ?',
+            )
             .all(scopedChannelId, since, limit + 1) as GroupMessageRow[])
         : (db
-            .prepare('SELECT * FROM group_messages WHERE id > ? ORDER BY id ASC LIMIT ?')
+            .prepare(
+              'SELECT * FROM group_messages WHERE id > ? ORDER BY created_at ASC, msg_uid ASC, id ASC LIMIT ?',
+            )
             .all(since, limit + 1) as GroupMessageRow[]);
       const hasMore = rows.length > limit;
       return {
@@ -950,13 +932,62 @@ export function createGroupChatRepository(resolveDb: () => Database = getConnect
 
     if (typeof options.beforeId === 'number' && Number.isFinite(options.beforeId)) {
       const before = Math.max(0, Math.floor(options.beforeId));
-      const rows = scopedChannelId
-        ? (db
-            .prepare('SELECT * FROM group_messages WHERE channel_id = ? AND id < ? ORDER BY id DESC LIMIT ?')
-            .all(scopedChannelId, before, limit + 1) as GroupMessageRow[])
-        : (db
-            .prepare('SELECT * FROM group_messages WHERE id < ? ORDER BY id DESC LIMIT ?')
-            .all(before, limit + 1) as GroupMessageRow[]);
+      const anchor = getMessageById(before);
+      const rows = anchor
+        ? scopedChannelId
+          ? (db
+              .prepare(
+                `SELECT * FROM group_messages
+                 WHERE channel_id = ?
+                   AND (
+                     created_at < ?
+                     OR (created_at = ? AND msg_uid < ?)
+                     OR (created_at = ? AND msg_uid = ? AND id < ?)
+                   )
+                 ORDER BY created_at DESC, msg_uid DESC, id DESC
+                 LIMIT ?`,
+              )
+              .all(
+                scopedChannelId,
+                anchor.createdAt,
+                anchor.createdAt,
+                anchor.msgUid,
+                anchor.createdAt,
+                anchor.msgUid,
+                anchor.id,
+                limit + 1,
+              ) as GroupMessageRow[])
+          : (db
+              .prepare(
+                `SELECT * FROM group_messages
+                 WHERE (
+                   created_at < ?
+                   OR (created_at = ? AND msg_uid < ?)
+                   OR (created_at = ? AND msg_uid = ? AND id < ?)
+                 )
+                 ORDER BY created_at DESC, msg_uid DESC, id DESC
+                 LIMIT ?`,
+              )
+              .all(
+                anchor.createdAt,
+                anchor.createdAt,
+                anchor.msgUid,
+                anchor.createdAt,
+                anchor.msgUid,
+                anchor.id,
+                limit + 1,
+              ) as GroupMessageRow[])
+        : scopedChannelId
+          ? (db
+              .prepare(
+                'SELECT * FROM group_messages WHERE channel_id = ? AND id < ? ORDER BY created_at DESC, msg_uid DESC, id DESC LIMIT ?',
+              )
+              .all(scopedChannelId, before, limit + 1) as GroupMessageRow[])
+          : (db
+              .prepare(
+                'SELECT * FROM group_messages WHERE id < ? ORDER BY created_at DESC, msg_uid DESC, id DESC LIMIT ?',
+              )
+              .all(before, limit + 1) as GroupMessageRow[]);
       const hasMore = rows.length > limit;
       return {
         messages: rows.slice(0, limit).reverse().map(mapMessageRow),
@@ -966,10 +997,12 @@ export function createGroupChatRepository(resolveDb: () => Database = getConnect
 
     const rows = scopedChannelId
       ? (db
-          .prepare('SELECT * FROM group_messages WHERE channel_id = ? ORDER BY id DESC LIMIT ?')
+          .prepare(
+            'SELECT * FROM group_messages WHERE channel_id = ? ORDER BY created_at DESC, msg_uid DESC, id DESC LIMIT ?',
+          )
           .all(scopedChannelId, limit + 1) as GroupMessageRow[])
       : (db
-          .prepare('SELECT * FROM group_messages ORDER BY id DESC LIMIT ?')
+          .prepare('SELECT * FROM group_messages ORDER BY created_at DESC, msg_uid DESC, id DESC LIMIT ?')
           .all(limit + 1) as GroupMessageRow[]);
     const hasMore = rows.length > limit;
     return {
@@ -994,6 +1027,20 @@ export function createGroupChatRepository(resolveDb: () => Database = getConnect
       messages: rows.slice(0, limit).map(mapMessageRow),
       hasMore,
     };
+  };
+
+  const getLatestMessageIdAtOrBefore = (channelId: string, createdAt: string): number => {
+    const cleanCreatedAt = createdAt.trim();
+    if (!cleanCreatedAt) return 0;
+    const row = resolveDb()
+      .prepare(
+        `SELECT id FROM group_messages
+         WHERE channel_id = ? AND created_at <= ?
+         ORDER BY created_at DESC, msg_uid DESC, id DESC
+         LIMIT 1`,
+      )
+      .get(normalizeChannelId(channelId), cleanCreatedAt) as { id: number } | undefined;
+    return Number(row?.id ?? 0);
   };
 
   const getLatestMessageId = (channelId?: string | null): number => {
@@ -1025,8 +1072,24 @@ export function createGroupChatRepository(resolveDb: () => Database = getConnect
       params.push(Math.max(0, Math.floor(options.afterId)));
     }
     if (typeof options.beforeId === 'number' && Number.isFinite(options.beforeId)) {
-      clauses.push('id < ?');
-      params.push(Math.max(0, Math.floor(options.beforeId)));
+      const before = Math.max(0, Math.floor(options.beforeId));
+      const anchor = options.afterId === undefined ? getMessageById(before) : null;
+      if (anchor) {
+        clauses.push(
+          '(created_at < ? OR (created_at = ? AND msg_uid < ?) OR (created_at = ? AND msg_uid = ? AND id < ?))',
+        );
+        params.push(
+          anchor.createdAt,
+          anchor.createdAt,
+          anchor.msgUid,
+          anchor.createdAt,
+          anchor.msgUid,
+          anchor.id,
+        );
+      } else {
+        clauses.push('id < ?');
+        params.push(before);
+      }
     }
     const excluded = options.excludeSenderTypes ?? [];
     if (excluded.length > 0) {
@@ -1220,7 +1283,7 @@ export function createGroupChatRepository(resolveDb: () => Database = getConnect
     userReaderId: string,
   ): GroupChannelSummary => {
     const latestRow = resolveDb()
-      .prepare('SELECT * FROM group_messages WHERE channel_id = ? ORDER BY id DESC LIMIT 1')
+      .prepare('SELECT * FROM group_messages WHERE channel_id = ? ORDER BY created_at DESC, msg_uid DESC, id DESC LIMIT 1')
       .get(channel.id) as GroupMessageRow | undefined;
     const latestMessage = latestRow ? mapMessageRow(latestRow) : null;
     const unreadCount = countUnread(userReaderId, {
@@ -1280,10 +1343,20 @@ export function createGroupChatRepository(resolveDb: () => Database = getConnect
 
     const rows = db
       .prepare(`
-        WITH latest_ids AS (
-          SELECT channel_id, MAX(id) AS max_id
+        WITH latest_ranked AS (
+          SELECT
+            id,
+            channel_id,
+            ROW_NUMBER() OVER (
+              PARTITION BY channel_id
+              ORDER BY created_at DESC, msg_uid DESC, id DESC
+            ) AS rn
           FROM group_messages
-          GROUP BY channel_id
+        ),
+        latest_ids AS (
+          SELECT channel_id, id AS max_id
+          FROM latest_ranked
+          WHERE rn = 1
         ),
         unread_counts AS (
           SELECT
@@ -1493,6 +1566,211 @@ export function createGroupChatRepository(resolveDb: () => Database = getConnect
     return listHistoricalSendersByChannelIds([normalized]).get(normalized) ?? [];
   };
 
+  const REMOTE_AVATAR_CACHE_CONFIG_KEY = 'remote_agent_avatars_v1';
+
+  type PersistedRemoteAvatarSnapshotRecord = {
+    id: string;
+    name?: string | null;
+    role?: string | null;
+    sessionId?: string | null;
+    avatarPokemonId?: number | null;
+  };
+
+  /**
+   * Loads offline-resilient remote agent avatar snapshots from SQLite:
+   * 1) `app_config['remote_agent_avatars_v1']` (primary persisted cache written whenever remote avatars are observed),
+   * 2) `group_channels.participants_json` (for remote participants carrying persisted `avatarPokemonId`),
+   * 3) `group_messages` (`node_id <> 'local' AND avatar_pokemon_id IS NOT NULL`).
+   */
+  const loadPersistedRemoteAvatarSnapshots = (): Record<string, PersistedRemoteAvatarSnapshotRecord[]> => {
+    const db = resolveDb();
+    const byNode = new Map<string, Map<string, PersistedRemoteAvatarSnapshotRecord>>();
+
+    const mergeRecord = (
+      rawNodeId: string | null | undefined,
+      record: PersistedRemoteAvatarSnapshotRecord,
+      preferIncoming = false,
+    ) => {
+      const nodeId = rawNodeId?.trim() || '';
+      const id = record.id?.trim() || '';
+      if (!nodeId || nodeId === 'local' || !id) return;
+      let nodeMap = byNode.get(nodeId);
+      if (!nodeMap) {
+        nodeMap = new Map();
+        byNode.set(nodeId, nodeMap);
+      }
+      const prev = nodeMap.get(id);
+      const nextAvatar = normalizeStoredPokemonId(record.avatarPokemonId);
+      const prevAvatar = normalizeStoredPokemonId(prev?.avatarPokemonId);
+      const nextName = record.name?.trim() || null;
+      const nextRole = record.role?.trim() || null;
+      const nextSession = record.sessionId?.trim() || null;
+      nodeMap.set(id, {
+        id,
+        name: preferIncoming ? (nextName ?? prev?.name ?? null) : (prev?.name ?? nextName),
+        role: preferIncoming ? (nextRole ?? prev?.role ?? null) : (prev?.role ?? nextRole),
+        sessionId: preferIncoming ? (nextSession ?? prev?.sessionId ?? null) : (prev?.sessionId ?? nextSession),
+        avatarPokemonId: preferIncoming ? (nextAvatar ?? prevAvatar) : (prevAvatar ?? nextAvatar),
+      });
+    };
+
+    // 1. Primary persisted snapshot in `app_config`.
+    if (hasTable(db, 'app_config')) {
+      try {
+        const row = db
+          .prepare('SELECT value FROM app_config WHERE key = ?')
+          .get(REMOTE_AVATAR_CACHE_CONFIG_KEY) as { value?: string } | undefined;
+        if (row?.value) {
+          const parsed = JSON.parse(row.value) as unknown;
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+            for (const [nodeId, list] of Object.entries(parsed as Record<string, unknown>)) {
+              if (!Array.isArray(list)) continue;
+              for (const item of list) {
+                if (!item || typeof item !== 'object') continue;
+                const rec = item as Record<string, unknown>;
+                const id = typeof rec.id === 'string' ? rec.id.trim() : '';
+                if (!id) continue;
+                mergeRecord(
+                  nodeId,
+                  {
+                    id,
+                    name: typeof rec.name === 'string' ? rec.name.trim() || null : null,
+                    role: typeof rec.role === 'string' ? rec.role.trim() || null : null,
+                    sessionId: typeof rec.sessionId === 'string' ? rec.sessionId.trim() || null : null,
+                    avatarPokemonId: normalizeStoredPokemonId(rec.avatarPokemonId),
+                  },
+                  true,
+                );
+              }
+            }
+          }
+        }
+      } catch {
+        // Ignore corrupt config JSON cleanly.
+      }
+    }
+
+    // 2. Fallback from `group_channels.participants_json` (covers upgrades before first live refresh).
+    if (hasTable(db, 'group_channels')) {
+      try {
+        const channelRows = db
+          .prepare('SELECT participants_json FROM group_channels ORDER BY updated_at DESC')
+          .all() as Array<{ participants_json: string }>;
+        for (const ch of channelRows) {
+          const participants = parseParticipantsJson(ch.participants_json);
+          for (const p of participants) {
+            if (p.kind === 'user' || !p.nodeId || p.nodeId === 'local') continue;
+            const id = p.agentId?.trim() || p.taskId?.trim() || '';
+            const avatarId = normalizeStoredPokemonId(p.avatarPokemonId);
+            if (!id || avatarId === null) continue;
+            const label = p.label?.trim() || '';
+            mergeRecord(p.nodeId, {
+              id,
+              name: label && label !== id ? label : null,
+              role: p.kind === 'owner' || p.taskId === '_friday' ? '总控' : null,
+              sessionId: p.sessionId?.trim() || null,
+              avatarPokemonId: avatarId,
+            });
+          }
+        }
+      } catch {
+        // Non-fatal fallback scan.
+      }
+    }
+
+    // 3. Fallback from `group_messages.avatar_pokemon_id` (most recent per remote sender).
+    if (hasTable(db, 'group_messages') && hasMessageAvatarPokemonIdColumn(db)) {
+      try {
+        const withAgentId = hasMessageAgentIdColumn(db);
+        const msgRows = db
+          .prepare(`
+            SELECT
+              node_id,
+              ${withAgentId ? 'agent_id' : 'NULL AS agent_id'},
+              task_id,
+              session_id,
+              sender_type,
+              sender_name,
+              avatar_pokemon_id
+            FROM group_messages
+            WHERE node_id <> 'local'
+              AND sender_type IN ('owner', 'member')
+              AND avatar_pokemon_id IS NOT NULL
+            ORDER BY created_at DESC, id DESC
+          `)
+          .all() as Array<{
+          node_id: string;
+          agent_id: string | null;
+          task_id: string | null;
+          session_id: string | null;
+          sender_type: GroupMessageSenderType;
+          sender_name: string;
+          avatar_pokemon_id: number | null;
+        }>;
+        for (const row of msgRows) {
+          const id = row.agent_id?.trim() || (row.sender_type === 'owner' ? '_friday' : row.task_id?.trim()) || '';
+          const avatarId = normalizeStoredPokemonId(row.avatar_pokemon_id);
+          if (!id || avatarId === null) continue;
+          const name = row.sender_name?.trim() || '';
+          mergeRecord(row.node_id, {
+            id,
+            name: name && name !== id ? name : null,
+            role: row.sender_type === 'owner' || row.task_id === '_friday' ? '总控' : null,
+            sessionId: row.session_id?.trim() || null,
+            avatarPokemonId: avatarId,
+          });
+        }
+      } catch {
+        // Non-fatal fallback scan.
+      }
+    }
+
+    const result: Record<string, PersistedRemoteAvatarSnapshotRecord[]> = {};
+    for (const [nodeId, map] of byNode.entries()) {
+      result[nodeId] = Array.from(map.values());
+    }
+    return result;
+  };
+
+  /** Persists the current remote agent avatar snapshot map into SQLite `app_config`. */
+  const savePersistedRemoteAvatarSnapshots = (
+    snapshots: Record<string, ReadonlyArray<PersistedRemoteAvatarSnapshotRecord>>,
+  ): void => {
+    const db = resolveDb();
+    if (!hasTable(db, 'app_config')) return;
+    try {
+      const sanitized: Record<string, PersistedRemoteAvatarSnapshotRecord[]> = {};
+      for (const [rawNodeId, list] of Object.entries(snapshots)) {
+        const nodeId = rawNodeId.trim();
+        if (!nodeId || nodeId === 'local' || !Array.isArray(list) || list.length === 0) continue;
+        const cleanList: PersistedRemoteAvatarSnapshotRecord[] = [];
+        for (const item of list) {
+          const id = item.id?.trim();
+          if (!id) continue;
+          cleanList.push({
+            id,
+            name: item.name?.trim() || null,
+            role: item.role?.trim() || null,
+            sessionId: item.sessionId?.trim() || null,
+            avatarPokemonId: normalizeStoredPokemonId(item.avatarPokemonId),
+          });
+        }
+        if (cleanList.length > 0) {
+          sanitized[nodeId] = cleanList;
+        }
+      }
+      db.prepare(
+        `INSERT INTO app_config (key, value, updated_at)
+         VALUES (?, ?, CURRENT_TIMESTAMP)
+         ON CONFLICT(key) DO UPDATE SET
+           value = excluded.value,
+           updated_at = CURRENT_TIMESTAMP`,
+      ).run(REMOTE_AVATAR_CACHE_CONFIG_KEY, JSON.stringify(sanitized));
+    } catch {
+      // Best-effort offline cache persistence must never interrupt chat flow.
+    }
+  };
+
   return {
     ensureDefaultGroupChannel,
     getChannelById,
@@ -1510,6 +1788,7 @@ export function createGroupChatRepository(resolveDb: () => Database = getConnect
     listMessages,
     listLocalMessagesSince,
     getLatestMessageId,
+    getLatestMessageIdAtOrBefore,
     countChannelMessages,
     getCursor,
     setCursor,
@@ -1519,6 +1798,8 @@ export function createGroupChatRepository(resolveDb: () => Database = getConnect
     listMemberActivityStats,
     listChannelHistoricalSenders,
     listHistoricalSendersByChannelIds,
+    loadPersistedRemoteAvatarSnapshots,
+    savePersistedRemoteAvatarSnapshots,
   };
 }
 

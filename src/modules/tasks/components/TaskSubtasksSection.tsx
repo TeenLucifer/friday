@@ -2,7 +2,9 @@ import type { FormEvent } from 'react';
 
 import type { TaskWorkspaceActions } from '@/modules/tasks/context/TasksContext';
 import {
+  decodeAssigneeCompositeValue,
   normalizeBoardTaskStatus,
+  resolveAssigneeCompositeValue,
   type BoardTaskStatus,
   type ExtendedWorkbenchTask,
   type TaskAgentRecord,
@@ -20,6 +22,7 @@ export type TaskSubtasksSectionProps = {
   subtasks: readonly ExtendedWorkbenchTask[];
   doneSubtasks: number;
   activeNodeId: string;
+  agentByCompositeKey: ReadonlyMap<string, TaskAgentRecord>;
   agentById: ReadonlyMap<string, TaskAgentRecord>;
   subtaskStatusOptions: FridaySelectOption[];
   subtaskAssigneeSelectOptions: FridaySelectOption[];
@@ -30,7 +33,10 @@ export type TaskSubtasksSectionProps = {
   workspaceActions: TaskWorkspaceActions;
   onSelectTask: (taskId: string) => void;
   onUpdateTaskStatus: (taskId: string, status: BoardTaskStatus) => Promise<unknown>;
-  onUpdateSubtaskAssignee: (taskId: string, assigneeAgentId: string | null) => Promise<unknown>;
+  onUpdateSubtaskAssignee: (
+    taskId: string,
+    assignee: { assigneeAgentId: string | null; assigneeNodeId: string | null },
+  ) => Promise<unknown>;
   onNewSubtaskTitleChange: (value: string) => void;
   onNewSubtaskAssigneeChange: (value: string) => void;
   onCreateSubtask: (event: FormEvent) => void;
@@ -42,6 +48,7 @@ export function TaskSubtasksSection({
   subtasks,
   doneSubtasks,
   activeNodeId,
+  agentByCompositeKey,
   agentById,
   subtaskStatusOptions,
   subtaskAssigneeSelectOptions,
@@ -74,7 +81,15 @@ export function TaskSubtasksSection({
         <div className="space-y-1.5">
           {subtasks.map((child) => {
             const childStatus = normalizeBoardTaskStatus(child.status);
-            const childAssignee = child.assigneeAgentId ? agentById.get(child.assigneeAgentId) : undefined;
+            const childAssigneeKey = resolveAssigneeCompositeValue(
+              child.assigneeAgentId,
+              child.assigneeNodeId,
+              activeNodeId,
+            );
+            const childAssignee = childAssigneeKey
+              ? (agentByCompositeKey.get(childAssigneeKey)
+                ?? (child.assigneeAgentId ? agentById.get(child.assigneeAgentId) : undefined))
+              : undefined;
             const childTerminalTarget = childAssignee?.sessionId
               ? {
                   session: {
@@ -143,10 +158,10 @@ export function TaskSubtasksSection({
                     ariaLabel={`指派「${child.title}」负责人`}
                     data-testid={`drawer-subtask-assignee-${child.id}`}
                     size="xs"
-                    value={child.assigneeAgentId ?? ''}
+                    value={childAssigneeKey}
                     options={subtaskAssigneeSelectOptions}
                     onChange={(nextValue) =>
-                      void onUpdateSubtaskAssignee(child.id, nextValue || null)
+                      void onUpdateSubtaskAssignee(child.id, decodeAssigneeCompositeValue(nextValue))
                     }
                     className="min-w-0 flex-1 bg-card"
                   />

@@ -24,7 +24,10 @@ export type ClaudeConfigPathOptions = {
   env?: NodeJS.ProcessEnv;
 };
 
-export type EnsureClaudeProjectTrustedOptions = ClaudeConfigPathOptions;
+export type EnsureClaudeProjectTrustedOptions = ClaudeConfigPathOptions & {
+  /** Override platform detection (useful in tests). */
+  platform?: NodeJS.Platform;
+};
 
 export type FindDriftedClaudeSessionOptions = ClaudeConfigPathOptions & {
   cwd: string;
@@ -101,7 +104,24 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
 }
 
 /**
- * Atomically marks `projects[resolvedCwd].hasTrustDialogAccepted = true` in `~/.claude.json`
+ * Normalizes a workspace directory path into the exact key format Claude Code 2.1.x
+ * expects inside `~/.claude.json.projects`: forward slashes on Windows (`D:/path/to/dir`),
+ * resolved POSIX path elsewhere.
+ */
+export function normalizeClaudeProjectKey(
+  cwd: string,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  const trimmed = cwd.trim();
+  const isWindowsPath = platform === 'win32' || /^[a-zA-Z]:[\\/]/.test(trimmed);
+  if (isWindowsPath) {
+    return path.win32.resolve(trimmed).replace(/\\/g, '/');
+  }
+  return path.resolve(trimmed);
+}
+
+/**
+ * Atomically marks `projects[projectKey].hasTrustDialogAccepted = true` in `~/.claude.json`
  * while preserving all existing keys and enforcing `0600` file permissions on POSIX hosts.
  *
  * Returns `true` when the workspace is already trusted or successfully persisted, and `false`
@@ -115,7 +135,8 @@ export function ensureClaudeProjectTrusted(
     return false;
   }
 
-  const resolvedCwd = path.resolve(cwd);
+  const resolvedCwd = normalizeClaudeProjectKey(cwd, options.platform);
+  const legacyBackslashKey = /^[a-zA-Z]:\//.test(resolvedCwd) ? resolvedCwd.replace(/\//g, '\\') : null;
   const configPath = resolveClaudeGlobalConfigPath(options);
   let parsedConfig: Record<string, unknown> = {};
 
@@ -150,11 +171,16 @@ export function ensureClaudeProjectTrusted(
   const existingProjects = isPlainRecord(parsedConfig.projects)
     ? { ...parsedConfig.projects }
     : {};
-  const existingEntry = isPlainRecord(existingProjects[resolvedCwd])
-    ? { ...(existingProjects[resolvedCwd] as Record<string, unknown>) }
-    : {};
+  const existingPrimary = isPlainRecord(existingProjects[resolvedCwd])
+    ? (existingProjects[resolvedCwd] as Record<string, unknown>)
+    : null;
+  const existingLegacy =
+    !existingPrimary && legacyBackslashKey && isPlainRecord(existingProjects[legacyBackslashKey])
+      ? (existingProjects[legacyBackslashKey] as Record<string, unknown>)
+      : null;
+  const existingEntry = existingPrimary ? { ...existingPrimary } : existingLegacy ? { ...existingLegacy } : {};
 
-  if (existingEntry.hasTrustDialogAccepted === true) {
+  if (existingPrimary?.hasTrustDialogAccepted === true) {
     return true;
   }
 

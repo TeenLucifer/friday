@@ -38,6 +38,7 @@ type SidebarProjectTreeProps = {
   expandRootsByDefault?: boolean;
   flatSingleRoot?: boolean;
   nodeId?: string;
+  uploadRootPath?: string;
   externalGitSnapshots?: WorkspaceGitStatus[];
   onFilesystemChange?: () => void;
   renderProject: (project: Project, toggleDirectory: () => void, expanded: boolean, git?: FileGitDecoration) => ReactNode;
@@ -148,7 +149,7 @@ const GIT_STATUS_LABELS: Record<FileGitDecoration['status'], string> = {
 };
 
 /** Used by SidebarProjectList to display files using VS Code's virtualized, keyboard-accessible AsyncDataTree. */
-export default function SidebarProjectTree({ projects, sortOrder = 'name', directoryRefreshVersion = 0, selectedProject, revealMatches, expandRootsByDefault = false, flatSingleRoot = false, nodeId, externalGitSnapshots, onFilesystemChange, renderProject, onOpenFile, onDirectorySelect, onOpenSessions, onRenameProject, onRemoveProject, t }: SidebarProjectTreeProps) {
+export default function SidebarProjectTree({ projects, sortOrder = 'name', directoryRefreshVersion = 0, selectedProject, revealMatches, expandRootsByDefault = false, flatSingleRoot = false, nodeId, uploadRootPath, externalGitSnapshots, onFilesystemChange, renderProject, onOpenFile, onDirectorySelect, onOpenSessions, onRenameProject, onRemoveProject, t }: SidebarProjectTreeProps) {
   const roots = useMemo(() => buildDirectoryTree(projects, sortOrder), [projects, sortOrder]);
   const host = useRef<HTMLDivElement>(null);
   const widget = useRef<NativeTree | null>(null);
@@ -184,7 +185,7 @@ export default function SidebarProjectTree({ projects, sortOrder = 'name', direc
     [nodeId, watchPaths],
   );
   useFileSystemWatch(effectiveWatchPaths, invalidateDirectories);
-  const upload = useFileTreeUpload({ selectedProject, nodeId,
+  const upload = useFileTreeUpload({ selectedProject, nodeId, uploadRootPath,
     onRefresh: () => { refresh.current(true); setFilesystemVersion((version) => version + 1); onFilesystemChange?.(); },
     showToast: (message, type) => { if (type === 'error') setError(message); },
   });
@@ -417,7 +418,7 @@ export default function SidebarProjectTree({ projects, sortOrder = 'name', direc
   const dropDestination = (target: EventTarget) => {
     const element = (target as HTMLElement).closest('.monaco-list-row')?.querySelector<HTMLElement>('[data-tree-key]');
     const node = rows.find((row) => row.node.key === element?.dataset.treeKey)?.node;
-    const path = node ? node.type === 'file' ? node.path.replace(/\/[^/]+$/, '') : node.path : selectedProject?.fullPath || selectedProject?.path;
+    const path = node ? node.type === 'file' ? node.path.replace(/[\\/][^\\/]+$/, '') : node.path : selectedProject?.fullPath || selectedProject?.path;
     return path ? { path, project: ownerOf(path) } : null;
   };
   return <div className="flex h-full min-h-0 flex-col"
@@ -478,7 +479,7 @@ export default function SidebarProjectTree({ projects, sortOrder = 'name', direc
           </button>}
       </div>, container, node.key);
     })}
-    {fileMenu && <WorkspaceFileMenu key={fileMenu.key} target={fileMenu} nodeId={nodeId} onClose={closeFileMenu}
+    {fileMenu && <WorkspaceFileMenu key={fileMenu.key} target={fileMenu} nodeId={nodeId} uploadRootPath={uploadRootPath} onClose={closeFileMenu}
       clipboard={fileClipboard} onCopyFile={setFileClipboard}
       onRefresh={() => { refresh.current(true); setFilesystemVersion((version) => version + 1); onFilesystemChange?.(); }}
       onOpenFile={onOpenFile} onOpenSessions={onOpenSessions} onRenameProject={onRenameProject} onRemoveProject={onRemoveProject}

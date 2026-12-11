@@ -78,11 +78,34 @@ export default function SidebarRepoFilesPanel({
   t,
 }: SidebarRepoFilesPanelProps) {
   const palette = usePaletteOps();
-  const { getNodeLabel } = useNodes();
-  const { getNodeSnapshot, workspaceActions } = useTasks();
+  const nodesContext = useNodes();
+  const { getNodeLabel } = nodesContext;
+  const { getNodeSnapshot, workbenchRoot, workspaceActions } = useTasks();
   const targetNodeId = normalizeNodeId(target.nodeId);
   const isRemoteTarget = isRemoteNodeId(targetNodeId);
   const remoteSnapshot = isRemoteTarget ? getNodeSnapshot?.(targetNodeId) : undefined;
+  const isTargetNodeOnline = useMemo(() => {
+    if (!isRemoteTarget) return true;
+    const nodesList = Array.isArray(nodesContext.nodes) ? nodesContext.nodes : [];
+    const matched = nodesList.find((item) => normalizeNodeId(item.id) === targetNodeId);
+    if (matched) {
+      return Boolean(matched.isLocal || matched.status === 'online');
+    }
+    if (Array.isArray(nodesContext.onlineNodes) && nodesList.length > 0) {
+      return nodesContext.onlineNodes.some((item) => normalizeNodeId(item.id) === targetNodeId);
+    }
+    if (remoteSnapshot?.isOffline) return false;
+    return true;
+  }, [isRemoteTarget, nodesContext.nodes, nodesContext.onlineNodes, remoteSnapshot?.isOffline, targetNodeId]);
+  const isTargetNodeKnownOffline =
+    isRemoteTarget
+    && !nodesContext.isLoading
+    && !isTargetNodeOnline;
+
+  useEffect(() => {
+    if (!isTargetNodeKnownOffline) return;
+    onClose();
+  }, [isTargetNodeKnownOffline, onClose]);
   const drag = useRef<{ x: number; width: number } | null>(null);
   useEffect(() => {
     if (embedded && drag.current) {
@@ -114,13 +137,16 @@ export default function SidebarRepoFilesPanel({
   // Bumps after checkout so SidebarProjectTree re-reads disk contents for the new branch.
   const [treeRefreshVersion, setTreeRefreshVersion] = useState(0);
 
-  const targetProject = useMemo<Project>(() => {
+  const { targetProject, uploadRootPath } = useMemo<{ targetProject: Project; uploadRootPath: string }>(() => {
     if (isRemoteTarget) {
       return {
-        projectId: remoteSnapshot?.workbenchProjectId ?? workbenchProjectId ?? `repo:${target.name}`,
-        path: target.path,
-        fullPath: target.path,
-        displayName: target.name,
+        targetProject: {
+          projectId: remoteSnapshot?.workbenchProjectId ?? workbenchProjectId ?? `repo:${target.name}`,
+          path: target.path,
+          fullPath: target.path,
+          displayName: target.name,
+        },
+        uploadRootPath: remoteSnapshot?.workbenchRoot ?? '',
       };
     }
 
@@ -128,7 +154,12 @@ export default function SidebarRepoFilesPanel({
     const exact = projects.find(
       (project) => normalizePathKey(project.fullPath || project.path || '') === targetKey,
     );
-    if (exact) return exact;
+    if (exact) {
+      return {
+        targetProject: exact,
+        uploadRootPath: exact.fullPath || exact.path || '',
+      };
+    }
 
     // Fallback to the closest ancestor project (e.g. D:/workbench) so file reads/saves stay authorized.
     const ancestor = projects
@@ -139,12 +170,24 @@ export default function SidebarRepoFilesPanel({
       .sort((a, b) => (b.fullPath || b.path || '').length - (a.fullPath || a.path || '').length)[0];
 
     return {
-      projectId: ancestor?.projectId ?? workbenchProjectId ?? `repo:${target.name}`,
-      path: target.path,
-      fullPath: target.path,
-      displayName: target.name,
+      targetProject: {
+        projectId: ancestor?.projectId ?? workbenchProjectId ?? `repo:${target.name}`,
+        path: target.path,
+        fullPath: target.path,
+        displayName: target.name,
+      },
+      uploadRootPath: ancestor?.fullPath || ancestor?.path || workbenchRoot || '',
     };
-  }, [isRemoteTarget, projects, remoteSnapshot?.workbenchProjectId, target.name, target.path, workbenchProjectId]);
+  }, [
+    isRemoteTarget,
+    projects,
+    remoteSnapshot?.workbenchProjectId,
+    remoteSnapshot?.workbenchRoot,
+    target.name,
+    target.path,
+    workbenchProjectId,
+    workbenchRoot,
+  ]);
 
   const singleProjectList = useMemo(() => [targetProject], [targetProject]);
 
@@ -160,6 +203,10 @@ export default function SidebarRepoFilesPanel({
   }, [isRemoteTarget, projects, target.path, targetProject.projectId]);
 
   useEffect(() => {
+    if (isRemoteTarget && !isTargetNodeOnline) {
+      setGitState(null);
+      return;
+    }
     let disposed = false;
     let lastFocusFetchAt = 0;
     const FOCUS_COOLDOWN_MS = 3_000;
@@ -198,7 +245,16 @@ export default function SidebarRepoFilesPanel({
       window.clearInterval(timer);
       window.removeEventListener('focus', onFocus);
     };
-  }, [directoryRefreshVersion, gitRefreshTick, statusRequestPath, target.path, targetNodeId, targetProject.projectId]);
+  }, [
+    directoryRefreshVersion,
+    gitRefreshTick,
+    isRemoteTarget,
+    isTargetNodeOnline,
+    statusRequestPath,
+    target.path,
+    targetNodeId,
+    targetProject.projectId,
+  ]);
 
   const activeGitState = gitState && normalizePathKey(gitState.path) === normalizePathKey(target.path) ? gitState : null;
   const gitStatus = activeGitState?.status ?? null;
@@ -212,7 +268,7 @@ export default function SidebarRepoFilesPanel({
   const hasGitRepo = Boolean(gitStatus);
 
   useEffect(() => {
-    if (!hasGitRepo) return;
+    if (!hasGitRepo || (isRemoteTarget && !isTargetNodeOnline)) return;
     let disposed = false;
     const fetchBranches = async () => {
       try {
@@ -598,6 +654,7 @@ export default function SidebarRepoFilesPanel({
             revealMatches={false}
             flatSingleRoot
             nodeId={targetNodeId}
+            uploadRootPath={uploadRootPath}
             externalGitSnapshots={externalGitSnapshots}
             onFilesystemChange={handleFilesystemChange}
             t={t}

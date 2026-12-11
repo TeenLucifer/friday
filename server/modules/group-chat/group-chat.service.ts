@@ -196,6 +196,39 @@ export type AgentMetaOriginMeta = {
   sourceNodeId?: string;
 };
 
+export type TasksUpdatedEvent = {
+  type: 'tasks_updated';
+  nodeId: string;
+  taskId?: string;
+};
+
+export type TasksUpdatedOriginMeta = {
+  origin: 'local' | 'upstream' | 'downstream';
+  sourceNodeId?: string;
+};
+
+export type ReadCursorUpdatedEvent = {
+  type: 'read_cursor_updated';
+  channelId: string;
+  channel?: GroupChannelRecord | null;
+  lastMessageId: number;
+  lastReadMsgUid: string | null;
+  lastReadCreatedAt: string | null;
+};
+
+export type ReadCursorOriginMeta = {
+  origin: 'local' | 'upstream' | 'downstream';
+  sourceNodeId?: string;
+};
+
+export type IngestRemoteReadCursorInput = {
+  channelId: string;
+  channel?: GroupChannelRecord | null;
+  lastReadMsgUid?: string | null;
+  lastReadCreatedAt?: string | null;
+  sourceNodeId?: string;
+};
+
 export type AgentProgressionUpdatedEvent = {
   type: 'agent.progression_updated';
   nodeId: string;
@@ -460,6 +493,8 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
     listRemoteNodes: dependencies.listRemoteNodes,
     fetchRemoteNodeAgents: dependencies.fetchRemoteNodeAgents,
     remoteAvatarCacheTtlMs: dependencies.remoteAvatarCacheTtlMs,
+    loadPersistedRemoteAvatars: () => repository.loadPersistedRemoteAvatarSnapshots(),
+    savePersistedRemoteAvatars: (snapshots) => repository.savePersistedRemoteAvatarSnapshots(snapshots),
   });
   const {
     normalizeAvatarLookupNodeId,
@@ -943,6 +978,12 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
   >();
   const agentMetaUpdatedListeners = new Set<
     (event: AgentMetaUpdatedEvent, meta: AgentMetaOriginMeta) => void
+  >();
+  const tasksUpdatedListeners = new Set<
+    (event: TasksUpdatedEvent, meta: TasksUpdatedOriginMeta) => void
+  >();
+  const readCursorUpdatedListeners = new Set<
+    (event: ReadCursorUpdatedEvent, meta: ReadCursorOriginMeta) => void
   >();
 
   const emitChannelUpserted = (
@@ -2802,21 +2843,50 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
     });
 
     let resolvedRemoteAgentId: string | null = incoming.agentId?.trim() || null;
-    if (
-      !resolvedRemoteAgentId
-      && (incoming.senderType === 'owner' || incoming.senderType === 'member')
-      && incoming.sessionId?.trim()
-    ) {
+    let resolvedRemoteAvatarPokemonId: number | null = normalizeValidPokemonId(incoming.avatarPokemonId);
+    if (incoming.senderType === 'owner' || incoming.senderType === 'member') {
       const remoteLookup = buildAgentAvatarLookup();
       const matchedRemote = resolveAgentMeta(
         {
           nodeId: resolvedNodeId,
+          agentId: resolvedRemoteAgentId,
           sessionId: incoming.sessionId,
+          taskId: incoming.senderType === 'owner' ? OWNER_TASK_ID : incoming.taskId,
         },
         remoteLookup,
       );
-      if (matchedRemote?.id) {
+      if (!resolvedRemoteAgentId && incoming.sessionId?.trim() && matchedRemote?.id) {
         resolvedRemoteAgentId = matchedRemote.id;
+      }
+      if (resolvedRemoteAvatarPokemonId === null && matchedRemote?.avatarPokemonId != null) {
+        resolvedRemoteAvatarPokemonId = normalizeValidPokemonId(matchedRemote.avatarPokemonId);
+      }
+      if (resolvedRemoteAvatarPokemonId !== null && resolvedNodeId !== LOCAL_NODE_ID) {
+        const cacheAgentId =
+          resolvedRemoteAgentId
+          || (incoming.senderType === 'owner' ? OWNER_TASK_ID : incoming.taskId?.trim() || '');
+        if (cacheAgentId) {
+          upsertRemoteAgentAvatarCacheRecord(resolvedNodeId, {
+            id: cacheAgentId,
+            name: incoming.senderName?.trim() && incoming.senderName.trim() !== cacheAgentId
+              ? incoming.senderName.trim()
+              : null,
+            role: incoming.senderType === 'owner' || incoming.taskId === OWNER_TASK_ID ? '总控' : undefined,
+            sessionId: incoming.sessionId?.trim() || null,
+            avatarPokemonId: resolvedRemoteAvatarPokemonId,
+          });
+        }
+      }
+    }
+
+    // B12: Reject non-replay, non-system remote writes into an already-archived project channel.
+    if (!input.isReplay && incoming.senderType !== 'system' && isProjectGroupChannelId(channelId)) {
+      const effectiveChannel = storedChannel ?? repository.getChannelById(channelId);
+      if (effectiveChannel?.projectStatus === 'archived') {
+        throw new AppError('该已归档项目群为只读状态，禁止发送新消息', {
+          code: 'CHANNEL_ARCHIVED_READONLY',
+          statusCode: 403,
+        });
       }
     }
 
@@ -2832,6 +2902,7 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
       agentId: resolvedRemoteAgentId,
       sessionId: incoming.sessionId,
       provider: incoming.provider,
+      avatarPokemonId: resolvedRemoteAvatarPokemonId,
       kind: incoming.kind,
       background: incoming.background,
       conclusion: incoming.conclusion,
@@ -2878,6 +2949,7 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
     const localNodeName = input.nodeName?.trim() || getNodeName();
     let authoritativeSenderName: string | null = null;
     let resolvedSenderAgentId: string | null = input.agentId?.trim() || null;
+    let resolvedSenderAvatarPokemonId: number | null = null;
     if (senderType === 'owner' || senderType === 'member') {
       const senderLookup = buildAgentAvatarLookup();
       const senderMeta = resolveAgentMeta(
@@ -2890,6 +2962,7 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
         senderLookup,
       );
       authoritativeSenderName = senderMeta?.name?.trim() || null;
+      resolvedSenderAvatarPokemonId = normalizeValidPokemonId(senderMeta?.avatarPokemonId);
       if (!resolvedSenderAgentId) {
         if (senderSessionId) {
           // Only bind `agent_id` by exact `(nodeId, sessionId)` when a sessionId is present
@@ -2973,6 +3046,29 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
           code: 'CHANNEL_NOT_FOUND',
           statusCode: 404,
         });
+      }
+
+      if (resolvedChannel && isProjectGroupChannelId(resolvedChannel.id)) {
+        let isArchivedProject = resolvedChannel.projectStatus === 'archived';
+        if (!isArchivedProject && tasksService?.readTask) {
+          const projectRef = resolveProjectChannelRef(resolvedChannel);
+          if (projectRef && (!projectRef.projectNodeId || isSelfNodeId(projectRef.projectNodeId))) {
+            try {
+              const liveTask = await tasksService.readTask(projectRef.projectId);
+              if (liveTask?.status === 'archived') {
+                isArchivedProject = true;
+              }
+            } catch {
+              // Fall back to channel projectStatus when task lookup is unavailable.
+            }
+          }
+        }
+        if (isArchivedProject) {
+          throw new AppError('该已归档项目群为只读状态，禁止发送新消息', {
+            code: 'CHANNEL_ARCHIVED_READONLY',
+            statusCode: 403,
+          });
+        }
       }
     } else if (hasExplicitTarget) {
       const targetParticipant = await buildParticipantFromTarget({
@@ -3154,6 +3250,7 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
       agentId: resolvedSenderAgentId,
       sessionId: input.sessionId?.trim() || null,
       provider: input.provider?.trim() || null,
+      avatarPokemonId: resolvedSenderAvatarPokemonId,
       kind: 'chat',
       background: null,
       conclusion: null,
@@ -3272,9 +3369,15 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
     };
   };
 
-  const markRead = (options: { channelId?: string; readerId?: string; lastMessageId?: number } = {}) => {
+  const markRead = (options: {
+    channelId?: string;
+    readerId?: string;
+    lastMessageId?: number;
+    origin?: 'local' | 'remote';
+  } = {}) => {
     const channelId = resolveReadableChannelId(options.channelId?.trim() || MAIN_GROUP_CHANNEL_ID);
     const readerId = options.readerId?.trim() || USER_READER_ID;
+    const origin = options.origin ?? 'local';
     const latestId = repository.getLatestMessageId(channelId);
     const targetId = typeof options.lastMessageId === 'number' && Number.isFinite(options.lastMessageId)
       ? Math.max(0, Math.floor(options.lastMessageId))
@@ -3301,6 +3404,36 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
         channelUnreadCount: unreadCount,
         totalUnreadCount,
       });
+      broadcastWsFrame({
+        type: 'read_cursor_updated',
+        channelId,
+        lastMessageId: cursor.lastMessageId,
+        unreadCount,
+        totalUnreadCount,
+      });
+
+      if (origin === 'local' && cursor.lastMessageId > 0) {
+        const anchorMsg = repository.getMessageById(cursor.lastMessageId);
+        const channelRecord = repository.getChannelById(channelId);
+        const event: ReadCursorUpdatedEvent = {
+          type: 'read_cursor_updated',
+          channelId,
+          channel: channelRecord,
+          lastMessageId: cursor.lastMessageId,
+          lastReadMsgUid: anchorMsg?.msgUid ?? null,
+          lastReadCreatedAt: anchorMsg?.createdAt ?? null,
+        };
+        for (const listener of [...readCursorUpdatedListeners]) {
+          try {
+            listener(event, { origin: 'local' });
+          } catch (error) {
+            console.warn(
+              '[WARN] GroupChat readCursorUpdated listener failed:',
+              error instanceof Error ? error.message : String(error),
+            );
+          }
+        }
+      }
     }
 
     return {
@@ -3310,6 +3443,63 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
       unreadCount,
       totalUnreadCount,
     };
+  };
+
+  /**
+   * Ingests a remote peer's `user:local` read-cursor advancement (matched by `msgUid` with
+   * `createdAt` fallback), monotonically advancing this node's local user cursor without
+   * re-emitting cross-node sync events.
+   */
+  const ingestRemoteReadCursor = (input: IngestRemoteReadCursorInput) => {
+    const rawChannelId = (input.channel?.id ?? input.channelId)?.trim();
+    if (!rawChannelId) return null;
+
+    let targetChannelId = rawChannelId;
+    if (targetChannelId !== MAIN_GROUP_CHANNEL_ID) {
+      let existingChannel = repository.getChannelById(targetChannelId);
+      if (!existingChannel && input.channel && isProjectGroupChannelId(input.channel.id) && input.channel.projectId) {
+        const projNodeId = input.channel.projectNodeId?.trim() || LOCAL_NODE_ID;
+        existingChannel = repository.findProjectChannel(projNodeId, input.channel.projectId);
+      }
+      if (!existingChannel) {
+        const resolved = resolveReadableChannelId(targetChannelId);
+        existingChannel = repository.getChannelById(resolved);
+      }
+      if (!existingChannel) {
+        return null;
+      }
+      targetChannelId = existingChannel.id;
+    }
+
+    let localTargetMessageId = 0;
+    const cleanUid = input.lastReadMsgUid?.trim() || '';
+    if (cleanUid) {
+      const matched = repository.getMessageByUid(cleanUid);
+      if (matched && matched.channelId === targetChannelId) {
+        localTargetMessageId = matched.id;
+      }
+    }
+    if (localTargetMessageId <= 0 && input.lastReadCreatedAt?.trim()) {
+      localTargetMessageId = repository.getLatestMessageIdAtOrBefore(
+        targetChannelId,
+        input.lastReadCreatedAt.trim(),
+      );
+    }
+    if (localTargetMessageId <= 0) {
+      return null;
+    }
+
+    const previousCursor = repository.getCursor(USER_READER_ID, targetChannelId);
+    if (localTargetMessageId <= previousCursor.lastMessageId) {
+      return null;
+    }
+
+    return markRead({
+      channelId: targetChannelId,
+      readerId: USER_READER_ID,
+      lastMessageId: localTargetMessageId,
+      origin: 'remote',
+    });
   };
 
   const attachWebSocketClient = (
@@ -3486,6 +3676,66 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
     });
   };
 
+  /** Broadcasts a lightweight `tasks_updated` push frame over `/ws/group` to all connected browsers. */
+  const broadcastTasksUpdated = (event?: { nodeId?: string; taskId?: string }): void => {
+    broadcastWsFrame({
+      type: 'tasks_updated',
+      ...(event?.nodeId ? { nodeId: event.nodeId } : {}),
+      ...(event?.taskId ? { taskId: event.taskId } : {}),
+    });
+  };
+
+  /**
+   * Publishes or ingests a task/project mutation notification:
+   * - Broadcasts `{ type: 'tasks_updated', nodeId, taskId? }` over local `/ws/group`.
+   * - Notifies `/ws/group-sync` listeners so local mutations hot-push to paired peers.
+   */
+  const publishTasksUpdated = (
+    input: { nodeId?: string; taskId?: string } = {},
+    meta: TasksUpdatedOriginMeta = { origin: 'local' },
+  ): TasksUpdatedEvent => {
+    const rawNodeId = input.nodeId?.trim() || LOCAL_NODE_ID;
+    const canonicalNodeId = isSelfNodeId(rawNodeId)
+      ? LOCAL_NODE_ID
+      : resolveCanonicalRemoteNodeId(rawNodeId);
+    const cleanTaskId = input.taskId?.trim() || undefined;
+    const frame: TasksUpdatedEvent = {
+      type: 'tasks_updated',
+      nodeId: canonicalNodeId,
+      ...(cleanTaskId ? { taskId: cleanTaskId } : {}),
+    };
+    broadcastTasksUpdated({ nodeId: canonicalNodeId, taskId: cleanTaskId });
+    for (const listener of [...tasksUpdatedListeners]) {
+      try {
+        listener(frame, meta);
+      } catch (error) {
+        console.warn(
+          '[WARN] GroupChat tasksUpdated listener failed:',
+          error instanceof Error ? error.message : String(error),
+        );
+      }
+    }
+    return frame;
+  };
+
+  const onTasksUpdated = (
+    listener: (event: TasksUpdatedEvent, meta: TasksUpdatedOriginMeta) => void,
+  ): (() => void) => {
+    tasksUpdatedListeners.add(listener);
+    return () => {
+      tasksUpdatedListeners.delete(listener);
+    };
+  };
+
+  const onReadCursorUpdated = (
+    listener: (event: ReadCursorUpdatedEvent, meta: ReadCursorOriginMeta) => void,
+  ): (() => void) => {
+    readCursorUpdatedListeners.add(listener);
+    return () => {
+      readCursorUpdatedListeners.delete(listener);
+    };
+  };
+
   /**
    * Publishes or ingests a cross-node agent metadata change (rename / evolve / archive / delete).
    * - For remote origins, updates `remoteAgentAvatarCache`, refreshes channel participant avatars/labels,
@@ -3542,6 +3792,8 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
           emitChannelSync: false,
         });
       }
+    }
+    if (cleanAgentId) {
       broadcastAgentsUpdated({ agentId: cleanAgentId, nodeId: canonicalNodeId });
     }
 
@@ -3581,6 +3833,7 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
     invalidateRemoteAvatarNode,
     broadcastNodesUpdated,
     broadcastAgentsUpdated,
+    broadcastTasksUpdated,
     listChannels,
     getChannelWithLiveParticipants,
     hydrateChannelRecord,
@@ -3605,6 +3858,7 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
     listMembers,
     setRemoteMembersQuerier,
     markRead,
+    ingestRemoteReadCursor,
     getUserUnreadCount,
     hasVisibleBrowserClient,
     focusConnectedClients,
@@ -3618,6 +3872,9 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
     onAgentProgressionUpdated,
     publishAgentMetaUpdated,
     onAgentMetaUpdated,
+    publishTasksUpdated,
+    onTasksUpdated,
+    onReadCursorUpdated,
   };
 }
 

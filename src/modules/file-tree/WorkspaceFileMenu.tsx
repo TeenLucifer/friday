@@ -10,9 +10,10 @@ import { useFileTreeOperations } from '@/modules/file-tree/hooks/useFileTreeOper
 import { useFileTreeUpload } from '@/modules/file-tree/hooks/useFileTreeUpload';
 
 /** Used by the sidebar's VS Code tree to reuse workspace file operations and their confirmations. */
-export function WorkspaceFileMenu({ target, nodeId, onClose, onRefresh, onOpenFile, onOpenSessions, onRenameProject, onRemoveProject, onCollapseAll, clipboard, onCopyFile }: {
+export function WorkspaceFileMenu({ target, nodeId, uploadRootPath, onClose, onRefresh, onOpenFile, onOpenSessions, onRenameProject, onRemoveProject, onCollapseAll, clipboard, onCopyFile }: {
   target: WorkspaceFileMenuTarget;
   nodeId?: string;
+  uploadRootPath?: string;
   onClose: () => void;
   onRefresh: () => void;
   onOpenFile?: (path: string) => void;
@@ -38,7 +39,7 @@ export function WorkspaceFileMenu({ target, nodeId, onClose, onRefresh, onOpenFi
     if (type === 'error') { failed.current = true; setError(message); }
   };
   const operations = useFileTreeOperations({ selectedProject: target.project, nodeId, onRefresh: refresh, showToast });
-  const upload = useFileTreeUpload({ selectedProject: target.project, nodeId, onRefresh: refresh, showToast });
+  const upload = useFileTreeUpload({ selectedProject: target.project, nodeId, uploadRootPath, onRefresh: refresh, showToast });
   const busy = operations.operationLoading || upload.operationLoading;
   const editing = operations.isCreating || Boolean(operations.renamingItem) || pasteName !== null;
   const deleting = operations.deleteConfirmation.isOpen;

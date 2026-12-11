@@ -34,6 +34,7 @@ import {
   clampTerminalDimension,
   readBoolean,
   resolvePlainShellLaunch,
+  resolveWindowsPowerShellPath,
   type ShellColorScheme,
   type ShellIncomingMessage,
   type ShellWebSocketDependencies,
@@ -88,6 +89,7 @@ export type PtySessionEntry = {
   readClaudeSessionBusy?: ReadClaudeSessionBusyFn;
   provider: string;
   taskId: string | null;
+  agentId: string | null;
   createdAt: number;
   lastOutputAt: number | null;
   lastDispatchedAt: number | null;
@@ -97,6 +99,7 @@ export type PtySessionEntry = {
   hasUnsubmittedUserInput: boolean;
   pendingInjection: boolean;
   cancelPendingInjection?: () => void;
+  cancelPostSubmitNudge?: () => void;
   externalLockDetected: boolean;
   externalLockNotified: boolean;
   hibernating: boolean;
@@ -153,6 +156,7 @@ export type EvictHotPtysResult = {
 
 export type ManagedPtyStatusSnapshot = {
   taskId: string | null;
+  agentId?: string | null;
   provider: string;
   sessionId: string | null;
   ptyKey: string | null;
@@ -204,6 +208,7 @@ export type SpawnManagedPtyOptions = {
   isLoginCommand: boolean;
   ws: WebSocket | null;
   taskId?: string | null;
+  agentId?: string | null;
   onSessionBound?: (sessionId: string) => void;
   onSocketAuthOutput?: (session: PtySessionEntry, chunk: string) => void;
   onProcessExited?: () => void;
@@ -423,6 +428,15 @@ export function cleanupSessionResources(session: PtySessionEntry | undefined): v
     session.pendingInjection = false;
     try {
       cancel();
+    } catch {
+      // Ignore cancellation errors.
+    }
+  }
+  if (session.cancelPostSubmitNudge) {
+    const cancelNudge = session.cancelPostSubmitNudge;
+    session.cancelPostSubmitNudge = undefined;
+    try {
+      cancelNudge();
     } catch {
       // Ignore cancellation errors.
     }
@@ -732,6 +746,7 @@ export function spawnManagedPtyEntry(options: SpawnManagedPtyOptions): {
     colorScheme,
     ws,
     taskId = null,
+    agentId = null,
     onSessionBound,
     onSocketAuthOutput,
     onProcessExited,
@@ -745,15 +760,21 @@ export function spawnManagedPtyEntry(options: SpawnManagedPtyOptions): {
     agyLogFile,
   } = buildShellCommand(message, dependencies, resolvedProjectPath);
   const claudeColorScheme = claudeFollowsAppTheme ? colorScheme : null;
+  const augmentedEnv = buildAugmentedCliEnv({
+    env: process.env,
+    platform: os.platform(),
+    prioritizeNpmGlobal: true,
+  });
+  const pathKey = getPathEnvKey(augmentedEnv);
   const isPlainInteractiveShell =
     (readBoolean(message.isPlainShell) || provider === 'plain-shell') && !shellCommand;
   const plainShellLaunch = isPlainInteractiveShell
-    ? (dependencies.resolvePlainShellLaunch ?? resolvePlainShellLaunch)()
+    ? (dependencies.resolvePlainShellLaunch ?? resolvePlainShellLaunch)({ env: augmentedEnv })
     : null;
   const shell = plainShellLaunch
     ? plainShellLaunch.shell
     : os.platform() === 'win32'
-      ? 'powershell.exe'
+      ? resolveWindowsPowerShellPath({ env: augmentedEnv })
       : 'bash';
   const shellArgs = plainShellLaunch
     ? plainShellLaunch.args
@@ -764,12 +785,6 @@ export function spawnManagedPtyEntry(options: SpawnManagedPtyOptions): {
         : ['-l'];
   const termCols = clampTerminalDimension(message.cols, 80, 10, 500);
   const termRows = clampTerminalDimension(message.rows, 24, 4, 200);
-  const augmentedEnv = buildAugmentedCliEnv({
-    env: process.env,
-    platform: os.platform(),
-    prioritizeNpmGlobal: true,
-  });
-  const pathKey = getPathEnvKey(augmentedEnv);
 
   const shellProcess = (dependencies.spawnPty ?? pty.spawn)(shell, shellArgs, {
     useConptyDll: os.platform() === 'win32',
@@ -803,6 +818,7 @@ export function spawnManagedPtyEntry(options: SpawnManagedPtyOptions): {
     readClaudeSessionBusy: dependencies.readClaudeSessionBusy,
     provider,
     taskId,
+    agentId: agentId?.trim() || null,
     createdAt: Date.now(),
     lastOutputAt: null,
     lastDispatchedAt: null,
@@ -1331,6 +1347,62 @@ export function stopHotPtyPoolSweeper(): void {
 }
 
 /**
+ * Immediately stops and removes all live managed PTYs associated with an archived or deleted agent
+ * (matching either explicit `agentId` or any of the agent's bound `sessionId` values).
+ */
+export function stopManagedPtysForAgent(options: {
+  agentId: string;
+  sessionId?: string | null;
+  provider?: string | null;
+}): { stoppedCount: number; ptyKeys: string[] } {
+  const targetAgentId = options.agentId.trim();
+  const targetSessionId = normalizeSessionLookupId(options.sessionId);
+  const targetProvider = options.provider?.trim().toLowerCase() || null;
+  const stoppedKeys: string[] = [];
+
+  for (const [key, session] of [...ptySessionsMap.entries()]) {
+    const matchesAgentId = Boolean(targetAgentId && session.agentId && session.agentId === targetAgentId);
+    const sessionIds = [
+      normalizeSessionLookupId(session.providerSessionId),
+      normalizeSessionLookupId(session.sessionId),
+      normalizeSessionLookupId(session.pendingClaudeSessionId),
+    ];
+    const matchesSession = Boolean(
+      targetSessionId
+      && (!targetProvider || session.provider.toLowerCase() === targetProvider)
+      && sessionIds.some((id) => id !== null && id === targetSessionId),
+    );
+    if (!matchesAgentId && !matchesSession) continue;
+
+    session.hibernating = true;
+    session.busyStartedAt = null;
+    cleanupSessionResources(session);
+    ptySessionsMap.delete(key);
+    const attachedWs = session.ws;
+    session.ws = null;
+    if (attachedWs && attachedWs.readyState === WebSocket.OPEN) {
+      try {
+        attachedWs.close(1000, 'Agent stopped');
+      } catch {
+        // Ignore close errors during cleanup.
+      }
+    }
+    try {
+      killPtyProcessTree(session.pty);
+    } catch {
+      // Best-effort process tree cleanup.
+    }
+    stoppedKeys.push(key);
+  }
+
+  if (ptySessionsMap.size === 0) {
+    stopHotPtyPoolSweeper();
+  }
+
+  return { stoppedCount: stoppedKeys.length, ptyKeys: stoppedKeys };
+}
+
+/**
  * Gracefully terminates all active managed PTY sessions and stops the hot-PTY pool sweeper
  * during server shutdown so child CLI processes are not orphaned.
  */
@@ -1418,6 +1490,7 @@ export function getManagedPtySnapshot(options: {
       : null;
     return {
       taskId: options.taskId ?? null,
+      agentId: null,
       provider,
       sessionId,
       ptyKey: null,
@@ -1462,6 +1535,7 @@ export function getManagedPtySnapshot(options: {
 
   return {
     taskId: matchedSession.taskId ?? options.taskId ?? null,
+    agentId: matchedSession.agentId ?? null,
     provider,
     sessionId,
     ptyKey: matchedKey,

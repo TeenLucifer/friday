@@ -1967,8 +1967,10 @@ describe('group-chat multi-node /ws/group-sync', () => {
         limit: 10,
       }).messages;
       assert.equal(hubMessagesAfterLegacy.length, 4);
-      assert.equal(hubMessagesAfterLegacy[2].content, '旧版节点回流消息（带 channel）');
-      assert.equal(hubMessagesAfterLegacy[3].content, '旧版节点回流消息（无 channel）');
+      // B07 deterministic `(created_at, msg_uid, id)` timeline places 2026-12-06 legacy messages
+      // chronologically ahead of freshly generated current-time messages.
+      assert.equal(hubMessagesAfterLegacy[0].content, '旧版节点回流消息（带 channel）');
+      assert.equal(hubMessagesAfterLegacy[1].content, '旧版节点回流消息（无 channel）');
     } finally {
       nodeCoordinator.stop();
       hubSync.stop();
