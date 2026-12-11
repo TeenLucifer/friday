@@ -188,9 +188,9 @@ test('TasksProvider performs a single local-first scope=all fetch, prevents stal
     </TasksProvider>,
   );
 
-  // 1. Mount fires ONLY ONE initial local-first scope=all fetch.
+  // 1. Mount fires ONLY ONE initial local-first scope=all fetch (preloading archived tasks from local SQLite).
   assert.equal(taskMocks.list.mock.calls.length, 1);
-  assert.deepEqual(taskMocks.list.mock.calls[0]?.[0], { scope: 'all' });
+  assert.deepEqual(taskMocks.list.mock.calls[0]?.[0], { scope: 'all', includeArchived: true });
 
   // 2. Newer archived fetch resolves BEFORE the slow initial non-archived fetch.
   taskMocks.list.mockResolvedValueOnce(
@@ -623,8 +623,10 @@ test('TasksProvider loadAllArchivedTasks fetches archived tasks across all paire
   );
 
   await waitFor(() => {
-    assert.equal(box.ctx?.snapshotsByNode[PEER_MAC]?.tasks.length, 1);
+    assert.equal(box.ctx?.snapshotsByNode[PEER_MAC]?.tasks.length, 2);
   });
+  assert.equal(box.ctx?.includeArchived, true);
+  assert.deepEqual(taskMocks.list.mock.calls[0]?.[0], { scope: 'all', includeArchived: true });
 
   taskMocks.list.mockClear();
 

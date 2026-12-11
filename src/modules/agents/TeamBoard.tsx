@@ -780,7 +780,7 @@ function TeamBoard({
                   key={`${proj.projectNodeId}:${proj.projectId}`}
                   type="button"
                   data-testid={`team-card-project-${agent.id}-${proj.projectId}`}
-                  title={`跳转到项目「${proj.projectTitle}」看板`}
+                  title={`跳转到项目「${proj.projectTitle}」工作台`}
                   onClick={(event) => {
                     event.stopPropagation();
                     handleSelectProject(proj.projectId, proj.projectNodeId);
@@ -862,6 +862,14 @@ function TeamBoard({
             >
               {totalActiveAgentsCount}
             </span>
+            {normalizedExternalNodeSet?.size === 1 && departmentSections.length === 1 && departmentSections[0]?.isOffline && (
+              <span
+                data-testid={`team-dept-offline-${departmentSections[0].nodeId}`}
+                className="shrink-0 rounded-[2px] border border-border/75 bg-muted/70 px-1.5 py-0.5 text-[10px] font-medium leading-none text-muted-foreground"
+              >
+                离线
+              </span>
+            )}
           </div>
           <div className="flex flex-wrap items-center gap-2">
             <button
@@ -1000,48 +1008,58 @@ function TeamBoard({
           </div>
         ) : (
           <div className="space-y-8">
-            {departmentSections.map((dept, deptIndex) => (
+            {departmentSections.map((dept, deptIndex) => {
+              // When embedded in the unified Workbench and already scoped to a single node by the topbar NodePillSwitcher,
+              // omit the redundant duplicate node heading directly under "团队".
+              const hideRedundantDeptHeader =
+                embedded
+                && departmentSections.length === 1
+                && normalizedExternalNodeSet !== null
+                && normalizedExternalNodeSet.size === 1;
+              return (
               <section
                 key={dept.nodeId}
                 data-testid={`team-dept-section-${dept.nodeId}`}
                 className={`space-y-4 ${deptIndex > 0 ? 'border-t border-border/60 pt-6' : ''}`}
               >
                 {/* Minimalist Department Divider Header: MAC/WIN badge + name + headcount + offline pill */}
-                <div className="flex items-center gap-2">
-                  <span
-                    data-testid={`team-dept-node-${dept.nodeId}`}
-                    className={`font-pixel shrink-0 rounded-[2px] border px-1.5 py-0.5 text-[9px] leading-none ${
-                      dept.isOffline
-                        ? 'border-border/75 bg-muted/75 text-muted-foreground'
-                        : dept.isRemote
-                          ? 'border-amber-500/45 bg-amber-500/10 text-amber-600 dark:text-amber-300'
-                          : 'border-sky-500/40 bg-sky-500/10 text-sky-700 dark:text-sky-300'
-                    }`}
-                  >
-                    {formatPlatformBadge(
-                      nodes.find((n) => normalizePeerId(n.id, selfPeerId) === dept.nodeId)?.platform,
-                      dept.isRemote,
-                    )}
-                  </span>
-                  <h2
-                    className={`truncate text-sm font-semibold ${
-                      dept.isOffline ? 'text-muted-foreground' : 'text-foreground'
-                    }`}
-                  >
-                    {dept.label}
-                  </h2>
-                  {dept.isOffline && (
+                {!hideRedundantDeptHeader && (
+                  <div className="flex items-center gap-2">
                     <span
-                      data-testid={`team-dept-offline-${dept.nodeId}`}
-                      className="shrink-0 rounded-[2px] border border-border/75 bg-muted/70 px-1.5 py-0.5 text-[10px] font-medium leading-none text-muted-foreground"
+                      data-testid={`team-dept-node-${dept.nodeId}`}
+                      className={`font-pixel shrink-0 rounded-[2px] border px-1.5 py-0.5 text-[9px] leading-none ${
+                        dept.isOffline
+                          ? 'border-border/75 bg-muted/75 text-muted-foreground'
+                          : dept.isRemote
+                            ? 'border-amber-500/45 bg-amber-500/10 text-amber-600 dark:text-amber-300'
+                            : 'border-sky-500/40 bg-sky-500/10 text-sky-700 dark:text-sky-300'
+                      }`}
                     >
-                      离线
+                      {formatPlatformBadge(
+                        nodes.find((n) => normalizePeerId(n.id, selfPeerId) === dept.nodeId)?.platform,
+                        dept.isRemote,
+                      )}
                     </span>
-                  )}
-                  <span className="text-xs tabular-nums text-muted-foreground">
-                    {dept.totalActive}
-                  </span>
-                </div>
+                    <h2
+                      className={`truncate text-sm font-semibold ${
+                        dept.isOffline ? 'text-muted-foreground' : 'text-foreground'
+                      }`}
+                    >
+                      {dept.label}
+                    </h2>
+                    {dept.isOffline && (
+                      <span
+                        data-testid={`team-dept-offline-${dept.nodeId}`}
+                        className="shrink-0 rounded-[2px] border border-border/75 bg-muted/70 px-1.5 py-0.5 text-[10px] font-medium leading-none text-muted-foreground"
+                      >
+                        离线
+                      </span>
+                    )}
+                    <span className="text-xs tabular-nums text-muted-foreground">
+                      {dept.totalActive}
+                    </span>
+                  </div>
+                )}
 
                 {/* Role groups inside this department (or compact empty state for 0-member online nodes) */}
                 {dept.roleGroups.length === 0 ? (
@@ -1077,7 +1095,8 @@ function TeamBoard({
                   </div>
                 )}
               </section>
-            ))}
+              );
+            })}
 
             {/* Bottom Collapsible Archived Agents Drawer (aligned with KanbanBoard) */}
             {archivedAgents.length > 0 && (

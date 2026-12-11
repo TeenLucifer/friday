@@ -585,3 +585,45 @@ export function resolveChannelOwnerNodeId(channel: GroupChannelSummary): string 
   }
   return normalizePeerId(undefined);
 }
+
+/**
+ * Strips raw Markdown syntax (`**`, `__`, `` ` ``, `#`, `>`, `~~`, links/images, fenced blocks,
+ * and dangling truncated markers) from a single-line sidebar preview string while preserving
+ * natural prose and underscored identifiers (e.g. `task_management`).
+ */
+export function stripMarkdownForPreview(text: string | null | undefined): string {
+  if (!text) return '';
+  let out = text
+    // Strip fenced code block markers while keeping inner snippet text
+    .replace(/```[a-zA-Z0-9_-]*\s*/g, '')
+    // Markdown images ![alt](url) -> alt or [图片]
+    .replace(/!\[([^\]]*)\]\([^)]*\)/g, (_m, alt: string) => (alt.trim() ? alt.trim() : '[图片]'))
+    // Markdown links [label](url) -> label
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+    // Line-leading headings, blockquotes, and unordered list markers
+    .replace(/(^|\n)\s*#{1,6}\s+/g, '$1')
+    .replace(/(^|\n)\s*>\s?/g, '$1')
+    .replace(/(^|\n)\s*[-*+]\s+/g, '$1')
+    // Paired inline code spans
+    .replace(/`([^`]+)`/g, '$1')
+    // Paired bold / bold-italic / underline / strikethrough
+    .replace(/\*\*\*([^*]+)\*\*\*/g, '$1')
+    .replace(/\*\*([^*]+)\*\*/g, '$1')
+    .replace(/__([^_]+)__/g, '$1')
+    .replace(/~~([^~]+)~~/g, '$1')
+    // Single-asterisk emphasis (avoid eating bare arithmetic/wildcards with spaces around `*`)
+    .replace(/(^|[\s(（【「『])\*([^\s*][^*]*?)\*(?=$|[\s.,!?;:，。！？；：)）】」』])/g, '$1$2')
+    // Single-underscore emphasis only on whitespace/punctuation boundaries (never inside snake_case)
+    .replace(/(^|[\s(（【「『])_([^\s_][^_]*?)_(?=$|[\s.,!?;:，。！？；：)）】」』])/g, '$1$2');
+
+  // Remove any remaining unmatched/truncated Markdown tokens (e.g. `**双端总控...` or ``查完 `pet-ag...``)
+  out = out
+    .replace(/\*\*/g, '')
+    .replace(/__/g, '')
+    .replace(/~~/g, '')
+    .replace(/`/g, '')
+    .replace(/(?:^|\s)#{1,6}(?=\s|$)/g, ' ')
+    .replace(/(?:^|\s)>(?=\s|$)/g, ' ');
+
+  return out.replace(/\s+/g, ' ').trim();
+}

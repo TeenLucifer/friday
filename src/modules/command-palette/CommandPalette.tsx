@@ -144,7 +144,7 @@ function CommandPalette({
             {showActions && (
               <CommandGroup heading={t('commandPalette.groupActions')}>
                 <CommandItem
-                  value={`${t('commandPalette.startNewChat')} new chat`}
+                  value={`${t('commandPalette.startNewChat')} 新建 对话 聊天 new chat`}
                   disabled={startNewChatDisabled}
                   onSelect={() => {
                     if (!selectedProject) return;
@@ -157,11 +157,11 @@ function CommandPalette({
                     <span className="text-xs text-muted-foreground">{t('commandPalette.selectProjectFirst')}</span>
                   )}
                 </CommandItem>
-                <CommandItem value={`${t('commandPalette.openSettings')} settings`} onSelect={() => run(() => onOpenSettings())}>
+                <CommandItem value={`${t('commandPalette.openSettings')} 打开 设置 配置 settings`} onSelect={() => run(() => onOpenSettings())}>
                   <Settings className="h-4 w-4 shrink-0 text-muted-foreground" aria-hidden />
                   <span className="flex-1">{t('commandPalette.openSettings')}</span>
                 </CommandItem>
-                <CommandItem value={`${t('commandPalette.toggleTheme')} dark light mode`} onSelect={() => run(toggleDarkMode)}>
+                <CommandItem value={`${t('commandPalette.toggleTheme')} 切换 主题 深色 浅色 夜间 日间 dark light mode theme`} onSelect={() => run(toggleDarkMode)}>
                   <SunMoon className="h-4 w-4 shrink-0 text-muted-foreground" aria-hidden />
                   <span className="flex-1">{t('commandPalette.toggleTheme')}</span>
                 </CommandItem>
@@ -171,21 +171,21 @@ function CommandPalette({
             {showActions && projectId && (
               <CommandGroup heading={t('commandPalette.groupGit')}>
                 <CommandItem
-                  value={`${t('commandPalette.gitFetch')} fetch remote`}
+                  value={`${t('commandPalette.gitFetch')} 拉取 远程 fetch remote`}
                   onSelect={() => run(() => { void git.fetch(); })}
                 >
                   <RefreshCw className="h-4 w-4 shrink-0 text-muted-foreground" aria-hidden />
                   <span className="flex-1">{t('commandPalette.gitFetch')}</span>
                 </CommandItem>
                 <CommandItem
-                  value={`${t('commandPalette.gitPull')} pull merge upstream`}
+                  value={`${t('commandPalette.gitPull')} 拉取 合并 pull merge upstream`}
                   onSelect={() => run(() => { void git.pull(); })}
                 >
                   <ArrowDownToLine className="h-4 w-4 shrink-0 text-muted-foreground" aria-hidden />
                   <span className="flex-1">{t('commandPalette.gitPull')}</span>
                 </CommandItem>
                 <CommandItem
-                  value={`${t('commandPalette.gitPush')} push origin remote`}
+                  value={`${t('commandPalette.gitPush')} 推送 远程 push origin remote`}
                   onSelect={() => run(() => { void git.push(); })}
                 >
                   <ArrowUpFromLine className="h-4 w-4 shrink-0 text-muted-foreground" aria-hidden />
@@ -196,16 +196,19 @@ function CommandPalette({
 
             {showActions && (
               <CommandGroup heading={t('commandPalette.groupSettings')}>
-                {SETTINGS_MAIN_TABS.map(({ id, label, keywords, icon: Icon }) => (
-                  <CommandItem
-                    key={id}
-                    value={`Settings ${label} ${keywords}`}
-                    onSelect={() => run(() => onOpenSettings(id))}
-                  >
-                    <Icon className="h-4 w-4 shrink-0 text-muted-foreground" aria-hidden />
-                    <span className="flex-1">{t('commandPalette.settingsItem', { label })}</span>
-                  </CommandItem>
-                ))}
+                {SETTINGS_MAIN_TABS.map(({ id, label, keywords, icon: Icon }) => {
+                  const localizedLabel = t(`commandPalette.settingsTabs.${id}`, { defaultValue: label });
+                  return (
+                    <CommandItem
+                      key={id}
+                      value={`设置 ${localizedLabel} Settings ${label} ${keywords}`}
+                      onSelect={() => run(() => onOpenSettings(id))}
+                    >
+                      <Icon className="h-4 w-4 shrink-0 text-muted-foreground" aria-hidden />
+                      <span className="flex-1">{t('commandPalette.settingsItem', { label: localizedLabel })}</span>
+                    </CommandItem>
+                  );
+                })}
               </CommandGroup>
             )}
 

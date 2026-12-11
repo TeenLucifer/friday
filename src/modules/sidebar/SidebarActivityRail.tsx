@@ -120,12 +120,57 @@ export type SidebarActivityRailProps = {
   activeMode: SidebarMode | string;
   sidebarVisible: boolean;
   activeDockPanel?: string | null;
+  isDarkMode?: boolean;
   onSelectMode: (mode: SidebarMode) => void;
   onOpenQuotaBoard?: () => void;
   onOpenPokedexBoard?: () => void;
   onNewTerminal: () => void;
   onToggleSidebar: () => void;
+  onToggleTheme?: () => void;
+  onOpenSettings?: () => void;
 };
+
+function PixelSunIcon({ className = 'h-4 w-4 shrink-0' }: { className?: string }) {
+  return (
+    <svg
+      viewBox="0 0 16 16"
+      fill="currentColor"
+      shapeRendering="crispEdges"
+      aria-hidden="true"
+      className={className}
+    >
+      <path d="M7 1h2v2H7zM7 13h2v2H7zM1 7h2v2H1zM13 7h2v2h-2zM3 3h2v2H3zM11 3h2v2h-2zM3 11h2v2H3zM11 11h2v2h-2zM6 5h4v1H6zM5 6h6v4H5zM6 10h4v1H6z" />
+    </svg>
+  );
+}
+
+function PixelMoonIcon({ className = 'h-4 w-4 shrink-0' }: { className?: string }) {
+  return (
+    <svg
+      viewBox="0 0 16 16"
+      fill="currentColor"
+      shapeRendering="crispEdges"
+      aria-hidden="true"
+      className={className}
+    >
+      <path d="M6 2h4v1H8v2H7v4h1v2h2v1h2v1H6v-1H4v-2H3V6h1V4h2V2z" />
+    </svg>
+  );
+}
+
+function PixelSettingsIcon({ className = 'h-4 w-4 shrink-0' }: { className?: string }) {
+  return (
+    <svg
+      viewBox="0 0 16 16"
+      fill="currentColor"
+      shapeRendering="crispEdges"
+      aria-hidden="true"
+      className={className}
+    >
+      <path d="M7 1h2v2H7zM7 13h2v2H7zM1 7h2v2H1zM13 7h2v2h-2zM3 3h2v2H3zM11 3h2v2h-2zM3 11h2v2H3zM11 11h2v2h-2zM5 4h6v2H5zM4 5h2v6H4zM10 5h2v6h-2zM5 10h6v2H5z" />
+    </svg>
+  );
+}
 
 const EXPAND_SIDEBAR_SHORTCUT_HINT =
   typeof navigator !== 'undefined' && /mac|iphone|ipad|ipod/i.test(`${navigator.platform || ''} ${navigator.userAgent || ''}`)
@@ -142,11 +187,14 @@ function SidebarActivityRail({
   activeMode,
   sidebarVisible,
   activeDockPanel = null,
+  isDarkMode = false,
   onSelectMode,
   onOpenQuotaBoard,
   onOpenPokedexBoard,
   onNewTerminal,
   onToggleSidebar,
+  onToggleTheme,
+  onOpenSettings,
 }: SidebarActivityRailProps) {
   const groupChat = useGroupChatOptional();
   const normalizedMode = normalizeSidebarMode(activeMode);
@@ -237,24 +285,44 @@ function SidebarActivityRail({
         </RailIconButton>
       </div>
 
-      {/* Collapsed-state drawer expand utility */}
-      {!sidebarVisible && (
-        <>
-          <div aria-hidden="true" className="friday-pixel-divider shrink-0" />
-          <div className="flex w-full shrink-0 flex-col items-center py-2">
-            <button
-              type="button"
-              data-testid="rail-toggle-sidebar"
-              aria-label="展开侧边栏"
-              title={`展开侧边栏 (${EXPAND_SIDEBAR_SHORTCUT_HINT})`}
-              onClick={onToggleSidebar}
-              className="flex h-8 w-8 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent/60 hover:text-foreground"
-            >
-              <PixelChevronsRightIcon className="h-4 w-4" />
-            </button>
-          </div>
-        </>
-      )}
+      {/* Lower utility dock: collapsed drawer expand + theme toggle + settings */}
+      <div aria-hidden="true" className="friday-pixel-divider shrink-0" />
+      <div className="flex w-full shrink-0 flex-col items-center gap-1 py-2">
+        {!sidebarVisible && (
+          <button
+            type="button"
+            data-testid="rail-toggle-sidebar"
+            aria-label="展开侧边栏"
+            title={`展开侧边栏 (${EXPAND_SIDEBAR_SHORTCUT_HINT})`}
+            onClick={onToggleSidebar}
+            className="flex h-8 w-8 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent/60 hover:text-foreground"
+          >
+            <PixelChevronsRightIcon className="h-4 w-4" />
+          </button>
+        )}
+
+        <button
+          type="button"
+          data-testid="rail-toggle-theme"
+          aria-label={isDarkMode ? '切换浅色模式' : '切换深色模式'}
+          title={isDarkMode ? '切换浅色模式' : '切换深色模式'}
+          onClick={() => onToggleTheme?.()}
+          className="flex h-8 w-8 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent/60 hover:text-foreground"
+        >
+          {isDarkMode ? <PixelSunIcon className="h-4 w-4" /> : <PixelMoonIcon className="h-4 w-4" />}
+        </button>
+
+        <button
+          type="button"
+          data-testid="rail-open-settings"
+          aria-label="打开设置"
+          title="设置"
+          onClick={() => onOpenSettings?.()}
+          className="flex h-8 w-8 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent/60 hover:text-foreground"
+        >
+          <PixelSettingsIcon className="h-4 w-4" />
+        </button>
+      </div>
     </nav>
   );
 }

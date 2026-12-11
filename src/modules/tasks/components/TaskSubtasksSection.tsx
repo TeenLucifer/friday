@@ -1,4 +1,4 @@
-import type { FormEvent } from 'react';
+import { useState, type FormEvent } from 'react';
 
 import type { TaskWorkspaceActions } from '@/modules/tasks/context/TasksContext';
 import {
@@ -66,6 +66,12 @@ export function TaskSubtasksSection({
   onNewSubtaskAssigneeChange,
   onCreateSubtask,
 }: TaskSubtasksSectionProps) {
+  const [onlyIncomplete, setOnlyIncomplete] = useState(false);
+  const incompleteCount = Math.max(0, subtasks.length - doneSubtasks);
+  const visibleSubtasks = onlyIncomplete
+    ? subtasks.filter((child) => normalizeBoardTaskStatus(child.status) !== 'done')
+    : subtasks;
+
   return (
     <section data-testid="drawer-subtasks-section" className="space-y-2">
       <div className="flex items-center justify-between gap-2">
@@ -77,11 +83,35 @@ export function TaskSubtasksSection({
             {doneSubtasks}/{subtasks.length}
           </span>
         </div>
+        {subtasks.length > 0 && (
+          <button
+            type="button"
+            data-testid="subtasks-filter-incomplete"
+            aria-pressed={onlyIncomplete}
+            onClick={() => setOnlyIncomplete((prev) => !prev)}
+            className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-medium transition-colors ${
+              onlyIncomplete
+                ? 'border-primary/50 bg-primary/15 text-primary'
+                : 'border-border/75 bg-background/70 text-muted-foreground hover:border-primary/40 hover:text-foreground'
+            }`}
+          >
+            <span>仅看未完成</span>
+            <span className="font-pixel text-[8px] tabular-nums opacity-80">{incompleteCount}</span>
+          </button>
+        )}
       </div>
 
       {subtasks.length > 0 && (
+        visibleSubtasks.length === 0 ? (
+          <p
+            data-testid="subtasks-all-done-hint"
+            className="rounded border border-dashed border-border/70 px-2.5 py-2 text-center text-[11px] text-muted-foreground"
+          >
+            全部 {subtasks.length} 项子任务已完成
+          </p>
+        ) : (
         <div className="space-y-1.5">
-          {subtasks.map((child) => {
+          {visibleSubtasks.map((child) => {
             const childStatus = normalizeBoardTaskStatus(child.status);
             const childAssigneeKey = resolveAssigneeCompositeValue(
               child.assigneeAgentId,
@@ -174,6 +204,7 @@ export function TaskSubtasksSection({
             );
           })}
         </div>
+        )
       )}
 
       {/* Inline + 添加子任务 */}

@@ -24,8 +24,9 @@ import type {
 const DEFAULT_INITIAL_BACKOFF_MS = 2_000;
 const DEFAULT_MAX_BACKOFF_MS = 30_000;
 const DEFAULT_HANDSHAKE_TIMEOUT_MS = 8_000;
-const DEFAULT_MEMBERS_RPC_TIMEOUT_MS = 1_500;
-const MAX_MEMBERS_RPC_TIMEOUT_MS = 2_000;
+const DEFAULT_MEMBERS_RPC_TIMEOUT_MS = 2_500;
+const MAX_MEMBERS_RPC_TIMEOUT_MS = 3_500;
+const LAST_MEMBERS_CACHE_TTL_MS = 60_000;
 const DEFAULT_REPLAY_BATCH_SIZE = 200;
 const DEFAULT_MAX_REPLAY_BATCHES_PER_ROUND = 25;
 
@@ -249,6 +250,15 @@ export function createGroupChatSyncManager(deps: GroupChatSyncManagerDependencie
   const inboundPeers = new Set<PeerSocketEntry>();
   const outboundConnections = new Map<string, OutboundNodeConnection>();
   const pendingMemberRequests = new Map<string, PendingMemberRequest>();
+  const lastMembersSnapshotByPeer = new Map<
+    string,
+    {
+      nodeName: string;
+      members: GroupMemberRecord[];
+      unassignedTasks: GroupUnassignedTaskRecord[];
+      updatedAtMs: number;
+    }
+  >();
 
   let started = false;
   let unsubscribeLocalOp: (() => void) | null = null;
@@ -453,12 +463,20 @@ export function createGroupChatSyncManager(deps: GroupChatSyncManagerDependencie
       return;
     }
     const nodeName = typeof msg.nodeName === 'string' && msg.nodeName.trim() ? msg.nodeName.trim() : pending.nodeName;
+    const members = sanitizeRemoteMembers(msg.members, pending.peerId, nodeName);
+    const unassignedTasks = sanitizeRemoteUnassignedTasks(msg.unassignedTasks, pending.peerId, nodeName);
+    lastMembersSnapshotByPeer.set(pending.peerId, {
+      nodeName,
+      members,
+      unassignedTasks,
+      updatedAtMs: Date.now(),
+    });
     pending.settle({
       nodeId: pending.peerId,
       nodeName,
       reachable: true,
-      members: sanitizeRemoteMembers(msg.members, pending.peerId, nodeName),
-      unassignedTasks: sanitizeRemoteUnassignedTasks(msg.unassignedTasks, pending.peerId, nodeName),
+      members,
+      unassignedTasks,
     });
   }
 
@@ -582,6 +600,7 @@ export function createGroupChatSyncManager(deps: GroupChatSyncManagerDependencie
       inboundPeers.delete(entry);
       rejectPendingRequestsForSocket(ws, 'disconnected');
       if (entry.peerId && !hasAnyLiveConnectionForPeer(entry.peerId)) {
+        lastMembersSnapshotByPeer.delete(entry.peerId);
         nodesService?.markNodeStatus?.(entry.peerId, 'offline');
       }
     };
@@ -671,6 +690,7 @@ export function createGroupChatSyncManager(deps: GroupChatSyncManagerDependencie
       rejectPendingRequestsForSocket(ws, 'disconnected');
       const peerId = conn.remotePeerId || conn.node.peerId || conn.node.id;
       if (peerId && !hasAnyLiveConnectionForPeer(peerId)) {
+        lastMembersSnapshotByPeer.delete(peerId);
         nodesService?.markNodeStatus?.(peerId, 'offline');
       }
       if (!conn.stopped) {
@@ -709,6 +729,7 @@ export function createGroupChatSyncManager(deps: GroupChatSyncManagerDependencie
         }
         conn.ws = null;
         outboundConnections.delete(peerId);
+        lastMembersSnapshotByPeer.delete(peerId);
       }
     }
 
@@ -821,6 +842,33 @@ export function createGroupChatSyncManager(deps: GroupChatSyncManagerDependencie
             const requestId = crypto.randomUUID();
             const timer = setTimeout(() => {
               pendingMemberRequests.delete(requestId);
+              const socketStillAlive = findSocketForPeer(peerId) !== null;
+              if (!socketStillAlive) {
+                lastMembersSnapshotByPeer.delete(peerId);
+                resolve({
+                  nodeId: peerId,
+                  nodeName,
+                  reachable: false,
+                  reason: 'disconnected',
+                  error: 'Peer disconnected before members_response',
+                  members: [],
+                  unassignedTasks: [],
+                });
+                return;
+              }
+              const cached = lastMembersSnapshotByPeer.get(peerId);
+              if (cached && Date.now() - cached.updatedAtMs <= LAST_MEMBERS_CACHE_TTL_MS) {
+                resolve({
+                  nodeId: peerId,
+                  nodeName: cached.nodeName || nodeName,
+                  reachable: true,
+                  reason: 'timeout',
+                  error: `Members query timed out (${timeoutMs}ms); serving cached snapshot`,
+                  members: cached.members,
+                  unassignedTasks: cached.unassignedTasks,
+                });
+                return;
+              }
               resolve({
                 nodeId: peerId,
                 nodeName,
@@ -928,6 +976,7 @@ export function createGroupChatSyncManager(deps: GroupChatSyncManagerDependencie
       clearTimeout(pending.timer);
     }
     pendingMemberRequests.clear();
+    lastMembersSnapshotByPeer.clear();
   }
 
   return {

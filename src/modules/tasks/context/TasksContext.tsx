@@ -266,7 +266,7 @@ export function TasksProvider({ children }: { children: ReactNode }) {
   const [selectedTaskId, setSelectedTaskIdState] = useState<string | null>(readStoredTaskId);
   const [focusedNodeId, setFocusedNodeId] = useState<string>(activeNodeId);
   const [activeRepoDrawer, setActiveRepoDrawer] = useState<TaskRepoDrawerTarget | null>(null);
-  const [includeArchived, setIncludeArchived] = useState(false);
+  const [includeArchived, setIncludeArchived] = useState(true);
   const [isLoadingArchived, setIsLoadingArchived] = useState(false);
 
   const actionsRef = useRef<TaskWorkspaceActions>(DEFAULT_ACTIONS);
@@ -493,7 +493,7 @@ export function TasksProvider({ children }: { children: ReactNode }) {
       setSelectedTaskIdState((current) => {
         if (current === COORDINATOR_TASK_ID) return current;
         if (current && activeTasks.some((task) => task.id === current)) return current;
-        return activeTasks[0]?.id ?? null;
+        return activeTasks.find((task) => task.status !== 'archived')?.id ?? activeTasks[0]?.id ?? null;
       });
     } catch (err) {
       if (fetchAllSeqRef.current !== requestSeq) {

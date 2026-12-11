@@ -900,7 +900,7 @@ test('TaskFormModal pre-selects Friday as PM, simplifies top-level project statu
   assert.ok(screen.getByTestId('task-form-status-select-option-done'));
 });
 
-test('KanbanBoard shows xs ProjectAvatar only on top-level projects with avatar, and TaskDetailDrawer updates project avatar via PATCH /api/tasks/:id', async () => {
+test('KanbanBoard shows xs ProjectAvatar on all top-level projects for baseline alignment, and TaskDetailDrawer updates project avatar via PATCH /api/tasks/:id', async () => {
   const projectWithAvatar = {
     ...(makeBoardTask({
       id: 'proj-avatar',
@@ -963,9 +963,10 @@ test('KanbanBoard shows xs ProjectAvatar only on top-level projects with avatar,
   const cardAvatar = cardAvatarWrap.querySelector('[data-project-avatar]');
   assert.equal(cardAvatar?.getAttribute('data-project-avatar'), 'ball:master');
 
-  // Top-level project without avatar and subtasks do NOT render ProjectAvatar on card.
-  assert.equal(screen.queryByTestId('kanban-project-avatar-proj-plain'), null);
-  assert.equal(screen.queryByTestId('kanban-project-avatar-sub-child'), null);
+  // Top-level project without explicit avatar renders a deterministic default ProjectAvatar badge for title alignment; subtasks do not.
+  const plainAvatarWrap = screen.getByTestId('kanban-project-avatar-proj-plain');
+  assert.ok(plainAvatarWrap.querySelector('[data-project-avatar]'));
+  assert.equal(Boolean(screen.queryByTestId('kanban-project-avatar-sub-child')), false);
 
   // Open top-level project drawer -> click ProjectAvatar -> pick "pokemon:150" -> PATCH & refresh.
   fireEvent.click(document.querySelector('[data-kanban-card="proj-avatar"]') as HTMLElement);
@@ -1544,4 +1545,42 @@ test('KanbanBoard renders remote-node projects by canonical nodeId including off
   assert.ok(document.querySelector('[data-kanban-card="win-proj-alpha"]'));
   assert.ok(document.querySelector('[data-kanban-card="win-proj-beta"]'));
   assert.equal(document.querySelector('[data-kanban-card="mac-proj"]'), null);
+});
+
+test('TaskDetailDrawer subtasks section supports "仅看未完成" toggle to hide done subtasks', async () => {
+  const parentProj = makeBoardTask({
+    id: 'proj-subfilter',
+    title: '子任务筛选测试项目',
+    status: 'in_progress',
+  });
+  const subTodo = makeBoardTask({
+    id: 'sub-open',
+    parentId: 'proj-subfilter',
+    title: '未完成子任务',
+    status: 'todo',
+  });
+  const subDone = makeBoardTask({
+    id: 'sub-closed',
+    parentId: 'proj-subfilter',
+    title: '已完成子任务',
+    status: 'done',
+  });
+
+  mockTasksContext = createContext([parentProj, subTodo, subDone]);
+  render(<KanbanBoard />);
+
+  fireEvent.click(document.querySelector('[data-kanban-card="proj-subfilter"]') as HTMLElement);
+  const drawer = screen.getByTestId('task-detail-drawer');
+  assert.ok(within(drawer).getByTestId('drawer-subtask-row-sub-open'));
+  assert.ok(within(drawer).getByTestId('drawer-subtask-row-sub-closed'));
+
+  const filterToggle = within(drawer).getByTestId('subtasks-filter-incomplete');
+  assert.equal(filterToggle.getAttribute('aria-pressed'), 'false');
+  assert.ok(filterToggle.textContent?.includes('仅看未完成'));
+  assert.ok(filterToggle.textContent?.includes('1'));
+
+  fireEvent.click(filterToggle);
+  assert.equal(filterToggle.getAttribute('aria-pressed'), 'true');
+  assert.ok(within(drawer).getByTestId('drawer-subtask-row-sub-open'));
+  assert.equal(Boolean(within(drawer).queryByTestId('drawer-subtask-row-sub-closed')), false);
 });

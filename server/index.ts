@@ -152,6 +152,11 @@ function wireCrossModuleHooks(modules: {
         syncModule.service.applySyncOps(ops, { isReplay: false });
     });
 
+    // Guard HTTP probes & proxy errors against falsely marking a peer offline while its `/ws/group-sync` WS is alive.
+    nodesModule.service.setLiveSyncConnectionChecker((peerId) =>
+        groupChatModule.syncManager.hasAnyLiveConnectionForPeer(peerId),
+    );
+
     // Unpair hard wipe & watermark reset; self node rename propagation.
     nodesModule.service.onNodeUnpaired((peerId) => {
         syncModule.service.purgeUnpairedPeer(peerId);

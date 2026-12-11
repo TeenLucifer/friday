@@ -265,8 +265,8 @@ test('SidebarTaskList right-click menu supports cross-node Win actions, subtask 
   });
   assert.deepEqual(mockUpdateTask.mock.calls[0], ['win-proj', { status: 'archived' }, 'node-win']);
 
-  // 5. Expand archived projects -> Restore & Delete remote Win archived project with 2-step confirm.
-  fireEvent.click(screen.getByTestId('projects-archived-toggle'));
+  // 5. Expand Win node's archived projects -> Restore & Delete remote Win archived project with 2-step confirm.
+  fireEvent.click(screen.getByTestId('projects-node-archived-toggle-node-win'));
   const archivedWinRow = screen.getByTestId('sidebar-task-card-win-archived');
   fireEvent.contextMenu(archivedWinRow, { clientX: 100, clientY: 220 });
   const archivedMenu = screen.getByTestId('sidebar-project-context-menu');

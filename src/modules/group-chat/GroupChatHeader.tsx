@@ -1,4 +1,5 @@
-import { Eye, FileText, Folder, PanelLeft, WifiOff } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
+import { Eye, FileText, Folder, MoreHorizontal, PanelLeft, WifiOff } from 'lucide-react';
 
 import type { AgentAvatarIndex } from '@/modules/group-chat/agentAvatarIndex';
 import {
@@ -147,6 +148,34 @@ export function GroupChatHeader({
     return !explicitlyReachable;
   };
   const isAvatarEditLocked = isProjectGroup && (isOwnerOffline || isArchivedProjectGroup);
+  // Controls the compact "More" popover in DM headers that folds lower-frequency personal workspace actions.
+  const [moreMenuOpen, setMoreMenuOpen] = useState(false);
+  const moreMenuRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    setMoreMenuOpen(false);
+  }, [activeChannelId]);
+
+  useEffect(() => {
+    if (!moreMenuOpen) return undefined;
+    const handlePointerDown = (event: MouseEvent) => {
+      if (moreMenuRef.current && !moreMenuRef.current.contains(event.target as Node)) {
+        setMoreMenuOpen(false);
+      }
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setMoreMenuOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handlePointerDown);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handlePointerDown);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [moreMenuOpen]);
+
   const hasMultipleNodes = nodes.length > 1
     || new Set(members.map((member) => normalizePeerId(member.nodeId))).size > 1;
   const dmHeaderNodeBadge = dmPeer && dmPeerNodeId
@@ -324,66 +353,97 @@ export function GroupChatHeader({
         )}
 
         {!isGroupChannel && dmPersonalContext && (
-          <div
-            data-testid="agent-context-quick-actions"
-            className="hidden min-w-0 shrink-0 items-center gap-1 sm:flex"
-          >
+          <div ref={moreMenuRef} className="relative shrink-0">
             <button
               type="button"
-              disabled={isOwnerOffline}
-              onClick={() => {
-                if (isOwnerOffline) return;
-                onToggleRepoDrawer(
-                  dmPersonalContext.isRemote
-                    ? {
-                        name: dmPersonalContext.label,
-                        path: dmPersonalContext.workspaceDir,
-                        nodeId: dmPersonalContext.nodeId,
-                      }
-                    : {
-                        name: dmPersonalContext.label,
-                        path: dmPersonalContext.workspaceDir,
-                      },
-                );
-              }}
-              title={isOwnerOffline ? '所属节点当前离线，暂不可访问目录' : `打开个人目录：${dmPersonalContext.workspaceDir}`}
-              className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 font-mono text-[10px] transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${
-                isDmPersonalDirActive
-                  ? 'border-primary bg-primary/15 text-primary'
-                  : 'border-border/80 bg-card text-muted-foreground hover:border-primary/50 hover:text-foreground'
+              data-testid="chat-header-more-menu-trigger"
+              aria-label="更多操作"
+              aria-haspopup="menu"
+              aria-expanded={moreMenuOpen}
+              title={isOwnerOffline ? '更多操作（所属节点离线）' : '个人目录与文档（AGENTS.md / memory）'}
+              onClick={() => setMoreMenuOpen((prev) => !prev)}
+              className={`inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md border transition-colors ${
+                moreMenuOpen || isDmPersonalDirActive
+                  ? 'border-primary/45 bg-primary/10 text-primary'
+                  : 'border-border/65 bg-card/80 text-muted-foreground hover:border-border hover:bg-accent hover:text-foreground'
               }`}
             >
-              <Folder className="h-2.5 w-2.5 shrink-0" />
-              个人目录
+              <MoreHorizontal className="h-3.5 w-3.5" />
             </button>
-            <button
-              type="button"
-              disabled={isOwnerOffline}
-              onClick={() => {
-                if (isOwnerOffline) return;
-                const agentsPath = `${dmPersonalContext.cleanWorkspaceDir}/AGENTS.md`;
-                onOpenTaskFile(agentsPath, dmPersonalContext.nodeId || getCurrentSelfPeerId());
-              }}
-              title={isOwnerOffline ? '所属节点当前离线，暂不可读取远端文档' : `${dmPersonalContext.cleanWorkspaceDir}/AGENTS.md`}
-              className="inline-flex items-center gap-1 rounded border border-border/80 bg-card px-1.5 py-0.5 text-[10px] text-muted-foreground transition-colors hover:border-primary/50 hover:text-foreground disabled:cursor-not-allowed disabled:opacity-45"
-            >
-              <FileText className="h-2.5 w-2.5 shrink-0" />
-              AGENTS.md
-            </button>
-            <button
-              type="button"
-              disabled={isOwnerOffline}
-              onClick={() => {
-                if (isOwnerOffline) return;
-                const memoryPath = `${dmPersonalContext.cleanWorkspaceDir}/memory.md`;
-                onOpenTaskFile(memoryPath, dmPersonalContext.nodeId || getCurrentSelfPeerId());
-              }}
-              title={isOwnerOffline ? '所属节点当前离线，暂不可读取远端文档' : `${dmPersonalContext.cleanWorkspaceDir}/memory.md`}
-              className="inline-flex items-center gap-1 rounded border border-border/80 bg-card px-1.5 py-0.5 text-[10px] text-muted-foreground transition-colors hover:border-primary/50 hover:text-foreground disabled:cursor-not-allowed disabled:opacity-45"
-            >
-              <FileText className="h-2.5 w-2.5 shrink-0" />
-              memory
-            </button>
+
+            {moreMenuOpen && (
+              <div
+                data-testid="chat-header-more-menu"
+                role="menu"
+                aria-label="个人目录与文档"
+                className="absolute right-0 top-full z-40 mt-1.5 w-44 overflow-hidden rounded-lg border border-border/80 bg-popover/95 p-1 shadow-lg backdrop-blur-md"
+              >
+                <div data-testid="agent-context-quick-actions" className="flex flex-col gap-0.5">
+                  <button
+                    type="button"
+                    role="menuitem"
+                    disabled={isOwnerOffline}
+                    onClick={() => {
+                      if (isOwnerOffline) return;
+                      setMoreMenuOpen(false);
+                      onToggleRepoDrawer(
+                        dmPersonalContext.isRemote
+                          ? {
+                              name: dmPersonalContext.label,
+                              path: dmPersonalContext.workspaceDir,
+                              nodeId: dmPersonalContext.nodeId,
+                            }
+                          : {
+                              name: dmPersonalContext.label,
+                              path: dmPersonalContext.workspaceDir,
+                            },
+                      );
+                    }}
+                    title={isOwnerOffline ? '所属节点当前离线，暂不可访问目录' : `打开个人目录：${dmPersonalContext.workspaceDir}`}
+                    className={`flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${
+                      isDmPersonalDirActive
+                        ? 'bg-primary/15 font-medium text-primary'
+                        : 'text-foreground/90 hover:bg-accent'
+                    }`}
+                  >
+                    <Folder className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+                    <span className="truncate">个人目录</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    disabled={isOwnerOffline}
+                    onClick={() => {
+                      if (isOwnerOffline) return;
+                      setMoreMenuOpen(false);
+                      const agentsPath = `${dmPersonalContext.cleanWorkspaceDir}/AGENTS.md`;
+                      onOpenTaskFile(agentsPath, dmPersonalContext.nodeId || getCurrentSelfPeerId());
+                    }}
+                    title={isOwnerOffline ? '所属节点当前离线，暂不可读取远端文档' : `${dmPersonalContext.cleanWorkspaceDir}/AGENTS.md`}
+                    className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs text-foreground/90 transition-colors hover:bg-accent disabled:cursor-not-allowed disabled:opacity-45"
+                  >
+                    <FileText className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+                    <span className="truncate">AGENTS.md</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    disabled={isOwnerOffline}
+                    onClick={() => {
+                      if (isOwnerOffline) return;
+                      setMoreMenuOpen(false);
+                      const memoryPath = `${dmPersonalContext.cleanWorkspaceDir}/memory.md`;
+                      onOpenTaskFile(memoryPath, dmPersonalContext.nodeId || getCurrentSelfPeerId());
+                    }}
+                    title={isOwnerOffline ? '所属节点当前离线，暂不可读取远端文档' : `${dmPersonalContext.cleanWorkspaceDir}/memory.md`}
+                    className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs text-foreground/90 transition-colors hover:bg-accent disabled:cursor-not-allowed disabled:opacity-45"
+                  >
+                    <FileText className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+                    <span className="truncate">memory</span>
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
         )}
 

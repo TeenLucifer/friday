@@ -145,22 +145,28 @@ function WorkspaceMain({
   return (
     <div className="relative flex h-full w-full flex-col overflow-hidden bg-background">
       {isMobile && (
-        <div className="flex h-10 shrink-0 items-center justify-between border-b border-border bg-card px-2">
+        <div
+          data-testid="mobile-workspace-topbar"
+          className="flex h-10 shrink-0 items-center justify-between border-b border-border bg-card px-2"
+        >
           <MobileMenuButton onMenuClick={onMenuClick} />
           <span className="truncate px-2 text-xs font-medium text-foreground">
-            {selectedProject?.displayName ?? '任务工作台'}
+            {selectedProject?.displayName ?? '工作台'}
           </span>
           <div className="flex items-center gap-1">
             <button
               type="button"
-              className="rounded border border-border px-2 py-1 text-xs text-foreground"
+              data-testid="mobile-topbar-workbench"
+              aria-label="打开工作台"
+              className="rounded-md border border-border px-2 py-1 text-xs text-foreground transition-colors hover:bg-accent"
               onClick={openKanban}
             >
-              看板
+              工作台
             </button>
             <button
               type="button"
-              className="rounded border border-border px-2 py-1 text-xs text-foreground"
+              data-testid="mobile-topbar-terminal"
+              className="rounded-md border border-border px-2 py-1 text-xs text-foreground transition-colors hover:bg-accent"
               onClick={() => openNewTerminal({ direction: 'within', isPlainShell: true })}
             >
               + 终端
@@ -170,7 +176,11 @@ function WorkspaceMain({
         </div>
       )}
 
-      <div className="workspace-dockview min-h-0 flex-1 overflow-hidden">
+      <div
+        data-testid="workspace-dockview-container"
+        data-mobile={isMobile ? 'true' : 'false'}
+        className={`workspace-dockview min-h-0 flex-1 overflow-hidden${isMobile ? ' workspace-dockview-mobile' : ''}`}
+      >
         <DockActionsProvider value={dockActions}>
           <DockviewReact
             theme={isDarkMode ? themeDracula : themeLight}

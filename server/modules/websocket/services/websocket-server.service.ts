@@ -113,12 +113,17 @@ export function createWebSocketServer(
 
   wss.on('connection', (ws, request) => {
     (ws as WebSocket & { _socket?: { setNoDelay?: (noDelay?: boolean) => void } })._socket?.setNoDelay?.(true);
-    attachWebSocketHeartbeat(ws);
 
     const incomingRequest = request as AuthenticatedWebSocketRequest;
     const url = incomingRequest.url ?? '/';
     const parsedUrl = new URL(url, 'http://localhost');
     const pathname = parsedUrl.pathname;
+
+    // `/ws/group-sync` runs its own dedicated 15s heartbeat in `group-chat.sync.ts`;
+    // skip the generic 30s gateway heartbeat to avoid stacking dual heartbeats on one socket.
+    if (pathname !== '/ws/group-sync') {
+      attachWebSocketHeartbeat(ws);
+    }
 
     if (pathname === '/shell') {
       handleShellConnection(ws, dependencies.shell);

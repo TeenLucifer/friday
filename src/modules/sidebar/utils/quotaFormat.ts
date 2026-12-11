@@ -150,6 +150,19 @@ export function formatEndpointHost(endpoint: string | null | undefined): string 
   }
 }
 
+/** Localizes common English quota group description prefixes into concise Chinese. */
+export function formatQuotaGroupDescription(description: string | null | undefined): string | null {
+  const trimmed = description?.trim() ?? '';
+  if (!trimmed) return null;
+  if (/^Models within this group:\s*/i.test(trimmed)) {
+    return trimmed.replace(/^Models within this group:\s*/i, '该分组包含模型：');
+  }
+  if (/^Models in this group:\s*/i.test(trimmed)) {
+    return trimmed.replace(/^Models in this group:\s*/i, '该分组包含模型：');
+  }
+  return trimmed;
+}
+
 /** Sorts provider snapshots canonically: AGY -> Codex -> Claude, local node first. */
 export function sortQuotaItems(items: ProviderQuotaSnapshot[]): ProviderQuotaSnapshot[] {
   return [...items].sort((a, b) => {

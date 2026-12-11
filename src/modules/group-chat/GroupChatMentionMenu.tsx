@@ -922,6 +922,8 @@ export function filterMentionCandidates(
 type GroupChatMentionMenuProps = {
   candidates: MentionCandidate[];
   highlightedIndex: number;
+  /** Raises the popover above the composer's perched top nameplate (+8px clearance) when visible. */
+  hasPerchedNameplate?: boolean;
   onHighlight: (index: number) => void;
   onSelect: (candidate: MentionCandidate) => void;
 };
@@ -930,6 +932,7 @@ type GroupChatMentionMenuProps = {
 export function GroupChatMentionMenu({
   candidates,
   highlightedIndex,
+  hasPerchedNameplate = true,
   onHighlight,
   onSelect,
 }: GroupChatMentionMenuProps) {
@@ -954,9 +957,12 @@ export function GroupChatMentionMenu({
   return (
     <div
       data-testid="group-chat-mention-menu"
+      data-nameplate-clearance={hasPerchedNameplate ? 'true' : 'false'}
       role="listbox"
       aria-label="提及成员列表"
-      className="absolute bottom-full left-0 z-30 mb-2 w-80 max-w-full overflow-hidden rounded-lg border border-border/75 bg-popover/95 p-1.5 shadow-xl backdrop-blur-md"
+      className={`absolute left-0 z-30 w-80 max-w-full overflow-hidden rounded-lg border border-border/75 bg-popover/95 p-1.5 shadow-xl backdrop-blur-md ${
+        hasPerchedNameplate ? 'bottom-[calc(100%+1.75rem)]' : 'bottom-full mb-2'
+      }`}
     >
       <div className="mb-1 flex items-center justify-between px-2 py-0.5 text-[10px] text-muted-foreground">
         <span>选择要 @ 的成员</span>

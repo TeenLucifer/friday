@@ -68,6 +68,7 @@ import type {
   GroupMemberNodeStatus,
   GroupMemberRecord,
   GroupUnassignedTaskRecord,
+  WorkbenchNodeInfo,
 } from '@/shared/types';
 import {
   AppContextMenu,
@@ -458,11 +459,21 @@ function buildGlobalNodeGroups(
   nodes: readonly GroupMemberNodeStatus[],
   agentAvatarIndex?: AgentAvatarIndex | null,
   offlineRemoteNodeIds: ReadonlySet<string> = new Set<string>(),
+  workbenchNodes: readonly WorkbenchNodeInfo[] = [],
 ): GlobalNodeMemberGroup[] {
   const nodeNameMap = new Map<string, string>();
+  const workbenchNodeNameMap = new Map<string, string>();
+  for (const wbNode of workbenchNodes) {
+    const nid = normalizeParticipantNode(wbNode.id);
+    const label = wbNode.displayName?.trim() || wbNode.name?.trim();
+    if (label) {
+      workbenchNodeNameMap.set(nid, label);
+      nodeNameMap.set(nid, label);
+    }
+  }
   for (const node of nodes) {
     const nid = normalizeParticipantNode(node.nodeId);
-    if (node.nodeName?.trim()) {
+    if (!nodeNameMap.has(nid) && node.nodeName?.trim()) {
       nodeNameMap.set(nid, node.nodeName.trim());
     }
   }
@@ -641,7 +652,8 @@ function buildGlobalNodeGroups(
     if (deduped.length === 0) continue;
 
     const nodeName =
-      nodeNameMap.get(nodeId)
+      workbenchNodeNameMap.get(nodeId)
+      || nodeNameMap.get(nodeId)
       || deduped[0]?.nodeName
       || (isLocalNode(nodeId) ? '本机' : nodeId);
     const isRemote = isRemoteNode(nodeId);
@@ -804,8 +816,15 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
     () =>
       isProjectGroup
         ? []
-        : buildGlobalNodeGroups(members, unassignedTasks, nodes, agentAvatarIndex, offlineRemoteNodeIds),
-    [agentAvatarIndex, isProjectGroup, members, nodes, offlineRemoteNodeIds, unassignedTasks],
+        : buildGlobalNodeGroups(
+            members,
+            unassignedTasks,
+            nodes,
+            agentAvatarIndex,
+            offlineRemoteNodeIds,
+            workbenchNodes,
+          ),
+    [agentAvatarIndex, isProjectGroup, members, nodes, offlineRemoteNodeIds, unassignedTasks, workbenchNodes],
   );
   const projectMembers = useMemo(
     () => (isProjectGroup && activeChannel ? buildProjectParticipantItems(activeChannel, members, agentAvatarIndex) : []),

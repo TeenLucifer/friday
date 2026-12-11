@@ -510,7 +510,7 @@ test('SidebarActivityRail merges Team + Projects into unified 工作台 icon and
   assert.equal(nodeSwitcherTrigger.textContent?.trim(), '');
   assert.equal(Boolean(screen.queryByTestId('rail-brand-button')), false);
 
-  // Verify unified order: Top Brand+NodeSwitcher -> Chat -> Workbench (tasks) -> Quota -> New Terminal -> Pokédex.
+  // Verify unified order: Top Brand+NodeSwitcher -> Chat -> Workbench (tasks) -> Quota -> New Terminal -> Pokédex -> Bottom Theme + Settings.
   const navButtons = within(rail)
     .getAllByRole('button')
     .map((btn) => btn.getAttribute('data-testid'));
@@ -521,6 +521,8 @@ test('SidebarActivityRail merges Team + Projects into unified 工作台 icon and
     'rail-mode-quota',
     'rail-new-terminal',
     'rail-open-pokedex',
+    'rail-toggle-theme',
+    'rail-open-settings',
   ]);
 
   // Clicking top-left Poké Ball brand button opens the node switcher menu positioned top-right below top edge.

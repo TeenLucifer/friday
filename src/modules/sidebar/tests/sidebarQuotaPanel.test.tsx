@@ -405,12 +405,12 @@ test('QuotaBoardPanel renders wide-screen responsive grid, full AGY group info, 
   ]);
   assert.equal(screen.queryByTestId('quota-provider-section-claude-win-1'), null);
 
-  // Verify AGY full non-truncated group headings, descriptions, and color tones.
+  // Verify AGY full non-truncated group headings, localized Chinese descriptions, and color tones.
   const agySection = screen.getByTestId('quota-provider-section-agy-local');
   assert.ok(within(agySection).getByText('Gemini Models'));
-  assert.ok(within(agySection).getByText('Models within this group: Gemini 4 Neon, Gemini 3 Pro'));
+  assert.ok(within(agySection).getByText('该分组包含模型：Gemini 4 Neon, Gemini 3 Pro'));
   assert.ok(within(agySection).getByText('Claude and GPT models'));
-  assert.ok(within(agySection).getByText('Models within this group: Claude Opus, GPT-5'));
+  assert.ok(within(agySection).getByText('该分组包含模型：Claude Opus, GPT-5'));
   assert.equal(screen.getByTestId('quota-window-bar-agy-gemini-5h').getAttribute('data-tone'), 'healthy');
   assert.equal(screen.getByTestId('quota-window-bar-agy-claude-5h').getAttribute('data-tone'), 'warning');
   assert.ok(within(agySection).getByText('剩 15%'));
@@ -430,9 +430,9 @@ test('QuotaBoardPanel renders wide-screen responsive grid, full AGY group info, 
   const codexWeekResetText = screen.getByTestId('quota-window-reset-codex-week').textContent ?? '';
   assert.ok(codexWeekResetText.includes('5天22h 后重置'));
 
-  // Verify Claude MAC balance display & platform badge.
+  // Verify Claude MAC balance display (redundant per-card MAC badge omitted when top switcher already scopes to single node).
   const claudeMac = screen.getByTestId('quota-provider-section-claude-local');
-  assert.equal(screen.getByTestId('quota-platform-badge-claude-local').textContent, 'MAC');
+  assert.equal(Boolean(screen.queryByTestId('quota-platform-badge-claude-local')), false);
   assert.ok(within(claudeMac).getByText('余额'));
   assert.ok(within(claudeMac).getByText('deepseek-flash'));
   assert.ok(within(claudeMac).getByText('¥51.89'));
@@ -443,12 +443,12 @@ test('QuotaBoardPanel renders wide-screen responsive grid, full AGY group info, 
   rerender(<QuotaBoardPanel />);
 
   assert.equal(screen.getByTestId('quota-node-filter-win-1').getAttribute('aria-selected'), 'true');
-  assert.equal(screen.queryByTestId('quota-provider-section-agy-local'), null);
-  assert.equal(screen.queryByTestId('quota-board-low-pill'), null);
+  assert.equal(Boolean(screen.queryByTestId('quota-provider-section-agy-local')), false);
+  assert.equal(Boolean(screen.queryByTestId('quota-board-low-pill')), false);
 
-  // Verify Claude WIN unsupported muted state strips query params from endpoint and uses WIN badge.
+  // Verify Claude WIN unsupported muted state strips query params from endpoint and omits redundant per-card WIN badge.
   const claudeWin = screen.getByTestId('quota-provider-section-claude-win-1');
-  assert.equal(screen.getByTestId('quota-platform-badge-claude-win-1').textContent, 'WIN');
+  assert.equal(Boolean(screen.queryByTestId('quota-platform-badge-claude-win-1')), false);
   assert.ok(screen.getByTestId('quota-muted-state-claude-win-1'));
   assert.ok(within(claudeWin).getByText('中转站未提供余额查询接口'));
   assert.ok(within(claudeWin).getByText('relay.example.com'));

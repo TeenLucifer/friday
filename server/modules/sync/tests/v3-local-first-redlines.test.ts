@@ -1785,4 +1785,157 @@ describe('v3.0.0 Phase 1 Code Review Regression Suite (P0 #1-#3 & P1 #4-#8)', ()
       }
     }
   });
+
+  it('v3.0.1: blocks orphan unpaired peer DMs across all key formats, deduplicates duplicate DMs, and purgeUnpairedPeer cleans legacy keys', () => {
+    const nodeA = createTestNode({ peerId: 'peer-mac-v301', name: 'MacBook' });
+    const nodeB = createTestNode({ peerId: 'peer-win-v301', name: 'WinBox' });
+    dbs.push(nodeA.db, nodeB.db);
+    pairNodes(nodeA, nodeB);
+
+    const orphanPeerId = 'peer-old-unpaired-999';
+
+    // 1. Seed orphan DMs in all legacy/canonical forms: agent:, session:, task:, and participants-only.
+    const orphanAgentDm = buildCanonicalDmChannelId(USER_GLOBAL_ID, buildCanonicalAgentKey(orphanPeerId, '_friday'));
+    const orphanSessionDm = `dm:session:${orphanPeerId}:_friday:sess-old__${USER_GLOBAL_ID}`;
+    const orphanTaskDm = `dm:task:${orphanPeerId}:_friday__${USER_GLOBAL_ID}`;
+    const orphanParticipantDm = `dm:custom-orphan__${USER_GLOBAL_ID}`;
+
+    for (const [id, participants] of [
+      [
+        orphanAgentDm,
+        [
+          { key: USER_GLOBAL_ID, kind: 'user' as const, nodeId: nodeA.peerId, label: '我' },
+          { key: buildCanonicalAgentKey(orphanPeerId, '_friday'), kind: 'task' as const, nodeId: orphanPeerId, agentId: '_friday', label: '旧总控' },
+        ],
+      ],
+      [
+        orphanSessionDm,
+        [
+          { key: USER_GLOBAL_ID, kind: 'user' as const, nodeId: nodeA.peerId, label: '我' },
+          { key: `session:${orphanPeerId}:_friday:sess-old`, kind: 'task' as const, nodeId: orphanPeerId, taskId: '_friday', sessionId: 'sess-old', label: '旧总控' },
+        ],
+      ],
+      [
+        orphanTaskDm,
+        [
+          { key: USER_GLOBAL_ID, kind: 'user' as const, nodeId: nodeA.peerId, label: '我' },
+          { key: `task:${orphanPeerId}:_friday`, kind: 'task' as const, nodeId: orphanPeerId, taskId: '_friday', label: '旧总控' },
+        ],
+      ],
+      [
+        orphanParticipantDm,
+        [
+          { key: USER_GLOBAL_ID, kind: 'user' as const, nodeId: nodeA.peerId, label: '我' },
+          { key: 'custom-orphan', kind: 'task' as const, nodeId: orphanPeerId, agentId: 'old-bot', label: '孤儿Bot' },
+        ],
+      ],
+    ] as const) {
+      nodeA.groupChat.repository.upsertChannel({
+        id,
+        kind: 'dm',
+        title: '旧孤儿私聊',
+        participants: [...participants],
+      });
+      nodeA.groupChat.repository.insertMessage({
+        msgUid: `msg-${id}`,
+        sortKey: `0000000000100_0000_${id}`,
+        channelId: id,
+        senderType: 'member',
+        senderName: '旧总控',
+        nodeId: orphanPeerId,
+        kind: 'chat',
+        content: '孤儿未读消息',
+      });
+    }
+
+    // 2. Seed duplicate DMs for a VALID paired peer's agent (canonical `dm:agent:` + legacy `dm:session:` pointing to same replicated agent).
+    const winAgentOp = nodeB.syncService.emitLocalOp({
+      domain: 'agent',
+      entityKey: `${nodeB.peerId}:friday-win`,
+      opType: 'upsert',
+      payload: {
+        ownerPeerId: nodeB.peerId,
+        agentId: 'friday-win',
+        name: '创世神·Win',
+        role: '总控',
+        provider: 'agy',
+        status: 'active',
+        boundSessionId: 'sess-win-friday',
+      },
+      suppressLiveWakeup: true,
+    });
+    nodeA.syncService.applySyncOps([winAgentOp.op], { isReplay: true });
+    const canonicalWinDm = buildCanonicalDmChannelId(
+      USER_GLOBAL_ID,
+      buildCanonicalAgentKey(nodeB.peerId, 'friday-win'),
+    );
+    const legacySessionWinDm = `dm:session:${nodeB.peerId}:_friday:sess-win-friday__${USER_GLOBAL_ID}`;
+
+    nodeA.groupChat.repository.upsertChannel({
+      id: canonicalWinDm,
+      kind: 'dm',
+      title: '创世神·Win',
+      participants: [
+        { key: USER_GLOBAL_ID, kind: 'user', nodeId: nodeA.peerId, label: '我' },
+        { key: buildCanonicalAgentKey(nodeB.peerId, 'friday-win'), kind: 'task', nodeId: nodeB.peerId, agentId: 'friday-win', label: '创世神·Win' },
+      ],
+    });
+    nodeA.groupChat.repository.upsertChannel({
+      id: legacySessionWinDm,
+      kind: 'dm',
+      title: '创世神·Win (旧)',
+      participants: [
+        { key: USER_GLOBAL_ID, kind: 'user', nodeId: nodeA.peerId, label: '我' },
+        { key: `session:${nodeB.peerId}:_friday:sess-win-friday`, kind: 'task', nodeId: nodeB.peerId, taskId: '_friday', sessionId: 'sess-win-friday', label: '创世神·Win' },
+      ],
+    });
+    nodeA.groupChat.repository.insertMessage({
+      msgUid: 'msg-win-canonical-1',
+      sortKey: '0000000000200_0000_win:1',
+      channelId: canonicalWinDm,
+      senderType: 'member',
+      senderName: '创世神·Win',
+      nodeId: nodeB.peerId,
+      agentId: 'friday-win',
+      kind: 'chat',
+      content: '较早规范私聊消息',
+    });
+    nodeA.groupChat.repository.insertMessage({
+      msgUid: 'msg-win-legacy-2',
+      sortKey: '0000000000300_0000_win:2',
+      channelId: legacySessionWinDm,
+      senderType: 'member',
+      senderName: '创世神·Win',
+      nodeId: nodeB.peerId,
+      agentId: 'friday-win',
+      kind: 'chat',
+      content: '最新旧格式私聊消息',
+    });
+
+    // 3. listChannels() must exclude ALL orphan peer DMs and collapse duplicate Win DMs into a single canonical entry.
+    const listed = nodeA.groupChat.listChannels();
+    const dmChannels = listed.channels.filter((ch) => ch.kind === 'dm');
+    assert.deepEqual(
+      dmChannels.map((ch) => ch.id),
+      [canonicalWinDm],
+      'orphan unpaired peer DMs must be hidden and duplicate DMs for same (peerId, agentId) must collapse to canonical DM',
+    );
+    assert.equal(dmChannels[0].lastMessagePreview, '最新旧格式私聊消息');
+    assert.equal(dmChannels[0].unreadCount, 1, 'canonical DM keeps its own clearable unread count without phantom legacy unread');
+    assert.equal(listed.totalUnreadCount, 1);
+
+    // 4. getUserUnreadCount() excludes orphan unpaired peer DMs and matches deduplicated listChannels().totalUnreadCount.
+    assert.equal(nodeA.groupChat.getUserUnreadCount(), 1);
+    nodeA.groupChat.markRead({ channelId: canonicalWinDm });
+    assert.equal(nodeA.groupChat.getUserUnreadCount(), 0);
+    assert.equal(nodeA.groupChat.listChannels().totalUnreadCount, 0);
+
+    // 5. purgeUnpairedPeer(orphanPeerId) removes agent:, session:, task:, AND participants_json orphan DMs from SQLite.
+    const purged = nodeA.syncService.repository.purgeUnpairedPeer(orphanPeerId);
+    assert.equal(purged.purgedPeerId, orphanPeerId);
+    const remainingOrphans = nodeA.db
+      .prepare('SELECT id FROM group_channels WHERE id IN (?, ?, ?, ?)')
+      .all(orphanAgentDm, orphanSessionDm, orphanTaskDm, orphanParticipantDm) as Array<{ id: string }>;
+    assert.equal(remainingOrphans.length, 0);
+  });
 });

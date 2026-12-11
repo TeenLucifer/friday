@@ -759,9 +759,10 @@ describe('v2.10.0 group-chat fixes (B04, B12, B13, B15, B16, B18, B19, R01, R02)
 
     // 1. On main work group: neither E2E Worker c (busy in project A) nor ghost `e2e-project-a` may leak here!
     await waitFor(() => {
-      assert.ok(screen.getByTestId('chat-composer-nameplate'));
+      assert.equal(screen.getByTestId('chat-active-channel-title').textContent, '总工作群');
     });
-    assert.equal(screen.queryByTestId('group-chat-typing-indicator'), null);
+    assert.equal(Boolean(screen.queryByTestId('chat-composer-nameplate')), false);
+    assert.equal(Boolean(screen.queryByTestId('group-chat-typing-indicator')), false);
 
     // 2. Switching to E2E Project A shows the real worker name (never bare project ID `e2e-project-a`).
     fireEvent.click(screen.getByTestId('goto-project-a'));

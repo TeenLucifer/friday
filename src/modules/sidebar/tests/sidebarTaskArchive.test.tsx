@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 
-import { cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, beforeEach, test, vi } from 'vitest';
 
 import SidebarTaskList, { SIDEBAR_PROJECT_NODE_EXPANDED_STORAGE_KEY } from '@/modules/sidebar/SidebarTaskList';
@@ -459,7 +459,7 @@ test('clicking a sidebar project row selects it and opens TaskDetailDrawer with 
   assert.equal(screen.queryByTestId('task-detail-drawer'), null);
 });
 
-test('groups projects by machine node with persisted collapse state, opens remote TaskDetailDrawer with target nodeId, and aggregates cross-node archived projects', () => {
+test('groups projects by machine node with persisted collapse state, opens remote TaskDetailDrawer with target nodeId, and scopes archived projects under each node', () => {
   const macActive = makeTask({ id: 'mac-proj', title: 'Mac 主项目', status: 'in_progress' });
   const macArchived = makeTask({ id: 'mac-arch', title: 'Mac 历史归档', status: 'archived' });
   const winActive = makeTask({ id: 'win-proj', title: 'Win 桌面端构建', status: 'in_progress' });
@@ -557,13 +557,25 @@ test('groups projects by machine node with persisted collapse state, opens remot
   assert.equal(drawer.getAttribute('data-task-id'), 'win-proj');
   assert.equal(drawer.getAttribute('data-node-id'), 'node-win');
 
-  // Bottom archived section aggregates across all nodes, calls loadAllArchivedTasks, and tags remote archived projects.
-  const archiveToggle = screen.getByTestId('projects-archived-toggle');
-  assert.ok(archiveToggle.textContent?.includes('已归档项目 (2)'));
-  fireEvent.click(archiveToggle);
+  // Archived projects live under their owning node (omitted on nodes with 0 archived projects; no global bottom section).
+  assert.equal(Boolean(screen.queryByTestId('projects-archived-toggle')), false);
+  assert.equal(Boolean(screen.queryByTestId('projects-node-archived-toggle-node-linux')), false);
+
+  const macGroup = screen.getByTestId('projects-node-group-local');
+  const macArchiveToggle = within(macGroup).getByTestId('projects-node-archived-toggle-local');
+  assert.equal(macArchiveToggle.getAttribute('aria-expanded'), 'false');
+  assert.ok(macArchiveToggle.textContent?.includes('已归档 (1)'));
+  fireEvent.click(macArchiveToggle);
   assert.equal(loadAllArchivedTasks.mock.calls.length, 1);
-  assert.ok(screen.getByText('Mac 历史归档'));
-  assert.ok(screen.getByText('Win 归档构建'));
-  assert.equal(screen.getByTestId('sidebar-archived-node-badge-win-arch').textContent, 'WIN');
-  assert.equal(screen.queryByTestId('sidebar-archived-node-badge-mac-arch'), null);
+  assert.ok(within(macGroup).getByText('Mac 历史归档'));
+  assert.equal(Boolean(screen.queryByText('Win 归档构建')), false);
+
+  const winGroup = screen.getByTestId('projects-node-group-node-win');
+  const winArchiveToggle = within(winGroup).getByTestId('projects-node-archived-toggle-node-win');
+  assert.equal(winArchiveToggle.getAttribute('aria-expanded'), 'false');
+  assert.ok(winArchiveToggle.textContent?.includes('已归档 (1)'));
+  fireEvent.click(winArchiveToggle);
+  assert.ok(within(winGroup).getByText('Win 归档构建'));
+  assert.equal(Boolean(screen.queryByTestId('sidebar-archived-node-badge-win-arch')), false);
+  assert.equal(Boolean(screen.queryByTestId('sidebar-archived-node-badge-mac-arch')), false);
 });

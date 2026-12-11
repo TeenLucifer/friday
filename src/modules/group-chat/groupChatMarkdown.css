@@ -66,6 +66,12 @@
   font-weight: inherit;
 }
 
+/* Prevent narrow mobile bubbles from breaking inline code tokens character-by-character mid-word */
+.group-chat-markdown :not(pre) > code {
+  overflow-wrap: break-word;
+  word-break: normal;
+}
+
 /* KaTeX inline & display formula styling for light/dark chat bubbles */
 .group-chat-markdown .katex {
   font-size: 1.02em;

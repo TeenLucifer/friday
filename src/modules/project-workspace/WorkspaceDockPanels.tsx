@@ -1096,7 +1096,7 @@ function formatHomeOnlineStatus(nodes: WorkbenchNodeInfo[]): string {
 }
 
 const HOME_ENTRY_BUTTON_CLASS =
-  'inline-flex min-w-[92px] items-center justify-center gap-2 rounded-[4px] border border-border/80 bg-card/75 px-4 py-2 text-xs font-medium text-foreground/90 backdrop-blur-[2px] transition-colors hover:border-foreground/35 hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring';
+  'inline-flex min-w-[92px] items-center justify-center gap-2 rounded-md border border-border/80 bg-card/80 px-4 py-2 text-xs font-medium text-foreground/95 backdrop-blur-[2px] transition-colors hover:border-foreground/35 hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring';
 
 type HomeSpriteLane = {
   id: string;
@@ -1287,14 +1287,14 @@ export function DockWatermark(_props: IWatermarkPanelProps) {
 
         <div
           data-testid="friday-home-shortcuts"
-          className="mt-6 flex items-center justify-center gap-2 text-[11px] text-muted-foreground/55"
+          className="mt-6 flex items-center justify-center gap-2 text-[11px] text-muted-foreground/90"
         >
           <span>
-            <kbd className="font-mono text-[10px] text-muted-foreground/75">Ctrl + `</kbd> 新建终端
+            <kbd className="font-mono text-[10px] font-medium text-foreground/80">Ctrl + `</kbd> 新建终端
           </span>
           <span aria-hidden="true">·</span>
           <span>
-            <kbd className="font-mono text-[10px] text-muted-foreground/75">{quickJumpShortcut}</kbd> 快速跳转
+            <kbd className="font-mono text-[10px] font-medium text-foreground/80">{quickJumpShortcut}</kbd> 快速跳转
           </span>
         </div>
       </div>

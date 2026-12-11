@@ -123,3 +123,62 @@ test('createWebSocketServer closes /ws/nodes/:nodeId/shell cleanly with 1008 on 
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 });
+
+test('createWebSocketServer skips generic 30s heartbeat on /ws/group-sync while keeping it on /ws/group', async () => {
+  const server = http.createServer();
+  let syncPongListeners = -1;
+  let groupPongListeners = -1;
+
+  const wss = createWebSocketServer(server, {
+    verifyClient: {
+      isPlatform: true,
+      authenticateWebSocket: () => ({ id: 1, username: 'local-user' }),
+    },
+    shell: {} as never,
+    groupChatSync: (ws) => {
+      syncPongListeners = ws.listenerCount('pong');
+      ws.close(1000, 'checked');
+    },
+    groupChat: (ws) => {
+      groupPongListeners = ws.listenerCount('pong');
+      ws.close(1000, 'checked');
+    },
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const addr = server.address();
+  assert.ok(addr && typeof addr === 'object');
+
+  const connectAndAwaitClose = (pathname: string) =>
+    new Promise<void>((resolve, reject) => {
+      const ws = new WebSocket(`ws://127.0.0.1:${addr.port}${pathname}`);
+      const timer = setTimeout(() => reject(new Error(`Timed out waiting for ${pathname}`)), 5000);
+      ws.once('close', () => {
+        clearTimeout(timer);
+        resolve();
+      });
+      ws.once('error', (err) => {
+        clearTimeout(timer);
+        reject(err);
+      });
+    });
+
+  try {
+    await connectAndAwaitClose('/ws/group-sync');
+    await connectAndAwaitClose('/ws/group');
+
+    assert.equal(
+      syncPongListeners,
+      0,
+      '/ws/group-sync must NOT receive generic 30s gateway heartbeat (avoids dual heartbeat stacking)',
+    );
+    assert.equal(
+      groupPongListeners,
+      1,
+      'other WS routes like /ws/group must still receive the generic 30s gateway heartbeat',
+    );
+  } finally {
+    await new Promise<void>((resolve) => wss.close(() => resolve()));
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});

@@ -1059,4 +1059,129 @@ describe('v3.0.0 group-chat multi-node /ws/group-sync', () => {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('v3.0.1: single members_request RPC timeout while WS stays alive reuses fresh cached snapshot and never reports disconnected', async () => {
+    const macStore = createPeerStore('node-mac-timeout');
+    const winPeerId = 'node-win-timeout';
+
+    let respondToMembersRpc = true;
+    const winServer = await startNodeSyncServer({
+      expectedToken: 'timeout-token',
+      onSyncSocket: (ws) => {
+        ws.on('message', (raw) => {
+          const frame = JSON.parse(raw.toString()) as { type?: string; requestId?: string };
+          if (frame.type === 'hello') {
+            ws.send(
+              JSON.stringify({
+                type: 'hello_ack',
+                version: 3,
+                peerId: winPeerId,
+                instanceEpoch: 'win-slow-epoch-1',
+                nodeName: 'Win-Slow',
+                watermarks: {},
+                capabilities: [GROUP_SYNC_CAPABILITY_SYNC_V3, GROUP_SYNC_CAPABILITY_MEMBERS_RPC],
+              }),
+            );
+          } else if (frame.type === 'members_request' && respondToMembersRpc && frame.requestId) {
+            ws.send(
+              JSON.stringify({
+                type: 'members_response',
+                requestId: frame.requestId,
+                nodeId: winPeerId,
+                nodeName: 'Win-Slow',
+                members: [
+                  {
+                    memberId: buildCanonicalAgentKey(winPeerId, 'win-dev'),
+                    nodeId: winPeerId,
+                    nodeName: 'Win-Slow',
+                    taskId: 'win-dev',
+                    taskTitle: 'Win 开发',
+                    taskStatus: 'in_progress',
+                    repos: [],
+                    agentId: 'win-dev',
+                    sessionId: 'sess-win-slow',
+                    sessionLabel: 'Win 开发',
+                    provider: 'codex',
+                    role: 'member',
+                    mentionHandle: 'Win 开发',
+                    alive: true,
+                    busy: false,
+                    state: 'idle',
+                    lastMessageAt: null,
+                    messageCount: 0,
+                  },
+                ],
+                unassignedTasks: [],
+              }),
+            );
+          }
+          // When respondToMembersRpc === false, socket stays OPEN but ignores members_request to simulate single RPC timeout.
+        });
+      },
+    });
+
+    const remoteNode: StoredRemoteNode = {
+      id: winPeerId,
+      peerId: winPeerId,
+      name: 'Win-Slow',
+      url: winServer.baseUrl,
+      token: 'timeout-token',
+      insecureTls: false,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    };
+
+    const macService = createGroupChatService({
+      agentsRepository: macStore.agentsRepository,
+      repository: macStore.repository,
+      syncService: macStore.syncService,
+      getNodeId: () => macStore.peerId,
+      getNodeName: () => 'Mac-Hub',
+    });
+
+    const macSync = createGroupChatSyncManager({
+      groupChatService: macService,
+      syncService: macStore.syncService,
+      nodesService: {
+        getSelfId: () => macStore.peerId,
+        listStoredRemoteNodes: () => [remoteNode],
+        onNodesChanged: () => () => undefined,
+      },
+      membersRpcTimeoutMs: 180,
+    });
+
+    try {
+      macSync.start();
+      await waitForCondition(() => macSync.getStatusSnapshots()[0]?.state === 'connected');
+
+      // 1. First RPC succeeds and populates live cache.
+      const first = await macSync.queryRemoteMembers({ timeoutMs: 300 });
+      assert.equal(first.length, 1);
+      assert.equal(first[0].reachable, true);
+      assert.equal(first[0].members.length, 1);
+      assert.equal(first[0].members[0].agentId, 'win-dev');
+
+      // 2. Single RPC timeout while WS stays alive: MUST return cached live snapshot with reachable=true & reason='timeout'!
+      respondToMembersRpc = false;
+      const timedOut = await macSync.queryRemoteMembers({ timeoutMs: 150 });
+      assert.equal(timedOut.length, 1);
+      assert.equal(timedOut[0].reachable, true);
+      assert.equal(timedOut[0].reason, 'timeout');
+      assert.equal(timedOut[0].members.length, 1);
+      assert.equal(timedOut[0].members[0].agentId, 'win-dev');
+
+      // 3. Genuine disconnect evicts cache immediately -> reachable=false, reason='disconnected', members=[]
+      await winServer.close();
+      await waitForCondition(() => macSync.getStatusSnapshots()[0]?.state !== 'connected');
+      const afterDisconnect = await macSync.queryRemoteMembers({ timeoutMs: 150 });
+      assert.equal(afterDisconnect.length, 1);
+      assert.equal(afterDisconnect[0].reachable, false);
+      assert.equal(afterDisconnect[0].reason, 'disconnected');
+      assert.equal(afterDisconnect[0].members.length, 0);
+    } finally {
+      macSync.stop();
+      await winServer.close().catch(() => undefined);
+      macStore.db.close();
+    }
+  });
 });

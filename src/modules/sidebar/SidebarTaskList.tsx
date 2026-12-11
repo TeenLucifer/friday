@@ -340,9 +340,9 @@ export default function SidebarTaskList({
   const [nodeExpandedMap, setNodeExpandedMap] = useState<Record<string, boolean>>(
     readPersistedProjectNodeExpandedMap,
   );
-  // Tracks manual expansion of the bottom "已归档项目" section (collapsed by default).
-  const [archivedSectionExpanded, setArchivedSectionExpanded] = useState(false);
-  // Tracks the last selected task ID so actively switching to an archived task reveals "已归档项目".
+  // Tracks per-node manual expansion of each node's "已归档 (N)" drawer (collapsed by default).
+  const [archivedExpandedByNode, setArchivedExpandedByNode] = useState<Record<string, boolean>>({});
+  // Tracks the last selected task ID so actively switching to an archived task reveals its node's archive section.
   const [trackedSelectedId, setTrackedSelectedId] = useState<string | null>(selectedTaskId);
   // Controls the right-side TaskDetailDrawer opened when clicking any node's project row.
   const [drawerTarget, setDrawerTarget] = useState<{ taskId: string; nodeId: string } | null>(null);
@@ -543,7 +543,10 @@ export default function SidebarTaskList({
   );
 
   const visibleNodeGroups = useMemo(
-    () => (hasSearchQuery ? nodeGroups.filter((group) => group.activeTasks.length > 0) : nodeGroups),
+    () =>
+      hasSearchQuery
+        ? nodeGroups.filter((group) => group.activeTasks.length > 0 || group.archivedTasks.length > 0)
+        : nodeGroups,
     [hasSearchQuery, nodeGroups],
   );
 
@@ -642,13 +645,16 @@ export default function SidebarTaskList({
         if (!newlySelected || newlySelected.id === COORDINATOR_TASK_ID) continue;
         const parentId = group.tree.effectiveParentById.get(newlySelected.id);
         const parentTask = parentId ? group.tree.taskById.get(parentId) : undefined;
-        if (parentTask) {
-          if (normalizeTaskStatus(parentTask.status) === 'archived') {
-            setArchivedSectionExpanded(true);
-            break;
+        const targetTask = parentTask ?? newlySelected;
+        if (normalizeTaskStatus(targetTask.status) === 'archived') {
+          setArchivedExpandedByNode((prev) => (prev[group.nodeId] ? prev : { ...prev, [group.nodeId]: true }));
+          if (nodeExpandedMap[group.nodeId] === false) {
+            setNodeExpandedMap((prev) => {
+              const next = { ...prev, [group.nodeId]: true };
+              writePersistedProjectNodeExpandedMap(next);
+              return next;
+            });
           }
-        } else if (normalizeTaskStatus(newlySelected.status) === 'archived') {
-          setArchivedSectionExpanded(true);
           break;
         }
       }
@@ -660,7 +666,7 @@ export default function SidebarTaskList({
     const key = `${normalizedFocusedNodeId}:${selectedTaskId}`;
     const cardEl = taskCardRefs.current.get(key) ?? taskCardRefs.current.get(selectedTaskId);
     cardEl?.scrollIntoView?.({ block: 'nearest', behavior: 'smooth' });
-  }, [archivedSectionExpanded, normalizedFocusedNodeId, selectedTaskId]);
+  }, [archivedExpandedByNode, normalizedFocusedNodeId, selectedTaskId]);
 
   const selectTaskOnNode = (taskId: string, nodeId?: string) => {
     const targetNode = normalizePeerId(nodeId ?? normalizedActiveNodeId, selfPeerId);
@@ -671,27 +677,14 @@ export default function SidebarTaskList({
     }
   };
 
-  const isArchivedSectionOpen = (hasSearchQuery && allArchivedItems.length > 0) || archivedSectionExpanded;
-  const canToggleArchivedSection =
-    allArchivedItems.length > 0
-    || typeof loadAllArchivedTasks === 'function'
-    || typeof loadArchivedTasks === 'function';
-
-  const handleToggleArchivedSection = () => {
-    const nextOpen = !archivedSectionExpanded;
-    setArchivedSectionExpanded(nextOpen);
-    if (!nextOpen) return;
+  const handleToggleNodeArchived = (nodeId: string) => {
+    const nextOpen = !archivedExpandedByNode[nodeId];
+    setArchivedExpandedByNode((prev) => ({ ...prev, [nodeId]: nextOpen }));
+    if (!nextOpen || includeArchived) return;
     if (typeof loadAllArchivedTasks === 'function') {
       void loadAllArchivedTasks();
     } else if (typeof loadArchivedTasks === 'function') {
-      const targetNodeIds = nodes
-        .map((node) => normalizePeerId(node.id, selfPeerId))
-        .filter(Boolean);
-      const targets = targetNodeIds.length > 0 ? targetNodeIds : (normalizedActiveNodeId ? [normalizedActiveNodeId] : []);
-      for (const nid of targets) {
-        if (nid === normalizedActiveNodeId && includeArchived) continue;
-        void loadArchivedTasks(nid);
-      }
+      void loadArchivedTasks(nodeId);
     }
   };
 
@@ -911,55 +904,52 @@ export default function SidebarTaskList({
 
                   {isExpanded && (
                     <div className="space-y-0.5 pl-1">
-                      {group.isLoading && group.activeTasks.length === 0 ? (
+                      {group.isLoading && group.activeTasks.length === 0 && group.archivedTasks.length === 0 ? (
                         <p className="px-2 py-2 text-[11px] text-muted-foreground/75">加载中…</p>
-                      ) : group.activeTasks.length === 0 ? (
+                      ) : group.activeTasks.length === 0 && group.archivedTasks.length === 0 ? (
                         <p className="px-2 py-1.5 text-[11px] text-muted-foreground/70">暂无项目</p>
                       ) : (
                         group.activeTasks.map((task) => renderTaskCard(task, group))
                       )}
+
+                      {group.archivedTasks.length > 0 && (() => {
+                        const isNodeArchivedOpen =
+                          (hasSearchQuery && group.archivedTasks.length > 0)
+                          || Boolean(archivedExpandedByNode[group.nodeId]);
+                        return (
+                          <div
+                            data-testid={`projects-node-archived-section-${group.nodeId}`}
+                            className="mt-1 border-t border-border/40 pt-1"
+                          >
+                            <button
+                              type="button"
+                              data-testid={`projects-node-archived-toggle-${group.nodeId}`}
+                              aria-expanded={isNodeArchivedOpen}
+                              onClick={() => handleToggleNodeArchived(group.nodeId)}
+                              className="flex w-full items-center gap-1.5 rounded-md px-1.5 py-1 text-left text-[11px] font-medium text-muted-foreground transition-colors hover:bg-accent/50 hover:text-foreground"
+                            >
+                              {isNodeArchivedOpen ? (
+                                <ChevronDown className="h-3 w-3 shrink-0" />
+                              ) : (
+                                <ChevronRight className="h-3 w-3 shrink-0" />
+                              )}
+                              <span className="truncate">已归档 ({group.archivedTasks.length})</span>
+                              {isLoadingArchived && <Loader2 className="h-3 w-3 animate-spin" />}
+                            </button>
+
+                            {isNodeArchivedOpen && (
+                              <div className="mt-0.5 space-y-0.5">
+                                {group.archivedTasks.map((task) => renderTaskCard(task, group))}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })()}
                     </div>
                   )}
                 </section>
               );
             })
-          )}
-
-          {canToggleArchivedSection && (
-            <section
-              data-testid="projects-archived-section"
-              className="border-t border-border/50 pt-2"
-            >
-              <button
-                type="button"
-                data-testid="projects-archived-toggle"
-                aria-expanded={isArchivedSectionOpen}
-                onClick={handleToggleArchivedSection}
-                className="flex w-full items-center gap-1.5 rounded-md px-1.5 py-1 text-left text-[11px] font-medium text-muted-foreground transition-colors hover:bg-accent/50 hover:text-foreground"
-              >
-                {isArchivedSectionOpen ? (
-                  <ChevronDown className="h-3 w-3 shrink-0" />
-                ) : (
-                  <ChevronRight className="h-3 w-3 shrink-0" />
-                )}
-                <span>已归档项目 ({allArchivedItems.length})</span>
-                {isLoadingArchived && <Loader2 className="h-3 w-3 animate-spin" />}
-              </button>
-
-              {isArchivedSectionOpen && (
-                <div className="mt-1 space-y-0.5 pl-1">
-                  {allArchivedItems.length === 0 ? (
-                    <p className="px-2 py-1.5 text-[11px] text-muted-foreground/75">
-                      {isLoadingArchived ? '正在加载已归档项目…' : '暂无已归档项目'}
-                    </p>
-                  ) : (
-                    allArchivedItems.map(({ task, group }) =>
-                      renderTaskCard(task, group, { showNodeBadge: true }),
-                    )
-                  )}
-                </div>
-              )}
-            </section>
           )}
         </div>
       </div>

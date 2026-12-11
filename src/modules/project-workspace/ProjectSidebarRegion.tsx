@@ -17,7 +17,13 @@ import {
   type SidebarMode,
 } from '@/modules/sidebar';
 import { useTasks } from '@/modules/tasks';
+import { useThemeOptional } from '@/shared/context/ThemeContext';
 import { useSetUiPreference, useUiPreferences } from '@/shared/context/UiPreferencesContext';
+import {
+  readUserPreference,
+  subscribeToUserPreferences,
+  writeUserPreference,
+} from '@/shared/userSettings';
 import {
   ACTIVE_DOCK_PANEL_EVENT,
   getLastKnownActiveDockPanel,
@@ -40,13 +46,62 @@ function hasHomeDeepLinkOpenParam(): boolean {
   return params.get('openGroup') === '1' || Boolean(params.get('channelId')?.trim());
 }
 
+function resolveCurrentDarkMode(): boolean {
+  const saved = readUserPreference<string | null>('theme', null);
+  if (saved === 'dark') return true;
+  if (saved === 'light') return false;
+  if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+    return window.matchMedia('(prefers-color-scheme: dark)').matches;
+  }
+  return false;
+}
+
+function useSidebarThemeState() {
+  const themeContext = useThemeOptional();
+  const [fallbackDarkMode, setFallbackDarkMode] = useState<boolean>(resolveCurrentDarkMode);
+  const fallbackDarkModeRef = useRef(fallbackDarkMode);
+
+  useEffect(() => {
+    fallbackDarkModeRef.current = fallbackDarkMode;
+  }, [fallbackDarkMode]);
+
+  useEffect(() => {
+    if (themeContext) return undefined;
+    return subscribeToUserPreferences(() => {
+      const next = resolveCurrentDarkMode();
+      fallbackDarkModeRef.current = next;
+      setFallbackDarkMode(next);
+    });
+  }, [themeContext]);
+
+  const toggleFallbackDarkMode = useCallback(() => {
+    const next = !fallbackDarkModeRef.current;
+    fallbackDarkModeRef.current = next;
+    setFallbackDarkMode(next);
+    writeUserPreference('theme', next ? 'dark' : 'light');
+  }, []);
+
+  if (themeContext) {
+    return {
+      isDarkMode: themeContext.isDarkMode,
+      toggleDarkMode: themeContext.toggleDarkMode,
+    };
+  }
+
+  return {
+    isDarkMode: fallbackDarkMode,
+    toggleDarkMode: toggleFallbackDarkMode,
+  };
+}
+
 /** Rendered by ProjectWorkspaceShell to host the permanent 44px Activity Rail + collapsible drawer on desktop, and a slide-over drawer on mobile. */
 function ProjectSidebarRegion({
   isMobile,
 }: Pick<ProjectWorkspaceShellProps, 'isMobile'>) {
   const { t } = useTranslation('common');
-  const { sidebarOpen, setSidebarOpen, sidebarSharedProps } = useProjectSidebarState();
+  const { sidebarOpen, setSidebarOpen, sidebarSharedProps, openSettings } = useProjectSidebarState();
   const { activeRepoDrawer, openRepoDrawer, workspaceActions } = useTasks();
+  const { isDarkMode, toggleDarkMode } = useSidebarThemeState();
   const groupChat = useGroupChatOptional();
   const {
     width: sidebarWidth,
@@ -318,6 +373,18 @@ function ProjectSidebarRegion({
     setPreference('sidebarVisible', !sidebarVisible);
   }, [setPreference, sidebarVisible]);
 
+  const handleRailToggleTheme = useCallback(() => {
+    toggleDarkMode();
+  }, [toggleDarkMode]);
+
+  const handleRailOpenSettings = useCallback(() => {
+    if (typeof openSettings === 'function') {
+      openSettings('appearance');
+    } else {
+      workspaceActions?.openSettings?.('appearance');
+    }
+  }, [openSettings, workspaceActions]);
+
   if (!isMobile) {
     return (
       <div
@@ -330,11 +397,14 @@ function ProjectSidebarRegion({
           activeMode={effectiveMode}
           sidebarVisible={sidebarVisible}
           activeDockPanel={activeDockPanel}
+          isDarkMode={isDarkMode}
           onSelectMode={handleRailSelectMode}
           onOpenQuotaBoard={handleRailOpenQuotaBoard}
           onOpenPokedexBoard={handleRailOpenPokedexBoard}
           onNewTerminal={handleRailNewTerminal}
           onToggleSidebar={handleRailToggleSidebar}
+          onToggleTheme={handleRailToggleTheme}
+          onOpenSettings={handleRailOpenSettings}
         />
 
         <div

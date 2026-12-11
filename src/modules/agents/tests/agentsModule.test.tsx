@@ -812,10 +812,13 @@ test('SidebarAgentsPanel supports single-agent edit modal (name, role, archive) 
 
   await screen.findByTestId('agent-row-agent-fe');
 
-  // 1. Bottom archived section is collapsed by default and shows count 1; expanding allows one-click restore.
-  const archivedToggle = screen.getByTestId('agents-archived-toggle');
+  // 1. Node-scoped archived section is collapsed by default inside its owning node (`node-win`, count 1) while `local` (0 archived) has none; expanding allows one-click restore.
+  assert.equal(Boolean(screen.queryByTestId('agents-archived-toggle')), false);
+  assert.equal(Boolean(screen.queryByTestId('agents-node-archived-toggle-local')), false);
+  const winDept = screen.getByTestId('agents-dept-node-win');
+  const archivedToggle = within(winDept).getByTestId('agents-node-archived-toggle-node-win');
   assert.equal(archivedToggle.getAttribute('aria-expanded'), 'false');
-  assert.ok(archivedToggle.textContent?.includes('已归档人员 (1)'));
+  assert.ok(archivedToggle.textContent?.includes('已归档 (1)'));
   assert.equal(Boolean(screen.queryByTestId('agent-archived-row-agent-old')), false);
 
   fireEvent.click(archivedToggle);
@@ -841,7 +844,7 @@ test('SidebarAgentsPanel supports single-agent edit modal (name, role, archive) 
 
   await waitFor(() => {
     assert.equal(Boolean(screen.queryByTestId('agent-edit-modal')), false);
-    assert.ok(screen.getByTestId('agents-archived-section'));
+    assert.ok(screen.getByTestId('agents-node-archived-section-local'));
   });
   const lastUpdateCall = mockAgentsUpdate.mock.calls.at(-1);
   assert.equal(lastUpdateCall?.[0], 'agent-fe');

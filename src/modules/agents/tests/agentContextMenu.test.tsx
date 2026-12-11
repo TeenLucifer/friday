@@ -279,8 +279,8 @@ test('SidebarAgentsPanel right-click menu supports remote nodeId actions, 2-step
   assert.equal(deleteCoordBtn.hasAttribute('disabled'), true);
   fireEvent.keyDown(document, { key: 'Escape' });
 
-  // 5. Expand archived agents and right-click archived Win agent -> Restore & Delete with 2-step confirm.
-  fireEvent.click(screen.getByTestId('agents-archived-toggle'));
+  // 5. Expand Win node's archived agents and right-click archived Win agent -> Restore & Delete with 2-step confirm.
+  fireEvent.click(screen.getByTestId('agents-node-archived-toggle-node-win'));
   const archivedRow = screen.getByTestId('agent-archived-row-archived-eng');
   fireEvent.contextMenu(archivedRow, { clientX: 140, clientY: 200 });
   const archivedMenu = screen.getByTestId('sidebar-agent-context-menu');

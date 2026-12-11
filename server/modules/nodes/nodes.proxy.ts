@@ -197,6 +197,7 @@ export function createNodeHttpProxyRouter(
     const isHttps = targetUrl.protocol === 'https:';
     const transport = isHttps ? https : http;
     let settled = false;
+    let clientAborted = false;
     let activeUpstreamRes: http.IncomingMessage | null = null;
 
     const failBadGateway = (code: string, message: string) => {
@@ -327,13 +328,17 @@ export function createNodeHttpProxyRouter(
     );
 
     upstreamReq.on('timeout', () => {
-      service.markNodeStatus?.(node.id, 'offline');
+      if (!clientAborted && !service.hasLiveSyncConnection?.(node.id)) {
+        service.markNodeStatus?.(node.id, 'offline');
+      }
       upstreamReq.destroy(new Error(`Upstream node request timed out (${timeoutMs}ms)`));
       failBadGateway('NODE_TIMEOUT', `远程节点「${node.name || node.id}」请求超时`);
     });
 
     upstreamReq.on('error', (error) => {
-      service.markNodeStatus?.(node.id, 'offline');
+      if (!clientAborted && !service.hasLiveSyncConnection?.(node.id)) {
+        service.markNodeStatus?.(node.id, 'offline');
+      }
       failBadGateway(
         'NODE_UNREACHABLE',
         `无法连接到远程节点「${node.name || node.id}」: ${error.message || '连接失败'}`,
@@ -341,17 +346,20 @@ export function createNodeHttpProxyRouter(
     });
 
     req.on('error', () => {
+      clientAborted = true;
       upstreamReq.destroy();
       activeUpstreamRes?.destroy();
     });
 
     req.on('aborted', () => {
+      clientAborted = true;
       upstreamReq.destroy();
       activeUpstreamRes?.destroy();
     });
 
     res.on('close', () => {
       if (!res.writableEnded) {
+        clientAborted = true;
         upstreamReq.destroy();
         activeUpstreamRes?.destroy();
       }
@@ -405,6 +413,7 @@ export function handleNodeShellProxyConnection(
 
   const pendingClientFrames: Array<{ data: RawData; isBinary: boolean }> = [];
   let closed = false;
+  let clientClosed = false;
 
   const upstreamWs = new WebSocket(upstreamUrl, {
     headers: {
@@ -451,7 +460,9 @@ export function handleNodeShellProxyConnection(
   });
 
   upstreamWs.on('error', (error) => {
-    service.markNodeStatus?.(node.id, 'offline');
+    if (!clientClosed && !service.hasLiveSyncConnection?.(node.id)) {
+      service.markNodeStatus?.(node.id, 'offline');
+    }
     stopUpstreamHeartbeat?.();
     stopUpstreamHeartbeat = null;
     if (closed) return;
@@ -478,12 +489,14 @@ export function handleNodeShellProxyConnection(
   });
 
   clientWs.on('close', (code, reasonBuffer) => {
+    clientClosed = true;
     if (closed) return;
     closed = true;
     safeClose(upstreamWs, code, reasonBuffer.toString('utf8'));
   });
 
   clientWs.on('error', () => {
+    clientClosed = true;
     if (closed) return;
     closed = true;
     upstreamWs.terminate();

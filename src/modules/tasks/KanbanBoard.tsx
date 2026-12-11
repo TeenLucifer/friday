@@ -181,13 +181,11 @@ function ProjectCapsuleCard({
         isSelected ? 'border-primary ring-1 ring-primary/30' : 'border-border/80'
       }`}
     >
-      {/* 1. Header: optional custom ProjectAvatar + project title + status dot/pill + live busy pulse */}
+      {/* 1. Header: ProjectAvatar (custom or deterministic default badge) + project title + status dot/pill + live busy pulse */}
       <div className="flex items-start gap-2">
-        {customAvatar && (
-          <span data-testid={`kanban-project-avatar-${task.id}`} className="mt-0.5 shrink-0">
-            <ProjectAvatar avatar={customAvatar} seed={task.id} size="xs" label={task.title} />
-          </span>
-        )}
+        <span data-testid={`kanban-project-avatar-${task.id}`} className="mt-0.5 shrink-0">
+          <ProjectAvatar avatar={customAvatar} seed={task.id} size="xs" label={task.title} />
+        </span>
         <h3
           title={task.id}
           className="line-clamp-2 min-w-0 flex-1 text-[13px] font-semibold leading-snug text-foreground"
@@ -1062,11 +1060,9 @@ export default function KanbanBoard({
                         className="flex cursor-pointer items-center justify-between gap-2 rounded-lg border border-border/70 bg-card/75 p-3 opacity-85 transition-opacity hover:border-primary/40 hover:opacity-100"
                       >
                         <div className="flex min-w-0 flex-1 items-center gap-2">
-                          {archivedAvatar && (
-                            <span className="shrink-0">
-                              <ProjectAvatar avatar={archivedAvatar} seed={task.id} size="xs" label={task.title} dimmed />
-                            </span>
-                          )}
+                          <span className="shrink-0">
+                            <ProjectAvatar avatar={archivedAvatar} seed={task.id} size="xs" label={task.title} dimmed />
+                          </span>
                           <h3 className="truncate text-xs font-semibold text-foreground/85" title={task.title}>
                             {task.title}
                           </h3>

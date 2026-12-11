@@ -316,6 +316,11 @@
     "gitPull": "Git: Pull",
     "gitPush": "Git: Push",
     "settingsItem": "Settings: {{label}}",
+    "settingsTabs": {
+      "appearance": "Appearance",
+      "im": "Feishu IM",
+      "about": "About"
+    },
     "browseAllSessions": "Browse all sessions ({{count}})",
     "browseAllFiles": "Browse all files ({{count}})",
     "browseAllCommits": "Browse all commits ({{count}})",

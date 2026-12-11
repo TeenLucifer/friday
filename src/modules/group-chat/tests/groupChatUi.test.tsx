@@ -2656,25 +2656,18 @@ test('renders crisp frameless Master Ball SVG emblem for the main group channel 
   renderWorkspaceGroupChat({ initialTabOpen: true, withChannelSidebar: true });
 
   await screen.findByTestId('chat-channel-item-group');
-  // Main Work Group defaults to IM member mosaic in left channel sidebar (md: h-7 w-7) and chat header (sm: h-6 w-6),
-  // while composer nameplate keeps the League Emblem (`badge:league`).
+  // Main Work Group defaults to optically-sized IM member mosaic in left channel sidebar (md: h-[30px] w-[30px]) and chat header (sm: h-[26px] w-[26px]),
+  // while active busy group composers display the Master Ball (`ball:master`) + typing status bar.
   const groupMosaics = document.querySelectorAll('[data-avatar-kind="group-mosaic"]');
   assert.ok(groupMosaics.length >= 2);
-  assert.ok(groupMosaics[0].className.includes('h-7 w-7'));
-  assert.ok(groupMosaics[1].className.includes('h-6 w-6'));
+  assert.ok(groupMosaics[0].className.includes('h-[30px] w-[30px]'));
+  assert.ok(groupMosaics[1].className.includes('h-[26px] w-[26px]'));
   const nameplate = screen.getByTestId('chat-composer-nameplate');
-  const nameplateBadge = nameplate.querySelector('[data-avatar-kind="group"][data-group-emblem="league-badge"]');
+  const nameplateBadge = nameplate.querySelector('[data-project-avatar="ball:master"]');
   assert.ok(nameplateBadge);
   assert.ok(nameplateBadge.className.includes('h-6 w-6'));
-  const leagueBadgeSvg = nameplateBadge.querySelector('svg');
-  assert.equal(leagueBadgeSvg?.getAttribute('viewBox'), '0 0 16 16');
-  assert.equal(leagueBadgeSvg?.getAttribute('shape-rendering'), 'crispEdges');
-  assert.equal(nameplateBadge.getAttribute('data-project-avatar'), 'badge:league');
   assert.equal(nameplate.getAttribute('data-nameplate-mode'), 'group');
-  assert.ok(nameplate.textContent?.includes('工作群'));
-  assert.equal(nameplate.textContent?.includes('大师球'), false);
-  assert.equal(nameplate.textContent?.includes('ALL'), false);
-  assert.equal(nameplate.querySelector('.font-pixel-zh'), null);
+  assert.ok(within(nameplate).getByTestId('group-chat-typing-indicator'));
   assert.equal(document.querySelectorAll('[data-composer-corner]').length, 4);
   assert.ok(screen.getByRole('button', { name: '发送消息' }).className.includes('friday-pixel-btn'));
 
@@ -3008,18 +3001,23 @@ test('keeps unified Arceus (#493) avatar across all _friday sessions while prese
   assert.equal(mockOpenTaskSession.mock.calls[1]?.[0]?.id, 'f-high');
   assert.equal(mockOpenTaskSession.mock.calls[1]?.[2], '_friday');
 
-  // DM header renders person-only personal quick actions (个人目录 / AGENTS.md / memory) + inline session rename,
+  // DM header folds lower-frequency personal quick actions (个人目录 / AGENTS.md / memory) into the compact `…` menu
   // and no longer mounts project-scoped TaskContextQuickActions!
   assert.equal(Boolean(screen.queryByTestId('task-context-quick-actions')), false);
-  const quickActions = screen.getByTestId('agent-context-quick-actions');
-  fireEvent.click(within(quickActions).getByRole('button', { name: '个人目录' }));
+  fireEvent.click(screen.getByTestId('chat-header-more-menu-trigger'));
+  let quickActions = screen.getByTestId('agent-context-quick-actions');
+  fireEvent.click(within(quickActions).getByRole('menuitem', { name: '个人目录' }));
   assert.deepEqual(mockToggleRepoDrawer.mock.calls.at(-1)?.[0], {
     name: '星期五 · high',
     path: '/workbench/tasks/_friday',
   });
-  fireEvent.click(within(quickActions).getByRole('button', { name: 'AGENTS.md' }));
+  fireEvent.click(screen.getByTestId('chat-header-more-menu-trigger'));
+  quickActions = screen.getByTestId('agent-context-quick-actions');
+  fireEvent.click(within(quickActions).getByRole('menuitem', { name: 'AGENTS.md' }));
   assert.equal(mockOpenTaskFile.mock.calls.at(-1)?.[0], '/workbench/tasks/_friday/AGENTS.md');
-  fireEvent.click(within(quickActions).getByRole('button', { name: 'memory' }));
+  fireEvent.click(screen.getByTestId('chat-header-more-menu-trigger'));
+  quickActions = screen.getByTestId('agent-context-quick-actions');
+  fireEvent.click(within(quickActions).getByRole('menuitem', { name: 'memory' }));
   assert.equal(mockOpenTaskFile.mock.calls.at(-1)?.[0], '/workbench/tasks/_friday/memory.md');
 
   // Inline rename from the DM header updates via renameSession + syncSessionTabTitle!
@@ -3773,17 +3771,34 @@ test('pokemonChineseNames (1..1025 zh-Hans), pokemonEnglishNames fallback, Group
   assert.equal(dualSprites[0]?.getAttribute('data-perch-busy'), 'true');
   assert.ok(dualSprites[1]?.className.includes('grayscale'));
 
-  // 3b. Idle main group nameplate displays real group title ('工作群') with golden League Emblem (no 大师球 / ALL / .font-pixel-zh).
+  // 3b. Idle main group hides redundant static nameplate; busy main group renders Master Ball + live typing status.
   rerender(<GroupChatComposerNameplate channel={SAMPLE_CHANNELS[0]} members={[]} />);
+  assert.equal(Boolean(screen.queryByTestId('chat-composer-nameplate')), false);
+
+  const sampleBusyStatus = {
+    items: [
+      {
+        key: 'local:t1:s1',
+        taskId: 't1',
+        nodeId: 'local',
+        sessionId: 's1',
+        avatarPokemonId: 1,
+        isOwner: false,
+        displayName: '工程 3 号',
+      },
+    ],
+    label: '工程 3 号 正在处理中…',
+  };
+  rerender(
+    <GroupChatComposerNameplate channel={SAMPLE_CHANNELS[0]} members={[]} busyStatus={sampleBusyStatus} />,
+  );
   const mainGroupPlate = screen.getByTestId('chat-composer-nameplate');
   assert.equal(mainGroupPlate.getAttribute('data-nameplate-mode'), 'group');
-  assert.ok(mainGroupPlate.textContent?.includes('工作群'));
-  assert.equal(mainGroupPlate.textContent?.includes('大师球'), false);
-  assert.equal(mainGroupPlate.textContent?.includes('ALL'), false);
+  assert.ok(mainGroupPlate.textContent?.includes('工程 3 号 正在处理中…'));
   assert.equal(mainGroupPlate.querySelector('.font-pixel-zh'), null);
-  assert.ok(mainGroupPlate.querySelector('[data-project-avatar="badge:league"]'));
+  assert.ok(mainGroupPlate.querySelector('[data-project-avatar="ball:master"]'));
 
-  // 3c. Project group nameplate displays real project title + deterministic Kanto Gym Badge (no 大师球 / TEAM / user-pikachu).
+  // 3c. Project group nameplate stays hidden when idle, and shows deterministic Kanto Gym Badge + live status when busy.
   const projectGroupChannel: GroupChannelSummary = {
     id: 'project:local:proj-alpha',
     kind: 'group',
@@ -3798,11 +3813,17 @@ test('pokemonChineseNames (1..1025 zh-Hans), pokemonEnglishNames fallback, Group
     unreadCount: 0,
   };
   rerender(<GroupChatComposerNameplate channel={projectGroupChannel} members={members} />);
+  assert.equal(Boolean(screen.queryByTestId('chat-composer-nameplate')), false);
+
+  rerender(
+    <GroupChatComposerNameplate
+      channel={projectGroupChannel}
+      members={members}
+      busyStatus={sampleBusyStatus}
+    />,
+  );
   const projectPlate = screen.getByTestId('chat-composer-nameplate');
   assert.equal(projectPlate.getAttribute('data-nameplate-mode'), 'group');
-  assert.ok(projectPlate.textContent?.includes('FRIDAY 2.0 升级 · 项目群'));
-  assert.equal(projectPlate.textContent?.includes('大师球'), false);
-  assert.equal(projectPlate.textContent?.includes('TEAM'), false);
   assert.equal(projectPlate.querySelector('.font-pixel-zh'), null);
   assert.equal(projectPlate.querySelector('[data-avatar-kind="user-pikachu"]'), null);
   const expectedAlphaBadge = parseProjectAvatar(null, projectGroupChannel.id);
@@ -3814,19 +3835,28 @@ test('pokemonChineseNames (1..1025 zh-Hans), pokemonEnglishNames fallback, Group
     `/avatars/badges/${expectedAlphaBadge.badgeKey}.png`,
   );
 
-  // 3d. Project group with custom ball ('ball:ultra') keeps real project title + Ultra Ball emblem (no TEAM).
+  // 3d. Project group with custom ball ('ball:ultra') renders Ultra Ball emblem when busy.
   const ultraProjectChannel = { ...projectGroupChannel, avatar: 'ball:ultra' } as GroupChannelSummary;
-  rerender(<GroupChatComposerNameplate channel={ultraProjectChannel} members={members} />);
+  rerender(
+    <GroupChatComposerNameplate
+      channel={ultraProjectChannel}
+      members={members}
+      busyStatus={sampleBusyStatus}
+    />,
+  );
   const ultraPlate = screen.getByTestId('chat-composer-nameplate');
-  assert.ok(ultraPlate.textContent?.includes('FRIDAY 2.0 升级 · 项目群'));
-  assert.equal(ultraPlate.textContent?.includes('TEAM'), false);
   assert.ok(ultraPlate.querySelector('[data-project-avatar="ball:ultra"]'));
 
-  // 3e. Project group with custom Pokémon ('pokemon:6') keeps real project title + perched Charizard sprite.
+  // 3e. Project group with custom Pokémon ('pokemon:6') renders perched Charizard sprite when busy.
   const charizardProjectChannel = { ...projectGroupChannel, avatar: 'pokemon:6' } as GroupChannelSummary;
-  rerender(<GroupChatComposerNameplate channel={charizardProjectChannel} members={members} />);
+  rerender(
+    <GroupChatComposerNameplate
+      channel={charizardProjectChannel}
+      members={members}
+      busyStatus={sampleBusyStatus}
+    />,
+  );
   const charizardPlate = screen.getByTestId('chat-composer-nameplate');
-  assert.ok(charizardPlate.textContent?.includes('FRIDAY 2.0 升级 · 项目群'));
   assert.equal(charizardPlate.querySelector('.font-pixel-zh'), null);
   assert.ok(charizardPlate.querySelector('[data-project-avatar="pokemon:6"][data-pokemon-id="6"]'));
 
@@ -4546,9 +4576,12 @@ test('renders project:<nodeId>:<taskId> channels in dedicated 项目群 section 
   );
 
   // Project group and DM are mixed inside their owning machine node group (`local`), with IM mosaic avatar on the project group.
+  // Sidebar title strips the redundant `· 项目群` suffix while preserving the full title tooltip.
   const localGroup = screen.getByTestId('chat-node-group-local');
   const projRow = within(localGroup).getByTestId('chat-channel-item-project:local:proj-alpha');
-  assert.ok(projRow.textContent?.includes('FRIDAY 2.0 升级 · 项目群'));
+  assert.ok(projRow.textContent?.includes('FRIDAY 2.0 升级'));
+  assert.equal(projRow.textContent?.includes('· 项目群'), false);
+  assert.equal(projRow.querySelector('[title="FRIDAY 2.0 升级 · 项目群"]') !== null, true);
   assert.ok(projRow.textContent?.includes('2 位项目成员'));
   assert.ok(projRow.querySelector('[data-avatar-kind="group-mosaic"]'));
   assert.equal(projRow.querySelector('[data-avatar-kind="user-pikachu"]'), null);
@@ -6802,42 +6835,53 @@ test('separates people vs projects in chat headers: DM shows personal workspaceD
 
   renderWorkspaceGroupChat({ initialTabOpen: true, withChannelSidebar: true });
 
-  // 1. Local non-owner DM: title has NO project prefix (`宠物项圈PM`), renders personal quick actions ONLY (no repos/README/TaskContextQuickActions).
+  // 1. Local non-owner DM: title has NO project prefix (`宠物项圈PM`), folds personal quick actions into `…` menu (no repos/README/TaskContextQuickActions).
   const petDmRow = await screen.findByTestId(`chat-channel-item-${petDmId}`);
   fireEvent.click(petDmRow);
 
-  const personalActions = await screen.findByTestId('agent-context-quick-actions');
   assert.equal(Boolean(screen.queryByTestId('task-context-quick-actions')), false);
   assert.equal(screen.getByTestId('chat-active-channel-title').textContent, '宠物项圈PM');
-  assert.equal(Boolean(within(personalActions).queryByRole('button', { name: 'README' })), false);
-  assert.equal(Boolean(within(personalActions).queryByRole('button', { name: '任务目录' })), false);
+  fireEvent.click(await screen.findByTestId('chat-header-more-menu-trigger'));
+  let personalActions = await screen.findByTestId('agent-context-quick-actions');
+  assert.equal(Boolean(within(personalActions).queryByRole('menuitem', { name: 'README' })), false);
+  assert.equal(Boolean(within(personalActions).queryByRole('menuitem', { name: '任务目录' })), false);
 
-  fireEvent.click(within(personalActions).getByRole('button', { name: '个人目录' }));
+  fireEvent.click(within(personalActions).getByRole('menuitem', { name: '个人目录' }));
   assert.deepEqual(mockToggleRepoDrawer.mock.calls.at(-1)?.[0], {
     name: '宠物项圈PM',
     path: '/workbench/agents/pet-collar-pm',
   });
-  fireEvent.click(within(personalActions).getByRole('button', { name: 'AGENTS.md' }));
+  fireEvent.click(screen.getByTestId('chat-header-more-menu-trigger'));
+  personalActions = screen.getByTestId('agent-context-quick-actions');
+  fireEvent.click(within(personalActions).getByRole('menuitem', { name: 'AGENTS.md' }));
   assert.deepEqual(mockOpenTaskFile.mock.calls.at(-1), ['/workbench/agents/pet-collar-pm/AGENTS.md', 'local']);
-  fireEvent.click(within(personalActions).getByRole('button', { name: 'memory' }));
+  fireEvent.click(screen.getByTestId('chat-header-more-menu-trigger'));
+  personalActions = screen.getByTestId('agent-context-quick-actions');
+  fireEvent.click(within(personalActions).getByRole('menuitem', { name: 'memory' }));
   assert.deepEqual(mockOpenTaskFile.mock.calls.at(-1), ['/workbench/agents/pet-collar-pm/memory.md', 'local']);
 
   // 2. Remote Win DM: forwards `node-win` to toggleRepoDrawer and openTaskFile!
   fireEvent.click(screen.getByTestId(`chat-channel-item-${winDmId}`));
-  const winActions = await screen.findByTestId('agent-context-quick-actions');
-  fireEvent.click(within(winActions).getByRole('button', { name: '个人目录' }));
+  fireEvent.click(await screen.findByTestId('chat-header-more-menu-trigger'));
+  let winActions = await screen.findByTestId('agent-context-quick-actions');
+  fireEvent.click(within(winActions).getByRole('menuitem', { name: '个人目录' }));
   assert.deepEqual(mockToggleRepoDrawer.mock.calls.at(-1)?.[0], {
     name: 'Win 算法 1 号',
     path: 'D:/workbench/agents/win-dev-1',
     nodeId: 'node-win',
   });
-  fireEvent.click(within(winActions).getByRole('button', { name: 'AGENTS.md' }));
+  fireEvent.click(screen.getByTestId('chat-header-more-menu-trigger'));
+  winActions = screen.getByTestId('agent-context-quick-actions');
+  fireEvent.click(within(winActions).getByRole('menuitem', { name: 'AGENTS.md' }));
   assert.deepEqual(mockOpenTaskFile.mock.calls.at(-1), ['D:/workbench/agents/win-dev-1/AGENTS.md', 'node-win']);
-  fireEvent.click(within(winActions).getByRole('button', { name: 'memory' }));
+  fireEvent.click(screen.getByTestId('chat-header-more-menu-trigger'));
+  winActions = screen.getByTestId('agent-context-quick-actions');
+  fireEvent.click(within(winActions).getByRole('menuitem', { name: 'memory' }));
   assert.deepEqual(mockOpenTaskFile.mock.calls.at(-1), ['D:/workbench/agents/win-dev-1/memory.md', 'node-win']);
 
   // 3. Orphan DM without workspaceDir gracefully hides personal actions without crashing.
   fireEvent.click(screen.getByTestId(`chat-channel-item-${orphanDmId}`));
+  assert.equal(Boolean(screen.queryByTestId('chat-header-more-menu-trigger')), false);
   assert.equal(Boolean(screen.queryByTestId('agent-context-quick-actions')), false);
   assert.equal(Boolean(screen.queryByTestId('task-context-quick-actions')), false);
 
@@ -7947,9 +7991,9 @@ test('global immutable project:<uuid> channel resolves projectNodeId/projectId m
 
   const headerTrigger = await screen.findByTestId('project-group-avatar-trigger');
   assert.ok(headerTrigger.querySelector('[data-avatar-kind="group-mosaic"]'));
-  const nameplate = await screen.findByTestId('chat-composer-nameplate');
+  assert.equal(Boolean(screen.queryByTestId('chat-composer-nameplate')), false);
   assert.equal(
-    nameplate.querySelector('[data-project-avatar]')?.getAttribute('data-project-avatar'),
+    parseProjectAvatar(null, resolveProjectChannelBadgeSeed(uuidProjectChannel)).value,
     expectedLegacyBadge,
   );
 

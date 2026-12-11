@@ -269,5 +269,52 @@
       "closeSidebar": "关闭侧边栏",
       "resizeSidebar": "调整侧边栏宽度"
     }
-  }
+  },
+  "commandPalette": {
+    "title": "命令面板",
+    "pages": {
+      "actions": "操作",
+      "files": "文件",
+      "sessions": "会话",
+      "commits": "提交",
+      "branches": "分支"
+    },
+    "backToAll": "返回全部",
+    "backspaceHint": "按 Backspace 返回",
+    "searchPage": "搜索{{page}}…",
+    "searchAnything": "输入关键词搜索命令、文件或分支…",
+    "noResults": "没有找到匹配结果。",
+    "groupActions": "常用操作",
+    "groupNavigate": "快速跳转",
+    "groupGit": "Git 操作",
+    "groupSettings": "设置",
+    "groupSessions": "会话",
+    "groupFiles": "文件",
+    "groupCommits": "提交",
+    "groupBranches": "分支",
+    "startNewChat": "新建对话",
+    "selectProjectFirst": "请先选择一个项目",
+    "openSettings": "打开设置",
+    "toggleTheme": "切换深色 / 浅色主题",
+    "navChat": "前往聊天",
+    "navFiles": "前往文件",
+    "navShell": "前往终端",
+    "navGit": "前往源代码管理",
+    "navTasks": "前往工作台",
+    "gitFetch": "Git：拉取远程更新 (Fetch)",
+    "gitPull": "Git：拉取并合并 (Pull)",
+    "gitPush": "Git：推送到远程 (Push)",
+    "settingsItem": "设置：{{label}}",
+    "settingsTabs": {
+      "appearance": "外观",
+      "im": "飞书 IM",
+      "about": "关于"
+    },
+    "browseAllSessions": "浏览全部会话（{{count}}）",
+    "browseAllFiles": "浏览全部文件（{{count}}）",
+    "browseAllCommits": "浏览全部提交（{{count}}）",
+    "browseAllBranches": "浏览全部分支（{{count}}）",
+    "switchTo": "切换到分支：{{name}}"
+  },
+  "cancel": "取消"
 }

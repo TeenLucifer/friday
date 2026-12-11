@@ -9,7 +9,7 @@ type ProjectsState = ReturnType<typeof useProjectsState>;
 
 type ProjectSidebarState = Pick<
   ProjectsState,
-  'sidebarOpen' | 'setSidebarOpen' | 'sidebarSharedProps'
+  'sidebarOpen' | 'setSidebarOpen' | 'sidebarSharedProps' | 'openSettings'
 >;
 
 type ProjectMainState = Pick<
@@ -75,8 +75,9 @@ export function ProjectsStateProvider({
       sidebarOpen: state.sidebarOpen,
       setSidebarOpen: state.setSidebarOpen,
       sidebarSharedProps: state.sidebarSharedProps,
+      openSettings: state.openSettings,
     }),
-    [state.sidebarOpen, state.setSidebarOpen, state.sidebarSharedProps],
+    [state.openSettings, state.setSidebarOpen, state.sidebarOpen, state.sidebarSharedProps],
   );
 
   const mainState = useMemo<ProjectMainState>(

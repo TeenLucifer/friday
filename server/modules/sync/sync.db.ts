@@ -1135,14 +1135,36 @@ export function createSyncRepository(resolveDb: () => Database = getConnection) 
          WHERE project_owner_peer_id = ? OR agent_owner_peer_id = ?`,
       ).run(cleanPeer, cleanPeer);
 
-      // Hide/clean channels owned exclusively by the unpaired peer (project channels & DMs with that peer's agents).
-      const peerAgentPrefix = `agent:${cleanPeer}:`;
+      // Hide/clean channels owned exclusively by the unpaired peer (project channels & DMs across agent/session/task keys + participants).
+      const peerKeyNeedles = [
+        `agent:${cleanPeer}:`,
+        `session:${cleanPeer}:`,
+        `task:${cleanPeer}:`,
+      ];
       const allChannels = db
-        .prepare('SELECT id, kind, project_node_id FROM group_channels')
-        .all() as Array<{ id: string; kind: string; project_node_id: string | null }>;
+        .prepare('SELECT id, kind, project_node_id, participants_json FROM group_channels')
+        .all() as Array<{
+          id: string;
+          kind: string;
+          project_node_id: string | null;
+          participants_json: string;
+        }>;
       for (const ch of allChannels) {
         const isPeerProject = ch.project_node_id === cleanPeer;
-        const isPeerDm = ch.kind === 'dm' && ch.id.includes(peerAgentPrefix);
+        let isPeerDm = ch.kind === 'dm' && peerKeyNeedles.some((needle) => ch.id.includes(needle));
+        if (!isPeerDm && ch.kind === 'dm' && ch.participants_json) {
+          try {
+            const participants = JSON.parse(ch.participants_json) as Array<{ kind?: string; nodeId?: string }>;
+            if (
+              Array.isArray(participants)
+              && participants.some((p) => p && p.kind !== 'user' && p.nodeId?.trim() === cleanPeer)
+            ) {
+              isPeerDm = true;
+            }
+          } catch {
+            // Ignore malformed participants_json.
+          }
+        }
         if (isPeerProject || isPeerDm) {
           db.prepare('DELETE FROM group_messages WHERE channel_id = ?').run(ch.id);
           db.prepare('DELETE FROM replicated_read_cursors WHERE channel_id = ?').run(ch.id);

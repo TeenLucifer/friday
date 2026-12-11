@@ -349,6 +349,134 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
     return allowed;
   };
 
+  /**
+   * Generic zero-hardcoding guard against unpaired/orphan old peerId channels:
+   * checks `projectNodeId`, ALL DM channel key formats (`agent:`, `session:`, `task:`),
+   * AND every non-user participant's `nodeId` against the live paired `allowedPeerIds` set.
+   */
+  const isChannelAllowedForPeerSet = (
+    channel: Pick<GroupChannelRecord, 'id' | 'kind' | 'projectNodeId' | 'participants'>,
+    allowedPeerIds: ReadonlySet<string>,
+  ): boolean => {
+    if (channel.id === MAIN_GROUP_CHANNEL_ID) return true;
+    if (channel.projectNodeId) {
+      return allowedPeerIds.has(channel.projectNodeId.trim());
+    }
+    if (channel.kind === 'dm') {
+      const parsedDm = parseCanonicalDmChannelId(channel.id);
+      if (parsedDm) {
+        for (const key of parsedDm) {
+          if (key === USER_GLOBAL_ID) continue;
+          const parsedKey = parseParticipantKey(key);
+          if (parsedKey?.nodeId && !allowedPeerIds.has(parsedKey.nodeId)) {
+            return false;
+          }
+        }
+      }
+      for (const participant of channel.participants ?? []) {
+        if (participant.kind === 'user') continue;
+        const pNodeId = participant.nodeId?.trim();
+        if (pNodeId && !allowedPeerIds.has(pNodeId)) {
+          return false;
+        }
+      }
+    }
+    return true;
+  };
+
+  /**
+   * Collapses duplicate DM channels that resolve to the same canonical `(peerId, agentId)` pair
+   * (e.g. a canonical `dm:agent:<peer>:<agent>__user:global` alongside a legacy `dm:session:...`
+   * or `dm:task:...` channel synced from history), preferring the canonical `dm:agent:` ID,
+   * preserving the freshest activity preview, and keeping `winner.unreadCount` (so hidden legacy
+   * duplicates never produce unclearable ghost unread badges).
+   */
+  const deduplicateDmChannelSummaries = (
+    channels: GroupChannelSummary[],
+    lookup: ReadonlyMap<string, AgentDisplayMeta>,
+  ): GroupChannelSummary[] => {
+    const result: GroupChannelSummary[] = [];
+    const dmIndexByCanonicalKey = new Map<string, number>();
+
+    const resolveDmCanonicalDedupKey = (ch: GroupChannelSummary): string | null => {
+      if (ch.kind !== 'dm') return null;
+      const parsedDm = parseCanonicalDmChannelId(ch.id);
+      const rawKeys = parsedDm ?? ch.participants.map((p) => p.key).filter(Boolean);
+      if (rawKeys.length < 2) return null;
+
+      const normalizedKeys: string[] = [];
+      for (const rawKey of rawKeys) {
+        if (rawKey === USER_GLOBAL_ID) {
+          normalizedKeys.push(USER_GLOBAL_ID);
+          continue;
+        }
+        const parsed = parseParticipantKey(rawKey);
+        if (!parsed) {
+          normalizedKeys.push(rawKey);
+          continue;
+        }
+        const matchingParticipant = ch.participants.find((p) => p.key === rawKey);
+        const directAgentId = parsed.agentId?.trim() || matchingParticipant?.agentId?.trim() || null;
+        const taskId = parsed.taskId?.trim() || matchingParticipant?.taskId?.trim() || null;
+        const sessionId = parsed.sessionId?.trim() || matchingParticipant?.sessionId?.trim() || null;
+        const meta = resolveAgentMeta(lookup, parsed.nodeId, directAgentId ?? taskId, sessionId);
+        const canonicalAgentId = meta?.id || directAgentId;
+        if (canonicalAgentId) {
+          normalizedKeys.push(buildAgentParticipantKey(parsed.nodeId, canonicalAgentId));
+        } else {
+          normalizedKeys.push(rawKey);
+        }
+      }
+
+      const uniqueSorted = Array.from(new Set(normalizedKeys)).sort();
+      return uniqueSorted.length >= 2 ? `dm:${uniqueSorted.join('__')}` : null;
+    };
+
+    const scoreChannel = (ch: GroupChannelSummary, canonicalKey: string): number => {
+      let score = 0;
+      if (ch.id === canonicalKey) score += 1_000;
+      if (ch.lastMessageSortKey) score += 100;
+      return score;
+    };
+
+    for (const ch of channels) {
+      const canonicalKey = resolveDmCanonicalDedupKey(ch);
+      if (!canonicalKey) {
+        result.push(ch);
+        continue;
+      }
+      const existingIdx = dmIndexByCanonicalKey.get(canonicalKey);
+      if (existingIdx === undefined) {
+        dmIndexByCanonicalKey.set(canonicalKey, result.length);
+        result.push(ch);
+        continue;
+      }
+      const existing = result[existingIdx];
+      const existingScore = scoreChannel(existing, canonicalKey);
+      const nextScore = scoreChannel(ch, canonicalKey);
+      const nextIsBetter =
+        nextScore !== existingScore
+          ? nextScore > existingScore
+          : (ch.lastMessageSortKey ?? '') > (existing.lastMessageSortKey ?? '');
+      const winner = nextIsBetter ? ch : existing;
+      const loser = nextIsBetter ? existing : ch;
+      const useLoserPreview = (loser.lastMessageSortKey ?? '') > (winner.lastMessageSortKey ?? '');
+      result[existingIdx] = {
+        ...winner,
+        ...(useLoserPreview
+          ? {
+              lastMessageSortKey: loser.lastMessageSortKey,
+              lastMessagePreview: loser.lastMessagePreview,
+              lastMessageAt: loser.lastMessageAt,
+              lastSenderName: loser.lastSenderName,
+            }
+          : {}),
+      };
+    }
+
+    return result;
+  };
+
   const resolveNodeDisplayName = (peerId: string): string => {
     const clean = peerId.trim();
     if (!clean || clean === getNodeId()) return getNodeName();
@@ -546,10 +674,21 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
         excludeSenderTypes: ['user', 'system'],
       });
     }
-    return repository.countTotalUnread(USER_GLOBAL_ID, {
-      excludeSenderTypes: ['user', 'system'],
-      allowedPeerIds: getAllowedPeerIds(),
+    const allowedPeerIds = getAllowedPeerIds();
+    const lookup = buildAgentMetaIndex();
+    const summaries = repository.listChannelsWithSummaries(USER_GLOBAL_ID, {
+      allowedPeerIds,
+      includeHidden: false,
     });
+    const visibleAllowed = summaries.filter(
+      (ch) => ch.projectStatus !== 'archived' && !ch.hidden && isChannelAllowedForPeerSet(ch, allowedPeerIds),
+    );
+    const deduped = deduplicateDmChannelSummaries(visibleAllowed, lookup);
+    let total = 0;
+    for (const ch of deduped) {
+      total += ch.unreadCount;
+    }
+    return total;
   };
 
   const dispatchNotificationIfNeeded = (message: GroupMessageRecord): GroupNotificationEvent | null => {
@@ -978,7 +1117,10 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
       allowedPeerIds,
       includeHidden: false,
     });
-    const channels = rawSummaries.map((ch) => hydrateChannelSummary(ch, lookup));
+    const hydrated = rawSummaries
+      .filter((ch) => isChannelAllowedForPeerSet(ch, allowedPeerIds))
+      .map((ch) => hydrateChannelSummary(ch, lookup));
+    const channels = deduplicateDmChannelSummaries(hydrated, lookup);
     const totalUnreadCount = channels.reduce(
       (sum, ch) => (ch.projectStatus === 'archived' || ch.hidden ? sum : sum + ch.unreadCount),
       0,

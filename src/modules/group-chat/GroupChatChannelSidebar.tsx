@@ -35,6 +35,7 @@ import {
   resolveChannelOwnerNodeId,
   resolveProjectChannelBadgeSeed,
   resolveProjectChannelTarget,
+  stripMarkdownForPreview,
 } from '@/modules/group-chat/channelDisplay';
 import {
   ChatAgentEditModalHost,
@@ -167,6 +168,12 @@ function writePersistedChatNodeExpandedMap(state: Record<string, boolean>): void
   } catch {
     // Ignore storage quota or restricted storage errors.
   }
+}
+
+function formatSidebarChannelTitle(title: string, isProjectGroup: boolean): string {
+  if (!isProjectGroup) return title;
+  const stripped = title.replace(/\s*[·•]\s*项目群\s*$/, '').trim();
+  return stripped || title;
 }
 
 function isEmptyUnreadDmChannel(channel: GroupChannelSummary): boolean {
@@ -789,15 +796,18 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
       const ts = Date.parse(ch.lastMessageAt || '');
       return Number.isFinite(ts) ? ts : 0;
     };
-    const getFallbackActivityTs = (ch: GroupChannelSummary) => {
-      const ts = Date.parse(ch.updatedAt || ch.createdAt || '');
+    const getCreatedTs = (ch: GroupChannelSummary) => {
+      const ts = Date.parse(ch.createdAt || '');
       return Number.isFinite(ts) ? ts : 0;
     };
     const compareChannels = (a: GroupChannelSummary, b: GroupChannelSummary) => {
       const msgA = getLastMessageTs(a);
       const msgB = getLastMessageTs(b);
       if (msgA !== msgB) return msgB - msgA;
-      return getFallbackActivityTs(b) - getFallbackActivityTs(a);
+      const createdA = getCreatedTs(a);
+      const createdB = getCreatedTs(b);
+      if (createdA !== createdB) return createdB - createdA;
+      return a.id.localeCompare(b.id);
     };
     return (rawList: GroupChannelSummary[]) => {
       const pinned: GroupChannelSummary[] = [];
@@ -1551,7 +1561,7 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
       userDisplayName: Array.from(knownUserDisplayNames)[0] ?? null,
     };
     const formattedLastMessagePreview = channel.lastMessagePreview
-      ? formatStructuredMentionPreview(channel.lastMessagePreview, previewMentionContext)
+      ? stripMarkdownForPreview(formatStructuredMentionPreview(channel.lastMessagePreview, previewMentionContext))
       : null;
     const subtitle = formattedLastMessagePreview
       ? (resolvedLastSender ? `${resolvedLastSender}: ${formattedLastMessagePreview}` : formattedLastMessagePreview)
@@ -1589,6 +1599,7 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
       && dmPeerNodeId
       && (!isLocalNode(dmPeerNodeId, selfPeerId) || (dmPeerIsOwner && hasMultipleNodes)),
     );
+    const sidebarTitle = formatSidebarChannelTitle(display.title, isProjectGroup);
 
     return (
       <div
@@ -1639,7 +1650,7 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
           <div className="min-w-0 flex-1">
             <div className="flex items-center justify-between gap-1.5">
               <span className="flex min-w-0 items-center gap-1 truncate text-[13px] font-medium">
-                <span className="truncate" title={display.title}>{display.title}</span>
+                <span className="truncate" title={display.title}>{sidebarTitle}</span>
                 {showDmPeerNodeBadge && (
                   <span
                     data-testid={`chat-channel-node-badge-${channel.id}`}

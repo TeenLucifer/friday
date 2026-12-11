@@ -85,7 +85,9 @@ const MAX_RECONNECT_GAP_PAGES = 5;
 const MAX_CACHED_MESSAGES_ON_SWITCH = PAGE_SIZE;
 const BUSY_CHANGE_MEMBER_REFRESH_DEBOUNCE_MS = 300;
 const WS_MESSAGE_MEMBER_REFRESH_DELAY_MS = 400;
-const OPEN_CHAT_MEMBER_POLL_INTERVAL_MS = 4_000;
+const SYNC_DELTA_REFRESH_DEBOUNCE_MS = 180;
+const OPEN_CHAT_MEMBER_POLL_INTERVAL_MS = 10_000;
+const MIN_MEMBER_POLL_COOLDOWN_MS = 3_000;
 const EMPTY_MESSAGES: GroupMessage[] = [];
 
 type GroupSocketStatus = 'connecting' | 'connected' | 'disconnected';
@@ -291,7 +293,7 @@ export type GroupChatContextValue = {
   openGroupChat: (channelId?: string) => void;
   setPanelActive: (active: boolean) => void;
   registerOpenGroupChatPanel: (handler: () => void) => () => void;
-  refreshChannels: () => Promise<void>;
+  refreshChannels: (options?: { silent?: boolean }) => Promise<void>;
   refreshMembers: (options?: { silent?: boolean }) => Promise<void>;
   refreshAgentAvatars: () => Promise<void>;
   refreshMessages: (channelId?: string) => Promise<void>;
@@ -754,10 +756,15 @@ function sortChannels(list: GroupChannelSummary[]): GroupChannelSummary[] {
     if (a.id === GROUP_MAIN_CHANNEL_ID) return -1;
     if (b.id === GROUP_MAIN_CHANNEL_ID) return 1;
     if (a.kind !== b.kind) return a.kind === 'group' ? -1 : 1;
-    const aTime = Date.parse(a.lastMessageAt || a.updatedAt || a.createdAt) || 0;
-    const bTime = Date.parse(b.lastMessageAt || b.updatedAt || b.createdAt) || 0;
-    if (aTime !== bTime) return bTime - aTime;
-    return a.title.localeCompare(b.title);
+    // Align with sidebar ordering (`lastMessageAt -> createdAt -> id`) so non-message `updatedAt`
+    // bumps (e.g. background metadata sync) never reorder channels or defeat `areShallowJsonEqual`.
+    const aLastMsg = Date.parse(a.lastMessageAt || '') || 0;
+    const bLastMsg = Date.parse(b.lastMessageAt || '') || 0;
+    if (aLastMsg !== bLastMsg) return bLastMsg - aLastMsg;
+    const aCreated = Date.parse(a.createdAt || '') || 0;
+    const bCreated = Date.parse(b.createdAt || '') || 0;
+    if (aCreated !== bCreated) return bCreated - aCreated;
+    return a.id.localeCompare(b.id);
   });
 }
 
@@ -991,6 +998,14 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
   const clearDraftRef = useRef<((channelId: string, options?: { revokeObjectUrls?: boolean }) => void) | null>(null);
   const reconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const wsMessageMemberRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const scheduledSyncRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pendingSyncRefreshFlagsRef = useRef<{
+    channels: boolean;
+    members: boolean;
+    avatars: boolean;
+    forceAvatars: boolean;
+  }>({ channels: false, members: false, avatars: false, forceAvatars: false });
+  const lastMembersRefreshAtRef = useRef<number>(0);
   const prevBusyMembershipKeyRef = useRef<string | null>(null);
   const toastTimersRef = useRef(new Map<string, ReturnType<typeof setTimeout>>());
   const messagesByChannelRef = useRef<Record<string, GroupMessage[]>>(messagesByChannel);
@@ -1111,16 +1126,19 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
     }
   }, [hasAuthenticatedUser, isAuthLoading]);
 
-  const refreshChannels = useCallback(async () => {
+  const refreshChannels = useCallback(async (options?: { silent?: boolean }) => {
     if (!IS_PLATFORM && (isAuthLoading || !hasAuthenticatedUser)) return;
     if (typeof api.groupChat.listChannels !== 'function') return;
-    setIsLoadingChannels(true);
+    const silent = Boolean(options?.silent);
+    if (!silent) {
+      setIsLoadingChannels(true);
+    }
     try {
       const response = await api.groupChat.listChannels();
       const data = await readApiJson<GroupChannelsPayload>(response);
       if (Array.isArray(data.channels)) {
         const sorted = sortChannels(data.channels);
-        setChannels(sorted);
+        setChannels((prev) => (areShallowJsonEqual(prev, sorted) ? prev : sorted));
         setHasLoadedChannels(true);
         const pendingRestored = pendingRestoredChannelIdRef.current;
         if (pendingRestored) {
@@ -1143,7 +1161,9 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
     } catch {
       // Keep existing channel list on transient errors.
     } finally {
-      setIsLoadingChannels(false);
+      if (!silent) {
+        setIsLoadingChannels(false);
+      }
     }
   }, [hasAuthenticatedUser, isAuthLoading]);
 
@@ -1160,6 +1180,7 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
       const nextMembers = Array.isArray(data.members) ? data.members : [];
       const nextUnassigned = Array.isArray(data.unassignedTasks) ? data.unassignedTasks : [];
       const nextNodes = Array.isArray(data.nodes) ? data.nodes : [];
+      lastMembersRefreshAtRef.current = Date.now();
       membersRef.current = nextMembers;
       memberNodesRef.current = nextNodes;
       setMembers((prev) => (areShallowJsonEqual(prev, nextMembers) ? prev : nextMembers));
@@ -1174,6 +1195,43 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
       }
     }
   }, [hasAuthenticatedUser, isAuthLoading]);
+
+  const scheduleSilentSyncRefresh = useCallback(
+    (flags: { channels?: boolean; members?: boolean; avatars?: boolean; forceAvatars?: boolean }) => {
+      const pending = pendingSyncRefreshFlagsRef.current;
+      if (flags.channels) pending.channels = true;
+      if (flags.members) pending.members = true;
+      if (flags.avatars) pending.avatars = true;
+      if (flags.forceAvatars) {
+        pending.avatars = true;
+        pending.forceAvatars = true;
+      }
+      if (scheduledSyncRefreshTimerRef.current) {
+        return;
+      }
+      scheduledSyncRefreshTimerRef.current = setTimeout(() => {
+        scheduledSyncRefreshTimerRef.current = null;
+        const next = { ...pendingSyncRefreshFlagsRef.current };
+        pendingSyncRefreshFlagsRef.current = {
+          channels: false,
+          members: false,
+          avatars: false,
+          forceAvatars: false,
+        };
+        if (unmountedRef.current) return;
+        if (next.channels) {
+          void refreshChannels({ silent: true });
+        }
+        if (next.members) {
+          void refreshMembers({ silent: true });
+        }
+        if (next.avatars) {
+          void refreshAgentAvatars(next.forceAvatars ? { force: true } : undefined);
+        }
+      }, SYNC_DELTA_REFRESH_DEBOUNCE_MS);
+    },
+    [refreshAgentAvatars, refreshChannels, refreshMembers],
+  );
 
   // Automatically converge channels, live members, and agent avatars when remote nodes come online/offline
   // or when initial member fetch raced ahead of remote node discovery.
@@ -1196,7 +1254,7 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
       if (hasCompletedInitialMembersLoad && !didCheckInitialMissingRemoteRef.current) {
         didCheckInitialMissingRemoteRef.current = true;
         if (hasMissingOnlineRemote()) {
-          void refreshChannels();
+          void refreshChannels({ silent: true });
           void refreshMembers({ silent: true });
           void refreshAgentAvatars({ force: true });
         }
@@ -1206,7 +1264,7 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
     if (prevOnlineNodeKeyRef.current !== onlineNodeKey) {
       prevOnlineNodeKeyRef.current = onlineNodeKey;
       didCheckInitialMissingRemoteRef.current = true;
-      void refreshChannels();
+      void refreshChannels({ silent: true });
       void refreshMembers({ silent: true });
       void refreshAgentAvatars({ force: true });
       return;
@@ -1214,7 +1272,7 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
     if (hasCompletedInitialMembersLoad && !didCheckInitialMissingRemoteRef.current) {
       didCheckInitialMissingRemoteRef.current = true;
       if (hasMissingOnlineRemote()) {
-        void refreshChannels();
+        void refreshChannels({ silent: true });
         void refreshMembers({ silent: true });
         void refreshAgentAvatars({ force: true });
       }
@@ -1745,13 +1803,16 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
       // Initial ?openGroup=1 / ?channelId= boot already triggered the bootstrap fetches above.
       skipInitialOpenRefreshRef.current = false;
     } else {
-      void refreshChannels();
+      void refreshChannels({ silent: true });
       void refreshMembers({ silent: true });
       void refreshAgentAvatars();
     }
 
     const intervalId = setInterval(() => {
-      if (document.visibilityState === 'visible') {
+      if (
+        document.visibilityState === 'visible'
+        && Date.now() - lastMembersRefreshAtRef.current >= MIN_MEMBER_POLL_COOLDOWN_MS
+      ) {
         void refreshMembers({ silent: true });
       }
     }, OPEN_CHAT_MEMBER_POLL_INTERVAL_MS);
@@ -1766,9 +1827,7 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
     if (typeof window === 'undefined') return undefined;
     if (!IS_PLATFORM && (isAuthLoading || !hasAuthenticatedUser)) return undefined;
     const handleMembershipChanged = () => {
-      void refreshAgentAvatars();
-      void refreshChannels();
-      void refreshMembers();
+      scheduleSilentSyncRefresh({ channels: true, members: true, avatars: true });
     };
     const handleNodeUnpaired = (event: Event) => {
       const detail = (event as CustomEvent<{ peerId?: string; nodeId?: string }>).detail;
@@ -1853,7 +1912,7 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
         }
       }
       void refreshAgentAvatars({ force: true });
-      void refreshChannels();
+      void refreshChannels({ silent: true });
       void refreshMembers({ silent: true });
     };
     window.addEventListener('friday:agents-changed', handleMembershipChanged);
@@ -1868,7 +1927,7 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
       window.removeEventListener('friday:project-members-changed', handleMembershipChanged);
       window.removeEventListener(FRIDAY_NODE_UNPAIRED_EVENT, handleNodeUnpaired);
     };
-  }, [hasAuthenticatedUser, isAuthLoading, refreshAgentAvatars, refreshChannels, refreshMembers, selectChannel, selfPeerId]);
+  }, [hasAuthenticatedUser, isAuthLoading, refreshAgentAvatars, refreshChannels, refreshMembers, scheduleSilentSyncRefresh, selectChannel, selfPeerId]);
 
   // Debounced member refresh when busySessionIds changes (e.g. a session finishes running -> returns to idle).
   const busyMembershipKey = useMemo(
@@ -1914,7 +1973,7 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
         window.dispatchEvent(new CustomEvent(FRIDAY_SYNC_DELTA_EVENT, { detail }));
       }
       if (resetRequired) {
-        void refreshChannels();
+        void refreshChannels({ silent: true });
         void refreshMessages(activeChannelIdRef.current);
         void refreshMembers({ silent: true });
         void refreshAgentAvatars({ force: true });
@@ -1923,29 +1982,28 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
       }
 
       const domainSet = new Set<SyncDomain>(domains);
-      let refreshedChannels = false;
-      if (domainSet.has('channel') || domainSet.has('read_cursor') || domainSet.has('node')) {
-        refreshedChannels = true;
-        void refreshChannels();
+      const needChannels =
+        domainSet.has('channel') || domainSet.has('read_cursor') || domainSet.has('node') || domainSet.has('message');
+      const needMembersAndAvatars = domainSet.has('agent') || domainSet.has('node') || domainSet.has('task_member');
+
+      if (needChannels || needMembersAndAvatars) {
+        scheduleSilentSyncRefresh({
+          channels: needChannels,
+          members: needMembersAndAvatars,
+          forceAvatars: needMembersAndAvatars,
+        });
       }
       if (domainSet.has('message')) {
-        if (!refreshedChannels) {
-          void refreshChannels();
-        }
         const activeId = activeChannelIdRef.current;
         if (changedChannels.length === 0 || changedChannels.includes(activeId)) {
           void refreshMessages(activeId);
         }
       }
-      if (domainSet.has('agent') || domainSet.has('node') || domainSet.has('task_member')) {
-        void refreshAgentAvatars({ force: true });
-        void refreshMembers({ silent: true });
-      }
       if (domainSet.has('blob')) {
         setBlobSyncVersion((prev) => prev + 1);
       }
     },
-    [refreshAgentAvatars, refreshChannels, refreshMembers, refreshMessages],
+    [refreshAgentAvatars, refreshChannels, refreshMembers, refreshMessages, scheduleSilentSyncRefresh],
   );
 
   // Self-healing catch-up loop (fixes B18): bridges any `localChangeSeq` gap, >500-op pagination, or WS reconnect lag via `/api/sync/changes`.
@@ -2119,7 +2177,7 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
         lastReportedVisibilityRef.current = null;
         reportVisibility(socket, true);
         if (isReconnect && lastLocalChangeSeqRef.current === null) {
-          void refreshChannels();
+          void refreshChannels({ silent: true });
           void refreshMessages(activeChannelIdRef.current);
         }
       };
@@ -2134,7 +2192,8 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
               setCurrentSelfPeerId(frame.selfPeerId.trim());
             }
             if (Array.isArray(frame.channels)) {
-              setChannels(sortChannels(frame.channels));
+              const sortedConnected = sortChannels(frame.channels);
+              setChannels((prev) => (areShallowJsonEqual(prev, sortedConnected) ? prev : sortedConnected));
               setHasLoadedChannels(true);
             }
             const nextTotal = typeof frame.totalUnreadCount === 'number'
@@ -2202,9 +2261,9 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
             if (frame.channel) {
               setChannels((prev) => upsertChannel(prev, frame.channel!));
             } else {
-              void refreshChannels();
+              scheduleSilentSyncRefresh({ channels: true });
             }
-            void refreshAgentAvatars();
+            scheduleSilentSyncRefresh({ avatars: true });
             if (typeof frame.totalUnreadCount === 'number') {
               setServerTotalUnreadCount(frame.totalUnreadCount);
             }
@@ -2231,9 +2290,7 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
               window.dispatchEvent(new CustomEvent('friday:agents-updated', { detail: frame }));
               window.dispatchEvent(new CustomEvent('friday:agents-changed', { detail: frame }));
             }
-            void refreshAgentAvatars({ force: true });
-            void refreshMembers({ silent: true });
-            void refreshChannels();
+            scheduleSilentSyncRefresh({ channels: true, members: true, forceAvatars: true });
             return;
           }
 
@@ -2245,8 +2302,7 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
                 }),
               );
             }
-            void refreshChannels();
-            void refreshMembers({ silent: true });
+            scheduleSilentSyncRefresh({ channels: true, members: true });
             return;
           }
 
@@ -2260,11 +2316,15 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
               ? frame.channelUnreadCount
               : frame.unreadCount;
             if (targetChannelId && typeof nextChannelUnread === 'number') {
-              setChannels((prev) =>
-                prev.map((ch) => (ch.id === targetChannelId ? { ...ch, unreadCount: nextChannelUnread } : ch)),
-              );
+              setChannels((prev) => {
+                const target = prev.find((ch) => ch.id === targetChannelId);
+                if (!target || target.unreadCount === nextChannelUnread) {
+                  return prev;
+                }
+                return prev.map((ch) => (ch.id === targetChannelId ? { ...ch, unreadCount: nextChannelUnread } : ch));
+              });
             } else if (frame.type !== 'group_chat.unread') {
-              void refreshChannels();
+              scheduleSilentSyncRefresh({ channels: true });
             }
             const nextTotal = typeof frame.totalUnreadCount === 'number'
               ? frame.totalUnreadCount
@@ -2289,7 +2349,7 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
             if (extraChannel) {
               setChannels((prev) => upsertChannel(prev, extraChannel));
             } else {
-              void refreshChannels();
+              scheduleSilentSyncRefresh({ channels: true });
             }
             return;
           }
@@ -2347,7 +2407,7 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
               if (!unmountedRef.current) {
                 void refreshMembers({ silent: true });
                 if (shouldRefreshProjectChannels) {
-                  void refreshChannels();
+                  void refreshChannels({ silent: true });
                 }
               }
             }, WS_MESSAGE_MEMBER_REFRESH_DELAY_MS);
@@ -2361,7 +2421,7 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
                 : undefined;
             openGroupChatRef.current(targetChannelId);
             if (targetChannelId && !channelsRef.current.some((ch) => ch.id === targetChannelId)) {
-              void refreshChannels();
+              void refreshChannels({ silent: true });
             }
             try {
               if (typeof window !== 'undefined' && typeof window.focus === 'function') {
@@ -2455,6 +2515,10 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
         clearTimeout(wsMessageMemberRefreshTimerRef.current);
         wsMessageMemberRefreshTimerRef.current = null;
       }
+      if (scheduledSyncRefreshTimerRef.current) {
+        clearTimeout(scheduledSyncRefreshTimerRef.current);
+        scheduledSyncRefreshTimerRef.current = null;
+      }
       const active = wsRef.current;
       if (active) {
         active.onopen = null;
@@ -2470,7 +2534,7 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
       activeToastTimers.clear();
       setConnectionStatus('connecting');
     };
-  }, [applySyncedDomains, catchUpSyncChanges, hasAuthenticatedUser, isAuthLoading, pushNotification, refreshAgentAvatars, refreshChannels, refreshMembers, refreshMessages, reportVisibility, token]);
+  }, [applySyncedDomains, catchUpSyncChanges, hasAuthenticatedUser, isAuthLoading, pushNotification, refreshAgentAvatars, refreshChannels, refreshMembers, refreshMessages, reportVisibility, scheduleSilentSyncRefresh, token]);
 
   const effectiveMemberNodes = useMemo(
     () => mergeChatNodeStatuses(memberNodes, nodesContext?.nodes),

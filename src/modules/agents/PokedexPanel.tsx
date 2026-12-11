@@ -324,7 +324,7 @@ export default function PokedexPanel() {
                   setQuery(event.target.value);
                   setVisibleCount(PAGE_SIZE);
                 }}
-                placeholder="搜索名称、属性、分类、特性或编号 #0007…"
+                placeholder="搜索名称 / 属性 / 编号"
                 className="h-7 w-full rounded-md border border-border/75 bg-background pl-8 pr-2.5 text-xs text-foreground placeholder:text-muted-foreground/60 focus:border-primary/60 focus:outline-none"
               />
             </div>

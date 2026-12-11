@@ -31,8 +31,8 @@ afterEach(() => vi.unstubAllGlobals());
 test('only terminal right-click is replaced, and copy uses the terminal selection', async () => {
   const { open, terminal } = setup();
   expect(open().defaultPrevented).toBe(true);
-  expect(screen.getByRole('menu', { name: 'Terminal menu' })).toBeTruthy();
-  fireEvent.click(screen.getByRole('menuitem', { name: 'Copy' }));
+  expect(screen.getByRole('menu', { name: '终端菜单' })).toBeTruthy();
+  fireEvent.click(screen.getByRole('menuitem', { name: '复制' }));
   await waitFor(() => expect(copyText).toHaveBeenCalledWith('selected terminal text'));
   expect(terminal.focus).toHaveBeenCalled();
   const outside = new MouseEvent('contextmenu', { bubbles: true, cancelable: true });
@@ -43,11 +43,11 @@ test('only terminal right-click is replaced, and copy uses the terminal selectio
 test('paste goes through xterm paste rather than raw input, and select all keeps the terminal focused', async () => {
   const { open, terminal } = setup();
   open();
-  fireEvent.click(screen.getByRole('menuitem', { name: /Paste/ }));
+  fireEvent.click(screen.getByRole('menuitem', { name: /粘贴/ }));
   await waitFor(() => expect(terminal.paste).toHaveBeenCalledWith('pasted\ntext'));
   expect(screen.queryByRole('menu')).toBeNull();
   open();
-  fireEvent.click(screen.getByRole('menuitem', { name: 'Select All' }));
+  fireEvent.click(screen.getByRole('menuitem', { name: '全选' }));
   expect(terminal.selectAll).toHaveBeenCalledOnce();
   expect(terminal.focus).toHaveBeenCalled();
 });
@@ -56,8 +56,8 @@ test('HTTP clipboard restrictions show the native paste shortcut and do not fake
   vi.stubGlobal('navigator', { platform: 'MacIntel' });
   const { open, terminal } = setup('');
   open();
-  expect((screen.getByRole('menuitem', { name: 'Copy' }) as HTMLButtonElement).disabled).toBe(true);
-  expect((screen.getByRole('menuitem', { name: /Paste/ }) as HTMLButtonElement).disabled).toBe(true);
+  expect((screen.getByRole('menuitem', { name: '复制' }) as HTMLButtonElement).disabled).toBe(true);
+  expect((screen.getByRole('menuitem', { name: /粘贴/ }) as HTMLButtonElement).disabled).toBe(true);
   expect(screen.getByRole('status').textContent).toContain('⌘V');
   const pasteKey = new KeyboardEvent('keydown', { key: 'v', metaKey: true, bubbles: true, cancelable: true });
   act(() => { window.dispatchEvent(pasteKey); });
@@ -79,7 +79,7 @@ test('clipboard permission failure leaves a useful shortcut hint', async () => {
   navigator.clipboard.readText = vi.fn(async () => { throw new Error('Denied'); });
   const { open, terminal } = setup();
   open();
-  fireEvent.click(screen.getByRole('menuitem', { name: /Paste/ }));
+  fireEvent.click(screen.getByRole('menuitem', { name: /粘贴/ }));
   await waitFor(() => expect(screen.getByRole('status').textContent).toContain('⌘V'));
   expect(terminal.paste).not.toHaveBeenCalled();
 });
@@ -89,7 +89,7 @@ test('an outstanding clipboard read cannot paste into a replaced or inactive ter
   navigator.clipboard.readText = () => new Promise((done) => { resolve = done; });
   const { open, terminal, unmount } = setup();
   open();
-  fireEvent.click(screen.getByRole('menuitem', { name: /Paste/ }));
+  fireEvent.click(screen.getByRole('menuitem', { name: /粘贴/ }));
   unmount();
   await act(async () => { resolve('old paste'); });
   expect(terminal.paste).not.toHaveBeenCalled();
@@ -98,5 +98,5 @@ test('an outstanding clipboard read cannot paste into a replaced or inactive ter
 test('read-only terminals do not offer paste', () => {
   const { open } = setup('', true);
   open();
-  expect((screen.getByRole('menuitem', { name: /Paste/ }) as HTMLButtonElement).disabled).toBe(true);
+  expect((screen.getByRole('menuitem', { name: /粘贴/ }) as HTMLButtonElement).disabled).toBe(true);
 });

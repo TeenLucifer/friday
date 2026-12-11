@@ -57,21 +57,21 @@
     --popover-foreground: 36 25% 4%;
     --primary: 224 76% 52%;
     --primary-foreground: 0 0% 100%;
-    --secondary: 220 14% 93%;
-    --secondary-foreground: 222 18% 16%;
-    --muted: 220 14% 93%;
-    --muted-foreground: 220 9% 46%;
-    --accent: 220 14% 91%;
-    --accent-foreground: 222 18% 16%;
+    --secondary: 40 13% 92%;
+    --secondary-foreground: 36 20% 14%;
+    --muted: 40 13% 92%;
+    --muted-foreground: 36 10% 38%;
+    --accent: 40 13% 90%;
+    --accent-foreground: 36 20% 14%;
     --destructive: 0 84% 58%;
     --destructive-foreground: 0 0% 100%;
-    --border: 220 13% 88%;
-    --input: 220 13% 88%;
+    --border: 40 11% 85%;
+    --input: 40 11% 85%;
     --ring: 224 76% 52%;
     --radius: 0.5rem;
 
     /* Nav input design tokens */
-    --nav-input-bg: 220 14% 93% / 0.7;
+    --nav-input-bg: 40 13% 92% / 0.75;
     --nav-input-focus-ring: 224 76% 52% / 0.22;
 
     /* Safe area CSS variables */
@@ -104,23 +104,23 @@
     --card-foreground: 220 18% 94%;
     --popover: 225 13% 16.5%;
     --popover-foreground: 220 18% 94%;
-    --primary: 224 82% 64%;
+    --primary: 224 78% 55%;
     --primary-foreground: 0 0% 100%;
     --secondary: 225 11% 19%;
     --secondary-foreground: 220 18% 94%;
     --muted: 225 11% 18.5%;
-    --muted-foreground: 220 10% 62%;
+    --muted-foreground: 220 11% 68%;
     --accent: 225 11% 21%;
     --accent-foreground: 220 18% 94%;
     --destructive: 0 84% 62%;
     --destructive-foreground: 0 0% 100%;
     --border: 225 10% 22%;
     --input: 225 10% 22%;
-    --ring: 224 82% 64%;
+    --ring: 224 78% 58%;
 
     /* Nav input design tokens — dark overrides */
     --nav-input-bg: 225 11% 18.5% / 0.75;
-    --nav-input-focus-ring: 224 82% 64% / 0.3;
+    --nav-input-focus-ring: 224 78% 58% / 0.3;
   }
 }
 
@@ -197,26 +197,10 @@
     bottom: 0;
   }
   
-  /* Global transition defaults */
-  button, 
-  a, 
-  input, 
-  textarea, 
-  select,
-  [role="button"],
+  /* Scoped transition utilities — components opt in explicitly via Tailwind classes
+     (avoids broad global button/div transitions that amplify sidebar reflow jitter) */
   .transition-all {
     transition: all 150ms cubic-bezier(0.4, 0, 0.2, 1);
-  }
-  
-  /* Color transitions for theme switching - exclude interactive elements */
-  body, div, section, article, aside, header, footer, nav, main,
-  h1, h2, h3, h4, h5, h6, p, span, blockquote,
-  ul, ol, li, dl, dt, dd,
-  table, thead, tbody, tfoot, tr, td, th,
-  form, fieldset, legend, label {
-    transition: background-color 200ms ease-in-out, 
-                border-color 200ms ease-in-out,
-                color 200ms ease-in-out;
   }
   
   /* Transform transitions */
@@ -248,20 +232,6 @@
 }
 
 @layer utilities {
-  /* Smooth hover transitions for interactive elements */
-  button:hover,
-  a:hover,
-  [role="button"]:hover {
-    transition-duration: 100ms;
-  }
-  
-  /* Active state transitions */
-  button:active,
-  a:active,
-  [role="button"]:active {
-    transition-duration: 50ms;
-  }
-  
   /* Focus transitions */
   button:focus-visible,
   a:focus-visible,
@@ -393,68 +363,23 @@
     -webkit-text-fill-color: rgb(243 244 246) !important;
   }
   
-  /* Fix focus-within container issues in dark mode */
-  .dark .focus-within\:ring-2:focus-within {
-    background-color: rgb(20 20 20) !important;
-  }
-  
   /* Ensure textarea remains transparent with visible text */
   .dark textarea.bg-transparent {
     background-color: transparent !important;
-    color: rgb(243 244 246) !important;
-    -webkit-text-fill-color: rgb(243 244 246) !important;
+    color: hsl(var(--foreground));
+    -webkit-text-fill-color: hsl(var(--foreground));
   }
-  
-  /* Fix placeholder text color to be properly gray */
+
+  /* Accessible token-driven placeholder contrast across light & dark modes */
   textarea::placeholder {
-    color: rgb(156 163 175) !important; /* gray-400 */
-    opacity: 1 !important;
+    color: hsl(var(--muted-foreground) / 0.78);
+    opacity: 1;
   }
-  
+
   .dark textarea::placeholder {
-    color: rgb(75 85 99) !important; /* gray-600 - darker gray */
-    opacity: 1 !important;
-  }
-  
-  /* More specific selector for chat input textarea */
-  .dark .bg-gray-800 textarea::placeholder,
-  .dark textarea.bg-transparent::placeholder {
-    color: rgb(75 85 99) !important; /* gray-600 - darker gray */
-    opacity: 1 !important;
-    -webkit-text-fill-color: rgb(75 85 99) !important;
-  }
-  
-  /* WebKit specific placeholder styles */
-  textarea::-webkit-input-placeholder {
-    color: rgb(156 163 175) !important;
-    opacity: 1 !important;
-  }
-  
-  .dark textarea::-webkit-input-placeholder {
-    color: rgb(75 85 99) !important; /* gray-600 - darker gray */
-    opacity: 1 !important;
-  }
-  
-  /* Mozilla specific placeholder styles */
-  textarea::-moz-placeholder {
-    color: rgb(156 163 175) !important;
-    opacity: 1 !important;
-  }
-  
-  .dark textarea::-moz-placeholder {
-    color: rgb(75 85 99) !important; /* gray-600 - darker gray */
-    opacity: 1 !important;
-  }
-  
-  /* IE/Edge specific placeholder styles */
-  textarea:-ms-input-placeholder {
-    color: rgb(156 163 175) !important;
-    opacity: 1 !important;
-  }
-  
-  .dark textarea:-ms-input-placeholder {
-    color: rgb(75 85 99) !important; /* gray-600 - darker gray */
-    opacity: 1 !important;
+    color: hsl(var(--muted-foreground) / 0.85);
+    -webkit-text-fill-color: hsl(var(--muted-foreground) / 0.85);
+    opacity: 1;
   }
 }
 
@@ -620,12 +545,12 @@
 
   /* Fix focus ring offset color in dark mode */
   .dark [class*="ring-offset"] {
-    --tw-ring-offset-color: rgb(20 20 20);
+    --tw-ring-offset-color: hsl(var(--background));
   }
 
   /* Ensure buttons don't show white backgrounds in dark mode */
   .dark button:focus {
-    --tw-ring-offset-color: rgb(20 20 20);
+    --tw-ring-offset-color: hsl(var(--background));
   }
   
   /* Fix mobile select dropdown styling */
@@ -668,8 +593,8 @@
   }
   
   .dark select option {
-    background-color: rgb(31 31 31) !important;
-    color: rgb(237 235 230) !important;
+    background-color: hsl(var(--popover)) !important;
+    color: hsl(var(--popover-foreground)) !important;
   }
 
   /* Settings content fade-in transition */
@@ -726,28 +651,28 @@
     );
   }
 
-  /* Restrained tactile pixel primary button (2px hard shadow, 1px press offset) */
+  /* Restrained modern primary button matching card/control geometry (pixel style reserved for sprites/badges/grid) */
   .friday-pixel-btn {
-    border-radius: 3px;
-    box-shadow: 2px 2px 0 0 rgba(15, 23, 42, 0.18);
+    border-radius: 6px;
+    box-shadow: 0 1px 2px 0 rgba(15, 23, 42, 0.12);
   }
 
   .dark .friday-pixel-btn {
-    box-shadow: 2px 2px 0 0 rgba(0, 0, 0, 0.5);
+    box-shadow: 0 1px 2px 0 rgba(0, 0, 0, 0.35);
   }
 
   .friday-pixel-btn:active:not(:disabled) {
-    transform: translate(1px, 1px);
+    transform: translateY(0.5px);
     box-shadow: none;
   }
 
-  /* Subtle 2px hard pixel lift for Kanban cards on hover */
+  /* Restrained elevation lift for Kanban cards on hover */
   .friday-pixel-card-hover:hover {
-    box-shadow: 2px 2px 0 0 rgba(15, 23, 42, 0.1);
+    box-shadow: 0 4px 12px -2px rgba(15, 23, 42, 0.08);
   }
 
   .dark .friday-pixel-card-hover:hover {
-    box-shadow: 2px 2px 0 0 rgba(0, 0, 0, 0.42);
+    box-shadow: 0 4px 14px -2px rgba(0, 0, 0, 0.38);
   }
 
   /* Subtle 2px stepped hop for perched busy Pokémon on the chat composer frame */

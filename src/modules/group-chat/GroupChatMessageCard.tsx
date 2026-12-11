@@ -1210,11 +1210,17 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
         data-message-kind={message.kind}
         data-bubble-align="right"
         data-grouped={grouped ? 'true' : 'false'}
-        className={`flex w-full items-start justify-end gap-2.5 ${grouped ? '-mt-2' : ''}`}
+        className={`flex w-full flex-col items-end gap-1 sm:flex-row sm:items-start sm:justify-end sm:gap-2.5 ${grouped ? '-mt-2' : ''}`}
       >
-        <div className="flex min-w-0 max-w-[min(74%,640px)] flex-col items-end">
+        {grouped ? (
+          <span aria-hidden="true" className="hidden h-8 w-8 shrink-0 sm:order-2 sm:inline-block" />
+        ) : (
+          <PokeBallAvatar size="lg" className="mt-0.5 hidden sm:order-2 sm:inline-flex" />
+        )}
+
+        <div className="flex w-full max-w-[94%] min-w-0 flex-col items-end sm:order-1 sm:w-auto sm:max-w-[min(74%,640px)]">
           {!grouped && (
-            <header className="mb-1 flex items-center justify-end gap-2 px-1">
+            <header className="mb-1 flex items-center justify-end gap-1.5 px-1 sm:gap-2">
               {timeLabel && (
                 <time className="font-pixel text-[9px] text-muted-foreground/80" dateTime={message.createdAt}>
                   {timeLabel}
@@ -1233,6 +1239,7 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
                   ? rawSenderName
                   : cleanParticipantName || rawSenderName || '我'}
               </span>
+              <PokeBallAvatar size="xs" className="sm:hidden" />
             </header>
           )}
 
@@ -1265,12 +1272,6 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
             {renderArtifacts(!isPureImageMessage)}
           </div>
         </div>
-
-        {grouped ? (
-          <span aria-hidden="true" className="h-8 w-8 shrink-0" />
-        ) : (
-          <PokeBallAvatar size="lg" className="mt-0.5" />
-        )}
         {contextMenuPortal}
       </article>
     );
@@ -1282,7 +1283,9 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
     || message.content.includes('\n|')
     || message.content.includes('$$')
     || message.content.includes('\\[');
-  const columnWidthClass = hasRichBlock ? 'max-w-[min(88%,780px)]' : 'max-w-[min(78%,680px)]';
+  const columnWidthClass = hasRichBlock
+    ? 'w-full sm:w-auto sm:max-w-[min(88%,780px)]'
+    : 'w-full sm:w-auto sm:max-w-[min(78%,680px)]';
   const bubbleSurfaceClass = isOwner
     ? 'border-border/70 border-l-2 border-l-primary/70 bg-card'
     : 'border-border/60 bg-card';
@@ -1327,12 +1330,13 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
       data-message-kind={message.kind}
       data-bubble-align="left"
       data-grouped={grouped ? 'true' : 'false'}
-      className={`flex w-full items-start justify-start gap-2.5 ${grouped ? '-mt-2' : ''}`}
+      data-mobile-fullwidth="true"
+      className={`flex w-full flex-col items-start gap-1 sm:flex-row sm:items-start sm:justify-start sm:gap-2.5 ${grouped ? '-mt-2' : ''}`}
     >
       {grouped ? (
-        <span aria-hidden="true" className="h-8 w-8 shrink-0" />
+        <span aria-hidden="true" className="hidden h-8 w-8 shrink-0 sm:inline-block" />
       ) : (
-        <div className="mt-0.5 flex w-8 shrink-0 flex-col items-center gap-0.5">
+        <div className="mt-0.5 hidden w-8 shrink-0 flex-col items-center gap-0.5 sm:flex">
           {isActionableSender ? (
             <button
               type="button"
@@ -1380,6 +1384,49 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
       <div className={`flex min-w-0 ${columnWidthClass} flex-col items-start`}>
         {!grouped && (
           <header className="mb-1 flex flex-wrap items-center gap-1.5 px-0.5">
+            <span
+              data-testid={`group-message-mobile-avatar-${message.msgUid}`}
+              className="inline-flex shrink-0 items-center gap-1 sm:hidden"
+            >
+              {isActionableSender ? (
+                <button
+                  type="button"
+                  title={senderActionTitle}
+                  aria-label={avatarActionAriaLabel}
+                  onClick={handleAvatarOrSenderClick}
+                  className="shrink-0 cursor-pointer rounded-md focus:outline-none focus-visible:ring-2 focus-visible:ring-primary/50"
+                >
+                  <PokemonAvatar
+                    taskId={isOwner ? '_friday' : message.taskId}
+                    nodeId={targetNodeId}
+                    sessionId={message.sessionId}
+                    avatarPokemonId={resolvedAvatarPokemonId}
+                    label={senderDisplayName || message.taskTitle}
+                    size="xs"
+                  />
+                </button>
+              ) : (
+                <PokemonAvatar
+                  taskId={isOwner ? '_friday' : message.taskId}
+                  nodeId={targetNodeId}
+                  sessionId={message.sessionId}
+                  avatarPokemonId={resolvedAvatarPokemonId}
+                  label={senderDisplayName || message.taskTitle}
+                  size="xs"
+                />
+              )}
+              {resolvedSenderLevel !== null && (
+                <span
+                  className={`font-pixel select-none text-[8px] leading-none tabular-nums ${
+                    isMaxSenderLevel
+                      ? 'text-amber-500 dark:text-amber-400'
+                      : 'text-muted-foreground/85'
+                  }`}
+                >
+                  Lv.{resolvedSenderLevel}
+                </span>
+              )}
+            </span>
             {isActionableSender ? (
               <button
                 type="button"

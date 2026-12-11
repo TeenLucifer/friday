@@ -45,6 +45,9 @@ export const useTheme = () => {
   return context;
 };
 
+/** Returns the active ThemeContext value, or null when rendered outside a ThemeProvider (e.g. isolated unit tests). */
+export const useThemeOptional = (): ThemeContextValue | null => useContext(ThemeContext);
+
 /** Mounted once by App so every module can read and switch the colour theme through useTheme. */
 export const ThemeProvider = ({ children }: { children: ReactNode }) => {
   // The mode the user chose, not the colour it currently resolves to: only the

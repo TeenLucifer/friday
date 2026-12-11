@@ -142,6 +142,7 @@ type NodesServiceOptions = {
   probeTimeoutMs?: number;
   probeNode?: (target: { url: string; token: string; insecureTls: boolean }, timeoutMs: number) => Promise<NodeProbeResult>;
   sendPeerHandshake?: PeerHandshakeSender;
+  hasLiveSyncConnection?: (peerId: string) => boolean;
 };
 
 let cachedDefaultMachineName: string | null = null;
@@ -682,6 +683,7 @@ export function createNodesService(options: NodesServiceOptions = {}) {
 
   const lastKnownStatus = new Map<string, 'online' | 'offline'>();
   const handshakedPeerSignature = new Map<string, { signature: string; attemptedAt: number }>();
+  let liveSyncConnectionChecker: ((peerId: string) => boolean) | null = options.hasLiveSyncConnection ?? null;
   let fallbackSelfId: string | null = null;
   let cachedStore: {
     exists: boolean;
@@ -953,11 +955,37 @@ export function createNodesService(options: NodesServiceOptions = {}) {
     return peerId.trim() === getSelfId();
   }
 
+  function setLiveSyncConnectionChecker(checker: ((peerId: string) => boolean) | null): void {
+    liveSyncConnectionChecker = checker;
+  }
+
+  function hasLiveSyncConnection(nodeId: string): boolean {
+    const trimmed = nodeId.trim();
+    if (!trimmed || trimmed === getSelfId() || !liveSyncConnectionChecker) return false;
+    const matched = readStore().nodes.find((item) => item.id === trimmed || item.peerId === trimmed) ?? null;
+    const resolvedPeerId = matched?.peerId || matched?.id || trimmed;
+    try {
+      return Boolean(liveSyncConnectionChecker(resolvedPeerId));
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Resolves effective node online/offline status after a single HTTP probe:
+   * if the probe timed out/failed but the peer still has a live `/ws/group-sync` WS connection,
+   * keep it `'online'` so transient HTTP congestion never triggers false offline greyout.
+   */
+  function resolveStatusAfterProbe(peerId: string, probeOk: boolean): 'online' | 'offline' {
+    if (probeOk) return 'online';
+    return hasLiveSyncConnection(peerId) ? 'online' : 'offline';
+  }
+
   function isPeerOnline(peerId: string): boolean {
     const trimmed = peerId.trim();
     if (!trimmed) return false;
     if (trimmed === getSelfId()) return true;
-    return lastKnownStatus.get(trimmed) === 'online';
+    return lastKnownStatus.get(trimmed) === 'online' || hasLiveSyncConnection(trimmed);
   }
 
   function onNodesChanged(listener: (nodes: StoredRemoteNode[]) => void): () => void {
@@ -1124,7 +1152,6 @@ export function createNodesService(options: NodesServiceOptions = {}) {
           { url: node.url, token: node.token, insecureTls: node.insecureTls },
           probeTimeoutMs,
         );
-        const status: 'online' | 'offline' = probe.ok ? 'online' : 'offline';
         const discoveredPeerId = probe.ok && isValidPeerId(probe.peerId) && probe.peerId !== getSelfId()
           ? probe.peerId.trim()
           : undefined;
@@ -1138,7 +1165,9 @@ export function createNodesService(options: NodesServiceOptions = {}) {
           patch.peerId = discoveredPeerId;
           effectiveNode = { ...effectiveNode, id: discoveredPeerId, peerId: discoveredPeerId };
         }
-        markNodeStatus(effectiveNode.peerId || effectiveNode.id, status);
+        const resolvedPeerId = effectiveNode.peerId || effectiveNode.id;
+        const status: 'online' | 'offline' = resolveStatusAfterProbe(resolvedPeerId, probe.ok);
+        markNodeStatus(resolvedPeerId, status);
         if (discoveredHostname && discoveredHostname !== node.remoteHostname) {
           changed = true;
           patch.remoteHostname = discoveredHostname;
@@ -1287,7 +1316,7 @@ export function createNodesService(options: NodesServiceOptions = {}) {
     }
 
     writeStore({ ...store, nodes: nextNodes });
-    const status: 'online' | 'offline' = probe.ok ? 'online' : 'offline';
+    const status: 'online' | 'offline' = resolveStatusAfterProbe(saved.peerId || saved.id, probe.ok);
     markNodeStatus(saved.id, status);
     emitNodesChanged(nextNodes);
 
@@ -1433,7 +1462,7 @@ export function createNodesService(options: NodesServiceOptions = {}) {
       changed = true;
     }
 
-    const status: 'online' | 'offline' = probeOk ? 'online' : 'offline';
+    const status: 'online' | 'offline' = resolveStatusAfterProbe(saved.peerId || saved.id, probeOk);
     markNodeStatus(saved.id, status);
     if (changed) {
       writeStore({ ...store, nodes: nextNodes });
@@ -1503,7 +1532,8 @@ export function createNodesService(options: NodesServiceOptions = {}) {
           { url: node.url, token: node.token, insecureTls: node.insecureTls },
           probeTimeoutMs,
         );
-        markNodeStatus(node.id, probe.ok ? 'online' : 'offline');
+        const bootPeerId = node.peerId || node.id;
+        markNodeStatus(bootPeerId, resolveStatusAfterProbe(bootPeerId, probe.ok));
         if (!probe.ok) return;
 
         const discoveredPeerId = isValidPeerId(probe.peerId) && probe.peerId !== getSelfId()
@@ -1655,7 +1685,8 @@ export function createNodesService(options: NodesServiceOptions = {}) {
     const result = await probeNode({ url, token, insecureTls }, probeTimeoutMs);
 
     if (existing && sameOriginAsExisting) {
-      markNodeStatus(existing.id, result.ok ? 'online' : 'offline');
+      const existingPeerId = existing.peerId || existing.id;
+      markNodeStatus(existingPeerId, resolveStatusAfterProbe(existingPeerId, result.ok));
     }
 
     if (existing && sameOriginAsExisting && result.ok) {
@@ -1712,6 +1743,8 @@ export function createNodesService(options: NodesServiceOptions = {}) {
     getLocalServerPort: () => serverPort,
     getLastKnownStatus,
     markNodeStatus,
+    setLiveSyncConnectionChecker,
+    hasLiveSyncConnection,
     listNodes,
     listStoredRemoteNodes,
     onNodesChanged,

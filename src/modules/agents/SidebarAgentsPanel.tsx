@@ -101,6 +101,7 @@ type DepartmentGroup = {
   isOffline: boolean;
   totalCount: number;
   roleGroups: Array<[string, AgentRecord[]]>;
+  archivedAgents: AgentRecord[];
 };
 
 /** Drawer panel for the FRIDAY 2.0 "团队" Activity Rail tab: machine-department first, then fixed role groups with compact single-line agent rows. */
@@ -134,7 +135,7 @@ function SidebarAgentsPanel({
   const [nodeExpandedMap, setNodeExpandedMap] = useState<Record<string, boolean>>(
     readPersistedNodeExpandedMap,
   );
-  const [archivedExpanded, setArchivedExpanded] = useState(false);
+  const [archivedExpandedByNode, setArchivedExpandedByNode] = useState<Record<string, boolean>>({});
   const [restoringAgentId, setRestoringAgentId] = useState<string | null>(null);
   const [pendingConfirmAction, setPendingConfirmAction] = useState<AgentPendingConfirmAction | null>(null);
   const contextMenu = useContextMenu<AgentRecord>();
@@ -199,8 +200,12 @@ function SidebarAgentsPanel({
     const activeAgents = (agentsCtx?.agents ?? []).filter(
       (agent) => agent.status !== 'archived' && matchesQuery(agent),
     );
+    const archivedMatching = (agentsCtx?.agents ?? []).filter(
+      (agent) => agent.status === 'archived' && matchesQuery(agent),
+    );
 
     const byNode = new Map<string, AgentRecord[]>();
+    const archivedByNode = new Map<string, AgentRecord[]>();
     // Initialize every paired node (including offline peers) as a department when not filtering by search,
     // so 0-member nodes and offline mirrors stay visible and readable.
     if (!normalizedQuery) {
@@ -216,6 +221,15 @@ function SidebarAgentsPanel({
       const bucket = byNode.get(nid) ?? [];
       bucket.push(agent);
       byNode.set(nid, bucket);
+    }
+    for (const agent of archivedMatching) {
+      const nid = normalizePeerId(agent.nodeId, selfPeerId);
+      if (!byNode.has(nid)) {
+        byNode.set(nid, []);
+      }
+      const bucket = archivedByNode.get(nid) ?? [];
+      bucket.push(agent);
+      archivedByNode.set(nid, bucket);
     }
 
     const compareRoles = (roleA: string, roleB: string): number => {
@@ -254,9 +268,13 @@ function SidebarAgentsPanel({
       const nodeInfo = nodesById.get(nodeId);
       const localPlatformName = formatPlatformDisplayName(nodeInfo?.platform, false);
       const localFallbackLabel = localPlatformName === 'Local' ? '本机部门' : `本机部门 · ${localPlatformName}`;
+      const nodeArchived = (archivedByNode.get(nodeId) ?? []).sort((a, b) =>
+        a.name.localeCompare(b.name, 'zh-CN'),
+      );
       const label =
         nodeInfo?.displayName?.trim()
         || nodeAgents.find((a) => a.nodeName?.trim())?.nodeName?.trim()
+        || nodeArchived.find((a) => a.nodeName?.trim())?.nodeName?.trim()
         || (isRemote ? nodeId : localFallbackLabel);
 
       const roleMap = new Map<string, AgentRecord[]>();
@@ -286,6 +304,7 @@ function SidebarAgentsPanel({
         isOffline,
         totalCount: nodeAgents.length,
         roleGroups,
+        archivedAgents: nodeArchived,
       };
     });
 
@@ -301,14 +320,12 @@ function SidebarAgentsPanel({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [agentsCtx?.agents, busySessionIds, isNodeOffline, nodes, nodesById, normalizedQuery, selfPeerId, templateSortOrderByRole]);
 
-  const archivedAgents = useMemo(
-    () =>
-      (agentsCtx?.agents ?? [])
-        .filter((agent) => agent.status === 'archived' && matchesQuery(agent))
-        .sort((a, b) => a.name.localeCompare(b.name, 'zh-CN')),
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [agentsCtx?.agents, nodesById, normalizedQuery, selfPeerId],
-  );
+  const toggleDeptArchivedCollapse = (nodeId: string) => {
+    setArchivedExpandedByNode((prev) => ({
+      ...prev,
+      [nodeId]: !prev[nodeId],
+    }));
+  };
 
   const toggleDeptCollapse = (nodeId: string) => {
     setNodeExpandedMap((prev) => {
@@ -466,7 +483,6 @@ function SidebarAgentsPanel({
   }, [agentsCtx, contextMenu.state, groupChat, isNodeOffline, selfPeerId]);
 
   const isLoading = agentsCtx?.isLoading ?? false;
-  const isArchivedSectionOpen = archivedExpanded || (normalizedQuery.length > 0 && archivedAgents.length > 0);
 
   return (
     <div
@@ -475,9 +491,9 @@ function SidebarAgentsPanel({
       className={embedded ? 'flex flex-col' : 'flex h-full min-h-0 flex-col'}
     >
       <div className={embedded ? 'px-2 pb-3 pt-1' : 'min-h-0 flex-1 overflow-y-auto px-2 pb-3 pt-2'}>
-        {isLoading && departmentGroups.length === 0 && archivedAgents.length === 0 ? (
+        {isLoading && departmentGroups.length === 0 ? (
           <p className="px-2 py-6 text-center text-xs text-muted-foreground">正在加载团队成员…</p>
-        ) : departmentGroups.length === 0 && archivedAgents.length === 0 ? (
+        ) : departmentGroups.length === 0 ? (
           <div className="flex flex-col items-center gap-2 px-3 py-8 text-center">
             <PixelDinoMark className="h-7 w-auto text-muted-foreground/30" />
             <p className="text-xs text-muted-foreground">
@@ -555,7 +571,7 @@ function SidebarAgentsPanel({
 
                   {isExpanded && (
                     <div className="space-y-2.5 pl-1">
-                      {dept.roleGroups.length === 0 ? (
+                      {dept.roleGroups.length === 0 && dept.archivedAgents.length === 0 ? (
                         <p
                           data-testid={`agents-dept-empty-${dept.nodeId}`}
                           className="px-2 py-1.5 text-[11px] text-muted-foreground/70"
@@ -598,6 +614,7 @@ function SidebarAgentsPanel({
                               const activeProjectsSummary = activeProjects.length > 0
                                 ? ` · 项目：${activeProjects.map((proj) => `${proj.projectTitle}${proj.memberRole === 'pm' ? ' (PM)' : ''}`).join('、')}`
                                 : '';
+                              const agentPath = (agent.launchCwd || agent.workspaceDir || '').trim();
 
                               return (
                                 <div
@@ -616,7 +633,7 @@ function SidebarAgentsPanel({
                                     title={
                                       dept.isOffline
                                         ? `查看「${agent.name}」档案（离线只读）`
-                                        : `查看「${agent.name}」详情 (${agent.launchCwd || agent.workspaceDir})${activeProjectsSummary}`
+                                        : `查看「${agent.name}」详情${agentPath ? ` (${agentPath})` : ''}${activeProjectsSummary}`
                                     }
                                     onClick={() => setDetailAgentKey(getAgentKey(agent))}
                                     className="flex min-w-0 flex-1 items-center gap-2 text-left"
@@ -711,94 +728,93 @@ function SidebarAgentsPanel({
                         </div>
                         ))
                       )}
+
+                      {dept.archivedAgents.length > 0 && (() => {
+                        const isDeptArchivedOpen =
+                          Boolean(archivedExpandedByNode[dept.nodeId])
+                          || normalizedQuery.length > 0;
+                        return (
+                          <div
+                            data-testid={`agents-node-archived-section-${dept.nodeId}`}
+                            className="mt-1 border-t border-border/40 pt-1"
+                          >
+                            <button
+                              type="button"
+                              data-testid={`agents-node-archived-toggle-${dept.nodeId}`}
+                              aria-expanded={isDeptArchivedOpen}
+                              onClick={() => toggleDeptArchivedCollapse(dept.nodeId)}
+                              className="flex w-full items-center gap-1.5 rounded-md px-1.5 py-1 text-left text-[11px] font-medium text-muted-foreground transition-colors hover:bg-accent/50 hover:text-foreground"
+                            >
+                              {isDeptArchivedOpen ? (
+                                <ChevronDown className="h-3 w-3 shrink-0" />
+                              ) : (
+                                <ChevronRight className="h-3 w-3 shrink-0" />
+                              )}
+                              <span className="truncate">已归档 ({dept.archivedAgents.length})</span>
+                            </button>
+
+                            {isDeptArchivedOpen && (
+                              <div className="mt-0.5 space-y-0.5">
+                                {dept.archivedAgents.map((agent) => {
+                                  const spec = resolveAgentPokemonSpec(agent);
+                                  const normalizedAgentNodeId = normalizePeerId(agent.nodeId, selfPeerId);
+                                  const isOffline = dept.isOffline || isNodeOffline(normalizedAgentNodeId);
+                                  return (
+                                    <div
+                                      key={`${normalizedAgentNodeId}:${agent.id}`}
+                                      data-testid={`agent-archived-row-${agent.id}`}
+                                      onContextMenu={(event) => contextMenu.open(event, agent)}
+                                      className="flex items-center justify-between gap-2 rounded-md px-2 py-1.5 text-muted-foreground transition-colors hover:bg-accent/50"
+                                    >
+                                      <div className="flex min-w-0 items-center gap-2">
+                                        <PokemonAvatar
+                                          spec={spec}
+                                          label={agent.name}
+                                          size="sm"
+                                          status="offline"
+                                        />
+                                        <div className="min-w-0">
+                                          <div className="flex items-center gap-1">
+                                            <span className="truncate text-xs font-medium text-foreground/75">
+                                              {agent.name}
+                                            </span>
+                                            {isOffline && (
+                                              <span className="shrink-0 rounded-[2px] border border-border/65 bg-muted/65 px-1 text-[9px] text-muted-foreground">
+                                                离线只读
+                                              </span>
+                                            )}
+                                          </div>
+                                          <div className="truncate text-[10px] text-muted-foreground/75">
+                                            {agent.role}
+                                          </div>
+                                        </div>
+                                      </div>
+
+                                      <button
+                                        type="button"
+                                        data-testid={`agent-restore-${agent.id}`}
+                                        aria-label={`恢复「${agent.name}」`}
+                                        title={isOffline ? '所属节点离线，无法恢复' : '恢复为活跃人员'}
+                                        disabled={isOffline || restoringAgentId === agent.id}
+                                        onClick={() => void handleRestoreArchivedAgent(agent)}
+                                        className="inline-flex h-6 shrink-0 items-center gap-1 rounded-md border border-border/70 bg-background px-1.5 text-[10px] font-medium text-foreground transition-colors hover:border-emerald-500/50 hover:bg-emerald-500/10 hover:text-emerald-600 disabled:cursor-not-allowed disabled:opacity-45 dark:hover:text-emerald-400"
+                                      >
+                                        <ArchiveRestore className="h-3 w-3" />
+                                        <span>恢复</span>
+                                      </button>
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })()}
                     </div>
                   )}
                 </section>
               );
             })}
-
-            {archivedAgents.length > 0 && (
-              <section data-testid="agents-archived-section" className="border-t border-border/50 pt-2">
-                <button
-                  type="button"
-                  data-testid="agents-archived-toggle"
-                  aria-expanded={isArchivedSectionOpen}
-                  onClick={() => setArchivedExpanded((prev) => !prev)}
-                  className="flex w-full items-center gap-1.5 rounded-md px-1.5 py-1 text-left text-[11px] font-medium text-muted-foreground transition-colors hover:bg-accent/50 hover:text-foreground"
-                >
-                  {isArchivedSectionOpen ? (
-                    <ChevronDown className="h-3 w-3 shrink-0" />
-                  ) : (
-                    <ChevronRight className="h-3 w-3 shrink-0" />
-                  )}
-                  <span>已归档人员 ({archivedAgents.length})</span>
-                </button>
-
-                {isArchivedSectionOpen && (
-                  <div className="mt-1 space-y-0.5">
-                    {archivedAgents.map((agent) => {
-                      const spec = resolveAgentPokemonSpec(agent);
-                      const normalizedAgentNodeId = normalizePeerId(agent.nodeId, selfPeerId);
-                      const isRemote = isRemoteNode(normalizedAgentNodeId, selfPeerId);
-                      const isOffline = isNodeOffline(normalizedAgentNodeId);
-                      return (
-                        <div
-                          key={`${normalizedAgentNodeId}:${agent.id}`}
-                          data-testid={`agent-archived-row-${agent.id}`}
-                          onContextMenu={(event) => contextMenu.open(event, agent)}
-                          className="flex items-center justify-between gap-2 rounded-md px-2 py-1.5 text-muted-foreground transition-colors hover:bg-accent/50"
-                        >
-                          <div className="flex min-w-0 items-center gap-2">
-                            <PokemonAvatar
-                              spec={spec}
-                              label={agent.name}
-                              size="sm"
-                              status="offline"
-                            />
-                            <div className="min-w-0">
-                              <div className="flex items-center gap-1">
-                                <span className="truncate text-xs font-medium text-foreground/75">
-                                  {agent.name}
-                                </span>
-                                {isRemote && (
-                                  <span className="font-pixel shrink-0 rounded-[2px] border border-border/60 bg-muted/65 px-1 text-[8px]">
-                                    {formatPlatformBadge(
-                                      nodes.find((n) => normalizePeerId(n.id, selfPeerId) === normalizedAgentNodeId)?.platform,
-                                      isRemote,
-                                    )}
-                                  </span>
-                                )}
-                                {isOffline && (
-                                  <span className="shrink-0 rounded-[2px] border border-border/65 bg-muted/65 px-1 text-[9px] text-muted-foreground">
-                                    离线只读
-                                  </span>
-                                )}
-                              </div>
-                              <div className="truncate text-[10px] text-muted-foreground/75">
-                                {agent.role}
-                              </div>
-                            </div>
-                          </div>
-
-                          <button
-                            type="button"
-                            data-testid={`agent-restore-${agent.id}`}
-                            aria-label={`恢复「${agent.name}」`}
-                            title={isOffline ? '所属节点离线，无法恢复' : '恢复为活跃人员'}
-                            disabled={isOffline || restoringAgentId === agent.id}
-                            onClick={() => void handleRestoreArchivedAgent(agent)}
-                            className="inline-flex h-6 shrink-0 items-center gap-1 rounded-md border border-border/70 bg-background px-1.5 text-[10px] font-medium text-foreground transition-colors hover:border-emerald-500/50 hover:bg-emerald-500/10 hover:text-emerald-600 disabled:cursor-not-allowed disabled:opacity-45 dark:hover:text-emerald-400"
-                          >
-                            <ArchiveRestore className="h-3 w-3" />
-                            <span>恢复</span>
-                          </button>
-                        </div>
-                      );
-                    })}
-                  </div>
-                )}
-              </section>
-            )}
           </div>
         )}
       </div>

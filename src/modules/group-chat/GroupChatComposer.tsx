@@ -22,7 +22,6 @@ import type {
   PendingChatImage,
 } from '@/modules/group-chat/context/GroupChatContext';
 import {
-  LEAGUE_BADGE_OPTION,
   parseProjectAvatar,
   PixelBusyMatrix,
   PokemonAvatar,
@@ -98,9 +97,14 @@ export function GroupChatComposerNameplate({
     : undefined;
 
   if (display.avatarMode === 'group') {
+    // Keep idle group composers decluttered (channel title is already shown in the top header);
+    // surface the perched nameplate only when members are actively processing.
+    if (!busyStatus) {
+      return null;
+    }
     const isMainGroup = channel.id === 'group';
     const channelAvatar = isMainGroup
-      ? LEAGUE_BADGE_OPTION.value
+      ? (readChannelAvatar(channel as GroupChannelSummary & { avatar?: string | null }) || 'ball:master')
       : readChannelAvatar(channel as GroupChannelSummary & { avatar?: string | null });
     const badgeSeed = resolveProjectChannelBadgeSeed(channel);
     const parsedAvatar = parseProjectAvatar(channelAvatar, badgeSeed);
@@ -122,40 +126,34 @@ export function GroupChatComposerNameplate({
           boxClassName={isPokemonAvatar ? 'h-7 w-7' : 'h-6 w-6'}
         />
         <div className="flex min-w-0 items-center gap-1.5 pb-[4px]">
-          <span className="truncate text-[13px] font-semibold leading-none text-foreground/90">
-            {nameplateTitle}
-          </span>
-          {busyStatus && (
-            <span
-              data-testid="group-chat-typing-indicator"
-              role="status"
-              aria-live="polite"
-              className="inline-flex min-w-0 items-center gap-1.5 text-[11px] leading-none text-emerald-600 dark:text-emerald-400"
-            >
-              <span aria-hidden="true" className="text-muted-foreground/45">·</span>
-              <span aria-hidden="true" className="inline-flex shrink-0 -space-x-1">
-                {busyStatus.items.slice(0, 3).map((item) => (
-                  <PokemonAvatar
-                    key={item.key}
-                    taskId={item.taskId}
-                    nodeId={item.nodeId}
-                    sessionId={item.sessionId}
-                    avatarPokemonId={
-                      lookupAuthoritativeAvatarPokemonId(
-                        { nodeId: item.nodeId, taskId: item.taskId, sessionId: item.sessionId },
-                        agentAvatarIndex,
-                      ) ?? item.avatarPokemonId
-                    }
-                    label={item.displayName}
-                    size="xs"
-                    boxClassName="h-4 w-4"
-                  />
-                ))}
-              </span>
-              <PixelBusyMatrix className="h-2.5 w-2.5 shrink-0" />
-              <span className="truncate">{busyStatus.label}</span>
+          <span
+            data-testid="group-chat-typing-indicator"
+            role="status"
+            aria-live="polite"
+            className="inline-flex min-w-0 items-center gap-1.5 text-[11px] leading-none text-emerald-600 dark:text-emerald-400"
+          >
+            <span aria-hidden="true" className="inline-flex shrink-0 -space-x-1">
+              {busyStatus.items.slice(0, 3).map((item) => (
+                <PokemonAvatar
+                  key={item.key}
+                  taskId={item.taskId}
+                  nodeId={item.nodeId}
+                  sessionId={item.sessionId}
+                  avatarPokemonId={
+                    lookupAuthoritativeAvatarPokemonId(
+                      { nodeId: item.nodeId, taskId: item.taskId, sessionId: item.sessionId },
+                      agentAvatarIndex,
+                    ) ?? item.avatarPokemonId
+                  }
+                  label={item.displayName}
+                  size="xs"
+                  boxClassName="h-4 w-4"
+                />
+              ))}
             </span>
-          )}
+            <PixelBusyMatrix className="h-2.5 w-2.5 shrink-0" />
+            <span className="truncate">{busyStatus.label}</span>
+          </span>
         </div>
       </div>
     );
@@ -447,6 +445,9 @@ export function GroupChatComposer({
               ? `在 ${channelDisplay.title} 中插话发消息，可粘贴截图，Enter 发送…`
               : `给 ${channelDisplay.title} 发消息，可粘贴截图，Enter 发送…`;
 
+  const hasPerchedNameplate =
+    channelDisplay.avatarMode !== 'group' || Boolean(!isReadOnly && busyStatus);
+
   return (
     <>
       {errorBannerMessage && (
@@ -479,12 +480,13 @@ export function GroupChatComposer({
         </div>
       )}
 
-      <footer className="shrink-0 bg-background px-3 pb-3 pt-7 sm:px-6 sm:pb-4">
+      <footer className={`shrink-0 bg-background px-3 pb-3 sm:px-6 sm:pb-4 ${hasPerchedNameplate ? 'pt-7' : 'pt-2.5'}`}>
         <div className="relative min-w-0">
           {!isReadOnly && mentionMenuOpen && (
             <GroupChatMentionMenu
               candidates={visibleMentionCandidates}
               highlightedIndex={safeMentionIndex}
+              hasPerchedNameplate={hasPerchedNameplate}
               onHighlight={onHighlightMention}
               onSelect={onSelectMention}
             />

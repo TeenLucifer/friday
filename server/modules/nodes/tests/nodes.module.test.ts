@@ -1179,3 +1179,218 @@ test('v2.9.0 nodes parity: markNodeStatus emits transitions, handlePeerHandshake
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('anti-false-offline: client aborts and active /ws/group-sync connections prevent transient HTTP/WS failures from marking peer offline, while genuine offline still marks offline', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'friday-anti-false-offline-'));
+  const nodesFile = path.join(tmpDir, 'nodes.json');
+  const peerId = 'node-win-live-guard';
+  const deadPeerId = 'node-win-dead-port';
+
+  // Slow upstream HTTP server whose `/api/slow` never responds immediately so we can test
+  // both client abort and upstream proxy timeout deterministically.
+  const hangingResponses: http.ServerResponse[] = [];
+  const hangingUpgradeSockets: import('node:stream').Duplex[] = [];
+  const slowUpstream = http.createServer((req, res) => {
+    if (req.url === '/api/slow') {
+      hangingResponses.push(res);
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ ok: true }));
+  });
+  // Hold WS upgrade handshakes open so shell proxy client-close deterministically hits
+  // `clientWs.close -> safeClose(upstreamWs) -> upstreamWs.on('error')` while CONNECTING.
+  slowUpstream.on('upgrade', (_req, socket) => {
+    hangingUpgradeSockets.push(socket);
+  });
+  // Separate server closed immediately to get a guaranteed refused port for connection-error tests.
+  const tempClosedServer = http.createServer();
+  const refusedPort = await listenServer(tempClosedServer);
+  await closeServer(tempClosedServer);
+
+  const slowPort = await listenServer(slowUpstream);
+
+  const liveSyncPeers = new Set<string>([peerId, deadPeerId]);
+  let probeOk = false;
+
+  fs.writeFileSync(
+    nodesFile,
+    JSON.stringify(
+      {
+        selfId: 'node-mac-hub-guard',
+        nodes: [
+          {
+            id: peerId,
+            peerId,
+            name: 'Win-Slow',
+            url: `http://127.0.0.1:${slowPort}`,
+            token: 'tok-slow',
+            insecureTls: false,
+            createdAt: new Date().toISOString(),
+            updatedAt: new Date().toISOString(),
+          },
+          {
+            id: deadPeerId,
+            peerId: deadPeerId,
+            name: 'Win-Refused',
+            url: `http://127.0.0.1:${refusedPort}`,
+            token: 'tok-dead',
+            insecureTls: false,
+            createdAt: new Date().toISOString(),
+            updatedAt: new Date().toISOString(),
+          },
+        ],
+      },
+      null,
+      2,
+    ),
+    'utf8',
+  );
+
+  const service = createNodesService({
+    nodesFilePath: nodesFile,
+    selfId: 'node-mac-hub-guard',
+    probeNode: async () => ({
+      ok: probeOk,
+      latencyMs: 5,
+      ...(probeOk ? { peerId } : { error: 'ETIMEDOUT' }),
+    }),
+  });
+  service.setLiveSyncConnectionChecker((pid) => liveSyncPeers.has(pid));
+
+  const statusEvents: Array<{ nodeId: string; status: 'online' | 'offline' }> = [];
+  service.onNodeStatusChanged((ev) => statusEvents.push({ nodeId: ev.nodeId, status: ev.status }));
+
+  // Mount proxy router + shell WS proxy on an ephemeral local Hub server.
+  const hubApp = express();
+  hubApp.use('/api/nodes/:nodeId/proxy', createNodeHttpProxyRouter(service, { timeoutMs: 120 }));
+  const hubServer = http.createServer(hubApp);
+  const hubWss = new WebSocketServer({ server: hubServer });
+  hubWss.on('connection', (ws, req) => {
+    const parsed = new URL(req.url ?? '/', 'http://localhost');
+    const match = /^\/ws\/nodes\/([^/]+)\/shell$/.exec(parsed.pathname);
+    if (match) {
+      handleNodeShellProxyConnection(ws, decodeURIComponent(match[1]), parsed.search, service);
+    } else {
+      ws.close();
+    }
+  });
+  const hubPort = await listenServer(hubServer);
+
+  try {
+    // Seed both peers online.
+    service.markNodeStatus(peerId, 'online');
+    service.markNodeStatus(deadPeerId, 'online');
+    statusEvents.length = 0;
+
+    // 1. Active `/ws/group-sync` keeps node online when HTTP probe fails in listNodes / syncPairedPeersOnBoot / testConnection.
+    probeOk = false;
+    assert.equal(service.hasLiveSyncConnection(peerId), true);
+    const listedWhileLive = await service.listNodes();
+    assert.equal(listedWhileLive.find((n) => n.id === peerId)?.status, 'online');
+    assert.equal(service.getLastKnownStatus(peerId), 'online');
+    assert.equal(statusEvents.filter((e) => e.status === 'offline').length, 0);
+
+    await service.syncPairedPeersOnBoot();
+    assert.equal(service.getLastKnownStatus(peerId), 'online');
+
+    const testRes = await service.testConnection({ url: `http://127.0.0.1:${slowPort}`, nodeId: peerId });
+    assert.equal(testRes.ok, false);
+    assert.equal(service.getLastKnownStatus(peerId), 'online');
+    assert.equal(statusEvents.filter((e) => e.status === 'offline').length, 0);
+
+    // 2. Active `/ws/group-sync` prevents HTTP proxy timeout & connection error from marking peer offline.
+    const timeoutRes = await fetch(`http://127.0.0.1:${hubPort}/api/nodes/${peerId}/proxy/api/slow`);
+    assert.equal(timeoutRes.status, 502);
+    assert.equal(service.getLastKnownStatus(peerId), 'online');
+
+    const errRes = await fetch(`http://127.0.0.1:${hubPort}/api/nodes/${deadPeerId}/proxy/api/ping`);
+    assert.equal(errRes.status, 502);
+    assert.equal(service.getLastKnownStatus(deadPeerId), 'online');
+
+    // Active `/ws/group-sync` prevents shell WS proxy upstream error from marking peer offline.
+    await new Promise<void>((resolve) => {
+      const ws = new WebSocket(`ws://127.0.0.1:${hubPort}/ws/nodes/${deadPeerId}/shell`);
+      ws.once('close', () => resolve());
+      ws.once('error', () => resolve());
+    });
+    assert.equal(service.getLastKnownStatus(deadPeerId), 'online');
+    assert.equal(statusEvents.filter((e) => e.status === 'offline').length, 0);
+
+    // 3. Even WITHOUT a live `/ws/group-sync` connection, browser/client abort MUST NOT mark peer offline!
+    liveSyncPeers.clear();
+    assert.equal(service.hasLiveSyncConnection(peerId), false);
+    service.markNodeStatus(peerId, 'online');
+    statusEvents.length = 0;
+
+    // 3a. HTTP proxy client abort mid-flight.
+    const ac = new AbortController();
+    const abortReq = fetch(`http://127.0.0.1:${hubPort}/api/nodes/${peerId}/proxy/api/slow`, {
+      signal: ac.signal,
+    }).catch(() => undefined);
+    await new Promise((r) => setTimeout(r, 30));
+    ac.abort();
+    await abortReq;
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(service.getLastKnownStatus(peerId), 'online');
+    assert.equal(statusEvents.filter((e) => e.nodeId === peerId && e.status === 'offline').length, 0);
+
+    // 3b. Shell WS proxy client closes while upstream WS is still CONNECTING (triggers upstreamWs.on('error')).
+    service.markNodeStatus(peerId, 'online');
+    statusEvents.length = 0;
+    await new Promise<void>((resolve) => {
+      const ws = new WebSocket(`ws://127.0.0.1:${hubPort}/ws/nodes/${peerId}/shell`);
+      ws.once('open', () => {
+        ws.close(1000, 'browser closed tab');
+      });
+      ws.once('close', () => resolve());
+      ws.once('error', () => resolve());
+    });
+    await new Promise((r) => setTimeout(r, 50));
+    assert.equal(service.getLastKnownStatus(peerId), 'online');
+    assert.equal(statusEvents.filter((e) => e.nodeId === peerId && e.status === 'offline').length, 0);
+
+    // 4. Genuine offline (NO live `/ws/group-sync`, NOT client-aborted):
+    // 4a. listNodes probe failure marks offline.
+    const listedWhenDead = await service.listNodes();
+    assert.equal(listedWhenDead.find((n) => n.id === peerId)?.status, 'offline');
+    assert.equal(service.getLastKnownStatus(peerId), 'offline');
+
+    // 4b. HTTP proxy timeout without live sync marks offline.
+    service.markNodeStatus(peerId, 'online');
+    const realTimeoutRes = await fetch(`http://127.0.0.1:${hubPort}/api/nodes/${peerId}/proxy/api/slow`);
+    assert.equal(realTimeoutRes.status, 502);
+    assert.equal(service.getLastKnownStatus(peerId), 'offline');
+
+    // 4c. Shell WS proxy upstream error without live sync & without client close marks offline.
+    service.markNodeStatus(deadPeerId, 'online');
+    await new Promise<void>((resolve) => {
+      const ws = new WebSocket(`ws://127.0.0.1:${hubPort}/ws/nodes/${deadPeerId}/shell`);
+      ws.once('close', () => resolve());
+      ws.once('error', () => resolve());
+    });
+    assert.equal(service.getLastKnownStatus(deadPeerId), 'offline');
+  } finally {
+    for (const s of hangingUpgradeSockets) {
+      try {
+        s.destroy();
+      } catch {
+        // Ignore cleanup errors.
+      }
+    }
+    for (const r of hangingResponses) {
+      try {
+        r.destroy();
+      } catch {
+        // Ignore cleanup errors.
+      }
+    }
+    for (const client of hubWss.clients) {
+      client.terminate();
+    }
+    await new Promise<void>((resolve) => hubWss.close(() => resolve()));
+    await closeServer(hubServer);
+    await closeServer(slowUpstream);
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

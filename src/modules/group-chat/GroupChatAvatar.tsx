@@ -497,7 +497,7 @@ function GymBadgeArtwork({ badgeKey, label }: { badgeKey: GymBadgeKey; label: st
       decoding="async"
       onError={() => setImgFailed(true)}
       style={{ imageRendering: 'pixelated' }}
-      className="h-full w-full select-none object-contain drop-shadow-[0_1px_1px_rgba(0,0,0,0.22)] [image-rendering:pixelated]"
+      className="h-full w-full scale-[1.12] select-none object-contain drop-shadow-[0_1px_1px_rgba(0,0,0,0.22)] [image-rendering:pixelated]"
     />
   );
 }
@@ -695,7 +695,9 @@ export function MasterBallAvatar({
       data-group-emblem="master-ball"
       className={`inline-flex shrink-0 items-center justify-center ${boxClassName ?? dims.box} ${className}`}
     >
-      {renderPixelBallSvg('master')}
+      <span className="inline-flex h-full w-full scale-[1.12] items-center justify-center">
+        {renderPixelBallSvg('master')}
+      </span>
     </span>
   );
 }
@@ -719,7 +721,9 @@ export function ProjectBallAvatar({
       data-group-emblem="ultra-ball"
       className={`inline-flex shrink-0 items-center justify-center ${boxClassName ?? dims.box} ${className}`}
     >
-      {renderPixelBallSvg('ultra')}
+      <span className="inline-flex h-full w-full scale-[1.12] items-center justify-center">
+        {renderPixelBallSvg('ultra')}
+      </span>
     </span>
   );
 }
@@ -779,7 +783,9 @@ export function ProjectAvatar({
         className={`inline-flex shrink-0 items-center justify-center transition-[filter,opacity] ${boxClassName ?? dims.box} ${dimmedClass} ${className}`}
       >
         {parsed.badgeKey === 'league' ? (
-          renderPixelBadgeSvg('league')
+          <span className="inline-flex h-full w-full scale-[1.12] items-center justify-center">
+            {renderPixelBadgeSvg('league')}
+          </span>
         ) : (
           <GymBadgeArtwork key={parsed.badgeKey} badgeKey={parsed.badgeKey} label={parsed.label} />
         )}
@@ -848,7 +854,9 @@ export function ProjectAvatar({
       title={label ? `${label} · ${parsed.label}` : parsed.label}
       className={`inline-flex shrink-0 items-center justify-center transition-[filter,opacity] ${boxClassName ?? dims.box} ${dimmedClass} ${className}`}
     >
-      {renderPixelBallSvg(ballKey)}
+      <span className="inline-flex h-full w-full scale-[1.12] items-center justify-center">
+        {renderPixelBallSvg(ballKey)}
+      </span>
     </span>
   );
 }
@@ -1012,6 +1020,12 @@ function GroupMosaicAvatar({
   dimmed?: boolean;
 }) {
   const dims = SIZE_CLASSES[size];
+  const mosaicBoxClass =
+    size === 'md'
+      ? 'h-[30px] w-[30px]'
+      : size === 'sm'
+        ? 'h-[26px] w-[26px]'
+        : dims.box;
   const dimmedClass = dimmed ? 'opacity-65 grayscale' : '';
 
   const renderTile = (tile: GroupMosaicTile, tileBoxClass: string) => (
@@ -1042,7 +1056,7 @@ function GroupMosaicAvatar({
       data-mosaic-count={tiles.length}
       data-avatar-archived={dimmed ? 'true' : 'false'}
       title={label}
-      className={`inline-flex shrink-0 items-center justify-center overflow-hidden rounded-[6px] border border-border/70 bg-muted/65 p-[2px] transition-[filter,opacity] ${dims.box} ${dimmedClass}`}
+      className={`inline-flex shrink-0 items-center justify-center overflow-hidden rounded-[6px] border border-border/70 bg-muted/65 p-px transition-[filter,opacity] ${mosaicBoxClass} ${dimmedClass}`}
     >
       {tiles.length === 1 ? (
         <span className="flex h-full w-full items-center justify-center">
@@ -1115,7 +1129,7 @@ export function GroupChannelAvatar({
       />
     ) : (
       <ProjectAvatar
-        avatar={isMainGroup ? LEAGUE_BADGE_OPTION.value : null}
+        avatar={isMainGroup ? 'ball:master' : null}
         seed={resolveProjectChannelBadgeSeed(channel)}
         label={display.title}
         size={size}
@@ -1123,25 +1137,30 @@ export function GroupChannelAvatar({
       />
     );
     const trimmedBusyTooltip = groupBusyTooltip?.trim() || '';
-    if (!trimmedBusyTooltip) {
-      return groupEmblem;
-    }
+    const shellBoxClass =
+      !customAvatar && mosaicTiles.length > 0
+        ? (size === 'md' ? 'h-[30px] w-[30px]' : size === 'sm' ? 'h-[26px] w-[26px]' : dims.box)
+        : dims.box;
+    // Always keep a stable outer wrapper around `groupEmblem` so toggling busy <-> idle never unmounts/remounts mosaic tiles.
     return (
       <span
-        data-testid={`chat-channel-busy-badge-${channel.id}`}
-        title={trimmedBusyTooltip}
-        aria-label={trimmedBusyTooltip}
-        className={`relative inline-flex shrink-0 items-center justify-center ${dims.box}`}
+        data-testid={trimmedBusyTooltip ? `chat-channel-busy-badge-${channel.id}` : undefined}
+        data-group-avatar-shell="true"
+        title={trimmedBusyTooltip || undefined}
+        aria-label={trimmedBusyTooltip || undefined}
+        className={`relative inline-flex shrink-0 items-center justify-center ${shellBoxClass}`}
       >
         {groupEmblem}
-        <span
-          aria-hidden="true"
-          data-avatar-status-badge="busy"
-          data-badge-position="bottom-right"
-          className={`pointer-events-none absolute bottom-0 right-0 z-10 inline-flex items-center justify-center rounded-[2px] bg-background/95 ring-1 ring-emerald-500/40 ${dims.spinnerBox}`}
-        >
-          <PixelBusyMatrix className={dims.spinnerIcon} />
-        </span>
+        {trimmedBusyTooltip && (
+          <span
+            aria-hidden="true"
+            data-avatar-status-badge="busy"
+            data-badge-position="bottom-right"
+            className={`pointer-events-none absolute bottom-0 right-0 z-10 inline-flex items-center justify-center rounded-[2px] bg-background/95 ring-1 ring-emerald-500/40 ${dims.spinnerBox}`}
+          >
+            <PixelBusyMatrix className={dims.spinnerIcon} />
+          </span>
+        )}
       </span>
     );
   }

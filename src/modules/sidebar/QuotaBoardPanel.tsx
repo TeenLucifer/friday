@@ -6,6 +6,7 @@ import { useQuotaSnapshot } from '@/modules/sidebar/hooks/useQuotaSnapshot';
 import {
   formatBalanceMeta,
   formatEndpointHost,
+  formatQuotaGroupDescription,
   formatRelativeUpdatedAt,
   formatResetClock,
   formatResetCountdown,
@@ -111,11 +112,13 @@ function ProviderQuotaCard({
   nowMs,
   isRefreshing,
   onRetry,
+  showPlatformBadge = false,
 }: {
   item: ProviderQuotaSnapshot;
   nowMs: number;
   isRefreshing: boolean;
   onRetry: () => void;
+  showPlatformBadge?: boolean;
 }) {
   const platformBadge = formatPlatformBadge(item.platform, isRemoteNode(item.nodeId));
   const endpointHost = formatEndpointHost(item.endpoint);
@@ -126,9 +129,9 @@ function ProviderQuotaCard({
       data-testid={`quota-provider-section-${itemKey}`}
       data-provider={item.provider}
       data-status={item.status}
-      className="flex flex-col gap-4 rounded-lg border border-border/70 bg-card/60 p-4"
+      className="flex h-full flex-col gap-4 rounded-lg border border-border/70 bg-card/60 p-4"
     >
-      {/* Card Header: Provider + Plan + Stale + Node Platform Badge */}
+      {/* Card Header: Provider + Plan + Stale (+ optional Node Platform Badge when viewing multiple nodes) */}
       <div className="flex items-center justify-between gap-3 border-b border-border/50 pb-2.5">
         <div className="flex min-w-0 flex-wrap items-center gap-2">
           <h2 className="text-[15px] font-semibold tracking-tight text-foreground">
@@ -151,24 +154,26 @@ function ProviderQuotaCard({
               缓存
             </span>
           )}
-          <span
-            data-testid={`quota-platform-badge-${itemKey}`}
-            title={item.nodeName || platformBadge}
-            className="font-pixel shrink-0 rounded-[2px] border border-border/60 bg-muted/60 px-1.5 py-0.5 text-[9px] leading-none text-muted-foreground"
-          >
-            {platformBadge}
-          </span>
+          {showPlatformBadge && (
+            <span
+              data-testid={`quota-platform-badge-${itemKey}`}
+              title={item.nodeName || platformBadge}
+              className="font-pixel shrink-0 rounded-[2px] border border-border/60 bg-muted/60 px-1.5 py-0.5 text-[9px] leading-none text-muted-foreground"
+            >
+              {platformBadge}
+            </span>
+          )}
         </div>
       </div>
 
       {/* Status-dependent Body */}
       {item.status === 'ok' ? (
-        <div className="space-y-4">
+        <div className="flex flex-1 flex-col space-y-4">
           {item.groups.length > 0 && (
             <div className="space-y-4">
               {item.groups.map((group, groupIdx) => {
                 const showName = shouldShowGroupHeader(group.name, item);
-                const description = group.description?.trim() || null;
+                const description = formatQuotaGroupDescription(group.description);
 
                 return (
                   <div
@@ -269,20 +274,18 @@ function ProviderQuotaCard({
 
 /** Wide-screen Dockview panel displaying live Coding Agent quota snapshots (AGY / Codex / Claude). */
 export default function QuotaBoardPanel() {
-  const { selfPeerId, nodes, onlineNodes, activeNodeId, setActiveNodeId } = useNodes();
-  const effectiveOnlineNodes = useMemo(
-    () =>
-      Array.isArray(onlineNodes)
-        ? onlineNodes
-        : nodes.filter((node) => isNodeOnline(node)),
-    [nodes, onlineNodes],
-  );
+  const { selfPeerId, nodes, activeNodeId, setActiveNodeId } = useNodes();
   const normalizedActiveNodeId = useMemo(() => {
     const normalized = normalizePeerId(activeNodeId, selfPeerId);
     if (isLocalNode(normalized, selfPeerId)) return normalizePeerId(selfPeerId, normalized);
-    const isOnline = effectiveOnlineNodes.some((node) => normalizePeerId(node.id, selfPeerId) === normalized);
-    return isOnline ? normalized : selfPeerId;
-  }, [activeNodeId, effectiveOnlineNodes, selfPeerId]);
+    const existsInPaired = nodes.some((node) => normalizePeerId(node.id, selfPeerId) === normalized);
+    return existsInPaired ? normalized : selfPeerId;
+  }, [activeNodeId, nodes, selfPeerId]);
+  const activeNodeInfo = useMemo(
+    () => nodes.find((node) => normalizePeerId(node.id, selfPeerId) === normalizedActiveNodeId),
+    [nodes, normalizedActiveNodeId, selfPeerId],
+  );
+  const isActiveNodeOffline = Boolean(activeNodeInfo && !isNodeOnline(activeNodeInfo));
   const { data, isLoading, isRefreshing, error, refresh } = useQuotaSnapshot({
     autoFetch: true,
     silent: false,
@@ -328,7 +331,6 @@ export default function QuotaBoardPanel() {
           <NodePillSwitcher
             selectedNodeId={normalizedActiveNodeId}
             onSelectNode={setActiveNodeId}
-            onlineOnly
             ariaLabel="按节点筛选额度"
             testIdPrefix="quota-node-filter"
             containerTestId="quota-board-node-switcher"
@@ -400,16 +402,19 @@ export default function QuotaBoardPanel() {
           ) : visibleItems.length === 0 ? (
             <div
               data-testid="quota-empty-state"
+              data-node-offline={isActiveNodeOffline ? 'true' : 'false'}
               className="flex h-44 items-center justify-center text-xs text-muted-foreground"
             >
-              {sortedItems.length > 0
-                ? `当前节点（${activeNodeLabel}）暂无支持额度查询的 Coding Agent 通道`
-                : '暂未检测到可用的 Coding Agent 额度信息'}
+              {isActiveNodeOffline
+                ? `当前节点（${activeNodeLabel}）已离线，暂无法拉取实时额度`
+                : sortedItems.length > 0
+                  ? `当前节点（${activeNodeLabel}）暂无支持额度查询的 Coding Agent 通道`
+                  : '暂未检测到可用的 Coding Agent 额度信息'}
             </div>
           ) : (
             <div
               data-testid="quota-board-grid"
-              className="grid grid-cols-1 items-start gap-4 lg:grid-cols-2 xl:grid-cols-3"
+              className="grid grid-cols-1 items-stretch gap-4 lg:grid-cols-2 xl:grid-cols-3"
             >
               {visibleItems.map((item) => (
                 <ProviderQuotaCard
@@ -418,6 +423,7 @@ export default function QuotaBoardPanel() {
                   nowMs={nowMs}
                   isRefreshing={isRefreshing}
                   onRetry={() => void refresh()}
+                  showPlatformBadge={false}
                 />
               ))}
             </div>

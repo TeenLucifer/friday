@@ -33,7 +33,7 @@
 
 .workspace-dockview .dv-tab {
   position: relative;
-  min-width: 96px;
+  min-width: 112px;
   max-width: 240px;
   padding-inline: 12px;
   box-shadow: none;
@@ -69,5 +69,19 @@
 }
 
 .workspace-dockview .dv-content-container {
+  overflow: hidden;
+}
+
+/* Mobile single-view mode: hide the secondary Dockview tab bar so top chrome stays single-row. */
+.workspace-dockview-mobile,
+.workspace-dockview-mobile .dockview-theme-dracula,
+.workspace-dockview-mobile .dockview-theme-light {
+  --dv-tabs-and-actions-container-height: 0px;
+}
+
+.workspace-dockview-mobile .dv-tabs-and-actions-container {
+  display: none;
+  height: 0;
+  border-bottom: 0;
   overflow: hidden;
 }

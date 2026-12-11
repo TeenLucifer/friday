@@ -567,28 +567,37 @@ export type OfflineNodeStatusSource = {
  * Collects normalized IDs of remote nodes explicitly known to be offline/unreachable
  * (`status === 'offline'` or `reachable === false`). Local node is never offline;
  * remote nodes without any explicit status entry are left visible so standalone tests stay intact.
+ *
+ * Anti-flicker rule (v3.0.1): when `workbenchNodes` reports a remote node as `online` (live WS/probe)
+ * and `memberNodes` only hit a transient single-RPC `reason === 'timeout'`, NEVER classify it offline.
  */
 export function buildOfflineRemoteNodeIdSet(
   memberNodes?: readonly GroupMemberNodeStatus[] | null,
   workbenchNodes?: readonly OfflineNodeStatusSource[] | null,
 ): Set<string> {
   const offline = new Set<string>();
-
-  if (Array.isArray(memberNodes)) {
-    for (const node of memberNodes) {
-      const nid = normalizePeerId(node.nodeId);
-      if (!isRemoteNode(nid) || node.isLocal) continue;
-      if (node.reachable === false) {
-        offline.add(nid);
-      }
-    }
-  }
+  const wbOnlineIds = new Set<string>();
 
   if (Array.isArray(workbenchNodes)) {
     for (const node of workbenchNodes) {
       const nid = normalizePeerId(node.id ?? node.nodeId);
       if (!isRemoteNode(nid) || node.isLocal) continue;
       if (node.status === 'offline' || node.reachable === false) {
+        offline.add(nid);
+      } else if (node.status === 'online') {
+        wbOnlineIds.add(nid);
+      }
+    }
+  }
+
+  if (Array.isArray(memberNodes)) {
+    for (const node of memberNodes) {
+      const nid = normalizePeerId(node.nodeId);
+      if (!isRemoteNode(nid) || node.isLocal) continue;
+      if (node.reachable === false) {
+        if (node.reason === 'timeout' && wbOnlineIds.has(nid)) {
+          continue;
+        }
         offline.add(nid);
       }
     }
@@ -630,14 +639,16 @@ export function mergeChatNodeStatuses(
       const nid = normalizePeerId(node.id ?? node.nodeId);
       const isLocal = Boolean(node.isLocal) || isLocalNode(nid);
       const wbOffline = !isLocal && (node.status === 'offline' || node.reachable === false);
+      const wbOnline = !isLocal && !wbOffline && node.status === 'online';
       const existing = byId.get(nid);
       if (existing) {
+        const isTransientTimeout = existing.reachable === false && existing.reason === 'timeout';
         byId.set(nid, {
           ...existing,
           nodeName: existing.nodeName?.trim() || node.displayName?.trim() || node.name?.trim() || nid,
           platform: existing.platform ?? node.platform ?? undefined,
           isLocal: existing.isLocal ?? isLocal,
-          reachable: isLocal ? true : (existing.reachable && !wbOffline),
+          reachable: isLocal ? true : (wbOffline ? false : (existing.reachable || (isTransientTimeout && wbOnline))),
         });
       } else {
         byId.set(nid, {
