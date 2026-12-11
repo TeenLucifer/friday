@@ -190,7 +190,7 @@ beforeEach(() => {
       participants: [],
       createdAt: '2026-12-09T00:00:00.000Z',
       updatedAt: '2026-12-09T00:00:00.000Z',
-      lastMessageId: null,
+      lastMessageSortKey: null,
       lastMessagePreview: null,
       lastMessageAt: null,
       lastSenderName: null,

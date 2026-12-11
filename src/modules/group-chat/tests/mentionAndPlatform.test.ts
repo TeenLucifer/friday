@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 
-import { test } from 'vitest';
+import { beforeEach, test } from 'vitest';
 
 import { normalizeAvatarNodeId } from '@/modules/group-chat/agentAvatarIndex';
 import { isWindowsRoutingNode, mergeRoutingNodes } from '@/modules/group-chat/artifactRouting';
@@ -13,7 +13,12 @@ import {
   parseStructuredMentionId,
   resolveStructuredMentionBadges,
 } from '@/modules/group-chat/structuredMentions';
+import { setCurrentSelfPeerId } from '@/shared/nodeRouting';
 import type { GroupChannelSummary, GroupMemberRecord, GroupMessage } from '@/shared/types';
+
+beforeEach(() => {
+  setCurrentSelfPeerId('local');
+});
 
 test('findActiveMentionQuery supports multi-word spaced names while rejecting leading/double spaces and punctuation', () => {
   assert.deepEqual(findActiveMentionQuery('@', 1), { start: 0, end: 1, query: '' });
@@ -33,7 +38,7 @@ test('DM buildMentionCandidates emits agent:<nodeId>:<agentId> for sessionless a
     kind: 'dm',
     title: 'Win 新兵 1 号',
     participants: [
-      { key: 'user:local', kind: 'user', nodeId: 'local', label: '黄皮耗子' },
+      { key: 'user:global', kind: 'user', nodeId: 'local', label: '黄皮耗子' },
       {
         key: 'agent:node-win:win-new-1',
         kind: 'task',
@@ -48,7 +53,7 @@ test('DM buildMentionCandidates emits agent:<nodeId>:<agentId> for sessionless a
     ],
     createdAt: '2026-12-07T00:00:00.000Z',
     updatedAt: '2026-12-07T00:00:00.000Z',
-    lastMessageId: 0,
+    lastMessageSortKey: null,
     lastMessagePreview: '',
     lastMessageAt: null,
     lastSenderName: null,
@@ -94,7 +99,7 @@ test('structured mention parsing accepts canonical IDs and rejects legacy bare n
   assert.equal(isStructuredMentionId('node-win:proj-a:sess-1'), true);
   assert.equal(isStructuredMentionId('task:hub:_friday'), true);
   assert.equal(isStructuredMentionId('local:task-management'), true);
-  assert.equal(isStructuredMentionId('user:local'), true);
+  assert.equal(isStructuredMentionId('user:global'), true);
   assert.equal(isStructuredMentionId('all'), true);
 
   assert.equal(isStructuredMentionId('星期五'), false);
@@ -114,7 +119,7 @@ test('channelDisplay busy attribution matches strictly via structured message.me
     participants: [],
     createdAt: '2026-12-09T11:00:00.000Z',
     updatedAt: '2026-12-09T11:58:00.000Z',
-    lastMessageId: 10,
+    lastMessageSortKey: '0000000000010:0000:msg-10',
     lastMessagePreview: '@工程 1 号 帮我看下',
     lastMessageAt: '2026-12-09T11:58:00.000Z',
     lastSenderName: '老板',
@@ -144,7 +149,7 @@ test('channelDisplay busy attribution matches strictly via structured message.me
 
   // Raw hand-typed `@工程 1 号` with empty mentions must NOT attribute main group busy state.
   const rawOnlyMsg: GroupMessage = {
-    id: 10,
+    sortKey: '0000000000010:0000:msg-10',
     msgUid: 'u-10',
     channelId: 'group',
     senderType: 'user',
@@ -170,7 +175,8 @@ test('channelDisplay busy attribution matches strictly via structured message.me
   // Structured mention (`agent:local:eng-1`) accurately attributes main group busy state.
   const structuredMsg: GroupMessage = {
     ...rawOnlyMsg,
-    id: 11,
+    msgUid: 'msg-11',
+    sortKey: '0000000000011:0000:msg-11',
     mentions: ['agent:local:eng-1'],
   };
   const mapStructured = resolveBusyChannelByMember([mainGroup], [engMember], { group: [structuredMsg] }, now);
@@ -182,7 +188,7 @@ test('channelDisplay busy attribution matches strictly via structured message.me
 
   // Bubble badge resolver skips legacy bare names while resolving structured IDs with machine tags.
   const badges = resolveStructuredMentionBadges(
-    ['星期五', 'task-management', 'agent:local:eng-1', 'user:local', 'all'],
+    ['星期五', 'task-management', 'agent:local:eng-1', 'user:global', 'all'],
     {
       members: [engMember],
       nodes: [
@@ -195,26 +201,26 @@ test('channelDisplay busy attribution matches strictly via structured message.me
     badges.map((b) => ({ id: b.id, displayName: b.displayName, nodeTag: b.nodeTag })),
     [
       { id: 'agent:local:eng-1', displayName: '工程 1 号', nodeTag: 'MAC' },
-      { id: 'user:local', displayName: '你', nodeTag: null },
+      { id: 'user:global', displayName: '你', nodeTag: null },
       { id: 'all', displayName: '所有人', nodeTag: null },
     ],
   );
 
-  // `user:local` prefers concrete `userDisplayName` or user participant label, falling back to `你` on static placeholder `我`.
+  // `user:global` prefers concrete `userDisplayName` or user participant label, falling back to `你` on static placeholder `我`.
   assert.equal(
-    resolveStructuredMentionBadges(['user:local'], { userDisplayName: '黄皮耗子' })[0]?.displayName,
+    resolveStructuredMentionBadges(['user:global'], { userDisplayName: '黄皮耗子' })[0]?.displayName,
     '黄皮耗子',
   );
   assert.equal(
-    resolveStructuredMentionBadges(['user:local'], {
+    resolveStructuredMentionBadges(['user:global'], {
       userDisplayName: '我',
-      participants: [{ key: 'user:local', kind: 'user', nodeId: 'local', label: '黄皮耗子' }],
+      participants: [{ key: 'user:global', kind: 'user', nodeId: 'local', label: '黄皮耗子' }],
     })[0]?.displayName,
     '黄皮耗子',
   );
   assert.equal(
-    resolveStructuredMentionBadges(['user:local'], {
-      participants: [{ key: 'user:local', kind: 'user', nodeId: 'local', label: '我' }],
+    resolveStructuredMentionBadges(['user:global'], {
+      participants: [{ key: 'user:global', kind: 'user', nodeId: 'local', label: '我' }],
     })[0]?.displayName,
     '你',
   );

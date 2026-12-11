@@ -11,7 +11,10 @@ import {
   type TaskAgentRecord,
   type TaskProjectMemberRecord,
 } from '@/modules/tasks/utils/taskBoardApi';
+import { FRIDAY_SYNC_DELTA_EVENT, setCurrentSelfPeerId } from '@/shared/nodeRouting';
 import type { WorkbenchNodeInfo, WorkbenchTask } from '@/shared/types';
+
+const PEER_ALPHA = 'peer-e2e-alpha';
 
 const mockAuthenticatedFetch = vi.fn();
 const mockDeleteTask = vi.fn(async (_taskId: string, _nodeId?: string) => {});
@@ -23,16 +26,24 @@ const mockRefreshTasks = vi.fn(async () => {});
 let mockNodesState: WorkbenchNodeInfo[] = [];
 
 vi.mock('@/modules/nodes', () => ({
+  isNodeOnline: (node: { isLocal?: boolean; status?: string }) => Boolean(node?.isLocal || node?.status === 'online'),
   useNodes: () => ({
+    selfPeerId: PEER_ALPHA,
     nodes: mockNodesState,
     onlineNodes: mockNodesState.filter((node) => node.isLocal || node.status === 'online'),
-    activeNodeId: 'local',
+    activeNodeId: PEER_ALPHA,
     activeNode: mockNodesState[0] ?? null,
     setActiveNodeId: vi.fn(),
+    isLocalNodeId: (nodeId?: string | null) => !nodeId || nodeId === PEER_ALPHA,
+    isNodeOffline: (nodeId?: string | null) => {
+      if (!nodeId || nodeId === PEER_ALPHA) return false;
+      const matched = mockNodesState.find((node) => node.id === nodeId);
+      return Boolean(matched && !matched.isLocal && matched.status !== 'online');
+    },
     isLoading: false,
     refreshNodes: vi.fn(),
     getNodeLabel: (id?: string | null) =>
-      mockNodesState.find((node) => node.id === (id || 'local'))?.displayName || id || 'local',
+      mockNodesState.find((node) => node.id === (id || PEER_ALPHA))?.displayName || id || PEER_ALPHA,
   }),
 }));
 
@@ -169,6 +180,7 @@ const DEFAULT_WORKSPACE_ACTIONS = {
 };
 
 beforeEach(() => {
+  setCurrentSelfPeerId(PEER_ALPHA);
   mockAuthenticatedFetch.mockReset();
   mockDeleteTask.mockClear();
   mockUpdateTask.mockClear();
@@ -176,7 +188,7 @@ beforeEach(() => {
   mockCreateSubtask.mockClear();
   mockRefreshTasks.mockClear();
   mockNodesState = [
-    { id: 'local', name: 'Node A', displayName: 'MacBook A', status: 'online', isLocal: true, platform: 'darwin' },
+    { id: PEER_ALPHA, name: 'Node A', displayName: 'MacBook A', status: 'online', isLocal: true, platform: 'darwin' },
     { id: 'node-e2e-beta', name: 'Node B', displayName: 'Win 节点 B', status: 'online', isLocal: false, platform: 'win32' },
     { id: 'node-e2e-gamma', name: 'Node C', displayName: 'Linux 节点 C', status: 'online', isLocal: false, platform: 'linux' },
   ];
@@ -184,13 +196,13 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  setCurrentSelfPeerId('');
 });
 
-test('B01 + B02: TaskDetailDrawer routes delete and close/archive to activeNodeId even when raw task.nodeId is "local"', async () => {
-  const remoteTaskWithLocalTag = {
+test('B01 + B02: TaskDetailDrawer routes delete and close/archive to canonical activeNodeId without misrouting to local', async () => {
+  const remoteTask = {
     ...makeRemoteTask({ id: 'same-id-proj', title: 'B 节点同名项目' }),
-    // Simulates raw remote proxy payload where Node B reports nodeId: "local" from its own perspective.
-    nodeId: 'local',
+    nodeId: 'node-e2e-beta',
   } as ExtendedWorkbenchTask;
 
   mockAuthenticatedFetch.mockImplementation(async (url: string, init?: RequestInit) => {
@@ -200,7 +212,7 @@ test('B01 + B02: TaskDetailDrawer routes delete and close/archive to activeNodeI
     }
     if (url === '/api/nodes/node-e2e-beta/proxy/api/tasks/same-id-proj/close' && method === 'POST') {
       return jsonResponse({
-        task: { ...remoteTaskWithLocalTag, status: 'archived' },
+        task: { ...remoteTask, status: 'archived' },
         mode: 'archive_only',
         unboundMembers: [],
         notifyMembers: [],
@@ -216,7 +228,7 @@ test('B01 + B02: TaskDetailDrawer routes delete and close/archive to activeNodeI
   const onTaskClosed = vi.fn();
   render(
     <TaskDetailDrawer
-      task={remoteTaskWithLocalTag}
+      task={remoteTask}
       subtasks={[]}
       availableAgents={[]}
       availableRepos={[]}
@@ -251,7 +263,7 @@ test('B01 + B02: TaskDetailDrawer routes delete and close/archive to activeNodeI
   assert.ok(closeCall);
   assert.equal(closeCall[0], '/api/nodes/node-e2e-beta/proxy/api/tasks/same-id-proj/close');
 
-  // B01: 2-step delete must pass target nodeId = "node-e2e-beta", NEVER "local".
+  // B01: 2-step delete must pass target nodeId = "node-e2e-beta".
   fireEvent.click(within(screen.getByTestId('drawer-close-confirm')).getByRole('button', { name: '取消' }));
   fireEvent.click(screen.getByTestId('drawer-delete-task-btn'));
   fireEvent.click(screen.getByTestId('drawer-delete-confirm-btn'));
@@ -262,14 +274,14 @@ test('B01 + B02: TaskDetailDrawer routes delete and close/archive to activeNodeI
   assert.deepEqual(mockDeleteTask.mock.calls[0], ['same-id-proj', 'node-e2e-beta']);
 });
 
-test('B03 + B09 + B17: unbind passes agentNodeId query, duplicate peer 星期五 options show distinct machine labels, and subtask assignee sends composite nodeId + agentId', async () => {
-  const fridayA = makeAgent('_friday', 'local', '星期五', '总控', 'MacBook A');
+test('B03 + B09 + B17: unbind passes canonical agentNodeId query, duplicate peer 星期五 options show distinct machine labels, and subtask assignee sends composite nodeId + agentId', async () => {
+  const fridayA = makeAgent('_friday', PEER_ALPHA, '星期五', '总控', 'MacBook A');
   const fridayB = makeAgent('_friday', 'node-e2e-beta', '星期五', '总控', 'Win 节点 B');
   const fridayC = makeAgent('_friday', 'node-e2e-gamma', '星期五', '总控', 'Linux 节点 C');
 
   let liveMembers: TaskProjectMemberRecord[] = [
-    makeMember('cross-proj', 'local', fridayA, 'pm'),
-    makeMember('cross-proj', 'local', fridayB, 'member'),
+    makeMember('cross-proj', PEER_ALPHA, fridayA, 'pm'),
+    makeMember('cross-proj', PEER_ALPHA, fridayB, 'member'),
   ];
 
   const subtask = makeRemoteTask({
@@ -284,6 +296,7 @@ test('B03 + B09 + B17: unbind passes agentNodeId query, duplicate peer 星期五
   const project = makeRemoteTask({
     id: 'cross-proj',
     title: '跨机协同项目',
+    nodeId: PEER_ALPHA,
     members: liveMembers,
   });
 
@@ -314,7 +327,7 @@ test('B03 + B09 + B17: unbind passes agentNodeId query, duplicate peer 星期五
       availableAgents={[fridayA, fridayB, fridayC]}
       availableRepos={[]}
       workbenchRoot="/workbench"
-      activeNodeId="local"
+      activeNodeId={PEER_ALPHA}
       activeRepoDrawer={null}
       repoGitSummaries={{}}
       busySessionIds={new Set()}
@@ -332,7 +345,7 @@ test('B03 + B09 + B17: unbind passes agentNodeId query, duplicate peer 星期五
 
   // B09: Member rows distinguish duplicate 星期五 entries with node badges.
   await waitFor(() => {
-    assert.equal(screen.getByTestId('drawer-member-node-badge-local-_friday').textContent, 'MacBook A');
+    assert.equal(screen.getByTestId(`drawer-member-node-badge-${PEER_ALPHA}-_friday`).textContent, 'MacBook A');
     assert.equal(screen.getByTestId('drawer-member-node-badge-node-e2e-beta-_friday').textContent, 'Win 节点 B');
   });
 
@@ -400,34 +413,28 @@ test('B03 + B09 + B17: unbind passes agentNodeId query, duplicate peer 星期五
   await waitFor(() => {
     const remainingRows = screen.getAllByTestId('drawer-member-row-_friday');
     assert.equal(remainingRows.length, 1);
-    assert.equal(remainingRows[0]!.getAttribute('data-member-node-id'), 'local');
+    assert.equal(remainingRows[0]!.getAttribute('data-member-node-id'), PEER_ALPHA);
   });
 });
 
-test('B03 perspective: unbindTaskMember translates agentNodeId to target node perspective when targeting a remote project', async () => {
+test('v3 canonical peerId: unbindTaskMember sends canonical agentNodeId verbatim without perspective translation', async () => {
   mockAuthenticatedFetch.mockResolvedValue(jsonResponse({ removed: true, agentId: '_friday' }));
   await unbindTaskMember('remote-proj', '_friday', 'node-e2e-beta', 'node-e2e-beta');
   assert.equal(
     mockAuthenticatedFetch.mock.calls[0]![0],
-    '/api/nodes/node-e2e-beta/proxy/api/tasks/remote-proj/members/_friday?agentNodeId=local',
+    '/api/nodes/node-e2e-beta/proxy/api/tasks/remote-proj/members/_friday?agentNodeId=node-e2e-beta',
   );
 });
 
-test('B06 + B01 + B17 in TasksProvider: friday:tasks-updated refreshes remote snapshot, rewrites remote nodeId, and translates assigneeNodeId', async () => {
+test('v3 local-first mirror: TasksProvider hydrates from GET /api/tasks?scope=all, refreshes on sync_delta, and keeps canonical assigneeNodeId', async () => {
   let betaVersion = 1;
   const createdPayloads: Array<{ url: string; body: Record<string, unknown> }> = [];
+  const fetchedUrls: string[] = [];
 
   mockAuthenticatedFetch.mockImplementation(async (url: string, init?: RequestInit) => {
     const method = (init?.method ?? 'GET').toUpperCase();
-    if (url === '/api/tasks' && method === 'GET') {
-      return jsonResponse({
-        tasks: [],
-        availableRepos: [],
-        workbenchRoot: '/local/wb',
-        workbenchProjectId: 'wb-local',
-      });
-    }
-    if (url === '/api/nodes/node-e2e-beta/proxy/api/tasks' && method === 'GET') {
+    fetchedUrls.push(`${method} ${url}`);
+    if (url.startsWith('/api/tasks?scope=all') && method === 'GET') {
       const taskList: WorkbenchTask[] =
         betaVersion === 1
           ? []
@@ -446,24 +453,16 @@ test('B06 + B01 + B17 in TasksProvider: friday:tasks-updated refreshes remote sn
                 readmePath: '/beta/wb/tasks/live-beta-proj/README.md',
                 createdAt: '2026-12-10T00:00:00.000Z',
                 updatedAt: '2026-12-10T00:00:00.000Z',
-                nodeId: 'local',
+                nodeId: 'node-e2e-beta',
                 assigneeAgentId: '_friday',
-                assigneeNodeId: 'local',
+                assigneeNodeId: 'node-e2e-beta',
               } as unknown as WorkbenchTask,
             ];
       return jsonResponse({
         tasks: taskList,
         availableRepos: [],
-        workbenchRoot: '/beta/wb',
-        workbenchProjectId: 'wb-beta',
-      });
-    }
-    if (url === '/api/nodes/node-e2e-gamma/proxy/api/tasks' && method === 'GET') {
-      return jsonResponse({
-        tasks: [],
-        availableRepos: [],
-        workbenchRoot: '/gamma/wb',
-        workbenchProjectId: 'wb-gamma',
+        workbenchRoot: '/local/wb',
+        workbenchProjectId: 'wb-local',
       });
     }
     if (url === '/api/nodes/node-e2e-beta/proxy/api/tasks' && method === 'POST') {
@@ -484,7 +483,7 @@ test('B06 + B01 + B17 in TasksProvider: friday:tasks-updated refreshes remote sn
           readmePath: '/beta/wb/tasks/sub-created/README.md',
           createdAt: '2026-12-10T00:00:00.000Z',
           updatedAt: '2026-12-10T00:00:00.000Z',
-          nodeId: 'local',
+          nodeId: 'node-e2e-beta',
           assigneeAgentId: body.assigneeAgentId ?? null,
           assigneeNodeId: body.assigneeNodeId ?? null,
         },
@@ -522,21 +521,27 @@ test('B06 + B01 + B17 in TasksProvider: friday:tasks-updated refreshes remote sn
 
   await waitFor(() => {
     assert.ok(ctxHolder.current);
+    assert.ok(fetchedUrls.some((entry) => entry.startsWith('GET /api/tasks?scope=all')));
   });
 
-  // B06: Trigger cross-node `friday:tasks-updated` event for node-e2e-beta.
+  // Zero cross-node HTTP fan-out for initial task listing!
+  assert.equal(
+    fetchedUrls.some((entry) => entry.startsWith('GET /api/nodes/')),
+    false,
+  );
+
+  // Trigger sync_delta for tasks domain -> re-reads local SQLite mirror and shows remote peer's task immediately.
   betaVersion = 2;
   act(() => {
-    window.dispatchEvent(new CustomEvent('friday:tasks-updated', { detail: { nodeId: 'node-e2e-beta' } }));
+    window.dispatchEvent(new CustomEvent(FRIDAY_SYNC_DELTA_EVENT, { detail: { type: 'sync_delta', domains: ['task'], latestSeq: 5 } }));
   });
 
   const liveTaskEl = await screen.findByTestId('beta-task-live-beta-proj');
   assert.equal(liveTaskEl.textContent, '远端实时新建项目');
-  // B01 + B17: Remote task's raw `nodeId: "local"` and `assigneeNodeId: "local"` are rewritten to viewer perspective `node-e2e-beta`!
   assert.equal(liveTaskEl.getAttribute('data-node'), 'node-e2e-beta');
   assert.equal(liveTaskEl.getAttribute('data-assignee-node'), 'node-e2e-beta');
 
-  // B17: Creating a subtask on node-e2e-beta assigned to node-e2e-beta:_friday translates outbound assigneeNodeId to "local".
+  // Creating a subtask on node-e2e-beta sends canonical assigneeNodeId verbatim (zero perspective translation).
   await act(async () => {
     await ctxHolder.current!.createTask(
       {
@@ -552,5 +557,55 @@ test('B06 + B01 + B17 in TasksProvider: friday:tasks-updated refreshes remote sn
 
   assert.equal(createdPayloads.length, 1);
   assert.equal(createdPayloads[0]!.body.assigneeAgentId, '_friday');
-  assert.equal(createdPayloads[0]!.body.assigneeNodeId, 'local');
+  assert.equal(createdPayloads[0]!.body.assigneeNodeId, 'node-e2e-beta');
+});
+
+test('v3 offline read-only: TaskDetailDrawer displays offline banner, disables mutations, and skips remote member fetch when owner peer is offline', async () => {
+  mockNodesState = [
+    { id: PEER_ALPHA, name: 'Node A', displayName: 'MacBook A', status: 'online', isLocal: true, platform: 'darwin' },
+    { id: 'node-e2e-beta', name: 'Node B', displayName: 'Win 节点 B', status: 'offline', isLocal: false, platform: 'win32' },
+  ];
+
+  const offlineTask = makeRemoteTask({
+    id: 'offline-proj',
+    title: '离线节点只读项目',
+    nodeId: 'node-e2e-beta',
+    members: [
+      makeMember('offline-proj', 'node-e2e-beta', makeAgent('_friday', 'node-e2e-beta', '星期五', '总控', 'Win 节点 B'), 'pm'),
+    ],
+  });
+
+  render(
+    <TaskDetailDrawer
+      task={offlineTask}
+      subtasks={[]}
+      availableAgents={[]}
+      availableRepos={[]}
+      workbenchRoot=""
+      activeNodeId="node-e2e-beta"
+      activeRepoDrawer={null}
+      repoGitSummaries={{}}
+      busySessionIds={new Set()}
+      workspaceActions={DEFAULT_WORKSPACE_ACTIONS}
+      onClose={vi.fn()}
+      onSelectTask={vi.fn()}
+      onToggleRepoByName={vi.fn()}
+      onToggleRepoDrawer={vi.fn()}
+      onUpdateTask={mockUpdateTask}
+      onUpdateTaskStatus={mockUpdateTaskStatus}
+      onCreateSubtask={mockCreateSubtask}
+      onRefreshTasks={mockRefreshTasks}
+    />,
+  );
+
+  // Offline banner visible, cached mirror members rendered, and zero remote /api/nodes/.../members fetches issued.
+  assert.ok(screen.getByTestId('drawer-offline-readonly-banner'));
+  assert.ok(screen.getByTestId('drawer-member-row-_friday'));
+  assert.equal(
+    mockAuthenticatedFetch.mock.calls.some(([url]) => String(url).includes('/api/nodes/node-e2e-beta/')),
+    false,
+  );
+  // Write controls disabled when owner peer is offline.
+  assert.equal((screen.getByTestId('drawer-close-project-btn') as HTMLButtonElement).disabled, true);
+  assert.equal((screen.getByTestId('drawer-delete-task-btn') as HTMLButtonElement).disabled, true);
 });

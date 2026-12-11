@@ -10,11 +10,12 @@ import { getOrCreateNodeToken } from '@/modules/auth/index.js';
 import { resolveFridayDataDir } from '@/shared/data-dir.js';
 import { AppError } from '@/shared/utils.js';
 
-export const LOCAL_NODE_ID = 'local';
+const RESERVED_LOCAL_NODE_ID = 'local';
 
 export type StoredRemoteNode = {
+  /** Permanent peerId (identical to `peerId` in v3.0.0). */
   id: string;
-  peerId?: string;
+  peerId: string;
   name?: string;
   remoteHostname?: string;
   platform?: string;
@@ -26,8 +27,9 @@ export type StoredRemoteNode = {
 };
 
 export type PublicNodeInfo = {
+  /** Permanent peerId (identical to `peerId` in v3.0.0). */
   id: string;
-  peerId?: string;
+  peerId: string;
   name?: string;
   displayName: string;
   machineName?: string;
@@ -45,7 +47,7 @@ export type PublicNodeInfo = {
 };
 
 export type SelfPairingInfo = {
-  id: typeof LOCAL_NODE_ID;
+  id: string;
   peerId: string;
   machineName: string;
   hostname: string;
@@ -263,7 +265,7 @@ const PEER_ID_PATTERN = /^[a-zA-Z0-9._-]{3,64}$/;
 export function isValidPeerId(value: unknown): value is string {
   if (typeof value !== 'string') return false;
   const trimmed = value.trim();
-  return Boolean(trimmed && trimmed !== LOCAL_NODE_ID && trimmed !== 'hub' && PEER_ID_PATTERN.test(trimmed));
+  return Boolean(trimmed && trimmed !== RESERVED_LOCAL_NODE_ID && trimmed !== 'hub' && PEER_ID_PATTERN.test(trimmed));
 }
 
 function classifyIpv4Priority(address: string): number {
@@ -339,9 +341,10 @@ export function collectLocalLanUrls(options?: {
 }
 
 export function sanitizeRemoteNode(node: StoredRemoteNode, status: 'online' | 'offline'): PublicNodeInfo {
+  const peerId = node.peerId || node.id;
   return {
-    id: node.id,
-    ...(node.peerId ? { peerId: node.peerId } : {}),
+    id: peerId,
+    peerId,
     ...(node.name ? { name: node.name } : {}),
     ...(node.remoteHostname ? { remoteHostname: node.remoteHostname, machineName: node.remoteHostname } : {}),
     ...(node.platform ? { platform: node.platform } : {}),
@@ -653,7 +656,7 @@ function isValidStoredNode(candidate: unknown): candidate is StoredRemoteNode {
   const record = candidate as Record<string, unknown>;
   return typeof record.id === 'string'
     && record.id.trim().length > 0
-    && record.id !== LOCAL_NODE_ID
+    && record.id !== RESERVED_LOCAL_NODE_ID
     && typeof record.url === 'string'
     && typeof record.token === 'string';
 }
@@ -728,22 +731,25 @@ export function createNodesService(options: NodesServiceOptions = {}) {
       const nodes = Array.isArray(parsed.nodes)
         ? parsed.nodes
           .filter(isValidStoredNode)
-          .map((node) => ({
-            id: node.id.trim(),
-            ...(isValidPeerId(node.peerId) ? { peerId: node.peerId.trim() } : {}),
-            ...(typeof node.name === 'string' && node.name.trim() ? { name: node.name.trim() } : {}),
-            ...(typeof node.remoteHostname === 'string' && node.remoteHostname.trim()
-              ? { remoteHostname: node.remoteHostname.trim() }
-              : {}),
-            ...(typeof node.platform === 'string' && node.platform.trim()
-              ? { platform: node.platform.trim() }
-              : {}),
-            url: node.url.trim().replace(/\/+$/, ''),
-            token: node.token.trim(),
-            insecureTls: typeof node.insecureTls === 'boolean' ? node.insecureTls : true,
-            createdAt: typeof node.createdAt === 'string' ? node.createdAt : new Date().toISOString(),
-            updatedAt: typeof node.updatedAt === 'string' ? node.updatedAt : new Date().toISOString(),
-          }))
+          .map((node) => {
+            const peerId = (isValidPeerId(node.peerId) ? node.peerId.trim() : node.id.trim());
+            return {
+              id: peerId,
+              peerId,
+              ...(typeof node.name === 'string' && node.name.trim() ? { name: node.name.trim() } : {}),
+              ...(typeof node.remoteHostname === 'string' && node.remoteHostname.trim()
+                ? { remoteHostname: node.remoteHostname.trim() }
+                : {}),
+              ...(typeof node.platform === 'string' && node.platform.trim()
+                ? { platform: node.platform.trim() }
+                : {}),
+              url: node.url.trim().replace(/\/+$/, ''),
+              token: node.token.trim(),
+              insecureTls: typeof node.insecureTls === 'boolean' ? node.insecureTls : true,
+              createdAt: typeof node.createdAt === 'string' ? node.createdAt : new Date().toISOString(),
+              updatedAt: typeof node.updatedAt === 'string' ? node.updatedAt : new Date().toISOString(),
+            };
+          })
         : [];
       const payload: NodesFilePayload = {
         ...(selfId ? { selfId } : {}),
@@ -862,6 +868,10 @@ export function createNodesService(options: NodesServiceOptions = {}) {
   const peerHandshakeListeners = new Set<
     (node: StoredRemoteNode, status: 'online' | 'offline') => void
   >();
+  const unpairListeners = new Set<(peerId: string) => void>();
+  const selfNodeUpdatedListeners = new Set<
+    (info: { peerId: string; displayName: string; platform: string }) => void
+  >();
 
   function emitNodesChanged(nodes: StoredRemoteNode[]): void {
     const snapshot = nodes.map((node) => ({ ...node }));
@@ -904,8 +914,50 @@ export function createNodesService(options: NodesServiceOptions = {}) {
     }
   }
 
+  function emitNodeUnpaired(peerId: string): void {
+    for (const listener of [...unpairListeners]) {
+      try {
+        listener(peerId);
+      } catch (error) {
+        console.warn(
+          '[WARN] Nodes unpair listener failed:',
+          error instanceof Error ? error.message : String(error),
+        );
+      }
+    }
+  }
+
+  function emitSelfNodeUpdated(info: { peerId: string; displayName: string; platform: string }): void {
+    for (const listener of [...selfNodeUpdatedListeners]) {
+      try {
+        listener(info);
+      } catch (error) {
+        console.warn(
+          '[WARN] Self node updated listener failed:',
+          error instanceof Error ? error.message : String(error),
+        );
+      }
+    }
+  }
+
   function listStoredRemoteNodes(): StoredRemoteNode[] {
     return readStore().nodes.map((node) => ({ ...node }));
+  }
+
+  function listPairedPeerIds(): string[] {
+    return readStore().nodes.map((node) => node.peerId || node.id);
+  }
+
+  function isLocalPeerId(peerId: string | null | undefined): boolean {
+    if (typeof peerId !== 'string') return false;
+    return peerId.trim() === getSelfId();
+  }
+
+  function isPeerOnline(peerId: string): boolean {
+    const trimmed = peerId.trim();
+    if (!trimmed) return false;
+    if (trimmed === getSelfId()) return true;
+    return lastKnownStatus.get(trimmed) === 'online';
   }
 
   function onNodesChanged(listener: (nodes: StoredRemoteNode[]) => void): () => void {
@@ -931,15 +983,31 @@ export function createNodesService(options: NodesServiceOptions = {}) {
     };
   }
 
+  function onNodeUnpaired(listener: (peerId: string) => void): () => void {
+    unpairListeners.add(listener);
+    return () => {
+      unpairListeners.delete(listener);
+    };
+  }
+
+  function onSelfNodeUpdated(
+    listener: (info: { peerId: string; displayName: string; platform: string }) => void,
+  ): () => void {
+    selfNodeUpdatedListeners.add(listener);
+    return () => {
+      selfNodeUpdatedListeners.delete(listener);
+    };
+  }
+
   /**
-   * Updates the in-memory `lastKnownStatus` for a remote node (matching by either `node.id` or `node.peerId`)
+   * Updates the in-memory `lastKnownStatus` for a remote peer (strictly keyed by `peerId`)
    * and immediately emits `onNodeStatusChanged` whenever the status transitions.
    */
   function markNodeStatus(nodeId: string, status: 'online' | 'offline'): boolean {
     const trimmed = nodeId.trim();
-    if (!trimmed || trimmed === LOCAL_NODE_ID) return false;
+    if (!trimmed || trimmed === getSelfId()) return false;
     const matched = readStore().nodes.find((item) => item.id === trimmed || item.peerId === trimmed) ?? null;
-    const resolvedId = matched?.id ?? trimmed;
+    const resolvedId = matched?.peerId ?? matched?.id ?? trimmed;
     const previousStatus = lastKnownStatus.get(resolvedId);
     lastKnownStatus.set(resolvedId, status);
     if (previousStatus === status) {
@@ -947,7 +1015,7 @@ export function createNodesService(options: NodesServiceOptions = {}) {
     }
     emitNodeStatusChanged({
       nodeId: resolvedId,
-      ...(matched?.peerId ? { peerId: matched.peerId } : {}),
+      peerId: resolvedId,
       status,
       ...(previousStatus ? { previousStatus } : {}),
     });
@@ -955,11 +1023,12 @@ export function createNodesService(options: NodesServiceOptions = {}) {
   }
 
   function buildLocalNodeInfo(localName?: string): PublicNodeInfo {
+    const selfId = getSelfId();
     const machineName = resolveLocalMachineName();
     const customName = typeof localName === 'string' && localName.trim() ? localName.trim() : undefined;
     return {
-      id: LOCAL_NODE_ID,
-      peerId: getSelfId(),
+      id: selfId,
+      peerId: selfId,
       ...(customName ? { name: customName } : {}),
       displayName: customName || machineName,
       machineName,
@@ -973,7 +1042,7 @@ export function createNodesService(options: NodesServiceOptions = {}) {
 
   function getStoredNodeById(nodeId: string): StoredRemoteNode | null {
     const trimmed = nodeId.trim();
-    if (!trimmed || trimmed === LOCAL_NODE_ID) return null;
+    if (!trimmed || trimmed === getSelfId()) return null;
     return readStore().nodes.find((item) => item.id === trimmed || item.peerId === trimmed) ?? null;
   }
 
@@ -982,9 +1051,10 @@ export function createNodesService(options: NodesServiceOptions = {}) {
   }
 
   function getSelfPairingInfo(): SelfPairingInfo {
+    const selfId = getSelfId();
     return {
-      id: LOCAL_NODE_ID,
-      peerId: getSelfId(),
+      id: selfId,
+      peerId: selfId,
       machineName: resolveLocalMachineName(),
       hostname: os.hostname(),
       platform: resolveLocalPlatform(),
@@ -1055,7 +1125,6 @@ export function createNodesService(options: NodesServiceOptions = {}) {
           probeTimeoutMs,
         );
         const status: 'online' | 'offline' = probe.ok ? 'online' : 'offline';
-        markNodeStatus(node.id, status);
         const discoveredPeerId = probe.ok && isValidPeerId(probe.peerId) && probe.peerId !== getSelfId()
           ? probe.peerId.trim()
           : undefined;
@@ -1067,8 +1136,9 @@ export function createNodesService(options: NodesServiceOptions = {}) {
         if (discoveredPeerId && discoveredPeerId !== node.peerId) {
           changed = true;
           patch.peerId = discoveredPeerId;
-          effectiveNode = { ...effectiveNode, peerId: discoveredPeerId };
+          effectiveNode = { ...effectiveNode, id: discoveredPeerId, peerId: discoveredPeerId };
         }
+        markNodeStatus(effectiveNode.peerId || effectiveNode.id, status);
         if (discoveredHostname && discoveredHostname !== node.remoteHostname) {
           changed = true;
           patch.remoteHostname = discoveredHostname;
@@ -1103,11 +1173,12 @@ export function createNodesService(options: NodesServiceOptions = {}) {
           if (!patch || current.url !== patch.url) {
             return current;
           }
-          const nextPeerId = patch.peerId ?? current.peerId;
+          const nextPeerId = patch.peerId ?? current.peerId ?? current.id;
           const nextHostname = patch.remoteHostname ?? current.remoteHostname;
           const nextPlatform = patch.platform ?? current.platform;
           if (
-            nextPeerId === current.peerId
+            nextPeerId === current.id
+            && nextPeerId === current.peerId
             && nextHostname === current.remoteHostname
             && nextPlatform === current.platform
           ) {
@@ -1116,7 +1187,8 @@ export function createNodesService(options: NodesServiceOptions = {}) {
           latestChanged = true;
           return {
             ...current,
-            ...(nextPeerId ? { peerId: nextPeerId } : {}),
+            id: nextPeerId,
+            peerId: nextPeerId,
             ...(nextHostname ? { remoteHostname: nextHostname } : {}),
             ...(nextPlatform ? { platform: nextPlatform } : {}),
           };
@@ -1181,7 +1253,7 @@ export function createNodesService(options: NodesServiceOptions = {}) {
       saved = {
         ...existing,
         id: nextId,
-        ...(discoveredPeerId ? { peerId: discoveredPeerId } : {}),
+        peerId: nextId,
         ...(nextName ? { name: nextName } : {}),
         ...(discoveredHostname ? { remoteHostname: discoveredHostname } : {}),
         ...(discoveredPlatform ? { platform: discoveredPlatform } : {}),
@@ -1201,7 +1273,7 @@ export function createNodesService(options: NodesServiceOptions = {}) {
       const nextId = discoveredPeerId ?? `node-${crypto.randomBytes(6).toString('hex')}`;
       saved = {
         id: nextId,
-        ...(discoveredPeerId ? { peerId: discoveredPeerId } : {}),
+        peerId: nextId,
         ...(name ? { name } : {}),
         ...(discoveredHostname ? { remoteHostname: discoveredHostname } : {}),
         ...(discoveredPlatform ? { platform: discoveredPlatform } : {}),
@@ -1321,7 +1393,7 @@ export function createNodesService(options: NodesServiceOptions = {}) {
       const nextInsecureTls = probeOk ? insecureTls : existing.insecureTls;
       saved = {
         ...existing,
-        id: existing.id === rawPeerId ? existing.id : (existing.peerId ? existing.id : rawPeerId),
+        id: rawPeerId,
         peerId: rawPeerId,
         ...(nextName ? { name: nextName } : {}),
         ...(nextHostname ? { remoteHostname: nextHostname } : {}),
@@ -1471,7 +1543,8 @@ export function createNodesService(options: NodesServiceOptions = {}) {
 
   function updateNode(nodeId: string, patch: UpdateRemoteNodeInput): PublicNodeInfo {
     const store = readStore();
-    if (nodeId === LOCAL_NODE_ID) {
+    const selfId = getSelfId();
+    if (nodeId === selfId) {
       const nextLocalName = patch.name !== undefined
         ? (patch.name.trim() || undefined)
         : store.localName;
@@ -1481,10 +1554,16 @@ export function createNodesService(options: NodesServiceOptions = {}) {
         nodes: store.nodes,
       });
       emitNodesChanged(store.nodes);
-      return buildLocalNodeInfo(nextLocalName);
+      const localInfo = buildLocalNodeInfo(nextLocalName);
+      emitSelfNodeUpdated({
+        peerId: selfId,
+        displayName: localInfo.displayName,
+        platform: localInfo.platform ?? resolveLocalPlatform(),
+      });
+      return localInfo;
     }
 
-    const index = store.nodes.findIndex((item) => item.id === nodeId);
+    const index = store.nodes.findIndex((item) => item.id === nodeId || item.peerId === nodeId);
     if (index === -1) {
       throw new AppError(`Node "${nodeId}" not found`, { code: 'NODE_NOT_FOUND', statusCode: 404 });
     }
@@ -1532,18 +1611,22 @@ export function createNodesService(options: NodesServiceOptions = {}) {
     return sanitizeRemoteNode(updated, status);
   }
 
-  function deleteNode(nodeId: string): { deleted: true; id: string } {
+  function deleteNode(nodeId: string): { deleted: true; id: string; peerId: string } {
     const store = readStore();
-    const exists = store.nodes.some((item) => item.id === nodeId);
-    if (!exists) {
+    const target = store.nodes.find((item) => item.id === nodeId || item.peerId === nodeId);
+    if (!target) {
       throw new AppError(`Node "${nodeId}" not found`, { code: 'NODE_NOT_FOUND', statusCode: 404 });
     }
-    const nextNodes = store.nodes.filter((item) => item.id !== nodeId);
+    const targetPeerId = target.peerId || target.id;
+    const nextNodes = store.nodes.filter((item) => item.id !== target.id && item.peerId !== targetPeerId);
     writeStore({ ...store, nodes: nextNodes });
-    lastKnownStatus.delete(nodeId);
-    handshakedPeerSignature.delete(nodeId);
+    lastKnownStatus.delete(target.id);
+    lastKnownStatus.delete(targetPeerId);
+    handshakedPeerSignature.delete(target.id);
+    handshakedPeerSignature.delete(targetPeerId);
     emitNodesChanged(nextNodes);
-    return { deleted: true, id: nodeId };
+    emitNodeUnpaired(targetPeerId);
+    return { deleted: true, id: targetPeerId, peerId: targetPeerId };
   }
 
   async function testConnection(input: NodeTestInput): Promise<NodeProbeResult> {
@@ -1611,8 +1694,19 @@ export function createNodesService(options: NodesServiceOptions = {}) {
     return result;
   }
 
+  function getSelfDisplayName(): string {
+    const store = readStore();
+    return store.localName?.trim() || resolveLocalMachineName();
+  }
+
   return {
     getSelfId,
+    getSelfDisplayName,
+    getNodesFilePath: () => nodesFilePath,
+    getLocalPlatform: () => resolveLocalPlatform(),
+    isLocalPeerId,
+    isPeerOnline,
+    listPairedPeerIds,
     getLocalLanUrls,
     getLocalServerProtocol: () => serverProtocol,
     getLocalServerPort: () => serverPort,
@@ -1623,6 +1717,8 @@ export function createNodesService(options: NodesServiceOptions = {}) {
     onNodesChanged,
     onNodeStatusChanged,
     onPeerHandshake,
+    onNodeUnpaired,
+    onSelfNodeUpdated,
     getSelfPairingInfo,
     getStoredNodeById,
     createNode,

@@ -14,7 +14,7 @@ import {
 
 import type { useGroupChatOptional } from '@/modules/group-chat';
 import { api, readApiJson } from '@/shared/api';
-import { isRemoteNodeId, normalizeNodeId } from '@/shared/nodeRouting';
+import { isRemoteNode, normalizePeerId } from '@/shared/nodeRouting';
 import type { GroupChannelSummary, WorkbenchTask } from '@/shared/types';
 import {
   PixelBusyMatrix,
@@ -67,11 +67,11 @@ export async function openProjectGroupChatChannel(
   projectNodeId: string,
 ): Promise<void> {
   if (!groupChat) return;
-  const normalizedNode = normalizeNodeId(projectNodeId);
+  const normalizedNode = normalizePeerId(projectNodeId);
   const existing = (groupChat.channels ?? []).find(
     (ch) =>
       ch.projectId === projectId
-      && normalizeNodeId(ch.projectNodeId) === normalizedNode,
+      && normalizePeerId(ch.projectNodeId) === normalizedNode,
   );
   if (existing) {
     groupChat.openGroupChat(existing.id);
@@ -80,7 +80,7 @@ export async function openProjectGroupChatChannel(
 
   const response = await api.tasks.openProjectGroupChat(
     projectId,
-    isRemoteNodeId(normalizedNode) ? normalizedNode : undefined,
+    isRemoteNode(normalizedNode) ? normalizedNode : undefined,
   );
   const payload = await readApiJson<{ ok?: boolean; channel?: GroupChannelSummary }>(response);
   const channelId = payload.channel?.id?.trim();
@@ -101,7 +101,7 @@ export function buildProjectContextMenuItems(
   options: BuildProjectContextMenuOptions,
 ): ContextMenuItem[] {
   const { task, nodeId } = target;
-  const normalizedNode = normalizeNodeId(nodeId);
+  const normalizedNode = normalizePeerId(nodeId);
   const isArchived = target.isArchived ?? task.status === 'archived';
   const isOffline = Boolean(options.isNodeOffline);
   const hasTaskDir = Boolean(task.taskDir?.trim());
@@ -153,7 +153,7 @@ export function buildProjectContextMenuItems(
       id: 'open-group-chat',
       label: '进入项目群',
       icon: <MessageSquare className="h-3.5 w-3.5" />,
-      disabled: options.canOpenGroupChat === false || isOffline,
+      disabled: options.canOpenGroupChat === false,
       onSelect: () => options.onOpenGroupChat(task, normalizedNode),
     },
     {

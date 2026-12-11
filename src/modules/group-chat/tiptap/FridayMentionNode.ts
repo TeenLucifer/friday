@@ -5,7 +5,7 @@ import {
   FRIDAY_MENTION_NODE_NAME,
   type FridayMentionAttrs,
 } from '@/modules/group-chat/tiptap/composerDocCodec';
-import { LOCAL_NODE_ID } from '@/shared/nodeRouting';
+import { getCurrentSelfPeerId } from '@/shared/nodeRouting';
 
 function parseNullableNumberAttr(raw: string | null): number | null {
   if (!raw) return null;
@@ -104,8 +104,8 @@ export const FridayMentionNode = Mention.extend({
           attributes.nodeTag ? { 'data-node-tag': String(attributes.nodeTag) } : {},
       },
       nodeId: {
-        default: LOCAL_NODE_ID,
-        parseHTML: (element: HTMLElement) => element.getAttribute('data-node-id') || LOCAL_NODE_ID,
+        default: '',
+        parseHTML: (element: HTMLElement) => element.getAttribute('data-node-id') || getCurrentSelfPeerId(),
         renderHTML: (attributes: Record<string, unknown>) =>
           attributes.nodeId ? { 'data-node-id': String(attributes.nodeId) } : {},
       },

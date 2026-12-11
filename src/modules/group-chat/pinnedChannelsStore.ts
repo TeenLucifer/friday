@@ -1,6 +1,6 @@
 import { useCallback, useMemo, useSyncExternalStore } from 'react';
 
-export const PINNED_CHANNELS_STORAGE_KEY = 'friday.groupChat.pinnedChannels.v1';
+export const PINNED_CHANNELS_STORAGE_KEY = 'friday.v3.groupChat.pinnedChannels';
 
 const EMPTY_PINNED_IDS: readonly string[] = Object.freeze([]);
 const listeners = new Set<() => void>();

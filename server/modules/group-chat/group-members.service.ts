@@ -12,10 +12,7 @@ import {
   OWNER_DISPLAY_NAME,
   OWNER_TASK_ID,
 } from '@/modules/group-chat/channel-addressing.js';
-import {
-  normalizeValidPokemonId,
-  type RemoteAvatarCache,
-} from '@/modules/group-chat/remote-avatar-cache.js';
+import type { SyncService } from '@/modules/sync/index.js';
 import type { TasksService, WorkbenchTaskRecord } from '@/modules/tasks/index.js';
 import type {
   listAllManagedPtySnapshots,
@@ -64,13 +61,19 @@ export type GroupMembersServiceDependencies = {
   tasksService?: Pick<TasksService, 'readTask'> & Partial<Pick<TasksService, 'listTasksPayload' | 'updateTask'>>;
   agentsRepository?: Pick<WorkbenchAgentsRepository, 'listAgents'>
     & Partial<Pick<WorkbenchAgentsRepository, 'listAgentProjectsMap'>>;
-  avatarCache: RemoteAvatarCache;
+  syncService?: SyncService;
   getNodeId: () => string;
   getNodeName: () => string;
   listTaskPtySnapshots: typeof listManagedPtySnapshotsForTask;
   listAllPtySnapshots: typeof listAllManagedPtySnapshots;
   initialRemoteMembersQuerier?: RemoteMembersQuerier | null;
 };
+
+function normalizeValidPokemonId(value: unknown): number | null {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= 1025
+    ? value
+    : null;
+}
 
 /**
  * Aggregates local & cross-node group members, task/session projections, live PTY states,
@@ -80,7 +83,7 @@ export function createGroupMembersService(dependencies: GroupMembersServiceDepen
   const {
     repository,
     tasksService,
-    avatarCache,
+    syncService,
     getNodeId,
     getNodeName,
     listTaskPtySnapshots,
@@ -134,7 +137,6 @@ export function createGroupMembersService(dependencies: GroupMembersServiceDepen
       taskById.set(task.id, task);
     }
 
-    const avatarLookup = avatarCache.buildAgentAvatarLookup();
     let localAgents: ReturnType<WorkbenchAgentsRepository['listAgents']> = [];
     const archivedSessionIds = new Set<string>();
     const archivedAgentIds = new Set<string>();
@@ -373,7 +375,9 @@ export function createGroupMembersService(dependencies: GroupMembersServiceDepen
           const sidLower = sid.toLowerCase();
           if (coveredSessionIdsLower.has(sidLower) || archivedSessionIds.has(sidLower)) continue;
         }
-        const agentMeta = avatarCache.resolveAgentMeta({ sessionId: sid, taskId }, avatarLookup);
+        const agentMeta = localAgents.find((a) =>
+          (sid && a.sessionId?.trim().toLowerCase() === sid.toLowerCase()) || a.id === taskId,
+        );
         const resolvedAgentId = explicitAgentId || agentMeta?.id || null;
         if (resolvedAgentId && (archivedAgentIds.has(resolvedAgentId) || emittedAgentIds.has(resolvedAgentId))) {
           continue;
@@ -464,20 +468,17 @@ export function createGroupMembersService(dependencies: GroupMembersServiceDepen
     const allUnassigned: GroupUnassignedTaskRecord[] = [...local.unassignedTasks];
 
     if (scope === 'all' && remoteMembersQuerier) {
-      const [remoteOutcomes] = await Promise.all([
-        remoteMembersQuerier({
-          includeDone,
-          timeoutMs: options.timeoutMs,
-        }),
-        avatarCache.refreshRemoteAgentAvatars({ timeoutMs: options.timeoutMs }),
-      ]);
+      const remoteOutcomes = await remoteMembersQuerier({
+        includeDone,
+        timeoutMs: options.timeoutMs,
+      });
 
-      for (const outcome of remoteOutcomes) {
-        if (outcome.reachable && outcome.members.length > 0) {
-          avatarCache.recordRemoteMembersIntoAvatarCache(outcome.nodeId, outcome.members);
+      const replicatedByKey = new Map<string, ReturnType<SyncService['repository']['listReplicatedAgents']>[number]>();
+      if (syncService) {
+        for (const rep of syncService.repository.listReplicatedAgents({ includeArchived: false })) {
+          replicatedByKey.set(`${rep.ownerPeerId}\0${rep.agentId}`, rep);
         }
       }
-      const remoteAvatarLookup = avatarCache.buildAgentAvatarLookup();
 
       for (const outcome of remoteOutcomes) {
         nodes.push({
@@ -489,25 +490,59 @@ export function createGroupMembersService(dependencies: GroupMembersServiceDepen
           ...(outcome.error ? { error: outcome.error } : {}),
         });
 
-        if (!outcome.reachable) continue;
+        if (!outcome.reachable) {
+          // Offline paired peer: surface its replicated agents with live runtime zeroed (`alive: false, busy: false, state: 'unknown'`).
+          if (syncService) {
+            const offlineAgents = syncService.repository.listReplicatedAgents({
+              ownerPeerIds: [outcome.nodeId],
+              includeArchived: false,
+            });
+            for (const rep of offlineAgents) {
+              const role: GroupMemberRole = isCoordinatorAgentId(rep.agentId, { role: rep.role }) ? 'owner' : 'member';
+              const taskId = role === 'owner' ? OWNER_TASK_ID : rep.agentId;
+              const memberId = buildGroupMemberId({
+                nodeId: rep.ownerPeerId,
+                taskId,
+                sessionId: rep.boundSessionId,
+              });
+              allMembers.push({
+                memberId,
+                nodeId: rep.ownerPeerId,
+                nodeName: outcome.nodeName,
+                taskId,
+                taskTitle: rep.name,
+                taskStatus: 'in_progress',
+                repos: [],
+                sessionId: rep.boundSessionId,
+                provider: rep.provider,
+                sessionLabel: rep.name,
+                agentId: rep.agentId,
+                mentionId: buildAgentParticipantKey(rep.ownerPeerId, rep.agentId),
+                ...(rep.avatarPokemonId !== null ? { avatarPokemonId: rep.avatarPokemonId } : {}),
+                role,
+                mentionHandle: buildGroupMentionHandle(taskId),
+                alive: false,
+                busy: false,
+                state: 'unknown',
+                lastMessageAt: null,
+                messageCount: 0,
+              });
+            }
+          }
+          continue;
+        }
 
         for (const member of outcome.members) {
           const normalizedNodeId = outcome.nodeId;
           const normalizedNodeName = outcome.nodeName || member.nodeName;
-          const remoteMeta = avatarCache.resolveAgentMeta(
-            {
-              nodeId: normalizedNodeId,
-              agentId: member.agentId,
-              sessionId: member.sessionId,
-              taskId: member.taskId,
-            },
-            remoteAvatarLookup,
-          );
-          const effectiveAgentId = member.agentId?.trim() || remoteMeta?.id || null;
+          const rep = member.agentId
+            ? replicatedByKey.get(`${normalizedNodeId}\0${member.agentId.trim()}`)
+            : undefined;
+          const effectiveAgentId = member.agentId?.trim() || rep?.agentId || null;
           const existingAvatar = normalizeValidPokemonId(
             (member as GroupMemberRecord & { avatarPokemonId?: number | null }).avatarPokemonId,
           );
-          const effectiveAvatar = normalizeValidPokemonId(remoteMeta?.avatarPokemonId) ?? existingAvatar;
+          const effectiveAvatar = normalizeValidPokemonId(rep?.avatarPokemonId) ?? existingAvatar;
           const memberId = buildGroupMemberId({
             nodeId: normalizedNodeId,
             taskId: member.taskId,
@@ -518,7 +553,7 @@ export function createGroupMembersService(dependencies: GroupMembersServiceDepen
             ...member,
             nodeId: normalizedNodeId,
             nodeName: normalizedNodeName,
-            ...(remoteMeta?.name?.trim() ? { sessionLabel: remoteMeta.name.trim() } : {}),
+            ...(rep?.name?.trim() ? { sessionLabel: rep.name.trim() } : {}),
             ...(effectiveAgentId ? { agentId: effectiveAgentId } : {}),
             mentionId: resolveMemberMentionId({
               nodeId: normalizedNodeId,
@@ -540,8 +575,6 @@ export function createGroupMembersService(dependencies: GroupMembersServiceDepen
           });
         }
       }
-    } else if (scope === 'all') {
-      await avatarCache.refreshRemoteAgentAvatars({ timeoutMs: options.timeoutMs });
     }
 
     return {

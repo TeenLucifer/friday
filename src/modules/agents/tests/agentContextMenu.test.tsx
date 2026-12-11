@@ -213,11 +213,15 @@ test('buildAgentContextMenuItems enforces active/archived items, coordinator del
 
   const winAgent = mockAgentsList[1]!;
   const offlineItems = buildAgentContextMenuItems(winAgent, { ...baseHandlers, isNodeOffline: true });
-  for (const id of ['open-terminal', 'start-dm', 'open-workspace', 'reset-session', 'archive-agent', 'delete-agent']) {
+  for (const id of ['open-terminal', 'open-workspace', 'reset-session', 'archive-agent', 'delete-agent']) {
     const item = offlineItems.find((entry) => entry.id === id);
     assert.ok(item && item.type !== 'separator' && item.type !== 'label', `Expected item ${id}`);
     assert.equal(item.disabled, true, `Expected ${id} disabled when node is offline`);
   }
+  const offlineDmItem = offlineItems.find((entry) => entry.id === 'start-dm');
+  assert.ok(offlineDmItem && offlineDmItem.type !== 'separator' && offlineDmItem.type !== 'label');
+  assert.equal(Boolean(offlineDmItem.disabled), false, 'Expected start-dm enabled for read-only DM history when offline');
+  assert.equal(offlineDmItem.label, '查看私聊历史（离线只读）');
 
   const archivedWorker = mockAgentsList[2]!;
   const archivedItems = buildAgentContextMenuItems(archivedWorker, baseHandlers);

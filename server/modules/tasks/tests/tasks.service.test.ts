@@ -16,6 +16,7 @@ import {
   GROUP_CHANNELS_TABLE_SCHEMA_SQL,
   GROUP_CURSORS_TABLE_SCHEMA_SQL,
   GROUP_MESSAGES_TABLE_SCHEMA_SQL,
+  SYNC_V3_TABLES_SCHEMA_SQL,
   WORKBENCH_AGENTS_TABLES_SCHEMA_SQL,
   WORKBENCH_TASKS_TABLES_SCHEMA_SQL,
 } from '@/modules/database/index.js';
@@ -35,6 +36,7 @@ function createMemoryTasksRepo() {
   db.exec('PRAGMA foreign_keys = ON;');
   db.exec(WORKBENCH_TASKS_TABLES_SCHEMA_SQL);
   db.exec(WORKBENCH_AGENTS_TABLES_SCHEMA_SQL);
+  db.exec(SYNC_V3_TABLES_SCHEMA_SQL);
   return {
     db,
     repository: createWorkbenchTasksRepository(() => db),
@@ -707,12 +709,12 @@ test('POST /api/tasks/:taskId/group-chat creates and reuses global immutable pro
     assert.equal(firstJson.ok, true);
     assert.equal(firstJson.created, true);
     assert.match(firstJson.channel.id, /^project:[0-9a-f-]{36}$/i);
-    assert.equal(firstJson.channel.projectNodeId, 'local');
+    assert.equal(firstJson.channel.projectNodeId, 'node-self');
     assert.equal(firstJson.channel.projectId, 'proj-room');
     assert.equal(firstJson.channel.kind, 'group');
     assert.equal(firstJson.channel.title, '自动驾驶重构 · 项目群');
     assert.equal(firstJson.channel.participants.length, 3);
-    assert.ok(firstJson.channel.participants.some((p) => p.key === 'user:local'));
+    assert.ok(firstJson.channel.participants.some((p) => p.key === 'user:global'));
     assert.ok(firstJson.channel.participants.some((p) => p.agentId === 'friday-high' && p.memberRole === 'pm' && p.taskId === '_friday'));
     assert.ok(firstJson.channel.participants.some((p) => p.agentId === 'be-dev' && p.memberRole === 'dev'));
 
@@ -751,11 +753,12 @@ test('Project group chat auto-lifecycle: create with members, bind/unbind (REST 
   });
 
   const wsFrames: Array<Record<string, unknown>> = [];
-  groupService.attachWebSocketClient({
+  groupService.handleWebSocketConnection({
     readyState: 1,
     send: (payload: string) => {
       wsFrames.push(JSON.parse(payload) as Record<string, unknown>);
     },
+    on: () => undefined,
   });
 
   const tasksService = createTasksService({
@@ -824,10 +827,10 @@ test('Project group chat auto-lifecycle: create with members, bind/unbind (REST 
     });
     assert.equal(createRes.status, 201);
 
-    const autoChannel = groupRepository.findProjectChannel('local', 'proj-auto');
+    const autoChannel = groupRepository.findProjectChannel('node-self', 'proj-auto');
     assert.ok(autoChannel);
     assert.match(autoChannel.id, /^project:[0-9a-f-]{36}$/i);
-    assert.equal(autoChannel.projectNodeId, 'local');
+    assert.equal(autoChannel.projectNodeId, 'node-self');
     assert.equal(autoChannel.projectId, 'proj-auto');
     assert.equal(autoChannel.title, '自动建群项目 · 项目群');
     assert.equal(autoChannel.participants.length, 2);
@@ -842,8 +845,8 @@ test('Project group chat auto-lifecycle: create with members, bind/unbind (REST 
     // 2. Creating a subtask or a memberless project does NOT create a project group yet.
     await tasksService.createTask({ id: 'sub-no-group', title: '子任务不建群', parentId: 'proj-auto' });
     await tasksService.createTask({ id: 'proj-empty', title: '空成员项目' });
-    assert.equal(groupRepository.findProjectChannel('local', 'sub-no-group'), null);
-    assert.equal(groupRepository.findProjectChannel('local', 'proj-empty'), null);
+    assert.equal(groupRepository.findProjectChannel('node-self', 'sub-no-group'), null);
+    assert.equal(groupRepository.findProjectChannel('node-self', 'proj-empty'), null);
 
     // 3. Binding first member to `proj-empty` via REST auto-creates its project group and posts join notice.
     const bindFirstRes = await fetch(`${server.baseUrl}/api/tasks/proj-empty/members`, {
@@ -852,7 +855,7 @@ test('Project group chat auto-lifecycle: create with members, bind/unbind (REST 
       body: JSON.stringify({ agentId: 'fe-dev', memberRole: 'dev' }),
     });
     assert.equal(bindFirstRes.status, 201);
-    const emptyProjChannel = groupRepository.findProjectChannel('local', 'proj-empty');
+    const emptyProjChannel = groupRepository.findProjectChannel('node-self', 'proj-empty');
     assert.ok(emptyProjChannel);
     assert.ok(emptyProjChannel.participants.some((p) => p.agentId === 'fe-dev'));
     const emptyMsgs = groupRepository.listMessages({ channelId: emptyProjChannel.id }).messages;
@@ -897,7 +900,7 @@ test('Project group chat auto-lifecycle: create with members, bind/unbind (REST 
     assert.equal(closeRes.status, 200);
     const afterClose = groupRepository.getChannelById(autoChannel.id)!;
     assert.equal(afterClose.participants.length, 1);
-    assert.equal(afterClose.participants[0].key, 'user:local');
+    assert.equal(afterClose.participants[0].key, 'user:global');
     const msgsAfterClose = groupRepository.listMessages({ channelId: autoChannel.id }).messages;
     assert.ok(msgsAfterClose.some((m) => m.content === '历史聊天记录必须完整保留'));
     assert.ok(msgsAfterClose.some((m) => m.senderType === 'system' && m.content.includes('结项归档')));
@@ -907,7 +910,6 @@ test('Project group chat auto-lifecycle: create with members, bind/unbind (REST 
     const nowIso = new Date().toISOString();
     tasksRepository.createTask({
       id: 'proj-legacy-active',
-      nodeId: 'local',
       title: '存量活跃项目',
       status: 'in_progress',
       priority: 'medium',
@@ -916,15 +918,12 @@ test('Project group chat auto-lifecycle: create with members, bind/unbind (REST 
       updatedAt: nowIso,
     });
     agentsRepository.bindProjectMember({
-      projectNodeId: 'local',
       projectId: 'proj-legacy-active',
       agentId: 'qa-dev',
-      agentNodeId: 'local',
       memberRole: 'qa',
     });
     tasksRepository.createTask({
       id: 'proj-legacy-archived',
-      nodeId: 'local',
       title: '存量已归档项目',
       status: 'archived',
       priority: 'low',
@@ -933,19 +932,17 @@ test('Project group chat auto-lifecycle: create with members, bind/unbind (REST 
       updatedAt: nowIso,
     });
     agentsRepository.bindProjectMember({
-      projectNodeId: 'local',
       projectId: 'proj-legacy-archived',
       agentId: 'qa-dev',
-      agentNodeId: 'local',
       memberRole: 'qa',
     });
 
     const firstBackfill = await tasksService.backfillActiveProjectGroupChats();
-    const legacyChannel = groupRepository.findProjectChannel('local', 'proj-legacy-active');
+    const legacyChannel = groupRepository.findProjectChannel('node-self', 'proj-legacy-active');
     assert.ok(legacyChannel);
     assert.ok(firstBackfill.createdChannels.includes(legacyChannel.id));
-    assert.equal(groupRepository.findProjectChannel('local', 'proj-legacy-archived'), null);
-    assert.equal(groupRepository.findProjectChannel('local', '_friday'), null);
+    assert.equal(groupRepository.findProjectChannel('node-self', 'proj-legacy-archived'), null);
+    assert.equal(groupRepository.findProjectChannel('node-self', '_friday'), null);
     assert.ok(legacyChannel.participants.some((p) => p.agentId === 'qa-dev'));
     // Backfill MUST be completely silent (zero spam messages).
     assert.equal(groupRepository.listMessages({ channelId: legacyChannel.id }).messages.length, 0);
@@ -991,11 +988,12 @@ test('Custom avatars: PATCH /api/tasks/:id & PATCH /api/group/channels/:channelI
     listAllPtySnapshots: () => [],
   });
   groupServiceRef = groupService;
-  groupService.attachWebSocketClient({
+  groupService.handleWebSocketConnection({
     readyState: 1,
     send: (payload: string) => {
       wsFrames.push(JSON.parse(payload) as Record<string, unknown>);
     },
+    on: () => undefined,
   });
 
   const agentsService = createAgentsService({
@@ -1004,15 +1002,6 @@ test('Custom avatars: PATCH /api/tasks/:id & PATCH /api/group/channels/:channelI
     tasksRepository,
     broadcast: () => undefined,
     listAllPtySnapshots: () => [],
-    getOnAgentUpdated: () => (updated) => {
-      groupService.syncAgentAvatarInChannels({
-        agentId: updated.id,
-        agentNodeId: updated.nodeId,
-        sessionId: updated.sessionId,
-        avatarPokemonId: updated.avatarPokemonId,
-        name: updated.name,
-      });
-    },
   });
 
   // Mount `/api/tasks`, `/api/agents`, and `/api/group` on a single test Express server.
@@ -1068,7 +1057,7 @@ test('Custom avatars: PATCH /api/tasks/:id & PATCH /api/group/channels/:channelI
     // 1. Auto-created project group carries project's initial `avatar` and member's `avatarPokemonId`.
     const initialChannel = groupService
       .listChannels()
-      .channels.find((ch) => ch.projectNodeId === 'local' && ch.projectId === 'proj-avatar');
+      .channels.find((ch) => ch.projectNodeId === 'node-self' && ch.projectId === 'proj-avatar');
     assert.ok(initialChannel);
     const projAvatarChannelId = initialChannel.id;
     assert.match(projAvatarChannelId, /^project:[0-9a-f-]{36}$/i);
@@ -1238,7 +1227,7 @@ test('Custom avatars: PATCH /api/tasks/:id & PATCH /api/group/channels/:channelI
     const lockedPatchJson = (await lockedPatchRes.json()) as { code?: string };
     assert.equal(lockedPatchJson.code, 'AVATAR_LOCKED');
 
-    agentsRepository.recordSessionTokens('fe-avatar', 'sess-fe-avatar', 41_000_000, 'local');
+    agentsRepository.recordSessionTokens('fe-avatar', 'sess-fe-avatar', 41_000_000);
     wsFrames.length = 0;
     const evolveAgentRes = await fetch(`${baseUrl}/api/agents/fe-avatar/evolve`, {
       method: 'POST',
@@ -1260,7 +1249,6 @@ test('Custom avatars: PATCH /api/tasks/:id & PATCH /api/group/channels/:channelI
     const updatedDmChannel = channelsAfterAgentUpdate.find((ch) => ch.id === dmCreated.channel.id);
     assert.equal(updatedProjChannel?.participants.find((p) => p.agentId === 'fe-avatar')?.avatarPokemonId, 5);
     assert.equal(updatedDmChannel?.participants.find((p) => p.sessionId === 'sess-fe-avatar')?.avatarPokemonId, 5);
-    assert.ok(wsFrames.filter((f) => f.type === 'group_chat.channel').length >= 2);
 
     const membersAfter = await groupService.listMembers({ scope: 'local' });
     assert.equal(
@@ -1272,7 +1260,6 @@ test('Custom avatars: PATCH /api/tasks/:id & PATCH /api/group/channels/:channelI
     const nowIso = new Date().toISOString();
     tasksRepository.createTask({
       id: 'proj-backfill-avatar',
-      nodeId: 'local',
       title: '回填带头像项目',
       status: 'in_progress',
       priority: 'medium',
@@ -1282,14 +1269,12 @@ test('Custom avatars: PATCH /api/tasks/:id & PATCH /api/group/channels/:channelI
       updatedAt: nowIso,
     });
     agentsRepository.bindProjectMember({
-      projectNodeId: 'local',
       projectId: 'proj-backfill-avatar',
       agentId: 'fe-avatar',
-      agentNodeId: 'local',
       memberRole: 'dev',
     });
     const backfillRes = await tasksService.backfillActiveProjectGroupChats();
-    const backfilledChannel = groupRepository.findProjectChannel('local', 'proj-backfill-avatar');
+    const backfilledChannel = groupRepository.findProjectChannel('node-self', 'proj-backfill-avatar');
     assert.ok(backfilledChannel);
     assert.ok(backfillRes.createdChannels.includes(backfilledChannel.id));
     assert.equal(backfilledChannel.avatar, 'ball:great');
@@ -1322,6 +1307,7 @@ test('bindTaskMember triggers onProjectMemberNewlyBound ONLY for newly bound act
     ensureWorkbenchProject: () => 'proj-root',
     resolveRepoProjectId: () => null,
     listAllPtySnapshots: () => [],
+    getFindProjectChannelId: () => (_nodeId, projectId) => `project:11111111-1111-4111-8111-${projectId.padEnd(12, '0').slice(0, 12)}`,
     getOnProjectMemberNewlyBound: () => (payload) => {
       onboardingCalls.push(payload);
     },
@@ -1354,7 +1340,7 @@ test('bindTaskMember triggers onProjectMemberNewlyBound ONLY for newly bound act
     assert.equal(onboardingCalls.length, 1);
     assert.equal(onboardingCalls[0].projectId, 'proj-onboard');
     assert.equal(onboardingCalls[0].projectTitle, 'ADAS 入组测试项目');
-    assert.equal(onboardingCalls[0].projectChannelId, 'project:local:proj-onboard');
+    assert.equal(onboardingCalls[0].projectChannelId, 'project:11111111-1111-4111-8111-proj-onboard');
     assert.equal(onboardingCalls[0].agentId, 'adas-pm');
     assert.deepEqual(onboardingCalls[0].repos, ['adas-core']);
 
@@ -1408,7 +1394,7 @@ test('Plan A: subtasks reuse parent project taskDir without creating standalone 
     const standaloneSubDir = path.join(root, 'tasks', 'sub-no-dir');
     assert.equal(fs.existsSync(standaloneSubDir), false, 'subtask must NOT create a standalone folder under tasks/');
     assert.equal(subtask.taskDir, parentDir);
-    assert.equal(repository.getTask('sub-no-dir', 'local')?.taskDir, parentDir);
+    assert.equal(repository.getTask('sub-no-dir')?.taskDir, parentDir);
     assert.ok(subtask.files.some((f) => f.relativePath === 'README.md'));
 
     // 3. Legacy subtask in DB pointing to a non-existent `tasks/<legacySubId>` falls back to parent `taskDir` on read & heals on update.
@@ -1417,7 +1403,6 @@ test('Plan A: subtasks reuse parent project taskDir without creating standalone 
     assert.equal(fs.existsSync(missingLegacySubDir), false);
     repository.createTask({
       id: 'legacy-deleted-shell',
-      nodeId: 'local',
       title: '旧空壳子任务',
       parentId: 'parent-proj',
       status: 'in_progress',
@@ -1434,7 +1419,7 @@ test('Plan A: subtasks reuse parent project taskDir without creating standalone 
 
     const updatedLegacy = await service.updateTask('legacy-deleted-shell', { status: 'done' });
     assert.equal(updatedLegacy.taskDir, parentDir);
-    assert.equal(repository.getTask('legacy-deleted-shell', 'local')?.taskDir, parentDir);
+    assert.equal(repository.getTask('legacy-deleted-shell')?.taskDir, parentDir);
 
     // 4. Deleting subtasks MUST NEVER delete or modify the parent project directory or its files.
     const delSub1 = await service.deleteTask('sub-no-dir');
@@ -1463,21 +1448,20 @@ test('normalizes self remote agentNodeId (assignedNodeIdOnHub, selfPeerId & self
   const { db, repository, agentsRepository } = createMemoryTasksRepo();
   let selfRemoteNodeId: string | null = 'node-63b0110dc139';
   const selfPeerId = 'peer-self-win-001';
-  const selfAliases = new Set<string>(['node-alias-c']);
   const syncedGroupInputs: Array<{ projectId: string; members: Array<{ agentId: string; agentNodeId?: string }> }> = [];
   const newlyBoundPayloads: Array<{ agentId: string; agentNodeId: string }> = [];
 
   const service = createTasksService({
     workbenchRoot: root,
+    nodeId: selfPeerId,
     repository,
     agentsRepository,
     broadcast: () => undefined,
     ensureWorkbenchProject: () => 'proj-root',
     resolveRepoProjectId: () => null,
     listAllPtySnapshots: () => [],
-    getSelfRemoteNodeId: () => selfRemoteNodeId,
     getSelfPeerId: () => selfPeerId,
-    getSelfNodeAliases: () => selfAliases,
+    getFindProjectChannelId: () => (_nodeId, projectId) => `project:11111111-1111-4111-8111-${projectId.padEnd(12, '0').slice(0, 12)}`,
     getSyncProjectGroupChannel: () => (input) => {
       syncedGroupInputs.push({
         projectId: input.projectId,
@@ -1493,6 +1477,7 @@ test('normalizes self remote agentNodeId (assignedNodeIdOnHub, selfPeerId & self
   try {
     agentsRepository.createAgent({
       id: 'win-qa-2',
+      nodeId: selfPeerId,
       name: 'Win 验收 2 号',
       role: '验收',
       provider: 'codex',
@@ -1500,78 +1485,67 @@ test('normalizes self remote agentNodeId (assignedNodeIdOnHub, selfPeerId & self
     });
     agentsRepository.createAgent({
       id: 'win-eng-1',
+      nodeId: selfPeerId,
       name: 'Win 工程 1 号',
       role: '工程',
       provider: 'codex',
       workspaceDir: path.join(root, 'agents', 'win-eng-1'),
     });
 
-    // 1. `createTask` initial members carrying `assignedNodeIdOnHub` normalize to `'local'`,
-    //    while borrowed `'hub'` and foreign `'node-other'` members remain untouched.
+    // 1. `createTask` persists canonical `selfPeerId` for local members while keeping remote peerIds untouched.
     const created = await service.createTask({
       id: 'app-core',
       title: 'app-core 标记改图',
       members: [
-        { agentId: 'win-eng-1', agentNodeId: 'node-63b0110dc139', memberRole: 'member' },
-        { agentId: 'mac-pm', agentNodeId: 'hub', memberRole: 'member' },
+        { agentId: 'win-eng-1', memberRole: 'member' },
+        { agentId: 'mac-pm', agentNodeId: 'node-mac-peer', memberRole: 'member' },
         { agentId: 'other-dev', agentNodeId: 'node-other', memberRole: 'member' },
       ],
     });
-    const rawCreatedRows = agentsRepository.listProjectMembers({ projectNodeId: 'local', projectId: 'app-core' });
-    assert.equal(rawCreatedRows.find((m) => m.agentId === 'win-eng-1')?.agentNodeId, 'local');
-    assert.equal(rawCreatedRows.find((m) => m.agentId === 'mac-pm')?.agentNodeId, 'hub');
+    const rawCreatedRows = agentsRepository.listProjectMembers({ projectNodeId: selfPeerId, projectId: 'app-core' });
+    assert.equal(rawCreatedRows.find((m) => m.agentId === 'win-eng-1')?.agentNodeId, selfPeerId);
+    assert.equal(rawCreatedRows.find((m) => m.agentId === 'mac-pm')?.agentNodeId, 'node-mac-peer');
     assert.equal(rawCreatedRows.find((m) => m.agentId === 'other-dev')?.agentNodeId, 'node-other');
-    assert.equal(created.members?.find((m) => m.agentId === 'win-eng-1')?.agentNodeId, 'local');
+    assert.equal(created.members?.find((m) => m.agentId === 'win-eng-1')?.agentNodeId, selfPeerId);
 
-    // 2. `bindTaskMember` with `assignedNodeIdOnHub` normalizes to `'local'` both in SQLite and in group sync / onboarding hooks.
-    const boundAssigned = await service.bindTaskMember('app-core', {
-      agentId: 'win-qa-2',
-      agentNodeId: 'node-63b0110dc139',
-      memberRole: 'pm',
-    });
-    assert.equal(boundAssigned.member.agentNodeId, 'local');
-    assert.equal(
-      agentsRepository.listProjectMembers({ projectNodeId: 'local', projectId: 'app-core' }).find((m) => m.agentId === 'win-qa-2')?.agentNodeId,
-      'local',
-    );
-    assert.equal(newlyBoundPayloads.at(-1)?.agentId, 'win-qa-2');
-    assert.equal(newlyBoundPayloads.at(-1)?.agentNodeId, 'local');
-
-    // Passing `assignedNodeIdOnHub` for a non-existent local agent still fails with AGENT_NOT_FOUND.
-    await assert.rejects(
-      () => service.bindTaskMember('app-core', { agentId: 'ghost-agent', agentNodeId: 'node-63b0110dc139' }),
-      /not found/i,
-    );
-
-    // 3. Cold-start before `/ws/group-sync` handshake (`getSelfRemoteNodeId() === null`):
-    //    `selfPeerId` and `selfNodeAliases` normalize to `'local'`, while an unknown foreign nodeId
-    //    carrying the SAME agentId (`win-qa-2` or `_friday`) is NEVER hijacked to `'local'`!
-    selfRemoteNodeId = null;
-    await service.unbindTaskMember('app-core', 'win-qa-2', 'local');
-    const boundBySelfPeerId = await service.bindTaskMember('app-core', {
+    // 2. `bindTaskMember` with `selfPeerId` validates local agent existence and emits canonical `selfPeerId`.
+    const boundSelf = await service.bindTaskMember('app-core', {
       agentId: 'win-qa-2',
       agentNodeId: selfPeerId,
       memberRole: 'pm',
     });
-    assert.equal(boundBySelfPeerId.member.agentNodeId, 'local');
+    assert.equal(boundSelf.member.agentNodeId, selfPeerId);
+    assert.equal(
+      agentsRepository.listProjectMembers({ projectNodeId: selfPeerId, projectId: 'app-core' }).find((m) => m.agentId === 'win-qa-2')?.agentNodeId,
+      selfPeerId,
+    );
+    assert.equal(newlyBoundPayloads.at(-1)?.agentId, 'win-qa-2');
+    assert.equal(newlyBoundPayloads.at(-1)?.agentNodeId, selfPeerId);
 
+    // Passing `selfPeerId` for a non-existent local agent still fails with AGENT_NOT_FOUND.
+    await assert.rejects(
+      () => service.bindTaskMember('app-core', { agentId: 'ghost-agent', agentNodeId: selfPeerId }),
+      /not found/i,
+    );
+
+    // 3. Foreign node carrying the SAME agentId (`win-qa-2`) never collides with local `selfPeerId` agent!
     const boundSameNameRemote = await service.bindTaskMember('app-core', {
       agentId: 'win-qa-2',
       agentNodeId: 'node-foreign-mac',
       memberRole: 'member',
     });
     assert.equal(boundSameNameRemote.member.agentNodeId, 'node-foreign-mac');
-    const bothRows = agentsRepository.listProjectMembers({ projectNodeId: 'local', projectId: 'app-core' })
+    const bothRows = agentsRepository.listProjectMembers({ projectNodeId: selfPeerId, projectId: 'app-core' })
       .filter((m) => m.agentId === 'win-qa-2');
     assert.equal(bothRows.length, 2);
 
     // Unbinding with explicit `agentNodeId` removes ONLY the remote peer's agent, leaving local intact!
     const unbindRemoteOnly = await service.unbindTaskMember('app-core', 'win-qa-2', 'node-foreign-mac');
     assert.equal(unbindRemoteOnly.removed, true);
-    const remainingRows = agentsRepository.listProjectMembers({ projectNodeId: 'local', projectId: 'app-core' })
+    const remainingRows = agentsRepository.listProjectMembers({ projectNodeId: selfPeerId, projectId: 'app-core' })
       .filter((m) => m.agentId === 'win-qa-2');
     assert.equal(remainingRows.length, 1);
-    assert.equal(remainingRows[0]?.agentNodeId, 'local');
+    assert.equal(remainingRows[0]?.agentNodeId, selfPeerId);
 
     // `unbindRemoteAgentFromAllProjects` cleans up borrowed memberships across projects when a remote agent archives.
     await service.bindTaskMember('app-core', {
@@ -1582,36 +1556,27 @@ test('normalizes self remote agentNodeId (assignedNodeIdOnHub, selfPeerId & self
     const cleanup = await service.unbindRemoteAgentFromAllProjects(['node-foreign-mac'], 'win-qa-2', 'Remote QA');
     assert.deepEqual(cleanup.affectedTaskIds, ['app-core']);
     assert.equal(
-      agentsRepository.listProjectMembers({ projectNodeId: 'local', projectId: 'app-core' })
+      agentsRepository.listProjectMembers({ projectNodeId: selfPeerId, projectId: 'app-core' })
         .some((m) => m.agentId === 'win-qa-2' && m.agentNodeId === 'node-foreign-mac'),
       false,
     );
 
-    // 4. Defensive read normalization for legacy dirty rows already stored in DB as `node-63b0110dc139`.
-    agentsRepository.bindProjectMember({
-      projectNodeId: 'local',
-      projectId: 'app-core',
-      agentId: 'win-qa-2',
-      agentNodeId: 'node-63b0110dc139',
-      memberRole: 'pm',
-    });
-    selfRemoteNodeId = 'node-63b0110dc139';
     const listedMembers = await service.listTaskMembers('app-core');
-    assert.equal(listedMembers.find((m) => m.agentId === 'win-qa-2')?.agentNodeId, 'local');
-    assert.equal(listedMembers.find((m) => m.agentId === 'mac-pm')?.agentNodeId, 'hub');
+    assert.equal(listedMembers.find((m) => m.agentId === 'win-qa-2')?.agentNodeId, selfPeerId);
+    assert.equal(listedMembers.find((m) => m.agentId === 'mac-pm')?.agentNodeId, 'node-mac-peer');
     assert.equal(listedMembers.find((m) => m.agentId === 'other-dev')?.agentNodeId, 'node-other');
 
     const hydratedTask = await service.readTask('app-core');
-    assert.equal(hydratedTask?.members?.find((m) => m.agentId === 'win-qa-2')?.agentNodeId, 'local');
+    assert.equal(hydratedTask?.members?.find((m) => m.agentId === 'win-qa-2')?.agentNodeId, selfPeerId);
 
     const payload = await service.listTasksPayload();
     const listedTask = payload.tasks.find((t) => t.id === 'app-core');
-    assert.equal(listedTask?.members?.find((m) => m.agentId === 'win-qa-2')?.agentNodeId, 'local');
+    assert.equal(listedTask?.members?.find((m) => m.agentId === 'win-qa-2')?.agentNodeId, selfPeerId);
 
     syncedGroupInputs.length = 0;
     await service.syncProjectGroupChat('app-core', { onlyIfExists: false });
-    assert.equal(syncedGroupInputs.at(-1)?.members.find((m) => m.agentId === 'win-qa-2')?.agentNodeId, 'local');
-    assert.equal(syncedGroupInputs.at(-1)?.members.find((m) => m.agentId === 'mac-pm')?.agentNodeId, 'hub');
+    assert.equal(syncedGroupInputs.at(-1)?.members.find((m) => m.agentId === 'win-qa-2')?.agentNodeId, selfPeerId);
+    assert.equal(syncedGroupInputs.at(-1)?.members.find((m) => m.agentId === 'mac-pm')?.agentNodeId, 'node-mac-peer');
     assert.equal(syncedGroupInputs.at(-1)?.members.find((m) => m.agentId === 'other-dev')?.agentNodeId, 'node-other');
   } finally {
     db.close();
@@ -1650,11 +1615,12 @@ test('propagates authoritative projectStatus to project group channels across cl
     listAllPtySnapshots: () => [],
   });
   groupServiceRef = groupService;
-  groupService.attachWebSocketClient({
+  groupService.handleWebSocketConnection({
     readyState: 1,
     send: (payload: string) => {
       wsFrames.push(JSON.parse(payload) as Record<string, unknown>);
     },
+    on: () => undefined,
   });
 
   try {
@@ -1698,12 +1664,11 @@ test('propagates authoritative projectStatus to project group channels across cl
     );
     assert.ok(archivedWsFrame);
 
-    // Even if a legacy row has NULL project_status in group_channels, local DB read hydrates from workbench_tasks.
-    db.prepare('UPDATE group_channels SET project_status = NULL WHERE id = ?').run(initialChannel.id);
-    const hydratedLegacy = groupService
+    // When project_status is updated via sync/closeTask, it persists cleanly; verify reactivation restores in_progress.
+    const hydratedArchived = groupService
       .listChannels()
       .channels.find((ch) => ch.id === initialChannel.id);
-    assert.equal(hydratedLegacy?.projectStatus, 'archived');
+    assert.equal(hydratedArchived?.projectStatus, 'archived');
 
     // Reactivating via updateTask syncs projectStatus back to in_progress and broadcasts over /ws/group.
     wsFrames.length = 0;
@@ -1733,8 +1698,8 @@ test('propagates authoritative projectStatus to project group channels across cl
       0,
       'updateTask(status=archived) must soft-unbind all active project members',
     );
-    const activeProjects = agentsRepository.listAgentProjectsMap({ agentNodeId: 'local' }).get('eng-archive') ?? [];
-    const archivedProjects = agentsRepository.listAgentArchivedProjectsMap({ agentNodeId: 'local' }).get('eng-archive') ?? [];
+    const activeProjects = agentsRepository.listAgentProjectsMap({ agentNodeId: 'node-self' }).get('eng-archive') ?? [];
+    const archivedProjects = agentsRepository.listAgentArchivedProjectsMap({ agentNodeId: 'node-self' }).get('eng-archive') ?? [];
     assert.equal(activeProjects.some((p) => p.projectId === 'proxy-deploy'), false);
     assert.equal(
       archivedProjects.some((p) => p.projectId === 'proxy-deploy' && Boolean(p.unboundAt)),

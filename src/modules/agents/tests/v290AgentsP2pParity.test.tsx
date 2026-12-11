@@ -4,6 +4,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testi
 import { afterEach, beforeEach, test, vi } from 'vitest';
 
 import type { AgentRecord, AgentTemplateRecord } from '@/modules/agents/types';
+import { setCurrentSelfPeerId } from '@/shared/nodeRouting';
 import type { WorkbenchNodeInfo, WorkbenchTask } from '@/shared/types';
 
 const mockAgentsList = vi.fn();
@@ -25,20 +26,30 @@ vi.mock('@/modules/auth', () => ({
   }),
 }));
 
-vi.mock('@/modules/nodes', () => ({
-  useNodes: () => {
+vi.mock('@/modules/nodes', () => {
+  const buildNodesValue = () => {
     const onlineNodes = mockNodesState.filter((node) => node.isLocal || node.status === 'online');
     return {
       nodes: mockNodesState,
       onlineNodes,
       activeNodeId: 'local',
+      selfPeerId: 'local',
       activeNode: mockNodesState[0] ?? null,
       isLoading: false,
+      isNodeOffline: (nodeId?: string | null) => {
+        const target = (nodeId ?? '').trim();
+        const matched = mockNodesState.find((node) => node.id === target);
+        return Boolean(matched && !matched.isLocal && matched.status !== 'online');
+      },
       setActiveNodeId: vi.fn(),
       refreshNodes: vi.fn(),
     };
-  },
-}));
+  };
+  return {
+    useNodes: buildNodesValue,
+    useNodesOptional: buildNodesValue,
+  };
+});
 
 vi.mock('@/shared/context/SessionProtectionContext', () => ({
   useBusySessionIdSet: () => mockBusySessionIds,
@@ -162,6 +173,7 @@ const LOCAL_ROLE_TPLS: AgentTemplateRecord[] = [
 ];
 
 beforeEach(() => {
+  setCurrentSelfPeerId('local');
   mockAgentsList.mockReset();
   mockAgentsCreate.mockReset();
   mockAgentsListTemplates.mockReset();
@@ -262,7 +274,7 @@ test('AgentsContext filters offline remote nodes, scopes local busySessionIds to
   const agentsFixture: AgentRecord[] = [
     makeAgent({ id: 'local-eng', nodeId: 'local', sessionId: 'sess-shared', alive: false, busy: false }),
     makeAgent({ id: 'win-eng', nodeId: 'node-win', sessionId: 'sess-shared', alive: false, busy: false }),
-    makeAgent({ id: 'linux-off', nodeId: 'node-linux', sessionId: 'sess-linux', alive: false, busy: false }),
+    makeAgent({ id: 'linux-off', nodeId: 'node-linux', sessionId: 'sess-linux', alive: true, busy: true }),
   ];
   mockAgentsList.mockResolvedValue(jsonRes({ agents: agentsFixture }));
   mockAgentsCreate.mockResolvedValue(
@@ -275,7 +287,7 @@ test('AgentsContext filters offline remote nodes, scopes local busySessionIds to
       <div data-testid="probe">
         {agents.map((a) => (
           <div key={`${a.nodeId}:${a.id}`} data-testid={`probe-${a.nodeId}-${a.id}`}>
-            {`${a.busy ? 'busy' : 'idle'}`}
+            {`${a.busy ? 'busy' : a.alive ? 'alive' : 'idle'}`}
           </div>
         ))}
         <button
@@ -313,10 +325,10 @@ test('AgentsContext filters offline remote nodes, scopes local busySessionIds to
   // Local agent receives busySessionIds overlay; remote agent with same sessionId does NOT.
   assert.equal(screen.getByTestId('probe-local-local-eng').textContent, 'busy');
   assert.equal(screen.getByTestId('probe-node-win-win-eng').textContent, 'idle');
-  // Offline remote node agent is filtered out at context selector level.
-  assert.equal(screen.queryByTestId('probe-node-linux-linux-off'), null);
+  // v3 local-first: paired offline remote node agent stays visible in mirror with ephemeral alive/busy zeroed in 0ms.
+  assert.equal(screen.getByTestId('probe-node-linux-linux-off').textContent, 'idle');
 
-  // createAgent targeting node-win translates local -> hub and node-win -> local.
+  // v3 canonical peerIds: createAgent sends canonical projectNodeId directly with zero v2 perspective rewriting.
   await act(async () => {
     fireEvent.click(screen.getByTestId('probe-create-win-agent'));
   });
@@ -324,8 +336,8 @@ test('AgentsContext filters offline remote nodes, scopes local busySessionIds to
     assert.equal(mockAgentsCreate.mock.calls.length, 1);
   });
   assert.deepEqual(mockAgentsCreate.mock.calls[0]?.[0]?.initialProjects, [
-    { projectId: 'proj-mac', projectNodeId: 'hub', memberRole: 'member' },
-    { projectId: 'proj-win', projectNodeId: 'local', memberRole: 'pm' },
+    { projectId: 'proj-mac', projectNodeId: 'local', memberRole: 'member' },
+    { projectId: 'proj-win', projectNodeId: 'node-win', memberRole: 'pm' },
   ]);
   assert.equal(mockAgentsCreate.mock.calls[0]?.[1], 'node-win');
 });
@@ -376,8 +388,8 @@ test('AgentCreateModal filters offline host nodes, lists all online node project
 
   await waitFor(() => assert.equal(mockAgentsCreate.mock.calls.length, 1));
   assert.deepEqual(mockAgentsCreate.mock.calls[0]?.[0]?.initialProjects, [
-    { projectId: 'proj-mac', projectNodeId: 'hub', memberRole: 'member' },
-    { projectId: 'proj-win', projectNodeId: 'local', memberRole: 'member' },
+    { projectId: 'proj-mac', projectNodeId: 'local', memberRole: 'member' },
+    { projectId: 'proj-win', projectNodeId: 'node-win', memberRole: 'member' },
   ]);
   assert.equal(mockAgentsCreate.mock.calls[0]?.[1], 'node-win');
 });
@@ -440,9 +452,11 @@ test('SidebarAgentsPanel and TeamBoard display 0-member online nodes with 暂无
     </AgentsProvider>,
   );
 
-  assert.equal(screen.getByTestId('team-filter-dept-all').getAttribute('aria-pressed'), 'true');
-  assert.ok(screen.getByTestId('team-dept-section-local'));
-  assert.equal(screen.queryByTestId('team-dept-section-node-win'), null);
+  // v3 local-first: when node-win goes offline, it stays visible as offline read-only instead of disappearing!
+  assert.equal(screen.getByTestId('team-filter-dept-node-win').getAttribute('aria-pressed'), 'true');
+  assert.ok(screen.getByTestId('team-dept-section-node-win'));
+  assert.ok(screen.getByTestId('team-dept-offline-node-win'));
+  assert.ok(screen.getByTestId('team-card-offline-badge-win-1'));
 });
 
 test('AgentTemplatesModal automatically falls back to LOCAL_NODE_ID when the remote node being edited goes offline', async () => {

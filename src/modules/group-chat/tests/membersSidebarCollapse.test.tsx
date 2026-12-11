@@ -13,7 +13,7 @@ const PROJECT_CHANNEL: GroupChannelSummary = {
   projectNodeId: 'local',
   projectId: 'task-management',
   participants: [
-    { key: 'user:local', kind: 'user', nodeId: 'local', label: '黄皮耗子' },
+    { key: 'user:global', kind: 'user', nodeId: 'local', label: '黄皮耗子' },
     {
       key: 'session:local:_friday:sess-fri',
       kind: 'session',
@@ -33,7 +33,7 @@ const PROJECT_CHANNEL: GroupChannelSummary = {
   ],
   createdAt: '2026-12-06T00:00:00.000Z',
   updatedAt: '2026-12-06T00:00:00.000Z',
-  lastMessageId: 1,
+  lastMessageSortKey: '0000000000001:0000:msg-1',
   lastMessagePreview: '测试',
   lastMessageAt: '2026-12-06T00:00:00.000Z',
   lastSenderName: '黄皮耗子',
@@ -41,11 +41,11 @@ const PROJECT_CHANNEL: GroupChannelSummary = {
 };
 
 const DM_CHANNEL: GroupChannelSummary = {
-  id: 'dm:session:local:task-management:sess-eng3__user:local',
+  id: 'dm:session:local:task-management:sess-eng3__user:global',
   kind: 'dm',
   title: '工程 3 号',
   participants: [
-    { key: 'user:local', kind: 'user', nodeId: 'local', label: '黄皮耗子' },
+    { key: 'user:global', kind: 'user', nodeId: 'local', label: '黄皮耗子' },
     {
       key: 'session:local:task-management:sess-eng3',
       kind: 'session',
@@ -57,7 +57,7 @@ const DM_CHANNEL: GroupChannelSummary = {
   ],
   createdAt: '2026-12-06T00:00:00.000Z',
   updatedAt: '2026-12-06T00:00:00.000Z',
-  lastMessageId: 0,
+  lastMessageSortKey: null,
   lastMessagePreview: null,
   lastMessageAt: null,
   lastSenderName: null,

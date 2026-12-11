@@ -6,7 +6,7 @@ import { afterEach, test, vi } from 'vitest';
 
 import { PixelDinoMark, PixelPokeBallBrandMark } from '@/modules/sidebar/FridayBrandLogo';
 import SidebarHeader from '@/modules/sidebar/SidebarHeader';
-import { buildNodeShellWebSocketUrl } from '@/shared/nodeRouting';
+import { buildNodeShellWebSocketUrl, setCurrentSelfPeerId } from '@/shared/nodeRouting';
 
 afterEach(() => {
   cleanup();
@@ -59,15 +59,19 @@ test('SidebarHeader renders crisp pixel FRIDAY brand logo instead of Workbench t
 
 test('buildNodeShellWebSocketUrl preserves friday.localhost:3001 origin for local and remote shell streams', () => {
   const fridayLocation = { protocol: 'http:', host: 'friday.localhost:3001' };
-
-  assert.equal(
-    buildNodeShellWebSocketUrl('local', { location: fridayLocation, token: 'jwt-123', isPlatform: false }),
-    'ws://friday.localhost:3001/shell?token=jwt-123',
-  );
-  assert.equal(
-    buildNodeShellWebSocketUrl('node-win', { location: fridayLocation, token: 'jwt-123', isPlatform: false }),
-    'ws://friday.localhost:3001/ws/nodes/node-win/shell?token=jwt-123',
-  );
+  setCurrentSelfPeerId('peer-mac-local');
+  try {
+    assert.equal(
+      buildNodeShellWebSocketUrl('peer-mac-local', { location: fridayLocation, token: 'jwt-123', isPlatform: false }),
+      'ws://friday.localhost:3001/shell?token=jwt-123',
+    );
+    assert.equal(
+      buildNodeShellWebSocketUrl('node-win', { location: fridayLocation, token: 'jwt-123', isPlatform: false }),
+      'ws://friday.localhost:3001/ws/nodes/node-win/shell?token=jwt-123',
+    );
+  } finally {
+    setCurrentSelfPeerId('');
+  }
 });
 
 test('PixelDinoMark / PixelPokeBallBrandMark renders 16x16 mono silhouette by default and red-white color variant on demand', () => {

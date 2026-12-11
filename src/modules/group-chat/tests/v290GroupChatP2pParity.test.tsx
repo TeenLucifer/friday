@@ -65,7 +65,7 @@ test('GroupChatMembersSidebar disables terminal open on offline remote project m
     ],
     createdAt: '2026-12-10T00:00:00.000Z',
     updatedAt: '2026-12-10T00:00:00.000Z',
-    lastMessageId: null,
+    lastMessageSortKey: null,
     lastMessagePreview: null,
     lastMessageAt: null,
     lastSenderName: null,
@@ -117,7 +117,7 @@ test('GroupChatMessageCard renders symmetric Mac / Win / Linux fallback platform
   ]);
 
   const makeMsg = (id: number, nodeId: string, nodeName: string, agentId: string, senderName: string): GroupMessage => ({
-    id,
+    sortKey: `${String(id).padStart(13, '0')}:0000:msg-${id}`,
     msgUid: `msg-${id}`,
     channelId: 'group',
     senderType: 'member',

@@ -1,6 +1,11 @@
 import crypto from 'node:crypto';
 
-import { LOCAL_NODE_ID } from '@/modules/nodes/index.js';
+import {
+  buildCanonicalAgentKey,
+  buildCanonicalDmChannelId,
+  parseCanonicalDmChannelId,
+  USER_GLOBAL_ID,
+} from '@shared/sync-contract.js';
 import type {
   GroupChannelParticipant,
   GroupChannelParticipantKind,
@@ -14,14 +19,11 @@ export const MAIN_GROUP_CHANNEL_ID = 'group';
 /** Default read-cursor key for the pinned coordinator (`_friday`). */
 export const OWNER_READER_ID = 'owner:_friday';
 
-/** Default read-cursor key for the local browser operator. */
-export const USER_READER_ID = 'user:local';
+/** Global read-cursor key for the human operator (`user:global`). */
+export const USER_READER_ID = USER_GLOBAL_ID;
 
-/** Canonical participant key for the human operator. */
-export const USER_PARTICIPANT_KEY = 'user:local';
-
-/** Canonical participant key for the pinned coordinator (`_friday`). */
-export const OWNER_PARTICIPANT_KEY = 'task:local:_friday';
+/** Canonical participant key for the human operator (`user:global`). */
+export const USER_PARTICIPANT_KEY = USER_GLOBAL_ID;
 
 /** Task ID of the pinned coordinator acting as group owner. */
 export const OWNER_TASK_ID = '_friday';
@@ -36,10 +38,6 @@ const COORDINATOR_ROLE_NAME = '总控';
 
 /**
  * Precisely identifies whether an agent is a node's coordinator (`总控`) across peer nodes.
- * - Peer-equal across all nodes (`local`, `hub`, `node-*`): every node can host its own coordinator.
- * - Single source of truth: when `role` is provided, returns `true` iff `role.trim() === '总控'`.
- * - Legacy fallback when `role` is absent: matches ONLY exact built-in ID `'_friday'`
- *   (never guesses by `friday-*` prefix or display-name substring).
  */
 export function isCoordinatorAgentId(
   agentId: string | null | undefined,
@@ -54,121 +52,61 @@ export function isCoordinatorAgentId(
   return cleanId === OWNER_TASK_ID;
 }
 
-/**
- * Compares two participant node IDs symmetrically, accounting for:
- * - `'local'` <-> `'hub'` equivalence on the Hub host;
- * - `'local'` <-> `assignedNodeIdOnHub` equivalence on a paired remote Node.
- */
+/** Compares two canonical peer IDs symmetrically (exact match, zero `'local'`/`'hub'` aliasing). */
 export function isSameParticipantNode(
   nodeA?: string | null,
   nodeB?: string | null,
-  assignedNodeIdOnHub?: string | null,
 ): boolean {
-  const a = (nodeA?.trim() || LOCAL_NODE_ID).toLowerCase();
-  const b = (nodeB?.trim() || LOCAL_NODE_ID).toLowerCase();
-  if (a === b) return true;
-  if ((a === LOCAL_NODE_ID && b === 'hub') || (b === LOCAL_NODE_ID && a === 'hub')) {
-    return true;
-  }
-  const assigned = assignedNodeIdOnHub?.trim().toLowerCase() || '';
-  if (assigned && ((a === LOCAL_NODE_ID && b === assigned) || (b === LOCAL_NODE_ID && a === assigned))) {
-    return true;
-  }
-  return false;
+  const a = (nodeA ?? '').trim();
+  const b = (nodeB ?? '').trim();
+  return Boolean(a && b && a === b);
 }
 
-/** Generates a globally unique, immutable project group channel ID (`project:<uuid>`). */
+/** Generates a globally unique, immutable project group channel ID (`project:<uuidv4>`). */
 export function createGlobalProjectChannelId(): string {
   return `project:${crypto.randomUUID()}`;
 }
 
-/** Builds a legacy three-segment project group channel ID (`project:<nodeId>:<taskId>`). */
-export function buildProjectChannelId(nodeId: string, taskId: string): string {
-  const normalizedNode = nodeId.trim() || LOCAL_NODE_ID;
-  const normalizedTask = taskId.trim();
-  if (!normalizedTask) {
-    throw new AppError('Project taskId is required to build a project group channel', {
-      code: 'INVALID_PROJECT_CHANNEL',
-      statusCode: 400,
-    });
-  }
-  return `project:${normalizedNode}:${normalizedTask}`;
-}
-
-/** Returns true when a channel ID belongs to a project-scoped group chat (`project:<uuid>` or legacy `project:<nodeId>:<taskId>`). */
+/** Returns true when a channel ID belongs to a project-scoped group chat (`project:<uuid>`). */
 export function isProjectGroupChannelId(channelId: string | null | undefined): boolean {
   return typeof channelId === 'string' && channelId.trim().startsWith('project:');
 }
 
-/** Parses a legacy three-segment project group channel ID (`project:<nodeId>:<taskId>`). Returns `null` for global `project:<uuid>` IDs. */
-export function parseProjectChannelId(
-  channelId: string | null | undefined,
-): { nodeId: string; taskId: string } | null {
-  if (typeof channelId !== 'string') return null;
-  const trimmed = channelId.trim();
-  if (!trimmed.startsWith('project:')) return null;
-  const rest = trimmed.slice('project:'.length);
-  const sepIndex = rest.indexOf(':');
-  if (sepIndex <= 0 || sepIndex >= rest.length - 1) return null;
-  const nodeId = rest.slice(0, sepIndex).trim();
-  const taskId = rest.slice(sepIndex + 1).trim();
-  if (!nodeId || !taskId) return null;
-  return { nodeId, taskId };
-}
-
-/**
- * Resolves a project group channel's owning `(projectNodeId, projectId)` metadata.
- * Prefers explicit `channel.projectNodeId` / `channel.projectId` (for immutable `project:<uuid>` channels)
- * and falls back to parsing legacy three-segment `project:<nodeId>:<taskId>` IDs.
- */
+/** Resolves a project group channel's owning `(projectNodeId, projectId)` metadata. */
 export function resolveProjectChannelRef(
   channel: Pick<GroupChannelRecord, 'id' | 'projectNodeId' | 'projectId'> | null | undefined,
 ): { projectNodeId: string; projectId: string } | null {
   if (!channel) return null;
-  const explicitProjectId = channel.projectId?.trim() || '';
-  const explicitNodeId = channel.projectNodeId?.trim() || '';
-  if (explicitProjectId) {
-    return {
-      projectNodeId: explicitNodeId || LOCAL_NODE_ID,
-      projectId: explicitProjectId,
-    };
-  }
-  const legacy = parseProjectChannelId(channel.id);
-  if (legacy) {
-    return {
-      projectNodeId: legacy.nodeId,
-      projectId: legacy.taskId,
-    };
-  }
-  return null;
+  const projectId = channel.projectId?.trim() || '';
+  const projectNodeId = channel.projectNodeId?.trim() || '';
+  if (!projectId || !projectNodeId) return null;
+  return { projectNodeId, projectId };
 }
 
-/** Builds the canonical participant key for a task (`task:<nodeId>:<taskId>`). */
-export function buildTaskParticipantKey(nodeId: string, taskId: string): string {
-  const normalizedNode = nodeId.trim() || LOCAL_NODE_ID;
+/** Builds the canonical participant key for a task (`task:<peerId>:<taskId>`). */
+export function buildTaskParticipantKey(peerId: string, taskId: string): string {
+  const normalizedPeer = peerId.trim();
   const normalizedTask = taskId.trim();
-  return `task:${normalizedNode}:${normalizedTask}`;
+  return `task:${normalizedPeer}:${normalizedTask}`;
 }
 
-/** Builds the canonical participant key for a sessionless agent (`agent:<nodeId>:<agentId>`). */
-export function buildAgentParticipantKey(nodeId: string, agentId: string): string {
-  const normalizedNode = nodeId.trim() || LOCAL_NODE_ID;
-  const normalizedAgent = agentId.trim();
-  return `agent:${normalizedNode}:${normalizedAgent}`;
+/** Builds the canonical participant key for an agent (`agent:<peerId>:<agentId>`). */
+export function buildAgentParticipantKey(peerId: string, agentId: string): string {
+  return buildCanonicalAgentKey(peerId, agentId);
 }
 
-/** Builds the canonical participant key for a specific session (`session:<nodeId>:<taskId>:<sessionId>`). */
-export function buildSessionParticipantKey(nodeId: string, taskId: string, sessionId: string): string {
-  const normalizedNode = nodeId.trim() || LOCAL_NODE_ID;
+/** Builds the canonical participant key for a specific session (`session:<peerId>:<taskId>:<sessionId>`). */
+export function buildSessionParticipantKey(peerId: string, taskId: string, sessionId: string): string {
+  const normalizedPeer = peerId.trim();
   const normalizedTask = taskId.trim();
   const normalizedSession = sessionId.trim();
-  return `session:${normalizedNode}:${normalizedTask}:${normalizedSession}`;
+  return `session:${normalizedPeer}:${normalizedTask}:${normalizedSession}`;
 }
 
-/** Parses a canonical participant key (`user:local`, `task:<nodeId>:<taskId>`, `agent:<nodeId>:<agentId>`, or `session:<nodeId>:<taskId>:<sessionId>`). */
+/** Parses a canonical participant key (`user:global`, `agent:<peerId>:<agentId>`, `task:<peerId>:<taskId>`, or `session:<peerId>:<taskId>:<sessionId>`). */
 export function parseParticipantKey(
   rawKey: string,
-  options?: { resolveAgentRole?: (nodeId: string, agentId: string) => string | null | undefined },
+  options?: { resolveAgentRole?: (peerId: string, agentId: string) => string | null | undefined },
 ): {
   kind: GroupChannelParticipantKind;
   nodeId: string;
@@ -177,8 +115,8 @@ export function parseParticipantKey(
   agentId?: string | null;
 } | null {
   const key = rawKey.trim();
-  if (key === USER_PARTICIPANT_KEY) {
-    return { kind: 'user', nodeId: LOCAL_NODE_ID, taskId: null, sessionId: null };
+  if (key === USER_GLOBAL_ID) {
+    return { kind: 'user', nodeId: '', taskId: null, sessionId: null };
   }
   if (key.startsWith('session:')) {
     const rest = key.slice('session:'.length);
@@ -223,51 +161,26 @@ export function parseParticipantKey(
   return { kind, nodeId, taskId, sessionId: null };
 }
 
-function compareCodePoints(x: string, y: string): number {
-  return x < y ? -1 : x > y ? 1 : 0;
-}
-
-/** Builds a symmetric canonical DM channel ID (`dm:<sortedKeyA>__<sortedKeyB>`) using locale-independent code-point ordering. */
+/** Builds a perspective-free symmetric canonical DM channel ID (`dm:<min>__<max>`). */
 export function buildDmChannelId(keyA: string, keyB: string): string {
-  const a = keyA.trim();
-  const b = keyB.trim();
-  if (!a || !b) {
-    throw new AppError('Both DM participant keys are required', {
-      code: 'INVALID_DM_PARTICIPANTS',
+  try {
+    return buildCanonicalDmChannelId(keyA, keyB);
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : 'Invalid DM participants';
+    const isSelf = msg.toLowerCase().includes('same');
+    throw new AppError(msg, {
+      code: isSelf ? 'SELF_DM_NOT_ALLOWED' : 'INVALID_DM_PARTICIPANTS',
       statusCode: 400,
     });
   }
-  if (a === b) {
-    throw new AppError('Cannot start a DM channel with yourself', {
-      code: 'SELF_DM_NOT_ALLOWED',
-      statusCode: 400,
-    });
-  }
-  const [first, second] = [a, b].sort(compareCodePoints);
-  return `dm:${first}__${second}`;
-}
-
-/** Builds the reverse-ordered DM channel ID for backward-compatible lookup of legacy locale-sorted DM channels. */
-export function buildAlternateDmChannelId(keyA: string, keyB: string): string {
-  const a = keyA.trim();
-  const b = keyB.trim();
-  const [first, second] = [a, b].sort(compareCodePoints);
-  return `dm:${second}__${first}`;
 }
 
 /** Parses participant keys embedded inside a canonical DM channel ID (`dm:<keyA>__<keyB>`). */
 export function parseDmChannelId(channelId: string): [string, string] | null {
-  if (!channelId.startsWith('dm:')) return null;
-  const body = channelId.slice(3);
-  const sepIdx = body.indexOf('__');
-  if (sepIdx <= 0 || sepIdx + 2 >= body.length) return null;
-  const first = body.slice(0, sepIdx).trim();
-  const second = body.slice(sepIdx + 2).trim();
-  if (!first || !second || first === second) return null;
-  return [first, second];
+  return parseCanonicalDmChannelId(channelId);
 }
 
-/** Extracts `{ nodeId, taskId, sessionId? }` from a `list_group_members` `memberId` (`<nodeId>:<taskId>:<sessionId>`). */
+/** Extracts `{ nodeId, taskId, sessionId? }` from a `list_group_members` `memberId` (`<peerId>:<taskId>:<sessionId>`). */
 export function parseGroupMemberIdTarget(
   memberId: string,
 ): { nodeId: string; taskId: string; sessionId?: string } | null {
@@ -284,14 +197,14 @@ export function parseGroupMemberIdTarget(
   return { nodeId, taskId, ...(sessionId ? { sessionId } : {}) };
 }
 
-/** Builds the canonical member ID for a session (`<nodeId>:<taskId>:<sessionId>`) or live unbound PTY. */
+/** Builds the canonical member ID for a session (`<peerId>:<taskId>:<sessionId>`) or live unbound PTY. */
 export function buildGroupMemberId(options: {
   nodeId: string;
   taskId: string;
   sessionId?: string | null;
   ptyKey?: string | null;
 }): string {
-  const nodeId = options.nodeId.trim() || LOCAL_NODE_ID;
+  const nodeId = options.nodeId.trim();
   const taskId = options.taskId.trim();
   const sessionId = options.sessionId?.trim();
   if (sessionId) {

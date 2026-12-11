@@ -1,10 +1,23 @@
 export { initializeDatabase } from '@/modules/database/init-db.js';
-export { closeConnection, getConnection, getDatabasePath } from '@/modules/database/connection.js';
 export {
+  migrateV210ToV300,
+  type MigrateV210ToV300Options,
+  type MigrateV210ToV300Report,
+} from '@/modules/database/migrate-v2-to-v3.js';
+export {
+  closeConnection,
+  getConnection,
+  getDatabasePath,
+  getDefaultLocalPeerId,
+  setDefaultLocalPeerId,
+} from '@/modules/database/connection.js';
+export {
+  APP_CONFIG_TABLE_SCHEMA_SQL,
   GROUP_CHANNELS_TABLE_SCHEMA_SQL,
   GROUP_CURSORS_TABLE_SCHEMA_SQL,
   GROUP_MESSAGES_TABLE_SCHEMA_SQL,
   IM_BRIDGE_TABLES_SCHEMA_SQL,
+  SYNC_V3_TABLES_SCHEMA_SQL,
   WORKBENCH_AGENTS_TABLES_SCHEMA_SQL,
   WORKBENCH_TASKS_TABLES_SCHEMA_SQL,
 } from '@/modules/database/schema.js';

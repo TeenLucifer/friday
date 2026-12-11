@@ -4,6 +4,7 @@ import { act, cleanup, fireEvent, render, screen, within } from '@testing-librar
 import type { TFunction } from 'i18next';
 import { afterEach, beforeEach, test, vi } from 'vitest';
 
+import { setCurrentSelfPeerId } from '@/shared/nodeRouting';
 import type {
   GroupChannelSummary,
   GroupMemberRecord,
@@ -26,7 +27,7 @@ const SAMPLE_CHANNELS: GroupChannelSummary[] = [
     participants: [],
     createdAt: '2026-12-04T00:00:00.000Z',
     updatedAt: '2026-12-04T00:12:00.000Z',
-    lastMessageId: 10,
+    lastMessageSortKey: '0000001764807120000:msg-10',
     lastMessagePreview: '最新群消息',
     lastMessageAt: '2026-12-04T00:12:00.000Z',
     lastSenderName: '星期五',
@@ -51,7 +52,7 @@ const SAMPLE_CHANNELS: GroupChannelSummary[] = [
     ],
     createdAt: '2026-12-04T00:00:00.000Z',
     updatedAt: '2026-12-04T00:13:00.000Z',
-    lastMessageId: 11,
+    lastMessageSortKey: '0000001764807180000:msg-11',
     lastMessagePreview: '收到，马上改',
     lastMessageAt: '2026-12-04T00:13:00.000Z',
     lastSenderName: '前端改造',
@@ -206,11 +207,16 @@ vi.mock('@/modules/tasks', () => ({
 }));
 
 vi.mock('@/modules/nodes', () => ({
+  isNodeOnline: (node: { isLocal?: boolean; status?: string }) => Boolean(node?.isLocal || node?.status === 'online'),
   useNodes: () => ({
+    selfPeerId: 'local',
     nodes: [{ id: 'local', displayName: '本机', isLocal: true, status: 'online', platform: 'darwin' }],
+    onlineNodes: [{ id: 'local', displayName: '本机', isLocal: true, status: 'online', platform: 'darwin' }],
     activeNodeId: 'local',
     activeNode: { id: 'local', displayName: '本机', isLocal: true, status: 'online', platform: 'darwin' },
     setActiveNodeId: vi.fn(),
+    isLocalNodeId: (nodeId?: string | null) => !nodeId || nodeId === 'local',
+    isNodeOffline: () => false,
     refreshNodes: vi.fn(),
   }),
   NodeManagerModal: () => null,
@@ -227,6 +233,7 @@ const { default: SidebarActivityRail, normalizeSidebarMode } = await import('@/m
 const fakeT = ((key: string) => key) as unknown as TFunction;
 
 beforeEach(() => {
+  setCurrentSelfPeerId('local');
   mockOpenGroupChat.mockReset();
   mockStartDmChannel.mockReset();
   mockOpenRepoDrawer.mockReset();
@@ -235,7 +242,8 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
-  window.localStorage.removeItem('friday:sidebar-workbench-sections');
+  setCurrentSelfPeerId('');
+  window.localStorage.removeItem('friday.v3.sidebar-workbench-sections');
 });
 
 test('Desktop SidebarContent renders minimalist drawer header without horizontal mode switcher or bottom rail buttons', () => {
@@ -577,7 +585,7 @@ test('SidebarContent persists Projects and Team collapsible section states acros
   assert.equal(projectsToggle.getAttribute('aria-expanded'), 'false');
   assert.equal(screen.queryByText('侧栏融合改造'), null);
   assert.deepEqual(
-    JSON.parse(window.localStorage.getItem('friday:sidebar-workbench-sections') ?? '{}'),
+    JSON.parse(window.localStorage.getItem('friday.v3.sidebar-workbench-sections') ?? '{}'),
     { projects: false, team: true },
   );
 
@@ -605,7 +613,7 @@ test('SidebarContent persists Projects and Team collapsible section states acros
 
   // Corrupt JSON falls back gracefully to both expanded.
   remounted.unmount();
-  window.localStorage.setItem('friday:sidebar-workbench-sections', '{broken-json');
+  window.localStorage.setItem('friday.v3.sidebar-workbench-sections', '{broken-json');
   render(
     <SidebarContent
       isPWA={false}

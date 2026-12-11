@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 
 import type { Database } from 'better-sqlite3';
 
-import { getConnection } from '@/modules/database/connection.js';
+import { getConnection, getDefaultLocalPeerId } from '@/modules/database/connection.js';
 import type {
   AgentArchivedProjectSummary,
   AgentAssignedTaskSummary,
@@ -17,8 +17,6 @@ import type {
   WorkbenchTaskPriority,
   WorkbenchTaskStatus,
 } from '@/shared/types.js';
-
-const DEFAULT_NODE_ID = 'local';
 
 /** Canonical primary key for the single global agent prompt template in `workbench_agent_templates`. */
 export const GLOBAL_AGENT_TEMPLATE_ID = '__global__';
@@ -40,7 +38,7 @@ export const DEFAULT_GLOBAL_AGENT_TEMPLATE_CONTENT = [
   '   - **项目群优先**：凡属于具体项目的派活、进度同步、验收汇报与跨人协作，一律优先发到对应项目专属群（`channelId="project:<uuid>"`），在 `mentions` 传目标同事结构化 ID（或 `"all"` 通知全员）精准唤醒（不传 `mentions` 时默认唤醒项目 PM），务必携带你的 `sessionId`；',
   '   - **工作总群**：`channelId="group"` 用于跨项目全局同步与重要结论汇报；多机总控对等，总群不传 `mentions` 时不会自动唤醒任何一台机器的星期五，需唤醒指定节点总控请显式传入对方结构化 ID；',
   '   - **透明单聊**：`dm:...` / `toTaskId` 仅用于不属于具体项目的零散私事或无项目群场景；',
-  '   - 仅在需要用户拍板、审批或存在阻塞异常时，才在 `mentions` 传入 `"user:local"` 或设置 `needsUserAttention=true`。',
+  '   - 仅在需要用户拍板、审批或存在阻塞异常时，才在 `mentions` 传入 `"user:global"` 或设置 `needsUserAttention=true`。',
   '4. **长期记忆沉淀规范（`memory.md` · 四维上层沉淀）**：',
   '   - **会话启动习惯**：新会话启动时先读个人 `memory.md`；凡涉及代码、文件或当前状态的记忆，一律先以当下实际为准，发现过时条目立即修正或删除；',
   '   - **主动沉淀 4 个上层维度**（不等结项——每次收到明确纠偏或认可、敲定高层决策、发现关键外部入口或完成阶段里程碑时主动更新）：',
@@ -218,7 +216,7 @@ export type BindProjectMemberDbInput = {
 };
 
 function normalizeNodeId(nodeId?: string): string {
-  return nodeId?.trim() || DEFAULT_NODE_ID;
+  return nodeId?.trim() || getDefaultLocalPeerId();
 }
 
 function normalizeNonNegativeInt(value: unknown): number {
@@ -995,7 +993,7 @@ export function createWorkbenchAgentsRepository(resolveDb: () => Database = getC
   };
 
   /**
-   * Lists tasks hosted on `options.nodeId` (default `'local'`) whose `assignee_node_id` points
+   * Lists tasks hosted on `options.nodeId` (default this node's canonical `peerId`) whose `assignee_node_id` points
    * to a remote peer node (i.e. cross-node subtask assignments), grouped by `(agentNodeId, agentId)`.
    */
   const listBorrowedAssignedTasks = (options?: {
@@ -1030,7 +1028,6 @@ export function createWorkbenchAgentsRepository(resolveDb: () => Database = getC
           AND t.assignee_agent_id IS NOT NULL AND trim(t.assignee_agent_id) <> ''
           AND t.assignee_node_id IS NOT NULL AND trim(t.assignee_node_id) <> ''
           AND trim(t.assignee_node_id) <> t.node_id
-          AND trim(t.assignee_node_id) <> 'local'
         ORDER BY t.updated_at DESC, t.id ASC
       `)
       .all(nId) as BorrowedTaskRow[];

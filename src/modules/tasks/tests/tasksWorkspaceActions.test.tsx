@@ -1,6 +1,10 @@
 import { useEffect } from 'react';
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
-import { afterEach, expect, test, vi } from 'vitest';
+import { afterEach, beforeEach, expect, test, vi } from 'vitest';
+
+import { setCurrentSelfPeerId } from '@/shared/nodeRouting';
+
+const TEST_SELF_PEER_ID = 'peer-mac-local';
 
 vi.mock('@/shared/context/WebSocketContext', () => ({
   useWebSocket: () => ({
@@ -13,19 +17,29 @@ vi.mock('@/shared/context/WebSocketContext', () => ({
 }));
 
 vi.mock('@/modules/nodes', () => ({
+  isNodeOnline: (node: { isLocal?: boolean; status?: string }) => Boolean(node?.isLocal || node?.status === 'online'),
   useNodes: () => ({
-    nodes: [{ id: 'local', displayName: 'MacBook', isLocal: true, status: 'online' }],
-    activeNodeId: 'local',
-    activeNode: { id: 'local', displayName: 'MacBook', isLocal: true, status: 'online' },
+    selfPeerId: TEST_SELF_PEER_ID,
+    nodes: [{ id: TEST_SELF_PEER_ID, displayName: 'MacBook', isLocal: true, status: 'online' }],
+    onlineNodes: [{ id: TEST_SELF_PEER_ID, displayName: 'MacBook', isLocal: true, status: 'online' }],
+    activeNodeId: TEST_SELF_PEER_ID,
+    activeNode: { id: TEST_SELF_PEER_ID, displayName: 'MacBook', isLocal: true, status: 'online' },
     setActiveNodeId: vi.fn(),
+    isLocalNodeId: (nodeId?: string | null) => !nodeId || nodeId === TEST_SELF_PEER_ID,
+    isNodeOffline: () => false,
     refreshNodes: vi.fn(),
   }),
 }));
 
 const { TasksProvider, useTasks } = await import('@/modules/tasks/context/TasksContext');
 
+beforeEach(() => {
+  setCurrentSelfPeerId(TEST_SELF_PEER_ID);
+});
+
 afterEach(() => {
   cleanup();
+  setCurrentSelfPeerId('');
 });
 
 test('TasksProvider forwards registered openKanban and openNewTerminal through workspaceActions', () => {
@@ -120,7 +134,7 @@ test('TasksProvider toggleRepoByName resolves both workbench repos and arbitrary
     );
 
     fireEvent.click(screen.getByTestId('open-abs-unix'));
-    expect(screen.getByTestId('active-drawer').textContent).toBe('demo-app|/Users/dev/external/demo-app|local');
+    expect(screen.getByTestId('active-drawer').textContent).toBe(`demo-app|/Users/dev/external/demo-app|${TEST_SELF_PEER_ID}`);
 
     // Clicking the same absolute path again toggles the drawer closed.
     fireEvent.click(screen.getByTestId('open-abs-unix'));
@@ -133,7 +147,7 @@ test('TasksProvider toggleRepoByName resolves both workbench repos and arbitrary
     // Relative workbench repo continues to resolve against workbenchRoot / availableRepos.
     await vi.waitFor(() => {
       fireEvent.click(screen.getByTestId('open-rel'));
-      expect(screen.getByTestId('active-drawer').textContent).toBe('friday|/Users/dev/workbench/friday|local');
+      expect(screen.getByTestId('active-drawer').textContent).toBe(`friday|/Users/dev/workbench/friday|${TEST_SELF_PEER_ID}`);
     });
   } finally {
     fetchSpy.mockRestore();

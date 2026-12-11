@@ -16,6 +16,7 @@ import {
   UserRound,
 } from 'lucide-react';
 
+import { compareHlc, parseCanonicalAgentKey, parseCanonicalDmChannelId } from '@shared/sync-contract';
 import type { AgentRecord } from '@/modules/agents';
 import {
   isArchivedAgentTarget,
@@ -65,9 +66,9 @@ import { matchesAnyFuzzyField } from '@/shared/fuzzySearch';
 import {
   COORDINATOR_TASK_ID,
   formatPlatformBadge,
-  isRemoteNodeId,
-  LOCAL_NODE_ID,
-  normalizeNodeId,
+  isLocalNode,
+  isRemoteNode,
+  normalizePeerId,
   toSupportedProvider,
 } from '@/shared/nodeRouting';
 import {
@@ -136,7 +137,7 @@ type GroupChatChannelSidebarProps = {
   hideInlineNewDmButton?: boolean;
 };
 
-export const CHAT_SIDEBAR_NODE_EXPANDED_STORAGE_KEY = 'friday:chat-sidebar-node-expanded';
+export const CHAT_SIDEBAR_NODE_EXPANDED_STORAGE_KEY = 'friday.v3.chat.sidebarNodeExpanded';
 
 function readPersistedChatNodeExpandedMap(): Record<string, boolean> {
   if (typeof window === 'undefined' || !window.localStorage) {
@@ -182,6 +183,7 @@ type ChatNodeChannelGroup = {
   nodeId: string;
   label: string;
   isRemote: boolean;
+  isOffline: boolean;
   platformBadge: string;
   projectChannels: GroupChannelSummary[];
   dmChannels: GroupChannelSummary[];
@@ -483,7 +485,7 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
   const groupChatContext = useGroupChatOptional();
   const tasksCtx = useTasksSafe();
   const publishedAgents = usePublishedAgentsSnapshot();
-  const { nodes: workbenchNodes } = useNodes();
+  const { nodes: workbenchNodes, selfPeerId } = useNodes();
   const channelContextMenu = useContextMenu<GroupChannelSummary>();
   const [avatarPickerChannel, setAvatarPickerChannel] = useState<GroupChannelSummary | null>(null);
   const [projectDetailTarget, setProjectDetailTarget] = useState<ChatProjectDetailTarget | null>(null);
@@ -498,29 +500,20 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
     [effectiveNodes, workbenchNodes],
   );
   const hasMultipleNodes = useMemo(() => {
-    const onlineEffectiveNodes = effectiveNodes.filter(
-      (n) => !isRemoteNodeOffline(n.nodeId, offlineRemoteNodeIds),
-    );
-    if (onlineEffectiveNodes.length > 1) return true;
+    if (effectiveNodes.length > 1 || workbenchNodes.length > 1) return true;
     const distinctNodes = new Set<string>();
     for (const member of members) {
-      const nid = normalizeAvatarNodeId(member.nodeId);
-      if (!isRemoteNodeOffline(nid, offlineRemoteNodeIds)) {
-        distinctNodes.add(nid);
-      }
+      distinctNodes.add(normalizeAvatarNodeId(member.nodeId));
     }
     for (const channel of channels) {
       for (const participant of channel.participants) {
         if (participant.kind !== 'user') {
-          const nid = normalizeAvatarNodeId(participant.nodeId);
-          if (!isRemoteNodeOffline(nid, offlineRemoteNodeIds)) {
-            distinctNodes.add(nid);
-          }
+          distinctNodes.add(normalizeAvatarNodeId(participant.nodeId));
         }
       }
     }
     return distinctNodes.size > 1;
-  }, [channels, effectiveNodes, members, offlineRemoteNodeIds]);
+  }, [channels, effectiveNodes.length, members, workbenchNodes.length]);
   // Filters the channel list by title or participant names when using the internal search bar.
   const [internalSearchQuery, setInternalSearchQuery] = useState('');
   const effectiveSearchQuery = externalSearchQuery !== undefined ? externalSearchQuery : internalSearchQuery;
@@ -619,7 +612,11 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
     const staleHiddenIds: string[] = [];
     for (const ch of channels) {
       const entry = hiddenMap[ch.id];
-      if (entry && (ch.lastMessageId ?? 0) > entry.lastMessageId) {
+      if (
+        entry
+        && ch.lastMessageSortKey
+        && (!entry.lastMessageSortKey || compareHlc(ch.lastMessageSortKey, entry.lastMessageSortKey) > 0)
+      ) {
         staleHiddenIds.push(ch.id);
       }
     }
@@ -900,7 +897,7 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
     const recordNodeNameHint = (ownerNodeId: string, ch: GroupChannelSummary) => {
       if (nodeNameHintById.has(ownerNodeId)) return;
       const matchingParticipant = ch.participants.find(
-        (p) => p.kind !== 'user' && normalizeNodeId(p.nodeId) === ownerNodeId && p.nodeName?.trim(),
+        (p) => p.kind !== 'user' && normalizePeerId(p.nodeId, selfPeerId) === ownerNodeId && p.nodeName?.trim(),
       );
       if (matchingParticipant?.nodeName?.trim()) {
         nodeNameHintById.set(ownerNodeId, matchingParticipant.nodeName.trim());
@@ -918,47 +915,36 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
 
     for (const ch of archivedProjectChannels) {
       const ownerNodeId = resolveChannelOwnerNodeId(ch);
-      if (isRemoteNodeOffline(ownerNodeId, offlineRemoteNodeIds)) continue;
       const bucket = archivedByNode.get(ownerNodeId);
       if (bucket) bucket.push(ch);
       else archivedByNode.set(ownerNodeId, [ch]);
       recordNodeNameHint(ownerNodeId, ch);
     }
 
-    const wbNodeById = new Map(workbenchNodes.map((n) => [normalizeNodeId(n.id), n]));
-    const statusNodeById = new Map(effectiveNodes.map((n) => [normalizeNodeId(n.nodeId), n]));
+    const wbNodeById = new Map(workbenchNodes.map((n) => [normalizePeerId(n.id, selfPeerId), n]));
+    const statusNodeById = new Map(effectiveNodes.map((n) => [normalizePeerId(n.nodeId, selfPeerId), n]));
 
+    // Keep ALL paired nodes visible (including offline peers) so users can browse offline mirror history & clear unread.
     const nodeIdSet = new Set<string>();
     for (const n of workbenchNodes) {
-      const nid = normalizeNodeId(n.id);
-      if (!isRemoteNodeOffline(nid, offlineRemoteNodeIds)) {
-        nodeIdSet.add(nid);
-      }
+      nodeIdSet.add(normalizePeerId(n.id, selfPeerId));
     }
     for (const n of effectiveNodes) {
-      const nid = normalizeNodeId(n.nodeId);
-      if (!isRemoteNodeOffline(nid, offlineRemoteNodeIds)) {
-        nodeIdSet.add(nid);
-      }
+      nodeIdSet.add(normalizePeerId(n.nodeId, selfPeerId));
     }
     for (const nid of projectChannelsByNode.keys()) {
-      if (!isRemoteNodeOffline(nid, offlineRemoteNodeIds)) {
-        nodeIdSet.add(nid);
-      }
+      nodeIdSet.add(nid);
     }
     for (const nid of dmChannelsByNode.keys()) {
-      if (!isRemoteNodeOffline(nid, offlineRemoteNodeIds)) {
-        nodeIdSet.add(nid);
-      }
+      nodeIdSet.add(nid);
     }
     for (const nid of archivedByNode.keys()) {
-      if (!isRemoteNodeOffline(nid, offlineRemoteNodeIds)) {
-        nodeIdSet.add(nid);
-      }
+      nodeIdSet.add(nid);
     }
 
     const groups: ChatNodeChannelGroup[] = Array.from(nodeIdSet).map((nodeId) => {
-      const isRemote = isRemoteNodeId(nodeId);
+      const isRemote = isRemoteNode(nodeId, selfPeerId);
+      const isOffline = isRemoteNodeOffline(nodeId, offlineRemoteNodeIds);
       const wbNode = wbNodeById.get(nodeId);
       const statusNode = statusNodeById.get(nodeId);
       const wbLabel = wbNode?.displayName?.trim() || wbNode?.name?.trim() || '';
@@ -979,12 +965,12 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
       const sortedArchived = sortChannelBucket(archivedByNode.get(nodeId) ?? []);
       const unreadCount =
         sortedProjects.reduce((sum, ch) => sum + Math.max(0, ch.unreadCount || 0), 0)
-        + sortedDms.reduce((sum, ch) => sum + Math.max(0, ch.unreadCount || 0), 0)
-        + sortedArchived.reduce((sum, ch) => sum + Math.max(0, ch.unreadCount || 0), 0);
+        + sortedDms.reduce((sum, ch) => sum + Math.max(0, ch.unreadCount || 0), 0);
       return {
         nodeId,
         label,
         isRemote,
+        isOffline,
         platformBadge,
         projectChannels: sortedProjects,
         dmChannels: sortedDms,
@@ -996,6 +982,7 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
 
     groups.sort((a, b) => {
       if (a.isRemote !== b.isRemote) return a.isRemote ? 1 : -1;
+      if (a.isOffline !== b.isOffline) return a.isOffline ? 1 : -1;
       return a.label.localeCompare(b.label, 'zh-CN');
     });
 
@@ -1014,6 +1001,7 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
     hiddenMap,
     normalizedSearch,
     offlineRemoteNodeIds,
+    selfPeerId,
     sortChannelBucket,
     workbenchNodes,
   ]);
@@ -1070,7 +1058,11 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
 
   const handleHideChannelRow = useCallback(
     (channel: GroupChannelSummary) => {
-      hideChannel(channel.id, channel.lastMessageId ?? 0);
+      if (groupChatContext?.setChannelHidden) {
+        void groupChatContext.setChannelHidden(channel.id, true);
+      } else {
+        hideChannel(channel.id, channel.lastMessageSortKey ?? null);
+      }
       if (pinnedSet.has(channel.id)) {
         unpin(channel.id);
       }
@@ -1078,18 +1070,18 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
         onSelectChannel(GROUP_MAIN_CHANNEL_ID);
       }
     },
-    [activeChannelId, hideChannel, onSelectChannel, pinnedSet, unpin],
+    [activeChannelId, groupChatContext, hideChannel, onSelectChannel, pinnedSet, unpin],
   );
 
   const handleMarkChannelRead = useCallback(
     async (channel: GroupChannelSummary) => {
-      const lastMessageId = channel.lastMessageId ?? undefined;
+      const lastReadSortKey = channel.lastMessageSortKey ?? undefined;
       if (groupChatContext?.markRead) {
-        await groupChatContext.markRead(lastMessageId, channel.id);
+        await groupChatContext.markRead(lastReadSortKey, channel.id);
         return;
       }
       if (api.groupChat?.markRead) {
-        await api.groupChat.markRead({ channelId: channel.id, lastMessageId });
+        await api.groupChat.markRead({ channelId: channel.id, lastReadSortKey });
       }
     },
     [groupChatContext],
@@ -1099,18 +1091,18 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
     (channel: GroupChannelSummary) => {
       const target = resolveProjectChannelTarget(channel);
       if (!target) return;
-      const nodeId = normalizeNodeId(target.nodeId);
+      const nodeId = normalizePeerId(target.nodeId, selfPeerId);
       tasksCtx?.setFocusedTask?.(target.taskId, nodeId);
       setProjectDetailTarget({ taskId: target.taskId, nodeId });
     },
-    [tasksCtx],
+    [selfPeerId, tasksCtx],
   );
 
   const handleOpenProjectDirectoryFromChannel = useCallback(
     (channel: GroupChannelSummary) => {
       const target = resolveProjectChannelTarget(channel);
       if (!target) return;
-      const nodeId = normalizeNodeId(target.nodeId);
+      const nodeId = normalizePeerId(target.nodeId, selfPeerId);
       const snapshot = tasksCtx?.snapshotsByNode?.[nodeId] ?? tasksCtx?.getNodeSnapshot?.(nodeId);
       const matchedTask = snapshot?.tasks.find((t) => t.id === target.taskId) ?? null;
       const dirPath = resolveProjectDirectoryPath(target.taskId, matchedTask, snapshot);
@@ -1120,11 +1112,11 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
         tasksCtx.openRepoDrawer({
           name: matchedTask?.title?.trim() || display.title,
           path: dirPath,
-          ...(isRemoteNodeId(nodeId) ? { nodeId } : {}),
+          ...(isRemoteNode(nodeId, selfPeerId) ? { nodeId } : {}),
         });
       }
     },
-    [agentAvatarIndex, tasksCtx],
+    [agentAvatarIndex, selfPeerId, tasksCtx],
   );
 
   const handleArchiveProjectFromChannel = useCallback(
@@ -1139,7 +1131,7 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
       ) {
         return;
       }
-      const nodeId = normalizeNodeId(target.nodeId);
+      const nodeId = normalizePeerId(target.nodeId, selfPeerId);
       if (api.tasks?.close) {
         await api.tasks.close(target.taskId, { mode: 'archive_only' }, nodeId);
       } else if (tasksCtx?.updateTask) {
@@ -1151,7 +1143,7 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
         groupChatContext?.refreshMembers?.() ?? Promise.resolve(),
       ]);
     },
-    [agentAvatarIndex, groupChatContext, tasksCtx],
+    [agentAvatarIndex, groupChatContext, selfPeerId, tasksCtx],
   );
 
   const handleRestoreProjectFromChannel = useCallback(
@@ -1166,7 +1158,7 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
       ) {
         return;
       }
-      const nodeId = normalizeNodeId(target.nodeId);
+      const nodeId = normalizePeerId(target.nodeId, selfPeerId);
       if (tasksCtx?.updateTask) {
         await tasksCtx.updateTask(target.taskId, { status: 'in_progress' }, nodeId);
       } else if (api.tasks?.update) {
@@ -1177,7 +1169,7 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
         groupChatContext?.refreshChannels?.() ?? Promise.resolve(),
       ]);
     },
-    [agentAvatarIndex, groupChatContext, tasksCtx],
+    [agentAvatarIndex, groupChatContext, selfPeerId, tasksCtx],
   );
 
   const resolveDmPeerDescriptor = useCallback(
@@ -1190,12 +1182,17 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
         ?? null;
       const peerMeta = peer as ParticipantWithAgentId | null;
       const nodeId = resolveChannelOwnerNodeId(channel);
-      const dmAgentMatch = /^dm:agent:([^:]+):(.+)$/.exec(channel.id);
-      const keyParts = peer?.key?.startsWith('agent:') ? peer.key.split(':') : [];
+      const parsedDmKeys = parseCanonicalDmChannelId(channel.id);
+      const parsedDmAgent = parsedDmKeys
+        ? parsedDmKeys
+            .map((key) => parseCanonicalAgentKey(key))
+            .find((parsed) => Boolean(parsed?.agentId))
+        : null;
+      const parsedPeerKey = peer?.key ? parseCanonicalAgentKey(peer.key) : null;
       const rawAgentId =
         peerMeta?.agentId?.trim()
-        || (keyParts.length === 3 ? keyParts[2]?.trim() : null)
-        || dmAgentMatch?.[2]?.trim()
+        || parsedPeerKey?.agentId?.trim()
+        || parsedDmAgent?.agentId?.trim()
         || null;
       const isOwner = Boolean(peer?.kind === 'owner' || peer?.taskId === COORDINATOR_TASK_ID);
       const rawTaskId = isOwner ? COORDINATOR_TASK_ID : (peer?.taskId?.trim() || null);
@@ -1369,9 +1366,8 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
       return [
         {
           id: 'open-project-detail',
-          label: isNodeOffline ? '打开项目详情（节点离线）' : '打开项目详情',
+          label: isNodeOffline ? '打开项目详情（离线只读）' : '打开项目详情',
           icon: <Info className="h-3.5 w-3.5" />,
-          disabled: isNodeOffline,
           onSelect: () => handleOpenProjectDetailFromChannel(channel),
         },
         {
@@ -1407,9 +1403,8 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
       items.push(
         {
           id: 'open-project-detail',
-          label: isNodeOffline ? '打开项目详情（节点离线）' : '打开项目详情',
+          label: isNodeOffline ? '打开项目详情（离线只读）' : '打开项目详情',
           icon: <Info className="h-3.5 w-3.5" />,
-          disabled: isNodeOffline,
           onSelect: () => handleOpenProjectDetailFromChannel(channel),
         },
         {
@@ -1421,9 +1416,13 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
         },
         {
           id: 'edit-badge',
-          label: '修改群徽章',
+          label: isNodeOffline ? '修改群徽章（节点离线）' : '修改群徽章',
           icon: <Sparkles className="h-3.5 w-3.5" />,
-          onSelect: () => setAvatarPickerChannel(channel),
+          disabled: isNodeOffline,
+          onSelect: () => {
+            if (isNodeOffline) return;
+            setAvatarPickerChannel(channel);
+          },
         },
         { type: 'separator', id: 'sep-project-danger' },
         {
@@ -1511,6 +1510,10 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
     const isMainGroup = channel.id === GROUP_MAIN_CHANNEL_ID;
     const isProjectGroup = isProjectGroupChannel(channel);
     const isArchivedProject = isArchivedProjectChannel(channel);
+    const isChannelOwnerOffline =
+      !isMainGroup
+      && (Boolean(channel.ownerOffline)
+        || isRemoteNodeOffline(resolveChannelOwnerNodeId(channel), offlineRemoteNodeIds));
     const isGroupRow = channel.kind === 'group' || isProjectGroup;
     const isPinned = !isMainGroup && pinnedSet.has(channel.id);
     const busyMemberNames = isGroupRow ? (busyMembersByGroupChannel.get(channel.id) ?? []) : [];
@@ -1584,7 +1587,7 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
       !options?.hideNodeBadge
       && dmPeerNodeBadge
       && dmPeerNodeId
-      && (dmPeerNodeId !== LOCAL_NODE_ID || (dmPeerIsOwner && hasMultipleNodes)),
+      && (!isLocalNode(dmPeerNodeId, selfPeerId) || (dmPeerIsOwner && hasMultipleNodes)),
     );
 
     return (
@@ -1600,8 +1603,11 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
           data-active={isActive ? 'true' : 'false'}
           data-pinned={isPinned ? 'true' : 'false'}
           data-archived={isArchivedProject ? 'true' : 'false'}
+          data-owner-offline={isChannelOwnerOffline ? 'true' : 'false'}
           onClick={() => {
-            if (hiddenMap[channel.id]) {
+            if (channel.hidden && groupChatContext?.setChannelHidden) {
+              void groupChatContext.setChannelHidden(channel.id, false);
+            } else if (hiddenMap[channel.id]) {
               unhideChannel(channel.id);
             }
             onSelectChannel(channel.id);
@@ -1609,8 +1615,8 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
           className={`group flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left transition-colors ${
             isActive
               ? 'bg-primary/15 text-foreground'
-              : isArchivedProject
-                ? 'text-muted-foreground hover:bg-accent/55 hover:text-foreground/90'
+              : isArchivedProject || isChannelOwnerOffline
+                ? 'text-muted-foreground opacity-80 hover:bg-accent/55 hover:text-foreground/90'
                 : isPinned
                   ? 'bg-card/50 text-foreground/90 hover:bg-accent/65'
                   : 'text-foreground/85 hover:bg-accent/65'
@@ -1622,10 +1628,12 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
             agentAvatarIndex={agentAvatarIndex}
             busyChannelByMember={busyChannelByMember}
             groupBusyTooltip={
-              busyMemberNames.length > 0 ? `${busyMemberNames.join('、')} 正在处理中…` : undefined
+              !isChannelOwnerOffline && busyMemberNames.length > 0
+                ? `${busyMemberNames.join('、')} 正在处理中…`
+                : undefined
             }
             size="md"
-            dimmed={isArchivedProject}
+            dimmed={isArchivedProject || isChannelOwnerOffline}
           />
 
           <div className="min-w-0 flex-1">
@@ -1638,6 +1646,14 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
                     className="font-pixel shrink-0 rounded bg-muted/90 px-1 py-0.5 text-[8px] font-medium leading-none text-muted-foreground"
                   >
                     {dmPeerNodeBadge}
+                  </span>
+                )}
+                {isChannelOwnerOffline && (
+                  <span
+                    data-testid={`chat-channel-offline-badge-${channel.id}`}
+                    className="shrink-0 rounded-[2px] border border-border/80 bg-muted/85 px-1 py-0.5 text-[9px] font-medium leading-none text-muted-foreground"
+                  >
+                    离线
                   </span>
                 )}
                 {isArchivedProject && (
@@ -1808,7 +1824,7 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
             );
             const showCandidateNodeBadge = Boolean(
               candidateNodeBadge
-              && (candidate.nodeId !== LOCAL_NODE_ID || hasMultipleNodes),
+              && (!isLocalNode(candidate.nodeId, selfPeerId) || hasMultipleNodes),
             );
             const testIdSuffix =
               candidate.sessionId
@@ -2020,16 +2036,30 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
                       <span
                         data-testid={`chat-node-platform-badge-${group.nodeId}`}
                         className={`font-pixel shrink-0 rounded-[2px] border px-1 py-0.5 text-[8px] leading-none ${
-                          group.isRemote
-                            ? 'bg-amber-500/12 border-amber-500/45 text-amber-600 dark:text-amber-300'
-                            : 'border-sky-500/40 bg-sky-500/10 text-sky-700 dark:text-sky-300'
+                          group.isOffline
+                            ? 'border-border/75 bg-muted/75 text-muted-foreground'
+                            : group.isRemote
+                              ? 'bg-amber-500/12 border-amber-500/45 text-amber-600 dark:text-amber-300'
+                              : 'border-sky-500/40 bg-sky-500/10 text-sky-700 dark:text-sky-300'
                         }`}
                       >
                         {group.platformBadge}
                       </span>
-                      <span className="truncate text-[11px] font-semibold text-foreground/90">
+                      <span
+                        className={`truncate text-[11px] font-semibold ${
+                          group.isOffline ? 'text-muted-foreground' : 'text-foreground/90'
+                        }`}
+                      >
                         {group.label}
                       </span>
+                      {group.isOffline && (
+                        <span
+                          data-testid={`chat-node-offline-badge-${group.nodeId}`}
+                          className="shrink-0 rounded-[2px] border border-border/75 bg-muted/75 px-1 py-0.5 text-[9px] font-medium leading-none text-muted-foreground"
+                        >
+                          离线
+                        </span>
+                      )}
                     </div>
                     <div className="flex shrink-0 items-center gap-1.5">
                       {!isExpanded && group.unreadCount > 0 && (

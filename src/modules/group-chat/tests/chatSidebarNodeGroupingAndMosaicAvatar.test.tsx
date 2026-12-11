@@ -9,6 +9,7 @@ import {
   GroupChatChannelSidebar,
 } from '@/modules/group-chat/GroupChatChannelSidebar';
 import { USER_AVATAR_SRC } from '@/modules/group-chat/pokemonAvatars';
+import { setCurrentSelfPeerId } from '@/shared/nodeRouting';
 import type { GroupChannelSummary, GroupMemberRecord, WorkbenchNodeInfo } from '@/shared/types';
 
 let mockWorkbenchNodes: WorkbenchNodeInfo[] = [];
@@ -16,6 +17,7 @@ let mockWorkbenchNodes: WorkbenchNodeInfo[] = [];
 vi.mock('@/modules/nodes', () => ({
   useNodes: () => ({
     nodes: mockWorkbenchNodes,
+    selfPeerId: 'local',
     activeNodeId: 'local',
     activeNode: mockWorkbenchNodes[0] ?? { id: 'local', displayName: 'MacBook', platform: 'darwin', status: 'online', isLocal: true },
     setActiveNodeId: vi.fn(),
@@ -32,6 +34,7 @@ vi.mock('@/modules/nodes', () => ({
 }));
 
 beforeEach(() => {
+  setCurrentSelfPeerId('local');
   mockWorkbenchNodes = [
     { id: 'node-win', displayName: 'Win工作机', platform: 'win32', status: 'online', isLocal: false },
     { id: 'local', displayName: 'MacBook Air', platform: 'darwin', status: 'online', isLocal: true },
@@ -57,7 +60,7 @@ function makeProjectChannel(
     participants: [],
     createdAt: '2026-12-09T00:00:00.000Z',
     updatedAt: '2026-12-09T00:00:00.000Z',
-    lastMessageId: null,
+    lastMessageSortKey: null,
     lastMessagePreview: null,
     lastMessageAt: null,
     lastSenderName: null,
@@ -73,7 +76,7 @@ function makeDmChannel(
     kind: 'dm',
     createdAt: '2026-12-09T00:00:00.000Z',
     updatedAt: '2026-12-09T00:00:00.000Z',
-    lastMessageId: null,
+    lastMessageSortKey: null,
     lastMessagePreview: null,
     lastMessageAt: null,
     lastSenderName: null,
@@ -100,7 +103,7 @@ test('GroupChannelAvatar renders 2/3/4-tile IM member mosaic for project groups 
     title: '单人项目群',
     participants: [
       {
-        key: 'user:local',
+        key: 'user:global',
         kind: 'user',
         nodeId: 'local',
         label: '黄皮耗子',
@@ -210,7 +213,7 @@ test('GroupChannelAvatar renders 2/3/4-tile IM member mosaic for project groups 
     participants: [],
     createdAt: '2026-12-09T00:00:00.000Z',
     updatedAt: '2026-12-09T00:00:00.000Z',
-    lastMessageId: 1,
+    lastMessageSortKey: '0000000000001:0000:msg-1',
     lastMessagePreview: '早安',
     lastMessageAt: '2026-12-09T00:00:00.000Z',
     lastSenderName: '星期五',
@@ -364,7 +367,7 @@ test('GroupChatChannelSidebar pins 总工作群 at top, groups mixed project gro
     participants: [],
     createdAt: '2026-12-09T00:00:00.000Z',
     updatedAt: '2026-12-09T00:00:00.000Z',
-    lastMessageId: 10,
+    lastMessageSortKey: '0000000000010:0000:msg-10',
     lastMessagePreview: '全局公告',
     lastMessageAt: '2026-12-09T08:00:00.000Z',
     lastSenderName: '星期五',
@@ -377,7 +380,7 @@ test('GroupChatChannelSidebar pins 总工作群 at top, groups mixed project gro
     title: 'Mac 核心项目群',
     projectNodeId: 'local',
     projectId: 'mac-app',
-    lastMessageId: 20,
+    lastMessageSortKey: '0000000000020:0000:msg-20',
     lastMessagePreview: '项目最新动态',
     lastMessageAt: '2026-12-09T10:00:00.000Z',
     unreadCount: 2,
@@ -389,7 +392,7 @@ test('GroupChatChannelSidebar pins 总工作群 at top, groups mixed project gro
   const macDmNew = makeDmChannel({
     id: 'dm:local:t1:s1',
     title: '工程 1 号',
-    lastMessageId: 19,
+    lastMessageSortKey: '0000000000019:0000:msg-19',
     lastMessagePreview: '刚发完单测',
     lastMessageAt: '2026-12-09T11:00:00.000Z',
     unreadCount: 3,
@@ -413,7 +416,7 @@ test('GroupChatChannelSidebar pins 总工作群 at top, groups mixed project gro
     title: 'Win 桌面构建群',
     projectNodeId: 'node-win',
     projectId: 'win-desktop',
-    lastMessageId: 30,
+    lastMessageSortKey: '0000000000030:0000:msg-30',
     lastMessagePreview: '打包完成',
     lastMessageAt: '2026-12-09T09:30:00.000Z',
     unreadCount: 5,
@@ -424,7 +427,7 @@ test('GroupChatChannelSidebar pins 总工作群 at top, groups mixed project gro
   const winDm = makeDmChannel({
     id: 'dm:node-win:t-win:sw1',
     title: 'Win 工程 4 号',
-    lastMessageId: 31,
+    lastMessageSortKey: '0000000000031:0000:msg-31',
     lastMessagePreview: '收到任务',
     lastMessageAt: '2026-12-09T10:30:00.000Z',
     unreadCount: 1,
@@ -440,7 +443,7 @@ test('GroupChatChannelSidebar pins 总工作群 at top, groups mixed project gro
     projectNodeId: 'node-win',
     projectId: 'old-archived',
     projectStatus: 'archived',
-    lastMessageId: 5,
+    lastMessageSortKey: '0000000000005:0000:msg-5',
     lastMessageAt: '2026-12-01T00:00:00.000Z',
     unreadCount: 0,
   });

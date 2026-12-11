@@ -44,10 +44,18 @@ import { assetsRoutes } from './modules/assets/index.js';
 import { fileTreeRoutes } from './modules/file-tree/index.js';
 import { bootstrapNewAgentSession, createAgentExpEventWatcher, createAgentsModule } from './modules/agents/index.js';
 import { createTasksModule } from './modules/tasks/index.js';
-import { buildProjectChannelId, createGroupChatModule } from './modules/group-chat/index.js';
+import { createGroupChatModule } from './modules/group-chat/index.js';
 import { createImBridgeModule } from './modules/im-bridge/index.js';
 import { createQuotaModule } from './modules/quota/index.js';
-import { closeConnection, initializeDatabase, sessionsDb } from './modules/database/index.js';
+import { createSyncModule } from './modules/sync/index.js';
+import {
+    closeConnection,
+    getConnection,
+    initializeDatabase,
+    migrateV210ToV300,
+    sessionsDb,
+    setDefaultLocalPeerId,
+} from './modules/database/index.js';
 
 const __dirname = getModuleDirectory(import.meta.url);
 // The server source runs from /server, while the compiled output runs from /dist-server/server.
@@ -88,17 +96,36 @@ const INITIAL_SERVER_PORT = Number.parseInt(process.env.SERVER_PORT || '3001', 1
 getOrCreateLocalDispatchToken();
 getOrCreateNodeToken();
 const nodesModule = createNodesModule({ serverPort: INITIAL_SERVER_PORT });
+const syncModule = createSyncModule({
+    getSelfPeerId: () => nodesModule.service.getSelfId(),
+    getSelfDisplayName: () => nodesModule.service.getSelfDisplayName(),
+    getSelfPlatform: () => nodesModule.service.getLocalPlatform(),
+    getOnlinePeers: () =>
+        nodesModule.service
+            .listStoredRemoteNodes()
+            .filter((n) => nodesModule.service.isPeerOnline(n.peerId || n.id))
+            .map((n) => ({
+                peerId: n.peerId || n.id,
+                url: n.url,
+                token: n.token,
+                insecureTls: n.insecureTls,
+            })),
+});
 const agentsModule = createAgentsModule({
     workbenchRoot: WORKBENCH_ROOT,
     nodesService: nodesModule.service,
+    syncService: syncModule.service,
 });
 const tasksModule = createTasksModule(WORKBENCH_ROOT, {
     serverPort: INITIAL_SERVER_PORT,
     resolveProviderSessionId: resolveShellProviderSessionId,
+    nodesService: nodesModule.service,
+    syncService: syncModule.service,
 });
 const groupChatModule = createGroupChatModule({
     workbenchRoot: WORKBENCH_ROOT,
     tasksService: tasksModule.service,
+    syncService: syncModule.service,
     nodesService: nodesModule.service,
     serverPort: INITIAL_SERVER_PORT,
     resolveProviderSessionId: resolveShellProviderSessionId,
@@ -113,31 +140,40 @@ const quotaModule = createQuotaModule({
 });
 function wireCrossModuleHooks(modules: {
     nodesModule: ReturnType<typeof createNodesModule>;
+    syncModule: ReturnType<typeof createSyncModule>;
     tasksModule: ReturnType<typeof createTasksModule>;
     agentsModule: ReturnType<typeof createAgentsModule>;
     groupChatModule: ReturnType<typeof createGroupChatModule>;
 }): void {
-    const { nodesModule, tasksModule, agentsModule, groupChatModule } = modules;
+    const { nodesModule, syncModule, tasksModule, agentsModule, groupChatModule } = modules;
+
+    // 0ms cross-node proxy write receipt -> apply returned syncOps before HTTP response finishes.
+    nodesModule.setOnSyncOpsReceived((ops) => {
+        syncModule.service.applySyncOps(ops, { isReplay: false });
+    });
+
+    // Unpair hard wipe & watermark reset; self node rename propagation.
+    nodesModule.service.onNodeUnpaired((peerId) => {
+        syncModule.service.purgeUnpairedPeer(peerId);
+    });
+    nodesModule.service.onSelfNodeUpdated((info) => {
+        syncModule.service.publishSelfNodeMetadata(info);
+    });
 
     tasksModule.setEnsureProjectGroupChannel((input) => groupChatModule.service.ensureProjectGroupChannel(input));
     tasksModule.setSyncProjectGroupChannel((input) => groupChatModule.service.syncProjectGroupChannel(input));
-    tasksModule.setSelfRemoteNodeIdResolver(() => groupChatModule.service.getAssignedNodeIdOnHub());
+    tasksModule.setFindProjectChannelId(
+        (projectNodeId, projectId) =>
+            groupChatModule.service.repository.findProjectChannel(projectNodeId, projectId)?.id ?? null,
+    );
     tasksModule.setSelfPeerIdResolver(() => nodesModule.service.getSelfId());
-    tasksModule.setSelfNodeAliasesResolver(() => groupChatModule.service.getSelfNodeAliases());
     tasksModule.setOnProjectMemberNewlyBound((payload) =>
         groupChatModule.coordinator.wakeAgentForProjectOnboarding(payload).then(() => undefined),
     );
-    tasksModule.setOnTasksMutated(({ taskId }) => {
-        groupChatModule.service.publishTasksUpdated(
-            { nodeId: 'local', ...(taskId ? { taskId } : {}) },
-            { origin: 'local' },
-        );
-    });
 
     const recentlyProjectOnboardedAgents = new Map<string, number>();
 
     agentsModule.setTasksService(tasksModule.service);
-    agentsModule.setSelfNodeAliasesResolver(() => groupChatModule.service.getSelfNodeAliases());
     agentsModule.setOnProjectMemberBound(async ({ projectId, agentId, agentName }) => {
         const syncedChannel = await tasksModule.service.syncProjectGroupChat(projectId, {
             onlyIfExists: false,
@@ -145,19 +181,15 @@ function wireCrossModuleHooks(modules: {
             systemNotice: `已将 ${agentName} 加入项目群`,
         });
         try {
+            const selfPeerId = nodesModule.service.getSelfId();
             const project = await tasksModule.service.readTask(projectId);
             if (project && !project.parentId && project.id !== '_friday' && project.status !== 'archived') {
                 const member = project.members?.find((item) => item.agentId === agentId);
-                const selfRemoteNodeId = groupChatModule.service.getAssignedNodeIdOnHub()?.trim() || '';
-                const effectiveProjectNodeId =
-                    project.nodeId && project.nodeId !== 'local'
-                        ? project.nodeId
-                        : (selfRemoteNodeId || 'local');
                 const resolvedChannelId =
                     syncedChannel?.channel?.id
-                    ?? groupChatModule.service.repository.findProjectChannel(effectiveProjectNodeId, projectId)?.id
-                    ?? groupChatModule.service.repository.findProjectChannel(project.nodeId || 'local', projectId)?.id
-                    ?? buildProjectChannelId(effectiveProjectNodeId, projectId);
+                    ?? groupChatModule.service.repository.findProjectChannel(project.nodeId || selfPeerId, projectId)?.id
+                    ?? '';
+                if (!resolvedChannelId) return;
                 const wakeResult = await groupChatModule.coordinator.wakeAgentForProjectOnboarding({
                     projectId,
                     projectTitle: project.title,
@@ -165,7 +197,7 @@ function wireCrossModuleHooks(modules: {
                     repos: project.repos,
                     projectChannelId: resolvedChannelId,
                     agentId,
-                    agentNodeId: member?.agentNodeId || 'local',
+                    agentNodeId: member?.agentNodeId || selfPeerId,
                     memberRole: member?.memberRole || 'member',
                 });
                 if (wakeResult.status === 'dispatched' || wakeResult.status === 'queued_busy') {
@@ -175,26 +207,6 @@ function wireCrossModuleHooks(modules: {
         } catch (error) {
             console.warn('[WARN] Agent creation project onboarding wakeup failed:', error);
         }
-    });
-    agentsModule.setOnTasksMutated(({ taskId }) => {
-        groupChatModule.service.publishTasksUpdated(
-            { nodeId: 'local', ...(taskId ? { taskId } : {}) },
-            { origin: 'local' },
-        );
-    });
-    agentsModule.setOnAgentMetaCreated((created) => {
-        groupChatModule.service.publishAgentMetaUpdated(
-            {
-                nodeId: created.nodeId || 'local',
-                agentId: created.id,
-                name: created.name,
-                role: created.role,
-                sessionId: created.sessionId,
-                avatarPokemonId: created.avatarPokemonId,
-                status: created.status,
-            },
-            { origin: 'local' },
-        );
     });
     agentsModule.setOnAgentCreated((createdAgent, { boundProjectIds }) => {
         const recentOnboardedAt = recentlyProjectOnboardedAgents.get(createdAgent.id);
@@ -217,92 +229,45 @@ function wireCrossModuleHooks(modules: {
                 dispatchManagedPtySession(input, {
                     resolveProviderSessionId: resolveShellProviderSessionId,
                 }),
-            onSessionPersisted: ({ agent: updated, sessionId, taskId }) => {
-                groupChatModule.service.bindAgentSessionInProjectChannels({
-                    agentId: updated.id,
-                    agentNodeId: updated.nodeId || 'local',
-                    sessionId,
-                    taskId,
-                    name: updated.name,
-                });
-                groupChatModule.service.syncAgentAvatarInChannels({
-                    agentId: updated.id,
-                    agentNodeId: updated.nodeId || 'local',
-                    sessionId,
-                    avatarPokemonId: updated.avatarPokemonId,
-                    name: updated.name,
-                    role: updated.role,
-                    status: updated.status,
-                });
-                groupChatModule.service.publishAgentMetaUpdated(
-                    {
-                        nodeId: updated.nodeId || 'local',
-                        agentId: updated.id,
-                        name: updated.name,
-                        role: updated.role,
-                        sessionId,
-                        avatarPokemonId: updated.avatarPokemonId,
-                        status: updated.status,
-                    },
-                    { origin: 'local' },
-                );
+            onSessionPersisted: ({ agent: updated }) => {
+                const fresh = agentsModule.service.readAgent(updated.id);
+                if (fresh) {
+                    agentsModule.service.emitAgentUpsertSyncOp(fresh);
+                }
             },
         });
     });
-    agentsModule.setOnAgentUpdated((updated) => {
-        groupChatModule.service.syncAgentAvatarInChannels({
-            agentId: updated.id,
-            agentNodeId: updated.nodeId,
-            sessionId: updated.sessionId,
-            avatarPokemonId: updated.avatarPokemonId,
-            name: updated.name,
-            role: updated.role,
-            status: updated.status,
-        });
-        groupChatModule.service.publishAgentMetaUpdated(
-            {
-                nodeId: updated.nodeId || 'local',
-                agentId: updated.id,
-                name: updated.name,
-                role: updated.role,
-                sessionId: updated.sessionId,
-                avatarPokemonId: updated.avatarPokemonId,
-                status: updated.status,
-            },
-            { origin: 'local' },
-        );
-    });
-    agentsModule.setOnAgentDeleted((deleted) => {
-        groupChatModule.service.publishAgentMetaUpdated(
-            {
-                nodeId: deleted.nodeId || 'local',
-                agentId: deleted.id,
-                name: deleted.name,
-                status: 'deleted',
-            },
-            { origin: 'local' },
-        );
+
+    // When a remote peer archives or deletes an agent via sync_ops (both live_op AND sync_batch),
+    // clean up any local borrowed project memberships so offline catch-up stays consistent.
+    syncModule.service.onOpsApplied((ops) => {
+        const selfPeerId = nodesModule.service.getSelfId();
+        for (const op of ops) {
+            if (op.originPeerId === selfPeerId) continue;
+            if (op.domain !== 'agent') continue;
+            const isDelete = op.opType === 'delete';
+            const isArchived =
+                op.opType === 'upsert'
+                && typeof op.payload === 'object'
+                && op.payload !== null
+                && (op.payload as Record<string, unknown>).status === 'archived';
+            if (!isDelete && !isArchived) continue;
+            const payloadObj = typeof op.payload === 'object' && op.payload !== null
+                ? (op.payload as Record<string, unknown>)
+                : {};
+            const agentId = typeof payloadObj.agentId === 'string' && payloadObj.agentId.trim()
+                ? payloadObj.agentId.trim()
+                : (op.entityKey.includes(':') ? op.entityKey.slice(op.entityKey.indexOf(':') + 1) : op.entityKey);
+            const agentName = typeof payloadObj.name === 'string' ? payloadObj.name : undefined;
+            void tasksModule.service
+                .unbindRemoteAgentFromAllProjects([op.originPeerId], agentId, agentName)
+                .catch((error: unknown) => {
+                    console.warn('[WARN] Failed to clean up borrowed memberships for archived/deleted remote agent:', error);
+                });
+        }
     });
 
-    // When a remote peer archives or deletes an agent, clean up any local borrowed project memberships.
-    groupChatModule.service.onAgentMetaUpdated((event, meta) => {
-        if (meta.origin === 'local') return;
-        if (event.status !== 'archived' && event.status !== 'deleted') return;
-        if (!event.nodeId || event.nodeId === 'local') return;
-        const storedNode = nodesModule.service.getStoredNodeById(event.nodeId);
-        const candidateNodeIds = [
-            event.nodeId,
-            ...(storedNode?.id && storedNode.id !== event.nodeId ? [storedNode.id] : []),
-            ...(storedNode?.peerId ? [storedNode.peerId] : []),
-        ];
-        void tasksModule.service
-            .unbindRemoteAgentFromAllProjects(candidateNodeIds, event.agentId, event.name)
-            .catch((error: unknown) => {
-                console.warn('[WARN] Failed to clean up borrowed memberships for archived remote agent:', error);
-            });
-    });
-
-    // Real-time node status & configuration push over `/ws/group` and `/ws` + instant avatar cache invalidation.
+    // Real-time node status & configuration push over `/ws/group` and `/ws`.
     nodesModule.service.onNodeStatusChanged((event) => {
         const payload = {
             type: 'nodes_updated',
@@ -315,28 +280,27 @@ function wireCrossModuleHooks(modules: {
         });
         broadcastToConnectedClients(JSON.stringify(payload));
         if (event.status === 'online') {
-            groupChatModule.service.invalidateRemoteAvatarNode(event.nodeId);
-            void groupChatModule.service.refreshRemoteAgentAvatars({ force: false }).catch(() => undefined);
+            syncModule.service.triggerMissingBlobPull();
         }
     });
     nodesModule.service.onNodesChanged(() => {
         groupChatModule.service.broadcastNodesUpdated();
         broadcastToConnectedClients(JSON.stringify({ type: 'nodes_updated' }));
     });
-    nodesModule.service.onPeerHandshake((node, status) => {
-        groupChatModule.syncManager.nudgeOutboundReconnect(node.id);
-        if (status === 'online') {
-            groupChatModule.service.invalidateRemoteAvatarNode(node.id);
-        }
+    nodesModule.service.onPeerHandshake((node) => {
+        groupChatModule.syncManager.nudgeOutboundReconnect(node.peerId || node.id);
     });
 }
 
-wireCrossModuleHooks({ nodesModule, tasksModule, agentsModule, groupChatModule });
+wireCrossModuleHooks({ nodesModule, syncModule, tasksModule, agentsModule, groupChatModule });
 const agentExpWatcher = createAgentExpEventWatcher({
     syncAgentExpBySession: agentsModule.service.syncAgentExpBySession,
     syncAgentExpById: agentsModule.service.syncAgentExpById,
     publishProgression: (event) => {
-        groupChatModule.service.publishAgentProgressionUpdated(event, { origin: 'local' });
+        const updatedAgent = agentsModule.service.readAgent(event.agentId);
+        if (updatedAgent) {
+            agentsModule.service.emitAgentUpsertSyncOp(updatedAgent);
+        }
     },
     onGroupMessageCreated: groupChatModule.service.onMessageCreated,
 });
@@ -407,6 +371,9 @@ app.use('/api', validateApiKey);
 
 // Agent group chat REST API & SSE desktop notification stream
 app.use('/api/group', groupChatModule.router);
+
+// Local-First v3.0.0 Sync Engine API (changes catch-up, watermarks, SHA-256 content-addressed blobs)
+app.use('/api/sync', authenticateTokenOrLocalDispatch, syncModule.router);
 
 // FRIDAY <-> External IM (Feishu) bidirectional bridge REST API (protected)
 app.use('/api/im/feishu', authenticateTokenOrLocalDispatch, parseAuthenticatedBody, imBridgeModule.router);
@@ -596,6 +563,22 @@ async function startServer() {
     try {
         // Initialize authentication database
         await initializeDatabase();
+
+        // Idempotent one-shot v2.10 -> v3.0.0 migration runs BEFORE nodesModule writes `nodes.json`
+        // so legacy `oldNodeId -> peerId` mappings are preserved and normalized cleanly once.
+        const v3Migration = migrateV210ToV300({
+            db: getConnection(),
+            nodesFilePath: nodesModule.service.getNodesFilePath(),
+            selfPeerId: process.env.FRIDAY_SELF_NODE_ID?.trim() || undefined,
+            selfPlatform: nodesModule.service.getLocalPlatform(),
+        });
+        setDefaultLocalPeerId(nodesModule.service.getSelfId());
+        if (!v3Migration.alreadyMigrated) {
+            console.log(
+                `${terminalTextStyles.info('[INFO]')} Completed v2.10 -> v3.0.0 migration (rewrote ${v3Migration.rewrittenMessages} messages, merged ${v3Migration.mergedDmChannels} DM channels, migrated ${v3Migration.migratedProjectChannels} project channels, seeded ${v3Migration.seededMessages} historical messages)`,
+            );
+        }
+        syncModule.service.publishSelfNodeMetadata();
 
         // Ensure pinned _friday files exist, migrate legacy task.yaml/README.md tasks into SQLite,
         // and backfill per-task AGENTS.md without overwriting any existing files.

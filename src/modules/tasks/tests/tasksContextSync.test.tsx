@@ -5,12 +5,20 @@ import { act, cleanup, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, test, vi } from 'vitest';
 
 import { resolveRepoPath } from '@/modules/tasks/utils/taskBoardApi';
+import {
+  FRIDAY_NODE_UNPAIRED_EVENT,
+  FRIDAY_SYNC_DELTA_EVENT,
+  setCurrentSelfPeerId,
+} from '@/shared/nodeRouting';
 import type { WorkbenchTask } from '@/shared/types';
+
+const PEER_MAC = 'peer-mac-self';
 
 const wsListeners = new Set<(message: unknown) => void>();
 
 const taskMocks = vi.hoisted(() => ({
   list: vi.fn(),
+  listForNode: vi.fn(),
   update: vi.fn(),
   renameSession: vi.fn(),
   gitStatus: vi.fn(),
@@ -33,7 +41,7 @@ type MockNodeEntry = {
 };
 
 const DEFAULT_MOCK_NODES: MockNodeEntry[] = [
-  { id: 'local', displayName: 'MacBook', isLocal: true, status: 'online' },
+  { id: PEER_MAC, displayName: 'MacBook', isLocal: true, status: 'online' },
 ];
 
 const mockNodesState: {
@@ -41,17 +49,26 @@ const mockNodesState: {
   activeNodeId: string;
 } = {
   nodes: [...DEFAULT_MOCK_NODES],
-  activeNodeId: 'local',
+  activeNodeId: PEER_MAC,
 };
 
 vi.mock('@/modules/nodes', () => ({
+  isNodeOnline: (node: { isLocal?: boolean; status?: string }) => Boolean(node?.isLocal || node?.status === 'online'),
   useNodes: () => ({
+    selfPeerId: PEER_MAC,
     nodes: mockNodesState.nodes,
+    onlineNodes: mockNodesState.nodes.filter((node) => node.isLocal || node.status === 'online'),
     activeNodeId: mockNodesState.activeNodeId,
     activeNode:
       mockNodesState.nodes.find((node) => node.id === mockNodesState.activeNodeId)
       ?? mockNodesState.nodes[0]!,
     setActiveNodeId: vi.fn(),
+    isLocalNodeId: (nodeId?: string | null) => !nodeId || nodeId === PEER_MAC,
+    isNodeOffline: (nodeId?: string | null) => {
+      if (!nodeId || nodeId === PEER_MAC) return false;
+      const matched = mockNodesState.nodes.find((node) => node.id === nodeId);
+      return Boolean(matched && !matched.isLocal && matched.status !== 'online');
+    },
     refreshNodes: vi.fn(),
   }),
 }));
@@ -68,6 +85,7 @@ vi.mock('@/shared/api', async (importOriginal) => {
       tasks: {
         ...actualTasks,
         list: (...args: unknown[]) => taskMocks.list(...args),
+        listForNode: (...args: unknown[]) => taskMocks.listForNode(...args),
         update: (...args: unknown[]) => taskMocks.update(...args),
         renameSession: (...args: unknown[]) => taskMocks.renameSession(...args),
       },
@@ -88,6 +106,7 @@ const jsonResponse = (body: unknown, status = 200) =>
 
 const ACTIVE_TASK: WorkbenchTask = {
   id: 'task-1',
+  nodeId: PEER_MAC,
   title: '任务一',
   status: 'in_progress',
   priority: 'high',
@@ -110,13 +129,18 @@ const ARCHIVED_TASK: WorkbenchTask = {
 };
 
 beforeEach(() => {
+  setCurrentSelfPeerId(PEER_MAC);
   wsListeners.clear();
   mockNodesState.nodes = [...DEFAULT_MOCK_NODES];
-  mockNodesState.activeNodeId = 'local';
+  mockNodesState.activeNodeId = PEER_MAC;
   taskMocks.list.mockReset();
+  taskMocks.listForNode.mockReset();
   taskMocks.update.mockReset();
   taskMocks.renameSession.mockReset();
   taskMocks.gitStatus.mockReset();
+  taskMocks.listForNode.mockResolvedValue(
+    jsonResponse({ tasks: [], availableRepos: [], workbenchRoot: '', workbenchProjectId: null }),
+  );
   taskMocks.update.mockImplementation(async (taskId: string, patch: Record<string, unknown>) =>
     jsonResponse({ task: { ...ACTIVE_TASK, id: taskId, ...patch } }),
   );
@@ -128,6 +152,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  setCurrentSelfPeerId('');
 });
 
 const { TasksProvider, useTasks } = await import('@/modules/tasks/context/TasksContext');
@@ -142,7 +167,7 @@ function TasksProbe({ onValue }: { onValue: (val: ReturnType<typeof useTasks>) =
   return null;
 }
 
-test('TasksProvider performs a single initial local fetch, prevents stale responses from clobbering archived tasks, and reliably persists session title bindings', async () => {
+test('TasksProvider performs a single local-first scope=all fetch, prevents stale responses from clobbering archived tasks, and updates session summaries', async () => {
   let resolveSlowInitial: ((res: Response) => void) | null = null;
   taskMocks.list.mockImplementationOnce(
     () =>
@@ -163,8 +188,9 @@ test('TasksProvider performs a single initial local fetch, prevents stale respon
     </TasksProvider>,
   );
 
-  // 1. Mount with activeNodeId='local' fires ONLY ONE initial local fetch (no duplicate fetch).
+  // 1. Mount fires ONLY ONE initial local-first scope=all fetch.
   assert.equal(taskMocks.list.mock.calls.length, 1);
+  assert.deepEqual(taskMocks.list.mock.calls[0]?.[0], { scope: 'all' });
 
   // 2. Newer archived fetch resolves BEFORE the slow initial non-archived fetch.
   taskMocks.list.mockResolvedValueOnce(
@@ -176,11 +202,11 @@ test('TasksProvider performs a single initial local fetch, prevents stale respon
     }),
   );
   await act(async () => {
-    await box.ctx!.loadArchivedTasks('local');
+    await box.ctx!.loadArchivedTasks(PEER_MAC);
   });
   assert.equal(box.ctx!.tasks.length, 2);
 
-  // Now the older non-archived request resolves late -> per-node sequence guard must discard it!
+  // Older non-archived request resolves late -> sequence guard must discard it!
   await act(async () => {
     resolveSlowInitial?.(
       jsonResponse({
@@ -195,7 +221,7 @@ test('TasksProvider performs a single initial local fetch, prevents stale respon
   assert.equal(box.ctx!.tasks.length, 2);
   assert.ok(box.ctx!.tasks.some((t) => t.id === 'task-archived'));
 
-  // 3. Receiving session_upserted with a real title updates the local session summary in-memory cleanly.
+  // 3. Receiving session_upserted updates local session summary in-memory cleanly.
   act(() => {
     for (const listener of wsListeners) {
       listener({
@@ -279,10 +305,11 @@ test('resolveRepoPath normalizes Windows backslash repo paths to forward slashes
   );
 });
 
-test('TasksProvider hydrates remote Win snapshot on cross-node focus, sends normalized repo path to git status, and renders Git change badge in TaskContextQuickActions', async () => {
+test('TasksProvider lazily hydrates remote Win workbench metadata on cross-node focus, sends normalized repo path to git status, and renders Git badge', async () => {
   const winTask: WorkbenchTask = {
     ...ACTIVE_TASK,
     id: 'ai-image-gen',
+    nodeId: 'node-win',
     title: 'ai出图项目',
     repos: ['maas-workflow'],
     sessions: [],
@@ -290,7 +317,21 @@ test('TasksProvider hydrates remote Win snapshot on cross-node focus, sends norm
     readmePath: 'D:\\workbench\\tasks\\ai-image-gen\\README.md',
   };
 
-  taskMocks.list.mockImplementation(async (nodeId?: string) => {
+  mockNodesState.nodes = [
+    { id: PEER_MAC, displayName: 'MacBook', isLocal: true, status: 'online' },
+    { id: 'node-win', displayName: 'Win工作机', isLocal: false, status: 'online' },
+  ];
+
+  taskMocks.list.mockResolvedValue(
+    jsonResponse({
+      tasks: [ACTIVE_TASK, winTask],
+      availableRepos: [],
+      workbenchRoot: '/workbench',
+      workbenchProjectId: 'wb-local',
+    }),
+  );
+
+  taskMocks.listForNode.mockImplementation(async (nodeId: string) => {
     if (nodeId === 'node-win') {
       return jsonResponse({
         tasks: [winTask],
@@ -299,12 +340,7 @@ test('TasksProvider hydrates remote Win snapshot on cross-node focus, sends norm
         workbenchProjectId: 'wb-win',
       });
     }
-    return jsonResponse({
-      tasks: [ACTIVE_TASK],
-      availableRepos: [],
-      workbenchRoot: '/workbench',
-      workbenchProjectId: 'wb-local',
-    });
+    return jsonResponse({ tasks: [], availableRepos: [], workbenchRoot: '', workbenchProjectId: null });
   });
 
   taskMocks.gitStatus.mockImplementation(async (projectId: string, _opts: unknown, repoPath?: string, nodeId?: string) => {
@@ -333,12 +369,11 @@ test('TasksProvider hydrates remote Win snapshot on cross-node focus, sends norm
     </TasksProvider>,
   );
 
-  // Wait for initial local bootstrap while activeNodeId remains 'local'
   await waitFor(() => {
     assert.equal(box.ctx?.tasks.length, 1);
   });
 
-  // Focusing the Win project task (as GroupChatSidebar does on opening a Win project group) hydrates node-win and fetches Git status
+  // Focusing the Win project task lazily hydrates node-win workbench metadata and fetches Git status
   act(() => {
     box.ctx!.setFocusedTask('ai-image-gen', 'node-win');
   });
@@ -354,14 +389,12 @@ test('TasksProvider hydrates remote Win snapshot on cross-node focus, sends norm
     });
   });
 
-  // Verify git.status received normalized forward-slash Windows path and target remote nodeId
   const winGitCall = taskMocks.gitStatus.mock.calls.find(
     (call) => call[0] === 'wb-win' && call[3] === 'node-win',
   );
   assert.ok(winGitCall, 'expected api.git.status to be called for node-win');
   assert.equal(winGitCall[2], 'D:/workbench/maas-workflow');
 
-  // Verify TaskContextQuickActions renders the Win repo button with live Git count badge "3"
   const quickActions = await screen.findByTestId('task-context-quick-actions');
   assert.ok(quickActions.textContent?.includes('maas-workflow'));
   assert.ok(quickActions.textContent?.includes('3'));
@@ -371,34 +404,33 @@ test('TasksProvider preserves remote node _friday task and routes _friday mutati
   const localFriday: WorkbenchTask = {
     ...ACTIVE_TASK,
     id: '_friday',
+    nodeId: PEER_MAC,
     title: 'Mac 星期五',
     sessions: [{ provider: 'agy', id: 'mac-f-1', label: 'Mac high' }],
   };
   const winFriday: WorkbenchTask = {
     ...ACTIVE_TASK,
     id: '_friday',
+    nodeId: 'node-win',
     title: 'Win 星期五',
     sessions: [{ provider: 'agy', id: 'win-f-1', label: 'Win high' }],
     taskDir: 'D:\\workbench\\tasks\\_friday',
     readmePath: 'D:\\workbench\\tasks\\_friday\\README.md',
   };
 
-  taskMocks.list.mockImplementation(async (nodeId?: string) => {
-    if (nodeId === 'node-win') {
-      return jsonResponse({
-        tasks: [winFriday],
-        availableRepos: [],
-        workbenchRoot: 'D:\\workbench',
-        workbenchProjectId: 'wb-win',
-      });
-    }
-    return jsonResponse({
-      tasks: [localFriday],
+  mockNodesState.nodes = [
+    { id: PEER_MAC, displayName: 'MacBook', isLocal: true, status: 'online' },
+    { id: 'node-win', displayName: 'Win工作机', isLocal: false, status: 'online' },
+  ];
+
+  taskMocks.list.mockResolvedValue(
+    jsonResponse({
+      tasks: [localFriday, winFriday],
       availableRepos: [],
       workbenchRoot: '/workbench',
       workbenchProjectId: 'wb-local',
-    });
-  });
+    }),
+  );
   taskMocks.renameSession.mockResolvedValue(jsonResponse({ task: winFriday }));
 
   const box: { ctx: ReturnType<typeof useTasks> | null } = { ctx: null };
@@ -416,18 +448,14 @@ test('TasksProvider preserves remote node _friday task and routes _friday mutati
     assert.equal(box.ctx?.localFridayTask?.title, 'Mac 星期五');
   });
 
-  // Focusing remote _friday keeps focusedNodeId='node-win' and hydrates remote _friday without filtering it out
   act(() => {
     box.ctx!.setFocusedTask('_friday', 'node-win');
   });
   assert.equal(box.ctx?.focusedNodeId, 'node-win');
 
-  await waitFor(() => {
-    const remoteFriday = box.ctx?.getNodeSnapshot('node-win').tasks.find((t) => t.id === '_friday');
-    assert.equal(remoteFriday?.title, 'Win 星期五');
-  });
+  const remoteFriday = box.ctx?.getNodeSnapshot('node-win').tasks.find((t) => t.id === '_friday');
+  assert.equal(remoteFriday?.title, 'Win 星期五');
 
-  // Mutations on remote _friday must target 'node-win', never forced to 'local'
   await act(async () => {
     await box.ctx!.updateTask('_friday', { title: 'Win 星期五 2' }, 'node-win');
     await box.ctx!.renameSession('_friday', 'win-f-1', 'Win 主会话', 'agy', 'node-win');
@@ -440,7 +468,7 @@ test('TasksProvider preserves remote node _friday task and routes _friday mutati
 test('TaskFormModal defaults PM to the active project node coordinator before falling back to local coordinator', () => {
   const macFriday = {
     id: 'friday-mac',
-    nodeId: 'local',
+    nodeId: PEER_MAC,
     nodeName: 'MacBook',
     name: '星期五 · Mac',
     role: '总控',
@@ -492,278 +520,37 @@ test('TaskFormModal defaults PM to the active project node coordinator before fa
   assert.ok(fallbackPmTrigger.textContent?.includes('星期五 · Mac'));
 });
 
-test('TasksProvider refreshes cached remote node snapshot once when focusing a newly created remote project absent from cache', async () => {
-  const oldWinTask: WorkbenchTask = {
-    ...ACTIVE_TASK,
-    id: 'old-win-project',
-    title: '旧 Win 项目',
-    repos: ['old-repo'],
-    sessions: [],
-    taskDir: 'D:\\workbench\\tasks\\old-win-project',
-    readmePath: 'D:\\workbench\\tasks\\old-win-project\\README.md',
-  };
-  const newWinTask: WorkbenchTask = {
-    ...ACTIVE_TASK,
-    id: 'new-remote-project',
-    title: '跨机新建项目',
-    repos: ['fresh-repo'],
-    sessions: [],
-    taskDir: 'D:\\workbench\\tasks\\new-remote-project',
-    readmePath: 'D:\\workbench\\tasks\\new-remote-project\\README.md',
-  };
-
-  let winFetchCount = 0;
-  taskMocks.list.mockImplementation(async (nodeId?: string) => {
-    if (nodeId === 'node-win') {
-      winFetchCount += 1;
-      return jsonResponse({
-        tasks: winFetchCount === 1 ? [oldWinTask] : [oldWinTask, newWinTask],
-        availableRepos: [
-          { name: 'old-repo', path: 'D:\\workbench\\old-repo', projectId: null },
-          { name: 'fresh-repo', path: 'D:\\workbench\\fresh-repo', projectId: null },
-        ],
-        workbenchRoot: 'D:\\workbench',
-        workbenchProjectId: 'wb-win',
-      });
-    }
-    return jsonResponse({
-      tasks: [ACTIVE_TASK],
-      availableRepos: [],
-      workbenchRoot: '/workbench',
-      workbenchProjectId: 'wb-local',
-    });
-  });
-
-  const box: { ctx: ReturnType<typeof useTasks> | null } = { ctx: null };
-  render(
-    <TasksProvider>
-      <TasksProbe
-        onValue={(val) => {
-          box.ctx = val;
-        }}
-      />
-      <TaskContextQuickActions taskId="new-remote-project" nodeId="node-win" mode="project" />
-    </TasksProvider>,
-  );
-
-  await waitFor(() => {
-    assert.equal(box.ctx?.tasks.length, 1);
-  });
-
-  // 1. Prime node-win cache with only oldWinTask
-  act(() => {
-    box.ctx!.setFocusedTask('old-win-project', 'node-win');
-  });
-  await waitFor(() => {
-    assert.equal(box.ctx?.getNodeSnapshot('node-win').tasks.length, 1);
-  });
-  assert.equal(winFetchCount, 1);
-
-  // 2. Switching focus to a newly created remote project triggers a single refresh and resolves its repo/docs
-  act(() => {
-    box.ctx!.setFocusedTask('new-remote-project', 'node-win');
-  });
-  await waitFor(() => {
-    const fetched = box.ctx?.getNodeSnapshot('node-win').tasks.find((t) => t.id === 'new-remote-project');
-    assert.equal(fetched?.title, '跨机新建项目');
-  });
-  assert.equal(winFetchCount, 2);
-
-  const quickActions = await screen.findByTestId('task-context-quick-actions');
-  assert.ok(quickActions.textContent?.includes('fresh-repo'));
-});
-
-test('TasksProvider does not loop repeatedly when a focused remote taskId still does not exist after refresh', async () => {
-  const oldWinTask: WorkbenchTask = {
-    ...ACTIVE_TASK,
-    id: 'old-win-project',
-    title: '旧 Win 项目',
-    repos: [],
-    sessions: [],
-    taskDir: 'D:\\workbench\\tasks\\old-win-project',
-    readmePath: 'D:\\workbench\\tasks\\old-win-project\\README.md',
-  };
-
-  let winFetchCount = 0;
-  taskMocks.list.mockImplementation(async (nodeId?: string) => {
-    if (nodeId === 'node-win') {
-      winFetchCount += 1;
-      return jsonResponse({
-        tasks: [oldWinTask],
-        availableRepos: [],
-        workbenchRoot: 'D:\\workbench',
-        workbenchProjectId: 'wb-win',
-      });
-    }
-    return jsonResponse({
-      tasks: [ACTIVE_TASK],
-      availableRepos: [],
-      workbenchRoot: '/workbench',
-      workbenchProjectId: 'wb-local',
-    });
-  });
-
-  const box: { ctx: ReturnType<typeof useTasks> | null } = { ctx: null };
-  render(
-    <TasksProvider>
-      <TasksProbe
-        onValue={(val) => {
-          box.ctx = val;
-        }}
-      />
-    </TasksProvider>,
-  );
-
-  await waitFor(() => {
-    assert.equal(box.ctx?.tasks.length, 1);
-  });
-
-  // Prime cache with oldWinTask
-  act(() => {
-    box.ctx!.setFocusedTask('old-win-project', 'node-win');
-  });
-  await waitFor(() => {
-    assert.equal(winFetchCount, 1);
-  });
-
-  // Focus a non-existent taskId -> refreshes exactly once, never loops even if re-focused within cooldown
-  act(() => {
-    box.ctx!.setFocusedTask('missing-ghost-project', 'node-win');
-  });
-  await waitFor(() => {
-    assert.equal(winFetchCount, 2);
-  });
-
-  act(() => {
-    box.ctx!.setFocusedTask('old-win-project', 'node-win');
-  });
-  act(() => {
-    box.ctx!.setFocusedTask('missing-ghost-project', 'node-win');
-  });
-  await new Promise((resolve) => setTimeout(resolve, 30));
-  assert.equal(winFetchCount, 2);
-});
-
-test('TasksProvider auto-preloads online remote nodes once, skips offline nodes until online, and exposes reactive snapshotsByNode', async () => {
+test('TasksProvider hydrates all paired nodes (including offline remote peers) in a single local-first GET /api/tasks?scope=all call without cross-node fan-out', async () => {
   const winTask: WorkbenchTask = {
     ...ACTIVE_TASK,
     id: 'win-proj-1',
+    nodeId: 'node-win',
     title: 'Win 项目',
     repos: [],
     sessions: [],
   };
-  const linuxTask: WorkbenchTask = {
+  const linuxOfflineTask: WorkbenchTask = {
     ...ACTIVE_TASK,
-    id: 'linux-proj-1',
-    title: 'Linux 项目',
+    id: 'linux-offline-proj-1',
+    nodeId: 'node-linux',
+    title: 'Linux 离线镜像项目',
     repos: [],
     sessions: [],
   };
 
   mockNodesState.nodes = [
-    { id: 'local', displayName: 'MacBook', isLocal: true, status: 'online' },
+    { id: PEER_MAC, displayName: 'MacBook', isLocal: true, status: 'online' },
     { id: 'node-win', displayName: 'Win工作机', isLocal: false, status: 'online' },
     { id: 'node-linux', displayName: 'Linux小新', isLocal: false, status: 'offline' },
   ];
-  mockNodesState.activeNodeId = 'local';
+  mockNodesState.activeNodeId = PEER_MAC;
 
-  taskMocks.list.mockImplementation(async (nodeId?: string) => {
-    if (nodeId === 'node-win') {
-      return jsonResponse({
-        tasks: [winTask],
-        availableRepos: [],
-        workbenchRoot: 'D:\\workbench',
-        workbenchProjectId: 'wb-win',
-      });
-    }
-    if (nodeId === 'node-linux') {
-      return jsonResponse({
-        tasks: [linuxTask],
-        availableRepos: [],
-        workbenchRoot: '/home/dev/workbench',
-        workbenchProjectId: 'wb-linux',
-      });
-    }
-    return jsonResponse({
-      tasks: [ACTIVE_TASK],
+  taskMocks.list.mockResolvedValue(
+    jsonResponse({
+      tasks: [ACTIVE_TASK, winTask, linuxOfflineTask],
       availableRepos: [],
       workbenchRoot: '/workbench',
       workbenchProjectId: 'wb-local',
-    });
-  });
-
-  const box: { ctx: ReturnType<typeof useTasks> | null } = { ctx: null };
-  const { rerender } = render(
-    <TasksProvider>
-      <TasksProbe
-        onValue={(val) => {
-          box.ctx = val;
-        }}
-      />
-    </TasksProvider>,
-  );
-
-  await waitFor(() => {
-    assert.equal(box.ctx?.snapshotsByNode.local?.tasks[0]?.id, 'task-1');
-    assert.equal(box.ctx?.snapshotsByNode['node-win']?.tasks[0]?.id, 'win-proj-1');
-  });
-
-  // Only local + online node-win are fetched once; offline node-linux is NOT fetched.
-  const fetchedNodeIds = taskMocks.list.mock.calls.map((call) => call[0]);
-  assert.deepEqual(fetchedNodeIds.sort(), ['local', 'node-win']);
-  assert.equal(box.ctx?.snapshotsByNode['node-linux'], undefined);
-
-  // Re-rendering with a new nodes array reference does NOT re-fetch already cached nodes.
-  mockNodesState.nodes = mockNodesState.nodes.map((node) => ({ ...node }));
-  rerender(
-    <TasksProvider>
-      <TasksProbe
-        onValue={(val) => {
-          box.ctx = val;
-        }}
-      />
-    </TasksProvider>,
-  );
-  await new Promise((resolve) => setTimeout(resolve, 20));
-  assert.equal(taskMocks.list.mock.calls.length, 2);
-
-  // When node-linux comes online, it is automatically preloaded once and appears in snapshotsByNode.
-  mockNodesState.nodes = [
-    { id: 'local', displayName: 'MacBook', isLocal: true, status: 'online' },
-    { id: 'node-win', displayName: 'Win工作机', isLocal: false, status: 'online' },
-    { id: 'node-linux', displayName: 'Linux小新', isLocal: false, status: 'online' },
-  ];
-  rerender(
-    <TasksProvider>
-      <TasksProbe
-        onValue={(val) => {
-          box.ctx = val;
-        }}
-      />
-    </TasksProvider>,
-  );
-
-  await waitFor(() => {
-    assert.equal(box.ctx?.snapshotsByNode['node-linux']?.tasks[0]?.id, 'linux-proj-1');
-  });
-  assert.equal(taskMocks.list.mock.calls.filter((call) => call[0] === 'node-linux').length, 1);
-  assert.equal(taskMocks.list.mock.calls.length, 3);
-});
-
-test('TasksProvider does not double-fetch activeNodeId when activeNodeId is an online remote node', async () => {
-  mockNodesState.nodes = [
-    { id: 'local', displayName: 'MacBook', isLocal: true, status: 'online' },
-    { id: 'node-win', displayName: 'Win工作机', isLocal: false, status: 'online' },
-    { id: 'node-linux', displayName: 'Linux小新', isLocal: false, status: 'online' },
-  ];
-  mockNodesState.activeNodeId = 'node-win';
-
-  taskMocks.list.mockImplementation(async (nodeId?: string) =>
-    jsonResponse({
-      tasks: [{ ...ACTIVE_TASK, id: `task-${nodeId ?? 'local'}` }],
-      availableRepos: [],
-      workbenchRoot: '/workbench',
-      workbenchProjectId: `wb-${nodeId ?? 'local'}`,
     }),
   );
 
@@ -779,45 +566,50 @@ test('TasksProvider does not double-fetch activeNodeId when activeNodeId is an o
   );
 
   await waitFor(() => {
-    assert.equal(box.ctx?.snapshotsByNode.local?.tasks[0]?.id, 'task-local');
-    assert.equal(box.ctx?.snapshotsByNode['node-win']?.tasks[0]?.id, 'task-node-win');
-    assert.equal(box.ctx?.snapshotsByNode['node-linux']?.tasks[0]?.id, 'task-node-linux');
+    assert.equal(box.ctx?.snapshotsByNode[PEER_MAC]?.tasks[0]?.id, 'task-1');
+    assert.equal(box.ctx?.snapshotsByNode['node-win']?.tasks[0]?.id, 'win-proj-1');
+    assert.equal(box.ctx?.snapshotsByNode['node-linux']?.tasks[0]?.id, 'linux-offline-proj-1');
   });
 
-  const fetchedNodeIds = taskMocks.list.mock.calls.map((call) => call[0]);
-  assert.deepEqual(fetchedNodeIds.sort(), ['local', 'node-linux', 'node-win']);
+  // Single local mirror fetch (zero remote proxy listForNode fan-out!).
+  assert.equal(taskMocks.list.mock.calls.length, 1);
+  assert.equal(taskMocks.listForNode.mock.calls.length, 0);
+  // Offline paired node is marked isOffline=true while keeping its mirrored tasks readable!
+  assert.equal(box.ctx?.snapshotsByNode['node-linux']?.isOffline, true);
+  assert.equal(box.ctx?.snapshotsByNode['node-win']?.isOffline, false);
 });
 
-test('TasksProvider loadAllArchivedTasks fetches archived tasks across all online nodes in parallel and persists includeArchivedByNode', async () => {
+test('TasksProvider loadAllArchivedTasks fetches archived tasks across all paired nodes in one local-first request and persists includeArchived', async () => {
   const winArchived: WorkbenchTask = {
     ...ARCHIVED_TASK,
     id: 'win-archived',
+    nodeId: 'node-win',
     title: 'Win 已归档项目',
+  };
+  const offArchived: WorkbenchTask = {
+    ...ARCHIVED_TASK,
+    id: 'off-archived',
+    nodeId: 'node-off',
+    title: '离线节点归档项目',
   };
 
   mockNodesState.nodes = [
-    { id: 'local', displayName: 'MacBook', isLocal: true, status: 'online' },
+    { id: PEER_MAC, displayName: 'MacBook', isLocal: true, status: 'online' },
     { id: 'node-win', displayName: 'Win工作机', isLocal: false, status: 'online' },
     { id: 'node-off', displayName: '离线节点', isLocal: false, status: 'offline' },
   ];
-  mockNodesState.activeNodeId = 'local';
+  mockNodesState.activeNodeId = PEER_MAC;
 
-  taskMocks.list.mockImplementation(async (nodeId?: string, opts?: { includeArchived?: boolean }) => {
-    if (nodeId === 'node-win') {
-      return jsonResponse({
-        tasks: opts?.includeArchived ? [ACTIVE_TASK, winArchived] : [ACTIVE_TASK],
-        availableRepos: [],
-        workbenchRoot: 'D:\\workbench',
-        workbenchProjectId: 'wb-win',
-      });
-    }
-    return jsonResponse({
-      tasks: opts?.includeArchived ? [ACTIVE_TASK, ARCHIVED_TASK] : [ACTIVE_TASK],
+  taskMocks.list.mockImplementation(async (opts?: { includeArchived?: boolean }) =>
+    jsonResponse({
+      tasks: opts?.includeArchived
+        ? [ACTIVE_TASK, ARCHIVED_TASK, winArchived, offArchived]
+        : [ACTIVE_TASK],
       availableRepos: [],
       workbenchRoot: '/workbench',
       workbenchProjectId: 'wb-local',
-    });
-  });
+    }),
+  );
 
   const box: { ctx: ReturnType<typeof useTasks> | null } = { ctx: null };
   render(
@@ -831,8 +623,7 @@ test('TasksProvider loadAllArchivedTasks fetches archived tasks across all onlin
   );
 
   await waitFor(() => {
-    assert.equal(box.ctx?.snapshotsByNode.local?.tasks.length, 1);
-    assert.equal(box.ctx?.snapshotsByNode['node-win']?.tasks.length, 1);
+    assert.equal(box.ctx?.snapshotsByNode[PEER_MAC]?.tasks.length, 1);
   });
 
   taskMocks.list.mockClear();
@@ -841,50 +632,42 @@ test('TasksProvider loadAllArchivedTasks fetches archived tasks across all onlin
     await box.ctx!.loadAllArchivedTasks();
   });
 
-  // Fetches archived tasks for online nodes only (local + node-win), skipping offline node-off.
-  const archivedCalls = taskMocks.list.mock.calls.map(([nodeId, opts]) => ({
-    nodeId,
-    includeArchived: Boolean((opts as { includeArchived?: boolean } | undefined)?.includeArchived),
-  }));
-  assert.deepEqual(
-    archivedCalls.sort((a, b) => String(a.nodeId).localeCompare(String(b.nodeId))),
-    [
-      { nodeId: 'local', includeArchived: true },
-      { nodeId: 'node-win', includeArchived: true },
-    ],
-  );
+  // Single local-first request returns archived projects across all nodes (including offline mirror).
+  assert.equal(taskMocks.list.mock.calls.length, 1);
+  assert.deepEqual(taskMocks.list.mock.calls[0]?.[0], { scope: 'all', includeArchived: true });
   assert.equal(box.ctx?.isLoadingArchived, false);
   assert.equal(box.ctx?.includeArchived, true);
-  assert.ok(box.ctx?.snapshotsByNode.local?.tasks.some((task) => task.id === 'task-archived'));
+  assert.ok(box.ctx?.snapshotsByNode[PEER_MAC]?.tasks.some((task) => task.id === 'task-archived'));
   assert.ok(box.ctx?.snapshotsByNode['node-win']?.tasks.some((task) => task.id === 'win-archived'));
+  assert.ok(box.ctx?.snapshotsByNode['node-off']?.tasks.some((task) => task.id === 'off-archived'));
 
-  // Subsequent refreshTasks('node-win') preserves includeArchivedByNode['node-win'] = true.
+  // Subsequent refreshTasks preserves includeArchived: true.
   taskMocks.list.mockClear();
   await act(async () => {
     await box.ctx!.refreshTasks('node-win');
   });
-  assert.deepEqual(taskMocks.list.mock.calls[0], ['node-win', { includeArchived: true }]);
+  assert.deepEqual(taskMocks.list.mock.calls[0]?.[0], { scope: 'all', includeArchived: true });
 });
 
-test('TasksProvider marks remote node offline + falls back focusedNodeId on disconnect, and unconditionally refetches on reconnect', async () => {
-  const { TasksProvider, useTasks } = await import('@/modules/tasks/context/TasksContext');
-  const winTaskV1: WorkbenchTask = { ...ACTIVE_TASK, id: 'win-1', title: 'Win 任务 v1', repos: ['repo-win'] };
-  const winTaskV2: WorkbenchTask = { ...ACTIVE_TASK, id: 'win-2', title: 'Win 新任务 v2', repos: ['repo-win'] };
+test('TasksProvider keeps offline remote tasks readable, refreshes on reconnect & sync_delta, and cleans up on friday:node-unpaired', async () => {
+  const winTaskV1: WorkbenchTask = { ...ACTIVE_TASK, id: 'win-1', nodeId: 'node-win', title: 'Win 任务 v1', repos: [] };
+  const winTaskV2: WorkbenchTask = { ...ACTIVE_TASK, id: 'win-2', nodeId: 'node-win', title: 'Win 新任务 v2', repos: [] };
   let winPayload: WorkbenchTask[] = [winTaskV1];
 
   mockNodesState.nodes = [
-    { id: 'local', displayName: 'MacBook', isLocal: true, status: 'online' },
+    { id: PEER_MAC, displayName: 'MacBook', isLocal: true, status: 'online' },
     { id: 'node-win', displayName: 'Win工作机', isLocal: false, status: 'online' },
   ];
-  mockNodesState.activeNodeId = 'local';
+  mockNodesState.activeNodeId = PEER_MAC;
 
-  taskMocks.list.mockImplementation(async (nodeId: string) => {
-    if (nodeId === 'node-win') {
-      return jsonResponse({ tasks: winPayload, availableRepos: [], workbenchRoot: 'D:/workbench' });
-    }
-    return jsonResponse({ tasks: [ACTIVE_TASK], availableRepos: [], workbenchRoot: '/workbench' });
-  });
-  taskMocks.gitStatus.mockImplementation(async () => jsonResponse({ branch: 'main', modified: [] }));
+  taskMocks.list.mockImplementation(async () =>
+    jsonResponse({
+      tasks: [ACTIVE_TASK, ...winPayload],
+      availableRepos: [],
+      workbenchRoot: '/workbench',
+      workbenchProjectId: 'wb-local',
+    }),
+  );
 
   const box: { ctx: ReturnType<typeof useTasks> | null } = { ctx: null };
   function Probe() {
@@ -912,17 +695,9 @@ test('TasksProvider marks remote node offline + falls back focusedNodeId on disc
     assert.equal(screen.getByTestId('win-offline').textContent, 'false');
   });
 
-  // Focus a task on node-win.
-  act(() => {
-    box.ctx!.setFocusedTask('win-1', 'node-win');
-  });
-  await waitFor(() => {
-    assert.equal(screen.getByTestId('focused-node').textContent, 'node-win');
-  });
-
-  // 1. node-win transitions online -> offline: immediately marks snapshot offline and resets focusedNodeId to local.
+  // 1. node-win transitions online -> offline: marks isOffline=true while keeping mirrored tasks readable!
   mockNodesState.nodes = [
-    { id: 'local', displayName: 'MacBook', isLocal: true, status: 'online' },
+    { id: PEER_MAC, displayName: 'MacBook', isLocal: true, status: 'online' },
     { id: 'node-win', displayName: 'Win工作机', isLocal: false, status: 'offline' },
   ];
   rerender(
@@ -933,14 +708,13 @@ test('TasksProvider marks remote node offline + falls back focusedNodeId on disc
 
   await waitFor(() => {
     assert.equal(screen.getByTestId('win-offline').textContent, 'true');
-    assert.equal(screen.getByTestId('focused-node').textContent, 'local');
+    assert.equal(screen.getByTestId('win-task-ids').textContent, 'win-1');
   });
 
-  // 2. node-win transitions offline -> online: unconditionally refetches even though node-win was previously fetched!
-  taskMocks.list.mockClear();
+  // 2. sync_delta refreshes mirrored state from local SQLite; node-win coming back online clears isOffline.
   winPayload = [winTaskV1, winTaskV2];
   mockNodesState.nodes = [
-    { id: 'local', displayName: 'MacBook', isLocal: true, status: 'online' },
+    { id: PEER_MAC, displayName: 'MacBook', isLocal: true, status: 'online' },
     { id: 'node-win', displayName: 'Win工作机', isLocal: false, status: 'online' },
   ];
   rerender(
@@ -948,10 +722,30 @@ test('TasksProvider marks remote node offline + falls back focusedNodeId on disc
       <Probe />
     </TasksProvider>,
   );
+  act(() => {
+    window.dispatchEvent(new CustomEvent(FRIDAY_SYNC_DELTA_EVENT, { detail: { type: 'sync_delta', domains: ['task'], latestSeq: 8 } }));
+  });
 
   await waitFor(() => {
     assert.equal(screen.getByTestId('win-offline').textContent, 'false');
     assert.equal(screen.getByTestId('win-task-ids').textContent, 'win-1,win-2');
-    assert.ok(taskMocks.list.mock.calls.some(([nid]) => nid === 'node-win'));
+  });
+
+  // 3. Unpairing node-win removes its tasks after local mirror purge.
+  winPayload = [];
+  mockNodesState.nodes = [
+    { id: PEER_MAC, displayName: 'MacBook', isLocal: true, status: 'online' },
+  ];
+  rerender(
+    <TasksProvider>
+      <Probe />
+    </TasksProvider>,
+  );
+  act(() => {
+    window.dispatchEvent(new CustomEvent(FRIDAY_NODE_UNPAIRED_EVENT, { detail: { peerId: 'node-win' } }));
+  });
+
+  await waitFor(() => {
+    assert.equal(screen.getByTestId('win-task-ids').textContent, '');
   });
 });

@@ -194,7 +194,7 @@ export type CodeEditorFile = {
   projectId?: string;
   // Captured when opening so changing the selected project cannot redirect saves.
   projectPath?: string;
-  // Owning Hub/Node identifier ('local' or remote nodeId) for multi-machine file routing.
+  // Owning canonical peerId for multi-machine file routing.
   nodeId?: string;
   diffInfo?: CodeEditorDiffInfo | null;
   // 1-based line to reveal when the file opens (from a `path:line` reference).
@@ -336,8 +336,40 @@ export type PendingSidebarDeletion =
   | { kind: 'session'; sessionId: string; sessionTitle: string }
   | { kind: 'sessions'; sessionIds: string[] };
 
-/** Lifecycle column of a workbench task on the Agent Kanban board. */
-export type WorkbenchTaskStatus = 'in_progress' | 'done' | 'archived';
+import type {
+  GroupMessageSortCursor,
+  SyncBlobRecord,
+  SyncBlobStatus,
+  SyncChangesResponse,
+  SyncDeltaEvent,
+  SyncDomain,
+  SyncOpRecord,
+  SyncOpType,
+  SyncWatermarkEntry,
+} from '@shared/sync-contract';
+
+export type {
+  GroupMessageSortCursor,
+  SyncBlobRecord,
+  SyncBlobStatus,
+  SyncChangesResponse,
+  SyncDeltaEvent,
+  SyncDomain,
+  SyncOpRecord,
+  SyncOpType,
+  SyncWatermarkEntry,
+};
+
+/** Response shape returned by `GET /api/sync/watermarks`. */
+export type SyncWatermarksPayload = {
+  peerId: string;
+  instanceEpoch: string;
+  localChangeSeq: number;
+  watermarks: SyncWatermarkEntry[];
+};
+
+/** Lifecycle column of a workbench task on the Agent Kanban board (FRIDAY v3.0 5-state board). */
+export type WorkbenchTaskStatus = 'todo' | 'in_progress' | 'in_review' | 'done' | 'archived';
 
 /** Priority level for sorting and highlighting workbench task cards. */
 export type WorkbenchTaskPriority = 'low' | 'medium' | 'high';
@@ -391,7 +423,11 @@ export type WorkbenchTask = {
   priority: WorkbenchTaskPriority;
   sortOrder?: number;
   description?: string;
+  avatar?: string | null;
   avatarPokemonId?: number | null;
+  channelId?: string | null;
+  assigneeAgentId?: string | null;
+  assigneeNodeId?: string | null;
   repos: string[];
   sessions: WorkbenchTaskSessionBinding[];
   createdAt: string;
@@ -415,12 +451,15 @@ export type WorkbenchTasksPayload = {
 
 /** Sanitized Hub/Node entry returned by GET /api/nodes (never includes remote token plaintext). */
 export type WorkbenchNodeInfo = {
+  /** Permanent canonical peerId (identical to `peerId` in v3.0.0). */
   id: string;
+  peerId?: string;
   name?: string;
   displayName: string;
   machineName?: string;
   remoteHostname?: string;
   url?: string;
+  urls?: string[];
   insecureTls?: boolean;
   hasToken?: boolean;
   status: 'online' | 'offline';
@@ -431,13 +470,24 @@ export type WorkbenchNodeInfo = {
   updatedAt?: string;
 };
 
+/** Response payload returned by GET /api/nodes. */
+export type WorkbenchNodesListPayload = {
+  success?: boolean;
+  selfPeerId: string;
+  selfName?: string;
+  selfPlatform?: string;
+  nodes: WorkbenchNodeInfo[];
+};
+
 /** Local server pairing details returned by GET /api/nodes/self for pairing on another machine. */
 export type WorkbenchNodeSelfPairingInfo = {
-  id: 'local';
+  id: string;
+  peerId?: string;
   machineName?: string;
   hostname: string;
   platform?: string;
   port: number;
+  urls?: string[];
   nodeToken: string;
 };
 
@@ -473,6 +523,9 @@ export type GroupChannelParticipant = {
   taskTitle?: string | null;
   sessionId?: string | null;
   sessionLabel?: string | null;
+  agentId?: string | null;
+  memberRole?: string | null;
+  avatarPokemonId?: number | null;
   label: string;
 };
 
@@ -481,24 +534,34 @@ export type GroupChannelRecord = {
   id: string;
   kind: GroupChannelKind;
   title: string;
+  avatar?: string | null;
   projectNodeId?: string | null;
   projectId?: string | null;
-  projectStatus?: 'todo' | 'in_progress' | 'in_review' | 'done' | 'archived' | null;
+  projectStatus?: WorkbenchTaskStatus | null;
   participants: GroupChannelParticipant[];
+  rev?: number;
+  deletedAt?: string | null;
+  hidden?: boolean;
   createdAt: string;
   updatedAt: string;
 };
 
 /** Channel list item returned by `GET /api/group/channels` and `/ws/group` channel updates. */
 export type GroupChannelSummary = GroupChannelRecord & {
-  lastMessageId: number | null;
+  lastMessageSortKey: string | null;
   lastMessagePreview: string | null;
   lastMessageAt: string | null;
   lastSenderName: string | null;
+  lastSenderType?: GroupMessageSenderType | null;
+  lastSenderNodeId?: string | null;
+  lastSenderAgentId?: string | null;
+  lastSenderSessionId?: string | null;
+  lastSenderTaskId?: string | null;
   unreadCount: number;
+  ownerOffline?: boolean;
 };
 
-/** Image attachment archived permanently in Hub's `~/.cloudcli/assets/` media store. */
+/** Image attachment archived permanently in local media/blob storage. */
 export type GroupMessageImageAttachment = {
   kind: 'image';
   filename: string;
@@ -506,6 +569,9 @@ export type GroupMessageImageAttachment = {
   name: string;
   nodeId?: string;
   originalPath?: string;
+  sha256?: string;
+  mimeType?: string;
+  blobUrl?: string;
 };
 
 /** Code/document file attachment with explicit owning node and normalized path. */
@@ -523,9 +589,9 @@ export type GroupMessageAttachment =
 
 /** Persisted workbench group chat message returned by GET/POST /api/group/messages and /ws/group. */
 export type GroupMessage = {
-  id: number;
   msgUid: string;
-  channelId?: string;
+  sortKey: string;
+  channelId: string;
   senderType: GroupMessageSenderType;
   senderName: string;
   nodeId: string;
@@ -535,6 +601,7 @@ export type GroupMessage = {
   agentId?: string | null;
   sessionId: string | null;
   provider: string | null;
+  avatarPokemonId?: number | null;
   kind: GroupMessageKind;
   background: string | null;
   conclusion: string | null;
@@ -546,12 +613,13 @@ export type GroupMessage = {
   createdAt: string;
 };
 
-/** Persisted reader cursor returned alongside group chat history and read acknowledgements. */
+/** Persisted Max-CRDT reader cursor returned alongside group chat history and read acknowledgements. */
 export type GroupCursor = {
   readerId: string;
   channelId?: string;
-  lastMessageId: number;
-  updatedAt: string;
+  lastReadSortKey: string;
+  updatedHlc?: string;
+  updatedAt?: string;
 };
 
 /** Role of a session member in the FRIDAY agent chatroom. */
@@ -565,11 +633,12 @@ export type GroupMemberRecord = {
   memberId: string;
   agentId?: string | null;
   mentionId?: string | null;
+  avatarPokemonId?: number | null;
   nodeId: string;
   nodeName: string;
   taskId: string;
   taskTitle: string;
-  taskStatus: 'in_progress' | 'done' | 'archived';
+  taskStatus: WorkbenchTaskStatus;
   repos: string[];
   sessionId: string | null;
   ptyKey?: string | null;
@@ -591,7 +660,7 @@ export type GroupUnassignedTaskRecord = {
   nodeName: string;
   taskId: string;
   taskTitle: string;
-  taskStatus: 'in_progress' | 'done' | 'archived';
+  taskStatus: WorkbenchTaskStatus;
   repos: string[];
   role: GroupMemberRole;
   mentionHandle: string;
@@ -625,6 +694,12 @@ export type GroupChannelsPayload = {
   totalUnreadCount: number;
 };
 
+/** Response returned by `PATCH /api/group/channels/:channelId/hidden`. */
+export type GroupSetChannelHiddenPayload = {
+  channel: GroupChannelSummary;
+  totalUnreadCount: number;
+};
+
 /** Response returned by `POST /api/group/channels/dm`. */
 export type GroupCreateDmPayload = {
   channel: GroupChannelSummary;
@@ -633,10 +708,12 @@ export type GroupCreateDmPayload = {
 
 /** Paginated response returned by GET /api/group/messages. */
 export type GroupMessagesPayload = {
-  channelId?: string;
+  channelId: string;
   messages: GroupMessage[];
   hasMore: boolean;
-  latestId: number;
+  hasMoreBefore: boolean;
+  latestSortKey: string;
+  oldestSortKey: string;
   cursor: GroupCursor;
   unreadCount: number;
   totalUnreadCount?: number;
@@ -644,29 +721,33 @@ export type GroupMessagesPayload = {
 
 /** Response returned by POST /api/group/messages. */
 export type GroupPostMessagePayload = {
-  channelId?: string;
+  channelId: string;
   channel?: GroupChannelSummary;
   message: GroupMessage;
   deduplicated: boolean;
   unreadCount: number;
   channelUnreadCount?: number;
   totalUnreadCount?: number;
+  skippedOfflineMentions?: string[];
+  syncOp?: SyncOpRecord;
 };
 
 /** Response returned by POST /api/group/read. */
 export type GroupMarkReadPayload = {
-  channelId?: string;
-  readerId: string;
-  lastMessageId: number;
+  channelId: string;
+  cursor: GroupCursor;
   unreadCount: number;
+  channelUnreadCount?: number;
   totalUnreadCount?: number;
+  syncOp?: SyncOpRecord;
 };
 
 /** User-facing notification event pushed to the browser when foreground Toast alerts are allowed. */
 export type GroupNotification = {
   id: string;
-  messageId: number;
-  channelId?: string;
+  msgUid: string;
+  sortKey: string;
+  channelId: string;
   title: string;
   body: string;
   reason: 'owner_mention' | 'needs_attention' | 'member_error';

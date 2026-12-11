@@ -1,3 +1,5 @@
+import type { NodesService } from '@/modules/nodes/index.js';
+import type { SyncService } from '@/modules/sync/index.js';
 import { createTasksDispatchRouter } from '@/modules/tasks/tasks.dispatch.js';
 import {
   escapePbtxtString,
@@ -88,6 +90,9 @@ export function createTasksModule(
   workbenchRoot: string,
   options?: {
     serverPort?: number;
+    nodesService?: Pick<NodesService, 'listStoredRemoteNodes' | 'getSelfId'>
+      & Partial<Pick<NodesService, 'isPeerOnline' | 'getSelfDisplayName'>>;
+    syncService?: SyncService;
     resolveProviderSessionId?: (sessionId: string, provider: string) => string | null | undefined;
   },
 ) {
@@ -95,16 +100,20 @@ export function createTasksModule(
   let syncProjectGroupChannelHandler: SyncProjectGroupChannelFn | null = null;
   let onProjectMemberNewlyBoundHandler: OnProjectMemberNewlyBoundFn | null = null;
   let onTasksMutatedHandler: ((event: { taskId?: string }) => void) | null = null;
+  let findProjectChannelIdHandler: ((projectNodeId: string, projectId: string) => string | null) | null = null;
   let selfRemoteNodeIdResolver: (() => string | null | undefined) | null = null;
   let selfPeerIdResolver: (() => string | null | undefined) | null = null;
   let selfNodeAliasesResolver: (() => ReadonlySet<string> | ReadonlyArray<string> | null | undefined) | null = null;
   const service = createTasksService({
     workbenchRoot,
     serverPort: options?.serverPort,
+    nodesService: options?.nodesService,
+    syncService: options?.syncService,
     getEnsureProjectGroupChannel: () => ensureProjectGroupChannelHandler,
     getSyncProjectGroupChannel: () => syncProjectGroupChannelHandler,
     getOnProjectMemberNewlyBound: () => onProjectMemberNewlyBoundHandler,
     getOnTasksMutated: () => onTasksMutatedHandler,
+    getFindProjectChannelId: () => findProjectChannelIdHandler,
     getSelfRemoteNodeId: () => selfRemoteNodeIdResolver?.() ?? null,
     getSelfPeerId: () => selfPeerIdResolver?.() ?? null,
     getSelfNodeAliases: () => selfNodeAliasesResolver?.() ?? null,
@@ -131,6 +140,9 @@ export function createTasksModule(
     },
     setOnTasksMutated: (handler: ((event: { taskId?: string }) => void) | null) => {
       onTasksMutatedHandler = handler;
+    },
+    setFindProjectChannelId: (handler: ((projectNodeId: string, projectId: string) => string | null) | null) => {
+      findProjectChannelIdHandler = handler;
     },
     setSelfRemoteNodeIdResolver: (resolver: (() => string | null | undefined) | null) => {
       selfRemoteNodeIdResolver = resolver;

@@ -14,6 +14,7 @@ import {
 } from '@/modules/group-chat';
 import { setComposerText } from '@/modules/group-chat/tests/tiptapTestHelpers';
 import { publishAgentsSnapshot } from '@/shared/api';
+import { setCurrentSelfPeerId } from '@/shared/nodeRouting';
 import type {
   GroupChannelSummary,
   GroupMemberNodeStatus,
@@ -73,6 +74,7 @@ vi.mock('@/shared/context/SessionProtectionContext', () => ({
 
 vi.mock('@/modules/nodes', () => ({
   useNodes: () => ({
+    selfPeerId: 'local',
     nodes: [
       { id: 'local', displayName: 'MacBook Air', isLocal: true, status: 'online', platform: 'darwin' },
       { id: 'node-win', displayName: 'Win工作机', isLocal: false, status: 'online', platform: 'win32' },
@@ -261,6 +263,7 @@ const SAMPLE_AGENTS: AgentRecord[] = [
 ];
 
 beforeEach(() => {
+  setCurrentSelfPeerId('local');
   vi.clearAllMocks();
   testMocks.offlineNodeIds.clear();
   testMocks.snapshotsByNode = {
@@ -348,7 +351,7 @@ describe('v2.7.0 Line B: chat context menus & lightweight quote reply', () => {
     const onOpenTerminal = vi.fn();
 
     const aiMessage: GroupMessage = {
-      id: 101,
+      sortKey: '0000000000101:0000:msg-101',
       msgUid: 'msg-uid-101',
       channelId: 'project:proj-alpha',
       senderType: 'member',
@@ -372,7 +375,8 @@ describe('v2.7.0 Line B: chat context menus & lightweight quote reply', () => {
 
     const userMessage: GroupMessage = {
       ...aiMessage,
-      id: 102,
+      msgUid: 'msg-102',
+      sortKey: '0000000000102:0000:msg-102',
       senderType: 'user',
       senderName: '黄皮耗子',
       agentId: null,
@@ -407,16 +411,16 @@ describe('v2.7.0 Line B: chat context menus & lightweight quote reply', () => {
       </div>,
     );
 
-    const aiBubble = screen.getByTestId('group-message-bubble-101');
+    const aiBubble = screen.getByTestId('group-message-bubble-msg-uid-101');
 
     // Shift+Right-Click bypasses custom context menu.
     fireEvent.contextMenu(aiBubble, { clientX: 80, clientY: 90, shiftKey: true });
-    assert.equal(screen.queryByTestId('group-message-context-menu-101'), null);
+    assert.equal(Boolean(screen.queryByTestId('group-message-context-menu-msg-uid-101')), false);
 
     // Without selection: 复制选中文本 is hidden; full AI actions are shown.
     fireEvent.contextMenu(aiBubble, { clientX: 80, clientY: 90 });
-    const aiMenu = screen.getByTestId('group-message-context-menu-101');
-    assert.equal(within(aiMenu).queryByText('复制选中文本'), null);
+    const aiMenu = screen.getByTestId('group-message-context-menu-msg-uid-101');
+    assert.equal(Boolean(within(aiMenu).queryByText('复制选中文本')), false);
     assert.ok(within(aiMenu).getByText('复制全文'));
     assert.ok(within(aiMenu).getByText('引用回复'));
     assert.ok(within(aiMenu).getByText('@提及发送者'));
@@ -432,7 +436,7 @@ describe('v2.7.0 Line B: chat context menus & lightweight quote reply', () => {
     // With non-empty selection: 复制选中文本 appears first.
     selectionSpy.mockReturnValue({ toString: () => 'Markdown 原文' } as Selection);
     fireEvent.contextMenu(aiBubble, { clientX: 80, clientY: 90 });
-    const menuWithSelection = screen.getByTestId('group-message-context-menu-101');
+    const menuWithSelection = screen.getByTestId('group-message-context-menu-msg-uid-101');
     const menuItems = within(menuWithSelection).getAllByRole('menuitem');
     assert.equal(menuItems[0]?.textContent?.trim(), '复制选中文本');
     fireEvent.click(menuItems[0]!);
@@ -442,33 +446,33 @@ describe('v2.7.0 Line B: chat context menus & lightweight quote reply', () => {
 
     // @提及发送者, 私聊发送者, 打开该员工终端, 引用回复
     fireEvent.contextMenu(aiBubble, { clientX: 80, clientY: 90 });
-    fireEvent.click(within(screen.getByTestId('group-message-context-menu-101')).getByText('@提及发送者'));
+    fireEvent.click(within(screen.getByTestId('group-message-context-menu-msg-uid-101')).getByText('@提及发送者'));
     assert.equal(onMentionSender.mock.calls[0]?.[0]?.id, 'agent:local:eng-1');
     assert.equal(onMentionSender.mock.calls[0]?.[0]?.label, '工程 1 号');
 
     fireEvent.contextMenu(aiBubble, { clientX: 80, clientY: 90 });
-    fireEvent.click(within(screen.getByTestId('group-message-context-menu-101')).getByText('私聊发送者'));
+    fireEvent.click(within(screen.getByTestId('group-message-context-menu-msg-uid-101')).getByText('私聊发送者'));
     assert.equal(onStartDirectMessage.mock.calls[0]?.[0]?.toAgentId, 'eng-1');
 
     fireEvent.contextMenu(aiBubble, { clientX: 80, clientY: 90 });
-    fireEvent.click(within(screen.getByTestId('group-message-context-menu-101')).getByText('打开该员工终端'));
+    fireEvent.click(within(screen.getByTestId('group-message-context-menu-msg-uid-101')).getByText('打开该员工终端'));
     assert.equal(onOpenTerminal.mock.calls[0]?.[0]?.sessionId, 'sess-eng-1');
 
     fireEvent.contextMenu(aiBubble, { clientX: 80, clientY: 90 });
-    fireEvent.click(within(screen.getByTestId('group-message-context-menu-101')).getByText('引用回复'));
+    fireEvent.click(within(screen.getByTestId('group-message-context-menu-msg-uid-101')).getByText('引用回复'));
     assert.equal(onQuoteMessage.mock.calls[0]?.[0]?.senderName, '工程 1 号');
     assert.ok(onQuoteMessage.mock.calls[0]?.[0]?.excerpt.includes('Markdown'));
 
     // User's own message omits @提及发送者, 私聊发送者, 打开该员工终端.
     selectionSpy.mockReturnValue({ toString: () => '' } as Selection);
-    const userBubble = screen.getByTestId('group-message-bubble-102');
+    const userBubble = screen.getByTestId('group-message-bubble-msg-102');
     fireEvent.contextMenu(userBubble, { clientX: 200, clientY: 120 });
-    const userMenu = screen.getByTestId('group-message-context-menu-102');
+    const userMenu = screen.getByTestId('group-message-context-menu-msg-102');
     assert.ok(within(userMenu).getByText('复制全文'));
     assert.ok(within(userMenu).getByText('引用回复'));
-    assert.equal(within(userMenu).queryByText('@提及发送者'), null);
-    assert.equal(within(userMenu).queryByText('私聊发送者'), null);
-    assert.equal(within(userMenu).queryByText('打开该员工终端'), null);
+    assert.equal(Boolean(within(userMenu).queryByText('@提及发送者')), false);
+    assert.equal(Boolean(within(userMenu).queryByText('私聊发送者')), false);
+    assert.equal(Boolean(within(userMenu).queryByText('打开该员工终端')), false);
   });
 
   test('image attachment right-click menu prioritizes 预览大图, 复制图片 (with fallback), 下载原图, plus 复制消息全文 / 引用回复', async () => {
@@ -491,7 +495,7 @@ describe('v2.7.0 Line B: chat context menus & lightweight quote reply', () => {
     const onQuoteMessage = vi.fn();
 
     const imgMessage: GroupMessage = {
-      id: 201,
+      sortKey: '0000000000201:0000:msg-201',
       msgUid: 'msg-uid-201',
       channelId: 'project:proj-alpha',
       senderType: 'member',
@@ -534,7 +538,7 @@ describe('v2.7.0 Line B: chat context menus & lightweight quote reply', () => {
     const imgThumb = await screen.findByTestId('group-chat-image-thumb');
     fireEvent.contextMenu(imgThumb, { clientX: 120, clientY: 140 });
 
-    const imgMenu = screen.getByTestId('group-message-context-menu-201');
+    const imgMenu = screen.getByTestId('group-message-context-menu-msg-uid-201');
     const labels = within(imgMenu).getAllByRole('menuitem').map((el) => el.textContent?.trim());
     assert.deepEqual(labels, ['预览大图', '复制图片', '下载原图', '复制消息全文', '引用回复']);
 
@@ -546,7 +550,7 @@ describe('v2.7.0 Line B: chat context menus & lightweight quote reply', () => {
 
     // 预览大图 opens ImageLightboxModal.
     fireEvent.contextMenu(imgThumb, { clientX: 120, clientY: 140 });
-    fireEvent.click(within(screen.getByTestId('group-message-context-menu-201')).getByText('预览大图'));
+    fireEvent.click(within(screen.getByTestId('group-message-context-menu-msg-uid-201')).getByText('预览大图'));
     await waitFor(() => {
       assert.ok(screen.getByRole('dialog'));
     });
@@ -567,7 +571,7 @@ describe('v2.7.0 Line B: chat context menus & lightweight quote reply', () => {
         participants: [],
         createdAt: '2026-12-01T00:00:00.000Z',
         updatedAt: '2026-12-10T07:00:00.000Z',
-        lastMessageId: 301,
+        lastMessageSortKey: '0000000000301:0000:msg-301',
         lastMessagePreview: '请验收右键菜单方案',
         lastMessageAt: '2026-12-10T07:00:00.000Z',
         lastSenderName: '工程 1 号',
@@ -576,7 +580,7 @@ describe('v2.7.0 Line B: chat context menus & lightweight quote reply', () => {
     ];
     const initialMessages: GroupMessage[] = [
       {
-        id: 301,
+        sortKey: '0000000000301:0000:msg-301',
         msgUid: 'msg-uid-301',
         channelId: 'group',
         senderType: 'member',
@@ -639,7 +643,8 @@ describe('v2.7.0 Line B: chat context menus & lightweight quote reply', () => {
         channelId: 'group',
         message: {
           ...initialMessages[0],
-          id: 302,
+          msgUid: 'msg-uid-302',
+          sortKey: '0000000000302:0000:msg-302',
           senderType: 'user',
           senderName: '黄皮耗子',
           content: body.content,
@@ -655,7 +660,7 @@ describe('v2.7.0 Line B: chat context menus & lightweight quote reply', () => {
       </GroupChatProvider>,
     );
 
-    const bubble = await screen.findByTestId('group-message-bubble-301');
+    const bubble = await screen.findByTestId('group-message-bubble-msg-uid-301');
 
     // 1. Tiptap composer editor does NOT intercept contextmenu (keeps browser native menu).
     const editorEl = screen.getByTestId('group-chat-tiptap-editor');
@@ -665,7 +670,7 @@ describe('v2.7.0 Line B: chat context menus & lightweight quote reply', () => {
 
     // 2. Right-click bubble -> 引用回复 -> quote bar renders above composer.
     fireEvent.contextMenu(bubble, { clientX: 80, clientY: 90 });
-    fireEvent.click(within(screen.getByTestId('group-message-context-menu-301')).getByText('引用回复'));
+    fireEvent.click(within(screen.getByTestId('group-message-context-menu-msg-uid-301')).getByText('引用回复'));
 
     const quoteBar = await screen.findByTestId('composer-reply-quote-bar');
     assert.equal(within(quoteBar).getByTestId('composer-reply-quote-sender').textContent, '工程 1 号');
@@ -676,7 +681,7 @@ describe('v2.7.0 Line B: chat context menus & lightweight quote reply', () => {
 
     // 3. Right-click bubble -> @提及发送者 -> inserts structured mention pill into Tiptap composer.
     fireEvent.contextMenu(bubble, { clientX: 80, clientY: 90 });
-    fireEvent.click(within(screen.getByTestId('group-message-context-menu-301')).getByText('@提及发送者'));
+    fireEvent.click(within(screen.getByTestId('group-message-context-menu-msg-uid-301')).getByText('@提及发送者'));
     await waitFor(() => {
       assert.ok(editorEl.querySelector('[data-mention-id="agent:local:eng-1"]'));
     });
@@ -692,11 +697,11 @@ describe('v2.7.0 Line B: chat context menus & lightweight quote reply', () => {
       `Expected Markdown quote prefix, got: ${sentPayload.content}`,
     );
     assert.deepEqual(sentPayload.mentions, ['agent:local:eng-1']);
-    assert.equal(screen.queryByTestId('composer-reply-quote-bar'), null);
+    assert.equal(Boolean(screen.queryByTestId('composer-reply-quote-bar')), false);
 
     // 4. Dismissing quote bar via × clears quote cleanly and sends plain text without prefix.
     fireEvent.contextMenu(bubble, { clientX: 80, clientY: 90 });
-    fireEvent.click(within(screen.getByTestId('group-message-context-menu-301')).getByText('引用回复'));
+    fireEvent.click(within(screen.getByTestId('group-message-context-menu-msg-uid-301')).getByText('引用回复'));
     assert.ok(await screen.findByTestId('composer-reply-quote-bar'));
     fireEvent.click(screen.getByTestId('composer-reply-quote-clear'));
     assert.equal(screen.queryByTestId('composer-reply-quote-bar'), null);
@@ -721,7 +726,7 @@ describe('v2.7.0 Line B: chat context menus & lightweight quote reply', () => {
       participants: [],
       createdAt: '2026-12-01T00:00:00.000Z',
       updatedAt: '2026-12-10T07:00:00.000Z',
-      lastMessageId: 10,
+      lastMessageSortKey: '0000000000010:0000:msg-10',
       lastMessagePreview: '全员消息',
       lastMessageAt: '2026-12-10T07:00:00.000Z',
       lastSenderName: '黄皮耗子',
@@ -734,10 +739,10 @@ describe('v2.7.0 Line B: chat context menus & lightweight quote reply', () => {
       projectId: 'proj-alpha',
       projectNodeId: 'local',
       projectStatus: 'in_progress',
-      participants: [{ key: 'user:local', kind: 'user', nodeId: 'local', label: '黄皮耗子' }],
+      participants: [{ key: 'user:global', kind: 'user', nodeId: 'local', label: '黄皮耗子' }],
       createdAt: '2026-12-01T00:00:00.000Z',
       updatedAt: '2026-12-10T07:02:00.000Z',
-      lastMessageId: 20,
+      lastMessageSortKey: '0000000000020:0000:msg-20',
       lastMessagePreview: '进行中',
       lastMessageAt: '2026-12-10T07:02:00.000Z',
       lastSenderName: '工程 1 号',
@@ -748,7 +753,7 @@ describe('v2.7.0 Line B: chat context menus & lightweight quote reply', () => {
       kind: 'dm',
       title: '工程 1 号',
       participants: [
-        { key: 'user:local', kind: 'user', nodeId: 'local', label: '黄皮耗子' },
+        { key: 'user:global', kind: 'user', nodeId: 'local', label: '黄皮耗子' },
         {
           key: 'agent:local:eng-1',
           kind: 'session',
@@ -760,7 +765,7 @@ describe('v2.7.0 Line B: chat context menus & lightweight quote reply', () => {
       ],
       createdAt: '2026-12-01T00:00:00.000Z',
       updatedAt: '2026-12-10T07:03:00.000Z',
-      lastMessageId: 30,
+      lastMessageSortKey: '0000000000030:0000:msg-30',
       lastMessagePreview: '私聊消息',
       lastMessageAt: '2026-12-10T07:03:00.000Z',
       lastSenderName: '工程 1 号',
@@ -773,10 +778,10 @@ describe('v2.7.0 Line B: chat context menus & lightweight quote reply', () => {
       projectId: 'proj-archived',
       projectNodeId: 'local',
       projectStatus: 'archived',
-      participants: [{ key: 'user:local', kind: 'user', nodeId: 'local', label: '黄皮耗子' }],
+      participants: [{ key: 'user:global', kind: 'user', nodeId: 'local', label: '黄皮耗子' }],
       createdAt: '2026-12-01T00:00:00.000Z',
       updatedAt: '2026-12-05T07:00:00.000Z',
-      lastMessageId: 40,
+      lastMessageSortKey: '0000000000040:0000:msg-40',
       lastMessagePreview: '已结项',
       lastMessageAt: '2026-12-05T07:00:00.000Z',
       lastSenderName: '阿尔宙斯',
@@ -789,10 +794,10 @@ describe('v2.7.0 Line B: chat context menus & lightweight quote reply', () => {
       projectId: 'win-proj',
       projectNodeId: 'node-win',
       projectStatus: 'in_progress',
-      participants: [{ key: 'user:local', kind: 'user', nodeId: 'local', label: '黄皮耗子' }],
+      participants: [{ key: 'user:global', kind: 'user', nodeId: 'local', label: '黄皮耗子' }],
       createdAt: '2026-12-01T00:00:00.000Z',
       updatedAt: '2026-12-10T07:01:00.000Z',
-      lastMessageId: 50,
+      lastMessageSortKey: '0000000000050:0000:msg-50',
       lastMessagePreview: '远端消息',
       lastMessageAt: '2026-12-10T07:01:00.000Z',
       lastSenderName: '固拉多',
@@ -915,7 +920,7 @@ describe('v2.7.0 Line B: chat context menus & lightweight quote reply', () => {
       ],
       createdAt: '2026-12-01T00:00:00.000Z',
       updatedAt: '2026-12-10T07:00:00.000Z',
-      lastMessageId: 1,
+      lastMessageSortKey: '0000000000001:0000:msg-1',
       lastMessagePreview: null,
       lastMessageAt: null,
       lastSenderName: null,
@@ -1078,7 +1083,7 @@ describe('v2.7.0 Line B: chat context menus & lightweight quote reply', () => {
     const selectionSpy = vi.spyOn(window, 'getSelection');
 
     const linkMessage: GroupMessage = {
-      id: 401,
+      sortKey: '0000000000401:0000:msg-401',
       msgUid: 'msg-uid-401',
       channelId: 'group',
       senderType: 'member',
@@ -1121,7 +1126,7 @@ describe('v2.7.0 Line B: chat context menus & lightweight quote reply', () => {
     // 2. Right-clicking the link shows 新标签页打开链接 + 复制链接地址.
     selectionSpy.mockReturnValue({ toString: () => '' } as Selection);
     fireEvent.contextMenu(extLink, { clientX: 100, clientY: 110 });
-    const linkMenu = screen.getByTestId('group-message-context-menu-401');
+    const linkMenu = screen.getByTestId('group-message-context-menu-msg-uid-401');
     assert.ok(within(linkMenu).getByText('新标签页打开链接'));
     assert.ok(within(linkMenu).getByText('复制链接地址'));
 
@@ -1133,20 +1138,20 @@ describe('v2.7.0 Line B: chat context menus & lightweight quote reply', () => {
     ]);
 
     fireEvent.contextMenu(extLink, { clientX: 100, clientY: 110 });
-    fireEvent.click(within(screen.getByTestId('group-message-context-menu-401')).getByText('复制链接地址'));
+    fireEvent.click(within(screen.getByTestId('group-message-context-menu-msg-uid-401')).getByText('复制链接地址'));
     await waitFor(() => {
       assert.equal(writeTextMock.mock.calls.at(-1)?.[0], 'https://friday.example.com/docs');
     });
 
     // 3. Selection snapshot protection: clearing window.getSelection() after contextmenu still copies snapshotted text.
     selectionSpy.mockReturnValue({ toString: () => '快照选区文本' } as Selection);
-    const bubble = screen.getByTestId('group-message-bubble-401');
+    const bubble = screen.getByTestId('group-message-bubble-msg-uid-401');
     fireEvent.contextMenu(bubble, { clientX: 110, clientY: 120 });
 
     // Simulate browser clearing selection before the user clicks the menu item.
     selectionSpy.mockReturnValue({ toString: () => '' } as Selection);
 
-    const snapMenu = screen.getByTestId('group-message-context-menu-401');
+    const snapMenu = screen.getByTestId('group-message-context-menu-msg-uid-401');
     fireEvent.click(within(snapMenu).getByText('复制选中文本'));
     await waitFor(() => {
       assert.equal(writeTextMock.mock.calls.at(-1)?.[0], '快照选区文本');

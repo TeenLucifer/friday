@@ -4,11 +4,11 @@ import type { AgentRecord } from '@/modules/agents';
 import { formatStructuredMentionPreview, type ResolveStructuredMentionContext } from '@/modules/group-chat/structuredMentions';
 import { useTasks, type NodeTaskSnapshot } from '@/modules/tasks';
 import { getFreshAgentsSnapshot, subscribeAgentsSnapshot } from '@/shared/api';
-import { COORDINATOR_TASK_ID, normalizeNodeId } from '@/shared/nodeRouting';
+import { COORDINATOR_TASK_ID, normalizePeerId } from '@/shared/nodeRouting';
 import type { WorkbenchTask } from '@/shared/types';
 
 export type ComposerReplyQuote = {
-  messageId: number;
+  msgUid: string;
   senderName: string;
   excerpt: string;
 };
@@ -241,21 +241,21 @@ export function findMatchingAgentRecord(
   },
 ): AgentRecord | null {
   if (!Array.isArray(agents) || agents.length === 0) return null;
-  const normNode = normalizeNodeId(target.nodeId);
+  const normNode = normalizePeerId(target.nodeId);
   const cleanAgentId = target.agentId?.trim() || '';
   const cleanSessionId = target.sessionId?.trim().toLowerCase() || '';
   const isOwner = Boolean(target.isOwner || target.taskId?.trim() === COORDINATOR_TASK_ID);
 
   if (cleanAgentId) {
     const exact = agents.find(
-      (a) => normalizeNodeId(a.nodeId) === normNode && a.id === cleanAgentId,
+      (a) => normalizePeerId(a.nodeId) === normNode && a.id === cleanAgentId,
     );
     if (exact) return exact;
   }
   if (cleanSessionId) {
     const bySession = agents.find(
       (a) =>
-        normalizeNodeId(a.nodeId) === normNode
+        normalizePeerId(a.nodeId) === normNode
         && (a.sessionId?.trim().toLowerCase() ?? '') === cleanSessionId,
     );
     if (bySession) return bySession;
@@ -263,9 +263,9 @@ export function findMatchingAgentRecord(
   if (isOwner) {
     const coordinator =
       agents.find(
-        (a) => normalizeNodeId(a.nodeId) === normNode && a.role?.trim() === '总控' && a.status !== 'archived',
+        (a) => normalizePeerId(a.nodeId) === normNode && a.role?.trim() === '总控' && a.status !== 'archived',
       )
-      ?? agents.find((a) => normalizeNodeId(a.nodeId) === normNode && a.role?.trim() === '总控');
+      ?? agents.find((a) => normalizePeerId(a.nodeId) === normNode && a.role?.trim() === '总控');
     if (coordinator) return coordinator;
   }
   return null;

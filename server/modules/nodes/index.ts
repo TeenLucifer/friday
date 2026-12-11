@@ -1,5 +1,6 @@
 import type { WebSocket } from 'ws';
 
+import type { SyncOpRecord } from '@shared/sync-contract.js';
 import { createLanDiscoveryService } from '@/modules/nodes/nodes.discovery.js';
 import {
   createNodeHttpProxyRouter,
@@ -37,7 +38,6 @@ export {
   deriveNodeDisplayName,
   getLocalMachineName,
   isValidPeerId,
-  LOCAL_NODE_ID,
   sanitizeRemoteNode,
   validateNodeUrl,
 } from '@/modules/nodes/nodes.service.js';
@@ -59,15 +59,21 @@ export type {
 
 /** Composition root factory used by server/index.ts to mount /api/nodes, HTTP proxy, LAN discovery and WS shell relay. */
 export function createNodesModule(options: { serverPort?: number } = {}) {
+  let onSyncOpsReceivedHandler: ((ops: SyncOpRecord[]) => void) | null = null;
   const service = createNodesService({ serverPort: options.serverPort });
   const discovery = createLanDiscoveryService({ nodesService: service });
   const router = createNodesRouter(service, { discovery });
-  const proxyRouter = createNodeHttpProxyRouter(service);
+  const proxyRouter = createNodeHttpProxyRouter(service, {
+    getOnSyncOpsReceived: () => onSyncOpsReceivedHandler,
+  });
   return {
     service,
     discovery,
     router,
     proxyRouter,
+    setOnSyncOpsReceived: (handler: ((ops: SyncOpRecord[]) => void) | null) => {
+      onSyncOpsReceivedHandler = handler;
+    },
     start: () => {
       discovery.start();
       void service.syncPairedPeersOnBoot().catch(() => undefined);

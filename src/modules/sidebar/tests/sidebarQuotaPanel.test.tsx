@@ -16,6 +16,7 @@ import {
   shouldShowGroupHeader,
   sortQuotaItems,
 } from '@/modules/sidebar/utils/quotaFormat';
+import { setCurrentSelfPeerId } from '@/shared/nodeRouting';
 import type { ProviderQuotaSnapshot, QuotaResponse } from '@/shared/types';
 
 const mockQuotaGet = vi.fn();
@@ -47,13 +48,22 @@ vi.mock('@/shared/api', async (importOriginal) => {
 });
 
 vi.mock('@/modules/nodes/NodesContext', () => ({
+  isNodeOnline: (node: { isLocal?: boolean; status?: string }) => Boolean(node?.isLocal || node?.status === 'online'),
   useNodes: () => ({
+    selfPeerId: 'local',
     nodes: mockNodes,
+    onlineNodes: mockNodes.filter((n) => n.isLocal || n.status === 'online'),
     activeNodeId: mockActiveNodeId,
     activeNode: mockNodes.find((n) => n.id === mockActiveNodeId) ?? mockNodes[0],
     setActiveNodeId: (nextId: string) => {
       mockSetActiveNodeId(nextId);
       mockActiveNodeId = nextId;
+    },
+    isLocalNodeId: (nodeId?: string | null) => !nodeId || nodeId === 'local',
+    isNodeOffline: (nodeId?: string | null) => {
+      if (!nodeId || nodeId === 'local') return false;
+      const matched = mockNodes.find((n) => n.id === nodeId);
+      return Boolean(matched && !matched.isLocal && matched.status !== 'online');
     },
     refreshNodes: vi.fn(),
   }),
@@ -206,6 +216,7 @@ function buildSampleQuotaResponse(nowMs: number): QuotaResponse {
 }
 
 beforeEach(() => {
+  setCurrentSelfPeerId('local');
   mockQuotaGet.mockReset();
   mockSetActiveNodeId.mockReset();
   mockActiveNodeId = 'local';
@@ -219,6 +230,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  setCurrentSelfPeerId('');
   resetQuotaStoreForTests();
 });
 

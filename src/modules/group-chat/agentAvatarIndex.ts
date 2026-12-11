@@ -1,5 +1,5 @@
 import { POKEDEX_MAX_ID, POKEDEX_MIN_ID } from '@/modules/group-chat/pokemonAvatars';
-import { COORDINATOR_TASK_ID, normalizeNodeId } from '@/shared/nodeRouting';
+import { COORDINATOR_TASK_ID, normalizePeerId } from '@/shared/nodeRouting';
 import type { GroupChannelSummary, GroupMemberRecord } from '@/shared/types';
 
 export type AgentAvatarSourceProject = {
@@ -70,9 +70,9 @@ function readValidPokemonLevel(value?: number | null): number | null {
     : null;
 }
 
-/** Normalizes any node identifier (`''`, `'local'`, `'hub'`, or remote `'node-*'`) while preserving `'hub'` distinct from `'local'`. */
+/** Normalizes any peer/node identifier to a canonical `peerId`. */
 export function normalizeAvatarNodeId(nodeId?: string | null): string {
-  return normalizeNodeId(nodeId);
+  return normalizePeerId(nodeId);
 }
 
 function hasAnyIndexEntries(index?: AgentAvatarIndex | null): index is AgentAvatarIndex {

@@ -7,7 +7,7 @@ import {
   useTasksSafe,
 } from '@/modules/group-chat/chatContextMenuHelpers';
 import { useBusySessionIdSetOptional } from '@/shared/context/SessionProtectionContext';
-import { normalizeNodeId } from '@/shared/nodeRouting';
+import { normalizePeerId } from '@/shared/nodeRouting';
 import type { WorkbenchTask } from '@/shared/types';
 
 const LazyTaskDetailDrawer = lazy(async () => {
@@ -43,7 +43,7 @@ export function ChatProjectDetailDrawerHost({
   const publishedAgents = usePublishedAgentsSnapshot();
   const busySessionIds = useBusySessionIdSetOptional();
 
-  const normalizedNodeId = target ? normalizeNodeId(target.nodeId) : null;
+  const normalizedNodeId = target ? normalizePeerId(target.nodeId) : null;
   const snapshot = useMemo(() => {
     if (!tasksCtx || !normalizedNodeId) return null;
     return tasksCtx.snapshotsByNode?.[normalizedNodeId] ?? tasksCtx.getNodeSnapshot?.(normalizedNodeId) ?? null;

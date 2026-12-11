@@ -83,6 +83,7 @@ import {
   unhideChannel,
 } from '@/modules/group-chat/hiddenChannelsStore';
 import { PINNED_CHANNELS_STORAGE_KEY } from '@/modules/group-chat/pinnedChannelsStore';
+import { setCurrentSelfPeerId } from '@/shared/nodeRouting';
 import type {
   GroupChannelSummary,
   GroupMemberRecord,
@@ -134,7 +135,7 @@ const SAMPLE_CHANNELS: GroupChannelSummary[] = [
     participants: [],
     createdAt: '2026-12-04T00:00:00.000Z',
     updatedAt: '2026-12-04T00:12:00.000Z',
-    lastMessageId: 3,
+    lastMessageSortKey: '0000000000003:0000:msg-3',
     lastMessagePreview: '已验收后端改动',
     lastMessageAt: '2026-12-04T00:12:00.000Z',
     lastSenderName: '星期五',
@@ -150,7 +151,7 @@ const SAMPLE_CHANNELS: GroupChannelSummary[] = [
     ],
     createdAt: '2026-12-04T00:05:00.000Z',
     updatedAt: '2026-12-04T00:11:00.000Z',
-    lastMessageId: 20,
+    lastMessageSortKey: '0000000000020:0000:msg-20',
     lastMessagePreview: '训练精度已达 98%',
     lastMessageAt: '2026-12-04T00:11:00.000Z',
     lastSenderName: 'Windows训练',
@@ -245,7 +246,8 @@ const SAMPLE_TASKS: WorkbenchTask[] = [
 
 const SAMPLE_MESSAGES: GroupMessage[] = [
   {
-    id: 1,
+    channelId: 'group',
+    sortKey: '0000000000001:0000:msg-1',
     msgUid: 'uid-1',
     senderType: 'member',
     senderName: 'Agent 工作群',
@@ -265,7 +267,8 @@ const SAMPLE_MESSAGES: GroupMessage[] = [
     createdAt: '2026-12-04T00:10:00.000Z',
   },
   {
-    id: 2,
+    channelId: 'group',
+    sortKey: '0000000000002:0000:msg-2',
     msgUid: 'uid-2',
     senderType: 'owner',
     senderName: '星期五',
@@ -285,7 +288,8 @@ const SAMPLE_MESSAGES: GroupMessage[] = [
     createdAt: '2026-12-04T00:11:00.000Z',
   },
   {
-    id: 3,
+    channelId: 'group',
+    sortKey: '0000000000003:0000:msg-3',
     msgUid: 'uid-3',
     senderType: 'system',
     senderName: '系统兜底播报',
@@ -400,6 +404,7 @@ function makeJsonResponse(data: unknown, status = 200): Response {
 }
 
 beforeEach(() => {
+  setCurrentSelfPeerId('local');
   window.localStorage.removeItem(PINNED_CHANNELS_STORAGE_KEY);
   window.localStorage.removeItem(HIDDEN_CHANNELS_STORAGE_KEY);
   window.localStorage.removeItem(GROUP_CHAT_DRAFTS_STORAGE_KEY);
@@ -521,16 +526,16 @@ beforeEach(() => {
     return makeJsonResponse(
       {
         channel: {
-          id: `dm:task:${nodeId}:${taskId}__user:local`,
+          id: `dm:task:${nodeId}:${taskId}__user:global`,
           kind: 'dm',
           title,
           participants: [
-            { key: 'user:local', kind: 'user', nodeId: 'local', label: '我' },
+            { key: 'user:global', kind: 'user', nodeId: 'local', label: '我' },
             { key: `task:${nodeId}:${taskId}`, kind: taskId === '_friday' ? 'owner' : 'task', nodeId, nodeName: nodeId === 'node-win' ? 'Win工作机' : 'MacBook', taskId, label: title },
           ],
           createdAt: '2026-12-04T00:15:00.000Z',
           updatedAt: '2026-12-04T00:15:00.000Z',
-          lastMessageId: null,
+          lastMessageSortKey: null,
           lastMessagePreview: null,
           lastMessageAt: null,
           lastSenderName: null,
@@ -548,7 +553,7 @@ beforeEach(() => {
         channelId,
         messages: [
           {
-            id: 20,
+            sortKey: '0000000000020:0000:msg-20',
             msgUid: 'uid-20',
             channelId,
             senderType: 'member',
@@ -571,7 +576,7 @@ beforeEach(() => {
         ],
         hasMore: false,
         latestId: 20,
-        cursor: { readerId: 'user:local', channelId, lastMessageId: 19, updatedAt: '' },
+        cursor: { readerId: 'user:global', channelId, lastMessageSortKey: '0000000000019:0000:msg-19', updatedAt: '' },
         unreadCount: 1,
         totalUnreadCount: 2,
       });
@@ -581,16 +586,16 @@ beforeEach(() => {
       messages: channelId === 'group' ? SAMPLE_MESSAGES : [],
       hasMore: false,
       latestId: channelId === 'group' ? 3 : 0,
-      cursor: { readerId: 'user:local', channelId, lastMessageId: 1, updatedAt: '' },
+      cursor: { readerId: 'user:global', channelId, lastMessageSortKey: '0000000000001:0000:msg-1', updatedAt: '' },
       unreadCount: channelId === 'group' ? 2 : 0,
       totalUnreadCount: 2,
     });
   });
-  mockMarkRead.mockImplementation(async (body?: { channelId?: string; lastMessageId?: number }) =>
+  mockMarkRead.mockImplementation(async (body?: { channelId?: string; lastMessageSortKey?: string }) =>
     makeJsonResponse({
       channelId: body?.channelId || 'group',
-      readerId: 'user:local',
-      lastMessageId: body?.lastMessageId ?? 3,
+      readerId: 'user:global',
+      lastMessageSortKey: body?.lastMessageSortKey ?? '0000000000003:0000:msg-3',
       unreadCount: 0,
       totalUnreadCount: 0,
     }),
@@ -600,7 +605,7 @@ beforeEach(() => {
     return makeJsonResponse({
       channelId,
       message: {
-        id: 4,
+        sortKey: '0000000000004:0000:msg-4',
         msgUid: 'uid-4',
         channelId,
         senderType: 'user',
@@ -630,7 +635,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
-  window.localStorage.removeItem('friday:chat-sidebar-node-expanded');
+  window.localStorage.removeItem('friday.v3.chat.sidebarNodeExpanded');
   vi.unstubAllGlobals();
 });
 
@@ -720,7 +725,7 @@ test('opens group-chat Dockview tab via toggle button, clears unread when active
   await waitFor(() => {
     assert.equal(screen.getByTestId('group-chat-unread-badge').textContent, '3');
   });
-  assert.equal(screen.queryByTestId('group-chat-panel'), null);
+  assert.equal(Boolean(screen.queryByTestId('group-chat-panel')), false);
 
   // Clicking toggle invokes registered Dockview openGroupChat handler -> mounts fluid GroupChatPanel & clears unread.
   fireEvent.click(toggleBtn);
@@ -729,8 +734,8 @@ test('opens group-chat Dockview tab via toggle button, clears unread when active
   assert.ok(panel.className.includes('h-full'));
   assert.ok(panel.className.includes('w-full'));
   // Drawer-only resize handle and sidebar close button are gone in Dockview tab mode.
-  assert.equal(screen.queryByRole('separator', { name: '调整工作群宽度' }), null);
-  assert.equal(within(panel).queryByRole('button', { name: '收起工作群' }), null);
+  assert.equal(Boolean(screen.queryByRole('separator', { name: '调整工作群宽度' })), false);
+  assert.equal(Boolean(within(panel).queryByRole('button', { name: '收起工作群' })), false);
 
   await waitFor(() => {
     assert.ok(mockMarkRead.mock.calls.length >= 1);
@@ -741,7 +746,7 @@ test('opens group-chat Dockview tab via toggle button, clears unread when active
   assert.ok(screen.getByText('完成 Phase 1 后端模块开发'));
   assert.ok(screen.getByText('批量唤醒'));
   assert.ok(screen.getAllByText('创世神').length >= 1);
-  assert.equal(screen.queryByText('群主'), null);
+  assert.equal(Boolean(screen.queryByText('群主')), false);
   assert.ok(screen.getByText('系统提示'));
 
   // Clicking artifact button invokes workspaceActions.openTaskFile directly.
@@ -758,7 +763,7 @@ test('protects Chinese IME Enter composition, removes redundant @星期五 short
   const textarea = await screen.findByLabelText('发送工作群消息');
 
   // Redundant standalone @星期五 quick button is removed (typing @ already pins 星期五 first).
-  assert.equal(screen.queryByRole('button', { name: '@星期五' }), null);
+  assert.equal(Boolean(screen.queryByRole('button', { name: '@星期五' })), false);
 
   // Typing + Enter during IME composition must NOT submit.
   setComposerText(textarea, '@星期五 请检查');
@@ -794,8 +799,10 @@ test('reports visibility over /ws/group and renders clickable foreground Toast n
   assert.ok(ws.sent.some((payload) => payload.includes('"type":"visibility"')));
 
   const notification: GroupNotification = {
+    channelId: 'group',
     id: 'notif-1',
-    messageId: 2,
+    msgUid: 'msg-2',
+    sortKey: '0000000000002:0000:msg-2',
     title: '星期五 · 工作群提醒',
     body: 'Phase 1 已就绪，请审阅',
     reason: 'owner_mention',
@@ -830,7 +837,7 @@ test('reports visibility over /ws/group and renders clickable foreground Toast n
   assert.equal(onOpenPanel.mock.calls.length, 1);
   assert.ok(screen.getByTestId('group-chat-panel'));
   assert.equal(mockSetFocusedTask.mock.calls.at(-1)?.[0], 'friday-group-chat');
-  assert.equal(screen.queryByTestId('group-chat-toast-container'), null);
+  assert.equal(Boolean(screen.queryByTestId('group-chat-toast-container')), false);
 });
 
 test('auto-opens group-chat Dockview tab when ?openGroup=1 is in URL and clears the one-shot query parameter', async () => {
@@ -869,7 +876,8 @@ test('GroupChatToggleButton icon variant renders a compact h-6 w-6 icon button w
 
 test('GroupChatMessageCard applies scoped group-chat-markdown class while preserving nested list, code, and table semantics', () => {
   const nestedReport: GroupMessage = {
-    id: 27,
+    channelId: 'group',
+    sortKey: '0000000000027:0000:msg-27',
     msgUid: 'uid-27',
     senderType: 'member',
     senderName: 'beta-stress-test',
@@ -923,7 +931,8 @@ test('GroupChatMessageCard collapses long reports by max-height, expands/collaps
 
   try {
     const longReport: GroupMessage = {
-      id: 101,
+      channelId: 'group',
+      sortKey: '0000000000101:0000:msg-101',
       msgUid: 'uid-101',
       senderType: 'member',
       senderName: 'beta-stress-test',
@@ -945,14 +954,14 @@ test('GroupChatMessageCard collapses long reports by max-height, expands/collaps
 
     const shortReport: GroupMessage = {
       ...longReport,
-      id: 102,
+      sortKey: '0000000000102:0000:msg-102',
       msgUid: 'uid-102',
       conclusion: '简短结论，无需折叠',
     };
 
     const secondLongReport: GroupMessage = {
       ...longReport,
-      id: 103,
+      sortKey: '0000000000103:0000:msg-103',
       msgUid: 'uid-103',
       conclusion: 'LONG_REPORT_MARKER 另一条长汇报',
     };
@@ -975,7 +984,7 @@ test('GroupChatMessageCard collapses long reports by max-height, expands/collaps
     // Clicking 展开全文 removes collapse cap and switches label to 收起.
     fireEvent.click(expandBtn);
     assert.equal(conclusionBox.getAttribute('data-collapsed'), 'false');
-    assert.equal(screen.queryByTestId('group-report-conclusion-fade'), null);
+    assert.equal(Boolean(screen.queryByTestId('group-report-conclusion-fade')), false);
     const collapseBtn = within(conclusionBox).getByRole('button', { name: '收起' });
     assert.equal(collapseBtn.getAttribute('aria-expanded'), 'true');
 
@@ -990,8 +999,8 @@ test('GroupChatMessageCard collapses long reports by max-height, expands/collaps
     await waitFor(() => {
       assert.equal(screen.getByTestId('group-report-conclusion').getAttribute('data-collapsed'), 'false');
     });
-    assert.equal(screen.queryByRole('button', { name: '展开全文' }), null);
-    assert.equal(screen.queryByRole('button', { name: '收起' }), null);
+    assert.equal(Boolean(screen.queryByRole('button', { name: '展开全文' })), false);
+    assert.equal(Boolean(screen.queryByRole('button', { name: '收起' })), false);
   } finally {
     if (originalScrollHeight) {
       Object.defineProperty(HTMLElement.prototype, 'scrollHeight', originalScrollHeight);
@@ -1003,7 +1012,8 @@ test('GroupChatMessageCard collapses long reports by max-height, expands/collaps
 
 test('GroupChatMessageCard renders clickable artifacts on non-report chat messages too', () => {
   const chatWithArtifacts: GroupMessage = {
-    id: 201,
+    channelId: 'group',
+    sortKey: '0000000000201:0000:msg-201',
     msgUid: 'uid-201',
     senderType: 'member',
     senderName: 'Agent 任务管理系统',
@@ -1025,7 +1035,7 @@ test('GroupChatMessageCard renders clickable artifacts on non-report chat messag
 
   render(<GroupChatMessageCard message={chatWithArtifacts} onOpenArtifact={mockOpenTaskFile} />);
 
-  assert.equal(screen.queryByTestId('group-report-card'), null);
+  assert.equal(Boolean(screen.queryByTestId('group-report-card')), false);
   assert.ok(screen.getByTestId('group-message-body'));
   const artifactBtn = screen.getByRole('button', { name: /group-chat\.sync\.ts/ });
   fireEvent.click(artifactBtn);
@@ -1148,8 +1158,10 @@ test('suppresses redundant in-page Toast when group-chat tab is visible and focu
   // 1. When user is actively looking at the visible group-chat tab in a focused browser -> Toast is suppressed.
   fireEvent.click(screen.getByText('show-panel'));
   const suppressedNotif: GroupNotification = {
+    channelId: 'group',
     id: 'notif-suppressed',
-    messageId: 301,
+    msgUid: 'msg-301',
+    sortKey: '0000000000301:0000:msg-301',
     title: '星期五 · 不应弹出的提醒',
     body: '用户正在看工作群本身',
     reason: 'owner_mention',
@@ -1175,14 +1187,15 @@ test('suppresses redundant in-page Toast when group-chat tab is visible and focu
       }),
     );
   });
-  assert.equal(screen.queryByTestId('group-chat-toast-container'), null);
+  assert.equal(Boolean(screen.queryByTestId('group-chat-toast-container')), false);
 
   // 2. When user switches to another tab (group-chat obscured) -> Toast displays normally.
   fireEvent.click(screen.getByText('hide-panel'));
   const visibleNotif: GroupNotification = {
     ...suppressedNotif,
     id: 'notif-visible',
-    messageId: 302,
+    msgUid: 'msg-302',
+    sortKey: '0000000000302:0000:msg-302',
     title: '星期五 · 切换标签后的提醒',
     body: '工作群被遮挡时正常弹窗',
   };
@@ -1204,7 +1217,8 @@ test('suppresses redundant in-page Toast when group-chat tab is visible and focu
 
 test('renders wide-screen chatroom layout: full-width message canvas with left agent/owner bubbles, right user bubbles, and centered system notices', async () => {
   const userMsg: GroupMessage = {
-    id: 401,
+    channelId: 'group',
+    sortKey: '0000000000401:0000:msg-401',
     msgUid: 'uid-401',
     senderType: 'user',
     senderName: '我',
@@ -1229,7 +1243,7 @@ test('renders wide-screen chatroom layout: full-width message canvas with left a
       messages: [...SAMPLE_MESSAGES, userMsg],
       hasMore: false,
       latestId: 401,
-      cursor: { readerId: 'user:local', lastMessageId: 401, updatedAt: '' },
+      cursor: { readerId: 'user:global', lastMessageSortKey: '0000000000401:0000:msg-401', updatedAt: '' },
       unreadCount: 0,
     }),
   );
@@ -1239,10 +1253,10 @@ test('renders wide-screen chatroom layout: full-width message canvas with left a
   const messageList = await screen.findByTestId('group-chat-message-list');
   assert.equal(messageList.innerHTML.includes('max-w-4xl'), false);
 
-  const memberCard = await screen.findByTestId('group-message-1');
-  const ownerCard = screen.getByTestId('group-message-2');
-  const systemCard = screen.getByTestId('group-message-3');
-  const userCard = screen.getByTestId('group-message-401');
+  const memberCard = await screen.findByTestId('group-message-uid-1');
+  const ownerCard = screen.getByTestId('group-message-uid-2');
+  const systemCard = screen.getByTestId('group-message-uid-3');
+  const userCard = screen.getByTestId('group-message-uid-401');
 
   // Agent member & owner align left; user aligns right; system notice centers.
   assert.equal(memberCard.getAttribute('data-bubble-align'), 'left');
@@ -1264,7 +1278,7 @@ test('renders wide-screen chatroom layout: full-width message canvas with left a
 test('standalone GroupChatPanel omits desktop nested left channel sidebar and opens mobile drawer on tap', async () => {
   renderWorkspaceGroupChat({ initialTabOpen: true });
   assert.ok(await screen.findByTestId('group-chat-panel'));
-  assert.equal(screen.queryByTestId('group-chat-channel-sidebar'), null);
+  assert.equal(Boolean(screen.queryByTestId('group-chat-channel-sidebar')), false);
 
   const mobileToggle = screen.getByTestId('mobile-chat-channels-toggle');
   assert.ok(mobileToggle.className.includes('md:hidden'));
@@ -1283,10 +1297,10 @@ test('fused left channel sidebar + Dockview GroupChatPanel switches channels, hi
   assert.ok(screen.getByTestId('chat-members-node-group-node-win'));
   assert.ok(screen.getByTestId('chat-members-node-toggle-local'));
   assert.ok(screen.getByTestId('chat-members-node-toggle-node-win'));
-  assert.equal(screen.queryByTestId('members-dormant-toggle'), null);
-  assert.equal(screen.queryByRole('button', { name: '刷新工作群消息' }), null);
-  assert.equal(screen.queryByRole('button', { name: '刷新在线成员' }), null);
-  assert.equal(screen.queryByTestId('chat-toggle-members-button'), null);
+  assert.equal(Boolean(screen.queryByTestId('members-dormant-toggle')), false);
+  assert.equal(Boolean(screen.queryByRole('button', { name: '刷新工作群消息' })), false);
+  assert.equal(Boolean(screen.queryByRole('button', { name: '刷新在线成员' })), false);
+  assert.equal(Boolean(screen.queryByTestId('chat-toggle-members-button')), false);
 
   // Header hides connection badge once WebSocket connects, and shows subtle warning only when disconnected.
   const ws = createdSockets[0];
@@ -1294,7 +1308,7 @@ test('fused left channel sidebar + Dockview GroupChatPanel switches channels, hi
   act(() => {
     ws.onopen?.(new Event('open'));
   });
-  assert.equal(screen.queryByTestId('chat-connection-warning'), null);
+  assert.equal(Boolean(screen.queryByTestId('chat-connection-warning')), false);
   act(() => {
     ws.onclose?.(new CloseEvent('close'));
   });
@@ -1316,7 +1330,7 @@ test('fused left channel sidebar + Dockview GroupChatPanel switches channels, hi
     assert.equal(screen.getByTestId('chat-active-channel-title').textContent, 'Windows训练');
   });
   assert.ok(screen.getByText('透明围观中 · 可直接发消息插话'));
-  assert.equal(screen.queryByTestId('group-chat-members-sidebar'), null);
+  assert.equal(Boolean(screen.queryByTestId('group-chat-members-sidebar')), false);
   assert.ok(await screen.findByText('训练精度已达 98%，随时可以切测。'));
 
   // 3. Jump in and send a message directly into that transparent DM channel.
@@ -1390,7 +1404,7 @@ test('smart @ mention menu exposes Friday + all members (including offline dorma
   pressComposerKey(textarea, { key: 'Enter' });
   assert.equal(mockSendMessage.mock.calls.length, 0);
   assert.equal(getComposerText(textarea), '请看 @{node-win:win-train:sess-win} ');
-  assert.equal(screen.queryByTestId('group-chat-mention-menu'), null);
+  assert.equal(Boolean(screen.queryByTestId('group-chat-mention-menu')), false);
   const boundPill = within(textarea).getByTestId('composer-mention-pill-node-win:win-train:sess-win');
   assert.ok(boundPill.textContent?.includes('@Windows训练-训练主进程'));
   assert.ok(boundPill.textContent?.includes('WIN'));
@@ -1416,7 +1430,7 @@ test('smart @ mention menu exposes Friday + all members (including offline dorma
   fireEvent.compositionEnd(textarea);
 
   pressComposerKey(textarea, { key: 'Escape' });
-  assert.equal(screen.queryByTestId('group-chat-mention-menu'), null);
+  assert.equal(Boolean(screen.queryByTestId('group-chat-mention-menu')), false);
 });
 
 test('groups consecutive messages from same sender within 3 min, inserts 5-min time dividers, and maps full 1,025 Pokémon avatars deterministically', async () => {
@@ -1457,7 +1471,7 @@ test('groups consecutive messages from same sender within 3 min, inserts 5-min t
 
   const groupedTimeline: GroupMessage[] = [
     {
-      id: 501,
+      sortKey: '0000000000501:0000:msg-501',
       msgUid: 'uid-501',
       channelId: 'group',
       senderType: 'member',
@@ -1478,7 +1492,7 @@ test('groups consecutive messages from same sender within 3 min, inserts 5-min t
       createdAt: '2026-12-04T10:00:00.000Z',
     },
     {
-      id: 502,
+      sortKey: '0000000000502:0000:msg-502',
       msgUid: 'uid-502',
       channelId: 'group',
       senderType: 'member',
@@ -1499,7 +1513,7 @@ test('groups consecutive messages from same sender within 3 min, inserts 5-min t
       createdAt: '2026-12-04T10:01:00.000Z',
     },
     {
-      id: 503,
+      sortKey: '0000000000503:0000:msg-503',
       msgUid: 'uid-503',
       channelId: 'group',
       senderType: 'member',
@@ -1527,7 +1541,7 @@ test('groups consecutive messages from same sender within 3 min, inserts 5-min t
       messages: groupedTimeline,
       hasMore: false,
       latestId: 503,
-      cursor: { readerId: 'user:local', channelId: 'group', lastMessageId: 503, updatedAt: '' },
+      cursor: { readerId: 'user:global', channelId: 'group', lastMessageSortKey: '0000000000503:0000:msg-503', updatedAt: '' },
       unreadCount: 0,
       totalUnreadCount: 0,
     }),
@@ -1535,9 +1549,9 @@ test('groups consecutive messages from same sender within 3 min, inserts 5-min t
 
   renderWorkspaceGroupChat({ initialTabOpen: true });
 
-  const msg1 = await screen.findByTestId('group-message-501');
-  const msg2 = screen.getByTestId('group-message-502');
-  const msg3 = screen.getByTestId('group-message-503');
+  const msg1 = await screen.findByTestId('group-message-uid-501');
+  const msg2 = screen.getByTestId('group-message-uid-502');
+  const msg3 = screen.getByTestId('group-message-uid-503');
 
   assert.equal(msg1.getAttribute('data-grouped'), 'false');
   assert.equal(msg2.getAttribute('data-grouped'), 'true');
@@ -1599,7 +1613,7 @@ test('composer supports pasting screenshots, file picker image uploads, removing
     assert.deepEqual(mockSendMessage.mock.calls[0][0].artifacts, [
       '/Users/dev/.cloudcli/assets/clipboard-shot.png',
     ]);
-    assert.equal(screen.queryByTestId('group-chat-pending-images'), null);
+    assert.equal(Boolean(screen.queryByTestId('group-chat-pending-images')), false);
   } finally {
     URL.createObjectURL = origCreateObjectURL;
     URL.revokeObjectURL = origRevokeObjectURL;
@@ -1612,7 +1626,7 @@ test('GroupChatMessageCard renders ~/.cloudcli/assets/ images inline as thumbnai
 
   try {
     const imageAndFileMessage: GroupMessage = {
-      id: 601,
+      sortKey: '0000000000601:0000:msg-601',
       msgUid: 'uid-601',
       channelId: 'group',
       senderType: 'user',
@@ -1639,7 +1653,7 @@ test('GroupChatMessageCard renders ~/.cloudcli/assets/ images inline as thumbnai
     render(<GroupChatMessageCard message={imageAndFileMessage} onOpenArtifact={mockOpenTaskFile} />);
 
     // Pure "[图片]" caption is omitted when inline images render; non-image artifact stays a file capsule.
-    assert.equal(screen.queryByTestId('group-message-body'), null);
+    assert.equal(Boolean(screen.queryByTestId('group-message-body')), false);
     assert.ok(screen.getByRole('button', { name: 'GroupChatSidebar.tsx' }));
 
     // Authenticated image blob loads and renders inside the bubble thumbnail grid.
@@ -1668,7 +1682,7 @@ test('GroupChatMessageCard renders ~/.cloudcli/assets/ images inline as thumbnai
 
 test('enlarged avatars, spacious composer textarea, and omitted duplicate mention pill footer under bubbles', async () => {
   const mentionMsg: GroupMessage = {
-    id: 701,
+    sortKey: '0000000000701:0000:msg-701',
     msgUid: 'uid-701',
     channelId: 'group',
     senderType: 'member',
@@ -1690,7 +1704,7 @@ test('enlarged avatars, spacious composer textarea, and omitted duplicate mentio
   };
   const groupedFollowUp: GroupMessage = {
     ...mentionMsg,
-    id: 702,
+    sortKey: '0000000000702:0000:msg-702',
     msgUid: 'uid-702',
     content: '补充说明。',
     artifacts: [],
@@ -1704,7 +1718,7 @@ test('enlarged avatars, spacious composer textarea, and omitted duplicate mentio
       messages: [mentionMsg, groupedFollowUp],
       hasMore: false,
       latestId: 702,
-      cursor: { readerId: 'user:local', channelId: 'group', lastMessageId: 702, updatedAt: '' },
+      cursor: { readerId: 'user:global', channelId: 'group', lastMessageSortKey: '0000000000702:0000:msg-702', updatedAt: '' },
       unreadCount: 0,
       totalUnreadCount: 0,
     }),
@@ -1713,8 +1727,8 @@ test('enlarged avatars, spacious composer textarea, and omitted duplicate mentio
   renderWorkspaceGroupChat({ initialTabOpen: true, withChannelSidebar: true });
 
   // 1. Message bubble avatar is 32px (h-8 w-8) frameless sprite (no ring-1 / circular backdrop); grouped spacer aligns at h-8 w-8.
-  const firstCard = await screen.findByTestId('group-message-701');
-  const secondCard = screen.getByTestId('group-message-702');
+  const firstCard = await screen.findByTestId('group-message-uid-701');
+  const secondCard = screen.getByTestId('group-message-uid-702');
   const bubbleAvatar = firstCard.querySelector('[data-avatar-kind="pokemon"]');
   assert.ok(bubbleAvatar?.className.includes('h-8 w-8'));
   assert.equal(bubbleAvatar?.className.includes('ring-1'), false);
@@ -1725,7 +1739,7 @@ test('enlarged avatars, spacious composer textarea, and omitted duplicate mentio
 
   // 2. Duplicate @mention footer pills are NOT rendered beneath the bubble (body text & artifact pills remain).
   assert.equal(firstCard.querySelector('footer'), null);
-  assert.equal(within(firstCard).queryByText('@task-management'), null);
+  assert.equal(Boolean(within(firstCard).queryByText('@task-management')), false);
   assert.ok(within(firstCard).getByRole('button', { name: 'GroupChatAvatar.tsx' }));
 
   // 3. Left channel list uses 28px (h-7 w-7) dual stacked frameless avatars for Friday ↔ Agent DM (Arceus + Agent);
@@ -1830,11 +1844,11 @@ test('groups session-level members under task headers, gives each session a dedi
 
   // 1. Header omits the redundant "N 在线" badge; live/total counts remain visible on node group rows.
   const localNodeGroup = await screen.findByTestId('chat-members-node-group-local');
-  assert.equal(screen.queryByTestId('chat-members-online-count'), null);
+  assert.equal(Boolean(screen.queryByTestId('chat-members-online-count')), false);
 
   // 2. Flat task-grouped list: no nested collapse drawers, active members first with color avatars, offline members directly below with grayscale opacity-55 avatars.
-  assert.equal(screen.queryByTestId('members-dormant-toggle'), null);
-  assert.equal(screen.queryByTestId('chat-member-group-history-local-task-management'), null);
+  assert.equal(Boolean(screen.queryByTestId('members-dormant-toggle')), false);
+  assert.equal(Boolean(screen.queryByTestId('chat-member-group-history-local-task-management')), false);
   assert.equal(screen.getByTestId('group-chat-members-sidebar').textContent?.includes('历史会话'), false);
 
   const liveARow = within(localNodeGroup).getByTestId('chat-member-row-local-task-management-live-a');
@@ -1855,7 +1869,7 @@ test('groups session-level members under task headers, gives each session a dedi
 
   // 3. Dormant session members render directly under their node group (unassigned non-owner project folders omitted); peer remote _friday is preserved under its node group.
   assert.ok(within(localNodeGroup).getByTestId('chat-member-row-local-pet-collar-promo-p1'));
-  assert.equal(screen.queryByText('Beta 休眠任务'), null);
+  assert.equal(Boolean(screen.queryByText('Beta 休眠任务')), false);
   const winNodeGroup = screen.getByTestId('chat-members-node-group-node-win');
   assert.ok(within(winNodeGroup).getByTestId('chat-member-row-node-win-_friday-ghost'));
 
@@ -1878,7 +1892,7 @@ test('groups session-level members under task headers, gives each session a dedi
 
 test('auto-loads older history near top with spinner and scroll anchoring, plus floating jump-to-bottom / new-message pill', async () => {
   const makeMsg = (id: number, text: string): GroupMessage => ({
-    id,
+    sortKey: `${String(id).padStart(13, '0')}:0000:msg-${id}`,
     msgUid: `uid-page-${id}`,
     channelId: 'group',
     senderType: 'member',
@@ -1903,8 +1917,8 @@ test('auto-loads older history near top with spinner and scroll anchoring, plus 
   const olderPage = Array.from({ length: 10 }, (_, idx) => makeMsg(11 + idx, `更早历史 #${11 + idx}`));
 
   let resolveOlderPage: ((res: Response) => void) | null = null;
-  mockListMessages.mockImplementation(async (params?: { channelId?: string; beforeId?: number; limit?: number }) => {
-    if (params?.beforeId) {
+  mockListMessages.mockImplementation(async (params?: { channelId?: string; beforeCursor?: string; limit?: number }) => {
+    if (params?.beforeCursor) {
       return new Promise<Response>((resolve) => {
         resolveOlderPage = resolve;
       });
@@ -1913,8 +1927,8 @@ test('auto-loads older history near top with spinner and scroll anchoring, plus 
       channelId: 'group',
       messages: latestPage,
       hasMore: true,
-      latestId: 32,
-      cursor: { readerId: 'user:local', channelId: 'group', lastMessageId: 32, updatedAt: '' },
+      latestSortKey: '0000000000032:0000:msg-32',
+      cursor: { readerId: 'user:global', channelId: 'group', lastMessageSortKey: '0000000000032:0000:msg-32', updatedAt: '' },
       unreadCount: 0,
       totalUnreadCount: 0,
     });
@@ -1922,7 +1936,7 @@ test('auto-loads older history near top with spinner and scroll anchoring, plus 
 
   renderWorkspaceGroupChat({ initialTabOpen: true });
 
-  await screen.findByTestId('group-message-32');
+  await screen.findByTestId('group-message-uid-page-32');
   // 1. Initial load uses lightweight PAGE_SIZE = 20.
   assert.equal(mockListMessages.mock.calls[0]?.[0]?.limit, 20);
 
@@ -1942,7 +1956,7 @@ test('auto-loads older history near top with spinner and scroll anchoring, plus 
   assert.equal(mockListMessages.mock.calls.length, 2);
   assert.deepEqual(mockListMessages.mock.calls[1]?.[0], {
     channelId: 'group',
-    beforeId: 21,
+    beforeCursor: '0000000000021:0000:msg-21',
     limit: 20,
   });
 
@@ -1954,16 +1968,16 @@ test('auto-loads older history near top with spinner and scroll anchoring, plus 
         channelId: 'group',
         messages: olderPage,
         hasMore: false,
-        latestId: 32,
-        cursor: { readerId: 'user:local', channelId: 'group', lastMessageId: 32, updatedAt: '' },
+        latestSortKey: '0000000000032:0000:msg-32',
+        cursor: { readerId: 'user:global', channelId: 'group', lastMessageSortKey: '0000000000032:0000:msg-32', updatedAt: '' },
         unreadCount: 0,
         totalUnreadCount: 0,
       }),
     );
   });
 
-  await screen.findByTestId('group-message-11');
-  assert.equal(screen.queryByTestId('group-chat-loading-older'), null);
+  await screen.findByTestId('group-message-uid-page-11');
+  assert.equal(Boolean(screen.queryByTestId('group-chat-loading-older')), false);
   assert.ok(screen.getByTestId('group-chat-history-end'));
   assert.equal(listEl.scrollTop, 930);
 
@@ -1985,7 +1999,7 @@ test('auto-loads older history near top with spinner and scroll anchoring, plus 
     );
   });
 
-  await screen.findByTestId('group-message-33');
+  await screen.findByTestId('group-message-uid-page-33');
   assert.equal(listEl.scrollTop, 930);
   const newMsgPill = screen.getByTestId('group-chat-scroll-to-bottom');
   assert.ok(newMsgPill.textContent?.includes('1 条新消息'));
@@ -1994,13 +2008,13 @@ test('auto-loads older history near top with spinner and scroll anchoring, plus 
   mockMarkRead.mockClear();
   fireEvent.click(newMsgPill);
   assert.equal(listEl.scrollTop, mockScrollHeight);
-  assert.equal(screen.queryByTestId('group-chat-scroll-to-bottom'), null);
+  assert.equal(Boolean(screen.queryByTestId('group-chat-scroll-to-bottom')), false);
   await waitFor(() => {
     assert.equal(mockMarkRead.mock.calls.length, 1);
   });
   assert.deepEqual(mockMarkRead.mock.calls[0]?.[0], {
     channelId: 'group',
-    lastMessageId: 33,
+    lastReadSortKey: '0000000000033:0000:msg-33',
   });
 });
 
@@ -2011,7 +2025,7 @@ test('GroupChatMessageCard renders local Mac and remote Windows agent artifact i
 
   try {
     const localMacMsg: GroupMessage = {
-      id: 801,
+      sortKey: '0000000000801:0000:msg-801',
       msgUid: 'uid-801',
       channelId: 'group',
       senderType: 'member',
@@ -2033,7 +2047,7 @@ test('GroupChatMessageCard renders local Mac and remote Windows agent artifact i
     };
 
     const remoteWinMsg: GroupMessage = {
-      id: 802,
+      sortKey: '0000000000802:0000:msg-802',
       msgUid: 'uid-802',
       channelId: 'group',
       senderType: 'member',
@@ -2116,7 +2130,7 @@ test('auto-routes cross-machine Windows/Mac artifact paths to the owning node an
   try {
     const crossNodeMessages: GroupMessage[] = [
       {
-        id: 901,
+        sortKey: '0000000000901:0000:msg-901',
         msgUid: 'uid-901',
         channelId: 'group',
         senderType: 'member',
@@ -2143,7 +2157,7 @@ test('auto-routes cross-machine Windows/Mac artifact paths to the owning node an
         createdAt: '2026-12-04T17:05:00.000Z',
       },
       {
-        id: 902,
+        sortKey: '0000000000902:0000:msg-902',
         msgUid: 'uid-902',
         channelId: 'group',
         senderType: 'member',
@@ -2246,7 +2260,7 @@ test('prefers structured message.attachments (Hub asset images + explicit-node f
 
   try {
     const structuredMsg: GroupMessage = {
-      id: 950,
+      sortKey: '0000000000950:0000:msg-950',
       msgUid: 'uid-950',
       channelId: 'group',
       senderType: 'member',
@@ -2327,7 +2341,7 @@ test('supports click-to-DM on bubble avatar/name, member Terminal hover action, 
   try {
     const messagesWithSenders: GroupMessage[] = [
       {
-        id: 960,
+        sortKey: '0000000000960:0000:msg-960',
         msgUid: 'uid-960',
         channelId: 'group',
         senderType: 'member',
@@ -2348,7 +2362,7 @@ test('supports click-to-DM on bubble avatar/name, member Terminal hover action, 
         createdAt: '2026-12-04T17:12:00.000Z',
       },
       {
-        id: 961,
+        sortKey: '0000000000961:0000:msg-961',
         msgUid: 'uid-961',
         channelId: 'group',
         senderType: 'owner',
@@ -2443,7 +2457,7 @@ test('supports click-to-DM on bubble avatar/name, member Terminal hover action, 
     assert.equal(hoverDmBtn.getAttribute('title'), '发起单聊');
 
     // Unassigned non-owner project folders are omitted; a sessionless member row falls back to focusing the task.
-    assert.equal(screen.queryByRole('button', { name: '打开 待启动任务 终端' }), null);
+    assert.equal(Boolean(screen.queryByRole('button', { name: '打开 待启动任务 终端' })), false);
     const sessionlessMemberBtn = screen.getByRole('button', { name: '打开 待启动成员 终端' });
     fireEvent.click(sessionlessMemberBtn);
     assert.deepEqual(mockSetFocusedTask.mock.calls.at(-1), ['idle-backlog', 'local']);
@@ -2462,9 +2476,9 @@ test('supports click-to-DM on bubble avatar/name, member Terminal hover action, 
     assert.ok(scrollIntoViewSpy.mock.calls.some((call) => call[0]?.block === 'nearest'));
 
     // 3. Clicking member bubble avatar in group chat directly opens their terminal CLI (never opens a DM).
-    const memberAvatarBtn = await screen.findByTestId('group-message-avatar-terminal-960');
+    const memberAvatarBtn = await screen.findByTestId('group-message-avatar-terminal-uid-960');
     assert.equal(memberAvatarBtn.getAttribute('title'), '打开终端 CLI');
-    assert.equal(screen.queryByTestId('group-message-avatar-dm-960'), null);
+    assert.equal(Boolean(screen.queryByTestId('group-message-avatar-dm-uid-960')), false);
     fireEvent.click(memberAvatarBtn);
     assert.deepEqual(mockOpenTaskSession.mock.calls.at(-1), [
       { provider: 'codex', id: 'sess-win', label: '训练主进程' },
@@ -2475,9 +2489,9 @@ test('supports click-to-DM on bubble avatar/name, member Terminal hover action, 
     assert.equal(mockEnsureDmChannel.mock.calls.length, 0);
 
     // Clicking owner sender name in group chat directly opens Friday's live terminal session (never opens a DM).
-    const ownerNameBtn = await screen.findByTestId('group-message-sender-terminal-961');
+    const ownerNameBtn = await screen.findByTestId('group-message-sender-terminal-uid-961');
     assert.equal(ownerNameBtn.getAttribute('title'), '打开终端 CLI');
-    assert.equal(screen.queryByTestId('group-message-sender-dm-961'), null);
+    assert.equal(Boolean(screen.queryByTestId('group-message-sender-dm-uid-961')), false);
     fireEvent.click(ownerNameBtn);
     assert.deepEqual(mockOpenTaskSession.mock.calls.at(-1), [
       { provider: 'agy', id: 'friday-1', label: '星期五' },
@@ -2574,7 +2588,7 @@ test('pins concrete Friday sessions (busy -> idle -> offline) without generic du
 
   // Concrete Friday sessions pinned first in busy -> idle -> offline order; NO virtual generic Friday duplicate.
   assert.equal(options.length, 4);
-  assert.equal(within(menu).queryByTestId('mention-option-_friday'), null);
+  assert.equal(Boolean(within(menu).queryByTestId('mention-option-_friday')), false);
   assert.deepEqual(
     options.map((el) => el.getAttribute('data-mention-target')),
     [
@@ -2634,7 +2648,7 @@ test('renders crisp frameless Master Ball SVG emblem for the main group channel 
       messages: [],
       hasMore: false,
       latestId: 0,
-      cursor: { readerId: 'user:local', channelId: 'group', lastMessageId: 0, updatedAt: '' },
+      cursor: { readerId: 'user:global', channelId: 'group', lastMessageSortKey: null, updatedAt: '' },
       unreadCount: 0,
       totalUnreadCount: 0,
     }),
@@ -2686,7 +2700,7 @@ test('formats user-DM, Friday-DM, and true 2-Agent DM cleanly and displays live 
       kind: 'dm',
       title: '我 ↔ high',
       participants: [
-        { key: 'user:local', kind: 'user', nodeId: 'local', label: '我' },
+        { key: 'user:global', kind: 'user', nodeId: 'local', label: '我' },
         {
           key: 'session:local:_friday:f-high',
           kind: 'owner',
@@ -2701,7 +2715,7 @@ test('formats user-DM, Friday-DM, and true 2-Agent DM cleanly and displays live 
       ],
       createdAt: '2026-12-05T00:00:00.000Z',
       updatedAt: recentIso,
-      lastMessageId: 1,
+      lastMessageSortKey: '0000000000001:0000:msg-1',
       lastMessagePreview: '请帮忙处理一下',
       lastMessageAt: recentIso,
       lastSenderName: '我',
@@ -2735,7 +2749,7 @@ test('formats user-DM, Friday-DM, and true 2-Agent DM cleanly and displays live 
       ],
       createdAt: '2026-12-05T00:00:00.000Z',
       updatedAt: '2026-12-05T00:09:00.000Z',
-      lastMessageId: 2,
+      lastMessageSortKey: '0000000000002:0000:msg-2',
       lastMessagePreview: '跑完第 3 轮',
       lastMessageAt: '2026-12-05T00:09:00.000Z',
       lastSenderName: 'V853',
@@ -2827,7 +2841,7 @@ test('keeps unified Arceus (#493) avatar across all _friday sessions while prese
   const dmChannelId = 'dm:user-friday-high';
   const dmMessages: GroupMessage[] = [
     {
-      id: 901,
+      sortKey: '0000000000901:0000:msg-901',
       msgUid: 'uid-901',
       channelId: dmChannelId,
       senderType: 'owner',
@@ -2848,7 +2862,7 @@ test('keeps unified Arceus (#493) avatar across all _friday sessions while prese
       createdAt: '2026-12-05T01:40:00.000Z',
     },
     {
-      id: 902,
+      sortKey: '0000000000902:0000:msg-902',
       msgUid: 'uid-902',
       channelId: dmChannelId,
       senderType: 'user',
@@ -2877,7 +2891,7 @@ test('keeps unified Arceus (#493) avatar across all _friday sessions while prese
       kind: 'dm',
       title: '我 ↔ 星期五 · high',
       participants: [
-        { key: 'user:local', kind: 'user', nodeId: 'local', label: '我' },
+        { key: 'user:global', kind: 'user', nodeId: 'local', label: '我' },
         {
           key: 'session:local:_friday:f-high',
           kind: 'owner',
@@ -2892,7 +2906,7 @@ test('keeps unified Arceus (#493) avatar across all _friday sessions while prese
       ],
       createdAt: '2026-12-05T01:39:00.000Z',
       updatedAt: '2026-12-05T01:41:00.000Z',
-      lastMessageId: 902,
+      lastMessageSortKey: '0000000000902:0000:msg-902',
       lastMessagePreview: '非常清爽！',
       lastMessageAt: '2026-12-05T01:41:00.000Z',
       lastSenderName: '我',
@@ -2937,7 +2951,7 @@ test('keeps unified Arceus (#493) avatar across all _friday sessions while prese
       messages: options?.channelId === dmChannelId ? dmMessages : [],
       hasMore: false,
       latestId: options?.channelId === dmChannelId ? 902 : 0,
-      cursor: { readerId: 'user:local', channelId: options?.channelId ?? 'group', lastMessageId: 0, updatedAt: '' },
+      cursor: { readerId: 'user:global', channelId: options?.channelId ?? 'group', lastMessageSortKey: null, updatedAt: '' },
       unreadCount: 0,
       totalUnreadCount: 0,
     }),
@@ -2960,7 +2974,7 @@ test('keeps unified Arceus (#493) avatar across all _friday sessions while prese
   );
   fireEvent.click(dmListRow);
 
-  const ownerCard = await screen.findByTestId('group-message-901');
+  const ownerCard = await screen.findByTestId('group-message-uid-901');
   // Bubble resolves `星期五 · high` from live members even when raw senderName was bare `星期五`, and uses f-high's exact Pokémon!
   assert.ok(within(ownerCard).getByText('星期五 · high'));
   assert.equal(
@@ -2969,7 +2983,7 @@ test('keeps unified Arceus (#493) avatar across all _friday sessions while prese
   );
 
   // Boss Pikachu avatar is frameless (rounded-md, 32px h-8 w-8, no ring/amber bg/rounded-full).
-  const userCard = screen.getByTestId('group-message-902');
+  const userCard = screen.getByTestId('group-message-uid-902');
   const bossAvatar = userCard.querySelector('[data-avatar-kind="user-pikachu"]');
   assert.ok(bossAvatar?.className.includes('h-8 w-8'));
   assert.ok(bossAvatar?.className.includes('rounded-md'));
@@ -2978,8 +2992,8 @@ test('keeps unified Arceus (#493) avatar across all _friday sessions while prese
   assert.equal(bossAvatar?.className.includes('bg-amber'), false);
 
   // Clicking bubble avatar or sender name in DM opens that exact Agent CLI terminal instead of starting a DM!
-  assert.equal(within(ownerCard).queryByTestId('group-message-avatar-dm-901'), null);
-  fireEvent.click(within(ownerCard).getByTestId('group-message-avatar-terminal-901'));
+  assert.equal(Boolean(within(ownerCard).queryByTestId('group-message-avatar-dm-uid-901')), false);
+  fireEvent.click(within(ownerCard).getByTestId('group-message-avatar-terminal-uid-901'));
   assert.equal(mockOpenTaskSession.mock.calls.length, 1);
   assert.deepEqual(mockOpenTaskSession.mock.calls[0], [
     { provider: 'agy', id: 'f-high', label: '星期五 · high' },
@@ -2996,7 +3010,7 @@ test('keeps unified Arceus (#493) avatar across all _friday sessions while prese
 
   // DM header renders person-only personal quick actions (个人目录 / AGENTS.md / memory) + inline session rename,
   // and no longer mounts project-scoped TaskContextQuickActions!
-  assert.equal(screen.queryByTestId('task-context-quick-actions'), null);
+  assert.equal(Boolean(screen.queryByTestId('task-context-quick-actions')), false);
   const quickActions = screen.getByTestId('agent-context-quick-actions');
   fireEvent.click(within(quickActions).getByRole('button', { name: '个人目录' }));
   assert.deepEqual(mockToggleRepoDrawer.mock.calls.at(-1)?.[0], {
@@ -3031,12 +3045,12 @@ test('supports pinning & unpinning DM channels from sidebar hover and DM header 
     kind: 'dm',
     title: '我 ↔ 最新会话',
     participants: [
-      { key: 'user:local', kind: 'user', nodeId: 'local', label: '我' },
+      { key: 'user:global', kind: 'user', nodeId: 'local', label: '我' },
       { key: 'session:local:task-a:s1', kind: 'session', nodeId: 'local', taskId: 'task-a', taskTitle: '最新会话', sessionId: 's1', sessionLabel: 'A', label: '最新会话' },
     ],
     createdAt: '2026-12-05T00:00:00.000Z',
     updatedAt: '2026-12-05T02:00:00.000Z',
-    lastMessageId: 10,
+    lastMessageSortKey: '0000000000010:0000:msg-10',
     lastMessagePreview: '刚发的消息',
     lastMessageAt: '2026-12-05T02:00:00.000Z',
     lastSenderName: '最新会话',
@@ -3047,12 +3061,12 @@ test('supports pinning & unpinning DM channels from sidebar hover and DM header 
     kind: 'dm',
     title: '我 ↔ 常用置顶会话',
     participants: [
-      { key: 'user:local', kind: 'user', nodeId: 'local', label: '我' },
+      { key: 'user:global', kind: 'user', nodeId: 'local', label: '我' },
       { key: 'session:local:task-b:s2', kind: 'session', nodeId: 'local', taskId: 'task-b', taskTitle: '常用置顶会话', sessionId: 's2', sessionLabel: 'B', label: '常用置顶会话' },
     ],
     createdAt: '2026-12-05T00:00:00.000Z',
     updatedAt: '2026-12-05T01:00:00.000Z',
-    lastMessageId: 5,
+    lastMessageSortKey: '0000000000005:0000:msg-5',
     lastMessagePreview: '一小时前',
     lastMessageAt: '2026-12-05T01:00:00.000Z',
     lastSenderName: '常用置顶会话',
@@ -3073,7 +3087,7 @@ test('supports pinning & unpinning DM channels from sidebar hover and DM header 
 
   // 1. Default order follows lastMessageAt descending: newest -> older.
   assert.deepEqual(getDmOrder(), ['chat-channel-item-dm:newest', 'chat-channel-item-dm:older']);
-  assert.equal(screen.queryByTestId('chat-channel-pinned-indicator-dm:older'), null);
+  assert.equal(Boolean(screen.queryByTestId('chat-channel-pinned-indicator-dm:older')), false);
 
   // 2. Pinning older DM via hover Pin button moves it to top without switching active channel away from group.
   fireEvent.click(screen.getByTestId('chat-channel-pin-dm:older'));
@@ -3101,13 +3115,13 @@ test('supports pinning & unpinning DM channels from sidebar hover and DM header 
 
   assert.equal(headerPinBtn.getAttribute('aria-pressed'), 'false');
   assert.deepEqual(getDmOrder(), ['chat-channel-item-dm:newest', 'chat-channel-item-dm:older']);
-  assert.equal(screen.queryByTestId('chat-channel-pinned-indicator-dm:older'), null);
+  assert.equal(Boolean(screen.queryByTestId('chat-channel-pinned-indicator-dm:older')), false);
   assert.equal(window.localStorage.getItem(PINNED_CHANNELS_STORAGE_KEY), null);
 });
 
 test('trims channel back to latest PAGE_SIZE (20) on re-entry, prevents spurious loadOlderMessages, and stays pinned to bottom across async load & ResizeObserver growth', async () => {
   const makeMsg = (channelId: string, id: number): GroupMessage => ({
-    id,
+    sortKey: `${String(id).padStart(13, '0')}:0000:msg-${id}`,
     msgUid: `uid-trim-${channelId}-${id}`,
     channelId,
     senderType: 'member',
@@ -3134,15 +3148,15 @@ test('trims channel back to latest PAGE_SIZE (20) on re-entry, prevents spurious
   const dmLatest20 = Array.from({ length: 20 }, (_, idx) => makeMsg(dmId, 101 + idx));
 
   let resolveDmInitial: ((res: Response) => void) | null = null;
-  mockListMessages.mockImplementation(async (params?: { channelId?: string; beforeId?: number; limit?: number }) => {
+  mockListMessages.mockImplementation(async (params?: { channelId?: string; beforeCursor?: string; limit?: number }) => {
     const channelId = params?.channelId ?? 'group';
-    if (channelId === 'group' && params?.beforeId) {
+    if (channelId === 'group' && params?.beforeCursor) {
       return makeJsonResponse({
         channelId: 'group',
         messages: groupOlder20,
         hasMore: false,
-        latestId: 40,
-        cursor: { readerId: 'user:local', channelId: 'group', lastMessageId: 40, updatedAt: '' },
+        latestSortKey: '0000000000040:0000:msg-40',
+        cursor: { readerId: 'user:global', channelId: 'group', lastMessageSortKey: '0000000000040:0000:msg-40', updatedAt: '' },
         unreadCount: 0,
         totalUnreadCount: 0,
       });
@@ -3156,8 +3170,8 @@ test('trims channel back to latest PAGE_SIZE (20) on re-entry, prevents spurious
       channelId: 'group',
       messages: groupLatest20,
       hasMore: true,
-      latestId: 40,
-      cursor: { readerId: 'user:local', channelId: 'group', lastMessageId: 40, updatedAt: '' },
+      latestSortKey: '0000000000040:0000:msg-40',
+      cursor: { readerId: 'user:global', channelId: 'group', lastMessageSortKey: '0000000000040:0000:msg-40', updatedAt: '' },
       unreadCount: 0,
       totalUnreadCount: 0,
     });
@@ -3182,7 +3196,7 @@ test('trims channel back to latest PAGE_SIZE (20) on re-entry, prevents spurious
     renderWorkspaceGroupChat({ initialTabOpen: true, withChannelSidebar: true });
 
     // 1. Initial load renders 20 messages (#21..#40).
-    await screen.findByTestId('group-message-40');
+    await screen.findByTestId('group-message-uid-trim-group-40');
     assert.equal(document.querySelectorAll('article[data-testid^="group-message-"]').length, 20);
 
     const listEl = screen.getByTestId('group-chat-message-list');
@@ -3193,14 +3207,14 @@ test('trims channel back to latest PAGE_SIZE (20) on re-entry, prevents spurious
     // Programmatic scroll event at anchored scrollTop must NOT trigger loadOlderMessages or show jump-to-bottom pill.
     listEl.scrollTop = 1400;
     fireEvent.scroll(listEl);
-    assert.equal(screen.queryByTestId('group-chat-scroll-to-bottom'), null);
-    assert.equal(mockListMessages.mock.calls.filter((c) => Boolean(c[0]?.beforeId)).length, 0);
+    assert.equal(Boolean(screen.queryByTestId('group-chat-scroll-to-bottom')), false);
+    assert.equal(mockListMessages.mock.calls.filter((c) => Boolean(c[0]?.beforeCursor)).length, 0);
 
     // 2. User actively scrolls up near top -> loads older page (#1..#20), total becomes 40 messages.
     fireEvent.wheel(listEl);
     listEl.scrollTop = 20;
     fireEvent.scroll(listEl);
-    await screen.findByTestId('group-message-1');
+    await screen.findByTestId('group-message-uid-trim-group-1');
     assert.equal(document.querySelectorAll('article[data-testid^="group-message-"]').length, 40);
 
     // 3. Switch to DM channel (async response pending): scrollTop starts at 0 while loading, then grows to 1800 when loaded.
@@ -3208,7 +3222,7 @@ test('trims channel back to latest PAGE_SIZE (20) on re-entry, prevents spurious
     fireEvent.click(screen.getByTestId(`chat-channel-item-${dmId}`));
     // Stray scroll event while loading at scrollTop=0 must NOT show jump pill or loadOlderMessages!
     fireEvent.scroll(listEl);
-    assert.equal(screen.queryByTestId('group-chat-scroll-to-bottom'), null);
+    assert.equal(Boolean(screen.queryByTestId('group-chat-scroll-to-bottom')), false);
 
     mockScrollHeight = 1800;
     await act(async () => {
@@ -3217,16 +3231,16 @@ test('trims channel back to latest PAGE_SIZE (20) on re-entry, prevents spurious
           channelId: dmId,
           messages: dmLatest20,
           hasMore: true,
-          latestId: 120,
-          cursor: { readerId: 'user:local', channelId: dmId, lastMessageId: 120, updatedAt: '' },
+          latestSortKey: '0000000000120:0000:msg-120',
+          cursor: { readerId: 'user:global', channelId: dmId, lastMessageSortKey: '0000000000120:0000:msg-120', updatedAt: '' },
           unreadCount: 0,
           totalUnreadCount: 0,
         }),
       );
     });
-    await screen.findByTestId('group-message-120');
+    await screen.findByTestId(`group-message-uid-trim-${dmId}-120`);
     assert.equal(listEl.scrollTop, 1800);
-    assert.equal(screen.queryByTestId('group-chat-scroll-to-bottom'), null);
+    assert.equal(Boolean(screen.queryByTestId('group-chat-scroll-to-bottom')), false);
 
     // Simulate async BubbleAssetImage / Markdown expanding inner height by +700px -> ResizeObserver keeps viewport glued to bottom!
     mockScrollHeight = 2500;
@@ -3234,23 +3248,23 @@ test('trims channel back to latest PAGE_SIZE (20) on re-entry, prevents spurious
       resizeCallbacks.forEach((cb) => cb());
     });
     assert.equal(listEl.scrollTop, 2500);
-    assert.equal(screen.queryByTestId('group-chat-scroll-to-bottom'), null);
-    // Still zero spurious beforeId calls on DM!
+    assert.equal(Boolean(screen.queryByTestId('group-chat-scroll-to-bottom')), false);
+    // Still zero spurious beforeCursor calls on DM!
     assert.equal(
-      mockListMessages.mock.calls.filter((c) => c[0]?.channelId === dmId && Boolean(c[0]?.beforeId)).length,
+      mockListMessages.mock.calls.filter((c) => c[0]?.channelId === dmId && Boolean(c[0]?.beforeCursor)).length,
       0,
     );
 
     // 4. Switch back to Main Group -> trimmed cleanly back to latest 20 messages (#21..#40), NOT 40, and pinned to bottom!
-    const beforeIdCallsBeforeReturn = mockListMessages.mock.calls.filter((c) => Boolean(c[0]?.beforeId)).length;
+    const beforeCursorCallsBeforeReturn = mockListMessages.mock.calls.filter((c) => Boolean(c[0]?.beforeCursor)).length;
     fireEvent.click(screen.getByTestId('chat-channel-item-group'));
-    await screen.findByTestId('group-message-40');
+    await screen.findByTestId('group-message-uid-trim-group-40');
     assert.equal(document.querySelectorAll('article[data-testid^="group-message-"]').length, 20);
-    assert.equal(screen.queryByTestId('group-message-1'), null);
-    assert.equal(screen.queryByTestId('group-chat-scroll-to-bottom'), null);
+    assert.equal(Boolean(screen.queryByTestId('group-message-uid-trim-group-1')), false);
+    assert.equal(Boolean(screen.queryByTestId('group-chat-scroll-to-bottom')), false);
     assert.equal(
-      mockListMessages.mock.calls.filter((c) => Boolean(c[0]?.beforeId)).length,
-      beforeIdCallsBeforeReturn,
+      mockListMessages.mock.calls.filter((c) => Boolean(c[0]?.beforeCursor)).length,
+      beforeCursorCallsBeforeReturn,
     );
   } finally {
     globalThis.ResizeObserver = OriginalResizeObserver;
@@ -3365,7 +3379,7 @@ test('DM list avatars overlay live idle/busy/offline status badges with bottom-r
       participants: [],
       createdAt: '2026-12-05T00:00:00.000Z',
       updatedAt: recentIso,
-      lastMessageId: 1,
+      lastMessageSortKey: '0000000000001:0000:msg-1',
       lastMessagePreview: '总群消息',
       lastMessageAt: recentIso,
       lastSenderName: '星期五',
@@ -3377,7 +3391,7 @@ test('DM list avatars overlay live idle/busy/offline status badges with bottom-r
       kind: 'dm',
       title: '我 ↔ 星期五 · high',
       participants: [
-        { key: 'user:local', kind: 'user', nodeId: 'local', label: '我' },
+        { key: 'user:global', kind: 'user', nodeId: 'local', label: '我' },
         {
           key: 'session:local:_friday:sess-friday-high',
           kind: 'owner',
@@ -3391,7 +3405,7 @@ test('DM list avatars overlay live idle/busy/offline status badges with bottom-r
       ],
       createdAt: '2026-12-05T00:00:00.000Z',
       updatedAt: recentIso,
-      lastMessageId: 2,
+      lastMessageSortKey: '0000000000002:0000:msg-2',
       lastMessagePreview: '待命中',
       lastMessageAt: recentIso,
       lastSenderName: '星期五 · high',
@@ -3403,7 +3417,7 @@ test('DM list avatars overlay live idle/busy/offline status badges with bottom-r
       kind: 'dm',
       title: '我 ↔ 高优编译任务',
       participants: [
-        { key: 'user:local', kind: 'user', nodeId: 'local', label: '我' },
+        { key: 'user:global', kind: 'user', nodeId: 'local', label: '我' },
         {
           key: 'session:local:task-busy:sess-busy',
           kind: 'session',
@@ -3417,7 +3431,7 @@ test('DM list avatars overlay live idle/busy/offline status badges with bottom-r
       ],
       createdAt: '2026-12-05T00:00:00.000Z',
       updatedAt: recentIso,
-      lastMessageId: 3,
+      lastMessageSortKey: '0000000000003:0000:msg-3',
       lastMessagePreview: '正在编译',
       lastMessageAt: recentIso,
       lastSenderName: '我',
@@ -3429,7 +3443,7 @@ test('DM list avatars overlay live idle/busy/offline status badges with bottom-r
       kind: 'dm',
       title: '我 ↔ 休眠调研',
       participants: [
-        { key: 'user:local', kind: 'user', nodeId: 'local', label: '我' },
+        { key: 'user:global', kind: 'user', nodeId: 'local', label: '我' },
         {
           key: 'session:local:task-dormant:sess-dormant',
           kind: 'session',
@@ -3443,7 +3457,7 @@ test('DM list avatars overlay live idle/busy/offline status badges with bottom-r
       ],
       createdAt: '2026-12-05T00:00:00.000Z',
       updatedAt: recentIso,
-      lastMessageId: 4,
+      lastMessageSortKey: '0000000000004:0000:msg-4',
       lastMessagePreview: '已结束',
       lastMessageAt: recentIso,
       lastSenderName: '休眠中',
@@ -3474,7 +3488,7 @@ test('DM list avatars overlay live idle/busy/offline status badges with bottom-r
       ],
       createdAt: '2026-12-05T00:00:00.000Z',
       updatedAt: recentIso,
-      lastMessageId: 5,
+      lastMessageSortKey: '0000000000005:0000:msg-5',
       lastMessagePreview: '请继续跑全量训练',
       lastMessageAt: recentIso,
       lastSenderName: '星期五',
@@ -3509,7 +3523,7 @@ test('DM list avatars overlay live idle/busy/offline status badges with bottom-r
       ],
       createdAt: '2026-12-05T00:00:00.000Z',
       updatedAt: recentIso,
-      lastMessageId: 6,
+      lastMessageSortKey: '0000000000006:0000:msg-6',
       lastMessagePreview: '请帮忙联调接口',
       lastMessageAt: recentIso,
       lastSenderName: '休眠调研',
@@ -3676,7 +3690,7 @@ test('pokemonChineseNames (1..1025 zh-Hans), pokemonEnglishNames fallback, Group
     kind: 'dm',
     title: '我 ↔ 星期五 · high',
     participants: [
-      { key: 'user:local', kind: 'user', nodeId: 'local', label: '我' },
+      { key: 'user:global', kind: 'user', nodeId: 'local', label: '我' },
       {
         key: 'session:local:_friday:sess-f',
         kind: 'owner',
@@ -3690,7 +3704,7 @@ test('pokemonChineseNames (1..1025 zh-Hans), pokemonEnglishNames fallback, Group
     ],
     createdAt: '',
     updatedAt: '',
-    lastMessageId: null,
+    lastMessageSortKey: null,
     lastMessagePreview: null,
     lastMessageAt: null,
     lastSenderName: null,
@@ -3741,7 +3755,7 @@ test('pokemonChineseNames (1..1025 zh-Hans), pokemonEnglishNames fallback, Group
     ],
     createdAt: '',
     updatedAt: '',
-    lastMessageId: null,
+    lastMessageSortKey: null,
     lastMessagePreview: null,
     lastMessageAt: null,
     lastSenderName: null,
@@ -3777,7 +3791,7 @@ test('pokemonChineseNames (1..1025 zh-Hans), pokemonEnglishNames fallback, Group
     participants: [],
     createdAt: '',
     updatedAt: '',
-    lastMessageId: null,
+    lastMessageSortKey: null,
     lastMessagePreview: null,
     lastMessageAt: null,
     lastSenderName: null,
@@ -3853,7 +3867,7 @@ test('composer pending image thumbnails open shared ImageLightboxModal with zoom
 
   try {
     renderWorkspaceGroupChat({ initialTabOpen: true });
-    await screen.findByTestId('group-message-1');
+    await screen.findByTestId('group-message-uid-1');
 
     const fileInput = screen.getByTestId('group-chat-image-input') as HTMLInputElement;
     const pngFile = new File([new Uint8Array([137, 80, 78, 71])], 'draft-shot.png', { type: 'image/png' });
@@ -3930,7 +3944,7 @@ test('GroupChatProvider overlays live busySessionIds onto members in 0ms and ref
     kind: 'dm',
     title: '我 ↔ 星期五 · high',
     participants: [
-      { key: 'user:local', kind: 'user', nodeId: 'local', label: '我' },
+      { key: 'user:global', kind: 'user', nodeId: 'local', label: '我' },
       {
         key: 'session:local:_friday:friday-1',
         kind: 'owner',
@@ -3944,7 +3958,7 @@ test('GroupChatProvider overlays live busySessionIds onto members in 0ms and ref
     ],
     createdAt: recentLiveIso,
     updatedAt: recentLiveIso,
-    lastMessageId: 1,
+    lastMessageSortKey: '0000000000001:0000:msg-1',
     lastMessagePreview: '请查一下状态',
     lastMessageAt: recentLiveIso,
     lastSenderName: '我',
@@ -4114,12 +4128,12 @@ test('resolveBusyChannelByMember scopes a busy agent to at most one active DM ch
       kind: 'dm',
       title: '我 ↔ 星期五 · high',
       participants: [
-        { key: 'user:local', kind: 'user', nodeId: 'local', label: '我' },
+        { key: 'user:global', kind: 'user', nodeId: 'local', label: '我' },
         fridayParticipant,
       ],
       createdAt: minAgo(500),
       updatedAt: minAgo(1),
-      lastMessageId: 100,
+      lastMessageSortKey: '0000000000100:0000:msg-100',
       lastMessagePreview: '老板刚发的新指令',
       lastMessageAt: minAgo(1),
       lastSenderName: '我',
@@ -4144,7 +4158,7 @@ test('resolveBusyChannelByMember scopes a busy agent to at most one active DM ch
       ],
       createdAt: minAgo(400),
       updatedAt: minAgo(2),
-      lastMessageId: 99,
+      lastMessageSortKey: '0000000000099:0000:msg-99',
       lastMessagePreview: '请修这个状态 bug',
       lastMessageAt: minAgo(2),
       lastSenderName: '星期五 · high',
@@ -4167,7 +4181,7 @@ test('resolveBusyChannelByMember scopes a busy agent to at most one active DM ch
       ],
       createdAt: minAgo(500),
       updatedAt: minAgo(480),
-      lastMessageId: 10,
+      lastMessageSortKey: '0000000000010:0000:msg-10',
       lastMessagePreview: '凌晨 04:58 的旧消息',
       lastMessageAt: minAgo(480),
       lastSenderName: 'ego-speed-train',
@@ -4192,7 +4206,7 @@ test('resolveBusyChannelByMember scopes a busy agent to at most one active DM ch
       ],
       createdAt: minAgo(400),
       updatedAt: minAgo(260),
-      lastMessageId: 20,
+      lastMessageSortKey: '0000000000020:0000:msg-20',
       lastMessagePreview: '08:29 的旧消息',
       lastMessageAt: minAgo(260),
       lastSenderName: 'ADAS 开发',
@@ -4215,7 +4229,7 @@ test('resolveBusyChannelByMember scopes a busy agent to at most one active DM ch
       ],
       createdAt: minAgo(300),
       updatedAt: minAgo(180),
-      lastMessageId: 30,
+      lastMessageSortKey: '0000000000030:0000:msg-30',
       lastMessagePreview: '09:42 的旧消息',
       lastMessageAt: minAgo(180),
       lastSenderName: 'friday-group-chat',
@@ -4277,7 +4291,7 @@ test('isolates text & pending-image drafts per channelId, shows [草稿] badge o
 
   try {
     renderWorkspaceGroupChat({ initialTabOpen: true, withChannelSidebar: true });
-    await screen.findByTestId('group-message-3');
+    await screen.findByTestId('group-message-uid-3');
     await screen.findByTestId(`chat-channel-item-${dmChannelId}`);
 
     const textarea = screen.getByLabelText('发送工作群消息');
@@ -4299,7 +4313,7 @@ test('isolates text & pending-image drafts per channelId, shows [草稿] badge o
 
     // 2. Switch to Channel B (DM): composer becomes completely empty, @ menu closes, and Channel A shows [草稿] + text preview!
     fireEvent.click(screen.getByTestId(`chat-channel-item-${dmChannelId}`));
-    await screen.findByTestId('group-message-20');
+    await screen.findByTestId('group-message-uid-20');
 
     const dmTextarea = screen.getByLabelText('发送工作群消息');
     assert.equal(getComposerText(dmTextarea), '');
@@ -4351,28 +4365,28 @@ test('async send completion clears only the sent channel draft and never wipes a
   );
 
   renderWorkspaceGroupChat({ initialTabOpen: true, withChannelSidebar: true });
-  await screen.findByTestId('group-message-3');
+  await screen.findByTestId('group-message-uid-3');
   await screen.findByTestId(`chat-channel-item-${dmChannelId}`);
 
-  // Type in Channel A and fire send (held pending).
+  // Type in Channel A and fire send (held pending). v3 preserves draft until send resolves (so OWNER_NODE_OFFLINE never wipes it).
   const textarea = screen.getByLabelText('发送工作群消息');
   setComposerText(textarea, '发往工作群的消息');
   fireEvent.click(screen.getByLabelText('发送消息'));
-  assert.equal(getComposerText(textarea), '');
+  assert.equal(getComposerText(textarea), '发往工作群的消息');
 
   // Switch to Channel B while A's send is still in flight, and type a draft in B.
   fireEvent.click(screen.getByTestId(`chat-channel-item-${dmChannelId}`));
-  await screen.findByTestId('group-message-20');
+  await screen.findByTestId('group-message-uid-20');
   const dmTextarea = screen.getByLabelText('发送工作群消息');
   setComposerText(dmTextarea, '正在给 Win 写的半句话');
 
-  // Resolve Channel A's send -> Channel B's draft MUST stay intact!
+  // Resolve Channel A's send -> Channel A draft is cleared and Channel B's draft MUST stay intact!
   await act(async () => {
     resolveSend?.(
       makeJsonResponse({
         channelId: 'group',
         message: {
-          id: 99,
+          sortKey: '0000000000099:0000:msg-99',
           msgUid: 'uid-99',
           channelId: 'group',
           senderType: 'user',
@@ -4431,7 +4445,7 @@ test('preserves channel drafts across GroupChatPanel unmount/remount (e.g. Kanba
         <ToggleablePanelHost />
       </GroupChatProvider>,
     );
-    await screen.findByTestId('group-message-3');
+    await screen.findByTestId('group-message-uid-3');
 
     setComposerText(screen.getByLabelText('发送工作群消息'), '切看板再切回来也不能丢');
     const pngFile = new File([new Uint8Array([137, 80, 78, 71])], 'keep-me.png', { type: 'image/png' });
@@ -4469,7 +4483,7 @@ test('renders project:<nodeId>:<taskId> channels in dedicated 项目群 section 
       participants: [],
       createdAt: '2026-12-05T00:00:00.000Z',
       updatedAt: '2026-12-05T09:00:00.000Z',
-      lastMessageId: 1,
+      lastMessageSortKey: '0000000000001:0000:msg-1',
       lastMessagePreview: '总群消息',
       lastMessageAt: '2026-12-05T09:00:00.000Z',
       lastSenderName: '星期五',
@@ -4480,29 +4494,29 @@ test('renders project:<nodeId>:<taskId> channels in dedicated 项目群 section 
       kind: 'group',
       title: 'FRIDAY 2.0 升级',
       participants: [
-        { key: 'user:local', kind: 'user', nodeId: 'local', label: '我' },
+        { key: 'user:global', kind: 'user', nodeId: 'local', label: '我' },
         { key: 'task:local:_friday', kind: 'owner', nodeId: 'local', taskId: '_friday', label: '星期五' },
         { key: 'session:local:proj-alpha:s1', kind: 'session', nodeId: 'local', taskId: 'proj-alpha', sessionId: 's1', label: '前端同学' },
       ],
       createdAt: '2026-12-05T08:00:00.000Z',
       updatedAt: '2026-12-05T09:30:00.000Z',
-      lastMessageId: null,
+      lastMessageSortKey: null,
       lastMessagePreview: null,
       lastMessageAt: null,
       lastSenderName: null,
       unreadCount: 2,
     },
     {
-      id: 'dm:task:local:_friday__user:local',
+      id: 'dm:task:local:_friday__user:global',
       kind: 'dm',
       title: '我 ↔ 星期五',
       participants: [
-        { key: 'user:local', kind: 'user', nodeId: 'local', label: '我' },
+        { key: 'user:global', kind: 'user', nodeId: 'local', label: '我' },
         { key: 'task:local:_friday', kind: 'owner', nodeId: 'local', taskId: '_friday', label: '星期五' },
       ],
       createdAt: '2026-12-05T00:00:00.000Z',
       updatedAt: '2026-12-05T09:10:00.000Z',
-      lastMessageId: 2,
+      lastMessageSortKey: '0000000000002:0000:msg-2',
       lastMessagePreview: '私聊消息',
       lastMessageAt: '2026-12-05T09:10:00.000Z',
       lastSenderName: '星期五',
@@ -4538,7 +4552,7 @@ test('renders project:<nodeId>:<taskId> channels in dedicated 项目群 section 
   assert.ok(projRow.textContent?.includes('2 位项目成员'));
   assert.ok(projRow.querySelector('[data-avatar-kind="group-mosaic"]'));
   assert.equal(projRow.querySelector('[data-avatar-kind="user-pikachu"]'), null);
-  assert.ok(within(localGroup).getByTestId('chat-channel-item-dm:task:local:_friday__user:local'));
+  assert.ok(within(localGroup).getByTestId('chat-channel-item-dm:task:local:_friday__user:global'));
 });
 
 test('project group scopes right member sidebar & @ mention candidates to channel participants, renders compact system join/leave notices, and live-updates on WS channel frames', async () => {
@@ -4548,7 +4562,7 @@ test('project group scopes right member sidebar & @ mention candidates to channe
     kind: 'group',
     title: 'FRIDAY 2.0 升级 · 项目群',
     participants: [
-      { key: 'user:local', kind: 'user', nodeId: 'local', label: '我' },
+      { key: 'user:global', kind: 'user', nodeId: 'local', label: '我' },
       {
         key: 'session:local:_friday:sess-1',
         kind: 'owner',
@@ -4572,7 +4586,7 @@ test('project group scopes right member sidebar & @ mention candidates to channe
     ],
     createdAt: '2026-12-05T08:00:00.000Z',
     updatedAt: '2026-12-05T09:30:00.000Z',
-    lastMessageId: 910,
+    lastMessageSortKey: '0000000000910:0000:msg-910',
     lastMessagePreview: '前端实施 加入了项目群',
     lastMessageAt: '2026-12-05T09:30:00.000Z',
     lastSenderName: '系统',
@@ -4601,7 +4615,7 @@ test('project group scopes right member sidebar & @ mention candidates to channe
 
   const projectSystemMessages: GroupMessage[] = [
     {
-      id: 910,
+      sortKey: '0000000000910:0000:msg-910',
       msgUid: 'uid-proj-sys-1',
       channelId: projectChannelId,
       senderType: 'system',
@@ -4643,7 +4657,7 @@ test('project group scopes right member sidebar & @ mention candidates to channe
       messages: cid === projectChannelId ? projectSystemMessages : [],
       hasMore: false,
       latestId: cid === projectChannelId ? 910 : 0,
-      cursor: { readerId: 'user:local', channelId: cid, lastMessageId: 0, updatedAt: '' },
+      cursor: { readerId: 'user:global', channelId: cid, lastMessageSortKey: null, updatedAt: '' },
       unreadCount: 0,
       totalUnreadCount: 0,
     });
@@ -4664,7 +4678,7 @@ test('project group scopes right member sidebar & @ mention candidates to channe
   // Only the 2 project participants appear in the right sidebar; unrelated global Win member is excluded.
   assert.ok(within(membersAside).getByTestId('chat-member-row-local-_friday-sess-1'));
   assert.ok(within(membersAside).getByTestId('chat-member-row-local-friday-group-chat-sess-2'));
-  assert.equal(within(membersAside).queryByTestId('chat-member-row-node-win-win-train-sess-win-9'), null);
+  assert.equal(Boolean(within(membersAside).queryByTestId('chat-member-row-node-win-win-train-sess-win-9')), false);
 
   // 2. Typing "@" inside project group suggests @所有人 + the 2 project group participants (not unrelated Win member).
   const composer = screen.getByLabelText('发送工作群消息');
@@ -4677,7 +4691,7 @@ test('project group scopes right member sidebar & @ mention candidates to channe
   assert.equal(mentionMenu.textContent?.includes('无关压测任务'), false);
 
   // 3. Lightweight join/leave system notice renders as a compact centered gray pill (no heavy 系统提示 header).
-  const sysMsg = await screen.findByTestId('group-message-910');
+  const sysMsg = await screen.findByTestId('group-message-uid-proj-sys-1');
   assert.equal(sysMsg.getAttribute('data-system-compact'), 'true');
   assert.equal(sysMsg.getAttribute('data-bubble-align'), 'center');
   assert.ok(sysMsg.textContent?.includes('前端实施 加入了项目群'));
@@ -4819,10 +4833,10 @@ test('resolveBusyChannelByMember includes group/project/active-dual channels and
     id: 'dm:user-adas-stale',
     kind: 'dm',
     title: '我 ↔ ADAS 开发',
-    participants: [{ key: 'user:local', kind: 'user', nodeId: 'local', label: '我' }, adasParticipant],
+    participants: [{ key: 'user:global', kind: 'user', nodeId: 'local', label: '我' }, adasParticipant],
     createdAt: hoursAgo(48),
     updatedAt: hoursAgo(24),
-    lastMessageId: 10,
+    lastMessageSortKey: '0000000000010:0000:msg-10',
     lastMessagePreview: '昨天的 1v1 单聊',
     lastMessageAt: hoursAgo(24),
     lastSenderName: '我',
@@ -4832,10 +4846,10 @@ test('resolveBusyChannelByMember includes group/project/active-dual channels and
     id: 'dm:user-yolo-stale',
     kind: 'dm',
     title: '我 ↔ yolo-lane-train',
-    participants: [{ key: 'user:local', kind: 'user', nodeId: 'local', label: '我' }, yoloParticipant],
+    participants: [{ key: 'user:global', kind: 'user', nodeId: 'local', label: '我' }, yoloParticipant],
     createdAt: hoursAgo(48),
     updatedAt: hoursAgo(24),
-    lastMessageId: 11,
+    lastMessageSortKey: '0000000000011:0000:msg-11',
     lastMessagePreview: '昨天的训练单聊',
     lastMessageAt: hoursAgo(24),
     lastSenderName: '我',
@@ -4845,10 +4859,10 @@ test('resolveBusyChannelByMember includes group/project/active-dual channels and
     id: 'dm:user-cli-stale',
     kind: 'dm',
     title: '我 ↔ 终端专员',
-    participants: [{ key: 'user:local', kind: 'user', nodeId: 'local', label: '我' }, cliParticipant],
+    participants: [{ key: 'user:global', kind: 'user', nodeId: 'local', label: '我' }, cliParticipant],
     createdAt: hoursAgo(48),
     updatedAt: hoursAgo(24),
-    lastMessageId: 12,
+    lastMessageSortKey: '0000000000012:0000:msg-12',
     lastMessagePreview: '昨天的对话',
     lastMessageAt: hoursAgo(24),
     lastSenderName: '我',
@@ -4860,10 +4874,10 @@ test('resolveBusyChannelByMember includes group/project/active-dual channels and
     id: 'project:local:proj-adas',
     kind: 'group',
     title: 'ADAS 升级 · 项目群',
-    participants: [{ key: 'user:local', kind: 'user', nodeId: 'local', label: '我' }, adasParticipant],
+    participants: [{ key: 'user:global', kind: 'user', nodeId: 'local', label: '我' }, adasParticipant],
     createdAt: hoursAgo(10),
     updatedAt: minAgo(2),
-    lastMessageId: 200,
+    lastMessageSortKey: '0000000000200:0000:msg-200',
     lastMessagePreview: '请马上跑一轮指标',
     lastMessageAt: minAgo(2),
     lastSenderName: '我',
@@ -4876,7 +4890,7 @@ test('resolveBusyChannelByMember includes group/project/active-dual channels and
     participants: [],
     createdAt: hoursAgo(72),
     updatedAt: minAgo(1),
-    lastMessageId: 201,
+    lastMessageSortKey: '0000000000201:0000:msg-201',
     lastMessagePreview: '@yolo-lane-train 请拉起训练',
     lastMessageAt: minAgo(1),
     lastSenderName: '我',
@@ -4902,7 +4916,7 @@ test('resolveBusyChannelByMember includes group/project/active-dual channels and
     participants: [adasParticipant, yoloParticipant],
     createdAt: hoursAgo(2),
     updatedAt: minAgo(1),
-    lastMessageId: 300,
+    lastMessageSortKey: '0000000000300:0000:msg-300',
     lastMessagePreview: '阶段结果已产出，继续跑下一轮',
     lastMessageAt: minAgo(1),
     lastSenderName: 'ADAS 开发',
@@ -5085,8 +5099,8 @@ test('PokemonAvatarPickerModal supports project mode (non-Pokémon pixel emblem 
   assert.ok(badgesSection.textContent?.includes('关都道馆徽章'));
   assert.equal(within(modal).getByTestId('pokemon-picker-badge-thunder').getAttribute('aria-pressed'), 'true');
   // Project mode no longer exposes the 1,025 Pokédex grid or random Pokémon button.
-  assert.equal(within(modal).queryByTestId('pokemon-picker-grid'), null);
-  assert.equal(within(modal).queryByTestId('pokemon-picker-random'), null);
+  assert.equal(Boolean(within(modal).queryByTestId('pokemon-picker-grid')), false);
+  assert.equal(Boolean(within(modal).queryByTestId('pokemon-picker-random')), false);
 
   // Clicking Volcano Badge commits 'badge:volcano' and closes modal.
   fireEvent.click(within(modal).getByTestId('pokemon-picker-badge-volcano'));
@@ -5130,8 +5144,8 @@ test('PokemonAvatarPickerModal supports project mode (non-Pokémon pixel emblem 
       onClose={onClosePokemon}
     />,
   );
-  assert.equal(screen.queryByTestId('pokemon-picker-badges-section'), null);
-  assert.equal(screen.queryByTestId('project-picker-category-tabs'), null);
+  assert.equal(Boolean(screen.queryByTestId('pokemon-picker-badges-section')), false);
+  assert.equal(Boolean(screen.queryByTestId('project-picker-category-tabs')), false);
   assert.equal(screen.getByTestId('pokemon-picker-item-25').getAttribute('aria-pressed'), 'true');
   fireEvent.click(screen.getByTestId('pokemon-picker-item-1'));
   await waitFor(() => {
@@ -5148,7 +5162,7 @@ test('clicking project group header avatar opens PokemonAvatarPickerModal, PATCH
     title: 'Alpha 项目群',
     avatar: 'badge:cascade',
     participants: [
-      { key: 'user:local', kind: 'user', nodeId: 'local', label: '我' },
+      { key: 'user:global', kind: 'user', nodeId: 'local', label: '我' },
       {
         key: 'session:local:proj-alpha:sess-alpha',
         kind: 'session',
@@ -5162,7 +5176,7 @@ test('clicking project group header avatar opens PokemonAvatarPickerModal, PATCH
     ],
     createdAt: '2026-12-06T00:00:00.000Z',
     updatedAt: '2026-12-06T00:00:00.000Z',
-    lastMessageId: null,
+    lastMessageSortKey: null,
     lastMessagePreview: null,
     lastMessageAt: null,
     lastSenderName: null,
@@ -5255,7 +5269,7 @@ test('custom agent avatarPokemonId takes priority over deterministic hash across
     kind: 'dm',
     title: '我 ↔ 前端',
     participants: [
-      { key: 'user:local', kind: 'user', nodeId: 'local', label: '我' },
+      { key: 'user:global', kind: 'user', nodeId: 'local', label: '我' },
       {
         key: 'session:local:task-management:sess-custom-poke',
         kind: 'session',
@@ -5269,7 +5283,7 @@ test('custom agent avatarPokemonId takes priority over deterministic hash across
     ],
     createdAt: '',
     updatedAt: '',
-    lastMessageId: null,
+    lastMessageSortKey: null,
     lastMessagePreview: null,
     lastMessageAt: null,
     lastSenderName: null,
@@ -5329,20 +5343,20 @@ test('custom agent avatarPokemonId takes priority over deterministic hash across
   assert.ok(memberCard.querySelector('[data-pokemon-id="149"]'));
 
   // 4. Message card sender avatar uses #149.
-  const messageCard = screen.getByTestId('group-message-500');
+  const messageCard = screen.getByTestId('group-message-uid-500');
   assert.ok(messageCard.querySelector('[data-pokemon-id="149"]'));
 });
 
 test('GroupChatProvider hydrates remote Windows node agent avatarPokemonId from /api/agents?scope=all across channels, messages, nameplate, mention menu, and members sidebar, and updates live on agents-changed', async () => {
   let currentRemoteAvatarId = 626;
-  const remoteDmChannelId = 'dm:session:node-win:yolo-lane-train:sess-win-yolo__user:local';
+  const remoteDmChannelId = 'dm:session:node-win:yolo-lane-train:sess-win-yolo__user:global';
 
   const remoteDmChannel: GroupChannelSummary = {
     id: remoteDmChannelId,
     kind: 'dm',
     title: 'YOLO 车道线训练',
     participants: [
-      { key: 'user:local', kind: 'user', nodeId: 'local', label: '我' },
+      { key: 'user:global', kind: 'user', nodeId: 'local', label: '我' },
       {
         key: 'session:node-win:yolo-lane-train:sess-win-yolo',
         kind: 'session',
@@ -5358,7 +5372,7 @@ test('GroupChatProvider hydrates remote Windows node agent avatarPokemonId from 
     ],
     createdAt: '2026-12-06T00:00:00.000Z',
     updatedAt: '2026-12-06T00:10:00.000Z',
-    lastMessageId: 601,
+    lastMessageSortKey: '0000000000601:0000:msg-601',
     lastMessagePreview: 'mAP 提升至 96.4%',
     lastMessageAt: '2026-12-06T00:10:00.000Z',
     lastSenderName: '车道线训练',
@@ -5386,7 +5400,7 @@ test('GroupChatProvider hydrates remote Windows node agent avatarPokemonId from 
   };
 
   const remoteMessageWithoutAvatar: GroupMessage = {
-    id: 601,
+    sortKey: '0000000000601:0000:msg-601',
     msgUid: 'uid-win-601',
     channelId: remoteDmChannelId,
     senderType: 'member',
@@ -5488,7 +5502,7 @@ test('GroupChatProvider hydrates remote Windows node agent avatarPokemonId from 
     assert.ok(nameplate.textContent?.includes('#0626'));
   });
 
-  const messageCard = await screen.findByTestId('group-message-601');
+  const messageCard = await screen.findByTestId('group-message-uid-win-601');
   assert.ok(messageCard.querySelector('[data-pokemon-id="626"]'));
 
   // Header channel avatar also uses #626 rather than hash fallback.
@@ -5505,7 +5519,7 @@ test('GroupChatProvider hydrates remote Windows node agent avatarPokemonId from 
     const nameplate = screen.getByTestId('chat-composer-nameplate');
     assert.ok(nameplate.querySelector('[data-pokemon-id="150"]'));
     assert.ok(nameplate.textContent?.includes('超梦'));
-    assert.ok(screen.getByTestId('group-message-601').querySelector('[data-pokemon-id="150"]'));
+    assert.ok(screen.getByTestId('group-message-uid-win-601').querySelector('[data-pokemon-id="150"]'));
     assert.ok(container.querySelector('header [data-pokemon-id="150"]'));
   });
 });
@@ -5518,7 +5532,7 @@ test('project group sidebar preserves sessionless PM with gold PM badge, sorts P
     title: 'ADAS 开发 · 项目群',
     avatar: 'ball:ultra',
     participants: [
-      { key: 'user:local', kind: 'user' as const, nodeId: 'local', label: '我' },
+      { key: 'user:global', kind: 'user' as const, nodeId: 'local', label: '我' },
       {
         key: 'session:local:adas-development:7d39597b',
         kind: 'session' as const,
@@ -5561,7 +5575,7 @@ test('project group sidebar preserves sessionless PM with gold PM badge, sorts P
     ],
     createdAt: '2026-12-06T05:00:00.000Z',
     updatedAt: '2026-12-06T05:30:00.000Z',
-    lastMessageId: null,
+    lastMessageSortKey: null,
     lastMessagePreview: null,
     lastMessageAt: null,
     lastSenderName: null,
@@ -5648,7 +5662,7 @@ test('project group sidebar preserves sessionless PM with gold PM badge, sorts P
           participants: [],
           createdAt: '2026-12-06T00:00:00.000Z',
           updatedAt: '2026-12-06T00:00:00.000Z',
-          lastMessageId: null,
+          lastMessageSortKey: null,
           lastMessagePreview: null,
           lastMessageAt: null,
           lastSenderName: null,
@@ -5750,7 +5764,7 @@ test('project group sidebar preserves sessionless PM with gold PM badge, sorts P
 });
 
 test('renaming agents in /api/agents automatically syncs DM titles (decoupled from taskTitle), dual DM titles, preview lastSenderName, and historical message bubbles', async () => {
-  const singleDmId = 'dm:session:local:adas-development:sess-mac-algo__user:local';
+  const singleDmId = 'dm:session:local:adas-development:sess-mac-algo__user:global';
   const dualDmId = 'dm:session:local:adas-development:sess-mac-algo__session:node-win:yolo-lane-train:sess-win-algo';
 
   const staleChannels: GroupChannelSummary[] = [
@@ -5761,7 +5775,7 @@ test('renaming agents in /api/agents automatically syncs DM titles (decoupled fr
       participants: [],
       createdAt: '2026-12-06T00:00:00.000Z',
       updatedAt: '2026-12-06T05:00:00.000Z',
-      lastMessageId: null,
+      lastMessageSortKey: null,
       lastMessagePreview: null,
       lastMessageAt: null,
       lastSenderName: null,
@@ -5772,7 +5786,7 @@ test('renaming agents in /api/agents automatically syncs DM titles (decoupled fr
       kind: 'dm',
       title: '我 ↔ ADAS 开发 · 旧算法名',
       participants: [
-        { key: 'user:local', kind: 'user', nodeId: 'local', label: '我' },
+        { key: 'user:global', kind: 'user', nodeId: 'local', label: '我' },
         {
           key: 'session:local:adas-development:sess-mac-algo',
           kind: 'session',
@@ -5787,7 +5801,7 @@ test('renaming agents in /api/agents automatically syncs DM titles (decoupled fr
       ],
       createdAt: '2026-12-06T01:00:00.000Z',
       updatedAt: '2026-12-06T05:20:00.000Z',
-      lastMessageId: 901,
+      lastMessageSortKey: '0000000000901:0000:msg-901',
       lastMessagePreview: '历史旧消息内容',
       lastMessageAt: '2026-12-06T05:20:00.000Z',
       lastSenderName: '旧算法名',
@@ -5823,7 +5837,7 @@ test('renaming agents in /api/agents automatically syncs DM titles (decoupled fr
       ],
       createdAt: '2026-12-06T01:00:00.000Z',
       updatedAt: '2026-12-06T05:10:00.000Z',
-      lastMessageId: 902,
+      lastMessageSortKey: '0000000000902:0000:msg-902',
       lastMessagePreview: '双人历史消息',
       lastMessageAt: '2026-12-06T05:10:00.000Z',
       lastSenderName: 'yolo-lane-train-3d7db6',
@@ -5978,12 +5992,12 @@ test('renaming agents in /api/agents automatically syncs DM titles (decoupled fr
   assert.equal(screen.getByTestId('chat-active-channel-title').textContent, 'mac 端 adas 算法 ↔ Win 算法 1 号');
 
   // 3. Historical message bubbles automatically display authoritative latest names & clean headers (no redundant taskTitle).
-  const localMsg = await screen.findByTestId('group-message-901');
+  const localMsg = await screen.findByTestId('group-message-msg-rename-local');
   assert.ok(localMsg.textContent?.includes('mac 端 adas 算法'));
   assert.equal(localMsg.textContent?.includes('旧算法名'), false);
   assert.equal(localMsg.textContent?.includes('ADAS 开发'), false);
 
-  const winMsg = await screen.findByTestId('group-message-902');
+  const winMsg = await screen.findByTestId('group-message-msg-rename-win');
   assert.ok(winMsg.textContent?.includes('Win 算法 1 号'));
   assert.equal(winMsg.textContent?.includes('yolo-lane-train-3d7db6'), false);
   assert.ok(winMsg.textContent?.includes('Win'));
@@ -5999,7 +6013,7 @@ test('renaming agents in /api/agents automatically syncs DM titles (decoupled fr
     assert.ok(singleRow.textContent?.includes('ADAS 首席算法'));
     assert.ok(singleRow.textContent?.includes('ADAS 首席算法: 历史旧消息内容'));
     assert.equal(screen.getByTestId('chat-active-channel-title').textContent, 'ADAS 首席算法 ↔ Win 算法 1 号');
-    assert.ok(screen.getByTestId('group-message-901').textContent?.includes('ADAS 首席算法'));
+    assert.ok(screen.getByTestId('group-message-msg-rename-local').textContent?.includes('ADAS 首席算法'));
   });
 });
 
@@ -6010,7 +6024,7 @@ test('composer busyStatus prefers authoritative latest agent name from /api/agen
     kind: 'group',
     title: 'ADAS 开发 · 项目群',
     participants: [
-      { key: 'user:local', kind: 'user', nodeId: 'local', label: '我' },
+      { key: 'user:global', kind: 'user', nodeId: 'local', label: '我' },
       {
         key: 'session:local:adas-development:7d39597b',
         kind: 'session',
@@ -6025,7 +6039,7 @@ test('composer busyStatus prefers authoritative latest agent name from /api/agen
     ],
     createdAt: '2026-12-06T00:00:00.000Z',
     updatedAt: '2026-12-06T06:00:00.000Z',
-    lastMessageId: null,
+    lastMessageSortKey: null,
     lastMessagePreview: null,
     lastMessageAt: null,
     lastSenderName: null,
@@ -6042,7 +6056,7 @@ test('composer busyStatus prefers authoritative latest agent name from /api/agen
           participants: [],
           createdAt: '2026-12-06T00:00:00.000Z',
           updatedAt: '2026-12-06T00:00:00.000Z',
-          lastMessageId: null,
+          lastMessageSortKey: null,
           lastMessagePreview: null,
           lastMessageAt: null,
           lastSenderName: null,
@@ -6137,6 +6151,7 @@ test('closing DMs and project groups hides them with localStorage persistence, u
   const dmAlphaId = 'dm:alpha';
   const dmBetaId = 'dm:beta';
 
+  const sk = (n: number) => `${String(n).padStart(13, '0')}:0000:msg-${n}`;
   const makeChannels = (alphaLastMsgId = 10, projLastMsgId = 20): GroupChannelSummary[] => [
     {
       id: 'group',
@@ -6145,7 +6160,7 @@ test('closing DMs and project groups hides them with localStorage persistence, u
       participants: [],
       createdAt: '2026-12-06T00:00:00.000Z',
       updatedAt: '2026-12-06T06:00:00.000Z',
-      lastMessageId: 1,
+      lastMessageSortKey: '0000000000001:0000:msg-1',
       lastMessagePreview: '总群消息',
       lastMessageAt: '2026-12-06T06:00:00.000Z',
       lastSenderName: '星期五 · high',
@@ -6156,12 +6171,12 @@ test('closing DMs and project groups hides them with localStorage persistence, u
       kind: 'group',
       title: 'ADAS 开发 · 项目群',
       participants: [
-        { key: 'user:local', kind: 'user', nodeId: 'local', label: '我' },
+        { key: 'user:global', kind: 'user', nodeId: 'local', label: '我' },
         { key: 'agent:local:adas-pm', kind: 'task', nodeId: 'local', taskId: 'proj-adas', label: 'ADAS PM' },
       ],
       createdAt: '2026-12-06T00:00:00.000Z',
       updatedAt: '2026-12-06T06:10:00.000Z',
-      lastMessageId: projLastMsgId,
+      lastMessageSortKey: sk(projLastMsgId),
       lastMessagePreview: '项目进展同步',
       lastMessageAt: '2026-12-06T06:10:00.000Z',
       lastSenderName: 'ADAS PM',
@@ -6172,7 +6187,7 @@ test('closing DMs and project groups hides them with localStorage persistence, u
       kind: 'dm',
       title: '我 ↔ 工程 1 号',
       participants: [
-        { key: 'user:local', kind: 'user', nodeId: 'local', label: '我' },
+        { key: 'user:global', kind: 'user', nodeId: 'local', label: '我' },
         {
           key: 'session:local:task-management:sess-1',
           kind: 'session',
@@ -6184,7 +6199,7 @@ test('closing DMs and project groups hides them with localStorage persistence, u
       ],
       createdAt: '2026-12-06T00:00:00.000Z',
       updatedAt: '2026-12-06T06:15:00.000Z',
-      lastMessageId: alphaLastMsgId,
+      lastMessageSortKey: sk(alphaLastMsgId),
       lastMessagePreview: '首页改造完成',
       lastMessageAt: '2026-12-06T06:15:00.000Z',
       lastSenderName: '工程 1 号',
@@ -6195,7 +6210,7 @@ test('closing DMs and project groups hides them with localStorage persistence, u
       kind: 'dm',
       title: '我 ↔ 工程 2 号',
       participants: [
-        { key: 'user:local', kind: 'user', nodeId: 'local', label: '我' },
+        { key: 'user:global', kind: 'user', nodeId: 'local', label: '我' },
         {
           key: 'session:local:task-management:sess-2',
           kind: 'session',
@@ -6207,7 +6222,7 @@ test('closing DMs and project groups hides them with localStorage persistence, u
       ],
       createdAt: '2026-12-06T00:00:00.000Z',
       updatedAt: '2026-12-06T06:05:00.000Z',
-      lastMessageId: 5,
+      lastMessageSortKey: '0000000000005:0000:msg-5',
       lastMessagePreview: '看板验证中',
       lastMessageAt: '2026-12-06T06:05:00.000Z',
       lastSenderName: '工程 2 号',
@@ -6216,8 +6231,8 @@ test('closing DMs and project groups hides them with localStorage persistence, u
   ];
 
   // Store-level guard: Main Group ('group') can NEVER be hidden.
-  assert.equal(hideChannel('group', 1), false);
-  assert.equal(isChannelHidden({ id: 'group', lastMessageId: 1 }, {}), false);
+  assert.equal(hideChannel('group', sk(1)), false);
+  assert.equal(isChannelHidden({ id: 'group', lastMessageSortKey: sk(1) }, {}), false);
 
   const selectedCalls: string[] = [];
   const { rerender } = render(
@@ -6233,7 +6248,7 @@ test('closing DMs and project groups hides them with localStorage persistence, u
   );
 
   // Main group has NO close button; non-main project group & DMs have close buttons inside the local node group.
-  assert.equal(screen.queryByTestId('chat-channel-close-group'), null);
+  assert.equal(Boolean(screen.queryByTestId('chat-channel-close-group')), false);
   assert.ok(screen.getByTestId(`chat-channel-close-${projChannelId}`));
   assert.ok(screen.getByTestId(`chat-channel-close-${dmAlphaId}`));
   const localNodeGroup = screen.getByTestId('chat-node-group-local');
@@ -6244,20 +6259,20 @@ test('closing DMs and project groups hides them with localStorage persistence, u
   assert.deepEqual(JSON.parse(window.localStorage.getItem(PINNED_CHANNELS_STORAGE_KEY) || '[]'), [dmAlphaId]);
 
   fireEvent.click(screen.getByTestId(`chat-channel-close-${dmAlphaId}`));
-  assert.equal(screen.queryByTestId(`chat-channel-item-${dmAlphaId}`), null);
+  assert.equal(Boolean(screen.queryByTestId(`chat-channel-item-${dmAlphaId}`)), false);
   assert.equal(within(localNodeGroup).getAllByTestId(/^chat-channel-item-/).length, 2);
   assert.equal(window.localStorage.getItem(PINNED_CHANNELS_STORAGE_KEY), null);
   assert.equal(selectedCalls[selectedCalls.length - 1], 'group');
 
   const storedHidden = JSON.parse(window.localStorage.getItem(HIDDEN_CHANNELS_STORAGE_KEY) || '{}') as Record<
     string,
-    { hiddenAt: number; lastMessageId: number }
+    { hiddenAt: number; lastMessageSortKey: string | null }
   >;
-  assert.equal(storedHidden[dmAlphaId]?.lastMessageId, 10);
+  assert.equal(storedHidden[dmAlphaId]?.lastMessageSortKey, sk(10));
 
   // 2. Close project group too -> hides project group cleanly.
   fireEvent.click(screen.getByTestId(`chat-channel-close-${projChannelId}`));
-  assert.equal(screen.queryByTestId(`chat-channel-item-${projChannelId}`), null);
+  assert.equal(Boolean(screen.queryByTestId(`chat-channel-item-${projChannelId}`)), false);
 
   // 3. Searching finds hidden project group; clicking it restores it permanently even after clearing search!
   const searchInput = screen.getByLabelText('搜索会话');
@@ -6269,7 +6284,7 @@ test('closing DMs and project groups hides them with localStorage persistence, u
   assert.ok(screen.getByTestId(`chat-channel-item-${projChannelId}`));
   assert.equal(within(localNodeGroup).getAllByTestId(/^chat-channel-item-/).length, 2);
 
-  // 4. Hidden `dm:alpha` receives a newer message (lastMessageId: 11 > 10) -> automatically resurfaces & clears storage!
+  // 4. Hidden `dm:alpha` receives a newer message (lastMessageSortKey: '0000000000011:0000:msg-11' > 10) -> automatically resurfaces & clears storage!
   rerender(
     <GroupChatChannelSidebar
       channels={makeChannels(11, 20)}
@@ -6289,9 +6304,9 @@ test('closing DMs and project groups hides them with localStorage persistence, u
 
   // 5. Explicit `unhideChannel` also clears a hidden entry cleanly.
   act(() => {
-    hideChannel(dmBetaId, 5);
+    hideChannel(dmBetaId, sk(5));
   });
-  assert.equal(screen.queryByTestId(`chat-channel-item-${dmBetaId}`), null);
+  assert.equal(Boolean(screen.queryByTestId(`chat-channel-item-${dmBetaId}`)), false);
   act(() => {
     unhideChannel(dmBetaId);
   });
@@ -6533,7 +6548,7 @@ test('DM picker lists ALL Mac & Windows personnel (multi-session dormant/active 
           participants: [],
           createdAt: '2026-12-06T00:00:00.000Z',
           updatedAt: '2026-12-06T00:00:00.000Z',
-          lastMessageId: null,
+          lastMessageSortKey: null,
           lastMessagePreview: null,
           lastMessageAt: null,
           lastSenderName: null,
@@ -6575,9 +6590,9 @@ test('DM picker lists ALL Mac & Windows personnel (multi-session dormant/active 
   assert.ok(within(popover).getByText('mac 端 adas 算法'));
   assert.ok(within(popover).getByText('新人前端'));
   assert.ok(within(popover).getByText('Win 训练专家'));
-  assert.equal(within(popover).queryByText('已归档老员工'), null);
-  assert.equal(within(popover).queryByText('ADAS Development Project Status'), null);
-  assert.equal(within(popover).queryByText('ADAS Implementation And Context Overview'), null);
+  assert.equal(Boolean(within(popover).queryByText('已归档老员工')), false);
+  assert.equal(Boolean(within(popover).queryByText('ADAS Development Project Status')), false);
+  assert.equal(Boolean(within(popover).queryByText('ADAS Implementation And Context Overview')), false);
 
   // 3. Ordering check: Owner (星期五) -> Busy (工程 1 号) -> Idle (Win 训练专家) -> Offline (all remaining).
   const candidateButtons = within(popover).getAllByRole('button').filter((btn) =>
@@ -6606,9 +6621,9 @@ test('DM picker lists ALL Mac & Windows personnel (multi-session dormant/active 
 });
 
 test('separates people vs projects in chat headers: DM shows personal workspaceDir/AGENTS/memory without project prefix; project group shows repos/项目目录/README without AGENTS.md', async () => {
-  const petDmId = 'dm:session:local:friday-group-chat:sess-pet-pm__user:local';
-  const winDmId = 'dm:session:node-win:friday-group-chat:sess-win-dev__user:local';
-  const orphanDmId = 'dm:session:local:friday-group-chat:sess-orphan__user:local';
+  const petDmId = 'dm:session:local:friday-group-chat:sess-pet-pm__user:global';
+  const winDmId = 'dm:session:node-win:friday-group-chat:sess-win-dev__user:global';
+  const orphanDmId = 'dm:session:local:friday-group-chat:sess-orphan__user:global';
   const projectGroupId = 'project:local:friday-group-chat';
 
   mockAuthenticatedFetch.mockImplementation(async (input: string) => {
@@ -6651,7 +6666,7 @@ test('separates people vs projects in chat headers: DM shows personal workspaceD
           participants: [],
           createdAt: '2026-12-06T00:00:00.000Z',
           updatedAt: '2026-12-06T00:00:00.000Z',
-          lastMessageId: null,
+          lastMessageSortKey: null,
           lastMessagePreview: null,
           lastMessageAt: null,
           lastSenderName: null,
@@ -6662,7 +6677,7 @@ test('separates people vs projects in chat headers: DM shows personal workspaceD
           kind: 'group',
           title: 'Agent 工作群 · 项目群',
           participants: [
-            { key: 'user:local', kind: 'user', nodeId: 'local', label: '我' },
+            { key: 'user:global', kind: 'user', nodeId: 'local', label: '我' },
             {
               key: 'session:local:friday-group-chat:sess-pet-pm',
               kind: 'session',
@@ -6676,7 +6691,7 @@ test('separates people vs projects in chat headers: DM shows personal workspaceD
           ],
           createdAt: '2026-12-06T00:00:00.000Z',
           updatedAt: '2026-12-06T09:00:00.000Z',
-          lastMessageId: null,
+          lastMessageSortKey: null,
           lastMessagePreview: null,
           lastMessageAt: null,
           lastSenderName: null,
@@ -6687,7 +6702,7 @@ test('separates people vs projects in chat headers: DM shows personal workspaceD
           kind: 'dm',
           title: '我 ↔ 宠物项圈PM',
           participants: [
-            { key: 'user:local', kind: 'user', nodeId: 'local', label: '我' },
+            { key: 'user:global', kind: 'user', nodeId: 'local', label: '我' },
             {
               key: 'session:local:friday-group-chat:sess-pet-pm',
               kind: 'session',
@@ -6702,7 +6717,7 @@ test('separates people vs projects in chat headers: DM shows personal workspaceD
           ],
           createdAt: '2026-12-06T00:00:00.000Z',
           updatedAt: '2026-12-06T09:10:00.000Z',
-          lastMessageId: 101,
+          lastMessageSortKey: '0000000000101:0000:msg-101',
           lastMessagePreview: '宠物项圈需求同步',
           lastMessageAt: '2026-12-06T09:10:00.000Z',
           lastSenderName: '宠物项圈PM',
@@ -6713,7 +6728,7 @@ test('separates people vs projects in chat headers: DM shows personal workspaceD
           kind: 'dm',
           title: '我 ↔ Win 算法 1 号',
           participants: [
-            { key: 'user:local', kind: 'user', nodeId: 'local', label: '我' },
+            { key: 'user:global', kind: 'user', nodeId: 'local', label: '我' },
             {
               key: 'session:node-win:friday-group-chat:sess-win-dev',
               kind: 'session',
@@ -6728,7 +6743,7 @@ test('separates people vs projects in chat headers: DM shows personal workspaceD
           ],
           createdAt: '2026-12-06T00:00:00.000Z',
           updatedAt: '2026-12-06T09:05:00.000Z',
-          lastMessageId: 102,
+          lastMessageSortKey: '0000000000102:0000:msg-102',
           lastMessagePreview: 'Win 训练已跑通',
           lastMessageAt: '2026-12-06T09:05:00.000Z',
           lastSenderName: 'Win 算法 1 号',
@@ -6739,7 +6754,7 @@ test('separates people vs projects in chat headers: DM shows personal workspaceD
           kind: 'dm',
           title: '我 ↔ 历史孤儿会话',
           participants: [
-            { key: 'user:local', kind: 'user', nodeId: 'local', label: '我' },
+            { key: 'user:global', kind: 'user', nodeId: 'local', label: '我' },
             {
               key: 'session:local:friday-group-chat:sess-orphan',
               kind: 'session',
@@ -6753,7 +6768,7 @@ test('separates people vs projects in chat headers: DM shows personal workspaceD
           ],
           createdAt: '2026-12-06T00:00:00.000Z',
           updatedAt: '2026-12-06T08:00:00.000Z',
-          lastMessageId: 103,
+          lastMessageSortKey: '0000000000103:0000:msg-103',
           lastMessagePreview: '历史记录',
           lastMessageAt: '2026-12-06T08:00:00.000Z',
           lastSenderName: '历史孤儿会话',
@@ -6779,7 +6794,7 @@ test('separates people vs projects in chat headers: DM shows personal workspaceD
       messages: [],
       hasMore: false,
       latestId: 0,
-      cursor: { readerId: 'user:local', channelId: options?.channelId ?? 'group', lastMessageId: 0, updatedAt: '' },
+      cursor: { readerId: 'user:global', channelId: options?.channelId ?? 'group', lastMessageSortKey: null, updatedAt: '' },
       unreadCount: 0,
       totalUnreadCount: 0,
     }),
@@ -6792,10 +6807,10 @@ test('separates people vs projects in chat headers: DM shows personal workspaceD
   fireEvent.click(petDmRow);
 
   const personalActions = await screen.findByTestId('agent-context-quick-actions');
-  assert.equal(screen.queryByTestId('task-context-quick-actions'), null);
+  assert.equal(Boolean(screen.queryByTestId('task-context-quick-actions')), false);
   assert.equal(screen.getByTestId('chat-active-channel-title').textContent, '宠物项圈PM');
-  assert.equal(within(personalActions).queryByRole('button', { name: 'README' }), null);
-  assert.equal(within(personalActions).queryByRole('button', { name: '任务目录' }), null);
+  assert.equal(Boolean(within(personalActions).queryByRole('button', { name: 'README' })), false);
+  assert.equal(Boolean(within(personalActions).queryByRole('button', { name: '任务目录' })), false);
 
   fireEvent.click(within(personalActions).getByRole('button', { name: '个人目录' }));
   assert.deepEqual(mockToggleRepoDrawer.mock.calls.at(-1)?.[0], {
@@ -6823,21 +6838,21 @@ test('separates people vs projects in chat headers: DM shows personal workspaceD
 
   // 3. Orphan DM without workspaceDir gracefully hides personal actions without crashing.
   fireEvent.click(screen.getByTestId(`chat-channel-item-${orphanDmId}`));
-  assert.equal(screen.queryByTestId('agent-context-quick-actions'), null);
-  assert.equal(screen.queryByTestId('task-context-quick-actions'), null);
+  assert.equal(Boolean(screen.queryByTestId('agent-context-quick-actions')), false);
+  assert.equal(Boolean(screen.queryByTestId('task-context-quick-actions')), false);
 
   // 4. Project Group header mounts TaskContextQuickActions in `mode="project"`:
   //    shows repo pill (`claudecodeui`), `+` 关联目录, `项目目录`, `README`, and HIDES `AGENTS.md` / `memory` / `任务目录`!
   fireEvent.click(screen.getByTestId(`chat-channel-item-${projectGroupId}`));
   const projectActions = await screen.findByTestId('task-context-quick-actions');
-  assert.equal(screen.queryByTestId('agent-context-quick-actions'), null);
+  assert.equal(Boolean(screen.queryByTestId('agent-context-quick-actions')), false);
   assert.ok(within(projectActions).getByRole('button', { name: /claudecodeui/ }));
   assert.ok(within(projectActions).getByRole('button', { name: '关联目录' }));
   assert.ok(within(projectActions).getByRole('button', { name: '项目目录' }));
   assert.ok(within(projectActions).getByRole('button', { name: 'README' }));
-  assert.equal(within(projectActions).queryByRole('button', { name: '任务目录' }), null);
-  assert.equal(within(projectActions).queryByRole('button', { name: 'AGENTS.md' }), null);
-  assert.equal(within(projectActions).queryByRole('button', { name: 'memory' }), null);
+  assert.equal(Boolean(within(projectActions).queryByRole('button', { name: '任务目录' })), false);
+  assert.equal(Boolean(within(projectActions).queryByRole('button', { name: 'AGENTS.md' })), false);
+  assert.equal(Boolean(within(projectActions).queryByRole('button', { name: 'memory' })), false);
 
   fireEvent.click(within(projectActions).getByRole('button', { name: '项目目录' }));
   assert.deepEqual(mockToggleRepoDrawer.mock.calls.at(-1)?.[0], {
@@ -6965,7 +6980,7 @@ test('DM picker uses role === 总控 instead of friday- prefix so Win 工程 4 �
           kind: 'group',
           title: 'Agent 群聊',
           participants: [],
-          lastMessageId: 0,
+          lastMessageSortKey: null,
           lastMessageAt: null,
           lastMessagePreview: null,
           lastSenderName: null,
@@ -6989,7 +7004,7 @@ test('DM picker uses role === 总控 instead of friday- prefix so Win 工程 4 �
   assert.ok(within(dmMenu).getByText('Win 工程 4 号'));
   assert.ok(within(dmMenu).getByText(/大管家/));
   assert.equal(within(dmMenu).getAllByText('创世神').length, 2);
-  assert.equal(within(dmMenu).queryByText('群主'), null);
+  assert.equal(Boolean(within(dmMenu).queryByText('群主')), false);
   assert.ok(within(dmMenu).getByText('friday 工程 3 号'));
   assert.ok(within(dmMenu).getByText(/远端总控幽灵/));
   assert.ok(within(dmMenu).getAllByText('WIN').length >= 1);
@@ -7009,7 +7024,7 @@ test('Mac client switched to WIN view explicitly passes local nodeId when openin
           participants: [],
           createdAt: '2026-12-06T00:00:00.000Z',
           updatedAt: '2026-12-06T10:50:00.000Z',
-          lastMessageId: 1200,
+          lastMessageSortKey: '0000000001200:0000:msg-1200',
           lastMessagePreview: '请查看运营交接文档',
           lastMessageAt: '2026-12-06T10:50:00.000Z',
           lastSenderName: '宠物项圈PM',
@@ -7148,7 +7163,7 @@ test('formatOwnerDisplayName and group-chat UI never stack duplicate 星期五 �
   assert.equal(formatOwnerDisplayName(null), '星期五');
   assert.equal(formatOwnerDisplayName(undefined), '星期五');
 
-  const ownerDmId = 'dm:session:local:_friday:friday-1__user:local';
+  const ownerDmId = 'dm:session:local:_friday:friday-1__user:global';
   const twoAgentDmId = 'dm:session:local:_friday:friday-1__session:local:friday-group-chat:sess-2';
   const ownerParticipant = {
     key: 'session:local:_friday:friday-1',
@@ -7178,12 +7193,12 @@ test('formatOwnerDisplayName and group-chat UI never stack duplicate 星期五 �
     kind: 'dm',
     title: '星期五 · high',
     participants: [
-      { key: 'user:local', kind: 'user', nodeId: 'local', label: '我' },
+      { key: 'user:global', kind: 'user', nodeId: 'local', label: '我' },
       ownerParticipant,
     ],
     createdAt: '2026-12-06T00:00:00.000Z',
     updatedAt: '2026-12-06T11:20:00.000Z',
-    lastMessageId: 1301,
+    lastMessageSortKey: '0000000001301:0000:msg-1301',
     lastMessagePreview: '已检查完毕',
     lastMessageAt: '2026-12-06T11:20:00.000Z',
     lastSenderName: '星期五 · high',
@@ -7196,7 +7211,7 @@ test('formatOwnerDisplayName and group-chat UI never stack duplicate 星期五 �
     participants: [ownerParticipant, engParticipant],
     createdAt: '2026-12-06T00:00:00.000Z',
     updatedAt: '2026-12-06T11:21:00.000Z',
-    lastMessageId: 1302,
+    lastMessageSortKey: '0000000001302:0000:msg-1302',
     lastMessagePreview: '请修一下标题叠字',
     lastMessageAt: '2026-12-06T11:21:00.000Z',
     lastSenderName: '星期五 · high',
@@ -7355,7 +7370,7 @@ test('GroupChatMembersSidebar displays symmetric Mac and Win tags for both local
     ],
     createdAt: '2026-12-06T00:00:00.000Z',
     updatedAt: '2026-12-06T11:25:00.000Z',
-    lastMessageId: 1,
+    lastMessageSortKey: '0000000000001:0000:msg-1',
     lastMessagePreview: null,
     lastMessageAt: null,
     lastSenderName: null,
@@ -7448,7 +7463,7 @@ test('message bubble falls back to channel participant latest name (Win 验收 1
     ],
     createdAt: '2026-12-06T00:00:00.000Z',
     updatedAt: '2026-12-06T12:40:00.000Z',
-    lastMessageId: 1401,
+    lastMessageSortKey: '0000000001401:0000:msg-1401',
     lastMessagePreview: '趋势图已出',
     lastMessageAt: '2026-12-06T12:40:00.000Z',
     lastSenderName: 'Win 验收 1 号',
@@ -7503,17 +7518,17 @@ test('message bubble falls back to channel participant latest name (Win 验收 1
   await screen.findByText('近两周业务量趋势图已完成。');
   // Message bubble must render participant's latest name (`Win 验收 1 号`) instead of stale historical task title.
   assert.ok(screen.getAllByText('Win 验收 1 号').length >= 1);
-  assert.equal(screen.queryByText('双 Beta 分流压测与多模型切换验证'), null);
+  assert.equal(Boolean(screen.queryByText('双 Beta 分流压测与多模型切换验证')), false);
 });
 
 test('DM header avatar is read-only under lifetime partner lock (no dm-agent-avatar-trigger or avatar picker)', async () => {
-  const winDmId = 'dm:session:node-win:adas-train:sess-win-alg2__user:local';
+  const winDmId = 'dm:session:node-win:adas-train:sess-win-alg2__user:global';
   const winDmChannel: GroupChannelSummary = {
     id: winDmId,
     kind: 'dm',
     title: 'Win 算法 2 号',
     participants: [
-      { key: 'user:local', kind: 'user', nodeId: 'local', label: '我' },
+      { key: 'user:global', kind: 'user', nodeId: 'local', label: '我' },
       {
         key: 'session:node-win:adas-train:sess-win-alg2',
         kind: 'session',
@@ -7530,7 +7545,7 @@ test('DM header avatar is read-only under lifetime partner lock (no dm-agent-ava
     ],
     createdAt: '2026-12-06T00:00:00.000Z',
     updatedAt: '2026-12-06T12:42:00.000Z',
-    lastMessageId: 1402,
+    lastMessageSortKey: '0000000001402:0000:msg-1402',
     lastMessagePreview: '训练已完成',
     lastMessageAt: '2026-12-06T12:42:00.000Z',
     lastSenderName: 'Win 算法 2 号',
@@ -7574,7 +7589,7 @@ test('WS focus_channel opens group-chat tab, switches to target project group or
     participants: [],
     createdAt: '2026-12-06T00:00:00.000Z',
     updatedAt: '2026-12-06T12:00:00.000Z',
-    lastMessageId: 1,
+    lastMessageSortKey: '0000000000001:0000:msg-1',
     lastMessagePreview: '总群消息',
     lastMessageAt: '2026-12-06T12:00:00.000Z',
     lastSenderName: '星期五',
@@ -7586,7 +7601,7 @@ test('WS focus_channel opens group-chat tab, switches to target project group or
     title: 'Agent 任务管理系统 · 项目群',
     participants: [
       {
-        key: 'user:local',
+        key: 'user:global',
         kind: 'user',
         nodeId: 'local',
         label: '我',
@@ -7604,7 +7619,7 @@ test('WS focus_channel opens group-chat tab, switches to target project group or
     ],
     createdAt: '2026-12-06T00:00:00.000Z',
     updatedAt: '2026-12-06T13:20:00.000Z',
-    lastMessageId: 1400,
+    lastMessageSortKey: '0000000001400:0000:msg-1400',
     lastMessagePreview: '通知定位优化',
     lastMessageAt: '2026-12-06T13:20:00.000Z',
     lastSenderName: '星期五 · high',
@@ -7616,7 +7631,7 @@ test('WS focus_channel opens group-chat tab, switches to target project group or
     title: '我 ↔ 工程 2 号',
     participants: [
       {
-        key: 'user:local',
+        key: 'user:global',
         kind: 'user',
         nodeId: 'local',
         label: '我',
@@ -7634,7 +7649,7 @@ test('WS focus_channel opens group-chat tab, switches to target project group or
     ],
     createdAt: '2026-12-06T00:00:00.000Z',
     updatedAt: '2026-12-06T13:22:00.000Z',
-    lastMessageId: 1401,
+    lastMessageSortKey: '0000000001401:0000:msg-1401',
     lastMessagePreview: '单聊测试消息',
     lastMessageAt: '2026-12-06T13:22:00.000Z',
     lastSenderName: '工程 2 号',
@@ -7653,7 +7668,8 @@ test('WS focus_channel opens group-chat tab, switches to target project group or
       channelId: chId,
       messages: [
         {
-          id: chId === dmChannelId ? 1401 : 1400,
+          sortKey: chId === dmChannelId ? '0000000001401:0000:msg-1401' : '0000000001400:0000:msg-1400',
+          msgUid: chId === dmChannelId ? 'uid-1401' : 'uid-1400',
           channelId: chId,
           senderType: 'member',
           senderName: chId === dmChannelId ? '工程 2 号' : '星期五 · high',
@@ -7765,7 +7781,7 @@ test('deep-link ?openGroup=1&channelId=... opens group-chat tab directly onto th
     participants: [],
     createdAt: '2026-12-06T00:00:00.000Z',
     updatedAt: '2026-12-06T13:20:00.000Z',
-    lastMessageId: 1400,
+    lastMessageSortKey: '0000000001400:0000:msg-1400',
     lastMessagePreview: '深链测试',
     lastMessageAt: '2026-12-06T13:20:00.000Z',
     lastSenderName: '星期五 · high',
@@ -7782,7 +7798,8 @@ test('deep-link ?openGroup=1&channelId=... opens group-chat tab directly onto th
       channelId: params?.channelId || 'group',
       messages: [
         {
-          id: 1400,
+          sortKey: '0000000001400:0000:msg-1400',
+          msgUid: 'uid-1400',
           channelId: params?.channelId || 'group',
           senderType: 'owner',
           senderName: '星期五 · high',
@@ -7877,7 +7894,7 @@ test('global immutable project:<uuid> channel resolves projectNodeId/projectId m
     projectId: 'friday-group-chat',
     participants: [
       {
-        key: 'user:local',
+        key: 'user:global',
         kind: 'user',
         nodeId: 'local',
         label: '黄皮耗子',
@@ -7895,7 +7912,7 @@ test('global immutable project:<uuid> channel resolves projectNodeId/projectId m
     ],
     createdAt: '2026-12-06T00:00:00.000Z',
     updatedAt: '2026-12-06T13:45:00.000Z',
-    lastMessageId: 1450,
+    lastMessageSortKey: '0000000001450:0000:msg-1450',
     lastMessagePreview: '全局 UUID 项目群消息',
     lastMessageAt: '2026-12-06T13:45:00.000Z',
     lastSenderName: '黄皮耗子',
@@ -7963,7 +7980,7 @@ test('custom user display name (黄皮耗子) renders consistently in project gr
     projectId: 'task-management',
     participants: [
       {
-        key: 'user:local',
+        key: 'user:global',
         kind: 'user',
         nodeId: 'local',
         label: '黄皮耗子',
@@ -7981,7 +7998,7 @@ test('custom user display name (黄皮耗子) renders consistently in project gr
     ],
     createdAt: '2026-12-06T00:00:00.000Z',
     updatedAt: '2026-12-06T13:50:00.000Z',
-    lastMessageId: 1460,
+    lastMessageSortKey: '0000000001460:0000:msg-1460',
     lastMessagePreview: '把我的ID改成黄皮耗子',
     lastMessageAt: '2026-12-06T13:50:00.000Z',
     lastSenderName: '黄皮耗子',
@@ -7994,7 +8011,7 @@ test('custom user display name (黄皮耗子) renders consistently in project gr
     title: '黄皮耗子 ↔ 工程 2 号',
     participants: [
       {
-        key: 'user:local',
+        key: 'user:global',
         kind: 'user',
         nodeId: 'local',
         label: '黄皮耗子',
@@ -8012,7 +8029,7 @@ test('custom user display name (黄皮耗子) renders consistently in project gr
     ],
     createdAt: '2026-12-06T00:00:00.000Z',
     updatedAt: '2026-12-06T13:51:00.000Z',
-    lastMessageId: 1461,
+    lastMessageSortKey: '0000000001461:0000:msg-1461',
     lastMessagePreview: '单聊里也叫黄皮耗子',
     lastMessageAt: '2026-12-06T13:51:00.000Z',
     lastSenderName: '黄皮耗子',
@@ -8032,7 +8049,8 @@ test('custom user display name (黄皮耗子) renders consistently in project gr
         channelId: dmId,
         messages: [
           {
-            id: 1461,
+            sortKey: '0000000001461:0000:msg-1461',
+            msgUid: 'uid-1461',
             channelId: dmId,
             senderType: 'user',
             senderName: '黄皮耗子',
@@ -8062,7 +8080,8 @@ test('custom user display name (黄皮耗子) renders consistently in project gr
       channelId: chId,
       messages: [
         {
-          id: 1459,
+          sortKey: '0000000001459:0000:msg-1459',
+          msgUid: 'uid-1459',
           channelId: chId,
           senderType: 'user',
           senderName: '我',
@@ -8082,7 +8101,8 @@ test('custom user display name (黄皮耗子) renders consistently in project gr
           createdAt: '2026-12-06T13:40:00.000Z',
         },
         {
-          id: 1460,
+          sortKey: '0000000001460:0000:msg-1460',
+          msgUid: 'uid-1460',
           channelId: chId,
           senderType: 'user',
           senderName: '黄皮耗子',
@@ -8125,8 +8145,8 @@ test('custom user display name (黄皮耗子) renders consistently in project gr
     assert.ok(panel.textContent?.includes('把我的ID改成黄皮耗子'));
     assert.ok(panel.textContent?.includes('黄皮耗子'));
   });
-  const cachedBubble = screen.getByTestId('group-message-1459');
-  const liveBubble = screen.getByTestId('group-message-1460');
+  const cachedBubble = screen.getByTestId('group-message-uid-1459');
+  const liveBubble = screen.getByTestId('group-message-uid-1460');
   assert.ok(cachedBubble.textContent?.includes('黄皮耗子'));
   assert.ok(liveBubble.textContent?.includes('黄皮耗子'));
 
@@ -8196,7 +8216,7 @@ test('GroupChatChannelSidebar displays DM-style PixelBusyMatrix badge on active 
     participants: [],
     createdAt: nowIso,
     updatedAt: nowIso,
-    lastMessageId: 10,
+    lastMessageSortKey: '0000000000010:0000:msg-10',
     lastMessagePreview: '总群静默',
     lastMessageAt: nowIso,
     lastSenderName: '黄皮耗子',
@@ -8209,7 +8229,7 @@ test('GroupChatChannelSidebar displays DM-style PixelBusyMatrix badge on active 
     projectNodeId: 'local',
     projectId: 'task-management',
     participants: [
-      { key: 'user:local', kind: 'user', nodeId: 'local', label: '黄皮耗子' },
+      { key: 'user:global', kind: 'user', nodeId: 'local', label: '黄皮耗子' },
       {
         key: 'session:local:task-management:sess-eng2',
         kind: 'session',
@@ -8223,7 +8243,7 @@ test('GroupChatChannelSidebar displays DM-style PixelBusyMatrix badge on active 
     ],
     createdAt: nowIso,
     updatedAt: nowIso,
-    lastMessageId: 1518,
+    lastMessageSortKey: '0000000001518:0000:msg-1518',
     lastMessagePreview: '加上活跃转圈圈标记',
     lastMessageAt: nowIso,
     lastSenderName: '星期五 · high',
@@ -8236,7 +8256,7 @@ test('GroupChatChannelSidebar displays DM-style PixelBusyMatrix badge on active 
     projectNodeId: 'local',
     projectId: 'pet-collar-promo',
     participants: [
-      { key: 'user:local', kind: 'user', nodeId: 'local', label: '黄皮耗子' },
+      { key: 'user:global', kind: 'user', nodeId: 'local', label: '黄皮耗子' },
       {
         key: 'session:local:pet-collar-promo:sess-pm',
         kind: 'session',
@@ -8250,7 +8270,7 @@ test('GroupChatChannelSidebar displays DM-style PixelBusyMatrix badge on active 
     ],
     createdAt: nowIso,
     updatedAt: nowIso,
-    lastMessageId: 1200,
+    lastMessageSortKey: '0000000001200:0000:msg-1200',
     lastMessagePreview: '方案已确认',
     lastMessageAt: nowIso,
     lastSenderName: '宠物项圈PM',
@@ -8351,9 +8371,9 @@ test('PokemonAvatarPickerModal always displays the full 1,025 Pokédex without b
   );
 
   const modal = screen.getByTestId('pokemon-avatar-picker-modal');
-  assert.equal(within(modal).queryByTestId('pokemon-picker-form-filter'), null);
-  assert.equal(within(modal).queryByTestId('pokemon-picker-filter-base'), null);
-  assert.equal(within(modal).queryByTestId('pokemon-picker-filter-all'), null);
+  assert.equal(Boolean(within(modal).queryByTestId('pokemon-picker-form-filter')), false);
+  assert.equal(Boolean(within(modal).queryByTestId('pokemon-picker-filter-base')), false);
+  assert.equal(Boolean(within(modal).queryByTestId('pokemon-picker-filter-all')), false);
   assert.ok(modal.textContent?.includes('1025 DEX'));
   assert.equal(Boolean(within(modal).queryByTestId('pokemon-picker-random')), false);
 
@@ -8378,7 +8398,7 @@ test('chat messages display compact pixel Lv.xx badge beneath agent Pokémon ava
     projectNodeId: 'local',
     projectId: 'task-management',
     participants: [
-      { key: 'user:local', kind: 'user', nodeId: 'local', label: '黄皮耗子' },
+      { key: 'user:global', kind: 'user', nodeId: 'local', label: '黄皮耗子' },
       {
         key: 'session:local:_friday:sess-friday-high',
         kind: 'session',
@@ -8402,7 +8422,7 @@ test('chat messages display compact pixel Lv.xx badge beneath agent Pokémon ava
     ],
     createdAt: '2026-12-06T00:00:00.000Z',
     updatedAt: '2026-12-06T15:10:00.000Z',
-    lastMessageId: 1603,
+    lastMessageSortKey: '0000000001603:0000:msg-1603',
     lastMessagePreview: '已全绿',
     lastMessageAt: '2026-12-06T15:10:00.000Z',
     lastSenderName: '工程 1 号',
@@ -8420,7 +8440,8 @@ test('chat messages display compact pixel Lv.xx badge beneath agent Pokémon ava
       channelId: projectChannelId,
       messages: [
         {
-          id: 1600,
+          sortKey: '0000000001600:0000:msg-1600',
+          msgUid: 'uid-1600',
           channelId: projectChannelId,
           senderType: 'system',
           senderName: '系统提示',
@@ -8440,7 +8461,8 @@ test('chat messages display compact pixel Lv.xx badge beneath agent Pokémon ava
           createdAt: '2026-12-06T15:00:00.000Z',
         },
         {
-          id: 1601,
+          sortKey: '0000000001601:0000:msg-1601',
+          msgUid: 'uid-1601',
           channelId: projectChannelId,
           senderType: 'user',
           senderName: '黄皮耗子',
@@ -8460,7 +8482,8 @@ test('chat messages display compact pixel Lv.xx badge beneath agent Pokémon ava
           createdAt: '2026-12-06T15:05:00.000Z',
         },
         {
-          id: 1602,
+          sortKey: '0000000001602:0000:msg-1602',
+          msgUid: 'uid-1602',
           channelId: projectChannelId,
           senderType: 'owner',
           senderName: '星期五 · high',
@@ -8480,7 +8503,8 @@ test('chat messages display compact pixel Lv.xx badge beneath agent Pokémon ava
           createdAt: '2026-12-06T15:06:00.000Z',
         },
         {
-          id: 1603,
+          sortKey: '0000000001603:0000:msg-1603',
+          msgUid: 'uid-1603',
           channelId: projectChannelId,
           senderType: 'member',
           senderName: '工程 1 号',
@@ -8539,23 +8563,23 @@ test('chat messages display compact pixel Lv.xx badge beneath agent Pokémon ava
   const row = await screen.findByTestId(`chat-channel-item-${projectChannelId}`);
   fireEvent.click(row);
 
-  const ownerCard = await screen.findByTestId('group-message-1602');
+  const ownerCard = await screen.findByTestId('group-message-uid-1602');
   await waitFor(() => {
     const lvBadge = within(ownerCard).getByTestId('message-sender-level');
     assert.equal(lvBadge.textContent, 'Lv.14');
     assert.equal(lvBadge.getAttribute('data-max-level'), 'false');
   });
 
-  const maxLevelCard = screen.getByTestId('group-message-1603');
+  const maxLevelCard = screen.getByTestId('group-message-uid-1603');
   const maxLvBadge = within(maxLevelCard).getByTestId('message-sender-level');
   assert.equal(maxLvBadge.textContent, 'Lv.100');
   assert.equal(maxLvBadge.getAttribute('data-max-level'), 'true');
   assert.ok(maxLvBadge.className.includes('text-amber-500'));
 
   // User and system messages must NOT display message-sender-level.
-  const userCard = screen.getByTestId('group-message-1601');
+  const userCard = screen.getByTestId('group-message-uid-1601');
   assert.equal(Boolean(within(userCard).queryByTestId('message-sender-level')), false);
-  const systemCard = screen.getByTestId('group-message-1600');
+  const systemCard = screen.getByTestId('group-message-uid-1600');
   assert.equal(Boolean(within(systemCard).queryByTestId('message-sender-level')), false);
 });
 
@@ -8572,7 +8596,7 @@ test('moves archived project groups into default-collapsed 已归档项目群 se
       participants: [],
       createdAt: '2026-12-07T00:00:00.000Z',
       updatedAt: '2026-12-07T00:00:00.000Z',
-      lastMessageId: 1,
+      lastMessageSortKey: '0000000000001:0000:msg-1',
       lastMessagePreview: '工作群消息',
       lastMessageAt: '2026-12-07T00:01:00.000Z',
       lastSenderName: '星期五 · high',
@@ -8585,10 +8609,10 @@ test('moves archived project groups into default-collapsed 已归档项目群 se
       projectNodeId: 'local',
       projectId: 'task-management',
       projectStatus: 'in_progress',
-      participants: [{ key: 'user:local', kind: 'user', nodeId: 'local', label: '黄皮耗子' }],
+      participants: [{ key: 'user:global', kind: 'user', nodeId: 'local', label: '黄皮耗子' }],
       createdAt: '2026-12-07T00:00:00.000Z',
       updatedAt: '2026-12-07T00:02:00.000Z',
-      lastMessageId: 2,
+      lastMessageSortKey: '0000000000002:0000:msg-2',
       lastMessagePreview: '活跃项目消息',
       lastMessageAt: '2026-12-07T00:02:00.000Z',
       lastSenderName: '工程 3 号',
@@ -8601,10 +8625,10 @@ test('moves archived project groups into default-collapsed 已归档项目群 se
       projectNodeId: 'local',
       projectId: 'done-project',
       projectStatus: 'done',
-      participants: [{ key: 'user:local', kind: 'user', nodeId: 'local', label: '黄皮耗子' }],
+      participants: [{ key: 'user:global', kind: 'user', nodeId: 'local', label: '黄皮耗子' }],
       createdAt: '2026-12-07T00:00:00.000Z',
       updatedAt: '2026-12-07T00:02:30.000Z',
-      lastMessageId: 4,
+      lastMessageSortKey: '0000000000004:0000:msg-4',
       lastMessagePreview: '已完成但未归档',
       lastMessageAt: '2026-12-07T00:02:30.000Z',
       lastSenderName: '工程 2 号',
@@ -8617,10 +8641,10 @@ test('moves archived project groups into default-collapsed 已归档项目群 se
       projectNodeId: 'local',
       projectId: 'vmiss-proxy',
       projectStatus: 'archived',
-      participants: [{ key: 'user:local', kind: 'user', nodeId: 'local', label: '黄皮耗子' }],
+      participants: [{ key: 'user:global', kind: 'user', nodeId: 'local', label: '黄皮耗子' }],
       createdAt: '2026-12-07T00:00:00.000Z',
       updatedAt: '2026-12-07T00:03:00.000Z',
-      lastMessageId: 3,
+      lastMessageSortKey: '0000000000003:0000:msg-3',
       lastMessagePreview: '已归档，剩余验收已收口',
       lastMessageAt: '2026-12-07T00:03:00.000Z',
       lastSenderName: '星期五 · medium',
@@ -8651,16 +8675,16 @@ test('moves archived project groups into default-collapsed 已归档项目群 se
   const activeNodeSection = await screen.findByTestId('chat-node-group-local');
   assert.ok(within(activeNodeSection).getByTestId(`chat-channel-item-${activeProjectId}`));
   assert.ok(within(activeNodeSection).getByTestId(`chat-channel-item-${doneProjectId}`));
-  assert.equal(within(activeNodeSection).queryByTestId(`chat-channel-item-${archivedProjectId}`), null);
-  assert.equal(screen.queryByTestId(`chat-channel-archived-badge-${activeProjectId}`), null);
-  assert.equal(screen.queryByTestId(`chat-channel-archived-badge-${doneProjectId}`), null);
+  assert.equal(Boolean(within(activeNodeSection).queryByTestId(`chat-channel-item-${archivedProjectId}`)), false);
+  assert.equal(Boolean(screen.queryByTestId(`chat-channel-archived-badge-${activeProjectId}`)), false);
+  assert.equal(Boolean(screen.queryByTestId(`chat-channel-archived-badge-${doneProjectId}`)), false);
 
   // 2. Archived project group is tucked inside its owning node's nested `已归档 (1)`, collapsed by default (no global bottom block).
-  assert.equal(screen.queryByTestId('chat-archived-groups-section'), null);
+  assert.equal(Boolean(screen.queryByTestId('chat-archived-groups-section')), false);
   const archivedToggle = within(activeNodeSection).getByTestId('chat-node-archived-toggle-local');
   assert.equal(archivedToggle.getAttribute('aria-expanded'), 'false');
   assert.ok(archivedToggle.textContent?.includes('已归档 (1)'));
-  assert.equal(screen.queryByTestId(`chat-channel-item-${archivedProjectId}`), null);
+  assert.equal(Boolean(screen.queryByTestId(`chat-channel-item-${archivedProjectId}`)), false);
 
   // 3. Searching a keyword matching the archived channel auto-expands its owning node's `已归档 (1)` with `已结项` badge & dimmed avatar.
   const searchInput = screen.getByLabelText('搜索会话');
@@ -8674,7 +8698,7 @@ test('moves archived project groups into default-collapsed 已归档项目群 se
   // Clearing search restores collapsed state since it was not manually expanded or selected yet.
   fireEvent.change(searchInput, { target: { value: '' } });
   assert.equal(screen.getByTestId('chat-node-archived-toggle-local').getAttribute('aria-expanded'), 'false');
-  assert.equal(screen.queryByTestId(`chat-channel-item-${archivedProjectId}`), null);
+  assert.equal(Boolean(screen.queryByTestId(`chat-channel-item-${archivedProjectId}`)), false);
 
   // 4. Clicking `已归档 (1)` expands it; selecting the archived group renders `已结项` badge & dimmed avatar in chat header.
   fireEvent.click(screen.getByTestId('chat-node-archived-toggle-local'));
@@ -8690,7 +8714,7 @@ test('moves archived project groups into default-collapsed 已归档项目群 se
   // Switching back to main group hides the header archived badge.
   fireEvent.click(screen.getByTestId('chat-channel-item-group'));
   await waitFor(() => {
-    assert.equal(screen.queryByTestId('chat-header-archived-badge'), null);
+    assert.equal(Boolean(screen.queryByTestId('chat-header-archived-badge')), false);
   });
 
   // 5. Auto-expand verification: when activeChannelId points to an archived project group while collapsed,
@@ -8708,7 +8732,7 @@ test('moves archived project groups into default-collapsed 已归档项目群 se
     />,
   );
   assert.equal(screen.getByTestId('chat-node-archived-toggle-local').getAttribute('aria-expanded'), 'false');
-  assert.equal(screen.queryByTestId(`chat-channel-item-${archivedProjectId}`), null);
+  assert.equal(Boolean(screen.queryByTestId(`chat-channel-item-${archivedProjectId}`)), false);
 
   rerender(
     <GroupChatChannelSidebar
@@ -8836,7 +8860,7 @@ test('filters archived agents (status === archived) from DM list, DM picker, mem
     projectId: 'task-management',
     projectStatus: 'in_progress',
     participants: [
-      { key: 'user:local', kind: 'user', nodeId: 'local', label: '黄皮耗子' },
+      { key: 'user:global', kind: 'user', nodeId: 'local', label: '黄皮耗子' },
       {
         key: 'session:local:_friday:sess-friday-high',
         kind: 'owner',
@@ -8865,7 +8889,7 @@ test('filters archived agents (status === archived) from DM list, DM picker, mem
     ],
     createdAt: '2026-12-08T00:00:00.000Z',
     updatedAt: '2026-12-08T00:00:00.000Z',
-    lastMessageId: 10,
+    lastMessageSortKey: '0000000000010:0000:msg-10',
     lastMessagePreview: null,
     lastMessageAt: '2026-12-08T00:01:00.000Z',
     lastSenderName: null,
@@ -8879,7 +8903,7 @@ test('filters archived agents (status === archived) from DM list, DM picker, mem
     participants: [],
     createdAt: '2026-12-08T00:00:00.000Z',
     updatedAt: '2026-12-08T00:00:00.000Z',
-    lastMessageId: 1,
+    lastMessageSortKey: '0000000000001:0000:msg-1',
     lastMessagePreview: null,
     lastMessageAt: '2026-12-08T00:00:00.000Z',
     lastSenderName: null,
@@ -8891,7 +8915,7 @@ test('filters archived agents (status === archived) from DM list, DM picker, mem
     kind: 'dm',
     title: '在职工程师',
     participants: [
-      { key: 'user:local', kind: 'user', nodeId: 'local', label: '黄皮耗子' },
+      { key: 'user:global', kind: 'user', nodeId: 'local', label: '黄皮耗子' },
       {
         key: 'agent:local:eng-active',
         kind: 'session',
@@ -8903,7 +8927,7 @@ test('filters archived agents (status === archived) from DM list, DM picker, mem
     ],
     createdAt: '2026-12-08T00:00:00.000Z',
     updatedAt: '2026-12-08T00:02:00.000Z',
-    lastMessageId: 2,
+    lastMessageSortKey: '0000000000002:0000:msg-2',
     lastMessagePreview: '在职沟通',
     lastMessageAt: '2026-12-08T00:02:00.000Z',
     lastSenderName: '在职工程师',
@@ -8915,7 +8939,7 @@ test('filters archived agents (status === archived) from DM list, DM picker, mem
     kind: 'dm',
     title: '已归档前员工',
     participants: [
-      { key: 'user:local', kind: 'user', nodeId: 'local', label: '黄皮耗子' },
+      { key: 'user:global', kind: 'user', nodeId: 'local', label: '黄皮耗子' },
       {
         key: 'agent:local:eng-archived',
         kind: 'session',
@@ -8927,7 +8951,7 @@ test('filters archived agents (status === archived) from DM list, DM picker, mem
     ],
     createdAt: '2026-12-08T00:00:00.000Z',
     updatedAt: '2026-12-08T00:03:00.000Z',
-    lastMessageId: 3,
+    lastMessageSortKey: '0000000000003:0000:msg-3',
     lastMessagePreview: '历史单聊',
     lastMessageAt: '2026-12-08T00:03:00.000Z',
     lastSenderName: '已归档前员工',
@@ -8959,7 +8983,7 @@ test('filters archived agents (status === archived) from DM list, DM picker, mem
     ],
     createdAt: '2026-12-08T00:00:00.000Z',
     updatedAt: '2026-12-08T00:04:00.000Z',
-    lastMessageId: 4,
+    lastMessageSortKey: '0000000000004:0000:msg-4',
     lastMessagePreview: '历史协作',
     lastMessageAt: '2026-12-08T00:04:00.000Z',
     lastSenderName: '已归档前员工',
@@ -9013,8 +9037,8 @@ test('filters archived agents (status === archived) from DM list, DM picker, mem
     />,
   );
   assert.ok(screen.getByTestId(`chat-channel-item-${activeDmId}`));
-  assert.equal(screen.queryByTestId(`chat-channel-item-${archivedDmId}`), null);
-  assert.equal(screen.queryByTestId(`chat-channel-item-${dualArchivedDmId}`), null);
+  assert.equal(Boolean(screen.queryByTestId(`chat-channel-item-${archivedDmId}`)), false);
+  assert.equal(Boolean(screen.queryByTestId(`chat-channel-item-${dualArchivedDmId}`)), false);
   const localChatGroup = screen.getByTestId('chat-node-group-local');
   assert.equal(within(localChatGroup).getAllByTestId(/^chat-channel-item-/).length, 2);
   assert.ok(screen.getByTestId(`chat-channel-item-${projectChannelId}`).textContent?.includes('2 位项目成员'));
@@ -9022,7 +9046,7 @@ test('filters archived agents (status === archived) from DM list, DM picker, mem
   fireEvent.click(screen.getByTestId('chat-new-dm-button'));
   const dmPopover = screen.getByTestId('chat-new-dm-popover');
   assert.ok(within(dmPopover).getByText('在职工程师'));
-  assert.equal(within(dmPopover).queryByText('已归档前员工'), null);
+  assert.equal(Boolean(within(dmPopover).queryByText('已归档前员工')), false);
   cleanup();
 
   // 4. GroupChatMembersSidebar excludes archived employees from both project group and main group member panels.
@@ -9040,7 +9064,7 @@ test('filters archived agents (status === archived) from DM list, DM picker, mem
   );
   assert.ok(screen.getByTestId('project-group-members-heading').textContent?.includes('项目群成员 (2)'));
   assert.ok(screen.getByText('在职工程师'));
-  assert.equal(screen.queryByText('已归档前员工'), null);
+  assert.equal(Boolean(screen.queryByText('已归档前员工')), false);
 
   rerender(
     <GroupChatMembersSidebar
@@ -9055,12 +9079,12 @@ test('filters archived agents (status === archived) from DM list, DM picker, mem
     />,
   );
   assert.ok(screen.getByText('在职工程师'));
-  assert.equal(screen.queryByText('已归档前员工'), null);
+  assert.equal(Boolean(screen.queryByText('已归档前员工')), false);
   cleanup();
 
   // 5. Historical message bubbles from an archived employee still render their name, avatar (#143), and content intact.
   const historicalMsg: GroupMessage = {
-    id: 9001,
+    sortKey: '0000000009001:0000:msg-9001',
     msgUid: 'msg-9001-archived-emp',
     channelId: projectChannelId,
     senderType: 'member',
@@ -9087,7 +9111,7 @@ test('filters archived agents (status === archived) from DM list, DM picker, mem
       onOpenArtifact={vi.fn()}
     />,
   );
-  const msgCard = screen.getByTestId('group-message-9001');
+  const msgCard = screen.getByTestId('group-message-msg-9001-archived-emp');
   assert.ok(within(msgCard).getByText('已归档前员工'));
   assert.ok(within(msgCard).getByText('这是归档前发出的历史消息'));
   assert.ok(msgCard.querySelector('[data-avatar-kind="pokemon"][data-pokemon-id="143"]'));
@@ -9101,7 +9125,7 @@ test('GroupChatChannelSidebar supports collapsing machine node groups with aggre
     participants: [],
     createdAt: '2026-12-08T00:00:00.000Z',
     updatedAt: '2026-12-08T00:00:00.000Z',
-    lastMessageId: 1,
+    lastMessageSortKey: '0000000000001:0000:msg-1',
     lastMessagePreview: '欢迎',
     lastMessageAt: '2026-12-08T00:00:00.000Z',
     lastSenderName: '星期五',
@@ -9117,7 +9141,7 @@ test('GroupChatChannelSidebar supports collapsing machine node groups with aggre
     participants: [],
     createdAt: '2026-12-08T00:00:00.000Z',
     updatedAt: '2026-12-08T00:01:00.000Z',
-    lastMessageId: 2,
+    lastMessageSortKey: '0000000000002:0000:msg-2',
     lastMessagePreview: '进度更新',
     lastMessageAt: '2026-12-08T00:01:00.000Z',
     lastSenderName: '工程 1 号',
@@ -9142,7 +9166,7 @@ test('GroupChatChannelSidebar supports collapsing machine node groups with aggre
     ],
     createdAt: '2026-12-08T00:00:00.000Z',
     updatedAt: '2026-12-08T00:02:00.000Z',
-    lastMessageId: 3,
+    lastMessageSortKey: '0000000000003:0000:msg-3',
     lastMessagePreview: '收到',
     lastMessageAt: '2026-12-08T00:02:00.000Z',
     lastSenderName: '工程 1 号',
@@ -9165,16 +9189,16 @@ test('GroupChatChannelSidebar supports collapsing machine node groups with aggre
   assert.equal(localToggle.getAttribute('aria-expanded'), 'true');
   assert.ok(screen.getByTestId('chat-channel-item-project:alpha-1'));
   assert.ok(screen.getByTestId('chat-channel-item-dm:local:task-a:sess-a'));
-  assert.equal(screen.queryByTestId('chat-node-unread-local'), null);
+  assert.equal(Boolean(screen.queryByTestId('chat-node-unread-local')), false);
 
   // Collapse local machine group -> hides mixed channels, surfaces aggregated unread badge (4 + 3 = 7), persists to localStorage.
   fireEvent.click(localToggle);
   assert.equal(localToggle.getAttribute('aria-expanded'), 'false');
-  assert.equal(screen.queryByTestId('chat-channel-item-project:alpha-1'), null);
-  assert.equal(screen.queryByTestId('chat-channel-item-dm:local:task-a:sess-a'), null);
+  assert.equal(Boolean(screen.queryByTestId('chat-channel-item-project:alpha-1')), false);
+  assert.equal(Boolean(screen.queryByTestId('chat-channel-item-dm:local:task-a:sess-a')), false);
   assert.equal(screen.getByTestId('chat-node-unread-local').textContent, '7');
   assert.deepEqual(
-    JSON.parse(window.localStorage.getItem('friday:chat-sidebar-node-expanded') ?? '{}'),
+    JSON.parse(window.localStorage.getItem('friday.v3.chat.sidebarNodeExpanded') ?? '{}'),
     { local: false },
   );
 

@@ -88,7 +88,7 @@ const BASE_CHANNEL: GroupChannelSummary = {
   participants: [],
   createdAt: '2026-12-08T00:00:00.000Z',
   updatedAt: '2026-12-08T00:00:00.000Z',
-  lastMessageId: 1,
+  lastMessageSortKey: '0000000000001:0000:msg-1',
   lastMessagePreview: 'hello',
   lastMessageAt: '2026-12-08T00:00:00.000Z',
   lastSenderName: '星期五',
@@ -118,7 +118,7 @@ const BASE_MEMBERS: GroupMemberRecord[] = [
 ];
 
 const BASE_MESSAGE: GroupMessage = {
-  id: 1,
+  sortKey: '0000000000001:0000:msg-1',
   msgUid: 'msg-1',
   channelId: 'group',
   senderType: 'owner',
@@ -299,7 +299,8 @@ test('WebSocket reconnect automatically resyncs channels and active channel mess
 
   const missedMessage: GroupMessage = {
     ...BASE_MESSAGE,
-    id: 2,
+    msgUid: 'msg-2',
+    sortKey: '0000000000002:0000:msg-2',
     content: '断线期间漏掉的消息',
   };
   mocks.listMessages.mockImplementationOnce(async () =>

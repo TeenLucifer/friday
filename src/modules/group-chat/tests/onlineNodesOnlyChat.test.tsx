@@ -19,12 +19,15 @@ import {
   mergeChatNodeStatuses,
 } from '@/modules/group-chat/structuredMentions';
 import { setComposerText } from '@/modules/group-chat/tests/tiptapTestHelpers';
+import { setCurrentSelfPeerId } from '@/shared/nodeRouting';
 import type {
   GroupChannelSummary,
   GroupMemberNodeStatus,
   GroupMemberRecord,
   GroupUnassignedTaskRecord,
 } from '@/shared/types';
+
+const TEST_SELF_PEER_ID = 'local';
 
 const mockListChannels = vi.fn();
 const mockEnsureDmChannel = vi.fn();
@@ -54,8 +57,18 @@ vi.mock('@/modules/auth', () => ({
 }));
 
 vi.mock('@/modules/nodes', () => ({
+  isNodeOnline: (node: { isLocal?: boolean; status?: string }) => Boolean(node?.isLocal || node?.status === 'online'),
   useNodes: () => ({
+    selfPeerId: TEST_SELF_PEER_ID,
     nodes: mockWorkbenchNodes,
+    onlineNodes: mockWorkbenchNodes.filter((n) => n.isLocal || n.status === 'online'),
+    activeNodeId: TEST_SELF_PEER_ID,
+    isLocalNodeId: (nodeId?: string | null) => !nodeId || nodeId === TEST_SELF_PEER_ID,
+    isNodeOffline: (nodeId?: string | null) => {
+      if (!nodeId || nodeId === TEST_SELF_PEER_ID) return false;
+      const matched = mockWorkbenchNodes.find((n) => n.id === nodeId);
+      return Boolean(matched && !matched.isLocal && matched.status !== 'online');
+    },
   }),
 }));
 
@@ -278,18 +291,18 @@ const CHANNELS: GroupChannelSummary[] = [
     participants: [],
     createdAt: '2026-12-10T00:00:00.000Z',
     updatedAt: '2026-12-10T00:00:00.000Z',
-    lastMessageId: 0,
+    lastMessageSortKey: null,
     lastMessagePreview: null,
     lastMessageAt: null,
     lastSenderName: null,
     unreadCount: 0,
   },
   {
-    id: 'dm:agent:node-win:friday-win__user:local',
+    id: 'dm:agent:node-win:friday-win__user:global',
     kind: 'dm',
     title: '固拉多',
     participants: [
-      { key: 'user:local', kind: 'user', nodeId: 'local', label: '黄皮耗子' },
+      { key: 'user:global', kind: 'user', nodeId: 'local', label: '黄皮耗子' },
       {
         key: 'agent:node-win:friday-win',
         kind: 'owner',
@@ -305,18 +318,18 @@ const CHANNELS: GroupChannelSummary[] = [
     ],
     createdAt: '2026-12-10T00:00:00.000Z',
     updatedAt: '2026-12-10T00:02:00.000Z',
-    lastMessageId: 10,
+    lastMessageSortKey: '0000000000010:0000:msg-10',
     lastMessagePreview: 'Win 节点已连线',
     lastMessageAt: '2026-12-10T00:02:00.000Z',
     lastSenderName: '固拉多',
     unreadCount: 0,
   },
   {
-    id: 'dm:agent:node-linux:friday-linux__user:local',
+    id: 'dm:agent:node-linux:friday-linux__user:global',
     kind: 'dm',
     title: '骑拉帝纳',
     participants: [
-      { key: 'user:local', kind: 'user', nodeId: 'local', label: '黄皮耗子' },
+      { key: 'user:global', kind: 'user', nodeId: 'local', label: '黄皮耗子' },
       {
         key: 'agent:node-linux:friday-linux',
         kind: 'owner',
@@ -332,7 +345,7 @@ const CHANNELS: GroupChannelSummary[] = [
     ],
     createdAt: '2026-12-10T00:00:00.000Z',
     updatedAt: '2026-12-10T00:01:00.000Z',
-    lastMessageId: 11,
+    lastMessageSortKey: '0000000000011:0000:msg-11',
     lastMessagePreview: '小新在线待命',
     lastMessageAt: '2026-12-10T00:01:00.000Z',
     lastSenderName: '骑拉帝纳',
@@ -345,7 +358,7 @@ const CHANNELS: GroupChannelSummary[] = [
     projectId: 'proj-cross',
     projectNodeId: 'local',
     participants: [
-      { key: 'user:local', kind: 'user', nodeId: 'local', label: '黄皮耗子' },
+      { key: 'user:global', kind: 'user', nodeId: 'local', label: '黄皮耗子' },
       {
         key: 'agent:local:friday-mac',
         kind: 'owner',
@@ -371,7 +384,7 @@ const CHANNELS: GroupChannelSummary[] = [
     ],
     createdAt: '2026-12-10T00:00:00.000Z',
     updatedAt: '2026-12-10T00:03:00.000Z',
-    lastMessageId: 0,
+    lastMessageSortKey: null,
     lastMessagePreview: null,
     lastMessageAt: null,
     lastSenderName: null,
@@ -398,6 +411,7 @@ function makeNodes(linuxOnline: boolean): {
 }
 
 beforeEach(() => {
+  setCurrentSelfPeerId(TEST_SELF_PEER_ID);
   mockListChannels.mockReset();
   mockEnsureDmChannel.mockReset();
   mockListMembers.mockReset();
@@ -426,13 +440,13 @@ beforeEach(() => {
       messages: [],
       hasMore: false,
       latestId: 0,
-      cursor: { readerId: 'user:local', channelId: params?.channelId || 'group', lastMessageId: 0, updatedAt: '' },
+      cursor: { readerId: 'user:global', channelId: params?.channelId || 'group', lastMessageSortKey: null, updatedAt: '' },
       unreadCount: 0,
       totalUnreadCount: 0,
     }),
   );
   mockMarkRead.mockImplementation(async () =>
-    makeJsonResponse({ channelId: 'group', readerId: 'user:local', lastMessageId: 0, unreadCount: 0, totalUnreadCount: 0 }),
+    makeJsonResponse({ channelId: 'group', readerId: 'user:global', lastMessageSortKey: null, unreadCount: 0, totalUnreadCount: 0 }),
   );
   mockAuthenticatedFetch.mockImplementation(async () => makeJsonResponse({ agents: AGENTS }));
 
@@ -449,6 +463,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  setCurrentSelfPeerId('');
   vi.unstubAllGlobals();
 });
 
@@ -489,30 +504,38 @@ function OnlineChatWorkspaceHost() {
   );
 }
 
-test('offline remote node (小新 Linux) is hidden across chat sidebar, DM picker, members sidebar, and main group @ mentions with no 暂未连通 banner, and reappears immediately when online', async () => {
+test('v3 paired-offline visibility: offline remote node (小新 Linux) stays visible with offline badges across sidebar, members, and @ mentions, while hiding from new-DM picker until back online', async () => {
   const firstRender = render(
     <GroupChatProvider>
       <OnlineChatWorkspaceHost />
     </GroupChatProvider>,
   );
 
-  // Wait for hydration: local + online Win appear, main group stays pinned at top.
+  // Wait for hydration: local + online Win + paired offline Linux all appear, main group stays pinned at top.
   assert.ok(await screen.findByTestId('chat-channel-item-group'));
   assert.ok(await screen.findByTestId('chat-node-group-local'));
   assert.ok(await screen.findByTestId('chat-node-group-node-win'));
 
-  // 1. Offline Linux node is hidden in left channel sidebar.
-  assert.equal(screen.queryByTestId('chat-node-group-node-linux'), null);
-  assert.equal(screen.queryByTestId('chat-channel-item-dm:agent:node-linux:friday-linux__user:local'), null);
+  // 1. Paired offline Linux node stays visible in left channel sidebar with explicit "离线" badges (readable offline mirror).
+  assert.ok(await screen.findByTestId('chat-node-group-node-linux'));
+  assert.equal(screen.getByTestId('chat-node-offline-badge-node-linux').textContent?.trim(), '离线');
+  const linuxDmItem = screen.getByTestId('chat-channel-item-dm:agent:node-linux:friday-linux__user:global');
+  assert.equal(linuxDmItem.getAttribute('data-owner-offline'), 'true');
+  assert.equal(
+    screen.getByTestId('chat-channel-offline-badge-dm:agent:node-linux:friday-linux__user:global').textContent?.trim(),
+    '离线',
+  );
 
-  // 2. Offline Linux node is hidden in right members sidebar AND bottom-right `暂未连通` banner is completely removed.
+  // 2. Paired offline Linux node stays visible in right members sidebar marked offline, with zero legacy `暂未连通` banner.
   const membersAside = screen.getByTestId('group-chat-members-sidebar');
   assert.ok(within(membersAside).getByTestId('chat-members-node-group-local'));
   assert.ok(within(membersAside).getByTestId('chat-members-node-group-node-win'));
-  assert.equal(within(membersAside).queryByTestId('chat-members-node-group-node-linux'), null);
-  assert.equal(screen.queryByText(/暂未连通/), null);
+  const linuxMembersGroup = within(membersAside).getByTestId('chat-members-node-group-node-linux');
+  assert.equal(linuxMembersGroup.getAttribute('data-node-offline'), 'true');
+  assert.equal(within(membersAside).getByTestId('chat-members-node-offline-node-linux').textContent?.trim(), '离线');
+  assert.equal(Boolean(screen.queryByText(/暂未连通/)), false);
 
-  // 3. Offline Linux candidates are hidden in `+ 发起单聊` popover.
+  // 3. Offline Linux candidates are omitted from `+ 发起单聊` popover (cannot initiate new live DM while peer is offline).
   fireEvent.click(screen.getByTestId('chat-new-dm-button'));
   const dmPopover = screen.getByTestId('chat-new-dm-popover');
   assert.ok(dmPopover.textContent?.includes('固拉多'));
@@ -520,17 +543,16 @@ test('offline remote node (小新 Linux) is hidden across chat sidebar, DM picke
   assert.equal(dmPopover.textContent?.includes('Linux 工程'), false);
   fireEvent.click(screen.getByRole('button', { name: '关闭单聊选择' }));
 
-  // 4. Offline Linux candidates are hidden in main group `@` autocomplete popup.
+  // 4. Main group `@` autocomplete retains offline Linux candidates clearly marked offline.
   const editor = screen.getByLabelText('发送工作群消息');
   setComposerText(editor, '@');
   const mentionMenu = await screen.findByTestId('group-chat-mention-menu');
   assert.ok(mentionMenu.textContent?.includes('固拉多'));
-  assert.equal(mentionMenu.textContent?.includes('骑拉帝纳'), false);
-  assert.equal(mentionMenu.textContent?.includes('Linux 工程'), false);
+  assert.ok(mentionMenu.textContent?.includes('骑拉帝纳'));
 
   firstRender.unmount();
 
-  // 5. Node comes back online -> immediately reappears across sidebar, DM picker, members sidebar, and main group `@` menu!
+  // 5. Node comes back online -> offline badges clear immediately and Linux reappears in `+ 发起单聊` popover!
   const online = makeNodes(true);
   mockWorkbenchNodes = online.workbench;
   mockListMembers.mockImplementation(async () =>
@@ -549,10 +571,14 @@ test('offline remote node (小新 Linux) is hidden across chat sidebar, DM picke
   );
 
   assert.ok(await screen.findByTestId('chat-node-group-node-linux'));
-  assert.ok(await screen.findByTestId('chat-channel-item-dm:agent:node-linux:friday-linux__user:local'));
-  assert.ok(
-    await within(screen.getByTestId('group-chat-members-sidebar')).findByTestId('chat-members-node-group-node-linux'),
+  await waitFor(() => {
+    assert.equal(Boolean(screen.queryByTestId('chat-node-offline-badge-node-linux')), false);
+  });
+  assert.ok(await screen.findByTestId('chat-channel-item-dm:agent:node-linux:friday-linux__user:global'));
+  const onlineMembersGroup = await within(screen.getByTestId('group-chat-members-sidebar')).findByTestId(
+    'chat-members-node-group-node-linux',
   );
+  assert.equal(onlineMembersGroup.getAttribute('data-node-offline'), 'false');
 
   fireEvent.click(screen.getByTestId('chat-new-dm-button'));
   const onlinePopover = screen.getByTestId('chat-new-dm-popover');
@@ -567,11 +593,11 @@ test('offline remote node (小新 Linux) is hidden across chat sidebar, DM picke
   assert.ok(onlineMenu.textContent?.includes('Linux 工程'));
 });
 
-test('buildMentionCandidates excludes offline remote nodes in both main group and project groups while defaulting visible when nodes omitted', () => {
+test('buildMentionCandidates retains offline remote nodes with isNodeOffline=true and disabled=true in both main group and project groups', () => {
   const index = buildAgentAvatarIndex(AGENTS);
   const { memberNodes: offlineMemberNodes } = makeNodes(false);
 
-  // Main group filters out offline Linux node.
+  // Main group keeps offline Linux node visible and marks it offline & disabled.
   const mainCandidates = buildMentionCandidates({
     activeChannel: CHANNELS[0],
     members: MEMBERS,
@@ -579,10 +605,16 @@ test('buildMentionCandidates excludes offline remote nodes in both main group an
     agentAvatarIndex: index,
     nodes: offlineMemberNodes,
   });
-  assert.ok(mainCandidates.some((c) => c.nodeId === 'node-win'));
-  assert.equal(mainCandidates.some((c) => c.nodeId === 'node-linux'), false);
+  const winMain = mainCandidates.find((c) => c.nodeId === 'node-win');
+  const linuxMain = mainCandidates.find((c) => c.nodeId === 'node-linux');
+  assert.ok(winMain);
+  assert.equal(Boolean(winMain?.isNodeOffline), false);
+  assert.equal(Boolean(winMain?.disabled), false);
+  assert.ok(linuxMain);
+  assert.equal(linuxMain?.isNodeOffline, true);
+  assert.equal(linuxMain?.disabled, true);
 
-  // Project group also excludes offline remote participants so users never accidentally `@` an unreachable machine.
+  // Project group also keeps offline remote participants marked isNodeOffline=true & disabled=true.
   const projectCandidates = buildMentionCandidates({
     activeChannel: CHANNELS[3],
     members: MEMBERS,
@@ -591,19 +623,25 @@ test('buildMentionCandidates excludes offline remote nodes in both main group an
     nodes: offlineMemberNodes,
   });
   assert.ok(projectCandidates.some((c) => c.mentionTarget === 'all'));
-  assert.equal(projectCandidates.some((c) => c.nodeId === 'node-linux'), false);
+  const linuxProject = projectCandidates.find((c) => c.nodeId === 'node-linux');
+  assert.ok(linuxProject);
+  assert.equal(linuxProject?.isNodeOffline, true);
+  assert.equal(linuxProject?.disabled, true);
 
-  // Standalone call with empty/omitted nodes keeps remote members visible (no false hiding in isolated tests).
+  // Standalone call with empty/omitted nodes keeps remote members visible without false offline flag.
   const standaloneCandidates = buildMentionCandidates({
     activeChannel: CHANNELS[0],
     members: MEMBERS,
     unassignedTasks: UNASSIGNED,
     agentAvatarIndex: index,
   });
-  assert.ok(standaloneCandidates.some((c) => c.nodeId === 'node-linux'));
+  const linuxStandalone = standaloneCandidates.find((c) => c.nodeId === 'node-linux');
+  assert.ok(linuxStandalone);
+  assert.equal(Boolean(linuxStandalone?.isNodeOffline), false);
+  assert.equal(Boolean(linuxStandalone?.disabled), false);
 });
 
-test('GroupChatMembersSidebar never renders 暂未连通 strip and helper merges workbench + member node reachability accurately', () => {
+test('GroupChatMembersSidebar keeps offline paired nodes visible with offline badge, omits 暂未连通 strip, and helper merges reachability accurately', () => {
   const merged = mergeChatNodeStatuses(
     [
       { nodeId: 'local', nodeName: 'Mac', reachable: true, isLocal: true },
@@ -634,6 +672,8 @@ test('GroupChatMembersSidebar never renders 暂未连通 strip and helper merges
 
   assert.ok(screen.getByTestId('chat-members-node-group-local'));
   assert.ok(screen.getByTestId('chat-members-node-group-node-win'));
-  assert.equal(screen.queryByTestId('chat-members-node-group-node-linux'), null);
-  assert.equal(screen.queryByText(/暂未连通/), null);
+  const linuxGroup = screen.getByTestId('chat-members-node-group-node-linux');
+  assert.equal(linuxGroup.getAttribute('data-node-offline'), 'true');
+  assert.equal(screen.getByTestId('chat-members-node-offline-node-linux').textContent?.trim(), '离线');
+  assert.equal(Boolean(screen.queryByText(/暂未连通/)), false);
 });

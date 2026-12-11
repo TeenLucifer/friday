@@ -20,11 +20,14 @@ import {
 } from '@/modules/agents/index.js';
 import { slugifyAgentId } from '@/modules/agents/agents.service.js';
 import {
+  APP_CONFIG_TABLE_SCHEMA_SQL,
   createWorkbenchAgentsRepository,
   createWorkbenchTasksRepository,
+  SYNC_V3_TABLES_SCHEMA_SQL,
   WORKBENCH_AGENTS_TABLES_SCHEMA_SQL,
   WORKBENCH_TASKS_TABLES_SCHEMA_SQL,
 } from '@/modules/database/index.js';
+import { createSyncRepository, createSyncService } from '@/modules/sync/index.js';
 import type {
   DispatchManagedPtyInput,
   ManagedPtyLifecycleEvent,
@@ -33,15 +36,26 @@ import type {
 import { BASE_FORM_POKEMON_IDS } from '@/shared/index.js';
 import type { AgentRecord, WorkbenchAgentDbRecord } from '@/shared/types.js';
 
-function createMemoryRepos() {
+function createMemoryRepos(selfPeerId = 'node-self') {
   const db = new Database(':memory:');
   db.exec('PRAGMA foreign_keys = ON;');
+  db.exec(APP_CONFIG_TABLE_SCHEMA_SQL);
   db.exec(WORKBENCH_TASKS_TABLES_SCHEMA_SQL);
   db.exec(WORKBENCH_AGENTS_TABLES_SCHEMA_SQL);
+  db.exec(SYNC_V3_TABLES_SCHEMA_SQL);
+  const syncRepo = createSyncRepository(() => db);
+  const syncService = createSyncService({
+    repository: syncRepo,
+    getSelfPeerId: () => selfPeerId,
+    getSelfDisplayName: () => 'Mac-Hub',
+    getSelfPlatform: () => 'darwin',
+  });
   return {
     db,
     tasksRepository: createWorkbenchTasksRepository(() => db),
     agentsRepository: createWorkbenchAgentsRepository(() => db),
+    syncRepo,
+    syncService,
   };
 }
 
@@ -123,8 +137,8 @@ describe('FRIDAY 2.0 agents module (legacy backfill, workspace files, CRUD & rem
       });
       db.prepare(
         `INSERT INTO workbench_task_sessions (node_id, task_id, provider, session_id, label)
-         VALUES ('local', '_friday', 'agy', 'f-high-1', 'high'),
-                ('local', 'task-management', 'agy', 'fe-sess-1', '前端主会话')`,
+         VALUES ('node-self', '_friday', 'agy', 'f-high-1', 'high'),
+                ('node-self', 'task-management', 'agy', 'fe-sess-1', '前端主会话')`,
       ).run();
 
       const service = createAgentsService({
@@ -158,7 +172,6 @@ describe('FRIDAY 2.0 agents module (legacy backfill, workspace files, CRUD & rem
       fs.writeFileSync(path.join(existingDir, 'memory.md'), handWrittenMemoryMd, 'utf8');
       agentsRepository.createAgent({
         id: 'friday-custom',
-        nodeId: 'local',
         name: '阿尔宙斯',
         role: '总控',
         provider: 'agy',
@@ -191,7 +204,37 @@ describe('FRIDAY 2.0 agents module (legacy backfill, workspace files, CRUD & rem
 
   it('supports /api/agents REST CRUD, live PTY status, reverse project lookup, workspace file editing, and ?scope=all remote aggregation', async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'friday-agents-rest-'));
-    const { db, tasksRepository, agentsRepository } = createMemoryRepos();
+    const { db, tasksRepository, agentsRepository, syncService } = createMemoryRepos();
+    syncService.applySyncOps(
+      [
+        {
+          originPeerId: 'node-win-1',
+          originEpoch: 'ep-win-1',
+          originSeq: 1,
+          hlc: '0000000000001_0000_node-win-1',
+          domain: 'agent',
+          entityKey: 'node-win-1:win-gpu-trainer',
+          opType: 'upsert',
+          payload: {
+            ownerPeerId: 'node-win-1',
+            agentId: 'win-gpu-trainer',
+            name: 'GPU 训练专员',
+            role: 'GPU训练',
+            avatarPokemonId: 6,
+            level: 12,
+            exp: 1728,
+            totalTokens: 17_280_000,
+            everstone: false,
+            status: 'active',
+            boundSessionId: 'win-sess-1',
+            provider: 'codex',
+            rev: 1,
+            deletedAt: null,
+          },
+        },
+      ],
+      { isReplay: true },
+    );
 
     // Seed a mock remote node serving GET /api/agents?scope=local with X-Node-Token.
     const remoteApp = express();
@@ -238,13 +281,17 @@ describe('FRIDAY 2.0 agents module (legacy backfill, workspace files, CRUD & rem
       workbenchRoot: root,
       agentsRepository,
       tasksRepository,
+      syncService,
       nodeName: 'Mac-Hub',
       broadcast: () => undefined,
       listAllPtySnapshots: () => [makeLiveSnapshot({ sessionId: 'sess-fe-live', alive: true, busy: true, state: 'running' })],
       nodesService: {
+        getSelfId: () => 'node-self',
+        isPeerOnline: (pid) => pid === 'node-win-1',
         listStoredRemoteNodes: () => [
           {
             id: 'node-win-1',
+            peerId: 'node-win-1',
             name: 'Win工作机',
             url: remoteServer.baseUrl,
             token: 'win-agent-token',
@@ -307,8 +354,8 @@ describe('FRIDAY 2.0 agents module (legacy backfill, workspace files, CRUD & rem
         nodes: Array<{ nodeId: string; reachable: boolean }>;
       };
       assert.equal(listAllJson.agents.length, 2);
-      assert.ok(listAllJson.agents.some((a) => a.id === 'fe-specialist' && a.nodeId === 'local' && a.alive));
-      assert.ok(listAllJson.agents.some((a) => a.id === 'win-gpu-trainer' && a.nodeId === 'node-win-1' && a.alive));
+      assert.ok(listAllJson.agents.some((a) => a.id === 'fe-specialist' && a.nodeId === 'node-self' && a.alive));
+      assert.ok(listAllJson.agents.some((a) => a.id === 'win-gpu-trainer' && a.nodeId === 'node-win-1'));
       assert.equal(listAllJson.nodes.length, 2);
       assert.equal(listAllJson.nodes[1].reachable, true);
 
@@ -393,7 +440,126 @@ describe('FRIDAY 2.0 agents module (legacy backfill, workspace files, CRUD & rem
 
   it('manages two-layer templates via /api/agents/templates, assembles AGENTS.md on agent creation without mutating existing agents, and aggregates archivedProjects & assignedTasks', async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'friday-agents-templates-'));
-    const { db, tasksRepository, agentsRepository } = createMemoryRepos();
+    const { db, tasksRepository, agentsRepository, syncService } = createMemoryRepos();
+    syncService.applySyncOps(
+      [
+        {
+          originPeerId: 'node-win-tpl',
+          originEpoch: 'ep-win-tpl',
+          originSeq: 1,
+          hlc: '0000000000001_0000_node-win-tpl',
+          domain: 'agent',
+          entityKey: 'node-win-tpl:win-legacy',
+          opType: 'upsert',
+          payload: {
+            ownerPeerId: 'node-win-tpl',
+            agentId: 'win-legacy',
+            name: 'Win 老版本人员',
+            role: 'GPU训练',
+            avatarPokemonId: 6,
+            level: 1,
+            exp: 0,
+            totalTokens: 0,
+            everstone: false,
+            status: 'active',
+            boundSessionId: null,
+            provider: 'codex',
+            rev: 1,
+            deletedAt: null,
+          },
+        },
+        {
+          originPeerId: 'node-win-tpl',
+          originEpoch: 'ep-win-tpl',
+          originSeq: 2,
+          hlc: '0000000000002_0000_node-win-tpl',
+          domain: 'agent',
+          entityKey: 'node-win-tpl:win-v2',
+          opType: 'upsert',
+          payload: {
+            ownerPeerId: 'node-win-tpl',
+            agentId: 'win-v2',
+            name: 'Win 新版本人员',
+            role: '算法',
+            avatarPokemonId: 150,
+            level: 1,
+            exp: 0,
+            totalTokens: 0,
+            everstone: false,
+            status: 'active',
+            boundSessionId: null,
+            provider: 'agy',
+            rev: 1,
+            deletedAt: null,
+          },
+        },
+        {
+          originPeerId: 'node-win-tpl',
+          originEpoch: 'ep-win-tpl',
+          originSeq: 3,
+          hlc: '0000000000003_0000_node-win-tpl',
+          domain: 'task',
+          entityKey: 'node-win-tpl:win-old-proj',
+          opType: 'upsert',
+          payload: {
+            ownerPeerId: 'node-win-tpl',
+            taskId: 'win-old-proj',
+            title: 'Win 历史项目',
+            description: '',
+            status: 'archived',
+            priority: 'medium',
+            repos: [],
+            avatar: null,
+            avatarPokemonId: null,
+            projectChannelId: null,
+            rev: 1,
+            deletedAt: null,
+          },
+        },
+        {
+          originPeerId: 'node-win-tpl',
+          originEpoch: 'ep-win-tpl',
+          originSeq: 4,
+          hlc: '0000000000004_0000_node-win-tpl',
+          domain: 'task_member',
+          entityKey: 'node-win-tpl:win-old-proj:node-win-tpl:win-v2',
+          opType: 'upsert',
+          payload: {
+            projectOwnerPeerId: 'node-win-tpl',
+            projectId: 'win-old-proj',
+            agentOwnerPeerId: 'node-win-tpl',
+            agentId: 'win-v2',
+            memberRole: 'dev',
+            joinedAt: '2026-12-01T00:00:00.000Z',
+            unboundAt: null,
+            rev: 1,
+            deletedAt: null,
+          },
+        },
+        {
+          originPeerId: 'node-win-tpl',
+          originEpoch: 'ep-win-tpl',
+          originSeq: 5,
+          hlc: '0000000000005_0000_node-win-tpl',
+          domain: 'subtask',
+          entityKey: 'node-win-tpl:win-sub-1',
+          opType: 'upsert',
+          payload: {
+            ownerPeerId: 'node-win-tpl',
+            subtaskId: 'win-sub-1',
+            parentTaskId: 'win-old-proj',
+            title: 'Win 子任务',
+            status: 'in_progress',
+            priority: 'high',
+            assigneePeerId: 'node-win-tpl',
+            assigneeAgentId: 'win-v2',
+            rev: 1,
+            deletedAt: null,
+          },
+        },
+      ],
+      { isReplay: true },
+    );
 
     // Mock remote node returning 1 legacy agent (missing archivedProjects/assignedTasks) + 1 v2 agent (with both).
     const remoteApp = express();
@@ -464,13 +630,17 @@ describe('FRIDAY 2.0 agents module (legacy backfill, workspace files, CRUD & rem
       workbenchRoot: root,
       agentsRepository,
       tasksRepository,
+      syncService,
       nodeName: 'Mac-Hub',
       broadcast: () => undefined,
       listAllPtySnapshots: () => [],
       nodesService: {
+        getSelfId: () => 'node-self',
+        isPeerOnline: (pid) => pid === 'node-win-tpl',
         listStoredRemoteNodes: () => [
           {
             id: 'node-win-tpl',
+            peerId: 'node-win-tpl',
             name: 'Win工作机',
             url: remoteServer.baseUrl,
             token: 'tok-tpl',
@@ -759,13 +929,13 @@ describe('FRIDAY 2.0 agents module (legacy backfill, workspace files, CRUD & rem
       assert.ok(mergedWinV2);
       assert.deepEqual(
         mergedWinV2.projects.map((p) => [p.projectNodeId, p.projectId, p.projectTitle]),
-        [['local', 'adas-dev', 'ADAS 开发']],
+        [['node-self', 'adas-dev', 'ADAS 开发']],
       );
       assert.deepEqual(
         mergedWinV2.archivedProjects.map((p) => [p.projectNodeId, p.projectId]),
         [
           ['node-win-tpl', 'win-old-proj'],
-          ['local', 'mac-retired-borrow'],
+          ['node-self', 'mac-retired-borrow'],
         ],
       );
     } finally {
@@ -1247,7 +1417,7 @@ describe('FRIDAY 2.0 agents module (legacy backfill, workspace files, CRUD & rem
 
       // 3. Seed EXP tokens & verify POST /:agentId/reset-session stops PTY, clears sessionId, unbinds task sessions,
       //    broadcasts agents_updated + tasks_updated, and preserves EXP/avatar/projects/workspace files.
-      agentsRepository.recordSessionTokens('win-coord-custom', 'coord-sess-1', 42_000, 'local');
+      agentsRepository.recordSessionTokens('win-coord-custom', 'coord-sess-1', 42_000);
       broadcasts.length = 0;
 
       const resetRes = await fetch(`${server.baseUrl}/api/agents/win-coord-custom/reset-session`, {
@@ -1372,7 +1542,7 @@ describe('FRIDAY 2.0 agents module (legacy backfill, workspace files, CRUD & rem
           defaultProvider: string;
           providers: Array<{ id: string; label: string; installed: boolean; supported: boolean }>;
         };
-        assert.equal(payload.nodeId, 'local');
+        assert.equal(payload.nodeId, 'node-self');
         assert.equal(payload.defaultProvider, 'claude');
         assert.deepEqual(payload.providers, [
           { id: 'agy', label: 'AGY', installed: false, supported: true },
@@ -1471,17 +1641,13 @@ describe('FRIDAY 2.0 agents module (legacy backfill, workspace files, CRUD & rem
 
       // Bind to both an active project and a historical archived project.
       agentsRepository.bindProjectMember({
-        projectNodeId: 'local',
         projectId: 'proj-active-sym',
         agentId: 'friday-high',
-        agentNodeId: 'local',
         memberRole: 'pm',
       });
       agentsRepository.bindProjectMember({
-        projectNodeId: 'local',
         projectId: 'vps-proxy-setup',
         agentId: 'friday-high',
-        agentNodeId: 'local',
         memberRole: 'pm',
       });
 
@@ -1729,7 +1895,7 @@ describe('FRIDAY 2.0 agents module (legacy backfill, workspace files, CRUD & rem
         msg:
           | ((
               msg: { nodeId: string; senderType: string; sessionId?: string | null; agentId?: string | null },
-              meta: { origin: 'local' | 'upstream' | 'downstream' },
+              meta: { origin: 'local' | 'remote' },
             ) => void)
           | null;
       } = { pty: null, msg: null };
@@ -1772,7 +1938,7 @@ describe('FRIDAY 2.0 agents module (legacy backfill, workspace files, CRUD & rem
         });
         listeners.msg?.(
           { nodeId: 'node-win', senderType: 'member', sessionId: 'sess-squirtle-exp', agentId: squirtle.id },
-          { origin: 'upstream' },
+          { origin: 'remote' },
         );
         listeners.msg?.(
           { nodeId: 'local', senderType: 'user', sessionId: 'sess-squirtle-exp', agentId: null },
@@ -1798,7 +1964,7 @@ describe('FRIDAY 2.0 agents module (legacy backfill, workspace files, CRUD & rem
         assert.equal(tokenReads, readsBefore + 1);
         assert.equal(emitted.length, 1);
         assert.equal(emitted[0]?.type, 'agent.progression_updated');
-        assert.equal(emitted[0]?.nodeId, 'local');
+        assert.equal(emitted[0]?.nodeId, 'node-self');
         assert.equal(emitted[0]?.agentId, squirtle.id);
         assert.equal(emitted[0]?.level, 17);
         assert.equal(emitted[0]?.leveledUp, true);
@@ -1828,114 +1994,151 @@ describe('FRIDAY 2.0 agents module (legacy backfill, workspace files, CRUD & rem
 
   it('merges borrowed project memberships bidirectionally in listAgents(scope=all) across node.id and peerId', async () => {
     const macRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'friday-agents-bidi-mac-'));
-    const winRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'friday-agents-bidi-win-'));
-    const macRepos = createMemoryRepos();
-    const winRepos = createMemoryRepos();
+    const macRepos = createMemoryRepos('peer-mac-bidi');
 
     try {
       // Mac owns project `proj-mac-1` and borrows Win's `win-dev` using Win's peerId (`peer-win-bidi`).
       macRepos.tasksRepository.createTask({
         id: 'proj-mac-1',
+        nodeId: 'peer-mac-bidi',
         title: 'Mac 主项目',
         taskDir: path.join(macRoot, 'tasks', 'proj-mac-1'),
       });
-      // Win owns project `proj-win-1` and borrows Mac's `mac-pm` using Mac's peerId (`peer-mac-bidi`).
-      winRepos.tasksRepository.createTask({
-        id: 'proj-win-1',
-        title: 'Win 视觉项目',
-        taskDir: path.join(winRoot, 'tasks', 'proj-win-1'),
-      });
+      // Replicate Win's `win-dev` agent, `proj-win-1` project, and Win's borrowed membership of Mac's `mac-pm` locally via sync_ops!
+      macRepos.syncService.applySyncOps(
+        [
+          {
+            originPeerId: 'peer-win-bidi',
+            originEpoch: 'ep-win-bidi',
+            originSeq: 1,
+            hlc: '0000000000001_0000_peer-win-bidi',
+            domain: 'agent',
+            entityKey: 'peer-win-bidi:win-dev',
+            opType: 'upsert',
+            payload: {
+              ownerPeerId: 'peer-win-bidi',
+              agentId: 'win-dev',
+              name: 'Win 研发',
+              role: '工程全栈',
+              avatarPokemonId: 25,
+              level: 1,
+              exp: 0,
+              totalTokens: 0,
+              everstone: false,
+              status: 'active',
+              boundSessionId: null,
+              provider: 'codex',
+              rev: 1,
+              deletedAt: null,
+            },
+          },
+          {
+            originPeerId: 'peer-win-bidi',
+            originEpoch: 'ep-win-bidi',
+            originSeq: 2,
+            hlc: '0000000000002_0000_peer-win-bidi',
+            domain: 'task',
+            entityKey: 'peer-win-bidi:proj-win-1',
+            opType: 'upsert',
+            payload: {
+              ownerPeerId: 'peer-win-bidi',
+              taskId: 'proj-win-1',
+              title: 'Win 视觉项目',
+              description: '',
+              status: 'in_progress',
+              priority: 'medium',
+              repos: [],
+              avatar: null,
+              avatarPokemonId: null,
+              projectChannelId: null,
+              rev: 1,
+              deletedAt: null,
+            },
+          },
+          {
+            originPeerId: 'peer-win-bidi',
+            originEpoch: 'ep-win-bidi',
+            originSeq: 3,
+            hlc: '0000000000003_0000_peer-win-bidi',
+            domain: 'task_member',
+            entityKey: 'peer-win-bidi:proj-win-1:peer-mac-bidi:mac-pm',
+            opType: 'upsert',
+            payload: {
+              projectOwnerPeerId: 'peer-win-bidi',
+              projectId: 'proj-win-1',
+              agentOwnerPeerId: 'peer-mac-bidi',
+              agentId: 'mac-pm',
+              memberRole: 'pm',
+              joinedAt: '2026-12-08T00:00:00.000Z',
+              unboundAt: null,
+              rev: 1,
+              deletedAt: null,
+            },
+          },
+        ],
+        { isReplay: true },
+      );
 
-      const winService = createAgentsService({
-        workbenchRoot: winRoot,
-        agentsRepository: winRepos.agentsRepository,
-        tasksRepository: winRepos.tasksRepository,
-        nodeName: 'Win-Node',
+      const macService = createAgentsService({
+        workbenchRoot: macRoot,
+        agentsRepository: macRepos.agentsRepository,
+        tasksRepository: macRepos.tasksRepository,
+        syncService: macRepos.syncService,
+        nodeId: 'peer-mac-bidi',
+        nodeName: 'Mac-Node',
         broadcast: () => undefined,
         listAllPtySnapshots: () => [],
+        nodesService: {
+          getSelfId: () => 'peer-mac-bidi',
+          isPeerOnline: (pid) => pid === 'peer-win-bidi',
+          listStoredRemoteNodes: () => [
+            {
+              id: 'peer-win-bidi',
+              peerId: 'peer-win-bidi',
+              name: 'Win工作机',
+              url: 'http://127.0.0.1:9001',
+              token: 'win-tok',
+              insecureTls: false,
+              createdAt: '2026-12-08T00:00:00.000Z',
+              updatedAt: '2026-12-08T00:00:00.000Z',
+            },
+          ],
+        },
       });
-      await winService.createAgent({
-        id: 'win-dev',
-        name: 'Win 研发',
-        role: '工程全栈',
-        provider: 'codex',
+      await macService.createAgent({
+        id: 'mac-pm',
+        name: 'Mac PM',
+        role: '项目验收',
+        provider: 'agy',
       });
-      winRepos.agentsRepository.bindProjectMember({
-        projectNodeId: 'local',
-        projectId: 'proj-win-1',
-        agentId: 'mac-pm',
-        agentNodeId: 'peer-mac-bidi',
-        memberRole: 'pm',
+      macRepos.agentsRepository.bindProjectMember({
+        projectNodeId: 'peer-mac-bidi',
+        projectId: 'proj-mac-1',
+        agentId: 'win-dev',
+        agentNodeId: 'peer-win-bidi',
+        memberRole: 'member',
       });
 
-      const winApp = express();
-      winApp.use(express.json());
-      winApp.use('/api/agents', createAgentsRouter(winService));
-      const winServer = await startHttpServer(winApp);
+      const payload = await macService.listAgents({ scope: 'all' });
+      const macPm = payload.agents.find((a) => a.nodeId === 'peer-mac-bidi' && a.id === 'mac-pm');
+      const winDev = payload.agents.find((a) => a.nodeId === 'peer-win-bidi' && a.id === 'win-dev');
 
-      try {
-        const macService = createAgentsService({
-          workbenchRoot: macRoot,
-          agentsRepository: macRepos.agentsRepository,
-          tasksRepository: macRepos.tasksRepository,
-          nodeName: 'Mac-Node',
-          broadcast: () => undefined,
-          listAllPtySnapshots: () => [],
-          nodesService: {
-            getSelfId: () => 'peer-mac-bidi',
-            listStoredRemoteNodes: () => [
-              {
-                id: 'node-win-local-id',
-                peerId: 'peer-win-bidi',
-                name: 'Win工作机',
-                url: winServer.baseUrl,
-                token: 'win-tok',
-                insecureTls: false,
-                createdAt: '2026-12-08T00:00:00.000Z',
-                updatedAt: '2026-12-08T00:00:00.000Z',
-              },
-            ],
-          },
-        });
-        await macService.createAgent({
-          id: 'mac-pm',
-          name: 'Mac PM',
-          role: '项目验收',
-          provider: 'agy',
-        });
-        macRepos.agentsRepository.bindProjectMember({
-          projectNodeId: 'local',
-          projectId: 'proj-mac-1',
-          agentId: 'win-dev',
-          agentNodeId: 'peer-win-bidi',
-          memberRole: 'member',
-        });
+      // Reverse direction: Win's borrowed membership on `proj-win-1` merges onto Mac's local `mac-pm`!
+      assert.ok(macPm);
+      assert.ok(
+        (macPm.projects ?? []).some((p) => p.projectId === 'proj-win-1' && p.projectNodeId === 'peer-win-bidi'),
+        `expected mac-pm to include Win borrowed project, got ${JSON.stringify(macPm.projects)}`,
+      );
 
-        const payload = await macService.listAgents({ scope: 'all' });
-        const macPm = payload.agents.find((a) => a.nodeId === 'local' && a.id === 'mac-pm');
-        const winDev = payload.agents.find((a) => a.nodeId === 'node-win-local-id' && a.id === 'win-dev');
-
-        // Reverse direction: Win's borrowed membership on `proj-win-1` merges onto Mac's local `mac-pm`!
-        assert.ok(macPm);
-        assert.ok(
-          (macPm.projects ?? []).some((p) => p.projectId === 'proj-win-1' && p.projectNodeId === 'node-win-local-id'),
-          `expected mac-pm to include Win borrowed project, got ${JSON.stringify(macPm.projects)}`,
-        );
-
-        // Forward direction: Mac's borrowed membership keyed by Win's `peerId` merges onto `win-dev`!
-        assert.ok(winDev);
-        assert.ok(
-          (winDev.projects ?? []).some((p) => p.projectId === 'proj-mac-1' && p.projectNodeId === 'local'),
-          `expected win-dev to include Mac borrowed project via peerId match, got ${JSON.stringify(winDev.projects)}`,
-        );
-      } finally {
-        await winServer.close();
-      }
+      // Forward direction: Mac's borrowed membership keyed by Win's `peerId` merges onto `win-dev`!
+      assert.ok(winDev);
+      assert.ok(
+        (winDev.projects ?? []).some((p) => p.projectId === 'proj-mac-1' && p.projectNodeId === 'peer-mac-bidi'),
+        `expected win-dev to include Mac borrowed project via peerId match, got ${JSON.stringify(winDev.projects)}`,
+      );
     } finally {
       macRepos.db.close();
-      winRepos.db.close();
       fs.rmSync(macRoot, { recursive: true, force: true });
-      fs.rmSync(winRoot, { recursive: true, force: true });
     }
   });
 
@@ -1996,7 +2199,6 @@ describe('FRIDAY 2.0 agents module (legacy backfill, workspace files, CRUD & rem
 
       agentsRepository.createAgent({
         id: 'friday-legacy',
-        nodeId: 'local',
         name: '小新总控',
         role: '总控',
         provider: 'claude',
@@ -2075,7 +2277,6 @@ describe('FRIDAY 2.0 agents module (legacy backfill, workspace files, CRUD & rem
         fs.mkdirSync(symlinkLegacyWorkspace, { recursive: true });
         agentsRepository.createAgent({
           id: 'friday-symlink-case',
-          nodeId: 'local',
           name: '软链总控',
           role: '总控',
           provider: 'agy',
@@ -2169,7 +2370,6 @@ describe('FRIDAY 2.0 agents module (legacy backfill, workspace files, CRUD & rem
 
       agentsRepository.createAgent({
         id: 'friday-claude-v290',
-        nodeId: 'local',
         name: '小新总控',
         role: '总控',
         provider: 'claude',
@@ -2181,7 +2381,6 @@ describe('FRIDAY 2.0 agents module (legacy backfill, workspace files, CRUD & rem
       });
       agentsRepository.createAgent({
         id: 'friday-agy-v290',
-        nodeId: 'local',
         name: '阿尔宙斯',
         role: '总控',
         provider: 'agy',
@@ -2193,7 +2392,6 @@ describe('FRIDAY 2.0 agents module (legacy backfill, workspace files, CRUD & rem
       });
       agentsRepository.createAgent({
         id: 'friday-other-cwd',
-        nodeId: 'local',
         name: '其他总控',
         role: '总控',
         provider: 'claude',

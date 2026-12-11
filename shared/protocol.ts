@@ -26,6 +26,10 @@ export const PTY_BUFFER_LIMIT_BYTES = 512 * 1024;
 export const DEFAULT_SERVER_PORT = 3001;
 
 export const MAIN_GROUP_CHANNEL_ID = 'group';
+export {
+  OWNER_NODE_OFFLINE_CODE,
+  USER_GLOBAL_ID,
+} from './sync-contract.js';
 
 export const CHANNEL_PREFIXES = {
   PROJECT: 'project:',

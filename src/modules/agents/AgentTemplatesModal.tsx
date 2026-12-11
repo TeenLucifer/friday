@@ -22,7 +22,7 @@ import {
   type AgentTemplateRecord,
 } from '@/modules/agents/utils/agentTemplatesApi';
 import { useNodes } from '@/modules/nodes';
-import { formatPlatformBadge, isRemoteNodeId, LOCAL_NODE_ID, normalizeNodeId } from '@/shared/nodeRouting';
+import { formatPlatformBadge, isLocalNode, isRemoteNode, normalizePeerId } from '@/shared/nodeRouting';
 import { PixelBusyMatrix, PixelCloseIcon } from '@/shared/ui';
 
 export type AgentTemplatesModalProps = {
@@ -53,39 +53,40 @@ function AgentTemplatesModalContent({
   onTemplatesChanged,
 }: AgentTemplatesModalContentProps) {
   const agentsCtx = useAgentsOptional();
-  const { nodes, activeNodeId } = useNodes();
+  const { nodes, activeNodeId, selfPeerId: contextSelfPeerId } = useNodes();
+  const selfPeerId = contextSelfPeerId || nodes.find((node) => node.isLocal)?.id || '';
 
   const orderedNodes = useMemo(() => {
     return [...nodes].sort((a, b) => {
-      const aLocal = a.isLocal || normalizeNodeId(a.id) === LOCAL_NODE_ID;
-      const bLocal = b.isLocal || normalizeNodeId(b.id) === LOCAL_NODE_ID;
+      const aLocal = a.isLocal || isLocalNode(a.id, selfPeerId);
+      const bLocal = b.isLocal || isLocalNode(b.id, selfPeerId);
       if (aLocal !== bLocal) return aLocal ? -1 : 1;
       return (a.displayName || a.id).localeCompare(b.displayName || b.id, 'zh-CN');
     });
-  }, [nodes]);
+  }, [nodes, selfPeerId]);
   const hasMultipleNodes = orderedNodes.length > 1;
 
   const [targetNodeId, setTargetNodeId] = useState<string>(() =>
-    normalizeNodeId(nodeId ?? activeNodeId),
+    normalizePeerId(nodeId ?? activeNodeId, selfPeerId),
   );
   const [syncingNodes, setSyncingNodes] = useState(false);
   const [syncFeedback, setSyncFeedback] = useState<{ kind: 'success' | 'error'; message: string } | null>(null);
 
   const isTargetNodeOffline = useMemo(() => {
-    const nid = normalizeNodeId(targetNodeId);
-    if (!isRemoteNodeId(nid)) return false;
-    const matched = orderedNodes.find((node) => normalizeNodeId(node.id) === nid);
+    const nid = normalizePeerId(targetNodeId, selfPeerId);
+    if (!isRemoteNode(nid, selfPeerId)) return false;
+    const matched = orderedNodes.find((node) => normalizePeerId(node.id, selfPeerId) === nid);
     return Boolean(matched && !matched.isLocal && matched.status !== 'online');
-  }, [orderedNodes, targetNodeId]);
+  }, [orderedNodes, selfPeerId, targetNodeId]);
 
   const otherOnlineNodes = useMemo(
     () =>
       orderedNodes.filter(
         (node) =>
-          normalizeNodeId(node.id) !== normalizeNodeId(targetNodeId)
+          normalizePeerId(node.id, selfPeerId) !== normalizePeerId(targetNodeId, selfPeerId)
           && (node.isLocal || node.status === 'online'),
       ),
-    [orderedNodes, targetNodeId],
+    [orderedNodes, selfPeerId, targetNodeId],
   );
 
   const [activeTab, setActiveTab] = useState<'global' | 'roles'>(
@@ -114,8 +115,8 @@ function AgentTemplatesModalContent({
   const newRoleNameInputRef = useRef<HTMLInputElement | null>(null);
 
   // Fall back to local node automatically if the remote node being edited goes offline.
-  if (isTargetNodeOffline && normalizeNodeId(targetNodeId) !== LOCAL_NODE_ID) {
-    setTargetNodeId(LOCAL_NODE_ID);
+  if (isTargetNodeOffline && !isLocalNode(targetNodeId, selfPeerId)) {
+    setTargetNodeId(selfPeerId);
     setLoading(true);
     setLoadError(null);
     setGlobalFeedback(null);
@@ -127,16 +128,16 @@ function AgentTemplatesModalContent({
   // Active headcount per role on the currently selected node (gracefully 0 outside provider).
   const activeCountByRole = useMemo(() => {
     const counts = new Map<string, number>();
-    const currentNormNode = normalizeNodeId(targetNodeId);
+    const currentNormNode = normalizePeerId(targetNodeId, selfPeerId);
     for (const agent of agentsCtx?.agents ?? []) {
       if (agent.status === 'archived') continue;
-      if (normalizeNodeId(agent.nodeId) !== currentNormNode) continue;
+      if (normalizePeerId(agent.nodeId, selfPeerId) !== currentNormNode) continue;
       const key = agent.role.trim();
       if (!key) continue;
       counts.set(key, (counts.get(key) ?? 0) + 1);
     }
     return counts;
-  }, [agentsCtx?.agents, targetNodeId]);
+  }, [agentsCtx?.agents, selfPeerId, targetNodeId]);
 
   // Combined ordered list of roles: default curated roles + persisted DB roles + active agent custom roles.
   const roleItems = useMemo<RoleSidebarItem[]>(() => {
@@ -248,8 +249,8 @@ function AgentTemplatesModalContent({
   };
 
   const handleSwitchTargetNode = (nextNodeId: string) => {
-    const normalized = normalizeNodeId(nextNodeId);
-    if (normalized === normalizeNodeId(targetNodeId) || syncingNodes) return;
+    const normalized = normalizePeerId(nextNodeId, selfPeerId);
+    if (normalized === normalizePeerId(targetNodeId, selfPeerId) || syncingNodes) return;
     setTargetNodeId(normalized);
     setLoading(true);
     setLoadError(null);
@@ -273,7 +274,7 @@ function AgentTemplatesModalContent({
 
       const results = await Promise.allSettled(
         otherOnlineNodes.map(async (destNode) => {
-          const destId = normalizeNodeId(destNode.id);
+          const destId = normalizePeerId(destNode.id, selfPeerId);
           await saveGlobalAgentTemplate(globalDraft, destId);
           const remoteExisting = await fetchAgentTemplates(destId);
           const existingRoleNames = new Set(
@@ -537,9 +538,9 @@ function AgentTemplatesModalContent({
               className="inline-flex h-7 items-center rounded-md border border-input bg-background p-0.5 text-xs"
             >
               {orderedNodes.map((node) => {
-                const nid = normalizeNodeId(node.id);
-                const isSelected = normalizeNodeId(targetNodeId) === nid;
-                const isRemote = isRemoteNodeId(nid);
+                const nid = normalizePeerId(node.id, selfPeerId);
+                const isSelected = normalizePeerId(targetNodeId, selfPeerId) === nid;
+                const isRemote = isRemoteNode(nid, selfPeerId);
                 const isOffline = !node.isLocal && node.status === 'offline';
                 const label = node.displayName?.trim() || (isRemote ? nid : '本机');
                 return (
@@ -843,7 +844,7 @@ export default function AgentTemplatesModal({
   if (!open) return null;
   return (
     <AgentTemplatesModalContent
-      key={`${initialTab}:${initialRoleName ?? ''}:${initialCreatingRole ? 'create' : 'edit'}:${nodeId ?? 'local'}`}
+      key={`${initialTab}:${initialRoleName ?? ''}:${initialCreatingRole ? 'create' : 'edit'}:${nodeId ?? ''}`}
       initialTab={initialTab}
       initialRoleName={initialRoleName}
       initialCreatingRole={initialCreatingRole}

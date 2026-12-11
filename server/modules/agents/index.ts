@@ -58,6 +58,7 @@ import {
   type PokemonPersonaProfile,
 } from '@/modules/agents/pokemon-persona.js';
 import type { NodesService } from '@/modules/nodes/index.js';
+import type { SyncService } from '@/modules/sync/index.js';
 import type { AgentRecord, WorkbenchAgentDbRecord } from '@/shared/types.js';
 
 export {
@@ -125,7 +126,9 @@ export type {
  */
 export function createAgentsModule(options: {
   workbenchRoot: string;
-  nodesService?: Pick<NodesService, 'listStoredRemoteNodes'> & Partial<Pick<NodesService, 'getSelfId'>>;
+  nodesService?: Pick<NodesService, 'listStoredRemoteNodes'>
+    & Partial<Pick<NodesService, 'getSelfId' | 'isPeerOnline' | 'getSelfDisplayName'>>;
+  syncService?: SyncService;
 }) {
   let onProjectMemberBoundHandler:
     | ((input: { projectId: string; agentId: string; agentName: string }) => void | Promise<void>)
@@ -144,6 +147,7 @@ export function createAgentsModule(options: {
   const service = createAgentsService({
     workbenchRoot: options.workbenchRoot,
     nodesService: options.nodesService,
+    syncService: options.syncService,
     getSelfNodeAliases: () => selfNodeAliasesResolver?.() ?? null,
     getOnProjectMemberBound: () => onProjectMemberBoundHandler,
     getOnAgentCreated: () => onAgentCreatedHandler,

@@ -6,9 +6,11 @@ import {
 import {
   COORDINATOR_TASK_ID,
   formatPlatformBadge,
-  isRemoteNodeId,
-  LOCAL_NODE_ID,
-  normalizeNodeId,
+  getCurrentSelfPeerId,
+  isLocalNode,
+  isRemoteNode,
+  normalizePeerId,
+  USER_GLOBAL_ID,
 } from '@/shared/nodeRouting';
 import type {
   GroupChannelParticipant,
@@ -17,11 +19,11 @@ import type {
 } from '@/shared/types';
 
 export const ALL_MENTION_ID = 'all';
-export const USER_LOCAL_MENTION_ID = 'user:local';
+export const USER_GLOBAL_MENTION_ID = USER_GLOBAL_ID;
 
 export type ParsedStructuredMention =
   | { kind: 'all'; raw: 'all' }
-  | { kind: 'user'; raw: 'user:local'; nodeId: 'local' }
+  | { kind: 'user'; raw: typeof USER_GLOBAL_ID }
   | { kind: 'agent'; raw: string; nodeId: string; agentId: string }
   | { kind: 'session'; raw: string; nodeId: string; taskId: string; sessionId: string }
   | { kind: 'task'; raw: string; nodeId: string; taskId: string };
@@ -32,7 +34,7 @@ export type ResolveStructuredMentionContext = {
   agentAvatarIndex?: AgentAvatarIndex | null;
   nodes?: readonly GroupMemberNodeStatus[];
   userDisplayName?: string | null;
-  /** Optional sender node ID of the message being rendered; enables fallback lookup for historical unsynced remote mentions whose `nodeId` stayed `'local'`. */
+  /** Optional sender canonical peerId of the message being rendered; provides fallback node context when resolving peer-scoped mentions. */
   sourceNodeId?: string | null;
 };
 
@@ -49,7 +51,8 @@ export type ResolvedStructuredMentionBadge = {
 
 export const STRUCTURED_MENTION_TOKEN_REGEX = /@\{([A-Za-z0-9:._-]+)(?:\|([^}\n]+))?\}/g;
 
-const STRUCTURED_NODE_TOKEN_REGEX = /^(?:local|hub|node-[a-z0-9][a-z0-9._-]*)$/i;
+const EXPLICIT_PEER_TOKEN_REGEX = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+const DIRECT_PEER_TOKEN_REGEX = /^(?:node|peer)-[a-z0-9][a-z0-9._-]*$/i;
 const MAC_NODE_HINT_REGEX = /mac|darwin|macbook|imac/i;
 const WIN_NODE_HINT_REGEX = /(?:^|[^a-z])win(?:dows)?|\b(?:desktop|laptop)-[a-z0-9-]+/i;
 const LINUX_NODE_HINT_REGEX = /linux|ubuntu|debian|centos|fedora|arch|wsl/i;
@@ -67,23 +70,28 @@ function formatCoordinatorMentionLabel(rawLabel?: string | null): string {
   return `星期五 · ${clean}`;
 }
 
-function normalizeStructuredNodeToken(raw: string): string | null {
+function normalizeStructuredPeerToken(raw: string, requirePrefixedPeer = false): string | null {
   const trimmed = raw.trim();
-  if (!STRUCTURED_NODE_TOKEN_REGEX.test(trimmed)) return null;
-  const lower = trimmed.toLowerCase();
-  if (lower === 'local' || lower === 'hub') return lower;
-  return trimmed;
+  if (!trimmed) return null;
+  if (requirePrefixedPeer) {
+    const selfId = getCurrentSelfPeerId();
+    if (trimmed !== selfId && !DIRECT_PEER_TOKEN_REGEX.test(trimmed)) {
+      return null;
+    }
+    return trimmed;
+  }
+  return EXPLICIT_PEER_TOKEN_REGEX.test(trimmed) ? trimmed : null;
 }
 
 /**
- * Parses a structured mention target ID matching the unified backend contract:
+ * Parses a structured mention target ID matching the v3 backend contract:
  * - `all`
- * - `user:local`
- * - `agent:<nodeId>:<agentId>`
- * - `session:<nodeId>:<taskId>:<sessionId>` or `<nodeId>:<taskId>:<sessionId>`
- * - `task:<nodeId>:<taskId>` or `<nodeId>:<taskId>`
+ * - `user:global`
+ * - `agent:<peerId>:<agentId>`
+ * - `session:<peerId>:<taskId>:<sessionId>` or `<peerId>:<taskId>:<sessionId>`
+ * - `task:<peerId>:<taskId>` or `<peerId>:<taskId>`
  *
- * Legacy bare display names (e.g. `"星期五"`, `"用户"`, `"task-management"`) return `null`.
+ * Bare display names (e.g. `"星期五"`, `"用户"`, `"task-management"`) return `null`.
  */
 export function parseStructuredMentionId(raw: string): ParsedStructuredMention | null {
   if (typeof raw !== 'string') return null;
@@ -94,8 +102,8 @@ export function parseStructuredMentionId(raw: string): ParsedStructuredMention |
   if (lower === ALL_MENTION_ID) {
     return { kind: 'all', raw: ALL_MENTION_ID };
   }
-  if (lower === USER_LOCAL_MENTION_ID) {
-    return { kind: 'user', raw: USER_LOCAL_MENTION_ID, nodeId: LOCAL_NODE_ID };
+  if (lower === USER_GLOBAL_ID) {
+    return { kind: 'user', raw: USER_GLOBAL_ID };
   }
 
   const parts = trimmed.split(':');
@@ -104,7 +112,7 @@ export function parseStructuredMentionId(raw: string): ParsedStructuredMention |
   const head = parts[0].toLowerCase();
   if (head === 'agent') {
     if (parts.length !== 3) return null;
-    const nodeId = normalizeStructuredNodeToken(parts[1]);
+    const nodeId = normalizeStructuredPeerToken(parts[1]);
     const agentId = parts[2].trim();
     if (!nodeId || !agentId) return null;
     return { kind: 'agent', raw: trimmed, nodeId, agentId };
@@ -112,7 +120,7 @@ export function parseStructuredMentionId(raw: string): ParsedStructuredMention |
 
   if (head === 'session') {
     if (parts.length < 4) return null;
-    const nodeId = normalizeStructuredNodeToken(parts[1]);
+    const nodeId = normalizeStructuredPeerToken(parts[1]);
     const taskId = parts[2].trim();
     const sessionId = parts.slice(3).join(':').trim();
     if (!nodeId || !taskId || !sessionId) return null;
@@ -121,13 +129,13 @@ export function parseStructuredMentionId(raw: string): ParsedStructuredMention |
 
   if (head === 'task') {
     if (parts.length !== 3) return null;
-    const nodeId = normalizeStructuredNodeToken(parts[1]);
+    const nodeId = normalizeStructuredPeerToken(parts[1]);
     const taskId = parts[2].trim();
     if (!nodeId || !taskId) return null;
     return { kind: 'task', raw: trimmed, nodeId, taskId };
   }
 
-  const directNodeId = normalizeStructuredNodeToken(parts[0]);
+  const directNodeId = normalizeStructuredPeerToken(parts[0], true);
   if (!directNodeId) return null;
 
   if (parts.length === 2) {
@@ -147,7 +155,7 @@ export function isStructuredMentionId(raw: string): boolean {
   return parseStructuredMentionId(raw) !== null;
 }
 
-/** Formats a structured mention ID into its canonical inline body token (`@{agent:local:friday-high}`), falling back to `@label` if non-structured. */
+/** Formats a structured mention ID into its canonical inline body token (`@{agent:<peerId>:friday-high}`), falling back to `@label` if non-structured. */
 export function formatStructuredMentionToken(
   mentionId: string,
   fallbackLabel?: string | null,
@@ -206,8 +214,8 @@ export function doesStructuredMentionMatchMember(
   if (parsed.kind === 'all') return true;
   if (parsed.kind === 'user') return false;
 
-  const memberNodeId = normalizeNodeId(member.nodeId);
-  if (parsed.nodeId !== memberNodeId) return false;
+  const memberNodeId = normalizePeerId(member.nodeId);
+  if (normalizePeerId(parsed.nodeId) !== memberNodeId) return false;
 
   const memberTaskId = member.taskId?.trim() || '';
   const memberSessionId = member.sessionId?.trim() || '';
@@ -240,10 +248,11 @@ export function resolveNodeMachineBadge(
   nodeName?: string | null,
   nodes: readonly GroupMemberNodeStatus[] = [],
 ): string | null {
-  const normalizedId = normalizeNodeId(nodeId);
-  const matchedNode = nodes.find((node) => normalizeNodeId(node.nodeId) === normalizedId);
+  const normalizedId = normalizePeerId(nodeId);
+  const local = isLocalNode(normalizedId);
+  const matchedNode = nodes.find((node) => normalizePeerId(node.nodeId) === normalizedId);
   if (matchedNode?.platform) {
-    return formatPlatformBadge(matchedNode.platform, normalizedId !== LOCAL_NODE_ID);
+    return formatPlatformBadge(matchedNode.platform, !local);
   }
 
   const rawName = nodeName?.trim() || '';
@@ -257,7 +266,7 @@ export function resolveNodeMachineBadge(
   if (WIN_NODE_HINT_REGEX.test(probe)) return 'WIN';
   if (LINUX_NODE_HINT_REGEX.test(probe)) return 'LINUX';
 
-  if (normalizedId === LOCAL_NODE_ID && typeof navigator !== 'undefined') {
+  if (local && typeof navigator !== 'undefined') {
     const ua = `${navigator.platform || ''} ${navigator.userAgent || ''}`;
     if (/mac|iphone|ipad|ipod/i.test(ua)) return 'MAC';
     if (/(?:^|[^a-z])win/i.test(ua)) return 'WIN';
@@ -265,11 +274,11 @@ export function resolveNodeMachineBadge(
     return null;
   }
 
-  if (effectiveName && effectiveName !== '本机' && effectiveName !== LOCAL_NODE_ID) {
+  if (effectiveName && effectiveName !== '本机' && !isLocalNode(effectiveName)) {
     return effectiveName.length > 8 ? `${effectiveName.slice(0, 8)}…` : effectiveName;
   }
 
-  return normalizedId === LOCAL_NODE_ID ? null : normalizedId.slice(0, 8).toUpperCase();
+  return local ? null : normalizedId.slice(0, 8).toUpperCase();
 }
 
 /**
@@ -285,7 +294,7 @@ export function resolvePreferredStructuredMentionId(options: {
   sessionId?: string | null;
   authMeta?: AuthoritativeAgentMeta | null;
 }): string {
-  const nodeId = normalizeNodeId(options.nodeId);
+  const nodeId = normalizePeerId(options.nodeId);
   const explicitMentionId = options.mentionId?.trim();
   if (explicitMentionId && isStructuredMentionId(explicitMentionId)) {
     return explicitMentionId;
@@ -357,7 +366,7 @@ export function resolveStructuredMentionBadge(
       ),
     );
     return {
-      id: USER_LOCAL_MENTION_ID,
+      id: USER_GLOBAL_ID,
       displayName: userDisplayName,
       nodeTag: null,
       isAll: false,
@@ -385,13 +394,13 @@ export function resolveStructuredMentionBadge(
       const nextParticipant = participants.find((p) => {
         if (p.kind === 'user') return false;
         const pm = p as ParticipantWithAgentMeta;
-        return normalizeNodeId(p.nodeId) === targetNodeId
+        return normalizePeerId(p.nodeId) === targetNodeId
           && (pm.agentId?.trim() === parsed.agentId
             || (parsed.agentId === COORDINATOR_TASK_ID && (p.kind === 'owner' || p.taskId === COORDINATOR_TASK_ID)));
       }) as ParticipantWithAgentMeta | undefined;
       const expectedMentionId = `agent:${targetNodeId}:${parsed.agentId}`;
       const nextMember = members.find((m) =>
-        normalizeNodeId(m.nodeId) === targetNodeId
+        normalizePeerId(m.nodeId) === targetNodeId
         && (m.agentId?.trim() === parsed.agentId
           || m.mentionId?.trim() === expectedMentionId
           || (targetNodeId === parsed.nodeId && m.mentionId?.trim() === parsed.raw)
@@ -407,14 +416,14 @@ export function resolveStructuredMentionBadge(
       );
       const nextMember = members.find(
         (m) =>
-          normalizeNodeId(m.nodeId) === targetNodeId
+          normalizePeerId(m.nodeId) === targetNodeId
           && m.taskId === parsed.taskId
           && (m.sessionId?.trim() || '') === parsed.sessionId,
       );
       const nextParticipant = participants.find(
         (p) =>
           p.kind !== 'user'
-          && normalizeNodeId(p.nodeId) === targetNodeId
+          && normalizePeerId(p.nodeId) === targetNodeId
           && p.taskId === parsed.taskId
           && (p.sessionId?.trim() || '') === parsed.sessionId,
       ) as ParticipantWithAgentMeta | undefined;
@@ -425,40 +434,19 @@ export function resolveStructuredMentionBadge(
       agentAvatarIndex,
     );
     const nextMember = members.find(
-      (m) => normalizeNodeId(m.nodeId) === targetNodeId && m.taskId === parsed.taskId,
+      (m) => normalizePeerId(m.nodeId) === targetNodeId && m.taskId === parsed.taskId,
     );
     const nextParticipant = participants.find(
       (p) =>
         p.kind !== 'user'
-        && normalizeNodeId(p.nodeId) === targetNodeId
+        && normalizePeerId(p.nodeId) === targetNodeId
         && p.taskId === parsed.taskId,
     ) as ParticipantWithAgentMeta | undefined;
     return { authMeta: nextAuthMeta, matchedMember: nextMember, matchedParticipant: nextParticipant };
   };
 
-  let effectiveNodeId = parsed.nodeId;
-  let { authMeta, matchedMember, matchedParticipant } = lookupForNode(parsed.nodeId);
-
-  // Historical fallback: if a synced remote message stored `local` from the sender's perspective
-  // and no matching local target exists, retry lookup on the message's `sourceNodeId`.
-  if (
-    parsed.nodeId === LOCAL_NODE_ID
-    && !authMeta
-    && !matchedMember
-    && !matchedParticipant
-    && context.sourceNodeId?.trim()
-  ) {
-    const fallbackNodeId = normalizeNodeId(context.sourceNodeId);
-    if (isRemoteNodeId(fallbackNodeId)) {
-      const remoteLookup = lookupForNode(fallbackNodeId);
-      if (remoteLookup.authMeta || remoteLookup.matchedMember || remoteLookup.matchedParticipant) {
-        effectiveNodeId = fallbackNodeId;
-        authMeta = remoteLookup.authMeta;
-        matchedMember = remoteLookup.matchedMember;
-        matchedParticipant = remoteLookup.matchedParticipant;
-      }
-    }
-  }
+  const effectiveNodeId = normalizePeerId(parsed.nodeId);
+  const { authMeta, matchedMember, matchedParticipant } = lookupForNode(effectiveNodeId);
 
   const isOwner = Boolean(
     (parsed.kind === 'agent' && parsed.agentId === COORDINATOR_TASK_ID)
@@ -500,10 +488,10 @@ export function resolveStructuredMentionBadge(
     nodes,
   );
   const hasMultipleNodes = nodes.length > 1
-    || new Set(members.map((m) => normalizeNodeId(m.nodeId))).size > 1;
+    || new Set(members.map((m) => normalizePeerId(m.nodeId))).size > 1;
   const shouldShowNodeTag = Boolean(
     rawNodeTag
-    && (effectiveNodeId !== LOCAL_NODE_ID || hasMultipleNodes || isOwner),
+    && (isRemoteNode(effectiveNodeId) || hasMultipleNodes || isOwner),
   );
 
   const rawAliasCandidates = [
@@ -588,8 +576,8 @@ export function buildOfflineRemoteNodeIdSet(
 
   if (Array.isArray(memberNodes)) {
     for (const node of memberNodes) {
-      const nid = normalizeNodeId(node.nodeId);
-      if (!isRemoteNodeId(nid) || node.isLocal) continue;
+      const nid = normalizePeerId(node.nodeId);
+      if (!isRemoteNode(nid) || node.isLocal) continue;
       if (node.reachable === false) {
         offline.add(nid);
       }
@@ -598,8 +586,8 @@ export function buildOfflineRemoteNodeIdSet(
 
   if (Array.isArray(workbenchNodes)) {
     for (const node of workbenchNodes) {
-      const nid = normalizeNodeId(node.id ?? node.nodeId);
-      if (!isRemoteNodeId(nid) || node.isLocal) continue;
+      const nid = normalizePeerId(node.id ?? node.nodeId);
+      if (!isRemoteNode(nid) || node.isLocal) continue;
       if (node.status === 'offline' || node.reachable === false) {
         offline.add(nid);
       }
@@ -615,8 +603,8 @@ export function isRemoteNodeOffline(
   offlineRemoteNodeIds: ReadonlySet<string>,
 ): boolean {
   if (offlineRemoteNodeIds.size === 0) return false;
-  const nid = normalizeNodeId(nodeId);
-  return isRemoteNodeId(nid) && offlineRemoteNodeIds.has(nid);
+  const nid = normalizePeerId(nodeId);
+  return isRemoteNode(nid) && offlineRemoteNodeIds.has(nid);
 }
 
 /**
@@ -632,15 +620,15 @@ export function mergeChatNodeStatuses(
 
   if (Array.isArray(memberNodes)) {
     for (const node of memberNodes) {
-      const nid = normalizeNodeId(node.nodeId);
+      const nid = normalizePeerId(node.nodeId);
       byId.set(nid, { ...node, nodeId: nid });
     }
   }
 
   if (Array.isArray(workbenchNodes)) {
     for (const node of workbenchNodes) {
-      const nid = normalizeNodeId(node.id ?? node.nodeId);
-      const isLocal = Boolean(node.isLocal) || nid === LOCAL_NODE_ID;
+      const nid = normalizePeerId(node.id ?? node.nodeId);
+      const isLocal = Boolean(node.isLocal) || isLocalNode(nid);
       const wbOffline = !isLocal && (node.status === 'offline' || node.reachable === false);
       const existing = byId.get(nid);
       if (existing) {

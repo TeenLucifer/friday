@@ -121,7 +121,11 @@ export function createAgentsRouter(service: AgentsService): express.Router {
       launchCwd: typeof body.launchCwd === 'string' ? body.launchCwd : undefined,
     };
     const agent = await service.createAgent(input);
-    response.status(201).json({ agent });
+    const syncOps = service.getLastEmittedSyncOps(agent.id);
+    response.status(201).json({
+      agent,
+      ...(syncOps.length === 1 ? { syncOp: syncOps[0] } : syncOps.length > 1 ? { syncOps } : {}),
+    });
   }));
 
   router.get('/available-providers', asyncHandler(async (_request, response) => {
@@ -130,7 +134,10 @@ export function createAgentsRouter(service: AgentsService): express.Router {
 
   router.get('/:agentId', asyncHandler(async (request, response) => {
     const agentId = String(request.params.agentId);
-    const agent = await service.getAgent(agentId);
+    const ownerPeerId = typeof request.query.nodeId === 'string' && request.query.nodeId.trim()
+      ? request.query.nodeId.trim()
+      : undefined;
+    const agent = await service.getAgent(agentId, ownerPeerId);
     if (!agent) {
       throw new AppError(`Agent "${agentId}" not found`, { code: 'AGENT_NOT_FOUND', statusCode: 404 });
     }
@@ -152,7 +159,11 @@ export function createAgentsRouter(service: AgentsService): express.Router {
       status: body.status as AgentStatus | undefined,
     };
     const agent = await service.updateAgent(String(request.params.agentId), patch);
-    response.json({ agent });
+    const syncOps = service.getLastEmittedSyncOps(agent.id);
+    response.json({
+      agent,
+      ...(syncOps.length === 1 ? { syncOp: syncOps[0] } : syncOps.length > 1 ? { syncOps } : {}),
+    });
   }));
 
   router.post('/:agentId/evolve', asyncHandler(async (request, response) => {

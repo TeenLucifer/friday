@@ -11,7 +11,7 @@ import type { TFunction } from 'i18next';
 
 import type { FileGitDecoration, Project, ProjectSortOrder, WorkspaceFileClipboard, WorkspaceFileMenuTarget, WorkspaceGitStatus } from '@/shared/types';
 import { api } from '@/shared/api';
-import { isRemoteNodeId } from '@/shared/nodeRouting';
+import { isRemoteNode } from '@/shared/nodeRouting';
 import SidebarFileIcon from '@/modules/sidebar/SidebarFileIcon';
 import { useSidebarGitDecorations } from '@/modules/sidebar/hooks/useSidebarGitDecorations';
 import { useFileSystemWatch } from '@/shared/hooks/useFileSystemWatch';
@@ -50,7 +50,7 @@ type SidebarProjectTreeProps = {
   t: TFunction;
 };
 
-const FOLDER_STORAGE_KEY = 'cloudcli.project-tree.expanded';
+const FOLDER_STORAGE_KEY = 'friday.v3.project-tree.expanded';
 
 function splitDirectoryPath(project: Project) {
   const path = (project.fullPath || project.path || project.projectId).replace(/\\/g, '/');
@@ -181,7 +181,7 @@ export default function SidebarProjectTree({ projects, sortOrder = 'name', direc
   const diskChanges = useRef<(paths: string[]) => void>(() => {});
   const invalidateDirectories = useCallback((paths: string[]) => diskChanges.current(paths), []);
   const effectiveWatchPaths = useMemo(
-    () => (isRemoteNodeId(nodeId) ? [] : watchPaths),
+    () => (isRemoteNode(nodeId) ? [] : watchPaths),
     [nodeId, watchPaths],
   );
   useFileSystemWatch(effectiveWatchPaths, invalidateDirectories);

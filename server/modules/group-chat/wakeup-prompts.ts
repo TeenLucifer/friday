@@ -1,3 +1,4 @@
+import { USER_GLOBAL_ID } from '@shared/sync-contract.js';
 import {
   buildAgentParticipantKey,
   buildGroupMemberId,
@@ -5,7 +6,6 @@ import {
   OWNER_DISPLAY_NAME,
   USER_PARTICIPANT_KEY,
 } from '@/modules/group-chat/channel-addressing.js';
-import { LOCAL_NODE_ID } from '@/modules/nodes/index.js';
 import type { GroupChannelParticipant, GroupMessageRecord } from '@/shared/types.js';
 
 export const MAX_WAKEUP_MESSAGE_BODY_CHARS = 3_000;
@@ -194,7 +194,7 @@ const USER_MUST_REPLY_NOTICE =
   '用户亲自发来的消息（哪怕只是 `hello` 或简短问候）务必调用 `send_group_message` 简短回复，切勿沉默';
 
 const STRUCTURED_MENTION_POLICY_NOTICE =
-  '唤醒规则：正文手打 `@名字` 仅作展示、不会触发唤醒！如需点名唤醒成员或通知用户，必须在 `send_group_message` 的 `mentions` 参数传入结构化 ID（`agent:<nodeId>:<agentId>` / `session:<nodeId>:<taskId>:<sessionId>` / `user:local`；项目群全员用 `all`），可从 `list_group_members` 的 `mentionId` 获取。';
+  `唤醒规则：正文手打 \`@名字\` 仅作展示、不会触发唤醒！如需点名唤醒成员或通知用户，必须在 \`send_group_message\` 的 \`mentions\` 参数传入结构化 ID（\`agent:<peerId>:<agentId>\` / \`session:<peerId>:<taskId>:<sessionId>\` / \`${USER_GLOBAL_ID}\`；项目群全员用 \`all\`），可从 \`list_group_members\` 的 \`mentionId\` 获取。`;
 
 /** Formats a compact batch wakeup prompt for `_friday` summarizing unread main-group messages. */
 export function buildOwnerWakeupPrompt(
@@ -203,7 +203,7 @@ export function buildOwnerWakeupPrompt(
 ): string {
   const sessionHint = options?.targetSessionId ? `、sessionId="${options.targetSessionId}"` : '';
   const nowMs = options?.nowMs ?? Date.now();
-  const header = `[总工作群新消息 · 共 ${messages.length} 条] 请审阅以下消息并决定下一步统筹动作（可调用 list_group_members 查看全群在线成员与 mentionId；回复总工作群请调用 send_group_message 且务必带 taskId="_friday"${sessionHint}；如需私下跟进某个任务或具体会话请直接用 send_group_message 指定 toTaskId / toSessionId / toNodeId / toMemberId 发起单聊；仅在需要用户拍板、审批或存在阻塞异常时再在 mentions 传入 "user:local" 或设置 needsUserAttention=true；${STRUCTURED_MENTION_POLICY_NOTICE}${MCP_REPLY_VISIBILITY_NOTICE}）：`;
+  const header = `[总工作群新消息 · 共 ${messages.length} 条] 请审阅以下消息并决定下一步统筹动作（可调用 list_group_members 查看全群在线成员与 mentionId；回复总工作群请调用 send_group_message 且务必带 taskId="_friday"${sessionHint}；如需私下跟进某个任务或具体会话请直接用 send_group_message 指定 toTaskId / toSessionId / toNodeId / toMemberId 发起单聊；仅在需要用户拍板、审批或存在阻塞异常时再在 mentions 传入 "${USER_GLOBAL_ID}" 或设置 needsUserAttention=true；${STRUCTURED_MENTION_POLICY_NOTICE}${MCP_REPLY_VISIBILITY_NOTICE}）：`;
   const bodies = formatBatchMessageSummaryBodies(messages);
   const lines = messages.map((msg, idx) => {
     const body = bodies[idx];
@@ -239,7 +239,7 @@ export function buildDmWakeupPrompt(options: {
   messages: GroupMessageRecord[];
   /** Earlier DM messages omitted before the earliest injected message during cursorless initial wakeup. */
   skippedEarlierCount?: number;
-  /** True when earlier DM history exists before the earliest injected message (enables on-demand `beforeId` hint). */
+  /** True when earlier DM history exists before the earliest injected message (enables on-demand `beforeCursor` hint). */
   hasEarlierHistory?: boolean;
   nowMs?: number;
 }): string {
@@ -258,14 +258,14 @@ export function buildDmWakeupPrompt(options: {
     ? USER_MUST_REPLY_NOTICE
     : '如果只是确认收到且无实质补充或新任务，无需再发客套回复以免造成无效循环对话';
   const header = `[单聊新消息 · 频道 ${channelId} · 共 ${messages.length} 条] 请审阅以下单聊消息并按需处理（如需回复对方请调用 friday-group MCP 的 send_group_message，传入 channelId="${channelId}"、taskId="${targetTaskId}"${sessionHint} 和自然聊天 content；${MCP_REPLY_VISIBILITY_NOTICE}${replyPolicy}）：`;
-  const earliestMessageId = messages[0]?.id;
+  const earliestSortKey = messages[0]?.sortKey;
   const safeSkipped = Number.isFinite(skippedEarlierCount) ? Math.max(0, Math.floor(skippedEarlierCount)) : 0;
   let historyHintLine = '';
-  if (earliestMessageId && earliestMessageId > 0) {
+  if (earliestSortKey) {
     if (safeSkipped > 0) {
-      historyHintLine = `\n上下文提示：本单聊此前另有 ${safeSkipped} 条历史消息未一并注入，如缺上下文请调用 \`friday-group\` MCP 的 \`read_group_messages\`，传入 \`channelId="${channelId}"\`、\`beforeId=${earliestMessageId}\`、\`limit=15\` 按需往前翻看。`;
+      historyHintLine = `\n上下文提示：本单聊此前另有 ${safeSkipped} 条历史消息未一并注入，如缺上下文请调用 \`friday-group\` MCP 的 \`read_group_messages\`，传入 \`channelId="${channelId}"\`、\`beforeCursor="${earliestSortKey}"\`、\`limit=15\` 按需往前翻看。`;
     } else if (hasEarlierHistory) {
-      historyHintLine = `\n上下文提示：如需回顾更早历史对话，可调用 \`friday-group\` MCP 的 \`read_group_messages\`，传入 \`channelId="${channelId}"\`、\`beforeId=${earliestMessageId}\`、\`limit=15\` 按需往前翻看。`;
+      historyHintLine = `\n上下文提示：如需回顾更早历史对话，可调用 \`friday-group\` MCP 的 \`read_group_messages\`，传入 \`channelId="${channelId}"\`、\`beforeCursor="${earliestSortKey}"\`、\`limit=15\` 按需往前翻看。`;
     }
   }
   const bodies = formatBatchMessageSummaryBodies(messages);
@@ -298,7 +298,7 @@ export function buildProjectGroupWakeupPrompt(options: {
   messages: GroupMessageRecord[];
   /** Unread non-system messages between the member's previous read cursor and the earliest triggering message that were intentionally skipped to avoid context bloat. */
   skippedBackgroundCount?: number;
-  /** True when earlier channel history exists before the earliest triggering message (enables on-demand `beforeId` hint even when `skippedBackgroundCount === 0`). */
+  /** True when earlier channel history exists before the earliest triggering message (enables on-demand `beforeCursor` hint even when `skippedBackgroundCount === 0`). */
   hasEarlierHistory?: boolean;
   nowMs?: number;
 }): string {
@@ -335,8 +335,8 @@ export function buildProjectGroupWakeupPrompt(options: {
         memberHintEntries.push(`${participant.label || '用户'}=\`${USER_PARTICIPANT_KEY}\``);
         continue;
       }
-      const structuredId = participant.agentId?.trim()
-        ? buildAgentParticipantKey(participant.nodeId || LOCAL_NODE_ID, participant.agentId.trim())
+      const structuredId = participant.agentId?.trim() && participant.nodeId?.trim()
+        ? buildAgentParticipantKey(participant.nodeId.trim(), participant.agentId.trim())
         : participant.key;
       const displayLabel = participant.label?.trim() || participant.taskId || structuredId;
       memberHintEntries.push(`${displayLabel}=\`${structuredId}\``);
@@ -345,14 +345,14 @@ export function buildProjectGroupWakeupPrompt(options: {
   const participantsLine = memberHintEntries.length > 0
     ? `\n本群成员结构化 ID（写入 \`mentions\` 数组才唤醒，全员用 \`all\`）：${memberHintEntries.join('、')}`
     : '';
-  const earliestTriggerId = messages[0]?.id;
+  const earliestTriggerSortKey = messages[0]?.sortKey;
   const safeSkipped = Number.isFinite(skippedBackgroundCount) ? Math.max(0, Math.floor(skippedBackgroundCount)) : 0;
   let historyHintLine = '';
-  if (earliestTriggerId && earliestTriggerId > 0) {
+  if (earliestTriggerSortKey) {
     if (safeSkipped > 0) {
-      historyHintLine = `\n上下文提示：本群此前另有 ${safeSkipped} 条背景消息未一并注入，如缺上下文请调用 \`friday-group\` MCP 的 \`read_group_messages\`，传入 \`channelId="${channelId}"\`、\`beforeId=${earliestTriggerId}\`、\`limit=15\` 按需往前翻看。`;
+      historyHintLine = `\n上下文提示：本群此前另有 ${safeSkipped} 条背景消息未一并注入，如缺上下文请调用 \`friday-group\` MCP 的 \`read_group_messages\`，传入 \`channelId="${channelId}"\`、\`beforeCursor="${earliestTriggerSortKey}"\`、\`limit=15\` 按需往前翻看。`;
     } else if (hasEarlierHistory) {
-      historyHintLine = `\n上下文提示：如需回顾更早历史讨论，可调用 \`friday-group\` MCP 的 \`read_group_messages\`，传入 \`channelId="${channelId}"\`、\`beforeId=${earliestTriggerId}\`、\`limit=15\` 按需往前翻看。`;
+      historyHintLine = `\n上下文提示：如需回顾更早历史讨论，可调用 \`friday-group\` MCP 的 \`read_group_messages\`，传入 \`channelId="${channelId}"\`、\`beforeCursor="${earliestTriggerSortKey}"\`、\`limit=15\` 按需往前翻看。`;
     }
   }
   const bodies = formatBatchMessageSummaryBodies(messages);
@@ -417,7 +417,7 @@ export function buildProjectOnboardingPrompt(input: ProjectOnboardingWakeupInput
     '请按以下 3 步完成入组准备：',
     '1. 立即通读项目文档，了解项目背景、目标、约束与当前进展；',
     '2. 将关键上下文摘要沉淀写入你自己的 `memory.md`；',
-    `3. 读完后在项目群调用 \`friday-group\` MCP 的 \`send_group_message\`（传入 \`channelId="${input.projectChannelId}"\`、\`taskId="${input.projectId}"\`）发 1-2 句简短报到，确认已入组读完文档、随时待命（禁止发长文，不要在 \`mentions\` 传入 \`user:local\`，不要设置 \`needsUserAttention\`）。`,
+    `3. 读完后在项目群调用 \`friday-group\` MCP 的 \`send_group_message\`（传入 \`channelId="${input.projectChannelId}"\`、\`taskId="${input.projectId}"\`）发 1-2 句简短报到，确认已入组读完文档、随时待命（禁止发长文，不要在 \`mentions\` 传入 \`${USER_GLOBAL_ID}\`，不要设置 \`needsUserAttention\`）。`,
   );
   return lines.join('\n');
 }

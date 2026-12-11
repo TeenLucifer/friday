@@ -87,6 +87,13 @@ export function createTasksRouter(
 
   router.get('/', asyncHandler(async (request, response) => {
     const queryOptions: ListTasksQueryOptions = {};
+    const scopeRaw = typeof request.query.scope === 'string' ? request.query.scope.trim().toLowerCase() : '';
+    if (scopeRaw === 'all' || scopeRaw === 'local') {
+      queryOptions.scope = scopeRaw;
+    }
+    if (typeof request.query.nodeId === 'string' && request.query.nodeId.trim()) {
+      queryOptions.nodeId = request.query.nodeId.trim();
+    }
     const includeArchivedRaw = request.query.includeArchived;
     if (includeArchivedRaw === '1' || includeArchivedRaw === 'true') {
       queryOptions.includeArchived = true;
@@ -150,7 +157,11 @@ export function createTasksRouter(
       goal: typeof body.goal === 'string' ? body.goal : undefined,
     };
     const task = await service.createTask(input);
-    response.status(201).json({ task });
+    const syncOps = service.getLastEmittedSyncOps(task.id);
+    response.status(201).json({
+      task,
+      ...(syncOps.length === 1 ? { syncOp: syncOps[0] } : syncOps.length > 1 ? { syncOps } : {}),
+    });
   }));
 
   router.patch('/:taskId', asyncHandler(async (request, response) => {
@@ -175,7 +186,11 @@ export function createTasksRouter(
       repos: Array.isArray(body.repos) ? (body.repos as string[]) : undefined,
     };
     const task = await service.updateTask(String(request.params.taskId), patch);
-    response.json({ task });
+    const syncOps = service.getLastEmittedSyncOps(task.id);
+    response.json({
+      task,
+      ...(syncOps.length === 1 ? { syncOp: syncOps[0] } : syncOps.length > 1 ? { syncOps } : {}),
+    });
   }));
 
   router.patch('/:taskId/sessions/:sessionId', asyncHandler(async (request, response) => {
@@ -260,7 +275,11 @@ export function createTasksRouter(
       agentNodeId: typeof body.agentNodeId === 'string' ? body.agentNodeId : undefined,
       memberRole: typeof body.memberRole === 'string' ? body.memberRole : undefined,
     });
-    response.status(201).json(result);
+    const syncOps = service.getLastEmittedSyncOps(String(request.params.taskId));
+    response.status(201).json({
+      ...result,
+      ...(syncOps.length === 1 ? { syncOp: syncOps[0] } : syncOps.length > 1 ? { syncOps } : {}),
+    });
   }));
 
   router.delete('/:taskId/members/:agentId', asyncHandler(async (request, response) => {
@@ -277,7 +296,11 @@ export function createTasksRouter(
       String(request.params.agentId),
       agentNodeId,
     );
-    response.json(result);
+    const syncOps = service.getLastEmittedSyncOps(String(request.params.taskId));
+    response.json({
+      ...result,
+      ...(syncOps.length === 1 ? { syncOp: syncOps[0] } : syncOps.length > 1 ? { syncOps } : {}),
+    });
   }));
 
   router.post('/:taskId/close', asyncHandler(async (request, response) => {
@@ -292,7 +315,11 @@ export function createTasksRouter(
     const result = await service.closeTask(String(request.params.taskId), {
       mode: rawMode as TaskCloseMode,
     });
-    response.json(result);
+    const syncOps = service.getLastEmittedSyncOps(String(request.params.taskId));
+    response.json({
+      ...result,
+      ...(syncOps.length === 1 ? { syncOp: syncOps[0] } : syncOps.length > 1 ? { syncOps } : {}),
+    });
   }));
 
   router.post('/:taskId/group-chat', asyncHandler(async (request, response) => {

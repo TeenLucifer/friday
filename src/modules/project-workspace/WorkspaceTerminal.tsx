@@ -3,6 +3,7 @@ import { useTranslation } from 'react-i18next';
 import { Terminal as TerminalIcon } from 'lucide-react';
 
 import { StandaloneShell, type TerminalFileLinkTarget } from '@/modules/standalone-shell';
+import { normalizePeerId } from '@/shared/nodeRouting';
 import type { LLMProvider, Project, ProjectSession } from '@/shared/types';
 import { readSelectedProvider, writeSelectedProvider } from '@/shared/selectedProvider';
 import { resolveSessionProvider } from '@/shared/utils';
@@ -81,7 +82,7 @@ export default function WorkspaceTerminal({
       )}
       <div className="min-h-0 flex-1">
         <StandaloneShell
-          key={`${nodeId ?? 'local'}:${isPlainShell ? `plain:${terminalId}` : session ? `${resolvedSessionProvider ?? ''}:${session.id}` : `${provider}:${terminalId}`}`}
+          key={`${normalizePeerId(nodeId) || 'self'}:${isPlainShell ? `plain:${terminalId}` : session ? `${resolvedSessionProvider ?? ''}:${session.id}` : `${provider}:${terminalId}`}`}
           project={project}
           session={isPlainShell ? null : session}
           terminalId={terminalId}

@@ -3,7 +3,7 @@ import {
   getStoredAuthToken,
   storeAuthToken,
 } from '@/shared/authToken';
-import { normalizeNodeId, normalizePathKey, withNodeApiPrefix } from '@/shared/nodeRouting';
+import { normalizePathKey, normalizePeerId, withNodeApiPrefix } from '@/shared/nodeRouting';
 import { IS_PLATFORM } from '@/shared/utils';
 import type {
   FeishuBridgeConfigPatch,
@@ -271,8 +271,40 @@ export function createApi(fetchFn: FetchImpl = authenticatedFetch) {
       patch('/api/user/preferences', updates),
   },
 
+  sync: {
+    getChanges: (sinceSeq = 0, limit?: number) =>
+      get(`/api/sync/changes${query({ sinceSeq, limit })}`),
+    getWatermarks: () => get('/api/sync/watermarks'),
+    getBlobUrl: (sha256: string) =>
+      `/api/sync/blobs/${encodeURIComponent(sha256.trim().toLowerCase())}`,
+  },
+
   tasks: {
     list: (
+      options?: {
+        scope?: 'all' | 'local';
+        nodeId?: string;
+        includeArchived?: boolean;
+        status?: string;
+        parentId?: string;
+        assigneeAgentId?: string;
+        assigneeNodeId?: string;
+        query?: string;
+      },
+    ) =>
+      get(
+        `/api/tasks${query({
+          scope: options?.scope,
+          nodeId: options?.nodeId,
+          ...(options?.includeArchived ? { includeArchived: '1' } : {}),
+          status: options?.status,
+          parentId: options?.parentId,
+          assigneeAgentId: options?.assigneeAgentId,
+          assigneeNodeId: options?.assigneeNodeId,
+          query: options?.query,
+        })}`,
+      ),
+    listForNode: (
       nodeId?: string,
       options?: { includeArchived?: boolean; status?: string; parentId?: string; query?: string },
     ) =>
@@ -389,14 +421,20 @@ export function createApi(fetchFn: FetchImpl = authenticatedFetch) {
   agents: {
     list: (params?: { scope?: 'all' | 'local'; status?: string; includeArchived?: boolean; nodeId?: string }) =>
       get(
-        withNodeApiPrefix(
-          `/api/agents${query({
-            scope: params?.scope,
-            status: params?.status,
-            includeArchived: params?.includeArchived ? 'true' : undefined,
-          })}`,
-          params?.nodeId,
-        ),
+        params?.scope === 'all' || !params?.nodeId
+          ? `/api/agents${query({
+              scope: params?.scope,
+              status: params?.status,
+              includeArchived: params?.includeArchived ? 'true' : undefined,
+            })}`
+          : withNodeApiPrefix(
+              `/api/agents${query({
+                scope: params?.scope,
+                status: params?.status,
+                includeArchived: params?.includeArchived ? 'true' : undefined,
+              })}`,
+              params.nodeId,
+            ),
       ),
     get: (agentId: string, nodeId?: string) =>
       get(withNodeApiPrefix(`/api/agents/${encodeURIComponent(agentId)}`, nodeId)),
@@ -482,6 +520,8 @@ export function createApi(fetchFn: FetchImpl = authenticatedFetch) {
 
   groupChat: {
     listChannels: () => get('/api/group/channels'),
+    setChannelHidden: (channelId: string, hidden: boolean) =>
+      patch(`/api/group/channels/${encodeURIComponent(channelId)}/hidden`, { hidden }),
     ensureDmChannel: (body: {
       toTaskId?: string;
       toNodeId?: string;
@@ -492,7 +532,13 @@ export function createApi(fetchFn: FetchImpl = authenticatedFetch) {
       post('/api/group/channels/dm', body),
     listMembers: (params?: { scope?: 'all' | 'local'; includeDone?: boolean }) =>
       get(`/api/group/members${query(params ?? {})}`),
-    listMessages: (params?: { channelId?: string; sinceId?: number; beforeId?: number; limit?: number; readerId?: string }) =>
+    listMessages: (params?: {
+      channelId?: string;
+      afterCursor?: string;
+      beforeCursor?: string;
+      limit?: number;
+      readerId?: string;
+    }) =>
       get(`/api/group/messages${query(params ?? {})}`),
     sendMessage: (body: {
       channelId?: string;
@@ -502,23 +548,30 @@ export function createApi(fetchFn: FetchImpl = authenticatedFetch) {
       toMemberId?: string;
       toAgentId?: string;
       content: string;
-      artifacts?: string[];
+      artifacts?: Array<string | { path: string; nodeId?: string; name?: string }>;
+      attachments?: Array<string | { path: string; nodeId?: string; name?: string }>;
       senderType?: 'user' | 'owner' | 'member' | 'system';
       senderName?: string;
+      nodeId?: string;
+      nodeName?: string;
       taskId?: string;
       taskTitle?: string;
       sessionId?: string;
       provider?: string;
       mentions?: string[];
       needsUserAttention?: boolean;
+      msgUid?: string;
     }) => post('/api/group/messages', body),
-    markRead: (body?: { channelId?: string; lastMessageId?: number; readerId?: string }) =>
+    markRead: (body?: { channelId?: string; lastReadSortKey?: string; readerId?: string }) =>
       post('/api/group/read', body ?? {}),
     updateChannelAvatar: (channelId: string, avatar: string) =>
       patch(`/api/group/channels/${encodeURIComponent(channelId)}/avatar`, { avatar }),
     artifactImage: (artifactPath: string, nodeId?: string, options: ApiRequestOptions = {}) =>
       get(
-        `/api/group/artifact-image?path=${encodeURIComponent(artifactPath)}&nodeId=${encodeURIComponent(nodeId?.trim() || 'local')}`,
+        `/api/group/artifact-image${query({
+          path: artifactPath,
+          nodeId: nodeId?.trim() || undefined,
+        })}`,
         options,
       ),
   },
@@ -615,7 +668,7 @@ export async function fetchDeduplicatedGitStatus(
   nodeId?: string,
   options?: { maxAgeMs?: number; statusFetcher?: typeof api.git.status },
 ): Promise<GitStatusResponse | null> {
-  const normalizedNode = normalizeNodeId(nodeId);
+  const normalizedNode = normalizePeerId(nodeId);
   const cacheKey = `${normalizedNode}:${normalizePathKey(repoPath || projectId)}`;
   const maxAgeMs = options?.maxAgeMs ?? DEFAULT_GIT_STATUS_CACHE_MS;
 

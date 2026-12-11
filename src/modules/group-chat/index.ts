@@ -16,6 +16,7 @@ export {
   isImageArtifactPath,
   loadAuthenticatedArtifactImageUrl,
   loadAuthenticatedChatImageUrl,
+  loadAuthenticatedSyncBlobUrl,
 } from '@/modules/group-chat/chatImageAssets';
 export {
   aggregateTaskRoster,
@@ -41,6 +42,7 @@ export type {
   GroupChatDraftsContextValue,
   PendingChatImage,
   SelectedComposerMention,
+  SendNoticeState,
   StartDmTarget,
 } from '@/modules/group-chat/context/GroupChatContext';
 export {
@@ -154,7 +156,7 @@ export {
   resolveStructuredMentionBadge,
   resolveStructuredMentionBadges,
   STRUCTURED_MENTION_TOKEN_REGEX,
-  USER_LOCAL_MENTION_ID,
+  USER_GLOBAL_MENTION_ID,
   type ParsedStructuredMention,
   type ResolvedStructuredMentionBadge,
   type ResolveStructuredMentionContext,

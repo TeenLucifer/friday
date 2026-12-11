@@ -6,7 +6,7 @@ import https from 'node:https';
 import os from 'node:os';
 import path from 'node:path';
 
-import { LOCAL_NODE_ID, type StoredRemoteNode } from '@/modules/nodes/index.js';
+import type { StoredRemoteNode } from '@/modules/nodes/index.js';
 import { listFridayAssetDirectories, resolveFridayDataDir } from '@/shared/data-dir.js';
 import type {
   GroupArtifactInput,
@@ -195,7 +195,7 @@ function fetchRemoteArtifactBytes(node: StoredRemoteNode, remotePath: string): P
       const parsedBase = new URL(node.url);
       const basePath = parsedBase.pathname.replace(/\/+$/, '');
       targetUrl = new URL(
-        `${parsedBase.origin}${basePath}/api/group/artifact-image?path=${encodeURIComponent(remotePath)}&nodeId=${LOCAL_NODE_ID}`,
+        `${parsedBase.origin}${basePath}/api/group/artifact-image?path=${encodeURIComponent(remotePath)}&nodeId=${encodeURIComponent(node.peerId || node.id)}`,
       );
     } catch {
       resolve(null);
@@ -371,7 +371,7 @@ export async function resolveGroupMessageAttachments(
     const explicitNodeId = typeof item === 'string' ? undefined : item.nodeId?.trim() || undefined;
     const explicitName = typeof item === 'string' ? undefined : item.name?.trim() || undefined;
     const targetNodeId = explicitNodeId || defaultNodeId;
-    const isRemoteTarget = Boolean(explicitNodeId && explicitNodeId !== LOCAL_NODE_ID && explicitNodeId !== defaultNodeId);
+    const isRemoteTarget = Boolean(explicitNodeId && explicitNodeId !== defaultNodeId);
 
     const legacyKey = rawPath.toLowerCase();
     if (!seenLegacyKeys.has(legacyKey)) {
@@ -659,9 +659,7 @@ export function ingestSyncedAttachmentsToLocalAssets(
 
   for (const att of attachments) {
     if (att.kind === 'file') {
-      const nextNodeId = attachmentsNormalizedToLocal
-        ? (att.nodeId?.trim() || sourceNodeId)
-        : (att.nodeId === LOCAL_NODE_ID ? sourceNodeId : att.nodeId);
+      const nextNodeId = att.nodeId?.trim() || sourceNodeId;
       result.push({
         ...att,
         nodeId: nextNodeId,
@@ -681,9 +679,7 @@ export function ingestSyncedAttachmentsToLocalAssets(
       && !safeOriginal.includes('..')
       && SUPPORTED_IMAGE_EXTENSIONS.has(safeExt),
     );
-    const normalizedNodeId = attachmentsNormalizedToLocal
-      ? (att.nodeId?.trim() || sourceNodeId)
-      : (att.nodeId && att.nodeId !== LOCAL_NODE_ID ? att.nodeId : sourceNodeId);
+    const normalizedNodeId = att.nodeId?.trim() || sourceNodeId;
 
     const blob = blobByFilename.get(rawFilename) ?? blobByFilename.get(att.filename);
     if (blob) {

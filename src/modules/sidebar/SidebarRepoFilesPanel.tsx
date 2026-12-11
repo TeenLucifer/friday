@@ -3,13 +3,13 @@ import type { TFunction } from 'i18next';
 import { FolderGit2, GitBranch, Loader2, RefreshCw, X } from 'lucide-react';
 
 import { usePaletteOps } from '@/modules/command-palette';
-import { useNodes } from '@/modules/nodes';
+import { isNodeOnline, useNodes } from '@/modules/nodes';
 import SidebarFileIcon from '@/modules/sidebar/SidebarFileIcon';
 import SidebarProjectItem from '@/modules/sidebar/SidebarProjectItem';
 import SidebarProjectTree from '@/modules/sidebar/SidebarProjectTree';
 import { useTasks, type TaskRepoDrawerTarget } from '@/modules/tasks';
 import { api, fetchDeduplicatedGitStatus } from '@/shared/api';
-import { isRemoteNodeId, normalizeNodeId, normalizePathKey } from '@/shared/nodeRouting';
+import { isRemoteNode, normalizePathKey, normalizePeerId } from '@/shared/nodeRouting';
 import type { GitStatusResponse, Project, WorkspaceGitStatus } from '@/shared/types';
 
 type SidebarRepoFilesPanelProps = {
@@ -79,24 +79,24 @@ export default function SidebarRepoFilesPanel({
 }: SidebarRepoFilesPanelProps) {
   const palette = usePaletteOps();
   const nodesContext = useNodes();
-  const { getNodeLabel } = nodesContext;
+  const { selfPeerId, getNodeLabel } = nodesContext;
   const { getNodeSnapshot, workbenchRoot, workspaceActions } = useTasks();
-  const targetNodeId = normalizeNodeId(target.nodeId);
-  const isRemoteTarget = isRemoteNodeId(targetNodeId);
+  const targetNodeId = normalizePeerId(target.nodeId, selfPeerId);
+  const isRemoteTarget = isRemoteNode(targetNodeId, selfPeerId);
   const remoteSnapshot = isRemoteTarget ? getNodeSnapshot?.(targetNodeId) : undefined;
   const isTargetNodeOnline = useMemo(() => {
     if (!isRemoteTarget) return true;
     const nodesList = Array.isArray(nodesContext.nodes) ? nodesContext.nodes : [];
-    const matched = nodesList.find((item) => normalizeNodeId(item.id) === targetNodeId);
+    const matched = nodesList.find((item) => normalizePeerId(item.id, selfPeerId) === targetNodeId);
     if (matched) {
-      return Boolean(matched.isLocal || matched.status === 'online');
+      return isNodeOnline(matched);
     }
     if (Array.isArray(nodesContext.onlineNodes) && nodesList.length > 0) {
-      return nodesContext.onlineNodes.some((item) => normalizeNodeId(item.id) === targetNodeId);
+      return nodesContext.onlineNodes.some((item) => normalizePeerId(item.id, selfPeerId) === targetNodeId);
     }
     if (remoteSnapshot?.isOffline) return false;
     return true;
-  }, [isRemoteTarget, nodesContext.nodes, nodesContext.onlineNodes, remoteSnapshot?.isOffline, targetNodeId]);
+  }, [isRemoteTarget, nodesContext.nodes, nodesContext.onlineNodes, remoteSnapshot?.isOffline, selfPeerId, targetNodeId]);
   const isTargetNodeKnownOffline =
     isRemoteTarget
     && !nodesContext.isLoading

@@ -140,7 +140,7 @@ export function assertCoordinatorCaller(
   const localAgents = agentsService.repository.listAgents({ includeArchived: true });
   const matched = localAgents.find((agent) => {
     if (agent.status !== 'active') return false;
-    const isLocalNode = (agent.nodeId?.trim() || 'local') === 'local';
+    const isLocalNode = agent.nodeId?.trim() === agentsService.nodeId;
     if (!isLocalNode) return false;
     const isCoordinator = isCoordinatorAgentId(agent.id, {
       role: agent.role,
@@ -760,7 +760,7 @@ export function createAgentsMcpServer(deps: AgentsMcpDependencies): McpServer {
       inputSchema: {
         taskId: z.string().min(1).describe('Target project/task ID.'),
         agentId: z.string().min(1).describe('Agent ID from `list_agents`.'),
-        agentNodeId: z.string().optional().describe('Optional owning node ID of the Agent (default `"local"`).'),
+        agentNodeId: z.string().optional().describe('Optional owning peerId of the Agent (defaults to this node\'s canonical peerId).'),
         memberRole: z
           .string()
           .optional()
@@ -809,7 +809,7 @@ export function createAgentsMcpServer(deps: AgentsMcpDependencies): McpServer {
         agentNodeId: z
           .string()
           .optional()
-          .describe('Optional node ID owning the agent (e.g. "local" or remote node ID) to disambiguate same-ID agents across machines.'),
+          .describe('Optional owning peerId of the agent (defaults to this node\'s canonical peerId) to disambiguate same-ID agents across machines.'),
       },
     },
     async (args) => {

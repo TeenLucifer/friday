@@ -1,11 +1,12 @@
 import { act, fireEvent, render, screen } from '@testing-library/react';
 import { useEffect, useState } from 'react';
 import type { ReactNode } from 'react';
-import { expect, test, vi } from 'vitest';
+import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 
 import { PaletteOpsProvider, usePaletteOps } from '@/modules/command-palette';
 import WorkspaceMain from '@/modules/project-workspace/WorkspaceMain';
 import { api } from '@/shared/api';
+import { setCurrentSelfPeerId } from '@/shared/nodeRouting';
 import type { CodeEditorFile, Project, ProjectSession } from '@/shared/types';
 
 const lifecycle = vi.hoisted(() => ({
@@ -58,14 +59,22 @@ const lifecycle = vi.hoisted(() => ({
 vi.mock('@/shared/context/ThemeContext', () => ({ useTheme: () => ({ isDarkMode: true }) }));
 vi.mock('@/modules/nodes', () => ({
   NodePillSwitcher: () => null,
+  isNodeOnline: (node: { isLocal?: boolean; status?: string }) => Boolean(node?.isLocal || node?.status === 'online'),
   useNodes: () => ({
+    selfPeerId: 'local',
     nodes: [
+      { id: 'local', name: '本机', displayName: '本机', status: 'online', isLocal: true },
+      { id: 'node-win', name: 'Win工作机', displayName: 'Win工作机', status: 'online', isLocal: false },
+    ],
+    onlineNodes: [
       { id: 'local', name: '本机', displayName: '本机', status: 'online', isLocal: true },
       { id: 'node-win', name: 'Win工作机', displayName: 'Win工作机', status: 'online', isLocal: false },
     ],
     activeNodeId: 'local',
     activeNode: { id: 'local', name: '本机', displayName: '本机', status: 'online', isLocal: true },
     setActiveNodeId: vi.fn(),
+    isLocalNodeId: (nodeId?: string | null) => !nodeId || nodeId === 'local',
+    isNodeOffline: () => false,
     isLoading: false,
     refreshNodes: vi.fn(),
     getSelfPairingInfo: vi.fn(),
@@ -234,6 +243,14 @@ vi.mock('dockview-react', () => {
 
 const terminalProject: Project = { projectId: 'workbench', path: 'D:/workbench', fullPath: 'D:/workbench', displayName: 'Workbench' };
 const fileProject: Project = { projectId: 'agent', path: 'D:/projects/agent', fullPath: 'D:/projects/agent', displayName: 'agent' };
+
+beforeEach(() => {
+  setCurrentSelfPeerId('local');
+});
+
+afterEach(() => {
+  setCurrentSelfPeerId('');
+});
 
 function OpenFile() {
   const palette = usePaletteOps();

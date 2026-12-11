@@ -3,7 +3,7 @@ import { useTranslation } from 'react-i18next';
 import JSZip from 'jszip';
 
 import { api } from '@/shared/api';
-import { normalizeNodeId } from '@/shared/nodeRouting';
+import { normalizePeerId } from '@/shared/nodeRouting';
 import type { FileTreeNode,Project } from '@/shared/types';
 import { copyTextToClipboard, downloadBlob } from '@/shared/utils';
 
@@ -169,7 +169,7 @@ export function useFileTreeOperations({
         window.dispatchEvent(
           new CustomEvent<WorkbenchFileRenamedDetail>(WORKBENCH_FILE_RENAMED_EVENT, {
             detail: {
-              nodeId: normalizeNodeId(nodeId),
+              nodeId: normalizePeerId(nodeId),
               oldPath: renamingItem.path,
               newPath,
               newName: renameValue,

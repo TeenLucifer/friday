@@ -6,11 +6,14 @@ import { useNodes } from '@/modules/nodes';
 import { api, publishAgentsSnapshot, readApiJson } from '@/shared/api';
 import { useBusySessionIdSetOptional } from '@/shared/context/SessionProtectionContext';
 import {
-  isRemoteNodeId,
-  LOCAL_NODE_ID,
-  normalizeNodeId,
-  toTargetNodePerspective,
+  FRIDAY_NODE_UNPAIRED_EVENT,
+  FRIDAY_NODES_UPDATED_EVENT,
+  FRIDAY_SYNC_DELTA_EVENT,
+  isLocalNode,
+  isRemoteNode,
+  normalizePeerId,
 } from '@/shared/nodeRouting';
+import type { SyncDeltaEvent } from '@/shared/types';
 import { IS_PLATFORM } from '@/shared/utils';
 import {
   getProjectMemberKey,
@@ -117,20 +120,20 @@ function deriveMembersMapFromAgents(agents: AgentRecord[]): Record<string, Proje
     for (const proj of agent.projects ?? []) {
       const key = getProjectMemberKey(proj.projectId, proj.projectNodeId);
       const list = grouped[key] ?? [];
-      if (list.some((item) => item.agentId === agent.id && normalizeNodeId(item.agentNodeId) === normalizeNodeId(agent.nodeId))) {
+      if (list.some((item) => item.agentId === agent.id && normalizePeerId(item.agentNodeId) === normalizePeerId(agent.nodeId))) {
         continue;
       }
       list.push({
-        projectNodeId: normalizeNodeId(proj.projectNodeId),
+        projectNodeId: normalizePeerId(proj.projectNodeId),
         projectId: proj.projectId,
         agentId: agent.id,
-        agentNodeId: normalizeNodeId(agent.nodeId),
+        agentNodeId: normalizePeerId(agent.nodeId),
         memberRole: proj.memberRole,
         joinedAt: proj.joinedAt,
         unboundAt: null,
         agent: {
           id: agent.id,
-          nodeId: normalizeNodeId(agent.nodeId),
+          nodeId: normalizePeerId(agent.nodeId),
           name: agent.name,
           role: agent.role,
           provider: agent.provider,
@@ -160,13 +163,13 @@ function hydrateMemberWithLiveAgent(
   member: ProjectMemberRecord,
   agentsByKey: Map<string, AgentRecord>,
 ): ProjectMemberRecord {
-  const liveAgent = agentsByKey.get(`${normalizeNodeId(member.agentNodeId)}:${member.agentId}`);
+  const liveAgent = agentsByKey.get(`${normalizePeerId(member.agentNodeId)}:${member.agentId}`);
   if (!liveAgent) return member;
   return {
     ...member,
     agent: {
       id: liveAgent.id,
-      nodeId: normalizeNodeId(liveAgent.nodeId),
+      nodeId: normalizePeerId(liveAgent.nodeId),
       name: liveAgent.name,
       role: liveAgent.role,
       provider: liveAgent.provider,
@@ -181,21 +184,22 @@ function hydrateMemberWithLiveAgent(
   };
 }
 
-/** Mounted by ProjectWorkspaceRoute to manage FRIDAY 2.0 persistent team Agents and bidirectional project memberships. */
+/** Mounted by ProjectWorkspaceRoute to manage FRIDAY v3 local-first team Agents and bidirectional project memberships. */
 export function AgentsProvider({ children }: { children: ReactNode }) {
   const { isLoading: isAuthLoading, user } = useAuth();
   const hasAuthenticatedUser = Boolean(user);
   const busySessionIds = useBusySessionIdSetOptional();
   const nodesContext = useNodes();
+  const selfPeerId = nodesContext?.selfPeerId ?? '';
   const isNodesLoading = Boolean(nodesContext?.isLoading);
   const onlineNodeIds = useMemo(() => {
     const source = Array.isArray(nodesContext?.onlineNodes)
       ? nodesContext.onlineNodes
       : Array.isArray(nodesContext?.nodes)
-        ? nodesContext.nodes.filter((node) => Boolean(node.isLocal || normalizeNodeId(node.id) === LOCAL_NODE_ID || node.status === 'online'))
+        ? nodesContext.nodes.filter((node) => Boolean(node.isLocal || isLocalNode(node.id, selfPeerId) || node.status === 'online'))
         : [];
-    return Array.from(new Set(source.map((node) => normalizeNodeId(node.id)))).sort();
-  }, [nodesContext?.nodes, nodesContext?.onlineNodes]);
+    return Array.from(new Set(source.map((node) => normalizePeerId(node.id, selfPeerId)).filter(Boolean))).sort();
+  }, [nodesContext?.nodes, nodesContext?.onlineNodes, selfPeerId]);
   const onlineNodeKey = onlineNodeIds.join('|');
 
   const [rawAgents, setRawAgents] = useState<AgentRecord[]>([]);
@@ -322,8 +326,8 @@ export function AgentsProvider({ children }: { children: ReactNode }) {
         didCheckInitialMissingRemoteRef.current = true;
         const missingRemote = onlineNodeIds.some(
           (nodeId) =>
-            nodeId !== LOCAL_NODE_ID
-            && !rawAgentsRef.current.some((agent) => normalizeNodeId(agent.nodeId) === nodeId),
+            !isLocalNode(nodeId, selfPeerId)
+            && !rawAgentsRef.current.some((agent) => normalizePeerId(agent.nodeId, selfPeerId) === nodeId),
         );
         if (missingRemote) {
           void refreshAgents();
@@ -343,8 +347,8 @@ export function AgentsProvider({ children }: { children: ReactNode }) {
       didCheckInitialMissingRemoteRef.current = true;
       const missingRemote = onlineNodeIds.some(
         (nodeId) =>
-          nodeId !== LOCAL_NODE_ID
-          && !rawAgentsRef.current.some((agent) => normalizeNodeId(agent.nodeId) === nodeId),
+          !isLocalNode(nodeId, selfPeerId)
+          && !rawAgentsRef.current.some((agent) => normalizePeerId(agent.nodeId, selfPeerId) === nodeId),
       );
       if (missingRemote) {
         void refreshAgents();
@@ -358,12 +362,52 @@ export function AgentsProvider({ children }: { children: ReactNode }) {
     onlineNodeIds,
     onlineNodeKey,
     refreshAgents,
+    selfPeerId,
   ]);
 
-  // Auto-refresh team roster when WorkspaceMain binds a newly booted CLI sessionId onto an agent.
+  // Auto-refresh team roster from local mirror on sync_delta, nodes_updated, unpair, and progression events.
   useEffect(() => {
     if (typeof window === 'undefined') return undefined;
     const handleAgentsChanged = () => {
+      if (!IS_PLATFORM && (isAuthLoading || !hasAuthenticatedUser)) return;
+      void refreshAgents();
+    };
+    const handleSyncDelta = (event: Event) => {
+      if (!IS_PLATFORM && (isAuthLoading || !hasAuthenticatedUser)) return;
+      const detail = (event as CustomEvent<Partial<SyncDeltaEvent>>).detail;
+      const domains = Array.isArray(detail?.domains) ? detail.domains : [];
+      if (
+        domains.length === 0
+        || domains.includes('agent')
+        || domains.includes('node')
+        || domains.includes('task_member')
+      ) {
+        void refreshAgents();
+      }
+    };
+    const handleNodesUpdated = () => {
+      if (!IS_PLATFORM && (isAuthLoading || !hasAuthenticatedUser)) return;
+      void refreshAgents();
+    };
+    const handleNodeUnpaired = (event: Event) => {
+      const detail = (event as CustomEvent<{ nodeId?: string; peerId?: string }>).detail;
+      const unpairedPeerId = normalizePeerId(detail?.peerId ?? detail?.nodeId, selfPeerId);
+      if (unpairedPeerId && mountedRef.current) {
+        setRawAgents((prev) => {
+          const next = prev.filter((agent) => normalizePeerId(agent.nodeId, selfPeerId) !== unpairedPeerId);
+          publishAgentsSnapshot(next);
+          return next;
+        });
+        setExplicitMembersByKey((prev) => {
+          const next: Record<string, ProjectMemberRecord[]> = {};
+          for (const [key, list] of Object.entries(prev)) {
+            if (!key.startsWith(`${unpairedPeerId}:`)) {
+              next[key] = list.filter((m) => normalizePeerId(m.agentNodeId, selfPeerId) !== unpairedPeerId);
+            }
+          }
+          return next;
+        });
+      }
       if (!IS_PLATFORM && (isAuthLoading || !hasAuthenticatedUser)) return;
       void refreshAgents();
     };
@@ -376,10 +420,10 @@ export function AgentsProvider({ children }: { children: ReactNode }) {
       const detail = (event as CustomEvent<AgentProgressionUpdatedEventDetail>).detail;
       const targetAgentId = typeof detail?.agentId === 'string' ? detail.agentId.trim() : '';
       if (!targetAgentId) return;
-      const targetNodeId = normalizeNodeId(detail.nodeId);
+      const targetNodeId = normalizePeerId(detail.nodeId, selfPeerId);
 
       const idx = rawAgentsRef.current.findIndex(
-        (agent) => normalizeNodeId(agent.nodeId) === targetNodeId && agent.id === targetAgentId,
+        (agent) => normalizePeerId(agent.nodeId, selfPeerId) === targetNodeId && agent.id === targetAgentId,
       );
       if (idx < 0) {
         if (!IS_PLATFORM && (isAuthLoading || !hasAuthenticatedUser)) return;
@@ -412,42 +456,55 @@ export function AgentsProvider({ children }: { children: ReactNode }) {
     };
     window.addEventListener('friday:agents-changed', handleAgentsChanged);
     window.addEventListener('friday:agents-updated', handleAgentsChanged);
+    window.addEventListener(FRIDAY_SYNC_DELTA_EVENT, handleSyncDelta);
+    window.addEventListener(FRIDAY_NODES_UPDATED_EVENT, handleNodesUpdated);
+    window.addEventListener(FRIDAY_NODE_UNPAIRED_EVENT, handleNodeUnpaired);
     window.addEventListener('friday:agent-templates-changed', handleTemplatesChanged);
     window.addEventListener('friday:agent-progression-updated', handleProgressionUpdated);
     return () => {
       window.removeEventListener('friday:agents-changed', handleAgentsChanged);
       window.removeEventListener('friday:agents-updated', handleAgentsChanged);
+      window.removeEventListener(FRIDAY_SYNC_DELTA_EVENT, handleSyncDelta);
+      window.removeEventListener(FRIDAY_NODES_UPDATED_EVENT, handleNodesUpdated);
+      window.removeEventListener(FRIDAY_NODE_UNPAIRED_EVENT, handleNodeUnpaired);
       window.removeEventListener('friday:agent-templates-changed', handleTemplatesChanged);
       window.removeEventListener('friday:agent-progression-updated', handleProgressionUpdated);
     };
-  }, [hasAuthenticatedUser, isAuthLoading, refreshAgents, refreshTemplates]);
+  }, [hasAuthenticatedUser, isAuthLoading, refreshAgents, refreshTemplates, selfPeerId]);
 
   const offlineRemoteNodeIds = useMemo(() => {
     const set = new Set<string>();
     for (const node of nodesContext?.nodes ?? []) {
-      const nid = normalizeNodeId(node.id);
-      if (isRemoteNodeId(nid) && !node.isLocal && node.status !== 'online') {
+      const nid = normalizePeerId(node.id, selfPeerId);
+      if (isRemoteNode(nid, selfPeerId) && !node.isLocal && node.status !== 'online') {
         set.add(nid);
       }
     }
     return set;
-  }, [nodesContext?.nodes]);
+  }, [nodesContext?.nodes, selfPeerId]);
 
-  const onlineAgents = useMemo<AgentRecord[]>(() => {
-    if (offlineRemoteNodeIds.size === 0 || rawAgents.length === 0) {
-      return rawAgents;
-    }
-    return rawAgents.filter((agent) => !offlineRemoteNodeIds.has(normalizeNodeId(agent.nodeId)));
-  }, [offlineRemoteNodeIds, rawAgents]);
-
-  // Overlay live local busySessionIds onto local agents in 0ms for instant avatar presence feedback.
+  // v3.0.0 Local-First: Keep ALL paired agents (including offline remote peers) in the mirror roster so
+  // Team, Pokédex, and AgentDetailDrawer never drop offline peers; zero out ephemeral live state
+  // (`alive`/`busy`/`ptyState`) in 0ms on disconnect while preserving persistent profile/avatar/level/EXP.
   const agents = useMemo<AgentRecord[]>(() => {
-    if (!busySessionIds || busySessionIds.size === 0 || onlineAgents.length === 0) {
-      return onlineAgents;
-    }
+    if (rawAgents.length === 0) return rawAgents;
     let changed = false;
-    const next = onlineAgents.map((agent) => {
-      if (!isRemoteNodeId(agent.nodeId) && agent.sessionId && busySessionIds.has(agent.sessionId)) {
+    const next = rawAgents.map((agent) => {
+      const nid = normalizePeerId(agent.nodeId, selfPeerId);
+      if (offlineRemoteNodeIds.has(nid)) {
+        if (!agent.alive && !agent.busy && (agent.ptyState === 'exited' || !agent.ptyState)) {
+          return agent;
+        }
+        changed = true;
+        return { ...agent, alive: false, busy: false, ptyState: 'exited' as const };
+      }
+      if (
+        busySessionIds
+        && busySessionIds.size > 0
+        && isLocalNode(nid, selfPeerId)
+        && agent.sessionId
+        && busySessionIds.has(agent.sessionId)
+      ) {
         if (agent.alive && agent.busy && agent.ptyState === 'running') {
           return agent;
         }
@@ -456,8 +513,8 @@ export function AgentsProvider({ children }: { children: ReactNode }) {
       }
       return agent;
     });
-    return changed ? next : onlineAgents;
-  }, [busySessionIds, onlineAgents]);
+    return changed ? next : rawAgents;
+  }, [busySessionIds, offlineRemoteNodeIds, rawAgents, selfPeerId]);
 
   const membersByProjectKey = useMemo<Record<string, ProjectMemberRecord[]>>(() => {
     const derived = deriveMembersMapFromAgents(agents);
@@ -465,7 +522,7 @@ export function AgentsProvider({ children }: { children: ReactNode }) {
     if (explicitEntries.length === 0) return derived;
 
     const agentsByKey = new Map<string, AgentRecord>(
-      agents.map((agent) => [`${normalizeNodeId(agent.nodeId)}:${agent.id}`, agent]),
+      agents.map((agent) => [`${normalizePeerId(agent.nodeId, selfPeerId)}:${agent.id}`, agent]),
     );
     const merged: Record<string, ProjectMemberRecord[]> = { ...derived };
     for (const [key, list] of explicitEntries) {
@@ -479,29 +536,29 @@ export function AgentsProvider({ children }: { children: ReactNode }) {
         });
     }
     return merged;
-  }, [agents, explicitMembersByKey]);
+  }, [agents, explicitMembersByKey, selfPeerId]);
 
   const getProjectMembers = useCallback(
     (projectId: string, projectNodeId?: string | null): ProjectMemberRecord[] => {
-      const key = getProjectMemberKey(projectId, projectNodeId);
+      const key = getProjectMemberKey(projectId, normalizePeerId(projectNodeId, selfPeerId));
       return membersByProjectKey[key] ?? EMPTY_MEMBERS;
     },
-    [membersByProjectKey],
+    [membersByProjectKey, selfPeerId],
   );
 
   const createAgent = useCallback(
     async (input: CreateAgentInput, nodeId?: string): Promise<AgentRecord> => {
-      const targetNode = normalizeNodeId(nodeId ?? LOCAL_NODE_ID);
+      const targetNode = normalizePeerId(nodeId, selfPeerId);
       const outboundInitialProjects = input.initialProjects?.map((proj) => ({
         ...proj,
-        projectNodeId: toTargetNodePerspective(proj.projectNodeId ?? LOCAL_NODE_ID, targetNode),
+        projectNodeId: normalizePeerId(proj.projectNodeId, selfPeerId),
       }));
       const outboundInput = outboundInitialProjects
         ? { ...input, initialProjects: outboundInitialProjects }
         : input;
       const response = await api.agents.create(
         outboundInput as Parameters<typeof api.agents.create>[0],
-        targetNode === LOCAL_NODE_ID ? undefined : targetNode,
+        isLocalNode(targetNode, selfPeerId) ? undefined : targetNode,
       );
       const payload = await readApiJson<AgentSingleResponse & Partial<AgentRecord>>(response);
       const created = normalizeRemoteAgentRecord(
@@ -511,18 +568,17 @@ export function AgentsProvider({ children }: { children: ReactNode }) {
       if (mountedRef.current && created?.id) {
         setRawAgents((prev) => {
           const exists = prev.some(
-            (item) => item.id === created.id && normalizeNodeId(item.nodeId) === normalizeNodeId(created.nodeId),
+            (item) => item.id === created.id && normalizePeerId(item.nodeId, selfPeerId) === normalizePeerId(created.nodeId, selfPeerId),
           );
           if (exists) {
             return prev.map((item) =>
-              item.id === created.id && normalizeNodeId(item.nodeId) === normalizeNodeId(created.nodeId)
+              item.id === created.id && normalizePeerId(item.nodeId, selfPeerId) === normalizePeerId(created.nodeId, selfPeerId)
                 ? { ...item, ...created, nodeId: targetNode, nodeName: created.nodeName || item.nodeName }
                 : item,
             );
           }
           return [...prev, created];
         });
-        // Clear explicit overrides on initially bound projects so derived projects reflect the new member immediately.
         if (input.initialProjects && input.initialProjects.length > 0) {
           setExplicitMembersByKey((prev) => {
             const next = { ...prev };
@@ -537,16 +593,16 @@ export function AgentsProvider({ children }: { children: ReactNode }) {
       void refreshTemplates();
       return created;
     },
-    [refreshAgents, refreshTemplates],
+    [refreshAgents, refreshTemplates, selfPeerId],
   );
 
   const updateAgent = useCallback(
     async (agentId: string, patch: UpdateAgentInput, nodeId?: string): Promise<AgentRecord> => {
-      const targetNode = normalizeNodeId(nodeId ?? LOCAL_NODE_ID);
+      const targetNode = normalizePeerId(nodeId, selfPeerId);
       const response = await api.agents.update(
         agentId,
         patch as Parameters<typeof api.agents.update>[1],
-        targetNode === LOCAL_NODE_ID ? undefined : targetNode,
+        isLocalNode(targetNode, selfPeerId) ? undefined : targetNode,
       );
       const payload = await readApiJson<AgentSingleResponse & Partial<AgentRecord>>(response);
       const updated = normalizeRemoteAgentRecord(
@@ -556,7 +612,7 @@ export function AgentsProvider({ children }: { children: ReactNode }) {
       if (mountedRef.current && updated?.id) {
         setRawAgents((prev) => {
           const next = prev.map((item) =>
-            item.id === updated.id && normalizeNodeId(item.nodeId) === normalizeNodeId(updated.nodeId)
+            item.id === updated.id && normalizePeerId(item.nodeId, selfPeerId) === normalizePeerId(updated.nodeId, selfPeerId)
               ? { ...item, ...updated, nodeId: targetNode, nodeName: updated.nodeName || item.nodeName }
               : item,
           );
@@ -566,15 +622,15 @@ export function AgentsProvider({ children }: { children: ReactNode }) {
       }
       return updated;
     },
-    [],
+    [selfPeerId],
   );
 
   const resetAgentSession = useCallback(
     async (agentId: string, nodeId?: string): Promise<AgentRecord> => {
-      const targetNode = normalizeNodeId(nodeId ?? LOCAL_NODE_ID);
+      const targetNode = normalizePeerId(nodeId, selfPeerId);
       const response = await api.agents.resetSession(
         agentId,
-        targetNode === LOCAL_NODE_ID ? undefined : targetNode,
+        isLocalNode(targetNode, selfPeerId) ? undefined : targetNode,
       );
       const payload = await readApiJson<AgentSingleResponse & Partial<AgentRecord>>(response);
       const updated = normalizeRemoteAgentRecord(
@@ -584,7 +640,7 @@ export function AgentsProvider({ children }: { children: ReactNode }) {
       if (mountedRef.current && updated?.id) {
         setRawAgents((prev) => {
           const next = prev.map((item) =>
-            item.id === updated.id && normalizeNodeId(item.nodeId) === normalizeNodeId(updated.nodeId)
+            item.id === updated.id && normalizePeerId(item.nodeId, selfPeerId) === normalizePeerId(updated.nodeId, selfPeerId)
               ? {
                   ...item,
                   ...updated,
@@ -603,21 +659,21 @@ export function AgentsProvider({ children }: { children: ReactNode }) {
       await refreshAgents();
       return updated;
     },
-    [refreshAgents],
+    [refreshAgents, selfPeerId],
   );
 
   const deleteAgent = useCallback(
     async (agentId: string, nodeId?: string): Promise<void> => {
-      const targetNode = normalizeNodeId(nodeId ?? LOCAL_NODE_ID);
+      const targetNode = normalizePeerId(nodeId, selfPeerId);
       const response = await api.agents.delete(
         agentId,
-        targetNode === LOCAL_NODE_ID ? undefined : targetNode,
+        isLocalNode(targetNode, selfPeerId) ? undefined : targetNode,
       );
       await readApiJson<{ ok?: boolean; agentId?: string }>(response);
       if (mountedRef.current) {
         setRawAgents((prev) => {
           const next = prev.filter(
-            (item) => !(item.id === agentId && normalizeNodeId(item.nodeId) === targetNode),
+            (item) => !(item.id === agentId && normalizePeerId(item.nodeId, selfPeerId) === targetNode),
           );
           publishAgentsSnapshot(next);
           return next;
@@ -625,16 +681,16 @@ export function AgentsProvider({ children }: { children: ReactNode }) {
       }
       await refreshAgents();
     },
-    [refreshAgents],
+    [refreshAgents, selfPeerId],
   );
 
   const toggleEverstone = useCallback(
     async (agentId: string, everstone: boolean, nodeId?: string): Promise<AgentRecord> => {
-      const targetNode = normalizeNodeId(nodeId ?? LOCAL_NODE_ID);
+      const targetNode = normalizePeerId(nodeId, selfPeerId);
       const response = await api.agents.update(
         agentId,
         { everstone },
-        targetNode === LOCAL_NODE_ID ? undefined : targetNode,
+        isLocalNode(targetNode, selfPeerId) ? undefined : targetNode,
       );
       const payload = await readApiJson<AgentSingleResponse & Partial<AgentRecord>>(response);
       const updated = normalizeRemoteAgentRecord(
@@ -644,7 +700,7 @@ export function AgentsProvider({ children }: { children: ReactNode }) {
       if (mountedRef.current && updated?.id) {
         setRawAgents((prev) => {
           const next = prev.map((item) =>
-            item.id === updated.id && normalizeNodeId(item.nodeId) === normalizeNodeId(updated.nodeId)
+            item.id === updated.id && normalizePeerId(item.nodeId, selfPeerId) === normalizePeerId(updated.nodeId, selfPeerId)
               ? { ...item, ...updated, nodeId: targetNode, nodeName: updated.nodeName || item.nodeName }
               : item,
           );
@@ -654,7 +710,7 @@ export function AgentsProvider({ children }: { children: ReactNode }) {
       }
       return updated;
     },
-    [],
+    [selfPeerId],
   );
 
   const evolveAgent = useCallback(
@@ -663,11 +719,11 @@ export function AgentsProvider({ children }: { children: ReactNode }) {
       targetPokemonId?: number,
       nodeId?: string,
     ): Promise<EvolveAgentResult> => {
-      const targetNode = normalizeNodeId(nodeId ?? LOCAL_NODE_ID);
+      const targetNode = normalizePeerId(nodeId, selfPeerId);
       const response = await api.agents.evolve(
         agentId,
         typeof targetPokemonId === 'number' ? { targetPokemonId } : {},
-        targetNode === LOCAL_NODE_ID ? undefined : targetNode,
+        isLocalNode(targetNode, selfPeerId) ? undefined : targetNode,
       );
       const rawResult = await readApiJson<EvolveAgentResult>(response);
       const normalizedAgent = rawResult?.agent
@@ -680,7 +736,7 @@ export function AgentsProvider({ children }: { children: ReactNode }) {
         setRawAgents((prev) => {
           const next = prev.map((item) =>
             item.id === result.agent.id
-            && normalizeNodeId(item.nodeId) === normalizeNodeId(result.agent.nodeId)
+            && normalizePeerId(item.nodeId, selfPeerId) === normalizePeerId(result.agent.nodeId, selfPeerId)
               ? {
                   ...item,
                   ...result.agent,
@@ -694,7 +750,6 @@ export function AgentsProvider({ children }: { children: ReactNode }) {
         });
       }
       if (typeof window !== 'undefined') {
-        // Dispatching `friday:agents-changed` notifies both GroupChatContext and this provider's listener once.
         window.dispatchEvent(
           new CustomEvent('friday:agents-changed', {
             detail: { agentId, nodeId: targetNode },
@@ -705,7 +760,7 @@ export function AgentsProvider({ children }: { children: ReactNode }) {
       }
       return result;
     },
-    [refreshAgents],
+    [refreshAgents, selfPeerId],
   );
 
   const membersByProjectKeyRef = useRef<Record<string, ProjectMemberRecord[]>>(membersByProjectKey);
@@ -719,44 +774,51 @@ export function AgentsProvider({ children }: { children: ReactNode }) {
       const trimmedOld = oldRole.trim();
       const trimmedNew = newRole.trim();
       if (!trimmedOld || !trimmedNew || trimmedOld === trimmedNew) return;
-      const targets = rawAgentsRef.current.filter(
-        (agent) => (agent.role.trim() || '其他') === trimmedOld,
-      );
+      const isTargetNodeOffline = (nodeId: string): boolean =>
+        offlineRemoteNodeIds.has(nodeId) || Boolean(nodesContext?.isNodeOffline?.(nodeId));
+      const targets = rawAgentsRef.current.filter((agent) => {
+        if ((agent.role.trim() || '其他') !== trimmedOld) return false;
+        const targetNode = normalizePeerId(agent.nodeId, selfPeerId);
+        return !isTargetNodeOffline(targetNode);
+      });
       if (targets.length === 0) return;
+
+      const updatedTargetKeys = new Set(
+        targets.map((agent) => `${normalizePeerId(agent.nodeId, selfPeerId)}:${agent.id}`),
+      );
 
       await Promise.allSettled(
         targets.map((agent) => {
-          const targetNode = normalizeNodeId(agent.nodeId);
+          const targetNode = normalizePeerId(agent.nodeId, selfPeerId);
           return api.agents.update(
             agent.id,
             { role: trimmedNew },
-            targetNode === LOCAL_NODE_ID ? undefined : targetNode,
+            isLocalNode(targetNode, selfPeerId) ? undefined : targetNode,
           );
         }),
       );
       if (mountedRef.current) {
         setRawAgents((prev) =>
-          prev.map((agent) =>
-            (agent.role.trim() || '其他') === trimmedOld
-              ? { ...agent, role: trimmedNew }
-              : agent,
-          ),
+          prev.map((agent) => {
+            const key = `${normalizePeerId(agent.nodeId, selfPeerId)}:${agent.id}`;
+            return updatedTargetKeys.has(key) ? { ...agent, role: trimmedNew } : agent;
+          }),
         );
       }
       await refreshAgents();
       void refreshTemplates();
     },
-    [refreshAgents, refreshTemplates],
+    [nodesContext, offlineRemoteNodeIds, refreshAgents, refreshTemplates, selfPeerId],
   );
 
   const refreshProjectMembers = useCallback(
     async (projectId: string, projectNodeId?: string): Promise<ProjectMemberRecord[]> => {
-      const targetNode = normalizeNodeId(projectNodeId ?? LOCAL_NODE_ID);
+      const targetNode = normalizePeerId(projectNodeId, selfPeerId);
       const key = getProjectMemberKey(projectId, targetNode);
       try {
         const response = await api.tasks.listMembers(
           projectId,
-          targetNode === LOCAL_NODE_ID ? undefined : targetNode,
+          isLocalNode(targetNode, selfPeerId) ? undefined : targetNode,
         );
         if (response.status === 404 || response.status === 501) {
           return [];
@@ -773,7 +835,7 @@ export function AgentsProvider({ children }: { children: ReactNode }) {
         return membersByProjectKeyRef.current[key] ?? EMPTY_MEMBERS;
       }
     },
-    [],
+    [selfPeerId],
   );
 
   const addProjectMember = useCallback(
@@ -782,10 +844,10 @@ export function AgentsProvider({ children }: { children: ReactNode }) {
       input: AddProjectMemberInput,
       projectNodeId?: string,
     ): Promise<ProjectMemberRecord[]> => {
-      const targetNode = normalizeNodeId(projectNodeId ?? LOCAL_NODE_ID);
+      const targetNode = normalizePeerId(projectNodeId, selfPeerId);
       const key = getProjectMemberKey(projectId, targetNode);
       const outboundAgentNodeId = input.agentNodeId?.trim()
-        ? toTargetNodePerspective(input.agentNodeId, targetNode)
+        ? normalizePeerId(input.agentNodeId, selfPeerId)
         : undefined;
       const response = await api.tasks.addMember(
         projectId,
@@ -794,7 +856,7 @@ export function AgentsProvider({ children }: { children: ReactNode }) {
           ...(outboundAgentNodeId ? { agentNodeId: outboundAgentNodeId } : {}),
           ...(input.memberRole ? { memberRole: input.memberRole } : {}),
         },
-        targetNode === LOCAL_NODE_ID ? undefined : targetNode,
+        isLocalNode(targetNode, selfPeerId) ? undefined : targetNode,
       );
       const payload = await readApiJson<ProjectMemberSingleResponse>(response);
       let nextList: ProjectMemberRecord[];
@@ -808,7 +870,7 @@ export function AgentsProvider({ children }: { children: ReactNode }) {
               projectNodeId: targetNode,
               projectId,
               agentId: input.agentId,
-              agentNodeId: normalizeNodeId(input.agentNodeId ?? targetNode),
+              agentNodeId: normalizePeerId(input.agentNodeId ?? targetNode, selfPeerId),
               memberRole: input.memberRole ?? 'member',
               joinedAt: new Date().toISOString(),
               unboundAt: null,
@@ -817,7 +879,7 @@ export function AgentsProvider({ children }: { children: ReactNode }) {
           (item) =>
             !(
               item.agentId === added.agentId
-              && normalizeNodeId(item.agentNodeId) === normalizeNodeId(added.agentNodeId)
+              && normalizePeerId(item.agentNodeId, selfPeerId) === normalizePeerId(added.agentNodeId, selfPeerId)
             ),
         );
         nextList = [...filtered, added];
@@ -828,7 +890,7 @@ export function AgentsProvider({ children }: { children: ReactNode }) {
       void refreshAgents();
       return nextList;
     },
-    [refreshAgents],
+    [refreshAgents, selfPeerId],
   );
 
   const removeProjectMember = useCallback(
@@ -837,12 +899,12 @@ export function AgentsProvider({ children }: { children: ReactNode }) {
       agentId: string,
       projectNodeId?: string,
     ): Promise<ProjectMemberRecord[]> => {
-      const targetNode = normalizeNodeId(projectNodeId ?? LOCAL_NODE_ID);
+      const targetNode = normalizePeerId(projectNodeId, selfPeerId);
       const key = getProjectMemberKey(projectId, targetNode);
       const response = await api.tasks.removeMember(
         projectId,
         agentId,
-        targetNode === LOCAL_NODE_ID ? undefined : targetNode,
+        isLocalNode(targetNode, selfPeerId) ? undefined : targetNode,
       );
       const payload = await readApiJson<ProjectMemberSingleResponse>(response);
       const nextList = Array.isArray(payload.members)
@@ -854,7 +916,7 @@ export function AgentsProvider({ children }: { children: ReactNode }) {
       void refreshAgents();
       return nextList;
     },
-    [refreshAgents],
+    [refreshAgents, selfPeerId],
   );
 
   const closeTask = useCallback(
@@ -863,12 +925,12 @@ export function AgentsProvider({ children }: { children: ReactNode }) {
       mode: TaskCloseMode,
       projectNodeId?: string,
     ): Promise<CloseTaskResult> => {
-      const targetNode = normalizeNodeId(projectNodeId ?? LOCAL_NODE_ID);
+      const targetNode = normalizePeerId(projectNodeId, selfPeerId);
       const key = getProjectMemberKey(projectId, targetNode);
       const response = await api.tasks.close(
         projectId,
         { mode },
-        targetNode === LOCAL_NODE_ID ? undefined : targetNode,
+        isLocalNode(targetNode, selfPeerId) ? undefined : targetNode,
       );
       const rawResult = await readApiJson<CloseTaskResult>(response);
       const result: CloseTaskResult = {
@@ -886,7 +948,7 @@ export function AgentsProvider({ children }: { children: ReactNode }) {
       void refreshAgents();
       return result;
     },
-    [refreshAgents],
+    [refreshAgents, selfPeerId],
   );
 
   const value = useMemo<AgentsContextValue>(

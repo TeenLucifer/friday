@@ -4,7 +4,7 @@ import { Code, Download, ExternalLink, FileText, Maximize2, Minimize2, RefreshCw
 
 import { api } from '@/shared/api';
 import { useTheme } from '@/shared/context/ThemeContext';
-import { isRemoteNodeId } from '@/shared/nodeRouting';
+import { isRemoteNode } from '@/shared/nodeRouting';
 import { useCodeEditorSettings } from '@/modules/code-editor/hooks/useCodeEditorSettings';
 import { useEditorDocument } from '@/modules/code-editor/hooks/useEditorDocument';
 import ImagePreview from '@/modules/code-editor/ImagePreview';
@@ -94,7 +94,7 @@ export default function CodeEditor({
     if (!url) {
       if (document.kind === 'text') url = URL.createObjectURL(new Blob([document.content], { type: 'text/plain;charset=utf-8' }));
       else if (activeFile.projectId) {
-        const response = isRemoteNodeId(activeFile.nodeId)
+        const response = isRemoteNode(activeFile.nodeId)
           ? await api.readFileBlob(activeFile.projectId, activeFile.path, {}, activeFile.nodeId)
           : await api.readFileBlob(activeFile.projectId, activeFile.path);
         if (!response.ok) return;

@@ -6,13 +6,28 @@ import { afterEach, beforeEach, test, vi } from 'vitest';
 
 import NodeManagerModal from '@/modules/nodes/NodeManagerModal';
 import { NodePillSwitcher } from '@/modules/nodes/NodePillSwitcher';
-import { NodesProvider, useNodes } from '@/modules/nodes/NodesContext';
+import {
+  ACTIVE_NODE_STORAGE_KEY_V3,
+  NodesProvider,
+  useNodes,
+} from '@/modules/nodes/NodesContext';
 import type * as ApiModule from '@/shared/api';
+import {
+  FRIDAY_NODE_UNPAIRED_EVENT,
+  FRIDAY_NODES_UPDATED_EVENT,
+  getCurrentSelfPeerId,
+  setCurrentSelfPeerId,
+} from '@/shared/nodeRouting';
 import type { WorkbenchNodeInfo } from '@/shared/types';
+
+const SELF_PEER_ID = 'peer-mac-aaa';
+const WIN_PEER_ID = 'peer-win-bbb';
+const LINUX_PEER_ID = 'peer-linux-ccc';
 
 const nodesListMock = vi.hoisted(() => vi.fn());
 const nodesSelfMock = vi.hoisted(() => vi.fn());
 const nodesDiscoveredMock = vi.hoisted(() => vi.fn());
+const nodesRemoveMock = vi.hoisted(() => vi.fn());
 
 vi.mock('@/shared/api', async (importOriginal) => {
   const actual = await importOriginal<typeof ApiModule>();
@@ -25,47 +40,73 @@ vi.mock('@/shared/api', async (importOriginal) => {
         list: () => nodesListMock(),
         self: () => nodesSelfMock(),
         discovered: () => nodesDiscoveredMock(),
+        remove: (nodeId: string) => nodesRemoveMock(nodeId),
       },
     },
   };
 });
 
+function jsonResponse(payload: unknown, status = 200): Response {
+  return new Response(JSON.stringify(payload), {
+    status,
+    headers: { 'Content-Type': 'application/json' },
+  });
+}
+
 beforeEach(() => {
   localStorage.clear();
+  setCurrentSelfPeerId('');
   nodesListMock.mockReset();
   nodesSelfMock.mockReset();
   nodesDiscoveredMock.mockReset();
+  nodesRemoveMock.mockReset();
   nodesSelfMock.mockResolvedValue(
-    new Response(
-      JSON.stringify({ id: 'local', machineName: 'MacBook', hostname: 'mac.local', port: 3001, nodeToken: 'tok-local' }),
-      { status: 200, headers: { 'Content-Type': 'application/json' } },
-    ),
+    jsonResponse({
+      id: SELF_PEER_ID,
+      peerId: SELF_PEER_ID,
+      machineName: 'MacBook',
+      hostname: 'mac.local',
+      port: 3001,
+      nodeToken: 'tok-local',
+    }),
   );
-  nodesDiscoveredMock.mockResolvedValue(
-    new Response(JSON.stringify({ peers: [] }), { status: 200, headers: { 'Content-Type': 'application/json' } }),
-  );
+  nodesDiscoveredMock.mockResolvedValue(jsonResponse({ peers: [] }));
+  nodesRemoveMock.mockResolvedValue(jsonResponse({ success: true, removed: true }));
 });
 
 afterEach(() => {
   cleanup();
+  setCurrentSelfPeerId('');
 });
 
-test('NodesProvider preserves nodes and getNodeLabel references when refreshNodes returns unchanged content', async () => {
+test('NodesProvider populates selfPeerId, preserves references when unchanged, and updates offline status in 0ms on nodes_updated', async () => {
   const payloadNodes: WorkbenchNodeInfo[] = [
-    { id: 'local', name: '本机', displayName: 'MacBook', status: 'online', isLocal: true },
-    { id: 'node-win', name: 'Win工作机', displayName: 'Win工作机', url: 'https://192.0.2.10:3443', status: 'online', isLocal: false },
+    { id: SELF_PEER_ID, peerId: SELF_PEER_ID, name: 'MacBook', displayName: 'MacBook', status: 'online', isLocal: true, platform: 'darwin' },
+    { id: WIN_PEER_ID, peerId: WIN_PEER_ID, name: 'Win工作机', displayName: 'Win工作机', url: 'https://192.0.2.10:3443', status: 'online', isLocal: false, platform: 'win32' },
   ];
-  nodesListMock.mockImplementation(async () => new Response(JSON.stringify({
-    nodes: payloadNodes.map((node) => ({ ...node })),
-  }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
+  nodesListMock.mockImplementation(async () =>
+    jsonResponse({
+      success: true,
+      selfPeerId: SELF_PEER_ID,
+      nodes: payloadNodes.map((node) => ({ ...node })),
+    }),
+  );
 
   const wrapper = ({ children }: { children: React.ReactNode }) =>
     React.createElement(NodesProvider, null, children);
   const { result } = renderHook(() => useNodes(), { wrapper });
 
   await waitFor(() => {
-    assert.equal(result.current.nodes.length, 2);
+    assert.equal(result.current.isLoading, false);
+    assert.equal(result.current.selfPeerId, SELF_PEER_ID);
   });
+
+  assert.equal(getCurrentSelfPeerId(), SELF_PEER_ID);
+  assert.equal(result.current.activeNodeId, SELF_PEER_ID);
+  assert.equal(localStorage.getItem(ACTIVE_NODE_STORAGE_KEY_V3), SELF_PEER_ID);
+  assert.equal(result.current.isLocalNodeId(SELF_PEER_ID), true);
+  assert.equal(result.current.isLocalNodeId(WIN_PEER_ID), false);
+  assert.equal(result.current.isNodeOffline(WIN_PEER_ID), false);
 
   const firstNodesRef = result.current.nodes;
   const firstGetNodeLabelRef = result.current.getNodeLabel;
@@ -73,143 +114,131 @@ test('NodesProvider preserves nodes and getNodeLabel references when refreshNode
   await act(async () => {
     await result.current.refreshNodes();
   });
-
   assert.equal(result.current.nodes, firstNodesRef);
   assert.equal(result.current.getNodeLabel, firstGetNodeLabelRef);
 
-  // When a node actually changes status, nodes updates to reflect the new state.
-  nodesListMock.mockImplementationOnce(async () => new Response(JSON.stringify({
-    nodes: [
-      payloadNodes[0],
-      { ...payloadNodes[1], status: 'offline' },
-    ],
-  }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
-
-  await act(async () => {
-    await result.current.refreshNodes();
+  // 0ms offline transition via `friday:nodes-updated` frame (no HTTP round-trip needed).
+  const fetchCountBefore = nodesListMock.mock.calls.length;
+  act(() => {
+    window.dispatchEvent(
+      new CustomEvent(FRIDAY_NODES_UPDATED_EVENT, {
+        detail: { nodeId: WIN_PEER_ID, status: 'offline' },
+      }),
+    );
   });
 
-  assert.notEqual(result.current.nodes, firstNodesRef);
   assert.equal(result.current.nodes[1]?.status, 'offline');
+  assert.equal(result.current.isNodeOffline(WIN_PEER_ID), true);
+  assert.deepEqual(result.current.onlineNodes.map((n) => n.id), [SELF_PEER_ID]);
+  assert.equal(nodesListMock.mock.calls.length, fetchCountBefore);
 });
 
-test('NodesProvider falls back to local on initial boot when persisted activeNodeId is an offline remote node', async () => {
-  localStorage.setItem('cloudcli.active-node-id', 'node-linux-offline');
-  const payloadNodes: WorkbenchNodeInfo[] = [
-    { id: 'local', name: '本机', displayName: 'MacBook', status: 'online', isLocal: true },
-    { id: 'node-linux-offline', name: '小新 Linux', displayName: '小新 Linux', url: 'http://192.0.2.20:3001', status: 'offline', isLocal: false },
+test('NodesProvider keeps paired offline nodes selectable in activeNodeId and clears activeNodeId + emits unpair event on deleteNode', async () => {
+  localStorage.setItem(ACTIVE_NODE_STORAGE_KEY_V3, WIN_PEER_ID);
+  let currentNodes: WorkbenchNodeInfo[] = [
+    { id: SELF_PEER_ID, peerId: SELF_PEER_ID, displayName: 'MacBook', platform: 'darwin', status: 'online', isLocal: true },
+    { id: WIN_PEER_ID, peerId: WIN_PEER_ID, displayName: 'Win工作机', platform: 'win32', url: 'https://192.0.2.10:3443', status: 'offline', isLocal: false },
   ];
-  nodesListMock.mockImplementation(async () => new Response(JSON.stringify({
-    nodes: payloadNodes,
-  }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
-
-  const wrapper = ({ children }: { children: React.ReactNode }) =>
-    React.createElement(NodesProvider, null, children);
-  const { result } = renderHook(() => useNodes(), { wrapper });
-
-  await waitFor(() => {
-    assert.equal(result.current.isLoading, false);
-    assert.equal(result.current.activeNodeId, 'local');
-  });
-
-  assert.equal(result.current.activeNode.id, 'local');
-  assert.equal(localStorage.getItem('cloudcli.active-node-id'), 'local');
-});
-
-test('NodesProvider exports onlineNodes and automatically falls back activeNodeId to local when an active remote node goes offline or is deleted', async () => {
-  localStorage.setItem('cloudcli.active-node-id', 'node-win-online');
-  const initialNodes: WorkbenchNodeInfo[] = [
-    { id: 'local', name: '本机', displayName: 'MacBook', platform: 'darwin', status: 'online', isLocal: true },
-    { id: 'node-win-online', name: 'Win工作机', displayName: 'Win工作机', platform: 'win32', url: 'https://192.0.2.10:3443', status: 'online', isLocal: false },
-    { id: 'node-linux-offline', name: '小新 Linux', displayName: '小新 Linux', platform: 'linux', url: 'http://192.0.2.20:3001', status: 'offline', isLocal: false },
-  ];
-  nodesListMock.mockImplementation(async () => new Response(JSON.stringify({
-    nodes: initialNodes,
-  }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
-
-  const wrapper = ({ children }: { children: React.ReactNode }) =>
-    React.createElement(NodesProvider, null, children);
-  const { result } = renderHook(() => useNodes(), { wrapper });
-
-  await waitFor(() => {
-    assert.equal(result.current.isLoading, false);
-  });
-
-  // Online persisted remote node stays active on initial boot; onlineNodes excludes offline Linux node.
-  assert.equal(result.current.activeNodeId, 'node-win-online');
-  assert.deepEqual(
-    result.current.onlineNodes.map((n) => n.id),
-    ['local', 'node-win-online'],
+  nodesListMock.mockImplementation(async () =>
+    jsonResponse({ success: true, selfPeerId: SELF_PEER_ID, nodes: currentNodes }),
   );
 
-  // When the active remote node transitions to offline on refresh, activeNodeId gracefully falls back to local.
-  nodesListMock.mockImplementationOnce(async () => new Response(JSON.stringify({
-    nodes: [
-      initialNodes[0],
-      { ...initialNodes[1], status: 'offline' },
-      initialNodes[2],
-    ],
-  }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
+  const unpairedEvents: string[] = [];
+  const onUnpaired = (event: Event) => {
+    unpairedEvents.push(String((event as CustomEvent<{ peerId?: string }>).detail?.peerId ?? ''));
+  };
+  window.addEventListener(FRIDAY_NODE_UNPAIRED_EVENT, onUnpaired);
 
-  await act(async () => {
-    await result.current.refreshNodes();
-  });
-  assert.equal(result.current.activeNodeId, 'local');
-  assert.equal(localStorage.getItem('cloudcli.active-node-id'), 'local');
-  assert.deepEqual(result.current.onlineNodes.map((n) => n.id), ['local']);
+  try {
+    const wrapper = ({ children }: { children: React.ReactNode }) =>
+      React.createElement(NodesProvider, null, children);
+    const { result } = renderHook(() => useNodes(), { wrapper });
+
+    await waitFor(() => {
+      assert.equal(result.current.isLoading, false);
+    });
+
+    // Paired offline node remains inspectable (read-only) rather than being hidden/forcibly evicted.
+    assert.equal(result.current.activeNodeId, WIN_PEER_ID);
+    assert.equal(result.current.isNodeOffline(WIN_PEER_ID), true);
+
+    // Unpair removes the peer, falls back activeNodeId to selfPeerId, and broadcasts unpair event.
+    currentNodes = [currentNodes[0]!];
+    await act(async () => {
+      await result.current.deleteNode(WIN_PEER_ID);
+    });
+
+    assert.equal(result.current.activeNodeId, SELF_PEER_ID);
+    assert.equal(localStorage.getItem(ACTIVE_NODE_STORAGE_KEY_V3), SELF_PEER_ID);
+    assert.deepEqual(unpairedEvents, [WIN_PEER_ID]);
+  } finally {
+    window.removeEventListener(FRIDAY_NODE_UNPAIRED_EVENT, onUnpaired);
+  }
 });
 
-test('NodePillSwitcher renders only onlineNodes and omits offline remote machines', async () => {
+test('NodePillSwitcher shows all paired nodes (including offline with badge) by default and supports onlineOnly mode', async () => {
   const payloadNodes: WorkbenchNodeInfo[] = [
-    { id: 'local', name: '本机', displayName: 'MacBook', platform: 'darwin', status: 'online', isLocal: true },
-    { id: 'node-win', name: 'Win工作机', displayName: 'Win工作机', platform: 'win32', url: 'https://192.0.2.10:3443', status: 'online', isLocal: false },
-    { id: 'node-linux-offline', name: '小新 Linux', displayName: '小新 Linux', platform: 'linux', url: 'http://192.0.2.20:3001', status: 'offline', isLocal: false },
+    { id: SELF_PEER_ID, peerId: SELF_PEER_ID, displayName: 'MacBook', platform: 'darwin', status: 'online', isLocal: true },
+    { id: WIN_PEER_ID, peerId: WIN_PEER_ID, displayName: 'Win工作机', platform: 'win32', url: 'https://192.0.2.10:3443', status: 'online', isLocal: false },
+    { id: LINUX_PEER_ID, peerId: LINUX_PEER_ID, displayName: '小新 Linux', platform: 'linux', url: 'http://192.0.2.20:3001', status: 'offline', isLocal: false },
   ];
-  nodesListMock.mockImplementation(async () => new Response(JSON.stringify({
-    nodes: payloadNodes,
-  }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
+  nodesListMock.mockImplementation(async () =>
+    jsonResponse({ success: true, selfPeerId: SELF_PEER_ID, nodes: payloadNodes }),
+  );
 
   const onSelectNode = vi.fn();
-  render(
+  const { rerender } = render(
     React.createElement(
       NodesProvider,
       null,
       React.createElement(NodePillSwitcher, {
-        selectedNodeId: 'local',
+        selectedNodeId: SELF_PEER_ID,
         onSelectNode,
       }),
     ),
   );
 
-  await screen.findByTestId('node-pill-node-win');
-  assert.ok(screen.getByTestId('node-pill-local'));
-  assert.equal(screen.queryByTestId('node-pill-node-linux-offline'), null);
+  await screen.findByTestId(`node-pill-${WIN_PEER_ID}`);
+  assert.ok(screen.getByTestId(`node-pill-${SELF_PEER_ID}`));
+  const offlinePill = screen.getByTestId(`node-pill-${LINUX_PEER_ID}`);
+  assert.equal(offlinePill.getAttribute('data-node-offline'), 'true');
+  assert.ok(offlinePill.textContent?.includes('离线'));
+
+  rerender(
+    React.createElement(
+      NodesProvider,
+      null,
+      React.createElement(NodePillSwitcher, {
+        selectedNodeId: SELF_PEER_ID,
+        onSelectNode,
+        onlineOnly: true,
+      }),
+    ),
+  );
+  assert.equal(screen.queryByTestId(`node-pill-${LINUX_PEER_ID}`), null);
 });
 
 test('NodeManagerModal displays paired online/offline nodes, renders LAN discovered unpaired peers with one-click prefill, and handles 404 gracefully', async () => {
   const payloadNodes: WorkbenchNodeInfo[] = [
-    { id: 'local', name: '本机', displayName: 'MacBook', platform: 'darwin', status: 'online', isLocal: true },
-    { id: 'node-win', name: 'Win工作机', displayName: 'Win工作机', platform: 'win32', url: 'https://192.0.2.10:3443', status: 'offline', isLocal: false },
+    { id: SELF_PEER_ID, peerId: SELF_PEER_ID, displayName: 'MacBook', platform: 'darwin', status: 'online', isLocal: true },
+    { id: WIN_PEER_ID, peerId: WIN_PEER_ID, displayName: 'Win工作机', platform: 'win32', url: 'https://192.0.2.10:3443', status: 'offline', isLocal: false },
   ];
-  nodesListMock.mockImplementation(async () => new Response(JSON.stringify({
-    nodes: payloadNodes,
-  }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
+  nodesListMock.mockImplementation(async () =>
+    jsonResponse({ success: true, selfPeerId: SELF_PEER_ID, nodes: payloadNodes }),
+  );
   nodesDiscoveredMock.mockResolvedValueOnce(
-    new Response(
-      JSON.stringify({
-        peers: [
-          {
-            peerId: 'node-lan-linux',
-            machineName: '小新 Linux',
-            platform: 'linux',
-            url: 'http://192.168.1.88:3001',
-            urls: ['http://192.168.1.88:3001'],
-            lastSeenAt: '2026-12-10T03:00:00.000Z',
-          },
-        ],
-      }),
-      { status: 200, headers: { 'Content-Type': 'application/json' } },
-    ),
+    jsonResponse({
+      peers: [
+        {
+          peerId: 'node-lan-linux',
+          machineName: '小新 Linux',
+          platform: 'linux',
+          url: 'http://192.168.1.88:3001',
+          urls: ['http://192.168.1.88:3001'],
+          lastSeenAt: '2026-12-10T03:00:00.000Z',
+        },
+      ],
+    }),
   );
 
   const { unmount } = render(
@@ -220,11 +249,9 @@ test('NodeManagerModal displays paired online/offline nodes, renders LAN discove
     ),
   );
 
-  // Paired offline node remains visible in NodeManagerModal for management.
   await screen.findByText('Win工作机');
   assert.ok(screen.getByText('离线'));
 
-  // LAN discovered unpaired peer renders with platform badge, machine name, URL, and one-click pair button.
   const peerCard = await screen.findByTestId('discovered-peer-node-lan-linux');
   assert.ok(within(peerCard).getByText('LINUX'));
   assert.ok(within(peerCard).getByText('小新 Linux'));
@@ -234,7 +261,6 @@ test('NodeManagerModal displays paired online/offline nodes, renders LAN discove
   assert.equal((screen.getByDisplayValue('小新 Linux') as HTMLInputElement).value, '小新 Linux');
   assert.equal((screen.getByDisplayValue('http://192.168.1.88:3001') as HTMLInputElement).value, 'http://192.168.1.88:3001');
 
-  // Legacy backend 404 on /api/nodes/discovered degrades silently without crashing.
   unmount();
   nodesDiscoveredMock.mockResolvedValueOnce(new Response('Not Found', { status: 404 }));
   render(
@@ -245,4 +271,34 @@ test('NodeManagerModal displays paired online/offline nodes, renders LAN discove
     ),
   );
   await screen.findByText('暂未发现同局域网内未配对的 FRIDAY 节点');
+});
+
+test('NodesContext.isNodeOffline treats unknown third-party relayed peerIds as offline read-only once nodes finish loading', async () => {
+  nodesListMock.mockResolvedValue(
+    jsonResponse({
+      selfPeerId: SELF_PEER_ID,
+      nodes: [
+        { id: SELF_PEER_ID, name: 'MacBook', displayName: 'MacBook', status: 'online', isLocal: true, platform: 'darwin' },
+        { id: WIN_PEER_ID, name: 'Win工作机', displayName: 'Win工作机', status: 'online', isLocal: false, platform: 'win32' },
+        { id: LINUX_PEER_ID, name: '小新Linux', displayName: '小新Linux', status: 'offline', isLocal: false, platform: 'linux' },
+      ] satisfies WorkbenchNodeInfo[],
+    }),
+  );
+
+  const wrapper = ({ children }: { children: React.ReactNode }) =>
+    React.createElement(NodesProvider, null, children);
+  const { result } = renderHook(() => useNodes(), { wrapper });
+
+  await waitFor(() => {
+    assert.equal(result.current.isLoading, false);
+    assert.equal(result.current.selfPeerId, SELF_PEER_ID);
+  });
+
+  // Self and directly paired online peer are online (false).
+  assert.equal(result.current.isNodeOffline(SELF_PEER_ID), false);
+  assert.equal(result.current.isNodeOffline(WIN_PEER_ID), false);
+  // Directly paired offline peer is offline (true).
+  assert.equal(result.current.isNodeOffline(LINUX_PEER_ID), true);
+  // Unknown third-party relayed peerId (not in direct `nodes` list) defaults to offline read-only (true).
+  assert.equal(result.current.isNodeOffline('peer-relayed-third-party'), true);
 });

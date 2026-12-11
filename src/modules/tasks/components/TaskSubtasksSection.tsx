@@ -30,6 +30,7 @@ export type TaskSubtasksSectionProps = {
   newSubtaskTitle: string;
   newSubtaskAssignee: string;
   addingSubtask: boolean;
+  readOnly?: boolean;
   workspaceActions: TaskWorkspaceActions;
   onSelectTask: (taskId: string) => void;
   onUpdateTaskStatus: (taskId: string, status: BoardTaskStatus) => Promise<unknown>;
@@ -56,6 +57,7 @@ export function TaskSubtasksSection({
   newSubtaskTitle,
   newSubtaskAssignee,
   addingSubtask,
+  readOnly = false,
   workspaceActions,
   onSelectTask,
   onUpdateTaskStatus,
@@ -147,6 +149,7 @@ export function TaskSubtasksSection({
                     data-testid={`drawer-subtask-status-${child.id}`}
                     size="xs"
                     value={childStatus}
+                    disabled={readOnly}
                     options={subtaskStatusOptions}
                     onChange={(nextValue) =>
                       void onUpdateTaskStatus(child.id, nextValue as BoardTaskStatus)
@@ -159,6 +162,7 @@ export function TaskSubtasksSection({
                     data-testid={`drawer-subtask-assignee-${child.id}`}
                     size="xs"
                     value={childAssigneeKey}
+                    disabled={readOnly}
                     options={subtaskAssigneeSelectOptions}
                     onChange={(nextValue) =>
                       void onUpdateSubtaskAssignee(child.id, decodeAssigneeCompositeValue(nextValue))
@@ -173,37 +177,39 @@ export function TaskSubtasksSection({
       )}
 
       {/* Inline + 添加子任务 */}
-      <form
-        data-testid="drawer-add-subtask-form"
-        onSubmit={onCreateSubtask}
-        className="flex flex-wrap items-center gap-1.5 rounded border border-dashed border-border bg-background/40 p-2"
-      >
-        <input
-          type="text"
-          aria-label="新子任务标题"
-          value={newSubtaskTitle}
-          onChange={(event) => onNewSubtaskTitleChange(event.target.value)}
-          placeholder="+ 添加子任务…"
-          className="h-7 min-w-0 flex-1 rounded border border-input bg-card px-2 text-xs text-foreground placeholder:text-muted-foreground/60 focus:border-primary focus:outline-none"
-        />
-        <FridaySelect
-          ariaLabel="新子任务负责人"
-          data-testid="drawer-new-subtask-assignee-select"
-          size="sm"
-          value={newSubtaskAssignee}
-          options={newSubtaskAssigneeOptions}
-          onChange={onNewSubtaskAssigneeChange}
-          className="max-w-[130px] bg-card"
-        />
-        <button
-          type="submit"
-          disabled={addingSubtask || !newSubtaskTitle.trim()}
-          className="inline-flex h-7 items-center gap-1 rounded border border-border bg-card px-2 text-[11px] font-medium text-foreground hover:border-primary/60 hover:text-primary disabled:opacity-50"
+      {!readOnly && (
+        <form
+          data-testid="drawer-add-subtask-form"
+          onSubmit={onCreateSubtask}
+          className="flex flex-wrap items-center gap-1.5 rounded border border-dashed border-border bg-background/40 p-2"
         >
-          <PixelPlusIcon className="h-3 w-3" />
-          添加
-        </button>
-      </form>
+          <input
+            type="text"
+            aria-label="新子任务标题"
+            value={newSubtaskTitle}
+            onChange={(event) => onNewSubtaskTitleChange(event.target.value)}
+            placeholder="+ 添加子任务…"
+            className="h-7 min-w-0 flex-1 rounded border border-input bg-card px-2 text-xs text-foreground placeholder:text-muted-foreground/60 focus:border-primary focus:outline-none"
+          />
+          <FridaySelect
+            ariaLabel="新子任务负责人"
+            data-testid="drawer-new-subtask-assignee-select"
+            size="sm"
+            value={newSubtaskAssignee}
+            options={newSubtaskAssigneeOptions}
+            onChange={onNewSubtaskAssigneeChange}
+            className="max-w-[130px] bg-card"
+          />
+          <button
+            type="submit"
+            disabled={addingSubtask || !newSubtaskTitle.trim()}
+            className="inline-flex h-7 items-center gap-1 rounded border border-border bg-card px-2 text-[11px] font-medium text-foreground hover:border-primary/60 hover:text-primary disabled:opacity-50"
+          >
+            <PixelPlusIcon className="h-3 w-3" />
+            添加
+          </button>
+        </form>
+      )}
     </section>
   );
 }

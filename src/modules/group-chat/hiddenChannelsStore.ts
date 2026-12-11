@@ -1,12 +1,13 @@
 import { useCallback, useSyncExternalStore } from 'react';
 
+import { compareHlc } from '@shared/sync-contract';
 import type { GroupChannelSummary } from '@/shared/types';
 
-export const HIDDEN_CHANNELS_STORAGE_KEY = 'friday.groupChat.hiddenChannels.v1';
+export const HIDDEN_CHANNELS_STORAGE_KEY = 'friday.v3.groupChat.hiddenChannels';
 
 export type HiddenChannelEntry = {
   hiddenAt: number;
-  lastMessageId: number;
+  lastMessageSortKey: string | null;
 };
 
 export type HiddenChannelsMap = Readonly<Record<string, HiddenChannelEntry>>;
@@ -18,10 +19,10 @@ let cachedRaw: string | null | undefined = undefined;
 let cachedMap: HiddenChannelsMap = EMPTY_HIDDEN_MAP;
 let storageListenerAttached = false;
 
-function normalizeMessageId(value?: number | null): number {
-  return typeof value === 'number' && Number.isFinite(value) && value > 0
-    ? Math.floor(value)
-    : 0;
+function normalizeSortKey(value?: string | null): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
 }
 
 function readRawFromStorage(): string | null {
@@ -48,15 +49,15 @@ function parseHiddenMap(raw: string | null): HiddenChannelsMap {
       const key = rawKey.trim();
       if (!key || key === 'group') continue;
       if (!rawVal || typeof rawVal !== 'object' || Array.isArray(rawVal)) continue;
-      const entryObj = rawVal as { hiddenAt?: unknown; lastMessageId?: unknown };
+      const entryObj = rawVal as { hiddenAt?: unknown; lastMessageSortKey?: unknown };
       const hiddenAt =
         typeof entryObj.hiddenAt === 'number' && Number.isFinite(entryObj.hiddenAt)
           ? entryObj.hiddenAt
           : 0;
-      const lastMessageId = normalizeMessageId(
-        typeof entryObj.lastMessageId === 'number' ? entryObj.lastMessageId : 0,
+      const lastMessageSortKey = normalizeSortKey(
+        typeof entryObj.lastMessageSortKey === 'string' ? entryObj.lastMessageSortKey : null,
       );
-      clean[key] = Object.freeze({ hiddenAt, lastMessageId });
+      clean[key] = Object.freeze({ hiddenAt, lastMessageSortKey });
       count += 1;
     }
     return count > 0 ? Object.freeze(clean) : EMPTY_HIDDEN_MAP;
@@ -121,7 +122,7 @@ function writeHiddenMap(nextMap: Record<string, HiddenChannelEntry>): void {
 }
 
 /** Hides a non-main-group channel from the sidebar list while preserving its message history. */
-export function hideChannel(channelId: string, lastMessageId?: number | null): boolean {
+export function hideChannel(channelId: string, lastMessageSortKey?: string | null): boolean {
   const trimmed = channelId.trim();
   if (!trimmed || trimmed === 'group') return false;
   const current = getHiddenChannelsSnapshot();
@@ -129,7 +130,7 @@ export function hideChannel(channelId: string, lastMessageId?: number | null): b
     ...current,
     [trimmed]: Object.freeze({
       hiddenAt: Date.now(),
-      lastMessageId: normalizeMessageId(lastMessageId),
+      lastMessageSortKey: normalizeSortKey(lastMessageSortKey),
     }),
   };
   writeHiddenMap(next);
@@ -166,16 +167,23 @@ export function unhideChannels(channelIds: readonly string[]): boolean {
   return true;
 }
 
-/** Returns true when a channel is currently hidden and has received no newer messages since it was closed. */
+/**
+ * Returns true when a channel is currently hidden:
+ * - Prefers server-persisted v3 `channel.hidden` boolean when present;
+ * - Falls back to local `hiddenMap` (resurfacing when a newer `lastMessageSortKey` arrives).
+ */
 export function isChannelHidden(
-  channel: Pick<GroupChannelSummary, 'id' | 'lastMessageId'>,
+  channel: Pick<GroupChannelSummary, 'id' | 'lastMessageSortKey' | 'hidden'>,
   hiddenMap: HiddenChannelsMap,
 ): boolean {
   if (!channel.id || channel.id === 'group') return false;
+  if (typeof channel.hidden === 'boolean') {
+    return channel.hidden;
+  }
   const entry = hiddenMap[channel.id];
   if (!entry) return false;
-  const currentLastId = normalizeMessageId(channel.lastMessageId);
-  if (currentLastId > entry.lastMessageId) {
+  const currentSortKey = normalizeSortKey(channel.lastMessageSortKey);
+  if (currentSortKey && (!entry.lastMessageSortKey || compareHlc(currentSortKey, entry.lastMessageSortKey) > 0)) {
     return false;
   }
   return true;
@@ -189,7 +197,7 @@ export function useHiddenChannels() {
     () => EMPTY_HIDDEN_MAP,
   );
   const hide = useCallback(
-    (channelId: string, lastMessageId?: number | null) => hideChannel(channelId, lastMessageId),
+    (channelId: string, lastMessageSortKey?: string | null) => hideChannel(channelId, lastMessageSortKey),
     [],
   );
   const unhide = useCallback((channelId: string) => unhideChannel(channelId), []);

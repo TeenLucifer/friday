@@ -4,8 +4,8 @@ import {
   normalizeAvatarNodeId,
   type AgentAvatarIndex,
 } from '@/modules/group-chat/agentAvatarIndex';
-import { COORDINATOR_TASK_ID, LOCAL_NODE_ID, normalizeNodeId } from '@/shared/nodeRouting';
-import type { GroupMemberRecord, GroupUnassignedTaskRecord } from '@/shared/types';
+import { COORDINATOR_TASK_ID, isLocalNode, normalizePeerId } from '@/shared/nodeRouting';
+import type { GroupMemberRecord, GroupUnassignedTaskRecord, WorkbenchTaskStatus } from '@/shared/types';
 
 export type TaskRosterStatus = 'busy' | 'idle' | 'offline';
 
@@ -55,7 +55,7 @@ export type TaskSessionGroup = {
   key: string;
   taskId: string;
   taskTitle: string;
-  taskStatus: 'in_progress' | 'done' | 'archived';
+  taskStatus: WorkbenchTaskStatus;
   nodeId: string;
   nodeName: string;
   isOwner: boolean;
@@ -117,14 +117,14 @@ export function aggregateTaskRoster(
     ) {
       continue;
     }
-    const nodeId = normalizeNodeId(member.nodeId);
+    const nodeId = normalizePeerId(member.nodeId);
     const key = `${nodeId}:${taskId}`;
     const isAlive = Boolean(member.alive);
     const isBusy = isAlive && Boolean(member.busy);
     const status: TaskRosterStatus = isBusy ? 'busy' : isAlive ? 'idle' : 'offline';
     const isOwner = member.role === 'owner' || taskId === COORDINATOR_TASK_ID;
     const resolvedTitle = member.taskTitle?.trim() || taskId;
-    const resolvedNodeName = member.nodeName?.trim() || (nodeId === LOCAL_NODE_ID ? '本机' : nodeId);
+    const resolvedNodeName = member.nodeName?.trim() || (isLocalNode(nodeId) ? '本机' : nodeId);
 
     const existing = byTask.get(key);
     if (!existing) {
@@ -160,7 +160,7 @@ export function aggregateTaskRoster(
   for (const task of unassignedTasks) {
     const taskId = task.taskId?.trim();
     if (!taskId) continue;
-    const nodeId = normalizeNodeId(task.nodeId);
+    const nodeId = normalizePeerId(task.nodeId);
     const key = `${nodeId}:${taskId}`;
     if (byTask.has(key)) continue;
 
@@ -168,7 +168,7 @@ export function aggregateTaskRoster(
       key,
       taskId,
       nodeId,
-      nodeName: task.nodeName?.trim() || (nodeId === LOCAL_NODE_ID ? '本机' : nodeId),
+      nodeName: task.nodeName?.trim() || (isLocalNode(nodeId) ? '本机' : nodeId),
       title: task.taskTitle?.trim() || taskId,
       isOwner: task.role === 'owner' || taskId === COORDINATOR_TASK_ID,
       status: 'offline',
@@ -251,7 +251,7 @@ export function groupSessionMembersByTask(
     ) {
       continue;
     }
-    const nodeId = normalizeNodeId(member.nodeId);
+    const nodeId = normalizePeerId(member.nodeId);
     const groupKey = `${nodeId}:${taskId}`;
     const isOwner = member.role === 'owner' || taskId === COORDINATOR_TASK_ID;
     const authMeta = lookupAuthoritativeAgentMeta(
@@ -267,7 +267,7 @@ export function groupSessionMembersByTask(
     const taskTitle = isOwner
       ? (authoritativeName || '星期五')
       : (member.taskTitle?.trim() || taskId);
-    const nodeName = member.nodeName?.trim() || (nodeId === LOCAL_NODE_ID ? '本机' : nodeId);
+    const nodeName = member.nodeName?.trim() || (isLocalNode(nodeId) ? '本机' : nodeId);
     if (member.nodeName?.trim() && !nodeNameByNodeId.has(nodeId)) {
       nodeNameByNodeId.set(nodeId, member.nodeName.trim());
     }
@@ -337,7 +337,7 @@ export function groupSessionMembersByTask(
   for (const task of unassignedTasks) {
     const taskId = task.taskId?.trim();
     if (!taskId) continue;
-    const nodeId = normalizeNodeId(task.nodeId);
+    const nodeId = normalizePeerId(task.nodeId);
     const groupKey = `${nodeId}:${taskId}`;
     if (groupMap.has(groupKey)) continue;
     const isOwner = task.role === 'owner' || taskId === COORDINATOR_TASK_ID;
@@ -349,7 +349,7 @@ export function groupSessionMembersByTask(
     const taskTitle = isOwner
       ? (authoritativeName || '星期五')
       : (authoritativeName || task.taskTitle?.trim() || taskId);
-    const nodeName = task.nodeName?.trim() || (nodeId === LOCAL_NODE_ID ? '本机' : nodeId);
+    const nodeName = task.nodeName?.trim() || (isLocalNode(nodeId) ? '本机' : nodeId);
     if (task.nodeName?.trim() && !nodeNameByNodeId.has(nodeId)) {
       nodeNameByNodeId.set(nodeId, task.nodeName.trim());
     }
@@ -492,7 +492,7 @@ export function groupSessionMembersByTask(
       const nodeName =
         meta.nodeName?.trim()
         || nodeNameByNodeId.get(normNode)
-        || (normNode === LOCAL_NODE_ID ? '本机' : normNode);
+        || (isLocalNode(normNode) ? '本机' : normNode);
       const isAlive = Boolean(meta.alive);
       const isBusy = isAlive && Boolean(meta.busy);
       const status: TaskRosterStatus = isBusy ? 'busy' : isAlive ? 'idle' : 'offline';

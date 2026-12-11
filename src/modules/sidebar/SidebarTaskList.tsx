@@ -39,8 +39,9 @@ import { matchesAnyFuzzyField } from '@/shared/fuzzySearch';
 import {
   COORDINATOR_TASK_ID,
   formatPlatformBadge,
-  isRemoteNodeId,
-  normalizeNodeId,
+  isLocalNode,
+  isRemoteNode,
+  normalizePeerId,
 } from '@/shared/nodeRouting';
 import {
   AppContextMenu,
@@ -55,7 +56,7 @@ import type {
   WorkbenchTask,
 } from '@/shared/types';
 
-export const SIDEBAR_PROJECT_NODE_EXPANDED_STORAGE_KEY = 'friday:sidebar-project-node-expanded';
+export const SIDEBAR_PROJECT_NODE_EXPANDED_STORAGE_KEY = 'friday.v3.sidebar-project-node-expanded';
 
 function readPersistedProjectNodeExpandedMap(): Record<string, boolean> {
   try {
@@ -117,6 +118,7 @@ type ProjectNodeGroup = {
   nodeId: string;
   label: string;
   isRemote: boolean;
+  isOffline: boolean;
   platform?: string;
   isLoading: boolean;
   snapshot: NodeTaskSnapshot;
@@ -200,6 +202,7 @@ export default function SidebarTaskList({
 }: SidebarTaskListProps) {
   const {
     nodes,
+    selfPeerId,
     activeNodeId,
     setActiveNodeId,
   } = useNodes();
@@ -235,21 +238,21 @@ export default function SidebarTaskList({
     workspaceActions,
   } = tasksContext;
   const busySessionIds = useBusySessionIdSet();
-  const normalizedActiveNodeId = normalizeNodeId(activeNodeId);
-  const normalizedFocusedNodeId = normalizeNodeId(focusedNodeId ?? activeNodeId);
+  const normalizedActiveNodeId = normalizePeerId(activeNodeId, selfPeerId);
+  const normalizedFocusedNodeId = normalizePeerId(focusedNodeId ?? activeNodeId, selfPeerId);
   const resolvedActiveDockPanel = useActiveDockPanel(controlledActiveDockPanel);
 
   const activeDockComponent = resolvedActiveDockPanel?.component ?? null;
   const activeTerminalSessionId =
     activeDockComponent === 'terminal' ? (resolvedActiveDockPanel?.sessionId ?? null) : null;
   const activeTerminalNodeId =
-    activeDockComponent === 'terminal' ? normalizeNodeId(resolvedActiveDockPanel?.nodeId) : null;
+    activeDockComponent === 'terminal' ? normalizePeerId(resolvedActiveDockPanel?.nodeId, selfPeerId) : null;
 
   const isTerminalSessionActive = (sessionId: string, nodeId: string): boolean =>
     Boolean(
       activeTerminalSessionId
       && activeTerminalSessionId === sessionId
-      && activeTerminalNodeId === normalizeNodeId(nodeId),
+      && activeTerminalNodeId === normalizePeerId(nodeId, selfPeerId),
     );
 
   const resolveSessionAvatarStatus = (
@@ -257,8 +260,8 @@ export default function SidebarTaskList({
     nodeId: string,
     sessionId: string,
   ): ParticipantLiveStatus | null => {
-    const normalizedNode = normalizeNodeId(nodeId);
-    if (!isRemoteNodeId(normalizedNode) && busySessionIds.has(sessionId)) return 'busy';
+    const normalizedNode = normalizePeerId(nodeId, selfPeerId);
+    if (isLocalNode(normalizedNode, selfPeerId) && busySessionIds.has(sessionId)) return 'busy';
     if (groupChat?.members) {
       const chatStatus = resolveParticipantStatus(
         {
@@ -275,7 +278,7 @@ export default function SidebarTaskList({
     }
     const matchedAgent = (agentsCtx?.agents ?? []).find(
       (agent) =>
-        normalizeNodeId(agent.nodeId) === normalizedNode
+        normalizePeerId(agent.nodeId, selfPeerId) === normalizedNode
         && agent.sessionId === sessionId,
     );
     if (matchedAgent?.alive && matchedAgent.busy) return 'busy';
@@ -294,14 +297,14 @@ export default function SidebarTaskList({
   };
 
   const isTaskBusyOnNode = (taskId: string, nodeId: string): boolean => {
-    const normalizedNode = normalizeNodeId(nodeId);
+    const normalizedNode = normalizePeerId(nodeId, selfPeerId);
     // 1. Check bound project members (covers both local and remote agents even when `task.sessions` is empty).
     const projectMembers = agentsCtx?.getProjectMembers(taskId, normalizedNode) ?? [];
     for (const member of projectMembers) {
       const liveAgent = member.agent;
       if (!liveAgent) continue;
-      const agentNode = normalizeNodeId(liveAgent.nodeId);
-      if (!isRemoteNodeId(agentNode) && liveAgent.sessionId && busySessionIds.has(liveAgent.sessionId)) {
+      const agentNode = normalizePeerId(liveAgent.nodeId, selfPeerId);
+      if (isLocalNode(agentNode, selfPeerId) && liveAgent.sessionId && busySessionIds.has(liveAgent.sessionId)) {
         return true;
       }
       if (liveAgent.alive && liveAgent.busy) {
@@ -312,7 +315,7 @@ export default function SidebarTaskList({
     if (groupChat?.members) {
       for (const member of groupChat.members) {
         if (
-          normalizeNodeId(member.nodeId) === normalizedNode
+          normalizePeerId(member.nodeId, selfPeerId) === normalizedNode
           && member.taskId === taskId
           && member.alive
           && member.busy
@@ -388,10 +391,11 @@ export default function SidebarTaskList({
   const nodesById = useMemo(() => {
     const map = new Map<string, WorkbenchNodeInfo>();
     for (const node of nodes) {
-      map.set(normalizeNodeId(node.id), node);
+      const nid = normalizePeerId(node.id, selfPeerId);
+      if (nid) map.set(nid, node);
     }
     return map;
-  }, [nodes]);
+  }, [nodes, selfPeerId]);
 
   const nodeGroups = useMemo<ProjectNodeGroup[]>(() => {
     const activeFallbackSnapshot: NodeTaskSnapshot = {
@@ -419,7 +423,7 @@ export default function SidebarTaskList({
     };
 
     const isOfflineRemoteNode = (nid: string): boolean => {
-      if (!isRemoteNodeId(nid)) return false;
+      if (!isRemoteNode(nid, selfPeerId)) return false;
       const info = nodesById.get(nid);
       if (info && !info.isLocal && info.status !== 'online') return true;
       const snap = resolveSnapshot(nid);
@@ -428,27 +432,30 @@ export default function SidebarTaskList({
 
     const nodeIdSet = new Set<string>();
     for (const node of nodes) {
-      const nid = normalizeNodeId(node.id);
-      if (!isOfflineRemoteNode(nid)) {
+      const nid = normalizePeerId(node.id, selfPeerId);
+      if (nid) {
         nodeIdSet.add(nid);
       }
     }
     if (snapshotsByNode) {
       for (const key of Object.keys(snapshotsByNode)) {
-        const nid = normalizeNodeId(key);
-        if (!isOfflineRemoteNode(nid)) {
+        const nid = normalizePeerId(key, selfPeerId);
+        if (nid) {
           nodeIdSet.add(nid);
         }
       }
     }
-    if (nodeIdSet.size === 0 && !isOfflineRemoteNode(normalizedActiveNodeId)) {
+    if (nodeIdSet.size === 0 && normalizedActiveNodeId) {
       nodeIdSet.add(normalizedActiveNodeId);
     }
 
     const orderedNodeIds = Array.from(nodeIdSet).sort((a, b) => {
-      const aLocal = !isRemoteNodeId(a);
-      const bLocal = !isRemoteNodeId(b);
+      const aLocal = isLocalNode(a, selfPeerId);
+      const bLocal = isLocalNode(b, selfPeerId);
       if (aLocal !== bLocal) return aLocal ? -1 : 1;
+      const aOffline = isOfflineRemoteNode(a);
+      const bOffline = isOfflineRemoteNode(b);
+      if (aOffline !== bOffline) return aOffline ? 1 : -1;
       const labelA = nodesById.get(a)?.displayName?.trim() || a;
       const labelB = nodesById.get(b)?.displayName?.trim() || b;
       return labelA.localeCompare(labelB, 'zh-CN');
@@ -456,7 +463,8 @@ export default function SidebarTaskList({
 
     return orderedNodeIds.map((nodeId) => {
       const nodeInfo = nodesById.get(nodeId);
-      const isRemote = isRemoteNodeId(nodeId);
+      const isRemote = isRemoteNode(nodeId, selfPeerId);
+      const isOffline = isOfflineRemoteNode(nodeId);
       const label = nodeInfo?.displayName?.trim() || (isRemote ? nodeId : '本机');
       const snapshot = resolveSnapshot(nodeId);
       const tree = buildNodeTaskTree(snapshot.tasks);
@@ -491,6 +499,7 @@ export default function SidebarTaskList({
         nodeId,
         label,
         isRemote,
+        isOffline,
         platform: nodeInfo?.platform,
         isLoading: snapshot.isLoading,
         snapshot,
@@ -510,6 +519,7 @@ export default function SidebarTaskList({
     normalizedActiveNodeId,
     normalizedQuery,
     repoGitSummaries,
+    selfPeerId,
     snapshotsByNode,
     tasks,
     tasksError,
@@ -539,7 +549,7 @@ export default function SidebarTaskList({
 
   const activeNodeGroup = nodeGroupById.get(normalizedActiveNodeId) ?? nodeGroups[0];
   const modalNodeGroup =
-    (modalState?.nodeId ? nodeGroupById.get(normalizeNodeId(modalState.nodeId)) : undefined)
+    (modalState?.nodeId ? nodeGroupById.get(normalizePeerId(modalState.nodeId, selfPeerId)) : undefined)
     ?? activeNodeGroup;
   const parentCandidates = useMemo(
     () => (modalNodeGroup?.tree.topLevelTasks ?? []).filter((task) => task.id !== COORDINATOR_TASK_ID),
@@ -547,7 +557,7 @@ export default function SidebarTaskList({
   );
 
   const handleConfirmContextAction = async (action: ProjectPendingConfirmAction) => {
-    const targetNode = normalizeNodeId(action.nodeId);
+    const targetNode = normalizePeerId(action.nodeId, selfPeerId);
     if (action.kind === 'archive') {
       await updateTask(action.task.id, { status: 'archived' }, targetNode);
       if (drawerTarget?.taskId === action.task.id && drawerTarget?.nodeId === targetNode) {
@@ -570,11 +580,11 @@ export default function SidebarTaskList({
   const contextMenuItems = useMemo(() => {
     if (!contextMenu.state) return [];
     const target = contextMenu.state.data;
-    const targetNode = normalizeNodeId(target.nodeId);
+    const targetNode = normalizePeerId(target.nodeId, selfPeerId);
     const nodeInfo = nodesById.get(targetNode);
     const group = nodeGroupById.get(targetNode);
     const isNodeOffline =
-      isRemoteNodeId(targetNode)
+      isRemoteNode(targetNode, selfPeerId)
       && ((nodeInfo && !nodeInfo.isLocal && nodeInfo.status !== 'online') || Boolean(group?.snapshot.isOffline));
 
     return buildProjectContextMenuItems(target, {
@@ -597,7 +607,7 @@ export default function SidebarTaskList({
         openDir?.({
           name: task.title,
           path: task.taskDir,
-          ...(isRemoteNodeId(nodeId) ? { nodeId } : {}),
+          ...(isRemoteNode(nodeId, selfPeerId) ? { nodeId } : {}),
         });
       },
       onOpenReadme: (task, nodeId) => {
@@ -653,7 +663,7 @@ export default function SidebarTaskList({
   }, [archivedSectionExpanded, normalizedFocusedNodeId, selectedTaskId]);
 
   const selectTaskOnNode = (taskId: string, nodeId?: string) => {
-    const targetNode = normalizeNodeId(nodeId ?? normalizedActiveNodeId);
+    const targetNode = normalizePeerId(nodeId ?? normalizedActiveNodeId, selfPeerId);
     if (setFocusedTask) {
       setFocusedTask(taskId, targetNode);
     } else {
@@ -674,10 +684,10 @@ export default function SidebarTaskList({
     if (typeof loadAllArchivedTasks === 'function') {
       void loadAllArchivedTasks();
     } else if (typeof loadArchivedTasks === 'function') {
-      const onlineNodeIds = nodes
-        .filter((node) => node.isLocal || node.status === 'online')
-        .map((node) => normalizeNodeId(node.id));
-      const targets = onlineNodeIds.length > 0 ? onlineNodeIds : [normalizedActiveNodeId];
+      const targetNodeIds = nodes
+        .map((node) => normalizePeerId(node.id, selfPeerId))
+        .filter(Boolean);
+      const targets = targetNodeIds.length > 0 ? targetNodeIds : (normalizedActiveNodeId ? [normalizedActiveNodeId] : []);
       for (const nid of targets) {
         if (nid === normalizedActiveNodeId && includeArchived) continue;
         void loadArchivedTasks(nid);
@@ -885,6 +895,14 @@ export default function SidebarTaskList({
                       <span className="truncate text-[11px] font-semibold text-foreground/90">
                         {group.label}
                       </span>
+                      {group.isOffline && (
+                        <span
+                          data-testid={`projects-node-offline-badge-${group.nodeId}`}
+                          className="shrink-0 rounded bg-muted px-1 py-0.5 text-[9px] font-medium text-muted-foreground"
+                        >
+                          离线
+                        </span>
+                      )}
                     </div>
                     <span className="font-pixel shrink-0 text-[9px] tabular-nums text-muted-foreground/75">
                       {group.activeTasks.length}
@@ -973,7 +991,7 @@ export default function SidebarTaskList({
           nodeId={modalState.nodeId ?? normalizedActiveNodeId}
           onClose={() => setModalState(null)}
           onSubmit={async (values) => {
-            const targetNode = modalState.nodeId ? normalizeNodeId(modalState.nodeId) : undefined;
+            const targetNode = modalState.nodeId ? normalizePeerId(modalState.nodeId, selfPeerId) : undefined;
             if (modalState.mode === 'edit' && modalState.task) {
               await updateTask(
                 modalState.task.id,

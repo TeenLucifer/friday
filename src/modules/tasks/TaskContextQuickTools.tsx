@@ -8,14 +8,15 @@ import {
   X,
 } from 'lucide-react';
 
+import { useNodes } from '@/modules/nodes';
 import { FolderBrowserModal } from '@/shared/folder-browser';
 import { useTasks, type RepoGitSummary } from '@/modules/tasks/context/TasksContext';
 import { getRepoDisplayLabel, resolveRepoPath } from '@/modules/tasks/utils/taskBoardApi';
 import {
-  isRemoteNodeId,
-  LOCAL_NODE_ID,
-  normalizeNodeId,
+  isLocalNode,
+  isRemoteNode,
   normalizePathKey,
+  normalizePeerId,
 } from '@/shared/nodeRouting';
 import type { LLMProvider, WorkbenchRepoInfo, WorkbenchTask } from '@/shared/types';
 
@@ -63,7 +64,7 @@ export function useResolvedTaskContext(
 
   const hasExplicitTaskId = taskId !== undefined;
   const targetTaskId = hasExplicitTaskId ? (taskId?.trim() || null) : selectedTaskId;
-  const effectiveNodeId = normalizeNodeId(
+  const effectiveNodeId = normalizePeerId(
     nodeId !== undefined && nodeId !== null
       ? nodeId
       : (hasExplicitTaskId ? activeNodeId : (focusedNodeId ?? activeNodeId)),
@@ -72,7 +73,7 @@ export function useResolvedTaskContext(
   const hasSnapshotData = Boolean(
     focusedSnapshot && (focusedSnapshot.tasks.length > 0 || focusedSnapshot.workbenchRoot),
   );
-  const canFallbackToActiveNode = !getNodeSnapshot || effectiveNodeId === normalizeNodeId(activeNodeId);
+  const canFallbackToActiveNode = !getNodeSnapshot || effectiveNodeId === normalizePeerId(activeNodeId);
   const tasks = hasSnapshotData
     ? focusedSnapshot!.tasks
     : (canFallbackToActiveNode ? activeNodeTasks : EMPTY_TASKS);
@@ -88,7 +89,7 @@ export function useResolvedTaskContext(
     if (hasExplicitTaskId && !targetTaskId) {
       return null;
     }
-    if (targetTaskId === '_friday' && effectiveNodeId === LOCAL_NODE_ID && localFridayTask) {
+    if (targetTaskId === '_friday' && isLocalNode(effectiveNodeId) && localFridayTask) {
       return localFridayTask;
     }
     if (hasExplicitTaskId) {
@@ -130,7 +131,7 @@ export function useResolvedTaskContext(
 
   const isFriday = selectedTask?.id === '_friday';
   const taskNodeId = effectiveNodeId;
-  const isRemoteTask = isRemoteNodeId(taskNodeId);
+  const isRemoteTask = isRemoteNode(taskNodeId);
 
   return {
     selectedTask,
@@ -164,6 +165,8 @@ export type SessionInlineRenameControlProps = {
   inputClassName?: string;
   /** Optional callback invoked after a successful rename (e.g. to refresh chat members/channels). */
   onRenamed?: (nextTitle: string) => void;
+  /** Disables inline session renaming (e.g. when owning peer is offline). */
+  disabled?: boolean;
 };
 
 /** Shared IME-safe inline session rename control used in both CLI terminal bars and DM channel headers. */
@@ -179,9 +182,13 @@ export function SessionInlineRenameControl({
   triggerClassName = 'text-[11px] text-muted-foreground hover:bg-accent/70 hover:text-foreground',
   inputClassName = 'h-5 w-36 max-w-[180px] text-[11px]',
   onRenamed,
+  disabled = false,
 }: SessionInlineRenameControlProps) {
   const { renameSession, workspaceActions } = useTasks();
-  const resolvedNodeId = normalizeNodeId(nodeId);
+  const { isNodeOffline: checkNodeOffline } = useNodes();
+  const resolvedNodeId = normalizePeerId(nodeId);
+  const isNodeOffline = checkNodeOffline(resolvedNodeId);
+  const isDisabled = disabled || isNodeOffline;
   const resolvedProvider: LLMProvider = provider ?? 'agy';
   const safeFallback = fallbackTitle?.trim() || sessionId.slice(0, 12);
   const editKey = `${resolvedNodeId}:${taskId}:${resolvedProvider}:${sessionId}`;
@@ -192,7 +199,7 @@ export function SessionInlineRenameControl({
   const isImeComposingRef = useRef(false);
   const skipBlurCommitRef = useRef(false);
 
-  const isEditing = activeEditKey === editKey;
+  const isEditing = !isDisabled && activeEditKey === editKey;
 
   useEffect(() => {
     if (!isEditing) return;
@@ -204,6 +211,7 @@ export function SessionInlineRenameControl({
   }, [isEditing]);
 
   const beginRename = () => {
+    if (isDisabled) return;
     isImeComposingRef.current = false;
     skipBlurCommitRef.current = false;
     setActiveEditKey(editKey);
@@ -300,16 +308,22 @@ export function SessionInlineRenameControl({
     <button
       type="button"
       data-testid={`${testIdPrefix}-trigger`}
+      disabled={isDisabled}
       aria-label={`编辑会话名：${currentLabel}`}
-      title={`${currentLabel} · 点击修改会话名`}
+      title={isDisabled ? `${currentLabel}（节点离线，暂不支持修改）` : `${currentLabel} · 点击修改会话名`}
       onClick={(event) => {
         event.stopPropagation();
+        if (isDisabled) return;
         beginRename();
       }}
-      className={`group/sess inline-flex max-w-[180px] min-w-0 items-center gap-1 rounded px-1 py-0.5 text-left transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-primary/50 ${triggerClassName}`}
+      className={`group/sess inline-flex max-w-[180px] min-w-0 items-center gap-1 rounded px-1 py-0.5 text-left transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-primary/50 ${
+        isDisabled ? 'cursor-not-allowed opacity-75' : ''
+      } ${triggerClassName}`}
     >
       <span className="truncate">{currentLabel}</span>
-      <Pencil className="h-2.5 w-2.5 shrink-0 opacity-0 transition-opacity group-hover/sess:opacity-100 group-focus-visible/sess:opacity-100" />
+      {!isDisabled && (
+        <Pencil className="h-2.5 w-2.5 shrink-0 opacity-0 transition-opacity group-hover/sess:opacity-100 group-focus-visible/sess:opacity-100" />
+      )}
     </button>
   );
 }
@@ -338,6 +352,7 @@ export function TaskContextQuickActions({
     updateTask,
     workspaceActions,
   } = useTasks();
+  const { isNodeOffline: checkNodeOffline } = useNodes();
 
   const {
     selectedTask,
@@ -349,16 +364,18 @@ export function TaskContextQuickActions({
     displayedRepos,
   } = useResolvedTaskContext(taskId, nodeId);
 
+  const isNodeOffline = checkNodeOffline(taskNodeId);
+
   const [folderBrowserOpen, setFolderBrowserOpen] = useState(false);
   const [folderBrowserTaskId, setFolderBrowserTaskId] = useState<string | null>(null);
 
-  const isFolderBrowserVisible = folderBrowserOpen && folderBrowserTaskId === selectedTask?.id;
+  const isFolderBrowserVisible = !isNodeOffline && folderBrowserOpen && folderBrowserTaskId === selectedTask?.id;
 
   if (!selectedTask) {
     return null;
   }
 
-  const activeDrawerKey = activeRepoDrawer && normalizeNodeId(activeRepoDrawer.nodeId) === taskNodeId
+  const activeDrawerKey = activeRepoDrawer && normalizePeerId(activeRepoDrawer.nodeId) === taskNodeId
     ? normalizePathKey(activeRepoDrawer.path)
     : null;
   const taskDirActive = Boolean(activeDrawerKey && normalizePathKey(selectedTask.taskDir) === activeDrawerKey);
@@ -373,11 +390,13 @@ export function TaskContextQuickActions({
   };
 
   const persistRepos = (nextRepos: string[]) => {
+    if (isNodeOffline) return;
     void updateTask(selectedTask.id, { repos: nextRepos }, taskNodeId);
   };
 
   const handleFolderSelected = (folderPath: string) => {
     setFolderBrowserOpen(false);
+    if (isNodeOffline) return;
     const cleaned = normalizeSelectedRepoPath(folderPath);
     if (!cleaned) return;
     const targetKey = normalizePathKey(cleaned);
@@ -390,6 +409,7 @@ export function TaskContextQuickActions({
   };
 
   const handleRemoveRepoBinding = (repoToRemove: string) => {
+    if (isNodeOffline) return;
     const removeKey = normalizePathKey(resolveRepoPath(repoToRemove, availableRepos, workbenchRoot) || repoToRemove);
     const nextRepos = selectedTask.repos.filter((repo) => {
       const repoKey = normalizePathKey(resolveRepoPath(repo, availableRepos, workbenchRoot) || repo);
@@ -399,21 +419,28 @@ export function TaskContextQuickActions({
     persistRepos(nextRepos);
   };
 
-  const neutralPillClass =
-    'border-border/80 bg-card text-muted-foreground hover:border-primary/50 hover:text-foreground';
+  const neutralPillClass = isNodeOffline
+    ? 'border-border/60 bg-card/60 text-muted-foreground/60 cursor-not-allowed opacity-60'
+    : 'border-border/80 bg-card text-muted-foreground hover:border-primary/50 hover:text-foreground';
 
   return (
-    <div data-testid="task-context-quick-actions" className={`flex min-w-0 items-center gap-1.5 ${className}`}>
+    <div
+      data-testid="task-context-quick-actions"
+      data-node-offline={isNodeOffline ? 'true' : 'false'}
+      className={`flex min-w-0 items-center gap-1.5 ${className}`}
+    >
       <div className="flex min-w-0 items-center gap-1">
         <button
           type="button"
-          title="关联目录"
+          disabled={isNodeOffline}
+          title={isNodeOffline ? '节点离线，暂不支持关联目录' : '关联目录'}
           aria-label="关联目录"
           onClick={() => {
+            if (isNodeOffline) return;
             setFolderBrowserTaskId(selectedTask.id);
             setFolderBrowserOpen(true);
           }}
-          className={`inline-flex h-[22px] shrink-0 items-center rounded border text-[10px] leading-none transition-colors ${
+          className={`inline-flex h-[22px] shrink-0 items-center rounded border text-[10px] leading-none transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
             displayedRepos.length > 0 ? 'w-[22px] justify-center px-0' : 'gap-0.5 px-1.5'
           } ${
             isFolderBrowserVisible
@@ -434,9 +461,11 @@ export function TaskContextQuickActions({
               const repoKey = normalizePathKey(resolvedPath);
               const isOwnRepo = selectedRepoKeys.has(repoKey);
               const git = repoGitSummaries[repo.toLowerCase()];
-              const gitTooltip = git
-                ? `${resolvedPath} (${git.branch || 'git'}) · +${git.added} ~${git.modified} -${git.deleted}`
-                : `打开 ${resolvedPath} 文件栏`;
+              const gitTooltip = isNodeOffline
+                ? '节点离线，暂不支持浏览远端目录'
+                : git
+                  ? `${resolvedPath} (${git.branch || 'git'}) · +${git.added} ~${git.modified} -${git.deleted}`
+                  : `打开 ${resolvedPath} 文件栏`;
               return (
                 <div
                   key={repo}
@@ -445,12 +474,16 @@ export function TaskContextQuickActions({
                 >
                   <button
                     type="button"
-                    onClick={() => toggleRepoByName(repo, taskNodeId)}
+                    disabled={isNodeOffline}
+                    onClick={() => {
+                      if (isNodeOffline) return;
+                      toggleRepoByName(repo, taskNodeId);
+                    }}
                     title={gitTooltip}
                     className={`inline-flex h-[22px] shrink-0 items-center gap-1 rounded border px-1.5 font-mono text-[10px] leading-none transition-colors ${
-                      isOwnRepo ? 'group-focus-within/repo:pr-5 group-hover/repo:pr-5' : ''
+                      isOwnRepo && !isNodeOffline ? 'group-focus-within/repo:pr-5 group-hover/repo:pr-5' : ''
                     } ${
-                      active
+                      active && !isNodeOffline
                         ? 'border-primary bg-primary/15 text-primary'
                         : neutralPillClass
                     }`}
@@ -466,14 +499,20 @@ export function TaskContextQuickActions({
                   {isOwnRepo && (
                     <button
                       type="button"
+                      disabled={isNodeOffline}
                       data-testid={`task-repo-remove-${displayLabel}`}
-                      title={`移除关联目录：${resolvedPath}`}
+                      title={isNodeOffline ? '节点离线，暂不支持移除关联目录' : `移除关联目录：${resolvedPath}`}
                       aria-label="移除关联目录"
                       onClick={(event) => {
                         event.stopPropagation();
+                        if (isNodeOffline) return;
                         handleRemoveRepoBinding(repo);
                       }}
-                      className="pointer-events-none absolute right-0.5 top-1/2 inline-flex h-3.5 w-3.5 -translate-y-1/2 items-center justify-center rounded-sm text-muted-foreground opacity-0 transition-opacity hover:bg-destructive/15 hover:text-destructive focus-visible:pointer-events-auto focus-visible:opacity-100 group-hover/repo:pointer-events-auto group-hover/repo:opacity-100 group-focus-within/repo:pointer-events-auto group-focus-within/repo:opacity-100"
+                      className={`pointer-events-none absolute right-0.5 top-1/2 inline-flex h-3.5 w-3.5 -translate-y-1/2 items-center justify-center rounded-sm text-muted-foreground opacity-0 transition-opacity ${
+                        isNodeOffline
+                          ? 'hidden'
+                          : 'hover:bg-destructive/15 hover:text-destructive focus-visible:pointer-events-auto focus-visible:opacity-100 group-hover/repo:pointer-events-auto group-hover/repo:opacity-100 group-focus-within/repo:pointer-events-auto group-focus-within/repo:opacity-100'
+                      }`}
                     >
                       <X className="h-2.5 w-2.5" />
                     </button>
@@ -499,14 +538,24 @@ export function TaskContextQuickActions({
       <div className="flex shrink-0 items-center gap-1">
         <button
           type="button"
-          onClick={() => toggleRepoDrawer({
-            name: `tasks/${selectedTask.id}`,
-            path: selectedTask.taskDir,
-            nodeId: taskNodeId,
-          })}
-          title={mode === 'project' ? `打开项目目录：${selectedTask.taskDir}` : `打开任务工作目录：${selectedTask.taskDir}`}
+          disabled={isNodeOffline}
+          onClick={() => {
+            if (isNodeOffline) return;
+            toggleRepoDrawer({
+              name: `tasks/${selectedTask.id}`,
+              path: selectedTask.taskDir,
+              nodeId: taskNodeId,
+            });
+          }}
+          title={
+            isNodeOffline
+              ? '节点离线，暂不支持打开远端目录'
+              : mode === 'project'
+                ? `打开项目目录：${selectedTask.taskDir}`
+                : `打开任务工作目录：${selectedTask.taskDir}`
+          }
           className={`inline-flex h-[22px] items-center gap-1 rounded border px-1.5 font-mono text-[10px] leading-none transition-colors ${
-            taskDirActive
+            taskDirActive && !isNodeOffline
               ? 'border-primary bg-primary/15 text-primary'
               : neutralPillClass
           }`}
@@ -518,8 +567,12 @@ export function TaskContextQuickActions({
         {mode === 'project' ? (
           <button
             type="button"
-            onClick={() => workspaceActions.openTaskFile(selectedTask.readmePath, taskNodeId || LOCAL_NODE_ID)}
-            title={selectedTask.readmePath}
+            disabled={isNodeOffline}
+            onClick={() => {
+              if (isNodeOffline) return;
+              workspaceActions.openTaskFile(selectedTask.readmePath, taskNodeId);
+            }}
+            title={isNodeOffline ? '节点离线，暂不支持打开远端文件' : selectedTask.readmePath}
             className={`inline-flex h-[22px] items-center gap-1 rounded border px-1.5 text-[10px] leading-none transition-colors ${neutralPillClass}`}
           >
             <FileText className="h-2.5 w-2.5 shrink-0" />
@@ -529,8 +582,12 @@ export function TaskContextQuickActions({
           <>
             <button
               type="button"
-              onClick={() => workspaceActions.openTaskFile(`${selectedTask.taskDir.replace(/[\\/]+$/, '')}/AGENTS.md`, taskNodeId || LOCAL_NODE_ID)}
-              title={`${selectedTask.taskDir}/AGENTS.md`}
+              disabled={isNodeOffline}
+              onClick={() => {
+                if (isNodeOffline) return;
+                workspaceActions.openTaskFile(`${selectedTask.taskDir.replace(/[\\/]+$/, '')}/AGENTS.md`, taskNodeId);
+              }}
+              title={isNodeOffline ? '节点离线，暂不支持打开远端文件' : `${selectedTask.taskDir}/AGENTS.md`}
               className={`inline-flex h-[22px] items-center gap-1 rounded border px-1.5 text-[10px] leading-none transition-colors ${neutralPillClass}`}
             >
               <FileText className="h-2.5 w-2.5 shrink-0" />
@@ -538,8 +595,12 @@ export function TaskContextQuickActions({
             </button>
             <button
               type="button"
-              onClick={() => workspaceActions.openTaskFile(`${selectedTask.taskDir.replace(/[\\/]+$/, '')}/memory.md`, taskNodeId || LOCAL_NODE_ID)}
-              title={`${selectedTask.taskDir}/memory.md`}
+              disabled={isNodeOffline}
+              onClick={() => {
+                if (isNodeOffline) return;
+                workspaceActions.openTaskFile(`${selectedTask.taskDir.replace(/[\\/]+$/, '')}/memory.md`, taskNodeId);
+              }}
+              title={isNodeOffline ? '节点离线，暂不支持打开远端文件' : `${selectedTask.taskDir}/memory.md`}
               className={`inline-flex h-[22px] items-center gap-1 rounded border px-1.5 text-[10px] leading-none transition-colors ${neutralPillClass}`}
             >
               <FileText className="h-2.5 w-2.5 shrink-0" />
@@ -550,11 +611,13 @@ export function TaskContextQuickActions({
           <>
             <button
               type="button"
+              disabled={isNodeOffline}
               onClick={() => {
+                if (isNodeOffline) return;
                 const agentsPath = `${selectedTask.taskDir.replace(/[\\/]+$/, '')}/AGENTS.md`;
-                workspaceActions.openTaskFile(agentsPath, taskNodeId || LOCAL_NODE_ID);
+                workspaceActions.openTaskFile(agentsPath, taskNodeId);
               }}
-              title={`${selectedTask.taskDir}/AGENTS.md`}
+              title={isNodeOffline ? '节点离线，暂不支持打开远端文件' : `${selectedTask.taskDir}/AGENTS.md`}
               className={`inline-flex h-[22px] items-center gap-1 rounded border px-1.5 text-[10px] leading-none transition-colors ${neutralPillClass}`}
             >
               <FileText className="h-2.5 w-2.5 shrink-0" />
@@ -562,8 +625,12 @@ export function TaskContextQuickActions({
             </button>
             <button
               type="button"
-              onClick={() => workspaceActions.openTaskFile(selectedTask.readmePath, taskNodeId || LOCAL_NODE_ID)}
-              title={selectedTask.readmePath}
+              disabled={isNodeOffline}
+              onClick={() => {
+                if (isNodeOffline) return;
+                workspaceActions.openTaskFile(selectedTask.readmePath, taskNodeId);
+              }}
+              title={isNodeOffline ? '节点离线，暂不支持打开远端文件' : selectedTask.readmePath}
               className={`inline-flex h-[22px] items-center gap-1 rounded border px-1.5 text-[10px] leading-none transition-colors ${neutralPillClass}`}
             >
               <FileText className="h-2.5 w-2.5 shrink-0" />

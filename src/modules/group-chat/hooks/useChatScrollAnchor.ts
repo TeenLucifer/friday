@@ -4,6 +4,7 @@ import type {
   PointerEvent as ReactPointerEvent,
 } from 'react';
 
+import { buildLegacyMessageSortKey, compareHlc } from '@shared/sync-contract';
 import type { GroupMessage } from '@/shared/types';
 
 const BOTTOM_THRESHOLD_PX = 48;
@@ -11,11 +12,18 @@ const AWAY_FROM_BOTTOM_THRESHOLD_PX = 240;
 const TOP_AUTOLOAD_THRESHOLD_PX = 80;
 const TOP_AUTOLOAD_COOLDOWN_MS = 150;
 
+function getMessageSortKey(msg: GroupMessage | undefined): string | null {
+  if (!msg) return null;
+  const explicit = msg.sortKey?.trim();
+  if (explicit) return explicit;
+  return buildLegacyMessageSortKey(msg.createdAt || new Date(0).toISOString(), msg.msgUid);
+}
+
 type PendingScrollAnchor = {
   channelId: string;
   prevScrollHeight: number;
   prevScrollTop: number;
-  prevFirstId: number | null;
+  prevFirstMsgUid: string | null;
 };
 
 export type UseChatScrollAnchorOptions = {
@@ -27,7 +35,7 @@ export type UseChatScrollAnchorOptions = {
   isLoadingOlder: boolean;
   activeChannelUnread: number;
   loadOlderMessages: (channelId?: string) => Promise<void>;
-  markRead: (lastMessageId?: number, channelId?: string) => Promise<void>;
+  markRead: (lastReadSortKey?: string, channelId?: string) => Promise<void>;
 };
 
 /**
@@ -62,15 +70,15 @@ export function useChatScrollAnchor({
   const lastProgrammaticScrollTopRef = useRef<number | null>(null);
   const lastAutoLoadAtRef = useRef(0);
   const pendingAnchorRef = useRef<PendingScrollAnchor | null>(null);
-  const prevTailRef = useRef<{ channelId: string; latestId: number }>({
+  const prevTailRef = useRef<{ channelId: string; latestSortKey: string | null }>({
     channelId: activeChannelId,
-    latestId: 0,
+    latestSortKey: null,
   });
   const isSmoothScrollingBottomRef = useRef(false);
   const smoothScrollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const lastMarkedByChannelRef = useRef<Record<string, number>>({});
+  const lastMarkedByChannelRef = useRef<Record<string, string>>({});
 
-  const latestMessageId = messages[messages.length - 1]?.id ?? 0;
+  const latestSortKey = getMessageSortKey(messages[messages.length - 1]);
 
   useEffect(
     () => () => {
@@ -131,12 +139,14 @@ export function useChatScrollAnchor({
   );
 
   const maybeMarkLatestRead = useCallback(() => {
-    if (!effectiveActive || latestMessageId <= 0) return;
-    const prevMarked = lastMarkedByChannelRef.current[activeChannelId] ?? 0;
-    if (activeChannelUnread <= 0 && prevMarked >= latestMessageId) return;
-    lastMarkedByChannelRef.current[activeChannelId] = latestMessageId;
-    void markRead(latestMessageId, activeChannelId);
-  }, [activeChannelId, activeChannelUnread, effectiveActive, latestMessageId, markRead]);
+    if (!effectiveActive || !latestSortKey) return;
+    const prevMarked = lastMarkedByChannelRef.current[activeChannelId] ?? null;
+    if (activeChannelUnread <= 0 && prevMarked !== null && compareHlc(prevMarked, latestSortKey) >= 0) {
+      return;
+    }
+    lastMarkedByChannelRef.current[activeChannelId] = latestSortKey;
+    void markRead(latestSortKey, activeChannelId);
+  }, [activeChannelId, activeChannelUnread, effectiveActive, latestSortKey, markRead]);
 
   const triggerLoadOlder = useCallback(() => {
     if (!hasMore || isLoadingOlder || isLoading || messages.length === 0) return;
@@ -149,7 +159,7 @@ export function useChatScrollAnchor({
       channelId: activeChannelId,
       prevScrollHeight: el.scrollHeight,
       prevScrollTop: el.scrollTop,
-      prevFirstId: messages[0]?.id ?? null,
+      prevFirstMsgUid: messages[0]?.msgUid ?? null,
     };
     void loadOlderMessages(activeChannelId);
   }, [activeChannelId, hasMore, isLoading, isLoadingOlder, loadOlderMessages, messages]);
@@ -163,8 +173,12 @@ export function useChatScrollAnchor({
       pendingAnchorRef.current = null;
       return;
     }
-    const currentFirstId = messages[0]?.id ?? null;
-    if (currentFirstId !== null && anchor.prevFirstId !== null && currentFirstId !== anchor.prevFirstId) {
+    const currentFirstMsgUid = messages[0]?.msgUid ?? null;
+    if (
+      currentFirstMsgUid !== null
+      && anchor.prevFirstMsgUid !== null
+      && currentFirstMsgUid !== anchor.prevFirstMsgUid
+    ) {
       const heightDelta = el.scrollHeight - anchor.prevScrollHeight;
       el.scrollTop = anchor.prevScrollTop + Math.max(0, heightDelta);
       markProgrammaticScroll(el);
@@ -232,9 +246,9 @@ export function useChatScrollAnchor({
     pendingAnchorRef.current = null;
     hasUserScrolledRef.current = false;
     isAtBottomRef.current = true;
-    prevTailRef.current = { channelId: activeChannelId, latestId: latestMessageId };
+    prevTailRef.current = { channelId: activeChannelId, latestSortKey };
     scrollToBottom('auto');
-    if (latestMessageId > 0) {
+    if (latestSortKey) {
       maybeMarkLatestRead();
     }
     // Intentionally scoped to channel switch / tab activation so incoming messages never hijack history scroll.
@@ -245,7 +259,7 @@ export function useChatScrollAnchor({
   useEffect(() => {
     const prev = prevTailRef.current;
     if (prev.channelId !== activeChannelId) {
-      prevTailRef.current = { channelId: activeChannelId, latestId: latestMessageId };
+      prevTailRef.current = { channelId: activeChannelId, latestSortKey };
       if (effectiveActive && isAtBottomRef.current) {
         scrollToBottom('auto');
         maybeMarkLatestRead();
@@ -253,29 +267,38 @@ export function useChatScrollAnchor({
       return;
     }
 
-    if (latestMessageId > prev.latestId) {
-      const previousLatestId = prev.latestId;
-      prevTailRef.current = { channelId: activeChannelId, latestId: latestMessageId };
-      if (isAtBottomRef.current || previousLatestId === 0) {
+    if (
+      latestSortKey
+      && (prev.latestSortKey === null || compareHlc(latestSortKey, prev.latestSortKey) > 0)
+    ) {
+      const previousLatestSortKey = prev.latestSortKey;
+      prevTailRef.current = { channelId: activeChannelId, latestSortKey };
+      if (isAtBottomRef.current || previousLatestSortKey === null) {
         if (effectiveActive) {
           scrollToBottom('auto');
           maybeMarkLatestRead();
         }
       } else {
-        const addedCount = Math.max(1, messages.filter((msg) => msg.id > previousLatestId).length);
+        const addedCount = Math.max(
+          1,
+          messages.filter((msg) => {
+            const sk = getMessageSortKey(msg);
+            return sk !== null && compareHlc(sk, previousLatestSortKey) > 0;
+          }).length,
+        );
         setPendingNewCount((count) => count + addedCount);
       }
       return;
     }
 
-    if (effectiveActive && isAtBottomRef.current && latestMessageId > 0 && activeChannelUnread > 0) {
+    if (effectiveActive && isAtBottomRef.current && latestSortKey && activeChannelUnread > 0) {
       maybeMarkLatestRead();
     }
   }, [
     activeChannelId,
     activeChannelUnread,
     effectiveActive,
-    latestMessageId,
+    latestSortKey,
     maybeMarkLatestRead,
     messages,
     scrollToBottom,

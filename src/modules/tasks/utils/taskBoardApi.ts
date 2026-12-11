@@ -3,10 +3,8 @@ import { api, authenticatedFetch, readApiJson } from '@/shared/api';
 import {
   COORDINATOR_TASK_ID,
   formatPlatformBadge,
-  fromTargetNodePerspective,
-  isRemoteNodeId,
-  normalizeNodeId,
-  toTargetNodePerspective,
+  isRemoteNode,
+  normalizePeerId,
   withNodeApiPrefix,
 } from '@/shared/nodeRouting';
 import type { WorkbenchRepoInfo, WorkbenchTask } from '@/shared/types';
@@ -227,7 +225,7 @@ export const CANONICAL_ROLE_RANK = new Map<string, number>([
 ]);
 
 export function makeMemberCompositeKey(nodeId?: string | null, agentId?: string | null): string {
-  return `${normalizeNodeId(nodeId)}:${agentId ?? ''}`;
+  return `${normalizePeerId(nodeId)}:${agentId ?? ''}`;
 }
 
 export function parseMemberCompositeKey(rawKey: string): { nodeId?: string; agentId: string } {
@@ -246,8 +244,8 @@ export function formatAgentNodeGroup(
   nodeName?: string | null,
   platform?: string | null,
 ): string {
-  const normalized = normalizeNodeId(nodeId);
-  const remote = isRemoteNodeId(normalized);
+  const normalized = normalizePeerId(nodeId);
+  const remote = isRemoteNode(normalized);
   const displayName = nodeName?.trim() || (remote ? normalized : '本机');
   return `${formatPlatformBadge(platform, remote)} · ${displayName}`;
 }
@@ -256,8 +254,8 @@ export function compareGroupedAgents(
   a: { nodeId?: string | null; nodeName?: string | null; role?: string | null; name: string },
   b: { nodeId?: string | null; nodeName?: string | null; role?: string | null; name: string },
 ): number {
-  const aRemote = isRemoteNodeId(normalizeNodeId(a.nodeId));
-  const bRemote = isRemoteNodeId(normalizeNodeId(b.nodeId));
+  const aRemote = isRemoteNode(normalizePeerId(a.nodeId));
+  const bRemote = isRemoteNode(normalizePeerId(b.nodeId));
   if (aRemote !== bRemote) return aRemote ? 1 : -1;
 
   const aGroup = formatAgentNodeGroup(a.nodeId, a.nodeName);
@@ -293,29 +291,26 @@ export async function fetchAllAgents(scope: 'all' | 'local' = 'all'): Promise<Ta
 
 export function normalizeTaskProjectMemberRecord(
   member: TaskProjectMemberRecord,
-  sourceNodeId?: string | null,
+  fallbackNodeId?: string | null,
 ): TaskProjectMemberRecord {
-  const normalizedSource = normalizeNodeId(sourceNodeId);
-  if (!isRemoteNodeId(normalizedSource)) {
-    return member;
-  }
-
+  const projectNodeId = normalizePeerId(member.projectNodeId, fallbackNodeId);
+  const agentNodeId = normalizePeerId(member.agentNodeId, fallbackNodeId);
   return {
     ...member,
-    projectNodeId: fromTargetNodePerspective(member.projectNodeId, normalizedSource),
-    agentNodeId: fromTargetNodePerspective(member.agentNodeId, normalizedSource),
+    projectNodeId,
+    agentNodeId,
     ...(member.agent
       ? {
           agent: {
             ...member.agent,
-            nodeId: fromTargetNodePerspective(member.agent.nodeId, normalizedSource),
+            nodeId: normalizePeerId(member.agent.nodeId, agentNodeId),
           },
         }
       : {}),
   };
 }
 
-/** Encodes a task's `(assigneeNodeId, assigneeAgentId)` into a composite FridaySelect value (`nodeId:agentId`). */
+/** Encodes a task's `(assigneeNodeId, assigneeAgentId)` into a composite FridaySelect value (`peerId:agentId`). */
 export function resolveAssigneeCompositeValue(
   assigneeAgentId: string | null | undefined,
   assigneeNodeId: string | null | undefined,
@@ -330,7 +325,7 @@ export function resolveAssigneeCompositeValue(
   return makeMemberCompositeKey(assigneeNodeId || fallbackNodeId, trimmedAgentId);
 }
 
-/** Decodes a composite FridaySelect assignee value (`nodeId:agentId`) into `{ assigneeAgentId, assigneeNodeId }`. */
+/** Decodes a composite FridaySelect assignee value (`peerId:agentId`) into `{ assigneeAgentId, assigneeNodeId }`. */
 export function decodeAssigneeCompositeValue(
   rawValue: string | null | undefined,
 ): { assigneeAgentId: string | null; assigneeNodeId: string | null } {
@@ -345,20 +340,18 @@ export function decodeAssigneeCompositeValue(
   }
   return {
     assigneeAgentId: agentId,
-    assigneeNodeId: parsed.nodeId ? normalizeNodeId(parsed.nodeId) : null,
+    assigneeNodeId: parsed.nodeId ? normalizePeerId(parsed.nodeId) : null,
   };
 }
 
 function normalizeExtendedTaskMembers(
   task: ExtendedWorkbenchTask | undefined,
-  sourceNodeId?: string | null,
+  fallbackNodeId?: string | null,
 ): ExtendedWorkbenchTask | undefined {
   if (!task || !Array.isArray(task.members)) return task;
-  const normalizedSource = normalizeNodeId(sourceNodeId);
-  if (!isRemoteNodeId(normalizedSource)) return task;
   return {
     ...task,
-    members: task.members.map((member) => normalizeTaskProjectMemberRecord(member, normalizedSource)),
+    members: task.members.map((member) => normalizeTaskProjectMemberRecord(member, fallbackNodeId)),
   };
 }
 
@@ -376,7 +369,7 @@ export async function fetchTaskMembers(
     : [];
 }
 
-/** Binds an existing agent to a project via `POST /api/tasks/:taskId/members`. */
+/** Binds an existing agent to a project via `POST /api/tasks/:taskId/members` using canonical peerIds. */
 export async function bindTaskMember(
   taskId: string,
   payload: { agentId: string; agentNodeId?: string; memberRole?: TaskProjectMemberRole },
@@ -385,7 +378,7 @@ export async function bindTaskMember(
   const outboundPayload = {
     ...payload,
     ...(payload.agentNodeId?.trim()
-      ? { agentNodeId: toTargetNodePerspective(payload.agentNodeId, nodeId) }
+      ? { agentNodeId: normalizePeerId(payload.agentNodeId) }
       : {}),
   };
   const response = await authenticatedFetch(
@@ -403,18 +396,16 @@ export async function bindTaskMember(
   };
 }
 
-/** Unbinds an agent from a project via `DELETE /api/tasks/:taskId/members/:agentId`. */
+/** Unbinds an agent from a project via `DELETE /api/tasks/:taskId/members/:agentId?agentNodeId=<peerId>`. */
 export async function unbindTaskMember(
   taskId: string,
   agentId: string,
   nodeId?: string,
   agentNodeId?: string,
 ): Promise<{ removed: boolean; agentId: string; task?: ExtendedWorkbenchTask }> {
-  const outboundAgentNodeId = agentNodeId?.trim()
-    ? toTargetNodePerspective(agentNodeId, nodeId)
-    : undefined;
-  const querySuffix = outboundAgentNodeId
-    ? `?agentNodeId=${encodeURIComponent(outboundAgentNodeId)}`
+  const canonicalAgentNodeId = agentNodeId?.trim() ? normalizePeerId(agentNodeId) : undefined;
+  const querySuffix = canonicalAgentNodeId
+    ? `?agentNodeId=${encodeURIComponent(canonicalAgentNodeId)}`
     : '';
   const response = await authenticatedFetch(
     withNodeApiPrefix(

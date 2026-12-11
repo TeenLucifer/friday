@@ -12,9 +12,10 @@ import {
 } from '@/modules/project-workspace/utils/workspacePathUtils';
 import {
   COORDINATOR_TASK_ID,
-  isRemoteNodeId,
-  normalizeNodeId,
+  isLocalNode,
+  isRemoteNode,
   normalizePathKey,
+  normalizePeerId,
 } from '@/shared/nodeRouting';
 import type {
   CodeEditorDiffInfo,
@@ -58,6 +59,7 @@ export function useWorkspaceTerminalLaunch({
     registerWorkspaceActions,
     dockApiRef,
     activeNodeIdRef,
+    selfPeerIdRef,
     projectsRef,
     selectedProjectRef,
     selectedSessionRef,
@@ -103,7 +105,7 @@ export function useWorkspaceTerminalLaunch({
       label?: string;
     }) => {
       const api = dockApiRef.current;
-      const normalizedNode = normalizeNodeId(options?.nodeId ?? activeNodeIdRef.current);
+      const normalizedNode = normalizePeerId(options?.nodeId ?? activeNodeIdRef.current, selfPeerIdRef.current);
       const project = options?.project
         ?? resolveWorkbenchProject(normalizedNode)
         ?? (canReadLocalProjectsCache(normalizedNode) ? selectedProjectRef.current : null);
@@ -184,6 +186,7 @@ export function useWorkspaceTerminalLaunch({
       panelTaskMetaRef,
       resolveWorkbenchProject,
       selectedProjectRef,
+      selfPeerIdRef,
       setFocusedTask,
       setSelectedTaskId,
     ],
@@ -198,7 +201,7 @@ export function useWorkspaceTerminalLaunch({
       const normalizedSession: ProjectSession = resolvedProvider
         ? { ...session, provider: resolvedProvider, __provider: resolvedProvider }
         : session;
-      const normalizedNode = normalizeNodeId(nodeId);
+      const normalizedNode = normalizePeerId(nodeId, selfPeerIdRef.current);
       const baseTitle = getSessionTitle(normalizedSession) || `${resolvedProvider ?? 'CLI'} · ${project.displayName}`;
       const resolvedTitle = formatNodeTabTitle(baseTitle, normalizedNode);
 
@@ -225,7 +228,7 @@ export function useWorkspaceTerminalLaunch({
         if (
           panelParams?.kind === 'terminal'
           && panelParams.session?.id === normalizedSession.id
-          && normalizeNodeId(panelParams.nodeId) === normalizedNode
+          && normalizePeerId(panelParams.nodeId, selfPeerIdRef.current) === normalizedNode
         ) {
           if (resolvedTitle && panel.title !== resolvedTitle) {
             panel.api.setTitle(resolvedTitle);
@@ -312,6 +315,7 @@ export function useWorkspaceTerminalLaunch({
       handleRegisterPanelKill,
       handleSessionBound,
       readNodeContext,
+      selfPeerIdRef,
       setFocusedTask,
       setSelectedTaskId,
       syncSelectedTaskForPanel,
@@ -321,7 +325,8 @@ export function useWorkspaceTerminalLaunch({
   const openTaskSession = useCallback(
     (binding: WorkbenchTaskSessionBinding, preferredRepo?: string, taskId?: string, nodeId?: string) => {
       const isFridayTask = taskId === COORDINATOR_TASK_ID;
-      const normalizedNode = normalizeNodeId(nodeId ?? activeNodeIdRef.current);
+      const selfId = selfPeerIdRef.current;
+      const normalizedNode = normalizePeerId(nodeId ?? activeNodeIdRef.current, selfId);
       const fridayProject = isFridayTask ? resolveFridayProject(normalizedNode) : null;
       const trimmedPreferredRepo = preferredRepo?.trim();
       const preferredRepoProject =
@@ -373,11 +378,11 @@ export function useWorkspaceTerminalLaunch({
           __projectId: owner.projectId,
           summary: binding.label || binding.id,
         };
-        if (!isRemoteNodeId(normalizedNode)) {
+        if (isLocalNode(normalizedNode, selfId)) {
           lastOpenedSessionKeyRef.current = `${sessionSelectTriggerRef.current}:${fallbackSession.id}`;
         }
         openSessionPanel(owner, fallbackSession, normalizedNode, taskId);
-        if (!isRemoteNodeId(normalizedNode)) {
+        if (isLocalNode(normalizedNode, selfId)) {
           onDockSessionFocusRef.current?.(owner, fallbackSession);
         }
       };
@@ -388,7 +393,7 @@ export function useWorkspaceTerminalLaunch({
         return;
       }
 
-      if (!isRemoteNodeId(normalizedNode)) return;
+      if (!isRemoteNode(normalizedNode, selfId)) return;
 
       void ensureRemoteWorkbenchProject(normalizedNode).then((remoteOwner) => {
         const trimmedRepo = preferredRepo?.trim();
@@ -444,6 +449,7 @@ export function useWorkspaceTerminalLaunch({
       readNodeContext,
       resolveFridayProject,
       resolveProjectForRepo,
+      selfPeerIdRef,
       sessionSelectTriggerRef,
     ],
   );
@@ -459,7 +465,8 @@ export function useWorkspaceTerminalLaunch({
       cwd?: string;
       label?: string;
     }) => {
-      const normalizedNode = normalizeNodeId(options.nodeId ?? activeNodeIdRef.current);
+      const selfId = selfPeerIdRef.current;
+      const normalizedNode = normalizePeerId(options.nodeId ?? activeNodeIdRef.current, selfId);
       const explicitCwd = options.cwd?.trim();
       let targetProject: Project | null = null;
 
@@ -494,7 +501,7 @@ export function useWorkspaceTerminalLaunch({
       }
 
       if (!targetProject) {
-        if (options.taskId === COORDINATOR_TASK_ID && isRemoteNodeId(normalizedNode)) {
+        if (options.taskId === COORDINATOR_TASK_ID && isRemoteNode(normalizedNode, selfId)) {
           void ensureRemoteWorkbenchProject(normalizedNode).then((remoteOwner) => {
             if (!remoteOwner) return;
             const baseRoot = (remoteOwner.fullPath || remoteOwner.path || '').replace(/[\\/]+$/, '');
@@ -541,6 +548,7 @@ export function useWorkspaceTerminalLaunch({
       resolveTaskDirProject,
       resolveWorkbenchProject,
       selectedProjectRef,
+      selfPeerIdRef,
     ],
   );
 

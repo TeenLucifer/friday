@@ -16,7 +16,7 @@ import {
   parseActiveDockPanelEvent,
   type ActiveDockPanelState,
 } from '@/shared/hooks/useActiveDockPanel';
-import { COORDINATOR_TASK_ID, isRemoteNodeId, normalizeNodeId } from '@/shared/nodeRouting';
+import { COORDINATOR_TASK_ID, normalizePeerId } from '@/shared/nodeRouting';
 import {
   PixelChatIcon,
   PixelPlusIcon,
@@ -33,7 +33,7 @@ import SidebarNodeSwitcherMenu from '@/modules/sidebar/SidebarNodeSwitcherMenu';
 import SidebarRepoFilesPanel from '@/modules/sidebar/SidebarRepoFilesPanel';
 import SidebarTaskList from '@/modules/sidebar/SidebarTaskList';
 
-const WORKBENCH_SECTIONS_STORAGE_KEY = 'friday:sidebar-workbench-sections';
+const WORKBENCH_SECTIONS_STORAGE_KEY = 'friday.v3.sidebar-workbench-sections';
 
 type WorkbenchSectionsState = {
   projects: boolean;
@@ -128,7 +128,7 @@ export default function SidebarContent({
     workbenchProjectId,
   } = useTasks() as TasksContextWithSnapshots;
   const agentsCtx = useAgentsOptional();
-  const { nodes } = useNodes();
+  const { nodes, selfPeerId } = useNodes();
   const groupChat = useGroupChatOptional();
 
   // Top-level mode for the sidebar drawer: Workbench (tasks) vs Chat channels (controlled by desktop Activity Rail when provided).
@@ -238,35 +238,24 @@ export default function SidebarContent({
     [groupChat],
   );
 
-  const offlineRemoteNodeIds = useMemo(() => {
-    const set = new Set<string>();
-    for (const node of nodes) {
-      const nid = normalizeNodeId(node.id);
-      if (isRemoteNodeId(nid) && !node.isLocal && node.status !== 'online') {
-        set.add(nid);
-      }
-    }
-    return set;
-  }, [nodes]);
-
   const activeProjectCount = useMemo(() => {
     const nodeIds = new Set<string>();
     for (const node of nodes) {
-      const nid = normalizeNodeId(node.id);
-      if (!offlineRemoteNodeIds.has(nid)) {
+      const nid = normalizePeerId(node.id, selfPeerId);
+      if (nid) {
         nodeIds.add(nid);
       }
     }
     if (snapshotsByNode) {
       for (const key of Object.keys(snapshotsByNode)) {
-        const nid = normalizeNodeId(key);
-        if (!offlineRemoteNodeIds.has(nid) && !snapshotsByNode[key]?.isOffline) {
+        const nid = normalizePeerId(key, selfPeerId);
+        if (nid) {
           nodeIds.add(nid);
         }
       }
     }
-    const normalizedActive = normalizeNodeId(activeNodeId);
-    if (nodeIds.size === 0 && !offlineRemoteNodeIds.has(normalizedActive)) {
+    const normalizedActive = normalizePeerId(activeNodeId, selfPeerId);
+    if (nodeIds.size === 0 && normalizedActive) {
       nodeIds.add(normalizedActive);
     }
 
@@ -284,15 +273,11 @@ export default function SidebarContent({
       }
     }
     return total;
-  }, [activeNodeId, getNodeSnapshot, nodes, offlineRemoteNodeIds, snapshotsByNode, tasks]);
+  }, [activeNodeId, getNodeSnapshot, nodes, selfPeerId, snapshotsByNode, tasks]);
   const activeAgentCount = useMemo(
     () =>
-      (agentsCtx?.agents ?? []).filter(
-        (agent) =>
-          agent.status !== 'archived'
-          && !offlineRemoteNodeIds.has(normalizeNodeId(agent.nodeId)),
-      ).length,
-    [agentsCtx?.agents, offlineRemoteNodeIds],
+      (agentsCtx?.agents ?? []).filter((agent) => agent.status !== 'archived').length,
+    [agentsCtx?.agents],
   );
 
   const effectiveMode: SidebarMode = !groupChat && sidebarMode === 'chat' ? 'tasks' : sidebarMode;

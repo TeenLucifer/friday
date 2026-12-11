@@ -55,11 +55,10 @@ import {
 } from '@/modules/group-chat/group-chat.mcp-registrar.js';
 import { createGroupChatRouter, type GroupChatRouterOptions } from '@/modules/group-chat/group-chat.routes.js';
 import {
-  buildNodeSyncCursorId,
   buildRemoteGroupSyncWsUrl,
   createGroupChatSyncManager,
-  GROUP_SYNC_CAPABILITY_CHANNEL_SYNC,
   GROUP_SYNC_CAPABILITY_MEMBERS_RPC,
+  GROUP_SYNC_CAPABILITY_SYNC_V3,
   type GroupChatSyncManager,
   type GroupChatSyncManagerDependencies,
   type GroupSyncSocketFactory,
@@ -70,7 +69,6 @@ import {
   buildDmChannelId,
   buildGroupMemberId,
   buildGroupMentionHandle,
-  buildProjectChannelId,
   buildSessionParticipantKey,
   buildTaskParticipantKey,
   createGlobalProjectChannelId,
@@ -87,45 +85,35 @@ import {
   messageMentionsLocalOwner,
   messageMentionsUser,
   OWNER_DISPLAY_NAME,
-  OWNER_PARTICIPANT_KEY,
   OWNER_READER_ID,
   OWNER_TASK_ID,
   parseDmChannelId,
   parseGroupMemberIdTarget,
   parseParticipantKey,
-  parseProjectChannelId,
   parseStructuredMention,
   resolveProjectChannelRef,
   USER_PARTICIPANT_KEY,
   USER_READER_ID,
   validateAndNormalizeMentions,
-  type AgentMetaOriginMeta,
-  type AgentMetaUpdatedEvent,
-  type AgentProgressionOriginMeta,
-  type AgentProgressionUpdatedEvent,
   type ClientVisibilityState,
   type DmTargetInput,
   type EnsureDmChannelInput,
   type EnsureProjectGroupChannelInput,
   type EnsureProjectGroupChannelMember,
-  type GroupChannelOriginMeta,
   type GroupChatService,
   type GroupChatServiceDependencies,
   type GroupMessageOriginMeta,
   type GroupWebSocketLike,
-  type IngestRemoteGroupChannelInput,
-  type IngestRemoteGroupMessageInput,
   type ListGroupMembersOptions,
   type LocalGroupMembersSnapshot,
   type ParsedStructuredMention,
-  type RemoteAgentAvatarRecord,
   type RemoteMembersQuerier,
-  type RemoteNodeAgentsFetcher,
   type RemoteNodeMembersQueryOutcome,
   type SendGroupMessageInput,
   type SyncProjectGroupChannelInput,
 } from '@/modules/group-chat/group-chat.service.js';
 import { deriveNodeDisplayName, type NodesService } from '@/modules/nodes/index.js';
+import type { SyncService } from '@/modules/sync/index.js';
 import type { TasksService } from '@/modules/tasks/index.js';
 
 export {
@@ -136,9 +124,7 @@ export {
   buildGroupMemberId,
   buildGroupMentionHandle,
   buildMainGroupUserMentionPrompt,
-  buildNodeSyncCursorId,
   buildOwnerWakeupPrompt,
-  buildProjectChannelId,
   buildProjectGroupWakeupPrompt,
   buildProjectOnboardingPrompt,
   buildRemoteGroupSyncWsUrl,
@@ -158,8 +144,8 @@ export {
   getDefaultGroupAssetsDir,
   GROUP_IMAGE_MIME_BY_EXT,
   GROUP_MCP_SERVER_NAME,
-  GROUP_SYNC_CAPABILITY_CHANNEL_SYNC,
   GROUP_SYNC_CAPABILITY_MEMBERS_RPC,
+  GROUP_SYNC_CAPABILITY_SYNC_V3,
   ingestSyncedAttachmentsToHubAssets,
   ingestSyncedAttachmentsToLocalAssets,
   isAllMentionToken,
@@ -176,13 +162,11 @@ export {
   messageMentionsLocalOwner,
   messageMentionsUser,
   OWNER_DISPLAY_NAME,
-  OWNER_PARTICIPANT_KEY,
   OWNER_READER_ID,
   OWNER_TASK_ID,
   parseDmChannelId,
   parseGroupMemberIdTarget,
   parseParticipantKey,
-  parseProjectChannelId,
   parseStructuredMention,
   readAttachmentBlobsForSync,
   registerGroupChatMcpForLocalClients,
@@ -203,10 +187,6 @@ export {
 };
 
 export type {
-  AgentMetaOriginMeta,
-  AgentMetaUpdatedEvent,
-  AgentProgressionOriginMeta,
-  AgentProgressionUpdatedEvent,
   ClientVisibilityState,
   DmTargetInput,
   DmWakeTarget,
@@ -214,7 +194,6 @@ export type {
   EnsureProjectGroupChannelInput,
   EnsureProjectGroupChannelMember,
   GroupAttachmentSyncBlob,
-  GroupChannelOriginMeta,
   GroupChatCoordinator,
   GroupChatCoordinatorDependencies,
   GroupChatRouterOptions,
@@ -226,8 +205,6 @@ export type {
   GroupSyncSocketFactory,
   GroupSyncStatusSnapshot,
   GroupWebSocketLike,
-  IngestRemoteGroupChannelInput,
-  IngestRemoteGroupMessageInput,
   IngestSyncedAttachmentsOptions,
   IngestSyncedAttachmentsResult,
   ListGroupMembersOptions,
@@ -239,9 +216,7 @@ export type {
   ProjectOnboardingWakeupInput,
   ProjectOnboardingWakeupResult,
   RegisterLocalMcpOptions,
-  RemoteAgentAvatarRecord,
   RemoteMembersQuerier,
-  RemoteNodeAgentsFetcher,
   RemoteNodeMembersQueryOutcome,
   ResolveGroupAttachmentsOptions,
   SendGroupMessageInput,
@@ -250,21 +225,24 @@ export type {
 
 /**
  * Composition root factory used by `server/index.ts` to mount `/mcp/group`,
- * `/api/group`, `/ws/group`, `/ws/group-sync`, and start the coordinator & multi-node sync manager.
+ * `/api/group`, `/ws/group`, `/ws/group-sync`, and start the coordinator & v3.0.0 sync manager.
  */
 export function createGroupChatModule(options: {
   workbenchRoot: string;
   tasksService: TasksService;
+  syncService: SyncService;
   nodesService?: NodesService;
   serverPort?: number;
   resolveProviderSessionId?: (sessionId: string, provider: string) => string | null | undefined;
 }) {
   const service = createGroupChatService({
     tasksService: options.tasksService,
+    syncService: options.syncService,
     workbenchRoot: options.workbenchRoot,
-    getSelfPeerId: () => options.nodesService?.getSelfId() ?? null,
+    getNodeId: () => options.nodesService?.getSelfId() ?? options.syncService.getSelfPeerId(),
     getRemoteNodeById: (nodeId) => options.nodesService?.getStoredNodeById(nodeId),
     listRemoteNodes: () => options.nodesService?.listStoredRemoteNodes() ?? [],
+    isPeerOnline: (peerId) => options.nodesService?.isPeerOnline(peerId) ?? true,
     resolveRemoteNodeName: (nodeId) => {
       const node = options.nodesService?.getStoredNodeById(nodeId);
       return node ? deriveNodeDisplayName(node.name, node.url, node.remoteHostname) : null;
@@ -278,6 +256,7 @@ export function createGroupChatModule(options: {
   });
   const syncManager = createGroupChatSyncManager({
     groupChatService: service,
+    syncService: options.syncService,
     nodesService: options.nodesService,
   });
   service.setRemoteMembersQuerier((queryOptions) => syncManager.queryRemoteMembers(queryOptions));

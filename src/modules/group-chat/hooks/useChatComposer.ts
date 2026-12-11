@@ -412,8 +412,6 @@ export function useChatComposer({
     const artifactPaths = currentReady.map((item) => item.uploadedPath!);
     const resolvedMentions = Array.from(new Set(mentionsSnapshot.map((entry) => entry.id)));
 
-    editorRef.current?.clear();
-    clearChannelDraft(targetChannelId, { revokeObjectUrls: false });
     setUploadErrorState((prev) => (prev?.channelId === targetChannelId ? null : prev));
     setSuggestionState(EMPTY_MENTION_SUGGESTION_STATE);
 
@@ -435,6 +433,7 @@ export function useChatComposer({
       artifactPaths.length > 0 ? artifactPaths : undefined,
     );
     if (!sent) {
+      // Preserve draft verbatim on failure (including OWNER_NODE_OFFLINE 403) without clearing editor DOM.
       const currentStored = draftsByChannelRef.current[targetChannelId];
       if (!currentStored || (!currentStored.text && currentStored.mentions.length === 0)) {
         setChannelDraftDocument(targetChannelId, {
@@ -452,6 +451,10 @@ export function useChatComposer({
       }
       return;
     }
+    if (activeChannelIdRef.current === targetChannelId) {
+      editorRef.current?.clear();
+    }
+    clearChannelDraft(targetChannelId, { revokeObjectUrls: false });
     if (typeof URL.revokeObjectURL === 'function') {
       for (const item of stagedSnapshot) {
         if (item.previewUrl) URL.revokeObjectURL(item.previewUrl);

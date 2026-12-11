@@ -21,9 +21,9 @@ import {
 } from '@/modules/tasks/utils/taskBoardApi';
 import {
   COORDINATOR_TASK_ID,
-  isRemoteNodeId,
-  LOCAL_NODE_ID,
-  normalizeNodeId,
+  isLocalNode,
+  isRemoteNode,
+  normalizePeerId,
 } from '@/shared/nodeRouting';
 import { FridaySelect, PixelCloseIcon, type FridaySelectOption } from '@/shared/ui';
 import type {
@@ -96,24 +96,24 @@ export default function TaskFormModal({
   const [reposManuallyEdited, setReposManuallyEdited] = useState(false);
   const [goal, setGoal] = useState('');
 
-  const { nodes, activeNodeId } = useNodes();
-  const targetProjectNodeId = normalizeNodeId(nodeId ?? activeNodeId);
+  const { selfPeerId, nodes, activeNodeId } = useNodes();
+  const targetProjectNodeId = normalizePeerId(nodeId ?? activeNodeId, selfPeerId);
   const platformByNodeId = useMemo(() => {
     const map = new Map<string, string | undefined>();
     for (const node of nodes) {
-      map.set(normalizeNodeId(node.id), node.platform);
+      map.set(normalizePeerId(node.id, selfPeerId), node.platform);
     }
     return map;
-  }, [nodes]);
+  }, [nodes, selfPeerId]);
 
   const nodeNameById = useMemo(() => {
     const map = new Map<string, string>();
     for (const node of nodes) {
       const label = node.displayName?.trim() || node.name?.trim() || node.id;
-      if (label) map.set(normalizeNodeId(node.id), label);
+      if (label) map.set(normalizePeerId(node.id, selfPeerId), label);
     }
     return map;
-  }, [nodes]);
+  }, [nodes, selfPeerId]);
 
   // Project creation member selection (PM defaults to Friday; optional extra members, keyed by `nodeId:agentId`).
   const [fetchedAgents, setFetchedAgents] = useState<TaskAgentRecord[]>([]);
@@ -159,14 +159,14 @@ export default function TaskFormModal({
   const defaultFridayPmKey = useMemo(() => {
     const found =
       activeAgents.find(
-        (agent) => isFridayAgent(agent) && normalizeNodeId(agent.nodeId) === targetProjectNodeId,
+        (agent) => isFridayAgent(agent) && normalizePeerId(agent.nodeId, selfPeerId) === targetProjectNodeId,
       )
       ?? activeAgents.find(
-        (agent) => isFridayAgent(agent) && normalizeNodeId(agent.nodeId) === LOCAL_NODE_ID,
+        (agent) => isFridayAgent(agent) && isLocalNode(agent.nodeId, selfPeerId),
       )
       ?? activeAgents.find((agent) => isFridayAgent(agent));
     return found ? makeMemberCompositeKey(found.nodeId, found.id) : '';
-  }, [activeAgents, targetProjectNodeId]);
+  }, [activeAgents, selfPeerId, targetProjectNodeId]);
   const pmAgentKey = pmOverride ?? defaultFridayPmKey;
 
   const memberCandidates = useMemo(
@@ -219,11 +219,11 @@ export default function TaskFormModal({
     return [
       { value: '', label: '暂不指定 PM' },
       ...sorted.map((agent) => {
-        const normalizedNode = normalizeNodeId(agent.nodeId);
+        const normalizedNode = normalizePeerId(agent.nodeId, selfPeerId);
         const resolvedNodeName = agent.nodeName?.trim() || nodeNameById.get(normalizedNode);
         const isDuplicateName = (nameCounts.get(agent.name.trim()) ?? 0) > 1;
         const displayLabel = isDuplicateName
-          ? `${agent.name} (${resolvedNodeName || (isRemoteNodeId(normalizedNode) ? normalizedNode : '本机')})`
+          ? `${agent.name} (${resolvedNodeName || (isRemoteNode(normalizedNode, selfPeerId) ? normalizedNode : '本机')})`
           : agent.name;
         return {
           value: makeMemberCompositeKey(agent.nodeId, agent.id),

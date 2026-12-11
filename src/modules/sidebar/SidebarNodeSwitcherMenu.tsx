@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { Check, ChevronDown, Server } from 'lucide-react';
 
 import { NodeManagerModal, useNodes } from '@/modules/nodes';
-import { formatPlatformDisplayName, LOCAL_NODE_ID, normalizeNodeId } from '@/shared/nodeRouting';
+import { formatPlatformDisplayName } from '@/shared/nodeRouting';
 import type { WorkbenchNodeInfo } from '@/shared/types';
 import { PixelPokeBallBrandMark, PixelPokeBallIcon } from '@/shared/ui';
 
@@ -53,20 +53,26 @@ type SidebarNodeSwitcherMenuProps = {
 
 /** Compact machine switcher dropdown capsule mounted inside the 44px Activity Rail or mobile drawer header. */
 export default function SidebarNodeSwitcherMenu({ variant = 'default' }: SidebarNodeSwitcherMenuProps) {
-  const { nodes, onlineNodes, activeNodeId, activeNode, setActiveNodeId } = useNodes();
+  const { selfPeerId, nodes, activeNodeId, activeNode, setActiveNodeId } = useNodes();
   const [menuOpen, setMenuOpen] = useState(false);
   const [nodeModalOpen, setNodeModalOpen] = useState(false);
   const containerRef = useRef<HTMLDivElement | null>(null);
 
   const visibleNodes = useMemo(
     () =>
-      Array.isArray(onlineNodes)
-        ? onlineNodes
-        : nodes.filter(
-            (node) => node.isLocal || normalizeNodeId(node.id) === LOCAL_NODE_ID || node.status === 'online',
-          ),
-    [nodes, onlineNodes],
+      [...nodes].sort((a, b) => {
+        if (a.isLocal !== b.isLocal) return a.isLocal ? -1 : 1;
+        return (a.displayName || a.id).localeCompare(b.displayName || b.id, 'zh-CN');
+      }),
+    [nodes],
   );
+
+  const resolvedActiveNode: WorkbenchNodeInfo = activeNode ?? {
+    id: selfPeerId,
+    displayName: '本机',
+    status: 'online',
+    isLocal: true,
+  };
 
   useEffect(() => {
     if (!menuOpen) return undefined;
@@ -88,7 +94,7 @@ export default function SidebarNodeSwitcherMenu({ variant = 'default' }: Sidebar
     };
   }, [menuOpen]);
 
-  const activeCompactLabel = formatUltraCompactNodeLabel(activeNode);
+  const activeCompactLabel = formatUltraCompactNodeLabel(resolvedActiveNode);
   const isRail = variant === 'rail';
   const isRailBrand = variant === 'rail-brand';
 
@@ -105,7 +111,7 @@ export default function SidebarNodeSwitcherMenu({ variant = 'default' }: Sidebar
           aria-haspopup="menu"
           aria-expanded={menuOpen}
           aria-label={`FRIDAY · 切换机器：${activeCompactLabel}`}
-          title={`FRIDAY · ${formatNodeTooltip(activeNode)}`}
+          title={`FRIDAY · ${formatNodeTooltip(resolvedActiveNode)}`}
           onClick={() => setMenuOpen((prev) => !prev)}
           className={`relative flex h-10 w-full shrink-0 items-center justify-center transition-colors ${
             menuOpen ? 'bg-accent/75' : 'hover:bg-accent/60'
@@ -116,7 +122,7 @@ export default function SidebarNodeSwitcherMenu({ variant = 'default' }: Sidebar
             data-testid="friday-online-dot"
             aria-hidden="true"
             className={`absolute bottom-1.5 right-1.5 h-1.5 w-1.5 rounded-[1px] ring-1 ring-background ${
-              activeNode.status === 'online' ? 'bg-[#16A34A] dark:bg-[#34D399]' : 'bg-muted-foreground/45'
+              resolvedActiveNode.status === 'online' ? 'bg-[#16A34A] dark:bg-[#34D399]' : 'bg-muted-foreground/45'
             }`}
           />
         </button>
@@ -127,7 +133,7 @@ export default function SidebarNodeSwitcherMenu({ variant = 'default' }: Sidebar
           aria-haspopup="menu"
           aria-expanded={menuOpen}
           aria-label={`切换机器：${activeCompactLabel}`}
-          title={formatNodeTooltip(activeNode)}
+          title={formatNodeTooltip(resolvedActiveNode)}
           onClick={() => setMenuOpen((prev) => !prev)}
           className={`relative flex h-8 w-8 items-center justify-center rounded-md border transition-colors ${
             menuOpen
@@ -139,7 +145,7 @@ export default function SidebarNodeSwitcherMenu({ variant = 'default' }: Sidebar
           <span
             aria-hidden="true"
             className={`absolute bottom-1 right-1 h-1.5 w-1.5 rounded-[1px] ${
-              activeNode.status === 'online' ? 'bg-[#16A34A] dark:bg-[#34D399]' : 'bg-muted-foreground/45'
+              resolvedActiveNode.status === 'online' ? 'bg-[#16A34A] dark:bg-[#34D399]' : 'bg-muted-foreground/45'
             }`}
           />
         </button>
@@ -150,7 +156,7 @@ export default function SidebarNodeSwitcherMenu({ variant = 'default' }: Sidebar
           aria-haspopup="menu"
           aria-expanded={menuOpen}
           aria-label={`切换机器：${activeCompactLabel}`}
-          title={formatNodeTooltip(activeNode)}
+          title={formatNodeTooltip(resolvedActiveNode)}
           onClick={() => setMenuOpen((prev) => !prev)}
           className={`inline-flex h-6 items-center gap-1.5 rounded-md border px-2 text-[11px] font-medium transition-colors ${
             menuOpen
@@ -161,7 +167,7 @@ export default function SidebarNodeSwitcherMenu({ variant = 'default' }: Sidebar
           <PixelPokeBallIcon className="h-3.5 w-3.5 shrink-0" />
           <span
             className={`h-1.5 w-1.5 shrink-0 rounded-[1px] ${
-              activeNode.status === 'online' ? 'bg-[#16A34A] dark:bg-[#34D399]' : 'bg-muted-foreground/45'
+              resolvedActiveNode.status === 'online' ? 'bg-[#16A34A] dark:bg-[#34D399]' : 'bg-muted-foreground/45'
             }`}
           />
           <span
@@ -218,6 +224,11 @@ export default function SidebarNodeSwitcherMenu({ variant = 'default' }: Sidebar
                   {node.isLocal && (
                     <span className="shrink-0 rounded bg-muted px-1 py-0.5 text-[9px] font-normal text-muted-foreground">
                       本机
+                    </span>
+                  )}
+                  {!node.isLocal && node.status !== 'online' && (
+                    <span className="shrink-0 rounded bg-muted px-1 py-0.5 text-[9px] font-normal text-muted-foreground">
+                      离线
                     </span>
                   )}
                   {isActive && <Check className="h-3.5 w-3.5 shrink-0 text-primary" />}

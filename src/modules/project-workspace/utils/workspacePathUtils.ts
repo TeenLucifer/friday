@@ -1,5 +1,5 @@
 import { dispatchActiveDockPanel, type ActiveDockPanelState } from '@/shared/hooks/useActiveDockPanel';
-import { LOCAL_NODE_ID, normalizeNodeId, normalizePathKey } from '@/shared/nodeRouting';
+import { isLocalNode, normalizePathKey, normalizePeerId } from '@/shared/nodeRouting';
 import type { Project, ProjectSession, WorkbenchRepoInfo } from '@/shared/types';
 
 export type WorkspaceFileTreeEntry = {
@@ -65,14 +65,14 @@ export function resolveTaskFilePathForOwner(filePath: string, owner: Project): s
 }
 
 export function filePanelId(projectId: string | undefined, filePath: string, nodeId?: string): string {
-  const normalizedNode = normalizeNodeId(nodeId);
-  const nodeSegment = normalizedNode === LOCAL_NODE_ID ? '' : `${normalizedNode}:`;
-  return `file:${nodeSegment}${projectId || 'local'}:${normalizePathKey(filePath)}`;
+  const normalizedNode = normalizePeerId(nodeId);
+  const nodeSegment = isLocalNode(normalizedNode) ? '' : `${normalizedNode}:`;
+  return `file:${nodeSegment}${projectId || 'workbench'}:${normalizePathKey(filePath)}`;
 }
 
 export function sessionPanelId(session: ProjectSession, nodeId?: string): string {
-  const normalizedNode = normalizeNodeId(nodeId);
-  return normalizedNode === LOCAL_NODE_ID ? `session:${session.id}` : `session:${normalizedNode}:${session.id}`;
+  const normalizedNode = normalizePeerId(nodeId);
+  return isLocalNode(normalizedNode) ? `session:${session.id}` : `session:${normalizedNode}:${session.id}`;
 }
 
 export function notifyActiveDockPanel(panel: ActiveDockPanelState | string | undefined): void {

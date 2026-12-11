@@ -1,4 +1,4 @@
-import { isRemoteNodeId } from '@/shared/nodeRouting';
+import { isRemoteNode } from '@/shared/nodeRouting';
 import type {
   ProviderQuotaSnapshot,
   QuotaBalanceSnapshot,
@@ -157,8 +157,8 @@ export function sortQuotaItems(items: ProviderQuotaSnapshot[]): ProviderQuotaSna
     const orderB = PROVIDER_ORDER[b.provider] ?? 99;
     if (orderA !== orderB) return orderA - orderB;
 
-    const remoteA = isRemoteNodeId(a.nodeId) ? 1 : 0;
-    const remoteB = isRemoteNodeId(b.nodeId) ? 1 : 0;
+    const remoteA = isRemoteNode(a.nodeId) ? 1 : 0;
+    const remoteB = isRemoteNode(b.nodeId) ? 1 : 0;
     if (remoteA !== remoteB) return remoteA - remoteB;
 
     return (a.nodeName || '').localeCompare(b.nodeName || '');

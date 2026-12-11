@@ -12,6 +12,7 @@ export type TaskFooterActionsProps = {
   deletingTask: boolean;
   closePanelOpen: boolean;
   closingMode: TaskCloseMode | null;
+  readOnly?: boolean;
   onOpenDeleteConfirm: () => void;
   onCancelDeleteConfirm: () => void;
   onConfirmDelete: () => void;
@@ -31,6 +32,7 @@ export function TaskFooterActions({
   deletingTask,
   closePanelOpen,
   closingMode,
+  readOnly = false,
   onOpenDeleteConfirm,
   onCancelDeleteConfirm,
   onConfirmDelete,
@@ -125,8 +127,10 @@ export function TaskFooterActions({
               <button
                 type="button"
                 data-testid="drawer-restore-project-btn"
+                disabled={readOnly}
+                title={readOnly ? '离线只读' : undefined}
                 onClick={() => onRestoreArchived(taskId)}
-                className="inline-flex flex-1 items-center justify-center gap-1.5 rounded border border-border bg-card px-3 py-1.5 text-xs font-medium text-foreground transition-colors hover:border-primary/50 hover:text-primary"
+                className="inline-flex flex-1 items-center justify-center gap-1.5 rounded border border-border bg-card px-3 py-1.5 text-xs font-medium text-foreground transition-colors hover:border-primary/50 hover:text-primary disabled:cursor-not-allowed disabled:opacity-45"
               >
                 <ArchiveRestore className="h-3.5 w-3.5" />
                 恢复到进行中
@@ -135,8 +139,10 @@ export function TaskFooterActions({
               <button
                 type="button"
                 data-testid="drawer-close-project-btn"
+                disabled={readOnly}
+                title={readOnly ? '离线只读' : undefined}
                 onClick={onOpenClosePanel}
-                className="inline-flex flex-1 items-center justify-center gap-1.5 rounded border border-border bg-card px-3 py-1.5 text-xs font-medium text-muted-foreground transition-colors hover:border-amber-500/60 hover:text-foreground"
+                className="inline-flex flex-1 items-center justify-center gap-1.5 rounded border border-border bg-card px-3 py-1.5 text-xs font-medium text-muted-foreground transition-colors hover:border-amber-500/60 hover:text-foreground disabled:cursor-not-allowed disabled:opacity-45"
               >
                 <Archive className="h-3.5 w-3.5" />
                 结项归档
@@ -147,8 +153,10 @@ export function TaskFooterActions({
           <button
             type="button"
             data-testid="drawer-delete-task-btn"
+            disabled={readOnly}
+            title={readOnly ? '离线只读' : undefined}
             onClick={onOpenDeleteConfirm}
-            className={`inline-flex items-center justify-center gap-1.5 rounded border border-border bg-card px-3 py-1.5 text-xs font-medium text-muted-foreground transition-colors hover:border-destructive/60 hover:bg-destructive/10 hover:text-destructive ${
+            className={`inline-flex items-center justify-center gap-1.5 rounded border border-border bg-card px-3 py-1.5 text-xs font-medium text-muted-foreground transition-colors hover:border-destructive/60 hover:bg-destructive/10 hover:text-destructive disabled:cursor-not-allowed disabled:opacity-45 ${
               isTopLevelProject ? 'shrink-0' : 'w-full'
             }`}
           >

@@ -10,7 +10,7 @@ import {
   type TaskAgentRecord,
   type TaskProjectMemberRecord,
 } from '@/modules/tasks/utils/taskBoardApi';
-import { isRemoteNodeId, normalizeNodeId } from '@/shared/nodeRouting';
+import { isRemoteNode, normalizePeerId } from '@/shared/nodeRouting';
 import {
   FridaySelect,
   PixelBusyMatrix,
@@ -41,6 +41,7 @@ export type TaskMembersSectionProps = {
   nodeNameById?: ReadonlyMap<string, string>;
   busySessionIds: ReadonlySet<string>;
   canStartDm: boolean;
+  readOnly?: boolean;
   onToggleAddMember: () => void;
   onBindMember: (selectionKey: string) => void;
   onToggleMemberPm: (member: TaskProjectMemberRecord) => void;
@@ -62,6 +63,7 @@ export function TaskMembersSection({
   nodeNameById,
   busySessionIds,
   canStartDm,
+  readOnly = false,
   onToggleAddMember,
   onBindMember,
   onToggleMemberPm,
@@ -81,18 +83,20 @@ export function TaskMembersSection({
           </span>
           {loadingMembers && <PixelBusyMatrix className="h-2.5 w-2.5" />}
         </div>
-        <button
-          type="button"
-          data-testid="drawer-add-member-toggle"
-          onClick={onToggleAddMember}
-          className="inline-flex items-center gap-1 rounded border border-border bg-background px-2 py-0.5 text-[11px] font-medium text-foreground transition-colors hover:border-primary/60 hover:text-primary"
-        >
-          <UserPlus className="h-3 w-3" />
-          <span>添加成员</span>
-        </button>
+        {!readOnly && (
+          <button
+            type="button"
+            data-testid="drawer-add-member-toggle"
+            onClick={onToggleAddMember}
+            className="inline-flex items-center gap-1 rounded border border-border bg-background px-2 py-0.5 text-[11px] font-medium text-foreground transition-colors hover:border-primary/60 hover:text-primary"
+          >
+            <UserPlus className="h-3 w-3" />
+            <span>添加成员</span>
+          </button>
+        )}
       </div>
 
-      {addMemberOpen && (
+      {addMemberOpen && !readOnly && (
         <div
           data-testid="drawer-add-member-form"
           className="rounded border border-primary/40 bg-background/80 p-2"
@@ -135,7 +139,7 @@ export function TaskMembersSection({
 
             return activeMembers.map((member) => {
             const memberKey = makeMemberCompositeKey(member.agentNodeId, member.agentId);
-            const normalizedMemberNode = normalizeNodeId(member.agentNodeId);
+            const normalizedMemberNode = normalizePeerId(member.agentNodeId);
             const poolAgent = agentByCompositeKey.get(memberKey);
             const agent = member.agent ?? poolAgent ?? agentById.get(member.agentId);
             const memberName = agent?.name ?? member.agentId;
@@ -146,11 +150,11 @@ export function TaskMembersSection({
             const isDuplicate =
               (memberNameCounts.get(memberName) ?? 0) > 1
               || (memberIdCounts.get(member.agentId) ?? 0) > 1;
-            const showNodeBadge = isDuplicate || isRemoteNodeId(normalizedMemberNode);
+            const showNodeBadge = isDuplicate || isRemoteNode(normalizedMemberNode);
             const nodeLabel =
               poolAgent?.nodeName?.trim()
               || nodeNameById?.get(normalizedMemberNode)
-              || (isRemoteNodeId(normalizedMemberNode) ? normalizedMemberNode : '本机');
+              || (isRemoteNode(normalizedMemberNode) ? normalizedMemberNode : '本机');
             return (
               <div
                 key={`${member.agentNodeId}:${member.agentId}`}
@@ -209,8 +213,8 @@ export function TaskMembersSection({
                     type="button"
                     data-testid={`drawer-toggle-pm-${member.agentId}`}
                     aria-pressed={isPm}
-                    disabled={memberActionBusy}
-                    title={isPm ? '当前项目 PM（点击取消）' : '设为项目 PM'}
+                    disabled={memberActionBusy || readOnly}
+                    title={readOnly ? '离线只读' : (isPm ? '当前项目 PM（点击取消）' : '设为项目 PM')}
                     aria-label={isPm ? `取消「${memberName}」的 PM 身份` : `将「${memberName}」设为项目 PM`}
                     onClick={() => onToggleMemberPm(member)}
                     className={`rounded p-1 transition-colors disabled:cursor-not-allowed disabled:opacity-40 ${
@@ -223,8 +227,8 @@ export function TaskMembersSection({
                   </button>
                   <button
                     type="button"
-                    disabled={!hasSession}
-                    title={hasSession ? `打开 ${memberName} 终端` : '请先在左侧团队面板启动该人员终端'}
+                    disabled={!hasSession || readOnly}
+                    title={readOnly ? '离线只读' : (hasSession ? `打开 ${memberName} 终端` : '请先在左侧团队面板启动该人员终端')}
                     aria-label={`打开「${memberName}」终端`}
                     onClick={() => onOpenMemberTerminal(member)}
                     className="rounded p-1 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:cursor-not-allowed disabled:opacity-35 disabled:hover:bg-transparent disabled:hover:text-muted-foreground"
@@ -244,8 +248,8 @@ export function TaskMembersSection({
                   )}
                   <button
                     type="button"
-                    disabled={memberActionBusy}
-                    title={`解绑 ${memberName}`}
+                    disabled={memberActionBusy || readOnly}
+                    title={readOnly ? '离线只读' : `解绑 ${memberName}`}
                     aria-label={`解绑「${memberName}」`}
                     onClick={() => onUnbindMember(member)}
                     className="rounded p-1 text-muted-foreground transition-colors hover:bg-destructive/15 hover:text-destructive disabled:opacity-50"

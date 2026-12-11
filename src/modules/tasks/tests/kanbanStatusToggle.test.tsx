@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
-import { afterEach, test, vi } from 'vitest';
+import { afterEach, beforeEach, test, vi } from 'vitest';
 
+import { setCurrentSelfPeerId } from '@/shared/nodeRouting';
 import type { GroupMemberRecord, WorkbenchTask } from '@/shared/types';
 
 type MockTasksContextValue = {
@@ -38,14 +39,22 @@ let mockBusySessionIds = new Set<string>();
 let mockGroupMembers: GroupMemberRecord[] = [];
 
 vi.mock('@/modules/nodes', () => ({
+  isNodeOnline: (node: { isLocal?: boolean; status?: string }) => Boolean(node?.isLocal || node?.status === 'online'),
   useNodes: () => ({
+    selfPeerId: 'local',
     nodes: [
+      { id: 'local', displayName: '测试用户的MacBook Air', isLocal: true, status: 'online', platform: 'darwin' },
+      { id: 'node-win', displayName: 'Win工作机', isLocal: false, status: 'online', platform: 'win32' },
+    ],
+    onlineNodes: [
       { id: 'local', displayName: '测试用户的MacBook Air', isLocal: true, status: 'online', platform: 'darwin' },
       { id: 'node-win', displayName: 'Win工作机', isLocal: false, status: 'online', platform: 'win32' },
     ],
     activeNodeId: 'local',
     activeNode: { id: 'local', displayName: '测试用户的MacBook Air', isLocal: true, status: 'online', platform: 'darwin' },
     setActiveNodeId: vi.fn(),
+    isLocalNodeId: (nodeId?: string | null) => !nodeId || nodeId === 'local',
+    isNodeOffline: () => false,
     isLoading: false,
     refreshNodes: vi.fn(),
   }),
@@ -159,8 +168,13 @@ function createContext(tasks: WorkbenchTask[]): MockTasksContextValue {
   };
 }
 
+beforeEach(() => {
+  setCurrentSelfPeerId('local');
+});
+
 afterEach(() => {
   cleanup();
+  setCurrentSelfPeerId('');
   mockBusySessionIds = new Set<string>();
   mockGroupMembers = [];
 });

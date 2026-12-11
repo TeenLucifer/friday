@@ -71,6 +71,10 @@ vi.mock('@/modules/tasks/context/TasksContext', () => ({
 
 vi.mock('@/modules/nodes', () => ({
   useNodes: () => ({
+    selfPeerId: 'local',
+    activeNodeId: 'local',
+    isLoading: false,
+    isNodeOffline: () => false,
     nodes: [
       { id: 'local', name: '王锦涛的MacBook Air', platform: 'darwin', isLocal: true, status: 'online' },
       { id: 'node-win', name: 'DESKTOP-WIN', platform: 'win32', isLocal: false, status: 'online' },
@@ -256,18 +260,18 @@ const CHANNELS: GroupChannelSummary[] = [
     participants: [],
     createdAt: '2026-12-10T00:00:00.000Z',
     updatedAt: '2026-12-10T00:00:00.000Z',
-    lastMessageId: 0,
+    lastMessageSortKey: null,
     lastMessagePreview: null,
     lastMessageAt: null,
     lastSenderName: null,
     unreadCount: 0,
   },
   {
-    id: 'dm:agent:node-win:friday-win__user:local',
+    id: 'dm:agent:node-win:friday-win__user:global',
     kind: 'dm',
     title: '黄皮耗子 ↔ 星期五',
     participants: [
-      { key: 'user:local', kind: 'user', nodeId: 'local', label: '黄皮耗子' },
+      { key: 'user:global', kind: 'user', nodeId: 'local', label: '黄皮耗子' },
       {
         key: 'agent:node-win:friday-win',
         kind: 'owner',
@@ -283,18 +287,18 @@ const CHANNELS: GroupChannelSummary[] = [
     ],
     createdAt: '2026-12-10T00:00:00.000Z',
     updatedAt: '2026-12-10T00:05:00.000Z',
-    lastMessageId: 1,
+    lastMessageSortKey: '0000000000001:0000:msg-1',
     lastMessagePreview: '在的，请指示',
     lastMessageAt: '2026-12-10T00:05:00.000Z',
     lastSenderName: '星期五',
     unreadCount: 0,
   },
   {
-    id: 'dm:agent:node-linux:friday-linux__user:local',
+    id: 'dm:agent:node-linux:friday-linux__user:global',
     kind: 'dm',
     title: '黄皮耗子 ↔ 星期五',
     participants: [
-      { key: 'user:local', kind: 'user', nodeId: 'local', label: '黄皮耗子' },
+      { key: 'user:global', kind: 'user', nodeId: 'local', label: '黄皮耗子' },
       {
         key: 'agent:node-linux:friday-linux',
         kind: 'owner',
@@ -310,7 +314,7 @@ const CHANNELS: GroupChannelSummary[] = [
     ],
     createdAt: '2026-12-10T00:00:00.000Z',
     updatedAt: '2026-12-10T00:04:00.000Z',
-    lastMessageId: 2,
+    lastMessageSortKey: '0000000000002:0000:msg-2',
     lastMessagePreview: '小新已就绪',
     lastMessageAt: '2026-12-10T00:04:00.000Z',
     lastSenderName: '星期五',
@@ -323,7 +327,7 @@ const CHANNELS: GroupChannelSummary[] = [
     projectId: 'transparent-router',
     projectNodeId: 'local',
     participants: [
-      { key: 'user:local', kind: 'user', nodeId: 'local', label: '黄皮耗子' },
+      { key: 'user:global', kind: 'user', nodeId: 'local', label: '黄皮耗子' },
       {
         key: 'agent:node-win:eng-4-win',
         kind: 'task',
@@ -338,7 +342,7 @@ const CHANNELS: GroupChannelSummary[] = [
     ],
     createdAt: '2026-12-10T00:00:00.000Z',
     updatedAt: '2026-12-10T00:06:00.000Z',
-    lastMessageId: 12,
+    lastMessageSortKey: '0000000000012:0000:msg-12',
     lastMessagePreview: '透明旁路由配置已校验通过',
     lastMessageAt: '2026-12-10T00:06:00.000Z',
     // Legacy task title stored in channel summary before agent-name unification:
@@ -371,13 +375,13 @@ beforeEach(() => {
       messages: [],
       hasMore: false,
       latestId: 0,
-      cursor: { readerId: 'user:local', channelId: params?.channelId || 'group', lastMessageId: 0, updatedAt: '' },
+      cursor: { readerId: 'user:global', channelId: params?.channelId || 'group', lastMessageSortKey: null, updatedAt: '' },
       unreadCount: 0,
       totalUnreadCount: 0,
     }),
   );
   mockMarkRead.mockResolvedValue(
-    makeJsonResponse({ channelId: 'group', readerId: 'user:local', lastMessageId: 0, unreadCount: 0, totalUnreadCount: 0 }),
+    makeJsonResponse({ channelId: 'group', readerId: 'user:global', lastMessageSortKey: null, unreadCount: 0, totalUnreadCount: 0 }),
   );
   mockAuthenticatedFetch.mockResolvedValue(makeJsonResponse({ agents: AUTHORITATIVE_AGENTS }));
 
@@ -484,8 +488,8 @@ test('renamed coordinators (固拉多 / 骑拉帝纳) propagate cleanly across s
   );
 
   // Wait for /api/agents?scope=all hydration to populate `固拉多` and `骑拉帝纳`.
-  const winChannelRow = await screen.findByTestId('chat-channel-item-dm:agent:node-win:friday-win__user:local');
-  const linuxChannelRow = await screen.findByTestId('chat-channel-item-dm:agent:node-linux:friday-linux__user:local');
+  const winChannelRow = await screen.findByTestId('chat-channel-item-dm:agent:node-win:friday-win__user:global');
+  const linuxChannelRow = await screen.findByTestId('chat-channel-item-dm:agent:node-linux:friday-linux__user:global');
   await waitFor(() => {
     assert.ok(winChannelRow.textContent?.includes('固拉多'));
     assert.ok(linuxChannelRow.textContent?.includes('骑拉帝纳'));
@@ -568,7 +572,7 @@ test('buildMentionCandidates, resolveStructuredMentionBadges, and GroupChatMessa
   assert.equal(badges[1]?.nodeTag, 'LINUX');
 
   const winOwnerMessage: GroupMessage = {
-    id: 9901,
+    sortKey: '0000000009901:0000:msg-9901',
     msgUid: 'uid-9901',
     channelId: 'group',
     senderType: 'owner',
@@ -598,11 +602,11 @@ test('buildMentionCandidates, resolveStructuredMentionBadges, and GroupChatMessa
     />,
   );
 
-  const card = screen.getByTestId('group-message-9901');
+  const card = screen.getByTestId('group-message-uid-9901');
   assert.ok(card.textContent?.includes('固拉多'));
   assert.equal(card.textContent?.includes('星期五'), false);
   const inlinePill = within(card).getByTestId('group-message-inline-mention-agent:node-linux:friday-linux');
   assert.ok(inlinePill.textContent?.includes('@骑拉帝纳'));
   assert.ok(inlinePill.textContent?.includes('LINUX'));
-  assert.equal(within(card).queryByTestId('group-message-mentions-9901'), null);
+  assert.equal(Boolean(within(card).queryByTestId('group-message-mentions-uid-9901')), false);
 });

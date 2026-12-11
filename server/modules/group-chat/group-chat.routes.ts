@@ -18,7 +18,7 @@ import {
   USER_READER_ID,
   type GroupChatService,
 } from '@/modules/group-chat/group-chat.service.js';
-import { LOCAL_NODE_ID, type StoredRemoteNode } from '@/modules/nodes/index.js';
+import type { StoredRemoteNode } from '@/modules/nodes/index.js';
 import { listFridayAssetDirectories } from '@/shared/index.js';
 import type { GroupArtifactInput, GroupMessageSenderType } from '@/shared/types.js';
 import { AppError, asyncHandler } from '@/shared/utils.js';
@@ -141,7 +141,7 @@ function proxyRemoteArtifactImage(
       const parsedBase = new URL(node.url);
       const basePath = parsedBase.pathname.replace(/\/+$/, '');
       targetUrl = new URL(
-        `${parsedBase.origin}${basePath}/api/group/artifact-image?path=${encodeURIComponent(rawPath)}&nodeId=${LOCAL_NODE_ID}`,
+        `${parsedBase.origin}${basePath}/api/group/artifact-image?path=${encodeURIComponent(rawPath)}&nodeId=${encodeURIComponent(node.peerId || node.id)}`,
       );
     } catch {
       response.status(502).json({
@@ -274,8 +274,8 @@ export function createGroupChatRouter(
       });
     }
 
-    const requestedNodeId = readOptionalString(request.query.nodeId) ?? LOCAL_NODE_ID;
-    const isLocalRequest = requestedNodeId === LOCAL_NODE_ID || service.isSelfNodeId(requestedNodeId);
+    const requestedNodeId = readOptionalString(request.query.nodeId) ?? service.getNodeId();
+    const isLocalRequest = service.isSelfNodeId(requestedNodeId);
     if (!isLocalRequest) {
       const remoteNode = options.getRemoteNodeById?.(requestedNodeId);
       if (!remoteNode) {
@@ -382,7 +382,6 @@ export function createGroupChatRouter(
   }));
 
   router.get('/channels', asyncHandler(async (_request, response) => {
-    await service.refreshRemoteAgentAvatars();
     const payload = service.listChannels();
     response.json(payload);
   }));
@@ -402,25 +401,26 @@ export function createGroupChatRouter(
     response.json(result);
   }));
 
+  router.patch('/channels/:channelId/hidden', asyncHandler(async (request, response) => {
+    const body = readBody(request);
+    if (typeof body.hidden !== 'boolean') {
+      throw new AppError('Request body must include boolean "hidden"', {
+        code: 'INVALID_HIDDEN_FLAG',
+        statusCode: 400,
+      });
+    }
+    const result = service.setChannelHidden(String(request.params.channelId), body.hidden);
+    response.json(result);
+  }));
+
   router.post('/channels/dm', asyncHandler(async (request, response) => {
     const body = readBody(request);
-    const toNodeId = readOptionalString(body.toNodeId);
-    const toMemberId = readOptionalString(body.toMemberId);
-    const toAgentId = readOptionalString(body.toAgentId);
-    const isRemoteMemberTarget = Boolean(
-      toMemberId
-      && !toMemberId.startsWith(`${LOCAL_NODE_ID}:`)
-      && !toMemberId.startsWith(`agent:${LOCAL_NODE_ID}:`),
-    );
-    if ((toNodeId && toNodeId !== LOCAL_NODE_ID) || isRemoteMemberTarget) {
-      await service.refreshRemoteAgentAvatars();
-    }
     const result = await service.ensureDmChannel({
       toTaskId: readOptionalString(body.toTaskId),
-      toNodeId,
+      toNodeId: readOptionalString(body.toNodeId),
       toSessionId: readOptionalString(body.toSessionId),
-      toMemberId,
-      toAgentId,
+      toMemberId: readOptionalString(body.toMemberId),
+      toAgentId: readOptionalString(body.toAgentId),
     });
     response.status(result.created ? 201 : 200).json(result);
   }));
@@ -444,13 +444,12 @@ export function createGroupChatRouter(
 
   router.get('/messages', asyncHandler(async (request, response) => {
     const channelId = readOptionalString(request.query.channelId) ?? MAIN_GROUP_CHANNEL_ID;
-    const sinceId = readOptionalInt(request.query.sinceId);
-    const beforeId = readOptionalInt(request.query.beforeId);
+    const afterCursor = readOptionalString(request.query.afterCursor);
+    const beforeCursor = readOptionalString(request.query.beforeCursor);
     const limit = readOptionalInt(request.query.limit);
     const readerId = readOptionalString(request.query.readerId) ?? USER_READER_ID;
 
-    await service.refreshRemoteAgentAvatars();
-    const payload = service.readMessages({ channelId, sinceId, beforeId, limit, readerId });
+    const payload = service.readMessages({ channelId, afterCursor, beforeCursor, limit, readerId });
     response.json(payload);
   }));
 
@@ -499,22 +498,19 @@ export function createGroupChatRouter(
     const body = readBody(request);
     const channelId = readOptionalString(body.channelId) ?? MAIN_GROUP_CHANNEL_ID;
     const readerId = readOptionalString(body.readerId) ?? USER_READER_ID;
-    const lastMessageId = body.lastMessageId === undefined
-      ? undefined
-      : readOptionalInt(body.lastMessageId);
+    const lastReadSortKey = readOptionalString(body.lastReadSortKey);
 
-    const result = service.markRead({ channelId, readerId, lastMessageId });
+    const result = service.markRead({ channelId, readerId, lastReadSortKey });
     response.json(result);
   }));
 
   router.post('/focus-client', asyncHandler(async (request, response) => {
     const body = readBody(request);
     const channelId = readOptionalString(body.channelId);
-    const messageId = body.messageId === undefined || body.messageId === null
-      ? undefined
-      : readOptionalInt(body.messageId);
+    const msgUid = readOptionalString(body.msgUid);
+    const sortKey = readOptionalString(body.sortKey);
 
-    const result = service.focusConnectedClients({ channelId, messageId });
+    const result = service.focusConnectedClients({ channelId, msgUid, sortKey });
     response.json({
       ok: true,
       focusedExisting: result.focusedExisting,

@@ -38,6 +38,7 @@ export type TaskArtifactsSectionProps = {
   repoGitSummaries: Record<string, RepoGitSummary>;
   editingRepos: boolean;
   savingRepos: boolean;
+  readOnly?: boolean;
   workspaceActions: TaskWorkspaceActions;
   onToggleEditRepos: () => void;
   onToggleLinkedRepo: (repoName: string) => void;
@@ -56,6 +57,7 @@ export function TaskArtifactsSection({
   repoGitSummaries,
   editingRepos,
   savingRepos,
+  readOnly = false,
   workspaceActions,
   onToggleEditRepos,
   onToggleLinkedRepo,
@@ -99,7 +101,7 @@ export function TaskArtifactsSection({
         <h4 className="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
           代码目录与项目文档
         </h4>
-        {availableRepos.length > 0 && (
+        {availableRepos.length > 0 && !readOnly && (
           <button
             type="button"
             data-testid="drawer-edit-repos-toggle"

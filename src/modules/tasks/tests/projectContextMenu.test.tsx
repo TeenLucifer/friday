@@ -7,6 +7,7 @@ import {
   buildProjectContextMenuItems,
   resolveProjectReadmePath,
 } from '@/modules/tasks/projectContextMenu';
+import { setCurrentSelfPeerId } from '@/shared/nodeRouting';
 import type { GroupChannelSummary, WorkbenchNodeInfo, WorkbenchTask } from '@/shared/types';
 
 const mockOpenGroupChat = vi.fn();
@@ -31,11 +32,20 @@ let mockWinTasks: WorkbenchTask[] = [];
 let mockWinOffline = false;
 
 vi.mock('@/modules/nodes', () => ({
+  isNodeOnline: (node: { isLocal?: boolean; status?: string }) => Boolean(node?.isLocal || node?.status === 'online'),
   useNodes: () => ({
+    selfPeerId: 'local',
     nodes: mockNodes,
+    onlineNodes: mockNodes.filter((node) => node.isLocal || node.status === 'online'),
     activeNodeId: 'local',
     activeNode: mockNodes[0]!,
     setActiveNodeId: vi.fn(),
+    isLocalNodeId: (nodeId?: string | null) => !nodeId || nodeId === 'local',
+    isNodeOffline: (nodeId?: string | null) => {
+      if (!nodeId || nodeId === 'local') return false;
+      const matched = mockNodes.find((node) => node.id === nodeId);
+      return Boolean(matched && !matched.isLocal && matched.status !== 'online');
+    },
     isLoading: false,
     refreshNodes: vi.fn(),
   }),
@@ -230,6 +240,7 @@ function makeTask(overrides: Partial<WorkbenchTask> & Pick<WorkbenchTask, 'id' |
 }
 
 beforeEach(() => {
+  setCurrentSelfPeerId('local');
   mockOpenGroupChat.mockReset();
   mockRefreshChannels.mockReset().mockResolvedValue(undefined);
   mockOpenRepoDrawer.mockReset();
@@ -265,7 +276,7 @@ beforeEach(() => {
       participants: [],
       createdAt: '2026-12-09T00:00:00.000Z',
       updatedAt: '2026-12-09T00:00:00.000Z',
-      lastMessageId: null,
+      lastMessageSortKey: null,
       lastMessagePreview: null,
       lastMessageAt: null,
       lastSenderName: null,
@@ -297,6 +308,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  setCurrentSelfPeerId('');
 });
 
 test('buildProjectContextMenuItems differentiates active vs archived projects and disables offline remote writes', () => {
@@ -331,7 +343,9 @@ test('buildProjectContextMenuItems differentiates active vs archived projects an
     { task: mockWinTasks[0]!, nodeId: 'node-win' },
     { ...handlers, isNodeOffline: true },
   );
-  for (const id of ['open-group-chat', 'open-dir', 'open-readme', 'edit-project', 'create-subtask', 'archive-project', 'delete-project']) {
+  // In v3 local-first mode, open-group-chat & open-detail remain enabled (read-only mirror),
+  // while remote filesystem/write actions are disabled when the owning node is offline.
+  for (const id of ['open-dir', 'open-readme', 'edit-project', 'create-subtask', 'archive-project', 'delete-project']) {
     const entry = offlineActiveItems.find((item) => item.id === id);
     assert.ok(entry && entry.type !== 'separator' && entry.type !== 'label');
     assert.equal(entry.disabled, true, `Expected ${id} disabled when node is offline`);

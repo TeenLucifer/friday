@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 
-import { normalizeNodeId } from '@/shared/nodeRouting';
+import { normalizePeerId } from '@/shared/nodeRouting';
 
 export const ACTIVE_DOCK_PANEL_EVENT = 'workbench:active-dock-panel';
 
@@ -20,7 +20,7 @@ function normalizeActiveDockPanelDetail(
   if (!component) return null;
   const panelId = typeof detail?.panelId === 'string' && detail.panelId.trim() ? detail.panelId.trim() : null;
   const sessionId = typeof detail?.sessionId === 'string' && detail.sessionId.trim() ? detail.sessionId.trim() : null;
-  const nodeId = typeof detail?.nodeId === 'string' && detail.nodeId.trim() ? normalizeNodeId(detail.nodeId) : null;
+  const nodeId = typeof detail?.nodeId === 'string' && detail.nodeId.trim() ? normalizePeerId(detail.nodeId) : null;
   return {
     component,
     panelId,

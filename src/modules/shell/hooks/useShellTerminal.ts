@@ -9,7 +9,7 @@ import type { ITerminalOptions } from '@xterm/xterm';
 
 import { useNodes } from '@/modules/nodes';
 import { useTheme } from '@/shared/context/ThemeContext';
-import { isRemoteNodeId, normalizeNodeId } from '@/shared/nodeRouting';
+import { isRemoteNode, normalizePeerId } from '@/shared/nodeRouting';
 import type { MobileTerminalSelectionManager, Project } from '@/shared/types';
 import { copyTextToClipboard } from '@/shared/utils';
 import { TERMINAL_INIT_DELAY_MS } from '@/shared/constants';
@@ -225,13 +225,13 @@ export function useShellTerminal({
   closeSocket,
 }: UseShellTerminalOptions): UseShellTerminalResult {
   const { isDarkMode } = useTheme();
-  const { getNodePlatform, nodes } = useNodes();
-  const normalizedNodeId = normalizeNodeId(nodeId);
+  const { getNodePlatform, nodes, selfPeerId } = useNodes();
+  const normalizedNodeId = normalizePeerId(nodeId, selfPeerId);
   const targetNodePlatform = useMemo(() => {
     const fromGetter = getNodePlatform?.(normalizedNodeId);
     if (fromGetter) return fromGetter;
-    return nodes.find((node) => normalizeNodeId(node.id) === normalizedNodeId)?.platform;
-  }, [getNodePlatform, nodes, normalizedNodeId]);
+    return nodes.find((node) => normalizePeerId(node.id, selfPeerId) === normalizedNodeId)?.platform;
+  }, [getNodePlatform, nodes, normalizedNodeId, selfPeerId]);
   const targetNodePlatformRef = useRef(targetNodePlatform);
   useEffect(() => {
     targetNodePlatformRef.current = targetNodePlatform;
@@ -307,7 +307,7 @@ export function useShellTerminal({
     const useWindowsConpty = shouldUseWindowsConpty({
       targetPlatform: targetNodePlatformRef.current,
       projectPath: selectedProjectKey,
-      isRemote: isRemoteNodeId(normalizedNodeId),
+      isRemote: isRemoteNode(normalizedNodeId, selfPeerId),
     });
     const linkController = createTerminalLinkController({
       onOpenFile: (target) => {

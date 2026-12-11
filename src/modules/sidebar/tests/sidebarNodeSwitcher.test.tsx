@@ -5,14 +5,20 @@ import { afterEach, beforeEach, test, vi } from 'vitest';
 
 import SidebarNodeSwitcherMenu, { formatUltraCompactNodeLabel } from '@/modules/sidebar/SidebarNodeSwitcherMenu';
 import SidebarTaskList from '@/modules/sidebar/SidebarTaskList';
-import { LOCAL_NODE_ID } from '@/shared/nodeRouting';
+import { setCurrentSelfPeerId } from '@/shared/nodeRouting';
 import type { WorkbenchNodeInfo, WorkbenchTask } from '@/shared/types';
 
+const TEST_SELF_PEER_ID = 'peer-mac-local';
+
 type MockNodesContext = {
+  selfPeerId: string;
   nodes: WorkbenchNodeInfo[];
+  onlineNodes: WorkbenchNodeInfo[];
   activeNodeId: string;
   activeNode: WorkbenchNodeInfo;
   setActiveNodeId: ReturnType<typeof vi.fn>;
+  isLocalNodeId: (nodeId?: string | null) => boolean;
+  isNodeOffline: (nodeId?: string | null) => boolean;
   isLoading: boolean;
   refreshNodes: ReturnType<typeof vi.fn>;
   getSelfPairingInfo: ReturnType<typeof vi.fn>;
@@ -102,10 +108,18 @@ function setupContexts(options: {
 }) {
   const activeNode = options.nodes.find((n) => n.id === options.activeNodeId) ?? options.nodes[0];
   mockNodesContext = {
+    selfPeerId: TEST_SELF_PEER_ID,
     nodes: options.nodes,
+    onlineNodes: options.nodes.filter((n) => n.isLocal || n.status === 'online'),
     activeNodeId: options.activeNodeId,
     activeNode,
     setActiveNodeId: vi.fn(),
+    isLocalNodeId: (nodeId?: string | null) => !nodeId || nodeId === TEST_SELF_PEER_ID,
+    isNodeOffline: (nodeId?: string | null) => {
+      if (!nodeId || nodeId === TEST_SELF_PEER_ID) return false;
+      const matched = options.nodes.find((n) => n.id === nodeId);
+      return Boolean(matched && !matched.isLocal && matched.status !== 'online');
+    },
     isLoading: false,
     refreshNodes: vi.fn().mockResolvedValue(options.nodes),
     getSelfPairingInfo: vi.fn(),
@@ -114,7 +128,7 @@ function setupContexts(options: {
     deleteNode: vi.fn(),
     testNode: vi.fn(),
     getNodeLabel: (nodeId?: string | null) =>
-      options.nodes.find((n) => n.id === (nodeId || LOCAL_NODE_ID))?.displayName ?? '本机',
+      options.nodes.find((n) => n.id === (nodeId || TEST_SELF_PEER_ID))?.displayName ?? '本机',
   };
 
   mockTasksContext = {
@@ -147,9 +161,10 @@ function setupContexts(options: {
 }
 
 beforeEach(() => {
+  setCurrentSelfPeerId(TEST_SELF_PEER_ID);
   setupContexts({
-    nodes: [{ id: LOCAL_NODE_ID, displayName: '本机', status: 'online', isLocal: true }],
-    activeNodeId: LOCAL_NODE_ID,
+    nodes: [{ id: TEST_SELF_PEER_ID, displayName: '本机', status: 'online', isLocal: true }],
+    activeNodeId: TEST_SELF_PEER_ID,
     tasks: [],
     localFridayTask: null,
   });
@@ -157,6 +172,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  setCurrentSelfPeerId('');
 });
 
 test('renders machine switcher, omits legacy Friday shortcut row from project list, and routes remote tasks to their own nodeId', () => {
@@ -184,7 +200,7 @@ test('renders machine switcher, omits legacy Friday shortcut row from project li
 
   setupContexts({
     nodes: [
-      { id: LOCAL_NODE_ID, displayName: '测试用户的MacBook Air', machineName: '测试用户的MacBook Air', status: 'online', isLocal: true },
+      { id: TEST_SELF_PEER_ID, displayName: '测试用户的MacBook Air', machineName: '测试用户的MacBook Air', status: 'online', isLocal: true },
       { id: 'node-win', displayName: 'DESKTOP-TAC2FP7', remoteHostname: 'DESKTOP-TAC2FP7', url: 'https://192.0.2.10:3443', status: 'online', isLocal: false, hasToken: true },
     ],
     activeNodeId: 'node-win',
@@ -231,19 +247,19 @@ test('renders machine switcher, omits legacy Friday shortcut row from project li
   assert.deepEqual(mockTasksContext.setFocusedTask.mock.calls.at(-1), ['win-task-1', 'node-win']);
   assert.equal(mockTasksContext.workspaceActions.openKanban.mock.calls.length, 1);
 
-  // Re-opening machine menu and picking Mac switches activeNodeId back to local.
+  // Re-opening machine menu and picking Mac switches activeNodeId back to selfPeerId.
   fireEvent.click(trigger);
   fireEvent.click(screen.getByRole('menuitemradio', { name: /测试用户的MacBook Air/ }));
-  assert.equal(mockNodesContext.setActiveNodeId.mock.calls.at(-1)?.[0], 'local');
+  assert.equal(mockNodesContext.setActiveNodeId.mock.calls.at(-1)?.[0], TEST_SELF_PEER_ID);
 });
 
-test('hides offline remote machines from SidebarTaskList while keeping online local machine visible', () => {
+test('keeps paired offline remote machines visible in SidebarTaskList with an offline badge alongside online local machine', () => {
   setupContexts({
     nodes: [
-      { id: LOCAL_NODE_ID, displayName: '本机', status: 'online', isLocal: true },
+      { id: TEST_SELF_PEER_ID, displayName: '本机', status: 'online', isLocal: true },
       { id: 'node-offline', displayName: '小新 Linux', url: 'http://10.10.24.99:3001', status: 'offline', isLocal: false, hasToken: true },
     ],
-    activeNodeId: LOCAL_NODE_ID,
+    activeNodeId: TEST_SELF_PEER_ID,
     tasks: [makeTask({ id: 'mac-active', title: '本机活跃项目', status: 'in_progress' })],
     localFridayTask: makeTask({ id: '_friday', title: '星期五', status: 'in_progress' }),
     isActiveNodeOffline: false,
@@ -252,22 +268,22 @@ test('hides offline remote machines from SidebarTaskList while keeping online lo
 
   render(<SidebarTaskList projects={[]} selectedSession={null} searchFilter="" />);
 
-  // Offline remote machine is hidden from the sidebar workbench tree (managed solely in NodeManagerModal).
+  // Paired offline remote machine remains visible in v3 local-first mirror with an explicit "离线" badge.
   assert.equal(screen.queryByTestId('sidebar-friday-row'), null);
-  assert.equal(screen.queryByTestId('projects-node-group-node-offline'), null);
-  assert.equal(screen.queryByText('小新 Linux'), null);
-  assert.equal(screen.queryByTestId('remote-node-offline'), null);
-  assert.ok(screen.getByTestId('projects-node-group-local'));
+  assert.ok(screen.getByTestId('projects-node-group-node-offline'));
+  assert.ok(screen.getByText('小新 Linux'));
+  assert.equal(screen.getByTestId('projects-node-offline-badge-node-offline').textContent?.trim(), '离线');
+  assert.ok(screen.getByTestId(`projects-node-group-${TEST_SELF_PEER_ID}`));
   assert.ok(screen.getByText('本机活跃项目'));
 });
 
 test('rail variant renders only the centered pixel Poké Ball + status dot without M/W letter glyph', () => {
   setupContexts({
     nodes: [
-      { id: LOCAL_NODE_ID, displayName: '测试用户的MacBook Air', machineName: '测试用户的MacBook Air', status: 'online', isLocal: true },
+      { id: TEST_SELF_PEER_ID, displayName: '测试用户的MacBook Air', machineName: '测试用户的MacBook Air', status: 'online', isLocal: true },
       { id: 'node-win', displayName: 'Win工作机', remoteHostname: 'DESKTOP-TAC2FP7', url: 'https://192.0.2.10:3443', status: 'online', isLocal: false, hasToken: true },
     ],
-    activeNodeId: LOCAL_NODE_ID,
+    activeNodeId: TEST_SELF_PEER_ID,
     tasks: [],
     localFridayTask: null,
   });
@@ -286,9 +302,9 @@ test('rail variant renders only the centered pixel Poké Ball + status dot witho
   assert.ok(menu.textContent?.includes('Win工作机'));
 });
 
-test('SidebarNodeSwitcherMenu hides offline remote nodes and formats platform labels symmetrically', () => {
+test('SidebarNodeSwitcherMenu keeps paired offline remote nodes visible with offline badge and formats platform labels symmetrically', () => {
   assert.equal(
-    formatUltraCompactNodeLabel({ id: LOCAL_NODE_ID, displayName: '我的台式机', status: 'online', isLocal: true, platform: 'win32' }),
+    formatUltraCompactNodeLabel({ id: TEST_SELF_PEER_ID, displayName: '我的台式机', status: 'online', isLocal: true, platform: 'win32' }),
     'Win',
   );
   assert.equal(
@@ -302,11 +318,11 @@ test('SidebarNodeSwitcherMenu hides offline remote nodes and formats platform la
 
   setupContexts({
     nodes: [
-      { id: LOCAL_NODE_ID, displayName: 'MacBook Air', status: 'online', isLocal: true, platform: 'darwin' },
+      { id: TEST_SELF_PEER_ID, displayName: 'MacBook Air', status: 'online', isLocal: true, platform: 'darwin' },
       { id: 'node-win', displayName: 'Win工作机', status: 'online', isLocal: false, platform: 'win32' },
       { id: 'node-offline', displayName: '小新 Linux', status: 'offline', isLocal: false, platform: 'linux' },
     ],
-    activeNodeId: LOCAL_NODE_ID,
+    activeNodeId: TEST_SELF_PEER_ID,
     tasks: [],
     localFridayTask: null,
   });
@@ -316,5 +332,6 @@ test('SidebarNodeSwitcherMenu hides offline remote nodes and formats platform la
   const menu = screen.getByTestId('node-switcher-menu');
   assert.ok(menu.textContent?.includes('MacBook Air'));
   assert.ok(menu.textContent?.includes('Win工作机'));
-  assert.equal(menu.textContent?.includes('小新 Linux'), false);
+  assert.ok(menu.textContent?.includes('小新 Linux'));
+  assert.ok(menu.textContent?.includes('离线'));
 });

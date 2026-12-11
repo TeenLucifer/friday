@@ -12,7 +12,7 @@ import {
 } from '@/modules/agents/types';
 import { PokemonAvatar, PokemonAvatarPickerModal } from '@/modules/group-chat';
 import { api } from '@/shared/api';
-import { normalizeNodeId, toSupportedProvider } from '@/shared/nodeRouting';
+import { normalizePeerId, toSupportedProvider } from '@/shared/nodeRouting';
 import type { LLMProvider } from '@/shared/types';
 import { LLMProviderLogo, PixelBusyMatrix, PixelCloseIcon, PixelUsersIcon } from '@/shared/ui';
 
@@ -108,7 +108,7 @@ export default function AgentEditModal({
     let cancelled = false;
     setProviderInstalledMap(null);
 
-    const targetNode = normalizeNodeId(agent.nodeId);
+    const targetNode = normalizePeerId(agent.nodeId);
     void (async () => {
       try {
         const response = await api.agents.availableProviders?.(targetNode);

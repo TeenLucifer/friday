@@ -36,7 +36,7 @@ const TEST_NODES: GroupMemberNodeStatus[] = [
 ];
 
 test('GroupChatChannelSidebar hides empty unread DMs unless active, persists them after first message, and segments project groups vs 私聊 inside each node group', () => {
-  window.localStorage.removeItem('friday:chat-sidebar-node-expanded');
+  window.localStorage.removeItem('friday.v3.chat.sidebarNodeExpanded');
 
   const agentIndex = buildAgentAvatarIndex([
     {
@@ -64,7 +64,7 @@ test('GroupChatChannelSidebar hides empty unread DMs unless active, persists the
     participants: [],
     createdAt: '2026-12-10T00:00:00.000Z',
     updatedAt: '2026-12-10T05:00:00.000Z',
-    lastMessageId: 1,
+    lastMessageSortKey: '0000000000001:0000:msg-1',
     lastMessagePreview: '开工',
     lastMessageAt: '2026-12-10T05:00:00.000Z',
     lastSenderName: '黄皮耗子',
@@ -78,10 +78,10 @@ test('GroupChatChannelSidebar hides empty unread DMs unless active, persists the
     projectNodeId: 'local',
     projectId: 'local-proj-1',
     projectStatus: 'in_progress',
-    participants: [{ key: 'user:local', kind: 'user', nodeId: 'local', label: '黄皮耗子' }],
+    participants: [{ key: 'user:global', kind: 'user', nodeId: 'local', label: '黄皮耗子' }],
     createdAt: '2026-12-10T00:00:00.000Z',
     updatedAt: '2026-12-10T05:10:00.000Z',
-    lastMessageId: 2,
+    lastMessageSortKey: '0000000000002:0000:msg-2',
     lastMessagePreview: '本地项目进展',
     lastMessageAt: '2026-12-10T05:10:00.000Z',
     lastSenderName: '黄皮耗子',
@@ -95,10 +95,10 @@ test('GroupChatChannelSidebar hides empty unread DMs unless active, persists the
     projectNodeId: 'node-win',
     projectId: 'win-proj-1',
     projectStatus: 'in_progress',
-    participants: [{ key: 'user:local', kind: 'user', nodeId: 'local', label: '黄皮耗子' }],
+    participants: [{ key: 'user:global', kind: 'user', nodeId: 'local', label: '黄皮耗子' }],
     createdAt: '2026-12-10T00:00:00.000Z',
     updatedAt: '2026-12-10T05:11:00.000Z',
-    lastMessageId: 3,
+    lastMessageSortKey: '0000000000003:0000:msg-3',
     lastMessagePreview: 'Win 项目进展',
     lastMessageAt: '2026-12-10T05:11:00.000Z',
     lastSenderName: '黄皮耗子',
@@ -106,11 +106,11 @@ test('GroupChatChannelSidebar hides empty unread DMs unless active, persists the
   };
 
   const emptyWinDm: GroupChannelSummary = {
-    id: 'dm:agent:node-win:friday-win__user:local',
+    id: 'dm:agent:node-win:friday-win__user:global',
     kind: 'dm',
     title: '我 ↔ 星期五 · high',
     participants: [
-      { key: 'user:local', kind: 'user', nodeId: 'local', label: '黄皮耗子' },
+      { key: 'user:global', kind: 'user', nodeId: 'local', label: '黄皮耗子' },
       {
         key: 'agent:node-win:friday-win',
         kind: 'owner',
@@ -122,7 +122,7 @@ test('GroupChatChannelSidebar hides empty unread DMs unless active, persists the
     ],
     createdAt: '2026-12-10T00:00:00.000Z',
     updatedAt: '2026-12-10T05:12:00.000Z',
-    lastMessageId: 0,
+    lastMessageSortKey: null,
     lastMessagePreview: null,
     lastMessageAt: null,
     lastSenderName: null,
@@ -130,11 +130,11 @@ test('GroupChatChannelSidebar hides empty unread DMs unless active, persists the
   };
 
   const activeWinDm: GroupChannelSummary = {
-    id: 'dm:agent:node-win:win-algo-2__user:local',
+    id: 'dm:agent:node-win:win-algo-2__user:global',
     kind: 'dm',
     title: '我 ↔ 老算法名字',
     participants: [
-      { key: 'user:local', kind: 'user', nodeId: 'local', label: '黄皮耗子' },
+      { key: 'user:global', kind: 'user', nodeId: 'local', label: '黄皮耗子' },
       {
         key: 'agent:node-win:win-algo-2',
         kind: 'task',
@@ -146,7 +146,7 @@ test('GroupChatChannelSidebar hides empty unread DMs unless active, persists the
     ],
     createdAt: '2026-12-10T00:00:00.000Z',
     updatedAt: '2026-12-10T05:15:00.000Z',
-    lastMessageId: 10,
+    lastMessageSortKey: '0000000000010:0000:msg-10',
     lastMessagePreview: '训练精度已达标',
     lastMessageAt: '2026-12-10T05:15:00.000Z',
     lastSenderName: 'Win 算法 2 号',
@@ -223,7 +223,7 @@ test('GroupChatChannelSidebar hides empty unread DMs unless active, persists the
   // 5. After sending its first message, the DM stays permanently visible even when inactive.
   const sentWinDm: GroupChannelSummary = {
     ...emptyWinDm,
-    lastMessageId: 11,
+    lastMessageSortKey: '0000000000011:0000:msg-11',
     lastMessagePreview: '收到，立刻开工',
     lastMessageAt: '2026-12-10T05:20:00.000Z',
     lastSenderName: '固拉多',
@@ -275,7 +275,7 @@ test('GroupChatMembersSidebar displays historical participants in read-only mode
     projectId: 'utopia',
     projectStatus: 'archived',
     participants: [
-      { key: 'user:local', kind: 'user', nodeId: 'local', label: '黄皮耗子' },
+      { key: 'user:global', kind: 'user', nodeId: 'local', label: '黄皮耗子' },
       {
         key: 'agent:local:friday-high',
         kind: 'owner',
@@ -297,7 +297,7 @@ test('GroupChatMembersSidebar displays historical participants in read-only mode
     ],
     createdAt: '2026-12-01T00:00:00.000Z',
     updatedAt: '2026-12-09T00:00:00.000Z',
-    lastMessageId: 99,
+    lastMessageSortKey: '0000000000099:0000:msg-99',
     lastMessagePreview: '项目圆满收官',
     lastMessageAt: '2026-12-09T00:00:00.000Z',
     lastSenderName: '阿尔宙斯',

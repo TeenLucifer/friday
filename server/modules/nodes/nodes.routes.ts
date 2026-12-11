@@ -14,7 +14,13 @@ export function createNodesRouter(service: NodesService, options: NodesRouterOpt
   router.get('/', async (_req, res, next) => {
     try {
       const nodes = await service.listNodes();
-      res.json({ success: true, nodes });
+      res.json({
+        success: true,
+        selfPeerId: service.getSelfId(),
+        selfName: service.getSelfDisplayName(),
+        selfPlatform: service.getLocalPlatform(),
+        nodes,
+      });
     } catch (error) {
       next(error);
     }

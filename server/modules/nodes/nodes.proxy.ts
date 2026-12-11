@@ -4,6 +4,7 @@ import https from 'node:https';
 import express from 'express';
 import { WebSocket, type RawData } from 'ws';
 
+import type { SyncOpRecord } from '@shared/sync-contract.js';
 import type { NodesService } from '@/modules/nodes/nodes.service.js';
 import { attachWebSocketHeartbeat } from '@/modules/websocket/index.js';
 
@@ -38,6 +39,39 @@ const STRIPPED_RESPONSE_HEADERS = new Set([
 
 const DEFAULT_HTTP_PROXY_TIMEOUT_MS = 30_000;
 const MAX_PENDING_WS_FRAMES = 64;
+const MAX_SYNC_OP_INSPECT_BYTES = 2 * 1024 * 1024;
+const WRITE_HTTP_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
+
+function isSyncOpLike(candidate: unknown): candidate is SyncOpRecord {
+  if (!candidate || typeof candidate !== 'object' || Array.isArray(candidate)) return false;
+  const obj = candidate as Record<string, unknown>;
+  return typeof obj.originPeerId === 'string'
+    && typeof obj.originEpoch === 'string'
+    && typeof obj.originSeq === 'number'
+    && typeof obj.hlc === 'string'
+    && typeof obj.domain === 'string'
+    && typeof obj.entityKey === 'string'
+    && typeof obj.opType === 'string'
+    && typeof obj.payload === 'object'
+    && obj.payload !== null;
+}
+
+function extractSyncOpsFromJson(parsed: unknown): SyncOpRecord[] {
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return [];
+  const obj = parsed as Record<string, unknown>;
+  const results: SyncOpRecord[] = [];
+  if (isSyncOpLike(obj.syncOp)) {
+    results.push(obj.syncOp);
+  }
+  if (Array.isArray(obj.syncOps)) {
+    for (const item of obj.syncOps) {
+      if (isSyncOpLike(item)) {
+        results.push(item);
+      }
+    }
+  }
+  return results;
+}
 
 export function buildProxyTargetUrl(nodeBaseUrl: string, reqUrl: string): URL {
   if (typeof reqUrl !== 'string') {
@@ -103,13 +137,22 @@ function sanitizeCloseCode(code: number | undefined): number {
   return 1011;
 }
 
+export type NodeHttpProxyOptions = {
+  timeoutMs?: number;
+  getOnSyncOpsReceived?: () => ((ops: SyncOpRecord[]) => void) | null | undefined;
+};
+
 /**
- * Streams raw HTTP requests from /api/nodes/:nodeId/proxy/* to the target remote node,
+ * Streams raw HTTP requests from /api/nodes/:peerId/proxy/* to the target remote node,
  * attaching X-Node-Token server-side and returning 502 JSON when the node is unreachable.
+ *
+ * For write requests (`POST`/`PUT`/`PATCH`/`DELETE`) returning 2xx JSON containing
+ * `syncOp` or `syncOps`, applies them locally BEFORE delivering the HTTP response so the
+ * caller observes 0ms local visibility without waiting for `/ws/group-sync`.
  */
 export function createNodeHttpProxyRouter(
   service: NodesService,
-  options: { timeoutMs?: number } = {},
+  options: NodeHttpProxyOptions = {},
 ): express.Router {
   const router = express.Router({ mergeParams: true });
   const timeoutMs = options.timeoutMs ?? DEFAULT_HTTP_PROXY_TIMEOUT_MS;
@@ -202,7 +245,83 @@ export function createNodeHttpProxyRouter(
             res.destroy();
           }
         });
-        res.writeHead(upstreamRes.statusCode ?? 502, responseHeaders);
+        const statusCode = upstreamRes.statusCode ?? 502;
+        const contentType = typeof upstreamRes.headers['content-type'] === 'string'
+          ? upstreamRes.headers['content-type'].toLowerCase()
+          : '';
+        const contentEncoding = typeof upstreamRes.headers['content-encoding'] === 'string'
+          ? upstreamRes.headers['content-encoding'].toLowerCase()
+          : '';
+        const onSyncOpsReceived = options.getOnSyncOpsReceived?.();
+        const shouldInspectSyncOps = Boolean(
+          onSyncOpsReceived
+          && WRITE_HTTP_METHODS.has((req.method || 'GET').toUpperCase())
+          && statusCode >= 200
+          && statusCode < 300
+          && contentType.includes('application/json')
+          && !contentEncoding,
+        );
+
+        if (shouldInspectSyncOps) {
+          const chunks: Buffer[] = [];
+          let totalBytes = 0;
+          let overflowed = false;
+
+          const onData = (chunk: Buffer) => {
+            totalBytes += chunk.length;
+            if (!overflowed && totalBytes <= MAX_SYNC_OP_INSPECT_BYTES) {
+              chunks.push(chunk);
+              return;
+            }
+            if (!overflowed) {
+              // Payload exceeds inspection buffer: switch immediately to streaming passthrough without truncating!
+              overflowed = true;
+              upstreamRes.removeListener('data', onData);
+              upstreamRes.removeListener('end', onEnd);
+              if (!res.headersSent) {
+                res.writeHead(statusCode, responseHeaders);
+              }
+              for (const buffered of chunks) {
+                if (!res.writableEnded) {
+                  res.write(buffered);
+                }
+              }
+              chunks.length = 0;
+              if (!res.writableEnded) {
+                res.write(chunk);
+              }
+              upstreamRes.pipe(res);
+            }
+          };
+
+          const onEnd = () => {
+            if (overflowed) return;
+            const fullBody = Buffer.concat(chunks);
+            if (fullBody.length > 0) {
+              try {
+                const parsed = JSON.parse(fullBody.toString('utf8')) as unknown;
+                const ops = extractSyncOpsFromJson(parsed);
+                if (ops.length > 0) {
+                  onSyncOpsReceived?.(ops);
+                }
+              } catch {
+                // Non-JSON or unexpected payload; forward verbatim.
+              }
+            }
+            if (!res.headersSent) {
+              res.writeHead(statusCode, responseHeaders);
+            }
+            if (!res.writableEnded) {
+              res.end(fullBody);
+            }
+          };
+
+          upstreamRes.on('data', onData);
+          upstreamRes.on('end', onEnd);
+          return;
+        }
+
+        res.writeHead(statusCode, responseHeaders);
         upstreamRes.pipe(res);
       },
     );

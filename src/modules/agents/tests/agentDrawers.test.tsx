@@ -6,6 +6,7 @@ import { afterEach, beforeEach, test, vi } from 'vitest';
 import { getPokemonDexMeta } from '@shared/pokemonDexData';
 import type { AgentRecord } from '@/modules/agents/types';
 import type { AgentFullProfileRecord, AgentTemplateRecord } from '@/modules/agents/utils/agentTemplatesApi';
+import { setCurrentSelfPeerId } from '@/shared/nodeRouting';
 
 const mockAuthenticatedFetch = vi.fn();
 const mockRefreshAgents = vi.fn();
@@ -29,9 +30,15 @@ vi.mock('@/modules/nodes', () => ({
   useNodes: () => ({
     nodes: mockNodesList,
     activeNodeId: 'local',
+    selfPeerId: 'local',
     activeNode: mockNodesList[0]!,
     setActiveNodeId: vi.fn(),
     isLoading: false,
+    isNodeOffline: (nodeId?: string | null) => {
+      const target = (nodeId ?? '').trim();
+      const matched = mockNodesList.find((n) => n.id === target);
+      return Boolean(matched && !matched.isLocal && matched.status !== 'online');
+    },
     refreshNodes: vi.fn(),
   }),
 }));
@@ -172,6 +179,7 @@ const SAMPLE_ROLE_TEMPLATES: AgentTemplateRecord[] = [
 ];
 
 beforeEach(() => {
+  setCurrentSelfPeerId('local');
   mockBusySessionIds = new Set(['sess-fe-1']);
   mockRefreshAgents.mockReset();
   mockRefreshAgents.mockResolvedValue([]);
@@ -756,15 +764,15 @@ test('AgentTemplatesModal supports cross-node switching and one-click sync to ot
   assert.equal(screen.getByTestId('agent-templates-node-tab-node-win').getAttribute('aria-pressed'), 'true');
 });
 
-test('normalizeRemoteAgentRecord rewrites self-relative local nodeIds to the requested remote nodeId', () => {
+test('normalizeRemoteAgentRecord preserves canonical peerIds and fills empty nodeId from requestedNodeId', () => {
   const remotePayload = makeAgent({
     id: 'win-qa-2',
-    nodeId: 'local',
+    nodeId: '',
     name: 'Win 验收 2 号',
     projects: [
       {
         projectId: 'win-proj',
-        projectNodeId: 'local',
+        projectNodeId: 'node-win',
         projectTitle: 'Win 本地项目',
         projectStatus: 'in_progress',
         memberRole: 'qa',
@@ -782,7 +790,7 @@ test('normalizeRemoteAgentRecord rewrites self-relative local nodeIds to the req
     archivedProjects: [
       {
         projectId: 'win-arch',
-        projectNodeId: '',
+        projectNodeId: 'node-win',
         projectTitle: 'Win 历史项目',
         projectStatus: 'archived',
         memberRole: 'qa',
@@ -793,7 +801,7 @@ test('normalizeRemoteAgentRecord rewrites self-relative local nodeIds to the req
     assignedTasks: [
       {
         id: 'sub-1',
-        nodeId: 'local',
+        nodeId: 'node-win',
         parentId: 'win-proj',
         parentTitle: 'Win 本地项目',
         title: '回归验收',
@@ -811,39 +819,18 @@ test('normalizeRemoteAgentRecord rewrites self-relative local nodeIds to the req
   assert.equal(normalized.archivedProjects?.[0]?.projectNodeId, 'node-win');
   assert.equal(normalized.assignedTasks?.[0]?.nodeId, 'node-win');
 
-  // Also restores remote `'hub'` references back to Hub `'local'`.
-  const hubRefNormalized = normalizeRemoteAgentRecord(
-    makeAgent({
-      id: 'win-qa-2',
-      nodeId: 'local',
-      projects: [
-        {
-          projectId: 'mac-proj',
-          projectNodeId: 'hub',
-          projectTitle: 'Mac 借调项目',
-          projectStatus: 'in_progress',
-          memberRole: 'qa',
-          joinedAt: '2026-12-01T00:00:00.000Z',
-        },
-      ],
-    }),
-    'node-win',
-  );
-  assert.equal(hubRefNormalized.nodeId, 'node-win');
-  assert.equal(hubRefNormalized.projects?.[0]?.projectNodeId, 'local');
-
   const normalizedMember = normalizeRemoteProjectMemberRecord(
     {
-      projectNodeId: 'local',
+      projectNodeId: '',
       projectId: 'app-core',
       agentId: 'mac-eng-1',
-      agentNodeId: 'hub',
+      agentNodeId: 'local',
       memberRole: 'dev',
       joinedAt: '2026-12-07T00:00:00.000Z',
       unboundAt: null,
       agent: {
         id: 'mac-eng-1',
-        nodeId: 'hub',
+        nodeId: 'local',
         name: '工程 1 号',
         role: '工程全栈',
         provider: 'agy',
@@ -859,10 +846,6 @@ test('normalizeRemoteAgentRecord rewrites self-relative local nodeIds to the req
   assert.equal(normalizedMember.projectNodeId, 'node-win');
   assert.equal(normalizedMember.agentNodeId, 'local');
   assert.equal(normalizedMember.agent?.nodeId, 'local');
-
-  const untouchedLocal = normalizeRemoteAgentRecord(remotePayload, 'local');
-  assert.equal(untouchedLocal.nodeId, 'local');
-  assert.equal(untouchedLocal.projects?.[0]?.projectNodeId, 'local');
 });
 
 test('AgentDetailDrawer preserves remote nodeId, nodeName, and project routing even when proxied GET /api/agents/:id returns local', async () => {
@@ -887,15 +870,15 @@ test('AgentDetailDrawer preserves remote nodeId, nodeName, and project routing e
     ],
   });
 
-  // Remote Windows node returns its own self-relative `'local'` nodeId & projectNodeId.
+  // v3 remote Windows node returns canonical peerIds directly.
   const proxiedWindowsProfile: AgentFullProfileRecord = {
     ...remoteAgent,
-    nodeId: 'local',
+    nodeId: 'node-win',
     nodeName: undefined,
     projects: [
       {
         projectId: 'win-native-proj',
-        projectNodeId: 'local',
+        projectNodeId: 'node-win',
         projectTitle: 'Windows 本地专项',
         projectStatus: 'in_progress',
         memberRole: 'qa',
@@ -905,7 +888,7 @@ test('AgentDetailDrawer preserves remote nodeId, nodeName, and project routing e
     archivedProjects: [
       {
         projectId: 'win-old-proj',
-        projectNodeId: 'local',
+        projectNodeId: 'node-win',
         projectTitle: 'Windows 归档专项',
         projectStatus: 'archived',
         memberRole: 'qa',
@@ -916,7 +899,7 @@ test('AgentDetailDrawer preserves remote nodeId, nodeName, and project routing e
     assignedTasks: [
       {
         id: 'win-subtask-1',
-        nodeId: 'local',
+        nodeId: 'node-win',
         parentId: 'win-native-proj',
         parentTitle: 'Windows 本地专项',
         title: '验证跨节点 resume',

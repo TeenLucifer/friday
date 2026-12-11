@@ -501,6 +501,7 @@ describe('Quota service caching, cross-node aggregation, and Express routes', ()
         listStoredRemoteNodes: () => [
           {
             id: 'node-win',
+            peerId: 'node-win',
             name: 'Win工作机',
             remoteHostname: 'DESKTOP-TAC2FP7',
             platform: 'win32',
@@ -512,6 +513,7 @@ describe('Quota service caching, cross-node aggregation, and Express routes', ()
           },
           {
             id: 'node-offline',
+            peerId: 'node-offline',
             name: '离线节点',
             url: 'http://127.0.0.1:1',
             token: 'offline-tok',
@@ -861,6 +863,7 @@ describe('Quota service caching, cross-node aggregation, and Express routes', ()
         listStoredRemoteNodes: () => [
           {
             id: 'node-win-q',
+            peerId: 'node-win-q',
             name: 'Win Quota',
             url: 'http://127.0.0.1:3999',
             token: 'tok-q',

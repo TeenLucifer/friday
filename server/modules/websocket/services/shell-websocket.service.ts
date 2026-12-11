@@ -137,7 +137,7 @@ function defaultResolveAgentFallbackDirectories(
     const cleanSessionId = rawSessionId.trim();
     if (!cleanSessionId) continue;
     try {
-      const agent = workbenchAgentsDb.getAgentBySession(normalizedProvider, cleanSessionId, 'local');
+      const agent = workbenchAgentsDb.getAgentBySession(normalizedProvider, cleanSessionId);
       if (!agent) continue;
       for (const candidateDir of [agent.launchCwd, agent.workspaceDir]) {
         const trimmedDir = candidateDir?.trim();

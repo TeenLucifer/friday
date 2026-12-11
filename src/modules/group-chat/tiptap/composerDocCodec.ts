@@ -3,7 +3,7 @@ import type { JSONContent } from '@tiptap/core';
 import type { SelectedComposerMention } from '@/modules/group-chat/context/GroupChatContext';
 import type { MentionCandidate } from '@/modules/group-chat/GroupChatMentionMenu';
 import { formatStructuredMentionToken } from '@/modules/group-chat/structuredMentions';
-import { LOCAL_NODE_ID } from '@/shared/nodeRouting';
+import { getCurrentSelfPeerId } from '@/shared/nodeRouting';
 
 export const FRIDAY_MENTION_NODE_NAME = 'fridayMention' as const;
 
@@ -48,7 +48,7 @@ export function mentionAttrsToSelectedMention(
   if (!id) return null;
   const label = typeof raw.label === 'string' && raw.label.trim() ? raw.label.trim() : id;
   const nodeTag = typeof raw.nodeTag === 'string' && raw.nodeTag.trim() ? raw.nodeTag.trim() : null;
-  const nodeId = typeof raw.nodeId === 'string' && raw.nodeId.trim() ? raw.nodeId.trim() : LOCAL_NODE_ID;
+  const nodeId = typeof raw.nodeId === 'string' && raw.nodeId.trim() ? raw.nodeId.trim() : getCurrentSelfPeerId();
   const taskId = typeof raw.taskId === 'string' && raw.taskId.trim() ? raw.taskId.trim() : '';
   const sessionId = typeof raw.sessionId === 'string' && raw.sessionId.trim() ? raw.sessionId.trim() : null;
   const avatarPokemonId =

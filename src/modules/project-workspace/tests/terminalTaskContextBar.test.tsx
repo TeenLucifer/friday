@@ -6,7 +6,7 @@ import type {
 } from 'dockview-react';
 import { useEffect, useState } from 'react';
 import type { ReactNode } from 'react';
-import { afterEach, expect, test, vi } from 'vitest';
+import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 
 import { PaletteOpsProvider } from '@/modules/command-palette';
 import {
@@ -18,6 +18,7 @@ import {
   QuotaBoardDockTab,
 } from '@/modules/project-workspace/WorkspaceDockPanels';
 import WorkspaceMain from '@/modules/project-workspace/WorkspaceMain';
+import { setCurrentSelfPeerId } from '@/shared/nodeRouting';
 import type { Project, WorkbenchNodeInfo, WorkbenchTask } from '@/shared/types';
 
 const TASK_ALPHA: WorkbenchTask = {
@@ -162,6 +163,7 @@ vi.mock('@/modules/agents', async (importOriginal) => {
 });
 
 vi.mock('@/modules/nodes/NodesContext', () => ({
+  isNodeOnline: (node: { isLocal?: boolean; status?: string }) => Boolean(node?.isLocal || node?.status === 'online'),
   useNodes: () => {
     const [activeNodeId, setLocalActiveNodeId] = useState(() => harness.activeNodeId);
     useEffect(() => {
@@ -175,11 +177,20 @@ vi.mock('@/modules/nodes/NodesContext', () => ({
       harness.nodes.find((node) => node.id === activeNodeId)
       ?? harness.nodes[0]
       ?? { id: 'local', name: 'MacBook', displayName: 'MacBook', status: 'online', isLocal: true };
+    const onlineNodes = harness.nodes.filter((node) => node.isLocal || node.status === 'online');
     return {
+      selfPeerId: 'local',
       nodes: harness.nodes,
+      onlineNodes,
       activeNodeId,
       activeNode,
       setActiveNodeId: harness.setActiveNodeIdSpy,
+      isLocalNodeId: (nodeId?: string | null) => !nodeId || nodeId === 'local',
+      isNodeOffline: (nodeId?: string | null) => {
+        if (!nodeId || nodeId === 'local') return false;
+        const matched = harness.nodes.find((node) => node.id === nodeId);
+        return Boolean(matched && !matched.isLocal && matched.status !== 'online');
+      },
       isLoading: false,
       refreshNodes: vi.fn(),
       getSelfPairingInfo: vi.fn(),
@@ -472,7 +483,12 @@ const MAC_PROJECT: Project = {
   displayName: 'workbench',
 };
 
+beforeEach(() => {
+  setCurrentSelfPeerId('local');
+});
+
 afterEach(() => {
+  setCurrentSelfPeerId('');
   harness.registeredWorkspaceActions = null;
   harness.openGroupChatCallback = null;
   harness.dockApi = null;

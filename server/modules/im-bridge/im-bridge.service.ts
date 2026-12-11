@@ -27,7 +27,6 @@ import {
   USER_PARTICIPANT_KEY,
   type GroupChatService,
 } from '@/modules/group-chat/index.js';
-import { LOCAL_NODE_ID } from '@/modules/nodes/index.js';
 import {
   buildFeishuSystemInfoCard,
   buildFeishuWelcomeCard,
@@ -217,10 +216,11 @@ export function formatCompactNodeLabel(
   nodeId?: string | null,
   nodeName?: string | null,
   platform?: string | null,
+  selfPeerId?: string | null,
 ): string | null {
   const effectivePlatform = (
     platform?.trim()
-    || (nodeId?.trim() === LOCAL_NODE_ID ? process.platform : '')
+    || (selfPeerId && nodeId?.trim() === selfPeerId.trim() ? process.platform : '')
   ).toLowerCase();
   if (effectivePlatform) {
     if (effectivePlatform === 'win32' || effectivePlatform === 'windows' || effectivePlatform === 'win') {
@@ -464,13 +464,14 @@ export function createImBridgeService(deps: ImBridgeServiceDependencies) {
     sessionId?: string | null;
   }): Promise<AgentLookupCandidate | null> => {
     if (!agentsService) return null;
-    const targetNodeId = lookup.nodeId.trim() || LOCAL_NODE_ID;
+    const selfPeerId = groupChatService.getNodeId();
+    const targetNodeId = lookup.nodeId.trim() || selfPeerId;
     const cleanAgentId = lookup.agentId?.trim() || '';
     const cleanSessionLower = lookup.sessionId?.trim().toLowerCase() || '';
     if (!cleanAgentId && !cleanSessionLower) return null;
 
     const pickMatch = (candidates: AgentLookupCandidate[]) => {
-      const nodeScoped = candidates.filter((a) => (a.nodeId?.trim() || LOCAL_NODE_ID) === targetNodeId);
+      const nodeScoped = candidates.filter((a) => (a.nodeId?.trim() || selfPeerId) === targetNodeId);
       if (cleanAgentId) {
         const byId = nodeScoped.find((a) => a.id === cleanAgentId);
         if (byId) return byId;
@@ -482,7 +483,7 @@ export function createImBridgeService(deps: ImBridgeServiceDependencies) {
       return null;
     };
 
-    if (targetNodeId === LOCAL_NODE_ID) {
+    if (targetNodeId === selfPeerId) {
       try {
         const localAgents = agentsService.repository.listAgents({ includeArchived: true });
         return pickMatch(localAgents);
@@ -491,18 +492,17 @@ export function createImBridgeService(deps: ImBridgeServiceDependencies) {
       }
     }
 
-    // Remote node (e.g. Windows): never query local `agentsService.repository` (avoids same-id cross-node collisions
-    // and missing role badges); read from TTL-cached cross-node `agentsService.listAgents({ scope: 'all' })`.
+    // Remote peer: read from local replicated mirror via `agentsService.listAgents({ scope: 'all' })`.
     const nowMs = Date.now();
     if (!cachedRemoteAgents || nowMs - cachedRemoteAgents.fetchedAt > REMOTE_AGENTS_CACHE_TTL_MS) {
       try {
         const aggregated = await agentsService.listAgents({ scope: 'all', includeArchived: true });
         cachedRemoteAgents = {
           fetchedAt: nowMs,
-          agents: aggregated.agents.filter((a) => (a.nodeId?.trim() || LOCAL_NODE_ID) !== LOCAL_NODE_ID),
+          agents: aggregated.agents.filter((a) => (a.nodeId?.trim() || selfPeerId) !== selfPeerId),
         };
       } catch {
-        // Keep stale remote cache if available; never fall back to local agents for a remote nodeId.
+        // Keep stale remote cache if available; never fall back to local agents for a remote peerId.
       }
     }
     return cachedRemoteAgents ? pickMatch(cachedRemoteAgents.agents) : null;
@@ -516,7 +516,8 @@ export function createImBridgeService(deps: ImBridgeServiceDependencies) {
     memberRole: string | null;
     nodeTag: string | null;
   }> => {
-    const nodeTag = formatCompactNodeLabel(message.nodeId, message.nodeName);
+    const selfPeerId = groupChatService.getNodeId();
+    const nodeTag = formatCompactNodeLabel(message.nodeId, message.nodeName, null, selfPeerId);
     if (message.senderType === 'user') {
       const preferred = readPreferredUserDisplayName();
       const effectiveSettings = repository.getSettings('feishu');
@@ -544,14 +545,14 @@ export function createImBridgeService(deps: ImBridgeServiceDependencies) {
     let displayName = message.senderName;
     let roleLabel: string | null = message.senderType === 'owner' ? '总控' : null;
     let memberRole: string | null = null;
-    const messageNodeId = message.nodeId?.trim() || LOCAL_NODE_ID;
+    const messageNodeId = message.nodeId?.trim() || selfPeerId;
     let matchedAgentId: string | null = null;
 
     const channel = groupChatService.repository.getChannelById(message.channelId);
     if (channel && (message.sessionId || message.taskId)) {
       const participant = channel.participants.find((p) => {
         if (p.kind === 'user') return false;
-        const pNodeId = p.nodeId?.trim() || LOCAL_NODE_ID;
+        const pNodeId = p.nodeId?.trim() || selfPeerId;
         if (pNodeId !== messageNodeId) return false;
         if (message.sessionId && p.sessionId?.trim().toLowerCase() === message.sessionId.trim().toLowerCase()) {
           return true;
@@ -607,21 +608,22 @@ export function createImBridgeService(deps: ImBridgeServiceDependencies) {
   };
 
   const resolveLocalCoordinatorMentionId = (): string => {
+    const selfPeerId = groupChatService.getNodeId();
     if (agentsService) {
       try {
         const localAgents = agentsService.repository.listAgents({ includeArchived: false });
         const coords = localAgents.filter((a) =>
-          isCoordinatorAgentId(a.id, { role: a.role, nodeId: LOCAL_NODE_ID }),
+          isCoordinatorAgentId(a.id, { role: a.role }),
         );
         const preferred = coords.find((a) => a.id === OWNER_TASK_ID || a.id.endsWith('-high')) ?? coords[0];
         if (preferred?.id) {
-          return buildAgentParticipantKey(LOCAL_NODE_ID, preferred.id);
+          return buildAgentParticipantKey(selfPeerId, preferred.id);
         }
       } catch {
         // Fall back to canonical task key when `workbench_agents` is unavailable.
       }
     }
-    return buildTaskParticipantKey(LOCAL_NODE_ID, OWNER_TASK_ID);
+    return buildTaskParticipantKey(selfPeerId, OWNER_TASK_ID);
   };
 
   const eventMentionsFeishuBot = (event: FeishuInboundEvent): boolean => {
@@ -814,7 +816,7 @@ export function createImBridgeService(deps: ImBridgeServiceDependencies) {
       let avatarPokemonId: number | null = peer?.avatarPokemonId ?? null;
 
       if (agentsService && peer) {
-        const peerNodeId = peer.nodeId?.trim() || LOCAL_NODE_ID;
+        const peerNodeId = peer.nodeId?.trim() || groupChatService.getNodeId();
         const found = await findAgentMetadataForNode({
           nodeId: peerNodeId,
           agentId: peer.agentId,
@@ -1090,8 +1092,9 @@ export function createImBridgeService(deps: ImBridgeServiceDependencies) {
       const membersRes = await groupChatService.listMembers({ scope: 'all' });
       const busyMembers = membersRes.members.filter((m) => m.alive && m.busy);
       const onlineMembers = membersRes.members.filter((m) => m.alive && !m.busy);
+      const selfPeerId = groupChatService.getNodeId();
       const formatMember = (m: (typeof membersRes.members)[number]) =>
-        `${m.sessionLabel || m.taskTitle || m.taskId}（${formatCompactNodeLabel(m.nodeId, m.nodeName) || m.nodeId}）`;
+        `${m.sessionLabel || m.taskTitle || m.taskId}（${formatCompactNodeLabel(m.nodeId, m.nodeName, null, selfPeerId) || m.nodeId}）`;
 
       const nodeSummary = membersRes.nodes
         .map((n) => `- **${n.nodeName || n.nodeId}**：${n.reachable ? '🟢 在线' : '🔴 离线'}`)

@@ -1,9 +1,8 @@
 import type { AgentRecord, ProjectMemberRecord } from '@/modules/agents/types';
 import { api, readApiJson } from '@/shared/api';
 import {
-  fromTargetNodePerspective,
-  isRemoteNodeId,
-  normalizeNodeId,
+  isRemoteNode,
+  normalizePeerId,
 } from '@/shared/nodeRouting';
 
 /** Custom window event dispatched whenever global or role templates are created, updated, or deleted. */
@@ -78,71 +77,44 @@ export function asFullAgentProfile(agent: AgentRecord): AgentFullProfileRecord {
   return agent as AgentFullProfileRecord;
 }
 
-/**
- * Normalizes a proxied remote Agent payload so self-relative `'local'` / empty
- * node IDs are rewritten to `requestedNodeId` and `'hub'` is restored to `'local'`.
- */
+/** Ensures an Agent record carries its canonical `peerId` (no v2 perspective rewriting). */
 export function normalizeRemoteAgentRecord<T extends AgentRecord>(
   agent: T,
   requestedNodeId?: string | null,
 ): T {
-  const targetNodeId = normalizeNodeId(requestedNodeId);
-  if (!isRemoteNodeId(targetNodeId)) {
+  const canonicalNodeId = normalizePeerId(agent.nodeId || requestedNodeId);
+  if (agent.nodeId === canonicalNodeId) {
     return agent;
   }
-
   return {
     ...agent,
-    nodeId: fromTargetNodePerspective(agent.nodeId, targetNodeId),
-    ...(Array.isArray(agent.projects)
-      ? {
-          projects: agent.projects.map((proj) => ({
-            ...proj,
-            projectNodeId: fromTargetNodePerspective(proj.projectNodeId, targetNodeId),
-          })),
-        }
-      : {}),
-    ...(Array.isArray(agent.archivedProjects)
-      ? {
-          archivedProjects: agent.archivedProjects.map((proj) => ({
-            ...proj,
-            projectNodeId: fromTargetNodePerspective(proj.projectNodeId, targetNodeId),
-          })),
-        }
-      : {}),
-    ...(Array.isArray(agent.assignedTasks)
-      ? {
-          assignedTasks: agent.assignedTasks.map((task) => ({
-            ...task,
-            nodeId: fromTargetNodePerspective(task.nodeId, targetNodeId),
-          })),
-        }
-      : {}),
+    nodeId: canonicalNodeId,
   };
 }
 
-/**
- * Normalizes a proxied project member record returned by `sourceNodeId` back into
- * the Hub's global node perspective (`'local'` -> `sourceNodeId`, `'hub'` -> `'local'`).
- */
+/** Ensures a project member record carries canonical `peerId` fields (no v2 perspective rewriting). */
 export function normalizeRemoteProjectMemberRecord<T extends ProjectMemberRecord>(
   member: T,
   sourceNodeId?: string | null,
 ): T {
-  const normalizedSource = normalizeNodeId(sourceNodeId);
-  if (!isRemoteNodeId(normalizedSource)) {
+  const canonicalProjectNodeId = normalizePeerId(member.projectNodeId || sourceNodeId);
+  const canonicalAgentNodeId = normalizePeerId(member.agentNodeId || sourceNodeId);
+  if (
+    member.projectNodeId === canonicalProjectNodeId
+    && member.agentNodeId === canonicalAgentNodeId
+    && (!member.agent || member.agent.nodeId === canonicalAgentNodeId)
+  ) {
     return member;
   }
-
   return {
     ...member,
-    projectNodeId: fromTargetNodePerspective(member.projectNodeId, normalizedSource),
-    agentNodeId: fromTargetNodePerspective(member.agentNodeId, normalizedSource),
+    projectNodeId: canonicalProjectNodeId,
+    agentNodeId: canonicalAgentNodeId,
     ...(member.agent
       ? {
           agent: {
             ...member.agent,
-            nodeId: fromTargetNodePerspective(member.agent.nodeId, normalizedSource),
+            nodeId: normalizePeerId(member.agent.nodeId || canonicalAgentNodeId),
           },
         }
       : {}),
@@ -157,8 +129,8 @@ export function dispatchAgentTemplatesChanged(): void {
 
 /** Resolves optional `nodeId` onto `undefined` for local node so `api.agents.*` omits the proxy prefix. */
 function resolveRemoteNodeParam(nodeId?: string | null): string | undefined {
-  const normalized = normalizeNodeId(nodeId);
-  return isRemoteNodeId(normalized) ? normalized : undefined;
+  const normalized = normalizePeerId(nodeId);
+  return isRemoteNode(normalized) ? normalized : undefined;
 }
 
 /** Fetches both the global template and all role templates (`GET /api/agents/templates`). */

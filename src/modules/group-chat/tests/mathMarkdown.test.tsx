@@ -28,7 +28,7 @@ afterEach(() => {
 
 function makeMessage(overrides: Partial<GroupMessage> = {}): GroupMessage {
   return {
-    id: 1,
+    sortKey: '0000000000001:0000:msg-1',
     msgUid: 'msg-math-1',
     channelId: 'project:local:demo',
     senderType: 'member',
@@ -165,7 +165,8 @@ test('GroupChatMessageCard tolerates malformed LaTeX without crashing and render
   cleanup();
 
   const { container: reportContainer } = renderMessageCard('', {
-    id: 2,
+    msgUid: 'msg-2',
+    sortKey: '0000000000002:0000:msg-2',
     kind: 'report',
     background: '验证报告场景',
     conclusion: '收敛误差满足 $\\epsilon < 10^{-5}$。',

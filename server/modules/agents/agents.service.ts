@@ -2,12 +2,11 @@ import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import type { Stats } from 'node:fs';
 import fs from 'node:fs/promises';
-import http from 'node:http';
-import https from 'node:https';
 import path from 'node:path';
 
 import type { Database } from 'better-sqlite3';
 
+import type { ReplicatedAgentRecord, SyncOpRecord } from '@shared/sync-contract.js';
 import {
   hasPokemonPersonaSection,
   renderPokemonPersonaSection,
@@ -23,14 +22,13 @@ import {
 import {
   deriveNodeDisplayName,
   getLocalMachineName,
-  LOCAL_NODE_ID,
   type NodesService,
-  type StoredRemoteNode,
 } from '@/modules/nodes/index.js';
 import {
   collectSessionNonCachedTokens,
   type CollectSessionNonCachedTokensInput,
 } from '@/modules/providers/index.js';
+import type { SyncService } from '@/modules/sync/index.js';
 import {
   broadcastToConnectedClients,
   dispatchManagedPtySession,
@@ -75,7 +73,6 @@ const POKEDEX_MAX_ID = 1025;
 const AGENT_ID_PATTERN = /^[a-zA-Z0-9_][a-zA-Z0-9._-]{0,79}$/;
 const VALID_PROVIDERS = new Set<LLMProvider>(['claude', 'codex', 'cursor', 'opencode', 'agy']);
 const VALID_AGENT_STATUSES = new Set<AgentStatus>(['active', 'archived']);
-const REMOTE_AGENTS_FETCH_TIMEOUT_MS = 2_000;
 
 const RESERVED_POKEMON_IDS = new Set<number>([BOSS_PIKACHU_POKEMON_ID, FRIDAY_POKEMON_ID]);
 const AGENT_POKEMON_POOL: readonly number[] = Array.from(
@@ -178,6 +175,7 @@ export type EvolveAgentResult = {
   agent: AgentRecord;
   fromPokemonId: number;
   toPokemonId: number;
+  syncOp?: SyncOpRecord;
 };
 
 export type SyncAgentExpResult = {
@@ -219,7 +217,7 @@ export type AgentExpEventWatcherOptions = {
         sessionId?: string | null;
         agentId?: string | null;
       },
-      meta: { origin: 'local' | 'upstream' | 'downstream' },
+      meta: { origin: 'local' | 'remote' },
     ) => void,
   ) => () => void;
   /** Minimum interval (ms) between disk scans for the same session/agent key. Defaults to 2000ms. */
@@ -230,11 +228,13 @@ export type AgentExpEventWatcherOptions = {
 export type ResetAgentSessionResult = {
   ok: true;
   agent: AgentRecord;
+  syncOp?: SyncOpRecord;
 };
 
 export type DeleteAgentResult = {
   ok: true;
   agentId: string;
+  syncOp?: SyncOpRecord;
 };
 
 export type SupportedAgentProviderId = 'agy' | 'claude' | 'codex';
@@ -318,7 +318,9 @@ export type AgentsServiceOptions = {
   workbenchRoot: string;
   agentsRepository?: WorkbenchAgentsRepository;
   tasksRepository?: WorkbenchTasksRepository;
-  nodesService?: Pick<NodesService, 'listStoredRemoteNodes'> & Partial<Pick<NodesService, 'getSelfId'>>;
+  nodesService?: Pick<NodesService, 'listStoredRemoteNodes'>
+    & Partial<Pick<NodesService, 'getSelfId' | 'isPeerOnline' | 'getSelfDisplayName'>>;
+  syncService?: SyncService;
   getSelfNodeAliases?: () => ReadonlySet<string> | ReadonlyArray<string> | null | undefined;
   nodeId?: string;
   nodeName?: string;
@@ -687,7 +689,7 @@ export function resolveDeterministicPokemonId(options: {
   if (options.taskId?.trim() === PINNED_FRIDAY_TASK_ID) {
     return FRIDAY_POKEMON_ID;
   }
-  const normalizedNode = options.nodeId?.trim() || LOCAL_NODE_ID;
+  const normalizedNode = options.nodeId?.trim() || 'node-self';
   const cleanSession = options.sessionId?.trim();
   const seed = cleanSession
     ? `${normalizedNode}:session:${cleanSession}`
@@ -709,7 +711,7 @@ export function resolveDeterministicBaseFormPokemonId(options: {
   if (options.taskId?.trim() === PINNED_FRIDAY_TASK_ID) {
     return FRIDAY_POKEMON_ID;
   }
-  const normalizedNode = options.nodeId?.trim() || LOCAL_NODE_ID;
+  const normalizedNode = options.nodeId?.trim() || 'node-self';
   const cleanSession = options.sessionId?.trim();
   const seed = cleanSession
     ? `${normalizedNode}:session:${cleanSession}`
@@ -855,8 +857,7 @@ function mergeRemoteAgentProjects(
   const seen = new Set<string>();
   const pushUnique = (item: AgentProjectSummary, fallbackNodeId: string) => {
     const rawNodeId = item.projectNodeId?.trim();
-    const resolvedProjectNodeId =
-      !rawNodeId || rawNodeId === LOCAL_NODE_ID ? fallbackNodeId : rawNodeId;
+    const resolvedProjectNodeId = rawNodeId || fallbackNodeId;
     const key = `${resolvedProjectNodeId}:${item.projectId}`;
     if (seen.has(key)) return;
     seen.add(key);
@@ -884,8 +885,7 @@ function mergeRemoteAgentArchivedProjects(
   const seen = new Set<string>();
   const pushUnique = (item: AgentArchivedProjectSummary, fallbackNodeId: string) => {
     const rawNodeId = item.projectNodeId?.trim();
-    const resolvedProjectNodeId =
-      !rawNodeId || rawNodeId === LOCAL_NODE_ID ? fallbackNodeId : rawNodeId;
+    const resolvedProjectNodeId = rawNodeId || fallbackNodeId;
     const key = `${resolvedProjectNodeId}:${item.projectId}`;
     if (seen.has(key)) return;
     seen.add(key);
@@ -939,7 +939,7 @@ export function buildAgentAgentsMdTemplate(options: {
     '   - **项目群优先**：凡属于具体项目的派活、进度同步、验收汇报与跨人协作，一律优先发到对应项目专属群（`channelId="project:<uuid>"`），在 `mentions` 传目标同事结构化 ID（或 `"all"` 通知项目全员）精准唤醒（不传 `mentions` 时默认唤醒项目 PM），务必携带你的 `sessionId`；',
     '   - **工作总群**：`channelId="group"` 用于跨项目全局同步与重要结论汇报；多机总控对等，**总群不传 `mentions` 时不会自动唤醒任何一台机器的星期五**，需唤醒某机总控请显式传入对应 `agent:<nodeId>:<coordinatorId>`；',
     '   - **透明单聊**：`dm:...` / `toTaskId` 仅用于不属于具体项目的零散私事或无项目群场景；',
-    '   - 仅在需要用户拍板、审批或存在阻塞异常时，才在 `mentions` 传入 `"user:local"` 或设置 `needsUserAttention=true`。',
+    '   - 仅在需要用户拍板、审批或存在阻塞异常时，才在 `mentions` 传入 `"user:global"` 或设置 `needsUserAttention=true`。',
     '3. **长期记忆沉淀规范（`memory.md` · 四维上层沉淀）**：',
     '   - **会话启动习惯**：新会话启动时先读个人 `memory.md`；凡涉及代码、文件或当前状态的记忆，一律先以当下实际为准，发现过时条目立即修正或删除；',
     '   - **主动沉淀 4 个上层维度**（不等结项——每次收到明确纠偏或认可、敲定高层决策、发现关键外部入口或完成阶段里程碑时主动更新）：',
@@ -1063,93 +1063,10 @@ export function buildAgentMemoryTemplate(options: {
   ].join('\n');
 }
 
-function fetchRemoteNodeAgents(
-  node: StoredRemoteNode,
-  query: { includeArchived?: boolean; role?: string; query?: string },
-  timeoutMs: number,
-): Promise<{
-  ok: boolean;
-  agents: AgentRecord[];
-  borrowedMemberships?: BorrowedAgentProjectMembership[];
-  borrowedAssignedTasks?: BorrowedAgentAssignedTasks[];
-  error?: string;
-}> {
-  return new Promise((resolve) => {
-    let targetUrl: URL;
-    try {
-      const parsedBase = new URL(node.url);
-      const basePath = parsedBase.pathname.replace(/\/+$/, '');
-      const params = new URLSearchParams({ scope: 'local' });
-      if (query.includeArchived) params.set('includeArchived', '1');
-      if (query.role) params.set('role', query.role);
-      if (query.query) params.set('query', query.query);
-      targetUrl = new URL(`${parsedBase.origin}${basePath}/api/agents?${params.toString()}`);
-    } catch {
-      resolve({ ok: false, agents: [], error: 'Invalid remote node URL' });
-      return;
-    }
-
-    const isHttps = targetUrl.protocol === 'https:';
-    const transport = isHttps ? https : http;
-    const req = transport.request(
-      targetUrl,
-      {
-        method: 'GET',
-        headers: {
-          'X-Node-Token': node.token,
-          Accept: 'application/json',
-        },
-        timeout: timeoutMs,
-        ...(isHttps ? { rejectUnauthorized: !node.insecureTls } : {}),
-      },
-      (res) => {
-        const chunks: Buffer[] = [];
-        res.on('data', (chunk: Buffer) => chunks.push(chunk));
-        res.on('end', () => {
-          if ((res.statusCode ?? 500) !== 200) {
-            resolve({ ok: false, agents: [], error: `HTTP ${res.statusCode ?? 500}` });
-            return;
-          }
-          try {
-            const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8')) as {
-              agents?: AgentRecord[];
-              borrowedMemberships?: BorrowedAgentProjectMembership[];
-              borrowedAssignedTasks?: BorrowedAgentAssignedTasks[];
-            };
-            const list = Array.isArray(parsed.agents) ? parsed.agents : [];
-            const borrowedMemberships = Array.isArray(parsed.borrowedMemberships)
-              ? parsed.borrowedMemberships
-              : undefined;
-            const borrowedAssignedTasks = Array.isArray(parsed.borrowedAssignedTasks)
-              ? parsed.borrowedAssignedTasks
-              : undefined;
-            resolve({
-              ok: true,
-              agents: list,
-              ...(borrowedMemberships ? { borrowedMemberships } : {}),
-              ...(borrowedAssignedTasks ? { borrowedAssignedTasks } : {}),
-            });
-          } catch {
-            resolve({ ok: false, agents: [], error: 'Invalid JSON from remote node' });
-          }
-        });
-        res.on('error', (error: Error) => resolve({ ok: false, agents: [], error: error.message }));
-      },
-    );
-
-    req.on('timeout', () => {
-      req.destroy();
-      resolve({ ok: false, agents: [], error: `Timed out after ${timeoutMs}ms` });
-    });
-    req.on('error', (error: Error) => resolve({ ok: false, agents: [], error: error.message }));
-    req.end();
-  });
-}
-
 /**
- * Creates the FRIDAY 2.0 persistent Agents service managing `workbench_agents`,
- * personal workspaces (`workbench/agents/<id>/`), legacy session backfill,
- * live PTY state hydration, and reverse Project <-> Agent lookups.
+ * Creates the FRIDAY v3.0.0 Local-First Agents service managing `workbench_agents`,
+ * personal workspaces (`workbench/agents/<id>/`), live PTY state hydration,
+ * replicated remote agent mirrors (zero HTTP fan-out), and `sync_ops` emission.
  */
 export function createAgentsService(options: AgentsServiceOptions) {
   const workbenchRoot = path.resolve(options.workbenchRoot);
@@ -1157,8 +1074,181 @@ export function createAgentsService(options: AgentsServiceOptions) {
   const agentsRepository = options.agentsRepository ?? workbenchAgentsDb;
   const tasksRepository = options.tasksRepository ?? workbenchTasksDb;
   const nodesService = options.nodesService;
-  const nodeId = options.nodeId?.trim() || LOCAL_NODE_ID;
-  const nodeName = options.nodeName?.trim() || getLocalMachineName();
+  const syncService = options.syncService;
+  const nodeId = options.nodeId?.trim() || nodesService?.getSelfId?.() || 'node-self';
+  const nodeName = options.nodeName?.trim() || nodesService?.getSelfDisplayName?.() || getLocalMachineName();
+  const lastEmittedSyncOps = new Map<string, SyncOpRecord[]>();
+
+  function emitAgentUpsertSyncOp(agent: AgentRecord, extraOps: SyncOpRecord[] = []): SyncOpRecord | undefined {
+    if (!syncService) return undefined;
+    const ownerPeerId = syncService.getSelfPeerId();
+    const rev = syncService.repository.getNextAgentRev(ownerPeerId, agent.id);
+    const { op } = syncService.emitLocalOp({
+      domain: 'agent',
+      entityKey: `${ownerPeerId}:${agent.id}`,
+      opType: 'upsert',
+      payload: {
+        ownerPeerId,
+        agentId: agent.id,
+        name: agent.name,
+        role: agent.role,
+        avatarPokemonId: agent.avatarPokemonId ?? null,
+        level: agent.level ?? 1,
+        exp: agent.exp ?? 0,
+        totalTokens: agent.expTokens ?? 0,
+        everstone: Boolean(agent.everstone),
+        status: agent.status,
+        boundSessionId: agent.sessionId ?? null,
+        provider: agent.provider,
+        rev,
+        deletedAt: null,
+      },
+      suppressLiveWakeup: true,
+    });
+    lastEmittedSyncOps.set(agent.id, [op, ...extraOps]);
+    return op;
+  }
+
+  function emitAgentDeleteSyncOp(agentId: string): SyncOpRecord | undefined {
+    if (!syncService) return undefined;
+    const ownerPeerId = syncService.getSelfPeerId();
+    const rev = syncService.repository.getNextAgentRev(ownerPeerId, agentId);
+    const { op } = syncService.emitLocalOp({
+      domain: 'agent',
+      entityKey: `${ownerPeerId}:${agentId}`,
+      opType: 'delete',
+      payload: {
+        ownerPeerId,
+        agentId,
+        rev,
+        deletedAt: new Date().toISOString(),
+      },
+      suppressLiveWakeup: true,
+    });
+    lastEmittedSyncOps.set(agentId, [op]);
+    return op;
+  }
+
+  function emitTaskMemberSyncOp(input: {
+    projectOwnerPeerId: string;
+    projectId: string;
+    agentOwnerPeerId: string;
+    agentId: string;
+    memberRole: string;
+    joinedAt?: string;
+    unboundAt?: string | null;
+    deletedAt?: string | null;
+  }): SyncOpRecord | undefined {
+    if (!syncService) return undefined;
+    const rev = syncService.repository.getNextTaskMemberRev(
+      input.projectOwnerPeerId,
+      input.projectId,
+      input.agentOwnerPeerId,
+      input.agentId,
+    );
+    const { op } = syncService.emitLocalOp({
+      domain: 'task_member',
+      entityKey: `${input.projectOwnerPeerId}:${input.projectId}:${input.agentOwnerPeerId}:${input.agentId}`,
+      opType: input.deletedAt ? 'delete' : 'upsert',
+      payload: {
+        projectOwnerPeerId: input.projectOwnerPeerId,
+        projectId: input.projectId,
+        agentOwnerPeerId: input.agentOwnerPeerId,
+        agentId: input.agentId,
+        memberRole: input.memberRole,
+        joinedAt: input.joinedAt ?? new Date().toISOString(),
+        unboundAt: input.unboundAt ?? null,
+        rev,
+        deletedAt: input.deletedAt ?? null,
+      },
+      suppressLiveWakeup: true,
+    });
+    return op;
+  }
+
+  function hydrateReplicatedRemoteAgent(
+    rep: ReplicatedAgentRecord,
+    displayName: string,
+    replicatedTasksByKey: ReadonlyMap<string, { title: string; status: WorkbenchTaskStatus }>,
+    allMembers: readonly ReturnType<SyncService['repository']['listReplicatedTaskMembers']>[number][],
+    allSubtasks: readonly ReturnType<SyncService['repository']['listReplicatedSubtasks']>[number][],
+  ): AgentRecord {
+    const progression = calcAgentProgression(rep.totalTokens, rep.avatarPokemonId, rep.everstone);
+    const projects: AgentProjectSummary[] = [];
+    const archivedProjects: AgentArchivedProjectSummary[] = [];
+    for (const m of allMembers) {
+      if (m.agentOwnerPeerId !== rep.ownerPeerId || m.agentId !== rep.agentId) continue;
+      const taskKey = `${m.projectOwnerPeerId}\0${m.projectId}`;
+      const proj = replicatedTasksByKey.get(taskKey);
+      const projTitle = proj?.title ?? m.projectId;
+      const projStatus = proj?.status ?? 'in_progress';
+      if (m.unboundAt || projStatus === 'archived') {
+        archivedProjects.push({
+          projectId: m.projectId,
+          projectNodeId: m.projectOwnerPeerId,
+          projectTitle: projTitle,
+          projectStatus: projStatus,
+          memberRole: m.memberRole,
+          joinedAt: m.joinedAt,
+          unboundAt: m.unboundAt,
+        });
+      } else {
+        projects.push({
+          projectId: m.projectId,
+          projectNodeId: m.projectOwnerPeerId,
+          projectTitle: projTitle,
+          projectStatus: projStatus,
+          memberRole: m.memberRole,
+          joinedAt: m.joinedAt,
+        });
+      }
+    }
+    const assignedTasks: AgentAssignedTaskSummary[] = [];
+    for (const sub of allSubtasks) {
+      if (sub.assigneePeerId !== rep.ownerPeerId || sub.assigneeAgentId !== rep.agentId) continue;
+      const parent = replicatedTasksByKey.get(`${sub.ownerPeerId}\0${sub.parentTaskId}`);
+      assignedTasks.push({
+        id: sub.subtaskId,
+        nodeId: sub.ownerPeerId,
+        parentId: sub.parentTaskId,
+        parentTitle: parent?.title ?? sub.parentTaskId,
+        title: sub.title,
+        status: sub.status,
+        priority: sub.priority,
+        updatedAt: sub.updatedHlc,
+      });
+    }
+    return {
+      id: rep.agentId,
+      nodeId: rep.ownerPeerId,
+      nodeName: displayName,
+      name: rep.name,
+      role: rep.role,
+      provider: rep.provider,
+      sessionId: rep.boundSessionId,
+      avatarPokemonId: rep.avatarPokemonId,
+      expTokens: rep.totalTokens,
+      everstone: rep.everstone,
+      workspaceDir: '',
+      launchCwd: '',
+      status: rep.status,
+      createdAt: '',
+      updatedAt: rep.updatedHlc,
+      projects,
+      archivedProjects,
+      assignedTasks,
+      alive: false,
+      busy: false,
+      ptyState: 'unknown',
+      exp: progression.exp,
+      level: progression.level,
+      currentLevelExp: progression.currentLevelExp,
+      nextLevelExp: progression.nextLevelExp,
+      levelProgressPct: progression.progressPct,
+      isMaxLevel: progression.isMaxLevel,
+      availableEvolutions: progression.availableEvolutions,
+    };
+  }
   const broadcast = options.broadcast ?? ((payload) => broadcastToConnectedClients(JSON.stringify(payload)));
   const listAllPtySnapshots = options.listAllPtySnapshots ?? listAllManagedPtySnapshots;
   const stopManagedPtyForSession =
@@ -1828,7 +1918,7 @@ export function createAgentsService(options: AgentsServiceOptions) {
         const isArchivedTask = projectStatus.trim().toLowerCase() === 'archived';
         for (const member of members) {
           const agentNodeId = member.agentNodeId?.trim() || '';
-          if (!agentNodeId || agentNodeId === nodeId || agentNodeId === LOCAL_NODE_ID) continue;
+          if (!agentNodeId || agentNodeId === nodeId) continue;
           const key = `${agentNodeId}\0${member.agentId}`;
           let entry = grouped.get(key);
           if (!entry) {
@@ -1876,8 +1966,7 @@ export function createAgentsService(options: AgentsServiceOptions) {
     const merged: AgentAssignedTaskSummary[] = [];
     const seen = new Set<string>();
     for (const item of primary ?? []) {
-      const effectiveNodeId =
-        !item.nodeId || item.nodeId === LOCAL_NODE_ID ? primaryOwnerNodeId : item.nodeId;
+      const effectiveNodeId = item.nodeId?.trim() || primaryOwnerNodeId;
       const key = `${effectiveNodeId}\0${item.id}`;
       if (seen.has(key)) continue;
       seen.add(key);
@@ -1927,169 +2016,173 @@ export function createAgentsService(options: AgentsServiceOptions) {
 
     if (scope === 'all' && nodesService) {
       const remoteNodes = nodesService.listStoredRemoteNodes();
-      const timeoutMs = queryOptions.timeoutMs && queryOptions.timeoutMs > 0
-        ? Math.min(5_000, Math.floor(queryOptions.timeoutMs))
-        : REMOTE_AGENTS_FETCH_TIMEOUT_MS;
-
-      const settled = await Promise.all(
-        remoteNodes.map(async (remoteNode) => {
-          const displayName = deriveNodeDisplayName(remoteNode.name, remoteNode.url, remoteNode.remoteHostname);
-          const result = await fetchRemoteNodeAgents(
-            remoteNode,
-            {
-              includeArchived: queryOptions.includeArchived,
-              role: queryOptions.role,
-              query: queryOptions.query,
-            },
-            timeoutMs,
-          );
-          return { remoteNode, displayName, result };
-        }),
-      );
-
-      const selfIdentityTokens = new Set<string>(['hub']);
-      const selfPeerId = nodesService.getSelfId?.()?.trim() || '';
-      if (selfPeerId) selfIdentityTokens.add(selfPeerId);
-      const selfAliases = options.getSelfNodeAliases?.();
-      if (selfAliases) {
-        for (const alias of selfAliases) {
-          const trimmed = alias.trim();
-          if (trimmed) selfIdentityTokens.add(trimmed);
-        }
-      }
-
-      const remoteBorrowedForLocalActive = new Map<string, AgentProjectSummary[]>();
-      const remoteBorrowedForLocalArchived = new Map<string, AgentArchivedProjectSummary[]>();
-      const remoteBorrowedForLocalTasks = new Map<string, AgentAssignedTaskSummary[]>();
-
-      for (const { remoteNode, displayName, result } of settled) {
-        nodes.push({
-          nodeId: remoteNode.id,
-          nodeName: displayName,
-          reachable: result.ok,
-          isLocal: false,
-          ...(result.error ? { error: result.error } : {}),
-        });
-        if (!result.ok) continue;
-
-        // Collect remote projects that borrowed THIS machine's local agents (reverse direction).
-        for (const borrowed of result.borrowedMemberships ?? []) {
-          const borrowedNodeId = borrowed.agentNodeId?.trim() || '';
-          if (!borrowedNodeId || !selfIdentityTokens.has(borrowedNodeId)) continue;
-          if (Array.isArray(borrowed.projects) && borrowed.projects.length > 0) {
-            const list = remoteBorrowedForLocalActive.get(borrowed.agentId) ?? [];
-            for (const proj of borrowed.projects) {
-              list.push({ ...proj, projectNodeId: remoteNode.id });
-            }
-            remoteBorrowedForLocalActive.set(borrowed.agentId, list);
-          }
-          if (Array.isArray(borrowed.archivedProjects) && borrowed.archivedProjects.length > 0) {
-            const list = remoteBorrowedForLocalArchived.get(borrowed.agentId) ?? [];
-            for (const proj of borrowed.archivedProjects) {
-              list.push({ ...proj, projectNodeId: remoteNode.id });
-            }
-            remoteBorrowedForLocalArchived.set(borrowed.agentId, list);
-          }
-        }
-
-        // Collect remote subtasks assigned to THIS machine's local agents (reverse direction).
-        for (const borrowed of result.borrowedAssignedTasks ?? []) {
-          const borrowedNodeId = borrowed.agentNodeId?.trim() || '';
-          if (!borrowedNodeId || !selfIdentityTokens.has(borrowedNodeId)) continue;
-          if (Array.isArray(borrowed.tasks) && borrowed.tasks.length > 0) {
-            const list = remoteBorrowedForLocalTasks.get(borrowed.agentId) ?? [];
-            for (const task of borrowed.tasks) {
-              list.push({ ...task, nodeId: remoteNode.id });
-            }
-            remoteBorrowedForLocalTasks.set(borrowed.agentId, list);
-          }
-        }
-
-        // Merge local workbench_project_members and workbench_tasks rows referencing agents from this remote node
-        // (matching BOTH `remoteNode.id` and `remoteNode.peerId` so alias transitions never drop badges).
-        const candidateKeys = [
-          remoteNode.id,
-          ...(remoteNode.peerId?.trim() && remoteNode.peerId.trim() !== remoteNode.id
-            ? [remoteNode.peerId.trim()]
-            : []),
-        ];
-        const borrowedActiveMap = new Map<string, AgentProjectSummary[]>();
-        const borrowedArchivedMap = new Map<string, AgentArchivedProjectSummary[]>();
-        const borrowedTasksMap = new Map<string, AgentAssignedTaskSummary[]>();
-        for (const key of candidateKeys) {
-          for (const [aid, list] of agentsRepository.listAgentProjectsMap({ agentNodeId: key }).entries()) {
-            const existing = borrowedActiveMap.get(aid) ?? [];
-            existing.push(...list);
-            borrowedActiveMap.set(aid, existing);
-          }
-          for (const [aid, list] of agentsRepository.listAgentArchivedProjectsMap({ agentNodeId: key }).entries()) {
-            const existing = borrowedArchivedMap.get(aid) ?? [];
-            existing.push(...list);
-            borrowedArchivedMap.set(aid, existing);
-          }
-          for (const [aid, list] of agentsRepository.listAgentAssignedTasksMap({ nodeId, assigneeNodeId: key }).entries()) {
-            const existing = borrowedTasksMap.get(aid) ?? [];
-            existing.push(...list);
-            borrowedTasksMap.set(aid, existing);
-          }
-        }
-        for (const remoteAgent of result.agents) {
-          allAgents.push({
-            ...remoteAgent,
-            nodeId: remoteNode.id,
-            nodeName: displayName,
-            projects: mergeRemoteAgentProjects(
-              remoteAgent.projects,
-              borrowedActiveMap.get(remoteAgent.id),
-              remoteNode.id,
-              nodeId,
-            ),
-            archivedProjects: mergeRemoteAgentArchivedProjects(
-              remoteAgent.archivedProjects,
-              borrowedArchivedMap.get(remoteAgent.id),
-              remoteNode.id,
-              nodeId,
-            ),
-            assignedTasks: mergeAssignedTasks(
-              remoteAgent.assignedTasks,
-              borrowedTasksMap.get(remoteAgent.id),
-              remoteNode.id,
-            ),
+      const pairedPeerIds = remoteNodes.map((n) => n.peerId || n.id);
+      const replicatedTasksByKey = new Map<string, { title: string; status: WorkbenchTaskStatus }>();
+      const allRepMembers = syncService
+        ? syncService.repository.listReplicatedTaskMembers({ includeUnbound: true })
+        : [];
+      const allRepSubtasks = syncService
+        ? syncService.repository.listReplicatedSubtasks()
+        : [];
+      if (syncService) {
+        for (const rt of syncService.repository.listReplicatedTasks({ includeArchived: true })) {
+          replicatedTasksByKey.set(`${rt.ownerPeerId}\0${rt.taskId}`, {
+            title: rt.title,
+            status: rt.status,
           });
         }
       }
 
-      // Apply reverse borrowed memberships & assigned tasks onto local agents in-place.
-      if (
-        remoteBorrowedForLocalActive.size > 0
-        || remoteBorrowedForLocalArchived.size > 0
-        || remoteBorrowedForLocalTasks.size > 0
-      ) {
+      const roleFilter = queryOptions.role?.trim().toLowerCase() || '';
+      const textQuery = queryOptions.query?.trim().toLowerCase() || '';
+
+      // Read ALL paired nodes (both online and offline) 100% locally from `replicated_agents` (zero HTTP fan-out).
+      const remoteAgentsAll = syncService && pairedPeerIds.length > 0
+        ? syncService.repository.listReplicatedAgents({
+            ownerPeerIds: pairedPeerIds,
+            includeArchived: queryOptions.includeArchived,
+          })
+        : [];
+
+      const byPeer = new Map<string, ReplicatedAgentRecord[]>();
+      for (const rep of remoteAgentsAll) {
+        if (roleFilter && rep.role.toLowerCase() !== roleFilter) continue;
+        if (
+          textQuery
+          && !rep.name.toLowerCase().includes(textQuery)
+          && !rep.agentId.toLowerCase().includes(textQuery)
+          && !rep.role.toLowerCase().includes(textQuery)
+        ) {
+          continue;
+        }
+        const list = byPeer.get(rep.ownerPeerId) ?? [];
+        list.push(rep);
+        byPeer.set(rep.ownerPeerId, list);
+      }
+
+      for (const remoteNode of remoteNodes) {
+        const peerId = remoteNode.peerId || remoteNode.id;
+        const repNode = syncService?.repository.getReplicatedNode(peerId);
+        const displayName =
+          remoteNode.name?.trim()
+          || repNode?.displayName
+          || deriveNodeDisplayName(remoteNode.name, remoteNode.url, remoteNode.remoteHostname);
+        const reachable = nodesService.isPeerOnline?.(peerId) ?? false;
+        nodes.push({
+          nodeId: peerId,
+          nodeName: displayName,
+          reachable,
+          isLocal: false,
+        });
+
+        for (const rep of byPeer.get(peerId) ?? []) {
+          let hydrated = hydrateReplicatedRemoteAgent(
+            rep,
+            displayName,
+            replicatedTasksByKey,
+            allRepMembers,
+            allRepSubtasks,
+          );
+          const borrowed = localBorrowedMemberships.find(
+            (b) => b.agentNodeId === peerId && b.agentId === rep.agentId,
+          );
+          if (borrowed) {
+            hydrated = {
+              ...hydrated,
+              projects: mergeRemoteAgentProjects(hydrated.projects, borrowed.projects, peerId, nodeId),
+              archivedProjects: mergeRemoteAgentArchivedProjects(
+                hydrated.archivedProjects,
+                borrowed.archivedProjects,
+                peerId,
+                nodeId,
+              ),
+            };
+          }
+          const borrowedTasks = localBorrowedAssignedTasks.find(
+            (b) => b.agentNodeId === peerId && b.agentId === rep.agentId,
+          );
+          if (borrowedTasks) {
+            hydrated = {
+              ...hydrated,
+              assignedTasks: mergeAssignedTasks(hydrated.assignedTasks, borrowedTasks.tasks, peerId),
+            };
+          }
+          allAgents.push(hydrated);
+        }
+      }
+
+      // Attach any remote-owned project memberships or subtasks that borrowed local agents (from replicated mirrors).
+      if (syncService) {
         for (let i = 0; i < localAgents.length; i += 1) {
           const agent = allAgents[i]!;
-          const extraActive = remoteBorrowedForLocalActive.get(agent.id);
-          const extraArchived = remoteBorrowedForLocalArchived.get(agent.id);
-          const extraTasks = remoteBorrowedForLocalTasks.get(agent.id);
-          if (!extraActive && !extraArchived && !extraTasks) continue;
-          allAgents[i] = {
-            ...agent,
-            ...(extraActive
-              ? { projects: mergeRemoteAgentProjects(agent.projects, extraActive, nodeId, nodeId) }
-              : {}),
-            ...(extraArchived
-              ? {
-                  archivedProjects: mergeRemoteAgentArchivedProjects(
-                    agent.archivedProjects,
-                    extraArchived,
-                    nodeId,
-                    nodeId,
-                  ),
-                }
-              : {}),
-            ...(extraTasks
-              ? { assignedTasks: mergeAssignedTasks(agent.assignedTasks, extraTasks, nodeId) }
-              : {}),
-          };
+          const remoteActive: AgentProjectSummary[] = [];
+          const remoteArchived: AgentArchivedProjectSummary[] = [];
+          for (const m of allRepMembers) {
+            if (m.agentOwnerPeerId !== nodeId || m.agentId !== agent.id || m.projectOwnerPeerId === nodeId) {
+              continue;
+            }
+            const proj = replicatedTasksByKey.get(`${m.projectOwnerPeerId}\0${m.projectId}`);
+            const projTitle = proj?.title ?? m.projectId;
+            const projStatus = proj?.status ?? 'in_progress';
+            if (m.unboundAt || projStatus === 'archived') {
+              remoteArchived.push({
+                projectId: m.projectId,
+                projectNodeId: m.projectOwnerPeerId,
+                projectTitle: projTitle,
+                projectStatus: projStatus,
+                memberRole: m.memberRole,
+                joinedAt: m.joinedAt,
+                unboundAt: m.unboundAt,
+              });
+            } else {
+              remoteActive.push({
+                projectId: m.projectId,
+                projectNodeId: m.projectOwnerPeerId,
+                projectTitle: projTitle,
+                projectStatus: projStatus,
+                memberRole: m.memberRole,
+                joinedAt: m.joinedAt,
+              });
+            }
+          }
+          const remoteTasks: AgentAssignedTaskSummary[] = [];
+          for (const sub of allRepSubtasks) {
+            if (sub.assigneePeerId !== nodeId || sub.assigneeAgentId !== agent.id || sub.ownerPeerId === nodeId) {
+              continue;
+            }
+            const parent = replicatedTasksByKey.get(`${sub.ownerPeerId}\0${sub.parentTaskId}`);
+            remoteTasks.push({
+              id: sub.subtaskId,
+              nodeId: sub.ownerPeerId,
+              parentId: sub.parentTaskId,
+              parentTitle: parent?.title ?? sub.parentTaskId,
+              title: sub.title,
+              status: sub.status,
+              priority: sub.priority,
+              updatedAt: sub.updatedHlc,
+            });
+          }
+          if (remoteActive.length > 0 || remoteArchived.length > 0 || remoteTasks.length > 0) {
+            allAgents[i] = {
+              ...agent,
+              ...(remoteActive.length > 0
+                ? { projects: mergeRemoteAgentProjects(agent.projects, remoteActive, nodeId, nodeId) }
+                : {}),
+              ...(remoteArchived.length > 0
+                ? {
+                    archivedProjects: mergeRemoteAgentArchivedProjects(
+                      agent.archivedProjects,
+                      remoteArchived,
+                      nodeId,
+                      nodeId,
+                    ),
+                  }
+                : {}),
+              ...(remoteTasks.length > 0
+                ? { assignedTasks: mergeAssignedTasks(agent.assignedTasks, remoteTasks, nodeId) }
+                : {}),
+            };
+          }
         }
       }
     }
@@ -2114,11 +2207,43 @@ export function createAgentsService(options: AgentsServiceOptions) {
     return hydrateAgentRecord(row, { projectsMap, archivedProjectsMap, assignedTasksMap }, ptyBySession);
   };
 
-  /** Async variant of `readAgent` that first syncs latest CLI non-cached tokens for local agents. */
-  const getAgent = async (agentId: string): Promise<AgentRecord | null> => {
+  /** Async variant of `readAgent` supporting local agents and local replicated mirrors for remote paired peers. */
+  const getAgent = async (agentId: string, ownerPeerId?: string): Promise<AgentRecord | null> => {
     const safeId = assertValidAgentId(agentId);
+    const requestedPeer = ownerPeerId?.trim() || '';
+    if (requestedPeer && requestedPeer !== nodeId && syncService) {
+      const rep = syncService.repository.getReplicatedAgent(requestedPeer, safeId);
+      if (!rep || rep.deletedAt) return null;
+      const repNode = syncService.repository.getReplicatedNode(requestedPeer);
+      const storedNode = nodesService?.listStoredRemoteNodes().find((n) => (n.peerId || n.id) === requestedPeer);
+      const displayName =
+        storedNode?.name?.trim()
+        || repNode?.displayName
+        || (storedNode ? deriveNodeDisplayName(storedNode.name, storedNode.url, storedNode.remoteHostname) : requestedPeer);
+      const tasksByKey = new Map<string, { title: string; status: WorkbenchTaskStatus }>();
+      for (const rt of syncService.repository.listReplicatedTasks({ includeArchived: true })) {
+        tasksByKey.set(`${rt.ownerPeerId}\0${rt.taskId}`, { title: rt.title, status: rt.status });
+      }
+      return hydrateReplicatedRemoteAgent(
+        rep,
+        displayName,
+        tasksByKey,
+        syncService.repository.listReplicatedTaskMembers({ includeUnbound: true }),
+        syncService.repository.listReplicatedSubtasks(),
+      );
+    }
     const row = agentsRepository.getAgent(safeId);
-    if (!row) return null;
+    if (!row) {
+      if (syncService) {
+        const matches = syncService.repository
+          .listReplicatedAgents({ includeArchived: true })
+          .filter((r) => r.agentId === safeId && r.ownerPeerId !== nodeId);
+        if (matches.length === 1) {
+          return getAgent(safeId, matches[0].ownerPeerId);
+        }
+      }
+      return null;
+    }
     const refreshed = await syncAgentSessionTokens(row);
     const projectsMap = agentsRepository.listAgentProjectsMap({ agentNodeId: refreshed.nodeId });
     const archivedProjectsMap = agentsRepository.listAgentArchivedProjectsMap({ agentNodeId: refreshed.nodeId });
@@ -2217,6 +2342,18 @@ export function createAgentsService(options: AgentsServiceOptions) {
     }
 
     const created = readAgent(id)!;
+    const memberOps: SyncOpRecord[] = [];
+    for (const projectId of boundProjectIds) {
+      const mOp = emitTaskMemberSyncOp({
+        projectOwnerPeerId: nodeId,
+        projectId,
+        agentOwnerPeerId: nodeId,
+        agentId: id,
+        memberRole: 'member',
+      });
+      if (mOp) memberOps.push(mOp);
+    }
+    emitAgentUpsertSyncOp(created, memberOps);
     broadcast({ type: 'agents_updated', agentId: id });
     const onMetaCreated = options.getOnAgentMetaCreated?.();
     if (onMetaCreated) {
@@ -2377,6 +2514,7 @@ export function createAgentsService(options: AgentsServiceOptions) {
     }
 
     const updated = readAgent(safeId)!;
+    emitAgentUpsertSyncOp(updated);
     broadcast({ type: 'agents_updated', agentId: safeId });
     if (unboundActiveProjects > 0) {
       broadcast({ type: 'tasks_updated' });
@@ -2458,6 +2596,7 @@ export function createAgentsService(options: AgentsServiceOptions) {
     });
 
     const updated = readAgent(safeId)!;
+    const syncOp = emitAgentUpsertSyncOp(updated);
     broadcast({ type: 'agents_updated', agentId: safeId });
     const onUpdated = options.getOnAgentUpdated?.();
     if (onUpdated) {
@@ -2469,6 +2608,7 @@ export function createAgentsService(options: AgentsServiceOptions) {
       agent: updated,
       fromPokemonId,
       toPokemonId,
+      ...(syncOp ? { syncOp } : {}),
     };
   };
 
@@ -2507,6 +2647,7 @@ export function createAgentsService(options: AgentsServiceOptions) {
     });
 
     const updated = readAgent(safeId)!;
+    const syncOp = emitAgentUpsertSyncOp(updated);
     broadcast({ type: 'agents_updated', agentId: safeId });
     broadcast({ type: 'tasks_updated' });
     options.getOnTasksMutated?.()?.({});
@@ -2514,7 +2655,7 @@ export function createAgentsService(options: AgentsServiceOptions) {
     if (onUpdated) {
       await onUpdated(updated, existing);
     }
-    return { ok: true, agent: updated };
+    return { ok: true, agent: updated, ...(syncOp ? { syncOp } : {}) };
   };
 
   /**
@@ -2544,6 +2685,7 @@ export function createAgentsService(options: AgentsServiceOptions) {
     if (!deleted) {
       throw new AppError(`Agent "${agentId}" not found`, { code: 'AGENT_NOT_FOUND', statusCode: 404 });
     }
+    const syncOp = emitAgentDeleteSyncOp(safeId);
     broadcast({ type: 'agents_updated', agentId: safeId });
     broadcast({ type: 'tasks_updated' });
     options.getOnTasksMutated?.()?.({});
@@ -2551,7 +2693,7 @@ export function createAgentsService(options: AgentsServiceOptions) {
     if (onDeleted) {
       await onDeleted(existing);
     }
-    return { ok: true, agentId: safeId };
+    return { ok: true, agentId: safeId, ...(syncOp ? { syncOp } : {}) };
   };
 
   const resolveAgentWorkspaceDir = (agentId: string): { agent: WorkbenchAgentDbRecord; workspaceDir: string } => {
@@ -2758,8 +2900,11 @@ export function createAgentsService(options: AgentsServiceOptions) {
   };
 
   return {
+    nodeId,
     agentsRoot,
     repository: agentsRepository,
+    getLastEmittedSyncOps: (agentId: string) => lastEmittedSyncOps.get(agentId) ?? [],
+    emitAgentUpsertSyncOp,
     listAvailableProviders,
     ensureLocalCoordinatorAgent,
     ensureStartupCoordinator,
@@ -2820,7 +2965,7 @@ export function createAgentExpEventWatcher(options: AgentExpEventWatcherOptions)
     try {
       publishProgression({
         type: 'agent.progression_updated',
-        nodeId: result.agent.nodeId || LOCAL_NODE_ID,
+        nodeId: result.agent.nodeId,
         agentId: result.agent.id,
         sessionId: result.agent.sessionId,
         avatarPokemonId: result.agent.avatarPokemonId,
@@ -2926,7 +3071,6 @@ export function createAgentExpEventWatcher(options: AgentExpEventWatcherOptions)
     if (!unsubscribeMessages && onGroupMessageCreated) {
       unsubscribeMessages = onGroupMessageCreated((message, meta) => {
         if (meta.origin !== 'local') return;
-        if (message.nodeId !== LOCAL_NODE_ID) return;
         if (message.senderType !== 'owner' && message.senderType !== 'member') return;
         const cleanSession = message.sessionId?.trim();
         if (cleanSession) {

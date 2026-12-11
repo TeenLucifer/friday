@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Archive,
   BookOpen,
@@ -43,10 +43,12 @@ import { useNodes } from '@/modules/nodes';
 import { useBusySessionIdSetOptional } from '@/shared/context/SessionProtectionContext';
 import {
   formatPlatformBadge,
-  isRemoteNodeId,
-  normalizeNodeId,
+  FRIDAY_SYNC_DELTA_EVENT,
+  isRemoteNode,
+  normalizePeerId,
   type PlatformBadge,
 } from '@/shared/nodeRouting';
+import type { SyncDeltaEvent } from '@shared/sync-contract';
 import {
   PixelBusyMatrix,
   PixelCloseIcon,
@@ -134,8 +136,8 @@ function getLiveStatusMeta(status: ParticipantLiveStatus): {
   };
 }
 
-function getPlatformTag(agent: AgentRecord, nodePlatform?: string | null): PlatformBadge {
-  return formatPlatformBadge(nodePlatform, isRemoteNodeId(agent.nodeId));
+function getPlatformTag(agent: AgentRecord, nodePlatform?: string | null, selfPeerId?: string): PlatformBadge {
+  return formatPlatformBadge(nodePlatform, isRemoteNode(agent.nodeId, selfPeerId));
 }
 
 function formatShortDate(iso?: string | null): string {
@@ -153,20 +155,21 @@ function mergeRemoteProjectLists<T extends { projectId: string; projectNodeId: s
   fetchedList: T[] | undefined,
   baseList: T[] | undefined,
   agentNodeId: string,
+  selfPeerId?: string,
 ): T[] | undefined {
   if (!fetchedList) return baseList;
-  if (!isRemoteNodeId(agentNodeId) || !baseList || baseList.length === 0) {
+  if (!isRemoteNode(agentNodeId, selfPeerId) || !baseList || baseList.length === 0) {
     return fetchedList;
   }
   const merged = [...fetchedList];
   const seen = new Set(
-    merged.map((item) => `${normalizeNodeId(item.projectNodeId)}:${item.projectId}`),
+    merged.map((item) => `${normalizePeerId(item.projectNodeId, selfPeerId)}:${item.projectId}`),
   );
   for (const item of baseList) {
-    // Keep Hub-borrowed local memberships aggregated by `GET /api/agents?scope=all`
-    // that the remote node's own `GET /api/agents/:id` does not store locally.
-    if (!isRemoteNodeId(item.projectNodeId)) {
-      const key = `${normalizeNodeId(item.projectNodeId)}:${item.projectId}`;
+    // Keep cross-node project memberships mirrored locally by `GET /api/agents?scope=all`
+    // that the remote node's single-agent detail endpoint may not enumerate.
+    if (!isRemoteNode(item.projectNodeId, selfPeerId)) {
+      const key = `${normalizePeerId(item.projectNodeId, selfPeerId)}:${item.projectId}`;
       if (!seen.has(key)) {
         seen.add(key);
         merged.push(item);
@@ -192,7 +195,16 @@ function AgentDetailDrawerContent({
 }: AgentDetailDrawerContentProps) {
   const agentsCtx = useAgentsOptional();
   const busySessionIds = useBusySessionIdSetOptional();
-  const { nodes } = useNodes();
+  const { nodes, selfPeerId, isNodeOffline: contextIsNodeOffline } = useNodes();
+  const isNodeOffline = useCallback(
+    (targetId?: string | null): boolean => {
+      if (typeof contextIsNodeOffline === 'function') return contextIsNodeOffline(targetId);
+      const norm = normalizePeerId(targetId, selfPeerId);
+      const matched = nodes.find((n) => normalizePeerId(n.id, selfPeerId) === norm);
+      return Boolean(matched && !matched.isLocal && matched.status !== 'online');
+    },
+    [contextIsNodeOffline, nodes, selfPeerId],
+  );
 
   const [fetchedProfile, setFetchedProfile] = useState<AgentFullProfileRecord | null>(null);
   const [loadingProfile, setLoadingProfile] = useState(true);
@@ -207,15 +219,16 @@ function AgentDetailDrawerContent({
     previewOnly: boolean;
   } | null>(null);
 
-  const nodeId = normalizeNodeId(agent.nodeId);
+  const nodeId = normalizePeerId(agent.nodeId, selfPeerId);
+  const agentNodeOffline = isNodeOffline(nodeId);
   const liveAgentFromContext = useMemo(() => {
     if (!agentsCtx?.agents || agentsCtx.agents.length === 0) return null;
     return (
       agentsCtx.agents.find(
-        (candidate) => candidate.id === agent.id && normalizeNodeId(candidate.nodeId) === nodeId,
+        (candidate) => candidate.id === agent.id && normalizePeerId(candidate.nodeId, selfPeerId) === nodeId,
       ) ?? null
     );
-  }, [agent.id, agentsCtx?.agents, nodeId]);
+  }, [agent.id, agentsCtx?.agents, nodeId, selfPeerId]);
 
   // If the viewed agent was permanently deleted elsewhere (e.g. from another node), close the stale drawer immediately.
   useEffect(() => {
@@ -236,8 +249,13 @@ function AgentDetailDrawerContent({
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [evolutionModal, onClose, pokemonPickerOpen]);
 
-  // Silently refresh full profile (`projects`, `archivedProjects`) on drawer open and on live `friday:agents-updated` pushes.
+  // Silently refresh full profile (`projects`, `archivedProjects`) on drawer open and on live updates.
+  // When the owning node is offline, stay strictly read-only on the local mirror without hitting remote proxy routes.
   useEffect(() => {
+    if (agentNodeOffline) {
+      setLoadingProfile(false);
+      return;
+    }
     let cancelled = false;
     const reloadProfile = () => {
       void fetchAgentProfile(agent.id, nodeId)
@@ -258,14 +276,23 @@ function AgentDetailDrawerContent({
     const handleAgentsUpdated = () => {
       reloadProfile();
     };
+    const handleSyncDelta = (event: Event) => {
+      const detail = (event as CustomEvent<SyncDeltaEvent>).detail;
+      const domains = Array.isArray(detail?.domains) ? detail.domains : [];
+      if (domains.some((d) => d === 'agent' || d === 'task_member' || d === 'node')) {
+        reloadProfile();
+      }
+    };
     window.addEventListener('friday:agents-updated', handleAgentsUpdated);
     window.addEventListener('friday:agents-changed', handleAgentsUpdated);
+    window.addEventListener(FRIDAY_SYNC_DELTA_EVENT, handleSyncDelta);
     return () => {
       cancelled = true;
       window.removeEventListener('friday:agents-updated', handleAgentsUpdated);
       window.removeEventListener('friday:agents-changed', handleAgentsUpdated);
+      window.removeEventListener(FRIDAY_SYNC_DELTA_EVENT, handleSyncDelta);
     };
-  }, [agent.id, nodeId]);
+  }, [agent.id, agentNodeOffline, nodeId]);
 
   // Merge passed-in/live AgentsContext fields with fetched full profile (preserving immediate rendering while refreshing).
   // Authoritative live fields from AgentsContext take precedence over older fetchedProfile snapshots.
@@ -304,15 +331,16 @@ function AgentDetailDrawerContent({
         : {}),
       nodeId,
       nodeName: normalizedFetched.nodeName || base.nodeName,
-      projects: mergeRemoteProjectLists(normalizedFetched.projects, base.projects, nodeId),
+      projects: mergeRemoteProjectLists(normalizedFetched.projects, base.projects, nodeId, selfPeerId),
       archivedProjects: mergeRemoteProjectLists(
         normalizedFetched.archivedProjects,
         base.archivedProjects,
         nodeId,
+        selfPeerId,
       ),
       assignedTasks: normalizedFetched.assignedTasks ?? base.assignedTasks,
     };
-  }, [agent, fetchedProfile, liveAgentFromContext, nodeId]);
+  }, [agent, fetchedProfile, liveAgentFromContext, nodeId, selfPeerId]);
 
   const progression = useMemo(() => resolveAgentProgression(displayAgent), [displayAgent]);
 
@@ -323,10 +351,12 @@ function AgentDetailDrawerContent({
 
   const archivedProjects = useMemo(() => {
     const merged = [...(displayAgent.archivedProjects ?? [])];
-    const seen = new Set(merged.map((item) => `${normalizeNodeId(item.projectNodeId)}:${item.projectId}`));
+    const seen = new Set(
+      merged.map((item) => `${normalizePeerId(item.projectNodeId, selfPeerId)}:${item.projectId}`),
+    );
     for (const proj of displayAgent.projects ?? []) {
       if (proj.projectStatus === 'archived') {
-        const key = `${normalizeNodeId(proj.projectNodeId)}:${proj.projectId}`;
+        const key = `${normalizePeerId(proj.projectNodeId, selfPeerId)}:${proj.projectId}`;
         if (!seen.has(key)) {
           seen.add(key);
           merged.push({
@@ -342,17 +372,25 @@ function AgentDetailDrawerContent({
       }
     }
     return merged;
-  }, [displayAgent.archivedProjects, displayAgent.projects]);
+  }, [displayAgent.archivedProjects, displayAgent.projects, selfPeerId]);
 
-  const canPickInitialPokemon = displayAgent.avatarPokemonId == null;
+  const canPickInitialPokemon = displayAgent.avatarPokemonId == null && !agentNodeOffline;
   const pokemonSpec = resolveAgentPokemonSpec(displayAgent);
   const currentPokemonId = displayAgent.avatarPokemonId ?? pokemonSpec.id;
   const partnerName = getPokemonChineseName(currentPokemonId) || pokemonSpec.name;
-  const partnerDexMeta = !canPickInitialPokemon ? getPokemonDexMeta(currentPokemonId) : null;
-  const liveStatus = resolveAgentLiveStatus(displayAgent, busySessionIds);
-  const liveStatusMeta = getLiveStatusMeta(liveStatus);
-  const matchedNodePlatform = nodes.find((n) => normalizeNodeId(n.id) === nodeId)?.platform;
-  const platformTag = getPlatformTag(displayAgent, matchedNodePlatform);
+  const partnerDexMeta = displayAgent.avatarPokemonId != null ? getPokemonDexMeta(currentPokemonId) : null;
+  const liveStatus: ParticipantLiveStatus = agentNodeOffline
+    ? 'offline'
+    : resolveAgentLiveStatus(displayAgent, busySessionIds);
+  const liveStatusMeta = agentNodeOffline
+    ? {
+        label: '离线只读',
+        dotClass: 'bg-muted-foreground/45',
+        badgeClass: 'border-border/70 bg-muted/60 text-muted-foreground',
+      }
+    : getLiveStatusMeta(liveStatus);
+  const matchedNodePlatform = nodes.find((n) => normalizePeerId(n.id, selfPeerId) === nodeId)?.platform;
+  const platformTag = getPlatformTag(displayAgent, matchedNodePlatform, selfPeerId);
 
   const handleConfirmResetSession = async () => {
     if (!agentsCtx) return;
@@ -436,7 +474,7 @@ function AgentDetailDrawerContent({
                 <div
                   data-testid="agent-detail-avatar"
                   title={partnerName}
-                  className="relative shrink-0 rounded-md"
+                  className={`relative shrink-0 rounded-md ${agentNodeOffline ? 'opacity-65 grayscale' : ''}`}
                 >
                   <PokemonAvatar
                     taskId={displayAgent.id}
@@ -501,8 +539,10 @@ function AgentDetailDrawerContent({
             <button
               type="button"
               data-testid="agent-drawer-action-terminal"
+              disabled={agentNodeOffline}
+              title={agentNodeOffline ? '所属节点离线，无法打开终端' : '打开终端'}
               onClick={() => onOpenTerminal(displayAgent)}
-              className="friday-pixel-btn inline-flex h-7 items-center gap-1.5 bg-primary px-2.5 text-[11px] font-medium text-primary-foreground transition-opacity hover:opacity-90"
+              className="friday-pixel-btn inline-flex h-7 items-center gap-1.5 bg-primary px-2.5 text-[11px] font-medium text-primary-foreground transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-45"
             >
               <PixelTerminalIcon className="h-3.5 w-3.5" />
               <span>终端</span>
@@ -511,18 +551,21 @@ function AgentDetailDrawerContent({
               <button
                 type="button"
                 data-testid="agent-drawer-action-dm"
+                title={agentNodeOffline ? '查看历史单聊记录（离线只读）' : '发起单聊'}
                 onClick={() => onOpenDm(displayAgent)}
                 className="inline-flex h-7 items-center gap-1.5 rounded border border-border bg-background px-2.5 text-[11px] font-medium text-foreground transition-colors hover:border-primary/60 hover:text-primary"
               >
                 <MessageCircle className="h-3.5 w-3.5" />
-                <span>单聊</span>
+                <span>{agentNodeOffline ? '单聊历史' : '单聊'}</span>
               </button>
             )}
             <button
               type="button"
               data-testid="agent-drawer-action-workspace"
+              disabled={agentNodeOffline}
+              title={agentNodeOffline ? '所属节点离线，无法访问远端目录' : '打开工作目录'}
               onClick={() => onOpenWorkspace(displayAgent)}
-              className="inline-flex h-7 items-center gap-1.5 rounded border border-border bg-background px-2.5 text-[11px] font-medium text-foreground transition-colors hover:border-primary/60 hover:text-primary"
+              className="inline-flex h-7 items-center gap-1.5 rounded border border-border bg-background px-2.5 text-[11px] font-medium text-foreground transition-colors hover:border-primary/60 hover:text-primary disabled:cursor-not-allowed disabled:opacity-45"
             >
               <PixelFolderIcon className="h-3.5 w-3.5" />
               <span>打开目录</span>
@@ -531,14 +574,16 @@ function AgentDetailDrawerContent({
               <button
                 type="button"
                 data-testid="agent-drawer-action-edit"
+                disabled={agentNodeOffline}
+                title={agentNodeOffline ? '所属节点离线，暂不支持编辑' : '编辑人员'}
                 onClick={() => onEditAgent(displayAgent)}
-                className="inline-flex h-7 items-center gap-1.5 rounded border border-border bg-background px-2.5 text-[11px] font-medium text-foreground transition-colors hover:border-primary/60 hover:text-primary"
+                className="inline-flex h-7 items-center gap-1.5 rounded border border-border bg-background px-2.5 text-[11px] font-medium text-foreground transition-colors hover:border-primary/60 hover:text-primary disabled:cursor-not-allowed disabled:opacity-45"
               >
                 <Pencil className="h-3 w-3" />
                 <span>编辑</span>
               </button>
             )}
-            {displayAgent.sessionId && displayAgent.status !== 'archived' && agentsCtx && (
+            {displayAgent.sessionId && displayAgent.status !== 'archived' && agentsCtx && !agentNodeOffline && (
               <button
                 type="button"
                 data-testid="agent-drawer-action-reset-session"
@@ -553,6 +598,15 @@ function AgentDetailDrawerContent({
               </button>
             )}
           </div>
+
+          {agentNodeOffline && (
+            <div
+              data-testid="agent-drawer-offline-banner"
+              className="mt-2.5 rounded-md border border-border/75 bg-muted/50 px-2.5 py-1.5 text-[11px] text-muted-foreground"
+            >
+              所属节点当前离线（离线只读），仅可查看本地镜像档案与历史单聊记录。
+            </div>
+          )}
 
           {confirmResetOpen && (
             <div
@@ -606,7 +660,7 @@ function AgentDetailDrawerContent({
                   data-testid="agent-drawer-partner-name"
                   className="truncate text-xs font-semibold text-foreground"
                 >
-                  {canPickInitialPokemon ? '未选定伙伴宝可梦' : partnerName}
+                  {displayAgent.avatarPokemonId == null ? '未选定伙伴宝可梦' : partnerName}
                 </span>
                 {canPickInitialPokemon && agentsCtx && (
                   <button
@@ -700,8 +754,8 @@ function AgentDetailDrawerContent({
               </div>
             </div>
 
-            {/* Live Evolve Action (only shown when partner has actually reached evolution threshold) */}
-            {progression.availableEvolutions.length > 0 && (
+            {/* Live Evolve Action (only shown when partner has reached evolution threshold and owning node is online) */}
+            {!agentNodeOffline && progression.availableEvolutions.length > 0 && (
               <div className="flex justify-end pt-0.5">
                 <button
                   type="button"
@@ -752,7 +806,7 @@ function AgentDetailDrawerContent({
                       key={`${proj.projectNodeId}:${proj.projectId}`}
                       type="button"
                       data-testid={`agent-drawer-project-${proj.projectId}`}
-                      onClick={() => onSelectProject?.(proj.projectId, normalizeNodeId(proj.projectNodeId))}
+                      onClick={() => onSelectProject?.(proj.projectId, normalizePeerId(proj.projectNodeId, selfPeerId))}
                       className="flex w-full items-center justify-between gap-2 rounded border border-border/70 bg-background/60 px-2.5 py-2 text-left transition-colors hover:border-primary/55 hover:bg-accent/50"
                     >
                       <div className="flex min-w-0 items-center gap-1.5">
@@ -822,7 +876,7 @@ function AgentDetailDrawerContent({
                         key={`arch:${proj.projectNodeId}:${proj.projectId}`}
                         type="button"
                         data-testid={`agent-drawer-archived-project-${proj.projectId}`}
-                        onClick={() => onSelectProject?.(proj.projectId, normalizeNodeId(proj.projectNodeId))}
+                        onClick={() => onSelectProject?.(proj.projectId, normalizePeerId(proj.projectNodeId, selfPeerId))}
                         className="flex w-full items-center justify-between gap-2 rounded border border-border/60 bg-muted/25 px-2.5 py-1.5 text-left opacity-85 transition-all hover:border-primary/50 hover:opacity-100"
                       >
                         <div className="flex min-w-0 items-center gap-1.5">
@@ -869,8 +923,10 @@ function AgentDetailDrawerContent({
                   key={tab.filename}
                   type="button"
                   data-testid={`agent-drawer-doc-open-${tab.filename}`}
+                  disabled={agentNodeOffline}
+                  title={agentNodeOffline ? '所属节点离线，无法读取远端文档' : `打开 ${tab.label}`}
                   onClick={() => onOpenFile?.(displayAgent, tab.filename)}
-                  className="flex items-center justify-between gap-2 rounded border border-border/70 bg-background/60 px-2.5 py-2 text-left font-mono text-[11px] text-foreground transition-colors hover:border-primary/55 hover:bg-accent/50"
+                  className="flex items-center justify-between gap-2 rounded border border-border/70 bg-background/60 px-2.5 py-2 text-left font-mono text-[11px] text-foreground transition-colors hover:border-primary/55 hover:bg-accent/50 disabled:cursor-not-allowed disabled:opacity-45"
                 >
                   <span className="flex min-w-0 items-center gap-1.5">
                     <FileText className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
@@ -932,7 +988,7 @@ export default function AgentDetailDrawer({
   if (!open || !agent) return null;
   return (
     <AgentDetailDrawerContent
-      key={`${normalizeNodeId(agent.nodeId)}:${agent.id}`}
+      key={`${normalizePeerId(agent.nodeId)}:${agent.id}`}
       agent={agent}
       {...rest}
     />

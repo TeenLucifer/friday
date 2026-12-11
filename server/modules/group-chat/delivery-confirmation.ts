@@ -3,7 +3,6 @@ import {
   OWNER_TASK_ID,
 } from '@/modules/group-chat/channel-addressing.js';
 import type { GroupChatService } from '@/modules/group-chat/group-chat.service.js';
-import { LOCAL_NODE_ID } from '@/modules/nodes/index.js';
 import {
   getManagedPtySnapshot,
   type DispatchManagedPtyInput,
@@ -35,7 +34,7 @@ export type PendingDeliveryConfirmation = {
   prompt: string;
   dispatchStatus: 'reused' | 'created';
   dispatchedAt: number;
-  baselineMessageId: number;
+  baselineSortKey: string;
   baselineAgyLastModifiedMs: number | null;
   baselineClaudeStatusUpdatedAt: number | null;
   onSessionBound?: (sessionId: string) => void;
@@ -64,7 +63,7 @@ export type ScheduleDeliveryConfirmationParams = {
   dispatchStatus: 'reused' | 'created';
   dispatchedAt: number;
   pendingInjection?: boolean;
-  baselineMessageId: number;
+  baselineSortKey: string;
   baselineAgyLastModifiedMs: number | null;
   baselineClaudeStatusUpdatedAt: number | null;
   onSessionBound?: (sessionId: string) => void;
@@ -178,7 +177,8 @@ export function createDeliveryConfirmationManager(dependencies: DeliveryConfirma
     message: GroupMessageRecord,
     conf: PendingDeliveryConfirmation,
   ): boolean => {
-    if (message.nodeId && message.nodeId !== LOCAL_NODE_ID) return false;
+    const selfPeerId = groupChatService.getNodeId();
+    if (message.nodeId && message.nodeId !== selfPeerId) return false;
     if (message.senderType !== 'member' && message.senderType !== 'owner') return false;
     if (conf.sessionId) {
       if (message.sessionId) {
@@ -194,10 +194,10 @@ export function createDeliveryConfirmationManager(dependencies: DeliveryConfirma
     if (conf.repliedObserved) return true;
     const recent = groupChatService.repository.listMessages({
       channelId: conf.channelId,
-      sinceId: conf.baselineMessageId,
+      afterCursor: conf.baselineSortKey || undefined,
       limit: 50,
     });
-    if (recent.messages.some((msg) => msg.id > conf.baselineMessageId && isMessageFromConfirmationTarget(msg, conf))) {
+    if (recent.messages.some((msg) => msg.sortKey > conf.baselineSortKey && isMessageFromConfirmationTarget(msg, conf))) {
       conf.repliedObserved = true;
       return true;
     }
@@ -261,7 +261,7 @@ export function createDeliveryConfirmationManager(dependencies: DeliveryConfirma
     const messageChannelId = message.channelId || MAIN_GROUP_CHANNEL_ID;
     for (const conf of [...pendingDeliveryConfirmations.values()]) {
       if (conf.channelId !== messageChannelId) continue;
-      if (message.id <= conf.baselineMessageId) continue;
+      if (message.sortKey <= conf.baselineSortKey) continue;
       if (isMessageFromConfirmationTarget(message, conf)) {
         conf.repliedObserved = true;
         completeDeliveryConfirmation(conf);
@@ -318,7 +318,7 @@ export function createDeliveryConfirmationManager(dependencies: DeliveryConfirma
       prompt: params.prompt,
       dispatchStatus: params.dispatchStatus,
       dispatchedAt: params.dispatchedAt,
-      baselineMessageId: params.baselineMessageId,
+      baselineSortKey: params.baselineSortKey,
       baselineAgyLastModifiedMs: params.baselineAgyLastModifiedMs,
       baselineClaudeStatusUpdatedAt: params.baselineClaudeStatusUpdatedAt,
       onSessionBound: params.onSessionBound,

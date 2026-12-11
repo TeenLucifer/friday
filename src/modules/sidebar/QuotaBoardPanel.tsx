@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { RefreshCw } from 'lucide-react';
 
-import { NodePillSwitcher, useNodes } from '@/modules/nodes';
+import { isNodeOnline, NodePillSwitcher, useNodes } from '@/modules/nodes';
 import { useQuotaSnapshot } from '@/modules/sidebar/hooks/useQuotaSnapshot';
 import {
   formatBalanceMeta,
@@ -14,7 +14,7 @@ import {
   sortQuotaItems,
   type QuotaBarTone,
 } from '@/modules/sidebar/utils/quotaFormat';
-import { formatPlatformBadge, isRemoteNodeId, LOCAL_NODE_ID, normalizeNodeId } from '@/shared/nodeRouting';
+import { formatPlatformBadge, isLocalNode, isRemoteNode, normalizePeerId } from '@/shared/nodeRouting';
 import { PixelQuotaIcon } from '@/shared/ui';
 import type {
   ProviderQuotaSnapshot,
@@ -117,7 +117,7 @@ function ProviderQuotaCard({
   isRefreshing: boolean;
   onRetry: () => void;
 }) {
-  const platformBadge = formatPlatformBadge(item.platform, isRemoteNodeId(item.nodeId));
+  const platformBadge = formatPlatformBadge(item.platform, isRemoteNode(item.nodeId));
   const endpointHost = formatEndpointHost(item.endpoint);
   const itemKey = `${item.provider}-${item.nodeId}`;
 
@@ -269,22 +269,20 @@ function ProviderQuotaCard({
 
 /** Wide-screen Dockview panel displaying live Coding Agent quota snapshots (AGY / Codex / Claude). */
 export default function QuotaBoardPanel() {
-  const { nodes, onlineNodes, activeNodeId, setActiveNodeId } = useNodes();
+  const { selfPeerId, nodes, onlineNodes, activeNodeId, setActiveNodeId } = useNodes();
   const effectiveOnlineNodes = useMemo(
     () =>
       Array.isArray(onlineNodes)
         ? onlineNodes
-        : nodes.filter(
-            (node) => node.isLocal || normalizeNodeId(node.id) === LOCAL_NODE_ID || node.status === 'online',
-          ),
+        : nodes.filter((node) => isNodeOnline(node)),
     [nodes, onlineNodes],
   );
   const normalizedActiveNodeId = useMemo(() => {
-    const normalized = normalizeNodeId(activeNodeId);
-    if (!isRemoteNodeId(normalized)) return LOCAL_NODE_ID;
-    const isOnline = effectiveOnlineNodes.some((node) => normalizeNodeId(node.id) === normalized);
-    return isOnline ? normalized : LOCAL_NODE_ID;
-  }, [activeNodeId, effectiveOnlineNodes]);
+    const normalized = normalizePeerId(activeNodeId, selfPeerId);
+    if (isLocalNode(normalized, selfPeerId)) return normalizePeerId(selfPeerId, normalized);
+    const isOnline = effectiveOnlineNodes.some((node) => normalizePeerId(node.id, selfPeerId) === normalized);
+    return isOnline ? normalized : selfPeerId;
+  }, [activeNodeId, effectiveOnlineNodes, selfPeerId]);
   const { data, isLoading, isRefreshing, error, refresh } = useQuotaSnapshot({
     autoFetch: true,
     silent: false,
@@ -303,14 +301,14 @@ export default function QuotaBoardPanel() {
   );
 
   const visibleItems = useMemo(
-    () => sortedItems.filter((item) => normalizeNodeId(item.nodeId) === normalizedActiveNodeId),
-    [normalizedActiveNodeId, sortedItems],
+    () => sortedItems.filter((item) => normalizePeerId(item.nodeId, selfPeerId) === normalizedActiveNodeId),
+    [normalizedActiveNodeId, selfPeerId, sortedItems],
   );
 
   const activeNodeLabel = useMemo(() => {
-    const matched = nodes.find((node) => normalizeNodeId(node.id) === normalizedActiveNodeId);
-    return matched?.displayName?.trim() || (isRemoteNodeId(normalizedActiveNodeId) ? normalizedActiveNodeId : '本机');
-  }, [nodes, normalizedActiveNodeId]);
+    const matched = nodes.find((node) => normalizePeerId(node.id, selfPeerId) === normalizedActiveNodeId);
+    return matched?.displayName?.trim() || (isRemoteNode(normalizedActiveNodeId, selfPeerId) ? normalizedActiveNodeId : '本机');
+  }, [nodes, normalizedActiveNodeId, selfPeerId]);
 
   const updatedLabel = formatRelativeUpdatedAt(data?.queriedAt, nowMs);
 
@@ -330,6 +328,7 @@ export default function QuotaBoardPanel() {
           <NodePillSwitcher
             selectedNodeId={normalizedActiveNodeId}
             onSelectNode={setActiveNodeId}
+            onlineOnly
             ariaLabel="按节点筛选额度"
             testIdPrefix="quota-node-filter"
             containerTestId="quota-board-node-switcher"

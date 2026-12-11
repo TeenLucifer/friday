@@ -1,4 +1,4 @@
-import { LOCAL_NODE_ID, normalizeNodeId } from '@/shared/nodeRouting';
+import { getCurrentSelfPeerId, isLocalNode, normalizePeerId } from '@/shared/nodeRouting';
 import type { GroupMemberNodeStatus, WorkbenchNodeInfo } from '@/shared/types';
 
 export type ArtifactRoutingNode = {
@@ -88,7 +88,7 @@ function isLinuxRoutingNode(node: ArtifactRoutingNode | null | undefined): boole
   );
 }
 
-/** Detects whether the current `'local'` client host is running Windows. */
+/** Detects whether the current local host is running Windows. */
 export function isLocalNodeWindows(
   nodes: readonly ArtifactRoutingNode[],
   localWorkbenchRoot?: string | null,
@@ -99,7 +99,7 @@ export function isLocalNodeWindows(
     if (trimmedRoot.startsWith('/')) return false;
   }
   const localNode = nodes.find(
-    (node) => node.isLocal || normalizeNodeId(node.id) === LOCAL_NODE_ID,
+    (node) => node.isLocal || isLocalNode(node.id),
   );
   return isWindowsRoutingNode(localNode);
 }
@@ -128,12 +128,12 @@ export function mergeRoutingNodes(
   const merged: ArtifactRoutingNode[] = [];
 
   for (const node of workbenchNodes) {
-    const id = normalizeNodeId(node.id);
+    const id = normalizePeerId(node.id);
     if (seen.has(id)) continue;
     seen.add(id);
     merged.push({
       id,
-      isLocal: node.isLocal || id === LOCAL_NODE_ID,
+      isLocal: node.isLocal || isLocalNode(id),
       status: node.status,
       platform: node.platform,
       name: node.name,
@@ -145,12 +145,12 @@ export function mergeRoutingNodes(
   }
 
   for (const node of memberNodes) {
-    const id = normalizeNodeId(node.nodeId);
+    const id = normalizePeerId(node.nodeId);
     if (seen.has(id)) continue;
     seen.add(id);
     merged.push({
       id,
-      isLocal: node.isLocal || id === LOCAL_NODE_ID,
+      isLocal: node.isLocal || isLocalNode(id),
       status: node.reachable ? 'online' : 'offline',
       platform: node.platform,
       name: node.nodeName,
@@ -164,7 +164,7 @@ export function mergeRoutingNodes(
 /** Picks the unique paired remote Windows node for cross-machine Windows artifacts; returns null when multiple Windows remotes are ambiguous. */
 export function pickPreferredRemoteNodeId(nodes: readonly ArtifactRoutingNode[]): string | null {
   const remoteNodes = nodes.filter(
-    (node) => !node.isLocal && normalizeNodeId(node.id) !== LOCAL_NODE_ID,
+    (node) => !node.isLocal && !isLocalNode(node.id),
   );
   if (remoteNodes.length === 0) return null;
 
@@ -172,12 +172,12 @@ export function pickPreferredRemoteNodeId(nodes: readonly ArtifactRoutingNode[])
   const pool = onlineNodes.length > 0 ? onlineNodes : remoteNodes;
   const windowsCandidates = pool.filter(isWindowsRoutingNode);
   if (windowsCandidates.length === 1) {
-    return normalizeNodeId(windowsCandidates[0].id);
+    return normalizePeerId(windowsCandidates[0].id);
   }
   if (windowsCandidates.length > 1) {
     return null;
   }
-  return pool.length === 1 ? normalizeNodeId(pool[0].id) : null;
+  return pool.length === 1 ? normalizePeerId(pool[0].id) : null;
 }
 
 /** Picks the unique paired non-Windows remote node for cross-machine POSIX artifacts (`/Users/` or `/home/`). */
@@ -188,7 +188,7 @@ export function pickPreferredNonWindowsRemoteNodeId(
   const remoteNonWindows = nodes.filter(
     (node) =>
       !node.isLocal
-      && normalizeNodeId(node.id) !== LOCAL_NODE_ID
+      && !isLocalNode(node.id)
       && !isWindowsRoutingNode(node),
   );
   if (remoteNonWindows.length === 0) return null;
@@ -198,25 +198,25 @@ export function pickPreferredNonWindowsRemoteNodeId(
   const trimmedPath = artifactPath?.trim() ?? '';
   if (trimmedPath.startsWith('/home/')) {
     const linuxCandidates = pool.filter(isLinuxRoutingNode);
-    if (linuxCandidates.length === 1) return normalizeNodeId(linuxCandidates[0].id);
+    if (linuxCandidates.length === 1) return normalizePeerId(linuxCandidates[0].id);
     if (linuxCandidates.length > 1) return null;
   } else {
     const macCandidates = pool.filter(isMacRoutingNode);
-    if (macCandidates.length === 1) return normalizeNodeId(macCandidates[0].id);
+    if (macCandidates.length === 1) return normalizePeerId(macCandidates[0].id);
     if (macCandidates.length > 1) return null;
   }
-  return pool.length === 1 ? normalizeNodeId(pool[0].id) : null;
+  return pool.length === 1 ? normalizePeerId(pool[0].id) : null;
 }
 
 /**
  * Resolves the authoritative node that actually owns `artifactPath` symmetrically across Mac ↔ Windows:
  * - macOS `/Users/...` paths:
  *   - if `baseNodeId` is a remote non-Windows node, preserve `baseNodeId`;
- *   - if the local client is macOS, route to `'local'`;
+ *   - if the local client is macOS, route to the local canonical `selfPeerId`;
  *   - if the local client is Windows, route to the paired non-Windows remote node (or keep `baseNodeId`).
  * - Windows drive paths (`D:/...`, `C:\...`):
  *   - if `baseNodeId` is a remote Windows node (or unknown remote), preserve `baseNodeId`;
- *   - if the local client is Windows, route to `'local'`;
+ *   - if the local client is Windows, route to the local canonical `selfPeerId`;
  *   - if the local client is macOS, route to the paired Windows remote node (or keep `baseNodeId`).
  * - all other paths preserve the message's normalized node ID.
  */
@@ -227,40 +227,45 @@ export function resolveArtifactNodeId(
   options?: ResolveArtifactNodeOptions,
 ): string {
   const cleanPath = artifactPath.trim();
-  const baseNodeId = normalizeNodeId(messageNodeId);
+  const selfPeerId = getCurrentSelfPeerId();
+  const baseNodeId = normalizePeerId(messageNodeId, selfPeerId);
   if (!cleanPath) return baseNodeId;
 
   const localIsWindows = isLocalNodeWindows(nodes, options?.localWorkbenchRoot);
-  const baseNode = nodes.find((node) => normalizeNodeId(node.id) === baseNodeId);
+  const localPeerId =
+    nodes.find((node) => node.isLocal || isLocalNode(node.id, selfPeerId))?.id
+    ?? selfPeerId;
+  const baseNode = nodes.find((node) => normalizePeerId(node.id, selfPeerId) === baseNodeId);
+  const baseIsLocal = isLocalNode(baseNodeId, selfPeerId) || Boolean(baseNode?.isLocal);
 
   if (isPosixHomePath(cleanPath)) {
-    if (baseNodeId !== LOCAL_NODE_ID) {
+    if (!baseIsLocal) {
       if (!isWindowsRoutingNode(baseNode)) {
         return baseNodeId;
       }
       if (!localIsWindows) {
-        return LOCAL_NODE_ID;
+        return normalizePeerId(localPeerId, selfPeerId);
       }
       return pickPreferredNonWindowsRemoteNodeId(nodes, cleanPath) ?? baseNodeId;
     }
     if (!localIsWindows) {
-      return LOCAL_NODE_ID;
+      return normalizePeerId(localPeerId, selfPeerId);
     }
     return pickPreferredNonWindowsRemoteNodeId(nodes, cleanPath) ?? baseNodeId;
   }
 
   if (isWindowsDrivePath(cleanPath)) {
-    if (baseNodeId !== LOCAL_NODE_ID) {
+    if (!baseIsLocal) {
       if (baseNode && !isWindowsRoutingNode(baseNode)) {
         if (localIsWindows) {
-          return LOCAL_NODE_ID;
+          return normalizePeerId(localPeerId, selfPeerId);
         }
         return pickPreferredRemoteNodeId(nodes) ?? baseNodeId;
       }
       return baseNodeId;
     }
     if (localIsWindows) {
-      return LOCAL_NODE_ID;
+      return normalizePeerId(localPeerId, selfPeerId);
     }
     return pickPreferredRemoteNodeId(nodes) ?? baseNodeId;
   }

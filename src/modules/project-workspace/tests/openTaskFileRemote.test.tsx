@@ -1,12 +1,13 @@
 import { act, render, waitFor } from '@testing-library/react';
 import { useEffect, useState } from 'react';
 import type { ReactNode } from 'react';
-import { afterEach, expect, test, vi } from 'vitest';
+import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 
 import { PaletteOpsProvider } from '@/modules/command-palette';
 import { useDockviewPanelManager } from '@/modules/project-workspace/hooks/useDockviewPanelManager';
 import { useWorkspaceTerminalLaunch } from '@/modules/project-workspace/hooks/useWorkspaceTerminalLaunch';
 import WorkspaceMain from '@/modules/project-workspace/WorkspaceMain';
+import { setCurrentSelfPeerId } from '@/shared/nodeRouting';
 import type { CodeEditorFile, Project } from '@/shared/types';
 
 const state = vi.hoisted(() => ({
@@ -29,6 +30,7 @@ vi.mock('@/shared/api', () => ({
   api: {
     tasks: {
       list: (...args: unknown[]) => state.listTasksMock(...args),
+      listForNode: (...args: unknown[]) => state.listTasksMock(...args),
     },
     getFiles: vi.fn(),
     browseFilesystem: vi.fn(),
@@ -36,8 +38,14 @@ vi.mock('@/shared/api', () => ({
 }));
 
 vi.mock('@/modules/nodes', () => ({
+  isNodeOnline: (node: { isLocal?: boolean; status?: string }) => Boolean(node?.isLocal || node?.status === 'online'),
   useNodes: () => ({
+    selfPeerId: 'local',
     nodes: [
+      { id: 'local', name: 'MacBook', displayName: 'MacBook', status: 'online', isLocal: true },
+      { id: 'node-win', name: 'Win工作机', displayName: 'Win工作机', status: 'online', isLocal: false },
+    ],
+    onlineNodes: [
       { id: 'local', name: 'MacBook', displayName: 'MacBook', status: 'online', isLocal: true },
       { id: 'node-win', name: 'Win工作机', displayName: 'Win工作机', status: 'online', isLocal: false },
     ],
@@ -47,6 +55,8 @@ vi.mock('@/modules/nodes', () => ({
         ? { id: 'node-win', name: 'Win工作机', displayName: 'Win工作机', status: 'online', isLocal: false }
         : { id: 'local', name: 'MacBook', displayName: 'MacBook', status: 'online', isLocal: true },
     setActiveNodeId: vi.fn(),
+    isLocalNodeId: (nodeId?: string | null) => !nodeId || nodeId === 'local',
+    isNodeOffline: () => false,
     isLoading: false,
     refreshNodes: vi.fn(),
     getSelfPairingInfo: vi.fn(),
@@ -57,6 +67,10 @@ vi.mock('@/modules/nodes', () => ({
     getNodeLabel: (nodeId?: string | null) => (nodeId === 'node-win' ? 'Win工作机' : 'MacBook'),
   }),
 }));
+
+beforeEach(() => {
+  setCurrentSelfPeerId('local');
+});
 
 vi.mock('@/modules/tasks', async (importOriginal) => {
   const actual = await importOriginal<Record<string, unknown>>();

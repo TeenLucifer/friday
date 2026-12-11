@@ -65,7 +65,7 @@ import {
   type ProjectEmblemCategoryKey,
 } from '@/modules/group-chat/projectEmblems';
 import { getPokemonChineseName } from '@/modules/group-chat/pokemonChineseNames';
-import { COORDINATOR_TASK_ID, isRemoteNodeId, normalizeNodeId } from '@/shared/nodeRouting';
+import { COORDINATOR_TASK_ID, isRemoteNode, normalizePeerId } from '@/shared/nodeRouting';
 import type { GroupChannelParticipant, GroupChannelSummary, GroupMemberRecord } from '@/shared/types';
 
 export type AvatarSize = 'xs' | 'sm' | 'md' | 'lg' | 'xl';
@@ -263,12 +263,12 @@ export function resolveParticipantAvatarPokemonId(
 
   const targetTaskId = participant.taskId?.trim() || '';
   if (!targetTaskId) return null;
-  const normalizedTargetNode = normalizeNodeId(participant.nodeId);
+  const normalizedTargetNode = normalizePeerId(participant.nodeId);
   const targetSessionId = participant.sessionId?.trim() || '';
 
   if (targetSessionId) {
     const bySession = members.find((m) => {
-      const normMNode = normalizeNodeId(m.nodeId);
+      const normMNode = normalizePeerId(m.nodeId);
       return normMNode === normalizedTargetNode && (m.sessionId?.trim() || '') === targetSessionId;
     });
     const sessionAvatar = readAvatarPokemonId(bySession as (GroupMemberRecord & { avatarPokemonId?: number | null }) | undefined);
@@ -276,7 +276,7 @@ export function resolveParticipantAvatarPokemonId(
   }
 
   const byTask = members.find((m) => {
-    const normMNode = normalizeNodeId(m.nodeId);
+    const normMNode = normalizePeerId(m.nodeId);
     return normMNode === normalizedTargetNode && m.taskId === targetTaskId;
   });
   return readAvatarPokemonId(byTask as (GroupMemberRecord & { avatarPokemonId?: number | null }) | undefined);
@@ -903,8 +903,8 @@ function collectGroupMosaicTiles(
       const bOwner = b.role === 'owner' || b.taskId === COORDINATOR_TASK_ID ? 0 : 1;
       if (aOwner !== bOwner) return aOwner - bOwner;
       if (aOwner === 0 && bOwner === 0) {
-        const aRemote = isRemoteNodeId(a.nodeId) ? 1 : 0;
-        const bRemote = isRemoteNodeId(b.nodeId) ? 1 : 0;
+        const aRemote = isRemoteNode(a.nodeId) ? 1 : 0;
+        const bRemote = isRemoteNode(b.nodeId) ? 1 : 0;
         if (aRemote !== bRemote) return aRemote - bRemote;
       }
       const aRank = rankMemberActivity(a);
@@ -924,7 +924,7 @@ function collectGroupMosaicTiles(
         agentId?: string | null;
         avatarPokemonId?: number | null;
       };
-      const normNode = normalizeNodeId(member.nodeId);
+      const normNode = normalizePeerId(member.nodeId);
       const dedupeKey = mWithMeta.agentId?.trim()
         ? `agent:${normNode}:${mWithMeta.agentId.trim()}`
         : `member:${normNode}:${member.taskId}:${member.sessionId || member.memberId}`;
@@ -980,7 +980,7 @@ function collectGroupMosaicTiles(
   for (const participant of sortedAi) {
     if (tiles.length >= 4) break;
     const pWithMeta = participant as GroupChannelParticipant & { agentId?: string | null };
-    const normNode = normalizeNodeId(participant.nodeId);
+    const normNode = normalizePeerId(participant.nodeId);
     const dedupeKey = pWithMeta.agentId?.trim()
       ? `agent:${normNode}:${pWithMeta.agentId.trim()}`
       : `participant:${normNode}:${participant.taskId || ''}:${participant.sessionId || participant.key}`;

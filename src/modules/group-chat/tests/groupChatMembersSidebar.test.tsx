@@ -11,6 +11,7 @@ import {
   MAX_CHAT_MEMBERS_SIDEBAR_WIDTH,
   MIN_CHAT_MEMBERS_SIDEBAR_WIDTH,
 } from '@/modules/group-chat/GroupChatMembersSidebar';
+import { setCurrentSelfPeerId } from '@/shared/nodeRouting';
 import type {
   GroupChannelSummary,
   GroupMemberNodeStatus,
@@ -26,7 +27,7 @@ function makeMainGroupChannel(): GroupChannelSummary {
     participants: [],
     createdAt: '2026-12-01T00:00:00.000Z',
     updatedAt: '2026-12-09T00:00:00.000Z',
-    lastMessageId: 1,
+    lastMessageSortKey: '0000000000001:0000:msg-1',
     lastMessagePreview: null,
     lastMessageAt: null,
     lastSenderName: null,
@@ -67,7 +68,7 @@ function makeProjectGroupChannel(): GroupChannelSummary {
     ],
     createdAt: '2026-12-01T00:00:00.000Z',
     updatedAt: '2026-12-09T00:00:00.000Z',
-    lastMessageId: 1,
+    lastMessageSortKey: '0000000000001:0000:msg-1',
     lastMessagePreview: null,
     lastMessageAt: null,
     lastSenderName: null,
@@ -250,6 +251,7 @@ const SAMPLE_UNASSIGNED: GroupUnassignedTaskRecord[] = [
 ];
 
 beforeEach(() => {
+  setCurrentSelfPeerId('local');
   try {
     window.localStorage?.removeItem?.(CHAT_MEMBERS_SIDEBAR_WIDTH_STORAGE_KEY);
     window.localStorage?.removeItem?.(CHAT_MEMBERS_NODE_EXPANDED_STORAGE_KEY);

@@ -1,9 +1,10 @@
+import { parseCanonicalAgentKey, parseCanonicalDmChannelId } from '@shared/sync-contract';
 import {
   lookupAuthoritativeAgentMeta,
   type AgentAvatarIndex,
 } from '@/modules/group-chat/agentAvatarIndex';
 import { doesStructuredMentionMatchMember } from '@/modules/group-chat/structuredMentions';
-import { LOCAL_NODE_ID, normalizeNodeId } from '@/shared/nodeRouting';
+import { isLocalNode, normalizePeerId } from '@/shared/nodeRouting';
 import type {
   GroupChannelParticipant,
   GroupChannelSummary,
@@ -23,7 +24,7 @@ export type ResolveParticipantStatusOptions = {
 const RECENT_DM_ACTIVITY_WINDOW_MS = 30 * 60 * 1_000;
 
 function normalizeParticipantNodeId(nodeId?: string | null): string {
-  return normalizeNodeId(nodeId);
+  return normalizePeerId(nodeId);
 }
 
 /** Canonical member key (`nodeId:taskId:sessionId` or `nodeId:taskId`) used for per-channel busy attribution. */
@@ -167,7 +168,7 @@ function doesMainGroupInvolveMemberRecently(
   nowMs: number,
 ): boolean {
   const isOwner = member.role === 'owner' || member.taskId === '_friday';
-  if (isOwner && normalizeParticipantNodeId(member.nodeId) === LOCAL_NODE_ID) return true;
+  if (isOwner && isLocalNode(normalizeParticipantNodeId(member.nodeId))) return true;
   if (isLastMessageFromMember(channel, member, messagesByChannel)) return true;
 
   const loadedMessages = messagesByChannel?.[channel.id];
@@ -255,8 +256,8 @@ export function resolveBusyChannelByMember(
 
 /**
  * Matches a channel participant against live `members` from `/api/group/members` as a single source of truth:
- * - Exact match on `(normalizeNodeId(nodeId), taskId, sessionId)` when `participant.sessionId` is present.
- * - Task-level aggregation on `(normalizeNodeId(nodeId), taskId)` when `participant.sessionId` is absent.
+ * - Exact match on `(normalizePeerId(nodeId), taskId, sessionId)` when `participant.sessionId` is present.
+ * - Task-level aggregation on `(normalizePeerId(nodeId), taskId)` when `participant.sessionId` is absent.
  * - Any matched member with `alive && busy` always reports `'busy'`, else any `alive` reports `'idle'`, else `'offline'`.
  * - `_options` is kept optional for backward compatibility and never suppresses a genuinely busy member.
  * - Returns `null` for `user` participants or when `members` is omitted.
@@ -424,7 +425,7 @@ export function resolveProjectChannelTarget(
   const metaProjectId = channel.projectId?.trim() || '';
   if (metaProjectId) {
     return {
-      nodeId: normalizeNodeId(channel.projectNodeId),
+      nodeId: normalizePeerId(channel.projectNodeId),
       taskId: metaProjectId,
     };
   }
@@ -432,7 +433,7 @@ export function resolveProjectChannelTarget(
     const rest = channel.id.slice('project:'.length);
     const splitIdx = rest.indexOf(':');
     if (splitIdx > 0 && splitIdx < rest.length - 1) {
-      const nodeId = normalizeNodeId(rest.slice(0, splitIdx));
+      const nodeId = normalizePeerId(rest.slice(0, splitIdx));
       const taskId = rest.slice(splitIdx + 1).trim();
       if (taskId) {
         return { nodeId, taskId };
@@ -559,11 +560,11 @@ export function resolveChannelDisplay(
   };
 }
 
-/** Resolves the canonical owning node ID for a project group or DM channel (used by sidebar grouping and visible unread aggregation). */
+/** Resolves the canonical owning peerId for a project group or DM channel (used by sidebar grouping, offline lock, and visible unread aggregation). */
 export function resolveChannelOwnerNodeId(channel: GroupChannelSummary): string {
   if (isProjectGroupChannel(channel)) {
     const target = resolveProjectChannelTarget(channel);
-    return normalizeNodeId(target?.nodeId ?? channel.projectNodeId);
+    return normalizePeerId(target?.nodeId ?? channel.projectNodeId);
   }
   const display = resolveChannelDisplay(channel);
   const peer =
@@ -571,11 +572,16 @@ export function resolveChannelOwnerNodeId(channel: GroupChannelSummary): string 
     ?? display.primaryAgent
     ?? channel.participants.find((participant) => participant.kind !== 'user');
   if (peer?.nodeId) {
-    return normalizeNodeId(peer.nodeId);
+    return normalizePeerId(peer.nodeId);
   }
-  const agentDmMatch = /^dm:(?:agent|session|task):([^:]+):/.exec(channel.id);
-  if (agentDmMatch?.[1]) {
-    return normalizeNodeId(agentDmMatch[1]);
+  const parsedDm = parseCanonicalDmChannelId(channel.id);
+  if (parsedDm) {
+    for (const key of parsedDm) {
+      const agentKey = parseCanonicalAgentKey(key);
+      if (agentKey?.peerId) {
+        return normalizePeerId(agentKey.peerId);
+      }
+    }
   }
-  return normalizeNodeId(undefined);
+  return normalizePeerId(undefined);
 }

@@ -85,7 +85,23 @@ export function createMentionSuggestionConfig(options: {
   const computeCandidates = (query: string): MentionCandidate[] =>
     filterMentionCandidates(candidatesRef.current, query);
 
+  const findNextSelectableIndex = (
+    list: readonly MentionCandidate[],
+    startIndex: number,
+    direction: 1 | -1,
+  ): number => {
+    if (list.length === 0) return 0;
+    for (let step = 0; step < list.length; step += 1) {
+      const idx = (startIndex + direction * step + list.length * 2) % list.length;
+      if (!list[idx]?.disabled) {
+        return idx;
+      }
+    }
+    return Math.max(0, Math.min(startIndex, list.length - 1));
+  };
+
   const selectCandidate = (candidate: MentionCandidate) => {
+    if (candidate.disabled) return;
     const props = activeProps;
     if (!props) return;
     const attrs: FridayMentionAttrs = candidateToMentionAttrs(candidate);
@@ -95,6 +111,7 @@ export function createMentionSuggestionConfig(options: {
   const setHighlightedIndex = (index: number) => {
     if (!currentState.open || currentState.candidates.length === 0) return;
     const clamped = Math.max(0, Math.min(index, currentState.candidates.length - 1));
+    if (currentState.candidates[clamped]?.disabled) return;
     if (clamped === currentState.highlightedIndex) return;
     publish({ ...currentState, highlightedIndex: clamped });
   };
@@ -171,16 +188,20 @@ export function createMentionSuggestionConfig(options: {
           open: candidates.length > 0,
           query: props.query,
           candidates,
-          highlightedIndex: 0,
+          highlightedIndex: findNextSelectableIndex(candidates, 0, 1),
         });
       },
       onUpdate: (props) => {
         activeProps = props;
         const candidates = computeCandidates(props.query);
-        const safeIndex =
+        const clamped =
           candidates.length > 0
             ? Math.min(currentState.highlightedIndex, candidates.length - 1)
             : 0;
+        const safeIndex =
+          candidates[clamped]?.disabled
+            ? findNextSelectableIndex(candidates, clamped, 1)
+            : clamped;
         publish({
           open: candidates.length > 0,
           query: props.query,
@@ -199,20 +220,30 @@ export function createMentionSuggestionConfig(options: {
 
         if (event.key === 'ArrowDown') {
           event.preventDefault();
-          const nextIndex = (currentState.highlightedIndex + 1) % currentState.candidates.length;
+          const nextIndex = findNextSelectableIndex(
+            currentState.candidates,
+            currentState.highlightedIndex + 1,
+            1,
+          );
           publish({ ...currentState, highlightedIndex: nextIndex });
           return true;
         }
         if (event.key === 'ArrowUp') {
           event.preventDefault();
-          const len = currentState.candidates.length;
-          const nextIndex = (currentState.highlightedIndex - 1 + len) % len;
+          const nextIndex = findNextSelectableIndex(
+            currentState.candidates,
+            currentState.highlightedIndex - 1,
+            -1,
+          );
           publish({ ...currentState, highlightedIndex: nextIndex });
           return true;
         }
         if (event.key === 'Enter' || event.key === 'Tab') {
           event.preventDefault();
-          const chosen = currentState.candidates[currentState.highlightedIndex] ?? currentState.candidates[0];
+          const highlighted = currentState.candidates[currentState.highlightedIndex];
+          const chosen = highlighted && !highlighted.disabled
+            ? highlighted
+            : currentState.candidates.find((item) => !item.disabled);
           if (chosen) {
             selectCandidate(chosen);
           }

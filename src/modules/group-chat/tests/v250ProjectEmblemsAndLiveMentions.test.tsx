@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
-import { afterEach, test, vi } from 'vitest';
+import { afterEach, beforeEach, test, vi } from 'vitest';
 
 import {
   buildAgentAvatarIndex,
@@ -16,10 +16,12 @@ import {
   PokemonAvatarPickerModal,
   ProjectAvatar,
 } from '@/modules/group-chat';
+import { setCurrentSelfPeerId } from '@/shared/nodeRouting';
 import type { GroupChannelSummary, GroupMemberNodeStatus, GroupMessage } from '@/shared/types';
 
 vi.mock('@/modules/nodes', () => ({
   useNodes: () => ({
+    selfPeerId: 'local',
     nodes: [
       { id: 'local', displayName: 'MacBook', isLocal: true, status: 'online', platform: 'darwin' },
       { id: 'node-win', displayName: 'Win工作机', isLocal: false, status: 'online', platform: 'win32' },
@@ -32,6 +34,10 @@ vi.mock('@/modules/nodes', () => ({
     setActiveNodeId: vi.fn(),
   }),
 }));
+
+beforeEach(() => {
+  setCurrentSelfPeerId('local');
+});
 
 afterEach(() => {
   cleanup();
@@ -190,7 +196,7 @@ test('GroupChatMessageCard renders structured @{id} placeholders (including unde
   ]);
 
   const structuredBodyMsg: GroupMessage = {
-    id: 9501,
+    sortKey: '0000000009501:0000:msg-9501',
     msgUid: 'uid-9501',
     channelId: 'group',
     senderType: 'user',
@@ -213,7 +219,7 @@ test('GroupChatMessageCard renders structured @{id} placeholders (including unde
 
   const historicalRenamedMsg: GroupMessage = {
     ...structuredBodyMsg,
-    id: 9502,
+    sortKey: '0000000009502:0000:msg-9502',
     msgUid: 'uid-9502',
     senderType: 'member',
     senderName: '工程 2 号',
@@ -240,16 +246,16 @@ test('GroupChatMessageCard renders structured @{id} placeholders (including unde
   );
 
   // 1. Structured `@{...}` renders live inline pills (including underscored `_friday`), skips inline code, and omits top strip!
-  const card1 = screen.getByTestId('group-message-9501');
-  assert.equal(within(card1).queryByTestId('group-message-mentions-9501'), null);
+  const card1 = screen.getByTestId('group-message-uid-9501');
+  assert.equal(Boolean(within(card1).queryByTestId('group-message-mentions-uid-9501')), false);
   assert.ok(within(card1).getByTestId('group-message-inline-mention-agent:local:friday-high').textContent?.includes('@阿尔宙斯'));
   assert.ok(within(card1).getByTestId('group-message-inline-mention-agent:node-win:_friday').textContent?.includes('@骑拉帝纳'));
   assert.equal(card1.querySelector('code')?.textContent, '@{agent:local:friday-high}');
-  assert.equal(card1.querySelector('em'), null);
+  assert.equal(Boolean(card1.querySelector('em')), false);
 
   // 2. Historical `@星期五 · high` body upgrades live to `@阿尔宙斯` pills, leaving zero stale `@星期五 · high` text and no top strip!
-  const card2 = screen.getByTestId('group-message-9502');
-  assert.equal(within(card2).queryByTestId('group-message-mentions-9502'), null);
+  const card2 = screen.getByTestId('group-message-uid-9502');
+  assert.equal(Boolean(within(card2).queryByTestId('group-message-mentions-uid-9502')), false);
   assert.equal(card2.textContent?.includes('星期五 · high'), false);
   const inlinePills2 = card2.querySelectorAll('[data-testid="group-message-inline-mention-agent:local:friday-high"]');
   assert.equal(inlinePills2.length, 2);
@@ -291,8 +297,8 @@ test('GroupChatMessageCard renders structured @{id} placeholders (including unde
     </>,
   );
 
-  assert.ok(within(screen.getByTestId('group-message-9501')).getByTestId('group-message-inline-mention-agent:local:friday-high').textContent?.includes('@创世神一号'));
-  assert.ok(within(screen.getByTestId('group-message-9502')).getAllByTestId('group-message-inline-mention-agent:local:friday-high')[0]?.textContent?.includes('@创世神一号'));
+  assert.ok(within(screen.getByTestId('group-message-uid-9501')).getByTestId('group-message-inline-mention-agent:local:friday-high').textContent?.includes('@创世神一号'));
+  assert.ok(within(screen.getByTestId('group-message-uid-9502')).getAllByTestId('group-message-inline-mention-agent:local:friday-high')[0]?.textContent?.includes('@创世神一号'));
 });
 
 test('formatStructuredMentionPreview and GroupChatChannelSidebar resolve @{id} placeholders in lastMessagePreview to live authoritative names', () => {
@@ -318,10 +324,10 @@ test('formatStructuredMentionPreview and GroupChatChannelSidebar resolve @{id} p
     id: 'group',
     kind: 'group',
     title: '工作群',
-    participants: [{ key: 'user:local', kind: 'user', nodeId: 'local', label: '黄皮耗子' }],
+    participants: [{ key: 'user:global', kind: 'user', nodeId: 'local', label: '黄皮耗子' }],
     createdAt: '2026-12-10T00:00:00.000Z',
     updatedAt: '2026-12-10T05:25:00.000Z',
-    lastMessageId: 4200,
+    lastMessageSortKey: '0000000004200:0000:msg-4200',
     lastMessagePreview: '@{agent:local:friday-high} 帮忙看一下进度',
     lastMessageAt: '2026-12-10T05:25:00.000Z',
     lastSenderName: '黄皮耗子',
@@ -347,8 +353,8 @@ test('formatStructuredMentionPreview and GroupChatChannelSidebar resolve @{id} p
   assert.equal(row.textContent?.includes('@{agent:local:friday-high}'), false);
 });
 
-test('GroupChatChannelSidebar nests archived project groups inside each online node group, hides offline node archived groups, collapses with parent node, and auto-expands both parent node & archived subgroup on selection', () => {
-  window.localStorage.removeItem('friday:chat-sidebar-node-expanded');
+test('GroupChatChannelSidebar nests archived project groups inside each paired node group (including offline badge for offline peers), collapses with parent node, and auto-expands both parent node & archived subgroup on selection', () => {
+  window.localStorage.removeItem('friday.v3.chat.sidebarNodeExpanded');
 
   const channels: GroupChannelSummary[] = [
     {
@@ -358,7 +364,7 @@ test('GroupChatChannelSidebar nests archived project groups inside each online n
       participants: [],
       createdAt: '2026-12-10T00:00:00.000Z',
       updatedAt: '2026-12-10T05:00:00.000Z',
-      lastMessageId: 10,
+      lastMessageSortKey: '0000000000010:0000:msg-10',
       lastMessagePreview: '总群',
       lastMessageAt: '2026-12-10T05:00:00.000Z',
       lastSenderName: '阿尔宙斯',
@@ -371,10 +377,10 @@ test('GroupChatChannelSidebar nests archived project groups inside each online n
       projectNodeId: 'local',
       projectId: 'local-active',
       projectStatus: 'in_progress',
-      participants: [{ key: 'user:local', kind: 'user', nodeId: 'local', label: '黄皮耗子' }],
+      participants: [{ key: 'user:global', kind: 'user', nodeId: 'local', label: '黄皮耗子' }],
       createdAt: '2026-12-10T00:00:00.000Z',
       updatedAt: '2026-12-10T05:01:00.000Z',
-      lastMessageId: 11,
+      lastMessageSortKey: '0000000000011:0000:msg-11',
       lastMessagePreview: '活跃中',
       lastMessageAt: '2026-12-10T05:01:00.000Z',
       lastSenderName: '黄皮耗子',
@@ -388,7 +394,7 @@ test('GroupChatChannelSidebar nests archived project groups inside each online n
       projectId: 'win-archived',
       projectStatus: 'archived',
       participants: [
-        { key: 'user:local', kind: 'user', nodeId: 'local', label: '黄皮耗子' },
+        { key: 'user:global', kind: 'user', nodeId: 'local', label: '黄皮耗子' },
         {
           key: 'agent:node-win:win-eng',
           kind: 'task',
@@ -401,7 +407,7 @@ test('GroupChatChannelSidebar nests archived project groups inside each online n
       ],
       createdAt: '2026-12-10T00:00:00.000Z',
       updatedAt: '2026-12-10T04:00:00.000Z',
-      lastMessageId: 12,
+      lastMessageSortKey: '0000000000012:0000:msg-12',
       lastMessagePreview: 'Win 已结项',
       lastMessageAt: '2026-12-10T04:00:00.000Z',
       lastSenderName: 'Win 工程',
@@ -414,10 +420,10 @@ test('GroupChatChannelSidebar nests archived project groups inside each online n
       projectNodeId: 'node-linux-off',
       projectId: 'linux-offline-archived',
       projectStatus: 'archived',
-      participants: [{ key: 'user:local', kind: 'user', nodeId: 'local', label: '黄皮耗子' }],
+      participants: [{ key: 'user:global', kind: 'user', nodeId: 'local', label: '黄皮耗子' }],
       createdAt: '2026-12-10T00:00:00.000Z',
       updatedAt: '2026-12-10T03:00:00.000Z',
-      lastMessageId: 13,
+      lastMessageSortKey: '0000000000013:0000:msg-13',
       lastMessagePreview: '离线归档',
       lastMessageAt: '2026-12-10T03:00:00.000Z',
       lastSenderName: '黄皮耗子',
@@ -444,23 +450,26 @@ test('GroupChatChannelSidebar nests archived project groups inside each online n
     />,
   );
 
-  // 1. No global bottom archived section; local has 0 archived -> no archived subgroup; offline Linux node is hidden completely.
-  assert.equal(screen.queryByTestId('chat-archived-groups-section'), null);
-  assert.equal(screen.queryByTestId('chat-node-archived-section-local'), null);
-  assert.equal(screen.queryByTestId('chat-node-group-node-linux-off'), null);
-  assert.equal(screen.queryByTestId('chat-node-archived-section-node-linux-off'), null);
+  // 1. No global bottom archived section; local has 0 archived -> no archived subgroup; offline Linux paired node remains visible with `离线` badge & its archived subgroup for history browsing.
+  assert.equal(Boolean(screen.queryByTestId('chat-archived-groups-section')), false);
+  assert.equal(Boolean(screen.queryByTestId('chat-node-archived-section-local')), false);
+  const offlineLinuxGroup = screen.getByTestId('chat-node-group-node-linux-off');
+  assert.equal(within(offlineLinuxGroup).getByTestId('chat-node-offline-badge-node-linux-off').textContent, '离线');
+  const offlineLinuxArchivedToggle = within(offlineLinuxGroup).getByTestId('chat-node-archived-toggle-node-linux-off');
+  assert.equal(offlineLinuxArchivedToggle.getAttribute('aria-expanded'), 'false');
+  assert.ok(offlineLinuxArchivedToggle.textContent?.includes('已归档 (1)'));
 
   // 2. Win node group hosts its own nested `已归档 (1)`, collapsed by default.
   const winGroup = screen.getByTestId('chat-node-group-node-win');
   const winArchivedToggle = within(winGroup).getByTestId('chat-node-archived-toggle-node-win');
   assert.equal(winArchivedToggle.getAttribute('aria-expanded'), 'false');
   assert.ok(winArchivedToggle.textContent?.includes('已归档 (1)'));
-  assert.equal(screen.queryByTestId('chat-channel-item-project:win-archived'), null);
+  assert.equal(Boolean(screen.queryByTestId('chat-channel-item-project:win-archived')), false);
 
   // 3. Collapsing the Win node hides its nested archived subsection too.
   fireEvent.click(within(winGroup).getByTestId('chat-node-toggle-node-win'));
   assert.equal(within(winGroup).getByTestId('chat-node-toggle-node-win').getAttribute('aria-expanded'), 'false');
-  assert.equal(within(winGroup).queryByTestId('chat-node-archived-section-node-win'), null);
+  assert.equal(Boolean(within(winGroup).queryByTestId('chat-node-archived-section-node-win')), false);
 
   // 4. Opening the Win archived channel auto-expands BOTH the Win parent node AND its nested `已归档 (1)`!
   rerender(

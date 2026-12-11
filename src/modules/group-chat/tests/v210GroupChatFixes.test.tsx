@@ -16,6 +16,7 @@ import { GroupChatChannelSidebar } from '@/modules/group-chat/GroupChatChannelSi
 import { GroupChatPanel } from '@/modules/group-chat/GroupChatSidebar';
 import { HIDDEN_CHANNELS_STORAGE_KEY, hideChannel } from '@/modules/group-chat/hiddenChannelsStore';
 import { setComposerText, getComposerText } from '@/modules/group-chat/tests/tiptapTestHelpers';
+import { setCurrentSelfPeerId } from '@/shared/nodeRouting';
 import type {
   GroupChannelSummary,
   GroupMemberNodeStatus,
@@ -60,6 +61,7 @@ vi.mock('@/modules/auth', () => ({
 
 vi.mock('@/modules/nodes', () => ({
   useNodes: () => ({
+    selfPeerId: 'local',
     nodes: mocks.nodes,
     onlineNodes: mocks.nodes.filter((n) => n.isLocal || n.status === 'online'),
     isLoading: false,
@@ -135,8 +137,8 @@ function makeJsonResponse(data: unknown, status = 200): Response {
 function makeMessage(id: number, channelId: string, overrides: Partial<GroupMessage> = {}): GroupMessage {
   const ts = new Date(Date.parse('2026-12-11T00:00:00.000Z') + id * 1000).toISOString();
   return {
-    id,
-    msgUid: `uid-${channelId}-${id}`,
+    sortKey: `${String(id).padStart(13, '0')}:0000:msg-${id}`,
+    msgUid: `msg-${id}`,
     channelId,
     senderType: 'member',
     senderName: 'Worker',
@@ -166,7 +168,7 @@ const DEFAULT_CHANNELS: GroupChannelSummary[] = [
     participants: [],
     createdAt: '2026-12-10T00:00:00.000Z',
     updatedAt: '2026-12-10T00:00:00.000Z',
-    lastMessageId: 1,
+    lastMessageSortKey: '0000000000001:0000:msg-1',
     lastMessagePreview: 'hello',
     lastMessageAt: '2026-12-10T00:00:00.000Z',
     lastSenderName: '黄皮耗子',
@@ -192,7 +194,7 @@ const DEFAULT_CHANNELS: GroupChannelSummary[] = [
     ],
     createdAt: '2026-12-10T00:00:00.000Z',
     updatedAt: '2026-12-10T01:00:00.000Z',
-    lastMessageId: 10,
+    lastMessageSortKey: '0000000000010:0000:msg-10',
     lastMessagePreview: '已结项',
     lastMessageAt: '2026-12-10T01:00:00.000Z',
     lastSenderName: '工程 1 号',
@@ -218,7 +220,7 @@ const DEFAULT_CHANNELS: GroupChannelSummary[] = [
     ],
     createdAt: '2026-12-10T00:00:00.000Z',
     updatedAt: new Date(Date.now() - 5_000).toISOString(),
-    lastMessageId: 50,
+    lastMessageSortKey: '0000000000050:0000:msg-50',
     lastMessagePreview: '@E2E Worker c 请处理',
     lastMessageAt: new Date(Date.now() - 5_000).toISOString(),
     lastSenderName: '黄皮耗子',
@@ -236,6 +238,7 @@ describe('v2.10.0 group-chat fixes (B04, B12, B13, B15, B16, B18, B19, R01, R02)
   const originalInnerWidth = window.innerWidth;
 
   beforeEach(() => {
+    setCurrentSelfPeerId('local');
     window.localStorage.removeItem(GROUP_CHAT_DRAFTS_STORAGE_KEY);
     window.localStorage.removeItem(GROUP_CHAT_ACTIVE_CHANNEL_STORAGE_KEY);
     window.localStorage.removeItem(HIDDEN_CHANNELS_STORAGE_KEY);
@@ -288,7 +291,7 @@ describe('v2.10.0 group-chat fixes (B04, B12, B13, B15, B16, B18, B19, R01, R02)
     );
     mocks.sendMessage.mockReset().mockResolvedValue(makeJsonResponse({ ok: true }));
     mocks.markRead.mockReset().mockResolvedValue(
-      makeJsonResponse({ channelId: 'group', readerId: 'user:local', lastMessageId: 0, unreadCount: 0, totalUnreadCount: 0 }),
+      makeJsonResponse({ channelId: 'group', readerId: 'user:global', lastMessageSortKey: null, unreadCount: 0, totalUnreadCount: 0 }),
     );
     mocks.listAgents.mockReset().mockResolvedValue(makeJsonResponse({ agents: [] }));
   });
@@ -371,7 +374,7 @@ describe('v2.10.0 group-chat fixes (B04, B12, B13, B15, B16, B18, B19, R01, R02)
           data: JSON.stringify({
             type: 'read_cursor_updated',
             channelId: 'project:node-win:e2e-project-a',
-            lastMessageId: 50,
+            lastMessageSortKey: '0000000000050:0000:msg-50',
             unreadCount: 0,
             totalUnreadCount: 0,
           }),
@@ -518,11 +521,11 @@ describe('v2.10.0 group-chat fixes (B04, B12, B13, B15, B16, B18, B19, R01, R02)
     const allMessages = (maxId: number) =>
       Array.from({ length: maxId }, (_, i) => makeMessage(i + 1, channelId));
 
-    mocks.listMessages.mockImplementation(async (params?: { channelId?: string; beforeId?: number; limit?: number }) => {
+    mocks.listMessages.mockImplementation(async (params?: { channelId?: string; beforeCursor?: string; limit?: number }) => {
       const limit = params?.limit ?? 20;
       const full = allMessages(serverMaxId);
-      const filtered = typeof params?.beforeId === 'number'
-        ? full.filter((m) => m.id < params.beforeId!)
+      const filtered = typeof params?.beforeCursor === 'string' && params.beforeCursor.length > 0
+        ? full.filter((m) => m.sortKey < params.beforeCursor!)
         : full;
       const page = filtered.slice(-limit);
       const hasMore = filtered.length > limit;
@@ -530,7 +533,7 @@ describe('v2.10.0 group-chat fixes (B04, B12, B13, B15, B16, B18, B19, R01, R02)
         channelId: params?.channelId ?? channelId,
         messages: page,
         hasMore,
-        latestId: serverMaxId,
+        latestSortKey: full[full.length - 1]?.sortKey ?? null,
         unreadCount: 0,
         totalUnreadCount: 0,
       });
@@ -554,8 +557,8 @@ describe('v2.10.0 group-chat fixes (B04, B12, B13, B15, B16, B18, B19, R01, R02)
     await waitFor(() => {
       assert.equal(createdSockets.length, 1);
       assert.equal(box.ctx?.messages.length, 20);
-      assert.equal(box.ctx?.messages[0]?.id, 101);
-      assert.equal(box.ctx?.messages[19]?.id, 120);
+      assert.equal(box.ctx?.messages[0]?.msgUid, 'msg-101');
+      assert.equal(box.ctx?.messages[19]?.msgUid, 'msg-120');
       assert.equal(box.ctx?.hasMore, true);
     });
 
@@ -574,7 +577,7 @@ describe('v2.10.0 group-chat fixes (B04, B12, B13, B15, B16, B18, B19, R01, R02)
     });
     assert.equal(createdSockets.length, 2);
 
-    // Reconnect triggers refreshMessages -> latest 20 (125..144) has a 4-msg gap (121..124) -> auto-backfills via beforeId=125!
+    // Reconnect triggers refreshMessages -> latest 20 (125..144) has a 4-msg gap (121..124) -> auto-backfills via beforeCursor!
     act(() => {
       createdSockets[1]!.onopen?.();
     });
@@ -583,42 +586,42 @@ describe('v2.10.0 group-chat fixes (B04, B12, B13, B15, B16, B18, B19, R01, R02)
       assert.equal(box.ctx?.messages.length, 44);
     });
 
-    const ids = box.ctx!.messages.map((m) => m.id);
-    const expectedIds = Array.from({ length: 44 }, (_, i) => 101 + i);
-    assert.deepEqual(ids, expectedIds);
+    const msgUids = box.ctx!.messages.map((m) => m.msgUid);
+    const expectedUids = Array.from({ length: 44 }, (_, i) => `msg-${101 + i}`);
+    assert.deepEqual(msgUids, expectedUids);
     assert.equal(box.ctx?.hasMore, true);
   });
 
-  test('B19: global totalUnreadCount excludes offline remote node channels and hidden channels, restoring count when node reconnects', async () => {
+  test('B19: global totalUnreadCount includes visible paired offline channels and excludes hidden channels', async () => {
     const channelsWithOfflineUnread: GroupChannelSummary[] = [
       { ...DEFAULT_CHANNELS[0], unreadCount: 0 },
       {
-        id: 'dm:agent:node-win:worker-win__user:local',
+        id: 'dm:agent:node-win:worker-win__user:global',
         kind: 'dm',
         title: 'Win 员工',
         participants: [
-          { key: 'user:local', kind: 'user', nodeId: 'local', label: '黄皮耗子' },
+          { key: 'user:global', kind: 'user', nodeId: 'local', label: '黄皮耗子' },
           { key: 'agent:node-win:worker-win', kind: 'session', nodeId: 'node-win', taskId: 'task-w', label: 'Win 员工' },
         ],
         createdAt: '2026-12-10T00:00:00.000Z',
         updatedAt: '2026-12-10T01:00:00.000Z',
-        lastMessageId: 12,
+        lastMessageSortKey: '0000000000012:0000:msg-12',
         lastMessagePreview: 'Win 未读',
         lastMessageAt: '2026-12-10T01:00:00.000Z',
         lastSenderName: 'Win 员工',
         unreadCount: 2,
       },
       {
-        id: 'dm:agent:node-linux:_friday__user:local',
+        id: 'dm:agent:node-linux:_friday__user:global',
         kind: 'dm',
         title: '骑拉帝纳',
         participants: [
-          { key: 'user:local', kind: 'user', nodeId: 'local', label: '黄皮耗子' },
+          { key: 'user:global', kind: 'user', nodeId: 'local', label: '黄皮耗子' },
           { key: 'agent:node-linux:_friday', kind: 'owner', nodeId: 'node-linux', taskId: '_friday', label: '骑拉帝纳' },
         ],
         createdAt: '2026-12-10T00:00:00.000Z',
         updatedAt: '2026-12-10T02:00:00.000Z',
-        lastMessageId: 9,
+        lastMessageSortKey: '0000000000009:0000:msg-9',
         lastMessagePreview: '小新离线未读',
         lastMessageAt: '2026-12-10T02:00:00.000Z',
         lastSenderName: '骑拉帝纳',
@@ -638,46 +641,31 @@ describe('v2.10.0 group-chat fixes (B04, B12, B13, B15, B16, B18, B19, R01, R02)
       return null;
     }
 
-    const { rerender } = render(
+    render(
       <GroupChatProvider>
         <Probe />
       </GroupChatProvider>,
     );
 
-    // Offline node-linux DM (unreadCount=1) MUST be excluded; only online node-win DM (2) counts.
+    // v3 local-first: paired offline node-linux DM stays visible, so totalUnreadCount = 2 + 1 = 3.
     await waitFor(() => {
-      assert.equal(box.ctx?.totalUnreadCount, 2);
+      assert.equal(box.ctx?.totalUnreadCount, 3);
     });
 
-    // Hiding the online Win DM excludes its unread count as well -> 0.
+    // Hiding the online Win DM excludes its unread count -> 1 (node-linux DM still visible).
     act(() => {
-      hideChannel('dm:agent:node-win:worker-win__user:local', 12);
+      hideChannel('dm:agent:node-win:worker-win__user:global', '0000000000012:0000:msg-12');
+    });
+    await waitFor(() => {
+      assert.equal(box.ctx?.totalUnreadCount, 1);
+    });
+
+    // Hiding the offline node-linux DM too drops totalUnreadCount -> 0.
+    act(() => {
+      hideChannel('dm:agent:node-linux:_friday__user:global', '0000000000009:0000:msg-9');
     });
     await waitFor(() => {
       assert.equal(box.ctx?.totalUnreadCount, 0);
-    });
-
-    // When node-linux comes back online, its unread (1) automatically re-enters totalUnreadCount.
-    mocks.nodes = [
-      { id: 'local', name: 'MacBook', status: 'online', isLocal: true, platform: 'darwin' },
-      { id: 'node-win', name: 'Win主机', status: 'online', isLocal: false, platform: 'win32' },
-      { id: 'node-linux', name: '小新Linux', status: 'online', isLocal: false, platform: 'linux' },
-    ];
-    mocks.listMembers.mockResolvedValue(
-      makeJsonResponse({
-        members: [],
-        unassignedTasks: [],
-        nodes: DEFAULT_MEMBER_NODES.map((n) => ({ ...n, reachable: true })),
-        queriedAt: '2026-12-11T00:05:00.000Z',
-      }),
-    );
-    rerender(
-      <GroupChatProvider>
-        <Probe />
-      </GroupChatProvider>,
-    );
-    await waitFor(() => {
-      assert.equal(box.ctx?.totalUnreadCount, 1);
     });
   });
 

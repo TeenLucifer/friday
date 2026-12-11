@@ -14,7 +14,7 @@ import {
   useGroupChatOptional,
   type ParticipantLiveStatus,
 } from '@/modules/group-chat';
-import { useNodes } from '@/modules/nodes';
+import { isNodeOnline, useNodes } from '@/modules/nodes';
 import { useTasks, type TaskWorkspaceActions } from '@/modules/tasks/context/TasksContext';
 import {
   buildProjectContextMenuItems,
@@ -43,9 +43,9 @@ import { matchesAnyFuzzyField } from '@/shared/fuzzySearch';
 import {
   COORDINATOR_TASK_ID,
   formatPlatformBadge,
-  isRemoteNodeId,
-  LOCAL_NODE_ID,
-  normalizeNodeId,
+  isLocalNode,
+  isRemoteNode,
+  normalizePeerId,
 } from '@/shared/nodeRouting';
 import type { LLMProvider, WorkbenchTask } from '@/shared/types';
 import {
@@ -91,17 +91,12 @@ function readTaskAvatar(task: ExtendedWorkbenchTask): string | null {
 }
 
 function readTaskNodeId(task: ExtendedWorkbenchTask, fallbackNodeId: string): string {
-  const normalizedFallback = normalizeNodeId(fallbackNodeId);
   const raw = (task as { nodeId?: string | null }).nodeId;
-  const normalizedRaw = raw && raw.trim() ? normalizeNodeId(raw) : '';
-  if (!normalizedRaw || (isRemoteNodeId(normalizedFallback) && normalizedRaw === LOCAL_NODE_ID)) {
-    return normalizedFallback;
-  }
-  return normalizedRaw;
+  return normalizePeerId(raw, fallbackNodeId);
 }
 
 function makeScopedTaskKey(nodeId: string, taskId: string): string {
-  return `${normalizeNodeId(nodeId)}:${taskId}`;
+  return `${normalizePeerId(nodeId)}:${taskId}`;
 }
 
 type ProjectCapsuleCardProps = {
@@ -110,6 +105,7 @@ type ProjectCapsuleCardProps = {
   subtasks: ExtendedWorkbenchTask[];
   lookupAgent: (agentId: string, nodeId?: string | null) => TaskAgentRecord | undefined;
   taskNodeId: string;
+  isNodeOffline?: boolean;
   busySessionIds: ReadonlySet<string>;
   isSelected: boolean;
   workspaceActions: TaskWorkspaceActions;
@@ -124,6 +120,7 @@ function ProjectCapsuleCard({
   subtasks,
   lookupAgent,
   taskNodeId,
+  isNodeOffline = false,
   busySessionIds,
   isSelected,
   workspaceActions,
@@ -131,6 +128,7 @@ function ProjectCapsuleCard({
   onSelectTaskOnly,
   onCardContextMenu,
 }: ProjectCapsuleCardProps) {
+  const { isNodeOffline: checkPeerOffline } = useNodes();
   const doneSubtasks = subtasks.filter((child) => normalizeBoardTaskStatus(child.status) === 'done').length;
   const activeMembers = (task.members ?? []).filter((member) => !member.unboundAt);
   const assigneeAgent = task.assigneeAgentId
@@ -140,31 +138,33 @@ function ProjectCapsuleCard({
   const statusMeta = PROJECT_STATUS_META[effectiveStatus] ?? PROJECT_STATUS_META.in_progress;
 
   const busyIds = new Set<string>();
-  const isLocalTask = !isRemoteNodeId(taskNodeId);
-  for (const session of task.sessions) {
-    if (isLocalTask && busySessionIds.has(session.id)) busyIds.add(session.id);
-  }
-  for (const member of activeMembers) {
-    const memberAgent = member.agent ?? lookupAgent(member.agentId, member.agentNodeId || taskNodeId);
-    const memberIsLocal = !isRemoteNodeId(member.agentNodeId || memberAgent?.nodeId || taskNodeId);
-    if ((memberIsLocal && memberAgent?.sessionId && busySessionIds.has(memberAgent.sessionId)) || memberAgent?.busy) {
-      busyIds.add(memberAgent?.sessionId || `${member.agentNodeId}:${member.agentId}`);
-    }
-  }
-  if (assigneeAgent) {
-    const assigneeIsLocal = !isRemoteNodeId(assigneeAgent.nodeId || taskNodeId);
-    if ((assigneeIsLocal && assigneeAgent.sessionId && busySessionIds.has(assigneeAgent.sessionId)) || assigneeAgent.busy) {
-      busyIds.add(assigneeAgent.sessionId || `${assigneeAgent.nodeId}:${assigneeAgent.id}`);
-    }
-  }
-  for (const child of subtasks) {
-    for (const session of child.sessions) {
+  const isLocalTask = isLocalNode(taskNodeId);
+  if (!isNodeOffline) {
+    for (const session of task.sessions) {
       if (isLocalTask && busySessionIds.has(session.id)) busyIds.add(session.id);
     }
-    const childAgent = child.assigneeAgentId ? lookupAgent(child.assigneeAgentId, taskNodeId) : undefined;
-    const childIsLocal = !isRemoteNodeId(childAgent?.nodeId || taskNodeId);
-    if ((childIsLocal && childAgent?.sessionId && busySessionIds.has(childAgent.sessionId)) || childAgent?.busy) {
-      busyIds.add(childAgent?.sessionId || `${childAgent?.nodeId ?? taskNodeId}:${child.assigneeAgentId}`);
+    for (const member of activeMembers) {
+      const memberAgent = member.agent ?? lookupAgent(member.agentId, member.agentNodeId || taskNodeId);
+      const memberIsLocal = isLocalNode(member.agentNodeId || memberAgent?.nodeId || taskNodeId);
+      if ((memberIsLocal && memberAgent?.sessionId && busySessionIds.has(memberAgent.sessionId)) || memberAgent?.busy) {
+        busyIds.add(memberAgent?.sessionId || `${member.agentNodeId}:${member.agentId}`);
+      }
+    }
+    if (assigneeAgent) {
+      const assigneeIsLocal = isLocalNode(assigneeAgent.nodeId || taskNodeId);
+      if ((assigneeIsLocal && assigneeAgent.sessionId && busySessionIds.has(assigneeAgent.sessionId)) || assigneeAgent.busy) {
+        busyIds.add(assigneeAgent.sessionId || `${assigneeAgent.nodeId}:${assigneeAgent.id}`);
+      }
+    }
+    for (const child of subtasks) {
+      for (const session of child.sessions) {
+        if (isLocalTask && busySessionIds.has(session.id)) busyIds.add(session.id);
+      }
+      const childAgent = child.assigneeAgentId ? lookupAgent(child.assigneeAgentId, child.assigneeNodeId || taskNodeId) : undefined;
+      const childIsLocal = isLocalNode(childAgent?.nodeId || taskNodeId);
+      if ((childIsLocal && childAgent?.sessionId && busySessionIds.has(childAgent.sessionId)) || childAgent?.busy) {
+        busyIds.add(childAgent?.sessionId || `${childAgent?.nodeId ?? taskNodeId}:${child.assigneeAgentId}`);
+      }
     }
   }
   const runningCount = busyIds.size;
@@ -195,6 +195,14 @@ function ProjectCapsuleCard({
           {task.title}
         </h3>
         <div className="flex shrink-0 items-center gap-1.5">
+          {isNodeOffline && (
+            <span
+              data-testid={`kanban-card-offline-badge-${task.id}`}
+              className="rounded border border-border/80 bg-muted/85 px-1.5 py-0.5 text-[9px] font-medium leading-none text-muted-foreground"
+            >
+              离线只读
+            </span>
+          )}
           {runningCount > 0 && (
             <span
               data-testid={`kanban-card-busy-${task.id}`}
@@ -227,10 +235,13 @@ function ProjectCapsuleCard({
                 const memberName = agent?.name ?? member.agentId;
                 const isPm = member.memberRole.toLowerCase() === 'pm';
                 const memberSessionId = agent?.sessionId ?? null;
-                const canOpenTerminal = Boolean(memberSessionId);
-                const memberIsLocal = !isRemoteNodeId(member.agentNodeId || agent?.nodeId || taskNodeId);
-                const memberStatus: ParticipantLiveStatus | null =
-                  (memberIsLocal && memberSessionId && busySessionIds.has(memberSessionId)) || agent?.busy
+                const memberNodeId = member.agentNodeId || agent?.nodeId || taskNodeId;
+                const memberOffline = isNodeOffline || checkPeerOffline(memberNodeId);
+                const canOpenTerminal = Boolean(memberSessionId) && !memberOffline;
+                const memberIsLocal = isLocalNode(memberNodeId);
+                const memberStatus: ParticipantLiveStatus | null = memberOffline
+                  ? 'offline'
+                  : (memberIsLocal && memberSessionId && busySessionIds.has(memberSessionId)) || agent?.busy
                     ? 'busy'
                     : agent?.alive
                       ? 'idle'
@@ -308,10 +319,13 @@ function ProjectCapsuleCard({
 
               {activeMembers.length === 0 && assigneeAgent && (() => {
                 const assigneeSessionId = assigneeAgent.sessionId ?? null;
-                const canOpenTerminal = Boolean(assigneeSessionId);
-                const assigneeIsLocal = !isRemoteNodeId(assigneeAgent.nodeId || taskNodeId);
-                const assigneeStatus: ParticipantLiveStatus | null =
-                  (assigneeIsLocal && assigneeSessionId && busySessionIds.has(assigneeSessionId)) || assigneeAgent.busy
+                const assigneeNodeId = assigneeAgent.nodeId || taskNodeId;
+                const assigneeOffline = isNodeOffline || checkPeerOffline(assigneeNodeId);
+                const canOpenTerminal = Boolean(assigneeSessionId) && !assigneeOffline;
+                const assigneeIsLocal = isLocalNode(assigneeNodeId);
+                const assigneeStatus: ParticipantLiveStatus | null = assigneeOffline
+                  ? 'offline'
+                  : (assigneeIsLocal && assigneeSessionId && busySessionIds.has(assigneeSessionId)) || assigneeAgent.busy
                     ? 'busy'
                     : assigneeAgent.alive
                       ? 'idle'
@@ -405,7 +419,7 @@ export default function KanbanBoard({
 }: KanbanBoardProps = {}) {
   const {
     tasks,
-    activeNodeId = LOCAL_NODE_ID,
+    activeNodeId = '',
     getNodeSnapshot,
     availableRepos,
     workbenchRoot,
@@ -430,43 +444,39 @@ export default function KanbanBoard({
     workspaceActions,
   } = useTasks();
   const groupChat = useGroupChatOptional();
-  const { nodes, onlineNodes, activeNodeId: nodesActiveId, setActiveNodeId } = useNodes();
+  const { selfPeerId, nodes, activeNodeId: nodesActiveId, setActiveNodeId } = useNodes();
   const busySessionIds = useBusySessionIdSet();
 
-  const effectiveOnlineNodes = useMemo(() => {
-    const source = Array.isArray(onlineNodes)
-      ? onlineNodes
-      : nodes.filter((node) => Boolean(node.isLocal || normalizeNodeId(node.id) === LOCAL_NODE_ID || node.status === 'online'));
-    return [...source].sort((a, b) => {
-      const aLocal = a.isLocal || normalizeNodeId(a.id) === LOCAL_NODE_ID;
-      const bLocal = b.isLocal || normalizeNodeId(b.id) === LOCAL_NODE_ID;
-      if (aLocal !== bLocal) return aLocal ? -1 : 1;
+  // v3.0.0: Show ALL paired nodes (local first, then remote sorted by displayName; offline peers stay visible & read-only).
+  const orderedPairedNodes = useMemo(() => {
+    return [...nodes].sort((a, b) => {
+      if (a.isLocal !== b.isLocal) return a.isLocal ? -1 : 1;
       return (a.displayName || a.id).localeCompare(b.displayName || b.id, 'zh-CN');
     });
-  }, [nodes, onlineNodes]);
+  }, [nodes]);
 
-  const onlineNodeIdSet = useMemo(
-    () => new Set(effectiveOnlineNodes.map((node) => normalizeNodeId(node.id))),
-    [effectiveOnlineNodes],
+  const offlineNodeIdSet = useMemo(
+    () => new Set(nodes.filter((node) => !isNodeOnline(node)).map((node) => node.id)),
+    [nodes],
   );
-  const onlineNodeKey = useMemo(
-    () => Array.from(onlineNodeIdSet).sort().join('|'),
-    [onlineNodeIdSet],
+  const pairedNodeKey = useMemo(
+    () => orderedPairedNodes.map((node) => `${node.id}:${node.status}`).join('|'),
+    [orderedPairedNodes],
   );
-  const selectedNodeId = normalizeNodeId(activeNodeId || nodesActiveId);
+  const selectedNodeId = normalizePeerId(activeNodeId || nodesActiveId, selfPeerId);
 
   const normalizedExternalNodeIds = useMemo(() => {
     if (!externalSelectedNodeIds || externalSelectedNodeIds.length === 0) return null;
     const unique: string[] = [];
     const seen = new Set<string>();
     for (const raw of externalSelectedNodeIds) {
-      const nid = normalizeNodeId(raw);
-      if (seen.has(nid)) continue;
+      const nid = normalizePeerId(raw, selfPeerId);
+      if (!nid || seen.has(nid)) continue;
       seen.add(nid);
       unique.push(nid);
     }
     return unique.length > 0 ? unique : null;
-  }, [externalSelectedNodeIds]);
+  }, [externalSelectedNodeIds, selfPeerId]);
 
   // Clean single-row topbar filters (used in standalone mode): member ('all' | agentId) + search query.
   const [memberFilter, setMemberFilter] = useState<string>('all');
@@ -501,7 +511,7 @@ export default function KanbanBoard({
     return () => {
       cancelled = true;
     };
-  }, [activeNodeId, onlineNodeKey]);
+  }, [activeNodeId, pairedNodeKey]);
 
   const effectiveQuery = externalSearchQuery !== undefined ? externalSearchQuery : queryText;
 
@@ -559,7 +569,7 @@ export default function KanbanBoard({
 
   const applyStatusChange = useCallback(
     async (taskId: string, targetStatus: BoardTaskStatus, targetNodeId?: string) => {
-      const resolvedNode = normalizeNodeId(targetNodeId ?? selectedNodeId);
+      const resolvedNode = normalizePeerId(targetNodeId ?? selectedNodeId, selfPeerId);
       const scopedKey = makeScopedTaskKey(resolvedNode, taskId);
       setOptimisticStatuses((prev) => ({ ...prev, [scopedKey]: targetStatus }));
       try {
@@ -658,10 +668,7 @@ export default function KanbanBoard({
     >();
     for (const agent of availableAgents) {
       if (agent.status === 'archived') continue;
-      const agentNode = normalizeNodeId(agent.nodeId);
-      if (isRemoteNodeId(agentNode) && onlineNodeIdSet.size > 0 && !onlineNodeIdSet.has(agentNode)) {
-        continue;
-      }
+      const agentNode = normalizePeerId(agent.nodeId, selfPeerId);
       const key = makeScopedTaskKey(agentNode, agent.id);
       map.set(key, {
         id: agent.id,
@@ -675,12 +682,9 @@ export default function KanbanBoard({
     }
     for (const task of extendedTasks) {
       for (const member of task.members ?? []) {
-        const memberNode = normalizeNodeId(member.agent?.nodeId ?? member.agentNodeId);
+        const memberNode = normalizePeerId(member.agent?.nodeId ?? member.agentNodeId, selfPeerId);
         const key = makeScopedTaskKey(memberNode, member.agentId);
         if (member.unboundAt || map.has(key)) continue;
-        if (isRemoteNodeId(memberNode) && onlineNodeIdSet.size > 0 && !onlineNodeIdSet.has(memberNode)) {
-          continue;
-        }
         map.set(key, {
           id: member.agentId,
           name: member.agent?.name ?? member.agentId,
@@ -711,12 +715,12 @@ export default function KanbanBoard({
         group: formatAgentNodeGroup(
           entry.nodeId,
           entry.nodeName,
-          nodes.find((node) => normalizeNodeId(node.id) === normalizeNodeId(entry.nodeId))?.platform,
+          nodes.find((node) => node.id === entry.nodeId)?.platform,
         ),
         badge: entry.role,
       })),
     ];
-  }, [availableAgents, extendedTasks, nodes, onlineNodeIdSet]);
+  }, [availableAgents, extendedTasks, nodes, selfPeerId]);
 
   // Flat sorted active project capsules (in_progress -> in_review -> todo).
   const filteredCards = useMemo(() => {
@@ -772,21 +776,22 @@ export default function KanbanBoard({
     for (const task of extendedTasks) {
       if (task.id === COORDINATOR_TASK_ID) continue;
       const taskNode = readTaskNodeId(task, selectedNodeId);
-      const isLocal = !isRemoteNodeId(taskNode);
+      if (offlineNodeIdSet.has(taskNode)) continue;
+      const isLocal = isLocalNode(taskNode, selfPeerId);
       for (const s of task.sessions) {
         if (isLocal && busySessionIds.has(s.id)) busyKeys.add(s.id);
       }
       for (const member of task.members ?? []) {
         if (member.unboundAt) continue;
         const memberAgent = member.agent ?? lookupAgent(member.agentId, member.agentNodeId || taskNode);
-        const memberIsLocal = !isRemoteNodeId(member.agentNodeId || memberAgent?.nodeId || taskNode);
+        const memberIsLocal = isLocalNode(member.agentNodeId || memberAgent?.nodeId || taskNode, selfPeerId);
         if ((memberIsLocal && memberAgent?.sessionId && busySessionIds.has(memberAgent.sessionId)) || memberAgent?.busy) {
           busyKeys.add(memberAgent?.sessionId || `${member.agentNodeId}:${member.agentId}`);
         }
       }
     }
     return busyKeys.size;
-  }, [busySessionIds, extendedTasks, lookupAgent, selectedNodeId]);
+  }, [busySessionIds, extendedTasks, lookupAgent, offlineNodeIdSet, selectedNodeId, selfPeerId]);
 
   const handleToggleArchivedDrawer = () => {
     const nextOpen = !archivedExpanded;
@@ -821,12 +826,14 @@ export default function KanbanBoard({
     ? (childrenByParentKey.get(makeScopedTaskKey(drawerTaskNodeId, drawerTask.id)) ?? [])
     : [];
 
-  const createModalNodeId = normalizeNodeId(
+  const createModalNodeId = normalizePeerId(
     modalState?.nodeId
     ?? (normalizedExternalNodeIds && normalizedExternalNodeIds.length === 1
       ? normalizedExternalNodeIds[0]!
       : activeNodeId),
+    selfPeerId,
   );
+  const isCreateTargetOffline = offlineNodeIdSet.has(createModalNodeId);
 
   const modalSnapshot = typeof getNodeSnapshot === 'function' ? getNodeSnapshot(createModalNodeId) : null;
   const modalParentCandidates = useMemo(
@@ -838,10 +845,10 @@ export default function KanbanBoard({
   );
 
   const handleConfirmContextAction = async (action: ProjectPendingConfirmAction) => {
-    const targetNode = normalizeNodeId(action.nodeId);
+    const targetNode = normalizePeerId(action.nodeId, selfPeerId);
     if (action.kind === 'archive') {
       await applyStatusChange(action.task.id, 'archived', targetNode);
-      if (drawerTarget?.taskId === action.task.id && normalizeNodeId(drawerTarget.nodeId) === targetNode) {
+      if (drawerTarget?.taskId === action.task.id && normalizePeerId(drawerTarget.nodeId, selfPeerId) === targetNode) {
         setDrawerTarget(null);
       }
       return;
@@ -851,7 +858,7 @@ export default function KanbanBoard({
       return;
     }
     await deleteTask(action.task.id, targetNode);
-    if (drawerTarget?.taskId === action.task.id && normalizeNodeId(drawerTarget.nodeId) === targetNode) {
+    if (drawerTarget?.taskId === action.task.id && normalizePeerId(drawerTarget.nodeId, selfPeerId) === targetNode) {
       setDrawerTarget(null);
     }
   };
@@ -859,12 +866,12 @@ export default function KanbanBoard({
   const contextMenuItems = useMemo(() => {
     if (!contextMenu.state) return [];
     const target = contextMenu.state.data;
-    const targetNode = normalizeNodeId(target.nodeId);
-    const nodeInfo = nodes.find((n) => normalizeNodeId(n.id) === targetNode);
+    const targetNode = normalizePeerId(target.nodeId, selfPeerId);
+    const nodeInfo = nodes.find((n) => n.id === targetNode);
     const snap = typeof getNodeSnapshot === 'function' ? getNodeSnapshot(targetNode) : null;
     const isNodeOffline =
-      isRemoteNodeId(targetNode)
-      && ((nodeInfo && !nodeInfo.isLocal && nodeInfo.status !== 'online') || Boolean(snap?.isOffline));
+      isRemoteNode(targetNode, selfPeerId)
+      && ((nodeInfo && !isNodeOnline(nodeInfo)) || Boolean(snap?.isOffline));
 
     return buildProjectContextMenuItems(target, {
       isNodeOffline,
@@ -873,7 +880,7 @@ export default function KanbanBoard({
         await openProjectGroupChatChannel(groupChat, task.id, nodeId);
       },
       onOpenDetail: (task, nodeId) => {
-        const normalized = normalizeNodeId(nodeId);
+        const normalized = normalizePeerId(nodeId, selfPeerId);
         if (typeof setFocusedTask === 'function') {
           setFocusedTask(task.id, normalized);
         } else {
@@ -887,7 +894,7 @@ export default function KanbanBoard({
         openDir?.({
           name: task.title,
           path: task.taskDir,
-          ...(isRemoteNodeId(nodeId) ? { nodeId } : {}),
+          ...(isRemoteNode(nodeId, selfPeerId) ? { nodeId } : {}),
         });
       },
       onOpenReadme: (task, nodeId) => {
@@ -951,7 +958,7 @@ export default function KanbanBoard({
                 ? rawStatus
                 : 'in_progress';
             const isDrawerSelected =
-              drawerTarget?.taskId === card.id && normalizeNodeId(drawerTarget.nodeId) === cardNodeId;
+              drawerTarget?.taskId === card.id && normalizePeerId(drawerTarget.nodeId, selfPeerId) === cardNodeId;
             return (
               <ProjectCapsuleCard
                 key={`${cardNodeId}:${card.id}`}
@@ -960,6 +967,7 @@ export default function KanbanBoard({
                 subtasks={cardSubtasks}
                 lookupAgent={lookupAgent}
                 taskNodeId={cardNodeId}
+                isNodeOffline={offlineNodeIdSet.has(cardNodeId)}
                 busySessionIds={busySessionIds}
                 isSelected={isDrawerSelected || (selectedTaskId === card.id && cardNodeId === selectedNodeId)}
                 workspaceActions={workspaceActions}
@@ -1075,20 +1083,22 @@ export default function KanbanBoard({
                         >
                           <button
                             type="button"
-                            title="取消归档"
+                            disabled={offlineNodeIdSet.has(archivedNodeId)}
+                            title={offlineNodeIdSet.has(archivedNodeId) ? '离线只读' : '取消归档'}
                             aria-label={`取消归档「${task.title}」`}
                             onClick={() => void applyStatusChange(task.id, 'in_progress', archivedNodeId)}
-                            className="inline-flex h-6 items-center gap-1 rounded-md border border-border/70 bg-background px-2 text-[10px] font-medium text-foreground transition-colors hover:border-primary/50 hover:text-primary"
+                            className="inline-flex h-6 items-center gap-1 rounded-md border border-border/70 bg-background px-2 text-[10px] font-medium text-foreground transition-colors hover:border-primary/50 hover:text-primary disabled:cursor-not-allowed disabled:opacity-40"
                           >
                             <ArchiveRestore className="h-3 w-3" />
                             <span>恢复</span>
                           </button>
                           <button
                             type="button"
-                            title="删除项目"
+                            disabled={offlineNodeIdSet.has(archivedNodeId)}
+                            title={offlineNodeIdSet.has(archivedNodeId) ? '离线只读' : '删除项目'}
                             aria-label={`删除已归档任务「${task.title}」`}
                             onClick={() => void deleteTask(task.id, archivedNodeId)}
-                            className="rounded p-1 text-muted-foreground hover:bg-destructive/15 hover:text-destructive"
+                            className="rounded p-1 text-muted-foreground hover:bg-destructive/15 hover:text-destructive disabled:cursor-not-allowed disabled:opacity-40"
                           >
                             <Trash2 className="h-3 w-3" />
                           </button>
@@ -1131,11 +1141,13 @@ export default function KanbanBoard({
           </div>
           <button
             type="button"
+            disabled={isCreateTargetOffline}
+            title={isCreateTargetOffline ? '当前机器离线，仅支持只读浏览' : undefined}
             onClick={() => {
               setDrawerTarget(null);
               setModalState({ mode: 'create', defaultStatus: 'todo', nodeId: createModalNodeId });
             }}
-            className="friday-pixel-btn inline-flex h-7 items-center gap-1 bg-primary/90 px-2.5 text-xs font-medium text-primary-foreground transition-colors hover:bg-primary"
+            className="friday-pixel-btn inline-flex h-7 items-center gap-1 bg-primary/90 px-2.5 text-xs font-medium text-primary-foreground transition-colors hover:bg-primary disabled:cursor-not-allowed disabled:opacity-45"
           >
             <PixelPlusIcon className="h-3.5 w-3.5" />
             <span>新建项目</span>
@@ -1144,37 +1156,44 @@ export default function KanbanBoard({
       ) : (
         <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border bg-card/60 px-4 py-2">
           <div className="flex flex-wrap items-center gap-2">
-            {effectiveOnlineNodes.length > 1 && (
+            {orderedPairedNodes.length > 1 && (
               <div
                 role="group"
                 aria-label="切换项目节点"
                 data-testid="kanban-node-switcher"
                 className="inline-flex h-7 items-center rounded-md border border-input bg-background p-0.5 text-xs"
               >
-                {effectiveOnlineNodes.map((node) => {
-                  const nid = normalizeNodeId(node.id);
+                {orderedPairedNodes.map((node) => {
+                  const nid = node.id;
                   const isSelected = selectedNodeId === nid;
-                  const isRemote = isRemoteNodeId(nid);
+                  const isRemote = !node.isLocal;
+                  const online = isNodeOnline(node);
                   const label = node.displayName?.trim() || (isRemote ? nid : '本机');
                   return (
                     <button
                       key={node.id}
                       type="button"
                       data-testid={`kanban-node-tab-${node.id}`}
+                      data-node-offline={online ? 'false' : 'true'}
                       aria-pressed={isSelected}
-                      title={label}
+                      title={online ? label : `${label}（离线只读）`}
                       onClick={() => setActiveNodeId(node.id)}
                       className={`inline-flex h-full items-center gap-1 rounded px-2 font-medium transition-colors ${
                         isSelected
                           ? 'bg-primary/15 text-foreground'
                           : 'text-muted-foreground hover:text-foreground'
-                      }`}
+                      } ${online ? '' : 'opacity-70'}`}
                     >
                       <PixelPokeBallIcon className="h-3.5 w-3.5 shrink-0" />
                       <span className="font-pixel text-[8px] uppercase opacity-70">
                         {formatPlatformBadge(node.platform, isRemote)}
                       </span>
                       <span className="max-w-[120px] truncate">{label}</span>
+                      {!online && (
+                        <span className="rounded bg-muted px-1 py-0.5 text-[8px] leading-none text-muted-foreground">
+                          离线
+                        </span>
+                      )}
                     </button>
                   );
                 })}
@@ -1213,11 +1232,13 @@ export default function KanbanBoard({
 
             <button
               type="button"
+              disabled={isCreateTargetOffline}
+              title={isCreateTargetOffline ? '当前机器离线，仅支持只读浏览' : undefined}
               onClick={() => {
                 setDrawerTarget(null);
                 setModalState({ mode: 'create', defaultStatus: 'todo', nodeId: createModalNodeId });
               }}
-              className="friday-pixel-btn inline-flex h-7 items-center gap-1 bg-primary/90 px-2.5 text-xs font-medium text-primary-foreground transition-colors hover:bg-primary"
+              className="friday-pixel-btn inline-flex h-7 items-center gap-1 bg-primary/90 px-2.5 text-xs font-medium text-primary-foreground transition-colors hover:bg-primary disabled:cursor-not-allowed disabled:opacity-45"
             >
               <PixelPlusIcon className="h-3.5 w-3.5" />
               <span>新建项目</span>
@@ -1291,7 +1312,7 @@ export default function KanbanBoard({
           onMembersBound={() => void refreshTasks(createModalNodeId)}
           onClose={() => setModalState(null)}
           onSubmit={async (values) => {
-            const targetNode = normalizeNodeId(modalState.nodeId ?? createModalNodeId);
+            const targetNode = normalizePeerId(modalState.nodeId ?? createModalNodeId, selfPeerId);
             if (modalState.mode === 'edit' && modalState.task) {
               return updateTask(
                 modalState.task.id,

@@ -24,7 +24,7 @@ import {
 } from '@/modules/group-chat/structuredMentions';
 import { getTaskStatusLabel } from '@/modules/group-chat/taskMemberAggregation';
 import { matchesAnyFuzzyField } from '@/shared/fuzzySearch';
-import { COORDINATOR_TASK_ID, LOCAL_NODE_ID, normalizeNodeId } from '@/shared/nodeRouting';
+import { COORDINATOR_TASK_ID, getCurrentSelfPeerId, isLocalNode, normalizePeerId } from '@/shared/nodeRouting';
 import type {
   GroupChannelSummary,
   GroupMemberNodeStatus,
@@ -34,7 +34,7 @@ import type {
 
 export type MentionCandidate = {
   key: string;
-  /** Structured target sent in `POST /api/group/messages` `mentions` (e.g. `agent:local:friday`, `local:task:session`, `task:local:_friday`, `all`). */
+  /** Structured target sent in `POST /api/group/messages` `mentions` (e.g. `agent:<peerId>:friday`, `<peerId>:task:session`, `task:<peerId>:_friday`, `all`). */
   mentionTarget: string;
   /** Human-readable display label (e.g. `任务名-会话名`, `星期五`, `所有人`). */
   insertToken: string;
@@ -56,6 +56,9 @@ export type MentionCandidate = {
   isPrimaryOwner?: boolean;
   isAll?: boolean;
   status: 'busy' | 'idle' | 'offline';
+  /** True when the candidate's owning remote node is currently offline (visible in `@` menu, marked 离线, non-selectable). */
+  isNodeOffline?: boolean;
+  disabled?: boolean;
   hint?: string;
 };
 
@@ -123,9 +126,9 @@ function resolveNodeDisplayName(
 ): string {
   const trimmed = explicitName?.trim();
   if (trimmed) return trimmed;
-  const matched = nodes.find((node) => normalizeNodeId(node.nodeId) === nodeId);
+  const matched = nodes.find((node) => normalizePeerId(node.nodeId) === nodeId);
   if (matched?.nodeName?.trim()) return matched.nodeName.trim();
-  return nodeId === LOCAL_NODE_ID ? '本机' : nodeId;
+  return isLocalNode(nodeId) ? '本机' : nodeId;
 }
 
 function buildFallbackFridayCandidate(options: {
@@ -138,9 +141,10 @@ function buildFallbackFridayCandidate(options: {
   status?: MentionCandidate['status'];
   avatarPokemonId?: number | null;
   isPrimaryOwner?: boolean;
+  isNodeOffline?: boolean;
   nodes: readonly GroupMemberNodeStatus[];
 }): MentionCandidate {
-  const nodeId = normalizeNodeId(options.nodeId);
+  const nodeId = normalizePeerId(options.nodeId);
   const nodeName = resolveNodeDisplayName(nodeId, options.nodeName, options.nodes);
   const nodeTag = resolveNodeMachineBadge(nodeId, nodeName, options.nodes);
   const cleanAgentId = options.agentId?.trim() || null;
@@ -166,7 +170,8 @@ function buildFallbackFridayCandidate(options: {
     cleanSessionId,
     options.avatarPokemonId,
   );
-  const status = options.status ?? 'idle';
+  const isNodeOffline = Boolean(options.isNodeOffline);
+  const status = isNodeOffline ? 'offline' : (options.status ?? 'idle');
 
   return {
     key,
@@ -189,9 +194,12 @@ function buildFallbackFridayCandidate(options: {
     isOwner: true,
     isPrimaryOwner: options.isPrimaryOwner,
     status,
-    hint: nodeId === LOCAL_NODE_ID && !cleanSessionId
-      ? '总管 · 可唤醒统筹'
-      : `${nodeName} · ${getTaskStatusLabel(status)}`,
+    ...(isNodeOffline ? { isNodeOffline: true, disabled: true } : {}),
+    hint: isNodeOffline
+      ? `${nodeName} · 离线（暂无法唤醒）`
+      : isLocalNode(nodeId) && !cleanSessionId
+        ? '总管 · 可唤醒统筹'
+        : `${nodeName} · ${getTaskStatusLabel(status)}`,
   };
 }
 
@@ -211,7 +219,21 @@ export function buildMentionCandidates(options: {
   nodes?: readonly GroupMemberNodeStatus[];
 }): MentionCandidate[] {
   const { activeChannel, members, unassignedTasks, agentAvatarIndex, nodes = [] } = options;
+  const selfPeerId = getCurrentSelfPeerId();
   const offlineRemoteNodeIds = buildOfflineRemoteNodeIdSet(nodes);
+
+  const decorateOfflineCandidate = (candidate: MentionCandidate): MentionCandidate => {
+    if (candidate.isAll) return candidate;
+    const nodeOffline = isRemoteNodeOffline(candidate.nodeId, offlineRemoteNodeIds);
+    if (!nodeOffline) return candidate;
+    return {
+      ...candidate,
+      status: 'offline',
+      isNodeOffline: true,
+      disabled: true,
+      hint: `${candidate.nodeName} · 离线（暂无法唤醒）`,
+    };
+  };
 
   const sessionByKey = new Map<string, MentionCandidate>();
   const bestByTaskKey = new Map<string, MentionCandidate>();
@@ -231,7 +253,7 @@ export function buildMentionCandidates(options: {
   for (const member of members) {
     const taskId = member.taskId?.trim();
     if (!taskId) continue;
-    const nodeId = normalizeNodeId(member.nodeId);
+    const nodeId = normalizePeerId(member.nodeId, selfPeerId);
     const isOwner = member.role === 'owner' || taskId === COORDINATOR_TASK_ID;
     const isAlive = Boolean(member.alive);
     const isBusy = isAlive && Boolean(member.busy);
@@ -377,7 +399,7 @@ export function buildMentionCandidates(options: {
   for (const task of unassignedTasks) {
     const taskId = task.taskId?.trim();
     if (!taskId) continue;
-    const nodeId = normalizeNodeId(task.nodeId);
+    const nodeId = normalizePeerId(task.nodeId, selfPeerId);
     const isOwner = task.role === 'owner' || taskId === COORDINATOR_TASK_ID;
     const nodeName = resolveNodeDisplayName(nodeId, task.nodeName, nodes);
 
@@ -393,7 +415,8 @@ export function buildMentionCandidates(options: {
           agentId: authMeta?.id?.trim() || null,
           authoritativeName: authMeta?.name?.trim() || null,
           status: 'offline',
-          isPrimaryOwner: nodeId === LOCAL_NODE_ID,
+          isPrimaryOwner: isLocalNode(nodeId, selfPeerId),
+          isNodeOffline: isRemoteNodeOffline(nodeId, offlineRemoteNodeIds),
           nodes,
         });
         fridaySeenKeys.add(candidate.key);
@@ -438,16 +461,16 @@ export function buildMentionCandidates(options: {
   }
 
   const localOwnerAuthMeta = lookupAuthoritativeAgentMeta(
-    { nodeId: LOCAL_NODE_ID, taskId: COORDINATOR_TASK_ID },
+    { nodeId: selfPeerId, taskId: COORDINATOR_TASK_ID },
     agentAvatarIndex,
   );
   const localPrimaryFriday = buildFallbackFridayCandidate({
-    nodeId: LOCAL_NODE_ID,
+    nodeId: selfPeerId,
     agentId: localOwnerAuthMeta?.id?.trim() || null,
     authoritativeName: localOwnerAuthMeta?.name?.trim() || null,
-    status: fridayPrimaryStatusByNode.get(LOCAL_NODE_ID) ?? 'idle',
+    status: fridayPrimaryStatusByNode.get(selfPeerId) ?? 'idle',
     avatarPokemonId: lookupAuthoritativeAvatarPokemonId(
-      { nodeId: LOCAL_NODE_ID, taskId: COORDINATOR_TASK_ID },
+      { nodeId: selfPeerId, taskId: COORDINATOR_TASK_ID },
       agentAvatarIndex,
     ),
     isPrimaryOwner: true,
@@ -506,7 +529,8 @@ export function buildMentionCandidates(options: {
       authoritativeName: resolvedOwnerName,
       status: fridayPrimaryStatusByNode.get(nodeId) ?? 'idle',
       avatarPokemonId: participantAvatarId ?? authMeta?.avatarPokemonId ?? null,
-      isPrimaryOwner: nodeId === LOCAL_NODE_ID && !effectiveSessionId && !effectiveAgentId,
+      isPrimaryOwner: isLocalNode(nodeId, selfPeerId) && !effectiveSessionId && !effectiveAgentId,
+      isNodeOffline: isRemoteNodeOffline(nodeId, offlineRemoteNodeIds),
       nodes,
     });
   };
@@ -521,7 +545,7 @@ export function buildMentionCandidates(options: {
       taskTitle: '所有人',
       sessionId: null,
       sessionLabel: null,
-      nodeId: LOCAL_NODE_ID,
+      nodeId: selfPeerId,
       nodeName: '项目群',
       nodeTag: null,
       mentionHandle: '@所有人',
@@ -540,8 +564,7 @@ export function buildMentionCandidates(options: {
 
     for (const participant of activeChannel.participants) {
       if (participant.kind === 'user') continue;
-      const nodeId = normalizeNodeId(participant.nodeId);
-      if (isRemoteNodeOffline(nodeId, offlineRemoteNodeIds)) continue;
+      const nodeId = normalizePeerId(participant.nodeId, selfPeerId);
       const taskId = participant.taskId?.trim() || '';
       const isOwner = participant.kind === 'owner' || taskId === COORDINATOR_TASK_ID;
       const sessionId = participant.sessionId?.trim() || null;
@@ -673,7 +696,8 @@ export function buildMentionCandidates(options: {
       }
     }
 
-    const sortedMembers = projectCandidates.sort((a, b) => {
+    const sortedMembers = projectCandidates.map(decorateOfflineCandidate).sort((a, b) => {
+      if (Boolean(a.disabled) !== Boolean(b.disabled)) return a.disabled ? 1 : -1;
       if (a.isOwner !== b.isOwner) return a.isOwner ? -1 : 1;
       const diff = statusRank(b.status) - statusRank(a.status);
       if (diff !== 0) return diff;
@@ -690,7 +714,7 @@ export function buildMentionCandidates(options: {
 
     for (const participant of activeChannel.participants) {
       if (participant.kind === 'user' || !participant.taskId) continue;
-      const nodeId = normalizeNodeId(participant.nodeId);
+      const nodeId = normalizePeerId(participant.nodeId, selfPeerId);
       const isOwner = participant.kind === 'owner' || participant.taskId === COORDINATOR_TASK_ID;
       const participantWithMeta = participant as typeof participant & {
         agentId?: string | null;
@@ -816,30 +840,31 @@ export function buildMentionCandidates(options: {
     }
 
     if (!addedOwner) {
-      const localOwner = fridayCandidates.find((item) => item.nodeId === LOCAL_NODE_ID) ?? localPrimaryFriday;
+      const localOwner = fridayCandidates.find((item) => isLocalNode(item.nodeId, selfPeerId)) ?? localPrimaryFriday;
       if (!addedKeys.has(localOwner.key)) {
         dmCandidates.push(localOwner);
       }
     }
-    return dmCandidates;
+    return dmCandidates.map(decorateOfflineCandidate);
   }
 
-  // Main group (`group`): pin per-node `_friday` coordinators first (never offer `@所有人` here),
-  // and exclude offline/unreachable remote nodes so users never accidentally `@` an offline machine.
+  // Main group (`group`): pin per-node `_friday` coordinators first (never offer `@所有人` here).
+  // Paired offline remote members stay visible at the bottom marked "离线" & disabled so users understand why they cannot be woken.
   const allFridayCandidates = (
     fridayCandidates.length > 0
-      ? (fridayNodesCovered.has(LOCAL_NODE_ID) ? fridayCandidates : [localPrimaryFriday, ...fridayCandidates])
+      ? (fridayNodesCovered.has(selfPeerId) ? fridayCandidates : [localPrimaryFriday, ...fridayCandidates])
       : [localPrimaryFriday]
-  ).filter((item) => !isRemoteNodeOffline(item.nodeId, offlineRemoteNodeIds));
+  ).map(decorateOfflineCandidate);
 
   const pinnedFriday = allFridayCandidates
     .map((item, idx) => ({ item, idx }))
     .sort((a, b) => {
+      if (Boolean(a.item.disabled) !== Boolean(b.item.disabled)) return a.item.disabled ? 1 : -1;
       if (statusRank(a.item.status) !== statusRank(b.item.status)) {
         return statusRank(b.item.status) - statusRank(a.item.status);
       }
-      const aLocal = a.item.nodeId === LOCAL_NODE_ID;
-      const bLocal = b.item.nodeId === LOCAL_NODE_ID;
+      const aLocal = isLocalNode(a.item.nodeId, selfPeerId);
+      const bLocal = isLocalNode(b.item.nodeId, selfPeerId);
       if (aLocal !== bLocal) return aLocal ? -1 : 1;
       return a.idx - b.idx;
     })
@@ -849,15 +874,21 @@ export function buildMentionCandidates(options: {
     ...Array.from(sessionByKey.values()),
     ...unassignedCandidates,
   ]
-    .filter((item) => !isRemoteNodeOffline(item.nodeId, offlineRemoteNodeIds))
+    .map(decorateOfflineCandidate)
     .sort((a, b) => {
+      if (Boolean(a.disabled) !== Boolean(b.disabled)) return a.disabled ? 1 : -1;
       if (statusRank(a.status) !== statusRank(b.status)) {
         return statusRank(b.status) - statusRank(a.status);
       }
       return a.displayName.localeCompare(b.displayName);
     });
 
-  return [...pinnedFriday, ...allOthers];
+  const combined = [...pinnedFriday, ...allOthers];
+  // Put all selectable online candidates ahead of disabled offline candidates.
+  return [
+    ...combined.filter((item) => !item.disabled),
+    ...combined.filter((item) => Boolean(item.disabled)),
+  ];
 }
 
 /** Fuzzy + pinyin matcher across `任务名-会话名`, taskTitle, sessionLabel, taskId, nodeName, nodeTag, and Pokémon name. */
@@ -934,21 +965,23 @@ export function GroupChatMentionMenu({
 
       <div className="max-h-60 space-y-0.5 overflow-y-auto">
         {candidates.map((candidate, index) => {
-          const isHighlighted = index === highlightedIndex;
-          const isOffline = candidate.status === 'offline';
+          const isDisabled = Boolean(candidate.disabled);
+          const isHighlighted = !isDisabled && index === highlightedIndex;
+          const isOffline = candidate.status === 'offline' || Boolean(candidate.isNodeOffline);
+          const isLocalCandidate = isLocalNode(candidate.nodeId);
           const optionTestId = candidate.isAll
             ? 'mention-option-all'
-            : candidate.isPrimaryOwner && candidate.nodeId === LOCAL_NODE_ID
+            : candidate.isPrimaryOwner && isLocalCandidate
               ? 'mention-option-_friday'
               : candidate.sessionId
                 ? `mention-option-${candidate.taskId}-${candidate.sessionId}`
-                : candidate.nodeId !== LOCAL_NODE_ID
+                : !isLocalCandidate
                   ? `mention-option-${candidate.nodeId}-${candidate.taskId}${candidate.agentId ? `-${candidate.agentId}` : ''}`
                   : `mention-option-${candidate.taskId}`;
           const showNodeBadge = Boolean(
             !candidate.isAll
             && candidate.nodeTag
-            && (candidate.nodeId !== LOCAL_NODE_ID || hasMultipleNodes),
+            && (!isLocalCandidate || hasMultipleNodes),
           );
 
           return (
@@ -960,19 +993,27 @@ export function GroupChatMentionMenu({
               type="button"
               role="option"
               aria-selected={isHighlighted}
+              aria-disabled={isDisabled ? 'true' : undefined}
+              disabled={isDisabled}
               data-testid={optionTestId}
               data-mention-target={candidate.mentionTarget}
               data-candidate-status={candidate.status}
-              onMouseEnter={() => onHighlight(index)}
+              data-node-offline={candidate.isNodeOffline ? 'true' : 'false'}
+              onMouseEnter={() => {
+                if (!isDisabled) onHighlight(index);
+              }}
               onMouseDown={(event) => {
-                // Prevent textarea blur before selection completes.
                 event.preventDefault();
-                onSelect(candidate);
+                if (!isDisabled) {
+                  onSelect(candidate);
+                }
               }}
               className={`flex w-full items-center gap-2.5 rounded-lg px-2 py-1.5 text-left transition-colors ${
-                isHighlighted
-                  ? 'bg-primary/20 text-foreground ring-1 ring-inset ring-primary/40'
-                  : 'text-foreground/85 hover:bg-accent/70'
+                isDisabled
+                  ? 'cursor-not-allowed opacity-55 text-muted-foreground'
+                  : isHighlighted
+                    ? 'bg-primary/20 text-foreground ring-1 ring-inset ring-primary/40'
+                    : 'text-foreground/85 hover:bg-accent/70'
               }`}
             >
               {candidate.isAll ? (
@@ -983,15 +1024,17 @@ export function GroupChatMentionMenu({
                   <Users className="h-3.5 w-3.5" />
                 </span>
               ) : (
-                <PokemonAvatar
-                  taskId={candidate.taskId}
-                  nodeId={candidate.nodeId}
-                  sessionId={candidate.sessionId}
-                  avatarPokemonId={candidate.avatarPokemonId}
-                  label={candidate.displayName}
-                  size="sm"
-                  status={candidate.status}
-                />
+                <span className={candidate.isNodeOffline ? 'shrink-0 grayscale' : 'shrink-0'}>
+                  <PokemonAvatar
+                    taskId={candidate.taskId}
+                    nodeId={candidate.nodeId}
+                    sessionId={candidate.sessionId}
+                    avatarPokemonId={candidate.avatarPokemonId}
+                    label={candidate.displayName}
+                    size="sm"
+                    status={candidate.status}
+                  />
+                </span>
               )}
 
               <div className="min-w-0 flex-1">
@@ -1006,6 +1049,14 @@ export function GroupChatMentionMenu({
                   {candidate.isAll && (
                     <span className="shrink-0 rounded-sm bg-amber-500/15 px-1.5 py-0.5 text-[9px] font-semibold leading-none text-amber-700 dark:text-amber-300">
                       全员
+                    </span>
+                  )}
+                  {candidate.isNodeOffline && (
+                    <span
+                      data-testid={`mention-option-offline-badge-${candidate.key}`}
+                      className="shrink-0 rounded-sm border border-border/75 bg-muted/75 px-1 py-0.5 text-[9px] font-medium leading-none text-muted-foreground"
+                    >
+                      离线
                     </span>
                   )}
                   {!candidate.isAll && candidate.easterEggTitle && (

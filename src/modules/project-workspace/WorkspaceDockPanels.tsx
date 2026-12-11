@@ -19,7 +19,7 @@ import { KanbanBoard, useTasks } from '@/modules/tasks';
 import type { TerminalFileLinkTarget } from '@/modules/shell';
 import WorkspaceErrorBoundary from '@/modules/project-workspace/WorkspaceErrorBoundary';
 import WorkspaceTerminal from '@/modules/project-workspace/WorkspaceTerminal';
-import { formatPlatformBadge, isRemoteNodeId, KANBAN_PANEL_ID, LOCAL_NODE_ID, normalizeNodeId } from '@/shared/nodeRouting';
+import { formatPlatformBadge, isLocalNode, isRemoteNode, KANBAN_PANEL_ID, normalizePeerId } from '@/shared/nodeRouting';
 import type { CodeEditorFile, LLMProvider, Project, ProjectSession, WorkbenchNodeInfo } from '@/shared/types';
 import {
   AppContextMenu,
@@ -101,10 +101,13 @@ export const DockActionsProvider = DockActionsContext.Provider;
 
 /** Dockview content renderer for the single-page unified Workbench panel (Projects wall + Team wall). */
 export function KanbanDockPanel({ api }: IDockviewPanelProps) {
-  const { activeNodeId, setActiveNodeId } = useNodes();
+  const { activeNodeId, selfPeerId, setActiveNodeId } = useNodes();
   const [searchQuery, setSearchQuery] = useState('');
-  const normalizedActiveNodeId = normalizeNodeId(activeNodeId);
-  const activeNodeFilterIds = useMemo(() => [normalizedActiveNodeId], [normalizedActiveNodeId]);
+  const normalizedActiveNodeId = normalizePeerId(activeNodeId, selfPeerId);
+  const activeNodeFilterIds = useMemo(
+    () => (normalizedActiveNodeId ? [normalizedActiveNodeId] : []),
+    [normalizedActiveNodeId],
+  );
 
   return (
     <div
@@ -621,7 +624,7 @@ function PlainShellNodePane({
 /** Dockview content renderer for interactive Agent CLI and plain shell terminals. */
 export function TerminalDockPanel({ api, params }: IDockviewPanelProps<TerminalDockParams>) {
   const { getNodeSnapshot } = useTasks();
-  const { nodes, onlineNodes, isLoading: isNodesLoading } = useNodes();
+  const { nodes, onlineNodes, selfPeerId, isLoading: isNodesLoading } = useNodes();
   // Tracks whether this tab is the visible active panel in its dock group so focus stays scoped.
   const [isActive, setIsActive] = useState(() => api.isActive && api.isVisible);
 
@@ -637,41 +640,50 @@ export function TerminalDockPanel({ api, params }: IDockviewPanelProps<TerminalD
   }, [api]);
 
   const isPlainShell = params.isPlainShell === true;
-  const panelNodeId = normalizeNodeId(params.nodeId);
+  const panelNodeId = normalizePeerId(params.nodeId, selfPeerId);
   const [activeShellNodeId, setActiveShellNodeId] = useState<string>(panelNodeId);
-  const [mountedShellNodes, setMountedShellNodes] = useState<string[]>(() => [panelNodeId]);
+  const [mountedShellNodes, setMountedShellNodes] = useState<string[]>(() => (panelNodeId ? [panelNodeId] : []));
+
+  useEffect(() => {
+    if (!panelNodeId) return;
+    setActiveShellNodeId((prev) => prev || panelNodeId);
+    setMountedShellNodes((prev) => (prev.length > 0 ? prev : [panelNodeId]));
+  }, [panelNodeId]);
 
   const onlineNodeIdSet = useMemo(() => {
     const source = Array.isArray(onlineNodes)
       ? onlineNodes
       : nodes.filter(
-          (node) => node.isLocal || normalizeNodeId(node.id) === LOCAL_NODE_ID || node.status === 'online',
+          (node) => node.isLocal || isLocalNode(node.id, selfPeerId) || node.status === 'online',
         );
-    const ids = new Set<string>([LOCAL_NODE_ID]);
+    const ids = new Set<string>();
+    if (selfPeerId) ids.add(selfPeerId);
     for (const node of source) {
-      if (node.isLocal || normalizeNodeId(node.id) === LOCAL_NODE_ID || node.status === 'online') {
-        ids.add(normalizeNodeId(node.id));
+      if (node.isLocal || isLocalNode(node.id, selfPeerId) || node.status === 'online') {
+        const nid = normalizePeerId(node.id, selfPeerId);
+        if (nid) ids.add(nid);
       }
     }
     return ids;
-  }, [nodes, onlineNodes]);
+  }, [nodes, onlineNodes, selfPeerId]);
 
   useEffect(() => {
-    if (!isPlainShell || isNodesLoading) return;
-    if (!isRemoteNodeId(activeShellNodeId)) return;
+    if (!isPlainShell || isNodesLoading || !selfPeerId) return;
+    if (!isRemoteNode(activeShellNodeId, selfPeerId)) return;
     if (onlineNodeIdSet.has(activeShellNodeId)) return;
-    setActiveShellNodeId(LOCAL_NODE_ID);
+    setActiveShellNodeId(selfPeerId);
     setMountedShellNodes((prev) => {
-      const remaining = prev.filter((nid) => !isRemoteNodeId(nid) || onlineNodeIdSet.has(nid));
-      return remaining.includes(LOCAL_NODE_ID) ? remaining : [LOCAL_NODE_ID, ...remaining];
+      const remaining = prev.filter((nid) => !isRemoteNode(nid, selfPeerId) || onlineNodeIdSet.has(nid));
+      return remaining.includes(selfPeerId) ? remaining : [selfPeerId, ...remaining];
     });
-  }, [activeShellNodeId, isNodesLoading, isPlainShell, onlineNodeIdSet]);
+  }, [activeShellNodeId, isNodesLoading, isPlainShell, onlineNodeIdSet, selfPeerId]);
 
   const handleSwitchShellNode = useCallback((nextNodeId: string) => {
-    const normalized = normalizeNodeId(nextNodeId);
+    const normalized = normalizePeerId(nextNodeId, selfPeerId);
+    if (!normalized) return;
     setActiveShellNodeId(normalized);
     setMountedShellNodes((prev) => (prev.includes(normalized) ? prev : [...prev, normalized]));
-  }, []);
+  }, [selfPeerId]);
 
   const shellProjectsByNode = useMemo(() => {
     const map = new Map<string, Project>();
@@ -683,11 +695,11 @@ export function TerminalDockPanel({ api, params }: IDockviewPanelProps<TerminalD
       }
       const snapshot = getNodeSnapshot?.(nid);
       const root = snapshot?.workbenchRoot?.trim() || '';
-      const nodeInfo = nodes.find((node) => normalizeNodeId(node.id) === nid);
+      const nodeInfo = nodes.find((node) => normalizePeerId(node.id, selfPeerId) === nid);
       const displayName =
         nodeInfo?.displayName?.trim()
         || nodeInfo?.name?.trim()
-        || (isRemoteNodeId(nid) ? nid : '本机');
+        || (isRemoteNode(nid, selfPeerId) ? nid : '本机');
       map.set(nid, {
         projectId: snapshot?.workbenchProjectId || `workbench-${nid}`,
         displayName,
@@ -696,7 +708,7 @@ export function TerminalDockPanel({ api, params }: IDockviewPanelProps<TerminalD
       });
     }
     return map;
-  }, [getNodeSnapshot, isPlainShell, mountedShellNodes, nodes, panelNodeId, params.project]);
+  }, [getNodeSnapshot, isPlainShell, mountedShellNodes, nodes, panelNodeId, params.project, selfPeerId]);
 
   const handleSessionIdentified = useCallback(
     (sessionId: string, provider: string) => {
@@ -763,6 +775,7 @@ export function TerminalDockPanel({ api, params }: IDockviewPanelProps<TerminalD
           <NodePillSwitcher
             selectedNodeId={activeShellNodeId}
             onSelectNode={handleSwitchShellNode}
+            onlineOnly
             ariaLabel="终端机器切换"
             containerTestId="shell-node-switcher"
             testIdPrefix="shell-node-filter"
@@ -875,7 +888,7 @@ export function FileDockPanel({ api, params }: IDockviewPanelProps<FileDockParam
       const detail = (event as CustomEvent<WorkbenchFileRenamedDetail | undefined>).detail;
       if (!detail?.oldPath || !detail?.newPath) return;
       const currentFile = activeFileRef.current;
-      if (normalizeNodeId(detail.nodeId) !== normalizeNodeId(currentFile.nodeId ?? params.nodeId)) return;
+      if (normalizePeerId(detail.nodeId) !== normalizePeerId(currentFile.nodeId ?? params.nodeId)) return;
       const nextPath = remapDockFilePath(
         currentFile.path,
         detail.oldPath,

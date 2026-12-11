@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Check, Crown } from 'lucide-react';
 
 import { useAgentsOptional } from '@/modules/agents/AgentsContext';
@@ -13,7 +13,7 @@ import { useNodes } from '@/modules/nodes';
 import { api, readApiJson } from '@/shared/api';
 import { useBusySessionIdSetOptional } from '@/shared/context/SessionProtectionContext';
 import { matchesAnyFuzzyField } from '@/shared/fuzzySearch';
-import { formatPlatformBadge, isRemoteNodeId, normalizeNodeId } from '@/shared/nodeRouting';
+import { formatPlatformBadge, isRemoteNode, normalizePeerId } from '@/shared/nodeRouting';
 import type { GroupChannelSummary } from '@/shared/types';
 import { PixelChatIcon, PixelCloseIcon, PixelPlusIcon, PixelSearchIcon } from '@/shared/ui';
 
@@ -38,7 +38,16 @@ export default function ProjectMembersPopover({
 }: ProjectMembersPopoverProps) {
   const agentsCtx = useAgentsOptional();
   const groupChat = useGroupChatOptional();
-  const { nodes } = useNodes();
+  const { nodes, selfPeerId, isNodeOffline: contextIsNodeOffline } = useNodes();
+  const isNodeOffline = useCallback(
+    (targetId?: string | null): boolean => {
+      if (typeof contextIsNodeOffline === 'function') return contextIsNodeOffline(targetId);
+      const norm = normalizePeerId(targetId, selfPeerId);
+      const matched = nodes.find((n) => normalizePeerId(n.id, selfPeerId) === norm);
+      return Boolean(matched && !matched.isLocal && matched.status !== 'online');
+    },
+    [contextIsNodeOffline, nodes, selfPeerId],
+  );
   const busySessionIds = useBusySessionIdSetOptional();
   const [filterQuery, setFilterQuery] = useState('');
   const [busyAgentId, setBusyAgentId] = useState<string | null>(null);
@@ -81,10 +90,10 @@ export default function ProjectMembersPopover({
   const boundByAgentKey = useMemo(() => {
     const map = new Map<string, ProjectMemberRole>();
     for (const member of boundMembers) {
-      map.set(`${normalizeNodeId(member.agentNodeId)}:${member.agentId}`, member.memberRole);
+      map.set(`${normalizePeerId(member.agentNodeId, selfPeerId)}:${member.agentId}`, member.memberRole);
     }
     return map;
-  }, [boundMembers]);
+  }, [boundMembers, selfPeerId]);
 
   const activeAgents = useMemo(
     () => (agentsCtx?.agents ?? []).filter((agent) => agent.status !== 'archived'),
@@ -105,7 +114,8 @@ export default function ProjectMembersPopover({
 
   const handleToggleMember = async (agent: AgentRecord) => {
     if (!agentsCtx || busyAgentId) return;
-    const key = `${normalizeNodeId(agent.nodeId)}:${agent.id}`;
+    const normalizedAgentNode = normalizePeerId(agent.nodeId, selfPeerId);
+    const key = `${normalizedAgentNode}:${agent.id}`;
     const isBound = boundByAgentKey.has(key);
     setBusyAgentId(agent.id);
     setActionError(null);
@@ -115,7 +125,7 @@ export default function ProjectMembersPopover({
       } else {
         await agentsCtx.addProjectMember(
           projectId,
-          { agentId: agent.id, agentNodeId: normalizeNodeId(agent.nodeId), memberRole: 'member' },
+          { agentId: agent.id, agentNodeId: normalizedAgentNode, memberRole: 'member' },
           projectNodeId,
         );
       }
@@ -134,7 +144,7 @@ export default function ProjectMembersPopover({
     try {
       await agentsCtx.addProjectMember(
         projectId,
-        { agentId: agent.id, agentNodeId: normalizeNodeId(agent.nodeId), memberRole: nextRole },
+        { agentId: agent.id, agentNodeId: normalizePeerId(agent.nodeId, selfPeerId), memberRole: nextRole },
         projectNodeId,
       );
     } catch (err) {
@@ -149,10 +159,10 @@ export default function ProjectMembersPopover({
     setOpeningGroupChat(true);
     setActionError(null);
     try {
-      const normalizedNode = normalizeNodeId(projectNodeId);
+      const normalizedNode = normalizePeerId(projectNodeId, selfPeerId);
       const response = await api.tasks.openProjectGroupChat(
         projectId,
-        isRemoteNodeId(normalizedNode) ? normalizedNode : undefined,
+        isRemoteNode(normalizedNode, selfPeerId) ? normalizedNode : undefined,
       );
       const payload = await readApiJson<{ ok?: boolean; channel?: GroupChannelSummary }>(response);
       const channelId = payload.channel?.id?.trim();
@@ -213,13 +223,15 @@ export default function ProjectMembersPopover({
           </div>
         ) : (
           filteredAgents.map((agent) => {
-            const key = `${normalizeNodeId(agent.nodeId)}:${agent.id}`;
+            const normalizedAgentNode = normalizePeerId(agent.nodeId, selfPeerId);
+            const key = `${normalizedAgentNode}:${agent.id}`;
             const currentRole = boundByAgentKey.get(key);
             const isBound = currentRole !== undefined;
             const isPm = currentRole === 'pm';
             const spec = resolveAgentPokemonSpec(agent);
-            const liveStatus = resolveAgentLiveStatus(agent, busySessionIds);
-            const isRemote = isRemoteNodeId(agent.nodeId);
+            const isAgentOffline = isNodeOffline(normalizedAgentNode);
+            const liveStatus = isAgentOffline ? 'offline' : resolveAgentLiveStatus(agent, busySessionIds);
+            const isRemote = isRemoteNode(normalizedAgentNode, selfPeerId);
 
             return (
               <div
@@ -244,21 +256,28 @@ export default function ProjectMembersPopover({
                   >
                     {isBound && <Check className="h-2.5 w-2.5" />}
                   </span>
-                  <PokemonAvatar
-                    spec={spec}
-                    label={agent.name}
-                    size="xs"
-                    status={liveStatus}
-                  />
+                  <span className={isAgentOffline ? 'shrink-0 grayscale opacity-65' : 'shrink-0'}>
+                    <PokemonAvatar
+                      spec={spec}
+                      label={agent.name}
+                      size="xs"
+                      status={liveStatus}
+                    />
+                  </span>
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-1">
                       <span className="truncate text-xs font-medium text-foreground">{agent.name}</span>
                       {isRemote && (
                         <span className="font-pixel shrink-0 rounded-[2px] border border-border/60 bg-muted/60 px-1 text-[8px] text-muted-foreground">
                           {formatPlatformBadge(
-                            nodes.find((n) => normalizeNodeId(n.id) === normalizeNodeId(agent.nodeId))?.platform,
+                            nodes.find((n) => normalizePeerId(n.id, selfPeerId) === normalizedAgentNode)?.platform,
                             isRemote,
                           )}
+                        </span>
+                      )}
+                      {isAgentOffline && (
+                        <span className="shrink-0 rounded-[2px] border border-border/60 bg-muted/60 px-1 text-[9px] text-muted-foreground">
+                          离线
                         </span>
                       )}
                     </div>

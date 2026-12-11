@@ -7,10 +7,14 @@ import {
 } from '@/modules/group-chat/channelDisplay';
 import { GroupChannelAvatar } from '@/modules/group-chat/GroupChatAvatar';
 import type { OpenMessageTerminalTarget } from '@/modules/group-chat/GroupChatMessageCard';
-import { resolveNodeMachineBadge } from '@/modules/group-chat/structuredMentions';
+import {
+  buildOfflineRemoteNodeIdSet,
+  isRemoteNodeOffline,
+  resolveNodeMachineBadge,
+} from '@/modules/group-chat/structuredMentions';
 import { FeishuChannelSyncButton } from '@/modules/im-bridge';
 import { SessionInlineRenameControl, TaskContextQuickActions } from '@/modules/tasks';
-import { COORDINATOR_TASK_ID, LOCAL_NODE_ID, normalizeNodeId } from '@/shared/nodeRouting';
+import { COORDINATOR_TASK_ID, getCurrentSelfPeerId, isLocalNode, normalizePeerId } from '@/shared/nodeRouting';
 import type {
   GroupChannelParticipant,
   GroupChannelSummary,
@@ -72,6 +76,7 @@ export type GroupChatHeaderProps = {
   agentParticipants: readonly GroupChannelParticipant[];
   isProjectGroup: boolean;
   isArchivedProjectGroup: boolean;
+  isOwnerOffline?: boolean;
   isGroupChannel: boolean;
   isTransparentAgentDm: boolean;
   isActiveDmPinned: boolean;
@@ -106,6 +111,7 @@ export function GroupChatHeader({
   agentParticipants,
   isProjectGroup,
   isArchivedProjectGroup,
+  isOwnerOffline = false,
   isGroupChannel,
   isTransparentAgentDm,
   isActiveDmPinned,
@@ -127,17 +133,29 @@ export function GroupChatHeader({
   onOpenMessageTerminal,
 }: GroupChatHeaderProps) {
   const dmPeer = !isGroupChannel ? (channelDisplay.focusAgent ?? channelDisplay.primaryAgent) : null;
-  const dmPeerNodeId = dmPeer ? normalizeNodeId(dmPeer.nodeId) : null;
+  const dmPeerNodeId = dmPeer ? normalizePeerId(dmPeer.nodeId) : null;
   const dmPeerIsOwner = Boolean(dmPeer && (dmPeer.kind === 'owner' || dmPeer.taskId === COORDINATOR_TASK_ID));
+  const offlineRemoteNodeIds = buildOfflineRemoteNodeIdSet(nodes);
+  const isParticipantNodeOffline = (rawNodeId?: string | null): boolean => {
+    const normalized = normalizePeerId(rawNodeId);
+    if (isLocalNode(normalized)) return false;
+    if (isRemoteNodeOffline(normalized, offlineRemoteNodeIds)) return true;
+    if (!isOwnerOffline) return false;
+    const explicitlyReachable = nodes.some(
+      (entry) => normalizePeerId(entry.nodeId) === normalized && entry.reachable !== false,
+    );
+    return !explicitlyReachable;
+  };
+  const isAvatarEditLocked = isProjectGroup && (isOwnerOffline || isArchivedProjectGroup);
   const hasMultipleNodes = nodes.length > 1
-    || new Set(members.map((member) => normalizeNodeId(member.nodeId))).size > 1;
+    || new Set(members.map((member) => normalizePeerId(member.nodeId))).size > 1;
   const dmHeaderNodeBadge = dmPeer && dmPeerNodeId
     ? resolveNodeMachineBadge(dmPeerNodeId, dmPeer.nodeName, nodes)
     : null;
   const showDmHeaderNodeBadge = Boolean(
     dmHeaderNodeBadge
     && dmPeerNodeId
-    && (dmPeerNodeId !== LOCAL_NODE_ID || (dmPeerIsOwner && hasMultipleNodes)),
+    && (!isLocalNode(dmPeerNodeId) || (dmPeerIsOwner && hasMultipleNodes)),
   );
 
   return (
@@ -163,10 +181,22 @@ export function GroupChatHeader({
           <button
             type="button"
             data-testid="project-group-avatar-trigger"
-            title={isProjectGroup ? '点击更换项目群头像' : '点击更换群头像'}
+            disabled={isAvatarEditLocked}
+            title={
+              isAvatarEditLocked
+                ? isOwnerOffline
+                  ? '所属节点当前离线，仅支持只读查看'
+                  : '已结项项目群仅支持只读查看'
+                : isProjectGroup
+                  ? '点击更换项目群头像'
+                  : '点击更换群头像'
+            }
             aria-label={isProjectGroup ? '更换项目群头像' : '更换群头像'}
-            onClick={onOpenProjectAvatarPicker}
-            className="inline-flex shrink-0 cursor-pointer items-center justify-center rounded-md p-0.5 transition-transform hover:scale-105 hover:bg-accent/70 focus:outline-none focus-visible:ring-2 focus-visible:ring-primary/50"
+            onClick={() => {
+              if (isAvatarEditLocked) return;
+              onOpenProjectAvatarPicker();
+            }}
+            className="inline-flex shrink-0 cursor-pointer items-center justify-center rounded-md p-0.5 transition-transform hover:scale-105 hover:bg-accent/70 focus:outline-none focus-visible:ring-2 focus-visible:ring-primary/50 disabled:cursor-not-allowed disabled:opacity-65 disabled:hover:scale-100 disabled:hover:bg-transparent"
           >
             <GroupChannelAvatar
               channel={activeChannel}
@@ -174,7 +204,7 @@ export function GroupChatHeader({
               agentAvatarIndex={agentAvatarIndex}
               busyChannelByMember={busyChannelByMember}
               size="sm"
-              dimmed={isArchivedProjectGroup}
+              dimmed={isArchivedProjectGroup || isOwnerOffline}
             />
           </button>
         ) : (
@@ -203,25 +233,39 @@ export function GroupChatHeader({
                     {' · '}
                   </span>
                 )}
-                <SessionInlineRenameControl
-                  taskId={primaryDmTarget.taskId}
-                  nodeId={primaryDmTarget.nodeId}
-                  sessionId={primaryDmTarget.sessionId}
-                  provider={primaryDmTarget.provider}
-                  currentLabel={
-                    primaryDmTarget.isOwner
-                    && !primaryDmTarget.hasAuthoritativeName
-                    && /^星期五\s*[·-]/.test(primaryDmTarget.sessionLabel.trim())
+                {isOwnerOffline ? (
+                  <span
+                    data-testid="chat-header-session-rename-readonly"
+                    title="所属节点当前离线，暂不支持重命名会话"
+                    className="truncate px-0.5 py-0 text-[13px] font-semibold text-foreground/85"
+                  >
+                    {primaryDmTarget.isOwner
+                      && !primaryDmTarget.hasAuthoritativeName
+                      && /^星期五\s*[·-]/.test(primaryDmTarget.sessionLabel.trim())
                       ? formatOwnerDisplayName(primaryDmTarget.sessionLabel)
-                      : primaryDmTarget.sessionLabel
-                  }
-                  hasExplicitLabel={primaryDmTarget.hasExplicitLabel}
-                  fallbackTitle={primaryDmTarget.sessionId.slice(0, 12)}
-                  testIdPrefix="chat-header-session-rename"
-                  triggerClassName="px-0.5 py-0 text-[13px] font-semibold text-foreground hover:bg-accent/70"
-                  inputClassName="h-5 w-36 max-w-[180px] text-xs font-normal"
-                  onRenamed={onRefreshMembersAndChannels}
-                />
+                      : primaryDmTarget.sessionLabel}
+                  </span>
+                ) : (
+                  <SessionInlineRenameControl
+                    taskId={primaryDmTarget.taskId}
+                    nodeId={primaryDmTarget.nodeId}
+                    sessionId={primaryDmTarget.sessionId}
+                    provider={primaryDmTarget.provider}
+                    currentLabel={
+                      primaryDmTarget.isOwner
+                      && !primaryDmTarget.hasAuthoritativeName
+                      && /^星期五\s*[·-]/.test(primaryDmTarget.sessionLabel.trim())
+                        ? formatOwnerDisplayName(primaryDmTarget.sessionLabel)
+                        : primaryDmTarget.sessionLabel
+                    }
+                    hasExplicitLabel={primaryDmTarget.hasExplicitLabel}
+                    fallbackTitle={primaryDmTarget.sessionId.slice(0, 12)}
+                    testIdPrefix="chat-header-session-rename"
+                    triggerClassName="px-0.5 py-0 text-[13px] font-semibold text-foreground hover:bg-accent/70"
+                    inputClassName="h-5 w-36 max-w-[180px] text-xs font-normal"
+                    onRenamed={onRefreshMembersAndChannels}
+                  />
+                )}
               </h2>
             ) : (
               <h2
@@ -237,6 +281,14 @@ export function GroupChatHeader({
                 className="font-pixel shrink-0 rounded-sm bg-muted px-1.5 py-0.5 text-[8px] font-medium leading-none text-muted-foreground"
               >
                 {dmHeaderNodeBadge}
+              </span>
+            )}
+            {isOwnerOffline && (
+              <span
+                data-testid="chat-header-offline-badge"
+                className="shrink-0 rounded-[2px] border border-border/80 bg-muted/85 px-1.5 py-0.5 text-[10px] font-medium leading-none text-muted-foreground"
+              >
+                离线只读
               </span>
             )}
             {isArchivedProjectGroup && (
@@ -278,7 +330,9 @@ export function GroupChatHeader({
           >
             <button
               type="button"
-              onClick={() =>
+              disabled={isOwnerOffline}
+              onClick={() => {
+                if (isOwnerOffline) return;
                 onToggleRepoDrawer(
                   dmPersonalContext.isRemote
                     ? {
@@ -290,10 +344,10 @@ export function GroupChatHeader({
                         name: dmPersonalContext.label,
                         path: dmPersonalContext.workspaceDir,
                       },
-                )
-              }
-              title={`打开个人目录：${dmPersonalContext.workspaceDir}`}
-              className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 font-mono text-[10px] transition-colors ${
+                );
+              }}
+              title={isOwnerOffline ? '所属节点当前离线，暂不可访问目录' : `打开个人目录：${dmPersonalContext.workspaceDir}`}
+              className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 font-mono text-[10px] transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${
                 isDmPersonalDirActive
                   ? 'border-primary bg-primary/15 text-primary'
                   : 'border-border/80 bg-card text-muted-foreground hover:border-primary/50 hover:text-foreground'
@@ -304,24 +358,28 @@ export function GroupChatHeader({
             </button>
             <button
               type="button"
+              disabled={isOwnerOffline}
               onClick={() => {
+                if (isOwnerOffline) return;
                 const agentsPath = `${dmPersonalContext.cleanWorkspaceDir}/AGENTS.md`;
-                onOpenTaskFile(agentsPath, dmPersonalContext.nodeId || LOCAL_NODE_ID);
+                onOpenTaskFile(agentsPath, dmPersonalContext.nodeId || getCurrentSelfPeerId());
               }}
-              title={`${dmPersonalContext.cleanWorkspaceDir}/AGENTS.md`}
-              className="inline-flex items-center gap-1 rounded border border-border/80 bg-card px-1.5 py-0.5 text-[10px] text-muted-foreground transition-colors hover:border-primary/50 hover:text-foreground"
+              title={isOwnerOffline ? '所属节点当前离线，暂不可读取远端文档' : `${dmPersonalContext.cleanWorkspaceDir}/AGENTS.md`}
+              className="inline-flex items-center gap-1 rounded border border-border/80 bg-card px-1.5 py-0.5 text-[10px] text-muted-foreground transition-colors hover:border-primary/50 hover:text-foreground disabled:cursor-not-allowed disabled:opacity-45"
             >
               <FileText className="h-2.5 w-2.5 shrink-0" />
               AGENTS.md
             </button>
             <button
               type="button"
+              disabled={isOwnerOffline}
               onClick={() => {
+                if (isOwnerOffline) return;
                 const memoryPath = `${dmPersonalContext.cleanWorkspaceDir}/memory.md`;
-                onOpenTaskFile(memoryPath, dmPersonalContext.nodeId || LOCAL_NODE_ID);
+                onOpenTaskFile(memoryPath, dmPersonalContext.nodeId || getCurrentSelfPeerId());
               }}
-              title={`${dmPersonalContext.cleanWorkspaceDir}/memory.md`}
-              className="inline-flex items-center gap-1 rounded border border-border/80 bg-card px-1.5 py-0.5 text-[10px] text-muted-foreground transition-colors hover:border-primary/50 hover:text-foreground"
+              title={isOwnerOffline ? '所属节点当前离线，暂不可读取远端文档' : `${dmPersonalContext.cleanWorkspaceDir}/memory.md`}
+              className="inline-flex items-center gap-1 rounded border border-border/80 bg-card px-1.5 py-0.5 text-[10px] text-muted-foreground transition-colors hover:border-primary/50 hover:text-foreground disabled:cursor-not-allowed disabled:opacity-45"
             >
               <FileText className="h-2.5 w-2.5 shrink-0" />
               memory
@@ -375,18 +433,20 @@ export function GroupChatHeader({
               <button
                 type="button"
                 data-testid="chat-header-open-terminal"
-                title={`打开 ${channelDisplay.title} 终端 CLI`}
+                disabled={isOwnerOffline}
+                title={isOwnerOffline ? '所属节点当前离线，暂不可打开终端' : `打开 ${channelDisplay.title} 终端 CLI`}
                 aria-label={`打开 ${channelDisplay.title} 终端 CLI`}
-                onClick={() =>
+                onClick={() => {
+                  if (isOwnerOffline) return;
                   onOpenMessageTerminal({
                     taskId: soleTaskId,
-                    nodeId: sole.nodeId || LOCAL_NODE_ID,
+                    nodeId: sole.nodeId || getCurrentSelfPeerId(),
                     agentId: soleAgentId,
                     sessionId: sole.sessionId ?? null,
                     label: sole.sessionLabel || sole.label || channelDisplay.title,
-                  })
-                }
-                className="inline-flex h-7 shrink-0 items-center gap-1 rounded-md border border-border/65 bg-card/80 px-2 text-[11px] font-medium text-muted-foreground transition-colors hover:border-border hover:bg-accent hover:text-foreground"
+                  });
+                }}
+                className="inline-flex h-7 shrink-0 items-center gap-1 rounded-md border border-border/65 bg-card/80 px-2 text-[11px] font-medium text-muted-foreground transition-colors hover:border-border hover:bg-accent hover:text-foreground disabled:cursor-not-allowed disabled:opacity-45"
               >
                 <PixelTerminalIcon className="h-3.5 w-3.5 shrink-0" />
                 <span>终端</span>
@@ -405,23 +465,31 @@ export function GroupChatHeader({
                   const shortLabel = isOwnerParticipant
                     ? formatOwnerDisplayName(participant.sessionLabel)
                     : participant.sessionLabel?.trim() || participant.taskTitle?.trim() || participant.label || participantTaskId;
+                  const participantNodeId = participant.nodeId || getCurrentSelfPeerId();
+                  const participantOffline = isParticipantNodeOffline(participantNodeId);
                   return (
                     <button
                       key={participant.key}
                       type="button"
+                      disabled={participantOffline}
                       data-testid={`chat-header-open-terminal-${participantTaskId}-${participant.sessionId || 'task'}`}
-                      title={`打开 ${shortLabel} 终端 CLI`}
+                      title={
+                        participantOffline
+                          ? `${shortLabel} 所属节点当前离线，暂不可打开终端`
+                          : `打开 ${shortLabel} 终端 CLI`
+                      }
                       aria-label={`打开 ${shortLabel} 终端 CLI`}
-                      onClick={() =>
+                      onClick={() => {
+                        if (participantOffline) return;
                         onOpenMessageTerminal({
                           taskId: participantTaskId,
-                          nodeId: participant.nodeId || LOCAL_NODE_ID,
+                          nodeId: participantNodeId,
                           agentId: participantAgentId,
                           sessionId: participant.sessionId ?? null,
                           label: shortLabel,
-                        })
-                      }
-                      className="inline-flex h-7 max-w-[132px] shrink-0 items-center gap-1 rounded-md border border-border/65 bg-card/80 px-2 text-[11px] font-medium text-muted-foreground transition-colors hover:border-border hover:bg-accent hover:text-foreground"
+                        });
+                      }}
+                      className="inline-flex h-7 max-w-[132px] shrink-0 items-center gap-1 rounded-md border border-border/65 bg-card/80 px-2 text-[11px] font-medium text-muted-foreground transition-colors hover:border-border hover:bg-accent hover:text-foreground disabled:cursor-not-allowed disabled:opacity-45"
                     >
                       <PixelTerminalIcon className="h-3 w-3 shrink-0" />
                       <span className="truncate">{shortLabel}</span>

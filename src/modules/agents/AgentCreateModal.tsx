@@ -18,9 +18,9 @@ import { useTasks, type NodeTaskSnapshot } from '@/modules/tasks';
 import { api } from '@/shared/api';
 import {
   formatPlatformBadge,
-  isRemoteNodeId,
-  LOCAL_NODE_ID,
-  normalizeNodeId,
+  isLocalNode,
+  isRemoteNode,
+  normalizePeerId,
 } from '@/shared/nodeRouting';
 import type { LLMProvider } from '@/shared/types';
 import {
@@ -117,7 +117,7 @@ export default function AgentCreateModal({
   onCreated,
 }: AgentCreateModalProps) {
   const agentsCtx = useAgentsOptional();
-  const { nodes, activeNodeId } = useNodes();
+  const { nodes, activeNodeId, selfPeerId } = useNodes();
   const tasksCtx = useTasks() as ReturnType<typeof useTasks> & {
     snapshotsByNode?: Record<string, NodeTaskSnapshot>;
   };
@@ -125,13 +125,14 @@ export default function AgentCreateModal({
 
   const onlineNodes = useMemo(() => {
     const filtered = nodes.filter((node) =>
-      Boolean(node.isLocal || normalizeNodeId(node.id) === LOCAL_NODE_ID || node.status === 'online'),
+      Boolean(node.isLocal || isLocalNode(node.id, selfPeerId) || node.status === 'online'),
     );
     return filtered.length > 0 ? filtered : nodes;
-  }, [nodes]);
+  }, [nodes, selfPeerId]);
 
-  const initialNodeId = normalizeNodeId(
-    defaultNodeId ?? defaultProjectNodeId ?? activeNodeId ?? LOCAL_NODE_ID,
+  const initialNodeId = normalizePeerId(
+    defaultNodeId ?? defaultProjectNodeId ?? activeNodeId ?? selfPeerId,
+    selfPeerId,
   );
 
   const [name, setName] = useState('');
@@ -156,7 +157,7 @@ export default function AgentCreateModal({
   const templatesProbeSeqRef = useRef(0);
   const [selectedProjects, setSelectedProjects] = useState<Record<string, SelectedProjectEntry>>(() => {
     if (!defaultProjectId) return {};
-    const projectNodeId = normalizeNodeId(defaultProjectNodeId ?? activeNodeId ?? LOCAL_NODE_ID);
+    const projectNodeId = normalizePeerId(defaultProjectNodeId ?? activeNodeId ?? selfPeerId, selfPeerId);
     const key = `${projectNodeId}:${defaultProjectId}`;
     return {
       [key]: {
@@ -172,28 +173,36 @@ export default function AgentCreateModal({
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
   const effectiveHostNodeId = useMemo(() => {
-    const normalized = normalizeNodeId(hostNodeId);
+    const normalized = normalizePeerId(hostNodeId, selfPeerId);
     if (onlineNodes.length === 0) return normalized;
-    if (onlineNodes.some((node) => normalizeNodeId(node.id) === normalized)) {
+    if (onlineNodes.some((node) => normalizePeerId(node.id, selfPeerId) === normalized)) {
       return normalized;
     }
-    const localNode = onlineNodes.find((node) => node.isLocal || normalizeNodeId(node.id) === LOCAL_NODE_ID);
-    return normalizeNodeId(localNode?.id ?? onlineNodes[0]?.id ?? LOCAL_NODE_ID);
-  }, [hostNodeId, onlineNodes]);
+    const localNode = onlineNodes.find((node) => node.isLocal || isLocalNode(node.id, selfPeerId));
+    return normalizePeerId(localNode?.id ?? onlineNodes[0]?.id ?? selfPeerId, selfPeerId);
+  }, [hostNodeId, onlineNodes, selfPeerId]);
 
   const roleTemplates = useMemo(() => {
-    if (isRemoteNodeId(effectiveHostNodeId) && remoteTemplatesState?.nodeId === effectiveHostNodeId) {
+    if (
+      isRemoteNode(effectiveHostNodeId, selfPeerId)
+      && remoteTemplatesState !== null
+      && remoteTemplatesState.nodeId === effectiveHostNodeId
+    ) {
       return remoteTemplatesState.roleTemplates;
     }
     return agentsCtx?.roleTemplates ?? [];
-  }, [agentsCtx?.roleTemplates, effectiveHostNodeId, remoteTemplatesState]);
+  }, [agentsCtx?.roleTemplates, effectiveHostNodeId, remoteTemplatesState, selfPeerId]);
 
   const globalTemplate = useMemo(() => {
-    if (isRemoteNodeId(effectiveHostNodeId) && remoteTemplatesState?.nodeId === effectiveHostNodeId) {
+    if (
+      isRemoteNode(effectiveHostNodeId, selfPeerId)
+      && remoteTemplatesState !== null
+      && remoteTemplatesState.nodeId === effectiveHostNodeId
+    ) {
       return remoteTemplatesState.globalTemplate;
     }
     return agentsCtx?.globalTemplate ?? null;
-  }, [agentsCtx?.globalTemplate, effectiveHostNodeId, remoteTemplatesState]);
+  }, [agentsCtx?.globalTemplate, effectiveHostNodeId, remoteTemplatesState, selfPeerId]);
 
   const availableRoleOptions = useMemo(() => {
     const ordered: string[] = [];
@@ -263,7 +272,7 @@ export default function AgentCreateModal({
     let cancelled = false;
     setProviderInstalledMap(null);
 
-    const targetNode = normalizeNodeId(effectiveHostNodeId);
+    const targetNode = normalizePeerId(effectiveHostNodeId, selfPeerId);
     void (async () => {
       try {
         const response = await api.agents.availableProviders?.(targetNode);
@@ -298,13 +307,13 @@ export default function AgentCreateModal({
     return () => {
       cancelled = true;
     };
-  }, [effectiveHostNodeId, open]);
+  }, [effectiveHostNodeId, open, selfPeerId]);
 
   // Fetch templates for the selected remote host node so role options & AGENTS.md preview match that node.
   useEffect(() => {
     if (!open) return;
-    const targetNode = normalizeNodeId(effectiveHostNodeId);
-    if (!isRemoteNodeId(targetNode)) return;
+    const targetNode = normalizePeerId(effectiveHostNodeId, selfPeerId);
+    if (!isRemoteNode(targetNode, selfPeerId)) return;
     const seq = ++templatesProbeSeqRef.current;
     let cancelled = false;
 
@@ -328,7 +337,7 @@ export default function AgentCreateModal({
     return () => {
       cancelled = true;
     };
-  }, [effectiveHostNodeId, open]);
+  }, [effectiveHostNodeId, open, selfPeerId]);
 
   const activeProjects = useMemo(() => {
     const items: Array<{
@@ -345,8 +354,8 @@ export default function AgentCreateModal({
       nodeTasks: readonly { id: string; parentId?: string | null; status?: string; title: string }[],
       platform?: string,
     ) => {
-      const normNode = normalizeNodeId(nodeId);
-      const remote = isRemoteNodeId(normNode);
+      const normNode = normalizePeerId(nodeId, selfPeerId);
+      const remote = isRemoteNode(normNode, selfPeerId);
       const badge = onlineNodes.length > 1 ? formatPlatformBadge(platform, remote) : null;
       for (const task of nodeTasks) {
         if (task.id === '_friday' || task.parentId || task.status === 'archived') continue;
@@ -364,16 +373,16 @@ export default function AgentCreateModal({
       }
     };
 
-    const normActive = normalizeNodeId(activeNodeId);
+    const normActive = normalizePeerId(activeNodeId, selfPeerId);
     const orderedOnlineNodes = [...onlineNodes].sort((a, b) => {
-      const aLocal = a.isLocal || normalizeNodeId(a.id) === LOCAL_NODE_ID;
-      const bLocal = b.isLocal || normalizeNodeId(b.id) === LOCAL_NODE_ID;
+      const aLocal = a.isLocal || isLocalNode(a.id, selfPeerId);
+      const bLocal = b.isLocal || isLocalNode(b.id, selfPeerId);
       if (aLocal !== bLocal) return aLocal ? -1 : 1;
       return (a.displayName || a.id).localeCompare(b.displayName || b.id, 'zh-CN');
     });
 
     for (const node of orderedOnlineNodes) {
-      const nid = normalizeNodeId(node.id);
+      const nid = normalizePeerId(node.id, selfPeerId);
       const snap = snapshotsByNode?.[nid] ?? getNodeSnapshot?.(nid);
       if (snap && Array.isArray(snap.tasks) && snap.tasks.length > 0) {
         pushNodeTasks(nid, snap.tasks, node.platform);
@@ -383,17 +392,17 @@ export default function AgentCreateModal({
     }
 
     if (items.length === 0 && Array.isArray(tasks) && tasks.length > 0) {
-      const activeInfo = onlineNodes.find((n) => normalizeNodeId(n.id) === normActive);
+      const activeInfo = onlineNodes.find((n) => normalizePeerId(n.id, selfPeerId) === normActive);
       pushNodeTasks(normActive, tasks, activeInfo?.platform);
     }
 
     return items;
-  }, [activeNodeId, getNodeSnapshot, onlineNodes, snapshotsByNode, tasks]);
+  }, [activeNodeId, getNodeSnapshot, onlineNodes, selfPeerId, snapshotsByNode, tasks]);
 
   if (!open) return null;
 
   const toggleProjectBinding = (projectId: string, projectNodeId: string) => {
-    const normalizedProjNode = normalizeNodeId(projectNodeId);
+    const normalizedProjNode = normalizePeerId(projectNodeId, selfPeerId);
     const key = `${normalizedProjNode}:${projectId}`;
     setSelectedProjects((prev) => {
       if (prev[key]) {

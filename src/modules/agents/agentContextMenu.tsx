@@ -59,8 +59,9 @@ export function buildAgentContextMenuItems(
     return [
       {
         id: 'edit-agent',
-        label: '查看 / 编辑员工信息',
+        label: isOffline ? '查看员工信息（离线只读）' : '查看 / 编辑员工信息',
         icon: <Pencil className="h-3.5 w-3.5" />,
+        disabled: isOffline,
         onSelect: () => options.onEditAgent(agent),
       },
       {
@@ -95,9 +96,8 @@ export function buildAgentContextMenuItems(
   if (options.canStartDm !== false && options.onStartDm) {
     items.push({
       id: 'start-dm',
-      label: '发起私聊',
+      label: isOffline ? '查看私聊历史（离线只读）' : '发起私聊',
       icon: <MessageCircle className="h-3.5 w-3.5" />,
-      disabled: isOffline,
       onSelect: () => options.onStartDm?.(agent),
     });
   }
@@ -106,8 +106,9 @@ export function buildAgentContextMenuItems(
     { type: 'separator', id: 'sep-agent-info' },
     {
       id: 'edit-agent',
-      label: '查看 / 编辑员工信息',
+      label: isOffline ? '编辑员工信息（离线不可用）' : '查看 / 编辑员工信息',
       icon: <Pencil className="h-3.5 w-3.5" />,
+      disabled: isOffline,
       onSelect: () => options.onEditAgent(agent),
     },
     {

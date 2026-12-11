@@ -194,7 +194,7 @@ const TEST_CHANNELS: GroupChannelSummary[] = [
     participants: [],
     createdAt: '2026-12-09T00:00:00.000Z',
     updatedAt: '2026-12-09T00:00:00.000Z',
-    lastMessageId: 0,
+    lastMessageSortKey: null,
     lastMessagePreview: null,
     lastMessageAt: null,
     lastSenderName: null,
@@ -207,7 +207,7 @@ const TEST_CHANNELS: GroupChannelSummary[] = [
     projectId: 'proj-ml',
     projectNodeId: 'node-linux',
     participants: [
-      { key: 'user:local', kind: 'user', nodeId: 'local', label: '老板' },
+      { key: 'user:global', kind: 'user', nodeId: 'local', label: '老板' },
       {
         key: 'agent:node-win:friday-win',
         kind: 'owner',
@@ -233,18 +233,18 @@ const TEST_CHANNELS: GroupChannelSummary[] = [
     ],
     createdAt: '2026-12-09T00:00:00.000Z',
     updatedAt: '2026-12-09T00:00:00.000Z',
-    lastMessageId: 0,
+    lastMessageSortKey: null,
     lastMessagePreview: null,
     lastMessageAt: null,
     lastSenderName: null,
     unreadCount: 0,
   },
   {
-    id: 'dm:agent:node-win:friday-win__user:local',
+    id: 'dm:agent:node-win:friday-win__user:global',
     kind: 'dm',
     title: '星期五',
     participants: [
-      { key: 'user:local', kind: 'user', nodeId: 'local', label: '老板' },
+      { key: 'user:global', kind: 'user', nodeId: 'local', label: '老板' },
       {
         key: 'agent:node-win:friday-win',
         kind: 'owner',
@@ -259,7 +259,7 @@ const TEST_CHANNELS: GroupChannelSummary[] = [
     ],
     createdAt: '2026-12-09T00:00:00.000Z',
     updatedAt: '2026-12-09T00:00:00.000Z',
-    lastMessageId: 0,
+    lastMessageSortKey: null,
     lastMessagePreview: null,
     lastMessageAt: null,
     lastSenderName: null,
@@ -293,13 +293,13 @@ beforeEach(() => {
       messages: [],
       hasMore: false,
       latestId: 0,
-      cursor: { readerId: 'user:local', channelId: params?.channelId || 'group', lastMessageId: 0, updatedAt: '' },
+      cursor: { readerId: 'user:global', channelId: params?.channelId || 'group', lastMessageSortKey: null, updatedAt: '' },
       unreadCount: 0,
       totalUnreadCount: 0,
     }),
   );
   mockMarkRead.mockResolvedValue(
-    makeJsonResponse({ channelId: 'group', readerId: 'user:local', lastMessageId: 0, unreadCount: 0, totalUnreadCount: 0 }),
+    makeJsonResponse({ channelId: 'group', readerId: 'user:global', lastMessageSortKey: null, unreadCount: 0, totalUnreadCount: 0 }),
   );
   mockAuthenticatedFetch.mockResolvedValue(makeJsonResponse({ agents: [] }));
   mockSendMessage.mockImplementation(async (body: { channelId?: string; content: string; mentions?: string[] }) =>
@@ -582,7 +582,7 @@ test('multi-machine sessionless remote Friday appears in DM picker, DM list, and
 
 test('GroupChatMessageCard renders structured mention badges above body without touching text and skips legacy bare names', () => {
   const structuredMessage: GroupMessage = {
-    id: 8801,
+    sortKey: '0000000008801:0000:msg-8801',
     msgUid: 'uid-8801',
     channelId: 'project:proj-ml-uuid',
     senderType: 'user',
@@ -598,14 +598,14 @@ test('GroupChatMessageCard renders structured mention badges above body without 
     conclusion: null,
     content: '请各位确认 @原文不做正则替换',
     artifacts: [],
-    mentions: ['agent:node-win:friday-win', 'all', 'user:local', '历史裸名'],
+    mentions: ['agent:node-win:friday-win', 'all', 'user:global', '历史裸名'],
     needsUserAttention: false,
     createdAt: '2026-12-09T00:10:00.000Z',
   };
 
   const legacyBareMessage: GroupMessage = {
     ...structuredMessage,
-    id: 8802,
+    sortKey: '0000000008802:0000:msg-8802',
     msgUid: 'uid-8802',
     senderType: 'member',
     senderName: 'Linux 工程',
@@ -617,13 +617,13 @@ test('GroupChatMessageCard renders structured mention badges above body without 
 
   const messageWithNamedUser: GroupMessage = {
     ...structuredMessage,
-    id: 8803,
+    sortKey: '0000000008803:0000:msg-8803',
     msgUid: 'uid-8803',
     senderType: 'owner',
     senderName: '星期五 · high',
     taskId: '_friday',
     content: '验收报告已就绪',
-    mentions: ['user:local'],
+    mentions: ['user:global'],
   };
 
   render(
@@ -643,7 +643,7 @@ test('GroupChatMessageCard renders structured mention badges above body without 
         mentionContext={{
           members: PEER_MEMBERS,
           nodes: PEER_NODES,
-          participants: [{ key: 'user:local', kind: 'user', nodeId: 'local', label: '黄皮耗子' }],
+          participants: [{ key: 'user:global', kind: 'user', nodeId: 'local', label: '黄皮耗子' }],
         }}
         onOpenArtifact={() => undefined}
       />
@@ -651,24 +651,24 @@ test('GroupChatMessageCard renders structured mention badges above body without 
   );
 
   // Structured message renders badges for valid IDs only (skips '历史裸名') and keeps raw body untouched.
-  const strip = screen.getByTestId('group-message-mentions-8801');
+  const strip = screen.getByTestId('group-message-mentions-uid-8801');
   assert.ok(within(strip).getByTestId('group-message-mention-badge-agent:node-win:friday-win').textContent?.includes('@星期五'));
   assert.ok(within(strip).getByTestId('group-message-mention-badge-agent:node-win:friday-win').textContent?.includes('WIN'));
   assert.equal(within(strip).getByTestId('group-message-mention-badge-all').textContent, '@所有人');
-  assert.equal(within(strip).getByTestId('group-message-mention-badge-user:local').textContent, '@你');
-  assert.equal(within(strip).queryByText(/历史裸名/), null);
+  assert.equal(within(strip).getByTestId('group-message-mention-badge-user:global').textContent, '@你');
+  assert.equal(Boolean(within(strip).queryByText(/历史裸名/)), false);
   assert.ok(screen.getByText('请各位确认 @原文不做正则替换'));
 
-  // When channel participants or userDisplayName provide the boss's nickname, `user:local` renders `@黄皮耗子`.
-  const namedUserStrip = screen.getByTestId('group-message-mentions-8803');
-  assert.equal(within(namedUserStrip).getByTestId('group-message-mention-badge-user:local').textContent, '@黄皮耗子');
+  // When channel participants or userDisplayName provide the boss's nickname, `user:global` renders `@黄皮耗子`.
+  const namedUserStrip = screen.getByTestId('group-message-mentions-uid-8803');
+  assert.equal(within(namedUserStrip).getByTestId('group-message-mention-badge-user:global').textContent, '@黄皮耗子');
 
   // Legacy bare-name message renders NO mention strip at all (zero visual duplication).
-  assert.equal(screen.queryByTestId('group-message-mentions-8802'), null);
+  assert.equal(Boolean(screen.queryByTestId('group-message-mentions-uid-8802')), false);
   assert.ok(screen.getByText('@星期五 历史消息正文原样展示'));
 });
 
-test('GroupChatMessageCard falls back unrewritten local mention in historical remote message to sourceNodeId without hijacking real local mentions', () => {
+test('GroupChatMessageCard resolves canonical remote peerId mentions alongside local mentions without cross-node hijacking', () => {
   const agentAvatarIndex = buildAgentAvatarIndex([
     {
       id: 'friday-mac',
@@ -689,8 +689,8 @@ test('GroupChatMessageCard falls back unrewritten local mention in historical re
     },
   ]);
 
-  const historicalInlineMessage: GroupMessage = {
-    id: 8804,
+  const canonicalInlineMessage: GroupMessage = {
+    sortKey: '0000000008804:0000:msg-8804',
     msgUid: 'uid-8804',
     channelId: 'global',
     senderType: 'member',
@@ -706,23 +706,23 @@ test('GroupChatMessageCard falls back unrewritten local mention in historical re
     conclusion: null,
     content: '请 @Win 算法 4 号 复核，顺便抄送 @星期五 · high',
     artifacts: [],
-    mentions: ['agent:local:task-20261202022435-c61a1c', 'agent:local:friday-mac'],
+    mentions: ['agent:node-win:task-20261202022435-c61a1c', 'agent:local:friday-mac'],
     needsUserAttention: false,
     createdAt: '2026-12-10T03:50:00.000Z',
   };
 
-  const historicalStripMessage: GroupMessage = {
-    ...historicalInlineMessage,
-    id: 8805,
+  const canonicalStripMessage: GroupMessage = {
+    ...canonicalInlineMessage,
+    sortKey: '0000000008805:0000:msg-8805',
     msgUid: 'uid-8805',
     content: '验收已完成，请查收',
-    mentions: ['agent:local:task-20261202022435-c61a1c'],
+    mentions: ['agent:node-win:task-20261202022435-c61a1c'],
   };
 
   render(
     <>
       <GroupChatMessageCard
-        message={historicalInlineMessage}
+        message={canonicalInlineMessage}
         mentionContext={{
           members: PEER_MEMBERS,
           nodes: PEER_NODES,
@@ -731,7 +731,7 @@ test('GroupChatMessageCard falls back unrewritten local mention in historical re
         onOpenArtifact={() => undefined}
       />
       <GroupChatMessageCard
-        message={historicalStripMessage}
+        message={canonicalStripMessage}
         mentionContext={{
           members: PEER_MEMBERS,
           nodes: PEER_NODES,
@@ -742,17 +742,16 @@ test('GroupChatMessageCard falls back unrewritten local mention in historical re
     </>,
   );
 
-  // Unrewritten remote mention (`agent:local:task-...` from `node-win`) resolves via `message.nodeId`
-  // to `@Win 算法 4 号 · WIN` and renders in-place inline inside the message body.
+  // Canonical remote mention (`agent:node-win:task-...`) resolves to `@Win 算法 4 号 · WIN` inline inside the body.
   const remoteInlinePill = screen.getByTestId(
-    'group-message-inline-mention-agent:local:task-20261202022435-c61a1c',
+    'group-message-inline-mention-agent:node-win:task-20261202022435-c61a1c',
   );
   assert.ok(remoteInlinePill.textContent?.includes('@Win 算法 4 号'));
   assert.ok(remoteInlinePill.textContent?.includes('WIN'));
   assert.equal(remoteInlinePill.textContent?.includes('MAC'), false);
   assert.equal(remoteInlinePill.textContent?.includes('task-20261202022435-c61a1c'), false);
 
-  // Valid local mention on the same remote message is NOT hijacked by `sourceNodeId`.
+  // Local mention on the same remote message resolves to `@星期五 · high · MAC`.
   const localInlinePill = screen.getByTestId(
     'group-message-inline-mention-agent:local:friday-mac',
   );
@@ -761,12 +760,12 @@ test('GroupChatMessageCard falls back unrewritten local mention in historical re
   assert.equal(localInlinePill.textContent?.includes('WIN'), false);
 
   // Both mentions matched inline, so no redundant fallback top mention strip is rendered.
-  assert.equal(screen.queryByTestId('group-message-mentions-8804'), null);
+  assert.equal(Boolean(screen.queryByTestId('group-message-mentions-uid-8804')), false);
 
-  // When the historical remote body does not include `@Win 算法 4 号`, fallback badge strip also shows `@Win 算法 4 号 · WIN`.
-  const fallbackStrip = screen.getByTestId('group-message-mentions-8805');
+  // When the body does not include `@Win 算法 4 号`, fallback badge strip also shows `@Win 算法 4 号 · WIN`.
+  const fallbackStrip = screen.getByTestId('group-message-mentions-uid-8805');
   const fallbackBadge = within(fallbackStrip).getByTestId(
-    'group-message-mention-badge-agent:local:task-20261202022435-c61a1c',
+    'group-message-mention-badge-agent:node-win:task-20261202022435-c61a1c',
   );
   assert.ok(fallbackBadge.textContent?.includes('@Win 算法 4 号'));
   assert.ok(fallbackBadge.textContent?.includes('WIN'));

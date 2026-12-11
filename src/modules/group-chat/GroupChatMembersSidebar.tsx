@@ -58,9 +58,9 @@ import {
   COORDINATOR_TASK_ID,
   formatPlatformBadge,
   formatPlatformDisplayName,
-  isRemoteNodeId,
-  LOCAL_NODE_ID,
-  normalizeNodeId,
+  isLocalNode,
+  isRemoteNode,
+  normalizePeerId,
 } from '@/shared/nodeRouting';
 import type {
   GroupChannelParticipant,
@@ -77,8 +77,8 @@ import {
   type ContextMenuItem,
 } from '@/shared/ui';
 
-export const CHAT_MEMBERS_SIDEBAR_WIDTH_STORAGE_KEY = 'friday:chat-members-sidebar-width';
-export const CHAT_MEMBERS_NODE_EXPANDED_STORAGE_KEY = 'friday:chat-members-node-expanded';
+export const CHAT_MEMBERS_SIDEBAR_WIDTH_STORAGE_KEY = 'friday.v3.chat.membersSidebarWidth';
+export const CHAT_MEMBERS_NODE_EXPANDED_STORAGE_KEY = 'friday.v3.chat.membersNodeExpanded';
 export const DEFAULT_CHAT_MEMBERS_SIDEBAR_WIDTH = 228;
 export const MIN_CHAT_MEMBERS_SIDEBAR_WIDTH = 180;
 export const MAX_CHAT_MEMBERS_SIDEBAR_WIDTH = 420;
@@ -162,7 +162,7 @@ type GroupChatMembersSidebarProps = {
 };
 
 function normalizeParticipantNode(nodeId?: string | null): string {
-  return normalizeNodeId(nodeId);
+  return normalizePeerId(nodeId);
 }
 
 type ParticipantWithAgentMeta = GroupChannelParticipant & {
@@ -182,6 +182,7 @@ type GlobalNodeMemberGroup = {
   nodeName: string;
   platformBadge: string;
   isRemote: boolean;
+  isOffline: boolean;
   members: SessionMemberItem[];
   onlineCount: number;
 };
@@ -318,7 +319,7 @@ function buildProjectParticipantItems(
     const nodeName =
       matched?.nodeName?.trim()
       || participant.nodeName?.trim()
-      || (nodeId === LOCAL_NODE_ID ? '本机' : nodeId);
+      || (isLocalNode(nodeId) ? '本机' : nodeId);
     const memberId =
       matched?.memberId?.trim()
       || (sessionId ? `${nodeId}:${taskId}:${sessionId}` : `${nodeId}:${taskId}`);
@@ -368,9 +369,10 @@ export function formatCompactNodeTag(
   nodes: readonly GroupMemberNodeStatus[] = [],
 ): string | null {
   const normalizedId = normalizeParticipantNode(nodeId);
+  const local = isLocalNode(normalizedId);
   const matchedNode = nodes.find((node) => normalizeParticipantNode(node.nodeId) === normalizedId);
   if (matchedNode?.platform) {
-    return formatPlatformDisplayName(matchedNode.platform, normalizedId !== LOCAL_NODE_ID);
+    return formatPlatformDisplayName(matchedNode.platform, !local);
   }
   const rawName = nodeName.trim();
   const matchedNodeName = matchedNode?.nodeName?.trim() || '';
@@ -383,11 +385,11 @@ export function formatCompactNodeTag(
   if (WIN_NODE_TAG_REGEX.test(probe)) return 'Win';
   if (LINUX_NODE_TAG_REGEX.test(probe)) return 'Linux';
 
-  if (effectiveName && effectiveName !== '本机' && effectiveName !== LOCAL_NODE_ID) {
+  if (effectiveName && effectiveName !== '本机' && !isLocalNode(effectiveName)) {
     return effectiveName.length > 8 ? `${effectiveName.slice(0, 8)}…` : effectiveName;
   }
 
-  if (normalizedId === LOCAL_NODE_ID && typeof navigator !== 'undefined') {
+  if (local && typeof navigator !== 'undefined') {
     const ua = `${navigator.platform || ''} ${navigator.userAgent || ''}`;
     if (/mac|iphone|ipad|ipod/i.test(ua)) return 'Mac';
     if (/(?:^|[^a-z])win/i.test(ua)) return 'Win';
@@ -395,7 +397,7 @@ export function formatCompactNodeTag(
     return null;
   }
 
-  return normalizedId === LOCAL_NODE_ID ? null : normalizedId.slice(0, 8);
+  return local ? null : normalizedId.slice(0, 8);
 }
 
 function resolveNodePlatformBadge(
@@ -404,7 +406,7 @@ function resolveNodePlatformBadge(
   nodes: readonly GroupMemberNodeStatus[],
 ): string {
   const normalizedId = normalizeParticipantNode(nodeId);
-  const isRemote = isRemoteNodeId(normalizedId);
+  const isRemote = isRemoteNode(normalizedId);
   const matchedNode = nodes.find((node) => normalizeParticipantNode(node.nodeId) === normalizedId);
   if (matchedNode?.platform) {
     return formatPlatformBadge(matchedNode.platform, isRemote);
@@ -478,7 +480,7 @@ function buildGlobalNodeGroups(
     if (!taskId) continue;
 
     const nodeId = normalizeParticipantNode(member.nodeId);
-    if (isRemoteNodeOffline(nodeId, offlineRemoteNodeIds)) continue;
+    const nodeOffline = isRemoteNodeOffline(nodeId, offlineRemoteNodeIds);
     const agentId = member.agentId?.trim() || null;
     if (
       isArchivedAgentTarget(
@@ -509,7 +511,7 @@ function buildGlobalNodeGroups(
       member.role === 'owner'
       || taskId === COORDINATOR_TASK_ID
       || member.agentRole?.trim() === '总控';
-    const isAlive = Boolean(member.alive);
+    const isAlive = !nodeOffline && Boolean(member.alive);
     const isBusy = isAlive && Boolean(member.busy);
     const status: SessionMemberItem['status'] = isBusy ? 'busy' : isAlive ? 'idle' : 'offline';
     const sessionId = member.sessionId?.trim() || null;
@@ -529,7 +531,7 @@ function buildGlobalNodeGroups(
     const resolvedNodeName =
       nodeNameMap.get(nodeId)
       || memberNodeName
-      || (nodeId === LOCAL_NODE_ID ? '本机' : nodeId);
+      || (isLocalNode(nodeId) ? '本机' : nodeId);
     const itemKey = resolvedAgentId
       ? `${nodeId}:agent:${resolvedAgentId}`
       : sessionId
@@ -565,7 +567,6 @@ function buildGlobalNodeGroups(
     if (!isOwner) continue;
 
     const nodeId = normalizeParticipantNode(task.nodeId);
-    if (isRemoteNodeOffline(nodeId, offlineRemoteNodeIds)) continue;
     const existingList = rawByNode.get(nodeId) ?? [];
     if (existingList.some((item) => item.isOwner)) continue;
 
@@ -576,7 +577,7 @@ function buildGlobalNodeGroups(
     const resolvedNodeName =
       nodeNameMap.get(nodeId)
       || taskNodeName
-      || (nodeId === LOCAL_NODE_ID ? '本机' : nodeId);
+      || (isLocalNode(nodeId) ? '本机' : nodeId);
 
     const ownerAuthMeta = lookupAuthoritativeAgentMeta(
       { nodeId, taskId: COORDINATOR_TASK_ID },
@@ -642,23 +643,27 @@ function buildGlobalNodeGroups(
     const nodeName =
       nodeNameMap.get(nodeId)
       || deduped[0]?.nodeName
-      || (nodeId === LOCAL_NODE_ID ? '本机' : nodeId);
-    const isRemote = isRemoteNodeId(nodeId);
-    const onlineCount = deduped.filter((item) => item.status !== 'offline').length;
+      || (isLocalNode(nodeId) ? '本机' : nodeId);
+    const isRemote = isRemoteNode(nodeId);
+    const isOffline = isRemoteNodeOffline(nodeId, offlineRemoteNodeIds);
+    const onlineCount = isOffline ? 0 : deduped.filter((item) => item.status !== 'offline').length;
 
     groups.push({
       nodeId,
       nodeName,
       platformBadge: resolveNodePlatformBadge(nodeId, nodeName, nodes),
       isRemote,
+      isOffline,
       members: deduped,
       onlineCount,
     });
   }
 
   return groups.sort((a, b) => {
-    if (a.nodeId === LOCAL_NODE_ID && b.nodeId !== LOCAL_NODE_ID) return -1;
-    if (a.nodeId !== LOCAL_NODE_ID && b.nodeId === LOCAL_NODE_ID) return 1;
+    const aLocal = isLocalNode(a.nodeId);
+    const bLocal = isLocalNode(b.nodeId);
+    if (aLocal !== bLocal) return aLocal ? -1 : 1;
+    if (a.isOffline !== b.isOffline) return a.isOffline ? 1 : -1;
     return a.nodeName.localeCompare(b.nodeName, 'zh-CN');
   });
 }
@@ -914,7 +919,7 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
       const workspaceDir =
         matchedAgent?.workspaceDir?.trim()
         || authMeta?.workspaceDir?.trim()
-        || (session.isOwner && nodeId === LOCAL_NODE_ID ? tasksCtx?.localFridayTask?.taskDir?.trim() : null)
+        || (session.isOwner && isLocalNode(nodeId) ? tasksCtx?.localFridayTask?.taskDir?.trim() : null)
         || null;
       const isCoordinator = isCoordinatorMemberLike({
         isOwner: session.isOwner,
@@ -965,7 +970,7 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
       tasksCtx.openRepoDrawer({
         name: session.displayName,
         path: resolved.workspaceDir,
-        ...(isRemoteNodeId(resolved.nodeId) ? { nodeId: resolved.nodeId } : {}),
+        ...(isRemoteNode(resolved.nodeId) ? { nodeId: resolved.nodeId } : {}),
       });
     },
     [resolveMemberAgentContext, tasksCtx],
@@ -984,7 +989,7 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
       ) {
         return;
       }
-      const projectNodeId = normalizeNodeId(projectTarget.nodeId);
+      const projectNodeId = normalizePeerId(projectTarget.nodeId);
       if (api.tasks?.removeMember) {
         await api.tasks.removeMember(projectTarget.taskId, resolved.resolvedAgentId, projectNodeId);
       }
@@ -1100,8 +1105,9 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
     if (onMentionMember) {
       items.push({
         id: 'mention-member',
-        label: '在群里 @Ta',
+        label: isNodeOffline ? '在群里 @Ta（节点离线）' : '在群里 @Ta',
         icon: <AtSign className="h-3.5 w-3.5" />,
+        disabled: isNodeOffline,
         onSelect: () => onMentionMember(session),
       });
     }
@@ -1175,9 +1181,10 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
     tasksCtx,
   ]);
 
-  const renderSessionRow = (session: SessionMemberItem) => {
-    const isOffline = session.status === 'offline';
-    const statusLabel = getTaskStatusLabel(session.status);
+  const renderSessionRow = (session: SessionMemberItem, nodeOffline = false) => {
+    const isOffline = nodeOffline || session.status === 'offline';
+    const effectiveStatus = nodeOffline ? 'offline' : session.status;
+    const statusLabel = nodeOffline ? '节点离线' : getTaskStatusLabel(session.status);
     const providerTag = session.provider ? session.provider.toUpperCase() : null;
     const sessionAvatarId = resolveSessionAvatarId(session);
     const resolvedPokemon =
@@ -1199,19 +1206,31 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
         key={session.key}
         data-testid={`chat-member-row-${session.nodeId}-${session.taskId}-${session.sessionId || session.agentId || 'task'}`}
         data-member-id={session.memberId ?? ''}
-        data-member-status={session.status}
+        data-member-status={effectiveStatus}
+        data-node-offline={nodeOffline ? 'true' : 'false'}
         title={rowTitle}
         onContextMenu={(event) => memberContextMenu.open(event, session)}
-        className="group relative flex items-center gap-1 rounded-lg px-1.5 py-0.5 transition-colors hover:bg-accent/70"
+        className={`group relative flex items-center gap-1 rounded-lg px-1.5 py-0.5 transition-colors ${
+          nodeOffline ? 'opacity-70' : 'hover:bg-accent/70'
+        }`}
       >
         <button
           type="button"
-          aria-label={`打开 ${session.displayName} 终端`}
-          title={`${rowTitle} · 点击打开终端`}
-          onClick={() => handleOpenSessionTerminal(session)}
-          className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 rounded-md px-0.5 py-0.5 text-left focus:outline-none focus-visible:ring-1 focus-visible:ring-primary/50"
+          disabled={nodeOffline}
+          aria-label={
+            nodeOffline
+              ? `${session.displayName}（节点离线，暂不可打开终端）`
+              : `打开 ${session.displayName} 终端`
+          }
+          title={nodeOffline ? `${rowTitle} · 所属节点已离线` : `${rowTitle} · 点击打开终端`}
+          onClick={() => {
+            if (!nodeOffline) handleOpenSessionTerminal(session);
+          }}
+          className={`flex min-w-0 flex-1 items-center gap-1.5 rounded-md px-0.5 py-0.5 text-left focus:outline-none focus-visible:ring-1 focus-visible:ring-primary/50 ${
+            nodeOffline ? 'cursor-not-allowed' : 'cursor-pointer'
+          }`}
         >
-          <span aria-hidden="true" className="shrink-0">
+          <span aria-hidden="true" className={nodeOffline ? 'shrink-0 grayscale' : 'shrink-0'}>
             <PokemonAvatar
               taskId={session.taskId}
               nodeId={session.nodeId}
@@ -1219,7 +1238,7 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
               avatarPokemonId={sessionAvatarId}
               label={session.displayName}
               size="xs"
-              status={session.status}
+              status={effectiveStatus}
             />
           </span>
 
@@ -1248,7 +1267,7 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
           <button
             type="button"
             aria-label={`与 ${session.displayName} 单聊`}
-            title="发起单聊"
+            title={nodeOffline ? '查看单聊历史（离线只读）' : '发起单聊'}
             onClick={(event) => {
               event.stopPropagation();
               handleStartSessionDm(session);
@@ -1268,6 +1287,7 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
       <section
         key={group.nodeId}
         data-testid={`chat-members-node-group-${group.nodeId}`}
+        data-node-offline={group.isOffline ? 'true' : 'false'}
         className="space-y-0.5"
       >
         <button
@@ -1286,16 +1306,30 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
             <span
               data-testid={`chat-members-node-platform-${group.nodeId}`}
               className={`font-pixel shrink-0 rounded-[2px] border px-1 py-0.5 text-[8px] leading-none ${
-                group.isRemote
-                  ? 'border-amber-500/45 bg-amber-500/12 text-amber-600 dark:text-amber-300'
-                  : 'border-sky-500/40 bg-sky-500/10 text-sky-700 dark:text-sky-300'
+                group.isOffline
+                  ? 'border-border/75 bg-muted/75 text-muted-foreground'
+                  : group.isRemote
+                    ? 'border-amber-500/45 bg-amber-500/12 text-amber-600 dark:text-amber-300'
+                    : 'border-sky-500/40 bg-sky-500/10 text-sky-700 dark:text-sky-300'
               }`}
             >
               {group.platformBadge}
             </span>
-            <span className="truncate text-[11px] font-semibold text-foreground/90">
+            <span
+              className={`truncate text-[11px] font-semibold ${
+                group.isOffline ? 'text-muted-foreground' : 'text-foreground/90'
+              }`}
+            >
               {group.nodeName}
             </span>
+            {group.isOffline && (
+              <span
+                data-testid={`chat-members-node-offline-${group.nodeId}`}
+                className="shrink-0 rounded-[2px] border border-border/75 bg-muted/75 px-1 py-0.5 text-[9px] font-medium leading-none text-muted-foreground"
+              >
+                离线
+              </span>
+            )}
           </div>
           <span
             data-testid={`chat-members-node-count-${group.nodeId}`}
@@ -1308,7 +1342,7 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
 
         {isExpanded && (
           <div className="space-y-0.5 pl-0.5">
-            {group.members.map(renderSessionRow)}
+            {group.members.map((member) => renderSessionRow(member, group.isOffline))}
           </div>
         )}
       </section>

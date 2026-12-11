@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useSyncExternalStore } from 'react';
 
-import { useNodes } from '@/modules/nodes';
+import { isNodeOnline, useNodes } from '@/modules/nodes';
 import { api, readApiJson } from '@/shared/api';
-import { isRemoteNodeId, LOCAL_NODE_ID, normalizeNodeId } from '@/shared/nodeRouting';
+import { isLocalNode, normalizePeerId } from '@/shared/nodeRouting';
 import type { ProviderQuotaSnapshot, QuotaResponse } from '@/shared/types';
 
 export const DEFAULT_QUOTA_POLL_INTERVAL_MS = 180_000;
@@ -235,17 +235,19 @@ export function useQuotaSnapshot({
   const nodesCtx = useNodes();
   const isNodesLoading = Boolean(nodesCtx?.isLoading);
 
+  const selfPeerId = nodesCtx?.selfPeerId ?? '';
+
   const { onlineNodeIdSet, onlineNodeKey, hasNodeDirectory } = useMemo(() => {
     const rawNodes = Array.isArray(nodesCtx?.nodes) ? nodesCtx.nodes : [];
     const onlineList = Array.isArray(nodesCtx?.onlineNodes)
       ? nodesCtx.onlineNodes
-      : rawNodes.filter(
-          (node) => node.isLocal || normalizeNodeId(node.id) === LOCAL_NODE_ID || node.status === 'online',
-        );
-    const idSet = new Set<string>([LOCAL_NODE_ID]);
+      : rawNodes.filter((node) => isNodeOnline(node));
+    const idSet = new Set<string>();
+    if (selfPeerId) idSet.add(selfPeerId);
     for (const node of onlineList) {
-      if (node.isLocal || normalizeNodeId(node.id) === LOCAL_NODE_ID || node.status === 'online') {
-        idSet.add(normalizeNodeId(node.id));
+      if (isNodeOnline(node)) {
+        const nid = normalizePeerId(node.id, selfPeerId);
+        if (nid) idSet.add(nid);
       }
     }
     return {
@@ -253,7 +255,7 @@ export function useQuotaSnapshot({
       onlineNodeKey: Array.from(idSet).sort().join(','),
       hasNodeDirectory: rawNodes.length > 0 || onlineList.length > 0,
     };
-  }, [nodesCtx?.nodes, nodesCtx?.onlineNodes]);
+  }, [nodesCtx?.nodes, nodesCtx?.onlineNodes, selfPeerId]);
 
   useEffect(() => {
     if (!autoFetch) return;
@@ -295,8 +297,8 @@ export function useQuotaSnapshot({
     if (!state.data) return null;
     if (!hasNodeDirectory) return state.data;
     const filteredItems = state.data.items.filter((item) => {
-      const nid = normalizeNodeId(item.nodeId);
-      if (!isRemoteNodeId(nid)) return true;
+      const nid = normalizePeerId(item.nodeId, selfPeerId);
+      if (isLocalNode(nid, selfPeerId)) return true;
       return onlineNodeIdSet.has(nid);
     });
     if (filteredItems.length === state.data.items.length) {

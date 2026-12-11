@@ -13,7 +13,7 @@ import { api } from '@/shared/api';
 import {
   useSessionProtection,
 } from '@/shared/hooks/useSessionProtection';
-import { isRemoteNodeId } from '@/shared/nodeRouting';
+import { isRemoteNode } from '@/shared/nodeRouting';
 import type { BackgroundTaskSummary, GetSessionActivity, IsSessionProcessing, MarkSessionBackground, MarkSessionIdle, MarkSessionProcessing, SessionActivity, SessionActivityMap, SyncProcessingSessions } from '@/shared/types';
 
 type RunningSessionApiItem = {
@@ -126,7 +126,7 @@ const parseBackgroundTasks = (value: unknown): BackgroundTaskSummary[] | undefin
 
 /** Mounted by the project-workspace route; tracks which sessions are busy — producing a response or running background tasks — so chat, sidebar and project-workspace agree on session activity. */
 export function SessionProtectionProvider({ children }: { children: ReactNode }) {
-  const { nodes, activeNodeId } = useNodes();
+  const { nodes, selfPeerId, activeNodeId } = useNodes();
   const {
     processingSessions,
     markSessionProcessing,
@@ -138,19 +138,29 @@ export function SessionProtectionProvider({ children }: { children: ReactNode })
   } = useSessionProtection();
   const pollSequenceRef = useRef(0);
 
-  // Poll all online remote nodes plus the currently viewed remote node (deduplicated and stably keyed).
+  // Poll all online remote nodes plus the currently viewed online remote node (deduplicated and stably keyed).
+  // During cold start (`selfPeerId === ''`), skip remote polling so we never proxy-poll our own peerId with 404.
   const remoteNodeIdsKey = useMemo(() => {
+    if (!selfPeerId) {
+      return '';
+    }
     const ids = new Set<string>();
+    const nodeStatusById = new Map<string, string>();
     for (const node of nodes) {
-      if (!node.isLocal && node.status !== 'offline') {
+      nodeStatusById.set(node.id, node.status);
+      if (!node.isLocal && node.status === 'online') {
         ids.add(node.id);
       }
     }
-    if (isRemoteNodeId(activeNodeId)) {
+    if (
+      activeNodeId
+      && isRemoteNode(activeNodeId, selfPeerId)
+      && nodeStatusById.get(activeNodeId) === 'online'
+    ) {
       ids.add(activeNodeId);
     }
     return [...ids].sort().join('\u0000');
-  }, [activeNodeId, nodes]);
+  }, [activeNodeId, nodes, selfPeerId]);
 
   const refreshRunningSessions = useCallback(async () => {
     const pollSeq = ++pollSequenceRef.current;

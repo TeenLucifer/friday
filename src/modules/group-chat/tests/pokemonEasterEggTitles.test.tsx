@@ -245,7 +245,7 @@ test('custom non-493 _friday avatar (#483 Dialga) renders #483 + 时间神 witho
     participants: [],
     createdAt: '2026-12-09T00:00:00.000Z',
     updatedAt: '2026-12-09T00:00:00.000Z',
-    lastMessageId: 0,
+    lastMessageSortKey: null,
     lastMessagePreview: null,
     lastMessageAt: null,
     lastSenderName: null,
@@ -266,7 +266,7 @@ test('custom non-493 _friday avatar (#483 Dialga) renders #483 + 时间神 witho
 
   const winFridayMsg: GroupMessage = {
     ...baseMessage,
-    id: 901,
+    sortKey: '0000000000901:0000:msg-901',
     msgUid: 'u-901',
     senderType: 'owner',
     senderName: '星期五',
@@ -279,7 +279,7 @@ test('custom non-493 _friday avatar (#483 Dialga) renders #483 + 时间神 witho
   };
   const linuxFridayMsg: GroupMessage = {
     ...baseMessage,
-    id: 902,
+    sortKey: '0000000000902:0000:msg-902',
     msgUid: 'u-902',
     senderType: 'owner',
     senderName: '星期五',
@@ -292,7 +292,7 @@ test('custom non-493 _friday avatar (#483 Dialga) renders #483 + 时间神 witho
   };
   const snorlaxMsg: GroupMessage = {
     ...baseMessage,
-    id: 903,
+    sortKey: '0000000000903:0000:msg-903',
     msgUid: 'u-903',
     senderType: 'member',
     senderName: '卡比工程',
@@ -305,7 +305,7 @@ test('custom non-493 _friday avatar (#483 Dialga) renders #483 + 时间神 witho
   };
   const squirtleMsg: GroupMessage = {
     ...baseMessage,
-    id: 904,
+    sortKey: '0000000000904:0000:msg-904',
     msgUid: 'u-904',
     senderType: 'member',
     senderName: '普通工程',
@@ -318,7 +318,7 @@ test('custom non-493 _friday avatar (#483 Dialga) renders #483 + 时间神 witho
   };
   const bossMsg: GroupMessage = {
     ...baseMessage,
-    id: 905,
+    sortKey: '0000000000905:0000:msg-905',
     msgUid: 'u-905',
     senderType: 'user',
     senderName: '老板',
@@ -377,17 +377,17 @@ test('custom non-493 _friday avatar (#483 Dialga) renders #483 + 时间神 witho
   assert.equal(screen.queryByText('群主'), null);
 
   // Message cards: Win Friday (#483 -> 时间神), Linux Friday (#1 -> none), Snorlax (#143 -> 躺平之王), Squirtle (#7 -> none), Boss (#25 -> 皮神).
-  const winCard = screen.getByTestId('group-message-901');
+  const winCard = screen.getByTestId('group-message-u-901');
   assert.equal(winCard.querySelector('[data-avatar-kind="pokemon"]')?.getAttribute('data-pokemon-id'), '483');
-  assert.equal(screen.getByTestId('pokemon-easter-egg-badge-901').textContent, '时间神');
+  assert.equal(screen.getByTestId('pokemon-easter-egg-badge-u-901').textContent, '时间神');
 
-  const linuxCard = screen.getByTestId('group-message-902');
+  const linuxCard = screen.getByTestId('group-message-u-902');
   assert.equal(linuxCard.querySelector('[data-avatar-kind="pokemon"]')?.getAttribute('data-pokemon-id'), '1');
-  assert.equal(screen.queryByTestId('pokemon-easter-egg-badge-902'), null);
+  assert.equal(Boolean(screen.queryByTestId('pokemon-easter-egg-badge-u-902')), false);
 
-  assert.equal(screen.getByTestId('pokemon-easter-egg-badge-903').textContent, '躺平之王');
-  assert.equal(screen.queryByTestId('pokemon-easter-egg-badge-904'), null);
-  assert.equal(screen.getByTestId('pokemon-easter-egg-badge-905').textContent, '皮神');
+  assert.equal(screen.getByTestId('pokemon-easter-egg-badge-u-903').textContent, '躺平之王');
+  assert.equal(Boolean(screen.queryByTestId('pokemon-easter-egg-badge-u-904')), false);
+  assert.equal(screen.getByTestId('pokemon-easter-egg-badge-u-905').textContent, '皮神');
 
   // Members sidebar: #483 -> 时间神, #1 -> no badge, #143 -> 躺平之王, #7 -> no badge.
   const winMemberRow = screen.getByTestId('chat-member-row-node-win-_friday-win-sess');
@@ -533,7 +533,7 @@ test('GroupChatHeader allows clicking the header avatar on both main group ("gro
     participants: [],
     createdAt: '2026-12-09T00:00:00.000Z',
     updatedAt: '2026-12-09T00:00:00.000Z',
-    lastMessageId: null,
+    lastMessageSortKey: null,
     lastMessagePreview: null,
     lastMessageAt: null,
     lastSenderName: null,
@@ -572,7 +572,7 @@ test('GroupChatHeader allows clicking the header avatar on both main group ("gro
     participants: [],
     createdAt: '2026-12-09T00:00:00.000Z',
     updatedAt: '2026-12-09T00:00:00.000Z',
-    lastMessageId: null,
+    lastMessageSortKey: null,
     lastMessagePreview: null,
     lastMessageAt: null,
     lastSenderName: null,
@@ -607,7 +607,7 @@ test('GroupChatHeader allows clicking the header avatar on both main group ("gro
     participants: [],
     createdAt: '2026-12-09T00:00:00.000Z',
     updatedAt: '2026-12-09T00:00:00.000Z',
-    lastMessageId: null,
+    lastMessageSortKey: null,
     lastMessagePreview: null,
     lastMessageAt: null,
     lastSenderName: null,

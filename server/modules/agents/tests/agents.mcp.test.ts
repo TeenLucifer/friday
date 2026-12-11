@@ -22,11 +22,11 @@ import {
   GROUP_CHANNELS_TABLE_SCHEMA_SQL,
   GROUP_CURSORS_TABLE_SCHEMA_SQL,
   GROUP_MESSAGES_TABLE_SCHEMA_SQL,
+  SYNC_V3_TABLES_SCHEMA_SQL,
   WORKBENCH_AGENTS_TABLES_SCHEMA_SQL,
   WORKBENCH_TASKS_TABLES_SCHEMA_SQL,
 } from '@/modules/database/index.js';
 import {
-  buildProjectChannelId,
   createGroupChatService,
 } from '@/modules/group-chat/index.js';
 import { createTasksService } from '@/modules/tasks/index.js';
@@ -52,6 +52,7 @@ describe('friday-agents Streamable HTTP MCP (/mcp/agents)', () => {
     db.exec(GROUP_CHANNELS_TABLE_SCHEMA_SQL);
     db.exec(GROUP_MESSAGES_TABLE_SCHEMA_SQL);
     db.exec(GROUP_CURSORS_TABLE_SCHEMA_SQL);
+    db.exec(SYNC_V3_TABLES_SCHEMA_SQL);
 
     const tasksRepo = createWorkbenchTasksRepository(() => db);
     const agentsRepo = createWorkbenchAgentsRepository(() => db);
@@ -246,9 +247,9 @@ describe('friday-agents Streamable HTTP MCP (/mcp/agents)', () => {
       assert.equal(bound.member.agentId, 'agent-alice');
       assert.equal(bound.member.memberRole, 'dev');
 
-      const channelAfterBind = groupRepo.findProjectChannel('local', 'proj-alpha');
+      const channelAfterBind = groupRepo.findProjectChannel(groupService!.getNodeId(), 'proj-alpha');
       assert.ok(channelAfterBind, 'project group channel should be auto-created on member bind');
-      const projectChannelId = channelAfterBind.id ?? buildProjectChannelId('local', 'proj-alpha');
+      const projectChannelId = channelAfterBind.id;
       assert.ok(channelAfterBind.participants.some((p) => p.sessionId === 'sess-alice-mcp'));
 
       // Assign a subtask to agent-alice so get_agent returns both `projects` and `assignedTasks`.
@@ -517,6 +518,7 @@ describe('friday-agents Streamable HTTP MCP (/mcp/agents)', () => {
           return [
             {
               id: 'win-node',
+              peerId: 'win-node',
               name: 'Windows 工作机',
               url: remoteServer.baseUrl,
               token: 'secret-win-token',
@@ -526,6 +528,7 @@ describe('friday-agents Streamable HTTP MCP (/mcp/agents)', () => {
             },
             {
               id: 'offline-node',
+              peerId: 'offline-node',
               name: '离线节点',
               url: offlineUrl,
               token: 'offline-token',

@@ -133,6 +133,25 @@ function migrateLegacyDatabase(targetPath: string): void {
 
 
 // ---------------------------------------------------------------------------
+// Local permanent peerId registry (v3.0.0 — zero `'local'` placeholder)
+// ---------------------------------------------------------------------------
+
+let defaultLocalPeerId = 'node-self';
+
+/** Sets the process-wide default permanent peerId used by local SQLite repositories. */
+export function setDefaultLocalPeerId(peerId: string): void {
+  const clean = peerId.trim();
+  if (clean && clean !== 'local' && clean !== 'hub') {
+    defaultLocalPeerId = clean;
+  }
+}
+
+/** Returns the current process-wide default permanent peerId (configured on startup from `nodesService.getSelfId()`). */
+export function getDefaultLocalPeerId(): string {
+  return defaultLocalPeerId;
+}
+
+// ---------------------------------------------------------------------------
 // Singleton connection
 // ---------------------------------------------------------------------------
 

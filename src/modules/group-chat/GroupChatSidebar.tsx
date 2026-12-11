@@ -17,6 +17,7 @@ import {
   isProjectGroupChannel,
   resolveBusyChannelByMember,
   resolveChannelDisplay,
+  resolveChannelOwnerNodeId,
   resolveProjectChannelBadgeSeed,
   resolveProjectChannelTarget,
 } from '@/modules/group-chat/channelDisplay';
@@ -62,10 +63,10 @@ import { useTasks } from '@/modules/tasks';
 import { api, readApiErrorMessage } from '@/shared/api';
 import {
   COORDINATOR_TASK_ID,
-  isRemoteNodeId,
-  LOCAL_NODE_ID,
-  normalizeNodeId,
+  isLocalNode,
+  isRemoteNode,
   normalizePathKey,
+  normalizePeerId,
   toSupportedProvider,
 } from '@/shared/nodeRouting';
 import type { GroupMessage } from '@/shared/types';
@@ -91,7 +92,7 @@ function readIsNarrowViewport(): boolean {
   return false;
 }
 
-export const GROUP_CHAT_MEMBERS_COLLAPSED_STORAGE_KEY = 'friday.groupChat.membersSidebarCollapsed';
+export const GROUP_CHAT_MEMBERS_COLLAPSED_STORAGE_KEY = 'friday.v3.groupChat.membersSidebarCollapsed';
 
 function readStoredMembersSidebarCollapsed(): boolean {
   if (typeof window === 'undefined') return false;
@@ -173,6 +174,8 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
     isLoadingOlder,
     isSending,
     error,
+    sendNotice,
+    clearSendNotice,
     connectionStatus,
     members,
     unassignedTasks,
@@ -186,7 +189,7 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
     sendMessage,
     markRead,
   } = useGroupChat();
-  const { nodes: workbenchNodes } = useNodes();
+  const { nodes: workbenchNodes, selfPeerId } = useNodes();
   const publishedAgents = usePublishedAgentsSnapshot();
   const {
     tasks,
@@ -211,11 +214,11 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
     () => buildOfflineRemoteNodeIdSet(effectiveMemberNodes, workbenchNodes),
     [effectiveMemberNodes, workbenchNodes],
   );
-  const localWorkbenchRoot = getNodeSnapshot?.(LOCAL_NODE_ID)?.workbenchRoot;
+  const localWorkbenchRoot = getNodeSnapshot?.(selfPeerId)?.workbenchRoot;
 
   const getNodeTasksAndRepos = useCallback(
     (nodeId: string) => {
-      const normalized = normalizeNodeId(nodeId);
+      const normalized = normalizePeerId(nodeId);
       const snapshot = getNodeSnapshot?.(normalized);
       if (snapshot && (snapshot.tasks.length > 0 || snapshot.availableRepos.length > 0)) {
         return {
@@ -223,7 +226,7 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
           availableRepos: snapshot.availableRepos,
         };
       }
-      if (normalized === LOCAL_NODE_ID) {
+      if (isLocalNode(normalized)) {
         return { tasks, availableRepos };
       }
       return { tasks: [], availableRepos: [] };
@@ -297,6 +300,18 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
   const isGroupChannel =
     isProjectGroup || activeChannelId === GROUP_MAIN_CHANNEL_ID || activeChannel.kind === 'group';
   const isMainGroup = isGroupChannel && !isProjectGroup;
+  const isOwnerOffline = useMemo(() => {
+    if (isMainGroup) return false;
+    if (activeChannel.ownerOffline) return true;
+    const ownerNodeId = resolveChannelOwnerNodeId(activeChannel);
+    return Boolean(ownerNodeId && isRemoteNodeOffline(ownerNodeId, offlineRemoteNodeIds));
+  }, [activeChannel, isMainGroup, offlineRemoteNodeIds]);
+  const isComposerReadOnly = isArchivedProjectGroup || isOwnerOffline;
+  const composerReadOnlyReason = isArchivedProjectGroup
+    ? 'archived'
+    : isOwnerOffline
+      ? 'owner_offline'
+      : null;
   const isActiveDmPinned = !isGroupChannel && isChannelPinned(activeChannelId);
   const membersSidebarOpen = isGroupChannel && (isNarrowViewport ? narrowMembersOpen : !membersSidebarCollapsed);
 
@@ -330,7 +345,7 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
     nodes: effectiveMemberNodes,
     agentAvatarIndex,
     isSending,
-    isReadOnly: isArchivedProjectGroup,
+    isReadOnly: isComposerReadOnly,
     sendMessage,
     onSentInActiveChannel: scroll.snapToBottomAfterSend,
   });
@@ -359,14 +374,14 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
 
   const handleFocusTask = useCallback(
     (taskId: string, nodeId?: string) => {
-      setFocusedTask(taskId, normalizeNodeId(nodeId));
+      setFocusedTask(taskId, normalizePeerId(nodeId));
     },
     [setFocusedTask],
   );
 
   const handleOpenMemberTerminal = useCallback(
     (session: SessionMemberItem) => {
-      const targetNodeId = normalizeNodeId(session.nodeId);
+      const targetNodeId = normalizePeerId(session.nodeId);
       const authMeta = lookupAuthoritativeAgentMeta(
         {
           nodeId: targetNodeId,
@@ -467,7 +482,7 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
     (target: OpenMessageTerminalTarget & { agentId?: string | null }) => {
       const targetTaskId = target.taskId?.trim() || target.agentId?.trim() || '';
       if (!targetTaskId) return;
-      const targetNodeId = normalizeNodeId(target.nodeId);
+      const targetNodeId = normalizePeerId(target.nodeId);
       const requestedSessionId = target.sessionId?.trim() || null;
       const requestedAgentId = target.agentId?.trim() || null;
 
@@ -476,32 +491,32 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
         ? (
             members.find(
               (m) =>
-                normalizeNodeId(m.nodeId) === targetNodeId
+                normalizePeerId(m.nodeId) === targetNodeId
                 && m.taskId === targetTaskId
                 && m.sessionId === requestedSessionId,
             )
             ?? members.find(
               (m) =>
-                normalizeNodeId(m.nodeId) === targetNodeId
+                normalizePeerId(m.nodeId) === targetNodeId
                 && m.sessionId?.toLowerCase() === requestedSessionId.toLowerCase(),
             )
           )
         : requestedAgentId
           ? members.find(
               (m) =>
-                normalizeNodeId(m.nodeId) === targetNodeId
+                normalizePeerId(m.nodeId) === targetNodeId
                 && m.agentId?.trim() === requestedAgentId
                 && Boolean(m.sessionId),
             )
           : members.find(
               (m) =>
-                normalizeNodeId(m.nodeId) === targetNodeId
+                normalizePeerId(m.nodeId) === targetNodeId
                 && m.taskId === targetTaskId
                 && m.alive
                 && Boolean(m.sessionId),
             ) ?? members.find(
               (m) =>
-                normalizeNodeId(m.nodeId) === targetNodeId
+                normalizePeerId(m.nodeId) === targetNodeId
                 && m.taskId === targetTaskId
                 && Boolean(m.sessionId),
             );
@@ -617,7 +632,7 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
       const sid = member.sessionId?.trim();
       const label = member.sessionLabel?.trim();
       if (isOwnerMember && sid && label) {
-        map.set(`${normalizeNodeId(member.nodeId)}:${sid}`, label);
+        map.set(`${normalizePeerId(member.nodeId)}:${sid}`, label);
         if (!map.has(sid)) {
           map.set(sid, label);
         }
@@ -653,7 +668,7 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
     const taskId = primary?.taskId?.trim();
     if (!primary || !taskId) return null;
     const isOwner = primary.kind === 'owner' || taskId === COORDINATOR_TASK_ID;
-    const nodeId = normalizeNodeId(primary.nodeId);
+    const nodeId = normalizePeerId(primary.nodeId);
     const primaryKeyParts = primary.key?.trim().startsWith('agent:') ? primary.key.trim().split(':') : [];
     const primaryAgentId =
       (primary as typeof primary & { agentId?: string | null }).agentId?.trim()
@@ -664,7 +679,7 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
       agentAvatarIndex,
     );
     const sessionId = rawSessionId || authMeta?.sessionId?.trim() || null;
-    const nodeTasks = isOwner && nodeId === LOCAL_NODE_ID && localFridayTask
+    const nodeTasks = isOwner && isLocalNode(nodeId) && localFridayTask
       ? [localFridayTask]
       : getNodeTasksAndRepos(nodeId).tasks;
     const matchedTask = nodeTasks.find((t) => t.id === taskId) ?? null;
@@ -674,7 +689,7 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
     const matchedMember = sessionId
       ? members.find(
           (m) =>
-            normalizeNodeId(m.nodeId) === nodeId
+            normalizePeerId(m.nodeId) === nodeId
             && m.taskId === taskId
             && m.sessionId === sessionId,
         ) ?? null
@@ -723,7 +738,7 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
     if (!candidate) return null;
     const taskId = candidate.taskId?.trim() || null;
     const isOwner = candidate.kind === 'owner' || taskId === COORDINATOR_TASK_ID;
-    const rawNodeId = normalizeNodeId(candidate.nodeId);
+    const rawNodeId = normalizePeerId(candidate.nodeId);
     const candidateAgentId = (candidate as typeof candidate & { agentId?: string | null }).agentId?.trim() || null;
     const sessionId = candidate.sessionId?.trim() || null;
     const authMeta = lookupAuthoritativeAgentMeta(
@@ -732,10 +747,10 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
     );
     const workspaceDir =
       authMeta?.workspaceDir?.trim()
-      || (isOwner && rawNodeId === LOCAL_NODE_ID ? localFridayTask?.taskDir?.trim() : null)
+      || (isOwner && isLocalNode(rawNodeId) ? localFridayTask?.taskDir?.trim() : null)
       || null;
     if (!workspaceDir) return null;
-    const nodeId = normalizeNodeId(authMeta?.nodeId || rawNodeId);
+    const nodeId = normalizePeerId(authMeta?.nodeId || rawNodeId);
     const label =
       authMeta?.name?.trim()
       || (isOwner
@@ -745,7 +760,7 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
         : candidate.label?.trim() || taskId || '个人目录');
     return {
       nodeId,
-      isRemote: isRemoteNodeId(nodeId),
+      isRemote: isRemoteNode(nodeId),
       workspaceDir,
       cleanWorkspaceDir: workspaceDir.replace(/[\\/]+$/, ''),
       label,
@@ -754,7 +769,7 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
 
   const isDmPersonalDirActive = useMemo(() => {
     if (!dmPersonalContext || !activeRepoDrawer) return false;
-    if (normalizeNodeId(activeRepoDrawer.nodeId) !== dmPersonalContext.nodeId) return false;
+    if (normalizePeerId(activeRepoDrawer.nodeId) !== dmPersonalContext.nodeId) return false;
     const normActive = normalizePathKey(activeRepoDrawer.path);
     const normPersonal = normalizePathKey(dmPersonalContext.workspaceDir);
     return Boolean(normPersonal && normActive === normPersonal);
@@ -779,7 +794,7 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
         member as (typeof members)[number] & { avatarPokemonId?: number | null },
       );
       if (avatarId === null) continue;
-      const nid = normalizeNodeId(member.nodeId);
+      const nid = normalizePeerId(member.nodeId);
       const sid = member.sessionId?.trim();
       if (sid) map.set(`${nid}:${member.taskId}:${sid}`, avatarId);
       if (!map.has(`${nid}:${member.taskId}`)) map.set(`${nid}:${member.taskId}`, avatarId);
@@ -794,7 +809,7 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
 
     for (const participant of activeChannel.participants) {
       if (participant.kind === 'user') continue;
-      const pNode = normalizeNodeId(participant.nodeId);
+      const pNode = normalizePeerId(participant.nodeId);
       const isOwnerP = participant.kind === 'owner' || participant.taskId === COORDINATOR_TASK_ID;
       const rawLabel = participant.label?.trim() || '';
       const name = isOwnerP
@@ -903,7 +918,7 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
     }
 
     const doesMemberBelongToAnyProjectChannel = (member: (typeof busyMembers)[number]): boolean => {
-      const mNode = normalizeNodeId(member.nodeId);
+      const mNode = normalizePeerId(member.nodeId);
       const mAgentId = member.agentId?.trim() || '';
       const mSession = member.sessionId?.trim().toLowerCase() || '';
       const mTaskId = member.taskId?.trim() || '';
@@ -911,7 +926,7 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
       for (const ch of projectChannels) {
         for (const p of ch.participants) {
           if (p.kind === 'user') continue;
-          if (normalizeNodeId(p.nodeId) !== mNode) continue;
+          if (normalizePeerId(p.nodeId) !== mNode) continue;
           const pMeta = p as typeof p & { agentId?: string | null };
           const pAgentId = pMeta.agentId?.trim() || '';
           const pSession = p.sessionId?.trim().toLowerCase() || '';
@@ -927,7 +942,7 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
       member: (typeof busyMembers)[number],
       matchedParticipant?: (typeof activeChannel.participants)[number] | null,
     ): ComposerBusyActor | null => {
-      const nodeId = normalizeNodeId(member.nodeId);
+      const nodeId = normalizePeerId(member.nodeId);
       const isOwner = member.role === 'owner' || member.taskId === COORDINATOR_TASK_ID;
       const authMeta = lookupAuthoritativeAgentMeta(
         {
@@ -1002,13 +1017,13 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
       const seen = new Set<string>();
       const items: ComposerBusyActor[] = [];
       for (const participant of agentParticipants) {
-        const pNode = normalizeNodeId(participant.nodeId);
+        const pNode = normalizePeerId(participant.nodeId);
         const pMeta = participant as typeof participant & { agentId?: string | null };
         const pAgentId = pMeta.agentId?.trim() || null;
         const pSession = participant.sessionId?.trim() || null;
         if (!participant.taskId && !pAgentId && !pSession) continue;
         const found = busyMembers.find((member) => {
-          if (normalizeNodeId(member.nodeId) !== pNode) return false;
+          if (normalizePeerId(member.nodeId) !== pNode) return false;
           if (pSession && member.sessionId?.trim()) {
             return member.sessionId.trim().toLowerCase() === pSession.toLowerCase();
           }
@@ -1041,13 +1056,13 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
     const matchedItems: ComposerBusyActor[] = [];
     const seen = new Set<string>();
     for (const participant of agentParticipants) {
-      const pNode = normalizeNodeId(participant.nodeId);
+      const pNode = normalizePeerId(participant.nodeId);
       const pMeta = participant as typeof participant & { agentId?: string | null };
       const pAgentId = pMeta.agentId?.trim() || null;
       const pSession = participant.sessionId?.trim() || null;
       if (!participant.taskId && !pAgentId && !pSession) continue;
       const found = busyMembers.find((member) => {
-        if (normalizeNodeId(member.nodeId) !== pNode) return false;
+        if (normalizePeerId(member.nodeId) !== pNode) return false;
         if (pAgentId && member.agentId?.trim()) {
           return member.agentId.trim() === pAgentId;
         }
@@ -1130,7 +1145,7 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
 
   const handleMentionMember = useCallback(
     (session: SessionMemberItem) => {
-      const nodeId = normalizeNodeId(session.nodeId);
+      const nodeId = normalizePeerId(session.nodeId);
       const authMeta = lookupAuthoritativeAgentMeta(
         {
           nodeId,
@@ -1226,6 +1241,7 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
           agentParticipants={agentParticipants}
           isProjectGroup={isProjectGroup}
           isArchivedProjectGroup={isArchivedProjectGroup}
+          isOwnerOffline={isOwnerOffline}
           isGroupChannel={isGroupChannel}
           isTransparentAgentDm={isTransparentAgentDm}
           isActiveDmPinned={isActiveDmPinned}
@@ -1318,7 +1334,7 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
                   const dividerLabel = showTimeDivider ? formatTimeDivider(message.createdAt) : '';
 
                   return (
-                    <Fragment key={message.id}>
+                    <Fragment key={message.msgUid}>
                       {dividerLabel && (
                         <div
                           data-testid="group-time-divider"
@@ -1339,7 +1355,7 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
                         ownerSessionLabel={
                           message.senderType === 'owner' && message.sessionId
                             ? (
-                                ownerSessionLabelById.get(`${normalizeNodeId(message.nodeId)}:${message.sessionId}`)
+                                ownerSessionLabelById.get(`${normalizePeerId(message.nodeId)}:${message.sessionId}`)
                                 ?? ownerSessionLabelById.get(message.sessionId)
                                 ?? null
                               )
@@ -1353,7 +1369,7 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
                             if (message.senderType === 'system') {
                               return null;
                             }
-                            const msgNode = normalizeNodeId(message.nodeId);
+                            const msgNode = normalizePeerId(message.nodeId);
                             const msgSid = message.sessionId?.trim().toLowerCase();
                             if (msgSid) {
                               const bySession = participantNameLookup.bySession.get(`${msgNode}:${msgSid}`);
@@ -1369,7 +1385,7 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
                         }
                         senderAvatarPokemonId={
                           (() => {
-                            const msgNode = normalizeNodeId(message.nodeId);
+                            const msgNode = normalizePeerId(message.nodeId);
                             const msgTask = message.senderType === 'owner' ? COORDINATOR_TASK_ID : message.taskId?.trim();
                             const authoritative = lookupAuthoritativeAvatarPokemonId(
                               {
@@ -1393,7 +1409,7 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
                             if (message.senderType === 'user' || message.senderType === 'system') {
                               return null;
                             }
-                            const msgNode = normalizeNodeId(message.nodeId);
+                            const msgNode = normalizePeerId(message.nodeId);
                             const msgTask = message.senderType === 'owner' ? COORDINATOR_TASK_ID : message.taskId?.trim();
                             return (
                               lookupAuthoritativeAgentMeta(
@@ -1418,8 +1434,8 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
                             agentId: message.agentId ?? null,
                           })
                         }
-                        onQuoteMessage={isArchivedProjectGroup ? undefined : composer.setReplyQuote}
-                        onMentionSender={isArchivedProjectGroup ? undefined : composer.insertMentionIntoComposer}
+                        onQuoteMessage={isComposerReadOnly ? undefined : composer.setReplyQuote}
+                        onMentionSender={isComposerReadOnly ? undefined : composer.insertMentionIntoComposer}
                       />
                     </Fragment>
                   );
@@ -1455,8 +1471,11 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
           isProjectGroup={isProjectGroup}
           isMainGroup={isMainGroup}
           isTransparentAgentDm={isTransparentAgentDm}
-          isReadOnly={isArchivedProjectGroup}
+          isReadOnly={isComposerReadOnly}
+          readOnlyReason={composerReadOnlyReason}
           errorBannerMessage={composer.uploadError || error}
+          noticeBanner={sendNotice?.channelId === activeChannelId ? sendNotice : null}
+          onDismissNotice={clearSendNotice}
           activeDraft={composer.activeDraftEntry}
           replyQuote={composer.replyQuote}
           onClearReplyQuote={composer.clearReplyQuote}
@@ -1511,7 +1530,7 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
                 isLoading={isLoadingMembers}
                 onStartDm={startDmChannel}
                 onOpenTerminal={handleOpenMemberTerminal}
-                onMentionMember={isArchivedProjectGroup ? undefined : handleMentionMember}
+                onMentionMember={isComposerReadOnly ? undefined : handleMentionMember}
                 onFocusTask={handleFocusTask}
                 onCollapse={handleCollapseMembersSidebar}
               />
@@ -1527,7 +1546,7 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
             isLoading={isLoadingMembers}
             onStartDm={startDmChannel}
             onOpenTerminal={handleOpenMemberTerminal}
-            onMentionMember={isArchivedProjectGroup ? undefined : handleMentionMember}
+            onMentionMember={isComposerReadOnly ? undefined : handleMentionMember}
             onFocusTask={handleFocusTask}
             onCollapse={handleCollapseMembersSidebar}
           />

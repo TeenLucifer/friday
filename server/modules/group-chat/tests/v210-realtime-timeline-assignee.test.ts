@@ -18,6 +18,7 @@ import {
   GROUP_CHANNELS_TABLE_SCHEMA_SQL,
   GROUP_CURSORS_TABLE_SCHEMA_SQL,
   GROUP_MESSAGES_TABLE_SCHEMA_SQL,
+  SYNC_V3_TABLES_SCHEMA_SQL,
   WORKBENCH_AGENTS_TABLES_SCHEMA_SQL,
   WORKBENCH_TASKS_TABLES_SCHEMA_SQL,
 } from '@/modules/database/index.js';
@@ -29,11 +30,12 @@ import {
   MAIN_GROUP_CHANNEL_ID,
   USER_READER_ID,
 } from '@/modules/group-chat/index.js';
+import { createSyncRepository, createSyncService } from '@/modules/sync/index.js';
 import { createTasksService } from '@/modules/tasks/index.js';
 import { WS_OPEN_STATE, type ManagedPtyStatusSnapshot } from '@/modules/websocket/index.js';
 import { AppError } from '@/shared/utils.js';
 
-function createTestDb() {
+function createTestDb(peerId = 'node-self') {
   const db = new Database(':memory:');
   db.exec(`
     ${GROUP_CHANNELS_TABLE_SCHEMA_SQL}
@@ -41,17 +43,29 @@ function createTestDb() {
     ${GROUP_CURSORS_TABLE_SCHEMA_SQL}
     ${WORKBENCH_TASKS_TABLES_SCHEMA_SQL}
     ${WORKBENCH_AGENTS_TABLES_SCHEMA_SQL}
+    ${SYNC_V3_TABLES_SCHEMA_SQL}
     CREATE TABLE IF NOT EXISTS app_config (
       key TEXT PRIMARY KEY NOT NULL,
       value TEXT NOT NULL,
       updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
     );
   `);
+  const groupRepo = createGroupChatRepository(() => db);
+  const agentsRepo = createWorkbenchAgentsRepository(() => db);
+  const tasksRepo = createWorkbenchTasksRepository(() => db);
+  const syncRepo = createSyncRepository(() => db);
+  const syncService = createSyncService({
+    getSelfPeerId: () => peerId,
+    repository: syncRepo,
+  });
   return {
     db,
-    groupRepo: createGroupChatRepository(() => db),
-    agentsRepo: createWorkbenchAgentsRepository(() => db),
-    tasksRepo: createWorkbenchTasksRepository(() => db),
+    peerId,
+    groupRepo,
+    agentsRepo,
+    tasksRepo,
+    syncRepo,
+    syncService,
   };
 }
 
@@ -66,63 +80,46 @@ async function waitForCondition(predicate: () => boolean, timeoutMs = 2_500): Pr
 
 function createMockWsClient() {
   const sent: Array<Record<string, unknown>> = [];
+  const listeners = new Map<string, Set<(...args: unknown[]) => void>>();
   return {
     readyState: WS_OPEN_STATE,
     sent,
     send(data: string) {
       sent.push(JSON.parse(data) as Record<string, unknown>);
     },
+    on(event: string, listener: (...args: unknown[]) => void) {
+      let set = listeners.get(event);
+      if (!set) {
+        set = new Set();
+        listeners.set(event, set);
+      }
+      set.add(listener);
+    },
+    close() {
+      for (const fn of listeners.get('close') ?? []) fn();
+    },
   };
 }
 
-describe('v2.10.0 Track 1 backend sweep (B04/B05/B06/B07/B08/B12/B17/R02)', () => {
-  it('B04: local publishAgentMetaUpdated and agent lifecycle hooks broadcast agents_updated over local /ws/group', async () => {
-    const { db, groupRepo, agentsRepo, tasksRepo } = createTestDb();
+describe('v3.0.0 Track 1 backend sweep (B04/B05/B06/B07/B08/B12/B17/R02/B25/B27)', () => {
+  it('B04: local agent create/update/archive/delete emits sync_ops and broadcasts sync_delta(agent) over /ws/group', async () => {
+    const { db, groupRepo, agentsRepo, tasksRepo, syncService } = createTestDb('peer-b04');
     const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'friday-b04-'));
     try {
-      const groupService = createGroupChatService({ repository: groupRepo, agentsRepository: agentsRepo });
+      const groupService = createGroupChatService({
+        repository: groupRepo,
+        agentsRepository: agentsRepo,
+        syncService,
+        getNodeId: () => 'peer-b04',
+      });
       const wsClient = createMockWsClient();
-      const detach = groupService.attachWebSocketClient(wsClient);
+      groupService.handleWebSocketConnection(wsClient);
 
       const agentsService = createAgentsService({
         workbenchRoot: tmpRoot,
         agentsRepository: agentsRepo,
         tasksRepository: tasksRepo,
-        getOnAgentMetaCreated: () => (created) => {
-          groupService.publishAgentMetaUpdated(
-            {
-              nodeId: created.nodeId || 'local',
-              agentId: created.id,
-              name: created.name,
-              role: created.role,
-              status: created.status,
-            },
-            { origin: 'local' },
-          );
-        },
-        getOnAgentUpdated: () => (updated) => {
-          groupService.publishAgentMetaUpdated(
-            {
-              nodeId: updated.nodeId || 'local',
-              agentId: updated.id,
-              name: updated.name,
-              role: updated.role,
-              status: updated.status,
-            },
-            { origin: 'local' },
-          );
-        },
-        getOnAgentDeleted: () => (deleted) => {
-          groupService.publishAgentMetaUpdated(
-            {
-              nodeId: deleted.nodeId || 'local',
-              agentId: deleted.id,
-              name: deleted.name,
-              status: 'deleted',
-            },
-            { origin: 'local' },
-          );
-        },
+        syncService,
       });
 
       const created = await agentsService.createAgent({
@@ -135,25 +132,18 @@ describe('v2.10.0 Track 1 backend sweep (B04/B05/B06/B07/B08/B12/B17/R02)', () =
       await agentsService.updateAgent(created.id, { status: 'archived' });
       await agentsService.deleteAgent(created.id);
 
-      const agentFrames = wsClient.sent.filter((f) => f.type === 'agents_updated');
-      assert.equal(agentFrames.length, 4);
-      assert.deepEqual(
-        agentFrames.map((f) => ({ nodeId: f.nodeId, agentId: f.agentId })),
-        [
-          { nodeId: 'local', agentId: 'agent-b04' },
-          { nodeId: 'local', agentId: 'agent-b04' },
-          { nodeId: 'local', agentId: 'agent-b04' },
-          { nodeId: 'local', agentId: 'agent-b04' },
-        ],
+      const deltaFrames = wsClient.sent.filter(
+        (f) => f.type === 'sync_delta' && Array.isArray(f.domains) && f.domains.includes('agent'),
       );
-      detach();
+      assert.equal(deltaFrames.length, 4);
+      wsClient.close();
     } finally {
       db.close();
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
   });
 
-  it('B05/B08: listLocalMembers merges live PTY by agentId without bare-taskId ghosts, and archive/delete stops live PTYs', async () => {
+  it('B05/B08: collectLocalMembersSnapshot merges live PTY by agentId without bare-taskId ghosts, and archive/delete stops live PTYs', async () => {
     const { db, groupRepo, agentsRepo, tasksRepo } = createTestDb();
     const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'friday-b05-b08-'));
     try {
@@ -260,8 +250,8 @@ describe('v2.10.0 Track 1 backend sweep (B04/B05/B06/B07/B08/B12/B17/R02)', () =
       assert.equal(stoppedCalls[0].agentId, 'eng-to-archive');
       assert.equal(stoppedCalls[0].sessionId, 'sess-temp-1');
 
-      // Even if a residual PTY snapshot lingers, listLocalMembers MUST exclude archived agent AND bare-taskId ghost!
-      const membersSnap = await groupService.listLocalMembers({ includeDone: true });
+      // Even if a residual PTY snapshot lingers, collectLocalMembersSnapshot MUST exclude archived agent AND bare-taskId ghost!
+      const membersSnap = await groupService.collectLocalMembersSnapshot({ includeDone: true });
       assert.deepEqual(
         membersSnap.members.map((m) => ({ agentId: m.agentId, alive: m.alive, ptyKey: m.ptyKey })),
         [{ agentId: 'eng-active', alive: true, ptyKey: 'pty-eng-active' }],
@@ -273,7 +263,7 @@ describe('v2.10.0 Track 1 backend sweep (B04/B05/B06/B07/B08/B12/B17/R02)', () =
       assert.equal(stoppedCalls[1].agentId, 'eng-to-archive');
 
       // Even after deletion, its residual tagged PTY still never re-appears as a ghost member!
-      const afterDeleteSnap = await groupService.listLocalMembers({ includeDone: true });
+      const afterDeleteSnap = await groupService.collectLocalMembersSnapshot({ includeDone: true });
       assert.deepEqual(
         afterDeleteSnap.members.map((m) => m.agentId),
         ['eng-active'],
@@ -284,10 +274,10 @@ describe('v2.10.0 Track 1 backend sweep (B04/B05/B06/B07/B08/B12/B17/R02)', () =
     }
   });
 
-  it('B07: 3-node out-of-order replay produces identical message timeline, beforeId pagination, and lastMessagePreview', () => {
-    const nodeA = createTestDb();
-    const nodeB = createTestDb();
-    const nodeC = createTestDb();
+  it('B07: 3-node out-of-order replay produces identical message timeline, beforeCursor pagination, and lastMessagePreview', () => {
+    const nodeA = createTestDb('peer-a');
+    const nodeB = createTestDb('peer-b');
+    const nodeC = createTestDb('peer-c');
     try {
       const m1 = {
         msgUid: 'uid-001',
@@ -347,11 +337,11 @@ describe('v2.10.0 Track 1 backend sweep (B04/B05/B06/B07/B08/B12/B17/R02)', () =
         const mainSummary = listedSummaries.find((c) => c.id === MAIN_GROUP_CHANNEL_ID);
         assert.equal(mainSummary?.lastMessagePreview, 'Final latest preview message');
 
-        // Backward pagination from `uid-002-b` (even when `uid-001` has a HIGHER autoincrement id on nodeB/nodeC!)
-        const anchorId = listed.messages[2].id;
+        // Backward pagination from `uid-002-b` using canonical HLC `beforeCursor`
+        const anchorCursor = listed.messages[2].sortKey;
         const pageBefore = node.groupRepo.listMessages({
           channelId: MAIN_GROUP_CHANNEL_ID,
-          beforeId: anchorId,
+          beforeCursor: anchorCursor,
           limit: 2,
         });
         assert.deepEqual(
@@ -367,25 +357,30 @@ describe('v2.10.0 Track 1 backend sweep (B04/B05/B06/B07/B08/B12/B17/R02)', () =
     }
   });
 
-  it('B12: archived project group rejects live sendMessage and non-replay ingestRemoteMessage with 403 CHANNEL_ARCHIVED_READONLY while allowing replay & system notices', async () => {
-    const { db, groupRepo, agentsRepo, tasksRepo } = createTestDb();
+  it('B12: archived project group rejects live sendMessage with 403 CHANNEL_ARCHIVED_READONLY while allowing historical sync replay', async () => {
+    const { db, groupRepo, agentsRepo, tasksRepo, syncService } = createTestDb('peer-b12');
     const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'friday-b12-'));
     try {
       const tasksService = createTasksService({
         workbenchRoot: tmpRoot,
         repository: tasksRepo,
         agentsRepository: agentsRepo,
+        syncService,
+        getSelfPeerId: () => 'peer-b12',
         broadcast: () => undefined,
       });
       const groupService = createGroupChatService({
         repository: groupRepo,
         agentsRepository: agentsRepo,
         tasksService,
+        syncService,
+        getNodeId: () => 'peer-b12',
       });
 
       const project = await tasksService.createTask({ id: 'proj-b12', title: 'B12 归档测试项目' });
       const { channel } = groupService.ensureProjectGroupChannel({
         projectId: project.id,
+        projectNodeId: 'peer-b12',
         projectTitle: project.title,
         projectStatus: 'in_progress',
         members: [],
@@ -403,6 +398,7 @@ describe('v2.10.0 Track 1 backend sweep (B04/B05/B06/B07/B08/B12/B17/R02)', () =
       await tasksService.updateTask(project.id, { status: 'archived' });
       groupService.syncProjectGroupChannel({
         projectId: project.id,
+        projectNodeId: 'peer-b12',
         projectTitle: project.title,
         projectStatus: 'archived',
         members: [],
@@ -419,20 +415,24 @@ describe('v2.10.0 Track 1 backend sweep (B04/B05/B06/B07/B08/B12/B17/R02)', () =
         (err: unknown) => err instanceof AppError && err.statusCode === 403 && err.code === 'CHANNEL_ARCHIVED_READONLY',
       );
 
-      // 2. Non-replay remote write -> 403 CHANNEL_ARCHIVED_READONLY.
-      assert.throws(
-        () =>
-          groupService.ingestRemoteMessage({
-            direction: 'upstream',
-            sourceNodeId: 'node-remote',
-            isReplay: false,
-            message: {
-              id: 99,
-              msgUid: 'b12-live-remote',
+      // 2. Historical replay via syncService (`isReplay: true`) MUST still persist unconditionally!
+      const applied = syncService.applySyncOps(
+        [
+          {
+            originPeerId: 'peer-remote',
+            originEpoch: 'epoch-remote',
+            originSeq: 1,
+            hlc: '0000000000001_0000_peer-remote',
+            domain: 'message',
+            entityKey: 'b12-replay-hist',
+            opType: 'append',
+            payload: {
+              msgUid: 'b12-replay-hist',
+              sortKey: '0000000000001_0000_peer-remote:b12-replay-hist',
               channelId: channel.id,
               senderType: 'member',
               senderName: 'RemoteAgent',
-              nodeId: 'node-remote',
+              nodeId: 'peer-remote',
               nodeName: 'Remote',
               taskId: project.id,
               taskTitle: project.title,
@@ -441,46 +441,20 @@ describe('v2.10.0 Track 1 backend sweep (B04/B05/B06/B07/B08/B12/B17/R02)', () =
               kind: 'chat',
               background: null,
               conclusion: null,
-              content: '远端实时写入',
+              content: '历史回放消息',
               artifacts: [],
               attachments: [],
               mentions: [],
               needsUserAttention: false,
-              createdAt: '2026-12-11T10:05:00.000Z',
+              createdAt: '2026-12-11T09:50:00.000Z',
             },
-          }),
-        (err: unknown) => err instanceof AppError && err.statusCode === 403 && err.code === 'CHANNEL_ARCHIVED_READONLY',
+          },
+        ],
+        { isReplay: true },
       );
-
-      // 3. Historical replay (`isReplay: true`) MUST still succeed!
-      const replayed = groupService.ingestRemoteMessage({
-        direction: 'upstream',
-        sourceNodeId: 'node-remote',
-        isReplay: true,
-        message: {
-          id: 98,
-          msgUid: 'b12-replay-hist',
-          channelId: channel.id,
-          senderType: 'member',
-          senderName: 'RemoteAgent',
-          nodeId: 'node-remote',
-          nodeName: 'Remote',
-          taskId: project.id,
-          taskTitle: project.title,
-          sessionId: null,
-          provider: null,
-          kind: 'chat',
-          background: null,
-          conclusion: null,
-          content: '历史回放消息',
-          artifacts: [],
-          attachments: [],
-          mentions: [],
-          needsUserAttention: false,
-          createdAt: '2026-12-11T09:50:00.000Z',
-        },
-      });
-      assert.equal(replayed.message.content, '历史回放消息');
+      assert.equal(applied.appliedOps.length, 1);
+      const msgs = groupService.readMessages({ channelId: channel.id, limit: 10 }).messages;
+      assert.ok(msgs.some((m) => m.msgUid === 'b12-replay-hist' && m.content === '历史回放消息'));
     } finally {
       db.close();
       fs.rmSync(tmpRoot, { recursive: true, force: true });
@@ -488,7 +462,7 @@ describe('v2.10.0 Track 1 backend sweep (B04/B05/B06/B07/B08/B12/B17/R02)', () =
   });
 
   it('B17: subtask composite (assigneeNodeId, assigneeAgentId) isolates same-ID _friday across nodes and merges borrowedAssignedTasks', async () => {
-    const { db, agentsRepo, tasksRepo } = createTestDb();
+    const { db, agentsRepo, tasksRepo } = createTestDb('node-self');
     const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'friday-b17-'));
     try {
       const agentsService = createAgentsService({
@@ -500,6 +474,7 @@ describe('v2.10.0 Track 1 backend sweep (B04/B05/B06/B07/B08/B12/B17/R02)', () =
         workbenchRoot: tmpRoot,
         repository: tasksRepo,
         agentsRepository: agentsRepo,
+        getSelfPeerId: () => 'node-self',
         broadcast: () => undefined,
       });
 
@@ -529,7 +504,7 @@ describe('v2.10.0 Track 1 backend sweep (B04/B05/B06/B07/B08/B12/B17/R02)', () =
       assert.equal(subRemote.assigneeAgentId, '_friday');
       assert.equal(subRemote.assigneeNodeId, 'node-b');
       assert.equal(subLocal.assigneeAgentId, '_friday');
-      assert.equal(subLocal.assigneeNodeId, 'local');
+      assert.equal(subLocal.assigneeNodeId, 'node-self');
 
       // Node C's local `_friday` MUST ONLY see `sub-local` — NEVER `sub-node-b`!
       const localList = await agentsService.listAgents({ scope: 'local' });
@@ -573,25 +548,46 @@ describe('v2.10.0 Track 1 backend sweep (B04/B05/B06/B07/B08/B12/B17/R02)', () =
     }
   });
 
-  it('B06 & R02: cross-node /ws/group-sync hot-pushes tasks_updated and syncs same-user read_cursor_updated across group & DM channels without looping', async () => {
-    const storeA = createTestDb();
-    const storeB = createTestDb();
+  it('B06 & R02: cross-node /ws/group-sync hot-pushes sync_delta(task) and syncs same-user read_cursor across group & canonical DM channels without looping', async () => {
+    const storeA = createTestDb('peer-a');
+    const storeB = createTestDb('peer-b');
     const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'friday-b06-r02-'));
     const token = 'test-pair-token';
 
-    const serviceA = createGroupChatService({ repository: storeA.groupRepo, getNodeName: () => 'Node-A' });
-    const serviceB = createGroupChatService({ repository: storeB.groupRepo, getNodeName: () => 'Node-B' });
+    const pairedNodeB = {
+      id: 'peer-b',
+      name: 'Node-B',
+      url: 'http://127.0.0.1:0',
+      token,
+      insecureTls: false,
+      peerId: 'peer-b',
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    };
+    const serviceA = createGroupChatService({
+      repository: storeA.groupRepo,
+      syncService: storeA.syncService,
+      getNodeId: () => 'peer-a',
+      getNodeName: () => 'Node-A',
+      listRemoteNodes: () => [pairedNodeB],
+    });
+    const serviceB = createGroupChatService({
+      repository: storeB.groupRepo,
+      syncService: storeB.syncService,
+      getNodeId: () => 'peer-b',
+      getNodeName: () => 'Node-B',
+    });
 
     const wsBrowserA = createMockWsClient();
     const wsBrowserB = createMockWsClient();
-    serviceA.attachWebSocketClient(wsBrowserA);
-    serviceB.attachWebSocketClient(wsBrowserB);
+    serviceA.handleWebSocketConnection(wsBrowserA);
+    serviceB.handleWebSocketConnection(wsBrowserB);
 
     const serverB = http.createServer();
     const wssB = new WebSocketServer({ noServer: true });
     const syncB = createGroupChatSyncManager({
       groupChatService: serviceB,
-      getSelfPeerId: () => 'peer-b',
+      syncService: storeB.syncService,
     });
     serverB.on('upgrade', (req, socket, head) => {
       wssB.handleUpgrade(req, socket, head, (ws) => {
@@ -604,11 +600,11 @@ describe('v2.10.0 Track 1 backend sweep (B04/B05/B06/B07/B08/B12/B17/R02)', () =
 
     const syncA = createGroupChatSyncManager({
       groupChatService: serviceA,
-      getSelfPeerId: () => 'peer-a',
+      syncService: storeA.syncService,
       nodesService: {
         listStoredRemoteNodes: () => [
           {
-            id: 'node-b',
+            id: 'peer-b',
             name: 'Node-B',
             url: `http://127.0.0.1:${portB}`,
             token,
@@ -626,26 +622,28 @@ describe('v2.10.0 Track 1 backend sweep (B04/B05/B06/B07/B08/B12/B17/R02)', () =
     try {
       syncB.start();
       syncA.start();
-      await waitForCondition(() => syncA.getSyncStatuses()[0]?.state === 'connected');
+      await waitForCondition(() => syncA.getStatusSnapshots()[0]?.state === 'connected');
       await new Promise((resolve) => setTimeout(resolve, 40));
 
-      // 1. B06: Task mutation on Node B pushes `tasks_updated` over `/ws/group-sync` -> Node A broadcasts `{ type: 'tasks_updated', nodeId: 'node-b', taskId }` on `/ws/group`.
+      // 1. B06: Task mutation on Node B pushes `task` op over `/ws/group-sync` -> Node A broadcasts `sync_delta` with `domains: ['task']` on `/ws/group`.
       const tasksServiceB = createTasksService({
         workbenchRoot: tmpRoot,
         repository: storeB.tasksRepo,
         agentsRepository: storeB.agentsRepo,
+        syncService: storeB.syncService,
+        getSelfPeerId: () => 'peer-b',
         broadcast: () => undefined,
-        getOnTasksMutated: () => ({ taskId }) => {
-          serviceB.publishTasksUpdated({ nodeId: 'local', taskId }, { origin: 'local' });
-        },
       });
       await tasksServiceB.createTask({ id: 'proj-hot-b', title: '热推送项目' });
 
       await waitForCondition(() =>
-        wsBrowserA.sent.some((f) => f.type === 'tasks_updated' && f.nodeId === 'node-b' && f.taskId === 'proj-hot-b'),
+        wsBrowserA.sent.some((f) => f.type === 'sync_delta' && Array.isArray(f.domains) && f.domains.includes('task')),
       );
       assert.ok(
-        wsBrowserB.sent.some((f) => f.type === 'tasks_updated' && f.nodeId === 'local' && f.taskId === 'proj-hot-b'),
+        wsBrowserB.sent.some((f) => f.type === 'sync_delta' && Array.isArray(f.domains) && f.domains.includes('task')),
+      );
+      assert.ok(
+        storeA.syncRepo.listReplicatedTasks({ ownerPeerIds: ['peer-b'] }).some((t) => t.taskId === 'proj-hot-b'),
       );
 
       // 2. R02: Agent sends a message on Node B -> synced to Node A (both nodes have unreadCount = 1).
@@ -659,53 +657,61 @@ describe('v2.10.0 Track 1 backend sweep (B04/B05/B06/B07/B08/B12/B17/R02)', () =
       assert.equal(serviceA.getUserUnreadCount(), 1);
       assert.equal(serviceB.getUserUnreadCount(), 1);
 
-      // User reads on Node A -> Node A broadcasts `read_cursor_updated` AND syncs to Node B!
+      // User reads on Node A -> Node A broadcasts `group_chat.read` + `sync_delta` AND syncs `read_cursor` op to Node B!
       serviceA.markRead({ channelId: MAIN_GROUP_CHANNEL_ID, readerId: USER_READER_ID });
       assert.equal(serviceA.getUserUnreadCount(), 0);
       assert.ok(
         wsBrowserA.sent.some(
-          (f) => f.type === 'read_cursor_updated' && f.channelId === MAIN_GROUP_CHANNEL_ID && f.unreadCount === 0,
+          (f) => f.type === 'group_chat.read' && f.channelId === MAIN_GROUP_CHANNEL_ID && f.channelUnreadCount === 0,
         ),
       );
 
       await waitForCondition(() => serviceB.getUserUnreadCount() === 0);
       assert.ok(
         wsBrowserB.sent.some(
-          (f) => f.type === 'read_cursor_updated' && f.channelId === MAIN_GROUP_CHANNEL_ID && f.unreadCount === 0,
+          (f) => f.type === 'sync_delta' && Array.isArray(f.domains) && f.domains.includes('read_cursor'),
         ),
       );
       assert.equal(
-        storeB.groupRepo.getCursor(USER_READER_ID, MAIN_GROUP_CHANNEL_ID).lastMessageId,
-        sentOnB.message.id,
+        storeB.groupRepo.getCursor(USER_READER_ID, MAIN_GROUP_CHANNEL_ID).lastReadSortKey,
+        sentOnB.message.sortKey,
       );
 
-      // 3. R02 DM channel perspective symmetry + createdAt fallback:
-      const dmChannelA = buildDmChannelId('user:local', 'agent:node-b:eng-b');
-      const dmChannelB = buildDmChannelId('user:local', 'agent:local:eng-b');
-      storeB.groupRepo.upsertChannel({
-        id: dmChannelB,
-        kind: 'dm',
-        title: 'B工程师',
-        participants: [
-          { key: 'user:local', kind: 'user', nodeId: 'local', label: '我' },
-          { key: 'agent:local:eng-b', kind: 'task', nodeId: 'local', agentId: 'eng-b', label: 'B工程师' },
-        ],
+      // 3. R02 DM channel canonical ID symmetry (identical across all nodes — zero perspective rewriting!):
+      const dmChannelId = buildDmChannelId('user:global', 'agent:peer-b:eng-b');
+      storeB.syncService.emitLocalOp({
+        domain: 'channel',
+        entityKey: dmChannelId,
+        opType: 'upsert',
+        payload: {
+          id: dmChannelId,
+          kind: 'dm',
+          title: 'B工程师',
+          participants: [
+            { key: 'user:global', kind: 'user', nodeId: 'peer-b', label: '我' },
+            { key: 'agent:peer-b:eng-b', kind: 'task', nodeId: 'peer-b', agentId: 'eng-b', label: 'B工程师' },
+          ],
+          rev: 1,
+        },
+        suppressLiveWakeup: true,
       });
       const dmMsg = await serviceB.sendMessage({
-        channelId: dmChannelB,
+        channelId: dmChannelId,
         senderType: 'member',
         senderName: 'B工程师',
         agentId: 'eng-b',
         content: 'DM 未读消息',
       });
-      await waitForCondition(() => serviceA.readMessages({ channelId: dmChannelA, limit: 10 }).messages.length === 1);
+      await waitForCondition(() => serviceA.readMessages({ channelId: dmChannelId, limit: 10 }).messages.length === 1);
       assert.equal(serviceA.getUserUnreadCount(), 1);
       assert.equal(serviceB.getUserUnreadCount(), 1);
 
-      serviceA.markRead({ channelId: dmChannelA, readerId: USER_READER_ID });
+      serviceA.markRead({ channelId: dmChannelId, readerId: USER_READER_ID });
       await waitForCondition(() => serviceB.getUserUnreadCount() === 0);
-      assert.equal(storeB.groupRepo.getCursor(USER_READER_ID, dmChannelB).lastMessageId, dmMsg.message.id);
+      assert.equal(storeB.groupRepo.getCursor(USER_READER_ID, dmChannelId).lastReadSortKey, dmMsg.message.sortKey);
     } finally {
+      wsBrowserA.close();
+      wsBrowserB.close();
       syncA.stop();
       syncB.stop();
       wssB.close();
@@ -779,7 +785,7 @@ describe('v2.10.0 Track 1 backend sweep (B04/B05/B06/B07/B08/B12/B17/R02)', () =
         dispatchStatus: 'created',
         dispatchedAt: spawnTimeMs,
         pendingInjection: true,
-        baselineMessageId: 0,
+        baselineSortKey: '',
         baselineAgyLastModifiedMs: null,
         baselineClaudeStatusUpdatedAt: null,
       });
@@ -799,45 +805,103 @@ describe('v2.10.0 Track 1 backend sweep (B04/B05/B06/B07/B08/B12/B17/R02)', () =
     }
   });
 
-  it('B27: persists group_messages.avatar_pokemon_id and SQLite offline remote-avatar-cache so offline remote coordinator (#487 Giratina) never loses avatar across restarts', async () => {
-    const { db, groupRepo, agentsRepo } = createTestDb();
+  it('B27: persists group_messages.avatar_pokemon_id and SQLite replicated_agents so offline remote coordinator (#487 Giratina) never loses avatar across restarts', () => {
+    const { db, groupRepo, agentsRepo, syncService } = createTestDb('peer-mac');
     try {
-      const xiaoxinNode = {
-        id: 'node-xiaoxin',
-        name: '小新',
-        url: 'http://127.0.0.1:39999',
-        token: 'tok-xiaoxin',
-        insecureTls: false,
-        peerId: 'peer-xiaoxin',
-        createdAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString(),
-      };
-
-      // 1. Before restart: Xiaoxin is online; Mac fetches its remote agents (#487 Giratina, #383 Groudon)
-      //    and ingests a synced message from Giratina + a pre-upgrade legacy message with NULL avatar_pokemon_id.
-      const serviceBeforeRestart = createGroupChatService({
-        repository: groupRepo,
-        agentsRepository: agentsRepo,
-        listRemoteNodes: () => [xiaoxinNode],
-        fetchRemoteNodeAgents: async () => [
-          { id: '_friday', name: '骑拉帝纳', role: '总控', sessionId: 'sess-giratina', avatarPokemonId: 487 },
-          { id: 'win-dev', name: '固拉多', role: '工程全栈', sessionId: 'sess-groudon', avatarPokemonId: 383 },
+      // 1. Before restart: Xiaoxin (`peer-xiaoxin`) replicated its agents (#487 Giratina, #383 Groudon)
+      //    and a message from Giratina into Mac's SQLite via sync_ops.
+      syncService.applySyncOps(
+        [
+          {
+            originPeerId: 'peer-xiaoxin',
+            originEpoch: 'epoch-xiaoxin',
+            originSeq: 1,
+            hlc: '0000000000001_0000_peer-xiaoxin',
+            domain: 'agent',
+            entityKey: 'peer-xiaoxin:_friday',
+            opType: 'upsert',
+            payload: {
+              ownerPeerId: 'peer-xiaoxin',
+              agentId: '_friday',
+              name: '骑拉帝纳',
+              role: '总控',
+              provider: 'claude',
+              sessionId: 'sess-giratina',
+              avatarPokemonId: 487,
+              status: 'active',
+              rev: 1,
+              updatedAt: '2026-12-11T12:00:00.000Z',
+            },
+          },
+          {
+            originPeerId: 'peer-xiaoxin',
+            originEpoch: 'epoch-xiaoxin',
+            originSeq: 2,
+            hlc: '0000000000002_0000_peer-xiaoxin',
+            domain: 'agent',
+            entityKey: 'peer-xiaoxin:win-dev',
+            opType: 'upsert',
+            payload: {
+              ownerPeerId: 'peer-xiaoxin',
+              agentId: 'win-dev',
+              name: '固拉多',
+              role: '工程全栈',
+              provider: 'codex',
+              sessionId: 'sess-groudon',
+              avatarPokemonId: 383,
+              status: 'active',
+              rev: 1,
+              updatedAt: '2026-12-11T12:00:00.000Z',
+            },
+          },
+          {
+            originPeerId: 'peer-xiaoxin',
+            originEpoch: 'epoch-xiaoxin',
+            originSeq: 3,
+            hlc: '0000000000003_0000_peer-xiaoxin',
+            domain: 'message',
+            entityKey: 'b27-giratina-msg-1',
+            opType: 'append',
+            payload: {
+              msgUid: 'b27-giratina-msg-1',
+              sortKey: '0000000000003_0000_peer-xiaoxin:b27-giratina-msg-1',
+              channelId: MAIN_GROUP_CHANNEL_ID,
+              senderType: 'owner',
+              senderName: '骑拉帝纳',
+              nodeId: 'peer-xiaoxin',
+              nodeName: '小新',
+              taskId: '_friday',
+              taskTitle: '星期五',
+              agentId: '_friday',
+              sessionId: 'sess-giratina',
+              provider: 'claude',
+              avatarPokemonId: 487,
+              kind: 'chat',
+              background: null,
+              conclusion: null,
+              content: '小新在线汇报',
+              artifacts: [],
+              attachments: [],
+              mentions: [],
+              needsUserAttention: false,
+              createdAt: '2026-12-11T12:00:00.000Z',
+            },
+          },
         ],
-      });
+        { isReplay: true },
+      );
 
-      await serviceBeforeRestart.refreshRemoteAgentAvatars({ force: true });
-
-      const dmChannelId = buildDmChannelId('user:local', 'agent:node-xiaoxin:_friday');
+      const dmChannelId = buildDmChannelId('user:global', 'agent:peer-xiaoxin:_friday');
       groupRepo.upsertChannel({
         id: dmChannelId,
         kind: 'dm',
         title: '我 ↔ 骑拉帝纳',
         participants: [
-          { key: 'user:local', kind: 'user', nodeId: 'local', label: '我' },
+          { key: 'user:global', kind: 'user', nodeId: 'peer-mac', label: '我' },
           {
-            key: 'agent:node-xiaoxin:_friday',
+            key: 'agent:peer-xiaoxin:_friday',
             kind: 'owner',
-            nodeId: 'node-xiaoxin',
+            nodeId: 'peer-xiaoxin',
             taskId: '_friday',
             agentId: '_friday',
             sessionId: 'sess-giratina',
@@ -846,37 +910,6 @@ describe('v2.10.0 Track 1 backend sweep (B04/B05/B06/B07/B08/B12/B17/R02)', () =
           },
         ],
       });
-
-      const ingested = serviceBeforeRestart.ingestRemoteMessage({
-        direction: 'upstream',
-        sourceNodeId: 'node-xiaoxin',
-        sourceNodeName: '小新',
-        message: {
-          id: 101,
-          msgUid: 'b27-giratina-msg-1',
-          channelId: MAIN_GROUP_CHANNEL_ID,
-          senderType: 'owner',
-          senderName: '骑拉帝纳',
-          nodeId: 'local',
-          nodeName: '小新',
-          taskId: '_friday',
-          taskTitle: '星期五',
-          agentId: '_friday',
-          sessionId: 'sess-giratina',
-          provider: 'claude',
-          avatarPokemonId: 487,
-          kind: 'chat',
-          background: null,
-          conclusion: null,
-          content: '小新在线汇报',
-          artifacts: [],
-          attachments: [],
-          mentions: [],
-          needsUserAttention: false,
-          createdAt: '2026-12-11T12:00:00.000Z',
-        },
-      });
-      assert.equal(ingested.message.avatarPokemonId, 487);
 
       // Verify SQLite `group_messages.avatar_pokemon_id` was persisted directly on the row.
       const rawRow = db
@@ -890,7 +923,7 @@ describe('v2.10.0 Track 1 backend sweep (B04/B05/B06/B07/B08/B12/B17/R02)', () =
         channelId: MAIN_GROUP_CHANNEL_ID,
         senderType: 'member',
         senderName: '固拉多',
-        nodeId: 'node-xiaoxin',
+        nodeId: 'peer-xiaoxin',
         nodeName: '小新',
         taskId: 'win-dev',
         agentId: 'win-dev',
@@ -900,15 +933,25 @@ describe('v2.10.0 Track 1 backend sweep (B04/B05/B06/B07/B08/B12/B17/R02)', () =
         createdAt: '2026-12-11T12:01:00.000Z',
       });
 
-      // 2. Simulate full server restart with fresh in-memory cache while Xiaoxin is OFFLINE (`fetchRemoteNodeAgents => null`).
+      // 2. Simulate full server restart with fresh service instance while Xiaoxin is OFFLINE (zero network calls).
       const serviceAfterRestart = createGroupChatService({
         repository: groupRepo,
         agentsRepository: agentsRepo,
-        listRemoteNodes: () => [xiaoxinNode],
-        fetchRemoteNodeAgents: async () => null,
+        syncService,
+        getNodeId: () => 'peer-mac',
+        listRemoteNodes: () => [
+          {
+            id: 'peer-xiaoxin',
+            name: '小新',
+            url: 'http://127.0.0.1:39999',
+            token: 'tok-xiaoxin',
+            insecureTls: false,
+            peerId: 'peer-xiaoxin',
+            createdAt: new Date().toISOString(),
+            updatedAt: new Date().toISOString(),
+          },
+        ],
       });
-
-      await serviceAfterRestart.refreshRemoteAgentAvatars({ force: true });
 
       const readAfterRestart = serviceAfterRestart.readMessages({
         channelId: MAIN_GROUP_CHANNEL_ID,
@@ -917,35 +960,12 @@ describe('v2.10.0 Track 1 backend sweep (B04/B05/B06/B07/B08/B12/B17/R02)', () =
       const giratinaMsg = readAfterRestart.messages.find((m) => m.msgUid === 'b27-giratina-msg-1');
       const groudonMsg = readAfterRestart.messages.find((m) => m.msgUid === 'b27-legacy-null-msg');
       assert.equal(giratinaMsg?.avatarPokemonId, 487, 'persisted remote coordinator avatar #487 must survive restart offline');
-      assert.equal(groudonMsg?.avatarPokemonId, 383, 'legacy NULL row must hydrate #383 from persisted SQLite offline avatar cache');
+      assert.equal(groudonMsg?.avatarPokemonId, 383, 'legacy NULL row must hydrate #383 from SQLite replicated_agents');
 
       const channelsAfterRestart = serviceAfterRestart.listChannels().channels;
       const dmChannel = channelsAfterRestart.find((c) => c.id === dmChannelId);
-      const giratinaParticipant = dmChannel?.participants.find((p) => p.nodeId === 'node-xiaoxin');
+      const giratinaParticipant = dmChannel?.participants.find((p) => p.nodeId === 'peer-xiaoxin');
       assert.equal(giratinaParticipant?.avatarPokemonId, 487);
-
-      // 3. Even if `app_config` snapshot is wiped (simulating first boot right after upgrade while peer is already offline),
-      //    cold-boot fallback from `group_messages.avatar_pokemon_id` + `group_channels.participants_json` still recovers #487!
-      db.prepare("DELETE FROM app_config WHERE key = 'remote_agent_avatars_v1'").run();
-      const serviceUpgradeBoot = createGroupChatService({
-        repository: groupRepo,
-        agentsRepository: agentsRepo,
-        listRemoteNodes: () => [xiaoxinNode],
-        fetchRemoteNodeAgents: async () => null,
-      });
-      const upgradedRead = serviceUpgradeBoot.readMessages({
-        channelId: MAIN_GROUP_CHANNEL_ID,
-        limit: 10,
-      });
-      assert.equal(
-        upgradedRead.messages.find((m) => m.msgUid === 'b27-giratina-msg-1')?.avatarPokemonId,
-        487,
-      );
-      const upgradedDm = serviceUpgradeBoot.listChannels().channels.find((c) => c.id === dmChannelId);
-      assert.equal(
-        upgradedDm?.participants.find((p) => p.nodeId === 'node-xiaoxin')?.avatarPokemonId,
-        487,
-      );
     } finally {
       db.close();
     }

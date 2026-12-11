@@ -1,6 +1,6 @@
 import { getPokemonChineseName } from '@/modules/group-chat/pokemonChineseNames';
 import { getPokemonEnglishName } from '@/modules/group-chat/pokemonEnglishNames';
-import { LOCAL_NODE_ID, normalizeNodeId } from '@/shared/nodeRouting';
+import { normalizePeerId } from '@/shared/nodeRouting';
 
 export type PokemonAvatarSpec = {
   id: number;
@@ -250,7 +250,7 @@ export function getPokemonAvatarForTask(
   if (trimmedTask === '_friday') {
     return FRIDAY_POKEMON;
   }
-  const normalizedNode = normalizeNodeId(nodeId || LOCAL_NODE_ID);
+  const normalizedNode = normalizePeerId(nodeId);
   const trimmedSession = sessionId?.trim();
   const seed = trimmedSession
     ? `${normalizedNode}:session:${trimmedSession}`

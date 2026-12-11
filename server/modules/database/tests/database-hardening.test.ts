@@ -16,6 +16,7 @@ import {
   GROUP_CURSORS_TABLE_SCHEMA_SQL,
   GROUP_MESSAGES_TABLE_SCHEMA_SQL,
   initializeDatabase,
+  SYNC_V3_TABLES_SCHEMA_SQL,
   WORKBENCH_TASKS_TABLES_SCHEMA_SQL,
 } from '@/modules/database/index.js';
 import { runMigrations } from '@/modules/database/migrations.js';
@@ -134,6 +135,7 @@ describe('SQLite WAL, permissions, migration safety, and N+1 elimination', () =>
       db.exec(GROUP_CHANNELS_TABLE_SCHEMA_SQL);
       db.exec(GROUP_MESSAGES_TABLE_SCHEMA_SQL);
       db.exec(GROUP_CURSORS_TABLE_SCHEMA_SQL);
+      db.exec(SYNC_V3_TABLES_SCHEMA_SQL);
       db.exec(WORKBENCH_TASKS_TABLES_SCHEMA_SQL);
 
       const groupRepo = createGroupChatRepository(() => db);
@@ -183,39 +185,39 @@ describe('SQLite WAL, permissions, migration safety, and N+1 elimination', () =>
       }).message;
 
       // Advance user cursor in DM past m3, leaving m4 unread; main group has m1 unread (m2 is user).
-      groupRepo.setCursor('user:local', m3.id, 'dm:task:local:alpha__user:local');
+      groupRepo.setCursor('user:global', m3.sortKey, 'dm:task:local:alpha__user:local');
 
       const expectedTotalExclUser =
-        groupRepo.countUnread('user:local', { channelId: 'group', excludeSenderTypes: ['user'] })
-        + groupRepo.countUnread('user:local', { channelId: 'dm:task:local:alpha__user:local', excludeSenderTypes: ['user'] })
-        + groupRepo.countUnread('user:local', { channelId: 'project:local:proj-empty', excludeSenderTypes: ['user'] });
+        groupRepo.countUnread('user:global', { channelId: 'group', excludeSenderTypes: ['user'] })
+        + groupRepo.countUnread('user:global', { channelId: 'dm:task:local:alpha__user:local', excludeSenderTypes: ['user'] })
+        + groupRepo.countUnread('user:global', { channelId: 'project:local:proj-empty', excludeSenderTypes: ['user'] });
       assert.equal(expectedTotalExclUser, 2);
       assert.equal(
-        groupRepo.countTotalUnread('user:local', { excludeSenderTypes: ['user'] }),
+        groupRepo.countTotalUnread('user:global', { excludeSenderTypes: ['user'] }),
         expectedTotalExclUser,
       );
       assert.equal(
-        groupRepo.countTotalUnread('user:local'),
+        groupRepo.countTotalUnread('user:global'),
         3,
       );
 
-      const summaries = groupRepo.listChannelsWithSummaries('user:local');
+      const summaries = groupRepo.listChannelsWithSummaries('user:global');
       assert.equal(summaries.length, 3);
       assert.equal(summaries[0].id, 'group');
-      assert.equal(summaries[0].lastMessageId, m2.id);
+      assert.equal(summaries[0].lastMessageSortKey, m2.sortKey);
       assert.equal(summaries[0].lastSenderName, 'Alice');
       assert.equal(summaries[0].unreadCount, 1);
 
       const dmSummary = summaries.find((c) => c.id === 'dm:task:local:alpha__user:local')!;
-      assert.equal(dmSummary.lastMessageId, m4.id);
+      assert.equal(dmSummary.lastMessageSortKey, m4.sortKey);
       assert.equal(dmSummary.lastMessagePreview, '私聊第 2 条最新');
       assert.equal(dmSummary.unreadCount, 1);
 
       const emptySummary = summaries.find((c) => c.id === 'project:local:proj-empty')!;
-      assert.equal(emptySummary.lastMessageId, null);
+      assert.equal(emptySummary.lastMessageSortKey, null);
       assert.equal(emptySummary.lastMessagePreview, null);
       assert.equal(emptySummary.unreadCount, 0);
-      assert.ok(m1.id > 0);
+      assert.ok(m1.sortKey.length > 0);
 
       // Verify tasks.db filtered IN (...) child loading returns exact child records for matched tasks only.
       const tasksRepo = createWorkbenchTasksRepository(() => db);

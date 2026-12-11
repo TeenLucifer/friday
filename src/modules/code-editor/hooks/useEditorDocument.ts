@@ -3,7 +3,7 @@ import { useTranslation } from 'react-i18next';
 
 import { api, readApiJson } from '@/shared/api';
 import { useFileSystemWatch } from '@/shared/hooks/useFileSystemWatch';
-import { isRemoteNodeId, normalizeNodeId } from '@/shared/nodeRouting';
+import { isRemoteNode, normalizePeerId } from '@/shared/nodeRouting';
 import type { CodeEditorFile } from '@/shared/types';
 
 type WorkbenchFileRenamedDetail = {
@@ -16,7 +16,7 @@ type WorkbenchFileRenamedDetail = {
 
 const NO_DIRECTORIES: string[] = [];
 const normalize = (path: string) => path.replace(/\\/g, '/').toLowerCase();
-const keyOf = (file: CodeEditorFile) => `${normalizeNodeId(file.nodeId)}:${file.projectId}:${normalize(file.path)}`;
+const keyOf = (file: CodeEditorFile) => `${normalizePeerId(file.nodeId)}:${file.projectId}:${normalize(file.path)}`;
 
 function remapPathForRename(
   currentPath: string,
@@ -82,7 +82,7 @@ export function useEditorDocument(requestedFile: CodeEditorFile) {
       let content = '';
       let mediaUrl = '';
       if (kind === 'text') {
-        const response = isRemoteNodeId(file.nodeId)
+        const response = isRemoteNode(file.nodeId)
           ? await api.readFile(file.projectId, file.path, file.nodeId)
           : await api.readFile(file.projectId, file.path);
         const data = await readApiJson<{ content: string }>(response);
@@ -92,7 +92,7 @@ export function useEditorDocument(requestedFile: CodeEditorFile) {
           content = '';
         }
       } else if (kind !== 'binary') {
-        const response = isRemoteNodeId(file.nodeId)
+        const response = isRemoteNode(file.nodeId)
           ? await api.readFileBlob(file.projectId, file.path, {}, file.nodeId)
           : await api.readFileBlob(file.projectId, file.path);
         if (!response.ok) throw new Error(t('filePreview.error', 'Unable to display this file.'));
@@ -140,7 +140,7 @@ export function useEditorDocument(requestedFile: CodeEditorFile) {
       const detail = (event as CustomEvent<WorkbenchFileRenamedDetail | undefined>).detail;
       if (!detail?.oldPath || !detail?.newPath) return;
       const active = current.current;
-      if (normalizeNodeId(detail.nodeId) !== normalizeNodeId(active.file.nodeId)) return;
+      if (normalizePeerId(detail.nodeId) !== normalizePeerId(active.file.nodeId)) return;
       const nextPath = remapPathForRename(
         active.file.path,
         detail.oldPath,
@@ -176,7 +176,7 @@ export function useEditorDocument(requestedFile: CodeEditorFile) {
   }, [load]);
 
   const watchedFiles = useMemo(
-    () => (isRemoteNodeId(document.file.nodeId) ? NO_DIRECTORIES : [document.file.path]),
+    () => (isRemoteNode(document.file.nodeId) ? NO_DIRECTORIES : [document.file.path]),
     [document.file.nodeId, document.file.path],
   );
   useFileSystemWatch(NO_DIRECTORIES, changed, watchedFiles);
@@ -200,7 +200,7 @@ export function useEditorDocument(requestedFile: CodeEditorFile) {
     const request = generation.current;
     setDocument((previous) => ({ ...previous, content, saving: true, error: '' }));
     try {
-      const saveResponse = isRemoteNodeId(active.file.nodeId)
+      const saveResponse = isRemoteNode(active.file.nodeId)
         ? await api.saveFile(active.file.projectId, active.file.path, content, active.file.nodeId)
         : await api.saveFile(active.file.projectId, active.file.path, content);
       await readApiJson(saveResponse);

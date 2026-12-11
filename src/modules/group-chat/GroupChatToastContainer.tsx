@@ -3,7 +3,7 @@ import { AlertTriangle, Bell, X } from 'lucide-react';
 import { useGroupChat } from '@/modules/group-chat/context/GroupChatContext';
 import { formatStructuredMentionPreview } from '@/modules/group-chat/structuredMentions';
 import { useTasks } from '@/modules/tasks';
-import { normalizeNodeId } from '@/shared/nodeRouting';
+import { normalizePeerId } from '@/shared/nodeRouting';
 import type { GroupNotification } from '@/shared/types';
 
 /** Rendered by ProjectWorkspaceShell to show non-intrusive foreground Toast alerts for user-targeted group-chat notifications. */
@@ -25,7 +25,7 @@ export function GroupChatToastContainer() {
   const handleOpenNotification = (notification: GroupNotification) => {
     openGroupChat(notification.channelId);
     if (notification.taskId) {
-      setFocusedTask(notification.taskId, normalizeNodeId(notification.nodeId));
+      setFocusedTask(notification.taskId, normalizePeerId(notification.nodeId));
     }
     dismissNotification(notification.id);
   };

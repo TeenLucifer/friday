@@ -20,6 +20,7 @@ import {
   SUPERSEDED_PROVIDER_SESSIONS_TABLE_SCHEMA_SQL,
   SESSIONS_TABLE_SCHEMA_SQL,
   SESSION_PINS_TABLE_SCHEMA_SQL,
+  SYNC_V3_TABLES_SCHEMA_SQL,
   USER_PREFERENCES_TABLE_SCHEMA_SQL,
   WORKBENCH_AGENTS_TABLES_SCHEMA_SQL,
   WORKBENCH_TASKS_TABLES_SCHEMA_SQL,
@@ -1667,6 +1668,18 @@ export const runMigrations = (db: Database) => {
     seedDefaultAgentTemplatesIfNeeded(db);
     db.exec(IM_BRIDGE_TABLES_SCHEMA_SQL);
     migrateSessionDmsToAgentDms(db, backupGuard);
+
+    // FRIDAY v3.0.0 Local-First schema tables & columns (pure DDL; legacy data conversion lives in standalone migrate-v2-to-v3.ts).
+    const groupChannelCols = (db.prepare('PRAGMA table_info(group_channels)').all() as TableInfoRow[]).map((c) => c.name);
+    addColumnToTableIfNotExists(db, 'group_channels', groupChannelCols, 'rev', 'INTEGER NOT NULL DEFAULT 1');
+    addColumnToTableIfNotExists(db, 'group_channels', groupChannelCols, 'deleted_at', 'TEXT');
+    addColumnToTableIfNotExists(db, 'group_channels', groupChannelCols, 'updated_hlc', "TEXT NOT NULL DEFAULT ''");
+    addColumnToTableIfNotExists(db, 'group_channels', groupChannelCols, 'hidden', 'INTEGER NOT NULL DEFAULT 0');
+
+    const groupMsgCols = (db.prepare('PRAGMA table_info(group_messages)').all() as TableInfoRow[]).map((c) => c.name);
+    addColumnToTableIfNotExists(db, 'group_messages', groupMsgCols, 'sort_key', "TEXT NOT NULL DEFAULT ''");
+    db.exec('CREATE INDEX IF NOT EXISTS idx_group_messages_channel_sort_key ON group_messages(channel_id, sort_key DESC)');
+    db.exec(SYNC_V3_TABLES_SCHEMA_SQL);
 
     db.exec('CREATE INDEX IF NOT EXISTS idx_session_ids_lookup ON sessions(session_id)');
     db.exec('CREATE INDEX IF NOT EXISTS idx_sessions_provider_session_id ON sessions(provider_session_id)');

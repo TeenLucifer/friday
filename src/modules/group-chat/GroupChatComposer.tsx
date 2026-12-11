@@ -347,9 +347,13 @@ export type GroupChatComposerProps = {
   isProjectGroup: boolean;
   isMainGroup: boolean;
   isTransparentAgentDm: boolean;
-  /** When true (archived project group), locks the composer in read-only mode with an explicit banner. */
+  /** When true (archived project group or offline owner node), locks the composer in read-only mode with an explicit banner. */
   isReadOnly?: boolean;
+  /** Distinguishes archived project lock vs owning-node offline read-only lock. */
+  readOnlyReason?: 'archived' | 'owner_offline' | null;
   errorBannerMessage: string | null;
+  noticeBanner?: { kind: 'info' | 'warning'; message: string } | null;
+  onDismissNotice?: () => void;
   activeDraft: ChannelComposerDraft;
   replyQuote?: ComposerReplyQuote | null;
   onClearReplyQuote?: () => void;
@@ -393,7 +397,10 @@ export function GroupChatComposer({
   isMainGroup,
   isTransparentAgentDm,
   isReadOnly = false,
+  readOnlyReason = null,
   errorBannerMessage,
+  noticeBanner = null,
+  onDismissNotice,
   activeDraft,
   replyQuote = null,
   onClearReplyQuote,
@@ -424,23 +431,51 @@ export function GroupChatComposer({
   onTriggerAtMention,
   onSend,
 }: GroupChatComposerProps) {
-  const editorPlaceholder = isReadOnly
-    ? '该项目已结项归档，仅支持查看历史记录…'
-    : isDraggingImages
-      ? '松开即可上传图片…'
-      : isProjectGroup
-        ? `在 ${channelDisplay.title} 中发消息，输入 @ 提及项目成员，可粘贴截图，Enter 发送…`
-        : isMainGroup
-          ? '发消息到工作群，输入 @ 提及星期五或在线成员，可粘贴或拖放图片，Enter 发送…'
-          : isTransparentAgentDm
-            ? `在 ${channelDisplay.title} 中插话发消息，可粘贴截图，Enter 发送…`
-            : `给 ${channelDisplay.title} 发消息，可粘贴截图，Enter 发送…`;
+  const effectiveReadOnlyReason = isReadOnly ? (readOnlyReason ?? 'archived') : null;
+  const isOwnerOfflineReadOnly = effectiveReadOnlyReason === 'owner_offline';
+  const editorPlaceholder = isOwnerOfflineReadOnly
+    ? '所属节点当前离线，仅支持查看历史记录…'
+    : isReadOnly
+      ? '该项目已结项归档，仅支持查看历史记录…'
+      : isDraggingImages
+        ? '松开即可上传图片…'
+        : isProjectGroup
+          ? `在 ${channelDisplay.title} 中发消息，输入 @ 提及项目成员，可粘贴截图，Enter 发送…`
+          : isMainGroup
+            ? '发消息到工作群，输入 @ 提及星期五或在线成员，可粘贴或拖放图片，Enter 发送…'
+            : isTransparentAgentDm
+              ? `在 ${channelDisplay.title} 中插话发消息，可粘贴截图，Enter 发送…`
+              : `给 ${channelDisplay.title} 发消息，可粘贴截图，Enter 发送…`;
 
   return (
     <>
       {errorBannerMessage && (
         <div className="border-t border-destructive/30 bg-destructive/10 px-3 py-1.5 text-xs text-destructive sm:px-6">
           {errorBannerMessage}
+        </div>
+      )}
+
+      {noticeBanner && !errorBannerMessage && (
+        <div
+          data-testid="group-chat-send-notice-banner"
+          role="status"
+          className={`flex items-center justify-between gap-2 border-t px-3 py-1.5 text-xs sm:px-6 ${
+            noticeBanner.kind === 'warning'
+              ? 'border-amber-500/35 bg-amber-500/10 text-amber-800 dark:text-amber-200'
+              : 'border-sky-500/30 bg-sky-500/10 text-sky-800 dark:text-sky-200'
+          }`}
+        >
+          <span className="min-w-0 truncate">{noticeBanner.message}</span>
+          {onDismissNotice && (
+            <button
+              type="button"
+              aria-label="关闭提示"
+              onClick={onDismissNotice}
+              className="shrink-0 rounded p-0.5 opacity-70 transition-opacity hover:opacity-100"
+            >
+              <PixelCloseIcon className="h-3 w-3" />
+            </button>
+          )}
         </div>
       )}
 
@@ -491,12 +526,20 @@ export function GroupChatComposer({
 
             {isReadOnly && (
               <div
-                data-testid="group-chat-archived-readonly-banner"
+                data-testid={
+                  isOwnerOfflineReadOnly
+                    ? 'group-chat-offline-readonly-banner'
+                    : 'group-chat-archived-readonly-banner'
+                }
                 role="status"
                 className="mx-3 mt-4 flex items-center gap-1.5 rounded-[4px] border border-border/75 bg-muted/60 px-2.5 py-1.5 text-xs text-muted-foreground"
               >
                 <Lock className="h-3.5 w-3.5 shrink-0 text-muted-foreground/85" />
-                <span>该项目已结项归档，仅支持查看历史记录，无法发送新消息。</span>
+                <span>
+                  {isOwnerOfflineReadOnly
+                    ? '所属节点当前离线（离线只读），仅支持查看历史记录，无法发送新消息。'
+                    : '该项目已结项归档，仅支持查看历史记录，无法发送新消息。'}
+                </span>
               </div>
             )}
 
@@ -625,7 +668,13 @@ export function GroupChatComposer({
                   type="button"
                   disabled={isReadOnly}
                   aria-label="上传图片"
-                  title={isReadOnly ? '已归档项目群为只读' : '上传图片（也支持 Cmd+V 粘贴截图或拖放）'}
+                  title={
+                    isOwnerOfflineReadOnly
+                      ? '所属节点当前离线，暂不支持发送图片'
+                      : isReadOnly
+                        ? '已归档项目群为只读'
+                        : '上传图片（也支持 Cmd+V 粘贴截图或拖放）'
+                  }
                   onClick={() => {
                     if (!isReadOnly) fileInputRef.current?.click();
                   }}
@@ -639,7 +688,13 @@ export function GroupChatComposer({
                   type="button"
                   disabled={isReadOnly}
                   aria-label="插入 @"
-                  title={isReadOnly ? '已归档项目群为只读' : '输入 @ 提及成员'}
+                  title={
+                    isOwnerOfflineReadOnly
+                      ? '所属节点当前离线，暂不支持提及成员'
+                      : isReadOnly
+                        ? '已归档项目群为只读'
+                        : '输入 @ 提及成员'
+                  }
                   onClick={onTriggerAtMention}
                   className="inline-flex h-7 shrink-0 items-center gap-1 whitespace-nowrap rounded-lg px-2 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:bg-transparent disabled:hover:text-muted-foreground"
                 >

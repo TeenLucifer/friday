@@ -21,13 +21,13 @@ import {
   GROUP_MESSAGES_TABLE_SCHEMA_SQL,
   IM_BRIDGE_TABLES_SCHEMA_SQL,
   initializeDatabase,
+  SYNC_V3_TABLES_SCHEMA_SQL,
   userPreferencesDb,
   WORKBENCH_AGENTS_TABLES_SCHEMA_SQL,
   WORKBENCH_TASKS_TABLES_SCHEMA_SQL,
   type FeishuBridgeMode,
 } from '@/modules/database/index.js';
 import {
-  buildProjectChannelId,
   createGroupChatService,
   MAIN_GROUP_CHANNEL_ID,
 } from '@/modules/group-chat/index.js';
@@ -166,6 +166,7 @@ async function createTestHarness(options?: {
   db.exec(GROUP_CHANNELS_TABLE_SCHEMA_SQL);
   db.exec(GROUP_MESSAGES_TABLE_SCHEMA_SQL);
   db.exec(GROUP_CURSORS_TABLE_SCHEMA_SQL);
+  db.exec(SYNC_V3_TABLES_SCHEMA_SQL);
   db.exec(IM_BRIDGE_TABLES_SCHEMA_SQL);
 
   const tasksRepo = createWorkbenchTasksRepository(() => db);
@@ -284,8 +285,8 @@ describe('FRIDAY <-> Feishu IM bridge (backend full pipeline)', () => {
       });
       await h.tasksService.syncProjectGroupChat('adas-dev', { onlyIfExists: false });
       const projectChannelId =
-        h.groupRepo.findProjectChannel('local', 'adas-dev')?.id
-        ?? buildProjectChannelId('local', 'adas-dev');
+        h.groupRepo.findProjectChannel(h.groupService.getNodeId(), 'adas-dev')?.id
+        ?? 'project:fallback-adas-dev';
 
       // Enable bridge via config -> auto-detects ownerOpenId from lark-cli & starts transport.
       const cfgRes = await h.service.updateConfig({
@@ -406,8 +407,8 @@ describe('FRIDAY <-> Feishu IM bridge (backend full pipeline)', () => {
       await h.tasksService.bindTaskMember('quiet-proj', { agentId: 'eng-2', memberRole: 'member' });
       await h.tasksService.syncProjectGroupChat('quiet-proj', { onlyIfExists: false });
       const quietChannelId =
-        h.groupRepo.findProjectChannel('local', 'quiet-proj')?.id
-        ?? buildProjectChannelId('local', 'quiet-proj');
+        h.groupRepo.findProjectChannel(h.groupService.getNodeId(), 'quiet-proj')?.id
+        ?? 'project:fallback-quiet-proj';
       await h.service.createBinding({
         fridayChannelId: quietChannelId,
         externalChatId: 'oc_quiet_group',
@@ -548,8 +549,8 @@ describe('FRIDAY <-> Feishu IM bridge (backend full pipeline)', () => {
       await flushMicrotasks();
 
       const projectChannelId =
-        h.groupRepo.findProjectChannel('local', 'pet-collar')?.id
-        ?? buildProjectChannelId('local', 'pet-collar');
+        h.groupRepo.findProjectChannel(h.groupService.getNodeId(), 'pet-collar')?.id
+        ?? 'project:fallback-pet-collar';
       const projectBinding = h.imRepo.getBindingByFridayChannelId(projectChannelId, 'feishu');
       assert.ok(projectBinding, 'active project should be bound by /sync');
       assert.equal(projectBinding.externalChatName, '宠物项圈宣传');
@@ -672,8 +673,8 @@ describe('FRIDAY <-> Feishu IM bridge (backend full pipeline)', () => {
 
       // 6. POST /sync-channel (idempotent on second call)
       const projAChannel =
-        h.groupRepo.findProjectChannel('local', 'proj-a')?.id
-        ?? buildProjectChannelId('local', 'proj-a');
+        h.groupRepo.findProjectChannel(h.groupService.getNodeId(), 'proj-a')?.id
+        ?? 'project:fallback-proj-a';
       const syncOne1 = await reqJson('POST', '/api/im/feishu/sync-channel', {
         fridayChannelId: projAChannel,
         syncMode: 'all',
@@ -798,6 +799,7 @@ describe('FRIDAY <-> Feishu IM bridge (backend full pipeline)', () => {
       emptyDb.exec(GROUP_CHANNELS_TABLE_SCHEMA_SQL);
       emptyDb.exec(GROUP_MESSAGES_TABLE_SCHEMA_SQL);
       emptyDb.exec(GROUP_CURSORS_TABLE_SCHEMA_SQL);
+      emptyDb.exec(SYNC_V3_TABLES_SCHEMA_SQL);
       emptyDb.exec(IM_BRIDGE_TABLES_SCHEMA_SQL);
 
       await service.startIfEnabled();
@@ -920,17 +922,18 @@ describe('FRIDAY <-> Feishu IM bridge (backend full pipeline)', () => {
       const marsChannelId = 'project:550e8400-e29b-41d4-a716-446655440001';
       const lunarChannelId = 'project:550e8400-e29b-41d4-a716-446655440002';
 
+      const selfId = h.groupService.getNodeId();
       h.groupRepo.upsertChannel({
         id: marsChannelId,
         kind: 'group',
         title: '火星探索 · 项目群',
-        projectNodeId: 'local',
+        projectNodeId: selfId,
         projectId: 'mars-rover',
         participants: [
           {
-            key: 'session:local:mars-rover:sess-mars-pm',
+            key: `session:${selfId}:mars-rover:sess-mars-pm`,
             kind: 'session',
-            nodeId: 'local',
+            nodeId: selfId,
             taskId: 'mars-rover',
             sessionId: 'sess-mars-pm',
             sessionLabel: '火星 PM',
@@ -938,17 +941,17 @@ describe('FRIDAY <-> Feishu IM bridge (backend full pipeline)', () => {
             memberRole: 'pm',
             label: '火星 PM',
           },
-          { key: 'user:local', kind: 'user', nodeId: 'local', label: '我' },
+          { key: 'user:global', kind: 'user', nodeId: selfId, label: '我' },
         ],
       });
       h.groupRepo.upsertChannel({
         id: lunarChannelId,
         kind: 'group',
         title: '月球基地 · 项目群',
-        projectNodeId: 'local',
+        projectNodeId: selfId,
         projectId: 'lunar-base',
         participants: [
-          { key: 'user:local', kind: 'user', nodeId: 'local', label: '我' },
+          { key: 'user:global', kind: 'user', nodeId: selfId, label: '我' },
         ],
       });
 
@@ -973,9 +976,9 @@ describe('FRIDAY <-> Feishu IM bridge (backend full pipeline)', () => {
       assert.equal(transport.createdChats.length, 1);
       assert.equal(transport.createdChats[0].name, '火星探索');
 
-      // 2. Legacy `project:local:mars-rover` call resolves to the canonical UUID binding without duplicating.
+      // 2. Legacy `project:<selfId>:mars-rover` call resolves to the canonical UUID binding without duplicating.
       const syncedLegacyAlias = await h.service.syncChannel({
-        fridayChannelId: 'project:local:mars-rover',
+        fridayChannelId: `project:${selfId}:mars-rover`,
       });
       assert.equal(syncedLegacyAlias.created, false);
       assert.equal(syncedLegacyAlias.binding.id, synced1.binding.id);
@@ -1195,7 +1198,7 @@ describe('FRIDAY <-> Feishu IM bridge (backend full pipeline)', () => {
         senderType: 'member',
         senderName: '工程 1 号',
         content: '@小明 这个方案麻烦确认下',
-        mentions: ['user:local'],
+        mentions: ['user:global'],
       });
       await flushMicrotasks();
       assert.equal(activeTransport.sentCards.length, cardsBeforeMention + 1);
@@ -1354,7 +1357,7 @@ describe('FRIDAY <-> Feishu IM bridge (backend full pipeline)', () => {
       await flushMicrotasks();
       assert.equal(transport.sentCards.length, cardsStart, 'Plain body @displayName must not forward in important mode');
 
-      // 1b. Structured `mentions: ['user:local']` from remote Win agent forwards with Win's role (`算法`, NOT local Mac's `工程` / `Mac 工程`!).
+      // 1b. Structured `mentions: ['user:global']` from remote Win agent forwards with Win's role (`算法`, NOT local Mac's `工程` / `Mac 工程`!).
       await h.groupService.sendMessage({
         channelId: proj.channel.id,
         senderType: 'member',
@@ -1364,7 +1367,7 @@ describe('FRIDAY <-> Feishu IM bridge (backend full pipeline)', () => {
         sessionId: 'sess-win-shared',
         senderName: 'Win 算法',
         content: '@小明 请确认模型评测结论',
-        mentions: ['user:local'],
+        mentions: ['user:global'],
       });
       await flushMicrotasks();
       assert.equal(transport.sentCards.length, cardsStart + 1);
@@ -1412,6 +1415,7 @@ describe('FRIDAY <-> Feishu IM bridge (backend full pipeline)', () => {
     db.exec(GROUP_CHANNELS_TABLE_SCHEMA_SQL);
     db.exec(GROUP_MESSAGES_TABLE_SCHEMA_SQL);
     db.exec(GROUP_CURSORS_TABLE_SCHEMA_SQL);
+  db.exec(SYNC_V3_TABLES_SCHEMA_SQL);
     db.exec(IM_BRIDGE_TABLES_SCHEMA_SQL);
 
     const tasksRepo = createWorkbenchTasksRepository(() => db);
@@ -1613,11 +1617,12 @@ describe('FRIDAY <-> Feishu IM bridge (backend full pipeline)', () => {
       await flushMicrotasks();
 
       const mainMsgs = h.groupRepo.listMessages({ channelId: MAIN_GROUP_CHANNEL_ID }).messages;
+      const selfPeerId = h.groupService.getNodeId();
       assert.equal(mainMsgs.length, 4);
-      assert.deepEqual(mainMsgs[0].mentions, ['agent:local:friday-high']);
+      assert.deepEqual(mainMsgs[0].mentions, [`agent:${selfPeerId}:friday-high`]);
       assert.deepEqual(mainMsgs[1].mentions, []);
       assert.deepEqual(mainMsgs[2].mentions, []);
-      assert.deepEqual(mainMsgs[3].mentions, ['agent:local:friday-high']);
+      assert.deepEqual(mainMsgs[3].mentions, [`agent:${selfPeerId}:friday-high`]);
     } finally {
       await h.close();
     }

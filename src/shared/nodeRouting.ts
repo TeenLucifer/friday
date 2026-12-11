@@ -1,11 +1,33 @@
+import {
+  OWNER_NODE_OFFLINE_CODE,
+  USER_GLOBAL_ID,
+} from '@shared/sync-contract';
+
 import { getStoredAuthToken } from '@/shared/authToken';
 import type { LLMProvider } from '@/shared/types';
 import { IS_PLATFORM } from '@/shared/utils';
 
-export const LOCAL_NODE_ID = 'local';
-export const HUB_NODE_ID = 'hub';
+export { OWNER_NODE_OFFLINE_CODE, USER_GLOBAL_ID };
+
 export const COORDINATOR_TASK_ID = '_friday';
 export const KANBAN_PANEL_ID = 'kanban';
+
+/** Canonical window CustomEvent names bridging `/ws/group` & `/ws` real-time frames across contexts. */
+export const FRIDAY_NODES_UPDATED_EVENT = 'friday:nodes-updated';
+export const FRIDAY_NODE_UNPAIRED_EVENT = 'friday:node-unpaired';
+export const FRIDAY_SYNC_DELTA_EVENT = 'friday:sync-delta';
+
+let currentSelfPeerId = '';
+
+/** Returns the current machine's canonical permanent `peerId` populated by `NodesProvider`. */
+export function getCurrentSelfPeerId(): string {
+  return currentSelfPeerId;
+}
+
+/** Updates the process-wide canonical `selfPeerId` when `GET /api/nodes` or WS bootstrap completes. */
+export function setCurrentSelfPeerId(peerId: string | null | undefined): void {
+  currentSelfPeerId = typeof peerId === 'string' ? peerId.trim() : '';
+}
 
 /** Returns true when `taskId` identifies the global coordinator task (`_friday`). */
 export function isCoordinatorTaskId(taskId?: string | null): boolean {
@@ -72,82 +94,63 @@ export function formatPlatformDisplayName(
   return 'Local';
 }
 
-/** Normalizes any empty or missing node identifier to `'local'`. */
-export function normalizeNodeId(nodeId?: string | null): string {
-  if (typeof nodeId !== 'string') return LOCAL_NODE_ID;
-  const trimmed = nodeId.trim();
-  return trimmed || LOCAL_NODE_ID;
-}
-
-/** Returns true when `nodeId` refers to a remote Hub-proxied node rather than the local server. */
-export function isRemoteNodeId(nodeId?: string | null): boolean {
-  return normalizeNodeId(nodeId) !== LOCAL_NODE_ID;
+/**
+ * Normalizes a peer/node identifier onto its canonical permanent `peerId`.
+ * Falls back to `selfPeerId` (or the registered current `selfPeerId`) when omitted/empty.
+ */
+export function normalizePeerId(
+  nodeId?: string | null,
+  selfPeerId?: string | null,
+): string {
+  const trimmed = typeof nodeId === 'string' ? nodeId.trim() : '';
+  if (trimmed) return trimmed;
+  const fallbackSelf = typeof selfPeerId === 'string' ? selfPeerId.trim() : '';
+  return fallbackSelf || currentSelfPeerId;
 }
 
 /**
- * Translates a Hub-perspective `entityNodeId` into the perspective of `targetNodeId`
- * before sending a proxied request to that target node:
- * - Same machine (`entityNodeId === targetNodeId`) -> `'local'`
- * - Hub machine (`'local'` / empty) targeting a remote node -> `'hub'`
- * - Any other remote node ID -> unchanged
+ * Returns true when `nodeId` refers to the local server (`empty` or equal to `selfPeerId`).
+ * Pure canonical `peerId` comparison with zero `'local'`/`'hub'` alias shims.
  */
-export function toTargetNodePerspective(
-  entityNodeId: string | null | undefined,
-  targetNodeId?: string | null,
-): string {
-  const normalizedTarget = normalizeNodeId(targetNodeId);
-  const normalizedEntity = normalizeNodeId(entityNodeId);
-  if (!isRemoteNodeId(normalizedTarget)) {
-    return normalizedEntity.toLowerCase() === HUB_NODE_ID ? LOCAL_NODE_ID : normalizedEntity;
-  }
-  if (normalizedEntity === normalizedTarget) {
-    return LOCAL_NODE_ID;
-  }
-  if (normalizedEntity === LOCAL_NODE_ID) {
-    return HUB_NODE_ID;
-  }
-  return normalizedEntity;
+export function isLocalNode(
+  nodeId?: string | null,
+  selfPeerId?: string | null,
+): boolean {
+  const trimmed = typeof nodeId === 'string' ? nodeId.trim() : '';
+  if (!trimmed) return true;
+  const resolvedSelf = typeof selfPeerId === 'string' && selfPeerId.trim()
+    ? selfPeerId.trim()
+    : currentSelfPeerId;
+  return Boolean(resolvedSelf) && trimmed === resolvedSelf;
 }
 
-/**
- * Translates a response's `entityNodeId` received from `sourceNodeId` back into
- * the Hub's global perspective:
- * - Empty or `'local'` returned by a remote node -> `sourceNodeId`
- * - `'hub'` returned by a remote node -> `'local'`
- * - Any other node ID -> unchanged
- */
-export function fromTargetNodePerspective(
-  entityNodeId: string | null | undefined,
-  sourceNodeId?: string | null,
-): string {
-  const normalizedSource = normalizeNodeId(sourceNodeId);
-  const normalizedEntity = normalizeNodeId(entityNodeId);
-  if (!isRemoteNodeId(normalizedSource)) {
-    return normalizedEntity.toLowerCase() === HUB_NODE_ID ? LOCAL_NODE_ID : normalizedEntity;
-  }
-  if (normalizedEntity === LOCAL_NODE_ID) {
-    return normalizedSource;
-  }
-  if (normalizedEntity.toLowerCase() === HUB_NODE_ID) {
-    return LOCAL_NODE_ID;
-  }
-  return normalizedEntity;
+/** Returns true when `nodeId` identifies a paired remote peer rather than the local machine. */
+export function isRemoteNode(
+  nodeId?: string | null,
+  selfPeerId?: string | null,
+): boolean {
+  return !isLocalNode(nodeId, selfPeerId);
 }
 
-/** Prefixes a relative `/api/...` path with `/api/nodes/:nodeId/proxy` when targeting a remote node. */
-export function withNodeApiPrefix(apiPath: string, nodeId?: string | null): string {
-  const normalized = normalizeNodeId(nodeId);
+/** Prefixes a relative `/api/...` path with `/api/nodes/:peerId/proxy` when targeting a remote peer. */
+export function withNodeApiPrefix(
+  apiPath: string,
+  nodeId?: string | null,
+  selfPeerId?: string | null,
+): string {
   const cleanPath = apiPath.startsWith('/') ? apiPath : `/${apiPath}`;
-  if (normalized === LOCAL_NODE_ID) {
+  if (isLocalNode(nodeId, selfPeerId)) {
     return cleanPath;
   }
-  return `/api/nodes/${encodeURIComponent(normalized)}/proxy${cleanPath}`;
+  const targetPeerId = normalizePeerId(nodeId, selfPeerId);
+  return `/api/nodes/${encodeURIComponent(targetPeerId)}/proxy${cleanPath}`;
 }
 
-/** Builds the authenticated WebSocket URL for a local `/shell` or remote `/ws/nodes/:nodeId/shell` terminal. */
+/** Builds the authenticated WebSocket URL for a local `/shell` or remote `/ws/nodes/:peerId/shell` terminal. */
 export function buildNodeShellWebSocketUrl(
   nodeId?: string | null,
   options?: {
+    selfPeerId?: string | null;
     location?: Pick<Location, 'protocol' | 'host'>;
     token?: string | null;
     isPlatform?: boolean;
@@ -155,10 +158,9 @@ export function buildNodeShellWebSocketUrl(
 ): string | null {
   const loc = options?.location ?? window.location;
   const protocol = loc.protocol === 'https:' ? 'wss:' : 'ws:';
-  const normalized = normalizeNodeId(nodeId);
-  const pathname = normalized === LOCAL_NODE_ID
+  const pathname = isLocalNode(nodeId, options?.selfPeerId)
     ? '/shell'
-    : `/ws/nodes/${encodeURIComponent(normalized)}/shell`;
+    : `/ws/nodes/${encodeURIComponent(normalizePeerId(nodeId, options?.selfPeerId))}/shell`;
 
   const isPlatformMode = options?.isPlatform ?? IS_PLATFORM;
   if (isPlatformMode) {

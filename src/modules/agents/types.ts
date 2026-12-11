@@ -7,7 +7,7 @@ import {
   type ParticipantLiveStatus,
   type PokemonAvatarSpec,
 } from '@/modules/group-chat';
-import { normalizeNodeId, toSupportedProvider } from '@/shared/nodeRouting';
+import { normalizePeerId, toSupportedProvider } from '@/shared/nodeRouting';
 import {
   calcAgentProgression,
   type PokemonEvolutionEdge,
@@ -345,7 +345,7 @@ export function resolveAgentLiveStatus(
 
 /** Canonical map key for indexing project members by `(projectNodeId, projectId)`. */
 export function getProjectMemberKey(projectId: string, projectNodeId?: string | null): string {
-  return `${normalizeNodeId(projectNodeId)}:${projectId}`;
+  return `${normalizePeerId(projectNodeId)}:${projectId}`;
 }
 
 /** Joins a relative filename onto a POSIX or Windows agent workspace directory cleanly. */

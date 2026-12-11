@@ -9,6 +9,7 @@ import {
   type TaskAgentRecord,
   type TaskProjectMemberRecord,
 } from '@/modules/tasks/utils/taskBoardApi';
+import { setCurrentSelfPeerId } from '@/shared/nodeRouting';
 import type { WorkbenchTask } from '@/shared/types';
 
 type CapturedDndProps = {
@@ -78,11 +79,20 @@ let mockNodesList: Array<{
 ];
 
 vi.mock('@/modules/nodes', () => ({
+  isNodeOnline: (node: { isLocal?: boolean; status?: string }) => Boolean(node?.isLocal || node?.status === 'online'),
   useNodes: () => ({
+    selfPeerId: 'local',
     nodes: mockNodesList,
+    onlineNodes: mockNodesList.filter((n) => n.isLocal || n.status === 'online'),
     activeNodeId: mockTasksContext?.activeNodeId ?? 'local',
     activeNode: mockNodesList.find((n) => n.id === (mockTasksContext?.activeNodeId ?? 'local')) ?? mockNodesList[0]!,
     setActiveNodeId: mockSetActiveNodeId,
+    isLocalNodeId: (nodeId?: string | null) => !nodeId || nodeId === 'local',
+    isNodeOffline: (nodeId?: string | null) => {
+      if (!nodeId || nodeId === 'local') return false;
+      const matched = mockNodesList.find((n) => n.id === nodeId);
+      return Boolean(matched && !matched.isLocal && matched.status !== 'online');
+    },
     isLoading: false,
     refreshNodes: vi.fn(),
   }),
@@ -318,6 +328,7 @@ function createContext(tasks: WorkbenchTask[]): MockTasksContextValue {
 }
 
 beforeEach(() => {
+  setCurrentSelfPeerId('local');
   capturedDndProps = {};
   mockStartDmChannel.mockReset();
   mockStartDmChannel.mockResolvedValue({ id: 'dm:test-channel' });
@@ -1472,14 +1483,14 @@ test('Kanban archived drawer cards display 已结项 badge and dimmed project av
   assert.ok(card.querySelector('[data-avatar-archived="true"]'));
 });
 
-test('KanbanBoard keeps remote-node projects visible when proxied /api/tasks payloads return task.nodeId="local"', () => {
+test('KanbanBoard renders remote-node projects by canonical nodeId including offline paired nodes', () => {
   const winProjA = {
     ...(makeBoardTask({
       id: 'win-proj-alpha',
       title: 'Win 训练流水线',
       status: 'in_progress',
     }) as unknown as Record<string, unknown>),
-    nodeId: 'local',
+    nodeId: 'win-1',
   } as unknown as WorkbenchTask;
 
   const winProjB = {
@@ -1488,7 +1499,7 @@ test('KanbanBoard keeps remote-node projects visible when proxied /api/tasks pay
       title: 'Win 模型推理验证',
       status: 'todo',
     }) as unknown as Record<string, unknown>),
-    nodeId: 'local',
+    nodeId: 'win-1',
   } as unknown as WorkbenchTask;
 
   mockNodesList = [
@@ -1496,7 +1507,6 @@ test('KanbanBoard keeps remote-node projects visible when proxied /api/tasks pay
     { id: 'win-1', name: 'Win工作机', displayName: 'Win工作机', status: 'online', isLocal: false, platform: 'win32' },
   ];
 
-  // Case 1: activeNodeId is 'win-1' and tasks come from proxied /api/nodes/win-1/proxy/api/tasks with nodeId: 'local'.
   mockTasksContext = {
     ...createContext([winProjA, winProjB]),
     activeNodeId: 'win-1',
@@ -1510,7 +1520,6 @@ test('KanbanBoard keeps remote-node projects visible when proxied /api/tasks pay
   assert.ok(document.querySelector('[data-kanban-card="win-proj-alpha"]'));
   assert.ok(document.querySelector('[data-kanban-card="win-proj-beta"]'));
 
-  // Case 2: activeNodeId stays 'local' while getNodeSnapshot('win-1') returns proxied tasks carrying nodeId: 'local'.
   const localProj = {
     ...(makeBoardTask({
       id: 'mac-proj',

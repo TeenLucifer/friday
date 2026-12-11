@@ -194,7 +194,7 @@ const TEST_CHANNELS: GroupChannelSummary[] = [
     participants: [],
     createdAt: '2026-12-09T00:00:00.000Z',
     updatedAt: '2026-12-09T00:00:00.000Z',
-    lastMessageId: 0,
+    lastMessageSortKey: null,
     lastMessagePreview: null,
     lastMessageAt: null,
     lastSenderName: null,
@@ -227,13 +227,13 @@ beforeEach(() => {
       messages: [],
       hasMore: false,
       latestId: 0,
-      cursor: { readerId: 'user:local', channelId: params?.channelId || 'group', lastMessageId: 0, updatedAt: '' },
+      cursor: { readerId: 'user:global', channelId: params?.channelId || 'group', lastMessageSortKey: null, updatedAt: '' },
       unreadCount: 0,
       totalUnreadCount: 0,
     }),
   );
   mockMarkRead.mockResolvedValue(
-    makeJsonResponse({ channelId: 'group', readerId: 'user:local', lastMessageId: 0, unreadCount: 0, totalUnreadCount: 0 }),
+    makeJsonResponse({ channelId: 'group', readerId: 'user:global', lastMessageSortKey: null, unreadCount: 0, totalUnreadCount: 0 }),
   );
   mockAuthenticatedFetch.mockResolvedValue(makeJsonResponse({ agents: [] }));
   mockUploadImages.mockResolvedValue(
@@ -469,7 +469,7 @@ test('Tiptap composer supports inline multi-mention interleaving, atomic single-
 
 test('GroupChatMessageCard renders structured mentions in-place as inline pills, binds same-name multi-node tags in order, skips code/links, and falls back to top strip for unmatched MCP mentions', () => {
   const inlineMultiNodeMessage: GroupMessage = {
-    id: 9101,
+    sortKey: '0000000009101:0000:msg-9101',
     msgUid: 'uid-9101',
     channelId: 'group',
     senderType: 'user',
@@ -492,17 +492,17 @@ test('GroupChatMessageCard renders structured mentions in-place as inline pills,
 
   const mixedInlineAndFallbackMessage: GroupMessage = {
     ...inlineMultiNodeMessage,
-    id: 9102,
+    sortKey: '0000000009102:0000:msg-9102',
     msgUid: 'uid-9102',
     senderType: 'member',
     senderName: '工程 1 号',
     content: '请 @工程 1 号 复核，下面代码块不误染：\n```\n@工程 1 号\n```',
-    mentions: ['agent:local:eng-1', 'user:local'],
+    mentions: ['agent:local:eng-1', 'user:global'],
   };
 
   const handTypedOnlyMessage: GroupMessage = {
     ...inlineMultiNodeMessage,
-    id: 9103,
+    sortKey: '0000000009103:0000:msg-9103',
     msgUid: 'uid-9103',
     content: '手打 @星期五 不应高亮为胶囊',
     mentions: [],
@@ -515,7 +515,7 @@ test('GroupChatMessageCard renders structured mentions in-place as inline pills,
         mentionContext={{
           members: TEST_MEMBERS,
           nodes: TEST_NODES,
-          participants: [{ key: 'user:local', kind: 'user', nodeId: 'local', label: '黄皮耗子' }],
+          participants: [{ key: 'user:global', kind: 'user', nodeId: 'local', label: '黄皮耗子' }],
         }}
         onOpenArtifact={() => undefined}
       />
@@ -524,7 +524,7 @@ test('GroupChatMessageCard renders structured mentions in-place as inline pills,
         mentionContext={{
           members: TEST_MEMBERS,
           nodes: TEST_NODES,
-          participants: [{ key: 'user:local', kind: 'user', nodeId: 'local', label: '黄皮耗子' }],
+          participants: [{ key: 'user:global', kind: 'user', nodeId: 'local', label: '黄皮耗子' }],
         }}
         onOpenArtifact={() => undefined}
       />
@@ -537,8 +537,8 @@ test('GroupChatMessageCard renders structured mentions in-place as inline pills,
   );
 
   // 1. Both same-name Friday mentions render in-place with distinct MAC / WIN node tags, and top strip is omitted!
-  const card1 = screen.getByTestId('group-message-9101');
-  assert.equal(within(card1).queryByTestId('group-message-mentions-9101'), null);
+  const card1 = screen.getByTestId('group-message-uid-9101');
+  assert.equal(Boolean(within(card1).queryByTestId('group-message-mentions-uid-9101')), false);
   const macPill = within(card1).getByTestId('group-message-inline-mention-agent:local:friday-mac');
   const winPill = within(card1).getByTestId('group-message-inline-mention-agent:node-win:friday-win');
   assert.ok(macPill.textContent?.includes('@星期五'));
@@ -550,18 +550,18 @@ test('GroupChatMessageCard renders structured mentions in-place as inline pills,
   assert.equal(card1.querySelector('code')?.textContent, '@星期五');
   assert.equal(card1.querySelector('a')?.textContent, '@星期五');
 
-  // 2. Matched `@工程 1 号` renders inline (fenced code block untouched); unmatched `user:local` stays in top fallback strip.
-  const card2 = screen.getByTestId('group-message-9102');
-  const fallbackStrip = within(card2).getByTestId('group-message-mentions-9102');
-  assert.equal(within(fallbackStrip).queryByTestId('group-message-mention-badge-agent:local:eng-1'), null);
-  assert.equal(within(fallbackStrip).getByTestId('group-message-mention-badge-user:local').textContent, '@黄皮耗子');
+  // 2. Matched `@工程 1 号` renders inline (fenced code block untouched); unmatched `user:global` stays in top fallback strip.
+  const card2 = screen.getByTestId('group-message-uid-9102');
+  const fallbackStrip = within(card2).getByTestId('group-message-mentions-uid-9102');
+  assert.equal(Boolean(within(fallbackStrip).queryByTestId('group-message-mention-badge-agent:local:eng-1')), false);
+  assert.equal(within(fallbackStrip).getByTestId('group-message-mention-badge-user:global').textContent, '@黄皮耗子');
   assert.equal(card2.querySelectorAll('[data-inline-mention="true"]').length, 1);
   assert.ok(within(card2).getByTestId('group-message-inline-mention-agent:local:eng-1'));
   assert.equal(card2.querySelector('pre code')?.textContent?.trim(), '@工程 1 号');
 
   // 3. Pure hand-typed `@星期五` with empty `mentions` renders zero pills and zero top strip.
-  const card3 = screen.getByTestId('group-message-9103');
-  assert.equal(within(card3).queryByTestId('group-message-mentions-9103'), null);
+  const card3 = screen.getByTestId('group-message-uid-9103');
+  assert.equal(Boolean(within(card3).queryByTestId('group-message-mentions-uid-9103')), false);
   assert.equal(card3.querySelectorAll('[data-inline-mention="true"]').length, 0);
   assert.ok(within(card3).getByText('手打 @星期五 不应高亮为胶囊'));
 });

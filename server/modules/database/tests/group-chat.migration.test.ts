@@ -3,6 +3,11 @@ import { describe, it } from 'node:test';
 
 import Database from 'better-sqlite3';
 
+import {
+  computeDeterministicProjectChannelId,
+  USER_GLOBAL_ID,
+} from '@shared/sync-contract.js';
+import { migrateV210ToV300 } from '@/modules/database/migrate-v2-to-v3.js';
 import { runMigrations } from '@/modules/database/migrations.js';
 import { createGroupChatRepository } from '@/modules/database/repositories/group-chat.db.js';
 import { createImBridgeRepository } from '@/modules/database/repositories/im-bridge.db.js';
@@ -177,8 +182,8 @@ describe('group-chat SQLite migration from legacy schema', () => {
         kind: 'chat',
         content: '迁移前消息',
       });
-      repo.setCursor('user:local', inserted.message.id, 'project:local:adas-development');
-      repo.setCursor('owner:_friday', inserted.message.id, 'project:local:adas-development');
+      repo.setCursor('user:global', inserted.message.sortKey, 'project:local:adas-development');
+      repo.setCursor('owner:_friday', inserted.message.sortKey, 'project:local:adas-development');
       imRepo.createBinding({
         fridayChannelId: 'project:local:adas-development',
         fridayChannelTitle: 'ADAS 开发 · 项目群',
@@ -188,29 +193,26 @@ describe('group-chat SQLite migration from legacy schema', () => {
       });
       imRepo.updateSettings({ p2pTargetChannelId: 'project:local:adas-development' });
 
-      // Atomically rename to immutable `project:<uuid>`.
-      const uuidChannelId = 'project:11111111-2222-3333-4444-555555555555';
-      const renamed = repo.renameChannelId('project:local:adas-development', uuidChannelId, {
-        projectNodeId: 'local',
-        projectId: 'adas-development',
-      });
-      assert.equal(renamed, true);
+      // Atomically migrate legacy `project:local:adas-development` to deterministic `project:<uuidv5>` via v2.10 -> v3.0.0 migration.
+      const selfPeerId = 'node-peer-mig-test';
+      const uuidChannelId = computeDeterministicProjectChannelId(selfPeerId, 'adas-development');
+      migrateV210ToV300({ db, selfPeerId, selfDisplayName: 'TestNode', selfPlatform: 'darwin' });
 
       // Old ID gone; new UUID ID resolves via both getChannelById and findProjectChannel.
       assert.equal(repo.getChannelById('project:local:adas-development'), null);
-      const foundByRef = repo.findProjectChannel('local', 'adas-development');
+      const foundByRef = repo.findProjectChannel(selfPeerId, 'adas-development');
       assert.equal(foundByRef?.id, uuidChannelId);
       assert.equal(foundByRef?.avatar, 'badge:thunder');
-      assert.equal(foundByRef?.projectNodeId, 'local');
+      assert.equal(foundByRef?.projectNodeId, selfPeerId);
       assert.equal(foundByRef?.projectId, 'adas-development');
 
       // Messages, cursors, IM binding, and P2P target all migrated cleanly.
       const migratedMsgs = repo.listMessages({ channelId: uuidChannelId });
       assert.equal(migratedMsgs.messages.length, 1);
       assert.equal(migratedMsgs.messages[0].msgUid, 'msg-adas-pre-uuid-1');
-      assert.equal(repo.getCursor('user:local', uuidChannelId).lastMessageId, inserted.message.id);
-      assert.equal(repo.getCursor('owner:_friday', uuidChannelId).lastMessageId, inserted.message.id);
-      assert.equal(repo.getCursor('user:local', 'project:local:adas-development').lastMessageId, 0);
+      assert.equal(repo.getCursor(USER_GLOBAL_ID, uuidChannelId).lastReadSortKey, inserted.message.sortKey);
+      assert.equal(repo.getCursor('owner:_friday', uuidChannelId).lastReadSortKey, inserted.message.sortKey);
+      assert.equal(repo.getCursor(USER_GLOBAL_ID, 'project:local:adas-development').lastReadSortKey, '');
 
       const migratedBinding = imRepo.getBindingByExternalChatId('oc_feishu_adas');
       assert.equal(migratedBinding?.fridayChannelId, uuidChannelId);
@@ -338,14 +340,17 @@ describe('group-chat SQLite migration from legacy schema', () => {
 
       const mergedUserMsgs = repo.listMessages({ channelId: canonicalUserDm, limit: 10 }).messages;
       assert.equal(mergedUserMsgs.length, 2);
-      assert.deepEqual(mergedUserMsgs.map((m) => m.id), [m1, m2]);
-      assert.equal(repo.getCursor('user:local', canonicalUserDm).lastMessageId, m2);
+      assert.deepEqual(mergedUserMsgs.map((m) => m.msgUid), ['u-m1', 'u-m2']);
+      assert.equal(
+        (db.prepare('SELECT last_message_id FROM group_cursors WHERE reader_id = ?').get(`user:local@${canonicalUserDm}`) as { last_message_id: number } | undefined)?.last_message_id,
+        m2,
+      );
 
       const migratedAgentDm = repo.getChannelById(canonicalAgentDm);
       assert.ok(migratedAgentDm);
       const agentDmMsgs = repo.listMessages({ channelId: canonicalAgentDm, limit: 10 }).messages;
       assert.equal(agentDmMsgs.length, 1);
-      assert.equal(agentDmMsgs[0].id, m3);
+      assert.equal(agentDmMsgs[0].msgUid, 'u-m3');
 
       // IM binding & P2P setting migrated cleanly
       const binding = imRepo.getBindingByExternalChatId('oc_dm_legacy_1');
@@ -355,7 +360,10 @@ describe('group-chat SQLite migration from legacy schema', () => {
       // Second run is strictly idempotent
       runMigrations(db);
       assert.equal(repo.listMessages({ channelId: canonicalUserDm, limit: 10 }).messages.length, 2);
-      assert.equal(repo.getCursor('user:local', canonicalUserDm).lastMessageId, m2);
+      assert.equal(
+        (db.prepare('SELECT last_message_id FROM group_cursors WHERE reader_id = ?').get(`user:local@${canonicalUserDm}`) as { last_message_id: number } | undefined)?.last_message_id,
+        m2,
+      );
     } finally {
       db.close();
     }

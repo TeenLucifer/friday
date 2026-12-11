@@ -1,4 +1,5 @@
-import { api } from '@/shared/api';
+import { api, authenticatedFetch } from '@/shared/api';
+import { normalizePeerId } from '@/shared/nodeRouting';
 
 export const CHAT_IMAGE_MIME_TYPES = new Set([
   'image/png',
@@ -15,6 +16,7 @@ const CLOUDCLI_ASSET_IMAGE_REGEX = /(?:^|\/)\.(?:friday|cloudcli)\/assets\/([^/]
 
 const assetBlobUrlCache = new Map<string, Promise<string | null>>();
 const artifactBlobUrlCache = new Map<string, Promise<string | null>>();
+const syncBlobUrlCache = new Map<string, Promise<string | null>>();
 
 /** Returns true if a file path points to a supported raster image extension. */
 export function isImageArtifactPath(filePath: string): boolean {
@@ -80,6 +82,45 @@ export function loadAuthenticatedAssetImageUrl(filename: string): Promise<string
 }
 
 /**
+ * Fetches an authenticated content-addressed blob (`/api/sync/blobs/<sha256>`) from the local mirror
+ * and caches its Object URL. Failed fetches (e.g. blob still syncing) are evicted from cache so a
+ * subsequent `sync_delta` with `domains` containing `'blob'` retries cleanly.
+ */
+export function loadAuthenticatedSyncBlobUrl(
+  blobUrlOrSha256: string,
+): Promise<string | null> {
+  const raw = blobUrlOrSha256.trim();
+  if (!raw) return Promise.resolve(null);
+  const url = raw.startsWith('/') || /^https?:\/\//i.test(raw)
+    ? raw
+    : typeof api.sync?.getBlobUrl === 'function'
+      ? api.sync.getBlobUrl(raw)
+      : `/api/sync/blobs/${encodeURIComponent(raw)}`;
+
+  const existing = syncBlobUrlCache.get(url);
+  if (existing) return existing;
+
+  const promise = (async () => {
+    try {
+      const response = await authenticatedFetch(url);
+      if (!response.ok) {
+        syncBlobUrlCache.delete(url);
+        return null;
+      }
+      const blob = await response.blob();
+      if (typeof URL.createObjectURL !== 'function') return null;
+      return URL.createObjectURL(blob);
+    } catch {
+      syncBlobUrlCache.delete(url);
+      return null;
+    }
+  })();
+
+  syncBlobUrlCache.set(url, promise);
+  return promise;
+}
+
+/**
  * Fetches an authenticated `/api/group/artifact-image?path=...&nodeId=...` image blob
  * (transparently supporting local Mac and remote Windows workbench artifacts) and caches its Object URL.
  */
@@ -89,7 +130,7 @@ export function loadAuthenticatedArtifactImageUrl(
 ): Promise<string | null> {
   const cleanPath = artifactPath.trim();
   if (!cleanPath || !isImageArtifactPath(cleanPath)) return Promise.resolve(null);
-  const normalizedNode = nodeId?.trim() || 'local';
+  const normalizedNode = normalizePeerId(nodeId);
   const cacheKey = `${normalizedNode}::${cleanPath}`;
   const existing = artifactBlobUrlCache.get(cacheKey);
   if (existing) return existing;
@@ -131,8 +172,9 @@ export function loadAuthenticatedChatImageUrl(
   return loadAuthenticatedArtifactImageUrl(artifactPath, nodeId);
 }
 
-/** Clears the cached asset and artifact blob URL maps (used by unit tests between cases). */
+/** Clears the cached asset, sync-blob, and artifact blob URL maps (used by unit tests between cases). */
 export function clearAssetImageUrlCache(): void {
   assetBlobUrlCache.clear();
   artifactBlobUrlCache.clear();
+  syncBlobUrlCache.clear();
 }

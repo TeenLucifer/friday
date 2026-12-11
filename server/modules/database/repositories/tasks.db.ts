@@ -1,6 +1,6 @@
 import type { Database } from 'better-sqlite3';
 
-import { getConnection } from '@/modules/database/connection.js';
+import { getConnection, getDefaultLocalPeerId } from '@/modules/database/connection.js';
 import type {
   WorkbenchTaskArtifact,
   WorkbenchTaskChecklistItem,
@@ -8,8 +8,6 @@ import type {
   WorkbenchTaskPriority,
   WorkbenchTaskStatus,
 } from '@/shared/types.js';
-
-const DEFAULT_NODE_ID = 'local';
 
 type TaskRow = {
   node_id: string;
@@ -100,7 +98,7 @@ export type ListWorkbenchTasksDbOptions = {
 };
 
 function normalizeNodeId(nodeId?: string): string {
-  return nodeId?.trim() || DEFAULT_NODE_ID;
+  return nodeId?.trim() || getDefaultLocalPeerId();
 }
 
 function hydrateTaskRow(

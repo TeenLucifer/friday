@@ -7,6 +7,7 @@ import { afterEach, beforeEach, test, vi } from 'vitest';
 import type { AgentRecord, ProjectMemberRecord } from '@/modules/agents';
 import SidebarRepoFilesPanel from '@/modules/sidebar/SidebarRepoFilesPanel';
 import SidebarTaskList from '@/modules/sidebar/SidebarTaskList';
+import { setCurrentSelfPeerId } from '@/shared/nodeRouting';
 import type { WorkbenchTask } from '@/shared/types';
 
 const mockOpenFileInEditor = vi.fn();
@@ -31,7 +32,9 @@ vi.mock('@/modules/command-palette', () => ({
 }));
 
 vi.mock('@/modules/nodes', () => ({
+  isNodeOnline: (node: { isLocal?: boolean; status?: string }) => Boolean(node?.isLocal || node?.status === 'online'),
   useNodes: () => ({
+    selfPeerId: 'local',
     nodes: [
       { id: 'local', displayName: 'MacBook', isLocal: true, status: 'online', platform: 'darwin' },
       { id: 'node-win', displayName: 'Win机', isLocal: false, status: 'online', platform: 'win32' },
@@ -42,9 +45,19 @@ vi.mock('@/modules/nodes', () => ({
     ],
     activeNodeId: 'local',
     setActiveNodeId: vi.fn(),
+    isLocalNodeId: (nodeId?: string | null) => !nodeId || nodeId === 'local',
+    isNodeOffline: () => false,
     getNodeLabel: (nodeId: string) => (nodeId === 'node-win' ? 'Win机' : 'MacBook'),
   }),
 }));
+
+beforeEach(() => {
+  setCurrentSelfPeerId('local');
+});
+
+afterEach(() => {
+  setCurrentSelfPeerId('');
+});
 
 vi.mock('@/modules/agents', async (importOriginal) => {
   const actual = (await importOriginal()) as Record<string, unknown>;

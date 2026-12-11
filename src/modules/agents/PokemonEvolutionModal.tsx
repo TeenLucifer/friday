@@ -12,7 +12,7 @@ import {
 } from '@/modules/agents/types';
 import { getPokemonChineseName, getPokemonEnglishName } from '@/modules/group-chat';
 import { authenticatedFetch, readApiJson } from '@/shared/api';
-import { LOCAL_NODE_ID, normalizeNodeId, withNodeApiPrefix } from '@/shared/nodeRouting';
+import { isLocalNode, normalizePeerId, withNodeApiPrefix } from '@/shared/nodeRouting';
 import { PixelCloseIcon } from '@/shared/ui';
 
 export type EvolutionCutsceneStage = 'select' | 'stage1' | 'stage2' | 'stage3' | 'stage4' | 'error';
@@ -307,7 +307,7 @@ function PokemonEvolutionModalInner({
 
   const [snapshot] = useState(() => ({
     agentId: agent.id,
-    nodeId: normalizeNodeId(agent.nodeId),
+    nodeId: normalizePeerId(agent.nodeId),
     agentName: agent.name,
     fromPokemonId: initialFromId,
     fromName: getPokemonDisplayName(initialFromId),
@@ -387,7 +387,7 @@ function PokemonEvolutionModalInner({
         } else {
           const url = withNodeApiPrefix(
             `/api/agents/${encodeURIComponent(snapshot.agentId)}/evolve`,
-            snapshot.nodeId === LOCAL_NODE_ID ? undefined : snapshot.nodeId,
+            isLocalNode(snapshot.nodeId) ? undefined : snapshot.nodeId,
           );
           const response = await authenticatedFetch(url, {
             method: 'POST',

@@ -67,7 +67,7 @@ export function createTasksMcpServer(service: TasksService): McpServer {
         assigneeNodeId: z
           .string()
           .optional()
-          .describe('Filter tasks/subtasks assigned to an agent on a specific node ID (defaults to local).'),
+          .describe('Filter tasks/subtasks assigned to an agent on a specific peerId (defaults to this node\'s peerId).'),
         query: z
           .string()
           .optional()
@@ -177,7 +177,7 @@ export function createTasksMcpServer(service: TasksService): McpServer {
         assigneeNodeId: z
           .string()
           .optional()
-          .describe('Optional owning node ID of the assigned agent ("local" or remote nodeId; defaults to "local").'),
+          .describe('Optional owning peerId of the assigned agent (defaults to this node\'s peerId).'),
         repos: z.array(z.string()).optional().describe('Associated repo/folder names for UI display and quick open.'),
         members: z
           .array(
@@ -264,7 +264,7 @@ export function createTasksMcpServer(service: TasksService): McpServer {
           .string()
           .nullable()
           .optional()
-          .describe('Updated owning node ID of the assigned agent ("local" or remote nodeId).'),
+          .describe('Updated owning peerId of the assigned agent.'),
         repos: z.array(z.string()).optional().describe('Updated list of associated repos/folders.'),
       },
     },
@@ -392,7 +392,7 @@ export function createTasksMcpServer(service: TasksService): McpServer {
       inputSchema: {
         taskId: z.string().min(1).describe('Target project/task ID.'),
         agentId: z.string().min(1).describe('Agent ID from `list_agents`.'),
-        agentNodeId: z.string().optional().describe('Optional owning node ID of the agent (default "local").'),
+        agentNodeId: z.string().optional().describe('Optional owning peerId of the agent (defaults to this node\'s peerId).'),
         memberRole: z.string().optional().describe('Member role inside the project (default "member"; e.g. "pm", "dev", "qa", "ops").'),
       },
     },
@@ -430,7 +430,7 @@ export function createTasksMcpServer(service: TasksService): McpServer {
         agentNodeId: z
           .string()
           .optional()
-          .describe('Optional node ID owning the agent (e.g. "local" or remote node ID) to disambiguate same-ID agents across machines.'),
+          .describe('Optional peerId owning the agent to disambiguate same-ID agents across machines.'),
       },
     },
     async (args) => {

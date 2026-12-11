@@ -2,38 +2,48 @@ import { createContext, useCallback, useContext, useEffect, useMemo, useRef, use
 import type { ReactNode } from 'react';
 
 import { api, readApiJson } from '@/shared/api';
-import { LOCAL_NODE_ID, normalizeNodeId } from '@/shared/nodeRouting';
+import {
+  FRIDAY_NODE_UNPAIRED_EVENT,
+  FRIDAY_NODES_UPDATED_EVENT,
+  isLocalNode,
+  normalizePeerId,
+  setCurrentSelfPeerId,
+} from '@/shared/nodeRouting';
 import type {
   WorkbenchNodeInfo,
   WorkbenchNodeProbeResult,
   WorkbenchNodeSelfPairingInfo,
+  WorkbenchNodesListPayload,
 } from '@/shared/types';
 
-const ACTIVE_NODE_STORAGE_KEY = 'cloudcli.active-node-id';
+export const ACTIVE_NODE_STORAGE_KEY_V3 = 'friday.v3.active-node-id';
 const VISIBILITY_REFRESH_THROTTLE_MS = 5_000;
 
-const FALLBACK_LOCAL_NODE: WorkbenchNodeInfo = {
-  id: LOCAL_NODE_ID,
-  name: '本机',
-  displayName: '本机',
-  status: 'online',
-  isLocal: true,
+export type NodesUpdatedEventDetail = {
+  nodeId?: string;
+  peerId?: string;
+  status?: 'online' | 'offline';
+  unpaired?: boolean;
 };
 
 export function isNodeOnline(
   node: Pick<WorkbenchNodeInfo, 'id' | 'isLocal' | 'status'> | null | undefined,
 ): boolean {
   if (!node) return false;
-  return Boolean(node.isLocal || normalizeNodeId(node.id) === LOCAL_NODE_ID || node.status === 'online');
+  return Boolean(node.isLocal || node.status === 'online');
 }
 
-type NodesContextValue = {
+export type NodesContextValue = {
+  /** Permanent canonical peerId of the local machine (`selfPeerId` from `GET /api/nodes`). */
+  selfPeerId: string;
   nodes: WorkbenchNodeInfo[];
   onlineNodes: WorkbenchNodeInfo[];
   activeNodeId: string;
-  activeNode: WorkbenchNodeInfo;
+  activeNode: WorkbenchNodeInfo | null;
   setActiveNodeId: (nodeId: string) => void;
   isLoading: boolean;
+  isLocalNodeId: (nodeId?: string | null) => boolean;
+  isNodeOffline: (nodeId?: string | null) => boolean;
   refreshNodes: () => Promise<WorkbenchNodeInfo[]>;
   getSelfPairingInfo: () => Promise<WorkbenchNodeSelfPairingInfo>;
   createNode: (input: { name?: string; url: string; token: string; insecureTls?: boolean }) => Promise<WorkbenchNodeInfo>;
@@ -44,22 +54,26 @@ type NodesContextValue = {
   deleteNode: (nodeId: string) => Promise<void>;
   testNode: (input: { url: string; token?: string; nodeId?: string; insecureTls?: boolean }) => Promise<WorkbenchNodeProbeResult>;
   getNodeLabel: (nodeId?: string | null) => string;
-  getNodePlatform?: (nodeId?: string | null) => string | undefined;
+  getNodePlatform: (nodeId?: string | null) => string | undefined;
 };
 
 const NodesContext = createContext<NodesContextValue | null>(null);
 
 function readStoredActiveNodeId(): string {
   try {
-    return normalizeNodeId(localStorage.getItem(ACTIVE_NODE_STORAGE_KEY));
+    return (localStorage.getItem(ACTIVE_NODE_STORAGE_KEY_V3) ?? '').trim();
   } catch {
-    return LOCAL_NODE_ID;
+    return '';
   }
 }
 
 function writeStoredActiveNodeId(nodeId: string): void {
   try {
-    localStorage.setItem(ACTIVE_NODE_STORAGE_KEY, nodeId);
+    if (nodeId.trim()) {
+      localStorage.setItem(ACTIVE_NODE_STORAGE_KEY_V3, nodeId.trim());
+    } else {
+      localStorage.removeItem(ACTIVE_NODE_STORAGE_KEY_V3);
+    }
   } catch {
     // Selection still works in memory when storage is unavailable.
   }
@@ -72,6 +86,7 @@ function areNodeListsEqual(left: WorkbenchNodeInfo[], right: WorkbenchNodeInfo[]
     const b = right[i];
     if (
       a.id !== b.id
+      || a.peerId !== b.peerId
       || a.name !== b.name
       || a.displayName !== b.displayName
       || a.machineName !== b.machineName
@@ -92,20 +107,27 @@ function areNodeListsEqual(left: WorkbenchNodeInfo[], right: WorkbenchNodeInfo[]
   return true;
 }
 
-/** Provides Hub/Node inventory, active machine switching and remote node pairing CRUD. */
+/** Provides canonical `peerId`-keyed node inventory, 0ms WS offline transitions, active machine switching, and pairing CRUD. */
 export function NodesProvider({ children }: { children: ReactNode }) {
-  const [nodes, setNodes] = useState<WorkbenchNodeInfo[]>([FALLBACK_LOCAL_NODE]);
+  const [selfPeerId, setSelfPeerId] = useState<string>('');
+  const [nodes, setNodes] = useState<WorkbenchNodeInfo[]>([]);
   const [activeNodeId, setActiveNodeIdState] = useState<string>(readStoredActiveNodeId);
   const [isLoading, setIsLoading] = useState(true);
+
+  const selfPeerIdRef = useRef(selfPeerId);
   const activeNodeIdRef = useRef(activeNodeId);
   const lastRefreshAtRef = useRef(0);
+
+  useEffect(() => {
+    selfPeerIdRef.current = selfPeerId;
+  }, [selfPeerId]);
 
   useEffect(() => {
     activeNodeIdRef.current = activeNodeId;
   }, [activeNodeId]);
 
   const setActiveNodeId = useCallback((nodeId: string) => {
-    const normalized = normalizeNodeId(nodeId);
+    const normalized = normalizePeerId(nodeId, selfPeerIdRef.current);
     activeNodeIdRef.current = normalized;
     setActiveNodeIdState(normalized);
     writeStoredActiveNodeId(normalized);
@@ -114,26 +136,29 @@ export function NodesProvider({ children }: { children: ReactNode }) {
   const refreshNodes = useCallback(async (): Promise<WorkbenchNodeInfo[]> => {
     lastRefreshAtRef.current = Date.now();
     try {
-      const data = await readApiJson<{ nodes: WorkbenchNodeInfo[] }>(await api.nodes.list());
-      const nextNodes = Array.isArray(data.nodes) && data.nodes.length > 0
-        ? data.nodes
-        : [FALLBACK_LOCAL_NODE];
+      const data = await readApiJson<WorkbenchNodesListPayload>(await api.nodes.list());
+      const nextNodes = Array.isArray(data.nodes) ? data.nodes : [];
+      const localNode = nextNodes.find((node) => node.isLocal) ?? null;
+      const resolvedSelfPeerId = (data.selfPeerId ?? localNode?.peerId ?? localNode?.id ?? '').trim();
+
+      if (resolvedSelfPeerId) {
+        selfPeerIdRef.current = resolvedSelfPeerId;
+        setCurrentSelfPeerId(resolvedSelfPeerId);
+        setSelfPeerId((prev) => (prev === resolvedSelfPeerId ? prev : resolvedSelfPeerId));
+      }
+
       setNodes((previous) => (areNodeListsEqual(previous, nextNodes) ? previous : nextNodes));
 
-      const current = activeNodeIdRef.current;
-      const matched = nextNodes.find((node) => node.id === current);
-      const shouldFallbackToLocal =
-        current !== LOCAL_NODE_ID
-        && (!matched || !isNodeOnline(matched));
-
-      if (shouldFallbackToLocal) {
-        activeNodeIdRef.current = LOCAL_NODE_ID;
-        setActiveNodeIdState(LOCAL_NODE_ID);
-        writeStoredActiveNodeId(LOCAL_NODE_ID);
+      const current = activeNodeIdRef.current.trim();
+      const matched = current ? nextNodes.find((node) => node.id === current) : undefined;
+      if (!matched && resolvedSelfPeerId) {
+        activeNodeIdRef.current = resolvedSelfPeerId;
+        setActiveNodeIdState(resolvedSelfPeerId);
+        writeStoredActiveNodeId(resolvedSelfPeerId);
       }
       return nextNodes;
     } catch {
-      return [FALLBACK_LOCAL_NODE];
+      return [];
     } finally {
       setIsLoading(false);
     }
@@ -145,7 +170,7 @@ export function NodesProvider({ children }: { children: ReactNode }) {
 
   const hasRemoteNodes = useMemo(() => nodes.some((node) => !node.isLocal), [nodes]);
 
-  // Periodically refresh remote node online indicators when the page is visible.
+  // Periodically refresh remote node status when the page is visible.
   useEffect(() => {
     if (!hasRemoteNodes) return;
     const timer = window.setInterval(() => {
@@ -154,9 +179,10 @@ export function NodesProvider({ children }: { children: ReactNode }) {
     return () => window.clearInterval(timer);
   }, [hasRemoteNodes, refreshNodes]);
 
-  // Immediately re-probe nodes when returning to the foreground (throttled >= 5s) or regaining connectivity.
+  // Apply 0ms status transitions from `nodes_updated` frames and re-probe on foreground/reconnect.
   useEffect(() => {
     if (typeof window === 'undefined' || typeof document === 'undefined') return undefined;
+
     const handleVisibilityChange = () => {
       if (document.hidden) return;
       if (Date.now() - lastRefreshAtRef.current < VISIBILITY_REFRESH_THROTTLE_MS) return;
@@ -165,16 +191,39 @@ export function NodesProvider({ children }: { children: ReactNode }) {
     const handleOnline = () => {
       void refreshNodes();
     };
-    const handleNodesUpdated = () => {
+    const handleNodesUpdated = (event: Event) => {
+      const detail = (event as CustomEvent<NodesUpdatedEventDetail | undefined>).detail;
+      const targetPeerId = (detail?.nodeId ?? detail?.peerId ?? '').trim();
+      const nextStatus = detail?.status;
+
+      if (targetPeerId && (nextStatus === 'online' || nextStatus === 'offline') && !detail?.unpaired) {
+        let found = false;
+        setNodes((previous) => {
+          const next = previous.map((node) => {
+            if (node.id !== targetPeerId && node.peerId !== targetPeerId) return node;
+            found = true;
+            if (node.isLocal || node.status === nextStatus) return node;
+            return { ...node, status: nextStatus };
+          });
+          return areNodeListsEqual(previous, next) ? previous : next;
+        });
+        // If a newly paired peer appeared or a peer transitioned back online, fetch full metadata.
+        if (!found || nextStatus === 'online') {
+          void refreshNodes();
+        }
+        return;
+      }
+
       void refreshNodes();
     };
+
     document.addEventListener('visibilitychange', handleVisibilityChange);
     window.addEventListener('online', handleOnline);
-    window.addEventListener('friday:nodes-updated', handleNodesUpdated);
+    window.addEventListener(FRIDAY_NODES_UPDATED_EVENT, handleNodesUpdated);
     return () => {
       document.removeEventListener('visibilitychange', handleVisibilityChange);
       window.removeEventListener('online', handleOnline);
-      window.removeEventListener('friday:nodes-updated', handleNodesUpdated);
+      window.removeEventListener(FRIDAY_NODES_UPDATED_EVENT, handleNodesUpdated);
     };
   }, [refreshNodes]);
 
@@ -189,7 +238,8 @@ export function NodesProvider({ children }: { children: ReactNode }) {
   }, [refreshNodes]);
 
   const updateNode = useCallback<NodesContextValue['updateNode']>(async (nodeId, patch) => {
-    const data = await readApiJson<{ node: WorkbenchNodeInfo }>(await api.nodes.update(nodeId, patch));
+    const targetId = normalizePeerId(nodeId, selfPeerIdRef.current);
+    const data = await readApiJson<{ node: WorkbenchNodeInfo }>(await api.nodes.update(targetId, patch));
     await refreshNodes();
     return data.node;
   }, [refreshNodes]);
@@ -197,11 +247,17 @@ export function NodesProvider({ children }: { children: ReactNode }) {
   const deleteNode = useCallback<NodesContextValue['deleteNode']>(async (nodeId) => {
     await readApiJson(await api.nodes.remove(nodeId));
     if (activeNodeIdRef.current === nodeId) {
-      activeNodeIdRef.current = LOCAL_NODE_ID;
-      setActiveNodeIdState(LOCAL_NODE_ID);
-      writeStoredActiveNodeId(LOCAL_NODE_ID);
+      const fallbackSelf = selfPeerIdRef.current;
+      activeNodeIdRef.current = fallbackSelf;
+      setActiveNodeIdState(fallbackSelf);
+      writeStoredActiveNodeId(fallbackSelf);
     }
     await refreshNodes();
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(
+        new CustomEvent(FRIDAY_NODE_UNPAIRED_EVENT, { detail: { peerId: nodeId } }),
+      );
+    }
   }, [refreshNodes]);
 
   const testNode = useCallback<NodesContextValue['testNode']>(async (input) => {
@@ -214,34 +270,58 @@ export function NodesProvider({ children }: { children: ReactNode }) {
   );
 
   const activeNode = useMemo(
-    () => nodes.find((node) => node.id === activeNodeId) ?? nodes[0] ?? FALLBACK_LOCAL_NODE,
+    () => nodes.find((node) => node.id === activeNodeId) ?? nodes.find((node) => node.isLocal) ?? nodes[0] ?? null,
     [activeNodeId, nodes],
+  );
+
+  const isLocalNodeId = useCallback(
+    (nodeId?: string | null) => isLocalNode(nodeId, selfPeerId),
+    [selfPeerId],
+  );
+
+  const isNodeOffline = useCallback(
+    (nodeId?: string | null) => {
+      if (isLocalNode(nodeId, selfPeerId)) return false;
+      const targetId = normalizePeerId(nodeId, selfPeerId);
+      if (!targetId) return false;
+      const matched = nodes.find((node) => node.id === targetId || node.peerId === targetId);
+      if (!matched) {
+        // Unknown third-party relayed peerIds (not directly paired in `nodes`) are read-only offline by default.
+        return !isLoading && nodes.length > 0;
+      }
+      return !isNodeOnline(matched);
+    },
+    [isLoading, nodes, selfPeerId],
   );
 
   const getNodeLabel = useCallback(
     (nodeId?: string | null) => {
-      const normalized = normalizeNodeId(nodeId);
-      const matched = nodes.find((node) => node.id === normalized);
-      return matched?.displayName ?? (normalized === LOCAL_NODE_ID ? '本机' : normalized);
+      const targetId = normalizePeerId(nodeId, selfPeerId);
+      const matched = nodes.find((node) => node.id === targetId || node.peerId === targetId);
+      if (matched?.displayName?.trim()) return matched.displayName.trim();
+      return isLocalNode(targetId, selfPeerId) ? '本机' : targetId;
     },
-    [nodes],
+    [nodes, selfPeerId],
   );
 
   const getNodePlatform = useCallback(
     (nodeId?: string | null) => {
-      const normalized = normalizeNodeId(nodeId);
-      return nodes.find((node) => normalizeNodeId(node.id) === normalized)?.platform;
+      const targetId = normalizePeerId(nodeId, selfPeerId);
+      return nodes.find((node) => node.id === targetId || node.peerId === targetId)?.platform;
     },
-    [nodes],
+    [nodes, selfPeerId],
   );
 
   const value = useMemo<NodesContextValue>(() => ({
+    selfPeerId,
     nodes,
     onlineNodes,
     activeNodeId,
     activeNode,
     setActiveNodeId,
     isLoading,
+    isLocalNodeId,
+    isNodeOffline,
     refreshNodes,
     getSelfPairingInfo,
     createNode,
@@ -251,12 +331,15 @@ export function NodesProvider({ children }: { children: ReactNode }) {
     getNodeLabel,
     getNodePlatform,
   }), [
+    selfPeerId,
     nodes,
     onlineNodes,
     activeNodeId,
     activeNode,
     setActiveNodeId,
     isLoading,
+    isLocalNodeId,
+    isNodeOffline,
     refreshNodes,
     getSelfPairingInfo,
     createNode,
@@ -271,23 +354,26 @@ export function NodesProvider({ children }: { children: ReactNode }) {
 }
 
 const FALLBACK_NODES_CONTEXT: NodesContextValue = {
-  nodes: [FALLBACK_LOCAL_NODE],
-  onlineNodes: [FALLBACK_LOCAL_NODE],
-  activeNodeId: LOCAL_NODE_ID,
-  activeNode: FALLBACK_LOCAL_NODE,
+  selfPeerId: '',
+  nodes: [],
+  onlineNodes: [],
+  activeNodeId: '',
+  activeNode: null,
   setActiveNodeId: () => undefined,
   isLoading: false,
-  refreshNodes: async () => [FALLBACK_LOCAL_NODE],
-  getSelfPairingInfo: async () => ({ id: LOCAL_NODE_ID, hostname: 'localhost', port: 3001, nodeToken: '' }),
-  createNode: async () => FALLBACK_LOCAL_NODE,
-  updateNode: async () => FALLBACK_LOCAL_NODE,
+  isLocalNodeId: (nodeId?: string | null) => isLocalNode(nodeId),
+  isNodeOffline: () => false,
+  refreshNodes: async () => [],
+  getSelfPairingInfo: async () => ({ id: '', hostname: 'localhost', port: 3001, nodeToken: '' }),
+  createNode: async () => ({ id: '', displayName: '本机', status: 'online', isLocal: true }),
+  updateNode: async () => ({ id: '', displayName: '本机', status: 'online', isLocal: true }),
   deleteNode: async () => undefined,
   testNode: async () => ({ ok: false, latencyMs: 0, error: 'NodesProvider not mounted' }),
-  getNodeLabel: (nodeId?: string | null) => (normalizeNodeId(nodeId) === LOCAL_NODE_ID ? '本机' : normalizeNodeId(nodeId)),
+  getNodeLabel: (nodeId?: string | null) => (isLocalNode(nodeId) ? '本机' : normalizePeerId(nodeId)),
   getNodePlatform: () => undefined,
 };
 
-/** Used by Sidebar, TasksProvider, WorkspaceMain and WorkspaceTaskContextBar to inspect or switch Hub/Node targets. */
+/** Used by Sidebar, TasksProvider, AgentsProvider, GroupChatProvider and WorkspaceMain to inspect or switch peers. */
 export function useNodes(): NodesContextValue {
   return useContext(NodesContext) ?? FALLBACK_NODES_CONTEXT;
 }

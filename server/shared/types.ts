@@ -1139,6 +1139,9 @@ export type GroupChannelRecord = {
   projectId?: string | null;
   projectStatus?: WorkbenchTaskStatus | null;
   participants: GroupChannelParticipant[];
+  rev?: number;
+  deletedAt?: string | null;
+  hidden?: boolean;
   createdAt: string;
   updatedAt: string;
 };
@@ -1147,7 +1150,7 @@ export type GroupChannelRecord = {
  * Channel summary returned by `GET /api/group/channels` and `/ws/group` channel updates.
  */
 export type GroupChannelSummary = GroupChannelRecord & {
-  lastMessageId: number | null;
+  lastMessageSortKey: string | null;
   lastMessagePreview: string | null;
   lastMessageAt: string | null;
   lastSenderName: string | null;
@@ -1158,6 +1161,7 @@ export type GroupChannelSummary = GroupChannelRecord & {
   lastSenderSessionId?: string | null;
   lastSenderTaskId?: string | null;
   unreadCount: number;
+  ownerOffline?: boolean;
 };
 
 /**
@@ -1186,6 +1190,9 @@ export type GroupMessageImageAttachment = {
   name: string;
   nodeId?: string;
   originalPath?: string;
+  sha256?: string;
+  mimeType?: string;
+  blobUrl?: string;
 };
 
 /**
@@ -1221,8 +1228,8 @@ export type GroupArtifactInput =
  * the group-chat service, MCP tools, REST endpoints and realtime broadcasts.
  */
 export type GroupMessageRecord = {
-  id: number;
   msgUid: string;
+  sortKey: string;
   channelId: string;
   senderType: GroupMessageSenderType;
   senderName: string;
@@ -1246,13 +1253,13 @@ export type GroupMessageRecord = {
 };
 
 /**
- * Persisted read-cursor state for a group chat reader (`owner:_friday`, `user:local`, etc.).
+ * Persisted Max-CRDT read-cursor state for a group chat reader (`user:global`, `owner:_friday`, etc.).
  */
 export type GroupCursorRecord = {
   readerId: string;
-  channelId?: string;
-  lastMessageId: number;
-  updatedAt: string;
+  channelId: string;
+  lastReadSortKey: string;
+  updatedHlc?: string;
 };
 
 /**
@@ -1260,6 +1267,7 @@ export type GroupCursorRecord = {
  */
 export type CreateGroupMessageDbInput = {
   msgUid?: string;
+  sortKey?: string;
   channelId?: string;
   senderType: GroupMessageSenderType;
   senderName: string;
@@ -1288,7 +1296,8 @@ export type CreateGroupMessageDbInput = {
  */
 export type GroupNotificationEvent = {
   id: string;
-  messageId: number;
+  msgUid: string;
+  sortKey: string;
   channelId: string;
   title: string;
   body: string;

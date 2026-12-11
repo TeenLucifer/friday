@@ -3,6 +3,7 @@ import { createContext, useCallback, useContext, useEffect, useMemo, useRef, use
 import { useAuth } from '@/modules/auth';
 import { IS_PLATFORM } from '@/shared/utils';
 import { expireAuthSession, isAuthTokenExpired } from '@/shared/authToken';
+import { FRIDAY_NODES_UPDATED_EVENT, FRIDAY_SYNC_DELTA_EVENT } from '@/shared/nodeRouting';
 import type { ServerEvent } from '@/shared/types';
 
 
@@ -115,6 +116,14 @@ const useWebSocketProviderState = (): WebSocketContextType => {
       websocket.onmessage = (event) => {
         try {
           const data = JSON.parse(event.data) as ServerEvent;
+          if (typeof window !== 'undefined' && data && typeof data === 'object') {
+            const eventType = (data as { type?: unknown }).type;
+            if (eventType === 'nodes_updated') {
+              window.dispatchEvent(new CustomEvent(FRIDAY_NODES_UPDATED_EVENT, { detail: data }));
+            } else if (eventType === 'sync_delta') {
+              window.dispatchEvent(new CustomEvent(FRIDAY_SYNC_DELTA_EVENT, { detail: data }));
+            }
+          }
           dispatch(data);
         } catch (error) {
           console.error('Error parsing WebSocket message:', error);

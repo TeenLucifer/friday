@@ -25,11 +25,11 @@ import { useTasks } from '@/modules/tasks';
 import { api as cloudcliApi } from '@/shared/api';
 import type { ActiveDockPanelState } from '@/shared/hooks/useActiveDockPanel';
 import {
-  isRemoteNodeId,
+  isLocalNode,
+  isRemoteNode,
   KANBAN_PANEL_ID,
-  LOCAL_NODE_ID,
-  normalizeNodeId,
   normalizePathKey,
+  normalizePeerId,
   toSupportedProvider,
 } from '@/shared/nodeRouting';
 import type {
@@ -106,7 +106,7 @@ export function useDockviewPanelManager({
   sessionSelectTrigger,
   onDockSessionFocus,
 }: UseDockviewPanelManagerOptions) {
-  const { activeNodeId, getNodeLabel } = useNodes();
+  const { activeNodeId, selfPeerId, getNodeLabel } = useNodes();
   const {
     tasks,
     availableRepos,
@@ -123,6 +123,7 @@ export function useDockviewPanelManager({
   const dockApiRef = useRef<DockviewApi | null>(null);
   const tasksRef = useRef(tasks);
   const activeNodeIdRef = useRef(activeNodeId);
+  const selfPeerIdRef = useRef(selfPeerId);
   const projectsRef = useRef(projects);
   const availableReposRef = useRef(availableRepos);
   const workbenchRootRef = useRef(workbenchRoot);
@@ -153,6 +154,10 @@ export function useDockviewPanelManager({
   useEffect(() => {
     activeNodeIdRef.current = activeNodeId;
   }, [activeNodeId]);
+
+  useEffect(() => {
+    selfPeerIdRef.current = selfPeerId;
+  }, [selfPeerId]);
 
   useEffect(() => {
     projectsRef.current = projects;
@@ -200,8 +205,8 @@ export function useDockviewPanelManager({
 
   const formatNodeTabTitle = useCallback(
     (baseTitle: string, nodeId?: string): string => {
-      const normalized = normalizeNodeId(nodeId);
-      if (normalized === LOCAL_NODE_ID) return baseTitle;
+      const normalized = normalizePeerId(nodeId, selfPeerIdRef.current);
+      if (isLocalNode(normalized, selfPeerIdRef.current)) return baseTitle;
       return `[${getNodeLabel(normalized)}] ${baseTitle}`;
     },
     [getNodeLabel],
@@ -209,7 +214,7 @@ export function useDockviewPanelManager({
 
   const readNodeContext = useCallback(
     (nodeId?: string) => {
-      const normalized = normalizeNodeId(nodeId);
+      const normalized = normalizePeerId(nodeId, selfPeerIdRef.current);
       const snapshot = getNodeSnapshot?.(normalized);
       if (snapshot && (snapshot.workbenchRoot || snapshot.workbenchProjectId || snapshot.tasks.length > 0)) {
         return {
@@ -220,7 +225,7 @@ export function useDockviewPanelManager({
           workbenchProjectId: snapshot.workbenchProjectId,
         };
       }
-      if (!getNodeSnapshot || normalized === normalizeNodeId(activeNodeIdRef.current)) {
+      if (!getNodeSnapshot || normalized === normalizePeerId(activeNodeIdRef.current, selfPeerIdRef.current)) {
         return {
           nodeId: normalized,
           tasks: tasksRef.current,
@@ -241,20 +246,25 @@ export function useDockviewPanelManager({
   );
 
   const canReadLocalProjectsCache = useCallback(
-    (nodeId?: string): boolean =>
-      !isRemoteNodeId(normalizeNodeId(nodeId))
-      && normalizeNodeId(activeNodeIdRef.current) === LOCAL_NODE_ID,
+    (nodeId?: string): boolean => {
+      const selfId = selfPeerIdRef.current;
+      return (
+        isLocalNode(normalizePeerId(nodeId, selfId), selfId)
+        && isLocalNode(normalizePeerId(activeNodeIdRef.current, selfId), selfId)
+      );
+    },
     [],
   );
 
   const resolveWorkbenchProject = useCallback(
     (nodeId?: string): Project | null => {
-      const normalizedNode = normalizeNodeId(nodeId);
+      const selfId = selfPeerIdRef.current;
+      const normalizedNode = normalizePeerId(nodeId, selfId);
       const nodeCtx = readNodeContext(normalizedNode);
       const root = nodeCtx.workbenchRoot;
       const wbProjectId = nodeCtx.workbenchProjectId;
 
-      if (isRemoteNodeId(normalizedNode)) {
+      if (isRemoteNode(normalizedNode, selfId)) {
         if (root || wbProjectId) {
           const effectiveRoot = root || 'workbench';
           return {
@@ -293,7 +303,7 @@ export function useDockviewPanelManager({
 
   const resolveProjectForRepo = useCallback(
     (repoName?: string, nodeId?: string): Project | null => {
-      const normalizedNode = normalizeNodeId(nodeId);
+      const normalizedNode = normalizePeerId(nodeId, selfPeerIdRef.current);
       const canReadLocalCache = canReadLocalProjectsCache(normalizedNode);
       const nodeCtx = readNodeContext(normalizedNode);
       const trimmed = repoName?.trim();
@@ -337,7 +347,7 @@ export function useDockviewPanelManager({
 
   const resolveFridayProject = useCallback(
     (nodeId?: string): Project | null => {
-      const normalizedNode = normalizeNodeId(nodeId ?? activeNodeIdRef.current);
+      const normalizedNode = normalizePeerId(nodeId ?? activeNodeIdRef.current, selfPeerIdRef.current);
       const workbenchProject = resolveWorkbenchProject(normalizedNode);
       if (!workbenchProject) return null;
       const nodeCtx = readNodeContext(normalizedNode);
@@ -362,7 +372,7 @@ export function useDockviewPanelManager({
 
   const resolveTaskDirProject = useCallback(
     (taskId: string, nodeId: string): Project | null => {
-      const normalizedNode = normalizeNodeId(nodeId);
+      const normalizedNode = normalizePeerId(nodeId, selfPeerIdRef.current);
       const nodeCtx = readNodeContext(normalizedNode);
       const task = nodeCtx.tasks.find((item) => item.id === taskId);
       const taskDir = task?.taskDir?.trim();
@@ -387,36 +397,38 @@ export function useDockviewPanelManager({
 
   const resolveProjectForAbsolutePath = useCallback(
     (absolutePath: string, fallbackProject?: Project, nodeId?: string): Project | null => {
-      const normalizedNode = normalizeNodeId(nodeId);
-      if (isRemoteNodeId(normalizedNode)) {
+      const selfId = selfPeerIdRef.current;
+      const normalizedNode = normalizePeerId(nodeId, selfId);
+      if (isRemoteNode(normalizedNode, selfId)) {
         if (fallbackProject?.projectId) return fallbackProject;
         return resolveWorkbenchProject(normalizedNode);
       }
 
-      const canReadLocalCache = canReadLocalProjectsCache(LOCAL_NODE_ID);
+      const canReadLocalCache = canReadLocalProjectsCache(selfId);
       const bestMatch = canReadLocalCache
         ? findBestMatchingLocalProject(absolutePath, projectsRef.current)
         : null;
       if (bestMatch) return bestMatch;
       if (fallbackProject?.projectId) return fallbackProject;
-      return resolveWorkbenchProject(LOCAL_NODE_ID) ?? (canReadLocalCache ? selectedProjectRef.current : null);
+      return resolveWorkbenchProject(selfId) ?? (canReadLocalCache ? selectedProjectRef.current : null);
     },
     [canReadLocalProjectsCache, resolveWorkbenchProject],
   );
 
   const ensureRemoteWorkbenchProject = useCallback(
     async (nodeId: string): Promise<Project | null> => {
-      const normalizedNode = normalizeNodeId(nodeId);
+      const selfId = selfPeerIdRef.current;
+      const normalizedNode = normalizePeerId(nodeId, selfId);
       const cached = resolveWorkbenchProject(normalizedNode);
       if (cached) return cached;
-      if (!isRemoteNodeId(normalizedNode)) return null;
+      if (!isRemoteNode(normalizedNode, selfId)) return null;
 
       const inflight = remoteWorkbenchFetchRef.current.get(normalizedNode);
       if (inflight) return inflight;
 
       const fetchPromise = (async () => {
         try {
-          const response = await cloudcliApi.tasks.list(normalizedNode);
+          const response = await cloudcliApi.tasks.listForNode(normalizedNode);
           if (!response.ok) return null;
           const payload = (await response.json()) as {
             workbenchRoot?: string;
@@ -458,7 +470,7 @@ export function useDockviewPanelManager({
       if (component === 'terminal') {
         const params = panel.params as Partial<TerminalDockParams> | undefined;
         const explicitMeta = panelTaskMetaRef.current.get(panel.id);
-        const panelNodeId = normalizeNodeId(explicitMeta?.nodeId ?? params?.nodeId);
+        const panelNodeId = normalizePeerId(explicitMeta?.nodeId ?? params?.nodeId, selfPeerIdRef.current);
         const explicitTaskId = explicitMeta?.taskId ?? params?.taskId;
         if (explicitTaskId) {
           return { taskId: explicitTaskId, nodeId: panelNodeId };
@@ -474,7 +486,7 @@ export function useDockviewPanelManager({
         const params = panel.params as Partial<FileDockParams> | undefined;
         const filePath = params?.file?.path;
         if (!filePath) return null;
-        const panelNodeId = normalizeNodeId(params?.nodeId ?? params?.file?.nodeId);
+        const panelNodeId = normalizePeerId(params?.nodeId ?? params?.file?.nodeId, selfPeerIdRef.current);
         const fileKey = normalizePathKey(filePath);
         const nodeTasks = readNodeContext(panelNodeId).tasks;
         const matchedTask = nodeTasks.find((task) => {
@@ -513,7 +525,7 @@ export function useDockviewPanelManager({
         const bound = boundSessionsRef.current.get(panel.id);
         const explicitMeta = panelTaskMetaRef.current.get(panel.id);
         const sessionId = params?.session?.id ?? bound?.sessionId ?? null;
-        const nodeId = normalizeNodeId(bound?.nodeId ?? explicitMeta?.nodeId ?? params?.nodeId);
+        const nodeId = normalizePeerId(bound?.nodeId ?? explicitMeta?.nodeId ?? params?.nodeId, selfPeerIdRef.current);
         return {
           component: 'terminal',
           panelId: panel.id,
@@ -523,7 +535,7 @@ export function useDockviewPanelManager({
       }
       if (component === 'file') {
         const params = panel.params as Partial<FileDockParams> | undefined;
-        const nodeId = normalizeNodeId(params?.nodeId ?? params?.file?.nodeId);
+        const nodeId = normalizePeerId(params?.nodeId ?? params?.file?.nodeId, selfPeerIdRef.current);
         return {
           component: 'file',
           panelId: panel.id,
@@ -565,7 +577,8 @@ export function useDockviewPanelManager({
     (panelId: string, sessionId: string, provider: string) => {
       const previous = boundSessionsRef.current.get(panelId);
       const taskMeta = panelTaskMetaRef.current.get(panelId);
-      const targetNodeId = normalizeNodeId(taskMeta?.nodeId ?? previous?.nodeId);
+      const selfId = selfPeerIdRef.current;
+      const targetNodeId = normalizePeerId(taskMeta?.nodeId ?? previous?.nodeId, selfId);
       boundSessionsRef.current.set(panelId, { sessionId, provider, nodeId: targetNodeId });
 
       if (dockApiRef.current?.activePanel?.id === panelId) {
@@ -589,7 +602,7 @@ export function useDockviewPanelManager({
                 provider: toSupportedProvider(provider, 'claude'),
                 ...(boundCwd ? { launchCwd: boundCwd } : {}),
               },
-              isRemoteNodeId(targetNodeId) ? targetNodeId : undefined,
+              isRemoteNode(targetNodeId, selfId) ? targetNodeId : undefined,
             )
             .then(() => {
               if (typeof window !== 'undefined') {
@@ -661,7 +674,7 @@ export function useDockviewPanelManager({
       nodeId?: string,
     ) => {
       const api = dockApiRef.current;
-      const normalizedNode = normalizeNodeId(nodeId);
+      const normalizedNode = normalizePeerId(nodeId, selfPeerIdRef.current);
       const owner = fileProject
         ?? resolveWorkbenchProject(normalizedNode)
         ?? (canReadLocalProjectsCache(normalizedNode) ? selectedProjectRef.current : null);
@@ -693,7 +706,7 @@ export function useDockviewPanelManager({
           const panelFile = panelParams?.file;
           if (!panelFile?.path) return false;
           return (
-            normalizeNodeId(panelFile.nodeId ?? panelParams?.nodeId) === normalizedNode
+            normalizePeerId(panelFile.nodeId ?? panelParams?.nodeId, selfPeerIdRef.current) === normalizedNode
             && panelFile.projectId === projectId
             && normalizePathKey(panelFile.path) === targetPathKey
           );
@@ -744,7 +757,7 @@ export function useDockviewPanelManager({
 
   const handleOpenTerminalFile = useCallback(
     (target: TerminalFileLinkTarget, sourceProject: Project, sourceNodeId?: string) => {
-      const normalizedNode = normalizeNodeId(sourceNodeId);
+      const normalizedNode = normalizePeerId(sourceNodeId, selfPeerIdRef.current);
       const nodeCtx = readNodeContext(normalizedNode);
       const resolved = resolveTerminalLinkPath(target.path, {
         workbenchRoot: nodeCtx.workbenchRoot || '',
@@ -804,13 +817,14 @@ export function useDockviewPanelManager({
 
   const openTaskFile = useCallback(
     (filePath: string, nodeId?: string) => {
-      const normalizedNode = normalizeNodeId(nodeId ?? activeNodeIdRef.current);
+      const selfId = selfPeerIdRef.current;
+      const normalizedNode = normalizePeerId(nodeId ?? activeNodeIdRef.current, selfId);
       const owner = resolveWorkbenchProject(normalizedNode);
       if (owner) {
         openFilePanel(resolveTaskFilePathForOwner(filePath, owner), null, null, owner, normalizedNode);
         return;
       }
-      if (!isRemoteNodeId(normalizedNode)) return;
+      if (!isRemoteNode(normalizedNode, selfId)) return;
 
       void ensureRemoteWorkbenchProject(normalizedNode).then((remoteOwner) => {
         if (remoteOwner) {
@@ -834,7 +848,8 @@ export function useDockviewPanelManager({
     (options: { sessionId: string; title: string; provider?: LLMProvider; nodeId?: string }) => {
       const api = dockApiRef.current;
       if (!api) return;
-      const normalizedNode = normalizeNodeId(options.nodeId ?? activeNodeIdRef.current);
+      const selfId = selfPeerIdRef.current;
+      const normalizedNode = normalizePeerId(options.nodeId ?? activeNodeIdRef.current, selfId);
       const baseTitle = options.title.trim() || options.sessionId.slice(0, 12);
       const resolvedTitle = formatNodeTabTitle(baseTitle, normalizedNode);
 
@@ -845,7 +860,7 @@ export function useDockviewPanelManager({
         if (
           panelParams?.kind === 'terminal'
           && panelParams.session?.id === options.sessionId
-          && normalizeNodeId(panelParams.nodeId) === normalizedNode
+          && normalizePeerId(panelParams.nodeId, selfId) === normalizedNode
           && (!options.provider || !panelProvider || panelProvider === options.provider)
         ) {
           if (panel.title !== resolvedTitle) {
@@ -921,10 +936,11 @@ export function useDockviewPanelManager({
         if (panelParams?.kind === 'terminal' && panelParams.isPlainShell === true) {
           killPanel?.();
         }
+        const selfId = selfPeerIdRef.current;
         const removedLocalSessionId =
-          panelParams?.kind === 'terminal' && !isRemoteNodeId(panelParams.nodeId)
+          panelParams?.kind === 'terminal' && isLocalNode(panelParams.nodeId, selfId)
             ? (panelParams.session?.id
-              ?? (removedBound && !isRemoteNodeId(removedBound.nodeId) ? removedBound.sessionId : undefined))
+              ?? (removedBound && isLocalNode(removedBound.nodeId, selfId) ? removedBound.sessionId : undefined))
             : undefined;
         if (removedLocalSessionId && selectedSessionRef.current?.id === removedLocalSessionId) {
           lastOpenedSessionKeyRef.current = null;
@@ -945,7 +961,7 @@ export function useDockviewPanelManager({
         if (panel.api.component !== 'terminal') return;
         const params = panel.params as Partial<TerminalDockParams> | undefined;
         if (!params || params.kind !== 'terminal' || !params.project) return;
-        if (isRemoteNodeId(params.nodeId)) return;
+        if (isRemoteNode(params.nodeId, selfPeerIdRef.current)) return;
         const bound = boundSessionsRef.current.get(panel.id);
         const activeSessionId = params.session?.id ?? bound?.sessionId;
         if (!activeSessionId) return;
@@ -1010,6 +1026,7 @@ export function useDockviewPanelManager({
     registerWorkspaceActions,
     dockApiRef,
     activeNodeIdRef,
+    selfPeerIdRef,
     projectsRef,
     selectedProjectRef,
     selectedSessionRef,

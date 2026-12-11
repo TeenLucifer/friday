@@ -176,7 +176,8 @@ test('nodes service manages nodes.json CRUD, validates URLs, and never exposes r
 
     const list = await service.listNodes();
     assert.equal(list.length, 3);
-    assert.equal(list[0]?.id, 'local');
+    assert.equal(list[0]?.id, service.getSelfId());
+    assert.equal(list[0]?.peerId, service.getSelfId());
     assert.equal(list[0]?.isLocal, true);
     assert.equal(list[0]?.displayName, 'Dev-MacBook-Air');
     assert.equal(list[0]?.machineName, 'Dev-MacBook-Air');
@@ -189,9 +190,9 @@ test('nodes service manages nodes.json CRUD, validates URLs, and never exposes r
     assert.equal('token' in list[2], false);
 
     // Manual local alias overrides machineName, and clearing restores default real machine name
-    const renamedLocal = service.updateNode('local', { name: '主力本' });
+    const renamedLocal = service.updateNode(service.getSelfId(), { name: '主力本' });
     assert.equal(renamedLocal.displayName, '主力本');
-    const restoredLocal = service.updateNode('local', { name: '' });
+    const restoredLocal = service.updateNode(service.getSelfId(), { name: '' });
     assert.equal(restoredLocal.displayName, 'Dev-MacBook-Air');
 
     // Clearing manual remote alias reverts displayName to cached remoteHostname
@@ -706,7 +707,7 @@ test('nodes service prevents lost-update on concurrent listNodes/createNode/upda
       token: 'token-b-789012',
     });
     const notificationsBeforeLocalRename = changeNotifications;
-    const updatedLocal = service.updateNode('local', { name: 'Custom Local Alias' });
+    const updatedLocal = service.updateNode(service.getSelfId(), { name: 'Custom Local Alias' });
     assert.equal(updatedLocal.displayName, 'Custom Local Alias');
     assert.equal(changeNotifications, notificationsBeforeLocalRename + 1, 'updating local node name must emitNodesChanged');
 
@@ -1125,19 +1126,19 @@ test('v2.9.0 nodes parity: markNodeStatus emits transitions, handlePeerHandshake
       nodesChangedCount += 1;
     });
 
-    // 1. listNodes backfills peerId/platform/remoteHostname and emits onNodesChanged + onNodeStatusChanged('online').
+    // 1. listNodes backfills peerId/platform/remoteHostname (unifying id === peerId) and emits onNodesChanged + onNodeStatusChanged('online').
     const listed = await service.listNodes();
-    assert.equal(listed.find((n) => n.id === 'node-legacy-win')?.status, 'online');
+    assert.equal(listed.find((n) => n.id === peerId)?.status, 'online');
     assert.equal(nodesChangedCount, 1);
-    assert.equal(service.getStoredNodeById('node-legacy-win')?.peerId, peerId);
-    assert.deepEqual(statusEvents.at(-1), { nodeId: 'node-legacy-win', status: 'online' });
+    assert.equal(service.getStoredNodeById(peerId)?.peerId, peerId);
+    assert.deepEqual(statusEvents.at(-1), { nodeId: peerId, status: 'online' });
 
     // 2. markNodeStatus resolves by peerId and emits only on actual status transitions.
     assert.equal(service.markNodeStatus(peerId, 'online'), false);
     assert.equal(service.markNodeStatus(peerId, 'offline'), true);
-    assert.deepEqual(statusEvents.at(-1), { nodeId: 'node-legacy-win', status: 'offline' });
-    assert.equal(service.markNodeStatus('node-legacy-win', 'online'), true);
-    assert.deepEqual(statusEvents.at(-1), { nodeId: 'node-legacy-win', status: 'online' });
+    assert.deepEqual(statusEvents.at(-1), { nodeId: peerId, status: 'offline' });
+    assert.equal(service.markNodeStatus(peerId, 'online'), true);
+    assert.deepEqual(statusEvents.at(-1), { nodeId: peerId, status: 'online' });
 
     // 3. handlePeerHandshake with unreachable URLs must NOT overwrite existing working url1!
     const failedHandshake = await service.handlePeerHandshake({
@@ -1148,12 +1149,12 @@ test('v2.9.0 nodes parity: markNodeStatus emits transitions, handlePeerHandshake
       platform: 'win32',
     });
     assert.equal(failedHandshake.ok, true);
-    assert.equal(service.getStoredNodeById('node-legacy-win')?.url, url1);
+    assert.equal(service.getStoredNodeById(peerId)?.url, url1);
 
     // 4. UDP IP chasing: even when currentStatus is stale `'online'`, a beacon whose URLs do NOT
     //    include stored url1 still chases and switches to url2!
-    service.markNodeStatus('node-legacy-win', 'online');
-    assert.equal(service.getLastKnownStatus('node-legacy-win'), 'online');
+    service.markNodeStatus(peerId, 'online');
+    assert.equal(service.getLastKnownStatus(peerId), 'online');
     const discovery = createLanDiscoveryService({
       nodesService: service,
       now: () => nowMs,
@@ -1170,7 +1171,7 @@ test('v2.9.0 nodes parity: markNodeStatus emits transitions, handlePeerHandshake
         protocol: 'http',
       }),
     );
-    assert.equal(service.getStoredNodeById('node-legacy-win')?.url, url2);
+    assert.equal(service.getStoredNodeById(peerId)?.url, url2);
     nowMs += 1_000;
   } finally {
     await closeServer(remoteServer);

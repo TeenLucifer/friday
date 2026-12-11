@@ -10,7 +10,7 @@ import {
   POKEMON_ENGLISH_NAMES,
 } from '@/modules/group-chat';
 import { scoreAnyFuzzyField } from '@/shared/fuzzySearch';
-import { LOCAL_NODE_ID } from '@/shared/nodeRouting';
+import { getCurrentSelfPeerId } from '@/shared/nodeRouting';
 import { POKEMON_EVOLUTIONS, type PokemonEvolutionEdge } from '@/shared/pokemonEvolution';
 import { PixelCloseIcon, PixelPokedexIcon, PixelSearchIcon, PokemonTypeBadge } from '@/shared/ui';
 
@@ -237,7 +237,7 @@ export default function PokedexPanel() {
     selectedEntry && selectedEvolutions.length > 0
       ? {
           id: `pokedex-preview-${selectedEntry.id}`,
-          nodeId: LOCAL_NODE_ID,
+          nodeId: getCurrentSelfPeerId(),
           name: '图鉴',
           role: '图鉴预览',
           provider: 'agy',

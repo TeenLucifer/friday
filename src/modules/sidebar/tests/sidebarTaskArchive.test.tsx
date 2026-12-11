@@ -5,6 +5,7 @@ import { afterEach, beforeEach, test, vi } from 'vitest';
 
 import SidebarTaskList, { SIDEBAR_PROJECT_NODE_EXPANDED_STORAGE_KEY } from '@/modules/sidebar/SidebarTaskList';
 import type { NodeTaskSnapshot } from '@/modules/tasks';
+import { setCurrentSelfPeerId } from '@/shared/nodeRouting';
 import type { GroupMemberRecord, WorkbenchNodeInfo, WorkbenchTask } from '@/shared/types';
 
 type MockTasksContext = {
@@ -37,16 +38,24 @@ let mockTasksContext: MockTasksContext;
 let mockBusySessionIds = new Set<string>();
 let mockGroupMembers: GroupMemberRecord[] | null = null;
 let mockNodesState: {
+  selfPeerId?: string;
   nodes: WorkbenchNodeInfo[];
+  onlineNodes?: WorkbenchNodeInfo[];
   activeNodeId: string;
   activeNode: WorkbenchNodeInfo;
   setActiveNodeId: ReturnType<typeof vi.fn>;
+  isLocalNodeId?: (nodeId?: string | null) => boolean;
+  isNodeOffline?: (nodeId?: string | null) => boolean;
   refreshNodes: ReturnType<typeof vi.fn>;
 } = {
+  selfPeerId: 'local',
   nodes: [{ id: 'local', displayName: 'MacBook', platform: 'darwin', status: 'online', isLocal: true }],
+  onlineNodes: [{ id: 'local', displayName: 'MacBook', platform: 'darwin', status: 'online', isLocal: true }],
   activeNodeId: 'local',
   activeNode: { id: 'local', displayName: 'MacBook', platform: 'darwin', status: 'online', isLocal: true },
   setActiveNodeId: vi.fn(),
+  isLocalNodeId: (nodeId?: string | null) => !nodeId || nodeId === 'local',
+  isNodeOffline: () => false,
   refreshNodes: vi.fn(),
 };
 
@@ -138,19 +147,25 @@ function createContext(tasks: WorkbenchTask[], selectedTaskId: string | null = t
 }
 
 beforeEach(() => {
+  setCurrentSelfPeerId('local');
   mockTasksContext = createContext([]);
   mockBusySessionIds = new Set<string>();
   mockNodesState = {
+    selfPeerId: 'local',
     nodes: [{ id: 'local', displayName: 'MacBook', platform: 'darwin', status: 'online', isLocal: true }],
+    onlineNodes: [{ id: 'local', displayName: 'MacBook', platform: 'darwin', status: 'online', isLocal: true }],
     activeNodeId: 'local',
     activeNode: { id: 'local', displayName: 'MacBook', platform: 'darwin', status: 'online', isLocal: true },
     setActiveNodeId: vi.fn(),
+    isLocalNodeId: (nodeId?: string | null) => !nodeId || nodeId === 'local',
+    isNodeOffline: () => false,
     refreshNodes: vi.fn(),
   };
 });
 
 afterEach(() => {
   cleanup();
+  setCurrentSelfPeerId('');
   window.localStorage.removeItem(SIDEBAR_PROJECT_NODE_EXPANDED_STORAGE_KEY);
 });
 
@@ -453,6 +468,7 @@ test('groups projects by machine node with persisted collapse state, opens remot
   const setFocusedTask = vi.fn();
 
   mockNodesState = {
+    selfPeerId: 'local',
     nodes: [
       { id: 'node-win', displayName: 'Win工作机', platform: 'win32', status: 'online', isLocal: false },
       { id: 'local', displayName: 'MacBook Air', platform: 'darwin', status: 'online', isLocal: true },
@@ -461,6 +477,8 @@ test('groups projects by machine node with persisted collapse state, opens remot
     activeNodeId: 'local',
     activeNode: { id: 'local', displayName: 'MacBook Air', platform: 'darwin', status: 'online', isLocal: true },
     setActiveNodeId: vi.fn(),
+    isLocalNodeId: (nodeId?: string | null) => !nodeId || nodeId === 'local',
+    isNodeOffline: () => false,
     refreshNodes: vi.fn(),
   };
 

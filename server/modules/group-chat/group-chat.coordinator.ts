@@ -56,7 +56,6 @@ import {
   WAKE_TARGET_SEP,
   type DmWakeTarget,
 } from '@/modules/group-chat/wakeup-routing.js';
-import { LOCAL_NODE_ID } from '@/modules/nodes/index.js';
 import type { TasksService, WorkbenchTaskRecord } from '@/modules/tasks/index.js';
 import {
   broadcastToConnectedClients,
@@ -124,7 +123,7 @@ function selectInitialDmWakeupWindow(messages: GroupMessageRecord[]): GroupMessa
   const withinWindow = latestMs === null
     ? messages
     : messages.filter((msg) => {
-        if (msg.id === latest.id) return true;
+        if (msg.msgUid === latest.msgUid) return true;
         const msgMs = parseWakeupMessageTimestampMs(msg.createdAt);
         return msgMs !== null && Math.abs(latestMs - msgMs) <= INITIAL_DM_WAKEUP_WINDOW_MS;
       });
@@ -179,7 +178,7 @@ export type OwnerWakeupResult =
   | {
     status: 'dispatched';
     deliveredCount: number;
-    maxMessageId: number;
+    maxSortKey: string;
     dispatchStatus: 'reused' | 'created';
     taskId?: string;
     sessionId?: string;
@@ -361,29 +360,32 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
     }
   };
 
+  const getSelfPeerId = (): string => groupChatService.getNodeId();
+
   const resolveLocalCoordinatorMentionId = (): string => {
+    const selfPeerId = getSelfPeerId();
     const localCoords = safeListLocalAgents().filter((a) =>
-      isCoordinatorAgentId(a.id, { role: a.role, nodeId: LOCAL_NODE_ID }),
+      isCoordinatorAgentId(a.id, { role: a.role }),
     );
     const preferred = localCoords.find((a) => a.id === OWNER_TASK_ID || a.id.endsWith('-high')) ?? localCoords[0];
     if (preferred?.id) {
-      return buildAgentParticipantKey(LOCAL_NODE_ID, preferred.id);
+      return buildAgentParticipantKey(selfPeerId, preferred.id);
     }
-    return buildTaskParticipantKey(LOCAL_NODE_ID, OWNER_TASK_ID);
+    return buildTaskParticipantKey(selfPeerId, OWNER_TASK_ID);
   };
 
   const trackedPtys = new Map<string, TrackedPtyState>();
   const ptyKeyToAgentId = new Map<string, string>();
   const clearedInvalidSessionIds = new Set<string>();
   const announcedCrashExits = new Set<string>();
-  const replayedMessageIds = new Set<number>();
-  const recordReplayedMessageId = (messageId: number): void => {
-    if (!Number.isInteger(messageId) || messageId <= 0) return;
-    replayedMessageIds.add(messageId);
-    if (replayedMessageIds.size > MAX_REPLAYED_MESSAGE_IDS) {
-      const oldest = replayedMessageIds.values().next().value;
+  const replayedMessageUids = new Set<string>();
+  const recordReplayedMessageUid = (msgUid: string): void => {
+    if (!msgUid) return;
+    replayedMessageUids.add(msgUid);
+    if (replayedMessageUids.size > MAX_REPLAYED_MESSAGE_IDS) {
+      const oldest = replayedMessageUids.values().next().value;
       if (oldest !== undefined) {
-        replayedMessageIds.delete(oldest);
+        replayedMessageUids.delete(oldest);
       }
     }
   };
@@ -393,17 +395,14 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
    */
   const filterOutHistoricalReplays = (
     messages: GroupMessageRecord[],
-    cursor?: { lastMessageId: number; updatedAt?: string } | null,
+    cursor?: { lastReadSortKey: string; updatedAt?: string } | null,
   ): GroupMessageRecord[] => {
     const cursorBaselineMs = (() => {
-      if (!cursor || cursor.lastMessageId <= 0) return null;
-      const cursorMsg = groupChatService.repository.getMessageById(cursor.lastMessageId);
-      const cursorMsgMs = cursorMsg ? parseWakeupMessageTimestampMs(cursorMsg.createdAt) : null;
-      if (cursorMsgMs !== null) return cursorMsgMs;
+      if (!cursor || !cursor.lastReadSortKey) return null;
       return cursor.updatedAt ? parseWakeupMessageTimestampMs(cursor.updatedAt) : null;
     })();
     return messages.filter((msg) => {
-      if (replayedMessageIds.has(msg.id)) {
+      if (replayedMessageUids.has(msg.msgUid)) {
         return false;
       }
       if (cursorBaselineMs !== null) {
@@ -417,12 +416,12 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
   };
   // Keyed by `taskId` (task-level) or `taskId::sessionId` (session-level).
   const pendingWakeups = new Map<string, Set<string>>();
-  // For non-owner members explicitly `@`mentioned by the boss in `'group'`, tracks exact message IDs
+  // For non-owner members explicitly `@`mentioned by the boss in `'group'`, tracks exact msgUids
   // so workers receive ONLY the boss's `@` pings (not historical main-group chatter).
-  const pendingMainGroupMentionIds = new Map<string, Set<number>>();
-  // For project-scoped group chats (`project:*`), tracks exact triggering message IDs per `(wakeKey, channelId)`
+  const pendingMainGroupMentionUids = new Map<string, Set<string>>();
+  // For project-scoped group chats (`project:*`), tracks exact triggering msgUids per `(wakeKey, channelId)`
   // so members receive ONLY the messages that actually triggered their wakeup rather than dumping unrelated history.
-  const pendingProjectGroupTriggerIds = new Map<string, Set<number>>();
+  const pendingProjectGroupTriggerUids = new Map<string, Set<string>>();
   const buildProjectTriggerKey = (wakeKey: string, channelId: string): string =>
     `${wakeKey}${WAKE_TARGET_SEP}${channelId}`;
   const flushInFlightKeys = new Set<string>();
@@ -574,7 +573,7 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
 
     for (const invalidId of invalidIds) {
       try {
-        const bySession = agentsRepository.getAgentBySession?.(event.provider, invalidId, LOCAL_NODE_ID);
+        const bySession = agentsRepository.getAgentBySession?.(event.provider, invalidId, getSelfPeerId());
         if (bySession) {
           matchedAgentIds.add(bySession.id);
         }
@@ -651,7 +650,7 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
       }
       if (taskId === OWNER_TASK_ID) {
         const localCoords = localAgents.filter((agent) =>
-          isCoordinatorAgentId(agent.id, { role: agent.role, nodeId: LOCAL_NODE_ID }),
+          isCoordinatorAgentId(agent.id, { role: agent.role }),
         );
         return localCoords.find((a) => a.id === OWNER_TASK_ID || a.id.endsWith('-high'))
           ?? localCoords[0]
@@ -683,7 +682,8 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
 
     flushInFlightKeys.add(wakeKey);
     try {
-      const readerId = getReaderIdForTarget(taskId, cleanPinnedSession, cleanAgentId);
+      const selfPeerId = getSelfPeerId();
+      const readerId = getReaderIdForTarget(selfPeerId, taskId, cleanPinnedSession, cleanAgentId);
       const pendingSet = pendingWakeups.get(wakeKey);
       const candidateChannels: string[] = [];
       if (preferredChannelId) {
@@ -704,7 +704,7 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
         messages.filter((msg) => {
           if (!cleanPinnedSession && !cleanAgentId && taskId === OWNER_TASK_ID && msg.senderType === 'owner') return false;
           if (
-            msg.nodeId === LOCAL_NODE_ID
+            msg.nodeId === selfPeerId
             && msg.taskId === taskId
             && (msg.senderType === 'owner' || msg.senderType === 'member')
           ) {
@@ -738,24 +738,24 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
         let dmSkippedEarlierCount = 0;
         let dmHasEarlierHistory = false;
         if (isMainGroupNonOwner) {
-          const mentionIds = pendingMainGroupMentionIds.get(wakeKey);
-          if (!mentionIds || mentionIds.size === 0) {
+          const mentionUids = pendingMainGroupMentionUids.get(wakeKey);
+          if (!mentionUids || mentionUids.size === 0) {
             list = [];
           } else {
             const loaded: GroupMessageRecord[] = [];
-            for (const msgId of [...mentionIds].sort((a, b) => a - b)) {
-              const found = groupChatService.repository.getMessageById(msgId);
+            for (const msgUid of [...mentionUids]) {
+              const found = groupChatService.repository.getMessageByUid(msgUid);
               if (found && found.channelId === MAIN_GROUP_CHANNEL_ID && found.senderType === 'user') {
                 loaded.push(found);
               } else {
-                mentionIds.delete(msgId);
+                mentionUids.delete(msgUid);
               }
             }
-            if (mentionIds.size === 0) pendingMainGroupMentionIds.delete(wakeKey);
-            list = loaded;
+            if (mentionUids.size === 0) pendingMainGroupMentionUids.delete(wakeKey);
+            list = loaded.sort((a, b) => (a.sortKey < b.sortKey ? -1 : a.sortKey > b.sortKey ? 1 : 0));
           }
         } else if (isMainGroupPinnedOwner) {
-          // Prefer exact triggering main-group mention IDs (user/member/peer-Friday/system_fallback)
+          // Prefer exact triggering main-group mention UIDs (user/member/peer-Friday/system_fallback)
           // merged with recent OWNER_READER_ID unread context so the targeted coordinator never misses a ping
           // and never gets woken on its own self-messages.
           const ownerCursor = groupChatService.repository.getCursor(OWNER_READER_ID, MAIN_GROUP_CHANNEL_ID);
@@ -767,50 +767,50 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
             }),
             ownerCursor,
           );
-          const mergedById = new Map<number, GroupMessageRecord>();
-          const mentionIds = pendingMainGroupMentionIds.get(wakeKey);
-          if (mentionIds && mentionIds.size > 0) {
+          const mergedByUid = new Map<string, GroupMessageRecord>();
+          const mentionUids = pendingMainGroupMentionUids.get(wakeKey);
+          if (mentionUids && mentionUids.size > 0) {
             for (const msg of unreadFromOwnerCursor) {
-              mergedById.set(msg.id, msg);
+              mergedByUid.set(msg.msgUid, msg);
             }
-            for (const msgId of [...mentionIds]) {
-              if (mergedById.has(msgId)) continue;
-              const found = groupChatService.repository.getMessageById(msgId);
+            for (const msgUid of [...mentionUids]) {
+              if (mergedByUid.has(msgUid)) continue;
+              const found = groupChatService.repository.getMessageByUid(msgUid);
               const isSelfOwnerMessage = Boolean(
                 found
                 && found.senderType === 'owner'
-                && found.nodeId === LOCAL_NODE_ID
+                && found.nodeId === selfPeerId
                 && (!cleanPinnedSession
                   || found.sessionId?.toLowerCase() === cleanPinnedSession.toLowerCase()),
               );
               if (found && found.channelId === MAIN_GROUP_CHANNEL_ID && !isSelfOwnerMessage) {
-                mergedById.set(found.id, found);
+                mergedByUid.set(found.msgUid, found);
               } else {
-                mentionIds.delete(msgId);
+                mentionUids.delete(msgUid);
               }
             }
-            if (mentionIds.size === 0) pendingMainGroupMentionIds.delete(wakeKey);
+            if (mentionUids.size === 0) pendingMainGroupMentionUids.delete(wakeKey);
           } else {
             for (const msg of unreadFromOwnerCursor) {
-              mergedById.set(msg.id, msg);
+              mergedByUid.set(msg.msgUid, msg);
             }
           }
-          list = [...mergedById.values()].sort((a, b) => a.id - b.id);
+          list = [...mergedByUid.values()].sort((a, b) =>
+            a.sortKey < b.sortKey ? -1 : a.sortKey > b.sortKey ? 1 : 0,
+          );
         } else {
           const isProjectCh = isProjectGroupChannelId(ch);
           const isDmCh = ch !== MAIN_GROUP_CHANNEL_ID && !isProjectCh;
           const projectTriggerKey = isProjectCh ? buildProjectTriggerKey(wakeKey, ch) : '';
           if (isProjectCh) {
-            const latestProjectChannel =
-              groupChatService.getChannelWithLiveParticipants?.(ch)
-              ?? groupChatService.repository.getChannelById(ch);
-            if (!latestProjectChannel || !isTargetStillInProjectChannel(latestProjectChannel, taskId, cleanPinnedSession, cleanAgentId)) {
-              pendingProjectGroupTriggerIds.delete(projectTriggerKey);
+            const latestProjectChannel = groupChatService.repository.getChannelById(ch);
+            if (!latestProjectChannel || !isTargetStillInProjectChannel(latestProjectChannel, selfPeerId, taskId, cleanPinnedSession, cleanAgentId)) {
+              pendingProjectGroupTriggerUids.delete(projectTriggerKey);
               clearChannelPending(wakeKey, ch);
               continue;
             }
             const projectRef = resolveProjectChannelRef(latestProjectChannel);
-            if (projectRef && projectRef.projectNodeId === LOCAL_NODE_ID && typeof tasksService.listTaskMembers === 'function') {
+            if (projectRef && projectRef.projectNodeId === selfPeerId && typeof tasksService.listTaskMembers === 'function') {
               try {
                 const activeMembers = await tasksService.listTaskMembers(projectRef.projectId, { includeUnbound: false });
                 const stillActiveMember = activeMembers.some((member) => {
@@ -824,13 +824,12 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
                   if (taskId === OWNER_TASK_ID) {
                     return isCoordinatorAgentId(member.agentId, {
                       role: member.agent?.role,
-                      nodeId: member.agentNodeId,
                     });
                   }
                   return member.agentId === taskId || (!cleanPinnedSession && !memberSession);
                 });
                 if (!stillActiveMember) {
-                  pendingProjectGroupTriggerIds.delete(projectTriggerKey);
+                  pendingProjectGroupTriggerUids.delete(projectTriggerKey);
                   clearChannelPending(wakeKey, ch);
                   continue;
                 }
@@ -840,39 +839,41 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
             }
           }
 
-          const recordedTriggerIds = isProjectCh ? pendingProjectGroupTriggerIds.get(projectTriggerKey) : undefined;
-          if (isProjectCh && recordedTriggerIds && recordedTriggerIds.size > 0) {
+          const recordedTriggerUids = isProjectCh ? pendingProjectGroupTriggerUids.get(projectTriggerKey) : undefined;
+          if (isProjectCh && recordedTriggerUids && recordedTriggerUids.size > 0) {
             const loadedTriggers: GroupMessageRecord[] = [];
-            for (const msgId of [...recordedTriggerIds].sort((a, b) => a - b)) {
-              const found = groupChatService.repository.getMessageById(msgId);
+            for (const msgUid of [...recordedTriggerUids]) {
+              const found = groupChatService.repository.getMessageByUid(msgUid);
               if (found && found.channelId === ch && found.senderType !== 'system') {
                 loadedTriggers.push(found);
               } else {
-                recordedTriggerIds.delete(msgId);
+                recordedTriggerUids.delete(msgUid);
               }
             }
-            if (recordedTriggerIds.size === 0) {
-              pendingProjectGroupTriggerIds.delete(projectTriggerKey);
+            if (recordedTriggerUids.size === 0) {
+              pendingProjectGroupTriggerUids.delete(projectTriggerKey);
             }
-            list = filterOutSelfMessages(loadedTriggers);
+            list = filterOutSelfMessages(
+              loadedTriggers.sort((a, b) => (a.sortKey < b.sortKey ? -1 : a.sortKey > b.sortKey ? 1 : 0)),
+            );
             if (list.length > 0) {
-              const earliestTriggerId = list[0].id;
+              const earliestTriggerSortKey = list[0].sortKey;
               const readerCursor = groupChatService.repository.getCursor(readerId, ch);
               projectSkippedCount = groupChatService.repository.countChannelMessages({
                 channelId: ch,
-                afterId: readerCursor.lastMessageId,
-                beforeId: earliestTriggerId,
+                afterCursor: readerCursor.lastReadSortKey || undefined,
+                beforeCursor: earliestTriggerSortKey,
                 excludeSenderTypes: ['system'],
               });
               projectHasEarlierHistory =
                 projectSkippedCount > 0
                 || groupChatService.repository.countChannelMessages({
                   channelId: ch,
-                  beforeId: earliestTriggerId,
+                  beforeCursor: earliestTriggerSortKey,
                   excludeSenderTypes: ['system'],
                 }) > 0;
             }
-          } else if (isDmCh && groupChatService.repository.getCursor(readerId, ch).lastMessageId <= 0) {
+          } else if (isDmCh && !groupChatService.repository.getCursor(readerId, ch).lastReadSortKey) {
             // Cursorless initial DM wakeup: avoid dumping up to 50 stale historical messages.
             // Pull the most recent slice, exclude replayed history, and keep only the recent trigger window
             // (within 10 minutes of the latest message, at most 8 messages, at least the latest 1).
@@ -888,7 +889,7 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
             if (list.length > 0) {
               dmSkippedEarlierCount = groupChatService.repository.countChannelMessages({
                 channelId: ch,
-                beforeId: list[0].id,
+                beforeCursor: list[0].sortKey,
               });
               dmHasEarlierHistory = dmSkippedEarlierCount > 0;
             }
@@ -916,7 +917,7 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
               projectHasEarlierHistory =
                 groupChatService.repository.countChannelMessages({
                   channelId: ch,
-                  beforeId: list[0].id,
+                  beforeCursor: list[0].sortKey,
                   excludeSenderTypes: ['system'],
                 }) > 0;
             }
@@ -1033,22 +1034,7 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
 
       let latestProjectChannelRecord: GroupChannelRecord | null = null;
       if (isProjectGroupChannel) {
-        const initialProjectChannel =
-          groupChatService.getChannelWithLiveParticipants?.(selectedChannelId)
-          ?? groupChatService.repository.getChannelById(selectedChannelId);
-        if (
-          initialProjectChannel?.participants.some(
-            (participant) => participant.kind !== 'user' && participant.nodeId !== LOCAL_NODE_ID,
-          )
-        ) {
-          await groupChatService.refreshRemoteAgentAvatars?.({ timeoutMs: 800 }).catch(() => undefined);
-        }
-        const liveProjectChannel =
-          groupChatService.getChannelWithLiveParticipants?.(selectedChannelId)
-          ?? groupChatService.repository.getChannelById(selectedChannelId);
-        latestProjectChannelRecord = liveProjectChannel
-          ? (groupChatService.hydrateChannelRecord?.(liveProjectChannel) ?? liveProjectChannel)
-          : null;
+        latestProjectChannelRecord = groupChatService.repository.getChannelById(selectedChannelId);
       }
       const projectChannelTitle = isProjectGroupChannel
         ? (latestProjectChannelRecord?.title || selectedChannelId)
@@ -1056,16 +1042,14 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
       let projectContextTask: WorkbenchTaskRecord | null = null;
       if (isProjectGroupChannel) {
         const projectRef = resolveProjectChannelRef(latestProjectChannelRecord ?? { id: selectedChannelId });
-        if (projectRef && projectRef.projectId !== taskId && projectRef.projectNodeId === LOCAL_NODE_ID) {
+        if (projectRef && projectRef.projectId !== taskId && projectRef.projectNodeId === selfPeerId) {
           projectContextTask = await tasksService.readTask(projectRef.projectId).catch(() => null);
         }
         if (!projectContextTask) {
           projectContextTask = task;
         }
       }
-      const hydratedUnread = typeof groupChatService.hydrateMessageRecord === 'function'
-        ? unread.map((msg) => groupChatService.hydrateMessageRecord(msg))
-        : unread;
+      const hydratedUnread = unread;
       const promptNowMs = now();
       const prompt = !isDmChannel && !isProjectGroupChannel && taskId === OWNER_TASK_ID
         ? buildOwnerWakeupPrompt(hydratedUnread, { targetSessionId: cleanPinnedSession, nowMs: promptNowMs })
@@ -1102,11 +1086,9 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
       const cwd = cleanAgentId || !task
         ? resolveAgentLaunchCwd(agentRecord, task, workbenchRoot, { isNewSession: !targetSessionId })
         : resolveTaskLaunchCwd(task, workbenchRoot, { isNewSession: !targetSessionId });
-      const maxMessageId = unread[unread.length - 1].id;
-      const baselineMessageId = Math.max(
-        maxMessageId,
-        groupChatService.repository.getLatestMessageId(selectedChannelId),
-      );
+      const maxSortKey = unread[unread.length - 1].sortKey;
+      const latestChannelSortKey = groupChatService.repository.getLatestSortKey(selectedChannelId);
+      const baselineSortKey = latestChannelSortKey > maxSortKey ? latestChannelSortKey : maxSortKey;
       const parsedBaselineAgyMs = idleLiveSnapshot?.agySummary?.lastModifiedAt
         ? Date.parse(idleLiveSnapshot.agySummary.lastModifiedAt)
         : Number.NaN;
@@ -1136,7 +1118,7 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
             targetAgentId = directAgent.id;
           } else if (taskId === OWNER_TASK_ID) {
             const localCoords = safeListLocalAgents().filter((a) =>
-              isCoordinatorAgentId(a.id, { role: a.role, nodeId: LOCAL_NODE_ID }),
+              isCoordinatorAgentId(a.id, { role: a.role }),
             );
             const matchedCoord =
               localCoords.find((a) => a.id === OWNER_TASK_ID || a.id.endsWith('-high'))
@@ -1146,17 +1128,11 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
         }
 
         if (targetAgentId) {
-          const updatedAgent = safeUpdateAgentSession(targetAgentId, cleanBoundId, boundProvider);
-          groupChatService.bindAgentSessionInProjectChannels?.({
-            agentId: targetAgentId,
-            sessionId: cleanBoundId,
-            taskId,
-            name: updatedAgent?.name ?? agentRecord?.name ?? null,
-          });
+          safeUpdateAgentSession(targetAgentId, cleanBoundId, boundProvider);
           // Mirror cursor onto the new session readerId so the next wakeup does not replay this triggering message.
           groupChatService.repository.setCursor(
-            buildSessionParticipantKey(LOCAL_NODE_ID, taskId, cleanBoundId),
-            maxMessageId,
+            buildSessionParticipantKey(selfPeerId, taskId, cleanBoundId),
+            maxSortKey,
             selectedChannelId,
           );
         }
@@ -1197,32 +1173,32 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
       const cursorReaderId = isMainGroupPinnedOwner ? OWNER_READER_ID : readerId;
       if (isProjectGroupChannel) {
         const triggerKey = buildProjectTriggerKey(wakeKey, selectedChannelId);
-        const triggerIds = pendingProjectGroupTriggerIds.get(triggerKey);
-        if (triggerIds) {
+        const triggerUids = pendingProjectGroupTriggerUids.get(triggerKey);
+        if (triggerUids) {
           for (const delivered of unread) {
-            triggerIds.delete(delivered.id);
+            triggerUids.delete(delivered.msgUid);
           }
-          if (triggerIds.size === 0) {
-            pendingProjectGroupTriggerIds.delete(triggerKey);
-            groupChatService.repository.setCursor(cursorReaderId, baselineMessageId, selectedChannelId);
+          if (triggerUids.size === 0) {
+            pendingProjectGroupTriggerUids.delete(triggerKey);
+            groupChatService.repository.setCursor(cursorReaderId, baselineSortKey, selectedChannelId);
             clearChannelPending(wakeKey, selectedChannelId);
           } else {
-            groupChatService.repository.setCursor(cursorReaderId, maxMessageId, selectedChannelId);
+            groupChatService.repository.setCursor(cursorReaderId, maxSortKey, selectedChannelId);
             markChannelPending(wakeKey, selectedChannelId);
           }
         } else {
-          groupChatService.repository.setCursor(cursorReaderId, baselineMessageId, selectedChannelId);
+          groupChatService.repository.setCursor(cursorReaderId, baselineSortKey, selectedChannelId);
           clearChannelPending(wakeKey, selectedChannelId);
         }
       } else if (isMainGroupMemberMention || isMainGroupPinnedOwner) {
-        groupChatService.repository.setCursor(cursorReaderId, maxMessageId, selectedChannelId);
-        const mentionIds = pendingMainGroupMentionIds.get(wakeKey);
-        if (mentionIds) {
+        groupChatService.repository.setCursor(cursorReaderId, maxSortKey, selectedChannelId);
+        const mentionUids = pendingMainGroupMentionUids.get(wakeKey);
+        if (mentionUids) {
           for (const delivered of unread) {
-            mentionIds.delete(delivered.id);
+            mentionUids.delete(delivered.msgUid);
           }
-          if (mentionIds.size === 0) {
-            pendingMainGroupMentionIds.delete(wakeKey);
+          if (mentionUids.size === 0) {
+            pendingMainGroupMentionUids.delete(wakeKey);
             clearChannelPending(wakeKey, selectedChannelId);
           } else {
             markChannelPending(wakeKey, selectedChannelId);
@@ -1231,7 +1207,7 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
           clearChannelPending(wakeKey, selectedChannelId);
         }
       } else {
-        const updatedCursor = groupChatService.repository.setCursor(cursorReaderId, maxMessageId, selectedChannelId);
+        const updatedCursor = groupChatService.repository.setCursor(cursorReaderId, maxSortKey, selectedChannelId);
         const remainingUnread = filterOutHistoricalReplays(
           filterOutSelfMessages(
             groupChatService.repository.listUnreadForReader(readerId, {
@@ -1263,7 +1239,7 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
         dispatchStatus: result.status,
         dispatchedAt: result.dispatchedAt ?? dispatchRequestedAt,
         pendingInjection: result.pendingInjection,
-        baselineMessageId,
+        baselineSortKey,
         baselineAgyLastModifiedMs,
         baselineClaudeStatusUpdatedAt,
         onSessionBound: (boundId) => {
@@ -1274,7 +1250,7 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
       return {
         status: 'dispatched',
         deliveredCount: unread.length,
-        maxMessageId,
+        maxSortKey,
         dispatchStatus: result.status,
         taskId,
         ...(effectiveDispatchedSessionId ? { sessionId: effectiveDispatchedSessionId } : {}),
@@ -1357,16 +1333,16 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
     if (!state.paused) {
       state.paused = true;
       const participantsLabel = channel.participants.map((p) => p.label).join(' ↔ ') || channel.title;
-      void groupChatService
-        .postSystemFallback({
+      try {
+        groupChatService.postSystemFallback({
           channelId: MAIN_GROUP_CHANNEL_ID,
           content: `@${OWNER_DISPLAY_NAME} 单聊「${participantsLabel}」（${channel.id}）在短时间内连续自动互相唤醒已达上限（${maxAgentDmHops} 轮），已自动暂停该单聊自动唤醒以防止死循环，请查看并决定是否介入或继续推进。`,
           mentions: [resolveLocalCoordinatorMentionId()],
           needsUserAttention: false,
-        })
-        .catch((error: unknown) => {
-          console.warn('[WARN] GroupChat failed to post DM loop circuit-breaker alert:', error);
         });
+      } catch (error: unknown) {
+        console.warn('[WARN] GroupChat failed to post DM loop circuit-breaker alert:', error);
+      }
     }
 
     return { allowed: false };
@@ -1457,13 +1433,7 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
       if (!cleanBoundId || lastPersistedSessionId === cleanBoundId) return;
       lastPersistedSessionId = cleanBoundId;
       // SSOT (`workbench_agents`): persist onboarding session directly on `workbench_agents.session_id`.
-      const updatedAgent = safeUpdateAgentSession(cleanAgentId, cleanBoundId, boundProvider);
-      groupChatService.bindAgentSessionInProjectChannels?.({
-        agentId: cleanAgentId,
-        sessionId: cleanBoundId,
-        taskId: cleanProjectId,
-        name: updatedAgent?.name ?? agentRecord?.name ?? null,
-      });
+      safeUpdateAgentSession(cleanAgentId, cleanBoundId, boundProvider);
     };
 
     const result = dispatchPty({
@@ -1513,33 +1483,29 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
   const wakeAgentForProjectOnboarding = async (
     input: ProjectOnboardingWakeupInput,
   ): Promise<ProjectOnboardingWakeupResult> => {
+    const selfPeerId = getSelfPeerId();
     const cleanProjectId = input.projectId?.trim() || '';
     const cleanAgentId = input.agentId?.trim() || '';
     const rawChannelId = input.projectChannelId?.trim() || '';
     const existingProjectChannel =
       (rawChannelId ? groupChatService.repository.getChannelById(rawChannelId) : null)
-      ?? (cleanProjectId ? groupChatService.repository.findProjectChannel(LOCAL_NODE_ID, cleanProjectId) : null);
-    const cleanChannelId =
-      existingProjectChannel?.id
-      || rawChannelId
-      || (cleanProjectId ? `project:${LOCAL_NODE_ID}:${cleanProjectId}` : '');
-    if (!cleanProjectId || !cleanAgentId) {
+      ?? (cleanProjectId ? groupChatService.repository.findProjectChannel(selfPeerId, cleanProjectId) : null);
+    const cleanChannelId = existingProjectChannel?.id || rawChannelId;
+    if (!cleanProjectId || !cleanAgentId || !cleanChannelId) {
       return { status: 'skipped', reason: 'invalid_input' };
     }
 
-    const rawNodeId = input.agentNodeId?.trim() || LOCAL_NODE_ID;
-    const normalizedNodeId = rawNodeId === 'hub' ? LOCAL_NODE_ID : rawNodeId;
-    const onboardingAgentRecord = normalizedNodeId === LOCAL_NODE_ID ? safeGetAgent(cleanAgentId) : null;
+    const normalizedNodeId = input.agentNodeId?.trim() || selfPeerId;
+    const onboardingAgentRecord = normalizedNodeId === selfPeerId ? safeGetAgent(cleanAgentId) : null;
 
     // Never self-wake THIS node's own local coordinator (`_friday` / `总控`) on onboarding.
     // Remote peer coordinators (e.g. Windows Friday joined to a Mac project) are NOT skipped here
     // and take the `remote_notified` path below.
     if (
       cleanProjectId === OWNER_TASK_ID
-      || (normalizedNodeId === LOCAL_NODE_ID
+      || (normalizedNodeId === selfPeerId
         && isCoordinatorAgentId(cleanAgentId, {
           role: onboardingAgentRecord?.role,
-          nodeId: normalizedNodeId,
         }))
     ) {
       return { status: 'skipped', reason: 'owner_self' };
@@ -1577,11 +1543,8 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
     };
 
     // Remote agent (e.g. Windows node): never launch a local PTY; notify via targeted project-group mention for `/ws/group-sync`.
-    if (normalizedNodeId !== LOCAL_NODE_ID) {
-      await groupChatService.refreshRemoteAgentAvatars?.({ timeoutMs: 800 }).catch(() => undefined);
-      const channel =
-        groupChatService.getChannelWithLiveParticipants?.(cleanChannelId)
-        ?? groupChatService.repository.getChannelById(cleanChannelId);
+    if (normalizedNodeId !== selfPeerId) {
+      const channel = groupChatService.repository.getChannelById(cleanChannelId);
       const remoteParticipant = channel?.participants.find(
         (p) => p.nodeId === normalizedNodeId && p.agentId?.trim() === cleanAgentId,
       );
@@ -1805,46 +1768,45 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
       unsubscribeMessageCreated = groupChatService.onMessageCreated((message, meta) => {
         deliveryConfirmation.notifyMessageCreated(message);
         if (meta.isReplay === true) {
-          recordReplayedMessageId(message.id);
+          recordReplayedMessageUid(message.msgUid);
           return;
         }
+        const selfPeerId = getSelfPeerId();
         const channelId = message.channelId || MAIN_GROUP_CHANNEL_ID;
+        const localAgents = safeListLocalAgents();
 
         // 1. Main group (peer-equal anti-collision routing):
         //    - Unmentioned messages wake NOBODY (prevents multi-machine Friday collisions).
         //    - Local `system_fallback` alerts wake ONLY THIS machine's coordinator.
         //    - Human operator (`senderType === 'user'`) wakes ONLY members/coordinators explicitly listed
-        //      in `message.mentions` via structured IDs matching THIS node's ownership.
+        //      in `message.mentions` via structured IDs matching THIS node's permanent `selfPeerId`.
         //    - Non-user messages wake ONLY THIS machine's coordinator when explicitly listed in `message.mentions`
         //      via structured IDs (never waking ordinary worker agents).
         if (channelId === MAIN_GROUP_CHANNEL_ID) {
           const scheduleMainGroupTargets = (targets: DmWakeTarget[]) => {
             for (const target of targets) {
               const wakeKey = buildWakeTargetKey(target.taskId, target.sessionId, target.agentId);
-              let idSet = pendingMainGroupMentionIds.get(wakeKey);
-              if (!idSet) {
-                idSet = new Set<number>();
-                pendingMainGroupMentionIds.set(wakeKey, idSet);
+              let uidSet = pendingMainGroupMentionUids.get(wakeKey);
+              if (!uidSet) {
+                uidSet = new Set<string>();
+                pendingMainGroupMentionUids.set(wakeKey, uidSet);
               }
-              idSet.add(message.id);
+              uidSet.add(message.msgUid);
               scheduleTargetWakeup(target, MAIN_GROUP_CHANNEL_ID);
             }
           };
 
           if (message.kind === 'system_fallback') {
-            if (meta.origin === 'local') {
-              const explicitOwners = resolveMainGroupOwnerMentionTargets({
-                message,
-                origin: meta.origin,
-                assignedNodeIdOnHub: groupChatService.getAssignedNodeIdOnHub(),
-                mentionsNormalizedToLocal: meta.mentionsNormalizedToLocal,
-                listLocalAgents: safeListLocalAgents,
+            if (message.nodeId === selfPeerId) {
+              const explicitOwners = resolveMainGroupOwnerMentionTargets(message, {
+                selfPeerId,
+                localAgents,
               });
               if (explicitOwners.length > 0) {
                 scheduleMainGroupTargets(explicitOwners);
               } else {
-                const localCoords = safeListLocalAgents().filter((a) =>
-                  isCoordinatorAgentId(a.id, { role: a.role, nodeId: LOCAL_NODE_ID }),
+                const localCoords = localAgents.filter((a) =>
+                  isCoordinatorAgentId(a.id, { role: a.role }),
                 );
                 const preferredCoord =
                   localCoords.find((a) => a.id === OWNER_TASK_ID || a.id.endsWith('-high'))
@@ -1867,29 +1829,21 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
           }
 
           if (message.senderType === 'user') {
-            void resolveMainGroupUserMentionTargets({
-              message,
-              origin: meta.origin,
-              assignedNodeIdOnHub: groupChatService.getAssignedNodeIdOnHub(),
-              mentionsNormalizedToLocal: meta.mentionsNormalizedToLocal,
-              listLocalMembers: (opts) => groupChatService.listLocalMembers(opts),
-              listLocalAgents: safeListLocalAgents,
-            })
-              .then((targets) => {
-                scheduleMainGroupTargets(targets);
-              })
-              .catch((error: unknown) => {
-                console.warn('[WARN] GroupChat failed to resolve main-group user @mention targets:', error);
-              });
+            const memberTargets = resolveMainGroupUserMentionTargets(message, {
+              selfPeerId,
+              localAgents,
+            });
+            const ownerTargets = resolveMainGroupOwnerMentionTargets(message, {
+              selfPeerId,
+              localAgents,
+            });
+            scheduleMainGroupTargets([...ownerTargets, ...memberTargets]);
             return;
           }
 
-          const ownerTargets = resolveMainGroupOwnerMentionTargets({
-            message,
-            origin: meta.origin,
-            assignedNodeIdOnHub: groupChatService.getAssignedNodeIdOnHub(),
-            mentionsNormalizedToLocal: meta.mentionsNormalizedToLocal,
-            listLocalAgents: safeListLocalAgents,
+          const ownerTargets = resolveMainGroupOwnerMentionTargets(message, {
+            selfPeerId,
+            localAgents,
           });
           if (ownerTargets.length > 0) {
             scheduleMainGroupTargets(ownerTargets);
@@ -1897,30 +1851,19 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
           return;
         }
 
-        // 2. Project-scoped group chat (`project:<nodeId>:<taskId>`):
+        // 2. Project-scoped group chat (`project:<uuid>`):
         //    routes boss @mentions (or default PM when unmentioned) and member pings with anti-self & anti-loop guards.
         if (isProjectGroupChannelId(channelId)) {
-          // Always prefer live participants synthesized from `workbench_project_members` + `workbench_agents`
-          // so kicked/unbound/renamed members never rely on stale static `participants_json` snapshots.
-          const channel =
-            groupChatService.getChannelWithLiveParticipants?.(channelId)
-            ?? groupChatService.repository.getChannelById(channelId)
-            ?? meta.channel;
+          const channel = groupChatService.repository.getChannelById(channelId) ?? meta.channel;
           if (!channel) return;
 
           if (message.senderType === 'user' || message.senderType === 'owner') {
             dmHopStates.delete(channel.id);
           }
 
-          const targets = resolveProjectGroupWakeTargets({
-            message,
-            channel,
-            origin: meta.origin,
-            assignedNodeIdOnHub: groupChatService.getAssignedNodeIdOnHub(),
-            selfNodeAliases: groupChatService.getSelfNodeAliases?.(),
-            targetNodeId: meta.targetNodeId,
-            mentionsNormalizedToLocal: meta.mentionsNormalizedToLocal,
-            resolveAgentSessionId: (agentId) => safeGetAgent(agentId)?.sessionId ?? null,
+          const targets = resolveProjectGroupWakeTargets(message, channel, {
+            selfPeerId,
+            localAgents,
           });
           if (targets.length === 0) {
             return;
@@ -1938,16 +1881,16 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
             if (state.hops > maxAgentDmHops) {
               if (!state.paused) {
                 state.paused = true;
-                void groupChatService
-                  .postSystemFallback({
+                try {
+                  groupChatService.postSystemFallback({
                     channelId: MAIN_GROUP_CHANNEL_ID,
                     content: `@${OWNER_DISPLAY_NAME} 项目群「${channel.title}」（${channel.id}）在短时间内连续自动互相唤醒已达上限（${maxAgentDmHops} 轮），已自动暂停自动唤醒以防止死循环，请查看并决定是否介入。`,
                     mentions: [resolveLocalCoordinatorMentionId()],
                     needsUserAttention: false,
-                  })
-                  .catch((error: unknown) => {
-                    console.warn('[WARN] GroupChat failed to post project-group loop alert:', error);
                   });
+                } catch (error: unknown) {
+                  console.warn('[WARN] GroupChat failed to post project-group loop alert:', error);
+                }
               }
               return;
             }
@@ -1956,12 +1899,12 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
           for (const target of targets) {
             const wakeKey = buildWakeTargetKey(target.taskId, target.sessionId, target.agentId);
             const triggerKey = buildProjectTriggerKey(wakeKey, channel.id);
-            let idSet = pendingProjectGroupTriggerIds.get(triggerKey);
-            if (!idSet) {
-              idSet = new Set<number>();
-              pendingProjectGroupTriggerIds.set(triggerKey, idSet);
+            let uidSet = pendingProjectGroupTriggerUids.get(triggerKey);
+            if (!uidSet) {
+              uidSet = new Set<string>();
+              pendingProjectGroupTriggerUids.set(triggerKey, uidSet);
             }
-            idSet.add(message.id);
+            uidSet.add(message.msgUid);
             scheduleTargetWakeup(target, channel.id);
           }
           return;
@@ -1971,19 +1914,7 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
         const channel = meta.channel ?? groupChatService.repository.getChannelById(channelId);
         if (!channel || channel.kind !== 'dm') return;
 
-        const targets = resolveDmWakeTargets({
-          message,
-          channel,
-          origin: meta.origin,
-          assignedNodeIdOnHub: groupChatService.getAssignedNodeIdOnHub(),
-          targetNodeId: meta.targetNodeId,
-          targetSessionId: meta.targetSessionId,
-          mentionsNormalizedToLocal: meta.mentionsNormalizedToLocal,
-          resolveAgentSessionId: (agentId) => {
-            const found = safeGetAgent(agentId);
-            return found ? (found.sessionId ?? null) : undefined;
-          },
-        });
+        const targets = resolveDmWakeTargets(message, channel, { selfPeerId });
         if (targets.length === 0) {
           if (message.senderType === 'user' || message.senderType === 'owner') {
             dmHopStates.delete(channel.id);

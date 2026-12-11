@@ -3,7 +3,6 @@ import os from 'node:os';
 import {
   deriveNodeDisplayName,
   getLocalMachineName,
-  LOCAL_NODE_ID,
   type NodesService,
   type StoredRemoteNode,
 } from '@/modules/nodes/index.js';
@@ -37,7 +36,7 @@ const PROVIDER_SORT_ORDER: Record<QuotaProviderId, number> = {
 
 export type QuotaServiceOptions = {
   nodesService?: Pick<NodesService, 'listStoredRemoteNodes'>
-    & Partial<Pick<NodesService, 'onNodesChanged' | 'onNodeStatusChanged' | 'getLastKnownStatus'>>;
+    & Partial<Pick<NodesService, 'getSelfId' | 'onNodesChanged' | 'onNodeStatusChanged' | 'getLastKnownStatus'>>;
   cacheTtlMs?: number;
   collectorTimeoutMs?: number;
   remoteTimeoutMs?: number;
@@ -94,7 +93,10 @@ function preferBetterSnapshot(a: ProviderQuotaSnapshot, b: ProviderQuotaSnapshot
  * - Deduplicates only duplicate `(nodeId, provider)` entries within the same node, keeping the healthier/fresher snapshot;
  * - Sorts deterministically by provider (AGY -> Codex -> Claude), local node first, then `nodeName`.
  */
-export function normalizeAggregatedQuotaItems(rawItems: readonly ProviderQuotaSnapshot[]): ProviderQuotaSnapshot[] {
+export function normalizeAggregatedQuotaItems(
+  rawItems: readonly ProviderQuotaSnapshot[],
+  selfPeerId?: string | null,
+): ProviderQuotaSnapshot[] {
   const byNodeAndProvider = new Map<string, ProviderQuotaSnapshot>();
 
   for (const item of rawItems) {
@@ -111,8 +113,8 @@ export function normalizeAggregatedQuotaItems(rawItems: readonly ProviderQuotaSn
   normalized.sort((a, b) => {
     const providerDiff = (PROVIDER_SORT_ORDER[a.provider] ?? 99) - (PROVIDER_SORT_ORDER[b.provider] ?? 99);
     if (providerDiff !== 0) return providerDiff;
-    const aLocal = a.nodeId === LOCAL_NODE_ID ? 0 : 1;
-    const bLocal = b.nodeId === LOCAL_NODE_ID ? 0 : 1;
+    const aLocal = selfPeerId && a.nodeId === selfPeerId ? 0 : 1;
+    const bLocal = selfPeerId && b.nodeId === selfPeerId ? 0 : 1;
     if (aLocal !== bLocal) return aLocal - bLocal;
     return a.nodeName.localeCompare(b.nodeName, 'zh-CN');
   });
@@ -185,9 +187,11 @@ export function createQuotaService(options: QuotaServiceOptions = {}) {
   const unsubscribeNodesChanged = options.nodesService?.onNodesChanged?.(invalidateAllScopeCache) ?? null;
   const unsubscribeNodeStatusChanged = options.nodesService?.onNodeStatusChanged?.(invalidateAllScopeCache) ?? null;
 
+  const resolveLocalNodeId = (): string => options.nodesService?.getSelfId?.() || 'node-self';
+
   async function runLocalCollectors(): Promise<ProviderQuotaSnapshot[]> {
     const ctx: QuotaCollectorContext = {
-      nodeId: LOCAL_NODE_ID,
+      nodeId: resolveLocalNodeId(),
       nodeName: resolveLocalNodeName(),
       platform: resolveLocalPlatform(),
       homeDir: options.homeDir ?? os.homedir(),
@@ -273,7 +277,7 @@ export function createQuotaService(options: QuotaServiceOptions = {}) {
 
     const combined = [...localItems, ...remoteSettled.flat()];
     const items = scope === 'all'
-      ? normalizeAggregatedQuotaItems(combined)
+      ? normalizeAggregatedQuotaItems(combined, resolveLocalNodeId())
       : localItems;
 
     const response: QuotaResponse = {

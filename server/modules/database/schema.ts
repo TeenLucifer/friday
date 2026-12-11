@@ -142,6 +142,10 @@ CREATE TABLE IF NOT EXISTS group_channels (
     project_id TEXT,
     project_status TEXT,
     participants_json TEXT NOT NULL DEFAULT '[]',
+    rev INTEGER NOT NULL DEFAULT 1,
+    deleted_at TEXT,
+    updated_hlc TEXT NOT NULL DEFAULT '',
+    hidden INTEGER NOT NULL DEFAULT 0,
     created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
@@ -156,10 +160,11 @@ export const GROUP_MESSAGES_TABLE_SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS group_messages (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     msg_uid TEXT NOT NULL UNIQUE,
+    sort_key TEXT NOT NULL DEFAULT '',
     channel_id TEXT NOT NULL DEFAULT 'group',
     sender_type TEXT NOT NULL CHECK (sender_type IN ('owner', 'member', 'user', 'system')),
     sender_name TEXT NOT NULL,
-    node_id TEXT NOT NULL DEFAULT 'local',
+    node_id TEXT NOT NULL DEFAULT '',
     node_name TEXT NOT NULL DEFAULT '',
     task_id TEXT,
     task_title TEXT,
@@ -179,7 +184,7 @@ CREATE TABLE IF NOT EXISTS group_messages (
 );
 CREATE INDEX IF NOT EXISTS idx_group_messages_created ON group_messages(id DESC);
 CREATE INDEX IF NOT EXISTS idx_group_messages_task_session ON group_messages(task_id, session_id, id DESC);
--- NOTE: idx_group_messages_channel_id and idx_group_messages_channel_timeline are created in migrations after upgrading legacy group_messages tables.
+-- NOTE: idx_group_messages_channel_id, idx_group_messages_channel_timeline, and idx_group_messages_channel_sort_key are created in migrations after upgrading legacy group_messages tables.
 `;
 
 /** Database initialization and migrations create per-reader monotonic read cursors for group chat. */
@@ -194,7 +199,7 @@ CREATE TABLE IF NOT EXISTS group_cursors (
 /** Database initialization and migrations create the SQLite-backed workbench task tables. */
 export const WORKBENCH_TASKS_TABLES_SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS workbench_tasks (
-    node_id TEXT NOT NULL DEFAULT 'local',
+    node_id TEXT NOT NULL DEFAULT '',
     id TEXT NOT NULL,
     title TEXT NOT NULL,
     parent_id TEXT,
@@ -216,7 +221,7 @@ CREATE INDEX IF NOT EXISTS idx_workbench_tasks_parent ON workbench_tasks(node_id
 -- NOTE: idx_workbench_tasks_assignee is created in migrations after upgrading legacy workbench_tasks tables.
 
 CREATE TABLE IF NOT EXISTS workbench_task_repos (
-    node_id TEXT NOT NULL DEFAULT 'local',
+    node_id TEXT NOT NULL DEFAULT '',
     task_id TEXT NOT NULL,
     repo_name TEXT NOT NULL,
     PRIMARY KEY (node_id, task_id, repo_name),
@@ -224,7 +229,7 @@ CREATE TABLE IF NOT EXISTS workbench_task_repos (
 );
 
 CREATE TABLE IF NOT EXISTS workbench_task_sessions (
-    node_id TEXT NOT NULL DEFAULT 'local',
+    node_id TEXT NOT NULL DEFAULT '',
     task_id TEXT NOT NULL,
     provider TEXT NOT NULL,
     session_id TEXT NOT NULL,
@@ -238,7 +243,7 @@ CREATE INDEX IF NOT EXISTS idx_workbench_task_sessions_task ON workbench_task_se
 
 CREATE TABLE IF NOT EXISTS workbench_task_checklist (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
-    node_id TEXT NOT NULL DEFAULT 'local',
+    node_id TEXT NOT NULL DEFAULT '',
     task_id TEXT NOT NULL,
     text TEXT NOT NULL,
     done INTEGER NOT NULL DEFAULT 0,
@@ -251,7 +256,7 @@ CREATE INDEX IF NOT EXISTS idx_workbench_task_checklist_task ON workbench_task_c
 
 CREATE TABLE IF NOT EXISTS workbench_task_artifacts (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
-    node_id TEXT NOT NULL DEFAULT 'local',
+    node_id TEXT NOT NULL DEFAULT '',
     task_id TEXT NOT NULL,
     path TEXT NOT NULL,
     label TEXT NOT NULL DEFAULT '',
@@ -265,7 +270,7 @@ CREATE INDEX IF NOT EXISTS idx_workbench_task_artifacts_task ON workbench_task_a
 export const WORKBENCH_AGENTS_TABLES_SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS workbench_agents (
     id TEXT PRIMARY KEY NOT NULL,
-    node_id TEXT NOT NULL DEFAULT 'local',
+    node_id TEXT NOT NULL DEFAULT '',
     name TEXT NOT NULL,
     role TEXT NOT NULL DEFAULT 'general',
     provider TEXT NOT NULL DEFAULT 'agy',
@@ -286,10 +291,10 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_workbench_agents_node_provider_session
     WHERE session_id IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS workbench_project_members (
-    project_node_id TEXT NOT NULL DEFAULT 'local',
+    project_node_id TEXT NOT NULL DEFAULT '',
     project_id TEXT NOT NULL,
     agent_id TEXT NOT NULL,
-    agent_node_id TEXT NOT NULL DEFAULT 'local',
+    agent_node_id TEXT NOT NULL DEFAULT '',
     member_role TEXT NOT NULL DEFAULT 'member',
     joined_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
     unbound_at DATETIME,
@@ -363,6 +368,133 @@ CREATE INDEX IF NOT EXISTS idx_im_message_map_external_id
     ON im_message_map(platform, external_msg_id);
 `;
 
+/** FRIDAY v3.0.0 Local-First Sync & Replicated Mirror Tables. */
+export const SYNC_V3_TABLES_SCHEMA_SQL = `
+CREATE TABLE IF NOT EXISTS sync_ops (
+    origin_peer_id TEXT NOT NULL,
+    origin_epoch TEXT NOT NULL,
+    origin_seq INTEGER NOT NULL,
+    hlc TEXT NOT NULL,
+    domain TEXT NOT NULL,
+    entity_key TEXT NOT NULL,
+    op_type TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    local_change_seq INTEGER NOT NULL,
+    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (origin_peer_id, origin_epoch, origin_seq)
+);
+CREATE INDEX IF NOT EXISTS idx_sync_ops_local_change_seq ON sync_ops(local_change_seq ASC);
+CREATE INDEX IF NOT EXISTS idx_sync_ops_domain_entity ON sync_ops(domain, entity_key);
+
+CREATE TABLE IF NOT EXISTS sync_watermarks (
+    origin_peer_id TEXT NOT NULL,
+    origin_epoch TEXT NOT NULL,
+    last_seq INTEGER NOT NULL DEFAULT 0,
+    updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (origin_peer_id, origin_epoch)
+);
+
+CREATE TABLE IF NOT EXISTS replicated_nodes (
+    peer_id TEXT PRIMARY KEY NOT NULL,
+    display_name TEXT NOT NULL,
+    platform TEXT NOT NULL DEFAULT '',
+    rev INTEGER NOT NULL DEFAULT 1,
+    updated_hlc TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS replicated_agents (
+    owner_peer_id TEXT NOT NULL,
+    agent_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    role TEXT NOT NULL DEFAULT 'general',
+    avatar_pokemon_id INTEGER,
+    level INTEGER NOT NULL DEFAULT 1,
+    exp INTEGER NOT NULL DEFAULT 0,
+    total_tokens INTEGER NOT NULL DEFAULT 0,
+    everstone INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'active',
+    bound_session_id TEXT,
+    provider TEXT NOT NULL DEFAULT 'agy',
+    rev INTEGER NOT NULL DEFAULT 1,
+    deleted_at TEXT,
+    updated_hlc TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (owner_peer_id, agent_id)
+);
+CREATE INDEX IF NOT EXISTS idx_replicated_agents_owner ON replicated_agents(owner_peer_id, deleted_at, status);
+
+CREATE TABLE IF NOT EXISTS replicated_tasks (
+    owner_peer_id TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    title TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'in_progress',
+    priority TEXT NOT NULL DEFAULT 'medium',
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    description TEXT NOT NULL DEFAULT '',
+    avatar TEXT,
+    avatar_pokemon_id INTEGER,
+    channel_id TEXT,
+    repos_json TEXT NOT NULL DEFAULT '[]',
+    assignee_peer_id TEXT,
+    assignee_agent_id TEXT,
+    rev INTEGER NOT NULL DEFAULT 1,
+    deleted_at TEXT,
+    updated_hlc TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (owner_peer_id, task_id)
+);
+CREATE INDEX IF NOT EXISTS idx_replicated_tasks_owner ON replicated_tasks(owner_peer_id, deleted_at, status);
+
+CREATE TABLE IF NOT EXISTS replicated_subtasks (
+    owner_peer_id TEXT NOT NULL,
+    subtask_id TEXT NOT NULL,
+    parent_task_id TEXT NOT NULL,
+    title TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'todo',
+    priority TEXT NOT NULL DEFAULT 'medium',
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    description TEXT NOT NULL DEFAULT '',
+    assignee_peer_id TEXT,
+    assignee_agent_id TEXT,
+    rev INTEGER NOT NULL DEFAULT 1,
+    deleted_at TEXT,
+    updated_hlc TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (owner_peer_id, subtask_id)
+);
+CREATE INDEX IF NOT EXISTS idx_replicated_subtasks_parent ON replicated_subtasks(owner_peer_id, parent_task_id, deleted_at);
+
+CREATE TABLE IF NOT EXISTS replicated_task_members (
+    project_owner_peer_id TEXT NOT NULL,
+    project_id TEXT NOT NULL,
+    agent_owner_peer_id TEXT NOT NULL,
+    agent_id TEXT NOT NULL,
+    member_role TEXT NOT NULL DEFAULT 'member',
+    joined_at TEXT NOT NULL DEFAULT '',
+    unbound_at TEXT,
+    rev INTEGER NOT NULL DEFAULT 1,
+    deleted_at TEXT,
+    updated_hlc TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (project_owner_peer_id, project_id, agent_owner_peer_id, agent_id)
+);
+CREATE INDEX IF NOT EXISTS idx_replicated_task_members_project ON replicated_task_members(project_owner_peer_id, project_id, deleted_at);
+CREATE INDEX IF NOT EXISTS idx_replicated_task_members_agent ON replicated_task_members(agent_owner_peer_id, agent_id, deleted_at);
+
+CREATE TABLE IF NOT EXISTS replicated_read_cursors (
+    reader_id TEXT NOT NULL,
+    channel_id TEXT NOT NULL,
+    last_read_sort_key TEXT NOT NULL DEFAULT '',
+    updated_hlc TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (reader_id, channel_id)
+);
+
+CREATE TABLE IF NOT EXISTS sync_blobs (
+    sha256 TEXT PRIMARY KEY NOT NULL,
+    local_path TEXT NOT NULL DEFAULT '',
+    mime_type TEXT NOT NULL DEFAULT 'application/octet-stream',
+    size_bytes INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'missing' CHECK (status IN ('ready', 'missing', 'fetching')),
+    updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+`;
+
 export const INIT_SCHEMA_SQL = `
 -- Initialize authentication database
 PRAGMA foreign_keys = ON;
@@ -400,4 +532,6 @@ ${WORKBENCH_TASKS_TABLES_SCHEMA_SQL}
 ${WORKBENCH_AGENTS_TABLES_SCHEMA_SQL}
 
 ${IM_BRIDGE_TABLES_SCHEMA_SQL}
+
+${SYNC_V3_TABLES_SCHEMA_SQL}
 `;

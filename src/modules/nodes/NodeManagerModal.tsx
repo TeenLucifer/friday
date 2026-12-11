@@ -44,6 +44,7 @@ type FormMode =
 /** Modal for viewing/copying the local node pairing token and adding, testing, editing or removing remote machines. */
 export default function NodeManagerModal({ isOpen, onClose }: NodeManagerModalProps) {
   const {
+    selfPeerId,
     nodes,
     refreshNodes,
     getSelfPairingInfo,
@@ -176,7 +177,7 @@ export default function NodeManagerModal({ isOpen, onClose }: NodeManagerModalPr
     setFormError(null);
     setSavingLocalName(true);
     try {
-      await updateNode('local', { name: localNameDraft.trim() });
+      await updateNode(localNode?.id || selfPeerId, { name: localNameDraft.trim() });
       setEditingLocalName(false);
     } catch (err) {
       setFormError(err instanceof Error ? err.message : '保存本机别名失败');

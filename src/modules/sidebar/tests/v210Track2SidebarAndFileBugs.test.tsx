@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, test, vi } from 'vitest';
 
+import { setCurrentSelfPeerId } from '@/shared/nodeRouting';
 import type { WorkbenchNodeInfo, WorkbenchTask } from '@/shared/types';
 
 const mockGitStatus = vi.fn();
@@ -38,17 +39,33 @@ vi.mock('react-i18next', () => ({
 }));
 
 vi.mock('@/modules/nodes', () => ({
+  isNodeOnline: (node: { isLocal?: boolean; status?: string }) => Boolean(node?.isLocal || node?.status === 'online'),
   useNodes: () => ({
+    selfPeerId: 'local',
     nodes: mockNodes,
     onlineNodes: mockNodes.filter((n) => n.isLocal || n.status === 'online'),
     activeNodeId: 'local',
     activeNode: mockNodes[0] ?? null,
     setActiveNodeId: vi.fn(),
+    isLocalNodeId: (nodeId?: string | null) => !nodeId || nodeId === 'local',
+    isNodeOffline: (nodeId?: string | null) => {
+      if (!nodeId || nodeId === 'local') return false;
+      const matched = mockNodes.find((n) => n.id === nodeId);
+      return Boolean(matched && !matched.isLocal && matched.status !== 'online');
+    },
     isLoading: false,
     getNodeLabel: (id?: string | null) =>
       mockNodes.find((n) => n.id === (id || 'local'))?.displayName || id || 'local',
   }),
 }));
+
+beforeEach(() => {
+  setCurrentSelfPeerId('local');
+});
+
+afterEach(() => {
+  setCurrentSelfPeerId('');
+});
 
 vi.mock('@/modules/command-palette', () => ({
   usePaletteOps: () => ({

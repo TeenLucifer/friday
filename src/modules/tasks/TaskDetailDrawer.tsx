@@ -44,9 +44,8 @@ import {
 import { authenticatedFetch, readApiJson } from '@/shared/api';
 import {
   COORDINATOR_TASK_ID,
-  isRemoteNodeId,
-  LOCAL_NODE_ID,
-  normalizeNodeId,
+  isRemoteNode,
+  normalizePeerId,
   withNodeApiPrefix,
 } from '@/shared/nodeRouting';
 import type {
@@ -138,12 +137,13 @@ export default function TaskDetailDrawer({
 }: TaskDetailDrawerProps) {
   const groupChat = useGroupChatOptional();
   const { deleteTask } = useTasks();
+  const { selfPeerId, nodes, isNodeOffline: checkNodeOffline } = useNodes();
   const safeStatus = normalizeBoardTaskStatus(task.status);
   const isTopLevelProject = !task.parentId;
   const isFriday = task.id === COORDINATOR_TASK_ID;
-  // Always route drawer mutations by the owning node passed from the board/sidebar rather than raw `task.nodeId`
-  // (remote proxy responses may contain `nodeId: "local"` from the remote host's own perspective).
-  const taskNodeId = normalizeNodeId(activeNodeId);
+  // Always route drawer mutations by the owning canonical peerId passed from board/sidebar.
+  const taskNodeId = normalizePeerId(activeNodeId, selfPeerId);
+  const isNodeOffline = checkNodeOffline(taskNodeId);
 
   const [titleDraft, setTitleDraft] = useState(task.title);
   const [savingTitle, setSavingTitle] = useState(false);
@@ -190,7 +190,7 @@ export default function TaskDetailDrawer({
   }, [avatarPickerOpen, onClose]);
 
   useEffect(() => {
-    if (!isTopLevelProject) return;
+    if (!isTopLevelProject || isNodeOffline) return;
     let cancelled = false;
     void fetchTaskMembers(task.id, taskNodeId)
       .then((fetched) => {
@@ -205,7 +205,7 @@ export default function TaskDetailDrawer({
     return () => {
       cancelled = true;
     };
-  }, [isTopLevelProject, task.id, taskNodeId]);
+  }, [isNodeOffline, isTopLevelProject, task.id, taskNodeId]);
 
   const ensureAgentsLoaded = useCallback(async () => {
     try {
@@ -218,23 +218,22 @@ export default function TaskDetailDrawer({
     }
   }, []);
 
-  const { nodes } = useNodes();
   const platformByNodeId = useMemo(() => {
     const map = new Map<string, string | undefined>();
     for (const node of nodes) {
-      map.set(normalizeNodeId(node.id), node.platform);
+      map.set(normalizePeerId(node.id, selfPeerId), node.platform);
     }
     return map;
-  }, [nodes]);
+  }, [nodes, selfPeerId]);
 
   const nodeNameById = useMemo(() => {
     const map = new Map<string, string>();
     for (const node of nodes) {
       const label = node.displayName?.trim() || node.name?.trim() || node.id;
-      if (label) map.set(normalizeNodeId(node.id), label);
+      if (label) map.set(normalizePeerId(node.id, selfPeerId), label);
     }
     return map;
-  }, [nodes]);
+  }, [nodes, selfPeerId]);
 
   // Identify display names shared across multiple agents (e.g. peer `_friday` coordinators on different nodes)
   // so every picker option clearly distinguishes which machine each agent belongs to.
@@ -255,10 +254,10 @@ export default function TaskDetailDrawer({
 
   const resolveAgentNodeLabel = useCallback(
     (nodeId: string, nodeName?: string) => {
-      const normalized = normalizeNodeId(nodeId);
-      return nodeName?.trim() || nodeNameById.get(normalized) || (isRemoteNodeId(normalized) ? normalized : '本机');
+      const normalized = normalizePeerId(nodeId, selfPeerId);
+      return nodeName?.trim() || nodeNameById.get(normalized) || (isRemoteNode(normalized, selfPeerId) ? normalized : '本机');
     },
-    [nodeNameById],
+    [nodeNameById, selfPeerId],
   );
 
   const formatAgentOptionLabel = useCallback(
@@ -397,14 +396,15 @@ export default function TaskDetailDrawer({
   const baseAssigneeSelectOptions = useMemo<FridaySelectOption[]>(
     () =>
       assigneeOptions.map((opt) => {
-        const resolvedNodeName = opt.nodeName?.trim() || nodeNameById.get(normalizeNodeId(opt.nodeId));
+        const normalizedOptNode = normalizePeerId(opt.nodeId, selfPeerId);
+        const resolvedNodeName = opt.nodeName?.trim() || nodeNameById.get(normalizedOptNode);
         return {
-          value: makeMemberCompositeKey(opt.nodeId, opt.id),
-          label: formatAgentOptionLabel(opt.name, opt.nodeId, resolvedNodeName),
+          value: makeMemberCompositeKey(normalizedOptNode, opt.id),
+          label: formatAgentOptionLabel(opt.name, normalizedOptNode, resolvedNodeName),
           icon: (
             <PokemonAvatar
               taskId={opt.id}
-              nodeId={opt.nodeId}
+              nodeId={normalizedOptNode}
               sessionId={opt.sessionId}
               label={opt.name}
               spec={resolvePokemonSpecById(opt.avatarPokemonId)}
@@ -413,14 +413,14 @@ export default function TaskDetailDrawer({
             />
           ),
           group: formatAgentNodeGroup(
-            opt.nodeId,
+            normalizedOptNode,
             resolvedNodeName,
-            platformByNodeId.get(normalizeNodeId(opt.nodeId)),
+            platformByNodeId.get(normalizedOptNode),
           ),
           badge: opt.role || undefined,
         };
       }),
-    [assigneeOptions, formatAgentOptionLabel, nodeNameById, platformByNodeId],
+    [assigneeOptions, formatAgentOptionLabel, nodeNameById, platformByNodeId, selfPeerId],
   );
 
   const taskAssigneeSelectOptions = useMemo<FridaySelectOption[]>(
@@ -436,14 +436,15 @@ export default function TaskDetailDrawer({
   const unboundAgentOptions = useMemo<FridaySelectOption[]>(
     () =>
       unboundAgents.map((agent) => {
-        const resolvedNodeName = agent.nodeName?.trim() || nodeNameById.get(normalizeNodeId(agent.nodeId));
+        const normalizedAgentNode = normalizePeerId(agent.nodeId, selfPeerId);
+        const resolvedNodeName = agent.nodeName?.trim() || nodeNameById.get(normalizedAgentNode);
         return {
-          value: makeMemberCompositeKey(agent.nodeId, agent.id),
-          label: formatAgentOptionLabel(agent.name, agent.nodeId, resolvedNodeName),
+          value: makeMemberCompositeKey(normalizedAgentNode, agent.id),
+          label: formatAgentOptionLabel(agent.name, normalizedAgentNode, resolvedNodeName),
           icon: (
             <PokemonAvatar
               taskId={agent.id}
-              nodeId={agent.nodeId}
+              nodeId={normalizedAgentNode}
               sessionId={agent.sessionId}
               label={agent.name}
               spec={resolvePokemonSpecById(agent.avatarPokemonId)}
@@ -452,17 +453,21 @@ export default function TaskDetailDrawer({
             />
           ),
           group: formatAgentNodeGroup(
-            agent.nodeId,
+            normalizedAgentNode,
             resolvedNodeName,
-            platformByNodeId.get(normalizeNodeId(agent.nodeId)),
+            platformByNodeId.get(normalizedAgentNode),
           ),
           badge: agent.role?.trim() || '成员',
         };
       }),
-    [formatAgentOptionLabel, nodeNameById, platformByNodeId, unboundAgents],
+    [formatAgentOptionLabel, nodeNameById, platformByNodeId, selfPeerId, unboundAgents],
   );
 
   const handleCommitTitle = async () => {
+    if (isNodeOffline) {
+      setTitleDraft(task.title);
+      return;
+    }
     const trimmed = titleDraft.trim();
     if (!trimmed) {
       setTitleDraft(task.title);
@@ -820,9 +825,10 @@ export default function TaskDetailDrawer({
                 type="button"
                 data-testid="task-detail-change-avatar"
                 aria-label="更换项目头像"
-                title="点击更换项目/项目群头像"
-                disabled={savingAvatar}
+                title={isNodeOffline ? '离线只读' : '点击更换项目/项目群头像'}
+                disabled={savingAvatar || isNodeOffline}
                 onClick={() => {
+                  if (isNodeOffline) return;
                   setActionError('');
                   setAvatarPickerOpen(true);
                 }}
@@ -849,6 +855,7 @@ export default function TaskDetailDrawer({
             <input
               type="text"
               aria-label="编辑任务标题"
+              disabled={isNodeOffline}
               value={titleDraft}
               onChange={(event) => setTitleDraft(event.target.value)}
               onBlur={() => void handleCommitTitle()}
@@ -857,7 +864,7 @@ export default function TaskDetailDrawer({
                   event.currentTarget.blur();
                 }
               }}
-              className="min-w-0 flex-1 rounded border border-transparent bg-transparent px-1 py-0.5 text-base font-semibold text-foreground transition-colors hover:border-border/70 focus:border-primary focus:bg-background focus:outline-none"
+              className="min-w-0 flex-1 rounded border border-transparent bg-transparent px-1 py-0.5 text-base font-semibold text-foreground transition-colors hover:border-border/70 focus:border-primary focus:bg-background focus:outline-none disabled:cursor-default disabled:hover:border-transparent"
             />
             {!parentTask && (
               <button
@@ -876,6 +883,7 @@ export default function TaskDetailDrawer({
               ariaLabel="切换详情状态"
               data-testid="drawer-status-select"
               size="sm"
+              disabled={isNodeOffline}
               value={effectiveDrawerStatus}
               options={statusSelectOptions}
               onChange={(nextValue) => void onUpdateTaskStatus(task.id, nextValue as BoardTaskStatus)}
@@ -885,6 +893,7 @@ export default function TaskDetailDrawer({
               ariaLabel="切换优先级"
               data-testid="drawer-priority-select"
               size="sm"
+              disabled={isNodeOffline}
               value={task.priority}
               options={prioritySelectOptions}
               onChange={(nextValue) =>
@@ -897,6 +906,7 @@ export default function TaskDetailDrawer({
                 ariaLabel="指派当前子任务负责人"
                 data-testid="drawer-task-assignee-select"
                 size="sm"
+                disabled={isNodeOffline}
                 value={resolveAssigneeCompositeValue(task.assigneeAgentId, task.assigneeNodeId, taskNodeId)}
                 options={taskAssigneeSelectOptions}
                 onChange={(nextValue) =>
@@ -906,6 +916,15 @@ export default function TaskDetailDrawer({
             )}
           </div>
         </div>
+
+        {isNodeOffline && (
+          <div
+            data-testid="drawer-offline-readonly-banner"
+            className="shrink-0 border-b border-amber-500/30 bg-amber-500/10 px-4 py-1.5 text-[11px] font-medium text-amber-700 dark:text-amber-300"
+          >
+            离线只读 · 该项目所属机器当前离线，可浏览本地镜像与成员/子任务，上线后恢复编辑。
+          </div>
+        )}
 
         {actionError && (
           <div role="alert" className="shrink-0 border-b border-border bg-destructive/10 px-4 py-1.5 text-xs text-destructive">
@@ -928,6 +947,7 @@ export default function TaskDetailDrawer({
               nodeNameById={nodeNameById}
               busySessionIds={busySessionIds}
               canStartDm={Boolean(groupChat)}
+              readOnly={isNodeOffline}
               onToggleAddMember={handleOpenAddMember}
               onBindMember={(key) => void handleBindMember(key)}
               onToggleMemberPm={(member) => void handleToggleMemberPm(member)}
@@ -945,7 +965,7 @@ export default function TaskDetailDrawer({
               <h4 className="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
                 描述
               </h4>
-              {!editingDescription && (
+              {!editingDescription && !isNodeOffline && (
                 <button
                   type="button"
                   onClick={() => setEditingDescription(true)}
@@ -990,8 +1010,11 @@ export default function TaskDetailDrawer({
             ) : (
               <button
                 type="button"
-                onClick={() => setEditingDescription(true)}
-                className="block w-full rounded border border-border/60 bg-background/40 px-2.5 py-2 text-left text-xs leading-relaxed text-foreground/90 transition-colors hover:border-primary/40"
+                disabled={isNodeOffline}
+                onClick={() => {
+                  if (!isNodeOffline) setEditingDescription(true);
+                }}
+                className="block w-full rounded border border-border/60 bg-background/40 px-2.5 py-2 text-left text-xs leading-relaxed text-foreground/90 transition-colors hover:border-primary/40 disabled:cursor-default disabled:hover:border-border/60"
               >
                 {task.description?.trim() ? (
                   <span className="whitespace-pre-wrap">{task.description.trim()}</span>
@@ -1018,6 +1041,7 @@ export default function TaskDetailDrawer({
                 newSubtaskTitle={newSubtaskTitle}
                 newSubtaskAssignee={newSubtaskAssignee}
                 addingSubtask={addingSubtask}
+                readOnly={isNodeOffline}
                 workspaceActions={workspaceActions}
                 onSelectTask={onSelectTask}
                 onUpdateTaskStatus={onUpdateTaskStatus}
@@ -1041,6 +1065,7 @@ export default function TaskDetailDrawer({
             repoGitSummaries={repoGitSummaries}
             editingRepos={editingRepos}
             savingRepos={savingRepos}
+            readOnly={isNodeOffline}
             workspaceActions={workspaceActions}
             onToggleEditRepos={() => setEditingRepos((prev) => !prev)}
             onToggleLinkedRepo={(repoName) => void handleToggleLinkedRepo(repoName)}
@@ -1059,6 +1084,7 @@ export default function TaskDetailDrawer({
             deletingTask={deletingTask}
             closePanelOpen={closePanelOpen}
             closingMode={closingMode}
+            readOnly={isNodeOffline}
             onOpenDeleteConfirm={() => {
               setClosePanelOpen(false);
               setDeleteConfirmOpen(true);

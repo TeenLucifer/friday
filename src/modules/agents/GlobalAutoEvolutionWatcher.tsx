@@ -8,10 +8,11 @@ import {
   type AgentRecord,
   type PokemonEvolutionEdge,
 } from '@/modules/agents/types';
-import { normalizeNodeId } from '@/shared/nodeRouting';
+import { useNodes } from '@/modules/nodes';
+import { normalizePeerId } from '@/shared/nodeRouting';
 
 /** Session-scoped deduplication key storing dismissed auto-evolution prompts. */
-export const DISMISSED_AUTO_EVOLUTIONS_STORAGE_KEY = 'friday.dismissedAutoEvolutions';
+export const DISMISSED_AUTO_EVOLUTIONS_STORAGE_KEY = 'friday.v3.dismissedAutoEvolutions';
 
 type ActiveAutoEvolution = {
   agent: AgentRecord;
@@ -41,7 +42,7 @@ export function buildAutoEvolutionDismissKey(
 ): string {
   const progression = resolveAgentProgression(agent);
   const pokemonId = agent.avatarPokemonId ?? resolveAgentPokemonSpec(agent).id;
-  return `${normalizeNodeId(agent.nodeId)}:${agent.id}:${pokemonId}:${progression.level}`;
+  return `${normalizePeerId(agent.nodeId)}:${agent.id}:${pokemonId}:${progression.level}`;
 }
 
 export function readDismissedAutoEvolutionKeys(): Set<string> {
@@ -78,6 +79,7 @@ export function addDismissedAutoEvolutionKey(key: string): void {
  */
 export default function GlobalAutoEvolutionWatcher() {
   const agentsCtx = useAgentsOptional();
+  const nodesCtx = useNodes();
   const [activeTarget, setActiveTarget] = useState<ActiveAutoEvolution | null>(null);
   const [handledKeys, setHandledKeys] = useState<Set<string>>(() => readDismissedAutoEvolutionKeys());
 
@@ -90,6 +92,7 @@ export default function GlobalAutoEvolutionWatcher() {
     const storedDismissed = readDismissedAutoEvolutionKeys();
     for (const agent of agents) {
       if (agent.status === 'archived') continue;
+      if (nodesCtx?.isNodeOffline?.(agent.nodeId)) continue;
       const progression = resolveAgentProgression(agent);
       if (progression.everstone || progression.availableEvolutions.length === 0) {
         continue;
@@ -105,7 +108,7 @@ export default function GlobalAutoEvolutionWatcher() {
       });
       return;
     }
-  }, [activeTarget, agents, handledKeys]);
+  }, [activeTarget, agents, handledKeys, nodesCtx]);
 
   const handleCancel = useCallback(() => {
     if (!activeTarget) return;

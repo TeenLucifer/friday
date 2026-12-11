@@ -5,6 +5,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testi
 import { afterEach, beforeEach, test, vi } from 'vitest';
 
 import type { AgentRecord, ProjectMemberRecord } from '@/modules/agents/types';
+import { setCurrentSelfPeerId } from '@/shared/nodeRouting';
 import { FridaySelect } from '@/shared/ui';
 
 const mockAgentsList = vi.fn();
@@ -434,8 +435,9 @@ const SAMPLE_AGENTS: AgentRecord[] = [
 ];
 
 beforeEach(() => {
+  setCurrentSelfPeerId('local');
   try {
-    window.localStorage?.removeItem?.('friday:sidebar-agent-node-expanded');
+    window.localStorage?.removeItem?.('friday.v3.sidebar.agentNodeExpanded');
   } catch {
     // Ignore environments without localStorage.
   }
@@ -687,7 +689,7 @@ test('AgentCreateModal restricts roles to DB templates, defaults to 工程全栈
     role: '项目验收',
     provider: 'codex',
     avatarPokemonId: 7,
-    initialProjects: [{ projectId: 'proj-alpha', projectNodeId: 'hub', memberRole: 'member' }],
+    initialProjects: [{ projectId: 'proj-alpha', projectNodeId: 'local', memberRole: 'member' }],
     extraInstructions: '负责回归测试',
   });
   assert.equal(mockAgentsCreate.mock.calls[0]?.[1], 'node-win');
@@ -1221,13 +1223,13 @@ test('AgentsProvider normalizes self-relative local nodeIds returned by remote c
     makeJsonResponse({
       agent: buildRemoteAgent({
         id: 'win-dev-3',
-        nodeId: 'local',
+        nodeId: '',
         nodeName: undefined,
         name: 'Win 工程 3 号',
         projects: [
           {
             projectId: 'win-proj-1',
-            projectNodeId: 'local',
+            projectNodeId: 'node-win',
             projectTitle: 'Win 项目',
             projectStatus: 'in_progress',
             memberRole: 'dev',
@@ -1243,7 +1245,7 @@ test('AgentsProvider normalizes self-relative local nodeIds returned by remote c
       makeJsonResponse({
         agent: buildRemoteAgent({
           id: 'win-qa-2',
-          nodeId: 'local',
+          nodeId: '',
           nodeName: undefined,
           name: patchPayload?.name ?? 'Win 验收 2 号（已改名）',
           ...(typeof patchPayload?.everstone === 'boolean' ? { everstone: patchPayload.everstone } : {}),
@@ -1260,7 +1262,7 @@ test('AgentsProvider normalizes self-relative local nodeIds returned by remote c
       return makeJsonResponse({
         agent: buildRemoteAgent({
           id: 'win-qa-2',
-          nodeId: 'local',
+          nodeId: '',
           nodeName: undefined,
           name: 'Win 验收 2 号（已改名）',
           everstone: true,
@@ -1274,7 +1276,7 @@ test('AgentsProvider normalizes self-relative local nodeIds returned by remote c
         toPokemonId: 8,
         agent: buildRemoteAgent({
           id: 'win-qa-2',
-          nodeId: 'local',
+          nodeId: '',
           nodeName: undefined,
           name: 'Win 验收 2 号（已改名）',
           avatarPokemonId: 8,
@@ -1367,16 +1369,16 @@ test('AgentsProvider translates outbound agentNodeId and normalizes remote membe
       makeJsonResponse({
         members: [
           {
-            projectNodeId: 'local',
+            projectNodeId: 'node-win',
             projectId: 'app-core',
             agentId: body.agentId,
-            agentNodeId: body.agentNodeId ?? 'local',
+            agentNodeId: body.agentNodeId ?? 'node-win',
             memberRole: body.memberRole ?? 'member',
             joinedAt: '2026-12-07T00:00:00.000Z',
             unboundAt: null,
             agent: {
               id: body.agentId,
-              nodeId: body.agentNodeId ?? 'local',
+              nodeId: body.agentNodeId ?? 'node-win',
               name: body.agentId,
               role: '项目验收',
               provider: 'agy',
@@ -1395,16 +1397,16 @@ test('AgentsProvider translates outbound agentNodeId and normalizes remote membe
     makeJsonResponse({
       members: [
         {
-          projectNodeId: 'local',
+          projectNodeId: 'node-win',
           projectId: 'app-core',
           agentId: 'win-qa-2',
-          agentNodeId: 'local',
+          agentNodeId: 'node-win',
           memberRole: 'pm',
           joinedAt: '2026-12-07T00:00:00.000Z',
           unboundAt: null,
           agent: {
             id: 'win-qa-2',
-            nodeId: 'local',
+            nodeId: 'node-win',
             name: 'Win 验收 2 号',
             role: '项目验收',
             provider: 'agy',
@@ -1416,16 +1418,16 @@ test('AgentsProvider translates outbound agentNodeId and normalizes remote membe
           },
         },
         {
-          projectNodeId: 'local',
+          projectNodeId: 'node-win',
           projectId: 'app-core',
           agentId: 'mac-eng-1',
-          agentNodeId: 'hub',
+          agentNodeId: 'local',
           memberRole: 'dev',
           joinedAt: '2026-12-07T00:00:00.000Z',
           unboundAt: null,
           agent: {
             id: 'mac-eng-1',
-            nodeId: 'hub',
+            nodeId: 'local',
             name: '工程 1 号',
             role: '工程全栈',
             provider: 'agy',
@@ -1459,7 +1461,7 @@ test('AgentsProvider translates outbound agentNodeId and normalizes remote membe
     assert.ok(ctxHolder.current !== null);
   });
 
-  // 1. Same-node binding: Win agent ('node-win') into Win project ('node-win') -> sends agentNodeId: 'local', restores to 'node-win'.
+  // 1. Same-node binding: sends canonical agentNodeId ('node-win') directly without v2 perspective translation.
   let sameNodeResult!: ProjectMemberRecord[];
   await act(async () => {
     sameNodeResult = await ctxHolder.current!.addProjectMember(
@@ -1470,14 +1472,14 @@ test('AgentsProvider translates outbound agentNodeId and normalizes remote membe
   });
   assert.deepEqual(mockTaskAddMember.mock.calls[0], [
     'app-core',
-    { agentId: 'win-qa-2', agentNodeId: 'local', memberRole: 'pm' },
+    { agentId: 'win-qa-2', agentNodeId: 'node-win', memberRole: 'pm' },
     'node-win',
   ]);
   assert.equal(sameNodeResult[0]?.projectNodeId, 'node-win');
   assert.equal(sameNodeResult[0]?.agentNodeId, 'node-win');
   assert.equal(sameNodeResult[0]?.agent?.nodeId, 'node-win');
 
-  // 2. Borrowed Hub binding: Mac agent ('local') into Win project ('node-win') -> sends agentNodeId: 'hub', restores to 'local'.
+  // 2. Cross-node binding: sends canonical agentNodeId ('local') directly without rewriting to 'hub'.
   let borrowedHubResult!: ProjectMemberRecord[];
   await act(async () => {
     borrowedHubResult = await ctxHolder.current!.addProjectMember(
@@ -1488,7 +1490,7 @@ test('AgentsProvider translates outbound agentNodeId and normalizes remote membe
   });
   assert.deepEqual(mockTaskAddMember.mock.calls[1], [
     'app-core',
-    { agentId: 'mac-eng-1', agentNodeId: 'hub', memberRole: 'dev' },
+    { agentId: 'mac-eng-1', agentNodeId: 'local', memberRole: 'dev' },
     'node-win',
   ]);
   assert.equal(borrowedHubResult[0]?.projectNodeId, 'node-win');
@@ -2181,7 +2183,7 @@ test('SidebarAgentsPanel persists node group expand/collapse state in localStora
   assert.equal(winToggle.getAttribute('aria-expanded'), 'false');
   assert.equal(screen.queryByTestId('agent-row-agent-gpu'), null);
   assert.deepEqual(
-    JSON.parse(window.localStorage.getItem('friday:sidebar-agent-node-expanded') ?? '{}'),
+    JSON.parse(window.localStorage.getItem('friday.v3.sidebar.agentNodeExpanded') ?? '{}'),
     { 'node-win': false },
   );
   firstRender.unmount();
@@ -2202,7 +2204,7 @@ test('SidebarAgentsPanel persists node group expand/collapse state in localStora
   assert.equal(restoredWinToggle.getAttribute('aria-expanded'), 'true');
   assert.ok(screen.getByTestId('agent-row-agent-gpu'));
   assert.deepEqual(
-    JSON.parse(window.localStorage.getItem('friday:sidebar-agent-node-expanded') ?? '{}'),
+    JSON.parse(window.localStorage.getItem('friday.v3.sidebar.agentNodeExpanded') ?? '{}'),
     { 'node-win': true },
   );
   secondRender.unmount();
@@ -2217,7 +2219,7 @@ test('SidebarAgentsPanel persists node group expand/collapse state in localStora
   assert.ok(screen.getByTestId('agent-row-agent-gpu'));
 });
 
-test('SidebarAgentsPanel hides agents belonging to offline remote nodes while keeping online nodes visible', async () => {
+test('SidebarAgentsPanel keeps paired offline remote nodes and their agents visible as offline read-only', async () => {
   mockNodesState = [
     ...DEFAULT_MOCK_NODES,
     { id: 'node-linux-off', displayName: '小新离线机', isLocal: false, status: 'offline', platform: 'linux' },
@@ -2253,7 +2255,8 @@ test('SidebarAgentsPanel hides agents belonging to offline remote nodes while ke
 
   await screen.findByTestId('agent-row-agent-fe');
   assert.ok(screen.getByTestId('agent-row-agent-gpu'));
-  assert.equal(screen.queryByTestId('agents-dept-toggle-node-linux-off'), null);
-  assert.equal(screen.queryByTestId('agent-row-agent-linux-offline'), null);
-  assert.equal(screen.queryByTestId('agent-row-agent-linux-archived'), null);
+  assert.ok(screen.getByTestId('agents-dept-toggle-node-linux-off'));
+  assert.ok(screen.getByTestId('agents-dept-offline-node-linux-off'));
+  assert.ok(screen.getByTestId('agent-row-agent-linux-offline'));
+  assert.ok(screen.getByTestId('sidebar-agent-offline-badge-agent-linux-offline'));
 });

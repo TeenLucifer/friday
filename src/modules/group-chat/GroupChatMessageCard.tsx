@@ -46,6 +46,7 @@ import {
   isImageArtifactPath,
   loadAuthenticatedAssetImageUrl,
   loadAuthenticatedChatImageUrl,
+  loadAuthenticatedSyncBlobUrl,
 } from '@/modules/group-chat/chatImageAssets';
 import {
   useGroupChatOptional,
@@ -76,7 +77,14 @@ import {
 } from '@/modules/group-chat/structuredMentions';
 import type { FridayMentionAttrs } from '@/modules/group-chat/tiptap/composerDocCodec';
 import { useNodes } from '@/modules/nodes';
-import { formatPlatformDisplayName, LOCAL_NODE_ID, normalizeNodeId } from '@/shared/nodeRouting';
+import { api } from '@/shared/api';
+import {
+  formatPlatformDisplayName,
+  getCurrentSelfPeerId,
+  isLocalNode,
+  isRemoteNode,
+  normalizePeerId,
+} from '@/shared/nodeRouting';
 import {
   AppContextMenu,
   ImageLightboxModal,
@@ -266,7 +274,9 @@ function getArtifactBasename(filePath: string): string {
 
 type BubbleImageItem = {
   key: string;
-  /** Hub media store filename for structured `kind: 'image'` attachments (loads via `api.assets.image`). */
+  /** Content-addressed local sync blob URL (`/api/sync/blobs/<sha256>`), preferred in v3 so images work offline. */
+  blobUrl?: string;
+  /** Legacy Hub media store filename fallback (`api.assets.image`). */
   assetFilename?: string;
   /** Target path used when clicking "在标签页打开" or fallback pill (originalPath for structured images, or legacy path). */
   openPath: string;
@@ -304,6 +314,8 @@ type MessageContextMenuData =
 type BubbleAssetImageProps = {
   item: BubbleImageItem;
   single: boolean;
+  /** Bumped on `sync_delta` (`domains.includes('blob')`) so missing/syncing blobs automatically retry. */
+  blobSyncVersion?: number;
   onPreview: (payload: { src: string; openPath: string; openNodeId?: string; filename: string }) => void;
   onFallbackOpen: (openPath: string, openNodeId?: string) => void;
   onImageContextMenu?: (event: ReactMouseEvent<HTMLElement>, payload: BubbleImageContextPayload) => void;
@@ -312,6 +324,7 @@ type BubbleAssetImageProps = {
 function BubbleAssetImage({
   item,
   single,
+  blobSyncVersion = 0,
   onPreview,
   onFallbackOpen,
   onImageContextMenu,
@@ -321,10 +334,21 @@ function BubbleAssetImage({
 
   useEffect(() => {
     let cancelled = false;
-    const loader = item.assetFilename
-      ? loadAuthenticatedAssetImageUrl(item.assetFilename)
-      : loadAuthenticatedChatImageUrl(item.openPath, item.openNodeId);
-    void loader.then((url) => {
+    const loadImage = async (): Promise<string | null> => {
+      if (item.blobUrl) {
+        const fromSyncBlob = await loadAuthenticatedSyncBlobUrl(item.blobUrl);
+        if (fromSyncBlob) return fromSyncBlob;
+      }
+      if (item.assetFilename) {
+        const fromAsset = await loadAuthenticatedAssetImageUrl(item.assetFilename);
+        if (fromAsset) return fromAsset;
+      }
+      if (!item.blobUrl && !item.assetFilename) {
+        return loadAuthenticatedChatImageUrl(item.openPath, item.openNodeId);
+      }
+      return null;
+    };
+    void loadImage().then((url) => {
       if (cancelled) return;
       if (url) {
         setBlobUrl(url);
@@ -336,7 +360,7 @@ function BubbleAssetImage({
     return () => {
       cancelled = true;
     };
-  }, [item.assetFilename, item.openNodeId, item.openPath]);
+  }, [blobSyncVersion, item.assetFilename, item.blobUrl, item.openNodeId, item.openPath]);
 
   if (failed) {
     return (
@@ -427,9 +451,10 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
   onQuoteMessage,
   onMentionSender,
 }: GroupChatMessageCardProps) {
-  const { nodes } = useNodes();
+  const { nodes, selfPeerId } = useNodes();
   const groupChatContext = useGroupChatOptional();
   const effectiveAgentAvatarIndex = agentAvatarIndex ?? groupChatContext?.agentAvatarIndex ?? null;
+  const blobSyncVersion = groupChatContext?.blobSyncVersion ?? 0;
   const isOwner = message.senderType === 'owner';
   const isUser = message.senderType === 'user';
   const isSystem = message.senderType === 'system' || message.kind === 'system_fallback';
@@ -437,7 +462,7 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
   const timeLabel = formatMessageTime(message.createdAt);
 
   const dmTaskId = isOwner ? '_friday' : message.taskId?.trim() || null;
-  const targetNodeId = isOwner ? (message.nodeId?.trim() || LOCAL_NODE_ID) : message.nodeId;
+  const targetNodeId = normalizePeerId(message.nodeId, selfPeerId);
   const messageAgentId = message.agentId?.trim() || null;
   const authoritativeAgentMeta = !isUser && !isSystem
     ? lookupAuthoritativeAgentMeta(
@@ -546,7 +571,7 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
     () => resolvedMentions ?? resolveStructuredMentionBadges(message.mentions, effectiveMentionContext),
     [effectiveMentionContext, message.mentions, resolvedMentions],
   );
-  const ownerMachineBadge = isOwner && normalizeNodeId(targetNodeId) !== LOCAL_NODE_ID
+  const ownerMachineBadge = isOwner && isRemoteNode(targetNodeId, selfPeerId)
     ? resolveNodeMachineBadge(targetNodeId, message.nodeName, effectiveMentionContext.nodes)
     : null;
 
@@ -583,7 +608,7 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
     if (fallbackBadges.length === 0) return null;
     return (
       <div
-        data-testid={`group-message-mentions-${message.id}`}
+        data-testid={`group-message-mentions-${message.msgUid}`}
         className="mb-1.5 flex flex-wrap items-center gap-1"
       >
         {fallbackBadges.map((badge) => (
@@ -623,16 +648,24 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
   const structuredAttachments = Array.isArray(message.attachments) ? message.attachments : [];
 
   if (structuredAttachments.length > 0) {
-    // Prefer backend-resolved structured attachments (Hub media store images + explicit-node files).
+    // Prefer content-addressed local sync blobs (`/api/sync/blobs/<sha256>`) so images work offline.
     structuredAttachments.forEach((attachment, index) => {
       if (attachment.kind === 'image') {
         const displayName = attachment.name?.trim() || attachment.filename;
+        const resolvedBlobUrl =
+          attachment.blobUrl?.trim()
+          || (attachment.sha256?.trim()
+            ? (typeof api.sync?.getBlobUrl === 'function'
+                ? api.sync.getBlobUrl(attachment.sha256.trim())
+                : `/api/sync/blobs/${encodeURIComponent(attachment.sha256.trim())}`)
+            : undefined);
         const openPath = attachment.originalPath?.trim() || `~/.friday/assets/${attachment.filename}`;
         const openNodeId = attachment.originalPath?.trim()
-          ? (attachment.nodeId || LOCAL_NODE_ID)
-          : LOCAL_NODE_ID;
+          ? normalizePeerId(attachment.nodeId, selfPeerId)
+          : getCurrentSelfPeerId();
         assetImages.push({
-          key: `att-img:${index}:${attachment.filename}`,
+          key: `att-img:${index}:${attachment.sha256 || attachment.filename}`,
+          blobUrl: resolvedBlobUrl,
           assetFilename: attachment.filename,
           openPath,
           openNodeId,
@@ -674,9 +707,9 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
   }
   const isPureImageMessage = !isReport && assetImages.length > 0 && message.content.trim() === '[图片]';
 
-  const isRemoteSender = normalizeAvatarNodeId(targetNodeId) !== LOCAL_NODE_ID;
+  const isRemoteSender = isRemoteNode(normalizeAvatarNodeId(targetNodeId), selfPeerId);
   const matchedSenderNode = nodes.find(
-    (node) => normalizeNodeId(node.id) === normalizeAvatarNodeId(targetNodeId),
+    (node) => normalizePeerId(node.id, selfPeerId) === normalizeAvatarNodeId(targetNodeId),
   );
   const compactRemoteLabel = (() => {
     if (matchedSenderNode?.platform) {
@@ -698,7 +731,7 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
   const sourceParts = authoritativeName
     ? (isRemoteSender ? [compactRemoteLabel] : [])
     : [
-        message.nodeName || (message.nodeId !== 'local' ? message.nodeId : '本机'),
+        message.nodeName || (!isLocalNode(message.nodeId, selfPeerId) ? message.nodeId : '本机'),
         message.taskTitle && message.taskTitle !== senderDisplayName ? message.taskTitle : null,
       ].filter(Boolean);
   const sourceLabel = sourceParts.join(' · ');
@@ -712,7 +745,7 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
     ? [message.background?.trim(), message.conclusion?.trim()].filter(Boolean).join('\n\n') || message.content
     : message.content;
   const resolvedSenderAgentId = messageAgentId || authoritativeAgentMeta?.id?.trim() || null;
-  const normalizedTargetNodeId = normalizeNodeId(targetNodeId);
+  const normalizedTargetNodeId = normalizePeerId(targetNodeId, selfPeerId);
   const senderMentionId = !isUser && !isSystem && (resolvedSenderAgentId || dmTaskId || message.sessionId)
     ? resolvePreferredStructuredMentionId({
         nodeId: normalizedTargetNodeId,
@@ -762,7 +795,7 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
       mentionContext: effectiveMentionContext,
     });
     onQuoteMessage({
-      messageId: message.id,
+      msgUid: message.msgUid,
       senderName: quoteSenderName || '成员',
       excerpt,
     });
@@ -953,7 +986,7 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
     isOwner,
     isSystem,
     isUser,
-    message.id,
+    message.msgUid,
     message.provider,
     message.sessionId,
     message.taskTitle,
@@ -977,7 +1010,7 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
       items={contextMenuItems}
       onClose={contextMenu.close}
       ariaLabel="消息操作菜单"
-      testId={`group-message-context-menu-${message.id}`}
+      testId={`group-message-context-menu-${message.msgUid}`}
     />
   );
 
@@ -999,6 +1032,7 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
                 key={item.key}
                 item={item}
                 single={singleImage}
+                blobSyncVersion={blobSyncVersion}
                 onPreview={({ src, filename }) => setLightboxImage({ src, filename })}
                 onFallbackOpen={(path, targetNodeId) => onOpenArtifact(path, targetNodeId)}
                 onImageContextMenu={handleImageContextMenu}
@@ -1063,7 +1097,7 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
     if (isCompactSystemNotice) {
       return (
         <article
-          data-testid={`group-message-${message.id}`}
+          data-testid={`group-message-${message.msgUid}`}
           data-sender-type={message.senderType}
           data-message-kind={message.kind}
           data-bubble-align="center"
@@ -1090,7 +1124,7 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
 
     return (
       <article
-        data-testid={`group-message-${message.id}`}
+        data-testid={`group-message-${message.msgUid}`}
         data-sender-type={message.senderType}
         data-message-kind={message.kind}
         data-bubble-align="center"
@@ -1098,7 +1132,7 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
         className="flex w-full justify-center py-0.5"
       >
         <div
-          data-testid={`group-message-bubble-${message.id}`}
+          data-testid={`group-message-bubble-${message.msgUid}`}
           onContextMenu={handleBubbleContextMenu}
           className={`w-fit max-w-[80%] border text-xs transition-colors ${
             isAlert
@@ -1143,7 +1177,7 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
           </header>
 
           <CollapsibleContent
-            key={`content:${message.id}`}
+            key={`content:${message.msgUid}`}
             maxHeightPx={COLLAPSED_CONTENT_MAX_HEIGHT_PX}
             fadeFromClass={isAlert ? 'from-destructive/10 via-destructive/5' : 'from-muted via-muted/80'}
             contentSignature={message.content}
@@ -1171,7 +1205,7 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
   if (isUser) {
     return (
       <article
-        data-testid={`group-message-${message.id}`}
+        data-testid={`group-message-${message.msgUid}`}
         data-sender-type={message.senderType}
         data-message-kind={message.kind}
         data-bubble-align="right"
@@ -1188,7 +1222,7 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
               )}
               {senderEasterEggTitle && (
                 <span
-                  data-testid={`pokemon-easter-egg-badge-${message.id}`}
+                  data-testid={`pokemon-easter-egg-badge-${message.msgUid}`}
                   className="shrink-0 rounded-sm border border-amber-500/30 bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-semibold leading-none text-amber-700 dark:border-amber-400/30 dark:bg-amber-400/15 dark:text-amber-300"
                 >
                   {senderEasterEggTitle}
@@ -1203,14 +1237,14 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
           )}
 
           <div
-            data-testid={`group-message-bubble-${message.id}`}
+            data-testid={`group-message-bubble-${message.msgUid}`}
             onContextMenu={handleBubbleContextMenu}
             className="w-fit max-w-full rounded-lg rounded-tr-sm border border-primary/25 bg-primary/15 px-3.5 py-2 text-[13px] shadow-sm transition-colors"
           >
             {renderStructuredMentionStrip()}
             {!isPureImageMessage && (
               <CollapsibleContent
-                key={`content:${message.id}`}
+                key={`content:${message.msgUid}`}
                 maxHeightPx={COLLAPSED_CONTENT_MAX_HEIGHT_PX}
                 fadeFromClass="from-background via-background/85"
                 contentSignature={message.content}
@@ -1280,15 +1314,15 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
     ? `打开 ${senderDisplayName} 终端 CLI`
     : `与 ${senderDisplayName} 发起单聊`;
   const avatarActionTestId = canOpenTerminal
-    ? `group-message-avatar-terminal-${message.id}`
-    : `group-message-avatar-dm-${message.id}`;
+    ? `group-message-avatar-terminal-${message.msgUid}`
+    : `group-message-avatar-dm-${message.msgUid}`;
   const senderActionTestId = canOpenTerminal
-    ? `group-message-sender-terminal-${message.id}`
-    : `group-message-sender-dm-${message.id}`;
+    ? `group-message-sender-terminal-${message.msgUid}`
+    : `group-message-sender-dm-${message.msgUid}`;
 
   return (
     <article
-      data-testid={`group-message-${message.id}`}
+      data-testid={`group-message-${message.msgUid}`}
       data-sender-type={message.senderType}
       data-message-kind={message.kind}
       data-bubble-align="left"
@@ -1364,7 +1398,7 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
 
             {senderEasterEggTitle && (
               <span
-                data-testid={`pokemon-easter-egg-badge-${message.id}`}
+                data-testid={`pokemon-easter-egg-badge-${message.msgUid}`}
                 className="shrink-0 rounded-sm border border-amber-500/30 bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-semibold leading-none text-amber-700 dark:border-amber-400/30 dark:bg-amber-400/15 dark:text-amber-300"
               >
                 {senderEasterEggTitle}
@@ -1373,7 +1407,7 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
 
             {ownerMachineBadge && (
               <span
-                data-testid={`group-message-owner-node-badge-${message.id}`}
+                data-testid={`group-message-owner-node-badge-${message.msgUid}`}
                 className="font-pixel rounded-sm bg-muted px-1 py-0.5 text-[8px] font-medium leading-none text-muted-foreground"
               >
                 {ownerMachineBadge}
@@ -1411,7 +1445,7 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
         )}
 
         <div
-          data-testid={`group-message-bubble-${message.id}`}
+          data-testid={`group-message-bubble-${message.msgUid}`}
           onContextMenu={handleBubbleContextMenu}
           className={`w-fit max-w-full rounded-lg rounded-tl-sm border px-3.5 py-2 text-[13px] shadow-sm transition-colors ${bubbleSurfaceClass} ${
             isReport ? 'min-w-[min(320px,100%)]' : ''
@@ -1426,7 +1460,7 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
                     背景
                   </div>
                   <CollapsibleContent
-                    key={`bg:${message.id}`}
+                    key={`bg:${message.msgUid}`}
                     maxHeightPx={COLLAPSED_BACKGROUND_MAX_HEIGHT_PX}
                     fadeFromClass="from-background via-background/85"
                     contentSignature={message.background}
@@ -1445,7 +1479,7 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
                     结论
                   </div>
                   <CollapsibleContent
-                    key={`conclusion:${message.id}`}
+                    key={`conclusion:${message.msgUid}`}
                     maxHeightPx={COLLAPSED_CONTENT_MAX_HEIGHT_PX}
                     fadeFromClass="from-background via-background/85"
                     contentSignature={message.conclusion}
@@ -1466,7 +1500,7 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
             </div>
           ) : !isPureImageMessage ? (
             <CollapsibleContent
-              key={`content:${message.id}`}
+              key={`content:${message.msgUid}`}
               maxHeightPx={COLLAPSED_CONTENT_MAX_HEIGHT_PX}
               fadeFromClass="from-card via-card/90"
               contentSignature={message.content}

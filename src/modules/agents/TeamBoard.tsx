@@ -1,4 +1,4 @@
-import { memo, useMemo, useState } from 'react';
+import { memo, useCallback, useMemo, useState } from 'react';
 import {
   Archive,
   ArchiveRestore,
@@ -38,7 +38,7 @@ import { useNodes } from '@/modules/nodes';
 import { useTasks } from '@/modules/tasks';
 import { useBusySessionIdSetOptional } from '@/shared/context/SessionProtectionContext';
 import { matchesAnyFuzzyField } from '@/shared/fuzzySearch';
-import { formatPlatformBadge, isRemoteNodeId, LOCAL_NODE_ID, normalizeNodeId } from '@/shared/nodeRouting';
+import { formatPlatformBadge, isLocalNode, isRemoteNode, normalizePeerId } from '@/shared/nodeRouting';
 import {
   AppContextMenu,
   FridaySelect,
@@ -88,14 +88,15 @@ function inferRepoNameFromCwd(cwd: string, availableRepoNames: Set<string>): str
   return undefined;
 }
 
-function getAgentKey(agent: Pick<AgentRecord, 'id' | 'nodeId'>): string {
-  return `${normalizeNodeId(agent.nodeId)}:${agent.id}`;
+function getAgentKey(agent: Pick<AgentRecord, 'id' | 'nodeId'>, selfPeerId?: string): string {
+  return `${normalizePeerId(agent.nodeId, selfPeerId)}:${agent.id}`;
 }
 
 type DepartmentMeta = {
   nodeId: string;
   label: string;
   isRemote: boolean;
+  isOffline: boolean;
 };
 
 type DepartmentBoardSection = DepartmentMeta & {
@@ -121,7 +122,16 @@ function TeamBoard({
   const agentsCtx = useAgentsOptional();
   const groupChat = useGroupChatOptional();
   const busySessionIds = useBusySessionIdSetOptional();
-  const { nodes, onlineNodes: ctxOnlineNodes, activeNodeId } = useNodes();
+  const { nodes, activeNodeId, selfPeerId, isNodeOffline: contextIsNodeOffline } = useNodes();
+  const isNodeOffline = useCallback(
+    (targetId?: string | null): boolean => {
+      if (typeof contextIsNodeOffline === 'function') return contextIsNodeOffline(targetId);
+      const norm = normalizePeerId(targetId, selfPeerId);
+      const matched = nodes.find((n) => normalizePeerId(n.id, selfPeerId) === norm);
+      return Boolean(matched && !matched.isLocal && matched.status !== 'online');
+    },
+    [contextIsNodeOffline, nodes, selfPeerId],
+  );
   const { availableRepos, getNodeSnapshot, openRepoDrawer, setFocusedTask, workspaceActions } = useTasks();
 
   const [deptFilter, setDeptFilter] = useState<string>('all');
@@ -151,39 +161,13 @@ function TeamBoard({
   const [pendingConfirmAction, setPendingConfirmAction] = useState<AgentPendingConfirmAction | null>(null);
   const contextMenu = useContextMenu<AgentRecord>();
 
-  const offlineRemoteNodeIds = useMemo(() => {
-    const set = new Set<string>();
-    for (const node of nodes) {
-      const nid = normalizeNodeId(node.id);
-      if (isRemoteNodeId(nid) && !node.isLocal && node.status !== 'online') {
-        set.add(nid);
-      }
-    }
-    return set;
-  }, [nodes]);
-
-  const onlineNodes = useMemo(() => {
-    if (Array.isArray(ctxOnlineNodes) && ctxOnlineNodes.length > 0) {
-      return ctxOnlineNodes;
-    }
-    return nodes.filter((node) =>
-      Boolean(node.isLocal || normalizeNodeId(node.id) === LOCAL_NODE_ID || node.status === 'online'),
-    );
-  }, [ctxOnlineNodes, nodes]);
-
-  const allAgents = useMemo(
-    () =>
-      (agentsCtx?.agents ?? []).filter(
-        (agent) => !offlineRemoteNodeIds.has(normalizeNodeId(agent.nodeId)),
-      ),
-    [agentsCtx?.agents, offlineRemoteNodeIds],
-  );
+  const allAgents = useMemo(() => agentsCtx?.agents ?? [], [agentsCtx?.agents]);
   const roleTemplates = useMemo(() => agentsCtx?.roleTemplates ?? [], [agentsCtx?.roleTemplates]);
 
   const selectedDetailAgent = useMemo(() => {
     if (!detailAgentKey) return null;
-    return allAgents.find((agent) => getAgentKey(agent) === detailAgentKey) ?? null;
-  }, [allAgents, detailAgentKey]);
+    return allAgents.find((agent) => getAgentKey(agent, selfPeerId) === detailAgentKey) ?? null;
+  }, [allAgents, detailAgentKey, selfPeerId]);
 
   const allExistingRoles = useMemo(() => {
     const set = new Set<string>();
@@ -209,44 +193,46 @@ function TeamBoard({
     return map;
   }, [roleTemplates]);
 
-  // Build ordered department list from online nodes + any online nodeIds seen on agents (local first).
+  // Build ordered department list from all paired nodes (including offline mirrors) + any peerIds seen on agents.
   const departments = useMemo<DepartmentMeta[]>(() => {
     const byId = new Map<string, DepartmentMeta>();
-    for (const node of onlineNodes) {
-      const nid = normalizeNodeId(node.id);
-      if (offlineRemoteNodeIds.has(nid)) continue;
-      const remote = isRemoteNodeId(nid);
+    for (const node of nodes) {
+      const nid = normalizePeerId(node.id, selfPeerId);
+      const remote = isRemoteNode(nid, selfPeerId);
       byId.set(nid, {
         nodeId: nid,
         label: node.displayName?.trim() || (remote ? nid : '本机部门'),
         isRemote: remote,
+        isOffline: isNodeOffline(nid),
       });
     }
     for (const agent of allAgents) {
-      const nid = normalizeNodeId(agent.nodeId);
-      if (offlineRemoteNodeIds.has(nid) || byId.has(nid)) continue;
-      const remote = isRemoteNodeId(nid);
+      const nid = normalizePeerId(agent.nodeId, selfPeerId);
+      if (byId.has(nid)) continue;
+      const remote = isRemoteNode(nid, selfPeerId);
       byId.set(nid, {
         nodeId: nid,
         label: agent.nodeName?.trim() || (remote ? nid : '本机部门'),
         isRemote: remote,
+        isOffline: isNodeOffline(nid),
       });
     }
     if (byId.size === 0) {
-      byId.set(LOCAL_NODE_ID, {
-        nodeId: LOCAL_NODE_ID,
+      byId.set(selfPeerId, {
+        nodeId: selfPeerId,
         label: '本机部门',
         isRemote: false,
+        isOffline: false,
       });
     }
     return Array.from(byId.values()).sort((a, b) => {
-      if (a.nodeId === LOCAL_NODE_ID && b.nodeId !== LOCAL_NODE_ID) return -1;
-      if (a.nodeId !== LOCAL_NODE_ID && b.nodeId === LOCAL_NODE_ID) return 1;
-      if (!a.isRemote && b.isRemote) return -1;
-      if (a.isRemote && !b.isRemote) return 1;
+      const aLocal = isLocalNode(a.nodeId, selfPeerId);
+      const bLocal = isLocalNode(b.nodeId, selfPeerId);
+      if (aLocal !== bLocal) return aLocal ? -1 : 1;
+      if (a.isOffline !== b.isOffline) return a.isOffline ? 1 : -1;
       return a.label.localeCompare(b.label, 'zh-CN');
     });
-  }, [allAgents, offlineRemoteNodeIds, onlineNodes]);
+  }, [allAgents, isNodeOffline, nodes, selfPeerId]);
 
   // Reset department filter automatically when the selected remote node goes offline.
   const effectiveDeptFilter =
@@ -258,10 +244,10 @@ function TeamBoard({
     if (!externalSelectedNodeIds || externalSelectedNodeIds.length === 0) return null;
     const set = new Set<string>();
     for (const raw of externalSelectedNodeIds) {
-      set.add(normalizeNodeId(raw));
+      set.add(normalizePeerId(raw, selfPeerId));
     }
     return set.size > 0 ? set : null;
-  }, [externalSelectedNodeIds]);
+  }, [externalSelectedNodeIds, selfPeerId]);
 
   const effectiveSearchQuery = externalSearchQuery !== undefined ? externalSearchQuery : searchQuery;
   const normalizedQuery = effectiveSearchQuery.trim().toLowerCase();
@@ -272,7 +258,7 @@ function TeamBoard({
     || normalizedQuery.length > 0;
 
   const matchesFilters = (agent: AgentRecord): boolean => {
-    const nid = normalizeNodeId(agent.nodeId);
+    const nid = normalizePeerId(agent.nodeId, selfPeerId);
     if (normalizedExternalNodeSet !== null) {
       if (!normalizedExternalNodeSet.has(nid)) return false;
     } else if (!embedded && effectiveDeptFilter !== 'all' && nid !== effectiveDeptFilter) {
@@ -280,7 +266,7 @@ function TeamBoard({
     }
 
     if (!embedded && statusFilter !== 'all') {
-      const st = resolveAgentLiveStatus(agent, busySessionIds);
+      const st = isNodeOffline(nid) ? 'offline' : resolveAgentLiveStatus(agent, busySessionIds);
       if (st !== statusFilter) return false;
     }
 
@@ -351,7 +337,7 @@ function TeamBoard({
       const deptAgents = allAgents.filter(
         (agent) =>
           agent.status !== 'archived'
-          && normalizeNodeId(agent.nodeId) === dept.nodeId
+          && normalizePeerId(agent.nodeId, selfPeerId) === dept.nodeId
           && matchesFilters(agent),
       );
 
@@ -434,13 +420,14 @@ function TeamBoard({
   };
 
   const handleOpenAgentTerminal = (agent: AgentRecord) => {
-    const normalizedNode = normalizeNodeId(agent.nodeId);
+    const normalizedNode = normalizePeerId(agent.nodeId, selfPeerId);
+    if (isNodeOffline(normalizedNode)) return;
     const activeProject = (agent.projects ?? []).find(
       (proj) => proj.projectStatus !== 'archived',
     );
     const targetCwd = agent.launchCwd || agent.workspaceDir;
     const nodeRepos = getNodeSnapshot?.(normalizedNode)?.availableRepos
-      ?? (normalizedNode === normalizeNodeId(activeNodeId) ? availableRepos : []);
+      ?? (normalizedNode === normalizePeerId(activeNodeId, selfPeerId) ? availableRepos : []);
     const inferredRepo = inferRepoNameFromCwd(targetCwd, new Set(nodeRepos.map((repo) => repo.name)));
     const provider = toAgentProvider(agent.provider);
     const taskId = agent.id === '_friday' || agent.role === '总控'
@@ -474,7 +461,7 @@ function TeamBoard({
 
   const handleOpenAgentDm = (agent: AgentRecord) => {
     if (!groupChat) return;
-    const normalizedNode = normalizeNodeId(agent.nodeId);
+    const normalizedNode = normalizePeerId(agent.nodeId, selfPeerId);
     const activeProject = (agent.projects ?? []).find(
       (proj) => proj.projectStatus !== 'archived',
     );
@@ -491,32 +478,34 @@ function TeamBoard({
   };
 
   const handleOpenAgentWorkspace = (agent: AgentRecord) => {
+    const normalizedNode = normalizePeerId(agent.nodeId, selfPeerId);
+    if (isNodeOffline(normalizedNode)) return;
     const dirPath = agent.workspaceDir || agent.launchCwd;
     if (!dirPath) return;
-    const normalizedNode = normalizeNodeId(agent.nodeId);
     openRepoDrawer({
       name: `${agent.name} 工作空间`,
       path: dirPath,
-      ...(isRemoteNodeId(normalizedNode) ? { nodeId: normalizedNode } : {}),
+      ...(isRemoteNode(normalizedNode, selfPeerId) ? { nodeId: normalizedNode } : {}),
     });
   };
 
   const handleOpenAgentFile = (agent: AgentRecord, filename: AgentDocumentFilename) => {
+    const normalizedNode = normalizePeerId(agent.nodeId, selfPeerId);
+    if (isNodeOffline(normalizedNode)) return;
     const baseDir = agent.workspaceDir || agent.launchCwd;
     if (!baseDir) return;
     const filePath = joinAgentPath(baseDir, filename);
-    const normalizedNode = normalizeNodeId(agent.nodeId);
     workspaceActions.openTaskFile(filePath, normalizedNode);
   };
 
   const handleSelectProject = (projectId: string, projectNodeId: string) => {
-    setFocusedTask(projectId, normalizeNodeId(projectNodeId));
+    setFocusedTask(projectId, normalizePeerId(projectNodeId, selfPeerId));
     workspaceActions.openKanban();
   };
 
   const handleRestoreArchivedAgent = async (agent: AgentRecord) => {
-    if (!agentsCtx || restoringAgentKey) return;
-    const key = getAgentKey(agent);
+    if (!agentsCtx || restoringAgentKey || isNodeOffline(agent.nodeId)) return;
+    const key = getAgentKey(agent, selfPeerId);
     setRestoringAgentKey(key);
     try {
       await agentsCtx.updateAgent(agent.id, { status: 'active' }, agent.nodeId);
@@ -527,13 +516,13 @@ function TeamBoard({
   };
 
   const handleConfirmDeleteArchivedAgent = async () => {
-    if (!agentsCtx || !deletingTarget) return;
+    if (!agentsCtx || !deletingTarget || isNodeOffline(deletingTarget.nodeId)) return;
     setDeletingAgent(true);
     setDeleteError(null);
     const target = deletingTarget;
     try {
       await agentsCtx.deleteAgent(target.id, target.nodeId);
-      if (detailAgentKey === getAgentKey(target)) {
+      if (detailAgentKey === getAgentKey(target, selfPeerId)) {
         setDetailAgentKey(null);
       }
       setDeletingTarget(null);
@@ -547,6 +536,7 @@ function TeamBoard({
   const handleConfirmContextAction = async (action: AgentPendingConfirmAction) => {
     if (!agentsCtx) return;
     const { kind, agent } = action;
+    if (isNodeOffline(agent.nodeId)) return;
     if (kind === 'reset-session') {
       await agentsCtx.resetAgentSession(agent.id, agent.nodeId);
       return;
@@ -559,7 +549,7 @@ function TeamBoard({
       await agentsCtx.updateAgent(agent.id, { status: 'archived' }, agent.nodeId);
     }
     await agentsCtx.deleteAgent(agent.id, agent.nodeId);
-    if (detailAgentKey === getAgentKey(agent)) {
+    if (detailAgentKey === getAgentKey(agent, selfPeerId)) {
       setDetailAgentKey(null);
     }
   };
@@ -567,10 +557,10 @@ function TeamBoard({
   const contextMenuItems = useMemo(() => {
     if (!contextMenu.state) return [];
     const targetAgent = contextMenu.state.data;
-    const targetNodeId = normalizeNodeId(targetAgent.nodeId);
-    const isNodeOffline = offlineRemoteNodeIds.has(targetNodeId);
+    const targetNodeId = normalizePeerId(targetAgent.nodeId, selfPeerId);
+    const targetOffline = isNodeOffline(targetNodeId);
     return buildAgentContextMenuItems(targetAgent, {
-      isNodeOffline,
+      isNodeOffline: targetOffline,
       canStartDm: Boolean(groupChat),
       canResetSession: typeof agentsCtx?.resetAgentSession === 'function',
       onOpenTerminal: handleOpenAgentTerminal,
@@ -586,40 +576,43 @@ function TeamBoard({
       onRequestDelete: (agent) => setPendingConfirmAction({ kind: 'delete', agent }),
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [agentsCtx, contextMenu.state, groupChat, offlineRemoteNodeIds]);
+  }, [agentsCtx, contextMenu.state, groupChat, isNodeOffline, selfPeerId]);
 
   const renderAgentCard = (agent: AgentRecord, isArchivedCard = false) => {
     const pokemon = resolveAgentPokemonSpec(agent);
-    const liveStatus = resolveAgentLiveStatus(agent, busySessionIds);
+    const isAgentOffline = isNodeOffline(agent.nodeId);
+    const liveStatus = isAgentOffline ? 'offline' : resolveAgentLiveStatus(agent, busySessionIds);
     const progression = resolveAgentProgression(agent);
-    const canEvolve = !isArchivedCard && progression.availableEvolutions.length > 0;
+    const canEvolve = !isArchivedCard && !isAgentOffline && progression.availableEvolutions.length > 0;
     const provider = toAgentProvider(agent.provider);
     const providerLabel = PROVIDER_DISPLAY_LABELS[provider] ?? provider.toUpperCase();
     const archivedProjectKeys = new Set(
       (agent.archivedProjects ?? []).map(
-        (proj) => `${normalizeNodeId(proj.projectNodeId)}:${proj.projectId}`,
+        (proj) => `${normalizePeerId(proj.projectNodeId, selfPeerId)}:${proj.projectId}`,
       ),
     );
     const activeProjects = (agent.projects ?? []).filter(
       (proj) =>
         proj.projectStatus !== 'archived'
-        && !archivedProjectKeys.has(`${normalizeNodeId(proj.projectNodeId)}:${proj.projectId}`),
+        && !archivedProjectKeys.has(`${normalizePeerId(proj.projectNodeId, selfPeerId)}:${proj.projectId}`),
     );
     const isCoordinator = agent.id === '_friday' || agent.role === '总控';
     const isIdleUnassigned =
       !isArchivedCard
+      && !isAgentOffline
       && agent.status !== 'archived'
       && !isCoordinator
       && activeProjects.length === 0;
     const visibleProjects = activeProjects.slice(0, MAX_VISIBLE_PROJECTS);
     const hiddenProjectCount = Math.max(0, activeProjects.length - visibleProjects.length);
-    const cardKey = getAgentKey(agent);
+    const cardKey = getAgentKey(agent, selfPeerId);
 
     return (
       <div
         key={cardKey}
         data-testid={`team-agent-card-${agent.id}`}
         data-agent-status={liveStatus}
+        data-node-offline={isAgentOffline ? 'true' : 'false'}
         role="button"
         tabIndex={0}
         onClick={() => setDetailAgentKey(cardKey)}
@@ -631,17 +624,19 @@ function TeamBoard({
           }
         }}
         className={`group relative flex cursor-pointer flex-col gap-2.5 overflow-hidden rounded-lg border border-border/70 bg-card px-3.5 py-3 text-left transition-all hover:border-primary/45 hover:shadow-sm focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-primary/60 ${
-          isArchivedCard ? 'opacity-70 hover:opacity-100' : ''
+          isArchivedCard || isAgentOffline ? 'opacity-70 hover:opacity-95' : ''
         }`}
       >
-        {/* Top identity: full-color avatar (live dot/matrix when online) + name + Lv + 12px provider icon */}
+        {/* Top identity: full-color avatar (live dot/matrix when online; grayed when node offline) + name + Lv + 12px provider icon */}
         <div className="flex items-center justify-between gap-2">
           <div className="flex min-w-0 flex-1 items-center gap-2.5">
-            <PokemonAvatar
-              spec={pokemon}
-              size="md"
-              status={liveStatus}
-            />
+            <span className={isAgentOffline ? 'shrink-0 grayscale' : 'shrink-0'}>
+              <PokemonAvatar
+                spec={pokemon}
+                size="md"
+                status={liveStatus}
+              />
+            </span>
             <div className="flex min-w-0 flex-1 items-center gap-1.5">
               <span className="truncate text-sm font-medium text-foreground">
                 {agent.name}
@@ -666,6 +661,15 @@ function TeamBoard({
               >
                 <LLMProviderLogo provider={provider} className="h-3 w-3 shrink-0" />
               </span>
+              {isAgentOffline && (
+                <span
+                  data-testid={`team-card-offline-badge-${agent.id}`}
+                  title="所属节点当前离线，仅支持只读查看"
+                  className="shrink-0 rounded-[2px] border border-border/75 bg-muted/65 px-1 py-0.5 text-[9px] font-medium leading-none text-muted-foreground"
+                >
+                  离线只读
+                </span>
+              )}
               {isIdleUnassigned && (
                 <span
                   data-testid={`team-card-idle-badge-${agent.id}`}
@@ -713,10 +717,10 @@ function TeamBoard({
                     type="button"
                     data-testid={`team-card-restore-${agent.id}`}
                     aria-label="恢复在职"
-                    title="恢复在职"
-                    disabled={restoringAgentKey === cardKey}
+                    title={isAgentOffline ? '所属节点离线，无法恢复' : '恢复在职'}
+                    disabled={isAgentOffline || restoringAgentKey === cardKey}
                     onClick={() => void handleRestoreArchivedAgent(agent)}
-                    className="inline-flex h-6 w-6 items-center justify-center rounded text-emerald-600 transition-colors hover:bg-emerald-500/15 disabled:opacity-50 dark:text-emerald-300"
+                    className="inline-flex h-6 w-6 items-center justify-center rounded text-emerald-600 transition-colors hover:bg-emerald-500/15 disabled:cursor-not-allowed disabled:opacity-40 dark:text-emerald-300"
                   >
                     <ArchiveRestore className="h-3.5 w-3.5" />
                   </button>
@@ -724,12 +728,13 @@ function TeamBoard({
                     type="button"
                     data-testid={`team-card-delete-${agent.id}`}
                     aria-label="删除员工"
-                    title="永久删除已归档员工"
+                    title={isAgentOffline ? '所属节点离线，无法删除' : '永久删除已归档员工'}
+                    disabled={isAgentOffline}
                     onClick={() => {
                       setDeleteError(null);
                       setDeletingTarget(agent);
                     }}
-                    className="inline-flex h-6 w-6 items-center justify-center rounded text-destructive/80 transition-colors hover:bg-destructive/15 hover:text-destructive"
+                    className="inline-flex h-6 w-6 items-center justify-center rounded text-destructive/80 transition-colors hover:bg-destructive/15 hover:text-destructive disabled:cursor-not-allowed disabled:opacity-40"
                   >
                     <Trash2 className="h-3.5 w-3.5" />
                   </button>
@@ -740,9 +745,10 @@ function TeamBoard({
                     type="button"
                     data-testid={`team-card-terminal-${agent.id}`}
                     aria-label={agent.sessionId ? '打开终端会话' : '启动终端'}
-                    title={agent.sessionId ? '打开终端会话' : '启动终端'}
+                    title={isAgentOffline ? '所属节点离线，无法打开终端' : (agent.sessionId ? '打开终端会话' : '启动终端')}
+                    disabled={isAgentOffline}
                     onClick={() => handleOpenAgentTerminal(agent)}
-                    className="inline-flex h-6 w-6 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+                    className="inline-flex h-6 w-6 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:cursor-not-allowed disabled:opacity-35"
                   >
                     <Terminal className="h-3.5 w-3.5" />
                   </button>
@@ -750,8 +756,8 @@ function TeamBoard({
                     <button
                       type="button"
                       data-testid={`team-card-dm-${agent.id}`}
-                      aria-label="发起单聊"
-                      title="发起单聊"
+                      aria-label={isAgentOffline ? '查看单聊历史' : '发起单聊'}
+                      title={isAgentOffline ? '查看私聊历史（离线只读）' : '发起单聊'}
                       onClick={() => handleOpenAgentDm(agent)}
                       className="inline-flex h-6 w-6 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
                     >
@@ -1000,24 +1006,38 @@ function TeamBoard({
                 data-testid={`team-dept-section-${dept.nodeId}`}
                 className={`space-y-4 ${deptIndex > 0 ? 'border-t border-border/60 pt-6' : ''}`}
               >
-                {/* Minimalist Department Divider Header: MAC/WIN badge + name + headcount */}
+                {/* Minimalist Department Divider Header: MAC/WIN badge + name + headcount + offline pill */}
                 <div className="flex items-center gap-2">
                   <span
                     data-testid={`team-dept-node-${dept.nodeId}`}
                     className={`font-pixel shrink-0 rounded-[2px] border px-1.5 py-0.5 text-[9px] leading-none ${
-                      dept.isRemote
-                        ? 'border-amber-500/45 bg-amber-500/10 text-amber-600 dark:text-amber-300'
-                        : 'border-sky-500/40 bg-sky-500/10 text-sky-700 dark:text-sky-300'
+                      dept.isOffline
+                        ? 'border-border/75 bg-muted/75 text-muted-foreground'
+                        : dept.isRemote
+                          ? 'border-amber-500/45 bg-amber-500/10 text-amber-600 dark:text-amber-300'
+                          : 'border-sky-500/40 bg-sky-500/10 text-sky-700 dark:text-sky-300'
                     }`}
                   >
                     {formatPlatformBadge(
-                      nodes.find((n) => normalizeNodeId(n.id) === dept.nodeId)?.platform,
+                      nodes.find((n) => normalizePeerId(n.id, selfPeerId) === dept.nodeId)?.platform,
                       dept.isRemote,
                     )}
                   </span>
-                  <h2 className="truncate text-sm font-semibold text-foreground">
+                  <h2
+                    className={`truncate text-sm font-semibold ${
+                      dept.isOffline ? 'text-muted-foreground' : 'text-foreground'
+                    }`}
+                  >
                     {dept.label}
                   </h2>
+                  {dept.isOffline && (
+                    <span
+                      data-testid={`team-dept-offline-${dept.nodeId}`}
+                      className="shrink-0 rounded-[2px] border border-border/75 bg-muted/70 px-1.5 py-0.5 text-[10px] font-medium leading-none text-muted-foreground"
+                    >
+                      离线
+                    </span>
+                  )}
                   <span className="text-xs tabular-nums text-muted-foreground">
                     {dept.totalActive}
                   </span>
@@ -1153,7 +1173,7 @@ function TeamBoard({
           agent={editingAgent}
           existingRoles={allExistingRoles}
           onDeleted={(deleted) => {
-            if (detailAgentKey === getAgentKey(deleted)) {
+            if (detailAgentKey === getAgentKey(deleted, selfPeerId)) {
               setDetailAgentKey(null);
             }
           }}
