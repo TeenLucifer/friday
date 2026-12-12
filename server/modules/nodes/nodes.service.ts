@@ -682,6 +682,8 @@ export function createNodesService(options: NodesServiceOptions = {}) {
       : defaultSendPeerHandshake);
 
   const lastKnownStatus = new Map<string, 'online' | 'offline'>();
+  /** Real-time 2-hop reachability table: direct neighbor `peerId` -> Set of remote peerIds it reports as online. */
+  const neighborOnlinePeers = new Map<string, Set<string>>();
   const handshakedPeerSignature = new Map<string, { signature: string; attemptedAt: number }>();
   const urlReconcileInFlight = new Set<string>();
   let liveSyncConnectionChecker: ((peerId: string) => boolean) | null = options.hasLiveSyncConnection ?? null;
@@ -989,6 +991,96 @@ export function createNodesService(options: NodesServiceOptions = {}) {
     return lastKnownStatus.get(trimmed) === 'online' || hasLiveSyncConnection(trimmed);
   }
 
+  /** Updates the set of online neighbor peerIds reported by a directly-connected neighbor over `/ws/group-sync`. */
+  function updatePeerOnlineNeighbors(reporterPeerId: string, onlineNeighborPeerIds: readonly string[]): boolean {
+    const reporter = reporterPeerId.trim();
+    const selfId = getSelfId();
+    if (!reporter || reporter === selfId) return false;
+
+    const nextSet = new Set<string>();
+    for (const raw of onlineNeighborPeerIds) {
+      if (typeof raw !== 'string') continue;
+      const pid = raw.trim();
+      if (!pid || pid === selfId || pid === reporter || !isValidPeerId(pid)) continue;
+      nextSet.add(pid);
+    }
+
+    const prevSet = neighborOnlinePeers.get(reporter);
+    const same = Boolean(
+      prevSet
+      && prevSet.size === nextSet.size
+      && [...nextSet].every((pid) => prevSet.has(pid)),
+    );
+    if (same) return false;
+
+    if (nextSet.size === 0) {
+      neighborOnlinePeers.delete(reporter);
+    } else {
+      neighborOnlinePeers.set(reporter, nextSet);
+    }
+    return true;
+  }
+
+  function clearPeerOnlineNeighbors(reporterPeerId: string): boolean {
+    const reporter = reporterPeerId.trim();
+    if (!reporter) return false;
+    return neighborOnlinePeers.delete(reporter);
+  }
+
+  /** Lists all directly known remote peerIds currently online (1-hop). */
+  function listOnlineDirectPeerIds(): string[] {
+    const selfId = getSelfId();
+    const candidates = new Set<string>();
+    for (const node of readStore().nodes) {
+      const pid = (node.peerId || node.id || '').trim();
+      if (pid && pid !== selfId) candidates.add(pid);
+    }
+    for (const [pid, status] of lastKnownStatus.entries()) {
+      if (status === 'online' && pid && pid !== selfId) {
+        candidates.add(pid);
+      }
+    }
+    const online: string[] = [];
+    for (const pid of candidates) {
+      if (isPeerOnline(pid)) {
+        online.push(pid);
+      }
+    }
+    return online.sort();
+  }
+
+  /**
+   * Returns true if `peerId` is self, directly online (1-hop), OR reported as online by at least
+   * one currently-online direct neighbor (2-hop relay, e.g. Win <-> Mac <-> Xiaoxin).
+   */
+  function isPeerReachable(peerId: string): boolean {
+    const trimmed = peerId.trim();
+    if (!trimmed) return false;
+    if (trimmed === getSelfId()) return true;
+    if (isPeerOnline(trimmed)) return true;
+    for (const [reporterPeerId, reportedPeers] of neighborOnlinePeers.entries()) {
+      if (reportedPeers.has(trimmed) && isPeerOnline(reporterPeerId)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /** Lists all currently reachable remote peerIds (1-hop direct + active 2-hop via online neighbors). */
+  function listReachableRemotePeerIds(): string[] {
+    const selfId = getSelfId();
+    const reachable = new Set<string>(listOnlineDirectPeerIds());
+    for (const [reporterPeerId, reportedPeers] of neighborOnlinePeers.entries()) {
+      if (!isPeerOnline(reporterPeerId)) continue;
+      for (const pid of reportedPeers) {
+        if (pid && pid !== selfId) {
+          reachable.add(pid);
+        }
+      }
+    }
+    return [...reachable].sort();
+  }
+
   function onNodesChanged(listener: (nodes: StoredRemoteNode[]) => void): () => void {
     changeListeners.add(listener);
     return () => {
@@ -1039,6 +1131,9 @@ export function createNodesService(options: NodesServiceOptions = {}) {
     const resolvedId = matched?.peerId ?? matched?.id ?? trimmed;
     const previousStatus = lastKnownStatus.get(resolvedId);
     lastKnownStatus.set(resolvedId, status);
+    if (status === 'offline') {
+      neighborOnlinePeers.delete(resolvedId);
+    }
     if (previousStatus === status) {
       return false;
     }
@@ -1806,6 +1901,8 @@ export function createNodesService(options: NodesServiceOptions = {}) {
     writeStore({ ...store, nodes: nextNodes });
     lastKnownStatus.delete(target.id);
     lastKnownStatus.delete(targetPeerId);
+    neighborOnlinePeers.delete(target.id);
+    neighborOnlinePeers.delete(targetPeerId);
     handshakedPeerSignature.delete(target.id);
     handshakedPeerSignature.delete(targetPeerId);
     emitNodesChanged(nextNodes);
@@ -1891,6 +1988,11 @@ export function createNodesService(options: NodesServiceOptions = {}) {
     getLocalPlatform: () => resolveLocalPlatform(),
     isLocalPeerId,
     isPeerOnline,
+    isPeerReachable,
+    updatePeerOnlineNeighbors,
+    clearPeerOnlineNeighbors,
+    listOnlineDirectPeerIds,
+    listReachableRemotePeerIds,
     listPairedPeerIds,
     getLocalLanUrls,
     getLocalServerProtocol: () => serverProtocol,

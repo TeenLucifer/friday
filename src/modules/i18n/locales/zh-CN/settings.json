@@ -11,6 +11,7 @@
   },
   "mainTabs": {
     "appearance": "外观",
+    "nodes": "远程机器",
     "im": "飞书 IM",
     "about": "关于"
   },
@@ -32,10 +33,21 @@
         "label": "显示行号",
         "description": "在编辑器中显示行号"
       },
+      "vimMode": {
+        "label": "Vim 快捷键",
+        "description": "在源码文件编辑器中启用 Vim 键位操作。"
+      },
       "fontSize": {
         "label": "字体大小",
         "description": "编辑器字体大小（px）"
       }
+    }
+  },
+  "terminalSettings": {
+    "title": "终端",
+    "skipPermissions": {
+      "label": "Claude CLI 跳过权限确认",
+      "description": "新建 Claude Code 终端会话时自动附带 --dangerously-skip-permissions 参数。"
     }
   },
   "about": {

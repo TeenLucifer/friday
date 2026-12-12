@@ -8,7 +8,12 @@ import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/
 import { z } from 'zod';
 
 import type { AgentsService } from '@/modules/agents/agents.service.js';
-import { authenticateMcpRequest } from '@/modules/auth/index.js';
+import {
+  authenticateMcpRequest,
+  redactMcpActorTokens,
+  type AuthenticatedRequest,
+  type McpActorIdentity,
+} from '@/modules/auth/index.js';
 import { isCoordinatorAgentId } from '@/modules/group-chat/index.js';
 import type { NodesService, StoredRemoteNode } from '@/modules/nodes/index.js';
 import type { TasksService } from '@/modules/tasks/index.js';
@@ -36,7 +41,9 @@ const AGENTS_MCP_INSTRUCTIONS = [
   '- Permission redline: role deletion and Agent deletion are intentionally NOT exposed via MCP and remain restricted to manual human operation in the web UI.',
 ].join('\n');
 
-export type AgentsMcpTasksService = Pick<TasksService, 'bindTaskMember' | 'unbindTaskMember'>;
+export type AgentsMcpTasksService = Pick<TasksService, 'bindTaskMember' | 'unbindTaskMember'> & {
+  readTask?: TasksService['readTask'];
+};
 export type AgentsMcpNodesService = Pick<NodesService, 'listStoredRemoteNodes'>;
 
 export type RemoteRoleTemplateSyncItem = {
@@ -80,10 +87,10 @@ function mcpError(code: string, error: string, extra?: Record<string, unknown>) 
 
 function formatCaughtError(error: unknown, fallbackCode: string) {
   if (error instanceof AppError) {
-    return mcpError(error.code || fallbackCode, error.message);
+    return mcpError(error.code || fallbackCode, redactMcpActorTokens(error.message));
   }
   const message = error instanceof Error ? error.message : String(error);
-  return mcpError(fallbackCode, message);
+  return mcpError(fallbackCode, redactMcpActorTokens(message));
 }
 
 function summarizeRoleDescription(content: string): string {
@@ -127,8 +134,48 @@ function validateExistingRoleName(
 export function assertCoordinatorCaller(
   agentsService: AgentsService,
   callerSessionId: string | null | undefined,
+  callerActor?: McpActorIdentity | null,
 ): WorkbenchAgentDbRecord {
   const cleanSessionId = typeof callerSessionId === 'string' ? callerSessionId.trim() : '';
+  const localAgents = agentsService.repository.listAgents({ includeArchived: true });
+
+  if (callerActor) {
+    const actorRecord = localAgents.find(
+      (agent) =>
+        agent.id === callerActor.agentId
+        && agent.nodeId?.trim() === agentsService.nodeId,
+    );
+    if (cleanSessionId) {
+      const normalizedSessionId = cleanSessionId.toLowerCase();
+      const sessionOwner = localAgents.find(
+        (agent) =>
+          agent.nodeId?.trim() === agentsService.nodeId
+          && typeof agent.sessionId === 'string'
+          && agent.sessionId.trim().toLowerCase() === normalizedSessionId,
+      );
+      if (sessionOwner && sessionOwner.id !== callerActor.agentId) {
+        throw new AppError(
+          `Actor identity mismatch: token binds "${callerActor.agentId}", cannot spoof callerSessionId belonging to "${sessionOwner.id}".`,
+          { code: 'ACTOR_IDENTITY_MISMATCH', statusCode: 403 },
+        );
+      }
+    }
+    if (
+      !actorRecord
+      || actorRecord.status !== 'active'
+      || !isCoordinatorAgentId(actorRecord.id, {
+        role: actorRecord.role,
+        nodeId: actorRecord.nodeId,
+      })
+    ) {
+      throw new AppError(
+        `Coordinator permission required: actor "${callerActor.agentId}" is not an active "${COORDINATOR_ROLE_NAME}" agent.`,
+        { code: 'FORBIDDEN_COORDINATOR_ONLY', statusCode: 403 },
+      );
+    }
+    return actorRecord;
+  }
+
   if (!cleanSessionId) {
     throw new AppError(
       'Coordinator permission required: `callerSessionId` is required and must belong to an active `总控` (星期五) session.',
@@ -137,7 +184,6 @@ export function assertCoordinatorCaller(
   }
 
   const normalizedSessionId = cleanSessionId.toLowerCase();
-  const localAgents = agentsService.repository.listAgents({ includeArchived: true });
   const matched = localAgents.find((agent) => {
     if (agent.status !== 'active') return false;
     const isLocalNode = agent.nodeId?.trim() === agentsService.nodeId;
@@ -312,7 +358,10 @@ async function syncRoleTemplateToRemoteNodes(
  * `bind_project_member`, and `unbind_project_member`.
  * Role deletion and agent deletion are intentionally excluded.
  */
-export function createAgentsMcpServer(deps: AgentsMcpDependencies): McpServer {
+export function createAgentsMcpServer(
+  deps: AgentsMcpDependencies,
+  callerActor?: McpActorIdentity | null,
+): McpServer {
   const { agentsService, nodesService } = deps;
   const resolveTasksService = (): AgentsMcpTasksService | null =>
     deps.tasksService ?? deps.getTasksService?.() ?? null;
@@ -499,7 +548,7 @@ export function createAgentsMcpServer(deps: AgentsMcpDependencies): McpServer {
     },
     async (args) => {
       try {
-        assertCoordinatorCaller(agentsService, args.callerSessionId);
+        assertCoordinatorCaller(agentsService, args.callerSessionId, callerActor);
         const { template } = agentsService.createRoleTemplate({
           roleName: args.roleName,
           content: args.content,
@@ -556,7 +605,7 @@ export function createAgentsMcpServer(deps: AgentsMcpDependencies): McpServer {
     },
     async (args) => {
       try {
-        assertCoordinatorCaller(agentsService, args.callerSessionId);
+        assertCoordinatorCaller(agentsService, args.callerSessionId, callerActor);
         const { template } = agentsService.updateRoleTemplate(args.roleName, {
           content: args.content,
           sortOrder: args.sortOrder,
@@ -640,7 +689,7 @@ export function createAgentsMcpServer(deps: AgentsMcpDependencies): McpServer {
     },
     async (args) => {
       try {
-        assertCoordinatorCaller(agentsService, args.callerSessionId);
+        assertCoordinatorCaller(agentsService, args.callerSessionId, callerActor);
         const validation = validateExistingRoleName(agentsService, args.role);
         if (!validation.ok) {
           return mcpError('INVALID_AGENT_ROLE', validation.error, {
@@ -677,45 +726,117 @@ export function createAgentsMcpServer(deps: AgentsMcpDependencies): McpServer {
     },
   );
 
+  const isVerifiedActiveCoordinator = (): boolean => {
+    if (!callerActor) return false;
+    try {
+      assertCoordinatorCaller(agentsService, undefined, callerActor);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  const assertProjectAdminCaller = async (
+    tasksService: AgentsMcpTasksService,
+    taskId: string,
+  ): Promise<void> => {
+    if (!callerActor) {
+      throw new AppError('Missing FRIDAY_ACTOR_TOKEN identity.', {
+        code: 'MISSING_ACTOR_IDENTITY',
+        statusCode: 401,
+      });
+    }
+    if (isVerifiedActiveCoordinator()) {
+      return;
+    }
+    const task = tasksService.readTask ? await tasksService.readTask(taskId) : null;
+    const rootProject = task?.parentId && tasksService.readTask ? await tasksService.readTask(task.parentId) : task;
+    const candidateMembers = [...(task?.members ?? []), ...(rootProject?.members ?? [])];
+    const isProjectPm = candidateMembers.some(
+      (member) =>
+        member.agentId === callerActor.agentId
+        && (!member.agentNodeId || member.agentNodeId === callerActor.peerId || member.agentNodeId === 'local')
+        && (member.memberRole ?? '').trim().toLowerCase() === 'pm',
+    );
+    if (!isProjectPm) {
+      throw new AppError(
+        `Permission denied: actor "${callerActor.agentId}" must be an active coordinator (总控) or project PM to manage members of "${taskId}".`,
+        {
+          code: 'FORBIDDEN_PROJECT_ADMIN_ONLY',
+          statusCode: 403,
+        },
+      );
+    }
+  };
+
   mcpServer.registerTool(
     'update_agent',
     {
       title: 'Update Persistent Agent',
       description:
-        'Update a persistent Agent\'s `name`, `status` (`active` | `archived`), `avatarPokemonId`, `role` (MUST match an existing DB role from `list_agent_roles`), `provider`, `sessionId`, or `launchCwd`.',
+        'Update a persistent Agent\'s profile. Coordinators (总控) may update any agent/field; ordinary agents may only update their own non-privileged fields (`name`, `everstone`).',
       inputSchema: {
         agentId: z.string().min(1).describe('Target Agent ID.'),
         name: z.string().optional().describe('Updated Agent display name.'),
         role: z
           .string()
           .optional()
-          .describe('Updated standard role name (MUST exist in DB role templates from `list_agent_roles`).'),
+          .describe('Updated standard role name (MUST exist in DB role templates from `list_agent_roles`; coordinator-only).'),
         status: AGENT_STATUS_SCHEMA
           .optional()
-          .describe('Updated lifecycle status (`"active"` | `"archived"`).'),
+          .describe('Updated lifecycle status (`"active"` | `"archived"`; coordinator-only).'),
         avatarPokemonId: POKEDEX_ID_SCHEMA
           .optional()
-          .describe('Updated Pokédex avatar ID (1-1025). Locked once assigned.'),
+          .describe('Updated Pokédex avatar ID (1-1025). Locked once assigned (coordinator-only).'),
         everstone: z
           .boolean()
           .optional()
           .describe('Whether to equip/remove Everstone to lock the current Pokémon form.'),
         provider: AGENT_PROVIDER_SCHEMA
           .optional()
-          .describe('Updated CLI provider.'),
+          .describe('Updated CLI provider (coordinator-only).'),
         sessionId: z
           .string()
           .nullable()
           .optional()
-          .describe('Updated bound session ID (pass null to unbind).'),
+          .describe('Updated bound session ID (pass null to unbind; coordinator-only).'),
         launchCwd: z
           .string()
           .optional()
-          .describe('Updated launch working directory.'),
+          .describe('Updated launch working directory (coordinator-only).'),
       },
     },
     async (args) => {
       try {
+        if (!callerActor) {
+          throw new AppError('Missing FRIDAY_ACTOR_TOKEN identity.', {
+            code: 'MISSING_ACTOR_IDENTITY',
+            statusCode: 401,
+          });
+        }
+        const isCoord = isVerifiedActiveCoordinator();
+        if (!isCoord) {
+          const isSelf = args.agentId.trim() === callerActor.agentId;
+          const touchesPrivilegedField =
+            args.role !== undefined
+            || args.status !== undefined
+            || args.avatarPokemonId !== undefined
+            || args.provider !== undefined
+            || args.sessionId !== undefined
+            || args.launchCwd !== undefined;
+          if (!isSelf || touchesPrivilegedField) {
+            throw new AppError(
+              !isSelf
+                ? `Permission denied: actor "${callerActor.agentId}" cannot modify another agent "${args.agentId}".`
+                : `Permission denied: actor "${callerActor.agentId}" cannot modify privileged agent fields (role/status/avatarPokemonId/provider/sessionId/launchCwd).`,
+              {
+                code: 'FORBIDDEN_COORDINATOR_ONLY',
+                statusCode: 403,
+              },
+            );
+          }
+        }
+
         let validatedRole: string | undefined;
         if (args.role !== undefined) {
           const validation = validateExistingRoleName(agentsService, args.role);
@@ -760,7 +881,7 @@ export function createAgentsMcpServer(deps: AgentsMcpDependencies): McpServer {
     {
       title: 'Bind Agent to Project',
       description:
-        'Attach an existing persistent Agent to a project (`workbench_project_members`) with a member role (`pm`, `member`, `dev`, `qa`, `ops`) and automatically sync the project group chat.',
+        'Attach an existing persistent Agent to a project (`workbench_project_members`) with a member role (`pm`, `member`, `dev`, `qa`, `ops`) and automatically sync the project group chat. Restricted to coordinator (总控) or the project PM.',
       inputSchema: {
         taskId: z.string().min(1).describe('Target project/task ID.'),
         agentId: z.string().min(1).describe('Agent ID from `list_agents`.'),
@@ -777,6 +898,7 @@ export function createAgentsMcpServer(deps: AgentsMcpDependencies): McpServer {
         return mcpError('TASKS_SERVICE_UNAVAILABLE', 'Tasks service is not wired for project member binding.');
       }
       try {
+        await assertProjectAdminCaller(tasksService, args.taskId);
         const result = await tasksService.bindTaskMember(args.taskId, {
           agentId: args.agentId,
           agentNodeId: args.agentNodeId,
@@ -806,7 +928,7 @@ export function createAgentsMcpServer(deps: AgentsMcpDependencies): McpServer {
     {
       title: 'Unbind Agent from Project',
       description:
-        'Remove an Agent from a project (`workbench_project_members` soft-unbind) and automatically sync removal from the project group chat.',
+        'Remove an Agent from a project (`workbench_project_members` soft-unbind) and automatically sync removal from the project group chat. Restricted to coordinator (总控) or the project PM.',
       inputSchema: {
         taskId: z.string().min(1).describe('Target project/task ID.'),
         agentId: z.string().min(1).describe('Agent ID to remove from the project.'),
@@ -822,6 +944,7 @@ export function createAgentsMcpServer(deps: AgentsMcpDependencies): McpServer {
         return mcpError('TASKS_SERVICE_UNAVAILABLE', 'Tasks service is not wired for project member unbinding.');
       }
       try {
+        await assertProjectAdminCaller(tasksService, args.taskId);
         const result = await tasksService.unbindTaskMember(args.taskId, args.agentId, args.agentNodeId);
 
         return {
@@ -854,11 +977,28 @@ export function createAgentsMcpServer(deps: AgentsMcpDependencies): McpServer {
 export function createAgentsMcpRouter(deps: AgentsMcpDependencies): express.Router {
   const router = express.Router();
 
+  router.use((req: Request, _res: Response, next) => {
+    (req as AuthenticatedRequest).isMcpEndpoint = true;
+    next();
+  });
   router.use(authenticateMcpRequest);
+  router.use((req: Request, res: Response, next) => {
+    const actor = (req as AuthenticatedRequest).mcpActor;
+    if (!actor) {
+      res.status(401).json({
+        ok: false,
+        code: 'MISSING_ACTOR_IDENTITY',
+        error: 'Missing FRIDAY_ACTOR_TOKEN header. Unauthenticated MCP calls are not permitted.',
+      });
+      return;
+    }
+    next();
+  });
   router.use(express.json({ limit: '2mb' }));
 
   router.post('/', async (req: Request, res: Response) => {
-    const mcpServer = createAgentsMcpServer(deps);
+    const actor = (req as AuthenticatedRequest).mcpActor ?? null;
+    const mcpServer = createAgentsMcpServer(deps, actor);
     const transport = new StreamableHTTPServerTransport({
       sessionIdGenerator: undefined,
       enableJsonResponse: true,

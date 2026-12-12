@@ -162,8 +162,9 @@ describe('FRIDAY v3.0.2 Track 1 fixes (B28, B30, B33, B34, B40-B1/B2/B3)', () =>
     );
 
     // 2. resolveDmWakeTargets & resolveProjectGroupWakeTargets MUST prefer localAgents' authoritative sessionId.
+    // v3.1.0 Red Line 9: persisted `group_channels.participants_json` no longer stores `sessionId`.
     const rawStoredChannel = groupRepo.getChannelById(dmRes.channel.id)!;
-    assert.equal(rawStoredChannel.participants[1]?.sessionId, oldSessionId, 'raw SQLite still holds stale sessionId');
+    assert.equal(rawStoredChannel.participants[1]?.sessionId, undefined, 'persisted participants_json must not store sessionId');
 
     const localAgents = agentsRepo.listAgents({ nodeId: selfPeerId });
     const fakeUserMsg = {

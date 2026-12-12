@@ -48,6 +48,16 @@ import {
   USER_READER_ID,
 } from '@/modules/group-chat/channel-addressing.js';
 import {
+  assertChannelAccess,
+  assertTargetAgentNotArchived,
+  canReadChannel,
+  isAgentToAgentDmChannel,
+} from '@/modules/group-chat/channel-acl.js';
+import {
+  isDmWriteBlockedByOfflinePeer,
+  resolveDmCounterpartPeerId,
+} from '@/modules/group-chat/dm-routing-policy.js';
+import {
   getDefaultGroupAssetsDir,
   resolveGroupMessageAttachments,
 } from '@/modules/group-chat/group-chat.attachments.js';
@@ -203,9 +213,14 @@ export type SendGroupMessageInput = DmTargetInput & {
   mentions?: string[];
   needsUserAttention?: boolean;
   msgUid?: string;
+  /** Authoritative caller actor key (`user:global` or `agent:<peerId>:<agentId>`) for v3.1.0 ACL & DM routing. */
+  callerActorKey?: string;
 };
 
-export type EnsureDmChannelInput = DmTargetInput;
+export type EnsureDmChannelInput = DmTargetInput & {
+  /** Authoritative initiator actor key (`user:global` or `agent:<peerId>:<agentId>`). Defaults to `user:global`. */
+  callerActorKey?: string;
+};
 
 export type EnsureProjectGroupChannelMember = {
   agentId: string;
@@ -251,6 +266,8 @@ export type ReadGroupMessagesInput = {
   beforeCursor?: string;
   limit?: number;
   readerId?: string;
+  /** Authoritative caller actor key (`user:global` or `agent:<peerId>:<agentId>`) enforcing v3.1.0 read ACL. */
+  callerActorKey?: string;
 };
 
 export type ReadGroupMessagesResult = {
@@ -504,17 +521,24 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
   function buildAgentMetaIndex(): Map<string, AgentDisplayMeta> {
     const byKey = new Map<string, AgentDisplayMeta>();
     const selfId = getNodeId();
+    const fallbackRemoteAgents: AgentDisplayMeta[] = [];
     try {
-      for (const ag of agentsRepository.listAgents({ nodeId: selfId, includeArchived: true })) {
-        byKey.set(`${selfId}\0${ag.id}`, {
+      for (const ag of agentsRepository.listAgents({ includeArchived: true })) {
+        const agNodeId = ag.nodeId?.trim() || selfId;
+        const entry: AgentDisplayMeta = {
           id: ag.id,
-          nodeId: selfId,
+          nodeId: agNodeId,
           name: ag.name,
           role: ag.role,
           sessionId: ag.sessionId,
           avatarPokemonId: normalizeValidPokemonId(ag.avatarPokemonId),
           status: ag.status,
-        });
+        };
+        if (agNodeId === selfId) {
+          byKey.set(`${selfId}\0${ag.id}`, entry);
+        } else {
+          fallbackRemoteAgents.push(entry);
+        }
       }
     } catch {
       // Isolated tests may not initialize workbench_agents.
@@ -533,6 +557,12 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
             status: rep.status,
           });
         }
+      }
+    }
+    for (const remote of fallbackRemoteAgents) {
+      const key = `${remote.nodeId}\0${remote.id}`;
+      if (!byKey.has(key)) {
+        byKey.set(key, remote);
       }
     }
     return byKey;
@@ -793,7 +823,19 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
     return null;
   }
 
-  function isChannelOwnerOffline(channel: Pick<GroupChannelRecord, 'id' | 'kind' | 'projectNodeId'>): boolean {
+  function isChannelOwnerOffline(
+    channel: Pick<GroupChannelRecord, 'id' | 'kind' | 'projectNodeId' | 'participants'>,
+    callerActorKey: string = USER_GLOBAL_ID,
+  ): boolean {
+    if (channel.id === MAIN_GROUP_CHANNEL_ID) return false;
+    if (channel.kind === 'dm') {
+      return isDmWriteBlockedByOfflinePeer({
+        participants: channel.participants ?? [],
+        callerActorKey,
+        selfPeerId: getNodeId(),
+        isPeerReachable: isPeerOnline,
+      });
+    }
     const ownerPeerId = resolveChannelOwnerPeerId(channel);
     if (!ownerPeerId || ownerPeerId === getNodeId()) return false;
     return !isPeerOnline(ownerPeerId);
@@ -802,6 +844,7 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
   function hydrateChannelSummary(
     summary: GroupChannelSummary,
     lookup: ReadonlyMap<string, AgentDisplayMeta>,
+    readerId = USER_GLOBAL_ID,
   ): GroupChannelSummary {
     const scrubArchivedMembers = isProjectGroupChannelId(summary.id) && summary.projectStatus !== 'archived';
     const participants: GroupChannelParticipant[] = [];
@@ -842,12 +885,14 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
         lastSenderName = lastMeta.name;
       }
     }
-    const ownerOffline = isChannelOwnerOffline(summary);
+    const ownerOffline = isChannelOwnerOffline(summary, readerId);
+    const suppressOversightUnread = readerId === USER_GLOBAL_ID && isAgentToAgentDmChannel(summary);
     return {
       ...summary,
       participants,
       lastSenderName,
       ownerOffline,
+      ...(suppressOversightUnread ? { unreadCount: 0 } : {}),
     };
   }
 
@@ -883,6 +928,10 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
 
   const getUserUnreadCount = (channelId?: string): number => {
     if (channelId) {
+      const ch = repository.getChannelById(channelId);
+      if (ch && isAgentToAgentDmChannel(ch)) {
+        return 0;
+      }
       return repository.countUnread(USER_GLOBAL_ID, {
         channelId,
         excludeSenderTypes: ['user', 'system'],
@@ -895,7 +944,11 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
       includeHidden: false,
     });
     const visibleAllowed = summaries.filter(
-      (ch) => ch.projectStatus !== 'archived' && !ch.hidden && isChannelAllowedForPeerSet(ch, allowedPeerIds),
+      (ch) =>
+        ch.projectStatus !== 'archived'
+        && !ch.hidden
+        && !isAgentToAgentDmChannel(ch)
+        && isChannelAllowedForPeerSet(ch, allowedPeerIds),
     );
     const deduped = deduplicateDmChannelSummaries(visibleAllowed, lookup);
     let total = 0;
@@ -1012,6 +1065,16 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
 
   // ---- Channel Operations ----
 
+  const stripSessionIdFromParticipants = (
+    participants: GroupChannelParticipant[],
+  ): GroupChannelParticipant[] =>
+    participants.map((p) => {
+      if (!('sessionId' in p)) return p;
+      const copy = { ...p };
+      delete copy.sessionId;
+      return copy;
+    });
+
   const persistAndSyncChannel = (input: {
     id: string;
     kind: 'group' | 'dm';
@@ -1021,36 +1084,62 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
     projectId?: string | null;
     projectStatus?: WorkbenchTaskStatus | null;
     participants: GroupChannelParticipant[];
+    autoWakePausedAt?: string | null;
+    autoWakePauseReason?: string | null;
+    autoWakeResumed?: boolean;
     createdAt?: string;
     updatedAt?: string;
   }): { channel: GroupChannelRecord; created: boolean; syncOp?: SyncOpRecord } => {
     const existing = repository.getChannelById(input.id);
+    const cleanParticipants = stripSessionIdFromParticipants(input.participants);
+    const hasExplicitPauseUpdate = input.autoWakePausedAt !== undefined || input.autoWakePauseReason !== undefined;
+    const nextPausedAt = input.autoWakePausedAt !== undefined
+      ? (input.autoWakePausedAt ?? null)
+      : (existing?.autoWakePausedAt ?? null);
+    const nextPauseReason = input.autoWakePauseReason !== undefined
+      ? (input.autoWakePauseReason ?? null)
+      : (existing?.autoWakePauseReason ?? null);
     if (syncService) {
       const rev = syncService.repository.getNextChannelRev(input.id);
       const nowIso = new Date().toISOString();
+      const payload: Record<string, unknown> = {
+        id: input.id,
+        kind: input.kind,
+        title: input.title,
+        avatar: input.avatar !== undefined ? input.avatar : (existing?.avatar ?? null),
+        projectNodeId: input.projectNodeId ?? existing?.projectNodeId ?? null,
+        projectId: input.projectId ?? existing?.projectId ?? null,
+        projectStatus: input.projectStatus ?? existing?.projectStatus ?? null,
+        participants: cleanParticipants,
+        rev,
+        createdAt: input.createdAt ?? existing?.createdAt ?? nowIso,
+        updatedAt: input.updatedAt ?? nowIso,
+      };
+      // P0-4: Only include autoWakePausedAt / autoWakePauseReason on explicit pause/resume updates,
+      // never on ordinary channel upserts (which would falsely trigger circuit-breaker counter resets).
+      if (hasExplicitPauseUpdate) {
+        payload.autoWakePausedAt = nextPausedAt;
+        payload.autoWakePauseReason = nextPauseReason;
+        if (input.autoWakeResumed === true) {
+          payload.autoWakeResumed = true;
+        }
+      }
       const { op } = syncService.emitLocalOp({
         domain: 'channel',
         entityKey: input.id,
         opType: 'upsert',
-        payload: {
-          id: input.id,
-          kind: input.kind,
-          title: input.title,
-          avatar: input.avatar !== undefined ? input.avatar : (existing?.avatar ?? null),
-          projectNodeId: input.projectNodeId ?? existing?.projectNodeId ?? null,
-          projectId: input.projectId ?? existing?.projectId ?? null,
-          projectStatus: input.projectStatus ?? existing?.projectStatus ?? null,
-          participants: input.participants,
-          rev,
-          createdAt: input.createdAt ?? existing?.createdAt ?? nowIso,
-          updatedAt: input.updatedAt ?? nowIso,
-        },
+        payload,
         suppressLiveWakeup: true,
       });
       const stored = repository.getChannelById(input.id)!;
       return { channel: stored, created: !existing, syncOp: op };
     }
-    const upserted = repository.upsertChannel(input);
+    const upserted = repository.upsertChannel({
+      ...input,
+      participants: cleanParticipants,
+      autoWakePausedAt: nextPausedAt,
+      autoWakePauseReason: nextPauseReason,
+    });
     return { channel: upserted.channel, created: upserted.created };
   };
 
@@ -1096,11 +1185,44 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
     );
   };
 
+  const buildInitiatorParticipant = (
+    initiatorKey: string,
+    selfId: string,
+    lookup: ReadonlyMap<string, AgentDisplayMeta>,
+  ): GroupChannelParticipant => {
+    if (initiatorKey === USER_GLOBAL_ID) {
+      return {
+        key: USER_GLOBAL_ID,
+        kind: 'user',
+        nodeId: selfId,
+        label: getUserDisplayName(),
+      };
+    }
+    const parsed = parseCanonicalAgentKey(initiatorKey);
+    const peerId = parsed?.peerId || selfId;
+    const agentId = parsed?.agentId || initiatorKey;
+    const meta = resolveAgentMeta(lookup, peerId, agentId, null);
+    const kind: GroupChannelParticipantKind = isCoordinatorAgentId(agentId, { role: meta?.role })
+      ? 'owner'
+      : 'task';
+    return {
+      key: initiatorKey,
+      kind,
+      nodeId: peerId,
+      nodeName: resolveNodeDisplayName(peerId),
+      taskId: kind === 'owner' ? OWNER_TASK_ID : agentId,
+      agentId: meta?.id || agentId,
+      avatarPokemonId: meta?.avatarPokemonId ?? null,
+      label: meta?.name || agentId,
+    };
+  };
+
   const ensureDmChannel = async (
     input: EnsureDmChannelInput,
   ): Promise<{ channel: GroupChannelSummary; created: boolean; syncOp?: SyncOpRecord }> => {
     const selfId = getNodeId();
     const lookup = buildAgentMetaIndex();
+    const initiatorKey = input.callerActorKey?.trim() || USER_GLOBAL_ID;
 
     if (input.toNodeId !== undefined && input.toNodeId !== null) {
       assertValidDmPeerId(input.toNodeId);
@@ -1119,84 +1241,131 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
       );
     }
 
-    let targetPeerId = input.toNodeId?.trim() || selfId;
-    let targetAgentId = input.toAgentId?.trim() || '';
-    let targetTaskId = input.toTaskId?.trim() || '';
-    let targetSessionId = input.toSessionId?.trim() || '';
+    const rawToMemberId = input.toMemberId?.trim() || '';
+    const isTargetingBoss = rawToMemberId === USER_GLOBAL_ID;
 
-    if (input.toMemberId?.trim()) {
-      const parsedAgent = parseCanonicalAgentKey(input.toMemberId.trim());
-      if (parsedAgent) {
-        targetPeerId = parsedAgent.peerId;
-        targetAgentId = parsedAgent.agentId;
-      } else {
-        const parsedMember = parseGroupMemberIdTarget(input.toMemberId.trim());
-        if (parsedMember) {
-          targetPeerId = parsedMember.nodeId;
-          targetTaskId = parsedMember.taskId;
-          if (parsedMember.sessionId) targetSessionId = parsedMember.sessionId;
-        }
-      }
-    }
+    let effectiveKey = '';
+    let targetParticipant: GroupChannelParticipant | null = null;
 
-    targetPeerId = assertValidDmPeerId(targetPeerId);
-
-    if (!targetAgentId && targetTaskId) {
-      // Resolve local/replicated agent matching taskId or sessionId.
-      for (const meta of lookup.values()) {
-        if (meta.nodeId !== targetPeerId) continue;
-        if (targetSessionId && meta.sessionId?.toLowerCase() === targetSessionId.toLowerCase()) {
-          targetAgentId = meta.id;
-          break;
-        }
-        if (meta.id === targetTaskId || (targetTaskId === OWNER_TASK_ID && isCoordinatorAgentId(meta.id, { role: meta.role }))) {
-          targetAgentId = meta.id;
-          break;
-        }
-      }
-    }
-
-    const effectiveKey = targetAgentId
-      ? buildAgentParticipantKey(targetPeerId, targetAgentId)
-      : targetSessionId && targetTaskId
-        ? buildSessionParticipantKey(targetPeerId, targetTaskId, targetSessionId)
-        : targetTaskId
-          ? buildTaskParticipantKey(targetPeerId, targetTaskId)
-          : '';
-
-    if (!effectiveKey) {
-      throw new AppError('DM target (toAgentId, toMemberId, or toTaskId) is required', {
-        code: 'INVALID_DM_TARGET',
-        statusCode: 400,
-      });
-    }
-
-    const meta = resolveAgentMeta(lookup, targetPeerId, targetAgentId || targetTaskId, targetSessionId);
-    const targetKind: GroupChannelParticipantKind = isCoordinatorAgentId(targetAgentId || targetTaskId, { role: meta?.role })
-      ? 'owner'
-      : 'task';
-    const targetLabel = meta?.name || targetAgentId || targetTaskId || effectiveKey;
-    const channelId = buildDmChannelId(USER_GLOBAL_ID, effectiveKey);
-
-    const participants: GroupChannelParticipant[] = [
-      {
+    if (isTargetingBoss) {
+      effectiveKey = USER_GLOBAL_ID;
+      targetParticipant = {
         key: USER_GLOBAL_ID,
         kind: 'user',
         nodeId: selfId,
         label: getUserDisplayName(),
-      },
-      {
+      };
+    } else {
+      let targetPeerId = input.toNodeId?.trim() || selfId;
+      let targetAgentId = input.toAgentId?.trim() || '';
+      let targetTaskId = input.toTaskId?.trim() || '';
+      let targetSessionId = input.toSessionId?.trim() || '';
+
+      if (rawToMemberId) {
+        const parsedAgent = parseCanonicalAgentKey(rawToMemberId);
+        if (parsedAgent) {
+          targetPeerId = parsedAgent.peerId;
+          targetAgentId = parsedAgent.agentId;
+        } else {
+          const parsedMember = parseGroupMemberIdTarget(rawToMemberId);
+          if (parsedMember) {
+            targetPeerId = parsedMember.nodeId;
+            targetTaskId = parsedMember.taskId;
+            if (parsedMember.sessionId) targetSessionId = parsedMember.sessionId;
+          }
+        }
+      }
+
+      targetPeerId = assertValidDmPeerId(targetPeerId);
+
+      if (!targetAgentId && targetTaskId) {
+        for (const meta of lookup.values()) {
+          if (meta.nodeId !== targetPeerId) continue;
+          if (targetSessionId && meta.sessionId?.toLowerCase() === targetSessionId.toLowerCase()) {
+            targetAgentId = meta.id;
+            break;
+          }
+          if (meta.id === targetTaskId || (targetTaskId === OWNER_TASK_ID && isCoordinatorAgentId(meta.id, { role: meta.role }))) {
+            targetAgentId = meta.id;
+            break;
+          }
+        }
+      }
+
+      effectiveKey = targetAgentId
+        ? buildAgentParticipantKey(targetPeerId, targetAgentId)
+        : targetSessionId && targetTaskId
+          ? buildSessionParticipantKey(targetPeerId, targetTaskId, targetSessionId)
+          : targetTaskId
+            ? buildTaskParticipantKey(targetPeerId, targetTaskId)
+            : '';
+
+      if (!effectiveKey) {
+        throw new AppError('DM target (toAgentId, toMemberId, or toTaskId) is required', {
+          code: 'INVALID_DM_TARGET',
+          statusCode: 400,
+        });
+      }
+
+      const meta = resolveAgentMeta(lookup, targetPeerId, targetAgentId || targetTaskId, targetSessionId);
+      const targetLabel = meta?.name || targetAgentId || targetTaskId || effectiveKey;
+      // v3.1.0 Red Line 6: Hard-block DM creation to archived/retired local or replicated agents.
+      assertTargetAgentNotArchived(meta?.status, targetLabel);
+
+      const targetKind: GroupChannelParticipantKind = isCoordinatorAgentId(targetAgentId || targetTaskId, { role: meta?.role })
+        ? 'owner'
+        : 'task';
+      targetParticipant = {
         key: effectiveKey,
         kind: targetKind,
         nodeId: targetPeerId,
         nodeName: resolveNodeDisplayName(targetPeerId),
         taskId: targetKind === 'owner' ? OWNER_TASK_ID : (targetTaskId || targetAgentId || null),
         agentId: targetAgentId || meta?.id || null,
-        sessionId: meta?.sessionId || targetSessionId || null,
         avatarPokemonId: meta?.avatarPokemonId ?? null,
         label: targetLabel,
-      },
-    ];
+      };
+    }
+
+    const extractNormalizedDmEntity = (
+      rawKey: string,
+      participant?: GroupChannelParticipant,
+    ): { peerId: string; entityId: string } | null => {
+      const trimmed = rawKey.trim();
+      if (!trimmed || trimmed === USER_GLOBAL_ID) return null;
+      const parsedAgent = parseCanonicalAgentKey(trimmed);
+      if (parsedAgent) {
+        return { peerId: parsedAgent.peerId.toLowerCase(), entityId: parsedAgent.agentId.toLowerCase() };
+      }
+      if (trimmed.startsWith('session:') || trimmed.startsWith('task:')) {
+        const parts = trimmed.split(':');
+        if (parts.length >= 3 && parts[1] && parts[2]) {
+          return { peerId: parts[1].toLowerCase(), entityId: parts[2].toLowerCase() };
+        }
+      }
+      const pNode = participant?.nodeId?.trim();
+      const pEntity = participant?.agentId?.trim() || participant?.taskId?.trim();
+      if (pNode && pEntity) {
+        return { peerId: pNode.toLowerCase(), entityId: pEntity.toLowerCase() };
+      }
+      return null;
+    };
+
+    const initiatorParticipant = buildInitiatorParticipant(initiatorKey, selfId, lookup);
+    const normInit = extractNormalizedDmEntity(initiatorKey, initiatorParticipant);
+    const normTarget = extractNormalizedDmEntity(effectiveKey, targetParticipant);
+    const isSelfDm =
+      initiatorKey === effectiveKey
+      || (normInit !== null && normTarget !== null && normInit.peerId === normTarget.peerId && normInit.entityId === normTarget.entityId);
+    if (isSelfDm) {
+      throw new AppError('Cannot create a direct message channel with yourself.', {
+        code: 'SELF_DM_NOT_ALLOWED',
+        statusCode: 400,
+      });
+    }
+
+    const channelId = buildDmChannelId(initiatorKey, effectiveKey);
+    const participants: GroupChannelParticipant[] = [initiatorParticipant, targetParticipant];
 
     const res = persistAndSyncChannel({
       id: channelId,
@@ -1204,15 +1373,18 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
       title: formatDmChannelTitle(participants),
       participants,
     });
-    const rawSummary = repository.getChannelSummary(res.channel.id, USER_GLOBAL_ID)!;
-    const summary = hydrateChannelSummary(rawSummary, lookup);
+    const rawCallerSummary = repository.getChannelSummary(res.channel.id, initiatorKey)!;
+    const summaryForCaller = hydrateChannelSummary(rawCallerSummary, lookup, initiatorKey);
+    const summaryForBoss = initiatorKey === USER_GLOBAL_ID
+      ? summaryForCaller
+      : hydrateChannelSummary(repository.getChannelSummary(res.channel.id, USER_GLOBAL_ID)!, lookup, USER_GLOBAL_ID);
     broadcastWsFrame({
       type: 'group_chat.channel',
-      channel: summary,
+      channel: summaryForBoss,
       totalUnreadCount: getUserUnreadCount(),
     });
     return {
-      channel: summary,
+      channel: summaryForCaller,
       created: res.created,
       ...(res.syncOp ? { syncOp: res.syncOp } : {}),
     };
@@ -1253,7 +1425,6 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
         nodeName: resolveNodeDisplayName(memberNodeId),
         taskId: isCoord ? OWNER_TASK_ID : (member.taskId ?? agentId),
         agentId,
-        sessionId: member.sessionId ?? meta?.sessionId ?? null,
         memberRole: member.memberRole ?? 'member',
         avatarPokemonId: normalizeValidPokemonId(member.avatarPokemonId) ?? meta?.avatarPokemonId ?? null,
         label: member.name?.trim() || meta?.name || agentId,
@@ -1397,10 +1568,113 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
       .map((ch) => hydrateChannelSummary(ch, lookup));
     const channels = deduplicateDmChannelSummaries(hydrated, lookup);
     const totalUnreadCount = channels.reduce(
-      (sum, ch) => (ch.projectStatus === 'archived' || ch.hidden ? sum : sum + ch.unreadCount),
+      (sum, ch) =>
+        ch.projectStatus === 'archived' || ch.hidden || isAgentToAgentDmChannel(ch)
+          ? sum
+          : sum + ch.unreadCount,
       0,
     );
     return { channels, totalUnreadCount };
+  };
+
+  /**
+   * Lists ONLY channels visible to `actorKey` under FRIDAY v3.1.0 ACL (`canReadChannel`),
+   * computing each channel's `unreadCount` strictly against `readerId = actorKey`.
+   */
+  const listChannelsForActor = (actorKey: string): { channels: GroupChannelSummary[]; totalUnreadCount: number } => {
+    const cleanActor = actorKey.trim();
+    const lookup = buildAgentMetaIndex();
+    const allowedPeerIds = getAllowedPeerIds();
+    // P2: Boss's personal sidebar `hidden` state must NOT hide channels from agents.
+    const rawSummaries = repository.listChannelsWithSummaries(cleanActor, {
+      allowedPeerIds,
+      includeHidden: cleanActor !== USER_GLOBAL_ID,
+    });
+    const hydrated = rawSummaries
+      .filter((ch) => isChannelAllowedForPeerSet(ch, allowedPeerIds) && canReadChannel(cleanActor, ch))
+      .map((ch) => hydrateChannelSummary(ch, lookup, cleanActor));
+    const channels = deduplicateDmChannelSummaries(hydrated, lookup);
+    const totalUnreadCount = channels.reduce(
+      (sum, ch) =>
+        ch.projectStatus === 'archived'
+        || (cleanActor === USER_GLOBAL_ID && (ch.hidden || isAgentToAgentDmChannel(ch)))
+          ? sum
+          : sum + ch.unreadCount,
+      0,
+    );
+    return { channels, totalUnreadCount };
+  };
+
+  const setChannelAutoWakePause = (
+    channelId: string,
+    pausedAt: string | null,
+    reason: string | null,
+  ): { channel: GroupChannelSummary; syncOp?: SyncOpRecord } => {
+    const existing = repository.getChannelById(channelId);
+    if (!existing) {
+      throw new AppError(`Channel "${channelId}" not found`, { code: 'CHANNEL_NOT_FOUND', statusCode: 404 });
+    }
+    const cleanPausedAt = pausedAt?.trim() || null;
+    const cleanReason = cleanPausedAt ? (reason?.trim() || null) : null;
+    const res = persistAndSyncChannel({
+      id: existing.id,
+      kind: existing.kind,
+      title: existing.title,
+      avatar: existing.avatar,
+      projectNodeId: existing.projectNodeId,
+      projectId: existing.projectId,
+      projectStatus: existing.projectStatus,
+      participants: existing.participants,
+      autoWakePausedAt: cleanPausedAt,
+      autoWakePauseReason: cleanReason,
+      ...(cleanPausedAt === null ? { autoWakeResumed: true } : {}),
+    });
+    const lookup = buildAgentMetaIndex();
+    const rawSummary = repository.getChannelSummary(res.channel.id, USER_GLOBAL_ID)!;
+    const summary = hydrateChannelSummary(rawSummary, lookup);
+    broadcastWsFrame({
+      type: 'group_chat.channel',
+      channel: summary,
+      totalUnreadCount: getUserUnreadCount(),
+    });
+    return {
+      channel: summary,
+      ...(res.syncOp ? { syncOp: res.syncOp } : {}),
+    };
+  };
+
+  /** Lists archived local & replicated agents so `list_group_members` MCP can expose `archived` flags cleanly. */
+  const listArchivedAgentsMeta = (): Array<{
+    agentId: string;
+    nodeId: string;
+    nodeName: string;
+    name: string;
+    role: string;
+    avatarPokemonId: number | null;
+  }> => {
+    const lookup = buildAgentMetaIndex();
+    const allowedPeerIds = getAllowedPeerIds();
+    const archived: Array<{
+      agentId: string;
+      nodeId: string;
+      nodeName: string;
+      name: string;
+      role: string;
+      avatarPokemonId: number | null;
+    }> = [];
+    for (const meta of lookup.values()) {
+      if (meta.status !== 'archived') continue;
+      if (!allowedPeerIds.has(meta.nodeId)) continue;
+      archived.push({
+        agentId: meta.id,
+        nodeId: meta.nodeId,
+        nodeName: resolveNodeDisplayName(meta.nodeId),
+        name: meta.name,
+        role: meta.role,
+        avatarPokemonId: meta.avatarPokemonId,
+      });
+    }
+    return archived;
   };
 
   const listActiveLocalProjectChannels = async (): Promise<GroupChannelSummary[]> => {
@@ -1417,8 +1691,24 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
 
   const readMessages = (input: ReadGroupMessagesInput = {}): ReadGroupMessagesResult => {
     const channelId = input.channelId?.trim() || MAIN_GROUP_CHANNEL_ID;
-    const readerId = input.readerId?.trim() || USER_GLOBAL_ID;
+    const callerActorKey = input.callerActorKey?.trim() || '';
+    const readerId = callerActorKey || input.readerId?.trim() || USER_GLOBAL_ID;
     const lookup = buildAgentMetaIndex();
+
+    // v3.1.0 ACL: Enforce strict channel read permission whenever callerActorKey is bound (all MCP calls).
+    if (callerActorKey && channelId !== MAIN_GROUP_CHANNEL_ID) {
+      const channelRecord = repository.getChannelById(channelId);
+      const aclTarget = channelRecord ?? {
+        id: channelId,
+        kind: (channelId.startsWith('dm:') ? 'dm' : 'group') as 'dm' | 'group',
+        participants: [],
+      };
+      assertChannelAccess({
+        actorKey: callerActorKey,
+        channel: aclTarget,
+        action: 'read',
+      });
+    }
 
     const listed = repository.listMessages({
       channelId,
@@ -1439,7 +1729,9 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
       channelId,
       excludeSenderTypes: readerId === USER_GLOBAL_ID ? ['user', 'system'] : [],
     });
-    const totalUnreadCount = getUserUnreadCount();
+    const totalUnreadCount = callerActorKey && callerActorKey !== USER_GLOBAL_ID
+      ? listChannelsForActor(callerActorKey).totalUnreadCount
+      : getUserUnreadCount();
 
     return {
       channelId,
@@ -1468,6 +1760,23 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
   } => {
     const channelId = input.channelId?.trim() || MAIN_GROUP_CHANNEL_ID;
     const readerId = input.readerId?.trim() || USER_GLOBAL_ID;
+
+    // v3.1.0 Red Line 8: Boss read-only oversight on agent-to-agent DMs never mutates read cursors.
+    if (readerId === USER_GLOBAL_ID && channelId !== MAIN_GROUP_CHANNEL_ID) {
+      const existingChannel = repository.getChannelById(channelId);
+      if (existingChannel && isAgentToAgentDmChannel(existingChannel)) {
+        const cursor = repository.getCursor(readerId, channelId);
+        const totalUnreadCount = getUserUnreadCount();
+        return {
+          channelId,
+          cursor,
+          unreadCount: totalUnreadCount,
+          channelUnreadCount: 0,
+          totalUnreadCount,
+        };
+      }
+    }
+
     const targetSortKey = input.lastReadSortKey?.trim() || repository.getLatestSortKey(channelId);
 
     let syncOp: SyncOpRecord | undefined;
@@ -1545,17 +1854,37 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
       );
     }
 
+    const explicitCallerActorKey = input.callerActorKey?.trim() || '';
+    const isSystemSender = input.senderType === 'system';
+    const resolveFallbackWriteActorKey = (): string => {
+      if (explicitCallerActorKey) return explicitCallerActorKey;
+      if (input.senderType === 'user') return USER_GLOBAL_ID;
+      if (isSystemSender) return '';
+      const candidateNodeId = input.nodeId?.trim() || getNodeId();
+      const lookupForActor = buildAgentMetaIndex();
+      const meta = resolveAgentMeta(lookupForActor, candidateNodeId, input.agentId ?? input.taskId, input.sessionId);
+      const resolvedId = input.agentId?.trim() || meta?.id || input.taskId?.trim() || '';
+      if (resolvedId) {
+        return buildAgentParticipantKey(candidateNodeId, resolvedId);
+      }
+      // P0-5: Never leave non-system write actor empty (would bypass assertChannelAccess).
+      return 'anonymous:unverified';
+    };
+    const effectiveWriteActorKey = resolveFallbackWriteActorKey();
+
     // 2. Resolve or create target channel.
     //    Check offline target peer BEFORE persisting/broadcasting a new DM channel!
     let channelId = input.channelId?.trim() || '';
     if (!channelId && (input.toAgentId || input.toMemberId || input.toTaskId)) {
+      const initiatorKey = effectiveWriteActorKey || USER_GLOBAL_ID;
       let targetPeerId = input.toNodeId?.trim() || '';
-      if (!targetPeerId && input.toMemberId?.trim()) {
-        const parsedAgent = parseCanonicalAgentKey(input.toMemberId.trim());
+      const rawToMember = input.toMemberId?.trim() || '';
+      if (!targetPeerId && rawToMember && rawToMember !== USER_GLOBAL_ID) {
+        const parsedAgent = parseCanonicalAgentKey(rawToMember);
         if (parsedAgent) {
           targetPeerId = parsedAgent.peerId;
         } else {
-          const parsedMember = parseGroupMemberIdTarget(input.toMemberId.trim());
+          const parsedMember = parseGroupMemberIdTarget(rawToMember);
           if (parsedMember) {
             targetPeerId = parsedMember.nodeId;
           }
@@ -1573,6 +1902,7 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
         toTaskId: input.toTaskId,
         toNodeId: input.toNodeId,
         toSessionId: input.toSessionId,
+        callerActorKey: initiatorKey,
       });
       channelId = dm.channel.id;
     }
@@ -1584,7 +1914,38 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
     }
     const channel = repository.getChannelById(channelId);
     if (!channel) {
+      // If an authenticated agent tries to write to an unknown non-main channel ID, enforce ACL denial cleanly.
+      if (explicitCallerActorKey && explicitCallerActorKey !== USER_GLOBAL_ID && channelId !== MAIN_GROUP_CHANNEL_ID) {
+        const synthetic = {
+          id: channelId,
+          kind: (channelId.startsWith('dm:') ? 'dm' : 'group') as 'dm' | 'group',
+          participants: [],
+        };
+        assertChannelAccess({ actorKey: explicitCallerActorKey, channel: synthetic, action: 'write' });
+      }
       throw new AppError(`Channel "${channelId}" not found`, { code: 'CHANNEL_NOT_FOUND', statusCode: 404 });
+    }
+
+    // 2.5. v3.1.0 Unified ACL enforcement (P0-5: never skip for non-system writes).
+    if (!isSystemSender) {
+      assertChannelAccess({
+        actorKey: effectiveWriteActorKey,
+        channel,
+        action: 'write',
+      });
+    }
+
+    // 2.6. v3.1.0 Red Line 6: Hard-block DM sends to archived/retired counterpart agents.
+    if (channel.kind === 'dm') {
+      const dmLookup = buildAgentMetaIndex();
+      const senderActorKey = effectiveWriteActorKey || USER_GLOBAL_ID;
+      for (const participant of channel.participants) {
+        if (participant.kind === 'user' || participant.key === USER_GLOBAL_ID) continue;
+        if (participant.key === senderActorKey) continue;
+        const pAgentId = participant.agentId?.trim() || parseCanonicalAgentKey(participant.key)?.agentId || participant.taskId;
+        const pMeta = resolveAgentMeta(dmLookup, participant.nodeId, pAgentId, participant.sessionId);
+        assertTargetAgentNotArchived(pMeta?.status, pMeta?.name || participant.label || pAgentId);
+      }
     }
 
     // 3. Reject writes to archived project channels (live send only — sync_batch replay never calls sendMessage).
@@ -1595,12 +1956,23 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
       });
     }
 
-    // 4. Offline write guard (Red Line #7): reject writes to offline-owned DM or project channels with OWNER_NODE_OFFLINE.
-    if (isChannelOwnerOffline(channel)) {
-      throw new AppError('Owner node is offline (read-only)', {
-        code: OWNER_NODE_OFFLINE_CODE,
-        statusCode: 403,
-      });
+    // 4. Offline write guard (Red Line #7 & #10): reject writes to offline-owned DM or project channels with OWNER_NODE_OFFLINE.
+    const offlineCheckActorKey =
+      effectiveWriteActorKey
+      || (input.agentId?.trim() ? buildAgentParticipantKey(input.nodeId?.trim() || getNodeId(), input.agentId.trim()) : USER_GLOBAL_ID);
+    if (isChannelOwnerOffline(channel, offlineCheckActorKey)) {
+      const counterpartPeerId = channel.kind === 'dm'
+        ? resolveDmCounterpartPeerId(channel.participants, offlineCheckActorKey)
+        : resolveChannelOwnerPeerId(channel);
+      throw new AppError(
+        counterpartPeerId
+          ? `Owner node "${counterpartPeerId}" is offline (read-only)`
+          : 'Owner node is offline (read-only)',
+        {
+          code: OWNER_NODE_OFFLINE_CODE,
+          statusCode: 403,
+        },
+      );
     }
 
     // 5. Partition offline remote mentions on Main Group / local-owned Project Groups (send normally, skip waking offline peers).
@@ -1674,9 +2046,13 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
     const existingMsg = repository.getMessageByUid(msgUid);
     if (existingMsg) {
       const hydrated = hydrateMessage(existingMsg, lookup);
-      const rawSummary = repository.getChannelSummary(channelId, USER_GLOBAL_ID)!;
-      const summary = hydrateChannelSummary(rawSummary, lookup);
-      const totalUnreadCount = getUserUnreadCount();
+      const isAgentCaller = Boolean(explicitCallerActorKey && explicitCallerActorKey !== USER_GLOBAL_ID);
+      const readerForCaller = isAgentCaller ? explicitCallerActorKey : USER_GLOBAL_ID;
+      const rawSummary = repository.getChannelSummary(channelId, readerForCaller)!;
+      const summary = hydrateChannelSummary(rawSummary, lookup, readerForCaller);
+      const totalUnreadCount = isAgentCaller
+        ? listChannelsForActor(explicitCallerActorKey).totalUnreadCount
+        : getUserUnreadCount();
       return {
         channelId,
         channel: summary,
@@ -1761,24 +2137,26 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
       stored = inserted.message;
     }
 
-    // Advance user:global read cursor when human user sends a message.
+    // Advance sender's own read cursor when sending a message (boss or authenticated agent).
     if (senderType === 'user') {
       markRead({ channelId, readerId: USER_GLOBAL_ID, lastReadSortKey: stored.sortKey });
+    } else if (effectiveWriteActorKey && effectiveWriteActorKey !== USER_GLOBAL_ID) {
+      markRead({ channelId, readerId: effectiveWriteActorKey, lastReadSortKey: stored.sortKey });
     }
 
     const hydratedMessage = hydrateMessage(stored, lookup);
-    const rawSummary = repository.getChannelSummary(channelId, USER_GLOBAL_ID)!;
-    const channelSummary = hydrateChannelSummary(rawSummary, lookup);
-    const totalUnreadCount = getUserUnreadCount();
+    const rawBossSummary = repository.getChannelSummary(channelId, USER_GLOBAL_ID)!;
+    const bossChannelSummary = hydrateChannelSummary(rawBossSummary, lookup, USER_GLOBAL_ID);
+    const bossTotalUnreadCount = getUserUnreadCount();
 
     broadcastWsFrame({
       type: 'group_chat.message',
       channelId,
-      channel: channelSummary,
+      channel: bossChannelSummary,
       message: hydratedMessage,
-      unreadCount: totalUnreadCount,
-      channelUnreadCount: channelSummary.unreadCount,
-      totalUnreadCount,
+      unreadCount: bossTotalUnreadCount,
+      channelUnreadCount: bossChannelSummary.unreadCount,
+      totalUnreadCount: bossTotalUnreadCount,
       ...(skippedOfflineMentions.length > 0 ? { skippedOfflineMentions } : {}),
     });
 
@@ -1801,14 +2179,27 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
       }
     }
 
+    // P2: Never leak boss (user:global) unread counts in responses returned to agent callers.
+    const isAgentCaller = Boolean(explicitCallerActorKey && explicitCallerActorKey !== USER_GLOBAL_ID);
+    const callerChannelSummary = isAgentCaller
+      ? hydrateChannelSummary(
+          repository.getChannelSummary(channelId, explicitCallerActorKey)!,
+          lookup,
+          explicitCallerActorKey,
+        )
+      : bossChannelSummary;
+    const callerTotalUnreadCount = isAgentCaller
+      ? listChannelsForActor(explicitCallerActorKey).totalUnreadCount
+      : bossTotalUnreadCount;
+
     return {
       channelId,
-      channel: channelSummary,
+      channel: callerChannelSummary,
       message: hydratedMessage,
       deduplicated: false,
-      unreadCount: totalUnreadCount,
-      channelUnreadCount: channelSummary.unreadCount,
-      totalUnreadCount,
+      unreadCount: callerTotalUnreadCount,
+      channelUnreadCount: callerChannelSummary.unreadCount,
+      totalUnreadCount: callerTotalUnreadCount,
       notification,
       skippedOfflineMentions,
       ...(syncOp ? { syncOp } : {}),
@@ -1990,12 +2381,15 @@ export function createGroupChatService(dependencies: GroupChatServiceDependencie
     isSelfNodeId,
     isPeerOnline,
     listChannels,
+    listChannelsForActor,
+    listArchivedAgentsMeta,
     listActiveLocalProjectChannels,
     ensureDmChannel,
     ensureProjectGroupChannel,
     syncProjectGroupChannel,
     updateProjectChannelAvatar,
     setChannelHidden,
+    setChannelAutoWakePause,
     readMessages,
     hydrateMessages,
     waitForMessageBlobsReady,

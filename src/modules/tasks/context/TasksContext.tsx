@@ -260,7 +260,7 @@ function readStoredTaskId(): string | null {
  */
 export function TasksProvider({ children }: { children: ReactNode }) {
   const { subscribe } = useWebSocket();
-  const { selfPeerId, nodes = [], activeNodeId, activeNode } = useNodes();
+  const { selfPeerId, nodes = [], mirroredNodes = [], activeNodeId, activeNode, registerMirroredNodes } = useNodes();
 
   const [snapshotsByNode, setSnapshotsByNode] = useState<Record<string, NodeTaskSnapshot>>({});
   const [selectedTaskId, setSelectedTaskIdState] = useState<string | null>(readStoredTaskId);
@@ -272,6 +272,7 @@ export function TasksProvider({ children }: { children: ReactNode }) {
   const actionsRef = useRef<TaskWorkspaceActions>(DEFAULT_ACTIONS);
   const selfPeerIdRef = useRef(selfPeerId);
   const nodesRef = useRef(nodes);
+  const registerMirroredNodesRef = useRef(registerMirroredNodes);
   const snapshotsRef = useRef(snapshotsByNode);
   const activeNodeIdRef = useRef(activeNodeId);
   const focusedNodeIdRef = useRef(focusedNodeId);
@@ -286,6 +287,10 @@ export function TasksProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     nodesRef.current = nodes;
   }, [nodes]);
+
+  useEffect(() => {
+    registerMirroredNodesRef.current = registerMirroredNodes;
+  }, [registerMirroredNodes]);
 
   useEffect(() => {
     snapshotsRef.current = snapshotsByNode;
@@ -447,6 +452,8 @@ export function TasksProvider({ children }: { children: ReactNode }) {
         }
       }
 
+      const discoveredMirroredNodes = new Map<string, string>();
+
       for (const rawTask of payload.tasks ?? []) {
         const ownerId = normalizePeerId(rawTask.nodeId, currentSelfId);
         const normalized = normalizeWorkbenchTask(rawTask, ownerId);
@@ -456,6 +463,26 @@ export function TasksProvider({ children }: { children: ReactNode }) {
         } else {
           grouped.set(ownerId, [normalized]);
         }
+        const rawNodeName = (rawTask as WorkbenchTask & { nodeName?: string }).nodeName?.trim();
+        if (
+          ownerId
+          && !isLocalNode(ownerId, currentSelfId)
+          && !nodesRef.current.some((node) => node.id === ownerId)
+        ) {
+          if (!discoveredMirroredNodes.has(ownerId) || rawNodeName) {
+            discoveredMirroredNodes.set(ownerId, rawNodeName || discoveredMirroredNodes.get(ownerId) || ownerId);
+          }
+        }
+      }
+
+      if (discoveredMirroredNodes.size > 0) {
+        registerMirroredNodesRef.current?.(
+          Array.from(discoveredMirroredNodes.entries()).map(([id, displayName]) => ({
+            id,
+            displayName,
+            status: 'offline',
+          })),
+        );
       }
 
       const nodeStatusById = new Map(nodesRef.current.map((node) => [node.id, node]));
@@ -465,7 +492,7 @@ export function TasksProvider({ children }: { children: ReactNode }) {
         const previousSnap = snapshotsRef.current[peerId];
         const peerInfo = nodeStatusById.get(peerId);
         const isLocalBucket = isLocalNode(peerId, currentSelfId) || Boolean(peerInfo?.isLocal);
-        const offline = !isLocalBucket && Boolean(peerInfo && !isNodeOnline(peerInfo));
+        const offline = !isLocalBucket && !(peerInfo && isNodeOnline(peerInfo));
 
         nextSnapshots[peerId] = {
           tasks: peerTasks,
@@ -539,11 +566,18 @@ export function TasksProvider({ children }: { children: ReactNode }) {
   }, [fetchAllTasks, selfPeerId]);
 
   // Reflect 0ms node online/offline transitions and node additions/removals into snapshot metadata
-  // WITHOUT dropping offline node tasks (read-only mirror stays visible!).
+  // WITHOUT dropping offline or synced 2-hop mirrored node tasks (read-only mirror stays visible!).
   useEffect(() => {
+    const mergedNodes = [...nodes];
     const knownNodeIds = new Set(nodes.map((node) => node.id));
+    for (const mirrored of mirroredNodes) {
+      if (mirrored.id && !knownNodeIds.has(mirrored.id)) {
+        knownNodeIds.add(mirrored.id);
+        mergedNodes.push(mirrored);
+      }
+    }
     const offlinePeerIds = new Set(
-      nodes.filter((node) => !node.isLocal && !isNodeOnline(node)).map((node) => node.id),
+      mergedNodes.filter((node) => !node.isLocal && !isNodeOnline(node)).map((node) => node.id),
     );
 
     if (offlinePeerIds.size > 0) {
@@ -556,7 +590,7 @@ export function TasksProvider({ children }: { children: ReactNode }) {
       let changed = false;
       const next: Record<string, NodeTaskSnapshot> = { ...previous };
 
-      for (const node of nodes) {
+      for (const node of mergedNodes) {
         const offline = !node.isLocal && !isNodeOnline(node);
         const existing = next[node.id];
         if (!existing) {
@@ -587,7 +621,7 @@ export function TasksProvider({ children }: { children: ReactNode }) {
       snapshotsRef.current = next;
       return next;
     });
-  }, [nodes, selfPeerId]);
+  }, [mirroredNodes, nodes, selfPeerId]);
 
   // Lazily fetch remote workbench metadata (availableRepos / workbenchRoot) when viewing or focusing an online remote node.
   useEffect(() => {

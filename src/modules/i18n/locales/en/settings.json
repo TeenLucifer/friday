@@ -11,6 +11,7 @@
   },
   "mainTabs": {
     "appearance": "Appearance",
+    "nodes": "Remote Nodes",
     "im": "Feishu IM",
     "about": "About"
   },
@@ -32,10 +33,21 @@
         "label": "Show Line Numbers",
         "description": "Display line numbers in the editor"
       },
+      "vimMode": {
+        "label": "Vim keybindings",
+        "description": "Enable Vim editing motions in source files."
+      },
       "fontSize": {
         "label": "Font Size",
         "description": "Editor font size in pixels"
       }
+    }
+  },
+  "terminalSettings": {
+    "title": "Terminal",
+    "skipPermissions": {
+      "label": "Claude CLI skip permissions",
+      "description": "Launch new Claude Code terminal sessions with --dangerously-skip-permissions."
     }
   },
   "about": {

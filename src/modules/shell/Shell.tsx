@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { AlertTriangle, ArrowDownToLine, RefreshCw } from 'lucide-react';
+import { AlertTriangle, ArrowDownToLine, Loader2, RefreshCw } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 
 import '@xterm/xterm/css/xterm.css';
@@ -75,6 +75,8 @@ export default function Shell({
     isConnected,
     isInitialized,
     isConnecting,
+    hasReceivedOutput,
+    connectionError,
     isScrolledUp,
     externalLock,
     connectToShell,
@@ -258,21 +260,6 @@ export default function Shell({
     );
   }
 
-  if (minimal) {
-    return (
-      <>
-        <ShellMinimalView terminalContainerRef={terminalContainerRef} />
-        {isActive && <ShellContextMenu containerRef={terminalContainerRef} terminalRef={terminalRef} />}
-        <TerminalShortcutsPanel
-          wsRef={wsRef}
-          terminalRef={terminalRef}
-          isConnected={isConnected}
-          bottomOffset="bottom-0"
-        />
-      </>
-    );
-  }
-
   const readyDescription = isPlainShell
     ? t('shell.runCommand', {
         command: initialCommand || t('shell.defaultCommand'),
@@ -289,8 +276,67 @@ export default function Shell({
       })
     : t('shell.startCli', { projectName: selectedProject.displayName });
 
-  const overlayMode = !isInitialized ? 'loading' : isConnecting ? 'connecting' : !isConnected ? 'connect' : null;
+  const overlayMode = !isInitialized
+    ? 'loading'
+    : connectionError
+      ? 'error'
+      : isConnecting
+        ? 'connecting'
+        : !isConnected
+          ? 'connect'
+          : null;
   const overlayDescription = overlayMode === 'connecting' ? connectingDescription : readyDescription;
+
+  const connectionOverlayNode = overlayMode && !externalLock ? (
+    <ShellConnectionOverlay
+      mode={overlayMode}
+      description={overlayDescription}
+      loadingLabel={t('shell.loading')}
+      connectLabel={t('shell.actions.connect')}
+      connectTitle={t('shell.actions.connectTitle')}
+      connectingLabel={t('shell.connecting')}
+      errorMessage={connectionError}
+      onConnect={() => {
+        if (overlayMode === 'error') {
+          retryExternalLock();
+        } else {
+          connectToShell();
+        }
+      }}
+    />
+  ) : null;
+
+  const startingIndicatorNode = isConnected && !hasReceivedOutput && !overlayMode && !externalLock ? (
+    <div
+      role="status"
+      data-testid="shell-starting-indicator"
+      className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center p-4"
+    >
+      <div className="inline-flex items-center gap-2 rounded-md border border-border/70 bg-card/90 px-3 py-1.5 text-xs font-medium text-muted-foreground shadow-sm backdrop-blur-sm">
+        <Loader2 className="h-3.5 w-3.5 animate-spin text-primary" aria-hidden="true" />
+        <span>正在启动终端会话…</span>
+      </div>
+    </div>
+  ) : null;
+
+  if (minimal) {
+    return (
+      <>
+        <ShellMinimalView
+          terminalContainerRef={terminalContainerRef}
+          overlay={connectionOverlayNode}
+          startingIndicator={startingIndicatorNode}
+        />
+        {isActive && <ShellContextMenu containerRef={terminalContainerRef} terminalRef={terminalRef} />}
+        <TerminalShortcutsPanel
+          wsRef={wsRef}
+          terminalRef={terminalRef}
+          isConnected={isConnected}
+          bottomOffset="bottom-0"
+        />
+      </>
+    );
+  }
 
   return (
     <div className="flex h-full w-full flex-col bg-card">
@@ -404,17 +450,8 @@ export default function Shell({
           </div>
         )}
 
-        {overlayMode && !externalLock && (
-          <ShellConnectionOverlay
-            mode={overlayMode}
-            description={overlayDescription}
-            loadingLabel={t('shell.loading')}
-            connectLabel={t('shell.actions.connect')}
-            connectTitle={t('shell.actions.connectTitle')}
-            connectingLabel={t('shell.connecting')}
-            onConnect={() => connectToShell()}
-          />
-        )}
+        {startingIndicatorNode}
+        {connectionOverlayNode}
 
         {cliPromptOptions && isConnected && (
           <div

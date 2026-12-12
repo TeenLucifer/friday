@@ -56,6 +56,7 @@ import {
   WAKE_TARGET_SEP,
   type DmWakeTarget,
 } from '@/modules/group-chat/wakeup-routing.js';
+import type { SyncService } from '@/modules/sync/index.js';
 import type { TasksService, WorkbenchTaskRecord } from '@/modules/tasks/index.js';
 import {
   broadcastToConnectedClients,
@@ -84,7 +85,9 @@ export {
   buildOwnerWakeupPrompt,
   buildProjectGroupWakeupPrompt,
   buildProjectOnboardingPrompt,
+  DEFAULT_MAX_AGENT_DM_HOPS,
   formatWakeupMessageTime,
+  isAgentToAgentDm,
   isSameParticipantNode,
   MAX_WAKEUP_BATCH_BODY_CHARS,
   MAX_WAKEUP_MESSAGE_BODY_CHARS,
@@ -103,8 +106,21 @@ export type {
 const VALID_DISPATCH_PROVIDERS = new Set<DispatchProvider>(['agy', 'codex', 'claude']);
 const DEFAULT_POLL_INTERVAL_MS = 2_000;
 const DEFAULT_WAKEUP_DEBOUNCE_MS = 150;
-const DEFAULT_MAX_AGENT_DM_HOPS = 6;
+const DEFAULT_MAX_AGENT_DM_HOPS = 30;
 const DEFAULT_AGENT_DM_HOP_WINDOW_MS = 10 * 60 * 1_000;
+
+type ChannelWithAutoWakePause = GroupChannelRecord & {
+  autoWakePausedAt?: string | null;
+  autoWakePauseReason?: string | null;
+};
+
+type GroupChatRepositoryWithAutoWakePause = GroupChatService['repository'] & {
+  setChannelAutoWakePause?: (
+    channelId: string,
+    pausedAt: string | null,
+    reason: string | null,
+  ) => ChannelWithAutoWakePause | null;
+};
 const MAX_DM_HOP_STATES = 500;
 const WAKEUP_FAILURE_BACKOFF_INITIAL_MS = 1_000;
 const WAKEUP_FAILURE_BACKOFF_MAX_MS = 60_000;
@@ -139,6 +155,7 @@ export type GroupChatCoordinatorDependencies = {
   workbenchRoot: string;
   groupChatService: GroupChatService;
   tasksService: Pick<TasksService, 'readTask'> & Partial<Pick<TasksService, 'listTaskMembers'>>;
+  syncService?: Pick<SyncService, 'emitLocalOp' | 'onOpsApplied' | 'repository'>;
   agentsRepository?: Pick<WorkbenchAgentsRepository, 'getAgent' | 'updateAgent'>
     & Partial<Pick<WorkbenchAgentsRepository, 'listAgents' | 'getAgentBySession'>>;
   broadcastAgentsUpdated?: (agentId: string) => void;
@@ -281,6 +298,7 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
     workbenchRoot,
     groupChatService,
     tasksService,
+    syncService,
     agentsRepository = workbenchAgentsDb,
     broadcastAgentsUpdated = (agentId: string) => {
       try {
@@ -344,6 +362,14 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
   const safeListLocalAgents = (): CoordinatorAgentRecord[] => {
     try {
       return agentsRepository.listAgents?.({ includeArchived: false }) ?? [];
+    } catch {
+      return [];
+    }
+  };
+
+  const safeListAllLocalAgents = (): CoordinatorAgentRecord[] => {
+    try {
+      return agentsRepository.listAgents?.({ includeArchived: true }) ?? [];
     } catch {
       return [];
     }
@@ -436,6 +462,7 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
   const wakeupFailureBackoff = new Map<string, { attempts: number; retryAfterMs: number }>();
   const wakeupDebounceTimers = new Map<string, ReturnType<typeof setTimeout>>();
   const dmHopStates = new Map<string, DmHopWindowState>();
+  const pausedChannelIds = new Set<string>();
   const recentOnboardingDispatches = new Map<string, number>();
   // Queued onboarding wakeups deferred while a local agent's bound PTY is mid-turn.
   const pendingOnboardings = new Map<string, ProjectOnboardingWakeupInput>();
@@ -444,6 +471,7 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
   let pollTimer: ReturnType<typeof setInterval> | null = null;
   let unsubscribeLifecycle: (() => void) | null = null;
   let unsubscribeMessageCreated: (() => void) | null = null;
+  let unsubscribeSyncOpsApplied: (() => void) | null = null;
   let unregisterHotPtyProtection: (() => void) | null = null;
 
   const deliveryConfirmation = createDeliveryConfirmationManager({
@@ -648,29 +676,38 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
         const direct = safeGetAgent(cleanAgentId);
         if (direct) return direct;
       }
-      const localAgents = safeListLocalAgents();
+      const allLocalAgents = safeListAllLocalAgents();
       if (effectiveRawPinnedSession) {
         const pinnedLower = effectiveRawPinnedSession.toLowerCase();
-        const bySession = localAgents.find(
+        const bySession = allLocalAgents.find(
           (agent) => agent.sessionId?.trim().toLowerCase() === pinnedLower,
         );
         if (bySession) return bySession;
       }
       if (taskId === OWNER_TASK_ID) {
-        const localCoords = localAgents.filter((agent) =>
-          isCoordinatorAgentId(agent.id, { role: agent.role }),
+        const localCoords = allLocalAgents.filter(
+          (agent) => agent.status !== 'archived' && isCoordinatorAgentId(agent.id, { role: agent.role }),
         );
         return localCoords.find((a) => a.id === OWNER_TASK_ID || a.id.endsWith('-high'))
           ?? localCoords[0]
           ?? null;
       }
       if (taskId) {
-        const byTaskAsAgentId = localAgents.find((agent) => agent.id === taskId);
+        const byTaskAsAgentId = allLocalAgents.find((agent) => agent.id === taskId);
         if (byTaskAsAgentId) return byTaskAsAgentId;
       }
       return null;
     };
     const agentRecord = resolveAgentRecordForWakeup();
+    // P1-4 double-lock: never wake or cold-launch an archived local agent.
+    if (agentRecord?.status === 'archived') {
+      const archivedWakeKey = buildWakeTargetKey(taskId, effectiveRawPinnedSession, cleanAgentId);
+      if (preferredChannelId) {
+        clearChannelPending(archivedWakeKey, preferredChannelId);
+      }
+      pendingWakeups.delete(archivedWakeKey);
+      return { status: 'skipped_no_target', pendingCount: 0 };
+    }
     const rawAuthoritativeSession = agentRecord?.sessionId?.trim() || undefined;
     const authoritativeAgentSession =
       rawAuthoritativeSession && !clearedInvalidSessionIds.has(rawAuthoritativeSession.toLowerCase())
@@ -823,6 +860,14 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
           const isProjectCh = isProjectGroupChannelId(ch);
           const isDmCh = ch !== MAIN_GROUP_CHANNEL_ID && !isProjectCh;
           const projectTriggerKey = isProjectCh ? buildProjectTriggerKey(wakeKey, ch) : '';
+          if (isDmCh) {
+            // P1-5: Re-check persisted/synced pause state right before flushing queued/debounced DM wakeups.
+            const latestDmChannel = groupChatService.repository.getChannelById(ch) as ChannelWithAutoWakePause | null;
+            if (latestDmChannel?.autoWakePausedAt && isAgentToAgentDm(latestDmChannel)) {
+              clearChannelPending(wakeKey, ch);
+              continue;
+            }
+          }
           if (isProjectCh) {
             const latestProjectChannel = groupChatService.repository.getChannelById(ch);
             if (!latestProjectChannel || !isTargetStillInProjectChannel(latestProjectChannel, selfPeerId, taskId, cleanPinnedSession, cleanAgentId)) {
@@ -1333,22 +1378,97 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
     wakeupDebounceTimers.set(wakeKey, timer);
   };
 
+  const persistChannelAutoWakePause = (
+    channel: GroupChannelRecord,
+    pausedAt: string | null,
+    reason: string | null,
+  ): ChannelWithAutoWakePause => {
+    const repo = groupChatService.repository as GroupChatRepositoryWithAutoWakePause;
+    let updatedFromDb: ChannelWithAutoWakePause | null = null;
+    if (typeof repo.setChannelAutoWakePause === 'function') {
+      try {
+        updatedFromDb = repo.setChannelAutoWakePause(channel.id, pausedAt, reason);
+      } catch (error: unknown) {
+        console.warn('[WARN] GroupChat failed to persist channel auto-wake pause state:', error);
+      }
+    }
+    if (pausedAt) {
+      pausedChannelIds.add(channel.id);
+    } else {
+      pausedChannelIds.delete(channel.id);
+    }
+    if (syncService) {
+      const latest = (groupChatService.repository.getChannelById(channel.id) ?? updatedFromDb ?? channel) as ChannelWithAutoWakePause;
+      const rev = syncService.repository.getNextChannelRev(channel.id);
+      const nowIso = new Date().toISOString();
+      try {
+        syncService.emitLocalOp({
+          domain: 'channel',
+          entityKey: channel.id,
+          opType: 'upsert',
+          payload: {
+            id: latest.id,
+            kind: latest.kind,
+            title: latest.title,
+            avatar: latest.avatar ?? null,
+            projectNodeId: latest.projectNodeId ?? null,
+            projectId: latest.projectId ?? null,
+            projectStatus: latest.projectStatus ?? null,
+            participants: latest.participants,
+            autoWakePausedAt: pausedAt,
+            autoWakePauseReason: reason,
+            ...(pausedAt === null ? { autoWakeResumed: true } : {}),
+            rev,
+            createdAt: latest.createdAt ?? nowIso,
+            updatedAt: nowIso,
+          },
+          suppressLiveWakeup: true,
+        });
+      } catch (error: unknown) {
+        console.warn('[WARN] GroupChat failed to emit channel auto-wake pause sync op:', error);
+      }
+    }
+    const latestAfter = (groupChatService.repository.getChannelById(channel.id) ?? updatedFromDb ?? channel) as ChannelWithAutoWakePause;
+    return {
+      ...latestAfter,
+      autoWakePausedAt: pausedAt,
+      autoWakePauseReason: reason,
+    };
+  };
+
+  /** Resumes automatic wakeup on a circuit-broken DM/project channel, resets its hop window, and broadcasts sync. */
+  const resumeChannelAutoWakeup = (channelId: string): { channel: ChannelWithAutoWakePause } | null => {
+    const cleanChannelId = channelId.trim();
+    if (!cleanChannelId) return null;
+    const channel = groupChatService.repository.getChannelById(cleanChannelId);
+    if (!channel) return null;
+    dmHopStates.delete(cleanChannelId);
+    const updated = persistChannelAutoWakePause(channel, null, null);
+    return { channel: updated };
+  };
+
   const checkAndUpdateAgentDmLoopGuard = (
     message: GroupMessageRecord,
-    channel: GroupChannelRecord,
+    channel: ChannelWithAutoWakePause,
+    options: { hasLocalTargets: boolean },
   ): { allowed: boolean } => {
     if (!isAgentToAgentDm(channel)) {
       return { allowed: true };
     }
 
-    // Human or coordinator intervention always resets the loop circuit breaker.
-    if (message.senderType === 'user' || message.senderType === 'owner') {
+    // Explicit human intervention resets the loop circuit breaker.
+    if (message.senderType === 'user') {
       dmHopStates.delete(channel.id);
       return { allowed: true };
     }
 
-    if (message.senderType !== 'member') {
+    if (message.senderType !== 'member' && message.senderType !== 'owner') {
       return { allowed: true };
+    }
+
+    // Respect persisted / cross-node synced pause state immediately (even after restart or remote trip).
+    if (channel.autoWakePausedAt) {
+      return { allowed: false };
     }
 
     const currentTime = now();
@@ -1360,17 +1480,24 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
     }
 
     state.hops += 1;
+    // Strict boundary: <= maxAgentDmHops (default 30) NEVER breaks; only > maxAgentDmHops trips.
     if (state.hops <= maxAgentDmHops) {
       return { allowed: true };
     }
 
-    if (!state.paused) {
+    // Only the node actually waking a local recipient emits the single persisted pause + main-group alert
+    // so cross-node A <-> B DMs never post duplicate alerts from both machines.
+    if (options.hasLocalTargets && !state.paused) {
       state.paused = true;
+      const pausedAtIso = new Date(currentTime).toISOString();
+      const pauseReason = `已达自动协作上限（10 分钟超过 ${maxAgentDmHops} 轮），已暂停自动唤醒`;
+      persistChannelAutoWakePause(channel, pausedAtIso, pauseReason);
+
       const participantsLabel = channel.participants.map((p) => p.label).join(' ↔ ') || channel.title;
       try {
         groupChatService.postSystemFallback({
           channelId: MAIN_GROUP_CHANNEL_ID,
-          content: `@${OWNER_DISPLAY_NAME} 单聊「${participantsLabel}」（${channel.id}）在短时间内连续自动互相唤醒已达上限（${maxAgentDmHops} 轮），已自动暂停该单聊自动唤醒以防止死循环，请查看并决定是否介入或继续推进。`,
+          content: `@${OWNER_DISPLAY_NAME} 单聊「${participantsLabel}」（${channel.id}）在 10 分钟内连续自动互相唤醒已超过 ${maxAgentDmHops} 轮，已自动暂停该单聊自动唤醒以防止死循环，请查看并决定是否介入或点击「恢复自动唤醒」继续推进。`,
           mentions: [resolveLocalCoordinatorMentionId()],
           needsUserAttention: false,
         });
@@ -1390,6 +1517,10 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
     const agentRecord = safeGetAgent(cleanAgentId);
     const pinnedSessionId = agentRecord?.sessionId?.trim() || undefined;
     const onboardingKey = buildWakeTargetKey(cleanProjectId, pinnedSessionId, cleanAgentId);
+    if (agentRecord?.status === 'archived') {
+      pendingOnboardings.delete(onboardingKey);
+      return { status: 'skipped', reason: 'subtask_or_archived' };
+    }
 
     const task = await tasksService.readTask(cleanProjectId).catch(() => null);
     if (task && (task.parentId || task.status === 'archived')) {
@@ -1945,24 +2076,54 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
         }
 
         // 3. Transparent DM channel: resolve target local task/session(s) with strict anti-self & anti-loop guards.
-        const channel = meta.channel ?? groupChatService.repository.getChannelById(channelId);
+        const channel = (groupChatService.repository.getChannelById(channelId) ?? meta.channel) as
+          | ChannelWithAutoWakePause
+          | undefined;
         if (!channel || channel.kind !== 'dm') return;
 
-        const targets = resolveDmWakeTargets(message, channel, { selfPeerId, localAgents });
-        if (targets.length === 0) {
-          if (message.senderType === 'user' || message.senderType === 'owner') {
-            dmHopStates.delete(channel.id);
-          }
-          return;
-        }
-
-        const guard = checkAndUpdateAgentDmLoopGuard(message, channel);
-        if (!guard.allowed) {
+        // P1-4: Pass full local agent list (including archived) so `resolveDmWakeTargets` accurately
+        // identifies and suppresses wakeup for archived local agents instead of falling back to participants.
+        const allLocalAgents = safeListAllLocalAgents();
+        const targets = resolveDmWakeTargets(message, channel, { selfPeerId, localAgents: allLocalAgents });
+        const guard = checkAndUpdateAgentDmLoopGuard(message, channel, {
+          hasLocalTargets: targets.length > 0,
+        });
+        if (targets.length === 0 || !guard.allowed) {
           return;
         }
 
         for (const target of targets) {
           scheduleTargetWakeup(target, channel.id);
+        }
+      });
+    }
+    if (!unsubscribeSyncOpsApplied && syncService && typeof syncService.onOpsApplied === 'function') {
+      unsubscribeSyncOpsApplied = syncService.onOpsApplied((ops) => {
+        for (const op of ops) {
+          if (op.domain !== 'channel') continue;
+          const payload = op.payload ?? {};
+          const chId =
+            (typeof payload.id === 'string' && payload.id.trim())
+            || (typeof payload.channelId === 'string' && payload.channelId.trim())
+            || op.entityKey;
+          if (!chId) continue;
+          if (typeof payload.autoWakePausedAt === 'string' && payload.autoWakePausedAt.trim()) {
+            pausedChannelIds.add(chId);
+            const hopState = dmHopStates.get(chId);
+            if (hopState) {
+              hopState.paused = true;
+            }
+            continue;
+          }
+          // P0-4: Only reset `dmHopStates` on explicit resume (`autoWakeResumed === true`) OR
+          // a genuine paused -> unpaused transition. Ordinary channel upserts (`null -> null`,
+          // e.g. `ensureDmChannel` via `toMemberId`) MUST NEVER reset the 30-turn counter!
+          const isExplicitResume = payload.autoWakeResumed === true;
+          const wasPaused = pausedChannelIds.has(chId) || dmHopStates.get(chId)?.paused === true;
+          if (isExplicitResume || ('autoWakePausedAt' in payload && !payload.autoWakePausedAt && wasPaused)) {
+            pausedChannelIds.delete(chId);
+            dmHopStates.delete(chId);
+          }
         }
       });
     }
@@ -2000,6 +2161,8 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
     unsubscribeLifecycle = null;
     unsubscribeMessageCreated?.();
     unsubscribeMessageCreated = null;
+    unsubscribeSyncOpsApplied?.();
+    unsubscribeSyncOpsApplied = null;
   };
 
   return {
@@ -2007,6 +2170,7 @@ export function createGroupChatCoordinator(dependencies: GroupChatCoordinatorDep
     stop,
     flushOwnerWakeup,
     flushTaskWakeup,
+    resumeChannelAutoWakeup,
     wakeAgentForProjectOnboarding,
     pollManagedPtysOnce,
     handleLifecycleEvent,

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Code, Download, ExternalLink, FileText, Maximize2, Minimize2, RefreshCw, Save, X } from 'lucide-react';
+import { Code, Download, ExternalLink, FilePlus2, FileText, Maximize2, Minimize2, RefreshCw, Save, X } from 'lucide-react';
 
 import { api } from '@/shared/api';
 import { useTheme } from '@/shared/context/ThemeContext';
@@ -241,7 +241,7 @@ export default function CodeEditor({
         </div>
       )}
 
-      {document.error && (
+      {document.error && !(document.kind === 'text' && document.notFound) && (
         <div role="alert" className="flex shrink-0 items-center justify-between gap-2 border-b border-border px-3 py-1.5 text-xs text-destructive">
           <span>{document.error}</span>
           <button type="button" className="shrink-0 underline" onClick={document.reload}>
@@ -252,7 +252,41 @@ export default function CodeEditor({
 
       <div className="min-h-0 flex-1 overflow-hidden">
         {document.loading ? loading : (
-          document.kind === 'text' ? (
+          document.kind === 'text' && document.notFound ? (
+            <div
+              data-testid="code-editor-missing-file-state"
+              className="flex h-full flex-col items-center justify-center gap-3 px-6 text-center"
+            >
+              <FilePlus2 className="h-8 w-8 text-muted-foreground/55" />
+              <div className="space-y-1">
+                <p className="text-sm font-medium text-foreground">
+                  文件尚不存在：{activeFile.name}
+                </p>
+                <p className="max-w-md break-all font-mono text-xs text-muted-foreground">
+                  {activeFile.path}
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  data-testid="code-editor-create-missing-file"
+                  disabled={document.saving}
+                  onClick={() => void document.createMissingFile()}
+                  className="inline-flex items-center gap-1.5 rounded-md bg-primary px-3 py-1.5 text-xs font-medium text-primary-foreground transition-opacity hover:opacity-90 disabled:opacity-50"
+                >
+                  <FilePlus2 className="h-3.5 w-3.5" />
+                  <span>{document.saving ? '正在创建…' : `新建 ${activeFile.name}`}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={document.reload}
+                  className="rounded-md border border-border px-2.5 py-1.5 text-xs text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+                >
+                  重试读取
+                </button>
+              </div>
+            </div>
+          ) : document.kind === 'text' ? (
             showSource ? (
               <SourceEditor
                 key={`${activeFile.projectId}:${activeFile.path}`}

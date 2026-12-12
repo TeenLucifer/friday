@@ -1,4 +1,4 @@
-import { Fragment, memo, useCallback, useEffect, useMemo, useState } from 'react';
+import { Fragment, memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowDown } from 'lucide-react';
 
 import {
@@ -13,6 +13,7 @@ import {
 } from '@/modules/group-chat/artifactRouting';
 import {
   getMemberBusyKey,
+  isAgentToAgentDmChannel,
   isArchivedProjectChannel,
   isProjectGroupChannel,
   resolveBusyChannelByMember,
@@ -43,7 +44,11 @@ import {
   type DmPersonalContextInfo,
   type PrimaryDmTargetInfo,
 } from '@/modules/group-chat/GroupChatHeader';
-import { GroupChatMembersSidebar } from '@/modules/group-chat/GroupChatMembersSidebar';
+import {
+  GroupChatMembersSidebar,
+  type GroupChatRightSidebarTab,
+} from '@/modules/group-chat/GroupChatMembersSidebar';
+import type { ProjectFilesRootItem } from '@/modules/group-chat/GroupChatProjectFilesPanel';
 import { formatMentionDisplayName } from '@/modules/group-chat/GroupChatMentionMenu';
 import { GroupChatMessageCard, type OpenMessageTerminalTarget } from '@/modules/group-chat/GroupChatMessageCard';
 import { useChatComposer } from '@/modules/group-chat/hooks/useChatComposer';
@@ -59,7 +64,7 @@ import {
 } from '@/modules/group-chat/structuredMentions';
 import { groupSessionMembersByTask, type SessionMemberItem } from '@/modules/group-chat/taskMemberAggregation';
 import { useNodes } from '@/modules/nodes';
-import { useTasks } from '@/modules/tasks';
+import { useTasks, type TaskContextDirectoryTarget } from '@/modules/tasks';
 import { api, readApiErrorMessage } from '@/shared/api';
 import {
   COORDINATOR_TASK_ID,
@@ -188,6 +193,9 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
     loadOlderMessages,
     sendMessage,
     markRead,
+    resumeAutoWakeup,
+    pendingFilesDrawerRequest,
+    clearChatFilesDrawerRequest,
   } = useGroupChat();
   const { nodes: workbenchNodes, selfPeerId } = useNodes();
   const publishedAgents = usePublishedAgentsSnapshot();
@@ -198,8 +206,6 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
     getNodeSnapshot,
     setFocusedTask,
     workspaceActions,
-    activeRepoDrawer,
-    toggleRepoDrawer,
   } = useTasks();
 
   const routingNodes = useMemo(
@@ -275,6 +281,9 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
   const [membersSidebarCollapsed, setMembersSidebarCollapsed] = useState<boolean>(
     readStoredMembersSidebarCollapsed,
   );
+  const [rightSidebarTab, setRightSidebarTab] = useState<GroupChatRightSidebarTab>('members');
+  const [selectedFilesRootPath, setSelectedFilesRootPath] = useState<string | null>(null);
+  const [adHocFilesRoot, setAdHocFilesRoot] = useState<ProjectFilesRootItem | null>(null);
   const handleToggleMembersSidebar = useCallback(() => {
     if (isNarrowViewport) {
       setNarrowMembersOpen((prev) => !prev);
@@ -287,6 +296,7 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
     });
   }, [isNarrowViewport]);
   const handleCollapseMembersSidebar = useCallback(() => {
+    setAdHocFilesRoot(null);
     if (isNarrowViewport) {
       setNarrowMembersOpen(false);
       return;
@@ -294,26 +304,129 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
     setMembersSidebarCollapsed(true);
     writeStoredMembersSidebarCollapsed(true);
   }, [isNarrowViewport]);
+  const handleOpenProjectFilesRoot = useCallback(
+    (target: TaskContextDirectoryTarget) => {
+      setAdHocFilesRoot(null);
+      if (isNarrowViewport) {
+        setNarrowMembersOpen(true);
+      } else {
+        setMembersSidebarCollapsed(false);
+        writeStoredMembersSidebarCollapsed(false);
+      }
+      setRightSidebarTab('files');
+      setSelectedFilesRootPath(target.path);
+    },
+    [isNarrowViewport],
+  );
+  const handleOpenAdHocFilesRoot = useCallback(
+    (root: ProjectFilesRootItem) => {
+      setAdHocFilesRoot(root);
+      if (isNarrowViewport) {
+        setNarrowMembersOpen(true);
+      } else {
+        setMembersSidebarCollapsed(false);
+        writeStoredMembersSidebarCollapsed(false);
+      }
+      setRightSidebarTab('files');
+      setSelectedFilesRootPath(root.path);
+    },
+    [isNarrowViewport],
+  );
+  const handleOpenDmPersonalDir = useCallback(
+    (target: { name: string; path: string; nodeId?: string }) => {
+      const normalizedNode = normalizePeerId(target.nodeId, selfPeerId);
+      handleOpenAdHocFilesRoot({
+        id: `personal-dir:${normalizedNode}:${normalizePathKey(target.path)}`,
+        kind: 'project-dir',
+        label: `${target.name} · 个人目录`,
+        path: target.path,
+        nodeId: normalizedNode,
+      });
+    },
+    [handleOpenAdHocFilesRoot, selfPeerId],
+  );
+  const handleRightTabChange = useCallback((nextTab: GroupChatRightSidebarTab) => {
+    setRightSidebarTab(nextTab);
+    if (nextTab === 'members') {
+      setAdHocFilesRoot(null);
+    }
+  }, []);
+  const handleSelectedFilesRootPathChange = useCallback((nextPath: string | null) => {
+    setAdHocFilesRoot(null);
+    setSelectedFilesRootPath(nextPath);
+  }, []);
 
   const isProjectGroup = isProjectGroupChannel(activeChannel);
   const isArchivedProjectGroup = isArchivedProjectChannel(activeChannel);
   const isGroupChannel =
     isProjectGroup || activeChannelId === GROUP_MAIN_CHANNEL_ID || activeChannel.kind === 'group';
   const isMainGroup = isGroupChannel && !isProjectGroup;
+  const isTransparentAgentDm = !isGroupChannel && isAgentToAgentDmChannel(activeChannel);
   const isOwnerOffline = useMemo(() => {
-    if (isMainGroup) return false;
+    if (isMainGroup || isTransparentAgentDm) return false;
     if (activeChannel.ownerOffline) return true;
     const ownerNodeId = resolveChannelOwnerNodeId(activeChannel);
     return Boolean(ownerNodeId && isRemoteNodeOffline(ownerNodeId, offlineRemoteNodeIds));
-  }, [activeChannel, isMainGroup, offlineRemoteNodeIds]);
-  const isComposerReadOnly = isArchivedProjectGroup || isOwnerOffline;
-  const composerReadOnlyReason = isArchivedProjectGroup
-    ? 'archived'
-    : isOwnerOffline
-      ? 'owner_offline'
-      : null;
+  }, [activeChannel, isMainGroup, isTransparentAgentDm, offlineRemoteNodeIds]);
+  const isComposerReadOnly = isTransparentAgentDm || isArchivedProjectGroup || isOwnerOffline;
+  const composerReadOnlyReason = isTransparentAgentDm
+    ? 'oversight'
+    : isArchivedProjectGroup
+      ? 'archived'
+      : isOwnerOffline
+        ? 'owner_offline'
+        : null;
   const isActiveDmPinned = !isGroupChannel && isChannelPinned(activeChannelId);
-  const membersSidebarOpen = isGroupChannel && (isNarrowViewport ? narrowMembersOpen : !membersSidebarCollapsed);
+  const hasRightFilesDrawer = Boolean(adHocFilesRoot);
+  const membersSidebarOpen = (isGroupChannel || hasRightFilesDrawer)
+    && (isNarrowViewport ? narrowMembersOpen : !membersSidebarCollapsed);
+
+  const pendingFilesDrawerRequestRef = useRef(pendingFilesDrawerRequest);
+  pendingFilesDrawerRequestRef.current = pendingFilesDrawerRequest;
+
+  useEffect(() => {
+    const pendingReq = pendingFilesDrawerRequestRef.current;
+    if (pendingReq && (!pendingReq.channelId || pendingReq.channelId === activeChannelId)) {
+      return;
+    }
+    setAdHocFilesRoot(null);
+    setSelectedFilesRootPath(null);
+    if (!isProjectGroup) {
+      setRightSidebarTab('members');
+    }
+  }, [activeChannelId, isProjectGroup]);
+
+  useEffect(() => {
+    if (!pendingFilesDrawerRequest) return;
+    if (pendingFilesDrawerRequest.channelId && pendingFilesDrawerRequest.channelId !== activeChannelId) {
+      return;
+    }
+    const req = pendingFilesDrawerRequest;
+    clearChatFilesDrawerRequest?.(req.requestId);
+    if (req.mode === 'project' && isProjectGroup) {
+      handleOpenProjectFilesRoot({
+        name: req.label,
+        path: req.path,
+        nodeId: req.nodeId,
+        kind: 'project-dir',
+      });
+    } else {
+      handleOpenAdHocFilesRoot({
+        id: `adhoc:${req.nodeId}:${normalizePathKey(req.path)}`,
+        kind: 'project-dir',
+        label: req.label,
+        path: req.path,
+        nodeId: req.nodeId,
+      });
+    }
+  }, [
+    activeChannelId,
+    clearChatFilesDrawerRequest,
+    handleOpenAdHocFilesRoot,
+    handleOpenProjectFilesRoot,
+    isProjectGroup,
+    pendingFilesDrawerRequest,
+  ]);
 
   const onlineMemberCount = useMemo(
     () =>
@@ -333,6 +446,7 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
     isLoading,
     isLoadingOlder,
     activeChannelUnread: activeChannel.unreadCount ?? 0,
+    skipMarkRead: isTransparentAgentDm,
     loadOlderMessages,
     markRead,
   });
@@ -649,11 +763,25 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
     () => activeChannel.participants.filter((p) => p.kind !== 'user'),
     [activeChannel.participants],
   );
-  const isTransparentAgentDm = !isGroupChannel && agentParticipants.length >= 2;
   const projectGroupTarget = useMemo(
     () => (isProjectGroup ? resolveProjectChannelTarget(activeChannel) : null),
     [activeChannel, isProjectGroup],
   );
+
+  const activeProjectFilesPath = useMemo(() => {
+    if (!isProjectGroup || !membersSidebarOpen || rightSidebarTab !== 'files') return null;
+    if (selectedFilesRootPath) return selectedFilesRootPath;
+    if (!projectGroupTarget) return null;
+    const { tasks: nodeTasks } = getNodeTasksAndRepos(projectGroupTarget.nodeId);
+    return nodeTasks.find((task) => task.id === projectGroupTarget.taskId)?.taskDir ?? null;
+  }, [
+    getNodeTasksAndRepos,
+    isProjectGroup,
+    membersSidebarOpen,
+    projectGroupTarget,
+    rightSidebarTab,
+    selectedFilesRootPath,
+  ]);
 
   // Sync TasksContext focus whenever viewing or switching to a project group so cross-node
   // headers (e.g. a Win project group opened while activeNodeId stays on Mac) hydrate repos and Git badges.
@@ -768,12 +896,14 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
   }, [agentAvatarIndex, agentParticipants, channelDisplay.focusAgent, isGroupChannel, localFridayTask?.taskDir]);
 
   const isDmPersonalDirActive = useMemo(() => {
-    if (!dmPersonalContext || !activeRepoDrawer) return false;
-    if (normalizePeerId(activeRepoDrawer.nodeId) !== dmPersonalContext.nodeId) return false;
-    const normActive = normalizePathKey(activeRepoDrawer.path);
+    if (!dmPersonalContext || !adHocFilesRoot || !membersSidebarOpen || rightSidebarTab !== 'files') {
+      return false;
+    }
+    if (normalizePeerId(adHocFilesRoot.nodeId) !== dmPersonalContext.nodeId) return false;
+    const normActive = normalizePathKey(adHocFilesRoot.path);
     const normPersonal = normalizePathKey(dmPersonalContext.workspaceDir);
     return Boolean(normPersonal && normActive === normPersonal);
-  }, [activeRepoDrawer, dmPersonalContext]);
+  }, [adHocFilesRoot, dmPersonalContext, membersSidebarOpen, rightSidebarTab]);
 
   const headerSubtitle = isProjectGroup
     ? isArchivedProjectGroup
@@ -782,7 +912,7 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
     : isMainGroup
       ? `${onlineMemberCount} 位在线 · 全员协作总群`
       : isTransparentAgentDm
-        ? '透明围观中 · 可直接发消息插话'
+        ? '员工协作旁观 · 只读模式'
         : agentParticipants[0]?.nodeName
           ? `单聊 · ${agentParticipants[0].nodeName}`
           : '1 对 1 单聊';
@@ -1255,12 +1385,15 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
           onToggleMobileChannels={() => setMobileChannelsOpen((prev) => !prev)}
           onOpenProjectAvatarPicker={() => setProjectAvatarPickerOpen(true)}
           onRefreshMembersAndChannels={handleRefreshMembersAndChannels}
-          onToggleRepoDrawer={toggleRepoDrawer}
+          onToggleRepoDrawer={handleOpenDmPersonalDir}
           onOpenTaskFile={workspaceActions.openTaskFile}
           onOpenImSettings={handleOpenImSettings}
           onToggleMembersSidebar={handleToggleMembersSidebar}
           onToggleChannelPin={toggleChannelPin}
           onOpenMessageTerminal={handleOpenMessageTerminal}
+          onResumeAutoWakeup={resumeAutoWakeup}
+          onOpenProjectFilesRoot={handleOpenProjectFilesRoot}
+          activeProjectFilesPath={activeProjectFilesPath}
         />
 
         <div className="relative flex min-h-0 flex-1 flex-col">
@@ -1533,6 +1666,16 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
                 onMentionMember={isComposerReadOnly ? undefined : handleMentionMember}
                 onFocusTask={handleFocusTask}
                 onCollapse={handleCollapseMembersSidebar}
+                activeTab={rightSidebarTab}
+                onActiveTabChange={handleRightTabChange}
+                selectedFilesRootPath={selectedFilesRootPath}
+                onSelectedFilesRootPathChange={handleSelectedFilesRootPathChange}
+                onInsertFileReference={isComposerReadOnly ? undefined : composer.insertTextIntoComposer}
+                onOpenTaskFile={workspaceActions.openTaskFile}
+                onOpenAdHocFilesRoot={handleOpenAdHocFilesRoot}
+                adHocFilesRoot={adHocFilesRoot}
+                isPanelActive={effectiveActive}
+                isComposerReadOnly={isComposerReadOnly}
               />
             </div>
           </div>
@@ -1549,6 +1692,16 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
             onMentionMember={isComposerReadOnly ? undefined : handleMentionMember}
             onFocusTask={handleFocusTask}
             onCollapse={handleCollapseMembersSidebar}
+            activeTab={rightSidebarTab}
+            onActiveTabChange={handleRightTabChange}
+            selectedFilesRootPath={selectedFilesRootPath}
+            onSelectedFilesRootPathChange={handleSelectedFilesRootPathChange}
+            onInsertFileReference={isComposerReadOnly ? undefined : composer.insertTextIntoComposer}
+            onOpenTaskFile={workspaceActions.openTaskFile}
+            onOpenAdHocFilesRoot={handleOpenAdHocFilesRoot}
+            adHocFilesRoot={adHocFilesRoot}
+            isPanelActive={effectiveActive}
+            isComposerReadOnly={isComposerReadOnly}
           />
         )
       )}

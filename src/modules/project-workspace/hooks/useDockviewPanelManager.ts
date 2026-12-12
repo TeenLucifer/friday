@@ -98,6 +98,72 @@ export type UseDockviewPanelManagerOptions = {
  * Manages Dockview API lifecycle, singleton board panels, file panels,
  * task/node project resolution, and session-binding / panel-kill registries.
  */
+export type DisambiguatedFileTabInput = {
+  id: string;
+  filePath: string;
+  nodeId: string;
+  formatTitle: (baseLabel: string) => string;
+};
+
+/**
+ * Computes tab titles for all open file panels, automatically appending the shortest unique
+ * parent folder suffix (e.g. `README.md · friday` vs `README.md · task-management`) whenever
+ * two or more open tabs on the same node share an identical filename.
+ */
+export function computeDisambiguatedFileTabTitles(
+  entries: readonly DisambiguatedFileTabInput[],
+): Map<string, string> {
+  const result = new Map<string, string>();
+  const buckets = new Map<string, DisambiguatedFileTabInput[]>();
+
+  for (const entry of entries) {
+    const normalized = entry.filePath.replace(/\\/g, '/').replace(/\/+$/, '');
+    const fileName = normalized.split('/').pop() || entry.filePath;
+    const key = `${entry.nodeId}::${fileName.toLowerCase()}`;
+    const list = buckets.get(key);
+    if (list) list.push(entry);
+    else buckets.set(key, [entry]);
+  }
+
+  for (const group of buckets.values()) {
+    if (group.length === 1) {
+      const only = group[0];
+      const normalized = only.filePath.replace(/\\/g, '/').replace(/\/+$/, '');
+      const fileName = normalized.split('/').pop() || only.filePath;
+      result.set(only.id, only.formatTitle(fileName));
+      continue;
+    }
+
+    const parsed = group.map((entry) => {
+      const normalized = entry.filePath.replace(/\\/g, '/').replace(/\/+$/, '');
+      const segments = normalized.split('/').filter(Boolean);
+      const fileName = segments.pop() || entry.filePath;
+      return { entry, fileName, dirSegments: segments };
+    });
+
+    for (const item of parsed) {
+      let depth = 1;
+      let suffix = '';
+      const maxDepth = Math.max(1, item.dirSegments.length);
+      while (depth <= maxDepth) {
+        const candidate = item.dirSegments.slice(-depth).join('/');
+        const hasCollision = parsed.some(
+          (other) =>
+            other.entry.id !== item.entry.id
+            && other.dirSegments.slice(-depth).join('/').toLowerCase() === candidate.toLowerCase(),
+        );
+        suffix = candidate;
+        if (!hasCollision) break;
+        depth += 1;
+      }
+      const label = suffix ? `${item.fileName} · ${suffix}` : item.fileName;
+      result.set(item.entry.id, item.entry.formatTitle(label));
+    }
+  }
+
+  return result;
+}
+
 export function useDockviewPanelManager({
   projects,
   selectedProject,
@@ -665,6 +731,42 @@ export function useDockviewPanelManager({
     return registerOpenGroupChatPanel(openGroupChat);
   }, [openGroupChat, registerOpenGroupChatPanel]);
 
+  const reconcileDuplicateFileTabTitles = useCallback(() => {
+    const api = dockApiRef.current;
+    if (!api || !Array.isArray(api.panels)) return;
+    const filePanels = api.panels.filter((panel) => panel.api?.component === 'file');
+    if (filePanels.length === 0) return;
+
+    const inputs: DisambiguatedFileTabInput[] = [];
+    for (const panel of filePanels) {
+      const panelParams = panel.params as Partial<FileDockParams> | undefined;
+      const filePath = panelParams?.file?.path;
+      if (!filePath) continue;
+      const panelNodeId = normalizePeerId(panelParams?.file?.nodeId ?? panelParams?.nodeId, selfPeerIdRef.current);
+      inputs.push({
+        id: panel.id,
+        filePath,
+        nodeId: panelNodeId,
+        formatTitle: (label) => formatNodeTabTitle(label, panelNodeId),
+      });
+    }
+
+    const titles = computeDisambiguatedFileTabTitles(inputs);
+    for (const panel of filePanels) {
+      const nextBaseTitle = titles.get(panel.id);
+      if (!nextBaseTitle) continue;
+      const panelParams = panel.params as Partial<FileDockParams> | undefined;
+      const isDirty = typeof panel.title === 'string' && panel.title.endsWith(' ●');
+      const nextDisplayTitle = isDirty ? `${nextBaseTitle} ●` : nextBaseTitle;
+      if (panelParams?.baseTitle !== nextBaseTitle) {
+        panel.api?.updateParameters?.({ baseTitle: nextBaseTitle });
+      }
+      if (panel.title !== nextDisplayTitle) {
+        panel.api?.setTitle?.(nextDisplayTitle);
+      }
+    }
+  }, [formatNodeTabTitle]);
+
   const openFilePanel = useCallback(
     (
       filePath: string,
@@ -744,6 +846,7 @@ export function useDockviewPanelManager({
         } satisfies FileDockParams,
         position,
       });
+      reconcileDuplicateFileTabTitles();
       notifyActiveDockPanel({ component: 'file', panelId: id, sessionId: null, nodeId: normalizedNode });
       syncSelectedTaskForPanel({
         id,
@@ -752,7 +855,14 @@ export function useDockviewPanelManager({
       });
       return true;
     },
-    [canReadLocalProjectsCache, formatNodeTabTitle, handlePanelFocus, resolveWorkbenchProject, syncSelectedTaskForPanel],
+    [
+      canReadLocalProjectsCache,
+      formatNodeTabTitle,
+      handlePanelFocus,
+      reconcileDuplicateFileTabTitles,
+      resolveWorkbenchProject,
+      syncSelectedTaskForPanel,
+    ],
   );
 
   const handleOpenTerminalFile = useCallback(
@@ -898,6 +1008,11 @@ export function useDockviewPanelManager({
   const describeDockPanelRef = useRef(describeDockPanel);
   const syncSelectedTaskForPanelRef = useRef(syncSelectedTaskForPanel);
   const openSingletonPanelRef = useRef(openSingletonPanel);
+  const reconcileDuplicateFileTabTitlesRef = useRef(reconcileDuplicateFileTabTitles);
+
+  useEffect(() => {
+    reconcileDuplicateFileTabTitlesRef.current = reconcileDuplicateFileTabTitles;
+  }, [reconcileDuplicateFileTabTitles]);
 
   useEffect(() => {
     describeDockPanelRef.current = describeDockPanel;
@@ -944,6 +1059,9 @@ export function useDockviewPanelManager({
             : undefined;
         if (removedLocalSessionId && selectedSessionRef.current?.id === removedLocalSessionId) {
           lastOpenedSessionKeyRef.current = null;
+        }
+        if (panel.api?.component === 'file') {
+          reconcileDuplicateFileTabTitlesRef.current();
         }
         if ((event.api.panels?.length ?? 0) === 0) {
           notifyActiveDockPanel({ component: 'home', panelId: null, sessionId: null, nodeId: null });

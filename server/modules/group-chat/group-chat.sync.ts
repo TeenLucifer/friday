@@ -58,6 +58,11 @@ export type GroupChatSyncManagerDependencies = {
         NodesService,
         | 'markNodeStatus'
         | 'isPeerOnline'
+        | 'isPeerReachable'
+        | 'updatePeerOnlineNeighbors'
+        | 'clearPeerOnlineNeighbors'
+        | 'listOnlineDirectPeerIds'
+        | 'onNodeStatusChanged'
         | 'getSelfDisplayName'
         | 'getLocalPlatform'
         | 'getLocalLanUrls'
@@ -261,6 +266,7 @@ export function createGroupChatSyncManager(deps: GroupChatSyncManagerDependencie
   const inboundPeers = new Set<PeerSocketEntry>();
   const outboundConnections = new Map<string, OutboundNodeConnection>();
   const pendingMemberRequests = new Map<string, PendingMemberRequest>();
+  const reportedNeighborsByPeer = new Map<string, Set<string>>();
   const lastMembersSnapshotByPeer = new Map<
     string,
     {
@@ -274,11 +280,120 @@ export function createGroupChatSyncManager(deps: GroupChatSyncManagerDependencie
   let started = false;
   let unsubscribeLocalOp: (() => void) | null = null;
   let unsubscribeNodesChanged: (() => void) | null = null;
+  let unsubscribeNodeStatusChanged: (() => void) | null = null;
   let unsubscribeBlobReady: (() => void) | null = null;
 
   function extractSocketRemoteAddress(ws: WebSocket): string | undefined {
     const raw = (ws as unknown as { _socket?: { remoteAddress?: unknown } })._socket?.remoteAddress;
     return typeof raw === 'string' && raw.trim() ? raw.trim() : undefined;
+  }
+
+  function collectOnlineDirectNeighborPeerIds(): string[] {
+    const selfPeerId = syncService.getSelfPeerId();
+    const online = new Set<string>();
+    for (const peer of inboundPeers) {
+      if (peer.greeted && peer.peerId && peer.peerId !== selfPeerId && peer.ws.readyState === WS_OPEN_STATE) {
+        online.add(peer.peerId);
+      }
+    }
+    for (const conn of outboundConnections.values()) {
+      if (!conn.handshakeComplete || !conn.ws || conn.ws.readyState !== WS_OPEN_STATE) continue;
+      const peerId = (conn.remotePeerId || conn.node.peerId || conn.node.id || '').trim();
+      if (peerId && peerId !== selfPeerId) {
+        online.add(peerId);
+      }
+    }
+    for (const peerId of nodesService?.listOnlineDirectPeerIds?.() ?? []) {
+      const clean = peerId.trim();
+      if (clean && clean !== selfPeerId) {
+        online.add(clean);
+      }
+    }
+    return [...online].sort();
+  }
+
+  function applyRemoteNeighborList(reporterPeerId: string, rawNeighbors: unknown): void {
+    if (!Array.isArray(rawNeighbors)) return;
+    const selfPeerId = syncService.getSelfPeerId();
+    const cleanReporter = reporterPeerId.trim();
+    if (!cleanReporter || cleanReporter === selfPeerId) return;
+    const sanitized: string[] = [];
+    const seen = new Set<string>();
+    for (const item of rawNeighbors) {
+      if (typeof item !== 'string') continue;
+      const pid = item.trim();
+      if (!pid || pid === selfPeerId || pid === cleanReporter || !isValidPeerId(pid) || seen.has(pid)) continue;
+      seen.add(pid);
+      sanitized.push(pid);
+    }
+    const prevSet = reportedNeighborsByPeer.get(cleanReporter);
+    const changed = !(
+      (prevSet ? prevSet.size : 0) === sanitized.length
+      && sanitized.every((pid) => prevSet?.has(pid))
+    );
+    if (sanitized.length === 0) {
+      reportedNeighborsByPeer.delete(cleanReporter);
+    } else {
+      reportedNeighborsByPeer.set(cleanReporter, new Set(sanitized));
+    }
+    const nodesChanged = nodesService?.updatePeerOnlineNeighbors?.(cleanReporter, sanitized) ?? false;
+    if (changed || nodesChanged) {
+      groupChatService.broadcastNodesUpdated?.();
+    }
+  }
+
+  function clearRemoteNeighborList(reporterPeerId: string): void {
+    const cleanReporter = reporterPeerId.trim();
+    if (!cleanReporter) return;
+    const hadLocal = reportedNeighborsByPeer.delete(cleanReporter);
+    const hadNodes = nodesService?.clearPeerOnlineNeighbors?.(cleanReporter) ?? false;
+    if (hadLocal || hadNodes) {
+      groupChatService.broadcastNodesUpdated?.();
+    }
+  }
+
+  function broadcastPeerNeighbors(excludePeerId?: string | null): void {
+    const onlineNeighborPeerIds = collectOnlineDirectNeighborPeerIds();
+    const frame = {
+      type: 'peer_neighbors',
+      peerId: syncService.getSelfPeerId(),
+      onlineNeighborPeerIds,
+    };
+    const sentPeerIds = new Set<string>();
+    const cleanExclude = excludePeerId?.trim() || '';
+
+    for (const conn of outboundConnections.values()) {
+      if (!conn.handshakeComplete || !conn.ws || conn.ws.readyState !== WS_OPEN_STATE) continue;
+      const peerId = (conn.remotePeerId || conn.node.peerId || conn.node.id || '').trim();
+      if (!peerId || peerId === cleanExclude || sentPeerIds.has(peerId)) continue;
+      if (sendJson(conn.ws, frame)) {
+        sentPeerIds.add(peerId);
+      }
+    }
+
+    for (const peer of inboundPeers) {
+      if (!peer.greeted || !peer.peerId || peer.ws.readyState !== WS_OPEN_STATE) continue;
+      const peerId = peer.peerId.trim();
+      if (!peerId || peerId === cleanExclude || sentPeerIds.has(peerId)) continue;
+      if (sendJson(peer.ws, frame)) {
+        sentPeerIds.add(peerId);
+      }
+    }
+  }
+
+  function isPeerReachable(peerId: string): boolean {
+    const clean = peerId.trim();
+    if (!clean) return false;
+    if (clean === syncService.getSelfPeerId()) return true;
+    if (hasAnyLiveConnectionForPeer(clean)) return true;
+    if (nodesService?.isPeerReachable?.(clean)) return true;
+    if (nodesService?.isPeerOnline?.(clean)) return true;
+    for (const [reporterPeerId, neighbors] of reportedNeighborsByPeer.entries()) {
+      if (neighbors.has(clean) && (hasAnyLiveConnectionForPeer(reporterPeerId) || nodesService?.isPeerOnline?.(reporterPeerId))) {
+        return true;
+      }
+    }
+    return false;
   }
 
   function buildHelloFrame(type: 'hello' | 'hello_ack'): Record<string, unknown> {
@@ -291,6 +406,7 @@ export function createGroupChatSyncManager(deps: GroupChatSyncManagerDependencie
       displayName: nodesService?.getSelfDisplayName?.() ?? syncService.getSelfPeerId(),
       platform: nodesService?.getLocalPlatform?.() ?? process.platform,
       ...(urls.length > 0 ? { urls } : {}),
+      onlineNeighborPeerIds: collectOnlineDirectNeighborPeerIds(),
       watermarks: syncService.getWatermarks(),
       capabilities: [GROUP_SYNC_CAPABILITY_SYNC_V3, GROUP_SYNC_CAPABILITY_MEMBERS_RPC],
     };
@@ -533,6 +649,7 @@ export function createGroupChatSyncManager(deps: GroupChatSyncManagerDependencie
     raw: Record<string, unknown>,
     context: {
       onPeerIdentified: (peerId: string, capabilities: string[]) => void;
+      getPeerId?: () => string | null;
       isInbound: boolean;
       remoteAddress?: string;
       onOutboundHandshakeComplete?: () => void;
@@ -551,6 +668,9 @@ export function createGroupChatSyncManager(deps: GroupChatSyncManagerDependencie
         : [];
       context.onPeerIdentified(remotePeerId, capabilities);
       nodesService?.markNodeStatus?.(remotePeerId, 'online');
+      applyRemoteNeighborList(remotePeerId, raw.onlineNeighborPeerIds);
+      // Immediately inform other directly-connected peers that `remotePeerId` is now online via this node.
+      broadcastPeerNeighbors(remotePeerId);
 
       // B32: Reconcile peer URL immediately when remote IP or advertised URLs changed.
       const remoteUrls = Array.isArray(raw.urls)
@@ -574,6 +694,14 @@ export function createGroupChatSyncManager(deps: GroupChatSyncManagerDependencie
       sendMissingOpsToPeer(ws, peerWatermarks, remotePeerId);
       syncService.blobStore.resetRetryState?.();
       syncService.triggerMissingBlobPull();
+      return;
+    }
+
+    if (type === 'peer_neighbors' || type === 'status' || type === 'heartbeat') {
+      const reporterPeerId = context.getPeerId?.()?.trim() || '';
+      if (reporterPeerId && Array.isArray(raw.onlineNeighborPeerIds)) {
+        applyRemoteNeighborList(reporterPeerId, raw.onlineNeighborPeerIds);
+      }
       return;
     }
 
@@ -662,6 +790,7 @@ export function createGroupChatSyncManager(deps: GroupChatSyncManagerDependencie
         handleIncomingSyncFrame(ws, parsed, {
           isInbound: true,
           ...(remoteAddress ? { remoteAddress } : {}),
+          getPeerId: () => entry.peerId,
           onPeerIdentified: (peerId, capabilities) => {
             entry.peerId = peerId;
             entry.greeted = true;
@@ -679,7 +808,9 @@ export function createGroupChatSyncManager(deps: GroupChatSyncManagerDependencie
       rejectPendingRequestsForSocket(ws, 'disconnected');
       if (entry.peerId && !hasAnyLiveConnectionForPeer(entry.peerId)) {
         lastMembersSnapshotByPeer.delete(entry.peerId);
+        clearRemoteNeighborList(entry.peerId);
         nodesService?.markNodeStatus?.(entry.peerId, 'offline');
+        broadcastPeerNeighbors();
       }
     };
 
@@ -746,6 +877,7 @@ export function createGroupChatSyncManager(deps: GroupChatSyncManagerDependencie
         if (!parsed || typeof parsed !== 'object') return;
         handleIncomingSyncFrame(ws, parsed, {
           isInbound: false,
+          getPeerId: () => conn.remotePeerId || conn.node.peerId || conn.node.id,
           onPeerIdentified: (peerId, capabilities) => {
             conn.remotePeerId = peerId;
             conn.handshakeComplete = true;
@@ -773,7 +905,9 @@ export function createGroupChatSyncManager(deps: GroupChatSyncManagerDependencie
       const peerId = conn.remotePeerId || conn.node.peerId || conn.node.id;
       if (peerId && !hasAnyLiveConnectionForPeer(peerId)) {
         lastMembersSnapshotByPeer.delete(peerId);
+        clearRemoteNeighborList(peerId);
         nodesService?.markNodeStatus?.(peerId, 'offline');
+        broadcastPeerNeighbors();
       }
       if (!conn.stopped) {
         scheduleReconnect(conn);
@@ -795,6 +929,7 @@ export function createGroupChatSyncManager(deps: GroupChatSyncManagerDependencie
     }
 
     // Stop connections for unpaired peers.
+    const unpairedPeerIds: string[] = [];
     for (const [peerId, conn] of [...outboundConnections.entries()]) {
       if (!desiredByPeerId.has(peerId)) {
         conn.stopped = true;
@@ -812,7 +947,20 @@ export function createGroupChatSyncManager(deps: GroupChatSyncManagerDependencie
         conn.ws = null;
         outboundConnections.delete(peerId);
         lastMembersSnapshotByPeer.delete(peerId);
+        unpairedPeerIds.push(peerId);
       }
+    }
+    // P1-6: Explicitly clear 2-hop neighbor state & notify remaining direct peers whenever an outbound peer is unpaired
+    // (because clearing `conn.ws = null` above causes `handleDisconnect` to early-return).
+    if (unpairedPeerIds.length > 0) {
+      for (const peerId of unpairedPeerIds) {
+        if (!hasAnyLiveConnectionForPeer(peerId)) {
+          clearRemoteNeighborList(peerId);
+          nodesService?.markNodeStatus?.(peerId, 'offline');
+          groupChatService.broadcastNodesUpdated?.({ nodeId: peerId, status: 'offline' });
+        }
+      }
+      broadcastPeerNeighbors();
     }
 
     // Start or update connections for paired peers.
@@ -1039,6 +1187,14 @@ export function createGroupChatSyncManager(deps: GroupChatSyncManagerDependencie
           reconcileOutboundNodes(nodes);
         });
       }
+      if (typeof nodesService.onNodeStatusChanged === 'function') {
+        unsubscribeNodeStatusChanged = nodesService.onNodeStatusChanged((event) => {
+          if (event.status === 'offline') {
+            clearRemoteNeighborList(event.peerId || event.nodeId);
+          }
+          broadcastPeerNeighbors();
+        });
+      }
     }
   }
 
@@ -1051,6 +1207,8 @@ export function createGroupChatSyncManager(deps: GroupChatSyncManagerDependencie
     unsubscribeLocalOp = null;
     unsubscribeNodesChanged?.();
     unsubscribeNodesChanged = null;
+    unsubscribeNodeStatusChanged?.();
+    unsubscribeNodeStatusChanged = null;
     for (const conn of outboundConnections.values()) {
       conn.stopped = true;
       if (conn.reconnectTimer) {
@@ -1080,6 +1238,7 @@ export function createGroupChatSyncManager(deps: GroupChatSyncManagerDependencie
     }
     pendingMemberRequests.clear();
     lastMembersSnapshotByPeer.clear();
+    reportedNeighborsByPeer.clear();
   }
 
   return {
@@ -1090,6 +1249,8 @@ export function createGroupChatSyncManager(deps: GroupChatSyncManagerDependencie
     queryRemoteMembers,
     getStatusSnapshots,
     hasAnyLiveConnectionForPeer,
+    isPeerReachable,
+    broadcastPeerNeighbors,
     broadcastLiveOp,
   };
 }

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   Check,
   Copy,
@@ -36,13 +37,23 @@ type NodeManagerModalProps = {
   onClose: () => void;
 };
 
+type NodeManagerContentProps = {
+  isActive?: boolean;
+  onRefreshingChange?: (refreshing: boolean) => void;
+  refreshTrigger?: number;
+};
+
 type FormMode =
   | { kind: 'idle' }
   | { kind: 'create' }
   | { kind: 'edit'; node: WorkbenchNodeInfo };
 
-/** Modal for viewing/copying the local node pairing token and adding, testing, editing or removing remote machines. */
-export default function NodeManagerModal({ isOpen, onClose }: NodeManagerModalProps) {
+/** Reusable remote node management content (local pairing key, LAN discovery, paired nodes list & CRUD form). */
+export function NodeManagerContent({
+  isActive = true,
+  onRefreshingChange,
+  refreshTrigger = 0,
+}: NodeManagerContentProps) {
   const {
     selfPeerId,
     nodes,
@@ -115,7 +126,7 @@ export default function NodeManagerModal({ isOpen, onClose }: NodeManagerModalPr
   }, [discoveredPeers, remoteNodes]);
 
   useEffect(() => {
-    if (!isOpen) return;
+    if (!isActive) return;
     let disposed = false;
     void getSelfPairingInfo()
       .then((info) => {
@@ -128,18 +139,26 @@ export default function NodeManagerModal({ isOpen, onClose }: NodeManagerModalPr
     return () => {
       disposed = true;
     };
-  }, [fetchDiscoveredPeersList, getSelfPairingInfo, isOpen]);
+  }, [fetchDiscoveredPeersList, getSelfPairingInfo, isActive]);
+
+  const handleRefresh = useCallback(async () => {
+    setIsRefreshing(true);
+    onRefreshingChange?.(true);
+    try {
+      await Promise.all([refreshNodes(), loadDiscoveredPeers()]);
+    } finally {
+      setIsRefreshing(false);
+      onRefreshingChange?.(false);
+    }
+  }, [loadDiscoveredPeers, onRefreshingChange, refreshNodes]);
 
   useEffect(() => {
-    if (!isOpen) return;
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') onClose();
-    };
-    document.addEventListener('keydown', handleKeyDown);
-    return () => document.removeEventListener('keydown', handleKeyDown);
-  }, [isOpen, onClose]);
+    if (refreshTrigger > 0 && isActive) {
+      void handleRefresh();
+    }
+  }, [handleRefresh, isActive, refreshTrigger]);
 
-  if (!isOpen) return null;
+  if (!isActive) return null;
 
   const openCreateForm = (prefill?: { name?: string; url?: string }) => {
     setFormMode({ kind: 'create' });
@@ -183,15 +202,6 @@ export default function NodeManagerModal({ isOpen, onClose }: NodeManagerModalPr
       setFormError(err instanceof Error ? err.message : '保存本机别名失败');
     } finally {
       setSavingLocalName(false);
-    }
-  };
-
-  const handleRefresh = async () => {
-    setIsRefreshing(true);
-    try {
-      await Promise.all([refreshNodes(), loadDiscoveredPeers()]);
-    } finally {
-      setIsRefreshing(false);
     }
   };
 
@@ -277,44 +287,7 @@ export default function NodeManagerModal({ isOpen, onClose }: NodeManagerModalPr
   };
 
   return (
-    <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4 backdrop-blur-[1px]"
-      onMouseDown={(event) => {
-        if (event.target === event.currentTarget) onClose();
-      }}
-    >
-      <div
-        role="dialog"
-        aria-modal="true"
-        aria-label="管理远程机器"
-        className="flex max-h-[85vh] w-full max-w-lg flex-col overflow-hidden rounded-xl border border-border bg-card shadow-2xl"
-      >
-        <div className="flex items-center justify-between border-b border-border px-4 py-3">
-          <div className="flex items-center gap-2">
-            <Server className="h-4 w-4 text-primary" />
-            <h2 className="text-sm font-semibold text-foreground">管理远程机器</h2>
-          </div>
-          <div className="flex items-center gap-1">
-            <button
-              type="button"
-              onClick={() => void handleRefresh()}
-              title="刷新在线状态"
-              className="rounded-md p-1 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
-            >
-              <RefreshCw className={`h-3.5 w-3.5 ${isRefreshing ? 'animate-spin' : ''}`} />
-            </button>
-            <button
-              type="button"
-              onClick={onClose}
-              aria-label="关闭"
-              className="rounded-md p-1 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
-            >
-              <PixelCloseIcon className="h-3.5 w-3.5" />
-            </button>
-          </div>
-        </div>
-
-        <div className="space-y-4 overflow-y-auto p-4 text-xs">
+    <div data-testid="node-manager-content" className="space-y-4 text-xs">
           {/* Local node identity & pairing key */}
           <div className="rounded-lg border border-border/80 bg-muted/35 p-3">
             <div className="mb-1.5 flex items-center justify-between gap-2">
@@ -621,8 +594,78 @@ export default function NodeManagerModal({ isOpen, onClose }: NodeManagerModalPr
               </div>
             </form>
           )}
+    </div>
+  );
+}
+
+/** Top-level portal modal (`z-[9900]`) for managing remote machines, safe from sidebar stacking-context clipping. */
+export default function NodeManagerModal({ isOpen, onClose }: NodeManagerModalProps) {
+  const [isRefreshing, setIsRefreshing] = useState(false);
+  const [refreshTrigger, setRefreshTrigger] = useState(0);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && !event.defaultPrevented && !event.isComposing) {
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [isOpen, onClose]);
+
+  if (!isOpen) return null;
+
+  const modalContent = (
+    <div
+      data-escape-layer
+      data-testid="node-manager-modal-backdrop"
+      className="fixed inset-0 z-[9900] flex items-center justify-center bg-black/55 p-4 backdrop-blur-[1px]"
+      onMouseDown={(event) => {
+        if (event.target === event.currentTarget) onClose();
+      }}
+    >
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label="管理远程机器"
+        className="flex max-h-[85vh] w-full max-w-lg flex-col overflow-hidden rounded-xl border border-border bg-card shadow-2xl"
+      >
+        <div className="flex items-center justify-between border-b border-border px-4 py-3">
+          <div className="flex items-center gap-2">
+            <Server className="h-4 w-4 text-primary" />
+            <h2 className="text-sm font-semibold text-foreground">管理远程机器</h2>
+          </div>
+          <div className="flex items-center gap-1">
+            <button
+              type="button"
+              onClick={() => setRefreshTrigger((prev) => prev + 1)}
+              title="刷新在线状态"
+              className="rounded-md p-1 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${isRefreshing ? 'animate-spin' : ''}`} />
+            </button>
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="关闭"
+              className="rounded-md p-1 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+            >
+              <PixelCloseIcon className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        </div>
+
+        <div className="overflow-y-auto p-4">
+          <NodeManagerContent
+            isActive={isOpen}
+            onRefreshingChange={setIsRefreshing}
+            refreshTrigger={refreshTrigger}
+          />
         </div>
       </div>
     </div>
   );
+
+  return typeof document !== 'undefined' ? createPortal(modalContent, document.body) : modalContent;
 }

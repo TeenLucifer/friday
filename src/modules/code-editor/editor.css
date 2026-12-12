@@ -3,7 +3,7 @@
 .workspace-markdown .vditor-ir { height: 100%; overflow: auto; }
 .workspace-markdown .vditor-reset { font-size: var(--workspace-editor-font-size, 14px); }
 .workspace-markdown .vditor-toolbar { padding-inline: 8px !important; flex-shrink: 0; }
-.workspace-markdown .vditor-ir pre.vditor-reset { padding: 16px 24px 40px !important; }
+.workspace-markdown .vditor-ir pre.vditor-reset { padding: 16px 28px 40px 44px !important; }
 .dark .workspace-markdown.vditor { --panel-background-color: #282a36; --textarea-background-color: #282a36; --textarea-text-color: #f8f8f2; --toolbar-background-color: #21222c; --border-color: #44475a; }
 .dark .workspace-markdown .vditor-reset pre,
 .dark .workspace-markdown .vditor-reset .hljs { background-color: #21222c; color: #f8f8f2; }

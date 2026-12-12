@@ -334,7 +334,7 @@ describe('group-chat SQLite migration from legacy schema', () => {
       assert.equal(mergedUserDm.updatedAt, '2026-12-10T09:00:00.000Z');
       assert.ok(
         mergedUserDm.participants.some(
-          (p) => p.key === 'agent:local:friday-high' && p.agentId === 'friday-high' && p.sessionId === 'sid-friday-new',
+          (p) => p.key === 'agent:local:friday-high' && p.agentId === 'friday-high' && p.sessionId === undefined,
         ),
       );
 

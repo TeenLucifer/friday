@@ -7,6 +7,7 @@ import {
   ChevronRight,
   FolderOpen,
   MessageSquare,
+  RefreshCw,
   RotateCcw,
   Terminal,
   UserMinus,
@@ -38,6 +39,10 @@ import {
   type StartDmTarget,
 } from '@/modules/group-chat/context/GroupChatContext';
 import { PokemonAvatar, readAvatarPokemonId } from '@/modules/group-chat/GroupChatAvatar';
+import {
+  GroupChatProjectFilesPanel,
+  type ProjectFilesRootItem,
+} from '@/modules/group-chat/GroupChatProjectFilesPanel';
 import {
   getPokemonAvatarById,
   getPokemonAvatarForTask,
@@ -148,6 +153,8 @@ function writePersistedNodeExpandedMap(next: Record<string, boolean>): void {
   }
 }
 
+export type GroupChatRightSidebarTab = 'members' | 'files';
+
 type GroupChatMembersSidebarProps = {
   activeChannel?: GroupChannelSummary | null;
   members: GroupMemberRecord[];
@@ -160,6 +167,17 @@ type GroupChatMembersSidebarProps = {
   onMentionMember?: (session: SessionMemberItem) => void;
   onFocusTask: (taskId: string, nodeId?: string) => void;
   onCollapse?: () => void;
+  activeTab?: GroupChatRightSidebarTab;
+  onActiveTabChange?: (tab: GroupChatRightSidebarTab) => void;
+  selectedFilesRootPath?: string | null;
+  onSelectedFilesRootPathChange?: (path: string | null) => void;
+  onInsertFileReference?: (filePath: string) => void;
+  onOpenTaskFile?: (filePath: string, nodeId: string) => void;
+  onOpenAdHocFilesRoot?: (root: ProjectFilesRootItem) => void;
+  adHocFilesRoot?: ProjectFilesRootItem | null;
+  /** Whether the hosting GroupChat Dockview tab is currently active (guards global Escape shortcut). */
+  isPanelActive?: boolean;
+  isComposerReadOnly?: boolean;
 };
 
 function normalizeParticipantNode(nodeId?: string | null): string {
@@ -195,7 +213,7 @@ function matchLiveMemberForParticipant(
 ): GroupMemberRecord | null {
   const pMeta = participant as ParticipantWithAgentMeta;
   const pNode = normalizeParticipantNode(participant.nodeId);
-  const pAgentId = pMeta.agentId?.trim() || '';
+  const pAgentId = extractParticipantAgentId(pMeta) || '';
   const pTaskId = participant.taskId?.trim() || '';
   const pSessionId = (resolvedSessionId?.trim() || participant.sessionId?.trim() || '').toLowerCase();
 
@@ -208,9 +226,18 @@ function matchLiveMemberForParticipant(
     if (bySession) return bySession;
   }
 
-  // When a participant has an explicit `agentId` (e.g. a newly created PM with `sessionId: null`),
-  // NEVER fall back to matching by `taskId` — otherwise it steals a sibling project member's live session!
+  // Match by `(nodeId, agentId)` when `sessionId` was stripped from `participants_json` in v3.1.0,
+  // while still NEVER falling back to bare `taskId` for an explicit `agentId` (prevents stealing sibling sessions).
   if (pAgentId) {
+    const pAgentLower = pAgentId.toLowerCase();
+    const sameAgent = members.filter((m) => {
+      const mAgentId = (m as MemberRecordWithMeta).agentId?.trim().toLowerCase() || '';
+      return normalizeParticipantNode(m.nodeId) === pNode && mAgentId === pAgentLower;
+    });
+    if (sameAgent.length > 0) {
+      const rank = (m: GroupMemberRecord) => (m.alive && m.busy ? 2 : m.alive ? 1 : 0);
+      return [...sameAgent].sort((a, b) => rank(b) - rank(a))[0] ?? null;
+    }
     return null;
   }
 
@@ -388,14 +415,6 @@ export function formatCompactNodeTag(
 
   if (effectiveName && effectiveName !== '本机' && !isLocalNode(effectiveName)) {
     return effectiveName.length > 8 ? `${effectiveName.slice(0, 8)}…` : effectiveName;
-  }
-
-  if (local && typeof navigator !== 'undefined') {
-    const ua = `${navigator.platform || ''} ${navigator.userAgent || ''}`;
-    if (/mac|iphone|ipad|ipod/i.test(ua)) return 'Mac';
-    if (/(?:^|[^a-z])win/i.test(ua)) return 'Win';
-    if (/linux/i.test(ua)) return 'Linux';
-    return null;
   }
 
   return local ? null : normalizedId.slice(0, 8);
@@ -693,9 +712,56 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
   onMentionMember,
   onFocusTask,
   onCollapse,
+  activeTab,
+  onActiveTabChange,
+  selectedFilesRootPath = null,
+  onSelectedFilesRootPathChange,
+  onInsertFileReference,
+  onOpenTaskFile,
+  onOpenAdHocFilesRoot,
+  adHocFilesRoot = null,
+  isPanelActive = true,
+  isComposerReadOnly = false,
 }: GroupChatMembersSidebarProps) {
   const isProjectGroup = Boolean(activeChannel && isProjectGroupChannel(activeChannel));
   const isArchivedProjectGroup = Boolean(activeChannel && isArchivedProjectChannel(activeChannel));
+  const isDmOnlyFilesMode = Boolean(activeChannel && activeChannel.kind === 'dm' && adHocFilesRoot);
+  const projectTarget = useMemo(
+    () => (isProjectGroup && activeChannel ? resolveProjectChannelTarget(activeChannel) : null),
+    [activeChannel, isProjectGroup],
+  );
+  const canShowFilesTab = Boolean((isProjectGroup && projectTarget) || adHocFilesRoot);
+  const [internalActiveTab, setInternalActiveTab] = useState<GroupChatRightSidebarTab>('members');
+  const [filesRefreshVersion, setFilesRefreshVersion] = useState(0);
+  const effectiveTab: GroupChatRightSidebarTab = isDmOnlyFilesMode
+    ? 'files'
+    : canShowFilesTab
+      ? (activeTab ?? internalActiveTab)
+      : 'members';
+  const handleSelectTab = useCallback(
+    (nextTab: GroupChatRightSidebarTab) => {
+      if (!canShowFilesTab && nextTab === 'files') return;
+      if (onActiveTabChange) {
+        onActiveTabChange(nextTab);
+      } else {
+        setInternalActiveTab(nextTab);
+      }
+    },
+    [canShowFilesTab, onActiveTabChange],
+  );
+
+  useEffect(() => {
+    if (!onCollapse || effectiveTab !== 'files' || !isPanelActive) return undefined;
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || event.defaultPrevented) return;
+      if (typeof document !== 'undefined' && document.querySelector('[role="dialog"], [role="menu"]')) {
+        return;
+      }
+      onCollapse();
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [effectiveTab, isPanelActive, onCollapse]);
   const groupChatContext = useGroupChatOptional();
   const tasksCtx = useTasksSafe();
   const publishedAgents = usePublishedAgentsSnapshot();
@@ -985,14 +1051,34 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
   const handleOpenMemberWorkspaceDir = useCallback(
     (session: SessionMemberItem) => {
       const resolved = resolveMemberAgentContext(session);
-      if (!resolved.workspaceDir || !tasksCtx?.openRepoDrawer) return;
+      if (!resolved.workspaceDir) return;
+      if (onOpenAdHocFilesRoot) {
+        onOpenAdHocFilesRoot({
+          id: `agent-dir:${resolved.nodeId}:${resolved.resolvedAgentId ?? session.taskId}`,
+          kind: 'project-dir',
+          label: `${session.displayName} · 工作目录`,
+          path: resolved.workspaceDir,
+          nodeId: resolved.nodeId,
+        });
+        return;
+      }
+      if (groupChatContext?.requestChatFilesDrawer) {
+        groupChatContext.requestChatFilesDrawer({
+          path: resolved.workspaceDir,
+          label: `${session.displayName} · 工作目录`,
+          nodeId: resolved.nodeId,
+          mode: 'ad-hoc',
+        });
+        return;
+      }
+      if (!tasksCtx?.openRepoDrawer) return;
       tasksCtx.openRepoDrawer({
         name: session.displayName,
         path: resolved.workspaceDir,
         ...(isRemoteNode(resolved.nodeId) ? { nodeId: resolved.nodeId } : {}),
       });
     },
-    [resolveMemberAgentContext, tasksCtx],
+    [groupChatContext, onOpenAdHocFilesRoot, resolveMemberAgentContext, tasksCtx],
   );
 
   const handleRemoveMemberFromProject = useCallback(
@@ -1517,12 +1603,30 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
     );
   };
 
+  const isProjectNodeOffline = Boolean(
+    projectTarget
+    && (
+      isRemoteNodeOffline(projectTarget.nodeId, offlineRemoteNodeIds)
+      || Boolean(tasksCtx?.snapshotsByNode?.[normalizeParticipantNode(projectTarget.nodeId)]?.isOffline)
+      || Boolean(tasksCtx?.getNodeSnapshot?.(normalizeParticipantNode(projectTarget.nodeId))?.isOffline)
+    ),
+  );
+
   return (
     <aside
       data-testid="group-chat-members-sidebar"
       data-members-scope={isProjectGroup ? 'project' : 'global'}
       data-members-readonly={isArchivedProjectGroup ? 'true' : 'false'}
-      aria-label={isArchivedProjectGroup ? '历史参与成员面板（只读）' : isProjectGroup ? '项目群成员面板' : '在线成员面板'}
+      data-active-tab={effectiveTab}
+      aria-label={
+        effectiveTab === 'files'
+          ? '项目文件面板'
+          : isArchivedProjectGroup
+            ? '历史参与成员面板（只读）'
+            : isProjectGroup
+              ? '项目群成员面板'
+              : '在线成员面板'
+      }
       style={{ width: sidebarWidth }}
       className="relative flex h-full shrink-0 flex-col border-l border-border/60 bg-card/45"
     >
@@ -1552,63 +1656,133 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
       </div>
 
       <header className="flex h-11 shrink-0 items-center justify-between gap-1.5 border-b border-border/60 px-2.5">
-        {isProjectGroup ? (
+        {isDmOnlyFilesMode ? (
           <div className="flex min-w-0 items-center gap-1.5">
-            <span
-              data-testid="project-group-members-heading"
-              className="truncate text-xs font-semibold text-foreground"
+            <span className="truncate text-xs font-semibold text-foreground">文件</span>
+          </div>
+        ) : canShowFilesTab ? (
+          <div
+            role="tablist"
+            aria-label="项目群右侧面板"
+            className="flex h-full min-w-0 items-stretch gap-3"
+          >
+            <button
+              type="button"
+              role="tab"
+              data-testid="group-chat-right-tab-members"
+              aria-selected={effectiveTab === 'members'}
+              onClick={() => handleSelectTab('members')}
+              className={`-mb-px inline-flex h-full min-w-0 items-center gap-1 border-b-2 text-xs transition-colors focus:outline-none ${
+                effectiveTab === 'members'
+                  ? 'border-primary font-semibold text-foreground'
+                  : 'border-transparent font-normal text-muted-foreground hover:text-foreground'
+              }`}
             >
-              {isArchivedProjectGroup ? `历史成员 (${projectMembers.length})` : `项目群成员 (${projectMembers.length})`}
-            </span>
-            {isArchivedProjectGroup && (
               <span
-                data-testid="project-group-members-readonly-badge"
-                className="shrink-0 rounded-[2px] border border-border/80 bg-muted/85 px-1 py-0.5 text-[9px] font-medium leading-none text-muted-foreground"
+                data-testid={isProjectGroup ? 'project-group-members-heading' : undefined}
+                className="truncate"
               >
-                只读
+                {isProjectGroup
+                  ? (isArchivedProjectGroup ? `历史成员 (${projectMembers.length})` : `成员 (${projectMembers.length})`)
+                  : '成员'}
               </span>
-            )}
+              {isProjectGroup && isArchivedProjectGroup && (
+                <span
+                  data-testid="project-group-members-readonly-badge"
+                  className="shrink-0 rounded-[2px] border border-border/80 bg-muted/85 px-1 py-0.5 text-[9px] font-medium leading-none text-muted-foreground"
+                >
+                  只读
+                </span>
+              )}
+            </button>
+            <button
+              type="button"
+              role="tab"
+              data-testid="group-chat-right-tab-files"
+              aria-selected={effectiveTab === 'files'}
+              onClick={() => handleSelectTab('files')}
+              className={`-mb-px inline-flex h-full shrink-0 items-center border-b-2 text-xs transition-colors focus:outline-none ${
+                effectiveTab === 'files'
+                  ? 'border-primary font-semibold text-foreground'
+                  : 'border-transparent font-normal text-muted-foreground hover:text-foreground'
+              }`}
+            >
+              文件
+            </button>
           </div>
         ) : (
           <div className="flex min-w-0 items-center gap-1.5">
             <span className="text-xs font-semibold text-foreground">成员</span>
           </div>
         )}
-        {onCollapse && (
-          <button
-            type="button"
-            data-testid="group-chat-members-sidebar-collapse"
-            aria-label="收起群成员"
-            title="收起群成员"
-            onClick={onCollapse}
-            className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
-          >
-            <PixelChevronsRightIcon className="h-3.5 w-3.5" />
-          </button>
-        )}
+        <div className="flex shrink-0 items-center gap-0.5">
+          {canShowFilesTab && effectiveTab === 'files' && (
+            <button
+              type="button"
+              data-testid="group-chat-files-refresh"
+              aria-label="刷新文件列表"
+              title="刷新文件列表"
+              onClick={() => setFilesRefreshVersion((prev) => prev + 1)}
+              className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+            >
+              <RefreshCw className="h-3 w-3" />
+            </button>
+          )}
+          {onCollapse && (
+            <button
+              type="button"
+              data-testid="group-chat-members-sidebar-collapse"
+              aria-label="收起群成员"
+              title={effectiveTab === 'files' ? '收起面板 (Esc)' : '收起群成员'}
+              onClick={onCollapse}
+              className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+            >
+              <PixelChevronsRightIcon className="h-3.5 w-3.5" />
+            </button>
+          )}
+        </div>
       </header>
 
-      <div className="min-h-0 flex-1 space-y-2 overflow-y-auto px-1.5 pb-2.5 pt-1.5">
-        {isProjectGroup ? (
-          projectMembers.length > 0 ? (
-            <div data-testid="project-members-list" className="space-y-0.5">
-              {projectMembers.map(renderProjectMemberRow)}
+      {canShowFilesTab && effectiveTab === 'files' && (projectTarget || adHocFilesRoot) ? (
+        <GroupChatProjectFilesPanel
+          projectTaskId={projectTarget?.taskId ?? ''}
+          projectNodeId={adHocFilesRoot?.nodeId ?? projectTarget?.nodeId ?? 'local'}
+          selectedRootPath={adHocFilesRoot ? adHocFilesRoot.path : selectedFilesRootPath}
+          onSelectedRootPathChange={onSelectedFilesRootPathChange}
+          refreshVersion={filesRefreshVersion}
+          isReadOnly={isComposerReadOnly || isArchivedProjectGroup}
+          isNodeOffline={
+            adHocFilesRoot
+              ? isRemoteNodeOffline(adHocFilesRoot.nodeId, offlineRemoteNodeIds)
+              : isProjectNodeOffline
+          }
+          onInsertFileReference={onInsertFileReference}
+          onOpenTaskFile={onOpenTaskFile}
+          adHocRoot={adHocFilesRoot}
+        />
+      ) : (
+        <div className="min-h-0 flex-1 space-y-2 overflow-y-auto px-1.5 pb-2.5 pt-1.5">
+          {isProjectGroup ? (
+            projectMembers.length > 0 ? (
+              <div data-testid="project-members-list" className="space-y-0.5">
+                {projectMembers.map(renderProjectMemberRow)}
+              </div>
+            ) : (
+              <div className="px-2 py-6 text-center text-[11px] text-muted-foreground">
+                {isLoading ? '正在加载项目群成员…' : isArchivedProjectGroup ? '暂无历史参与记录' : '该项目群暂无成员'}
+              </div>
+            )
+          ) : globalNodeGroups.length > 0 ? (
+            <div data-testid="members-flat-list" className="space-y-2">
+              {globalNodeGroups.map(renderNodeGroup)}
             </div>
           ) : (
             <div className="px-2 py-6 text-center text-[11px] text-muted-foreground">
-              {isLoading ? '正在加载项目群成员…' : isArchivedProjectGroup ? '暂无历史参与记录' : '该项目群暂无成员'}
+              {isLoading ? '正在查询实时成员…' : '暂无活跃成员'}
             </div>
-          )
-        ) : globalNodeGroups.length > 0 ? (
-          <div data-testid="members-flat-list" className="space-y-2">
-            {globalNodeGroups.map(renderNodeGroup)}
-          </div>
-        ) : (
-          <div className="px-2 py-6 text-center text-[11px] text-muted-foreground">
-            {isLoading ? '正在查询实时成员…' : '暂无活跃成员'}
-          </div>
-        )}
-      </div>
+          )}
+        </div>
+      )}
 
       <AppContextMenu
         anchor={memberContextMenu.state?.anchor ?? null}

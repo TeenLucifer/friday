@@ -302,3 +302,71 @@ test('NodesContext.isNodeOffline treats unknown third-party relayed peerIds as o
   // Unknown third-party relayed peerId (not in direct `nodes` list) defaults to offline read-only (true).
   assert.equal(result.current.isNodeOffline('peer-relayed-third-party'), true);
 });
+
+test('NodeManagerModal portals directly to document.body at z-[9900] and closes on Escape (UX-01)', async () => {
+  nodesListMock.mockResolvedValue(
+    jsonResponse({
+      selfPeerId: SELF_PEER_ID,
+      nodes: [
+        { id: SELF_PEER_ID, name: 'MacBook', displayName: 'MacBook', status: 'online', isLocal: true, platform: 'darwin' },
+      ] satisfies WorkbenchNodeInfo[],
+    }),
+  );
+
+  const onClose = vi.fn();
+  const { container } = render(
+    React.createElement(
+      NodesProvider,
+      null,
+      React.createElement(NodeManagerModal, { isOpen: true, onClose }),
+    ),
+  );
+
+  const modal = await screen.findByTestId('node-manager-modal-backdrop');
+  assert.equal(modal.parentElement, document.body);
+  assert.equal(container.contains(modal), false);
+  assert.ok(modal.className.includes('z-[9900]'));
+  assert.equal(modal.hasAttribute('data-escape-layer'), true);
+
+  fireEvent.keyDown(window, { key: 'Escape' });
+  assert.equal(onClose.mock.calls.length, 1);
+});
+
+test('NodesContext.registerMirroredNodes surfaces 2-hop synced nodes in NodePillSwitcher with offline badge (UX-05)', async () => {
+  nodesListMock.mockResolvedValue(
+    jsonResponse({
+      selfPeerId: SELF_PEER_ID,
+      nodes: [
+        { id: SELF_PEER_ID, name: 'MacBook', displayName: 'MacBook', status: 'online', isLocal: true, platform: 'darwin' },
+        { id: WIN_PEER_ID, name: 'Win工作机', displayName: 'Win工作机', status: 'online', isLocal: false, platform: 'win32' },
+      ] satisfies WorkbenchNodeInfo[],
+    }),
+  );
+
+  function Harness() {
+    const { registerMirroredNodes } = useNodes();
+    React.useEffect(() => {
+      registerMirroredNodes?.([
+        { id: 'node-e2e-gamma', displayName: 'Gamma 二跳机', status: 'offline' },
+      ]);
+    }, [registerMirroredNodes]);
+    return React.createElement(
+      React.Fragment,
+      null,
+      React.createElement('div', { 'data-testid': 'switcher-all' }, React.createElement(NodePillSwitcher, { selectedNodeId: SELF_PEER_ID, onSelectNode: vi.fn() })),
+      React.createElement('div', { 'data-testid': 'switcher-online' }, React.createElement(NodePillSwitcher, { selectedNodeId: SELF_PEER_ID, onSelectNode: vi.fn(), onlineOnly: true })),
+    );
+  }
+
+  render(React.createElement(NodesProvider, null, React.createElement(Harness)));
+
+  const allContainer = screen.getByTestId('switcher-all');
+  const gammaBtn = await within(allContainer).findByTestId('node-pill-node-e2e-gamma');
+  assert.equal(gammaBtn.getAttribute('data-node-offline'), 'true');
+  assert.ok(gammaBtn.textContent?.includes('Gamma 二跳机'));
+  assert.ok(gammaBtn.textContent?.includes('离线'));
+
+  // onlineOnly mode still excludes offline 2-hop mirrored nodes.
+  const onlineContainer = screen.getByTestId('switcher-online');
+  assert.equal(within(onlineContainer).queryByTestId('node-pill-node-e2e-gamma'), null);
+});

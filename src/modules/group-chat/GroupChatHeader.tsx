@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { Eye, FileText, Folder, MoreHorizontal, PanelLeft, WifiOff } from 'lucide-react';
+import { AlertTriangle, Eye, FileText, Folder, MoreHorizontal, PanelLeft, Play, WifiOff } from 'lucide-react';
 
 import type { AgentAvatarIndex } from '@/modules/group-chat/agentAvatarIndex';
 import {
@@ -14,7 +14,11 @@ import {
   resolveNodeMachineBadge,
 } from '@/modules/group-chat/structuredMentions';
 import { FeishuChannelSyncButton } from '@/modules/im-bridge';
-import { SessionInlineRenameControl, TaskContextQuickActions } from '@/modules/tasks';
+import {
+  SessionInlineRenameControl,
+  TaskContextQuickActions,
+  type TaskContextDirectoryTarget,
+} from '@/modules/tasks';
 import { COORDINATOR_TASK_ID, getCurrentSelfPeerId, isLocalNode, normalizePeerId } from '@/shared/nodeRouting';
 import type {
   GroupChannelParticipant,
@@ -97,6 +101,9 @@ export type GroupChatHeaderProps = {
   onToggleMembersSidebar: () => void;
   onToggleChannelPin: (channelId: string) => void;
   onOpenMessageTerminal: (target: OpenMessageTerminalTarget & { agentId?: string | null }) => void;
+  onResumeAutoWakeup?: (channelId: string) => Promise<unknown>;
+  onOpenProjectFilesRoot?: (target: TaskContextDirectoryTarget) => void;
+  activeProjectFilesPath?: string | null;
 };
 
 /** Top channel bar for GroupChatPanel: avatar/title, project/DM quick actions, pin/members/terminal controls, and socket warning. */
@@ -132,6 +139,9 @@ export function GroupChatHeader({
   onToggleMembersSidebar,
   onToggleChannelPin,
   onOpenMessageTerminal,
+  onResumeAutoWakeup,
+  onOpenProjectFilesRoot,
+  activeProjectFilesPath = null,
 }: GroupChatHeaderProps) {
   const dmPeer = !isGroupChannel ? (channelDisplay.focusAgent ?? channelDisplay.primaryAgent) : null;
   const dmPeerNodeId = dmPeer ? normalizePeerId(dmPeer.nodeId) : null;
@@ -150,11 +160,29 @@ export function GroupChatHeader({
   const isAvatarEditLocked = isProjectGroup && (isOwnerOffline || isArchivedProjectGroup);
   // Controls the compact "More" popover in DM headers that folds lower-frequency personal workspace actions.
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
+  const [isResumingAutoWake, setIsResumingAutoWake] = useState(false);
+  const [resumeAutoWakeError, setResumeAutoWakeError] = useState<string | null>(null);
   const moreMenuRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     setMoreMenuOpen(false);
+    setIsResumingAutoWake(false);
+    setResumeAutoWakeError(null);
   }, [activeChannelId]);
+
+  const isAutoWakePaused = Boolean(activeChannel.autoWakePausedAt);
+  const handleResumeAutoWakeup = async () => {
+    if (!onResumeAutoWakeup || isResumingAutoWake) return;
+    setIsResumingAutoWake(true);
+    setResumeAutoWakeError(null);
+    try {
+      await onResumeAutoWakeup(activeChannelId);
+    } catch (err) {
+      setResumeAutoWakeError(err instanceof Error ? err.message : '恢复自动唤醒失败');
+    } finally {
+      setIsResumingAutoWake(false);
+    }
+  };
 
   useEffect(() => {
     if (!moreMenuOpen) return undefined;
@@ -188,7 +216,8 @@ export function GroupChatHeader({
   );
 
   return (
-    <header className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-border/60 bg-background/95 px-4">
+    <div className="shrink-0">
+      <header className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-border/60 bg-background/95 px-4">
       <div className="flex min-w-0 shrink items-center gap-2.5">
         <button
           type="button"
@@ -348,6 +377,8 @@ export function GroupChatHeader({
             nodeId={projectGroupTarget.nodeId}
             popoverAlign="right"
             mode="project"
+            onOpenDirectoryTarget={onOpenProjectFilesRoot}
+            activeDirectoryPath={activeProjectFilesPath}
             className="hidden min-w-0 justify-end sm:flex"
           />
         )}
@@ -386,18 +417,11 @@ export function GroupChatHeader({
                     onClick={() => {
                       if (isOwnerOffline) return;
                       setMoreMenuOpen(false);
-                      onToggleRepoDrawer(
-                        dmPersonalContext.isRemote
-                          ? {
-                              name: dmPersonalContext.label,
-                              path: dmPersonalContext.workspaceDir,
-                              nodeId: dmPersonalContext.nodeId,
-                            }
-                          : {
-                              name: dmPersonalContext.label,
-                              path: dmPersonalContext.workspaceDir,
-                            },
-                      );
+                      onToggleRepoDrawer({
+                        name: dmPersonalContext.label,
+                        path: dmPersonalContext.workspaceDir,
+                        ...(dmPersonalContext.isRemote ? { nodeId: dmPersonalContext.nodeId } : {}),
+                      });
                     }}
                     title={isOwnerOffline ? '所属节点当前离线，暂不可访问目录' : `打开个人目录：${dmPersonalContext.workspaceDir}`}
                     className={`flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${
@@ -579,6 +603,44 @@ export function GroupChatHeader({
           )}
         </div>
       </div>
-    </header>
+      </header>
+      {isAutoWakePaused && (
+        <div
+          data-testid="chat-auto-wake-paused-banner"
+          role="alert"
+          className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-500/35 bg-amber-500/10 px-4 py-2 text-xs text-amber-900 dark:border-amber-400/30 dark:bg-amber-400/10 dark:text-amber-200"
+        >
+          <div className="flex min-w-0 items-center gap-2">
+            <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
+            <span className="min-w-0">
+              {activeChannel.autoWakePauseReason?.trim()
+                || '已达自动协作上限（10 分钟超过 30 轮），已暂停自动唤醒'}
+            </span>
+          </div>
+          <div className="flex shrink-0 items-center gap-2">
+            {resumeAutoWakeError && (
+              <span
+                data-testid="chat-resume-auto-wakeup-error"
+                className="text-[11px] text-destructive"
+              >
+                {resumeAutoWakeError}
+              </span>
+            )}
+            {onResumeAutoWakeup && (
+              <button
+                type="button"
+                data-testid="chat-resume-auto-wakeup-button"
+                disabled={isResumingAutoWake}
+                onClick={() => void handleResumeAutoWakeup()}
+                className="inline-flex shrink-0 items-center gap-1 rounded-md border border-amber-600/40 bg-background/90 px-2.5 py-1 text-[11px] font-medium text-amber-900 shadow-sm transition-colors hover:border-amber-600/70 hover:bg-amber-500/15 disabled:cursor-not-allowed disabled:opacity-55 dark:border-amber-400/40 dark:text-amber-100"
+              >
+                <Play className="h-3 w-3 shrink-0" />
+                <span>{isResumingAutoWake ? '恢复中…' : '恢复自动唤醒'}</span>
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+    </div>
   );
 }

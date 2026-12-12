@@ -967,7 +967,7 @@ export type FileTreeServiceDependencies = {
 export type FileTreeServices = {
   browseWorkspace(inputPath: string | null, includeFiles?: boolean): Promise<{
     path: string;
-    suggestions: Array<{ path: string; name: string; type: 'directory' | 'file'; isGitRepository?: true }>;
+    suggestions: Array<{ path: string; name: string; type: 'directory' | 'file'; isGitRepository?: true; modified?: string }>;
   }>;
   createWorkspaceFolder(folderPath: string): Promise<{ success: true; path: string }>;
   readTextFile(projectId: string, filePath: string): Promise<{ content: string; path: string }>;
@@ -1110,6 +1110,8 @@ export type GroupChannelParticipantKind = 'user' | 'owner' | 'task' | 'session';
 
 /**
  * Canonical participant descriptor persisted in `group_channels.participants_json`.
+ * Note: FRIDAY v3.1.0 strips `sessionId` from persisted `participants_json`; `sessionId`
+ * remains optional only for ephemeral read-side/UI hydration compatibility.
  */
 export type GroupChannelParticipant = {
   key: string;
@@ -1118,6 +1120,7 @@ export type GroupChannelParticipant = {
   nodeName?: string;
   taskId?: string | null;
   taskTitle?: string | null;
+  /** @deprecated Ephemeral read-side only; never persisted in `group_channels.participants_json`. */
   sessionId?: string | null;
   sessionLabel?: string | null;
   agentId?: string | null;
@@ -1142,6 +1145,8 @@ export type GroupChannelRecord = {
   rev?: number;
   deletedAt?: string | null;
   hidden?: boolean;
+  autoWakePausedAt?: string | null;
+  autoWakePauseReason?: string | null;
   createdAt: string;
   updatedAt: string;
 };
@@ -1176,6 +1181,8 @@ export type UpsertGroupChannelDbInput = {
   projectId?: string | null;
   projectStatus?: WorkbenchTaskStatus | null;
   participants?: GroupChannelParticipant[];
+  autoWakePausedAt?: string | null;
+  autoWakePauseReason?: string | null;
   createdAt?: string;
   updatedAt?: string;
 };

@@ -34,6 +34,8 @@ export type UseChatScrollAnchorOptions = {
   isLoading: boolean;
   isLoadingOlder: boolean;
   activeChannelUnread: number;
+  /** When true (e.g. boss reading agent-to-agent oversight DM), never fires markRead. */
+  skipMarkRead?: boolean;
   loadOlderMessages: (channelId?: string) => Promise<void>;
   markRead: (lastReadSortKey?: string, channelId?: string) => Promise<void>;
 };
@@ -53,6 +55,7 @@ export function useChatScrollAnchor({
   isLoading,
   isLoadingOlder,
   activeChannelUnread,
+  skipMarkRead = false,
   loadOlderMessages,
   markRead,
 }: UseChatScrollAnchorOptions) {
@@ -139,14 +142,14 @@ export function useChatScrollAnchor({
   );
 
   const maybeMarkLatestRead = useCallback(() => {
-    if (!effectiveActive || !latestSortKey) return;
+    if (skipMarkRead || !effectiveActive || !latestSortKey) return;
     const prevMarked = lastMarkedByChannelRef.current[activeChannelId] ?? null;
     if (activeChannelUnread <= 0 && prevMarked !== null && compareHlc(prevMarked, latestSortKey) >= 0) {
       return;
     }
     lastMarkedByChannelRef.current[activeChannelId] = latestSortKey;
     void markRead(latestSortKey, activeChannelId);
-  }, [activeChannelId, activeChannelUnread, effectiveActive, latestSortKey, markRead]);
+  }, [activeChannelId, activeChannelUnread, effectiveActive, latestSortKey, markRead, skipMarkRead]);
 
   const triggerLoadOlder = useCallback(() => {
     if (!hasMore || isLoadingOlder || isLoading || messages.length === 0) return;

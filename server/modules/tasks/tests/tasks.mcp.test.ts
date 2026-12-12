@@ -8,7 +8,7 @@ import { describe, it } from 'node:test';
 import Database from 'better-sqlite3';
 import express from 'express';
 
-import { getOrCreateLocalDispatchToken } from '@/modules/auth/index.js';
+import { getOrCreateLocalDispatchToken, mintMcpActorToken } from '@/modules/auth/index.js';
 import {
   createWorkbenchAgentsRepository,
   createWorkbenchTasksRepository,
@@ -64,13 +64,22 @@ describe('friday-tasks Streamable HTTP MCP (/mcp/tasks)', () => {
     const { baseUrl, close } = await startMcpServer(app);
 
     const dispatchToken = getOrCreateLocalDispatchToken();
-    const mcpCall = async (body: Record<string, unknown>) => {
+    const coordinatorActorToken = mintMcpActorToken(
+      { peerId: 'node-test-tasks', agentId: '_friday', role: '总控' },
+      dispatchToken,
+    );
+    const workerActorToken = mintMcpActorToken(
+      { peerId: 'node-test-tasks', agentId: 'worker-alpha', role: '后端' },
+      dispatchToken,
+    );
+    const mcpCall = async (body: Record<string, unknown>, actorToken = coordinatorActorToken) => {
       const res = await fetch(`${baseUrl}/mcp/tasks`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           Accept: 'application/json, text/event-stream',
           'X-Dispatch-Token': dispatchToken,
+          'X-Friday-Actor-Token': actorToken,
         },
         body: JSON.stringify(body),
       });
@@ -118,7 +127,7 @@ describe('friday-tasks Streamable HTTP MCP (/mcp/tasks)', () => {
       assert.equal(Boolean(updateTool?.inputSchema?.properties?.addChecklistItems), false);
       assert.equal(Boolean(updateTool?.inputSchema?.properties?.toggleChecklistItems), false);
 
-      // 2. Permission guardrail: non-_friday callerTaskId cannot create a top-level task without parentId.
+      // 2. Permission guardrail: non-_friday caller cannot create a top-level task without parentId.
       const blockedTopLevelResp = await mcpCall({
         jsonrpc: '2.0',
         id: 3,
@@ -131,7 +140,7 @@ describe('friday-tasks Streamable HTTP MCP (/mcp/tasks)', () => {
             callerTaskId: 'worker-alpha',
           },
         },
-      });
+      }, workerActorToken);
       assert.equal(blockedTopLevelResp.result.isError, true);
       assert.ok(String(blockedTopLevelResp.result.content[0].text).includes('PARENT_TASK_REQUIRED'));
 
@@ -151,7 +160,7 @@ describe('friday-tasks Streamable HTTP MCP (/mcp/tasks)', () => {
             callerTaskId: '_friday',
           },
         },
-      });
+      }, coordinatorActorToken);
       const createdParent = JSON.parse(createdParentResp.result.content[0].text);
       assert.equal(createdParent.ok, true);
       assert.equal(createdParent.task.id, 'mcp-parent');
@@ -172,7 +181,7 @@ describe('friday-tasks Streamable HTTP MCP (/mcp/tasks)', () => {
             callerTaskId: 'worker-alpha',
           },
         },
-      });
+      }, workerActorToken);
       const createdSub = JSON.parse(createdSubResp.result.content[0].text);
       assert.equal(createdSub.ok, true);
       assert.equal(createdSub.task.parentId, 'mcp-parent');
@@ -283,7 +292,7 @@ describe('friday-tasks Streamable HTTP MCP (/mcp/tasks)', () => {
             callerTaskId: 'worker-alpha',
           },
         },
-      });
+      }, workerActorToken);
       const subTodo = JSON.parse(subTodoResp.result.content[0].text);
       assert.equal(subTodo.ok, true);
       assert.equal(subTodo.task.status, 'todo');

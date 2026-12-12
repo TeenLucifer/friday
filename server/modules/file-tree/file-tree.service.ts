@@ -695,7 +695,13 @@ export function createFileTreeService(dependencies: FileTreeServiceDependencies)
             } catch { /* Most directories are not repository roots. */ }
             finally { release(); }
           }
-          return { path: item.path, name: item.name, type: item.type, ...(isGitRepository ? { isGitRepository: true as const } : {}) };
+          return {
+            path: item.path,
+            name: item.name,
+            type: item.type,
+            ...(isGitRepository ? { isGitRepository: true as const } : {}),
+            ...(item.modified ? { modified: item.modified } : {}),
+          };
         })))
         .sort((left, right) => {
           if (left.type !== right.type) return left.type === 'directory' ? -1 : 1;

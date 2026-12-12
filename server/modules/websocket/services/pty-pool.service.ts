@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -9,6 +10,15 @@ import {
   COORDINATOR_TASK_ID,
   PTY_BUFFER_LIMIT_BYTES,
 } from '@shared/protocol.js';
+import {
+  ensurePerAgentClaudeMcpConfigFile,
+  FRIDAY_ACTOR_TOKEN_ENV,
+  getOrCreateLocalDispatchToken,
+  mintMcpActorToken,
+  redactMcpActorTokens,
+} from '@/modules/auth/index.js';
+import { getDefaultLocalPeerId, workbenchAgentsDb } from '@/modules/database/index.js';
+import { resolveFridayDataDir } from '@/shared/data-dir.js';
 import {
   readAgyConversationSummary,
   type AgyConversationStatusSummary,
@@ -731,6 +741,235 @@ export function isManagedPtyBusy(
   return false;
 }
 
+function resolveLocalSelfPeerIdForPty(): string {
+  const envPeer = process.env.FRIDAY_SELF_NODE_ID?.trim();
+  if (envPeer && envPeer !== 'local' && envPeer !== 'hub') {
+    return envPeer;
+  }
+  const nodesFilePath =
+    process.env.FRIDAY_NODES_PATH
+    || process.env.CLOUDCLI_NODES_PATH
+    || path.join(resolveFridayDataDir(), 'nodes.json');
+  try {
+    if (fs.existsSync(nodesFilePath)) {
+      const parsed = JSON.parse(fs.readFileSync(nodesFilePath, 'utf8')) as { selfId?: string };
+      const selfId = typeof parsed?.selfId === 'string' ? parsed.selfId.trim() : '';
+      if (selfId && selfId !== 'local' && selfId !== 'hub') {
+        return selfId;
+      }
+    }
+  } catch {
+    // Fallback below.
+  }
+  return getDefaultLocalPeerId();
+}
+
+function normalizePathForAgentLookup(rawPath: string | null | undefined): string {
+  const trimmed = rawPath?.trim() || '';
+  if (!trimmed) return '';
+  let resolved = path.resolve(trimmed);
+  try {
+    resolved = fs.realpathSync(resolved);
+  } catch {
+    // Directory may not exist yet or be mocked in unit tests.
+  }
+  return process.platform === 'win32' || process.platform === 'darwin'
+    ? resolved.toLowerCase()
+    : resolved;
+}
+
+export function resolveAuthoritativeAgentForShell(options: {
+  provider?: string | null;
+  sessionIds?: string[];
+  projectPath?: string | null;
+  peerId?: string;
+  resolveAgentForShell?: ShellWebSocketDependencies['resolveAgentForShell'];
+}): { peerId: string; agentId: string; role: string } | null {
+  const peerId = options.peerId?.trim() || resolveLocalSelfPeerIdForPty();
+  const candidateProvider = options.provider?.trim() || '';
+  const cleanSessionIds = Array.from(
+    new Set((options.sessionIds ?? []).map((id) => id.trim()).filter(Boolean)),
+  );
+  const projectPath = options.projectPath?.trim() || '';
+
+  if (options.resolveAgentForShell) {
+    try {
+      const custom = options.resolveAgentForShell({
+        provider: candidateProvider,
+        sessionIds: cleanSessionIds,
+        projectPath,
+      });
+      if (custom?.id?.trim()) {
+        return {
+          peerId: custom.nodeId?.trim() && custom.nodeId !== 'local' ? custom.nodeId.trim() : peerId,
+          agentId: custom.id.trim(),
+          role: custom.role?.trim() || (custom.id.trim() === COORDINATOR_TASK_ID ? '总控' : 'member'),
+        };
+      }
+    } catch {
+      // Fall through to DB lookup.
+    }
+  }
+
+  try {
+    // 1. Exact/peer-scoped session lookup + case-insensitive fallback across local agents.
+    for (const sid of cleanSessionIds) {
+      if (candidateProvider) {
+        const bySession = workbenchAgentsDb.getAgentBySession?.(candidateProvider, sid, peerId);
+        if (bySession) {
+          return {
+            peerId: bySession.nodeId?.trim() && bySession.nodeId !== 'local' ? bySession.nodeId.trim() : peerId,
+            agentId: bySession.id,
+            role: bySession.role || 'member',
+          };
+        }
+      }
+    }
+
+    const localAgents = workbenchAgentsDb.listAgents({ nodeId: peerId, includeArchived: true });
+    if (cleanSessionIds.length > 0) {
+      const lowerSids = new Set(cleanSessionIds.map((id) => id.toLowerCase()));
+      const matchedBySid = localAgents.find(
+        (ag) =>
+          typeof ag.sessionId === 'string'
+          && lowerSids.has(ag.sessionId.trim().toLowerCase())
+          && (!candidateProvider || !ag.provider || ag.provider.toLowerCase() === candidateProvider.toLowerCase()),
+      ) ?? localAgents.find(
+        (ag) => typeof ag.sessionId === 'string' && lowerSids.has(ag.sessionId.trim().toLowerCase()),
+      );
+      if (matchedBySid) {
+        return {
+          peerId: matchedBySid.nodeId?.trim() && matchedBySid.nodeId !== 'local' ? matchedBySid.nodeId.trim() : peerId,
+          agentId: matchedBySid.id,
+          role: matchedBySid.role || 'member',
+        };
+      }
+    }
+
+    // 2. Unbound/fresh/restarted agent shell: match by authoritative workspaceDir first, then launchCwd.
+    const normalizedProjectPath = normalizePathForAgentLookup(projectPath);
+    if (normalizedProjectPath) {
+      const activeLocal = localAgents.filter((ag) => ag.status !== 'archived');
+      const byWorkspace = activeLocal.find(
+        (ag) => normalizePathForAgentLookup(ag.workspaceDir) === normalizedProjectPath,
+      );
+      if (byWorkspace) {
+        return {
+          peerId: byWorkspace.nodeId?.trim() && byWorkspace.nodeId !== 'local' ? byWorkspace.nodeId.trim() : peerId,
+          agentId: byWorkspace.id,
+          role: byWorkspace.role || 'member',
+        };
+      }
+      const launchCwdMatches = activeLocal.filter(
+        (ag) => normalizePathForAgentLookup(ag.launchCwd) === normalizedProjectPath,
+      );
+      if (launchCwdMatches.length === 1) {
+        const only = launchCwdMatches[0];
+        return {
+          peerId: only.nodeId?.trim() && only.nodeId !== 'local' ? only.nodeId.trim() : peerId,
+          agentId: only.id,
+          role: only.role || 'member',
+        };
+      }
+      if (launchCwdMatches.length > 1 && candidateProvider) {
+        const providerMatches = launchCwdMatches.filter(
+          (ag) => ag.provider?.toLowerCase() === candidateProvider.toLowerCase(),
+        );
+        if (providerMatches.length === 1) {
+          const only = providerMatches[0];
+          return {
+            peerId: only.nodeId?.trim() && only.nodeId !== 'local' ? only.nodeId.trim() : peerId,
+            agentId: only.id,
+            role: only.role || 'member',
+          };
+        }
+      }
+    }
+  } catch {
+    // Isolated tests without an initialized DB fall through safely.
+  }
+
+  return null;
+}
+
+function resolveActorIdentityForManagedPty(options: {
+  provider?: string | null;
+  agentId?: string | null;
+  taskId?: string | null;
+  sessionId?: string | null;
+  resumeSessionId?: string | null;
+  resolvedProjectPath?: string | null;
+  resolveAgentForShell?: ShellWebSocketDependencies['resolveAgentForShell'];
+}): { peerId: string; agentId: string; role: string } | null {
+  const peerId = resolveLocalSelfPeerIdForPty();
+  const explicitAgentId = options.agentId?.trim() || '';
+  const candidateTaskId = options.taskId?.trim() || '';
+  const candidateSessionIds = [options.resumeSessionId, options.sessionId]
+    .map((value) => value?.trim() || '')
+    .filter(Boolean);
+  const candidateProvider = options.provider?.trim() || '';
+
+  try {
+    if (explicitAgentId) {
+      const found = workbenchAgentsDb.getAgent(explicitAgentId);
+      if (found) {
+        return {
+          peerId: found.nodeId?.trim() && found.nodeId !== 'local' ? found.nodeId.trim() : peerId,
+          agentId: found.id,
+          role: found.role || 'member',
+        };
+      }
+      return {
+        peerId,
+        agentId: explicitAgentId,
+        role: explicitAgentId === COORDINATOR_TASK_ID ? '总控' : 'member',
+      };
+    }
+
+    const resolvedFromShell = resolveAuthoritativeAgentForShell({
+      provider: candidateProvider,
+      sessionIds: candidateSessionIds,
+      projectPath: options.resolvedProjectPath,
+      peerId,
+      resolveAgentForShell: options.resolveAgentForShell,
+    });
+    if (resolvedFromShell) {
+      return resolvedFromShell;
+    }
+
+    if (candidateTaskId) {
+      const direct = workbenchAgentsDb.getAgent(candidateTaskId);
+      if (direct) {
+        return {
+          peerId: direct.nodeId?.trim() && direct.nodeId !== 'local' ? direct.nodeId.trim() : peerId,
+          agentId: direct.id,
+          role: direct.role || 'member',
+        };
+      }
+      if (candidateTaskId === COORDINATOR_TASK_ID) {
+        const localAgents = workbenchAgentsDb.listAgents({ includeArchived: false });
+        const coord = localAgents.find((a) => a.role === '总控' || a.id === COORDINATOR_TASK_ID);
+        if (coord) {
+          return {
+            peerId: coord.nodeId?.trim() && coord.nodeId !== 'local' ? coord.nodeId.trim() : peerId,
+            agentId: coord.id,
+            role: coord.role || '总控',
+          };
+        }
+        return { peerId, agentId: COORDINATOR_TASK_ID, role: '总控' };
+      }
+      return { peerId, agentId: candidateTaskId, role: 'member' };
+    }
+  } catch {
+    if (explicitAgentId || candidateTaskId) {
+      const id = explicitAgentId || candidateTaskId;
+      return { peerId, agentId: id, role: id === COORDINATOR_TASK_ID ? '总控' : 'member' };
+    }
+  }
+
+  return null;
+}
+
 export function spawnManagedPtyEntry(options: SpawnManagedPtyOptions): {
   sessionEntry: PtySessionEntry;
   claudeColorScheme: ShellColorScheme | null;
@@ -753,12 +992,56 @@ export function spawnManagedPtyEntry(options: SpawnManagedPtyOptions): {
     dependencies,
   } = options;
 
+  const isPlainShellProvider = readBoolean(message.isPlainShell) || provider === 'plain-shell';
+  let actorToken: string | undefined;
+  // Server-generated only; NEVER read from external WS `message` payload (v3.1.0 P0-2).
+  let claudeMcpConfigPath: string | undefined;
+  let effectiveAgentId = agentId;
+  let effectiveTaskId = taskId;
+
+  if (!isPlainShellProvider) {
+    const actorIdentity = resolveActorIdentityForManagedPty({
+      provider,
+      agentId,
+      taskId,
+      sessionId,
+      resumeSessionId,
+      resolvedProjectPath,
+      resolveAgentForShell: dependencies.resolveAgentForShell,
+    });
+    if (actorIdentity) {
+      effectiveAgentId = effectiveAgentId || actorIdentity.agentId;
+      effectiveTaskId = effectiveTaskId || actorIdentity.agentId;
+      try {
+        const dispatchSecret = getOrCreateLocalDispatchToken();
+        actorToken = mintMcpActorToken(actorIdentity, dispatchSecret);
+        if (provider === 'claude') {
+          claudeMcpConfigPath = ensurePerAgentClaudeMcpConfigFile({
+            agentId: actorIdentity.agentId,
+            actorToken,
+            dispatchToken: dispatchSecret,
+          });
+        }
+      } catch (error) {
+        console.warn(
+          '[WARN] Shell: failed to mint FRIDAY_ACTOR_TOKEN for PTY:',
+          redactMcpActorTokens(error instanceof Error ? error.message : String(error)),
+        );
+      }
+    }
+  }
+
   const {
     command: shellCommand,
     claudeFollowsAppTheme,
     pendingClaudeSessionId,
     agyLogFile,
-  } = buildShellCommand(message, dependencies, resolvedProjectPath);
+  } = buildShellCommand(
+    message,
+    dependencies,
+    resolvedProjectPath,
+    claudeMcpConfigPath ? { claudeMcpConfigPath } : undefined,
+  );
   const claudeColorScheme = claudeFollowsAppTheme ? colorScheme : null;
   const augmentedEnv = buildAugmentedCliEnv({
     env: process.env,
@@ -795,6 +1078,7 @@ export function spawnManagedPtyEntry(options: SpawnManagedPtyOptions): {
     env: {
       ...augmentedEnv,
       ...(plainShellLaunch?.envShell ? { SHELL: plainShellLaunch.envShell } : {}),
+      ...(actorToken ? { [FRIDAY_ACTOR_TOKEN_ENV]: actorToken } : {}),
       [pathKey]: augmentedEnv[pathKey],
       TERM: 'xterm-256color',
       COLORTERM: 'truecolor',
@@ -817,8 +1101,8 @@ export function spawnManagedPtyEntry(options: SpawnManagedPtyOptions): {
     resolveCodexSessionIdPrefix: dependencies.resolveCodexSessionIdPrefix,
     readClaudeSessionBusy: dependencies.readClaudeSessionBusy,
     provider,
-    taskId,
-    agentId: agentId?.trim() || null,
+    taskId: effectiveTaskId,
+    agentId: effectiveAgentId?.trim() || null,
     createdAt: Date.now(),
     lastOutputAt: null,
     lastDispatchedAt: null,

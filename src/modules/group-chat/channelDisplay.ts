@@ -466,6 +466,35 @@ export function isArchivedProjectChannel(
   return isProjectGroupChannel(channel) && channel.projectStatus === 'archived';
 }
 
+/**
+ * Returns true when a channel is an agent-to-agent collaboration DM (`dm:agent:A__agent:B`)
+ * that does not include the human boss (`user:global`).
+ * Rendered in the read-only "员工协作（旁观）" section without polluting boss unread counts or agent cursors.
+ */
+export function isAgentToAgentDmChannel(
+  channel: Pick<GroupChannelSummary, 'id' | 'participants'> & { kind?: string } | null | undefined,
+): boolean {
+  if (!channel) return false;
+  if (channel.kind !== 'dm' || isProjectGroupChannel(channel)) return false;
+  const participants = Array.isArray(channel.participants) ? channel.participants : [];
+  const hasUserParticipant = participants.some(
+    (participant) => participant.kind === 'user' || participant.key === 'user:global',
+  );
+  if (hasUserParticipant) return false;
+
+  const agentParticipantCount = participants.filter((participant) => participant.kind !== 'user').length;
+  if (agentParticipantCount >= 2) return true;
+
+  const parsedDm = parseCanonicalDmChannelId(channel.id);
+  if (parsedDm) {
+    return (
+      !parsedDm.includes('user:global')
+      && parsedDm.every((key) => Boolean(parseCanonicalAgentKey(key)))
+    );
+  }
+  return false;
+}
+
 export type ProjectChannelTarget = {
   nodeId: string;
   taskId: string;
@@ -563,29 +592,18 @@ export function resolveChannelDisplay(
     };
   }
 
-  // 2. Agent-to-agent transparent DM (ALWAYS dual avatars to distinguish at a glance from User 1v1 DMs).
+  // 2. Agent-to-agent oversight DM (ALWAYS dual avatars + `A ↔ B` title to distinguish at a glance from Boss 1v1 DMs).
   if (agentParticipants.length >= 2) {
-    const nonOwnerAgents = agentParticipants.filter((p) => !isOwnerParticipant(p));
     const ownerAgents = agentParticipants.filter(isOwnerParticipant);
+    const nonOwnerAgents = agentParticipants.filter((p) => !isOwnerParticipant(p));
+    const [first, second] =
+      ownerAgents.length >= 1 && nonOwnerAgents.length >= 1
+        ? [ownerAgents[0], nonOwnerAgents[0]]
+        : agentParticipants;
 
-    // 2a. Friday ↔ Agent DM: strip redundant `星期五 ↔ ` prefix, keep `围观` badge & dual Arceus + Agent avatars.
-    if (ownerAgents.length >= 1 && nonOwnerAgents.length === 1) {
-      const targetAgent = nonOwnerAgents[0];
-      return {
-        title: formatParticipantDisplayName(targetAgent, agentAvatarIndex),
-        badge: '围观',
-        avatarMode: 'dual',
-        primaryAgent: ownerAgents[0],
-        secondaryAgent: targetAgent,
-        focusAgent: targetAgent,
-      };
-    }
-
-    // 2b. Two distinct non-Friday agents (e.g. ADAS ↔ V853): show dual stacked avatars + concise dual name.
-    const [first, second] = agentParticipants;
     return {
       title: `${formatShortDualParticipantName(first, agentAvatarIndex)} ↔ ${formatShortDualParticipantName(second, agentAvatarIndex)}`,
-      badge: '围观',
+      badge: '旁观',
       avatarMode: 'dual',
       primaryAgent: first,
       secondaryAgent: second,

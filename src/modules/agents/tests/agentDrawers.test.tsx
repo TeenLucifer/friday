@@ -322,6 +322,9 @@ test('AgentDetailDrawer fetches full profile, renders active/archived projects a
   assert.equal(onOpenDm.mock.calls.length, 1);
   assert.equal(onOpenWorkspace.mock.calls.length, 1);
   assert.equal(onEditAgent.mock.calls.length, 1);
+  // Opening workspace directory auto-closes the detail drawer so the file tree is not trapped underneath (UX-01).
+  assert.equal(onClose.mock.calls.length, 1);
+  onClose.mockClear();
 
   // Wait for fetched full profile: active projects and archived projects (assigned tasks section removed).
   await waitFor(() => {

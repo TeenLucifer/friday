@@ -2,6 +2,10 @@ import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 
+import {
+  parseCanonicalDmChannelId,
+  USER_GLOBAL_ID,
+} from '@shared/sync-contract.js';
 import type { AgentsService } from '@/modules/agents/index.js';
 import {
   imBridgeDb,
@@ -546,14 +550,17 @@ export function createImBridgeService(deps: ImBridgeServiceDependencies) {
     let roleLabel: string | null = message.senderType === 'owner' ? '总控' : null;
     let memberRole: string | null = null;
     const messageNodeId = message.nodeId?.trim() || selfPeerId;
-    let matchedAgentId: string | null = null;
-
     const channel = groupChatService.repository.getChannelById(message.channelId);
-    if (channel && (message.sessionId || message.taskId)) {
+    let matchedAgentId: string | null = message.agentId?.trim() || null;
+
+    if (channel && (matchedAgentId || message.sessionId || message.taskId)) {
       const participant = channel.participants.find((p) => {
         if (p.kind === 'user') return false;
         const pNodeId = p.nodeId?.trim() || selfPeerId;
         if (pNodeId !== messageNodeId) return false;
+        if (matchedAgentId && p.agentId?.trim() === matchedAgentId) {
+          return true;
+        }
         if (message.sessionId && p.sessionId?.trim().toLowerCase() === message.sessionId.trim().toLowerCase()) {
           return true;
         }
@@ -579,6 +586,14 @@ export function createImBridgeService(deps: ImBridgeServiceDependencies) {
       if (matched) {
         displayName = matched.name || displayName;
         roleLabel = matched.role || roleLabel;
+        if (!memberRole && channel && matched.id) {
+          const byAgentId = channel.participants.find(
+            (p) => p.kind !== 'user' && (p.nodeId?.trim() || selfPeerId) === messageNodeId && p.agentId?.trim() === matched.id,
+          );
+          if (byAgentId?.memberRole) {
+            memberRole = byAgentId.memberRole;
+          }
+        }
       }
     }
 
@@ -846,10 +861,31 @@ export function createImBridgeService(deps: ImBridgeServiceDependencies) {
     };
   };
 
+  const isAgentToAgentOversightDmId = (channelId: string): boolean => {
+    const trimmed = channelId.trim();
+    const parsed = parseCanonicalDmChannelId(trimmed);
+    if (parsed) {
+      return parsed[0] !== USER_GLOBAL_ID && parsed[1] !== USER_GLOBAL_ID;
+    }
+    const record = groupChatService.repository.getChannelById(trimmed);
+    if (!record || record.kind !== 'dm') return false;
+    const hasHuman = record.participants.some((p) => p.kind === 'user' || p.key === USER_GLOBAL_ID);
+    return !hasHuman && record.participants.length >= 2;
+  };
+
   const syncChannel = async (input: SyncChannelInput): Promise<SyncChannelResult> => {
     const fridayChannelId = resolveCanonicalChannelId(input.fridayChannelId?.trim() || '');
     if (!fridayChannelId) {
       throw new AppError('fridayChannelId is required', { code: 'INVALID_CHANNEL_ID', statusCode: 400 });
+    }
+    if (isAgentToAgentOversightDmId(fridayChannelId)) {
+      throw new AppError(
+        `Cannot sync agent-to-agent oversight DM channel "${fridayChannelId}" to Feishu.`,
+        {
+          code: 'CHANNEL_READ_ONLY_OVERSIGHT',
+          statusCode: 403,
+        },
+      );
     }
 
     const settings = repository.getSettings('feishu');
@@ -1393,6 +1429,18 @@ export function createImBridgeService(deps: ImBridgeServiceDependencies) {
     patch: UpdateImBridgeSettingsPatch,
   ): Promise<{ config: FeishuBridgePublicConfig; runtime: FeishuBridgeRuntime }> => {
     const effectivePatch: UpdateImBridgeSettingsPatch = { ...patch };
+    if (effectivePatch.p2pTargetChannelId !== undefined) {
+      const targetId = resolveCanonicalChannelId(effectivePatch.p2pTargetChannelId.trim());
+      if (targetId && isAgentToAgentOversightDmId(targetId)) {
+        throw new AppError(
+          `Cannot bind agent-to-agent oversight DM channel "${targetId}" to Feishu P2P bridge.`,
+          {
+            code: 'CHANNEL_READ_ONLY_OVERSIGHT',
+            statusCode: 403,
+          },
+        );
+      }
+    }
     // Preserve existing stored appSecret when caller leaves it empty or omits it.
     if (effectivePatch.appSecret !== undefined && effectivePatch.appSecret.trim() === '') {
       delete effectivePatch.appSecret;
@@ -1454,6 +1502,15 @@ export function createImBridgeService(deps: ImBridgeServiceDependencies) {
         code: 'INVALID_BINDING_INPUT',
         statusCode: 400,
       });
+    }
+    if (isAgentToAgentOversightDmId(fridayChannelId)) {
+      throw new AppError(
+        `Cannot bind agent-to-agent oversight DM channel "${fridayChannelId}" to Feishu.`,
+        {
+          code: 'CHANNEL_READ_ONLY_OVERSIGHT',
+          statusCode: 403,
+        },
+      );
     }
 
     if (repository.getBindingByFridayChannelId(fridayChannelId, 'feishu')) {

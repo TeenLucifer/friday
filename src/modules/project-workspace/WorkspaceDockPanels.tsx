@@ -363,9 +363,10 @@ function useDockTabContextMenu(
 export function WorkspaceDefaultDockTab(props: IDockviewPanelHeaderProps) {
   const { api, containerApi } = props;
   const { handleContextMenu, localMenu } = useDockTabContextMenu(api, containerApi);
+  const isPinned = isCorePinnedDockPanel({ id: api.id, api });
   return (
     <>
-      <DockviewDefaultTab {...props} onContextMenu={handleContextMenu} />
+      <DockviewDefaultTab {...props} hideClose={isPinned} onContextMenu={handleContextMenu} />
       {localMenu}
     </>
   );

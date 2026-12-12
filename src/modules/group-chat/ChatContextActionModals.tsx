@@ -6,6 +6,8 @@ import {
   usePublishedAgentsSnapshot,
   useTasksSafe,
 } from '@/modules/group-chat/chatContextMenuHelpers';
+import { useGroupChatOptional } from '@/modules/group-chat/context/GroupChatContext';
+import { getRepoDisplayLabel, resolveRepoPath } from '@/modules/tasks';
 import { useBusySessionIdSetOptional } from '@/shared/context/SessionProtectionContext';
 import { normalizePeerId } from '@/shared/nodeRouting';
 import type { WorkbenchTask } from '@/shared/types';
@@ -40,6 +42,7 @@ export function ChatProjectDetailDrawerHost({
   onMutated,
 }: ChatProjectDetailDrawerHostProps) {
   const tasksCtx = useTasksSafe();
+  const groupChatCtx = useGroupChatOptional();
   const publishedAgents = usePublishedAgentsSnapshot();
   const busySessionIds = useBusySessionIdSetOptional();
 
@@ -112,8 +115,47 @@ export function ChatProjectDetailDrawerHost({
           tasksCtx.setFocusedTask?.(nextId, normalizedNodeId);
           onSelectTarget?.({ taskId: nextId, nodeId: normalizedNodeId });
         }}
-        onToggleRepoByName={(repo) => tasksCtx.toggleRepoByName?.(repo, normalizedNodeId)}
-        onToggleRepoDrawer={(repoTarget) => tasksCtx.toggleRepoDrawer?.(repoTarget)}
+        onToggleRepoByName={(repo) => {
+          const resolvedPath = resolveRepoPath(repo, snapshot.availableRepos, snapshot.workbenchRoot) || repo;
+          if (groupChatCtx?.requestChatFilesDrawer) {
+            const matchedProjectChannel = groupChatCtx.channels.find(
+              (ch) =>
+                ch.projectId === rawTask.id
+                && normalizePeerId(ch.projectNodeId) === normalizedNodeId,
+            );
+            onClose();
+            groupChatCtx.requestChatFilesDrawer({
+              channelId: matchedProjectChannel?.id ?? null,
+              path: resolvedPath,
+              label: getRepoDisplayLabel(repo),
+              nodeId: normalizedNodeId,
+              mode: matchedProjectChannel ? 'project' : 'ad-hoc',
+            });
+            return;
+          }
+          onClose();
+          tasksCtx.toggleRepoByName?.(repo, normalizedNodeId);
+        }}
+        onToggleRepoDrawer={(repoTarget) => {
+          if (groupChatCtx?.requestChatFilesDrawer) {
+            const matchedProjectChannel = groupChatCtx.channels.find(
+              (ch) =>
+                ch.projectId === rawTask.id
+                && normalizePeerId(ch.projectNodeId) === normalizedNodeId,
+            );
+            onClose();
+            groupChatCtx.requestChatFilesDrawer({
+              channelId: matchedProjectChannel?.id ?? null,
+              path: repoTarget.path,
+              label: repoTarget.name || '项目目录',
+              nodeId: normalizePeerId(repoTarget.nodeId ?? normalizedNodeId),
+              mode: matchedProjectChannel ? 'project' : 'ad-hoc',
+            });
+            return;
+          }
+          onClose();
+          tasksCtx.toggleRepoDrawer?.(repoTarget);
+        }}
         onUpdateTask={async (taskId, patch) => {
           const result = await tasksCtx.updateTask(taskId, patch, normalizedNodeId);
           onMutated?.();

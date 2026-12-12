@@ -13,7 +13,22 @@ export {
   getOrCreateNodeToken,
   isLoopbackAddress,
   verifyNodeToken,
+  type AuthenticatedRequest,
 } from './auth.middleware.js';
+export {
+  ensurePerAgentClaudeMcpConfigFile,
+  extractMcpActorTokenFromHeaders,
+  FRIDAY_ACTOR_TOKEN_ENV,
+  FRIDAY_ACTOR_TOKEN_HEADER,
+  isMcpActorTokenString,
+  MCP_ACTOR_TOKEN_PREFIX,
+  mintMcpActorToken,
+  redactMcpActorTokens,
+  removePerAgentClaudeMcpConfigFile,
+  resolvePerAgentClaudeMcpConfigPath,
+  verifyMcpActorToken,
+  type McpActorIdentity,
+} from './mcp-actor-token.js';
 // authenticateWebSocket: used by WebSocket setup to verify connection tokens.
 export { authenticateWebSocket } from './auth.middleware.js';
 // validateApiKey: used by the server entrypoint for optional API-wide key validation.

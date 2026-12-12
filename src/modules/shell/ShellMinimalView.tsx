@@ -1,12 +1,16 @@
-import type { RefObject } from 'react';
+import type { ReactNode, RefObject } from 'react';
 
 type ShellMinimalViewProps = {
   terminalContainerRef: RefObject<HTMLDivElement>;
+  overlay?: ReactNode;
+  startingIndicator?: ReactNode;
 };
 
-/** Rendered by Shell in minimal mode to show the bare terminal container without the header or overlays. */
+/** Rendered by Shell in minimal mode to show the bare terminal container while keeping connecting/error states visible. */
 export default function ShellMinimalView({
   terminalContainerRef,
+  overlay,
+  startingIndicator,
 }: ShellMinimalViewProps) {
   return (
     <div className="relative h-full w-full bg-card">
@@ -15,6 +19,8 @@ export default function ShellMinimalView({
         className="h-full w-full focus:outline-none"
         style={{ outline: 'none' }}
       />
+      {startingIndicator}
+      {overlay}
     </div>
   );
 }

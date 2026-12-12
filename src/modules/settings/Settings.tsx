@@ -1,6 +1,8 @@
-import { useCallback, useEffect, useRef } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { RefreshCw } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 
+import { NodeManagerContent } from '@/modules/nodes';
 import { Button, PixelCloseIcon } from '@/shared/ui';
 import SettingsSidebar from '@/modules/settings/SettingsSidebar';
 import AppearanceSettingsTab from '@/modules/settings/tabs/AppearanceSettingsTab';
@@ -28,6 +30,8 @@ function Settings({ isOpen, onClose, initialTab = 'appearance' }: SettingsProps)
     isOpen,
     initialTab,
   });
+  const [nodesRefreshing, setNodesRefreshing] = useState(false);
+  const [nodesRefreshTrigger, setNodesRefreshTrigger] = useState(0);
 
   useEffect(() => {
     if (!isOpen) {
@@ -108,6 +112,36 @@ function Settings({ isOpen, onClose, initialTab = 'appearance' }: SettingsProps)
                   claudeSkipPermissions={claudeSkipPermissions}
                   onClaudeSkipPermissionsChange={setClaudeSkipPermissions}
                 />
+              )}
+
+              {activeTab === 'nodes' && (
+                <div data-testid="settings-nodes-tab" className="space-y-4">
+                  <div className="flex items-center justify-between gap-2">
+                    <div>
+                      <h3 className="text-sm font-semibold text-foreground">
+                        {t('mainTabs.nodes', { defaultValue: '远程机器' })}
+                      </h3>
+                      <p className="mt-0.5 text-xs text-muted-foreground">
+                        查看本机配对密钥、局域网发现并管理多台 FRIDAY 工作节点
+                      </p>
+                    </div>
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      onClick={() => setNodesRefreshTrigger((prev) => prev + 1)}
+                      aria-label="刷新远程机器状态"
+                      className="h-8 gap-1.5 text-xs"
+                    >
+                      <RefreshCw className={`h-3.5 w-3.5 ${nodesRefreshing ? 'animate-spin' : ''}`} />
+                      <span>刷新状态</span>
+                    </Button>
+                  </div>
+                  <NodeManagerContent
+                    isActive={isOpen && activeTab === 'nodes'}
+                    onRefreshingChange={setNodesRefreshing}
+                    refreshTrigger={nodesRefreshTrigger}
+                  />
+                </div>
               )}
 
               {activeTab === 'im' && <ImBridgeSettingsTab />}

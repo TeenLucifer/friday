@@ -14,7 +14,7 @@ import {
   createAgentsRouter,
   createAgentsService,
 } from '@/modules/agents/index.js';
-import { getOrCreateLocalDispatchToken } from '@/modules/auth/index.js';
+import { getOrCreateLocalDispatchToken, mintMcpActorToken } from '@/modules/auth/index.js';
 import {
   createGroupChatRepository,
   createWorkbenchAgentsRepository,
@@ -110,13 +110,18 @@ describe('friday-agents Streamable HTTP MCP (/mcp/agents)', () => {
     const { baseUrl, close } = await startMcpServer(app);
 
     const dispatchToken = getOrCreateLocalDispatchToken();
-    const mcpCall = async (body: Record<string, unknown>) => {
+    const coordinatorActorToken = mintMcpActorToken(
+      { peerId: agentsService.nodeId, agentId: 'friday-high', role: '总控' },
+      dispatchToken,
+    );
+    const mcpCall = async (body: Record<string, unknown>, actorToken = coordinatorActorToken) => {
       const res = await fetch(`${baseUrl}/mcp/agents`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           Accept: 'application/json, text/event-stream',
           'X-Dispatch-Token': dispatchToken,
+          'X-Friday-Actor-Token': actorToken,
         },
         body: JSON.stringify(body),
       });
@@ -264,7 +269,7 @@ describe('friday-agents Streamable HTTP MCP (/mcp/agents)', () => {
       const channelAfterBind = groupRepo.findProjectChannel(groupService!.getNodeId(), 'proj-alpha');
       assert.ok(channelAfterBind, 'project group channel should be auto-created on member bind');
       const projectChannelId = channelAfterBind.id;
-      assert.ok(channelAfterBind.participants.some((p) => p.sessionId === 'sess-alice-mcp'));
+      assert.ok(channelAfterBind.participants.some((p) => p.agentId === 'agent-alice' && p.sessionId === undefined));
 
       // Assign a subtask to agent-alice so get_agent returns both `projects` and `assignedTasks`.
       await tasksService.createTask({
@@ -557,13 +562,30 @@ describe('friday-agents Streamable HTTP MCP (/mcp/agents)', () => {
     const localServer = await startMcpServer(app);
 
     const dispatchToken = getOrCreateLocalDispatchToken();
-    const mcpCall = async (body: Record<string, unknown>) => {
+    const coordinatorActorToken = mintMcpActorToken(
+      { peerId: localAgentsService.nodeId, agentId: 'friday-high', role: '总控' },
+      dispatchToken,
+    );
+    const archivedCoordinatorActorToken = mintMcpActorToken(
+      { peerId: localAgentsService.nodeId, agentId: 'friday-old', role: '总控' },
+      dispatchToken,
+    );
+    const memberActorToken = mintMcpActorToken(
+      { peerId: localAgentsService.nodeId, agentId: 'eng-1', role: '工程全栈' },
+      dispatchToken,
+    );
+    const unknownActorToken = mintMcpActorToken(
+      { peerId: localAgentsService.nodeId, agentId: 'ghost-agent', role: '总控' },
+      dispatchToken,
+    );
+    const mcpCall = async (body: Record<string, unknown>, actorToken = coordinatorActorToken) => {
       const res = await fetch(`${localServer.baseUrl}/mcp/agents`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           Accept: 'application/json, text/event-stream',
           'X-Dispatch-Token': dispatchToken,
+          'X-Friday-Actor-Token': actorToken,
         },
         body: JSON.stringify(body),
       });
@@ -585,7 +607,7 @@ describe('friday-agents Streamable HTTP MCP (/mcp/agents)', () => {
             content: '负责安全审计',
           },
         },
-      });
+      }, memberActorToken);
       assert.equal(memberCreateResp.result.isError, true);
       assert.equal(JSON.parse(memberCreateResp.result.content[0].text).code, 'FORBIDDEN_COORDINATOR_ONLY');
       assert.equal(localAgentsRepo.getRoleTemplateByName('安全专家'), null);
@@ -603,34 +625,37 @@ describe('friday-agents Streamable HTTP MCP (/mcp/agents)', () => {
             role: '工程全栈',
           },
         },
-      });
+      }, memberActorToken);
       assert.equal(memberCreateAgentResp.result.isError, true);
       assert.equal(JSON.parse(memberCreateAgentResp.result.content[0].text).code, 'FORBIDDEN_COORDINATOR_ONLY');
       assert.equal(localAgentsService.readAgent('agent-unauthorized'), null);
       assert.equal(fs.existsSync(path.join(localRoot, 'agents', 'agent-unauthorized')), false);
 
-      // Missing callerSessionId on create_agent is also rejected before any mutation.
-      const missingCallerCreateAgentResp = await mcpCall({
+      // Ordinary member spoofing coordinator's callerSessionId is rejected with ACTOR_IDENTITY_MISMATCH.
+      const spoofedCoordinatorResp = await mcpCall({
         jsonrpc: '2.0',
         id: 12,
         method: 'tools/call',
         params: {
           name: 'create_agent',
           arguments: {
+            callerSessionId: 'sess-friday-high-abc',
             id: 'agent-no-caller',
-            name: '无身份新员工',
+            name: '伪造身份新员工',
             role: '工程全栈',
           },
         },
-      });
-      assert.equal(
-        Boolean(missingCallerCreateAgentResp.error || missingCallerCreateAgentResp.result?.isError),
-        true,
-      );
+      }, memberActorToken);
+      assert.equal(spoofedCoordinatorResp.result.isError, true);
+      assert.equal(JSON.parse(spoofedCoordinatorResp.result.content[0].text).code, 'ACTOR_IDENTITY_MISMATCH');
       assert.equal(localAgentsService.readAgent('agent-no-caller'), null);
 
-      // 2. Empty / invalid / archived coordinator sessionIds are all rejected with FORBIDDEN_COORDINATOR_ONLY.
-      for (const badSessionId of ['', 'non-existent-session', 'sess-friday-archived']) {
+      // 2. Non-existent / archived coordinator actors are all rejected with FORBIDDEN_COORDINATOR_ONLY.
+      for (const [badToken, badSessionId] of [
+        [unknownActorToken, ''],
+        [unknownActorToken, 'non-existent-session'],
+        [archivedCoordinatorActorToken, 'sess-friday-archived'],
+      ] as const) {
         const resp = await mcpCall({
           jsonrpc: '2.0',
           id: 2,
@@ -643,7 +668,7 @@ describe('friday-agents Streamable HTTP MCP (/mcp/agents)', () => {
               content: '尝试越权修改',
             },
           },
-        });
+        }, badToken);
         assert.equal(resp.result.isError, true);
         assert.equal(JSON.parse(resp.result.content[0].text).code, 'FORBIDDEN_COORDINATOR_ONLY');
 
@@ -660,7 +685,7 @@ describe('friday-agents Streamable HTTP MCP (/mcp/agents)', () => {
               role: '工程全栈',
             },
           },
-        });
+        }, badToken);
         assert.equal(agentResp.result.isError, true);
         assert.equal(JSON.parse(agentResp.result.content[0].text).code, 'FORBIDDEN_COORDINATOR_ONLY');
       }
@@ -771,6 +796,10 @@ describe('friday-agents Streamable HTTP MCP (/mcp/agents)', () => {
         () => assertCoordinatorCaller(localAgentsService, 'sess-friday-worker-prefix'),
         (err: unknown) => err instanceof AppError && err.statusCode === 403 && err.code === 'FORBIDDEN_COORDINATOR_ONLY',
       );
+      const workerPrefixActorToken = mintMcpActorToken(
+        { peerId: localAgentsService.nodeId, agentId: 'friday-group-chat-a06f1a', role: '工程全栈' },
+        dispatchToken,
+      );
       const workerPrefixCallResp = await mcpCall({
         jsonrpc: '2.0',
         id: 6,
@@ -783,7 +812,7 @@ describe('friday-agents Streamable HTTP MCP (/mcp/agents)', () => {
             content: '## 非法篡改',
           },
         },
-      });
+      }, workerPrefixActorToken);
       assert.equal(workerPrefixCallResp.result.isError, true);
       assert.equal(JSON.parse(workerPrefixCallResp.result.content[0].text).code, 'FORBIDDEN_COORDINATOR_ONLY');
 

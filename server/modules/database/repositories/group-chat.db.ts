@@ -50,6 +50,8 @@ type GroupChannelRow = {
   deleted_at?: string | null;
   updated_hlc?: string | null;
   hidden?: number;
+  auto_wake_paused_at?: string | null;
+  auto_wake_pause_reason?: string | null;
   created_at: string;
   updated_at: string;
 };
@@ -132,7 +134,6 @@ function parseParticipantsJson(raw: string | null | undefined): GroupChannelPart
         ...(typeof rec.nodeName === 'string' && rec.nodeName.trim() ? { nodeName: rec.nodeName.trim() } : {}),
         ...(typeof rec.taskId === 'string' && rec.taskId.trim() ? { taskId: rec.taskId.trim() } : {}),
         ...(typeof rec.taskTitle === 'string' && rec.taskTitle.trim() ? { taskTitle: rec.taskTitle.trim() } : {}),
-        ...(typeof rec.sessionId === 'string' && rec.sessionId.trim() ? { sessionId: rec.sessionId.trim() } : {}),
         ...(typeof rec.sessionLabel === 'string' && rec.sessionLabel.trim() ? { sessionLabel: rec.sessionLabel.trim() } : {}),
         ...(typeof rec.agentId === 'string' && rec.agentId.trim() ? { agentId: rec.agentId.trim() } : {}),
         ...(typeof rec.memberRole === 'string' && rec.memberRole.trim() ? { memberRole: rec.memberRole.trim() } : {}),
@@ -150,6 +151,10 @@ function parseParticipantsJson(raw: string | null | undefined): GroupChannelPart
   }
 }
 
+/**
+ * Normalizes channel participants for durable SQLite persistence (`group_channels.participants_json`).
+ * FRIDAY v3.1.0 permanently strips ephemeral `sessionId` from persisted channel participants.
+ */
 function normalizeParticipants(participants: GroupChannelParticipant[] | undefined): GroupChannelParticipant[] {
   if (!Array.isArray(participants)) return [];
   const byKey = new Map<string, GroupChannelParticipant>();
@@ -163,7 +168,6 @@ function normalizeParticipants(participants: GroupChannelParticipant[] | undefin
       ...(item.nodeName?.trim() ? { nodeName: item.nodeName.trim() } : {}),
       ...(item.taskId?.trim() ? { taskId: item.taskId.trim() } : {}),
       ...(item.taskTitle?.trim() ? { taskTitle: item.taskTitle.trim() } : {}),
-      ...(item.sessionId?.trim() ? { sessionId: item.sessionId.trim() } : {}),
       ...(item.sessionLabel?.trim() ? { sessionLabel: item.sessionLabel.trim() } : {}),
       ...(item.agentId?.trim() ? { agentId: item.agentId.trim() } : {}),
       ...(item.memberRole?.trim() ? { memberRole: item.memberRole.trim() } : {}),
@@ -254,9 +258,100 @@ function mapChannelRow(row: GroupChannelRow, replicatedStatus?: WorkbenchTaskSta
     rev: typeof row.rev === 'number' ? row.rev : 1,
     deletedAt: row.deleted_at ?? null,
     hidden: Boolean(row.hidden),
+    autoWakePausedAt: row.auto_wake_paused_at ?? null,
+    autoWakePauseReason: row.auto_wake_pause_reason ?? null,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
+}
+
+const V310_STRIP_SESSION_ID_MIGRATION_KEY = 'migration_v310_strip_channel_participant_session_id';
+const v310MigratedDatabases = new WeakSet<Database>();
+
+function stripSessionIdsFromParticipantsJson(raw: string): { changed: boolean; nextJson: string } {
+  try {
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return { changed: false, nextJson: raw };
+    let changed = false;
+    const cleaned = parsed.map((entry) => {
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return entry;
+      const rec = entry as Record<string, unknown>;
+      if (!('sessionId' in rec)) return rec;
+      changed = true;
+      const copy = { ...rec };
+      delete copy.sessionId;
+      return copy;
+    });
+    return changed ? { changed: true, nextJson: JSON.stringify(cleaned) } : { changed: false, nextJson: raw };
+  } catch {
+    return { changed: false, nextJson: raw };
+  }
+}
+
+/**
+ * Idempotent v3.1.0 schema upgrade + one-time startup migration for `group_channels`:
+ * 1. Adds nullable `auto_wake_paused_at` and `auto_wake_pause_reason` columns if absent.
+ * 2. Strips any historical `sessionId` keys from `group_channels.participants_json` once
+ *    (preserving all historical `group_messages` untouched for read-only display).
+ */
+function ensureV310GroupChannelsSchemaAndMigrate(db: Database): void {
+  if (v310MigratedDatabases.has(db)) return;
+  try {
+    const columns = db
+      .prepare('PRAGMA table_info(group_channels)')
+      .all() as Array<{ name: string }>;
+    if (columns.length === 0) {
+      return;
+    }
+    const columnNames = new Set(columns.map((c) => c.name));
+    if (!columnNames.has('auto_wake_paused_at')) {
+      db.exec('ALTER TABLE group_channels ADD COLUMN auto_wake_paused_at TEXT');
+    }
+    if (!columnNames.has('auto_wake_pause_reason')) {
+      db.exec('ALTER TABLE group_channels ADD COLUMN auto_wake_pause_reason TEXT');
+    }
+
+    const hasAppConfig = Boolean(
+      db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'app_config'").get(),
+    );
+    const alreadyMigrated = hasAppConfig
+      ? Boolean(
+          (
+            db.prepare('SELECT value FROM app_config WHERE key = ?').get(V310_STRIP_SESSION_ID_MIGRATION_KEY) as
+              | { value?: string }
+              | undefined
+          )?.value === '1',
+        )
+      : false;
+
+    if (!alreadyMigrated) {
+      const rows = db
+        .prepare("SELECT id, participants_json FROM group_channels WHERE participants_json LIKE '%sessionId%'")
+        .all() as Array<{ id: string; participants_json: string }>;
+      if (rows.length > 0) {
+        const updateStmt = db.prepare('UPDATE group_channels SET participants_json = ? WHERE id = ?');
+        const tx = db.transaction(() => {
+          for (const row of rows) {
+            const { changed, nextJson } = stripSessionIdsFromParticipantsJson(row.participants_json);
+            if (changed) {
+              updateStmt.run(nextJson, row.id);
+            }
+          }
+        });
+        tx();
+      }
+      if (hasAppConfig) {
+        db.prepare(
+          `INSERT INTO app_config (key, value) VALUES (?, '1')
+           ON CONFLICT(key) DO UPDATE SET value = '1', updated_at = CURRENT_TIMESTAMP`,
+        ).run(V310_STRIP_SESSION_ID_MIGRATION_KEY);
+      }
+    }
+
+    v310MigratedDatabases.add(db);
+  } catch {
+    // Allow isolated unit tests with minimal schemas to proceed without crashing.
+  }
 }
 
 function mapMessageRow(row: GroupMessageRow): GroupMessageRecord {
@@ -347,7 +442,13 @@ function isChannelOwnedByAllowedPeers(
  * FRIDAY v3.0.0 Local-First SQLite repository for group channels, messages (`sort_key`),
  * and Max-CRDT read cursors (`replicated_read_cursors`).
  */
-export function createGroupChatRepository(resolveDb: () => Database = getConnection) {
+export function createGroupChatRepository(resolveDbRaw: () => Database = getConnection) {
+  const resolveDb = (): Database => {
+    const db = resolveDbRaw();
+    ensureV310GroupChannelsSchemaAndMigrate(db);
+    return db;
+  };
+  const getDb = resolveDb;
   let lastGeneratedCreatedAtMs = 0;
   const nextLocalCreatedAtIso = (): string => {
     const nowMs = Date.now();
@@ -431,7 +532,7 @@ export function createGroupChatRepository(resolveDb: () => Database = getConnect
   const upsertChannel = (
     input: UpsertGroupChannelDbInput,
   ): { channel: GroupChannelRecord; created: boolean; projectStatusChanged: boolean } => {
-    const db = resolveDb();
+    const db = getDb();
     const id = normalizeChannelId(input.id);
     const rawExistingRow = db
       .prepare('SELECT * FROM group_channels WHERE id = ?')
@@ -451,12 +552,15 @@ export function createGroupChatRepository(resolveDb: () => Database = getConnect
       const insertProjectStatus = input.projectStatus !== undefined
         ? normalizeProjectStatus(input.projectStatus)
         : null;
+      const insertPausedAt = input.autoWakePausedAt !== undefined ? (input.autoWakePausedAt ?? null) : null;
+      const insertPauseReason = input.autoWakePauseReason !== undefined ? (input.autoWakePauseReason ?? null) : null;
       const nextRev = (rawExistingRow?.rev ?? 0) + 1;
       db.prepare(
         `INSERT INTO group_channels (
            id, kind, title, avatar, project_node_id, project_id, project_status,
-           participants_json, rev, deleted_at, hidden, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, ?, ?)
+           participants_json, rev, deleted_at, hidden, auto_wake_paused_at, auto_wake_pause_reason,
+           created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, ?, ?, ?, ?)
          ON CONFLICT(id) DO UPDATE SET
            kind = excluded.kind,
            title = excluded.title,
@@ -468,6 +572,8 @@ export function createGroupChatRepository(resolveDb: () => Database = getConnect
            rev = excluded.rev,
            deleted_at = NULL,
            hidden = 0,
+           auto_wake_paused_at = excluded.auto_wake_paused_at,
+           auto_wake_pause_reason = excluded.auto_wake_pause_reason,
            updated_at = excluded.updated_at`,
       ).run(
         id,
@@ -479,6 +585,8 @@ export function createGroupChatRepository(resolveDb: () => Database = getConnect
         insertProjectStatus,
         JSON.stringify(participants),
         nextRev,
+        insertPausedAt,
+        insertPauseReason,
         createdAt,
         now,
       );
@@ -501,12 +609,18 @@ export function createGroupChatRepository(resolveDb: () => Database = getConnect
     const nextProjectStatus = input.projectStatus !== undefined
       ? normalizeProjectStatus(input.projectStatus)
       : (existing.projectStatus ?? null);
+    const nextPausedAt = input.autoWakePausedAt !== undefined
+      ? (input.autoWakePausedAt ?? null)
+      : (existing.autoWakePausedAt ?? null);
+    const nextPauseReason = input.autoWakePauseReason !== undefined
+      ? (input.autoWakePauseReason ?? null)
+      : (existing.autoWakePauseReason ?? null);
     const nextRev = (rawExistingRow?.rev ?? 1) + 1;
 
     db.prepare(
       `UPDATE group_channels
        SET title = ?, avatar = ?, project_node_id = ?, project_id = ?, project_status = ?,
-           participants_json = ?, rev = ?,
+           participants_json = ?, rev = ?, auto_wake_paused_at = ?, auto_wake_pause_reason = ?,
            updated_at = CASE WHEN updated_at < ? THEN ? ELSE updated_at END
        WHERE id = ?`,
     ).run(
@@ -517,6 +631,8 @@ export function createGroupChatRepository(resolveDb: () => Database = getConnect
       nextProjectStatus,
       JSON.stringify(mergedParticipants),
       nextRev,
+      nextPausedAt,
+      nextPauseReason,
       now,
       now,
       id,
@@ -548,7 +664,7 @@ export function createGroupChatRepository(resolveDb: () => Database = getConnect
   };
 
   const setChannelHidden = (channelId: string, hidden: boolean): GroupChannelRecord | null => {
-    const db = resolveDb();
+    const db = getDb();
     const id = normalizeChannelId(channelId);
     const existing = getChannelById(id);
     if (!existing) return null;
@@ -556,9 +672,56 @@ export function createGroupChatRepository(resolveDb: () => Database = getConnect
     return getChannelById(id);
   };
 
+  /**
+   * Persists or clears the agent-to-agent DM auto-wakeup circuit-breaker pause state on `group_channels`.
+   */
+  const setChannelAutoWakePause = (
+    channelId: string,
+    pausedAt: string | null,
+    reason: string | null,
+  ): GroupChannelRecord | null => {
+    const db = getDb();
+    const id = normalizeChannelId(channelId);
+    const existing = getChannelById(id);
+    if (!existing) return null;
+    const now = new Date().toISOString();
+    const cleanPausedAt = pausedAt?.trim() || null;
+    const cleanReason = cleanPausedAt ? (reason?.trim() || null) : null;
+    db.prepare(
+      `UPDATE group_channels
+       SET auto_wake_paused_at = ?, auto_wake_pause_reason = ?, rev = rev + 1,
+           updated_at = CASE WHEN updated_at < ? THEN ? ELSE updated_at END
+       WHERE id = ?`,
+    ).run(cleanPausedAt, cleanReason, now, now, id);
+    return getChannelById(id);
+  };
+
+  /** Runs or re-verifies the idempotent v3.1.0 `participants_json` `sessionId` stripping migration. */
+  const stripSessionIdsFromChannelParticipants = (): { cleanedChannels: number } => {
+    const db = getDb();
+    const rows = db
+      .prepare("SELECT id, participants_json FROM group_channels WHERE participants_json LIKE '%sessionId%'")
+      .all() as Array<{ id: string; participants_json: string }>;
+    let cleanedChannels = 0;
+    if (rows.length > 0) {
+      const updateStmt = db.prepare('UPDATE group_channels SET participants_json = ? WHERE id = ?');
+      const tx = db.transaction(() => {
+        for (const row of rows) {
+          const { changed, nextJson } = stripSessionIdsFromParticipantsJson(row.participants_json);
+          if (changed) {
+            updateStmt.run(nextJson, row.id);
+            cleanedChannels += 1;
+          }
+        }
+      });
+      tx();
+    }
+    return { cleanedChannels };
+  };
+
   const listChannels = (): GroupChannelRecord[] => {
     ensureDefaultGroupChannel();
-    const db = resolveDb();
+    const db = getDb();
     const statusMap = loadReplicatedTaskStatusMap(db);
     const rows = db
       .prepare('SELECT * FROM group_channels WHERE deleted_at IS NULL')
@@ -826,27 +989,35 @@ export function createGroupChatRepository(resolveDb: () => Database = getConnect
     options: {
       channelId?: string | null;
       excludeSenderTypes?: GroupMessageSenderType[];
+      excludeSelf?: boolean;
     } = {},
   ): number => {
     const db = resolveDb();
     const channelId = normalizeChannelId(options.channelId);
-    const cursor = getCursor(readerId, channelId);
+    const normalizedReader = readerId.trim();
+    const cursor = getCursor(normalizedReader, channelId);
     const excluded = options.excludeSenderTypes ?? [];
+    const parsedAgent = normalizedReader !== USER_GLOBAL_ID && options.excludeSelf !== false
+      ? parseCanonicalAgentKey(normalizedReader)
+      : null;
 
-    if (excluded.length === 0) {
-      const row = db
-        .prepare('SELECT COUNT(*) AS count FROM group_messages WHERE channel_id = ? AND sort_key > ?')
-        .get(channelId, cursor.lastReadSortKey) as { count: number };
-      return Number(row?.count ?? 0);
+    const clauses: string[] = ['channel_id = ?', 'sort_key > ?'];
+    const params: unknown[] = [channelId, cursor.lastReadSortKey];
+
+    if (excluded.length > 0) {
+      clauses.push(`sender_type NOT IN (${excluded.map(() => '?').join(', ')})`);
+      params.push(...excluded);
+    }
+    if (parsedAgent) {
+      clauses.push(
+        "NOT (sender_type IN ('owner', 'member') AND node_id = ? AND COALESCE(NULLIF(agent_id, ''), task_id) = ?)",
+      );
+      params.push(parsedAgent.peerId, parsedAgent.agentId);
     }
 
-    const placeholders = excluded.map(() => '?').join(', ');
     const row = db
-      .prepare(
-        `SELECT COUNT(*) AS count FROM group_messages
-         WHERE channel_id = ? AND sort_key > ? AND sender_type NOT IN (${placeholders})`,
-      )
-      .get(channelId, cursor.lastReadSortKey, ...excluded) as { count: number };
+      .prepare(`SELECT COUNT(*) AS count FROM group_messages WHERE ${clauses.join(' AND ')}`)
+      .get(...params) as { count: number };
     return Number(row?.count ?? 0);
   };
 
@@ -934,9 +1105,11 @@ export function createGroupChatRepository(resolveDb: () => Database = getConnect
       .prepare('SELECT * FROM group_messages WHERE channel_id = ? ORDER BY sort_key DESC LIMIT 1')
       .get(channel.id) as GroupMessageRow | undefined;
     const latestMessage = latestRow ? mapMessageRow(latestRow) : null;
-    const unreadCount = countUnread(userReaderId, {
+    const normalizedReader = userReaderId.trim();
+    const isBossReader = normalizedReader === USER_GLOBAL_ID;
+    const unreadCount = countUnread(normalizedReader, {
       channelId: channel.id,
-      excludeSenderTypes: ['user', 'system'],
+      excludeSenderTypes: isBossReader ? ['user', 'system'] : ['system'],
     });
 
     return {
@@ -995,6 +1168,19 @@ export function createGroupChatRepository(resolveDb: () => Database = getConnect
     };
 
     const hiddenClause = options.includeHidden ? '' : 'AND c.hidden = 0';
+    const isBossReader = normalizedReader === USER_GLOBAL_ID;
+    const parsedAgent = !isBossReader ? parseCanonicalAgentKey(normalizedReader) : null;
+    const unreadFilterClauses: string[] = [
+      "m.sort_key > COALESCE(rc.last_read_sort_key, '')",
+      isBossReader ? "m.sender_type NOT IN ('user', 'system')" : "m.sender_type != 'system'",
+    ];
+    const queryParams: unknown[] = [normalizedReader];
+    if (parsedAgent) {
+      unreadFilterClauses.push(
+        "NOT (m.sender_type IN ('owner', 'member') AND m.node_id = ? AND COALESCE(NULLIF(m.agent_id, ''), m.task_id) = ?)",
+      );
+      queryParams.push(parsedAgent.peerId, parsedAgent.agentId);
+    }
     const rows = db
       .prepare(`
         WITH latest_ranked AS (
@@ -1019,8 +1205,7 @@ export function createGroupChatRepository(resolveDb: () => Database = getConnect
           FROM group_messages m
           LEFT JOIN replicated_read_cursors rc
             ON rc.reader_id = ? AND rc.channel_id = m.channel_id
-          WHERE m.sort_key > COALESCE(rc.last_read_sort_key, '')
-            AND m.sender_type NOT IN ('user', 'system')
+          WHERE ${unreadFilterClauses.join('\n            AND ')}
           GROUP BY m.channel_id
         )
         SELECT
@@ -1043,7 +1228,7 @@ export function createGroupChatRepository(resolveDb: () => Database = getConnect
         LEFT JOIN unread_counts u ON u.channel_id = c.id
         WHERE c.deleted_at IS NULL ${hiddenClause}
       `)
-      .all(normalizedReader) as ChannelSummaryJoinedRow[];
+      .all(...queryParams) as ChannelSummaryJoinedRow[];
 
     const summaries: GroupChannelSummary[] = [];
     for (const row of rows) {
@@ -1233,6 +1418,8 @@ export function createGroupChatRepository(resolveDb: () => Database = getConnect
     upsertChannel,
     updateChannelAvatar,
     setChannelHidden,
+    setChannelAutoWakePause,
+    stripSessionIdsFromChannelParticipants,
     listChannels,
     touchChannel,
     getChannelSummary,

@@ -564,6 +564,8 @@ export function createApi(fetchFn: FetchImpl = authenticatedFetch) {
     }) => post('/api/group/messages', body),
     markRead: (body?: { channelId?: string; lastReadSortKey?: string; readerId?: string }) =>
       post('/api/group/read', body ?? {}),
+    resumeAutoWakeup: (channelId: string) =>
+      post(`/api/group/channels/${encodeURIComponent(channelId)}/resume-auto-wakeup`, {}),
     updateChannelAvatar: (channelId: string, avatar: string) =>
       patch(`/api/group/channels/${encodeURIComponent(channelId)}/avatar`, { avatar }),
     artifactImage: (artifactPath: string, nodeId?: string, options: ApiRequestOptions = {}) =>

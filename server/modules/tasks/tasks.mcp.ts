@@ -4,7 +4,12 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { z } from 'zod';
 
-import { authenticateMcpRequest } from '@/modules/auth/index.js';
+import {
+  authenticateMcpRequest,
+  type AuthenticatedRequest,
+  type McpActorIdentity,
+} from '@/modules/auth/index.js';
+import { isCoordinatorAgentId } from '@/modules/group-chat/index.js';
 import {
   PINNED_FRIDAY_TASK_ID,
   type TasksService,
@@ -31,7 +36,10 @@ const TASKS_MCP_INSTRUCTIONS = [
  * `list_agents`, `bind_project_member`, and `unbind_project_member`.
  * Deletion is intentionally excluded.
  */
-export function createTasksMcpServer(service: TasksService): McpServer {
+export function createTasksMcpServer(
+  service: TasksService,
+  callerActor?: McpActorIdentity | null,
+): McpServer {
   const mcpServer = new McpServer(
     {
       name: TASKS_MCP_SERVER_NAME,
@@ -196,11 +204,47 @@ export function createTasksMcpServer(service: TasksService): McpServer {
       },
     },
     async (args) => {
+      if (!callerActor) {
+        return {
+          isError: true,
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify({
+                ok: false,
+                code: 'MISSING_ACTOR_IDENTITY',
+                error: 'Missing FRIDAY_ACTOR_TOKEN identity.',
+              }),
+            },
+          ],
+        };
+      }
+      const isCoord = isCoordinatorAgentId(callerActor.agentId, { role: callerActor.role });
       const callerTaskId = args.callerTaskId?.trim() || '';
+      if (callerTaskId) {
+        const matchesActor =
+          callerTaskId === callerActor.agentId
+          || (isCoord && callerTaskId === PINNED_FRIDAY_TASK_ID);
+        if (!matchesActor) {
+          return {
+            isError: true,
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify({
+                  ok: false,
+                  code: 'ACTOR_IDENTITY_MISMATCH',
+                  error: `Actor identity mismatch: token binds "${callerActor.agentId}", cannot spoof callerTaskId="${callerTaskId}".`,
+                }),
+              },
+            ],
+          };
+        }
+      }
       const parentId = args.parentId?.trim() || '';
 
-      // Permission guardrail: non-_friday worker agents may only create subtasks with an explicit parentId.
-      if (callerTaskId && callerTaskId !== PINNED_FRIDAY_TASK_ID && !parentId) {
+      // Permission guardrail: non-coordinator worker agents may only create subtasks with an explicit parentId.
+      if (!isCoord && !parentId) {
         return {
           isError: true,
           content: [
@@ -209,7 +253,7 @@ export function createTasksMcpServer(service: TasksService): McpServer {
               text: JSON.stringify({
                 ok: false,
                 code: 'PARENT_TASK_REQUIRED',
-                error: `Worker agent "${callerTaskId}" cannot create top-level tasks; specify "parentId" to create a subtask under an existing top-level task.`,
+                error: `Worker agent "${callerActor.agentId}" cannot create top-level tasks; specify "parentId" to create a subtask under an existing top-level task.`,
               }),
             },
           ],
@@ -383,12 +427,82 @@ export function createTasksMcpServer(service: TasksService): McpServer {
     },
   );
 
+  const formatTaskMcpError = (code: string, error: string, statusCode = 403) => ({
+    isError: true,
+    content: [
+      {
+        type: 'text' as const,
+        text: JSON.stringify({
+          ok: false,
+          code,
+          statusCode,
+          error,
+        }),
+      },
+    ],
+  });
+
+  const checkProjectAdminPermission = async (
+    taskId: string,
+  ): Promise<{ ok: true } | { ok: false; response: ReturnType<typeof formatTaskMcpError> }> => {
+    if (!callerActor) {
+      return {
+        ok: false,
+        response: formatTaskMcpError('MISSING_ACTOR_IDENTITY', 'Missing FRIDAY_ACTOR_TOKEN identity.', 401),
+      };
+    }
+
+    // 1. Check active coordinator privilege (verified against DB if an agent record exists).
+    let isActiveCoordinator = isCoordinatorAgentId(callerActor.agentId, { role: callerActor.role });
+    try {
+      const agents = service.listAgentsLocal({ includeArchived: true });
+      const dbRecord = agents.find(
+        (ag) =>
+          ag.id === callerActor.agentId
+          && (!ag.nodeId || ag.nodeId === callerActor.peerId || ag.nodeId === 'local'),
+      );
+      if (dbRecord) {
+        isActiveCoordinator =
+          dbRecord.status === 'active'
+          && isCoordinatorAgentId(dbRecord.id, { role: dbRecord.role, nodeId: dbRecord.nodeId });
+      }
+    } catch {
+      // Fallback to verified actor token role check when agent listing is unavailable.
+    }
+    if (isActiveCoordinator) {
+      return { ok: true };
+    }
+
+    // 2. Otherwise caller MUST be an active PM (`memberRole === 'pm'`) of the target project.
+    const task = await service.readTask(taskId);
+    const rootProject = task?.parentId ? await service.readTask(task.parentId) : task;
+    const candidateMembers = [...(task?.members ?? []), ...(rootProject?.members ?? [])];
+    const isProjectPm = candidateMembers.some(
+      (member) =>
+        member.agentId === callerActor.agentId
+        && (!member.agentNodeId || member.agentNodeId === callerActor.peerId || member.agentNodeId === 'local')
+        && (member.memberRole ?? '').trim().toLowerCase() === 'pm',
+    );
+    if (isProjectPm) {
+      return { ok: true };
+    }
+
+    return {
+      ok: false,
+      response: formatTaskMcpError(
+        'FORBIDDEN_PROJECT_ADMIN_ONLY',
+        `Permission denied: actor "${callerActor.agentId}" must be an active coordinator (总控) or project PM to manage members of "${taskId}".`,
+        403,
+      ),
+    };
+  };
+
   mcpServer.registerTool(
     'bind_project_member',
     {
       title: 'Bind Agent to Project',
       description:
-        'Attach an existing Agent to a project (`workbench_project_members`) with a member role (e.g. `pm`, `member`, `dev`, `qa`, `ops`).',
+        'Attach an existing Agent to a project (`workbench_project_members`) with a member role (e.g. `pm`, `member`, `dev`, `qa`, `ops`). Restricted to coordinator (总控) or the project PM.',
       inputSchema: {
         taskId: z.string().min(1).describe('Target project/task ID.'),
         agentId: z.string().min(1).describe('Agent ID from `list_agents`.'),
@@ -397,6 +511,11 @@ export function createTasksMcpServer(service: TasksService): McpServer {
       },
     },
     async (args) => {
+      const authz = await checkProjectAdminPermission(args.taskId);
+      if (!authz.ok) {
+        return authz.response;
+      }
+
       const result = await service.bindTaskMember(args.taskId, {
         agentId: args.agentId,
         agentNodeId: args.agentNodeId,
@@ -423,7 +542,7 @@ export function createTasksMcpServer(service: TasksService): McpServer {
     {
       title: 'Unbind Agent from Project',
       description:
-        'Remove an Agent from a project (`workbench_project_members` soft-unbind setting `unbound_at`).',
+        'Remove an Agent from a project (`workbench_project_members` soft-unbind setting `unbound_at`). Restricted to coordinator (总控) or the project PM.',
       inputSchema: {
         taskId: z.string().min(1).describe('Target project/task ID.'),
         agentId: z.string().min(1).describe('Agent ID to unbind from the project.'),
@@ -434,6 +553,11 @@ export function createTasksMcpServer(service: TasksService): McpServer {
       },
     },
     async (args) => {
+      const authz = await checkProjectAdminPermission(args.taskId);
+      if (!authz.ok) {
+        return authz.response;
+      }
+
       const result = await service.unbindTaskMember(args.taskId, args.agentId, args.agentNodeId);
 
       return {
@@ -463,11 +587,28 @@ export function createTasksMcpServer(service: TasksService): McpServer {
 export function createTasksMcpRouter(service: TasksService): express.Router {
   const router = express.Router();
 
+  router.use((req: Request, _res: Response, next) => {
+    (req as AuthenticatedRequest).isMcpEndpoint = true;
+    next();
+  });
   router.use(authenticateMcpRequest);
+  router.use((req: Request, res: Response, next) => {
+    const actor = (req as AuthenticatedRequest).mcpActor;
+    if (!actor) {
+      res.status(401).json({
+        ok: false,
+        code: 'MISSING_ACTOR_IDENTITY',
+        error: 'Missing FRIDAY_ACTOR_TOKEN header. Unauthenticated MCP calls are not permitted.',
+      });
+      return;
+    }
+    next();
+  });
   router.use(express.json({ limit: '2mb' }));
 
   router.post('/', async (req: Request, res: Response) => {
-    const mcpServer = createTasksMcpServer(service);
+    const actor = (req as AuthenticatedRequest).mcpActor ?? null;
+    const mcpServer = createTasksMcpServer(service, actor);
     const transport = new StreamableHTTPServerTransport({
       sessionIdGenerator: undefined,
       enableJsonResponse: true,

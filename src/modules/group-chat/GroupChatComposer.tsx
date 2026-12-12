@@ -6,7 +6,7 @@ import type {
   RefObject,
 } from 'react';
 import type { JSONContent } from '@tiptap/core';
-import { AlertCircle, CornerUpLeft, Lock } from 'lucide-react';
+import { AlertCircle, CornerUpLeft, Eye, Lock } from 'lucide-react';
 
 import {
   lookupAuthoritativeAvatarPokemonId,
@@ -347,10 +347,10 @@ export type GroupChatComposerProps = {
   isProjectGroup: boolean;
   isMainGroup: boolean;
   isTransparentAgentDm: boolean;
-  /** When true (archived project group or offline owner node), locks the composer in read-only mode with an explicit banner. */
+  /** When true (archived project group, offline owner node, or agent-to-agent oversight), locks the composer in read-only mode. */
   isReadOnly?: boolean;
-  /** Distinguishes archived project lock vs owning-node offline read-only lock. */
-  readOnlyReason?: 'archived' | 'owner_offline' | null;
+  /** Distinguishes archived project lock, owning-node offline lock, and boss read-only oversight mode. */
+  readOnlyReason?: 'archived' | 'owner_offline' | 'oversight' | null;
   errorBannerMessage: string | null;
   noticeBanner?: { kind: 'info' | 'warning'; message: string } | null;
   onDismissNotice?: () => void;
@@ -431,7 +431,10 @@ export function GroupChatComposer({
   onTriggerAtMention,
   onSend,
 }: GroupChatComposerProps) {
-  const effectiveReadOnlyReason = isReadOnly ? (readOnlyReason ?? 'archived') : null;
+  const effectiveReadOnlyReason = isReadOnly
+    ? (readOnlyReason ?? (isTransparentAgentDm ? 'oversight' : 'archived'))
+    : (isTransparentAgentDm ? 'oversight' : null);
+  const isOversightReadOnly = effectiveReadOnlyReason === 'oversight' || isTransparentAgentDm;
   const isOwnerOfflineReadOnly = effectiveReadOnlyReason === 'owner_offline';
   const editorPlaceholder = isOwnerOfflineReadOnly
     ? '所属节点当前离线，仅支持查看历史记录…'
@@ -443,9 +446,7 @@ export function GroupChatComposer({
           ? `在 ${channelDisplay.title} 中发消息，输入 @ 提及项目成员，可粘贴截图，Enter 发送…`
           : isMainGroup
             ? '发消息到工作群，输入 @ 提及星期五或在线成员，可粘贴或拖放图片，Enter 发送…'
-            : isTransparentAgentDm
-              ? `在 ${channelDisplay.title} 中插话发消息，可粘贴截图，Enter 发送…`
-              : `给 ${channelDisplay.title} 发消息，可粘贴截图，Enter 发送…`;
+            : `给 ${channelDisplay.title} 发消息，可粘贴截图，Enter 发送…`;
 
   const hasPerchedNameplate =
     channelDisplay.avatarMode !== 'group' || Boolean(!isReadOnly && busyStatus);
@@ -497,6 +498,26 @@ export function GroupChatComposer({
       window.removeEventListener('paste', handleWindowPaste);
     };
   }, [isReadOnly]);
+
+  if (isOversightReadOnly) {
+    return (
+      <footer
+        data-testid="group-chat-oversight-readonly-footer"
+        className="shrink-0 border-t border-border/60 bg-muted/35 px-3 py-3 sm:px-6"
+      >
+        <div
+          data-testid="group-chat-oversight-readonly-banner"
+          role="status"
+          className="flex items-center justify-center gap-2 rounded-[4px] border border-border/75 bg-card/90 px-3.5 py-2 text-xs text-muted-foreground shadow-sm"
+        >
+          <Eye className="h-3.5 w-3.5 shrink-0 text-primary/80" />
+          <span className="truncate">
+            正在旁观 <strong className="font-medium text-foreground">{channelDisplay.title}</strong> 的协作单聊 · 只读模式，不影响双方未读状态
+          </span>
+        </div>
+      </footer>
+    );
+  }
 
   return (
     <>

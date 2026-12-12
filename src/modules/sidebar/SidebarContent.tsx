@@ -577,7 +577,7 @@ export default function SidebarContent({
         </div>
       )}
 
-      {!isMobile && activeRepoDrawer && (
+      {!isMobile && activeRepoDrawer && effectiveMode !== 'chat' && (
         <SidebarRepoFilesPanel
           target={activeRepoDrawer}
           projects={projects}

@@ -1,6 +1,12 @@
 import type { WebSocket } from 'ws';
 
 import {
+  isAgentToAgentDmParticipants,
+  isDmWriteBlockedByOfflinePeer,
+  resolveDmCounterpartPeerId,
+  type DmPolicyParticipant,
+} from '@/modules/group-chat/dm-routing-policy.js';
+import {
   getDefaultGroupAssetsDir,
   GROUP_IMAGE_MIME_BY_EXT,
   ingestSyncedAttachmentsToHubAssets,
@@ -21,7 +27,9 @@ import {
   buildProjectGroupWakeupPrompt,
   buildProjectOnboardingPrompt,
   createGroupChatCoordinator,
+  DEFAULT_MAX_AGENT_DM_HOPS,
   formatWakeupMessageTime,
+  isAgentToAgentDm,
   isSameParticipantNode,
   MAX_WAKEUP_BATCH_BODY_CHARS,
   MAX_WAKEUP_MESSAGE_BODY_CHARS,
@@ -137,6 +145,7 @@ export {
   createGroupChatRouter,
   createGroupChatService,
   createGroupChatSyncManager,
+  DEFAULT_MAX_AGENT_DM_HOPS,
   DEFAULT_USER_DISPLAY_NAME,
   evaluateUserNotificationReason,
   formatOwnerSessionDisplayName,
@@ -148,8 +157,11 @@ export {
   GROUP_SYNC_CAPABILITY_SYNC_V3,
   ingestSyncedAttachmentsToHubAssets,
   ingestSyncedAttachmentsToLocalAssets,
+  isAgentToAgentDm,
+  isAgentToAgentDmParticipants,
   isAllMentionToken,
   isCoordinatorAgentId,
+  isDmWriteBlockedByOfflinePeer,
   isMainGroupNodeOwnedLocally,
   isProjectGroupChannelId,
   isSameParticipantNode,
@@ -171,6 +183,7 @@ export {
   readAttachmentBlobsForSync,
   registerGroupChatMcpForLocalClients,
   registerWorkbenchMcpsForLocalClients,
+  resolveDmCounterpartPeerId,
   resolveDmWakeTargets,
   resolveGroupMessageAttachments,
   resolveMainGroupOwnerMentionTargets,
@@ -188,6 +201,7 @@ export {
 
 export type {
   ClientVisibilityState,
+  DmPolicyParticipant,
   DmTargetInput,
   DmWakeTarget,
   EnsureDmChannelInput,
@@ -242,7 +256,10 @@ export function createGroupChatModule(options: {
     getNodeId: () => options.nodesService?.getSelfId() ?? options.syncService.getSelfPeerId(),
     getRemoteNodeById: (nodeId) => options.nodesService?.getStoredNodeById(nodeId),
     listRemoteNodes: () => options.nodesService?.listStoredRemoteNodes() ?? [],
-    isPeerOnline: (peerId) => options.nodesService?.isPeerOnline(peerId) ?? true,
+    isPeerOnline: (peerId) =>
+      options.nodesService?.isPeerReachable?.(peerId)
+      ?? options.nodesService?.isPeerOnline(peerId)
+      ?? true,
     resolveRemoteNodeName: (nodeId) => {
       const node = options.nodesService?.getStoredNodeById(nodeId);
       return node ? deriveNodeDisplayName(node.name, node.url, node.remoteHostname) : null;
@@ -252,6 +269,7 @@ export function createGroupChatModule(options: {
     workbenchRoot: options.workbenchRoot,
     groupChatService: service,
     tasksService: options.tasksService,
+    syncService: options.syncService,
     resolveProviderSessionId: options.resolveProviderSessionId,
   });
   const syncManager = createGroupChatSyncManager({
@@ -263,6 +281,8 @@ export function createGroupChatModule(options: {
   const router = createGroupChatRouter(service, {
     workbenchRoot: options.workbenchRoot,
     getRemoteNodeById: (nodeId) => options.nodesService?.getStoredNodeById(nodeId),
+    resumeChannelAutoWakeup: (channelId) => coordinator.resumeChannelAutoWakeup(channelId),
+    syncService: options.syncService,
   });
   const mcpRouter = createGroupChatMcpRouter(service);
 

@@ -266,14 +266,6 @@ export function resolveNodeMachineBadge(
   if (WIN_NODE_HINT_REGEX.test(probe)) return 'WIN';
   if (LINUX_NODE_HINT_REGEX.test(probe)) return 'LINUX';
 
-  if (local && typeof navigator !== 'undefined') {
-    const ua = `${navigator.platform || ''} ${navigator.userAgent || ''}`;
-    if (/mac|iphone|ipad|ipod/i.test(ua)) return 'MAC';
-    if (/(?:^|[^a-z])win/i.test(ua)) return 'WIN';
-    if (/linux/i.test(ua)) return 'LINUX';
-    return null;
-  }
-
   if (effectiveName && effectiveName !== '本机' && !isLocalNode(effectiveName)) {
     return effectiveName.length > 8 ? `${effectiveName.slice(0, 8)}…` : effectiveName;
   }

@@ -46,9 +46,11 @@ const DEFAULT_MOCK_NODES: MockNodeEntry[] = [
 
 const mockNodesState: {
   nodes: MockNodeEntry[];
+  mirroredNodes: MockNodeEntry[];
   activeNodeId: string;
 } = {
   nodes: [...DEFAULT_MOCK_NODES],
+  mirroredNodes: [],
   activeNodeId: PEER_MAC,
 };
 
@@ -57,10 +59,27 @@ vi.mock('@/modules/nodes', () => ({
   useNodes: () => ({
     selfPeerId: PEER_MAC,
     nodes: mockNodesState.nodes,
+    mirroredNodes: mockNodesState.mirroredNodes,
+    registerMirroredNodes: (entries: Array<{ id: string; displayName?: string; status?: 'online' | 'offline' }>) => {
+      for (const entry of entries) {
+        if (!mockNodesState.mirroredNodes.some((item) => item.id === entry.id)) {
+          mockNodesState.mirroredNodes = [
+            ...mockNodesState.mirroredNodes,
+            {
+              id: entry.id,
+              displayName: entry.displayName || entry.id,
+              isLocal: false,
+              status: entry.status ?? 'offline',
+            },
+          ];
+        }
+      }
+    },
     onlineNodes: mockNodesState.nodes.filter((node) => node.isLocal || node.status === 'online'),
     activeNodeId: mockNodesState.activeNodeId,
     activeNode:
       mockNodesState.nodes.find((node) => node.id === mockNodesState.activeNodeId)
+      ?? mockNodesState.mirroredNodes.find((node) => node.id === mockNodesState.activeNodeId)
       ?? mockNodesState.nodes[0]!,
     setActiveNodeId: vi.fn(),
     isLocalNodeId: (nodeId?: string | null) => !nodeId || nodeId === PEER_MAC,
@@ -132,6 +151,7 @@ beforeEach(() => {
   setCurrentSelfPeerId(PEER_MAC);
   wsListeners.clear();
   mockNodesState.nodes = [...DEFAULT_MOCK_NODES];
+  mockNodesState.mirroredNodes = [];
   mockNodesState.activeNodeId = PEER_MAC;
   taskMocks.list.mockReset();
   taskMocks.listForNode.mockReset();
@@ -749,5 +769,69 @@ test('TasksProvider keeps offline remote tasks readable, refreshes on reconnect 
 
   await waitFor(() => {
     assert.equal(screen.getByTestId('win-task-ids').textContent, '');
+  });
+});
+
+test('R2-P1-2: TasksProvider keeps 2-hop mirrored node snapshots across direct nodes refresh and marks them isOffline=true', async () => {
+  const gammaTask: WorkbenchTask & { nodeName?: string } = {
+    ...ACTIVE_TASK,
+    id: 'gamma-2hop-proj',
+    nodeId: 'node-e2e-gamma',
+    nodeName: 'Gamma 二跳机',
+    title: 'Gamma 二跳项目',
+    sessions: [],
+  };
+
+  mockNodesState.nodes = [
+    { id: PEER_MAC, displayName: 'MacBook', isLocal: true, status: 'online' },
+    { id: 'node-win', displayName: 'Win工作机', isLocal: false, status: 'online' },
+  ];
+  mockNodesState.activeNodeId = PEER_MAC;
+
+  taskMocks.list.mockResolvedValue(
+    jsonResponse({
+      tasks: [ACTIVE_TASK, gammaTask],
+      availableRepos: [],
+      workbenchRoot: '/workbench',
+      workbenchProjectId: 'wb-local',
+    }),
+  );
+
+  function Probe() {
+    const ctx = useTasks();
+    return (
+      <div>
+        <span data-testid="gamma-offline">{String(Boolean(ctx.snapshotsByNode['node-e2e-gamma']?.isOffline))}</span>
+        <span data-testid="gamma-task-ids">{(ctx.snapshotsByNode['node-e2e-gamma']?.tasks ?? []).map((t) => t.id).join(',')}</span>
+      </div>
+    );
+  }
+
+  const { rerender } = render(
+    <TasksProvider>
+      <Probe />
+    </TasksProvider>,
+  );
+
+  // Initial fetch registers node-e2e-gamma into mirroredNodes and marks its snapshot offline (read-only).
+  await waitFor(() => {
+    assert.equal(screen.getByTestId('gamma-task-ids').textContent, 'gamma-2hop-proj');
+    assert.equal(screen.getByTestId('gamma-offline').textContent, 'true');
+  });
+
+  // Subsequent direct `nodes` refresh (e.g. Win toggles offline/online) MUST NOT delete the 2-hop bucket!
+  mockNodesState.nodes = [
+    { id: PEER_MAC, displayName: 'MacBook', isLocal: true, status: 'online' },
+    { id: 'node-win', displayName: 'Win工作机', isLocal: false, status: 'offline' },
+  ];
+  rerender(
+    <TasksProvider>
+      <Probe />
+    </TasksProvider>,
+  );
+
+  await waitFor(() => {
+    assert.equal(screen.getByTestId('gamma-task-ids').textContent, 'gamma-2hop-proj');
+    assert.equal(screen.getByTestId('gamma-offline').textContent, 'true');
   });
 });

@@ -18,6 +18,7 @@ const mockRefreshMembers = vi.fn(async () => undefined);
 const mockOpenRepoDrawer = vi.fn();
 const mockRefreshTasks = vi.fn(async () => undefined);
 const mockOpenNewTerminal = vi.fn();
+let mockActiveRepoDrawer: { name: string; path: string; nodeId?: string } | null = null;
 
 const SAMPLE_CHANNELS: GroupChannelSummary[] = [
   {
@@ -173,7 +174,7 @@ vi.mock('@/modules/tasks', () => ({
     setSelectedTaskId: vi.fn(),
     setFocusedTask: vi.fn(),
     getNodeSnapshot: vi.fn(),
-    activeRepoDrawer: null,
+    activeRepoDrawer: mockActiveRepoDrawer,
     openRepoDrawer: mockOpenRepoDrawer,
     toggleRepoDrawer: vi.fn(),
     toggleRepoByName: vi.fn(),
@@ -227,12 +228,17 @@ vi.mock('@/shared/context/SessionProtectionContext', () => ({
   useBusySessionIdSetOptional: () => new Set<string>(),
 }));
 
+vi.mock('@/modules/sidebar/SidebarRepoFilesPanel', () => ({
+  default: () => <div data-repo-files-panel data-testid="floating-repo-files-panel" />,
+}));
+
 const { default: SidebarContent } = await import('@/modules/sidebar/SidebarContent');
 const { default: SidebarActivityRail, normalizeSidebarMode } = await import('@/modules/sidebar/SidebarActivityRail');
 
 const fakeT = ((key: string) => key) as unknown as TFunction;
 
 beforeEach(() => {
+  mockActiveRepoDrawer = null;
   setCurrentSelfPeerId('local');
   mockOpenGroupChat.mockReset();
   mockStartDmChannel.mockReset();
@@ -343,6 +349,8 @@ test('Desktop SidebarContent renders minimalist drawer header without horizontal
   assert.equal(Boolean(screen.queryByTestId('chat-new-dm-popover')), false);
 
   // Desktop SidebarContent must forward groupChat.agentAvatarIndex to GroupChatChannelSidebar so authoritative Pokémon avatars render.
+  // Under v3.1.0, 2-agent DMs live inside the default-collapsed 员工协作（旁观） section.
+  fireEvent.click(screen.getByTestId('chat-oversight-toggle'));
   const dmItem = screen.getByTestId('chat-channel-item-dm:session:local:task-management:s1__task:local:_friday');
   const dmAvatarImg = dmItem.querySelector('img[src="/avatars/pokemon/150.png"]');
   assert.ok(dmAvatarImg, 'desktop GroupChatChannelSidebar should receive agentAvatarIndex from SidebarContent');
@@ -633,4 +641,44 @@ test('SidebarContent persists Projects and Team collapsible section states acros
   );
   assert.equal(screen.getByTestId('workbench-projects-toggle').getAttribute('aria-expanded'), 'true');
   assert.equal(screen.getByTestId('workbench-team-toggle').getAttribute('aria-expanded'), 'true');
+});
+
+test('Desktop SidebarContent suppresses left floating SidebarRepoFilesPanel in chat mode while preserving it in non-chat tasks mode', () => {
+  mockActiveRepoDrawer = { name: 'friday', path: '/Users/dev/workbench/friday', nodeId: 'local' };
+
+  const { rerender } = render(
+    <SidebarContent
+      isPWA={false}
+      isMobile={false}
+      isLoading={false}
+      projects={[]}
+      selectedSession={null}
+      searchFilter=""
+      onSearchFilterChange={vi.fn()}
+      onClearSearchFilter={vi.fn()}
+      onDeleteSession={vi.fn()}
+      onCollapseSidebar={vi.fn()}
+      sidebarMode="chat"
+      t={fakeT}
+    />,
+  );
+  assert.equal(screen.queryByTestId('floating-repo-files-panel'), null);
+
+  rerender(
+    <SidebarContent
+      isPWA={false}
+      isMobile={false}
+      isLoading={false}
+      projects={[]}
+      selectedSession={null}
+      searchFilter=""
+      onSearchFilterChange={vi.fn()}
+      onClearSearchFilter={vi.fn()}
+      onDeleteSession={vi.fn()}
+      onCollapseSidebar={vi.fn()}
+      sidebarMode="tasks"
+      t={fakeT}
+    />,
+  );
+  assert.ok(screen.getByTestId('floating-repo-files-panel'));
 });

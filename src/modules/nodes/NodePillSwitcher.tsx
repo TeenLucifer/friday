@@ -26,17 +26,27 @@ export function NodePillSwitcher({
   onlineOnly = false,
   className = '',
 }: NodePillSwitcherProps): ReactElement | null {
-  const { nodes, onlineNodes, selfPeerId } = useNodes();
+  const { nodes, mirroredNodes = [], onlineNodes, selfPeerId } = useNodes();
 
   const orderedNodes = useMemo(() => {
     const source = onlineOnly
       ? (Array.isArray(onlineNodes) ? onlineNodes : nodes.filter((node) => isNodeOnline(node)))
-      : nodes;
+      : (() => {
+          const seen = new Set(nodes.map((node) => node.id));
+          const merged = [...nodes];
+          for (const mirrored of mirroredNodes) {
+            if (mirrored.id && !seen.has(mirrored.id)) {
+              seen.add(mirrored.id);
+              merged.push(mirrored);
+            }
+          }
+          return merged;
+        })();
     return [...source].sort((a, b) => {
       if (a.isLocal !== b.isLocal) return a.isLocal ? -1 : 1;
       return (a.displayName || a.id).localeCompare(b.displayName || b.id, 'zh-CN');
     });
-  }, [nodes, onlineNodes, onlineOnly]);
+  }, [mirroredNodes, nodes, onlineNodes, onlineOnly]);
 
   if (orderedNodes.length === 0) return null;
 

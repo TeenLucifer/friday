@@ -12,6 +12,7 @@ import {
   renderPokemonPersonaSection,
   upsertPokemonPersonaInAgentsMd,
 } from '@/modules/agents/pokemon-persona.js';
+import { removePerAgentClaudeMcpConfigFile } from '@/modules/auth/index.js';
 import {
   getConnection,
   workbenchAgentsDb,
@@ -2509,6 +2510,7 @@ export function createAgentsService(options: AgentsServiceOptions) {
         sessionId: existing.sessionId,
         provider: existing.provider,
       });
+      removePerAgentClaudeMcpConfigFile(safeId);
       const activeProjects = agentsRepository
         .listAgentProjectsMap({ agentNodeId: existing.nodeId, includeArchivedProjects: false })
         .get(safeId) ?? [];
@@ -2701,6 +2703,7 @@ export function createAgentsService(options: AgentsServiceOptions) {
       sessionId: existing.sessionId,
       provider: existing.provider,
     });
+    removePerAgentClaudeMcpConfigFile(safeId);
 
     const deleted = agentsRepository.deleteAgent(safeId, existing.nodeId);
     if (!deleted) {

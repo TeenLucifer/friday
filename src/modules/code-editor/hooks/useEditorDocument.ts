@@ -59,6 +59,7 @@ export function useEditorDocument(requestedFile: CodeEditorFile) {
     loading: true,
     saving: false,
     error: '',
+    notFound: false,
     externalChanged: false,
     mediaUrl: '',
     kind: kindOf(requestedFile.name),
@@ -74,8 +75,8 @@ export function useEditorDocument(requestedFile: CodeEditorFile) {
     const request = ++generation.current;
     const baseline = current.current.content;
     setDocument((previous) => background
-      ? { ...previous, error: '' }
-      : { file, content: '', saved: '', loading: true, saving: false, error: '', externalChanged: false, mediaUrl: '', kind: kindOf(file.name) });
+      ? { ...previous, error: '', notFound: false }
+      : { file, content: '', saved: '', loading: true, saving: false, error: '', notFound: false, externalChanged: false, mediaUrl: '', kind: kindOf(file.name) });
     try {
       if (!file.projectId) throw new Error(t('filePreview.missingProject', 'Cannot determine the project that owns this file.'));
       let kind = kindOf(file.name);
@@ -85,6 +86,20 @@ export function useEditorDocument(requestedFile: CodeEditorFile) {
         const response = isRemoteNode(file.nodeId)
           ? await api.readFile(file.projectId, file.path, file.nodeId)
           : await api.readFile(file.projectId, file.path);
+        if (response.status === 404) {
+          const payload = (await response.json().catch(() => ({}))) as { error?: string };
+          if (request === generation.current) {
+            setDocument((previous) => ({
+              ...previous,
+              file,
+              kind,
+              loading: false,
+              notFound: true,
+              error: payload.error || 'File not found',
+            }));
+          }
+          return;
+        }
         const data = await readApiJson<{ content: string }>(response);
         content = data.content;
         if (content.includes('\0')) {
@@ -110,10 +125,12 @@ export function useEditorDocument(requestedFile: CodeEditorFile) {
         setDocument((previous) => ({ ...previous, externalChanged: true }));
         return;
       }
-      setDocument((previous) => ({ ...previous, file, kind, content, saved: content, mediaUrl, loading: false, error: '', externalChanged: false }));
+      setDocument((previous) => ({ ...previous, file, kind, content, saved: content, mediaUrl, loading: false, error: '', notFound: false, externalChanged: false }));
     } catch (error) {
       if (request === generation.current) {
-        setDocument((previous) => ({ ...previous, loading: false, error: error instanceof Error ? error.message : String(error) }));
+        const message = error instanceof Error ? error.message : String(error);
+        const isNotFound = /\b(?:not found|enoent|404)\b/i.test(message);
+        setDocument((previous) => ({ ...previous, loading: false, error: message, notFound: isNotFound }));
       }
     }
   }, [t]);
@@ -220,10 +237,46 @@ export function useEditorDocument(requestedFile: CodeEditorFile) {
     }
   }, []);
 
+  const createMissingFile = useCallback(async (initialContent?: string) => {
+    const active = current.current;
+    if (active.loading || active.saving || active.kind !== 'text' || !active.file.projectId) return false;
+    const isMd = /\.(?:md|markdown)$/i.test(active.file.name);
+    const defaultHeading = active.file.name.replace(/\.[^.]+$/, '') || 'Document';
+    const content = initialContent ?? (isMd ? `# ${defaultHeading}\n\n` : '');
+    const request = generation.current;
+    setDocument((previous) => ({ ...previous, saving: true, error: '' }));
+    try {
+      const saveResponse = isRemoteNode(active.file.nodeId)
+        ? await api.saveFile(active.file.projectId, active.file.path, content, active.file.nodeId)
+        : await api.saveFile(active.file.projectId, active.file.path, content);
+      await readApiJson(saveResponse);
+      if (request === generation.current) {
+        setDocument((previous) => ({
+          ...previous,
+          content,
+          saved: content,
+          notFound: false,
+          error: '',
+          externalChanged: false,
+        }));
+      }
+      return true;
+    } catch (error) {
+      if (request === generation.current) {
+        setDocument((previous) => ({ ...previous, error: error instanceof Error ? error.message : String(error) }));
+      }
+      return false;
+    } finally {
+      if (request === generation.current) {
+        setDocument((previous) => ({ ...previous, saving: false }));
+      }
+    }
+  }, []);
+
   const reload = useCallback(() => {
     const active = current.current;
     void load(active.file, true);
   }, [load]);
 
-  return { ...document, dirty, change, save, reload };
+  return { ...document, dirty, change, save, createMissingFile, reload };
 }

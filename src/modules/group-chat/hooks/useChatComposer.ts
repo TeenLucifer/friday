@@ -197,6 +197,14 @@ export function useChatComposer({
     [isReadOnly],
   );
 
+  const insertTextIntoComposer = useCallback(
+    (text: string) => {
+      if (isReadOnly) return;
+      editorRef.current?.insertText(text);
+    },
+    [isReadOnly],
+  );
+
   const setReplyQuote = useCallback(
     (quote: ComposerReplyQuote | null) => {
       if (isReadOnly && quote) return;
@@ -516,6 +524,7 @@ export function useChatComposer({
     handleSelectMentionCandidate,
     triggerAtMentionPicker,
     insertMentionIntoComposer,
+    insertTextIntoComposer,
     setReplyQuote,
     clearReplyQuote,
     handleRemovePendingImage,

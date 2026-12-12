@@ -328,6 +328,14 @@ export function SessionInlineRenameControl({
   );
 }
 
+export type TaskContextDirectoryTarget = {
+  name: string;
+  path: string;
+  nodeId: string;
+  kind: 'project-dir' | 'repo';
+  repoName?: string;
+};
+
 export type TaskContextQuickActionsProps = {
   taskId: string;
   nodeId?: string | null;
@@ -335,6 +343,10 @@ export type TaskContextQuickActionsProps = {
   popoverAlign?: 'left' | 'right';
   /** `'project'` adapts labels to "项目目录" and hides personal `AGENTS.md` / `memory` shortcuts for project group headers. */
   mode?: 'default' | 'project';
+  /** Optional override for opening project dir / repo pills (e.g. project group right-hand Files tab instead of floating left drawer). */
+  onOpenDirectoryTarget?: (target: TaskContextDirectoryTarget) => void;
+  /** Optional active path highlight when directory browsing is hosted outside `activeRepoDrawer`. */
+  activeDirectoryPath?: string | null;
   className?: string;
 };
 
@@ -343,6 +355,8 @@ export function TaskContextQuickActions({
   taskId,
   nodeId,
   mode = 'default',
+  onOpenDirectoryTarget,
+  activeDirectoryPath = null,
   className = '',
 }: TaskContextQuickActionsProps) {
   const {
@@ -375,9 +389,11 @@ export function TaskContextQuickActions({
     return null;
   }
 
-  const activeDrawerKey = activeRepoDrawer && normalizePeerId(activeRepoDrawer.nodeId) === taskNodeId
-    ? normalizePathKey(activeRepoDrawer.path)
-    : null;
+  const activeDrawerKey = onOpenDirectoryTarget
+    ? (activeDirectoryPath ? normalizePathKey(activeDirectoryPath) : null)
+    : (activeRepoDrawer && normalizePeerId(activeRepoDrawer.nodeId) === taskNodeId
+        ? normalizePathKey(activeRepoDrawer.path)
+        : null);
   const taskDirActive = Boolean(activeDrawerKey && normalizePathKey(selectedTask.taskDir) === activeDrawerKey);
   const selectedRepoKeys = new Set(
     selectedTask.repos.map((repo) => normalizePathKey(resolveRepoPath(repo, availableRepos, workbenchRoot) || repo)),
@@ -477,6 +493,16 @@ export function TaskContextQuickActions({
                     disabled={isNodeOffline}
                     onClick={() => {
                       if (isNodeOffline) return;
+                      if (onOpenDirectoryTarget) {
+                        onOpenDirectoryTarget({
+                          name: displayLabel,
+                          path: resolvedPath,
+                          nodeId: taskNodeId,
+                          kind: 'repo',
+                          repoName: repo,
+                        });
+                        return;
+                      }
                       toggleRepoByName(repo, taskNodeId);
                     }}
                     title={gitTooltip}
@@ -541,6 +567,15 @@ export function TaskContextQuickActions({
           disabled={isNodeOffline}
           onClick={() => {
             if (isNodeOffline) return;
+            if (onOpenDirectoryTarget) {
+              onOpenDirectoryTarget({
+                name: '项目目录',
+                path: selectedTask.taskDir,
+                nodeId: taskNodeId,
+                kind: 'project-dir',
+              });
+              return;
+            }
             toggleRepoDrawer({
               name: `tasks/${selectedTask.id}`,
               path: selectedTask.taskDir,
@@ -565,19 +600,21 @@ export function TaskContextQuickActions({
         </button>
 
         {mode === 'project' ? (
-          <button
-            type="button"
-            disabled={isNodeOffline}
-            onClick={() => {
-              if (isNodeOffline) return;
-              workspaceActions.openTaskFile(selectedTask.readmePath, taskNodeId);
-            }}
-            title={isNodeOffline ? '节点离线，暂不支持打开远端文件' : selectedTask.readmePath}
-            className={`inline-flex h-[22px] items-center gap-1 rounded border px-1.5 text-[10px] leading-none transition-colors ${neutralPillClass}`}
-          >
-            <FileText className="h-2.5 w-2.5 shrink-0" />
-            README
-          </button>
+          !onOpenDirectoryTarget ? (
+            <button
+              type="button"
+              disabled={isNodeOffline}
+              onClick={() => {
+                if (isNodeOffline) return;
+                workspaceActions.openTaskFile(selectedTask.readmePath, taskNodeId);
+              }}
+              title={isNodeOffline ? '节点离线，暂不支持打开远端文件' : selectedTask.readmePath}
+              className={`inline-flex h-[22px] items-center gap-1 rounded border px-1.5 text-[10px] leading-none transition-colors ${neutralPillClass}`}
+            >
+              <FileText className="h-2.5 w-2.5 shrink-0" />
+              README
+            </button>
+          ) : null
         ) : isFriday ? (
           <>
             <button

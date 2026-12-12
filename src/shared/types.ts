@@ -542,6 +542,8 @@ export type GroupChannelRecord = {
   rev?: number;
   deletedAt?: string | null;
   hidden?: boolean;
+  autoWakePausedAt?: string | null;
+  autoWakePauseReason?: string | null;
   createdAt: string;
   updatedAt: string;
 };

@@ -33,6 +33,12 @@ export type ShellIncomingMessage = {
   addDirs?: string[];
 };
 
+/** Server-internal launch options that MUST NEVER be accepted from external WS payloads. */
+export type ShellBuildInternalOptions = {
+  /** Per-agent Claude Code `--mcp-config` path carrying signed `X-Friday-Actor-Token`. */
+  claudeMcpConfigPath?: string;
+};
+
 export type ShellColorScheme = 'light' | 'dark';
 
 export type ResolvePlainShellOptions = {
@@ -60,6 +66,12 @@ export type ShellWebSocketDependencies = {
   resolveCodexSessionIdPrefix?: (prefix: string) => string | null;
   /** Reads AGY's local conversation status & latest transcript summary (overrideable in tests). */
   readAgyConversationSummary?: (conversationId: string) => AgyConversationStatusSummary | null;
+  /** Resolves the authoritative local agent owning a managed browser shell (overrideable in tests). */
+  resolveAgentForShell?: (query: {
+    provider: string;
+    sessionIds: string[];
+    projectPath: string;
+  }) => { id: string; nodeId?: string | null; role?: string | null } | null;
   /** Reads Claude Code's real-time session busy state from `~/.claude/sessions/` (overrideable in tests). */
   readClaudeSessionBusy?: ReadClaudeSessionBusyFn;
   /** Resolves shell executable and login arguments for plain interactive terminals (overrideable in tests). */
@@ -561,6 +573,7 @@ export function buildShellCommand(
   message: ShellIncomingMessage,
   dependencies: ShellWebSocketDependencies,
   projectPath: string,
+  internalOptions?: ShellBuildInternalOptions,
 ): ShellLaunch {
   const hasSession = readBoolean(message.hasSession);
   const initialCommand = readString(message.initialCommand);
@@ -632,7 +645,9 @@ export function buildShellCommand(
     ? ' --dangerously-skip-permissions'
     : '';
   const theme = buildClaudeThemeLaunch(readColorScheme(message.colorScheme), projectPath);
-  const launchFlags = `${addDirFlags}${bypassFlag}${theme.flag}`;
+  const mcpConfigPath = internalOptions?.claudeMcpConfigPath?.trim() || '';
+  const mcpConfigFlag = mcpConfigPath ? ` --mcp-config ${quoteShellArgument(mcpConfigPath)}` : '';
+  const launchFlags = `${addDirFlags}${bypassFlag}${theme.flag}${mcpConfigFlag}`;
   if (resumeSessionId) {
     const command = `claude --resume "${resumeSessionId}"${launchFlags}`;
     return { command, claudeFollowsAppTheme: theme.followsAppTheme };

@@ -1,4 +1,8 @@
-import { parseCanonicalAgentKey } from '@shared/sync-contract.js';
+import {
+  parseCanonicalAgentKey,
+  parseCanonicalDmChannelId,
+  USER_GLOBAL_ID,
+} from '@shared/sync-contract.js';
 import type { WorkbenchAgentsRepository } from '@/modules/database/index.js';
 import {
   buildAgentParticipantKey,
@@ -12,6 +16,7 @@ import {
   OWNER_TASK_ID,
   resolveProjectChannelRef,
 } from '@/modules/group-chat/channel-addressing.js';
+import { isAgentToAgentDmParticipants } from '@/modules/group-chat/dm-routing-policy.js';
 import {
   isMainGroupNodeOwnedLocally,
   messageMentionsLocalOwner,
@@ -37,7 +42,9 @@ export type DmWakeTarget = {
 export type WakeupRoutingAgentRecord = Pick<
   NonNullable<ReturnType<WorkbenchAgentsRepository['getAgent']>>,
   'id' | 'name' | 'role' | 'sessionId'
->;
+> & {
+  status?: string;
+};
 
 export function buildWakeTargetKey(
   taskId: string,
@@ -114,11 +121,11 @@ export function isOwnerParticipant(participant: GroupChannelParticipant): boolea
   return participant.kind === 'owner' || participant.taskId === OWNER_TASK_ID;
 }
 
-export function isAgentToAgentDm(channel: GroupChannelRecord): boolean {
+export function isAgentToAgentDm(
+  channel: Pick<GroupChannelRecord, 'id' | 'kind' | 'participants'>,
+): boolean {
   if (channel.kind !== 'dm') return false;
-  if (channel.participants.length < 2) return false;
-  if (channel.participants.some((participant) => isOwnerParticipant(participant))) return false;
-  return channel.participants.every((participant) => participant.kind === 'task' || participant.kind === 'session');
+  return isAgentToAgentDmParticipants(channel.participants ?? [], channel.id);
 }
 
 export function isTargetStillInProjectChannel(
@@ -151,12 +158,19 @@ function isMessageFromParticipant(
 ): boolean {
   if (message.senderType === 'user' || message.senderType === 'system') return false;
   if (message.nodeId !== participant.nodeId) return false;
-  if (participant.agentId && message.agentId && participant.agentId === message.agentId) return true;
+  const participantAgentId = participant.agentId?.trim() || parseCanonicalAgentKey(participant.key)?.agentId || '';
+  const messageAgentId = message.agentId?.trim() || '';
+  if (participantAgentId && messageAgentId) {
+    return participantAgentId === messageAgentId;
+  }
+  if (participantAgentId && !messageAgentId && message.taskId?.trim() === participantAgentId) {
+    return true;
+  }
   if (participant.sessionId && message.sessionId && participant.sessionId.toLowerCase() === message.sessionId.toLowerCase()) {
     return true;
   }
   if (participant.kind === 'owner' && message.senderType === 'owner') return true;
-  if (participant.taskId && message.taskId === participant.taskId && !participant.sessionId && !participant.agentId) {
+  if (participant.taskId && message.taskId === participant.taskId && !participant.sessionId && !participantAgentId) {
     return true;
   }
   return false;
@@ -194,14 +208,19 @@ function participantToWakeTarget(
   localAgents?: ReadonlyArray<WakeupRoutingAgentRecord>,
 ): DmWakeTarget | null {
   const authoritativeAgent = findAuthoritativeLocalAgent(participant, localAgents);
-  const resolvedAgentId = authoritativeAgent?.id || participant.agentId?.trim() || undefined;
+  if (authoritativeAgent?.status === 'archived') {
+    return null;
+  }
+  const keyAgentId = parseCanonicalAgentKey(participant.key)?.agentId;
+  const resolvedAgentId = authoritativeAgent?.id || participant.agentId?.trim() || keyAgentId || undefined;
   const isOwner = participant.kind === 'owner'
-    || (authoritativeAgent ? isCoordinatorAgentId(authoritativeAgent.id, { role: authoritativeAgent.role }) : false);
+    || (authoritativeAgent ? isCoordinatorAgentId(authoritativeAgent.id, { role: authoritativeAgent.role }) : false)
+    || (resolvedAgentId ? isCoordinatorAgentId(resolvedAgentId) : false);
   const taskId = isOwner
     ? OWNER_TASK_ID
     : (participant.taskId?.trim() || resolvedAgentId || '');
   if (!taskId) return null;
-  // B28: When a local persistent agent exists in `workbench_agents`, ALWAYS use its current
+  // B28 / v3.1.0: When a local persistent agent exists in `workbench_agents`, ALWAYS use its current
   // authoritative `sessionId` (never revive a stale `participant.sessionId` from an old channel).
   const resolvedSessionId = authoritativeAgent
     ? (authoritativeAgent.sessionId?.trim() || undefined)
@@ -211,6 +230,40 @@ function participantToWakeTarget(
     ...(resolvedSessionId ? { sessionId: resolvedSessionId } : {}),
     ...(resolvedAgentId ? { agentId: resolvedAgentId } : {}),
   };
+}
+
+/** Resolves effective DM participants, falling back to canonical `dm:<keyA>__<keyB>` when `participants` is empty. */
+function resolveEffectiveDmParticipants(channel: GroupChannelRecord): GroupChannelParticipant[] {
+  if (Array.isArray(channel.participants) && channel.participants.length > 0) {
+    return channel.participants;
+  }
+  const parsedDm = parseCanonicalDmChannelId(channel.id);
+  if (!parsedDm) return [];
+  const synthesized: GroupChannelParticipant[] = [];
+  for (const key of parsedDm) {
+    if (key === USER_GLOBAL_ID) {
+      synthesized.push({
+        key: USER_GLOBAL_ID,
+        kind: 'user',
+        nodeId: '',
+        label: 'user',
+      });
+      continue;
+    }
+    const parsedAgent = parseCanonicalAgentKey(key);
+    if (parsedAgent) {
+      const isOwner = isCoordinatorAgentId(parsedAgent.agentId);
+      synthesized.push({
+        key,
+        kind: isOwner ? 'owner' : 'task',
+        nodeId: parsedAgent.peerId,
+        agentId: parsedAgent.agentId,
+        taskId: isOwner ? OWNER_TASK_ID : parsedAgent.agentId,
+        label: parsedAgent.agentId,
+      });
+    }
+  }
+  return synthesized;
 }
 
 /** Resolves which local agent(s) on `selfPeerId` should be woken by a DM message. */
@@ -223,13 +276,19 @@ export function resolveDmWakeTargets(
   },
 ): DmWakeTarget[] {
   if (channel.kind !== 'dm') return [];
+  const selfPeerId = options.selfPeerId.trim();
   const targets: DmWakeTarget[] = [];
   const seen = new Set<string>();
-  for (const participant of channel.participants) {
-    if (participant.kind === 'user') continue;
-    if (participant.nodeId !== options.selfPeerId) continue;
-    if (isMessageFromParticipant(message, participant)) continue;
-    const target = participantToWakeTarget(participant, options.localAgents);
+  const effectiveParticipants = resolveEffectiveDmParticipants(channel);
+  for (const participant of effectiveParticipants) {
+    if (participant.kind === 'user' || participant.key === USER_GLOBAL_ID) continue;
+    const participantNodeId = participant.nodeId?.trim() || parseCanonicalAgentKey(participant.key)?.peerId || '';
+    if (!participantNodeId || participantNodeId !== selfPeerId) continue;
+    const normalizedParticipant: GroupChannelParticipant = participantNodeId === participant.nodeId
+      ? participant
+      : { ...participant, nodeId: participantNodeId };
+    if (isMessageFromParticipant(message, normalizedParticipant)) continue;
+    const target = participantToWakeTarget(normalizedParticipant, options.localAgents);
     if (!target) continue;
     const key = buildWakeTargetKey(target.taskId, target.sessionId, target.agentId);
     if (!seen.has(key)) {

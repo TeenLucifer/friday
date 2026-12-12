@@ -7,6 +7,7 @@
 
 export const USER_GLOBAL_ID = 'user:global';
 export const OWNER_NODE_OFFLINE_CODE = 'OWNER_NODE_OFFLINE';
+export const CHANNEL_READ_ONLY_OVERSIGHT_CODE = 'CHANNEL_READ_ONLY_OVERSIGHT';
 
 /** Fixed RFC 4122 namespace UUID used to deterministically migrate legacy 3-part project channels. */
 export const FRIDAY_PROJECT_CHANNEL_NAMESPACE = '6f4c1a80-3f7e-4b3a-9c5b-0a8d7e6f5c4b';
@@ -477,4 +478,11 @@ export type GroupMessageSortCursor = {
   beforeCursor?: string;
   afterCursor?: string;
   sortKey?: string;
+};
+
+/** Lightweight `/ws/group-sync` neighbor-topology frame enabling 2-hop online reachability (e.g. Win <-> Mac <-> Xiaoxin). */
+export type PeerNeighborsSyncFrame = {
+  type: 'peer_neighbors';
+  peerId: string;
+  onlineNeighborPeerIds: string[];
 };

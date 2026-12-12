@@ -60,6 +60,8 @@ type UseShellConnectionOptions = {
 type UseShellConnectionResult = {
   isConnected: boolean;
   isConnecting: boolean;
+  hasReceivedOutput: boolean;
+  connectionError: string | null;
   claudeLaunchColorScheme: 'light' | 'dark' | null;
   externalLock: ShellExternalLockInfo | null;
   closeSocket: () => void;
@@ -93,12 +95,15 @@ export function useShellConnection({
 }: UseShellConnectionOptions): UseShellConnectionResult {
   const [isConnected, setIsConnected] = useState(false);
   const [isConnecting, setIsConnecting] = useState(false);
+  const [hasReceivedOutput, setHasReceivedOutput] = useState(false);
+  const [connectionError, setConnectionError] = useState<string | null>(null);
   // The theme the server says the Claude CLI in this pty was launched for. Only
   // the server knows it: a reconnect can reattach to a CLI started in another
   // theme. Null when the pty runs anything else or no socket is open.
   const [claudeLaunchColorScheme, setClaudeLaunchColorScheme] = useState<'light' | 'dark' | null>(null);
   // Populated when an AGY conversation is held by a process outside CloudCLI's managed PTY pool.
   const [externalLock, setExternalLock] = useState<ShellExternalLockInfo | null>(null);
+  const hasReceivedOutputRef = useRef(false);
   const connectingRef = useRef(false);
   const forceRestartOnInitRef = useRef(false);
   const suppressAutoConnectRef = useRef(false);
@@ -271,6 +276,11 @@ export function useShellConnection({
 
       if (message.type === 'output') {
         const output = typeof message.data === 'string' ? message.data : '';
+        if (!hasReceivedOutputRef.current) {
+          hasReceivedOutputRef.current = true;
+          setHasReceivedOutput(true);
+        }
+        setConnectionError(null);
         handleProcessCompletion(output);
         const terminal = terminalRef.current;
         if (!terminal) return;
@@ -285,6 +295,11 @@ export function useShellConnection({
 
       if (message.type === 'replay') {
         setExternalLock(null);
+        setConnectionError(null);
+        if (!hasReceivedOutputRef.current) {
+          hasReceivedOutputRef.current = true;
+          setHasReceivedOutput(true);
+        }
         const terminal = terminalRef.current;
         if (!terminal) return;
         const payload: PendingReplayPayload = {
@@ -326,6 +341,7 @@ export function useShellConnection({
         const detail = typeof message.message === 'string' && message.message
           ? message.message
           : 'Shell error';
+        setConnectionError(detail);
         terminalRef.current?.write(`\r\n\x1b[31m${detail}\x1b[0m\r\n`);
         return;
       }
@@ -352,10 +368,12 @@ export function useShellConnection({
         if (!wsUrl) {
           connectingRef.current = false;
           setIsConnecting(false);
+          setConnectionError('无法获取终端连接地址，请重新登录或重试。');
           return;
         }
 
         connectingRef.current = true;
+        setConnectionError(null);
 
         const socket = new WebSocket(wsUrl);
         wsRef.current = socket;
@@ -365,6 +383,7 @@ export function useShellConnection({
           reconnectAttemptRef.current = 0;
           setIsConnected(true);
           setIsConnecting(false);
+          setConnectionError(null);
           connectingRef.current = false;
 
           const currentTerminal = terminalRef.current;
@@ -416,6 +435,9 @@ export function useShellConnection({
           setIsConnected(false);
           setIsConnecting(false);
           setClaudeLaunchColorScheme(null);
+          if (!suppressAutoConnectRef.current && !hasReceivedOutputRef.current) {
+            setConnectionError((prev) => prev ?? '终端连接已断开，请重试连接。');
+          }
           connectingRef.current = false;
         };
 
@@ -427,11 +449,13 @@ export function useShellConnection({
           setIsConnected(false);
           setIsConnecting(false);
           setClaudeLaunchColorScheme(null);
+          setConnectionError('无法连接终端服务，请检查网络或服务状态后重试。');
           connectingRef.current = false;
         };
       } catch {
         setIsConnected(false);
         setIsConnecting(false);
+        setConnectionError('无法建立终端连接，请重试。');
         connectingRef.current = false;
         forceRestartOnInitRef.current = false;
       }
@@ -465,6 +489,9 @@ export function useShellConnection({
       reconnectTimerRef.current = null;
     }
     setExternalLock(null);
+    setConnectionError(null);
+    hasReceivedOutputRef.current = false;
+    setHasReceivedOutput(false);
     forceRestartOnInitRef.current = Boolean(options?.forceRestart);
     suppressAutoConnectRef.current = false;
     reconnectAttemptRef.current = 0;
@@ -480,6 +507,9 @@ export function useShellConnection({
       reconnectTimerRef.current = null;
     }
     setExternalLock(null);
+    setConnectionError(null);
+    hasReceivedOutputRef.current = false;
+    setHasReceivedOutput(false);
     clearPendingHiddenState();
     closeSocket();
     clearTerminalScreen();
@@ -506,6 +536,9 @@ export function useShellConnection({
     clearTerminalScreen();
     setIsConnected(false);
     setIsConnecting(false);
+    setConnectionError(null);
+    hasReceivedOutputRef.current = false;
+    setHasReceivedOutput(false);
     setClaudeLaunchColorScheme(null);
     setExternalLock(null);
     connectingRef.current = false;
@@ -576,6 +609,8 @@ export function useShellConnection({
   return {
     isConnected,
     isConnecting,
+    hasReceivedOutput,
+    connectionError,
     claudeLaunchColorScheme,
     externalLock,
     closeSocket,

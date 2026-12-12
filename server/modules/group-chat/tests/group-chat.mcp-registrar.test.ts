@@ -83,12 +83,13 @@ describe('group-chat MCP auto-registrar', () => {
         ],
       );
 
-      // Verify AGY JSON.
+      // Verify AGY JSON (v3.1.0: stdio bridge forwarding PTY FRIDAY_ACTOR_TOKEN).
       const agyJson = JSON.parse(fs.readFileSync(agyPath, 'utf8'));
-      assert.deepEqual(agyJson.mcpServers[GROUP_MCP_SERVER_NAME], {
-        url: 'http://127.0.0.1:3001/mcp/group',
-        headers: { 'X-Dispatch-Token': 'token-v1' },
-      });
+      assert.equal(agyJson.mcpServers[GROUP_MCP_SERVER_NAME].command, process.execPath);
+      assert.equal(agyJson.mcpServers[GROUP_MCP_SERVER_NAME].args.length, 2);
+      assert.ok(String(agyJson.mcpServers[GROUP_MCP_SERVER_NAME].args[0]).includes('mcp-stdio-bridge'));
+      assert.equal(agyJson.mcpServers[GROUP_MCP_SERVER_NAME].args[1], 'http://127.0.0.1:3001/mcp/group');
+      assert.deepEqual(agyJson.mcpServers[GROUP_MCP_SERVER_NAME].env, { FRIDAY_DISPATCH_TOKEN: 'token-v1' });
 
       // Verify Codex TOML parses cleanly and preserves comments & other sections.
       const codexRaw = fs.readFileSync(codexPath, 'utf8');
@@ -99,6 +100,10 @@ describe('group-chat MCP auto-registrar', () => {
       assert.equal(codexParsed.mcp_servers.openaiDeveloperDocs.url, 'https://developers.openai.com/mcp');
       assert.equal(codexParsed.mcp_servers[GROUP_MCP_SERVER_NAME].url, 'http://127.0.0.1:3001/mcp/group');
       assert.equal(codexParsed.mcp_servers[GROUP_MCP_SERVER_NAME].http_headers['X-Dispatch-Token'], 'token-v1');
+      assert.equal(
+        codexParsed.mcp_servers[GROUP_MCP_SERVER_NAME].env_http_headers['X-Friday-Actor-Token'],
+        'FRIDAY_ACTOR_TOKEN',
+      );
 
       // Verify Claude JSON preserves numStartups & existingTool.
       const claudeJson = JSON.parse(fs.readFileSync(claudePath, 'utf8'));
@@ -214,9 +219,10 @@ describe('group-chat MCP auto-registrar', () => {
       assert.ok(first.every((o) => o.status === 'updated'));
 
       const agyJson = JSON.parse(fs.readFileSync(path.join(agyDir, 'mcp_config.json'), 'utf8'));
-      assert.equal(agyJson.mcpServers[GROUP_MCP_SERVER_NAME].url, 'http://127.0.0.1:3001/mcp/group');
-      assert.equal(agyJson.mcpServers[TASKS_MCP_SERVER_NAME].url, 'http://127.0.0.1:3001/mcp/tasks');
-      assert.equal(agyJson.mcpServers[AGENTS_MCP_SERVER_NAME].url, 'http://127.0.0.1:3001/mcp/agents');
+      assert.equal(agyJson.mcpServers[GROUP_MCP_SERVER_NAME].args[1], 'http://127.0.0.1:3001/mcp/group');
+      assert.equal(agyJson.mcpServers[TASKS_MCP_SERVER_NAME].args[1], 'http://127.0.0.1:3001/mcp/tasks');
+      assert.equal(agyJson.mcpServers[AGENTS_MCP_SERVER_NAME].args[1], 'http://127.0.0.1:3001/mcp/agents');
+      assert.equal(agyJson.mcpServers[GROUP_MCP_SERVER_NAME].env.FRIDAY_DISPATCH_TOKEN, 'wb-token-1');
 
       const codexParsed = toml.parse(fs.readFileSync(path.join(codexDir, 'config.toml'), 'utf8')) as Record<string, any>;
       assert.equal(codexParsed.mcp_servers[GROUP_MCP_SERVER_NAME].url, 'http://127.0.0.1:3001/mcp/group');

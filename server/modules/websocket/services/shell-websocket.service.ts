@@ -18,6 +18,7 @@ import {
   findManagedPtyBySessionId,
   killPtyProcessTree,
   ptySessionsMap,
+  resolveAuthoritativeAgentForShell,
   sendExternalLockFrame,
   spawnManagedPtyEntry,
   type PtySessionEntry,
@@ -354,6 +355,14 @@ export function handleShellConnection(
         });
 
         const currentKey = ptySessionKey;
+        const authoritativeAgent = !isPlainShell
+          ? resolveAuthoritativeAgentForShell({
+              provider,
+              sessionIds: lookupIds,
+              projectPath: resolvedProjectPath,
+              resolveAgentForShell: dependencies.resolveAgentForShell,
+            })
+          : null;
         const { sessionEntry, claudeColorScheme } = spawnManagedPtyEntry({
           ptyKey: currentKey,
           message: data,
@@ -365,6 +374,8 @@ export function handleShellConnection(
           colorScheme,
           isLoginCommand,
           ws,
+          agentId: authoritativeAgent?.agentId ?? null,
+          taskId: authoritativeAgent?.agentId ?? null,
           dependencies,
           onProcessExited: () => {
             if (ptySessionKey === currentKey) {

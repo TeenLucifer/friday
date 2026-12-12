@@ -796,7 +796,7 @@ describe('v3.0.0 group-chat multi-node /ws/group-sync', () => {
         projectNodeId: winStore.peerId,
         projectTitle: 'Win App Core',
         projectStatus: 'in_progress',
-        members: [],
+        members: [{ agentId: 'win-dev', agentNodeId: winStore.peerId, name: 'WinDev', memberRole: 'member' }],
       });
 
       assert.ok(isProjectGroupChannelId(macProj.channel.id));
@@ -807,6 +807,7 @@ describe('v3.0.0 group-chat multi-node /ws/group-sync', () => {
       await winService.sendMessage({
         channelId: winProj.channel.id,
         senderType: 'member',
+        agentId: 'win-dev',
         senderName: 'WinDev',
         content: 'Win app-core 进度同步',
       });

@@ -411,6 +411,7 @@ function makeNodes(linuxOnline: boolean): {
 }
 
 beforeEach(() => {
+  window.localStorage.clear();
   setCurrentSelfPeerId(TEST_SELF_PEER_ID);
   mockListChannels.mockReset();
   mockEnsureDmChannel.mockReset();
@@ -463,6 +464,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  window.localStorage.clear();
   setCurrentSelfPeerId('');
   vi.unstubAllGlobals();
 });

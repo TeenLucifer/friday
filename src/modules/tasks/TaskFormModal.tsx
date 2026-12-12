@@ -123,6 +123,16 @@ export default function TaskFormModal({
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
 
+  useEffect(() => {
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing || submitting) return;
+      event.preventDefault();
+      onClose();
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [onClose, submitting]);
+
   const isTopLevelProject = !parentId;
   const isCreatingProject = !isEditing && isTopLevelProject;
 
@@ -173,6 +183,19 @@ export default function TaskFormModal({
     () => activeAgents.filter((agent) => makeMemberCompositeKey(agent.nodeId, agent.id) !== pmAgentKey),
     [activeAgents, pmAgentKey],
   );
+
+  const duplicateAgentNames = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const agent of activeAgents) {
+      const key = agent.name.trim();
+      if (key) counts.set(key, (counts.get(key) ?? 0) + 1);
+    }
+    const dupes = new Set<string>();
+    for (const [name, count] of counts) {
+      if (count > 1) dupes.add(name);
+    }
+    return dupes;
+  }, [activeAgents]);
 
   const statusSelectOptions = useMemo<readonly FridaySelectOption[]>(() => {
     if (isTopLevelProject) {
@@ -338,7 +361,8 @@ export default function TaskFormModal({
   const modalContent = (
     <div
       data-escape-layer
-      className="fixed inset-0 z-[9900] flex items-center justify-center bg-background/75 p-4 backdrop-blur-sm"
+      data-testid="task-form-modal-backdrop"
+      className="fixed inset-0 z-[9900] flex items-center justify-center bg-black/55 p-4 backdrop-blur-[1px]"
       onMouseDown={(event) => {
         if (event.target === event.currentTarget) onClose();
       }}
@@ -444,11 +468,29 @@ export default function TaskFormModal({
 
               {memberCandidates.length > 0 && (
                 <div className="space-y-1.5">
-                  <span className="font-medium text-muted-foreground">初始项目成员（可选）</span>
-                  <div className="flex max-h-28 flex-wrap gap-1.5 overflow-y-auto">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-medium text-muted-foreground">初始项目成员（可选）</span>
+                    {memberCandidates.length > 6 && (
+                      <span className="text-[10px] text-muted-foreground/80">
+                        共 {memberCandidates.length} 人 · 可滚动选择
+                      </span>
+                    )}
+                  </div>
+                  <div
+                    data-testid="task-form-members-list"
+                    className="flex max-h-40 flex-wrap gap-1.5 overflow-y-auto rounded-md border border-border/60 bg-card/50 p-2"
+                  >
                     {memberCandidates.map((agent) => {
                       const memberKey = makeMemberCompositeKey(agent.nodeId, agent.id);
                       const selected = memberAgentKeys.includes(memberKey);
+                      const normalizedNode = normalizePeerId(agent.nodeId, selfPeerId);
+                      const resolvedNodeName =
+                        agent.nodeName?.trim()
+                        || nodeNameById.get(normalizedNode)
+                        || (isRemoteNode(normalizedNode, selfPeerId) ? normalizedNode : '本机');
+                      const displayName = duplicateAgentNames.has(agent.name.trim())
+                        ? `${agent.name} (${resolvedNodeName})`
+                        : agent.name;
                       return (
                         <button
                           key={memberKey}
@@ -466,12 +508,12 @@ export default function TaskFormModal({
                             taskId={agent.id}
                             nodeId={agent.nodeId}
                             sessionId={agent.sessionId}
-                            label={agent.name}
+                            label={displayName}
                             spec={resolvePokemonSpecById(agent.avatarPokemonId)}
                             size="xs"
                             boxClassName="h-4 w-4"
                           />
-                          <span>{agent.name}</span>
+                          <span>{displayName}</span>
                           {selected && <Check className="h-3 w-3 shrink-0" />}
                         </button>
                       );

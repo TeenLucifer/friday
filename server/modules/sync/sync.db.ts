@@ -696,6 +696,41 @@ export function createSyncRepository(resolveDb: () => Database = getConnection) 
     return true;
   }
 
+  const autoWakeColumnsCache = new WeakMap<Database, boolean>();
+
+  function hasAutoWakePauseColumns(db: Database): boolean {
+    if (autoWakeColumnsCache.get(db) === true) return true;
+    try {
+      const columns = db.prepare('PRAGMA table_info(group_channels)').all() as Array<{ name: string }>;
+      const names = new Set(columns.map((col) => col.name));
+      const hasBoth = names.has('auto_wake_paused_at') && names.has('auto_wake_pause_reason');
+      if (hasBoth) {
+        autoWakeColumnsCache.set(db, true);
+      }
+      return hasBoth;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Strips ephemeral `sessionId` from persisted `group_channels.participants_json` payloads
+   * (FRIDAY v3.1.0 Red Line 9) before writing incoming channel/message sync ops to SQLite.
+   */
+  function sanitizeChannelParticipantsForPersistence(raw: unknown): unknown[] {
+    if (!Array.isArray(raw)) return [];
+    return raw.map((entry) => {
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+        return entry;
+      }
+      if (!('sessionId' in entry)) {
+        return entry;
+      }
+      const { sessionId: _stripped, ...rest } = entry as Record<string, unknown>;
+      return rest;
+    });
+  }
+
   function applyChannelOp(db: Database, op: SyncOpRecord): { changed: boolean; channelId?: string } {
     const p = op.payload;
     const channelId = asNonEmptyString(p.id, asNonEmptyString(p.channelId, op.entityKey));
@@ -711,52 +746,103 @@ export function createSyncRepository(resolveDb: () => Database = getConnection) 
     const title = asNonEmptyString(p.title, channelId);
     const hasAvatarField = 'avatar' in p;
     const avatar = hasAvatarField ? asNullableString(p.avatar) : null;
+    const hasAutoWakePausedAtField = 'autoWakePausedAt' in p;
+    const autoWakePausedAt = hasAutoWakePausedAtField ? asNullableString(p.autoWakePausedAt) : null;
+    const hasAutoWakePauseReasonField = 'autoWakePauseReason' in p;
+    const autoWakePauseReason = hasAutoWakePauseReasonField ? asNullableString(p.autoWakePauseReason) : null;
     const projectNodeId = asNullableString(p.projectNodeId);
     const projectId = asNullableString(p.projectId);
     const projectStatus = asNullableString(p.projectStatus);
-    const participantsJson = JSON.stringify(Array.isArray(p.participants) ? p.participants : []);
+    const participantsJson = JSON.stringify(sanitizeChannelParticipantsForPersistence(p.participants));
     const isDelete = op.opType === 'delete' || Boolean(p.deletedAt);
     const deletedAt = isDelete ? asNonEmptyString(p.deletedAt, new Date().toISOString()) : null;
     const nowIso = new Date().toISOString();
     const createdAt = asNonEmptyString(p.createdAt, nowIso);
     const updatedAt = asNonEmptyString(p.updatedAt, nowIso);
-    db.prepare(
-      `INSERT INTO group_channels (
-         id, kind, title, avatar, project_node_id, project_id, project_status,
-         participants_json, rev, deleted_at, updated_hlc, hidden, created_at, updated_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
-       ON CONFLICT(id) DO UPDATE SET
-         kind = excluded.kind,
-         title = excluded.title,
-         avatar = CASE WHEN ? = 1 THEN excluded.avatar ELSE group_channels.avatar END,
-         project_node_id = COALESCE(excluded.project_node_id, group_channels.project_node_id),
-         project_id = COALESCE(excluded.project_id, group_channels.project_id),
-         project_status = COALESCE(excluded.project_status, group_channels.project_status),
-         participants_json = CASE
-           WHEN excluded.participants_json = '[]' AND group_channels.participants_json != '[]'
-             THEN group_channels.participants_json
-           ELSE excluded.participants_json
-         END,
-         rev = excluded.rev,
-         deleted_at = excluded.deleted_at,
-         updated_hlc = excluded.updated_hlc,
-         updated_at = excluded.updated_at`,
-    ).run(
-      channelId,
-      kind,
-      title,
-      avatar,
-      projectNodeId,
-      projectId,
-      projectStatus,
-      participantsJson,
-      rev,
-      deletedAt,
-      op.hlc,
-      createdAt,
-      updatedAt,
-      hasAvatarField ? 1 : 0,
-    );
+    if (hasAutoWakePauseColumns(db)) {
+      db.prepare(
+        `INSERT INTO group_channels (
+           id, kind, title, avatar, project_node_id, project_id, project_status,
+           participants_json, rev, deleted_at, updated_hlc, hidden,
+           auto_wake_paused_at, auto_wake_pause_reason, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           kind = excluded.kind,
+           title = excluded.title,
+           avatar = CASE WHEN ? = 1 THEN excluded.avatar ELSE group_channels.avatar END,
+           project_node_id = COALESCE(excluded.project_node_id, group_channels.project_node_id),
+           project_id = COALESCE(excluded.project_id, group_channels.project_id),
+           project_status = COALESCE(excluded.project_status, group_channels.project_status),
+           participants_json = CASE
+             WHEN excluded.participants_json = '[]' AND group_channels.participants_json != '[]'
+               THEN group_channels.participants_json
+             ELSE excluded.participants_json
+           END,
+           rev = excluded.rev,
+           deleted_at = excluded.deleted_at,
+           updated_hlc = excluded.updated_hlc,
+           auto_wake_paused_at = CASE WHEN ? = 1 THEN excluded.auto_wake_paused_at ELSE group_channels.auto_wake_paused_at END,
+           auto_wake_pause_reason = CASE WHEN ? = 1 THEN excluded.auto_wake_pause_reason ELSE group_channels.auto_wake_pause_reason END,
+           updated_at = excluded.updated_at`,
+      ).run(
+        channelId,
+        kind,
+        title,
+        avatar,
+        projectNodeId,
+        projectId,
+        projectStatus,
+        participantsJson,
+        rev,
+        deletedAt,
+        op.hlc,
+        autoWakePausedAt,
+        autoWakePauseReason,
+        createdAt,
+        updatedAt,
+        hasAvatarField ? 1 : 0,
+        hasAutoWakePausedAtField ? 1 : 0,
+        hasAutoWakePauseReasonField ? 1 : 0,
+      );
+    } else {
+      db.prepare(
+        `INSERT INTO group_channels (
+           id, kind, title, avatar, project_node_id, project_id, project_status,
+           participants_json, rev, deleted_at, updated_hlc, hidden, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           kind = excluded.kind,
+           title = excluded.title,
+           avatar = CASE WHEN ? = 1 THEN excluded.avatar ELSE group_channels.avatar END,
+           project_node_id = COALESCE(excluded.project_node_id, group_channels.project_node_id),
+           project_id = COALESCE(excluded.project_id, group_channels.project_id),
+           project_status = COALESCE(excluded.project_status, group_channels.project_status),
+           participants_json = CASE
+             WHEN excluded.participants_json = '[]' AND group_channels.participants_json != '[]'
+               THEN group_channels.participants_json
+             ELSE excluded.participants_json
+           END,
+           rev = excluded.rev,
+           deleted_at = excluded.deleted_at,
+           updated_hlc = excluded.updated_hlc,
+           updated_at = excluded.updated_at`,
+      ).run(
+        channelId,
+        kind,
+        title,
+        avatar,
+        projectNodeId,
+        projectId,
+        projectStatus,
+        participantsJson,
+        rev,
+        deletedAt,
+        op.hlc,
+        createdAt,
+        updatedAt,
+        hasAvatarField ? 1 : 0,
+      );
+    }
     return { changed: true, channelId };
   }
 
@@ -806,7 +892,7 @@ export function createSyncRepository(resolveDb: () => Database = getConnection) 
         asNullableString(channelMeta?.projectNodeId),
         asNullableString(channelMeta?.projectId),
         asNullableString(channelMeta?.projectStatus),
-        JSON.stringify(Array.isArray(channelMeta?.participants) ? channelMeta.participants : []),
+        JSON.stringify(sanitizeChannelParticipantsForPersistence(channelMeta?.participants)),
         Math.max(1, asInt(channelMeta?.rev, 1)),
         op.hlc,
         asNonEmptyString(channelMeta?.createdAt, nowIso),

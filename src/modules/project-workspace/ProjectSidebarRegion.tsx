@@ -391,7 +391,7 @@ function ProjectSidebarRegion({
         data-testid="project-sidebar-region"
         data-collapsed={sidebarVisible ? 'false' : 'true'}
         className="relative flex h-full flex-shrink-0"
-        style={{ marginRight: sidebarVisible && activeRepoDrawer ? sessionPanelWidth : 0 }}
+        style={{ marginRight: sidebarVisible && activeRepoDrawer && effectiveMode !== 'chat' ? sessionPanelWidth : 0 }}
       >
         <SidebarActivityRail
           activeMode={effectiveMode}

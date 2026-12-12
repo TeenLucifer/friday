@@ -449,7 +449,12 @@ test('filesystem browsing returns files on demand and keeps directory suggestion
     await fsPromises.writeFile(path.join(root, 'README.md'), 'read me');
     const service = createRealFileSystemService(root);
     assert.deepEqual((await service.browseWorkspace(root)).suggestions.map((entry) => entry.name), ['source']);
-    assert.deepEqual((await service.browseWorkspace(root, true)).suggestions.map((entry) => [entry.name, entry.type]), [['source', 'directory'], ['README.md', 'file']]);
+    const withFiles = await service.browseWorkspace(root, true);
+    assert.deepEqual(withFiles.suggestions.map((entry) => [entry.name, entry.type]), [['source', 'directory'], ['README.md', 'file']]);
+    assert.ok(
+      withFiles.suggestions.every((entry) => typeof entry.modified === 'string' && !Number.isNaN(Date.parse(entry.modified))),
+      'P1-9: browseWorkspace must expose modified timestamps directly',
+    );
   } finally {
     await fsPromises.rm(root, { recursive: true, force: true });
   }

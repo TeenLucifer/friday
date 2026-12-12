@@ -1,10 +1,12 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   Archive,
   ArchiveRestore,
   CheckCheck,
   ChevronDown,
   ChevronRight,
+  Eye,
   EyeOff,
   FolderOpen,
   Info,
@@ -28,6 +30,7 @@ import {
 import {
   formatOwnerDisplayName,
   getMemberBusyKey,
+  isAgentToAgentDmChannel,
   isArchivedProjectChannel,
   isProjectGroupChannel,
   resolveBusyChannelByMember,
@@ -544,6 +547,9 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
   const toggleNodeArchivedCollapse = (nodeId: string) => {
     setArchivedExpandedByNode((prev) => ({ ...prev, [nodeId]: !prev[nodeId] }));
   };
+  // Collapsible "员工协作（旁观）" section for agent-to-agent DMs (collapsed by default to reduce noise).
+  const [oversightExpanded, setOversightExpanded] = useState<boolean>(false);
+  const [trackedOversightChannelId, setTrackedOversightChannelId] = useState<string | null>(null);
   // Persisted per-node expand/collapse state matching SidebarAgentsPanel & SidebarTaskList.
   const [nodeExpandedMap, setNodeExpandedMap] = useState<Record<string, boolean>>(
     readPersistedChatNodeExpandedMap,
@@ -559,6 +565,7 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
   const [trackedActiveChannelId, setTrackedActiveChannelId] = useState<string | null>(null);
 
   const pickerContainerRef = useRef<HTMLDivElement | null>(null);
+  const pickerDialogRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     if (!pickerOpen) return undefined;
@@ -567,7 +574,10 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
       if (target && typeof target.closest === 'function' && target.closest('[data-testid="chat-new-dm-button"]')) {
         return;
       }
-      if (pickerContainerRef.current && !pickerContainerRef.current.contains(event.target as Node)) {
+      if (pickerDialogRef.current?.contains(event.target as Node)) {
+        return;
+      }
+      if (!pickerContainerRef.current || !pickerContainerRef.current.contains(event.target as Node)) {
         if (onPickerOpenChange) {
           onPickerOpenChange(false);
         } else {
@@ -832,6 +842,15 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
   const activeArchivedChannel =
     selectedChannel && isArchivedProjectChannel(selectedChannel) ? selectedChannel : null;
   const activeArchivedChannelId = activeArchivedChannel?.id ?? null;
+  const activeOversightChannelId =
+    selectedChannel && isAgentToAgentDmChannel(selectedChannel) ? selectedChannel.id : null;
+
+  if (trackedOversightChannelId !== activeOversightChannelId) {
+    setTrackedOversightChannelId(activeOversightChannelId);
+    if (activeOversightChannelId) {
+      setOversightExpanded(true);
+    }
+  }
 
   if (trackedActiveChannelId !== activeArchivedChannelId) {
     setTrackedActiveChannelId(activeArchivedChannelId);
@@ -848,7 +867,10 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
     }
   }
 
-  const nodeChannelGroups = useMemo<ChatNodeChannelGroup[]>(() => {
+  const { nodeChannelGroups, oversightDmChannels } = useMemo<{
+    nodeChannelGroups: ChatNodeChannelGroup[];
+    oversightDmChannels: GroupChannelSummary[];
+  }>(() => {
     const hasDraftForChannel = (channelId: string): boolean => {
       const entry = effectiveDraftsByChannel?.[channelId];
       if (!entry) return false;
@@ -902,6 +924,7 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
 
     const projectChannelsByNode = new Map<string, GroupChannelSummary[]>();
     const dmChannelsByNode = new Map<string, GroupChannelSummary[]>();
+    const rawOversightDms: GroupChannelSummary[] = [];
     const archivedByNode = new Map<string, GroupChannelSummary[]>();
     const nodeNameHintById = new Map<string, string>();
     const recordNodeNameHint = (ownerNodeId: string, ch: GroupChannelSummary) => {
@@ -915,6 +938,10 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
     };
 
     for (const ch of activeMixedChannels) {
+      if (isAgentToAgentDmChannel(ch)) {
+        rawOversightDms.push(ch);
+        continue;
+      }
       const ownerNodeId = resolveChannelOwnerNodeId(ch);
       const targetMap = isProjectGroupChannel(ch) ? projectChannelsByNode : dmChannelsByNode;
       const bucket = targetMap.get(ownerNodeId);
@@ -967,9 +994,14 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
         || wbLabel
         || (isRemote ? nodeId : '本机');
       const platform = wbNode?.platform ?? statusNode?.platform;
-      const platformBadge = platform
+      const inferredBadge = platform
         ? formatPlatformBadge(platform, isRemote)
-        : (resolveNodeMachineBadge(nodeId, label, effectiveNodes) ?? formatPlatformBadge(undefined, isRemote));
+        : resolveNodeMachineBadge(nodeId, label, effectiveNodes);
+      // Avoid double truncation like `FRIDAY-N… friday-no…` when no OS platform is known.
+      const isKnownOsBadge = inferredBadge === 'MAC' || inferredBadge === 'WIN' || inferredBadge === 'LINUX';
+      const platformBadge = isKnownOsBadge
+        ? inferredBadge
+        : formatPlatformBadge(platform, isRemote);
       const sortedProjects = sortChannelBucket(projectChannelsByNode.get(nodeId) ?? []);
       const sortedDms = sortChannelBucket(dmChannelsByNode.get(nodeId) ?? []);
       const sortedArchived = sortChannelBucket(archivedByNode.get(nodeId) ?? []);
@@ -996,12 +1028,14 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
       return a.label.localeCompare(b.label, 'zh-CN');
     });
 
-    if (normalizedSearch) {
-      return groups.filter(
-        (group) => group.totalActiveCount > 0 || group.archivedChannels.length > 0,
-      );
-    }
-    return groups;
+    const filteredGroups = normalizedSearch
+      ? groups.filter((group) => group.totalActiveCount > 0 || group.archivedChannels.length > 0)
+      : groups;
+
+    return {
+      nodeChannelGroups: filteredGroups,
+      oversightDmChannels: sortChannelBucket(rawOversightDms),
+    };
   }, [
     activeChannelId,
     agentAvatarIndex,
@@ -1016,13 +1050,17 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
     workbenchNodes,
   ]);
 
-  const dmCandidates = useMemo(
-    () =>
-      groupSessionMembersByTask(members, unassignedTasks, agentAvatarIndex).dmCandidates.filter(
-        (candidate) => !isRemoteNodeOffline(candidate.nodeId, offlineRemoteNodeIds),
-      ),
-    [agentAvatarIndex, members, offlineRemoteNodeIds, unassignedTasks],
-  );
+  const dmCandidates = useMemo(() => {
+    // Only allow coordinator fallbacks from `unassignedTasks`; never mix empty agentless projects into the DM picker.
+    const coordinatorOnlyUnassigned = unassignedTasks.filter(
+      (task) => task.role === 'owner' || task.taskId === COORDINATOR_TASK_ID,
+    );
+    return groupSessionMembersByTask(members, coordinatorOnlyUnassigned, agentAvatarIndex).dmCandidates.filter(
+      (candidate) =>
+        !isRemoteNodeOffline(candidate.nodeId, offlineRemoteNodeIds)
+        && (!candidate.isUnassignedTask || candidate.isOwner || Boolean(candidate.agentId)),
+    );
+  }, [agentAvatarIndex, members, offlineRemoteNodeIds, unassignedTasks]);
   const filteredCandidates = useMemo(() => {
     const q = pickerQuery.trim();
     if (!q) return dmCandidates;
@@ -1117,7 +1155,18 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
       const matchedTask = snapshot?.tasks.find((t) => t.id === target.taskId) ?? null;
       const dirPath = resolveProjectDirectoryPath(target.taskId, matchedTask, snapshot);
       tasksCtx?.setFocusedTask?.(target.taskId, nodeId);
-      if (dirPath && tasksCtx?.openRepoDrawer) {
+      if (!dirPath) return;
+      if (groupChatContext?.requestChatFilesDrawer) {
+        groupChatContext.requestChatFilesDrawer({
+          channelId: channel.id,
+          path: dirPath,
+          label: '项目目录',
+          nodeId,
+          mode: 'project',
+        });
+        return;
+      }
+      if (tasksCtx?.openRepoDrawer) {
         const display = resolveChannelDisplay(channel, agentAvatarIndex);
         tasksCtx.openRepoDrawer({
           name: matchedTask?.title?.trim() || display.title,
@@ -1126,7 +1175,7 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
         });
       }
     },
-    [agentAvatarIndex, selfPeerId, tasksCtx],
+    [agentAvatarIndex, groupChatContext, selfPeerId, tasksCtx],
   );
 
   const handleArchiveProjectFromChannel = useCallback(
@@ -1454,6 +1503,7 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
     }
 
     // 4. Direct message (DM)
+    const isOversightDm = isAgentToAgentDmChannel(channel);
     const items: ContextMenuItem[] = [
       {
         id: 'toggle-pin',
@@ -1464,7 +1514,7 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
         },
       },
     ];
-    if (hasUnread) {
+    if (hasUnread && !isOversightDm) {
       items.push({
         id: 'mark-read',
         label: '标记为已读',
@@ -1514,14 +1564,16 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
 
   const renderChannelItem = (
     channel: GroupChannelSummary,
-    options?: { hideNodeBadge?: boolean },
+    options?: { hideNodeBadge?: boolean; isOversight?: boolean },
   ) => {
     const isActive = Boolean(activeChannelId) && channel.id === activeChannelId;
     const isMainGroup = channel.id === GROUP_MAIN_CHANNEL_ID;
+    const isOversight = options?.isOversight ?? isAgentToAgentDmChannel(channel);
     const isProjectGroup = isProjectGroupChannel(channel);
     const isArchivedProject = isArchivedProjectChannel(channel);
     const isChannelOwnerOffline =
       !isMainGroup
+      && !isOversight
       && (Boolean(channel.ownerOffline)
         || isRemoteNodeOffline(resolveChannelOwnerNodeId(channel), offlineRemoteNodeIds));
     const isGroupRow = channel.kind === 'group' || isProjectGroup;
@@ -1648,7 +1700,11 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
           />
 
           <div className="min-w-0 flex-1">
-            <div className="flex items-center justify-between gap-1.5">
+            <div
+              className={`flex items-center justify-between gap-1.5 ${
+                !isMainGroup ? 'group-focus-within/row:pr-11 group-hover/row:pr-11' : ''
+              }`}
+            >
               <span className="flex min-w-0 items-center gap-1 truncate text-[13px] font-medium">
                 <span className="truncate" title={display.title}>{sidebarTitle}</span>
                 {showDmPeerNodeBadge && (
@@ -1678,6 +1734,14 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
                 {display.badge && (
                   <span className="shrink-0 rounded bg-muted/90 px-1 py-0.5 text-[9px] font-normal text-muted-foreground">
                     {display.badge}
+                  </span>
+                )}
+                {channel.autoWakePausedAt && (
+                  <span
+                    data-testid={`chat-channel-paused-badge-${channel.id}`}
+                    className="shrink-0 rounded-[2px] border border-amber-500/40 bg-amber-500/15 px-1 py-0.5 text-[9px] font-medium leading-none text-amber-700 dark:text-amber-300"
+                  >
+                    已暂停
                   </span>
                 )}
               </span>
@@ -1719,7 +1783,7 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
                   subtitle
                 )}
               </p>
-              {channel.unreadCount > 0 && (
+              {!isOversight && channel.unreadCount > 0 && (
                 <span
                   data-testid={`chat-channel-unread-${channel.id}`}
                   className="font-pixel inline-flex h-4 min-w-[16px] shrink-0 items-center justify-center rounded-sm bg-destructive px-1 text-[8px] font-semibold leading-none tabular-nums text-destructive-foreground"
@@ -1732,7 +1796,7 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
         </button>
 
         {!isMainGroup && (
-          <div className="absolute right-2 top-1.5 flex items-center gap-0.5 opacity-0 transition-all focus-within:opacity-100 group-focus-within/row:opacity-100 group-hover/row:opacity-100">
+          <div className="absolute right-1.5 top-1.5 flex items-center gap-0.5 rounded-md bg-background/90 px-0.5 opacity-0 shadow-sm transition-all focus-within:opacity-100 group-focus-within/row:opacity-100 group-hover/row:opacity-100">
             <button
               type="button"
               data-testid={`chat-channel-pin-${channel.id}`}
@@ -1770,13 +1834,16 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
     );
   };
 
-  const dmPickerPopover = pickerOpen ? (
-    <div
-      data-testid="chat-new-dm-popover"
-      role="dialog"
-      aria-label="选择成员发起单聊"
-      className="absolute left-2 right-2 top-full z-30 mt-1 overflow-hidden rounded-lg border border-border/75 bg-popover/95 shadow-xl backdrop-blur-md"
-    >
+  const dmPickerDialogNode = pickerOpen ? (
+    <div className="fixed inset-0 z-[9899] flex items-start justify-center bg-black/25 px-3 pt-[11vh] backdrop-blur-[1px]">
+      <div
+        ref={pickerDialogRef}
+        data-testid="chat-new-dm-popover"
+        role="dialog"
+        aria-modal="true"
+        aria-label="选择成员发起单聊"
+        className="w-[400px] max-w-[92vw] overflow-hidden rounded-xl border border-border/80 bg-popover shadow-2xl backdrop-blur-md"
+      >
       <div className="border-b border-border/60 p-2">
         <div className="mb-1.5 flex items-center justify-between px-1">
           <span className="text-[11px] font-semibold text-foreground">
@@ -1915,8 +1982,15 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
           })
         )}
       </div>
+      </div>
     </div>
   ) : null;
+
+  const dmPickerPopover = dmPickerDialogNode
+    ? (typeof document !== 'undefined' && document.body
+        ? createPortal(dmPickerDialogNode, document.body)
+        : dmPickerDialogNode)
+    : null;
 
   return (
     <aside
@@ -2013,7 +2087,7 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
           </div>
         )}
 
-        {normalizedSearch && !mainGroupChannel && nodeChannelGroups.length === 0 ? (
+        {normalizedSearch && !mainGroupChannel && nodeChannelGroups.length === 0 && oversightDmChannels.length === 0 ? (
           <div className="flex flex-col items-center gap-1.5 px-2.5 py-6 text-center text-[11px] leading-relaxed text-muted-foreground/75">
             <PixelDinoMark className="h-7 w-auto text-muted-foreground/30" />
             <span>没有匹配的会话</span>
@@ -2115,7 +2189,7 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
                               data-testid={`chat-node-dms-heading-${group.nodeId}`}
                               className="flex items-center justify-between px-1.5 pb-0.5 text-[10px] font-medium text-muted-foreground/75"
                             >
-                              <span className="font-pixel-zh">私聊</span>
+                              <span className="font-pixel-zh">我的私聊</span>
                               <span className="font-pixel text-[8px] tabular-nums opacity-75">
                                 {group.dmChannels.length}
                               </span>
@@ -2161,6 +2235,61 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
                 </section>
               );
             })}
+            {oversightDmChannels.length > 0 && (() => {
+              const isOversightOpen =
+                oversightExpanded || (Boolean(normalizedSearch) && oversightDmChannels.length > 0);
+              const pausedCount = oversightDmChannels.filter((ch) => Boolean(ch.autoWakePausedAt)).length;
+              return (
+                <section
+                  data-testid="chat-oversight-section"
+                  className="space-y-1 border-t border-border/50 pt-2"
+                >
+                  <button
+                    type="button"
+                    data-testid="chat-oversight-toggle"
+                    aria-expanded={isOversightOpen}
+                    onClick={() => setOversightExpanded((prev) => !prev)}
+                    className="flex w-full items-center justify-between gap-1.5 rounded-md bg-muted/35 px-1.5 py-1 text-left transition-colors hover:bg-accent/55"
+                  >
+                    <div className="flex min-w-0 items-center gap-1.5">
+                      {isOversightOpen ? (
+                        <ChevronDown className="h-3 w-3 shrink-0 text-muted-foreground" />
+                      ) : (
+                        <ChevronRight className="h-3 w-3 shrink-0 text-muted-foreground" />
+                      )}
+                      <Eye className="h-3 w-3 shrink-0 text-muted-foreground/85" />
+                      <span className="truncate text-[11px] font-semibold text-muted-foreground">
+                        员工协作（旁观）
+                      </span>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      {pausedCount > 0 && (
+                        <span
+                          data-testid="chat-oversight-paused-indicator"
+                          className="shrink-0 rounded-[2px] border border-amber-500/40 bg-amber-500/15 px-1 py-0.5 text-[9px] font-medium leading-none text-amber-700 dark:text-amber-300"
+                        >
+                          已暂停 {pausedCount}
+                        </span>
+                      )}
+                      <span className="font-pixel shrink-0 text-[9px] tabular-nums text-muted-foreground/75">
+                        {oversightDmChannels.length}
+                      </span>
+                    </div>
+                  </button>
+
+                  {isOversightOpen && (
+                    <div
+                      data-testid="chat-oversight-list"
+                      className="space-y-0.5"
+                    >
+                      {oversightDmChannels.map((channel) =>
+                        renderChannelItem(channel, { hideNodeBadge: true, isOversight: true }),
+                      )}
+                    </div>
+                  )}
+                </section>
+              );
+            })()}
           </div>
         )}
       </div>

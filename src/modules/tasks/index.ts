@@ -20,5 +20,11 @@ export {
   TaskContextQuickActions,
   useResolvedTaskContext,
 } from '@/modules/tasks/TaskContextQuickTools';
+export type { TaskContextDirectoryTarget } from '@/modules/tasks/TaskContextQuickTools';
 export { default as TaskFormModal } from '@/modules/tasks/TaskFormModal';
-export { normalizeBoardTaskStatus, type BoardTaskStatus } from '@/modules/tasks/utils/taskBoardApi';
+export {
+  getRepoDisplayLabel,
+  normalizeBoardTaskStatus,
+  resolveRepoPath,
+  type BoardTaskStatus,
+} from '@/modules/tasks/utils/taskBoardApi';

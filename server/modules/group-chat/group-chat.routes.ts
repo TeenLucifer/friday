@@ -8,7 +8,13 @@ import path from 'node:path';
 import express from 'express';
 import type { NextFunction, Request, Response } from 'express';
 
+import {
+  CHANNEL_READ_ONLY_OVERSIGHT_CODE,
+  parseCanonicalDmChannelId,
+  USER_GLOBAL_ID,
+} from '@shared/sync-contract.js';
 import { authenticateGroupChatRequest } from '@/modules/auth/index.js';
+import { isAgentToAgentDmParticipants } from '@/modules/group-chat/dm-routing-policy.js';
 import {
   GROUP_IMAGE_MIME_BY_EXT,
   MAX_GROUP_IMAGE_ATTACHMENT_BYTES,
@@ -19,21 +25,53 @@ import {
   type GroupChatService,
 } from '@/modules/group-chat/group-chat.service.js';
 import type { StoredRemoteNode } from '@/modules/nodes/index.js';
+import type { SyncService } from '@/modules/sync/index.js';
 import { listFridayAssetDirectories } from '@/shared/index.js';
-import type { GroupArtifactInput, GroupMessageSenderType } from '@/shared/types.js';
+import type {
+  GroupArtifactInput,
+  GroupChannelRecord,
+  GroupMessageSenderType,
+} from '@/shared/types.js';
 import { AppError, asyncHandler } from '@/shared/utils.js';
 
-const VALID_SENDER_TYPES = new Set<GroupMessageSenderType>(['owner', 'member', 'user', 'system']);
 const SSE_HEARTBEAT_INTERVAL_MS = 25_000;
 const REMOTE_ARTIFACT_TIMEOUT_MS = 15_000;
 const MAX_ARTIFACT_IMAGE_BYTES = MAX_GROUP_IMAGE_ATTACHMENT_BYTES;
 const ARTIFACT_IMAGE_MIME_BY_EXT = GROUP_IMAGE_MIME_BY_EXT;
 
+type ChannelWithAutoWakePause = GroupChannelRecord & {
+  autoWakePausedAt?: string | null;
+  autoWakePauseReason?: string | null;
+};
+
+type GroupChatRepositoryWithAutoWakePause = GroupChatService['repository'] & {
+  setChannelAutoWakePause?: (
+    channelId: string,
+    pausedAt: string | null,
+    reason: string | null,
+  ) => ChannelWithAutoWakePause | null;
+};
+
 export type GroupChatRouterOptions = {
   workbenchRoot?: string;
   homeDir?: string;
   getRemoteNodeById?: (nodeId: string) => StoredRemoteNode | null | undefined;
+  resumeChannelAutoWakeup?: (channelId: string) => { channel: ChannelWithAutoWakePause } | null;
+  syncService?: Pick<SyncService, 'emitLocalOp' | 'repository'>;
 };
+
+function isAgentToAgentDmTarget(
+  channelId: string | undefined,
+  channelRecord: GroupChannelRecord | null | undefined,
+): boolean {
+  if (channelRecord) {
+    return channelRecord.kind === 'dm' && isAgentToAgentDmParticipants(channelRecord.participants ?? [], channelRecord.id);
+  }
+  const cleanId = channelId?.trim() || '';
+  if (!cleanId.startsWith('dm:')) return false;
+  const parsed = parseCanonicalDmChannelId(cleanId);
+  return Boolean(parsed && !parsed.includes(USER_GLOBAL_ID));
+}
 
 function readBody(request: Request): Record<string, unknown> {
   return typeof request.body === 'object' && request.body !== null
@@ -413,6 +451,69 @@ export function createGroupChatRouter(
     response.json(result);
   }));
 
+  router.post('/channels/:channelId/resume-auto-wakeup', asyncHandler(async (request, response) => {
+    const channelId = String(request.params.channelId ?? '').trim();
+    if (!channelId) {
+      throw new AppError('channelId is required', {
+        code: 'INVALID_CHANNEL_ID',
+        statusCode: 400,
+      });
+    }
+    const existing = service.repository.getChannelById(channelId);
+    if (!existing) {
+      throw new AppError(`Channel "${channelId}" not found`, {
+        code: 'CHANNEL_NOT_FOUND',
+        statusCode: 404,
+      });
+    }
+
+    if (options.resumeChannelAutoWakeup) {
+      options.resumeChannelAutoWakeup(channelId);
+    } else {
+      const repo = service.repository as GroupChatRepositoryWithAutoWakePause;
+      if (typeof repo.setChannelAutoWakePause === 'function') {
+        repo.setChannelAutoWakePause(channelId, null, null);
+      }
+      if (options.syncService) {
+        const latest = service.repository.getChannelById(channelId) ?? existing;
+        const rev = options.syncService.repository.getNextChannelRev(channelId);
+        const nowIso = new Date().toISOString();
+        options.syncService.emitLocalOp({
+          domain: 'channel',
+          entityKey: channelId,
+          opType: 'upsert',
+          payload: {
+            id: latest.id,
+            kind: latest.kind,
+            title: latest.title,
+            avatar: latest.avatar ?? null,
+            projectNodeId: latest.projectNodeId ?? null,
+            projectId: latest.projectId ?? null,
+            projectStatus: latest.projectStatus ?? null,
+            participants: latest.participants,
+            autoWakePausedAt: null,
+            autoWakePauseReason: null,
+            autoWakeResumed: true,
+            rev,
+            createdAt: latest.createdAt ?? nowIso,
+            updatedAt: nowIso,
+          },
+          suppressLiveWakeup: true,
+        });
+      }
+    }
+
+    const hydrated = service.listChannels().channels.find((ch) => ch.id === channelId)
+      ?? service.repository.getChannelSummary(channelId, USER_READER_ID);
+    const updatedChannel = hydrated
+      ? { ...hydrated, autoWakePausedAt: null, autoWakePauseReason: null }
+      : { ...existing, autoWakePausedAt: null, autoWakePauseReason: null };
+    response.status(200).json({
+      ok: true,
+      channel: updatedChannel,
+    });
+  }));
+
   router.post('/channels/dm', asyncHandler(async (request, response) => {
     const body = readBody(request);
     if ('toNodeId' in body && body.toNodeId !== undefined && body.toNodeId !== null) {
@@ -429,6 +530,7 @@ export function createGroupChatRouter(
       toSessionId: readOptionalString(body.toSessionId),
       toMemberId: readOptionalString(body.toMemberId),
       toAgentId: readOptionalString(body.toAgentId),
+      callerActorKey: USER_GLOBAL_ID,
     });
     response.status(result.created ? 201 : 200).json(result);
   }));
@@ -471,26 +573,57 @@ export function createGroupChatRouter(
       });
     }
 
-    const rawSenderType = readOptionalString(body.senderType) ?? 'user';
-    const senderType: GroupMessageSenderType = VALID_SENDER_TYPES.has(rawSenderType as GroupMessageSenderType)
-      ? (rawSenderType as GroupMessageSenderType)
-      : 'user';
+    const requestedChannelId = readOptionalString(body.channelId);
+    const toTaskId = readOptionalString(body.toTaskId);
+    const toNodeId = readOptionalString(body.toNodeId);
+    const toSessionId = readOptionalString(body.toSessionId);
+    const toMemberId = readOptionalString(body.toMemberId);
+    const toAgentId = readOptionalString(body.toAgentId);
+    const hasDmTargetParams = Boolean(toTaskId || toNodeId || toSessionId || toMemberId || toAgentId);
+    const rawSenderType = readOptionalString(body.senderType);
+    const isLocalDispatch = (request as Request & { isLocalDispatch?: boolean }).isLocalDispatch === true;
+    const isAllowedLocalSystemMainGroup =
+      isLocalDispatch
+      && rawSenderType === 'system'
+      && !hasDmTargetParams
+      && (!requestedChannelId || requestedChannelId === MAIN_GROUP_CHANNEL_ID);
+
+    // P0-5: HTTP browser/admin endpoint MUST NEVER trust client-supplied `senderType: 'member'|'owner'`
+    // to spoof agent messages or bypass boss read-only oversight. Only local loopback `X-Dispatch-Token`
+    // system notices to main `'group'` (without DM `to*` targeting) are permitted as `'system'`; all other HTTP writes are locked to `'user'`.
+    const senderType: GroupMessageSenderType = isAllowedLocalSystemMainGroup ? 'system' : 'user';
+
+    if (senderType === 'user' && requestedChannelId) {
+      const targetChannel = service.repository.getChannelById(requestedChannelId);
+      if (isAgentToAgentDmTarget(requestedChannelId, targetChannel)) {
+        throw new AppError('Agent-to-agent DM channels are read-only oversight for the user', {
+          code: CHANNEL_READ_ONLY_OVERSIGHT_CODE,
+          statusCode: 403,
+        });
+      }
+    }
 
     const result = await service.sendMessage({
-      channelId: readOptionalString(body.channelId),
-      toTaskId: readOptionalString(body.toTaskId),
-      toNodeId: readOptionalString(body.toNodeId),
-      toSessionId: readOptionalString(body.toSessionId),
-      toMemberId: readOptionalString(body.toMemberId),
-      toAgentId: readOptionalString(body.toAgentId),
+      channelId: requestedChannelId,
+      toTaskId,
+      toNodeId,
+      toSessionId,
+      toMemberId,
+      toAgentId,
       senderType,
-      senderName: readOptionalString(body.senderName),
-      nodeId: readOptionalString(body.nodeId),
-      nodeName: readOptionalString(body.nodeName),
-      taskId: readOptionalString(body.taskId),
-      taskTitle: readOptionalString(body.taskTitle),
-      sessionId: readOptionalString(body.sessionId),
-      provider: readOptionalString(body.provider),
+      ...(senderType === 'user'
+        ? {
+            callerActorKey: USER_GLOBAL_ID,
+          }
+        : {
+            senderName: readOptionalString(body.senderName),
+            nodeId: readOptionalString(body.nodeId),
+            nodeName: readOptionalString(body.nodeName),
+            taskId: readOptionalString(body.taskId),
+            taskTitle: readOptionalString(body.taskTitle),
+            sessionId: readOptionalString(body.sessionId),
+            provider: readOptionalString(body.provider),
+          }),
       content,
       artifacts: readArtifactInputs(body.artifacts),
       attachments: readArtifactInputs(body.attachments),
@@ -502,6 +635,30 @@ export function createGroupChatRouter(
     response.status(result.deduplicated ? 200 : 201).json(result);
   }));
 
+  const handleChannelReadRequest = (
+    channelId: string,
+    readerId: string,
+    lastReadSortKey?: string,
+  ) => {
+    if (readerId === USER_READER_ID) {
+      const targetChannel = service.repository.getChannelById(channelId);
+      if (isAgentToAgentDmTarget(channelId, targetChannel)) {
+        // Boss read-only oversight on agent-to-agent DM: safe no-op that never mutates any cursor.
+        const cursor = service.repository.getCursor(readerId, channelId);
+        const totalUnreadCount = service.getUserUnreadCount();
+        return {
+          channelId,
+          cursor,
+          unreadCount: totalUnreadCount,
+          channelUnreadCount: 0,
+          totalUnreadCount,
+          readOnlyOversight: true,
+        };
+      }
+    }
+    return service.markRead({ channelId, readerId, lastReadSortKey });
+  };
+
   router.post('/read', asyncHandler(async (request, response) => {
     const body = readBody(request);
     if ('channelId' in body && (typeof body.channelId !== 'string' || !body.channelId.trim())) {
@@ -511,10 +668,28 @@ export function createGroupChatRouter(
       });
     }
     const channelId = readOptionalString(body.channelId) ?? MAIN_GROUP_CHANNEL_ID;
-    const readerId = readOptionalString(body.readerId) ?? USER_READER_ID;
+    // P0-5: HTTP browser/admin read endpoint is strictly locked to `user:global` so clients cannot mutate agent cursors.
+    const readerId = USER_READER_ID;
     const lastReadSortKey = readOptionalString(body.lastReadSortKey);
 
-    const result = service.markRead({ channelId, readerId, lastReadSortKey });
+    const result = handleChannelReadRequest(channelId, readerId, lastReadSortKey);
+    response.json(result);
+  }));
+
+  router.post('/channels/:channelId/read', asyncHandler(async (request, response) => {
+    const body = readBody(request);
+    const channelId = String(request.params.channelId ?? '').trim();
+    if (!channelId) {
+      throw new AppError('channelId must be a non-empty string', {
+        code: 'INVALID_CHANNEL_ID',
+        statusCode: 400,
+      });
+    }
+    // P0-5: HTTP browser/admin read endpoint is strictly locked to `user:global` so clients cannot mutate agent cursors.
+    const readerId = USER_READER_ID;
+    const lastReadSortKey = readOptionalString(body.lastReadSortKey);
+
+    const result = handleChannelReadRequest(channelId, readerId, lastReadSortKey);
     response.json(result);
   }));
 

@@ -28,6 +28,7 @@ import {
   useHiddenChannels,
 } from '@/modules/group-chat/hiddenChannelsStore';
 import {
+  isAgentToAgentDmChannel,
   isArchivedProjectChannel,
   isProjectGroupChannel,
   resolveChannelOwnerNodeId,
@@ -189,6 +190,15 @@ export type SendNoticeState = {
   message: string;
 };
 
+export type ChatFilesDrawerRequest = {
+  requestId: number;
+  channelId?: string | null;
+  path: string;
+  label: string;
+  nodeId: string;
+  mode: 'project' | 'ad-hoc';
+};
+
 export type StartDmTarget = {
   toTaskId?: string;
   toNodeId?: string;
@@ -305,7 +315,12 @@ export type GroupChatContextValue = {
     artifacts?: string[],
   ) => Promise<GroupMessage | null>;
   markRead: (lastReadSortKey?: string, channelId?: string) => Promise<void>;
+  resumeAutoWakeup: (channelId: string) => Promise<GroupChannelSummary | null>;
   dismissNotification: (id: string) => void;
+  /** Latest pending request to open the right-hand chat Files drawer (used by channel menu, member menu, and detail drawer). */
+  pendingFilesDrawerRequest?: ChatFilesDrawerRequest | null;
+  requestChatFilesDrawer?: (request: Omit<ChatFilesDrawerRequest, 'requestId'>) => void;
+  clearChatFilesDrawerRequest?: (requestId?: number) => void;
 };
 
 const GroupChatContext = createContext<GroupChatContextValue | null>(null);
@@ -873,6 +888,7 @@ function computeVisibleTotalUnreadCount(params: {
     const unread = Math.max(0, Number(ch.unreadCount ?? 0));
     if (unread === 0) continue;
     if (isArchivedProjectChannel(ch)) continue;
+    if (isAgentToAgentDmChannel(ch)) continue;
     if (ch.id !== GROUP_MAIN_CHANNEL_ID) {
       if (isChannelHidden(ch, hiddenMap)) continue;
       if (!isProjectGroupChannel(ch)) {
@@ -1701,9 +1717,16 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
 
   const markRead = useCallback(async (lastReadSortKey?: string, targetChannelId?: string) => {
     const channelId = targetChannelId?.trim() || activeChannelIdRef.current || GROUP_MAIN_CHANNEL_ID;
+    const channelSummary = channelsRef.current.find((ch) => ch.id === channelId);
+    // Boss oversight of agent-to-agent DMs is strictly read-only and must never dirty agent cursors.
+    if (
+      (channelSummary && isAgentToAgentDmChannel(channelSummary))
+      || (!channelSummary && isAgentToAgentDmChannel({ id: channelId, kind: 'dm', participants: [] }))
+    ) {
+      return;
+    }
     const channelMessages = messagesByChannelRef.current[channelId] ?? EMPTY_MESSAGES;
     const latestMsg = channelMessages[channelMessages.length - 1];
-    const channelSummary = channelsRef.current.find((ch) => ch.id === channelId);
     const resolvedSortKey =
       lastReadSortKey?.trim()
       || (latestMsg ? resolveMessageSortKey(latestMsg) : null)
@@ -1728,6 +1751,41 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
       // Non-fatal: unread count will resync on next fetch or WS frame.
     }
   }, []);
+
+  const resumeAutoWakeup = useCallback(
+    async (targetChannelId: string): Promise<GroupChannelSummary | null> => {
+      const normalized = targetChannelId.trim();
+      if (!normalized || typeof api.groupChat.resumeAutoWakeup !== 'function') return null;
+      setError(null);
+      try {
+        const response = await api.groupChat.resumeAutoWakeup(normalized);
+        if (!response.ok) {
+          const payload = await response.json().catch(() => null);
+          const message = readApiErrorMessage(payload) || '恢复自动唤醒失败';
+          setError(message);
+          throw new Error(message);
+        }
+        const data = await readApiJson<{ channel?: GroupChannelSummary }>(response);
+        if (data?.channel) {
+          setChannels((prev) => upsertChannel(prev, data.channel!));
+          return data.channel;
+        }
+        setChannels((prev) =>
+          prev.map((ch) =>
+            ch.id === normalized
+              ? { ...ch, autoWakePausedAt: null, autoWakePauseReason: null }
+              : ch,
+          ),
+        );
+        return channelsRef.current.find((ch) => ch.id === normalized) ?? null;
+      } catch (err) {
+        const message = err instanceof Error ? err.message : '恢复自动唤醒失败';
+        setError(message);
+        throw err;
+      }
+    },
+    [],
+  );
 
   const reportVisibility = useCallback((socket: WebSocket | null, force = false) => {
     if (!socket || socket.readyState !== WebSocket.OPEN) return;
@@ -2571,6 +2629,31 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
     return changed ? next : avatarHydrated;
   }, [agentAvatarIndex, busySessionIds, members, offlineRemoteNodeIds]);
 
+  const [pendingFilesDrawerRequest, setPendingFilesDrawerRequest] = useState<ChatFilesDrawerRequest | null>(null);
+  const filesDrawerReqSeqRef = useRef(0);
+
+  const requestChatFilesDrawer = useCallback(
+    (request: Omit<ChatFilesDrawerRequest, 'requestId'>) => {
+      if (request.channelId) {
+        openGroupChat(request.channelId);
+      }
+      const nextId = ++filesDrawerReqSeqRef.current;
+      setPendingFilesDrawerRequest({
+        ...request,
+        requestId: nextId,
+      });
+    },
+    [openGroupChat],
+  );
+
+  const clearChatFilesDrawerRequest = useCallback((requestId?: number) => {
+    setPendingFilesDrawerRequest((prev) => {
+      if (!prev) return null;
+      if (requestId !== undefined && prev.requestId !== requestId) return prev;
+      return null;
+    });
+  }, []);
+
   const resolvedChannels = useMemo<GroupChannelSummary[]>(() => {
     let changed = false;
     const next = channels.map((ch) => {
@@ -2578,9 +2661,12 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
         agentAvatarIndex.byAgentId.size > 0 || agentAvatarIndex.bySessionId.size > 0
           ? hydrateChannelWithAgentAvatarIndex(ch, agentAvatarIndex)
           : ch;
-      const ownerNodeId = ch.id === GROUP_MAIN_CHANNEL_ID ? null : resolveChannelOwnerNodeId(hydrated);
+      const isOversight = isAgentToAgentDmChannel(hydrated);
+      const ownerNodeId = ch.id === GROUP_MAIN_CHANNEL_ID || isOversight
+        ? null
+        : resolveChannelOwnerNodeId(hydrated);
       const computedOffline = ownerNodeId ? isRemoteNodeOffline(ownerNodeId, offlineRemoteNodeIds) : false;
-      const effectiveOwnerOffline = Boolean(hydrated.ownerOffline || computedOffline);
+      const effectiveOwnerOffline = isOversight ? false : Boolean(hydrated.ownerOffline || computedOffline);
       if (hydrated === ch && Boolean(ch.ownerOffline) === effectiveOwnerOffline) {
         return ch;
       }
@@ -2608,10 +2694,24 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
     serverTotalUnreadCount,
   ]);
 
-  const activeChannel = useMemo(
-    () => resolvedChannels.find((item) => item.id === activeChannelId) ?? resolvedChannels[0] ?? createDefaultGroupChannel(),
-    [activeChannelId, resolvedChannels],
-  );
+  const activeChannel = useMemo(() => {
+    const matched = resolvedChannels.find((item) => item.id === activeChannelId);
+    if (matched) return matched;
+    if (
+      activeChannelId.startsWith('dm:agent:')
+      && activeChannelId.includes('__agent:')
+      && !activeChannelId.includes('__user:')
+    ) {
+      return {
+        ...createDefaultGroupChannel(),
+        id: activeChannelId,
+        kind: 'dm' as const,
+        title: '员工协作',
+        ownerOffline: false,
+      };
+    }
+    return resolvedChannels[0] ?? createDefaultGroupChannel();
+  }, [activeChannelId, resolvedChannels]);
   const messages = messagesByChannel[activeChannelId] ?? EMPTY_MESSAGES;
   const hasMore = hasMoreByChannel[activeChannelId] ?? false;
 
@@ -2654,13 +2754,18 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
       loadOlderMessages,
       sendMessage,
       markRead,
+      resumeAutoWakeup,
       dismissNotification,
+      pendingFilesDrawerRequest,
+      requestChatFilesDrawer,
+      clearChatFilesDrawerRequest,
     }),
     [
       activeChannel,
       activeChannelId,
       agentAvatarIndex,
       blobSyncVersion,
+      clearChatFilesDrawerRequest,
       clearSendNotice,
       connectionStatus,
       dismissNotification,
@@ -2680,12 +2785,15 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
       messagesByChannel,
       notifications,
       openGroupChat,
+      pendingFilesDrawerRequest,
       refreshAgentAvatars,
       refreshChannels,
       refreshMembers,
       refreshMessages,
       registerOpenGroupChatPanel,
+      requestChatFilesDrawer,
       resolvedChannels,
+      resumeAutoWakeup,
       selectChannel,
       sendMessage,
       sendNotice,

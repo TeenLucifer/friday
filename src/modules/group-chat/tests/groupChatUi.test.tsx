@@ -720,10 +720,10 @@ test('opens group-chat Dockview tab via toggle button, clears unread when active
   const onOpenPanel = vi.fn();
   renderWorkspaceGroupChat({ onOpenPanel });
 
-  // Tab closed initially, unread badge displays visible channel total (group: 2 + online DM: 1 = 3).
+  // Tab closed initially, unread badge displays boss visible channel total (group: 2; agent-to-agent oversight DM unread is excluded).
   const toggleBtn = await screen.findByTestId('group-chat-toggle-button');
   await waitFor(() => {
-    assert.equal(screen.getByTestId('group-chat-unread-badge').textContent, '3');
+    assert.equal(screen.getByTestId('group-chat-unread-badge').textContent, '2');
   });
   assert.equal(Boolean(screen.queryByTestId('group-chat-panel')), false);
 
@@ -861,9 +861,9 @@ test('GroupChatToggleButton icon variant renders a compact h-6 w-6 icon button w
   assert.equal(toggle.getAttribute('data-variant'), 'icon');
   assert.ok(toggle.className.includes('h-6'));
   assert.ok(toggle.className.includes('w-6'));
-  assert.equal(toggle.textContent, '3');
-  assert.equal(toggle.getAttribute('title'), '聊天（3 条未读）');
-  assert.equal(screen.getByTestId('group-chat-unread-badge').textContent, '3');
+  assert.equal(toggle.textContent, '2');
+  assert.equal(toggle.getAttribute('title'), '聊天（2 条未读）');
+  assert.equal(screen.getByTestId('group-chat-unread-badge').textContent, '2');
 
   fireEvent.click(toggle);
   assert.equal(onOpenPanel.mock.calls.length, 1);
@@ -1314,7 +1314,10 @@ test('fused left channel sidebar + Dockview GroupChatPanel switches channels, hi
   });
   assert.ok(screen.getByTestId('chat-connection-warning').textContent?.includes('连接中断'));
 
-  // 2. Click Friday ↔ Agent transparent DM -> strips redundant "星期五 ↔ ", uses dual staggered avatars (Arceus + Agent) + "围观" badge, hides right members bar.
+  // 2. Expand "员工协作（旁观）" and open Friday ↔ Agent oversight DM -> dual staggered avatars (Arceus + Agent), A ↔ B title, read-only oversight footer (no composer input), hides right members bar.
+  const oversightToggle = await screen.findByTestId('chat-oversight-toggle');
+  assert.equal(oversightToggle.getAttribute('aria-expanded'), 'false');
+  fireEvent.click(oversightToggle);
   const dmItem = await screen.findByTestId('chat-channel-item-dm:task:local:_friday__task:node-win:win-train');
   const dmDualAvatar = dmItem.querySelector('[data-avatar-kind="dual-pokemon"]');
   assert.ok(dmDualAvatar);
@@ -1322,25 +1325,19 @@ test('fused left channel sidebar + Dockview GroupChatPanel switches channels, hi
   assert.equal(dmDualSprites?.length, 2);
   assert.equal(dmDualSprites?.[0]?.getAttribute('data-pokemon-id'), '493');
   assert.ok(dmItem.textContent?.includes('Windows训练'));
-  assert.equal(dmItem.textContent?.includes('星期五 ↔'), false);
-  assert.ok(dmItem.textContent?.includes('围观'));
+  assert.ok(dmItem.textContent?.includes('旁观'));
   fireEvent.click(dmItem);
 
   await waitFor(() => {
-    assert.equal(screen.getByTestId('chat-active-channel-title').textContent, 'Windows训练');
+    assert.ok(screen.getByTestId('chat-active-channel-title').textContent?.includes('Windows训练'));
   });
-  assert.ok(screen.getByText('透明围观中 · 可直接发消息插话'));
+  assert.ok(screen.getByText('员工协作旁观 · 只读模式'));
   assert.equal(Boolean(screen.queryByTestId('group-chat-members-sidebar')), false);
   assert.ok(await screen.findByText('训练精度已达 98%，随时可以切测。'));
 
-  // 3. Jump in and send a message directly into that transparent DM channel.
-  const textarea = screen.getByLabelText('发送工作群消息');
-  setComposerText(textarea, '我也来围观一下，继续跑全量');
-  pressComposerKey(textarea, { key: 'Enter', shiftKey: false });
-  await waitFor(() => {
-    assert.equal(mockSendMessage.mock.calls.length, 1);
-  });
-  assert.equal(mockSendMessage.mock.calls[0][0].channelId, 'dm:task:local:_friday__task:node-win:win-train');
+  // 3. Oversight DM is strictly read-only: renders oversight banner and omits send input box.
+  assert.ok(screen.getByTestId('group-chat-oversight-readonly-banner').textContent?.includes('只读模式，不影响双方未读状态'));
+  assert.equal(Boolean(screen.queryByLabelText('发送工作群消息')), false);
 
   // 4. Switching back to main group restores the pinned right members sidebar; start a session-level DM from a member row.
   fireEvent.click(screen.getByTestId('chat-channel-item-group'));
@@ -1742,8 +1739,9 @@ test('enlarged avatars, spacious composer textarea, and omitted duplicate mentio
   assert.equal(Boolean(within(firstCard).queryByText('@task-management')), false);
   assert.ok(within(firstCard).getByRole('button', { name: 'GroupChatAvatar.tsx' }));
 
-  // 3. Left channel list uses 28px (h-7 w-7) dual stacked frameless avatars for Friday ↔ Agent DM (Arceus + Agent);
-  //    compact right members bar uses 20px (h-5 w-5) single-line rows in w-[204px].
+  // 3. Left channel list places Friday ↔ Agent oversight DM inside collapsible "员工协作（旁观）" with 28px (h-7 w-7) dual stacked frameless avatars (Arceus + Agent);
+  //    compact right members bar uses 20px (h-5 w-5) single-line rows in w-[228px].
+  fireEvent.click(await screen.findByTestId('chat-oversight-toggle'));
   const dmRow = await screen.findByTestId('chat-channel-item-dm:task:local:_friday__task:node-win:win-train');
   const dmDualAvatar = dmRow.querySelector('[data-avatar-kind="dual-pokemon"]');
   assert.ok(dmDualAvatar?.className.includes('h-7 w-7'));
@@ -2795,11 +2793,12 @@ test('formats user-DM, Friday-DM, and true 2-Agent DM cleanly and displays live 
   assert.equal(userDmRow.querySelector('[data-avatar-kind="dual-pokemon"]'), null);
   assert.ok(userDmRow.querySelector('[data-avatar-kind="pokemon"]'));
 
-  // 2. True two non-Friday Agent DM retains stacked dual avatars + decoupled person labels ("主线 ↔ 训练") + "围观" badge.
+  // 2. True two non-Friday Agent DM sits inside the collapsible "员工协作（旁观）" section with stacked dual avatars + "主线 ↔ 训练" + "旁观" badge.
+  fireEvent.click(screen.getByTestId('chat-oversight-toggle'));
   const twoAgentRow = screen.getByTestId('chat-channel-item-dm:agent-agent');
   assert.ok(twoAgentRow.querySelector('[data-avatar-kind="dual-pokemon"]'));
   assert.ok(twoAgentRow.textContent?.includes('主线 ↔ 训练'));
-  assert.ok(twoAgentRow.textContent?.includes('围观'));
+  assert.ok(twoAgentRow.textContent?.includes('旁观'));
 
   // 3. In main group, live typing/busy status is fused into the single-row perched composer nameplate (no duplicate standalone bar).
   const groupNameplate = screen.getByTestId('chat-composer-nameplate');
@@ -3007,10 +3006,11 @@ test('keeps unified Arceus (#493) avatar across all _friday sessions while prese
   fireEvent.click(screen.getByTestId('chat-header-more-menu-trigger'));
   let quickActions = screen.getByTestId('agent-context-quick-actions');
   fireEvent.click(within(quickActions).getByRole('menuitem', { name: '个人目录' }));
-  assert.deepEqual(mockToggleRepoDrawer.mock.calls.at(-1)?.[0], {
-    name: '星期五 · high',
-    path: '/workbench/tasks/_friday',
-  });
+  // v3.1.0 P1-8: DM 个人目录 opens right-hand Files drawer instead of legacy left floating drawer.
+  assert.equal(
+    screen.getByTestId('chat-files-panel').getAttribute('data-active-root-path'),
+    '/workbench/tasks/_friday',
+  );
   fireEvent.click(screen.getByTestId('chat-header-more-menu-trigger'));
   quickActions = screen.getByTestId('agent-context-quick-actions');
   fireEvent.click(within(quickActions).getByRole('menuitem', { name: 'AGENTS.md' }));
@@ -3217,6 +3217,7 @@ test('trims channel back to latest PAGE_SIZE (20) on re-entry, prevents spurious
 
     // 3. Switch to DM channel (async response pending): scrollTop starts at 0 while loading, then grows to 1800 when loaded.
     mockScrollHeight = 0;
+    fireEvent.click(screen.getByTestId('chat-oversight-toggle'));
     fireEvent.click(screen.getByTestId(`chat-channel-item-${dmId}`));
     // Stray scroll event while loading at scrollTop=0 must NOT show jump pill or loadOlderMessages!
     fireEvent.scroll(listEl);
@@ -3586,7 +3587,8 @@ test('DM list avatars overlay live idle/busy/offline status badges with bottom-r
   assert.ok(singleOfflineAvatar?.className.includes('opacity-60'));
   assert.equal(Boolean(singleOfflineAvatar?.querySelector('[data-avatar-status-badge]')), false);
 
-  // 4. Dual avatar (Friday idle ↔ Win训练 busy): left badge bottom-left (idle green dot), right badge bottom-right (busy spinner).
+  // 4. Dual avatar (Friday idle ↔ Win训练 busy) lives inside collapsible "员工协作（旁观）": left badge bottom-left (idle green dot), right badge bottom-right (busy spinner).
+  fireEvent.click(screen.getByTestId('chat-oversight-toggle'));
   const dualFridayRow = screen.getByTestId('chat-channel-item-dm:dual-friday-busy');
   const dualFridaySprites = dualFridayRow.querySelectorAll('[data-avatar-kind="dual-pokemon"] [data-avatar-kind="pokemon"]');
   assert.equal(dualFridaySprites.length, 2);
@@ -4293,7 +4295,8 @@ test('resolveBusyChannelByMember scopes a busy agent to at most one active DM ch
   const userFridayRow = screen.getByTestId('chat-channel-item-dm:user-friday');
   assert.ok(userFridayRow.querySelector('[data-avatar-status-badge="busy"]'));
 
-  // Friday ↔ task-management: BOTH busy Arceus and busy task-management show busy badges.
+  // Friday ↔ task-management sits in collapsible "员工协作（旁观）": BOTH busy Arceus and busy task-management show busy badges.
+  fireEvent.click(screen.getByTestId('chat-oversight-toggle'));
   const tmRow = screen.getByTestId('chat-channel-item-dm:friday-task-management');
   const tmSprites = tmRow.querySelectorAll('[data-avatar-kind="dual-pokemon"] [data-avatar-kind="pokemon"]');
   assert.equal(tmSprites.length, 2);
@@ -4309,7 +4312,76 @@ test('resolveBusyChannelByMember scopes a busy agent to at most one active DM ch
 });
 
 test('isolates text & pending-image drafts per channelId, shows [草稿] badge on inactive channel, and restores seamlessly', async () => {
-  const dmChannelId = 'dm:task:local:_friday__task:node-win:win-train';
+  const dmChannelId = 'dm:agent:node-win:win-train__user:global';
+  mockListChannels.mockResolvedValue(
+    makeJsonResponse({
+      channels: [
+        SAMPLE_CHANNELS[0],
+        {
+          ...SAMPLE_CHANNELS[1],
+          id: dmChannelId,
+          title: '我 ↔ Windows训练',
+          participants: [
+            { key: 'user:global', kind: 'user', nodeId: 'local', label: '老板' },
+            {
+              key: 'agent:node-win:win-train',
+              kind: 'task',
+              nodeId: 'node-win',
+              nodeName: 'Win主机',
+              taskId: 'win-train',
+              taskTitle: 'Windows训练',
+              label: 'Windows训练',
+            },
+          ],
+        },
+      ],
+      totalUnreadCount: 3,
+    }),
+  );
+  mockListMessages.mockImplementation((params?: { channelId?: string }) => {
+    if (params?.channelId === dmChannelId) {
+      return Promise.resolve(
+        makeJsonResponse({
+          channelId: dmChannelId,
+          messages: [
+            {
+              sortKey: '0000000000020:0000:msg-20',
+              msgUid: 'uid-20',
+              channelId: dmChannelId,
+              senderType: 'member',
+              senderName: 'Windows训练',
+              nodeId: 'node-win',
+              nodeName: 'Win工作机',
+              taskId: 'win-train',
+              taskTitle: 'Windows训练',
+              sessionId: 'sess-win',
+              provider: 'codex',
+              kind: 'chat',
+              background: null,
+              conclusion: null,
+              content: '训练精度已达 98%，随时可以切测。',
+              artifacts: [],
+              mentions: [],
+              needsUserAttention: false,
+              createdAt: '2026-12-04T00:11:00.000Z',
+            },
+          ],
+          hasMore: false,
+          unreadCount: 0,
+          totalUnreadCount: 0,
+        }),
+      );
+    }
+    return Promise.resolve(
+      makeJsonResponse({
+        channelId: 'group',
+        messages: SAMPLE_MESSAGES,
+        hasMore: false,
+        unreadCount: 2,
+        totalUnreadCount: 3,
+      }),
+    );
+  });
   const originalCreateObjectURL = URL.createObjectURL;
   const originalRevokeObjectURL = URL.revokeObjectURL;
   let blobSeq = 0;
@@ -4385,7 +4457,76 @@ test('isolates text & pending-image drafts per channelId, shows [草稿] badge o
 });
 
 test('async send completion clears only the sent channel draft and never wipes a new channel draft switched to mid-flight', async () => {
-  const dmChannelId = 'dm:task:local:_friday__task:node-win:win-train';
+  const dmChannelId = 'dm:agent:node-win:win-train__user:global';
+  mockListChannels.mockResolvedValue(
+    makeJsonResponse({
+      channels: [
+        SAMPLE_CHANNELS[0],
+        {
+          ...SAMPLE_CHANNELS[1],
+          id: dmChannelId,
+          title: '我 ↔ Windows训练',
+          participants: [
+            { key: 'user:global', kind: 'user', nodeId: 'local', label: '老板' },
+            {
+              key: 'agent:node-win:win-train',
+              kind: 'task',
+              nodeId: 'node-win',
+              nodeName: 'Win主机',
+              taskId: 'win-train',
+              taskTitle: 'Windows训练',
+              label: 'Windows训练',
+            },
+          ],
+        },
+      ],
+      totalUnreadCount: 3,
+    }),
+  );
+  mockListMessages.mockImplementation((params?: { channelId?: string }) => {
+    if (params?.channelId === dmChannelId) {
+      return Promise.resolve(
+        makeJsonResponse({
+          channelId: dmChannelId,
+          messages: [
+            {
+              sortKey: '0000000000020:0000:msg-20',
+              msgUid: 'uid-20',
+              channelId: dmChannelId,
+              senderType: 'member',
+              senderName: 'Windows训练',
+              nodeId: 'node-win',
+              nodeName: 'Win工作机',
+              taskId: 'win-train',
+              taskTitle: 'Windows训练',
+              sessionId: 'sess-win',
+              provider: 'codex',
+              kind: 'chat',
+              background: null,
+              conclusion: null,
+              content: '训练精度已达 98%，随时可以切测。',
+              artifacts: [],
+              mentions: [],
+              needsUserAttention: false,
+              createdAt: '2026-12-04T00:11:00.000Z',
+            },
+          ],
+          hasMore: false,
+          unreadCount: 0,
+          totalUnreadCount: 0,
+        }),
+      );
+    }
+    return Promise.resolve(
+      makeJsonResponse({
+        channelId: 'group',
+        messages: SAMPLE_MESSAGES,
+        hasMore: false,
+        unreadCount: 2,
+        totalUnreadCount: 3,
+      }),
+    );
+  });
   let resolveSend: ((response: Response) => void) | null = null;
   mockSendMessage.mockImplementation(
     () =>
@@ -4705,7 +4846,7 @@ test('project group scopes right member sidebar & @ mention candidates to channe
   const membersAside = await screen.findByTestId('group-chat-members-sidebar');
   await waitFor(() => {
     assert.equal(membersAside.getAttribute('data-members-scope'), 'project');
-    assert.equal(screen.getByTestId('project-group-members-heading').textContent, '项目群成员 (2)');
+    assert.equal(screen.getByTestId('project-group-members-heading').textContent, '成员 (2)');
   });
 
   // Only the 2 project participants appear in the right sidebar; unrelated global Win member is excluded.
@@ -4762,7 +4903,7 @@ test('project group scopes right member sidebar & @ mention candidates to channe
   });
 
   await waitFor(() => {
-    assert.equal(screen.getByTestId('project-group-members-heading').textContent, '项目群成员 (3)');
+    assert.equal(screen.getByTestId('project-group-members-heading').textContent, '成员 (3)');
     assert.ok(within(membersAside).getByTestId('chat-member-row-node-win-win-train-sess-win-9'));
     assert.ok(screen.getByText(/3 位项目成员/));
   });
@@ -5770,7 +5911,7 @@ test('project group sidebar preserves sessionless PM with gold PM badge, sorts P
 
   const membersAside = await screen.findByTestId('group-chat-members-sidebar');
   await waitFor(() => {
-    assert.equal(screen.getByTestId('project-group-members-heading').textContent, '项目群成员 (3)');
+    assert.equal(screen.getByTestId('project-group-members-heading').textContent, '成员 (3)');
     assert.ok(within(membersAside).getByText('YOLO 车道线训练'));
   });
 
@@ -6847,10 +6988,10 @@ test('separates people vs projects in chat headers: DM shows personal workspaceD
   assert.equal(Boolean(within(personalActions).queryByRole('menuitem', { name: '任务目录' })), false);
 
   fireEvent.click(within(personalActions).getByRole('menuitem', { name: '个人目录' }));
-  assert.deepEqual(mockToggleRepoDrawer.mock.calls.at(-1)?.[0], {
-    name: '宠物项圈PM',
-    path: '/workbench/agents/pet-collar-pm',
-  });
+  assert.equal(
+    screen.getByTestId('chat-files-panel').getAttribute('data-active-root-path'),
+    '/workbench/agents/pet-collar-pm',
+  );
   fireEvent.click(screen.getByTestId('chat-header-more-menu-trigger'));
   personalActions = screen.getByTestId('agent-context-quick-actions');
   fireEvent.click(within(personalActions).getByRole('menuitem', { name: 'AGENTS.md' }));
@@ -6860,16 +7001,15 @@ test('separates people vs projects in chat headers: DM shows personal workspaceD
   fireEvent.click(within(personalActions).getByRole('menuitem', { name: 'memory' }));
   assert.deepEqual(mockOpenTaskFile.mock.calls.at(-1), ['/workbench/agents/pet-collar-pm/memory.md', 'local']);
 
-  // 2. Remote Win DM: forwards `node-win` to toggleRepoDrawer and openTaskFile!
+  // 2. Remote Win DM: opens right-hand Files drawer on `D:/workbench/agents/win-dev-1` and forwards `node-win` to openTaskFile!
   fireEvent.click(screen.getByTestId(`chat-channel-item-${winDmId}`));
   fireEvent.click(await screen.findByTestId('chat-header-more-menu-trigger'));
   let winActions = await screen.findByTestId('agent-context-quick-actions');
   fireEvent.click(within(winActions).getByRole('menuitem', { name: '个人目录' }));
-  assert.deepEqual(mockToggleRepoDrawer.mock.calls.at(-1)?.[0], {
-    name: 'Win 算法 1 号',
-    path: 'D:/workbench/agents/win-dev-1',
-    nodeId: 'node-win',
-  });
+  assert.equal(
+    screen.getByTestId('chat-files-panel').getAttribute('data-active-root-path'),
+    'D:/workbench/agents/win-dev-1',
+  );
   fireEvent.click(screen.getByTestId('chat-header-more-menu-trigger'));
   winActions = screen.getByTestId('agent-context-quick-actions');
   fireEvent.click(within(winActions).getByRole('menuitem', { name: 'AGENTS.md' }));
@@ -6886,30 +7026,32 @@ test('separates people vs projects in chat headers: DM shows personal workspaceD
   assert.equal(Boolean(screen.queryByTestId('task-context-quick-actions')), false);
 
   // 4. Project Group header mounts TaskContextQuickActions in `mode="project"`:
-  //    shows repo pill (`claudecodeui`), `+` 关联目录, `项目目录`, `README`, and HIDES `AGENTS.md` / `memory` / `任务目录`!
+  //    shows repo pill (`claudecodeui`), `+` 关联目录, `项目目录`, and HIDES redundant `README` (moved into right Files tab) + `AGENTS.md` / `memory` / `任务目录`!
   fireEvent.click(screen.getByTestId(`chat-channel-item-${projectGroupId}`));
   const projectActions = await screen.findByTestId('task-context-quick-actions');
   assert.equal(Boolean(screen.queryByTestId('agent-context-quick-actions')), false);
   assert.ok(within(projectActions).getByRole('button', { name: /claudecodeui/ }));
   assert.ok(within(projectActions).getByRole('button', { name: '关联目录' }));
   assert.ok(within(projectActions).getByRole('button', { name: '项目目录' }));
-  assert.ok(within(projectActions).getByRole('button', { name: 'README' }));
+  assert.equal(Boolean(within(projectActions).queryByRole('button', { name: 'README' })), false);
   assert.equal(Boolean(within(projectActions).queryByRole('button', { name: '任务目录' })), false);
   assert.equal(Boolean(within(projectActions).queryByRole('button', { name: 'AGENTS.md' })), false);
   assert.equal(Boolean(within(projectActions).queryByRole('button', { name: 'memory' })), false);
 
+  const toggleCallsBeforeProjectDir = mockToggleRepoDrawer.mock.calls.length;
   fireEvent.click(within(projectActions).getByRole('button', { name: '项目目录' }));
-  assert.deepEqual(mockToggleRepoDrawer.mock.calls.at(-1)?.[0], {
-    name: 'tasks/friday-group-chat',
-    path: '/workbench/tasks/friday-group-chat',
-    nodeId: 'local',
-  });
-  fireEvent.click(within(projectActions).getByRole('button', { name: 'README' }));
-  assert.deepEqual(mockOpenTaskFile.mock.calls.at(-1), ['/workbench/tasks/friday-group-chat/README.md', 'local']);
-
-  // 5. In project group, clicking a member row in the right members sidebar opens their terminal directly,
-  //    while clicking the hover chat bubble icon starts a DM!
+  // v3.1.0 Track 3B: project group topbar `项目目录` opens right-hand Files tab instead of floating left drawer.
+  assert.equal(mockToggleRepoDrawer.mock.calls.length, toggleCallsBeforeProjectDir);
   const membersAside = screen.getByTestId('group-chat-members-sidebar');
+  assert.equal(membersAside.getAttribute('data-active-tab'), 'files');
+  assert.equal(
+    within(membersAside).getByTestId('chat-files-panel').getAttribute('data-active-root-path'),
+    '/workbench/tasks/friday-group-chat',
+  );
+
+  // 5. Switch back to 成员 tab: clicking a member row in the right members sidebar opens their terminal directly,
+  //    while clicking the hover chat bubble icon starts a DM!
+  fireEvent.click(within(membersAside).getByTestId('group-chat-right-tab-members'));
   const petMemberRowBtn = within(membersAside).getByRole('button', { name: '打开 宠物项圈PM 终端' });
   assert.ok(petMemberRowBtn.getAttribute('title')?.includes('点击打开终端'));
   fireEvent.click(petMemberRowBtn);
@@ -7133,11 +7275,11 @@ test('Mac client switched to WIN view explicitly passes local nodeId when openin
   ]);
 
   const projectActions = await screen.findByTestId('task-context-quick-actions');
-  fireEvent.click(within(projectActions).getByRole('button', { name: 'README' }));
-  assert.deepEqual(mockOpenTaskFile.mock.calls.at(-1), [
-    '/workbench/tasks/friday-group-chat/README.md',
-    'local',
-  ]);
+  fireEvent.click(within(projectActions).getByRole('button', { name: '项目目录' }));
+  assert.equal(
+    screen.getByTestId('chat-files-panel').getAttribute('data-active-root-path'),
+    '/workbench/tasks/friday-group-chat',
+  );
 });
 
 test('Windows client (DESKTOP-TAC2FP7) routes synced Mac /Users/... attachment to remote Mac node instead of local', async () => {
@@ -7355,7 +7497,8 @@ test('formatOwnerDisplayName and group-chat UI never stack duplicate 星期五 �
   assert.ok(headerTitle.textContent?.includes('星期五 · high'));
   assert.equal(document.body.textContent?.includes('星期五 · 星期五'), false);
 
-  // 2. Two-agent DM (Friday ↔ 工程 2 号): opening owner terminal passes single-layer `星期五 · high`.
+  // 2. Two-agent DM (Friday ↔ 工程 2 号) sits inside collapsible "员工协作（旁观）": opening owner terminal passes single-layer `星期五 · high`.
+  fireEvent.click(screen.getByTestId('chat-oversight-toggle'));
   fireEvent.click(screen.getByTestId(`chat-channel-item-${twoAgentDmId}`));
   const ownerTermBtn = await screen.findByTestId('chat-header-open-terminal-_friday-friday-1');
   assert.equal(ownerTermBtn.getAttribute('aria-label'), '打开 星期五 · high 终端 CLI');
@@ -7997,19 +8140,17 @@ test('global immutable project:<uuid> channel resolves projectNodeId/projectId m
     expectedLegacyBadge,
   );
 
-  // Clicking quick actions resolves the project via projectNodeId/projectId metadata.
+  // Clicking quick actions resolves the project via projectNodeId/projectId metadata and opens right-hand Files tab.
   const projectActions = await screen.findByTestId('task-context-quick-actions');
+  const toggleCallsBefore = mockToggleRepoDrawer.mock.calls.length;
   fireEvent.click(within(projectActions).getByRole('button', { name: '项目目录' }));
-  assert.deepEqual(mockToggleRepoDrawer.mock.calls.at(-1)?.[0], {
-    name: 'tasks/friday-group-chat',
-    path: '/workbench/tasks/friday-group-chat',
-    nodeId: 'local',
-  });
-  fireEvent.click(within(projectActions).getByRole('button', { name: 'README' }));
-  assert.deepEqual(mockOpenTaskFile.mock.calls.at(-1), [
-    '/workbench/tasks/friday-group-chat/README.md',
-    'local',
-  ]);
+  assert.equal(mockToggleRepoDrawer.mock.calls.length, toggleCallsBefore);
+  const rightAside = screen.getByTestId('group-chat-members-sidebar');
+  assert.equal(rightAside.getAttribute('data-active-tab'), 'files');
+  assert.equal(
+    within(rightAside).getByTestId('chat-files-panel').getAttribute('data-active-root-path'),
+    '/workbench/tasks/friday-group-chat',
+  );
 });
 
 test('custom user display name (黄皮耗子) renders consistently in project group & 1v1 DM sidebar previews and message bubbles', async () => {
@@ -9106,7 +9247,7 @@ test('filters archived agents (status === archived) from DM list, DM picker, mem
       onFocusTask={vi.fn()}
     />,
   );
-  assert.ok(screen.getByTestId('project-group-members-heading').textContent?.includes('项目群成员 (2)'));
+  assert.ok(screen.getByTestId('project-group-members-heading').textContent?.includes('成员 (2)'));
   assert.ok(screen.getByText('在职工程师'));
   assert.equal(Boolean(screen.queryByText('已归档前员工')), false);
 

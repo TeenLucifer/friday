@@ -1,8 +1,13 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
-import { getOrCreateLocalDispatchToken } from '@/modules/auth/index.js';
+import {
+  ensurePerAgentClaudeMcpConfigFile as ensurePerAgentClaudeMcpConfigFileCore,
+  FRIDAY_ACTOR_TOKEN_ENV,
+  getOrCreateLocalDispatchToken,
+} from '@/modules/auth/index.js';
 import { isCommandInPath } from '@/shared/cli-paths.js';
 
 /** Default MCP server identifier for FRIDAY group chat across local coding-agent CLIs. */
@@ -192,6 +197,7 @@ export function upsertCodexMcpServerToml(
     `[mcp_servers.${keySegment}]`,
     `url = "${escapeTomlBasicString(options.url)}"`,
     `http_headers = { "X-Dispatch-Token" = "${escapeTomlBasicString(options.dispatchToken)}" }`,
+    `env_http_headers = { "X-Friday-Actor-Token" = "${FRIDAY_ACTOR_TOKEN_ENV}" }`,
   ];
 
   if (!rawToml.trim()) {
@@ -282,6 +288,40 @@ export function upsertCodexMcpServerToml(
   };
 }
 
+/**
+ * Resolves the executable path to `mcp-stdio-bridge` (.js in compiled dist-server,
+ * or .ts in dev mode on Node 22.6+) so AGY stdio servers forward `FRIDAY_ACTOR_TOKEN`
+ * from each AGY PTY's process environment to `127.0.0.1:<port>/mcp/*`.
+ */
+export function resolveMcpStdioBridgeScriptPath(): string {
+  const currentDir = path.dirname(fileURLToPath(import.meta.url));
+  const jsPath = path.join(currentDir, 'mcp-stdio-bridge.js');
+  if (fs.existsSync(jsPath)) return jsPath;
+  const tsPath = path.join(currentDir, 'mcp-stdio-bridge.ts');
+  if (fs.existsSync(tsPath)) return tsPath;
+  return jsPath;
+}
+
+/**
+ * Writes a per-agent Claude Code `--mcp-config` file (`0600`) injecting `X-Friday-Actor-Token`
+ * alongside `X-Dispatch-Token` for all 3 FRIDAY MCP endpoints (`friday-group`, `friday-tasks`, `friday-agents`).
+ */
+export function ensurePerAgentClaudeMcpConfigFile(options: {
+  agentId: string;
+  actorToken: string;
+  serverPort?: number;
+  dispatchToken?: string;
+  dataDir?: string;
+}): string {
+  return ensurePerAgentClaudeMcpConfigFileCore({
+    agentId: options.agentId,
+    actorToken: options.actorToken,
+    dispatchToken: options.dispatchToken ?? getOrCreateLocalDispatchToken(),
+    serverPort: options.serverPort,
+    dataDir: options.dataDir,
+  });
+}
+
 function registerAgyMcp(options: {
   homeDir: string;
   env: NodeJS.ProcessEnv;
@@ -307,13 +347,16 @@ function registerAgyMcp(options: {
     return { client: 'agy', configPath, status: 'skipped', reason: 'AGY CLI and config directory not found' };
   }
 
+  // Phase 0 confirmed AGY 1.5.29 passes PTY `FRIDAY_ACTOR_TOKEN` to stdio MCP children (not HTTP header env interpolation).
+  const bridgeScriptPath = resolveMcpStdioBridgeScriptPath();
   const result = upsertJsonMcpConfigFile({
     configPath,
     serverName: options.serverName,
     serverEntry: {
-      url: options.url,
-      headers: {
-        'X-Dispatch-Token': options.dispatchToken,
+      command: process.execPath,
+      args: [bridgeScriptPath, options.url],
+      env: {
+        FRIDAY_DISPATCH_TOKEN: options.dispatchToken,
       },
     },
   });

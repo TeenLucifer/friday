@@ -24,10 +24,12 @@ type ClaudeSettingsStorage = {
   skipPermissions?: boolean;
 };
 
-const KNOWN_MAIN_TABS: SettingsMainTab[] = ['appearance', 'im', 'about'];
+export type SettingsTabId = SettingsMainTab | 'nodes';
 
-function normalizeMainTab(tab: string): SettingsMainTab {
-  return KNOWN_MAIN_TABS.includes(tab as SettingsMainTab) ? (tab as SettingsMainTab) : 'appearance';
+const KNOWN_MAIN_TABS: SettingsTabId[] = ['appearance', 'nodes', 'im', 'about'];
+
+function normalizeMainTab(tab: string): SettingsTabId {
+  return KNOWN_MAIN_TABS.includes(tab as SettingsTabId) ? (tab as SettingsTabId) : 'appearance';
 }
 
 function readSkipPermissions(): boolean {
@@ -38,7 +40,7 @@ function readSkipPermissions(): boolean {
 /** Used by Settings to manage active tab, editor preferences and Claude CLI permission mode. */
 export function useSettingsController({ isOpen, initialTab }: UseSettingsControllerArgs) {
   // Tracks which section is shown inside the settings dialog.
-  const [activeTab, setActiveTab] = useState<SettingsMainTab>(() => normalizeMainTab(initialTab));
+  const [activeTab, setActiveTab] = useState<SettingsTabId>(() => normalizeMainTab(initialTab));
   // Tracks live editor preferences synced to localStorage and the active editor instances.
   const [codeEditorSettings, setCodeEditorSettings] = useState<CodeEditorSettingsState>(() => readCodeEditorSettings());
   // Tracks whether new Claude CLI terminals launch with --dangerously-skip-permissions.

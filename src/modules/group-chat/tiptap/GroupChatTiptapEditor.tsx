@@ -36,6 +36,7 @@ import {
 export type GroupChatComposerEditorHandle = {
   focus: () => void;
   insertAtTrigger: () => void;
+  insertText: (text: string) => void;
   insertMentionAttrs: (attrs: FridayMentionAttrs) => void;
   selectMentionCandidate: (candidate: MentionCandidate) => void;
   highlightMentionIndex: (index: number) => void;
@@ -393,6 +394,16 @@ export const GroupChatTiptapEditor = forwardRef<
           && !/[\s(（[【,，。:：;；\0]/.test(textBefore);
         const prefix = needsLeadingSpace ? ' @' : '@';
         editor.chain().focus().insertContent(prefix).run();
+      },
+      insertText: (rawText: string) => {
+        if (disabledRef.current || !editor || editor.isDestroyed) return;
+        const trimmed = rawText.trim();
+        if (!trimmed) return;
+        const { from } = editor.state.selection;
+        const textBefore = editor.state.doc.textBetween(Math.max(0, from - 1), from, '\n', '\0');
+        const needsLeadingSpace = Boolean(textBefore) && !/[\s\0]/.test(textBefore);
+        const content = `${needsLeadingSpace ? ' ' : ''}${trimmed} `;
+        editor.chain().focus().insertContent({ type: 'text', text: content }).run();
       },
       insertMentionAttrs: (attrs: FridayMentionAttrs) => {
         if (disabledRef.current || !editor || editor.isDestroyed) return;

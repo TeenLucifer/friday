@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
+import { createPortal } from 'react-dom';
 import { ChevronDown, ChevronRight, FileText } from 'lucide-react';
 
 import { useAgentsOptional } from '@/modules/agents/AgentsContext';
@@ -171,6 +172,17 @@ export default function AgentCreateModal({
   const [previewExpanded, setPreviewExpanded] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!open || starterPickerOpen) return;
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing || submitting) return;
+      event.preventDefault();
+      onClose();
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [onClose, open, starterPickerOpen, submitting]);
 
   const effectiveHostNodeId = useMemo(() => {
     const normalized = normalizePeerId(hostNodeId, selfPeerId);
@@ -477,14 +489,15 @@ export default function AgentCreateModal({
     }
   };
 
-  return (
+  const modalContent = (
     <>
       <div
+        data-escape-layer
         data-testid="agent-create-modal"
         role="dialog"
         aria-modal="true"
         aria-label="新建人员"
-        className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4 backdrop-blur-[1px]"
+        className="fixed inset-0 z-[9900] flex items-center justify-center bg-black/55 p-4 backdrop-blur-[1px]"
         onClick={onClose}
       >
       <div
@@ -824,4 +837,6 @@ export default function AgentCreateModal({
       )}
     </>
   );
+
+  return typeof document !== 'undefined' ? createPortal(modalContent, document.body) : modalContent;
 }

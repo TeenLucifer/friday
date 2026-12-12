@@ -442,20 +442,28 @@ export default function KanbanBoard({
     workspaceActions,
   } = useTasks();
   const groupChat = useGroupChatOptional();
-  const { selfPeerId, nodes, activeNodeId: nodesActiveId, setActiveNodeId } = useNodes();
+  const { selfPeerId, nodes, mirroredNodes = [], activeNodeId: nodesActiveId, setActiveNodeId } = useNodes();
   const busySessionIds = useBusySessionIdSet();
 
-  // v3.0.0: Show ALL paired nodes (local first, then remote sorted by displayName; offline peers stay visible & read-only).
+  // v3.0.0 + v3.1.0: Show ALL paired nodes plus synced 2-hop/mirrored nodes (local first, then remote sorted by displayName; offline peers stay visible & read-only).
   const orderedPairedNodes = useMemo(() => {
-    return [...nodes].sort((a, b) => {
+    const merged = [...nodes];
+    const seen = new Set(merged.map((node) => node.id));
+    for (const mirrored of mirroredNodes) {
+      if (mirrored.id && !seen.has(mirrored.id)) {
+        seen.add(mirrored.id);
+        merged.push(mirrored);
+      }
+    }
+    return merged.sort((a, b) => {
       if (a.isLocal !== b.isLocal) return a.isLocal ? -1 : 1;
       return (a.displayName || a.id).localeCompare(b.displayName || b.id, 'zh-CN');
     });
-  }, [nodes]);
+  }, [mirroredNodes, nodes]);
 
   const offlineNodeIdSet = useMemo(
-    () => new Set(nodes.filter((node) => !isNodeOnline(node)).map((node) => node.id)),
-    [nodes],
+    () => new Set(orderedPairedNodes.filter((node) => !isNodeOnline(node)).map((node) => node.id)),
+    [orderedPairedNodes],
   );
   const pairedNodeKey = useMemo(
     () => orderedPairedNodes.map((node) => `${node.id}:${node.status}`).join('|'),
@@ -998,7 +1006,7 @@ export default function KanbanBoard({
       )}
 
       {/* Collapsible Archived Drawer */}
-      {(archivedBoardTasks.length > 0 || typeof loadArchivedTasks === 'function') && (
+      {(archivedBoardTasks.length > 0 || (!includeArchived && typeof loadArchivedTasks === 'function')) && (
         <div ref={archivedSectionRef} className="mt-4">
           <div aria-hidden="true" className="friday-pixel-divider mb-2.5" />
           <button

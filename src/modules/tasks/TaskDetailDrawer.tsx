@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { ChevronLeft, Pencil } from 'lucide-react';
+import { ChevronLeft, MessageSquare, Pencil } from 'lucide-react';
 
 import {
   PokemonAvatar,
@@ -12,6 +12,7 @@ import { TaskArtifactsSection } from '@/modules/tasks/components/TaskArtifactsSe
 import { TaskFooterActions } from '@/modules/tasks/components/TaskFooterActions';
 import { TaskMembersSection } from '@/modules/tasks/components/TaskMembersSection';
 import { TaskSubtasksSection } from '@/modules/tasks/components/TaskSubtasksSection';
+import { openProjectGroupChatChannel } from '@/modules/tasks/projectContextMenu';
 import {
   useTasks,
   type RepoGitSummary,
@@ -914,6 +915,21 @@ export default function TaskDetailDrawer({
                 }
               />
             )}
+
+            {isTopLevelProject && groupChat && (
+              <button
+                type="button"
+                data-testid="drawer-open-project-group"
+                onClick={() => {
+                  void openProjectGroupChatChannel(groupChat, task.id, taskNodeId);
+                  onClose();
+                }}
+                className="ml-auto inline-flex h-7 items-center gap-1.5 rounded border border-primary/40 bg-primary/10 px-2.5 text-[11px] font-medium text-primary transition-colors hover:bg-primary/20"
+              >
+                <MessageSquare className="h-3.5 w-3.5 shrink-0" />
+                <span>进入项目群</span>
+              </button>
+            )}
           </div>
         </div>
 
@@ -1069,8 +1085,14 @@ export default function TaskDetailDrawer({
             workspaceActions={workspaceActions}
             onToggleEditRepos={() => setEditingRepos((prev) => !prev)}
             onToggleLinkedRepo={(repoName) => void handleToggleLinkedRepo(repoName)}
-            onToggleRepoByName={onToggleRepoByName}
-            onToggleRepoDrawer={onToggleRepoDrawer}
+            onToggleRepoByName={(repoName) => {
+              onToggleRepoByName(repoName);
+              onClose();
+            }}
+            onToggleRepoDrawer={(target) => {
+              onToggleRepoDrawer(target);
+              onClose();
+            }}
           />
         </div>
 

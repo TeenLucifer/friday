@@ -79,13 +79,13 @@ export default function AppearanceSettingsTab({
           </SettingsRow>
 
           <SettingsRow
-            label={t('appearanceSettings.codeEditor.vimMode.label', { defaultValue: 'Vim keybindings' })}
-            description={t('appearanceSettings.codeEditor.vimMode.description', { defaultValue: 'Enable Vim editing motions in source files.' })}
+            label={t('appearanceSettings.codeEditor.vimMode.label', { defaultValue: 'Vim 快捷键' })}
+            description={t('appearanceSettings.codeEditor.vimMode.description', { defaultValue: '在源码文件编辑器中启用 Vim 键位操作。' })}
           >
             <SettingsToggle
               checked={codeEditorSettings.vimMode ?? true}
               onChange={onCodeEditorVimModeChange}
-              ariaLabel={t('appearanceSettings.codeEditor.vimMode.label', { defaultValue: 'Vim keybindings' })}
+              ariaLabel={t('appearanceSettings.codeEditor.vimMode.label', { defaultValue: 'Vim 快捷键' })}
             />
           </SettingsRow>
 
@@ -112,16 +112,16 @@ export default function AppearanceSettingsTab({
         </SettingsCard>
       </SettingsSection>
 
-      <SettingsSection title={t('terminalSettings.title', { defaultValue: 'Terminal' })}>
+      <SettingsSection title={t('terminalSettings.title', { defaultValue: '终端' })}>
         <SettingsCard>
           <SettingsRow
-            label={t('terminalSettings.skipPermissions.label', { defaultValue: 'Claude CLI skip permissions' })}
-            description={t('terminalSettings.skipPermissions.description', { defaultValue: 'Launch new Claude Code terminal sessions with --dangerously-skip-permissions.' })}
+            label={t('terminalSettings.skipPermissions.label', { defaultValue: 'Claude CLI 跳过权限确认' })}
+            description={t('terminalSettings.skipPermissions.description', { defaultValue: '新建 Claude Code 终端会话时自动附带 --dangerously-skip-permissions 参数。' })}
           >
             <SettingsToggle
               checked={claudeSkipPermissions}
               onChange={onClaudeSkipPermissionsChange}
-              ariaLabel={t('terminalSettings.skipPermissions.label', { defaultValue: 'Claude CLI skip permissions' })}
+              ariaLabel={t('terminalSettings.skipPermissions.label', { defaultValue: 'Claude CLI 跳过权限确认' })}
             />
           </SettingsRow>
         </SettingsCard>

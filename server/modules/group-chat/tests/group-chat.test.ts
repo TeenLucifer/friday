@@ -15,7 +15,7 @@ import {
   OWNER_NODE_OFFLINE_CODE,
   USER_GLOBAL_ID,
 } from '@shared/sync-contract.js';
-import { getOrCreateLocalDispatchToken } from '@/modules/auth/index.js';
+import { getOrCreateLocalDispatchToken, mintMcpActorToken } from '@/modules/auth/index.js';
 import {
   createGroupChatRepository,
   createWorkbenchAgentsRepository,
@@ -471,12 +471,20 @@ describe('group-chat MCP Streamable HTTP /mcp/group & REST v3.0.0 multi-channel 
       Accept: 'application/json, text/event-stream',
       'X-Dispatch-Token': token,
     };
+    const mcpActorToken = mintMcpActorToken(
+      { peerId: env.peerId, agentId: 'eng-1', role: '工程全栈' },
+      token,
+    );
+    const mcpHeaders = {
+      ...headers,
+      'X-Friday-Actor-Token': mcpActorToken,
+    };
 
     try {
       // 1. MCP tools/list exposes pure-chat tools only (no post_group_report / background / conclusion).
       const initRes = await fetch(`${server.baseUrl}/mcp/group`, {
         method: 'POST',
-        headers,
+        headers: mcpHeaders,
         body: JSON.stringify({
           jsonrpc: '2.0',
           id: 1,
@@ -487,7 +495,7 @@ describe('group-chat MCP Streamable HTTP /mcp/group & REST v3.0.0 multi-channel 
       assert.equal(initRes.status, 200);
       const toolsJson = (await initRes.json()) as { result: { tools: Array<{ name: string; inputSchema: { properties?: Record<string, unknown> } }> } };
       const toolNames = toolsJson.result.tools.map((t) => t.name).sort();
-      assert.deepEqual(toolNames, ['list_group_members', 'read_group_messages', 'send_group_message']);
+      assert.deepEqual(toolNames, ['list_group_members', 'list_my_channels', 'read_group_messages', 'send_group_message']);
       const sendProps = toolsJson.result.tools.find((t) => t.name === 'send_group_message')?.inputSchema.properties ?? {};
       assert.equal('background' in sendProps, false);
       assert.equal('conclusion' in sendProps, false);

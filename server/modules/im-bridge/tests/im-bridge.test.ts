@@ -1173,9 +1173,18 @@ describe('FRIDAY <-> Feishu IM bridge (backend full pipeline)', () => {
         id: quietUuidChannelId,
         kind: 'group',
         title: '重要提醒群 · 项目群',
-        projectNodeId: 'local',
+        projectNodeId: groupService.getNodeId(),
         projectId: 'quiet-pika',
-        participants: [{ key: 'user:local', kind: 'user', nodeId: 'local', label: '我' }],
+        participants: [
+          { key: 'user:global', kind: 'user', nodeId: groupService.getNodeId(), label: '我' },
+          {
+            key: `agent:${groupService.getNodeId()}:eng-1`,
+            kind: 'task',
+            nodeId: groupService.getNodeId(),
+            agentId: 'eng-1',
+            label: '工程 1 号',
+          },
+        ],
       });
       await service.createBinding({
         fridayChannelId: quietUuidChannelId,
@@ -1187,6 +1196,7 @@ describe('FRIDAY <-> Feishu IM bridge (backend full pipeline)', () => {
       await groupService.sendMessage({
         channelId: quietUuidChannelId,
         senderType: 'member',
+        agentId: 'eng-1',
         senderName: '工程 1 号',
         content: '@小明 这个方案麻烦确认下（未传 structured mentions）',
       });
@@ -1196,6 +1206,7 @@ describe('FRIDAY <-> Feishu IM bridge (backend full pipeline)', () => {
       await groupService.sendMessage({
         channelId: quietUuidChannelId,
         senderType: 'member',
+        agentId: 'eng-1',
         senderName: '工程 1 号',
         content: '@小明 这个方案麻烦确认下',
         mentions: ['user:global'],
@@ -1348,6 +1359,7 @@ describe('FRIDAY <-> Feishu IM bridge (backend full pipeline)', () => {
           senderType: 'member',
           nodeId: 'node-win',
           nodeName: 'DESKTOP-TAC2FP7',
+          agentId: 'shared-dev',
           taskId: 'feishu-cross-node',
           sessionId: 'sess-win-shared',
           senderName: 'Win 算法',
@@ -1363,6 +1375,7 @@ describe('FRIDAY <-> Feishu IM bridge (backend full pipeline)', () => {
         senderType: 'member',
         nodeId: 'node-win',
         nodeName: 'DESKTOP-TAC2FP7',
+        agentId: 'shared-dev',
         taskId: 'feishu-cross-node',
         sessionId: 'sess-win-shared',
         senderName: 'Win 算法',

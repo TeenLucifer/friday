@@ -33,10 +33,20 @@ export function isNodeOnline(
   return Boolean(node.isLocal || node.status === 'online');
 }
 
+export type MirroredNodeInput = {
+  id: string;
+  displayName?: string;
+  platform?: string;
+  status?: 'online' | 'offline';
+};
+
 export type NodesContextValue = {
   /** Permanent canonical peerId of the local machine (`selfPeerId` from `GET /api/nodes`). */
   selfPeerId: string;
   nodes: WorkbenchNodeInfo[];
+  /** Synced 2-hop / third-party nodes discovered from replicated tasks or agents (not directly paired in `nodes.json`). */
+  mirroredNodes?: WorkbenchNodeInfo[];
+  registerMirroredNodes?: (entries: readonly MirroredNodeInput[]) => void;
   onlineNodes: WorkbenchNodeInfo[];
   activeNodeId: string;
   activeNode: WorkbenchNodeInfo | null;
@@ -111,12 +121,18 @@ function areNodeListsEqual(left: WorkbenchNodeInfo[], right: WorkbenchNodeInfo[]
 export function NodesProvider({ children }: { children: ReactNode }) {
   const [selfPeerId, setSelfPeerId] = useState<string>('');
   const [nodes, setNodes] = useState<WorkbenchNodeInfo[]>([]);
+  const [mirroredNodesRaw, setMirroredNodesRaw] = useState<WorkbenchNodeInfo[]>([]);
   const [activeNodeId, setActiveNodeIdState] = useState<string>(readStoredActiveNodeId);
   const [isLoading, setIsLoading] = useState(true);
 
   const selfPeerIdRef = useRef(selfPeerId);
   const activeNodeIdRef = useRef(activeNodeId);
+  const mirroredNodesRef = useRef<WorkbenchNodeInfo[]>(mirroredNodesRaw);
   const lastRefreshAtRef = useRef(0);
+
+  useEffect(() => {
+    mirroredNodesRef.current = mirroredNodesRaw;
+  }, [mirroredNodesRaw]);
 
   useEffect(() => {
     selfPeerIdRef.current = selfPeerId;
@@ -150,7 +166,10 @@ export function NodesProvider({ children }: { children: ReactNode }) {
       setNodes((previous) => (areNodeListsEqual(previous, nextNodes) ? previous : nextNodes));
 
       const current = activeNodeIdRef.current.trim();
-      const matched = current ? nextNodes.find((node) => node.id === current) : undefined;
+      const matched = current
+        ? nextNodes.find((node) => node.id === current)
+          ?? mirroredNodesRef.current.find((node) => node.id === current)
+        : undefined;
       if (!matched && resolvedSelfPeerId) {
         activeNodeIdRef.current = resolvedSelfPeerId;
         setActiveNodeIdState(resolvedSelfPeerId);
@@ -264,14 +283,68 @@ export function NodesProvider({ children }: { children: ReactNode }) {
     return readApiJson<WorkbenchNodeProbeResult>(await api.nodes.test(input));
   }, []);
 
+  const registerMirroredNodes = useCallback((entries: readonly MirroredNodeInput[]) => {
+    if (!Array.isArray(entries) || entries.length === 0) return;
+    setMirroredNodesRaw((previous) => {
+      const byId = new Map<string, WorkbenchNodeInfo>();
+      for (const existing of previous) {
+        byId.set(existing.id, existing);
+      }
+      let mutated = false;
+      for (const entry of entries) {
+        const cleanId = entry.id?.trim();
+        if (!cleanId || isLocalNode(cleanId, selfPeerIdRef.current)) continue;
+        const prev = byId.get(cleanId);
+        const nextDisplayName = entry.displayName?.trim() || prev?.displayName || cleanId;
+        const nextPlatform = entry.platform?.trim() || prev?.platform;
+        const nextStatus: 'online' | 'offline' = entry.status ?? prev?.status ?? 'offline';
+        if (
+          prev
+          && prev.displayName === nextDisplayName
+          && prev.platform === nextPlatform
+          && prev.status === nextStatus
+        ) {
+          continue;
+        }
+        mutated = true;
+        byId.set(cleanId, {
+          id: cleanId,
+          peerId: cleanId,
+          displayName: nextDisplayName,
+          ...(nextPlatform ? { platform: nextPlatform } : {}),
+          status: nextStatus,
+          isLocal: false,
+        });
+      }
+      if (!mutated) return previous;
+      return [...byId.values()].sort((a, b) => a.id.localeCompare(b.id));
+    });
+  }, []);
+
+  const mirroredNodes = useMemo(() => {
+    const directIds = new Set<string>();
+    for (const node of nodes) {
+      if (node.id) directIds.add(node.id);
+      if (node.peerId) directIds.add(node.peerId);
+    }
+    return mirroredNodesRaw.filter(
+      (node) => !directIds.has(node.id) && !isLocalNode(node.id, selfPeerId),
+    );
+  }, [mirroredNodesRaw, nodes, selfPeerId]);
+
   const onlineNodes = useMemo(
     () => nodes.filter((node) => isNodeOnline(node)),
     [nodes],
   );
 
   const activeNode = useMemo(
-    () => nodes.find((node) => node.id === activeNodeId) ?? nodes.find((node) => node.isLocal) ?? nodes[0] ?? null,
-    [activeNodeId, nodes],
+    () =>
+      nodes.find((node) => node.id === activeNodeId)
+      ?? mirroredNodes.find((node) => node.id === activeNodeId)
+      ?? nodes.find((node) => node.isLocal)
+      ?? nodes[0]
+      ?? null,
+    [activeNodeId, mirroredNodes, nodes],
   );
 
   const isLocalNodeId = useCallback(
@@ -284,37 +357,46 @@ export function NodesProvider({ children }: { children: ReactNode }) {
       if (isLocalNode(nodeId, selfPeerId)) return false;
       const targetId = normalizePeerId(nodeId, selfPeerId);
       if (!targetId) return false;
-      const matched = nodes.find((node) => node.id === targetId || node.peerId === targetId);
+      const matched =
+        nodes.find((node) => node.id === targetId || node.peerId === targetId)
+        ?? mirroredNodes.find((node) => node.id === targetId || node.peerId === targetId);
       if (!matched) {
         // Unknown third-party relayed peerIds (not directly paired in `nodes`) are read-only offline by default.
         return !isLoading && nodes.length > 0;
       }
       return !isNodeOnline(matched);
     },
-    [isLoading, nodes, selfPeerId],
+    [isLoading, mirroredNodes, nodes, selfPeerId],
   );
 
   const getNodeLabel = useCallback(
     (nodeId?: string | null) => {
       const targetId = normalizePeerId(nodeId, selfPeerId);
-      const matched = nodes.find((node) => node.id === targetId || node.peerId === targetId);
+      const matched =
+        nodes.find((node) => node.id === targetId || node.peerId === targetId)
+        ?? mirroredNodes.find((node) => node.id === targetId || node.peerId === targetId);
       if (matched?.displayName?.trim()) return matched.displayName.trim();
       return isLocalNode(targetId, selfPeerId) ? '本机' : targetId;
     },
-    [nodes, selfPeerId],
+    [mirroredNodes, nodes, selfPeerId],
   );
 
   const getNodePlatform = useCallback(
     (nodeId?: string | null) => {
       const targetId = normalizePeerId(nodeId, selfPeerId);
-      return nodes.find((node) => node.id === targetId || node.peerId === targetId)?.platform;
+      return (
+        nodes.find((node) => node.id === targetId || node.peerId === targetId)?.platform
+        ?? mirroredNodes.find((node) => node.id === targetId || node.peerId === targetId)?.platform
+      );
     },
-    [nodes, selfPeerId],
+    [mirroredNodes, nodes, selfPeerId],
   );
 
   const value = useMemo<NodesContextValue>(() => ({
     selfPeerId,
     nodes,
+    mirroredNodes,
+    registerMirroredNodes,
     onlineNodes,
     activeNodeId,
     activeNode,
@@ -333,6 +415,8 @@ export function NodesProvider({ children }: { children: ReactNode }) {
   }), [
     selfPeerId,
     nodes,
+    mirroredNodes,
+    registerMirroredNodes,
     onlineNodes,
     activeNodeId,
     activeNode,
@@ -356,6 +440,8 @@ export function NodesProvider({ children }: { children: ReactNode }) {
 const FALLBACK_NODES_CONTEXT: NodesContextValue = {
   selfPeerId: '',
   nodes: [],
+  mirroredNodes: [],
+  registerMirroredNodes: () => undefined,
   onlineNodes: [],
   activeNodeId: '',
   activeNode: null,

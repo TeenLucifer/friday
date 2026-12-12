@@ -10,6 +10,14 @@ import { IS_PLATFORM, secretsMatch } from '@/shared/utils.js';
 
 import { userDb, appConfigDb } from '../database/index.js';
 
+import {
+  extractMcpActorTokenFromHeaders,
+  isMcpActorTokenString,
+  redactMcpActorTokens,
+  verifyMcpActorToken,
+  type McpActorIdentity,
+} from './mcp-actor-token.js';
+
 type AuthUserRecord = {
   id: number | bigint;
   username: string;
@@ -20,6 +28,8 @@ export type AuthenticatedRequest = Request & {
   user?: AuthUserRecord;
   isNodeAuth?: boolean;
   isLocalDispatch?: boolean;
+  isMcpEndpoint?: boolean;
+  mcpActor?: McpActorIdentity;
 };
 
 type AuthenticatedWebSocketIdentity = {
@@ -210,12 +220,42 @@ const generateToken = (user: Pick<AuthUserRecord, 'id' | 'username'>): string =>
   );
 };
 
-// JWT authentication middleware (also accepts valid X-Node-Token from a paired Hub proxy)
+function isMcpScopedRequest(req: AuthenticatedRequest): boolean {
+  if (req.isMcpEndpoint === true) return true;
+  const base = typeof req.baseUrl === 'string' ? req.baseUrl : '';
+  const orig = typeof req.originalUrl === 'string' ? req.originalUrl : '';
+  return base.startsWith('/mcp/') || base === '/mcp' || orig.startsWith('/mcp/') || orig === '/mcp';
+}
+
+function hasActorTokenOnRequest(req: Request): boolean {
+  if (typeof req.headers['x-friday-actor-token'] === 'string' && req.headers['x-friday-actor-token'].trim()) {
+    return true;
+  }
+  const authHeader = req.headers['authorization'];
+  if (typeof authHeader === 'string' && authHeader.trim().toLowerCase().startsWith('bearer ')) {
+    const token = authHeader.trim().slice('bearer '.length).trim();
+    if (isMcpActorTokenString(token)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// JWT authentication middleware (also accepts valid X-Node-Token from a paired Hub proxy).
+// Strictly rejects FRIDAY_ACTOR_TOKEN on non-MCP `/api/*` admin routes (domain scope isolation).
 const authenticateToken = async (
   req: AuthenticatedRequest,
   res: Response,
   next: NextFunction,
 ): Promise<void> => {
+  if (!isMcpScopedRequest(req) && hasActorTokenOnRequest(req)) {
+    res.status(403).json({
+      error: 'FRIDAY_ACTOR_TOKEN is strictly scoped to local /mcp/* endpoints and cannot access /api/* routes.',
+      code: 'ACTOR_TOKEN_SCOPE_FORBIDDEN',
+    });
+    return;
+  }
+
   const nodeHeader = typeof req.headers['x-node-token'] === 'string'
     ? req.headers['x-node-token'].trim()
     : '';
@@ -361,19 +401,62 @@ const authenticateWebSocket = (token: string | null | undefined): AuthenticatedW
     if (!(error instanceof jwt.TokenExpiredError)) {
       console.warn(
         'WebSocket token verification failed:',
-        error instanceof Error ? error.message : String(error),
+        redactMcpActorTokens(error instanceof Error ? error.message : String(error)),
       );
     }
     return null;
   }
 };
 
-// Allows either standard JWT auth or loopback requests carrying <data-dir>/local-dispatch-token.
+// Allows standard JWT auth, loopback `X-Dispatch-Token`, or (strictly on `/mcp/*`) verified `FRIDAY_ACTOR_TOKEN`.
 const authenticateTokenOrLocalDispatch = async (
   req: AuthenticatedRequest,
   res: Response,
   next: NextFunction,
 ): Promise<void> => {
+  const mcpScoped = isMcpScopedRequest(req);
+  const rawActorToken = extractMcpActorTokenFromHeaders(req.headers);
+  if (rawActorToken) {
+    if (!mcpScoped) {
+      res.status(403).json({
+        error: 'FRIDAY_ACTOR_TOKEN is strictly scoped to local /mcp/* endpoints and cannot access /api/* routes.',
+        code: 'ACTOR_TOKEN_SCOPE_FORBIDDEN',
+      });
+      return;
+    }
+    if (!isLoopbackAddress(req.socket?.remoteAddress ?? req.ip) || hasForwardedForHeader(req)) {
+      res.status(401).json({
+        error: 'FRIDAY_ACTOR_TOKEN is restricted to direct loopback MCP requests',
+        code: 'ACTOR_TOKEN_FORBIDDEN',
+      });
+      return;
+    }
+    const dispatchSecret = getOrCreateLocalDispatchToken();
+    const headerDispatchToken = typeof req.headers['x-dispatch-token'] === 'string'
+      ? req.headers['x-dispatch-token'].trim()
+      : '';
+    if (headerDispatchToken && !secretsMatch(headerDispatchToken, dispatchSecret)) {
+      res.status(401).json({
+        error: 'Invalid local dispatch token',
+        code: 'DISPATCH_TOKEN_INVALID',
+      });
+      return;
+    }
+    const verifiedActor = verifyMcpActorToken(rawActorToken, dispatchSecret);
+    if (!verifiedActor) {
+      res.status(401).json({
+        error: 'Invalid or tampered FRIDAY_ACTOR_TOKEN',
+        code: 'INVALID_ACTOR_TOKEN',
+      });
+      return;
+    }
+    req.mcpActor = verifiedActor;
+    req.user = resolveFirstDbUserFallback('mcp-actor');
+    req.isLocalDispatch = true;
+    next();
+    return;
+  }
+
   const headerToken = typeof req.headers['x-dispatch-token'] === 'string'
     ? req.headers['x-dispatch-token'].trim()
     : '';
