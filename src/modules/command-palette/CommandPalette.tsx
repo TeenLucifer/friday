@@ -112,12 +112,12 @@ function CommandPalette({
 
   return (
     <Dialog open={open} onOpenChange={setOpen}>
-      <DialogContent className="max-w-xl overflow-hidden p-0">
+      <DialogContent className="max-w-xl overflow-hidden rounded-2xl border border-[var(--surface-hairline)] bg-[var(--surface-sidebar)] p-0 shadow-2xl">
         <DialogTitle>{t('commandPalette.title')}</DialogTitle>
         <Command label={t('commandPalette.title')} onKeyDown={handleKeyDown}>
           {page && (
-            <div className="flex items-center gap-2 border-b px-3 py-2">
-              <span className="inline-flex items-center gap-1 rounded-md bg-accent px-2 py-0.5 text-xs font-medium text-accent-foreground">
+            <div className="flex items-center gap-2 border-b border-[var(--surface-hairline)] px-3 py-2">
+              <span className="inline-flex items-center gap-1 rounded-md bg-[var(--surface-active)] px-2 py-0.5 text-xs font-medium text-foreground">
                 {t(`commandPalette.pages.${page}`)}
                 <button
                   type="button"

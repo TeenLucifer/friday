@@ -1264,9 +1264,10 @@ test('renders wide-screen chatroom layout: full-width message canvas with left a
   assert.ok(ownerCard.className.includes('justify-start'));
   assert.equal(userCard.getAttribute('data-bubble-align'), 'right');
   assert.ok(userCard.className.includes('justify-end'));
-  // v3.4.0 desktop minimal IM: user's own right-aligned bubble omits avatar & name clutter, using solid blue fill.
-  assert.equal(userCard.querySelector('[data-avatar-kind="user-pikachu"]'), null);
-  assert.ok(screen.getByTestId('group-message-bubble-uid-401').className.includes('bg-[#2563EB]'));
+  // v3.4.1 desktop IM: user's right-aligned bubble restores YES Pikachu avatar + soft translucent primary tint.
+  assert.ok(userCard.querySelector('[data-avatar-kind="user-pikachu"]'));
+  assert.ok(screen.getByTestId('group-message-bubble-uid-401').className.includes('bg-primary/15'));
+  assert.ok(screen.getByTestId('group-message-bubble-uid-401').className.includes('border-primary/25'));
   assert.equal(systemCard.getAttribute('data-bubble-align'), 'center');
   assert.ok(systemCard.className.includes('justify-center'));
 });
@@ -2651,8 +2652,8 @@ test('renders crisp frameless Master Ball SVG emblem for the main group channel 
   assert.ok(groupMosaics.length >= 2);
   assert.ok(groupMosaics[0].className.includes('h-9 w-9'));
   assert.ok(groupMosaics[1].className.includes('h-[26px] w-[26px]'));
-  // v3.4.0 minimal desktop: perched composer nameplate & corner brackets are removed; typing indicator lives in header.
-  assert.equal(screen.queryByTestId('chat-composer-nameplate'), null);
+  // v3.4.1: perched composer nameplate surfaces busy status with PixelBusyMatrix while corner brackets stay removed.
+  assert.ok(screen.getByTestId('chat-composer-nameplate'));
   assert.equal(document.querySelectorAll('[data-composer-corner]').length, 0);
   assert.ok(screen.getByTestId('group-chat-typing-indicator'));
   assert.ok(screen.getByRole('button', { name: '发送消息' }).className.includes('rounded-full'));
@@ -2788,21 +2789,21 @@ test('formats user-DM, Friday-DM, and true 2-Agent DM cleanly and displays live 
   assert.ok(twoAgentRow.textContent?.includes('主线 ↔ 训练'));
   assert.ok(twoAgentRow.textContent?.includes('旁观'));
 
-  // 3. In main group, live typing/busy status is surfaced cleanly in the top header subtitle (zero perched composer nameplate).
-  assert.equal(screen.queryByTestId('chat-composer-nameplate'), null);
+  // 3. In main group, live typing/busy status pops out on the perched composer nameplate.
+  assert.ok(screen.getByTestId('chat-composer-nameplate'));
   const groupTyping = await screen.findByTestId('group-chat-typing-indicator');
   assert.equal(screen.getAllByTestId('group-chat-typing-indicator').length, 1);
   assert.ok(groupTyping.textContent?.includes('星期五-high 正在输入…'));
 
-  // 4. Switching into 1-on-1 DM with busy peer surfaces "对方正在输入…" in the header subtitle.
+  // 4. Switching into 1-on-1 DM with busy peer perches the agent sprite + live busy status on the composer nameplate.
   fireEvent.click(userDmRow);
   await waitFor(() => {
     assert.equal(screen.getByTestId('chat-active-channel-title').textContent, '星期五 · high');
   });
-  assert.equal(screen.queryByTestId('chat-composer-nameplate'), null);
+  assert.equal(screen.getByTestId('chat-composer-nameplate').getAttribute('data-nameplate-mode'), 'single');
   const dmTyping = await screen.findByTestId('group-chat-typing-indicator');
   assert.equal(screen.getAllByTestId('group-chat-typing-indicator').length, 1);
-  assert.ok(dmTyping.textContent?.includes('对方正在输入…'));
+  assert.ok(dmTyping.textContent?.includes('对方正在'));
 });
 
 test('keeps unified Arceus (#493) avatar across all _friday sessions while preserving session-level names, frameless Pikachu avatar, and DM -> CLI terminal jump', async () => {
@@ -2957,10 +2958,11 @@ test('keeps unified Arceus (#493) avatar across all _friday sessions while prese
     String(fridayHighPokemon.id),
   );
 
-  // User's own message renders pure right-aligned solid blue bubble without user avatar clutter.
+  // User's own message renders soft translucent primary bubble + YES Pikachu avatar on right.
   const userCard = screen.getByTestId('group-message-uid-902');
-  assert.equal(userCard.querySelector('[data-avatar-kind="user-pikachu"]'), null);
-  assert.ok(screen.getByTestId('group-message-bubble-uid-902').className.includes('bg-[#2563EB]'));
+  assert.ok(userCard.querySelector('[data-avatar-kind="user-pikachu"]'));
+  assert.ok(screen.getByTestId('group-message-bubble-uid-902').className.includes('bg-primary/15'));
+  assert.ok(screen.getByTestId('group-message-bubble-uid-902').className.includes('border-primary/25'));
 
   // Clicking bubble avatar in DM opens that exact Agent CLI terminal instead of starting a DM!
   assert.equal(Boolean(within(ownerCard).queryByTestId('group-message-avatar-dm-uid-901')), false);
@@ -2973,31 +2975,28 @@ test('keeps unified Arceus (#493) avatar across all _friday sessions while prese
     'local',
   ]);
 
-  // Clicking "打开终端" inside the DM header `⋯` menu also opens that exact Agent CLI terminal!
+  // Clicking "打开终端" inside the unified DM right sidebar `详情` tab (opened via `⋯`) also opens that exact Agent CLI terminal!
   fireEvent.click(screen.getByTestId('chat-header-more-menu-trigger'));
   fireEvent.click(screen.getByTestId('chat-header-open-terminal'));
   assert.equal(mockOpenTaskSession.mock.calls.length, 2);
   assert.equal(mockOpenTaskSession.mock.calls[1]?.[0]?.id, 'f-high');
   assert.equal(mockOpenTaskSession.mock.calls[1]?.[2], '_friday');
 
-  // DM header folds lower-frequency personal quick actions (个人目录 / AGENTS.md / memory) into the compact `…` menu
+  // DM right sidebar `详情` tab hosts personal quick actions (个人目录 / AGENTS.md / memory)
   // and no longer mounts project-scoped TaskContextQuickActions!
   assert.equal(Boolean(screen.queryByTestId('task-context-quick-actions')), false);
-  fireEvent.click(screen.getByTestId('chat-header-more-menu-trigger'));
   let quickActions = screen.getByTestId('agent-context-quick-actions');
-  fireEvent.click(within(quickActions).getByRole('menuitem', { name: '个人目录' }));
-  // v3.1.0 P1-8: DM 个人目录 opens right-hand Files drawer instead of legacy left floating drawer.
+  fireEvent.click(within(quickActions).getByRole('button', { name: '个人目录' }));
+  // v3.1.0 P1-8: DM 个人目录 opens right-hand Files tab inside the unified right sidebar instead of legacy left floating drawer.
   assert.equal(
     screen.getByTestId('chat-files-panel').getAttribute('data-active-root-path'),
     '/workbench/tasks/_friday',
   );
-  fireEvent.click(screen.getByTestId('chat-header-more-menu-trigger'));
+  fireEvent.click(screen.getByTestId('group-chat-right-tab-info'));
   quickActions = screen.getByTestId('agent-context-quick-actions');
-  fireEvent.click(within(quickActions).getByRole('menuitem', { name: 'AGENTS.md' }));
+  fireEvent.click(within(quickActions).getByRole('button', { name: 'AGENTS.md' }));
   assert.equal(mockOpenTaskFile.mock.calls.at(-1)?.[0], '/workbench/tasks/_friday/AGENTS.md');
-  fireEvent.click(screen.getByTestId('chat-header-more-menu-trigger'));
-  quickActions = screen.getByTestId('agent-context-quick-actions');
-  fireEvent.click(within(quickActions).getByRole('menuitem', { name: 'memory' }));
+  fireEvent.click(within(quickActions).getByRole('button', { name: 'memory' }));
   assert.equal(mockOpenTaskFile.mock.calls.at(-1)?.[0], '/workbench/tasks/_friday/memory.md');
 
   // Inline rename from the DM header updates via renameSession + syncSessionTabTitle!
@@ -5030,7 +5029,8 @@ test('PokemonAvatarPickerModal supports project mode (non-Pokémon pixel emblem 
 
   const modal = screen.getByTestId('pokemon-avatar-picker-modal');
   const badgesSection = within(modal).getByTestId('pokemon-picker-badges-section');
-  assert.ok(badgesSection.textContent?.includes('关都道馆徽章'));
+  assert.equal(within(badgesSection).getByTestId('pokemon-picker-region-kanto').getAttribute('aria-selected'), 'true');
+  assert.equal(badgesSection.textContent?.includes('关都道馆徽章'), false);
   assert.equal(within(modal).getByTestId('pokemon-picker-badge-thunder').getAttribute('aria-pressed'), 'true');
   // Project mode no longer exposes the 1,025 Pokédex grid or random Pokémon button.
   assert.equal(Boolean(within(modal).queryByTestId('pokemon-picker-grid')), false);
@@ -6725,52 +6725,48 @@ test('separates people vs projects in chat headers: DM shows personal workspaceD
   assert.equal(screen.getByTestId('chat-active-channel-title').textContent, '宠物项圈PM');
   fireEvent.click(await screen.findByTestId('chat-header-more-menu-trigger'));
   let personalActions = await screen.findByTestId('agent-context-quick-actions');
-  assert.equal(Boolean(within(personalActions).queryByRole('menuitem', { name: 'README' })), false);
-  assert.equal(Boolean(within(personalActions).queryByRole('menuitem', { name: '任务目录' })), false);
+  assert.equal(Boolean(within(personalActions).queryByRole('button', { name: 'README' })), false);
+  assert.equal(Boolean(within(personalActions).queryByRole('button', { name: '任务目录' })), false);
 
-  fireEvent.click(within(personalActions).getByRole('menuitem', { name: '个人目录' }));
+  fireEvent.click(within(personalActions).getByRole('button', { name: '个人目录' }));
   assert.equal(
     screen.getByTestId('chat-files-panel').getAttribute('data-active-root-path'),
     '/workbench/agents/pet-collar-pm',
   );
-  fireEvent.click(screen.getByTestId('chat-header-more-menu-trigger'));
+  fireEvent.click(screen.getByTestId('group-chat-right-tab-info'));
   personalActions = screen.getByTestId('agent-context-quick-actions');
-  fireEvent.click(within(personalActions).getByRole('menuitem', { name: 'AGENTS.md' }));
+  fireEvent.click(within(personalActions).getByRole('button', { name: 'AGENTS.md' }));
   assert.deepEqual(mockOpenTaskFile.mock.calls.at(-1), ['/workbench/agents/pet-collar-pm/AGENTS.md', 'local']);
-  fireEvent.click(screen.getByTestId('chat-header-more-menu-trigger'));
-  personalActions = screen.getByTestId('agent-context-quick-actions');
-  fireEvent.click(within(personalActions).getByRole('menuitem', { name: 'memory' }));
+  fireEvent.click(within(personalActions).getByRole('button', { name: 'memory' }));
   assert.deepEqual(mockOpenTaskFile.mock.calls.at(-1), ['/workbench/agents/pet-collar-pm/memory.md', 'local']);
 
-  // 2. Remote Win DM: opens right-hand Files drawer on `D:/workbench/agents/win-dev-1` and forwards `node-win` to openTaskFile!
+  // 2. Remote Win DM: opens right-hand Files tab on `D:/workbench/agents/win-dev-1` and forwards `node-win` to openTaskFile!
   fireEvent.click(screen.getByTestId(`chat-channel-item-${winDmId}`));
   fireEvent.click(await screen.findByTestId('chat-header-more-menu-trigger'));
   let winActions = await screen.findByTestId('agent-context-quick-actions');
-  fireEvent.click(within(winActions).getByRole('menuitem', { name: '个人目录' }));
+  fireEvent.click(within(winActions).getByRole('button', { name: '个人目录' }));
   assert.equal(
     screen.getByTestId('chat-files-panel').getAttribute('data-active-root-path'),
     'D:/workbench/agents/win-dev-1',
   );
-  fireEvent.click(screen.getByTestId('chat-header-more-menu-trigger'));
+  fireEvent.click(screen.getByTestId('group-chat-right-tab-info'));
   winActions = screen.getByTestId('agent-context-quick-actions');
-  fireEvent.click(within(winActions).getByRole('menuitem', { name: 'AGENTS.md' }));
+  fireEvent.click(within(winActions).getByRole('button', { name: 'AGENTS.md' }));
   assert.deepEqual(mockOpenTaskFile.mock.calls.at(-1), ['D:/workbench/agents/win-dev-1/AGENTS.md', 'node-win']);
-  fireEvent.click(screen.getByTestId('chat-header-more-menu-trigger'));
-  winActions = screen.getByTestId('agent-context-quick-actions');
-  fireEvent.click(within(winActions).getByRole('menuitem', { name: 'memory' }));
+  fireEvent.click(within(winActions).getByRole('button', { name: 'memory' }));
   assert.deepEqual(mockOpenTaskFile.mock.calls.at(-1), ['D:/workbench/agents/win-dev-1/memory.md', 'node-win']);
 
-  // 3. Orphan DM without workspaceDir gracefully hides personal actions inside `⋯` menu without crashing.
+  // 3. Orphan DM without workspaceDir gracefully hides personal actions inside right sidebar without crashing.
   fireEvent.click(screen.getByTestId(`chat-channel-item-${orphanDmId}`));
   assert.equal(Boolean(screen.queryByTestId('agent-context-quick-actions')), false);
   assert.equal(Boolean(screen.queryByTestId('task-context-quick-actions')), false);
 
-  // 4. Project Group opens right Files tab via borderless `📁` icon, where TaskContextQuickActions (`mode="project"`)
+  // 4. Project Group switches to right Files tab inside the unified right sidebar, where TaskContextQuickActions (`mode="project"`)
   //    shows repo pill (`claudecodeui`), `+` 关联目录, `项目目录`, and HIDES redundant `README` / `AGENTS.md` / `memory` / `任务目录`!
   fireEvent.click(screen.getByTestId(`chat-channel-item-${projectGroupId}`));
   assert.equal(Boolean(screen.queryByTestId('agent-context-quick-actions')), false);
-  fireEvent.click(screen.getByTestId('chat-header-files-button'));
   const membersAside = await screen.findByTestId('group-chat-members-sidebar');
+  fireEvent.click(within(membersAside).getByTestId('group-chat-right-tab-files'));
   assert.equal(membersAside.getAttribute('data-active-tab'), 'files');
   const projectActions = within(membersAside).getByTestId('task-context-quick-actions');
   assert.ok(within(projectActions).getByRole('button', { name: /claudecodeui/ }));
@@ -6797,7 +6793,7 @@ test('separates people vs projects in chat headers: DM shows personal workspaceD
   fireEvent.click(petMemberRowBtn);
   assert.deepEqual(mockOpenTaskSession.mock.calls.at(-1), [
     { provider: 'claude', id: 'sess-pet-pm', label: '宠物项圈PM' },
-    'claudecodeui',
+    '/workbench/agents/pet-collar-pm',
     'friday-group-chat',
     'local',
   ]);
@@ -7014,7 +7010,8 @@ test('Mac client switched to WIN view explicitly passes local nodeId when openin
     'local',
   ]);
 
-  fireEvent.click(screen.getByTestId('chat-header-files-button'));
+  const filesTabBtn = await screen.findByTestId('group-chat-right-tab-files');
+  fireEvent.click(filesTabBtn);
   const projectActions = await screen.findByTestId('task-context-quick-actions');
   fireEvent.click(within(projectActions).getByRole('button', { name: '项目目录' }));
   assert.equal(
@@ -7882,9 +7879,9 @@ test('global immutable project:<uuid> channel resolves projectNodeId/projectId m
     expectedLegacyBadge,
   );
 
-  // Clicking topbar `📁` icon opens right-hand Files tab and hosts TaskContextQuickActions cleanly.
-  fireEvent.click(screen.getByTestId('chat-header-files-button'));
+  // Switching to right-hand Files tab inside the unified right sidebar hosts TaskContextQuickActions cleanly.
   const rightAside = await screen.findByTestId('group-chat-members-sidebar');
+  fireEvent.click(within(rightAside).getByTestId('group-chat-right-tab-files'));
   assert.equal(rightAside.getAttribute('data-active-tab'), 'files');
   const projectActions = within(rightAside).getByTestId('task-context-quick-actions');
   const toggleCallsBefore = mockToggleRepoDrawer.mock.calls.length;
@@ -8302,7 +8299,8 @@ test('PokemonAvatarPickerModal always displays the full 1,025 Pokédex without b
   assert.equal(Boolean(within(modal).queryByTestId('pokemon-picker-form-filter')), false);
   assert.equal(Boolean(within(modal).queryByTestId('pokemon-picker-filter-base')), false);
   assert.equal(Boolean(within(modal).queryByTestId('pokemon-picker-filter-all')), false);
-  assert.ok(modal.textContent?.includes('1025 DEX'));
+  assert.equal(modal.textContent?.includes('1025 DEX'), false);
+  assert.ok(modal.innerHTML.includes('h-[min(560px,82vh)]'));
   assert.equal(Boolean(within(modal).queryByTestId('pokemon-picker-random')), false);
 
   // Full Pokédex entries (both starters #1/#7 and evolved forms like Charizard #6) are shown directly.

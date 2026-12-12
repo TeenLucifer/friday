@@ -347,8 +347,14 @@ describe('MobileMessageBubble', () => {
     );
     assert.equal(screen.queryByTestId('mobile-message-sender-m-a'), null);
 
-    // Self bubble has solid blue bg, zero avatar, zero sender name
-    const selfMsg = makeMessage({ msgUid: 'm-self', senderType: 'user', senderName: '黄皮耗子' });
+    // Self bubble uses soft translucent primary surface (no harsh solid #2563EB), zero avatar, zero sender name
+    const selfMsg = makeMessage({
+      msgUid: 'm-self',
+      senderType: 'user',
+      senderName: '黄皮耗子',
+      content: '@阿尔宙斯 请看下 `README.md`',
+      artifacts: ['/Users/wangjintao/workbench/tasks/task-management/README.md'],
+    });
     rerender(
       <MobileMessageBubble
         message={selfMsg}
@@ -359,7 +365,15 @@ describe('MobileMessageBubble', () => {
     );
     assert.equal(screen.queryByTestId('mobile-message-avatar-m-self'), null);
     assert.equal(screen.queryByTestId('mobile-message-sender-m-self'), null);
-    assert.ok(screen.getByTestId('mobile-message-bubble-m-self').className.includes('bg-[#2563EB]'));
+    const selfBubble = screen.getByTestId('mobile-message-bubble-m-self');
+    assert.ok(selfBubble.className.includes('border-primary/25'));
+    assert.ok(selfBubble.className.includes('bg-primary/15'));
+    assert.ok(selfBubble.className.includes('text-foreground'));
+    assert.equal(selfBubble.className.includes('bg-[#2563EB]'), false);
+    assert.equal(selfBubble.className.includes('text-white'), false);
+    const selfFileCard = screen.getByTestId('mobile-bubble-file-m-self');
+    assert.ok(selfFileCard.className.includes('text-foreground'));
+    assert.equal(selfFileCard.className.includes('text-white'), false);
   });
 
   test('M-P1-4 & M-P0-1: long-press pill uses w-max whitespace-nowrap, cancels on >10px drag, suppresses trailing click, and resolves agentId on @TA', () => {
@@ -640,6 +654,15 @@ describe('MobileComposer', () => {
 
     // >= 16px font size prevents iOS Safari zoom
     assert.ok(input.className.includes('text-[16px]'));
+    // v3.4.1: Image upload button sits on the RIGHT of the textarea (flush left writing edge)
+    const imageBtn = screen.getByTestId('mobile-composer-image-btn');
+    assert.ok(
+      Boolean(input.compareDocumentPosition(imageBtn) & Node.DOCUMENT_POSITION_FOLLOWING),
+      'mobile-composer-image-btn must follow mobile-composer-input so textarea aligns flush left',
+    );
+    // Resting bottom safe-area blends cleanly with max(10px, env(safe-area-inset-bottom))
+    const composerRoot = screen.getByTestId('mobile-composer');
+    assert.ok(composerRoot.style.paddingBottom.includes('max(10px, env(safe-area-inset-bottom))'));
     // Send button hidden when empty
     assert.equal(screen.queryByTestId('mobile-composer-send-btn'), null);
 

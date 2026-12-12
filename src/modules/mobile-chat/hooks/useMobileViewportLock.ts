@@ -3,8 +3,10 @@ import type { CSSProperties } from 'react';
 
 const KEYBOARD_OPEN_DELTA_PX = 100;
 
+const SAFE_BOTTOM_RESTING = 'max(10px, env(safe-area-inset-bottom))';
+
 export type MobileViewportLockState = {
-  /** Fixed root container style synced to `visualViewport.offsetTop` & `visualViewport.height` (or `100dvh` fallback). */
+  /** Fixed root container style: full-bleed (`top/right/bottom/left: 0; height: auto`) at rest, synced to `visualViewport` only while keyboard is open. */
   containerStyle: CSSProperties;
   /** True when the virtual keyboard shrinks `visualViewport.height` by more than 100px vs `window.innerHeight`. */
   keyboardOpen: boolean;
@@ -116,7 +118,7 @@ export function useMobileViewportLock(): MobileViewportLockState {
     root.style.setProperty('--friday-mobile-keyboard-open', metrics.keyboardOpen ? '1' : '0');
     root.style.setProperty(
       '--friday-mobile-safe-bottom',
-      metrics.keyboardOpen ? '0px' : 'max(8px, env(safe-area-inset-bottom))',
+      metrics.keyboardOpen ? '0px' : SAFE_BOTTOM_RESTING,
     );
     return () => {
       root.style.removeProperty('--friday-mobile-keyboard-open');
@@ -125,18 +127,33 @@ export function useMobileViewportLock(): MobileViewportLockState {
   }, [metrics.keyboardOpen]);
 
   const containerStyle = useMemo<CSSProperties>(() => {
-    const base: CSSProperties & Record<string, string | number> = {
+    if (metrics.keyboardOpen) {
+      const openStyle: CSSProperties & Record<string, string | number> = {
+        position: 'fixed',
+        left: 0,
+        right: 0,
+        top: `${metrics.top}px`,
+        bottom: 'auto',
+        height: metrics.height !== null ? `${metrics.height}px` : '100dvh',
+        '--friday-mobile-safe-bottom': '0px',
+        '--friday-mobile-keyboard-open': '1',
+      };
+      return openStyle;
+    }
+
+    // At rest (keyboard closed), anchor all four edges with `height: auto` so iOS standalone PWA
+    // extends cleanly behind the home indicator without locking to a shorter visualViewport height.
+    const restingStyle: CSSProperties & Record<string, string | number> = {
       position: 'fixed',
-      left: 0,
+      top: 0,
       right: 0,
-      top: `${metrics.top}px`,
-      height: metrics.height !== null ? `${metrics.height}px` : '100dvh',
-      '--friday-mobile-safe-bottom': metrics.keyboardOpen
-        ? '0px'
-        : 'max(8px, env(safe-area-inset-bottom))',
-      '--friday-mobile-keyboard-open': metrics.keyboardOpen ? '1' : '0',
+      bottom: 0,
+      left: 0,
+      height: 'auto',
+      '--friday-mobile-safe-bottom': SAFE_BOTTOM_RESTING,
+      '--friday-mobile-keyboard-open': '0',
     };
-    return base;
+    return restingStyle;
   }, [metrics.height, metrics.keyboardOpen, metrics.top]);
 
   return {

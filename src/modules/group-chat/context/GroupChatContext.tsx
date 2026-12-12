@@ -79,8 +79,8 @@ export const GROUP_MAIN_CHANNEL_ID = 'group' as const;
 export const GROUP_CHAT_DRAFTS_STORAGE_KEY = 'friday.v3.groupChat.drafts';
 export const GROUP_CHAT_ACTIVE_CHANNEL_STORAGE_KEY = 'friday.v3.groupChat.activeChannelId';
 
-const MAX_ACTIVE_TOASTS = 4;
-const TOAST_AUTO_DISMISS_MS = 8_000;
+const MAX_ACTIVE_TOASTS = 2;
+const TOAST_AUTO_DISMISS_MS = 4_500;
 const PAGE_SIZE = 20;
 const MAX_RECONNECT_GAP_PAGES = 5;
 const MAX_CACHED_MESSAGES_ON_SWITCH = PAGE_SIZE;
@@ -333,6 +333,8 @@ export type GroupChatContextValue = {
   markRead: (lastReadSortKey?: string, channelId?: string) => Promise<void>;
   resumeAutoWakeup: (channelId: string) => Promise<GroupChannelSummary | null>;
   dismissNotification: (id: string) => void;
+  pauseNotificationTimer?: (id: string) => void;
+  resumeNotificationTimer?: (id: string) => void;
   /** Latest pending request to open the right-hand chat Files drawer (used by channel menu, member menu, and detail drawer). */
   pendingFilesDrawerRequest?: ChatFilesDrawerRequest | null;
   requestChatFilesDrawer?: (request: Omit<ChatFilesDrawerRequest, 'requestId'>) => void;
@@ -1020,6 +1022,7 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
   const [connectionStatus, setConnectionStatus] = useState<GroupSocketStatus>('connecting');
   // Active foreground Toast alerts emitted when the server targets the visible browser.
   const [notifications, setNotifications] = useState<GroupNotification[]>([]);
+  const notificationsRef = useRef<GroupNotification[]>([]);
   // Real-time local + remote online/idle session members.
   const [members, setMembers] = useState<GroupMemberRecord[]>([]);
   // Live session busy set from SessionProtectionContext for 0ms busy overlay across chat surfaces.
@@ -1114,26 +1117,110 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
       clearTimeout(timer);
       toastTimersRef.current.delete(id);
     }
-    setNotifications((prev) => prev.filter((item) => item.id !== id));
+    const prev = notificationsRef.current;
+    const next = prev.filter((item) => item.id !== id);
+    if (next.length !== prev.length) {
+      notificationsRef.current = next;
+      setNotifications(next);
+    }
   }, []);
+
+  const clearChannelNotifications = useCallback((channelId: string) => {
+    const normalized = channelId.trim();
+    if (!normalized) return;
+    const prev = notificationsRef.current;
+    const removedIds: string[] = [];
+    const next: GroupNotification[] = [];
+    for (const item of prev) {
+      if (item.channelId === normalized) {
+        removedIds.push(item.id);
+      } else {
+        next.push(item);
+      }
+    }
+    if (removedIds.length === 0) return;
+    for (const removedId of removedIds) {
+      const timer = toastTimersRef.current.get(removedId);
+      if (timer) {
+        clearTimeout(timer);
+        toastTimersRef.current.delete(removedId);
+      }
+    }
+    notificationsRef.current = next;
+    setNotifications(next);
+  }, []);
+
+  const scheduleNotificationDismiss = useCallback((id: string) => {
+    const existingTimer = toastTimersRef.current.get(id);
+    if (existingTimer) clearTimeout(existingTimer);
+    const timer = setTimeout(() => {
+      toastTimersRef.current.delete(id);
+      const prev = notificationsRef.current;
+      const next = prev.filter((item) => item.id !== id);
+      if (next.length !== prev.length) {
+        notificationsRef.current = next;
+        setNotifications(next);
+      }
+    }, TOAST_AUTO_DISMISS_MS);
+    toastTimersRef.current.set(id, timer);
+  }, []);
+
+  const pauseNotificationTimer = useCallback((id: string) => {
+    const timer = toastTimersRef.current.get(id);
+    if (timer) {
+      clearTimeout(timer);
+      toastTimersRef.current.delete(id);
+    }
+  }, []);
+
+  const resumeNotificationTimer = useCallback((id: string) => {
+    if (!notificationsRef.current.some((item) => item.id === id)) return;
+    scheduleNotificationDismiss(id);
+  }, [scheduleNotificationDismiss]);
 
   const clearSendNotice = useCallback(() => {
     setSendNotice(null);
   }, []);
 
   const pushNotification = useCallback((notification: GroupNotification) => {
-    setNotifications((prev) => {
-      const filtered = prev.filter((item) => item.id !== notification.id && item.msgUid !== notification.msgUid);
-      return [...filtered, notification].slice(-MAX_ACTIVE_TOASTS);
-    });
-    const existingTimer = toastTimersRef.current.get(notification.id);
-    if (existingTimer) clearTimeout(existingTimer);
-    const timer = setTimeout(() => {
-      toastTimersRef.current.delete(notification.id);
-      setNotifications((prev) => prev.filter((item) => item.id !== notification.id));
-    }, TOAST_AUTO_DISMISS_MS);
-    toastTimersRef.current.set(notification.id, timer);
-  }, []);
+    const prev = notificationsRef.current;
+    const removedIds: string[] = [];
+    const merged: GroupNotification[] = [];
+    for (const item of prev) {
+      // Deduplicate & merge rapid consecutive notifications from the same channel into the latest one.
+      if (
+        item.id === notification.id
+        || item.msgUid === notification.msgUid
+        || item.channelId === notification.channelId
+      ) {
+        removedIds.push(item.id);
+        continue;
+      }
+      merged.push(item);
+    }
+    const combined = [...merged, notification];
+    let next = combined;
+    if (combined.length > MAX_ACTIVE_TOASTS) {
+      const evicted = combined.slice(0, combined.length - MAX_ACTIVE_TOASTS);
+      for (const item of evicted) {
+        removedIds.push(item.id);
+      }
+      next = combined.slice(-MAX_ACTIVE_TOASTS);
+    }
+
+    // Perform all timer cleanup strictly outside React state updaters, BEFORE registering the new timer.
+    for (const oldId of removedIds) {
+      const oldTimer = toastTimersRef.current.get(oldId);
+      if (oldTimer) {
+        clearTimeout(oldTimer);
+        toastTimersRef.current.delete(oldId);
+      }
+    }
+
+    notificationsRef.current = next;
+    setNotifications(next);
+    scheduleNotificationDismiss(notification.id);
+  }, [scheduleNotificationDismiss]);
 
   useEffect(() => {
     if (typeof subscribeAgentsSnapshot !== 'function') return undefined;
@@ -1525,6 +1612,7 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
       pendingRestoredChannelIdRef.current = null;
       activeChannelIdRef.current = normalized;
       setActiveChannelId(normalized);
+      clearChannelNotifications(normalized);
       writePersistedActiveChannelId(normalized);
       setError(null);
       setSendNotice((prev) => (prev && prev.channelId !== normalized ? null : prev));
@@ -1535,7 +1623,7 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
         void refreshChannels();
       }
     },
-    [refreshChannels, refreshMessages, setChannelHidden, trimOversizedChannelCache],
+    [clearChannelNotifications, refreshChannels, refreshMessages, setChannelHidden, trimOversizedChannelCache],
   );
 
   const registerOpenGroupChatPanel = useCallback((handler: () => void) => {
@@ -1554,12 +1642,17 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
   const setPanelActive = useCallback((active: boolean) => {
     isOpenRef.current = active;
     setIsOpen(active);
-  }, []);
+    if (active) {
+      clearChannelNotifications(activeChannelIdRef.current);
+    }
+  }, [clearChannelNotifications]);
 
   const openGroupChat = useCallback(
     (channelId?: string) => {
       if (channelId?.trim()) {
         selectChannel(channelId);
+      } else {
+        clearChannelNotifications(activeChannelIdRef.current);
       }
       isOpenRef.current = true;
       if (openPanelHandlerRef.current) {
@@ -1571,7 +1664,7 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
       pendingAutoOpenRef.current = true;
       setIsOpen(true);
     },
-    [selectChannel],
+    [clearChannelNotifications, selectChannel],
   );
 
   useEffect(() => {
@@ -2528,9 +2621,11 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
             const notifChannelId = frame.channelId?.trim()
               || frame.notification.channelId?.trim()
               || GROUP_MAIN_CHANNEL_ID;
-            // Suppress redundant in-page Toast only when the user is viewing this exact channel in a focused browser.
+            // Suppress redundant in-page Toast whenever the page is visible and the user is viewing this exact channel
+            // (even if the browser window temporarily lost OS focus while switching desktops or taking screenshots).
+            const pageVisible = typeof document === 'undefined' || document.visibilityState === 'visible';
             const viewingThisChannel = isOpenRef.current
-              && computeBrowserVisibility(windowFocusedRef.current) === 'visible'
+              && pageVisible
               && activeChannelIdRef.current === notifChannelId;
             if (!viewingThisChannel) {
               pushNotification({
@@ -2561,6 +2656,9 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
 
     const handleVisibilityChange = () => {
       reportVisibility(wsRef.current);
+      if (typeof document !== 'undefined' && document.visibilityState === 'visible' && isOpenRef.current) {
+        clearChannelNotifications(activeChannelIdRef.current);
+      }
     };
 
     const handleWindowFocus = () => {
@@ -2625,7 +2723,7 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
       activeToastTimers.clear();
       setConnectionStatus('connecting');
     };
-  }, [applySyncedDomains, catchUpSyncChanges, hasAuthenticatedUser, isAuthLoading, pushNotification, refreshAgentAvatars, refreshChannels, refreshMembers, refreshMessages, reportVisibility, scheduleSilentSyncRefresh, token]);
+  }, [applySyncedDomains, catchUpSyncChanges, clearChannelNotifications, hasAuthenticatedUser, isAuthLoading, pushNotification, refreshAgentAvatars, refreshChannels, refreshMembers, refreshMessages, reportVisibility, scheduleSilentSyncRefresh, token]);
 
   const effectiveMemberNodes = useMemo(
     () => mergeChatNodeStatuses(memberNodes, nodesContext?.nodes),
@@ -2931,6 +3029,8 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
       markRead,
       resumeAutoWakeup,
       dismissNotification,
+      pauseNotificationTimer,
+      resumeNotificationTimer,
       pendingFilesDrawerRequest,
       requestChatFilesDrawer,
       clearChatFilesDrawerRequest,
@@ -2953,6 +3053,8 @@ export function GroupChatProvider({ children }: { children: ReactNode }) {
       clearSendNotice,
       connectionStatus,
       dismissNotification,
+      pauseNotificationTimer,
+      resumeNotificationTimer,
       error,
       exitHistoryBrowse,
       hasMore,

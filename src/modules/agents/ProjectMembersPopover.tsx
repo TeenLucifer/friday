@@ -187,9 +187,9 @@ export default function ProjectMembersPopover({
       role="dialog"
       aria-label={`管理「${projectTitle}」项目成员`}
       onClick={(event) => event.stopPropagation()}
-      className="absolute left-1 right-1 top-full z-40 mt-1 overflow-hidden rounded-lg border border-border/80 bg-popover/95 shadow-xl backdrop-blur-md"
+      className="absolute left-1 right-1 top-full z-40 mt-1 overflow-hidden rounded-xl border border-[var(--surface-hairline)] bg-[var(--surface-sidebar)] shadow-2xl"
     >
-      <div className="border-b border-border/60 p-2">
+      <div className="border-b border-[var(--surface-hairline)] p-2.5">
         <div className="mb-1.5 flex items-center justify-between gap-1 px-0.5">
           <span className="truncate text-[11px] font-semibold text-foreground">
             项目成员 ({boundMembers.length})
@@ -198,7 +198,7 @@ export default function ProjectMembersPopover({
             type="button"
             aria-label="关闭成员面板"
             onClick={onClose}
-            className="rounded p-0.5 text-muted-foreground hover:bg-accent hover:text-foreground"
+            className="rounded-md p-0.5 text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground"
           >
             <PixelCloseIcon className="h-3 w-3" />
           </button>
@@ -211,7 +211,7 @@ export default function ProjectMembersPopover({
             value={filterQuery}
             onChange={(event) => setFilterQuery(event.target.value)}
             placeholder="筛选人员或职能…"
-            className="h-6 w-full rounded-md border border-border/60 bg-background pl-6 pr-2 text-[11px] text-foreground placeholder:text-muted-foreground/60 focus:border-primary/50 focus:outline-none"
+            className="h-7 w-full rounded-lg border border-[var(--surface-hairline)] bg-[var(--surface-bubble)] pl-6 pr-2 text-[11px] text-foreground placeholder:text-muted-foreground/60 focus:border-primary/50 focus:outline-none"
           />
         </div>
       </div>
@@ -238,7 +238,7 @@ export default function ProjectMembersPopover({
                 key={key}
                 data-testid={`project-member-option-${agent.id}`}
                 data-bound={isBound ? 'true' : 'false'}
-                className="flex items-center gap-1.5 rounded-md px-1.5 py-1 transition-colors hover:bg-accent/65"
+                className="flex items-center gap-1.5 rounded-lg px-2 py-1.5 transition-colors hover:bg-[var(--surface-hover)]"
               >
                 <button
                   type="button"
@@ -248,10 +248,10 @@ export default function ProjectMembersPopover({
                 >
                   <span
                     aria-hidden="true"
-                    className={`flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded-[2px] border ${
+                    className={`flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded border ${
                       isBound
                         ? 'border-primary bg-primary text-primary-foreground'
-                        : 'border-border/80 bg-background'
+                        : 'border-[var(--surface-hairline)] bg-[var(--surface-bubble)]'
                     }`}
                   >
                     {isBound && <Check className="h-2.5 w-2.5" />}
@@ -268,7 +268,7 @@ export default function ProjectMembersPopover({
                     <div className="flex items-center gap-1">
                       <span className="truncate text-xs font-medium text-foreground">{agent.name}</span>
                       {isRemote && (
-                        <span className="font-pixel shrink-0 rounded-[2px] border border-border/60 bg-muted/60 px-1 text-[8px] text-muted-foreground">
+                        <span className="shrink-0 rounded-md bg-[var(--surface-bubble)] px-1 text-[9px] font-medium text-muted-foreground">
                           {formatPlatformBadge(
                             nodes.find((n) => normalizePeerId(n.id, selfPeerId) === normalizedAgentNode)?.platform,
                             isRemote,
@@ -276,7 +276,7 @@ export default function ProjectMembersPopover({
                         </span>
                       )}
                       {isAgentOffline && (
-                        <span className="shrink-0 rounded-[2px] border border-border/60 bg-muted/60 px-1 text-[9px] text-muted-foreground">
+                        <span className="shrink-0 rounded-md bg-[var(--surface-bubble)] px-1 text-[9px] text-muted-foreground">
                           离线
                         </span>
                       )}
@@ -293,10 +293,10 @@ export default function ProjectMembersPopover({
                     title={isPm ? '取消 PM 标识' : '设为项目 PM'}
                     disabled={busyAgentId === agent.id}
                     onClick={() => void handleTogglePm(agent, currentRole)}
-                    className={`font-pixel inline-flex h-5 shrink-0 items-center gap-0.5 rounded-[2px] border px-1 text-[9px] transition-colors ${
+                    className={`inline-flex h-5 shrink-0 items-center gap-0.5 rounded-md px-1.5 text-[10px] font-medium transition-colors ${
                       isPm
-                        ? 'border-amber-500/60 bg-amber-500/15 text-amber-600 dark:text-amber-400'
-                        : 'border-border/60 bg-background/70 text-muted-foreground hover:text-foreground'
+                        ? 'bg-amber-500/15 text-amber-600 dark:text-amber-400'
+                        : 'bg-[var(--surface-bubble)] text-muted-foreground hover:text-foreground'
                     }`}
                   >
                     <Crown className="h-2.5 w-2.5" />
@@ -310,20 +310,20 @@ export default function ProjectMembersPopover({
       </div>
 
       {actionError && (
-        <div className="border-t border-destructive/25 bg-destructive/10 px-2.5 py-1 text-[10px] text-destructive">
+        <div className="border-t border-[var(--surface-hairline)] bg-destructive/10 px-2.5 py-1 text-[10px] text-destructive">
           {actionError}
         </div>
       )}
 
       {(onOpenCreateAgent || groupChat) && (
-        <div className="flex items-center gap-1 border-t border-border/60 p-1.5">
+        <div className="flex items-center gap-1 border-t border-[var(--surface-hairline)] p-1.5">
           {groupChat && (
             <button
               type="button"
               data-testid={`project-members-group-chat-${projectId}`}
               disabled={openingGroupChat}
               onClick={() => void handleOpenProjectGroupChat()}
-              className="flex flex-1 items-center justify-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium text-foreground transition-colors hover:bg-accent disabled:opacity-50"
+              className="flex flex-1 items-center justify-center gap-1 rounded-lg px-2 py-1.5 text-[11px] font-medium text-foreground transition-colors hover:bg-[var(--surface-hover)] disabled:opacity-50"
             >
               <PixelChatIcon className="h-3 w-3" />
               <span>项目群</span>
@@ -337,7 +337,7 @@ export default function ProjectMembersPopover({
                 onClose();
                 onOpenCreateAgent(projectId, projectNodeId);
               }}
-              className="flex flex-1 items-center justify-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium text-primary transition-colors hover:bg-primary/10"
+              className="flex flex-1 items-center justify-center gap-1 rounded-lg px-2 py-1.5 text-[11px] font-medium text-primary transition-colors hover:bg-primary/10"
             >
               <PixelPlusIcon className="h-3 w-3" />
               <span>新建人员</span>

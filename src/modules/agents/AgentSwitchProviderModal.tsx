@@ -18,7 +18,6 @@ import { useNodes } from '@/modules/nodes';
 import { api } from '@/shared/api';
 import { isLocalNode, normalizePeerId } from '@/shared/nodeRouting';
 import {
-  getProviderBadgeClass,
   getProviderDisplayLabel,
   LLM_PROVIDER_DISPLAY_META,
   LLMProviderLogo,
@@ -249,17 +248,17 @@ export default function AgentSwitchProviderModal({
         aria-modal="true"
         aria-label={`切换底层引擎：${agent.name}`}
         data-testid="agent-switch-provider-modal"
-        className="flex max-h-[90vh] w-full max-w-md flex-col overflow-hidden rounded-xl border border-border bg-card text-card-foreground shadow-2xl"
+        className="flex max-h-[90vh] w-full max-w-md flex-col overflow-hidden rounded-2xl border border-[var(--surface-hairline)] bg-[var(--surface-sidebar)] text-foreground shadow-2xl"
       >
         {/* Header */}
-        <div className="flex items-start justify-between gap-3 border-b border-border bg-background/40 px-4 py-3">
+        <div className="flex items-start justify-between gap-3 border-b border-[var(--surface-hairline)] bg-[var(--surface-sidebar)] px-5 py-3.5">
           <div className="min-w-0">
             <h2 className="text-sm font-semibold text-foreground">切换底层引擎</h2>
             <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
               <span className="max-w-[140px] truncate font-medium text-foreground">{agent.name}</span>
               <span
                 data-testid="switch-provider-current-badge"
-                className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] font-medium ${getProviderBadgeClass(currentProvider)}`}
+                className="inline-flex items-center gap-1 rounded-md bg-[var(--surface-bubble)] px-1.5 py-0.5 text-[10px] font-medium text-foreground"
               >
                 <LLMProviderLogo provider={currentProvider} className="h-3 w-3 shrink-0" />
                 <span>{currentLabel}</span>
@@ -269,7 +268,7 @@ export default function AgentSwitchProviderModal({
                   <ArrowRight className="h-3 w-3 shrink-0 text-muted-foreground/70" />
                   <span
                     data-testid="switch-provider-target-badge"
-                    className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] font-medium ${getProviderBadgeClass(targetProvider)}`}
+                    className="inline-flex items-center gap-1 rounded-md bg-primary/15 px-1.5 py-0.5 text-[10px] font-medium text-primary"
                   >
                     <LLMProviderLogo provider={targetProvider} className="h-3 w-3 shrink-0" />
                     <span>{targetLabel}</span>
@@ -285,19 +284,19 @@ export default function AgentSwitchProviderModal({
             aria-label="关闭切换引擎弹窗"
             disabled={submitting}
             onClick={onClose}
-            className="rounded p-1 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:opacity-45"
+            className="rounded-lg p-1 text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground disabled:opacity-45"
           >
             <PixelCloseIcon className="h-3.5 w-3.5" />
           </button>
         </div>
 
         {/* Body */}
-        <div className="flex-1 space-y-4 overflow-y-auto px-4 py-3.5">
+        <div className="flex-1 space-y-4 overflow-y-auto px-5 py-4">
           {nodeOffline && (
             <div
               role="alert"
               data-testid="switch-provider-node-offline"
-              className="flex items-center gap-2 rounded-lg border border-amber-500/45 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-200"
+              className="flex items-center gap-2 rounded-xl bg-amber-500/15 px-3 py-2 text-xs text-amber-800 dark:text-amber-200"
             >
               <WifiOff className="h-3.5 w-3.5 shrink-0" />
               <span>所属节点当前离线，暂不可检测或切换底层引擎。</span>
@@ -313,7 +312,7 @@ export default function AgentSwitchProviderModal({
                 data-testid="switch-provider-refresh-btn"
                 disabled={loadingProbes || submitting || nodeOffline}
                 onClick={() => void loadAvailableProviders(true)}
-                className="inline-flex items-center gap-1 rounded border border-border/70 bg-background px-2 py-0.5 text-[10px] font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:opacity-45"
+                className="inline-flex items-center gap-1 rounded-lg bg-[var(--surface-bubble)] px-2.5 py-1 text-[10px] font-medium text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground disabled:opacity-45"
               >
                 <RefreshCw className={`h-2.5 w-2.5 ${loadingProbes ? 'animate-spin' : ''}`} />
                 <span>重新检测</span>
@@ -323,21 +322,21 @@ export default function AgentSwitchProviderModal({
             {loadingProbes && probes.length === 0 ? (
               <div
                 data-testid="switch-provider-loading"
-                className="rounded-lg border border-dashed border-border/70 bg-muted/30 px-3 py-4 text-center text-xs text-muted-foreground"
+                className="rounded-xl bg-[var(--surface-bubble)] px-3 py-4 text-center text-xs text-muted-foreground"
               >
                 正在检测节点已安装的 CLI 引擎…
               </div>
             ) : probeError ? (
               <div
                 data-testid="switch-provider-probe-error"
-                className="rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2.5 text-xs text-destructive"
+                className="rounded-xl bg-destructive/10 px-3 py-2.5 text-xs text-destructive"
               >
                 {probeError}
               </div>
             ) : installedTargets.length === 0 ? (
               <div
                 data-testid="switch-provider-empty"
-                className="rounded-lg border border-dashed border-border/70 bg-muted/30 px-3 py-3 text-center text-xs text-muted-foreground"
+                className="rounded-xl bg-[var(--surface-bubble)] px-3 py-3 text-center text-xs text-muted-foreground"
               >
                 {nodeOffline
                   ? '所属节点离线，无法读取可用引擎列表。'
@@ -360,10 +359,10 @@ export default function AgentSwitchProviderModal({
                         setBusyConfirmMessage(null);
                         setErrorMessage(null);
                       }}
-                      className={`flex items-center gap-2 rounded-lg border px-2.5 py-2 text-left transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
+                      className={`flex items-center gap-2 rounded-xl px-3 py-2.5 text-left transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
                         selected
-                          ? 'border-primary bg-primary/12 text-foreground shadow-xs'
-                          : 'border-border/75 bg-background text-foreground hover:border-primary/45 hover:bg-accent/40'
+                          ? 'bg-primary/15 text-foreground ring-1 ring-primary/60'
+                          : 'bg-[var(--surface-bubble)] text-foreground hover:bg-[var(--surface-hover)]'
                       }`}
                     >
                       <LLMProviderLogo provider={providerId} className="h-4 w-4 shrink-0" />
@@ -385,7 +384,7 @@ export default function AgentSwitchProviderModal({
             {!nodeOffline && unavailableTargets.length > 0 && (
               <div
                 data-testid="switch-provider-unavailable-group"
-                className="rounded-lg border border-border/60 bg-muted/25 px-2.5 py-1.5"
+                className="rounded-xl bg-[var(--surface-bubble)] px-3 py-2"
               >
                 <button
                   type="button"
@@ -416,7 +415,7 @@ export default function AgentSwitchProviderModal({
                           key={providerId}
                           data-testid={`switch-provider-unavailable-${providerId}`}
                           title={tooltip}
-                          className="inline-flex cursor-not-allowed items-center gap-1 rounded border border-border/60 bg-background/60 px-2 py-0.5 text-[10px] text-muted-foreground/75 opacity-70"
+                          className="inline-flex cursor-not-allowed items-center gap-1 rounded-md bg-[var(--surface-sidebar)] px-2 py-0.5 text-[10px] text-muted-foreground/75 opacity-70"
                         >
                           <LLMProviderLogo provider={providerId} className="h-3 w-3 shrink-0 grayscale" />
                           <span>{meta.label}</span>
@@ -431,7 +430,7 @@ export default function AgentSwitchProviderModal({
           </div>
 
           {/* Handoff & Wake options */}
-          <div className="space-y-2 rounded-lg border border-border/70 bg-muted/20 p-3">
+          <div className="space-y-2.5 rounded-xl bg-[var(--surface-bubble)] p-3.5">
             <label className="flex cursor-pointer items-start gap-2 text-xs text-foreground">
               <input
                 type="checkbox"
@@ -445,7 +444,7 @@ export default function AgentSwitchProviderModal({
                     setWakeForHandoff(false);
                   }
                 }}
-                className="mt-0.5 h-3.5 w-3.5 rounded border-border accent-primary"
+                className="mt-0.5 h-3.5 w-3.5 rounded accent-primary"
               />
               <span className="min-w-0 flex-1">
                 <span className="block font-medium">自动提取上任会话交接摘录</span>
@@ -468,7 +467,7 @@ export default function AgentSwitchProviderModal({
                 checked={generateHandoff && wakeForHandoff}
                 disabled={submitting || nodeOffline || !generateHandoff}
                 onChange={(event) => setWakeForHandoff(event.target.checked)}
-                className="mt-0.5 h-3.5 w-3.5 rounded border-border accent-primary"
+                className="mt-0.5 h-3.5 w-3.5 rounded accent-primary"
               />
               <span className="min-w-0 flex-1">
                 <span className="block font-medium">立即静默唤醒新引擎整理记忆</span>
@@ -486,7 +485,7 @@ export default function AgentSwitchProviderModal({
             <div
               role="alert"
               data-testid="switch-provider-busy-confirm"
-              className="space-y-2.5 rounded-lg border border-destructive/55 bg-destructive/10 p-3 text-xs text-destructive"
+              className="space-y-2.5 rounded-xl bg-destructive/10 p-3.5 text-xs text-destructive"
             >
               <div className="flex items-start gap-2">
                 <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
@@ -503,7 +502,7 @@ export default function AgentSwitchProviderModal({
                   data-testid="switch-provider-busy-cancel"
                   disabled={submitting}
                   onClick={() => setBusyConfirmMessage(null)}
-                  className="rounded-md border border-border bg-background px-2.5 py-1 text-[11px] font-medium text-foreground transition-colors hover:bg-accent disabled:opacity-45"
+                  className="rounded-lg bg-[var(--surface-sidebar)] px-2.5 py-1 text-[11px] font-medium text-foreground transition-colors hover:bg-[var(--surface-hover)] disabled:opacity-45"
                 >
                   取消
                 </button>
@@ -512,7 +511,7 @@ export default function AgentSwitchProviderModal({
                   data-testid="switch-provider-force-confirm"
                   disabled={submitting || nodeOffline}
                   onClick={() => void executeSwitch(true)}
-                  className="rounded-md bg-destructive px-2.5 py-1 text-[11px] font-medium text-destructive-foreground transition-opacity hover:opacity-90 disabled:opacity-45"
+                  className="rounded-lg bg-destructive px-2.5 py-1 text-[11px] font-medium text-destructive-foreground transition-opacity hover:opacity-90 disabled:opacity-45"
                 >
                   {submitting ? '正在强制切换…' : '确认强制中断并切换'}
                 </button>
@@ -525,7 +524,7 @@ export default function AgentSwitchProviderModal({
             <div
               role="alert"
               data-testid="switch-provider-error"
-              className="rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive"
+              className="rounded-xl bg-destructive/10 px-3 py-2 text-xs text-destructive"
             >
               {errorMessage}
             </div>
@@ -533,13 +532,13 @@ export default function AgentSwitchProviderModal({
         </div>
 
         {/* Footer */}
-        <div className="flex items-center justify-end gap-2 border-t border-border bg-background/40 px-4 py-3">
+        <div className="flex items-center justify-end gap-2 border-t border-[var(--surface-hairline)] bg-[var(--surface-sidebar)] px-5 py-3.5">
           <button
             type="button"
             data-testid="switch-provider-cancel"
             disabled={submitting}
             onClick={onClose}
-            className="h-8 rounded-md border border-border bg-background px-3 text-xs font-medium text-foreground transition-colors hover:bg-accent disabled:opacity-45"
+            className="h-8 rounded-lg bg-[var(--surface-bubble)] px-3.5 text-xs font-medium text-foreground transition-colors hover:bg-[var(--surface-hover)] disabled:opacity-45"
           >
             取消
           </button>
@@ -548,7 +547,7 @@ export default function AgentSwitchProviderModal({
             data-testid="switch-provider-submit"
             disabled={submitting || nodeOffline || !targetProvider || Boolean(busyConfirmMessage)}
             onClick={() => void executeSwitch(false)}
-            className="h-8 rounded-md bg-primary px-3.5 text-xs font-medium text-primary-foreground transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-45"
+            className="h-8 rounded-lg bg-primary px-4 text-xs font-medium text-primary-foreground transition-colors hover:bg-primary/90 disabled:cursor-not-allowed disabled:opacity-45"
           >
             {submitting ? '切换中…' : targetLabel ? `切换至 ${targetLabel}` : '确认切换'}
           </button>

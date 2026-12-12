@@ -58,7 +58,6 @@ import {
 } from '@/shared/nodeRouting';
 import type { SyncDeltaEvent } from '@shared/sync-contract';
 import {
-  getProviderBadgeClass,
   getProviderDisplayLabel,
   LLMProviderLogo,
   PixelBusyMatrix,
@@ -91,23 +90,23 @@ const STATUS_BADGE_META: Record<
 > = {
   todo: {
     label: '待办',
-    className: 'border-slate-400/35 bg-slate-500/10 text-slate-600 dark:text-slate-300',
+    className: 'bg-[var(--surface-active)] text-muted-foreground',
   },
   in_progress: {
     label: '进行中',
-    className: 'border-sky-500/40 bg-sky-500/10 text-sky-700 dark:text-sky-300',
+    className: 'bg-sky-500/15 text-sky-700 dark:text-sky-300',
   },
   in_review: {
     label: '待验收',
-    className: 'border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300',
+    className: 'bg-amber-500/15 text-amber-700 dark:text-amber-300',
   },
   done: {
     label: '已完成',
-    className: 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300',
+    className: 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300',
   },
   archived: {
     label: '已归档',
-    className: 'border-border/70 bg-muted/60 text-muted-foreground',
+    className: 'bg-[var(--surface-active)] text-muted-foreground',
   },
 };
 
@@ -124,26 +123,26 @@ function getMemberRoleLabel(role: ProjectMemberRole): string {
 function getLiveStatusMeta(status: ParticipantLiveStatus): {
   label: string;
   dotClass: string;
-  badgeClass: string;
+  textClass: string;
 } {
   if (status === 'busy') {
     return {
       label: '工作中',
       dotClass: 'bg-emerald-500',
-      badgeClass: 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300',
+      textClass: 'text-emerald-600 dark:text-emerald-400',
     };
   }
   if (status === 'idle') {
     return {
       label: '待命中',
       dotClass: 'bg-sky-500',
-      badgeClass: 'border-sky-500/35 bg-sky-500/10 text-sky-700 dark:text-sky-300',
+      textClass: 'text-sky-600 dark:text-sky-400',
     };
   }
   return {
     label: '未启动',
-    dotClass: 'bg-muted-foreground/50',
-    badgeClass: 'border-border/70 bg-muted/50 text-muted-foreground',
+    dotClass: 'bg-muted-foreground/45',
+    textClass: 'text-muted-foreground',
   };
 }
 
@@ -461,14 +460,14 @@ function AgentDetailDrawerContent({
     ? {
         label: '离线只读',
         dotClass: 'bg-muted-foreground/45',
-        badgeClass: 'border-border/70 bg-muted/60 text-muted-foreground',
+        textClass: 'text-muted-foreground',
       }
     : getLiveStatusMeta(liveStatus);
   const matchedNodePlatform = nodes.find((n) => normalizePeerId(n.id, selfPeerId) === nodeId)?.platform;
   const platformTag = getPlatformTag(displayAgent, matchedNodePlatform, selfPeerId);
 
   const handleConfirmResetSession = async () => {
-    if (!agentsCtx) return;
+    if (!agentsCtx || agentNodeOffline) return;
     setResettingSession(true);
     setActionError(null);
     try {
@@ -510,7 +509,7 @@ function AgentDetailDrawerContent({
     <div
       data-escape-layer
       data-testid="agent-detail-drawer-backdrop"
-      className="fixed inset-0 z-[9500] flex justify-end bg-background/45 backdrop-blur-[1px]"
+      className="fixed inset-0 z-[9500] flex justify-end bg-black/30 backdrop-blur-[1px]"
       onMouseDown={(event) => {
         if (event.target === event.currentTarget) onClose();
       }}
@@ -520,10 +519,10 @@ function AgentDetailDrawerContent({
         aria-modal="true"
         aria-label={`人员档案：${displayAgent.name}`}
         data-testid="agent-detail-drawer"
-        className="flex h-full w-[460px] max-w-[92vw] flex-col rounded-none border-l border-border bg-card text-card-foreground shadow-2xl"
+        className="flex h-full w-[460px] max-w-[92vw] flex-col rounded-none border-l border-[var(--surface-hairline)] bg-[var(--surface-sidebar)] text-foreground shadow-2xl"
       >
         {/* Drawer Header: Read-only Lifetime-Bound Partner Avatar + Identity + Platform/Provider + Quick Actions */}
-        <div className="shrink-0 border-b border-border bg-background/40 px-4 py-3.5">
+        <div className="shrink-0 border-b border-[var(--surface-hairline)] bg-[var(--surface-sidebar)] px-5 py-4">
           <div className="flex items-start justify-between gap-2">
             <div className="flex min-w-0 items-center gap-3">
               {canPickInitialPokemon ? (
@@ -533,7 +532,7 @@ function AgentDetailDrawerContent({
                   aria-label="选择伙伴宝可梦"
                   title="点击选择伙伴宝可梦"
                   onClick={() => setPokemonPickerOpen(true)}
-                  className="relative shrink-0 cursor-pointer rounded-md ring-1 ring-primary/45 transition-all hover:ring-2 hover:ring-primary"
+                  className="relative shrink-0 cursor-pointer rounded-lg ring-1 ring-primary/45 transition-all hover:ring-2 hover:ring-primary"
                 >
                   <PokemonAvatar
                     taskId={displayAgent.id}
@@ -550,7 +549,7 @@ function AgentDetailDrawerContent({
                 <div
                   data-testid="agent-detail-avatar"
                   title={partnerName}
-                  className={`relative shrink-0 rounded-md ${agentNodeOffline ? 'opacity-65 grayscale' : ''}`}
+                  className={`relative shrink-0 rounded-lg ${agentNodeOffline ? 'opacity-65 grayscale' : ''}`}
                 >
                   <PokemonAvatar
                     taskId={displayAgent.id}
@@ -565,34 +564,36 @@ function AgentDetailDrawerContent({
                 </div>
               )}
               <div className="min-w-0 space-y-1">
-                <div className="flex flex-wrap items-center gap-1.5">
+                <div className="flex flex-wrap items-center gap-2">
                   <h2 className="truncate text-base font-semibold text-foreground">
                     {displayAgent.name}
                   </h2>
                   <span
                     data-testid="agent-drawer-live-status"
-                    className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] font-medium ${liveStatusMeta.badgeClass}`}
+                    className={`inline-flex items-center gap-1.5 text-[11px] font-medium ${liveStatusMeta.textClass}`}
                   >
                     <span className={`h-1.5 w-1.5 rounded-full ${liveStatusMeta.dotClass}`} />
                     {liveStatusMeta.label}
                   </span>
                 </div>
-                <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
+                <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
                   <span
                     data-testid="agent-drawer-role-badge"
-                    className="rounded border border-primary/35 bg-primary/10 px-1.5 py-0.5 font-medium text-primary"
+                    className="font-medium text-foreground/80"
                   >
                     {displayAgent.role || '成员'}
                   </span>
+                  <span aria-hidden="true" className="opacity-40">·</span>
                   <span
                     data-testid="agent-drawer-platform-badge"
-                    className="font-pixel rounded-[2px] border border-border/70 bg-muted/70 px-1.5 py-0.5 text-[8px] leading-none text-muted-foreground"
+                    className="font-mono text-[10px] uppercase leading-none text-muted-foreground"
                   >
                     {platformTag}
                   </span>
+                  <span aria-hidden="true" className="opacity-40">·</span>
                   <span
                     data-testid="agent-drawer-provider-badge"
-                    className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 font-mono uppercase ${getProviderBadgeClass(displayAgent.provider)}`}
+                    className="inline-flex items-center gap-1 font-mono text-[11px] text-foreground/85"
                   >
                     <LLMProviderLogo
                       provider={toSupportedProvider(displayAgent.provider)}
@@ -610,10 +611,10 @@ function AgentDetailDrawerContent({
                         setActionError(null);
                         setSwitchProviderOpen(true);
                       }}
-                      className="inline-flex items-center gap-1 rounded border border-border/80 bg-background px-1.5 py-0.5 text-[10px] font-medium text-foreground transition-colors hover:border-primary/60 hover:text-primary disabled:cursor-not-allowed disabled:opacity-45"
+                      className="inline-flex items-center gap-0.5 rounded-md px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground disabled:cursor-not-allowed disabled:opacity-40"
                     >
                       <ArrowLeftRight className="h-2.5 w-2.5 shrink-0" />
-                      <span>切换引擎</span>
+                      <span>切换</span>
                     </button>
                   )}
                 </div>
@@ -624,21 +625,21 @@ function AgentDetailDrawerContent({
               type="button"
               aria-label="关闭人员详情抽屉"
               onClick={onClose}
-              className="rounded p-1 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+              className="rounded-lg p-1.5 text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground"
             >
               <PixelCloseIcon className="h-3.5 w-3.5" />
             </button>
           </div>
 
           {/* Quick Actions Bar */}
-          <div className="mt-3 flex flex-wrap items-center gap-1.5">
+          <div className="mt-3.5 flex flex-wrap items-center gap-1.5">
             <button
               type="button"
               data-testid="agent-drawer-action-terminal"
               disabled={agentNodeOffline}
               title={agentNodeOffline ? '所属节点离线，无法打开终端' : '打开终端'}
               onClick={() => onOpenTerminal(displayAgent)}
-              className="friday-pixel-btn inline-flex h-7 items-center gap-1.5 bg-primary px-2.5 text-[11px] font-medium text-primary-foreground transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-45"
+              className="inline-flex h-7 items-center gap-1.5 rounded-lg bg-primary px-3 text-[11px] font-medium text-primary-foreground transition-colors hover:bg-primary/90 disabled:cursor-not-allowed disabled:opacity-45"
             >
               <PixelTerminalIcon className="h-3.5 w-3.5" />
               <span>终端</span>
@@ -649,9 +650,9 @@ function AgentDetailDrawerContent({
                 data-testid="agent-drawer-action-dm"
                 title={agentNodeOffline ? '查看历史单聊记录（离线只读）' : '发起单聊'}
                 onClick={() => onOpenDm(displayAgent)}
-                className="inline-flex h-7 items-center gap-1.5 rounded border border-border bg-background px-2.5 text-[11px] font-medium text-foreground transition-colors hover:border-primary/60 hover:text-primary"
+                className="inline-flex h-7 items-center gap-1.5 rounded-lg bg-[var(--surface-bubble)] px-2.5 text-[11px] font-medium text-foreground transition-colors hover:bg-[var(--surface-hover)]"
               >
-                <MessageCircle className="h-3.5 w-3.5" />
+                <MessageCircle className="h-3.5 w-3.5 text-muted-foreground" />
                 <span>{agentNodeOffline ? '单聊历史' : '单聊'}</span>
               </button>
             )}
@@ -664,9 +665,9 @@ function AgentDetailDrawerContent({
                 onOpenWorkspace(displayAgent);
                 onClose();
               }}
-              className="inline-flex h-7 items-center gap-1.5 rounded border border-border bg-background px-2.5 text-[11px] font-medium text-foreground transition-colors hover:border-primary/60 hover:text-primary disabled:cursor-not-allowed disabled:opacity-45"
+              className="inline-flex h-7 items-center gap-1.5 rounded-lg bg-[var(--surface-bubble)] px-2.5 text-[11px] font-medium text-foreground transition-colors hover:bg-[var(--surface-hover)] disabled:cursor-not-allowed disabled:opacity-45"
             >
-              <PixelFolderIcon className="h-3.5 w-3.5" />
+              <PixelFolderIcon className="h-3.5 w-3.5 text-muted-foreground" />
               <span>打开目录</span>
             </button>
             {onEditAgent && (
@@ -676,9 +677,9 @@ function AgentDetailDrawerContent({
                 disabled={agentNodeOffline}
                 title={agentNodeOffline ? '所属节点离线，暂不支持编辑' : '编辑人员'}
                 onClick={() => onEditAgent(displayAgent)}
-                className="inline-flex h-7 items-center gap-1.5 rounded border border-border bg-background px-2.5 text-[11px] font-medium text-foreground transition-colors hover:border-primary/60 hover:text-primary disabled:cursor-not-allowed disabled:opacity-45"
+                className="inline-flex h-7 items-center gap-1.5 rounded-lg bg-[var(--surface-bubble)] px-2.5 text-[11px] font-medium text-foreground transition-colors hover:bg-[var(--surface-hover)] disabled:cursor-not-allowed disabled:opacity-45"
               >
-                <Pencil className="h-3 w-3" />
+                <Pencil className="h-3 w-3 text-muted-foreground" />
                 <span>编辑</span>
               </button>
             )}
@@ -690,7 +691,7 @@ function AgentDetailDrawerContent({
                   setActionError(null);
                   setConfirmResetOpen((prev) => !prev);
                 }}
-                className="inline-flex h-7 items-center gap-1.5 rounded border border-amber-500/45 bg-amber-500/10 px-2.5 text-[11px] font-medium text-amber-700 transition-colors hover:bg-amber-500/20 dark:text-amber-300"
+                className="ml-auto inline-flex h-7 items-center gap-1 rounded-lg px-2 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-amber-600 dark:hover:text-amber-300"
               >
                 <RotateCcw className="h-3 w-3" />
                 <span>重置会话</span>
@@ -701,16 +702,16 @@ function AgentDetailDrawerContent({
           {agentNodeOffline && (
             <div
               data-testid="agent-drawer-offline-banner"
-              className="mt-2.5 rounded-md border border-border/75 bg-muted/50 px-2.5 py-1.5 text-[11px] text-muted-foreground"
+              className="mt-2.5 rounded-xl bg-[var(--surface-bubble)] px-3 py-2 text-[11px] text-muted-foreground"
             >
               所属节点当前离线（离线只读），仅可查看本地镜像档案与历史单聊记录。
             </div>
           )}
 
-          {confirmResetOpen && (
+          {confirmResetOpen && !agentNodeOffline && (
             <div
               data-testid="agent-drawer-reset-confirm"
-              className="mt-2.5 space-y-2 rounded-md border border-amber-500/40 bg-amber-500/10 p-2.5 text-[11px]"
+              className="mt-2.5 space-y-2 rounded-xl bg-amber-500/10 p-3 text-[11px]"
             >
               <p className="leading-relaxed text-amber-800 dark:text-amber-200">
                 将清空当前对话会话绑定并结束旧终端，下次对话开启全新会话，但会完整保留员工档案、记忆与等级。
@@ -721,7 +722,7 @@ function AgentDetailDrawerContent({
                   data-testid="agent-drawer-reset-cancel"
                   disabled={resettingSession}
                   onClick={() => setConfirmResetOpen(false)}
-                  className="h-6 rounded border border-border/75 bg-background px-2 text-[11px] text-muted-foreground hover:bg-accent hover:text-foreground"
+                  className="h-6 rounded-md bg-[var(--surface-bubble)] px-2.5 text-[11px] text-muted-foreground hover:bg-[var(--surface-hover)] hover:text-foreground"
                 >
                   取消
                 </button>
@@ -730,7 +731,7 @@ function AgentDetailDrawerContent({
                   data-testid="agent-drawer-reset-confirm-btn"
                   disabled={resettingSession}
                   onClick={() => void handleConfirmResetSession()}
-                  className="inline-flex h-6 items-center gap-1 rounded bg-amber-600 px-2 text-[11px] font-medium text-white hover:bg-amber-500 disabled:opacity-50"
+                  className="inline-flex h-6 items-center gap-1 rounded-md bg-amber-600 px-2.5 text-[11px] font-medium text-white hover:bg-amber-500 disabled:opacity-50"
                 >
                   {resettingSession && <PixelBusyMatrix className="h-2.5 w-2.5 shrink-0" />}
                   <span>确认重置</span>
@@ -747,11 +748,11 @@ function AgentDetailDrawerContent({
         </div>
 
         {/* Scrollable Body */}
-        <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-4 py-3.5 text-xs">
+        <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-5 py-4 text-xs">
           {/* Section 0: Compact Partner Level & EXP */}
           <section
             data-testid="agent-drawer-progression"
-            className="space-y-2.5 rounded-md border border-border/80 bg-background/55 p-3"
+            className="space-y-2.5 rounded-xl bg-[var(--surface-bubble)] p-3.5"
           >
             <div className="flex items-center justify-between gap-2">
               <div className="flex min-w-0 items-center gap-2">
@@ -766,7 +767,7 @@ function AgentDetailDrawerContent({
                     type="button"
                     data-testid="agent-drawer-pick-pokemon-btn"
                     onClick={() => setPokemonPickerOpen(true)}
-                    className="inline-flex h-6 shrink-0 items-center rounded border border-primary/50 bg-primary/10 px-2 text-[10px] font-medium text-primary transition-colors hover:bg-primary/20"
+                    className="inline-flex h-6 shrink-0 items-center rounded-md bg-primary/15 px-2 text-[10px] font-medium text-primary transition-colors hover:bg-primary/25"
                   >
                     选择伙伴宝可梦
                   </button>
@@ -775,10 +776,10 @@ function AgentDetailDrawerContent({
               <span
                 data-testid="agent-drawer-level"
                 data-max-level={progression.isMaxLevel ? 'true' : 'false'}
-                className={`font-pixel shrink-0 rounded-[2px] border px-1.5 py-0.5 text-[9px] leading-none tabular-nums ${
+                className={`shrink-0 rounded-md px-2 py-0.5 text-[11px] font-semibold leading-none tabular-nums ${
                   progression.isMaxLevel
-                    ? 'border-amber-400/75 bg-amber-400/20 text-amber-600 shadow-[0_0_8px_rgba(245,158,11,0.35)] dark:text-amber-300'
-                    : 'border-sky-500/40 bg-sky-500/10 text-sky-700 dark:text-sky-300'
+                    ? 'bg-amber-400/20 text-amber-600 dark:text-amber-300'
+                    : 'bg-[var(--surface-active)] text-foreground/85'
                 }`}
               >
                 Lv.{progression.level}
@@ -830,10 +831,10 @@ function AgentDetailDrawerContent({
                 aria-valuemax={100}
                 aria-valuenow={progression.levelProgressPct}
                 data-testid="agent-drawer-exp-bar"
-                className="h-2 w-full overflow-hidden rounded-full bg-muted/85"
+                className="h-1.5 w-full overflow-hidden rounded-full bg-[var(--surface-active)]"
               >
                 <div
-                  className={`h-full transition-all duration-300 ${
+                  className={`h-full rounded-full transition-all duration-300 ${
                     progression.isMaxLevel
                       ? 'bg-gradient-to-r from-amber-400 via-yellow-300 to-amber-500'
                       : 'bg-gradient-to-r from-sky-500 to-blue-500'
@@ -865,7 +866,7 @@ function AgentDetailDrawerContent({
                       previewOnly: false,
                     })
                   }
-                  className="friday-pixel-btn animate-pulse inline-flex h-7 items-center gap-1 bg-amber-400 px-2.5 text-[11px] font-bold text-slate-950 shadow-[0_0_10px_rgba(245,158,11,0.45)] transition-colors hover:bg-amber-300"
+                  className="animate-pulse inline-flex h-7 items-center gap-1 rounded-lg bg-amber-400 px-3 text-[11px] font-bold text-slate-950 transition-colors hover:bg-amber-300"
                 >
                   <Zap className="h-3 w-3" />
                   <span>立即进化</span>
@@ -874,17 +875,17 @@ function AgentDetailDrawerContent({
             )}
           </section>
 
-          <div aria-hidden="true" className="friday-pixel-divider" />
+          <div aria-hidden="true" className="border-t border-[var(--surface-hairline)]" />
 
           {/* Section 1: Active Projects */}
           <section data-testid="agent-drawer-active-projects" className="space-y-2">
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-1.5">
-                <FolderKanban className="h-3.5 w-3.5 text-primary/80" />
+                <FolderKanban className="h-3.5 w-3.5 text-muted-foreground" />
                 <h3 className="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
                   活跃项目
                 </h3>
-                <span className="font-pixel rounded-sm bg-muted px-1.5 py-0.5 text-[9px] tabular-nums text-muted-foreground">
+                <span className="text-[11px] tabular-nums text-muted-foreground/75">
                   {activeProjects.length}
                 </span>
                 {loadingProfile && <PixelBusyMatrix className="h-2.5 w-2.5" />}
@@ -892,9 +893,9 @@ function AgentDetailDrawerContent({
             </div>
 
             {activeProjects.length === 0 ? (
-              <div className="rounded border border-dashed border-border/70 px-3 py-2.5 text-center text-[11px] text-muted-foreground/80">
+              <p className="py-1.5 text-[11px] text-muted-foreground/75">
                 暂未参与活跃项目
-              </div>
+              </p>
             ) : (
               <div className="space-y-1.5">
                 {activeProjects.map((proj) => {
@@ -906,24 +907,24 @@ function AgentDetailDrawerContent({
                       type="button"
                       data-testid={`agent-drawer-project-${proj.projectId}`}
                       onClick={() => onSelectProject?.(proj.projectId, normalizePeerId(proj.projectNodeId, selfPeerId))}
-                      className="flex w-full items-center justify-between gap-2 rounded border border-border/70 bg-background/60 px-2.5 py-2 text-left transition-colors hover:border-primary/55 hover:bg-accent/50"
+                      className="flex w-full items-center justify-between gap-2 rounded-xl bg-[var(--surface-bubble)] px-3 py-2 text-left transition-colors hover:bg-[var(--surface-hover)]"
                     >
                       <div className="flex min-w-0 items-center gap-1.5">
                         <span className="truncate font-medium text-foreground">
                           {proj.projectTitle || proj.projectId}
                         </span>
                         <span
-                          className={`shrink-0 rounded px-1.5 py-0.5 text-[9px] font-semibold leading-none ${
+                          className={`shrink-0 rounded-md px-1.5 py-0.5 text-[9px] font-semibold leading-none ${
                             isPm
-                              ? 'bg-amber-500/20 text-amber-700 dark:text-amber-300'
-                              : 'bg-muted text-muted-foreground'
+                              ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                              : 'bg-[var(--surface-active)] text-muted-foreground'
                           }`}
                         >
                           {getMemberRoleLabel(proj.memberRole)}
                         </span>
                       </div>
                       <span
-                        className={`shrink-0 rounded border px-1.5 py-0.5 text-[10px] leading-none ${statusMeta.className}`}
+                        className={`shrink-0 rounded-md px-1.5 py-0.5 text-[10px] font-medium leading-none ${statusMeta.className}`}
                       >
                         {statusMeta.label}
                       </span>
@@ -934,7 +935,7 @@ function AgentDetailDrawerContent({
             )}
           </section>
 
-          <div aria-hidden="true" className="friday-pixel-divider" />
+          <div aria-hidden="true" className="border-t border-[var(--surface-hairline)]" />
 
           {/* Section 2: Archived / Historical Projects */}
           <section data-testid="agent-drawer-archived-projects" className="space-y-2">
@@ -954,7 +955,7 @@ function AgentDetailDrawerContent({
                 <h3 className="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
                   归档 / 历史项目
                 </h3>
-                <span className="font-pixel rounded-sm bg-muted px-1.5 py-0.5 text-[9px] tabular-nums text-muted-foreground">
+                <span className="text-[11px] tabular-nums text-muted-foreground/75">
                   {archivedProjects.length}
                 </span>
               </div>
@@ -962,9 +963,9 @@ function AgentDetailDrawerContent({
 
             {archivedOpen && (
               archivedProjects.length === 0 ? (
-                <div className="rounded border border-dashed border-border/60 px-3 py-2 text-center text-[11px] text-muted-foreground/75">
+                <p className="py-1.5 text-[11px] text-muted-foreground/75">
                   暂无历史归档或解绑项目
-                </div>
+                </p>
               ) : (
                 <div className="space-y-1.5">
                   {archivedProjects.map((proj) => {
@@ -976,17 +977,17 @@ function AgentDetailDrawerContent({
                         type="button"
                         data-testid={`agent-drawer-archived-project-${proj.projectId}`}
                         onClick={() => onSelectProject?.(proj.projectId, normalizePeerId(proj.projectNodeId, selfPeerId))}
-                        className="flex w-full items-center justify-between gap-2 rounded border border-border/60 bg-muted/25 px-2.5 py-1.5 text-left opacity-85 transition-all hover:border-primary/50 hover:opacity-100"
+                        className="flex w-full items-center justify-between gap-2 rounded-xl bg-[var(--surface-bubble)] px-3 py-2 text-left opacity-80 transition-colors hover:bg-[var(--surface-hover)] hover:opacity-100"
                       >
                         <div className="flex min-w-0 items-center gap-1.5">
                           <span className="truncate font-medium text-foreground/90">
                             {proj.projectTitle || proj.projectId}
                           </span>
                           <span
-                            className={`shrink-0 rounded px-1 py-0.5 text-[9px] font-semibold leading-none ${
+                            className={`shrink-0 rounded-md px-1.5 py-0.5 text-[9px] font-semibold leading-none ${
                               isPm
-                                ? 'bg-amber-500/20 text-amber-700 dark:text-amber-300'
-                                : 'bg-muted text-muted-foreground'
+                                ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                                : 'bg-[var(--surface-active)] text-muted-foreground'
                             }`}
                           >
                             {getMemberRoleLabel(proj.memberRole)}
@@ -1005,12 +1006,12 @@ function AgentDetailDrawerContent({
             )}
           </section>
 
-          <div aria-hidden="true" className="friday-pixel-divider" />
+          <div aria-hidden="true" className="border-t border-[var(--surface-hairline)]" />
 
           {/* Section 3: Personal Document Quick Links (opens in workspace editor tab) */}
           <section data-testid="agent-drawer-docs-section" className="space-y-2">
             <div className="flex items-center gap-1.5">
-              <BookOpen className="h-3.5 w-3.5 text-primary/80" />
+              <BookOpen className="h-3.5 w-3.5 text-muted-foreground" />
               <h3 className="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
                 个人文档
               </h3>
@@ -1025,7 +1026,7 @@ function AgentDetailDrawerContent({
                   disabled={agentNodeOffline}
                   title={agentNodeOffline ? '所属节点离线，无法读取远端文档' : `打开 ${tab.label}`}
                   onClick={() => onOpenFile?.(displayAgent, tab.filename)}
-                  className="flex items-center justify-between gap-2 rounded border border-border/70 bg-background/60 px-2.5 py-2 text-left font-mono text-[11px] text-foreground transition-colors hover:border-primary/55 hover:bg-accent/50 disabled:cursor-not-allowed disabled:opacity-45"
+                  className="flex items-center justify-between gap-2 rounded-xl bg-[var(--surface-bubble)] px-3 py-2.5 text-left font-mono text-[11px] text-foreground transition-colors hover:bg-[var(--surface-hover)] disabled:cursor-not-allowed disabled:opacity-45"
                 >
                   <span className="flex min-w-0 items-center gap-1.5">
                     <FileText className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
@@ -1036,6 +1037,8 @@ function AgentDetailDrawerContent({
               ))}
             </div>
           </section>
+
+          <div aria-hidden="true" className="border-t border-[var(--surface-hairline)]" />
 
           {/* Collapsible Engine & Session History */}
           <section data-testid="agent-drawer-session-history" className="space-y-2">
@@ -1065,40 +1068,40 @@ function AgentDetailDrawerContent({
             {sessionHistoryOpen && (
               <div className="space-y-1.5">
                 {loadingSessionHistory ? (
-                  <div
+                  <p
                     data-testid="agent-drawer-session-history-loading"
-                    className="rounded border border-dashed border-border/70 px-3 py-2.5 text-center text-[11px] text-muted-foreground"
+                    className="py-2 text-[11px] text-muted-foreground"
                   >
                     正在读取历史切换记录…
-                  </div>
+                  </p>
                 ) : agentNodeOffline && sessionHistory.length === 0 ? (
-                  <div
+                  <p
                     data-testid="agent-drawer-session-history-offline"
-                    className="rounded border border-dashed border-border/70 px-3 py-2.5 text-center text-[11px] text-muted-foreground"
+                    className="py-2 text-[11px] text-muted-foreground"
                   >
                     所属节点离线，暂无法读取远端历史切换记录
-                  </div>
+                  </p>
                 ) : sessionHistoryError ? (
                   <div
                     data-testid="agent-drawer-session-history-error"
-                    className="rounded border border-destructive/40 bg-destructive/10 px-2.5 py-2 text-[11px] text-destructive"
+                    className="rounded-xl bg-destructive/10 px-3 py-2 text-[11px] text-destructive"
                   >
                     {sessionHistoryError}
                   </div>
                 ) : sessionHistory.length === 0 ? (
-                  <div
+                  <p
                     data-testid="agent-drawer-session-history-empty"
-                    className="rounded border border-dashed border-border/70 px-3 py-2.5 text-center text-[11px] text-muted-foreground"
+                    className="py-2 text-[11px] text-muted-foreground/75"
                   >
                     暂无历史引擎与会话归档记录
-                  </div>
+                  </p>
                 ) : (
                   <div className="space-y-1.5" data-testid="agent-drawer-session-history-list">
                     {sessionHistory.map((entry) => (
                       <div
                         key={entry.id}
                         data-testid={`agent-drawer-history-item-${entry.id}`}
-                        className="rounded border border-border/70 bg-background/60 px-2.5 py-2 text-[11px]"
+                        className="rounded-xl bg-[var(--surface-bubble)] px-3 py-2.5 text-[11px]"
                       >
                         <div className="flex items-center justify-between gap-2">
                           <span className="inline-flex min-w-0 items-center gap-1.5 font-medium text-foreground">
@@ -1107,7 +1110,7 @@ function AgentDetailDrawerContent({
                               className="h-3.5 w-3.5 shrink-0"
                             />
                             <span className="truncate">{getProviderDisplayLabel(entry.provider)}</span>
-                            <span className="rounded border border-border/60 bg-muted/50 px-1 py-0.5 text-[9px] font-normal text-muted-foreground">
+                            <span className="rounded-md bg-[var(--surface-active)] px-1.5 py-0.5 text-[9px] font-normal text-muted-foreground">
                               {getSwitchReasonLabel(entry.switchReason)}
                             </span>
                           </span>
@@ -1122,7 +1125,7 @@ function AgentDetailDrawerContent({
                           {entry.hasHandoff && (
                             <span
                               data-testid={`agent-drawer-history-handoff-${entry.id}`}
-                              className="rounded border border-emerald-500/35 bg-emerald-500/10 px-1.5 py-0.5 text-[9px] font-medium text-emerald-700 dark:text-emerald-300"
+                              className="rounded-md bg-emerald-500/15 px-1.5 py-0.5 text-[9px] font-medium text-emerald-700 dark:text-emerald-300"
                             >
                               含交接单
                             </span>

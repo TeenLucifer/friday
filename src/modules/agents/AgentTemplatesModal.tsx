@@ -473,25 +473,25 @@ function AgentTemplatesModalContent({
         aria-modal="true"
         aria-label="人员模板管理"
         data-testid="agent-templates-modal"
-        className="flex h-[min(640px,88vh)] w-full max-w-3xl flex-col overflow-hidden rounded-lg border border-border bg-card text-card-foreground shadow-2xl"
+        className="flex h-[min(640px,86vh)] w-full max-w-3xl flex-col overflow-hidden rounded-2xl border border-[var(--surface-hairline)] bg-[var(--surface-sidebar)] text-foreground shadow-2xl"
       >
         {/* Modal Header */}
-        <div className="flex shrink-0 items-center justify-between gap-3 border-b border-border bg-background/50 px-4 py-3">
+        <div className="flex shrink-0 items-center justify-between gap-3 border-b border-[var(--surface-hairline)] bg-[var(--surface-sidebar)] px-5 py-3.5">
           <div className="flex items-center gap-2">
             <FileCode2 className="h-4 w-4 text-primary" />
             <h2 className="text-sm font-semibold text-foreground">人员模板管理</h2>
           </div>
 
-          <div role="tablist" aria-label="模板类型切换" className="inline-flex rounded-md border border-border bg-background p-0.5">
+          <div role="tablist" aria-label="模板类型切换" className="inline-flex rounded-lg bg-[var(--surface-bubble)] p-0.5">
             <button
               type="button"
               role="tab"
               aria-selected={activeTab === 'global'}
               data-testid="agent-templates-tab-global"
               onClick={() => setActiveTab('global')}
-              className={`inline-flex items-center gap-1.5 rounded px-2.5 py-1 text-xs font-medium transition-colors ${
+              className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${
                 activeTab === 'global'
-                  ? 'bg-primary text-primary-foreground'
+                  ? 'bg-[var(--surface-active)] text-foreground'
                   : 'text-muted-foreground hover:text-foreground'
               }`}
             >
@@ -504,9 +504,9 @@ function AgentTemplatesModalContent({
               aria-selected={activeTab === 'roles'}
               data-testid="agent-templates-tab-roles"
               onClick={() => setActiveTab('roles')}
-              className={`inline-flex items-center gap-1.5 rounded px-2.5 py-1 text-xs font-medium transition-colors ${
+              className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${
                 activeTab === 'roles'
-                  ? 'bg-primary text-primary-foreground'
+                  ? 'bg-[var(--surface-active)] text-foreground'
                   : 'text-muted-foreground hover:text-foreground'
               }`}
             >
@@ -519,7 +519,7 @@ function AgentTemplatesModalContent({
             type="button"
             aria-label="关闭人员模板管理弹窗"
             onClick={onClose}
-            className="rounded p-1 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+            className="rounded-lg p-1 text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground"
           >
             <PixelCloseIcon className="h-3.5 w-3.5" />
           </button>
@@ -529,13 +529,13 @@ function AgentTemplatesModalContent({
         {hasMultipleNodes && (
           <div
             data-testid="agent-templates-node-bar"
-            className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border/70 bg-muted/25 px-4 py-2"
+            className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--surface-hairline)] bg-[var(--surface-sidebar)] px-5 py-2"
           >
             <div
               role="group"
               aria-label="选择模板所属节点"
               data-testid="agent-templates-node-switcher"
-              className="inline-flex h-7 items-center rounded-md border border-input bg-background p-0.5 text-xs"
+              className="inline-flex h-7 items-center rounded-lg bg-[var(--surface-bubble)] p-0.5 text-xs"
             >
               {orderedNodes.map((node) => {
                 const nid = normalizePeerId(node.id, selfPeerId);
@@ -552,13 +552,13 @@ function AgentTemplatesModalContent({
                     disabled={isOffline || syncingNodes}
                     title={isOffline ? `${label}（离线，暂不可访问）` : label}
                     onClick={() => handleSwitchTargetNode(node.id)}
-                    className={`inline-flex h-full items-center gap-1 rounded px-2 font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${
+                    className={`inline-flex h-full items-center gap-1.5 rounded-md px-2.5 font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${
                       isSelected
-                        ? 'bg-primary/15 text-foreground'
+                        ? 'bg-[var(--surface-active)] text-foreground'
                         : 'text-muted-foreground hover:text-foreground'
                     }`}
                   >
-                    <span className="font-pixel text-[8px] uppercase opacity-70">
+                    <span className="text-[10px] font-medium uppercase opacity-65">
                       {formatPlatformBadge(node.platform, isRemote)}
                     </span>
                     <span className="max-w-[130px] truncate">{label}</span>
@@ -587,7 +587,7 @@ function AgentTemplatesModalContent({
                 data-testid="agent-templates-sync-nodes"
                 disabled={syncingNodes || loading || otherOnlineNodes.length === 0}
                 onClick={() => void handleSyncToOtherNodes()}
-                className="inline-flex h-7 items-center gap-1.5 rounded-md border border-border bg-background px-2.5 text-[11px] font-medium text-foreground transition-colors hover:border-primary/60 hover:text-primary disabled:cursor-not-allowed disabled:opacity-45"
+                className="inline-flex h-7 items-center gap-1.5 rounded-lg bg-[var(--surface-bubble)] px-2.5 text-[11px] font-medium text-foreground transition-colors hover:bg-[var(--surface-hover)] disabled:cursor-not-allowed disabled:opacity-45"
               >
                 <RefreshCw className={`h-3 w-3 ${syncingNodes ? 'animate-spin' : ''}`} />
                 <span>{syncingNodes ? '同步中…' : '同步到其他在线节点'}</span>
@@ -597,19 +597,19 @@ function AgentTemplatesModalContent({
         )}
 
         {loadError && (
-          <div role="alert" className="shrink-0 border-b border-border bg-destructive/10 px-4 py-2 text-xs text-destructive">
+          <div role="alert" className="shrink-0 border-b border-[var(--surface-hairline)] bg-destructive/10 px-5 py-2 text-xs text-destructive">
             {loadError}
           </div>
         )}
 
         {/* Modal Body */}
         {loading ? (
-          <div className="flex flex-1 items-center justify-center gap-2 text-xs text-muted-foreground">
+          <div className="flex flex-1 items-center justify-center gap-2 bg-[var(--surface-chat)] text-xs text-muted-foreground">
             <PixelBusyMatrix className="h-3 w-3 shrink-0" />
             <span>正在加载模板配置…</span>
           </div>
         ) : activeTab === 'global' ? (
-          <div data-testid="agent-templates-global-panel" className="flex min-h-0 flex-1 flex-col gap-3 p-4">
+          <div data-testid="agent-templates-global-panel" className="flex min-h-0 flex-1 flex-col gap-3 bg-[var(--surface-chat)] p-5">
             <textarea
               aria-label="通用人员模板内容"
               data-testid="agent-templates-global-textarea"
@@ -619,7 +619,7 @@ function AgentTemplatesModalContent({
                 if (globalFeedback?.kind === 'success') setGlobalFeedback(null);
               }}
               placeholder="输入通用人员规范（Markdown）…"
-              className="min-h-0 flex-1 resize-none rounded-md border border-input bg-background p-3 font-mono text-xs leading-relaxed text-foreground placeholder:text-muted-foreground/60 focus:border-primary focus:outline-none"
+              className="min-h-0 flex-1 resize-none rounded-xl border border-[var(--surface-hairline)] bg-[var(--surface-bubble)] p-3.5 font-mono text-xs leading-relaxed text-foreground placeholder:text-muted-foreground/60 focus:border-primary/50 focus:outline-none"
             />
 
             <div className="flex shrink-0 items-center justify-between gap-2">
@@ -645,7 +645,7 @@ function AgentTemplatesModalContent({
                 data-testid="agent-templates-save-global"
                 disabled={savingGlobal}
                 onClick={() => void handleSaveGlobal()}
-                className="friday-pixel-btn inline-flex h-8 items-center gap-1.5 bg-primary px-3.5 text-xs font-medium text-primary-foreground transition-opacity hover:opacity-90 disabled:opacity-50"
+                className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-primary px-4 text-xs font-medium text-primary-foreground transition-colors hover:bg-primary/90 disabled:opacity-50"
               >
                 {savingGlobal ? <PixelBusyMatrix className="h-3 w-3 shrink-0" /> : <Save className="h-3.5 w-3.5" />}
                 <span>{savingGlobal ? '保存中…' : '保存通用模板'}</span>
@@ -653,10 +653,10 @@ function AgentTemplatesModalContent({
             </div>
           </div>
         ) : (
-          <div data-testid="agent-templates-roles-panel" className="flex min-h-0 flex-1 divide-x divide-border">
+          <div data-testid="agent-templates-roles-panel" className="flex min-h-0 flex-1 divide-x divide-[var(--surface-hairline)]">
             {/* Left Sidebar: Role List + "+ 新建职能" */}
-            <div className="flex w-52 shrink-0 flex-col bg-background/40">
-              <div className="flex items-center justify-between border-b border-border/70 px-3 py-2">
+            <div className="flex w-52 shrink-0 flex-col bg-[var(--surface-sidebar)]">
+              <div className="flex items-center justify-between border-b border-[var(--surface-hairline)] px-3.5 py-2.5">
                 <span className="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
                   职能列表
                 </span>
@@ -664,7 +664,7 @@ function AgentTemplatesModalContent({
                   type="button"
                   data-testid="agent-templates-add-role"
                   onClick={handleStartCreateRole}
-                  className="inline-flex items-center gap-0.5 rounded border border-border bg-card px-1.5 py-0.5 text-[11px] font-medium text-foreground transition-colors hover:border-primary/60 hover:text-primary"
+                  className="inline-flex items-center gap-0.5 rounded-md bg-[var(--surface-bubble)] px-2 py-0.5 text-[11px] font-medium text-foreground transition-colors hover:bg-[var(--surface-hover)]"
                 >
                   <Plus className="h-3 w-3" />
                   <span>新建职能</span>
@@ -680,16 +680,16 @@ function AgentTemplatesModalContent({
                       type="button"
                       data-testid={`agent-templates-role-item-${item.roleName}`}
                       onClick={() => selectRole(item.roleName, roleTemplates)}
-                      className={`flex w-full items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-left text-xs transition-colors ${
+                      className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors ${
                         isSelected
-                          ? 'bg-primary/15 font-medium text-primary'
-                          : 'text-foreground/85 hover:bg-accent/60'
+                          ? 'bg-[var(--surface-active)] font-medium text-foreground'
+                          : 'text-foreground/80 hover:bg-[var(--surface-hover)]'
                       }`}
                     >
                       <span className="truncate">{item.roleName}</span>
                       <span
                         data-testid={`agent-templates-role-count-${item.roleName}`}
-                        className="font-pixel shrink-0 rounded-sm bg-muted px-1.5 py-0.5 text-[9px] tabular-nums text-muted-foreground"
+                        className="shrink-0 text-[10px] tabular-nums text-muted-foreground"
                       >
                         {item.activeCount}人
                       </span>
@@ -700,9 +700,9 @@ function AgentTemplatesModalContent({
             </div>
 
             {/* Right Editor: New Role Name Input (create mode) or Read-Only Role Title (edit mode) + Role Markdown */}
-            <div className="flex min-w-0 flex-1 flex-col gap-3 p-4">
+            <div className="flex min-w-0 flex-1 flex-col gap-3 bg-[var(--surface-chat)] p-5">
               {isCreatingRole ? (
-                <label className="block space-y-1">
+                <label className="block space-y-1.5">
                   <span className="text-[11px] font-medium text-muted-foreground">新职能名称</span>
                   <input
                     ref={newRoleNameInputRef}
@@ -715,11 +715,11 @@ function AgentTemplatesModalContent({
                       if (roleFeedback?.kind === 'success') setRoleFeedback(null);
                     }}
                     placeholder="如：工程全栈、算法全栈"
-                    className="h-8 w-full rounded-md border border-input bg-background px-2.5 text-xs text-foreground placeholder:text-muted-foreground/60 focus:border-primary focus:outline-none"
+                    className="h-8 w-full rounded-lg border border-[var(--surface-hairline)] bg-[var(--surface-bubble)] px-3 text-xs text-foreground placeholder:text-muted-foreground/60 focus:border-primary/50 focus:outline-none"
                   />
                 </label>
               ) : (
-                <div className="flex items-center justify-between gap-2 rounded-md border border-border/70 bg-background/50 px-3 py-2">
+                <div className="flex items-center justify-between gap-2 rounded-xl bg-[var(--surface-bubble)] px-3.5 py-2">
                   <div className="flex min-w-0 items-center gap-2">
                     <span className="text-[11px] text-muted-foreground">当前职能</span>
                     <span
@@ -730,14 +730,14 @@ function AgentTemplatesModalContent({
                     </span>
                   </div>
                   {currentRoleItem && (
-                    <span className="font-pixel shrink-0 rounded-sm bg-muted px-1.5 py-0.5 text-[9px] tabular-nums text-muted-foreground">
+                    <span className="shrink-0 text-[11px] tabular-nums text-muted-foreground">
                       {currentRoleItem.activeCount}人
                     </span>
                   )}
                 </div>
               )}
 
-              <label className="flex min-h-0 flex-1 flex-col space-y-1">
+              <label className="flex min-h-0 flex-1 flex-col space-y-1.5">
                 <span className="text-[11px] font-medium text-muted-foreground">
                   职能通用描述 Markdown
                 </span>
@@ -750,7 +750,7 @@ function AgentTemplatesModalContent({
                     if (roleFeedback?.kind === 'success') setRoleFeedback(null);
                   }}
                   placeholder="输入职能描述（Markdown）…"
-                  className="min-h-0 flex-1 resize-none rounded-md border border-input bg-background p-3 font-mono text-xs leading-relaxed text-foreground placeholder:text-muted-foreground/60 focus:border-primary focus:outline-none"
+                  className="min-h-0 flex-1 resize-none rounded-xl border border-[var(--surface-hairline)] bg-[var(--surface-bubble)] p-3.5 font-mono text-xs leading-relaxed text-foreground placeholder:text-muted-foreground/60 focus:border-primary/50 focus:outline-none"
                 />
               </label>
 
@@ -758,7 +758,7 @@ function AgentTemplatesModalContent({
               {confirmDeleteRole && selectedRoleName && (
                 <div
                   data-testid="agent-templates-delete-confirm"
-                  className="flex items-center justify-between gap-2 rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive"
+                  className="flex items-center justify-between gap-2 rounded-xl bg-destructive/10 px-3 py-2 text-xs text-destructive"
                 >
                   <span>确认删除职能模板「{selectedRoleName}」？（不会删除已有人员）</span>
                   <div className="flex shrink-0 items-center gap-1.5">
@@ -766,7 +766,7 @@ function AgentTemplatesModalContent({
                       type="button"
                       data-testid="agent-templates-delete-cancel"
                       onClick={() => setConfirmDeleteRole(false)}
-                      className="rounded border border-border bg-card px-2 py-0.5 text-[11px] text-foreground hover:bg-accent"
+                      className="rounded-md bg-[var(--surface-sidebar)] px-2.5 py-1 text-[11px] text-foreground hover:bg-[var(--surface-hover)]"
                     >
                       取消
                     </button>
@@ -775,7 +775,7 @@ function AgentTemplatesModalContent({
                       data-testid="agent-templates-delete-confirm-btn"
                       disabled={deletingRole}
                       onClick={() => void handleDeleteRole()}
-                      className="rounded bg-destructive px-2.5 py-0.5 text-[11px] font-medium text-destructive-foreground disabled:opacity-50"
+                      className="rounded-md bg-destructive px-2.5 py-1 text-[11px] font-medium text-destructive-foreground disabled:opacity-50"
                     >
                       {deletingRole ? '删除中…' : '确认删除'}
                     </button>
@@ -790,7 +790,7 @@ function AgentTemplatesModalContent({
                       type="button"
                       data-testid="agent-templates-delete-role"
                       onClick={() => setConfirmDeleteRole(true)}
-                      className="inline-flex h-7 items-center gap-1 rounded border border-border/80 bg-background px-2 text-[11px] text-muted-foreground transition-colors hover:border-destructive/60 hover:bg-destructive/10 hover:text-destructive"
+                      className="inline-flex h-7 items-center gap-1 rounded-lg bg-[var(--surface-bubble)] px-2.5 text-[11px] text-muted-foreground transition-colors hover:bg-destructive/15 hover:text-destructive"
                     >
                       <Trash2 className="h-3 w-3" />
                       <span>删除职能模板</span>
@@ -818,7 +818,7 @@ function AgentTemplatesModalContent({
                   data-testid="agent-templates-save-role"
                   disabled={savingRole}
                   onClick={() => void handleSaveRole()}
-                  className="friday-pixel-btn inline-flex h-8 items-center gap-1.5 bg-primary px-3.5 text-xs font-medium text-primary-foreground transition-opacity hover:opacity-90 disabled:opacity-50"
+                  className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-primary px-4 text-xs font-medium text-primary-foreground transition-colors hover:bg-primary/90 disabled:opacity-50"
                 >
                   {savingRole ? <PixelBusyMatrix className="h-3 w-3 shrink-0" /> : <Save className="h-3.5 w-3.5" />}
                   <span>{savingRole ? '保存中…' : isCreatingRole ? '创建职能模板' : '保存'}</span>

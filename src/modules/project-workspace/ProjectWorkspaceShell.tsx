@@ -22,7 +22,7 @@ function ProjectWorkspaceShell({
       <TasksProvider>
         <ImBridgeProvider>
           <div
-            className="fixed inset-0 flex bg-background"
+            className="fixed inset-0 flex bg-[var(--surface-chat)]"
             style={{ bottom: 'var(--keyboard-height, 0px)' }}
           >
             <ProjectEffects navigate={navigate} />

@@ -1,8 +1,11 @@
-import React, { useCallback, useMemo, type MouseEvent as ReactMouseEvent } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent } from 'react';
 import {
   DockviewReact,
   themeDracula,
   themeLight,
+  type DockviewApi,
+  type DockviewReadyEvent,
+  type IDockviewPanel,
   type IDockviewPanelHeaderProps,
 } from 'dockview-react';
 
@@ -25,12 +28,57 @@ import {
 } from '@/modules/project-workspace/WorkspaceDockPanels';
 import '@/modules/project-workspace/workspaceDock.css';
 import { useTheme } from '@/shared/context/ThemeContext';
+import { ACTIVE_DOCK_PANEL_EVENT, parseActiveDockPanelEvent } from '@/shared/hooks/useActiveDockPanel';
 import type {
   Project,
   ProjectSession,
   SettingsMainTab,
 } from '@/shared/types';
 import { AppContextMenu, useContextMenu } from '@/shared/ui';
+
+const PRIMARY_DOCK_VIEW_COMPONENTS = new Set([
+  'groupChat',
+  'kanban',
+  'quota-board',
+  'pokedex-board',
+]);
+const WORKSPACE_TERMINAL_COUNT_EVENT = 'workbench:terminal-count';
+const WORKSPACE_FOCUS_TERMINAL_EVENT = 'workbench:focus-existing-terminal';
+
+function readDockPanelComponent(panel: IDockviewPanel | null | undefined): string | null {
+  if (!panel) return null;
+  const fromApi = (panel as { api?: { component?: string } }).api?.component;
+  if (typeof fromApi === 'string' && fromApi.trim()) return fromApi.trim();
+  const direct = (panel as { component?: string }).component;
+  if (typeof direct === 'string' && direct.trim()) return direct.trim();
+  return null;
+}
+
+function isTerminalDockPanel(panel: IDockviewPanel | null | undefined): boolean {
+  if (!panel) return false;
+  if (readDockPanelComponent(panel) === 'terminal') return true;
+  if (typeof panel.id === 'string' && panel.id.startsWith('terminal:')) return true;
+  const params = (panel as { params?: { kind?: string } }).params;
+  return params?.kind === 'terminal';
+}
+
+function shouldHideDockTabBar(
+  groupsCount: number,
+  activeComponent: string | null | undefined,
+): boolean {
+  if (groupsCount !== 1) return false;
+  if (!activeComponent) return false;
+  return PRIMARY_DOCK_VIEW_COMPONENTS.has(activeComponent);
+}
+
+function dispatchTerminalCount(count: number): void {
+  if (typeof window === 'undefined') return;
+  window.dispatchEvent(
+    new CustomEvent<{ count: number }>(WORKSPACE_TERMINAL_COUNT_EVENT, {
+      detail: { count },
+    }),
+  );
+}
 
 type WorkspaceMainProps = {
   projects?: Project[];
@@ -102,6 +150,156 @@ function WorkspaceMain({
     openGroupChat,
   } = manager;
 
+  const [hideTabBar, setHideTabBar] = useState(false);
+  const chromeContainerRef = useRef<HTMLDivElement | null>(null);
+  const chromeDockApiRef = useRef<DockviewApi | null>(null);
+  const chromeDisposablesRef = useRef<Array<{ dispose?: () => void }>>([]);
+  const lastTerminalCountRef = useRef<number>(-1);
+  const lastFocusedTerminalPanelIdRef = useRef<string | null>(null);
+
+  const syncDockChromeState = useCallback((overrideActiveComponent?: string | null) => {
+    const api = chromeDockApiRef.current;
+    if (!api) return;
+    const panels = Array.isArray(api.panels) ? api.panels : [];
+    const groupsCount = Array.isArray(api.groups) && api.groups.length > 0
+      ? api.groups.length
+      : panels.length > 0
+        ? 1
+        : 0;
+    const activePanel = api.activePanel ?? null;
+    const activeComponent = overrideActiveComponent ?? readDockPanelComponent(activePanel);
+    if (activePanel && isTerminalDockPanel(activePanel)) {
+      lastFocusedTerminalPanelIdRef.current = activePanel.id;
+    }
+
+    const terminalPanels = panels.filter((panel) => isTerminalDockPanel(panel));
+    if (
+      lastFocusedTerminalPanelIdRef.current
+      && !terminalPanels.some((panel) => panel.id === lastFocusedTerminalPanelIdRef.current)
+    ) {
+      lastFocusedTerminalPanelIdRef.current = terminalPanels[terminalPanels.length - 1]?.id ?? null;
+    }
+
+    const nextHide = shouldHideDockTabBar(groupsCount, activeComponent);
+    setHideTabBar((prev) => (prev === nextHide ? prev : nextHide));
+
+    const nextTerminalCount = terminalPanels.length;
+    if (lastTerminalCountRef.current !== nextTerminalCount) {
+      lastTerminalCountRef.current = nextTerminalCount;
+      dispatchTerminalCount(nextTerminalCount);
+    }
+  }, []);
+
+  const bindChromeListeners = useCallback(
+    (rawApi: DockviewApi) => {
+      for (const disposable of chromeDisposablesRef.current) {
+        disposable?.dispose?.();
+      }
+      chromeDisposablesRef.current = [];
+
+      const subscribe = (disposable?: { dispose?: () => void }) => {
+        if (disposable) {
+          chromeDisposablesRef.current.push(disposable);
+        }
+      };
+
+      const api = rawApi as DockviewApi & {
+        onDidAddPanel?: (cb: () => void) => { dispose?: () => void };
+        onDidRemovePanel?: (cb: () => void) => { dispose?: () => void };
+        onDidAddGroup?: (cb: () => void) => { dispose?: () => void };
+        onDidRemoveGroup?: (cb: () => void) => { dispose?: () => void };
+        onDidLayoutChange?: (cb: () => void) => { dispose?: () => void };
+      };
+
+      subscribe(
+        api.onDidActivePanelChange?.((activeEvent) => {
+          const panel = activeEvent?.panel ?? null;
+          if (panel && isTerminalDockPanel(panel)) {
+            lastFocusedTerminalPanelIdRef.current = panel.id;
+          }
+          syncDockChromeState(readDockPanelComponent(panel));
+        }),
+      );
+      subscribe(api.onDidAddPanel?.(() => syncDockChromeState()));
+      subscribe(api.onDidRemovePanel?.(() => syncDockChromeState()));
+      subscribe(api.onDidAddGroup?.(() => syncDockChromeState()));
+      subscribe(api.onDidRemoveGroup?.(() => syncDockChromeState()));
+      subscribe(api.onDidLayoutChange?.(() => syncDockChromeState()));
+
+      syncDockChromeState();
+    },
+    [syncDockChromeState],
+  );
+
+  const handleWrappedDockReady = useCallback(
+    (event: DockviewReadyEvent) => {
+      chromeDockApiRef.current = event.api;
+      handleDockReady(event);
+      bindChromeListeners(event.api);
+    },
+    [bindChromeListeners, handleDockReady],
+  );
+
+  useEffect(() => {
+    const handleActiveDockPanelEvent = (event: Event) => {
+      const parsed = parseActiveDockPanelEvent(event);
+      syncDockChromeState(parsed?.component ?? null);
+    };
+    const handleFocusExistingTerminal = () => {
+      const api = chromeDockApiRef.current;
+      if (!api) {
+        openNewTerminal();
+        return;
+      }
+      const panels = Array.isArray(api.panels) ? api.panels : [];
+      const terminalPanels = panels.filter((panel) => isTerminalDockPanel(panel));
+      if (terminalPanels.length === 0) {
+        openNewTerminal();
+        return;
+      }
+      const preferred =
+        (lastFocusedTerminalPanelIdRef.current
+          ? terminalPanels.find((panel) => panel.id === lastFocusedTerminalPanelIdRef.current)
+          : undefined)
+        ?? terminalPanels[terminalPanels.length - 1];
+      preferred?.api?.setActive?.();
+      syncDockChromeState('terminal');
+    };
+    window.addEventListener(ACTIVE_DOCK_PANEL_EVENT, handleActiveDockPanelEvent);
+    window.addEventListener(WORKSPACE_FOCUS_TERMINAL_EVENT, handleFocusExistingTerminal);
+    return () => {
+      window.removeEventListener(ACTIVE_DOCK_PANEL_EVENT, handleActiveDockPanelEvent);
+      window.removeEventListener(WORKSPACE_FOCUS_TERMINAL_EVENT, handleFocusExistingTerminal);
+    };
+  }, [openNewTerminal, syncDockChromeState]);
+
+  // StrictMode-safe subscription lifecycle: dockview-react preserves its instance across React 18's
+  // simulated unmount/remount without re-firing `onReady`, so Mount 2 re-attaches listeners to the
+  // preserved `chromeDockApiRef.current` instead of nulling it out on simulated unmount.
+  useEffect(() => {
+    const api = chromeDockApiRef.current as (DockviewApi & { isDisposed?: boolean }) | null;
+    if (api && !api.isDisposed && chromeDisposablesRef.current.length === 0) {
+      bindChromeListeners(api);
+    }
+    return () => {
+      for (const disposable of chromeDisposablesRef.current) {
+        disposable?.dispose?.();
+      }
+      chromeDisposablesRef.current = [];
+      const currentApi = chromeDockApiRef.current as (DockviewApi & { isDisposed?: boolean }) | null;
+      const isReallyUnmounted =
+        Boolean(currentApi?.isDisposed)
+        || (chromeContainerRef.current !== null && !chromeContainerRef.current.isConnected);
+      if (isReallyUnmounted) {
+        chromeDockApiRef.current = null;
+        if (lastTerminalCountRef.current > 0) {
+          lastTerminalCountRef.current = 0;
+          dispatchTerminalCount(0);
+        }
+      }
+    };
+  }, [bindChromeListeners]);
+
   const tabContextMenu = useContextMenu<{
     api: IDockviewPanelHeaderProps['api'];
     containerApi: IDockviewPanelHeaderProps['containerApi'];
@@ -140,11 +338,15 @@ function WorkspaceMain({
   );
 
   return (
-    <div className="relative flex h-full w-full flex-col overflow-hidden bg-background">
+    <div className="relative flex h-full w-full flex-col overflow-hidden bg-[var(--surface-chat)]">
       <div
+        ref={chromeContainerRef}
         data-testid="workspace-dockview-container"
         data-mobile={isMobile ? 'true' : 'false'}
-        className="workspace-dockview min-h-0 flex-1 overflow-hidden"
+        data-tabs-hidden={hideTabBar ? 'true' : 'false'}
+        className={`workspace-dockview min-h-0 flex-1 overflow-hidden ${
+          hideTabBar ? 'workspace-dockview--tabs-hidden' : ''
+        }`}
       >
         <DockActionsProvider value={dockActions}>
           <DockviewReact
@@ -154,7 +356,7 @@ function WorkspaceMain({
             defaultTabComponent={WorkspaceDefaultDockTab}
             rightHeaderActionsComponent={DockHeaderActions}
             watermarkComponent={DockWatermark}
-            onReady={handleDockReady}
+            onReady={handleWrappedDockReady}
           />
         </DockActionsProvider>
         <AppContextMenu

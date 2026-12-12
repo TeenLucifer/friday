@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { RefreshCw } from 'lucide-react';
+import { ChevronDown, RefreshCw } from 'lucide-react';
 
 import { isNodeOnline, NodePillSwitcher, useNodes } from '@/modules/nodes';
 import { useQuotaSnapshot } from '@/modules/sidebar/hooks/useQuotaSnapshot';
@@ -75,7 +75,7 @@ function QuotaWindowRow({
           </span>
         )}
       </div>
-      <div className="h-1.5 w-full overflow-hidden rounded-full bg-muted/85">
+      <div className="h-1.5 w-full overflow-hidden rounded-full bg-[var(--surface-active)]">
         <div
           data-testid={`quota-window-bar-${windowItem.id}`}
           data-tone={tone}
@@ -98,7 +98,7 @@ function QuotaBalanceMetric({ balance }: { balance: QuotaBalanceSnapshot }) {
       <div className="flex min-w-0 flex-wrap items-baseline gap-1.5">
         <span className="text-xs font-medium text-muted-foreground">{label}</span>
         {note && (
-          <span className="rounded-[3px] bg-muted/70 px-1.5 py-0.5 text-[11px] leading-none text-muted-foreground">
+          <span className="rounded-md bg-[var(--surface-active)] px-1.5 py-0.5 text-[11px] leading-none text-muted-foreground">
             {note}
           </span>
         )}
@@ -132,16 +132,16 @@ function ProviderQuotaCard({
       data-testid={`quota-provider-section-${itemKey}`}
       data-provider={item.provider}
       data-status={item.status}
-      className="flex h-full flex-col gap-4 rounded-lg border border-border/70 bg-card/60 p-4"
+      className="flex h-full flex-col gap-4 rounded-xl bg-[var(--surface-bubble)] p-4"
     >
       {/* Card Header: Provider + Plan + Stale (+ optional Node Platform Badge when viewing multiple nodes) */}
-      <div className="flex items-center justify-between gap-3 border-b border-border/50 pb-2.5">
+      <div className="flex items-center justify-between gap-3 border-b border-[var(--surface-hairline)] pb-2.5">
         <div className="flex min-w-0 flex-wrap items-center gap-2">
           <h2 className="text-[15px] font-semibold tracking-tight text-foreground">
             {item.displayName}
           </h2>
           {item.planLabel && (
-            <span className="rounded-[3px] border border-border/60 bg-muted/70 px-1.5 py-0.5 text-[11px] font-medium leading-none text-muted-foreground">
+            <span className="rounded-md bg-[var(--surface-active)] px-1.5 py-0.5 text-[11px] font-medium leading-none text-muted-foreground">
               {item.planLabel}
             </span>
           )}
@@ -152,7 +152,7 @@ function ProviderQuotaCard({
             <span
               data-testid={`quota-stale-badge-${itemKey}`}
               title="当前展示的是缓存数据"
-              className="rounded-[3px] bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium leading-none text-amber-600 dark:text-amber-400"
+              className="rounded-md bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium leading-none text-amber-600 dark:text-amber-400"
             >
               缓存
             </span>
@@ -161,7 +161,7 @@ function ProviderQuotaCard({
             <span
               data-testid={`quota-platform-badge-${itemKey}`}
               title={item.nodeName || platformBadge}
-              className="font-pixel shrink-0 rounded-[2px] border border-border/60 bg-muted/60 px-1.5 py-0.5 text-[9px] leading-none text-muted-foreground"
+              className="shrink-0 rounded-md bg-[var(--surface-active)] px-1.5 py-0.5 text-[10px] font-medium uppercase leading-none text-muted-foreground"
             >
               {platformBadge}
             </span>
@@ -181,7 +181,7 @@ function ProviderQuotaCard({
                 return (
                   <div
                     key={`${group.name || 'group'}-${groupIdx}`}
-                    className={groupIdx > 0 ? 'space-y-2.5 border-t border-border/40 pt-3.5' : 'space-y-2.5'}
+                    className={groupIdx > 0 ? 'space-y-2.5 border-t border-[var(--surface-hairline)] pt-3.5' : 'space-y-2.5'}
                   >
                     {(showName || description) && (
                       <div className="space-y-0.5">
@@ -216,7 +216,7 @@ function ProviderQuotaCard({
             <div
               className={
                 item.groups.length > 0
-                  ? 'space-y-2.5 border-t border-border/50 pt-3.5'
+                  ? 'space-y-2.5 border-t border-[var(--surface-hairline)] pt-3.5'
                   : 'space-y-2.5'
               }
             >
@@ -265,7 +265,7 @@ function ProviderQuotaCard({
             data-testid={`quota-retry-btn-${itemKey}`}
             disabled={isRefreshing}
             onClick={onRetry}
-            className="shrink-0 rounded-md border border-border bg-background px-2 py-1 text-[11px] font-medium text-foreground transition-colors hover:bg-accent disabled:opacity-45"
+            className="shrink-0 rounded-lg bg-[var(--surface-chat)] px-2.5 py-1 text-[11px] font-medium text-foreground transition-colors hover:bg-[var(--surface-hover)] disabled:opacity-45"
           >
             重试
           </button>
@@ -294,11 +294,16 @@ export default function QuotaBoardPanel() {
     silent: false,
   });
   const [nowMs, setNowMs] = useState(() => Date.now());
+  const [inactiveExpanded, setInactiveExpanded] = useState(false);
 
   useEffect(() => {
     const id = window.setInterval(() => setNowMs(Date.now()), 30_000);
     return () => window.clearInterval(id);
   }, []);
+
+  useEffect(() => {
+    setInactiveExpanded(false);
+  }, [normalizedActiveNodeId]);
 
   const items = data?.items;
   const sortedItems = useMemo(
@@ -316,9 +321,19 @@ export default function QuotaBoardPanel() {
     [nodeItems],
   );
 
+  const activeItems = useMemo(
+    () => visibleItems.filter((item) => item.status !== 'unsupported' && item.status !== 'unconfigured'),
+    [visibleItems],
+  );
+
+  const inactiveItems = useMemo(
+    () => visibleItems.filter((item) => item.status === 'unsupported' || item.status === 'unconfigured'),
+    [visibleItems],
+  );
+
   const gridClassName = useMemo(
-    () => getQuotaGridClassName(visibleItems.length),
-    [visibleItems.length],
+    () => getQuotaGridClassName(activeItems.length),
+    [activeItems.length],
   );
 
   const activeNodeLabel = useMemo(() => {
@@ -331,10 +346,10 @@ export default function QuotaBoardPanel() {
   return (
     <div
       data-testid="quota-board-panel"
-      className="flex h-full min-h-0 flex-col overflow-hidden bg-background"
+      className="flex h-full min-h-0 flex-col overflow-hidden bg-[var(--surface-chat)]"
     >
       {/* Single-row top toolbar aligned with TeamBoard / KanbanBoard */}
-      <header className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border bg-card/60 px-4 py-2">
+      <header className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--surface-hairline)] bg-[var(--surface-chat)] px-4 py-2.5">
         <div className="flex flex-wrap items-center gap-2">
           <div className="flex items-center gap-2">
             <PixelQuotaIcon className="h-4 w-4 shrink-0 text-foreground/85" />
@@ -366,7 +381,7 @@ export default function QuotaBoardPanel() {
             title="刷新额度"
             disabled={isRefreshing}
             onClick={() => void refresh()}
-            className="inline-flex h-7 items-center gap-1.5 rounded-md border border-border bg-background px-2.5 text-xs font-medium text-muted-foreground transition-colors hover:border-primary/50 hover:text-foreground disabled:opacity-50"
+            className="inline-flex h-7 items-center gap-1.5 rounded-lg bg-[var(--surface-bubble)] px-2.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground disabled:opacity-50"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${isRefreshing ? 'animate-spin' : ''}`} />
             <span>刷新</span>
@@ -385,21 +400,21 @@ export default function QuotaBoardPanel() {
               {[0, 1, 2].map((index) => (
                 <div
                   key={index}
-                  className="space-y-3 rounded-lg border border-border/60 bg-card/50 p-4"
+                  className="space-y-3 rounded-xl bg-[var(--surface-bubble)] p-4"
                 >
                   <div className="flex items-center justify-between">
-                    <div className="h-4 w-24 animate-pulse rounded bg-muted/70" />
-                    <div className="h-4 w-10 animate-pulse rounded bg-muted/60" />
+                    <div className="h-4 w-24 animate-pulse rounded bg-[var(--surface-active)]" />
+                    <div className="h-4 w-10 animate-pulse rounded bg-[var(--surface-active)]" />
                   </div>
-                  <div className="h-1.5 w-full animate-pulse rounded-full bg-muted/70" />
-                  <div className="h-1.5 w-4/5 animate-pulse rounded-full bg-muted/60" />
+                  <div className="h-1.5 w-full animate-pulse rounded-full bg-[var(--surface-active)]" />
+                  <div className="h-1.5 w-4/5 animate-pulse rounded-full bg-[var(--surface-active)]" />
                 </div>
               ))}
             </div>
           ) : error && !data ? (
             <div
               data-testid="quota-top-error"
-              className="flex flex-col items-start gap-3 rounded-lg border border-border/70 bg-card/60 p-4 text-xs"
+              className="flex flex-col items-start gap-3 rounded-xl bg-[var(--surface-bubble)] p-4 text-xs"
             >
               <p className="text-rose-600/90 dark:text-rose-400/90">{error}</p>
               <button
@@ -407,7 +422,7 @@ export default function QuotaBoardPanel() {
                 data-testid="quota-top-retry-btn"
                 disabled={isRefreshing}
                 onClick={() => void refresh()}
-                className="rounded-md border border-border bg-background px-2.5 py-1 text-xs font-medium text-foreground transition-colors hover:bg-accent disabled:opacity-50"
+                className="rounded-lg bg-[var(--surface-chat)] px-2.5 py-1 text-xs font-medium text-foreground transition-colors hover:bg-[var(--surface-hover)] disabled:opacity-50"
               >
                 重试
               </button>
@@ -434,7 +449,7 @@ export default function QuotaBoardPanel() {
                   {SUPPORTED_QUOTA_AGENTS.map((agentName) => (
                     <span
                       key={agentName}
-                      className="rounded border border-border/60 bg-muted/50 px-1.5 py-0.5 text-[11px] text-muted-foreground"
+                      className="rounded-md bg-[var(--surface-bubble)] px-2 py-0.5 text-[11px] text-muted-foreground"
                     >
                       {agentName}
                     </span>
@@ -443,21 +458,98 @@ export default function QuotaBoardPanel() {
               )}
             </div>
           ) : (
-            <div
-              data-testid="quota-board-grid"
-              data-card-count={visibleItems.length}
-              className={gridClassName}
-            >
-              {visibleItems.map((item) => (
-                <ProviderQuotaCard
-                  key={`${item.provider}:${item.nodeId}`}
-                  item={item}
-                  nowMs={nowMs}
-                  isRefreshing={isRefreshing}
-                  onRetry={() => void refresh()}
-                  showPlatformBadge={false}
-                />
-              ))}
+            <div className="space-y-4">
+              {activeItems.length > 0 && (
+                <div
+                  data-testid="quota-board-grid"
+                  data-card-count={activeItems.length}
+                  className={gridClassName}
+                >
+                  {activeItems.map((item) => (
+                    <ProviderQuotaCard
+                      key={`${item.provider}:${item.nodeId}`}
+                      item={item}
+                      nowMs={nowMs}
+                      isRefreshing={isRefreshing}
+                      onRetry={() => void refresh()}
+                      showPlatformBadge={false}
+                    />
+                  ))}
+                </div>
+              )}
+
+              {inactiveItems.length > 0 && (
+                <div data-testid="quota-inactive-channels" className="space-y-1.5">
+                  <button
+                    type="button"
+                    data-testid="quota-inactive-channels-toggle"
+                    aria-expanded={inactiveExpanded}
+                    onClick={() => setInactiveExpanded((prev) => !prev)}
+                    className="flex w-full items-center justify-between gap-3 rounded-xl bg-[var(--surface-bubble)] px-3.5 py-2.5 text-left text-xs text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground"
+                  >
+                    <div className="flex min-w-0 items-center gap-2">
+                      <span className="shrink-0 font-medium text-foreground/85">
+                        未启用通道 ({inactiveItems.length})
+                      </span>
+                      <span className="truncate text-[11px] text-muted-foreground">
+                        {inactiveItems.map((item) => item.displayName).join(' · ')}
+                      </span>
+                    </div>
+                    <ChevronDown
+                      className={`h-3.5 w-3.5 shrink-0 transition-transform ${
+                        inactiveExpanded ? 'rotate-180' : ''
+                      }`}
+                    />
+                  </button>
+
+                  {inactiveExpanded && (
+                    <div
+                      data-testid="quota-inactive-channels-list"
+                      className="divide-y divide-[var(--surface-hairline)] rounded-xl bg-[var(--surface-bubble)] px-3.5"
+                    >
+                      {inactiveItems.map((item) => {
+                        const itemKey = `${item.provider}-${item.nodeId}`;
+                        const endpointHost = formatEndpointHost(item.endpoint);
+                        return (
+                          <section
+                            key={`${item.provider}:${item.nodeId}`}
+                            data-testid={`quota-provider-section-${itemKey}`}
+                            data-provider={item.provider}
+                            data-status={item.status}
+                            className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1 py-2.5 text-xs"
+                          >
+                            <div className="flex items-center gap-2">
+                              <span className="font-medium text-foreground">{item.displayName}</span>
+                              {item.planLabel && (
+                                <span className="rounded-md bg-[var(--surface-active)] px-1.5 py-0.5 text-[10px] font-medium leading-none text-muted-foreground">
+                                  {item.planLabel}
+                                </span>
+                              )}
+                            </div>
+                            <div
+                              data-testid={`quota-muted-state-${itemKey}`}
+                              className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-muted-foreground"
+                            >
+                              <span>
+                                {item.errorMessage?.trim()
+                                  || (item.status === 'unsupported' ? '当前通道不支持额度查询' : '未检测到本地配置')}
+                              </span>
+                              {endpointHost && (
+                                <span
+                                  className="break-all font-mono text-[11px] text-muted-foreground/80"
+                                  title={endpointHost}
+                                >
+                                  {endpointHost}
+                                </span>
+                              )}
+                            </div>
+                          </section>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
           )}
         </div>

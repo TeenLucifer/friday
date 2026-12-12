@@ -53,7 +53,7 @@ import {
   useGroupChatOptional,
   type StartDmTarget,
 } from '@/modules/group-chat/context/GroupChatContext';
-import { PokemonAvatar, readAvatarPokemonId } from '@/modules/group-chat/GroupChatAvatar';
+import { PokeBallAvatar, PokemonAvatar, readAvatarPokemonId } from '@/modules/group-chat/GroupChatAvatar';
 import '@/modules/group-chat/groupChatMarkdown.css';
 import {
   buildInlineMentionPlan,
@@ -178,15 +178,11 @@ const OVERFLOW_TOLERANCE_PX = 6;
 const GROUP_MARKDOWN_PROSE_CLASS =
   'group-chat-markdown prose prose-sm max-w-none break-words text-[14px] leading-[1.55] text-foreground dark:prose-invert prose-headings:my-1.5 prose-headings:text-[14px] prose-headings:font-semibold prose-p:my-1 prose-p:text-[14px] prose-blockquote:my-1.5 prose-blockquote:border-l-border prose-blockquote:text-[13.5px] prose-blockquote:text-muted-foreground prose-code:rounded prose-code:bg-black/[0.06] dark:prose-code:bg-white/[0.08] prose-code:px-1 prose-code:py-0.5 prose-code:text-xs prose-code:before:content-none prose-code:after:content-none prose-pre:my-2 prose-pre:overflow-x-auto prose-pre:text-xs prose-li:text-[14px] prose-table:text-xs';
 
-const USER_MARKDOWN_PROSE_CLASS =
-  'group-chat-markdown prose prose-sm prose-invert max-w-none break-words text-[14px] leading-[1.55] text-white prose-headings:my-1.5 prose-headings:text-[14px] prose-headings:font-semibold prose-headings:text-white prose-p:my-1 prose-p:text-[14px] prose-p:text-white prose-strong:text-white prose-a:text-white prose-a:underline prose-blockquote:my-1.5 prose-blockquote:border-l-white/40 prose-blockquote:text-[13.5px] prose-blockquote:text-white/90 prose-code:rounded prose-code:bg-white/15 prose-code:px-1 prose-code:py-0.5 prose-code:text-xs prose-code:text-white prose-code:before:content-none prose-code:after:content-none prose-pre:my-2 prose-pre:overflow-x-auto prose-pre:bg-black/25 prose-pre:text-xs prose-li:text-[14px] prose-li:text-white prose-table:text-xs';
-
 type CollapsibleContentProps = {
   maxHeightPx: number;
   fadeFromClass: string;
   contentSignature: string;
   testId?: string;
-  variant?: 'default' | 'onPrimary';
   children: ReactNode;
 };
 
@@ -195,7 +191,6 @@ function CollapsibleContent({
   fadeFromClass,
   contentSignature,
   testId,
-  variant = 'default',
   children,
 }: CollapsibleContentProps) {
   // Tracks whether the user manually expanded an overflowing block in this card.
@@ -246,20 +241,12 @@ function CollapsibleContent({
       </div>
 
       {isOverflowing && (
-        <div
-          className={`mt-2 flex items-center justify-center border-t pt-2 ${
-            variant === 'onPrimary' ? 'border-white/25' : 'border-border/50'
-          }`}
-        >
+        <div className="mt-2 flex items-center justify-center border-t border-border/50 pt-2">
           <button
             type="button"
             aria-expanded={expanded}
             onClick={() => setExpanded((prev) => !prev)}
-            className={
-              variant === 'onPrimary'
-                ? 'inline-flex items-center gap-1 rounded-md border border-white/30 bg-white/15 px-3 py-0.5 text-[11px] font-medium text-white shadow-sm transition-colors hover:bg-white/25'
-                : 'inline-flex items-center gap-1 rounded-md border border-border/70 bg-background/90 px-3 py-0.5 text-[11px] font-medium text-primary shadow-sm transition-colors hover:border-primary/40 hover:bg-primary/10'
-            }
+            className="inline-flex items-center gap-1 rounded-md border border-border/70 bg-background/90 px-3 py-0.5 text-[11px] font-medium text-primary shadow-sm transition-colors hover:border-primary/40 hover:bg-primary/10"
           >
             {expanded ? (
               <>
@@ -536,18 +523,6 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
   const isSystem = message.senderType === 'system' || message.kind === 'system_fallback';
   const isReport = message.kind === 'report';
   const timeLabel = formatMessageTime(message.createdAt);
-  const [copiedHover, setCopiedHover] = useState(false);
-  const copiedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-  useEffect(
-    () => () => {
-      if (copiedTimerRef.current) {
-        clearTimeout(copiedTimerRef.current);
-        copiedTimerRef.current = null;
-      }
-    },
-    [],
-  );
 
   const dmTaskId = isOwner ? '_friday' : message.taskId?.trim() || null;
   const targetNodeId = normalizePeerId(message.nodeId, selfPeerId);
@@ -692,11 +667,11 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
             data-testid={`group-message-mention-badge-${badge.id}`}
             data-mention-id={badge.id}
             className={`inline-flex items-center gap-1 rounded-full px-1.5 py-0.5 text-[11px] font-medium leading-none ${
-              isUser
-                ? 'bg-white/20 text-white'
-                : badge.isAll
-                  ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
-                  : 'bg-primary/12 text-primary'
+              badge.isAll
+                ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                : isUser
+                  ? 'bg-primary/20 text-primary'
+                  : 'bg-primary/15 text-primary'
             }`}
           >
             <span>@{badge.displayName}</span>
@@ -1129,9 +1104,7 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
           <div
             className={
               withTopBorder || assetImages.length > 0
-                ? `mt-2 flex flex-wrap gap-1.5 border-t pt-2 ${
-                    isUser ? 'border-white/20' : 'border-black/[0.06] dark:border-white/[0.07]'
-                  }`
+                ? 'mt-2 flex flex-wrap gap-1.5 border-t border-black/[0.06] pt-2 dark:border-white/[0.07]'
                 : 'mt-2 flex flex-wrap gap-1.5 pt-0.5'
             }
           >
@@ -1143,16 +1116,12 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
                   type="button"
                   title={`在工作区打开 ${path}`}
                   onClick={() => onOpenArtifact(path, nodeId)}
-                  className={`inline-flex max-w-full items-center gap-1.5 rounded-lg px-2.5 py-1 font-mono text-[11px] transition-colors ${
-                    isUser
-                      ? 'bg-white/15 text-white hover:bg-white/25'
-                      : 'bg-black/[0.05] text-foreground/90 hover:bg-black/[0.09] dark:bg-white/[0.06] dark:hover:bg-white/[0.11]'
-                  }`}
+                  className="inline-flex max-w-full items-center gap-1.5 rounded-lg bg-black/[0.05] px-2.5 py-1 font-mono text-[11px] text-foreground/90 transition-colors hover:bg-black/[0.09] dark:bg-white/[0.06] dark:hover:bg-white/[0.11]"
                 >
                   {isImg ? (
-                    <ImageIcon className={`h-3.5 w-3.5 shrink-0 ${isUser ? 'text-white/90' : 'text-primary/80'}`} />
+                    <ImageIcon className="h-3.5 w-3.5 shrink-0 text-primary/80" />
                   ) : (
-                    <FileCode2 className={`h-3.5 w-3.5 shrink-0 ${isUser ? 'text-white/90' : 'text-primary/80'}`} />
+                    <FileCode2 className="h-3.5 w-3.5 shrink-0 text-primary/80" />
                   )}
                   <span className="truncate">{displayName}</span>
                 </button>
@@ -1222,7 +1191,7 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
         data-bubble-align="center"
         data-grouped="false"
         className={`flex w-full justify-center py-0.5 ${
-          highlighted ? 'rounded-xl bg-amber-500/12 ring-2 ring-amber-400/75 transition-all' : ''
+          highlighted ? 'rounded-xl bg-amber-500/15 ring-2 ring-amber-400/75 transition-all' : ''
         }`}
       >
         <div
@@ -1295,84 +1264,7 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
     );
   }
 
-  const handleTriggerMentionSender = () => {
-    if (!onMentionSender || !senderMentionId || isUser || isSystem) return;
-    onMentionSender({
-      id: senderMentionId,
-      label: senderDisplayName || dmTaskId || senderMentionId,
-      nodeTag: senderNodeTag,
-      nodeId: normalizedTargetNodeId,
-      taskId: dmTaskId || '',
-      sessionId: message.sessionId ?? null,
-      avatarPokemonId: resolvedSenderPokemonId,
-      isOwner,
-      isAll: false,
-    });
-  };
-
-  const handleTriggerHoverCopy = () => {
-    void copyTextToClipboard(fullCopyMarkdown);
-    setCopiedHover(true);
-    if (copiedTimerRef.current) {
-      clearTimeout(copiedTimerRef.current);
-    }
-    copiedTimerRef.current = setTimeout(() => {
-      setCopiedHover(false);
-      copiedTimerRef.current = null;
-    }, 1500);
-  };
-
-  const renderHoverActionCapsule = () => {
-    if (isSystem) return null;
-    const canQuote = Boolean(onQuoteMessage);
-    const canMention = Boolean(!isUser && onMentionSender && senderMentionId);
-    return (
-      <div
-        data-testid={`group-message-hover-actions-${message.msgUid}`}
-        className={`pointer-events-none absolute -top-3.5 ${isUser ? 'right-2' : 'left-2'} z-20 inline-flex w-max whitespace-nowrap items-center gap-0.5 rounded-full bg-white/95 px-1.5 py-0.5 text-[11px] font-medium text-[#4B5563] opacity-0 shadow-md ring-1 ring-black/[0.06] backdrop-blur-sm transition-opacity duration-150 group-hover/msg:pointer-events-auto group-hover/msg:opacity-100 focus-within:pointer-events-auto focus-within:opacity-100 dark:bg-[#272A33]/95 dark:text-[#D1D5DB] dark:ring-white/[0.08]`}
-      >
-        {canQuote && (
-          <button
-            type="button"
-            data-testid={`group-message-hover-quote-${message.msgUid}`}
-            onClick={(event) => {
-              event.stopPropagation();
-              handleTriggerQuoteReply();
-            }}
-            className="rounded-full px-2 py-0.5 transition-colors hover:bg-black/[0.06] hover:text-foreground dark:hover:bg-white/[0.08] dark:hover:text-white"
-          >
-            引用
-          </button>
-        )}
-        <button
-          type="button"
-          data-testid={`group-message-hover-copy-${message.msgUid}`}
-          onClick={(event) => {
-            event.stopPropagation();
-            handleTriggerHoverCopy();
-          }}
-          className="rounded-full px-2 py-0.5 transition-colors hover:bg-black/[0.06] hover:text-foreground dark:hover:bg-white/[0.08] dark:hover:text-white"
-        >
-          {copiedHover ? '已复制' : '复制'}
-        </button>
-        {canMention && (
-          <button
-            type="button"
-            data-testid={`group-message-hover-mention-${message.msgUid}`}
-            onClick={(event) => {
-              event.stopPropagation();
-              handleTriggerMentionSender();
-            }}
-            className="rounded-full px-2 py-0.5 transition-colors hover:bg-black/[0.06] hover:text-foreground dark:hover:bg-white/[0.08] dark:hover:text-white"
-          >
-            @TA
-          </button>
-        )}
-      </div>
-    );
-  };
-
-  // 2. User-authored message: right-aligned pure solid blue bubble (zero avatar, zero name, zero easter-egg pill, zero border).
+  // 2. User-authored message: right-aligned soft translucent primary bubble + Boss "YES Pikachu" avatar (3-min grouping hides duplicate avatar).
   if (isUser) {
     return (
       <article
@@ -1383,29 +1275,26 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
         data-message-kind={message.kind}
         data-bubble-align="right"
         data-grouped={grouped ? 'true' : 'false'}
-        className={`group/msg flex w-full justify-end ${grouped ? '-mt-1.5' : ''} ${
-          highlighted ? 'rounded-2xl bg-amber-500/12 p-1 ring-2 ring-amber-400/75 transition-all' : ''
+        className={`flex w-full items-start justify-end gap-2.5 ${grouped ? '-mt-1.5' : ''} ${
+          highlighted ? 'rounded-2xl bg-amber-500/15 p-1 ring-2 ring-amber-400/75 transition-all' : ''
         }`}
       >
         <div className="relative flex w-auto max-w-[min(74%,640px)] min-w-0 flex-col items-end">
-          {renderHoverActionCapsule()}
-
           <div
             data-testid={`group-message-bubble-${message.msgUid}`}
             onContextMenu={handleBubbleContextMenu}
-            className="w-fit max-w-full min-w-0 rounded-[16px] rounded-tr-[5px] bg-[#2563EB] px-4 py-2.5 text-[14px] leading-[1.55] text-white transition-colors"
+            className="w-fit max-w-full min-w-0 rounded-lg rounded-tr-sm border border-primary/25 bg-primary/15 px-3.5 py-2 text-[14px] leading-[1.55] text-foreground shadow-sm transition-colors"
           >
             {renderStructuredMentionStrip()}
             {!isPureImageMessage && (
               <CollapsibleContent
                 key={`content:${message.msgUid}`}
                 maxHeightPx={COLLAPSED_CONTENT_MAX_HEIGHT_PX}
-                fadeFromClass="from-[#2563EB] via-[#2563EB]/85"
+                fadeFromClass="from-background via-background/85"
                 contentSignature={message.content}
                 testId="group-message-body"
-                variant="onPrimary"
               >
-                <div className={USER_MARKDOWN_PROSE_CLASS}>
+                <div className={GROUP_MARKDOWN_PROSE_CLASS}>
                   <ReactMarkdown
                     remarkPlugins={REMARK_PLUGINS}
                     rehypePlugins={bodyRehypePlugins as never}
@@ -1420,6 +1309,12 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
             {renderArtifacts(!isPureImageMessage)}
           </div>
         </div>
+
+        {grouped ? (
+          <span aria-hidden="true" className="h-8 w-8 shrink-0" />
+        ) : (
+          <PokeBallAvatar size="lg" className="mt-0.5 shrink-0" />
+        )}
         {contextMenuPortal}
       </article>
     );
@@ -1478,8 +1373,8 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
       data-message-kind={message.kind}
       data-bubble-align="left"
       data-grouped={grouped ? 'true' : 'false'}
-      className={`group/msg flex w-full items-start justify-start gap-2.5 ${grouped ? '-mt-1.5' : ''} ${
-        highlighted ? 'rounded-2xl bg-amber-500/12 p-1 ring-2 ring-amber-400/75 transition-all' : ''
+      className={`flex w-full items-start justify-start gap-2.5 ${grouped ? '-mt-1.5' : ''} ${
+        highlighted ? 'rounded-2xl bg-amber-500/15 p-1 ring-2 ring-amber-400/75 transition-all' : ''
       }`}
     >
       {grouped ? (
@@ -1521,7 +1416,7 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
 
       <div className={`relative flex min-w-0 ${columnWidthClass} flex-col items-start`}>
         {showSenderHeader && (
-          <header className="mb-1 flex items-center gap-1.5 px-0.5">
+          <header className="mb-1 flex min-w-0 items-center gap-1.5 px-0.5">
             {!hideSenderName && (
               isActionableSender ? (
                 <button
@@ -1541,18 +1436,15 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
             )}
 
             {message.needsUserAttention && (
-              <span className="rounded-md bg-destructive/12 px-1.5 py-0.5 text-[10px] font-medium leading-none text-destructive">
+              <span className="rounded-md bg-destructive/15 px-1.5 py-0.5 text-[10px] font-medium leading-none text-destructive">
                 需关注
               </span>
             )}
           </header>
         )}
 
-        <div className="relative max-w-full min-w-0">
-          {renderHoverActionCapsule()}
-
-          <div
-            data-testid={`group-message-bubble-${message.msgUid}`}
+        <div
+          data-testid={`group-message-bubble-${message.msgUid}`}
             onContextMenu={handleBubbleContextMenu}
             className={`w-fit max-w-full min-w-0 rounded-[16px] rounded-tl-[5px] bg-[var(--surface-bubble)] px-4 py-2.5 text-[14px] leading-[1.55] text-foreground transition-colors ${
               isReport ? 'min-w-[min(320px,100%)]' : ''
@@ -1626,7 +1518,6 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
             ) : null}
 
             {renderArtifacts(!isReport && !isPureImageMessage)}
-          </div>
         </div>
       </div>
       {contextMenuPortal}

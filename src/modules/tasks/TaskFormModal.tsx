@@ -372,16 +372,16 @@ export default function TaskFormModal({
         aria-modal="true"
         aria-label={modalTitle}
         onSubmit={(event) => void handleSubmit(event)}
-        className="flex max-h-[90vh] w-full max-w-lg flex-col gap-4 rounded-lg border border-border bg-card p-5 text-card-foreground shadow-2xl"
+        className="flex max-h-[90vh] w-full max-w-lg flex-col gap-4 rounded-xl border border-[var(--surface-hairline)] bg-[var(--surface-sidebar)] p-5 text-foreground shadow-2xl"
       >
-        <div className="flex items-center justify-between border-b border-border pb-3">
+        <div className="flex items-center justify-between border-b border-[var(--surface-hairline)] pb-3">
           <h3 className="text-sm font-semibold">{modalTitle}</h3>
-          <button type="button" onClick={onClose} aria-label="关闭" className="rounded p-1 text-muted-foreground hover:bg-accent hover:text-foreground">
+          <button type="button" onClick={onClose} aria-label="关闭" className="rounded-lg p-1 text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground">
             <PixelCloseIcon className="h-3.5 w-3.5" />
           </button>
         </div>
 
-        {error && <p role="alert" className="rounded bg-destructive/10 px-3 py-1.5 text-xs text-destructive">{error}</p>}
+        {error && <p role="alert" className="rounded-lg bg-destructive/10 px-3 py-1.5 text-xs text-destructive">{error}</p>}
 
         <div className="min-h-0 flex-1 space-y-3 overflow-y-auto pr-0.5 text-xs">
           <label className="block space-y-1">
@@ -392,7 +392,7 @@ export default function TaskFormModal({
               value={title}
               onChange={(event) => setTitle(event.target.value)}
               placeholder={isCreatingProject ? '项目名称' : '任务名称'}
-              className="w-full rounded-md border border-input bg-background px-3 py-2 text-sm text-foreground focus:border-primary focus:outline-none"
+              className="w-full rounded-lg border border-[var(--surface-hairline)] bg-[var(--surface-bubble)] px-3 py-2 text-sm text-foreground focus:border-primary/50 focus:outline-none"
             />
           </label>
 
@@ -404,7 +404,7 @@ export default function TaskFormModal({
                 value={slug}
                 onChange={(event) => setSlug(event.target.value)}
                 placeholder="留空自动生成"
-                className="w-full rounded-md border border-input bg-background px-3 py-1.5 font-mono text-xs text-foreground focus:border-primary focus:outline-none"
+                className="w-full rounded-lg border border-[var(--surface-hairline)] bg-[var(--surface-bubble)] px-3 py-1.5 font-mono text-xs text-foreground focus:border-primary/50 focus:outline-none"
               />
             </label>
           )}
@@ -427,7 +427,7 @@ export default function TaskFormModal({
               <div className="space-y-1">
                 <span className="block font-medium text-muted-foreground">所属父项目（可选）</span>
                 {hasSubtasks ? (
-                  <p className="rounded-md border border-border/70 bg-muted/40 px-2.5 py-1.5 text-[11px] text-muted-foreground">
+                  <p className="rounded-lg bg-[var(--surface-bubble)] px-2.5 py-1.5 text-[11px] text-muted-foreground">
                     已有子任务（仅 1 层）
                   </p>
                 ) : (
@@ -452,7 +452,7 @@ export default function TaskFormModal({
           )}
 
           {isCreatingProject && activeAgents.length > 0 && (
-            <div data-testid="task-form-members-section" className="space-y-2.5 rounded-md border border-border/70 bg-background/50 p-3">
+            <div data-testid="task-form-members-section" className="space-y-2.5 rounded-xl bg-[var(--surface-bubble)] p-3">
               <div className="space-y-1">
                 <span className="block font-medium text-muted-foreground">项目经理（PM）</span>
                 <FridaySelect
@@ -462,7 +462,7 @@ export default function TaskFormModal({
                   value={pmAgentKey}
                   options={pmSelectOptions}
                   onChange={handlePmChange}
-                  className="w-full bg-card"
+                  className="w-full"
                 />
               </div>
 
@@ -478,7 +478,7 @@ export default function TaskFormModal({
                   </div>
                   <div
                     data-testid="task-form-members-list"
-                    className="flex max-h-40 flex-wrap gap-1.5 overflow-y-auto rounded-md border border-border/60 bg-card/50 p-2"
+                    className="flex max-h-40 flex-wrap gap-1.5 overflow-y-auto rounded-lg bg-[var(--surface-sidebar)] p-2"
                   >
                     {memberCandidates.map((agent) => {
                       const memberKey = makeMemberCompositeKey(agent.nodeId, agent.id);
@@ -498,10 +498,10 @@ export default function TaskFormModal({
                           data-testid={`task-form-member-chip-${agent.id}`}
                           aria-pressed={selected}
                           onClick={() => toggleMember(memberKey)}
-                          className={`inline-flex items-center gap-1.5 rounded-md border px-2 py-1 text-xs transition-colors ${
+                          className={`inline-flex items-center gap-1.5 rounded-lg px-2 py-1 text-xs transition-colors ${
                             selected
-                              ? 'border-primary bg-primary/15 font-medium text-primary'
-                              : 'border-border bg-card text-muted-foreground hover:text-foreground'
+                              ? 'bg-primary/15 font-medium text-primary'
+                              : 'bg-[var(--surface-bubble)] text-muted-foreground hover:bg-[var(--surface-hover)] hover:text-foreground'
                           }`}
                         >
                           <PokemonAvatar
@@ -527,7 +527,7 @@ export default function TaskFormModal({
           {(isEditing || availableRepos.length > 0) && (
             <div className="space-y-1.5">
               <span className="font-medium text-muted-foreground">关联代码目录</span>
-              <div className="flex max-h-28 flex-wrap gap-1.5 overflow-y-auto rounded-md border border-border bg-background/60 p-2">
+              <div className="flex max-h-28 flex-wrap gap-1.5 overflow-y-auto rounded-lg bg-[var(--surface-bubble)] p-2">
                 {availableRepos.map((repo) => {
                   const selected = repos.includes(repo.name);
                   return (
@@ -535,10 +535,10 @@ export default function TaskFormModal({
                       key={repo.name}
                       type="button"
                       onClick={() => toggleRepo(repo.name)}
-                      className={`rounded-md border px-2 py-1 text-xs transition-colors ${
+                      className={`rounded-lg px-2 py-1 text-xs transition-colors ${
                         selected
-                          ? 'border-primary bg-primary/15 font-medium text-primary'
-                          : 'border-border bg-card text-muted-foreground hover:text-foreground'
+                          ? 'bg-primary/15 font-medium text-primary'
+                          : 'bg-[var(--surface-sidebar)] text-muted-foreground hover:bg-[var(--surface-hover)] hover:text-foreground'
                       }`}
                     >
                       {repo.name}
@@ -560,24 +560,24 @@ export default function TaskFormModal({
                 value={goal}
                 onChange={(event) => setGoal(event.target.value)}
                 placeholder="目标或验收标准…"
-                className="w-full rounded-md border border-input bg-background px-3 py-2 text-xs text-foreground focus:border-primary focus:outline-none"
+                className="w-full rounded-lg border border-[var(--surface-hairline)] bg-[var(--surface-bubble)] px-3 py-2 text-xs text-foreground focus:border-primary/50 focus:outline-none"
               />
             </label>
           )}
         </div>
 
-        <div className="flex items-center justify-end gap-2 border-t border-border pt-3">
+        <div className="flex items-center justify-end gap-2 border-t border-[var(--surface-hairline)] pt-3">
           <button
             type="button"
             onClick={onClose}
-            className="rounded-md border border-border px-3 py-1.5 text-xs text-muted-foreground hover:bg-accent hover:text-foreground"
+            className="rounded-lg bg-[var(--surface-bubble)] px-3 py-1.5 text-xs text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground"
           >
             取消
           </button>
           <button
             type="submit"
             disabled={submitting}
-            className="friday-pixel-btn bg-primary px-3.5 py-1.5 text-xs font-medium text-primary-foreground hover:opacity-90 disabled:opacity-50"
+            className="rounded-lg bg-primary px-3.5 py-1.5 text-xs font-medium text-primary-foreground transition-opacity hover:opacity-90 disabled:opacity-50"
           >
             {submitting ? '保存中…' : isEditing ? '保存修改' : isCreatingProject ? '创建项目' : '创建任务'}
           </button>

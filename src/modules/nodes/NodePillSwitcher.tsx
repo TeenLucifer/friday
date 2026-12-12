@@ -3,7 +3,6 @@ import type { ReactElement } from 'react';
 
 import { isNodeOnline, useNodes } from '@/modules/nodes/NodesContext';
 import { formatPlatformBadge, normalizePeerId } from '@/shared/nodeRouting';
-import { PixelPokeBallIcon } from '@/shared/ui';
 
 export type NodePillSwitcherProps = {
   selectedNodeId: string;
@@ -78,19 +77,24 @@ export function NodePillSwitcher({
             data-node-offline={online ? 'false' : 'true'}
             title={online ? label : `${label}（离线只读）`}
             onClick={() => onSelectNode(nid)}
-            className={`inline-flex h-6 items-center gap-1.5 rounded-md border px-2 text-[11px] font-medium transition-colors ${
+            className={`inline-flex h-7 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium transition-colors ${
               isSelected
-                ? 'border-primary/50 bg-primary/15 text-foreground'
-                : 'border-border/70 bg-background/70 text-muted-foreground hover:border-foreground/30 hover:text-foreground'
-            } ${online ? '' : 'opacity-70'}`}
+                ? 'bg-[var(--surface-active)] text-foreground'
+                : 'bg-transparent text-muted-foreground hover:bg-[var(--surface-hover)] hover:text-foreground'
+            } ${online ? '' : 'opacity-65'}`}
           >
-            <PixelPokeBallIcon className="h-3 w-3 shrink-0" />
-            <span className="font-pixel text-[9px] uppercase leading-none opacity-80">
+            <span
+              aria-hidden="true"
+              className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                online ? 'bg-emerald-500' : 'bg-muted-foreground/45'
+              }`}
+            />
+            <span className="whitespace-nowrap">{label}</span>
+            <span className="text-[10px] font-medium uppercase leading-none opacity-65">
               {platformBadge}
             </span>
-            <span className="whitespace-nowrap">{label}</span>
             {!online && (
-              <span className="rounded bg-muted px-1 py-0.5 text-[9px] leading-none text-muted-foreground">
+              <span className="rounded-md bg-[var(--surface-bubble)] px-1.5 py-0.5 text-[10px] leading-none text-muted-foreground">
                 离线
               </span>
             )}

@@ -20,7 +20,7 @@ import type {
   GroupMessageSearchKind,
   GroupMessageSearchPayload,
 } from '@/shared/types';
-import { ImageLightboxModal, PixelCloseIcon } from '@/shared/ui';
+import { FridaySelect, ImageLightboxModal, PixelCloseIcon, type FridaySelectOption } from '@/shared/ui';
 
 const SEARCH_DEBOUNCE_MS = 250;
 const SEARCH_PAGE_LIMIT = 50;
@@ -34,6 +34,8 @@ export type SearchSenderOption = {
 
 export type GroupChatSearchPanelProps = {
   open: boolean;
+  /** When true, omits the standalone outer `<aside>` width/border and duplicate 52px header for embedding inside the unified right sidebar. */
+  embedded?: boolean;
   channelId: string;
   channelTitle: string;
   initialQuery?: string;
@@ -225,7 +227,7 @@ function SearchImageThumbnail({
           onPreview({ src, filename: item.filename });
         }
       }}
-      className="group relative flex h-12 w-12 shrink-0 items-center justify-center overflow-hidden rounded-md border border-border/70 bg-muted/40 transition-colors hover:border-primary/60"
+      className="group relative flex h-12 w-12 shrink-0 items-center justify-center overflow-hidden rounded-lg bg-[var(--surface-active)] transition-opacity hover:opacity-90"
     >
       {src ? (
         <img
@@ -258,6 +260,7 @@ function normalizeSearchResponse(payload: unknown): GroupMessageSearchPayload {
 /** Right-side in-channel message history search drawer (250ms debounce, kind/sender/time filters, lightbox thumbnails, context jump). */
 export const GroupChatSearchPanel = memo(function GroupChatSearchPanel({
   open,
+  embedded = false,
   channelId,
   channelTitle,
   initialQuery = '',
@@ -409,38 +412,25 @@ export const GroupChatSearchPanel = memo(function GroupChatSearchPanel({
     return list;
   }, [senderOptions]);
 
+  const senderSelectOptions = useMemo<readonly FridaySelectOption[]>(
+    () => [
+      { value: '', label: '全部成员' },
+      ...uniqueSenders.map((opt) => ({ value: opt.value, label: opt.label })),
+    ],
+    [uniqueSenders],
+  );
+
   if (!open) return null;
 
   const trimmedQuery = queryText.trim();
   const hasActiveFilter = Boolean(trimmedQuery) || kind !== 'all' || Boolean(sender);
 
-  return (
-    <aside
-      data-testid="group-chat-search-panel"
-      aria-label="查找聊天记录"
-      className="flex h-full w-[320px] max-w-full shrink-0 flex-col border-l border-border/60 bg-card/95 text-card-foreground"
-    >
-      {/* Header */}
-      <div className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-border/60 px-3">
-        <div className="min-w-0">
-          <h2 className="truncate text-xs font-semibold text-foreground">查找聊天记录</h2>
-          <p className="truncate text-[10px] text-muted-foreground">{channelTitle}</p>
-        </div>
-        <button
-          type="button"
-          data-testid="chat-search-close"
-          aria-label="关闭查找面板"
-          onClick={onClose}
-          className="rounded p-1 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
-        >
-          <PixelCloseIcon className="h-3.5 w-3.5" />
-        </button>
-      </div>
-
-      {/* Search input & filters */}
-      <div className="shrink-0 space-y-2 border-b border-border/60 px-3 py-2.5">
+  const bodyContent = (
+    <>
+      {/* Search input & compact borderless capsule filters */}
+      <div className="shrink-0 space-y-2 border-b border-[var(--surface-hairline)] px-3.5 py-2.5">
         <div className="relative">
-          <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
+          <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground/65" />
           <input
             ref={inputRef}
             type="text"
@@ -456,7 +446,7 @@ export const GroupChatSearchPanel = memo(function GroupChatSearchPanel({
               }
             }}
             placeholder="搜索关键词…"
-            className="h-8 w-full rounded-md border border-border/75 bg-background pl-8 pr-7 text-xs text-foreground placeholder:text-muted-foreground/70 focus:border-primary/60 focus:outline-none"
+            className="h-8 w-full rounded-full border border-[var(--surface-hairline)] bg-[var(--surface-bubble)] pl-8 pr-7 text-xs text-foreground placeholder:text-muted-foreground/60 transition-colors focus:border-primary/45 focus:outline-none"
           />
           {queryText && (
             <button
@@ -467,14 +457,14 @@ export const GroupChatSearchPanel = memo(function GroupChatSearchPanel({
                 setQueryText('');
                 inputRef.current?.focus();
               }}
-              className="absolute right-2 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground"
+              className="absolute right-2.5 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground"
             >
               <X className="h-3.5 w-3.5" />
             </button>
           )}
         </div>
 
-        {/* Kind tabs: 全部 / 图片 / 文件 */}
+        {/* Kind pills: 全部 / 图片 / 文件 */}
         <div className="flex items-center gap-1">
           {(
             [
@@ -491,10 +481,10 @@ export const GroupChatSearchPanel = memo(function GroupChatSearchPanel({
                 data-testid={`chat-search-kind-${tab.id}`}
                 aria-pressed={active}
                 onClick={() => setKind(tab.id)}
-                className={`rounded-md border px-2 py-0.5 text-[11px] font-medium transition-colors ${
+                className={`rounded-full px-2.5 py-0.5 text-[11px] font-medium transition-colors ${
                   active
-                    ? 'border-primary/60 bg-primary/15 text-primary'
-                    : 'border-border/65 bg-background text-muted-foreground hover:bg-accent hover:text-foreground'
+                    ? 'bg-primary/15 text-primary'
+                    : 'bg-[var(--surface-bubble)] text-muted-foreground hover:bg-[var(--surface-hover)] hover:text-foreground'
                 }`}
               >
                 {tab.label}
@@ -503,22 +493,17 @@ export const GroupChatSearchPanel = memo(function GroupChatSearchPanel({
           })}
         </div>
 
-        {/* Sender & Time range filters */}
+        {/* Sender & Time range compact borderless capsules */}
         <div className="flex flex-wrap items-center gap-1.5">
-          <select
+          <FridaySelect
             data-testid="chat-search-sender-select"
-            aria-label="按发送人筛选"
+            ariaLabel="按发送人筛选"
+            size="xs"
             value={sender}
-            onChange={(event) => setSender(event.target.value)}
-            className="h-6 max-w-[140px] rounded border border-border/70 bg-background px-1.5 text-[11px] text-foreground focus:border-primary/60 focus:outline-none"
-          >
-            <option value="">全部成员</option>
-            {uniqueSenders.map((opt) => (
-              <option key={opt.value} value={opt.value}>
-                {opt.label}
-              </option>
-            ))}
-          </select>
+            options={senderSelectOptions}
+            onChange={setSender}
+            className="max-w-[140px] rounded-full border-0 bg-[var(--surface-bubble)] hover:bg-[var(--surface-hover)]"
+          />
 
           <div className="flex items-center gap-1">
             {(
@@ -536,10 +521,10 @@ export const GroupChatSearchPanel = memo(function GroupChatSearchPanel({
                   data-testid={`chat-search-range-${opt.id}`}
                   aria-pressed={active}
                   onClick={() => setTimeRange(opt.id)}
-                  className={`rounded border px-1.5 py-0.5 text-[10px] transition-colors ${
+                  className={`rounded-full px-2 py-0.5 text-[10px] transition-colors ${
                     active
-                      ? 'border-primary/50 bg-primary/12 font-medium text-primary'
-                      : 'border-border/60 bg-background text-muted-foreground hover:text-foreground'
+                      ? 'bg-primary/15 font-medium text-primary'
+                      : 'bg-[var(--surface-bubble)] text-muted-foreground hover:bg-[var(--surface-hover)] hover:text-foreground'
                   }`}
                 >
                   {opt.label}
@@ -571,7 +556,7 @@ export const GroupChatSearchPanel = memo(function GroupChatSearchPanel({
         ) : error ? (
           <div
             data-testid="chat-search-error"
-            className="rounded-md border border-destructive/40 bg-destructive/10 px-2.5 py-2 text-xs text-destructive"
+            className="rounded-xl bg-destructive/10 px-3 py-2 text-xs text-destructive"
           >
             {error}
           </div>
@@ -586,7 +571,7 @@ export const GroupChatSearchPanel = memo(function GroupChatSearchPanel({
           </div>
         ) : (
           <div className="space-y-2">
-            <div className="text-[10px] text-muted-foreground" data-testid="chat-search-total">
+            <div className="text-[11px] text-muted-foreground/75" data-testid="chat-search-total">
               找到 {total} 条相关记录
             </div>
 
@@ -608,7 +593,7 @@ export const GroupChatSearchPanel = memo(function GroupChatSearchPanel({
                       void onJumpToMessage(msg.msgUid);
                     }
                   }}
-                  className="group cursor-pointer rounded-lg border border-border/65 bg-background/75 p-2.5 transition-colors hover:border-primary/50 hover:bg-accent/40"
+                  className="group cursor-pointer rounded-xl bg-[var(--surface-bubble)] p-2.5 transition-colors hover:bg-[var(--surface-hover)]"
                 >
                   <div className="flex items-center justify-between gap-2 text-[11px]">
                     <span className="truncate font-medium text-foreground">
@@ -641,7 +626,7 @@ export const GroupChatSearchPanel = memo(function GroupChatSearchPanel({
                       {files.slice(0, 3).map((filename) => (
                         <span
                           key={filename}
-                          className="inline-flex max-w-full items-center gap-1 rounded border border-border/65 bg-muted/40 px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground"
+                          className="inline-flex max-w-full items-center gap-1 rounded-md bg-[var(--surface-active)] px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground"
                         >
                           <FileText className="h-2.5 w-2.5 shrink-0" />
                           <span className="truncate">{filename}</span>
@@ -666,7 +651,7 @@ export const GroupChatSearchPanel = memo(function GroupChatSearchPanel({
                 data-testid="chat-search-load-more"
                 disabled={loadingMore}
                 onClick={() => void executeSearch(items.length, true)}
-                className="flex w-full items-center justify-center gap-1.5 rounded-md border border-border/70 bg-background py-1.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:opacity-50"
+                className="flex w-full items-center justify-center gap-1.5 rounded-lg bg-[var(--surface-bubble)] py-1.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground disabled:opacity-50"
               >
                 {loadingMore && <Loader2 className="h-3 w-3 animate-spin" />}
                 <span>{loadingMore ? '加载中…' : '加载更多'}</span>
@@ -683,6 +668,44 @@ export const GroupChatSearchPanel = memo(function GroupChatSearchPanel({
           onClose={() => setLightboxImage(null)}
         />
       )}
+    </>
+  );
+
+  if (embedded) {
+    return (
+      <div
+        data-testid="group-chat-search-panel"
+        aria-label="查找聊天记录"
+        className="flex min-h-0 flex-1 flex-col bg-[var(--surface-sidebar)] text-foreground"
+      >
+        {bodyContent}
+      </div>
+    );
+  }
+
+  return (
+    <aside
+      data-testid="group-chat-search-panel"
+      aria-label="查找聊天记录"
+      className="flex h-full w-[320px] max-w-full shrink-0 flex-col border-l border-[var(--surface-hairline)] bg-[var(--surface-sidebar)] text-foreground"
+    >
+      {/* Header: strictly h-[52px] aligned with main GroupChatHeader */}
+      <div className="flex h-[52px] shrink-0 items-center justify-between gap-2 border-b border-[var(--surface-hairline)] px-4">
+        <div className="min-w-0">
+          <h2 className="truncate text-[13px] font-semibold leading-tight text-foreground">查找聊天记录</h2>
+          <p className="mt-0.5 truncate text-[11px] leading-tight text-muted-foreground/75">{channelTitle}</p>
+        </div>
+        <button
+          type="button"
+          data-testid="chat-search-close"
+          aria-label="关闭查找面板"
+          onClick={onClose}
+          className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground"
+        >
+          <PixelCloseIcon className="h-3.5 w-3.5" />
+        </button>
+      </div>
+      {bodyContent}
     </aside>
   );
 });

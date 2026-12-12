@@ -444,7 +444,7 @@ export default function SidebarContent({
         showSearchToggleButton={!isDesktopChat}
         alwaysShowSearchCapsule={isDesktopChat}
         searchShortcutHint={isDesktopChat ? CHAT_SEARCH_SHORTCUT_HINT : undefined}
-        hideTopBarBorder={isDesktopChat}
+        hideTopBarBorder={!isMobile}
         disableGlobalSearchShortcut={Boolean(onSearchExpandedChange)}
         searchPlaceholder={searchPlaceholder}
         searchExpanded={searchExpanded}
@@ -490,24 +490,24 @@ export default function SidebarContent({
       ) : (
         <div
           data-testid="sidebar-workbench-scroll"
-          className="min-h-0 flex-1 overflow-y-auto pb-3 pt-1.5"
+          className="min-h-0 flex-1 overflow-y-auto pb-4 pt-1"
         >
           <section data-testid="workbench-projects-section">
-            <div className="flex items-center justify-between gap-1 px-2.5 pb-1 pt-0.5">
+            <div className="flex items-center justify-between gap-1.5 px-3 pb-1.5 pt-1">
               <button
                 type="button"
                 data-testid="workbench-projects-toggle"
                 aria-expanded={isProjectsOpen}
                 onClick={() => setProjectsSectionExpanded((prev) => !prev)}
-                className="flex min-w-0 flex-1 items-center gap-1 text-left text-[11px] font-medium text-muted-foreground/85 transition-colors hover:text-foreground"
+                className="flex min-w-0 flex-1 items-center gap-1.5 text-left text-[12px] font-medium text-muted-foreground/80 transition-colors hover:text-foreground"
               >
                 {isProjectsOpen ? (
-                  <ChevronDown className="h-3 w-3 shrink-0" />
+                  <ChevronDown className="h-3.5 w-3.5 shrink-0 text-muted-foreground/55" />
                 ) : (
-                  <ChevronRight className="h-3 w-3 shrink-0" />
+                  <ChevronRight className="h-3.5 w-3.5 shrink-0 text-muted-foreground/55" />
                 )}
                 <span className="truncate">项目</span>
-                <span className="font-pixel text-[9px] tabular-nums text-muted-foreground/70">
+                <span className="text-[11px] font-normal tabular-nums text-muted-foreground/55">
                   ({activeProjectCount})
                 </span>
               </button>
@@ -517,7 +517,7 @@ export default function SidebarContent({
                 aria-label="新建项目"
                 title="新建项目"
                 onClick={handleRequestNewProject}
-                className="inline-flex h-5 shrink-0 items-center gap-0.5 rounded px-1 text-[11px] text-muted-foreground transition-colors hover:bg-accent/80 hover:text-foreground"
+                className="inline-flex h-6 shrink-0 items-center gap-1 rounded-md px-1.5 text-[11px] font-medium text-muted-foreground/80 transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground"
               >
                 <PixelPlusIcon className="h-3 w-3" />
                 <span>新建</span>
@@ -537,24 +537,24 @@ export default function SidebarContent({
             )}
           </section>
 
-          <div aria-hidden="true" className="mx-2.5 my-1.5 h-px shrink-0 bg-[var(--surface-hairline)]" />
+          <div aria-hidden="true" className="mx-3 my-2.5 h-px shrink-0 bg-[var(--surface-hairline)]" />
 
           <section data-testid="workbench-team-section">
-            <div className="flex items-center justify-between gap-1 px-2.5 pb-1 pt-0.5">
+            <div className="flex items-center justify-between gap-1.5 px-3 pb-1.5 pt-1">
               <button
                 type="button"
                 data-testid="workbench-team-toggle"
                 aria-expanded={isTeamOpen}
                 onClick={() => setTeamSectionExpanded((prev) => !prev)}
-                className="flex min-w-0 flex-1 items-center gap-1 text-left text-[11px] font-medium text-muted-foreground/85 transition-colors hover:text-foreground"
+                className="flex min-w-0 flex-1 items-center gap-1.5 text-left text-[12px] font-medium text-muted-foreground/80 transition-colors hover:text-foreground"
               >
                 {isTeamOpen ? (
-                  <ChevronDown className="h-3 w-3 shrink-0" />
+                  <ChevronDown className="h-3.5 w-3.5 shrink-0 text-muted-foreground/55" />
                 ) : (
-                  <ChevronRight className="h-3 w-3 shrink-0" />
+                  <ChevronRight className="h-3.5 w-3.5 shrink-0 text-muted-foreground/55" />
                 )}
                 <span className="truncate">团队</span>
-                <span className="font-pixel text-[9px] tabular-nums text-muted-foreground/70">
+                <span className="text-[11px] font-normal tabular-nums text-muted-foreground/55">
                   ({activeAgentCount})
                 </span>
               </button>
@@ -564,7 +564,7 @@ export default function SidebarContent({
                 aria-label="新建人员"
                 title="新建人员"
                 onClick={handleRequestNewAgent}
-                className="inline-flex h-5 shrink-0 items-center gap-0.5 rounded px-1 text-[11px] text-muted-foreground transition-colors hover:bg-accent/80 hover:text-foreground"
+                className="inline-flex h-6 shrink-0 items-center gap-1 rounded-md px-1.5 text-[11px] font-medium text-muted-foreground/80 transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground"
               >
                 <PixelPlusIcon className="h-3 w-3" />
                 <span>新建</span>

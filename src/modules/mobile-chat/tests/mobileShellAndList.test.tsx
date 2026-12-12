@@ -467,7 +467,7 @@ describe('v3.4.0 Track 1 MobileChatShell, NavStack, ViewportLock, List & PWA/Log
     pushStateSpy.mockRestore();
   });
 
-  test('useMobileViewportLock syncs visualViewport height + offsetTop on resize/scroll and zeroes safe-area when keyboard opens', async () => {
+  test('useMobileViewportLock anchors full-screen at rest (top/bottom 0, height auto) and only shrinks to visualViewport when keyboard opens', async () => {
     const listeners = new Map<string, Set<EventListener>>();
     const mockVV = {
       height: 844,
@@ -488,9 +488,13 @@ describe('v3.4.0 Track 1 MobileChatShell, NavStack, ViewportLock, List & PWA/Log
     try {
       render(<MobileChatShell />);
       const shell = screen.getByTestId('mobile-chat-shell');
-      expect(shell.style.height).toBe('844px');
+      expect(shell.style.height).toBe('auto');
       expect(shell.style.top).toBe('0px');
+      expect(shell.style.bottom).toBe('0px');
       expect(shell.getAttribute('data-keyboard-open')).toBe('false');
+      expect(document.documentElement.style.getPropertyValue('--friday-mobile-safe-bottom')).toBe(
+        'max(10px, env(safe-area-inset-bottom))',
+      );
       expect(document.documentElement.style.overflow).toBe('hidden');
 
       // Simulate iOS Safari virtual keyboard opening + viewport scrolling down 44px.
@@ -506,6 +510,18 @@ describe('v3.4.0 Track 1 MobileChatShell, NavStack, ViewportLock, List & PWA/Log
       expect(shell.style.top).toBe('44px');
       expect(shell.getAttribute('data-keyboard-open')).toBe('true');
       expect(document.documentElement.style.getPropertyValue('--friday-mobile-safe-bottom')).toBe('0px');
+
+      // Closing virtual keyboard restores full-bleed inset anchoring with auto height.
+      mockVV.height = 844;
+      mockVV.offsetTop = 0;
+      await act(async () => {
+        for (const fn of listeners.get('resize') ?? []) fn(new Event('resize'));
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      });
+      expect(shell.style.height).toBe('auto');
+      expect(shell.style.top).toBe('0px');
+      expect(shell.style.bottom).toBe('0px');
+      expect(shell.getAttribute('data-keyboard-open')).toBe('false');
     } finally {
       Object.defineProperty(window, 'innerHeight', { configurable: true, value: origInnerHeight });
       Object.defineProperty(window, 'visualViewport', { configurable: true, value: origVV });

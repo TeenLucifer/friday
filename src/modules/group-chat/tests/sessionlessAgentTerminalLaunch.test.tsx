@@ -264,3 +264,115 @@ test('GroupChatPanel launches a new terminal via launchTaskTerminal (instead of 
   });
   assert.equal(mockSetFocusedTask.mock.calls.length, 0);
 });
+
+test('named agent with active sessionId and personal launchCwd/workspaceDir opens terminal in personal cwd instead of project repo', () => {
+  const deoxysAgent = {
+    id: 'agent-e3b3ca',
+    nodeId: 'local',
+    nodeName: 'MacBook',
+    name: '代欧奇希斯',
+    role: '工程研发',
+    avatarPokemonId: 386,
+    provider: 'codex' as const,
+    sessionId: '01a26b19-5a89-7850-85cf-9487b203d60e',
+    workspaceDir: '/workbench/agents/agent-e3b3ca',
+    launchCwd: '/workbench/agents/agent-e3b3ca',
+    primaryProjectId: 'task-management',
+    status: 'active' as const,
+    projects: [
+      { projectId: 'task-management', projectTitle: 'Agent 任务管理系统', projectStatus: 'in_progress', role: 'member' },
+    ],
+    level: 1,
+    exp: 0,
+    createdAt: '2026-12-12T00:00:00.000Z',
+    updatedAt: '2026-12-12T00:00:00.000Z',
+  };
+  publishAgentsSnapshot([deoxysAgent as never]);
+  mockAgentAvatarIndex = buildAgentAvatarIndex([deoxysAgent as never]);
+
+  // 1. Opening terminal from project group right members sidebar passes personal launchCwd, NOT project repo `friday`.
+  mockActiveChannel = {
+    id: 'project:a1d4a500-7b2e-4c91-8a11-000000000003',
+    kind: 'group',
+    title: 'Agent 任务管理系统 · 项目群',
+    projectNodeId: 'local',
+    projectId: 'task-management',
+    projectStatus: 'in_progress',
+    participants: [
+      {
+        key: 'agent:local:agent-e3b3ca',
+        kind: 'task',
+        nodeId: 'local',
+        nodeName: 'MacBook',
+        taskId: 'task-management',
+        sessionId: '01a26b19-5a89-7850-85cf-9487b203d60e',
+        label: '代欧奇希斯',
+      },
+    ],
+    createdAt: '2026-12-12T00:00:00.000Z',
+    updatedAt: '2026-12-12T00:00:00.000Z',
+    lastMessageSortKey: null,
+    lastMessagePreview: null,
+    lastMessageAt: null,
+    lastSenderName: null,
+    unreadCount: 0,
+  };
+
+  const { unmount } = render(<GroupChatPanel isActive />);
+  const memberRow = screen.getByTestId('chat-member-row-local-task-management-01a26b19-5a89-7850-85cf-9487b203d60e');
+  fireEvent.click(within(memberRow).getByRole('button', { name: '打开 代欧奇希斯 终端' }));
+
+  assert.equal(mockOpenTaskSession.mock.calls.length, 1);
+  assert.deepEqual(mockOpenTaskSession.mock.calls[0], [
+    {
+      provider: 'codex',
+      id: '01a26b19-5a89-7850-85cf-9487b203d60e',
+      label: '代欧奇希斯',
+    },
+    '/workbench/agents/agent-e3b3ca',
+    'task-management',
+    'local',
+  ]);
+
+  // 2. Opening terminal from DM right sidebar `详情` tab also passes personal launchCwd, NOT project repo `friday`.
+  mockActiveChannel = {
+    id: 'dm:agent:local:agent-e3b3ca__user:global',
+    kind: 'dm',
+    title: '代欧奇希斯',
+    participants: [
+      {
+        key: 'agent:local:agent-e3b3ca',
+        kind: 'task',
+        nodeId: 'local',
+        nodeName: 'MacBook',
+        taskId: 'task-management',
+        sessionId: '01a26b19-5a89-7850-85cf-9487b203d60e',
+        label: '代欧奇希斯',
+      },
+    ],
+    createdAt: '2026-12-12T00:00:00.000Z',
+    updatedAt: '2026-12-12T00:00:00.000Z',
+    lastMessageSortKey: null,
+    lastMessagePreview: null,
+    lastMessageAt: null,
+    lastSenderName: null,
+    unreadCount: 0,
+  };
+
+  unmount();
+  render(<GroupChatPanel isActive />);
+  fireEvent.click(screen.getByTestId('chat-header-more-menu-trigger'));
+  fireEvent.click(screen.getByTestId('chat-header-open-terminal'));
+
+  assert.equal(mockOpenTaskSession.mock.calls.length, 2);
+  assert.deepEqual(mockOpenTaskSession.mock.calls[1], [
+    {
+      provider: 'codex',
+      id: '01a26b19-5a89-7850-85cf-9487b203d60e',
+      label: '代欧奇希斯',
+    },
+    '/workbench/agents/agent-e3b3ca',
+    'task-management',
+    'local',
+  ]);
+});

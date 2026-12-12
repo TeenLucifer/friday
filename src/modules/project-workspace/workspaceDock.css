@@ -71,3 +71,23 @@
 .workspace-dockview .dv-content-container {
   overflow: hidden;
 }
+
+/* On-demand tab bar: hidden (0px) when a single Dockview group displays a primary view
+   (groupChat / kanban / quota-board / pokedex-board) so all columns align cleanly at y=0. */
+.workspace-dockview.workspace-dockview--tabs-hidden,
+.workspace-dockview.workspace-dockview--tabs-hidden .dockview-theme-dracula,
+.workspace-dockview.workspace-dockview--tabs-hidden .dockview-theme-light {
+  --dv-tabs-and-actions-container-height: 0px;
+}
+
+.workspace-dockview.workspace-dockview--tabs-hidden .dv-tabs-and-actions-container {
+  display: none;
+  height: 0;
+  min-height: 0;
+  border-bottom: 0;
+  overflow: hidden;
+}
+
+.workspace-dockview.workspace-dockview--tabs-hidden .dv-content-container {
+  height: 100%;
+}

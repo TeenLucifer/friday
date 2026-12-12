@@ -942,7 +942,7 @@ test('FRIDAY pixel home watermark renders dynamic online nodes and navigates to 
     expect(harness.dockApi?.panels[0]?.id).toBe('kanban');
     expect(harness.dockApi?.panels[0]?.title).toBe('工作台');
 
-    // Unified top bar: single-select Poké Ball node pill switcher (no "全部" multi-select button) + unified search forwards to BOTH boards.
+    // Unified top bar: single-select soft borderless node pill switcher (no "全部" multi-select button) + unified search forwards to BOTH boards.
     expect(screen.queryByTestId('workbench-node-filter-all')).toBeNull();
     const nodeTabList = screen.getByTestId('workbench-node-tabs');
     expect(nodeTabList.getAttribute('role')).toBe('tablist');
@@ -950,7 +950,9 @@ test('FRIDAY pixel home watermark renders dynamic online nodes and navigates to 
     const winTab = screen.getByTestId('workbench-node-filter-win-1');
     expect(localTab.getAttribute('role')).toBe('tab');
     expect(winTab.getAttribute('role')).toBe('tab');
-    expect(localTab.querySelector('[data-pixel-icon="pokeball"]')).toBeTruthy();
+    expect(localTab.querySelector('[data-pixel-icon="pokeball"]')).toBeNull();
+    expect(localTab.querySelector('span.rounded-full')).toBeTruthy();
+    expect(localTab.className.includes('bg-[var(--surface-active)]')).toBe(true);
     expect(localTab.getAttribute('aria-selected')).toBe('true');
     expect(winTab.getAttribute('aria-selected')).toBe('false');
     expect(screen.getByTestId('mock-kanban-board').getAttribute('data-nodes')).toBe('local');

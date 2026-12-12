@@ -37,6 +37,8 @@ import {
 import type { ProjectWorkspaceShellProps } from '@/shared/types';
 
 const DESKTOP_DRAWER_DEFAULT_WIDTH = 236;
+const WORKSPACE_TERMINAL_COUNT_EVENT = 'workbench:terminal-count';
+const WORKSPACE_FOCUS_TERMINAL_EVENT = 'workbench:focus-existing-terminal';
 
 function isHomeDockPanel(component: string | null | undefined): boolean {
   return !component || component === 'home';
@@ -119,6 +121,7 @@ function ProjectSidebarRegion({
   // Shared desktop Activity Rail + drawer state.
   const [sidebarMode, setSidebarMode] = useState<SidebarMode>('tasks');
   const [searchExpanded, setSearchExpanded] = useState(false);
+  const [activeTerminalCount, setActiveTerminalCount] = useState(0);
   const [activeDockPanelState, setActiveDockPanelState] = useState<ActiveDockPanelState | null>(
     () => getLastKnownActiveDockPanel(),
   );
@@ -372,9 +375,25 @@ function ProjectSidebarRegion({
     workspaceActions?.openPokedexBoard?.();
   }, [workspaceActions]);
 
+  useEffect(() => {
+    const handleTerminalCount = (event: Event) => {
+      const detail = (event as CustomEvent<{ count?: number } | undefined>).detail;
+      const next = typeof detail?.count === 'number' && Number.isFinite(detail.count)
+        ? Math.max(0, Math.floor(detail.count))
+        : 0;
+      setActiveTerminalCount(next);
+    };
+    window.addEventListener(WORKSPACE_TERMINAL_COUNT_EVENT, handleTerminalCount);
+    return () => window.removeEventListener(WORKSPACE_TERMINAL_COUNT_EVENT, handleTerminalCount);
+  }, []);
+
   const handleRailNewTerminal = useCallback(() => {
+    if (activeTerminalCount > 0 && activeDockPanel !== 'terminal') {
+      window.dispatchEvent(new CustomEvent(WORKSPACE_FOCUS_TERMINAL_EVENT));
+      return;
+    }
     workspaceActions?.openNewTerminal?.();
-  }, [workspaceActions]);
+  }, [activeDockPanel, activeTerminalCount, workspaceActions]);
 
   const handleRailToggleSidebar = useCallback(() => {
     hasUserInteractedWithSidebarRef.current = true;
@@ -408,6 +427,7 @@ function ProjectSidebarRegion({
         activeMode={effectiveMode}
         sidebarVisible={sidebarVisible}
         activeDockPanel={activeDockPanel}
+        activeTerminalCount={activeTerminalCount}
         isDarkMode={isDarkMode}
         onSelectMode={handleRailSelectMode}
         onOpenQuotaBoard={handleRailOpenQuotaBoard}

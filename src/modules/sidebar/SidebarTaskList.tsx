@@ -745,8 +745,8 @@ export default function SidebarTaskList({
             isArchived: safeStatus === 'archived',
           })
         }
-        className={`relative rounded-md transition-colors ${
-          isSelected ? 'bg-primary/10' : ''
+        className={`relative rounded-[10px] transition-colors ${
+          isSelected ? 'bg-[var(--surface-active)]' : ''
         }`}
       >
         <button
@@ -760,19 +760,23 @@ export default function SidebarTaskList({
             workspaceActions.openKanban();
             setDrawerTarget({ taskId: task.id, nodeId: cardNodeId });
           }}
-          className="flex w-full items-center gap-1.5 rounded-md px-2 py-1 text-left transition-colors hover:bg-accent/50"
+          className={`flex w-full items-center gap-2 rounded-[10px] px-2.5 py-2 text-left transition-colors ${
+            isSelected
+              ? 'text-foreground'
+              : 'text-foreground/90 hover:bg-[var(--surface-hover)]'
+          }`}
         >
           {safeStatus === 'done' && (
             <CheckCircle2
               aria-hidden="true"
               data-testid={`sidebar-task-done-icon-${task.id}`}
-              className="h-3.5 w-3.5 shrink-0 text-emerald-500"
+              className="h-3.5 w-3.5 shrink-0 text-emerald-500/85"
             />
           )}
           <span
-            className={`min-w-0 flex-1 truncate text-xs ${
+            className={`min-w-0 flex-1 truncate text-[13px] ${
               (safeStatus === 'done' || safeStatus === 'archived') && !isSelected
-                ? 'font-medium text-muted-foreground'
+                ? 'font-medium text-muted-foreground/75'
                 : 'font-medium text-foreground'
             }`}
           >
@@ -781,7 +785,7 @@ export default function SidebarTaskList({
           {options?.showNodeBadge && group.isRemote && (
             <span
               data-testid={`sidebar-archived-node-badge-${task.id}`}
-              className="font-pixel bg-amber-500/12 shrink-0 rounded-[2px] border border-amber-500/45 px-1 py-0.5 text-[8px] leading-none text-amber-600 dark:text-amber-300"
+              className="shrink-0 text-[10px] font-medium uppercase tracking-wide text-muted-foreground/50"
             >
               {formatPlatformBadge(group.platform, true)}
             </span>
@@ -789,7 +793,7 @@ export default function SidebarTaskList({
           {safeStatus === 'archived' && (
             <span
               data-testid={`sidebar-task-archived-badge-${task.id}`}
-              className="shrink-0 rounded-[2px] border border-border/80 bg-muted/85 px-1 py-0.5 text-[9px] font-medium leading-none text-muted-foreground"
+              className="shrink-0 text-[10px] font-medium text-muted-foreground/55"
             >
               已结项
             </span>
@@ -797,7 +801,7 @@ export default function SidebarTaskList({
           {allSubtasks.length > 0 && (
             <span
               title={`子任务 ${doneSubtaskCount}/${allSubtasks.length}`}
-              className="font-pixel shrink-0 text-[9px] tabular-nums text-muted-foreground/75"
+              className="shrink-0 text-[11px] tabular-nums text-muted-foreground/55"
             >
               {doneSubtaskCount}/{allSubtasks.length}
             </span>
@@ -840,7 +844,7 @@ export default function SidebarTaskList({
                 title="任务看板"
                 aria-label="看板"
                 onClick={() => workspaceActions.openKanban()}
-                className="inline-flex h-5 w-5 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+                className="inline-flex h-6 w-6 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground"
               >
                 <PixelKanbanIcon className="h-3 w-3" />
               </button>
@@ -849,7 +853,7 @@ export default function SidebarTaskList({
                 title="新建项目"
                 aria-label="新建项目"
                 onClick={() => setModalState({ mode: 'create' })}
-                className="inline-flex h-5 items-center gap-0.5 rounded px-1 text-[11px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+                className="inline-flex h-6 items-center gap-1 rounded-md px-1.5 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground"
               >
                 <PixelPlusIcon className="h-3 w-3" />
                 <span>新建</span>
@@ -875,46 +879,47 @@ export default function SidebarTaskList({
                     data-testid={`projects-node-toggle-${group.nodeId}`}
                     aria-expanded={isExpanded}
                     onClick={() => toggleNodeCollapse(group.nodeId)}
-                    className="flex w-full items-center justify-between gap-1.5 rounded-md bg-muted/45 px-1.5 py-1 text-left transition-colors hover:bg-accent/60"
+                    className="flex w-full items-center justify-between gap-1.5 rounded-lg px-2 py-1.5 text-left transition-colors hover:bg-[var(--surface-hover)]"
                   >
                     <div className="flex min-w-0 items-center gap-1.5">
                       {isExpanded ? (
-                        <ChevronDown className="h-3 w-3 shrink-0 text-muted-foreground" />
+                        <ChevronDown className="h-3.5 w-3.5 shrink-0 text-muted-foreground/55" />
                       ) : (
-                        <ChevronRight className="h-3 w-3 shrink-0 text-muted-foreground" />
+                        <ChevronRight className="h-3.5 w-3.5 shrink-0 text-muted-foreground/55" />
                       )}
                       <span
-                        className={`font-pixel shrink-0 rounded-[2px] border px-1 py-0.5 text-[8px] leading-none ${
-                          group.isRemote
-                            ? 'bg-amber-500/12 border-amber-500/45 text-amber-600 dark:text-amber-300'
-                            : 'border-sky-500/40 bg-sky-500/10 text-sky-700 dark:text-sky-300'
-                        }`}
+                        data-testid={`projects-node-platform-${group.nodeId}`}
+                        className="shrink-0 text-[10px] font-medium uppercase tracking-wide text-muted-foreground/55"
                       >
                         {formatPlatformBadge(group.platform, group.isRemote)}
                       </span>
-                      <span className="truncate text-[11px] font-semibold text-foreground/90">
+                      <span
+                        className={`truncate text-[12px] font-medium ${
+                          group.isOffline ? 'text-muted-foreground/65' : 'text-muted-foreground'
+                        }`}
+                      >
                         {group.label}
                       </span>
                       {group.isOffline && (
                         <span
                           data-testid={`projects-node-offline-badge-${group.nodeId}`}
-                          className="shrink-0 rounded bg-muted px-1 py-0.5 text-[9px] font-medium text-muted-foreground"
+                          className="shrink-0 text-[10px] font-medium text-muted-foreground/55"
                         >
                           离线
                         </span>
                       )}
                     </div>
-                    <span className="font-pixel shrink-0 text-[9px] tabular-nums text-muted-foreground/75">
+                    <span className="shrink-0 text-[11px] tabular-nums text-muted-foreground/55">
                       {group.activeTasks.length}
                     </span>
                   </button>
 
                   {isExpanded && (
-                    <div className="space-y-0.5 pl-1">
+                    <div className="space-y-0.5 pl-0.5">
                       {group.isLoading && group.activeTasks.length === 0 && group.archivedTasks.length === 0 ? (
-                        <p className="px-2 py-2 text-[11px] text-muted-foreground/75">加载中…</p>
+                        <p className="px-2.5 py-2 text-[11px] text-muted-foreground/70">加载中…</p>
                       ) : group.activeTasks.length === 0 && group.archivedTasks.length === 0 ? (
-                        <p className="px-2 py-1.5 text-[11px] text-muted-foreground/70">暂无项目</p>
+                        <p className="px-2.5 py-1.5 text-[11px] text-muted-foreground/65">暂无项目</p>
                       ) : (
                         group.activeTasks.map((task) => renderTaskCard(task, group))
                       )}
@@ -926,19 +931,19 @@ export default function SidebarTaskList({
                         return (
                           <div
                             data-testid={`projects-node-archived-section-${group.nodeId}`}
-                            className="mt-1 border-t border-border/40 pt-1"
+                            className="mt-1.5 border-t border-[var(--surface-hairline)] pt-1.5"
                           >
                             <button
                               type="button"
                               data-testid={`projects-node-archived-toggle-${group.nodeId}`}
                               aria-expanded={isNodeArchivedOpen}
                               onClick={() => handleToggleNodeArchived(group.nodeId)}
-                              className="flex w-full items-center gap-1.5 rounded-md px-1.5 py-1 text-left text-[11px] font-medium text-muted-foreground transition-colors hover:bg-accent/50 hover:text-foreground"
+                              className="flex w-full items-center gap-1.5 rounded-lg px-2 py-1.5 text-left text-[11px] font-medium text-muted-foreground/75 transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground"
                             >
                               {isNodeArchivedOpen ? (
-                                <ChevronDown className="h-3 w-3 shrink-0" />
+                                <ChevronDown className="h-3.5 w-3.5 shrink-0 text-muted-foreground/55" />
                               ) : (
-                                <ChevronRight className="h-3 w-3 shrink-0" />
+                                <ChevronRight className="h-3.5 w-3.5 shrink-0 text-muted-foreground/55" />
                               )}
                               <span className="truncate">已归档 ({group.archivedTasks.length})</span>
                               {isLoadingArchived && <Loader2 className="h-3 w-3 animate-spin" />}
@@ -967,7 +972,7 @@ export default function SidebarTaskList({
           className={
             embedded
               ? 'relative flex shrink-0 items-center justify-end gap-2 px-1.5 pb-1 pt-0.5'
-              : 'relative flex shrink-0 items-center justify-end gap-2 border-t border-border/50 px-2 py-1.5'
+              : 'relative flex shrink-0 items-center justify-end gap-2 border-t border-[var(--surface-hairline)] px-2 py-1.5'
           }
         >
           {footerRightAction}

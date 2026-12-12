@@ -112,7 +112,7 @@ export function KanbanDockPanel({ api }: IDockviewPanelProps) {
   return (
     <div
       data-testid="workbench-dock-panel"
-      className="flex h-full w-full flex-col overflow-hidden bg-background"
+      className="flex h-full w-full flex-col overflow-hidden bg-[var(--surface-chat)]"
       onMouseDownCapture={() => {
         if (!api.isGroupActive) api.setActive();
       }}
@@ -120,7 +120,7 @@ export function KanbanDockPanel({ api }: IDockviewPanelProps) {
       {/* Unified top filter bar: single-select Poké Ball node pill switcher + unified search box */}
       <div
         data-testid="workbench-filter-bar"
-        className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border/70 bg-card/55 px-4 py-2"
+        className="flex min-h-[52px] shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--surface-hairline)] bg-[var(--surface-chat)] px-6 py-2"
       >
         <NodePillSwitcher
           selectedNodeId={normalizedActiveNodeId}
@@ -131,7 +131,7 @@ export function KanbanDockPanel({ api }: IDockviewPanelProps) {
         />
 
         <div className="relative w-56 max-w-full sm:w-64">
-          <PixelSearchIcon className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground/70" />
+          <PixelSearchIcon className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground/65" />
           <input
             type="text"
             aria-label="搜索项目或人员"
@@ -139,7 +139,7 @@ export function KanbanDockPanel({ api }: IDockviewPanelProps) {
             value={searchQuery}
             onChange={(event) => setSearchQuery(event.target.value)}
             placeholder="搜索项目或人员…"
-            className="h-7 w-full rounded-md border border-border/70 bg-background/85 pl-8 pr-7 text-xs text-foreground placeholder:text-muted-foreground/65 focus:border-primary/50 focus:outline-none"
+            className="h-8 w-full rounded-full border border-[var(--surface-hairline)] bg-[var(--surface-bubble)] pl-8 pr-7 text-xs text-foreground placeholder:text-muted-foreground/60 transition-colors focus:border-primary/45 focus:outline-none"
           />
           {searchQuery && (
             <button
@@ -147,7 +147,7 @@ export function KanbanDockPanel({ api }: IDockviewPanelProps) {
               aria-label="清空搜索"
               data-testid="workbench-search-clear"
               onClick={() => setSearchQuery('')}
-              className="absolute right-2 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground"
+              className="absolute right-2.5 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground"
             >
               <PixelCloseIcon className="h-3 w-3" />
             </button>
@@ -155,10 +155,10 @@ export function KanbanDockPanel({ api }: IDockviewPanelProps) {
         </div>
       </div>
 
-      {/* Single unified vertical scroll container: Projects wall (top) + pixel divider + Team wall (bottom) */}
+      {/* Single unified vertical scroll container: Projects wall (top) + hairline divider + Team wall (bottom) */}
       <div
         data-testid="workbench-dock-scroll"
-        className="min-h-0 flex-1 overflow-y-auto"
+        className="min-h-0 flex-1 overflow-y-auto px-6 py-5"
       >
         <section data-testid="workbench-projects-board-section">
           <WorkspaceErrorBoundary showDetails>
@@ -170,7 +170,7 @@ export function KanbanDockPanel({ api }: IDockviewPanelProps) {
           </WorkspaceErrorBoundary>
         </section>
 
-        <div aria-hidden="true" className="friday-pixel-divider mx-4 my-2 shrink-0" />
+        <div aria-hidden="true" className="my-6 h-px shrink-0 bg-[var(--surface-hairline)]" />
 
         <section data-testid="workbench-team-board-section">
           <WorkspaceErrorBoundary showDetails>
@@ -474,7 +474,7 @@ export function QuotaBoardDockTab({ api, containerApi }: IDockviewPanelHeaderPro
 export function QuotaBoardDockPanel({ api }: IDockviewPanelProps) {
   return (
     <div
-      className="h-full w-full overflow-hidden bg-background"
+      className="h-full w-full overflow-hidden bg-[var(--surface-chat)]"
       onMouseDownCapture={() => {
         if (!api.isGroupActive) api.setActive();
       }}
@@ -503,7 +503,7 @@ export function PokedexBoardDockTab({ api, containerApi }: IDockviewPanelHeaderP
 export function PokedexBoardDockPanel({ api }: IDockviewPanelProps) {
   return (
     <div
-      className="h-full w-full overflow-hidden bg-background"
+      className="h-full w-full overflow-hidden bg-[var(--surface-chat)]"
       onMouseDownCapture={() => {
         if (!api.isGroupActive) api.setActive();
       }}
@@ -558,7 +558,7 @@ export function GroupChatDockPanel({ api, containerApi }: IDockviewPanelProps) {
 
   return (
     <div
-      className="h-full w-full overflow-hidden bg-background"
+      className="h-full w-full overflow-hidden bg-[var(--surface-chat)]"
       onMouseDownCapture={() => {
         if (!api.isGroupActive) api.setActive();
       }}
@@ -771,7 +771,7 @@ export function TerminalDockPanel({ api, params }: IDockviewPanelProps<TerminalD
       {isPlainShell && (
         <div
           data-testid="shell-node-toolbar"
-          className="flex shrink-0 items-center justify-between gap-2 border-b border-border/60 bg-card/55 px-3 py-1.5"
+          className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--surface-hairline)] bg-[var(--surface-sidebar)] px-3 py-1.5"
         >
           <NodePillSwitcher
             selectedNodeId={activeShellNodeId}
@@ -1097,7 +1097,7 @@ function formatHomeOnlineStatus(nodes: WorkbenchNodeInfo[]): string {
 }
 
 const HOME_ENTRY_BUTTON_CLASS =
-  'inline-flex min-w-[92px] items-center justify-center gap-2 rounded-md border border-border/80 bg-card/80 px-4 py-2 text-xs font-medium text-foreground/95 backdrop-blur-[2px] transition-colors hover:border-foreground/35 hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring';
+  'inline-flex min-w-[92px] items-center justify-center gap-2 rounded-lg border border-[var(--surface-hairline)] bg-[var(--surface-bubble)] px-4 py-2 text-xs font-medium text-foreground/95 transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring';
 
 type HomeSpriteLane = {
   id: string;
@@ -1176,7 +1176,7 @@ export function DockWatermark(_props: IWatermarkPanelProps) {
   return (
     <div
       data-testid="friday-home-watermark"
-      className="relative flex h-full w-full select-none flex-col items-center justify-center overflow-hidden bg-background px-6 py-8 text-center"
+      className="relative flex h-full w-full select-none flex-col items-center justify-center overflow-hidden bg-[var(--surface-chat)] px-6 py-8 text-center"
     >
       <div
         aria-hidden="true"

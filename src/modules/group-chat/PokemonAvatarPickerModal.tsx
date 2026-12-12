@@ -5,7 +5,6 @@ import { Check, Shuffle } from 'lucide-react';
 import { getPokemonDexMeta } from '@shared/pokemonDexData';
 import {
   getGymBadgeRegionForValue,
-  GYM_BADGE_OPTIONS,
   GYM_BADGE_REGIONS,
   LEAGUE_BADGE_OPTION,
   parseProjectAvatar,
@@ -165,13 +164,12 @@ const ALL_PROJECT_EMBLEM_ENTRIES: readonly ProjectEmblemEntry[] = [
 const PROJECT_PICKER_TABS: ReadonlyArray<{
   key: ProjectPickerTabKey;
   label: string;
-  count: number;
 }> = [
-  { key: 'badges', label: '道馆徽章', count: GYM_BADGE_OPTIONS.length },
-  { key: 'balls', label: '特色精灵球', count: PIXEL_BALL_OPTIONS.length },
-  { key: 'stones', label: '进化石', count: PIXEL_STONE_OPTIONS.length },
-  { key: 'types', label: '18 属性', count: PIXEL_TYPE_OPTIONS.length },
-  { key: 'items', label: '冒险道具', count: PROJECT_ITEM_AND_RELIC_ENTRIES.length },
+  { key: 'badges', label: '道馆徽章' },
+  { key: 'balls', label: '特色精灵球' },
+  { key: 'stones', label: '进化石' },
+  { key: 'types', label: '18 属性' },
+  { key: 'items', label: '冒险道具' },
 ];
 
 /** Crisp 16x16 pixel 2x2 collage grid icon for the default group member mosaic option. */
@@ -404,10 +402,10 @@ export function PokemonAvatarPickerModal({
         aria-pressed={isSelected}
         disabled={Boolean(savingKey)}
         onClick={() => void commitProjectEmblem(item.value)}
-        className={`relative flex flex-col items-center justify-center gap-1 rounded-lg border px-2 py-2 text-center transition-all ${
+        className={`relative flex flex-col items-center justify-center gap-1 rounded-xl px-2 py-2.5 text-center transition-colors ${
           isSelected
-            ? 'border-primary bg-primary/10 text-foreground ring-1 ring-primary/40'
-            : 'border-border/75 bg-background/80 text-muted-foreground hover:border-primary/45 hover:bg-accent/60 hover:text-foreground'
+            ? 'bg-primary/15 text-foreground'
+            : 'bg-[var(--surface-bubble)] text-muted-foreground hover:bg-[var(--surface-hover)] hover:text-foreground'
         } disabled:opacity-50`}
       >
         {isSelected && (
@@ -447,17 +445,17 @@ export function PokemonAvatarPickerModal({
       }}
     >
       <div
-        className="flex max-h-[86vh] w-full max-w-2xl flex-col overflow-hidden rounded-lg border border-border/80 bg-card shadow-xl"
+        className="flex h-[min(560px,82vh)] w-full max-w-2xl flex-col overflow-hidden rounded-xl border border-[var(--surface-hairline)] bg-[var(--surface-sidebar)] shadow-2xl"
         onClick={(event) => event.stopPropagation()}
       >
         {/* Header */}
-        <div className="flex shrink-0 items-center justify-between border-b border-border/70 px-4 py-3">
+        <div className="flex shrink-0 items-center justify-between border-b border-[var(--surface-hairline)] px-4 py-3">
           <div className="flex items-center gap-2">
             {mode === 'project' ? (
               isDefaultCollageSelected ? (
                 <span
                   aria-hidden="true"
-                  className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md border border-border/75 bg-muted/60 text-muted-foreground"
+                  className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-lg bg-[var(--surface-bubble)] text-muted-foreground"
                 >
                   <PixelCollageIcon className="h-3.5 w-3.5" />
                 </span>
@@ -473,11 +471,6 @@ export function PokemonAvatarPickerModal({
               />
             ) : null}
             <h2 className="text-sm font-semibold text-foreground">{resolvedTitle}</h2>
-            <span className="font-pixel rounded bg-muted px-1.5 py-0.5 text-[9px] text-muted-foreground">
-              {mode === 'project'
-                ? `${ALL_PROJECT_EMBLEM_ENTRIES.length} PIXEL`
-                : `${ALL_POKEDEX_ENTRIES.length} DEX`}
-            </span>
           </div>
 
           <button
@@ -485,7 +478,7 @@ export function PokemonAvatarPickerModal({
             aria-label="关闭头像选择器"
             disabled={Boolean(savingKey)}
             onClick={onClose}
-            className="rounded-md p-1 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:opacity-40"
+            className="rounded-lg p-1 text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground disabled:opacity-40"
           >
             <PixelCloseIcon className="h-3.5 w-3.5" />
           </button>
@@ -495,55 +488,48 @@ export function PokemonAvatarPickerModal({
         <div className="flex min-h-0 flex-1 flex-col overflow-hidden p-4">
           {mode === 'project' ? (
             <>
-              {/* Default member collage option */}
-              <div className="mb-3 shrink-0">
+              {/* Compact single-row default member collage option */}
+              <div className="mb-2.5 shrink-0">
                 <button
                   type="button"
                   data-testid="pokemon-picker-default-collage"
                   aria-pressed={isDefaultCollageSelected}
                   disabled={Boolean(savingKey)}
                   onClick={() => void commitDefaultCollage()}
-                  className={`relative flex w-full items-center justify-between gap-2.5 rounded-lg border px-3 py-2 text-left transition-all ${
+                  className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left transition-colors ${
                     isDefaultCollageSelected
-                      ? 'border-primary bg-primary/10 text-foreground ring-1 ring-primary/40'
-                      : 'border-border/75 bg-background/80 text-foreground hover:border-primary/45 hover:bg-accent/60'
+                      ? 'bg-[var(--surface-active)] text-foreground'
+                      : 'bg-[var(--surface-bubble)] text-foreground hover:bg-[var(--surface-hover)]'
                   } disabled:opacity-50`}
                 >
-                  <div className="flex min-w-0 items-center gap-2.5">
+                  <div className="flex min-w-0 items-center gap-2">
                     <span
                       aria-hidden="true"
-                      className={`inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md border ${
+                      className={`inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-md ${
                         isDefaultCollageSelected
-                          ? 'border-primary/40 bg-primary/15 text-primary'
-                          : 'border-border/70 bg-muted/60 text-muted-foreground'
+                          ? 'bg-primary/15 text-primary'
+                          : 'bg-[var(--surface-active)] text-muted-foreground'
                       }`}
                     >
                       {savingKey === '__default_collage__' ? (
-                        <PixelBusyMatrix className="h-3.5 w-3.5" />
+                        <PixelBusyMatrix className="h-3 w-3" />
                       ) : (
-                        <PixelCollageIcon className="h-3.5 w-3.5" />
+                        <PixelCollageIcon className="h-3 w-3" />
                       )}
                     </span>
-                    <div className="min-w-0">
-                      <div className="text-xs font-medium leading-tight">默认 · 成员宫格</div>
-                      <div className="truncate text-[11px] text-muted-foreground">
-                        自动拼合群内成员宝可梦 2/3/4 宫格头像
-                      </div>
-                    </div>
+                    <span className="shrink-0 text-xs font-medium leading-tight">默认 · 成员宫格</span>
+                    <span className="truncate text-[11px] text-muted-foreground/80">
+                      自动拼合群成员头像
+                    </span>
                   </div>
                   {isDefaultCollageSelected && (
-                    <span
-                      aria-hidden="true"
-                      className="flex h-4 w-4 shrink-0 items-center justify-center rounded-full bg-primary text-primary-foreground"
-                    >
-                      <Check className="h-2.5 w-2.5" />
-                    </span>
+                    <Check aria-hidden="true" className="h-3.5 w-3.5 shrink-0 text-primary" />
                   )}
                 </button>
               </div>
 
               {/* Search toolbar across all non-Pokémon pixel emblem libraries */}
-              <div className="mb-3 flex shrink-0 items-center gap-2">
+              <div className="mb-2.5 flex shrink-0 items-center gap-2">
                 <div className="relative flex-1">
                   <PixelSearchIcon className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
                   <input
@@ -552,7 +538,7 @@ export function PokemonAvatarPickerModal({
                     value={query}
                     onChange={(event) => setQuery(event.target.value)}
                     placeholder="搜索徽章、精灵球、进化石、属性或道具（如 大师球 / 火之石 / 龙 / 神奇糖果）…"
-                    className="h-8 w-full rounded-md border border-border/75 bg-background pl-8 pr-3 text-xs text-foreground placeholder:text-muted-foreground/60 focus:border-primary/60 focus:outline-none"
+                    className="h-8 w-full rounded-full bg-[var(--surface-bubble)] pl-8 pr-3 text-xs text-foreground placeholder:text-muted-foreground/60 focus:outline-none focus:ring-1 focus:ring-primary/40"
                   />
                 </div>
               </div>
@@ -563,13 +549,13 @@ export function PokemonAvatarPickerModal({
                 </p>
               )}
 
-              {/* Category Tabs (strictly non-Pokémon pixel sets; Pokémon reserved for digital agents) */}
+              {/* Borderless Category Tabs (strictly non-Pokémon pixel sets; Pokémon reserved for digital agents) */}
               {!trimmedQuery && (
                 <div
                   data-testid="project-picker-category-tabs"
                   role="tablist"
                   aria-label="选择像素图标分类"
-                  className="mb-3 flex shrink-0 flex-wrap items-center gap-1.5 border-b border-border/60 pb-2.5"
+                  className="mb-2.5 flex shrink-0 flex-wrap items-center gap-1 border-b border-[var(--surface-hairline)] pb-2"
                 >
                   {PROJECT_PICKER_TABS.map((tab) => {
                     const isActiveTab = currentProjectTab === tab.key;
@@ -582,14 +568,13 @@ export function PokemonAvatarPickerModal({
                         aria-selected={isActiveTab}
                         data-testid={`project-picker-tab-${tab.key}`}
                         onClick={() => setSelectedProjectTab(tab.key)}
-                        className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs font-medium transition-colors ${
+                        className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-medium transition-colors ${
                           isActiveTab
-                            ? 'border-primary bg-primary/10 text-primary'
-                            : 'border-border/70 bg-background/70 text-muted-foreground hover:border-primary/40 hover:bg-accent/60 hover:text-foreground'
+                            ? 'bg-primary/15 text-primary'
+                            : 'text-muted-foreground hover:bg-[var(--surface-hover)] hover:text-foreground'
                         }`}
                       >
                         <span>{tab.label}</span>
-                        <span className="font-pixel text-[9px] opacity-75">{tab.count}</span>
                         {containsSelected && (
                           <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-primary" />
                         )}
@@ -623,18 +608,6 @@ export function PokemonAvatarPickerModal({
                   )
                 ) : currentProjectTab === 'badges' ? (
                   <section data-testid="pokemon-picker-badges-section" className="space-y-2.5">
-                    <div className="flex items-center justify-between gap-2">
-                      <div className="flex items-center gap-1.5">
-                        <span className="text-xs font-medium text-foreground">
-                          {currentRegionGroup.label}道馆徽章
-                        </span>
-                        <span className="font-pixel rounded bg-muted px-1.5 py-0.5 text-[9px] text-muted-foreground">
-                          {currentRegionGroup.generation} · {currentRegionGroup.badges.length}
-                        </span>
-                      </div>
-                      <span className="text-[11px] text-muted-foreground">九大地区 82 枚官方道馆徽章</span>
-                    </div>
-
                     <div
                       data-testid="pokemon-picker-badge-regions"
                       role="tablist"
@@ -652,10 +625,10 @@ export function PokemonAvatarPickerModal({
                             aria-selected={isActiveRegion}
                             data-testid={`pokemon-picker-region-${region.key}`}
                             onClick={() => setSelectedRegion(region.key)}
-                            className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] font-medium transition-colors ${
+                            className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-medium transition-colors ${
                               isActiveRegion
-                                ? 'border-primary bg-primary/10 text-primary'
-                                : 'border-border/70 bg-background/70 text-muted-foreground hover:border-primary/40 hover:bg-accent/60 hover:text-foreground'
+                                ? 'bg-[var(--surface-active)] text-foreground'
+                                : 'text-muted-foreground hover:bg-[var(--surface-hover)] hover:text-foreground'
                             }`}
                           >
                             <span>{region.label}</span>
@@ -681,11 +654,7 @@ export function PokemonAvatarPickerModal({
                     </div>
                   </section>
                 ) : currentProjectTab === 'balls' ? (
-                  <section data-testid="project-picker-balls-section" className="space-y-2.5">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-xs font-medium text-foreground">特色精灵球</span>
-                      <span className="text-[11px] text-muted-foreground">经典、柑果与特殊精灵球像素库</span>
-                    </div>
+                  <section data-testid="project-picker-balls-section">
                     <div className="grid grid-cols-4 gap-2 sm:grid-cols-5">
                       {PIXEL_BALL_OPTIONS.map((opt) =>
                         renderProjectEmblemButton({
@@ -697,11 +666,7 @@ export function PokemonAvatarPickerModal({
                     </div>
                   </section>
                 ) : currentProjectTab === 'stones' ? (
-                  <section data-testid="project-picker-stones-section" className="space-y-2.5">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-xs font-medium text-foreground">进化石 & 能量石</span>
-                      <span className="text-[11px] text-muted-foreground">进化原石、超级钥石与太晶珠</span>
-                    </div>
+                  <section data-testid="project-picker-stones-section">
                     <div className="grid grid-cols-4 gap-2 sm:grid-cols-5">
                       {PIXEL_STONE_OPTIONS.map((opt) =>
                         renderProjectEmblemButton({
@@ -713,11 +678,7 @@ export function PokemonAvatarPickerModal({
                     </div>
                   </section>
                 ) : currentProjectTab === 'types' ? (
-                  <section data-testid="project-picker-types-section" className="space-y-2.5">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-xs font-medium text-foreground">18 属性像素图标</span>
-                      <span className="text-[11px] text-muted-foreground">全系宝可梦属性徽标</span>
-                    </div>
+                  <section data-testid="project-picker-types-section">
                     <div className="grid grid-cols-4 gap-2 sm:grid-cols-6">
                       {PIXEL_TYPE_OPTIONS.map((opt) =>
                         renderProjectEmblemButton({
@@ -729,11 +690,7 @@ export function PokemonAvatarPickerModal({
                     </div>
                   </section>
                 ) : (
-                  <section data-testid="project-picker-items-section" className="space-y-2.5">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-xs font-medium text-foreground">经典冒险道具 & 徽记</span>
-                      <span className="text-[11px] text-muted-foreground">糖果、图鉴、树果与联盟徽记</span>
-                    </div>
+                  <section data-testid="project-picker-items-section">
                     <div className="grid grid-cols-4 gap-2 sm:grid-cols-5">
                       {PROJECT_ITEM_AND_RELIC_ENTRIES.map((entry) =>
                         renderProjectEmblemButton({
@@ -762,7 +719,7 @@ export function PokemonAvatarPickerModal({
                       setVisibleCount(PAGE_SIZE);
                     }}
                     placeholder="搜索中文名、属性（如 火 / 超能力）、分类、英文名或编号 #0007…"
-                    className="h-8 w-full rounded-md border border-border/75 bg-background pl-8 pr-3 text-xs text-foreground placeholder:text-muted-foreground/60 focus:border-primary/60 focus:outline-none"
+                    className="h-8 w-full rounded-full bg-[var(--surface-bubble)] pl-8 pr-3 text-xs text-foreground placeholder:text-muted-foreground/60 focus:outline-none focus:ring-1 focus:ring-primary/40"
                   />
                 </div>
 
@@ -772,7 +729,7 @@ export function PokemonAvatarPickerModal({
                     data-testid="pokemon-picker-random"
                     disabled={Boolean(savingKey)}
                     onClick={handleRandomPick}
-                    className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-md border border-border/75 bg-background px-3 text-xs font-medium text-foreground transition-colors hover:border-primary/50 hover:bg-accent disabled:opacity-50"
+                    className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-full bg-[var(--surface-bubble)] px-3 text-xs font-medium text-foreground transition-colors hover:bg-[var(--surface-hover)] disabled:opacity-50"
                   >
                     {savingKey ? <PixelBusyMatrix className="h-3 w-3 shrink-0" /> : <Shuffle className="h-3.5 w-3.5 text-primary" />}
                     <span>随机一只</span>
@@ -826,10 +783,10 @@ export function PokemonAvatarPickerModal({
                             onMouseEnter={() => setHoveredPokemonId(entry.id)}
                             onFocus={() => setHoveredPokemonId(entry.id)}
                             onClick={() => void commitPokemon(entry.id)}
-                            className={`relative flex flex-col items-center gap-1 rounded-lg border px-1.5 py-2 text-center transition-all ${
+                            className={`relative flex flex-col items-center gap-1 rounded-xl px-1.5 py-2 text-center transition-colors ${
                               isSelected
-                                ? 'border-primary bg-primary/10 text-foreground ring-1 ring-primary/40'
-                                : 'border-border/65 bg-background/70 text-foreground/90 hover:border-primary/45 hover:bg-accent/60'
+                                ? 'bg-primary/15 text-foreground'
+                                : 'bg-[var(--surface-bubble)] text-foreground/90 hover:bg-[var(--surface-hover)]'
                             } disabled:opacity-50`}
                           >
                             {isSelected && (
@@ -863,7 +820,7 @@ export function PokemonAvatarPickerModal({
                             {entry.easterEggTitle && (
                               <span
                                 data-testid={`pokemon-picker-easter-egg-${entry.id}`}
-                                className="max-w-full truncate rounded-sm border border-amber-500/30 bg-amber-500/15 px-1 py-0.5 text-[9px] font-semibold leading-none text-amber-700 dark:border-amber-400/30 dark:bg-amber-400/15 dark:text-amber-300"
+                                className="max-w-full truncate rounded-md bg-amber-500/15 px-1.5 py-0.5 text-[9px] font-semibold leading-none text-amber-700 dark:bg-amber-400/15 dark:text-amber-300"
                               >
                                 {entry.easterEggTitle}
                               </span>
@@ -879,7 +836,7 @@ export function PokemonAvatarPickerModal({
                           type="button"
                           data-testid="pokemon-picker-load-more"
                           onClick={() => setVisibleCount((prev) => prev + PAGE_SIZE)}
-                          className="rounded-md border border-border/75 bg-background px-4 py-1.5 text-xs font-medium text-foreground transition-colors hover:border-primary/45 hover:bg-accent"
+                          className="rounded-lg bg-[var(--surface-bubble)] px-4 py-1.5 text-xs font-medium text-foreground transition-colors hover:bg-[var(--surface-hover)]"
                         >
                           加载更多（剩余 {remainingCount} 只）
                         </button>
@@ -893,7 +850,7 @@ export function PokemonAvatarPickerModal({
               {previewEntry && previewDexMeta && (
                 <div
                   data-testid="pokemon-picker-dex-preview"
-                  className="mt-3 flex shrink-0 items-center gap-2.5 rounded-md border border-border/75 bg-muted/30 px-3 py-2"
+                  className="mt-3 flex shrink-0 items-center gap-2.5 rounded-xl bg-[var(--surface-bubble)] px-3 py-2"
                 >
                   <img
                     src={previewEntry.src}

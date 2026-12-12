@@ -42,11 +42,11 @@ export function TaskFooterActions({
   onRestoreArchived,
 }: TaskFooterActionsProps) {
   return (
-    <div className="shrink-0 space-y-2 border-t border-border bg-background/50 px-4 py-3">
+    <div className="shrink-0 space-y-2 border-t border-[var(--surface-hairline)] bg-[var(--surface-sidebar)] px-5 py-3.5">
       {deleteConfirmOpen ? (
         <div
           data-testid="drawer-delete-confirm"
-          className="space-y-2.5 rounded border border-destructive/45 bg-destructive/5 p-2.5"
+          className="space-y-2.5 rounded-xl bg-destructive/10 p-3"
         >
           <p className="text-[11px] leading-relaxed text-destructive">
             {isTopLevelProject
@@ -59,7 +59,7 @@ export function TaskFooterActions({
               data-testid="drawer-delete-cancel"
               disabled={deletingTask}
               onClick={onCancelDeleteConfirm}
-              className="rounded border border-border bg-background px-2.5 py-1 text-[11px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:opacity-50"
+              className="rounded-lg bg-[var(--surface-bubble)] px-2.5 py-1 text-[11px] text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground disabled:opacity-50"
             >
               取消
             </button>
@@ -68,7 +68,7 @@ export function TaskFooterActions({
               data-testid="drawer-delete-confirm-btn"
               disabled={deletingTask}
               onClick={onConfirmDelete}
-              className="inline-flex items-center gap-1 rounded bg-destructive px-2.5 py-1 text-[11px] font-medium text-destructive-foreground transition-opacity hover:opacity-90 disabled:opacity-50"
+              className="inline-flex items-center gap-1 rounded-lg bg-destructive px-2.5 py-1 text-[11px] font-medium text-destructive-foreground transition-opacity hover:opacity-90 disabled:opacity-50"
             >
               {deletingTask ? (
                 <PixelBusyMatrix className="h-2.5 w-2.5 shrink-0" />
@@ -80,7 +80,7 @@ export function TaskFooterActions({
           </div>
         </div>
       ) : isTopLevelProject && closePanelOpen ? (
-        <div data-testid="drawer-close-confirm" className="space-y-2 rounded border border-border bg-card p-2.5">
+        <div data-testid="drawer-close-confirm" className="space-y-2 rounded-xl bg-[var(--surface-bubble)] p-3">
           <div className="flex items-center justify-between text-[11px] font-medium text-foreground">
             <span>选择结项归档方式</span>
             <button
@@ -97,7 +97,7 @@ export function TaskFooterActions({
               disabled={closingMode !== null}
               data-testid="drawer-close-summarize"
               onClick={() => onCloseProject('summarize_and_archive')}
-              className="friday-pixel-btn inline-flex items-center justify-center gap-1.5 bg-primary px-3 py-1.5 text-xs font-medium text-primary-foreground disabled:opacity-50"
+              className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-primary px-3 py-1.5 text-xs font-medium text-primary-foreground transition-opacity hover:opacity-90 disabled:opacity-50"
             >
               {closingMode === 'summarize_and_archive' && (
                 <PixelBusyMatrix className="h-2.5 w-2.5 shrink-0" />
@@ -109,7 +109,7 @@ export function TaskFooterActions({
               disabled={closingMode !== null}
               data-testid="drawer-close-archive-only"
               onClick={() => onCloseProject('archive_only')}
-              className="inline-flex items-center justify-center gap-1.5 rounded border border-border bg-background px-3 py-1.5 text-xs font-medium text-muted-foreground transition-colors hover:border-foreground/40 hover:text-foreground disabled:opacity-50"
+              className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-[var(--surface-sidebar)] px-3 py-1.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground disabled:opacity-50"
             >
               {closingMode === 'archive_only' ? (
                 <PixelBusyMatrix className="h-2.5 w-2.5 shrink-0" />
@@ -130,7 +130,7 @@ export function TaskFooterActions({
                 disabled={readOnly}
                 title={readOnly ? '离线只读' : undefined}
                 onClick={() => onRestoreArchived(taskId)}
-                className="inline-flex flex-1 items-center justify-center gap-1.5 rounded border border-border bg-card px-3 py-1.5 text-xs font-medium text-foreground transition-colors hover:border-primary/50 hover:text-primary disabled:cursor-not-allowed disabled:opacity-45"
+                className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-lg bg-[var(--surface-bubble)] px-3 py-1.5 text-xs font-medium text-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-primary disabled:cursor-not-allowed disabled:opacity-45"
               >
                 <ArchiveRestore className="h-3.5 w-3.5" />
                 恢复到进行中
@@ -142,7 +142,7 @@ export function TaskFooterActions({
                 disabled={readOnly}
                 title={readOnly ? '离线只读' : undefined}
                 onClick={onOpenClosePanel}
-                className="inline-flex flex-1 items-center justify-center gap-1.5 rounded border border-border bg-card px-3 py-1.5 text-xs font-medium text-muted-foreground transition-colors hover:border-amber-500/60 hover:text-foreground disabled:cursor-not-allowed disabled:opacity-45"
+                className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-lg bg-[var(--surface-bubble)] px-3 py-1.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground disabled:cursor-not-allowed disabled:opacity-45"
               >
                 <Archive className="h-3.5 w-3.5" />
                 结项归档
@@ -156,7 +156,7 @@ export function TaskFooterActions({
             disabled={readOnly}
             title={readOnly ? '离线只读' : undefined}
             onClick={onOpenDeleteConfirm}
-            className={`inline-flex items-center justify-center gap-1.5 rounded border border-border bg-card px-3 py-1.5 text-xs font-medium text-muted-foreground transition-colors hover:border-destructive/60 hover:bg-destructive/10 hover:text-destructive disabled:cursor-not-allowed disabled:opacity-45 ${
+            className={`inline-flex items-center justify-center gap-1.5 rounded-lg bg-[var(--surface-bubble)] px-3 py-1.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-destructive/15 hover:text-destructive disabled:cursor-not-allowed disabled:opacity-45 ${
               isTopLevelProject ? 'shrink-0' : 'w-full'
             }`}
           >

@@ -120,6 +120,7 @@ export type SidebarActivityRailProps = {
   activeMode: SidebarMode | string;
   sidebarVisible: boolean;
   activeDockPanel?: string | null;
+  activeTerminalCount?: number;
   isDarkMode?: boolean;
   onSelectMode: (mode: SidebarMode) => void;
   onOpenQuotaBoard?: () => void;
@@ -187,6 +188,7 @@ function SidebarActivityRail({
   activeMode,
   sidebarVisible,
   activeDockPanel = null,
+  activeTerminalCount = 0,
   isDarkMode = false,
   onSelectMode,
   onOpenQuotaBoard,
@@ -235,7 +237,7 @@ function SidebarActivityRail({
             {totalUnread > 0 && (
               <span
                 data-testid="rail-chat-unread-badge"
-                className="font-pixel absolute right-0.5 top-0.5 flex h-3.5 min-w-[14px] items-center justify-center rounded-[2px] bg-red-500 px-0.5 text-[8px] font-semibold tabular-nums leading-none text-white"
+                className="absolute right-0.5 top-0.5 flex h-3.5 min-w-[14px] items-center justify-center rounded-full bg-red-500 px-1 text-[9px] font-semibold tabular-nums leading-none text-white shadow-sm"
               >
                 {totalUnread > 99 ? '99+' : totalUnread}
               </span>
@@ -268,10 +270,22 @@ function SidebarActivityRail({
         <RailIconButton
           testId="rail-new-terminal"
           label="新建终端"
-          title="新建终端 (Ctrl+`)"
+          title={
+            activeTerminalCount > 0 && activeDockPanel !== 'terminal'
+              ? `切换终端（${activeTerminalCount} 个运行中）`
+              : '新建终端 (Ctrl+`)'
+          }
           onClick={onNewTerminal}
         >
           <PixelTerminalIcon className="h-4 w-4" />
+          {activeTerminalCount > 0 && (
+            <span
+              data-testid="rail-terminal-count-badge"
+              className="absolute right-0.5 top-0.5 flex h-3.5 min-w-[14px] items-center justify-center rounded-full bg-emerald-500 px-1 text-[9px] font-semibold tabular-nums leading-none text-white shadow-sm"
+            >
+              {activeTerminalCount > 99 ? '99+' : activeTerminalCount}
+            </span>
+          )}
         </RailIconButton>
 
         <RailIconButton

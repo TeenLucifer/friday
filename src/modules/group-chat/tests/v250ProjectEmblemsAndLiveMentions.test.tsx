@@ -104,10 +104,14 @@ test('PokemonAvatarPickerModal in project mode removes Pokémon tab, auto-select
   );
 
   const modal = screen.getByTestId('pokemon-avatar-picker-modal');
-  // 1. No Pokémon grid, no random Pokémon button, no 1025 DEX badge in project mode.
+  // 1. No Pokémon grid, no random Pokémon button, no 1025 DEX / 149 PIXEL badge, fixed height to prevent tab jump.
   assert.equal(within(modal).queryByTestId('pokemon-picker-grid'), null);
   assert.equal(within(modal).queryByTestId('pokemon-picker-random'), null);
   assert.equal(within(modal).queryByText(/1025 DEX/), null);
+  assert.equal(within(modal).queryByText(/PIXEL/), null);
+  assert.ok(modal.innerHTML.includes('h-[min(560px,82vh)]'));
+  assert.equal(within(modal).getByTestId('project-picker-tab-badges').textContent?.trim(), '道馆徽章');
+  assert.equal(within(modal).queryByText(/九大地区/), null);
 
   // 2. Auto-selected `stones` tab because currentProjectAvatar is `stone:tera-orb`.
   assert.equal(

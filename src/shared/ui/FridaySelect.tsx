@@ -323,7 +323,7 @@ export function FridaySelect({
         data-testid={testId ? `${testId}-menu` : undefined}
         data-placement={menuPlacement.placement}
         style={menuPlacement.style}
-        className={`overflow-y-auto rounded-md border border-border bg-popover py-1 text-popover-foreground shadow-xl ${menuClassName}`}
+        className={`overflow-y-auto rounded-xl border border-[var(--surface-hairline)] bg-[var(--surface-sidebar)] p-1 text-popover-foreground shadow-xl ${menuClassName}`}
       >
         {options.length === 0 ? (
           <div className="px-2.5 py-1.5 text-xs text-muted-foreground">暂无可选项</div>
@@ -342,7 +342,7 @@ export function FridaySelect({
                     role="presentation"
                     data-select-group={groupLabel}
                     className={`select-none px-2.5 pb-1 text-[10px] font-semibold tracking-wide text-muted-foreground/85 ${
-                      index > 0 ? 'mt-1 border-t border-border/60 pt-1.5' : 'pt-1'
+                      index > 0 ? 'mt-1 border-t border-[var(--surface-hairline)] pt-1.5' : 'pt-1'
                     }`}
                   >
                     {groupLabel}
@@ -367,16 +367,14 @@ export function FridaySelect({
                     event.preventDefault();
                   }}
                   onClick={() => selectOptionAt(index)}
-                  className={`flex w-full items-center justify-between gap-2 text-left transition-colors ${OPTION_TEXT_CLASSES[size]} ${
+                  className={`flex w-full items-center justify-between gap-2 rounded-lg text-left transition-colors ${OPTION_TEXT_CLASSES[size]} ${
                     option.disabled
                       ? 'cursor-not-allowed text-muted-foreground/50'
                       : isSelected
-                        ? isHighlighted
-                          ? 'bg-primary/15 font-medium text-primary'
-                          : 'bg-primary/10 font-medium text-primary'
+                        ? 'bg-[var(--surface-active)] font-medium text-primary'
                         : isHighlighted
-                          ? 'bg-accent text-accent-foreground'
-                          : 'text-popover-foreground hover:bg-accent/70'
+                          ? 'bg-[var(--surface-hover)] text-foreground'
+                          : 'text-popover-foreground hover:bg-[var(--surface-hover)]'
                   }`}
                 >
                   <span className="flex min-w-0 flex-1 items-center gap-1.5">
@@ -399,7 +397,7 @@ export function FridaySelect({
                           className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-normal leading-none ${
                             isSelected
                               ? 'bg-primary/15 text-primary'
-                              : 'bg-muted/80 text-muted-foreground'
+                              : 'bg-[var(--surface-bubble)] text-muted-foreground'
                           }`}
                         >
                           {badgeText}
@@ -440,7 +438,7 @@ export function FridaySelect({
           }
         }}
         onKeyDown={handleTriggerKeyDown}
-        className={`inline-flex items-center justify-between rounded-md border border-input bg-background font-medium text-foreground transition-colors hover:border-border focus:border-primary/60 focus:outline-none focus-visible:ring-1 focus-visible:ring-primary/40 disabled:cursor-not-allowed disabled:opacity-50 ${SIZE_CLASSES[size]} ${className}`}
+        className={`inline-flex items-center justify-between rounded-lg border border-[var(--surface-hairline)] bg-[var(--surface-bubble)] font-medium text-foreground transition-colors hover:bg-[var(--surface-hover)] focus:border-primary/50 focus:outline-none focus-visible:ring-1 focus-visible:ring-primary/40 disabled:cursor-not-allowed disabled:opacity-50 ${SIZE_CLASSES[size]} ${className}`}
       >
         <span className="flex min-w-0 flex-1 items-center gap-1.5">
           {selectedOption?.icon && (

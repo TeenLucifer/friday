@@ -449,14 +449,14 @@ export default function SidebarRepoFilesPanel({
       aria-label={target.name}
       style={embedded ? undefined : { width }}
       className={embedded
-        ? 'flex h-full w-full flex-col bg-background'
-        : 'absolute inset-y-0 left-full z-20 flex flex-col border-l border-border bg-background'}
+        ? 'flex h-full w-full flex-col bg-[var(--surface-sidebar)]'
+        : 'absolute inset-y-0 left-full z-20 flex flex-col border-l border-[var(--surface-hairline)] bg-[var(--surface-sidebar)]'}
     >
-      <header className="flex h-9 shrink-0 items-center justify-between gap-2 border-b border-border px-2.5">
+      <header className="flex h-10 shrink-0 items-center justify-between gap-2 border-b border-[var(--surface-hairline)] px-3">
         <div className="flex min-w-0 items-center gap-1.5" title={target.path}>
           <FolderGit2 className="h-3.5 w-3.5 shrink-0 text-primary/80" />
           {isRemoteTarget && (
-            <span className="shrink-0 rounded bg-primary/12 px-1 py-0.5 font-mono text-[9px] font-medium text-primary">
+            <span className="shrink-0 rounded-md bg-primary/15 px-1.5 py-0.5 font-mono text-[9px] font-medium text-primary">
               {getNodeLabel(targetNodeId)}
             </span>
           )}
@@ -469,7 +469,7 @@ export default function SidebarRepoFilesPanel({
               onClick={() => setGitRefreshTick((tick) => tick + 1)}
               title="刷新 Git 状态"
               aria-label="刷新 Git 状态"
-              className="flex h-6 w-6 items-center justify-center rounded text-muted-foreground hover:bg-accent hover:text-foreground"
+              className="flex h-6 w-6 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground"
             >
               <RefreshCw className="h-3 w-3" />
             </button>
@@ -479,7 +479,7 @@ export default function SidebarRepoFilesPanel({
             onClick={onClose}
             title="关闭文件栏"
             aria-label="关闭文件栏"
-            className="flex h-6 w-6 items-center justify-center rounded text-muted-foreground hover:bg-accent hover:text-foreground"
+            className="flex h-6 w-6 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground"
           >
             <X className="h-3.5 w-3.5" />
           </button>
@@ -487,7 +487,7 @@ export default function SidebarRepoFilesPanel({
       </header>
 
       {gitSummary && (
-        <div className="shrink-0 border-b border-border bg-muted/20">
+        <div className="shrink-0 border-b border-[var(--surface-hairline)] bg-[var(--surface-sidebar)]">
           <div className="flex items-center justify-between gap-2 px-2.5 py-1.5 text-[11px]">
             <label className="inline-flex min-w-0 flex-1 items-center gap-1 font-mono text-muted-foreground">
               {isSwitchingBranch ? (
@@ -501,7 +501,7 @@ export default function SidebarRepoFilesPanel({
                 value={gitSummary.branch || ''}
                 disabled={isSwitchingBranch}
                 onChange={(event) => void handleSwitchBranch(event.target.value)}
-                className="min-w-0 max-w-full flex-1 cursor-pointer truncate rounded bg-transparent px-1 py-0.5 font-mono text-[11px] text-foreground transition-colors hover:bg-accent/60 focus:bg-background focus:outline-none focus:ring-1 focus:ring-primary/50 disabled:cursor-wait disabled:opacity-60"
+                className="min-w-0 max-w-full flex-1 cursor-pointer truncate rounded-md bg-transparent px-1 py-0.5 font-mono text-[11px] text-foreground transition-colors hover:bg-[var(--surface-hover)] focus:bg-[var(--surface-bubble)] focus:outline-none focus:ring-1 focus:ring-primary/50 disabled:cursor-wait disabled:opacity-60"
               >
                 {(!activeBranches || (!activeBranches.local.includes(gitSummary.branch) && !activeBranches.remote.includes(gitSummary.branch))) && (
                   <option value={gitSummary.branch || ''} className="bg-background text-foreground">
@@ -570,16 +570,16 @@ export default function SidebarRepoFilesPanel({
             </div>
           )}
 
-          <div role="tablist" aria-label="仓库视图" className="grid grid-cols-2 px-2 pb-1.5 text-[11px]">
+          <div role="tablist" aria-label="仓库视图" className="grid grid-cols-2 gap-1 px-2 pb-1.5 text-[11px]">
             <button
               type="button"
               role="tab"
               aria-selected={effectiveTab === 'files'}
               onClick={() => setActiveTab('files')}
-              className={`rounded-md py-1 font-medium transition-colors ${
+              className={`rounded-lg py-1 font-medium transition-colors ${
                 effectiveTab === 'files'
-                  ? 'bg-background text-foreground shadow-sm'
-                  : 'text-muted-foreground hover:text-foreground'
+                  ? 'bg-[var(--surface-active)] text-foreground'
+                  : 'text-muted-foreground hover:bg-[var(--surface-hover)] hover:text-foreground'
               }`}
             >
               文件
@@ -589,10 +589,10 @@ export default function SidebarRepoFilesPanel({
               role="tab"
               aria-selected={effectiveTab === 'changes'}
               onClick={() => setActiveTab('changes')}
-              className={`rounded-md py-1 font-medium transition-colors ${
+              className={`rounded-lg py-1 font-medium transition-colors ${
                 effectiveTab === 'changes'
-                  ? 'bg-background text-foreground shadow-sm'
-                  : 'text-muted-foreground hover:text-foreground'
+                  ? 'bg-[var(--surface-active)] text-foreground'
+                  : 'text-muted-foreground hover:bg-[var(--surface-hover)] hover:text-foreground'
               }`}
             >
               变更{gitSummary.totalCount > 0 ? ` (${gitSummary.totalCount})` : ''}
@@ -617,10 +617,10 @@ export default function SidebarRepoFilesPanel({
                     disabled={isDeleted}
                     onClick={() => void handleOpenChangedFile(entry)}
                     title={`${badge.title} · ${entry.relativePath}`}
-                    className={`flex w-full items-center gap-1.5 rounded-md px-1.5 py-1 text-left transition-colors ${
+                    className={`flex w-full items-center gap-1.5 rounded-lg px-2 py-1 text-left transition-colors ${
                       isDeleted
                         ? 'cursor-default opacity-65'
-                        : 'hover:bg-accent/60'
+                        : 'hover:bg-[var(--surface-hover)]'
                     }`}
                   >
                     <SidebarFileIcon name={entry.fileName} />

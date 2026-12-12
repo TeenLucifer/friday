@@ -475,7 +475,7 @@ test('KanbanBoard renders flat project capsule grid (no swimlanes) with status p
   assert.ok(membersRow.className.includes('flex-wrap'));
   assert.ok(membersRow.className.includes('gap-1.5'));
   const pmBadge = screen.getByTestId('kanban-member-badge-proj-alpha-_friday');
-  assert.ok(pmBadge.className.includes('ring-amber-500/70'));
+  assert.ok(pmBadge.className.includes('ring-amber-500'));
   assert.equal(pmBadge.getAttribute('title'), '星期五 (PM) · 点击打开终端');
   assert.equal(pmBadge.textContent?.trim(), '');
   assert.equal(screen.getByTestId('kanban-subtask-progress-proj-alpha').textContent, '1/2');

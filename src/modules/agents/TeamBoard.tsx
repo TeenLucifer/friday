@@ -441,7 +441,7 @@ function TeamBoard({
           id: agent.sessionId,
           label: agent.name,
         },
-        inferredRepo,
+        inferredRepo || targetCwd || undefined,
         taskId,
         normalizedNode,
       );
@@ -627,7 +627,7 @@ function TeamBoard({
             setDetailAgentKey(cardKey);
           }
         }}
-        className={`group relative flex cursor-pointer flex-col gap-2.5 overflow-hidden rounded-lg border border-border/70 bg-card px-3.5 py-3 text-left transition-all hover:border-primary/45 hover:shadow-sm focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-primary/60 ${
+        className={`group relative flex cursor-pointer flex-col gap-2.5 overflow-hidden rounded-xl bg-[var(--surface-bubble)] px-3.5 py-3 text-left transition-colors hover:bg-[var(--surface-hover)] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-primary/60 ${
           isArchivedCard || isAgentOffline ? 'opacity-70 hover:opacity-95' : ''
         }`}
       >
@@ -649,10 +649,10 @@ function TeamBoard({
                 data-testid={`team-card-level-${agent.id}`}
                 data-max-level={progression.isMaxLevel ? 'true' : 'false'}
                 title={`Lv.${progression.level} · ${progression.exp.toLocaleString()} EXP`}
-                className={`font-pixel shrink-0 rounded-[2px] border px-1 py-0.5 text-[8px] leading-none tabular-nums ${
+                className={`shrink-0 text-[11px] font-medium leading-none tabular-nums ${
                   progression.isMaxLevel
-                    ? 'border-amber-400/75 bg-amber-400/20 text-amber-600 shadow-[0_0_6px_rgba(245,158,11,0.35)] dark:text-amber-300'
-                    : 'border-sky-500/35 bg-sky-500/10 text-sky-700 dark:text-sky-300'
+                    ? 'font-semibold text-amber-600 dark:text-amber-300'
+                    : 'text-muted-foreground'
                 }`}
               >
                 Lv.{progression.level}
@@ -669,7 +669,7 @@ function TeamBoard({
                 <span
                   data-testid={`team-card-offline-badge-${agent.id}`}
                   title="所属节点当前离线，仅支持只读查看"
-                  className="shrink-0 rounded-[2px] border border-border/75 bg-muted/65 px-1 py-0.5 text-[9px] font-medium leading-none text-muted-foreground"
+                  className="shrink-0 rounded-md bg-[var(--surface-active)] px-1.5 py-0.5 text-[10px] font-medium leading-none text-muted-foreground"
                 >
                   离线只读
                 </span>
@@ -678,7 +678,7 @@ function TeamBoard({
                 <span
                   data-testid={`team-card-idle-badge-${agent.id}`}
                   title="当前未绑定活跃项目"
-                  className="shrink-0 rounded-[2px] border border-border/70 bg-muted/60 px-1 py-0.5 text-[9px] font-medium leading-none text-muted-foreground/85"
+                  className="shrink-0 rounded-md bg-[var(--surface-active)] px-1.5 py-0.5 text-[10px] font-medium leading-none text-muted-foreground"
                 >
                   空闲
                 </span>
@@ -702,7 +702,7 @@ function TeamBoard({
                     evolutions: progression.availableEvolutions,
                   })
                 }
-                className="animate-pulse rounded-none border border-amber-400/80 bg-amber-400/20 px-1.5 py-0.5 text-[10px] font-semibold text-amber-700 shadow-[0_0_8px_rgba(245,158,11,0.35)] transition-colors hover:bg-amber-400/35 dark:text-amber-200"
+                className="animate-pulse rounded-md bg-amber-400/20 px-1.5 py-0.5 text-[10px] font-semibold text-amber-700 transition-colors hover:bg-amber-400/35 dark:text-amber-200"
               >
                 进化
               </button>
@@ -789,14 +789,14 @@ function TeamBoard({
                     event.stopPropagation();
                     handleSelectProject(proj.projectId, proj.projectNodeId);
                   }}
-                  className={`inline-flex max-w-full items-center gap-1 rounded border px-1.5 py-0.5 text-[11px] transition-colors ${
+                  className={`inline-flex max-w-full items-center gap-1.5 rounded-md px-2 py-0.5 text-[11px] transition-colors ${
                     isPm
-                      ? 'border-amber-500/50 bg-amber-500/10 text-amber-700 hover:bg-amber-500/20 dark:text-amber-300'
-                      : 'border-border/65 bg-muted/35 text-foreground/85 hover:border-primary/45 hover:bg-accent/70'
+                      ? 'bg-amber-500/15 text-amber-700 hover:bg-amber-500/25 dark:text-amber-300'
+                      : 'bg-[var(--surface-active)] text-foreground/85 hover:bg-primary/10 hover:text-foreground'
                   }`}
                 >
                   {isPm && (
-                    <span className="font-pixel rounded-[2px] bg-amber-500/20 px-1 text-[8px] font-semibold uppercase leading-tight text-amber-700 dark:text-amber-300">
+                    <span className="rounded px-1 text-[9px] font-semibold uppercase leading-tight text-amber-700 dark:text-amber-300">
                       PM
                     </span>
                   )}
@@ -813,7 +813,7 @@ function TeamBoard({
           </div>
         )}
 
-        {/* Flush full-width 2px RPG EXP bar along card bottom edge */}
+        {/* Slim RPG EXP bar flush at card bottom edge */}
         <div
           role="progressbar"
           aria-label={`${agent.name} 经验进度`}
@@ -826,7 +826,7 @@ function TeamBoard({
               : `Lv.${progression.level} · ${progression.exp.toLocaleString('en-US')} / ${progression.nextLevelExp.toLocaleString('en-US')} EXP`
           }
           data-testid={`team-card-exp-bar-${agent.id}`}
-          className="pointer-events-none absolute inset-x-0 bottom-0 h-[2px] bg-muted/50"
+          className="pointer-events-none absolute inset-x-0 bottom-0 h-[3px] overflow-hidden bg-[var(--surface-active)]"
         >
           <div
             className={`h-full transition-all duration-300 ${
@@ -850,7 +850,7 @@ function TeamBoard({
       className={
         embedded
           ? 'flex w-full flex-col'
-          : 'flex h-full min-h-0 flex-col overflow-hidden bg-background'
+          : 'flex h-full min-h-0 flex-col overflow-hidden bg-[var(--surface-chat)]'
       }
     >
       {embedded ? (
@@ -862,14 +862,14 @@ function TeamBoard({
             <h2 className="text-sm font-semibold text-foreground">团队</h2>
             <span
               data-testid="team-embedded-count"
-              className="font-pixel rounded-sm bg-muted px-1.5 py-0.5 text-[9px] tabular-nums text-muted-foreground"
+              className="text-xs font-medium tabular-nums text-muted-foreground"
             >
               {totalActiveAgentsCount}
             </span>
             {normalizedExternalNodeSet?.size === 1 && departmentSections.length === 1 && departmentSections[0]?.isOffline && (
               <span
                 data-testid={`team-dept-offline-${departmentSections[0].nodeId}`}
-                className="shrink-0 rounded-[2px] border border-border/75 bg-muted/70 px-1.5 py-0.5 text-[10px] font-medium leading-none text-muted-foreground"
+                className="shrink-0 rounded-md bg-[var(--surface-bubble)] px-1.5 py-0.5 text-[10px] font-medium leading-none text-muted-foreground"
               >
                 离线
               </span>
@@ -880,7 +880,7 @@ function TeamBoard({
               type="button"
               data-testid="team-board-templates-button"
               onClick={() => openTemplatesModal('global', null, false)}
-              className="inline-flex h-7 items-center gap-1 rounded-md border border-border bg-background px-2 text-xs font-medium text-muted-foreground transition-colors hover:border-primary/50 hover:text-foreground"
+              className="inline-flex h-7 items-center gap-1.5 rounded-lg bg-[var(--surface-bubble)] px-2.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground"
             >
               <FileCode2 className="h-3.5 w-3.5" />
               <span>提示词模板</span>
@@ -890,7 +890,7 @@ function TeamBoard({
               type="button"
               data-testid="team-board-create-button"
               onClick={() => openCreateModalForRole(null)}
-              className="friday-pixel-btn inline-flex h-7 items-center gap-1 bg-primary/90 px-2.5 text-xs font-medium text-primary-foreground transition-colors hover:bg-primary"
+              className="inline-flex h-7 items-center gap-1 rounded-lg bg-primary px-2.5 text-xs font-medium text-primary-foreground transition-colors hover:bg-primary/90"
             >
               <PixelPlusIcon className="h-3 w-3" />
               <span>新建人员</span>
@@ -899,22 +899,22 @@ function TeamBoard({
         </div>
       ) : (
         /* Clean Linear-style Single-Row Top Toolbar */
-        <header className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border bg-card/60 px-4 py-2">
+        <header className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--surface-hairline)] bg-[var(--surface-chat)] px-4 py-2.5">
           {/* Left: Department segmented toggle + compact status select + search */}
           <div className="flex flex-wrap items-center gap-2">
             <div
               role="group"
               aria-label="按部门筛选"
-              className="inline-flex h-7 items-center rounded-md border border-input bg-background p-0.5 text-xs"
+              className="inline-flex h-7 items-center rounded-lg bg-[var(--surface-bubble)] p-0.5 text-xs"
             >
               <button
                 type="button"
                 data-testid="team-filter-dept-all"
                 aria-pressed={effectiveDeptFilter === 'all'}
                 onClick={() => setDeptFilter('all')}
-                className={`h-full rounded px-2 font-medium transition-colors ${
+                className={`h-full rounded-md px-2.5 font-medium transition-colors ${
                   effectiveDeptFilter === 'all'
-                    ? 'bg-primary/15 text-foreground'
+                    ? 'bg-[var(--surface-active)] text-foreground'
                     : 'text-muted-foreground hover:text-foreground'
                 }`}
               >
@@ -927,9 +927,9 @@ function TeamBoard({
                   data-testid={`team-filter-dept-${dept.nodeId}`}
                   aria-pressed={effectiveDeptFilter === dept.nodeId}
                   onClick={() => setDeptFilter(dept.nodeId)}
-                  className={`inline-flex h-full items-center gap-1 rounded px-2 font-medium transition-colors ${
+                  className={`inline-flex h-full items-center gap-1 rounded-md px-2.5 font-medium transition-colors ${
                     effectiveDeptFilter === dept.nodeId
-                      ? 'bg-primary/15 text-foreground'
+                      ? 'bg-[var(--surface-active)] text-foreground'
                       : 'text-muted-foreground hover:text-foreground'
                   }`}
                 >
@@ -957,7 +957,7 @@ function TeamBoard({
                 value={searchQuery}
                 onChange={(event) => setSearchQuery(event.target.value)}
                 placeholder="搜索人员、职能、项目…"
-                className="h-7 w-40 rounded-md border border-input bg-background pl-8 pr-2 text-xs text-foreground placeholder:text-muted-foreground/60 focus:border-primary focus:outline-none sm:w-52"
+                className="h-7 w-40 rounded-lg border border-[var(--surface-hairline)] bg-[var(--surface-bubble)] pl-8 pr-2 text-xs text-foreground placeholder:text-muted-foreground/60 focus:border-primary/50 focus:outline-none sm:w-52"
               />
             </div>
           </div>
@@ -968,7 +968,7 @@ function TeamBoard({
               type="button"
               data-testid="team-board-templates-button"
               onClick={() => openTemplatesModal('global', null, false)}
-              className="inline-flex h-7 items-center gap-1 rounded-md border border-border bg-background px-2 text-xs font-medium text-muted-foreground transition-colors hover:border-primary/50 hover:text-foreground"
+              className="inline-flex h-7 items-center gap-1.5 rounded-lg bg-[var(--surface-bubble)] px-2.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground"
             >
               <FileCode2 className="h-3.5 w-3.5" />
               <span>模板</span>
@@ -978,7 +978,7 @@ function TeamBoard({
               type="button"
               data-testid="team-board-create-button"
               onClick={() => openCreateModalForRole(null)}
-              className="friday-pixel-btn inline-flex h-7 items-center gap-1 bg-primary/90 px-2.5 text-xs font-medium text-primary-foreground transition-colors hover:bg-primary"
+              className="inline-flex h-7 items-center gap-1 rounded-lg bg-primary px-2.5 text-xs font-medium text-primary-foreground transition-colors hover:bg-primary/90"
             >
               <PixelPlusIcon className="h-3 w-3" />
               <span>人员</span>
@@ -1003,7 +1003,7 @@ function TeamBoard({
               <button
                 type="button"
                 onClick={() => openCreateModalForRole(null)}
-                className="friday-pixel-btn mt-1 inline-flex h-7 items-center gap-1 bg-primary px-3 text-xs font-medium text-primary-foreground transition-opacity hover:opacity-90"
+                className="mt-1 inline-flex h-7 items-center gap-1 rounded-lg bg-primary px-3 text-xs font-medium text-primary-foreground transition-opacity hover:opacity-90"
               >
                 <PixelPlusIcon className="h-3 w-3" />
                 <span>新建人员</span>
@@ -1024,19 +1024,19 @@ function TeamBoard({
               <section
                 key={dept.nodeId}
                 data-testid={`team-dept-section-${dept.nodeId}`}
-                className={`space-y-4 ${deptIndex > 0 ? 'border-t border-border/60 pt-6' : ''}`}
+                className={`space-y-4 ${deptIndex > 0 ? 'border-t border-[var(--surface-hairline)] pt-6' : ''}`}
               >
                 {/* Minimalist Department Divider Header: MAC/WIN badge + name + headcount + offline pill */}
                 {!hideRedundantDeptHeader && (
                   <div className="flex items-center gap-2">
                     <span
                       data-testid={`team-dept-node-${dept.nodeId}`}
-                      className={`font-pixel shrink-0 rounded-[2px] border px-1.5 py-0.5 text-[9px] leading-none ${
+                      className={`shrink-0 rounded-md px-1.5 py-0.5 text-[10px] font-semibold uppercase leading-none ${
                         dept.isOffline
-                          ? 'border-border/75 bg-muted/75 text-muted-foreground'
+                          ? 'bg-[var(--surface-bubble)] text-muted-foreground'
                           : dept.isRemote
-                            ? 'border-amber-500/45 bg-amber-500/10 text-amber-600 dark:text-amber-300'
-                            : 'border-sky-500/40 bg-sky-500/10 text-sky-700 dark:text-sky-300'
+                            ? 'bg-amber-500/15 text-amber-600 dark:text-amber-300'
+                            : 'bg-sky-500/15 text-sky-700 dark:text-sky-300'
                       }`}
                     >
                       {formatPlatformBadge(
@@ -1054,7 +1054,7 @@ function TeamBoard({
                     {dept.isOffline && (
                       <span
                         data-testid={`team-dept-offline-${dept.nodeId}`}
-                        className="shrink-0 rounded-[2px] border border-border/75 bg-muted/70 px-1.5 py-0.5 text-[10px] font-medium leading-none text-muted-foreground"
+                        className="shrink-0 rounded-md bg-[var(--surface-bubble)] px-1.5 py-0.5 text-[10px] font-medium leading-none text-muted-foreground"
                       >
                         离线
                       </span>
@@ -1069,7 +1069,7 @@ function TeamBoard({
                 {dept.roleGroups.length === 0 ? (
                   <p
                     data-testid={`team-dept-empty-${dept.nodeId}`}
-                    className="rounded-md border border-dashed border-border/60 px-3 py-3 text-xs text-muted-foreground/75"
+                    className="py-2 text-xs text-muted-foreground/75"
                   >
                     暂无成员
                   </p>
@@ -1082,11 +1082,14 @@ function TeamBoard({
                         data-dept-id={dept.nodeId}
                         className="space-y-2.5"
                       >
-                        <div className="flex items-center gap-2">
+                        <div className="flex items-center gap-1.5">
                           <h3 className="truncate text-xs font-medium text-muted-foreground">
                             {roleName}
                           </h3>
-                          <span className="text-[11px] tabular-nums text-muted-foreground/70">
+                          <span aria-hidden="true" className="text-[11px] text-muted-foreground/45">
+                            ·
+                          </span>
+                          <span className="text-xs tabular-nums text-muted-foreground/70">
                             {roleAgents.length}
                           </span>
                         </div>
@@ -1104,14 +1107,13 @@ function TeamBoard({
 
             {/* Bottom Collapsible Archived Agents Drawer (aligned with KanbanBoard) */}
             {archivedAgents.length > 0 && (
-              <div className="mt-5">
-                <div aria-hidden="true" className="friday-pixel-divider mb-3" />
+              <div className="mt-5 border-t border-[var(--surface-hairline)] pt-4">
                 <button
                   type="button"
                   data-testid="team-archived-toggle"
                   aria-expanded={archivedExpanded}
                   onClick={() => setArchivedExpanded((prev) => !prev)}
-                  className="flex items-center gap-1.5 rounded-lg px-2 py-1.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent/60 hover:text-foreground"
+                  className="flex items-center gap-1.5 rounded-lg px-2 py-1.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground"
                 >
                   {archivedExpanded ? (
                     <ChevronDown className="h-3.5 w-3.5 shrink-0" />
@@ -1120,7 +1122,7 @@ function TeamBoard({
                   )}
                   <Archive className="h-3.5 w-3.5 shrink-0 opacity-80" />
                   <span>已归档</span>
-                  <span className="font-pixel rounded-sm bg-muted px-1.5 py-0.5 text-[9px] tabular-nums text-muted-foreground">
+                  <span className="rounded-md bg-[var(--surface-bubble)] px-1.5 py-0.5 text-[10px] tabular-nums text-muted-foreground">
                     {archivedAgents.length}
                   </span>
                 </button>
@@ -1217,10 +1219,10 @@ function TeamBoard({
           }}
         >
           <div
-            className="w-full max-w-sm overflow-hidden rounded-lg border border-border/80 bg-card shadow-xl"
+            className="w-full max-w-sm overflow-hidden rounded-2xl border border-[var(--surface-hairline)] bg-[var(--surface-sidebar)] shadow-2xl"
             onClick={(event) => event.stopPropagation()}
           >
-            <div className="flex items-center justify-between border-b border-border/70 px-4 py-3">
+            <div className="flex items-center justify-between border-b border-[var(--surface-hairline)] px-4 py-3">
               <div className="flex items-center gap-2 text-destructive">
                 <Trash2 className="h-4 w-4" />
                 <h2 className="text-sm font-semibold">删除已归档员工</h2>
@@ -1230,7 +1232,7 @@ function TeamBoard({
                 aria-label="关闭删除确认弹窗"
                 disabled={deletingAgent}
                 onClick={() => setDeletingTarget(null)}
-                className="rounded-md p-1 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:opacity-50"
+                className="rounded-lg p-1 text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground disabled:opacity-50"
               >
                 <PixelCloseIcon className="h-3.5 w-3.5" />
               </button>
@@ -1253,7 +1255,7 @@ function TeamBoard({
                   data-testid="team-delete-agent-cancel"
                   disabled={deletingAgent}
                   onClick={() => setDeletingTarget(null)}
-                  className="h-8 rounded-md border border-border/75 px-3 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:opacity-50"
+                  className="h-8 rounded-lg bg-[var(--surface-bubble)] px-3 text-xs font-medium text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground disabled:opacity-50"
                 >
                   取消
                 </button>
@@ -1262,7 +1264,7 @@ function TeamBoard({
                   data-testid="team-delete-agent-confirm"
                   disabled={deletingAgent}
                   onClick={() => void handleConfirmDeleteArchivedAgent()}
-                  className="inline-flex h-8 items-center gap-1.5 rounded-md bg-destructive px-3.5 text-xs font-medium text-destructive-foreground transition-opacity hover:opacity-90 disabled:opacity-50"
+                  className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-destructive px-3.5 text-xs font-medium text-destructive-foreground transition-opacity hover:opacity-90 disabled:opacity-50"
                 >
                   {deletingAgent && <PixelBusyMatrix className="h-2.5 w-2.5 shrink-0" />}
                   <span>确认删除</span>

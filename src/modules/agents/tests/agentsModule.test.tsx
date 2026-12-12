@@ -670,13 +670,15 @@ test('AgentCreateModal restricts roles to DB templates, defaults to 工程全栈
   assert.ok(screen.getByTestId('agent-create-error').textContent?.includes('姓名'));
   assert.equal(mockAgentsCreate.mock.calls.length, 0);
 
-  // Select DB role 项目验收 via FridaySelect, Codex provider, Win node via FridaySelect, personal extraInstructions.
+  // Select DB role 项目验收 via FridaySelect, Codex provider, Win node via FridaySelect, personal extraInstructions (folded under 更多选项 by default).
   fireEvent.change(screen.getByTestId('agent-create-name-input'), { target: { value: '验收同学' } });
   fireEvent.click(roleSelect);
   fireEvent.click(screen.getByTestId('agent-create-role-select-option-项目验收'));
   fireEvent.click(screen.getByTestId('agent-create-provider-codex'));
   fireEvent.click(screen.getByTestId('agent-create-node-select'));
   fireEvent.click(screen.getByTestId('agent-create-node-select-option-node-win'));
+  assert.equal(screen.queryByTestId('agent-create-agents-md-input'), null);
+  fireEvent.click(screen.getByTestId('agent-create-advanced-toggle'));
   fireEvent.change(screen.getByTestId('agent-create-agents-md-input'), { target: { value: '负责回归测试' } });
   assert.ok(screen.getByTestId('agent-create-preview-content').textContent?.includes('项目验收职能规范'));
   assert.ok(screen.getByTestId('agent-create-preview-content').textContent?.includes('负责回归测试'));
@@ -840,6 +842,8 @@ test('SidebarAgentsPanel supports single-agent edit modal (name, role, archive) 
   const modal = screen.getByTestId('agent-edit-modal');
   fireEvent.change(within(modal).getByTestId('agent-edit-name-input'), { target: { value: '资深前端' } });
   fireEvent.change(within(modal).getByTestId('agent-edit-role-input'), { target: { value: '体验架构' } });
+  assert.equal(within(modal).queryByTestId('agent-edit-archive-toggle'), null);
+  fireEvent.click(within(modal).getByTestId('agent-edit-advanced-toggle'));
   fireEvent.click(within(modal).getByTestId('agent-edit-archive-toggle'));
 
   await act(async () => {
@@ -1649,7 +1653,9 @@ test('AgentEditModal reset session requires two-step confirmation, calls resetSe
     </AgentsProvider>,
   );
 
-  // Active agent with sessionId shows reset button, does not show archived delete section.
+  // Active agent folds session reset & archive under「更多管理选项」by default; expanding shows reset button without archived delete section.
+  assert.equal(screen.queryByTestId('agent-edit-reset-session-btn'), null);
+  fireEvent.click(screen.getByTestId('agent-edit-advanced-toggle'));
   const resetBtn = await screen.findByTestId('agent-edit-reset-session-btn');
   assert.equal(screen.queryByTestId('agent-edit-delete-section'), null);
 
@@ -2249,4 +2255,63 @@ test('SidebarAgentsPanel keeps paired offline remote nodes and their agents visi
   assert.ok(screen.getByTestId('agents-dept-offline-node-linux-off'));
   assert.ok(screen.getByTestId('agent-row-agent-linux-offline'));
   assert.ok(screen.getByTestId('sidebar-agent-offline-badge-agent-linux-offline'));
+});
+
+test('SidebarAgentsPanel and TeamBoard pass agent targetCwd to openTaskSession when workspaceDir is not a git repo', async () => {
+  const deoxysAgent: AgentRecord = {
+    ...SAMPLE_AGENTS[1],
+    id: 'agent-e3b3ca',
+    nodeId: 'local',
+    name: '代欧奇希斯',
+    provider: 'codex',
+    sessionId: 'sess-deoxys-1',
+    workspaceDir: '/Users/wangjintao/workbench/agents/agent-e3b3ca',
+    launchCwd: '/Users/wangjintao/workbench/agents/agent-e3b3ca',
+    projects: [
+      {
+        projectNodeId: 'local',
+        projectId: 'task-management',
+        projectTitle: 'Agent 任务管理系统',
+        projectStatus: 'in_progress',
+        memberRole: 'member',
+        joinedAt: '2026-12-12T00:00:00.000Z',
+      },
+    ],
+  };
+  mockAgentsList.mockImplementation(async () => makeJsonResponse({ agents: [deoxysAgent] }));
+
+  // 1. SidebarAgentsPanel passes targetCwd instead of undefined.
+  const sidebarRender = render(
+    <AgentsProvider>
+      <SidebarAgentsPanel />
+    </AgentsProvider>,
+  );
+  await screen.findByTestId('agent-row-agent-e3b3ca');
+  fireEvent.click(screen.getByTestId('agent-row-open-agent-e3b3ca'));
+  fireEvent.click(screen.getByTestId('mock-drawer-terminal-btn'));
+  assert.equal(mockOpenTaskSession.mock.calls.length, 1);
+  assert.deepEqual(mockOpenTaskSession.mock.calls[0], [
+    { provider: 'codex', id: 'sess-deoxys-1', label: '代欧奇希斯' },
+    '/Users/wangjintao/workbench/agents/agent-e3b3ca',
+    'task-management',
+    'local',
+  ]);
+  sidebarRender.unmount();
+
+  // 2. TeamBoard passes targetCwd instead of undefined.
+  mockOpenTaskSession.mockClear();
+  render(
+    <AgentsProvider>
+      <TeamBoard />
+    </AgentsProvider>,
+  );
+  await screen.findByTestId('team-agent-card-agent-e3b3ca');
+  fireEvent.click(screen.getByTestId('team-card-terminal-agent-e3b3ca'));
+  assert.equal(mockOpenTaskSession.mock.calls.length, 1);
+  assert.deepEqual(mockOpenTaskSession.mock.calls[0], [
+    { provider: 'codex', id: 'sess-deoxys-1', label: '代欧奇希斯' },
+    '/Users/wangjintao/workbench/agents/agent-e3b3ca',
+    'task-management',
+    'local',
+  ]);
 });

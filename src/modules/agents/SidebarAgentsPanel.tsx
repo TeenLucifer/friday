@@ -360,7 +360,7 @@ function SidebarAgentsPanel({
           id: agent.sessionId,
           label: agent.name,
         },
-        inferredRepo,
+        inferredRepo || targetCwd || undefined,
         taskId,
         normalizedNode,
       );
@@ -494,7 +494,7 @@ function SidebarAgentsPanel({
       data-embedded={embedded ? 'true' : 'false'}
       className={embedded ? 'flex flex-col' : 'flex h-full min-h-0 flex-col'}
     >
-      <div className={embedded ? 'px-2 pb-3 pt-1' : 'min-h-0 flex-1 overflow-y-auto px-2 pb-3 pt-2'}>
+      <div className={embedded ? 'px-2 pb-3 pt-0.5' : 'min-h-0 flex-1 overflow-y-auto px-2 pb-3 pt-2'}>
         {isLoading && departmentGroups.length === 0 ? (
           <p className="px-2 py-6 text-center text-xs text-muted-foreground">正在加载团队成员…</p>
         ) : departmentGroups.length === 0 ? (
@@ -508,7 +508,7 @@ function SidebarAgentsPanel({
                 type="button"
                 data-testid="agents-empty-create-button"
                 onClick={() => setCreateModalOpen(true)}
-                className="friday-pixel-btn mt-1 inline-flex h-7 items-center gap-1 bg-primary px-2.5 text-[11px] font-medium text-primary-foreground transition-opacity hover:opacity-90"
+                className="mt-1 inline-flex h-7 items-center gap-1 rounded-lg bg-primary px-3 text-[11px] font-medium text-primary-foreground transition-opacity hover:opacity-90"
               >
                 <PixelPlusIcon className="h-3 w-3" />
                 <span>新建人员</span>
@@ -530,22 +530,17 @@ function SidebarAgentsPanel({
                     data-testid={`agents-dept-toggle-${dept.nodeId}`}
                     aria-expanded={isExpanded}
                     onClick={() => toggleDeptCollapse(dept.nodeId)}
-                    className="flex w-full items-center justify-between gap-1.5 rounded-md bg-muted/45 px-1.5 py-1 text-left transition-colors hover:bg-accent/60"
+                    className="flex w-full items-center justify-between gap-1.5 rounded-lg px-2 py-1.5 text-left transition-colors hover:bg-[var(--surface-hover)]"
                   >
                     <div className="flex min-w-0 items-center gap-1.5">
                       {isExpanded ? (
-                        <ChevronDown className="h-3 w-3 shrink-0 text-muted-foreground" />
+                        <ChevronDown className="h-3.5 w-3.5 shrink-0 text-muted-foreground/55" />
                       ) : (
-                        <ChevronRight className="h-3 w-3 shrink-0 text-muted-foreground" />
+                        <ChevronRight className="h-3.5 w-3.5 shrink-0 text-muted-foreground/55" />
                       )}
                       <span
-                        className={`font-pixel shrink-0 rounded-[2px] border px-1 py-0.5 text-[8px] leading-none ${
-                          dept.isOffline
-                            ? 'border-border/70 bg-muted/70 text-muted-foreground'
-                            : dept.isRemote
-                              ? 'border-amber-500/45 bg-amber-500/12 text-amber-600 dark:text-amber-300'
-                              : 'border-sky-500/40 bg-sky-500/10 text-sky-700 dark:text-sky-300'
-                        }`}
+                        data-testid={`agents-platform-badge-${dept.nodeId}`}
+                        className="shrink-0 text-[10px] font-medium uppercase tracking-wide text-muted-foreground/55"
                       >
                         {formatPlatformBadge(
                           nodes.find((n) => normalizePeerId(n.id, selfPeerId) === dept.nodeId)?.platform,
@@ -553,8 +548,8 @@ function SidebarAgentsPanel({
                         )}
                       </span>
                       <span
-                        className={`truncate text-[11px] font-semibold ${
-                          dept.isOffline ? 'text-muted-foreground' : 'text-foreground/90'
+                        className={`truncate text-[12px] font-medium ${
+                          dept.isOffline ? 'text-muted-foreground/65' : 'text-muted-foreground'
                         }`}
                       >
                         {dept.label}
@@ -562,23 +557,23 @@ function SidebarAgentsPanel({
                       {dept.isOffline && (
                         <span
                           data-testid={`agents-dept-offline-${dept.nodeId}`}
-                          className="shrink-0 rounded-[2px] border border-border/75 bg-muted/75 px-1 py-0.5 text-[9px] font-medium leading-none text-muted-foreground"
+                          className="shrink-0 text-[10px] font-medium text-muted-foreground/55"
                         >
                           离线
                         </span>
                       )}
                     </div>
-                    <span className="font-pixel shrink-0 text-[9px] tabular-nums text-muted-foreground/75">
+                    <span className="shrink-0 text-[11px] tabular-nums text-muted-foreground/55">
                       {dept.totalCount}
                     </span>
                   </button>
 
                   {isExpanded && (
-                    <div className="space-y-2.5 pl-1">
+                    <div className="space-y-2.5 pl-0.5">
                       {dept.roleGroups.length === 0 && dept.archivedAgents.length === 0 ? (
                         <p
                           data-testid={`agents-dept-empty-${dept.nodeId}`}
-                          className="px-2 py-1.5 text-[11px] text-muted-foreground/70"
+                          className="px-2.5 py-1.5 text-[11px] text-muted-foreground/65"
                         >
                           暂无成员
                         </p>
@@ -589,11 +584,11 @@ function SidebarAgentsPanel({
                           data-testid={`agents-role-group-${dept.nodeId}-${roleName}`}
                           data-role-name={roleName}
                         >
-                          <div className="mb-1 flex items-center justify-between gap-1 px-1.5">
-                            <span className="truncate text-[11px] font-medium text-muted-foreground/85">
+                          <div className="mb-1 flex items-center justify-between gap-1 px-2">
+                            <span className="truncate text-[11px] font-medium text-muted-foreground/65">
                               {roleName}
                             </span>
-                            <span className="font-pixel text-[9px] text-muted-foreground/60">
+                            <span className="text-[10px] tabular-nums text-muted-foreground/50">
                               {roleAgents.length}
                             </span>
                           </div>
@@ -619,6 +614,7 @@ function SidebarAgentsPanel({
                                 ? ` · 项目：${activeProjects.map((proj) => `${proj.projectTitle}${proj.memberRole === 'pm' ? ' (PM)' : ''}`).join('、')}`
                                 : '';
                               const agentPath = (agent.launchCwd || agent.workspaceDir || '').trim();
+                              const isRowSelected = detailAgentKey === getAgentKey(agent);
 
                               return (
                                 <div
@@ -626,10 +622,13 @@ function SidebarAgentsPanel({
                                   data-testid={`agent-row-${agent.id}`}
                                   data-agent-status={liveStatus}
                                   data-node-offline={dept.isOffline ? 'true' : 'false'}
+                                  data-selected={isRowSelected ? 'true' : 'false'}
                                   onContextMenu={(event) => contextMenu.open(event, agent)}
-                                  className={`group relative flex items-center gap-1.5 rounded-lg px-2 py-1 transition-colors hover:bg-accent/60 ${
-                                    dept.isOffline ? 'opacity-70' : ''
-                                  }`}
+                                  className={`group relative flex items-center gap-2 rounded-[10px] px-2.5 py-2 transition-colors ${
+                                    isRowSelected
+                                      ? 'bg-[var(--surface-active)] text-foreground'
+                                      : 'hover:bg-[var(--surface-hover)]'
+                                  } ${dept.isOffline ? 'opacity-70' : ''}`}
                                 >
                                   <button
                                     type="button"
@@ -640,7 +639,7 @@ function SidebarAgentsPanel({
                                         : `查看「${agent.name}」详情${agentPath ? ` (${agentPath})` : ''}${activeProjectsSummary}`
                                     }
                                     onClick={() => setDetailAgentKey(getAgentKey(agent))}
-                                    className="flex min-w-0 flex-1 items-center gap-2 text-left"
+                                    className="flex min-w-0 flex-1 items-center gap-2.5 text-left"
                                   >
                                     <span className={dept.isOffline ? 'shrink-0 grayscale' : 'shrink-0'}>
                                       <PokemonAvatar
@@ -650,18 +649,18 @@ function SidebarAgentsPanel({
                                         status={liveStatus}
                                       />
                                     </span>
-                                    <div className="min-w-0 flex-1 space-y-0.5">
-                                      <div className="flex min-w-0 items-center gap-1">
+                                    <div className="min-w-0 flex-1 space-y-1">
+                                      <div className="flex min-w-0 items-center gap-1.5">
                                         <span className="min-w-0 truncate text-[13px] font-medium text-foreground">
                                           {agent.name}
                                         </span>
                                         <span
                                           data-testid={`sidebar-agent-level-${agent.id}`}
                                           data-max-level={progression.isMaxLevel ? 'true' : 'false'}
-                                          className={`font-pixel shrink-0 rounded-[2px] border px-1 py-0.5 text-[7px] leading-none tabular-nums ${
+                                          className={`shrink-0 text-[10px] font-medium tabular-nums leading-none ${
                                             progression.isMaxLevel
-                                              ? 'border-amber-400/75 bg-amber-400/20 text-amber-600 dark:text-amber-300'
-                                              : 'border-sky-500/35 bg-sky-500/10 text-sky-700 dark:text-sky-300'
+                                              ? 'text-amber-600/80 dark:text-amber-300/80'
+                                              : 'text-muted-foreground/55'
                                           }`}
                                         >
                                           Lv.{progression.level}
@@ -674,13 +673,13 @@ function SidebarAgentsPanel({
                                         aria-valuemax={100}
                                         aria-valuenow={progression.levelProgressPct}
                                         data-testid={`sidebar-agent-exp-bar-${agent.id}`}
-                                        className="h-[2px] w-full max-w-[96px] overflow-hidden rounded-full bg-muted/80"
+                                        className="h-[2px] w-full max-w-[96px] overflow-hidden rounded-full bg-[var(--surface-hairline)]"
                                       >
                                         <div
                                           className={`h-full transition-all duration-300 ${
                                             progression.isMaxLevel
-                                              ? 'bg-gradient-to-r from-amber-400 to-yellow-300'
-                                              : 'bg-sky-500'
+                                              ? 'bg-amber-400/75'
+                                              : 'bg-primary/55'
                                           }`}
                                           style={{ width: `${progression.levelProgressPct}%` }}
                                         />
@@ -692,7 +691,7 @@ function SidebarAgentsPanel({
                                     <span
                                       data-testid={`sidebar-agent-offline-badge-${agent.id}`}
                                       title="所属节点当前离线，仅支持只读查看"
-                                      className="shrink-0 rounded-[2px] border border-border/70 bg-muted/60 px-1 py-0.5 text-[9px] font-medium leading-none text-muted-foreground"
+                                      className="shrink-0 text-[10px] font-medium text-muted-foreground/55"
                                     >
                                       离线只读
                                     </span>
@@ -702,7 +701,7 @@ function SidebarAgentsPanel({
                                     <span
                                       data-testid={`sidebar-agent-idle-badge-${agent.id}`}
                                       title="当前未绑定活跃项目"
-                                      className="shrink-0 rounded-[2px] border border-border/70 bg-muted/60 px-1 py-0.5 text-[9px] font-medium leading-none text-muted-foreground/85"
+                                      className="shrink-0 text-[10px] font-medium text-muted-foreground/55"
                                     >
                                       空闲
                                     </span>
@@ -720,7 +719,7 @@ function SidebarAgentsPanel({
                                           evolutions: progression.availableEvolutions,
                                         });
                                       }}
-                                      className="animate-pulse shrink-0 rounded-none border border-amber-400/80 bg-amber-400/20 px-1 py-0.5 text-[9px] font-semibold leading-none text-amber-700 transition-colors hover:bg-amber-400/35 dark:text-amber-200"
+                                      className="shrink-0 animate-pulse rounded-md bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium leading-none text-amber-700 transition-colors hover:bg-amber-500/25 dark:text-amber-300"
                                     >
                                       进化
                                     </button>
@@ -740,19 +739,19 @@ function SidebarAgentsPanel({
                         return (
                           <div
                             data-testid={`agents-node-archived-section-${dept.nodeId}`}
-                            className="mt-1 border-t border-border/40 pt-1"
+                            className="mt-1.5 border-t border-[var(--surface-hairline)] pt-1.5"
                           >
                             <button
                               type="button"
                               data-testid={`agents-node-archived-toggle-${dept.nodeId}`}
                               aria-expanded={isDeptArchivedOpen}
                               onClick={() => toggleDeptArchivedCollapse(dept.nodeId)}
-                              className="flex w-full items-center gap-1.5 rounded-md px-1.5 py-1 text-left text-[11px] font-medium text-muted-foreground transition-colors hover:bg-accent/50 hover:text-foreground"
+                              className="flex w-full items-center gap-1.5 rounded-lg px-2 py-1.5 text-left text-[11px] font-medium text-muted-foreground/75 transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground"
                             >
                               {isDeptArchivedOpen ? (
-                                <ChevronDown className="h-3 w-3 shrink-0" />
+                                <ChevronDown className="h-3.5 w-3.5 shrink-0 text-muted-foreground/55" />
                               ) : (
-                                <ChevronRight className="h-3 w-3 shrink-0" />
+                                <ChevronRight className="h-3.5 w-3.5 shrink-0 text-muted-foreground/55" />
                               )}
                               <span className="truncate">已归档 ({dept.archivedAgents.length})</span>
                             </button>
@@ -768,9 +767,9 @@ function SidebarAgentsPanel({
                                       key={`${normalizedAgentNodeId}:${agent.id}`}
                                       data-testid={`agent-archived-row-${agent.id}`}
                                       onContextMenu={(event) => contextMenu.open(event, agent)}
-                                      className="flex items-center justify-between gap-2 rounded-md px-2 py-1.5 text-muted-foreground transition-colors hover:bg-accent/50"
+                                      className="flex items-center justify-between gap-2 rounded-[10px] px-2.5 py-2 text-muted-foreground transition-colors hover:bg-[var(--surface-hover)]"
                                     >
-                                      <div className="flex min-w-0 items-center gap-2">
+                                      <div className="flex min-w-0 items-center gap-2.5">
                                         <PokemonAvatar
                                           spec={spec}
                                           label={agent.name}
@@ -778,17 +777,17 @@ function SidebarAgentsPanel({
                                           status="offline"
                                         />
                                         <div className="min-w-0">
-                                          <div className="flex items-center gap-1">
-                                            <span className="truncate text-xs font-medium text-foreground/75">
+                                          <div className="flex items-center gap-1.5">
+                                            <span className="truncate text-[13px] font-medium text-foreground/75">
                                               {agent.name}
                                             </span>
                                             {isOffline && (
-                                              <span className="shrink-0 rounded-[2px] border border-border/65 bg-muted/65 px-1 text-[9px] text-muted-foreground">
+                                              <span className="shrink-0 text-[10px] font-medium text-muted-foreground/55">
                                                 离线只读
                                               </span>
                                             )}
                                           </div>
-                                          <div className="truncate text-[10px] text-muted-foreground/75">
+                                          <div className="truncate text-[11px] text-muted-foreground/65">
                                             {agent.role}
                                           </div>
                                         </div>
@@ -801,7 +800,7 @@ function SidebarAgentsPanel({
                                         title={isOffline ? '所属节点离线，无法恢复' : '恢复为活跃人员'}
                                         disabled={isOffline || restoringAgentId === agent.id}
                                         onClick={() => void handleRestoreArchivedAgent(agent)}
-                                        className="inline-flex h-6 shrink-0 items-center gap-1 rounded-md border border-border/70 bg-background px-1.5 text-[10px] font-medium text-foreground transition-colors hover:border-emerald-500/50 hover:bg-emerald-500/10 hover:text-emerald-600 disabled:cursor-not-allowed disabled:opacity-45 dark:hover:text-emerald-400"
+                                        className="inline-flex h-6 shrink-0 items-center gap-1 rounded-md border border-[var(--surface-hairline)] bg-[var(--surface-bubble)] px-2 text-[10px] font-medium text-foreground/85 transition-colors hover:border-emerald-500/40 hover:bg-emerald-500/15 hover:text-emerald-600 disabled:cursor-not-allowed disabled:opacity-45 dark:hover:text-emerald-400"
                                       >
                                         <ArchiveRestore className="h-3 w-3" />
                                         <span>恢复</span>

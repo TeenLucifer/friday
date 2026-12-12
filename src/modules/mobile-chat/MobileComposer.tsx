@@ -635,7 +635,7 @@ export const MobileComposer = memo(
         <div
           data-testid="mobile-composer-readonly"
           className="shrink-0 bg-[#F4F5F7] px-4 pt-2 dark:bg-[#0D0F14]"
-          style={{ paddingBottom: 'var(--friday-mobile-safe-bottom, max(8px, env(safe-area-inset-bottom)))' }}
+          style={{ paddingBottom: 'var(--friday-mobile-safe-bottom, max(10px, env(safe-area-inset-bottom)))' }}
         >
           <div className="flex min-h-[42px] items-center justify-center rounded-2xl bg-[#ECEFF4] px-4 text-[13px] text-[#7C8598] dark:bg-[#171B24]">
             {readOnlyLabel}
@@ -647,8 +647,8 @@ export const MobileComposer = memo(
     return (
       <div
         data-testid="mobile-composer"
-        className="relative shrink-0 bg-[#F4F5F7] px-2.5 pt-2 dark:bg-[#0D0F14]"
-        style={{ paddingBottom: 'var(--friday-mobile-safe-bottom, max(8px, env(safe-area-inset-bottom)))' }}
+        className="relative shrink-0 bg-[#F4F5F7] px-3 pt-2 dark:bg-[#0D0F14]"
+        style={{ paddingBottom: 'var(--friday-mobile-safe-bottom, max(10px, env(safe-area-inset-bottom)))' }}
       >
         {/* Floating structured `@` mention picker right above the composer */}
         {isMentionPickerVisible && (
@@ -784,8 +784,8 @@ export const MobileComposer = memo(
           </div>
         )}
 
-        {/* Main input row: [Image] [Auto-grow textarea >=16px] [Dynamic ↑] */}
-        <div className="flex items-end gap-1.5">
+        {/* Main input row: [Auto-grow textarea >=16px] [Image] [Dynamic ↑] */}
+        <div data-testid="mobile-composer-row" className="flex items-end gap-1.5">
           <input
             ref={fileInputRef}
             type="file"
@@ -795,16 +795,6 @@ export const MobileComposer = memo(
             className="hidden"
             data-testid="mobile-composer-file-input"
           />
-
-          <button
-            type="button"
-            data-testid="mobile-composer-image-btn"
-            aria-label="选择图片"
-            onClick={() => fileInputRef.current?.click()}
-            className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-[#6B7280] transition-colors active:bg-black/[0.06] dark:text-[#9CA3AF] dark:active:bg-white/[0.08]"
-          >
-            <ImageIcon className="h-[22px] w-[22px]" />
-          </button>
 
           <div className="flex min-h-[42px] min-w-0 flex-1 items-center rounded-[22px] bg-[#FFFFFF] px-3.5 py-1 dark:bg-[#1D222E]">
             <textarea
@@ -836,24 +826,36 @@ export const MobileComposer = memo(
             />
           </div>
 
-          {(hasSendableContent || isSending || hasUploadingImages) && (
+          <div className="flex shrink-0 items-center gap-0.5">
             <button
               type="button"
-              data-testid="mobile-composer-send-btn"
-              aria-label="发送消息"
-              disabled={!canSubmit}
-              onClick={() => void handleSubmit()}
-              className="flex h-11 w-11 shrink-0 items-center justify-center focus:outline-none disabled:opacity-50"
+              data-testid="mobile-composer-image-btn"
+              aria-label="选择图片"
+              onClick={() => fileInputRef.current?.click()}
+              className="flex h-11 w-10 shrink-0 items-center justify-center rounded-full text-[#6B7280] transition-colors active:bg-black/[0.06] dark:text-[#9CA3AF] dark:active:bg-white/[0.08]"
             >
-              <span className="flex h-9 w-9 items-center justify-center rounded-full bg-[#2563EB] text-white shadow-sm transition-transform active:scale-95">
-                {isSending || hasUploadingImages ? (
-                  <Loader2 className="h-4 w-4 animate-spin" />
-                ) : (
-                  <ArrowUp className="h-5 w-5 stroke-[2.5]" />
-                )}
-              </span>
+              <ImageIcon className="h-[22px] w-[22px]" />
             </button>
-          )}
+
+            {(hasSendableContent || isSending || hasUploadingImages) && (
+              <button
+                type="button"
+                data-testid="mobile-composer-send-btn"
+                aria-label="发送消息"
+                disabled={!canSubmit}
+                onClick={() => void handleSubmit()}
+                className="flex h-11 w-10 shrink-0 items-center justify-center focus:outline-none disabled:opacity-50"
+              >
+                <span className="flex h-9 w-9 items-center justify-center rounded-full bg-[#2563EB] text-white shadow-sm transition-transform active:scale-95">
+                  {isSending || hasUploadingImages ? (
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                  ) : (
+                    <ArrowUp className="h-5 w-5 stroke-[2.5]" />
+                  )}
+                </span>
+              </button>
+            )}
+          </div>
         </div>
       </div>
     );

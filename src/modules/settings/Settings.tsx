@@ -74,7 +74,7 @@ function Settings({ isOpen, onClose, initialTab = 'appearance' }: SettingsProps)
 
   return (
     <div
-      className="modal-backdrop fixed inset-0 z-[9999] flex items-center justify-center bg-background/80 backdrop-blur-sm md:p-4"
+      className="modal-backdrop fixed inset-0 z-[9999] flex items-center justify-center bg-black/55 backdrop-blur-[2px] md:p-4"
       onMouseDown={handleBackdropMouseDown}
       onClick={handleBackdropClick}
     >
@@ -82,16 +82,17 @@ function Settings({ isOpen, onClose, initialTab = 'appearance' }: SettingsProps)
         role="dialog"
         aria-modal="true"
         aria-label={t('title')}
-        className="flex h-full w-full flex-col overflow-hidden border border-border bg-background shadow-2xl md:h-[80vh] md:max-w-3xl md:rounded-xl"
+        data-testid="settings-modal-dialog"
+        className="flex h-full w-full flex-col overflow-hidden border border-[var(--surface-hairline)] bg-[var(--surface-sidebar)] shadow-2xl md:h-[min(640px,82vh)] md:max-w-3xl md:rounded-2xl"
       >
-        <div className="flex flex-shrink-0 items-center justify-between border-b border-border px-4 py-3 md:px-5">
+        <div className="flex flex-shrink-0 items-center justify-between border-b border-[var(--surface-hairline)] bg-[var(--surface-sidebar)] px-4 py-3 md:px-5">
           <h2 className="text-base font-semibold text-foreground">{t('title')}</h2>
           <Button
             variant="ghost"
             size="sm"
             onClick={onClose}
             aria-label="关闭设置"
-            className="h-9 w-9 touch-manipulation p-0 text-muted-foreground hover:text-foreground active:bg-accent/50"
+            className="h-8 w-8 touch-manipulation p-0 text-muted-foreground hover:bg-[var(--surface-hover)] hover:text-foreground"
           >
             <PixelCloseIcon className="h-4 w-4" />
           </Button>
@@ -100,7 +101,7 @@ function Settings({ isOpen, onClose, initialTab = 'appearance' }: SettingsProps)
         <div className="flex min-h-0 min-w-0 flex-1 flex-col md:flex-row">
           <SettingsSidebar activeTab={activeTab} onChange={setActiveTab} />
 
-          <main className="min-w-0 flex-1 overflow-y-auto overflow-x-hidden">
+          <main className="min-w-0 flex-1 overflow-y-auto overflow-x-hidden bg-[var(--surface-chat)]">
             <div key={activeTab} className="settings-content-enter min-w-0 space-y-6 overflow-x-hidden p-4 pb-safe-area-inset-bottom md:space-y-8 md:p-6">
               {activeTab === 'appearance' && (
                 <AppearanceSettingsTab
@@ -126,11 +127,11 @@ function Settings({ isOpen, onClose, initialTab = 'appearance' }: SettingsProps)
                       </p>
                     </div>
                     <Button
-                      variant="outline"
+                      variant="ghost"
                       size="sm"
                       onClick={() => setNodesRefreshTrigger((prev) => prev + 1)}
                       aria-label="刷新远程机器状态"
-                      className="h-8 gap-1.5 text-xs"
+                      className="h-8 gap-1.5 rounded-lg bg-[var(--surface-bubble)] px-2.5 text-xs text-foreground hover:bg-[var(--surface-hover)]"
                     >
                       <RefreshCw className={`h-3.5 w-3.5 ${nodesRefreshing ? 'animate-spin' : ''}`} />
                       <span>刷新状态</span>

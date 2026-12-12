@@ -370,7 +370,7 @@ export function AppContextMenu({
       data-escape-layer
       tabIndex={-1}
       className={cn(
-        'fixed z-[10000] min-w-[184px] max-w-[280px] select-none rounded-[4px] border border-border/90 bg-popover p-1 text-popover-foreground shadow-lg outline-none',
+        'fixed z-[10000] min-w-[184px] max-w-[280px] select-none rounded-xl border border-[var(--surface-hairline)] bg-[var(--surface-sidebar)] p-1 text-popover-foreground shadow-xl outline-none',
         'animate-in fade-in-0 zoom-in-95 duration-100',
       )}
       style={{ left: position.left, top: position.top }}
@@ -386,7 +386,7 @@ export function AppContextMenu({
             <div
               key={item.id}
               role="separator"
-              className="mx-1.5 my-1 h-px bg-border/80"
+              className="mx-1.5 my-1 h-px bg-[var(--surface-hairline)]"
             />
           );
         }
@@ -422,12 +422,12 @@ export function AppContextMenu({
             }}
             onClick={() => triggerItem(item)}
             className={cn(
-              'flex w-full items-center gap-2 rounded-[3px] px-2.5 py-1.5 text-left text-xs font-medium transition-colors outline-none',
+              'flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs font-medium outline-none transition-colors',
               item.disabled
                 ? 'cursor-not-allowed opacity-45'
                 : item.danger
                   ? cn('text-destructive hover:bg-destructive/10 focus-visible:bg-destructive/10', isActive && 'bg-destructive/10')
-                  : cn('text-popover-foreground hover:bg-accent hover:text-accent-foreground focus-visible:bg-accent', isActive && 'bg-accent text-accent-foreground'),
+                  : cn('text-popover-foreground hover:bg-[var(--surface-hover)] hover:text-foreground focus-visible:bg-[var(--surface-hover)]', isActive && 'bg-[var(--surface-active)] text-foreground'),
             )}
           >
             {item.icon !== undefined && (

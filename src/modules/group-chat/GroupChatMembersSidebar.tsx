@@ -4,10 +4,13 @@ import {
   AtSign,
   ChevronDown,
   ChevronRight,
+  FileText,
+  Folder,
   FolderOpen,
   MessageSquare,
   RefreshCw,
   RotateCcw,
+  Sparkles,
   Terminal,
   UserMinus,
   UserRound,
@@ -43,10 +46,16 @@ import {
   type StartDmTarget,
 } from '@/modules/group-chat/context/GroupChatContext';
 import { PokemonAvatar, readAvatarPokemonId } from '@/modules/group-chat/GroupChatAvatar';
+import type { DmPersonalContextInfo } from '@/modules/group-chat/GroupChatHeader';
+import type { OpenMessageTerminalTarget } from '@/modules/group-chat/GroupChatMessageCard';
 import {
   GroupChatProjectFilesPanel,
   type ProjectFilesRootItem,
 } from '@/modules/group-chat/GroupChatProjectFilesPanel';
+import {
+  GroupChatSearchPanel,
+  type SearchSenderOption,
+} from '@/modules/group-chat/GroupChatSearchPanel';
 import {
   getPokemonAvatarById,
   getPokemonAvatarForTask,
@@ -55,6 +64,7 @@ import {
 import {
   buildOfflineRemoteNodeIdSet,
   isRemoteNodeOffline,
+  type ResolveStructuredMentionContext,
 } from '@/modules/group-chat/structuredMentions';
 import {
   getTaskStatusLabel,
@@ -68,6 +78,7 @@ import {
   COORDINATOR_TASK_ID,
   formatPlatformBadge,
   formatPlatformDisplayName,
+  getCurrentSelfPeerId,
   isLocalNode,
   isRemoteNode,
   normalizePeerId,
@@ -83,6 +94,9 @@ import type {
 import {
   AppContextMenu,
   PixelChatIcon,
+  PixelPinIcon,
+  PixelPinOffIcon,
+  PixelTerminalIcon,
   useContextMenu,
   type ContextMenuItem,
 } from '@/shared/ui';
@@ -157,17 +171,27 @@ function writePersistedNodeExpandedMap(next: Record<string, boolean>): void {
   }
 }
 
-export type GroupChatRightSidebarTab = 'members' | 'files';
+export type GroupChatRightSidebarTab = 'members' | 'info' | 'files' | 'search';
 
 type GroupChatMembersSidebarProps = {
   activeChannel?: GroupChannelSummary | null;
+  channelTitle?: string;
   members: GroupMemberRecord[];
   unassignedTasks: GroupUnassignedTaskRecord[];
   nodes: GroupMemberNodeStatus[];
   agentAvatarIndex?: AgentAvatarIndex | null;
+  agentParticipants?: readonly GroupChannelParticipant[];
   isLoading: boolean;
+  isOwnerOffline?: boolean;
+  isActiveDmPinned?: boolean;
+  dmPersonalContext?: DmPersonalContextInfo | null;
+  isDmPersonalDirActive?: boolean;
   onStartDm: (target: StartDmTarget) => Promise<GroupChannelSummary | null>;
   onOpenTerminal?: (session: SessionMemberItem) => void;
+  onOpenMessageTerminal?: (target: OpenMessageTerminalTarget & { agentId?: string | null }) => void;
+  onToggleChannelPin?: (channelId: string) => void;
+  onToggleRepoDrawer?: (target: { name: string; path: string; nodeId?: string }) => void;
+  onOpenProjectAvatarPicker?: () => void;
   onMentionMember?: (session: SessionMemberItem) => void;
   onFocusTask: (taskId: string, nodeId?: string) => void;
   onCollapse?: () => void;
@@ -180,6 +204,12 @@ type GroupChatMembersSidebarProps = {
   onOpenProjectFilesRoot?: (target: TaskContextDirectoryTarget) => void;
   onOpenAdHocFilesRoot?: (root: ProjectFilesRootItem) => void;
   adHocFilesRoot?: ProjectFilesRootItem | null;
+  /** Embedded search props (replaces standalone GroupChatSearchPanel drawer). */
+  searchInitialQuery?: string;
+  searchFocusToken?: number;
+  searchSenderOptions?: readonly SearchSenderOption[];
+  mentionContext?: ResolveStructuredMentionContext;
+  onJumpToSearchMessage?: (msgUid: string) => void | Promise<unknown>;
   /** Whether the hosting GroupChat Dockview tab is currently active (guards global Escape shortcut). */
   isPanelActive?: boolean;
   isComposerReadOnly?: boolean;
@@ -707,13 +737,23 @@ function buildGlobalNodeGroups(
 /** Right column of the 3-column IM workspace with resizable left edge and node-grouped collapsible roster. */
 export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
   activeChannel = null,
+  channelTitle,
   members,
   unassignedTasks,
   nodes,
   agentAvatarIndex,
+  agentParticipants = [],
   isLoading,
+  isOwnerOffline = false,
+  isActiveDmPinned = false,
+  dmPersonalContext = null,
+  isDmPersonalDirActive = false,
   onStartDm,
   onOpenTerminal,
+  onOpenMessageTerminal,
+  onToggleChannelPin,
+  onToggleRepoDrawer,
+  onOpenProjectAvatarPicker,
   onMentionMember,
   onFocusTask,
   onCollapse,
@@ -726,38 +766,51 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
   onOpenProjectFilesRoot,
   onOpenAdHocFilesRoot,
   adHocFilesRoot = null,
+  searchInitialQuery = '',
+  searchFocusToken = 0,
+  searchSenderOptions = [],
+  mentionContext,
+  onJumpToSearchMessage,
   isPanelActive = true,
   isComposerReadOnly = false,
 }: GroupChatMembersSidebarProps) {
   const isProjectGroup = Boolean(activeChannel && isProjectGroupChannel(activeChannel));
   const isArchivedProjectGroup = Boolean(activeChannel && isArchivedProjectChannel(activeChannel));
-  const isDmOnlyFilesMode = Boolean(activeChannel && activeChannel.kind === 'dm' && adHocFilesRoot);
+  const isDmChannel = Boolean(activeChannel && activeChannel.kind === 'dm');
+  const isGroupChannel = !isDmChannel;
   const projectTarget = useMemo(
     () => (isProjectGroup && activeChannel ? resolveProjectChannelTarget(activeChannel) : null),
     [activeChannel, isProjectGroup],
   );
   const canShowFilesTab = Boolean((isProjectGroup && projectTarget) || adHocFilesRoot);
-  const [internalActiveTab, setInternalActiveTab] = useState<GroupChatRightSidebarTab>('members');
+  const canShowSearchTab = Boolean(activeChannel);
+  const defaultPrimaryTab: GroupChatRightSidebarTab = isDmChannel ? 'info' : 'members';
+  const [internalActiveTab, setInternalActiveTab] = useState<GroupChatRightSidebarTab>(defaultPrimaryTab);
   const [filesRefreshVersion, setFilesRefreshVersion] = useState(0);
-  const effectiveTab: GroupChatRightSidebarTab = isDmOnlyFilesMode
-    ? 'files'
-    : canShowFilesTab
-      ? (activeTab ?? internalActiveTab)
-      : 'members';
+  const requestedTab = activeTab ?? internalActiveTab;
+  const effectiveTab: GroupChatRightSidebarTab =
+    requestedTab === 'files'
+      ? (canShowFilesTab ? 'files' : defaultPrimaryTab)
+      : requestedTab === 'search'
+        ? (canShowSearchTab ? 'search' : defaultPrimaryTab)
+        : isDmChannel
+          ? 'info'
+          : 'members';
   const handleSelectTab = useCallback(
     (nextTab: GroupChatRightSidebarTab) => {
       if (!canShowFilesTab && nextTab === 'files') return;
+      if (!canShowSearchTab && nextTab === 'search') return;
       if (onActiveTabChange) {
         onActiveTabChange(nextTab);
       } else {
         setInternalActiveTab(nextTab);
       }
     },
-    [canShowFilesTab, onActiveTabChange],
+    [canShowFilesTab, canShowSearchTab, onActiveTabChange],
   );
 
   useEffect(() => {
-    if (!onCollapse || effectiveTab !== 'files' || !isPanelActive) return undefined;
+    if (!onCollapse || (effectiveTab !== 'files' && effectiveTab !== 'search') || !isPanelActive) return undefined;
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key !== 'Escape' || event.defaultPrevented) return;
       if (typeof document !== 'undefined' && document.querySelector('[role="dialog"], [role="menu"]')) {
@@ -1707,29 +1760,38 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
         />
       </div>
 
-      <header className="flex h-[52px] shrink-0 items-center justify-between gap-1.5 border-b border-black/[0.06] px-3 dark:border-white/[0.06]">
-        {isDmOnlyFilesMode ? (
-          <div className="flex min-w-0 items-center gap-1.5">
-            <span className="truncate rounded-lg bg-black/[0.06] px-2.5 py-1 text-[13px] font-medium text-foreground dark:bg-white/[0.08]">
-              文件
-            </span>
-          </div>
-        ) : canShowFilesTab ? (
-          <div
-            role="tablist"
-            aria-label="项目群右侧面板"
-            className="flex min-w-0 items-center gap-1"
-          >
+      <header className="flex h-[52px] shrink-0 items-center justify-between gap-1.5 border-b border-[var(--surface-hairline)] px-3">
+        <div
+          role="tablist"
+          aria-label={isDmChannel ? '单聊右侧面板' : '群聊右侧面板'}
+          className="flex h-full min-w-0 items-center gap-1"
+        >
+          {isDmChannel ? (
+            <button
+              type="button"
+              role="tab"
+              data-testid="group-chat-right-tab-info"
+              aria-selected={effectiveTab === 'info'}
+              onClick={() => handleSelectTab('info')}
+              className={`relative inline-flex h-full shrink-0 items-center px-2 text-[13px] transition-colors focus:outline-none ${
+                effectiveTab === 'info'
+                  ? 'font-medium text-foreground after:absolute after:bottom-0 after:left-1.5 after:right-1.5 after:h-[2px] after:rounded-full after:bg-primary'
+                  : 'font-normal text-muted-foreground hover:text-foreground'
+              }`}
+            >
+              详情
+            </button>
+          ) : (
             <button
               type="button"
               role="tab"
               data-testid="group-chat-right-tab-members"
               aria-selected={effectiveTab === 'members'}
               onClick={() => handleSelectTab('members')}
-              className={`inline-flex min-w-0 items-center gap-1 rounded-lg px-2.5 py-1 text-[13px] transition-colors focus:outline-none ${
+              className={`relative inline-flex h-full min-w-0 items-center gap-1 px-2 text-[13px] transition-colors focus:outline-none ${
                 effectiveTab === 'members'
-                  ? 'bg-black/[0.07] font-medium text-foreground dark:bg-white/[0.09]'
-                  : 'font-normal text-muted-foreground hover:bg-black/[0.04] hover:text-foreground dark:hover:bg-white/[0.05]'
+                  ? 'font-medium text-foreground after:absolute after:bottom-0 after:left-1.5 after:right-1.5 after:h-[2px] after:rounded-full after:bg-primary'
+                  : 'font-normal text-muted-foreground hover:text-foreground'
               }`}
             >
               <span
@@ -1738,39 +1800,53 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
               >
                 {isProjectGroup
                   ? (isArchivedProjectGroup ? `历史成员 ${projectMembers.length}` : `成员 ${projectMembers.length}`)
-                  : '成员'}
+                  : (totalGlobalMembersCount > 0 ? `成员 ${totalGlobalMembersCount}` : '成员')}
               </span>
               {isProjectGroup && isArchivedProjectGroup && (
                 <span
                   data-testid="project-group-members-readonly-badge"
-                  className="shrink-0 rounded-md bg-black/[0.06] px-1 py-0.5 text-[9px] font-medium leading-none text-muted-foreground dark:bg-white/[0.08]"
+                  className="shrink-0 rounded-md bg-[var(--surface-bubble)] px-1 py-0.5 text-[9px] font-medium leading-none text-muted-foreground"
                 >
                   只读
                 </span>
               )}
             </button>
+          )}
+
+          {canShowFilesTab && (
             <button
               type="button"
               role="tab"
               data-testid="group-chat-right-tab-files"
               aria-selected={effectiveTab === 'files'}
               onClick={() => handleSelectTab('files')}
-              className={`inline-flex shrink-0 items-center rounded-lg px-2.5 py-1 text-[13px] transition-colors focus:outline-none ${
+              className={`relative inline-flex h-full shrink-0 items-center px-2 text-[13px] transition-colors focus:outline-none ${
                 effectiveTab === 'files'
-                  ? 'bg-black/[0.07] font-medium text-foreground dark:bg-white/[0.09]'
-                  : 'font-normal text-muted-foreground hover:bg-black/[0.04] hover:text-foreground dark:hover:bg-white/[0.05]'
+                  ? 'font-medium text-foreground after:absolute after:bottom-0 after:left-1.5 after:right-1.5 after:h-[2px] after:rounded-full after:bg-primary'
+                  : 'font-normal text-muted-foreground hover:text-foreground'
               }`}
             >
               文件
             </button>
-          </div>
-        ) : (
-          <div className="flex min-w-0 items-center gap-1.5">
-            <span className="rounded-lg bg-black/[0.06] px-2.5 py-1 text-[13px] font-medium text-foreground dark:bg-white/[0.08]">
-              {totalGlobalMembersCount > 0 ? `成员 ${totalGlobalMembersCount}` : '成员'}
-            </span>
-          </div>
-        )}
+          )}
+
+          {canShowSearchTab && (
+            <button
+              type="button"
+              role="tab"
+              data-testid="group-chat-right-tab-search"
+              aria-selected={effectiveTab === 'search'}
+              onClick={() => handleSelectTab('search')}
+              className={`relative inline-flex h-full shrink-0 items-center px-2 text-[13px] transition-colors focus:outline-none ${
+                effectiveTab === 'search'
+                  ? 'font-medium text-foreground after:absolute after:bottom-0 after:left-1.5 after:right-1.5 after:h-[2px] after:rounded-full after:bg-primary'
+                  : 'font-normal text-muted-foreground hover:text-foreground'
+              }`}
+            >
+              搜索
+            </button>
+          )}
+        </div>
         <div className="flex shrink-0 items-center gap-0.5">
           {canShowFilesTab && effectiveTab === 'files' && (
             <button
@@ -1779,7 +1855,7 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
               aria-label="刷新文件列表"
               title="刷新文件列表"
               onClick={() => setFilesRefreshVersion((prev) => prev + 1)}
-              className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-black/[0.05] hover:text-foreground dark:hover:bg-white/[0.07]"
+              className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground"
             >
               <RefreshCw className="h-3.5 w-3.5" />
             </button>
@@ -1788,10 +1864,10 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
             <button
               type="button"
               data-testid="group-chat-members-sidebar-collapse"
-              aria-label="收起群成员"
-              title={effectiveTab === 'files' ? '收起面板 (Esc)' : '收起群成员'}
+              aria-label="收起侧栏"
+              title="收起侧栏 (Esc)"
               onClick={onCollapse}
-              className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-black/[0.05] hover:text-foreground dark:hover:bg-white/[0.07]"
+              className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground"
             >
               <X className="h-4 w-4" strokeWidth={1.75} />
             </button>
@@ -1799,7 +1875,20 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
         </div>
       </header>
 
-      {canShowFilesTab && effectiveTab === 'files' && (projectTarget || adHocFilesRoot) ? (
+      {effectiveTab === 'search' && activeChannel ? (
+        <GroupChatSearchPanel
+          embedded
+          open
+          channelId={activeChannel.id}
+          channelTitle={channelTitle || activeChannel.title}
+          initialQuery={searchInitialQuery}
+          focusToken={searchFocusToken}
+          senderOptions={searchSenderOptions}
+          mentionContext={mentionContext}
+          onJumpToMessage={onJumpToSearchMessage ?? (() => undefined)}
+          onClose={() => onCollapse?.()}
+        />
+      ) : canShowFilesTab && effectiveTab === 'files' && (projectTarget || adHocFilesRoot) ? (
         <div className="flex min-h-0 flex-1 flex-col">
           {isProjectGroup && projectTarget && !adHocFilesRoot && !isArchivedProjectGroup && (
             <div
@@ -1834,30 +1923,225 @@ export const GroupChatMembersSidebar = memo(function GroupChatMembersSidebar({
             adHocRoot={adHocFilesRoot}
           />
         </div>
-      ) : (
-        <div className="min-h-0 flex-1 space-y-2 overflow-y-auto px-2 pb-3 pt-2.5">
-          {isProjectGroup ? (
-            projectMembers.length > 0 ? (
-              <div>
-                <div className="mb-1.5 px-2 text-[11px] font-medium text-muted-foreground/70">
-                  {isArchivedProjectGroup ? '历史成员' : '项目成员'}
+      ) : isDmChannel && activeChannel ? (
+        <div
+          data-testid="chat-dm-info-panel"
+          className="min-h-0 flex-1 space-y-2 overflow-y-auto px-2.5 py-3"
+        >
+          {(() => {
+            const terminalParticipants = agentParticipants.filter((participant) =>
+              Boolean(participant.taskId || extractParticipantAgentId(participant)),
+            );
+            const isParticipantNodeOffline = (rawNodeId?: string | null): boolean => {
+              const normalized = normalizePeerId(rawNodeId);
+              if (isLocalNode(normalized)) return false;
+              if (isRemoteNodeOffline(normalized, offlineRemoteNodeIds)) return true;
+              if (!isOwnerOffline) return false;
+              const explicitlyReachable = nodes.some(
+                (entry) => normalizePeerId(entry.nodeId) === normalized && entry.reachable !== false,
+              );
+              return !explicitlyReachable;
+            };
+            const resolvedTitle = channelTitle || activeChannel.title;
+            return (
+              <>
+                <div className="flex flex-col gap-0.5">
+                  {terminalParticipants.length === 1 && onOpenMessageTerminal && (() => {
+                    const sole = terminalParticipants[0];
+                    const soleAgentId = extractParticipantAgentId(sole);
+                    const soleTaskId = sole.taskId?.trim() || soleAgentId || '';
+                    if (!soleTaskId) return null;
+                    return (
+                      <button
+                        type="button"
+                        data-testid="chat-header-open-terminal"
+                        disabled={isOwnerOffline}
+                        title={isOwnerOffline ? '所属节点当前离线，暂不可打开终端' : `打开 ${resolvedTitle} 终端 CLI`}
+                        aria-label={`打开 ${resolvedTitle} 终端 CLI`}
+                        onClick={() => {
+                          if (isOwnerOffline) return;
+                          onOpenMessageTerminal({
+                            taskId: soleTaskId,
+                            nodeId: sole.nodeId || getCurrentSelfPeerId(),
+                            agentId: soleAgentId,
+                            sessionId: sole.sessionId ?? null,
+                            label: sole.sessionLabel || sole.label || resolvedTitle,
+                          });
+                        }}
+                        className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs text-foreground/90 transition-colors hover:bg-[var(--surface-hover)] disabled:cursor-not-allowed disabled:opacity-45"
+                      >
+                        <PixelTerminalIcon className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+                        <span className="truncate">打开终端</span>
+                      </button>
+                    );
+                  })()}
+
+                  {terminalParticipants.length >= 2 && onOpenMessageTerminal && (
+                    <>
+                      {terminalParticipants.map((participant) => {
+                        const participantAgentId = extractParticipantAgentId(participant);
+                        const participantTaskId = participant.taskId?.trim() || participantAgentId!;
+                        const isOwnerParticipant = participant.kind === 'owner' || participantTaskId === COORDINATOR_TASK_ID;
+                        const shortLabel = isOwnerParticipant
+                          ? formatOwnerDisplayName(participant.sessionLabel)
+                          : participant.sessionLabel?.trim() || participant.taskTitle?.trim() || participant.label || participantTaskId;
+                        const participantNodeId = participant.nodeId || getCurrentSelfPeerId();
+                        const participantOffline = isParticipantNodeOffline(participantNodeId);
+                        return (
+                          <button
+                            key={participant.key}
+                            type="button"
+                            disabled={participantOffline}
+                            data-testid={`chat-header-open-terminal-${participantTaskId}-${participant.sessionId || 'task'}`}
+                            title={
+                              participantOffline
+                                ? `${shortLabel} 所属节点当前离线，暂不可打开终端`
+                                : `打开 ${shortLabel} 终端 CLI`
+                            }
+                            aria-label={`打开 ${shortLabel} 终端 CLI`}
+                            onClick={() => {
+                              if (participantOffline) return;
+                              onOpenMessageTerminal({
+                                taskId: participantTaskId,
+                                nodeId: participantNodeId,
+                                agentId: participantAgentId,
+                                sessionId: participant.sessionId ?? null,
+                                label: shortLabel,
+                              });
+                            }}
+                            className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs text-foreground/90 transition-colors hover:bg-[var(--surface-hover)] disabled:cursor-not-allowed disabled:opacity-45"
+                          >
+                            <PixelTerminalIcon className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+                            <span className="truncate">终端 · {shortLabel}</span>
+                          </button>
+                        );
+                      })}
+                    </>
+                  )}
+
+                  {onToggleChannelPin && (
+                    <button
+                      type="button"
+                      data-testid="chat-header-pin-button"
+                      aria-pressed={isActiveDmPinned}
+                      aria-label={isActiveDmPinned ? '取消置顶单聊' : '置顶单聊'}
+                      onClick={() => onToggleChannelPin(activeChannel.id)}
+                      className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs text-foreground/90 transition-colors hover:bg-[var(--surface-hover)]"
+                    >
+                      {isActiveDmPinned ? (
+                        <PixelPinOffIcon className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+                      ) : (
+                        <PixelPinIcon className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+                      )}
+                      <span className="truncate">{isActiveDmPinned ? '取消置顶单聊' : '置顶单聊'}</span>
+                    </button>
+                  )}
                 </div>
+
+                {dmPersonalContext && (
+                  <div
+                    data-testid="agent-context-quick-actions"
+                    className="flex flex-col gap-0.5 border-t border-[var(--surface-hairline)] pt-2"
+                  >
+                    {onToggleRepoDrawer && (
+                      <button
+                        type="button"
+                        disabled={isOwnerOffline}
+                        onClick={() => {
+                          if (isOwnerOffline) return;
+                          onToggleRepoDrawer({
+                            name: dmPersonalContext.label,
+                            path: dmPersonalContext.workspaceDir,
+                            ...(dmPersonalContext.isRemote ? { nodeId: dmPersonalContext.nodeId } : {}),
+                          });
+                        }}
+                        title={isOwnerOffline ? '所属节点当前离线，暂不可访问目录' : `打开个人目录：${dmPersonalContext.workspaceDir}`}
+                        className={`flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${
+                          isDmPersonalDirActive
+                            ? 'bg-primary/15 font-medium text-primary'
+                            : 'text-foreground/90 hover:bg-[var(--surface-hover)]'
+                        }`}
+                      >
+                        <Folder className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+                        <span className="truncate">个人目录</span>
+                      </button>
+                    )}
+                    {onOpenTaskFile && (
+                      <>
+                        <button
+                          type="button"
+                          disabled={isOwnerOffline}
+                          onClick={() => {
+                            if (isOwnerOffline) return;
+                            const agentsPath = `${dmPersonalContext.cleanWorkspaceDir}/AGENTS.md`;
+                            onOpenTaskFile(agentsPath, dmPersonalContext.nodeId || getCurrentSelfPeerId());
+                          }}
+                          title={isOwnerOffline ? '所属节点当前离线，暂不可读取远端文档' : `${dmPersonalContext.cleanWorkspaceDir}/AGENTS.md`}
+                          className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs text-foreground/90 transition-colors hover:bg-[var(--surface-hover)] disabled:cursor-not-allowed disabled:opacity-45"
+                        >
+                          <FileText className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+                          <span className="truncate">AGENTS.md</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isOwnerOffline}
+                          onClick={() => {
+                            if (isOwnerOffline) return;
+                            const memoryPath = `${dmPersonalContext.cleanWorkspaceDir}/memory.md`;
+                            onOpenTaskFile(memoryPath, dmPersonalContext.nodeId || getCurrentSelfPeerId());
+                          }}
+                          title={isOwnerOffline ? '所属节点当前离线，暂不可读取远端文档' : `${dmPersonalContext.cleanWorkspaceDir}/memory.md`}
+                          className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs text-foreground/90 transition-colors hover:bg-[var(--surface-hover)] disabled:cursor-not-allowed disabled:opacity-45"
+                        >
+                          <FileText className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+                          <span className="truncate">memory</span>
+                        </button>
+                      </>
+                    )}
+                  </div>
+                )}
+              </>
+            );
+          })()}
+        </div>
+      ) : (
+        <div className="flex min-h-0 flex-1 flex-col">
+          <div className="min-h-0 flex-1 space-y-2 overflow-y-auto px-2 pb-3 pt-2.5">
+            {isProjectGroup ? (
+              projectMembers.length > 0 ? (
                 <div data-testid="project-members-list" className="space-y-0.5">
                   {projectMembers.map(renderProjectMemberRow)}
                 </div>
+              ) : (
+                <div className="px-2 py-6 text-center text-[12px] text-muted-foreground">
+                  {isLoading ? '正在加载项目群成员…' : isArchivedProjectGroup ? '暂无历史参与记录' : '该项目群暂无成员'}
+                </div>
+              )
+            ) : globalNodeGroups.length > 0 ? (
+              <div data-testid="members-flat-list" className="space-y-2.5">
+                {globalNodeGroups.map(renderNodeGroup)}
               </div>
             ) : (
               <div className="px-2 py-6 text-center text-[12px] text-muted-foreground">
-                {isLoading ? '正在加载项目群成员…' : isArchivedProjectGroup ? '暂无历史参与记录' : '该项目群暂无成员'}
+                {isLoading ? '正在查询实时成员…' : '暂无活跃成员'}
               </div>
-            )
-          ) : globalNodeGroups.length > 0 ? (
-            <div data-testid="members-flat-list" className="space-y-2.5">
-              {globalNodeGroups.map(renderNodeGroup)}
-            </div>
-          ) : (
-            <div className="px-2 py-6 text-center text-[12px] text-muted-foreground">
-              {isLoading ? '正在查询实时成员…' : '暂无活跃成员'}
+            )}
+          </div>
+
+          {isGroupChannel
+            && onOpenProjectAvatarPicker
+            && (isProjectGroup || activeChannel?.id === 'group')
+            && !(isProjectGroup && (isOwnerOffline || isArchivedProjectGroup)) && (
+            <div className="shrink-0 border-t border-[var(--surface-hairline)] p-2">
+              <button
+                type="button"
+                data-testid="chat-header-more-change-avatar"
+                onClick={onOpenProjectAvatarPicker}
+                className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground"
+              >
+                <Sparkles className="h-3.5 w-3.5 shrink-0" />
+                <span className="truncate">{isProjectGroup ? '更换项目群头像' : '更换群头像'}</span>
+              </button>
             </div>
           )}
         </div>

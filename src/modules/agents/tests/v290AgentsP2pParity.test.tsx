@@ -371,7 +371,9 @@ test('AgentCreateModal filters offline host nodes, lists all online node project
     assert.ok(screen.getByTestId('agent-create-preview-content').textContent?.includes('WIN_GPU_SPEC'));
   });
 
-  // 2. Online projects from both local and node-win appear (offline node-linux project does not).
+  // 2. Optional initial-project binding is folded under「更多选项」when defaultProjectId is omitted; expanding reveals online projects from local and node-win (excluding offline node-linux).
+  assert.equal(screen.queryByTestId('agent-create-project-proj-mac'), null);
+  fireEvent.click(screen.getByTestId('agent-create-advanced-toggle'));
   const macProjCheckbox = screen.getByTestId('agent-create-project-proj-mac');
   const winProjCheckbox = screen.getByTestId('agent-create-project-proj-win');
   assert.equal(macProjCheckbox.getAttribute('data-project-node-id'), 'local');

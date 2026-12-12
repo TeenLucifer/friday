@@ -700,3 +700,41 @@ test('Desktop SidebarContent suppresses left floating SidebarRepoFilesPanel in c
   );
   assert.ok(screen.getByTestId('floating-repo-files-panel'));
 });
+
+test('v3.4.1 Desktop Workbench preserves node groups while unifying visual tokens with Messages sidebar', () => {
+  render(
+    <SidebarContent
+      isPWA={false}
+      isMobile={false}
+      isLoading={false}
+      projects={[]}
+      selectedSession={null}
+      activeDockPanel={{ component: 'kanban' }}
+      searchFilter=""
+      onSearchFilterChange={vi.fn()}
+      onClearSearchFilter={vi.fn()}
+      onDeleteSession={vi.fn()}
+      onCollapseSidebar={vi.fn()}
+      sidebarMode="tasks"
+      t={fakeT}
+    />,
+  );
+
+  // Node collapsible groups stay intact for both Projects and Team, with soft borderless platform tags (no bright bordered boxes).
+  const projectPlatform = screen.getByTestId('projects-node-platform-local');
+  const teamPlatform = screen.getByTestId('agents-platform-badge-local');
+  assert.equal(projectPlatform.textContent?.trim(), 'MAC');
+  assert.equal(teamPlatform.textContent?.trim(), 'MAC');
+  assert.equal(projectPlatform.className.includes('border'), false);
+  assert.equal(teamPlatform.className.includes('border'), false);
+
+  // Selected project row uses soft rounded-[10px] + --surface-active matching Messages sidebar.
+  const selectedTaskCard = screen.getByTestId('sidebar-task-card-task-1');
+  assert.equal(selectedTaskCard.getAttribute('data-selected'), 'true');
+  assert.ok(selectedTaskCard.className.includes('rounded-[10px]'));
+  assert.ok(selectedTaskCard.className.includes('bg-[var(--surface-active)]'));
+
+  // Desktop Workbench header omits hard bottom divider just like Messages drawer.
+  const brandBar = screen.getByTestId('sidebar-brand-bar');
+  assert.equal(brandBar.className.includes('border-b'), false);
+});

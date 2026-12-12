@@ -802,17 +802,17 @@ export default function TaskDetailDrawer({
         aria-modal="true"
         aria-label={`任务详情：${task.title}`}
         data-testid="task-detail-drawer"
-        className="flex h-full w-[460px] max-w-[92vw] flex-col rounded-none border-l border-border bg-card text-card-foreground shadow-2xl"
+        className="flex h-full w-[460px] max-w-[92vw] flex-col rounded-none border-l border-[var(--surface-hairline)] bg-[var(--surface-sidebar)] text-foreground shadow-2xl"
       >
         {/* Top bar: optional parent breadcrumb + editable title + status/priority controls */}
-        <div className="shrink-0 border-b border-border bg-background/40 px-4 py-3">
+        <div className="shrink-0 border-b border-[var(--surface-hairline)] bg-[var(--surface-sidebar)] px-5 py-3.5">
           {parentTask && (
             <div className="mb-2 flex items-center justify-between gap-2">
               <div className="flex min-w-0 items-center gap-1.5 text-[11px] text-muted-foreground">
                 <button
                   type="button"
                   onClick={() => onSelectTask(parentTask.id)}
-                  className="inline-flex min-w-0 items-center gap-1 rounded px-1 py-0.5 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+                  className="inline-flex min-w-0 items-center gap-1 rounded-md px-1.5 py-0.5 text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground"
                 >
                   <ChevronLeft className="h-3 w-3 shrink-0" />
                   <span className="truncate">{parentTask.title}</span>
@@ -822,7 +822,7 @@ export default function TaskDetailDrawer({
                 type="button"
                 aria-label="关闭详情抽屉"
                 onClick={onClose}
-                className="rounded p-1 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+                className="rounded-lg p-1 text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground"
               >
                 <PixelCloseIcon className="h-3.5 w-3.5" />
               </button>
@@ -852,7 +852,7 @@ export default function TaskDetailDrawer({
                 />
                 <span
                   aria-hidden="true"
-                  className="pointer-events-none absolute -bottom-1 -right-1 flex h-4 w-4 items-center justify-center rounded-full border border-border bg-card text-muted-foreground opacity-0 shadow-sm transition-opacity group-hover/avatar:opacity-100 group-focus-visible/avatar:opacity-100"
+                  className="pointer-events-none absolute -bottom-1 -right-1 flex h-4 w-4 items-center justify-center rounded-full border border-[var(--surface-hairline)] bg-[var(--surface-bubble)] text-muted-foreground opacity-0 shadow-sm transition-opacity group-hover/avatar:opacity-100 group-focus-visible/avatar:opacity-100"
                 >
                   {savingAvatar ? (
                     <PixelBusyMatrix className="h-2.5 w-2.5" />
@@ -874,14 +874,14 @@ export default function TaskDetailDrawer({
                   event.currentTarget.blur();
                 }
               }}
-              className="min-w-0 flex-1 rounded border border-transparent bg-transparent px-1 py-0.5 text-base font-semibold text-foreground transition-colors hover:border-border/70 focus:border-primary focus:bg-background focus:outline-none disabled:cursor-default disabled:hover:border-transparent"
+              className="min-w-0 flex-1 rounded-md border border-transparent bg-transparent px-1.5 py-0.5 text-base font-semibold text-foreground transition-colors hover:bg-[var(--surface-hover)] focus:border-primary/50 focus:bg-[var(--surface-bubble)] focus:outline-none disabled:cursor-default disabled:hover:bg-transparent"
             />
             {!parentTask && (
               <button
                 type="button"
                 aria-label="关闭详情抽屉"
                 onClick={onClose}
-                className="shrink-0 rounded p-1 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+                className="shrink-0 rounded-lg p-1 text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground"
               >
                 <PixelCloseIcon className="h-3.5 w-3.5" />
               </button>
@@ -933,7 +933,7 @@ export default function TaskDetailDrawer({
                   void openProjectGroupChatChannel(groupChat, task.id, taskNodeId);
                   onClose();
                 }}
-                className="ml-auto inline-flex h-7 items-center gap-1.5 rounded border border-primary/40 bg-primary/10 px-2.5 text-[11px] font-medium text-primary transition-colors hover:bg-primary/20"
+                className="ml-auto inline-flex h-7 items-center gap-1.5 rounded-lg bg-primary/15 px-2.5 text-[11px] font-medium text-primary transition-colors hover:bg-primary/25"
               >
                 <MessageSquare className="h-3.5 w-3.5 shrink-0" />
                 <span>进入项目群</span>
@@ -952,13 +952,13 @@ export default function TaskDetailDrawer({
         )}
 
         {actionError && (
-          <div role="alert" className="shrink-0 border-b border-border bg-destructive/10 px-4 py-1.5 text-xs text-destructive">
+          <div role="alert" className="shrink-0 border-b border-[var(--surface-hairline)] bg-destructive/10 px-5 py-1.5 text-xs text-destructive">
             {actionError}
           </div>
         )}
 
         {/* Scrollable body */}
-        <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-4 py-3.5 text-xs">
+        <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-5 py-4 text-xs">
           {isTopLevelProject && (
             <TaskMembersSection
               activeMembers={activeMembers}
@@ -983,7 +983,7 @@ export default function TaskDetailDrawer({
             />
           )}
 
-          <div aria-hidden="true" className="friday-pixel-divider" />
+          <div aria-hidden="true" className="h-px bg-[var(--surface-hairline)]" />
 
           {/* Description Section */}
           <section data-testid="drawer-description-section" className="space-y-1.5">
@@ -1010,7 +1010,7 @@ export default function TaskDetailDrawer({
                   value={descriptionDraft}
                   onChange={(event) => setDescriptionDraft(event.target.value)}
                   placeholder="补充项目目标、范围与验收标准…"
-                  className="w-full rounded border border-input bg-background px-2.5 py-2 text-xs text-foreground focus:border-primary focus:outline-none"
+                  className="w-full rounded-lg border border-[var(--surface-hairline)] bg-[var(--surface-bubble)] px-3 py-2 text-xs text-foreground focus:border-primary/50 focus:outline-none"
                 />
                 <div className="flex justify-end gap-1.5">
                   <button
@@ -1019,7 +1019,7 @@ export default function TaskDetailDrawer({
                       setDescriptionDraft(task.description ?? '');
                       setEditingDescription(false);
                     }}
-                    className="rounded border border-border px-2.5 py-1 text-[11px] text-muted-foreground hover:bg-accent hover:text-foreground"
+                    className="rounded-lg bg-[var(--surface-bubble)] px-2.5 py-1 text-[11px] text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground"
                   >
                     取消
                   </button>
@@ -1027,7 +1027,7 @@ export default function TaskDetailDrawer({
                     type="button"
                     disabled={savingDescription}
                     onClick={() => void handleSaveDescription()}
-                    className="friday-pixel-btn bg-primary px-2.5 py-1 text-[11px] font-medium text-primary-foreground disabled:opacity-50"
+                    className="rounded-lg bg-primary px-2.5 py-1 text-[11px] font-medium text-primary-foreground transition-opacity hover:opacity-90 disabled:opacity-50"
                   >
                     {savingDescription ? '保存中…' : '保存描述'}
                   </button>
@@ -1040,7 +1040,7 @@ export default function TaskDetailDrawer({
                 onClick={() => {
                   if (!isNodeOffline) setEditingDescription(true);
                 }}
-                className="block w-full rounded border border-border/60 bg-background/40 px-2.5 py-2 text-left text-xs leading-relaxed text-foreground/90 transition-colors hover:border-primary/40 disabled:cursor-default disabled:hover:border-border/60"
+                className="block w-full rounded-xl bg-[var(--surface-bubble)] px-3 py-2.5 text-left text-xs leading-relaxed text-foreground/90 transition-colors hover:bg-[var(--surface-hover)] disabled:cursor-default disabled:hover:bg-[var(--surface-bubble)]"
               >
                 {task.description?.trim() ? (
                   <span className="whitespace-pre-wrap">{task.description.trim()}</span>
@@ -1053,7 +1053,7 @@ export default function TaskDetailDrawer({
 
           {isTopLevelProject && (
             <>
-              <div aria-hidden="true" className="friday-pixel-divider" />
+              <div aria-hidden="true" className="h-px bg-[var(--surface-hairline)]" />
               <TaskSubtasksSection
                 parentRepos={task.repos}
                 subtasks={subtasks}
@@ -1079,7 +1079,7 @@ export default function TaskDetailDrawer({
             </>
           )}
 
-          <div aria-hidden="true" className="friday-pixel-divider" />
+          <div aria-hidden="true" className="h-px bg-[var(--surface-hairline)]" />
 
           <TaskArtifactsSection
             task={task}

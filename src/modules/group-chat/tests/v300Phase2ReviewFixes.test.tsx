@@ -16,6 +16,7 @@ import {
 } from '@/modules/group-chat/context/GroupChatContext';
 import { GroupChatChannelSidebar } from '@/modules/group-chat/GroupChatChannelSidebar';
 import { GroupChatHeader } from '@/modules/group-chat/GroupChatHeader';
+import { GroupChatMembersSidebar } from '@/modules/group-chat/GroupChatMembersSidebar';
 import { EMPTY_AGENT_AVATAR_INDEX } from '@/modules/group-chat/agentAvatarIndex';
 import {
   FRIDAY_NODE_UNPAIRED_EVENT,
@@ -746,29 +747,22 @@ describe('v3.0.0 Phase 2 Code Review regression fixes (group-chat)', () => {
     };
 
     rerender(
-      <GroupChatHeader
-        {...baseHeaderProps}
+      <GroupChatMembersSidebar
         activeChannel={dualDmChannel}
-        activeChannelId={dualDmChannel.id}
-        channelDisplay={{
-          title: 'Mac 工程 ↔ Win 工程',
-          badge: null,
-          avatarMode: 'dual',
-          primaryAgent: dualParticipants[0]!,
-          secondaryAgent: dualParticipants[1]!,
-          focusAgent: dualParticipants[0]!,
-        }}
-        headerSubtitle="透明围观中"
+        channelTitle="Mac 工程 ↔ Win 工程"
+        members={[]}
+        unassignedTasks={[]}
+        nodes={baseHeaderProps.nodes ?? []}
+        agentAvatarIndex={EMPTY_AGENT_AVATAR_INDEX}
         agentParticipants={dualParticipants}
-        isProjectGroup={false}
-        isArchivedProjectGroup={false}
+        isLoading={false}
         isOwnerOffline={false}
-        isGroupChannel={false}
-        isTransparentAgentDm
+        onStartDm={async () => null}
+        onFocusTask={vi.fn()}
+        onOpenMessageTerminal={onOpenMessageTerminal}
       />,
     );
 
-    fireEvent.click(screen.getByTestId('chat-header-more-menu-trigger'));
     const macBtn = screen.getByTestId('chat-header-open-terminal-task-mac-sess-mac') as HTMLButtonElement;
     const winBtn = screen.getByTestId('chat-header-open-terminal-task-win-sess-win') as HTMLButtonElement;
     assert.equal(macBtn.disabled, false);

@@ -43,7 +43,7 @@ export default function AppearanceSettingsTab({
               value={themeMode}
               onChange={(event) => setThemeMode(event.target.value as ThemeMode)}
               aria-label={t('appearanceSettings.theme.label')}
-              className="w-full touch-manipulation rounded-lg border border-input bg-card p-2.5 text-sm text-foreground focus:border-primary focus:ring-1 focus:ring-primary sm:w-36"
+              className="w-full touch-manipulation rounded-lg border border-[var(--surface-hairline)] bg-[var(--surface-chat)] px-2.5 py-2 text-sm text-foreground focus:border-primary focus:outline-none sm:w-36"
             >
               <option value="light">{t('appearanceSettings.theme.light')}</option>
               <option value="dark">{t('appearanceSettings.theme.dark')}</option>
@@ -96,7 +96,7 @@ export default function AppearanceSettingsTab({
             <select
               value={codeEditorSettings.fontSize}
               onChange={(event) => onCodeEditorFontSizeChange(event.target.value)}
-              className="w-full touch-manipulation rounded-lg border border-input bg-card p-2.5 text-sm text-foreground focus:border-primary focus:ring-1 focus:ring-primary sm:w-28"
+              className="w-full touch-manipulation rounded-lg border border-[var(--surface-hairline)] bg-[var(--surface-chat)] px-2.5 py-2 text-sm text-foreground focus:border-primary focus:outline-none sm:w-28"
             >
               <option value="10">10px</option>
               <option value="11">11px</option>

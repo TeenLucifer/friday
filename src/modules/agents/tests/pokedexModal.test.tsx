@@ -119,8 +119,9 @@ test('PokedexPanel renders full-height workspace panel without modal backdrop, l
   assert.equal(screen.queryByTestId('pokedex-modal'), null);
   assert.equal(screen.queryByRole('button', { name: '关闭精灵图鉴' }), null);
 
-  // 6 collected: #7 杰尼龟 + #8 卡咪龟 + #172 皮丘 + #25 皮卡丘 + #26 雷丘 + #493 阿尔宙斯.
-  assert.equal(within(panel).getByTestId('pokedex-collected-count').textContent, '已收录 6 / 1,025');
+  // 6 collected: #7 杰尼龟 + #8 卡咪龟 + #172 皮丘 + #25 皮卡丘 + #26 雷丘 + #493 阿尔宙斯 (redundant title badge removed; count lives on the 已收录 tab).
+  assert.equal(within(panel).queryByTestId('pokedex-collected-count'), null);
+  assert.equal(within(panel).getByTestId('pokedex-filter-collected').textContent, '已收录（6）');
 
   // Pre-evolution #7 杰尼龟 and owned #8 卡咪龟 are lit (pure species view without agent names); #4 小火龙 stays silhouetted.
   assert.equal(within(panel).getByTestId('pokedex-entry-7').getAttribute('data-collected'), 'true');

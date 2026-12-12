@@ -457,7 +457,14 @@ test('QuotaBoardPanel renders wide-screen responsive grid, full AGY group info, 
   assert.equal(Boolean(screen.queryByTestId('quota-provider-section-agy-local')), false);
   assert.equal(Boolean(screen.queryByTestId('quota-board-low-pill')), false);
 
-  // Verify Claude WIN unsupported muted state strips query params from endpoint and tooltip title, and omits redundant per-card WIN badge.
+  // Verify Claude WIN unsupported muted state is folded under「未启用通道 (1)」by default, and expanding strips query params from endpoint and omits redundant WIN badge.
+  const winInactiveToggle = screen.getByTestId('quota-inactive-channels-toggle');
+  assert.equal(winInactiveToggle.getAttribute('aria-expanded'), 'false');
+  assert.ok(winInactiveToggle.textContent?.includes('未启用通道 (1)'));
+  assert.equal(screen.queryByTestId('quota-provider-section-claude-win-1'), null);
+
+  fireEvent.click(winInactiveToggle);
+  assert.equal(winInactiveToggle.getAttribute('aria-expanded'), 'true');
   const claudeWin = screen.getByTestId('quota-provider-section-claude-win-1');
   assert.equal(Boolean(screen.queryByTestId('quota-platform-badge-claude-win-1')), false);
   assert.ok(screen.getByTestId('quota-muted-state-claude-win-1'));
@@ -582,6 +589,8 @@ test('QuotaBoardPanel renders unconfigured, auth_expired, error states and suppo
   });
 
   assert.ok(screen.getByText('OAuth Token 已过期，请重新登录'));
+  assert.equal(screen.queryByTestId('quota-muted-state-codex-local'), null);
+  fireEvent.click(screen.getByTestId('quota-inactive-channels-toggle'));
   assert.ok(screen.getByTestId('quota-muted-state-codex-local'));
   assert.ok(screen.getByText('未检测到本地配置'));
   assert.ok(screen.getByTestId('quota-error-state-claude-local'));
@@ -1105,11 +1114,14 @@ test('v3.2.1 dynamic quota visibility hides uninstalled empty cards, adapts 1/2/
     assert.ok(screen.getByTestId('quota-provider-section-claude-local'));
   });
 
-  // 2 installed cards on local -> 2-column grid, 4 uninstalled cards hidden
+  // 1 active card on local (`claude`) + 1 unconfigured channel (`opencode`) folded into「未启用通道 (1)」; 4 uninstalled cards hidden.
   const localGrid = screen.getByTestId('quota-board-grid');
-  assert.equal(localGrid.getAttribute('data-card-count'), '2');
-  assert.equal(localGrid.className.includes('lg:grid-cols-2'), true);
-  assert.equal(localGrid.className.includes('xl:grid-cols-3'), false);
+  assert.equal(localGrid.getAttribute('data-card-count'), '1');
+  assert.equal(localGrid.className.includes('max-w-lg'), true);
+  assert.equal(screen.queryByTestId('quota-provider-section-opencode-local'), null);
+  const localInactiveToggle = screen.getByTestId('quota-inactive-channels-toggle');
+  assert.ok(localInactiveToggle.textContent?.includes('未启用通道 (1)'));
+  fireEvent.click(localInactiveToggle);
   assert.ok(screen.getByTestId('quota-provider-section-opencode-local'));
   assert.equal(screen.queryByTestId('quota-provider-section-agy-local'), null);
   assert.equal(screen.queryByTestId('quota-provider-section-codex-local'), null);

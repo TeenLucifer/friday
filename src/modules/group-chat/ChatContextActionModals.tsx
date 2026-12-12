@@ -442,10 +442,10 @@ export function ChatConfirmActionModal({ action, onClose }: ChatConfirmActionMod
       }}
     >
       <div
-        className="w-full max-w-sm overflow-hidden rounded-lg border border-border/80 bg-card shadow-xl"
+        className="w-full max-w-sm overflow-hidden rounded-xl border border-[var(--surface-hairline)] bg-[var(--surface-sidebar)] shadow-2xl"
         onClick={(event) => event.stopPropagation()}
       >
-        <div className="flex items-center justify-between border-b border-border/70 px-4 py-3">
+        <div className="flex items-center justify-between border-b border-[var(--surface-hairline)] px-4 py-3">
           <div className={`flex items-center gap-2 ${action.danger ? 'text-destructive' : 'text-foreground'}`}>
             {icon}
             <h2 className="text-sm font-semibold">{action.title}</h2>
@@ -455,7 +455,7 @@ export function ChatConfirmActionModal({ action, onClose }: ChatConfirmActionMod
             aria-label="关闭确认弹窗"
             disabled={submitting}
             onClick={onClose}
-            className="rounded-md p-1 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:opacity-50"
+            className="rounded-lg p-1 text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground disabled:opacity-50"
           >
             <PixelCloseIcon className="h-3.5 w-3.5" />
           </button>
@@ -475,7 +475,7 @@ export function ChatConfirmActionModal({ action, onClose }: ChatConfirmActionMod
               data-testid="chat-context-confirm-cancel"
               disabled={submitting}
               onClick={onClose}
-              className="h-8 rounded-md border border-border/75 px-3 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:opacity-50"
+              className="h-8 rounded-lg bg-[var(--surface-bubble)] px-3 text-xs font-medium text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground disabled:opacity-50"
             >
               取消
             </button>
@@ -484,7 +484,7 @@ export function ChatConfirmActionModal({ action, onClose }: ChatConfirmActionMod
               data-testid="chat-context-confirm-submit"
               disabled={submitting}
               onClick={() => void handleConfirm()}
-              className={`inline-flex h-8 items-center gap-1.5 rounded-md px-3.5 text-xs font-medium transition-opacity hover:opacity-90 disabled:opacity-50 ${
+              className={`inline-flex h-8 items-center gap-1.5 rounded-lg px-3.5 text-xs font-medium transition-opacity hover:opacity-90 disabled:opacity-50 ${
                 action.danger
                   ? 'bg-destructive text-destructive-foreground'
                   : 'bg-primary text-primary-foreground'

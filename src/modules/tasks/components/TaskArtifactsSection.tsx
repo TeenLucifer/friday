@@ -116,7 +116,7 @@ export function TaskArtifactsSection({
       {editingRepos && availableRepos.length > 0 && (
         <div
           data-testid="drawer-edit-repos-panel"
-          className="flex flex-wrap gap-1.5 rounded border border-primary/35 bg-background/70 p-2"
+          className="flex flex-wrap gap-1.5 rounded-xl bg-[var(--surface-bubble)] p-2.5"
         >
           {availableRepos.map((repo) => {
             const selected = task.repos.includes(repo.name);
@@ -128,10 +128,10 @@ export function TaskArtifactsSection({
                 aria-pressed={selected}
                 data-testid={`drawer-repo-option-${repo.name}`}
                 onClick={() => onToggleLinkedRepo(repo.name)}
-                className={`inline-flex items-center gap-1 rounded border px-2 py-0.5 font-mono text-[11px] transition-colors disabled:opacity-50 ${
+                className={`inline-flex items-center gap-1 rounded-lg px-2 py-1 font-mono text-[11px] transition-colors disabled:opacity-50 ${
                   selected
-                    ? 'border-primary bg-primary/15 font-medium text-primary'
-                    : 'border-border/70 bg-card text-muted-foreground hover:border-primary/50 hover:text-foreground'
+                    ? 'bg-primary/15 font-medium text-primary'
+                    : 'bg-[var(--surface-sidebar)] text-muted-foreground hover:bg-[var(--surface-hover)] hover:text-foreground'
                 }`}
               >
                 <FolderGit2 className="h-3 w-3 shrink-0" />
@@ -158,10 +158,10 @@ export function TaskArtifactsSection({
                 type="button"
                 title={repoPath || repo}
                 onClick={() => onToggleRepoByName(repo)}
-                className={`inline-flex items-center gap-1 rounded border px-2 py-0.5 font-mono text-[11px] transition-colors ${
+                className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 font-mono text-[11px] transition-colors ${
                   isActive
-                    ? 'border-primary bg-primary/15 text-primary'
-                    : 'border-border/70 bg-background/70 text-muted-foreground hover:border-primary/50 hover:text-foreground'
+                    ? 'bg-primary/15 text-primary'
+                    : 'bg-[var(--surface-bubble)] text-muted-foreground hover:bg-[var(--surface-hover)] hover:text-foreground'
                 }`}
               >
                 <FolderGit2 className="h-3 w-3 shrink-0" />
@@ -185,7 +185,7 @@ export function TaskArtifactsSection({
             data-testid={`drawer-task-file-${file.name}`}
             title={file.relativePath || file.name}
             onClick={() => workspaceActions.openTaskFile(file.path, taskNodeId)}
-            className="inline-flex max-w-full items-center gap-1 rounded border border-border/70 bg-background/70 px-2 py-1 font-mono text-[11px] text-foreground/85 transition-colors hover:border-primary/50 hover:text-primary"
+            className="inline-flex max-w-full items-center gap-1 rounded-lg bg-[var(--surface-bubble)] px-2.5 py-1 font-mono text-[11px] text-foreground/85 transition-colors hover:bg-[var(--surface-hover)] hover:text-primary"
           >
             <FileText className="h-3 w-3 shrink-0 text-primary/80" />
             <span className="max-w-[200px] truncate">{file.name}</span>
@@ -195,7 +195,7 @@ export function TaskArtifactsSection({
           type="button"
           title={task.taskDir}
           onClick={() => onToggleRepoDrawer({ name: `tasks/${task.id}`, path: task.taskDir })}
-          className="inline-flex items-center gap-1 rounded border border-border/70 bg-background/70 px-2 py-1 font-mono text-[11px] text-foreground/85 transition-colors hover:border-primary/50 hover:text-primary"
+          className="inline-flex items-center gap-1 rounded-lg bg-[var(--surface-bubble)] px-2.5 py-1 font-mono text-[11px] text-foreground/85 transition-colors hover:bg-[var(--surface-hover)] hover:text-primary"
         >
           <PixelFolderIcon className="h-3 w-3" />
           {isTopLevelProject ? '项目目录' : '任务目录'}
@@ -210,7 +210,7 @@ export function TaskArtifactsSection({
               type="button"
               title={artifact.path}
               onClick={() => workspaceActions.openTaskFile(artifact.path, taskNodeId)}
-              className="inline-flex max-w-full items-center gap-1 rounded border border-border/60 bg-muted/40 px-2 py-0.5 font-mono text-[11px] text-muted-foreground hover:border-primary/50 hover:text-primary"
+              className="inline-flex max-w-full items-center gap-1 rounded-lg bg-[var(--surface-bubble)] px-2.5 py-1 font-mono text-[11px] text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-primary"
             >
               <FileText className="h-3 w-3 shrink-0" />
               <span className="max-w-[200px] truncate">{getArtifactName(artifact)}</span>

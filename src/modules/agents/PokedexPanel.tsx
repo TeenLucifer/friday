@@ -255,28 +255,20 @@ export default function PokedexPanel() {
     <>
       <div
         data-testid="pokedex-board-panel"
-        className="flex h-full min-h-0 flex-col overflow-hidden bg-background"
+        className="flex h-full min-h-0 flex-col overflow-hidden bg-[var(--surface-chat)]"
       >
         {/* Single-row top toolbar aligned with QuotaBoardPanel / TeamBoard */}
-        <header className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border bg-card/60 px-4 py-2">
-          <div className="flex flex-wrap items-center gap-2">
-            <div className="flex items-center gap-2">
-              <PixelPokedexIcon className="h-4 w-4 shrink-0 text-foreground/85" />
-              <h1 className="text-sm font-semibold tracking-tight text-foreground">精灵图鉴</h1>
-            </div>
-            <span
-              data-testid="pokedex-collected-count"
-              className="font-pixel rounded-[2px] border border-border/60 bg-muted/60 px-1.5 py-0.5 text-[9px] tabular-nums leading-none text-muted-foreground"
-            >
-              已收录 {collectedIds.size} / {getPokedexMaxId().toLocaleString('en-US')}
-            </span>
+        <header className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--surface-hairline)] bg-[var(--surface-chat)] px-4 py-2.5">
+          <div className="flex items-center gap-2">
+            <PixelPokedexIcon className="h-4 w-4 shrink-0 text-foreground/85" />
+            <h1 className="text-sm font-semibold tracking-tight text-foreground">精灵图鉴</h1>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
             <div
               role="tablist"
               aria-label="图鉴筛选"
-              className="inline-flex shrink-0 items-center gap-0.5 rounded-md border border-border/70 bg-muted/35 p-0.5"
+              className="inline-flex shrink-0 items-center gap-0.5 rounded-lg bg-[var(--surface-bubble)] p-0.5"
             >
               <button
                 type="button"
@@ -287,9 +279,9 @@ export default function PokedexPanel() {
                   setFilterMode('all');
                   setVisibleCount(PAGE_SIZE);
                 }}
-                className={`rounded px-2.5 py-0.5 text-[11px] font-medium transition-colors ${
+                className={`rounded-md px-2.5 py-1 text-[11px] font-medium transition-colors ${
                   filterMode === 'all'
-                    ? 'bg-primary text-primary-foreground shadow-sm'
+                    ? 'bg-[var(--surface-active)] text-foreground'
                     : 'text-muted-foreground hover:text-foreground'
                 }`}
               >
@@ -304,9 +296,9 @@ export default function PokedexPanel() {
                   setFilterMode('collected');
                   setVisibleCount(PAGE_SIZE);
                 }}
-                className={`rounded px-2.5 py-0.5 text-[11px] font-medium transition-colors ${
+                className={`rounded-md px-2.5 py-1 text-[11px] font-medium transition-colors ${
                   filterMode === 'collected'
-                    ? 'bg-primary text-primary-foreground shadow-sm'
+                    ? 'bg-[var(--surface-active)] text-foreground'
                     : 'text-muted-foreground hover:text-foreground'
                 }`}
               >
@@ -325,7 +317,7 @@ export default function PokedexPanel() {
                   setVisibleCount(PAGE_SIZE);
                 }}
                 placeholder="搜索名称 / 属性 / 编号"
-                className="h-7 w-full rounded-md border border-border/75 bg-background pl-8 pr-2.5 text-xs text-foreground placeholder:text-muted-foreground/60 focus:border-primary/60 focus:outline-none"
+                className="h-7 w-full rounded-lg border border-[var(--surface-hairline)] bg-[var(--surface-bubble)] pl-8 pr-2.5 text-xs text-foreground placeholder:text-muted-foreground/60 focus:border-primary/60 focus:outline-none"
               />
             </div>
           </div>
@@ -360,12 +352,12 @@ export default function PokedexPanel() {
                           setSelectedId(entry.id);
                           setPreviewOpen(false);
                         }}
-                        className={`flex flex-col items-center gap-1 rounded-lg border px-1.5 py-2 text-center transition-all ${
+                        className={`flex flex-col items-center gap-1 rounded-xl px-1.5 py-2.5 text-center transition-colors ${
                           isSelected
-                            ? 'border-primary bg-primary/10 ring-1 ring-primary/40'
+                            ? 'bg-primary/10 ring-1 ring-primary/50'
                             : isCollected
-                              ? 'border-border/70 bg-card/60 hover:border-primary/45 hover:bg-accent/55'
-                              : 'border-border/45 bg-muted/20 hover:border-border/75 hover:bg-accent/35'
+                              ? 'bg-[var(--surface-bubble)] hover:bg-[var(--surface-hover)]'
+                              : 'bg-[var(--surface-sidebar)] hover:bg-[var(--surface-hover)]'
                         }`}
                       >
                         <img
@@ -401,7 +393,7 @@ export default function PokedexPanel() {
                       type="button"
                       data-testid="pokedex-load-more"
                       onClick={() => setVisibleCount((prev) => prev + PAGE_SIZE)}
-                      className="rounded-md border border-border/75 bg-background px-4 py-1.5 text-xs font-medium text-foreground transition-colors hover:border-primary/45 hover:bg-accent"
+                      className="rounded-lg bg-[var(--surface-bubble)] px-4 py-1.5 text-xs font-medium text-foreground transition-colors hover:bg-[var(--surface-hover)]"
                     >
                       加载更多（剩余 {remainingCount} 只）
                     </button>
@@ -416,7 +408,7 @@ export default function PokedexPanel() {
         {selectedEntry && (
           <div
             data-testid="pokedex-detail-panel"
-            className="shrink-0 border-t border-border/70 bg-card/60 px-5 py-2.5"
+            className="shrink-0 border-t border-[var(--surface-hairline)] bg-[var(--surface-sidebar)] px-5 py-3"
           >
             <div className="mx-auto flex max-w-[1360px] items-center gap-3">
               <img
@@ -438,10 +430,10 @@ export default function PokedexPanel() {
                     {selectedEntry.zhName}
                   </span>
                   <span
-                    className={`rounded px-1.5 py-0.5 text-[9px] font-medium ${
+                    className={`rounded-md px-1.5 py-0.5 text-[10px] font-medium ${
                       selectedCollected
                         ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
-                        : 'bg-muted text-muted-foreground'
+                        : 'bg-[var(--surface-active)] text-muted-foreground'
                     }`}
                   >
                     {selectedCollected ? '已收录' : '未收录'}
@@ -495,7 +487,7 @@ export default function PokedexPanel() {
                   type="button"
                   data-testid="pokedex-preview-evolve-btn"
                   onClick={() => setPreviewOpen(true)}
-                  className="shrink-0 rounded-md border border-primary/45 bg-primary/10 px-2.5 py-1 text-[11px] font-medium text-primary transition-colors hover:bg-primary/20"
+                  className="shrink-0 rounded-lg bg-primary/15 px-2.5 py-1 text-[11px] font-medium text-primary transition-colors hover:bg-primary/20"
                 >
                   预览进化动画
                 </button>
@@ -507,7 +499,7 @@ export default function PokedexPanel() {
                   setPreviewOpen(false);
                   setSelectedId(null);
                 }}
-                className="shrink-0 rounded p-1 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+                className="shrink-0 rounded-md p-1 text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground"
               >
                 <PixelCloseIcon className="h-3 w-3" />
               </button>

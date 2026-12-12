@@ -161,6 +161,7 @@ export default function AgentCreateModal({
     };
   });
   const [extraInstructions, setExtraInstructions] = useState('');
+  const [advancedOpen, setAdvancedOpen] = useState(false);
   const [previewExpanded, setPreviewExpanded] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
@@ -510,10 +511,10 @@ export default function AgentCreateModal({
         onClick={onClose}
       >
       <div
-        className="flex max-h-[88vh] w-full max-w-lg flex-col overflow-hidden rounded-lg border border-border/80 bg-card shadow-xl"
+        className="flex max-h-[88vh] w-full max-w-lg flex-col overflow-hidden rounded-2xl border border-[var(--surface-hairline)] bg-[var(--surface-sidebar)] shadow-2xl"
         onClick={(event) => event.stopPropagation()}
       >
-        <div className="flex shrink-0 items-center justify-between border-b border-border/70 px-4 py-3">
+        <div className="flex shrink-0 items-center justify-between border-b border-[var(--surface-hairline)] px-5 py-3.5">
           <div className="flex items-center gap-2">
             <PixelUsersIcon className="h-4 w-4 text-primary" />
             <h2 className="text-sm font-semibold text-foreground">新建人员</h2>
@@ -522,7 +523,7 @@ export default function AgentCreateModal({
             type="button"
             aria-label="关闭新建人员弹窗"
             onClick={onClose}
-            className="rounded-md p-1 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+            className="rounded-lg p-1 text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground"
           >
             <PixelCloseIcon className="h-3.5 w-3.5" />
           </button>
@@ -532,7 +533,7 @@ export default function AgentCreateModal({
           onSubmit={(event) => void handleSubmit(event)}
           className="flex min-h-0 flex-1 flex-col overflow-hidden"
         >
-          <div className="min-h-0 flex-1 space-y-3.5 overflow-y-auto p-4">
+          <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-5 py-4">
             {/* Mandatory Starter Pokémon Partner (Professor Oak's Lab) */}
             <div data-testid="agent-create-starter-section" className="space-y-1.5">
               <div className="flex flex-wrap items-center justify-between gap-1">
@@ -541,10 +542,10 @@ export default function AgentCreateModal({
                 </span>
               </div>
               <div
-                className={`flex items-center justify-between gap-3 rounded-lg border px-3 py-2.5 transition-colors ${
+                className={`flex items-center justify-between gap-3 rounded-xl px-3.5 py-2.5 transition-colors ${
                   selectedStarterSpec
-                    ? 'border-primary/45 bg-primary/5'
-                    : 'border-dashed border-border/80 bg-muted/25'
+                    ? 'bg-primary/10'
+                    : 'bg-[var(--surface-bubble)]'
                 }`}
               >
                 <div className="flex min-w-0 items-center gap-3">
@@ -561,7 +562,7 @@ export default function AgentCreateModal({
                       data-testid="agent-create-starter-placeholder"
                       aria-label="挑选伙伴"
                       onClick={() => setStarterPickerOpen(true)}
-                      className="flex h-12 w-12 shrink-0 cursor-pointer items-center justify-center rounded-lg border border-dashed border-border/75 bg-background/80 text-muted-foreground/70 transition-colors hover:border-primary/50 hover:text-primary"
+                      className="flex h-12 w-12 shrink-0 cursor-pointer items-center justify-center rounded-xl bg-[var(--surface-active)] text-muted-foreground/75 transition-colors hover:bg-[var(--surface-hover)] hover:text-primary"
                     >
                       <PixelDinoMark className="h-6 w-6 opacity-75" />
                     </button>
@@ -575,7 +576,7 @@ export default function AgentCreateModal({
                       >
                         {selectedStarterSpec.name}
                       </span>
-                      <span className="font-pixel shrink-0 rounded bg-muted px-1 py-0.5 text-[9px] text-muted-foreground">
+                      <span className="shrink-0 rounded-md bg-[var(--surface-active)] px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
                         #{String(selectedStarterSpec.id).padStart(4, '0')}
                       </span>
                     </div>
@@ -586,10 +587,10 @@ export default function AgentCreateModal({
                   type="button"
                   data-testid="agent-create-pick-starter"
                   onClick={() => setStarterPickerOpen(true)}
-                  className={`inline-flex h-8 shrink-0 items-center rounded-md border px-2.5 text-xs font-medium transition-colors ${
+                  className={`inline-flex h-8 shrink-0 items-center rounded-lg px-3 text-xs font-medium transition-colors ${
                     selectedStarterSpec
-                      ? 'border-border/75 bg-background text-foreground hover:border-primary/50 hover:bg-accent'
-                      : 'border-primary/60 bg-primary/15 text-primary hover:bg-primary/25'
+                      ? 'bg-[var(--surface-sidebar)] text-foreground hover:bg-[var(--surface-hover)]'
+                      : 'bg-primary/15 text-primary hover:bg-primary/25'
                   }`}
                 >
                   {selectedStarterSpec ? '重选伙伴' : '挑选伙伴'}
@@ -598,7 +599,7 @@ export default function AgentCreateModal({
             </div>
 
             {/* Name */}
-            <div className="space-y-1">
+            <div className="space-y-1.5">
               <label htmlFor="agent-create-name" className="block text-xs font-medium text-foreground">
                 姓名 <span className="text-destructive">*</span>
               </label>
@@ -610,7 +611,7 @@ export default function AgentCreateModal({
                 value={name}
                 onChange={(event) => setName(event.target.value)}
                 placeholder="例如：前端工程师、算法全栈专家…"
-                className="h-8 w-full rounded-md border border-border/75 bg-background px-2.5 text-xs text-foreground placeholder:text-muted-foreground/60 focus:border-primary/60 focus:outline-none"
+                className="h-8 w-full rounded-lg border border-[var(--surface-hairline)] bg-[var(--surface-bubble)] px-3 text-xs text-foreground placeholder:text-muted-foreground/60 focus:border-primary/60 focus:outline-none"
               />
             </div>
 
@@ -634,7 +635,7 @@ export default function AgentCreateModal({
 
             {/* Host Node & 6-Engine CLI Provider Selector */}
             <div className="space-y-3">
-              <div className="space-y-1">
+              <div className="space-y-1.5">
                 <label htmlFor="agent-create-node" className="block text-xs font-medium text-foreground">
                   节点
                 </label>
@@ -650,7 +651,7 @@ export default function AgentCreateModal({
                 />
               </div>
 
-              <div className="space-y-1">
+              <div className="space-y-1.5">
                 <span className="block text-xs font-medium text-foreground">底层引擎</span>
                 <div className="grid grid-cols-3 gap-1.5" data-testid="agent-create-provider-grid">
                   {PROVIDER_OPTIONS.map((opt) => {
@@ -676,12 +677,12 @@ export default function AgentCreateModal({
                         onClick={() => {
                           if (!unavailable) setProvider(opt.id);
                         }}
-                        className={`flex min-h-9 flex-col items-center justify-center gap-0.5 rounded-md border px-1.5 py-1 text-[11px] font-medium transition-colors ${
+                        className={`flex min-h-9 flex-col items-center justify-center gap-0.5 rounded-lg px-2 py-1.5 text-[11px] font-medium transition-colors ${
                           unavailable
-                            ? 'cursor-not-allowed border-border/50 bg-muted/40 text-muted-foreground/55 opacity-60'
+                            ? 'cursor-not-allowed bg-[var(--surface-bubble)] text-muted-foreground/50 opacity-55'
                             : selected
-                              ? 'border-primary/70 bg-primary/15 text-foreground'
-                              : 'border-border/70 bg-background text-muted-foreground hover:bg-accent/60 hover:text-foreground'
+                              ? 'bg-primary/15 text-foreground ring-1 ring-primary/50'
+                              : 'bg-[var(--surface-bubble)] text-muted-foreground hover:bg-[var(--surface-hover)] hover:text-foreground'
                         }`}
                       >
                         <span className="flex max-w-full items-center justify-center gap-1">
@@ -704,7 +705,7 @@ export default function AgentCreateModal({
                   <p
                     role="alert"
                     data-testid="agent-create-no-providers"
-                    className="rounded-md border border-amber-500/40 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-800 dark:text-amber-200"
+                    className="rounded-xl bg-amber-500/15 px-3 py-2 text-[11px] text-amber-800 dark:text-amber-200"
                   >
                     当前节点暂未检测到已安装的可用 CLI 引擎，请先安装对应工具或切换其他在线节点。
                   </p>
@@ -712,20 +713,20 @@ export default function AgentCreateModal({
               </div>
             </div>
 
-            {/* Optional initial project bindings */}
-            {activeProjects.length > 0 && (
+            {/* Optional initial project bindings (visible immediately when pre-bound via defaultProjectId) */}
+            {activeProjects.length > 0 && defaultProjectId && (
               <div className="space-y-1.5">
                 <span className="block text-xs font-medium text-foreground">
                   绑定初始项目
                 </span>
-                <div className="max-h-28 space-y-1 overflow-y-auto rounded-md border border-border/60 bg-background/60 p-1.5">
+                <div className="max-h-28 space-y-1 overflow-y-auto rounded-xl bg-[var(--surface-bubble)] p-2">
                   {activeProjects.map((project) => {
                     const binding = selectedProjects[project.key];
                     const isChecked = Boolean(binding);
                     return (
                       <div
                         key={project.key}
-                        className="flex items-center justify-between gap-2 rounded px-1.5 py-1 hover:bg-accent/50"
+                        className="flex items-center justify-between gap-2 rounded-lg px-2 py-1 transition-colors hover:bg-[var(--surface-hover)]"
                       >
                         <label className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 text-xs text-foreground">
                           <input
@@ -734,15 +735,15 @@ export default function AgentCreateModal({
                             data-project-node-id={project.projectNodeId}
                             checked={isChecked}
                             onChange={() => toggleProjectBinding(project.projectId, project.projectNodeId)}
-                            className="h-3.5 w-3.5 rounded border-border accent-primary"
+                            className="h-3.5 w-3.5 rounded accent-primary"
                           />
                           <span className="truncate">{project.title}</span>
                           {project.platformBadge && (
                             <span
-                              className={`font-pixel shrink-0 rounded-[2px] border px-1 py-0.5 text-[8px] leading-none ${
+                              className={`shrink-0 rounded-md px-1.5 py-0.5 text-[9px] font-medium leading-none ${
                                 project.isRemote
-                                  ? 'border-amber-500/40 bg-amber-500/10 text-amber-600 dark:text-amber-300'
-                                  : 'border-sky-500/35 bg-sky-500/10 text-sky-700 dark:text-sky-300'
+                                  ? 'bg-amber-500/15 text-amber-600 dark:text-amber-300'
+                                  : 'bg-sky-500/15 text-sky-700 dark:text-sky-300'
                               }`}
                             >
                               {project.platformBadge}
@@ -753,10 +754,10 @@ export default function AgentCreateModal({
                           <button
                             type="button"
                             onClick={() => toggleProjectPmRole(project.key)}
-                            className={`font-pixel shrink-0 rounded-[2px] border px-1.5 py-0.5 text-[9px] transition-colors ${
+                            className={`shrink-0 rounded-md px-1.5 py-0.5 text-[10px] font-medium transition-colors ${
                               binding.memberRole === 'pm'
-                                ? 'border-amber-500/60 bg-amber-500/15 text-amber-600 dark:text-amber-400'
-                                : 'border-border/60 bg-muted/50 text-muted-foreground hover:text-foreground'
+                                ? 'bg-amber-500/15 text-amber-600 dark:text-amber-400'
+                                : 'bg-[var(--surface-active)] text-muted-foreground hover:text-foreground'
                             }`}
                           >
                             {binding.memberRole === 'pm' ? 'PM' : 'MEMBER'}
@@ -769,30 +770,113 @@ export default function AgentCreateModal({
               </div>
             )}
 
-            {/* Personal extra instructions */}
-            <div className="space-y-1">
-              <label htmlFor="agent-create-agents-md" className="block text-xs font-medium text-foreground">
-                个人补充说明
-              </label>
-              <textarea
-                id="agent-create-agents-md"
-                data-testid="agent-create-agents-md-input"
-                rows={3}
-                value={extraInstructions}
-                onChange={(event) => setExtraInstructions(event.target.value)}
-                placeholder="补充该人员的专属职责边界、常用仓库或交接偏好…"
-                className="w-full resize-none rounded-md border border-border/75 bg-background p-2 text-xs text-foreground placeholder:text-muted-foreground/60 focus:border-primary/60 focus:outline-none"
-              />
+            {/* Low-frequency options collapsed by default: extra instructions & optional project bindings */}
+            <div className="rounded-xl bg-[var(--surface-bubble)]">
+              <button
+                type="button"
+                data-testid="agent-create-advanced-toggle"
+                aria-expanded={advancedOpen}
+                onClick={() => setAdvancedOpen((prev) => !prev)}
+                className="flex w-full items-center justify-between gap-2 rounded-xl px-3 py-2 text-left text-xs font-medium text-foreground transition-colors hover:bg-[var(--surface-hover)]"
+              >
+                <span className="inline-flex items-center gap-1.5">
+                  {advancedOpen ? (
+                    <ChevronDown className="h-3.5 w-3.5 text-muted-foreground" />
+                  ) : (
+                    <ChevronRight className="h-3.5 w-3.5 text-muted-foreground" />
+                  )}
+                  <span>更多选项</span>
+                </span>
+                <span className="text-[10px] font-normal text-muted-foreground">
+                  {!defaultProjectId && activeProjects.length > 0 ? '绑定项目 · 个人补充说明' : '个人补充说明'}
+                </span>
+              </button>
+
+              {advancedOpen && (
+                <div className="space-y-3 border-t border-[var(--surface-hairline)] p-3">
+                  {activeProjects.length > 0 && !defaultProjectId && (
+                    <div className="space-y-1.5">
+                      <span className="block text-xs font-medium text-foreground">
+                        绑定初始项目
+                      </span>
+                      <div className="max-h-28 space-y-1 overflow-y-auto rounded-lg bg-[var(--surface-sidebar)] p-1.5">
+                        {activeProjects.map((project) => {
+                          const binding = selectedProjects[project.key];
+                          const isChecked = Boolean(binding);
+                          return (
+                            <div
+                              key={project.key}
+                              className="flex items-center justify-between gap-2 rounded-md px-1.5 py-1 transition-colors hover:bg-[var(--surface-hover)]"
+                            >
+                              <label className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 text-xs text-foreground">
+                                <input
+                                  type="checkbox"
+                                  data-testid={`agent-create-project-${project.projectId}`}
+                                  data-project-node-id={project.projectNodeId}
+                                  checked={isChecked}
+                                  onChange={() => toggleProjectBinding(project.projectId, project.projectNodeId)}
+                                  className="h-3.5 w-3.5 rounded accent-primary"
+                                />
+                                <span className="truncate">{project.title}</span>
+                                {project.platformBadge && (
+                                  <span
+                                    className={`shrink-0 rounded-md px-1.5 py-0.5 text-[9px] font-medium leading-none ${
+                                      project.isRemote
+                                        ? 'bg-amber-500/15 text-amber-600 dark:text-amber-300'
+                                        : 'bg-sky-500/15 text-sky-700 dark:text-sky-300'
+                                    }`}
+                                  >
+                                    {project.platformBadge}
+                                  </span>
+                                )}
+                              </label>
+                              {isChecked && (
+                                <button
+                                  type="button"
+                                  onClick={() => toggleProjectPmRole(project.key)}
+                                  className={`shrink-0 rounded-md px-1.5 py-0.5 text-[10px] font-medium transition-colors ${
+                                    binding.memberRole === 'pm'
+                                      ? 'bg-amber-500/15 text-amber-600 dark:text-amber-400'
+                                      : 'bg-[var(--surface-active)] text-muted-foreground hover:text-foreground'
+                                  }`}
+                                >
+                                  {binding.memberRole === 'pm' ? 'PM' : 'MEMBER'}
+                                </button>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Personal extra instructions */}
+                  <div className="space-y-1.5">
+                    <label htmlFor="agent-create-agents-md" className="block text-xs font-medium text-foreground">
+                      个人补充说明
+                    </label>
+                    <textarea
+                      id="agent-create-agents-md"
+                      data-testid="agent-create-agents-md-input"
+                      rows={3}
+                      value={extraInstructions}
+                      onChange={(event) => setExtraInstructions(event.target.value)}
+                      placeholder="补充该人员的专属职责边界、常用仓库或交接偏好…"
+                      className="w-full resize-none rounded-lg border border-[var(--surface-hairline)] bg-[var(--surface-sidebar)] p-2.5 text-xs text-foreground placeholder:text-muted-foreground/60 focus:border-primary/60 focus:outline-none"
+                    />
+                  </div>
+                </div>
+              )}
             </div>
 
             {/* Collapsible live AGENTS.md preview */}
-            <div className="rounded-md border border-border/70 bg-background/70">
+            <div className="rounded-xl bg-[var(--surface-bubble)]">
               <button
                 type="button"
                 data-testid="agent-create-preview-toggle"
                 aria-expanded={previewExpanded}
                 onClick={() => setPreviewExpanded((prev) => !prev)}
-                className="flex w-full items-center justify-between gap-2 px-2.5 py-2 text-left text-xs font-medium text-foreground transition-colors hover:bg-accent/50"
+                className="flex w-full items-center justify-between gap-2 rounded-xl px-3 py-2 text-left text-xs font-medium text-foreground transition-colors hover:bg-[var(--surface-hover)]"
               >
                 <span className="inline-flex items-center gap-1.5">
                   {previewExpanded ? (
@@ -800,7 +884,7 @@ export default function AgentCreateModal({
                   ) : (
                     <ChevronRight className="h-3.5 w-3.5 text-muted-foreground" />
                   )}
-                  <FileText className="h-3.5 w-3.5 text-primary" />
+                  <FileText className="h-3.5 w-3.5 text-muted-foreground" />
                   <span>预览即将生成的 AGENTS.md</span>
                 </span>
                 <span className="text-[10px] font-normal text-muted-foreground">
@@ -810,7 +894,7 @@ export default function AgentCreateModal({
               {previewExpanded && (
                 <pre
                   data-testid="agent-create-preview-content"
-                  className="max-h-44 overflow-auto whitespace-pre-wrap break-words border-t border-border/60 bg-muted/25 p-2.5 font-mono text-[11px] leading-relaxed text-foreground/90"
+                  className="max-h-44 overflow-auto whitespace-pre-wrap break-words border-t border-[var(--surface-hairline)] p-3 font-mono text-[11px] leading-relaxed text-foreground/90"
                 >
                   {assembledPreview}
                 </pre>
@@ -824,11 +908,11 @@ export default function AgentCreateModal({
             )}
           </div>
 
-          <div className="flex shrink-0 items-center justify-end gap-2 border-t border-border/70 px-4 py-3">
+          <div className="flex shrink-0 items-center justify-end gap-2 border-t border-[var(--surface-hairline)] px-5 py-3.5">
             <button
               type="button"
               onClick={onClose}
-              className="h-8 rounded-md border border-border/75 px-3 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+              className="h-8 rounded-lg bg-[var(--surface-bubble)] px-3.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground"
             >
               取消
             </button>
@@ -843,7 +927,7 @@ export default function AgentCreateModal({
                     ? '请先选择初始伙伴精灵'
                     : undefined
               }
-              className="friday-pixel-btn inline-flex h-8 items-center gap-1.5 bg-primary px-3.5 text-xs font-medium text-primary-foreground transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-45"
+              className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-primary px-4 text-xs font-medium text-primary-foreground transition-colors hover:bg-primary/90 disabled:cursor-not-allowed disabled:opacity-45"
             >
               {submitting && <PixelBusyMatrix className="h-2.5 w-2.5 shrink-0" />}
               <span>创建人员</span>

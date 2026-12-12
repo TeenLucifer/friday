@@ -436,8 +436,8 @@ export function TaskContextQuickActions({
   };
 
   const neutralPillClass = isNodeOffline
-    ? 'border-border/60 bg-card/60 text-muted-foreground/60 cursor-not-allowed opacity-60'
-    : 'border-border/80 bg-card text-muted-foreground hover:border-primary/50 hover:text-foreground';
+    ? 'bg-[var(--surface-bubble)] text-muted-foreground/60 cursor-not-allowed opacity-60'
+    : 'bg-[var(--surface-bubble)] text-muted-foreground hover:bg-[var(--surface-hover)] hover:text-foreground';
 
   return (
     <div
@@ -456,12 +456,12 @@ export function TaskContextQuickActions({
             setFolderBrowserTaskId(selectedTask.id);
             setFolderBrowserOpen(true);
           }}
-          className={`inline-flex h-[22px] shrink-0 items-center rounded border text-[10px] leading-none transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
-            displayedRepos.length > 0 ? 'w-[22px] justify-center px-0' : 'gap-0.5 px-1.5'
+          className={`inline-flex h-6 shrink-0 items-center rounded-md text-[10px] leading-none transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
+            displayedRepos.length > 0 ? 'w-6 justify-center px-0' : 'gap-0.5 px-2'
           } ${
             isFolderBrowserVisible
-              ? 'border-primary bg-primary/15 text-primary'
-              : 'border-dashed border-border/80 bg-card/70 text-muted-foreground hover:border-primary/50 hover:text-foreground'
+              ? 'bg-primary/15 text-primary'
+              : 'bg-[var(--surface-bubble)] text-muted-foreground hover:bg-[var(--surface-hover)] hover:text-foreground'
           }`}
         >
           <Plus className="h-2.5 w-2.5 shrink-0" />
@@ -506,18 +506,22 @@ export function TaskContextQuickActions({
                       toggleRepoByName(repo, taskNodeId);
                     }}
                     title={gitTooltip}
-                    className={`inline-flex h-[22px] shrink-0 items-center gap-1 rounded border px-1.5 font-mono text-[10px] leading-none transition-colors ${
-                      isOwnRepo && !isNodeOffline ? 'group-focus-within/repo:pr-5 group-hover/repo:pr-5' : ''
-                    } ${
+                    className={`inline-flex h-6 shrink-0 items-center gap-1 rounded-md px-2 font-mono text-[10px] leading-none transition-colors ${
                       active && !isNodeOffline
-                        ? 'border-primary bg-primary/15 text-primary'
+                        ? 'bg-primary/15 text-primary'
                         : neutralPillClass
                     }`}
                   >
                     <FolderGit2 className="h-2.5 w-2.5 shrink-0" />
                     <span>{displayLabel}</span>
                     {git && git.total > 0 && (
-                      <span className="rounded bg-amber-500/15 px-1 text-[9px] font-semibold tabular-nums text-amber-600 dark:text-amber-400">
+                      <span
+                        className={`rounded bg-amber-500/15 px-1 text-[9px] font-semibold tabular-nums text-amber-600 dark:text-amber-400 ${
+                          isOwnRepo && !isNodeOffline
+                            ? 'transition-opacity group-focus-within/repo:opacity-0 group-hover/repo:opacity-0'
+                            : ''
+                        }`}
+                      >
                         {git.total}
                       </span>
                     )}
@@ -534,10 +538,10 @@ export function TaskContextQuickActions({
                         if (isNodeOffline) return;
                         handleRemoveRepoBinding(repo);
                       }}
-                      className={`pointer-events-none absolute right-0.5 top-1/2 inline-flex h-3.5 w-3.5 -translate-y-1/2 items-center justify-center rounded-sm text-muted-foreground opacity-0 transition-opacity ${
+                      className={`pointer-events-none absolute right-0.5 top-1/2 inline-flex h-4 w-4 -translate-y-1/2 items-center justify-center rounded-md border border-[var(--surface-hairline)] bg-[var(--surface-sidebar)] text-muted-foreground opacity-0 shadow-sm transition-opacity ${
                         isNodeOffline
                           ? 'hidden'
-                          : 'hover:bg-destructive/15 hover:text-destructive focus-visible:pointer-events-auto focus-visible:opacity-100 group-hover/repo:pointer-events-auto group-hover/repo:opacity-100 group-focus-within/repo:pointer-events-auto group-focus-within/repo:opacity-100'
+                          : 'hover:border-destructive/30 hover:bg-destructive/15 hover:text-destructive focus-visible:pointer-events-auto focus-visible:opacity-100 group-hover/repo:pointer-events-auto group-hover/repo:opacity-100 group-focus-within/repo:pointer-events-auto group-focus-within/repo:opacity-100'
                       }`}
                     >
                       <X className="h-2.5 w-2.5" />
@@ -559,7 +563,7 @@ export function TaskContextQuickActions({
         onFolderSelected={handleFolderSelected}
       />
 
-      <span className="h-3.5 w-px shrink-0 bg-border/70" />
+      <span className="h-3.5 w-px shrink-0 bg-[var(--surface-hairline)]" />
 
       <div className="flex shrink-0 items-center gap-1">
         <button
@@ -589,9 +593,9 @@ export function TaskContextQuickActions({
                 ? `打开项目目录：${selectedTask.taskDir}`
                 : `打开任务工作目录：${selectedTask.taskDir}`
           }
-          className={`inline-flex h-[22px] items-center gap-1 rounded border px-1.5 font-mono text-[10px] leading-none transition-colors ${
+          className={`inline-flex h-6 items-center gap-1 rounded-md px-2 font-mono text-[10px] leading-none transition-colors ${
             taskDirActive && !isNodeOffline
-              ? 'border-primary bg-primary/15 text-primary'
+              ? 'bg-primary/15 text-primary'
               : neutralPillClass
           }`}
         >
@@ -609,7 +613,7 @@ export function TaskContextQuickActions({
                 workspaceActions.openTaskFile(selectedTask.readmePath, taskNodeId);
               }}
               title={isNodeOffline ? '节点离线，暂不支持打开远端文件' : selectedTask.readmePath}
-              className={`inline-flex h-[22px] items-center gap-1 rounded border px-1.5 text-[10px] leading-none transition-colors ${neutralPillClass}`}
+              className={`inline-flex h-6 items-center gap-1 rounded-md px-2 text-[10px] leading-none transition-colors ${neutralPillClass}`}
             >
               <FileText className="h-2.5 w-2.5 shrink-0" />
               README
@@ -625,7 +629,7 @@ export function TaskContextQuickActions({
                 workspaceActions.openTaskFile(`${selectedTask.taskDir.replace(/[\\/]+$/, '')}/AGENTS.md`, taskNodeId);
               }}
               title={isNodeOffline ? '节点离线，暂不支持打开远端文件' : `${selectedTask.taskDir}/AGENTS.md`}
-              className={`inline-flex h-[22px] items-center gap-1 rounded border px-1.5 text-[10px] leading-none transition-colors ${neutralPillClass}`}
+              className={`inline-flex h-6 items-center gap-1 rounded-md px-2 text-[10px] leading-none transition-colors ${neutralPillClass}`}
             >
               <FileText className="h-2.5 w-2.5 shrink-0" />
               AGENTS.md
@@ -638,7 +642,7 @@ export function TaskContextQuickActions({
                 workspaceActions.openTaskFile(`${selectedTask.taskDir.replace(/[\\/]+$/, '')}/memory.md`, taskNodeId);
               }}
               title={isNodeOffline ? '节点离线，暂不支持打开远端文件' : `${selectedTask.taskDir}/memory.md`}
-              className={`inline-flex h-[22px] items-center gap-1 rounded border px-1.5 text-[10px] leading-none transition-colors ${neutralPillClass}`}
+              className={`inline-flex h-6 items-center gap-1 rounded-md px-2 text-[10px] leading-none transition-colors ${neutralPillClass}`}
             >
               <FileText className="h-2.5 w-2.5 shrink-0" />
               memory
@@ -655,7 +659,7 @@ export function TaskContextQuickActions({
                 workspaceActions.openTaskFile(agentsPath, taskNodeId);
               }}
               title={isNodeOffline ? '节点离线，暂不支持打开远端文件' : `${selectedTask.taskDir}/AGENTS.md`}
-              className={`inline-flex h-[22px] items-center gap-1 rounded border px-1.5 text-[10px] leading-none transition-colors ${neutralPillClass}`}
+              className={`inline-flex h-6 items-center gap-1 rounded-md px-2 text-[10px] leading-none transition-colors ${neutralPillClass}`}
             >
               <FileText className="h-2.5 w-2.5 shrink-0" />
               AGENTS.md
@@ -668,7 +672,7 @@ export function TaskContextQuickActions({
                 workspaceActions.openTaskFile(selectedTask.readmePath, taskNodeId);
               }}
               title={isNodeOffline ? '节点离线，暂不支持打开远端文件' : selectedTask.readmePath}
-              className={`inline-flex h-[22px] items-center gap-1 rounded border px-1.5 text-[10px] leading-none transition-colors ${neutralPillClass}`}
+              className={`inline-flex h-6 items-center gap-1 rounded-md px-2 text-[10px] leading-none transition-colors ${neutralPillClass}`}
             >
               <FileText className="h-2.5 w-2.5 shrink-0" />
               README

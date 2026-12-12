@@ -82,7 +82,7 @@ export function TaskMembersSection({
           <h4 className="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
             项目成员
           </h4>
-          <span className="font-pixel rounded-sm bg-muted px-1.5 py-0.5 text-[9px] tabular-nums text-muted-foreground">
+          <span className="text-[11px] tabular-nums text-muted-foreground/70">
             {activeMembers.length}
           </span>
           {loadingMembers && <PixelBusyMatrix className="h-2.5 w-2.5" />}
@@ -92,7 +92,7 @@ export function TaskMembersSection({
             type="button"
             data-testid="drawer-add-member-toggle"
             onClick={onToggleAddMember}
-            className="inline-flex items-center gap-1 rounded border border-border bg-background px-2 py-0.5 text-[11px] font-medium text-foreground transition-colors hover:border-primary/60 hover:text-primary"
+            className="inline-flex items-center gap-1 rounded-lg bg-[var(--surface-bubble)] px-2.5 py-1 text-[11px] font-medium text-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-primary"
           >
             <UserPlus className="h-3 w-3" />
             <span>添加成员</span>
@@ -103,7 +103,7 @@ export function TaskMembersSection({
       {addMemberOpen && !readOnly && (
         <div
           data-testid="drawer-add-member-form"
-          className="rounded border border-primary/40 bg-background/80 p-2"
+          className="rounded-xl bg-[var(--surface-bubble)] p-2.5"
         >
           {unboundAgentsCount === 0 ? (
             <span className="text-[11px] text-muted-foreground">所有活跃成员均已加入该项目</span>
@@ -118,16 +118,16 @@ export function TaskMembersSection({
               disabled={memberActionBusy}
               options={unboundAgentOptions}
               onChange={onBindMember}
-              className="w-full bg-card"
+              className="w-full"
             />
           )}
         </div>
       )}
 
       {activeMembers.length === 0 ? (
-        <div className="rounded border border-dashed border-border/70 px-3 py-3 text-center text-[11px] text-muted-foreground/80">
+        <p className="py-2 text-center text-[11px] text-muted-foreground/75">
           暂无项目成员
-        </div>
+        </p>
       ) : (
         <div className="space-y-1.5">
           {(() => {
@@ -164,7 +164,7 @@ export function TaskMembersSection({
                 key={`${member.agentNodeId}:${member.agentId}`}
                 data-testid={`drawer-member-row-${member.agentId}`}
                 data-member-node-id={normalizedMemberNode}
-                className="flex items-center justify-between gap-2 rounded border border-border/70 bg-background/60 px-2.5 py-1.5"
+                className="flex items-center justify-between gap-2 rounded-xl bg-[var(--surface-bubble)] px-3 py-2"
               >
                 <div className="flex min-w-0 items-center gap-2">
                   <PokemonAvatar
@@ -183,7 +183,7 @@ export function TaskMembersSection({
                       {showNodeBadge && (
                         <span
                           data-testid={`drawer-member-node-badge-${normalizedMemberNode}-${member.agentId}`}
-                          className="max-w-[110px] truncate rounded border border-border/70 bg-muted/70 px-1 py-0.5 text-[9px] font-medium leading-none text-muted-foreground"
+                          className="max-w-[110px] truncate rounded bg-[var(--surface-active)] px-1.5 py-0.5 text-[10px] font-medium leading-none text-muted-foreground"
                           title={nodeLabel}
                         >
                           {nodeLabel}
@@ -192,14 +192,14 @@ export function TaskMembersSection({
                       {isPm && (
                         <span
                           data-testid={`drawer-member-pm-badge-${member.agentId}`}
-                          className="rounded bg-amber-500/20 px-1 py-0.5 text-[9px] font-semibold uppercase leading-none text-amber-600 dark:text-amber-300"
+                          className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-semibold uppercase leading-none text-amber-600 dark:text-amber-300"
                         >
                           PM
                         </span>
                       )}
                       <span
                         data-testid={`drawer-member-role-badge-${member.agentId}`}
-                        className="rounded bg-muted px-1 py-0.5 text-[9px] font-semibold leading-none text-muted-foreground"
+                        className="rounded bg-[var(--surface-active)] px-1.5 py-0.5 text-[10px] font-medium leading-none text-muted-foreground"
                       >
                         {roleLabel}
                       </span>

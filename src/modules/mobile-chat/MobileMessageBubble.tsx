@@ -166,7 +166,7 @@ const OTHER_BUBBLE_PROSE_CLASS =
   'prose prose-sm max-w-none break-words text-[15px] leading-[1.5] text-[#111827] dark:prose-invert dark:text-[#E5E7EB] prose-headings:my-1.5 prose-headings:text-[15px] prose-headings:font-semibold prose-p:my-1 prose-p:first:mt-0 prose-p:last:mb-0 prose-blockquote:my-1.5 prose-blockquote:border-l-2 prose-blockquote:border-black/15 prose-blockquote:pl-2.5 prose-blockquote:text-[13px] prose-blockquote:text-[#6B7280] dark:prose-blockquote:border-white/20 dark:prose-blockquote:text-[#9CA3AF] prose-code:rounded prose-code:bg-black/[0.06] prose-code:px-1 prose-code:py-0.5 prose-code:text-[13px] prose-code:before:content-none prose-code:after:content-none dark:prose-code:bg-white/[0.08] prose-ol:my-1 prose-ul:my-1 prose-li:my-0.5 prose-table:text-[13px] [&_.katex-display]:max-w-full [&_.katex-display]:overflow-x-auto';
 
 const SELF_BUBBLE_PROSE_CLASS =
-  'prose prose-sm max-w-none break-words text-[15px] leading-[1.5] text-white prose-headings:my-1.5 prose-headings:text-[15px] prose-headings:font-semibold prose-headings:text-white prose-p:my-1 prose-p:first:mt-0 prose-p:last:mb-0 prose-a:text-blue-100 prose-a:underline prose-blockquote:my-1.5 prose-blockquote:border-l-2 prose-blockquote:border-white/40 prose-blockquote:pl-2.5 prose-blockquote:text-[13px] prose-blockquote:text-white/85 prose-strong:text-white prose-code:rounded prose-code:bg-white/15 prose-code:px-1 prose-code:py-0.5 prose-code:text-[13px] prose-code:text-white prose-code:before:content-none prose-code:after:content-none prose-ol:my-1 prose-ul:my-1 prose-li:my-0.5 prose-table:text-[13px] prose-th:text-white prose-td:text-white/95 [&_.katex-display]:max-w-full [&_.katex-display]:overflow-x-auto';
+  'prose prose-sm max-w-none break-words text-[15px] leading-[1.5] text-foreground dark:prose-invert prose-headings:my-1.5 prose-headings:text-[15px] prose-headings:font-semibold prose-p:my-1 prose-p:first:mt-0 prose-p:last:mb-0 prose-a:text-primary prose-a:underline prose-blockquote:my-1.5 prose-blockquote:border-l-2 prose-blockquote:border-primary/40 prose-blockquote:pl-2.5 prose-blockquote:text-[13px] prose-blockquote:text-muted-foreground prose-code:rounded prose-code:bg-black/[0.06] prose-code:px-1 prose-code:py-0.5 prose-code:text-[13px] prose-code:before:content-none prose-code:after:content-none dark:prose-code:bg-white/[0.10] prose-ol:my-1 prose-ul:my-1 prose-li:my-0.5 prose-table:text-[13px] [&_.katex-display]:max-w-full [&_.katex-display]:overflow-x-auto';
 
 /** Returns true when the gap between two consecutive messages exceeds 5 minutes. */
 export function shouldShowTimestampDivider(prevIso?: string | null, currIso?: string | null): boolean {
@@ -496,7 +496,7 @@ function computeActionPillPlacement(
 
 /**
  * Mobile IM message bubble following the pure WeChat/Telegram dark+light spec:
- * - Zero hard 1px borders, 3-tier soft surfaces, solid `#2563EB` blue self-bubbles
+ * - Zero heavy borders, 3-tier soft surfaces, soft translucent primary self-bubbles (`border-primary/25 bg-primary/15 text-foreground`)
  * - Zero role/level/node pills or desktop badges
  * - 36px pixel Pokémon avatar for others; zero avatar/name for self
  * - 400ms long-press floating pill bar (`复制 | 引用 | @TA`), cancelled if pointer moves >10px,
@@ -834,7 +834,7 @@ export const MobileMessageBubble = memo(function MobileMessageBubble({
 
   const proseClass = isSelf ? SELF_BUBBLE_PROSE_CLASS : OTHER_BUBBLE_PROSE_CLASS;
   const fileCardClass = isSelf
-    ? 'bg-white/15 text-white active:bg-white/25'
+    ? 'border border-primary/20 bg-background/70 text-foreground active:bg-background/90 dark:bg-white/[0.08] dark:active:bg-white/[0.14]'
     : 'bg-[#F4F5F7] text-[#111827] active:bg-[#E5E9F0] dark:bg-[#252B3B] dark:text-[#E5E7EB] dark:active:bg-[#2F374B]';
 
   const renderPillBar = () => {
@@ -916,9 +916,9 @@ export const MobileMessageBubble = memo(function MobileMessageBubble({
       style={{ WebkitTouchCallout: 'none' }}
       className={`relative min-w-0 max-w-full select-none transition-all ${
         isSelf
-          ? 'rounded-[18px] rounded-tr-[4px] bg-[#2563EB] px-3.5 py-2.5 text-white'
+          ? 'rounded-[18px] rounded-tr-[4px] border border-primary/25 bg-primary/15 px-3.5 py-2.5 text-foreground'
           : 'rounded-[18px] rounded-tl-[4px] bg-[#FFFFFF] px-3.5 py-2.5 text-[#111827] dark:bg-[#1D222E] dark:text-[#E5E7EB]'
-      } ${actionBarOpen ? 'ring-2 ring-[#2563EB]/60' : ''} ${
+      } ${actionBarOpen ? 'ring-2 ring-primary/50' : ''} ${
         highlighted ? 'ring-2 ring-amber-400/80' : ''
       }`}
     >

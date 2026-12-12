@@ -153,7 +153,8 @@
   
   html,
   body {
-    @apply bg-background text-foreground;
+    @apply text-foreground;
+    background-color: var(--surface-chat);
 
     font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", sans-serif;
     -webkit-font-smoothing: antialiased;

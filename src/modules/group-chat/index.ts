@@ -117,9 +117,11 @@ export type {
 } from '@/modules/group-chat/GroupChatAvatar';
 export { PokemonAvatarPickerModal } from '@/modules/group-chat/PokemonAvatarPickerModal';
 export type { PokemonAvatarPickerModalProps } from '@/modules/group-chat/PokemonAvatarPickerModal';
+export { GroupChatComposerNameplate } from '@/modules/group-chat/GroupChatComposer';
 export type {
   ComposerBusyActor,
   ComposerBusyStatus,
+  GroupChatComposerNameplateProps,
 } from '@/modules/group-chat/GroupChatComposer';
 export {
   HIDDEN_CHANNELS_STORAGE_KEY,

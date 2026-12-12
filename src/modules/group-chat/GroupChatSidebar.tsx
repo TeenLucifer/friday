@@ -50,10 +50,7 @@ import {
 import type { ProjectFilesRootItem } from '@/modules/group-chat/GroupChatProjectFilesPanel';
 import { formatMentionDisplayName } from '@/modules/group-chat/GroupChatMentionMenu';
 import { GroupChatMessageCard, type OpenMessageTerminalTarget } from '@/modules/group-chat/GroupChatMessageCard';
-import {
-  GroupChatSearchPanel,
-  type SearchSenderOption,
-} from '@/modules/group-chat/GroupChatSearchPanel';
+import type { SearchSenderOption } from '@/modules/group-chat/GroupChatSearchPanel';
 import { useChatComposer } from '@/modules/group-chat/hooks/useChatComposer';
 import { useChatScrollAnchor } from '@/modules/group-chat/hooks/useChatScrollAnchor';
 import { usePinnedDmChannels } from '@/modules/group-chat/pinnedChannelsStore';
@@ -284,214 +281,6 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
   }, []);
 
   const { isPinned: isChannelPinned, togglePin: toggleChannelPin } = usePinnedDmChannels();
-  const [membersSidebarCollapsed, setMembersSidebarCollapsed] = useState<boolean>(
-    readStoredMembersSidebarCollapsed,
-  );
-  const [rightSidebarTab, setRightSidebarTab] = useState<GroupChatRightSidebarTab>('members');
-  const [selectedFilesRootPath, setSelectedFilesRootPath] = useState<string | null>(null);
-  const [adHocFilesRoot, setAdHocFilesRoot] = useState<ProjectFilesRootItem | null>(null);
-  const [searchPanelOpen, setSearchPanelOpen] = useState(false);
-  const [searchInitialQuery, setSearchInitialQuery] = useState('');
-  const [searchFocusToken, setSearchFocusToken] = useState(0);
-  const [highlightedMsgUid, setHighlightedMsgUid] = useState<string | null>(null);
-  const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-  useEffect(
-    () => () => {
-      if (highlightTimerRef.current) {
-        clearTimeout(highlightTimerRef.current);
-        highlightTimerRef.current = null;
-      }
-    },
-    [],
-  );
-
-  // Cmd/Ctrl+F opens in-chat search when chat panel is active, while strictly never hijacking
-  // .xterm terminals, CodeMirror editors, form inputs, dialogs, or already-handled events.
-  useEffect(() => {
-    if (!effectiveActive) return undefined;
-    const isBlockedFocusTarget = (el: HTMLElement | null): boolean => {
-      if (!el) return false;
-      const tag = el.tagName;
-      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true;
-      return Boolean(el.closest?.('.xterm, [role="dialog"], .cm-editor'));
-    };
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.defaultPrevented) return;
-      if (!(event.metaKey || event.ctrlKey) || event.altKey || event.shiftKey) return;
-      if (event.key.toLowerCase() !== 'f') return;
-      const activeEl = document.activeElement as HTMLElement | null;
-      const targetEl = event.target as HTMLElement | null;
-      if (isBlockedFocusTarget(activeEl) || isBlockedFocusTarget(targetEl)) {
-        return;
-      }
-      event.preventDefault();
-      setSearchPanelOpen(true);
-      setSearchFocusToken((token) => token + 1);
-    };
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [effectiveActive]);
-
-  const pendingSearchRequestRef = useRef(pendingSearchRequest);
-  pendingSearchRequestRef.current = pendingSearchRequest;
-
-  // Reset/close search panel on channel switch unless switching via an explicit sidebar global search hit.
-  useEffect(() => {
-    const pendingReq = pendingSearchRequestRef.current;
-    if (pendingReq && (!pendingReq.channelId || pendingReq.channelId === activeChannelId)) {
-      return;
-    }
-    setSearchPanelOpen(false);
-    setSearchInitialQuery('');
-    setHighlightedMsgUid(null);
-  }, [activeChannelId]);
-
-  // Consume cross-component search open requests (e.g. clicking a message hit in left sidebar global search).
-  useEffect(() => {
-    if (!pendingSearchRequest) return;
-    if (pendingSearchRequest.channelId && pendingSearchRequest.channelId !== activeChannelId) {
-      return;
-    }
-    const req = pendingSearchRequest;
-    clearChatMessageSearchRequest?.(req.requestId);
-    setSearchInitialQuery(req.initialQuery ?? '');
-    setSearchPanelOpen(true);
-    setSearchFocusToken((token) => token + 1);
-  }, [activeChannelId, clearChatMessageSearchRequest, pendingSearchRequest]);
-  const handleToggleMembersSidebar = useCallback(() => {
-    setSearchPanelOpen(false);
-    if (isNarrowViewport) {
-      if (narrowMembersOpen && rightSidebarTab !== 'members') {
-        setRightSidebarTab('members');
-        setAdHocFilesRoot(null);
-        return;
-      }
-      setRightSidebarTab('members');
-      setAdHocFilesRoot(null);
-      setNarrowMembersOpen((prev) => !prev);
-      return;
-    }
-    if (!membersSidebarCollapsed && rightSidebarTab !== 'members') {
-      setRightSidebarTab('members');
-      setAdHocFilesRoot(null);
-      return;
-    }
-    setRightSidebarTab('members');
-    setAdHocFilesRoot(null);
-    setMembersSidebarCollapsed((prev) => {
-      const next = !prev;
-      writeStoredMembersSidebarCollapsed(next);
-      return next;
-    });
-  }, [isNarrowViewport, membersSidebarCollapsed, narrowMembersOpen, rightSidebarTab]);
-  const handleToggleProjectFilesSidebar = useCallback(() => {
-    setSearchPanelOpen(false);
-    setAdHocFilesRoot(null);
-    if (isNarrowViewport) {
-      if (narrowMembersOpen && rightSidebarTab === 'files') {
-        setNarrowMembersOpen(false);
-        return;
-      }
-      setRightSidebarTab('files');
-      setNarrowMembersOpen(true);
-      return;
-    }
-    if (!membersSidebarCollapsed && rightSidebarTab === 'files') {
-      setMembersSidebarCollapsed(true);
-      writeStoredMembersSidebarCollapsed(true);
-      return;
-    }
-    setRightSidebarTab('files');
-    setMembersSidebarCollapsed(false);
-    writeStoredMembersSidebarCollapsed(false);
-  }, [isNarrowViewport, membersSidebarCollapsed, narrowMembersOpen, rightSidebarTab]);
-  const handleCollapseMembersSidebar = useCallback(() => {
-    setAdHocFilesRoot(null);
-    if (isNarrowViewport) {
-      setNarrowMembersOpen(false);
-      return;
-    }
-    setMembersSidebarCollapsed(true);
-    writeStoredMembersSidebarCollapsed(true);
-  }, [isNarrowViewport]);
-  const handleOpenProjectFilesRoot = useCallback(
-    (target: TaskContextDirectoryTarget) => {
-      setSearchPanelOpen(false);
-      setAdHocFilesRoot(null);
-      if (isNarrowViewport) {
-        setNarrowMembersOpen(true);
-      } else {
-        setMembersSidebarCollapsed(false);
-        writeStoredMembersSidebarCollapsed(false);
-      }
-      setRightSidebarTab('files');
-      setSelectedFilesRootPath(target.path);
-    },
-    [isNarrowViewport],
-  );
-  const handleOpenAdHocFilesRoot = useCallback(
-    (root: ProjectFilesRootItem) => {
-      setSearchPanelOpen(false);
-      setAdHocFilesRoot(root);
-      if (isNarrowViewport) {
-        setNarrowMembersOpen(true);
-      } else {
-        setMembersSidebarCollapsed(false);
-        writeStoredMembersSidebarCollapsed(false);
-      }
-      setRightSidebarTab('files');
-      setSelectedFilesRootPath(root.path);
-    },
-    [isNarrowViewport],
-  );
-  const handleOpenDmPersonalDir = useCallback(
-    (target: { name: string; path: string; nodeId?: string }) => {
-      const normalizedNode = normalizePeerId(target.nodeId, selfPeerId);
-      const isRightOpen = isNarrowViewport ? narrowMembersOpen : !membersSidebarCollapsed;
-      const isSamePersonalDirOpen = Boolean(
-        isRightOpen
-        && !searchPanelOpen
-        && rightSidebarTab === 'files'
-        && adHocFilesRoot
-        && normalizePeerId(adHocFilesRoot.nodeId, selfPeerId) === normalizedNode
-        && normalizePathKey(adHocFilesRoot.path) === normalizePathKey(target.path),
-      );
-      if (isSamePersonalDirOpen) {
-        handleCollapseMembersSidebar();
-        return;
-      }
-      handleOpenAdHocFilesRoot({
-        id: `personal-dir:${normalizedNode}:${normalizePathKey(target.path)}`,
-        kind: 'project-dir',
-        label: `${target.name} · 个人目录`,
-        path: target.path,
-        nodeId: normalizedNode,
-      });
-    },
-    [
-      adHocFilesRoot,
-      handleCollapseMembersSidebar,
-      handleOpenAdHocFilesRoot,
-      isNarrowViewport,
-      membersSidebarCollapsed,
-      narrowMembersOpen,
-      rightSidebarTab,
-      searchPanelOpen,
-      selfPeerId,
-    ],
-  );
-  const handleRightTabChange = useCallback((nextTab: GroupChatRightSidebarTab) => {
-    setRightSidebarTab(nextTab);
-    if (nextTab === 'members') {
-      setAdHocFilesRoot(null);
-    }
-  }, []);
-  const handleSelectedFilesRootPathChange = useCallback((nextPath: string | null) => {
-    setAdHocFilesRoot(null);
-    setSelectedFilesRootPath(nextPath);
-  }, []);
-
   const isProjectGroup = isProjectGroupChannel(activeChannel);
   const isArchivedProjectGroup = isArchivedProjectChannel(activeChannel);
   const isGroupChannel =
@@ -513,24 +302,207 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
         ? 'owner_offline'
         : null;
   const isActiveDmPinned = !isGroupChannel && isChannelPinned(activeChannelId);
-  const hasRightFilesDrawer = Boolean(adHocFilesRoot);
-  const membersSidebarOpen = (isGroupChannel || hasRightFilesDrawer)
-    && (isNarrowViewport ? narrowMembersOpen : !membersSidebarCollapsed);
 
+  const [membersSidebarCollapsed, setMembersSidebarCollapsed] = useState<boolean>(
+    readStoredMembersSidebarCollapsed,
+  );
+  const [dmSidebarOpen, setDmSidebarOpen] = useState<boolean>(false);
+  const [rightSidebarTab, setRightSidebarTab] = useState<GroupChatRightSidebarTab>(
+    isGroupChannel ? 'members' : 'info',
+  );
+  const [selectedFilesRootPath, setSelectedFilesRootPath] = useState<string | null>(null);
+  const [adHocFilesRoot, setAdHocFilesRoot] = useState<ProjectFilesRootItem | null>(null);
+  const [searchInitialQuery, setSearchInitialQuery] = useState('');
+  const [searchFocusToken, setSearchFocusToken] = useState(0);
+  const [highlightedMsgUid, setHighlightedMsgUid] = useState<string | null>(null);
+  const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const membersSidebarOpen = isGroupChannel
+    ? (isNarrowViewport ? narrowMembersOpen : !membersSidebarCollapsed)
+    : dmSidebarOpen;
+
+  const openRightSidebar = useCallback(() => {
+    if (!isGroupChannel) {
+      setDmSidebarOpen(true);
+      return;
+    }
+    if (isNarrowViewport) {
+      setNarrowMembersOpen(true);
+    } else {
+      setMembersSidebarCollapsed(false);
+      writeStoredMembersSidebarCollapsed(false);
+    }
+  }, [isGroupChannel, isNarrowViewport]);
+
+  const handleCollapseMembersSidebar = useCallback(() => {
+    setAdHocFilesRoot(null);
+    if (!isGroupChannel) {
+      setDmSidebarOpen(false);
+      return;
+    }
+    if (isNarrowViewport) {
+      setNarrowMembersOpen(false);
+      return;
+    }
+    setMembersSidebarCollapsed(true);
+    writeStoredMembersSidebarCollapsed(true);
+  }, [isGroupChannel, isNarrowViewport]);
+
+  useEffect(
+    () => () => {
+      if (highlightTimerRef.current) {
+        clearTimeout(highlightTimerRef.current);
+        highlightTimerRef.current = null;
+      }
+    },
+    [],
+  );
+
+  // Cmd/Ctrl+F opens the unified right sidebar directly on the Search tab, while strictly never hijacking
+  // .xterm terminals, CodeMirror editors, form inputs, dialogs, or already-handled events.
+  useEffect(() => {
+    if (!effectiveActive) return undefined;
+    const isBlockedFocusTarget = (el: HTMLElement | null): boolean => {
+      if (!el) return false;
+      const tag = el.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true;
+      return Boolean(el.closest?.('.xterm, [role="dialog"], .cm-editor'));
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented) return;
+      if (!(event.metaKey || event.ctrlKey) || event.altKey || event.shiftKey) return;
+      if (event.key.toLowerCase() !== 'f') return;
+      const activeEl = document.activeElement as HTMLElement | null;
+      const targetEl = event.target as HTMLElement | null;
+      if (isBlockedFocusTarget(activeEl) || isBlockedFocusTarget(targetEl)) {
+        return;
+      }
+      event.preventDefault();
+      openRightSidebar();
+      setRightSidebarTab('search');
+      setSearchFocusToken((token) => token + 1);
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [effectiveActive, openRightSidebar]);
+
+  const pendingSearchRequestRef = useRef(pendingSearchRequest);
+  pendingSearchRequestRef.current = pendingSearchRequest;
   const pendingFilesDrawerRequestRef = useRef(pendingFilesDrawerRequest);
   pendingFilesDrawerRequestRef.current = pendingFilesDrawerRequest;
 
+  // Reset right sidebar ephemeral state on channel switch unless switching via an explicit search/files request.
   useEffect(() => {
-    const pendingReq = pendingFilesDrawerRequestRef.current;
-    if (pendingReq && (!pendingReq.channelId || pendingReq.channelId === activeChannelId)) {
+    const pendingSearch = pendingSearchRequestRef.current;
+    const hasIncomingSearch = Boolean(
+      pendingSearch && (!pendingSearch.channelId || pendingSearch.channelId === activeChannelId),
+    );
+    const pendingFiles = pendingFilesDrawerRequestRef.current;
+    const hasIncomingFiles = Boolean(
+      pendingFiles && (!pendingFiles.channelId || pendingFiles.channelId === activeChannelId),
+    );
+    if (!hasIncomingSearch) {
+      setSearchInitialQuery('');
+      setHighlightedMsgUid(null);
+    }
+    if (!hasIncomingFiles) {
+      setAdHocFilesRoot(null);
+      setSelectedFilesRootPath(null);
+    }
+    if (!hasIncomingSearch && !hasIncomingFiles) {
+      setDmSidebarOpen(false);
+      setRightSidebarTab(isGroupChannel ? 'members' : 'info');
+    }
+  }, [activeChannelId, isGroupChannel]);
+
+  // Consume cross-component search open requests (e.g. clicking a message hit in left sidebar global search).
+  useEffect(() => {
+    if (!pendingSearchRequest) return;
+    if (pendingSearchRequest.channelId && pendingSearchRequest.channelId !== activeChannelId) {
+      return;
+    }
+    const req = pendingSearchRequest;
+    clearChatMessageSearchRequest?.(req.requestId);
+    setSearchInitialQuery(req.initialQuery ?? '');
+    openRightSidebar();
+    setRightSidebarTab('search');
+    setSearchFocusToken((token) => token + 1);
+  }, [activeChannelId, clearChatMessageSearchRequest, openRightSidebar, pendingSearchRequest]);
+
+  // Single `⋯` topbar button toggles the unified right sidebar open/closed.
+  const handleToggleMembersSidebar = useCallback(() => {
+    if (membersSidebarOpen) {
+      handleCollapseMembersSidebar();
       return;
     }
     setAdHocFilesRoot(null);
-    setSelectedFilesRootPath(null);
-    if (!isProjectGroup) {
-      setRightSidebarTab('members');
+    setRightSidebarTab(isGroupChannel ? 'members' : 'info');
+    openRightSidebar();
+  }, [handleCollapseMembersSidebar, isGroupChannel, membersSidebarOpen, openRightSidebar]);
+
+  const handleOpenProjectFilesRoot = useCallback(
+    (target: TaskContextDirectoryTarget) => {
+      setAdHocFilesRoot(null);
+      openRightSidebar();
+      setRightSidebarTab('files');
+      setSelectedFilesRootPath(target.path);
+    },
+    [openRightSidebar],
+  );
+  const handleOpenAdHocFilesRoot = useCallback(
+    (root: ProjectFilesRootItem) => {
+      setAdHocFilesRoot(root);
+      openRightSidebar();
+      setRightSidebarTab('files');
+      setSelectedFilesRootPath(root.path);
+    },
+    [openRightSidebar],
+  );
+  const handleOpenDmPersonalDir = useCallback(
+    (target: { name: string; path: string; nodeId?: string }) => {
+      const normalizedNode = normalizePeerId(target.nodeId, selfPeerId);
+      const isSamePersonalDirOpen = Boolean(
+        membersSidebarOpen
+        && rightSidebarTab === 'files'
+        && adHocFilesRoot
+        && normalizePeerId(adHocFilesRoot.nodeId, selfPeerId) === normalizedNode
+        && normalizePathKey(adHocFilesRoot.path) === normalizePathKey(target.path),
+      );
+      if (isSamePersonalDirOpen) {
+        setAdHocFilesRoot(null);
+        setRightSidebarTab(isGroupChannel ? 'members' : 'info');
+        return;
+      }
+      handleOpenAdHocFilesRoot({
+        id: `personal-dir:${normalizedNode}:${normalizePathKey(target.path)}`,
+        kind: 'project-dir',
+        label: `${target.name} · 个人目录`,
+        path: target.path,
+        nodeId: normalizedNode,
+      });
+    },
+    [
+      adHocFilesRoot,
+      handleOpenAdHocFilesRoot,
+      isGroupChannel,
+      membersSidebarOpen,
+      rightSidebarTab,
+      selfPeerId,
+    ],
+  );
+  const handleRightTabChange = useCallback((nextTab: GroupChatRightSidebarTab) => {
+    setRightSidebarTab(nextTab);
+    if (nextTab === 'members' || nextTab === 'info') {
+      setAdHocFilesRoot(null);
     }
-  }, [activeChannelId, isProjectGroup]);
+    if (nextTab === 'search') {
+      setSearchFocusToken((token) => token + 1);
+    }
+  }, []);
+  const handleSelectedFilesRootPathChange = useCallback((nextPath: string | null) => {
+    setAdHocFilesRoot(null);
+    setSelectedFilesRootPath(nextPath);
+  }, []);
 
   useEffect(() => {
     if (!pendingFilesDrawerRequest) return;
@@ -723,10 +695,13 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
         || matchedAgent?.workspaceDir?.trim()
         || authMeta?.workspaceDir?.trim()
         || undefined;
-      const resolvedRepo =
-        session.repos[0]
-        || matchedTask?.repos?.[0]
-        || inferRepoNameFromCwd(resolvedCwd, nodeSnapshot.availableRepos);
+      const inferredRepoFromCwd = inferRepoNameFromCwd(resolvedCwd, nodeSnapshot.availableRepos);
+      const sessionPreferredTarget = resolvedCwd
+        ? (inferredRepoFromCwd || resolvedCwd)
+        : (session.repos[0] || matchedTask?.repos?.[0]);
+      const launchRepoName = resolvedCwd
+        ? inferredRepoFromCwd
+        : (session.repos[0] || matchedTask?.repos?.[0]);
       const resolvedLabel =
         session.displayName
         || matchedAgent?.name?.trim()
@@ -740,7 +715,7 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
             id: resolvedSessionId,
             label: resolvedLabel,
           },
-          resolvedRepo,
+          sessionPreferredTarget,
           session.taskId,
           targetNodeId,
         );
@@ -767,7 +742,7 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
           : (session.taskId || activeAgentProject?.projectId || authMeta?.primaryProjectId || resolvedAgentId);
         workspaceActions.launchTaskTerminal({
           taskId: launchTaskId,
-          ...(resolvedRepo ? { repoName: resolvedRepo } : {}),
+          ...(launchRepoName ? { repoName: launchRepoName } : {}),
           provider: toSupportedProvider(resolvedProvider, 'agy'),
           nodeId: targetNodeId,
           agentId: resolvedAgentId,
@@ -867,10 +842,13 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
         || matchedAgent?.workspaceDir?.trim()
         || authMeta?.workspaceDir?.trim()
         || undefined;
-      const resolvedRepo =
-        matchedMember?.repos?.[0]
-        || matchedTask?.repos?.[0]
-        || inferRepoNameFromCwd(resolvedCwd, nodeSnapshot.availableRepos);
+      const inferredRepoFromCwd = inferRepoNameFromCwd(resolvedCwd, nodeSnapshot.availableRepos);
+      const sessionPreferredTarget = resolvedCwd
+        ? (inferredRepoFromCwd || resolvedCwd)
+        : (matchedMember?.repos?.[0] || matchedTask?.repos?.[0]);
+      const launchRepoName = resolvedCwd
+        ? inferredRepoFromCwd
+        : (matchedMember?.repos?.[0] || matchedTask?.repos?.[0]);
       const resolvedLabel =
         target.label?.trim()
         || matchedAgent?.name?.trim()
@@ -887,7 +865,7 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
             id: resolvedSessionId,
             label: resolvedLabel,
           },
-          resolvedRepo,
+          sessionPreferredTarget,
           targetTaskId,
           targetNodeId,
         );
@@ -914,7 +892,7 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
           : (activeAgentProject?.projectId || authMeta?.primaryProjectId || targetTaskId || resolvedAgentId);
         workspaceActions.launchTaskTerminal({
           taskId: launchTaskId,
-          ...(resolvedRepo ? { repoName: resolvedRepo } : {}),
+          ...(launchRepoName ? { repoName: launchRepoName } : {}),
           provider: toSupportedProvider(resolvedProvider, 'agy'),
           nodeId: targetNodeId,
           agentId: resolvedAgentId,
@@ -1525,47 +1503,23 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
           activeChannelId={activeChannelId}
           channelDisplay={channelDisplay}
           headerSubtitle={headerSubtitle}
-          busyStatus={isArchivedProjectGroup || isOwnerOffline ? null : busyStatus}
           groupMemberCount={isProjectGroup ? activeProjectAgentParticipants.length : onlineMemberCount}
           members={members}
           nodes={effectiveMemberNodes}
           agentAvatarIndex={agentAvatarIndex}
           busyChannelByMember={busyChannelByMember}
-          agentParticipants={agentParticipants}
           isProjectGroup={isProjectGroup}
           isArchivedProjectGroup={isArchivedProjectGroup}
           isOwnerOffline={isOwnerOffline}
           isGroupChannel={isGroupChannel}
           isTransparentAgentDm={isTransparentAgentDm}
-          isActiveDmPinned={isActiveDmPinned}
           membersSidebarOpen={membersSidebarOpen}
-          rightSidebarTab={rightSidebarTab}
-          mobileChannelsOpen={false}
           connectionStatus={connectionStatus}
-          projectGroupTarget={projectGroupTarget}
           primaryDmTarget={primaryDmTarget}
-          dmPersonalContext={dmPersonalContext}
-          isDmPersonalDirActive={isDmPersonalDirActive}
-          onToggleMobileChannels={() => undefined}
           onOpenProjectAvatarPicker={() => setProjectAvatarPickerOpen(true)}
           onRefreshMembersAndChannels={handleRefreshMembersAndChannels}
-          onToggleRepoDrawer={handleOpenDmPersonalDir}
-          onOpenTaskFile={workspaceActions.openTaskFile}
           onToggleMembersSidebar={handleToggleMembersSidebar}
-          onToggleFilesSidebar={handleToggleProjectFilesSidebar}
-          onToggleChannelPin={toggleChannelPin}
-          onOpenMessageTerminal={handleOpenMessageTerminal}
           onResumeAutoWakeup={resumeAutoWakeup}
-          searchPanelOpen={searchPanelOpen}
-          onToggleSearchPanel={() => {
-            setSearchPanelOpen((prev) => {
-              const next = !prev;
-              if (next) {
-                setSearchFocusToken((token) => token + 1);
-              }
-              return next;
-            });
-          }}
         />
 
         {isHistoryBrowseMode && (
@@ -1804,6 +1758,10 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
         <GroupChatComposer
           activeChannel={activeChannel}
           channelDisplay={channelDisplay}
+          members={members}
+          agentAvatarIndex={agentAvatarIndex}
+          busyChannelByMember={busyChannelByMember}
+          busyStatus={isArchivedProjectGroup || isOwnerOffline ? null : busyStatus}
           isTransparentAgentDm={isTransparentAgentDm}
           isReadOnly={isComposerReadOnly}
           readOnlyReason={composerReadOnlyReason}
@@ -1846,30 +1804,26 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
         />
       </div>
 
-      {searchPanelOpen && (
-        <GroupChatSearchPanel
-          open
-          channelId={activeChannelId}
-          channelTitle={channelDisplay.title}
-          initialQuery={searchInitialQuery}
-          focusToken={searchFocusToken}
-          senderOptions={searchSenderOptions}
-          mentionContext={messageMentionContext}
-          onJumpToMessage={handleJumpToSearchMessage}
-          onClose={() => setSearchPanelOpen(false)}
-        />
-      )}
-
-      {membersSidebarOpen && !searchPanelOpen && (
+      {membersSidebarOpen && (
         <GroupChatMembersSidebar
           activeChannel={activeChannel}
+          channelTitle={channelDisplay.title}
           members={members}
           unassignedTasks={unassignedTasks}
           nodes={effectiveMemberNodes}
           agentAvatarIndex={agentAvatarIndex}
+          agentParticipants={agentParticipants}
           isLoading={isLoadingMembers}
+          isOwnerOffline={isOwnerOffline}
+          isActiveDmPinned={isActiveDmPinned}
+          dmPersonalContext={dmPersonalContext}
+          isDmPersonalDirActive={isDmPersonalDirActive}
           onStartDm={startDmChannel}
           onOpenTerminal={handleOpenMemberTerminal}
+          onOpenMessageTerminal={handleOpenMessageTerminal}
+          onToggleChannelPin={toggleChannelPin}
+          onToggleRepoDrawer={handleOpenDmPersonalDir}
+          onOpenProjectAvatarPicker={() => setProjectAvatarPickerOpen(true)}
           onMentionMember={isComposerReadOnly ? undefined : handleMentionMember}
           onFocusTask={handleFocusTask}
           onCollapse={handleCollapseMembersSidebar}
@@ -1882,6 +1836,11 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
           onOpenProjectFilesRoot={handleOpenProjectFilesRoot}
           onOpenAdHocFilesRoot={handleOpenAdHocFilesRoot}
           adHocFilesRoot={adHocFilesRoot}
+          searchInitialQuery={searchInitialQuery}
+          searchFocusToken={searchFocusToken}
+          searchSenderOptions={searchSenderOptions}
+          mentionContext={messageMentionContext}
+          onJumpToSearchMessage={handleJumpToSearchMessage}
           isPanelActive={effectiveActive}
           isComposerReadOnly={isComposerReadOnly}
         />

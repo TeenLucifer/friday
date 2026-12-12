@@ -30,7 +30,7 @@ export default function SettingsSidebar({ activeTab, onChange }: SettingsSidebar
 
   return (
     <>
-      <aside className="hidden w-52 flex-shrink-0 border-r border-border bg-muted/30 md:flex md:flex-col">
+      <aside className="hidden w-52 flex-shrink-0 border-r border-[var(--surface-hairline)] bg-[var(--surface-sidebar)] md:flex md:flex-col">
         <nav className="flex flex-col gap-1 p-3">
           {NAV_ITEMS.map((item) => {
             const Icon = item.icon;
@@ -42,10 +42,10 @@ export default function SettingsSidebar({ activeTab, onChange }: SettingsSidebar
                 data-testid={`settings-tab-${item.id}`}
                 onClick={() => onChange(item.id)}
                 className={cn(
-                  'flex items-center gap-3 rounded-lg px-3 py-2.5 text-left text-sm font-medium transition-colors duration-150',
+                  'flex items-center gap-3 rounded-lg px-3 py-2 text-left text-sm font-medium transition-colors duration-150',
                   isActive
-                    ? 'bg-accent text-accent-foreground'
-                    : 'text-muted-foreground hover:bg-accent/50 hover:text-foreground active:bg-accent/50',
+                    ? 'bg-[var(--surface-active)] text-foreground'
+                    : 'text-muted-foreground hover:bg-[var(--surface-hover)] hover:text-foreground',
                 )}
               >
                 <Icon className="h-4 w-4 flex-shrink-0" />
@@ -56,7 +56,7 @@ export default function SettingsSidebar({ activeTab, onChange }: SettingsSidebar
         </nav>
       </aside>
 
-      <div className="flex-shrink-0 border-b border-border px-3 py-2 md:hidden">
+      <div className="flex-shrink-0 border-b border-[var(--surface-hairline)] bg-[var(--surface-sidebar)] px-3 py-2 md:hidden">
         <PillBar className="scrollbar-hide w-full overflow-x-auto">
           {NAV_ITEMS.map((item) => {
             const Icon = item.icon;

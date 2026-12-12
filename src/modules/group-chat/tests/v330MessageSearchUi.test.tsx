@@ -383,9 +383,10 @@ describe('v3.3.0 Message History Search UI (Track C)', () => {
     fireEvent.click(screen.getByTestId('chat-search-item-hit-2'));
     expect(onJumpToMessage).toHaveBeenCalledWith('hit-2');
 
-    // Filter switching sends kind='image', sender, and ISO 'from' for 7d.
+    // Filter switching sends kind='image', sender (via FridaySelect listbox), and ISO 'from' for 7d.
     fireEvent.click(screen.getByTestId('chat-search-kind-image'));
-    fireEvent.change(screen.getByTestId('chat-search-sender-select'), { target: { value: '工程 2 号' } });
+    fireEvent.click(screen.getByTestId('chat-search-sender-select'));
+    fireEvent.click(await screen.findByRole('option', { name: '工程 2 号' }));
     fireEvent.click(screen.getByTestId('chat-search-range-7d'));
     await waitFor(() => {
       const lastArgs = mockSearchMessages.mock.calls.at(-1)?.[0] as Record<string, unknown> | undefined;

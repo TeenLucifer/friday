@@ -479,61 +479,74 @@ describe('v3.0.1 Track 2 chat UI/UX polish', () => {
       unreadCount: 0,
     };
 
+    const onToggleMembersSidebar = vi.fn();
     render(
-      <GroupChatHeader
-        activeChannel={dmChannel}
-        activeChannelId={dmChannel.id}
-        channelDisplay={{
-          title: '工程 3 号',
-          badge: null,
-          avatarMode: 'single',
-          primaryAgent: dmChannel.participants[1]!,
-          secondaryAgent: null,
-          focusAgent: dmChannel.participants[1]!,
-        }}
-        headerSubtitle="单聊"
-        members={[]}
-        nodes={[]}
-        agentAvatarIndex={EMPTY_AGENT_AVATAR_INDEX}
-        busyChannelByMember={new Map()}
-        agentParticipants={[dmChannel.participants[1]!]}
-        isProjectGroup={false}
-        isArchivedProjectGroup={false}
-        isOwnerOffline={false}
-        isGroupChannel={false}
-        isTransparentAgentDm={false}
-        isActiveDmPinned={false}
-        membersSidebarOpen={false}
-        mobileChannelsOpen={false}
-        connectionStatus="connected"
-        projectGroupTarget={null}
-        primaryDmTarget={null}
-        dmPersonalContext={{
-          nodeId: 'peer-mac',
-          isRemote: false,
-          workspaceDir: '/workbench/agents/eng-3',
-          cleanWorkspaceDir: '/workbench/agents/eng-3',
-          label: '工程 3 号',
-        }}
-        isDmPersonalDirActive={false}
-        onToggleMobileChannels={vi.fn()}
-        onOpenProjectAvatarPicker={vi.fn()}
-        onRefreshMembersAndChannels={vi.fn()}
-        onToggleRepoDrawer={onToggleRepoDrawer}
-        onOpenTaskFile={onOpenTaskFile}
-        onToggleMembersSidebar={vi.fn()}
-        onToggleChannelPin={vi.fn()}
-        onOpenMessageTerminal={vi.fn()}
-      />,
+      <>
+        <GroupChatHeader
+          activeChannel={dmChannel}
+          activeChannelId={dmChannel.id}
+          channelDisplay={{
+            title: '工程 3 号',
+            badge: null,
+            avatarMode: 'single',
+            primaryAgent: dmChannel.participants[1]!,
+            secondaryAgent: null,
+            focusAgent: dmChannel.participants[1]!,
+          }}
+          headerSubtitle="单聊"
+          members={[]}
+          nodes={[]}
+          agentAvatarIndex={EMPTY_AGENT_AVATAR_INDEX}
+          busyChannelByMember={new Map()}
+          isProjectGroup={false}
+          isArchivedProjectGroup={false}
+          isOwnerOffline={false}
+          isGroupChannel={false}
+          isTransparentAgentDm={false}
+          membersSidebarOpen={false}
+          connectionStatus="connected"
+          primaryDmTarget={null}
+          onOpenProjectAvatarPicker={vi.fn()}
+          onRefreshMembersAndChannels={vi.fn()}
+          onToggleMembersSidebar={onToggleMembersSidebar}
+        />
+        <GroupChatMembersSidebar
+          activeChannel={dmChannel}
+          channelTitle="工程 3 号"
+          members={[]}
+          unassignedTasks={[]}
+          nodes={[]}
+          agentAvatarIndex={EMPTY_AGENT_AVATAR_INDEX}
+          agentParticipants={[dmChannel.participants[1]!]}
+          isLoading={false}
+          isOwnerOffline={false}
+          isActiveDmPinned={false}
+          dmPersonalContext={{
+            nodeId: 'peer-mac',
+            isRemote: false,
+            workspaceDir: '/workbench/agents/eng-3',
+            cleanWorkspaceDir: '/workbench/agents/eng-3',
+            label: '工程 3 号',
+          }}
+          isDmPersonalDirActive={false}
+          onStartDm={async () => null}
+          onFocusTask={vi.fn()}
+          onToggleRepoDrawer={onToggleRepoDrawer}
+          onOpenTaskFile={onOpenTaskFile}
+          onToggleChannelPin={vi.fn()}
+          onOpenMessageTerminal={vi.fn()}
+        />
+      </>,
     );
 
-    // Closed by default to keep header uncluttered.
+    // Header keeps single `⋯` button without floating popover menu; DM actions live cleanly inside the unified right sidebar `详情` tab.
     assert.equal(Boolean(screen.queryByTestId('chat-header-more-menu')), false);
     fireEvent.click(screen.getByTestId('chat-header-more-menu-trigger'));
-    const moreMenu = screen.getByTestId('chat-header-more-menu');
-    fireEvent.click(within(moreMenu).getByRole('menuitem', { name: 'AGENTS.md' }));
-    assert.deepEqual(onOpenTaskFile.mock.calls[0], ['/workbench/agents/eng-3/AGENTS.md', 'peer-mac']);
+    assert.equal(onToggleMembersSidebar.mock.calls.length, 1);
     assert.equal(Boolean(screen.queryByTestId('chat-header-more-menu')), false);
+    const dmInfoPanel = screen.getByTestId('chat-dm-info-panel');
+    fireEvent.click(within(dmInfoPanel).getByRole('button', { name: 'AGENTS.md' }));
+    assert.deepEqual(onOpenTaskFile.mock.calls[0], ['/workbench/agents/eng-3/AGENTS.md', 'peer-mac']);
 
     // Mobile full-width message card renders compact mobile header avatar + full-width column.
     const msg: GroupMessage = {
@@ -574,7 +587,7 @@ describe('v3.0.1 Track 2 chat UI/UX polish', () => {
     assert.equal(Boolean(within(card).queryByTestId('message-sender-level')), false);
     assert.ok(within(card).getByText('工程 3 号'));
 
-    // User-authored message renders pure right-aligned solid blue bubble without user avatar or name clutter.
+    // User-authored message renders right-aligned soft translucent primary bubble with YES Pikachu avatar.
     const userMsg: GroupMessage = {
       ...msg,
       msgUid: 'msg-mobile-user-1',
@@ -591,9 +604,11 @@ describe('v3.0.1 Track 2 chat UI/UX polish', () => {
     );
     const userCard = screen.getByTestId('group-message-msg-mobile-user-1');
     assert.equal(userCard.getAttribute('data-bubble-align'), 'right');
-    assert.equal(userCard.querySelectorAll('[data-avatar-kind="user-pikachu"]').length, 0);
+    assert.equal(userCard.querySelectorAll('[data-avatar-kind="user-pikachu"]').length, 1);
     assert.equal(userCard.innerHTML.includes('/avatars/pokemon/25.png'), false);
-    assert.ok(screen.getByTestId('group-message-bubble-msg-mobile-user-1').className.includes('bg-[#2563EB]'));
+    const userBubble = screen.getByTestId('group-message-bubble-msg-mobile-user-1');
+    assert.ok(userBubble.className.includes('bg-primary/15'));
+    assert.ok(userBubble.className.includes('border-primary/25'));
 
     // CSS rule protects inline code from aggressive char-by-char mid-word breaks.
     const css = fs.readFileSync(

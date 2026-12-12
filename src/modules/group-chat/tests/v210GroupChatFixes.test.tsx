@@ -494,8 +494,8 @@ describe('v2.10.0 group-chat fixes (B04, B12, B13, B15, B16, B18, B19, R01, R02)
     assert.equal(screen.queryByTestId('group-chat-members-sidebar'), null);
     assert.equal(screen.queryByTestId('mobile-chat-members-drawer'), null);
 
-    // Expanding toggles the inline members sidebar cleanly without nested fixed mobile drawer wrappers.
-    fireEvent.click(screen.getByTestId('group-chat-toggle-members-sidebar'));
+    // Expanding toggles the inline right sidebar cleanly via single `⋯` button without nested fixed mobile drawer wrappers.
+    fireEvent.click(screen.getByTestId('chat-header-more-menu-trigger'));
     await screen.findByTestId('group-chat-members-sidebar');
     assert.equal(screen.queryByTestId('mobile-chat-members-drawer'), null);
   });

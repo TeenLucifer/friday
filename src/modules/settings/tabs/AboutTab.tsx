@@ -10,7 +10,7 @@ export default function AboutTab() {
   return (
     <div className="space-y-6">
       <div className="flex items-center gap-3">
-        <div className="flex h-10 w-10 flex-shrink-0 items-center justify-center rounded-xl border border-border/70 bg-muted/40 shadow-sm">
+        <div className="flex h-10 w-10 flex-shrink-0 items-center justify-center rounded-xl bg-[var(--surface-bubble)]">
           <PixelPokeBallBrandMark variant="color" className="h-6 w-6" />
         </div>
         <div>
@@ -21,7 +21,7 @@ export default function AboutTab() {
             >
               FRIDAY Workbench
             </span>
-            <span className="rounded-full bg-muted px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
+            <span className="rounded-full bg-[var(--surface-active)] px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
               v{APP_VERSION}
             </span>
           </div>
@@ -31,8 +31,8 @@ export default function AboutTab() {
         </div>
       </div>
 
-      <div className="border-t border-border/50 pt-4">
-        <p className="text-xs text-muted-foreground/60">
+      <div className="border-t border-[var(--surface-hairline)] pt-4">
+        <p className="text-xs text-muted-foreground/70">
           {t('about.licensed')}
         </p>
       </div>

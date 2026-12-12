@@ -187,7 +187,7 @@ export function ActionMenu({
       data-escape-layer
       className={cn(
         portal ? 'fixed z-[70]' : 'absolute top-full z-50 mt-2',
-        'min-w-[220px] rounded-lg border border-border bg-popover p-1 text-popover-foreground shadow-lg',
+        'min-w-[220px] rounded-xl border border-[var(--surface-hairline)] bg-[var(--surface-sidebar)] p-1 text-popover-foreground shadow-xl',
         'animate-in fade-in-0 zoom-in-95',
         !portal && (align === 'right' ? 'right-0' : 'left-0'),
         menuClassName,
@@ -199,20 +199,20 @@ export function ActionMenu({
         const Icon = item.icon;
         return (
           <React.Fragment key={item.key}>
-            {item.showDividerBefore && <div className="mx-2 my-1 h-px bg-border" />}
+            {item.showDividerBefore && <div className="mx-2 my-1 h-px bg-[var(--surface-hairline)]" />}
             <button
               type="button"
               role="menuitem"
               disabled={item.disabled || item.loading}
               onClick={() => runItem(item)}
               className={cn(
-                'flex w-full items-start gap-3 rounded-md px-3 py-2 text-left text-sm transition-colors',
-                'focus:outline-none focus-visible:bg-accent',
+                'flex w-full items-start gap-3 rounded-lg px-3 py-2 text-left text-sm transition-colors',
+                'focus:outline-none focus-visible:bg-[var(--surface-hover)]',
                 item.disabled || item.loading
                   ? 'cursor-not-allowed opacity-50'
                   : item.isDanger
-                    ? 'text-red-600 hover:bg-red-50 dark:text-red-400 dark:hover:bg-red-950'
-                    : 'hover:bg-accent',
+                    ? 'text-red-600 hover:bg-red-500/10 dark:text-red-400 dark:hover:bg-red-500/15'
+                    : 'hover:bg-[var(--surface-hover)]',
               )}
             >
               {item.loading ? (

@@ -516,9 +516,10 @@ describe('FRIDAY v3.1.0 Track 3B: right-hand Members | Files minimalist drawer',
     assert.equal(screen.queryByText(/同步飞书/), null);
     assert.equal(screen.queryByText(/飞书已连/), null);
 
-    // Click borderless topbar `📁 文件` icon -> expands right sidebar directly into Files tab without touching toggleRepoDrawer
-    fireEvent.click(screen.getByTestId('chat-header-files-button'));
+    // Click single topbar `⋯` button -> expands right sidebar, then click `文件` tab without touching toggleRepoDrawer
+    fireEvent.click(screen.getByTestId('chat-header-more-menu-trigger'));
     const rightSidebar = await screen.findByTestId('group-chat-members-sidebar');
+    fireEvent.click(within(rightSidebar).getByTestId('group-chat-right-tab-files'));
     assert.equal(rightSidebar.getAttribute('data-active-tab'), 'files');
     const projectActions = within(rightSidebar).getByTestId('task-context-quick-actions');
     assert.equal(mockToggleRepoDrawer.mock.calls.length, 0);
@@ -814,5 +815,93 @@ describe('FRIDAY v3.1.0 Track 3B: right-hand Members | Files minimalist drawer',
     fireEvent.click(screen.getByTestId('chat-oversight-toggle'));
     const oversightRow = await screen.findByTestId('chat-channel-item-dm:agent:local:eng-1__agent:local:eng-3');
     assert.equal(within(oversightRow).queryByText('离线'), null);
+  });
+
+  test('5. applies Git decorations (buildGitDecorations) to modified/untracked files and bubbled parent directories in All scope', async () => {
+    mockBrowseFilesystem.mockImplementation(async (dirPath: string) => {
+      if (dirPath === '/workbench/friday') {
+        return makeJsonResponse({
+          path: dirPath,
+          suggestions: [
+            { name: 'src', path: '/workbench/friday/src', type: 'directory' },
+            { name: 'package.json', path: '/workbench/friday/package.json', type: 'file', modified: yesterdayIso },
+          ],
+        });
+      }
+      if (dirPath === '/workbench/friday/src') {
+        return makeJsonResponse({
+          path: dirPath,
+          suggestions: [
+            { name: 'index.ts', path: '/workbench/friday/src/index.ts', type: 'file', modified: recent22mIso },
+            { name: 'newFile.ts', path: '/workbench/friday/src/newFile.ts', type: 'file', modified: recent22mIso },
+          ],
+        });
+      }
+      return makeJsonResponse({ path: dirPath, suggestions: [] });
+    });
+
+    mockGitStatus.mockImplementation(async (_projectId: string, _opts: unknown, targetPath?: string) => {
+      if (targetPath === '/workbench/friday') {
+        return makeJsonResponse({
+          branch: 'main',
+          repositoryRoot: '/workbench/friday',
+          modified: ['src/index.ts'],
+          added: [],
+          untracked: ['src/newFile.ts'],
+          deleted: [],
+        });
+      }
+      return makeJsonResponse({ notGitRepository: true, error: 'Not a git repository' });
+    });
+
+    render(
+      <GroupChatMembersSidebar
+        activeChannel={PROJECT_CHANNEL}
+        members={SAMPLE_MEMBERS}
+        unassignedTasks={[]}
+        nodes={[]}
+        isLoading={false}
+        activeTab="files"
+        selectedFilesRootPath="/workbench/friday"
+        onStartDm={async () => null}
+        onFocusTask={() => undefined}
+        onCollapse={() => undefined}
+      />,
+    );
+
+    const srcRow = await waitFor(() => {
+      const rows = screen.getAllByTestId('chat-file-row');
+      const found = rows.find((el) => el.getAttribute('data-file-path') === '/workbench/friday/src');
+      assert.ok(found);
+      assert.equal(found.getAttribute('data-git-status'), 'M');
+      return found;
+    });
+    // Parent directory `src` bubbles up `M` amber decoration + dot indicator
+    assert.ok(within(srcRow).getByText('src').className.includes('text-amber-'));
+    assert.equal(within(srcRow).getByTestId('chat-file-git-badge').textContent, '●');
+
+    // Clean `package.json` carries no Git decoration
+    const pkgRow = screen
+      .getAllByTestId('chat-file-row')
+      .find((el) => el.getAttribute('data-file-path') === '/workbench/friday/package.json');
+    assert.ok(pkgRow);
+    assert.equal(pkgRow.getAttribute('data-git-status'), null);
+    assert.equal(within(pkgRow).queryByTestId('chat-file-git-badge'), null);
+
+    // Expanding `src` colors modified file amber (`M`) and untracked file emerald (`U`)
+    fireEvent.click(within(srcRow).getByText('src'));
+    await waitFor(() => {
+      const rows = screen.getAllByTestId('chat-file-row');
+      const modifiedRow = rows.find((el) => el.getAttribute('data-file-path') === '/workbench/friday/src/index.ts');
+      const untrackedRow = rows.find((el) => el.getAttribute('data-file-path') === '/workbench/friday/src/newFile.ts');
+      assert.ok(modifiedRow);
+      assert.ok(untrackedRow);
+      assert.equal(modifiedRow.getAttribute('data-git-status'), 'M');
+      assert.ok(within(modifiedRow).getByText('index.ts').className.includes('text-amber-'));
+      assert.equal(within(modifiedRow).getByTestId('chat-file-git-badge').textContent, 'M');
+      assert.equal(untrackedRow.getAttribute('data-git-status'), 'U');
+      assert.ok(within(untrackedRow).getByText('newFile.ts').className.includes('text-emerald-'));
+      assert.equal(within(untrackedRow).getByTestId('chat-file-git-badge').textContent, 'U');
+    });
   });
 });

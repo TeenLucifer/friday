@@ -20,7 +20,7 @@ export default function SettingsToggle({ checked, onChange, ariaLabel, disabled 
       className={cn(
         'relative inline-flex h-7 w-12 flex-shrink-0 touch-manipulation cursor-pointer items-center rounded-full border-2 transition-colors duration-200',
         'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background',
-        checked ? 'border-primary bg-primary' : 'border-border bg-muted',
+        checked ? 'border-primary bg-primary' : 'border-[var(--surface-hairline)] bg-[var(--surface-active)]',
         disabled && 'cursor-not-allowed opacity-50',
       )}
     >

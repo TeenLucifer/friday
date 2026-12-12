@@ -178,9 +178,7 @@ const SAMPLE_MEMBERS: GroupMemberRecord[] = [
 ];
 
 describe('FRIDAY v3.4.0 Desktop Track B Minimal IM Chat UI', () => {
-  test('GroupChatHeader surfaces inline typing indicator under title and renders borderless monochrome icons with ⋯ popover', () => {
-    const onToggleSearchPanel = vi.fn();
-    const onToggleFilesSidebar = vi.fn();
+  test('GroupChatHeader renders ultra-minimal topbar with single ⋯ toggle and no redundant search/files/members icons or floating popover', () => {
     const onToggleMembersSidebar = vi.fn();
     const onOpenProjectAvatarPicker = vi.fn();
 
@@ -197,83 +195,46 @@ describe('FRIDAY v3.4.0 Desktop Track B Minimal IM Chat UI', () => {
           focusAgent: null,
         }}
         headerSubtitle="2 位项目成员 · 项目专属群聊"
-        busyStatus={{
-          items: [
-            {
-              key: 'local:task-management:sess-eng-2',
-              taskId: 'task-management',
-              nodeId: 'local',
-              sessionId: 'sess-eng-2',
-              avatarPokemonId: 4,
-              isOwner: false,
-              displayName: '工程 2 号',
-            },
-          ],
-          label: '工程 2 号 正在输入…',
-        }}
         groupMemberCount={2}
         members={SAMPLE_MEMBERS}
         nodes={[]}
         agentAvatarIndex={SAMPLE_AGENT_INDEX}
         busyChannelByMember={new Map()}
-        agentParticipants={SAMPLE_PROJECT_CHANNEL.participants.filter((p) => p.kind !== 'user')}
         isProjectGroup
         isArchivedProjectGroup={false}
         isOwnerOffline={false}
         isGroupChannel
         isTransparentAgentDm={false}
-        isActiveDmPinned={false}
         membersSidebarOpen
-        rightSidebarTab="members"
-        mobileChannelsOpen={false}
         connectionStatus="connected"
-        projectGroupTarget={{ taskId: 'task-management', nodeId: 'local' }}
         primaryDmTarget={null}
-        dmPersonalContext={null}
-        isDmPersonalDirActive={false}
-        onToggleMobileChannels={vi.fn()}
         onOpenProjectAvatarPicker={onOpenProjectAvatarPicker}
         onRefreshMembersAndChannels={vi.fn()}
-        onToggleRepoDrawer={vi.fn()}
-        onOpenTaskFile={vi.fn()}
         onToggleMembersSidebar={onToggleMembersSidebar}
-        onToggleFilesSidebar={onToggleFilesSidebar}
-        onToggleChannelPin={vi.fn()}
-        onOpenMessageTerminal={vi.fn()}
-        onToggleSearchPanel={onToggleSearchPanel}
       />,
     );
 
-    // Inline typing indicator renders inside header beneath title.
-    const typing = screen.getByTestId('group-chat-typing-indicator');
-    assert.ok(typing.textContent?.includes('工程 2 号 正在输入…'));
+    // Header stays clean: no pulsing typing indicator beneath title, shows concise headerSubtitle instead.
+    assert.equal(screen.queryByTestId('group-chat-typing-indicator'), null);
+    assert.ok(screen.getByText('2 位项目成员 · 项目专属群聊'));
     assert.equal(screen.getByTestId('chat-header-member-count').textContent, '2');
 
-    // No rectangular bordered `task-context-quick-actions` in top header (moved into Files tab).
+    // No rectangular bordered `task-context-quick-actions` and no duplicate search/files/members icons in top header.
     assert.equal(screen.queryByTestId('task-context-quick-actions'), null);
+    assert.equal(screen.queryByTestId('chat-header-search-button'), null);
+    assert.equal(screen.queryByTestId('chat-header-files-button'), null);
+    assert.equal(screen.queryByTestId('group-chat-toggle-members-sidebar'), null);
 
-    // Borderless icons work cleanly.
-    const searchBtn = screen.getByTestId('chat-header-search-button');
-    const filesBtn = screen.getByTestId('chat-header-files-button');
-    const membersBtn = screen.getByTestId('group-chat-toggle-members-sidebar');
-    assert.equal(searchBtn.className.includes('border '), false);
-    assert.equal(filesBtn.className.includes('border '), false);
-    assert.equal(membersBtn.className.includes('border '), false);
-    fireEvent.click(searchBtn);
-    fireEvent.click(filesBtn);
-    fireEvent.click(membersBtn);
-    assert.equal(onToggleSearchPanel.mock.calls.length, 1);
-    assert.equal(onToggleFilesSidebar.mock.calls.length, 1);
+    // Single `⋯` toggle directly controls unified right sidebar without opening a floating popover menu.
+    const moreBtn = screen.getByTestId('chat-header-more-menu-trigger');
+    assert.equal(moreBtn.className.includes('border '), false);
+    assert.equal(moreBtn.getAttribute('aria-pressed'), 'true');
+    fireEvent.click(moreBtn);
     assert.equal(onToggleMembersSidebar.mock.calls.length, 1);
-
-    // `⋯ 更多` menu exposes project files & avatar edit actions.
-    fireEvent.click(screen.getByTestId('chat-header-more-menu-trigger'));
-    const moreMenu = screen.getByTestId('chat-header-more-menu');
-    fireEvent.click(within(moreMenu).getByTestId('chat-header-more-change-avatar'));
-    assert.equal(onOpenProjectAvatarPicker.mock.calls.length, 1);
+    assert.equal(screen.queryByTestId('chat-header-more-menu'), null);
   });
 
-  test('GroupChatMessageCard renders borderless bubbles, omits user avatar/name and agent Lv/easter-egg clutter, hides 1v1 DM names, and provides hover 引用|复制|@TA capsule', () => {
+  test('GroupChatMessageCard restores soft translucent user bubble + YES Pikachu avatar (deduped when grouped), removes floating hover bar, and preserves right-click context menu', () => {
     const writeText = vi.fn(async () => undefined);
     Object.defineProperty(navigator, 'clipboard', {
       configurable: true,
@@ -302,6 +263,14 @@ describe('FRIDAY v3.4.0 Desktop Track B Minimal IM Chat UI', () => {
       mentions: [],
       needsUserAttention: false,
       createdAt: '2026-12-12T13:46:00.000Z',
+    };
+
+    const groupedUserMsg: GroupMessage = {
+      ...userMsg,
+      sortKey: '0000000000001b:0000:u-2',
+      msgUid: 'u-2',
+      content: '3 分钟内连发第二条自动隐藏重复皮卡丘头像',
+      createdAt: '2026-12-12T13:46:30.000Z',
     };
 
     const ownerMsg: GroupMessage = {
@@ -344,6 +313,14 @@ describe('FRIDAY v3.4.0 Desktop Track B Minimal IM Chat UI', () => {
           onMentionSender={onMentionSender}
         />
         <GroupChatMessageCard
+          message={groupedUserMsg}
+          grouped
+          agentAvatarIndex={SAMPLE_AGENT_INDEX}
+          onOpenArtifact={vi.fn()}
+          onQuoteMessage={onQuoteMessage}
+          onMentionSender={onMentionSender}
+        />
+        <GroupChatMessageCard
           message={ownerMsg}
           senderLevel={24}
           agentAvatarIndex={SAMPLE_AGENT_INDEX}
@@ -362,45 +339,47 @@ describe('FRIDAY v3.4.0 Desktop Track B Minimal IM Chat UI', () => {
       </div>,
     );
 
-    // 1. User message: pure solid blue bubble, zero avatar, zero name, zero 皮神 pill, hover capsule omits @TA & anchors right-2 w-max whitespace-nowrap.
+    // 1. User message: soft translucent v3.3.0 bubble + YES Pikachu avatar on right (hidden when grouped), zero name/皮神 clutter, and NO redundant hover action bar.
     const userCard = screen.getByTestId('group-message-u-1');
     const userBubble = screen.getByTestId('group-message-bubble-u-1');
-    assert.ok(userBubble.className.includes('bg-[#2563EB]'));
-    assert.equal(userBubble.className.includes('border '), false);
-    assert.equal(userCard.querySelector('[data-avatar-kind="user-pikachu"]'), null);
+    assert.ok(userBubble.className.includes('bg-primary/15'));
+    assert.ok(userBubble.className.includes('border-primary/25'));
+    assert.equal(userBubble.className.includes('bg-[#2563EB]'), false);
+    const userPikachu = userCard.querySelector('[data-avatar-kind="user-pikachu"]');
+    assert.ok(userPikachu);
     assert.equal(userCard.textContent?.includes('黄皮耗子'), false);
     assert.equal(userCard.textContent?.includes('皮神'), false);
-    assert.equal(screen.queryByTestId('group-message-hover-mention-u-1'), null);
-    const userHoverCapsule = screen.getByTestId('group-message-hover-actions-u-1');
-    assert.ok(userHoverCapsule.className.includes('w-max'));
-    assert.ok(userHoverCapsule.className.includes('whitespace-nowrap'));
-    assert.ok(userHoverCapsule.className.includes('right-2'));
+    assert.equal(screen.queryByTestId('group-message-hover-actions-u-1'), null);
 
-    // 2. Owner/Agent message in group: 36px avatar + quiet gray name, --surface-bubble fill, zero Lv/创世神/MAC clutter, left-2 hover capsule, wide table wrapped.
+    // Grouped consecutive user message within 3 minutes hides duplicate Pikachu avatar.
+    const groupedUserCard = screen.getByTestId('group-message-u-2');
+    assert.equal(groupedUserCard.querySelector('[data-avatar-kind="user-pikachu"]'), null);
+
+    // 2. Owner/Agent message in group: 36px avatar + quiet gray name, --surface-bubble fill, zero Lv/创世神/MAC clutter, NO floating hover bar, wide table wrapped.
     const ownerCard = screen.getByTestId('group-message-a-1');
     const ownerBubble = screen.getByTestId('group-message-bubble-a-1');
     assert.ok(ownerBubble.className.includes('bg-[var(--surface-bubble)]'));
     assert.equal(ownerBubble.className.includes('border '), false);
-    const ownerHoverCapsule = screen.getByTestId('group-message-hover-actions-a-1');
-    assert.ok(ownerHoverCapsule.className.includes('w-max'));
-    assert.ok(ownerHoverCapsule.className.includes('whitespace-nowrap'));
-    assert.ok(ownerHoverCapsule.className.includes('left-2'));
+    assert.equal(screen.queryByTestId('group-message-hover-actions-a-1'), null);
     assert.ok(ownerCard.querySelector('[data-avatar-kind="pokemon"]')?.className.includes('h-9 w-9'));
     assert.ok(within(ownerCard).getByText('阿尔宙斯'));
     assert.equal(within(ownerCard).queryByTestId('message-sender-level'), null);
     assert.equal(within(ownerCard).queryByTestId('pokemon-easter-egg-badge-a-1'), null);
     assert.ok(within(ownerBubble).getByTestId('group-chat-markdown-table-wrap'));
 
-    // Hover action capsule: 引用 | 复制 | @TA all trigger exact callbacks.
-    fireEvent.click(screen.getByTestId('group-message-hover-quote-a-1'));
+    // Right-click context menu preserves 引用回复 / 复制全文 / @提及发送者 cleanly.
+    fireEvent.contextMenu(ownerBubble, { clientX: 120, clientY: 160 });
+    const ctxMenu = screen.getByTestId('group-message-context-menu-a-1');
+    fireEvent.click(within(ctxMenu).getByRole('menuitem', { name: '引用回复' }));
     assert.equal(onQuoteMessage.mock.calls.length, 1);
     assert.equal(onQuoteMessage.mock.calls[0]?.[0]?.msgUid, 'a-1');
 
-    fireEvent.click(screen.getByTestId('group-message-hover-copy-a-1'));
+    fireEvent.contextMenu(ownerBubble, { clientX: 120, clientY: 160 });
+    fireEvent.click(within(screen.getByTestId('group-message-context-menu-a-1')).getByRole('menuitem', { name: '复制全文' }));
     assert.equal(writeText.mock.calls.length, 1);
-    assert.equal(screen.getByTestId('group-message-hover-copy-a-1').textContent, '已复制');
 
-    fireEvent.click(screen.getByTestId('group-message-hover-mention-a-1'));
+    fireEvent.contextMenu(ownerBubble, { clientX: 120, clientY: 160 });
+    fireEvent.click(within(screen.getByTestId('group-message-context-menu-a-1')).getByRole('menuitem', { name: '@提及发送者' }));
     assert.equal(onMentionSender.mock.calls.length, 1);
     assert.equal(onMentionSender.mock.calls[0]?.[0]?.id, 'agent:local:friday-high');
 
@@ -409,50 +388,55 @@ describe('FRIDAY v3.4.0 Desktop Track B Minimal IM Chat UI', () => {
     assert.equal(within(dmCard).queryByText('阿尔宙斯'), null);
   });
 
-  test('GroupChatComposer removes nameplate, corner brackets, standalone @ button, and shortcut hint while preserving image upload & circular send', () => {
+  test('GroupChatComposer restores perched nameplate + PixelBusyMatrix while keeping spacious two-row card without @ button or shortcut hint', () => {
     const onSend = vi.fn();
-    render(
-      <GroupChatComposer
-        activeChannel={SAMPLE_PROJECT_CHANNEL}
-        channelDisplay={{
-          title: 'Agent 任务管理系统 · 项目群',
-          badge: null,
-          avatarMode: 'group',
-          primaryAgent: null,
-          secondaryAgent: null,
-          focusAgent: null,
-        }}
-        isTransparentAgentDm={false}
-        errorBannerMessage={null}
-        activeDraft={{ text: 'hello', doc: null, mentions: [], pendingImages: [] }}
-        pendingImages={[]}
-        isDraggingImages={false}
-        isSending={false}
-        canSendMessage
-        allMentionCandidates={[]}
-        mentionMenuOpen={false}
-        visibleMentionCandidates={[]}
-        safeMentionIndex={0}
-        editorSyncVersion={0}
-        editorRef={{ current: null }}
-        fileInputRef={{ current: null }}
-        extractImageFiles={() => []}
-        onDocChange={vi.fn()}
-        onSuggestionStateChange={vi.fn()}
-        onHighlightMention={vi.fn()}
-        onSelectMention={vi.fn()}
-        onPasteImages={vi.fn()}
-        onDropImages={vi.fn()}
-        onComposerDragOver={vi.fn()}
-        onComposerDragLeave={vi.fn()}
-        onComposerDrop={vi.fn()}
-        onFileInputChange={vi.fn()}
-        onPreviewPendingImage={vi.fn()}
-        onRemovePendingImage={vi.fn()}
-        onSend={onSend}
-      />,
-    );
+    const baseProps = {
+      activeChannel: SAMPLE_PROJECT_CHANNEL,
+      channelDisplay: {
+        title: 'Agent 任务管理系统 · 项目群',
+        badge: null,
+        avatarMode: 'group' as const,
+        primaryAgent: null,
+        secondaryAgent: null,
+        focusAgent: null,
+      },
+      members: SAMPLE_MEMBERS,
+      agentAvatarIndex: SAMPLE_AGENT_INDEX,
+      busyChannelByMember: new Map<string, string>(),
+      busyStatus: null,
+      isTransparentAgentDm: false,
+      errorBannerMessage: null,
+      activeDraft: { text: 'hello', doc: null, mentions: [], pendingImages: [] },
+      pendingImages: [],
+      isDraggingImages: false,
+      isSending: false,
+      canSendMessage: true,
+      allMentionCandidates: [],
+      mentionMenuOpen: false,
+      visibleMentionCandidates: [],
+      safeMentionIndex: 0,
+      editorSyncVersion: 0,
+      editorRef: { current: null },
+      fileInputRef: { current: null },
+      extractImageFiles: () => [],
+      onDocChange: vi.fn(),
+      onSuggestionStateChange: vi.fn(),
+      onHighlightMention: vi.fn(),
+      onSelectMention: vi.fn(),
+      onPasteImages: vi.fn(),
+      onDropImages: vi.fn(),
+      onComposerDragOver: vi.fn(),
+      onComposerDragLeave: vi.fn(),
+      onComposerDrop: vi.fn(),
+      onFileInputChange: vi.fn(),
+      onPreviewPendingImage: vi.fn(),
+      onRemovePendingImage: vi.fn(),
+      onSend,
+    };
 
+    const { rerender } = render(<GroupChatComposer {...baseProps} />);
+
+    // Idle group keeps composer top border clean (nameplate pops out only when busy).
     assert.equal(screen.queryByTestId('chat-composer-nameplate'), null);
     assert.equal(document.querySelectorAll('[data-composer-corner]').length, 0);
     assert.equal(screen.queryByRole('button', { name: '插入 @' }), null);
@@ -464,9 +448,69 @@ describe('FRIDAY v3.4.0 Desktop Track B Minimal IM Chat UI', () => {
 
     const sendBtn = screen.getByRole('button', { name: '发送消息' });
     assert.ok(sendBtn.className.includes('rounded-full'));
-    assert.ok(sendBtn.className.includes('bg-[#2563EB]'));
+    assert.ok(sendBtn.className.includes('bg-primary'));
     fireEvent.click(sendBtn);
     assert.equal(onSend.mock.calls.length, 1);
+
+    // Busy group surfaces perched nameplate + PixelBusyMatrix spinner.
+    rerender(
+      <GroupChatComposer
+        {...baseProps}
+        busyStatus={{
+          items: [
+            {
+              key: 'local:task-management:sess-eng-2',
+              taskId: 'task-management',
+              nodeId: 'local',
+              sessionId: 'sess-eng-2',
+              avatarPokemonId: 4,
+              isOwner: false,
+              displayName: '工程 2 号',
+            },
+          ],
+          label: '工程 2 号 正在输入…',
+        }}
+      />,
+    );
+    const groupNameplate = screen.getByTestId('chat-composer-nameplate');
+    assert.equal(groupNameplate.getAttribute('data-nameplate-mode'), 'group');
+    const groupTyping = within(groupNameplate).getByTestId('group-chat-typing-indicator');
+    assert.ok(groupTyping.textContent?.includes('工程 2 号 正在输入…'));
+    assert.ok(groupTyping.querySelector('[data-pixel-busy-matrix="true"]'));
+
+    // 1v1 DM always perches the agent's pixel sprite and hops with PixelBusyMatrix when busy.
+    const dmChannel: GroupChannelSummary = {
+      ...SAMPLE_PROJECT_CHANNEL,
+      id: 'dm:agent:local:eng-2__user:global',
+      kind: 'dm',
+      title: '工程 2 号',
+      projectId: undefined,
+      participants: [
+        SAMPLE_PROJECT_CHANNEL.participants[0]!,
+        SAMPLE_PROJECT_CHANNEL.participants[2]!,
+      ],
+    };
+    rerender(
+      <GroupChatComposer
+        {...baseProps}
+        activeChannel={dmChannel}
+        channelDisplay={{
+          title: '工程 2 号',
+          badge: null,
+          avatarMode: 'single',
+          primaryAgent: dmChannel.participants[1]!,
+          secondaryAgent: null,
+          focusAgent: dmChannel.participants[1]!,
+        }}
+        busyStatus={null}
+      />,
+    );
+    const dmNameplate = screen.getByTestId('chat-composer-nameplate');
+    assert.equal(dmNameplate.getAttribute('data-nameplate-mode'), 'single');
+    const dmSprite = within(dmNameplate).getByTestId('chat-composer-nameplate-sprite');
+    assert.equal(dmSprite.getAttribute('data-perch-busy'), 'true');
+    assert.ok(dmSprite.className.includes('friday-pixel-perch-busy'));
+    assert.ok(within(dmNameplate).getByTestId('group-chat-typing-indicator').querySelector('[data-pixel-busy-matrix="true"]'));
   });
 
   test('GroupChatMembersSidebar showcases Lv.xx & borderless easter-egg titles in member rows and hosts + 关联目录 inside Files tab', () => {
@@ -541,7 +585,7 @@ describe('FRIDAY v3.4.0 Desktop Track B Minimal IM Chat UI', () => {
     assert.equal(filesPanel.getAttribute('data-project-node-id'), 'peer-mac-real');
   });
 
-  test('GroupChatHeader surfaces live typing indicator in oversight (agent-to-agent) DM channels (D-P1-2)', () => {
+  test('Oversight (agent-to-agent) DM keeps GroupChatHeader clean and perches twin nameplate + PixelBusyMatrix on read-only composer banner', () => {
     const oversightChannel: GroupChannelSummary = {
       id: 'dm:agent:local:friday-high__agent:local:eng-2',
       kind: 'dm',
@@ -559,55 +603,107 @@ describe('FRIDAY v3.4.0 Desktop Track B Minimal IM Chat UI', () => {
       unreadCount: 0,
     };
 
+    const channelDisplay = {
+      title: '阿尔宙斯 ↔ 工程 2 号',
+      badge: null,
+      avatarMode: 'dual' as const,
+      primaryAgent: oversightChannel.participants[0]!,
+      secondaryAgent: oversightChannel.participants[1]!,
+      focusAgent: oversightChannel.participants[0]!,
+    };
+
     render(
-      <GroupChatHeader
-        activeChannel={oversightChannel}
-        activeChannelId={oversightChannel.id}
-        channelDisplay={{
-          title: '阿尔宙斯 ↔ 工程 2 号',
-          badge: null,
-          avatarMode: 'dual',
-          primaryAgent: oversightChannel.participants[0]!,
-          secondaryAgent: oversightChannel.participants[1]!,
-          focusAgent: oversightChannel.participants[0]!,
-        }}
-        headerSubtitle="员工协作旁观 · 只读模式"
-        busyStatus={null}
-        members={SAMPLE_MEMBERS}
-        nodes={[{ nodeId: 'peer-mac-real', nodeName: 'MacBook', reachable: true, isLocal: true, platform: 'darwin' }]}
-        agentAvatarIndex={SAMPLE_AGENT_INDEX}
-        busyChannelByMember={new Map()}
-        agentParticipants={oversightChannel.participants}
-        isProjectGroup={false}
-        isArchivedProjectGroup={false}
-        isOwnerOffline={false}
-        isGroupChannel={false}
-        isTransparentAgentDm
-        isActiveDmPinned={false}
-        membersSidebarOpen={false}
-        rightSidebarTab="members"
-        mobileChannelsOpen={false}
-        connectionStatus="connected"
-        projectGroupTarget={null}
-        primaryDmTarget={null}
-        dmPersonalContext={null}
-        isDmPersonalDirActive={false}
-        onToggleMobileChannels={vi.fn()}
-        onOpenProjectAvatarPicker={vi.fn()}
-        onRefreshMembersAndChannels={vi.fn()}
-        onToggleRepoDrawer={vi.fn()}
-        onOpenTaskFile={vi.fn()}
-        onToggleMembersSidebar={vi.fn()}
-        onToggleFilesSidebar={vi.fn()}
-        onToggleChannelPin={vi.fn()}
-        onOpenMessageTerminal={vi.fn()}
-        onResumeAutoWakeup={vi.fn()}
-        searchPanelOpen={false}
-        onToggleSearchPanel={vi.fn()}
-      />,
+      <div>
+        <GroupChatHeader
+          activeChannel={oversightChannel}
+          activeChannelId={oversightChannel.id}
+          channelDisplay={channelDisplay}
+          headerSubtitle="员工协作旁观 · 只读模式"
+          members={SAMPLE_MEMBERS}
+          nodes={[{ nodeId: 'peer-mac-real', nodeName: 'MacBook', reachable: true, isLocal: true, platform: 'darwin' }]}
+          agentAvatarIndex={SAMPLE_AGENT_INDEX}
+          busyChannelByMember={new Map()}
+          agentParticipants={oversightChannel.participants}
+          isProjectGroup={false}
+          isArchivedProjectGroup={false}
+          isOwnerOffline={false}
+          isGroupChannel={false}
+          isTransparentAgentDm
+          isActiveDmPinned={false}
+          membersSidebarOpen={false}
+          rightSidebarTab="members"
+          mobileChannelsOpen={false}
+          connectionStatus="connected"
+          projectGroupTarget={null}
+          primaryDmTarget={null}
+          dmPersonalContext={null}
+          isDmPersonalDirActive={false}
+          onToggleMobileChannels={vi.fn()}
+          onOpenProjectAvatarPicker={vi.fn()}
+          onRefreshMembersAndChannels={vi.fn()}
+          onToggleRepoDrawer={vi.fn()}
+          onOpenTaskFile={vi.fn()}
+          onToggleMembersSidebar={vi.fn()}
+          onToggleFilesSidebar={vi.fn()}
+          onToggleChannelPin={vi.fn()}
+          onOpenMessageTerminal={vi.fn()}
+          onResumeAutoWakeup={vi.fn()}
+          searchPanelOpen={false}
+          onToggleSearchPanel={vi.fn()}
+        />
+        <GroupChatComposer
+          activeChannel={oversightChannel}
+          channelDisplay={channelDisplay}
+          members={SAMPLE_MEMBERS}
+          agentAvatarIndex={SAMPLE_AGENT_INDEX}
+          busyChannelByMember={new Map()}
+          busyStatus={null}
+          isTransparentAgentDm
+          isReadOnly
+          readOnlyReason="oversight"
+          errorBannerMessage={null}
+          activeDraft={{ text: '', doc: null, mentions: [], pendingImages: [] }}
+          pendingImages={[]}
+          isDraggingImages={false}
+          isSending={false}
+          canSendMessage={false}
+          allMentionCandidates={[]}
+          mentionMenuOpen={false}
+          visibleMentionCandidates={[]}
+          safeMentionIndex={0}
+          editorSyncVersion={0}
+          editorRef={{ current: null }}
+          fileInputRef={{ current: null }}
+          extractImageFiles={() => []}
+          onDocChange={vi.fn()}
+          onSuggestionStateChange={vi.fn()}
+          onHighlightMention={vi.fn()}
+          onSelectMention={vi.fn()}
+          onPasteImages={vi.fn()}
+          onDropImages={vi.fn()}
+          onComposerDragOver={vi.fn()}
+          onComposerDragLeave={vi.fn()}
+          onComposerDrop={vi.fn()}
+          onFileInputChange={vi.fn()}
+          onPreviewPendingImage={vi.fn()}
+          onRemovePendingImage={vi.fn()}
+          onSend={vi.fn()}
+        />
+      </div>,
     );
 
-    const typing = screen.getByTestId('group-chat-typing-indicator');
-    assert.ok(typing.textContent?.includes('正在输入'));
+    // Header stays clean without live typing indicator.
+    assert.ok(screen.getByText('员工协作旁观 · 只读模式'));
+
+    // Oversight footer perches dual nameplate + busy hop + PixelBusyMatrix on top of the read-only banner.
+    const oversightFooter = screen.getByTestId('group-chat-oversight-readonly-footer');
+    const nameplate = within(oversightFooter).getByTestId('chat-composer-nameplate');
+    assert.equal(nameplate.getAttribute('data-nameplate-mode'), 'dual');
+    const sprites = within(nameplate).getAllByTestId('chat-composer-nameplate-sprite');
+    assert.equal(sprites.length, 2);
+    assert.equal(sprites[1]?.getAttribute('data-perch-busy'), 'true');
+    const typing = within(nameplate).getByTestId('group-chat-typing-indicator');
+    assert.ok(typing.textContent?.includes('正在'));
+    assert.ok(typing.querySelector('[data-pixel-busy-matrix="true"]'));
   });
 });

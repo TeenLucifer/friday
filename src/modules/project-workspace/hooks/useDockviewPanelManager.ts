@@ -258,17 +258,6 @@ export function useDockviewPanelManager({
     newSessionTriggerRef.current = newSessionTrigger;
   }, [newSessionTrigger]);
 
-  useEffect(
-    () => () => {
-      for (const disposable of dockDisposablesRef.current) {
-        disposable?.dispose?.();
-      }
-      dockDisposablesRef.current = [];
-      dockApiRef.current = null;
-    },
-    [],
-  );
-
   const formatNodeTabTitle = useCallback(
     (baseTitle: string, nodeId?: string): string => {
       const normalized = normalizePeerId(nodeId, selfPeerIdRef.current);
@@ -1026,21 +1015,14 @@ export function useDockviewPanelManager({
     openSingletonPanelRef.current = openSingletonPanel;
   }, [openSingletonPanel]);
 
-  const attachDockReady = useCallback(
-    (
-      event: DockviewReadyEvent,
-      handlers: {
-        openSessionPanel: (project: Project, session: ProjectSession, nodeId?: string, taskId?: string) => void;
-        openNewTerminal: (options?: { direction?: 'within' | 'right' | 'below' }) => void;
-      },
-    ) => {
+  const bindDockListeners = useCallback(
+    (api: DockviewApi) => {
       for (const disposable of dockDisposablesRef.current) {
         disposable?.dispose?.();
       }
       dockDisposablesRef.current = [];
-      dockApiRef.current = event.api;
 
-      const dRemove = event.api.onDidRemovePanel((panel) => {
+      const dRemove = api.onDidRemovePanel((panel) => {
         const killPanel = panelKillHandlersRef.current.get(panel.id);
         panelKillHandlersRef.current.delete(panel.id);
         const removedBound = boundSessionsRef.current.get(panel.id);
@@ -1063,12 +1045,12 @@ export function useDockviewPanelManager({
         if (panel.api?.component === 'file') {
           reconcileDuplicateFileTabTitlesRef.current();
         }
-        if ((event.api.panels?.length ?? 0) === 0) {
+        if ((api.panels?.length ?? 0) === 0) {
           notifyActiveDockPanel({ component: 'home', panelId: null, sessionId: null, nodeId: null });
         }
       });
 
-      const dActive = event.api.onDidActivePanelChange((activeEvent) => {
+      const dActive = api.onDidActivePanelChange((activeEvent) => {
         const panel = activeEvent.panel;
         if (!panel) {
           notifyActiveDockPanel({ component: 'home', panelId: null, sessionId: null, nodeId: null });
@@ -1111,6 +1093,40 @@ export function useDockviewPanelManager({
 
       if (dRemove) dockDisposablesRef.current.push(dRemove);
       if (dActive) dockDisposablesRef.current.push(dActive);
+    },
+    [canReadLocalProjectsCache],
+  );
+
+  // StrictMode-safe Dockview listener lifecycle: dockview-react retains its API instance across React 18's
+  // simulated unmount/remount without re-invoking `onReady`. Re-bind listeners on remount when the API is
+  // still alive, and only clear `dockApiRef.current` if Dockview itself has disposed the instance.
+  useEffect(() => {
+    const api = dockApiRef.current as (DockviewApi & { isDisposed?: boolean }) | null;
+    if (api && !api.isDisposed && dockDisposablesRef.current.length === 0) {
+      bindDockListeners(api);
+    }
+    return () => {
+      for (const disposable of dockDisposablesRef.current) {
+        disposable?.dispose?.();
+      }
+      dockDisposablesRef.current = [];
+      const currentApi = dockApiRef.current as (DockviewApi & { isDisposed?: boolean }) | null;
+      if (currentApi?.isDisposed) {
+        dockApiRef.current = null;
+      }
+    };
+  }, [bindDockListeners]);
+
+  const attachDockReady = useCallback(
+    (
+      event: DockviewReadyEvent,
+      handlers: {
+        openSessionPanel: (project: Project, session: ProjectSession, nodeId?: string, taskId?: string) => void;
+        openNewTerminal: (options?: { direction?: 'within' | 'right' | 'below' }) => void;
+      },
+    ) => {
+      dockApiRef.current = event.api;
+      bindDockListeners(event.api);
 
       const project = selectedProjectRef.current;
       const currentSession = selectedSessionRef.current;
@@ -1134,7 +1150,7 @@ export function useDockviewPanelManager({
         notifyActiveDockPanel('home');
       }
     },
-    [canReadLocalProjectsCache],
+    [bindDockListeners],
   );
 
   return {

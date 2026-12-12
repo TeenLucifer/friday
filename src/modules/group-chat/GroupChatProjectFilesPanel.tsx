@@ -22,8 +22,9 @@ import {
 import { useTasksSafe } from '@/modules/group-chat/chatContextMenuHelpers';
 import { getRepoDisplayLabel, resolveRepoPath } from '@/modules/tasks';
 import { api, fetchDeduplicatedGitStatus } from '@/shared/api';
+import { buildGitDecorations } from '@/shared/gitDecorations';
 import { isLocalNode, normalizePathKey, normalizePeerId } from '@/shared/nodeRouting';
-import type { GitStatusResponse, WorkbenchRepoInfo, WorkbenchTask } from '@/shared/types';
+import type { FileGitDecoration, GitStatusResponse, WorkbenchRepoInfo, WorkbenchTask } from '@/shared/types';
 
 export type ProjectFilesRootItem = {
   id: string;
@@ -82,6 +83,32 @@ const KIND_BADGE: Record<ChangedFileKind, { letter: string; className: string; t
   added: { letter: 'A', className: 'text-emerald-500', title: '已暂存新增' },
   untracked: { letter: 'U', className: 'text-emerald-500', title: '未跟踪新增' },
   deleted: { letter: 'D', className: 'text-red-500', title: '已删除' },
+};
+
+const GIT_DECORATION_STYLES: Record<
+  FileGitDecoration['status'],
+  { textClass: string; badgeClass: string; label: string }
+> = {
+  M: {
+    textClass: 'text-amber-700 dark:text-amber-300',
+    badgeClass: 'text-amber-600 dark:text-amber-400',
+    label: '已修改',
+  },
+  A: {
+    textClass: 'text-emerald-700 dark:text-emerald-400',
+    badgeClass: 'text-emerald-600 dark:text-emerald-400',
+    label: '已暂存新增',
+  },
+  U: {
+    textClass: 'text-emerald-700 dark:text-emerald-400',
+    badgeClass: 'text-emerald-600 dark:text-emerald-400',
+    label: '未跟踪新增',
+  },
+  D: {
+    textClass: 'text-red-600 dark:text-red-400',
+    badgeClass: 'text-red-500 dark:text-red-400',
+    label: '包含已删除文件',
+  },
 };
 
 function ProjectFileIcon({ name }: { name: string }) {
@@ -621,6 +648,21 @@ export const GroupChatProjectFilesPanel = memo(function GroupChatProjectFilesPan
   const activeBranchError = branchError && branchError.rootKey === activeRootKey ? branchError.message : null;
   const effectiveGitScope: GitScopeMode = gitSummary ? gitScope : 'all';
 
+  const getGitDecoration = useMemo(() => {
+    if (!activeGitStatus || !activeRoot) {
+      return () => undefined as FileGitDecoration | undefined;
+    }
+    return buildGitDecorations([
+      {
+        projectId: gitProjectId,
+        projectPath: activeRoot.path,
+        repositoryRoot: activeGitStatus.repositoryRoot || activeRoot.path,
+        status: activeGitStatus,
+        observedAt: 1,
+      },
+    ]);
+  }, [activeGitStatus, activeRoot, gitProjectId]);
+
   const handleToggleDirectory = useCallback(
     async (entry: DirectoryEntry) => {
       if (!activeRootPath || isNodeOffline) return;
@@ -825,7 +867,7 @@ export const GroupChatProjectFilesPanel = memo(function GroupChatProjectFilesPan
               event.stopPropagation();
               onInsertFileReference(filePath);
             }}
-            className="flex h-5 w-5 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+            className="flex h-5 w-5 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-[var(--surface-active)] hover:text-foreground"
           >
             <CornerUpLeft className="h-3 w-3" />
           </button>
@@ -856,14 +898,17 @@ export const GroupChatProjectFilesPanel = memo(function GroupChatProjectFilesPan
         const children = childrenByDirKey[entryKey]
           ? sortDirectoryEntries(childrenByDirKey[entryKey], sortMode)
           : [];
+        const gitDec = getGitDecoration(entry.path, true);
+        const gitStyle = gitDec ? GIT_DECORATION_STYLES[gitDec.status] : null;
         return (
           <div key={entry.path}>
             <div
               data-testid="chat-file-row"
               data-file-type="directory"
               data-file-path={entry.path}
+              data-git-status={gitDec?.status}
               style={{ paddingLeft: `${8 + depth * 12}px` }}
-              className="group/file relative flex items-center gap-1 rounded-md py-1 pr-1.5 transition-colors hover:bg-accent/60"
+              className="group/file relative flex items-center gap-1 rounded-lg py-1 pr-1.5 transition-colors hover:bg-[var(--surface-hover)]"
             >
               <button
                 type="button"
@@ -878,8 +923,23 @@ export const GroupChatProjectFilesPanel = memo(function GroupChatProjectFilesPan
                 ) : (
                   <ChevronRight className="h-3 w-3 shrink-0 text-muted-foreground/75" />
                 )}
-                <Folder className="h-3.5 w-3.5 shrink-0 text-muted-foreground/85" />
-                <span className="truncate text-xs text-foreground/90">{entry.name}</span>
+                <Folder
+                  className={`h-3.5 w-3.5 shrink-0 ${gitStyle ? gitStyle.badgeClass : 'text-muted-foreground/85'}`}
+                />
+                <span
+                  className={`min-w-0 flex-1 truncate text-xs ${gitStyle ? gitStyle.textClass : 'text-foreground/90'}`}
+                >
+                  {entry.name}
+                </span>
+                {gitDec && gitStyle && (
+                  <span
+                    data-testid="chat-file-git-badge"
+                    title={gitStyle.label}
+                    className={`shrink-0 font-mono text-[10px] font-semibold transition-opacity group-hover/file:opacity-0 group-focus-within/file:opacity-0 ${gitStyle.badgeClass}`}
+                  >
+                    ●
+                  </span>
+                )}
               </button>
               {renderFileActionIcons(entry.path)}
             </div>
@@ -889,14 +949,17 @@ export const GroupChatProjectFilesPanel = memo(function GroupChatProjectFilesPan
       }
 
       const relativeTime = formatCompactRelativeTime(entry.modified);
+      const gitDec = getGitDecoration(entry.path, false);
+      const gitStyle = gitDec ? GIT_DECORATION_STYLES[gitDec.status] : null;
       return (
         <div
           key={entry.path}
           data-testid="chat-file-row"
           data-file-type="file"
           data-file-path={entry.path}
+          data-git-status={gitDec?.status}
           style={{ paddingLeft: `${8 + depth * 12}px` }}
-          className="group/file relative flex items-center gap-1.5 rounded-md py-1 pr-1.5 transition-colors hover:bg-accent/60"
+          className="group/file relative flex items-center gap-1.5 rounded-lg py-1 pr-1.5 transition-colors hover:bg-[var(--surface-hover)]"
         >
           <button
             type="button"
@@ -905,13 +968,26 @@ export const GroupChatProjectFilesPanel = memo(function GroupChatProjectFilesPan
             className="flex min-w-0 flex-1 items-center gap-1.5 text-left focus:outline-none"
           >
             <ProjectFileIcon name={entry.name} />
-            <span className="min-w-0 flex-1 truncate text-xs text-foreground/95">{entry.name}</span>
+            <span
+              className={`min-w-0 flex-1 truncate text-xs ${gitStyle ? gitStyle.textClass : 'text-foreground/95'}`}
+            >
+              {entry.name}
+            </span>
             {relativeTime && (
               <span
                 data-testid="chat-file-mtime"
                 className="shrink-0 text-[10px] tabular-nums text-muted-foreground/60 transition-opacity group-hover/file:opacity-0 group-focus-within/file:opacity-0"
               >
                 {relativeTime}
+              </span>
+            )}
+            {gitDec && gitStyle && (
+              <span
+                data-testid="chat-file-git-badge"
+                title={gitStyle.label}
+                className={`shrink-0 font-mono text-[10px] font-semibold transition-opacity group-hover/file:opacity-0 group-focus-within/file:opacity-0 ${gitStyle.badgeClass}`}
+              >
+                {gitDec.status}
               </span>
             )}
           </button>
@@ -949,7 +1025,7 @@ export const GroupChatProjectFilesPanel = memo(function GroupChatProjectFilesPan
       className="flex min-h-0 flex-1 flex-col"
     >
       {/* Row 2: frameless light toolbar — root switcher + pure-text sort + frameless light search */}
-      <div className="shrink-0 space-y-1.5 border-b border-border/50 px-2.5 py-2">
+      <div className="shrink-0 space-y-1.5 border-b border-[var(--surface-hairline)] px-2.5 py-2">
         <div className="flex items-center justify-between gap-2">
           <div ref={rootMenuRef} className="relative min-w-0">
             {roots.length > 1 ? (
@@ -971,7 +1047,7 @@ export const GroupChatProjectFilesPanel = memo(function GroupChatProjectFilesPan
                     data-testid="chat-files-root-menu"
                     role="listbox"
                     aria-label="切换目录"
-                    className="absolute left-0 top-full z-30 mt-1 min-w-[168px] max-w-[240px] rounded-md border border-border/80 bg-popover/95 py-1 shadow-lg backdrop-blur-md"
+                    className="absolute left-0 top-full z-30 mt-1 min-w-[168px] max-w-[240px] rounded-xl border border-[var(--surface-hairline)] bg-[var(--surface-sidebar)] p-1 shadow-xl"
                   >
                     {roots.map((root) => {
                       const isSelected = `${root.nodeId}::${normalizePathKey(root.path)}` === activeRootKey;
@@ -984,8 +1060,8 @@ export const GroupChatProjectFilesPanel = memo(function GroupChatProjectFilesPan
                           data-testid={`chat-files-root-option-${root.id}`}
                           title={root.path}
                           onClick={() => handleSelectRoot(root)}
-                          className={`flex w-full items-center justify-between gap-2 px-2.5 py-1.5 text-left text-xs transition-colors hover:bg-accent/70 ${
-                            isSelected ? 'font-medium text-primary' : 'text-foreground/90'
+                          className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors hover:bg-[var(--surface-hover)] ${
+                            isSelected ? 'bg-[var(--surface-active)] font-medium text-primary' : 'text-foreground/90'
                           }`}
                         >
                           <span className="truncate">{root.label}</span>
@@ -1041,7 +1117,7 @@ export const GroupChatProjectFilesPanel = memo(function GroupChatProjectFilesPan
           </div>
         </div>
 
-        <div className="flex h-7 items-center gap-1.5 rounded-md bg-muted/45 px-2">
+        <div className="flex h-7 items-center gap-1.5 rounded-full bg-[var(--surface-bubble)] px-2.5">
           <Search className="h-3 w-3 shrink-0 text-muted-foreground/70" />
           <input
             type="text"
@@ -1069,7 +1145,7 @@ export const GroupChatProjectFilesPanel = memo(function GroupChatProjectFilesPan
       {gitSummary && (
         <div
           data-testid="chat-files-git-strip"
-          className="shrink-0 border-b border-border/45 px-2.5 py-1.5"
+          className="shrink-0 border-b border-[var(--surface-hairline)] px-2.5 py-1.5"
         >
           <div className="flex items-center justify-between gap-2 text-[11px]">
             <label className="inline-flex min-w-0 flex-1 items-center gap-1 font-mono text-muted-foreground">
@@ -1189,8 +1265,8 @@ export const GroupChatProjectFilesPanel = memo(function GroupChatProjectFilesPan
                     data-testid="chat-file-row"
                     data-file-type="file"
                     data-file-path={absPath}
-                    className={`group/file relative flex items-center gap-1.5 rounded-md px-2 py-1 transition-colors ${
-                      isDeleted ? 'opacity-65' : 'hover:bg-accent/60'
+                    className={`group/file relative flex items-center gap-1.5 rounded-lg px-2 py-1 transition-colors ${
+                      isDeleted ? 'opacity-65' : 'hover:bg-[var(--surface-hover)]'
                     }`}
                   >
                     <button
@@ -1242,19 +1318,23 @@ export const GroupChatProjectFilesPanel = memo(function GroupChatProjectFilesPan
           ) : (
             <div className="space-y-0.5">
               {searchFilteredEntries.map((entry) => {
-                const relativeTime = entry.type === 'file' ? formatCompactRelativeTime(entry.modified) : null;
+                const isDir = entry.type === 'directory';
+                const relativeTime = !isDir ? formatCompactRelativeTime(entry.modified) : null;
+                const gitDec = getGitDecoration(entry.path, isDir);
+                const gitStyle = gitDec ? GIT_DECORATION_STYLES[gitDec.status] : null;
                 return (
                   <div
                     key={entry.path}
                     data-testid="chat-file-row"
                     data-file-type={entry.type}
                     data-file-path={entry.path}
-                    className="group/file relative flex items-center gap-1.5 rounded-md px-2 py-1 transition-colors hover:bg-accent/60"
+                    data-git-status={gitDec?.status}
+                    className="group/file relative flex items-center gap-1.5 rounded-lg px-2 py-1 transition-colors hover:bg-[var(--surface-hover)]"
                   >
                     <button
                       type="button"
                       onClick={() => {
-                        if (entry.type === 'directory') {
+                        if (isDir) {
                           void handleToggleDirectory(entry);
                         } else {
                           handleOpenFile(entry.path);
@@ -1263,12 +1343,16 @@ export const GroupChatProjectFilesPanel = memo(function GroupChatProjectFilesPan
                       title={entry.path}
                       className="flex min-w-0 flex-1 items-center gap-1.5 text-left focus:outline-none"
                     >
-                      {entry.type === 'directory' ? (
-                        <Folder className="h-3.5 w-3.5 shrink-0 text-muted-foreground/85" />
+                      {isDir ? (
+                        <Folder
+                          className={`h-3.5 w-3.5 shrink-0 ${gitStyle ? gitStyle.badgeClass : 'text-muted-foreground/85'}`}
+                        />
                       ) : (
                         <ProjectFileIcon name={entry.name} />
                       )}
-                      <span className="min-w-0 flex-1 truncate text-xs text-foreground/95">
+                      <span
+                        className={`min-w-0 flex-1 truncate text-xs ${gitStyle ? gitStyle.textClass : 'text-foreground/95'}`}
+                      >
                         {entry.name}
                       </span>
                       {relativeTime && (
@@ -1277,6 +1361,15 @@ export const GroupChatProjectFilesPanel = memo(function GroupChatProjectFilesPan
                           className="shrink-0 text-[10px] tabular-nums text-muted-foreground/60 transition-opacity group-hover/file:opacity-0 group-focus-within/file:opacity-0"
                         >
                           {relativeTime}
+                        </span>
+                      )}
+                      {gitDec && gitStyle && (
+                        <span
+                          data-testid="chat-file-git-badge"
+                          title={gitStyle.label}
+                          className={`shrink-0 font-mono text-[10px] font-semibold transition-opacity group-hover/file:opacity-0 group-focus-within/file:opacity-0 ${gitStyle.badgeClass}`}
+                        >
+                          {isDir ? '●' : gitDec.status}
                         </span>
                       )}
                     </button>
@@ -1311,7 +1404,7 @@ export const GroupChatProjectFilesPanel = memo(function GroupChatProjectFilesPan
                 data-testid="chat-files-create-readme-btn"
                 disabled={isCreatingReadme}
                 onClick={() => void handleCreateMissingReadme()}
-                className="mt-1 flex w-full items-center gap-1.5 rounded-md px-2 py-1 text-left text-[11px] text-muted-foreground transition-colors hover:bg-accent/60 hover:text-primary disabled:opacity-50"
+                className="mt-1 flex w-full items-center gap-1.5 rounded-lg px-2 py-1 text-left text-[11px] text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-primary disabled:opacity-50"
               >
                 <FilePlus2 className="h-3.5 w-3.5 shrink-0" />
                 <span>{isCreatingReadme ? '正在创建 README.md…' : '新建 README.md'}</span>

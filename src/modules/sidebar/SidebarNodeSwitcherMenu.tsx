@@ -114,7 +114,7 @@ export default function SidebarNodeSwitcherMenu({ variant = 'default' }: Sidebar
           title={`FRIDAY · ${formatNodeTooltip(resolvedActiveNode)}`}
           onClick={() => setMenuOpen((prev) => !prev)}
           className={`relative flex h-10 w-full shrink-0 items-center justify-center transition-colors ${
-            menuOpen ? 'bg-accent/75' : 'hover:bg-accent/60'
+            menuOpen ? 'bg-[var(--surface-active)]' : 'hover:bg-[var(--surface-hover)]'
           }`}
         >
           <PixelPokeBallBrandMark variant="color" className="h-[22px] w-[22px] shrink-0" />
@@ -135,10 +135,10 @@ export default function SidebarNodeSwitcherMenu({ variant = 'default' }: Sidebar
           aria-label={`切换机器：${activeCompactLabel}`}
           title={formatNodeTooltip(resolvedActiveNode)}
           onClick={() => setMenuOpen((prev) => !prev)}
-          className={`relative flex h-8 w-8 items-center justify-center rounded-md border transition-colors ${
+          className={`relative flex h-8 w-8 items-center justify-center rounded-lg transition-colors ${
             menuOpen
-              ? 'border-primary/50 bg-primary/15 text-foreground'
-              : 'border-border/60 bg-card/70 text-muted-foreground hover:border-border hover:bg-accent/70 hover:text-foreground'
+              ? 'bg-[var(--surface-active)] text-foreground'
+              : 'bg-[var(--surface-bubble)] text-muted-foreground hover:bg-[var(--surface-hover)] hover:text-foreground'
           }`}
         >
           <PixelPokeBallIcon className="h-[18px] w-[18px] shrink-0" />
@@ -158,10 +158,10 @@ export default function SidebarNodeSwitcherMenu({ variant = 'default' }: Sidebar
           aria-label={`切换机器：${activeCompactLabel}`}
           title={formatNodeTooltip(resolvedActiveNode)}
           onClick={() => setMenuOpen((prev) => !prev)}
-          className={`inline-flex h-6 items-center gap-1.5 rounded-md border px-2 text-[11px] font-medium transition-colors ${
+          className={`inline-flex h-6 items-center gap-1.5 rounded-full px-2.5 text-[11px] font-medium transition-colors ${
             menuOpen
-              ? 'border-primary/50 bg-primary/15 text-foreground'
-              : 'border-border/70 bg-card/80 text-muted-foreground hover:border-border hover:bg-accent/70 hover:text-foreground'
+              ? 'bg-[var(--surface-active)] text-foreground'
+              : 'bg-[var(--surface-bubble)] text-muted-foreground hover:bg-[var(--surface-hover)] hover:text-foreground'
           }`}
         >
           <PixelPokeBallIcon className="h-3.5 w-3.5 shrink-0" />
@@ -188,10 +188,10 @@ export default function SidebarNodeSwitcherMenu({ variant = 'default' }: Sidebar
           aria-label="选择工作机器"
           className={
             isRailBrand
-              ? 'absolute left-[calc(100%+6px)] top-1 z-50 w-56 overflow-hidden rounded-lg border border-border/75 bg-popover/95 p-1 shadow-xl backdrop-blur-md'
+              ? 'absolute left-[calc(100%+6px)] top-1 z-50 w-56 overflow-hidden rounded-xl border border-[var(--surface-hairline)] bg-[var(--surface-sidebar)] p-1.5 shadow-2xl'
               : isRail
-                ? 'absolute bottom-0 left-full z-50 ml-1.5 w-56 overflow-hidden rounded-lg border border-border/75 bg-popover/95 p-1 shadow-xl backdrop-blur-md'
-                : 'absolute right-0 top-full z-40 mt-1.5 w-56 overflow-hidden rounded-lg border border-border/75 bg-popover/95 p-1 shadow-xl backdrop-blur-md'
+                ? 'absolute bottom-0 left-full z-50 ml-1.5 w-56 overflow-hidden rounded-xl border border-[var(--surface-hairline)] bg-[var(--surface-sidebar)] p-1.5 shadow-2xl'
+                : 'absolute right-0 top-full z-40 mt-1.5 w-56 overflow-hidden rounded-xl border border-[var(--surface-hairline)] bg-[var(--surface-sidebar)] p-1.5 shadow-2xl'
           }
         >
           <div className="space-y-0.5">
@@ -210,8 +210,8 @@ export default function SidebarNodeSwitcherMenu({ variant = 'default' }: Sidebar
                   }}
                   className={`flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs transition-colors ${
                     isActive
-                      ? 'bg-primary/15 font-medium text-foreground'
-                      : 'text-foreground/85 hover:bg-accent/70'
+                      ? 'bg-[var(--surface-active)] font-medium text-foreground'
+                      : 'text-foreground/85 hover:bg-[var(--surface-hover)]'
                   }`}
                 >
                   <PixelPokeBallIcon className="h-3.5 w-3.5 shrink-0" />
@@ -222,12 +222,12 @@ export default function SidebarNodeSwitcherMenu({ variant = 'default' }: Sidebar
                   />
                   <span className="min-w-0 flex-1 truncate">{node.displayName}</span>
                   {node.isLocal && (
-                    <span className="shrink-0 rounded bg-muted px-1 py-0.5 text-[9px] font-normal text-muted-foreground">
+                    <span className="shrink-0 rounded-md bg-[var(--surface-bubble)] px-1.5 py-0.5 text-[9px] font-normal text-muted-foreground">
                       本机
                     </span>
                   )}
                   {!node.isLocal && node.status !== 'online' && (
-                    <span className="shrink-0 rounded bg-muted px-1 py-0.5 text-[9px] font-normal text-muted-foreground">
+                    <span className="shrink-0 rounded-md bg-[var(--surface-bubble)] px-1.5 py-0.5 text-[9px] font-normal text-muted-foreground">
                       离线
                     </span>
                   )}
@@ -237,7 +237,7 @@ export default function SidebarNodeSwitcherMenu({ variant = 'default' }: Sidebar
             })}
           </div>
 
-          <div className="mt-1 border-t border-border/60 pt-1">
+          <div className="mt-1 border-t border-[var(--surface-hairline)] pt-1">
             <button
               type="button"
               role="menuitem"
@@ -245,7 +245,7 @@ export default function SidebarNodeSwitcherMenu({ variant = 'default' }: Sidebar
                 setMenuOpen(false);
                 setNodeModalOpen(true);
               }}
-              className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs text-muted-foreground transition-colors hover:bg-accent/70 hover:text-foreground"
+              className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground"
             >
               <Server className="h-3.5 w-3.5 shrink-0" />
               <span>管理远程机器…</span>

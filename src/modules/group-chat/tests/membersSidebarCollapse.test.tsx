@@ -157,29 +157,29 @@ afterEach(() => {
   window.localStorage.removeItem(GROUP_CHAT_MEMBERS_COLLAPSED_STORAGE_KEY);
 });
 
-test('GroupChatPanel toggles right members sidebar via header icon & sidebar close button and persists in localStorage', () => {
+test('GroupChatPanel toggles right unified sidebar via single ⋯ button & sidebar close button and persists in localStorage', () => {
   const { unmount } = render(<GroupChatPanel isActive />);
 
-  // 1. Expanded by default on group channels: header members toggle is active (`aria-pressed="true"`) and sidebar has close button.
+  // 1. Expanded by default on group channels: single `⋯` toggle is active (`aria-pressed="true"`) and sidebar has close button.
   assert.ok(screen.getByTestId('group-chat-members-sidebar'));
   const collapseBtn = screen.getByTestId('group-chat-members-sidebar-collapse');
-  assert.equal(collapseBtn.getAttribute('title'), '收起群成员');
-  const headerToggle = screen.getByTestId('group-chat-toggle-members-sidebar');
+  assert.equal(collapseBtn.getAttribute('title'), '收起侧栏 (Esc)');
+  const headerToggle = screen.getByTestId('chat-header-more-menu-trigger');
   assert.equal(headerToggle.getAttribute('aria-pressed'), 'true');
 
-  // 2. Clicking close button collapses right members sidebar, persists to localStorage, and sets header toggle inactive.
+  // 2. Clicking close button collapses right sidebar, persists to localStorage, and sets header toggle inactive.
   fireEvent.click(collapseBtn);
   assert.equal(screen.queryByTestId('group-chat-members-sidebar'), null);
   assert.equal(screen.queryByTestId('group-chat-members-sidebar-collapse'), null);
-  assert.equal(screen.getByTestId('group-chat-toggle-members-sidebar').getAttribute('aria-pressed'), 'false');
-  assert.equal(screen.getByTestId('group-chat-toggle-members-sidebar').getAttribute('title'), '展开群成员');
+  assert.equal(screen.getByTestId('chat-header-more-menu-trigger').getAttribute('aria-pressed'), 'false');
+  assert.equal(screen.getByTestId('chat-header-more-menu-trigger').getAttribute('title'), '展开右侧栏');
   assert.equal(window.localStorage.getItem(GROUP_CHAT_MEMBERS_COLLAPSED_STORAGE_KEY), 'true');
 
-  // 3. Clicking header toggle expands right members sidebar and clears persisted flag.
-  fireEvent.click(screen.getByTestId('group-chat-toggle-members-sidebar'));
+  // 3. Clicking `⋯` expands right sidebar and clears persisted flag.
+  fireEvent.click(screen.getByTestId('chat-header-more-menu-trigger'));
   assert.ok(screen.getByTestId('group-chat-members-sidebar'));
   assert.ok(screen.getByTestId('group-chat-members-sidebar-collapse'));
-  assert.equal(screen.getByTestId('group-chat-toggle-members-sidebar').getAttribute('aria-pressed'), 'true');
+  assert.equal(screen.getByTestId('chat-header-more-menu-trigger').getAttribute('aria-pressed'), 'true');
   assert.equal(window.localStorage.getItem(GROUP_CHAT_MEMBERS_COLLAPSED_STORAGE_KEY), null);
 
   // 4. Remounting with persisted collapsed flag starts collapsed.
@@ -188,14 +188,20 @@ test('GroupChatPanel toggles right members sidebar via header icon & sidebar clo
   unmount();
   render(<GroupChatPanel isActive />);
   assert.equal(screen.queryByTestId('group-chat-members-sidebar'), null);
-  assert.equal(screen.getByTestId('group-chat-toggle-members-sidebar').getAttribute('aria-pressed'), 'false');
+  assert.equal(screen.getByTestId('chat-header-more-menu-trigger').getAttribute('aria-pressed'), 'false');
 });
 
-test('GroupChatPanel hides members sidebar and toggle buttons on DM channels', () => {
+test('GroupChatPanel starts right sidebar closed on DM channels and opens 详情 | 搜索 via ⋯ button', () => {
   currentActiveChannel = DM_CHANNEL;
   render(<GroupChatPanel isActive />);
 
   assert.equal(screen.queryByTestId('group-chat-toggle-members-sidebar'), null);
   assert.equal(screen.queryByTestId('group-chat-members-sidebar'), null);
   assert.equal(screen.queryByTestId('group-chat-members-sidebar-collapse'), null);
+
+  // Clicking single `⋯` button opens unified DM sidebar with 详情 | 搜索 tabs.
+  fireEvent.click(screen.getByTestId('chat-header-more-menu-trigger'));
+  assert.ok(screen.getByTestId('group-chat-members-sidebar'));
+  assert.equal(screen.getByTestId('group-chat-right-tab-info').getAttribute('aria-selected'), 'true');
+  assert.ok(screen.getByTestId('group-chat-right-tab-search'));
 });
