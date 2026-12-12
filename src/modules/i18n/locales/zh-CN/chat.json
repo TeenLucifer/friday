@@ -5,6 +5,7 @@
       "copy": "复制",
       "paste": "粘贴",
       "selectAll": "全选",
+      "clear": "清屏",
       "pasteHint": "浏览器限制读取剪贴板，请按 {{shortcut}} 粘贴。"
     },
     "selectProject": {

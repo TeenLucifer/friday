@@ -20,7 +20,6 @@ import {
   buildProjectContextMenuItems,
   openProjectGroupChatChannel,
   ProjectActionConfirmModal,
-  resolveProjectReadmePath,
   type ProjectContextTarget,
   type ProjectPendingConfirmAction,
 } from '@/modules/tasks/projectContextMenu';
@@ -38,6 +37,7 @@ import {
   type ProjectBoardStatus,
   type TaskAgentRecord,
 } from '@/modules/tasks/utils/taskBoardApi';
+import { subscribeAgentsSnapshot } from '@/shared/api';
 import { useBusySessionIdSet } from '@/shared/context/SessionProtectionContext';
 import { matchesAnyFuzzyField } from '@/shared/fuzzySearch';
 import {
@@ -128,7 +128,7 @@ function ProjectCapsuleCard({
   onSelectTaskOnly,
   onCardContextMenu,
 }: ProjectCapsuleCardProps) {
-  const { isNodeOffline: checkPeerOffline } = useNodes();
+  const { selfPeerId, isNodeOffline: checkPeerOffline } = useNodes();
   const doneSubtasks = subtasks.filter((child) => normalizeBoardTaskStatus(child.status) === 'done').length;
   const activeMembers = (task.members ?? []).filter((member) => !member.unboundAt);
   const assigneeAgent = task.assigneeAgentId
@@ -138,20 +138,20 @@ function ProjectCapsuleCard({
   const statusMeta = PROJECT_STATUS_META[effectiveStatus] ?? PROJECT_STATUS_META.in_progress;
 
   const busyIds = new Set<string>();
-  const isLocalTask = isLocalNode(taskNodeId);
+  const isLocalTask = isLocalNode(taskNodeId, selfPeerId);
   if (!isNodeOffline) {
     for (const session of task.sessions) {
       if (isLocalTask && busySessionIds.has(session.id)) busyIds.add(session.id);
     }
     for (const member of activeMembers) {
-      const memberAgent = member.agent ?? lookupAgent(member.agentId, member.agentNodeId || taskNodeId);
-      const memberIsLocal = isLocalNode(member.agentNodeId || memberAgent?.nodeId || taskNodeId);
+      const memberAgent = lookupAgent(member.agentId, member.agentNodeId || taskNodeId) ?? member.agent;
+      const memberIsLocal = isLocalNode(member.agentNodeId || memberAgent?.nodeId || taskNodeId, selfPeerId);
       if ((memberIsLocal && memberAgent?.sessionId && busySessionIds.has(memberAgent.sessionId)) || memberAgent?.busy) {
         busyIds.add(memberAgent?.sessionId || `${member.agentNodeId}:${member.agentId}`);
       }
     }
     if (assigneeAgent) {
-      const assigneeIsLocal = isLocalNode(assigneeAgent.nodeId || taskNodeId);
+      const assigneeIsLocal = isLocalNode(assigneeAgent.nodeId || taskNodeId, selfPeerId);
       if ((assigneeIsLocal && assigneeAgent.sessionId && busySessionIds.has(assigneeAgent.sessionId)) || assigneeAgent.busy) {
         busyIds.add(assigneeAgent.sessionId || `${assigneeAgent.nodeId}:${assigneeAgent.id}`);
       }
@@ -161,7 +161,7 @@ function ProjectCapsuleCard({
         if (isLocalTask && busySessionIds.has(session.id)) busyIds.add(session.id);
       }
       const childAgent = child.assigneeAgentId ? lookupAgent(child.assigneeAgentId, child.assigneeNodeId || taskNodeId) : undefined;
-      const childIsLocal = isLocalNode(childAgent?.nodeId || taskNodeId);
+      const childIsLocal = isLocalNode(childAgent?.nodeId || taskNodeId, selfPeerId);
       if ((childIsLocal && childAgent?.sessionId && busySessionIds.has(childAgent.sessionId)) || childAgent?.busy) {
         busyIds.add(childAgent?.sessionId || `${childAgent?.nodeId ?? taskNodeId}:${child.assigneeAgentId}`);
       }
@@ -229,14 +229,14 @@ function ProjectCapsuleCard({
               className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5"
             >
               {activeMembers.slice(0, MAX_CARD_MEMBER_AVATARS).map((member) => {
-                const agent = member.agent ?? lookupAgent(member.agentId, member.agentNodeId || taskNodeId);
+                const agent = lookupAgent(member.agentId, member.agentNodeId || taskNodeId) ?? member.agent;
                 const memberName = agent?.name ?? member.agentId;
                 const isPm = member.memberRole.toLowerCase() === 'pm';
                 const memberSessionId = agent?.sessionId ?? null;
                 const memberNodeId = member.agentNodeId || agent?.nodeId || taskNodeId;
                 const memberOffline = isNodeOffline || checkPeerOffline(memberNodeId);
                 const canOpenTerminal = Boolean(memberSessionId) && !memberOffline;
-                const memberIsLocal = isLocalNode(memberNodeId);
+                const memberIsLocal = isLocalNode(memberNodeId, selfPeerId);
                 const memberStatus: ParticipantLiveStatus | null = memberOffline
                   ? 'offline'
                   : (memberIsLocal && memberSessionId && busySessionIds.has(memberSessionId)) || agent?.busy
@@ -320,7 +320,7 @@ function ProjectCapsuleCard({
                 const assigneeNodeId = assigneeAgent.nodeId || taskNodeId;
                 const assigneeOffline = isNodeOffline || checkPeerOffline(assigneeNodeId);
                 const canOpenTerminal = Boolean(assigneeSessionId) && !assigneeOffline;
-                const assigneeIsLocal = isLocalNode(assigneeNodeId);
+                const assigneeIsLocal = isLocalNode(assigneeNodeId, selfPeerId);
                 const assigneeStatus: ParticipantLiveStatus | null = assigneeOffline
                   ? 'offline'
                   : (assigneeIsLocal && assigneeSessionId && busySessionIds.has(assigneeSessionId)) || assigneeAgent.busy
@@ -518,6 +518,16 @@ export default function KanbanBoard({
       cancelled = true;
     };
   }, [activeNodeId, pairedNodeKey]);
+
+  // Keep KanbanBoard's agent lookup synced in 0ms with live AgentsContext snapshots (busy -> idle, sync_delta, etc.).
+  useEffect(() => {
+    if (typeof subscribeAgentsSnapshot !== 'function') return undefined;
+    return subscribeAgentsSnapshot((liveAgents) => {
+      if (Array.isArray(liveAgents) && liveAgents.length > 0) {
+        setAvailableAgents(liveAgents as unknown as TaskAgentRecord[]);
+      }
+    });
+  }, []);
 
   const effectiveQuery = externalSearchQuery !== undefined ? externalSearchQuery : queryText;
 
@@ -789,7 +799,7 @@ export default function KanbanBoard({
       }
       for (const member of task.members ?? []) {
         if (member.unboundAt) continue;
-        const memberAgent = member.agent ?? lookupAgent(member.agentId, member.agentNodeId || taskNode);
+        const memberAgent = lookupAgent(member.agentId, member.agentNodeId || taskNode) ?? member.agent;
         const memberIsLocal = isLocalNode(member.agentNodeId || memberAgent?.nodeId || taskNode, selfPeerId);
         if ((memberIsLocal && memberAgent?.sessionId && busySessionIds.has(memberAgent.sessionId)) || memberAgent?.busy) {
           busyKeys.add(memberAgent?.sessionId || `${member.agentNodeId}:${member.agentId}`);
@@ -879,11 +889,20 @@ export default function KanbanBoard({
       isRemoteNode(targetNode, selfPeerId)
       && ((nodeInfo && !isNodeOnline(nodeInfo)) || Boolean(snap?.isOffline));
 
+    const hasCachedGroupChat = Boolean(
+      (groupChat?.channels ?? []).some(
+        (ch) =>
+          ch.projectId === target.task.id
+          && normalizePeerId(ch.projectNodeId, selfPeerId) === targetNode,
+      ),
+    );
+
     return buildProjectContextMenuItems(target, {
       isNodeOffline,
       canOpenGroupChat: Boolean(groupChat),
+      hasCachedGroupChat,
       onOpenGroupChat: async (task, nodeId) => {
-        await openProjectGroupChatChannel(groupChat, task.id, nodeId);
+        await openProjectGroupChatChannel(groupChat, task.id, nodeId, { isNodeOffline });
       },
       onOpenDetail: (task, nodeId) => {
         const normalized = normalizePeerId(nodeId, selfPeerId);
@@ -902,11 +921,6 @@ export default function KanbanBoard({
           path: task.taskDir,
           ...(isRemoteNode(nodeId, selfPeerId) ? { nodeId } : {}),
         });
-      },
-      onOpenReadme: (task, nodeId) => {
-        const readmePath = resolveProjectReadmePath(task);
-        if (!readmePath) return;
-        workspaceActions.openTaskFile(readmePath, nodeId);
       },
       onEditProject: (task, nodeId) => {
         setDrawerTarget(null);

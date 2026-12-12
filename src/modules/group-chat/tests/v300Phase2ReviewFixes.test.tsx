@@ -862,8 +862,10 @@ describe('v3.0.0 Phase 2 Code Review regression fixes (group-chat)', () => {
     });
     const menu = screen.getByTestId('chat-channel-context-menu');
     const detailBtn = within(menu).getByText('打开项目详情（离线只读）').closest('button') as HTMLButtonElement;
-    const badgeBtn = within(menu).getByText('修改群徽章（节点离线）').closest('button') as HTMLButtonElement;
+    const dirBtn = within(menu).getByText('打开项目目录（节点离线）').closest('button') as HTMLButtonElement;
     assert.equal(detailBtn.disabled, false);
-    assert.equal(badgeBtn.disabled, true);
+    assert.equal(dirBtn.disabled, true);
+    assert.equal(within(menu).queryByText(/修改群徽章/), null);
+    assert.equal(within(menu).queryByText(/归档项目/), null);
   });
 });

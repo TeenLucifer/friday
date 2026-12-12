@@ -1,5 +1,6 @@
 import type { IDisposable, Terminal } from '@xterm/xterm';
 
+import { i18n } from '@/modules/i18n';
 import { copyTextToClipboard } from '@/shared/utils';
 import type { MobileTerminalSelectionManager } from '@/shared/types';
 
@@ -205,8 +206,14 @@ class ShellMobileSelectionCore implements MobileTerminalSelectionManager {
     menu.style.userSelect = 'none';
 
     const items: ContextMenuItem[] = [
-      { label: 'Copy', action: () => this.copySelection() },
-      { label: 'Select All', action: () => this.selectAllText() },
+      {
+        label: i18n.t('chat:shell.contextMenu.copy', { defaultValue: '复制' }),
+        action: () => this.copySelection(),
+      },
+      {
+        label: i18n.t('chat:shell.contextMenu.selectAll', { defaultValue: '全选' }),
+        action: () => this.selectAllText(),
+      },
     ];
 
     for (const item of items) {

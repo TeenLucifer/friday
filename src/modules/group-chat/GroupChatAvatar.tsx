@@ -290,7 +290,7 @@ const SIZE_CLASSES: Record<
   sm: { box: 'h-6 w-6', text: 'text-[10px]', dot: 'h-2 w-2', spinnerBox: 'h-3 w-3', spinnerIcon: 'h-2 w-2' },
   md: { box: 'h-7 w-7', text: 'text-[11px]', dot: 'h-2 w-2', spinnerBox: 'h-3.5 w-3.5', spinnerIcon: 'h-2.5 w-2.5' },
   lg: { box: 'h-8 w-8', text: 'text-xs', dot: 'h-2.5 w-2.5', spinnerBox: 'h-3.5 w-3.5', spinnerIcon: 'h-2.5 w-2.5' },
-  xl: { box: 'h-9 w-9', text: 'text-xs', dot: 'h-2.5 w-2.5', spinnerBox: 'h-4 w-4', spinnerIcon: 'h-3 w-3' },
+  xl: { box: 'h-9 w-9', text: 'text-xs', dot: 'h-2 w-2', spinnerBox: 'h-3.5 w-3.5', spinnerIcon: 'h-2.5 w-2.5' },
 };
 
 /** Boss (`user`) frameless avatar displaying `/avatars/user-pikachu.jpg` with graceful Poké Ball SVG fallback. */
@@ -1027,6 +1027,8 @@ function GroupMosaicAvatar({
         ? 'h-[26px] w-[26px]'
         : dims.box;
   const dimmedClass = dimmed ? 'opacity-65 grayscale' : '';
+  const mosaicRadiusClass = size === 'xs' || size === 'sm' ? 'rounded-[6px]' : 'rounded-lg';
+  const pokemonTileScaleClass = tiles.length === 1 ? 'scale-[1.18]' : 'scale-[1.28]';
 
   const renderTile = (tile: GroupMosaicTile, tileBoxClass: string) => (
     <span
@@ -1042,7 +1044,7 @@ function GroupMosaicAvatar({
         style={tile.isPokemon ? { imageRendering: 'pixelated' } : undefined}
         className={
           tile.isPokemon
-            ? 'h-full w-full select-none object-contain'
+            ? `h-full w-full ${pokemonTileScaleClass} select-none object-contain [image-rendering:pixelated]`
             : 'h-full w-full select-none rounded-[2px] object-cover'
         }
       />
@@ -1056,7 +1058,7 @@ function GroupMosaicAvatar({
       data-mosaic-count={tiles.length}
       data-avatar-archived={dimmed ? 'true' : 'false'}
       title={label}
-      className={`inline-flex shrink-0 items-center justify-center overflow-hidden rounded-[6px] border border-border/70 bg-muted/65 p-px transition-[filter,opacity] ${mosaicBoxClass} ${dimmedClass}`}
+      className={`inline-flex shrink-0 items-center justify-center overflow-hidden ${mosaicRadiusClass} border border-border/70 bg-muted/65 p-px transition-[filter,opacity] ${mosaicBoxClass} ${dimmedClass}`}
     >
       {tiles.length === 1 ? (
         <span className="flex h-full w-full items-center justify-center">
@@ -1069,10 +1071,10 @@ function GroupMosaicAvatar({
         </span>
       ) : tiles.length === 3 ? (
         <span className="flex h-full w-full flex-col items-center justify-center gap-px">
-          <span className="flex h-[48%] w-full items-center justify-center">
+          <span className="flex min-h-0 w-full flex-1 items-center justify-center">
             {renderTile(tiles[0], 'h-full w-1/2')}
           </span>
-          <span className="grid h-[48%] w-full grid-cols-2 place-items-center gap-px">
+          <span className="grid min-h-0 w-full flex-1 grid-cols-2 place-items-center gap-px">
             {renderTile(tiles[1], 'h-full w-full')}
             {renderTile(tiles[2], 'h-full w-full')}
           </span>
@@ -1177,20 +1179,29 @@ export function GroupChannelAvatar({
     const secondStatus = resolveParticipantStatus(second, members, statusOptions);
     const firstAvatarId = resolveParticipantAvatarPokemonId(first, members, agentAvatarIndex);
     const secondAvatarId = resolveParticipantAvatarPokemonId(second, members, agentAvatarIndex);
-    const dualSpriteBox = size === 'sm' ? 'h-4 w-4' : 'h-[18px] w-[18px]';
+    const dualSpriteBox =
+      size === 'xl'
+        ? 'h-6 w-6'
+        : size === 'lg'
+          ? 'h-[22px] w-[22px]'
+          : size === 'sm'
+            ? 'h-4 w-4'
+            : 'h-[18px] w-[18px]';
+    const dualBadgeSize: AvatarSize = size === 'xl' ? 'sm' : 'xs';
+    const topSpriteOffset = size === 'xl' ? 'left-0 top-0' : 'left-0 top-0.5';
     return (
       <span
         data-avatar-kind="dual-pokemon"
         className={`relative inline-flex shrink-0 items-center justify-center ${dims.box}`}
       >
-        <span className="absolute left-0 top-0.5 inline-flex">
+        <span className={`absolute inline-flex ${topSpriteOffset}`}>
           <PokemonAvatar
             taskId={first.taskId}
             nodeId={first.nodeId}
             sessionId={first.sessionId}
             avatarPokemonId={firstAvatarId}
             label={first.sessionLabel || first.label}
-            size="xs"
+            size={dualBadgeSize}
             boxClassName={dualSpriteBox}
             status={firstStatus}
             badgePosition="bottom-left"
@@ -1203,7 +1214,7 @@ export function GroupChannelAvatar({
             sessionId={second.sessionId}
             avatarPokemonId={secondAvatarId}
             label={second.sessionLabel || second.label}
-            size="xs"
+            size={dualBadgeSize}
             boxClassName={dualSpriteBox}
             status={secondStatus}
             badgePosition="bottom-right"

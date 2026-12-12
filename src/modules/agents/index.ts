@@ -12,6 +12,8 @@ export { AgentsProvider, useAgents, useAgentsOptional } from '@/modules/agents/A
 export type { AgentsContextValue } from '@/modules/agents/AgentsContext';
 export { default as AgentCreateModal } from '@/modules/agents/AgentCreateModal';
 export type { AgentCreateModalProps } from '@/modules/agents/AgentCreateModal';
+export { default as AgentDetailDrawer } from '@/modules/agents/AgentDetailDrawer';
+export type { AgentDetailDrawerProps } from '@/modules/agents/AgentDetailDrawer';
 export { default as AgentEditModal } from '@/modules/agents/AgentEditModal';
 export type { AgentEditModalProps } from '@/modules/agents/AgentEditModal';
 export {

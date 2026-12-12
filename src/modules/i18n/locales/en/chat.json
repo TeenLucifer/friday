@@ -5,6 +5,7 @@
       "copy": "Copy",
       "paste": "Paste",
       "selectAll": "Select All",
+      "clear": "Clear",
       "pasteHint": "Use {{shortcut}} to paste; the browser restricts clipboard access here."
     },
     "selectProject": {

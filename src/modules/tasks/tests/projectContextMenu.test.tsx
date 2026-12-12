@@ -336,20 +336,26 @@ test('buildProjectContextMenuItems differentiates active vs archived projects an
   );
   assert.deepEqual(
     activeItems.filter((item) => item.type !== 'separator').map((item) => item.id),
-    ['open-group-chat', 'open-detail', 'open-dir', 'open-readme', 'edit-project', 'create-subtask', 'archive-project', 'delete-project'],
+    ['open-group-chat', 'open-detail', 'open-dir', 'edit-project', 'create-subtask', 'archive-project', 'delete-project'],
   );
 
-  const offlineActiveItems = buildProjectContextMenuItems(
+  const offlineUncachedItems = buildProjectContextMenuItems(
     { task: mockWinTasks[0]!, nodeId: 'node-win' },
-    { ...handlers, isNodeOffline: true },
+    { ...handlers, isNodeOffline: true, hasCachedGroupChat: false },
   );
-  // In v3 local-first mode, open-group-chat & open-detail remain enabled (read-only mirror),
-  // while remote filesystem/write actions are disabled when the owning node is offline.
-  for (const id of ['open-dir', 'open-readme', 'edit-project', 'create-subtask', 'archive-project', 'delete-project']) {
-    const entry = offlineActiveItems.find((item) => item.id === id);
+  for (const id of ['open-group-chat', 'open-dir', 'edit-project', 'create-subtask', 'archive-project', 'delete-project']) {
+    const entry = offlineUncachedItems.find((item) => item.id === id);
     assert.ok(entry && entry.type !== 'separator' && entry.type !== 'label');
-    assert.equal(entry.disabled, true, `Expected ${id} disabled when node is offline`);
+    assert.equal(entry.disabled, true, `Expected ${id} disabled when node is offline without cached channel`);
   }
+
+  const offlineCachedItems = buildProjectContextMenuItems(
+    { task: mockWinTasks[0]!, nodeId: 'node-win' },
+    { ...handlers, isNodeOffline: true, hasCachedGroupChat: true },
+  );
+  const cachedGroupItem = offlineCachedItems.find((item) => item.id === 'open-group-chat');
+  assert.ok(cachedGroupItem && cachedGroupItem.type !== 'separator' && cachedGroupItem.type !== 'label');
+  assert.equal(Boolean(cachedGroupItem.disabled), false);
 
   const archivedItems = buildProjectContextMenuItems(
     { task: mockWinTasks[1]!, nodeId: 'node-win', isArchived: true },
@@ -359,6 +365,9 @@ test('buildProjectContextMenuItems differentiates active vs archived projects an
     archivedItems.filter((item) => item.type !== 'separator').map((item) => item.id),
     ['open-group-chat', 'open-detail', 'open-dir', 'restore-project', 'delete-project'],
   );
+  const restoreItem = archivedItems.find((item) => item.id === 'restore-project');
+  assert.ok(restoreItem && restoreItem.type !== 'separator' && restoreItem.type !== 'label');
+  assert.equal(restoreItem.label, '取消归档');
   const deleteItem = archivedItems.find((item) => item.id === 'delete-project');
   assert.ok(deleteItem && deleteItem.type !== 'separator' && deleteItem.type !== 'label');
   assert.equal(deleteItem.danger, true);

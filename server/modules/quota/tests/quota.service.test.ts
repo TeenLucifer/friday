@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
+import fsPromises from 'node:fs/promises';
 import http from 'node:http';
+import os from 'node:os';
 import path from 'node:path';
 import { describe, it } from 'node:test';
 
@@ -9,9 +11,15 @@ import {
   collectAgyQuota,
   collectClaudeQuota,
   collectCodexQuota,
+  collectGeminiQuota,
+  collectOpenCodeQuota,
+  collectPiQuota,
   createQuotaModule,
   createQuotaService,
+  defaultFetchJson,
+  defaultReadTextFile,
   normalizeAggregatedQuotaItems,
+  parseFiniteNumber,
   type ProviderQuotaSnapshot,
   type QuotaCollectorContext,
   type QuotaResponse,
@@ -26,6 +34,7 @@ function baseCtx(overrides: Partial<QuotaCollectorContext> = {}): QuotaCollector
     platform: 'darwin',
     homeDir: '/mock-home',
     now: () => FIXED_NOW,
+    isCommandInstalled: () => true,
     ...overrides,
   };
 }
@@ -106,6 +115,7 @@ describe('Coding Agent Quota collectors', () => {
     );
 
     assert.equal(okSnap.status, 'ok');
+    assert.equal(okSnap.installed, true);
     assert.equal(okSnap.provider, 'agy');
     assert.equal(okSnap.groups.length, 2);
     // 5h window ordered before weekly
@@ -126,7 +136,22 @@ describe('Coding Agent Quota collectors', () => {
       }),
     );
     assert.equal(missingSnap.status, 'unconfigured');
+    assert.equal(missingSnap.installed, false);
     assert.equal(missingSnap.lowestRemainingPercent, null);
+
+    let spawnCalled = false;
+    const probeUninstalledSnap = await collectAgyQuota(
+      baseCtx({
+        isCommandInstalled: () => false,
+        execCommand: async () => {
+          spawnCalled = true;
+          return { stdout: '', stderr: '' };
+        },
+      }),
+    );
+    assert.equal(spawnCalled, false);
+    assert.equal(probeUninstalledSnap.installed, false);
+    assert.equal(probeUninstalledSnap.status, 'unconfigured');
 
     const authExpiredSnap = await collectAgyQuota(
       baseCtx({
@@ -351,6 +376,7 @@ describe('Quota service caching, cross-node aggregation, and Express routes', ()
             nodeId: ctx.nodeId,
             nodeName: ctx.nodeName,
             platform: ctx.platform,
+            installed: true,
             status: 'ok',
             source: 'agy-cli',
             groups: [
@@ -417,6 +443,7 @@ describe('Quota service caching, cross-node aggregation, and Express routes', ()
             nodeId: 'local',
             nodeName: 'DESKTOP-TAC2FP7',
             platform: 'win32',
+            installed: true,
             status: 'ok',
             source: 'agy-cli',
             groups: [
@@ -443,6 +470,7 @@ describe('Quota service caching, cross-node aggregation, and Express routes', ()
             nodeId: 'local',
             nodeName: 'DESKTOP-TAC2FP7',
             platform: 'win32',
+            installed: true,
             status: 'ok',
             source: 'codex-session-log',
             planLabel: 'Pro',
@@ -472,6 +500,7 @@ describe('Quota service caching, cross-node aggregation, and Express routes', ()
             nodeId: 'local',
             nodeName: 'DESKTOP-TAC2FP7',
             platform: 'win32',
+            installed: true,
             status: 'unsupported',
             source: 'claude-custom-gateway',
             planLabel: 'claude-sonnet-4-5',
@@ -530,6 +559,7 @@ describe('Quota service caching, cross-node aggregation, and Express routes', ()
           nodeId: 'local',
           nodeName: 'MacBook Air',
           platform: 'darwin',
+          installed: true,
           status: 'ok',
           source: 'agy-cli',
           groups: [
@@ -556,6 +586,7 @@ describe('Quota service caching, cross-node aggregation, and Express routes', ()
           nodeId: 'local',
           nodeName: 'MacBook Air',
           platform: 'darwin',
+          installed: true,
           status: 'ok',
           source: 'codex-wham-api',
           planLabel: 'Pro',
@@ -584,6 +615,7 @@ describe('Quota service caching, cross-node aggregation, and Express routes', ()
           nodeId: 'local',
           nodeName: 'MacBook Air',
           platform: 'darwin',
+          installed: true,
           status: 'ok',
           source: 'deepseek-balance-api',
           planLabel: 'DeepSeek',
@@ -652,6 +684,7 @@ describe('Quota service caching, cross-node aggregation, and Express routes', ()
       nodeId: 'local',
       nodeName: 'Mac',
       platform: 'darwin',
+      installed: true,
       status: 'unconfigured',
       source: 'codex-auth',
       groups: [],
@@ -665,6 +698,7 @@ describe('Quota service caching, cross-node aggregation, and Express routes', ()
       nodeId: 'node-win',
       nodeName: 'Win-B',
       platform: 'win32',
+      installed: true,
       status: 'ok',
       stale: true,
       source: 'codex-session-log',
@@ -687,6 +721,7 @@ describe('Quota service caching, cross-node aggregation, and Express routes', ()
       nodeId: 'node-linux',
       nodeName: 'Alpha-Linux',
       platform: 'linux',
+      installed: true,
       status: 'ok',
       source: 'agy-cli',
       groups: [],
@@ -705,6 +740,7 @@ describe('Quota service caching, cross-node aggregation, and Express routes', ()
       nodeId: 'local',
       nodeName: 'Mac',
       platform: 'darwin',
+      installed: true,
       status: 'ok',
       source: 'deepseek-balance-api',
       groups: [],
@@ -718,6 +754,7 @@ describe('Quota service caching, cross-node aggregation, and Express routes', ()
       nodeId: 'node-win',
       nodeName: 'Win-B',
       platform: 'win32',
+      installed: true,
       status: 'ok',
       source: 'agy-cli',
       groups: [],
@@ -924,5 +961,539 @@ describe('Quota service caching, cross-node aggregation, and Express routes', ()
     } finally {
       service.dispose();
     }
+  });
+
+  it('collectClaudeQuota supports Volcengine Ark Coding/Agent Plan via arkcli, Moonshot/Kimi balance, and Zhipu GLM recognition without leaking keys', async () => {
+    const arkSecret = 'ark-super-secret-api-key-12345';
+    let capturedArkArgs: string[] = [];
+    let capturedArkTimeout = 0;
+
+    const arkSnap = await collectClaudeQuota(
+      baseCtx({
+        readTextFile: async (filePath) => {
+          if (filePath.includes('settings.json')) {
+            return JSON.stringify({
+              env: {
+                ANTHROPIC_BASE_URL: 'https://ark.cn-beijing.volces.com/api/coding',
+                ANTHROPIC_AUTH_TOKEN: arkSecret,
+                ANTHROPIC_MODEL: 'doubao-seed-code',
+              },
+            });
+          }
+          throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+        },
+        execCommand: async (cmd, args, opts) => {
+          assert.equal(cmd, 'arkcli');
+          capturedArkArgs = args;
+          capturedArkTimeout = opts.timeoutMs;
+          return {
+            stdout: JSON.stringify({
+              viewer: { account_id: '210000' },
+              items: [
+                {
+                  product: 'coding-plan',
+                  edition: 'personal',
+                  subscribed: true,
+                  periods: [
+                    { label: 'weekly', percent: 32, reset_at: '2026-12-14T00:00:00+08:00' },
+                    { label: 'session', percent: 15, reset_at: '2026-12-07T19:00:00+08:00' },
+                  ],
+                },
+                {
+                  product: 'agent-plan',
+                  edition: 'personal',
+                  tier: 'medium',
+                  subscribed: true,
+                  periods: [
+                    { label: '5h', used: 250, total: 1000, percent: 25, reset_at: '2026-12-07T20:00:00+08:00' },
+                  ],
+                },
+              ],
+            }),
+            stderr: '',
+          };
+        },
+      }),
+    );
+
+    assert.deepEqual(capturedArkArgs, ['usage', 'plan', '--format', 'json']);
+    assert.ok(capturedArkTimeout > 0 && capturedArkTimeout <= 5_000);
+    assert.equal(capturedArkArgs.join(' ').includes(arkSecret), false);
+    assert.equal(arkSnap.status, 'ok');
+    assert.equal(arkSnap.installed, true);
+    assert.equal(arkSnap.source, 'arkcli-usage-plan');
+    assert.equal(arkSnap.planLabel, '火山方舟 Coding Plan');
+    assert.equal(arkSnap.endpoint, 'ark.cn-beijing.volces.com');
+    assert.equal(arkSnap.groups.length, 2);
+    assert.equal(arkSnap.groups[0]?.name, 'Coding Plan');
+    assert.equal(arkSnap.groups[0]?.windows[0]?.label, '会话额度');
+    assert.equal(arkSnap.groups[0]?.windows[0]?.remainingPercent, 85);
+    assert.equal(arkSnap.groups[0]?.windows[1]?.label, '周额度');
+    assert.equal(arkSnap.groups[0]?.windows[1]?.remainingPercent, 68);
+    assert.equal(arkSnap.groups[1]?.name, 'Agent Plan · Medium');
+    assert.equal(arkSnap.lowestRemainingPercent, 68);
+    assert.equal(JSON.stringify(arkSnap).includes(arkSecret), false);
+
+    // Ark without arkcli installed degrades cleanly to unsupported with guidance.
+    const arkNoCliSnap = await collectClaudeQuota(
+      baseCtx({
+        isCommandInstalled: (cmds) => cmds.includes('claude'),
+        readTextFile: async (filePath) => {
+          if (filePath.includes('settings.json')) {
+            return JSON.stringify({
+              env: {
+                ANTHROPIC_BASE_URL: 'https://ark.cn-beijing.volces.com/api/agent',
+                ANTHROPIC_AUTH_TOKEN: arkSecret,
+              },
+            });
+          }
+          throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+        },
+      }),
+    );
+    assert.equal(arkNoCliSnap.status, 'unsupported');
+    assert.equal(arkNoCliSnap.planLabel, '火山方舟 Agent Plan');
+    assert.ok(arkNoCliSnap.errorMessage?.includes('arkcli'));
+    assert.equal(JSON.stringify(arkNoCliSnap).includes(arkSecret), false);
+
+    // Moonshot / Kimi balance endpoint
+    const moonshotSecret = 'sk-moonshot-secret-key-8888';
+    const moonshotSnap = await collectClaudeQuota(
+      baseCtx({
+        readTextFile: async (filePath) => {
+          if (filePath.includes('settings.json')) {
+            return JSON.stringify({
+              env: {
+                ANTHROPIC_BASE_URL: 'https://api.moonshot.cn/anthropic',
+                ANTHROPIC_AUTH_TOKEN: moonshotSecret,
+                ANTHROPIC_MODEL: 'kimi-k2-thinking',
+              },
+            });
+          }
+          throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+        },
+        fetchJson: async (url, opts) => {
+          assert.equal(url, 'https://api.moonshot.cn/v1/users/me/balance');
+          assert.equal(opts?.headers?.Authorization, `Bearer ${moonshotSecret}`);
+          return {
+            statusCode: 200,
+            body: {
+              code: 0,
+              status: true,
+              data: { available_balance: 88.5, voucher_balance: 10, cash_balance: 78.5 },
+            },
+          };
+        },
+      }),
+    );
+    assert.equal(moonshotSnap.status, 'ok');
+    assert.equal(moonshotSnap.source, 'moonshot-balance-api');
+    assert.equal(moonshotSnap.planLabel, 'Moonshot / Kimi');
+    assert.equal(moonshotSnap.endpoint, 'api.moonshot.cn');
+    assert.equal(moonshotSnap.balances[0]?.currency, 'CNY');
+    assert.equal(moonshotSnap.balances[0]?.display, '¥88.50');
+    assert.equal(moonshotSnap.balances[0]?.note, 'kimi-k2-thinking');
+    assert.equal(JSON.stringify(moonshotSnap).includes(moonshotSecret), false);
+
+    // Zhipu GLM Coding Plan recognition without unnecessary OneAPI probe
+    const zhipuSecret = 'zhipu-secret-key-xyz';
+    let fetchCalledForZhipu = false;
+    const zhipuSnap = await collectClaudeQuota(
+      baseCtx({
+        readTextFile: async (filePath) => {
+          if (filePath.includes('settings.json')) {
+            return JSON.stringify({
+              env: {
+                ANTHROPIC_BASE_URL: 'https://open.bigmodel.cn/api/coding/paas/v4',
+                ANTHROPIC_AUTH_TOKEN: zhipuSecret,
+                ANTHROPIC_MODEL: 'glm-4.7',
+              },
+            });
+          }
+          throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+        },
+        fetchJson: async () => {
+          fetchCalledForZhipu = true;
+          return { statusCode: 404, body: null };
+        },
+      }),
+    );
+    assert.equal(fetchCalledForZhipu, false);
+    assert.equal(zhipuSnap.status, 'unsupported');
+    assert.equal(zhipuSnap.source, 'zhipu-glm-config');
+    assert.equal(zhipuSnap.planLabel, '智谱 GLM Coding Plan');
+    assert.equal(zhipuSnap.endpoint, 'open.bigmodel.cn');
+    assert.equal(JSON.stringify(zhipuSnap).includes(zhipuSecret), false);
+  });
+
+  it('collects OpenCode, Pi, and Gemini CLI installation state and balances/auth cleanly', async () => {
+    const dsKey = 'sk-opencode-deepseek-secret';
+    // 1. OpenCode uninstalled -> installed=false, unconfigured
+    const ocMissing = await collectOpenCodeQuota(
+      baseCtx({
+        isCommandInstalled: () => false,
+        readTextFile: async () => {
+          throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+        },
+      }),
+    );
+    assert.equal(ocMissing.installed, false);
+    assert.equal(ocMissing.status, 'unconfigured');
+
+    // 2. OpenCode installed with opencode.json {env:...} + auth.json -> reuses DeepSeek balance API
+    const ocOk = await collectOpenCodeQuota(
+      baseCtx({
+        env: { OPENCODE_DS_KEY: dsKey },
+        readTextFile: async (filePath) => {
+          if (filePath.endsWith(path.join('opencode', 'opencode.json'))) {
+            return JSON.stringify({
+              model: 'deepseek/deepseek-reasoner',
+              provider: {
+                deepseek: {
+                  options: { baseURL: 'https://api.deepseek.com/v1', apiKey: '{env:OPENCODE_DS_KEY}' },
+                },
+              },
+            });
+          }
+          throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+        },
+        fetchJson: async (url, opts) => {
+          assert.equal(url, 'https://api.deepseek.com/user/balance');
+          assert.equal(opts?.headers?.Authorization, `Bearer ${dsKey}`);
+          return {
+            statusCode: 200,
+            body: { balance_infos: [{ currency: 'CNY', total_balance: '123.45' }] },
+          };
+        },
+      }),
+    );
+    assert.equal(ocOk.provider, 'opencode');
+    assert.equal(ocOk.installed, true);
+    assert.equal(ocOk.status, 'ok');
+    assert.equal(ocOk.planLabel, 'DeepSeek');
+    assert.equal(ocOk.balances[0]?.display, '¥123.45');
+    assert.equal(ocOk.balances[0]?.note, 'deepseek-reasoner');
+    assert.equal(JSON.stringify(ocOk).includes(dsKey), false);
+
+    // 3. Pi installed with Moonshot auth -> reuses Moonshot balance API
+    const piKey = 'sk-pi-moonshot-secret';
+    const piOk = await collectPiQuota(
+      baseCtx({
+        readTextFile: async (filePath) => {
+          if (filePath.endsWith(path.join('.pi', 'agent', 'settings.json'))) {
+            return JSON.stringify({ defaultProvider: 'moonshot', defaultModel: 'kimi-k2' });
+          }
+          if (filePath.endsWith(path.join('.pi', 'agent', 'auth.json'))) {
+            return JSON.stringify({ moonshot: { type: 'api_key', key: piKey } });
+          }
+          throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+        },
+        fetchJson: async (url) => {
+          assert.equal(url, 'https://api.moonshot.cn/v1/users/me/balance');
+          return {
+            statusCode: 200,
+            body: { data: { available_balance: 42.1 } },
+          };
+        },
+      }),
+    );
+    assert.equal(piOk.provider, 'pi');
+    assert.equal(piOk.installed, true);
+    assert.equal(piOk.status, 'ok');
+    assert.equal(piOk.balances[0]?.display, '¥42.10');
+    assert.equal(piOk.balances[0]?.note, 'kimi-k2');
+    assert.equal(JSON.stringify(piOk).includes(piKey), false);
+
+    // 4. Gemini CLI: installed + valid OAuth creds vs expired OAuth creds vs uninstalled
+    const geminiToken = 'ya29.gemini-super-secret-oauth-token';
+    const geminiOkAuth = await collectGeminiQuota(
+      baseCtx({
+        readTextFile: async (filePath) => {
+          if (filePath.endsWith(path.join('.gemini', 'oauth_creds.json'))) {
+            return JSON.stringify({
+              access_token: geminiToken,
+              refresh_token: '1//refresh-token',
+              expiry_date: FIXED_NOW.getTime() + 3600_000,
+            });
+          }
+          if (filePath.endsWith(path.join('.gemini', 'google_accounts.json'))) {
+            return JSON.stringify({ active: 'dev@example.com' });
+          }
+          throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+        },
+      }),
+    );
+    assert.equal(geminiOkAuth.provider, 'gemini');
+    assert.equal(geminiOkAuth.installed, true);
+    assert.equal(geminiOkAuth.status, 'unsupported');
+    assert.equal(geminiOkAuth.planLabel, 'Google OAuth');
+    assert.ok(geminiOkAuth.accountFingerprint && geminiOkAuth.accountFingerprint.length === 12);
+    assert.equal(JSON.stringify(geminiOkAuth).includes(geminiToken), false);
+    assert.equal(JSON.stringify(geminiOkAuth).includes('dev@example.com'), false);
+
+    const geminiExpired = await collectGeminiQuota(
+      baseCtx({
+        readTextFile: async (filePath) => {
+          if (filePath.endsWith(path.join('.gemini', 'oauth_creds.json'))) {
+            return JSON.stringify({
+              access_token: geminiToken,
+              expiry_date: FIXED_NOW.getTime() - 60_000,
+            });
+          }
+          throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+        },
+      }),
+    );
+    assert.equal(geminiExpired.status, 'auth_expired');
+    assert.equal(geminiExpired.installed, true);
+
+    // 5. Full service runLocalCollectors executes all 6 providers and marks only installed ones true
+    const service = createQuotaService({
+      homeDir: '/mock-empty-home',
+      now: () => FIXED_NOW,
+      isCommandInstalled: (cmds) => cmds.includes('claude'),
+      readTextFile: async () => {
+        throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+      },
+    });
+    try {
+      const resp = await service.getQuota({ scope: 'local' });
+      assert.deepEqual(
+        resp.items.map((i) => `${i.provider}:${i.installed}`),
+        ['agy:false', 'codex:false', 'claude:true', 'opencode:false', 'pi:false', 'gemini:false'],
+      );
+    } finally {
+      service.dispose();
+    }
+
+    // 6. Remote snapshots require explicit boolean `installed` (pass-through when valid, filtered out when missing)
+    const strictRemoteService = createQuotaService({
+      now: () => FIXED_NOW,
+      nodesService: {
+        listStoredRemoteNodes: () => [
+          {
+            id: 'node-remote-strict',
+            peerId: 'node-remote-strict',
+            name: 'Remote Linux',
+            platform: 'linux',
+            url: 'http://127.0.0.1:3998',
+            token: 'tok-strict',
+            insecureTls: false,
+            createdAt: FIXED_NOW.toISOString(),
+            updatedAt: FIXED_NOW.toISOString(),
+          },
+        ],
+      },
+      collectLocalSnapshots: async () => [],
+      fetchJson: async () => ({
+        statusCode: 200,
+        body: {
+          items: [
+            {
+              provider: 'agy',
+              displayName: 'AGY',
+              nodeId: 'local',
+              nodeName: 'Remote Linux',
+              platform: 'linux',
+              installed: false,
+              status: 'unconfigured',
+              source: 'agy-cli',
+              groups: [],
+              balances: [],
+              lowestRemainingPercent: null,
+              fetchedAt: FIXED_NOW.toISOString(),
+            },
+            {
+              provider: 'codex',
+              displayName: 'Codex',
+              nodeId: 'local',
+              nodeName: 'Remote Linux',
+              platform: 'linux',
+              // Missing `installed` boolean -> must be filtered out strictly
+              status: 'unconfigured',
+              source: 'codex-auth',
+              groups: [],
+              balances: [],
+              lowestRemainingPercent: null,
+              fetchedAt: FIXED_NOW.toISOString(),
+            },
+            {
+              provider: 'claude',
+              displayName: 'Claude',
+              nodeId: 'local',
+              nodeName: 'Remote Linux',
+              platform: 'linux',
+              installed: true,
+              status: 'ok',
+              source: 'deepseek-balance-api',
+              groups: [],
+              balances: [{ currency: 'CNY', amount: 30, display: '¥30.00' }],
+              lowestRemainingPercent: null,
+              fetchedAt: FIXED_NOW.toISOString(),
+            },
+          ],
+        },
+      }),
+    });
+    try {
+      const resp = await strictRemoteService.getQuota({ scope: 'all' });
+      assert.deepEqual(
+        resp.items.map((i) => `${i.provider}:${i.installed}`),
+        ['agy:false', 'claude:true'],
+      );
+    } finally {
+      strictRemoteService.dispose();
+    }
+  });
+
+  it('Gate 1 P1-1/P1-2/P1-3 regressions: bounded file reading, strict null-safe numeric parsing, and non-HTTP protocol guard', async () => {
+    // P1-1: defaultReadTextFile rejects non-regular files & oversized config JSON, while tail-reading large .jsonl
+    const tmpDir = await fsPromises.mkdtemp(path.join(os.tmpdir(), 'friday-quota-p1-'));
+    try {
+      await assert.rejects(
+        () => defaultReadTextFile(tmpDir),
+        (err: NodeJS.ErrnoException) => err.code === 'EINVAL',
+      );
+
+      const hugeConfigPath = path.join(tmpDir, 'huge.json');
+      await fsPromises.writeFile(hugeConfigPath, 'x'.repeat(600 * 1024), 'utf8');
+      await assert.rejects(
+        () => defaultReadTextFile(hugeConfigPath),
+        (err: NodeJS.ErrnoException) => err.code === 'EFBIG',
+      );
+
+      const largeJsonlPath = path.join(tmpDir, 'rollout-large.jsonl');
+      const paddingLine = `${JSON.stringify({ type: 'pad', payload: 'a'.repeat(1000) })}\n`;
+      const tailLine = JSON.stringify({
+        type: 'event_msg',
+        payload: {
+          type: 'token_count',
+          rate_limits: { plan_type: 'pro', primary: { used_percent: 33, window_minutes: 300 } },
+        },
+      });
+      await fsPromises.writeFile(largeJsonlPath, paddingLine.repeat(1200) + tailLine, 'utf8');
+      const tailContent = await defaultReadTextFile(largeJsonlPath);
+      assert.ok(Buffer.byteLength(tailContent, 'utf8') <= 1024 * 1024);
+      assert.ok(tailContent.includes('"used_percent":33'));
+    } finally {
+      await fsPromises.rm(tmpDir, { recursive: true, force: true });
+    }
+
+    // P1-2: parseFiniteNumber rejects null/empty/boolean; Ark & Moonshot fall back cleanly instead of coercing null -> 0
+    assert.equal(parseFiniteNumber(null), null);
+    assert.equal(parseFiniteNumber(undefined), null);
+    assert.equal(parseFiniteNumber(''), null);
+    assert.equal(parseFiniteNumber('   '), null);
+    assert.equal(parseFiniteNumber(false), null);
+    assert.equal(parseFiniteNumber(true), null);
+    assert.equal(parseFiniteNumber(0), 0);
+    assert.equal(parseFiniteNumber(' 42.5 '), 42.5);
+
+    const arkNullPercentSnap = await collectClaudeQuota(
+      baseCtx({
+        readTextFile: async (filePath) => {
+          if (filePath.includes('settings.json')) {
+            return JSON.stringify({
+              env: {
+                ANTHROPIC_BASE_URL: 'https://ark.cn-beijing.volces.com/api/agent',
+                ANTHROPIC_AUTH_TOKEN: 'ark-tok',
+              },
+            });
+          }
+          throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+        },
+        execCommand: async () => ({
+          stdout: JSON.stringify({
+            items: [
+              {
+                product: 'agent-plan',
+                subscribed: true,
+                periods: [{ label: '5h', percent: null, used: 800, total: 1000 }],
+              },
+            ],
+          }),
+          stderr: '',
+        }),
+      }),
+    );
+    assert.equal(arkNullPercentSnap.status, 'ok');
+    assert.equal(arkNullPercentSnap.groups[0]?.windows[0]?.usedPercent, 80);
+    assert.equal(arkNullPercentSnap.groups[0]?.windows[0]?.remainingPercent, 20);
+
+    const moonshotFallbackSnap = await collectClaudeQuota(
+      baseCtx({
+        readTextFile: async (filePath) => {
+          if (filePath.includes('settings.json')) {
+            return JSON.stringify({
+              env: {
+                ANTHROPIC_BASE_URL: 'https://api.moonshot.cn/anthropic',
+                ANTHROPIC_AUTH_TOKEN: 'ms-tok',
+              },
+            });
+          }
+          throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+        },
+        fetchJson: async () => ({
+          statusCode: 200,
+          body: { data: { available_balance: null, cash_balance: 50, voucher_balance: 10 } },
+        }),
+      }),
+    );
+    assert.equal(moonshotFallbackSnap.status, 'ok');
+    assert.equal(moonshotFallbackSnap.balances[0]?.display, '¥60.00');
+
+    const moonshotAllNullSnap = await collectClaudeQuota(
+      baseCtx({
+        readTextFile: async (filePath) => {
+          if (filePath.includes('settings.json')) {
+            return JSON.stringify({
+              env: {
+                ANTHROPIC_BASE_URL: 'https://api.moonshot.cn/anthropic',
+                ANTHROPIC_AUTH_TOKEN: 'ms-tok',
+              },
+            });
+          }
+          throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+        },
+        fetchJson: async () => ({
+          statusCode: 200,
+          body: { data: { available_balance: null, cash_balance: null, voucher_balance: '' } },
+        }),
+      }),
+    );
+    assert.equal(moonshotAllNullSnap.status, 'error');
+    assert.equal(moonshotAllNullSnap.balances.length, 0);
+
+    // P1-3: non-HTTP(S) protocols return graceful error objects and never throw synchronously
+    const wsRes = await defaultFetchJson('ws://127.0.0.1:9999/socket');
+    assert.equal(wsRes.statusCode, 0);
+    assert.equal(wsRes.body, null);
+    assert.ok(wsRes.error?.includes('协议'));
+
+    const fileRes = await defaultFetchJson('file:///etc/passwd');
+    assert.equal(fileRes.statusCode, 0);
+    assert.ok(fileRes.error?.includes('协议'));
+
+    let fetchInvokedForWs = false;
+    const ocWsSnap = await collectOpenCodeQuota(
+      baseCtx({
+        isCommandInstalled: () => false,
+        readTextFile: async (filePath) => {
+          if (filePath.endsWith(path.join('opencode', 'opencode.json'))) {
+            return JSON.stringify({
+              provider: { custom: { options: { baseURL: 'ws://127.0.0.1:9999', apiKey: 'k' } } },
+            });
+          }
+          throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+        },
+        fetchJson: async () => {
+          fetchInvokedForWs = true;
+          return { statusCode: 200, body: {} };
+        },
+      }),
+    );
+    assert.equal(fetchInvokedForWs, false);
+    assert.equal(ocWsSnap.installed, false);
+    assert.equal(ocWsSnap.status, 'unsupported');
   });
 });

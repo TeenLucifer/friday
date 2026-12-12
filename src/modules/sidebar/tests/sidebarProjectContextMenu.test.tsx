@@ -234,11 +234,13 @@ test('SidebarTaskList right-click menu supports cross-node Win actions, subtask 
   });
   assert.equal(mockOpenGroupChat.mock.calls[0]?.[0], 'project:mac-alpha-uuid');
 
-  // 2. Right-click remote Win project -> View README forwards `node-win`.
+  // 2. Right-click remote Win project -> omits low-frequency 查看 README, opens project directory with `node-win`.
   const winRow = screen.getByTestId('sidebar-task-card-win-proj');
   fireEvent.contextMenu(winRow, { clientX: 90, clientY: 160 });
-  fireEvent.click(within(screen.getByTestId('sidebar-project-context-menu')).getByText('查看 README'));
-  assert.deepEqual(mockOpenTaskFile.mock.calls[0], ['D:\\workbench\\tasks\\win-proj\\README.md', 'node-win']);
+  const winMenu = screen.getByTestId('sidebar-project-context-menu');
+  assert.equal(within(winMenu).queryByText('查看 README'), null);
+  fireEvent.click(within(winMenu).getByText('打开项目目录'));
+  assert.equal(mockOpenRepoDrawer.mock.calls.at(-1)?.[0]?.nodeId, 'node-win');
 
   // 3. Right-click remote Win project -> New Subtask prebinds `parentId: 'win-proj'` and submits to `node-win`.
   fireEvent.contextMenu(winRow, { clientX: 90, clientY: 160 });
@@ -271,7 +273,7 @@ test('SidebarTaskList right-click menu supports cross-node Win actions, subtask 
   fireEvent.contextMenu(archivedWinRow, { clientX: 100, clientY: 220 });
   const archivedMenu = screen.getByTestId('sidebar-project-context-menu');
   assert.equal(within(archivedMenu).queryByText('新建子任务'), null);
-  fireEvent.click(within(archivedMenu).getByText('恢复项目（取消归档）'));
+  fireEvent.click(within(archivedMenu).getByText('取消归档'));
   fireEvent.click(screen.getByTestId('project-context-confirm-submit'));
   await waitFor(() => {
     assert.equal(mockUpdateTask.mock.calls.length, 2);

@@ -123,8 +123,10 @@ test('GroupChannelAvatar renders 2/3/4-tile IM member mosaic for project groups 
   const oneMosaic = cOne.querySelector('[data-avatar-kind="group-mosaic"]');
   assert.ok(oneMosaic);
   assert.equal(oneMosaic?.getAttribute('data-mosaic-count'), '1');
-  const oneImgs = Array.from(oneMosaic?.querySelectorAll('img') ?? []).map((img) => img.getAttribute('src'));
+  const oneImgEls = Array.from(oneMosaic?.querySelectorAll('img') ?? []);
+  const oneImgs = oneImgEls.map((img) => img.getAttribute('src'));
   assert.deepEqual(oneImgs, ['/avatars/pokemon/25.png']);
+  assert.ok(oneImgEls[0]?.className.includes('scale-[1.18]'));
   assert.equal(oneImgs.includes(USER_AVATAR_SRC), false);
   cleanup();
 
@@ -149,8 +151,12 @@ test('GroupChannelAvatar renders 2/3/4-tile IM member mosaic for project groups 
   const twoMosaic = cTwo.querySelector('[data-avatar-kind="group-mosaic"]');
   assert.ok(twoMosaic);
   assert.equal(twoMosaic?.getAttribute('data-mosaic-count'), '2');
-  const twoImgs = Array.from(twoMosaic?.querySelectorAll('img') ?? []).map((img) => img.getAttribute('src'));
+  const twoImgEls = Array.from(twoMosaic?.querySelectorAll('img') ?? []);
+  const twoImgs = twoImgEls.map((img) => img.getAttribute('src'));
   assert.deepEqual(twoImgs, ['/avatars/pokemon/25.png', '/avatars/pokemon/7.png']);
+  for (const img of twoImgEls) {
+    assert.ok(img.className.includes('scale-[1.28]'));
+  }
   cleanup();
 
   // 3. 3 AI members -> PM placed first in 3-tile pyramid mosaic.
@@ -462,8 +468,15 @@ test('GroupChatChannelSidebar pins 总工作群 at top, groups mixed project gro
     />,
   );
 
-  // 1. 总工作群 pinned at top outside machine groups; old "项目群 / 单聊" split headers are gone.
-  assert.ok(screen.getByTestId('chat-channel-item-group'));
+  // 1. 总工作群 pinned at top outside machine groups; old "项目群 / 单聊" split headers are gone;
+  //    all sidebar channel rows render 36px (size="xl" -> h-9 w-9) avatars.
+  const mainGroupRow = screen.getByTestId('chat-channel-item-group');
+  assert.ok(mainGroupRow);
+  assert.ok(mainGroupRow.querySelector('[data-group-avatar-shell="true"]')?.className.includes('h-9 w-9'));
+  const macProjRow = screen.getByTestId('chat-channel-item-project:mac-app');
+  assert.ok(macProjRow.querySelector('[data-avatar-kind="group-mosaic"]')?.className.includes('h-9 w-9'));
+  const macDmRow = screen.getByTestId('chat-channel-item-dm:local:t1:s1');
+  assert.ok(macDmRow.querySelector('[data-avatar-kind="pokemon"]')?.className.includes('h-9 w-9'));
   assert.equal(screen.queryByTestId('chat-project-groups-section'), null);
   assert.equal(screen.queryByTestId('chat-dms-section'), null);
 

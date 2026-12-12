@@ -11,7 +11,7 @@ vi.mock('@/shared/utils', () => ({ copyTextToClipboard: copyText }));
 
 function setup(selection = 'selected terminal text', readOnly = false) {
   const containerRef = createRef<HTMLDivElement>();
-  const terminal = { getSelection: () => selection, paste: vi.fn(), selectAll: vi.fn(), focus: vi.fn(), options: { disableStdin: readOnly } };
+  const terminal = { getSelection: () => selection, paste: vi.fn(), selectAll: vi.fn(), clear: vi.fn(), focus: vi.fn(), options: { disableStdin: readOnly } };
   const terminalRef = { current: terminal as unknown as Terminal | null };
   const app = render(<><div ref={containerRef} /><ShellContextMenu containerRef={containerRef} terminalRef={terminalRef} /></>);
   const open = () => {
@@ -99,4 +99,13 @@ test('read-only terminals do not offer paste', () => {
   const { open } = setup('', true);
   open();
   expect((screen.getByRole('menuitem', { name: /粘贴/ }) as HTMLButtonElement).disabled).toBe(true);
+});
+
+test('clear menu item clears the terminal buffer and restores focus', () => {
+  const { open, terminal } = setup('');
+  open();
+  fireEvent.click(screen.getByRole('menuitem', { name: '清屏' }));
+  expect(terminal.clear).toHaveBeenCalledOnce();
+  expect(terminal.focus).toHaveBeenCalled();
+  expect(screen.queryByRole('menu')).toBeNull();
 });

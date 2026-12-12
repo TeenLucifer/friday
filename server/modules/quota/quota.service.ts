@@ -10,6 +10,9 @@ import {
   collectAgyQuota,
   collectClaudeQuota,
   collectCodexQuota,
+  collectGeminiQuota,
+  collectOpenCodeQuota,
+  collectPiQuota,
   defaultFetchJson,
   type ExecCommandResult,
   type HttpJsonRequestOptions,
@@ -32,7 +35,12 @@ const PROVIDER_SORT_ORDER: Record<QuotaProviderId, number> = {
   agy: 0,
   codex: 1,
   claude: 2,
+  opencode: 3,
+  pi: 4,
+  gemini: 5,
 };
+
+const SUPPORTED_QUOTA_PROVIDER_IDS = new Set<string>(['agy', 'codex', 'claude', 'opencode', 'pi', 'gemini']);
 
 export type QuotaServiceOptions = {
   nodesService?: Pick<NodesService, 'listStoredRemoteNodes'>
@@ -53,6 +61,7 @@ export type QuotaServiceOptions = {
   fetchJson?: (url: string, options?: HttpJsonRequestOptions) => Promise<HttpJsonResponse>;
   readTextFile?: (filePath: string) => Promise<string>;
   findRecentCodexSessionFiles?: (sessionsDir: string, limit: number) => Promise<string[]>;
+  isCommandInstalled?: (commands: readonly string[]) => boolean;
   collectLocalSnapshots?: (ctx: QuotaCollectorContext) => Promise<ProviderQuotaSnapshot[]>;
 };
 
@@ -146,6 +155,7 @@ function makeFallbackErrorSnapshot(
     nodeId: ctx.nodeId,
     nodeName: ctx.nodeName,
     platform: ctx.platform,
+    installed: true,
     status: 'error',
     source: `${provider}-collector`,
     groups: [],
@@ -160,7 +170,9 @@ function isValidProviderSnapshot(candidate: unknown): candidate is ProviderQuota
   if (!candidate || typeof candidate !== 'object' || Array.isArray(candidate)) return false;
   const obj = candidate as Record<string, unknown>;
   return (
-    (obj.provider === 'agy' || obj.provider === 'codex' || obj.provider === 'claude')
+    typeof obj.provider === 'string'
+    && SUPPORTED_QUOTA_PROVIDER_IDS.has(obj.provider)
+    && typeof obj.installed === 'boolean'
     && typeof obj.status === 'string'
     && Array.isArray(obj.groups)
     && Array.isArray(obj.balances)
@@ -201,6 +213,7 @@ export function createQuotaService(options: QuotaServiceOptions = {}) {
       fetchJson,
       readTextFile: options.readTextFile,
       findRecentCodexSessionFiles: options.findRecentCodexSessionFiles,
+      isCommandInstalled: options.isCommandInstalled,
     };
 
     if (options.collectLocalSnapshots) {
@@ -215,6 +228,9 @@ export function createQuotaService(options: QuotaServiceOptions = {}) {
       { provider: 'agy', displayName: 'AGY', run: collectAgyQuota },
       { provider: 'codex', displayName: 'Codex', run: collectCodexQuota },
       { provider: 'claude', displayName: 'Claude', run: collectClaudeQuota },
+      { provider: 'opencode', displayName: 'OpenCode', run: collectOpenCodeQuota },
+      { provider: 'pi', displayName: 'Pi', run: collectPiQuota },
+      { provider: 'gemini', displayName: 'Gemini CLI', run: collectGeminiQuota },
     ];
 
     const settled = await Promise.allSettled(specs.map((spec) => spec.run(ctx)));

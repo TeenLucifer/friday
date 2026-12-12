@@ -236,11 +236,13 @@ export function useQuotaSnapshot({
   const isNodesLoading = Boolean(nodesCtx?.isLoading);
 
   const selfPeerId = nodesCtx?.selfPeerId ?? '';
+  const ctxNodes = nodesCtx?.nodes;
+  const ctxOnlineNodes = nodesCtx?.onlineNodes;
 
   const { onlineNodeIdSet, onlineNodeKey, hasNodeDirectory } = useMemo(() => {
-    const rawNodes = Array.isArray(nodesCtx?.nodes) ? nodesCtx.nodes : [];
-    const onlineList = Array.isArray(nodesCtx?.onlineNodes)
-      ? nodesCtx.onlineNodes
+    const rawNodes = Array.isArray(ctxNodes) ? ctxNodes : [];
+    const onlineList = Array.isArray(ctxOnlineNodes)
+      ? ctxOnlineNodes
       : rawNodes.filter((node) => isNodeOnline(node));
     const idSet = new Set<string>();
     if (selfPeerId) idSet.add(selfPeerId);
@@ -255,7 +257,7 @@ export function useQuotaSnapshot({
       onlineNodeKey: Array.from(idSet).sort().join(','),
       hasNodeDirectory: rawNodes.length > 0 || onlineList.length > 0,
     };
-  }, [nodesCtx?.nodes, nodesCtx?.onlineNodes, selfPeerId]);
+  }, [ctxNodes, ctxOnlineNodes, selfPeerId]);
 
   useEffect(() => {
     if (!autoFetch) return;
@@ -309,7 +311,7 @@ export function useQuotaSnapshot({
       items: filteredItems,
       lowestRemainingPercent: computeLowestRemainingPercent(filteredItems),
     };
-  }, [hasNodeDirectory, onlineNodeIdSet, state.data]);
+  }, [hasNodeDirectory, onlineNodeIdSet, selfPeerId, state.data]);
 
   return {
     ...state,

@@ -11,7 +11,42 @@ const PROVIDER_ORDER: Record<QuotaProviderId, number> = {
   agy: 0,
   codex: 1,
   claude: 2,
+  opencode: 3,
+  pi: 4,
+  gemini: 5,
 };
+
+export const SUPPORTED_QUOTA_AGENTS = [
+  'AGY',
+  'Codex',
+  'Claude Code',
+  'OpenCode',
+  'Pi',
+  'Gemini CLI',
+] as const;
+
+/** Returns true when a snapshot carries actual quota windows or balance figures. */
+export function hasEffectiveQuotaData(item: ProviderQuotaSnapshot): boolean {
+  const hasWindows = Array.isArray(item.groups) && item.groups.some((group) => group.windows.length > 0);
+  const hasBalances = Array.isArray(item.balances) && item.balances.length > 0;
+  return hasWindows || hasBalances;
+}
+
+/** Displays installed providers (or snapshots carrying effective quota/balance data) and hides uninstalled empty cards. */
+export function shouldDisplayQuotaCard(item: ProviderQuotaSnapshot): boolean {
+  return item.installed || hasEffectiveQuotaData(item);
+}
+
+/** Returns responsive grid classes sized cleanly for 1, 2, or 3+ cards so cards never stretch awkwardly. */
+export function getQuotaGridClassName(cardCount: number): string {
+  if (cardCount <= 1) {
+    return 'grid grid-cols-1 items-stretch gap-4 max-w-lg';
+  }
+  if (cardCount === 2) {
+    return 'grid grid-cols-1 items-stretch gap-4 lg:grid-cols-2 max-w-4xl';
+  }
+  return 'grid grid-cols-1 items-stretch gap-4 lg:grid-cols-2 xl:grid-cols-3';
+}
 
 function padTwo(value: number): string {
   return String(value).padStart(2, '0');
@@ -163,7 +198,7 @@ export function formatQuotaGroupDescription(description: string | null | undefin
   return trimmed;
 }
 
-/** Sorts provider snapshots canonically: AGY -> Codex -> Claude, local node first. */
+/** Sorts provider snapshots canonically: AGY -> Codex -> Claude -> OpenCode -> Pi -> Gemini CLI, local node first. */
 export function sortQuotaItems(items: ProviderQuotaSnapshot[]): ProviderQuotaSnapshot[] {
   return [...items].sort((a, b) => {
     const orderA = PROVIDER_ORDER[a.provider] ?? 99;

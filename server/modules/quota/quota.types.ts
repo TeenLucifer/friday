@@ -1,4 +1,4 @@
-export type QuotaProviderId = 'agy' | 'codex' | 'claude';
+export type QuotaProviderId = 'agy' | 'codex' | 'claude' | 'opencode' | 'pi' | 'gemini';
 
 export type QuotaStatus = 'ok' | 'unconfigured' | 'auth_expired' | 'unsupported' | 'error';
 
@@ -30,6 +30,7 @@ export type ProviderQuotaSnapshot = {
   nodeId: string;
   nodeName: string;
   platform: string;
+  installed: boolean;
   status: QuotaStatus;
   source: string;
   planLabel?: string;

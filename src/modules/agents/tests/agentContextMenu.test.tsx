@@ -190,11 +190,13 @@ afterEach(() => {
   cleanup();
 });
 
-test('buildAgentContextMenuItems enforces active/archived items, coordinator deletion lock, and offline node guards', () => {
+test('buildAgentContextMenuItems enforces coordinator archive+delete lock, non-red archive, and offline archived read-only inspection', () => {
   const noop = () => undefined;
+  const onViewAgent = vi.fn();
   const baseHandlers = {
     onOpenTerminal: noop,
     onStartDm: noop,
+    onViewAgent,
     onEditAgent: noop,
     onOpenWorkspace: noop,
     onRequestResetSession: noop,
@@ -206,12 +208,21 @@ test('buildAgentContextMenuItems enforces active/archived items, coordinator del
   const coord = mockAgentsList[0]!;
   assert.equal(isCoordinatorAgent(coord), true);
   const coordItems = buildAgentContextMenuItems(coord, baseHandlers);
+  const coordArchive = coordItems.find((item) => item.id === 'archive-agent');
+  assert.ok(coordArchive && coordArchive.type !== 'separator' && coordArchive.type !== 'label');
+  assert.equal(coordArchive.disabled, true);
+  assert.equal(Boolean(coordArchive.danger), false);
   const coordDelete = coordItems.find((item) => item.id === 'delete-agent');
   assert.ok(coordDelete && coordDelete.type !== 'separator' && coordDelete.type !== 'label');
   assert.equal(coordDelete.disabled, true);
   assert.equal(coordDelete.danger, true);
 
   const winAgent = mockAgentsList[1]!;
+  const onlineWinItems = buildAgentContextMenuItems(winAgent, baseHandlers);
+  const onlineArchive = onlineWinItems.find((item) => item.id === 'archive-agent');
+  assert.ok(onlineArchive && onlineArchive.type !== 'separator' && onlineArchive.type !== 'label');
+  assert.equal(Boolean(onlineArchive.danger), false);
+
   const offlineItems = buildAgentContextMenuItems(winAgent, { ...baseHandlers, isNodeOffline: true });
   for (const id of ['open-terminal', 'open-workspace', 'reset-session', 'archive-agent', 'delete-agent']) {
     const item = offlineItems.find((entry) => entry.id === id);
@@ -226,10 +237,19 @@ test('buildAgentContextMenuItems enforces active/archived items, coordinator del
   const archivedWorker = mockAgentsList[2]!;
   const archivedItems = buildAgentContextMenuItems(archivedWorker, baseHandlers);
   const archivedIds = archivedItems.filter((item) => item.type !== 'separator').map((item) => item.id);
-  assert.deepEqual(archivedIds, ['edit-agent', 'restore-agent', 'delete-agent']);
+  assert.deepEqual(archivedIds, ['view-agent', 'restore-agent', 'delete-agent']);
   const archivedDelete = archivedItems.find((item) => item.id === 'delete-agent');
   assert.ok(archivedDelete && archivedDelete.type !== 'separator' && archivedDelete.type !== 'label');
   assert.equal(archivedDelete.disabled, false);
+
+  // Offline archived agent still allows clicking 「查看员工详情（离线只读）」!
+  const offlineArchivedItems = buildAgentContextMenuItems(archivedWorker, { ...baseHandlers, isNodeOffline: true });
+  const offlineArchivedView = offlineArchivedItems.find((item) => item.id === 'view-agent');
+  assert.ok(offlineArchivedView && offlineArchivedView.type !== 'separator' && offlineArchivedView.type !== 'label');
+  assert.equal(offlineArchivedView.label, '查看员工详情（离线只读）');
+  assert.equal(Boolean(offlineArchivedView.disabled), false);
+  void offlineArchivedView.onSelect();
+  assert.equal(onViewAgent.mock.calls.length, 1);
 });
 
 test('SidebarAgentsPanel right-click menu supports remote nodeId actions, 2-step confirm reset/archive/delete, coordinator guard, and archived restore', async () => {
@@ -241,7 +261,7 @@ test('SidebarAgentsPanel right-click menu supports remote nodeId actions, 2-step
   const menu = screen.getByTestId('sidebar-agent-context-menu');
   assert.ok(within(menu).getByText('打开终端'));
   assert.ok(within(menu).getByText('发起私聊'));
-  assert.ok(within(menu).getByText('查看 / 编辑员工信息'));
+  assert.ok(within(menu).getByText('编辑员工信息'));
   assert.ok(within(menu).getByText('查看员工工作目录'));
   assert.ok(within(menu).getByText('重置会话（新开对话）'));
   assert.ok(within(menu).getByText('归档员工'));
@@ -266,7 +286,7 @@ test('SidebarAgentsPanel right-click menu supports remote nodeId actions, 2-step
 
   // 3. Right-click Win agent -> Edit opens AgentEditModal directly.
   fireEvent.contextMenu(winRow, { clientX: 120, clientY: 160 });
-  fireEvent.click(within(screen.getByTestId('sidebar-agent-context-menu')).getByText('查看 / 编辑员工信息'));
+  fireEvent.click(within(screen.getByTestId('sidebar-agent-context-menu')).getByText('编辑员工信息'));
   const editModal = screen.getByTestId('mock-agent-edit-modal');
   assert.equal(editModal.getAttribute('data-agent-id'), 'win-eng-4');
   assert.equal(editModal.getAttribute('data-node-id'), 'node-win');

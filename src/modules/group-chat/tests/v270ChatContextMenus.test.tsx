@@ -148,6 +148,31 @@ vi.mock('@/modules/tasks', () => ({
 }));
 
 vi.mock('@/modules/agents', () => ({
+  AgentDetailDrawer: ({
+    agent,
+    onEditAgent,
+    onClose,
+  }: {
+    agent: AgentRecord;
+    onEditAgent?: (a: AgentRecord) => void;
+    onClose: () => void;
+  }) => (
+    <div
+      data-testid="mock-agent-detail-drawer"
+      data-agent-id={agent.id}
+      data-readonly={onEditAgent ? 'false' : 'true'}
+    >
+      <span>{agent.name}</span>
+      {onEditAgent && (
+        <button type="button" onClick={() => onEditAgent(agent)}>
+          编辑员工
+        </button>
+      )}
+      <button type="button" onClick={onClose}>
+        关闭员工抽屉
+      </button>
+    </div>
+  ),
   AgentEditModal: ({ agent, onClose }: { agent: AgentRecord; onClose: () => void }) => (
     <div data-testid="mock-agent-edit-modal">
       <span>{agent.name}</span>
@@ -473,9 +498,40 @@ describe('v2.7.0 Line B: chat context menus & lightweight quote reply', () => {
     assert.equal(Boolean(within(userMenu).queryByText('@提及发送者')), false);
     assert.equal(Boolean(within(userMenu).queryByText('私聊发送者')), false);
     assert.equal(Boolean(within(userMenu).queryByText('打开该员工终端')), false);
+    // Offline remote sender disables 打开该员工终端 with clear label.
+    const offlineWinMsg: GroupMessage = {
+      ...aiMessage,
+      msgUid: 'msg-uid-win-offline',
+      sortKey: '0000000000103:0000:msg-103',
+      nodeId: 'node-win',
+      nodeName: 'Win工作机',
+      taskId: 'win-proj',
+      agentId: 'win-eng',
+      sessionId: 'sess-win-eng',
+      senderName: 'Win 工程',
+    };
+    const offlineCard = render(
+      <GroupChatMessageCard
+        message={offlineWinMsg}
+        mentionContext={{
+          members: [],
+          nodes: [
+            { nodeId: 'local', nodeName: 'MacBook Air', platform: 'darwin', reachable: true, isLocal: true },
+            { nodeId: 'node-win', nodeName: 'Win工作机', platform: 'win32', reachable: false, isLocal: false },
+          ],
+        }}
+        onOpenArtifact={vi.fn()}
+        onOpenTerminal={onOpenTerminal}
+      />,
+    );
+    fireEvent.contextMenu(offlineCard.getByTestId('group-message-bubble-msg-uid-win-offline'), { clientX: 80, clientY: 90 });
+    const offlineTermBtn = within(screen.getByTestId('group-message-context-menu-msg-uid-win-offline'))
+      .getByText('打开该员工终端（节点离线）')
+      .closest('button')!;
+    assert.equal(offlineTermBtn.disabled, true);
   });
 
-  test('image attachment right-click menu prioritizes 预览大图, 复制图片 (with fallback), 下载原图, plus 复制消息全文 / 引用回复', async () => {
+  test('image attachment right-click menu prioritizes 预览大图, 复制图片 (with fallback), 下载原图, plus 复制全文 / 引用回复', async () => {
     const fakeBlob = new Blob(['png-bytes'], { type: 'image/png' });
     testMocks.assetImage.mockResolvedValue({
       ok: true,
@@ -540,7 +596,7 @@ describe('v2.7.0 Line B: chat context menus & lightweight quote reply', () => {
 
     const imgMenu = screen.getByTestId('group-message-context-menu-msg-uid-201');
     const labels = within(imgMenu).getAllByRole('menuitem').map((el) => el.textContent?.trim());
-    assert.deepEqual(labels, ['预览大图', '复制图片', '下载原图', '复制消息全文', '引用回复']);
+    assert.deepEqual(labels, ['预览大图', '复制图片', '下载原图', '复制全文', '引用回复']);
 
     // 复制图片 falls back cleanly to copying the image originalPath when ClipboardItem is absent.
     fireEvent.click(within(imgMenu).getByText('复制图片'));
@@ -715,7 +771,7 @@ describe('v2.7.0 Line B: chat context menus & lightweight quote reply', () => {
     assert.equal(secondPayload?.content, '普通回复');
   });
 
-  test('channel sidebar context menu differentiates all 4 channel types and disables offline remote node actions', async () => {
+  test('channel sidebar context menu differentiates channel types, uses unified React confirm modal (zero window.confirm), opens AgentDetailDrawer, and guards oversight & offline channels', async () => {
     const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(true);
     const agentIndex = buildAgentAvatarIndex(SAMPLE_AGENTS);
 
@@ -771,6 +827,36 @@ describe('v2.7.0 Line B: chat context menus & lightweight quote reply', () => {
       lastSenderName: '工程 1 号',
       unreadCount: 1,
     };
+    const oversightDmChannel: GroupChannelSummary = {
+      id: 'dm:agent:local:eng-1__agent:local:friday-high',
+      kind: 'dm',
+      title: '工程 1 号 ↔ 阿尔宙斯',
+      participants: [
+        {
+          key: 'agent:local:eng-1',
+          kind: 'task',
+          nodeId: 'local',
+          taskId: 'proj-alpha',
+          agentId: 'eng-1',
+          label: '工程 1 号',
+        },
+        {
+          key: 'agent:local:friday-high',
+          kind: 'owner',
+          nodeId: 'local',
+          taskId: '_friday',
+          agentId: 'friday-high',
+          label: '阿尔宙斯',
+        },
+      ],
+      createdAt: '2026-12-01T00:00:00.000Z',
+      updatedAt: '2026-12-10T07:04:00.000Z',
+      lastMessageSortKey: '0000000000035:0000:msg-35',
+      lastMessagePreview: '接口对齐完成',
+      lastMessageAt: '2026-12-10T07:04:00.000Z',
+      lastSenderName: '工程 1 号',
+      unreadCount: 0,
+    };
     const archivedProject: GroupChannelSummary = {
       id: 'project:proj-archived',
       kind: 'group',
@@ -808,7 +894,7 @@ describe('v2.7.0 Line B: chat context menus & lightweight quote reply', () => {
 
     render(
       <GroupChatChannelSidebar
-        channels={[mainGroup, activeProject, dmChannel, archivedProject, offlineWinProject]}
+        channels={[mainGroup, activeProject, dmChannel, oversightDmChannel, archivedProject, offlineWinProject]}
         activeChannelId="group"
         members={[]}
         unassignedTasks={[]}
@@ -820,75 +906,110 @@ describe('v2.7.0 Line B: chat context menus & lightweight quote reply', () => {
       />,
     );
 
-    // 1. Main work group (`group`): only 标记为已读 (unread > 0) + 修改群徽章, no hide/archive.
+    // Hover button tooltips on project row use unified 「置顶」 and 「从列表隐藏」 (never 「置顶单聊」).
+    assert.equal(screen.getByTestId('chat-channel-pin-project:proj-alpha').getAttribute('title'), '置顶');
+    assert.equal(screen.getByTestId('chat-channel-close-project:proj-alpha').getAttribute('title'), '从列表隐藏');
+
+    // 1. Main work group (`group`): only 标记为已读 (no 修改群徽章).
     fireEvent.contextMenu(screen.getByTestId('chat-channel-item-group'), { clientX: 50, clientY: 50 });
     const mainMenu = screen.getByTestId('chat-channel-context-menu');
     assert.deepEqual(
       within(mainMenu).getAllByRole('menuitem').map((el) => el.textContent?.trim()),
-      ['标记为已读', '修改群徽章'],
+      ['标记为已读'],
     );
     fireEvent.click(within(mainMenu).getByText('标记为已读'));
     await waitFor(() => {
       assert.equal(testMocks.markRead.mock.calls.length, 1);
     });
 
-    // 2. Active project group: full set + archive confirmation.
+    // 2. Active project group: streamlined menu (no 修改群徽章, no 归档项目), unified 从列表隐藏.
     fireEvent.contextMenu(screen.getByTestId('chat-channel-item-project:proj-alpha'), { clientX: 50, clientY: 120 });
     const activeProjMenu = screen.getByTestId('chat-channel-context-menu');
     assert.deepEqual(
       within(activeProjMenu).getAllByRole('menuitem').map((el) => el.textContent?.trim()),
-      ['置顶', '标记为已读', '打开项目详情', '打开项目目录', '修改群徽章', '从侧栏隐藏', '归档项目'],
+      ['置顶', '标记为已读', '打开项目详情', '打开项目目录', '从列表隐藏'],
     );
-    const archiveItem = within(activeProjMenu).getByText('归档项目').closest('button')!;
-    assert.equal(archiveItem.dataset.danger, 'true');
-    fireEvent.click(archiveItem);
-    await waitFor(() => {
-      assert.equal(confirmSpy.mock.calls.length, 1);
-      assert.equal(testMocks.tasksClose.mock.calls.length, 1);
-      assert.deepEqual(testMocks.tasksClose.mock.calls[0], ['proj-alpha', { mode: 'archive_only' }, 'local']);
-    });
-
-    // Open project directory calls openRepoDrawer.
-    fireEvent.contextMenu(screen.getByTestId('chat-channel-item-project:proj-alpha'), { clientX: 50, clientY: 120 });
-    fireEvent.click(within(screen.getByTestId('chat-channel-context-menu')).getByText('打开项目目录'));
+    fireEvent.click(within(activeProjMenu).getByText('打开项目目录'));
     assert.equal(testMocks.openRepoDrawer.mock.calls[0]?.[0]?.path, '/Users/boss/workbench/tasks/proj-alpha');
 
-    // 3. DM channel: pin, mark read, terminal, agent detail, hide.
+    // 3. Owner 1v1 DM channel: unified 从列表隐藏; 查看员工详情 opens AgentDetailDrawer (NOT AgentEditModal).
     fireEvent.contextMenu(screen.getByTestId('chat-channel-item-dm:agent:local:eng-1'), { clientX: 50, clientY: 200 });
     const dmMenu = screen.getByTestId('chat-channel-context-menu');
     assert.deepEqual(
       within(dmMenu).getAllByRole('menuitem').map((el) => el.textContent?.trim()),
-      ['置顶', '标记为已读', '打开员工终端', '查看员工详情', '隐藏会话'],
+      ['置顶', '标记为已读', '打开员工终端', '查看员工详情', '从列表隐藏'],
     );
-    fireEvent.click(within(dmMenu).getByText('打开员工终端'));
+    fireEvent.click(within(dmMenu).getByText('查看员工详情'));
+    const dmDetailDrawer = await screen.findByTestId('mock-agent-detail-drawer');
+    assert.equal(dmDetailDrawer.getAttribute('data-agent-id'), 'eng-1');
+    assert.equal(screen.queryByTestId('mock-agent-edit-modal'), null);
+    fireEvent.click(within(dmDetailDrawer).getByText('关闭员工抽屉'));
+
+    fireEvent.contextMenu(screen.getByTestId('chat-channel-item-dm:agent:local:eng-1'), { clientX: 50, clientY: 200 });
+    fireEvent.click(within(screen.getByTestId('chat-channel-context-menu')).getByText('打开员工终端'));
     assert.equal(testMocks.openTaskSession.mock.calls[0]?.[0]?.id, 'sess-eng-1');
 
-    // 4. Archived project group: expand archived subsection -> only 打开项目详情 & 恢复项目（取消归档）.
+    // 3B. Oversight A <-> B DM omits ambiguous single-agent terminal/detail items.
+    fireEvent.click(screen.getByTestId('chat-oversight-toggle'));
+    fireEvent.contextMenu(
+      screen.getByTestId('chat-channel-item-dm:agent:local:eng-1__agent:local:friday-high'),
+      { clientX: 50, clientY: 240 },
+    );
+    const oversightMenu = screen.getByTestId('chat-channel-context-menu');
+    assert.deepEqual(
+      within(oversightMenu).getAllByRole('menuitem').map((el) => el.textContent?.trim()),
+      ['置顶', '从列表隐藏'],
+    );
+    fireEvent.keyDown(document, { key: 'Escape' });
+
+    // 4. Archived project group: 打开项目详情, 取消归档 (React confirm modal, zero window.confirm), 从列表隐藏.
     fireEvent.click(screen.getByTestId('chat-node-archived-toggle-local'));
     fireEvent.contextMenu(screen.getByTestId('chat-channel-item-project:proj-archived'), { clientX: 50, clientY: 260 });
     const archivedMenu = screen.getByTestId('chat-channel-context-menu');
     assert.deepEqual(
       within(archivedMenu).getAllByRole('menuitem').map((el) => el.textContent?.trim()),
-      ['打开项目详情', '恢复项目（取消归档）'],
+      ['打开项目详情', '取消归档', '从列表隐藏'],
     );
-    fireEvent.click(within(archivedMenu).getByText('恢复项目（取消归档）'));
+    fireEvent.click(within(archivedMenu).getByText('取消归档'));
+    const restoreModal = await screen.findByTestId('chat-context-confirm-modal');
+    assert.equal(restoreModal.getAttribute('data-confirm-kind'), 'restore-project');
+    assert.equal(testMocks.updateTask.mock.calls.length, 0);
+    fireEvent.click(screen.getByTestId('chat-context-confirm-submit'));
     await waitFor(() => {
       assert.equal(testMocks.updateTask.mock.calls.length, 1);
       assert.deepEqual(testMocks.updateTask.mock.calls[0], ['proj-archived', { status: 'in_progress' }, 'local']);
     });
+    assert.equal(confirmSpy.mock.calls.length, 0);
 
-    // 5. Offline remote node project group disables remote actions with clear disabled label.
+    // 5. Offline remote node project group disables remote directory action with clear disabled label.
     fireEvent.contextMenu(screen.getByTestId('chat-channel-item-project:win-proj'), { clientX: 50, clientY: 320 });
     const offlineMenu = screen.getByTestId('chat-channel-context-menu');
-    const disabledArchiveBtn = within(offlineMenu).getByText('归档项目（节点离线）').closest('button')!;
     const disabledDirBtn = within(offlineMenu).getByText('打开项目目录（节点离线）').closest('button')!;
-    assert.equal(disabledArchiveBtn.disabled, true);
     assert.equal(disabledDirBtn.disabled, true);
   });
 
-  test('members sidebar context menu enforces coordinator delete protection, active project remove, and archived project strict read-only semantics', async () => {
+  test('members sidebar context menu removes global archive/delete, forwards cross-node agentNodeId, uses React confirm modals, and opens read-only AgentDetailDrawer', async () => {
     const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(true);
-    const agentIndex = buildAgentAvatarIndex(SAMPLE_AGENTS);
+    const winAgent: AgentRecord = {
+      id: 'win-eng-4',
+      nodeId: 'node-win',
+      nodeName: 'Win工作机',
+      name: 'Win 工程 4 号',
+      role: '工程全栈',
+      provider: 'codex',
+      sessionId: 'sess-win-4',
+      avatarPokemonId: 383,
+      workspaceDir: 'D:\\workbench\\agents\\win-eng-4',
+      launchCwd: 'D:\\workbench',
+      status: 'active',
+      createdAt: '2026-12-01T00:00:00.000Z',
+      updatedAt: '2026-12-10T00:00:00.000Z',
+      alive: true,
+      busy: false,
+      projects: [],
+    };
+    publishAgentsSnapshot([...SAMPLE_AGENTS, winAgent] as unknown as Array<Record<string, unknown>>);
+    const agentIndex = buildAgentAvatarIndex([...SAMPLE_AGENTS, winAgent]);
     const onStartDm = vi.fn().mockResolvedValue(null);
     const onOpenTerminal = vi.fn();
     const onMentionMember = vi.fn();
@@ -917,6 +1038,15 @@ describe('v2.7.0 Line B: chat context menus & lightweight quote reply', () => {
           sessionId: 'sess-eng-1',
           label: '工程 1 号',
         },
+        {
+          key: 'agent:node-win:win-eng-4',
+          kind: 'session',
+          nodeId: 'node-win',
+          taskId: 'proj-alpha',
+          agentId: 'win-eng-4',
+          sessionId: 'sess-win-4',
+          label: 'Win 工程 4 号',
+        } as GroupChannelSummary['participants'][number],
       ],
       createdAt: '2026-12-01T00:00:00.000Z',
       updatedAt: '2026-12-10T07:00:00.000Z',
@@ -968,6 +1098,26 @@ describe('v2.7.0 Line B: chat context menus & lightweight quote reply', () => {
         lastMessageAt: null,
         messageCount: 3,
       },
+      {
+        memberId: 'node-win:proj-alpha:sess-win-4',
+        agentId: 'win-eng-4',
+        nodeId: 'node-win',
+        nodeName: 'Win工作机',
+        taskId: 'proj-alpha',
+        taskTitle: 'Alpha 项目',
+        taskStatus: 'in_progress',
+        sessionId: 'sess-win-4',
+        sessionLabel: 'Win 工程 4 号',
+        mentionHandle: 'Win 工程 4 号',
+        provider: 'codex',
+        role: 'member',
+        repos: [],
+        alive: true,
+        busy: false,
+        state: 'idle',
+        lastMessageAt: null,
+        messageCount: 1,
+      },
     ];
 
     const { rerender } = render(
@@ -985,7 +1135,7 @@ describe('v2.7.0 Line B: chat context menus & lightweight quote reply', () => {
       />,
     );
 
-    // 1. Active non-coordinator project member: full menu including 移出当前项目, 重置会话, 归档 / 删除员工.
+    // 1. Active member menu omits global 归档 / 删除员工 and opens AgentDetailDrawer on 查看员工详情.
     const engRow = screen.getByTestId('chat-member-row-local-proj-alpha-sess-eng-1');
     fireEvent.contextMenu(engRow, { clientX: 600, clientY: 120 });
     const engMenu = screen.getByTestId('chat-member-context-menu');
@@ -995,54 +1145,49 @@ describe('v2.7.0 Line B: chat context menus & lightweight quote reply', () => {
         '打开终端',
         '发起私聊',
         '在群里 @Ta',
-        '查看 / 编辑员工信息',
+        '查看员工详情',
         '查看员工工作目录',
         '移出当前项目',
         '重置会话（新开对话）',
-        '归档 / 删除员工',
       ],
     );
 
-    fireEvent.click(within(engMenu).getByText('在群里 @Ta'));
+    fireEvent.click(within(engMenu).getByText('查看员工详情'));
+    const activeDrawer = await screen.findByTestId('mock-agent-detail-drawer');
+    assert.equal(activeDrawer.getAttribute('data-agent-id'), 'eng-1');
+    assert.equal(activeDrawer.getAttribute('data-readonly'), 'false');
+    fireEvent.click(within(activeDrawer).getByText('关闭员工抽屉'));
+
+    fireEvent.contextMenu(engRow, { clientX: 600, clientY: 120 });
+    fireEvent.click(within(screen.getByTestId('chat-member-context-menu')).getByText('在群里 @Ta'));
     assert.equal(onMentionMember.mock.calls[0]?.[0]?.agentId, 'eng-1');
 
     fireEvent.contextMenu(engRow, { clientX: 600, clientY: 120 });
     fireEvent.click(within(screen.getByTestId('chat-member-context-menu')).getByText('查看员工工作目录'));
     assert.equal(testMocks.openRepoDrawer.mock.calls.at(-1)?.[0]?.path, '/Users/boss/workbench/agents/eng-1');
 
-    fireEvent.contextMenu(engRow, { clientX: 600, clientY: 120 });
+    // Cross-node member removal forwards 4th arg `agentNodeId` ('node-win') via React confirm modal!
+    const winEngRow = screen.getByTestId('chat-member-row-node-win-proj-alpha-sess-win-4');
+    fireEvent.contextMenu(winEngRow, { clientX: 600, clientY: 140 });
     fireEvent.click(within(screen.getByTestId('chat-member-context-menu')).getByText('移出当前项目'));
+    const removeModal = await screen.findByTestId('chat-context-confirm-modal');
+    assert.equal(removeModal.getAttribute('data-confirm-kind'), 'remove-member');
+    fireEvent.click(screen.getByTestId('chat-context-confirm-submit'));
     await waitFor(() => {
-      assert.deepEqual(testMocks.tasksRemoveMember.mock.calls[0], ['proj-alpha', 'eng-1', 'local']);
+      assert.deepEqual(testMocks.tasksRemoveMember.mock.calls[0], ['proj-alpha', 'win-eng-4', 'local', 'node-win']);
     });
 
     fireEvent.contextMenu(engRow, { clientX: 600, clientY: 120 });
     fireEvent.click(within(screen.getByTestId('chat-member-context-menu')).getByText('重置会话（新开对话）'));
+    const resetModal = await screen.findByTestId('chat-context-confirm-modal');
+    assert.equal(resetModal.getAttribute('data-confirm-kind'), 'reset-session');
+    fireEvent.click(screen.getByTestId('chat-context-confirm-submit'));
     await waitFor(() => {
       assert.deepEqual(testMocks.agentsResetSession.mock.calls[0], ['eng-1', 'local']);
     });
+    assert.equal(confirmSpy.mock.calls.length, 0);
 
-    fireEvent.contextMenu(engRow, { clientX: 600, clientY: 120 });
-    const archiveMemberBtn = within(screen.getByTestId('chat-member-context-menu'))
-      .getByText('归档 / 删除员工')
-      .closest('button')!;
-    assert.equal(archiveMemberBtn.dataset.danger, 'true');
-    assert.equal(archiveMemberBtn.disabled, false);
-    fireEvent.click(archiveMemberBtn);
-    await waitFor(() => {
-      assert.deepEqual(testMocks.agentsUpdate.mock.calls[0], ['eng-1', { status: 'archived' }, 'local']);
-    });
-    assert.equal(confirmSpy.mock.calls.length, 3);
-
-    // 2. Coordinator row protects against deletion (disabled danger item).
-    const coordRow = screen.getByTestId('chat-member-row-local-_friday-sess-friday');
-    fireEvent.contextMenu(coordRow, { clientX: 600, clientY: 90 });
-    const coordMenu = screen.getByTestId('chat-member-context-menu');
-    const disabledCoordDelete = within(coordMenu).getByText('归档 / 删除员工（总控不可删）').closest('button')!;
-    assert.equal(disabledCoordDelete.disabled, true);
-    assert.equal(disabledCoordDelete.dataset.danger, 'true');
-
-    // 3. Archived project group historical members sidebar is strictly read-only.
+    // 2. Archived project group historical members sidebar opens strictly read-only AgentDetailDrawer.
     rerender(
       <GroupChatMembersSidebar
         activeChannel={{
@@ -1071,6 +1216,10 @@ describe('v2.7.0 Line B: chat context menus & lightweight quote reply', () => {
     assert.equal(within(readonlyMenu).queryByText('移出当前项目'), null);
     assert.equal(within(readonlyMenu).queryByText('重置会话（新开对话）'), null);
     assert.equal(within(readonlyMenu).queryByText(/归档|删除/), null);
+
+    fireEvent.click(within(readonlyMenu).getByText('查看员工详情'));
+    const readonlyDrawer = await screen.findByTestId('mock-agent-detail-drawer');
+    assert.equal(readonlyDrawer.getAttribute('data-readonly'), 'true');
   });
 
   test('Markdown links open in a new tab with noopener noreferrer, link right-click exposes open/copy actions, and selection copy survives selection clear', async () => {

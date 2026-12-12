@@ -501,7 +501,7 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
   onQuoteMessage,
   onMentionSender,
 }: GroupChatMessageCardProps) {
-  const { nodes, selfPeerId } = useNodes();
+  const { nodes, selfPeerId, isNodeOffline: contextIsNodeOffline } = useNodes();
   const groupChatContext = useGroupChatOptional();
   const effectiveAgentAvatarIndex = agentAvatarIndex ?? groupChatContext?.agentAvatarIndex ?? null;
   const blobSyncVersion = groupChatContext?.blobSyncVersion ?? 0;
@@ -900,7 +900,7 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
         { type: 'separator', id: 'sep-image-message' },
         {
           id: 'copy-full',
-          label: '复制消息全文',
+          label: '复制全文',
           icon: <Copy className="h-3.5 w-3.5" />,
           onSelect: () => {
             void copyTextToClipboard(fullCopyMarkdown);
@@ -1013,11 +1013,32 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
         });
       }
       if (onOpenTerminal && dmTaskId) {
+        const isSenderNodeOffline =
+          isRemoteNode(normalizedTargetNodeId, selfPeerId)
+          && (
+            Boolean(contextIsNodeOffline?.(normalizedTargetNodeId))
+            || nodes.some(
+              (n) =>
+                normalizePeerId(n.id, selfPeerId) === normalizedTargetNodeId
+                && !n.isLocal
+                && n.status !== 'online',
+            )
+            || Boolean(
+              mentionContext?.nodes?.some(
+                (n) =>
+                  normalizePeerId(n.nodeId, selfPeerId) === normalizedTargetNodeId
+                  && !n.isLocal
+                  && n.reachable === false,
+              ),
+            )
+          );
         senderItems.push({
           id: 'open-terminal',
-          label: '打开该员工终端',
+          label: isSenderNodeOffline ? '打开该员工终端（节点离线）' : '打开该员工终端',
           icon: <Terminal className="h-3.5 w-3.5" />,
+          disabled: isSenderNodeOffline,
           onSelect: () => {
+            if (isSenderNodeOffline) return;
             onOpenTerminal({
               taskId: dmTaskId,
               nodeId: targetNodeId,
@@ -1036,16 +1057,19 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
     return items;
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
+    contextIsNodeOffline,
     contextMenu.state,
     dmTaskId,
     fullCopyMarkdown,
     isOwner,
     isSystem,
     isUser,
+    mentionContext?.nodes,
     message.msgUid,
     message.provider,
     message.sessionId,
     message.taskTitle,
+    nodes,
     normalizedTargetNodeId,
     onMentionSender,
     onOpenTerminal,
@@ -1054,6 +1078,7 @@ export const GroupChatMessageCard = memo(function GroupChatMessageCard({
     quoteSenderName,
     resolvedSenderAgentId,
     resolvedSenderPokemonId,
+    selfPeerId,
     senderDisplayName,
     senderMentionId,
     senderNodeTag,

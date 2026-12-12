@@ -111,6 +111,8 @@ export type AgentsContextValue = {
 };
 
 const EMPTY_MEMBERS: ProjectMemberRecord[] = [];
+const BUSY_EXIT_REFRESH_DEBOUNCE_MS = 300;
+const STALE_BUSY_SELF_HEAL_DELAY_MS = 2_500;
 const AgentsContext = createContext<AgentsContextValue | null>(null);
 
 function deriveMembersMapFromAgents(agents: AgentRecord[]): Record<string, ProjectMemberRecord[]> {
@@ -204,6 +206,10 @@ export function AgentsProvider({ children }: { children: ReactNode }) {
 
   const [rawAgents, setRawAgents] = useState<AgentRecord[]>([]);
   const [hasCompletedInitialAgentsLoad, setHasCompletedInitialAgentsLoad] = useState(false);
+  const [optimisticIdleSessions, setOptimisticIdleSessions] = useState<Record<string, number>>({});
+  const prevBusySessionIdsRef = useRef<Set<string> | null>(null);
+  const busyExitRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const staleBusyHealSignatureRef = useRef<string>('');
   const prevOnlineNodeKeyRef = useRef<string | null>(null);
   const didCheckInitialMissingRemoteRef = useRef(false);
   const rawAgentsRef = useRef<AgentRecord[]>([]);
@@ -222,10 +228,15 @@ export function AgentsProvider({ children }: { children: ReactNode }) {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      if (busyExitRefreshTimerRef.current !== null) {
+        clearTimeout(busyExitRefreshTimerRef.current);
+        busyExitRefreshTimerRef.current = null;
+      }
     };
   }, []);
 
   const refreshAgents = useCallback(async (): Promise<AgentRecord[]> => {
+    const requestStartedAt = Date.now();
     setIsLoading(true);
     setError(null);
     try {
@@ -246,10 +257,23 @@ export function AgentsProvider({ children }: { children: ReactNode }) {
       }
       const payload = await readApiJson<AgentsListResponse>(response);
       const list = Array.isArray(payload.agents) ? payload.agents : [];
-      publishAgentsSnapshot(list);
       if (mountedRef.current) {
         rawAgentsRef.current = list;
         setRawAgents(list);
+        setOptimisticIdleSessions((prev) => {
+          const entries = Object.entries(prev);
+          if (entries.length === 0) return prev;
+          let changed = false;
+          const next: Record<string, number> = {};
+          for (const [sid, exitedAt] of entries) {
+            if (exitedAt > requestStartedAt) {
+              next[sid] = exitedAt;
+            } else {
+              changed = true;
+            }
+          }
+          return changed ? next : prev;
+        });
       }
       return list;
     } catch (err) {
@@ -472,6 +496,121 @@ export function AgentsProvider({ children }: { children: ReactNode }) {
     };
   }, [hasAuthenticatedUser, isAuthLoading, refreshAgents, refreshTemplates, selfPeerId]);
 
+  // Watch local busySessionIds transitions (busy -> idle):
+  // - 0ms optimistic clear for exited sessions so UI spinners never stick on stale rawAgents.busy=true;
+  // - 300ms debounced refreshAgents() to hydrate authoritative backend state.
+  const busySessionKey = useMemo(
+    () => (busySessionIds ? [...busySessionIds].sort().join('\u0000') : ''),
+    [busySessionIds],
+  );
+
+  useEffect(() => {
+    if (!busySessionIds) {
+      prevBusySessionIdsRef.current = null;
+      return undefined;
+    }
+
+    const currentSet = new Set(busySessionIds);
+    const prevSet = prevBusySessionIdsRef.current;
+    prevBusySessionIdsRef.current = currentSet;
+
+    if (!prevSet) {
+      return undefined;
+    }
+
+    const exitedIds: string[] = [];
+    for (const id of prevSet) {
+      if (!currentSet.has(id)) {
+        exitedIds.push(id);
+      }
+    }
+
+    const reenteredIds: string[] = [];
+    for (const id of currentSet) {
+      if (!prevSet.has(id)) {
+        reenteredIds.push(id);
+      }
+    }
+
+    if (exitedIds.length > 0 || reenteredIds.length > 0) {
+      const now = Date.now();
+      setOptimisticIdleSessions((prev) => {
+        let changed = false;
+        const next = { ...prev };
+        for (const id of reenteredIds) {
+          if (id in next) {
+            delete next[id];
+            changed = true;
+          }
+        }
+        for (const id of exitedIds) {
+          next[id] = now;
+          changed = true;
+        }
+        return changed ? next : prev;
+      });
+    }
+
+    if (exitedIds.length === 0) {
+      return;
+    }
+    if (!IS_PLATFORM && (isAuthLoading || !hasAuthenticatedUser)) {
+      return;
+    }
+
+    // Store timer in ref so another session entering busySessionIds does NOT cancel
+    // a pending busy -> idle refresh scheduled for an earlier exited session.
+    if (busyExitRefreshTimerRef.current !== null) {
+      clearTimeout(busyExitRefreshTimerRef.current);
+    }
+    busyExitRefreshTimerRef.current = setTimeout(() => {
+      busyExitRefreshTimerRef.current = null;
+      if (mountedRef.current) {
+        void refreshAgents();
+      }
+    }, BUSY_EXIT_REFRESH_DEBOUNCE_MS);
+  }, [busySessionIds, busySessionKey, hasAuthenticatedUser, isAuthLoading, refreshAgents]);
+
+  // Cold-start / race self-heal: if rawAgents still reports a local agent as busy/running
+  // while busySessionIds does not include its sessionId (e.g. /api/agents ran right as a reply finished
+  // and /api/sessions/running first poll was already empty), schedule a single bounded delayed refresh.
+  const staleLocalBusySignature = useMemo(() => {
+    if (!hasCompletedInitialAgentsLoad || !busySessionIds) return '';
+    const staleKeys: string[] = [];
+    for (const agent of rawAgents) {
+      const nid = normalizePeerId(agent.nodeId, selfPeerId);
+      if (!isLocalNode(nid, selfPeerId)) continue;
+      if (!agent.busy && agent.ptyState !== 'running') continue;
+      if (agent.sessionId && (busySessionIds.has(agent.sessionId) || agent.sessionId in optimisticIdleSessions)) {
+        continue;
+      }
+      staleKeys.push(`${agent.id}:${agent.sessionId ?? ''}:${agent.updatedAt ?? ''}`);
+    }
+    return staleKeys.sort().join('|');
+  }, [busySessionIds, hasCompletedInitialAgentsLoad, optimisticIdleSessions, rawAgents, selfPeerId]);
+
+  useEffect(() => {
+    if (!staleLocalBusySignature) {
+      staleBusyHealSignatureRef.current = '';
+      return undefined;
+    }
+    if (!IS_PLATFORM && (isAuthLoading || !hasAuthenticatedUser)) {
+      return undefined;
+    }
+    if (staleBusyHealSignatureRef.current === staleLocalBusySignature) {
+      return undefined;
+    }
+
+    const timer = setTimeout(() => {
+      if (!mountedRef.current) return;
+      staleBusyHealSignatureRef.current = staleLocalBusySignature;
+      void refreshAgents();
+    }, STALE_BUSY_SELF_HEAL_DELAY_MS);
+    return () => {
+      clearTimeout(timer);
+    };
+  }, [hasAuthenticatedUser, isAuthLoading, refreshAgents, staleLocalBusySignature]);
+
   const offlineRemoteNodeIds = useMemo(() => {
     const set = new Set<string>();
     for (const node of nodesContext?.nodes ?? []) {
@@ -488,6 +627,7 @@ export function AgentsProvider({ children }: { children: ReactNode }) {
   // (`alive`/`busy`/`ptyState`) in 0ms on disconnect while preserving persistent profile/avatar/level/EXP.
   const agents = useMemo<AgentRecord[]>(() => {
     if (rawAgents.length === 0) return rawAgents;
+    const hasOptimisticIdle = Object.keys(optimisticIdleSessions).length > 0;
     let changed = false;
     const next = rawAgents.map((agent) => {
       const nid = normalizePeerId(agent.nodeId, selfPeerId);
@@ -498,23 +638,36 @@ export function AgentsProvider({ children }: { children: ReactNode }) {
         changed = true;
         return { ...agent, alive: false, busy: false, ptyState: 'exited' as const };
       }
-      if (
-        busySessionIds
-        && busySessionIds.size > 0
-        && isLocalNode(nid, selfPeerId)
-        && agent.sessionId
-        && busySessionIds.has(agent.sessionId)
-      ) {
-        if (agent.alive && agent.busy && agent.ptyState === 'running') {
-          return agent;
+      if (isLocalNode(nid, selfPeerId) && agent.sessionId) {
+        if (busySessionIds && busySessionIds.size > 0 && busySessionIds.has(agent.sessionId)) {
+          if (agent.alive && agent.busy && agent.ptyState === 'running') {
+            return agent;
+          }
+          changed = true;
+          return { ...agent, alive: true, busy: true, ptyState: 'running' as const };
         }
-        changed = true;
-        return { ...agent, alive: true, busy: true, ptyState: 'running' as const };
+        if (hasOptimisticIdle && agent.sessionId in optimisticIdleSessions) {
+          if (!agent.busy && agent.ptyState !== 'running') {
+            return agent;
+          }
+          changed = true;
+          return {
+            ...agent,
+            busy: false,
+            ptyState: agent.alive ? ('idle' as const) : ('exited' as const),
+          };
+        }
       }
       return agent;
     });
     return changed ? next : rawAgents;
-  }, [busySessionIds, offlineRemoteNodeIds, rawAgents, selfPeerId]);
+  }, [busySessionIds, offlineRemoteNodeIds, optimisticIdleSessions, rawAgents, selfPeerId]);
+
+  // Keep peer modules (KanbanBoard, TaskDetailDrawer, GroupChatContext) synced with 0ms live overlay changes.
+  useEffect(() => {
+    if (!hasCompletedInitialAgentsLoad && agents.length === 0) return;
+    publishAgentsSnapshot(agents);
+  }, [agents, hasCompletedInitialAgentsLoad]);
 
   const membersByProjectKey = useMemo<Record<string, ProjectMemberRecord[]>>(() => {
     const derived = deriveMembersMapFromAgents(agents);

@@ -42,7 +42,7 @@ import {
   type TaskCloseMode,
   type TaskProjectMemberRecord,
 } from '@/modules/tasks/utils/taskBoardApi';
-import { authenticatedFetch, readApiJson } from '@/shared/api';
+import { authenticatedFetch, readApiJson, subscribeAgentsSnapshot } from '@/shared/api';
 import {
   COORDINATOR_TASK_ID,
   isRemoteNode,
@@ -178,6 +178,15 @@ export default function TaskDetailDrawer({
 
   const allAgents = fetchedAgents.length > 0 ? fetchedAgents : availableAgents;
   const currentProjectAvatar = overrideAvatar !== undefined ? overrideAvatar : readTaskAvatar(task);
+
+  useEffect(() => {
+    if (typeof subscribeAgentsSnapshot !== 'function') return undefined;
+    return subscribeAgentsSnapshot((liveAgents) => {
+      if (Array.isArray(liveAgents) && liveAgents.length > 0) {
+        setFetchedAgents(liveAgents as unknown as TaskAgentRecord[]);
+      }
+    });
+  }, []);
 
   // Close drawer on Escape key (yield to nested avatar picker modal when open).
   useEffect(() => {
@@ -330,12 +339,12 @@ export default function TaskDetailDrawer({
       const fromPool = agentByCompositeKey.get(compositeKey) ?? agentById.get(member.agentId);
       collected.push({
         id: member.agentId,
-        name: member.agent?.name ?? fromPool?.name ?? member.agentId,
+        name: fromPool?.name ?? member.agent?.name ?? member.agentId,
         role: fromPool?.role?.trim() || member.agent?.role?.trim() || '成员',
         nodeId: fromPool?.nodeId ?? member.agent?.nodeId ?? member.agentNodeId,
         nodeName: fromPool?.nodeName,
-        sessionId: member.agent?.sessionId ?? fromPool?.sessionId ?? null,
-        avatarPokemonId: member.agent?.avatarPokemonId ?? fromPool?.avatarPokemonId ?? null,
+        sessionId: fromPool?.sessionId ?? member.agent?.sessionId ?? null,
+        avatarPokemonId: fromPool?.avatarPokemonId ?? member.agent?.avatarPokemonId ?? null,
       });
     }
     for (const agent of allAgents) {
@@ -652,7 +661,7 @@ export default function TaskDetailDrawer({
 
   const handleOpenMemberTerminal = (member: TaskProjectMemberRecord) => {
     const compositeKey = makeMemberCompositeKey(member.agentNodeId, member.agentId);
-    const agent = member.agent ?? agentByCompositeKey.get(compositeKey) ?? agentById.get(member.agentId);
+    const agent = agentByCompositeKey.get(compositeKey) ?? member.agent ?? agentById.get(member.agentId);
     if (!agent?.sessionId) return;
     const preferredRepo = task.repos[0];
     workspaceActions.openTaskSession(
@@ -670,7 +679,7 @@ export default function TaskDetailDrawer({
   const handleStartMemberDm = async (member: TaskProjectMemberRecord) => {
     if (!groupChat) return;
     const compositeKey = makeMemberCompositeKey(member.agentNodeId, member.agentId);
-    const agent = member.agent ?? agentByCompositeKey.get(compositeKey) ?? agentById.get(member.agentId);
+    const agent = agentByCompositeKey.get(compositeKey) ?? member.agent ?? agentById.get(member.agentId);
     const channel = await groupChat.startDmChannel({
       toTaskId: task.id,
       toNodeId: member.agentNodeId || activeNodeId,
@@ -961,6 +970,7 @@ export default function TaskDetailDrawer({
               agentByCompositeKey={agentByCompositeKey}
               agentById={agentById}
               nodeNameById={nodeNameById}
+              selfPeerId={selfPeerId}
               busySessionIds={busySessionIds}
               canStartDm={Boolean(groupChat)}
               readOnly={isNodeOffline}

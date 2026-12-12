@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import type { RefObject } from 'react';
 import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
+import { ClipboardPaste, Copy, Eraser, TextSelect } from 'lucide-react';
 import type { Terminal } from '@xterm/xterm';
 
 import { copyTextToClipboard } from '@/shared/utils';
@@ -30,7 +31,12 @@ export default function ShellContextMenu({ containerRef, terminalRef }: ShellCon
       if (!terminalRef.current || event.shiftKey) return;
       event.preventDefault();
       event.stopPropagation();
-      setMenu({ x: event.clientX, y: event.clientY, selection: terminalRef.current.getSelection(), readOnly: Boolean(terminalRef.current.options.disableStdin) });
+      setMenu({
+        x: event.clientX,
+        y: event.clientY,
+        selection: terminalRef.current.getSelection(),
+        readOnly: Boolean(terminalRef.current.options.disableStdin),
+      });
     };
     container?.addEventListener('contextmenu', open, true);
     return () => {
@@ -42,13 +48,28 @@ export default function ShellContextMenu({ containerRef, terminalRef }: ShellCon
   useEffect(() => {
     if (!menu) return;
     const dismiss = () => setMenu(null);
-    const outside = (event: PointerEvent) => { if (!menuRef.current?.contains(event.target as Node)) dismiss(); };
+    const outside = (event: PointerEvent) => {
+      if (!menuRef.current?.contains(event.target as Node)) dismiss();
+    };
     const key = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
         event.preventDefault();
         event.stopPropagation();
         dismiss();
         terminalRef.current?.focus();
+      } else if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+        event.preventDefault();
+        event.stopPropagation();
+        const enabledButtons = [
+          ...(menuRef.current?.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not(:disabled)') || []),
+        ];
+        if (enabledButtons.length === 0) return;
+        const idx = enabledButtons.indexOf(document.activeElement as HTMLButtonElement);
+        const nextIdx =
+          idx === -1
+            ? (event.key === 'ArrowDown' ? 0 : enabledButtons.length - 1)
+            : (idx + (event.key === 'ArrowDown' ? 1 : enabledButtons.length - 1)) % enabledButtons.length;
+        enabledButtons[nextIdx]?.focus();
       } else if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'v') {
         terminalRef.current?.focus();
         dismiss();
@@ -67,7 +88,10 @@ export default function ShellContextMenu({ containerRef, terminalRef }: ShellCon
   }, [menu, terminalRef]);
 
   if (!menu) return null;
-  const finish = () => { setMenu(null); terminalRef.current?.focus(); };
+  const finish = () => {
+    setMenu(null);
+    terminalRef.current?.focus();
+  };
   const paste = async () => {
     const terminal = terminalRef.current;
     if (!terminal || terminal.options.disableStdin) return;
@@ -80,26 +104,93 @@ export default function ShellContextMenu({ containerRef, terminalRef }: ShellCon
       }
       finish();
     } catch {
-      if (mounted.current) setMenu((current) => current ? { ...current, error: pasteHint } : null);
+      if (mounted.current) setMenu((current) => (current ? { ...current, error: pasteHint } : null));
       terminal.focus();
     }
   };
-  const entryClass = 'flex w-full items-center justify-between rounded px-3 py-1.5 text-left text-sm hover:bg-accent disabled:cursor-default disabled:opacity-40';
+  const entryClass =
+    'flex w-full items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-left text-xs text-popover-foreground transition-colors hover:bg-accent hover:text-accent-foreground focus:bg-accent focus:outline-none disabled:cursor-not-allowed disabled:opacity-45';
   return createPortal(
-    <div ref={menuRef} role="menu" aria-label={t('shell.contextMenu.label')}
-      className="fixed z-[10000] w-52 rounded-md border border-border bg-popover p-1 text-popover-foreground shadow-lg"
-      style={{ left: Math.max(8, Math.min(menu.x, window.innerWidth - 216)), top: Math.max(8, Math.min(menu.y, window.innerHeight - (menu.error || !canReadClipboard ? 170 : 116))) }}
+    <div
+      ref={menuRef}
+      data-escape-layer
+      role="menu"
+      aria-label={t('shell.contextMenu.label')}
+      className="fixed z-[10000] min-w-[188px] max-w-[240px] rounded-lg border border-border/80 bg-popover p-1 text-popover-foreground shadow-xl"
+      style={{
+        left: Math.max(8, Math.min(menu.x, window.innerWidth - 216)),
+        top: Math.max(8, Math.min(menu.y, window.innerHeight - (menu.error || !canReadClipboard ? 204 : 156))),
+      }}
       onMouseDown={(event) => event.preventDefault()}
-      onContextMenu={(event) => { event.preventDefault(); event.stopPropagation(); }}>
-      <button type="button" role="menuitem" className={entryClass} disabled={!menu.selection}
-        onClick={() => { void copyTextToClipboard(menu.selection); finish(); }}>{t('shell.contextMenu.copy')}</button>
-      <button type="button" role="menuitem" className={entryClass} disabled={!canReadClipboard || menu.readOnly}
-        title={!canReadClipboard ? pasteHint : undefined} onClick={() => void paste()}>
-        {t('shell.contextMenu.paste')}<span className="text-xs text-muted-foreground">{pasteShortcut}</span>
+      onContextMenu={(event) => {
+        event.preventDefault();
+        event.stopPropagation();
+      }}
+    >
+      <button
+        type="button"
+        role="menuitem"
+        className={entryClass}
+        disabled={!menu.selection}
+        onClick={() => {
+          void copyTextToClipboard(menu.selection);
+          finish();
+        }}
+      >
+        <span className="inline-flex items-center gap-2">
+          <Copy className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+          <span>{t('shell.contextMenu.copy')}</span>
+        </span>
       </button>
-      <button type="button" role="menuitem" className={entryClass}
-        onClick={() => { terminalRef.current?.selectAll(); finish(); }}>{t('shell.contextMenu.selectAll')}</button>
-      {(menu.error || !canReadClipboard) && <p role="status" className="border-t border-border px-3 py-2 text-xs text-muted-foreground">{menu.error || pasteHint}</p>}
-    </div>, document.body,
+      <button
+        type="button"
+        role="menuitem"
+        className={entryClass}
+        disabled={!canReadClipboard || menu.readOnly}
+        title={!canReadClipboard ? pasteHint : undefined}
+        onClick={() => void paste()}
+      >
+        <span className="inline-flex items-center gap-2">
+          <ClipboardPaste className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+          <span>{t('shell.contextMenu.paste')}</span>
+        </span>
+        <span className="text-[10px] text-muted-foreground">{pasteShortcut}</span>
+      </button>
+      <button
+        type="button"
+        role="menuitem"
+        className={entryClass}
+        onClick={() => {
+          terminalRef.current?.selectAll();
+          finish();
+        }}
+      >
+        <span className="inline-flex items-center gap-2">
+          <TextSelect className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+          <span>{t('shell.contextMenu.selectAll')}</span>
+        </span>
+      </button>
+      <div className="my-1 border-t border-border/70" role="separator" />
+      <button
+        type="button"
+        role="menuitem"
+        className={entryClass}
+        onClick={() => {
+          terminalRef.current?.clear();
+          finish();
+        }}
+      >
+        <span className="inline-flex items-center gap-2">
+          <Eraser className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+          <span>{t('shell.contextMenu.clear', { defaultValue: '清屏' })}</span>
+        </span>
+      </button>
+      {(menu.error || !canReadClipboard) && (
+        <p role="status" className="mt-1 border-t border-border/70 px-2.5 py-1.5 text-[11px] leading-snug text-muted-foreground">
+          {menu.error || pasteHint}
+        </p>
+      )}
+    </div>,
+    document.body,
   );
 }

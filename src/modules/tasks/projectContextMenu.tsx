@@ -3,7 +3,6 @@ import { createPortal } from 'react-dom';
 import {
   Archive,
   ArchiveRestore,
-  BookOpen,
   FileText,
   FolderOpen,
   ListPlus,
@@ -36,10 +35,11 @@ export type ProjectPendingConfirmAction =
 export type BuildProjectContextMenuOptions = {
   isNodeOffline?: boolean;
   canOpenGroupChat?: boolean;
+  hasCachedGroupChat?: boolean;
   onOpenGroupChat: (task: WorkbenchTask, nodeId: string) => void | Promise<void>;
   onOpenDetail: (task: WorkbenchTask, nodeId: string) => void;
   onOpenDirectory: (task: WorkbenchTask, nodeId: string) => void;
-  onOpenReadme: (task: WorkbenchTask, nodeId: string) => void;
+  onOpenReadme?: (task: WorkbenchTask, nodeId: string) => void;
   onEditProject: (task: WorkbenchTask, nodeId: string) => void;
   onCreateSubtask: (task: WorkbenchTask, nodeId: string) => void;
   onRequestArchive: (task: WorkbenchTask, nodeId: string) => void;
@@ -65,6 +65,7 @@ export async function openProjectGroupChatChannel(
   groupChat: ReturnType<typeof useGroupChatOptional>,
   projectId: string,
   projectNodeId: string,
+  options?: { isNodeOffline?: boolean },
 ): Promise<void> {
   if (!groupChat) return;
   const normalizedNode = normalizePeerId(projectNodeId);
@@ -78,17 +79,25 @@ export async function openProjectGroupChatChannel(
     return;
   }
 
-  const response = await api.tasks.openProjectGroupChat(
-    projectId,
-    isRemoteNode(normalizedNode) ? normalizedNode : undefined,
-  );
-  const payload = await readApiJson<{ ok?: boolean; channel?: GroupChannelSummary }>(response);
-  const channelId = payload.channel?.id?.trim();
-  await groupChat.refreshChannels();
-  if (channelId) {
-    groupChat.openGroupChat(channelId);
-  } else {
-    groupChat.openGroupChat();
+  if (options?.isNodeOffline) {
+    return;
+  }
+
+  try {
+    const response = await api.tasks.openProjectGroupChat(
+      projectId,
+      isRemoteNode(normalizedNode) ? normalizedNode : undefined,
+    );
+    const payload = await readApiJson<{ ok?: boolean; channel?: GroupChannelSummary }>(response);
+    const channelId = payload.channel?.id?.trim();
+    await groupChat.refreshChannels();
+    if (channelId) {
+      groupChat.openGroupChat(channelId);
+    } else {
+      groupChat.openGroupChat();
+    }
+  } catch {
+    // Gracefully absorb transient / offline proxy failures without throwing unhandled rejections.
   }
 }
 
@@ -105,15 +114,15 @@ export function buildProjectContextMenuItems(
   const isArchived = target.isArchived ?? task.status === 'archived';
   const isOffline = Boolean(options.isNodeOffline);
   const hasTaskDir = Boolean(task.taskDir?.trim());
-  const hasReadme = Boolean(resolveProjectReadmePath(task));
+  const isGroupChatOfflineBlocked = isOffline && options.hasCachedGroupChat === false;
 
   if (isArchived) {
     return [
       {
         id: 'open-group-chat',
-        label: '进入项目群',
+        label: isGroupChatOfflineBlocked ? '进入项目群（节点离线）' : '进入项目群',
         icon: <MessageSquare className="h-3.5 w-3.5" />,
-        disabled: options.canOpenGroupChat === false,
+        disabled: options.canOpenGroupChat === false || isGroupChatOfflineBlocked,
         onSelect: () => options.onOpenGroupChat(task, normalizedNode),
       },
       {
@@ -132,7 +141,7 @@ export function buildProjectContextMenuItems(
       { type: 'separator', id: 'sep-archived-lifecycle' },
       {
         id: 'restore-project',
-        label: '恢复项目（取消归档）',
+        label: '取消归档',
         icon: <ArchiveRestore className="h-3.5 w-3.5" />,
         disabled: isOffline,
         onSelect: () => options.onRequestRestore(task, normalizedNode),
@@ -151,9 +160,9 @@ export function buildProjectContextMenuItems(
   return [
     {
       id: 'open-group-chat',
-      label: '进入项目群',
+      label: isGroupChatOfflineBlocked ? '进入项目群（节点离线）' : '进入项目群',
       icon: <MessageSquare className="h-3.5 w-3.5" />,
-      disabled: options.canOpenGroupChat === false,
+      disabled: options.canOpenGroupChat === false || isGroupChatOfflineBlocked,
       onSelect: () => options.onOpenGroupChat(task, normalizedNode),
     },
     {
@@ -168,13 +177,6 @@ export function buildProjectContextMenuItems(
       icon: <FolderOpen className="h-3.5 w-3.5" />,
       disabled: isOffline || !hasTaskDir,
       onSelect: () => options.onOpenDirectory(task, normalizedNode),
-    },
-    {
-      id: 'open-readme',
-      label: '查看 README',
-      icon: <BookOpen className="h-3.5 w-3.5" />,
-      disabled: isOffline || !hasReadme,
-      onSelect: () => options.onOpenReadme(task, normalizedNode),
     },
     { type: 'separator', id: 'sep-project-edit' },
     {
@@ -257,8 +259,8 @@ export function ProjectActionConfirmModal({
         }
       : kind === 'restore'
         ? {
-            title: '恢复项目（取消归档）',
-            headline: `确认恢复项目「${task.title}」为进行中？`,
+            title: '取消归档',
+            headline: `确认取消归档项目「${task.title}」？`,
             description: '项目将重新出现在活跃项目列表与看板中，对应项目群也将恢复至活跃分组。',
             confirmLabel: '确认恢复',
             danger: false,

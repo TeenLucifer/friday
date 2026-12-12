@@ -13,8 +13,11 @@ import {
   formatResetClock,
   formatResetCountdown,
   getQuotaBarTone,
+  getQuotaGridClassName,
+  shouldDisplayQuotaCard,
   shouldShowGroupHeader,
   sortQuotaItems,
+  SUPPORTED_QUOTA_AGENTS,
 } from '@/modules/sidebar/utils/quotaFormat';
 import { setCurrentSelfPeerId } from '@/shared/nodeRouting';
 import type { ProviderQuotaSnapshot, QuotaResponse } from '@/shared/types';
@@ -102,6 +105,7 @@ function buildSampleQuotaResponse(nowMs: number): QuotaResponse {
         nodeId: 'win-1',
         nodeName: 'Win 工作机',
         platform: 'win32',
+        installed: true,
         status: 'unsupported',
         planLabel: 'OneAPI',
         endpoint: 'https://relay.example.com/v1?secret=should-hide',
@@ -117,6 +121,7 @@ function buildSampleQuotaResponse(nowMs: number): QuotaResponse {
         nodeId: 'local',
         nodeName: 'MacBook',
         platform: 'darwin',
+        installed: true,
         status: 'ok',
         planLabel: 'Pro',
         groups: [
@@ -158,6 +163,7 @@ function buildSampleQuotaResponse(nowMs: number): QuotaResponse {
         nodeId: 'local',
         nodeName: 'MacBook',
         platform: 'darwin',
+        installed: true,
         status: 'ok',
         groups: [
           {
@@ -197,6 +203,7 @@ function buildSampleQuotaResponse(nowMs: number): QuotaResponse {
         nodeId: 'local',
         nodeName: 'MacBook',
         platform: 'darwin',
+        installed: true,
         status: 'ok',
         planLabel: 'DeepSeek',
         groups: [],
@@ -283,6 +290,7 @@ test('Quota formatting helpers handle thresholds, reset countdown/clock, dedupli
       displayName: 'Claude',
       nodeId: 'win-1',
       nodeName: 'Win',
+      installed: true,
       status: 'unsupported',
       groups: [],
       balances: [],
@@ -294,6 +302,7 @@ test('Quota formatting helpers handle thresholds, reset countdown/clock, dedupli
       displayName: 'Claude',
       nodeId: 'local',
       nodeName: 'Mac',
+      installed: true,
       status: 'ok',
       groups: [],
       balances: [],
@@ -305,6 +314,7 @@ test('Quota formatting helpers handle thresholds, reset countdown/clock, dedupli
       displayName: 'Codex',
       nodeId: 'local',
       nodeName: 'Mac',
+      installed: true,
       status: 'ok',
       groups: [],
       balances: [],
@@ -316,6 +326,7 @@ test('Quota formatting helpers handle thresholds, reset countdown/clock, dedupli
       displayName: 'AGY',
       nodeId: 'local',
       nodeName: 'Mac',
+      installed: true,
       status: 'ok',
       groups: [],
       balances: [],
@@ -446,12 +457,13 @@ test('QuotaBoardPanel renders wide-screen responsive grid, full AGY group info, 
   assert.equal(Boolean(screen.queryByTestId('quota-provider-section-agy-local')), false);
   assert.equal(Boolean(screen.queryByTestId('quota-board-low-pill')), false);
 
-  // Verify Claude WIN unsupported muted state strips query params from endpoint and omits redundant per-card WIN badge.
+  // Verify Claude WIN unsupported muted state strips query params from endpoint and tooltip title, and omits redundant per-card WIN badge.
   const claudeWin = screen.getByTestId('quota-provider-section-claude-win-1');
   assert.equal(Boolean(screen.queryByTestId('quota-platform-badge-claude-win-1')), false);
   assert.ok(screen.getByTestId('quota-muted-state-claude-win-1'));
   assert.ok(within(claudeWin).getByText('中转站未提供余额查询接口'));
-  assert.ok(within(claudeWin).getByText('relay.example.com'));
+  const endpointEl = within(claudeWin).getByText('relay.example.com');
+  assert.equal(endpointEl.getAttribute('title'), 'relay.example.com');
   assert.equal(claudeWin.textContent?.includes('should-hide'), false);
 
   // Switch to Linux node with zero quota items -> displays concise node-specific empty state.
@@ -489,6 +501,7 @@ test('QuotaBoardPanel renders unconfigured, auth_expired, error states and suppo
             nodeId: 'local',
             nodeName: 'MacBook',
             platform: 'darwin',
+            installed: true,
             status: 'auth_expired',
             groups: [],
             balances: [],
@@ -502,6 +515,7 @@ test('QuotaBoardPanel renders unconfigured, auth_expired, error states and suppo
             nodeId: 'local',
             nodeName: 'MacBook',
             platform: 'darwin',
+            installed: true,
             status: 'unconfigured',
             groups: [],
             balances: [],
@@ -514,6 +528,7 @@ test('QuotaBoardPanel renders unconfigured, auth_expired, error states and suppo
             nodeId: 'local',
             nodeName: 'MacBook',
             platform: 'darwin',
+            installed: true,
             status: 'error',
             groups: [],
             balances: [],
@@ -536,6 +551,7 @@ test('QuotaBoardPanel renders unconfigured, auth_expired, error states and suppo
             nodeId: 'local',
             nodeName: 'MacBook',
             platform: 'darwin',
+            installed: true,
             status: 'ok',
             groups: [
               {
@@ -809,6 +825,7 @@ test('useQuotaSnapshot immediately filters offline remote node items, recomputes
     nodeId: 'win-1',
     nodeName: 'Win 工作机',
     platform: 'win32',
+    installed: true,
     status: 'ok',
     planLabel: 'Pro',
     groups: [
@@ -857,4 +874,265 @@ test('useQuotaSnapshot immediately filters offline remote node items, recomputes
     assert.equal(mockQuotaGet.mock.calls.length, 2);
   });
   assert.deepEqual(mockQuotaGet.mock.calls[1][0], { scope: 'all', refresh: true });
+});
+
+test('v3.2.1 dynamic quota visibility hides uninstalled empty cards, adapts 1/2/3+ grid layout, and renders 0-installed supported agents empty state', async () => {
+  // Helper assertions
+  assert.equal(getQuotaGridClassName(1).includes('max-w-lg'), true);
+  assert.equal(getQuotaGridClassName(1).includes('lg:grid-cols-2'), false);
+  assert.equal(getQuotaGridClassName(2).includes('lg:grid-cols-2'), true);
+  assert.equal(getQuotaGridClassName(2).includes('xl:grid-cols-3'), false);
+  assert.equal(getQuotaGridClassName(3).includes('xl:grid-cols-3'), true);
+
+  assert.equal(
+    shouldDisplayQuotaCard({
+      provider: 'opencode',
+      displayName: 'OpenCode',
+      nodeId: 'linux-1',
+      nodeName: 'Linux 小新',
+      installed: false,
+      status: 'unconfigured',
+      groups: [],
+      balances: [],
+      lowestRemainingPercent: null,
+      fetchedAt: '2026-12-12T10:00:00.000Z',
+    }),
+    false,
+  );
+  // Even if installed === false, valid balance data keeps the card visible.
+  assert.equal(
+    shouldDisplayQuotaCard({
+      provider: 'claude',
+      displayName: 'Claude',
+      nodeId: 'linux-1',
+      nodeName: 'Linux 小新',
+      installed: false,
+      status: 'ok',
+      groups: [],
+      balances: [{ currency: 'CNY', amount: 25, display: '¥25.00' }],
+      lowestRemainingPercent: null,
+      fetchedAt: '2026-12-12T10:00:00.000Z',
+    }),
+    true,
+  );
+  // Installed but unconfigured / auth_expired / unsupported stays visible.
+  assert.equal(
+    shouldDisplayQuotaCard({
+      provider: 'gemini',
+      displayName: 'Gemini CLI',
+      nodeId: 'local',
+      nodeName: 'MacBook',
+      installed: true,
+      status: 'unconfigured',
+      groups: [],
+      balances: [],
+      lowestRemainingPercent: null,
+      fetchedAt: '2026-12-12T10:00:00.000Z',
+    }),
+    true,
+  );
+
+  // 6-provider canonical sort order
+  const sixUnsorted: ProviderQuotaSnapshot[] = (['gemini', 'pi', 'opencode', 'claude', 'codex', 'agy'] as const).map(
+    (provider) => ({
+      provider,
+      displayName: provider,
+      nodeId: 'local',
+      nodeName: 'MacBook',
+      installed: true,
+      status: 'ok',
+      groups: [],
+      balances: [],
+      lowestRemainingPercent: null,
+      fetchedAt: '2026-12-12T10:00:00.000Z',
+    }),
+  );
+  assert.deepEqual(
+    sortQuotaItems(sixUnsorted).map((i) => i.provider),
+    ['agy', 'codex', 'claude', 'opencode', 'pi', 'gemini'],
+  );
+
+  const nowIso = new Date().toISOString();
+  mockQuotaGet.mockResolvedValueOnce(
+    makeJsonResponse({
+      queriedAt: nowIso,
+      cached: false,
+      lowestRemainingPercent: null,
+      items: [
+        // local node: 2 installed cards (Claude ok + OpenCode unconfigured) and 4 uninstalled cards -> 2-column grid
+        {
+          provider: 'agy',
+          displayName: 'AGY',
+          nodeId: 'local',
+          nodeName: 'MacBook',
+          platform: 'darwin',
+          installed: false,
+          status: 'unconfigured',
+          groups: [],
+          balances: [],
+          lowestRemainingPercent: null,
+          fetchedAt: nowIso,
+        },
+        {
+          provider: 'codex',
+          displayName: 'Codex',
+          nodeId: 'local',
+          nodeName: 'MacBook',
+          platform: 'darwin',
+          installed: false,
+          status: 'unconfigured',
+          groups: [],
+          balances: [],
+          lowestRemainingPercent: null,
+          fetchedAt: nowIso,
+        },
+        {
+          provider: 'claude',
+          displayName: 'Claude',
+          nodeId: 'local',
+          nodeName: 'MacBook',
+          platform: 'darwin',
+          installed: true,
+          status: 'ok',
+          planLabel: 'Moonshot / Kimi',
+          groups: [],
+          balances: [{ currency: 'CNY', amount: 88.5, display: '¥88.50' }],
+          lowestRemainingPercent: null,
+          fetchedAt: nowIso,
+        },
+        {
+          provider: 'opencode',
+          displayName: 'OpenCode',
+          nodeId: 'local',
+          nodeName: 'MacBook',
+          platform: 'darwin',
+          installed: true,
+          status: 'unconfigured',
+          groups: [],
+          balances: [],
+          lowestRemainingPercent: null,
+          fetchedAt: nowIso,
+          errorMessage: '未检测到 OpenCode 模型配置，请运行 opencode auth login',
+        },
+        {
+          provider: 'pi',
+          displayName: 'Pi',
+          nodeId: 'local',
+          nodeName: 'MacBook',
+          platform: 'darwin',
+          installed: false,
+          status: 'unconfigured',
+          groups: [],
+          balances: [],
+          lowestRemainingPercent: null,
+          fetchedAt: nowIso,
+        },
+        {
+          provider: 'gemini',
+          displayName: 'Gemini CLI',
+          nodeId: 'local',
+          nodeName: 'MacBook',
+          platform: 'darwin',
+          installed: false,
+          status: 'unconfigured',
+          groups: [],
+          balances: [],
+          lowestRemainingPercent: null,
+          fetchedAt: nowIso,
+        },
+        // linux-1 ("Linux 小新"): ONLY Claude installed -> 1-card max-w-lg layout
+        {
+          provider: 'agy',
+          displayName: 'AGY',
+          nodeId: 'linux-1',
+          nodeName: 'Linux 小新',
+          platform: 'linux',
+          installed: false,
+          status: 'unconfigured',
+          groups: [],
+          balances: [],
+          lowestRemainingPercent: null,
+          fetchedAt: nowIso,
+        },
+        {
+          provider: 'claude',
+          displayName: 'Claude',
+          nodeId: 'linux-1',
+          nodeName: 'Linux 小新',
+          platform: 'linux',
+          installed: true,
+          status: 'ok',
+          planLabel: 'DeepSeek',
+          groups: [],
+          balances: [{ currency: 'CNY', amount: 18.2, display: '¥18.20' }],
+          lowestRemainingPercent: null,
+          fetchedAt: nowIso,
+        },
+        // win-1: ALL uninstalled -> 0-installed empty state listing supported agents
+        {
+          provider: 'agy',
+          displayName: 'AGY',
+          nodeId: 'win-1',
+          nodeName: 'Win 工作机',
+          platform: 'win32',
+          installed: false,
+          status: 'unconfigured',
+          groups: [],
+          balances: [],
+          lowestRemainingPercent: null,
+          fetchedAt: nowIso,
+        },
+        {
+          provider: 'claude',
+          displayName: 'Claude',
+          nodeId: 'win-1',
+          nodeName: 'Win 工作机',
+          platform: 'win32',
+          installed: false,
+          status: 'unconfigured',
+          groups: [],
+          balances: [],
+          lowestRemainingPercent: null,
+          fetchedAt: nowIso,
+        },
+      ],
+    }),
+  );
+
+  const { rerender } = render(<QuotaBoardPanel />);
+
+  await waitFor(() => {
+    assert.ok(screen.getByTestId('quota-provider-section-claude-local'));
+  });
+
+  // 2 installed cards on local -> 2-column grid, 4 uninstalled cards hidden
+  const localGrid = screen.getByTestId('quota-board-grid');
+  assert.equal(localGrid.getAttribute('data-card-count'), '2');
+  assert.equal(localGrid.className.includes('lg:grid-cols-2'), true);
+  assert.equal(localGrid.className.includes('xl:grid-cols-3'), false);
+  assert.ok(screen.getByTestId('quota-provider-section-opencode-local'));
+  assert.equal(screen.queryByTestId('quota-provider-section-agy-local'), null);
+  assert.equal(screen.queryByTestId('quota-provider-section-codex-local'), null);
+  assert.equal(screen.queryByTestId('quota-provider-section-pi-local'), null);
+  assert.equal(screen.queryByTestId('quota-provider-section-gemini-local'), null);
+
+  // Switch to Linux 小新 -> 1 installed card -> max-w-lg single-card layout
+  fireEvent.click(screen.getByTestId('quota-node-filter-linux-1'));
+  rerender(<QuotaBoardPanel />);
+  const linuxGrid = screen.getByTestId('quota-board-grid');
+  assert.equal(linuxGrid.getAttribute('data-card-count'), '1');
+  assert.equal(linuxGrid.className.includes('max-w-lg'), true);
+  assert.equal(linuxGrid.className.includes('lg:grid-cols-2'), false);
+  assert.ok(screen.getByTestId('quota-provider-section-claude-linux-1'));
+  assert.equal(screen.queryByTestId('quota-provider-section-agy-linux-1'), null);
+
+  // Switch to Win 工作机 -> 0 installed -> concise empty state listing all 6 supported Coding Agents
+  fireEvent.click(screen.getByTestId('quota-node-filter-win-1'));
+  rerender(<QuotaBoardPanel />);
+  const emptyState = screen.getByTestId('quota-empty-state');
+  assert.ok(emptyState.textContent?.includes('Win 工作机'));
+  const supportedAgentsEl = screen.getByTestId('quota-supported-agents');
+  for (const agent of SUPPORTED_QUOTA_AGENTS) {
+    assert.ok(supportedAgentsEl.textContent?.includes(agent), `Expected supported list to include ${agent}`);
+  }
 });

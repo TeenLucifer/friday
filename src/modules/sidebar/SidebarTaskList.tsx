@@ -22,7 +22,6 @@ import {
   buildProjectContextMenuItems,
   openProjectGroupChatChannel,
   ProjectActionConfirmModal,
-  resolveProjectReadmePath,
   TaskDetailDrawer,
   TaskFormModal,
   useTasks,
@@ -261,27 +260,19 @@ export default function SidebarTaskList({
     sessionId: string,
   ): ParticipantLiveStatus | null => {
     const normalizedNode = normalizePeerId(nodeId, selfPeerId);
-    if (isLocalNode(normalizedNode, selfPeerId) && busySessionIds.has(sessionId)) return 'busy';
-    if (groupChat?.members) {
-      const chatStatus = resolveParticipantStatus(
-        {
-          key: `session:${normalizedNode}:${taskId}:${sessionId}`,
-          kind: 'session',
-          nodeId: normalizedNode,
-          taskId,
-          sessionId,
-          label: '',
-        },
-        groupChat.members,
-      );
-      if (chatStatus === 'busy') return 'busy';
-    }
+    const isLocal = isLocalNode(normalizedNode, selfPeerId);
+    if (isLocal && busySessionIds.has(sessionId)) return 'busy';
     const matchedAgent = (agentsCtx?.agents ?? []).find(
       (agent) =>
         normalizePeerId(agent.nodeId, selfPeerId) === normalizedNode
         && agent.sessionId === sessionId,
     );
     if (matchedAgent?.alive && matchedAgent.busy) return 'busy';
+    // When live AgentsContext already confirms a local session is idle (not in busySessionIds and not busy),
+    // do not let stale groupChat.members.busy keep spinning while GroupChatContext's debounced refresh is pending.
+    if (isLocal && matchedAgent && !matchedAgent.busy) {
+      return matchedAgent.alive ? 'idle' : 'offline';
+    }
     if (!groupChat?.members) return null;
     return resolveParticipantStatus(
       {
@@ -313,13 +304,25 @@ export default function SidebarTaskList({
     }
     // 2. Check live group-chat members reported by local & remote nodes for this task.
     if (groupChat?.members) {
+      const liveAgents = agentsCtx?.agents ?? [];
       for (const member of groupChat.members) {
+        const memberNode = normalizePeerId(member.nodeId, selfPeerId);
         if (
-          normalizePeerId(member.nodeId, selfPeerId) === normalizedNode
+          memberNode === normalizedNode
           && member.taskId === taskId
           && member.alive
           && member.busy
         ) {
+          if (isLocalNode(memberNode, selfPeerId) && member.sessionId && !busySessionIds.has(member.sessionId)) {
+            const matchedLocalAgent = liveAgents.find(
+              (agent) =>
+                isLocalNode(normalizePeerId(agent.nodeId, selfPeerId), selfPeerId)
+                && agent.sessionId === member.sessionId,
+            );
+            if (matchedLocalAgent && !matchedLocalAgent.busy) {
+              continue;
+            }
+          }
           return true;
         }
       }
@@ -590,11 +593,20 @@ export default function SidebarTaskList({
       isRemoteNode(targetNode, selfPeerId)
       && ((nodeInfo && !nodeInfo.isLocal && nodeInfo.status !== 'online') || Boolean(group?.snapshot.isOffline));
 
+    const hasCachedGroupChat = Boolean(
+      (groupChat?.channels ?? []).some(
+        (ch) =>
+          ch.projectId === target.task.id
+          && normalizePeerId(ch.projectNodeId, selfPeerId) === targetNode,
+      ),
+    );
+
     return buildProjectContextMenuItems(target, {
       isNodeOffline,
       canOpenGroupChat: Boolean(groupChat),
+      hasCachedGroupChat,
       onOpenGroupChat: async (task, nodeId) => {
-        await openProjectGroupChatChannel(groupChat, task.id, nodeId);
+        await openProjectGroupChatChannel(groupChat, task.id, nodeId, { isNodeOffline });
       },
       onOpenDetail: (task, nodeId) => {
         if (nodeId !== normalizedActiveNodeId) {
@@ -612,11 +624,6 @@ export default function SidebarTaskList({
           path: task.taskDir,
           ...(isRemoteNode(nodeId, selfPeerId) ? { nodeId } : {}),
         });
-      },
-      onOpenReadme: (task, nodeId) => {
-        const readmePath = resolveProjectReadmePath(task);
-        if (!readmePath) return;
-        workspaceActions.openTaskFile(readmePath, nodeId);
       },
       onEditProject: (task, nodeId) => {
         setModalState({ mode: 'edit', task, nodeId });
@@ -1032,7 +1039,11 @@ export default function SidebarTaskList({
             task={rawDrawerTask}
             parentTask={drawerParentTask}
             subtasks={drawerSubtasks}
-            availableAgents={drawerAgents}
+            availableAgents={
+              agentsCtx?.agents && agentsCtx.agents.length > 0
+                ? (agentsCtx.agents as unknown as ComponentProps<typeof TaskDetailDrawer>['availableAgents'])
+                : drawerAgents
+            }
             availableRepos={targetGroup.snapshot.availableRepos}
             workbenchRoot={targetGroup.snapshot.workbenchRoot}
             activeNodeId={drawerTarget.nodeId}

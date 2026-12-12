@@ -1,6 +1,6 @@
 [package]
 name = "friday-desktop"
-version = "3.2.0"
+version = "3.2.1"
 description = "FRIDAY 跨平台托盘桌面端 — FRIDAY Workbench"
 authors = ["FRIDAY Workbench"]
 edition = "2021"

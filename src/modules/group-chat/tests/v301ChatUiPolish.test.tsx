@@ -279,6 +279,63 @@ describe('v3.0.1 Track 2 chat UI/UX polish', () => {
     rerender(<ProjectAvatar avatar="badge:boulder" label="测试项目" size="md" />);
     const badgeImg = container.querySelector('img');
     assert.ok(badgeImg?.className.includes('scale-[1.12]'));
+
+    // Standard 36px IM sidebar size (`xl`): GroupMosaicAvatar uses h-9 w-9 + rounded-lg + optical Pokemon zoom,
+    // keeps stable shell across busy/idle toggles, and dual-agent DM uses h-9 w-9 container with h-6 w-6 sprites.
+    rerender(<GroupChannelAvatar channel={channel} members={members} size="xl" />);
+    const xlShell = container.querySelector('[data-group-avatar-shell="true"]');
+    const xlMosaic = container.querySelector('[data-avatar-kind="group-mosaic"]');
+    assert.ok(xlShell?.className.includes('h-9 w-9'));
+    assert.ok(xlMosaic?.className.includes('h-9 w-9'));
+    assert.ok(xlMosaic?.className.includes('rounded-lg'));
+    assert.ok(xlMosaic?.className.includes('p-px'));
+    const xlMosaicImgs = Array.from(xlMosaic?.querySelectorAll('img') ?? []);
+    assert.equal(xlMosaicImgs.length, 2);
+    for (const img of xlMosaicImgs) {
+      assert.ok(img.className.includes('scale-[1.28]'));
+    }
+
+    rerender(
+      <GroupChannelAvatar
+        channel={channel}
+        members={members}
+        size="xl"
+        groupBusyTooltip="妙蛙种子 正在处理中…"
+      />,
+    );
+    assert.equal(container.querySelector('[data-avatar-kind="group-mosaic"]'), xlMosaic);
+    const xlBusyBadge = container.querySelector('[data-avatar-status-badge="busy"]');
+    assert.equal(Boolean(xlBusyBadge), true);
+    assert.ok(xlBusyBadge?.className.includes('h-3.5 w-3.5'));
+
+    // Small mosaic (`sm`) preserves crisp rounded-[6px] radius.
+    rerender(<GroupChannelAvatar channel={channel} members={members} size="sm" />);
+    const smMosaic = container.querySelector('[data-avatar-kind="group-mosaic"]');
+    assert.ok(smMosaic?.className.includes('rounded-[6px]'));
+
+    const dualChannel: GroupChannelSummary = {
+      id: 'dm:agent:peer-mac:eng-1__agent:peer-mac:eng-2',
+      kind: 'dm',
+      title: '妙蛙种子 ↔ 小火龙',
+      participants: [
+        { key: 'agent:peer-mac:eng-1', kind: 'session', nodeId: 'peer-mac', taskId: 'task-1', sessionId: 'sess-1', label: '妙蛙种子' },
+        { key: 'agent:peer-mac:eng-2', kind: 'session', nodeId: 'peer-mac', taskId: 'task-2', sessionId: 'sess-2', label: '小火龙' },
+      ],
+      createdAt: '2026-12-10T00:00:00.000Z',
+      updatedAt: '2026-12-11T00:00:00.000Z',
+      lastMessageSortKey: null,
+      lastMessagePreview: null,
+      lastMessageAt: null,
+      lastSenderName: null,
+      unreadCount: 0,
+    };
+    rerender(<GroupChannelAvatar channel={dualChannel} members={members} size="xl" />);
+    const xlDual = container.querySelector('[data-avatar-kind="dual-pokemon"]');
+    assert.ok(xlDual?.className.includes('h-9 w-9'));
+    const xlDualSprites = Array.from(xlDual?.querySelectorAll('[data-avatar-kind="pokemon"]') ?? []);
+    assert.equal(xlDualSprites.length, 2);
+    assert.ok(xlDualSprites[0]?.className.includes('h-6 w-6'));
+    assert.ok(xlDualSprites[1]?.className.includes('h-6 w-6'));
   });
 
   test('3. GroupChatMembersSidebar prefers useNodes() displayName over shared Windows OS hostname', () => {

@@ -26,13 +26,11 @@ beforeEach(() => {
   mocks.upload.mockResolvedValue(undefined);
 });
 
-test('file open and copy select the clicked resource without mutating it', () => {
+test('menu omits redundant open/refresh entries and copy selects the clicked resource without mutating it', () => {
   const actions = props();
-  const first = render(<WorkspaceFileMenu {...actions} />);
-  fireEvent.click(screen.getByRole('menuitem', { name: 'explorer.open' }));
-  expect(actions.onOpenFile).toHaveBeenCalledWith(target.item.path);
-  first.unmount();
   render(<WorkspaceFileMenu {...actions} />);
+  expect(screen.queryByRole('menuitem', { name: 'explorer.open' })).toBeNull();
+  expect(screen.queryByRole('menuitem', { name: 'actions.refresh' })).toBeNull();
   fireEvent.click(screen.getByRole('menuitem', { name: 'explorer.copyFile' }));
   expect(actions.onCopyFile).toHaveBeenCalledWith({ projectId: 'project', path: target.item.path, name: 'file.bin' });
   expect(api.deleteFile).not.toHaveBeenCalled();

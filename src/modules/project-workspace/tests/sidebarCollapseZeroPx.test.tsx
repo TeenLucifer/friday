@@ -2,7 +2,12 @@ import { act, cleanup, fireEvent, render, screen, within } from '@testing-librar
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 
 import ProjectSidebarRegion from '@/modules/project-workspace/ProjectSidebarRegion';
+import { DockWatermark } from '@/modules/project-workspace/WorkspaceDockPanels';
 import { UiPreferencesProvider } from '@/shared/context/UiPreferencesContext';
+import {
+  dispatchActiveDockPanel,
+  resetActiveDockPanelForTests,
+} from '@/shared/hooks/useActiveDockPanel';
 import { resetUserPreferences, writeUserPreference } from '@/shared/userSettings';
 
 const mockOpenGroupChat = vi.fn();
@@ -106,6 +111,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  resetActiveDockPanelForTests();
   window.localStorage.removeItem('sidebarVisible');
   window.localStorage.removeItem('sidebar-drawer-width');
   resetUserPreferences();
@@ -395,4 +401,65 @@ test('Opening a panel from Home shortcut buttons auto-expands the matching left 
     window.dispatchEvent(new CustomEvent('workbench:active-dock-panel', { detail: { component: 'kanban' } }));
   });
   expect(inner.getAttribute('data-mode')).toBe('tasks');
+});
+
+test('v3.2.1 Track 1C: activeDockPanel === "home" auto-collapses on boot, collapses when closing all tabs back to home, and preserves manual expand while on home', () => {
+  // 1. Boot / refresh with cached `activeDockPanel = 'home'` and historical `sidebarVisible: true` -> auto-collapses to 0px.
+  writeUserPreference('uiPreferences', { sidebarVisible: true });
+  dispatchActiveDockPanel({ component: 'home' });
+
+  render(
+    <UiPreferencesProvider>
+      <ProjectSidebarRegion isMobile={false} />
+    </UiPreferencesProvider>,
+  );
+
+  const drawer = screen.getByTestId('sidebar-drawer');
+  expect(drawer.getAttribute('data-collapsed')).toBe('true');
+  expect(drawer.style.width).toBe('0px');
+
+  // 2. User stays on 'home' and manually expands the left sidebar -> stays open even if a redundant 'home' event fires.
+  fireEvent.click(screen.getByTestId('rail-toggle-sidebar'));
+  expect(drawer.getAttribute('data-collapsed')).toBe('false');
+  expect(drawer.style.width).toBe('236px');
+
+  act(() => {
+    dispatchActiveDockPanel({ component: 'home' });
+  });
+  expect(drawer.getAttribute('data-collapsed')).toBe('false');
+
+  // 3. Open a business tab ('groupChat'), then close all tabs back to 'home' -> edge transition auto-collapses drawer!
+  act(() => {
+    dispatchActiveDockPanel({ component: 'groupChat' });
+  });
+  expect(drawer.getAttribute('data-collapsed')).toBe('false');
+
+  act(() => {
+    dispatchActiveDockPanel({ component: 'home' });
+  });
+  expect(drawer.getAttribute('data-collapsed')).toBe('true');
+  expect(drawer.style.width).toBe('0px');
+  expect(mockOpenRepoDrawer).toHaveBeenCalledWith(null);
+
+  // 4. Clicking a Home entry button next (dispatching 'kanban') auto-expands the drawer again cleanly.
+  act(() => {
+    dispatchActiveDockPanel({ component: 'kanban' });
+  });
+  expect(drawer.getAttribute('data-collapsed')).toBe('false');
+});
+
+test('v3.2.1 Track 1C: DockWatermark centers Poké Ball vertically above FRÍDAY logo with optical lift', () => {
+  const { container } = render(
+    <DockWatermark containerApi={{} as never} />,
+  );
+
+  const hero = screen.getByTestId('friday-home-hero');
+  expect(hero.className.includes('-translate-y-[18px]')).toBe(true);
+
+  const brandStack = screen.getByTestId('friday-home-brand-stack');
+  expect(brandStack.className.includes('flex-col')).toBe(true);
+  const pokeball = brandStack.querySelector('[data-testid="pixel-dino-mark"]');
+  expect(pokeball?.getAttribute('class')?.includes('h-12 w-12')).toBe(true);
+  expect(pokeball?.getAttribute('class')?.includes('sm:h-[52px] sm:w-[52px]')).toBe(true);
+  expect(container.querySelector('[data-testid="friday-home-watermark"]')).toBeTruthy();
 });

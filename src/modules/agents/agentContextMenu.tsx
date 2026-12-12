@@ -9,6 +9,7 @@ import {
   RotateCcw,
   Terminal,
   Trash2,
+  UserRound,
 } from 'lucide-react';
 
 import type { AgentRecord } from '@/modules/agents/types';
@@ -29,6 +30,7 @@ export type BuildAgentContextMenuOptions = {
   canResetSession?: boolean;
   onOpenTerminal: (agent: AgentRecord) => void;
   onStartDm?: (agent: AgentRecord) => void;
+  onViewAgent?: (agent: AgentRecord) => void;
   onEditAgent: (agent: AgentRecord) => void;
   onOpenWorkspace: (agent: AgentRecord) => void;
   onRequestResetSession: (agent: AgentRecord) => void;
@@ -58,11 +60,10 @@ export function buildAgentContextMenuItems(
   if (isArchived) {
     return [
       {
-        id: 'edit-agent',
-        label: isOffline ? '查看员工信息（离线只读）' : '查看 / 编辑员工信息',
-        icon: <Pencil className="h-3.5 w-3.5" />,
-        disabled: isOffline,
-        onSelect: () => options.onEditAgent(agent),
+        id: 'view-agent',
+        label: isOffline ? '查看员工详情（离线只读）' : '查看员工详情',
+        icon: <UserRound className="h-3.5 w-3.5" />,
+        onSelect: () => (options.onViewAgent ?? options.onEditAgent)(agent),
       },
       {
         id: 'restore-agent',
@@ -106,7 +107,7 @@ export function buildAgentContextMenuItems(
     { type: 'separator', id: 'sep-agent-info' },
     {
       id: 'edit-agent',
-      label: isOffline ? '编辑员工信息（离线不可用）' : '查看 / 编辑员工信息',
+      label: isOffline ? '编辑员工信息（离线不可用）' : '编辑员工信息',
       icon: <Pencil className="h-3.5 w-3.5" />,
       disabled: isOffline,
       onSelect: () => options.onEditAgent(agent),
@@ -128,10 +129,9 @@ export function buildAgentContextMenuItems(
     },
     {
       id: 'archive-agent',
-      label: '归档员工',
+      label: isCoordinator ? '归档员工（总控不可归档）' : '归档员工',
       icon: <Archive className="h-3.5 w-3.5" />,
-      danger: true,
-      disabled: isOffline,
+      disabled: isOffline || isCoordinator,
       onSelect: () => options.onRequestArchive(agent),
     },
     {
@@ -198,8 +198,8 @@ export function AgentActionConfirmModal({
             headline: `确认归档员工「${agent.name}」？`,
             description: '归档后将自动从活跃项目中解绑并移至「已归档」分组，历史消息、经验等级与文档目录完整保留，可随时恢复。',
             confirmLabel: '确认归档',
-            danger: true,
-            icon: <Archive className="h-4 w-4 text-destructive" />,
+            danger: false,
+            icon: <Archive className="h-4 w-4 text-amber-500" />,
           }
         : {
             title: '删除员工',

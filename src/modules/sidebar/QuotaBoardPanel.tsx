@@ -11,8 +11,11 @@ import {
   formatResetClock,
   formatResetCountdown,
   getQuotaBarTone,
+  getQuotaGridClassName,
+  shouldDisplayQuotaCard,
   shouldShowGroupHeader,
   sortQuotaItems,
+  SUPPORTED_QUOTA_AGENTS,
   type QuotaBarTone,
 } from '@/modules/sidebar/utils/quotaFormat';
 import { formatPlatformBadge, isLocalNode, isRemoteNode, normalizePeerId } from '@/shared/nodeRouting';
@@ -242,7 +245,7 @@ function ProviderQuotaCard({
           {endpointHost && (
             <p
               className="break-all font-mono text-[11px] text-muted-foreground/80"
-              title={item.endpoint ?? undefined}
+              title={endpointHost}
             >
               {endpointHost}
             </p>
@@ -272,7 +275,7 @@ function ProviderQuotaCard({
   );
 }
 
-/** Wide-screen Dockview panel displaying live Coding Agent quota snapshots (AGY / Codex / Claude). */
+/** Wide-screen Dockview panel displaying live Coding Agent quota snapshots across installed CLIs. */
 export default function QuotaBoardPanel() {
   const { selfPeerId, nodes, activeNodeId, setActiveNodeId } = useNodes();
   const normalizedActiveNodeId = useMemo(() => {
@@ -303,9 +306,19 @@ export default function QuotaBoardPanel() {
     [items],
   );
 
-  const visibleItems = useMemo(
+  const nodeItems = useMemo(
     () => sortedItems.filter((item) => normalizePeerId(item.nodeId, selfPeerId) === normalizedActiveNodeId),
     [normalizedActiveNodeId, selfPeerId, sortedItems],
+  );
+
+  const visibleItems = useMemo(
+    () => nodeItems.filter(shouldDisplayQuotaCard),
+    [nodeItems],
+  );
+
+  const gridClassName = useMemo(
+    () => getQuotaGridClassName(visibleItems.length),
+    [visibleItems.length],
   );
 
   const activeNodeLabel = useMemo(() => {
@@ -403,18 +416,37 @@ export default function QuotaBoardPanel() {
             <div
               data-testid="quota-empty-state"
               data-node-offline={isActiveNodeOffline ? 'true' : 'false'}
-              className="flex h-44 items-center justify-center text-xs text-muted-foreground"
+              className="flex min-h-44 flex-col items-center justify-center gap-3 px-4 py-8 text-center text-xs text-muted-foreground"
             >
-              {isActiveNodeOffline
-                ? `当前节点（${activeNodeLabel}）已离线，暂无法拉取实时额度`
-                : sortedItems.length > 0
-                  ? `当前节点（${activeNodeLabel}）暂无支持额度查询的 Coding Agent 通道`
-                  : '暂未检测到可用的 Coding Agent 额度信息'}
+              <p>
+                {isActiveNodeOffline
+                  ? `当前节点（${activeNodeLabel}）已离线，暂无法拉取实时额度`
+                  : sortedItems.length > 0 || nodeItems.length > 0
+                    ? `当前节点（${activeNodeLabel}）暂未检测到已安装的 Coding Agent`
+                    : '暂未检测到已安装的 Coding Agent'}
+              </p>
+              {!isActiveNodeOffline && (
+                <div
+                  data-testid="quota-supported-agents"
+                  className="flex flex-wrap items-center justify-center gap-1.5 text-[11px]"
+                >
+                  <span className="text-muted-foreground/80">已支持：</span>
+                  {SUPPORTED_QUOTA_AGENTS.map((agentName) => (
+                    <span
+                      key={agentName}
+                      className="rounded border border-border/60 bg-muted/50 px-1.5 py-0.5 text-[11px] text-muted-foreground"
+                    >
+                      {agentName}
+                    </span>
+                  ))}
+                </div>
+              )}
             </div>
           ) : (
             <div
               data-testid="quota-board-grid"
-              className="grid grid-cols-1 items-stretch gap-4 lg:grid-cols-2 xl:grid-cols-3"
+              data-card-count={visibleItems.length}
+              className={gridClassName}
             >
               {visibleItems.map((item) => (
                 <ProviderQuotaCard

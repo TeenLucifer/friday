@@ -1236,20 +1236,26 @@ export function DockWatermark(_props: IWatermarkPanelProps) {
 
       <div
         aria-hidden="true"
-        className="pointer-events-none absolute left-1/2 top-1/2 h-[460px] w-[min(900px,96vw)] -translate-x-1/2 -translate-y-1/2"
+        className="pointer-events-none absolute left-1/2 top-1/2 h-[460px] w-[min(900px,96vw)] -translate-x-1/2 -translate-y-[52%]"
         style={{
           background:
             'radial-gradient(ellipse at center, hsl(var(--background) / 0.9) 0%, hsl(var(--background) / 0.58) 48%, transparent 78%)',
         }}
       />
 
-      <div className="relative z-10 flex flex-col items-center">
-        <div className="flex items-center justify-center gap-5 sm:gap-7">
+      <div
+        data-testid="friday-home-hero"
+        className="relative z-10 flex -translate-y-[18px] flex-col items-center"
+      >
+        <div
+          data-testid="friday-home-brand-stack"
+          className="flex flex-col items-center justify-center gap-3.5"
+        >
           <PixelPokeBallBrandMark
             variant="color"
-            className="h-[76px] w-[76px] shrink-0 drop-shadow-[0_4px_0_rgba(7,9,14,0.85)] sm:h-[84px] sm:w-[84px]"
+            className="h-12 w-12 shrink-0 drop-shadow-[0_3px_0_rgba(7,9,14,0.85)] sm:h-[52px] sm:w-[52px]"
           />
-          <FridayPokemonLogo className="h-auto w-[min(520px,76vw)] select-none drop-shadow-[0_6px_18px_rgba(7,9,14,0.36)]" />
+          <FridayPokemonLogo className="h-auto w-[min(520px,80vw)] select-none drop-shadow-[0_6px_18px_rgba(7,9,14,0.36)]" />
         </div>
 
         <div

@@ -10,7 +10,7 @@ import { useFileTreeOperations } from '@/modules/file-tree/hooks/useFileTreeOper
 import { useFileTreeUpload } from '@/modules/file-tree/hooks/useFileTreeUpload';
 
 /** Used by the sidebar's VS Code tree to reuse workspace file operations and their confirmations. */
-export function WorkspaceFileMenu({ target, nodeId, uploadRootPath, onClose, onRefresh, onOpenFile, onOpenSessions, onRenameProject, onRemoveProject, onCollapseAll, clipboard, onCopyFile }: {
+export function WorkspaceFileMenu({ target, nodeId, uploadRootPath, onClose, onRefresh, onOpenSessions, onRenameProject, onRemoveProject, onCollapseAll, clipboard, onCopyFile }: {
   target: WorkspaceFileMenuTarget;
   nodeId?: string;
   uploadRootPath?: string;
@@ -92,7 +92,8 @@ export function WorkspaceFileMenu({ target, nodeId, uploadRootPath, onClose, onR
     document.addEventListener('keydown', keydown, true);
     return () => { document.removeEventListener('pointerdown', outside); document.removeEventListener('keydown', keydown, true); };
   }, [menuOpen, onClose]);
-  const entryClass = 'flex h-7 w-full items-center rounded px-3 text-left text-xs hover:bg-accent focus:bg-accent focus:outline-none';
+  const entryClass =
+    'flex h-7 w-full items-center rounded-md px-2.5 text-left text-xs text-popover-foreground transition-colors hover:bg-accent hover:text-accent-foreground focus:bg-accent focus:outline-none';
   const paste = async () => {
     if (!clipboard || !target.project || !pasteName) return;
     if (pasteName === '.' || pasteName === '..' || /[\\/:*?"<>|]/.test(pasteName)) { setError(t('explorer.invalidName')); return; }
@@ -119,15 +120,14 @@ export function WorkspaceFileMenu({ target, nodeId, uploadRootPath, onClose, onR
     else void operations.handleConfirmRename();
   };
   return <>
-    {menuOpen && createPortal(<div ref={menu} role="menu" className="fixed z-[100] max-h-[80vh] w-60 overflow-y-auto rounded border border-border bg-popover p-1 text-popover-foreground shadow-lg"
-      style={{ left: Math.max(4, Math.min(target.x, window.innerWidth - 244)), top: Math.max(4, Math.min(target.y, window.innerHeight - 370)) }}>
-      {target.item.type === 'file' && <button role="menuitem" className={entryClass} onClick={() => finish(() => onOpenFile?.(target.item.path))}>{t('explorer.open')}</button>}
+    {menuOpen && createPortal(<div ref={menu} data-escape-layer role="menu" className="fixed z-[9600] max-h-[80vh] w-56 overflow-y-auto rounded-lg border border-border/80 bg-popover p-1 text-popover-foreground shadow-xl"
+      style={{ left: Math.max(8, Math.min(target.x, window.innerWidth - 232)), top: Math.max(8, Math.min(target.y, window.innerHeight - 340)) }}>
       {target.isProjectRoot && target.project && onOpenSessions && <button role="menuitem" className={entryClass} onClick={() => finish(() => onOpenSessions(target.project!))}>{t('sessions.title')}</button>}
       {target.project && <>
         <button role="menuitem" className={entryClass} onClick={() => start(() => operations.handleStartCreate(parentPath, 'file'))}>{t('explorer.newFile')}</button>
         <button role="menuitem" className={entryClass} onClick={() => start(() => operations.handleStartCreate(parentPath, 'directory'))}>{t('explorer.newFolder')}</button>
         <button role="menuitem" className={entryClass} onClick={() => start(() => uploadInput.current?.click())}>{t('explorer.upload')}</button>
-        <div className="my-1 border-t border-border" />
+        <div className="my-1 border-t border-border/70" role="separator" />
       </>}
       {target.project && target.item.type === 'file' && <button role="menuitem" className={entryClass} onClick={() => finish(() => onCopyFile({ projectId: target.project!.projectId, path: target.item.path, name: target.item.name }))}>{t('explorer.copyFile')}</button>}
       {target.project && clipboard && <button role="menuitem" className={entryClass} onClick={() => start(() => {
@@ -137,15 +137,14 @@ export function WorkspaceFileMenu({ target, nodeId, uploadRootPath, onClose, onR
       <button role="menuitem" className={entryClass} onClick={() => finish(() => { void copyTextToClipboard(target.item.path); })}>{t('actions.copyPath')}</button>
       {target.project && <button role="menuitem" className={entryClass} onClick={() => finish(() => { void copyTextToClipboard(relativePath); })}>{t('explorer.copyRelativePath')}</button>}
       {target.project && <button role="menuitem" className={entryClass} onClick={() => void download()}>{t('explorer.download')}</button>}
-      <div className="my-1 border-t border-border" />
+      <div className="my-1 border-t border-border/70" role="separator" />
       {target.isProjectRoot && target.project ? <>
         {onRenameProject && <button role="menuitem" className={entryClass} onClick={() => finish(() => onRenameProject(target.project!))}>{t('explorer.renameDisplayName')}</button>}
-        {onRemoveProject && <button role="menuitem" className={`${entryClass} text-destructive`} onClick={() => finish(() => onRemoveProject(target.project!))}>{t('projects.deleteProject')}</button>}
+        {onRemoveProject && <button role="menuitem" className={`${entryClass} text-destructive hover:bg-destructive/10 hover:text-destructive`} onClick={() => finish(() => onRemoveProject(target.project!))}>{t('projects.deleteProject')}</button>}
       </> : target.project && <>
         <button role="menuitem" className={entryClass} onClick={() => start(() => operations.handleStartRename(target.item))}>{t('explorer.rename')}</button>
-        <button role="menuitem" className={`${entryClass} text-destructive`} onClick={() => start(() => operations.handleStartDelete(target.item))}>{t('explorer.delete')}</button>
+        <button role="menuitem" className={`${entryClass} text-destructive hover:bg-destructive/10 hover:text-destructive`} onClick={() => start(() => operations.handleStartDelete(target.item))}>{t('explorer.delete')}</button>
       </>}
-      <button role="menuitem" className={entryClass} onClick={() => finish(onRefresh)}>{t('actions.refresh')}</button>
       <button role="menuitem" className={entryClass} onClick={() => finish(onCollapseAll)}>{t('actions.collapseAll')}</button>
     </div>, document.body)}
     <input ref={uploadInput} type="file" multiple hidden onChange={(event) => { if (event.target.files?.length) void upload.uploadFiles([...event.target.files], parentPath); }} />

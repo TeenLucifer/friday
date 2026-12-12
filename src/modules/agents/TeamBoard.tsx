@@ -565,6 +565,10 @@ function TeamBoard({
       canResetSession: typeof agentsCtx?.resetAgentSession === 'function',
       onOpenTerminal: handleOpenAgentTerminal,
       onStartDm: groupChat ? handleOpenAgentDm : undefined,
+      onViewAgent: (agent) => {
+        setEditingAgent(null);
+        setDetailAgentKey(getAgentKey(agent, selfPeerId));
+      },
       onEditAgent: (agent) => {
         setDetailAgentKey(null);
         setEditingAgent(agent);

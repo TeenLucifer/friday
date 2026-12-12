@@ -1739,14 +1739,16 @@ test('enlarged avatars, spacious composer textarea, and omitted duplicate mentio
   assert.equal(Boolean(within(firstCard).queryByText('@task-management')), false);
   assert.ok(within(firstCard).getByRole('button', { name: 'GroupChatAvatar.tsx' }));
 
-  // 3. Left channel list places Friday ↔ Agent oversight DM inside collapsible "员工协作（旁观）" with 28px (h-7 w-7) dual stacked frameless avatars (Arceus + Agent);
+  // 3. Left channel list places Friday ↔ Agent oversight DM inside collapsible "员工协作（旁观）" with 36px (h-9 w-9) dual stacked frameless avatars (Arceus + Agent);
   //    compact right members bar uses 20px (h-5 w-5) single-line rows in w-[228px].
   fireEvent.click(await screen.findByTestId('chat-oversight-toggle'));
   const dmRow = await screen.findByTestId('chat-channel-item-dm:task:local:_friday__task:node-win:win-train');
   const dmDualAvatar = dmRow.querySelector('[data-avatar-kind="dual-pokemon"]');
-  assert.ok(dmDualAvatar?.className.includes('h-7 w-7'));
+  assert.ok(dmDualAvatar?.className.includes('h-9 w-9'));
   const dmSprites = dmDualAvatar?.querySelectorAll('[data-avatar-kind="pokemon"]') ?? [];
   assert.equal(dmSprites.length, 2);
+  assert.ok(dmSprites[0]?.className.includes('h-6 w-6'));
+  assert.ok(dmSprites[1]?.className.includes('h-6 w-6'));
   assert.equal(dmSprites[0]?.getAttribute('data-pokemon-id'), String(FRIDAY_POKEMON.id));
 
   const membersSidebar = screen.getByTestId('group-chat-members-sidebar');
@@ -2654,11 +2656,11 @@ test('renders crisp frameless Master Ball SVG emblem for the main group channel 
   renderWorkspaceGroupChat({ initialTabOpen: true, withChannelSidebar: true });
 
   await screen.findByTestId('chat-channel-item-group');
-  // Main Work Group defaults to optically-sized IM member mosaic in left channel sidebar (md: h-[30px] w-[30px]) and chat header (sm: h-[26px] w-[26px]),
+  // Main Work Group defaults to 36px IM member mosaic in left channel sidebar (xl: h-9 w-9) and chat header (sm: h-[26px] w-[26px]),
   // while active busy group composers display the Master Ball (`ball:master`) + typing status bar.
   const groupMosaics = document.querySelectorAll('[data-avatar-kind="group-mosaic"]');
   assert.ok(groupMosaics.length >= 2);
-  assert.ok(groupMosaics[0].className.includes('h-[30px] w-[30px]'));
+  assert.ok(groupMosaics[0].className.includes('h-9 w-9'));
   assert.ok(groupMosaics[1].className.includes('h-[26px] w-[26px]'));
   const nameplate = screen.getByTestId('chat-composer-nameplate');
   const nameplateBadge = nameplate.querySelector('[data-project-avatar="ball:master"]');

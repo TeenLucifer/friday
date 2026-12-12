@@ -40,6 +40,10 @@ import type { ProjectWorkspaceShellProps } from '@/shared/types';
 
 const DESKTOP_DRAWER_DEFAULT_WIDTH = 236;
 
+function isHomeDockPanel(component: string | null | undefined): boolean {
+  return !component || component === 'home';
+}
+
 function hasHomeDeepLinkOpenParam(): boolean {
   if (typeof window === 'undefined') return false;
   const params = new URLSearchParams(window.location.search);
@@ -121,6 +125,7 @@ function ProjectSidebarRegion({
     () => getLastKnownActiveDockPanel(),
   );
   const activeDockPanel = activeDockPanelState?.component ?? null;
+  const prevActiveDockPanelRef = useRef<string | null>(activeDockPanel);
   const prevGroupChatOpenRef = useRef(Boolean(groupChat?.isOpen));
   const hasUserInteractedWithSidebarRef = useRef(false);
 
@@ -131,12 +136,12 @@ function ProjectSidebarRegion({
 
   const effectiveMode: SidebarMode = !groupChat && sidebarMode === 'chat' ? 'tasks' : sidebarMode;
 
-  // On pure Home entry (no active Dockview panel, not a `?openGroup=1`/`?channelId=` deep link, and no
-  // explicit user toggle yet), keep the desktop drawer collapsed even if historical preferences stored `true`.
+  // On pure Home entry (no active Dockview panel or `'home'`, not a `?openGroup=1`/`?channelId=` deep link,
+  // and no explicit user toggle yet), keep the desktop drawer collapsed even if historical preferences stored `true`.
   useEffect(() => {
     if (isMobile) return;
     if (hasUserInteractedWithSidebarRef.current) return;
-    if (activeDockPanel !== null || groupChat?.isOpen || hasHomeDeepLinkOpenParam()) return;
+    if (!isHomeDockPanel(activeDockPanel) || groupChat?.isOpen || hasHomeDeepLinkOpenParam()) return;
     if (sidebarVisible) {
       setPreference('sidebarVisible', false);
     }
@@ -147,8 +152,24 @@ function ProjectSidebarRegion({
     const handleActiveDockPanel = (event: Event) => {
       const parsed = parseActiveDockPanelEvent(event);
       if (!parsed) return;
+      const previousComponent = prevActiveDockPanelRef.current;
+      prevActiveDockPanelRef.current = parsed.component;
       setActiveDockPanelState(parsed);
       if (isMobile) return;
+
+      // Returning from any business panel back to pure Home (all tabs closed):
+      // auto-collapse the left drawer on this edge transition and reset the interaction latch
+      // so the next Home entry button click expands the drawer cleanly, while never force-closing
+      // a drawer the user manually opened while already on Home.
+      if (parsed.component === 'home') {
+        if (!isHomeDockPanel(previousComponent)) {
+          openRepoDrawer(null);
+          hasUserInteractedWithSidebarRef.current = false;
+          setPreference('sidebarVisible', false);
+        }
+        return;
+      }
+
       const sync = resolveSidebarSyncForDockPanel(parsed.component, Boolean(groupChat));
       if (!sync) return;
       if (sync.closeRepoDrawer) {

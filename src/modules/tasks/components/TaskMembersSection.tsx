@@ -10,7 +10,7 @@ import {
   type TaskAgentRecord,
   type TaskProjectMemberRecord,
 } from '@/modules/tasks/utils/taskBoardApi';
-import { isRemoteNode, normalizePeerId } from '@/shared/nodeRouting';
+import { isLocalNode, isRemoteNode, normalizePeerId } from '@/shared/nodeRouting';
 import {
   FridaySelect,
   PixelBusyMatrix,
@@ -19,13 +19,15 @@ import {
 } from '@/shared/ui';
 
 function resolveMemberLiveStatus(
-  member: TaskProjectMemberRecord,
+  agent: Pick<TaskAgentRecord, 'sessionId' | 'busy' | 'alive'> | NonNullable<TaskProjectMemberRecord['agent']> | undefined,
+  memberNodeId: string,
   busySessionIds: ReadonlySet<string>,
+  selfPeerId?: string,
 ): ParticipantLiveStatus | null {
-  const sessionId = member.agent?.sessionId;
-  if (sessionId && busySessionIds.has(sessionId)) return 'busy';
-  if (member.agent?.busy) return 'busy';
-  if (member.agent?.alive) return 'idle';
+  const sessionId = agent?.sessionId;
+  if (isLocalNode(memberNodeId, selfPeerId) && sessionId && busySessionIds.has(sessionId)) return 'busy';
+  if (agent?.busy) return 'busy';
+  if (agent?.alive) return 'idle';
   return 'offline';
 }
 
@@ -39,6 +41,7 @@ export type TaskMembersSectionProps = {
   agentByCompositeKey: ReadonlyMap<string, TaskAgentRecord>;
   agentById: ReadonlyMap<string, TaskAgentRecord>;
   nodeNameById?: ReadonlyMap<string, string>;
+  selfPeerId?: string;
   busySessionIds: ReadonlySet<string>;
   canStartDm: boolean;
   readOnly?: boolean;
@@ -61,6 +64,7 @@ export function TaskMembersSection({
   agentByCompositeKey,
   agentById,
   nodeNameById,
+  selfPeerId,
   busySessionIds,
   canStartDm,
   readOnly = false,
@@ -131,7 +135,7 @@ export function TaskMembersSection({
             const memberIdCounts = new Map<string, number>();
             for (const member of activeMembers) {
               const memberKey = makeMemberCompositeKey(member.agentNodeId, member.agentId);
-              const agent = member.agent ?? agentByCompositeKey.get(memberKey) ?? agentById.get(member.agentId);
+              const agent = agentByCompositeKey.get(memberKey) ?? member.agent ?? agentById.get(member.agentId);
               const memberName = agent?.name ?? member.agentId;
               memberNameCounts.set(memberName, (memberNameCounts.get(memberName) ?? 0) + 1);
               memberIdCounts.set(member.agentId, (memberIdCounts.get(member.agentId) ?? 0) + 1);
@@ -139,22 +143,22 @@ export function TaskMembersSection({
 
             return activeMembers.map((member) => {
             const memberKey = makeMemberCompositeKey(member.agentNodeId, member.agentId);
-            const normalizedMemberNode = normalizePeerId(member.agentNodeId);
+            const normalizedMemberNode = normalizePeerId(member.agentNodeId, selfPeerId);
             const poolAgent = agentByCompositeKey.get(memberKey);
-            const agent = member.agent ?? poolAgent ?? agentById.get(member.agentId);
+            const agent = poolAgent ?? member.agent ?? agentById.get(member.agentId);
             const memberName = agent?.name ?? member.agentId;
             const roleLabel = agent?.role?.trim() || '成员';
             const isPm = member.memberRole.toLowerCase() === 'pm';
-            const liveStatus = resolveMemberLiveStatus(member, busySessionIds);
+            const liveStatus = resolveMemberLiveStatus(agent, normalizedMemberNode, busySessionIds, selfPeerId);
             const hasSession = Boolean(agent?.sessionId);
             const isDuplicate =
               (memberNameCounts.get(memberName) ?? 0) > 1
               || (memberIdCounts.get(member.agentId) ?? 0) > 1;
-            const showNodeBadge = isDuplicate || isRemoteNode(normalizedMemberNode);
+            const showNodeBadge = isDuplicate || isRemoteNode(normalizedMemberNode, selfPeerId);
             const nodeLabel =
               poolAgent?.nodeName?.trim()
               || nodeNameById?.get(normalizedMemberNode)
-              || (isRemoteNode(normalizedMemberNode) ? normalizedMemberNode : '本机');
+              || (isRemoteNode(normalizedMemberNode, selfPeerId) ? normalizedMemberNode : '本机');
             return (
               <div
                 key={`${member.agentNodeId}:${member.agentId}`}

@@ -1,7 +1,6 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
-  Archive,
   ArchiveRestore,
   CheckCheck,
   ChevronDown,
@@ -13,7 +12,6 @@ import {
   MessageSquarePlus,
   Pin,
   PinOff,
-  Sparkles,
   Terminal,
   UserRound,
 } from 'lucide-react';
@@ -36,13 +34,15 @@ import {
   resolveBusyChannelByMember,
   resolveChannelDisplay,
   resolveChannelOwnerNodeId,
-  resolveProjectChannelBadgeSeed,
   resolveProjectChannelTarget,
   stripMarkdownForPreview,
 } from '@/modules/group-chat/channelDisplay';
 import {
+  ChatAgentDetailDrawerHost,
   ChatAgentEditModalHost,
+  ChatConfirmActionModal,
   ChatProjectDetailDrawerHost,
+  type ChatConfirmActionSpec,
   type ChatProjectDetailTarget,
 } from '@/modules/group-chat/ChatContextActionModals';
 import {
@@ -55,7 +55,6 @@ import {
   GroupChannelAvatar,
   PokemonAvatar,
   readAvatarPokemonId,
-  readChannelAvatar,
 } from '@/modules/group-chat/GroupChatAvatar';
 import '@/modules/group-chat/groupChatMarkdown.css';
 import {
@@ -63,9 +62,8 @@ import {
   getPokemonAvatarForTask,
   getPokemonEasterEggTitle,
 } from '@/modules/group-chat/pokemonAvatars';
-import { PokemonAvatarPickerModal } from '@/modules/group-chat/PokemonAvatarPickerModal';
 import { useNodes } from '@/modules/nodes';
-import { api, readApiErrorMessage, readApiJson } from '@/shared/api';
+import { api, readApiJson } from '@/shared/api';
 import { matchesAnyFuzzyField } from '@/shared/fuzzySearch';
 import {
   COORDINATOR_TASK_ID,
@@ -497,9 +495,10 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
   const publishedAgents = usePublishedAgentsSnapshot();
   const { nodes: workbenchNodes, selfPeerId } = useNodes();
   const channelContextMenu = useContextMenu<GroupChannelSummary>();
-  const [avatarPickerChannel, setAvatarPickerChannel] = useState<GroupChannelSummary | null>(null);
   const [projectDetailTarget, setProjectDetailTarget] = useState<ChatProjectDetailTarget | null>(null);
+  const [detailAgent, setDetailAgent] = useState<AgentRecord | null>(null);
   const [editingAgent, setEditingAgent] = useState<AgentRecord | null>(null);
+  const [pendingConfirmAction, setPendingConfirmAction] = useState<ChatConfirmActionSpec | null>(null);
   const effectiveDraftsByChannel = draftsByChannel ?? draftsContext?.draftsByChannel;
   const effectiveNodes = useMemo(
     () => nodes ?? groupChatContext?.memberNodes ?? [],
@@ -1178,55 +1177,31 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
     [agentAvatarIndex, groupChatContext, selfPeerId, tasksCtx],
   );
 
-  const handleArchiveProjectFromChannel = useCallback(
-    async (channel: GroupChannelSummary) => {
-      const target = resolveProjectChannelTarget(channel);
-      if (!target) return;
-      const display = resolveChannelDisplay(channel, agentAvatarIndex);
-      if (
-        typeof window !== 'undefined'
-        && typeof window.confirm === 'function'
-        && !window.confirm(`确认归档项目「${display.title}」？归档后该项目群将移入已归档分区。`)
-      ) {
-        return;
-      }
-      const nodeId = normalizePeerId(target.nodeId, selfPeerId);
-      if (api.tasks?.close) {
-        await api.tasks.close(target.taskId, { mode: 'archive_only' }, nodeId);
-      } else if (tasksCtx?.updateTask) {
-        await tasksCtx.updateTask(target.taskId, { status: 'archived' }, nodeId);
-      }
-      await Promise.allSettled([
-        tasksCtx?.refreshTasks?.(nodeId) ?? Promise.resolve(),
-        groupChatContext?.refreshChannels?.() ?? Promise.resolve(),
-        groupChatContext?.refreshMembers?.() ?? Promise.resolve(),
-      ]);
-    },
-    [agentAvatarIndex, groupChatContext, selfPeerId, tasksCtx],
-  );
-
   const handleRestoreProjectFromChannel = useCallback(
-    async (channel: GroupChannelSummary) => {
+    (channel: GroupChannelSummary) => {
       const target = resolveProjectChannelTarget(channel);
       if (!target) return;
       const display = resolveChannelDisplay(channel, agentAvatarIndex);
-      if (
-        typeof window !== 'undefined'
-        && typeof window.confirm === 'function'
-        && !window.confirm(`确认恢复项目「${display.title}」？恢复后将回到活跃项目与项目群列表。`)
-      ) {
-        return;
-      }
       const nodeId = normalizePeerId(target.nodeId, selfPeerId);
-      if (tasksCtx?.updateTask) {
-        await tasksCtx.updateTask(target.taskId, { status: 'in_progress' }, nodeId);
-      } else if (api.tasks?.update) {
-        await api.tasks.update(target.taskId, { status: 'in_progress' }, nodeId);
-      }
-      await Promise.allSettled([
-        tasksCtx?.refreshTasks?.(nodeId) ?? Promise.resolve(),
-        groupChatContext?.refreshChannels?.() ?? Promise.resolve(),
-      ]);
+      setPendingConfirmAction({
+        kind: 'restore-project',
+        title: '取消归档',
+        headline: `确认取消归档项目「${display.title}」？`,
+        description: '取消归档后该项目将重新回到活跃项目与项目群列表。',
+        confirmLabel: '确认恢复',
+        danger: false,
+        onConfirm: async () => {
+          if (tasksCtx?.updateTask) {
+            await tasksCtx.updateTask(target.taskId, { status: 'in_progress' }, nodeId);
+          } else if (api.tasks?.update) {
+            await api.tasks.update(target.taskId, { status: 'in_progress' }, nodeId);
+          }
+          await Promise.allSettled([
+            tasksCtx?.refreshTasks?.(nodeId) ?? Promise.resolve(),
+            groupChatContext?.refreshChannels?.() ?? Promise.resolve(),
+          ]);
+        },
+      });
     },
     [agentAvatarIndex, groupChatContext, selfPeerId, tasksCtx],
   );
@@ -1345,7 +1320,7 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
     async (channel: GroupChannelSummary) => {
       const peer = resolveDmPeerDescriptor(channel);
       if (peer.matchedAgent) {
-        setEditingAgent(peer.matchedAgent);
+        setDetailAgent(peer.matchedAgent);
         return;
       }
       if (peer.agentId && api.agents?.get) {
@@ -1354,7 +1329,7 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
           if (response.ok) {
             const payload = await readApiJson<{ agent?: AgentRecord }>(response);
             if (payload.agent) {
-              setEditingAgent(payload.agent);
+              setDetailAgent(payload.agent);
             }
           }
         } catch {
@@ -1363,23 +1338,6 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
       }
     },
     [resolveDmPeerDescriptor],
-  );
-
-  const handleUpdatePickedChannelAvatar = useCallback(
-    async (avatar: string) => {
-      if (!avatarPickerChannel) return;
-      const normalizedAvatar = avatar.trim() ? avatar.trim() : null;
-      const response = await api.groupChat.updateChannelAvatar(
-        avatarPickerChannel.id,
-        normalizedAvatar as unknown as string,
-      );
-      if (!response.ok) {
-        const payload = await response.json().catch(() => null);
-        throw new Error(readApiErrorMessage(payload) || '更新群头像失败');
-      }
-      await groupChatContext?.refreshChannels?.();
-    },
-    [avatarPickerChannel, groupChatContext],
   );
 
   const channelContextMenuItems = useMemo<ContextMenuItem[]>(() => {
@@ -1400,24 +1358,17 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
         || Boolean(tasksCtx?.getNodeSnapshot?.(ownerNodeId)?.isOffline)
       );
 
-    // 1. Main work group (`group`)
+    // 1. Main work group (`group`): keep only high-frequency mark-read action when unread.
     if (isMainGroup) {
-      const items: ContextMenuItem[] = [];
-      if (hasUnread) {
-        items.push({
+      if (!hasUnread) return [];
+      return [
+        {
           id: 'mark-read',
           label: '标记为已读',
           icon: <CheckCheck className="h-3.5 w-3.5" />,
           onSelect: () => handleMarkChannelRead(channel),
-        });
-      }
-      items.push({
-        id: 'edit-badge',
-        label: '修改群徽章',
-        icon: <Sparkles className="h-3.5 w-3.5" />,
-        onSelect: () => setAvatarPickerChannel(channel),
-      });
-      return items;
+        },
+      ];
     }
 
     // 2. Archived project group
@@ -1431,15 +1382,22 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
         },
         {
           id: 'restore-project',
-          label: isNodeOffline ? '恢复项目（节点离线）' : '恢复项目（取消归档）',
+          label: isNodeOffline ? '取消归档（节点离线）' : '取消归档',
           icon: <ArchiveRestore className="h-3.5 w-3.5" />,
           disabled: isNodeOffline,
           onSelect: () => handleRestoreProjectFromChannel(channel),
         },
+        { type: 'separator', id: 'sep-archived-hide' },
+        {
+          id: 'hide-channel',
+          label: '从列表隐藏',
+          icon: <EyeOff className="h-3.5 w-3.5" />,
+          onSelect: () => handleHideChannelRow(channel),
+        },
       ];
     }
 
-    // 3. Active project group
+    // 3. Active project group (low-frequency badge edit & project archive live in header / project detail / workspace)
     if (isProjectGroup) {
       const items: ContextMenuItem[] = [
         {
@@ -1473,36 +1431,18 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
           disabled: isNodeOffline,
           onSelect: () => handleOpenProjectDirectoryFromChannel(channel),
         },
-        {
-          id: 'edit-badge',
-          label: isNodeOffline ? '修改群徽章（节点离线）' : '修改群徽章',
-          icon: <Sparkles className="h-3.5 w-3.5" />,
-          disabled: isNodeOffline,
-          onSelect: () => {
-            if (isNodeOffline) return;
-            setAvatarPickerChannel(channel);
-          },
-        },
-        { type: 'separator', id: 'sep-project-danger' },
+        { type: 'separator', id: 'sep-project-hide' },
         {
           id: 'hide-channel',
-          label: '从侧栏隐藏',
+          label: '从列表隐藏',
           icon: <EyeOff className="h-3.5 w-3.5" />,
           onSelect: () => handleHideChannelRow(channel),
-        },
-        {
-          id: 'archive-project',
-          label: isNodeOffline ? '归档项目（节点离线）' : '归档项目',
-          icon: <Archive className="h-3.5 w-3.5" />,
-          danger: true,
-          disabled: isNodeOffline,
-          onSelect: () => handleArchiveProjectFromChannel(channel),
         },
       );
       return items;
     }
 
-    // 4. Direct message (DM)
+    // 4. Direct message (DM): owner 1v1 DM vs oversight agent-to-agent DM
     const isOversightDm = isAgentToAgentDmChannel(channel);
     const items: ContextMenuItem[] = [
       {
@@ -1522,25 +1462,31 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
         onSelect: () => handleMarkChannelRead(channel),
       });
     }
+    if (!isOversightDm) {
+      const peer = resolveDmPeerDescriptor(channel);
+      const canInspectOfflineOrOnline = Boolean(peer.matchedAgent || (!isNodeOffline && peer.agentId));
+      items.push(
+        {
+          id: 'open-agent-terminal',
+          label: isNodeOffline ? '打开员工终端（节点离线）' : '打开员工终端',
+          icon: <Terminal className="h-3.5 w-3.5" />,
+          disabled: isNodeOffline,
+          onSelect: () => handleOpenDmTerminal(channel),
+        },
+        {
+          id: 'view-agent-detail',
+          label: isNodeOffline ? '查看员工详情（离线只读）' : '查看员工详情',
+          icon: <UserRound className="h-3.5 w-3.5" />,
+          disabled: !canInspectOfflineOrOnline,
+          onSelect: () => handleViewDmAgentDetail(channel),
+        },
+      );
+    }
     items.push(
-      {
-        id: 'open-agent-terminal',
-        label: isNodeOffline ? '打开员工终端（节点离线）' : '打开员工终端',
-        icon: <Terminal className="h-3.5 w-3.5" />,
-        disabled: isNodeOffline,
-        onSelect: () => handleOpenDmTerminal(channel),
-      },
-      {
-        id: 'view-agent-detail',
-        label: isNodeOffline ? '查看员工详情（节点离线）' : '查看员工详情',
-        icon: <UserRound className="h-3.5 w-3.5" />,
-        disabled: isNodeOffline,
-        onSelect: () => handleViewDmAgentDetail(channel),
-      },
       { type: 'separator', id: 'sep-dm-hide' },
       {
         id: 'hide-channel',
-        label: '隐藏会话',
+        label: '从列表隐藏',
         icon: <EyeOff className="h-3.5 w-3.5" />,
         onSelect: () => handleHideChannelRow(channel),
       },
@@ -1548,7 +1494,6 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
     return items;
   }, [
     channelContextMenu.state?.data,
-    handleArchiveProjectFromChannel,
     handleHideChannelRow,
     handleMarkChannelRead,
     handleOpenDmTerminal,
@@ -1558,6 +1503,7 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
     handleViewDmAgentDetail,
     offlineRemoteNodeIds,
     pinnedSet,
+    resolveDmPeerDescriptor,
     tasksCtx,
     togglePin,
   ]);
@@ -1695,7 +1641,7 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
                 ? `${busyMemberNames.join('、')} 正在处理中…`
                 : undefined
             }
-            size="md"
+            size="xl"
             dimmed={isArchivedProject || isChannelOwnerOffline}
           />
 
@@ -1802,7 +1748,7 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
               data-testid={`chat-channel-pin-${channel.id}`}
               aria-label={isPinned ? `取消置顶「${display.title}」` : `置顶「${display.title}」`}
               aria-pressed={isPinned}
-              title={isPinned ? '取消置顶' : '置顶单聊'}
+              title={isPinned ? '取消置顶' : '置顶'}
               onClick={(event) => {
                 event.stopPropagation();
                 togglePin(channel.id);
@@ -1818,8 +1764,8 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
             <button
               type="button"
               data-testid={`chat-channel-close-${channel.id}`}
-              aria-label={`关闭会话「${display.title}」`}
-              title="从列表关闭"
+              aria-label={`从列表隐藏「${display.title}」`}
+              title="从列表隐藏"
               onClick={(event) => {
                 event.stopPropagation();
                 handleHideChannelRow(channel);
@@ -2302,20 +2248,6 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
         testId="chat-channel-context-menu"
       />
 
-      {avatarPickerChannel && (
-        <PokemonAvatarPickerModal
-          open
-          mode="project"
-          title={`更换「${resolveChannelDisplay(avatarPickerChannel, agentAvatarIndex).title}」头像`}
-          currentProjectAvatar={readChannelAvatar(
-            avatarPickerChannel as GroupChannelSummary & { avatar?: string | null },
-          )}
-          projectSeed={resolveProjectChannelBadgeSeed(avatarPickerChannel)}
-          onSelectProjectAvatar={handleUpdatePickedChannelAvatar}
-          onClose={() => setAvatarPickerChannel(null)}
-        />
-      )}
-
       <ChatProjectDetailDrawerHost
         target={projectDetailTarget}
         onClose={() => setProjectDetailTarget(null)}
@@ -2326,6 +2258,15 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
         }}
       />
 
+      <ChatAgentDetailDrawerHost
+        agent={detailAgent}
+        onClose={() => setDetailAgent(null)}
+        onEditAgent={(agent) => {
+          setDetailAgent(null);
+          setEditingAgent(agent);
+        }}
+      />
+
       <ChatAgentEditModalHost
         agent={editingAgent}
         onClose={() => setEditingAgent(null)}
@@ -2333,6 +2274,11 @@ export const GroupChatChannelSidebar = memo(function GroupChatChannelSidebar({
           void groupChatContext?.refreshChannels?.();
           void groupChatContext?.refreshMembers?.();
         }}
+      />
+
+      <ChatConfirmActionModal
+        action={pendingConfirmAction}
+        onClose={() => setPendingConfirmAction(null)}
       />
     </aside>
   );
