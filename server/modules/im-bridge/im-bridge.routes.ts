@@ -1,7 +1,7 @@
 import express from 'express';
 import type { NextFunction, Request, Response } from 'express';
 
-import type { FeishuBridgeMode, ImChannelKind, ImSyncMode } from '@/modules/database/index.js';
+import type { FeishuBridgeMode } from '@/modules/database/index.js';
 import type { ImBridgeService } from '@/modules/im-bridge/im-bridge.service.js';
 import { AppError, asyncHandler } from '@/shared/utils.js';
 
@@ -16,30 +16,11 @@ function parseMode(raw: unknown): FeishuBridgeMode | undefined {
   return undefined;
 }
 
-function parseSyncMode(raw: unknown): ImSyncMode | undefined {
-  if (raw === 'all' || raw === 'important') return raw;
-  return undefined;
-}
-
-function parseChannelKind(raw: unknown): ImChannelKind | undefined {
-  if (raw === 'group' || raw === 'project' || raw === 'dm') return raw;
-  return undefined;
-}
-
-function parsePositiveIntId(raw: string): number {
-  const num = Number.parseInt(raw, 10);
-  if (!Number.isInteger(num) || num <= 0) {
-    throw new AppError(`Invalid binding ID "${raw}"`, {
-      code: 'INVALID_BINDING_ID',
-      statusCode: 400,
-    });
-  }
-  return num;
-}
-
 /**
- * Creates the Express router mounted at `/api/im/feishu` exposing the 9 Feishu bridge REST endpoints.
- * Consumed by `server/modules/im-bridge/index.ts`.
+ * Creates the Express router mounted at `/api/im/feishu` exposing the 4 streamlined v3.2.0
+ * coordinator-1v1 REST endpoints (`GET /status`, `PUT /config`, `POST /test`, `POST /reset-owner`).
+ * All retired group-binding endpoints (`/chats`, `/bindings*`, `/sync-channel`, `/sync-all-projects`)
+ * return 404 JSON. Consumed by `server/modules/im-bridge/index.ts`.
  */
 export function createImBridgeRouter(service: ImBridgeService): express.Router {
   const router = express.Router();
@@ -49,8 +30,8 @@ export function createImBridgeRouter(service: ImBridgeService): express.Router {
     res.json({
       ok: true,
       config: payload.config,
+      coordinator: payload.coordinator,
       runtime: payload.runtime,
-      bindings: payload.bindings,
     });
   }));
 
@@ -63,13 +44,6 @@ export function createImBridgeRouter(service: ImBridgeService): express.Router {
         statusCode: 400,
       });
     }
-    const defaultSyncMode = parseSyncMode(body.defaultSyncMode);
-    if (body.defaultSyncMode !== undefined && !defaultSyncMode) {
-      throw new AppError('defaultSyncMode must be "all" or "important"', {
-        code: 'INVALID_SYNC_MODE',
-        statusCode: 400,
-      });
-    }
 
     const result = await service.updateConfig({
       ...(typeof body.enabled === 'boolean' ? { enabled: body.enabled } : {}),
@@ -78,13 +52,12 @@ export function createImBridgeRouter(service: ImBridgeService): express.Router {
       ...(typeof body.appSecret === 'string' ? { appSecret: body.appSecret } : {}),
       ...(typeof body.ownerOpenId === 'string' ? { ownerOpenId: body.ownerOpenId } : {}),
       ...(typeof body.ownerName === 'string' ? { ownerName: body.ownerName } : {}),
-      ...(defaultSyncMode ? { defaultSyncMode } : {}),
-      ...(typeof body.p2pTargetChannelId === 'string' ? { p2pTargetChannelId: body.p2pTargetChannelId } : {}),
     });
 
     res.json({
       ok: true,
       config: result.config,
+      coordinator: result.coordinator,
       runtime: result.runtime,
     });
   }));
@@ -122,111 +95,24 @@ export function createImBridgeRouter(service: ImBridgeService): express.Router {
     });
   }));
 
-  router.get('/chats', asyncHandler(async (_req, res) => {
-    const chats = await service.listChats();
+  router.post('/reset-owner', asyncHandler(async (_req, res) => {
+    const result = service.resetOwner();
     res.json({
       ok: true,
-      chats,
+      config: result.config,
+      coordinator: result.coordinator,
+      runtime: result.runtime,
     });
   }));
 
-  router.post('/bindings', asyncHandler(async (req, res) => {
-    const body = readBody(req);
-    const syncMode = parseSyncMode(body.syncMode);
-    if (body.syncMode !== undefined && !syncMode) {
-      throw new AppError('syncMode must be "all" or "important"', {
-        code: 'INVALID_SYNC_MODE',
-        statusCode: 400,
-      });
-    }
-    const fridayChannelKind = parseChannelKind(body.fridayChannelKind);
-
-    const binding = await service.createBinding({
-      fridayChannelId: typeof body.fridayChannelId === 'string' ? body.fridayChannelId : '',
-      externalChatId: typeof body.externalChatId === 'string' ? body.externalChatId : '',
-      externalChatName: typeof body.externalChatName === 'string' ? body.externalChatName : undefined,
-      fridayChannelTitle: typeof body.fridayChannelTitle === 'string' ? body.fridayChannelTitle : undefined,
-      fridayChannelKind,
-      syncMode,
-      enabled: typeof body.enabled === 'boolean' ? body.enabled : undefined,
+  // Explicitly return JSON 404 for all retired group-binding endpoints (`/chats`, `/bindings*`, `/sync-*`).
+  router.use((_req, res) => {
+    res.status(404).json({
+      ok: false,
+      code: 'IM_ROUTE_NOT_FOUND',
+      error: 'Not found',
     });
-
-    res.status(201).json({
-      ok: true,
-      binding,
-    });
-  }));
-
-  router.patch('/bindings/:id', asyncHandler(async (req, res) => {
-    const id = parsePositiveIntId(String(req.params.id));
-    const body = readBody(req);
-    const syncMode = parseSyncMode(body.syncMode);
-    if (body.syncMode !== undefined && !syncMode) {
-      throw new AppError('syncMode must be "all" or "important"', {
-        code: 'INVALID_SYNC_MODE',
-        statusCode: 400,
-      });
-    }
-
-    const binding = service.updateBinding(id, {
-      ...(syncMode ? { syncMode } : {}),
-      ...(typeof body.enabled === 'boolean' ? { enabled: body.enabled } : {}),
-      ...(typeof body.externalChatName === 'string' ? { externalChatName: body.externalChatName } : {}),
-      ...(typeof body.fridayChannelTitle === 'string' ? { fridayChannelTitle: body.fridayChannelTitle } : {}),
-    });
-
-    res.json({
-      ok: true,
-      binding,
-    });
-  }));
-
-  router.delete('/bindings/:id', asyncHandler(async (req, res) => {
-    const id = parsePositiveIntId(String(req.params.id));
-    service.deleteBinding(id);
-    res.json({ ok: true });
-  }));
-
-  router.post('/sync-channel', asyncHandler(async (req, res) => {
-    const body = readBody(req);
-    const syncMode = parseSyncMode(body.syncMode);
-    if (body.syncMode !== undefined && !syncMode) {
-      throw new AppError('syncMode must be "all" or "important"', {
-        code: 'INVALID_SYNC_MODE',
-        statusCode: 400,
-      });
-    }
-
-    const result = await service.syncChannel({
-      fridayChannelId: typeof body.fridayChannelId === 'string' ? body.fridayChannelId : '',
-      syncMode,
-      chatName: typeof body.chatName === 'string' ? body.chatName : undefined,
-    });
-
-    res.json({
-      ok: true,
-      binding: result.binding,
-      created: result.created,
-    });
-  }));
-
-  router.post('/sync-all-projects', asyncHandler(async (req, res) => {
-    const body = readBody(req);
-    const syncMode = parseSyncMode(body.syncMode);
-    if (body.syncMode !== undefined && !syncMode) {
-      throw new AppError('syncMode must be "all" or "important"', {
-        code: 'INVALID_SYNC_MODE',
-        statusCode: 400,
-      });
-    }
-
-    const result = await service.syncAllProjects({ syncMode });
-    res.json({
-      ok: true,
-      synced: result.synced,
-      errors: result.errors,
-    });
-  }));
+  });
 
   router.use((error: unknown, _req: Request, res: Response, _next: NextFunction) => {
     if (error instanceof AppError) {

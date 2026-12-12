@@ -112,10 +112,6 @@ vi.mock('@/modules/group-chat/context/GroupChatContext', async (importOriginal) 
   };
 });
 
-vi.mock('@/modules/group-chat/FeishuChannelSyncButton', () => ({
-  FeishuChannelSyncButton: () => <div data-testid="mock-feishu-sync-btn" />,
-}));
-
 vi.mock('@/modules/nodes', () => ({
   useNodes: () => ({
     nodes: [{ id: 'local', displayName: 'MacBook', isLocal: true, status: 'online' }],

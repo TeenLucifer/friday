@@ -8,11 +8,7 @@ import { IS_PLATFORM } from '@/shared/utils';
 import type {
   FeishuBridgeConfigPatch,
   FeishuBridgeTestPayload,
-  FeishuCreateBindingPayload,
-  FeishuSyncChannelPayload,
-  FeishuUpdateBindingPayload,
   GitStatusResponse,
-  ImSyncMode,
 } from '@/shared/types';
 
 // Headers are a plain record rather than the full `HeadersInit` union so the
@@ -580,18 +576,14 @@ export function createApi(fetchFn: FetchImpl = authenticatedFetch) {
 
   im: {
     feishu: {
-      getStatus: () => get('/api/im/feishu/status'),
-      updateConfig: (patchBody: FeishuBridgeConfigPatch) => put('/api/im/feishu/config', patchBody),
-      testConnection: (payload?: FeishuBridgeTestPayload) => post('/api/im/feishu/test', payload ?? {}),
-      listChats: () => get('/api/im/feishu/chats'),
-      createBinding: (payload: FeishuCreateBindingPayload) => post('/api/im/feishu/bindings', payload),
-      updateBinding: (id: number | string, patchBody: FeishuUpdateBindingPayload) =>
-        patch(`/api/im/feishu/bindings/${encodeURIComponent(String(id))}`, patchBody),
-      deleteBinding: (id: number | string) =>
-        del(`/api/im/feishu/bindings/${encodeURIComponent(String(id))}`),
-      syncChannel: (payload: FeishuSyncChannelPayload) => post('/api/im/feishu/sync-channel', payload),
-      syncAllProjects: (payload?: { syncMode?: ImSyncMode }) =>
-        post('/api/im/feishu/sync-all-projects', payload ?? {}),
+      getStatus: (nodeId?: string, options?: ApiRequestOptions) =>
+        get(withNodeApiPrefix('/api/im/feishu/status', nodeId), options),
+      updateConfig: (patchBody: FeishuBridgeConfigPatch, nodeId?: string, options?: ApiRequestOptions) =>
+        put(withNodeApiPrefix('/api/im/feishu/config', nodeId), patchBody, options),
+      testConnection: (payload?: FeishuBridgeTestPayload, nodeId?: string, options?: ApiRequestOptions) =>
+        post(withNodeApiPrefix('/api/im/feishu/test', nodeId), payload ?? {}, options),
+      resetOwner: (nodeId?: string, options?: ApiRequestOptions) =>
+        post(withNodeApiPrefix('/api/im/feishu/reset-owner', nodeId), {}, options),
     },
   },
 

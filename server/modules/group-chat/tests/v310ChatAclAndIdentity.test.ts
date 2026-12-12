@@ -27,13 +27,11 @@ import { createAgentsMcpRouter, createAgentsService } from '@/modules/agents/ind
 import {
   APP_CONFIG_TABLE_SCHEMA_SQL,
   createGroupChatRepository,
-  createImBridgeRepository,
   createWorkbenchAgentsRepository,
   createWorkbenchTasksRepository,
   GROUP_CHANNELS_TABLE_SCHEMA_SQL,
   GROUP_CURSORS_TABLE_SCHEMA_SQL,
   GROUP_MESSAGES_TABLE_SCHEMA_SQL,
-  IM_BRIDGE_TABLES_SCHEMA_SQL,
   SYNC_V3_TABLES_SCHEMA_SQL,
   WORKBENCH_AGENTS_TABLES_SCHEMA_SQL,
   WORKBENCH_TASKS_TABLES_SCHEMA_SQL,
@@ -49,7 +47,6 @@ import {
   isBridgeMainEntrypoint,
   normalizeSingleLineJsonFrame,
 } from '@/modules/group-chat/mcp-stdio-bridge.js';
-import { createImBridgeService } from '@/modules/im-bridge/index.js';
 import { createSyncBlobStore, createSyncRepository, createSyncService } from '@/modules/sync/index.js';
 import { createTasksMcpRouter, createTasksService } from '@/modules/tasks/index.js';
 import { AppError } from '@/shared/utils.js';
@@ -825,10 +822,9 @@ describe('FRIDAY v3.1.0 Track 1 — Identity Badge, ACL Matrix, Independent Unre
     }
   });
 
-  it('Gate 1 Track A regressions: P0-1 boss->agent unread, P0-3 MCP bind/update privilege guards, P0-4/P0-5 service guards, P1-1/2/3/7, and P2 IM/hidden/leakage guards', async () => {
+  it('Gate 1 Track A regressions: P0-1 boss->agent unread, P0-3 MCP bind/update privilege guards, P0-4/P0-5 service guards, P1-1/2/3/7, and P2 hidden/leakage guards', async () => {
     const fx = createTestFixture();
     try {
-      fx.db.exec(IM_BRIDGE_TABLES_SCHEMA_SQL);
       const syncRepo = createSyncRepository(() => fx.db);
       const syncBlobs = createSyncBlobStore({ repository: syncRepo, blobsDir: path.join(fx.tmpDir, 'blobs') });
       const syncService = createSyncService({
@@ -1047,36 +1043,6 @@ describe('FRIDAY v3.1.0 Track 1 — Identity Badge, ACL Matrix, Independent Unre
       const rawP1MsgCh = (fx.db.prepare('SELECT participants_json FROM group_channels WHERE id = ?').get(replayMsgChId) as { participants_json: string }).participants_json;
       assert.equal(rawP1Ch.includes('sessionId'), false, 'P1-1: applyChannelOp must strip sessionId');
       assert.equal(rawP1MsgCh.includes('sessionId'), false, 'P1-1: applyMessageOp must strip sessionId');
-
-      // --- P2: im-bridge refuses binding agent<->agent oversight DM to Feishu ---
-      const imRepo = createImBridgeRepository(() => fx.db);
-      const imService = createImBridgeService({
-        repository: imRepo,
-        groupChatService: syncedGroupService,
-        agentsService: fx.agentsService,
-      });
-      await assert.rejects(
-        () =>
-          imService.createBinding({
-            fridayChannelId: dmEmitRes.channel.id,
-            externalChatId: 'oc_oversight_blocked',
-          }),
-        (err: unknown) => err instanceof AppError && err.statusCode === 403 && err.code === 'CHANNEL_READ_ONLY_OVERSIGHT',
-      );
-      await assert.rejects(
-        () =>
-          imService.updateConfig({
-            p2pTargetChannelId: dmEmitRes.channel.id,
-          }),
-        (err: unknown) => err instanceof AppError && err.statusCode === 403 && err.code === 'CHANNEL_READ_ONLY_OVERSIGHT',
-      );
-      await assert.rejects(
-        () =>
-          imService.syncChannel({
-            fridayChannelId: dmEmitRes.channel.id,
-          }),
-        (err: unknown) => err instanceof AppError && err.statusCode === 403 && err.code === 'CHANNEL_READ_ONLY_OVERSIGHT',
-      );
 
       // --- P0-3: MCP bind_project_member / unbind_project_member & update_agent privilege guards ---
       await fx.tasksService.createTask({

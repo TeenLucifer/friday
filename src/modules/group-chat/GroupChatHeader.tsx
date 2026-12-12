@@ -13,7 +13,6 @@ import {
   isRemoteNodeOffline,
   resolveNodeMachineBadge,
 } from '@/modules/group-chat/structuredMentions';
-import { FeishuChannelSyncButton } from '@/modules/im-bridge';
 import {
   SessionInlineRenameControl,
   TaskContextQuickActions,
@@ -97,7 +96,6 @@ export type GroupChatHeaderProps = {
   onRefreshMembersAndChannels: () => void;
   onToggleRepoDrawer: (target: { name: string; path: string; nodeId?: string }) => void;
   onOpenTaskFile: (filePath: string, nodeId: string) => void;
-  onOpenImSettings: () => void;
   onToggleMembersSidebar: () => void;
   onToggleChannelPin: (channelId: string) => void;
   onOpenMessageTerminal: (target: OpenMessageTerminalTarget & { agentId?: string | null }) => void;
@@ -135,7 +133,6 @@ export function GroupChatHeader({
   onRefreshMembersAndChannels,
   onToggleRepoDrawer,
   onOpenTaskFile,
-  onOpenImSettings,
   onToggleMembersSidebar,
   onToggleChannelPin,
   onOpenMessageTerminal,
@@ -472,11 +469,6 @@ export function GroupChatHeader({
         )}
 
         <div className="flex shrink-0 items-center gap-1.5">
-          <FeishuChannelSyncButton
-            channel={activeChannel}
-            onOpenImSettings={onOpenImSettings}
-          />
-
           {isGroupChannel && !membersSidebarOpen && (
             <button
               type="button"

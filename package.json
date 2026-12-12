@@ -1,6 +1,6 @@
 {
   "name": "friday-workbench",
-  "version": "3.1.0",
+  "version": "3.2.0",
   "productName": "FRIDAY",
   "description": "FRIDAY 2.0 — Multi-agent workbench for persistent AI teams, project kanban, cross-node group chat, and managed CLI terminals.",
   "type": "module",

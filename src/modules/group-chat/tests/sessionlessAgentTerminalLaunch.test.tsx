@@ -26,10 +26,6 @@ vi.mock('@/modules/nodes', () => ({
   }),
 }));
 
-vi.mock('@/modules/im-bridge', () => ({
-  FeishuChannelSyncButton: () => null,
-}));
-
 vi.mock('@/modules/tasks', () => ({
   SessionInlineRenameControl: () => null,
   TaskContextQuickActions: () => null,

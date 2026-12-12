@@ -14,13 +14,6 @@ import {
 } from '@/modules/im-bridge/feishu.cards.js';
 import { buildAugmentedCliEnv } from '@/shared/cli-paths.js';
 
-export type FeishuChatSummary = {
-  chatId: string;
-  name: string;
-  description?: string;
-  avatar?: string;
-};
-
 export type FeishuBotInfo = {
   reachable: boolean;
   appId?: string;
@@ -30,19 +23,6 @@ export type FeishuBotInfo = {
   ownerName: string | null;
   larkCliReady?: boolean;
   error?: string;
-};
-
-export type FeishuCreateChatInput = {
-  name: string;
-  userOpenIds: string[];
-  description?: string;
-  avatarBuffer?: Buffer;
-};
-
-export type FeishuCreatedChat = {
-  chatId: string;
-  name: string;
-  avatarUploaded: boolean;
 };
 
 export type FeishuInboundEvent = {
@@ -77,8 +57,6 @@ export interface FeishuTransport {
   ): Promise<void>;
   stop(): Promise<void>;
   getBotInfo(): Promise<FeishuBotInfo>;
-  listChats(): Promise<FeishuChatSummary[]>;
-  createChat(input: FeishuCreateChatInput): Promise<FeishuCreatedChat>;
   sendCard(chatId: string, card: FeishuInteractiveCard): Promise<{ messageId: string }>;
   sendImage(chatId: string, imageBuffer: Buffer, filename: string): Promise<{ messageId: string; imageKey: string }>;
   downloadMessageImage(messageId: string, imageKey: string, destPath: string): Promise<{ path: string }>;
@@ -683,40 +661,7 @@ export class FeishuLarkCliTransport implements FeishuTransport {
     }
   }
 
-  async listChats(): Promise<FeishuChatSummary[]> {
-    const result = await this.execCli(
-      ['im', '+chat-list', '--as', 'bot', '--page-all', '--page-size', '50', '--format', 'json'],
-      { binary: this.binary },
-    );
-    const parsed = parseJsonObjectLenient(result.stdout);
-    if (result.code !== 0 || parsed?.ok === false) {
-      throw new Error(extractCliErrorMessage(parsed, result.stderr, 'Failed to list Feishu chats'));
-    }
-
-    const data = (parsed?.data as Record<string, unknown> | undefined) ?? parsed ?? {};
-    const rawItems =
-      (Array.isArray(data.items) ? data.items : null)
-      ?? (Array.isArray(data.chats) ? data.chats : null)
-      ?? (Array.isArray(parsed?.items) ? parsed.items : null)
-      ?? [];
-
-    const chats: FeishuChatSummary[] = [];
-    for (const item of rawItems) {
-      if (!item || typeof item !== 'object') continue;
-      const obj = item as Record<string, unknown>;
-      const chatId = typeof obj.chat_id === 'string' ? obj.chat_id.trim() : '';
-      if (!chatId) continue;
-      chats.push({
-        chatId,
-        name: typeof obj.name === 'string' && obj.name.trim() ? obj.name.trim() : chatId,
-        ...(typeof obj.description === 'string' && obj.description.trim() ? { description: obj.description.trim() } : {}),
-        ...(typeof obj.avatar === 'string' && obj.avatar.trim() ? { avatar: obj.avatar.trim() } : {}),
-      });
-    }
-    return chats;
-  }
-
-  private async uploadImageKey(imageBuffer: Buffer, imageType: 'message' | 'avatar', ext = '.png'): Promise<string> {
+  private async uploadImageKey(imageBuffer: Buffer, imageType: 'message', ext = '.png'): Promise<string> {
     const safeExt = /^\.[a-z0-9]{1,8}$/i.test(ext) ? ext : '.png';
     const tmpDir = os.tmpdir();
     const fileName = `friday-feishu-img-${crypto.randomUUID()}${safeExt}`;
@@ -749,89 +694,6 @@ export class FeishuLarkCliTransport implements FeishuTransport {
     } finally {
       await fs.unlink(tmpFile).catch(() => undefined);
     }
-  }
-
-  async createChat(input: FeishuCreateChatInput): Promise<FeishuCreatedChat> {
-    const cleanName = input.name.trim().slice(0, 60) || 'FRIDAY Group';
-    const cleanUsers = input.userOpenIds.map((id) => id.trim()).filter(Boolean);
-    const cleanDesc = input.description?.trim().slice(0, 100);
-
-    let avatarKey: string | null = null;
-    if (input.avatarBuffer && input.avatarBuffer.length > 0) {
-      try {
-        avatarKey = await this.uploadImageKey(input.avatarBuffer, 'avatar', '.png');
-      } catch {
-        avatarKey = null;
-      }
-    }
-
-    if (avatarKey) {
-      try {
-        const body = {
-          name: cleanName,
-          ...(cleanDesc ? { description: cleanDesc } : {}),
-          avatar: avatarKey,
-          user_id_list: cleanUsers,
-          chat_mode: 'group',
-          chat_type: 'private',
-        };
-        const result = await this.execCli(
-          [
-            'im',
-            'chats',
-            'create',
-            '--as',
-            'bot',
-            '--user-id-type',
-            'open_id',
-            '--set-bot-manager',
-            '--data',
-            '-',
-            '--format',
-            'json',
-          ],
-          { binary: this.binary, stdin: JSON.stringify(body) },
-        );
-        const parsed = parseJsonObjectLenient(result.stdout);
-        const data = (parsed?.data as Record<string, unknown> | undefined) ?? parsed ?? {};
-        const chatId = typeof data.chat_id === 'string' ? data.chat_id.trim() : '';
-        if (result.code === 0 && parsed?.ok !== false && chatId) {
-          return { chatId, name: cleanName, avatarUploaded: true };
-        }
-      } catch {
-        // Fall back to avatar-free +chat-create below.
-      }
-    }
-
-    const args = [
-      'im',
-      '+chat-create',
-      '--as',
-      'bot',
-      '--name',
-      cleanName,
-      '--type',
-      'private',
-      '--set-bot-manager',
-      '--format',
-      'json',
-    ];
-    if (cleanDesc) {
-      args.push('--description', cleanDesc);
-    }
-    if (cleanUsers.length > 0) {
-      args.push('--users', cleanUsers.join(','));
-    }
-
-    const result = await this.execCli(args, { binary: this.binary });
-    const parsed = parseJsonObjectLenient(result.stdout);
-    const data = (parsed?.data as Record<string, unknown> | undefined) ?? parsed ?? {};
-    const chatId = typeof data.chat_id === 'string' ? data.chat_id.trim() : '';
-    if (result.code !== 0 || parsed?.ok === false || !chatId) {
-      throw new Error(extractCliErrorMessage(parsed, result.stderr, 'Failed to create Feishu chat'));
-    }
-
-    return { chatId, name: cleanName, avatarUploaded: false };
   }
 
   async sendCard(chatId: string, card: FeishuInteractiveCard): Promise<{ messageId: string }> {
@@ -1052,92 +914,6 @@ export class FeishuSdkTransport implements FeishuTransport {
         error: error instanceof Error ? error.message : String(error),
       };
     }
-  }
-
-  async listChats(): Promise<FeishuChatSummary[]> {
-    const chats: FeishuChatSummary[] = [];
-    let pageToken: string | undefined;
-
-    for (let page = 0; page < 10; page += 1) {
-      const resp = await this.client.im.v1.chat.list({
-        params: {
-          page_size: 100,
-          ...(pageToken ? { page_token: pageToken } : {}),
-        },
-      });
-      const items = resp?.data?.items ?? [];
-      for (const item of items) {
-        if (!item?.chat_id) continue;
-        chats.push({
-          chatId: item.chat_id,
-          name: item.name?.trim() || item.chat_id,
-          ...(item.description?.trim() ? { description: item.description.trim() } : {}),
-          ...(item.avatar?.trim() ? { avatar: item.avatar.trim() } : {}),
-        });
-      }
-      if (!resp?.data?.has_more || !resp?.data?.page_token) {
-        break;
-      }
-      pageToken = resp.data.page_token;
-    }
-
-    return chats;
-  }
-
-  async createChat(input: FeishuCreateChatInput): Promise<FeishuCreatedChat> {
-    const cleanName = input.name.trim().slice(0, 60) || 'FRIDAY Group';
-    const cleanUsers = input.userOpenIds.map((id) => id.trim()).filter(Boolean);
-    const cleanDesc = input.description?.trim().slice(0, 100);
-
-    let avatarKey: string | undefined;
-    if (input.avatarBuffer && input.avatarBuffer.length > 0) {
-      try {
-        const uploaded = await this.client.im.v1.image.create({
-          data: {
-            image_type: 'avatar',
-            image: input.avatarBuffer,
-          },
-        });
-        if (uploaded?.image_key) {
-          avatarKey = uploaded.image_key;
-        }
-      } catch {
-        avatarKey = undefined;
-      }
-    }
-
-    const createOnce = async (withAvatar: boolean) =>
-      this.client.im.v1.chat.create({
-        params: {
-          user_id_type: 'open_id',
-          set_bot_manager: true,
-        },
-        data: {
-          name: cleanName,
-          ...(cleanDesc ? { description: cleanDesc } : {}),
-          ...(withAvatar && avatarKey ? { avatar: avatarKey } : {}),
-          user_id_list: cleanUsers,
-          chat_mode: 'group',
-          chat_type: 'private',
-        },
-      });
-
-    let resp;
-    let avatarUploaded = Boolean(avatarKey);
-    try {
-      resp = await createOnce(Boolean(avatarKey));
-    } catch (error) {
-      if (!avatarKey) throw error;
-      avatarUploaded = false;
-      resp = await createOnce(false);
-    }
-
-    const chatId = resp?.data?.chat_id?.trim() || '';
-    if (!chatId) {
-      throw new Error(resp?.msg || 'Failed to create Feishu chat via SDK');
-    }
-
-    return { chatId, name: cleanName, avatarUploaded };
   }
 
   async sendCard(chatId: string, card: FeishuInteractiveCard): Promise<{ messageId: string }> {

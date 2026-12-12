@@ -97,10 +97,6 @@ vi.mock('@/modules/tasks', () => ({
   TaskContextQuickActions: () => null,
 }));
 
-vi.mock('@/modules/im-bridge', () => ({
-  FeishuChannelSyncButton: () => null,
-}));
-
 vi.mock('@/shared/context/SessionProtectionContext', () => ({
   useBusySessionIdSetOptional: () => new Set<string>(),
 }));
@@ -574,7 +570,6 @@ describe('v3.0.0 Phase 2 Code Review regression fixes (group-chat)', () => {
       onRefreshMembersAndChannels: vi.fn(),
       onToggleRepoDrawer: vi.fn(),
       onOpenTaskFile: vi.fn(),
-      onOpenImSettings: vi.fn(),
       onToggleMembersSidebar: vi.fn(),
       onToggleChannelPin: vi.fn(),
       onOpenMessageTerminal,

@@ -241,6 +241,105 @@ export function createImBridgeRepository(resolveDb: () => Database = getConnecti
     return getSettings(platform);
   };
 
+  /**
+   * Atomically claims ownership on the first inbound P2P message from a human user when
+   * `owner_open_id` is empty. SQLite's conditional `WHERE TRIM(COALESCE(owner_open_id, '')) = ''`
+   * ensures concurrent P2P messages can never race and overwrite an already-claimed owner.
+   */
+  const claimOwnerIfUnset = (
+    input: {
+      ownerOpenId: string;
+      ownerName?: string;
+      p2pChatId?: string | null;
+    },
+    platform: ImBridgePlatform = 'feishu',
+  ): { claimed: boolean; settings: ImBridgeSettingsRecord } => {
+    const cleanOpenId = input.ownerOpenId.trim();
+    if (!cleanOpenId) {
+      return { claimed: false, settings: ensureSettingsRow(platform) };
+    }
+    const db = resolveDb();
+    ensureSettingsRow(platform);
+    const cleanName = input.ownerName?.trim() || '';
+    const cleanChatId = input.p2pChatId?.trim() || '';
+    const nowIso = new Date().toISOString();
+    const res = db.prepare(`
+      UPDATE im_bridge_settings
+      SET owner_open_id = ?,
+          owner_name = CASE WHEN ? != '' THEN ? ELSE owner_name END,
+          p2p_chat_id = COALESCE(NULLIF(?, ''), p2p_chat_id),
+          updated_at = ?
+      WHERE platform = ? AND TRIM(COALESCE(owner_open_id, '')) = ''
+    `).run(cleanOpenId, cleanName, cleanName, cleanChatId, nowIso, platform);
+    return {
+      claimed: res.changes > 0,
+      settings: getSettings(platform),
+    };
+  };
+
+  /**
+   * Clears only owner binding fields (`owner_open_id`, `owner_name`, `p2p_chat_id`),
+   * preserving `enabled`, `mode`, `app_id`, and `app_secret`.
+   */
+  const resetOwner = (platform: ImBridgePlatform = 'feishu'): ImBridgeSettingsRecord => {
+    const db = resolveDb();
+    ensureSettingsRow(platform);
+    const nowIso = new Date().toISOString();
+    db.prepare(`
+      UPDATE im_bridge_settings
+      SET owner_open_id = '',
+          owner_name = '',
+          p2p_chat_id = NULL,
+          updated_at = ?
+      WHERE platform = ?
+    `).run(nowIso, platform);
+    return getSettings(platform);
+  };
+
+  /**
+   * Lossless v3.2.0 in-place cleanup: clears retired `im_channel_bindings` rows and points any
+   * legacy `p2p_target_channel_id` at the node's canonical coordinator 1v1 DM channel ID while
+   * preserving `enabled`, `mode`, `app_id`, `app_secret`, `owner_open_id`, `owner_name`,
+   * `p2p_chat_id`, and `im_message_map` history untouched. Idempotent across repeated calls.
+   */
+  const migrateLegacyV320CoordinatorOnly = (
+    options: { coordinatorDmChannelId?: string | null; platform?: ImBridgePlatform } = {},
+  ): { clearedBindings: number; updatedTarget: boolean } => {
+    const db = resolveDb();
+    const platform = options.platform ?? 'feishu';
+    ensureSettingsRow(platform);
+
+    let clearedBindings = 0;
+    try {
+      const hasBindingsTable = db
+        .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'im_channel_bindings'")
+        .get();
+      if (hasBindingsTable) {
+        const res = db.prepare('DELETE FROM im_channel_bindings WHERE platform = ?').run(platform);
+        clearedBindings = Number(res.changes ?? 0);
+      }
+    } catch {
+      // Ignore if legacy table was never created in isolated tests.
+    }
+
+    let updatedTarget = false;
+    const cleanDmId = options.coordinatorDmChannelId?.trim() || '';
+    if (cleanDmId) {
+      const current = getSettings(platform);
+      if (current.p2pTargetChannelId !== cleanDmId) {
+        db.prepare(`
+          UPDATE im_bridge_settings
+          SET p2p_target_channel_id = ?,
+              updated_at = ?
+          WHERE platform = ?
+        `).run(cleanDmId, new Date().toISOString(), platform);
+        updatedTarget = true;
+      }
+    }
+
+    return { clearedBindings, updatedTarget };
+  };
+
   const listBindings = (platform: ImBridgePlatform = 'feishu'): ImChannelBindingRecord[] => {
     const db = resolveDb();
     const rows = db
@@ -405,6 +504,9 @@ export function createImBridgeRepository(resolveDb: () => Database = getConnecti
   return {
     getSettings,
     updateSettings,
+    claimOwnerIfUnset,
+    resetOwner,
+    migrateLegacyV320CoordinatorOnly,
     listBindings,
     getBindingById,
     getBindingByFridayChannelId,

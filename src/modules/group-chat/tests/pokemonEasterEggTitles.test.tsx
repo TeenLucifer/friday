@@ -23,10 +23,6 @@ vi.mock('@/modules/nodes', () => ({
   useNodes: () => ({ nodes: [] }),
 }));
 
-vi.mock('@/modules/im-bridge', () => ({
-  FeishuChannelSyncButton: () => null,
-}));
-
 afterEach(() => {
   cleanup();
 });
@@ -520,7 +516,6 @@ test('GroupChatHeader allows clicking the header avatar on both main group ("gro
     onRefreshMembersAndChannels: vi.fn(),
     onToggleRepoDrawer: vi.fn(),
     onOpenTaskFile: vi.fn(),
-    onOpenImSettings: vi.fn(),
     onToggleMembersSidebar: vi.fn(),
     onToggleChannelPin: vi.fn(),
     onOpenMessageTerminal: vi.fn(),

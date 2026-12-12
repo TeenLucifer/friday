@@ -769,13 +769,11 @@ export type GroupNotification = {
 /** Transport mode for the FRIDAY <-> Feishu IM bridge. */
 export type FeishuBridgeMode = 'lark-cli' | 'sdk';
 
-/** Outbound sync filter mode for a Feishu bridged channel. */
-export type ImSyncMode = 'all' | 'important';
-
 /** Live runtime connection state of the Feishu IM bridge. */
 export type FeishuBridgeConnectionState =
   | 'connected'
   | 'connecting'
+  | 'reconnecting'
   | 'disconnected'
   | 'disabled'
   | 'error';
@@ -790,8 +788,6 @@ export type FeishuBridgeConfig = {
   appSecretMasked?: string | null;
   ownerOpenId: string;
   ownerName: string;
-  defaultSyncMode: ImSyncMode;
-  p2pTargetChannelId: string;
   p2pChatId?: string | null;
   updatedAt?: string | null;
 };
@@ -804,13 +800,20 @@ export type FeishuBridgeConfigPatch = {
   appSecret?: string;
   ownerOpenId?: string;
   ownerName?: string;
-  defaultSyncMode?: ImSyncMode;
-  p2pTargetChannelId?: string;
+};
+
+/** Active local coordinator bound 1v1 to the node's Feishu bridge. */
+export type FeishuBridgeCoordinator = {
+  agentId: string | null;
+  name: string | null;
+  avatarPokemonId?: number | null;
+  dmChannelId?: string | null;
 };
 
 /** Runtime connectivity and probe metadata returned by `GET /api/im/feishu/status`. */
 export type FeishuBridgeRuntime = {
-  state: FeishuBridgeConnectionState;
+  status?: FeishuBridgeConnectionState;
+  state?: FeishuBridgeConnectionState;
   connected?: boolean;
   mode?: FeishuBridgeMode;
   botName?: string | null;
@@ -819,41 +822,17 @@ export type FeishuBridgeRuntime = {
   ownerName?: string | null;
   larkCliAvailable?: boolean;
   larkCliBotReady?: boolean;
-  larkCliOwnerOpenId?: string | null;
-  larkCliOwnerName?: string | null;
-  lastConnectedAt?: string | null;
+  connectedAt?: string | null;
   lastError?: string | null;
+  lastEventAt?: string | null;
 };
 
-/** 1:1 channel binding between a FRIDAY group/DM channel and a Feishu chat. */
-export type ImChannelBinding = {
-  id: number | string;
-  platform: 'feishu' | string;
-  fridayChannelId: string;
-  fridayChannelTitle: string;
-  fridayChannelKind?: string;
-  externalChatId: string;
-  externalChatName: string;
-  syncMode: ImSyncMode;
-  enabled: boolean;
-  createdAt?: string;
-  updatedAt?: string;
-};
-
-/** Response returned by `GET /api/im/feishu/status`. */
+/** Response returned by `GET /api/im/feishu/status`, `PUT /api/im/feishu/config`, and `POST /api/im/feishu/reset-owner`. */
 export type FeishuBridgeStatusResponse = {
   ok: boolean;
   config: FeishuBridgeConfig;
+  coordinator?: FeishuBridgeCoordinator | null;
   runtime: FeishuBridgeRuntime;
-  bindings: ImChannelBinding[];
-};
-
-/** Summary of an existing Feishu group chat returned by `GET /api/im/feishu/chats`. */
-export type FeishuChatSummary = {
-  chatId: string;
-  name: string;
-  description?: string | null;
-  avatar?: string | null;
 };
 
 /** Payload accepted by `POST /api/im/feishu/test`. */
@@ -866,51 +845,12 @@ export type FeishuBridgeTestPayload = {
 /** Response returned by `POST /api/im/feishu/test`. */
 export type FeishuBridgeTestResponse = {
   ok: boolean;
-  reachable: boolean;
+  reachable?: boolean;
   botName?: string | null;
   botOpenId?: string | null;
   ownerOpenId?: string | null;
   ownerName?: string | null;
   error?: string | null;
-};
-
-/** Payload accepted by `POST /api/im/feishu/bindings`. */
-export type FeishuCreateBindingPayload = {
-  fridayChannelId: string;
-  fridayChannelTitle?: string;
-  fridayChannelKind?: string;
-  externalChatId: string;
-  externalChatName?: string;
-  syncMode?: ImSyncMode;
-  enabled?: boolean;
-};
-
-/** Patch payload accepted by `PATCH /api/im/feishu/bindings/:id`. */
-export type FeishuUpdateBindingPayload = {
-  syncMode?: ImSyncMode;
-  enabled?: boolean;
-  externalChatName?: string;
-};
-
-/** Payload accepted by `POST /api/im/feishu/sync-channel`. */
-export type FeishuSyncChannelPayload = {
-  fridayChannelId: string;
-  syncMode?: ImSyncMode;
-  chatName?: string;
-};
-
-/** Response returned by `POST /api/im/feishu/sync-channel`. */
-export type FeishuSyncChannelResponse = {
-  ok: boolean;
-  binding: ImChannelBinding;
-  created: boolean;
-};
-
-/** Response returned by `POST /api/im/feishu/sync-all-projects`. */
-export type FeishuSyncAllProjectsResponse = {
-  ok: boolean;
-  synced: ImChannelBinding[];
-  errors: Array<{ fridayChannelId?: string; title?: string; error: string }>;
 };
 
 /** Canonical evolution trigger category normalized from official Pokémon evolution chains. */

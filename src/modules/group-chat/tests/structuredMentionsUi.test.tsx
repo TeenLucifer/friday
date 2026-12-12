@@ -549,7 +549,6 @@ test('multi-machine sessionless remote Friday appears in DM picker, DM list, and
         onRefreshMembersAndChannels={() => undefined}
         onToggleRepoDrawer={() => undefined}
         onOpenTaskFile={() => undefined}
-        onOpenImSettings={() => undefined}
         onToggleMembersSidebar={() => undefined}
         onToggleChannelPin={() => undefined}
         onOpenMessageTerminal={() => undefined}

@@ -1269,10 +1269,6 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
     void refreshChannels();
   }, [refreshChannels, refreshMembers]);
 
-  const handleOpenImSettings = useCallback(() => {
-    workspaceActions.openSettings?.('im');
-  }, [workspaceActions]);
-
   const handleMentionMember = useCallback(
     (session: SessionMemberItem) => {
       const nodeId = normalizePeerId(session.nodeId);
@@ -1387,7 +1383,6 @@ export const GroupChatPanel = memo(function GroupChatPanel({ isActive }: GroupCh
           onRefreshMembersAndChannels={handleRefreshMembersAndChannels}
           onToggleRepoDrawer={handleOpenDmPersonalDir}
           onOpenTaskFile={workspaceActions.openTaskFile}
-          onOpenImSettings={handleOpenImSettings}
           onToggleMembersSidebar={handleToggleMembersSidebar}
           onToggleChannelPin={toggleChannelPin}
           onOpenMessageTerminal={handleOpenMessageTerminal}

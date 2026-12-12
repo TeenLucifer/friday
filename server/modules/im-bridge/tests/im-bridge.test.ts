@@ -8,21 +8,23 @@ import { describe, it } from 'node:test';
 import Database from 'better-sqlite3';
 import express from 'express';
 
+import {
+  buildCanonicalAgentKey,
+  buildCanonicalDmChannelId,
+  USER_GLOBAL_ID,
+} from '@shared/sync-contract.js';
 import { createAgentsService } from '@/modules/agents/index.js';
 import {
-  closeConnection,
+  APP_CONFIG_TABLE_SCHEMA_SQL,
   createGroupChatRepository,
   createImBridgeRepository,
   createWorkbenchAgentsRepository,
   createWorkbenchTasksRepository,
-  getConnection,
   GROUP_CHANNELS_TABLE_SCHEMA_SQL,
   GROUP_CURSORS_TABLE_SCHEMA_SQL,
   GROUP_MESSAGES_TABLE_SCHEMA_SQL,
   IM_BRIDGE_TABLES_SCHEMA_SQL,
-  initializeDatabase,
   SYNC_V3_TABLES_SCHEMA_SQL,
-  userPreferencesDb,
   WORKBENCH_AGENTS_TABLES_SCHEMA_SQL,
   WORKBENCH_TASKS_TABLES_SCHEMA_SQL,
   type FeishuBridgeMode,
@@ -41,9 +43,6 @@ import {
   sanitizeInboundFeishuText,
   splitMarkdownForFeishuCards,
   type FeishuBotInfo,
-  type FeishuChatSummary,
-  type FeishuCreateChatInput,
-  type FeishuCreatedChat,
   type FeishuInboundEvent,
   type FeishuInteractiveCard,
   type FeishuTransport,
@@ -53,75 +52,62 @@ import { createTasksService } from '@/modules/tasks/index.js';
 
 class MockFeishuTransport implements FeishuTransport {
   readonly mode: FeishuBridgeMode;
-  started = false;
-  stoppedCount = 0;
-  onEvent: ((event: FeishuInboundEvent) => void | Promise<void>) | null = null;
-  onStatusChange: ((update: FeishuTransportStatusUpdate) => void) | null = null;
+  readonly appId?: string;
+  readonly appSecret?: string;
+  public started = false;
+  public stopped = false;
+  public sentCards: Array<{ chatId: string; card: FeishuInteractiveCard }> = [];
+  public sentImages: Array<{ chatId: string; filename: string; size: number }> = [];
+  public botInfo: FeishuBotInfo;
+  private onEventCb: ((event: FeishuInboundEvent) => void | Promise<void>) | null = null;
+  private onStatusCb: ((update: FeishuTransportStatusUpdate) => void) | null = null;
+  private msgSeq = 0;
 
-  botInfo: FeishuBotInfo = {
-    reachable: true,
-    appId: 'cli_mock_app',
-    botName: 'FRIDAY 飞书助手',
-    botOpenId: 'ou_bot_friday',
-    ownerOpenId: 'ou_owner_boss',
-    ownerName: 'Alice',
-    larkCliReady: true,
-  };
-
-  existingChats: FeishuChatSummary[] = [
-    { chatId: 'oc_existing_1', name: '已有研发群', description: 'Existing group' },
-  ];
-
-  createdChats: Array<FeishuCreateChatInput & { chatId: string }> = [];
-  sentCards: Array<{ chatId: string; card: FeishuInteractiveCard; messageId: string }> = [];
-  sentImages: Array<{ chatId: string; filename: string; size: number; messageId: string }> = [];
-  downloadedImages: Array<{ messageId: string; imageKey: string; destPath: string }> = [];
-
-  private nextChatSeq = 1;
-  private nextMsgSeq = 1;
-
-  constructor(mode: FeishuBridgeMode = 'lark-cli') {
-    this.mode = mode;
+  constructor(options: {
+    mode: FeishuBridgeMode;
+    appId?: string;
+    appSecret?: string;
+    botInfo?: Partial<FeishuBotInfo>;
+  }) {
+    this.mode = options.mode;
+    this.appId = options.appId;
+    this.appSecret = options.appSecret;
+    this.botInfo = {
+      reachable: true,
+      appId: options.appId ?? 'cli_mock_app',
+      botName: options.botInfo?.botName ?? '阿尔宙斯 Bot',
+      botOpenId: options.botInfo?.botOpenId ?? 'ou_bot_1',
+      ownerOpenId: options.botInfo?.ownerOpenId ?? null,
+      ownerName: options.botInfo?.ownerName ?? null,
+      larkCliReady: options.mode === 'lark-cli',
+      ...options.botInfo,
+    };
   }
 
   async start(
     onEvent: (event: FeishuInboundEvent) => void | Promise<void>,
     onStatusChange?: (update: FeishuTransportStatusUpdate) => void,
   ): Promise<void> {
+    this.onEventCb = onEvent;
+    this.onStatusCb = onStatusChange ?? null;
     this.started = true;
-    this.onEvent = onEvent;
-    this.onStatusChange = onStatusChange ?? null;
-    this.onStatusChange?.({ status: 'connected', error: null });
+    this.onStatusCb?.({ status: 'connected', error: null });
   }
 
   async stop(): Promise<void> {
+    this.stopped = true;
     this.started = false;
-    this.stoppedCount += 1;
+    this.onEventCb = null;
   }
 
   async getBotInfo(): Promise<FeishuBotInfo> {
-    return { ...this.botInfo };
-  }
-
-  async listChats(): Promise<FeishuChatSummary[]> {
-    return [...this.existingChats];
-  }
-
-  async createChat(input: FeishuCreateChatInput): Promise<FeishuCreatedChat> {
-    const chatId = `oc_created_${this.nextChatSeq++}`;
-    this.createdChats.push({ ...input, chatId });
-    this.existingChats.push({ chatId, name: input.name, description: input.description });
-    return {
-      chatId,
-      name: input.name,
-      avatarUploaded: Boolean(input.avatarBuffer && input.avatarBuffer.length > 0),
-    };
+    return this.botInfo;
   }
 
   async sendCard(chatId: string, card: FeishuInteractiveCard): Promise<{ messageId: string }> {
-    const messageId = `om_out_card_${this.nextMsgSeq++}`;
-    this.sentCards.push({ chatId, card, messageId });
-    return { messageId };
+    this.sentCards.push({ chatId, card });
+    this.msgSeq += 1;
+    return { messageId: `om_out_card_${this.msgSeq}` };
   }
 
   async sendImage(
@@ -129,38 +115,73 @@ class MockFeishuTransport implements FeishuTransport {
     imageBuffer: Buffer,
     filename: string,
   ): Promise<{ messageId: string; imageKey: string }> {
-    const messageId = `om_out_img_${this.nextMsgSeq++}`;
-    this.sentImages.push({ chatId, filename, size: imageBuffer.length, messageId });
-    return { messageId, imageKey: `img_out_${this.nextMsgSeq}` };
+    this.sentImages.push({ chatId, filename, size: imageBuffer.length });
+    this.msgSeq += 1;
+    return { messageId: `om_out_img_${this.msgSeq}`, imageKey: `img_out_${this.msgSeq}` };
   }
 
-  async downloadMessageImage(messageId: string, imageKey: string, destPath: string): Promise<{ path: string }> {
+  async downloadMessageImage(
+    _messageId: string,
+    imageKey: string,
+    destPath: string,
+  ): Promise<{ path: string }> {
     await fs.promises.mkdir(path.dirname(destPath), { recursive: true });
-    // Minimal 1x1 PNG header bytes so asset resolution recognizes it cleanly.
-    const pngBytes = Buffer.from([
-      0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
-      0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
-    ]);
-    await fs.promises.writeFile(destPath, pngBytes);
-    this.downloadedImages.push({ messageId, imageKey, destPath });
-    return { path: destPath };
+    const png1x1 = Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+      'base64',
+    );
+    await fs.promises.writeFile(destPath, png1x1);
+    return { path: destPath || `${imageKey}.png` };
   }
 
   async emitInbound(event: FeishuInboundEvent): Promise<void> {
-    assert.ok(this.onEvent, 'Transport must be started before emitting inbound events');
-    await this.onEvent(event);
+    if (!this.onEventCb) {
+      throw new Error('MockFeishuTransport is not started');
+    }
+    await this.onEventCb(event);
   }
 }
 
-async function createTestHarness(options?: {
-  getUserDisplayName?: () => string | null | undefined;
+async function waitForCondition(predicate: () => boolean, timeoutMs = 1500): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) return;
+    await new Promise<void>((resolve) => setTimeout(resolve, 10));
+  }
+}
+
+async function flushMicrotasks(ticks = 6): Promise<void> {
+  for (let i = 0; i < ticks; i += 1) {
+    await new Promise<void>((resolve) => setImmediate(resolve));
+  }
+}
+
+async function startExpressServer(app: express.Express): Promise<{ baseUrl: string; close: () => Promise<void> }> {
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+  const addr = server.address() as { port: number };
+  return {
+    baseUrl: `http://127.0.0.1:${addr.port}`,
+    close: () => new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve()))),
+  };
+}
+
+function createHarness(options?: {
+  peerId?: string;
+  nodeName?: string;
+  coordId?: string;
+  coordName?: string;
+  coordAvatar?: number;
+  seedCoordinator?: boolean;
+  botInfo?: Partial<FeishuBotInfo>;
 }) {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'friday-im-bridge-'));
-  const assetsDir = path.join(root, 'assets');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'friday-im-v320-'));
+  const assetsDir = path.join(tmpDir, 'assets');
   fs.mkdirSync(assetsDir, { recursive: true });
 
   const db = new Database(':memory:');
   db.exec('PRAGMA foreign_keys = ON;');
+  db.exec(APP_CONFIG_TABLE_SCHEMA_SQL);
   db.exec(WORKBENCH_TASKS_TABLES_SCHEMA_SQL);
   db.exec(WORKBENCH_AGENTS_TABLES_SCHEMA_SQL);
   db.exec(GROUP_CHANNELS_TABLE_SCHEMA_SQL);
@@ -169,1475 +190,840 @@ async function createTestHarness(options?: {
   db.exec(SYNC_V3_TABLES_SCHEMA_SQL);
   db.exec(IM_BRIDGE_TABLES_SCHEMA_SQL);
 
+  const peerId = options?.peerId ?? 'node-mac-v320';
+  const nodeName = options?.nodeName ?? 'Mac-v320';
+  const coordId = options?.coordId ?? 'friday-high';
+  const coordName = options?.coordName ?? '阿尔宙斯';
+  const coordAvatar = options?.coordAvatar ?? 493;
+
   const tasksRepo = createWorkbenchTasksRepository(() => db);
   const agentsRepo = createWorkbenchAgentsRepository(() => db);
   const groupRepo = createGroupChatRepository(() => db);
   const imRepo = createImBridgeRepository(() => db);
 
-  let groupService: ReturnType<typeof createGroupChatService> | null = null;
+  let groupService!: ReturnType<typeof createGroupChatService>;
   const tasksService = createTasksService({
-    workbenchRoot: root,
+    workbenchRoot: tmpDir,
     repository: tasksRepo,
     agentsRepository: agentsRepo,
-    nodeName: 'MacBook-Pro',
+    nodeId: peerId,
+    nodeName,
     broadcast: () => undefined,
     ensureWorkbenchProject: () => 'proj-wb',
     resolveRepoProjectId: () => null,
     listAllPtySnapshots: () => [],
-    getEnsureProjectGroupChannel: () => (input) => groupService!.ensureProjectGroupChannel(input),
-    getSyncProjectGroupChannel: () => (input) => groupService!.syncProjectGroupChannel(input),
+    getEnsureProjectGroupChannel: () => (input) => groupService.ensureProjectGroupChannel(input),
+    getSyncProjectGroupChannel: () => (input) => groupService.syncProjectGroupChannel(input),
   });
-  groupService = createGroupChatService({
-    repository: groupRepo,
-    agentsRepository: agentsRepo,
-    tasksService,
-    workbenchRoot: root,
-    assetsDir,
-  });
+
   const agentsService = createAgentsService({
-    workbenchRoot: root,
+    workbenchRoot: tmpDir,
     agentsRepository: agentsRepo,
     tasksRepository: tasksRepo,
+    nodeId: peerId,
     broadcast: () => undefined,
     listAllPtySnapshots: () => [],
   });
 
-  const transports: MockFeishuTransport[] = [];
-  let activeMockTransport = new MockFeishuTransport('lark-cli');
-  transports.push(activeMockTransport);
+  groupService = createGroupChatService({
+    repository: groupRepo,
+    agentsRepository: agentsRepo,
+    tasksService,
+    getNodeId: () => peerId,
+    getNodeName: () => nodeName,
+    getUserDisplayName: () => '黄皮耗子',
+    isPeerOnline: () => true,
+    workbenchRoot: tmpDir,
+    assetsDir,
+  });
 
+  if (options?.seedCoordinator !== false) {
+    agentsRepo.createAgent({
+      id: coordId,
+      nodeId: peerId,
+      name: coordName,
+      role: '总控',
+      provider: 'agy',
+      sessionId: 'sess-coord-1',
+      avatarPokemonId: coordAvatar,
+      status: 'active',
+    });
+  }
+
+  agentsRepo.createAgent({
+    id: 'eng-1',
+    nodeId: peerId,
+    name: '工程 1 号',
+    role: '工程全栈',
+    provider: 'agy',
+    sessionId: 'sess-eng-1',
+    avatarPokemonId: 8,
+    status: 'active',
+  });
+
+  const transports: MockFeishuTransport[] = [];
   const service = createImBridgeService({
+    repository: imRepo,
     groupChatService: groupService,
     agentsService,
-    repository: imRepo,
     assetsDir,
-    appRoot: root,
+    getUserDisplayName: () => '黄皮耗子',
     transportFactory: (opts) => {
-      activeMockTransport = new MockFeishuTransport(opts.mode);
-      transports.push(activeMockTransport);
-      return activeMockTransport;
+      const t = new MockFeishuTransport({
+        mode: opts.mode,
+        appId: opts.appId,
+        appSecret: opts.appSecret,
+        botInfo: options?.botInfo,
+      });
+      transports.push(t);
+      return t;
     },
     probeLarkCli: async () => ({
       installed: true,
       botReady: true,
       appId: 'cli_mock_app',
-      ownerOpenId: 'ou_owner_boss',
-      ownerName: 'Alice',
+      ownerOpenId: null,
+      ownerName: null,
     }),
-    getUserDisplayName: options?.getUserDisplayName ?? (() => null),
   });
 
-  const app = express();
-  app.use(express.json());
-  app.use('/api/im/feishu', createImBridgeRouter(service));
-  const server = http.createServer(app);
-  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
-  const address = server.address() as { port: number };
-  const baseUrl = `http://127.0.0.1:${address.port}`;
+  const coordDmChannelId = buildCanonicalDmChannelId(buildCanonicalAgentKey(peerId, coordId), USER_GLOBAL_ID);
 
   return {
-    root,
+    tmpDir,
     assetsDir,
     db,
+    peerId,
+    coordId,
+    coordDmChannelId,
+    tasksRepo,
+    agentsRepo,
+    groupRepo,
+    imRepo,
     tasksService,
     agentsService,
     groupService,
-    groupRepo,
-    imRepo,
     service,
-    baseUrl,
-    getMockTransport: () => activeMockTransport,
-    close: async () => {
+    getActiveTransport: () => transports[transports.length - 1],
+    transports,
+    cleanup: async () => {
       await service.stop();
-      await new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())));
       db.close();
-      fs.rmSync(root, { recursive: true, force: true });
+      fs.rmSync(tmpDir, { recursive: true, force: true });
     },
   };
 }
 
-const flushMicrotasks = () => new Promise((resolve) => setTimeout(resolve, 25));
-
-describe('FRIDAY <-> Feishu IM bridge (backend full pipeline)', () => {
-  it('enforces owner whitelist, strips bot mention placeholders, relays inbound/outbound bidirectionally with 100% loop guard, and respects all vs important sync modes', async () => {
-    const h = await createTestHarness();
+describe('FRIDAY v3.2.0 Feishu Coordinator-1v1 Bridge (Red Lines 1-7)', () => {
+  it('Red Line 1: lossless in-place migration clears 5 legacy group bindings, preserves credentials/owner/dedupe history, and returns 404 JSON on all retired group routes', async () => {
+    const h = createHarness();
     try {
-      // Seed an active project + agents so role/PM card colors & project channel exist.
-      await h.tasksService.createTask({
-        id: 'adas-dev',
-        title: 'ADAS 开发',
-        status: 'in_progress',
-        priority: 'high',
-      });
-      await h.agentsService.createAgent({
-        id: 'adas-pm',
-        name: 'ADAS PM',
-        role: '项目验收',
-        sessionId: 'sess-adas-pm',
-        initialProjects: [{ projectId: 'adas-dev', memberRole: 'pm' }],
-      });
-      await h.agentsService.createAgent({
-        id: 'eng-2',
-        name: '工程 2 号',
-        role: '工程全栈',
-        sessionId: 'sess-eng-2',
-        initialProjects: [{ projectId: 'adas-dev', memberRole: 'member' }],
-      });
-      await h.tasksService.syncProjectGroupChat('adas-dev', { onlyIfExists: false });
-      const projectChannelId =
-        h.groupRepo.findProjectChannel(h.groupService.getNodeId(), 'adas-dev')?.id
-        ?? 'project:fallback-adas-dev';
-
-      // Enable bridge via config -> auto-detects ownerOpenId from lark-cli & starts transport.
-      const cfgRes = await h.service.updateConfig({
+      // Seed realistic Mac legacy state: 5 group bindings, p2pTargetChannelId='group', defaultSyncMode='important',
+      // existing credentials, owner, p2pChatId, and historical im_message_map dedupe rows.
+      h.imRepo.updateSettings({
         enabled: true,
-        mode: 'lark-cli',
-        defaultSyncMode: 'all',
+        mode: 'sdk',
+        appId: 'cli_mac_existing',
+        appSecret: 'sec_mac_super_secret_888',
+        ownerOpenId: 'ou_mac_boss',
+        ownerName: '黄皮耗子',
+        defaultSyncMode: 'important',
+        p2pTargetChannelId: 'group',
+        p2pChatId: 'oc_mac_p2p_1',
       });
-      assert.equal(cfgRes.config.enabled, true);
-      assert.equal(cfgRes.config.ownerOpenId, 'ou_owner_boss');
-      assert.equal(cfgRes.runtime.connected, true);
+      for (let i = 1; i <= 5; i += 1) {
+        h.imRepo.createBinding({
+          platform: 'feishu',
+          fridayChannelId: `project:legacy-${i}`,
+          fridayChannelTitle: `旧项目群 ${i}`,
+          fridayChannelKind: 'project',
+          externalChatId: `oc_legacy_group_${i}`,
+          externalChatName: `飞书旧群 ${i}`,
+          syncMode: 'important',
+          enabled: true,
+        });
+      }
+      h.imRepo.recordMessageMap({
+        platform: 'feishu',
+        fridayMsgUid: 'hist-uid-1',
+        externalMsgId: 'om_hist_1',
+        direction: 'out',
+      });
+      assert.equal(h.imRepo.listBindings('feishu').length, 5);
 
-      const transport = h.getMockTransport();
+      // Boot bridge -> triggers lossless v3.2.0 cleanup!
+      await h.service.startIfEnabled();
 
-      // Bind ADAS project channel with syncMode='all'.
-      const binding = await h.service.createBinding({
-        fridayChannelId: projectChannelId,
-        externalChatId: 'oc_adas_group',
-        externalChatName: 'ADAS 开发',
-        syncMode: 'all',
-      });
+      // 1. All 5 legacy bindings cleared; credentials/owner/p2pChatId/dedupe history 100% preserved.
+      assert.equal(h.imRepo.listBindings('feishu').length, 0);
+      const rawSettings = h.imRepo.getSettings('feishu');
+      assert.equal(rawSettings.enabled, true);
+      assert.equal(rawSettings.mode, 'sdk');
+      assert.equal(rawSettings.appId, 'cli_mac_existing');
+      assert.equal(rawSettings.appSecret, 'sec_mac_super_secret_888');
+      assert.equal(rawSettings.ownerOpenId, 'ou_mac_boss');
+      assert.equal(rawSettings.ownerName, '黄皮耗子');
+      assert.equal(rawSettings.p2pChatId, 'oc_mac_p2p_1');
+      assert.equal(rawSettings.p2pTargetChannelId, h.coordDmChannelId);
+      assert.equal(h.imRepo.hasFridayMessage('hist-uid-1', { platform: 'feishu' }), true);
 
-      // 1. Strict whitelist: intruder user and bot sender MUST be dropped silently.
-      await transport.emitInbound({
-        messageId: 'om_intruder_1',
-        chatId: 'oc_adas_group',
-        chatType: 'group',
-        senderOpenId: 'ou_stranger_999',
-        senderType: 'user',
-        messageType: 'text',
-        text: '越权指令',
-        rawContent: '{"text":"越权指令"}',
-        imageKeys: [],
-        mentions: [],
-      });
-      await transport.emitInbound({
-        messageId: 'om_bot_echo_1',
-        chatId: 'oc_adas_group',
-        chatType: 'group',
-        senderOpenId: 'ou_owner_boss',
-        senderType: 'bot',
-        messageType: 'text',
-        text: '机器人回声',
-        rawContent: '{"text":"机器人回声"}',
-        imageKeys: [],
-        mentions: [],
-      });
-      assert.equal(h.groupRepo.listMessages({ channelId: projectChannelId }).messages.length, 0);
+      // 2. REST API contract & 404 on every retired group/binding endpoint.
+      const app = express();
+      app.use(express.json());
+      app.use('/api/im/feishu', createImBridgeRouter(h.service));
+      const srv = await startExpressServer(app);
 
-      // 2. Owner inbound message with bot placeholder `@_user_1` + real hand-typed `@工程 2 号`
-      //    -> lands in FRIDAY with cleaned text AND NEVER echoes back to Feishu (loop guard!).
-      await transport.emitInbound({
-        messageId: 'om_owner_in_1',
-        chatId: 'oc_adas_group',
-        chatType: 'group',
-        senderOpenId: 'ou_owner_boss',
-        senderType: 'user',
-        messageType: 'text',
-        text: '@_user_1 @工程 2 号 帮我看下车道线',
-        rawContent: '{"text":"@_user_1 @工程 2 号 帮我看下车道线"}',
-        imageKeys: [],
-        mentions: [{ key: '@_user_1', openId: 'ou_bot_friday', name: 'FRIDAY 飞书助手' }],
-      });
-      await flushMicrotasks();
+      try {
+        const statusRes = await fetch(`${srv.baseUrl}/api/im/feishu/status`);
+        assert.equal(statusRes.status, 200);
+        const statusJson = (await statusRes.json()) as any;
+        assert.equal(statusJson.ok, true);
+        assert.equal(statusJson.config.appId, 'cli_mac_existing');
+        assert.equal(statusJson.config.hasAppSecret, true);
+        assert.equal(statusJson.config.appSecretMasked.includes('sec_mac_super_secret_888'), false);
+        assert.equal('appSecret' in statusJson.config, false);
+        assert.equal('bindings' in statusJson, false);
+        assert.equal('p2pTargetChannelId' in statusJson.config, false);
+        assert.equal('defaultSyncMode' in statusJson.config, false);
+        assert.deepEqual(statusJson.coordinator, {
+          agentId: 'friday-high',
+          name: '阿尔宙斯',
+          avatarPokemonId: 493,
+          dmChannelId: h.coordDmChannelId,
+        });
+        assert.equal(statusJson.runtime.status, 'connected');
+        assert.equal(statusJson.runtime.botName, '阿尔宙斯 Bot');
+        assert.ok(typeof statusJson.runtime.connectedAt === 'string');
 
-      const afterInbound = h.groupRepo.listMessages({ channelId: projectChannelId }).messages;
-      assert.equal(afterInbound.length, 1);
-      assert.equal(afterInbound[0].senderType, 'user');
-      assert.equal(afterInbound[0].content, '@工程 2 号 帮我看下车道线');
-      assert.equal(transport.sentCards.length, 0, 'inbound Feishu message must NOT echo back to Feishu');
-
-      // Duplicate delivery of the same external messageId is ignored.
-      await transport.emitInbound({
-        messageId: 'om_owner_in_1',
-        chatId: 'oc_adas_group',
-        chatType: 'group',
-        senderOpenId: 'ou_owner_boss',
-        senderType: 'user',
-        messageType: 'text',
-        text: '@_user_1 @工程 2 号 帮我看下车道线',
-        rawContent: '{"text":"@_user_1 @工程 2 号 帮我看下车道线"}',
-        imageKeys: [],
-        mentions: [],
-      });
-      assert.equal(h.groupRepo.listMessages({ channelId: projectChannelId }).messages.length, 1);
-
-      // 3. Outbound FRIDAY -> Feishu in `all` mode:
-      //    a) Desktop user message gets `[电脑端]` badge so mobile stays in sync.
-      await h.groupService.sendMessage({
-        channelId: projectChannelId,
-        senderType: 'user',
-        content: '电脑端补充一句',
-      });
-      await flushMicrotasks();
-      assert.equal(transport.sentCards.length, 1);
-      assert.equal(transport.sentCards[0].chatId, 'oc_adas_group');
-      assert.match(transport.sentCards[0].card.header?.title.content ?? '', /\[电脑端\]/);
-
-      //    b) PM agent reply gets orange header & PM badge.
-      await h.groupService.sendMessage({
-        channelId: projectChannelId,
-        senderType: 'member',
-        taskId: 'adas-dev',
-        sessionId: 'sess-adas-pm',
-        content: '收到，已经安排推进。',
-      });
-      await flushMicrotasks();
-      assert.equal(transport.sentCards.length, 2);
-      assert.equal(transport.sentCards[1].card.header?.template, 'orange');
-      assert.equal(transport.sentCards[1].card.header?.title.content, 'ADAS PM');
-
-      // 4. Switch binding to `important` mode:
-      //    Reset user timer by testing a fresh channel without recent user message.
-      await h.tasksService.createTask({
-        id: 'quiet-proj',
-        title: '静默测试项目',
-        status: 'in_progress',
-      });
-      await h.tasksService.bindTaskMember('quiet-proj', { agentId: 'eng-2', memberRole: 'member' });
-      await h.tasksService.syncProjectGroupChat('quiet-proj', { onlyIfExists: false });
-      const quietChannelId =
-        h.groupRepo.findProjectChannel(h.groupService.getNodeId(), 'quiet-proj')?.id
-        ?? 'project:fallback-quiet-proj';
-      await h.service.createBinding({
-        fridayChannelId: quietChannelId,
-        externalChatId: 'oc_quiet_group',
-        externalChatName: '静默测试项目',
-        syncMode: 'important',
-      });
-
-      const cardsBeforeQuiet = transport.sentCards.length;
-      // Routine member chatter without user mention / needsUserAttention -> filtered out!
-      await h.groupService.sendMessage({
-        channelId: quietChannelId,
-        senderType: 'member',
-        taskId: 'quiet-proj',
-        sessionId: 'sess-eng-2',
-        content: '内部同步一下接口字段细节',
-      });
-      await flushMicrotasks();
-      assert.equal(transport.sentCards.length, cardsBeforeQuiet);
-
-      // Important message (needsUserAttention: true OR owner OR mentions user) -> forwarded!
-      await h.groupService.sendMessage({
-        channelId: quietChannelId,
-        senderType: 'member',
-        taskId: 'quiet-proj',
-        sessionId: 'sess-eng-2',
-        content: '请老板拍板方案 A 还是 B',
-        needsUserAttention: true,
-      });
-      await flushMicrotasks();
-      assert.equal(transport.sentCards.length, cardsBeforeQuiet + 1);
-      assert.equal(transport.sentCards[cardsBeforeQuiet].chatId, 'oc_quiet_group');
-      assert.ok(binding.id > 0);
+        for (const [method, endpoint] of [
+          ['GET', '/api/im/feishu/chats'],
+          ['POST', '/api/im/feishu/bindings'],
+          ['PATCH', '/api/im/feishu/bindings/1'],
+          ['DELETE', '/api/im/feishu/bindings/1'],
+          ['POST', '/api/im/feishu/sync-channel'],
+          ['POST', '/api/im/feishu/sync-all-projects'],
+        ] as const) {
+          const res = await fetch(`${srv.baseUrl}${endpoint}`, {
+            method,
+            headers: { 'Content-Type': 'application/json' },
+            ...(method !== 'GET' ? { body: '{}' } : {}),
+          });
+          assert.equal(res.status, 404, `Retired route ${method} ${endpoint} must return 404`);
+          const body = (await res.json()) as { ok?: boolean; code?: string };
+          assert.equal(body.ok, false);
+          assert.equal(body.code, 'IM_ROUTE_NOT_FOUND');
+        }
+      } finally {
+        await srv.close();
+      }
     } finally {
-      await h.close();
+      await h.cleanup();
     }
   });
 
-  it('relays images bidirectionally (Feishu -> assets/ & FRIDAY attachments -> Feishu sendImage) and handles P2P slash commands (/dm, /sync, /status)', async () => {
-    const h = await createTestHarness();
+  it('Red Line 2 & 3: ignores all Feishu group messages, atomically claims owner on first P2P (race-safe), blocks strangers, auto-creates coordinator DM, passes slash text verbatim, and supports POST /reset-owner', async () => {
+    const h = createHarness({
+      peerId: 'node-win-fresh',
+      nodeName: 'Win-Fresh',
+      coordId: 'groudon',
+      coordName: '固拉多',
+      coordAvatar: 383,
+    });
     try {
-      await h.tasksService.createTask({
-        id: 'pet-collar',
-        title: '宠物项圈宣传',
-        status: 'in_progress',
-      });
-      await h.agentsService.createAgent({
-        id: 'ops-1',
-        name: '运营 1 号',
-        role: '运营宣传',
-        sessionId: 'sess-ops-1',
-        avatarPokemonId: 133,
-        initialProjects: [{ projectId: 'pet-collar', memberRole: 'member' }],
-      });
-      await h.tasksService.syncProjectGroupChat('pet-collar', { onlyIfExists: false });
-
+      // Fresh node (like Win): enabled with SDK credentials, NO ownerOpenId, NO p2pChatId, NO DM channel yet.
       await h.service.updateConfig({
         enabled: true,
-        mode: 'lark-cli',
-        ownerOpenId: 'ou_owner_boss',
-        ownerName: 'Alice',
+        mode: 'sdk',
+        appId: 'cli_win_new',
+        appSecret: 'sec_win_secret_123',
       });
-      const transport = h.getMockTransport();
+      const transport = h.getActiveTransport();
+      assert.ok(transport?.started);
+      assert.equal(h.groupRepo.getChannelById(h.coordDmChannelId), null);
 
-      // 1. P2P inbound image message -> remembers p2pChatId, downloads image into assetsDir, posts to 'group'.
+      // 1. Red Line 2: Inbound Feishu GROUP message while unclaimed -> 0 write, 0 owner claim!
       await transport.emitInbound({
-        messageId: 'om_p2p_img_1',
-        chatId: 'oc_p2p_boss',
+        messageId: 'om_group_ignored_1',
+        chatId: 'oc_some_feishu_group',
+        chatType: 'group',
+        senderOpenId: 'ou_group_sender',
+        senderType: 'user',
+        messageType: 'text',
+        text: '群里发一条消息，绝不能写入或认主',
+        rawContent: '{"text":"群里发一条消息，绝不能写入或认主"}',
+        imageKeys: [],
+        mentions: [],
+      });
+      assert.equal(h.imRepo.getSettings('feishu').ownerOpenId, '');
+      assert.equal(h.imRepo.getSettings('feishu').p2pChatId, null);
+      assert.equal(h.groupRepo.getChannelById(h.coordDmChannelId), null);
+
+      // 2. Red Line 3: Concurrent first-P2P atomic claim race — only ONE winner claims ownership!
+      await Promise.all([
+        transport.emitInbound({
+          messageId: 'om_p2p_boss_first',
+          chatId: 'oc_p2p_boss',
+          chatType: 'p2p',
+          senderOpenId: 'ou_real_boss',
+          senderType: 'user',
+          messageType: 'text',
+          text: '/dm 帮我看下 /plan 和 /sync 进度',
+          rawContent: '{"text":"/dm 帮我看下 /plan 和 /sync 进度"}',
+          imageKeys: [],
+          mentions: [],
+        }),
+        transport.emitInbound({
+          messageId: 'om_p2p_stranger_race',
+          chatId: 'oc_p2p_stranger',
+          chatType: 'p2p',
+          senderOpenId: 'ou_stranger_race',
+          senderType: 'user',
+          messageType: 'text',
+          text: '陌生人抢注尝试',
+          rawContent: '{"text":"陌生人抢注尝试"}',
+          imageKeys: [],
+          mentions: [],
+        }),
+      ]);
+
+      const afterClaim = h.imRepo.getSettings('feishu');
+      assert.equal(afterClaim.ownerOpenId, 'ou_real_boss');
+      assert.equal(afterClaim.p2pChatId, 'oc_p2p_boss');
+
+      // Auto-created coordinator DM exists with both participants, contains ONLY boss's message (slash text verbatim!).
+      const createdDm = h.groupRepo.getChannelById(h.coordDmChannelId);
+      assert.ok(createdDm, 'first inbound P2P must auto-create coordinator 1v1 DM via ensureDmChannel');
+      assert.equal(createdDm.participants.some((p) => p.key === USER_GLOBAL_ID), true);
+      assert.equal(
+        createdDm.participants.some((p) => p.key === buildCanonicalAgentKey(h.peerId, 'groudon')),
+        true,
+      );
+      const dmMsgs = h.groupRepo.listMessages({ channelId: h.coordDmChannelId }).messages;
+      assert.equal(dmMsgs.length, 1);
+      assert.equal(dmMsgs[0].content, '/dm 帮我看下 /plan 和 /sync 进度');
+      assert.equal(transport.sentCards.length, 0, 'no slash command reply or inbound echo to Feishu');
+
+      // 3. Subsequent stranger P2P -> strictly blocked (0 write).
+      await transport.emitInbound({
+        messageId: 'om_p2p_stranger_2',
+        chatId: 'oc_p2p_stranger',
         chatType: 'p2p',
-        senderOpenId: 'ou_owner_boss',
+        senderOpenId: 'ou_stranger_2',
+        senderType: 'user',
+        messageType: 'text',
+        text: '越权刺探',
+        rawContent: '{"text":"越权刺探"}',
+        imageKeys: [],
+        mentions: [],
+      });
+      assert.equal(h.groupRepo.listMessages({ channelId: h.coordDmChannelId }).messages.length, 1);
+
+      // 4. POST /api/im/feishu/reset-owner clears ONLY owner & p2pChatId, preserving credentials & enabled!
+      const app = express();
+      app.use(express.json());
+      app.use('/api/im/feishu', createImBridgeRouter(h.service));
+      const srv = await startExpressServer(app);
+      try {
+        const resetRes = await fetch(`${srv.baseUrl}/api/im/feishu/reset-owner`, { method: 'POST' });
+        assert.equal(resetRes.status, 200);
+        const resetJson = (await resetRes.json()) as any;
+        assert.equal(resetJson.ok, true);
+        assert.equal(resetJson.config.ownerOpenId, '');
+        assert.equal(resetJson.config.ownerName, '');
+        assert.equal(resetJson.config.p2pChatId, null);
+        assert.equal(resetJson.config.enabled, true);
+        assert.equal(resetJson.config.appId, 'cli_win_new');
+        assert.equal(resetJson.config.hasAppSecret, true);
+        assert.equal(h.imRepo.getSettings('feishu').appSecret, 'sec_win_secret_123');
+      } finally {
+        await srv.close();
+      }
+
+      // 5. After reset-owner, new owner P2P can claim ownership cleanly.
+      await transport.emitInbound({
+        messageId: 'om_p2p_new_owner',
+        chatId: 'oc_p2p_new_owner',
+        chatType: 'p2p',
+        senderOpenId: 'ou_new_owner',
+        senderType: 'user',
+        messageType: 'text',
+        text: '新主人上线',
+        rawContent: '{"text":"新主人上线"}',
+        imageKeys: [],
+        mentions: [],
+      });
+      assert.equal(h.imRepo.getSettings('feishu').ownerOpenId, 'ou_new_owner');
+      assert.equal(h.imRepo.getSettings('feishu').p2pChatId, 'oc_p2p_new_owner');
+      assert.equal(h.groupRepo.listMessages({ channelId: h.coordDmChannelId }).messages.length, 2);
+    } finally {
+      await h.cleanup();
+    }
+  });
+
+  it('Red Line 4, 5 & 6: bidirectional text+image with 0 loop/echo, 0 important-mode drop, 0 cross-node/group/worker bleed, and 0 disconnect on coordinator rename & sessionId switch', async () => {
+    const h = createHarness();
+    try {
+      // Even if legacy DB column had `defaultSyncMode: 'important'`, v3.2.0 coordinator 1v1 pushes 100% of replies!
+      h.imRepo.updateSettings({
+        enabled: true,
+        mode: 'sdk',
+        appId: 'cli_mac_test',
+        appSecret: 'sec_mac_test',
+        ownerOpenId: 'ou_boss',
+        ownerName: '黄皮耗子',
+        defaultSyncMode: 'important',
+        p2pChatId: 'oc_p2p_mac',
+      });
+      await h.service.startIfEnabled();
+      const transport = h.getActiveTransport();
+      const coordKey = buildCanonicalAgentKey(h.peerId, h.coordId);
+
+      // 1. Inbound Feishu P2P image + text -> writes to coordinator DM, 0 echo back to Feishu!
+      await transport.emitInbound({
+        messageId: 'om_in_img_1',
+        chatId: 'oc_p2p_mac',
+        chatType: 'p2p',
+        senderOpenId: 'ou_boss',
         senderType: 'user',
         messageType: 'image',
-        text: '',
-        rawContent: '{"image_key":"img_v3_boss_snap"}',
-        imageKeys: ['img_v3_boss_snap'],
+        text: '看下这张截图',
+        rawContent: '{"image_key":"img_in_1"}',
+        imageKeys: ['img_in_1'],
         mentions: [],
       });
       await flushMicrotasks();
+      assert.equal(transport.sentCards.length, 0);
+      assert.equal(transport.sentImages.length, 0);
+      const inboundMsgs = h.groupRepo.listMessages({ channelId: h.coordDmChannelId }).messages;
+      assert.equal(inboundMsgs.length, 1);
+      assert.equal(inboundMsgs[0].attachments?.length, 1);
 
-      assert.equal(h.imRepo.getSettings('feishu').p2pChatId, 'oc_p2p_boss');
-      assert.equal(transport.downloadedImages.length, 1);
-      assert.equal(transport.downloadedImages[0].imageKey, 'img_v3_boss_snap');
+      // Duplicate inbound externalMsgId -> 0 duplicate write.
+      await transport.emitInbound({
+        messageId: 'om_in_img_1',
+        chatId: 'oc_p2p_mac',
+        chatType: 'p2p',
+        senderOpenId: 'ou_boss',
+        senderType: 'user',
+        messageType: 'image',
+        text: '看下这张截图',
+        rawContent: '{"image_key":"img_in_1"}',
+        imageKeys: ['img_in_1'],
+        mentions: [],
+      });
+      assert.equal(h.groupRepo.listMessages({ channelId: h.coordDmChannelId }).messages.length, 1);
 
-      const mainMsgs = h.groupRepo.listMessages({ channelId: MAIN_GROUP_CHANNEL_ID }).messages;
-      assert.equal(mainMsgs.length, 1);
-      assert.equal(mainMsgs[0].attachments?.length, 1);
-      assert.equal(mainMsgs[0].attachments?.[0]?.kind, 'image');
-      assert.equal(fs.existsSync(transport.downloadedImages[0].destPath), true);
+      // 2. Web UI boss message (`senderType: 'user'`) & system message -> 0 echo to Feishu!
+      await h.groupService.sendMessage({
+        channelId: h.coordDmChannelId,
+        senderType: 'user',
+        callerActorKey: USER_GLOBAL_ID,
+        content: '电脑端老板自发消息，不应回显飞书',
+      });
+      h.groupService.postSystemFallback({
+        channelId: h.coordDmChannelId,
+        content: '系统内部提示，不应推飞书',
+      });
+      await flushMicrotasks();
+      assert.equal(transport.sentCards.length, 0);
 
-      // 2. Outbound owner reply with local image artifact in 'group' -> forwarded to remembered P2P chat!
-      const localImgPath = path.join(h.assetsDir, 'chart-demo.png');
-      fs.writeFileSync(localImgPath, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+      // 3. Local coordinator ordinary reply + image attachment -> 100% pushed directly to Feishu (NOT dropped by important)!
+      const outboundImgPath = path.join(h.assetsDir, 'coord-chart.png');
+      fs.writeFileSync(
+        outboundImgPath,
+        Buffer.from(
+          'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+          'base64',
+        ),
+      );
+      const coordReply = await h.groupService.sendMessage({
+        channelId: h.coordDmChannelId,
+        senderType: 'owner',
+        callerActorKey: coordKey,
+        nodeId: h.peerId,
+        agentId: h.coordId,
+        content: '收到！普通 1v1 文字和图片回复必须 100% 直推飞书。',
+        artifacts: [outboundImgPath],
+      });
+      await waitForCondition(() => transport.sentCards.length === 1 && transport.sentImages.length === 1);
+      assert.equal(transport.sentCards.length, 1);
+      assert.equal(transport.sentCards[0].chatId, 'oc_p2p_mac');
+      assert.equal(transport.sentCards[0].card.header?.title.content, '阿尔宙斯');
+      assert.equal(transport.sentImages.length, 1);
+      assert.equal(transport.sentImages[0].chatId, 'oc_p2p_mac');
+
+      // Replaying the exact same msgUid -> 0 duplicate push!
+      await h.service.handleOutboundMessage(coordReply.message, { origin: 'local', isReplay: false });
+      assert.equal(transport.sentCards.length, 1);
+      assert.equal(transport.sentImages.length, 1);
+
+      // 4. Red Line 5: Zero cross-node bleed & zero group/project/other-worker bleed!
+      //    a) Remote-synced / replayed message on same channelId or remote coordinator DM -> 0 push!
+      await h.service.handleOutboundMessage(
+        {
+          ...coordReply.message,
+          msgUid: 'remote-synced-uid-1',
+          nodeId: 'node-xiaoxin',
+          senderName: '骑拉帝纳',
+        },
+        { origin: 'remote', isReplay: false },
+      );
+      await h.service.handleOutboundMessage(
+        {
+          ...coordReply.message,
+          msgUid: 'local-replay-uid-1',
+        },
+        { origin: 'local', isReplay: true },
+      );
+      //    b) Main group, Project group, and other local worker DM -> 0 push!
       await h.groupService.sendMessage({
         channelId: MAIN_GROUP_CHANNEL_ID,
         senderType: 'owner',
-        taskId: '_friday',
-        content: '趋势图已经生成好了',
-        artifacts: [localImgPath],
+        callerActorKey: coordKey,
+        nodeId: h.peerId,
+        agentId: h.coordId,
+        content: '总群发言不推飞书',
+      });
+      const workerDm = await h.groupService.ensureDmChannel({
+        toAgentId: 'eng-1',
+        toNodeId: h.peerId,
+        callerActorKey: USER_GLOBAL_ID,
+      });
+      await h.groupService.sendMessage({
+        channelId: workerDm.channel.id,
+        senderType: 'member',
+        callerActorKey: buildCanonicalAgentKey(h.peerId, 'eng-1'),
+        nodeId: h.peerId,
+        agentId: 'eng-1',
+        content: '其他员工单聊不推飞书',
+      });
+      await h.tasksService.createTask({ id: 'proj-isolated', title: '隔离项目', status: 'in_progress' });
+      await h.tasksService.bindTaskMember('proj-isolated', { agentId: h.coordId, memberRole: 'pm' });
+      const projCh = h.groupRepo.findProjectChannel(h.peerId, 'proj-isolated')!;
+      await h.groupService.sendMessage({
+        channelId: projCh.id,
+        senderType: 'owner',
+        callerActorKey: coordKey,
+        nodeId: h.peerId,
+        agentId: h.coordId,
+        content: '项目群发言不推飞书',
       });
       await flushMicrotasks();
+      assert.equal(transport.sentCards.length, 1, 'Red Line 5: zero bleed from remote/replay/group/project/worker-DM');
 
-      assert.ok(transport.sentCards.some((c) => c.chatId === 'oc_p2p_boss' && c.card.header?.template === 'blue'));
-      assert.equal(transport.sentImages.length, 1);
-      assert.equal(transport.sentImages[0].chatId, 'oc_p2p_boss');
-      assert.match(transport.sentImages[0].filename, /chart-demo\.png$/);
+      // 5. Red Line 6: Coordinator rename & sessionId switch -> 0 disconnect!
+      await h.agentsService.updateAgent(h.coordId, {
+        name: '超级阿尔宙斯',
+        sessionId: 'sess-coord-rotated-999',
+      });
+      assert.equal(h.service.resolveLocalCoordinator().name, '超级阿尔宙斯');
+      assert.equal(h.service.resolveLocalCoordinator().dmChannelId, h.coordDmChannelId);
 
-      // 3. P2P `/dm 运营 1 号` creates 2-person private Feishu group bound to the FRIDAY DM channel!
       await transport.emitInbound({
-        messageId: 'om_cmd_dm',
-        chatId: 'oc_p2p_boss',
+        messageId: 'om_after_rename',
+        chatId: 'oc_p2p_mac',
         chatType: 'p2p',
-        senderOpenId: 'ou_owner_boss',
+        senderOpenId: 'ou_boss',
         senderType: 'user',
         messageType: 'text',
-        text: '/私聊 运营 1 号',
-        rawContent: '{"text":"/私聊 运营 1 号"}',
+        text: '改名换会话后继续发',
+        rawContent: '{"text":"改名换会话后继续发"}',
         imageKeys: [],
         mentions: [],
       });
-      await flushMicrotasks();
-
-      const dmBinding = h.imRepo.listBindings('feishu').find((b) => b.fridayChannelKind === 'dm');
-      assert.ok(dmBinding, 'DM binding should be created by /私聊');
-      assert.equal(dmBinding.externalChatName, '运营 1 号');
-
-      // 4. P2P `/sync` syncs all active project channels.
-      await transport.emitInbound({
-        messageId: 'om_cmd_sync',
-        chatId: 'oc_p2p_boss',
-        chatType: 'p2p',
-        senderOpenId: 'ou_owner_boss',
-        senderType: 'user',
-        messageType: 'text',
-        text: '/sync',
-        rawContent: '{"text":"/sync"}',
-        imageKeys: [],
-        mentions: [],
+      const afterRenameReply = await h.groupService.sendMessage({
+        channelId: h.coordDmChannelId,
+        senderType: 'owner',
+        callerActorKey: coordKey,
+        nodeId: h.peerId,
+        agentId: h.coordId,
+        sessionId: 'sess-coord-rotated-999',
+        content: '改名换会话后零断链回复！',
       });
       await flushMicrotasks();
-
-      const projectChannelId =
-        h.groupRepo.findProjectChannel(h.groupService.getNodeId(), 'pet-collar')?.id
-        ?? 'project:fallback-pet-collar';
-      const projectBinding = h.imRepo.getBindingByFridayChannelId(projectChannelId, 'feishu');
-      assert.ok(projectBinding, 'active project should be bound by /sync');
-      assert.equal(projectBinding.externalChatName, '宠物项圈宣传');
-
-      // 5. P2P `/status` returns node/member status card in P2P chat.
-      const cardsBeforeStatus = transport.sentCards.length;
-      await transport.emitInbound({
-        messageId: 'om_cmd_status',
-        chatId: 'oc_p2p_boss',
-        chatType: 'p2p',
-        senderOpenId: 'ou_owner_boss',
-        senderType: 'user',
-        messageType: 'text',
-        text: '/状态',
-        rawContent: '{"text":"/状态"}',
-        imageKeys: [],
-        mentions: [],
-      });
-      await flushMicrotasks();
-      assert.equal(transport.sentCards.length, cardsBeforeStatus + 1);
-      assert.match(transport.sentCards[cardsBeforeStatus].card.header?.title.content ?? '', /双机实时状态/);
+      assert.ok(afterRenameReply.message.msgUid);
+      assert.equal(transport.sentCards.length, 2);
+      assert.equal(transport.sentCards[1].card.header?.title.content, '超级阿尔宙斯');
     } finally {
-      await h.close();
+      await h.cleanup();
     }
   });
 
-  it('exposes all 9 /api/im/feishu/* REST endpoints with secret masking, preserved secret on empty patch, binding CRUD, sync-channel, and sync-all-projects', async () => {
-    const h = await createTestHarness();
+  it('Red Line 7 & transport resilience: config toggle preserves appSecret without leaking plaintext, POST /test reuses stored secret, and normalizers/cards/LarkCli paths stay intact', async () => {
+    const h = createHarness();
     try {
-      await h.tasksService.createTask({ id: 'proj-a', title: '项目 A', status: 'in_progress' });
-      await h.tasksService.createTask({ id: 'proj-b', title: '项目 B', status: 'in_progress' });
-      await h.agentsService.createAgent({
-        id: 'dev-rest-1',
-        name: '开发 1 号',
-        role: '工程全栈',
-        sessionId: 'sess-dev-rest-1',
-        initialProjects: ['proj-a', 'proj-b'],
-      });
-      await h.tasksService.syncProjectGroupChat('proj-a', { onlyIfExists: false });
-      await h.tasksService.syncProjectGroupChat('proj-b', { onlyIfExists: false });
+      const app = express();
+      app.use(express.json());
+      app.use('/api/im/feishu', createImBridgeRouter(h.service));
+      const srv = await startExpressServer(app);
 
-      const reqJson = async (method: string, urlPath: string, body?: unknown) => {
-        const res = await fetch(`${h.baseUrl}${urlPath}`, {
-          method,
+      try {
+        // Save initial credentials with appSecret.
+        const put1 = await fetch(`${srv.baseUrl}/api/im/feishu/config`, {
+          method: 'PUT',
           headers: { 'Content-Type': 'application/json' },
-          ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+          body: JSON.stringify({
+            enabled: true,
+            mode: 'sdk',
+            appId: 'cli_secret_test',
+            appSecret: 'sec_never_leak_9999',
+          }),
         });
-        return { status: res.status, data: (await res.json()) as any };
-      };
+        assert.equal(put1.status, 200);
+        const put1Json = (await put1.json()) as any;
+        assert.equal(put1Json.config.hasAppSecret, true);
+        assert.equal(JSON.stringify(put1Json).includes('sec_never_leak_9999'), false);
 
-      // 1. GET /status
-      const status1 = await reqJson('GET', '/api/im/feishu/status');
-      assert.equal(status1.status, 200);
-      assert.equal(status1.data.ok, true);
-      assert.equal(status1.data.config.enabled, false);
-      assert.equal(status1.data.runtime.detectedLarkCliReady, true);
-      assert.equal('appSecret' in status1.data.config, false);
+        // Toggle enabled=false with empty appSecret -> existing secret MUST remain intact!
+        const put2 = await fetch(`${srv.baseUrl}/api/im/feishu/config`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            enabled: false,
+            appSecret: '',
+          }),
+        });
+        assert.equal(put2.status, 200);
+        assert.equal(h.imRepo.getSettings('feishu').appSecret, 'sec_never_leak_9999');
 
-      // 2. PUT /config (saves secret masked & preserves secret when later updated with empty string)
-      const put1 = await reqJson('PUT', '/api/im/feishu/config', {
-        enabled: true,
-        mode: 'sdk',
-        appId: 'cli_custom_123',
-        appSecret: 'sec_super_secret_xyz',
-        ownerOpenId: 'ou_owner_boss',
-        defaultSyncMode: 'all',
-      });
-      assert.equal(put1.status, 200);
-      assert.equal(put1.data.ok, true);
-      assert.equal(put1.data.config.hasAppSecret, true);
-      assert.equal(put1.data.config.appSecretMasked, 'sec••••xyz');
-      assert.equal('appSecret' in put1.data.config, false);
+        // POST /test with only mode + appId (no appSecret) reuses stored appSecret cleanly!
+        const testRes = await fetch(`${srv.baseUrl}/api/im/feishu/test`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ mode: 'sdk', appId: 'cli_secret_test' }),
+        });
+        assert.equal(testRes.status, 200);
+        const testJson = (await testRes.json()) as any;
+        assert.equal(testJson.ok, true);
+        assert.equal(testJson.reachable, true);
+        assert.equal(h.getActiveTransport().appSecret, 'sec_never_leak_9999');
+      } finally {
+        await srv.close();
+      }
 
-      const put2 = await reqJson('PUT', '/api/im/feishu/config', {
-        appSecret: '',
-        defaultSyncMode: 'important',
-      });
-      assert.equal(put2.status, 200);
-      assert.equal(put2.data.config.hasAppSecret, true);
-      assert.equal(put2.data.config.appSecretMasked, 'sec••••xyz');
-      assert.equal(put2.data.config.defaultSyncMode, 'important');
-
-      // 3. POST /test
-      const testRes = await reqJson('POST', '/api/im/feishu/test', { mode: 'lark-cli' });
-      assert.equal(testRes.status, 200);
-      assert.equal(testRes.data.ok, true);
-      assert.equal(testRes.data.reachable, true);
-      assert.equal(testRes.data.botName, 'FRIDAY 飞书助手');
-      assert.equal(testRes.data.ownerOpenId, 'ou_owner_boss');
-
-      // 4. GET /chats
-      const chatsRes = await reqJson('GET', '/api/im/feishu/chats');
-      assert.equal(chatsRes.status, 200);
-      assert.equal(chatsRes.data.ok, true);
-      assert.equal(chatsRes.data.chats.length, 1);
-      assert.equal(chatsRes.data.chats[0].chatId, 'oc_existing_1');
-
-      // 5. POST /bindings -> PATCH /bindings/:id -> DELETE /bindings/:id
-      const createBind = await reqJson('POST', '/api/im/feishu/bindings', {
-        fridayChannelId: MAIN_GROUP_CHANNEL_ID,
-        externalChatId: 'oc_existing_1',
-        externalChatName: '已有研发群',
-        syncMode: 'all',
-      });
-      assert.equal(createBind.status, 201);
-      assert.equal(createBind.data.ok, true);
-      const bindingId: number = createBind.data.binding.id;
-
-      const patchBind = await reqJson('PATCH', `/api/im/feishu/bindings/${bindingId}`, {
-        syncMode: 'important',
-        enabled: false,
-      });
-      assert.equal(patchBind.status, 200);
-      assert.equal(patchBind.data.binding.syncMode, 'important');
-      assert.equal(patchBind.data.binding.enabled, false);
-
-      const delBind = await reqJson('DELETE', `/api/im/feishu/bindings/${bindingId}`);
-      assert.equal(delBind.status, 200);
-      assert.equal(delBind.data.ok, true);
-
-      // 6. POST /sync-channel (idempotent on second call)
-      const projAChannel =
-        h.groupRepo.findProjectChannel(h.groupService.getNodeId(), 'proj-a')?.id
-        ?? 'project:fallback-proj-a';
-      const syncOne1 = await reqJson('POST', '/api/im/feishu/sync-channel', {
-        fridayChannelId: projAChannel,
-        syncMode: 'all',
-      });
-      assert.equal(syncOne1.status, 200);
-      assert.equal(syncOne1.data.ok, true);
-      assert.equal(syncOne1.data.created, true);
-      assert.equal(syncOne1.data.binding.externalChatName, '项目 A');
-
-      const syncOne2 = await reqJson('POST', '/api/im/feishu/sync-channel', {
-        fridayChannelId: projAChannel,
-      });
-      assert.equal(syncOne2.status, 200);
-      assert.equal(syncOne2.data.created, false);
-      assert.equal(syncOne2.data.binding.id, syncOne1.data.binding.id);
-
-      // 7. POST /sync-all-projects (reuses proj-a and creates proj-b)
-      const syncAll = await reqJson('POST', '/api/im/feishu/sync-all-projects', { syncMode: 'all' });
-      assert.equal(syncAll.status, 200);
-      assert.equal(syncAll.data.ok, true);
-      assert.equal(syncAll.data.errors.length, 0);
-      assert.equal(syncAll.data.synced.length, 2);
-      assert.equal(syncAll.data.synced.filter((s: { created: boolean }) => s.created).length, 1);
-    } finally {
-      await h.close();
-    }
-  });
-
-  it('normalizes both lark-cli NDJSON and SDK v2 inbound payloads, splits >3800-char Markdown, and sanitizes bot mentions', () => {
-    const cliEvt = normalizeLarkCliInboundEvent(
-      JSON.stringify({
-        type: 'im.message.receive_v1',
+      // Utility checks: normalizers, markdown split, mention sanitize, node labels, and FeishuLarkCliTransport safe cwd.
+      const cliEvt = normalizeLarkCliInboundEvent(JSON.stringify({
         message_id: 'om_cli_1',
-        chat_id: 'oc_1',
-        chat_type: 'group',
-        sender_id: 'ou_boss',
+        chat_id: 'oc_p2p_1',
+        chat_type: 'p2p',
+        sender_id: 'ou_owner_1',
         sender_type: 'user',
         message_type: 'text',
-        content: '@_user_1 @工程 1 号 查一下状态',
-        mentions: [{ id: 'ou_bot', key: '@_user_1', name: 'FRIDAY' }],
-      }),
-    );
-    assert.ok(cliEvt);
-    assert.equal(cliEvt.messageId, 'om_cli_1');
-    assert.equal(
-      sanitizeInboundFeishuText(cliEvt.text, { mentions: cliEvt.mentions, botOpenId: 'ou_bot' }),
-      '@工程 1 号 查一下状态',
-    );
+        content: JSON.stringify({ text: 'hello from lark-cli' }),
+      }));
+      assert.equal(cliEvt?.chatType, 'p2p');
+      assert.equal(cliEvt?.text, 'hello from lark-cli');
 
-    const sdkEvt = normalizeSdkInboundEvent({
-      sender: { sender_id: { open_id: 'ou_boss' }, sender_type: 'user' },
-      message: {
-        message_id: 'om_sdk_1',
-        chat_id: 'oc_2',
-        chat_type: 'p2p',
-        message_type: 'post',
-        content: JSON.stringify({
-          zh_cn: {
-            title: '截屏反馈',
-            content: [
-              [{ tag: 'text', text: '看这张图' }, { tag: 'img', image_key: 'img_v3_post_1' }],
-            ],
-          },
+      const sdkEvt = normalizeSdkInboundEvent({
+        message: {
+          message_id: 'om_sdk_1',
+          chat_id: 'oc_p2p_2',
+          chat_type: 'p2p',
+          message_type: 'text',
+          content: JSON.stringify({ text: '@_user_1 你好' }),
+          mentions: [{ key: '@_user_1', id: { open_id: 'ou_bot_1' }, name: '阿尔宙斯 Bot' }],
+        },
+        sender: {
+          sender_type: 'user',
+          sender_id: { open_id: 'ou_owner_2' },
+        },
+      });
+      assert.equal(sdkEvt?.chatType, 'p2p');
+      assert.equal(
+        sanitizeInboundFeishuText(sdkEvt!.text, {
+          mentions: sdkEvt!.mentions,
+          botOpenId: 'ou_bot_1',
+          botName: '阿尔宙斯 Bot',
         }),
-      },
-    });
-    assert.ok(sdkEvt);
-    assert.equal(sdkEvt.chatType, 'p2p');
-    assert.deepEqual(sdkEvt.imageKeys, ['img_v3_post_1']);
-    assert.match(sdkEvt.text, /截屏反馈/);
-    assert.match(sdkEvt.text, /看这张图/);
-
-    const longBody = Array.from({ length: 120 }, (_, i) => `第 ${i + 1} 行：这是一段用于测试超过三千八百字自动分段卡片输出的长文本内容。`).join('\n');
-    const chunks = splitMarkdownForFeishuCards(longBody, 3800);
-    assert.ok(chunks.length >= 2);
-    assert.ok(chunks.every((chunk) => chunk.length <= 3800));
-  });
-
-  it('defers SQLite reads until after migrations so createImBridgeService never throws on an empty DB, and exposes frontend-aligned runtime contract fields', async () => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'friday-im-bridge-lazy-'));
-    // Deliberately create an empty SQLite database with ZERO tables before constructing the service!
-    const emptyDb = new Database(':memory:');
-    const imRepo = createImBridgeRepository(() => emptyDb);
-    const groupRepo = createGroupChatRepository(() => emptyDb);
-    const tasksRepo = createWorkbenchTasksRepository(() => emptyDb);
-    const agentsRepo = createWorkbenchAgentsRepository(() => emptyDb);
-    const tasksService = createTasksService({
-      workbenchRoot: root,
-      repository: tasksRepo,
-      agentsRepository: agentsRepo,
-      nodeName: 'Win-Node',
-      broadcast: () => undefined,
-      ensureWorkbenchProject: () => 'proj-wb',
-      resolveRepoProjectId: () => null,
-      listAllPtySnapshots: () => [],
-    });
-    const groupService = createGroupChatService({
-      repository: groupRepo,
-      agentsRepository: agentsRepo,
-      tasksService,
-      workbenchRoot: root,
-    });
-
-    // Must NOT throw `no such table: im_bridge_settings` at factory construction time!
-    const service = createImBridgeService({
-      groupChatService: groupService,
-      repository: imRepo,
-      transportFactory: (opts) => new MockFeishuTransport(opts.mode),
-      probeLarkCli: async () => ({
-        installed: true,
-        botReady: true,
-        appId: 'cli_lazy_app',
-        ownerOpenId: 'ou_lazy_owner',
-        ownerName: 'Alice',
-      }),
-    });
-
-    try {
-      // Now apply migrations (matching `server/index.ts` calling `initializeDatabase()` later).
-      emptyDb.exec(WORKBENCH_TASKS_TABLES_SCHEMA_SQL);
-      emptyDb.exec(WORKBENCH_AGENTS_TABLES_SCHEMA_SQL);
-      emptyDb.exec(GROUP_CHANNELS_TABLE_SCHEMA_SQL);
-      emptyDb.exec(GROUP_MESSAGES_TABLE_SCHEMA_SQL);
-      emptyDb.exec(GROUP_CURSORS_TABLE_SCHEMA_SQL);
-      emptyDb.exec(SYNC_V3_TABLES_SCHEMA_SQL);
-      emptyDb.exec(IM_BRIDGE_TABLES_SCHEMA_SQL);
-
-      await service.startIfEnabled();
-      const statusBeforeEnable = await service.getStatus();
-      assert.equal(statusBeforeEnable.runtime.state, 'disconnected');
-      assert.equal(statusBeforeEnable.runtime.connected, false);
-      assert.equal(statusBeforeEnable.runtime.larkCliAvailable, true);
-      assert.equal(statusBeforeEnable.runtime.larkCliBotReady, true);
-      assert.equal(statusBeforeEnable.runtime.larkCliOwnerOpenId, 'ou_lazy_owner');
-      assert.equal(statusBeforeEnable.runtime.larkCliOwnerName, 'Alice');
-
-      const enabledRes = await service.updateConfig({ enabled: true, mode: 'lark-cli' });
-      assert.equal(enabledRes.runtime.state, 'connected');
-      assert.equal(enabledRes.runtime.connected, true);
-      assert.equal(enabledRes.runtime.larkCliAvailable, true);
-      assert.equal(enabledRes.runtime.larkCliBotReady, true);
-      assert.equal(enabledRes.runtime.larkCliOwnerOpenId, 'ou_owner_boss');
-      assert.equal(enabledRes.runtime.larkCliOwnerName, 'Alice');
-    } finally {
-      await service.stop();
-      emptyDb.close();
-      fs.rmSync(root, { recursive: true, force: true });
-    }
-  });
-
-  it('FeishuLarkCliTransport passes safe relative paths with explicit cwd for image upload and message resource download', async () => {
-    const calls: Array<{ args: string[]; cwd?: string; fileExistedDuringCall?: boolean }> = [];
-    let uploadedTempAbsPath = '';
-    const destDir = fs.mkdtempSync(path.join(os.tmpdir(), 'friday-feishu-dl-test-'));
-    const destPath = path.join(destDir, 'saved-shot.png');
-
-    const transport = new FeishuLarkCliTransport({
-      execCli: async (args, options) => {
-        const entry: { args: string[]; cwd?: string; fileExistedDuringCall?: boolean } = {
-          args: [...args],
-          cwd: options?.cwd,
-        };
-        if (args[0] === 'im' && args[1] === 'images' && args[2] === 'create') {
-          const fileFlagIdx = args.indexOf('--file');
-          const relFile = fileFlagIdx >= 0 ? args[fileFlagIdx + 1] : '';
-          uploadedTempAbsPath = options?.cwd ? path.resolve(options.cwd, relFile) : '';
-          entry.fileExistedDuringCall = Boolean(uploadedTempAbsPath && fs.existsSync(uploadedTempAbsPath));
-          calls.push(entry);
-          return {
-            code: 0,
-            stdout: JSON.stringify({ ok: true, data: { image_key: 'img_v3_uploaded_rel' } }),
-            stderr: '',
-          };
-        }
-        if (args[0] === 'im' && args[1] === '+messages-send') {
-          calls.push(entry);
-          return {
-            code: 0,
-            stdout: JSON.stringify({ ok: true, data: { message_id: 'om_sent_img_rel' } }),
-            stderr: '',
-          };
-        }
-        if (args[0] === 'im' && args[1] === '+messages-resources-download') {
-          const outIdx = args.indexOf('--output');
-          const relOut = outIdx >= 0 ? args[outIdx + 1] : '';
-          if (options?.cwd && relOut) {
-            fs.writeFileSync(path.resolve(options.cwd, relOut), Buffer.from([0x89, 0x50, 0x4e, 0x47]));
-          }
-          calls.push(entry);
-          return {
-            code: 0,
-            stdout: JSON.stringify({ ok: true, data: { output: relOut } }),
-            stderr: '',
-          };
-        }
-        calls.push(entry);
-        return { code: 0, stdout: '{}', stderr: '' };
-      },
-    });
-
-    try {
-      const sent = await transport.sendImage('oc_chat_1', Buffer.from([0x89, 0x50, 0x4e, 0x47]), 'shot.png');
-      assert.equal(sent.imageKey, 'img_v3_uploaded_rel');
-      assert.equal(sent.messageId, 'om_sent_img_rel');
-
-      const uploadCall = calls[0];
-      assert.equal(uploadCall.cwd, os.tmpdir());
-      const fileArg = uploadCall.args[uploadCall.args.indexOf('--file') + 1];
-      assert.match(fileArg, /^\.\/friday-feishu-img-[0-9a-f-]+\.png$/i);
-      assert.equal(path.isAbsolute(fileArg), false);
-      assert.equal(uploadCall.fileExistedDuringCall, true);
-      // Temp file must be cleaned up after upload completes.
-      assert.equal(fs.existsSync(uploadedTempAbsPath), false);
-
-      const dl = await transport.downloadMessageImage('om_in_1', 'img_v3_in_1', destPath);
-      assert.equal(dl.path, destPath);
-      assert.equal(fs.existsSync(destPath), true);
-
-      const dlCall = calls[2];
-      assert.equal(dlCall.cwd, destDir);
-      const outArg = dlCall.args[dlCall.args.indexOf('--output') + 1];
-      assert.equal(outArg, './saved-shot.png');
-      assert.equal(path.isAbsolute(outArg), false);
-    } finally {
-      fs.rmSync(destDir, { recursive: true, force: true });
-    }
-  });
-
-  it('supports global immutable project:<uuid> channel IDs end-to-end (sync, legacy alias resolution, syncAllProjects, and bidirectional relay)', async () => {
-    const h = await createTestHarness();
-    try {
-      await h.tasksService.createTask({
-        id: 'mars-rover',
-        title: '火星探索',
-        status: 'in_progress',
-      });
-      await h.agentsService.createAgent({
-        id: 'mars-pm',
-        name: '火星 PM',
-        role: '项目验收',
-        sessionId: 'sess-mars-pm',
-        initialProjects: [{ projectId: 'mars-rover', memberRole: 'pm' }],
-      });
-
-      const marsChannelId = 'project:550e8400-e29b-41d4-a716-446655440001';
-      const lunarChannelId = 'project:550e8400-e29b-41d4-a716-446655440002';
-
-      const selfId = h.groupService.getNodeId();
-      h.groupRepo.upsertChannel({
-        id: marsChannelId,
-        kind: 'group',
-        title: '火星探索 · 项目群',
-        projectNodeId: selfId,
-        projectId: 'mars-rover',
-        participants: [
-          {
-            key: `session:${selfId}:mars-rover:sess-mars-pm`,
-            kind: 'session',
-            nodeId: selfId,
-            taskId: 'mars-rover',
-            sessionId: 'sess-mars-pm',
-            sessionLabel: '火星 PM',
-            agentId: 'mars-pm',
-            memberRole: 'pm',
-            label: '火星 PM',
-          },
-          { key: 'user:global', kind: 'user', nodeId: selfId, label: '我' },
-        ],
-      });
-      h.groupRepo.upsertChannel({
-        id: lunarChannelId,
-        kind: 'group',
-        title: '月球基地 · 项目群',
-        projectNodeId: selfId,
-        projectId: 'lunar-base',
-        participants: [
-          { key: 'user:global', kind: 'user', nodeId: selfId, label: '我' },
-        ],
-      });
-
-      await h.service.updateConfig({
-        enabled: true,
-        mode: 'lark-cli',
-        ownerOpenId: 'ou_owner_boss',
-        ownerName: 'Alice',
-        defaultSyncMode: 'all',
-      });
-      const transport = h.getMockTransport();
-
-      // 1. One-click sync on global immutable `project:<uuid>` recognizes kind='project' & clean title.
-      const synced1 = await h.service.syncChannel({
-        fridayChannelId: marsChannelId,
-        syncMode: 'all',
-      });
-      assert.equal(synced1.created, true);
-      assert.equal(synced1.binding.fridayChannelId, marsChannelId);
-      assert.equal(synced1.binding.fridayChannelKind, 'project');
-      assert.equal(synced1.binding.externalChatName, '火星探索');
-      assert.equal(transport.createdChats.length, 1);
-      assert.equal(transport.createdChats[0].name, '火星探索');
-
-      // 2. Legacy `project:<selfId>:mars-rover` call resolves to the canonical UUID binding without duplicating.
-      const syncedLegacyAlias = await h.service.syncChannel({
-        fridayChannelId: `project:${selfId}:mars-rover`,
-      });
-      assert.equal(syncedLegacyAlias.created, false);
-      assert.equal(syncedLegacyAlias.binding.id, synced1.binding.id);
-      assert.equal(syncedLegacyAlias.binding.fridayChannelId, marsChannelId);
-      assert.equal(transport.createdChats.length, 1);
-
-      // 3. syncAllProjects picks up all `project:<uuid>` channels, reuses mars-rover, creates lunar-base.
-      const allResult = await h.service.syncAllProjects({ syncMode: 'all' });
-      assert.equal(allResult.errors.length, 0);
-      const marsEntry = allResult.synced.find((s) => s.fridayChannelId === marsChannelId);
-      const lunarEntry = allResult.synced.find((s) => s.fridayChannelId === lunarChannelId);
-      assert.ok(marsEntry);
-      assert.equal(marsEntry.created, false);
-      assert.ok(lunarEntry);
-      assert.equal(lunarEntry.created, true);
-      assert.equal(lunarEntry.binding.fridayChannelKind, 'project');
-      assert.equal(lunarEntry.binding.externalChatName, '月球基地');
-
-      // 4. Bidirectional relay on `project:<uuid>`: Feishu inbound -> FRIDAY UUID channel; FRIDAY agent -> Feishu.
-      const cardsBeforeInbound = transport.sentCards.length;
-      await transport.emitInbound({
-        messageId: 'om_uuid_in_1',
-        chatId: synced1.binding.externalChatId,
-        chatType: 'group',
-        senderOpenId: 'ou_owner_boss',
-        senderType: 'user',
-        messageType: 'text',
-        text: '火星车进展如何？',
-        rawContent: '{"text":"火星车进展如何？"}',
-        imageKeys: [],
-        mentions: [],
-      });
-      await flushMicrotasks();
-
-      const marsMsgs = h.groupRepo.listMessages({ channelId: marsChannelId }).messages;
-      assert.equal(marsMsgs.length, 1);
-      assert.equal(marsMsgs[0].channelId, marsChannelId);
-      assert.equal(marsMsgs[0].content, '火星车进展如何？');
-      assert.equal(transport.sentCards.length, cardsBeforeInbound, 'inbound must not echo back');
-
-      await h.groupService.sendMessage({
-        channelId: marsChannelId,
-        senderType: 'member',
-        taskId: 'mars-rover',
-        sessionId: 'sess-mars-pm',
-        content: '遥测已上线，全部正常。',
-      });
-      await flushMicrotasks();
-
-      assert.equal(transport.sentCards.length, cardsBeforeInbound + 1);
-      const outboundCard = transport.sentCards[cardsBeforeInbound];
-      assert.equal(outboundCard.chatId, synced1.binding.externalChatId);
-      assert.equal(outboundCard.card.header?.template, 'orange');
-      assert.equal(outboundCard.card.header?.title.content, '火星 PM');
-    } finally {
-      await h.close();
-    }
-  });
-
-  it('reads userDisplayName from userPreferencesDb for inbound senderName, outbound user card title, and @mention matching with settings.ownerName -> 我 fallback', async () => {
-    const previousDatabasePath = process.env.DATABASE_PATH;
-    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'friday-im-bridge-prefs-'));
-    const databasePath = path.join(tempDir, 'auth.db');
-    const assetsDir = path.join(tempDir, 'assets');
-    fs.mkdirSync(assetsDir, { recursive: true });
-
-    closeConnection();
-    process.env.DATABASE_PATH = databasePath;
-    fs.writeFileSync(databasePath, '');
-    await initializeDatabase();
-
-    // Seed first active user in the real singleton DB.
-    getConnection()
-      .prepare('INSERT INTO users (id, username, password_hash, is_active) VALUES (?, ?, ?, 1)')
-      .run(1, 'boss', 'hash');
-
-    const groupRepo = createGroupChatRepository();
-    const imRepo = createImBridgeRepository();
-    const tasksRepo = createWorkbenchTasksRepository();
-    const agentsRepo = createWorkbenchAgentsRepository();
-    const tasksService = createTasksService({
-      workbenchRoot: tempDir,
-      repository: tasksRepo,
-      agentsRepository: agentsRepo,
-      nodeName: 'MacBook-Air',
-      broadcast: () => undefined,
-      ensureWorkbenchProject: () => 'proj-wb',
-      resolveRepoProjectId: () => null,
-      listAllPtySnapshots: () => [],
-    });
-    const groupService = createGroupChatService({
-      repository: groupRepo,
-      agentsRepository: agentsRepo,
-      tasksService,
-      workbenchRoot: tempDir,
-      assetsDir,
-    });
-
-    let activeTransport = new MockFeishuTransport('lark-cli');
-    // Intentionally omit `getUserDisplayName` to exercise the real `userDb` + `userPreferencesDb` reader!
-    const service = createImBridgeService({
-      groupChatService: groupService,
-      repository: imRepo,
-      assetsDir,
-      appRoot: tempDir,
-      transportFactory: (opts) => {
-        activeTransport = new MockFeishuTransport(opts.mode);
-        return activeTransport;
-      },
-      probeLarkCli: async () => ({
-        installed: true,
-        botReady: true,
-        appId: 'cli_pref_app',
-        ownerOpenId: 'ou_owner_boss',
-        ownerName: 'Alice',
-      }),
-    });
-
-    try {
-      const uuidChannelId = 'project:660e8400-e29b-41d4-a716-446655440099';
-      groupRepo.upsertChannel({
-        id: uuidChannelId,
-        kind: 'group',
-        title: '皮卡丘实验室 · 项目群',
-        projectNodeId: 'local',
-        projectId: 'pika-lab',
-        participants: [{ key: 'user:local', kind: 'user', nodeId: 'local', label: '我' }],
-      });
-
-      await service.updateConfig({
-        enabled: true,
-        mode: 'lark-cli',
-        ownerOpenId: 'ou_owner_boss',
-        ownerName: 'Alice',
-        defaultSyncMode: 'all',
-      });
-      await service.createBinding({
-        fridayChannelId: uuidChannelId,
-        externalChatId: 'oc_pika_group',
-        externalChatName: '皮卡丘实验室',
-        syncMode: 'all',
-      });
-
-      // Case 1: `userDisplayName = "小明"` in userPreferencesDb overrides `settings.ownerName` ("Alice").
-      userPreferencesDb.savePreferences(1, { userDisplayName: '小明' });
-
-      await activeTransport.emitInbound({
-        messageId: 'om_pref_in_group_1',
-        chatId: 'oc_pika_group',
-        chatType: 'group',
-        senderOpenId: 'ou_owner_boss',
-        senderType: 'user',
-        messageType: 'text',
-        text: '测试群消息昵称',
-        rawContent: '{"text":"测试群消息昵称"}',
-        imageKeys: [],
-        mentions: [],
-      });
-      await activeTransport.emitInbound({
-        messageId: 'om_pref_in_p2p_1',
-        chatId: 'oc_pika_p2p',
-        chatType: 'p2p',
-        senderOpenId: 'ou_owner_boss',
-        senderType: 'user',
-        messageType: 'text',
-        text: '测试私聊昵称',
-        rawContent: '{"text":"测试私聊昵称"}',
-        imageKeys: [],
-        mentions: [],
-      });
-      await flushMicrotasks();
-
-      const groupMsgs1 = groupRepo.listMessages({ channelId: uuidChannelId }).messages;
-      assert.equal(groupMsgs1[0].senderName, '小明');
-      const mainMsgs1 = groupRepo.listMessages({ channelId: MAIN_GROUP_CHANNEL_ID }).messages;
-      assert.equal(mainMsgs1[0].senderName, '小明');
-
-      // Outbound desktop user message uses `小明 [电脑端]` even if raw message.senderName was '我'.
-      await groupService.sendMessage({
-        channelId: uuidChannelId,
-        senderType: 'user',
-        senderName: '我',
-        content: '电脑端发一条',
-      });
-      await flushMicrotasks();
-      assert.equal(activeTransport.sentCards.length, 1);
-      assert.equal(activeTransport.sentCards[0].card.header?.title.content, '小明 [电脑端]');
-
-      // In `important` mode, plain body `@小明` does NOT forward; only structured `mentions: ['user:local']` forwards.
-      const quietUuidChannelId = 'project:660e8400-e29b-41d4-a716-446655440100';
-      groupRepo.upsertChannel({
-        id: quietUuidChannelId,
-        kind: 'group',
-        title: '重要提醒群 · 项目群',
-        projectNodeId: groupService.getNodeId(),
-        projectId: 'quiet-pika',
-        participants: [
-          { key: 'user:global', kind: 'user', nodeId: groupService.getNodeId(), label: '我' },
-          {
-            key: `agent:${groupService.getNodeId()}:eng-1`,
-            kind: 'task',
-            nodeId: groupService.getNodeId(),
-            agentId: 'eng-1',
-            label: '工程 1 号',
-          },
-        ],
-      });
-      await service.createBinding({
-        fridayChannelId: quietUuidChannelId,
-        externalChatId: 'oc_quiet_pika',
-        externalChatName: '重要提醒群',
-        syncMode: 'important',
-      });
-      const cardsBeforeMention = activeTransport.sentCards.length;
-      await groupService.sendMessage({
-        channelId: quietUuidChannelId,
-        senderType: 'member',
-        agentId: 'eng-1',
-        senderName: '工程 1 号',
-        content: '@小明 这个方案麻烦确认下（未传 structured mentions）',
-      });
-      await flushMicrotasks();
-      assert.equal(activeTransport.sentCards.length, cardsBeforeMention);
-
-      await groupService.sendMessage({
-        channelId: quietUuidChannelId,
-        senderType: 'member',
-        agentId: 'eng-1',
-        senderName: '工程 1 号',
-        content: '@小明 这个方案麻烦确认下',
-        mentions: ['user:global'],
-      });
-      await flushMicrotasks();
-      assert.equal(activeTransport.sentCards.length, cardsBeforeMention + 1);
-      assert.equal(activeTransport.sentCards[cardsBeforeMention].chatId, 'oc_quiet_pika');
-
-      // Case 2: Removing `userDisplayName` falls back to `settings.ownerName` ("Alice").
-      userPreferencesDb.savePreferences(1, { userDisplayName: undefined });
-      await activeTransport.emitInbound({
-        messageId: 'om_pref_in_group_2',
-        chatId: 'oc_pika_group',
-        chatType: 'group',
-        senderOpenId: 'ou_owner_boss',
-        senderType: 'user',
-        messageType: 'text',
-        text: '回退 ownerName',
-        rawContent: '{"text":"回退 ownerName"}',
-        imageKeys: [],
-        mentions: [],
-      });
-      await flushMicrotasks();
-      const groupMsgs2 = groupRepo.listMessages({ channelId: uuidChannelId }).messages;
-      assert.equal(groupMsgs2[groupMsgs2.length - 1].senderName, 'Alice');
-
-      const cardsBeforeFallback1 = activeTransport.sentCards.length;
-      await groupService.sendMessage({
-        channelId: uuidChannelId,
-        senderType: 'user',
-        senderName: '我',
-        content: '回退 ownerName 出站',
-      });
-      await flushMicrotasks();
-      assert.equal(activeTransport.sentCards[cardsBeforeFallback1].card.header?.title.content, 'Alice [电脑端]');
-
-      // Case 3: Clearing `settings.ownerName` falls back to `'我'`.
-      imRepo.updateSettings({ ownerName: '' }, 'feishu');
-      await activeTransport.emitInbound({
-        messageId: 'om_pref_in_group_3',
-        chatId: 'oc_pika_group',
-        chatType: 'group',
-        senderOpenId: 'ou_owner_boss',
-        senderType: 'user',
-        messageType: 'text',
-        text: '最终回退到我',
-        rawContent: '{"text":"最终回退到我"}',
-        imageKeys: [],
-        mentions: [],
-      });
-      await flushMicrotasks();
-      const groupMsgs3 = groupRepo.listMessages({ channelId: uuidChannelId }).messages;
-      assert.equal(groupMsgs3[groupMsgs3.length - 1].senderName, '我');
-
-      const cardsBeforeFallback2 = activeTransport.sentCards.length;
-      await groupService.sendMessage({
-        channelId: uuidChannelId,
-        senderType: 'user',
-        senderName: '',
-        content: '最终回退到我 出站',
-      });
-      await flushMicrotasks();
-      assert.equal(activeTransport.sentCards[cardsBeforeFallback2].card.header?.title.content, '我 [电脑端]');
-    } finally {
-      await service.stop();
-      closeConnection();
-      if (previousDatabasePath === undefined) {
-        delete process.env.DATABASE_PATH;
-      } else {
-        process.env.DATABASE_PATH = previousDatabasePath;
-      }
-      fs.rmSync(tempDir, { recursive: true, force: true });
-    }
-  });
-
-  it('enforces pure structured user:local forwarding in important mode and scopes agent lookup strictly by nodeId for remote Feishu cards and DMs', async () => {
-    const h = await createTestHarness({ getUserDisplayName: () => '小明' });
-    try {
-      // Create a local Mac agent whose id (`shared-dev`) collides with a remote Win agent's id.
-      const macAgent = await h.agentsService.createAgent({
-        id: 'shared-dev',
-        name: 'Mac 工程',
-        role: '工程',
-        provider: 'codex',
-        avatarPokemonId: 7,
-      });
-      h.agentsService.repository.updateAgent(macAgent.id, { sessionId: 'sess-mac-shared' });
-
-      // Stub cross-node `listAgents({ scope: 'all' })` so remote Win agent is returned under `node-win`.
-      const origListAgents = h.agentsService.listAgents.bind(h.agentsService);
-      (h.agentsService as { listAgents: typeof origListAgents }).listAgents = async (
-        opts?: Parameters<typeof origListAgents>[0],
-      ) => {
-        const base = await origListAgents(opts);
-        if (opts?.scope === 'all') {
-          return {
-            ...base,
-            agents: [
-              ...base.agents,
-              {
-                ...base.agents[0],
-                id: 'shared-dev',
-                nodeId: 'node-win',
-                name: 'Win 算法',
-                role: '算法',
-                sessionId: 'sess-win-shared',
-                avatarPokemonId: 445,
-              },
-            ],
-          };
-        }
-        return base;
-      };
-
-      await h.service.updateConfig({ enabled: true, mode: 'lark-cli', defaultSyncMode: 'important' });
-      const transport = h.getMockTransport();
-
-      // 1. Bind a quiet (`important`) project group to verify pure structured `user:local` forwarding + remote role badge.
-      const proj = h.groupService.ensureProjectGroupChannel({
-        projectId: 'feishu-cross-node',
-        projectTitle: '跨机飞书测试',
-        members: [
-          {
-            agentId: 'shared-dev',
-            agentNodeId: 'node-win',
-            sessionId: 'sess-win-shared',
-            name: 'Win 算法',
-            memberRole: 'member',
-          },
-        ],
-      });
-      await h.service.createBinding({
-        fridayChannelId: proj.channel.id,
-        externalChatId: 'oc_cross_node_proj',
-        externalChatName: '跨机飞书测试',
-        syncMode: 'important',
-      });
-
-      // 1a. Plain body `@小明` / backticked `@小明` / fenced code block / CJK substrings MUST NOT forward without `mentions: ['user:local']`.
-      const cardsStart = transport.sentCards.length;
-      for (const content of [
-        '@小明 纯文本点名不再触发转发',
-        '文档示例：`@小明` 不会触发提醒',
-        '```md\n@小明 代码块里不触发\n```',
-        '@小明大王 只是重名前缀',
-        '@小明 1 号 编号后缀也不该误中',
-      ]) {
-        await h.groupService.sendMessage({
-          channelId: proj.channel.id,
-          senderType: 'member',
-          nodeId: 'node-win',
-          nodeName: 'DESKTOP-TAC2FP7',
-          agentId: 'shared-dev',
-          taskId: 'feishu-cross-node',
-          sessionId: 'sess-win-shared',
-          senderName: 'Win 算法',
-          content,
-        });
-      }
-      await flushMicrotasks();
-      assert.equal(transport.sentCards.length, cardsStart, 'Plain body @displayName must not forward in important mode');
-
-      // 1b. Structured `mentions: ['user:global']` from remote Win agent forwards with Win's role (`算法`, NOT local Mac's `工程` / `Mac 工程`!).
-      await h.groupService.sendMessage({
-        channelId: proj.channel.id,
-        senderType: 'member',
-        nodeId: 'node-win',
-        nodeName: 'DESKTOP-TAC2FP7',
-        agentId: 'shared-dev',
-        taskId: 'feishu-cross-node',
-        sessionId: 'sess-win-shared',
-        senderName: 'Win 算法',
-        content: '@小明 请确认模型评测结论',
-        mentions: ['user:global'],
-      });
-      await flushMicrotasks();
-      assert.equal(transport.sentCards.length, cardsStart + 1);
-      const sentWinCard = transport.sentCards[cardsStart].card;
-      assert.ok(
-        sentWinCard.header?.title.content.includes('Win 算法'),
-        `Expected remote Win agent name, got: ${sentWinCard.header?.title.content}`,
-      );
-      assert.ok(
-        sentWinCard.header?.title.content.includes('算法'),
-        `Expected remote Win agent role badge '算法', got: ${sentWinCard.header?.title.content}`,
-      );
-      assert.ok(
-        !sentWinCard.header?.title.content.includes('Mac 工程'),
-        `Must never hijack same-id local Mac agent, got: ${sentWinCard.header?.title.content}`,
+        '你好',
       );
 
-      // 2. Syncing a DM channel with remote Win agent (`shared-dev` on `node-win`) resolves Win's name (`Win 算法`),
-      //    never hijacking local Mac's `shared-dev` (`Mac 工程`, avatar 7)!
-      const winDm = await h.groupService.ensureDmChannel({
-        toAgentId: 'shared-dev',
-        toNodeId: 'node-win',
+      const longMd = Array.from({ length: 120 }, (_, i) => `第 ${i + 1} 段：${'测试内容'.repeat(12)}`).join('\n\n');
+      const chunks = splitMarkdownForFeishuCards(longMd);
+      assert.ok(chunks.length > 1);
+      assert.ok(chunks.every((c) => c.length <= 3_800));
+
+      assert.equal(formatCompactNodeLabel('node-a', 'My MacBook', 'darwin', 'node-a'), 'Mac');
+      assert.equal(formatCompactNodeLabel('node-b', 'DESKTOP-WIN', 'darwin', 'node-a'), 'Win');
+      assert.equal(formatCompactNodeLabel('node-c', 'Ubuntu Box', 'linux', 'node-c'), 'Linux');
+
+      // FeishuLarkCliTransport passes relative path + explicit cwd for downloadMessageImage.
+      const recordedCalls: Array<{ args: string[]; cwd?: string }> = [];
+      const cliTransport = new FeishuLarkCliTransport({
+        execCli: async (args, opts) => {
+          recordedCalls.push({ args, cwd: opts?.cwd });
+          return { code: 0, stdout: JSON.stringify({ ok: true }), stderr: '' };
+        },
       });
-      const syncedDm = await h.service.syncChannel({ fridayChannelId: winDm.channel.id });
-      assert.equal(syncedDm.binding.externalChatName, 'Win 算法');
+      const dlDest = path.join(h.assetsDir, 'safe-img.png');
+      await cliTransport.downloadMessageImage('om_1', 'img_1', dlDest);
+      assert.equal(recordedCalls.length, 1);
+      assert.equal(recordedCalls[0].cwd, h.assetsDir);
+      assert.equal(recordedCalls[0].args.includes('./safe-img.png'), true);
     } finally {
-      await h.close();
+      await h.cleanup();
     }
   });
 
-  it('rolls back failed start(), serializes concurrent start(), writes im_message_map only after sendMessage succeeds, and formats local node labels by actual platform', async () => {
-    // 1. formatCompactNodeLabel uses actual platform rather than hardcoding local to Mac
-    assert.equal(formatCompactNodeLabel('local', 'DESKTOP-WIN', 'win32'), 'Win');
-    assert.equal(formatCompactNodeLabel('local', 'ubuntu-box', 'linux'), 'Linux');
-    assert.equal(formatCompactNodeLabel('local', 'MacBook', 'darwin'), 'Mac');
-    assert.equal(formatCompactNodeLabel('node-win-1', 'DESKTOP-WIN', 'win32'), 'Win');
-
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'friday-im-bridge-lifecycle-'));
-    const assetsDir = path.join(root, 'assets');
-    fs.mkdirSync(assetsDir, { recursive: true });
-    const db = new Database(':memory:');
-    db.exec('PRAGMA foreign_keys = ON;');
-    db.exec(WORKBENCH_TASKS_TABLES_SCHEMA_SQL);
-    db.exec(WORKBENCH_AGENTS_TABLES_SCHEMA_SQL);
-    db.exec(GROUP_CHANNELS_TABLE_SCHEMA_SQL);
-    db.exec(GROUP_MESSAGES_TABLE_SCHEMA_SQL);
-    db.exec(GROUP_CURSORS_TABLE_SCHEMA_SQL);
-  db.exec(SYNC_V3_TABLES_SCHEMA_SQL);
-    db.exec(IM_BRIDGE_TABLES_SCHEMA_SQL);
-
-    const tasksRepo = createWorkbenchTasksRepository(() => db);
-    const agentsRepo = createWorkbenchAgentsRepository(() => db);
-    const groupRepo = createGroupChatRepository(() => db);
-    const imRepo = createImBridgeRepository(() => db);
-
-    const tasksService = createTasksService({
-      workbenchRoot: root,
-      repository: tasksRepo,
-      agentsRepository: agentsRepo,
-      nodeName: 'Test-Node',
-      broadcast: () => undefined,
-      ensureWorkbenchProject: () => 'proj-wb',
-      resolveRepoProjectId: () => null,
-      listAllPtySnapshots: () => [],
-    });
-    const groupService = createGroupChatService({
-      repository: groupRepo,
-      agentsRepository: agentsRepo,
-      tasksService,
-      workbenchRoot: root,
-      assetsDir,
-    });
-
-    let startAttempt = 0;
-    const createdTransports: MockFeishuTransport[] = [];
-    const service = createImBridgeService({
-      groupChatService: groupService,
-      repository: imRepo,
-      assetsDir,
-      appRoot: root,
-      transportFactory: (opts) => {
-        const attempt = ++startAttempt;
-        const transport = new MockFeishuTransport(opts.mode);
-        const origStart = transport.start.bind(transport);
-        transport.start = async (onEvent, onStatus) => {
-          if (attempt === 1) {
-            throw new Error('simulated transport boot failure');
-          }
-          await new Promise((resolve) => setTimeout(resolve, 15));
-          await origStart(onEvent, onStatus);
-        };
-        createdTransports.push(transport);
-        return transport;
+  it('Gate 1 P1-1, P1-2 & P2 regressions: reset-owner never resurrects lark-cli owner, non-matching first P2P never inherits wrong name, override testConnection does not pollute runtime, archived+active coordinators resolve active only, and same-owner concurrent double P2P delivers both', async () => {
+    let probeCalls = 0;
+    const h = createHarness({
+      coordId: 'friday-active',
+      coordName: '活跃总控',
+      coordAvatar: 493,
+      botInfo: {
+        botName: '现网正式 Bot',
+        botOpenId: 'ou_bot_live',
+        ownerOpenId: 'ou_lark_old',
+        ownerName: '旧Lark主人',
       },
-      probeLarkCli: async () => ({
-        installed: true,
-        botReady: true,
-        appId: 'cli_mock_app',
-        ownerOpenId: 'ou_owner_boss',
-        ownerName: 'Alice',
-      }),
     });
-
     try {
-      imRepo.updateSettings({
-        enabled: true,
-        mode: 'lark-cli',
-        ownerOpenId: 'ou_owner_boss',
-        ownerName: 'Alice',
-      });
-
-      // 2. First start fails -> rolls back cleanly (transport stopped, started=false)
-      await service.start();
-      assert.equal(createdTransports.length, 1);
-      assert.equal(createdTransports[0].stoppedCount, 1);
-      const statusAfterFail = await service.getStatus();
-      assert.equal(statusAfterFail.runtime.connected, false);
-      assert.match(statusAfterFail.runtime.lastError ?? '', /simulated transport boot failure/);
-
-      // 3. Concurrent retry start() serializes -> only ONE new transport created and connected
-      await Promise.all([service.start(), service.start()]);
-      assert.equal(createdTransports.length, 2);
-      assert.equal(createdTransports[1].started, true);
-      const statusAfterRetry = await service.getStatus();
-      assert.equal(statusAfterRetry.runtime.connected, true);
-
-      // 4. Failed groupChatService.sendMessage does NOT record im_message_map, so redelivery succeeds
-      const transport = createdTransports[1];
-      const origSendMessage = groupService.sendMessage.bind(groupService);
-      let failOnce = true;
-      (groupService as { sendMessage: typeof origSendMessage }).sendMessage = async (input) => {
-        if (failOnce) {
-          failOnce = false;
-          throw new Error('transient db write failure');
-        }
-        return origSendMessage(input);
-      };
-
-      const inboundEvent: FeishuInboundEvent = {
-        messageId: 'om_retryable_1',
-        chatId: 'oc_p2p_retry',
-        chatType: 'p2p',
-        senderOpenId: 'ou_owner_boss',
-        senderType: 'user',
-        messageType: 'text',
-        text: '测试失败后可重试投递',
-        rawContent: '{"text":"测试失败后可重试投递"}',
-        imageKeys: [],
-        mentions: [],
-      };
-
-      await assert.rejects(() => transport.emitInbound(inboundEvent), /transient db write failure/);
-      assert.equal(imRepo.hasExternalMessage('om_retryable_1'), false);
-      assert.equal(groupRepo.listMessages({ channelId: MAIN_GROUP_CHANNEL_ID }).messages.length, 0);
-
-      // Redeliver exact same messageId -> now succeeds and records mapping
-      await transport.emitInbound(inboundEvent);
-      assert.equal(imRepo.hasExternalMessage('om_retryable_1'), true);
-      assert.equal(groupRepo.listMessages({ channelId: MAIN_GROUP_CHANNEL_ID }).messages.length, 1);
-    } finally {
-      await service.stop();
-      db.close();
-      fs.rmSync(root, { recursive: true, force: true });
-    }
-  });
-
-  it('injects local coordinator structured mentionId for Feishu P2P and bound Main Group @bot messages', async () => {
-    const h = await createTestHarness();
-    try {
-      await h.agentsService.createAgent({
-        id: 'friday-high',
-        name: '星期五 · high',
+      // Seed an archived coordinator alongside the active coordinator -> must always pick active!
+      h.agentsRepo.createAgent({
+        id: '_friday',
+        nodeId: h.peerId,
+        name: '已归档旧总控',
         role: '总控',
         provider: 'agy',
-        avatarPokemonId: 493,
+        sessionId: 'sess-coord-old-archived',
+        avatarPokemonId: 150,
+        status: 'archived',
+      });
+      assert.equal(h.service.resolveLocalCoordinator().agentId, 'friday-active');
+      assert.equal(h.service.resolveLocalCoordinator().name, '活跃总控');
+
+      // Build a dedicated service with non-empty probeLarkCli returning old lark-cli owner.
+      const transports: MockFeishuTransport[] = [];
+      const svc = createImBridgeService({
+        repository: h.imRepo,
+        groupChatService: h.groupService,
+        agentsService: h.agentsService,
+        assetsDir: h.assetsDir,
+        getUserDisplayName: () => '黄皮耗子',
+        transportFactory: (opts) => {
+          const isTemp = opts.appId === 'cli_temp_probe';
+          const t = new MockFeishuTransport({
+            mode: opts.mode,
+            appId: opts.appId,
+            appSecret: opts.appSecret,
+            botInfo: isTemp
+              ? { botName: '临时测试 Bot', botOpenId: 'ou_bot_temp' }
+              : {
+                  botName: '现网正式 Bot',
+                  botOpenId: 'ou_bot_live',
+                  ownerOpenId: 'ou_lark_old',
+                  ownerName: '旧Lark主人',
+                },
+          });
+          transports.push(t);
+          return t;
+        },
+        probeLarkCli: async () => {
+          probeCalls += 1;
+          return {
+            installed: true,
+            botReady: true,
+            appId: 'cli_lark',
+            ownerOpenId: 'ou_lark_old',
+            ownerName: '旧Lark主人',
+          };
+        },
       });
 
-      await h.service.updateConfig({ enabled: true, mode: 'lark-cli', defaultSyncMode: 'all' });
-      const transport = h.getMockTransport();
+      try {
+        // 1. Enable lark-cli -> auto-populates ou_lark_old initially.
+        await svc.updateConfig({ enabled: true, mode: 'lark-cli' });
+        const beforeReset = await svc.getStatus();
+        assert.equal(beforeReset.config.ownerOpenId, 'ou_lark_old');
+        assert.equal(beforeReset.runtime.ownerOpenId, 'ou_lark_old');
+        assert.equal(beforeReset.runtime.botName, '现网正式 Bot');
 
-      // Bind a Feishu group directly to Main Group (`group`).
-      await h.service.createBinding({
-        fridayChannelId: MAIN_GROUP_CHANNEL_ID,
-        externalChatId: 'oc_main_group_feishu',
-        externalChatName: '飞书总群',
-        syncMode: 'all',
-      });
+        // P2: Temporary credential override testConnection MUST NOT overwrite live runtime.botName/botOpenId!
+        const tempTest = await svc.testConnection({
+          mode: 'sdk',
+          appId: 'cli_temp_probe',
+          appSecret: 'sec_temp',
+        });
+        assert.equal(tempTest.botName, '临时测试 Bot');
+        assert.equal((await svc.getStatus()).runtime.botName, '现网正式 Bot');
 
-      // 1. Feishu P2P -> Main Group automatically injects `agent:local:friday-high`.
-      await transport.emitInbound({
-        messageId: 'om_p2p_inject_1',
-        chatId: 'oc_p2p_chat_1',
-        chatType: 'p2p',
-        senderOpenId: 'ou_owner_boss',
-        senderType: 'user',
-        messageType: 'text',
-        text: '查一下当前任务进度',
-        rawContent: '{"text":"查一下当前任务进度"}',
-        imageKeys: [],
-        mentions: [],
-      });
-      await flushMicrotasks();
+        // 2. P1-1: resetOwner() clears DB + larkCli cache; subsequent GET /status NEVER resurrects old owner!
+        const afterResetImmediate = svc.resetOwner();
+        assert.equal(afterResetImmediate.config.ownerOpenId, '');
+        assert.equal(afterResetImmediate.runtime.ownerOpenId, null);
+        assert.equal(afterResetImmediate.runtime.ownerName, null);
 
-      // 2. Feishu bound Main Group WITHOUT `@bot` -> `mentions: []` (stays silent, no collision).
-      await transport.emitInbound({
-        messageId: 'om_group_no_bot_1',
-        chatId: 'oc_main_group_feishu',
-        chatType: 'group',
-        senderOpenId: 'ou_owner_boss',
-        senderType: 'user',
-        messageType: 'text',
-        text: '飞书总群里闲聊一句，没有艾特机器人',
-        rawContent: '{"text":"飞书总群里闲聊一句，没有艾特机器人"}',
-        imageKeys: [],
-        mentions: [],
-      });
-      await flushMicrotasks();
+        const afterResetStatus = await svc.getStatus();
+        assert.equal(afterResetStatus.config.ownerOpenId, '');
+        assert.equal(afterResetStatus.runtime.ownerOpenId, null);
+        assert.equal(afterResetStatus.runtime.ownerName, null);
 
-      // 2b. Feishu bound Main Group mentioning another human (NOT the bot) -> `mentions: []`.
-      await transport.emitInbound({
-        messageId: 'om_group_other_human_1',
-        chatId: 'oc_main_group_feishu',
-        chatType: 'group',
-        senderOpenId: 'ou_owner_boss',
-        senderType: 'user',
-        messageType: 'text',
-        text: '@_user_2 同事你看下这个链接',
-        rawContent: '{"text":"@_user_2 同事你看下这个链接"}',
-        imageKeys: [],
-        mentions: [{ key: '@_user_2', name: '同事张三', openId: 'ou_other_human' }],
-      });
-      await flushMicrotasks();
+        // 3. P1-2: Different user sends first P2P after reset -> claims ownership with ownerName='' (NOT '旧Lark主人')!
+        const activeTransport = transports.find((t) => t.started)!;
+        await activeTransport.emitInbound({
+          messageId: 'om_other_user_claim',
+          chatId: 'oc_p2p_other',
+          chatType: 'p2p',
+          senderOpenId: 'ou_other_person',
+          senderType: 'user',
+          messageType: 'text',
+          text: '异人首次私聊认主',
+          rawContent: '{"text":"异人首次私聊认主"}',
+          imageKeys: [],
+          mentions: [],
+        });
+        const afterOtherClaim = h.imRepo.getSettings('feishu');
+        assert.equal(afterOtherClaim.ownerOpenId, 'ou_other_person');
+        assert.equal(afterOtherClaim.ownerName, '', 'P1-2: must NOT stamp unrelated lark-cli ownerName onto different senderOpenId');
 
-      // 3. Feishu bound Main Group WITH `@bot` (`ou_bot_friday`) -> injects `agent:local:friday-high`.
-      await transport.emitInbound({
-        messageId: 'om_group_at_bot_1',
-        chatId: 'oc_main_group_feishu',
-        chatType: 'group',
-        senderOpenId: 'ou_owner_boss',
-        senderType: 'user',
-        messageType: 'text',
-        text: '@_user_1 麻烦安排一下回归测试',
-        rawContent: '{"text":"@_user_1 麻烦安排一下回归测试"}',
-        imageKeys: [],
-        mentions: [{ key: '@_user_1', name: 'FRIDAY 飞书助手', openId: 'ou_bot_friday' }],
-      });
-      await flushMicrotasks();
+        // 4. P1-1 (SDK mode): switching to sdk mode does NOT invoke refreshLarkCliProbe on getStatus().
+        await svc.updateConfig({ enabled: true, mode: 'sdk', appId: 'cli_sdk_live', appSecret: 'sec_sdk' });
+        svc.resetOwner();
+        const probeCallsBeforeSdkStatus = probeCalls;
+        const sdkStatus = await svc.getStatus();
+        assert.equal(probeCalls, probeCallsBeforeSdkStatus, 'P1-1: sdk mode getStatus must not invoke lark-cli probe');
+        assert.equal(sdkStatus.runtime.ownerOpenId, null);
+        assert.equal(sdkStatus.runtime.ownerName, null);
 
-      const mainMsgs = h.groupRepo.listMessages({ channelId: MAIN_GROUP_CHANNEL_ID }).messages;
-      const selfPeerId = h.groupService.getNodeId();
-      assert.equal(mainMsgs.length, 4);
-      assert.deepEqual(mainMsgs[0].mentions, [`agent:${selfPeerId}:friday-high`]);
-      assert.deepEqual(mainMsgs[1].mentions, []);
-      assert.deepEqual(mainMsgs[2].mentions, []);
-      assert.deepEqual(mainMsgs[3].mentions, [`agent:${selfPeerId}:friday-high`]);
+        // 5. P2: Same-owner concurrent double P2P messages on first-time claim -> BOTH messages delivered!
+        const sdkTransport = transports[transports.length - 1];
+        const msgsBefore = h.groupRepo.listMessages({ channelId: h.coordDmChannelId }).messages.length;
+        await Promise.all([
+          sdkTransport.emitInbound({
+            messageId: 'om_same_boss_1',
+            chatId: 'oc_p2p_same_boss',
+            chatType: 'p2p',
+            senderOpenId: 'ou_same_boss',
+            senderType: 'user',
+            messageType: 'text',
+            text: '并发第一条',
+            rawContent: '{"text":"并发第一条"}',
+            imageKeys: [],
+            mentions: [],
+          }),
+          sdkTransport.emitInbound({
+            messageId: 'om_same_boss_2',
+            chatId: 'oc_p2p_same_boss',
+            chatType: 'p2p',
+            senderOpenId: 'ou_same_boss',
+            senderType: 'user',
+            messageType: 'text',
+            text: '并发第二条',
+            rawContent: '{"text":"并发第二条"}',
+            imageKeys: [],
+            mentions: [],
+          }),
+        ]);
+        const msgsAfter = h.groupRepo.listMessages({ channelId: h.coordDmChannelId }).messages;
+        assert.equal(msgsAfter.length, msgsBefore + 2, 'same-owner concurrent double first P2P must deliver both messages');
+        assert.equal(h.imRepo.getSettings('feishu').ownerOpenId, 'ou_same_boss');
+        assert.equal(h.imRepo.getSettings('feishu').ownerName, '');
+      } finally {
+        await svc.stop();
+      }
     } finally {
-      await h.close();
+      await h.cleanup();
     }
   });
 });

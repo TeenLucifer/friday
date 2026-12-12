@@ -1,6 +1,4 @@
 import {
-  buildFeishuSystemInfoCard,
-  buildFeishuWelcomeCard,
   buildOutboundFeishuCards,
   MAX_FEISHU_CARD_MARKDOWN_CHARS,
   parseFeishuMessagePayload,
@@ -19,9 +17,6 @@ import {
   normalizeSdkInboundEvent,
   probeLarkCliAuthStatus,
   type FeishuBotInfo,
-  type FeishuChatSummary,
-  type FeishuCreateChatInput,
-  type FeishuCreatedChat,
   type FeishuInboundEvent,
   type FeishuTransport,
   type FeishuTransportStatusUpdate,
@@ -31,23 +26,19 @@ import { createImBridgeRouter } from '@/modules/im-bridge/im-bridge.routes.js';
 import {
   createImBridgeService,
   formatCompactNodeLabel,
-  type CreateBindingServiceInput,
   type FeishuBridgeConnectionState,
   type FeishuBridgeConnectionStatus,
+  type FeishuBridgeCoordinatorInfo,
   type FeishuBridgePublicConfig,
   type FeishuBridgeRuntime,
   type FeishuBridgeStatusResponse,
+  type FeishuConfigUpdateInput,
   type FeishuConnectionTestInput,
   type ImBridgeService,
   type ImBridgeServiceDependencies,
-  type SyncAllProjectsResult,
-  type SyncChannelInput,
-  type SyncChannelResult,
 } from '@/modules/im-bridge/im-bridge.service.js';
 
 export {
-  buildFeishuSystemInfoCard,
-  buildFeishuWelcomeCard,
   buildOutboundFeishuCards,
   createFeishuTransport,
   createImBridgeRouter,
@@ -66,18 +57,16 @@ export {
 };
 
 export type {
-  CreateBindingServiceInput,
   FeishuBotInfo,
   FeishuBridgeConnectionState,
   FeishuBridgeConnectionStatus,
+  FeishuBridgeCoordinatorInfo,
   FeishuBridgePublicConfig,
   FeishuBridgeRuntime,
   FeishuBridgeStatusResponse,
   FeishuCardHeaderTemplate,
-  FeishuChatSummary,
+  FeishuConfigUpdateInput,
   FeishuConnectionTestInput,
-  FeishuCreateChatInput,
-  FeishuCreatedChat,
   FeishuInboundEvent,
   FeishuInboundMention,
   FeishuInteractiveCard,
@@ -86,14 +75,11 @@ export type {
   ImBridgeService,
   ImBridgeServiceDependencies,
   LarkCliAuthProbe,
-  SyncAllProjectsResult,
-  SyncChannelInput,
-  SyncChannelResult,
 };
 
 /**
  * Composition root factory used by `server/index.ts` to mount `/api/im/feishu`,
- * auto-start the Feishu bridge when enabled, and gracefully shut it down on exit.
+ * auto-start the Feishu coordinator-1v1 bridge when enabled, and gracefully shut it down on exit.
  */
 export function createImBridgeModule(deps: ImBridgeServiceDependencies) {
   const service = createImBridgeService(deps);

@@ -60,10 +60,6 @@ vi.mock('@/modules/tasks', () => ({
   TaskContextQuickActions: () => null,
 }));
 
-vi.mock('@/modules/im-bridge', () => ({
-  FeishuChannelSyncButton: () => null,
-}));
-
 vi.mock('@/shared/context/SessionProtectionContext', () => ({
   useBusySessionIdSetOptional: () => new Set<string>(),
 }));
@@ -512,7 +508,6 @@ describe('v3.0.1 Track 2 chat UI/UX polish', () => {
         onRefreshMembersAndChannels={vi.fn()}
         onToggleRepoDrawer={onToggleRepoDrawer}
         onOpenTaskFile={onOpenTaskFile}
-        onOpenImSettings={vi.fn()}
         onToggleMembersSidebar={vi.fn()}
         onToggleChannelPin={vi.fn()}
         onOpenMessageTerminal={vi.fn()}

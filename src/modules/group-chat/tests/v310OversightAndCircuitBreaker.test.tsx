@@ -97,10 +97,6 @@ vi.mock('@/modules/tasks', () => ({
   TaskContextQuickActions: () => null,
 }));
 
-vi.mock('@/modules/im-bridge', () => ({
-  FeishuChannelSyncButton: () => null,
-}));
-
 vi.mock('@/shared/context/SessionProtectionContext', () => ({
   useBusySessionIdSetOptional: () => new Set<string>(),
 }));

@@ -156,10 +156,6 @@ vi.mock('@/modules/agents', () => ({
   subscribeAgentsSnapshot: () => () => undefined,
 }));
 
-vi.mock('@/modules/im-bridge', () => ({
-  FeishuChannelSyncButton: () => null,
-}));
-
 vi.mock('@/modules/command-palette', () => ({
   usePaletteOps: () => ({ openFileInEditor: vi.fn() }),
 }));
@@ -516,6 +512,11 @@ describe('FRIDAY v3.1.0 Track 3B: right-hand Members | Files minimalist drawer',
     assert.equal(screen.queryByTestId('group-chat-members-sidebar'), null);
 
     // Click topbar `项目目录` -> expands right sidebar into Files tab without touching toggleRepoDrawer
+    // v3.2.0: project group header must NOT render any Feishu group-sync trigger button
+    assert.equal(screen.queryByTestId('feishu-sync-trigger'), null);
+    assert.equal(screen.queryByText(/同步飞书/), null);
+    assert.equal(screen.queryByText(/飞书已连/), null);
+
     fireEvent.click(within(projectActions).getByRole('button', { name: '项目目录' }));
     const rightSidebar = await screen.findByTestId('group-chat-members-sidebar');
     assert.equal(rightSidebar.getAttribute('data-active-tab'), 'files');

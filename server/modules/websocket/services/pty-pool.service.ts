@@ -1048,6 +1048,8 @@ export function spawnManagedPtyEntry(options: SpawnManagedPtyOptions): {
     platform: os.platform(),
     prioritizeNpmGlobal: true,
   });
+  // Never leak any ambient parent-process FRIDAY_ACTOR_TOKEN into spawned PTYs (especially plain-shell).
+  delete augmentedEnv[FRIDAY_ACTOR_TOKEN_ENV];
   const pathKey = getPathEnvKey(augmentedEnv);
   const isPlainInteractiveShell =
     (readBoolean(message.isPlainShell) || provider === 'plain-shell') && !shellCommand;
